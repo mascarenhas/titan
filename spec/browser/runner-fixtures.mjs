@@ -121,8 +121,9 @@ export async function run(context) {
     context.assert(Object.isFrozen(context), "host-test context is mutable");
     context.assert(Object.isFrozen(context.args), "host-test args are mutable");
     context.equalBytes(new TextEncoder().encode(Object.keys(context).sort().join(",")),
-        new TextEncoder().encode("args,assert,bytes,engine,equalBytes,gc,image,imports,stderr,stdout,tick"));
+        new TextEncoder().encode("args,assert,bytes,engine,equalBytes,gc,image,imports,processes,stderr,stdout,tick"));
     context.assert(context.imports === undefined, "a harness without --imports received imports");
+    context.assert(context.processes === undefined, "a harness without --processes received processes");
     context.assert(context.engine === "node" || context.engine === "chromium");
     const first = await context.bytes("spec/browser/runner-fixtures.mjs");
     const original = first[0];

@@ -57,23 +57,71 @@ local function warm_up()
   for index = 1, #warm do async.join(warm[index]) end
 end
 
+-- Releases a parked or queued Task cleanly, falling back to cancellation if
+-- its channel closed or OOM prevented buffering `true`.
+local function release_or_cancel(release: Release,
+                                 task: async.Task<|boolean, value|>,
+                                 reason: async.CancellationReason<|value|>)
+  release(true)
+catch
+  task:cancel(reason)
+end
+
 -- Parks Tasks in batches until creating one fails, then lets them finish.
 local function scale()
   local tasks: {async.Task<|boolean, value|>} = {}
   local releases: {Release} = {}
+  local parked = 0
   local failure = "none"
+  const cancel_reason = async.CancellationReason.simple("limit")
   do
     while true do
       park(tasks, releases, 256)
-      report("parked", " tasks=" .. #tasks)
+      parked = #tasks
+      report("parked", " tasks=" .. parked)
     end
   catch
     failure = string.tostring(error)
   end
-  -- The Task whose creation failed is not in `tasks`.
-  report("limit", " tasks=" .. #tasks .. " error=" .. failure)
-  for index = 1, #releases do releases[index](true) end
-  for index = 1, #tasks do async.join(tasks[index]) end
+  -- The Task whose creation failed is not in `tasks`. Snapshot the limit
+  -- before tearing down, then reclaim coroutine stacks via gc.collect()
+  -- so subsequent joins and `io.print` never run against a saturated heap.
+  const limit_heap = ffi.records_heap_size() as integer
+  const limit_used = ffi.records_heap_used() as integer
+  const limit_lua = gc.count()
+  const limit_tasks = #tasks
+  gc.collect()
+  for index = parked + 1, #tasks do
+    tasks[index]:cancel(cancel_reason)
+  end
+  for index = parked + 1, #tasks do async.join(tasks[index]) end
+  for index = #tasks, parked + 1, -1 do
+    tasks[index] = nil
+    releases[index] = nil
+  end
+  local reclaimed = limit_tasks > parked
+  if reclaimed then gc.collect() end
+  local cursor = parked
+  while cursor > 0 do
+    const batch = reclaimed and 256 or 16
+    local first = cursor - batch + 1
+    if first < 1 then first = 1 end
+    for index = first, cursor do
+      release_or_cancel(releases[index], tasks[index], cancel_reason)
+    end
+    for index = first, cursor do async.join(tasks[index]) end
+    for index = cursor, first, -1 do
+      tasks[index] = nil
+      releases[index] = nil
+    end
+    if not reclaimed then
+      gc.collect()
+      reclaimed = true
+    end
+    cursor = first - 1
+  end
+  io.print("RECORD limit heap=" .. limit_heap .. " used=" .. limit_used ..
+    " lua=" .. limit_lua .. " tasks=" .. limit_tasks .. " error=" .. failure)
 end
 
 -- Each phase runs in a function of its own, so that nothing of it stays
