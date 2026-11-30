@@ -69,8 +69,8 @@ repository = {
       ["1.9.0-1"] = { { arch = "src" } }
    },
    luv = {
-      ["1.52.1-0"] = { { arch = "src" } },
       ["1.53.0-1"] = { { arch = "src" } },
+      ["1.53.1-0"] = { { arch = "src" } },
       ["v1.50.0-0"] = { { arch = "src" } },
       ["scm-1"] = { { arch = "src" } }
    },
@@ -92,7 +92,7 @@ class BundledDepsTests(unittest.TestCase):
 
     def test_manifest_parser_filters_prereleases_and_non_numeric(self):
         parsed = MOD.parse_luarocks_manifest(SAMPLE_MANIFEST, ["luv", "busted", "argparse"])
-        self.assertEqual(MOD.latest_stable_rock_version(parsed["luv"]), "1.53.0-1")
+        self.assertEqual(MOD.latest_stable_rock_version(parsed["luv"]), "1.53.1-0")
         self.assertEqual(MOD.latest_stable_rock_version(parsed["busted"]), "2.3.0-1")
         self.assertEqual(MOD.latest_stable_rock_version(parsed["argparse"]), "0.7.2-1")
 
@@ -145,13 +145,13 @@ class BundledDepsTests(unittest.TestCase):
                     {"tag_name": f"v{pins['bundled']['libuv']['version']}", "draft": False, "prerelease": False, "html_url": "https://example.test/libuv"},
                 ],
                 "/repos/nodejs/llhttp/git/matching-refs/tags/release/v": [
-                    {"ref": "refs/tags/release/v9.4.3"},
                     {"ref": "refs/tags/release/v9.4.4"},
+                    {"ref": "refs/tags/release/v9.4.5"},
                 ],
                 "/repos/sqlite/sqlite/git/matching-refs/tags/version-": [
                     {"ref": "refs/tags/vesion-3.45.1"},
-                    {"ref": "refs/tags/version-3.53.4"},
                     {"ref": "refs/tags/version-3.54.1"},
+                    {"ref": "refs/tags/version-3.54.2"},
                 ],
                 "/repos/ianlancetaylor/libbacktrace/commits/master": {
                     "sha": bt_sha,
@@ -165,7 +165,7 @@ class BundledDepsTests(unittest.TestCase):
                 ],
                 "/repos/openssl/openssl/releases?per_page=100&page=1": [
                     {"tag_name": "openssl-4.2.0-beta1", "draft": False, "prerelease": True, "html_url": "https://example.test/o-beta"},
-                    {"tag_name": "openssl-4.1.0", "draft": False, "prerelease": False, "html_url": "https://example.test/o-410"},
+                    {"tag_name": "openssl-4.1.1", "draft": False, "prerelease": False, "html_url": "https://example.test/o-411"},
                     {"tag_name": "openssl-3.5.9", "draft": False, "prerelease": False, "html_url": "https://example.test/o-359"},
                 ],
             },
@@ -176,17 +176,17 @@ class BundledDepsTests(unittest.TestCase):
 
         self.assertEqual(bundled["libuv"].status, "up-to-date")
         self.assertEqual(bundled["llhttp"].status, "outdated")
-        self.assertEqual(bundled["llhttp"].latest, "9.4.4")
+        self.assertEqual(bundled["llhttp"].latest, "9.4.5")
         self.assertEqual(bundled["sqlite3"].status, "outdated")
-        self.assertEqual(bundled["sqlite3"].latest, "3.54.1")
+        self.assertEqual(bundled["sqlite3"].latest, "3.54.2")
         self.assertEqual(bundled["libbacktrace"].status, "up-to-date")
         self.assertEqual(bundled["lpeglabel"].status, "up-to-date")
         self.assertEqual(bundled["uwasi"].status, "up-to-date")
         self.assertEqual(bundled["openssl"].status, "outdated")
-        self.assertEqual(bundled["openssl"].latest, "4.1.0")
+        self.assertEqual(bundled["openssl"].latest, "4.1.1")
 
         self.assertEqual(rockspec["luv"].status, "outdated")
-        self.assertEqual(rockspec["luv"].latest, "1.53.0-1")
+        self.assertEqual(rockspec["luv"].latest, "1.53.1-0")
         self.assertEqual(rockspec["argparse"].status, "up-to-date")
         self.assertEqual(rockspec["busted"].status, "tracked")
         self.assertEqual(rockspec["busted"].latest, "2.3.0-1")
@@ -194,7 +194,7 @@ class BundledDepsTests(unittest.TestCase):
         md = MOD.render_markdown(pins, list(bundled.values()), list(rockspec.values()), [], for_issue=True)
         self.assertIn(MOD.ISSUE_MARKER, md)
         self.assertIn("openssl", md)
-        self.assertIn("4.1.0", md)
+        self.assertIn("4.1.1", md)
         self.assertIn("luv", md)
 
     def test_cli_offline_json_succeeds(self):

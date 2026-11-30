@@ -93,8 +93,8 @@ brew install cmake readline openssl@3 pkgconf
 ```
 
 During `luarocks install titan`, the build downloads and verifies its pinned
-native dependencies—libuv 1.53.0, llhttp 9.4.3, SQLite 3.53.4, libbacktrace
-(from `LIBBT_URL`), and OpenSSL 3.5.7 when `OPENSSL_MODE=bundled`—plus four
+native dependencies—libuv 1.53.0, llhttp 9.4.4, SQLite 3.54.1, libbacktrace
+(from `LIBBT_URL`), and OpenSSL 4.1.0 when `OPENSSL_MODE=bundled`—plus four
 Lua rocks (`lpeglabel`, `inspect`, `argparse`, `luafilesystem`).
 
 ## Choosing the prefix
@@ -152,7 +152,7 @@ luarocks make
 ### Bundled OpenSSL
 
 By default, `titan.ssl` links against system OpenSSL 3.0+ discovered through
-`pkg-config`. To download, verify, and statically bundle pinned OpenSSL 3.5.7
+`pkg-config`. To download, verify, and statically bundle pinned OpenSSL 4.1.0
 instead (requires Perl), set `OPENSSL_MODE=bundled`:
 
 ```sh
@@ -410,7 +410,7 @@ local extension = require "my.libuv_extension"
 ### llhttp, SQLite, and OpenSSL
 
 `titan.http` and `titan.sqlite3` always bundle pinned private builds of llhttp
-9.4.3 and SQLite 3.53.4 inside `titan.so` and `titan.a`. OpenSSL defaults to
+9.4.4 and SQLite 3.54.1 inside `titan.so` and `titan.a`. OpenSSL defaults to
 system OpenSSL 3.0+ and supports [Bundled OpenSSL](#bundled-openssl).
 
 ## Uninstalling

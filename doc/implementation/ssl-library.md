@@ -339,7 +339,7 @@ TLS-specific build facts live in the `Makefile` OpenSSL variables:
 - `OPENSSL_MODE=system` (the default) requires `pkg-config` metadata for
   OpenSSL `OPENSSL_MIN_VERSION` (3.0.0) or newer, checked with
   `--atleast-version`.
-- `OPENSSL_MODE=bundled` downloads OpenSSL `OPENSSL_VERSION` (3.5.7), verifies
+- `OPENSSL_MODE=bundled` downloads OpenSSL `OPENSSL_VERSION` (4.1.0), verifies
   `OPENSSL_SHA256` before extraction, and builds static PIC `libssl.a` and
   `libcrypto.a` with `--api=3.0`. They are private provider payload, not
   installed runtime-SDK archives.

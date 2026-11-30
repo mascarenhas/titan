@@ -41,12 +41,12 @@ local STDLIB_ROOTS = {
 local LPEGLABEL_INCLUDE =
     "-I" .. lfs.currentdir() .. "/vendor/lpeglabel"
 local LLHTTP_NATIVE_INCLUDE =
-    "-I" .. lfs.currentdir() .. "/llhttp-release-v9.4.3/include"
+    "-I" .. lfs.currentdir() .. "/llhttp-release-v9.4.4/include"
 local SQLITE3_NATIVE_INCLUDE =
-    "-I" .. lfs.currentdir() .. "/sqlite-autoconf-3530400"
+    "-I" .. lfs.currentdir() .. "/sqlite-autoconf-3540100"
 local BUNDLED_OPENSSL_INCLUDES = table.concat({
     "-I" .. lfs.currentdir() .. "/openssl-build/include",
-    "-I" .. lfs.currentdir() .. "/openssl-3.5.7/include",
+    "-I" .. lfs.currentdir() .. "/openssl-4.1.0/include",
     "-DOPENSSL_API_COMPAT=30000",
 }, " ")
 local HTTP_SSL_BUNDLED_PAYLOAD = table.concat({
@@ -2471,21 +2471,21 @@ printf '%s/%s\n' "$directory" "$object"
         end)
 
     it("pins the private llhttp and OpenSSL build inputs", function()
-        assert.same({ "9.4.3" }, makefile_words("LLHTTP_VERSION"))
+        assert.same({ "9.4.4" }, makefile_words("LLHTTP_VERSION"))
         assert.same({
-            "1eb813c7437b31a87496a1cd3ed79f00746720f5e7e29c79b42c02cb69f36c39",
+            "5600adb1498f82a9c719b8eb19310021737388e0d92362a6d47be532710d3c96",
         }, makefile_words("LLHTTP_SHA256"))
         assert.same({ "llhttp.c", "http.c", "api.c" },
             makefile_words("LLHTTP_SOURCE_NAMES"))
         assert.same({ "-std=c99", "-fPIC", "-fvisibility=hidden" },
             makefile_words("LLHTTP_CFLAGS"))
-        assert.same({ "3.5.7" }, makefile_words("OPENSSL_VERSION"))
+        assert.same({ "4.1.0" }, makefile_words("OPENSSL_VERSION"))
         assert.same({ "3.0.0" }, makefile_words("OPENSSL_MIN_VERSION"))
         assert.same({
-            "a8c0d28a529ca480f9f36cf5792e2cd21984552a3c8e4aa11a24aa31aeac98e8",
+            "50c17baf54cb008f6ce42d50deb4b28050a1aad711636cabd4b241c7e90cc2fd",
         }, makefile_words("OPENSSL_SHA256"))
         assert.same({
-            "--api=3.0", "no-shared", "no-pinshared", "no-atexit",
+            "--api=3.0", "no-shared", "no-pinshared",
             "no-apps", "no-tests", "no-docs", "no-legacy", "no-comp",
             "no-dso", "no-module", "no-quic", "no-zlib", "no-zstd",
             "no-brotli", "no-autoload-config",
@@ -2538,10 +2538,10 @@ printf '%s/%s\n' "$directory" "$object"
     end)
 
     it("pins the serialized SQLite amalgamation build inputs", function()
-        assert.same({ "3.53.4" }, makefile_words("SQLITE3_VERSION"))
-        assert.same({ "3530400" }, makefile_words("SQLITE3_RELEASE"))
+        assert.same({ "3.54.1" }, makefile_words("SQLITE3_VERSION"))
+        assert.same({ "3540100" }, makefile_words("SQLITE3_RELEASE"))
         assert.same({
-            "0e9483900e92cd5de8fd48d16bf9200145a61f7fd5be542a5ac81d8a9516eb9c",
+            "926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e",
         }, makefile_words("SQLITE3_SHA256"))
         assert.same({
             "-std=c99", "-fPIC", "-fvisibility=hidden", "-DSQLITE_THREADSAFE=1",
@@ -2563,7 +2563,7 @@ printf '%s/%s\n' "$directory" "$object"
         local tested, test_error = pcall(function()
             write_file(source, [[#include "sqlite3.h"
 int main(void) {
-    return sqlite3_threadsafe() != 1 || sqlite3_libversion_number() != 3053004;
+    return sqlite3_threadsafe() != 1 || sqlite3_libversion_number() != 3054001;
 }
 ]])
             local argv = compiler_argv("-std=c99", SQLITE3_NATIVE_INCLUDE,
@@ -4005,7 +4005,7 @@ int main(void) {
         write_file(fake_pkg_config, [[#!/bin/sh
 case "$1" in
     --exists|--atleast-version=*) exit 0 ;;
-    --modversion) echo 3.5.7 ;;
+    --modversion) echo 4.1.0 ;;
     --cflags) echo "-I/opt/openssl/include -DOPENSSL_FAKE_PKG=1" ;;
     --libs) echo "-L/opt/openssl/lib -lssl -lcrypto" ;;
     *) echo "unexpected fake OpenSSL pkg-config arguments: $*" >&2; exit 2 ;;
@@ -6964,8 +6964,8 @@ printf '%s\n' "${schedule[@]}"
             assert.is_true(sanitizer_cache_index < sanitizer_build_index)
 
             for _, contract in ipairs({
-                'LLHTTP_VERSION: "9.4.3"',
-                'OPENSSL_VERSION: "3.5.7"',
+                'LLHTTP_VERSION: "9.4.4"',
+                'OPENSSL_VERSION: "4.1.0"',
                 "Cache bundled llhttp source and static build",
                 "Cache bundled SQLite amalgamation and static build",
                 "sqlite-autoconf-${{ env.SQLITE3_RELEASE }}.tar.gz",
@@ -7274,12 +7274,12 @@ printf '%s\n' "${schedule[@]}"
                 'e608fa93da57b6b4ec763b0018c53e64"',
                 'LIBUV_BUILD_PROFILE: "static-pic-debug-tests-off-' ..
                 'asan-ubsan-v2"',
-                'SANITIZER_LLHTTP_VERSION: "9.4.3"',
-                'SANITIZER_LLHTTP_SHA256: "1eb813c7437b31a87496a1cd3ed79f007' ..
-                '46720f5e7e29c79b42c02cb69f36c39"',
-                'SANITIZER_OPENSSL_VERSION: "3.5.7"',
-                'SANITIZER_OPENSSL_SHA256: "a8c0d28a529ca480f9f36cf5792e2cd2' ..
-                '1984552a3c8e4aa11a24aa31aeac98e8"',
+                'SANITIZER_LLHTTP_VERSION: "9.4.4"',
+                'SANITIZER_LLHTTP_SHA256: "5600adb1498f82a9c719b8eb193100217' ..
+                '37388e0d92362a6d47be532710d3c96"',
+                'SANITIZER_OPENSSL_VERSION: "4.1.0"',
+                'SANITIZER_OPENSSL_SHA256: "50c17baf54cb008f6ce42d50deb4b280' ..
+                '50a1aad711636cabd4b241c7e90cc2fd"',
                 "id: sanitizer-native-cache-key",
                 'lua_revision="$(git rev-parse HEAD:lua-5.5.1)"',
                 "sha256sum vendor/libuv/libuv-1.53.0-spawn-close.patch",

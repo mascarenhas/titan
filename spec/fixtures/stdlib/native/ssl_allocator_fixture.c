@@ -68,12 +68,19 @@ __attribute__((constructor)) static void install_probe(void) {
 }
 int titan_ssl_allocator_installed(void) { return installed; }
 /* Callback source locations are OpenSSL implementation details. These targeted
- * layout cases are verified against bundled 3.5.7 and system 3.5.9; other release
+ * layout cases are verified against bundled 4.1.0 and 3.5.7/3.5.9; other release
  * lines still exercise the location-independent first-allocation cases.
  */
 int titan_ssl_allocator_layout_supported(void) {
-    return OPENSSL_version_major() == 3 && OPENSSL_version_minor() == 5 &&
-           (OPENSSL_version_patch() == 7 || OPENSSL_version_patch() == 9);
+    if (OPENSSL_version_major() == 3 && OPENSSL_version_minor() == 5 &&
+        (OPENSSL_version_patch() == 7 || OPENSSL_version_patch() == 9)) {
+        return 1;
+    }
+    if (OPENSSL_version_major() == 4 && OPENSSL_version_minor() == 1 &&
+        OPENSSL_version_patch() == 0) {
+        return 2;
+    }
+    return 0;
 }
 void titan_ssl_allocator_arm(const char *file, int line, int ordinal) {
     pthread_mutex_lock(&gate);

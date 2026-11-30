@@ -427,12 +427,12 @@ describe("standalone-prefix source installation", function()
             "Converting regexes to Parsing Expression Grammars",
             "Marcelo Oikawa", "Ana Lucia de Moura",
             "lstrlib.c", "Lua 5.5.1",
-            "OpenSSL 3.5.7", "OPENSSL_MODE=system",
-            "llhttp 9.4.3", "Copyright Fedor Indutny, 2018",
-            "SQLite 3.53.4", "public domain",
+            "OpenSSL 4.1.0", "OPENSSL_MODE=system",
+            "llhttp 9.4.4", "Copyright Fedor Indutny, 2018",
+            "SQLite 3.54.1", "public domain",
             "LICENSES/libuv-LICENSE-extra", "LICENSES/libuv-tree-LICENSE",
             "LICENSES/libuv-inet-LICENSE", "Niels Provos", "Internet Systems Consortium",
-            "The Luvit Authors", "luv `1.52.1-0`",
+            "The Luvit Authors", "luv `1.53.0-1`",
             "## uwasi", "LICENSES/uwasi-LICENSE",
         }) do
             assert.truthy(notices:find(notice, 1, true), notice)

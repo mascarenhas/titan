@@ -27,12 +27,12 @@ cmake --build "$work/cmake" --target titan-native-libraries --parallel "${TITAN_
 cmake --install "$work/cmake" --component TitanNativeSDK
 case "$OPENSSL_MODE" in
   bundled)
-    mkdir -p "$work/openssl"
+    mkdir -p "$work/openssl/apps/include"
     if [[ ! -f $work/openssl/Makefile ]]; then
       (cd "$work/openssl"
         RC=llvm-windres CFLAGS="$NATIVE_CFLAGS" CPPFLAGS="$NATIVE_CPPFLAGS" \
-        LDFLAGS="$NATIVE_LDFLAGS" perl "$sources/openssl-3.5.7/Configure" mingw64 \
-          shared --api=3.0 no-pinshared no-atexit no-apps no-tests no-docs \
+        LDFLAGS="$NATIVE_LDFLAGS" perl "$sources/openssl-4.1.0/Configure" mingw64 \
+          shared --api=3.0 no-pinshared no-apps no-tests no-docs \
           no-legacy no-comp no-dso no-module no-quic no-zlib no-zstd no-brotli \
           no-autoload-config --prefix="$prefix" --openssldir="$prefix/ssl")
     fi
@@ -62,7 +62,7 @@ if [[ $OPENSSL_MODE == bundled || ! $openssl_prefix -ef $prefix ]]; then
   rm -rf "$prefix/include/openssl"
   if [[ $OPENSSL_MODE == bundled ]]; then
     mkdir -p "$prefix/include/openssl"
-    cp "$sources/openssl-3.5.7/include/openssl/"*.h \
+    cp "$sources/openssl-4.1.0/include/openssl/"*.h \
       "$work/openssl/include/openssl/"*.h "$prefix/include/openssl/"
   else
     cp -R "$openssl_prefix/include/openssl" "$prefix/include/"

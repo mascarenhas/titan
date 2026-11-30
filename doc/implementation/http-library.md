@@ -894,7 +894,7 @@ responses under `manual()`, and mismatched `Content-Length` failures.
 
 ## Native build and provider composition
 
-The Makefile pins llhttp 9.4.3 (`LLHTTP_VERSION`) and verifies its source
+The Makefile pins llhttp 9.4.4 (`LLHTTP_VERSION`) and verifies its source
 tarball. The three generated sources `llhttp.c`, `http.c`, and `api.c`
 (`LLHTTP_SOURCE_NAMES`) compile as hidden PIC objects in the private
 deterministic `llhttp-build/libtitan-llhttp.a`. Those three objects are the

@@ -24,7 +24,7 @@ sub capture {
     return $text;
 }
 my @target = ('--target=x86_64-w64-windows-gnu',
-    "-I$source/llhttp-release-v9.4.3/include", "-I$source/sqlite-autoconf-3530400");
+    "-I$source/llhttp-release-v9.4.4/include", "-I$source/sqlite-autoconf-3540100");
 my $fixture = 'spec/fixtures/windows/native_annotations.c';
 capture($clang, @target, '-std=c99', @cflags, '-Werror', '-c', $fixture, '-o', "$temporary/consumer.o");
 my $object = capture($readobj, '--symbols', '--coff-directives', "$temporary/consumer.o");

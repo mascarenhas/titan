@@ -102,12 +102,12 @@ LIBUV_BUILD_CFLAGS ?= $(TITAN_PROFILE_NATIVE_FLAGS)
 # dependency.  Release archives contain the generated C parser, so the build
 # needs neither Node.js nor npm and can preserve Titan's configured CC/AR/
 # RANLIB identity directly.
-LLHTTP_VERSION       := 9.4.3
+LLHTTP_VERSION       := 9.4.4
 LLHTTP_RELEASE_TAG   := release/v$(LLHTTP_VERSION)
 LLHTTP_SRC_DIR       := llhttp-release-v$(LLHTTP_VERSION)
 LLHTTP_TARBALL       := $(LLHTTP_SRC_DIR).tar.gz
 LLHTTP_URL           := https://github.com/nodejs/llhttp/archive/refs/tags/$(LLHTTP_RELEASE_TAG).tar.gz
-LLHTTP_SHA256        := 1eb813c7437b31a87496a1cd3ed79f00746720f5e7e29c79b42c02cb69f36c39
+LLHTTP_SHA256        := 5600adb1498f82a9c719b8eb19310021737388e0d92362a6d47be532710d3c96
 LLHTTP_EXTRACTED     := $(LLHTTP_SRC_DIR)/.titan-extracted
 LLHTTP_BUILD_DIR     := llhttp-build
 LLHTTP_SOURCE_NAMES  := llhttp.c http.c api.c
@@ -122,13 +122,13 @@ LLHTTP_BUILD_CFLAGS  ?=
 # SQLite is always private standard-provider payload. Use the official release
 # tarball's amalgamation directly; no configure/Tcl generation or system mode.
 # Its SHA-256 was checked against the official download page's SHA3-256:
-# 454e45f61c6bd75b7420e7190732dea03ce6639c63ada47bbc592f67fc340338.
-SQLITE3_VERSION       := 3.53.4
-SQLITE3_RELEASE       := 3530400
+# b6ced585c750916b1052667239a12c25a7ff34e7f06e1e6e01ecb0427657d9c4.
+SQLITE3_VERSION       := 3.54.1
+SQLITE3_RELEASE       := 3540100
 SQLITE3_SRC_DIR       := sqlite-autoconf-$(SQLITE3_RELEASE)
 SQLITE3_TARBALL       := $(SQLITE3_SRC_DIR).tar.gz
 SQLITE3_URL           := https://sqlite.org/2026/$(SQLITE3_TARBALL)
-SQLITE3_SHA256        := 0e9483900e92cd5de8fd48d16bf9200145a61f7fd5be542a5ac81d8a9516eb9c
+SQLITE3_SHA256        := 926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e
 SQLITE3_EXTRACTED     := $(SQLITE3_SRC_DIR)/.titan-extracted
 SQLITE3_BUILD_DIR     := sqlite3-build
 SQLITE3_SOURCES       := $(SQLITE3_SRC_DIR)/sqlite3.c
@@ -143,13 +143,13 @@ SQLITE3_BUILD_CFLAGS  ?=
 # reproducible and instrumented builds their own native payload. System mode
 # uses pkg-config for compilation/final linking and carries no host archive.
 OPENSSL_MODE          ?= system
-OPENSSL_VERSION       := 3.5.7
+OPENSSL_VERSION       := 4.1.0
 OPENSSL_MIN_VERSION   := 3.0.0
 OPENSSL_SRC_DIR       := openssl-$(OPENSSL_VERSION)
 OPENSSL_SRC_ABS       := $(abspath $(OPENSSL_SRC_DIR))
 OPENSSL_TARBALL       := $(OPENSSL_SRC_DIR).tar.gz
 OPENSSL_URL           := https://github.com/openssl/openssl/releases/download/openssl-$(OPENSSL_VERSION)/$(OPENSSL_TARBALL)
-OPENSSL_SHA256        := a8c0d28a529ca480f9f36cf5792e2cd21984552a3c8e4aa11a24aa31aeac98e8
+OPENSSL_SHA256        := 50c17baf54cb008f6ce42d50deb4b28050a1aad711636cabd4b241c7e90cc2fd
 OPENSSL_EXTRACTED     := $(OPENSSL_SRC_DIR)/.titan-extracted
 OPENSSL_BUILD_DIR     := openssl-build
 OPENSSL_BUILD_COMPLETE := $(OPENSSL_BUILD_DIR)/.titan-openssl-build-complete
@@ -161,7 +161,7 @@ OPENSSL_BUILD_CFLAGS  ?=
 OPENSSL_EXTRA_CONFIGURE_FLAGS ?=
 # Keep the embedded library self-contained and deterministic.  In particular,
 # no-pinshared is required when static libcrypto is embedded in titan.so.
-OPENSSL_CONFIGURE_FLAGS := --api=3.0 no-shared no-pinshared no-atexit \
+OPENSSL_CONFIGURE_FLAGS := --api=3.0 no-shared no-pinshared \
 	no-apps no-tests no-docs no-legacy no-comp no-dso no-module no-quic \
 	no-zlib no-zstd no-brotli no-autoload-config \
 	$(OPENSSL_EXTRA_CONFIGURE_FLAGS)
@@ -976,7 +976,7 @@ $(OPENSSL_EXTRACTED): $(OPENSSL_TARBALL)
 
 $(OPENSSL_BUILD_COMPLETE): $(OPENSSL_EXTRACTED)
 	@$(MAKE) --no-print-directory check-openssl-tools
-	@mkdir -p "$(OPENSSL_BUILD_DIR)"
+	@mkdir -p "$(OPENSSL_BUILD_DIR)/apps/include"
 	@echo "==> Configuring OpenSSL $(OPENSSL_VERSION) (static, PIC, private)"
 	cd "$(OPENSSL_BUILD_DIR)" && \
 	  CC=$(call make_shell_quote,$(CC)) \

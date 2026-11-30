@@ -9,13 +9,13 @@ set(LIBUV_BUILD_SHARED ON CACHE BOOL "" FORCE)
 set(LLHTTP_BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
 set(LLHTTP_BUILD_STATIC_LIBS OFF CACHE BOOL "" FORCE)
 add_subdirectory("${TITAN_SOURCE_ROOT}/libuv-v1.53.0" libuv EXCLUDE_FROM_ALL)
-add_subdirectory("${TITAN_SOURCE_ROOT}/llhttp-release-v9.4.3" llhttp EXCLUDE_FROM_ALL)
+add_subdirectory("${TITAN_SOURCE_ROOT}/llhttp-release-v9.4.4" llhttp EXCLUDE_FROM_ALL)
 set_target_properties(uv PROPERTIES RUNTIME_OUTPUT_NAME uv-1 ARCHIVE_OUTPUT_NAME uv)
 set_target_properties(llhttp_shared PROPERTIES RUNTIME_OUTPUT_NAME llhttp-9.4 ARCHIVE_OUTPUT_NAME llhttp)
 target_compile_definitions(llhttp_shared PRIVATE TITAN_LLHTTP_BUILD_DLL)
 
-add_library(sqlite3 SHARED "${TITAN_SOURCE_ROOT}/sqlite-autoconf-3530400/sqlite3.c")
-target_include_directories(sqlite3 PUBLIC "${TITAN_SOURCE_ROOT}/sqlite-autoconf-3530400")
+add_library(sqlite3 SHARED "${TITAN_SOURCE_ROOT}/sqlite-autoconf-3540100/sqlite3.c")
+target_include_directories(sqlite3 PUBLIC "${TITAN_SOURCE_ROOT}/sqlite-autoconf-3540100")
 target_compile_definitions(sqlite3 PRIVATE TITAN_SQLITE_BUILD_DLL SQLITE_THREADSAFE=1)
 set_target_properties(sqlite3 PROPERTIES RUNTIME_OUTPUT_NAME sqlite3-0 ARCHIVE_OUTPUT_NAME sqlite3)
 
@@ -34,8 +34,8 @@ install(TARGETS uv llhttp_shared sqlite3
   RUNTIME DESTINATION bin COMPONENT TitanNativeSDK
   ARCHIVE DESTINATION lib COMPONENT TitanNativeSDK)
 install(FILES "${TITAN_SOURCE_ROOT}/libuv-v1.53.0/include/uv.h"
-  "${TITAN_SOURCE_ROOT}/llhttp-release-v9.4.3/include/llhttp.h"
-  "${TITAN_SOURCE_ROOT}/sqlite-autoconf-3530400/sqlite3.h"
+  "${TITAN_SOURCE_ROOT}/llhttp-release-v9.4.4/include/llhttp.h"
+  "${TITAN_SOURCE_ROOT}/sqlite-autoconf-3540100/sqlite3.h"
   DESTINATION include COMPONENT TitanNativeSDK)
 install(DIRECTORY "${TITAN_SOURCE_ROOT}/libuv-v1.53.0/include/uv"
   DESTINATION include COMPONENT TitanNativeSDK FILES_MATCHING PATTERN "*.h")
