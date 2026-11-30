@@ -1168,7 +1168,7 @@ int titan_sdk_headers(void) { return LUA_VERSION_NUM + SQLITE_VERSION_NUMBER; }
         local assets = browserlink.sdk_assets({ titan_bin = "sdk", libtitan = "sdk/libtitan.a",
             sdk_digests = "sdk/sdk-digests" })
         for _, key in ipairs({ "factory", "loader", "runner", "runner_module", "node_worker", "page",
-                "vfs", "sql", "storage_worker", "process" }) do
+                "vfs", "sql", "storage_worker", "process", "threads" }) do
             derived[#derived + 1] = "titan-runtime/browser/" .. assets[key]:match("[^/\\]+$")
         end
         -- `make browser-sdk` builds the SDK's SQLite service from this source.

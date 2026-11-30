@@ -638,7 +638,7 @@ inventory records their absent members.
 
 `titan.thread` composes its browser main `titan/thread/thread.browser.titan`
 with `channel.browser.titan`, `spawn.browser.titan`, `wire.browser.titan`,
-shared `group.titan`, and `browser.h`, delivering all 52 public members over
+shared `group.titan`, and `thread.browser.h`, delivering all 52 public members over
 the link-gated `SharedArrayBuffer` / Web Worker host runtime
 ([browser thread implementation](thread-library.md#browser-implementation)).
 
@@ -987,7 +987,7 @@ inventory is the authority for each member.
 | `lua` | yes, from its shared main and browser contributors | `dofile`, `Lua:run_async`, `Lua:run_async_from_loader` | `lua.tests` (portable loading, searcher, preload, synchronous state and browser stock-library cases) | none | none |
 | `http` | yes, from its shared main, `headers.titan`, `options.titan`, and the browser contributor `client.browser.titan` | `ClientResponse:take_upgrade`, `Exchange`, `Handler`, `Request`, `Response`, `Server`, `UpgradedStream`, `listen`, `listen_tls`, `request_upgrade_on` | `http.tests` (portable header, request-option, fail-fast validation and `lua.new()` refusal cases; socket, server and TLS contributors are `.native.titan`); `http.browser_tests` in the [live network harness](#the-live-browser-network-harness) | none | none |
 | `websocket` | yes, from its browser main `websocket.browser.titan`, the shared `types.titan` and `utf8.titan`, and the browser contributor `client.browser.titan` | `AcceptOptions`, `accept`, `Connection:ping`, `Connection:to_transfer_payload`, `Connection.from_transfer_payload`, `Connection.discard_transfer_payload` | `websocket.tests` (portable `DialOptions`, UTF-8 and fail-fast cases; socket, server and transfer contributors are `.native.titan`); `websocket.browser_tests` in the [live network harness](#the-live-browser-network-harness) | none | none |
-| `thread` | yes, from `titan/thread/*.browser.titan`, shared `group.titan`, and `browser.h` (all 52 members) | none | `thread.tests` (run under `--cross-origin-isolated` by `spec/coder/browser_thread_spec.lua`, plus cross-engine `spec/browser/thread.test.mjs`) | reads image identity tag and 128-bit `capKey`, installs `_TITAN_THREAD_BOOTSTRAP`, registers channel resources and cross-worker transfer provider | `channel_retain_sender_native`, `channel_retain_receiver_native`, `channel_release_sender_native`, `channel_release_receiver_native` |
+| `thread` | yes, from `titan/thread/*.browser.titan`, shared `group.titan`, and `thread.browser.h` (all 52 members) | none | `thread.tests` (run under `--cross-origin-isolated` by `spec/coder/browser_thread_spec.lua`, plus cross-engine `spec/browser/thread.test.mjs`) | reads image identity tag and 128-bit `capKey`, installs `_TITAN_THREAD_BOOTSTRAP`, registers channel resources and cross-worker transfer provider | `channel_retain_sender_native`, `channel_retain_receiver_native`, `channel_release_sender_native`, `channel_release_receiver_native` |
 
 The table (together with `fs` and `sqlite3`) covers all twenty-three shared
 browser modules (17 complete and 6 subsets: 991 public provider declarations—

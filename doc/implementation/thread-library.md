@@ -9,7 +9,7 @@ The user-facing contract is in the
 - `spawn.native.titan` / `spawn.browser.titan`: `Thread<|R|>`, `spawn` through `spawn_five`, worker bootstrap, cancellation, `Thread:join()`, native-retirement callbacks, and the `Thread:task()` proxy.
 - `wire.browser.titan`: browser-only `TWP\x02` wire packet codec and strictly `ffi.malloc`-owned ingress helpers.
 - `group.titan`: shared across native and browser — `Group`, `group`, membership, admission queues, and `Group:wait()`.
-- `native.h` / `browser.h`: native C structs (`titan_thread_message`, `titan_thread_waiter`, `titan_thread_channel`, `titan_thread_control`) and browser wire/status constants plus the 14 `TITAN_WASM_IMPORT("titan_browser_thread_*")` declarations.
+- `native.h` / `thread.browser.h`: native C structs (`titan_thread_message`, `titan_thread_waiter`, `titan_thread_channel`, `titan_thread_control`) and browser wire/status constants plus the 14 `TITAN_WASM_IMPORT("titan_browser_thread_*")` declarations.
 
 ## Layering and cross-thread primitives
 
@@ -513,7 +513,7 @@ an admitted child; the same `Thread` and slot persist across setup failures.
 
 ## Browser implementation
 
-On `--target browser`, `titan.thread` compiles `thread.browser.titan`, `channel.browser.titan`, `spawn.browser.titan`, `wire.browser.titan`, shared `group.titan`, and `browser.h` with **zero** authored runtime `.c` files, `TITAN_ABI_VERSION = "2"` unchanged, and `lua-5.5.1` untouched. `register_thread_bootstrap()` in `spawn.browser.titan` makes five `lua_*` calls (`lua_gettop`, `lua_settop`, `lua_checkstack`, `lua_pushtvalue`, `lua_setfield`) to install `child_thread_bootstrap` at `LUA_REGISTRYINDEX["_TITAN_THREAD_BOOTSTRAP"]`, which the generated `titan_browser_thread_entry` invokes inside each child Worker.
+On `--target browser`, `titan.thread` compiles `thread.browser.titan`, `channel.browser.titan`, `spawn.browser.titan`, `wire.browser.titan`, shared `group.titan`, and `thread.browser.h` with **zero** authored runtime `.c` files, `TITAN_ABI_VERSION = "2"` unchanged, and `lua-5.5.1` untouched. `register_thread_bootstrap()` in `spawn.browser.titan` makes five `lua_*` calls (`lua_gettop`, `lua_settop`, `lua_checkstack`, `lua_pushtvalue`, `lua_setfield`) to install `child_thread_bootstrap` at `LUA_REGISTRYINDEX["_TITAN_THREAD_BOOTSTRAP"]`, which the generated `titan_browser_thread_entry` invokes inside each child Worker.
 
 ### `TWP\x02` wire framing and malloc-owned ingress
 

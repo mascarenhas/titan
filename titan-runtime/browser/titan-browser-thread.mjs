@@ -32,7 +32,7 @@ const POISON_WORKER_LOSS = 2;
 const POISON_FORCE_DISPOSE = 3;
 const POISON_HOST_FAULT = 4;
 
-// Return codes shared with titan/thread/browser.h.
+// Return codes shared with titan/thread/thread.browser.h.
 const RC_OK = 0;
 const RC_BUSY = 1;
 const RC_CLOSED = 2;
@@ -1435,7 +1435,7 @@ class BrowserThreads {
     return true;
   }
 
-  // Host Wasm imports for titan/thread/browser.h (14 reviewed env.titan_browser_thread_* rows).
+  // Host Wasm imports for titan/thread/thread.browser.h (14 reviewed env.titan_browser_thread_* rows).
   imports(context) {
     this.context = context;
     if (!this.isWorker) this.ensureArena();

@@ -2946,7 +2946,7 @@ int main(void) {
                 "titan/thread/group.titan", "titan/thread/spawn.native.titan", "titan/thread/spawn.browser.titan",
                 "titan/thread/wire.browser.titan",
             }, makefile_words("THREAD_TITAN_SOURCES"))
-            assert.same({ "titan/thread/native.h", "titan/thread/browser.h" },
+            assert.same({ "titan/thread/native.h", "titan/thread/thread.browser.h" },
                 makefile_words("THREAD_TITAN_HEADERS"))
             assert.same({
                 "titan/async/async.titan",
