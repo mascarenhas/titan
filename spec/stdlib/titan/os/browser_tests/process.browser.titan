@@ -1,0 +1,547 @@
+-- Browser virtual-process test entries for os.browser_tests (driven by
+-- os-streams.mjs and spec/browser/os-process.test.mjs).
+
+local strings = import "string"
+
+local function drain_input(s: system.InputStream): string
+  const writer = strings.writer()
+  defer writer:close()
+  for chunk in s:read do
+    writer:write(chunk)
+  end
+  return writer:drain()
+end
+
+local function drain_input_counted(s: system.InputStream): (integer, string)
+  const writer = strings.writer()
+  defer writer:close()
+  local chunks = 0
+  for chunk in s:read do
+    chunks = chunks + 1
+    writer:write(chunk)
+  end
+  return chunks, writer:drain()
+end
+
+local function proc_basic_pipes(...: Value): Value
+  const bin = text_of(...[1])
+  const payload = "head\0middle\r\n\255tail"
+  system.setenv("TITAN_PARENT_ENV", "from-parent")
+  defer system.unsetenv("TITAN_PARENT_ENV")
+
+  -- Echo + binary fidelity + pipe metadata + transfer rejection + is_running + wait cache.
+  const proc = system.spawn(bin, {"echo"},
+    system.with_stdin, system.with_stdout, system.with_stderr,
+    system.with_env("TITAN_CHILD_ENV", "override=1"))
+  const pin? = proc.stdin
+  const pout? = proc.stdout
+  const perr? = proc.stderr
+  test.assert(pin ~= nil and pout ~= nil and perr ~= nil, "captured streams missing")
+  defer pin:close()
+  defer pout:close()
+  defer perr:close()
+
+  test.assert(proc:is_running(), "newly spawned Process should be running")
+  test.assert(pin:kind() == "pipe" and not pin:is_tty(), "captured stdin metadata mismatch")
+  test.assert(pout:kind() == "pipe" and not pout:is_tty(), "captured stdout metadata mismatch")
+  test.assert(perr:kind() == "pipe" and not perr:is_tty(), "captured stderr metadata mismatch")
+  expect_operation(function () pin:shutdown() end, "stdio.shutdown", "ENOTSUP")
+  expect_text(function () pin:to_transfer_payload() end,
+    "captured process pipes cannot be transferred on the browser target")
+  expect_text(function () pout:to_transfer_payload() end,
+    "captured process pipes cannot be transferred on the browser target")
+
+  pin:write("")
+  pin:write(payload)
+  pin:close()
+  pin:close() -- idempotent
+  expect_text(function () pin:write("after") end, "OutputStream is closed")
+
+  const out_text, err_text = async.all_two(
+    async.run<|string, value|>(function (): string return drain_input(pout) end),
+    async.run<|string, value|>(function (): string return drain_input(perr) end))
+  const status = proc:wait()
+  const status2 = proc:wait()
+  test.assert(status.code == 0 and status.signal == nil and status.signal_number == 0,
+    "echo child exit status mismatch")
+  test.assert(status2.code == 0 and status2.signal == nil and status2.signal_number == 0,
+    "cached wait status mismatch")
+  test.assert(not proc:is_running(), "exited Process still reported running")
+  test.assert(out_text == payload, "echo stdout binary payload mismatch")
+  test.assert(err_text == "", "echo stderr was non-empty")
+
+  -- Inspect args, env, cwd, exit code, and read_until.
+  const insp = system.spawn(bin, {"inspect", "alpha", "beta 東京"},
+    system.with_env("TITAN_CHILD_ENV", "override-val"),
+    system.with_env("TITAN_PARENT_ENV", "child-only"))
+  const iin? = insp.stdin
+  const iout? = insp.stdout
+  const ierr? = insp.stderr
+  test.assert(iin ~= nil and iout ~= nil and ierr ~= nil, "inspect streams missing")
+  defer iin:close()
+  defer iout:close()
+  defer ierr:close()
+  iin:close()
+  const line1? = iout:read_until("\n", true)
+  const line2? = iout:read_until("\n", true)
+  const line3? = iout:read_until("\n", true)
+  const line4? = iout:read_until("\n", true)
+  const line5? = iout:read_until("\n", true)
+  const rest? = iout:read()
+  const serr = drain_input(ierr)
+  const istatus = insp:wait()
+  test.assert(istatus.code == 7 and istatus.signal == nil and istatus.signal_number == 0,
+    "inspect exit code mismatch")
+  test.assert(line1 == "args:" .. bin .. "|inspect|alpha|beta 東京", "args mismatch: " .. (line1 or "nil"))
+  test.assert(line2 == "env_child:override-val", "child env mismatch: " .. (line2 or "nil"))
+  test.assert(line3 == "env_parent:child-only", "overridden parent env mismatch: " .. (line3 or "nil"))
+  test.assert(line4 == "cwd:/", "cwd mismatch: " .. (line4 or "nil"))
+  test.assert(line5 == "stderr_marker", "line5 mismatch: " .. (line5 or "nil"))
+  test.assert(rest == nil, "unexpected trailing stdout")
+  test.assert(serr == "diag-from-inspect\n", "inspect stderr mismatch: " .. serr)
+  test.assert(system.getenv("TITAN_PARENT_ENV") == "from-parent", "with_env mutated parent env")
+  test.assert(system.getenv("TITAN_CHILD_ENV") == nil, "with_env leaked into parent env")
+
+  return Value.is_boolean(true)
+end
+
+local function proc_merged_output(...: Value): Value
+  const bin = text_of(...[1])
+  const proc = system.spawn(bin, {"merge"}, system.with_stdin, system.with_merged_output)
+  const pin? = proc.stdin
+  const pout? = proc.stdout
+  const perr? = proc.stderr
+  test.assert(pin ~= nil and pout ~= nil and perr ~= nil, "merged streams missing")
+  test.assert(pout == perr, "with_merged_output did not share one InputStream instance")
+  defer pin:close()
+  defer pout:close()
+  pin:close()
+  const merged = drain_input(pout)
+  const status = proc:wait()
+  test.assert(status.code == 0 and status.signal == nil and status.signal_number == 0,
+    "merge child exit mismatch")
+  test.assert(strings.find(merged, "OUT:chunk-1\n") ~= nil, "missing merged stdout 1")
+  test.assert(strings.find(merged, "ERR:chunk-1\n") ~= nil, "missing merged stderr 1")
+  test.assert(strings.find(merged, "OUT:chunk-2\n") ~= nil, "missing merged stdout 2")
+  test.assert(strings.find(merged, "ERR:chunk-2\n") ~= nil, "missing merged stderr 2")
+  test.assert(#merged > 70000, "merged stress payload was truncated")
+  pout:close()
+  perr:close() -- idempotent on shared stream
+  test.assert(pout:read() == nil, "closed merged stream did not return nil")
+  return Value.is_boolean(true)
+end
+
+local function proc_parent_stdio(...: Value): Value
+  const bin = text_of(...[1])
+  local extra = ""
+  if #... >= 2 then
+    case ...[2]
+    when is_string(mode) then extra = mode
+    else
+    end
+  end
+  const args: {string} = {"parent-io"}
+  if #extra > 0 then args[#args + 1] = extra end
+  const proc = system.spawn(bin, args,
+    system.with_parent_stdin, system.with_parent_stdout, system.with_parent_stderr)
+  test.assert(proc.stdin == nil and proc.stdout == nil and proc.stderr == nil,
+    "with_parent_* should leave Process stream fields nil")
+  const status = proc:wait()
+  test.assert(status.code == 0 and status.signal == nil and status.signal_number == 0,
+    "parent-io child exit mismatch")
+  -- Shared parent streams must remain open after child exit.
+  system.stdout:write("parent-after-child\n")
+  system.stderr:write("parent-err-after-child\n")
+  return Value.is_boolean(true)
+end
+
+local function proc_kill_signals(...: Value): Value
+  const bin = text_of(...[1])
+
+  -- 1. Cooperative signal trapped via onSignal -> custom integer exit code.
+  const trapped = system.spawn(bin, {"signal-trap"})
+  const tin? = trapped.stdin
+  const tout? = trapped.stdout
+  const terr? = trapped.stderr
+  test.assert(tin ~= nil and tout ~= nil and terr ~= nil, "trapped streams missing")
+  defer tin:close()
+  defer tout:close()
+  defer terr:close()
+  const ready1? = tout:read_until("\n", true)
+  test.assert(ready1 == "ready", "signal-trap did not signal ready")
+  expect_text(function () trapped:kill("bogus") end, "unsupported process signal name 'bogus'")
+  trapped:kill("term")
+  const tmsg = drain_input(tout)
+  const tstatus = trapped:wait()
+  test.assert(tstatus.code == 42 and tstatus.signal == nil and tstatus.signal_number == 0,
+    "trapped term status mismatch")
+  test.assert(tmsg == "caught:term:15\n", "trapped message mismatch: " .. tmsg)
+  expect_text(function () trapped:kill("term") end, "cannot signal an exited Process")
+
+  -- 2. Cooperative signal unhandled abort -> ExitStatus(0, "int", 2).
+  const aborted = system.spawn(bin, {"signal-abort"})
+  const ain? = aborted.stdin
+  const aout? = aborted.stdout
+  const aerr? = aborted.stderr
+  test.assert(ain ~= nil and aout ~= nil and aerr ~= nil, "aborted streams missing")
+  defer ain:close()
+  defer aout:close()
+  defer aerr:close()
+  const ready2? = aout:read_until("\n", true)
+  test.assert(ready2 == "ready", "signal-abort did not signal ready")
+  aborted:kill("int")
+  const astatus = aborted:wait()
+  test.assert(astatus.code == 0 and astatus.signal == "int" and astatus.signal_number == 2,
+    "unhandled abort status mismatch")
+
+  -- 3. Preemptive hard kill("kill") on infinite CPU loop while(true){}.
+  const spinner = system.spawn(bin, {"spin-forever"})
+  const sin? = spinner.stdin
+  const sout? = spinner.stdout
+  const serr? = spinner.stderr
+  test.assert(sin ~= nil and sout ~= nil and serr ~= nil, "spinner streams missing")
+  defer sin:close()
+  defer sout:close()
+  defer serr:close()
+  const ready3? = sout:read_until("\n", true)
+  test.assert(ready3 == "spinning", "spinner did not start")
+  spinner:kill("kill")
+  const kstatus = spinner:wait()
+  test.assert(kstatus.code == 0 and kstatus.signal == "kill" and kstatus.signal_number == 9,
+    "hard kill status mismatch")
+  test.assert(not spinner:is_running(), "hard-killed process still running")
+  return Value.is_boolean(true)
+end
+
+local function proc_buffer_aliasing(...: Value): Value
+  const bin = text_of(...[1])
+  const proc = system.spawn(bin, {"buffer-aliasing"})
+  const pin? = proc.stdin
+  const pout? = proc.stdout
+  const perr? = proc.stderr
+  test.assert(pin ~= nil and pout ~= nil and perr ~= nil, "aliasing streams missing")
+  defer pin:close()
+  defer pout:close()
+  defer perr:close()
+  pin:close()
+  const out = drain_input(pout)
+  const err = drain_input(perr)
+  const status = proc:wait()
+  test.assert(status.code == 0, "buffer-aliasing failed: " .. err)
+  test.assert(out == "hi|SUBARRAY_SLICE_OK|DEDICATED_OK", "buffer-aliasing payload mismatch: " .. out)
+  return Value.is_boolean(true)
+end
+
+local function proc_credit_boundaries(...: Value): Value
+  const bin = text_of(...[1])
+  const mode = text_of(...[2])
+
+  if mode == "child-to-parent" then
+    -- 0 B, 65536 B non-blocking before reader starts, 65537 B, 4 MiB, 2000 x 1 B.
+    -- 1. 0 B + 65536 B: child finishes writing and exits BEFORE Titan calls stdout:read()!
+    const p64 = system.spawn(bin, {"credit-write", "65536"})
+    const p64in? = p64.stdin
+    const p64out? = p64.stdout
+    const p64err? = p64.stderr
+    test.assert(p64in ~= nil and p64out ~= nil and p64err ~= nil, "p64 streams missing")
+    defer p64in:close()
+    defer p64out:close()
+    defer p64err:close()
+    p64in:close()
+    const st64 = p64:wait()
+    test.assert(st64.code == 0, "65536 B write should finish without waiting for reader")
+    const data64 = drain_input(p64out)
+    test.assert(#data64 == 65536, "65536 B payload length mismatch: " .. #data64)
+
+    -- 2. 65537 B: child must suspend at 65536 B until Titan starts reading.
+    const p64p = system.spawn(bin, {"credit-write", "65537"})
+    const p64pin? = p64p.stdin
+    const p64pout? = p64p.stdout
+    const p64perr? = p64p.stderr
+    test.assert(p64pin ~= nil and p64pout ~= nil and p64perr ~= nil, "p64p streams missing")
+    defer p64pin:close()
+    defer p64pout:close()
+    defer p64perr:close()
+    p64pin:close()
+    const err64p? = p64perr:read_until("\n", true)
+    test.assert(err64p == "zero-ok|paused",
+      "65537 B write did not pause at 65536 B: " .. (err64p or "nil"))
+    const data64p = drain_input(p64pout)
+    const st64p = p64p:wait()
+    test.assert(st64p.code == 0 and #data64p == 65537,
+      "65537 B credit test mismatch: len=" .. #data64p)
+
+    -- 3. 4 MiB streaming write with deterministic byte pattern.
+    const p4m = system.spawn(bin, {"credit-write", "4194304"})
+    const p4min? = p4m.stdin
+    const p4mout? = p4m.stdout
+    const p4merr? = p4m.stderr
+    test.assert(p4min ~= nil and p4mout ~= nil and p4merr ~= nil, "p4m streams missing")
+    defer p4min:close()
+    defer p4mout:close()
+    defer p4merr:close()
+    p4min:close()
+    const chunks4m, data4m = drain_input_counted(p4mout)
+    const st4m = p4m:wait()
+    test.assert(st4m.code == 0 and #data4m == 4194304 and chunks4m >= 256,
+      "4 MiB streaming mismatch: len=" .. #data4m .. " chunks=" .. chunks4m)
+    test.assert(strings.byte(data4m, 1) == 0 and strings.byte(data4m, 4194304) == 255,
+      "4 MiB boundary byte mismatch")
+
+    -- 4. 2000 x 1-byte writes verifying WINDOW_FRAMES = 256 cap.
+    const pf = system.spawn(bin, {"credit-frames", "2000"})
+    const pfin? = pf.stdin
+    const pfout? = pf.stdout
+    const pferr? = pf.stderr
+    test.assert(pfin ~= nil and pfout ~= nil and pferr ~= nil, "pf streams missing")
+    defer pfin:close()
+    defer pfout:close()
+    defer pferr:close()
+    pfin:close()
+    const errf? = pferr:read_until("\n", true)
+    test.assert(errf == "frame-paused:256",
+      "2000x1B write did not pause at 256 frames: " .. (errf or "nil"))
+    const chunksf, dataf = drain_input_counted(pfout)
+    const stf = pf:wait()
+    test.assert(stf.code == 0 and #dataf == 2000 and chunksf == 2000,
+      "2000x1B frame-cap mismatch: len=" .. #dataf .. " chunks=" .. chunksf)
+    return Value.is_boolean(true)
+  end
+
+  -- Parent-to-child stdin credit bounds: 0 B, 65536 B, 65537 B, 2000 x 1 B.
+  const pe = system.spawn(bin, {"echo"})
+  const pein? = pe.stdin
+  const peout? = pe.stdout
+  const peerr? = pe.stderr
+  test.assert(pein ~= nil and peout ~= nil and peerr ~= nil, "pe streams missing")
+  defer pein:close()
+  defer peout:close()
+  defer peerr:close()
+  const payload = strings.rep("x", 65537)
+  const writer_task = async.run<|nil, value|>(function (): nil
+    pein:write("")
+    pein:write(payload)
+    for _ = 1, 2000 do
+      pein:write("z")
+    end
+    pein:close()
+    return nil
+  end)
+  const echoed = drain_input(peout)
+  async.join(writer_task)
+  const ste = pe:wait()
+  test.assert(ste.code == 0 and #echoed == 67537,
+    "parent-to-child stdin credit mismatch: len=" .. #echoed)
+  return Value.is_boolean(true)
+end
+
+local function proc_half_close_and_locked_writers(...: Value): Value
+  const bin = text_of(...[1])
+
+  -- 1. Early proc.stdout:close() wakes credit-blocked 100 MiB child writer with EPIPE.
+  const pbig = system.spawn(bin, {"big-writer"})
+  const pbin? = pbig.stdin
+  const pbout? = pbig.stdout
+  const pberr? = pbig.stderr
+  test.assert(pbin ~= nil and pbout ~= nil and pberr ~= nil, "big-writer streams missing")
+  defer pbin:close()
+  defer pbout:close()
+  defer pberr:close()
+  pbin:close()
+  const first? = pbout:read()
+  test.assert(first ~= nil and #first > 0, "big-writer produced no initial chunk")
+  pbout:close()
+  const berr = drain_input(pberr)
+  const bst = pbig:wait()
+  test.assert(bst.code == 0 and berr == "caught:EPIPE",
+    "early stdout:close did not wake child with EPIPE: code=" .. bst.code .. " err=" .. berr)
+
+  -- 2. Early child stdin.cancel() wakes credit-blocked parent proc.stdin:write() with EPIPE.
+  const pc = system.spawn(bin, {"early-stdin-cancel"})
+  const pcin? = pc.stdin
+  const pcout? = pc.stdout
+  const pcerr? = pc.stderr
+  test.assert(pcin ~= nil and pcout ~= nil and pcerr ~= nil, "early-cancel streams missing")
+  defer pcin:close()
+  defer pcout:close()
+  defer pcerr:close()
+  const huge = strings.rep("A", 200000)
+  expect_operation(function () pcin:write(huge) end, "stdio.write", "EPIPE")
+  expect_operation(function () pcin:write("") end, "stdio.write", "EPIPE")
+  const cst = pc:wait()
+  test.assert(cst.code == 0, "early-stdin-cancel exit mismatch")
+
+  -- 3. Locked writer left open on normal return -> transport EOF & exit settle cleanly.
+  const pl1 = system.spawn(bin, {"locked-writer-return"})
+  const pl1in? = pl1.stdin
+  const pl1out? = pl1.stdout
+  const pl1err? = pl1.stderr
+  test.assert(pl1in ~= nil and pl1out ~= nil and pl1err ~= nil, "pl1 streams missing")
+  defer pl1in:close()
+  defer pl1out:close()
+  defer pl1err:close()
+  pl1in:close()
+  const out1 = drain_input(pl1out)
+  const st1 = pl1:wait()
+  test.assert(st1.code == 0 and out1 == "locked-ok", "locked-writer-return mismatch: " .. out1)
+
+  -- 4. Locked writer left open + full window + thrown error -> ExitStatus(1) & no hang.
+  const pl2 = system.spawn(bin, {"locked-writer-full-throw"})
+  const pl2in? = pl2.stdin
+  const pl2out? = pl2.stdout
+  const pl2err? = pl2.stderr
+  test.assert(pl2in ~= nil and pl2out ~= nil and pl2err ~= nil, "pl2 streams missing")
+  defer pl2in:close()
+  defer pl2out:close()
+  defer pl2err:close()
+  pl2in:close()
+  const st2 = pl2:wait()
+  const out2 = drain_input(pl2out)
+  test.assert(st2.code == 1 and st2.signal == nil and #out2 == 65536,
+    "locked-writer-full-throw mismatch: code=" .. st2.code .. " len=" .. #out2)
+
+  return Value.is_boolean(true)
+end
+
+local function proc_wait_single_and_cancel(...: Value): Value
+  const bin = text_of(...[1])
+  const proc = system.spawn(bin, {"echo"})
+  const pin? = proc.stdin
+  const pout? = proc.stdout
+  const perr? = proc.stderr
+  test.assert(pin ~= nil and pout ~= nil and perr ~= nil, "wait-cancel streams missing")
+  defer pin:close()
+  defer pout:close()
+  defer perr:close()
+
+  const reason = async.CancellationReason.simple("cancel-first-waiter")
+  local observed: value = nil
+  const first = async.run<|nil, value|>(function (): nil
+    do proc:wait() catch observed = error end
+    return nil
+  end)
+  defer retire(first)
+  async.yield()
+  test.assert(first:status():as_string() == "waiting", "first waiter not waiting")
+  expect_text(function () proc:wait() end, "Process already has a waiting Task")
+
+  const releaser = async.run<|nil, value|>(function (): nil
+    async.join(first)
+    pin:close()
+    return nil
+  end)
+  defer retire(releaser)
+  first:cancel(reason)
+  -- Immediate replacement before yielding must succeed and receive the exit.
+  const status = proc:wait()
+  async.join(releaser)
+  test.assert(status.code == 0 and observed == reason, "replacement waiter failed")
+  return Value.is_boolean(true)
+end
+
+local function proc_spawn_error(...: Value): Value
+  const bin = text_of(...[1])
+  const expected_name = text_of(...[2])
+  expect_operation(function () system.spawn(bin, {}) end, "process.spawn", expected_name)
+  return Value.is_boolean(true)
+end
+
+local function proc_exit_code(...: Value): Value
+  const bin = text_of(...[1])
+  const expected = ...[2]
+  local want = 0
+  case expected
+  when is_integer(number) then want = number
+  else raise "expected integer exit code"
+  end
+  const proc = system.spawn(bin, {"exit-code", "" .. want})
+  const pin? = proc.stdin
+  const pout? = proc.stdout
+  const perr? = proc.stderr
+  if pin ~= nil then defer pin:close(); pin:close() end
+  if pout ~= nil then defer pout:close() end
+  if perr ~= nil then defer perr:close() end
+  const status = proc:wait()
+  test.assert(status.code == want and status.signal == nil and status.signal_number == 0,
+    "exit code mismatch: got " .. status.code .. " want " .. want)
+  return Value.is_boolean(true)
+end
+
+local function proc_dispose_cleanup(...: Value): Value
+  const bin = text_of(...[1])
+  const mode = text_of(...[2])
+  const proc = system.spawn(bin, {mode})
+  const pin? = proc.stdin
+  const pout? = proc.stdout
+  const perr? = proc.stderr
+  test.assert(pin ~= nil and pout ~= nil and perr ~= nil, "dispose streams missing")
+  defer pin:close()
+  defer pout:close()
+  defer perr:close()
+  const ready? = pout:read_until("\n", true)
+  test.assert(ready == "ready" or ready == "spinning", "dispose child not ready")
+  defer do
+    if proc:is_running() then
+      proc:kill("term")
+      note("defer-killed")
+      do
+        const status = proc:wait()
+        note("defer-reaped:" .. status.code)
+      catch
+      end
+    end
+  end
+  note("dispose-armed")
+  if mode == "signal-trap-unwind" then
+    raise "intentional-unwind"
+  end
+  suspend_on("never")
+  return Value.is_boolean(true)
+end
+
+local function proc_named_and_custom(...: Value): Value
+  const named_bin = text_of(...[1])
+  const worker_bin = text_of(...[2])
+  const broken_bin = text_of(...[3])
+
+  const pn = system.spawn(named_bin, {"one", "two"})
+  const pnin? = pn.stdin
+  const pnout? = pn.stdout
+  const pnerr? = pn.stderr
+  test.assert(pnin ~= nil and pnout ~= nil and pnerr ~= nil, "named streams missing")
+  defer pnin:close()
+  defer pnout:close()
+  defer pnerr:close()
+  pnin:close()
+  const nout = drain_input(pnout)
+  const nst = pn:wait()
+  test.assert(nst.code == 11 and nout == "named:" .. named_bin .. ",one,two",
+    "named export mismatch: code=" .. nst.code .. " out=" .. nout)
+
+  const pw = system.spawn(worker_bin, {"ping"})
+  const pwin? = pw.stdin
+  const pwout? = pw.stdout
+  const pwerr? = pw.stderr
+  test.assert(pwin ~= nil and pwout ~= nil and pwerr ~= nil, "worker streams missing")
+  defer pwin:close()
+  defer pwout:close()
+  defer pwerr:close()
+  pwin:write("from-titan")
+  pwin:close()
+  const wout = drain_input(pwout)
+  const wst = pw:wait()
+  test.assert(wst.code == 5 and wout == "worker:" .. worker_bin .. ":ping:from-titan",
+    "worker factory mismatch: code=" .. wst.code .. " out=" .. wout)
+
+  const pb = system.spawn(broken_bin, {})
+  const pbin? = pb.stdin
+  const pbout? = pb.stdout
+  const pberr? = pb.stderr
+  if pbin ~= nil then defer pbin:close(); pbin:close() end
+  if pbout ~= nil then defer pbout:close() end
+  if pberr ~= nil then defer pberr:close() end
+  const bst = pb:wait()
+  test.assert(bst.code == 1 and bst.signal == nil and bst.signal_number == 0,
+    "import failure should produce ExitStatus(1, nil, 0)")
+  return Value.is_boolean(true)
+end

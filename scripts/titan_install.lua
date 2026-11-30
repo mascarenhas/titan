@@ -399,6 +399,7 @@ installer.browser_sdk_owned = {
     "titan-browser-sql.mjs",
     "titan-storage-worker.mjs",
     "titan-sqlite3-service.wasm",
+    "titan-browser-process.mjs",
     "build-profile",
     "absent-modules",
     "analysis-target",

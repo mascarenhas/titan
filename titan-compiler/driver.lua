@@ -16260,7 +16260,7 @@ function driver.compile_browser_image(contents, entrypoint, executable,
     if not executable then return nil, wasm end
     local sdk_inputs = { assets.runtime, context.target_descriptor.paths.liblua,
         context.target_descriptor.paths.lua_record, assets.factory, assets.loader,
-        assets.vfs, assets.sql, assets.storage_worker, assets.sqlite_service }
+        assets.vfs, assets.sql, assets.storage_worker, assets.sqlite_service, assets.process }
     local inputs = { table.unpack(sdk_inputs) }
     append_argv(inputs, objects)
     append_argv(inputs, archives)
@@ -16437,8 +16437,13 @@ function driver.compile_browser_image(contents, entrypoint, executable,
             if not valid then return nil, err end
         end
     end
+    local process_bytes
+    if driver.browserlink.process(inventory.imports) then
+        process_bytes, err = context.io:read_file(assets.process)
+        if not process_bytes then return nil, err end
+    end
     module_bytes, err = driver.browserlink.embed(factory_bytes, loader_bytes, wasm:match("([^/\\]+)$"), identity,
-        storage)
+        storage, process_bytes)
     if not module_bytes then return nil, err end
     valid, err = context.io:write_file(staged, module_bytes)
     if not valid then return nil, err end

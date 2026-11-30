@@ -20,6 +20,9 @@ function M.sdk_assets(paths)
         sql = path.join(root, "titan-browser-sql.mjs"),
         storage_worker = path.join(root, "titan-storage-worker.mjs"),
         sqlite_service = path.join(root, "titan-sqlite3-service.wasm"),
+        -- The virtual-process runtime: embedded only when the image links
+        -- os.spawn or titan.lua (see `M.process`).
+        process = path.join(root, "titan-browser-process.mjs"),
         build_profile = path.join(root, "build-profile"),
         lpeglabel = path.join(root, "libtitan-lpeglabel.a"),
         provider = path.join(root, "titan.a"),
@@ -63,7 +66,7 @@ function M.require_sdk(context, descriptor, install)
         return M.install_command("sdk", install.prefix, install.rocks_tree)
     end
     for _, key in ipairs({ "runtime", "factory", "loader", "runner", "runner_module", "node_worker",
-            "page", "vfs", "sql", "storage_worker", "sqlite_service", "build_profile" }) do
+            "page", "vfs", "sql", "storage_worker", "sqlite_service", "process", "build_profile" }) do
         local filename = assets[key]
         local stat = context.io:stat(filename)
         local readable = stat and stat.kind == "file" and context.io:read_file(filename, 0)
@@ -299,6 +302,18 @@ function M.storage(imports)
     return linked
 end
 
+-- Whether the linked image imports the browser virtual-process runtime
+-- marker (`env.titan_browser_process_linked`, emitted by units referencing
+-- os.spawn or importing titan.lua).
+function M.process(imports)
+    for _, import in ipairs(imports) do
+        if import.kind == 0 and import.module == "env" and import.name == "titan_browser_process_linked" then
+            return true
+        end
+    end
+    return false
+end
+
 -- The image-scoped companions beside `<stem>.wasm`: the storage worker and
 -- the SQLite service.
 function M.companion_names(wasm_name)
@@ -347,7 +362,7 @@ end
 -- bundlers. A module evaluated from an opaque URL (`blob:` or `data:`) has no
 -- directory: with a caller `locateFile` the binding names an empty one
 -- instead of throwing.
-function M.embed(factory, loader, wasm_name, identity, storage)
+function M.embed(factory, loader, wasm_name, identity, storage, process_source)
     if type(identity) ~= "string" or not identity:match(HEX64) then
         return nil, "browser image identity must be 64 lowercase hexadecimal digits"
     end
@@ -386,6 +401,12 @@ function M.embed(factory, loader, wasm_name, identity, storage)
                 storage.sqlite_sha256 .. "\"}"
             located = located .. "name === " .. sqlite .. " ? new URL(" .. sqlite .. ", import.meta.url).href :\n    "
         end
+    end
+    if process_source then
+        local proc = companion_source(process_source, "titanBrowserProcess")
+        if not proc then return nil, "browser process runtime has an unsupported module surface" end
+        runtime[#runtime + 1] = proc
+        binding = binding .. ",\n    process: titanBrowserProcess, moduleUrl: import.meta.url"
     end
     return table.concat(runtime, "\n") .. "\nconst titanCreate = (() => {\n" .. loader ..
         "\nreturn create;\n})();\n" ..

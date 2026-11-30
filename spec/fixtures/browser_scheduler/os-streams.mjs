@@ -440,7 +440,31 @@ export async function run(context) {
         context.assert(latched.status === status, 'stock Lua exit changed its latched status');
       });
     }
-    context.assert(cases.length === 78 && dialogs === 0, 'embedding acceptance matrix is incomplete');
+    const procBinUrl = new URL('./os-process-bin.mjs', import.meta.url).href;
+    await check('process-spawn-pipes-env-cwd', {processes: {tool: procBinUrl}},
+      host => task(host, 'proc_basic_pipes', ['tool']));
+    await check('process-merged-output', {processes: {tool: procBinUrl}},
+      host => task(host, 'proc_merged_output', ['tool']));
+    {
+      const stdinChunks = [encode('parent-'), encode('stdin')];
+      let stdinIdx = 0;
+      await check('process-parent-stdio', {
+        processes: {tool: procBinUrl},
+        stdin: () => stdinIdx < stdinChunks.length ? stdinChunks[stdinIdx++] : null,
+      }, async host => {
+        host.hooks.stdout = () => new Promise(resolve => setTimeout(resolve, 2));
+        await task(host, 'proc_parent_stdio', ['tool']);
+        const allOut = decode(new Uint8Array(joined(host.stdout)));
+        const allErr = decode(new Uint8Array(joined(host.stderr)));
+        context.assert(allOut.includes('from-child-out:parent-stdin\n') && allOut.includes('parent-after-child\n'),
+          `process-parent-stdio stdout mismatch: ${allOut}`);
+        context.assert(allErr.includes('from-child-err\n') && allErr.includes('parent-err-after-child\n'),
+          `process-parent-stdio stderr mismatch: ${allErr}`);
+      });
+    }
+    await check('process-kill-cooperative-and-hard', {processes: {tool: procBinUrl}},
+      host => task(host, 'proc_kill_signals', ['tool']));
+    context.assert(cases.length === 82 && dialogs === 0, 'embedding acceptance matrix is incomplete');
     context.assert(failures.length === 0, failures.join('\n'));
     context.stdout(encode('OS-STREAMS ' + JSON.stringify({verdict: 'PASS', cases: cases.length,
       dialogs, names: cases}) + '\n'));

@@ -1,0 +1,80 @@
+-- Browser os.spawn / ExitStatus / SpawnConfig / SpawnOption validation tests
+-- executed in the core browser stdlib aggregate (`make titan-stdlib-browser-test`).
+
+function test_browser_exit_status_fields_and_constructor(_context: test.Context)
+  const ctor = system.ExitStatus.new
+  const normal = ctor(42, nil, 0)
+  test.assert(normal.code == 42 and normal.signal == nil and normal.signal_number == 0,
+    "ExitStatus.new changed normal exit fields")
+  const signalled = system.ExitStatus { code = 0, signal = "term", signal_number = 15 }
+  test.assert(signalled.code == 0 and signalled.signal == "term" and signalled.signal_number == 15,
+    "ExitStatus record literal changed signal fields")
+end
+
+function test_browser_spawn_validation_and_unregistered_binary(_context: test.Context)
+  browser_expect_text(function () system.spawn("missing", {}) end, "async Runtime is not active")
+  runtime_test.run(function ()
+    -- Unregistered virtual binary raises ENOENT.
+    local caught_enoent = false
+    do
+      system.spawn("definitely-missing-binary", {"a", "b"})
+    catch
+      if not (error is async.OperationError) then raise end
+      const failure: async.OperationError = error
+      test.assert(failure.code == -ffi.ENOENT and failure.name == "ENOENT" and
+        failure.operation == "process.spawn",
+        "unregistered spawn raised unexpected error: " .. failure.name .. " " .. failure.operation)
+      caught_enoent = true
+    end
+    test.assert(caught_enoent, "unregistered spawn unexpectedly succeeded")
+
+    -- Embedded NUL in file or argument raises EINVAL.
+    browser_expect_operation(
+      function () system.spawn("bad\0name", {}) end,
+      async.OperationError { code = -ffi.EINVAL, name = "EINVAL",
+        message = "invalid argument", operation = "process.spawn.file" })
+    browser_expect_operation(
+      function () system.spawn("tool", {"ok", "bad\0arg"}) end,
+      async.OperationError { code = -ffi.EINVAL, name = "EINVAL",
+        message = "invalid argument", operation = "process.spawn.argument" })
+
+    -- Invalid with_env options raise EINVAL in process.spawn.config.
+    const invalid_env = async.OperationError { code = -ffi.EINVAL, name = "EINVAL",
+      message = "invalid argument", operation = "process.spawn.config" }
+    browser_expect_operation(
+      function () system.spawn("tool", {}, system.with_env("", "v")) end, invalid_env)
+    browser_expect_operation(
+      function () system.spawn("tool", {}, system.with_env("A=B", "v")) end, invalid_env)
+    browser_expect_operation(
+      function () system.spawn("tool", {}, system.with_env("A\0B", "v")) end, invalid_env)
+    browser_expect_operation(
+      function () system.spawn("tool", {}, system.with_env("A", "v\0w")) end, invalid_env)
+
+    -- Exercise every SpawnOption combinator and SpawnConfig consumption guard.
+    local leaked_config: system.SpawnConfig? = nil
+    const capture_option: system.SpawnOption = function (config: system.SpawnConfig): integer
+      leaked_config = config
+      return 0
+    end
+    local failed_with_options = false
+    do
+      system.spawn("missing-with-options", {},
+        system.with_stdin, system.with_stdout, system.with_stderr,
+        system.with_parent_stdin, system.with_parent_stdout, system.with_parent_stderr,
+        system.with_merged_output,
+        system.with_env("TITAN_TEST_K", "one"),
+        system.with_env("TITAN_TEST_K", "two"),
+        capture_option)
+    catch
+      if not (error is async.OperationError) then raise end
+      const failure: async.OperationError = error
+      test.assert(failure.name == "ENOENT" and failure.operation == "process.spawn",
+        "configured spawn raised unexpected error")
+      failed_with_options = true
+    end
+    test.assert(failed_with_options and leaked_config ~= nil,
+      "SpawnOption callback did not run")
+    test.assert(system.with_stdin(leaked_config) == -ffi.EINVAL,
+      "consumed SpawnConfig unexpectedly accepted with_stdin")
+  end)
+end

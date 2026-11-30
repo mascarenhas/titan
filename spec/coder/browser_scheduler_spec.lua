@@ -42,10 +42,8 @@ local function build_image(info, purpose, name, arguments)
     local result = fixture:run(argv, { TITAN_EXTRA_CFLAGS = "", TITAN_EXTRA_LDFLAGS = "", TITAN_PATH_0_6 = "" })
     fixture.collector:collect()
     assert.is_true(result.ok, result.output)
-    -- Only the scheduler owner links a scheduler fixture helper; it and the
-    -- OS owner import titan.lua, which links the filesystem runtime (D14).
-    local classes = name == "scheduler" and { "entry", "fixture:scheduler", "vfs" } or
-        name == "os-streams" and { "entry", "vfs" } or { "entry" }
+    local classes = name == "scheduler" and { "entry", "fixture:scheduler", "vfs", "process" } or
+        name == "os-streams" and { "entry", "vfs", "process" } or { "entry" }
     toolchain.check_imports(output .. "/" .. name .. ".mjs", classes)
     return "out/" .. name .. "/" .. name .. ".mjs"
 end
@@ -187,7 +185,7 @@ describe("browser drive interface", function()
         local info, why = toolchain.require({ node = true, chrome = true, sdk = true })
         if not info then pending(why) return end
         fixture = files.new()
-        copy_sources({ "support.mjs", "os-streams.mjs" })
+        copy_sources({ "support.mjs", "os-streams.mjs", "os-process-bin.mjs" })
         local image = build_image(info, "program", "os-streams",
             { "--tree", stdlib_tree, "os.browser_tests" })
         for _, engine in ipairs({ "node", "chromium" }) do
@@ -200,7 +198,7 @@ describe("browser drive interface", function()
             assert.is_true(result.ok, result.output)
             assert(checks.require_evidence(checks.status_inventory, result.output,
                 { ["os.browser_tests"] = true }))
-            assert.truthy(result.output:find('OS-STREAMS {"verdict":"PASS","cases":78,"dialogs":0',
+            assert.truthy(result.output:find('OS-STREAMS {"verdict":"PASS","cases":82,"dialogs":0',
                 1, true), result.output)
             assert.truthy(result.output:find('"calendar-zone-titan-and-stock"', 1, true), result.output)
         end

@@ -165,6 +165,18 @@ local function publish_entries()
   publish(target, "stock_environment", stock_environment)
   publish(target, "stock_output", stock_output)
   publish(target, "stock_child_exit", stock_child_exit)
+  publish(target, "proc_basic_pipes", proc_basic_pipes)
+  publish(target, "proc_merged_output", proc_merged_output)
+  publish(target, "proc_parent_stdio", proc_parent_stdio)
+  publish(target, "proc_kill_signals", proc_kill_signals)
+  publish(target, "proc_buffer_aliasing", proc_buffer_aliasing)
+  publish(target, "proc_credit_boundaries", proc_credit_boundaries)
+  publish(target, "proc_half_close_and_locked_writers", proc_half_close_and_locked_writers)
+  publish(target, "proc_wait_single_and_cancel", proc_wait_single_and_cancel)
+  publish(target, "proc_spawn_error", proc_spawn_error)
+  publish(target, "proc_exit_code", proc_exit_code)
+  publish(target, "proc_dispose_cleanup", proc_dispose_cleanup)
+  publish(target, "proc_named_and_custom", proc_named_and_custom)
 end
 
 local function publish(target: browser.BrowserHandle, name: string,

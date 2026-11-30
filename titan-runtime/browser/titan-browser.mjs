@@ -261,6 +261,7 @@ const sdkBindings = Object.freeze(Object.assign(Object.create(null), {
   // The image's filesystem and SQLite runtime (titan-browser-vfs.mjs, titan-browser-sql.mjs).
   'titan:vfs': owner => owner.storage?.vfs ?? vfsUnlinked,
   'titan:sqlite3': (owner, state) => owner.storage?.sql?.binding(state),
+  'titan:process': owner => owner.processes?.binding,
 }));
 
 function observe(promise) {
@@ -567,6 +568,7 @@ class BrowserOwner {
     this.out = new OutputChannel(options.stdout, 'stdout', this, options.stdoutEnd);
     this.err = new OutputChannel(options.stderr, 'stderr', this, options.stderrEnd);
     this.storage = image.storage?.(this, options.vfs, image);
+    this.processes = image.process?.(this, options.processes, image);
   }
 
   // Every application method rejects after exit; a host invocation in flight
@@ -1996,7 +1998,10 @@ class BrowserOwner {
     }
     // A forced disposal stops the storage worker now, even under a running
     // statement or an earlier disposal waiting for one.
-    if (options.force) this.storage?.terminate();
+    if (options.force) {
+      this.storage?.terminate();
+      this.processes?.terminateAll();
+    }
     if (this.disposed) return this.disposed;
     // Cancellation may synchronously call dispose again; publish its stable
     // promise before signalling any host owner.
@@ -2103,6 +2108,8 @@ async function retireOwner(owner) {
   } finally {
     owner.storage = undefined;
   }
+  try { await owner.processes?.terminateAll(); }
+  finally { owner.processes = undefined; }
   const drains = [owner.out.takeDrain(), owner.err.takeDrain()];
   const disposal = {drains, failure: error ? {error} : interruptedFailure,
     observer: owner.options?.onNotificationError};
@@ -2168,6 +2175,7 @@ export function create(factory, options = {}, image) {
     throw new TypeError('browser image binding must name a 64-digit identity and its .wasm');
   }
   if (options.vfs !== undefined && !image.storage) throw new TypeError('browser vfs needs an image that links the filesystem');
+  if (options.processes !== undefined && !image.process) throw new TypeError('browser processes needs an image that links os.spawn');
   for (const name of ['stdin', 'stdout', 'stderr', 'stdoutEnd', 'stderrEnd', 'locateFile',
       'onNotificationError', 'requestDrain', 'onEngineFailure']) {
     if (options[name] !== undefined && typeof options[name] !== 'function') {

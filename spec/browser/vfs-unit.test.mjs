@@ -441,12 +441,12 @@ const raw = async (storage, ...args) => decode(await storage.dispatch(frame(...a
 test('the checked-in uwasi bundle and storage-core copy are what the builder produces', () => {
   execFileSync(process.execPath, [join(root, 'scripts/build_uwasi_bundle.mjs'), '--check'], {stdio: 'pipe'});
   const declarations = [];
-  for (const file of ['titan-wasm-factory.mjs', 'titan-browser-vfs.mjs', 'titan-browser-sql.mjs']) {
+  for (const file of ['titan-wasm-factory.mjs', 'titan-browser-vfs.mjs', 'titan-browser-sql.mjs', 'titan-browser-process.mjs']) {
     const source = readFileSync(join(browser, file), 'utf8');
     if (file !== 'titan-wasm-factory.mjs') {
       // An image module embeds the file: one exported function, no imports.
       assert.equal(source.match(/^\s*(import|export)\s.*$/gm).length, 1, file);
-      assert.match(source, /^export function titanBrowser(Storage|Sql)\(/m);
+      assert.match(source, /^export function titanBrowser(Storage|Sql|Process)\(/m);
       // Module names are POSIX paths on every host.
       assert.doesNotMatch(source, /^\/\/ vendor\/uwasi\/src\/.*\\/m);
     }

@@ -24,7 +24,7 @@ Set PLAYWRIGHT_BROWSERS_PATH to a session-owned managed-browser directory.
 export function parseOptions(argv) {
   const options = {engine: undefined, root: undefined, sdk: undefined,
     timeout: 300000, grace: 1500, args: [], jsTest: true, allowDegradedTrace: false};
-  const values = new Set(['engine', 'root', 'sdk', 'timeout', 'grace', 'persistent-context', 'imports']);
+  const values = new Set(['engine', 'root', 'sdk', 'timeout', 'grace', 'persistent-context', 'imports', 'processes', 'csp']);
   for (let index = 0; index < argv.length; ++index) {
     const arg = argv[index];
     if (arg === '--') { options.args = argv.slice(index + 1); break; }
@@ -88,6 +88,14 @@ async function run(options) {
     }
     imports = relative(root, module).split(sep).join('/');
   }
+  let processes;
+  if (options.processes !== undefined) {
+    const module = await realpath(resolve(options.processes));
+    if (!within(root, module) || !(await stat(module)).isFile() || !module.endsWith('.mjs')) {
+      throw new Error('--processes must name a regular .mjs file beneath --root');
+    }
+    processes = relative(root, module).split(sep).join('/');
+  }
   const requestedProfile = options['persistent-context'] && resolve(options['persistent-context']);
   // The profile may not exist yet; its parent does.
   const profile = requestedProfile &&
@@ -115,7 +123,9 @@ async function run(options) {
         }
         const raw = (request.url ?? '').split('?')[0];
         if (raw === '/') {
-          response.writeHead(200, {'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store'});
+          const headers = {'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store'};
+          if (options.csp) headers['Content-Security-Policy'] = options.csp;
+          response.writeHead(200, headers);
           response.end(request.method === 'HEAD' ? undefined : html); return;
         }
         const mount = raw.startsWith('/root/') ? root : raw.startsWith('/sdk/') ? sdk : null;
@@ -136,7 +146,7 @@ async function run(options) {
     const origin = `http://127.0.0.1:${server.address().port}`;
     const config = {engine: options.engine, root: origin + '/root/',
       file: relative(root, file).split(sep).join('/'),
-      args: options.args, jsTest: options.jsTest, allowDegradedTrace: options.allowDegradedTrace, imports};
+      args: options.args, jsTest: options.jsTest, allowDegradedTrace: options.allowDegradedTrace, imports, processes};
     html = '<!doctype html><meta charset=utf-8><title>Titan Playwright tests</title><script type=module>' +
       `import {startPage} from '/sdk/titan-browser-page.mjs'; startPage(${JSON.stringify(config).replaceAll('<', '\\u003c')});</script>`;
     const launch = {headless: true, timeout: Math.min(options.timeout, 30000),

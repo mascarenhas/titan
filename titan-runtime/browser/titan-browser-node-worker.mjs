@@ -1,6 +1,6 @@
 import { readFile, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { classify, execute, knownTrap, observeImage, reason, relativePath } from "./titan-browser-page.mjs";
 
 const control = message => process.send?.(message);
@@ -35,6 +35,37 @@ async function run(config) {
         stderr: chunk => { process.stderr.write(Buffer.from(chunk)); },
         control,
         module: async path => import(pathToFileURL(await asset(path)).href),
+        async processes(path) {
+            const manifestFile = await asset(path);
+            const baseDir = dirname(manifestFile);
+            const mod = await import(pathToFileURL(manifestFile).href);
+            const raw = mod.default;
+            if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+                throw new Error("--processes module must default-export a plain object");
+            }
+            const resolveEntry = async specifier => {
+                if (specifier instanceof URL) specifier = specifier.href;
+                if (typeof specifier !== "string" || !specifier || specifier.includes("\0")) return specifier;
+                const targetPath = specifier.startsWith("file:") ? fileURLToPath(specifier) : resolve(baseDir, specifier);
+                const target = await realpath(targetPath);
+                const rel = relative(root, target);
+                if (isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep)) {
+                    throw new Error("process path escapes --root");
+                }
+                return pathToFileURL(target).href;
+            };
+            const out = Object.create(null);
+            for (const [name, entry] of Object.entries(raw)) {
+                if (typeof entry === "string" || entry instanceof URL) {
+                    out[name] = await resolveEntry(entry);
+                } else if (entry !== null && typeof entry === "object" && entry.module !== undefined) {
+                    out[name] = { ...entry, module: await resolveEntry(entry.module) };
+                } else {
+                    out[name] = entry;
+                }
+            }
+            return out;
+        },
         image(path) {
             if (!images.has(path)) images.set(path, (async () => {
                 const file = await asset(path);

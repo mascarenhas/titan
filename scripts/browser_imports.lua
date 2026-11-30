@@ -24,6 +24,7 @@ return {
         entry = "every image with Titan's launcher: programs, test images and provider protocol probes",
         vfs = "images that link the filesystem runtime (titan.fs, titan.sqlite3, os.cwd, os.chdir or titan.lua)",
         sqlite3 = "images that link titan.sqlite3; they also have the vfs class",
+        process = "images that link the browser virtual-process runtime (os.spawn or titan.lua)",
         ["service:sqlite3"] = "the SDK's SQLite service reactor, titan-sqlite3-service.wasm, never an image",
         ["fixture:controls"] = "test images whose C helper includes spec/fixtures/browser_runtime/fixture_controls.h",
         ["fixture:trace"] = "trace gate images (spec/fixtures/browser_trace/trace_support.c)",
@@ -228,6 +229,11 @@ return {
         -- storage worker, so the image imports no SQLite WASI call.
         { "sqlite3", "env", "titan_browser_sql_retire_sync", "(i32,i64)->()",
             provider = "titan-browser-vfs.mjs", reason = "closes a closing Lua state's SQLite connection without suspending" },
+        -- The virtual-process runtime (titan-browser-process.mjs, embedded in
+        -- an image that links os.spawn or titan.lua).
+        { "process", "env", "titan_browser_process_linked", "()->(i32)",
+            provider = "titan-browser-process.mjs",
+            reason = "module initialization marker of a unit using os.spawn or titan.lua" },
         -- The SQLite service reactor's whole WASI surface, which the storage
         -- worker (titan-storage-worker.mjs) serves over its mirror of the
         -- guest tree.

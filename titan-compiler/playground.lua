@@ -391,6 +391,7 @@ function playground.build_trace(linked, identity, factory, loader, storage)
     map, trace = browsertrace.rewrite(image, map, identity, IMAGE .. ".map")
     if not map then return nil, trace end
     local linked_storage, embedded, companions = browserlink.storage(inventory.imports), nil, {}
+    local linked_process, process_source = browserlink.process(inventory.imports), nil
     if linked_storage then
         if type(storage) ~= "table" then
             return nil, "this image links the browser storage runtime; pass the bundle's storage sources"
@@ -409,8 +410,17 @@ function playground.build_trace(linked, identity, factory, loader, storage)
             companions[2] = { name = sqlite, bytes = storage.sqlite }
         end
     end
+    if linked_process then
+        if type(storage) ~= "table" then
+            return nil, "this image links the browser process runtime; pass the bundle's process source"
+        end
+        if type(storage.process) ~= "string" then
+            return nil, "the bundle's process source 'process' must be a string"
+        end
+        process_source = storage.process
+    end
     local module
-    module, err = browserlink.embed(factory, loader, IMAGE, identity, embedded)
+    module, err = browserlink.embed(factory, loader, IMAGE, identity, embedded, process_source)
     if not module then return nil, err end
     return { mjs = module, wasm = image, trace = trace, map = map, companions = companions }
 end
@@ -523,7 +533,7 @@ end
 function operations.build_trace(_, strings)
     if strings[6] ~= nil and strings[9] == nil then error("incomplete browser storage sources", 0) end
     local image, err = playground.build_trace(strings[2], strings[3], strings[4], strings[5], strings[6] and
-        { vfs = strings[6], sql = strings[7], worker = strings[8], sqlite = strings[9] })
+        { vfs = strings[6], sql = strings[7], worker = strings[8], sqlite = strings[9], process = strings[10] })
     if not image then error(err, 0) end
     local names, files = array(), {}
     for index, companion in ipairs(image.companions) do

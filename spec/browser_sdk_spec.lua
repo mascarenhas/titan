@@ -181,6 +181,7 @@ describe("browser SDK layout, Make rules, and bootstrap", function()
             sql = expected_bin .. "/titan-browser-sql.mjs",
             storage_worker = expected_bin .. "/titan-storage-worker.mjs",
             sqlite_service = expected_bin .. "/titan-sqlite3-service.wasm",
+            process = expected_bin .. "/titan-browser-process.mjs",
             build_profile = expected_bin .. "/build-profile",
             lpeglabel = expected_bin .. "/libtitan-lpeglabel.a",
             provider = expected_bin .. "/titan.a",
@@ -207,7 +208,7 @@ describe("browser SDK layout, Make rules, and bootstrap", function()
         }
         local required_order = {
             "runtime", "factory", "loader", "runner", "runner_module", "node_worker", "page",
-            "vfs", "sql", "storage_worker", "sqlite_service", "build_profile",
+            "vfs", "sql", "storage_worker", "sqlite_service", "process", "build_profile",
         }
         for _, key in ipairs(required_order) do
             local ok, err = browserlink.require_sdk({ io = fake_io }, descriptor, { prefix = root })
@@ -340,9 +341,13 @@ describe("browser SDK layout, Make rules, and bootstrap", function()
         local directory = new_workspace("-storage-embed")
         local source = function(name) return assert(strategy:read_file(paths.join(repository, "titan-runtime/browser", name))) end
         local real = { vfs = source("titan-browser-vfs.mjs"), sql = source("titan-browser-sql.mjs"), sqlite_sha256 = digest }
-        for level, storage in pairs({ plain = false, vfs = { vfs = real.vfs }, sql = real }) do
+        local real_process = source("titan-browser-process.mjs")
+        assert.is_false(browserlink.process(env("titan_browser_complete", "titan_browser_vfs_linked")))
+        assert.is_true(browserlink.process(env("titan_browser_complete", "titan_browser_process_linked")))
+        for level, spec in pairs({ plain = {}, vfs = { storage = { vfs = real.vfs } }, sql = { storage = real },
+                proc = { process = real_process }, all = { storage = real, process = real_process } }) do
             local module = assert(browserlink.embed(source("titan-wasm-factory.mjs"), source("titan-browser.mjs"),
-                level .. ".wasm", identity, storage or nil))
+                level .. ".wasm", identity, spec.storage, spec.process))
             local filename = paths.join(directory, level .. ".mjs")
             assert(strategy:write_file(filename, module))
             local checked = strategy:run({ info.node.path, "--check", filename }, { stderr_to_stdout = true })
@@ -1070,7 +1075,7 @@ end
         -- The storage runtime's sources are copied as they are; the SQLite
         -- service is the reviewed reactor, with SQLite nowhere else.
         for key, name in pairs({ vfs = "titan-browser-vfs.mjs", sql = "titan-browser-sql.mjs",
-                storage_worker = "titan-storage-worker.mjs" }) do
+                storage_worker = "titan-storage-worker.mjs", process = "titan-browser-process.mjs" }) do
             assert.equal(assert(strategy:read_file(paths.join(repository, "titan-runtime/browser", name))),
                 assert(strategy:read_file(assets[key])), name)
         end
@@ -1218,7 +1223,7 @@ end
         end
         for _, key in ipairs({
             "runtime", "factory", "loader", "runner", "runner_module", "node_worker", "page",
-            "vfs", "sql", "storage_worker", "sqlite_service", "build_profile", "lpeglabel", "provider",
+            "vfs", "sql", "storage_worker", "sqlite_service", "process", "build_profile", "lpeglabel", "provider",
         }) do
             expected_digest_files[#expected_digest_files + 1] = assets[key]
         end
@@ -1425,7 +1430,7 @@ end
         assert.is_nil(strategy:lstat(worker))
         assert.is_nil(strategy:lstat(sqlite))
         local module = assert(strategy:read_file(image))
-        for _, absent in ipairs({ "titanBrowserStorage", "titanBrowserSql", "worker.mjs", "sqlite3.wasm" }) do
+        for _, absent in ipairs({ "titanBrowserStorage", "titanBrowserSql", "titanBrowserProcess", "worker.mjs", "sqlite3.wasm" }) do
             assert.is_nil(module:find(absent, 1, true), absent)
         end
         local result = run_image()
@@ -1439,7 +1444,7 @@ end
         assert.equal(browserlink.worker_module(worker_source, identity()), assert(strategy:read_file(worker)))
         assert.is_nil(strategy:lstat(sqlite))
         module = assert(strategy:read_file(image))
-        contains(module, 'storage: titanBrowserStorage, worker: "app.worker.mjs"});')
+        contains(module, 'storage: titanBrowserStorage, worker: "app.worker.mjs",\n    process: titanBrowserProcess, moduleUrl: import.meta.url});')
         assert.is_nil(module:find("titanBrowserSql", 1, true))
         result = run_image()
         assert.is_true(result.ok, result.output)
