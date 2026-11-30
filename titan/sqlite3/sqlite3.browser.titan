@@ -10,6 +10,7 @@ local string = import "string"
 local math = import "math"
 local gc = import "gc"
 local os = import "os"
+local transfer = import "transfer"
 foreign import "errno.h"
 foreign import "titan/ffi.h"
 foreign import "sqlite3.browser.h"
@@ -423,6 +424,14 @@ end
 -- @return Opaque payload naming the connection in this browser instance; adopt exactly once or recover ownership.
 -- @usage standard-library-sqlite3.md#transferring-connections
 function Connection:to_transfer_payload(): string
+  if transfer.is_cross_worker_encode() then
+    raise Error {
+      message = "cannot transfer a browser SQLite Connection across threads",
+      code = nil,
+      extended_code = nil,
+      operation = "to_transfer_payload"
+    }
+  end
   self:reserve("to_transfer_payload", false)
   defer self.busy = false
   if self.statements ~= 0 then

@@ -21,6 +21,7 @@ local lualib = import "lua"
 local sqlite3lib = import "sqlite3"
 local httplib = import "http"
 local websocketlib = import "websocket"
+local threadlib = import "thread"
 
 local const REQUIRE_MODULES = [[
   local names = ...
@@ -51,7 +52,7 @@ function test_initializers_in_independent_states(context: test.Context)
     "titan.reflect", "titan.json", "titan.protobuf", "titan.transfer", "titan.peg",
     "titan.string", "titan.url", "titan.path", "titan.browser", "titan.async",
     "titan.timer", "titan.os", "titan.io", "titan.fs", "titan.lua", "titan.sqlite3",
-    "titan.http", "titan.websocket",
+    "titan.http", "titan.websocket", "titan.thread",
   }
   local seen: {string: boolean} = {}
   local all = stringlib.writer()

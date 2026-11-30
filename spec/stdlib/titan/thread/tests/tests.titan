@@ -8,12 +8,10 @@ local strings = import "string"
 local thread = import "thread"
 local timer = import "timer"
 local transfer = import "transfer"
-local uv = import "uv"
 local runtime_test = import "support.runtime.titan"
 local task_support = import "support.async.titan"
 local thread_fault_fs = import "fs"
 local thread_fault_os = import "os"
-local thread_fault_command = import "support.command.titan"
 local thread_fault_common = import "support.common.titan"
 
 local function spawn_task<|T|>(entry: function (): (T), label: string): async.Task<|T, value|>
@@ -51,14 +49,14 @@ end
 -- after this deadline instead of hanging until the runner's timeout (#279).
 local const POLL_DEADLINE_SECONDS = 5
 
--- Start the deadline of one poll loop, in uv.hrtime nanoseconds.
+-- Start the deadline of one poll loop, in monotonic nanoseconds.
 local function poll_deadline(): integer
-  return uv.hrtime() + POLL_DEADLINE_SECONDS * 1000000000
+  return monotonic_ns() + POLL_DEADLINE_SECONDS * 1000000000
 end
 
 -- Fail the test once the poll for `progress` has passed its deadline.
 local function check_poll_deadline(deadline: integer, progress: string)
-  if uv.hrtime() > deadline then
+  if monotonic_ns() > deadline then
     test.assert(false, progress .. " did not happen within " ..
                 POLL_DEADLINE_SECONDS .. " s")
   end
@@ -83,7 +81,7 @@ local function drain_group(group: thread.Group, progress: string)
     return nil
   end)
   const deadline = poll_deadline()
-  while not observer:status():has_finished() and uv.hrtime() <= deadline do
+  while not observer:status():has_finished() and monotonic_ns() <= deadline do
     timer.sleep(1)
   end
   if not observer:status():has_finished() then observer:cancel() end

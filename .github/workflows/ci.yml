@@ -513,8 +513,8 @@ jobs:
           for installed in libtitan.a titan.a titan-browser.mjs titan-wasm-factory.mjs \
               titan-browser-run titan-browser-run.mjs \
               titan-browser-node-worker.mjs titan-browser-page.mjs \
-              titan-browser-vfs.mjs titan-browser-sql.mjs titan-storage-worker.mjs titan-sqlite3-service.wasm titan-browser-process.mjs \
-              titan-protobuf.mjs build-profile absent-modules sdk-digests; do
+              titan-browser-vfs.mjs titan-browser-sql.mjs titan-storage-worker.mjs titan-sqlite3-service.wasm \
+              titan-browser-process.mjs titan-browser-thread.mjs titan-protobuf.mjs build-profile absent-modules sdk-digests; do
             test -f "$PREFIX/lib/titan-browser/0.6/$installed"
           done
           test "$(cat "$PREFIX/lib/titan-browser/0.6/build-profile")" = "$TITAN_BUILD_PROFILE"
@@ -827,6 +827,7 @@ jobs:
               spec/minicoro_spec.lua
               spec/coder/browser_fixtures_spec.lua
               spec/coder/browser_providers_spec.lua
+              spec/coder/browser_thread_spec.lua
           - shard: scheduler
             stdlib-suite: false
             gate-specs: >-
@@ -1024,8 +1025,8 @@ jobs:
           for installed in libtitan.a titan.a titan-browser.mjs titan-wasm-factory.mjs \
               titan-browser-run titan-browser-run.mjs \
               titan-browser-node-worker.mjs titan-browser-page.mjs \
-              titan-browser-vfs.mjs titan-browser-sql.mjs titan-storage-worker.mjs titan-sqlite3-service.wasm titan-browser-process.mjs \
-              titan-protobuf.mjs build-profile analysis-target absent-modules sdk-digests; do
+              titan-browser-vfs.mjs titan-browser-sql.mjs titan-storage-worker.mjs titan-sqlite3-service.wasm \
+              titan-browser-process.mjs titan-browser-thread.mjs titan-protobuf.mjs build-profile analysis-target absent-modules sdk-digests; do
             test -f "$PREFIX/lib/titan-browser/0.6/$installed"
           done
           test "$(cat "$PREFIX/lib/titan-browser/0.6/build-profile")" = "$TITAN_BUILD_PROFILE"
@@ -1158,6 +1159,7 @@ jobs:
       TITAN_BRIDGE_OUTPUT: ${{ github.workspace }}/out/browser/bridge-${{ matrix.profile }}-${{ matrix.engine }}
       TITAN_NET_OUTPUT: ${{ github.workspace }}/out/browser-net
       TITAN_DELIVERY_OUTPUT: ${{ github.workspace }}/out/browser-delivery
+      TITAN_THREAD_OUTPUT: ${{ github.workspace }}/out/browser-thread
 
     steps:
       - uses: actions/checkout@v6
@@ -1331,6 +1333,13 @@ jobs:
           lua -E spec/browser/build-net.lua "$TITAN_NET_OUTPUT" \
             2>&1 | tee "$RUNNER_TEMP/browser-playwright-net-build.log"
 
+      - name: Build the browser titan.thread cross-engine fixtures
+        run: |
+          set -euo pipefail
+          export WASI_SDK_PATH="$TITAN_WASI_SDK_ROOT" BINARYEN_ROOT="$TITAN_BINARYEN_ROOT"
+          lua -E spec/browser/build-thread.lua "$TITAN_THREAD_OUTPUT" \
+            2>&1 | tee "$RUNNER_TEMP/browser-playwright-thread-build.log"
+
       - name: Verify Python for Chromium HTTPS trust
         if: matrix.engine == 'chromium'
         run: python3 --version
@@ -1433,6 +1442,15 @@ jobs:
               "$TITAN_BRIDGE_OUTPUT/spec/browser/os-process.test.mjs" -- images/os-process.mjs csp-none \
               2>&1 | tee "$RUNNER_TEMP/browser-playwright-os-process-csp-none-$engine.log"
           done
+
+      - name: Run the browser titan.thread cross-engine gate (COOP/COEP + unisolated fail-fast)
+        env:
+          TITAN_REQUIRE_BROWSER_TOOLCHAIN: "1"
+        run: |
+          set -euo pipefail
+          TITAN_PLAYWRIGHT_TEST_ENGINES="${TITAN_TRACE_ENGINES// /,}" \
+            "$TITAN_NODE" --test spec/browser/thread.test.mjs \
+            2>&1 | tee "$RUNNER_TEMP/browser-playwright-thread.log"
 
       # The browser chapter's complete application, built by the commands its
       # section documents in this cell's profile, then served by the documented
@@ -1580,6 +1598,7 @@ jobs:
             ${{ env.TITAN_TRACE_OUTPUT }}
             ${{ env.TITAN_BRIDGE_OUTPUT }}
             ${{ env.TITAN_NET_OUTPUT }}
+            ${{ env.TITAN_THREAD_OUTPUT }}
             ${{ env.TITAN_DELIVERY_OUTPUT }}/delivery.json
             ${{ env.TITAN_DELIVERY_OUTPUT }}/browser-app/site
             out/browser-stdlib/*.log

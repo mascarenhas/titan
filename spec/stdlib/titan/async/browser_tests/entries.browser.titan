@@ -265,6 +265,88 @@ local function public_child_probe(...: Value): Value
   return Value.is_integer(42)
 end
 
+-- Sole host wake during WAIT_HELD returning a negative retirement poll (T1-1).
+-- Fixture slots in owned uint32_t[6]:
+-- [0] retire_error (positive errno magnitude), [1] poll_calls,
+-- [2] target.state, [3] target.slot, [4] target.generation, [5] armed_for_wake.
+local sched_retire_fix: (owned uint32_t[])? = nil
+local sched_retire_task: async.Task<|integer, value|>? = nil
+local sched_retire_listeners = 0
+
+local foreign function sched_retire_register(context: *void, target: *void): int
+  local f = context as *uint32_t
+  local id = target as const *titan_browser_identity
+  f[2] = id.state
+  f[3] = id.slot
+  f[4] = id.generation
+  return 1
+end
+
+local foreign function sched_retire_unregister(_context: *void)
+end
+
+local foreign function sched_retire_poll(context: *void): int
+  local f = context as *uint32_t
+  f[1] = f[1] + 1
+  if f[1] <= 1 then return 1 end
+  if f[0] ~= 0 then return -(f[0] as int) end
+  return 0
+end
+
+local function retirement_park(...: Value): Value
+  const fix: owned uint32_t[] = foreign uint32_t.new_array(6)
+  fix[0] = 5
+  sched_retire_fix = fix
+  sched_retire_listeners = 0
+  const barrier = async.prepare_native_retirement(
+      fix, fix as foreign *void,
+      sched_retire_register, sched_retire_unregister, sched_retire_poll)
+  const task = async.run_with_cleanup<|integer, value|>(function (): integer
+    return 77
+  end, function (_: async.CancellationReason<|value|>?)
+    note("retirement-parked")
+    defer barrier:close()
+    barrier:wait_cleanup()
+  end, barrier)
+  sched_retire_task = task
+  task:add_terminal_listener(function (_: async.TaskStatus<|integer, value|>)
+    sched_retire_listeners = sched_retire_listeners + 1
+  end)
+  note("retirement-id:" .. (fix[2] as integer) .. ":" .. (fix[3] as integer) .. ":" ..
+      (fix[4] as integer))
+  local result = "returned"
+  do
+    async.loop()
+  catch
+    if error is async.OperationError then
+      const op: async.OperationError = error
+      result = "op:" .. op.code .. ":" .. op.operation ..
+        ":finished=" .. (task:status():has_finished() and "1" or "0") ..
+        ":listeners=" .. sched_retire_listeners ..
+        ":polls=" .. (fix[1] as integer)
+    else
+      raise
+    end
+  end
+  return Value.is_string(result)
+end
+
+local function retirement_retry(...: Value): Value
+  const fix? = sched_retire_fix
+  const task? = sched_retire_task
+  if fix == nil or task == nil then raise "no parked retirement fixture" end
+  const before: integer = fix[1]
+  fix[0] = 0
+  async.loop()
+  local ok, val? = task:status():has_succeeded()
+  const after: integer = fix[1]
+  sched_retire_fix = nil
+  sched_retire_task = nil
+  if not ok or val == nil then raise "retirement retry did not succeed" end
+  return Value.is_string("ok:" .. val .. ":listeners=" .. sched_retire_listeners ..
+      ":before=" .. before .. ":after=" .. after)
+end
+
 local function publish(target: browser.BrowserHandle, name: string,
     callable: function (...: Value): Value)
   target:call(Value.is_string(name), Value.is_callable(callable))
@@ -298,5 +380,8 @@ local function publish_entries()
   publish(target, "stream_lookup", stream_lookup)
   publish(target, "stream_batch", stream_batch)
   publish(target, "stream_interleave", stream_interleave)
+  ffi.scheduler_publish_controls()
+  publish(target, "retirement_park", retirement_park)
+  publish(target, "retirement_retry", retirement_retry)
   publish(target, "stream_c_latch", stream_c_latch)
 end

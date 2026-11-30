@@ -1,0 +1,261 @@
+-- Browser-specific helpers and thread runtime tests (ARCH-3, ARCH-5, ARCH-6, ARCH-7).
+local browser = import "browser"
+local sqlite3 = import "sqlite3"
+
+local const THREAD_TEST_IS_BROWSER = true
+
+local function monotonic_ns(): integer
+  return thread_fault_os.time() * 1000000000
+end
+local function trigger_fatal_shutdown(marker: string)
+  const timeout = browser.binding("titan:timeout")
+  defer timeout:close()
+  async.await<|nil, nil|>(function (_resolve, _reject, fatal)
+    local req: browser.BrowserRequest? = nil
+    req = timeout:start(function (...: browser.BrowserValue): browser.BrowserValue
+      const r? = req
+      req = nil
+      if r ~= nil then r:close() end
+      do
+        raise marker
+      catch
+        fatal(error, traceback)
+      end
+      return browser.BrowserValue.is_nil()
+    end, function (...: browser.BrowserValue): browser.BrowserValue
+      const r? = req
+      req = nil
+      if r ~= nil then r:close() end
+      browser.failure_text(...[1], ...[2])
+      return browser.BrowserValue.is_nil()
+    end, browser.BrowserValue.is_float(0.0))
+  end)
+end
+
+-- Verify ARCH-3 small-packet (0 B, 1 B, 64 B) and large spill (> 4 KiB, 64 KiB)
+-- strictly malloc-owned ingress boundaries plus MPMC size growth negotiation.
+function test_browser_channel_spills_and_small_packet_boundaries(_: test.Context)
+  runtime_test.run(function ()
+    local tx, rx = thread.channel<|string|>(4)
+    defer tx:close()
+    defer rx:close()
+
+    const sizes = {0, 1, 7, 255, 256, 4097, 65536}
+    for i = 1, #sizes do
+      const payload = strings.rep("x", sizes[i])
+      test.assert(tx:try_send(payload))
+      local ok, got? = rx:try_receive()
+      test.assert(ok and got == payload, "size mismatch at " .. sizes[i])
+    end
+
+    -- Concurrent MPMC producer sending increasing payload sizes across a Worker.
+    const worker = thread.spawn_one(function (out: thread.Sender<|string|>): integer
+      out:send("")
+      out:send("a")
+      out:send(strings.rep("B", 8192))
+      out:send(strings.rep("C", 65536))
+      out:close()
+      return 4
+    end, tx)
+    const received: {integer} = {}
+    for _, item in rx:incoming() do
+      received[#received + 1] = #item
+    end
+    local ok, count? = worker:join():has_succeeded()
+    test.assert(ok and count == 4)
+    test.assert(#received == 4 and received[1] == 0 and received[2] == 1 and
+      received[3] == 8192 and received[4] == 65536)
+  end)
+end
+
+-- Verify ARCH-5 non-destructive pre-detach rejection of browser fs.File and
+-- sqlite3.Connection on send, try_send, and spawn (original handles remain usable).
+function test_browser_non_destructive_file_and_sqlite3_rejection(_: test.Context)
+  runtime_test.run(function ()
+    const path = "/tmp/thread-nondestructive.txt"
+    const file = thread_fault_fs.open(path, "w+")
+    defer do
+      file:close()
+      do thread_fault_fs.unlink(path) catch end
+    end
+    file:write("intact")
+
+    const db = sqlite3.connect(":memory:")
+    defer db:close()
+    do
+      const ddl = db:prepare("CREATE TABLE t(v INTEGER)")
+      defer ddl:close()
+      ddl:execute()
+    end
+
+    local tx, rx = thread.channel<|value|>(1)
+    defer tx:close()
+    defer rx:close()
+
+    expect_error(function () tx:try_send(file) end, "cannot transfer a browser File across threads")
+    expect_error(function () tx:send(file) end, "cannot transfer a browser File across threads")
+    expect_error(function ()
+      thread.spawn_one(function (_: thread_fault_fs.File): integer return 1 end, file)
+    end, "cannot transfer a browser File across threads")
+
+    -- Original File must still be open and writable!
+    test.assert(not file:is_closed(), "rejected File was closed or detached")
+    file:flush()
+    test.assert(thread_fault_fs.read_file(path) == "intact", "rejected File lost its content")
+    file:write("-ok")
+    file:flush()
+    test.assert(thread_fault_fs.read_file(path) == "intact-ok", "rejected File lost its descriptor")
+
+    const expect_sqlite_err = function (action: function (), needle: string)
+      local caught = false
+      local msg = ""
+      do
+        action()
+      catch
+        caught = true
+        if error is sqlite3.Error then
+          msg = (error as sqlite3.Error).message
+        else
+          msg = strings.tostring(error)
+        end
+      end
+      test.assert(caught, "expected sqlite3 transfer error")
+      test.assert(strings.find(msg, needle, 1, true) ~= nil, "unexpected sqlite3 error: " .. msg)
+    end
+    expect_sqlite_err(function () tx:try_send(db) end, "cannot transfer a browser SQLite Connection across threads")
+    expect_sqlite_err(function () tx:send(db) end, "cannot transfer a browser SQLite Connection across threads")
+    expect_sqlite_err(function ()
+      thread.spawn_one(function (_: sqlite3.Connection): integer return 1 end, db)
+    end, "cannot transfer a browser SQLite Connection across threads")
+
+    -- Original Connection must still execute queries!
+    const ins = db:prepare("INSERT INTO t VALUES (?)")
+    defer ins:close()
+    test.assert(ins:execute(42) == 1, "rejected SQLite Connection was detached")
+  end)
+end
+
+-- Verify ARCH-6 isolated ephemeral fs and eager child SQLite service (OPFS-free).
+function test_browser_child_fs_and_sqlite3_isolation(_: test.Context)
+  runtime_test.run(function ()
+    const host_path = "/tmp/host-only-marker.txt"
+    thread_fault_fs.write_file(host_path, "from-root")
+    defer do thread_fault_fs.unlink(host_path) catch end
+
+    const worker = thread.spawn(function (): string
+      const host_seen = thread_fault_fs.stat("/tmp/host-only-marker.txt") ~= nil
+      thread_fault_fs.write_file("/tmp/child-only.txt", "child-fs-ok")
+      const content = thread_fault_fs.read_file("/tmp/child-only.txt")
+
+      const db = sqlite3.connect("/tmp/child.db")
+      defer db:close()
+      do
+        const s1 = db:prepare("CREATE TABLE kv(k TEXT, v INTEGER)")
+        defer s1:close()
+        s1:execute()
+      end
+      do
+        const s2 = db:prepare("INSERT INTO kv VALUES (?, ?)")
+        defer s2:close()
+        s2:execute("answer", 77)
+      end
+      const q = db:prepare("SELECT k, v FROM kv")
+      defer q:close()
+      const cur = q:query()
+      defer cur:close()
+      const row = cur:fetch()
+      const k: string = row:get(1)
+      const v: integer = row:get(2)
+      return (host_seen and "leak" or "isolated") .. ":" .. content .. ":" .. k .. "=" .. v
+    end)
+    local ok, out? = worker:join():has_succeeded()
+    test.assert(ok and out == "isolated:child-fs-ok:answer=77", "unexpected child result: " .. (out or "nil"))
+    test.assert(thread_fault_fs.stat("/tmp/child-only.txt") == nil, "child file leaked into root VFS")
+    test.assert(thread_fault_fs.stat("/tmp/child.db") == nil, "child db leaked into root VFS")
+  end)
+end
+
+-- Verify ARCH-7 environ snapshot isolation and nested thread.spawn / Group inside a child Worker.
+function test_browser_env_snapshot_and_nested_spawn(_: test.Context)
+  runtime_test.run(function ()
+    thread_fault_os.setenv("TITAN_THREAD_TEST_ENV", "parent-v1")
+    defer thread_fault_os.unsetenv("TITAN_THREAD_TEST_ENV")
+
+    const worker = thread.spawn(function (): string
+      const inherited = thread_fault_os.getenv("TITAN_THREAD_TEST_ENV") or "missing"
+      thread_fault_os.setenv("TITAN_THREAD_TEST_ENV", "child-v2")
+      const grand = thread.spawn(function (): string
+        return thread_fault_os.getenv("TITAN_THREAD_TEST_ENV") or "missing"
+      end)
+      local ok, gval? = grand:join():has_succeeded()
+      test.assert(ok)
+      return inherited .. "->" .. (gval or "nil")
+    end)
+    -- Mutate parent env after spawn; child already snapshotted parent-v1.
+    thread_fault_os.setenv("TITAN_THREAD_TEST_ENV", "parent-mutated")
+    local ok, out? = worker:join():has_succeeded()
+    test.assert(ok and out == "parent-v1->child-v2", "unexpected env chain: " .. (out or "nil"))
+    test.assert(thread_fault_os.getenv("TITAN_THREAD_TEST_ENV") == "parent-mutated")
+  end)
+end
+
+-- Verify T3-10 competing multi-consumer MPMC dequeue with mixed small/large NEED_CAP resize.
+function test_browser_competing_mpmc_resize_negotiation(_: test.Context)
+  runtime_test.run(function ()
+    local work_tx, work_rx = thread.channel<|string|>(4)
+    defer work_tx:close()
+    defer work_rx:close()
+    local out_tx, out_rx = thread.channel<|integer|>(4)
+    defer out_tx:close()
+    defer out_rx:close()
+
+    const consumer = function (in_rx: thread.Receiver<|string|>, sum_tx: thread.Sender<|integer|>): integer
+      local n = 0
+      local total = 0
+      for _, item in in_rx:incoming() do
+        n = n + 1
+        total = total + #item
+      end
+      sum_tx:send(total)
+      return n
+    end
+    const c1 = thread.spawn_two(consumer, work_rx, out_tx)
+    const c2 = thread.spawn_two(consumer, work_rx:clone(), out_tx:clone())
+
+    local expected = 0
+    for i = 1, 20 do
+      const sz = (i % 2 == 0) and 16384 or 17
+      work_tx:send(strings.rep("M", sz))
+      expected = expected + sz
+    end
+    work_tx:close()
+
+    const s1 = out_rx:receive()
+    const s2 = out_rx:receive()
+    local ok1, n1? = c1:join():has_succeeded()
+    local ok2, n2? = c2:join():has_succeeded()
+    test.assert(ok1 and ok2 and n1 ~= nil and n2 ~= nil)
+    test.assert((n1 as integer) + (n2 as integer) == 20)
+    test.assert(s1 + s2 == expected, "competing MPMC resize lost bytes: " .. (s1 + s2) .. " vs " .. expected)
+  end)
+end
+
+-- Verify T3-7 raise false fidelity and T3-8 non-UTF-8 byte-preserving environ snapshot.
+function test_browser_false_failure_and_raw_env_bytes(_: test.Context)
+  runtime_test.run(function ()
+    const w_false = thread.spawn(function (): integer
+      raise false
+      return 0
+    end)
+    local is_failed, err? = w_false:join():has_failed()
+    test.assert(is_failed and err ~= nil and err.error == false, "raise false was not preserved")
+
+    thread_fault_os.setenv("TITAN_RAW_BYTES", "\128\255\254\001")
+    defer thread_fault_os.unsetenv("TITAN_RAW_BYTES")
+    const w_env = thread.spawn(function (): boolean
+      return thread_fault_os.getenv("TITAN_RAW_BYTES") == "\128\255\254\001"
+    end)
+    local ok, matched? = w_env:join():has_succeeded()
+    test.assert(ok and matched == true, "non-UTF-8 env bytes altered in child Worker")
+  end)
+end

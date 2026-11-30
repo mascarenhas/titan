@@ -1,3 +1,5 @@
+#include <stdint.h>
+#include <stdlib.h>
 #include <lauxlib.h>
 #include <lualib.h>
 #include <titan.h>
@@ -90,4 +92,21 @@ void scheduler_close_child(lua_State *L, TValue value) {
     owner->child = NULL;
     lua_close(child);
   }
+}
+
+static int scheduler_fire(uint32_t state, uint32_t slot, uint32_t generation) {
+  titan_browser_identity identity = {state, slot, generation};
+  titan_browser_sync_result result = {0};
+  int status = titan_browser_call_sync(&identity, 0, NULL, &result);
+  free((void *)result.message);
+  free((void *)result.trace);
+  if (result.value.kind == TITAN_BROWSER_STRING || result.value.kind == TITAN_BROWSER_BYTES)
+    free((void *)result.value.bytes);
+  return status;
+}
+
+TITAN_WASM_IMPORT("mini_driver_controls") void mini_driver_controls(int fire);
+
+void scheduler_publish_controls(void) {
+  mini_driver_controls((int)(intptr_t)scheduler_fire);
 }

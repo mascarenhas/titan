@@ -2941,10 +2941,12 @@ int main(void) {
             assert.same({ "titan/lua/native.h" },
                 makefile_words("LUA_TITAN_HEADERS"))
             assert.same({
-                "titan/thread/thread.native.titan", "titan/thread/channel.titan",
-                "titan/thread/group.titan", "titan/thread/spawn.titan",
+                "titan/thread/thread.native.titan", "titan/thread/thread.browser.titan",
+                "titan/thread/channel.native.titan", "titan/thread/channel.browser.titan",
+                "titan/thread/group.titan", "titan/thread/spawn.native.titan", "titan/thread/spawn.browser.titan",
+                "titan/thread/wire.browser.titan",
             }, makefile_words("THREAD_TITAN_SOURCES"))
-            assert.same({ "titan/thread/native.h" },
+            assert.same({ "titan/thread/native.h", "titan/thread/browser.h" },
                 makefile_words("THREAD_TITAN_HEADERS"))
             assert.same({
                 "titan/async/async.titan",
@@ -3069,8 +3071,10 @@ int main(void) {
                 "titan/protobuf/schema.titan",
                 "titan/protobuf/trace.titan",
                 "titan/transfer.titan",
-                "titan/thread/thread.native.titan", "titan/thread/channel.titan",
-                "titan/thread/group.titan", "titan/thread/spawn.titan",
+                "titan/thread/thread.native.titan", "titan/thread/thread.browser.titan",
+                "titan/thread/channel.native.titan", "titan/thread/channel.browser.titan",
+                "titan/thread/group.titan", "titan/thread/spawn.native.titan", "titan/thread/spawn.browser.titan",
+                "titan/thread/wire.browser.titan",
             }, stdlib_source_files())
         end)
 

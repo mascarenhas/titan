@@ -76,14 +76,15 @@ describe("browser stdlib initialization and byte fidelity gate", function()
         local vfs = { "entry", "vfs" }
         local vfs_proc = { "entry", "vfs", "process" }
         local sql = { "entry", "vfs", "sqlite3" }
-        local sql_proc = { "entry", "vfs", "sqlite3", "process" }
+        local thr = { "entry", "thread" }
+        local all = { "entry", "vfs", "sqlite3", "process", "thread" }
         local storage = { init_fs = vfs, init_lua = vfs_proc, init_sqlite3 = sql,
-            init_lua_states = sql_proc, init_subset = sql_proc }
+            init_thread = thr, init_lua_states = all, init_subset = all }
         for _, name in ipairs(names) do
             toolchain.check_imports(workspace .. "/" .. image(name), storage[name] or { "entry" })
         end
         for _, engine in ipairs({ "node", "chromium" }) do
-            local argv = toolchain.runner(info, "--engine", engine,
+            local argv = toolchain.runner(info, "--engine", engine, "--cross-origin-isolated",
                 "--timeout", "120000", "--grace", "1500", "--root", workspace,
                 "--js-test", workspace .. "/gate.mjs", "--",
                 tostring(#modules), image("init_subset"), image("fidelity_test"),

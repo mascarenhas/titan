@@ -69,9 +69,76 @@ assert.deepEqual(storage.diagnostics, []);
 assert.ok(storage.files['main.c'].includes('(void)titan_browser_vfs_linked();'));
 assert.ok(storage.files['main.c'].includes('(void)titan_browser_process_linked();'));
 for (const name of ['titan-browser-vfs.mjs', 'titan-browser-sql.mjs', 'titan-storage-worker.mjs',
-  'titan-sqlite3-service.wasm', 'titan-browser-process.mjs']) {
+  'titan-sqlite3-service.wasm', 'titan-browser-process.mjs', 'titan-browser-thread.mjs']) {
   assert.ok((await asset(name)).length > 0, name);
 }
+
+// Exercise the real titanc.mjs -> titanc.wasm -> playground.lua build_trace
+// gating path across process, threads, storage, and combined sources.
+const enc = new TextEncoder();
+const wasmSection = (id, body) => [id, body.length, ...body];
+const wasmStr = s => { const b = [...enc.encode(s)]; return [b.length, ...b]; };
+const minimalWasm = ({withProcess = false, withThread = false} = {}) => {
+  const imps = [];
+  if (withProcess) imps.push([...wasmStr('env'), ...wasmStr('titan_browser_process_linked'), 0, 1]);
+  if (withThread) imps.push([...wasmStr('env'), ...wasmStr('titan_browser_thread_channel_is_closed'), 0, 2]);
+  return new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...wasmSection(1, [3, 0x60, 0, 0, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f]),
+    ...(imps.length ? wasmSection(2, [imps.length, ...imps.flat()]) : []),
+    ...wasmSection(3, [1, 0]),
+    ...wasmSection(10, [1, 2, 0, 0x0b]),
+    ...wasmSection(0, wasmStr('.debug_line')),
+  ]);
+};
+const factorySrc = await asset('titan-wasm-factory.mjs');
+const loaderSrc = await asset('titan-browser.mjs');
+const processSrc = await asset('titan-browser-process.mjs');
+const threadSrc = await asset('titan-browser-thread.mjs');
+const vfsSrc = await asset('titan-browser-vfs.mjs');
+const sqlSrc = await asset('titan-browser-sql.mjs');
+const workerSrc = await asset('titan-storage-worker.mjs');
+const sqliteSrc = await asset('titan-sqlite3-service.wasm');
+const smokeId = '0123456789abcdef'.repeat(4);
+const plainTrace = compiler.build_trace({linked: minimalWasm(), identity: smokeId,
+  factory: factorySrc, loader: loaderSrc, process: processSrc, threads: threadSrc});
+assert.deepEqual(plainTrace.companions, {});
+assert.ok(!plainTrace.mjs.includes('titanBrowserProcess'));
+assert.ok(!plainTrace.mjs.includes('titanBrowserThreads'));
+assert.ok(!plainTrace.mjs.includes('moduleUrl'));
+const processWasm = minimalWasm({withProcess: true});
+assert.throws(() => compiler.build_trace({linked: processWasm, identity: smokeId,
+  factory: factorySrc, loader: loaderSrc}), /browser process runtime/);
+const processOnlyTrace = compiler.build_trace({linked: processWasm, identity: smokeId,
+  factory: factorySrc, loader: loaderSrc, process: processSrc});
+assert.deepEqual(processOnlyTrace.companions, {});
+assert.ok(processOnlyTrace.mjs.includes('\nfunction titanBrowserProcess('));
+assert.ok(processOnlyTrace.mjs.includes('process: titanBrowserProcess, moduleUrl: import.meta.url'));
+assert.ok(!processOnlyTrace.mjs.includes('titanBrowserThreads'));
+const threadWasm = minimalWasm({withThread: true});
+assert.throws(() => compiler.build_trace({linked: threadWasm, identity: smokeId,
+  factory: factorySrc, loader: loaderSrc}), /browser thread runtime/);
+const threadOnlyTrace = compiler.build_trace({linked: threadWasm, identity: smokeId,
+  factory: factorySrc, loader: loaderSrc, threads: threadSrc});
+assert.deepEqual(threadOnlyTrace.companions, {});
+assert.ok(threadOnlyTrace.mjs.includes('\nfunction titanBrowserThreads(owner, image)'));
+assert.ok(threadOnlyTrace.mjs.includes('threads: titanBrowserThreads, moduleUrl: import.meta.url'));
+assert.ok(threadOnlyTrace.mjs.includes('titanBrowserThreads.boot?.(create);\n'));
+assert.ok(!threadOnlyTrace.mjs.includes('titanBrowserProcess'));
+const bothWasm = minimalWasm({withProcess: true, withThread: true});
+const bothTrace = compiler.build_trace({linked: bothWasm, identity: smokeId,
+  factory: factorySrc, loader: loaderSrc, process: processSrc, threads: threadSrc});
+assert.deepEqual(bothTrace.companions, {});
+assert.ok(bothTrace.mjs.includes('\nfunction titanBrowserProcess('));
+assert.ok(bothTrace.mjs.includes('\nfunction titanBrowserThreads(owner, image)'));
+assert.ok(bothTrace.mjs.includes('process: titanBrowserProcess,\n    threads: titanBrowserThreads, moduleUrl: import.meta.url'));
+const allWithStorageArgs = compiler.build_trace({linked: bothWasm, identity: smokeId,
+  factory: factorySrc, loader: loaderSrc, vfs: vfsSrc, sql: sqlSrc, worker: workerSrc,
+  sqlite: sqliteSrc, process: processSrc, threads: threadSrc});
+assert.deepEqual(allWithStorageArgs.companions, {});
+assert.ok(allWithStorageArgs.mjs.includes('\nfunction titanBrowserProcess('));
+assert.ok(allWithStorageArgs.mjs.includes('\nfunction titanBrowserThreads(owner, image)'));
+assert.ok(!allWithStorageArgs.mjs.includes('titanBrowserStorage'));
 
 // Refused requests leave the compiler usable.
 assert.throws(() => compiler.check({'../main.titan': ''}), /invalid project path/);
@@ -80,6 +147,11 @@ assert.throws(() => compiler.check({'main.titan': 7}), TypeError);
 // A partial storage tuple is refused before it reaches the compiler, even without vfs.
 assert.throws(() => compiler.build_trace({linked: new Uint8Array(), identity: '0'.repeat(64), factory: '',
   loader: '', sql: '', worker: '', sqlite: new Uint8Array()}), TypeError);
+// Non-string/bytes process or threads sources are refused before they reach the compiler.
+assert.throws(() => compiler.build_trace({linked: new Uint8Array(), identity: '0'.repeat(64), factory: '',
+  loader: '', process: 7}), TypeError);
+assert.throws(() => compiler.build_trace({linked: new Uint8Array(), identity: '0'.repeat(64), factory: '',
+  loader: '', threads: 7}), TypeError);
 assert.deepEqual(compiler.check(files), []);
 
 // A second compiler is independent; disposal is idempotent and final.

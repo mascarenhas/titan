@@ -967,6 +967,35 @@ function schema(descriptor: reflect.Type): string
   return builder.output:drain()
 end
 
+-- Internal compiled collaboration used by `titan.transfer` for cross-worker
+-- wire validation and recursive TransferValue.is_closure transcoding.
+function transcode_transfer_wire(
+    data: foreign const *void, length: integer,
+    nominal: reflect.NominalType?, name: string, is_union: boolean,
+    capture_count: integer,
+    translate_closure: ClosureEntryTranslator,
+    to_wire: boolean): (string, boolean)
+  const base = data as foreign const *uint8_t
+  if nominal == nil then
+    if capture_count < 0 then raise "protobuf: unknown nominal type " .. name end
+    return transcode_closure_wire(base, 0, length, nil, capture_count, 1,
+        translate_closure, to_wire)
+  end
+  case nominal
+  when is_record(descriptor) then
+    if not is_union then
+      return transcode_record_wire(base, 0, length, nil, descriptor, 1,
+          translate_closure, to_wire)
+    end
+  when is_union(descriptor) then
+    if is_union then
+      return transcode_union_wire(base, 0, length, nil, descriptor, 1,
+          translate_closure, to_wire)
+    end
+  end
+  raise "protobuf: nominal kind mismatch for " .. name
+end
+
 do
   -- Stack ledger: reserve one slot, read the canonical nominal table, copy it
   -- into traced module storage, then restore the exact entry top. The table is

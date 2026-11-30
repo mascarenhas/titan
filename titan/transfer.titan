@@ -101,6 +101,22 @@ local foreign function commit_resources(message: *titan_async_message,
   owner.resources.count = 0 as size_t
 end
 
+-- Move every committed resource entry from an old packet into a replacement
+-- packet in one non-throwing native interval so neither packet double-frees.
+local foreign function move_message_resources(replacement: *titan_async_message,
+    previous: *titan_async_message, storage_size: size_t)
+  local count = previous.resources.count
+  if count == 0 then return end
+  local bytes = count * foreign titan_transfer_resource.sizeof
+  local entries = ((replacement as *unsigned char) + storage_size - bytes)
+      as *titan_transfer_resource
+  ffi.memcpy(entries, previous.resources.entries, bytes)
+  replacement.resources.entries = entries
+  replacement.resources.count = count
+  previous.resources.entries = nil
+  previous.resources.count = 0 as size_t
+end
+
 --- Copy an attachment-free packet, returning a new raw owner or NULL.
 -- Resource-bearing packets cannot be cloned; move their single owner instead.
 foreign function copy_message(raw: const *void): *void
@@ -206,10 +222,16 @@ end
 -- lookup mirror of the native cell's owned packet; `encoding` is direction.
 local record ResourceScope
   local encoding: boolean
+  local cross_worker: boolean
   local native: foreign titan_transfer_scope_owner
   local message: foreign *titan_async_message
   local free_next: ResourceScope?
 end
+
+-- One-way cross-worker native-resource attachment policy populated only when
+-- a cross-worker transport (such as titan.thread) initializes. Keeping this
+-- slot nil-defaulted avoids any reverse dependency from titan.transfer.
+local cross_worker_can_attach: (function (foreign function(*void): void): integer)? = nil
 
 local resource_scopes: {value: ResourceScope} = {}
 -- Installed frames across every execution in this state. Each entry point
@@ -263,6 +285,7 @@ local function acquire_resource_scope(): ResourceScope
   local native = foreign titan_transfer_scope_owner.new()
   const fresh = ResourceScope {
     encoding = false,
+    cross_worker = false,
     native = native,
     message = nil,
     free_next = nil,
@@ -280,11 +303,42 @@ local function ResourceScope:attach(resource: foreign *void,
   if resource == nil or retain == nil or release == nil then
     raise "transfer: invalid native resource attachment"
   end
+  if self.cross_worker then
+    const check? = cross_worker_can_attach
+    if check == nil or check(release) < 0 then
+      raise "cannot attach a process-local native resource across browser threads"
+    end
+  end
   if not reserve_resource(self.native) then
     raise "transfer: out of memory reserving resource attachment"
   end
   return attach_reserved(
     ffi.titan_transfer_scope_resources(self.native), resource, retain, release)
+end
+
+--- Register the cross-worker native resource attachment policy.
+-- can_attach receives a native release callback and returns a non-negative
+-- attachment kind when permitted across workers, or a negative integer to
+-- reject before retain runs. Passing nil clears the provider.
+-- @param can_attach Optional attachment validator for cross-worker encodes.
+-- @return Previously registered provider, or nil.
+-- @usage standard-library-transfer.md
+function register_cross_worker_provider(
+    can_attach: (function (foreign function(*void): void): integer)?):
+    (function (foreign function(*void): void): integer)?
+  const previous? = cross_worker_can_attach
+  cross_worker_can_attach = can_attach
+  return previous
+end
+
+--- Report whether the current execution is encoding a cross-worker message.
+-- Custom to_transfer_payload hooks wrapping instance-local host handles should
+-- check this before mutating or detaching local state.
+-- @return True when an active cross-worker encode scope owns this execution.
+-- @usage standard-library-transfer.md
+function is_cross_worker_encode(): boolean
+  const scope? = current_resource_scope()
+  return scope ~= nil and scope.encoding and scope.cross_worker
 end
 
 -- Public opaque hooks resolve the exact execution's top on every call. The
@@ -350,6 +404,7 @@ local function packet_context(encoding: boolean): value
   const scope? = current_resource_scope()
   if scope == nil then return nil end
   if scope.encoding ~= encoding then return nil end
+  if not encoding and scope.message == nil then return nil end
   return scope
 end
 
@@ -1226,6 +1281,32 @@ local function encode_packet(candidate: value, scope: ResourceScope): foreign *v
   end
 end
 -- Implementation notes: doc/implementation/transfer-library.md#flat-packets-and-direct-classification
+local function encode_scoped_packet(candidate: value, cross_worker: boolean): foreign *void
+  const execution = current_execution()
+  const previous? = resource_scopes[execution]
+  const scope = acquire_resource_scope()
+  scope.encoding = true
+  scope.cross_worker = cross_worker
+  -- Count before registering retirement so an exit can never under-count.
+  active_scope_count = active_scope_count + 1
+  -- Keep retirement inline: no fallible ordinary entry follows packet commit.
+  defer do
+    resource_scopes[execution] = previous
+    active_scope_count = active_scope_count - 1
+    dispose_scope(scope.native)
+    scope.message = nil
+    scope.encoding = false
+    scope.cross_worker = false
+    if idle_resource_scope_count < idle_resource_scope_limit then
+      scope.free_next = idle_resource_scopes
+      idle_resource_scopes = scope
+      idle_resource_scope_count = idle_resource_scope_count + 1
+    end
+  end
+  resource_scopes[execution] = scope
+  return encode_packet(candidate, scope)
+end
+
 --- Encode one independently owned packet. Scalars and explicit policies cannot
 -- attach resources; structural and hook work gets its own exact scope.
 function encode_message(candidate: value): foreign *void
@@ -1236,27 +1317,7 @@ function encode_message(candidate: value): foreign *void
   if kind >= 0 then
     return scalar_value_to_message(candidate, kind) as foreign *void
   end
-  const execution = current_execution()
-  const previous? = resource_scopes[execution]
-  const scope = acquire_resource_scope()
-  scope.encoding = true
-  -- Count before registering retirement so an exit can never under-count.
-  active_scope_count = active_scope_count + 1
-  -- Keep retirement inline: no fallible ordinary entry follows packet commit.
-  defer do
-    resource_scopes[execution] = previous
-    active_scope_count = active_scope_count - 1
-    dispose_scope(scope.native)
-    scope.message = nil
-    scope.encoding = false
-    if idle_resource_scope_count < idle_resource_scope_limit then
-      scope.free_next = idle_resource_scopes
-      idle_resource_scopes = scope
-      idle_resource_scope_count = idle_resource_scope_count + 1
-    end
-  end
-  resource_scopes[execution] = scope
-  return encode_packet(candidate, scope)
+  return encode_scoped_packet(candidate, false)
 end
 
 -- The caller's slot keeps owning the packet through worker preparation and
@@ -1292,6 +1353,7 @@ local function decode_message_worker(slot: foreign *(*void)): value
     dispose_scope(scope.native)
     scope.message = nil
     scope.encoding = false
+    scope.cross_worker = false
     if idle_resource_scope_count < idle_resource_scope_limit then
       scope.free_next = idle_resource_scopes
       idle_resource_scopes = scope
@@ -1338,22 +1400,31 @@ local function decode_message_worker(slot: foreign *(*void)): value
   raise "invalid transfer message kind"
 end
 
--- Implementation notes: doc/implementation/transfer-library.md#consuming-raw-slot-decode
---- Decode and consume the packet owned by an actual guarded raw slot.
--- Pass the caller's own `foreign *void` local and guard it immediately with
--- `defer discard_message(raw)`. A recovery-sensitive address-exposed scalar
--- has one volatile home, so cleanup sees decode's clear even after a raise
--- or an earlier protected assignment. Once the body runs, the packet is
--- consumed and the slot cleared before a result returns or an error
--- propagates with its original traceback. Only entry-preamble failure leaves
--- ownership with the caller's guard.
-function decode_message(slot: foreign *(*void)): value
+-- Cross-worker recursive wire transcoding (ARCH-4).
+-- Nested TransferValue.is_closure entries carry a 64-bit fixed64 wire tag
+-- ("CLOS" in the high 32 bits, uint32 manifest ordinal in the low 32 bits)
+-- so 32-bit wasm32 builds never truncate tagged ordinals through void*.
+local const CLOSURE_ORDINAL_TAG = 0x434C4F5300000000
+local const CLOSURE_ORDINAL_MASK = 0xffffffff
+local const PROCESS_LOCAL_ERROR =
+  "cannot transfer a process-local Lua state, C function, or pointer across browser threads"
+local const INVALID_CLOSURE_ENTRY_ERROR =
+  "closure transfer entry belongs to a different provider or is invalid"
+
+local function decode_message_slot(slot: foreign *(*void), cross_worker: boolean): value
   if slot == nil then raise "transfer: invalid packet owner slot" end
   const message = slot[0] as foreign *titan_async_message
   if message ~= nil then
     -- A nil, boolean, number or address boxes without the Lua stack,
     -- allocation, callbacks or longjmp, so it needs no protected region.
     const kind = message.kind
+    if cross_worker and (kind == ffi.TITAN_ASYNC_MESSAGE_STATE or
+        kind == ffi.TITAN_ASYNC_MESSAGE_FUNCTION or
+        kind == ffi.TITAN_ASYNC_MESSAGE_POINTER) then
+      slot[0] = nil
+      discard_message(message as foreign *void)
+      raise PROCESS_LOCAL_ERROR
+    end
     local scalar = true
     local result: value = nil
     if kind == ffi.TITAN_ASYNC_MESSAGE_BOOLEAN then
@@ -1376,6 +1447,7 @@ function decode_message(slot: foreign *(*void)): value
     end
   end
   do
+    if cross_worker then return decode_cross_worker_worker(slot) end
     return decode_message_worker(slot)
   catch
     -- Primitive and preparation failures leave the packet in the slot; nominal
@@ -1385,6 +1457,321 @@ function decode_message(slot: foreign *(*void)): value
     discard_message(remaining)
     raise
   end
+end
+
+-- Implementation notes: doc/implementation/transfer-library.md#consuming-raw-slot-decode
+--- Decode and consume the packet owned by an actual guarded raw slot.
+-- Pass the caller's own `foreign *void` local and guard it immediately with
+-- `defer discard_message(raw)`. A recovery-sensitive address-exposed scalar
+-- has one volatile home, so cleanup sees decode's clear even after a raise
+-- or an earlier protected assignment. Once the body runs, the packet is
+-- consumed and the slot cleared before a result returns or an error
+-- propagates with its original traceback. Only entry-preamble failure leaves
+-- ownership with the caller's guard.
+function decode_message(slot: foreign *(*void)): value
+  return decode_message_slot(slot, false)
+end
+
+-- Shared manifest lookup transaction for root and nested closure tokens.
+local function lookup_closure_entry(
+    module_name: string,
+    entry_bits: integer,
+    to_wire: boolean,
+    require_tag: boolean): (integer, integer)
+  const top = ffi.lua_gettop(L)
+  defer ffi.lua_settop(L, top)
+  transfer_load_module(L, module_name, #module_name as foreign unsigned long long)
+  const owner = transfer_module_value(ffi.lua_totvalue(L, -1))
+  const manifest = transfer_manifest(owner)
+  if to_wire then
+    const ptr = ffi.titan_protobuf_bits_pointer(entry_bits)
+    const recovered: integer = ffi.titan_protobuf_pointer_bits(ptr)
+    if recovered ~= entry_bits then raise INVALID_CLOSURE_ENTRY_ERROR end
+    const token = ptr as foreign const *void
+    for ordinal = 0, (manifest.entry_count as integer) - 1 do
+      const entry = manifest.entries + ordinal
+      if (entry as foreign const *void) == token then
+        return (require_tag and (CLOSURE_ORDINAL_TAG | ordinal) or ordinal),
+          entry.capture_count as integer
+      end
+    end
+    raise INVALID_CLOSURE_ENTRY_ERROR
+  end
+  local ordinal = entry_bits
+  if require_tag then
+    if (entry_bits & ~CLOSURE_ORDINAL_MASK) ~= CLOSURE_ORDINAL_TAG then
+      raise INVALID_CLOSURE_ENTRY_ERROR
+    end
+    ordinal = entry_bits & CLOSURE_ORDINAL_MASK
+  elseif ordinal < 0 or ordinal > CLOSURE_ORDINAL_MASK then
+    raise INVALID_CLOSURE_ENTRY_ERROR
+  end
+  if ordinal >= (manifest.entry_count as integer) then
+    raise INVALID_CLOSURE_ENTRY_ERROR
+  end
+  const entry = manifest.entries + ordinal
+  return ffi.titan_protobuf_pointer_bits(ffi.lmacro_unconst(entry)),
+    entry.capture_count as integer
+end
+
+local function translate_nested_closure(
+    module_name: string, entry_bits: integer, to_wire: boolean): (integer, integer)
+  return lookup_closure_entry(module_name, entry_bits, to_wire, true)
+end
+
+-- Replace a message's payload bytes (and closure ordinal/entry) while moving
+-- every committed native resource attachment without double-free.
+local function replace_message_payload(
+    previous: foreign *titan_async_message,
+    payload: string,
+    entry: foreign const *void,
+    integer_value: foreign lua_Integer): foreign *titan_async_message
+  const header_size = foreign titan_async_message.sizeof as foreign size_t
+  const length = #payload as foreign size_t
+  const name_length = previous.name_length
+  const module_length = previous.module_length
+  if length > ffi.SIZE_MAX - header_size then
+    raise "transfer: out of memory copying message"
+  end
+  if name_length > ffi.SIZE_MAX - header_size - length then
+    raise "transfer: out of memory copying message"
+  end
+  if module_length > ffi.SIZE_MAX - header_size - length - name_length then
+    raise "transfer: out of memory copying message"
+  end
+  const storage_size = packet_storage_size(
+      header_size + length + name_length + module_length, previous.resources.count)
+  if storage_size == 0 then raise "transfer: out of memory copying message" end
+  const replacement = ffi.malloc(storage_size) as foreign *titan_async_message
+  if replacement == nil then raise "transfer: out of memory copying message" end
+  ffi.memset(replacement, 0, header_size)
+  replacement.kind = previous.kind
+  replacement.integer = integer_value
+  replacement.number = previous.number
+  replacement.length = length
+  replacement.name_length = name_length
+  replacement.module_length = module_length
+  replacement.entry = entry
+  const bytes = (replacement + 1) as foreign *char
+  replacement.bytes = bytes
+  replacement.name = bytes + length
+  replacement.module = bytes + length + name_length
+  if length > 0 then ffi.memcpy(bytes, payload, length) end
+  if name_length > 0 then ffi.memcpy(bytes + length, previous.name, name_length) end
+  if module_length > 0 then
+    ffi.memcpy(bytes + length + name_length, previous.module, module_length)
+  end
+  move_message_resources(replacement, previous, storage_size)
+  return replacement
+end
+
+local function transcode_policy_to_wire_message(
+    policy: TransferValue): foreign *titan_async_message
+  case policy
+  when is_lua_state() then raise PROCESS_LOCAL_ERROR
+  when is_function() then raise PROCESS_LOCAL_ERROR
+  when is_pointer() then raise PROCESS_LOCAL_ERROR
+  when is_record(module, name, data) then
+    const nominal? = initialize_nominal_raw(module, #module as foreign size_t, name)
+    local new_data, changed = protobuf.transcode_transfer_wire(
+        data as foreign const *void, #data, nominal, name, false, -1,
+        translate_nested_closure, true)
+    return new_nominal_message(ffi.TITAN_ASYNC_MESSAGE_RECORD,
+        module, name, changed and new_data or data, nil, nil)
+  when is_union(module, name, data) then
+    const nominal? = initialize_nominal_raw(module, #module as foreign size_t, name)
+    local new_data, changed = protobuf.transcode_transfer_wire(
+        data as foreign const *void, #data, nominal, name, true, -1,
+        translate_nested_closure, true)
+    return new_nominal_message(ffi.TITAN_ASYNC_MESSAGE_UNION,
+        module, name, changed and new_data or data, nil, nil)
+  when is_closure(module, entry, data) then
+    local ordinal, capture_count = lookup_closure_entry(
+        module, ffi.titan_protobuf_pointer_bits(ffi.lmacro_unconst(entry)), true, false)
+    local new_data, changed = protobuf.transcode_transfer_wire(
+        data as foreign const *void, #data, nil, "", false, capture_count,
+        translate_nested_closure, true)
+    const message = new_nominal_message(ffi.TITAN_ASYNC_MESSAGE_CLOSURE,
+        module, "", changed and new_data or data, nil, nil)
+    message.integer = ordinal
+    return message
+  else
+    return transfer_policy_to_message(policy)
+  end
+end
+
+local function transcode_live_message(raw: foreign *void): foreign *void
+  const message = raw as foreign *titan_async_message
+  const mkind = message.kind
+  if mkind == ffi.TITAN_ASYNC_MESSAGE_STATE or
+     mkind == ffi.TITAN_ASYNC_MESSAGE_FUNCTION or
+     mkind == ffi.TITAN_ASYNC_MESSAGE_POINTER then
+    raise PROCESS_LOCAL_ERROR
+  elseif mkind == ffi.TITAN_ASYNC_MESSAGE_CLOSURE then
+    const module = message.module as string(message.module_length)
+    local ordinal, capture_count = lookup_closure_entry(
+        module, ffi.titan_protobuf_pointer_bits(ffi.lmacro_unconst(message.entry)),
+        true, false)
+    local new_data, changed = protobuf.transcode_transfer_wire(
+        message.bytes as foreign const *void, message.length as integer,
+        nil, "", false, capture_count, translate_nested_closure, true)
+    if changed then
+      return replace_message_payload(message, new_data, nil, ordinal) as foreign *void
+    end
+    message.entry = nil
+    message.integer = ordinal
+    return raw
+  elseif mkind == ffi.TITAN_ASYNC_MESSAGE_RECORD or
+         mkind == ffi.TITAN_ASYNC_MESSAGE_UNION then
+    const is_union = mkind == ffi.TITAN_ASYNC_MESSAGE_UNION
+    const name = message.name as string(message.name_length)
+    const nominal? = initialize_nominal_raw(message.module, message.module_length, name)
+    local new_data, changed = protobuf.transcode_transfer_wire(
+        message.bytes as foreign const *void, message.length as integer,
+        nominal, name, is_union, -1, translate_nested_closure, true)
+    if changed then
+      return replace_message_payload(message, new_data, nil, 0) as foreign *void
+    end
+  end
+  return raw
+end
+
+--- Encode one cross-worker packet with provider-gated resource attachments,
+-- pre-detach guards, and position-independent closure ordinals.
+-- Closures store their uint32 manifest ordinal in `message.integer` (`entry == nil`),
+-- and nested TransferValue.is_closure entries carry 64-bit tagged ordinals.
+-- @param candidate Live value or pre-encoded TransferValue.
+-- @return Owned raw packet pointer disposed with discard_message.
+-- @usage standard-library-transfer.md
+function encode_cross_worker_message(candidate: value): foreign *void
+  if candidate is TransferValue then
+    return transcode_policy_to_wire_message(candidate as TransferValue) as foreign *void
+  end
+  const kind = scalar_message_kind(candidate)
+  if kind >= 0 then
+    if kind == ffi.TITAN_ASYNC_MESSAGE_STATE or
+       kind == ffi.TITAN_ASYNC_MESSAGE_FUNCTION or
+       kind == ffi.TITAN_ASYNC_MESSAGE_POINTER then
+      raise PROCESS_LOCAL_ERROR
+    end
+    return scalar_value_to_message(candidate, kind) as foreign *void
+  end
+  local raw = encode_scoped_packet(candidate, true)
+  defer discard_message(raw)
+  const transcoded = transcode_live_message(raw)
+  if transcoded ~= raw then
+    const old = raw
+    raw = transcoded
+    discard_message(old)
+  end
+  const owned_result = raw
+  raw = nil
+  return owned_result
+end
+
+local function decode_cross_worker_body(slot: foreign *(*void),
+    message: foreign *titan_async_message, scope: ResourceScope): value
+  const kind = message.kind
+  if kind == ffi.TITAN_ASYNC_MESSAGE_RECORD or kind == ffi.TITAN_ASYNC_MESSAGE_UNION then
+    const is_union = kind == ffi.TITAN_ASYNC_MESSAGE_UNION
+    const name = message.name as string(message.name_length)
+    const nominal? = initialize_nominal_raw(message.module, message.module_length, name)
+    local new_data, changed = protobuf.transcode_transfer_wire(
+        message.bytes as foreign const *void, message.length as integer,
+        nominal, name, is_union, -1, translate_nested_closure, false)
+    -- Phase 2 (adoption): structural validation succeeded; confer claim authority.
+    scope.message = message
+    move_slot_to_scope(scope.native, slot)
+    if changed then
+      return protobuf.deserialize_nominal_buffer_with_context(
+          new_data as foreign const *void, #new_data, nominal, name, is_union, scope)
+    end
+    return protobuf.deserialize_nominal_buffer_with_context(
+        message.bytes as foreign const *void, message.length as integer,
+        nominal, name, is_union, scope)
+  elseif kind == ffi.TITAN_ASYNC_MESSAGE_CLOSURE then
+    const module = message.module as string(message.module_length)
+    local entry_bits, capture_count =
+      lookup_closure_entry(module, message.integer, false, false)
+    const entry = ffi.titan_protobuf_bits_pointer(entry_bits) as foreign const *void
+    local new_data, changed = protobuf.transcode_transfer_wire(
+        message.bytes as foreign const *void, message.length as integer,
+        nil, "", false, capture_count, translate_nested_closure, false)
+    -- Phase 2 (adoption): closure ordinal and captures validated; confer claim authority.
+    scope.message = message
+    move_slot_to_scope(scope.native, slot)
+    if changed then
+      return restore_closure_from_buffer(
+          module, #module as foreign size_t, entry,
+          new_data as foreign const *void, #new_data, scope)
+    end
+    return restore_closure_from_buffer(
+        message.module, message.module_length, entry,
+        message.bytes as foreign const *void, message.length as integer, scope)
+  elseif kind == ffi.TITAN_ASYNC_MESSAGE_RECORD_PAYLOAD then
+    const name = message.name as string(message.name_length)
+    initialize_nominal_raw(message.module, message.module_length, name)
+    const codec? = protobuf.find_resource_codec_by_name(name)
+    -- Phase 2 (adoption): module loaded without claim authority; confer authority now.
+    scope.message = message
+    move_slot_to_scope(scope.native, slot)
+    if codec ~= nil then
+      return codec.decode(scope, message.bytes as foreign const *void,
+          message.length as integer)
+    end
+    const payload = message.bytes as string(message.length)
+    return decode_initialized_record_payload(name, payload)
+  end
+  raise "invalid transfer message kind"
+end
+
+local function decode_cross_worker_worker(slot: foreign *(*void)): value
+  const message = slot[0] as foreign *titan_async_message
+  if message == nil then raise "transfer: cannot decode a NULL packet" end
+  const kind = message.kind
+  if kind == ffi.TITAN_ASYNC_MESSAGE_STRING then
+    const text = message.bytes as string(message.length)
+    slot[0] = nil
+    discard_message(message as foreign *void)
+    return text
+  elseif kind == ffi.TITAN_ASYNC_MESSAGE_STATE or
+         kind == ffi.TITAN_ASYNC_MESSAGE_FUNCTION or
+         kind == ffi.TITAN_ASYNC_MESSAGE_POINTER then
+    raise PROCESS_LOCAL_ERROR
+  end
+  const execution = current_execution()
+  const previous? = resource_scopes[execution]
+  const scope = acquire_resource_scope()
+  -- Phase 1 (validation): install a non-claimable scope (encoding = false,
+  -- message = nil) that masks any enclosing scope while the caller's slot
+  -- still owns the packet. First-load module initializers triggered during
+  -- validation observe zero claim authority.
+  active_scope_count = active_scope_count + 1
+  defer do
+    resource_scopes[execution] = previous
+    active_scope_count = active_scope_count - 1
+    dispose_scope(scope.native)
+    scope.message = nil
+    scope.encoding = false
+    scope.cross_worker = false
+    if idle_resource_scope_count < idle_resource_scope_limit then
+      scope.free_next = idle_resource_scopes
+      idle_resource_scopes = scope
+      idle_resource_scope_count = idle_resource_scope_count + 1
+    end
+  end
+  resource_scopes[execution] = scope
+  return decode_cross_worker_body(slot, message, scope)
+end
+
+--- Decode and consume a cross-worker packet owned by an actual guarded raw slot.
+-- Validates closure ordinals and recursively untranscodes nested closure tokens
+-- before claiming resources or invoking custom from_transfer_payload hooks.
+-- @param slot Guarded raw packet local; cleared before return or raise.
+-- @return Reconstructed value in the destination Lua state.
+-- @usage standard-library-transfer.md
+function decode_cross_worker_message(slot: foreign *(*void)): value
+  return decode_message_slot(slot, true)
 end
 
 do

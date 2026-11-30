@@ -1,54 +1,479 @@
--- Browser member of the external family. ExternalWait keeps run_with_cleanup's
--- native signature; the browser has no constructor for it, so only nil reaches
--- run_with_cleanup and none of the shared core's ExternalWait seams can run.
+-- Browser pre-armed, allocation-independent ExternalWait retirement barriers.
+-- Matches native prepare_native_retirement semantics without linking any
+-- thread-specific imports into non-thread images.
+foreign import "async_receiver_native.h"
+foreign import "titan/browser.h"
 
--- The private field keeps the record from being literal-constructible.
+local foreign function retirement_poll_native(
+    state: *titan_async_retirement, has_abandon: int, abandon_code: int): int
+  if has_abandon ~= 0 then
+    if state.status == abandon_code then return state.status end
+  end
+  if state.ready ~= 0 then return 0 end
+  if state.status < 0 then return state.status end
+  local status = state.retire(state.context)
+  state.status = status
+  if status == 0 then state.ready = 1 end
+  if has_abandon ~= 0 then
+    if status == abandon_code then state.ready = 1 end
+  end
+  return status
+end
+-- The private fields keep the record from being literal-constructible.
 record ExternalWait
-  local const unavailable: boolean
+  local const runtime: Runtime
+  local pin: browser.BrowserPin?
+  local wake_callback: (function (...: browser.BrowserValue): browser.BrowserValue)?
+  local identity: foreign titan_browser_identity
+  local done: Wait?
+  local number: integer
+  local used: boolean
+  local registered: boolean
+  local registering: boolean
+  local polling: boolean
+  local wake_pending: boolean
+  local retry_poll: boolean
+  local error_reported: boolean
+  local has_abandon_code: boolean
+  local abandon_code: integer
+  local abandon_message: string
+  local abandoned: boolean
+  local notified: boolean
+  local retired: boolean
+  local cleanup_task: Task?
+  local native: foreign titan_async_retirement
+  local native_owner: value
+  local awaited: boolean
+  local close_requested: boolean
 end
 
-local const NO_CONSTRUCTOR = "internal error: ExternalWait has no browser constructor"
-
-local function ExternalWait:check_cleanup_binding(_runtime: Runtime)
-  raise NO_CONSTRUCTOR
+local function ExternalWait:is_abandoned_code(status: integer): boolean
+  return self.has_abandon_code and status == self.abandon_code
 end
 
-local function ExternalWait:bind_cleanup(_runtime: Runtime, _task: Task)
-  raise NO_CONSTRUCTOR
+local function ExternalWait:poll_native(): integer
+  if self.abandoned then return self.abandon_code end
+  if self.has_abandon_code and (self.native.status as integer) == self.abandon_code then
+    self.abandoned = true
+    return self.abandon_code
+  end
+  if self.native.ready ~= 0 then return 0 end
+  if self.native.status < 0 then return self.native.status end
+  if self.polling then return 1 end
+  self.polling = true
+  defer self.polling = false
+  while true do
+    self.wake_pending = false
+    const status: integer = retirement_poll_native(
+      self.native,
+      (self.has_abandon_code and 1 or 0) as foreign int,
+      self.abandon_code as foreign int)
+    if self:is_abandoned_code(status) then self.abandoned = true end
+    if status <= 0 then
+      self.wake_pending = false
+      return status
+    end
+    if not self.wake_pending then return status end
+  end
 end
 
-local function ExternalWait:unbind_cleanup(_task: Task)
-  raise NO_CONSTRUCTOR
+local function ExternalWait:invoke_register(): integer
+  self.wake_pending = false
+  self.registering = true
+  defer self.registering = false
+  return self.native.register_wait(
+    self.native.context, self.identity as foreign *void)
+end
+
+local function ExternalWait:record_retirement_error()
+  if self.error_reported then return end
+  if self.runtime.retirement_error == nil then
+    self.runtime.retirement_error = self
+  end
+  stop_backend(self.runtime)
+end
+local function ExternalWait:release_pin()
+  const pin? = self.pin
+  if pin ~= nil then
+    self.pin = nil
+    pin:close()
+  end
+end
+
+local function ExternalWait:check_cleanup_binding(runtime: Runtime)
+  if self.runtime ~= runtime then
+    raise "cleanup external wait belongs to another async Runtime"
+  end
+  if self.cleanup_task ~= nil then
+    raise "cleanup external wait is already bound to a Task"
+  end
+  if self.used or self.retired then
+    raise "cleanup external wait is consumed or closed"
+  end
+  if self.native.retire == nil then
+    raise "cleanup external wait requires a native retirement capability"
+  end
+end
+
+local function ExternalWait:bind_cleanup(runtime: Runtime, task: Task)
+  self:check_cleanup_binding(runtime)
+  self.cleanup_task = task
+end
+
+local function ExternalWait:unbind_cleanup(task: Task)
+  if self.cleanup_task == task then self.cleanup_task = nil end
 end
 
 local function ExternalWait:admit_cleanup()
-  raise NO_CONSTRUCTOR
+  const cb? = self.wake_callback
+  if cb == nil then raise "cleanup external wait is consumed or closed" end
+  -- Preparation preallocates the wait and wake closure without touching
+  -- browser.open_pins; admission activates the pin right before publication.
+  const pin = browser.pin(cb)
+  self.pin = pin
+  local state, slot, generation = pin:identity()
+  self.identity.state = state as foreign uint32_t
+  self.identity.slot = slot as foreign uint32_t
+  self.identity.generation = generation as foreign uint32_t
+  const status = self:invoke_register()
+  if self:is_abandoned_code(status) then
+    self.wake_pending = false
+    raise self.abandon_message
+  elseif status < 0 then
+    self.wake_pending = false
+    raise OperationError(status, "EIO", "native retirement registration failed",
+      "async.native_retirement.register")
+  end
+  self.native.armed = 1
+  self.used = true
+  if status == 0 then
+    self.wake_pending = false
+    self.registered = false
+    const retired = self:poll_native()
+    if self:is_abandoned_code(retired) then
+      self.abandoned = true
+      self:release_pin()
+      raise self.abandon_message
+    end
+    if retired > 0 then raise "native retirement is not complete" end
+    if retired < 0 then
+      raise OperationError(retired, "EIO", "native retirement failed",
+        "async.native_retirement.retire")
+    end
+    self.wake_pending = false
+    self:release_pin()
+  else
+    self.registered = true
+    if self.wake_pending then
+      self.wake_pending = false
+      const polled = self:poll_native()
+      if polled == 0 or self:is_abandoned_code(polled) then
+        if self:is_abandoned_code(polled) then self.abandoned = true end
+        self.wake_pending = false
+        self.registered = false
+        self:release_pin()
+      elseif polled < 0 then
+        self:record_retirement_error()
+      end
+    end
+  end
 end
 
 local function ExternalWait:rollback_cleanup()
-  raise NO_CONSTRUCTOR
+  if self.registered then
+    self.registered = false
+    self.native.unregister_wait(self.native.context)
+  end
+  self:release_pin()
+  self.wake_callback = nil
+  self.registering = false
+  self.polling = false
+  self.wake_pending = false
+  self.retry_poll = false
+  self.error_reported = false
+  self.native.armed = 0
+  self.retired = true
+  self.cleanup_task = nil
+  self.native_owner = nil
+  self.native.context = nil
+  self.native.register_wait = nil
+  self.native.unregister_wait = nil
+  self.native.retire = nil
 end
 
-local function ExternalWait:designates(_task: Task, _operation: Wait?): boolean
-  raise NO_CONSTRUCTOR
+local function start_native_retirement_wait(
+    done: Completion<|ExternalWait, nil, value|>, number: integer): Request?
+  const owner = done:context(number)
+  owner.done = done as Wait
+  owner.number = number
+  if owner.native.ready ~= 0 then done:resolve(number, nil) end
+  return nil
+end
+
+local function ExternalWait:designates(task: Task, operation: Wait?): boolean
+  const registrar: value = start_native_retirement_wait
+  return task.cleanup_active and operation ~= nil and
+    operation.policy == WAIT_CLEANUP and operation.stored_context == self and
+    operation.register == registrar
 end
 
 local function ExternalWait:retired_natively(): boolean
-  raise NO_CONSTRUCTOR
+  return self.native.ready ~= 0
 end
 
-local function ExternalWait:complete_retirement(_task: Task): boolean
-  raise NO_CONSTRUCTOR
+local function ExternalWait:retire()
+  if self.retired then return end
+  if self.native.armed ~= 0 and self.native.ready == 0 then
+    self.close_requested = true
+    return
+  end
+  self.retired = true
+  self.registered = false
+  self:release_pin()
+  self.wake_callback = nil
+  self.wake_pending = false
+  self.retry_poll = false
+  self.error_reported = false
+  self.done = nil
+  self.cleanup_task = nil
+  self.native_owner = nil
+  self.native.context = nil
+  self.native.register_wait = nil
+  self.native.unregister_wait = nil
+  self.native.retire = nil
 end
 
-local function ExternalWait:poll_retirement(_task: Task)
-  raise NO_CONSTRUCTOR
+-- The bound Task's publication gate: false while native retirement is pending
+-- or has failed with a retryable negative status.
+local function ExternalWait:complete_retirement(task: Task): boolean
+  const status = self:poll_native()
+  if self:is_abandoned_code(status) then
+    self.abandoned = true
+    task.terminal_kind = TERMINAL_FAILED
+    task.cancel_value = nil
+    task.terminal_value = self.abandon_message
+    task.terminal_trace = ""
+    self.wake_pending = false
+    self.retry_poll = false
+    self.registered = false
+    self:release_pin()
+    self:retire()
+    return true
+  end
+  if status > 0 then return false end
+  if status < 0 then
+    self:record_retirement_error()
+    return false
+  end
+  self.wake_pending = false
+  self.retry_poll = false
+  self.registered = false
+  self:release_pin()
+  self:retire()
+  return true
+end
+
+local function ExternalWait:poll_retirement(task: Task)
+  if self.native.armed ~= 0 and self.native.ready == 0 then
+    if self.wake_pending or self.retry_poll or task.root_done or self.awaited then
+      self.wake_pending = false
+      self.retry_poll = false
+      const status = self:poll_native()
+      if status == 0 or self:is_abandoned_code(status) then
+        if self:is_abandoned_code(status) then self.abandoned = true end
+        self.wake_pending = false
+        self.registered = false
+        self:release_pin()
+      elseif status < 0 then
+        self:record_retirement_error()
+      end
+    end
+  end
+end
+
+local function ExternalWait:notify()
+  if self.retired or self.notified then return end
+  if self.native.retire ~= nil and self.native.ready == 0 then return end
+  const bound? = self.cleanup_task
+  if bound ~= nil and bound.root_done and bound.terminal_kind ~= TERMINAL_NONE then
+    if not bound.ready_queued then enqueue_ready(bound, READY_TERMINAL, nil) end
+    self.notified = true
+    return
+  end
+  const done? = self.done
+  if done == nil then return end
+  const task = done.task
+  if done.epoch ~= self.number or task.epoch ~= self.number or
+      task.wait ~= done or done.phase ~= WAIT_PENDING then return end
+  enqueue_ready(task, READY_RESUME, done)
+  self.notified = true
+end
+
+local function ExternalWait:on_wake()
+  if self.retired then return end
+  if self.registering or self.polling then
+    self.wake_pending = true
+    return
+  end
+  if self.native.armed == 0 then return end
+  if self.native.retire ~= nil and self.native.ready == 0 then
+    const status = self:poll_native()
+    if status > 0 then return end
+    if self:is_abandoned_code(status) then
+      self.abandoned = true
+      self.wake_pending = false
+      self.retry_poll = false
+      self.registered = false
+      self:release_pin()
+    elseif status < 0 then
+      self:record_retirement_error()
+      return
+    else
+      self.wake_pending = false
+      self.retry_poll = false
+      self.registered = false
+      self:release_pin()
+    end
+  end
+  self:notify()
 end
 
 local function ExternalWait:notify_if_ready()
-  raise NO_CONSTRUCTOR
+  if self.native.ready ~= 0 and self.done ~= nil and not self.notified then self:notify() end
 end
 
-local function ExternalWait:unaccepted(_waiting: Wait): boolean
-  raise NO_CONSTRUCTOR
+local function ExternalWait:unaccepted(waiting: Wait): boolean
+  const registrar: value = start_native_retirement_wait
+  return waiting.phase == WAIT_REGISTERING and waiting.stored_context == self and
+    waiting.register == registrar
+end
+
+--- Close an unused or already-retired external wait; idempotent.
+-- @usage async-io.md
+function ExternalWait:close()
+  if self.retired then return end
+  const bound? = self.cleanup_task
+  if bound ~= nil and bound.phase ~= TASK_FINISHED then
+    if bound.runtime.current_task ~= bound or not bound.cleanup_active then
+      raise "external wait is reserved for its Task cleanup"
+    end
+  end
+  if self.done ~= nil then raise "cannot close an active external wait" end
+  if self.native.armed ~= 0 and self.native.ready == 0 then
+    self.close_requested = true
+    return
+  end
+  self:retire()
+end
+
+--- Await with cancellation shielding; native waits require bound Task cleanup.
+-- @usage async-io.md
+function ExternalWait:wait_cleanup()
+  const task = running()
+  if task.runtime ~= self.runtime then
+    raise "external wait belongs to another async Runtime"
+  end
+  if self.retired then raise "external wait is consumed or closed" end
+  const bound? = self.cleanup_task
+  if bound == nil then raise "native retirement is not bound to a cleanup Task" end
+  if bound ~= task or not task.cleanup_active then
+    raise "external wait is reserved for its Task cleanup"
+  end
+  if self.awaited or self.close_requested then raise "external wait is consumed or closed" end
+  self.awaited = true
+  defer do
+    self.done = nil
+    clear_suspension(task)
+  end
+  const status = self:poll_native()
+  if self:is_abandoned_code(status) then
+    self.abandoned = true
+    self.wake_pending = false
+    self.retry_poll = false
+    self.registered = false
+    self:release_pin()
+    raise self.abandon_message
+  end
+  if status == 0 then
+    self.wake_pending = false
+    self.retry_poll = false
+    self.registered = false
+    self:release_pin()
+    return
+  end
+  if status < 0 then
+    self:record_retirement_error()
+  end
+  const result = coroutine.yield(
+    completion<|ExternalWait, nil, value|>(self, start_native_retirement_wait, WAIT_CLEANUP),
+    ASYNC_TAG) as Result<|nil, value|>
+  if self.abandoned or self:is_abandoned_code(self.native.status as integer) then
+    self.abandoned = true
+    self:release_pin()
+    raise self.abandon_message
+  end
+  case result
+  when error(failure) then raise failure
+  else
+  end
+end
+
+--- Opt this unused, unbound native retirement barrier into terminal abandonment
+-- when its register or retire callback returns `code`.
+-- @param code Negative 32-bit C `int` sentinel signaling permanent domain abandonment.
+-- @param message Non-empty error message published as the Task failure.
+-- @usage async-io.md
+function ExternalWait:allow_terminal_abandonment(code: integer, message: string)
+  if self.used or self.retired or self.cleanup_task ~= nil or
+      self.native.armed ~= 0 or self.native.retire == nil then
+    raise "terminal abandonment requires an unused, unbound native retirement barrier"
+  end
+  if code >= 0 or code < -2147483648 then
+    raise "terminal abandonment code must be a negative 32-bit integer"
+  end
+  if #message == 0 then
+    raise "terminal abandonment message must not be empty"
+  end
+  self.has_abandon_code = true
+  self.abandon_code = code
+  self.abandon_message = message
+end
+
+--- Prepare a pre-armed terminal gate for run_with_cleanup; retain owner as a root.
+-- On browser, register_fn receives a pointer to titan_browser_identity naming
+-- the pre-pinned wake callable, returning 0 (ready), 1 (linked), or a negative
+-- status without admission. retire_fn returns 0 (retired), 1 (pending), or a
+-- negative status. unregister_fn rolls back admission.
+-- @usage async-io.md
+function prepare_native_retirement(
+    owner: value, context: foreign *void,
+    register_fn: foreign function (*void, *void): int,
+    unregister_fn: foreign function (*void): void,
+    retire_fn: foreign function (*void): int): ExternalWait
+  if register_fn == nil or unregister_fn == nil or retire_fn == nil then
+    raise "native retirement callbacks must not be NULL"
+  end
+  const runtime = ensure_runtime()
+  if runtime.closing or runtime.exit_code ~= nil then
+    raise "cannot prepare an external wait while async Runtime is shutting down"
+  end
+  const wait = ExternalWait {
+    runtime = runtime, pin = nil, wake_callback = nil,
+    identity = foreign titan_browser_identity.new(),
+    done = nil, number = 0, used = false, registered = false,
+    registering = false, polling = false, wake_pending = false, retry_poll = false,
+    error_reported = false, has_abandon_code = false, abandon_code = 0, abandon_message = "",
+    abandoned = false, notified = false, retired = false, cleanup_task = nil,
+    native = foreign titan_async_retirement.new(), native_owner = owner,
+    awaited = false, close_requested = false
+  }
+  wait.native.context = context
+  wait.native.register_wait = register_fn
+  wait.native.unregister_wait = unregister_fn
+  wait.native.retire = retire_fn
+  wait.wake_callback = function (...: browser.BrowserValue): browser.BrowserValue
+    wait:on_wake()
+    return browser.BrowserValue.is_nil()
+  end
+  return wait
 end

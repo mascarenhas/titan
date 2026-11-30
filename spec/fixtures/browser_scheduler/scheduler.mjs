@@ -46,7 +46,7 @@ function watchTurns() {
 
 function makeHost(context, image) {
   const host = {callables: new Map(), notes: [], stdout: [], stderr: [], notificationErrors: [],
-    ticks: 0, disposing: undefined, cancels: [], settled: [], marked: false};
+    ticks: 0, disposing: undefined, cancels: [], settled: [], marked: false, controls: undefined};
   // Host work that records its cancellation and its settlement, which comes
   // after `ms` milliseconds even when cancelled.
   const work = (kind, name, ms) => ({kind,
@@ -62,6 +62,7 @@ function makeHost(context, image) {
   };
   channel.port2.postMessage(null);
   host.bindings = {
+    __miniDriver(controls) { host.controls = controls; },
     publish(name, callable) { host.callables.set(name, callable); },
     note(text) { host.notes.push(text); },
     macrotasks() { return BigInt(host.ticks); },
@@ -403,6 +404,58 @@ async function ownership(context, image) {
   }
 }
 
+// T1-1: a sole synchronous host wake arriving while async.loop() is parked in
+// WAIT_HELD with no other wake source must wake the driver on negative retire_fn,
+// preserve the barrier across a stray wake between drives, and retry cleanly.
+async function retirementWake(context, image) {
+  const host = makeHost(context, image);
+  let completed = false;
+  try {
+    await host.instance.initialize();
+    context.assert(host.controls, 'scheduler controls were not published');
+    const drive = host.call('retirement_park');
+    await until(context, () => host.notes.some(n => n.startsWith('retirement-id:')) &&
+      host.notes.includes('retirement-parked') && host.controls.snapshot().parked,
+      'retirement_park never reached WAIT_HELD');
+    const snap = host.controls.snapshot();
+    const summary = `driving=${snap.driving} parked=${snap.parked} requests=${snap.requests} ` +
+      `queue=${snap.queue} turnScheduled=${snap.turnScheduled}`;
+    context.assert(snap.driving && snap.parked && snap.requests === 0 &&
+      snap.queue === 0 && !snap.turnScheduled,
+      `expected WAIT_HELD with no other wake source: ${summary}`);
+    const idNote = host.notes.find(n => n.startsWith('retirement-id:'));
+    const [, state, slot, generation] = idNote.split(':').map(Number);
+    let watchdogFired = false;
+    const watchdog = setTimeout(() => {
+      watchdogFired = true;
+      host.instance.dispose({force: true}).catch(() => {});
+    }, 3000);
+    const wakeStatus = host.controls.fire(state, slot, generation);
+    context.assert(wakeStatus === 0, `sole retirement wake failed: ${wakeStatus}`);
+    let outcome;
+    try {
+      outcome = await drive;
+    } finally {
+      clearTimeout(watchdog);
+    }
+    context.assert(!watchdogFired,
+      'sole host wake during WAIT_HELD failed to wake relinquished loop');
+    context.assert(outcome === 'op:-5:async.native_retirement.retire:finished=0:listeners=0:polls=2',
+      `unexpected drive 1 outcome: ${outcome}`);
+    const strayStatus = host.controls.fire(state, slot, generation);
+    context.assert(strayStatus === 0, `stray retirement wake failed: ${strayStatus}`);
+    const retry = await host.call('retirement_retry');
+    context.assert(retry === 'ok:77:listeners=1:before=2:after=3',
+      `unexpected drive 2 retry outcome: ${retry}`);
+    context.assert(host.notificationErrors.length === 0,
+      `retirementWake recorded notification errors: ${host.notificationErrors.length}`);
+    completed = true;
+  } finally {
+    if (!completed) await host.instance.dispose({force: true}).catch(() => {});
+    await host.close();
+  }
+}
+
 export async function run(context) {
   context.assert(context.args.length === 1, 'pass the scheduler image');
   const image = await context.image(context.args[0]);
@@ -416,6 +469,7 @@ export async function run(context) {
     report.crowd = await crowd(context, image);
     await exits(context, image);
     await ownership(context, image);
+    await retirementWake(context, image);
     context.stdout(encode('SCHEDULER ' + JSON.stringify(report) + '\n'));
   } finally { restoreTurns(); timers.restore(); }
 }

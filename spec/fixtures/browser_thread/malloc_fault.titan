@@ -1,0 +1,175 @@
+foreign import "stdio.h"
+foreign import "malloc_fault.h"
+local async = import "async"
+local browser = import "browser"
+local gc = import "gc"
+local io = import "io"
+local os = import "os"
+local string = import "string"
+local thread = import "thread"
+
+record BigSenderMsg
+  const body: string
+  const reply: thread.Sender<|string|>
+end
+
+local function trigger(name: string)
+  const h = browser.binding("trigger")
+  defer h:close()
+  h:call(browser.BrowserValue.is_string(name))
+end
+
+local function deep_raise_with_trace_oom(depth: integer): integer
+  if depth <= 0 then
+    -- Arm guest malloc failure >= 512 B: safe_encode_wire("guest-trace-oom-boom")
+    -- uses ~60 B and succeeds, while pack_trace_report_alloc needs > 1000 B for
+    -- the 24-frame stack trace and returns NULL with out_oom = 1 (T3-6).
+    ffi.titan_thread_fault_arm_malloc(512 as foreign size_t, 1 as foreign int)
+    raise "guest-trace-oom-boom"
+  end
+  return 1 + deep_raise_with_trace_oom(depth - 1)
+end
+
+-- 1. Failed guest resize malloc on >256 B channel message containing a Sender
+--    raises "not enough memory", preserves head intact, and next try_receive()
+--    succeeds with the intact Sender (T3-10).
+local function seed_big_msg(
+    ch_tx: thread.Sender<|BigSenderMsg|>, payload: string): thread.Receiver<|string|>
+  local rep_tx, rep_rx = thread.channel<|string|>(1)
+  if not ch_tx:try_send(BigSenderMsg(payload, rep_tx)) then
+    raise "failed to seed large message"
+  end
+  return rep_rx
+end
+
+local function run_recv_resize_oom()
+  local ch_tx, ch_rx = thread.channel<|BigSenderMsg|>(2)
+  defer ch_tx:close()
+  defer ch_rx:close()
+
+  const payload = string.rep("M", 1024)
+  const rep_rx = seed_big_msg(ch_tx, payload)
+  defer rep_rx:close()
+  -- Drop the local Sender handle via GC so the buffered message holds the sole live Sender ref.
+  gc.collect()
+  gc.collect()
+  if rep_rx:is_closed() then
+    raise "seed message did not retain Sender attachment"
+  end
+  ffi.titan_thread_fault_reset()
+  ffi.titan_thread_fault_arm_malloc(512 as foreign size_t, 1 as foreign int)
+  local caught = false
+  local got = ""
+  do
+    local _, _ = ch_rx:try_receive()
+  catch
+    caught = true
+    got = string.tostring(error)
+  end
+  const hits = ffi.titan_thread_fault_hits()
+  ffi.titan_thread_fault_reset()
+  if not caught or string.find(got, "not enough memory", 1, true) == nil then
+    raise "expected 'not enough memory' on resize OOM, got: " .. got
+  end
+  if hits ~= 1 then
+    raise "expected exactly 1 __wrap_malloc hit"
+  end
+  if rep_rx:is_closed() then
+    raise "resize OOM dropped Sender attachment in buffered head message"
+  end
+
+  local ok, msg? = ch_rx:try_receive()
+  if not ok or msg == nil then
+    raise "head message lost after resize OOM"
+  end
+  if msg.body ~= payload then
+    raise "head message payload corrupted after resize OOM"
+  end
+  if not msg.reply:try_send("sender-intact") then
+    raise "recovered Sender failed to send"
+  end
+  msg.reply:close()
+  const echo = rep_rx:receive()
+  if echo ~= "sender-intact" then
+    raise "unexpected echo: " .. echo
+  end
+  io.print("recv-resize-oom-ok")
+end
+
+-- 2. Failed guest pack_trace_report_alloc malloc propagates FLAG_TRACE_OOM
+--    diagnostic marker to parent join() (T3-6 + T3-10).
+local function run_trace_pack_oom()
+  const w = thread.spawn(function (): integer
+    return deep_raise_with_trace_oom(24)
+  end)
+  const st = w:join()
+  local failed, err? = st:has_failed()
+  if not failed or err == nil then
+    raise "expected child failure on trace pack OOM"
+  end
+  if err.error ~= "guest-trace-oom-boom" then
+    raise "expected error 'guest-trace-oom-boom', got: " .. string.tostring(err.error)
+  end
+  if string.find(err.traceback, "[traceback omitted: out of memory]", 1, true) == nil then
+    raise "expected FLAG_TRACE_OOM marker in traceback, got: " .. err.traceback
+  end
+  io.print("trace-pack-oom-ok")
+end
+
+-- 3. Thread:task() cleanup throws (OOM inside self:cancel) while bound to a live
+--    child Worker: RetirementGate cancels and waits for physical retirement +
+--    child defer stdout flush BEFORE the cleanup exception publishes (T3-10).
+local function run_task_cleanup_throw()
+  local r_tx, r_rx = thread.channel<|string|>(1)
+  defer r_tx:close()
+  defer r_rx:close()
+  local g_tx, g_rx = thread.channel<|string|>(1)
+  defer g_tx:close()
+  defer g_rx:close()
+
+  const w = thread.spawn_two(function (out: thread.Sender<|string|>, gate: thread.Receiver<|string|>): integer
+    defer do
+      ffi.fputs("child-cleanup-throw-out\n", ffi.stdout)
+      ffi.fflush(ffi.stdout)
+    end
+    out:send("ready")
+    local _ = gate:receive()
+    return 1
+  end, r_tx, g_rx)
+
+  const _ = r_rx:receive()
+  const t = w:task()
+  const big_reason = async.CancellationReason.simple(string.rep("R", 700))
+
+  ffi.titan_thread_fault_reset()
+  ffi.titan_thread_fault_arm_malloc(512 as foreign size_t, 4 as foreign int)
+  t:cancel(big_reason)
+  const st = async.join(t)
+  const hits = ffi.titan_thread_fault_hits()
+  ffi.titan_thread_fault_reset()
+
+  trigger("assert_zero_workers")
+  if hits < 1 then
+    raise "expected __wrap_malloc to fault self:cancel inside Thread:task() cleanup"
+  end
+  if not st:has_cancelled() then
+    raise "expected Thread:task() to settle as cancelled after RetirementGate retired child"
+  end
+  os.stdout:write("after-cleanup-throw\n")
+end
+
+function main(args: {string}): integer
+  const mode = args[1] or "all"
+  if mode == "recv-resize-oom" then
+    run_recv_resize_oom()
+  elseif mode == "trace-pack-oom" then
+    run_trace_pack_oom()
+  elseif mode == "task-cleanup-throw" then
+    run_task_cleanup_throw()
+  else
+    run_recv_resize_oom()
+    run_trace_pack_oom()
+    run_task_cleanup_throw()
+  end
+  return 0
+end

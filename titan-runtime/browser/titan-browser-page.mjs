@@ -86,6 +86,7 @@ export async function execute(config, host) {
     const stderr = byteSink(host.stderr);
     // --imports names a module whose default export is create's `imports`.
     const imports = config.imports === undefined ? undefined : (await host.module(config.imports)).default;
+    const importsModule = config.imports === undefined ? undefined : await host.url?.(config.imports);
     if (config.imports !== undefined && imports === undefined) throw new Error("--imports module must have a default export");
     const processes = config.processes === undefined ? undefined : await host.processes(config.processes);
     const context = Object.freeze({
@@ -124,7 +125,7 @@ export async function execute(config, host) {
         return;
     }
     const { create, locateFile } = await context.image(config.file);
-    const instance = create({ stdout, stderr, locateFile, imports, processes, stdoutKind: config.stdoutKind, stderrKind: config.stderrKind });
+    const instance = create({ stdout, stderr, locateFile, imports, importsModule, processes, stdoutKind: config.stdoutKind, stderrKind: config.stderrKind });
     try {
         try { await instance.initialize(); }
         catch (error) {
@@ -190,6 +191,7 @@ export async function startPage(config) {
                 return resolved;
             });
         },
+        url: path => url(path),
         image(path) {
             if (!images.has(path)) images.set(path, import(url(path)).then(module => {
                 if (typeof module.default !== "function") throw new Error("image must export a default create function");

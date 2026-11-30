@@ -130,6 +130,7 @@ compiler spec/coder/browser_providers_spec.lua 1.000 - 3.843
 compiler spec/coder/browser_scheduler_spec.lua 1.000 - 0.360
 compiler spec/coder/browser_stdlib_closure_spec.lua 1.000 - 0.453
 compiler spec/coder/browser_stdlib_gate_spec.lua 1.000 - 0.391
+compiler spec/coder/browser_thread_spec.lua 1.000 - 0.500
 compiler spec/coder/browser_toolchain_spec.lua 1.000 - 1.640
 compiler spec/coder/browser_trace_entries_spec.lua 1.000 - 39.532
 compiler spec/coder/build_scheduler_spec.lua 1.000 - 8.734

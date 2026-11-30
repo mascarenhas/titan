@@ -1,0 +1,659 @@
+-- Browser pre-armed ExternalWait retirement barrier tests (D10 / ARCH-7).
+foreign import "titan/browser.h"
+local ext_browser = import "browser"
+
+-- Fixture slots in an owned uint32_t[13] array:
+-- [0] ready (0|1), [1] register_calls, [2] unregister_calls, [3] retire_calls,
+-- [4] register_error (positive errno magnitude), [5] retire_error (positive errno magnitude),
+-- [6] target.state, [7] target.slot, [8] target.generation,
+-- [9] wake_in_register (0|1), [10] wake_in_retire (0|1),
+-- [11] active_poll_depth, [12] max_poll_depth.
+local foreign function browser_retire_register(context: *void, target: *void): int
+  local f = context as *uint32_t
+  f[1] = f[1] + 1
+  local id = target as const *titan_browser_identity
+  f[6] = id.state
+  f[7] = id.slot
+  f[8] = id.generation
+  if f[9] ~= 0 then
+    local res = foreign titan_browser_sync_result.new()
+    ffi.titan_browser_call_sync(id, 0 as uint32_t, nil, res)
+  end
+  if f[4] ~= 0 then return -(f[4] as int) end
+  if f[0] ~= 0 then
+    if f[9] == 0 then return 0 end
+  end
+  return 1
+end
+
+local foreign function browser_retire_unregister(context: *void)
+  local f = context as *uint32_t
+  f[2] = f[2] + 1
+  f[6] = 0
+  f[7] = 0
+  f[8] = 0
+end
+
+local foreign function browser_retire_poll(context: *void): int
+  local f = context as *uint32_t
+  f[3] = f[3] + 1
+  f[11] = f[11] + 1
+  if f[11] > f[12] then f[12] = f[11] end
+  local rc: int = 0
+  if f[10] == 2 then
+    if f[7] ~= 0 then
+      -- Simulate check-then-wake race: observed pending, then wake fired before return.
+      f[10] = 0
+      rc = 1
+      f[0] = 1
+      local id = foreign titan_browser_identity.new()
+      id.state = f[6]
+      id.slot = f[7]
+      id.generation = f[8]
+      local res = foreign titan_browser_sync_result.new()
+      ffi.titan_browser_call_sync(id, 0 as uint32_t, nil, res)
+    end
+  else
+    if f[10] == 1 then
+      if f[7] ~= 0 then
+        f[10] = 0
+        local id = foreign titan_browser_identity.new()
+        id.state = f[6]
+        id.slot = f[7]
+        id.generation = f[8]
+        local res = foreign titan_browser_sync_result.new()
+        ffi.titan_browser_call_sync(id, 0 as uint32_t, nil, res)
+      end
+    end
+    if f[0] == 0 then
+      rc = 1
+    elseif f[5] ~= 0 then
+      rc = -(f[5] as int)
+    end
+  end
+  f[11] = f[11] - 1
+  return rc
+end
+local function browser_retire_signal(fixture: owned uint32_t[])
+  fixture[0] = 1
+  if fixture[7] ~= 0 then
+    local id = foreign titan_browser_identity.new()
+    id.state = fixture[6]
+    id.slot = fixture[7]
+    id.generation = fixture[8]
+    local result = foreign titan_browser_sync_result.new()
+    const status: integer = ext_browser.call_sync(
+        id as foreign const *void, 0, nil, result as foreign *void)
+    test.assert(status == (ffi.TITAN_BROWSER_OK as integer),
+        "browser retirement wake call_sync failed")
+  end
+end
+
+local function browser_retire_new_fixture(ready: boolean): owned uint32_t[]
+  const fixture: owned uint32_t[] = foreign uint32_t.new_array(13)
+  if ready then fixture[0] = 1 end
+  return fixture
+end
+
+local function browser_retire_expect_rejected(action: function (): (), label: string)
+  local caught = false
+  do
+    action()
+  catch
+    caught = true
+  end
+  test.assert(caught, "expected rejection: " .. label)
+end
+
+function test_browser_native_retirement_barrier(context: test.Context)
+  context:run("normal_wait_cleanup_withholds_terminal_until_retired",
+      function (_: test.Context)
+    runtime_test.run(function ()
+      const fixture = browser_retire_new_fixture(false)
+      const barrier = async.prepare_native_retirement(
+          fixture, fixture as foreign *void,
+          browser_retire_register, browser_retire_unregister, browser_retire_poll)
+      local cleanup_started = false
+      local cleanup_finished = false
+      local listener_fired = false
+      const task = async.run_with_cleanup<|integer, value|>(function (): integer
+        return 77
+      end, function (_: async.CancellationReason<|value|>?)
+        cleanup_started = true
+        defer barrier:close()
+        barrier:wait_cleanup()
+        cleanup_finished = true
+      end, barrier)
+      task:add_terminal_listener(function (_: async.TaskStatus<|integer, value|>)
+        listener_fired = true
+      end)
+
+      -- Drive until cleanup is parked on wait_cleanup.
+      while not cleanup_started do async.yield() end
+      timer.sleep(10)
+      test.assert(not cleanup_finished and not listener_fired and
+          not task:status():has_finished(),
+          "Task published terminal status before browser retirement")
+
+      browser_retire_signal(fixture)
+      local ok, value? = async.join(task):has_succeeded()
+      test.assert(ok and value == 77 and cleanup_finished and listener_fired and
+          fixture[1] == 1 and fixture[2] == 0 and fixture[3] >= 1,
+          "normal browser retirement wait did not complete cleanly")
+    end)
+  end)
+  context:run("throwing_cleanup_still_withholds_terminal_and_slot_until_retired",
+      function (sub: test.Context)
+    sub:log("BEGIN expected uncaught async Task diagnostics")
+    defer sub:log("END expected uncaught async Task diagnostics")
+    runtime_test.run(function ()
+      const fixture = browser_retire_new_fixture(false)
+      const barrier = async.prepare_native_retirement(
+          fixture, fixture as foreign *void,
+          browser_retire_register, browser_retire_unregister, browser_retire_poll)
+      local cleanup_ran = false
+      local slot_released = false
+      local retired_before_release = false
+      const task = async.run_with_cleanup<|integer, value|>(function (): integer
+        return 99
+      end, function (_: async.CancellationReason<|value|>?)
+        cleanup_ran = true
+        -- Simulate OOM or unexpected error before wait_cleanup() is reached.
+        raise "simulated cleanup error"
+      end, barrier)
+      task:add_terminal_listener(function (_: async.TaskStatus<|integer, value|>)
+        retired_before_release = fixture[0] == 1
+        slot_released = true
+      end)
+
+      while not cleanup_ran do async.yield() end
+      -- Give the scheduler multiple turns while the barrier is still pending.
+      timer.sleep(15)
+      test.assert(not slot_released and not task:status():has_finished(),
+          "throwing cleanup published READY_TERMINAL / released slot before retirement")
+
+      -- Signalling retirement now must publish READY_TERMINAL and release the slot.
+      browser_retire_signal(fixture)
+      const status = async.join(task)
+      test.assert(status:has_finished() and slot_released and retired_before_release,
+          "retirement wake did not publish withheld Task after throwing cleanup")
+      -- Original body success was overwritten or failed cleanly after retirement.
+      test.assert(fixture[1] == 1 and fixture[2] == 0)
+    end)
+  end)
+
+  context:run("pre_retired_inline_and_registration_rollback_and_guards",
+      function (_: test.Context)
+    runtime_test.run(function ()
+      -- NULL callback validation.
+      const dummy = browser_retire_new_fixture(true)
+      browser_retire_expect_rejected(function ()
+        async.prepare_native_retirement(
+            dummy, dummy as foreign *void,
+            nil, browser_retire_unregister, browser_retire_poll)
+      end, "NULL register_fn")
+      browser_retire_expect_rejected(function ()
+        async.prepare_native_retirement(
+            dummy, dummy as foreign *void,
+            browser_retire_register, nil, browser_retire_poll)
+      end, "NULL unregister_fn")
+      browser_retire_expect_rejected(function ()
+        async.prepare_native_retirement(
+            dummy, dummy as foreign *void,
+            browser_retire_register, browser_retire_unregister, nil)
+      end, "NULL retire_fn")
+
+      -- Unused close is idempotent and releases its pin cleanly.
+      const unused = async.prepare_native_retirement(
+          dummy, dummy as foreign *void,
+          browser_retire_register, browser_retire_unregister, browser_retire_poll)
+      unused:close()
+      unused:close()
+      browser_retire_expect_rejected(function ()
+        async.run_with_cleanup<|nil, value|>(function (): nil return nil end,
+            function (_: async.CancellationReason<|value|>?) end, unused)
+      end, "binding closed ExternalWait")
+
+      -- Inline already-retired registration (register_fn returns 0).
+      const ready_fix = browser_retire_new_fixture(true)
+      const inline_barrier = async.prepare_native_retirement(
+          ready_fix, ready_fix as foreign *void,
+          browser_retire_register, browser_retire_unregister, browser_retire_poll)
+      const inline_task = async.run_with_cleanup<|integer, value|>(function (): integer
+        return 123
+      end, function (_: async.CancellationReason<|value|>?)
+        defer inline_barrier:close()
+        inline_barrier:wait_cleanup()
+      end, inline_barrier)
+      local inline_ok, inline_val? = async.join(inline_task):has_succeeded()
+      test.assert(inline_ok and inline_val == 123 and
+          ready_fix[1] == 1 and ready_fix[2] == 0 and ready_fix[3] == 1)
+
+      -- Negative register_fn fails run_with_cleanup synchronously and rolls back.
+      const fail_fix = browser_retire_new_fixture(false)
+      fail_fix[4] = 22
+      const fail_barrier = async.prepare_native_retirement(
+          fail_fix, fail_fix as foreign *void,
+          browser_retire_register, browser_retire_unregister, browser_retire_poll)
+      defer fail_barrier:close()
+      local caught_op = false
+      do
+        async.run_with_cleanup<|nil, value|>(function (): nil return nil end,
+            function (_: async.CancellationReason<|value|>?) end, fail_barrier)
+      catch
+        if error is async.OperationError then
+          const op: async.OperationError = error
+          caught_op = op.code == -22 and op.operation == "async.native_retirement.register"
+        end
+      end
+      test.assert(caught_op and fail_fix[1] == 1 and fail_fix[2] == 0,
+          "negative register_fn did not raise OperationError without unlinking unaccepted wait")
+    end)
+  end)
+
+  context:run("runtime_failure_unwind_waits_for_retirement_and_retire_error_fails_runtime",
+      function (sub: test.Context)
+    sub:log("BEGIN expected uncaught async Task diagnostics")
+    defer sub:log("END expected uncaught async Task diagnostics")
+    -- First: an unrelated fatal Runtime failure unwinds the Task, yet
+    -- READY_TERMINAL and terminal listeners still wait until the barrier retires.
+    const fixture = browser_retire_new_fixture(false)
+    const barrier = async.prepare_native_retirement(
+        fixture, fixture as foreign *void,
+        browser_retire_register, browser_retire_unregister, browser_retire_poll)
+    const timeout = ext_browser.binding("titan:timeout")
+    defer timeout:close()
+    local wake_request: ext_browser.BrowserRequest? = nil
+    defer do
+      const req? = wake_request
+      if req ~= nil then req:close() end
+    end
+    local cleanup_entered = false
+    local slot_released = false
+    local retired_before_release = false
+    local signaled_after_unwind = false
+    local task_ref: async.Task<|integer, value|>? = nil
+    const task = async.run_with_cleanup<|integer, value|>(function (): integer
+      timer.sleep(60000)
+      return 1
+    end, function (_: async.CancellationReason<|value|>?)
+      cleanup_entered = true
+      wake_request = timeout:start(
+          function (...: ext_browser.BrowserValue): ext_browser.BrowserValue
+            const t? = task_ref
+            signaled_after_unwind = cleanup_entered and not slot_released and
+                t ~= nil and not t:status():has_finished()
+            browser_retire_signal(fixture)
+            return ext_browser.BrowserValue.is_nil()
+          end,
+          function (...: ext_browser.BrowserValue): ext_browser.BrowserValue
+            return ext_browser.BrowserValue.is_nil()
+          end,
+          ext_browser.BrowserValue.is_float(20))
+      raise "cleanup threw during runtime failure unwind"
+    end, barrier)
+    task_ref = task
+    task:add_terminal_listener(function (_: async.TaskStatus<|integer, value|>)
+      retired_before_release = fixture[0] == 1
+      slot_released = true
+    end)
+    -- Trigger a fatal Runtime failure from an independent callback so task unwinds
+    -- into cleanup and throws while the browser retirement barrier stays pending.
+    async.run<|nil, value|>(function (): nil
+      async.await<|nil, value|>(function (_r: function (nil): (), _j: function (value): (),
+          fatal: function (value, string): ())
+        fatal("boom-runtime-failure", "synthetic-trace")
+      end)
+      return nil
+    end)
+    local loop_err: value = nil
+    do
+      async.loop()
+    catch
+      loop_err = error
+    end
+    test.assert(loop_err == "boom-runtime-failure" and signaled_after_unwind and
+        slot_released and retired_before_release and task:status():has_finished(),
+        "runtime.failure unwind did not wait for browser retirement barrier")
+
+    -- Second (T1-1): negative retire_fn withholds terminal status & listeners,
+    -- raises OperationError from async.loop(), and succeeds on a second loop() retry.
+    const err_fix = browser_retire_new_fixture(false)
+    err_fix[5] = 5
+    const err_barrier = async.prepare_native_retirement(
+        err_fix, err_fix as foreign *void,
+        browser_retire_register, browser_retire_unregister, browser_retire_poll)
+    local err_cleanup_started = false
+    local err_listener_count = 0
+    const err_task = async.run_with_cleanup<|integer, value|>(function (): integer
+      return 77
+    end, function (_: async.CancellationReason<|value|>?)
+      err_cleanup_started = true
+      defer err_barrier:close()
+      err_barrier:wait_cleanup()
+    end, err_barrier)
+    err_task:add_terminal_listener(function (_: async.TaskStatus<|integer, value|>)
+      err_listener_count = err_listener_count + 1
+    end)
+    async.run<|nil, value|>(function (): nil
+      while not err_cleanup_started do async.yield() end
+      browser_retire_signal(err_fix)
+      return nil
+    end)
+    local retire_op_ok = false
+    do
+      async.loop()
+    catch
+      if error is async.OperationError then
+        const op: async.OperationError = error
+        retire_op_ok = op.code == -5 and op.operation == "async.native_retirement.retire"
+      end
+    end
+    test.assert(retire_op_ok,
+        "negative retire_fn did not raise OperationError from browser async.loop")
+    test.assert(not err_task:status():has_finished() and err_listener_count == 0,
+        "negative retire_fn published terminal status or ran listener before retirement")
+
+    -- Clear transient error and retry on a second async.loop(): succeeds once.
+    err_fix[5] = 0
+    async.loop()
+    local retry_ok, retry_val? = err_task:status():has_succeeded()
+    test.assert(retry_ok and retry_val == 77 and err_listener_count == 1,
+        "second async.loop retry did not complete retirement and release listener once")
+  end)
+
+  context:run("reentrant_wake_inside_register_and_retire_and_unused_wait_liveness",
+      function (sub: test.Context)
+    sub:log("BEGIN expected uncaught async Task diagnostics")
+    defer sub:log("END expected uncaught async Task diagnostics")
+    runtime_test.run(function ()
+      -- T1-2a: synchronous wake inside register_wait returning 1 (linked) polls once.
+      const reg_wake_fix = browser_retire_new_fixture(true)
+      reg_wake_fix[9] = 1
+      const reg_wake_barrier = async.prepare_native_retirement(
+          reg_wake_fix, reg_wake_fix as foreign *void,
+          browser_retire_register, browser_retire_unregister, browser_retire_poll)
+      const reg_wake_task = async.run_with_cleanup<|integer, value|>(function (): integer
+        return 31
+      end, function (_: async.CancellationReason<|value|>?)
+        defer reg_wake_barrier:close()
+        reg_wake_barrier:wait_cleanup()
+      end, reg_wake_barrier)
+      local rw_ok, rw_val? = async.join(reg_wake_task):has_succeeded()
+      test.assert(rw_ok and rw_val == 31 and reg_wake_fix[1] == 1 and
+          reg_wake_fix[2] == 0 and reg_wake_fix[3] == 1 and reg_wake_fix[12] == 1,
+          "synchronous wake inside register_wait failed single-poll invariant")
+
+      -- T1-2b: synchronous wake inside register_wait returning < 0 never calls retire_fn.
+      const reg_rej_fix = browser_retire_new_fixture(true)
+      reg_rej_fix[4] = 22
+      reg_rej_fix[9] = 1
+      const reg_rej_barrier = async.prepare_native_retirement(
+          reg_rej_fix, reg_rej_fix as foreign *void,
+          browser_retire_register, browser_retire_unregister, browser_retire_poll)
+      defer reg_rej_barrier:close()
+      browser_retire_expect_rejected(function ()
+        async.run_with_cleanup<|nil, value|>(function (): nil return nil end,
+            function (_: async.CancellationReason<|value|>?) end, reg_rej_barrier)
+      end, "rejected register_wait with synchronous wake")
+      test.assert(reg_rej_fix[1] == 1 and reg_rej_fix[2] == 0 and reg_rej_fix[3] == 0,
+          "rejected register_wait with synchronous wake invoked retire_fn or unregister_fn")
+
+      -- T1-2c: synchronous wake inside retire_fn before returning 0 never re-enters retire_fn.
+      const ret_wake_fix = browser_retire_new_fixture(false)
+      ret_wake_fix[10] = 1
+      const ret_wake_barrier = async.prepare_native_retirement(
+          ret_wake_fix, ret_wake_fix as foreign *void,
+          browser_retire_register, browser_retire_unregister, browser_retire_poll)
+      local rw_cleanup_started = false
+      const ret_wake_task = async.run_with_cleanup<|integer, value|>(function (): integer
+        return 42
+      end, function (_: async.CancellationReason<|value|>?)
+        rw_cleanup_started = true
+        defer ret_wake_barrier:close()
+        ret_wake_barrier:wait_cleanup()
+      end, ret_wake_barrier)
+      while not rw_cleanup_started do async.yield() end
+      browser_retire_signal(ret_wake_fix)
+      local ret_ok, ret_val? = async.join(ret_wake_task):has_succeeded()
+      test.assert(ret_ok and ret_val == 42 and ret_wake_fix[1] == 1 and
+          ret_wake_fix[2] == 0 and ret_wake_fix[12] == 1,
+          "synchronous wake inside retire_fn re-entered retirement poll")
+
+      -- T1-2d: synchronous wake during pending retire_fn re-polls sequentially
+      -- without losing the wake or re-entering retire_fn.
+      const race_fix = browser_retire_new_fixture(false)
+      race_fix[10] = 2
+      const race_barrier = async.prepare_native_retirement(
+          race_fix, race_fix as foreign *void,
+          browser_retire_register, browser_retire_unregister, browser_retire_poll)
+      const race_task = async.run_with_cleanup<|integer, value|>(function (): integer
+        return 55
+      end, function (_: async.CancellationReason<|value|>?)
+        defer race_barrier:close()
+        race_barrier:wait_cleanup()
+      end, race_barrier)
+      local race_ok, race_val? = async.join(race_task):has_succeeded()
+      test.assert(race_ok and race_val == 55 and race_fix[1] == 1 and
+          race_fix[2] == 0 and race_fix[3] == 2 and race_fix[12] == 1,
+          "check-then-wake race during pending retire_fn lost wake or re-entered poll")
+    end)
+
+    -- T1-5: a live, unused prepare_native_retirement wait must NOT hold the browser
+    -- event loop alive against an unrelated stranded orphan Task.
+    const idle_fix = browser_retire_new_fixture(false)
+    const unused_live = async.prepare_native_retirement(
+        idle_fix, idle_fix as foreign *void,
+        browser_retire_register, browser_retire_unregister, browser_retire_poll)
+    defer unused_live:close()
+    async.run<|nil, value|>(function (): nil
+      async.suspend(async.ResumeToken("t1-5-orphan"), nil)
+      return nil
+    end)
+    local idle_err = ""
+    do
+      async.loop()
+    catch
+      if error is string then idle_err = error end
+    end
+    test.assert(idle_err == "async Runtime became idle while Tasks were waiting",
+        "unused prepared ExternalWait held browser loop alive: " .. idle_err)
+    -- unused_live remains strongly referenced past async.loop() until defer close().
+    unused_live:close()
+    test.assert(idle_fix[1] == 0 and idle_fix[2] == 0 and idle_fix[3] == 0)
+  end)
+
+  context:run("pre_drive_synchronous_retire_error_reports_once_ignores_stray_wake_and_retries",
+      function (_: test.Context)
+    -- T1-1: negative error latched synchronously during admit_cleanup before the
+    -- first async.loop() must be reported on drive 1 (not cleared), must ignore
+    -- stray wakes between drives, and must retry cleanly on drive 2.
+    const pre_fix = browser_retire_new_fixture(true)
+    pre_fix[5] = 5
+    pre_fix[9] = 1
+    const pre_barrier = async.prepare_native_retirement(
+        pre_fix, pre_fix as foreign *void,
+        browser_retire_register, browser_retire_unregister, browser_retire_poll)
+    local pre_listeners = 0
+    const pre_task = async.run_with_cleanup<|integer, value|>(function (): integer
+      return 88
+    end, function (_: async.CancellationReason<|value|>?)
+      defer pre_barrier:close()
+      pre_barrier:wait_cleanup()
+    end, pre_barrier)
+    pre_task:add_terminal_listener(function (_: async.TaskStatus<|integer, value|>)
+      pre_listeners = pre_listeners + 1
+    end)
+    test.assert(pre_fix[1] == 1 and pre_fix[3] == 1 and
+        not pre_task:status():has_finished() and pre_listeners == 0,
+        "pre-drive synchronous error setup did not latch during admit_cleanup")
+
+    -- Drive 1 must report the pre-drive error without clearing it for retry.
+    local drive1_ok = false
+    do
+      async.loop()
+    catch
+      if error is async.OperationError then
+        const op: async.OperationError = error
+        drive1_ok = op.code == -5 and op.operation == "async.native_retirement.retire"
+      end
+    end
+    test.assert(drive1_ok and pre_fix[3] == 1 and
+        not pre_task:status():has_finished() and pre_listeners == 0,
+        "first async.loop did not report pre-drive retirement error once")
+
+    -- Stray wake between drives must neither re-poll retire_fn nor defeat drive 2 retry.
+    browser_retire_signal(pre_fix)
+    test.assert(pre_fix[3] == 1 and not pre_task:status():has_finished() and pre_listeners == 0,
+        "stray wake between drives polled retire_fn or published terminal status")
+
+    -- Clear transient error and run drive 2: retries retire_fn and completes cleanly.
+    pre_fix[5] = 0
+    async.loop()
+    local pre_ok, pre_val? = pre_task:status():has_succeeded()
+    test.assert(pre_ok and pre_val == 88 and pre_listeners == 1 and pre_fix[3] == 2,
+        "drive 2 did not retry after pre-drive error and stray wake")
+
+    -- Two barriers failing pre-drive report each unreported error once before retrying.
+    const first_fix = browser_retire_new_fixture(true)
+    first_fix[5] = 5
+    first_fix[9] = 1
+    const second_fix = browser_retire_new_fixture(true)
+    second_fix[5] = 6
+    second_fix[9] = 1
+    const b1 = async.prepare_native_retirement(
+        first_fix, first_fix as foreign *void,
+        browser_retire_register, browser_retire_unregister, browser_retire_poll)
+    const b2 = async.prepare_native_retirement(
+        second_fix, second_fix as foreign *void,
+        browser_retire_register, browser_retire_unregister, browser_retire_poll)
+    const t1 = async.run_with_cleanup<|integer, value|>(function (): integer return 11 end,
+        function (_: async.CancellationReason<|value|>?)
+          defer b1:close()
+          b1:wait_cleanup()
+        end, b1)
+    const t2 = async.run_with_cleanup<|integer, value|>(function (): integer return 22 end,
+        function (_: async.CancellationReason<|value|>?)
+          defer b2:close()
+          b2:wait_cleanup()
+        end, b2)
+    local code1 = 0
+    do async.loop() catch
+      if error is async.OperationError then code1 = (error as async.OperationError).code end
+    end
+    local code2 = 0
+    do async.loop() catch
+      if error is async.OperationError then code2 = (error as async.OperationError).code end
+    end
+    test.assert(code1 == -5 and code2 == -6 and
+        not t1:status():has_finished() and not t2:status():has_finished(),
+        "two pre-drive barriers did not report each unreported error once")
+    -- Stray wake on t1 after both are reported must still not poll before drive 3.
+    browser_retire_signal(first_fix)
+    test.assert(first_fix[3] == 1 and second_fix[3] == 1)
+    first_fix[5] = 0
+    second_fix[5] = 0
+    async.loop()
+    local ok1, v1? = t1:status():has_succeeded()
+    local ok2, v2? = t2:status():has_succeeded()
+    test.assert(ok1 and v1 == 11 and ok2 and v2 == 22 and
+        first_fix[3] == 2 and second_fix[3] == 2)
+  end)
+end
+
+-- Verify T3-2: generic prepare_native_retirement treats -1073741824 as retryable
+-- OperationError, while opted-in allow_terminal_abandonment terminates immediately
+-- with the caller-owned message on both immediate and wake-driven retirement.
+function test_external_wait_terminal_abandonment_opt_in(context: test.Context)
+  const sentinel = -1073741824
+  context:run("validation", function (_: test.Context)
+    runtime_test.run(function ()
+      const fix = browser_retire_new_fixture(false)
+      const wait = async.prepare_native_retirement(
+        fix, fix as foreign *void,
+        browser_retire_register, browser_retire_unregister, browser_retire_poll)
+      defer wait:close()
+      local bad = 0
+      do wait:allow_terminal_abandonment(0, "bad") catch bad = bad + 1 end
+      do wait:allow_terminal_abandonment(1, "bad") catch bad = bad + 1 end
+      do wait:allow_terminal_abandonment(-2147483649, "bad") catch bad = bad + 1 end
+      do wait:allow_terminal_abandonment(sentinel, "") catch bad = bad + 1 end
+      test.assert(bad == 4, "invalid allow_terminal_abandonment arguments were not rejected")
+    end)
+  end)
+
+  context:run("generic_negative_code_still_retries_and_preserves_success", function (_: test.Context)
+    const fix = browser_retire_new_fixture(false)
+    fix[5] = 1073741824
+    const barrier = async.prepare_native_retirement(
+      fix, fix as foreign *void,
+      browser_retire_register, browser_retire_unregister, browser_retire_poll)
+    const task = async.run_with_cleanup<|integer, value|>(function (): integer
+      browser_retire_signal(fix)
+      return 41
+    end, function (_: async.CancellationReason<|value|>?)
+      defer barrier:close()
+      barrier:wait_cleanup()
+    end, barrier)
+    local saw_op_error = false
+    do
+      async.loop()
+    catch
+      if error is async.OperationError then
+        const op: async.OperationError = error
+        saw_op_error = op.code == sentinel and op.operation == "async.native_retirement.retire"
+      end
+    end
+    test.assert(saw_op_error and not task:status():has_finished(),
+      "generic browser wait did not preserve retryable OperationError for -1073741824")
+    fix[5] = 0
+    async.loop()
+    local ok, val? = task:status():has_succeeded()
+    test.assert(ok and val == 41 and fix[3] == 2,
+      "generic browser wait did not retry to success after -1073741824")
+  end)
+
+  context:run("opted_in_barrier_abandons_terminally_without_retry", function (_: test.Context)
+    const fix = browser_retire_new_fixture(false)
+    fix[5] = 1073741824
+    const barrier = async.prepare_native_retirement(
+      fix, fix as foreign *void,
+      browser_retire_register, browser_retire_unregister, browser_retire_poll)
+    barrier:allow_terminal_abandonment(sentinel, "custom browser domain abandoned")
+    const task = async.run_with_cleanup<|integer, value|>(function (): integer
+      browser_retire_signal(fix)
+      return 42
+    end, function (_: async.CancellationReason<|value|>?)
+      defer barrier:close()
+      barrier:wait_cleanup()
+    end, barrier)
+    local late_rejected = false
+    do barrier:allow_terminal_abandonment(-5, "late") catch late_rejected = true end
+    test.assert(late_rejected, "bound barrier accepted late allow_terminal_abandonment")
+    async.loop()
+    local failed, err? = task:status():has_failed()
+    test.assert(failed and err ~= nil and err.error == "custom browser domain abandoned" and fix[3] == 1,
+      "opted-in browser barrier did not abandon terminally with custom message")
+
+    -- Immediate status == 0 registration path with abandoned retire poll raises custom message.
+    const imm_fix = browser_retire_new_fixture(true)
+    imm_fix[5] = 1073741824
+    const imm = async.prepare_native_retirement(
+      imm_fix, imm_fix as foreign *void,
+      browser_retire_register, browser_retire_unregister, browser_retire_poll)
+    imm:allow_terminal_abandonment(sentinel, "immediate browser abandoned")
+    local imm_msg = ""
+    do
+      const _ = async.run_with_cleanup<|integer, value|>(function (): integer return 1 end,
+        function (_: async.CancellationReason<|value|>?)
+          defer imm:close()
+          imm:wait_cleanup()
+        end, imm)
+    catch
+      if error is string then imm_msg = error as string end
+    end
+    test.assert(imm_msg == "immediate browser abandoned",
+      "immediate browser abandonment did not raise custom message: " .. imm_msg)
+    async.loop()
+  end)
+end

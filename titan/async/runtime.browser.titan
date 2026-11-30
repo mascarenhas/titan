@@ -71,6 +71,44 @@ local function cancel_for_disposal(runtime: Runtime)
   end
 end
 
+local function check_retirement_error(runtime: Runtime)
+  const failed? = runtime.retirement_error
+  if failed ~= nil then
+    runtime.retirement_error = nil
+    failed.error_reported = true
+    raise OperationError(failed.native.status, "EIO",
+      "native retirement failed", "async.native_retirement.retire")
+  end
+end
+
+local function reset_retirement_errors(runtime: Runtime)
+  -- A negative native retirement result leaves this Runtime and every native
+  -- owner intact. Report any unreported error once before resetting
+  -- already-reported barriers for retry on a subsequent loop() invocation.
+  check_retirement_error(runtime)
+  for index = 1, runtime.next_task - 1 do
+    const task? = runtime.tasks[index]
+    if task ~= nil then
+      const barrier? = task.cleanup_wait
+      if barrier ~= nil and not barrier.abandoned and barrier.native.status < 0 and not barrier.error_reported then
+        runtime.retirement_error = barrier
+        check_retirement_error(runtime)
+      end
+    end
+  end
+  for index = 1, runtime.next_task - 1 do
+    const task? = runtime.tasks[index]
+    if task ~= nil then
+      const barrier? = task.cleanup_wait
+      if barrier ~= nil and not barrier.abandoned and barrier.native.status < 0 and barrier.error_reported then
+        barrier.native.status = 1
+        barrier.error_reported = false
+        barrier.retry_poll = true
+      end
+    end
+  end
+end
+
 --- Drive the active Runtime on the owner state's Lua main thread until its Tasks finish, giving the browser event loop one macrotask between turns.
 -- @usage async-io.md
 function loop()
@@ -90,18 +128,24 @@ function loop()
     runtime.backend.relinquished = false
     browser.drive_end(runtime.exit_code)
   end
+  reset_retirement_errors(runtime)
+  local recover_native = true
   while true do
-    if runtime.failure ~= nil then
+    if recover_native or runtime.failure ~= nil then
+      recover_native = false
       for index = 1, runtime.next_task - 1 do
         const task? = runtime.tasks[index]
-        if task ~= nil then recover_task(runtime, task) end
+        if task ~= nil and recover_task(runtime, task) then recover_native = true end
       end
-      cancel_shutdown_tasks(runtime, nil)
     end
+    check_retirement_error(runtime)
+    if runtime.failure ~= nil then cancel_shutdown_tasks(runtime, nil) end
     -- Work that delivery makes ready runs in a later turn.
     const available = runtime.ready_count
     do browser.deliver() catch fail_runtime(runtime, error, traceback) end
+    check_retirement_error(runtime)
     do drain_ready(runtime, available) catch fail_runtime(runtime, error, traceback) end
+    check_retirement_error(runtime)
     if not has_tasks(runtime) and runtime.ready_head == nil then
       notify_runtime_closed(runtime)
       active_runtime = nil
@@ -114,7 +158,9 @@ function loop()
     runtime.backend.relinquished = false
     if status == browser.RELINQUISH_DISPOSING then
       cancel_for_disposal(runtime)
-    elseif status == browser.RELINQUISH_IDLE then
+    end
+    check_retirement_error(runtime)
+    if status == browser.RELINQUISH_IDLE then
       if runtime.failure == nil then
         fail_runtime(runtime, "async Runtime became idle while Tasks were waiting", "")
       end

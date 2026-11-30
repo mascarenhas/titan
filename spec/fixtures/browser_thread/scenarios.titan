@@ -1,0 +1,713 @@
+foreign import "stdlib.h"
+foreign import "stdio.h"
+local async = import "async"
+local browser = import "browser"
+local fs = import "fs"
+local gc = import "gc"
+local io = import "io"
+local os = import "os"
+local sqlite3 = import "sqlite3"
+local string = import "string"
+local thread = import "thread"
+local timer = import "timer"
+
+record ReplyJob
+  const payload: string
+  const reply: thread.Sender<|string|>
+end
+
+local function expect_err(fn: function (), needle: string)
+  local caught = false
+  local got = ""
+  do
+    fn()
+  catch
+    caught = true
+    if error is sqlite3.Error then
+      got = (error as sqlite3.Error).message
+    elseif error is browser.BrowserError then
+      got = (error as browser.BrowserError).message
+    else
+      got = string.tostring(error)
+    end
+  end
+  if not caught or string.find(got, needle, 1, true) == nil then
+    raise "expected error containing '" .. needle .. "', got: " .. got
+  end
+end
+
+local function trigger(name: string)
+  const h = browser.binding("trigger")
+  defer h:close()
+  h:call(browser.BrowserValue.is_string(name))
+end
+
+local function run_basic()
+  -- 1. MPMC channels with > 4 KiB spills, transferred Sender endpoint, closed-channel wake.
+  local tx, rx = thread.channel<|ReplyJob|>(2)
+  defer tx:close()
+  defer rx:close()
+  local rep_tx, rep_rx = thread.channel<|string|>(2)
+  defer rep_tx:close()
+  defer rep_rx:close()
+
+  const big = string.rep("Z", 12288)
+  const w = thread.spawn_one(function (in_rx: thread.Receiver<|ReplyJob|>): integer
+    local count = 0
+    for _, job in in_rx:incoming() do
+      count = count + 1
+      job.reply:send("echo:" .. #job.payload)
+    end
+    return count
+  end, rx)
+
+  tx:send(ReplyJob("a", rep_tx))
+  tx:send(ReplyJob(big, rep_tx))
+  tx:close()
+  const r1 = rep_rx:receive()
+  const r2 = rep_rx:receive()
+  local ok, count? = w:join():has_succeeded()
+  if not ok or count ~= 2 or r1 ~= "echo:1" or r2 ~= "echo:12288" then
+    raise "mpmc mismatch: " .. r1 .. "," .. r2
+  end
+
+  -- 2. Nested closure transfer & child isolated fs + sqlite3 (OPFS-free).
+  fs.write_file("/tmp/root-only.txt", "root-secret")
+  defer do fs.unlink("/tmp/root-only.txt") catch end
+  const factor = 7
+  const w2 = thread.spawn(function (): string
+    const leaked = fs.stat("/tmp/root-only.txt") ~= nil
+    fs.write_file("/tmp/worker-only.txt", "w-ok")
+    const fval = fs.read_file("/tmp/worker-only.txt")
+    const db = sqlite3.connect("/tmp/w.db")
+    defer db:close()
+    do const s = db:prepare("CREATE TABLE t(n INTEGER)"); defer s:close(); s:execute() end
+    do const s = db:prepare("INSERT INTO t VALUES (?)"); defer s:close(); s:execute(factor * 6) end
+    const q = db:prepare("SELECT n FROM t")
+    defer q:close()
+    const cur = q:query()
+    defer cur:close()
+    const n: integer = cur:fetch():get(1)
+    const nested = thread.spawn(function (): integer return n + 1 end)
+    local nok, nval? = nested:join():has_succeeded()
+    if not nok or nval == nil then raise "nested failed" end
+    return (leaked and "leak" or "iso") .. ":" .. fval .. ":" .. nval
+  end)
+  const res2 = async.join(w2:task())
+  local ok2, val2? = res2:has_succeeded()
+  if not ok2 or val2 ~= "iso:w-ok:43" then
+    raise "nested/storage mismatch: " .. (val2 or "nil")
+  end
+  if fs.stat("/tmp/worker-only.txt") ~= nil then raise "child fs leaked" end
+
+  -- 3. Non-destructive rejection of browser fs.File and sqlite3.Connection.
+  const f = fs.open("/tmp/nondest.txt", "w+")
+  defer do
+    f:close()
+    do fs.unlink("/tmp/nondest.txt") catch end
+  end
+  f:write("keep")
+  const db = sqlite3.connect(":memory:")
+  defer db:close()
+  do const s = db:prepare("CREATE TABLE k(x INTEGER)"); defer s:close(); s:execute() end
+  local vtx, vrx = thread.channel<|value|>(1)
+  defer vtx:close()
+  defer vrx:close()
+  expect_err(function () vtx:try_send(f) end, "cannot transfer a browser File across threads")
+  expect_err(function () vtx:try_send(db) end, "cannot transfer a browser SQLite Connection across threads")
+  f:write("-alive")
+  f:flush()
+  if fs.read_file("/tmp/nondest.txt") ~= "keep-alive" then raise "file damaged" end
+  do const s = db:prepare("INSERT INTO k VALUES (1)"); defer s:close(); s:execute() end
+
+  -- 4. Group with bounded limit + error propagation.
+  const g = thread.group(2, false)
+  g:spawn(function () local _ = 1 + 1 end)
+  g:spawn(function () raise "group-boom" end)
+  const errs = g:wait()
+  if #errs ~= 1 or string.find(string.tostring(errs[1].error), "group-boom", 1, true) == nil then
+    raise "unexpected group errors"
+  end
+  io.print("basic-ok")
+end
+
+local function run_f1_trap()
+  const trapped = thread.spawn(function (): integer
+    ffi.abort()
+    return 0
+  end)
+  const st = trapped:join()
+  local failed, _? = st:has_failed()
+  if not failed then raise "expected F1 failure status after child Wasm trap" end
+
+  local tx, rx = thread.channel<|string|>(1)
+  defer tx:close()
+  defer rx:close()
+  const healthy = thread.spawn_one(function (out: thread.Sender<|string|>): integer
+    out:send("after-trap")
+    return 99
+  end, tx)
+  const msg = rx:receive()
+  local ok, val? = healthy:join():has_succeeded()
+  if not ok or val ~= 99 or msg ~= "after-trap" then
+    raise "post-trap healthy worker failed"
+  end
+  io.print("f1-trap-ok")
+end
+
+local function run_f2_spin()
+  trigger("stall_alloc")
+  expect_err(function ()
+    local tx, rx = thread.channel<|integer|>(1)
+    tx:close()
+    rx:close()
+  end, "shared memory domain poisoned")
+  io.print("f2-spin-ok")
+end
+
+local function run_f2_worker_loss()
+  local ready_tx, ready_rx = thread.channel<|string|>(1)
+  defer ready_tx:close()
+  defer ready_rx:close()
+  local gate_tx, gate_rx = thread.channel<|string|>(1)
+  defer gate_tx:close()
+  defer gate_rx:close()
+
+  const victim = thread.spawn_two(
+    function (out: thread.Sender<|string|>, gate: thread.Receiver<|string|>): integer
+      out:send("alive")
+      local _ = gate:receive_result()
+      return 1
+    end, ready_tx, gate_rx)
+
+  const mark = ready_rx:receive()
+  if mark ~= "alive" then raise "victim did not start" end
+  trigger("kill_worker")
+  expect_err(function ()
+    local _ = victim:join()
+  end, "shared memory domain poisoned")
+  io.print("f2-worker-loss-ok")
+end
+
+-- T3-1 + T3-2: Child-origin F2 poison propagates to Root, terminates non-yielding siblings,
+-- fails active pre-armed Thread:task() and Group (with queued admission) under D9,
+-- rejects cached Thread:status(), and leaves subsequent async drives clean (no retry loop).
+local function run_f2_child_origin_task_group()
+  const cached_done = thread.spawn(function (): integer return 11 end)
+  local cok, cval? = cached_done:join():has_succeeded()
+  if not cok or cval ~= 11 then raise "cached_done failed" end
+
+  local r_tx, r_rx = thread.channel<|string|>(4)
+  defer r_tx:close()
+  defer r_rx:close()
+  local go_tx, go_rx = thread.channel<|string|>(1)
+  defer go_tx:close()
+  defer go_rx:close()
+
+  const g = thread.group(1, false)
+  g:spawn_one(function (out: thread.Sender<|string|>)
+    out:send("A")
+    while true do end
+  end, r_tx)
+  const queued_spawn = async.run<|string, value|>(function (): string
+    g:spawn(function () local _ = 1 end)
+    return "unexpected-admit"
+  catch
+    return "queued-err:" .. string.tostring(error)
+  end)
+
+  const w_b = thread.spawn_one(function (out: thread.Sender<|string|>): integer
+    out:send("B")
+    while true do end
+    return 0
+  end, r_tx)
+  const task_b = w_b:task()
+
+  const w_c = thread.spawn_two(
+    function (out: thread.Sender<|string|>, gate: thread.Receiver<|string|>): integer
+      out:send("C")
+      -- Use receive_result() so Root closing go_tx wakes C cleanly without raising,
+      -- guaranteeing C itself spins on SUPER_ALLOC_LOCK_IDX after Root stalls it (T3-10).
+      const _ = gate:receive_result()
+      local tx, rx = thread.channel<|integer|>(1)
+      tx:close()
+      rx:close()
+      return 1
+    end, r_tx, go_rx)
+
+  for _ = 1, 3 do local _ = r_rx:receive() end
+  trigger("stall_alloc_no_timeout_change")
+  go_tx:close()
+  const st_b = async.join(task_b)
+  local b_failed, b_err? = st_b:has_failed()
+  if not b_failed or b_err == nil or
+      string.find(string.tostring(b_err.error), "shared memory domain poisoned", 1, true) == nil then
+    raise "expected task_b terminal poison failure"
+  end
+
+  const g_errs = g:wait()
+  if #g_errs < 1 or
+      string.find(string.tostring(g_errs[1].error), "shared memory domain poisoned", 1, true) == nil then
+    raise "expected Group terminal poison error"
+  end
+
+  const q_st = async.join(queued_spawn)
+  local q_ok, q_val? = q_st:has_succeeded()
+  if not q_ok or q_val == nil or
+      string.find(q_val, "shared memory domain poisoned", 1, true) == nil then
+    raise "expected queued Group admission to fail with poison, got: " .. (q_val or "nil")
+  end
+
+  expect_err(function () local _ = w_c:join() end, "shared memory domain poisoned")
+  expect_err(function () local _ = cached_done:status() end, "shared memory domain poisoned")
+
+  const follow = async.run(function (): integer
+    timer.sleep(5)
+    return 7
+  end)
+  local fok, fval? = async.join(follow):has_succeeded()
+  if not fok or fval ~= 7 then raise "post-poison async drive failed" end
+  io.print("f2-child-origin-ok")
+end
+
+-- T3-10: Non-yielding CPU-spin Worker terminated cleanly by dispose({force: true}).
+local function run_f2_force_dispose()
+  local ready_tx, ready_rx = thread.channel<|string|>(1)
+  defer ready_tx:close()
+  defer ready_rx:close()
+
+  const w = thread.spawn_one(function (out: thread.Sender<|string|>): integer
+    out:send("spinning")
+    while true do end
+    return 1
+  end, ready_tx)
+  const mark = ready_rx:receive()
+  if mark ~= "spinning" then raise "spinner did not start" end
+  trigger("ready_for_force")
+  local _ = w:join()
+end
+
+local function run_waithub_cancel()
+  local tx, rx = thread.channel<|integer|>(1)
+  defer tx:close()
+  defer rx:close()
+  for _ = 1, 300 do
+    const t = async.run(function (): integer
+      return rx:receive()
+    end)
+    async.yield()
+    t:cancel(async.CancellationReason.simple("cancel-loop"))
+    local _ = async.join(t)
+  end
+  io.print("waithub-cancel-ok")
+end
+
+-- T3-11: 100,000-cycle WaitHub subscribe+cancel stress on a real Titan channel.
+local function do_waithub_stress_100k()
+  local tx, rx = thread.channel<|integer|>(1)
+  defer tx:close()
+  defer rx:close()
+  trigger("waithub_stress_100k")
+end
+
+local function run_waithub_stress_100k()
+  do_waithub_stress_100k()
+  gc.collect()
+  gc.collect()
+  timer.sleep(5)
+  io.print("waithub-stress-100k-ok")
+end
+
+-- T3-10: Parent proxy cancellation + Group sibling error with live child defer stdout.
+local function run_retirement_order()
+  local r1_tx, r1_rx = thread.channel<|string|>(1)
+  defer r1_tx:close()
+  defer r1_rx:close()
+  local g1_tx, g1_rx = thread.channel<|string|>(1)
+  defer g1_tx:close()
+  defer g1_rx:close()
+  const w1 = thread.spawn_two(function (out: thread.Sender<|string|>, gate: thread.Receiver<|string|>): integer
+    defer do
+      ffi.fputs("child-out-1\n", ffi.stdout)
+      ffi.fflush(ffi.stdout)
+      ffi.fputs("child-err-1\n", ffi.stderr)
+      ffi.fflush(ffi.stderr)
+    end
+    out:send("ready")
+    local _ = gate:receive()
+    return 1
+  end, r1_tx, g1_rx)
+  const _ = r1_rx:receive()
+  const t1 = w1:task()
+  t1:cancel(async.CancellationReason.simple("cancel-live"))
+  const st1 = async.join(t1)
+  if not st1:has_cancelled() then raise "expected w1 cancelled" end
+  os.stdout:write("after-w1\n")
+
+  local r2_tx, r2_rx = thread.channel<|string|>(1)
+  defer r2_tx:close()
+  defer r2_rx:close()
+  local g2_tx, g2_rx = thread.channel<|string|>(1)
+  defer g2_tx:close()
+  defer g2_rx:close()
+  const g = thread.group(2, true)
+  g:spawn_two(function (out: thread.Sender<|string|>, gate: thread.Receiver<|string|>)
+    defer do
+      ffi.fputs("child-out-2\n", ffi.stdout)
+      ffi.fflush(ffi.stdout)
+    end
+    out:send("ready")
+    local _ = gate:receive()
+  end, r2_tx, g2_rx)
+  const _ = r2_rx:receive()
+  g:spawn(function () raise "sibling-boom" end)
+  const errs = g:wait()
+  if #errs ~= 1 or string.find(string.tostring(errs[1].error), "sibling-boom", 1, true) == nil then
+    raise "expected sibling-boom from group"
+  end
+  os.stdout:write("after-w2\n")
+
+  -- Case 3: parent run_with_cleanup task bound to a live child Worker throws in cleanup;
+  -- child defer stdout flushes and child retires physically BEFORE exception publishes (T3-10).
+  local r3_tx, r3_rx = thread.channel<|string|>(1)
+  defer r3_tx:close()
+  defer r3_rx:close()
+  local g3_tx, g3_rx = thread.channel<|string|>(1)
+  defer g3_tx:close()
+  defer g3_rx:close()
+  const w3 = thread.spawn_two(function (out: thread.Sender<|string|>, gate: thread.Receiver<|string|>): integer
+    defer do
+      ffi.fputs("child-out-3\n", ffi.stdout)
+      ffi.fflush(ffi.stdout)
+    end
+    out:send("ready")
+    local _ = gate:receive()
+    return 1
+  end, r3_tx, g3_rx)
+  const _ = r3_rx:receive()
+  const wt3 = w3:task()
+  const parent_t = async.run_with_cleanup<|integer, value|>(function (): integer
+    return 1
+  end, function (_: async.CancellationReason<|value|>?)
+    wt3:cancel(async.CancellationReason.simple("cancel-from-parent-cleanup"))
+    local _ = async.await_cleanup<|nil, nil|>(function (resolve, _reject, _fatal)
+      if wt3:status():has_finished() then
+        resolve(nil)
+      else
+        wt3:add_terminal_listener(function (_: async.TaskStatus<|integer, value|>)
+          resolve(nil)
+        end)
+      end
+    end)
+    raise "parent-cleanup-boom"
+  end)
+  const st3 = async.join(parent_t)
+  trigger("assert_zero_workers")
+  local p_failed, p_err? = st3:has_failed()
+  if not p_failed or p_err == nil or
+      string.find(string.tostring(p_err.error), "parent-cleanup-boom", 1, true) == nil then
+    raise "expected parent-cleanup-boom failure"
+  end
+  os.stdout:write("after-w3\n")
+end
+
+-- T3-3: 2,000-deep chain of singly buffered Receivers closed iteratively (O(1) JS call stack).
+local function build_deep_chain(depth: integer): (thread.Sender<|value|>, thread.Receiver<|value|>)
+  local last_tx, cur_rx = thread.channel<|value|>(1)
+  for _ = 1, depth do
+    local next_tx, next_rx = thread.channel<|value|>(1)
+    if not next_tx:try_send(cur_rx) then raise "chain send failed" end
+    next_tx:close()
+    cur_rx = next_rx
+  end
+  return last_tx, cur_rx
+end
+
+local function run_deep_receiver_chain()
+  local last_tx, cur_rx = build_deep_chain(2000)
+  -- Finalize unreachable intermediate Lua Receiver wrappers BEFORE closing cur_rx so that
+  -- every buffered packet holds the sole remaining CH_RECEIVERS=1 reference, forcing a real
+  -- 2,000-deep cascade inside one titan_browser_thread_channel_release call (T3-3).
+  gc.collect()
+  gc.collect()
+  cur_rx:close()
+  if not last_tx:is_closed() then raise "deep chain did not close innermost channel" end
+  last_tx:close()
+  io.print("deep-chain-ok")
+end
+
+-- T3-4: Safe Titan calling browser.binding("titan:thread") without valid capKey is rejected,
+-- plus host-level lease/kind/wrapping/stale capability boundary verification on real channels.
+local function start_cap_probe(): thread.Receiver<|integer|>
+  local probe_tx, probe_rx = thread.channel<|integer|>(1)
+  trigger("test_binding_boundary_live")
+  probe_tx:close()
+  return probe_rx
+end
+
+local function run_cap_probe_rx_only()
+  const probe_rx = start_cap_probe()
+  gc.collect()
+  gc.collect()
+  trigger("test_binding_boundary_rx_only")
+  probe_rx:close()
+end
+
+local function run_cap_provenance()
+  const h = browser.binding("titan:thread")
+  defer h:close()
+  const fake_key = browser.BrowserValue.is_bytes("0123456789abcdef")
+  expect_err(function ()
+    h:call(browser.BrowserValue.is_string("wait_send"), browser.BrowserValue.is_integer(256))
+  end, "unauthorized titan:thread capability")
+  expect_err(function ()
+    h:call(fake_key, browser.BrowserValue.is_string("wait_send"), browser.BrowserValue.is_integer(256))
+  end, "unauthorized titan:thread capability")
+  expect_err(function ()
+    h:call(fake_key, browser.BrowserValue.is_string("wait_send"), browser.BrowserValue.is_integer(-1))
+  end, "unauthorized titan:thread capability")
+  expect_err(function ()
+    h:call(fake_key, browser.BrowserValue.is_string("set_spawn_env"), browser.BrowserValue.is_bytes("A=1\0"))
+  end, "unauthorized titan:thread capability")
+  run_cap_probe_rx_only()
+  gc.collect()
+  gc.collect()
+  trigger("test_binding_boundary_closed")
+  const w = thread.spawn(function (): integer return 5 end)
+  local ok, v? = w:join():has_succeeded()
+  if not ok or v ~= 5 then raise "healthy spawn after cap rejection failed" end
+  io.print("cap-provenance-ok")
+end
+
+local function make_and_drop_sender(
+    action: function (thread.Sender<|integer|>)): thread.Receiver<|integer|>
+  local tx, rx = thread.channel<|integer|>(1)
+  action(tx)
+  return rx
+end
+
+local function assert_sender_dropped(action: function (thread.Sender<|integer|>), label: string)
+  const rx = make_and_drop_sender(action)
+  defer rx:close()
+  gc.collect()
+  gc.collect()
+  if not rx:is_closed() then raise label end
+end
+
+-- T3-6 + T3-9: SAB OOM on try_send, cancel (non-allocating fallback), pre-cancelled entry,
+-- and complete() preserves head, avoids hangs, and rolls back every channel attachment ref.
+local function run_oom_paths()
+  local ch_tx, ch_rx = thread.channel<|value|>(2)
+  defer ch_tx:close()
+  defer ch_rx:close()
+  if not ch_tx:try_send("head-item") then raise "seed failed" end
+  assert_sender_dropped(function (drop1_tx: thread.Sender<|integer|>)
+    trigger("inject_oom_1")
+    expect_err(function () ch_tx:try_send(drop1_tx) end, "out of memory sending channel message")
+  end, "try_send OOM leaked Sender attachment")
+  local hok, hval? = ch_rx:try_receive()
+  if not hok or hval ~= "head-item" then raise "try_send OOM corrupted channel head" end
+
+  local r_tx, r_rx = thread.channel<|string|>(1)
+  defer r_tx:close()
+  defer r_rx:close()
+  local g_tx, g_rx = thread.channel<|string|>(1)
+  defer g_tx:close()
+  defer g_rx:close()
+  const w_cancel = thread.spawn_two(function (out: thread.Sender<|string|>, gate: thread.Receiver<|string|>): integer
+    out:send("waiting")
+    local _ = gate:receive()
+    return 1
+  end, r_tx, g_rx)
+  const _ = r_rx:receive()
+  assert_sender_dropped(function (drop2_tx: thread.Sender<|integer|>)
+    trigger("inject_oom_1")
+    w_cancel:cancel(async.CancellationReason<|value|>.complex(drop2_tx))
+    const cst = w_cancel:join()
+    if not cst:has_cancelled() then raise "cancel OOM did not cancel worker" end
+  end, "cancel OOM leaked Sender attachment")
+
+  assert_sender_dropped(function (drop3_tx: thread.Sender<|integer|>)
+    const w_pre = thread.spawn_one(function (_: thread.Sender<|integer|>): integer
+      timer.sleep(50)
+      return 1
+    end, drop3_tx)
+    w_pre:cancel(async.CancellationReason.simple("early"))
+    local _ = w_pre:join()
+  end, "pre-cancelled worker leaked entry Sender")
+
+  -- 4. Child complete() OOM commits FAILED + FLAG_OUTCOME_OOM (never hangs) and drops result Sender (T3-6).
+  assert_sender_dropped(function (drop4_tx: thread.Sender<|integer|>)
+    trigger("inject_child_oom_complete")
+    const w_oom = thread.spawn_one(function (s: thread.Sender<|integer|>): thread.Sender<|integer|>
+      return s
+    end, drop4_tx)
+    const st_o = w_oom:join()
+    local of, oerr? = st_o:has_failed()
+    if not of or oerr == nil or
+        string.find(string.tostring(oerr.error), "out of memory transferring thread outcome", 1, true) == nil then
+      raise "expected outcome OOM failure"
+    end
+  end, "complete OOM leaked returned Sender attachment")
+
+  io.print("oom-paths-ok")
+end
+
+-- T3-7: raise false preserves boolean false; child dispose() error overrides recorded success.
+local function run_value_and_dispose()
+  const w_false = thread.spawn(function (): integer
+    raise false
+    return 1
+  end)
+  const st_f = w_false:join()
+  local is_f, ferr? = st_f:has_failed()
+  if not is_f or ferr == nil or ferr.error ~= false then
+    raise "raise false was erased"
+  end
+
+  assert_sender_dropped(function (drop_tx: thread.Sender<|integer|>)
+    trigger("inject_child_dispose_err")
+    const w_disp = thread.spawn_one(function (s: thread.Sender<|integer|>): thread.Sender<|integer|>
+      return s
+    end, drop_tx)
+    const st_d = w_disp:join()
+    local df, derr? = st_d:has_failed()
+    if not df or derr == nil or
+        string.find(string.tostring(derr.error), "simulated-dispose-err", 1, true) == nil then
+      raise "expected dispose failure to override recorded success"
+    end
+  end, "dispose failure leaked staged result Sender")
+  -- Protected child bootstrap failure (runThread returns {kind:'failed', bytes, trace}) preserves error & trace (T3-7).
+  trigger("inject_child_fail_bootstrap")
+  const w_boot = thread.spawn(function (): integer return 1 end)
+  const st_b = w_boot:join()
+  local bf, berr? = st_b:has_failed()
+  if not bf or berr == nil or
+      string.find(string.tostring(berr.error), "invalid control packet size negotiation", 1, true) == nil or
+      string.find(berr.traceback, "child_thread_bootstrap", 1, true) == nil then
+    raise "protected bootstrap failure lost diagnostic or traceback"
+  end
+  io.print("value-and-dispose-ok")
+end
+
+-- T3-8: Byte-exact non-UTF-8 environment variables survive spawn + nested spawn intact.
+local function run_raw_env()
+  const raw_val = "\128\255\254\001"
+  const key_a = "TITAN_RAW_K\128"
+  const key_b = "TITAN_RAW_K\255"
+  os.setenv("TITAN_RAW_VAL", raw_val)
+  os.setenv(key_a, "alpha")
+  os.setenv(key_b, "beta")
+  defer do
+    os.unsetenv("TITAN_RAW_VAL")
+    os.unsetenv(key_a)
+    os.unsetenv(key_b)
+  end
+  const w = thread.spawn(function (): boolean
+    const v = os.getenv("TITAN_RAW_VAL")
+    const ka = os.getenv("TITAN_RAW_K\128")
+    const kb = os.getenv("TITAN_RAW_K\255")
+    if v ~= "\128\255\254\001" or ka ~= "alpha" or kb ~= "beta" then return false end
+    const g = thread.spawn(function (): boolean
+      return os.getenv("TITAN_RAW_VAL") == "\128\255\254\001"
+        and os.getenv("TITAN_RAW_K\128") == "alpha"
+        and os.getenv("TITAN_RAW_K\255") == "beta"
+    end)
+    local ok, gv? = g:join():has_succeeded()
+    return ok and gv == true
+  end)
+  local ok, res? = w:join():has_succeeded()
+  if not ok or res ~= true then raise "raw non-UTF-8 env bytes corrupted" end
+  io.print("raw-env-ok")
+end
+
+-- T3-5: Tampered start nonce or postMessage throw settles cleanly without stranding or poisoning.
+local function run_bootstrap_reject(kind: string)
+  trigger(kind)
+  const w = thread.spawn(function (): integer return 1 end)
+  const st = w:join()
+  local failed, err? = st:has_failed()
+  if not failed or err == nil then raise "expected bootstrap rejection failure" end
+  io.print("boot-reject:" .. string.tostring(err.error))
+end
+
+-- T3-10: Negative CSP worker-src 'none' fails cleanly without hanging or poisoning Root.
+local function run_csp_none()
+  local got = ""
+  do
+    const w = thread.spawn(function (): integer return 1 end)
+    const st = w:join()
+    local failed, err? = st:has_failed()
+    if failed and err ~= nil then got = string.tostring(err.error) end
+  catch
+    got = string.tostring(error)
+  end
+  if #got == 0 then raise "expected worker-src 'none' startup failure" end
+  io.print("csp-none-ok:" .. got)
+end
+
+-- T3-1 + T3-10: Channel-lock post-unlock poison on try_send returns RC_POISONED
+-- with zero dynamic Atomics.notify and never returns true.
+local function run_poison_unlock_send()
+  local tx, rx = thread.channel<|string|>(2)
+  defer tx:close()
+  defer rx:close()
+  trigger("arm_poison_channel_unlock")
+  expect_err(function ()
+    const sent = tx:try_send("after-poison")
+    if sent then raise "try_send returned true after unlock poison" end
+  end, "shared memory domain poisoned")
+  trigger("assert_zero_dynamic_notify")
+  io.print("poison-unlock-send-ok")
+end
+
+-- T3-1 + T3-10: Channel-lock post-unlock poison on try_receive returns RC_POISONED
+-- with zero dynamic Atomics.notify, zero guest copy, zero lease adoption, and never returns true.
+local function run_poison_unlock_recv()
+  local ch_tx, ch_rx = thread.channel<|thread.Sender<|integer|>|>(2)
+  defer ch_tx:close()
+  defer ch_rx:close()
+  -- Child creates a separate channel so Root holds zero leases on it prior to try_receive.
+  const seeder = thread.spawn_one(function (out: thread.Sender<|thread.Sender<|integer|>|>): integer
+    local p_tx, p_rx = thread.channel<|integer|>(1)
+    if not out:try_send(p_tx) then raise "seeder send failed" end
+    p_tx:close()
+    p_rx:close()
+    return 1
+  end, ch_tx)
+  local ok, _? = seeder:join():has_succeeded()
+  if not ok then raise "seeder worker failed" end
+  trigger("arm_poison_channel_unlock_recv")
+  expect_err(function ()
+    local got, _? = ch_rx:try_receive()
+    if got then raise "try_receive returned true after unlock poison" end
+  end, "shared memory domain poisoned")
+  trigger("assert_zero_dynamic_notify_and_no_lease_adopt")
+  io.print("poison-unlock-recv-ok")
+end
+
+function main(args: {string}): integer
+  const mode = args[1] or "basic"
+  if mode == "basic" then run_basic()
+  elseif mode == "f1-trap" then run_f1_trap()
+  elseif mode == "f2-spin" then run_f2_spin()
+  elseif mode == "f2-worker-loss" then run_f2_worker_loss()
+  elseif mode == "f2-child-origin" then run_f2_child_origin_task_group()
+  elseif mode == "f2-force-dispose" then run_f2_force_dispose()
+  elseif mode == "waithub-cancel" then run_waithub_cancel()
+  elseif mode == "waithub-stress-100k" then run_waithub_stress_100k()
+  elseif mode == "retirement-order" then run_retirement_order()
+  elseif mode == "deep-chain" then run_deep_receiver_chain()
+  elseif mode == "cap-provenance" then run_cap_provenance()
+  elseif mode == "oom-paths" then run_oom_paths()
+  elseif mode == "value-and-dispose" then run_value_and_dispose()
+  elseif mode == "raw-env" then run_raw_env()
+  elseif mode == "boot-bad-nonce" then run_bootstrap_reject("tamper_nonce")
+  elseif mode == "boot-post-throw" then run_bootstrap_reject("tamper_post_throw")
+  elseif mode == "poison-unlock-send" then run_poison_unlock_send()
+  elseif mode == "poison-unlock-recv" then run_poison_unlock_recv()
+  elseif mode == "csp-none" then run_csp_none()
+  else raise "unknown scenario: " .. mode
+  end
+  return 0
+end

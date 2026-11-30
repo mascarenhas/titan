@@ -1,0 +1,341 @@
+--- TWP\x02 cross-worker wire packet codec and strictly malloc-owned ingress helpers.
+-- @module titan.thread
+
+local wire_tag_lo: foreign uint32_t = 0
+local wire_tag_hi: foreign uint32_t = 0
+
+local foreign function hex_nibble(ch: unsigned char): int
+  if ch >= (48 as unsigned char) then
+    if ch <= (57 as unsigned char) then return (ch - (48 as unsigned char)) as int end
+  end
+  if ch >= (97 as unsigned char) then
+    if ch <= (102 as unsigned char) then return (ch - (87 as unsigned char)) as int end
+  end
+  if ch >= (65 as unsigned char) then
+    if ch <= (70 as unsigned char) then return (ch - (55 as unsigned char)) as int end
+  end
+  return 0
+end
+
+local foreign function parse_image_tag_word(hex: const *char, byte_off: int): uint32_t
+  if hex == nil then return 0 as uint32_t end
+  local word: uint32_t = 0
+  local i = 0
+  while i < 4 do
+    local idx = (byte_off + i) * 2
+    local hi = hex_nibble(hex[idx] as unsigned char)
+    local lo = hex_nibble(hex[idx + 1] as unsigned char)
+    local byte = ((hi << 4) | lo) as uint32_t
+    word = word | (byte << ((i * 8) as uint32_t))
+    i = i + 1
+  end
+  return word
+end
+
+local function init_wire_image_tag()
+  const id = ffi.titan_browser_trace_identity()
+  wire_tag_lo = parse_image_tag_word(id, 0 as foreign int)
+  wire_tag_hi = parse_image_tag_word(id, 4 as foreign int)
+end
+
+local foreign function write_u16_le(dst: *uint8_t, off: size_t, v: uint16_t)
+  dst[off] = (v & (255 as uint16_t)) as uint8_t
+  dst[off + (1 as size_t)] = ((v >> (8 as uint16_t)) & (255 as uint16_t)) as uint8_t
+end
+
+local foreign function write_u32_le(dst: *uint8_t, off: size_t, v: uint32_t)
+  dst[off] = (v & (255 as uint32_t)) as uint8_t
+  dst[off + (1 as size_t)] = ((v >> (8 as uint32_t)) & (255 as uint32_t)) as uint8_t
+  dst[off + (2 as size_t)] = ((v >> (16 as uint32_t)) & (255 as uint32_t)) as uint8_t
+  dst[off + (3 as size_t)] = ((v >> (24 as uint32_t)) & (255 as uint32_t)) as uint8_t
+end
+
+local foreign function read_u32_le(src: const *uint8_t, off: size_t): uint32_t
+  return (src[off] as uint32_t)
+    | ((src[off + (1 as size_t)] as uint32_t) << (8 as uint32_t))
+    | ((src[off + (2 as size_t)] as uint32_t) << (16 as uint32_t))
+    | ((src[off + (3 as size_t)] as uint32_t) << (24 as uint32_t))
+end
+
+local foreign function write_u64_le(dst: *uint8_t, off: size_t, v: uint64_t)
+  write_u32_le(dst, off, (v & (4294967295 as uint64_t)) as uint32_t)
+  write_u32_le(dst, off + (4 as size_t), ((v >> (32 as uint64_t)) & (4294967295 as uint64_t)) as uint32_t)
+end
+
+local foreign function read_u64_le(src: const *uint8_t, off: size_t): uint64_t
+  local lo = read_u32_le(src, off) as uint64_t
+  local hi = read_u32_le(src, off + (4 as size_t)) as uint64_t
+  return lo | (hi << (32 as uint64_t))
+end
+
+local foreign function valid_wire_kind(kind: uint32_t): int
+  if kind <= (4 as uint32_t) then return 1 end
+  if kind >= (8 as uint32_t) then
+    if kind <= (11 as uint32_t) then return 1 end
+  end
+  return 0
+end
+
+-- Release any unclaimed channel attachment refs embedded in a malloc-owned
+-- TWP\x02 packet and free the packet backing. Always called ONLY on malloc-owned
+-- buffers (ARCH-3 invariant).
+local foreign function discard_wire_packet(pkt: *uint8_t, pkt_len: uint32_t)
+  if pkt == nil then return end
+  if pkt_len >= (40 as uint32_t) then
+    if read_u32_le(pkt, 0 as size_t) == ffi.TITAN_BROWSER_THREAD_WIRE_MAGIC then
+      local payload_len = read_u32_le(pkt, 24 as size_t) as uint64_t
+      local name_len = read_u32_le(pkt, 28 as size_t) as uint64_t
+      local module_len = read_u32_le(pkt, 32 as size_t) as uint64_t
+      local res_count = read_u32_le(pkt, 36 as size_t) as uint64_t
+      if res_count > (0 as uint64_t) then
+        local body_end = (40 as uint64_t) + payload_len + name_len + module_len
+        local att_off = (body_end + (3 as uint64_t)) & (~(3 as uint64_t))
+        if att_off + res_count * (4 as uint64_t) <= (pkt_len as uint64_t) then
+          local i = 0 as uint64_t
+          while i < res_count do
+            local pos = (att_off + i * (4 as uint64_t)) as size_t
+            local att = read_u32_le(pkt, pos)
+            if att ~= (0 as uint32_t) then
+              write_u32_le(pkt, pos, 0 as uint32_t)
+              local chan = att & (~(1 as uint32_t))
+              local kind = (att & (1 as uint32_t)) as int32_t
+              ffi.titan_browser_thread_channel_release(chan, kind, 0 as int32_t)
+            end
+            i = i + (1 as uint64_t)
+          end
+        end
+      end
+    end
+  end
+  ffi.free(pkt)
+end
+
+-- Pack a cross-worker titan_async_message into one 4-byte-aligned malloc-owned
+-- TWP\x02 buffer, transferring channel attachment ownership out of `msg`.
+local foreign function pack_message_to_wire(
+    msg: *titan_async_message,
+    tag_lo: uint32_t,
+    tag_hi: uint32_t,
+    extra_flags: uint8_t,
+    release_sender: titan_transfer_resource_fn,
+    release_receiver: titan_transfer_resource_fn,
+    out_len: *uint32_t): *uint8_t
+  out_len[0] = 0 as uint32_t
+  if msg == nil then return nil end
+  local kind = msg.kind as uint32_t
+  if valid_wire_kind(kind) == 0 then return nil end
+  local payload_len = msg.length as uint64_t
+  local name_len = msg.name_length as uint64_t
+  local module_len = msg.module_length as uint64_t
+  local res_count = msg.resources.count as uint64_t
+  if res_count > (ffi.TITAN_BROWSER_THREAD_MAX_CAPACITY as uint64_t) then return nil end
+  if payload_len > (268435456 as uint64_t) then return nil end
+  if name_len > (65536 as uint64_t) then return nil end
+  if module_len > (65536 as uint64_t) then return nil end
+  local body_end = (40 as uint64_t) + payload_len + name_len + module_len
+  local att_off = (body_end + (3 as uint64_t)) & (~(3 as uint64_t))
+  local total = att_off + res_count * (4 as uint64_t)
+  if total > (268435456 as uint64_t) then return nil end
+  -- Validate every resource entry before allocating or transferring ownership.
+  local idx = 0 as size_t
+  while idx < msg.resources.count do
+    local entry = msg.resources.entries + idx
+    if entry.resource == nil then return nil end
+    if entry.release ~= release_sender then
+      if entry.release ~= release_receiver then return nil end
+    end
+    idx = idx + (1 as size_t)
+  end
+  local pkt = ffi.malloc(total as size_t) as *uint8_t
+  if pkt == nil then return nil end
+  write_u32_le(pkt, 0 as size_t, ffi.TITAN_BROWSER_THREAD_WIRE_MAGIC)
+  pkt[4] = kind as uint8_t
+  local flags: uint8_t = extra_flags
+  if res_count > (0 as uint64_t) then flags = ((flags as uint32_t) | (1 as uint32_t)) as uint8_t end
+  pkt[5] = flags
+  write_u16_le(pkt, 6 as size_t, 0 as uint16_t)
+  write_u32_le(pkt, 8 as size_t, tag_lo)
+  write_u32_le(pkt, 12 as size_t, tag_hi)
+  local scalar_bits: uint64_t = 0
+  if kind == (ffi.TITAN_ASYNC_MESSAGE_FLOAT as uint32_t) then
+    local num_box = foreign double.new_array(1)
+    local bits_box = foreign uint64_t.new_array(1)
+    num_box[0] = msg.number
+    ffi.memcpy(bits_box as *void, num_box as const *void, 8 as size_t)
+    scalar_bits = bits_box[0]
+  elseif kind == (ffi.TITAN_ASYNC_MESSAGE_BOOLEAN as uint32_t) then
+    scalar_bits = msg.integer as uint64_t
+  elseif kind == (ffi.TITAN_ASYNC_MESSAGE_INTEGER as uint32_t) then
+    scalar_bits = msg.integer as uint64_t
+  elseif kind == (ffi.TITAN_ASYNC_MESSAGE_CLOSURE as uint32_t) then
+    scalar_bits = msg.integer as uint64_t
+  end
+  write_u64_le(pkt, 16 as size_t, scalar_bits)
+  write_u32_le(pkt, 24 as size_t, payload_len as uint32_t)
+  write_u32_le(pkt, 28 as size_t, name_len as uint32_t)
+  write_u32_le(pkt, 32 as size_t, module_len as uint32_t)
+  write_u32_le(pkt, 36 as size_t, res_count as uint32_t)
+  local cursor = 40 as size_t
+  if payload_len > (0 as uint64_t) then
+    ffi.memcpy(pkt + cursor, msg.bytes, payload_len as size_t)
+    cursor = cursor + (payload_len as size_t)
+  end
+  if name_len > (0 as uint64_t) then
+    ffi.memcpy(pkt + cursor, msg.name, name_len as size_t)
+    cursor = cursor + (name_len as size_t)
+  end
+  if module_len > (0 as uint64_t) then
+    ffi.memcpy(pkt + cursor, msg.module, module_len as size_t)
+    cursor = cursor + (module_len as size_t)
+  end
+  while cursor < (att_off as size_t) do
+    pkt[cursor] = 0 as uint8_t
+    cursor = cursor + (1 as size_t)
+  end
+  -- Transfer attachment ownership from msg into pkt atomically.
+  idx = 0 as size_t
+  while idx < msg.resources.count do
+    local entry = msg.resources.entries + idx
+    local chan = ffi.titan_thread_ptr_to_u32(entry.resource)
+    local bit: uint32_t = 0
+    if entry.release == release_receiver then bit = 1 as uint32_t end
+    write_u32_le(pkt, cursor + idx * (4 as size_t), (chan & (~(1 as uint32_t))) | bit)
+    entry.resource = nil
+    idx = idx + (1 as size_t)
+  end
+  out_len[0] = total as uint32_t
+  return pkt
+end
+
+-- Unpack and structurally validate a malloc-owned TWP\x02 buffer into a
+-- titan_async_message owned by transfer.decode_cross_worker_message, zeroing
+-- transferred attachments in `pkt` so caller's defer never double-releases.
+local foreign function unpack_wire_to_message(
+    pkt: *uint8_t,
+    pkt_len: uint32_t,
+    expected_lo: uint32_t,
+    expected_hi: uint32_t,
+    release_sender: titan_transfer_resource_fn,
+    release_receiver: titan_transfer_resource_fn): *titan_async_message
+  if pkt == nil then return nil end
+  if pkt_len < (40 as uint32_t) then return nil end
+  if read_u32_le(pkt, 0 as size_t) ~= ffi.TITAN_BROWSER_THREAD_WIRE_MAGIC then return nil end
+  if read_u32_le(pkt, 8 as size_t) ~= expected_lo then return nil end
+  if read_u32_le(pkt, 12 as size_t) ~= expected_hi then return nil end
+  local kind = pkt[4] as uint32_t
+  if valid_wire_kind(kind) == 0 then return nil end
+  local scalar_bits = read_u64_le(pkt, 16 as size_t)
+  local payload_len = read_u32_le(pkt, 24 as size_t) as uint64_t
+  local name_len = read_u32_le(pkt, 28 as size_t) as uint64_t
+  local module_len = read_u32_le(pkt, 32 as size_t) as uint64_t
+  local res_count = read_u32_le(pkt, 36 as size_t) as uint64_t
+  if res_count > (ffi.TITAN_BROWSER_THREAD_MAX_CAPACITY as uint64_t) then return nil end
+  local body_end = (40 as uint64_t) + payload_len + name_len + module_len
+  local att_off = (body_end + (3 as uint64_t)) & (~(3 as uint64_t))
+  if att_off + res_count * (4 as uint64_t) ~= (pkt_len as uint64_t) then return nil end
+  local header_size = foreign titan_async_message.sizeof
+  local content_size = (header_size as uint64_t) + payload_len + name_len + module_len
+  local storage_size = content_size
+  if res_count > (0 as uint64_t) then
+    local align = foreign titan_transfer_resource.alignof as uint64_t
+    local rem = content_size % align
+    if rem ~= (0 as uint64_t) then storage_size = storage_size + (align - rem) end
+    storage_size = storage_size + res_count * (foreign titan_transfer_resource.sizeof as uint64_t)
+  end
+  if storage_size > (ffi.SIZE_MAX as uint64_t) then return nil end
+  local msg = ffi.malloc(storage_size as size_t) as *titan_async_message
+  if msg == nil then return nil end
+  ffi.memset(msg, 0, header_size)
+  msg.kind = kind as titan_async_message_kind
+  if kind == (ffi.TITAN_ASYNC_MESSAGE_FLOAT as uint32_t) then
+    local num_box = foreign double.new_array(1)
+    local bits_box = foreign uint64_t.new_array(1)
+    bits_box[0] = scalar_bits
+    ffi.memcpy(num_box as *void, bits_box as const *void, 8 as size_t)
+    msg.number = num_box[0]
+  elseif kind == (ffi.TITAN_ASYNC_MESSAGE_BOOLEAN as uint32_t) then
+    msg.integer = scalar_bits as lua_Integer
+  elseif kind == (ffi.TITAN_ASYNC_MESSAGE_INTEGER as uint32_t) then
+    msg.integer = scalar_bits as lua_Integer
+  elseif kind == (ffi.TITAN_ASYNC_MESSAGE_CLOSURE as uint32_t) then
+    msg.integer = scalar_bits as lua_Integer
+  end
+  msg.length = payload_len as size_t
+  msg.name_length = name_len as size_t
+  msg.module_length = module_len as size_t
+  local dst = (msg + 1) as *char
+  msg.bytes = dst
+  msg.name = dst + (payload_len as size_t)
+  msg.module = dst + (payload_len as size_t) + (name_len as size_t)
+  local src_off = 40 as size_t
+  if payload_len > (0 as uint64_t) then
+    ffi.memcpy(dst, pkt + src_off, payload_len as size_t)
+    src_off = src_off + (payload_len as size_t)
+  end
+  if name_len > (0 as uint64_t) then
+    ffi.memcpy(dst + (payload_len as size_t), pkt + src_off, name_len as size_t)
+    src_off = src_off + (name_len as size_t)
+  end
+  if module_len > (0 as uint64_t) then
+    ffi.memcpy(dst + (payload_len as size_t) + (name_len as size_t), pkt + src_off, module_len as size_t)
+  end
+  if res_count > (0 as uint64_t) then
+    local res_bytes = (res_count as size_t) * foreign titan_transfer_resource.sizeof
+    local entries = ((msg as *uint8_t) + (storage_size as size_t) - res_bytes) as *titan_transfer_resource
+    msg.resources.entries = entries
+    msg.resources.count = res_count as size_t
+    local i = 0 as size_t
+    while i < (res_count as size_t) do
+      local pos = (att_off as size_t) + i * (4 as size_t)
+      local att = read_u32_le(pkt, pos)
+      write_u32_le(pkt, pos, 0 as uint32_t)
+      local entry = entries + i
+      local chan = att & (~(1 as uint32_t))
+      entry.resource = ffi.titan_thread_u32_to_ptr(chan)
+      if (att & (1 as uint32_t)) == (0 as uint32_t) then
+        entry.release = release_sender
+      else
+        entry.release = release_receiver
+      end
+      i = i + (1 as size_t)
+    end
+  end
+  return msg
+end
+
+local function encode_wire(candidate: value, extra_flags: integer): (foreign *uint8_t, integer)
+  if is_domain_poisoned() then raise POISONED_ERROR end
+  const raw = transfer.encode_cross_worker_message(candidate)
+  defer transfer.discard_message(raw)
+  if is_domain_poisoned() then raise POISONED_ERROR end
+  local pkt_len: foreign uint32_t = 0
+  const pkt = pack_message_to_wire(
+    raw as foreign *titan_async_message,
+    wire_tag_lo,
+    wire_tag_hi,
+    extra_flags as foreign uint8_t,
+    channel_release_sender_native,
+    channel_release_receiver_native,
+    pkt_len)
+  if pkt == nil then
+    raise "thread: failed to encode cross-worker wire packet"
+  end
+  return pkt, pkt_len as integer
+end
+
+local function decode_wire_packet(pkt: foreign *uint8_t, pkt_len: integer): value
+  const msg = unpack_wire_to_message(
+    pkt, pkt_len as foreign uint32_t, wire_tag_lo, wire_tag_hi,
+    channel_release_sender_native, channel_release_receiver_native)
+  if msg == nil then
+    raise "thread: invalid or out-of-memory cross-worker wire packet"
+  end
+  local raw: foreign *void = msg as foreign *void
+  defer transfer.discard_message(raw)
+  return transfer.decode_cross_worker_message(raw)
+end
+
+local function decode_and_discard_wire(pkt: foreign *uint8_t, pkt_len: integer): value
+  defer discard_wire_packet(pkt, pkt_len as foreign uint32_t)
+  return decode_wire_packet(pkt, pkt_len)
+end

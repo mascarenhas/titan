@@ -8,7 +8,8 @@
 // The two words of the cookie at each coroutine stack's low end.
 const cookieLow = 0x02135467, cookieHigh = 0x89bacdfe;
 // State-entering exports and their operation kinds; C-only helpers stay raw.
-const promisedEntries = [['titan_browser_initialize', 1], ['titan_browser_entry', 2],
+const promisedEntries = [['titan_browser_initialize', 1], ['titan_browser_initialize_thread', 1],
+  ['titan_browser_entry', 2], ['titan_browser_thread_entry', 2],
   ['titan_browser_invoke', 3], ['titan_browser_close', 5], ['titan_browser_gate_guarded', 3]];
 const requiredExports = ['memory', '_initialize', '__indirect_function_table', '__stack_pointer',
   '__stack_low', '__stack_high', '__set_stack_limits', 'malloc', 'free', 'titan_browser_trace_identity'];
@@ -479,7 +480,8 @@ function calendarImports(context) {
 export function createWasiImports(bridge, views, onAbort) {
   const standard = fd => fd >>> 0 <= 2;
   const nosys = () => errno.nosys;
-  const environment = () => bridge.options.env.map(entry => encoder.encode(`${entry}\0`));
+  const environment = () => bridge.threads?.rawEnvEntries ??
+    bridge.options.env.map(entry => encoder.encode(`${entry}\0`));
   return {
     clock_time_get(id, _precision, out) {
       let now;
@@ -815,14 +817,15 @@ async function resource(url, what) {
   return response;
 }
 
-async function compileImage(url, imports) {
+async function compileImage(url, imports, precompiled) {
+  if (precompiled) return {module: precompiled, instance: await WebAssembly.instantiate(precompiled, imports)};
   const source = await resource(url, 'browser image');
-  if (!(source instanceof Response)) return (await WebAssembly.instantiate(source, imports)).instance;
+  if (!(source instanceof Response)) return await WebAssembly.instantiate(source, imports);
   // Streaming compilation needs the Wasm media type; other servers still work.
   if (source.headers.get('Content-Type')?.startsWith('application/wasm')) {
-    return (await WebAssembly.instantiateStreaming(source, imports)).instance;
+    return await WebAssembly.instantiateStreaming(source, imports);
   }
-  return (await WebAssembly.instantiate(await source.arrayBuffer(), imports)).instance;
+  return await WebAssembly.instantiate(await source.arrayBuffer(), imports);
 }
 
 // The trace table is optional: a failure to locate or read it, like a bad
@@ -845,32 +848,38 @@ async function instantiate(bridge) {
   const backend = bridge.backend = new Continuations(bridge, context);
   const trace = createTrace(context);
   const started = performance.now();
-  const table = traceBytes(() => locateFile(`${wasm}.trace`, directory));
+  const preTrace = bridge.threads?.preloadedTrace;
+  const table = preTrace !== undefined ?
+    (preTrace ? Promise.resolve(preTrace) : Promise.reject(new Error('trace table is unavailable'))) :
+    traceBytes(() => locateFile(`${wasm}.trace`, directory));
   table.catch(() => { /* trace.load reports it after instantiation. */ });
   const imports = bridge.userImports(context);
   const output = (stream, pointer, length) => {
     try { bridge.output(stream, pointer, length); }
     catch (cause) { try { bridge.poison(cause); } catch { /* The first failure stands. */ } }
   };
-  imports.wasi_snapshot_preview1 = createWasiImports({output, get options() { return bridge.options; }},
+  imports.wasi_snapshot_preview1 = createWasiImports(
+    {output, get options() { return bridge.options; }, threads: bridge.threads},
     context, message => context.abort(message));
   // An image that links the filesystem gets its WASI filesystem and storage imports.
   const storage = bridge.storage?.imports(context, imports.wasi_snapshot_preview1);
   if (storage) imports.wasi_snapshot_preview1 = storage.wasi;
+  const threads = bridge.threads?.imports(context);
   imports.env = Object.assign(Object.create(null), imports.env, backend.imports(), bridgeImports(bridge),
-    calendarImports(context), storage?.env, bridge.processes?.imports(), {
+    calendarImports(context), storage?.env, bridge.processes?.imports(), threads?.env, {
       titan_browser_trace_capture: (out, capacity) => trace.capture(out, capacity),
       titan_browser_trace_symbolize: (record, base, baseBytes, symbol, symbolBytes, line) =>
         trace.symbolize(record, base, baseBytes, symbol, symbolBytes, line),
     });
-  let instance;
+  let compiled;
   try {
-    instance = await compileImage(locateFile(wasm, directory), imports);
+    compiled = await compileImage(locateFile(wasm, directory), imports, bridge.threads?.precompiledModule);
   } catch (cause) {
     // A missing, unreadable or unlinkable image aborts the instance.
     bridge.abortEngine(cause);
     throw cause;
   }
+  const {instance, module: wasmModule} = compiled;
   const raw = instance.exports;
   for (const name of requiredExports) {
     if (!(name in raw)) throw browserError('PROTOCOL', `browser image ${wasm} lacks the ${name} export`);
@@ -891,6 +900,10 @@ async function instantiate(bridge) {
   }
   backend.wasm = raw;
   backend.bound(raw.__stack_high.value >>> 0, raw.__stack_low.value >>> 0);
+  if (bridge.threads) {
+    context.wasmModule = wasmModule;
+    context.traceBytes = await table.catch(() => null);
+  }
   context.trace = await trace.load(table, context.readCString(raw.titan_browser_trace_identity()), started);
   return context;
 }

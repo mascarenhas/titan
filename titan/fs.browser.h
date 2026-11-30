@@ -17,4 +17,12 @@ int titan_browser_vfs_retire_sync(int32_t state, int32_t fd);
 char *realpath(const char *, char *);
 int getentropy(void *, size_t);
 
+/* Per-WebAssembly-instance storage for the browser File transfer nonce, shared
+ * across independent Lua states of one Wasm instance; Titan owns the entropy
+ * and sentinel policy. */
+static inline int64_t *titan_fs_browser_vfs_nonce_slot(void) {
+  static int64_t slot = 0;
+  return &slot;
+}
+
 #endif

@@ -9,6 +9,7 @@ local os = import "os"
 local protobuf = import "protobuf"
 local reflect = import "reflect"
 local gc = import "gc"
+local transfer = import "transfer"
 foreign import "errno.h"
 foreign import "fcntl.h"
 foreign import "unistd.h"
@@ -40,7 +41,7 @@ record File
 end
 
 local const file_transfer_fields: const {reflect.Type} = {
-  reflect.Type.is_integer(), reflect.Type.is_string(),
+  reflect.Type.is_integer(), reflect.Type.is_integer(), reflect.Type.is_string(),
 }
 
 --- Filesystem metadata with an opaque device/inode identity pair.
@@ -434,16 +435,35 @@ function File:is_closed(): boolean
   return self.handle < 0
 end
 
+local function vfs_nonce(): integer
+  const slot = ffi.titan_fs_browser_vfs_nonce_slot()
+  local nonce: foreign int64_t = slot[0]
+  if nonce == 0 then
+    local fresh: foreign int64_t = 0
+    if ffi.getentropy(fresh as foreign *void, foreign int64_t.sizeof) ~= 0 then
+      raise last_error("fs.transfer")
+    end
+    if fresh == 0 then fresh = 1 end
+    slot[0] = fresh
+    nonce = fresh
+  end
+  return nonce as integer
+end
+
 --- Detach an idle descriptor and retained bytes into a manually owned payload.
 -- @return This browser instance's descriptor and retained bytes, to be adopted exactly once.
 -- @usage standard-library-fs.md#transferring-files
 function File:to_transfer_payload(): string
+  if transfer.is_cross_worker_encode() then
+    raise "cannot transfer a browser File across threads"
+  end
   -- Every Lua state of one browser instance shares its descriptor table.
   self:require_open()
   if self.pending_operations ~= 0 then
     raise "cannot transfer a File with a pending operation"
   end
-  const payload = protobuf.serialize_fields(file_transfer_fields, self.handle, self.excess)
+  const payload = protobuf.serialize_fields(
+      file_transfer_fields, vfs_nonce(), self.handle, self.excess)
   self.handle = -1
   self.excess = ""
   return payload
@@ -454,8 +474,11 @@ end
 -- @return File owning the descriptor; the caller must close it.
 -- @usage standard-library-fs.md#transferring-files
 function File.from_transfer_payload(payload: string): File
-  local descriptor: integer, excess: string =
+  local nonce: integer, descriptor: integer, excess: string =
     protobuf.deserialize_fields(payload, file_transfer_fields)
+  if nonce ~= vfs_nonce() then
+    raise "File transfer payload belongs to another browser instance"
+  end
   if descriptor < 0 or descriptor > 2147483647 then
     raise "invalid File transfer descriptor"
   end

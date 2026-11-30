@@ -232,40 +232,7 @@ $DECLARATIONS
 $INITIALIZER
 $WORKER
 
-static int titan_browser_initialize_entry(lua_State *L) {
-    if (!$INVOKE_FN) {
-        titan_browser_owner_token = titan_browser_host_state_open(NULL);
-        if (!titan_browser_owner_token)
-            luaL_error(L, "browser state identity exhausted");
-    }
-    lua_settop(L, 0);
-    titan_browser_initialize_worker(L);
-    titan_browser_owner_ready = 1;
-    return 0;
-}
-
-TITAN_WASM_EXPORT("titan_browser_initialize")
-int titan_browser_initialize(uint64_t operation_id) {
-    if (!titan_browser_entry_allowed(operation_id, TITAN_BROWSER_INITIALIZE))
-        return -1;
-    titan_browser_owner = luaL_newstate();
-    if (!titan_browser_owner) {
-        titan_browser_completion completion = {0};
-        static const unsigned char message[] = "not enough memory for state";
-        completion.operation_id = operation_id;
-        completion.operation = TITAN_BROWSER_INITIALIZE;
-        completion.status = TITAN_BROWSER_MEMORY;
-        completion.application_status = $STATE_STATUS;
-        completion.message = message;
-        completion.message_length = sizeof(message) - 1;
-        fflush(stdout);
-        fflush(stderr);
-        titan_browser_complete(&completion);
-        return 0;
-    }
-    return titan_browser_protected_entry(operation_id, TITAN_BROWSER_INITIALIZE,
-        titan_browser_owner, titan_browser_initialize_entry, NULL, 0);
-}
+$INITIALIZE_SECTION
 
 TITAN_WASM_EXPORT("titan_browser_entry")
 int titan_browser_entry(uint64_t operation_id, int argc,
@@ -278,7 +245,7 @@ int titan_browser_entry(uint64_t operation_id, int argc,
             "browser main is unavailable");
     return titan_browser_protected_entry(operation_id, TITAN_BROWSER_MAIN,
         titan_browser_owner, titan_browser_worker, &arguments, 1);
-}
+}$THREAD_ENTRY
 
 TITAN_WASM_EXPORT("titan_browser_invoke")
 int titan_browser_invoke(uint64_t operation_id, uint32_t state, uint32_t slot,
@@ -348,11 +315,119 @@ void titan_browser_export_free(void *block) {
 }
 ]]
 
+local prepare_owner_body = [[
+    if (!$INVOKE_FN) {
+        titan_browser_owner_token = titan_browser_host_state_open(NULL);
+        if (!titan_browser_owner_token)
+            luaL_error(L, "browser state identity exhausted");
+    }
+    lua_settop(L, 0);]]
+
+local open_owner_oom_body = [[
+    titan_browser_owner = luaL_newstate();
+    if (!titan_browser_owner) {
+        titan_browser_completion completion = {0};
+        static const unsigned char message[] = "not enough memory for state";
+        completion.operation_id = operation_id;
+        completion.operation = TITAN_BROWSER_INITIALIZE;
+        completion.status = TITAN_BROWSER_MEMORY;
+        completion.application_status = $STATE_STATUS;
+        completion.message = message;
+        completion.message_length = sizeof(message) - 1;
+        fflush(stdout);
+        fflush(stderr);
+        titan_browser_complete(&completion);
+        return 0;
+    }]]
+
+local plain_initialize_template = "static int titan_browser_initialize_entry(lua_State *L) {\n" ..
+    prepare_owner_body .. [[
+
+    titan_browser_initialize_worker(L);
+    titan_browser_owner_ready = 1;
+    return 0;
+}
+
+TITAN_WASM_EXPORT("titan_browser_initialize")
+int titan_browser_initialize(uint64_t operation_id) {
+    if (!titan_browser_entry_allowed(operation_id, TITAN_BROWSER_INITIALIZE))
+        return -1;
+]] .. open_owner_oom_body .. [[
+
+    return titan_browser_protected_entry(operation_id, TITAN_BROWSER_INITIALIZE,
+        titan_browser_owner, titan_browser_initialize_entry, NULL, 0);
+}]]
+
+local thread_initialize_template = "static int titan_browser_prepare_owner(lua_State *L) {\n" ..
+    prepare_owner_body .. [[
+
+    return 0;
+}
+
+static int titan_browser_open_owner(uint64_t operation_id) {
+]] .. open_owner_oom_body .. [[
+
+    return 1;
+}
+
+static int titan_browser_initialize_entry(lua_State *L) {
+    titan_browser_prepare_owner(L);
+    titan_browser_initialize_worker(L);
+    titan_browser_owner_ready = 1;
+    return 0;
+}
+
+TITAN_WASM_EXPORT("titan_browser_initialize")
+int titan_browser_initialize(uint64_t operation_id) {
+    if (!titan_browser_entry_allowed(operation_id, TITAN_BROWSER_INITIALIZE))
+        return -1;
+    if (!titan_browser_open_owner(operation_id))
+        return 0;
+    return titan_browser_protected_entry(operation_id, TITAN_BROWSER_INITIALIZE,
+        titan_browser_owner, titan_browser_initialize_entry, NULL, 0);
+}]]
+
+local thread_entry_template = [[
+
+
+static int titan_browser_initialize_thread_entry(lua_State *L) {
+    titan_browser_prepare_owner(L);
+    titan_browser_initialize_thread_worker(L);
+    titan_browser_owner_ready = 1;
+    return 0;
+}
+
+TITAN_WASM_EXPORT("titan_browser_initialize_thread")
+int titan_browser_initialize_thread(uint64_t operation_id) {
+    if (!titan_browser_entry_allowed(operation_id, TITAN_BROWSER_INITIALIZE))
+        return -1;
+    if (!titan_browser_open_owner(operation_id))
+        return 0;
+    return titan_browser_protected_entry(operation_id, TITAN_BROWSER_INITIALIZE,
+        titan_browser_owner, titan_browser_initialize_thread_entry, NULL, 0);
+}
+
+TITAN_WASM_EXPORT("titan_browser_thread_entry")
+int titan_browser_thread_entry(uint64_t operation_id, uint32_t ctrl) {
+    if (!titan_browser_entry_allowed(operation_id, TITAN_BROWSER_MAIN))
+        return -1;
+    if (!titan_browser_owner || !titan_browser_owner_ready)
+        return titan_browser_invalid_entry(operation_id, TITAN_BROWSER_MAIN,
+            "browser thread entry is unavailable");
+    return titan_browser_protected_entry(operation_id, TITAN_BROWSER_MAIN,
+        titan_browser_owner, titan_browser_thread_worker, &ctrl, 0);
+}]]
+
 function M.contents(worker, options)
     options = options or {}
+    local invoke_fn = coder._foreign_func_name("titan.browser", "invoke")
+    local state_status = tostring(options.state_status or 1)
+    local initialize_section = util.render(
+        options.thread_entry and thread_initialize_template or plain_initialize_template,
+        { INVOKE_FN = invoke_fn, STATE_STATUS = state_status })
     return util.render(template, {
         ERROR_HELPERS = M.error_helpers,
-        INVOKE_FN = coder._foreign_func_name("titan.browser", "invoke"),
+        INVOKE_FN = invoke_fn,
         RELEASE_FN = coder._foreign_func_name("titan.browser", "release_callable"),
         CALL_SYNC_FN = coder._foreign_func_name("titan.browser", "call_sync"),
         CALLBACK_ENTER_FN = coder._foreign_func_name("titan.browser", "callback_enter"),
@@ -360,7 +435,10 @@ function M.contents(worker, options)
         DECLARATIONS = options.declarations or "",
         INITIALIZER = options.initializer or
             "static int titan_browser_initialize_worker(lua_State *L) { (void)L; return 0; }",
-        WORKER = worker, PROGNAME = options.program_name or "titan",
-        STATE_STATUS = tostring(options.state_status or 1) })
+        WORKER = worker,
+        INITIALIZE_SECTION = initialize_section,
+        THREAD_ENTRY = options.thread_entry and thread_entry_template or "",
+        PROGNAME = options.program_name or "titan",
+        STATE_STATUS = state_status })
 end
 return M

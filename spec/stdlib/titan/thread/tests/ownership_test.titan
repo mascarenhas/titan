@@ -1486,21 +1486,21 @@ function test_channel_and_thread_endpoint_lifecycle_matrix(context: test.Context
       assert_sender_released_exactly_once(peer_rx1, rel_tx1, "spawn encode failure Sender")
       assert_receiver_released_exactly_once(peer_tx1, rel_rx1, "spawn encode failure Receiver")
 
-      -- 2. Child bootstrap failure when titan.thread preload is absent in child snapshot:
-      -- thread_worker_protected fails before child_thread_bootstrap runs;
-      -- thread_control_complete_native discards entry_msg even while Thread handle is retained.
-      local boot_fail_worker, peer_rx2, rel_tx2, peer_tx2, rel_rx2 =
-        spawn_missing_bootstrap_probe()
-      defer peer_rx2:close()
-      defer peer_tx2:close()
-      const st_boot = boot_fail_worker:join()
-      test.assert(st_boot:has_failed(), "expected child thread bootstrap failure")
-      -- Note: boot_fail_worker is still held alive here, proving entry_msg was discarded on completion.
-      assert_sender_released_exactly_once(
-        peer_rx2, rel_tx2, "bootstrap failure (missing titan.thread) Sender")
-      assert_receiver_released_exactly_once(
-        peer_tx2, rel_rx2, "bootstrap failure (missing titan.thread) Receiver")
-
+      -- 2. Native child bootstrap failure when titan.thread preload is absent in child snapshot:
+      -- browser Workers load titan.thread from the static linked-module preload table.
+      if not THREAD_TEST_IS_BROWSER then
+        local boot_fail_worker, peer_rx2, rel_tx2, peer_tx2, rel_rx2 =
+          spawn_missing_bootstrap_probe()
+        defer peer_rx2:close()
+        defer peer_tx2:close()
+        const st_boot = boot_fail_worker:join()
+        test.assert(st_boot:has_failed(), "expected child thread bootstrap failure")
+        -- Note: boot_fail_worker is still held alive here, proving entry_msg was discarded on completion.
+        assert_sender_released_exactly_once(
+          peer_rx2, rel_tx2, "bootstrap failure (missing titan.thread) Sender")
+        assert_receiver_released_exactly_once(
+          peer_tx2, rel_rx2, "bootstrap failure (missing titan.thread) Receiver")
+      end
       -- 3. Child bootstrap failure during entry closure decode (adopted captures + unclaimed captures
       -- + child lua_close cleanup).
       reset_ownership_hook_state(true, false)
@@ -1854,6 +1854,7 @@ function test_recursive_receiver_drain_and_discard_without_runtime_and_after_shu
     const indep = lua.new()
     defer indep:close()
     const res: {async.TransferValue} = { indep:run([=[
+      local is_browser = ...
       local registry = debug.getregistry()
       assert(registry["Titan module thread.tests"] == nil,
         "thread.tests was unexpectedly pre-initialized in fresh state")
@@ -1874,9 +1875,10 @@ function test_recursive_receiver_drain_and_discard_without_runtime_and_after_shu
       local outer_tx, outer_rx = thread.channel(2)
 
       assert(inner_tx:try_send(leaf_tx1))
+      local leaf_ctor = is_browser and transfer.TransferValue.is_record_payload
+        or transfer.TransferValue.is_record
       assert(inner_tx:try_send(
-        transfer.TransferValue.is_record(
-          "thread.tests", "thread.tests.RecursiveLeafPacket", "\008\001")))
+        leaf_ctor("thread.tests", "thread.tests.RecursiveLeafPacket", "\008\001")))
       assert(inner_tx:try_send(
         transfer.TransferValue.is_record_payload(
           "unavailable.missing_module", "unavailable.missing_module.MissingHook", "bytes")))
@@ -1902,15 +1904,14 @@ function test_recursive_receiver_drain_and_discard_without_runtime_and_after_shu
       local close_outer_tx, close_outer_rx = thread.channel(2)
       assert(close_inner_tx:try_send(leaf_tx2))
       assert(close_inner_tx:try_send(
-        transfer.TransferValue.is_record(
-          "unavailable.missing_module", "unavailable.missing_module.MissingRecord", "\008\001")))
+        leaf_ctor("unavailable.missing_module", "unavailable.missing_module.MissingRecord", "\008\001")))
       close_inner_tx:close()
       assert(close_outer_tx:try_send(close_inner_rx))
       close_outer_tx:close()
       _G.retained_close_rx = close_outer_rx
       _G.retained_leaf_rx2 = leaf_rx2
       return loader_calls
-    ]=], "=uninitialized-module-discard") }
+    ]=], "=uninitialized-module-discard", async.TransferValue.is_boolean(THREAD_TEST_IS_BROWSER)) }
     case res[1]
     when is_integer(calls) then test.assert(calls == 0)
     else raise "expected integer loader_calls from independent state"

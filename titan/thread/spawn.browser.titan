@@ -1,0 +1,695 @@
+--- Spawning isolated Web Worker threads and Thread lifecycle handles.
+-- @module titan.thread
+
+--- Host-state handle to a spawned thread running an isolated Lua/Titan state.
+-- @usage standard-library-thread.md
+record Thread<|R|>
+  local native: integer
+  local monitor_task: async.Task<|R, value|>?
+  local cached_status: ThreadStatus<|R|>?
+end
+
+local foreign function register_retirement_browser(context: *void, target: *void): int
+  if context == nil then return -1 as int end
+  if target == nil then return -1 as int end
+  local ctrl = ffi.titan_thread_ptr_to_u32(context)
+  local id = target as const *titan_browser_identity
+  return ffi.titan_browser_thread_status(
+    ctrl,
+    ffi.TITAN_BROWSER_THREAD_ACT_REGISTER_RETIRE as uint32_t,
+    id.state as uintptr_t,
+    id.slot as uintptr_t,
+    id.generation as uintptr_t,
+    0 as uintptr_t) as int
+end
+
+local foreign function unregister_retirement_browser(context: *void)
+  if context == nil then return end
+  local ctrl = ffi.titan_thread_ptr_to_u32(context)
+  ffi.titan_browser_thread_status(
+    ctrl,
+    ffi.TITAN_BROWSER_THREAD_ACT_UNREGISTER_RETIRE as uint32_t,
+    0 as uintptr_t, 0 as uintptr_t, 0 as uintptr_t, 0 as uintptr_t)
+end
+
+local foreign function retire_browser(context: *void): int
+  if context == nil then return -1 as int end
+  local ctrl = ffi.titan_thread_ptr_to_u32(context)
+  return ffi.titan_browser_thread_status(
+    ctrl,
+    ffi.TITAN_BROWSER_THREAD_ACT_POLL_RETIRE as uint32_t,
+    1 as uintptr_t, 0 as uintptr_t, 0 as uintptr_t, 0 as uintptr_t) as int
+end
+
+local foreign function poll_ctrl_status(
+    ctrl: uint32_t, action: uint32_t,
+    out_kind: *uint32_t, out_flags: *uint32_t,
+    out_rkind: *uint32_t, out_seq: *uint32_t): int32_t
+  return ffi.titan_browser_thread_status(
+    ctrl, action,
+    ffi.titan_thread_ptr_to_u32(out_kind) as uintptr_t,
+    ffi.titan_thread_ptr_to_u32(out_flags) as uintptr_t,
+    ffi.titan_thread_ptr_to_u32(out_rkind) as uintptr_t,
+    ffi.titan_thread_ptr_to_u32(out_seq) as uintptr_t)
+end
+
+-- Pure-C malloc-owned ingress size-negotiation helpers (ARCH-3; zero Wasm-EH bloat).
+-- mode: 0 = take_entry, 1 = take_outcome(part=0), 2 = take_outcome(part=1), 3 = take_cancel.
+local foreign function take_ctrl_alloc(
+    ctrl: uint32_t, mode: int,
+    out_pkt: *(*uint8_t), out_len: *uint32_t, out_meta: *uint32_t): int32_t
+  out_pkt[0] = nil
+  out_len[0] = 0 as uint32_t
+  out_meta[0] = 0 as uint32_t
+  local cap: uint32_t = 256
+  local buf = ffi.malloc(cap as size_t) as *uint8_t
+  if buf == nil then return ffi.TITAN_BROWSER_THREAD_OOM as int32_t end
+  local tries: int = 0
+  while tries < ffi.TITAN_BROWSER_THREAD_MAX_RESIZE_RETRIES do
+    local needed: uint32_t = 0
+    local meta: uint32_t = 0
+    local rc: int32_t = 0
+    if mode == 0 then
+      rc = ffi.titan_browser_thread_take_entry(ctrl, buf, cap, needed)
+    elseif mode == 1 then
+      rc = ffi.titan_browser_thread_take_outcome(ctrl, 0 as uint32_t, buf, cap, needed, meta)
+    elseif mode == 2 then
+      rc = ffi.titan_browser_thread_take_outcome(ctrl, 1 as uint32_t, buf, cap, needed, meta)
+    else
+      rc = ffi.titan_browser_thread_take_cancel(ctrl, buf, cap, needed, meta)
+    end
+    if rc == (ffi.TITAN_BROWSER_THREAD_OK as int32_t) then
+      out_meta[0] = meta
+      if needed == (0 as uint32_t) then
+        ffi.free(buf)
+        return rc
+      end
+      out_pkt[0] = buf
+      out_len[0] = needed
+      return rc
+    elseif rc == (ffi.TITAN_BROWSER_THREAD_NEED_CAP as int32_t) then
+      if needed <= cap then
+        ffi.free(buf)
+        return -1 as int32_t
+      end
+      local bigger = ffi.malloc(needed as size_t) as *uint8_t
+      if bigger == nil then
+        ffi.free(buf)
+        return ffi.TITAN_BROWSER_THREAD_OOM as int32_t
+      end
+      ffi.free(buf)
+      buf = bigger
+      cap = needed
+    else
+      ffi.free(buf)
+      return rc
+    end
+    tries = tries + 1
+  end
+  ffi.free(buf)
+  return -2 as int32_t
+end
+
+local foreign function snapshot_environ_alloc(out_len: *size_t, out_oom: *int): *char
+  out_len[0] = 0 as size_t
+  out_oom[0] = 0 as int
+  local envp = ffi.environ
+  if envp == nil then return nil end
+  local total: size_t = 0
+  local count: size_t = 0
+  while envp[count] ~= nil do
+    total = total + ffi.strlen(envp[count]) + (1 as size_t)
+    count = count + (1 as size_t)
+  end
+  if total == (0 as size_t) then return nil end
+  local buf = ffi.malloc(total) as *char
+  if buf == nil then
+    out_oom[0] = 1 as int
+    return nil
+  end
+  local pos: size_t = 0
+  local i: size_t = 0
+  while i < count do
+    local entry = envp[i]
+    local n = ffi.strlen(entry)
+    if n > (0 as size_t) then ffi.memcpy(buf + pos, entry, n) end
+    buf[pos + n] = 0 as char
+    pos = pos + n + (1 as size_t)
+    i = i + (1 as size_t)
+  end
+  out_len[0] = total
+  return buf
+end
+
+local foreign function pack_trace_report_alloc(
+    tr: const *char, tr_len: size_t,
+    rep: const *char, rep_len: size_t,
+    out_len: *uint32_t, out_oom: *int): *uint8_t
+  out_len[0] = 0 as uint32_t
+  out_oom[0] = 0 as int
+  local total = (4 as size_t) + tr_len + rep_len
+  local buf = ffi.malloc(total) as *uint8_t
+  if buf == nil then
+    out_oom[0] = 1 as int
+    return nil
+  end
+  write_u32_le(buf, 0 as size_t, tr_len as uint32_t)
+  if tr_len > (0 as size_t) then ffi.memcpy(buf + (4 as size_t), tr, tr_len) end
+  if rep_len > (0 as size_t) then ffi.memcpy(buf + (4 as size_t) + tr_len, rep, rep_len) end
+  out_len[0] = total as uint32_t
+  return buf
+end
+
+local function snapshot_environ_bytes(): string
+  local total: foreign size_t = 0
+  local oom: foreign int = 0
+  const buf = snapshot_environ_alloc(total, oom)
+  if oom ~= 0 then raise "not enough memory" end
+  if buf == nil then return "" end
+  defer ffi.free(buf)
+  return buf as string(total)
+end
+
+local function take_ctrl_wire(
+    ctrl: foreign uint32_t, mode: integer): (integer, integer, foreign *uint8_t, integer)
+  local pkt: foreign *uint8_t = nil
+  local len: foreign uint32_t = 0
+  local meta: foreign uint32_t = 0
+  const rc: integer = take_ctrl_alloc(ctrl, mode as foreign int, pkt, len, meta)
+  if rc == ffi.TITAN_BROWSER_THREAD_POISONED then raise POISONED_ERROR end
+  if rc == ffi.TITAN_BROWSER_THREAD_OOM then raise "not enough memory" end
+  if rc < 0 then raise "thread: invalid control packet size negotiation" end
+  return rc, meta as integer, pkt, len as integer
+end
+
+local function safe_encode_wire(item: value): (foreign *uint8_t, integer)
+  return encode_wire(item, 0)
+catch
+  return encode_wire(render_error_text(item), 0)
+end
+
+local function cancellation_to_wire(
+    reason: async.CancellationReason<|value|>): (foreign *uint8_t, integer, integer)
+  local kind: integer = ffi.TITAN_BROWSER_THREAD_CANCEL_SIMPLE as integer
+  local payload: value = nil
+  case reason
+  when simple(text) then payload = text
+  when complex(item) then
+    kind = ffi.TITAN_BROWSER_THREAD_CANCEL_COMPLEX as integer
+    payload = item
+  end
+  do
+    local pkt, len = encode_wire(payload, 0)
+    return pkt, len, kind
+  catch
+    local pkt, len = encode_wire(render_error_text(reason), 0)
+    return pkt, len, ffi.TITAN_BROWSER_THREAD_CANCEL_DEFAULT as integer
+  end
+end
+
+local function wire_to_cancellation(kind: integer, payload: value): async.CancellationReason<|value|>
+  if kind == (ffi.TITAN_BROWSER_THREAD_CANCEL_SIMPLE as integer) then
+    return async.CancellationReason.simple(payload)
+  elseif kind == (ffi.TITAN_BROWSER_THREAD_CANCEL_COMPLEX as integer) then
+    return async.CancellationReason.complex(payload)
+  end
+  return async.CancellationReason.simple("cancelled")
+end
+
+local function ctrl_status_words(ctrl: foreign uint32_t, action: integer): (integer, integer, integer)
+  local kind: foreign uint32_t = 0
+  local flags: foreign uint32_t = 0
+  local rkind: foreign uint32_t = 0
+  local seq: foreign uint32_t = 0
+  const rc: integer = poll_ctrl_status(ctrl, action as foreign uint32_t, kind, flags, rkind, seq)
+  return rc, kind as integer, flags as integer
+end
+
+local function commit_outcome(ctrl: foreign uint32_t, status_kind: integer,
+    reason_kind: integer, pkt: foreign *uint8_t, pkt_len: integer,
+    trace_text: string, report_text: string)
+  local committed = false
+  defer do
+    if committed then ffi.free(pkt) else discard_wire_packet(pkt, pkt_len as foreign uint32_t) end
+  end
+  local tr_len: foreign uint32_t = 0
+  local tr_oom: foreign int = 0
+  local tr_buf: foreign *uint8_t = nil
+  local rkind = reason_kind
+  if status_kind == (ffi.TITAN_BROWSER_THREAD_STATE_FAILED as integer) then
+    tr_buf = pack_trace_report_alloc(
+      trace_text, #trace_text as foreign size_t,
+      report_text, #report_text as foreign size_t, tr_len, tr_oom)
+    if tr_oom ~= 0 then
+      rkind = rkind | (ffi.TITAN_BROWSER_THREAD_TRACE_OOM_BIT as integer)
+    end
+  end
+  defer ffi.free(tr_buf)
+  const rc: integer = ffi.titan_browser_thread_complete(
+    ctrl, status_kind as foreign uint32_t,
+    pkt, pkt_len as foreign uint32_t, rkind as foreign uint32_t,
+    tr_buf, tr_len)
+  if rc == ffi.TITAN_BROWSER_THREAD_OK then committed = true end
+end
+
+local function record_failed_outcome(ctrl: foreign uint32_t, err_val: value, trace_text: string)
+  local rc, _, flags = ctrl_status_words(ctrl, ffi.TITAN_BROWSER_THREAD_ACT_POLL as integer)
+  const observed = rc ~= ffi.TITAN_BROWSER_THREAD_OK or
+    (flags & (ffi.TITAN_BROWSER_THREAD_FLAG_OBSERVED as integer)) ~= 0
+  const report = observed and "" or format_thread_stderr(err_val, trace_text)
+  local pkt, pkt_len = safe_encode_wire(err_val)
+  commit_outcome(ctrl, ffi.TITAN_BROWSER_THREAD_STATE_FAILED as integer, 0,
+    pkt, pkt_len, trace_text, report)
+end
+
+local function record_cancelled_outcome(ctrl: foreign uint32_t, reason: async.CancellationReason<|value|>)
+  local pkt, pkt_len, rkind = cancellation_to_wire(reason)
+  commit_outcome(ctrl, ffi.TITAN_BROWSER_THREAD_STATE_CANCELLED as integer, rkind,
+    pkt, pkt_len, "", "")
+end
+
+local function record_succeeded_outcome(ctrl: foreign uint32_t, result: value)
+  local pkt, pkt_len = encode_wire(result, 0)
+  commit_outcome(ctrl, ffi.TITAN_BROWSER_THREAD_STATE_SUCCEEDED as integer, 0,
+    pkt, pkt_len, "", "")
+end
+
+local function check_cancelled_reason(): async.CancellationReason<|value|>?
+  async.checkpoint()
+  return nil
+catch
+  if error is async.CancellationReason<|value|> then
+    return error as async.CancellationReason<|value|>
+  end
+  return nil
+end
+
+local function decode_wire_safe(pkt: foreign *uint8_t, pkt_len: integer): (boolean, value, string)
+  if pkt == nil then return true, nil, "" end
+  return true, decode_and_discard_wire(pkt, pkt_len), ""
+catch
+  return false, error, traceback
+end
+
+local function decode_child_entry(pkt: foreign *uint8_t, pkt_len: integer): function (): (value)
+  defer discard_wire_packet(pkt, pkt_len as foreign uint32_t)
+  async.checkpoint()
+  return decode_wire_packet(pkt, pkt_len) as function (): (value)
+end
+
+local function run_child_entry(ctrl: foreign uint32_t, pkt: foreign *uint8_t, pkt_len: integer)
+  -- Wire packet is decoded and freed BEFORE invoking the user closure (T3-9).
+  const entry_fn = decode_child_entry(pkt, pkt_len)
+  const result: value = entry_fn()
+  async.checkpoint()
+  record_succeeded_outcome(ctrl, result)
+catch
+  const caught_err = error
+  const caught_trace = traceback
+  const cancel_reason? = check_cancelled_reason()
+  if cancel_reason ~= nil then
+    record_cancelled_outcome(ctrl, cancel_reason)
+  else
+    record_failed_outcome(ctrl, caught_err, caught_trace)
+  end
+  do async.request_exit(0) catch end
+end
+
+local function read_cancel_reason(ctrl: foreign uint32_t): async.CancellationReason<|value|>
+  local rc, rkind, cpkt, clen = take_ctrl_wire(ctrl, 3)
+  if rc == ffi.TITAN_BROWSER_THREAD_OK and cpkt ~= nil then
+    local ok, decoded, _ = decode_wire_safe(cpkt, clen)
+    if ok then return wire_to_cancellation(rkind, decoded) end
+  end
+  return async.CancellationReason.simple("cancelled")
+catch
+  return async.CancellationReason.simple("cancelled")
+end
+
+local function child_thread_bootstrap(raw_ctrl: integer)
+  const ctrl = raw_ctrl as foreign uint32_t
+  local _, _, entry_pkt, entry_len = take_ctrl_wire(ctrl, 0)
+  defer if entry_pkt ~= nil then discard_wire_packet(entry_pkt, entry_len as foreign uint32_t) end
+
+  local was_cancelled = false
+  local cancel_req: browser.BrowserRequest? = nil
+  const close_cancel_req = function ()
+    const req? = cancel_req
+    cancel_req = nil
+    if req ~= nil then
+      req:cancel()
+      req:close()
+    end
+  end
+  defer close_cancel_req()
+
+  const root_task = async.run<|value, value|>(function (): value
+    const pkt = entry_pkt
+    const len = entry_len
+    entry_pkt = nil
+    entry_len = 0
+    defer close_cancel_req()
+    run_child_entry(ctrl, pkt, len)
+    return nil
+  end)
+
+  const deliver_cancel = function ()
+    if was_cancelled then return end
+    was_cancelled = true
+    root_task:cancel(read_cancel_reason(ctrl))
+  end
+
+  cancel_req = thread_source():listen(
+    function (...: BValue): BValue
+      deliver_cancel()
+      return BValue.is_nil()
+    end,
+    function (...: BValue): BValue
+      browser.failure_text(...[1], ...[2])
+      return BValue.is_nil()
+    end,
+    BValue.is_bytes(thread_cap_key), BValue.is_string("cancel"), BValue.is_integer(raw_ctrl))
+  local rc_pre, _, pre_flags = ctrl_status_words(ctrl, ffi.TITAN_BROWSER_THREAD_ACT_POLL as integer)
+  if rc_pre == ffi.TITAN_BROWSER_THREAD_OK and
+      (pre_flags & (ffi.TITAN_BROWSER_THREAD_FLAG_CANCEL_REQUESTED as integer)) ~= 0 then
+    deliver_cancel()
+  end
+  do
+    async.loop()
+  catch
+    record_failed_outcome(ctrl, error, traceback)
+  end
+
+  local rc, kind, _ = ctrl_status_words(ctrl, ffi.TITAN_BROWSER_THREAD_ACT_POLL as integer)
+  if rc == ffi.TITAN_BROWSER_THREAD_OK and
+      kind == (ffi.TITAN_BROWSER_THREAD_STATE_RUNNING as integer) then
+    case root_task:status()
+    when cancelled(reason) then record_cancelled_outcome(ctrl, reason)
+    when failed(failure) then record_failed_outcome(ctrl, failure.error, failure.traceback)
+    else
+    end
+  end
+end
+
+local function register_thread_bootstrap()
+  const top = ffi.lua_gettop(L)
+  defer ffi.lua_settop(L, top)
+  if ffi.lua_checkstack(L, 2) == 0 then
+    raise "cannot reserve stack for thread bootstrap registration"
+  end
+  ffi.lua_pushtvalue(L, child_thread_bootstrap)
+  ffi.lua_setfield(L, ffi.LUA_REGISTRYINDEX, "_TITAN_THREAD_BOOTSTRAP")
+end
+
+local function thread_finalize(candidate: value)
+  const self: Thread<|value|> = candidate
+  const ctrl = self.native
+  self.native = 0
+  if ctrl ~= 0 then
+    ffi.titan_browser_thread_release(ctrl as foreign uint32_t, 1 as foreign uint32_t)
+  end
+end
+
+local function require_ctrl(native: integer): foreign uint32_t
+  if native == 0 then raise "thread handle was finalized" end
+  return native as foreign uint32_t
+end
+
+local function take_outcome_trace(ctrl: foreign uint32_t): string
+  local rc, _, buf, len = take_ctrl_wire(ctrl, 2)
+  if rc ~= ffi.TITAN_BROWSER_THREAD_OK or buf == nil or len == 0 then return "" end
+  defer ffi.free(buf)
+  return (buf as foreign const *char) as string(len)
+end
+
+local function reconstruct_terminal_status<|R|>(self: Thread<|R|>): ThreadStatus<|R|>
+  if is_domain_poisoned() then raise POISONED_ERROR end
+  const cached? = self.cached_status
+  if cached ~= nil then return cached end
+  const ctrl = require_ctrl(self.native)
+  local _, meta, pkt, pkt_len = take_ctrl_wire(ctrl, 1)
+  const kind = meta & 65535
+  const rkind_raw = (meta >> 16) & 65535
+  const oom_outcome = (rkind_raw & 32768) ~= 0
+  const rkind = rkind_raw & 32767
+  const ok, decoded, decode_trace = decode_wire_safe(pkt, pkt_len)
+  local resolved: ThreadStatus<|R|> = ThreadStatus<|R|>.running()
+  if kind == (ffi.TITAN_BROWSER_THREAD_STATE_SUCCEEDED as integer) then
+    if ok then
+      resolved = ThreadStatus<|R|>.succeeded(decoded as R)
+    else
+      resolved = ThreadStatus<|R|>.failed(Error(decoded, decode_trace))
+    end
+  elseif kind == (ffi.TITAN_BROWSER_THREAD_STATE_CANCELLED as integer) then
+    local reason: async.CancellationReason<|value|> =
+      async.CancellationReason.simple("cancelled")
+    if ok and pkt ~= nil then
+      reason = wire_to_cancellation(rkind, decoded)
+    end
+    resolved = ThreadStatus<|R|>.cancelled(reason)
+  else
+    const trace_str = take_outcome_trace(ctrl)
+    local err_val: value = "thread failed"
+    if ok and pkt ~= nil then
+      err_val = decoded
+    elseif not ok then
+      err_val = decoded
+    elseif oom_outcome then
+      err_val = "thread: out of memory transferring thread outcome"
+    end
+    resolved = ThreadStatus<|R|>.failed(Error(err_val, trace_str))
+  end
+  self.cached_status = resolved
+  return resolved
+end
+
+local function wait_ctrl_flag(ctrl: foreign uint32_t, flag_mask: integer, wait_op: string)
+  while true do
+    local rc, _, flags = ctrl_status_words(ctrl, ffi.TITAN_BROWSER_THREAD_ACT_OBSERVE as integer)
+    if rc == ffi.TITAN_BROWSER_THREAD_POISONED then raise POISONED_ERROR end
+    if (flags & flag_mask) ~= 0 then return end
+    await_thread_wait(wait_op, ctrl as integer)
+  end
+end
+
+--- Return a snapshot of the thread's current lifecycle status without blocking.
+-- @return Current ThreadStatus (running, succeeded, failed, or cancelled).
+-- @usage standard-library-thread.md
+function Thread:status(): ThreadStatus<|R|>
+  if is_domain_poisoned() then raise POISONED_ERROR end
+  const cached? = self.cached_status
+  if cached ~= nil then return cached end
+  const ctrl = require_ctrl(self.native)
+  local rc, _, flags = ctrl_status_words(ctrl, ffi.TITAN_BROWSER_THREAD_ACT_POLL as integer)
+  if rc == ffi.TITAN_BROWSER_THREAD_POISONED then raise POISONED_ERROR end
+  if (flags & (ffi.TITAN_BROWSER_THREAD_FLAG_FINISHED as integer)) == 0 then
+    return ThreadStatus<|R|>.running()
+  end
+  return reconstruct_terminal_status(self)
+end
+
+--- Suspend the current Task until the thread finishes and return its terminal ThreadStatus.
+-- @return Terminal ThreadStatus without raising the thread's failure or cancellation outcome.
+-- @usage standard-library-thread.md
+function Thread:join(): ThreadStatus<|R|>
+  async.running()
+  async.checkpoint()
+  if is_domain_poisoned() then raise POISONED_ERROR end
+  const ctrl = require_ctrl(self.native)
+  wait_ctrl_flag(ctrl, ffi.TITAN_BROWSER_THREAD_FLAG_RETIRED as integer, "wait_retire")
+  return reconstruct_terminal_status(self)
+end
+
+--- Request cooperative cancellation of the thread's event loop and Tasks.
+-- @param reason Optional CancellationReason; first cancellation reason wins.
+-- @usage standard-library-thread.md
+function Thread:cancel(reason: async.CancellationReason<|value|>?)
+  const actual = reason or async.CancellationReason.simple("cancelled")
+  const ctrl = require_ctrl(self.native)
+  local rc0, kind0, flags = ctrl_status_words(ctrl, ffi.TITAN_BROWSER_THREAD_ACT_POLL as integer)
+  if rc0 == ffi.TITAN_BROWSER_THREAD_POISONED then raise POISONED_ERROR end
+  const done_or_cancel = (ffi.TITAN_BROWSER_THREAD_FLAG_FINISHED as integer)
+    | (ffi.TITAN_BROWSER_THREAD_FLAG_CANCEL_REQUESTED as integer)
+  if kind0 ~= (ffi.TITAN_BROWSER_THREAD_STATE_RUNNING as integer) or (flags & done_or_cancel) ~= 0 then
+    return
+  end
+  local pkt, pkt_len, ck = cancellation_to_wire(actual)
+  local committed = false
+  defer do
+    if committed then ffi.free(pkt) else discard_wire_packet(pkt, pkt_len as foreign uint32_t) end
+  end
+  const rc: integer = ffi.titan_browser_thread_cancel(
+    ctrl, pkt, pkt_len as foreign uint32_t, ck as foreign uint32_t)
+  if rc == ffi.TITAN_BROWSER_THREAD_OK then
+    committed = true
+  elseif rc == ffi.TITAN_BROWSER_THREAD_POISONED then
+    raise POISONED_ERROR
+  end
+end
+
+--- Return an async.Task proxy for composing this thread with async combinators.
+-- @return Host-state Task that resolves, fails, or cancels with this thread.
+-- @usage standard-library-thread.md
+function Thread:task(): async.Task<|R, value|>
+  const existing? = self.monitor_task
+  if existing ~= nil then return existing end
+  if is_domain_poisoned() then raise POISONED_ERROR end
+  const ctrl = require_ctrl(self.native)
+  const final_wait = async.prepare_native_retirement(
+    self, u32_to_ptr(ctrl),
+    register_retirement_browser,
+    unregister_retirement_browser,
+    retire_browser)
+  local published = false
+  defer if not published then final_wait:close() end
+  final_wait:allow_terminal_abandonment(
+    ffi.TITAN_BROWSER_THREAD_RETIRE_ABANDONED as integer, POISONED_ERROR)
+  local finished = false
+  const task = async.run_with_cleanup<|R, value|>(function (): R
+    wait_ctrl_flag(ctrl, ffi.TITAN_BROWSER_THREAD_FLAG_FINISHED as integer, "wait_finish")
+    finished = true
+    case reconstruct_terminal_status(self)
+    when succeeded(val) then return val
+    when failed(err) then raise err.error, err.traceback
+    when cancelled(reason) then
+      const current = async.running()
+      current:cancel(reason)
+      async.checkpoint()
+      raise reason
+    when running() then
+      raise "unreachable running status after browser thread completion"
+    end
+  end, function (reason: async.CancellationReason<|value|>?)
+    defer if ffi.titan_state_closing(L) == 0 then
+      defer final_wait:close()
+      final_wait:wait_cleanup()
+    end
+    if not finished then self:cancel(reason) end
+  end, final_wait)
+  published = true
+  self.monitor_task = task
+  return task
+end
+
+local function spawn_raw<|R|>(
+    entry: function (): (R),
+    initially_observed: boolean,
+    admission: {Thread<|R|>: boolean}?): Thread<|R|>
+  const handle = Thread<|R|> {
+    native = 0,
+    monitor_task = nil,
+    cached_status = nil
+  }
+  gc.finalizable<|value|>(handle, thread_finalize)
+  const extra_flags = initially_observed and 2 or 0
+  local pkt, pkt_len = encode_wire(entry, extra_flags)
+  local committed = false
+  local admitted = false
+  defer do
+    if committed then
+      ffi.free(pkt)
+    else
+      if admitted and admission ~= nil then admission[handle] = nil end
+      discard_wire_packet(pkt, pkt_len as foreign uint32_t)
+    end
+  end
+  if admission ~= nil then
+    admission[handle] = false
+    admitted = true
+  end
+  const env_bytes = snapshot_environ_bytes()
+  thread_source():call(BValue.is_bytes(thread_cap_key), BValue.is_string("set_spawn_env"), BValue.is_bytes(env_bytes))
+  local ctrl: foreign uint32_t = 0
+  const rc: integer = ffi.titan_browser_thread_spawn(pkt, pkt_len as foreign uint32_t, ctrl)
+  if rc == ffi.TITAN_BROWSER_THREAD_POISONED then
+    raise POISONED_ERROR
+  elseif rc == ffi.TITAN_BROWSER_THREAD_NEED_IMPORTS_MODULE then
+    raise "browser thread worker requires options.importsModule URL to load custom Wasm imports"
+  elseif rc == ffi.TITAN_BROWSER_THREAD_SPAWN_FAILED then
+    raise async.OperationError(-13, "EACCES", "browser thread worker failed to start", "thread.spawn")
+  elseif rc ~= ffi.TITAN_BROWSER_THREAD_OK or ctrl == 0 then
+    raise "thread: out of memory allocating control block"
+  end
+  committed = true
+  handle.native = ctrl as integer
+  return handle
+end
+
+--- Spawn a dedicated thread with an isolated Lua/Titan state and async Runtime.
+-- @param entry Zero-argument closure to execute as the child thread's root Task.
+-- @return Thread handle for observing, joining, or cancelling the spawned thread.
+-- @usage standard-library-thread.md
+function spawn<|R|>(entry: function (): (R)): Thread<|R|>
+  return spawn_raw<|R|>(entry, false, nil)
+end
+
+--- Spawn a dedicated thread passing 1 transferred argument to its entry closure.
+-- @param entry One-argument closure to execute in the child thread.
+-- @param first First argument transferred by value or custom hook.
+-- @return Thread handle for observing, joining, or cancelling the spawned thread.
+-- @usage standard-library-thread.md
+function spawn_one<|A, R|>(entry: function (A): (R), first: A): Thread<|R|>
+  return spawn<|R|>(function (): R
+    return entry(first)
+  end)
+end
+
+--- Spawn a dedicated thread passing 2 transferred arguments to its entry closure.
+-- @param entry Two-argument closure to execute in the child thread.
+-- @param first First argument transferred to the child thread.
+-- @param second Second argument transferred to the child thread.
+-- @return Thread handle for observing, joining, or cancelling the spawned thread.
+-- @usage standard-library-thread.md
+function spawn_two<|A, B, R|>(
+    entry: function (A, B): (R), first: A, second: B): Thread<|R|>
+  return spawn<|R|>(function (): R
+    return entry(first, second)
+  end)
+end
+
+--- Spawn a dedicated thread passing 3 transferred arguments to its entry closure.
+-- @param entry Three-argument closure to execute in the child thread.
+-- @param first First argument transferred to the child thread.
+-- @param second Second argument transferred to the child thread.
+-- @param third Third argument transferred to the child thread.
+-- @return Thread handle for observing, joining, or cancelling the spawned thread.
+-- @usage standard-library-thread.md
+function spawn_three<|A, B, C, R|>(
+    entry: function (A, B, C): (R), first: A, second: B, third: C): Thread<|R|>
+  return spawn<|R|>(function (): R
+    return entry(first, second, third)
+  end)
+end
+
+--- Spawn a dedicated thread passing 4 transferred arguments to its entry closure.
+-- @param entry Four-argument closure to execute in the child thread.
+-- @param first First argument transferred to the child thread.
+-- @param second Second argument transferred to the child thread.
+-- @param third Third argument transferred to the child thread.
+-- @param fourth Fourth argument transferred to the child thread.
+-- @return Thread handle for observing, joining, or cancelling the spawned thread.
+-- @usage standard-library-thread.md
+function spawn_four<|A, B, C, D, R|>(
+    entry: function (A, B, C, D): (R),
+    first: A, second: B, third: C, fourth: D): Thread<|R|>
+  return spawn<|R|>(function (): R
+    return entry(first, second, third, fourth)
+  end)
+end
+
+--- Spawn a dedicated thread passing 5 transferred arguments to its entry closure.
+-- @param entry Five-argument closure to execute in the child thread.
+-- @param first First argument transferred to the child thread.
+-- @param second Second argument transferred to the child thread.
+-- @param third Third argument transferred to the child thread.
+-- @param fourth Fourth argument transferred to the child thread.
+-- @param fifth Fifth argument transferred to the child thread.
+-- @return Thread handle for observing, joining, or cancelling the spawned thread.
+-- @usage standard-library-thread.md
+function spawn_five<|A, B, C, D, E, R|>(
+    entry: function (A, B, C, D, E): (R),
+    first: A, second: B, third: C, fourth: D, fifth: E): Thread<|R|>
+  return spawn<|R|>(function (): R
+    return entry(first, second, third, fourth, fifth)
+  end)
+end

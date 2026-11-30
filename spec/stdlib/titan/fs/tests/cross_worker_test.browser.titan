@@ -1,0 +1,111 @@
+-- Browser cross-worker non-destructive File pre-detach guard & vfs_nonce tests (ARCH-5).
+local cw_fs_transfer = import "transfer"
+local cw_fs_protobuf = import "protobuf"
+local cw_fs_reflect = import "reflect"
+
+record CwFsFileBox
+  const file: fs.File
+end
+
+record CwFsDelegatingHook
+  local const file: fs.File
+end
+
+function CwFsDelegatingHook.new(file: fs.File): CwFsDelegatingHook
+  return { file = file }
+end
+
+function CwFsDelegatingHook:to_transfer_payload(): string
+  return self.file:to_transfer_payload()
+end
+
+function CwFsDelegatingHook.from_transfer_payload(payload: string): CwFsDelegatingHook
+  return { file = fs.File.from_transfer_payload(payload) }
+end
+
+local function cw_fs_expect_cross_worker_rejected(candidate: value, label: string)
+  local message = ""
+  do
+    const raw = cw_fs_transfer.encode_cross_worker_message(candidate)
+    defer cw_fs_transfer.discard_message(raw)
+  catch
+    if error is string then message = error end
+  end
+  test.assert(message == "cannot transfer a browser File across threads",
+      label .. ": expected File cross-worker rejection, got: " .. message)
+end
+
+function test_fs_browser_cross_worker_pre_detach_and_vfs_nonce(context: test.Context)
+  runtime_test.run(function ()
+    const root = support.new_workspace(context)
+    const path = root .. "/cw-pre-detach.dat"
+    support.cleanup_path(context, path)
+    fs.write_file(path, "head|tail\0end")
+
+    const file = fs.open(path, "r+")
+    defer file:close()
+    -- Leave buffered delimiter excess in `file` before every rejected transfer.
+    test.assert(file:read_until("|", true) == "head")
+
+    -- Direct, nested record, closure capture, and delegating custom hook must all
+    -- fail BEFORE mutating file.handle or file.excess.
+    cw_fs_expect_cross_worker_rejected(file, "direct File")
+    cw_fs_expect_cross_worker_rejected(CwFsFileBox(file), "record File")
+    cw_fs_expect_cross_worker_rejected(function (): boolean
+      return file:is_closed()
+    end, "closure-captured File")
+    cw_fs_expect_cross_worker_rejected(CwFsDelegatingHook(file), "delegating hook File")
+
+    test.assert(not file:is_closed(),
+        "rejected cross-worker encode closed the source File")
+    test.assert(file:read(4) == "tail",
+        "rejected cross-worker encode lost buffered excess bytes")
+    test.assert(file:read() == "\0end" and file:read() == nil,
+        "rejected cross-worker encode damaged File descriptor position")
+    test.assert(file:write("!") == 1,
+        "rejected cross-worker encode left File unwritable")
+    file:flush()
+
+    -- A forged payload with a foreign-instance vfs_nonce is rejected without
+    -- closing or aliasing any open descriptor in this instance.
+    const forged_fields: const {cw_fs_reflect.Type} = {
+      cw_fs_reflect.Type.is_integer(),
+      cw_fs_reflect.Type.is_integer(),
+      cw_fs_reflect.Type.is_string(),
+    }
+    const forged_zero = cw_fs_protobuf.serialize_fields(forged_fields, 0, 3, "smuggled")
+    local nonce_msg = ""
+    do
+      const adopted = fs.File.from_transfer_payload(forged_zero)
+      defer adopted:close()
+    catch
+      if error is string then nonce_msg = error end
+    end
+    test.assert(nonce_msg == "File transfer payload belongs to another browser instance",
+        "zero vfs_nonce was not rejected: " .. nonce_msg)
+
+    -- Real intra-instance payload with mutated nonce byte must also be rejected.
+    const genuine = file:to_transfer_payload()
+    local real_nonce: integer, real_fd: integer, real_excess: string =
+      cw_fs_protobuf.deserialize_fields(genuine, forged_fields)
+    const wrong_nonce = real_nonce ~ 1
+    const forged_other = cw_fs_protobuf.serialize_fields(
+        forged_fields, wrong_nonce, real_fd, real_excess)
+    local other_msg = ""
+    do
+      const adopted = fs.File.from_transfer_payload(forged_other)
+      defer adopted:close()
+    catch
+      if error is string then other_msg = error end
+    end
+    test.assert(other_msg == "File transfer payload belongs to another browser instance",
+        "mismatched vfs_nonce was not rejected: " .. other_msg)
+
+    -- Re-adopt the genuine payload so the descriptor closes cleanly.
+    const recovered = fs.File.from_transfer_payload(genuine)
+    defer recovered:close()
+    test.assert(not recovered:is_closed())
+    recovered:close()
+    test.assert(fs.read_file(path) == "head|tail\0end!")
+  end)
+end

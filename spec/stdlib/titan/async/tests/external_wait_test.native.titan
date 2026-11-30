@@ -2615,3 +2615,94 @@ function test_resume_during_external_wait_registration_is_discarded(_: test.Cont
     end)
   end)
 end
+
+-- Verify T3-2: generic prepare_native_retirement treats -1073741824 as retryable
+-- OperationError, while opted-in allow_terminal_abandonment terminates immediately
+-- with the caller-owned message on both immediate and wake-driven retirement.
+function test_external_wait_terminal_abandonment_opt_in(context: test.Context)
+  const sentinel = -1073741824
+  context:run("validation", function (_: test.Context)
+    runtime_test.run(function ()
+      local wait, _ = external_wait_prepare_retirement(false)
+      defer wait:close()
+      external_wait_expect_rejected(function () wait:allow_terminal_abandonment(0, "bad") end, "code 0")
+      external_wait_expect_rejected(function () wait:allow_terminal_abandonment(1, "bad") end, "positive code")
+      external_wait_expect_rejected(function () wait:allow_terminal_abandonment(-2147483649, "bad") end, "out of int32 range")
+      external_wait_expect_rejected(function () wait:allow_terminal_abandonment(sentinel, "") end, "empty message")
+      const ordinary = async.prepare_external_wait(
+        function (_: foreign *void): boolean return false end,
+        function () end)
+      defer ordinary:close()
+      external_wait_expect_rejected(
+        function () ordinary:allow_terminal_abandonment(sentinel, "not retirement") end,
+        "ordinary external wait")
+    end)
+  end)
+
+  context:run("generic_negative_code_still_retries_and_preserves_success", function (_: test.Context)
+    local barrier, fixture = external_wait_prepare_retirement(false)
+    fixture.retire_error = sentinel as foreign int
+    const task = async.run_with_cleanup<|integer, value|>(function (): integer
+      external_retirement_signal(fixture as foreign *void)
+      return 41
+    end, function (_: async.CancellationReason<|value|>?)
+      defer barrier:close()
+      barrier:wait_cleanup()
+    end, barrier)
+    local saw_op_error = false
+    do
+      async.loop()
+    catch
+      if error is async.OperationError then
+        const op: async.OperationError = error
+        saw_op_error = op.code == sentinel and op.operation == "async.native_retirement.retire"
+      end
+    end
+    test.assert(saw_op_error and not task:status():has_finished(),
+      "generic wait did not preserve retryable OperationError for -1073741824")
+    -- Second drive retries cleanly (fixture cleared retire_error on first poll) and succeeds.
+    async.loop()
+    local ok, val? = task:status():has_succeeded()
+    test.assert(ok and val == 41 and (fixture.retire_calls as integer) == 2,
+      "generic wait did not retry to success after -1073741824")
+  end)
+
+  context:run("opted_in_barrier_abandons_terminally_without_retry", function (_: test.Context)
+    local barrier, fixture = external_wait_prepare_retirement(false)
+    barrier:allow_terminal_abandonment(sentinel, "custom native domain abandoned")
+    fixture.retire_error = sentinel as foreign int
+    const task = async.run_with_cleanup<|integer, value|>(function (): integer
+      external_retirement_signal(fixture as foreign *void)
+      return 42
+    end, function (_: async.CancellationReason<|value|>?)
+      defer barrier:close()
+      barrier:wait_cleanup()
+    end, barrier)
+    -- Reject post-bind opt-in mutation.
+    external_wait_expect_rejected(
+      function () barrier:allow_terminal_abandonment(-5, "late") end, "bound barrier")
+    async.loop()
+    local failed, err? = task:status():has_failed()
+    test.assert(failed and err ~= nil and err.error == "custom native domain abandoned" and
+      (fixture.retire_calls as integer) == 1,
+      "opted-in native barrier did not abandon terminally with custom message")
+
+    -- Immediate status == 0 registration path with abandoned retire poll raises custom message.
+    local imm, imm_fix = external_wait_prepare_retirement(true)
+    imm:allow_terminal_abandonment(sentinel, "immediate native abandoned")
+    imm_fix.retire_error = sentinel as foreign int
+    local imm_msg = ""
+    do
+      const _ = async.run_with_cleanup<|integer, value|>(function (): integer return 1 end,
+        function (_: async.CancellationReason<|value|>?)
+          defer imm:close()
+          imm:wait_cleanup()
+        end, imm)
+    catch
+      if error is string then imm_msg = error as string end
+    end
+    test.assert(imm_msg == "immediate native abandoned",
+      "immediate native abandonment did not raise custom message: " .. imm_msg)
+    async.loop()
+  end)
+end

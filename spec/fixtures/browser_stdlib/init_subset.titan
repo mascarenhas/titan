@@ -21,6 +21,7 @@ local lualib = import "lua"
 local sqlite3lib = import "sqlite3"
 local httplib = import "http"
 local websocketlib = import "websocket"
+local threadlib = import "thread"
 
 function test_initializers_completed(_context: test.Context)
   test.assert(test.testing(), "subset initializers did not reach their test")

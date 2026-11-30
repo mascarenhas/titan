@@ -78,6 +78,7 @@ async function run(config) {
                 return pathToFileURL(await containPath(targetPath)).href;
             });
         },
+        url: async path => pathToFileURL(await asset(path)).href,
         image(path) {
             if (!images.has(path)) images.set(path, (async () => {
                 const file = await asset(path);

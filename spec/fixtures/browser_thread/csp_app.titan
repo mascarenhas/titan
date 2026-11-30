@@ -1,0 +1,18 @@
+local io = import "io"
+local string = import "string"
+local thread = import "thread"
+
+function main(_args: {string}): integer
+  local got = ""
+  do
+    const w = thread.spawn(function (): integer return 1 end)
+    const st = w:join()
+    local failed, err? = st:has_failed()
+    if failed and err ~= nil then got = string.tostring(err.error) end
+  catch
+    got = string.tostring(error)
+  end
+  if #got == 0 then raise "expected worker-src 'none' startup failure" end
+  io.print("csp-none-ok:" .. got)
+  return 0
+end
