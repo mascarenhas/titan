@@ -1429,4 +1429,72 @@ test('OS-1 & OS-14: strict CSP URL/SecurityError attribution and InputChannel in
   assert.equal(got.byteLength, 16385);
   assert.equal(got[16384], 90);
   await procMod.terminateAll();
+
+  // 3. OS-12: full standalone <=16 KiB inherited-stdin chunk allocates exactly one
+  //    16,384 B snapshot (no second copy), while 16,385 B frame & 1 B suffix stay
+  //    isolated standalone buffers (never exposing unread/prior backing bytes).
+  const single = new Uint8Array(16384).fill(66);
+  const split = new Uint8Array(16385).fill(67);
+  split[16384] = 68;
+  let inIdx = 0;
+  const seq = [single, split, null];
+  const spyOwner = { options: { stdin: () => seq[inIdx++] }, inHost: 0 };
+  const sent = [];
+  let workerPort = null;
+  const procIo = titanBrowserProcess(spyOwner, {
+    spy: {
+      worker: () => ({
+        postMessage(init) {
+          workerPort = init.port;
+          workerPort.on('message', msg => {
+            if (msg?.t === 'data' && msg.s === 0) sent.push(msg.b);
+          });
+          workerPort.postMessage({ t: 'ready' });
+        },
+        terminate() { workerPort?.close(); },
+        addEventListener() {},
+      }),
+    },
+  }, { moduleUrl: import.meta.url });
+  const emptyPacked = new Uint8Array(4);
+  try {
+    await procIo.binding('create', 'spy', 2, 1, 1, '/', emptyPacked, emptyPacked).promise;
+    const waitCount = count => new Promise(resolve => {
+      const poll = () => sent.length >= count ? resolve() : setTimeout(poll, 5);
+      poll();
+    });
+    const OrigU8 = globalThis.Uint8Array;
+    let alloc16k = 0;
+    globalThis.Uint8Array = new Proxy(OrigU8, {
+      construct(target, args, newTarget) {
+        if (args.length === 1 && args[0] === 16384) alloc16k++;
+        return Reflect.construct(target, args, newTarget);
+      },
+    });
+    try {
+      workerPort.postMessage({ t: 'in_pull' });
+      await waitCount(1);
+    } finally {
+      globalThis.Uint8Array = OrigU8;
+    }
+    assert.equal(alloc16k, 1, 'standalone 16,384 B inherited-stdin chunk copied more than once');
+    assert.equal(sent[0].byteLength, 16384);
+    assert.equal(sent[0].byteOffset, 0);
+    assert.equal(sent[0].buffer.byteLength, 16384);
+    assert.equal(sent[0][0], 66);
+    assert.equal(single.byteLength, 16384, 'embedder source buffer was unexpectedly detached');
+    workerPort.postMessage({ t: 'in_pull' });
+    await waitCount(2);
+    workerPort.postMessage({ t: 'in_pull' });
+    await waitCount(3);
+    assert.equal(sent[1].byteLength, 16384);
+    assert.equal(sent[1].byteOffset, 0);
+    assert.equal(sent[1].buffer.byteLength, 16384);
+    assert.equal(sent[2].byteLength, 1);
+    assert.equal(sent[2].byteOffset, 0);
+    assert.equal(sent[2].buffer.byteLength, 1);
+    assert.equal(sent[2][0], 68);
+  } finally {
+    await procIo.terminateAll();
+  }
 });

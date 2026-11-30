@@ -186,11 +186,14 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
         const head = this.waiters[0];
         if (this.remainder !== null && this.remainder.byteLength > 0) {
           this.waiters.shift();
-          const n = Math.min(this.remainder.byteLength, head.maxBytes);
+          const rem = this.remainder;
+          const n = Math.min(rem.byteLength, head.maxBytes);
+          const full = n === rem.byteLength;
+          const standalone = full && rem.byteOffset === 0 && rem.buffer.byteLength === n;
           const out = head.allowEmpty
-            ? (n === this.remainder.byteLength ? this.remainder : _tbpTypedArraySubarray.call(this.remainder, 0, n))
-            : _tbpCopySlice(this.remainder, 0, n);
-          this.remainder = n < this.remainder.byteLength ? _tbpTypedArraySubarray.call(this.remainder, n) : null;
+            ? (full ? rem : _tbpTypedArraySubarray.call(rem, 0, n))
+            : (standalone ? rem : _tbpCopySlice(rem, 0, n));
+          this.remainder = full ? null : _tbpTypedArraySubarray.call(rem, n);
           head.resolve(out);
           this.dropCancelled();
           continue;
