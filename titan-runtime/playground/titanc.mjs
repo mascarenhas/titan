@@ -255,7 +255,7 @@ export async function openCompiler({wasm, catalog, analysisTarget, absentModules
       if (threads !== undefined && typeof threads !== 'string' && !(threads instanceof Uint8Array)) {
         throw new TypeError('build_trace threads source must be a string or bytes');
       }
-      const optional = hasStorage ? [...parts] : [];
+      const optional = hasStorage ? ['storage', ...parts] : [];
       if (process !== undefined) optional.push('process', process);
       if (threads !== undefined) optional.push('threads', threads);
       const {value, rest: [mjs, wasmBytes, trace, map, ...files]} =

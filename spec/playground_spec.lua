@@ -944,16 +944,28 @@ describe("playground wire protocol", function()
         assert.same({ "wasm", "id", "factory", "loader", n = 5 }, calls.build_trace)
         results.build_trace = { mjs = "m", wasm = "w", trace = "t", map = "p", companions = {} }
         assert.same({ "ok", "[]", "m", "w", "t", "p" }, reply("build_trace", "wasm", "id", "factory", "loader"))
-        -- The bundle's storage sources follow the loader; companions follow the map.
+        -- The bundle's optional storage, process, and threads sources follow the
+        -- loader as explicitly tagged entries; companions follow the map.
         results.build_trace.companions = { { name = "app.worker.mjs", bytes = "W" },
             { name = "app.sqlite3.wasm", bytes = "S" } }
         assert.same({ "ok", '["app.worker.mjs","app.sqlite3.wasm"]', "m", "w", "t", "p", "W", "S" },
-            reply("build_trace", "wasm", "id", "factory", "loader", "vfs", "sql", "worker", "sqlite"))
+            reply("build_trace", "wasm", "id", "factory", "loader", "storage", "vfs", "sql", "worker", "sqlite"))
         assert.same({ vfs = "vfs", sql = "sql", worker = "worker", sqlite = "sqlite" }, calls.build_trace[5])
         assert.same({ "error", "incomplete browser storage sources" },
-            reply("build_trace", "wasm", "id", "factory", "loader", "vfs", "sql", "worker"))
-        -- Tagged optional process/threads wire framing in all combinations.
+            reply("build_trace", "wasm", "id", "factory", "loader", "storage", "vfs", "sql", "worker"))
+        -- Tagged optional process/threads wire framing in all combinations,
+        -- including payloads whose text equals a tag name (INT-1).
         results.build_trace.companions = {}
+        assert.same({ "ok", "[]", "m", "w", "t", "p" },
+            reply("build_trace", "wasm", "id", "factory", "loader", "storage", "threads", "", "", ""))
+        assert.same({ vfs = "threads", sql = "", worker = "", sqlite = "" }, calls.build_trace[5])
+        assert.is_nil(calls.build_trace[6])
+        assert.same({ "ok", "[]", "m", "w", "t", "p" },
+            reply("build_trace", "wasm", "id", "factory", "loader", "storage", "process", "storage", "threads", "",
+                "process", "threads", "threads", "storage"))
+        assert.same({ vfs = "process", sql = "storage", worker = "threads", sqlite = "", process = "threads" },
+            calls.build_trace[5])
+        assert.equal("storage", calls.build_trace[6])
         assert.same({ "ok", "[]", "m", "w", "t", "p" },
             reply("build_trace", "wasm", "id", "factory", "loader", "process", "P"))
         assert.same({ process = "P" }, calls.build_trace[5])
@@ -968,20 +980,23 @@ describe("playground wire protocol", function()
         assert.equal("T", calls.build_trace[6])
         results.build_trace.companions = { { name = "app.worker.mjs", bytes = "W" } }
         assert.same({ "ok", '["app.worker.mjs"]', "m", "w", "t", "p", "W" },
-            reply("build_trace", "wasm", "id", "factory", "loader", "vfs", "sql", "worker", "sqlite", "process", "P"))
+            reply("build_trace", "wasm", "id", "factory", "loader", "storage", "vfs", "sql", "worker", "sqlite", "process", "P"))
         assert.same({ vfs = "vfs", sql = "sql", worker = "worker", sqlite = "sqlite", process = "P" }, calls.build_trace[5])
         assert.is_nil(calls.build_trace[6])
         assert.same({ "ok", '["app.worker.mjs"]', "m", "w", "t", "p", "W" },
-            reply("build_trace", "wasm", "id", "factory", "loader", "vfs", "sql", "worker", "sqlite", "threads", "T"))
+            reply("build_trace", "wasm", "id", "factory", "loader", "storage", "vfs", "sql", "worker", "sqlite", "threads", "T"))
         assert.same({ vfs = "vfs", sql = "sql", worker = "worker", sqlite = "sqlite" }, calls.build_trace[5])
         assert.equal("T", calls.build_trace[6])
         assert.same({ "ok", '["app.worker.mjs"]', "m", "w", "t", "p", "W" },
-            reply("build_trace", "wasm", "id", "factory", "loader", "vfs", "sql", "worker", "sqlite", "process", "P", "threads", "T"))
+            reply("build_trace", "wasm", "id", "factory", "loader", "storage", "vfs", "sql", "worker", "sqlite",
+                "process", "P", "threads", "T"))
         assert.same({ vfs = "vfs", sql = "sql", worker = "worker", sqlite = "sqlite", process = "P" }, calls.build_trace[5])
         assert.equal("T", calls.build_trace[6])
         assert.same({ "error", "incomplete browser storage sources" },
             reply("build_trace", "wasm", "id", "factory", "loader", "vfs", "T"))
-
+        assert.same({ "error", "incomplete browser storage sources" },
+            reply("build_trace", "wasm", "id", "factory", "loader", "storage", "vfs", "sql", "worker", "sqlite",
+                "storage", "vfs", "sql", "worker", "sqlite"))
         results.check = { { line = 1.5 } }
         assert.same({ "error", "cannot encode number as JSON" }, reply("check", "main.titan", "x"))
         results.check = function() error({ "not a string" }) end

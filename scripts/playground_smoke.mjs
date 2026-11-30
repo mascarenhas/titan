@@ -106,6 +106,19 @@ assert.deepEqual(plainTrace.companions, {});
 assert.ok(!plainTrace.mjs.includes('titanBrowserProcess'));
 assert.ok(!plainTrace.mjs.includes('titanBrowserThreads'));
 assert.ok(!plainTrace.mjs.includes('moduleUrl'));
+// Tag-valued unused storage payloads ("threads" / "process" / "storage") must not collide with section tags (INT-1).
+const tagValuedPlain = compiler.build_trace({linked: minimalWasm(), identity: smokeId,
+  factory: factorySrc, loader: loaderSrc, vfs: 'threads', sql: '', worker: '', sqlite: ''});
+assert.deepEqual(tagValuedPlain.companions, {});
+assert.ok(!tagValuedPlain.mjs.includes('titanBrowserStorage'));
+assert.ok(!tagValuedPlain.mjs.includes('titanBrowserThreads'));
+const tagValuedAll = compiler.build_trace({linked: minimalWasm(), identity: smokeId,
+  factory: factorySrc, loader: loaderSrc, vfs: 'process', sql: 'storage', worker: 'threads',
+  sqlite: '', process: 'threads', threads: 'storage'});
+assert.deepEqual(tagValuedAll.companions, {});
+assert.ok(!tagValuedAll.mjs.includes('titanBrowserStorage'));
+assert.ok(!tagValuedAll.mjs.includes('titanBrowserProcess'));
+assert.ok(!tagValuedAll.mjs.includes('titanBrowserThreads'));
 const processWasm = minimalWasm({withProcess: true});
 assert.throws(() => compiler.build_trace({linked: processWasm, identity: smokeId,
   factory: factorySrc, loader: loaderSrc}), /browser process runtime/);

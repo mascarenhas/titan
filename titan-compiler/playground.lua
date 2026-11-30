@@ -538,23 +538,35 @@ function operations.emit_c(service, strings)
     return ok(result)
 end
 
--- The bundle's optional runtime sources follow the loader:
---   - optional 4-tuple of storage sources (vfs, sql, worker, sqlite),
---   - followed by zero or more tagged pairs: ("process", source) and/or ("threads", source).
+-- The bundle's optional runtime sources follow the loader as explicitly tagged
+-- entries so payload bytes can never collide with tags:
+--   - ("storage", vfs, sql, worker, sqlite),
+--   - ("process", source),
+--   - ("threads", source).
 function operations.build_trace(_, strings)
     local index, storage, process, threads = 6, nil, nil, nil
-    if strings[index] ~= nil and strings[index] ~= "process" and strings[index] ~= "threads" then
-        if strings[index + 3] == nil then error("incomplete browser storage sources", 0) end
-        storage = {
-            vfs = strings[index], sql = strings[index + 1],
-            worker = strings[index + 2], sqlite = strings[index + 3],
-        }
-        index = index + 4
-    end
     while strings[index] ~= nil do
-        local tag, source = strings[index], strings[index + 1]
-        if (tag == "process" or tag == "threads") and source ~= nil then
-            if tag == "process" then process = source else threads = source end
+        local tag = strings[index]
+        if tag == "storage" then
+            if storage ~= nil or strings[index + 4] == nil then
+                error("incomplete browser storage sources", 0)
+            end
+            storage = {
+                vfs = strings[index + 1], sql = strings[index + 2],
+                worker = strings[index + 3], sqlite = strings[index + 4],
+            }
+            index = index + 5
+        elseif tag == "process" then
+            if process ~= nil or strings[index + 1] == nil then
+                error("incomplete browser storage sources", 0)
+            end
+            process = strings[index + 1]
+            index = index + 2
+        elseif tag == "threads" then
+            if threads ~= nil or strings[index + 1] == nil then
+                error("incomplete browser storage sources", 0)
+            end
+            threads = strings[index + 1]
             index = index + 2
         else
             error("incomplete browser storage sources", 0)
