@@ -527,7 +527,11 @@ end
         assert.is_nil(ok)
         assert.truthy(err:find("unlisted browser import env.titan_browser_vfs_linked ()->(i32) (classes entry)",
             1, true), err)
-        assert(checks.check_imports(image, "intruder.wasm", { "entry", "vfs" }))
+        ok, err = checks.check_imports(image, "intruder.wasm", { "entry", "vfs" })
+        assert.is_nil(ok)
+        assert.truthy(err:find("unlisted browser import env.titan_browser_process_linked ()->(i32) (classes entry,vfs)",
+            1, true), err)
+        assert(checks.check_imports(image, "intruder.wasm", { "entry", "vfs", "process" }))
         ok, err = checks.check_service(image, "intruder.wasm")
         assert.is_nil(ok)
         assert.truthy(err:find("unlisted browser import", 1, true), err)
