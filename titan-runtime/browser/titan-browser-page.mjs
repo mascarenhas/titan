@@ -39,6 +39,23 @@ export function knownTrap(error) {
     return false;
 }
 
+export async function normalizeProcessesManifest(raw, resolveEntry) {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new Error("--processes module must default-export a plain object");
+    }
+    const out = Object.create(null);
+    for (const [name, entry] of Object.entries(raw)) {
+        if (typeof entry === "string" || entry instanceof URL) {
+            out[name] = await resolveEntry(entry);
+        } else if (entry !== null && typeof entry === "object" && entry.module !== undefined) {
+            out[name] = { ...entry, module: await resolveEntry(entry.module) };
+        } else {
+            out[name] = entry;
+        }
+    }
+    return out;
+}
+
 // Observation wraps the public image creator, never its private Wasm factory.
 // The loader poisons first and contains observer exceptions.
 export function observeImage(create, control, allowDegradedTrace = false) {
@@ -165,28 +182,13 @@ export async function startPage(config) {
         async processes(path) {
             const manifestUrl = url(path);
             const mod = await import(manifestUrl);
-            const raw = mod.default;
-            if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-                throw new Error("--processes module must default-export a plain object");
-            }
-            const resolveEntry = specifier => {
+            return normalizeProcessesManifest(mod.default, specifier => {
                 if (specifier instanceof URL) specifier = specifier.href;
                 if (typeof specifier !== "string" || !specifier || specifier.includes("\0")) return specifier;
                 const resolved = new URL(specifier, manifestUrl).href;
                 if (!resolved.startsWith(config.root)) throw new Error("process path escapes --root");
                 return resolved;
-            };
-            const out = Object.create(null);
-            for (const [name, entry] of Object.entries(raw)) {
-                if (typeof entry === "string" || entry instanceof URL) {
-                    out[name] = resolveEntry(entry);
-                } else if (entry !== null && typeof entry === "object" && entry.module !== undefined) {
-                    out[name] = { ...entry, module: resolveEntry(entry.module) };
-                } else {
-                    out[name] = entry;
-                }
-            }
-            return out;
+            });
         },
         image(path) {
             if (!images.has(path)) images.set(path, import(url(path)).then(module => {

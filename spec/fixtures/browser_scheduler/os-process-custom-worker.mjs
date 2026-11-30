@@ -31,6 +31,7 @@ function run(init, closeWorker) {
   };
   if (threads) port.on('message', onMsg);
   else port.onmessage = ev => onMsg(ev.data);
+  port.postMessage({ t: 'ready' });
 }
 
 if (threads) {

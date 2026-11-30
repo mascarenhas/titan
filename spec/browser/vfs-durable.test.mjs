@@ -141,11 +141,11 @@ test('the stock-novfs control image links no filesystem runtime; the durable ima
   }
   const module = readFileSync(image('stock-novfs', '.mjs'), 'utf8');
   const linked = readFileSync(image('durable', '.mjs'), 'utf8');
-  for (const text of ['titanBrowserStorage', 'titanBrowserSql', 'worker.mjs', 'sqlite3.wasm', 'uwasi', 'OPFS']) {
+  for (const text of ['titanBrowserStorage', 'titanBrowserSql', 'titanBrowserProcess', 'worker.mjs', 'sqlite3.wasm', 'uwasi', 'OPFS']) {
     assert.ok(!module.includes(text), `stock-novfs.mjs contains ${text}`);
     assert.ok(linked.includes(text), `durable.mjs lacks ${text}`);
   }
-  const entry = allowed('entry'), storage = allowed('entry', 'vfs', 'sqlite3');
+  const entry = allowed('entry'), storage = allowed('entry', 'vfs', 'sqlite3', 'process');
   const control = wasmImports(image('stock-novfs', '.wasm'));
   assert.deepEqual(control.filter(name => !entry.has(name)), [], 'stock-novfs.wasm imports past the entry class');
   const durable = wasmImports(image('durable', '.wasm'));

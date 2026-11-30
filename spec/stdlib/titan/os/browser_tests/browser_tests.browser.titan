@@ -177,6 +177,14 @@ local function publish_entries()
   publish(target, "proc_exit_code", proc_exit_code)
   publish(target, "proc_dispose_cleanup", proc_dispose_cleanup)
   publish(target, "proc_named_and_custom", proc_named_and_custom)
+  publish(target, "proc_guest_close_eof", proc_guest_close_eof)
+  publish(target, "proc_sealed_config_across_startup", proc_sealed_config_across_startup)
+  publish(target, "proc_terminal_authority", proc_terminal_authority)
+  publish(target, "proc_parent_stdin_edge", proc_parent_stdin_edge)
+  publish(target, "proc_two_runtime_stash", proc_two_runtime_stash)
+  publish(target, "proc_two_runtime_check", proc_two_runtime_check)
+  publish(target, "proc_status_fidelity", proc_status_fidelity)
+  publish(target, "proc_utf8_bom_env_and_cwd", proc_utf8_bom_env_and_cwd)
 end
 
 local function publish(target: browser.BrowserHandle, name: string,

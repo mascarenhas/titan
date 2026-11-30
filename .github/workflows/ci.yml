@@ -1408,6 +1408,30 @@ jobs:
             "$TITAN_NODE" --test spec/browser/vfs-durable.test.mjs \
             2>&1 | tee "$RUNNER_TEMP/browser-playwright-durable.log"
 
+      - name: Run the Web Worker titan.os virtual-process and CSP gate on each managed engine
+        run: |
+          set -euo pipefail
+          read -ra engines <<< "$TITAN_TRACE_ENGINES"
+          csp_self="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; worker-src 'self'"
+          csp_none="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; worker-src 'none'"
+          for engine in "${engines[@]}"; do
+            "$TITAN_NODE" spec/browser/playwright-run.mjs \
+              --engine "$engine" --timeout 180000 --grace 2000 \
+              --sdk "$PREFIX/lib/titan-browser/0.6" --root "$TITAN_BRIDGE_OUTPUT" \
+              "$TITAN_BRIDGE_OUTPUT/spec/browser/os-process.test.mjs" -- images/os-process.mjs full \
+              2>&1 | tee "$RUNNER_TEMP/browser-playwright-os-process-$engine.log"
+            "$TITAN_NODE" spec/browser/playwright-run.mjs \
+              --engine "$engine" --timeout 180000 --grace 2000 --csp "$csp_self" \
+              --sdk "$PREFIX/lib/titan-browser/0.6" --root "$TITAN_BRIDGE_OUTPUT" \
+              "$TITAN_BRIDGE_OUTPUT/spec/browser/os-process.test.mjs" -- images/os-process.mjs full \
+              2>&1 | tee "$RUNNER_TEMP/browser-playwright-os-process-csp-self-$engine.log"
+            "$TITAN_NODE" spec/browser/playwright-run.mjs \
+              --engine "$engine" --timeout 180000 --grace 2000 --csp "$csp_none" \
+              --sdk "$PREFIX/lib/titan-browser/0.6" --root "$TITAN_BRIDGE_OUTPUT" \
+              "$TITAN_BRIDGE_OUTPUT/spec/browser/os-process.test.mjs" -- images/os-process.mjs csp-none \
+              2>&1 | tee "$RUNNER_TEMP/browser-playwright-os-process-csp-none-$engine.log"
+          done
+
       # The browser chapter's complete application, built by the commands its
       # section documents in this cell's profile, then served by the documented
       # http-dev-server to a page in each engine with nothing else involved.

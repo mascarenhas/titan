@@ -2,15 +2,59 @@
 // only when the image imports `env.titan_browser_process_linked`, and wired as
 // the image binding's `process` entry. Owns only host-only Web Worker /
 // node:worker_threads Worker creation, MessageChannel pipe framing, and the
-// child Worker module harness; validation, signal tables, and parent stdin
+// child Worker module harness; validation, signal tables, and captured stdin
 // credit accounting remain in titan/os/{process,stdio}.browser.titan.
 
+// Top-level detachable continuations and pure helpers deliberately live outside
+// `titanBrowserProcess` so externally retained host stdin Promises or retry
+// timers keep only a cleared cell, never a retired ProcessEntry or owner.
+function _tbpCopySlice(view, offset, n) {
+  const copy = new Uint8Array(n);
+  copy.set(new Uint8Array(view.buffer, view.byteOffset + offset, n));
+  return copy;
+}
+
+function _tbpNormalizeExitCode(value) {
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return value === 0 ? 0 : value;
+  return null;
+}
+
+function _tbpStdinResolved(cell, value) {
+  const target = cell.target;
+  if (target) {
+    cell.target = null;
+    target.onParentStdinChunk(value);
+  }
+}
+
+function _tbpStdinRejected(cell) {
+  const target = cell.target;
+  if (target) {
+    cell.target = null;
+    target.onParentStdinError();
+  }
+}
+
+function _tbpStdinRetry(cell) {
+  const target = cell.target;
+  if (target) {
+    cell.target = null;
+    target.onParentStdinRetry();
+  }
+}
+
+function _tbpStripHash(rawUrl) {
+  const parsed = new URL(rawUrl);
+  parsed.hash = '';
+  return parsed.href;
+}
+
 export function titanBrowserProcess(owner, rawProcesses, image) {
-  const WINDOW_BYTES = 65536, WINDOW_FRAMES = 256, CHUNK_BYTES = 16384;
-  const MODE_CAPTURE = 1, MODE_PARENT = 2, MODE_MERGED = 3;
+  const CHUNK_BYTES = 16384;
+  const MODE_CAPTURE = 1, MODE_PARENT = 2;
   const threads = globalThis.process?.getBuiltinModule?.('node:worker_threads');
   const nodeUrl = threads ? globalThis.process.getBuiltinModule('node:url') : null;
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   const registry = new Map();
   const liveProcesses = new Set();
   const terminating = new Set();
@@ -26,6 +70,14 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
     catch (cause) { throw new TypeError(`browser process "${name}" has invalid URL ${JSON.stringify(specifier)}: ${cause.message}`); }
   };
 
+  const parseExportName = (entry, name) => {
+    const exportName = entry.export === undefined ? 'default' : entry.export;
+    if (typeof exportName !== 'string' || !exportName) {
+      throw new TypeError(`browser process "${name}".export must be a non-empty string`);
+    }
+    return exportName;
+  };
+
   if (rawProcesses !== undefined) {
     if (rawProcesses === null || typeof rawProcesses !== 'object' || Array.isArray(rawProcesses)) {
       throw new TypeError('browser processes must be an object');
@@ -39,39 +91,23 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
       }
       if (typeof entry === 'string' || entry instanceof URL) {
         registry.set(name, { kind: 'module', url: resolveSpecifier(entry, name), exportName: 'default' });
-      } else if (entry !== null && typeof entry === 'object') {
-        if (entry.worker !== undefined) {
-          if (typeof entry.worker !== 'function') {
-            throw new TypeError(`browser process "${name}".worker must be a function returning a Worker`);
-          }
-          const url = entry.module !== undefined ? resolveSpecifier(entry.module, name) : null;
-          const exportName = entry.export === undefined ? 'default' : entry.export;
-          if (typeof exportName !== 'string' || !exportName) {
-            throw new TypeError(`browser process "${name}".export must be a non-empty string`);
-          }
-          registry.set(name, { kind: 'worker', factory: entry.worker, url, exportName });
-        } else if (entry.module !== undefined) {
-          const exportName = entry.export === undefined ? 'default' : entry.export;
-          if (typeof exportName !== 'string' || !exportName) {
-            throw new TypeError(`browser process "${name}".export must be a non-empty string`);
-          }
-          registry.set(name, { kind: 'module', url: resolveSpecifier(entry.module, name), exportName });
-        } else {
-          throw new TypeError(`browser process "${name}" must be a module URL, { module, export }, or { worker } factory`);
+      } else if (entry !== null && typeof entry === 'object' &&
+          (entry.worker !== undefined || entry.module !== undefined)) {
+        if (entry.worker !== undefined && typeof entry.worker !== 'function') {
+          throw new TypeError(`browser process "${name}".worker must be a function returning a Worker`);
         }
+        const url = entry.module !== undefined ? resolveSpecifier(entry.module, name) : null;
+        const exportName = parseExportName(entry, name);
+        registry.set(name, entry.worker !== undefined
+          ? { kind: 'worker', factory: entry.worker, url, exportName }
+          : { kind: 'module', url, exportName });
       } else {
         throw new TypeError(`browser process "${name}" must be a module URL, { module, export }, or { worker } factory`);
       }
     }
   }
 
-  const copyChunkSlice = (chunk, offset, n) => {
-    const copy = new Uint8Array(n);
-    copy.set(new Uint8Array(chunk.buffer, chunk.byteOffset + offset, n));
-    return copy;
-  };
-
-  const unpackStrings = bytes => {
+  const unpackStrings = (bytes, label) => {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const count = view.getUint32(0, true);
     const out = [];
@@ -79,7 +115,11 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
     for (let i = 0; i < count; i++) {
       const len = view.getUint32(pos, true);
       pos += 4;
-      out.push(decoder.decode(bytes.subarray(pos, pos + len)));
+      try {
+        out.push(decoder.decode(bytes.subarray(pos, pos + len)));
+      } catch {
+        throw new Error(`EINVAL:invalid UTF-8 in process ${label}`);
+      }
       pos += len;
     }
     return out;
@@ -95,46 +135,119 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
   };
 
   class ProcessEntry {
-    constructor(worker, port, mode, isModuleWorker) {
+    constructor(worker, port, mode) {
       this.worker = worker;
       this.port = port;
       this.mode = mode;
-      this.isModuleWorker = isModuleWorker;
+      this.attached = false;
       this.emit = null;
       this.pendingEvents = [];
-      this.terminal = false;
+      this.elected = null;
+      this.published = false;
       this.workerTerminated = false;
       this.stdinClosed = false;
-      this.stdinByteCredit = mode[0] === MODE_PARENT ? 0 : WINDOW_BYTES;
-      this.stdinFrameCredit = mode[0] === MODE_PARENT ? 0 : WINDOW_FRAMES;
-      this.parentStdinPumping = false;
+      this.stdinDemands = 0;
       this.stdinPending = null;
       this.stdinPendingOffset = 0;
+      this.stdinCell = null;
+      this.stdinRetryCell = null;
+      this.stdinRetryTimer = null;
       this.parentOutPending = 0;
-      this.deferredExit = null;
       this.outEof = { 1: false, 2: false };
       this.rclosed = { 1: false, 2: false };
-      this.startupResolve = null;
-      this.startupReject = null;
-      this.startupCleanup = null;
-      this.cspError = null;
+      this.startup = null;
       liveProcesses.add(this);
       const onPortMessage = msg => this.handleMessage(msg);
       if (threads) port.on('message', onPortMessage);
       else port.onmessage = ev => onPortMessage(ev.data);
       if (typeof worker.on === 'function') {
-        worker.on('error', err => this.onStartupOrExit(1, err instanceof Error ? err.message : String(err)));
-        worker.on('exit', code => this.onStartupOrExit(code || 1, `worker exited with code ${code}`));
+        worker.on('error', err => this.onWorkerErrorOrExit(1, err instanceof Error ? err.message : String(err)));
+        worker.on('exit', code => this.onWorkerErrorOrExit(code || 1, `worker exited with code ${code}`));
       } else {
         worker.addEventListener('error', ev => {
-          if (this.startupReject) ev.preventDefault?.();
-          this.onStartupOrExit(1, ev?.message || 'worker creation blocked');
+          if (this.startup) ev.preventDefault?.();
+          this.onWorkerErrorOrExit(1, ev?.message || 'worker failed to start');
         });
       }
     }
 
+    armStartup(resolve, reject, detachCsp, getCsp) {
+      this.startup = { resolve, reject, detachCsp, getCsp, errorTimer: null, cspTimer: null };
+    }
+
+    clearStartup() {
+      const st = this.startup;
+      if (!st) return null;
+      this.startup = null;
+      clearTimeout(st.errorTimer);
+      clearTimeout(st.cspTimer);
+      st.detachCsp();
+      return st;
+    }
+
+    resolveStartup() {
+      const st = this.clearStartup();
+      if (st) st.resolve(this);
+    }
+
+    noteCsp(message) {
+      const st = this.startup;
+      if (!st) return;
+      if (st.errorTimer !== null) {
+        this.failStartup(true, message);
+        return;
+      }
+      if (st.cspTimer === null) {
+        st.cspTimer = setTimeout(() => {
+          if (this.startup) this.failStartup(true, message);
+        }, 50);
+      }
+    }
+
+    failStartup(isCsp, detail) {
+      const st = this.clearStartup();
+      if (!st) return;
+      this.abortBeforeStartup();
+      st.reject(new Error(`${isCsp ? 'EACCES' : 'EIO'}:${detail}`));
+    }
+
+    abortBeforeStartup() {
+      if (!this.elected) this.elected = { code: 0n, sig: 'kill', num: 9n };
+      this.published = true;
+      this.stdinClosed = true;
+      this.detachStdin();
+      liveProcesses.delete(this);
+      this.closePort();
+      this.terminateWorker();
+    }
+
+    closePort() {
+      try {
+        if (!threads) this.port.onmessage = null;
+        this.port.close();
+      } catch { /* Port already closed. */ }
+    }
+
+    detachStdin() {
+      this.stdinDemands = 0;
+      this.stdinPending = null;
+      this.stdinPendingOffset = 0;
+      if (this.stdinCell) {
+        this.stdinCell.target = null;
+        this.stdinCell = null;
+      }
+      if (this.stdinRetryCell) {
+        this.stdinRetryCell.target = null;
+        this.stdinRetryCell = null;
+      }
+      if (this.stdinRetryTimer !== null) {
+        clearTimeout(this.stdinRetryTimer);
+        this.stdinRetryTimer = null;
+      }
+    }
+
     post(msg, transfer) {
-      if (this.terminal) return false;
+      if (this.elected) return false;
       try {
         if (transfer && transfer.length) this.port.postMessage(msg, transfer);
         else this.port.postMessage(msg);
@@ -150,13 +263,14 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
     }
 
     attach(emit) {
+      this.attached = true;
       this.emit = emit;
       if (this.pendingEvents.length) {
         const queued = this.pendingEvents;
         this.pendingEvents = [];
         for (const args of queued) emit(...args);
       }
-      if (this.terminal) this.emit = null;
+      if (this.published) this.emit = null;
     }
 
     detach() {
@@ -164,14 +278,15 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
     }
 
     handleMessage(msg) {
-      if (!msg || typeof msg !== 'object' || this.terminal) return;
+      if (!msg || typeof msg !== 'object' || this.elected) return;
       if (msg.t === 'ready') {
-        const resolve = this.startupResolve;
-        this.startupResolve = this.startupReject = null;
-        this.startupCleanup?.();
-        this.startupCleanup = null;
-        if (resolve) resolve(this);
+        this.resolveStartup();
         return;
+      }
+      // Any valid protocol frame from a custom { worker } also confirms startup.
+      if (this.startup && (msg.t === 'data' || msg.t === 'credit' || msg.t === 'in_pull' ||
+          msg.t === 'in_closed' || msg.t === 'out_eof' || msg.t === 'exit')) {
+        this.resolveStartup();
       }
       if (msg.t === 'data') {
         const s = msg.s;
@@ -184,34 +299,34 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
           if (owner.pumpable(owner.active)) channel.pump(owner.active);
           req.promise.then(() => {
             this.parentOutPending--;
-            if (!this.terminal && !this.outEof[s] && !this.rclosed[s] && b.byteLength > 0) {
+            if (!this.elected && !this.outEof[s] && !this.rclosed[s] && b.byteLength > 0) {
               this.post({ t: 'credit', s, bytes: b.byteLength, frames: 1 });
             }
-            this.maybeFlushDeferredExit();
+            if (this.elected && this.parentOutPending === 0) this.publishTerminal();
           }, () => {
             this.parentOutPending--;
-            if (!this.terminal && !this.rclosed[s]) {
+            if (!this.elected && !this.rclosed[s]) {
               this.rclosed[s] = true;
               this.post({ t: 'rclose', s });
             }
-            this.maybeFlushDeferredExit();
+            if (this.elected && this.parentOutPending === 0) this.publishTerminal();
           });
           return;
         }
         if (this.rclosed[s]) return;
         this.deliver('data', BigInt(s), b);
       } else if (msg.t === 'credit' && msg.s === 0) {
-        const bytes = Number(msg.bytes) | 0;
-        const frames = Number(msg.frames) | 0;
-        if (this.mode[0] === MODE_PARENT) {
-          this.stdinByteCredit += bytes;
-          this.stdinFrameCredit += frames;
-          this.pumpParentStdin();
-        } else {
-          this.deliver('credit', BigInt(bytes), BigInt(frames));
+        if (this.mode[0] === MODE_CAPTURE) {
+          this.deliver('credit', BigInt(Number(msg.bytes) | 0), BigInt(Number(msg.frames) | 0));
+        }
+      } else if (msg.t === 'in_pull') {
+        if (this.mode[0] === MODE_PARENT && !this.stdinClosed) {
+          this.stdinDemands++;
+          this.serviceParentStdin();
         }
       } else if (msg.t === 'in_closed') {
         this.stdinClosed = true;
+        this.detachStdin();
         if (this.mode[0] === MODE_CAPTURE) this.deliver('in_closed');
       } else if (msg.t === 'out_eof') {
         const s = msg.s;
@@ -219,67 +334,72 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
         this.outEof[s] = true;
         if (this.mode[s] !== MODE_PARENT) this.deliver('out_eof', BigInt(s));
       } else if (msg.t === 'exit') {
-        if (this.deferredExit) return;
-        this.post({ t: 'exit_ack' });
-        const code = Number(msg.code) | 0;
+        const normalized = _tbpNormalizeExitCode(msg.code);
+        const code = BigInt(normalized === null ? 1 : normalized);
         const sig = typeof msg.sig === 'string' ? msg.sig : null;
-        const num = Number(msg.num) | 0;
-        if (this.parentOutPending > 0) {
-          this.deferredExit = { code, sig, num };
-        } else {
-          this.latchTerminal(code, sig, num, false);
+        const num = typeof msg.num === 'number' && Number.isInteger(msg.num) &&
+          msg.num >= 0 && msg.num <= 64 ? BigInt(msg.num) : 0n;
+        this.post({ t: 'exit_ack' });
+        this.electTerminal(code, sig, num, false);
+      }
+    }
+
+    onWorkerErrorOrExit(code, detail) {
+      if (this.startup) {
+        const csp = this.startup.getCsp();
+        if (csp) {
+          this.failStartup(true, csp);
+          return;
         }
-      }
-    }
-
-    maybeFlushDeferredExit() {
-      if (this.deferredExit && this.parentOutPending === 0 && !this.terminal) {
-        const { code, sig, num } = this.deferredExit;
-        this.deferredExit = null;
-        this.latchTerminal(code, sig, num, false);
-      }
-    }
-
-    onStartupOrExit(code, detail) {
-      if (this.startupReject) {
-        const reject = this.startupReject;
-        this.startupResolve = this.startupReject = null;
-        this.startupCleanup?.();
-        this.startupCleanup = null;
-        const isCsp = Boolean(this.cspError) || (!threads && this.isModuleWorker);
-        const message = this.cspError || detail || 'worker failed to start';
-        this.hardKill();
-        reject(new Error(`${isCsp ? 'EACCES' : 'EIO'}:${message}`));
+        if (!threads && this.startup.errorTimer === null) {
+          // Allow a same-turn securitypolicyviolation task to arrive before classifying.
+          this.startup.errorTimer = setTimeout(() => {
+            if (!this.startup) return;
+            const lateCsp = this.startup.getCsp();
+            this.failStartup(Boolean(lateCsp), lateCsp || detail || 'worker failed to start');
+          }, 0);
+          return;
+        }
+        if (threads) this.failStartup(false, detail || 'worker failed to start');
         return;
       }
-      if (this.terminal || this.deferredExit) return;
-      this.latchTerminal(code, null, 0, true);
+      if (this.elected) return;
+      const normalized = _tbpNormalizeExitCode(code);
+      this.electTerminal(BigInt(normalized === null || normalized === 0 ? 1 : normalized), null, 0n, true);
     }
 
-    hardKill() {
-      if (this.startupReject) {
-        const reject = this.startupReject;
-        this.startupResolve = this.startupReject = null;
-        this.startupCleanup?.();
-        this.startupCleanup = null;
-        reject(new Error('EIO:process aborted before startup'));
+    hardKill(forcePublish = false) {
+      if (this.startup) {
+        this.failStartup(false, 'process aborted before startup');
+        return false;
       }
-      if (this.terminal) return;
-      this.latchTerminal(0, 'kill', 9, true);
+      if (this.elected) {
+        this.terminateWorker();
+        if (forcePublish) this.publishTerminal();
+        return false;
+      }
+      this.electTerminal(0n, 'kill', 9n, true);
+      if (forcePublish) this.publishTerminal();
+      return true;
     }
 
-    latchTerminal(code, sig, num, forced) {
-      if (this.terminal) return;
-      this.terminal = true;
-      this.deferredExit = null;
+    electTerminal(code, sig, num, terminateNow) {
+      if (this.elected) return false;
+      this.elected = { code, sig, num };
       this.stdinClosed = true;
+      this.detachStdin();
+      if (terminateNow) this.terminateWorker();
+      if (this.parentOutPending === 0) this.publishTerminal();
+      return true;
+    }
+
+    publishTerminal() {
+      if (this.published || !this.elected) return;
+      this.published = true;
       liveProcesses.delete(this);
-      try {
-        if (!threads) this.port.onmessage = null;
-        this.port.close();
-      } catch { /* Port already closed. */ }
-      if (forced) this.terminateWorker();
-      this.deliver('exit', BigInt(code), sig, BigInt(num));
+      this.closePort();
+      const { code, sig, num } = this.elected;
+      this.deliver('exit', code, sig, num);
       this.emit = null;
     }
 
@@ -295,123 +415,186 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
       } catch { /* Worker already terminated. */ }
     }
 
-    async pumpParentStdin() {
-      if (this.parentStdinPumping || this.terminal || this.stdinClosed) return;
-      if (!owner.options?.stdin) {
+    serviceParentStdin() {
+      while (!this.elected && !this.stdinClosed && this.stdinDemands > 0 &&
+             !this.stdinCell && this.stdinRetryTimer === null) {
+        if (this.stdinPending !== null) {
+          const n = Math.min(this.stdinPending.byteLength - this.stdinPendingOffset, CHUNK_BYTES);
+          const copy = _tbpCopySlice(this.stdinPending, this.stdinPendingOffset, n);
+          this.stdinPendingOffset += n;
+          if (this.stdinPendingOffset >= this.stdinPending.byteLength) {
+            this.stdinPending = null;
+            this.stdinPendingOffset = 0;
+          }
+          this.stdinDemands--;
+          this.post({ t: 'data', s: 0, b: copy }, [copy.buffer]);
+          continue;
+        }
+        const stdinFn = owner.options?.stdin;
+        if (!stdinFn) {
+          this.stdinClosed = true;
+          this.post({ t: 'in_eof' });
+          return;
+        }
+        const cell = { target: this };
+        this.stdinCell = cell;
+        let raw;
+        try {
+          owner.inHost++;
+          try { raw = stdinFn(); }
+          finally { owner.inHost--; }
+        } catch {
+          cell.target = null;
+          this.stdinCell = null;
+          this.onParentStdinError();
+          return;
+        }
+        Promise.resolve(raw).then(
+          _tbpStdinResolved.bind(undefined, cell),
+          _tbpStdinRejected.bind(undefined, cell));
+        return;
+      }
+    }
+
+    onParentStdinChunk(raw) {
+      this.stdinCell = null;
+      if (this.elected || this.stdinClosed) return;
+      if (raw === null || raw === undefined) {
         this.stdinClosed = true;
         this.post({ t: 'in_eof' });
         return;
       }
-      this.parentStdinPumping = true;
-      try {
-        while (!this.terminal && !this.stdinClosed) {
-          if (this.stdinPending) {
-            while (this.stdinPendingOffset < this.stdinPending.byteLength && !this.terminal && !this.stdinClosed) {
-              if (this.stdinByteCredit === 0 || this.stdinFrameCredit === 0) return;
-              const n = Math.min(this.stdinPending.byteLength - this.stdinPendingOffset, this.stdinByteCredit, CHUNK_BYTES);
-              const copy = copyChunkSlice(this.stdinPending, this.stdinPendingOffset, n);
-              this.stdinByteCredit -= n;
-              this.stdinFrameCredit -= 1;
-              this.stdinPendingOffset += n;
-              this.post({ t: 'data', s: 0, b: copy }, [copy.buffer]);
-            }
-            if (this.stdinPendingOffset >= this.stdinPending.byteLength) {
-              this.stdinPending = null;
-              this.stdinPendingOffset = 0;
-            }
-            continue;
-          }
-          if (this.stdinByteCredit === 0 || this.stdinFrameCredit === 0) return;
-          let raw;
-          try {
-            const stdinFn = owner.options?.stdin;
-            if (!stdinFn) { raw = null; }
-            else {
-              owner.inHost++;
-              try { raw = stdinFn(); }
-              finally { owner.inHost--; }
-              raw = await raw;
-            }
-          } catch {
-            this.stdinClosed = true;
-            this.post({ t: 'in_eof' });
-            return;
-          }
-          if (this.terminal || this.stdinClosed) return;
-          if (raw === null || raw === undefined) {
-            this.stdinClosed = true;
-            this.post({ t: 'in_eof' });
-            return;
-          }
-          const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-          if (bytes.byteLength === 0) continue;
-          this.stdinPending = bytes;
-          this.stdinPendingOffset = 0;
-        }
-      } finally {
-        this.parentStdinPumping = false;
+      let bytes;
+      if (raw instanceof Uint8Array) bytes = raw;
+      else if (ArrayBuffer.isView(raw)) bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+      else if (raw instanceof ArrayBuffer) bytes = new Uint8Array(raw);
+      else {
+        this.onParentStdinError();
+        return;
+      }
+      if (bytes.byteLength === 0) {
+        const retryCell = { target: this };
+        this.stdinRetryCell = retryCell;
+        this.stdinRetryTimer = setTimeout(_tbpStdinRetry.bind(undefined, retryCell), 0);
+        return;
+      }
+      this.stdinPending = bytes;
+      this.stdinPendingOffset = 0;
+      this.serviceParentStdin();
+    }
+
+    onParentStdinRetry() {
+      this.stdinRetryCell = null;
+      this.stdinRetryTimer = null;
+      this.serviceParentStdin();
+    }
+
+    onParentStdinError() {
+      this.stdinCell = null;
+      if (!this.elected && !this.stdinClosed) {
+        this.stdinClosed = true;
+        this.post({ t: 'in_eof' });
       }
     }
   }
 
-  async function createProcess(file, stdinMode, stdoutMode, stderrMode, cwd, packedArgs, packedEnv) {
+  async function createProcess(file, stdinMode, stdoutMode, stderrMode, cwd, packedArgs, packedEnv, onCreated) {
     const entry = registry.get(file);
     if (!entry) throw new Error(`ENOENT:no such file or directory: ${file}`);
     const mode = [Number(stdinMode), Number(stdoutMode), Number(stderrMode)];
-    const args = [file, ...unpackStrings(packedArgs)];
-    const env = buildEnvObject(unpackStrings(packedEnv));
-    const isModuleWorker = entry.kind === 'module';
+    const args = [file, ...unpackStrings(packedArgs, 'arguments')];
+    const env = buildEnvObject(unpackStrings(packedEnv, 'environment'));
+
+    const expectedUrl = entry.kind === 'module' ? _tbpStripHash(image.moduleUrl) :
+      entry.url ? _tbpStripHash(entry.url) : null;
+    const expectedOrigin = expectedUrl ? new URL(expectedUrl).origin : null;
+    let cspError = null;
+    let onCspDetected = null;
+    const onCsp = ev => {
+      if (ev.disposition && ev.disposition !== 'enforce') return;
+      const eff = ev.effectiveDirective || '';
+      const vio = ev.violatedDirective || '';
+      const isWorkerDirective = eff === 'worker-src' || eff === 'child-src' ||
+        vio.startsWith('worker-src') || vio.startsWith('child-src');
+      if (!isWorkerDirective) return;
+      const blocked = ev.blockedURI || '';
+      if (blocked === 'inline' || blocked === 'eval') return;
+      if (expectedUrl && blocked) {
+        try {
+          const parsed = new URL(blocked);
+          if (parsed.pathname && parsed.pathname !== '/') {
+            if (_tbpStripHash(blocked) !== expectedUrl) return;
+          } else if (parsed.origin !== expectedOrigin) {
+            return;
+          }
+        } catch { return; }
+      }
+      cspError = `Content Security Policy blocked worker (${eff || vio})`;
+      onCspDetected?.(cspError);
+    };
+    const hasCspEvents = !threads && typeof globalThis.addEventListener === 'function';
+    if (hasCspEvents) globalThis.addEventListener('securitypolicyviolation', onCsp);
+    const detachCsp = () => {
+      if (hasCspEvents) globalThis.removeEventListener('securitypolicyviolation', onCsp);
+    };
+
     let worker;
     try {
       worker = entry.kind === 'worker' ? entry.factory() :
         threads ? new threads.Worker(new URL(image.moduleUrl), { workerData: { titanOsProcess: true } }) :
         new Worker(new URL('#titan-os-process', image.moduleUrl), { type: 'module' });
     } catch (cause) {
-      const message = cause instanceof Error ? cause.message : String(cause);
-      if (cause?.name === 'SecurityError' || /content security policy|csp|worker-src/i.test(message)) {
+      detachCsp();
+      const message = cspError || (cause instanceof Error ? cause.message : String(cause));
+      if (cspError || cause?.name === 'SecurityError' || /content security policy|csp|worker-src/i.test(message)) {
         throw new Error(`EACCES:${message}`);
       }
       throw new Error(`EIO:${message}`);
     }
     if (!worker || typeof worker.postMessage !== 'function' || typeof worker.terminate !== 'function') {
+      detachCsp();
       throw new Error('EIO:browser process worker factory must return a Worker');
     }
     const channel = threads ? new threads.MessageChannel() : new MessageChannel();
-    const proc = new ProcessEntry(worker, channel.port1, mode, isModuleWorker);
+    const proc = new ProcessEntry(worker, channel.port1, mode);
     const init = { t: 'init', port: channel.port2, args, env, cwd, mode };
     if (entry.url) {
       init.module = entry.url;
       init.exportName = entry.exportName;
     }
-    let startup = null;
-    if (isModuleWorker) {
-      startup = new Promise((resolve, reject) => {
-        proc.startupResolve = resolve;
-        proc.startupReject = reject;
-      });
-      if (!threads && typeof globalThis.addEventListener === 'function') {
-        const onCsp = ev => {
-          if (ev.effectiveDirective === 'worker-src' || ev.violatedDirective?.startsWith('worker-src') ||
-              ev.effectiveDirective === 'script-src') {
-            proc.cspError = `Content Security Policy blocked worker (${ev.effectiveDirective || ev.violatedDirective})`;
-          }
-        };
-        globalThis.addEventListener('securitypolicyviolation', onCsp);
-        proc.startupCleanup = () => globalThis.removeEventListener('securitypolicyviolation', onCsp);
-      }
-    }
     try {
       worker.postMessage(init, [channel.port2]);
     } catch (cause) {
-      proc.hardKill();
+      detachCsp();
+      proc.abortBeforeStartup();
       try { channel.port2.close(); } catch { /* Ignore port close error. */ }
       throw new Error(`EIO:${cause instanceof Error ? cause.message : String(cause)}`);
     }
-    return startup ? await startup : proc;
+    const startup = new Promise((resolve, reject) => {
+      proc.armStartup(resolve, reject, detachCsp, () => cspError);
+      onCspDetected = msg => proc.noteCsp(msg);
+      if (cspError) proc.noteCsp(cspError);
+    });
+    onCreated(proc);
+    return await startup;
   }
 
   function binding(op, a, b, c, d, e, f, g) {
-    if (op === 'create') return { kind: 'retained', promise: createProcess(a, b, c, d, e, f, g) };
+    if (op === 'create') {
+      let created = null, cancelled = false;
+      const promise = createProcess(a, b, c, d, e, f, g, proc => {
+        created = proc;
+        if (cancelled) proc.hardKill(true);
+      });
+      return {
+        kind: 'detachable',
+        promise,
+        cancel() {
+          cancelled = true;
+          if (created && !created.attached) created.hardKill(true);
+        },
+      };
+    }
     if (op === 'attach') {
       return {
         kind: 'listener',
@@ -422,16 +605,18 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
       };
     }
     if (op === 'abort') {
-      a.hardKill();
+      a.hardKill(true);
       return;
     }
     if (op === 'write') {
-      if (a.terminal || a.stdinClosed) return false;
-      const copy = copyChunkSlice(b, 0, b.byteLength);
-      return a.post({ t: 'data', s: 0, b: copy }, [copy.buffer]);
+      if (a.elected || a.stdinClosed) return false;
+      // titan-browser.mjs bytesAt() already delivers an owned standalone Uint8Array.
+      const owned = b.byteOffset === 0 && b.byteLength === b.buffer.byteLength
+        ? b : _tbpCopySlice(b, 0, b.byteLength);
+      return a.post({ t: 'data', s: 0, b: owned }, [owned.buffer]);
     }
     if (op === 'in_eof') {
-      if (!a.terminal && !a.stdinClosed) {
+      if (!a.elected && !a.stdinClosed) {
         a.stdinClosed = true;
         a.post({ t: 'in_eof' });
       }
@@ -439,7 +624,7 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
     }
     if (op === 'credit') {
       const s = Number(b);
-      if (!a.terminal && !a.outEof[s] && !a.rclosed[s]) {
+      if (!a.elected && !a.outEof[s] && !a.rclosed[s]) {
         a.post({ t: 'credit', s, bytes: Number(c), frames: Number(d) });
       }
       return;
@@ -447,7 +632,7 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
     if (op === 'rclose') {
       const s = Number(b);
       const merged = Boolean(c);
-      if (!a.terminal) {
+      if (!a.elected) {
         if (!a.rclosed[s]) {
           a.rclosed[s] = true;
           a.post({ t: 'rclose', s });
@@ -459,14 +644,18 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
       }
       return;
     }
+    if (op === 'is_running') {
+      return a.elected === null;
+    }
     if (op === 'kill') {
+      if (a.elected) return false;
       const name = b, num = Number(c);
       if (num === 9) {
-        a.hardKill();
-        return;
+        a.hardKill(false);
+        return true;
       }
-      if (!a.terminal && !a.deferredExit) a.post({ t: 'sig', name, num });
-      return;
+      a.post({ t: 'sig', name, num });
+      return true;
     }
     throw new TypeError(`unknown titan:process op ${op}`);
   }
@@ -475,7 +664,7 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
     binding,
     imports: () => ({ titan_browser_process_linked: () => 1 }),
     terminateAll() {
-      for (const proc of [...liveProcesses]) proc.hardKill();
+      for (const proc of [...liveProcesses]) proc.hardKill(true);
       return Promise.all([...terminating]);
     },
   };
@@ -495,11 +684,6 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
   const encoder = new TextEncoder();
 
   const makeEpipe = () => Object.assign(new Error('broken pipe'), { code: 'EPIPE' });
-  const copySlice = (view, offset, n) => {
-    const copy = new Uint8Array(n);
-    copy.set(new Uint8Array(view.buffer, view.byteOffset + offset, n));
-    return copy;
-  };
   const toBytes = chunk => {
     if (chunk instanceof Uint8Array) return chunk;
     if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
@@ -510,74 +694,96 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
 
   async function runHarness(init, closeWorker) {
     const port = init.port;
-    port.postMessage({ t: 'ready' });
     const mode = init.mode || [1, 1, 1];
     const inQueue = [];
-    let inEof = false, inClosed = false, waitingPull = null, startedParentPull = false;
+    let inEof = false, inClosed = false, waitingPull = null;
     let exiting = false, ackResolve = null;
     const ackPromise = new Promise(resolve => { ackResolve = resolve; });
 
-    const makeSink = streamId => {
-      const sink = {
-        streamId,
-        byteCredit: WINDOW_BYTES,
-        frameCredit: WINDOW_FRAMES,
-        peerClosed: false,
-        transportClosed: false,
-        waiters: [],
-        wake() {
-          const list = this.waiters.splice(0);
-          for (const resolve of list) resolve();
-        },
-        credit(bytes, frames) {
-          this.byteCredit += bytes;
-          this.frameCredit += frames;
-          this.wake();
-        },
-        rclose() {
-          this.peerClosed = true;
-          this.wake();
-        },
-        closeTransport() {
-          if (this.transportClosed) return;
-          this.transportClosed = true;
-          this.wake();
-          port.postMessage({ t: 'out_eof', s: this.streamId });
-        },
-        async write(rawChunk) {
-          const view = toBytes(rawChunk);
-          if (this.peerClosed || this.transportClosed) throw makeEpipe();
-          const total = view.byteLength;
-          if (total === 0) return;
-          let offset = 0;
-          while (offset < total) {
-            while ((this.byteCredit === 0 || this.frameCredit === 0) &&
-                   !this.peerClosed && !this.transportClosed) {
-              await new Promise(resolve => this.waiters.push(resolve));
-            }
-            if (this.peerClosed || this.transportClosed) throw makeEpipe();
-            const n = Math.min(total - offset, this.byteCredit, CHUNK_BYTES);
-            const copy = copySlice(view, offset, n);
-            this.byteCredit -= n;
-            this.frameCredit -= 1;
-            offset += n;
-            port.postMessage({ t: 'data', s: this.streamId, b: copy }, [copy.buffer]);
+    const makeSink = (streamId, endpointCount) => ({
+      streamId,
+      openEndpoints: endpointCount,
+      byteCredit: WINDOW_BYTES,
+      frameCredit: WINDOW_FRAMES,
+      peerClosed: false,
+      transportClosed: false,
+      waiters: [],
+      wake() {
+        const list = this.waiters.splice(0);
+        for (const resolve of list) resolve();
+      },
+      credit(bytes, frames) {
+        this.byteCredit += bytes;
+        this.frameCredit += frames;
+        this.wake();
+      },
+      rclose() {
+        this.peerClosed = true;
+        this.wake();
+      },
+      endEndpoint() {
+        if (this.openEndpoints > 0) {
+          this.openEndpoints--;
+          if (this.openEndpoints === 0) this.closeTransport();
+        }
+      },
+      closeTransport() {
+        if (this.transportClosed) return;
+        this.transportClosed = true;
+        this.wake();
+        port.postMessage({ t: 'out_eof', s: this.streamId });
+      },
+      async write(rawChunk) {
+        const view = toBytes(rawChunk);
+        if (this.peerClosed || this.transportClosed) throw makeEpipe();
+        const total = view.byteLength;
+        if (total === 0) return;
+        let offset = 0;
+        while (offset < total) {
+          while ((this.byteCredit === 0 || this.frameCredit === 0) &&
+                 !this.peerClosed && !this.transportClosed) {
+            await new Promise(resolve => this.waiters.push(resolve));
           }
-        },
+          if (this.peerClosed || this.transportClosed) throw makeEpipe();
+          const n = Math.min(total - offset, this.byteCredit, CHUNK_BYTES);
+          const copy = _tbpCopySlice(view, offset, n);
+          this.byteCredit -= n;
+          this.frameCredit -= 1;
+          offset += n;
+          port.postMessage({ t: 'data', s: this.streamId, b: copy }, [copy.buffer]);
+        }
+      },
+    });
+
+    const makeWritable = sink => {
+      let ended = false;
+      const endOnce = () => {
+        if (ended) return;
+        ended = true;
+        sink.endEndpoint();
       };
-      return sink;
+      return new WritableStream({
+        start(controller) {
+          controller.signal?.addEventListener('abort', endOnce, { once: true });
+        },
+        write(chunk) {
+          if (ended) return Promise.reject(makeEpipe());
+          return sink.write(chunk);
+        },
+        close() { endOnce(); },
+        abort() { endOnce(); },
+      });
     };
 
     const merged = mode[1] === MODE_MERGED;
-    const stdoutSink = makeSink(1);
-    const stderrSink = merged ? stdoutSink : makeSink(2);
+    const stdoutSink = makeSink(1, merged ? 2 : 1);
+    const stderrSink = merged ? stdoutSink : makeSink(2, 1);
 
     const abortController = new AbortController();
     const signalHandlers = [];
-    let lastSignal = null, signalTrapped = false;
+    let lastSignal = null, abortErr = null;
     const onSignal = handler => {
       if (typeof handler !== 'function') throw new TypeError('onSignal handler must be a function');
-      signalTrapped = true;
       signalHandlers.push(handler);
       return () => {
         const index = signalHandlers.indexOf(handler);
@@ -602,29 +808,33 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
         if (msg.s === 1) stdoutSink.rclose();
         else if (msg.s === 2) stderrSink.rclose();
       } else if (msg.t === 'sig') {
-        lastSignal = { name: msg.name, num: msg.num };
         const err = Object.assign(new Error(`terminated by signal ${msg.name}`), {
           name: 'AbortError', signal: msg.name, signalNumber: msg.num,
         });
-        for (const fn of [...signalHandlers]) {
+        const active = [...signalHandlers];
+        lastSignal = { name: msg.name, num: msg.num, handled: active.length > 0 };
+        for (const fn of active) {
           try { fn(msg.name, msg.num); } catch { /* Guest handler errors do not stop abort. */ }
         }
-        if (!abortController.signal.aborted) abortController.abort(err);
+        if (!abortController.signal.aborted) {
+          abortErr = err;
+          abortController.abort(err);
+        }
       } else if (msg.t === 'exit_ack') {
         ackResolve?.();
       }
     };
     if (isNodeWorker) port.on('message', onPortMessage);
     else port.onmessage = ev => onPortMessage(ev.data);
+    port.postMessage({ t: 'ready' });
 
     const stdin = new ReadableStream({
       async pull(controller) {
-        if (mode[0] === MODE_PARENT && !startedParentPull) {
-          startedParentPull = true;
-          port.postMessage({ t: 'credit', s: 0, bytes: WINDOW_BYTES, frames: WINDOW_FRAMES });
-        }
-        while (inQueue.length === 0 && !inEof && !inClosed) {
-          await new Promise(resolve => { waitingPull = resolve; });
+        if (inQueue.length === 0 && !inEof && !inClosed) {
+          if (mode[0] === MODE_PARENT) port.postMessage({ t: 'in_pull' });
+          while (inQueue.length === 0 && !inEof && !inClosed) {
+            await new Promise(resolve => { waitingPull = resolve; });
+          }
         }
         if (inClosed) {
           try { controller.close(); } catch { /* Already closed. */ }
@@ -633,7 +843,7 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
         if (inQueue.length > 0) {
           const chunk = inQueue.shift();
           controller.enqueue(chunk);
-          if (!inEof && !inClosed && chunk.byteLength > 0) {
+          if (mode[0] !== MODE_PARENT && !inEof && !inClosed && chunk.byteLength > 0) {
             port.postMessage({ t: 'credit', s: 0, bytes: chunk.byteLength, frames: 1 });
           }
           return;
@@ -649,8 +859,8 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
       },
     }, { highWaterMark: 0 });
 
-    const stdout = new WritableStream({ write(chunk) { return stdoutSink.write(chunk); } });
-    const stderr = new WritableStream({ write(chunk) { return stderrSink.write(chunk); } });
+    const stdout = makeWritable(stdoutSink);
+    const stderr = makeWritable(stderrSink);
 
     const ctx = Object.freeze({
       args: Object.freeze([...(init.args || [])]),
@@ -681,19 +891,18 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
       if (typeof fn !== 'function') throw new TypeError(`virtual binary export "${init.exportName || 'default'}" is not a function`);
       const returned = await fn(ctx);
       if (returned === undefined) {
-        if (lastSignal && !signalTrapped) {
+        if (lastSignal && !lastSignal.handled) {
           exitCode = 0; exitSig = lastSignal.name; exitNum = lastSignal.num;
         } else {
           exitCode = 0;
         }
-      } else if (typeof returned === 'number' && Number.isFinite(returned)) {
-        exitCode = Math.trunc(returned);
       } else {
-        exitCode = 1;
+        const normalized = _tbpNormalizeExitCode(returned);
+        exitCode = normalized === null ? 1 : normalized;
       }
     } catch (err) {
-      if (lastSignal && (!signalTrapped || err?.name === 'AbortError' && err?.signal === lastSignal.name)) {
-        exitCode = 0; exitSig = lastSignal.name; exitNum = lastSignal.num;
+      if (abortErr !== null && err === abortErr) {
+        exitCode = 0; exitSig = abortErr.signal; exitNum = abortErr.signalNumber;
       } else {
         exitCode = 1;
       }

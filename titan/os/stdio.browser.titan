@@ -18,9 +18,10 @@ local const input_transfer_fields: const {reflect.Type} = {
 }
 
 -- One shared private stream record covers parent stdio (is_pipe = false) and
--- captured process pipes (is_pipe = true). Helpers stay plain local functions,
--- matching stdio.native.titan, to avoid per-method bound-Lua wrapper bloat in
--- titan_os.o and keep the browser link-only provider under its 25 MiB cap.
+-- captured process pipes (is_pipe = true). Direction-specific queues stay nil
+-- on permanent parent facades and opposite-direction pipes, and helpers stay
+-- plain local functions (matching stdio.native.titan) to avoid unused
+-- bound-Lua wrapper bloat in titan_os.o.
 local record Stdio
   const name: string
   const is_pipe: boolean
@@ -43,13 +44,13 @@ local record Stdio
   writing: boolean
   byte_credit: integer
   frame_credit: integer
-  chunks: {string}
+  chunks: {string}?
   first: integer
   reader: async.Task?
   token: async.ResumeToken?
   reads_started: boolean
-  const waiter_tasks: {async.Task}
-  const waiter_tokens: {async.ResumeToken}
+  const waiter_tasks: {async.Task}?
+  const waiter_tokens: {async.ResumeToken}?
 end
 
 -- Parent descriptors use positive Array positions: descriptor 0 is slot 1.
@@ -63,15 +64,25 @@ end
 
 local function new_pipe_stdio(owner: ProcessOwner, stream_id: integer,
                               merged: boolean): Stdio
+  local chunks: {string}? = nil
+  local waiter_tasks: {async.Task}? = nil
+  local waiter_tokens: {async.ResumeToken}? = nil
+  if stream_id == 0 then
+    waiter_tasks = {}
+    waiter_tokens = {}
+  else
+    chunks = {}
+  end
   return Stdio {
     name = "pipe", is_pipe = true, stream_id = stream_id, merged = merged,
     owner = owner, source = nil, missing_source = false, kind_loaded = false,
     declared_kind = nil, kind_error = nil, shut_down = false,
     pending_writes = 0, request = nil, chunk = nil, failure = nil,
     eof = false, closed = false, peer_closed = false, writing = false,
-    byte_credit = PIPE_WINDOW_BYTES, frame_credit = PIPE_WINDOW_FRAMES,
-    chunks = {}, first = 1, reader = nil, token = nil, reads_started = false,
-    waiter_tasks = {}, waiter_tokens = {},
+    byte_credit = stream_id == 0 and PIPE_WINDOW_BYTES or 0,
+    frame_credit = stream_id == 0 and PIPE_WINDOW_FRAMES or 0,
+    chunks = chunks, first = 1, reader = nil, token = nil, reads_started = false,
+    waiter_tasks = waiter_tasks, waiter_tokens = waiter_tokens,
   }
 end
 
@@ -90,9 +101,9 @@ local function parent_stdio(descriptor: integer): Stdio
     declared_kind = nil, kind_error = nil, shut_down = false,
     pending_writes = 0, request = nil, chunk = nil, failure = nil,
     eof = false, closed = false, peer_closed = false, writing = false,
-    byte_credit = 0, frame_credit = 0, chunks = {}, first = 1,
+    byte_credit = 0, frame_credit = 0, chunks = nil, first = 1,
     reader = nil, token = nil, reads_started = false,
-    waiter_tasks = {}, waiter_tokens = {},
+    waiter_tasks = nil, waiter_tokens = nil,
   }
   parent_streams[descriptor + 1] = created
   return created
@@ -108,6 +119,14 @@ local function parent_output_stdio(stream: OutputStream): Stdio
   const backing = parent_stdio(stream.parent_descriptor)
   stream.handle = backing
   return backing
+end
+
+local function validate_pipe(stream: Stdio)
+  async.running()
+  const owner? = stream.owner
+  if owner == nil or not process_runtime_active(owner) then
+    raise "stdio stream belongs to a different async Runtime"
+  end
 end
 
 local function stdio_open_source(self: Stdio, member: string): browser.BrowserHandle
@@ -296,7 +315,9 @@ end
 
 local function pipe_push_chunk(self: Stdio, chunk: string)
   if self.closed or self.eof then return end
-  self.chunks[#self.chunks + 1] = chunk
+  const chunks? = self.chunks
+  if chunks == nil then return end
+  chunks[#chunks + 1] = chunk
   pipe_wake_reader(self)
 end
 
@@ -307,9 +328,10 @@ local function pipe_mark_eof(self: Stdio)
 end
 
 local function pipe_close_input(self: Stdio)
+  validate_pipe(self)
   if self.closed then return end
   self.closed = true
-  self.chunks = {}
+  self.chunks = nil
   self.first = 1
   pipe_wake_reader(self)
   const owner? = self.owner
@@ -318,40 +340,52 @@ local function pipe_close_input(self: Stdio)
   end
 end
 
+local function pipe_wait_readable(self: Stdio)
+  const task = async.running()
+  const token = async.ResumeToken("stdio.pipe.read")
+  self.reader = task
+  self.token = token
+  const detach = function ()
+    if self.reader == task then
+      self.reader = nil
+      self.token = nil
+    end
+  end
+  defer detach()
+  async.suspend(token, detach)
+end
+
 local function pipe_read(self: Stdio): string?
+  validate_pipe(self)
   async.checkpoint()
   if self.closed then return nil end
   if self.reader ~= nil then raise "stream already has a waiting reader" end
-  while self.first > #self.chunks do
+  while true do
+    const chunks? = self.chunks
+    if chunks ~= nil and self.first <= #chunks then break end
     if self.eof or self.closed then return nil end
-    const task = async.running()
-    const token = async.ResumeToken("stdio.pipe.read")
-    self.reader = task
-    self.token = token
-    const detach = function ()
-      if self.reader == task then
-        self.reader = nil
-        self.token = nil
-      end
-    end
-    defer detach()
-    async.suspend(token, detach)
+    pipe_wait_readable(self)
   end
   if self.closed then return nil end
+  const chunks? = self.chunks
+  if chunks == nil then return nil end
   const index = self.first
-  const chunk = self.chunks[index]
-  if index == #self.chunks then
-    self.chunks = {}
+  const chunk? = chunks[index]
+  if chunk == nil then return nil end
+  -- Clearing the consumed slot drops the string ref; when popping the last
+  -- slot, Titan's exact trailing-nil shrink resets #chunks to 0 in-place.
+  chunks[index] = nil
+  if #chunks == 0 then
     self.first = 1
   else
-    self.chunks[index] = ""
     self.first = index + 1
     if self.first > PIPE_COMPACT_MIN then
-      const remaining = #self.chunks - self.first + 1
+      const remaining = #chunks - self.first + 1
       if self.first > remaining then
         const compacted: {string} = {}
         for pos = 1, remaining do
-          compacted[pos] = self.chunks[self.first + pos - 1]
+          const item? = chunks[self.first + pos - 1]
+          if item ~= nil then compacted[pos] = item end
         end
         self.chunks = compacted
         self.first = 1
@@ -366,8 +400,9 @@ local function pipe_read(self: Stdio): string?
 end
 
 local function pipe_remove_waiter(self: Stdio, token: async.ResumeToken)
-  const tasks = self.waiter_tasks
-  const tokens = self.waiter_tokens
+  const tasks? = self.waiter_tasks
+  const tokens? = self.waiter_tokens
+  if tasks == nil or tokens == nil then return end
   for index = 1, #tokens do
     if tokens[index] == token then
       for next_index = index, #tokens - 1 do
@@ -382,8 +417,9 @@ local function pipe_remove_waiter(self: Stdio, token: async.ResumeToken)
 end
 
 local function pipe_wake_waiters(self: Stdio)
-  const tasks = self.waiter_tasks
-  const tokens = self.waiter_tokens
+  const tasks? = self.waiter_tasks
+  const tokens? = self.waiter_tokens
+  if tasks == nil or tokens == nil then return end
   for index = 1, #tokens do
     tasks[index]:resume(tokens[index])
   end
@@ -402,30 +438,20 @@ local function pipe_mark_peer_closed(self: Stdio)
 end
 
 local function pipe_wait_change(self: Stdio, source: string)
+  const tasks? = self.waiter_tasks
+  const tokens? = self.waiter_tokens
+  if tasks == nil or tokens == nil then return end
   const task = async.running()
   const token = async.ResumeToken(source)
-  const slot = #self.waiter_tokens + 1
-  self.waiter_tasks[slot] = task
-  self.waiter_tokens[slot] = token
+  const slot = #tokens + 1
+  tasks[slot] = task
+  tokens[slot] = token
   const detach = function () pipe_remove_waiter(self, token) end
   defer detach()
   async.suspend(token, detach)
 end
 
-local function pipe_write(self: Stdio, data: string)
-  async.checkpoint()
-  while self.writing and not self.closed and not self.peer_closed do
-    pipe_wait_change(self, "stdio.write.queue")
-  end
-  if self.closed then raise "OutputStream is closed" end
-  if self.peer_closed then raise make_error(ffi.EPIPE, "stdio.write") end
-  const total = #data
-  if total == 0 then return end
-  self.writing = true
-  defer do
-    self.writing = false
-    pipe_wake_waiters(self)
-  end
+local function pipe_write_body(self: Stdio, data: string, total: integer)
   local offset = 1
   while offset <= total do
     while (self.byte_credit == 0 or self.frame_credit == 0) and
@@ -452,7 +478,26 @@ local function pipe_write(self: Stdio, data: string)
   end
 end
 
+local function pipe_write(self: Stdio, data: string)
+  validate_pipe(self)
+  async.checkpoint()
+  while self.writing and not self.closed and not self.peer_closed do
+    pipe_wait_change(self, "stdio.write.queue")
+  end
+  if self.closed then raise "OutputStream is closed" end
+  if self.peer_closed then raise make_error(ffi.EPIPE, "stdio.write") end
+  const total = #data
+  if total == 0 then return end
+  self.writing = true
+  defer do
+    self.writing = false
+    pipe_wake_waiters(self)
+  end
+  pipe_write_body(self, data, total)
+end
+
 local function pipe_close_output(self: Stdio)
+  validate_pipe(self)
   if self.closed then return end
   self.closed = true
   pipe_wake_waiters(self)
@@ -465,6 +510,7 @@ local function read_stream(stream: InputStream): string?
   if stream.parent_descriptor < 0 then
     const captured? = stream.handle
     if captured == nil then return nil end
+    validate_pipe(captured)
     if #stream.excess > 0 then
       async.checkpoint()
       const result = stream.excess
@@ -505,7 +551,9 @@ end
 -- @usage standard-library-os.md#tcp-backed-parent-streams
 function OutputStream:shutdown()
   if self.parent_descriptor < 0 then
-    if self.handle == nil then raise "OutputStream is closed" end
+    const captured? = self.handle
+    if captured == nil then raise "OutputStream is closed" end
+    validate_pipe(captured)
     async.checkpoint()
     raise make_error(ffi.ENOTSUP, "stdio.shutdown")
   end
@@ -531,8 +579,9 @@ end
 -- @usage standard-library-os.md
 function OutputStream:is_tty(): boolean
   if self.parent_descriptor < 0 then
-    if self.handle == nil then raise "OutputStream is closed" end
-    async.running()
+    const captured? = self.handle
+    if captured == nil then raise "OutputStream is closed" end
+    validate_pipe(captured)
     return false
   end
   return stdio_kind(parent_output_stdio(self)) == "tty"
@@ -543,8 +592,9 @@ end
 -- @usage standard-library-os.md
 function OutputStream:kind(): string
   if self.parent_descriptor < 0 then
-    if self.handle == nil then raise "OutputStream is closed" end
-    async.running()
+    const captured? = self.handle
+    if captured == nil then raise "OutputStream is closed" end
+    validate_pipe(captured)
     return "pipe"
   end
   const kind? = stdio_kind(parent_output_stdio(self))
@@ -592,8 +642,9 @@ end
 -- @usage standard-library-os.md
 function InputStream:is_tty(): boolean
   if self.parent_descriptor < 0 then
-    if self.handle == nil then raise "InputStream is closed" end
-    async.running()
+    const captured? = self.handle
+    if captured == nil then raise "InputStream is closed" end
+    validate_pipe(captured)
     return false
   end
   return stdio_kind(parent_input_stdio(self)) == "tty"
@@ -604,8 +655,9 @@ end
 -- @usage standard-library-os.md
 function InputStream:kind(): string
   if self.parent_descriptor < 0 then
-    if self.handle == nil then raise "InputStream is closed" end
-    async.running()
+    const captured? = self.handle
+    if captured == nil then raise "InputStream is closed" end
+    validate_pipe(captured)
     return "pipe"
   end
   const kind? = stdio_kind(parent_input_stdio(self))

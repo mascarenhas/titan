@@ -197,5 +197,110 @@ export default async function ({ args, env, cwd, stdin, stdout, stderr, signal, 
     writer.write(new Uint8Array(65536).fill(89)); // deliberately unawaited & locked
     throw new Error('throw with locked full writer');
   }
+  if (cmd === 'close-out-then-read') {
+    // OS-2: close stdout explicitly while staying alive waiting on stdin, then write stderr.
+    const w = stdout.getWriter();
+    await w.write(encoder.encode('header-before-eof'));
+    await w.close();
+    w.releaseLock();
+    const chunks = [];
+    for await (const c of stdin) chunks.push(c);
+    const total = chunks.reduce((n, c) => n + c.byteLength, 0);
+    const merged = new Uint8Array(total);
+    let at = 0;
+    for (const c of chunks) { merged.set(c, at); at += c.byteLength; }
+    await writeAll(stderr, encoder.encode(`reply:${new TextDecoder().decode(merged)}`));
+    return 0;
+  }
+  if (cmd === 'close-merged-ends') {
+    // OS-2: close stdout first (must NOT send premature EOF), write stderr, close stderr, then read stdin.
+    const wo = stdout.getWriter();
+    await wo.write(encoder.encode('part1:'));
+    await wo.close();
+    wo.releaseLock();
+    const we = stderr.getWriter();
+    await we.write(encoder.encode('part2'));
+    await we.close();
+    we.releaseLock();
+    const reader = stdin.getReader();
+    const first = await reader.read();
+    reader.releaseLock();
+    return first.done ? 2 : 0;
+  }
+  if (cmd === 'abort-stderr-then-read') {
+    // OS-2: abort stderr while staying alive waiting on stdin.
+    await stderr.abort('done');
+    const reader = stdin.getReader();
+    const first = await reader.read();
+    reader.releaseLock();
+    return first.done ? 3 : 0;
+  }
+  if (cmd === 'held-parent-exit') {
+    // OS-4: write to parent stdout then exit immediately with code 7 while parent sink is held.
+    await writeAll(stdout, encoder.encode('held-chunk\n'));
+    return 7;
+  }
+  if (cmd === 'read-one-chunk') {
+    // OS-5: read exactly one chunk from inherited stdin and exit immediately.
+    const reader = stdin.getReader();
+    const first = await reader.read();
+    reader.releaseLock();
+    await writeAll(stdout, first.done ? encoder.encode('EMPTY') : first.value);
+    return 0;
+  }
+  if (cmd === 'read-until-kill') {
+    // OS-5: repeatedly pull from stdin (e.g. empty-chunk or pending source).
+    const reader = stdin.getReader();
+    try {
+      while (true) {
+        const r = await reader.read();
+        if (r.done) break;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return 0;
+  }
+  if (cmd === 'return-value') {
+    // OS-7: test exact exit code values and invalid returns.
+    const kind = args[2];
+    if (kind === 'large') return 4294967296;
+    if (kind === 'neg') return -7;
+    if (kind === 'frac') return 1.5;
+    if (kind === 'nan') return Number.NaN;
+    if (kind === 'inf') return Number.POSITIVE_INFINITY;
+    if (kind === 'str') return '0';
+    return 0;
+  }
+  if (cmd === 'signal-removed-handler') {
+    // OS-7: register onSignal, remove it, then wait for abort and return undefined.
+    const off = onSignal(() => {});
+    off();
+    await writeAll(stdout, encoder.encode('ready\n'));
+    await new Promise(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    return undefined;
+  }
+  if (cmd === 'signal-unrelated-throw') {
+    // OS-7: receive signal, then throw an unrelated error (must be ExitStatus(1, nil, 0)).
+    await writeAll(stdout, encoder.encode('ready\n'));
+    await new Promise(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    throw new Error('unrelated-cleanup-failure');
+  }
+  if (cmd === 'bom-and-env') {
+    // OS-8 & OS-9: verify BOM preservation, distinct keys, unoverridden/setenv/unsetenv, and cwd.
+    const bomKey = '\uFEFFBOM_K';
+    const lines = [
+      `arg2_codes:${[...(args[2] || '')].map(c => c.codePointAt(0)).join(',')}`,
+      `plain_k:${env.BOM_K ?? '<nil>'}`,
+      `bom_k:${env[bomKey] ?? '<nil>'}`,
+      `from_create:${env.FROM_CREATE ?? '<nil>'}`,
+      `from_setenv:${env.FROM_SETENV ?? '<nil>'}`,
+      `to_unset:${env.TO_UNSET ?? '<nil>'}`,
+      `to_override:${env.TO_OVERRIDE ?? '<nil>'}`,
+      `cwd:${cwd}`,
+    ].join('\n') + '\n';
+    await writeAll(stdout, encoder.encode(lines));
+    return 0;
+  }
   throw new Error(`unknown fixture command ${cmd}`);
 }

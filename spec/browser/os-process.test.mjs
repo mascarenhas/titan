@@ -1,10 +1,10 @@
-// Cross-engine Web Worker titan.os virtual-process verification suite (§6).
+// Cross-engine Web Worker titan.os virtual-process verification suite (§6 + OS-1..OS-12).
 // Runs under Node 26 (titan-browser-run) and Chromium / Firefox / WebKit
 // (spec/browser/playwright-run.mjs) WITHOUT COOP/COEP headers.
 //
 // Modes (passed as context.args[1]):
 //   "full"      (default) — complete unisolated suite (or CSP worker-src 'self')
-//   "csp-none"  — CSP worker-src 'none' deterministic EACCES check
+//   "csp-none"  — CSP worker-src 'none' deterministic EACCES checks (module & { worker })
 
 import {decode, encode, makeHost, until} from '../fixtures/browser_scheduler/support.mjs';
 
@@ -50,8 +50,12 @@ export async function run(context) {
   };
 
   if (mode === 'csp-none') {
-    await check('csp-worker-src-none-raises-eacces', { processes: { tool: binUrl } },
+    // OS-1: BOTH module URL and { worker } factory registrations must map async CSP block to EACCES.
+    await check('csp-worker-src-none-module-raises-eacces', { processes: { tool: binUrl } },
       host => task(host, 'proc_spawn_error', ['tool', 'EACCES']));
+    await check('csp-worker-src-none-factory-raises-eacces', {
+      processes: { custom: { worker: makeWorkerFactory(workerUrl) } },
+    }, host => task(host, 'proc_spawn_error', ['custom', 'EACCES']));
     context.assert(failures.length === 0, failures.join('\n'));
     context.stdout(encode('OS-PROCESS ' + JSON.stringify({
       verdict: 'PASS', engine: context.engine, mode, cases: cases.length, names: cases,
@@ -72,7 +76,7 @@ export async function run(context) {
       `raw function did not throw descriptive TypeError: ${caught?.name}: ${caught?.message}`);
   }
 
-  // 2. Hybrid registration: URL string, { module, export }, { worker: () => Worker }, and broken URL.
+  // 2. Hybrid registration: URL string, { module, export }, { worker: () => Worker }, and broken guest URL.
   await check('hybrid-registration-and-import-failure', {
     processes: {
       named: { module: binUrl, export: 'namedExport' },
@@ -81,17 +85,34 @@ export async function run(context) {
     },
   }, host => task(host, 'proc_named_and_custom', ['named', 'custom', 'broken']));
 
-  // 3. Basic pipes, binary/UTF-8 fidelity, argv/env/cwd, pipe metadata, transfer rejection, wait cache.
+  // 3. OS-1: non-CSP Worker 404 bootstrap failure & postMessage failure raise EIO (not EACCES, no unhandled rejection).
+  await check('non-csp-bootstrap-and-postmessage-raise-eio', {
+    processes: {
+      missingWorker: { worker: makeWorkerFactory(missingUrl) },
+      badPost: {
+        worker: () => ({
+          postMessage() { throw new Error('postMessage-failed'); },
+          terminate() {},
+          addEventListener() {},
+        }),
+      },
+    },
+  }, async host => {
+    await task(host, 'proc_spawn_error', ['missingWorker', 'EIO']);
+    await task(host, 'proc_spawn_error', ['badPost', 'EIO']);
+  });
+
+  // 4. Basic pipes, binary/UTF-8 fidelity, argv/env/cwd, pipe metadata, transfer rejection, wait cache.
   await check('basic-pipes-env-cwd-and-metadata', {
     processes: { tool: binUrl },
   }, host => task(host, 'proc_basic_pipes', ['tool']));
 
-  // 4. Buffer non-aliasing (pooled Node Buffer, subarray over sentinel-filled ArrayBuffer, dedicated Uint8Array).
+  // 5. Buffer non-aliasing (pooled Node Buffer, subarray over sentinel-filled ArrayBuffer, dedicated Uint8Array).
   await check('buffer-non-aliasing', {
     processes: { tool: binUrl },
   }, host => task(host, 'proc_buffer_aliasing', ['tool']));
 
-  // 5. Credit boundaries: 0 B, 65536 B non-blocking, 65537 B pause, 4 MiB streaming, 2000 x 1 B frame cap.
+  // 6. Credit boundaries: 0 B, 65536 B non-blocking, 65537 B pause, 4 MiB streaming, 2000 x 1 B frame cap.
   await check('credit-boundaries-child-to-parent', {
     processes: { tool: binUrl },
   }, host => task(host, 'proc_credit_boundaries', ['tool', 'child-to-parent']));
@@ -100,17 +121,22 @@ export async function run(context) {
     processes: { tool: binUrl },
   }, host => task(host, 'proc_credit_boundaries', ['tool', 'parent-to-child']));
 
-  // 6. Bidirectional half-close EPIPE & locked-writer-independent transport EOF (return & full-window throw).
+  // 7. Bidirectional half-close EPIPE & locked-writer-independent transport EOF (return & full-window throw).
   await check('half-close-epipe-and-locked-writers', {
     processes: { tool: binUrl },
   }, host => task(host, 'proc_half_close_and_locked_writers', ['tool']));
 
-  // 7. with_merged_output shared InputStream & shared credit pool.
+  // 8. OS-2: explicit guest writer.close(), merged partial/full close, and stderr.abort() send EOF while alive.
+  await check('guest-explicit-close-and-abort-eof', {
+    processes: { tool: binUrl },
+  }, host => task(host, 'proc_guest_close_eof', ['tool']));
+
+  // 9. with_merged_output shared InputStream & shared credit pool.
   await check('merged-output-shared-stream-and-credit', {
     processes: { tool: binUrl },
   }, host => task(host, 'proc_merged_output', ['tool']));
 
-  // 8. with_parent_stdin/stdout/stderr with async sink settlement backpressure & shared parent streams kept open.
+  // 10. with_parent_stdin/stdout/stderr with async sink settlement backpressure & shared parent streams kept open.
   {
     const stdinChunks = [encode('parent-'), encode('stdin-ok')];
     let stdinIdx = 0;
@@ -135,16 +161,119 @@ export async function run(context) {
     });
   }
 
-  // 9. Process:wait single-waiter & immediate replacement after Task cancellation.
+  // 11. OS-5: one-read inherited stdin does NOT over-pull subsequent chunks from shared parent stdin.
+  {
+    const chunks = [encode('chunk-one'), encode('chunk-two')];
+    let pullCount = 0;
+    await check('parent-stdin-one-read-no-overpull', {
+      processes: { tool: binUrl },
+      stdin: () => pullCount < chunks.length ? chunks[pullCount++] : null,
+    }, async host => {
+      await task(host, 'proc_parent_stdin_edge', ['tool', 'one-read']);
+      context.assert(pullCount === 2, `expected exactly 2 pulls (1 child + 1 parent), got ${pullCount}`);
+    });
+  }
+
+  // 12. OS-5: synchronous repeatedly empty parent stdin does NOT starve timers or kill('kill').
+  await check('parent-stdin-empty-chunks-no-starvation', {
+    processes: { tool: binUrl },
+    stdin: () => new Uint8Array(0),
+  }, host => task(host, 'proc_parent_stdin_edge', ['tool', 'empty-fairness']));
+
+  // 13. OS-5: forever-pending inherited stdin Promise detaches cleanly on dispose() without retaining owner.
+  {
+    cases.push('parent-stdin-retained-pending-promise-detaches-on-dispose');
+    let resolveRetained = null;
+    const retainedPromise = new Promise(resolve => { resolveRetained = resolve; });
+    const host = makeHost(context, image, {
+      processes: { tool: binUrl },
+      stdin: () => retainedPromise,
+    });
+    try {
+      await host.instance.initialize();
+      const running = host.task('proc_parent_stdin_edge', ['tool', 'pending']);
+      await until(context, () => host.notes.includes('pending-stdin-armed'), 'pending-stdin child did not arm');
+      await new Promise(resolve => setTimeout(resolve, 25));
+      await host.instance.dispose({ force: true });
+      await running.catch(() => {});
+      // Resolving the externally retained Promise post-dispose must be a safe no-op.
+      resolveRetained(encode('late-bytes'));
+      await new Promise(resolve => setTimeout(resolve, 10));
+      context.assert(host.notificationErrors.length === 0, 'retained stdin promise triggered notification error');
+    } catch (error) {
+      failures.push(`parent-stdin-retained-pending: ${error?.stack || error?.message || String(error)}`);
+    } finally {
+      for (const callable of host.callables.values()) callable.release();
+      await host.instance.dispose({ force: true });
+    }
+  }
+
+  // 14. OS-3: escaped SpawnConfig is sealed before async Worker startup suspension.
+  await check('sealed-spawn-config-across-async-startup', {
+    processes: { tool: binUrl },
+  }, host => task(host, 'proc_sealed_config_across_startup', ['tool']));
+
+  // 15. Process:wait single-waiter & immediate replacement after Task cancellation.
   await check('wait-single-waiter-and-cancel-replacement', {
     processes: { tool: binUrl },
   }, host => task(host, 'proc_wait_single_and_cancel', ['tool']));
 
-  // 10. Cooperative signals (AbortSignal / onSignal) vs hard kill("kill") on while(true){}.
+  // 16. Cooperative signals (AbortSignal / onSignal) vs hard kill("kill") on while(true){}.
   await check('kill-cooperative-and-hard-terminate', {
     processes: { tool: binUrl },
   }, host => task(host, 'proc_kill_signals', ['tool']));
-  // 11. Uncancelled defer kill("term")+wait(); dispose() defer kill("term") + retireOwner; dispose({ force: true }).
+
+  // 17. OS-4: same-turn kill("kill") visibility + held inherited sink around normal exit 7.
+  await check('terminal-authority-same-turn-kill', {
+    processes: { tool: binUrl },
+  }, host => task(host, 'proc_terminal_authority', ['tool', 'same-turn-kill']));
+
+  {
+    let resolveSink = null;
+    let sinkSeen = false;
+    await check('terminal-authority-held-inherited-sink', {
+      processes: { tool: binUrl },
+    }, async host => {
+      host.hooks.stdout = () => {
+        sinkSeen = true;
+        return new Promise(resolve => { resolveSink = resolve; });
+      };
+      const running = host.task('proc_terminal_authority', ['tool', 'held-sink']);
+      await until(context, () => sinkSeen && host.notes.includes('held-spawned'), 'held-sink child did not write');
+      // Give child's immediate `return 7` exit frame time to arrive and be elected while sink is still held.
+      await new Promise(resolve => setTimeout(resolve, 60));
+      host.settleHeld();
+      await until(context, () => host.notes.includes('release-sink'), 'Titan did not finish held-sink checks');
+      resolveSink();
+      context.assert(await running === true, 'held-sink Titan task did not return true');
+    });
+  }
+
+  // 18. OS-6: Runtime retirement invalidates stashed exited & running Processes and captured pipes; parent stdio survives.
+  await check('two-runtime-invalidation-and-parent-reuse', {
+    processes: { tool: binUrl },
+  }, async host => {
+    await task(host, 'proc_two_runtime_stash', ['tool']);
+    await task(host, 'proc_two_runtime_check', []);
+    const allOut = decode(new Uint8Array(host.stdout.flatMap(c => [...c])));
+    context.assert(allOut.includes('runtime2-parent-ok\n'), `Runtime #2 parent stdout failed: ${allOut}`);
+  });
+
+  // 19. OS-7: safe integer exit boundaries, invalid returns, immutable wait facade, removed onSignal, unrelated throw.
+  await check('status-fidelity-boundaries-handlers-throws-and-immutable-cache', {
+    processes: { tool: binUrl },
+  }, async host => {
+    await task(host, 'proc_exit_code', ['tool', 23n]);
+    await task(host, 'proc_status_fidelity', ['tool']);
+  });
+
+  // 20. OS-8 & OS-9: strict UTF-8 EINVAL, BOM preservation, unoverridden create({env})/setenv/unsetenv, changed cwd /tmp.
+  await check('utf8-bom-strict-decoding-env-snapshot-and-changed-cwd', {
+    processes: { tool: binUrl },
+    env: { FROM_CREATE: 'c-val', TO_UNSET: 'gone', TO_OVERRIDE: 'old' },
+  }, host => task(host, 'proc_utf8_bom_env_and_cwd', ['tool']));
+
+  // 21. dispose() cleanup drive + dispose({ force: true }) on CPU spinner.
   {
     cases.push('dispose-graceful-defer-and-forced-terminate');
     const host0 = makeHost(context, image, { processes: { tool: binUrl } });

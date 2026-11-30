@@ -43,7 +43,8 @@ local function build_image(info, purpose, name, arguments)
     fixture.collector:collect()
     assert.is_true(result.ok, result.output)
     local classes = name == "scheduler" and { "entry", "fixture:scheduler", "vfs", "process" } or
-        name == "os-streams" and { "entry", "vfs", "process" } or { "entry" }
+        name == "os-streams" and { "entry", "vfs", "process" } or
+        name == "os-process-cli" and { "entry", "process" } or { "entry" }
     toolchain.check_imports(output .. "/" .. name .. ".mjs", classes)
     return "out/" .. name .. "/" .. name .. ".mjs"
 end
@@ -185,7 +186,14 @@ describe("browser drive interface", function()
         local info, why = toolchain.require({ node = true, chrome = true, sdk = true })
         if not info then pending(why) return end
         fixture = files.new()
-        copy_sources({ "support.mjs", "os-streams.mjs", "os-process-bin.mjs" })
+        copy_sources({ "support.mjs", "os-streams.mjs", "os-process-bin.mjs", "os-process-custom-worker.mjs" })
+        files.mkdir(fixture.root .. "/spec/browser")
+        files.mkdir(fixture.root .. "/spec/fixtures/browser_scheduler")
+        files.copy(repository .. "/spec/browser/os-process.test.mjs",
+            fixture.root .. "/spec/browser/os-process.test.mjs")
+        for _, name in ipairs({ "support.mjs", "os-process-bin.mjs", "os-process-custom-worker.mjs" }) do
+            files.copy(source .. "/" .. name, fixture.root .. "/spec/fixtures/browser_scheduler/" .. name)
+        end
         local image = build_image(info, "program", "os-streams",
             { "--tree", stdlib_tree, "os.browser_tests" })
         for _, engine in ipairs({ "node", "chromium" }) do
@@ -201,6 +209,85 @@ describe("browser drive interface", function()
             assert.truthy(result.output:find('OS-STREAMS {"verdict":"PASS","cases":82,"dialogs":0',
                 1, true), result.output)
             assert.truthy(result.output:find('"calendar-zone-titan-and-stock"', 1, true), result.output)
+            local proc_result = execute(info, engine,
+                { "--js-test", fixture.root .. "/spec/browser/os-process.test.mjs", "--", image })
+            io.stdout:write(string.format("\nOS-PROCESS engine=%s\n%s\n", engine, proc_result.output))
+            io.stdout:flush()
+            assert.is_true(proc_result.ok, proc_result.output)
+            assert.truthy(proc_result.output:find('OS-PROCESS {"verdict":"PASS"', 1, true), proc_result.output)
+        end
+        -- Exercise real titan-browser-run --processes CLI on a spawn-only image
+        -- (verifying zero VFS linking, missing-in-root semantics, and --root containment).
+        files.write(fixture.source .. "/cli_proc.titan", [[
+local io = import "io"
+local os = import "os"
+local strings = import "string"
+
+function main(args: {string}): integer
+  const name = args[1] or "echo"
+  const p = os.spawn(name, {"echo"})
+  const pin? = p.stdin
+  const pout? = p.stdout
+  const perr? = p.stderr
+  if pin == nil or pout == nil or perr == nil then raise "missing streams" end
+  defer pin:close()
+  defer pout:close()
+  defer perr:close()
+  if name == "echo" then pin:write("cli-manifest-ok") end
+  pin:close()
+  const w = strings.writer()
+  defer w:close()
+  for chunk in pout:read do w:write(chunk) end
+  const st = p:wait()
+  io.print(w:drain() .. ":" .. st.code)
+  return st.code
+end
+]])
+        local cli_image = build_image(info, "program", "os-process-cli",
+            { "--tree", fixture.source, "cli_proc" })
+        files.write(fixture.source .. "/manifest.mjs",
+            'export default { echo: "./os-process-bin.mjs", missing: "./does-not-exist.mjs" };\n')
+        files.write(fixture.source .. "/escape-manifest.mjs",
+            'export default { escape: "/etc/hosts" };\n')
+        files.write(fixture.source .. "/rel-escape-manifest.mjs",
+            'export default { escape: "../../escape.mjs" };\n')
+        local bad_manifests = { "escape-manifest.mjs", "rel-escape-manifest.mjs" }
+        if package.config:sub(1, 1) == "/" then
+            os.execute(string.format("ln -s /etc %q && ln -s /etc/titan-nonexistent %q",
+                fixture.source .. "/link-dir", fixture.source .. "/link-dangling"))
+            files.write(fixture.source .. "/symlink-dir-escape.mjs",
+                'export default { escape: "./link-dir/missing.mjs" };\n')
+            files.write(fixture.source .. "/symlink-dangling-escape.mjs",
+                'export default { escape: "./link-dangling" };\n')
+            bad_manifests[#bad_manifests + 1] = "symlink-dir-escape.mjs"
+            bad_manifests[#bad_manifests + 1] = "symlink-dangling-escape.mjs"
+        end
+        for _, engine in ipairs({ "node", "chromium" }) do
+            local ok_run = fixture:run(toolchain.runner(info, "--engine", engine,
+                "--timeout", "60000", "--root", fixture.root,
+                "--processes", fixture.source .. "/manifest.mjs",
+                fixture.root .. "/" .. cli_image, "--", "echo"),
+                { TITAN_NODE = info.node.path, TITAN_CHROME = info.chrome.path })
+            assert.is_true(ok_run.ok, ok_run.output)
+            assert.truthy(ok_run.output:find("cli-manifest-ok:0", 1, true), ok_run.output)
+            local miss_run = fixture:run(toolchain.runner(info, "--engine", engine,
+                "--timeout", "60000", "--root", fixture.root,
+                "--processes", fixture.source .. "/manifest.mjs",
+                fixture.root .. "/" .. cli_image, "--", "missing"),
+                { TITAN_NODE = info.node.path, TITAN_CHROME = info.chrome.path })
+            assert.equal(1, miss_run.status, miss_run.output)
+            assert.truthy(miss_run.output:find(":1", 1, true), miss_run.output)
+            local checks_for_engine = engine == "node" and bad_manifests or
+                { "escape-manifest.mjs", "rel-escape-manifest.mjs" }
+            for _, bad in ipairs(checks_for_engine) do
+                local bad_run = fixture:run(toolchain.runner(info, "--engine", engine,
+                    "--timeout", "30000", "--root", fixture.root,
+                    "--processes", fixture.source .. "/" .. bad,
+                    fixture.root .. "/" .. cli_image),
+                    { TITAN_NODE = info.node.path, TITAN_CHROME = info.chrome.path })
+                assert.is_false(bad_run.ok, bad .. " unexpectedly succeeded")
+                assert.truthy(bad_run.output:find("process path escapes --root", 1, true), bad_run.output)
+            end
         end
     end)
 
