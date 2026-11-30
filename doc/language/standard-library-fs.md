@@ -337,6 +337,12 @@ at compile time). Importing `fs` automatically links the
 - **Transfer and Lua-state close:** `File:to_transfer_payload()` and
   `File.from_transfer_payload()` move an open, idle descriptor and any retained
   delimiter remainder across `lua.new()` states within the same browser
-  instance. During Lua-state close, open descriptors are retired synchronously
-  without suspending, and any pending durable flush finishes before instance
-  disposal completes.
+  instance. Each browser instance tags its payloads with a per-instance 64-bit
+  random nonce (`File.from_transfer_payload()` rejects payloads from another
+  browser instance or Worker with
+  `"File transfer payload belongs to another browser instance"`). Attempting to
+  transfer a browser `File` across `titan.thread` Workers fails
+  non-destructively (`"cannot transfer a browser File across threads"`) before
+  detaching, leaving the source `File` open and usable. During Lua-state close,
+  open descriptors are retired synchronously without suspending, and any pending
+  durable flush finishes before instance disposal completes.

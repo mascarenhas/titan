@@ -374,7 +374,11 @@ publishes `<stem>.worker.mjs` and `<stem>.sqlite3.wasm` beside `<stem>.mjs`.
   `lua.new()` states within the same browser instance. In addition to open
   statements, active cursors, and in-flight operations, detachment rejects a
   connection with pending deferred statement cleanup from a prior finalizer
-  (`"connection has pending statement cleanup"`).
+  (`"connection has pending statement cleanup"`). Attempting to transfer a
+  browser `Connection` across `titan.thread` Workers fails non-destructively
+  before detaching with `sqlite3.Error`
+  (`"cannot transfer a browser SQLite Connection across threads"`, operation
+  `"to_transfer_payload"`), leaving the source connection open and usable.
 - **Browser frame limits:** Single requests and replies are bounded to **64
   MiB**, SQL strings and database paths to **16 MiB**, individual `TEXT` or
   `BLOB` cells to **32 MiB**, bound parameters to **32,766**, open connections

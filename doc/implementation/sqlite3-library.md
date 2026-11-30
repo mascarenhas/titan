@@ -294,11 +294,15 @@ reactor hosted by the storage worker.
   statements are opaque generation-tagged 64-bit integer handles (`connId`,
   `stmtId`) tracked by the single per-instance lease ledger
   (`titanBrowserSql(storage)` in `titan-browser-sql.mjs`), whose `leases` map
-  maps each `connId` to its owning state. `Connection:to_transfer_payload()` and
-  `Connection.from_transfer_payload()` call synchronous `detach` and `adopt` on
-  `titan:sqlite3` carrying `(nonce, connId)` through protobuf; detachment
-  refuses closed connections, busy connections, active cursors, open
-  statements, or connections with pending deferred cleanup (`has_deferred()`).
+  maps each `connId` to its owning state. `Connection:to_transfer_payload()`
+  checks `transfer.is_cross_worker_encode()` first and raises `sqlite3.Error`
+  (`"cannot transfer a browser SQLite Connection across threads"`, operation
+  `"to_transfer_payload"`) non-destructively before detaching; for same-instance
+  `lua.new()` transfers, `to_transfer_payload()` and `from_transfer_payload()`
+  call synchronous `detach` and `adopt` on `titan:sqlite3` carrying
+  `(nonce, connId)` through protobuf, refusing closed connections, busy
+  connections, active cursors, open statements, or connections with pending
+  deferred cleanup (`has_deferred()`).
 * **Working directory coherence:** `database_path()` resolves relative database
   names against `os.cwd()` before `OP_OPEN` (checking `MAX_TEXT_BYTES` before
   concatenation). Every `request(frame)` also sends `working_directory()`
@@ -405,6 +409,7 @@ normal installed static-consumer child, with no rewritten provider or callback
 interposition. Focused ASan/UBSan runs use the instrumented bundled SQLite.
 Existing packaging specs verify private native archive linkage, thread mode,
 source/archive inventories, and installed dynamic/static consumption. On the
-browser target, `spec/stdlib/titan/sqlite3/` runs in the browser
-standard-library test suite alongside storage-worker reactor unit tests
+browser target, `spec/stdlib/titan/sqlite3/` (including
+`cross_worker_test.browser.titan`) runs in the browser standard-library test
+suite alongside storage-worker reactor unit tests
 (`spec/browser/vfs-unit.test.mjs`) and durable OPFS tests.

@@ -220,9 +220,12 @@ private header, declaration-only `titan/fs.browser.h`, declares:
 * `TITAN_WASM_IMPORT("titan_browser_vfs_retire_sync") int
   titan_browser_vfs_retire_sync(int32_t state, int32_t fd);` — synchronous
   descriptor retirement during Lua-state close (calling it also anchors the
-  browser storage runtime in every image that links `titan.fs`); and
+  browser storage runtime in every image that links `titan.fs`);
 * `realpath` and `getentropy`, which `wasi-libc` hides without X/Open or BSD
-  feature macros (which would arrive too late in generated C).
+  feature macros (which would arrive too late in generated C); and
+* a 4-line inline `titan_fs_browser_vfs_nonce_slot(void)` returning the
+  address of a per-Wasm-instance `static int64_t slot = 0` shared across
+  independent Lua states of one browser instance.
 
 All file reads, writes, metadata queries, directory scans (`scandir`),
 `realpath`, `pwd`, and `chdir` run directly via `wasi-libc` POSIX calls over
@@ -260,9 +263,18 @@ During Lua-state close (`titan_state_closing(L) ~= 0`), `finalize_file` and
 immediately and queues any required durable flush to complete before instance
 disposal finishes. Because `wasi-libc` and `uwasi` share one per-instance
 descriptor table, `File:to_transfer_payload()` and
-`File.from_transfer_payload()` transfer `(handle, excess)` across `lua.new()`
-states within the same browser instance using the same protobuf schema and
-`pending_operations == 0` guard as native targets.
+`File.from_transfer_payload()` transfer `(vfs_nonce(), handle, excess)` across
+`lua.new()` states within the same browser instance using a 3-field
+`file_transfer_fields` schema `(integer, integer, string)` and the same
+`pending_operations == 0` guard as native targets. `vfs_nonce()` in
+`fs.browser.titan` lazily populates the `titan_fs_browser_vfs_nonce_slot()`
+slot via `getentropy` (promoting a zero sample to `1`), and
+`File.from_transfer_payload()` rejects mismatched nonces from another browser
+instance or Worker (`"File transfer payload belongs to another browser
+instance"`). At entry, `File:to_transfer_payload()` checks
+`transfer.is_cross_worker_encode()` before detaching and raises
+`"cannot transfer a browser File across threads"` non-destructively so the
+source `File` stays open and usable.
 
 ## Tests
 
@@ -277,5 +289,6 @@ are pending). `test_lua_close_closes_open_files` closes independent states
 holding a parked Task's File and an unclosed File and counts the process's
 open descriptors. Schema fixtures keep the File, Stat and Watcher declarations
 and the canonical `async.OperationError` owner. The portable 27-member subset
-also runs in the browser standard-library test suite alongside browser storage
-and durable OPFS tests.
+also runs in the browser standard-library test suite alongside browser storage,
+durable OPFS, and cross-worker rejection tests
+(`spec/stdlib/titan/fs/tests/cross_worker_test.browser.titan`).

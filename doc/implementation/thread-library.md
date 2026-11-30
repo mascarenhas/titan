@@ -4,26 +4,12 @@ The user-facing contract is in the
 [thread standard-library chapter](../language/standard-library-thread.md).
 `titan.thread` is a folder ensemble under `titan/thread/`:
 
-- `thread.native.titan`: folder main; public `Error` and `ThreadStatus`; the intrusive
-  waiter queue (`waiter_enqueue`, `waiter_unlink`, `waiter_wake_one`,
-  `waiter_wake_all`); packet helpers (`value_to_thread_message`,
-  `thread_message_discard`); the public C-ABI endpoint callbacks
-  (`channel_retain_sender_native`, `channel_retain_receiver_native`,
-  `channel_release_sender_native`, `channel_release_receiver_native`); and the
-  C-only channel drain and destroy helpers.
-- `channel.titan`: `Sender<|T|>`, `Receiver<|T|>`, `ReceiveResult<|T|>`,
-  `channel`, cloning, endpoint finalizers, the registered resource capability
-  (`register_channel_resources` and its accessors and constructors), the
-  endpoint transfer hooks, and the wait registrars.
-- `spawn.titan`: `Thread<|R|>`, `spawn` through `spawn_five`, worker bootstrap,
-  cancellation, `Thread:join()`, the native-retirement callbacks and the
-  `Thread:task()` proxy.
-- `group.titan`: `Group`, `group`, membership, admission queues and
-  `Group:wait()`.
-- `native.h`: `titan_thread_message` (an alias of `titan_async_message`),
-  `titan_thread_waiter`, the automatic `titan_thread_channel_wait` and
-  `titan_thread_join_wait` cells, `titan_thread_waiter_queue`,
-  `titan_thread_channel` and `titan_thread_control`.
+- `thread.native.titan` / `thread.browser.titan`: target-specific folder mains; public `Error` and `ThreadStatus`; on native, the intrusive waiter queue (`waiter_enqueue`, `waiter_unlink`, `waiter_wake_one`, `waiter_wake_all`), packet helpers (`value_to_thread_message`, `thread_message_discard`), public C-ABI endpoint callbacks (`channel_retain_sender_native`, `channel_retain_receiver_native`, `channel_release_sender_native`, `channel_release_receiver_native`), and C-only channel drain/destroy helpers; on browser, `POISONED_ERROR`, `thread_cap_key` initialization, `titan:thread` `WaitHub` suspension (`await_thread_wait`), and error formatting.
+- `channel.native.titan` / `channel.browser.titan`: `Sender<|T|>`, `Receiver<|T|>`, `ReceiveResult<|T|>`, `channel`, cloning, endpoint finalizers, the registered resource capability (`register_channel_resources` and its accessors/constructors), endpoint transfer hooks, and wait registrars (on browser, backed by `env.titan_browser_thread_channel_*` and `transfer.register_cross_worker_provider`).
+- `spawn.native.titan` / `spawn.browser.titan`: `Thread<|R|>`, `spawn` through `spawn_five`, worker bootstrap, cancellation, `Thread:join()`, native-retirement callbacks, and the `Thread:task()` proxy.
+- `wire.browser.titan`: browser-only `TWP\x02` wire packet codec and strictly `ffi.malloc`-owned ingress helpers.
+- `group.titan`: shared across native and browser — `Group`, `group`, membership, admission queues, and `Group:wait()`.
+- `native.h` / `browser.h`: native C structs (`titan_thread_message`, `titan_thread_waiter`, `titan_thread_channel`, `titan_thread_control`) and browser wire/status constants plus the 14 `TITAN_WASM_IMPORT("titan_browser_thread_*")` declarations.
 
 ## Layering and cross-thread primitives
 
@@ -524,3 +510,26 @@ an admitted child; the same `Thread` and slot persist across setup failures.
     new listeners) or installs another listener. Listeners check
     `active_threads[spawned] == nil`, so two partial registrations cannot retire
     a member twice or reinsert it.
+
+## Browser implementation
+
+On `--target browser`, `titan.thread` compiles `thread.browser.titan`, `channel.browser.titan`, `spawn.browser.titan`, `wire.browser.titan`, shared `group.titan`, and `browser.h` with **zero** authored runtime `.c` files, `TITAN_ABI_VERSION = "2"` unchanged, and `lua-5.5.1` untouched. `register_thread_bootstrap()` in `spawn.browser.titan` makes five `lua_*` calls (`lua_gettop`, `lua_settop`, `lua_checkstack`, `lua_pushtvalue`, `lua_setfield`) to install `child_thread_bootstrap` at `LUA_REGISTRYINDEX["_TITAN_THREAD_BOOTSTRAP"]`, which the generated `titan_browser_thread_entry` invokes inside each child Worker.
+
+### `TWP\x02` wire framing and malloc-owned ingress
+
+Cross-worker messages cannot carry raw pointers between independent Wasm linear memories. `wire.browser.titan` encodes each `titan_async_message` from `transfer.encode_cross_worker_message` into a 4-byte-aligned, `ffi.malloc`-owned `TWP\x02` (`TITAN_BROWSER_THREAD_WIRE_MAGIC = 0x54575002U`) packet carrying a 40-byte header (magic, message kind, extra flags, the first 8 bytes of `titan_browser_trace_identity()`, 64-bit scalar/ordinal bits, payload/name/module/resource counts), the concatenated byte slices, and a 4-byte-aligned attachment table encoding `(chanOff | kind)` pairs.
+
+- **Strictly `ffi.malloc`-owned ingress:** `channel_try_recv_alloc` (`channel.browser.titan`) and `take_ctrl_alloc` (`spawn.browser.titan`) allocate a `256`-byte initial `ffi.malloc` buffer and retry on `TITAN_BROWSER_THREAD_NEED_CAP` up to `TITAN_BROWSER_THREAD_MAX_RESIZE_RETRIES = 64` times, growing to the host-reported `needed` length. `discard_wire_packet` frees the buffer after releasing any unclaimed channel attachment offsets and is **never** passed a stack or borrowed buffer.
+- **No Wasm calls under SAB locks:** Every `env.titan_browser_thread_*` import copies guest bytes strictly outside SAB spinlocks (staging blocks before acquiring locks on egress, and copying out + updating realm leases after `releaseLock()` succeeds on ingress).
+- **Guest trace OOM propagation:** When `pack_trace_report_alloc` fails to allocate on a child failure path, `commit_outcome` sets `TITAN_BROWSER_THREAD_TRACE_OOM_BIT = 1U` in `reason_kind`, which `titan_browser_thread_complete` latches into `FLAG_TRACE_OOM` (`128`); `titan_browser_thread_take_outcome` then synthesizes `"[traceback omitted: out of memory]"` for `part == 1`.
+
+### Host runtime (`titan-browser-thread.mjs`)
+
+`titan-browser-thread.mjs` is embedded into `<stem>.mjs` only when the post-`wasm-opt` import section contains `env.titan_browser_thread_*` (`0 B` otherwise; see [browser link-gating](browser-target.md#the-browser-thread-runtime)):
+
+- **Growable `SharedArrayBuffer` arena and fixed superblock:** Root allocates one growable `SharedArrayBuffer` (`INITIAL_ARENA_BYTES = 262144`, probing `256`, `128`, `64`, `32 MiB` max reservations) with 25 power-of-two size classes (`16 B .. 256 MiB`) and a fixed 256-byte superblock (`THREAD_MAGIC = "TTH1"`, `SUPER_POISON_CODE_IDX`, `SUPER_POISON_SEQ_IDX`, `SUPER_ALLOC_LOCK_IDX`, `SUPER_BUMP_OFF_IDX`, `SUPER_COMMITTED_IDX`, `SUPER_MAX_BYTES_IDX`, `SUPER_NEXT_WORKER_IDX`, free-list heads, 32-byte local `image.identity` SHA-256 at byte offset `160`, and an 8-byte random per-instance nonce at offset `192`). Every child Worker authenticates magic, poison word, local SHA-256, and nonce in `verifyWorkerSuperblock` before entering Wasm or reading any dynamic SAB offset.
+- **Capability-authenticated `titan:thread` binding:** Each instance generates a 128-bit `capKey` (read by `titan.thread` via `ACT_GET_CAP_KEY`). `set_spawn_env` validates only the 16-byte `capKey`; `wait_send`, `wait_recv`, `wait_finish`, `wait_retire`, and `cancel` additionally enforce exact non-wrapping u32 offsets (`isExactU32`) and kind-typed realm leases (`channelLeases` `{s, r}`, `controlLeases`, or `ownCtrl` for child `cancel`).
+- **Unified poison and ownership boundary:** Spinlocks bound contention to `DEFAULT_SPIN_TIMEOUT_MS = 250` ms (`acquireLock` abandons with `POISON_SPIN_TIMEOUT = 1`). `releaseLock(lockWordIdx)` returns `boolean` (`false` if poison was observed before unlock) and gates every post-unlock `Atomics.notify`, guest copy, lease mutation, and `RC_OK` return. `withLock` escalates exceptions under lock to F2 (`abandonDomain(POISON_HOST_FAULT)`), and `runCriticalOwnership` wraps every irreversible packet/lease/worklist/WaitHub/teardown transition so unexpected host exceptions escalate immediately to F2 rather than leaking or appearing as F1.
+- **Iterative channel release worklist:** `processChannelReleases(pending)` and `drainChannelInto(ch, pending)` release endpoints and drain arbitrarily deep chains of nested channel-carrying packets iteratively without JS recursion, keeping `CH_RECEIVERS === 1` pinned during last-receiver drain.
+- **`WaitHub`:** Maintains at most one physical `Atomics.waitAsync` `.then` per `(realm, futexByteOffset)` with an O(1)-removable `Set` of detachable subscribers, pins the target (`CH_WAITER_PINS` or `CT_REFCOUNT`) before unlocking, uses `Atomics.notify(..., Infinity)` on state transitions, and settles all local subscribers on F2 poison (`settleAllPoisoned()`) without touching any dynamic SAB word.
+- **Pre-armed retirement and F1/F2 abandonment:** Each `spawn*` starts one fresh module Worker (Worker pooling is OFF; `bootWorker(create)` self-boots from `image.moduleUrl` with `workerData.__titanThreadWorker` on Node or `name === "__titan_thread_worker__"` in browsers). `Thread:task()` binds `async.prepare_native_retirement` backed by the spawning realm's JS-local `RetirementGate` (`retirementGates` map—Root's for top-level spawns, or the spawning child Worker's gate watching `CT_RETIRE_SEQ` through `WaitHub` for nested spawns) and calls `ExternalWait:allow_terminal_abandonment(TITAN_BROWSER_THREAD_RETIRE_ABANDONED /* -1073741824 */, "thread: shared memory domain poisoned")`. In-guest traps and Titan errors (F1) fail only that child and retire its Worker cleanly; spin timeout (`POISON_SPIN_TIMEOUT = 1`), abrupt post-start Worker loss (`POISON_WORKER_LOSS = 2`), `dispose({ force: true })` (`POISON_FORCE_DISPOSE = 3`), or critical host faults (`POISON_HOST_FAULT = 4`) trigger F2 domain abandonment, terminating all live Workers and waking every waiter and `RetirementGate` with `POISONED_ERROR` (`"thread: shared memory domain poisoned"`) while touching zero dynamic SAB state.

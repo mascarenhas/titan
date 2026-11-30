@@ -333,7 +333,7 @@ All paths live under `ROCKS_TREE` (`PREFIX` in the default layout):
 
 Optional browser installs add `lib/browser/` (`liblua.a`, headers, build
 record) and `lib/titan-browser/0.6/` (browser runtime, loader, storage
-worker, SQLite service, runner, and 23-module browser standard library), kept
+worker, SQLite service, runner, and 24-module browser standard library), kept
 separate from `lib/titan/0.6/`.
 
 ## How Titan finds its installation

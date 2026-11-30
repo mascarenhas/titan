@@ -391,8 +391,9 @@ Binding names starting with `titan:` are reserved for the browser SDK (passing
 a `titan:` key in `create({ bindings })` throws `TypeError`). Application code
 should use [`timer`](standard-library-timer.md#on-the-browser),
 [`os`](standard-library-os.md#browser-parent-streams),
-[`http`](standard-library-http.md#on-the-browser), and
-[`websocket`](standard-library-websocket.md#on-the-browser) directly.
+[`http`](standard-library-http.md#on-the-browser),
+[`websocket`](standard-library-websocket.md#on-the-browser), and
+[`thread`](standard-library-thread.md#on-the-browser) directly.
 
 | Name | Form | Behavior |
 | --- | --- | --- |
@@ -405,6 +406,7 @@ should use [`timer`](standard-library-timer.md#on-the-browser),
 | `titan:fetch` | `call` (`has-cache`, `new`, `close`); `start` (`open`, `read`) | Host `fetch` session with `AbortController`, NUL-delimited header pack, and streamed body chunks. |
 | `titan:websocket` | `listen` (`connect`); `call` (`take`, `buffered`, `send`, `close`) | Host `WebSocket` lifecycle (`open`, `text`, `binary`, `close`), message extraction, and send/close. |
 | `titan:process` | `start` (`create`); `listen` (`attach`); `call` (`write`, `in_eof`, `credit`, `rclose`, `is_running`, `kill`, `abort`) | Browser virtual-process runtime (`create({ processes })`), present only when the image links `os.spawn` or `lua`. |
+| `titan:thread` | `call` (`set_spawn_env`); `start` (`wait_send`, `wait_recv`, `wait_finish`, `wait_retire`); `listen` (`cancel`) | Browser thread runtime (`SharedArrayBuffer` WaitHub and spawn environment handoff, authenticated by per-instance 128-bit capability key), present only when the image links `titan.thread`. |
 
 Output requests have no host cancellation: cancelling or closing withdraws
 callbacks without cancelling already-admitted bytes

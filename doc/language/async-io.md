@@ -2,7 +2,7 @@
 
 The `async` module provides Titan's cooperative single-loop Task scheduler, cancellation, fixed-arity Task combinators, same-state channels, callback adapters, and cross-state mailboxes. Import it in Titan with `local async = import "async"` or load it in Lua with `require "titan.async"`.
 
-**Target availability:** Native & Browser (subset; libuv loop access, `await_*_with`, `await_cancellable*`, `run_foreign`, external waits, `version`, and `Receiver` are native-only — see [On the browser](#the-browser-target)).
+**Target availability:** Native & Browser (subset; libuv loop access, `await_*_with`, `await_cancellable*`, `run_foreign`, `prepare_external_wait`, `ExternalWait:wait`, `wait_external*`, `version`, and `Receiver` are native-only — see [On the browser](#the-browser-target)).
 
 For a walkthrough of Tasks, timers, channels, threads, and coroutines together, see [Concurrency: Tasks, Channels, and Threads](concurrency.md).
 
@@ -566,7 +566,7 @@ end
 
 ### External waits
 
-*(Native only; `ExternalWait` exists on the browser solely as an opaque type.)*
+*(Native & Browser for `ExternalWait`, `prepare_native_retirement`, `ExternalWait:wait_cleanup`, `ExternalWait:close`, and `ExternalWait:allow_terminal_abandonment`; `prepare_external_wait`, `ExternalWait:wait`, and `wait_external*` are native-only.)*
 
 ```text
 record ExternalWait
@@ -583,6 +583,7 @@ function prepare_native_retirement(
 function ExternalWait:wait()
 function ExternalWait:wait_cleanup()
 function ExternalWait:close()
+function ExternalWait:allow_terminal_abandonment(code: integer, message: string)
 
 function wait_external(
     register_fn: function (foreign *void): boolean,
@@ -617,6 +618,8 @@ Cross-thread adapters (such as `thread.channel` and `Thread:join()`) suspend Tas
 - **Binding and rollback:** `run_with_cleanup` validates that the capability is live, unused, same-Runtime, and unbound, then arms the barrier before exposing the Task (`0` from `register_fn` must retire immediately, or `"native retirement is not complete"` raises). Admission failures roll back cleanly (`OperationError` with `"async.native_retirement.activate"`, `"async.native_retirement.register"`, or `"async.native_retirement.retire"`) without retiring the caller's domain resource.
 - **Optional cleanup attachment:** Calling `:wait_cleanup()` outside the bound Task's cleanup raises `"native retirement is not bound to a cleanup Task"` or `"external wait is reserved for its Task cleanup"`. Calling `:close()` from cleanup closes only the user view while the Task keeps the barrier until retirement.
 - **Terminal publication and driver retry:** Pending Task outcomes and terminal listeners wait until both the Task root and native retirement complete. A negative `retire_fn` status on an admitted barrier escapes `async.loop()` as `OperationError` (`"async.native_retirement.retire"`) while keeping the Task, barrier, and Runtime intact; calling `async.loop()` again retries retirement once before blocking.
+- **Browser `prepare_native_retirement`:** On `--target browser`, `register_fn(context, target)` receives a pointer to `titan_browser_identity` naming the pre-pinned wake callable, following the same `0` (ready), `1` (linked), or negative-status contract and pre-armed retirement barrier rules.
+- **Opt-in terminal abandonment (`ExternalWait:allow_terminal_abandonment(code, message)`):** Available on both native and browser targets for transports whose shared domain can be permanently abandoned (such as browser `titan.thread`). Call it on an unused, unbound, unarmed native-retirement `ExternalWait` (`"terminal abandonment requires an unused, unbound native retirement barrier"` otherwise) with a negative 32-bit signed integer `code` (`-2147483648 <= code < 0`, `"terminal abandonment code must be a negative 32-bit integer"`) and a non-empty `message` (`"terminal abandonment message must not be empty"`). If `register_fn` or `retire_fn` returns `code`, the barrier transitions to terminal abandonment and publishes `message` as the Task's failure instead of remaining pending for retry. Barriers that do not opt in retain the default retryable `OperationError` (`"async.native_retirement.retire"`) behavior for every negative status.
 
 ## Persistent callback subscriptions
 
@@ -802,7 +805,7 @@ A `Receiver` is a **lossy, coalescing single-slot mailbox** in one Lua state tha
 
 `async` runs on the [browser target](browser-target.md) with Tasks, cancellation, `await` / `await_cleanup`, `suspend` / `ResumeToken`, combinators, bounded channels, string streams, subscriptions, close listeners, and `request_exit`.
 
-The native-only members are absent on the browser: `current_loop`, `await_with`, `await_cleanup_with`, `await_cancellable_with`, `await_cancellable`, `run_foreign`, `prepare_external_wait`, `prepare_native_retirement`, `wait_external`, `wait_external_cleanup`, `wait_external_native`, `version`, `Receiver`, `receiver`, and `send`. `ExternalWait` remains type-only (so `run_with_cleanup`'s `final_wait` is always `nil`), and `Completion` keeps its methods though no browser API constructs one. Initializing `async` on the browser changes no signal disposition.
+The native-only members are absent on the browser: `current_loop`, `await_with`, `await_cleanup_with`, `await_cancellable_with`, `await_cancellable`, `run_foreign`, `prepare_external_wait`, `ExternalWait:wait`, `wait_external`, `wait_external_cleanup`, `wait_external_native`, `version`, `Receiver`, `receiver`, and `send`. `prepare_native_retirement` and `ExternalWait` (`wait_cleanup`, `close`, and `allow_terminal_abandonment`) are implemented on the browser (so `run_with_cleanup`'s `final_wait` works on both targets); `Completion` remains type-only. Initializing `async` on the browser changes no signal disposition.
 
 ### The browser driver
 
