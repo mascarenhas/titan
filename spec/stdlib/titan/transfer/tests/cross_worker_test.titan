@@ -1,0 +1,636 @@
+-- Cross-worker provider inversion, scoped encode guards, and recursive
+-- TransferValue wire transcoding (ARCH-4, ARCH-5, ARCH-8).
+local cw_protobuf = import "protobuf"
+local cw_reflect = import "reflect"
+
+
+local foreign function cw_allowed_retain(resource: *void)
+  const cell = resource as *int
+  cell[0] = cell[0] + 1
+end
+
+local foreign function cw_allowed_release(resource: *void)
+  const cell = resource as *int
+  cell[0] = cell[0] - 1
+end
+
+local foreign function cw_blocked_retain(resource: *void)
+  const cell = resource as *int
+  cell[0] = cell[0] + 1
+end
+
+local foreign function cw_blocked_release(resource: *void)
+  const cell = resource as *int
+  cell[0] = cell[0] - 1
+end
+
+local foreign function cw_dummy_cfunc(_state: *lua_State): int
+  return 0
+end
+
+local function cw_set_preload(name: string, loader: (function (): value)?)
+  const top = ffi.lua_gettop(L)
+  defer ffi.lua_settop(L, top)
+  ffi.lua_pushstring(L, ffi.LUA_PRELOAD_TABLE)
+  ffi.lua_rawget(L, ffi.LUA_REGISTRYINDEX)
+  ffi.lua_pushlstring(L, name, #name as foreign size_t)
+  if loader == nil then
+    ffi.lua_pushnil(L)
+  else
+    ffi.lua_pushtvalue(L, loader as value)
+  end
+  ffi.lua_rawset(L, -3)
+end
+
+record CwItemsRec
+  const values: {integer}
+end
+
+union CwSwitchUnion
+  items({integer})
+  empty()
+  closures({transfer.TransferValue})
+end
+
+record CwHandleAndPolicyBox
+  const handle: CwAllowedHandle
+  const policy: transfer.TransferValue
+end
+
+local cw_outer_probe_fn: (function (): ())? = nil
+
+record CwOuterDecodeTrigger
+  local const handle: CwAllowedHandle
+end
+
+function CwOuterDecodeTrigger.new(handle: CwAllowedHandle): CwOuterDecodeTrigger
+  return { handle = handle }
+end
+
+function CwOuterDecodeTrigger:to_transfer_payload(): string
+  return transfer.attach_resource(
+      self.handle.cell, cw_allowed_retain, cw_allowed_release)
+end
+
+function CwOuterDecodeTrigger.from_transfer_payload(payload: string): CwOuterDecodeTrigger
+  const probe? = cw_outer_probe_fn
+  if probe ~= nil then probe() end
+  return { handle = CwAllowedHandle(transfer.claim_resource(payload, cw_allowed_release)) }
+end
+
+record CwAllowedHandle
+  local const cell: foreign *void
+end
+
+record CwBlockedHandle
+  local const cell: foreign *void
+end
+
+record CwPolicyBox
+  const tag: string
+  const policy: transfer.TransferValue
+end
+
+union CwPolicyUnion
+  plain(integer)
+  wrapped(transfer.TransferValue)
+end
+
+record CwPolicyArrayBox
+  const items: {transfer.TransferValue}
+end
+
+record CwDynamicBox
+  const payload: value
+end
+
+record CwForeignPtrRecord
+  const ptr: foreign *void
+end
+
+record CwOptionalPtrRecord
+  const ptr: (foreign *void)?
+end
+
+record CwForeignStructPtrRecord
+  const resource: foreign titan_transfer_resource
+end
+
+record CwCombinedAllowedAndPtr
+  const handle: CwAllowedHandle
+  const ptr: foreign *void
+end
+
+local cw_hook_encode_calls = 0
+local cw_hook_decode_calls = 0
+local cw_hook_saw_cross_worker = false
+
+record CwHookRecord
+  local const value: integer
+end
+
+function CwHookRecord.new(val: integer): CwHookRecord
+  return { value = val }
+end
+
+function CwHookRecord:to_transfer_payload(): string
+  cw_hook_encode_calls = cw_hook_encode_calls + 1
+  cw_hook_saw_cross_worker = transfer.is_cross_worker_encode()
+  return cw_protobuf.serialize_fields({cw_reflect.Type.is_integer()}, self.value)
+end
+
+function CwHookRecord.from_transfer_payload(payload: string): CwHookRecord
+  cw_hook_decode_calls = cw_hook_decode_calls + 1
+  const val: integer = cw_protobuf.deserialize_fields(payload, {cw_reflect.Type.is_integer()})
+  return { value = val }
+end
+
+local function cw_roundtrip(candidate: value): value
+  local raw = transfer.encode_cross_worker_message(candidate)
+  defer transfer.discard_message(raw)
+  return transfer.decode_cross_worker_message(raw)
+end
+
+local function cw_register_handles(allowed_cell: foreign *void, blocked_cell: foreign *void)
+  transfer.register_resource(CwAllowedHandle(allowed_cell),
+    function (candidate: value): foreign *void
+      const h: CwAllowedHandle = candidate
+      return h.cell
+    end,
+    cw_allowed_retain, cw_allowed_release,
+    function (context: value, data: foreign const *void, length: integer): value
+      return CwAllowedHandle(
+        transfer.claim_registered_resource(context, data, length, cw_allowed_release))
+    end)
+  transfer.register_resource(CwBlockedHandle(blocked_cell),
+    function (candidate: value): foreign *void
+      const h: CwBlockedHandle = candidate
+      return h.cell
+    end,
+    cw_blocked_retain, cw_blocked_release,
+    function (context: value, data: foreign const *void, length: integer): value
+      return CwBlockedHandle(
+        transfer.claim_registered_resource(context, data, length, cw_blocked_release))
+    end)
+end
+
+local function cw_can_attach(release: foreign function(*void): void): integer
+  const allowed: foreign function(*void): void = cw_allowed_release
+  if release == allowed then return 0 end
+  return -1
+end
+
+local function cw_make_adder(base: integer): function (integer): integer
+  local acc = base
+  return function (delta: integer): integer
+    acc = acc + delta
+    return acc
+  end
+end
+
+local function cw_make_nested_closure(seed: integer): function (integer): integer
+  const inner = cw_make_adder(seed)
+  const captured_policy = transfer.TransferValue.from_value(cw_make_adder(seed * 10))
+  return function (x: integer): integer
+    const from_policy = captured_policy:to_value() as function (integer): integer
+    return inner(x) + from_policy(x)
+  end
+end
+
+function test_cross_worker_wire_policies(context: test.Context)
+  context:run("provider_inversion_checks_before_retain_and_tracks_scope",
+      function (_: test.Context)
+    const allowed_cell: owned int[] = foreign int.new_array(1)
+    const blocked_cell: owned int[] = foreign int.new_array(1)
+    allowed_cell[0] = 1
+    blocked_cell[0] = 1
+    cw_register_handles(allowed_cell as foreign *void, blocked_cell as foreign *void)
+    const saved_provider? = transfer.register_cross_worker_provider(nil)
+    defer transfer.register_cross_worker_provider(saved_provider)
+
+    -- Restoring a previously installed provider returns the exact previous handle.
+    const sentinel_provider = function (_: foreign function(*void): void): integer
+      return -1
+    end
+    transfer.register_cross_worker_provider(sentinel_provider)
+    const returned_prev? = transfer.register_cross_worker_provider(nil)
+    test.assert(returned_prev == sentinel_provider,
+        "register_cross_worker_provider did not return the previous provider")
+
+    test.assert(not transfer.is_cross_worker_encode(),
+        "is_cross_worker_encode was true outside an encode scope")
+
+    -- Ordinary encode_message leaves is_cross_worker_encode false.
+    cw_hook_saw_cross_worker = true
+    local ordinary = transfer.encode_message(CwHookRecord(7))
+    defer transfer.discard_message(ordinary)
+    test.assert(not cw_hook_saw_cross_worker,
+        "ordinary encode_message reported cross-worker encode")
+    const ordinary_out: CwHookRecord = transfer.decode_message(ordinary)
+    test.assert(ordinary_out.value == 7)
+
+    -- Without a registered provider, even CwAllowedHandle is rejected before retain.
+    transfer.register_cross_worker_provider(nil)
+    support.assert_raises_contains(function ()
+      const raw = transfer.encode_cross_worker_message(
+          CwAllowedHandle(allowed_cell as foreign *void))
+      defer transfer.discard_message(raw)
+    end, "cannot attach a process-local native resource across browser threads")
+    test.assert(allowed_cell[0] == 1,
+        "rejected resource without provider invoked retain")
+    test.assert(not transfer.is_cross_worker_encode(),
+        "failed cross-worker encode leaked scope")
+
+    -- With provider registered, blocked resources are rejected BEFORE retain.
+    transfer.register_cross_worker_provider(cw_can_attach)
+    support.assert_raises_contains(function ()
+      const raw = transfer.encode_cross_worker_message(
+          CwBlockedHandle(blocked_cell as foreign *void))
+      defer transfer.discard_message(raw)
+    end, "cannot attach a process-local native resource across browser threads")
+    test.assert(blocked_cell[0] == 1,
+        "provider-rejected resource invoked retain")
+
+    -- Allowed resources retain on encode, claim on decode, and release cleanly.
+    const restored: CwAllowedHandle =
+      cw_roundtrip(CwAllowedHandle(allowed_cell as foreign *void))
+    test.assert(restored.cell == allowed_cell as foreign *void and allowed_cell[0] == 2)
+    cw_allowed_release(restored.cell)
+    test.assert(allowed_cell[0] == 1)
+
+    -- If a sibling foreign pointer fails transcoding AFTER an allowed resource
+    -- was retained, discard_message releases the retained resource cleanly.
+    support.assert_raises_contains(function ()
+      const raw = transfer.encode_cross_worker_message(
+          CwCombinedAllowedAndPtr(
+            CwAllowedHandle(allowed_cell as foreign *void),
+            allowed_cell as foreign *void))
+      defer transfer.discard_message(raw)
+    end, "cannot transfer a foreign pointer across browser threads")
+    test.assert(allowed_cell[0] == 1,
+        "failed cross-worker transcode leaked an already-retained resource")
+
+    -- Custom hooks observe is_cross_worker_encode() == true during live encode,
+    -- and opaque pre-encoded is_record_payload passes through without re-invoking hooks.
+    cw_hook_saw_cross_worker = false
+    const before_enc = cw_hook_encode_calls
+    const before_dec = cw_hook_decode_calls
+    const hook_out: CwHookRecord = cw_roundtrip(CwHookRecord(42))
+    test.assert(cw_hook_saw_cross_worker and hook_out.value == 42 and
+        cw_hook_encode_calls == before_enc + 1 and
+        cw_hook_decode_calls == before_dec + 1)
+    test.assert(not transfer.is_cross_worker_encode(),
+        "cross-worker scope stayed active after encode returned")
+
+    const pre_hook = transfer.TransferValue.from_value(CwHookRecord(99))
+    const enc_after_pre = cw_hook_encode_calls
+    const dec_after_pre = cw_hook_decode_calls
+    local raw_pre = transfer.encode_cross_worker_message(pre_hook)
+    defer transfer.discard_message(raw_pre)
+    test.assert(cw_hook_encode_calls == enc_after_pre and
+        cw_hook_decode_calls == dec_after_pre,
+        "pre-encoded is_record_payload invoked hooks during wire transcoding")
+    const pre_out: CwHookRecord = transfer.decode_cross_worker_message(raw_pre)
+    test.assert(pre_out.value == 99 and cw_hook_decode_calls == dec_after_pre + 1)
+  end)
+
+  context:run("recursive_closure_ordinal_transcoding_and_tamper_rejection",
+      function (_: test.Context)
+    -- Live closure: root message uses ordinal in integer with entry == nil.
+    const adder = cw_make_adder(10)
+    local raw = transfer.encode_cross_worker_message(adder)
+    defer transfer.discard_message(raw)
+    const msg = raw as foreign *titan_async_message
+    test.assert(msg.kind == ffi.TITAN_ASYNC_MESSAGE_CLOSURE and
+        msg.entry == nil and msg.integer >= 0,
+        "cross-worker closure packet did not use position-independent ordinal")
+    const decoded_adder = transfer.decode_cross_worker_message(raw) as function (integer): integer
+    test.assert(decoded_adder(5) == 15 and decoded_adder(2) == 17 and adder(1) == 11,
+        "restored closure shared mutable cells or lost capture state")
+
+    -- Pre-snapshotted nested closures (direct capture + was_policy TransferValue capture).
+    const pre_nested = transfer.TransferValue.from_value(cw_make_nested_closure(3))
+    const restored_nested = cw_roundtrip(pre_nested) as function (integer): integer
+    test.assert(restored_nested(4) == (3 + 4) + (30 + 4),
+        "pre-snapshotted nested closure did not transcode recursively")
+
+    -- Pre-encoded TransferValue.is_closure inside record, union, Array, and dynamic value.
+    const box = CwPolicyBox("box", transfer.TransferValue.from_value(cw_make_adder(20)))
+    const pre_box = transfer.TransferValue.from_value(box)
+    const box_out: CwPolicyBox = cw_roundtrip(pre_box)
+    const box_fn = box_out.policy:to_value() as function (integer): integer
+    test.assert(box_out.tag == "box" and box_fn(7) == 27)
+
+    const uni = CwPolicyUnion.wrapped(transfer.TransferValue.from_value(cw_make_adder(50)))
+    const uni_out: CwPolicyUnion = cw_roundtrip(transfer.TransferValue.from_value(uni))
+    case uni_out
+    when wrapped(p) then
+      const fn = p:to_value() as function (integer): integer
+      test.assert(fn(6) == 56)
+    else raise "wrong union variant"
+    end
+
+    const arr_box = CwPolicyArrayBox({
+      transfer.TransferValue.from_value(cw_make_adder(1)),
+      transfer.TransferValue.from_value(cw_make_adder(2)),
+    })
+    const arr_out: CwPolicyArrayBox = cw_roundtrip(transfer.TransferValue.from_value(arr_box))
+    test.assert((arr_out.items[1]:to_value() as function (integer): integer)(10) == 11 and
+        (arr_out.items[2]:to_value() as function (integer): integer)(10) == 12)
+
+    const dyn_box = CwDynamicBox(transfer.TransferValue.from_value(cw_make_adder(100)))
+    const dyn_out: CwDynamicBox = cw_roundtrip(transfer.TransferValue.from_value(dyn_box))
+    const dyn_policy: transfer.TransferValue = dyn_out.payload
+    test.assert((dyn_policy:to_value() as function (integer): integer)(5) == 105)
+
+    -- Out-of-bounds root closure ordinal is rejected before restoration.
+    local bad_raw = transfer.encode_cross_worker_message(cw_make_adder(1))
+    defer transfer.discard_message(bad_raw)
+    const bad_msg = bad_raw as foreign *titan_async_message
+    bad_msg.integer = 999999
+    local bad_err = ""
+    do
+      transfer.decode_cross_worker_message(bad_raw)
+    catch
+      if error is string then bad_err = error end
+    end
+    test.assert(bad_err == "closure transfer entry belongs to a different provider or is invalid"
+        and bad_raw == nil,
+        "out-of-bounds ordinal decode gave: " .. bad_err)
+
+    -- Forged untagged/out-of-bounds nested closure entry in raw packet is rejected.
+    local raw_untagged = transfer.encode_message(
+      CwPolicyBox("raw", transfer.TransferValue.from_value(cw_make_adder(1))))
+    defer transfer.discard_message(raw_untagged)
+    local untagged_err = ""
+    do
+      transfer.decode_cross_worker_message(raw_untagged)
+    catch
+      if error is string then untagged_err = error end
+    end
+    test.assert(untagged_err == "closure transfer entry belongs to a different provider or is invalid"
+        and raw_untagged == nil,
+        "untagged nested closure decode gave: " .. untagged_err)
+  end)
+
+  context:run("rejects_process_local_values_and_foreign_pointers_root_and_nested",
+      function (_: test.Context)
+    const cell: owned int[] = foreign int.new_array(1)
+    const ptr = cell as foreign *void
+
+    -- Root process-local TransferValue variants & scalars.
+    support.assert_raises_contains(function ()
+      cw_roundtrip(transfer.TransferValue.is_pointer(ptr))
+    end, "cannot transfer a process-local Lua state, C function, or pointer across browser threads")
+    support.assert_raises_contains(function ()
+      cw_roundtrip(transfer.TransferValue.is_lua_state(L))
+    end, "cannot transfer a process-local Lua state, C function, or pointer across browser threads")
+    support.assert_raises_contains(function ()
+      cw_roundtrip(transfer.TransferValue.is_function(cw_dummy_cfunc))
+    end, "cannot transfer a process-local Lua state, C function, or pointer across browser threads")
+    support.assert_raises_contains(function ()
+      cw_roundtrip(ptr as value)
+    end, "cannot transfer a process-local Lua state, C function, or pointer across browser threads")
+
+    -- Nested inside pre-encoded record, union, closure capture, foreign struct, and dynamic value.
+    support.assert_raises_contains(function ()
+      cw_roundtrip(transfer.TransferValue.from_value(CwForeignPtrRecord(ptr)))
+    end, "cannot transfer a foreign pointer across browser threads")
+    support.assert_raises_contains(function ()
+      cw_roundtrip(CwForeignPtrRecord(ptr))
+    end, "cannot transfer a foreign pointer across browser threads")
+    support.assert_raises_contains(function ()
+      cw_roundtrip(transfer.TransferValue.from_value(CwOptionalPtrRecord(ptr)))
+    end, "cannot transfer a foreign pointer across browser threads")
+
+    -- Absent optional foreign pointer IS allowed.
+    const opt_ok: CwOptionalPtrRecord = cw_roundtrip(
+      transfer.TransferValue.from_value(CwOptionalPtrRecord(nil)))
+    test.assert(opt_ok.ptr == nil)
+
+    -- Foreign struct containing a pointer field is rejected.
+    local raw_res = foreign titan_transfer_resource.new()
+    raw_res.resource = ptr
+    const struct_rec = CwForeignStructPtrRecord(raw_res)
+    support.assert_raises_contains(function ()
+      cw_roundtrip(transfer.TransferValue.from_value(struct_rec))
+    end, "cannot transfer a foreign pointer across browser threads")
+
+    -- Nested process-local TransferValue inside record / closure capture / dynamic value.
+    support.assert_raises_contains(function ()
+      cw_roundtrip(transfer.TransferValue.from_value(
+        CwPolicyBox("ptr", transfer.TransferValue.is_pointer(ptr))))
+    end, "cannot transfer a process-local Lua state, C function, or pointer across browser threads")
+    support.assert_raises_contains(function ()
+      cw_roundtrip(transfer.TransferValue.from_value(
+        CwDynamicBox(transfer.TransferValue.is_lua_state(L))))
+    end, "cannot transfer a process-local Lua state, C function, or pointer across browser threads")
+
+    const captures_ptr = function (): integer
+      if ptr ~= nil then return 1 end
+      return 0
+    end
+    support.assert_raises_contains(function ()
+      cw_roundtrip(transfer.TransferValue.from_value(captures_ptr))
+    end, "cannot transfer a process-local Lua state, C function, or pointer across browser threads")
+    support.assert_raises_contains(function ()
+      cw_roundtrip(captures_ptr)
+    end, "cannot transfer a process-local Lua state, C function, or pointer across browser threads")
+
+    -- Depth boundary matches TITAN_CODEC_DEPTH_LIMIT (128).
+    const ok_chain: TransferDepthNode = cw_roundtrip(
+      transfer.TransferValue.from_value(transfer_depth_chain(TRANSFER_ACCEPTED_DEPTH)))
+    test.assert(transfer_depth_length(ok_chain) == TRANSFER_ACCEPTED_DEPTH)
+    support.assert_raises_contains(function ()
+      cw_roundtrip(transfer_depth_policy(TRANSFER_DEPTH_LIMIT))
+    end, TRANSFER_DEPTH_ERROR)
+  end)
+
+  context:run("union_oneof_reset_drops_superseded_variant_and_merges_consecutive",
+      function (_: test.Context)
+    const mod = "transfer.tests"
+    const union_name = "transfer.tests.CwSwitchUnion"
+    const a1 = cw_protobuf.serialize(CwSwitchUnion.items({1, 2}))
+    const b = cw_protobuf.serialize(CwSwitchUnion.empty())
+    const a2 = cw_protobuf.serialize(CwSwitchUnion.items({3}))
+
+    -- Switched A([1,2]) -> B -> A([3]) must drop the superseded A([1,2]) and keep only [3].
+    const switched_out: CwSwitchUnion = cw_roundtrip(
+        transfer.TransferValue.is_union(mod, union_name, a1 .. b .. a2))
+    case switched_out
+    when items(list) then
+      test.assert(#list == 1 and list[1] == 3,
+          "switched union resurrected superseded A payload")
+    else raise "wrong switched union variant"
+    end
+
+    -- Consecutive A([1,2]) -> A([3]) with no switch merges in wire order to [1,2,3].
+    const merged_out: CwSwitchUnion = cw_roundtrip(
+        transfer.TransferValue.is_union(mod, union_name, a1 .. a2))
+    case merged_out
+    when items(list) then
+      test.assert(#list == 3 and list[1] == 1 and list[2] == 2 and list[3] == 3,
+          "consecutive union repeats did not merge")
+    else raise "wrong merged union variant"
+    end
+
+    -- Switched union with nested closures drops the superseded closure variant.
+    const c1 = cw_protobuf.serialize(
+        CwSwitchUnion.closures({transfer.TransferValue.from_value(cw_make_adder(10))}))
+    const c2 = cw_protobuf.serialize(
+        CwSwitchUnion.closures({transfer.TransferValue.from_value(cw_make_adder(20))}))
+    const switched_clos: CwSwitchUnion = cw_roundtrip(
+        transfer.TransferValue.is_union(mod, union_name, c1 .. b .. c2))
+    case switched_clos
+    when closures(list) then
+      test.assert(#list == 1, "switched closure union resurrected earlier closure")
+      const fn = list[1]:to_value() as function (integer): integer
+      test.assert(fn(5) == 25)
+    else raise "wrong switched closure union variant"
+    end
+
+    -- Switched TransferValue oneof inside a record: superseded is_pointer discarded,
+    -- and superseded is_record is not merged into a later is_record after a switch.
+    const cell: owned int[] = foreign int.new_array(1)
+    const ptr = cell as foreign *void
+    const tv_ptr = cw_protobuf.serialize(transfer.TransferValue.is_pointer(ptr))
+    const tv_int = cw_protobuf.serialize(transfer.TransferValue.is_integer(42))
+    const rec1_bytes = cw_protobuf.serialize(CwItemsRec({10, 20}))
+    const rec2_bytes = cw_protobuf.serialize(CwItemsRec({30}))
+    const tv_rec1 = cw_protobuf.serialize(
+        transfer.TransferValue.is_record(mod, "transfer.tests.CwItemsRec", rec1_bytes))
+    const tv_rec2 = cw_protobuf.serialize(
+        transfer.TransferValue.is_record(mod, "transfer.tests.CwItemsRec", rec2_bytes))
+
+    const box_fields: const {cw_reflect.Type} = {
+      cw_reflect.Type.is_string(),
+      cw_reflect.Type.is_string(),
+    }
+    -- Build wire bytes for CwPolicyBox with switched TransferValue payload in field 2.
+    const box_ptr_int_bytes = cw_protobuf.serialize_fields(box_fields, "ok", tv_ptr .. tv_int)
+    const box_ptr_int: CwPolicyBox = cw_roundtrip(
+        transfer.TransferValue.is_record(mod, "transfer.tests.CwPolicyBox", box_ptr_int_bytes))
+    test.assert(box_ptr_int.tag == "ok" and (box_ptr_int.policy:to_value() as integer) == 42,
+        "switched TransferValue did not discard superseded is_pointer")
+
+    const box_rec_switch_bytes =
+      cw_protobuf.serialize_fields(box_fields, "rec", tv_rec1 .. tv_int .. tv_rec2)
+    const box_rec_switch: CwPolicyBox = cw_roundtrip(
+        transfer.TransferValue.is_record(mod, "transfer.tests.CwPolicyBox", box_rec_switch_bytes))
+    const rec_out: CwItemsRec = box_rec_switch.policy:to_value()
+    test.assert(#rec_out.values == 1 and rec_out.values[1] == 30,
+        "switched TransferValue.is_record merged payload from superseded variant")
+
+    -- T1-9: TransferValue.is_nil unit-variant body framing is always validated,
+    -- both standalone and after a oneof switch, while valid unknown fields pass.
+    const tv_bad_nil = "\10\2\8\128"
+    const box_bad_nil_bytes = cw_protobuf.serialize_fields(box_fields, "bad-nil", tv_bad_nil)
+    const box_switch_bad_nil_bytes =
+      cw_protobuf.serialize_fields(box_fields, "switch-bad-nil", tv_int .. tv_bad_nil)
+    support.assert_raises_contains(function ()
+      cw_roundtrip(transfer.TransferValue.is_record(
+          mod, "transfer.tests.CwPolicyBox", box_bad_nil_bytes))
+    end, "protobuf: truncated varint")
+    support.assert_raises_contains(function ()
+      cw_roundtrip(transfer.TransferValue.is_record(
+          mod, "transfer.tests.CwPolicyBox", box_switch_bad_nil_bytes))
+    end, "protobuf: truncated varint")
+    -- Also reject malformed unit-variant body on the decode path directly.
+    local raw_switch_bad = transfer.encode_message(transfer.TransferValue.is_record(
+        mod, "transfer.tests.CwPolicyBox", box_switch_bad_nil_bytes))
+    defer transfer.discard_message(raw_switch_bad)
+    local bad_nil_dec_err = ""
+    do
+      transfer.decode_cross_worker_message(raw_switch_bad)
+    catch
+      if error is string then bad_nil_dec_err = error end
+    end
+    test.assert(bad_nil_dec_err == "protobuf: truncated varint" and raw_switch_bad == nil,
+        "malformed switched is_nil body was not rejected on decode: " .. bad_nil_dec_err)
+
+    -- Well-formed unknown field (field 99 varint 7) inside TransferValue.is_nil is valid.
+    const tv_unknown_nil = "\10\3\152\6\7"
+    const box_unk_nil_bytes = cw_protobuf.serialize_fields(box_fields, "unk-nil", tv_unknown_nil)
+    const box_unk_nil: CwPolicyBox = cw_roundtrip(transfer.TransferValue.is_record(
+        mod, "transfer.tests.CwPolicyBox", box_unk_nil_bytes))
+    test.assert(box_unk_nil.tag == "unk-nil" and box_unk_nil.policy:to_value() == nil,
+        "valid unknown field inside TransferValue.is_nil failed roundtrip")
+    const box_switch_unk_nil_bytes =
+      cw_protobuf.serialize_fields(box_fields, "switch-unk-nil", tv_int .. tv_unknown_nil)
+    const box_switch_unk_nil: CwPolicyBox = cw_roundtrip(transfer.TransferValue.is_record(
+        mod, "transfer.tests.CwPolicyBox", box_switch_unk_nil_bytes))
+    test.assert(box_switch_unk_nil.tag == "switch-unk-nil" and
+        box_switch_unk_nil.policy:to_value() == nil,
+        "switched TransferValue.is_nil with valid unknown field failed roundtrip")
+  end)
+
+  context:run("validation_masks_claim_authority_for_first_load_module_initializer",
+      function (_: test.Context)
+    const inner_cell: owned int[] = foreign int.new_array(1)
+    const outer_cell: owned int[] = foreign int.new_array(1)
+    inner_cell[0] = 1
+    outer_cell[0] = 1
+    cw_register_handles(inner_cell as foreign *void, outer_cell as foreign *void)
+    const saved_provider? = transfer.register_cross_worker_provider(cw_can_attach)
+    defer transfer.register_cross_worker_provider(saved_provider)
+
+    const probe_mod = "cw_test_validation_probe_mod"
+    local probe_ran = false
+    local probe_claim_err = ""
+    const idx0 = "\0\0\0\0"
+    cw_set_preload(probe_mod, function (): value
+      probe_ran = true
+      do
+        transfer.claim_resource(idx0, cw_allowed_release)
+      catch
+        if error is string then probe_claim_err = error end
+      end
+      return nil
+    end)
+    defer cw_set_preload(probe_mod, nil)
+
+    -- Build an invalid cross-worker packet carrying a real retained CwAllowedHandle
+    -- alongside a nested TransferValue.is_record targeting our unloaded probe module.
+    local pending_inner = transfer.encode_message(CwHandleAndPolicyBox(
+        CwAllowedHandle(inner_cell as foreign *void),
+        transfer.TransferValue.is_record(probe_mod, probe_mod .. ".Missing", "")))
+    defer transfer.discard_message(pending_inner)
+    test.assert(inner_cell[0] == 2, "setup did not retain inner attachment")
+
+    -- Run the invalid cross-worker decode INSIDE an active outer decode_message scope
+    -- (which itself holds a valid outer attachment) to prove validation BOTH withholds
+    -- the inner packet's claim authority AND masks any enclosing decode scope.
+    local outer_raw = transfer.encode_message(
+        CwOuterDecodeTrigger(CwAllowedHandle(outer_cell as foreign *void)))
+    defer transfer.discard_message(outer_raw)
+    test.assert(outer_cell[0] == 2, "setup did not retain outer attachment")
+
+    local nested_decode_failed = false
+    local nested_slot_cleared = false
+    cw_outer_probe_fn = function ()
+      local inner_slot = pending_inner
+      pending_inner = nil
+      defer transfer.discard_message(inner_slot)
+      do
+        transfer.decode_cross_worker_message(inner_slot)
+      catch
+        nested_decode_failed = true
+      end
+      nested_slot_cleared = inner_slot == nil
+    end
+    defer do cw_outer_probe_fn = nil end
+
+    const outer_out: CwOuterDecodeTrigger = transfer.decode_message(outer_raw)
+    test.assert(probe_ran, "validation did not invoke first-load module initializer")
+    test.assert(probe_claim_err == "transfer: resource claim requires a decode scope",
+        "module initializer observed claim authority during validation: " .. probe_claim_err)
+    test.assert(nested_decode_failed and nested_slot_cleared,
+        "invalid inner packet did not fail and consume its slot")
+    test.assert(inner_cell[0] == 1,
+        "invalid inner packet leaked or prematurely claimed its retained attachment")
+    test.assert(outer_out.handle.cell == outer_cell as foreign *void and outer_cell[0] == 2,
+        "enclosing outer decode scope was corrupted or claimed by validation")
+    cw_allowed_release(outer_out.handle.cell)
+    test.assert(outer_cell[0] == 1)
+  end)
+end

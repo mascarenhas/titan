@@ -457,7 +457,7 @@ A case for a browser-subset module belongs in an owner that the browser suite
 runs (`TITAN_STDLIB_BROWSER_TEST_ROOTS`), which imports only subset modules,
 owner-local support, and the portable `support.common`, `support.runtime`,
 and `support.async` helpers. A case that needs native Lua file or worker
-execution, `fs`, `thread`, a host command, or another native-only facility
+execution, `uv`, `net`, `ssl`, a host command, or another native-only facility
 goes to the module's native-only owner (`test.host_tests`, `reflect.lua_tests`,
 `json.lua_tests`, `protobuf.resource_tests`) or a `.native.titan` contributor,
 never to a browser copy. Express target facts (sizes, endianness, locale,

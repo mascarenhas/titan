@@ -24,7 +24,7 @@ TITAN_STDLIB_BROWSER_TEST_ROOTS := \
 # browser owners they cover every source under spec/stdlib/titan
 # (`scripts/check_browser_stdlib.lua lint-roots`).
 TITAN_STDLIB_BROWSER_ONLY_TEST_ROOTS := async.browser_tests browser.portable_tests \
-	browser.public_state_tests browser.tests http.browser_tests os.browser_tests websocket.browser_tests
+	browser.public_state_tests browser.tests http.browser_tests os.browser_tests thread.tests websocket.browser_tests
 TITAN_STDLIB_BROWSER_HELPER_ROOTS := async.browser_child browser.early_close browser.independent \
 	browser.public_state fs.test_support
 TITAN_STDLIB_NATIVE_HELPER_ROOTS := async.test_support coroutine.test_support \

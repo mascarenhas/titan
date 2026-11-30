@@ -395,9 +395,11 @@ JSON_TITAN_SOURCES := titan/json/json.titan titan/json/parser.titan \
 PROTOBUF_TITAN_SOURCES := titan/protobuf/protobuf.titan titan/protobuf/encoder.titan \
 	titan/protobuf/decoder.titan titan/protobuf/portable.titan titan/protobuf/schema.titan \
 	titan/protobuf/trace.titan
-THREAD_TITAN_SOURCES := titan/thread/thread.native.titan titan/thread/channel.titan \
-	titan/thread/group.titan titan/thread/spawn.titan
-THREAD_TITAN_HEADERS := titan/thread/native.h
+THREAD_TITAN_SOURCES := titan/thread/thread.native.titan titan/thread/thread.browser.titan \
+	titan/thread/channel.native.titan titan/thread/channel.browser.titan \
+	titan/thread/group.titan titan/thread/spawn.native.titan titan/thread/spawn.browser.titan \
+	titan/thread/wire.browser.titan
+THREAD_TITAN_HEADERS := titan/thread/native.h titan/thread/thread.browser.h
 STDLIB_MODULES := coroutine uv async timer io fs net ssl url http websocket os path peg string \
 	math lua iteration gc test reflect sqlite3 json protobuf transfer thread
 STDLIB_SOS     := $(addsuffix .so,$(STDLIB_MODULES))

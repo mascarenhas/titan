@@ -47,8 +47,8 @@ local EXPECTED_LPEGLABEL_SYMBOLS = {
 local EXPECTED_PROVIDER_MODULES = {
     "titan.async", "titan.browser", "titan.coroutine", "titan.fs", "titan.gc", "titan.http", "titan.io",
     "titan.iteration", "titan.json", "titan.lua", "titan.math", "titan.os", "titan.path", "titan.peg",
-    "titan.protobuf", "titan.reflect", "titan.sqlite3", "titan.string", "titan.test", "titan.timer",
-    "titan.transfer", "titan.url", "titan.websocket",
+    "titan.protobuf", "titan.reflect", "titan.sqlite3", "titan.string", "titan.test", "titan.thread",
+    "titan.timer", "titan.transfer", "titan.url", "titan.websocket",
 }
 
 local function contains(text, fragment)
@@ -182,6 +182,7 @@ describe("browser SDK layout, Make rules, and bootstrap", function()
             storage_worker = expected_bin .. "/titan-storage-worker.mjs",
             sqlite_service = expected_bin .. "/titan-sqlite3-service.wasm",
             process = expected_bin .. "/titan-browser-process.mjs",
+            threads = expected_bin .. "/titan-browser-thread.mjs",
             build_profile = expected_bin .. "/build-profile",
             lpeglabel = expected_bin .. "/libtitan-lpeglabel.a",
             provider = expected_bin .. "/titan.a",
@@ -208,7 +209,7 @@ describe("browser SDK layout, Make rules, and bootstrap", function()
         }
         local required_order = {
             "runtime", "factory", "loader", "runner", "runner_module", "node_worker", "page",
-            "vfs", "sql", "storage_worker", "sqlite_service", "process", "build_profile",
+            "vfs", "sql", "storage_worker", "sqlite_service", "process", "threads", "build_profile",
         }
         for _, key in ipairs(required_order) do
             local ok, err = browserlink.require_sdk({ io = fake_io }, descriptor, { prefix = root })
@@ -348,6 +349,52 @@ describe("browser SDK layout, Make rules, and bootstrap", function()
                 proc = { process = real_process }, all = { storage = real, process = real_process } }) do
             local module = assert(browserlink.embed(source("titan-wasm-factory.mjs"), source("titan-browser.mjs"),
                 level .. ".wasm", identity, spec.storage, spec.process))
+            local filename = paths.join(directory, level .. ".mjs")
+            assert(strategy:write_file(filename, module))
+            local checked = strategy:run({ info.node.path, "--check", filename }, { stderr_to_stdout = true })
+            assert.is_true(checked.ok, checked.output)
+        end
+
+        -- Thread runtime link-gating and embedding (zero bytes when unlinked,
+        -- zero companion .worker.mjs files, and compatible with storage/SQLite).
+        assert.is_false(browserlink.threads(env("titan_browser_complete", "titan_browser_vfs_linked",
+            "titan_browser_sql_retire_sync")))
+        assert.is_true(browserlink.threads(env("titan_browser_complete", "titan_browser_thread_channel_is_closed")))
+        assert.is_true(browserlink.threads(env("titan_browser_thread_spawn")))
+        assert.is_false(browserlink.threads({
+            { kind = 0, module = "wasi_snapshot_preview1", name = "titan_browser_thread_spawn" },
+            { kind = 3, module = "env", name = "titan_browser_thread_spawn" },
+        }))
+        local thread_src = "// threads\nexport function titanBrowserThreads(owner, image) { return image; }\n"
+        assert.is_nil(plain:find("titanBrowserThreads", 1, true))
+        assert.is_nil(plain:find("moduleUrl", 1, true))
+        local threaded = assert(browserlink.embed(factory, loader, "app.wasm", identity, nil, nil, thread_src))
+        contains(threaded, "\n// threads\nfunction titanBrowserThreads(owner, image) {")
+        contains(threaded, "directory,\n    threads: titanBrowserThreads, moduleUrl: import.meta.url});\n}\n" ..
+            "titanBrowserThreads.boot?.(create);\n")
+        assert.is_nil(threaded:find("worker.mjs", 1, true))
+        assert.is_nil(threaded:find("titanBrowserStorage", 1, true))
+        local sql_and_threads = assert(browserlink.embed(factory, loader, "app.wasm", identity,
+            { vfs = vfs, sql = sql, sqlite_sha256 = digest }, nil, thread_src))
+        assert.equal(digest, browserlink.embedded_sqlite_digest(sql_and_threads))
+        contains(sql_and_threads, "threads: titanBrowserThreads, moduleUrl: import.meta.url});\n}\n" ..
+            "titanBrowserThreads.boot?.(create);\n")
+        assert.same({ nil, "browser thread runtime has an unsupported module surface" },
+            { browserlink.embed(factory, loader, "app.wasm", identity, nil, nil, "import x from 'y';\n" .. thread_src) })
+        assert.same({ nil, "browser thread runtime has an unsupported module surface" },
+            { browserlink.embed(factory, loader, "app.wasm", identity, nil, nil, thread_src .. thread_src) })
+        assert.same({ nil, "browser thread runtime has an unsupported module surface" },
+            { browserlink.embed(factory, loader, "app.wasm", identity, nil, nil, 42) })
+        local real_threads = source("titan-browser-thread.mjs")
+        for level, combo in pairs({
+            threads = { storage = nil, process = nil, threads = real_threads },
+            proc_threads = { storage = nil, process = real_process, threads = real_threads },
+            vfs_threads = { storage = { vfs = real.vfs }, process = nil, threads = real_threads },
+            sql_threads = { storage = real, process = nil, threads = real_threads },
+            all_three = { storage = real, process = real_process, threads = real_threads },
+        }) do
+            local module = assert(browserlink.embed(source("titan-wasm-factory.mjs"), source("titan-browser.mjs"),
+                level .. ".wasm", identity, combo.storage, combo.process, combo.threads))
             local filename = paths.join(directory, level .. ".mjs")
             assert(strategy:write_file(filename, module))
             local checked = strategy:run({ info.node.path, "--check", filename }, { stderr_to_stdout = true })
@@ -1075,7 +1122,8 @@ end
         -- The storage runtime's sources are copied as they are; the SQLite
         -- service is the reviewed reactor, with SQLite nowhere else.
         for key, name in pairs({ vfs = "titan-browser-vfs.mjs", sql = "titan-browser-sql.mjs",
-                storage_worker = "titan-storage-worker.mjs", process = "titan-browser-process.mjs" }) do
+                storage_worker = "titan-storage-worker.mjs", process = "titan-browser-process.mjs",
+                threads = "titan-browser-thread.mjs" }) do
             assert.equal(assert(strategy:read_file(paths.join(repository, "titan-runtime/browser", name))),
                 assert(strategy:read_file(assets[key])), name)
         end
@@ -1223,7 +1271,8 @@ end
         end
         for _, key in ipairs({
             "runtime", "factory", "loader", "runner", "runner_module", "node_worker", "page",
-            "vfs", "sql", "storage_worker", "sqlite_service", "process", "build_profile", "lpeglabel", "provider",
+            "vfs", "sql", "storage_worker", "sqlite_service", "process", "threads",
+            "build_profile", "lpeglabel", "provider",
         }) do
             expected_digest_files[#expected_digest_files + 1] = assets[key]
         end
@@ -1536,6 +1585,109 @@ end
         result = run_image()
         assert.is_true(result.ok, result.output)
         assert.equal("sql again\n", result.output)
+    end)
+
+    it("gates browser thread runtime on post-wasm-opt imports with zero overhead for unlinked images", function()
+        local info, why = toolchain.require({ node = true, sdk = true })
+        if not info then pending(why) return end
+        local checks = dofile(paths.join(repository, "scripts/browser_stdlib.lua"))
+        local root = new_workspace("-browser-thread-gate")
+        local out = paths.join(root, "out")
+        local function write(name, text) assert(strategy:write_file(paths.join(root, name), text)) end
+        write("minimal.titan", "function main(args: {string}): integer\n  return #args\nend\n")
+        write("io_os.titan", 'local io = import "io"\nlocal os = import "os"\n\n' ..
+            'function main(args: {string}): integer\n  local v? = os.getenv("TITAN_PROBE")\n' ..
+            '  io.print(v or "ok", #args)\n  return 0\nend\n')
+        write("transfer_app.titan", 'local io = import "io"\nlocal transfer = import "transfer"\n\n' ..
+            'record Box\n  const n: integer\nend\n\n' ..
+            'function main(args: {string}): integer\n' ..
+            '  local out: Box = transfer.TransferValue.from_value(Box(#args)):to_value()\n' ..
+            '  io.print(out.n)\n  return 0\nend\n')
+        write("fs_app.titan", 'local fs = import "fs"\nlocal io = import "io"\n\n' ..
+            'function main(args: {string}): integer\n  local f = fs.open("/tmp/t2_probe.txt", "w")\n' ..
+            '  defer f:close()\n  f:write("ok")\n  io.print(#args)\n  return 0\nend\n')
+        write("sqlite3_app.titan", 'local io = import "io"\nlocal sqlite3 = import "sqlite3"\n\n' ..
+            'function main(args: {string}): integer\n  local db = sqlite3.connect(":memory:")\n' ..
+            '  defer db:close()\n  io.print(db:get_autocommit(), #args)\n  return 0\nend\n')
+        write("thread_probe.h", "#ifndef THREAD_PROBE_H\n#define THREAD_PROBE_H\nint thread_probe(int run);\n#endif\n")
+        write("thread_probe.c", '#include <stdint.h>\n#include "thread_probe.h"\n' ..
+            '__attribute__((import_module("env"), import_name("titan_browser_thread_channel_is_closed")))\n' ..
+            "int32_t titan_browser_thread_channel_is_closed(uint32_t chan);\n" ..
+            '__attribute__((import_module("env"), import_name("titan_browser_thread_status")))\n' ..
+            "int32_t titan_browser_thread_status(uint32_t ctrl, uint32_t set_flags, uint32_t *sk, " ..
+            "uint32_t *fl, int32_t *sseq, int32_t *rseq);\n" ..
+            "int thread_probe(int run) {\n" ..
+            "  if (run > 1000) {\n" ..
+            "    uint32_t sk = 0, fl = 0; int32_t sseq = 0, rseq = 0;\n" ..
+            "    return titan_browser_thread_channel_is_closed(0) + " ..
+            "titan_browser_thread_status(0, 0, &sk, &fl, &sseq, &rseq);\n" ..
+            "  }\n  return 0;\n}\n")
+        write("withthread.titan", 'foreign import "thread_probe.h"\n\n' ..
+            "function main(args: {string}): integer\n  return ffi.thread_probe(#args)\nend\n")
+
+        local function build(module, exe_name, c_source)
+            local exe = paths.join(out, exe_name .. ".mjs")
+            local argv = { info.compiler, "--target", "browser", "-q", "--incremental", "--tree", root,
+                "--output", out, "--exe", exe }
+            if c_source then
+                argv[#argv + 1] = "--c-source"
+                argv[#argv + 1] = paths.join(root, c_source)
+            end
+            argv[#argv + 1] = module
+            local result = strategy:run(argv, { stderr_to_stdout = true })
+            assert.is_true(result.ok, result.output)
+            return exe, paths.join(out, exe_name .. ".wasm")
+        end
+
+        for _, case in ipairs({
+            { name = "minimal", classes = { "entry" } },
+            { name = "io_os", classes = { "entry" } },
+            { name = "transfer_app", classes = { "entry" } },
+            { name = "fs_app", classes = { "entry", "vfs" } },
+            { name = "sqlite3_app", classes = { "entry", "vfs", "sqlite3" } },
+        }) do
+            local mjs_path, wasm_path = build(case.name, case.name)
+            local wasm_bytes = assert(strategy:read_file(wasm_path))
+            local mjs_bytes = assert(strategy:read_file(mjs_path))
+            local inventory = assert(browserlink.image_inventory(wasm_bytes))
+            assert.is_false(browserlink.threads(inventory.imports), case.name)
+            for _, exp in ipairs(inventory.exports) do
+                assert.not_equal("titan_browser_initialize_thread", exp.name, case.name)
+                assert.not_equal("titan_browser_thread_entry", exp.name, case.name)
+            end
+            for _, imp in ipairs(inventory.imports) do
+                assert.is_nil(imp.name:match("^titan_browser_thread_"), case.name .. ":" .. imp.name)
+            end
+            assert.is_nil(mjs_bytes:find("titanBrowserThreads", 1, true), case.name)
+            assert.is_nil(mjs_bytes:find("moduleUrl", 1, true), case.name)
+            assert(checks.check_imports(wasm_bytes, wasm_path, case.classes))
+        end
+
+        -- Synthetic fixture importing env.titan_browser_thread_* activates
+        -- browserlink.threads(imports), embeds titan-browser-thread.mjs, emits
+        -- zero .worker.mjs companions, and requires the reviewed `thread` class.
+        local thread_mjs, thread_wasm = build("withthread", "thread_gate", "thread_probe.c")
+        local thread_wasm_bytes = assert(strategy:read_file(thread_wasm))
+        local thread_mjs_bytes = assert(strategy:read_file(thread_mjs))
+        local thread_inv = assert(browserlink.image_inventory(thread_wasm_bytes))
+        assert.is_true(browserlink.threads(thread_inv.imports))
+        contains(thread_mjs_bytes, "\nfunction titanBrowserThreads(owner, image)")
+        contains(thread_mjs_bytes, "threads: titanBrowserThreads, moduleUrl: import.meta.url});\n}\n" ..
+            "titanBrowserThreads.boot?.(create);\n")
+        local thread_worker = browserlink.companion_names(thread_wasm)
+        assert.is_nil(strategy:lstat(thread_worker))
+        local checked = strategy:run({ info.node.path, "--check", thread_mjs }, { stderr_to_stdout = true })
+        assert.is_true(checked.ok, checked.output)
+        local ok_entry, err_entry = checks.check_imports(thread_wasm_bytes, thread_wasm, { "entry" })
+        assert.is_nil(ok_entry)
+        contains(err_entry, "unlisted browser import env.titan_browser_thread_channel_is_closed (i32)->(i32) (classes entry)")
+        assert(checks.check_imports(thread_wasm_bytes, thread_wasm, { "entry", "thread" }))
+
+        -- Relinking the same executable without thread imports drops the runtime.
+        local relinked_mjs, relinked_wasm = build("minimal", "thread_gate")
+        local relinked_inv = assert(browserlink.image_inventory(assert(strategy:read_file(relinked_wasm))))
+        assert.is_false(browserlink.threads(relinked_inv.imports))
+        assert.is_nil(assert(strategy:read_file(relinked_mjs)):find("titanBrowserThreads", 1, true))
     end)
 
     it("installs the native static compiler SDK without wasi-sdk or Binaryen and checks its coroutine stack", function()

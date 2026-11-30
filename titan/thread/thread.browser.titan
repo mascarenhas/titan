@@ -1,0 +1,183 @@
+--- Isolated Web Worker threads, bounded MPMC channels, and thread groups.
+-- @module titan.thread
+-- @usage standard-library-thread.md
+
+foreign import "lua.h"
+foreign import "lauxlib.h"
+foreign import "titan/ffi.h"
+foreign import "titan/browser.h"
+foreign import "stdint.h"
+foreign import "stdlib.h"
+foreign import "string.h"
+foreign import "thread.browser.h"
+local async = import "async"
+local browser = import "browser"
+local gc = import "gc"
+local iteration = import "iteration"
+local string = import "string"
+local transfer = import "transfer"
+
+local type BValue = browser.BrowserValue
+
+--- Caught error value and stack traceback captured from a failed thread.
+-- @field error Reconstructed error value (or its rendered string when the original value is not transferable).
+-- @field traceback Formatted stack traceback from the child thread.
+-- @usage standard-library-thread.md
+record Error
+  const error: value
+  const traceback: string
+end
+
+--- Rethrow the thread's original error value with its preserved traceback.
+-- @usage standard-library-thread.md
+function Error:raise()
+  raise self.error, self.traceback
+end
+
+--- Lifecycle state of a spawned thread.
+-- @usage standard-library-thread.md
+union ThreadStatus<|R|>
+  running()
+  succeeded(R)
+  failed(Error)
+  cancelled(async.CancellationReason<|value|>)
+end
+
+--- Return the lowercase name of this thread status variant.
+-- @return Variant tag name ("running", "succeeded", "failed", or "cancelled").
+-- @usage standard-library-thread.md
+function ThreadStatus:as_string(): string
+  case self
+  when running() then return "running"
+  when succeeded(_) then return "succeeded"
+  when failed(_) then return "failed"
+  when cancelled(_) then return "cancelled"
+  end
+end
+
+--- Report whether the thread has reached a terminal state.
+-- @return True for succeeded, failed, or cancelled; false while running.
+-- @usage standard-library-thread.md
+function ThreadStatus:has_finished(): boolean
+  case self
+  when running() then return false
+  else return true
+  end
+end
+
+--- Report whether the thread completed normally and project its return value.
+-- @return True and the return value when succeeded; false and nil otherwise.
+-- @usage standard-library-thread.md
+function ThreadStatus:has_succeeded(): (boolean, R?)
+  case self
+  when succeeded(result) then return true, result
+  else return false, nil
+  end
+end
+
+--- Report whether the thread failed with an uncaught error and project its Error.
+-- @return True and the Error when failed; false and nil otherwise.
+-- @usage standard-library-thread.md
+function ThreadStatus:has_failed(): (boolean, Error?)
+  case self
+  when failed(err) then return true, err
+  else return false, nil
+  end
+end
+
+--- Report whether the thread terminated due to cancellation and project its reason.
+-- @return True and the CancellationReason when cancelled; false and nil otherwise.
+-- @usage standard-library-thread.md
+function ThreadStatus:has_cancelled(): (boolean, async.CancellationReason<|value|>?)
+  case self
+  when cancelled(reason) then return true, reason
+  else return false, nil
+  end
+end
+
+local const POISONED_ERROR = "thread: shared memory domain poisoned"
+
+local cached_thread_binding: browser.BrowserHandle? = nil
+local thread_cap_key: string = ""
+
+local foreign function read_cap_key_bytes(out_buf: *uint8_t): int32_t
+  return ffi.titan_browser_thread_status(
+    0 as uint32_t,
+    ffi.TITAN_BROWSER_THREAD_ACT_GET_CAP_KEY as uint32_t,
+    ffi.titan_thread_ptr_to_u32(out_buf) as uintptr_t,
+    0 as uintptr_t, 0 as uintptr_t, 0 as uintptr_t)
+end
+
+local function init_thread_cap_key()
+  const buf = ffi.malloc(16 as foreign size_t) as foreign *uint8_t
+  if buf == nil then raise "not enough memory" end
+  defer ffi.free(buf)
+  const rc: integer = read_cap_key_bytes(buf)
+  if rc ~= ffi.TITAN_BROWSER_THREAD_OK then
+    raise "thread: failed to acquire browser thread capability key"
+  end
+  thread_cap_key = (buf as foreign const *char) as string(16)
+end
+
+local function thread_source(): browser.BrowserHandle
+  local handle? = cached_thread_binding
+  if handle == nil then
+    handle = browser.binding("titan:thread")
+    cached_thread_binding = handle
+  end
+  return handle
+end
+
+local function is_domain_poisoned(): boolean
+  return ffi.titan_browser_thread_status(
+    0 as foreign uint32_t,
+    ffi.TITAN_BROWSER_THREAD_ACT_IS_POISONED as foreign uint32_t,
+    0 as foreign uintptr_t, 0 as foreign uintptr_t,
+    0 as foreign uintptr_t, 0 as foreign uintptr_t) ~= 0
+end
+
+-- Suspend the current Task on one WaitHub event via titan:thread.
+-- Cancelling the Task cancels the detachable BrowserRequest (O(1) subscriber removal).
+local function await_thread_wait(op: string, target: integer)
+  const task = async.running()
+  const token = async.ResumeToken("thread.wait")
+  local failure: string? = nil
+  const request = thread_source():start(function (...: BValue): BValue
+    task:resume(token)
+    return BValue.is_nil()
+  end, function (...: BValue): BValue
+    failure = browser.failure_text(...[1], ...[2]) or "browser thread wait failed"
+    task:resume(token)
+    return BValue.is_nil()
+  end, BValue.is_bytes(thread_cap_key), BValue.is_string(op), BValue.is_integer(target))
+  defer request:close()
+  async.suspend(token, function () request:cancel() catch end)
+  const failed? = failure
+  if failed ~= nil then raise failed end
+end
+
+local function render_error_text(err: value): string
+  if err is async.OperationError then
+    const failure = err as async.OperationError
+    return failure.operation .. ": " .. failure.name ..
+           " (" .. failure.code .. "): " .. failure.message
+  end
+  return string.tostring(err)
+catch
+  return "<error while rendering thread failure>"
+end
+
+local function format_thread_stderr(err: value, trace: string): string
+  local text = "uncaught error in thread: " .. render_error_text(err) .. "\n"
+  if #trace > 0 then
+    text = text .. "stack traceback:\n" .. trace .. "\n"
+  end
+  return text
+end
+
+do
+  init_wire_image_tag()
+  init_thread_cap_key()
+  register_thread_bootstrap()
+  register_channel_resources()
+end

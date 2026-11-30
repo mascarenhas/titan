@@ -400,8 +400,8 @@ effect, and the extension adds no target setting.
 ## Make inventories and audits
 
 The standard library's native-only modules keep their canonical mains as
-target variants: the flat `titan/{net,ssl}.native.titan` and the folder mains
-`titan/{uv,thread}/<name>.native.titan`. These four families have no default
+target variants: the flat `titan/{net,ssl}.native.titan` and the folder main
+`titan/uv/uv.native.titan`. These three families have no default
 and no `browser` member, so for `browser` the resolver selects no main: the
 module is absent (an import reports the
 [absent-module diagnostic](browser-target.md#the-absent-module-diagnostic)),

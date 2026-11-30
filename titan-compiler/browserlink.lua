@@ -23,6 +23,9 @@ function M.sdk_assets(paths)
         -- The virtual-process runtime: embedded only when the image links
         -- os.spawn or titan.lua (see `M.process`).
         process = path.join(root, "titan-browser-process.mjs"),
+        -- The thread runtime: embedded only for an image that links
+        -- `env.titan_browser_thread_*` (see `M.threads`).
+        threads = path.join(root, "titan-browser-thread.mjs"),
         build_profile = path.join(root, "build-profile"),
         lpeglabel = path.join(root, "libtitan-lpeglabel.a"),
         provider = path.join(root, "titan.a"),
@@ -66,7 +69,7 @@ function M.require_sdk(context, descriptor, install)
         return M.install_command("sdk", install.prefix, install.rocks_tree)
     end
     for _, key in ipairs({ "runtime", "factory", "loader", "runner", "runner_module", "node_worker",
-            "page", "vfs", "sql", "storage_worker", "sqlite_service", "process", "build_profile" }) do
+            "page", "vfs", "sql", "storage_worker", "sqlite_service", "process", "threads", "build_profile" }) do
         local filename = assets[key]
         local stat = context.io:stat(filename)
         local readable = stat and stat.kind == "file" and context.io:read_file(filename, 0)
@@ -314,6 +317,20 @@ function M.process(imports)
     return false
 end
 
+-- The thread runtime an image links, read from its post-wasm-opt import
+-- section: titan.thread imports `env.titan_browser_thread_*`. An image without
+-- any such function import embeds no thread JavaScript and requires no
+-- crossOriginIsolated capability.
+function M.threads(imports)
+    for _, import in ipairs(imports) do
+        if import.kind == 0 and import.module == "env" and
+                import.name:sub(1, 21) == "titan_browser_thread_" then
+            return true
+        end
+    end
+    return false
+end
+
 -- The image-scoped companions beside `<stem>.wasm`: the storage worker and
 -- the SQLite service.
 function M.companion_names(wasm_name)
@@ -362,7 +379,7 @@ end
 -- bundlers. A module evaluated from an opaque URL (`blob:` or `data:`) has no
 -- directory: with a caller `locateFile` the binding names an empty one
 -- instead of throwing.
-function M.embed(factory, loader, wasm_name, identity, storage, process_source)
+function M.embed(factory, loader, wasm_name, identity, storage, process_source, threads)
     if type(identity) ~= "string" or not identity:match(HEX64) then
         return nil, "browser image identity must be 64 lowercase hexadecimal digits"
     end
@@ -402,11 +419,33 @@ function M.embed(factory, loader, wasm_name, identity, storage, process_source)
             located = located .. "name === " .. sqlite .. " ? new URL(" .. sqlite .. ", import.meta.url).href :\n    "
         end
     end
-    if process_source then
+    local need_module_url = false
+    if process_source ~= nil then
+        if type(process_source) ~= "string" then
+            return nil, "browser process runtime has an unsupported module surface"
+        end
         local proc = companion_source(process_source, "titanBrowserProcess")
         if not proc then return nil, "browser process runtime has an unsupported module surface" end
         runtime[#runtime + 1] = proc
-        binding = binding .. ",\n    process: titanBrowserProcess, moduleUrl: import.meta.url"
+        binding = binding .. ",\n    process: titanBrowserProcess"
+        need_module_url = true
+    end
+    local thread_boot = ""
+    if threads ~= nil then
+        if type(threads) ~= "string" then
+            return nil, "browser thread runtime has an unsupported module surface"
+        end
+        local thread_source = companion_source(threads, "titanBrowserThreads")
+        if not thread_source then
+            return nil, "browser thread runtime has an unsupported module surface"
+        end
+        runtime[#runtime + 1] = thread_source
+        binding = binding .. ",\n    threads: titanBrowserThreads"
+        thread_boot = "titanBrowserThreads.boot?.(create);\n"
+        need_module_url = true
+    end
+    if need_module_url then
+        binding = binding .. ", moduleUrl: import.meta.url"
     end
     return table.concat(runtime, "\n") .. "\nconst titanCreate = (() => {\n" .. loader ..
         "\nreturn create;\n})();\n" ..
@@ -417,7 +456,7 @@ function M.embed(factory, loader, wasm_name, identity, storage, process_source)
         "  const directory = options.locateFile != null && !URL.canParse('.', import.meta.url) ? '' :\n" ..
         "    new URL('.', import.meta.url).href;\n" ..
         "  return titanCreate(" .. instantiate .. ", {...options, locateFile}, {identity: \"" .. identity ..
-        "\", wasm: " .. wasm .. ", directory" .. binding .. "});\n}\n"
+        "\", wasm: " .. wasm .. ", directory" .. binding .. "});\n}\n" .. thread_boot
 end
 
 -- The protocol probe image links the program's own C, so it may import host

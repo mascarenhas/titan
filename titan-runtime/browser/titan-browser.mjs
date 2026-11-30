@@ -15,8 +15,8 @@ const valueSize = 32;
 const kind = Object.freeze({nil: 0, boolean: 1, integer: 2, float: 3,
   string: 4, bytes: 5, handle: 6, callable: 7, request: 8});
 const responseStatus = Object.freeze({ok: 0, titanError: 1, jsError: 2, state: 3, memory: 4});
-const operationKinds = Object.freeze({initialize: 1, entry: 2, invoke: 3,
-  close: 5, gate_guarded: 3});
+const operationKinds = Object.freeze({initialize: 1, initialize_thread: 1, entry: 2,
+  thread_entry: 2, invoke: 3, close: 5, gate_guarded: 3});
 const relinquishMode = Object.freeze({turn: 0, wait: 1, held: 2});
 const relinquishStatus = Object.freeze({resumed: 0, idle: 1, disposing: 2});
 const deliveryKind = Object.freeze({notify: 1, call: 2, undelivered: 4});
@@ -262,6 +262,7 @@ const sdkBindings = Object.freeze(Object.assign(Object.create(null), {
   'titan:vfs': owner => owner.storage?.vfs ?? vfsUnlinked,
   'titan:sqlite3': (owner, state) => owner.storage?.sql?.binding(state),
   'titan:process': owner => owner.processes?.binding,
+  'titan:thread': (owner, state) => owner.threads?.binding(state),
 }));
 
 function observe(promise) {
@@ -569,6 +570,7 @@ class BrowserOwner {
     this.err = new OutputChannel(options.stderr, 'stderr', this, options.stderrEnd);
     this.storage = image.storage?.(this, options.vfs, image);
     this.processes = image.process?.(this, options.processes, image);
+    this.threads = image.threads?.(this, image);
   }
 
   // Every application method rejects after exit; a host invocation in flight
@@ -596,6 +598,7 @@ class BrowserOwner {
     // Queued calls share the saved failure; a suspended drive never resumes.
     this.failQueuedCalls(error);
     this.drive = undefined;
+    this.threads?.onPoison();
     // Poison is visible to every application method before observing failure.
     try { this.options?.onEngineFailure?.(Object.freeze({kind, cause: error})); }
     catch { /* An observer cannot replace the engine's original failure. */ }
@@ -722,6 +725,7 @@ class BrowserOwner {
         typeof WebAssembly.Suspending !== 'function') {
       throw failure('CAPABILITY', 'Titan browser images require WebAssembly JSPI (Node 26 or a JSPI-capable browser)');
     }
+    this.threads?.checkCapability();
     // A filesystem that cannot start fails initialization without poisoning.
     await this.storage?.start();
     try {
@@ -761,7 +765,7 @@ class BrowserOwner {
         this.err.admit(Uint8Array.of(10));
       }
     }
-    if (!result) result = await this.entry('initialize');
+    if (!result) result = await this.entry(this.threads?.isWorker ? 'initialize_thread' : 'initialize');
     if (result.failed) {
       this.initializationFailure = result;
       this.state = 'failed';
@@ -805,6 +809,34 @@ class BrowserOwner {
         return this.runResult(await this.entry('entry', ...argv));
       } finally { this.free(allocations); }
     });
+  }
+
+  runThread(ctrl) {
+    return this.operate('run', async () => {
+      if (!this.initialized) {
+        this.state = 'initializing';
+        this.initialized = observe(this.initializeEntry());
+      }
+      try { await this.initialized; }
+      catch (cause) { if (!this.initializationFailure) throw cause; }
+      if (this.initializationFailure) return this.runResult(this.initializationFailure);
+      if (this.closing) throw failure('DISPOSED', 'browser instance is disposed');
+      this.state = 'active';
+      return this.runResult(await this.entry('thread_entry', ctrl >>> 0));
+    });
+  }
+
+  capabilityError(message) {
+    return failure('CAPABILITY', message);
+  }
+
+  enqueueOwnerPin(target, gate) {
+    if (this.terminal || this.states.get(target.state) !== 'open') return;
+    const owner = target.state === this.ownerState;
+    if (this.closing && !(owner && this.retainOwnerWork)) return;
+    this.queue.push({kind: 'notify', target, args: [], gate});
+    if (owner && this.drive) this.wakeDriver();
+    else this.scheduleSafePoint();
   }
 
   // A failed completion stays failed even when its drive latched an exit, as
@@ -1156,7 +1188,7 @@ class BrowserOwner {
             const {record, target, args, request} = notification;
             // Cancellation filters the live queue, not this detached batch.
             // Normally settled one-shots are retired too, but still deliver.
-            if (request?.cancelled || record?.released || this.states.get(target.state) === 'closed') continue;
+            if (request?.cancelled || notification.gate?.cancelled || record?.released || this.states.get(target.state) === 'closed') continue;
             await this.invokeTarget(target.state, target.slot, target.generation, args);
           } catch (cause) {
             if (this.terminal) throw this.terminal;
@@ -1217,6 +1249,7 @@ class BrowserOwner {
       }
     }
     this.storage?.closeState(state);
+    this.threads?.closeState(state);
   }
 
   newSlot(state, value, kind = 'value', temporary = false) {
@@ -1606,7 +1639,7 @@ class BrowserOwner {
       const {record, target, request} = item;
       // Released targets retire undelivered and cancelled requests drop their
       // events; a settled one-shot still delivers, as in drain().
-      if (request?.cancelled || record?.released || this.states.get(target.state) === 'closed') {
+      if (request?.cancelled || item.gate?.cancelled || record?.released || this.states.get(target.state) === 'closed') {
         if (item.kind === 'call') {
           this.finishCall(item, {error: failure('HANDLE', 'browser callable is foreign, released, or belongs to a closed state')});
         }
@@ -2001,6 +2034,7 @@ class BrowserOwner {
     if (options.force) {
       this.storage?.terminate();
       this.processes?.terminateAll();
+      this.threads?.terminateAll();
     }
     if (this.disposed) return this.disposed;
     // Cancellation may synchronously call dispose again; publish its stable
@@ -2038,7 +2072,7 @@ class BrowserOwner {
   // Keeps the owner state's request events while its cleanup drive needs them.
   dropNotifications(entries) {
     return entries.filter(entry =>
-      entry.request && this.retainOwnerWork && entry.request.state === this.ownerState);
+      this.retainOwnerWork && (entry.request?.state === this.ownerState || entry.gate?.state === this.ownerState));
   }
 
   cancelRequests() {
@@ -2095,6 +2129,14 @@ async function retireOwner(owner) {
   }
   if (owner.backend) owner.backend.blocked = true;
   for (const state of owner.states.keys()) owner.closeState(state);
+  try {
+    await owner.threads?.dispose();
+  } catch (cause) {
+    if (error && !owner.terminal) owner.reportNotification('cleanup', 'dispose', error);
+    error = cause;
+  } finally {
+    owner.threads = undefined;
+  }
   // The storage worker applies and persists every change, the connection
   // closes of the closed states included, then stops; the instance keeps
   // nothing of it.
@@ -2184,6 +2226,9 @@ export function create(factory, options = {}, image) {
   }
   if (options.requireTrace !== undefined && typeof options.requireTrace !== 'boolean') {
     throw new TypeError('browser requireTrace must be a boolean');
+  }
+  if (options.importsModule !== undefined && typeof options.importsModule !== 'string') {
+    throw new TypeError('browser importsModule must be a string');
   }
   if (options.bindings !== undefined && (options.bindings === null ||
       typeof options.bindings !== 'object')) throw new TypeError('browser bindings must be an object');

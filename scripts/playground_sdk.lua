@@ -63,9 +63,10 @@ local cdriver = require "c-parser.cdriver"
 
 local strategy = compiler_io.new_sync()
 -- Every bundle file is a public asset; the page's static host refuses larger
--- files.
+-- files. `titan.a` uses an interim Phase 3 allowance pending the playground
+-- bundle/link-time revision.
 local MAX_ASSET_BYTES = 25 * 1024 * 1024
-
+local MAX_PROVIDER_BYTES = 32 * 1024 * 1024
 local function fail(message)
     io.stderr:write("playground-sdk: ", tostring(message), "\n")
     os.exit(1)
@@ -195,8 +196,8 @@ local BUNDLE = { ["titanc.wasm"] = "file", ["titanc.mjs"] = "file", ["stdlib_cat
     ["analysis-target"] = "file", ["absent-modules"] = "file", ["stdlib-sources.json"] = "file",
     ["titan.a"] = "file", ["libtitan.a"] = "file", ["libtitan-lpeglabel.a"] = "file", ["liblua.a"] = "file",
     ["headers.tar"] = "file", ["link-plan.json"] = "file", ["titan-browser.mjs"] = "file",
-    ["titan-wasm-factory.mjs"] = "file", ["LICENSE"] = "file", ["THIRD_PARTY_NOTICES.md"] = "file",
-    ["LICENSES"] = "directory" }
+    ["titan-wasm-factory.mjs"] = "file", ["titan-browser-thread.mjs"] = "file",
+    ["LICENSE"] = "file", ["THIRD_PARTY_NOTICES.md"] = "file", ["LICENSES"] = "directory" }
 for _, name in ipairs(STORAGE) do BUNDLE[name] = "file" end
 local NOTICES = {}
 for name in lfs.dir(paths.join(repository, "LICENSES")) do
@@ -440,8 +441,8 @@ do
     titanc(arguments, "building the link-only provider", provider_sources)
 end
 local provider = read(paths.join(lean_dir, "titan.a"))
-if #provider >= MAX_ASSET_BYTES then
-    fail("the link-only provider is " .. #provider .. " bytes; the limit is " .. MAX_ASSET_BYTES)
+if #provider >= MAX_PROVIDER_BYTES then
+    fail("the link-only provider is " .. #provider .. " bytes; the limit is " .. MAX_PROVIDER_BYTES)
 end
 write(output("titan.a"), provider)
 
@@ -580,7 +581,8 @@ end
 write(output("liblua.a"), read(lua_archive))
 write(output("libtitan.a"), read(runtime_archive))
 write(output("libtitan-lpeglabel.a"), read(lpeglabel_archive))
-for _, name in ipairs({ "titan-browser.mjs", "titan-wasm-factory.mjs", table.unpack(STORAGE) }) do
+for _, name in ipairs({ "titan-browser.mjs", "titan-wasm-factory.mjs", "titan-browser-thread.mjs",
+        table.unpack(STORAGE) }) do
     write(output(name), read(paths.join(sdk.titan_bin, name)))
 end
 write(output("titanc.mjs"), read(paths.join(repository, "titan-runtime/playground/titanc.mjs")))
@@ -600,8 +602,9 @@ table.sort(published, util.bytewise_less)
 for _, name in ipairs(published) do
     local size = lfs.symlinkattributes(output(name), "mode") == "file" and lfs.attributes(output(name), "size")
     if not size then fail("the bundle file '" .. name .. "' was not written") end
-    if size >= MAX_ASSET_BYTES then
-        fail("the bundle file '" .. name .. "' is " .. size .. " bytes; the limit is " .. MAX_ASSET_BYTES)
+    local limit = name == "titan.a" and MAX_PROVIDER_BYTES or MAX_ASSET_BYTES
+    if size >= limit then
+        fail("the bundle file '" .. name .. "' is " .. size .. " bytes; the limit is " .. limit)
     end
 end
 

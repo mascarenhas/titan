@@ -1,0 +1,6 @@
+local io = import "io"
+
+function main(_args: {string}): integer
+  io.print("control-ok")
+  return 0
+end

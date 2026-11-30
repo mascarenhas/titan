@@ -2,7 +2,7 @@
 
 The `transfer` module defines how Titan values, closures, and native resources move between isolated Lua states and OS threads. Import it in Titan with `local transfer = import "transfer"` or load it in Lua with `require "titan.transfer"`; `async.TransferValue` is a transparent alias of `transfer.TransferValue`.
 
-**Target availability:** Native & Browser (full API on both targets; cross-thread transports such as `thread.channel` and `async.Receiver` are native-only).
+**Target availability:** Native & Browser (full API on both targets; `thread.channel` and `thread.spawn*` work on both targets, while `async.Receiver` is native-only).
 
 ## Example
 
@@ -145,6 +145,12 @@ function encode_message(candidate: value): foreign *void
 function decode_message(slot: foreign *(*void)): value
 foreign function discard_message(raw: *void): void
 foreign function copy_message(raw: const *void): *void
+function encode_cross_worker_message(candidate: value): foreign *void
+function decode_cross_worker_message(slot: foreign *(*void)): value
+function register_cross_worker_provider(
+    can_attach: (function (foreign function (*void): void): integer)?):
+    (function (foreign function (*void): void): integer)?
+function is_cross_worker_encode(): boolean
 
 function attach_resource(resource: foreign *void,
                          retain: foreign function (*void): void,
@@ -179,6 +185,10 @@ Once its body runs, `decode_message` consumes the packet and clears the caller's
 
 - **`discard_message(raw)`** is a C-ABI `foreign function` that releases all unclaimed packet resource-table entries and frees the packet (`nil` is a no-op). Dispose of unconsumed packets with `discard_message` once—never with `ffi.free`, and never pass the same packet to a second consuming call.
 - **`copy_message(raw)`** is a C-ABI `foreign function` that duplicates a packet only when it has no resource attachments, returning `nil` if `raw` is `nil`, has any resource entry, or fails to allocate.
+- **`encode_cross_worker_message(candidate)`** encodes a transferable value or explicit `TransferValue` into a newly owned packet for cross-worker transport (such as browser `titan.thread`). It rejects process-local values (`is_lua_state`, `is_function`, `is_pointer`, and foreign pointers), opens a cross-worker encode scope (`is_cross_worker_encode() == true`) where resource attachments are gated by the registered cross-worker provider, and rewrites top-level and nested `TransferValue.is_closure` entries from process-local entry pointers into position-independent closure manifest ordinals.
+- **`decode_cross_worker_message(slot)`** consumes a caller-owned cross-worker packet slot using the same `defer transfer.discard_message(raw)` recipe as `decode_message`. It validates wire structure and translates closure ordinals back into destination manifest entries before granting resource-claim authority, then reconstructs the value in the destination state.
+- **`register_cross_worker_provider(can_attach?)`** registers (or clears when `nil`) the callback used to validate native resource attachments during cross-worker encodes, returning the previous callback or `nil`. Before `attach_resource` retains a resource in a cross-worker scope, `can_attach(release)` must return a non-negative integer; a negative return or an unset provider raises `"cannot attach a process-local native resource across browser threads"`.
+- **`is_cross_worker_encode()`** reports whether the current execution is inside an active cross-worker encode scope. Custom `to_transfer_payload` hooks wrapping instance-local host handles (such as browser `fs.File` and `sqlite3.Connection`) check this before mutating or detaching local state so rejected cross-worker transfers remain non-destructive.
 
 ### Scoped resource attachments and packet-local indexes
 

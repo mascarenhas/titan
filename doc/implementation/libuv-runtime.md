@@ -32,9 +32,11 @@ the shared wake timer, the libuv-typed await helpers, the driver `loop`, and
 `ExternalWait`, `receiver.native.titan` the cross-state `Receiver`, and
 `foreign.native.titan` `run_foreign`. On the browser target,
 `runtime.browser.titan` is the [browser driver](#browser-driver) and
-`external.browser.titan` declares `ExternalWait` with one private field and
-none of its methods, a type-only record that no browser declaration produces;
-the `receiver` and `foreign` families have no browser member and are dropped
+`external.browser.titan` implements pre-armed, allocation-independent
+`ExternalWait` retirement barriers (`prepare_native_retirement`,
+`ExternalWait:wait_cleanup`, `ExternalWait:close`, and
+`ExternalWait:allow_terminal_abandonment`); the `receiver` and `foreign`
+families have no browser member and are dropped
 ([target source selection](target-source-selection.md#the-resolver)).
 
 The scheduling core reaches libuv and native retirement only through seams that
@@ -72,7 +74,7 @@ The private layers are:
 | `Task` | Coroutine `root`; scalar `phase` and cached `state` snapshot; checked `epoch`; queued-continuation fields; sticky `cancel_value`; current `wait` and reusable `completion`; terminal listeners; explicit-suspension state; cleanup binding (`cleanup_start`, `cleanup_active`, `cleanup_wait`); and the pending terminal outcome (`terminal_kind`/`terminal_value`/`terminal_trace`, `root_done`). Terminal admission is separate from root and cleanup execution. |
 | `Completion<\|C,T,E\|>` | One reusable cell per Task: context, registrar, Task, captured epoch, policy, phase, outcome kind and payload, and the optional accepted request. `Wait` is the all-`value` type alias for the same record. |
 | `ExternalBridge` | The per-Runtime `uv.external_wake_t`, the `waits` Map from 64-bit identity to `ExternalWait`, the monotonic `next_identity`, and `closed`. |
-| `ExternalWait` | Reserved target and identity; closure registrars, or C-ABI registrars and context in its embedded `titan_async_retirement` cell plus a traced `native_owner`; the attached Completion and epoch; the bound cleanup Task; and separate `used`, `awaited`, `close_requested`, `registered`, `notified`, and `retired` state. |
+| `ExternalWait` | Reserved wake target and identity (natively UV target/identity; on browser a `browser.BrowserPin` acquired at admission and `titan_browser_identity`); closure registrars (native only) or C-ABI registrars and context in its embedded `titan_async_retirement` cell plus traced `native_owner`; optional opt-in terminal abandonment (`has_abandon_code`, `abandon_code`, `abandon_message`, `abandoned`); browser pending-vs-reported error state (`error_reported`); attached Completion and epoch; bound cleanup Task; and `used`, `awaited`, `close_requested`, `registered`, `notified`, and `retired` state. |
 | Subscription `Core` | Queue with explicit count, terminal state, one reserved waiter, producer actions, and the cleanup drain capability. |
 | Public UV owner | Native request/handle storage and callback roots until its native terminal boundary. |
 | Domain owner | Resources obtained from native completion, facade state, sharing rules, and lexical cleanup. |
@@ -238,31 +240,19 @@ The seams have browser bodies:
 | `runtime_finalize` | the native guards, `retire_tasks_at_close`, and `active_runtime = nil` |
 | `initialize_backend` | in the owner state only, registers `spawn_call` and `shutdown_call` through the reserved `titan:driver` binding |
 | `report_bootstrap_failure` | for a failed main Task, `browser.main_failed(error_text(failure.error), failure.traceback)`, the message and trace of its uncaught report, so that `run()` resolves `failed`; a cancelled main reports nothing |
-| `ExternalWait` methods | raise `"internal error: ExternalWait has no browser constructor"`: no browser value of the type exists, so every `cleanup_wait` and `final_wait` is nil |
+| `ExternalWait` methods | implemented in `external.browser.titan` using `browser.BrowserPin` (acquired at `admit_cleanup`) and `titan_browser_identity`, matching native `prepare_native_retirement` and `allow_terminal_abandonment` semantics without linking any thread-specific Wasm imports |
 
 `loop()` keeps the native entry rules (main thread, no current Task, no
 second drive), first refuses a non-owner state, then calls
 `browser.drive_begin()` and runs turns until no Task and no ready entry
 remain:
+At entry, `loop()` calls `reset_retirement_errors(runtime)`: it first reports any unreported pending retirement error via `check_retirement_error(runtime)` (so `loop()` can raise `OperationError` on entry), then resets already-reported negative barriers to pending status `1` with `error_reported = false` and `retry_poll = true`, and runs one initial `recover_native` pass so retried retirement barriers poll before blocking:
 
-1. After a failure, the shared per-Task recovery (`recover_task`) and
-   `cancel_shutdown_tasks`.
-2. `available = ready_count`, then `browser.deliver()` (request settlements,
-   listener events, notifications and queued calls present when it starts,
-   each outside any Task), then
-   `drain_ready(runtime, available)`. Taking `available` before delivery puts
-   a Task that a delivered completion resumed and that then yields in a later
-   turn. Delivery or drain failures go to `fail_runtime`.
-3. With no Task and no ready entry, `notify_runtime_closed`, clearing
-   `active_runtime`, and re-raising the first failure, as natively.
-4. Otherwise `browser.relinquish(ready_head == nil)`: a turn when work is
-   ready, else a wait. `RELINQUISH_DISPOSING` cancels every unfinished Task
-   with `"instance disposed"` (`cancel_for_disposal`; it repeats on each
-   disposing relinquish, so Tasks that cleanup starts are cancelled too).
-   `RELINQUISH_IDLE` records `"async Runtime became idle while Tasks were
-   waiting"` unless a failure is already recorded, then runs the shared
-   `unwind_orphans`.
-
+1. On the initial pass (`recover_native`, repeating while any `recover_task` returns `true`) or after a failure (`runtime.failure ~= nil`), run the shared per-Task recovery (`recover_task`). Then, on every turn, run `check_retirement_error(runtime)`; when `runtime.failure ~= nil`, run `cancel_shutdown_tasks`.
+2. `available = ready_count`, then `browser.deliver()` (request settlements, listener events, notifications and queued calls present when it starts, each outside any Task), then `drain_ready(runtime, available)`. Taking `available` before delivery puts a Task that a delivered completion resumed and that then yields in a later turn. Delivery or drain failures go to `fail_runtime`.
+3. Check `check_retirement_error(runtime)`; if a pending retirement error was recorded, mark `failed.error_reported = true` and raise `OperationError(failed.native.status, "EIO", "native retirement failed", "async.native_retirement.retire")`.
+4. With no Task and no ready entry, `notify_runtime_closed`, clearing `active_runtime`, and re-raising the first failure, as natively.
+5. Otherwise `browser.relinquish(ready_head == nil)`: a turn when work is ready, else a wait. `RELINQUISH_DISPOSING` runs `cancel_for_disposal` (cancelling every unfinished Task with `"instance disposed"` on each disposing relinquish), followed immediately by `check_retirement_error(runtime)` **before** checking `RELINQUISH_IDLE` so a host-wake retirement failure during a relinquished wait raises `OperationError` immediately rather than hitting `RELINQUISH_IDLE`. `RELINQUISH_IDLE` records `"async Runtime became idle while Tasks were waiting"` unless a failure is already recorded, then runs `unwind_orphans`.
 A `defer` clears `driving` and `relinquished` and calls
 `browser.drive_end(runtime.exit_code)`, which latches the instance as exited
 when an exit was requested; the bootstrap still returns the exit code.
@@ -721,6 +711,17 @@ arrive. Each negative capability is therefore retried once per `loop()` call;
 another negative status is cached and raised again. Zero permits normal ready
 and terminal delivery. No registration, owner or Task recreation, or epoch reset
 occurs.
+
+### Browser `ExternalWait` and pending-vs-reported errors
+
+`titan/async/external.browser.titan` implements `prepare_native_retirement` without linking any thread-specific Wasm imports:
+
+- **Deferred pin acquisition:** `prepare_native_retirement` preallocates the `ExternalWait` record, embedded `titan_async_retirement`, and wake closure without touching `browser.open_pins`. `ExternalWait:admit_cleanup()` calls `browser.pin(cb)`, copies `(state, slot, generation)` into `self.identity` (`titan_browser_identity`), and passes `self.identity as foreign *void` to `register_wait`. `release_pin()` closes the pin on retirement, abandonment, rollback, or close.
+- **Pending-vs-reported retirement error model:** `ExternalWait` tracks `error_reported: boolean`. `ExternalWait:record_retirement_error()` returns immediately when `self.error_reported` is already `true`, so a stray host wake between `loop()` drives cannot re-latch a previously reported error and prevent the next `loop()` drive from retrying `retire_fn`. Calling `loop()` clears `error_reported` via `reset_retirement_errors` and re-polls `retire_fn` once before relinquishing.
+
+### Opt-in terminal abandonment (`allow_terminal_abandonment`)
+
+Both `external.native.titan` and `external.browser.titan` expose `ExternalWait:allow_terminal_abandonment(code: integer, message: string)`. Before binding or admission (`not used`, `not retired`, `cleanup_task == nil`, `native.armed == 0`, `native.retire ~= nil`), callers may opt a retirement barrier into treating one negative 32-bit `int` sentinel (`-2147483648 <= code < 0`) with a non-empty `message` as permanent abandonment. `retirement_poll_native(state, has_abandon, abandon_code)` latches `ready = 1` when `status == abandon_code`; admission, cleanup wait, and terminal publication then release the pin/target and fail the Task with `abandon_message` instead of leaving the barrier pending for driver retry. Generic barriers that never call `allow_terminal_abandonment` remain strictly on the retryable `OperationError` path for every negative status.
 
 ## Cross-state receiver ownership
 

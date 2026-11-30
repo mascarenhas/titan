@@ -1,0 +1,405 @@
+--- Bounded cross-thread MPMC channels over SharedArrayBuffer.
+-- @module titan.thread
+
+--- Sending endpoint of a bounded cross-thread channel.
+-- @usage standard-library-thread.md
+record Sender<|T|>
+  local native: foreign *void
+end
+
+--- Receiving endpoint of a bounded cross-thread channel.
+-- @usage standard-library-thread.md
+record Receiver<|T|>
+  local native: foreign *void
+end
+
+--- Result of receiving from a channel that may close cleanly after draining.
+-- @usage standard-library-thread.md
+union ReceiveResult<|T|>
+  message(T)
+  closed()
+end
+
+foreign function channel_retain_sender_native(raw: *void): void
+  if raw == nil then return end
+  ffi.titan_browser_thread_channel_retain(ffi.titan_thread_ptr_to_u32(raw), 0 as int32_t)
+end
+
+foreign function channel_retain_receiver_native(raw: *void): void
+  if raw == nil then return end
+  ffi.titan_browser_thread_channel_retain(ffi.titan_thread_ptr_to_u32(raw), 1 as int32_t)
+end
+
+foreign function channel_release_sender_native(raw: *void): void
+  if raw == nil then return end
+  ffi.titan_browser_thread_channel_release(ffi.titan_thread_ptr_to_u32(raw), 0 as int32_t, 0 as int32_t)
+end
+
+foreign function channel_release_receiver_native(raw: *void): void
+  if raw == nil then return end
+  ffi.titan_browser_thread_channel_release(ffi.titan_thread_ptr_to_u32(raw), 1 as int32_t, 0 as int32_t)
+end
+
+local foreign function match_channel_release(
+    release: titan_transfer_resource_fn,
+    sender: titan_transfer_resource_fn,
+    receiver: titan_transfer_resource_fn): int
+  if release == sender then return 0 as int end
+  if release == receiver then return 1 as int end
+  return -1 as int
+end
+
+local function can_attach_channel_resource(release: foreign function(*void): void): integer
+  return match_channel_release(release,
+    channel_release_sender_native, channel_release_receiver_native) as integer
+end
+
+local function sender_finalize(candidate: value)
+  const self: Sender<|value|> = candidate
+  const raw = self.native
+  self.native = nil
+  if raw ~= nil then channel_release_sender_native(raw) end
+end
+
+local function receiver_finalize(candidate: value)
+  const self: Receiver<|value|> = candidate
+  const raw = self.native
+  self.native = nil
+  if raw ~= nil then channel_release_receiver_native(raw) end
+end
+
+local function new_sender<|T|>(): Sender<|T|>
+  const tx = Sender<|T|> { native = nil }
+  gc.finalizable<|value|>(tx, sender_finalize)
+  return tx
+end
+
+local function new_receiver<|T|>(): Receiver<|T|>
+  const rx = Receiver<|T|> { native = nil }
+  gc.finalizable<|value|>(rx, receiver_finalize)
+  return rx
+end
+
+local function sender_resource(candidate: value): foreign *void
+  const tx: Sender<|value|> = candidate
+  return tx.native
+end
+
+local function receiver_resource(candidate: value): foreign *void
+  const rx: Receiver<|value|> = candidate
+  return rx.native
+end
+
+local function sender_from_resource(context: value, data: foreign const *void,
+    length: integer): value
+  const tx = new_sender<|value|>()
+  tx.native = transfer.claim_registered_resource(
+    context, data, length, channel_release_sender_native)
+  return tx
+end
+
+local function receiver_from_resource(context: value, data: foreign const *void,
+    length: integer): value
+  const rx = new_receiver<|value|>()
+  rx.native = transfer.claim_registered_resource(
+    context, data, length, channel_release_receiver_native)
+  return rx
+end
+
+local function register_channel_resources()
+  transfer.register_resource(new_sender<|value|>(), sender_resource,
+    channel_retain_sender_native, channel_release_sender_native, sender_from_resource)
+  transfer.register_resource(new_receiver<|value|>(), receiver_resource,
+    channel_retain_receiver_native, channel_release_receiver_native, receiver_from_resource)
+  transfer.register_cross_worker_provider(can_attach_channel_resource)
+end
+
+local foreign function ptr_to_u32(raw: *void): uint32_t
+  return ffi.titan_thread_ptr_to_u32(raw)
+end
+
+local foreign function u32_to_ptr(off: uint32_t): *void
+  return ffi.titan_thread_u32_to_ptr(off)
+end
+
+-- Strictly ffi.malloc-owned size-negotiated channel dequeue in pure C (ARCH-3).
+local foreign function channel_try_recv_alloc(
+    chan: uint32_t, out_pkt: *(*uint8_t), out_len: *uint32_t): int32_t
+  out_pkt[0] = nil
+  out_len[0] = 0 as uint32_t
+  local cap: uint32_t = 256
+  local buf = ffi.malloc(cap as size_t) as *uint8_t
+  if buf == nil then return ffi.TITAN_BROWSER_THREAD_OOM as int32_t end
+  local tries: int = 0
+  while tries < ffi.TITAN_BROWSER_THREAD_MAX_RESIZE_RETRIES do
+    local needed: uint32_t = 0
+    local seq: uint32_t = 0
+    local rc = ffi.titan_browser_thread_channel_try_recv(chan, buf, cap, needed, seq)
+    if rc == (ffi.TITAN_BROWSER_THREAD_OK as int32_t) then
+      out_pkt[0] = buf
+      out_len[0] = needed
+      return rc
+    elseif rc == (ffi.TITAN_BROWSER_THREAD_NEED_CAP as int32_t) then
+      if needed <= cap then
+        ffi.free(buf)
+        return -1 as int32_t
+      end
+      local bigger = ffi.malloc(needed as size_t) as *uint8_t
+      if bigger == nil then
+        ffi.free(buf)
+        return ffi.TITAN_BROWSER_THREAD_OOM as int32_t
+      end
+      ffi.free(buf)
+      buf = bigger
+      cap = needed
+    else
+      ffi.free(buf)
+      return rc
+    end
+    tries = tries + 1
+  end
+  ffi.free(buf)
+  return -2 as int32_t
+end
+
+local function try_recv_malloc_wire(chan: foreign uint32_t): (integer, foreign *uint8_t, integer)
+  local pkt: foreign *uint8_t = nil
+  local len: foreign uint32_t = 0
+  const rc: integer = channel_try_recv_alloc(chan, pkt, len)
+  if rc == ffi.TITAN_BROWSER_THREAD_OOM then raise "not enough memory" end
+  if rc == -1 then raise "thread: invalid channel receive size negotiation" end
+  if rc == -2 then raise "thread: channel receive exceeded resize retry limit" end
+  return rc, pkt, len as integer
+end
+
+local function dequeue_or_wait_wire(raw_chan: foreign *void): (boolean, foreign *uint8_t, integer)
+  if raw_chan == nil then return false, nil, 0 end
+  const chan = ptr_to_u32(raw_chan)
+  while true do
+    local rc, pkt, pkt_len = try_recv_malloc_wire(chan)
+    if rc == ffi.TITAN_BROWSER_THREAD_OK then
+      return true, pkt, pkt_len
+    elseif rc == ffi.TITAN_BROWSER_THREAD_CLOSED then
+      return false, nil, 0
+    elseif rc == ffi.TITAN_BROWSER_THREAD_POISONED then
+      raise POISONED_ERROR
+    end
+    async.running()
+    async.checkpoint()
+    await_thread_wait("wait_recv", chan as integer)
+  end
+end
+
+local function send_wire(raw_chan: foreign *void, candidate: value, blocking: boolean): boolean
+  local pkt, pkt_len = encode_wire(candidate, 0)
+  local committed = false
+  defer do
+    if committed then ffi.free(pkt) else discard_wire_packet(pkt, pkt_len as foreign uint32_t) end
+  end
+  if raw_chan == nil then raise "channel is closed" end
+  const chan = ptr_to_u32(raw_chan)
+  while true do
+    local seq: foreign uint32_t = 0
+    const rc: integer = ffi.titan_browser_thread_channel_try_send(
+      chan, pkt, pkt_len as foreign uint32_t, seq)
+    if rc == ffi.TITAN_BROWSER_THREAD_OK then
+      committed = true
+      return true
+    elseif rc == ffi.TITAN_BROWSER_THREAD_CLOSED then
+      raise "channel is closed"
+    elseif rc == ffi.TITAN_BROWSER_THREAD_POISONED then
+      raise POISONED_ERROR
+    elseif rc == ffi.TITAN_BROWSER_THREAD_OOM then
+      raise "thread: out of memory sending channel message"
+    end
+    if not blocking then return false end
+    async.running()
+    async.checkpoint()
+    await_thread_wait("wait_send", chan as integer)
+  end
+end
+
+--- Create a bounded cross-thread channel pair.
+-- @param capacity Maximum buffered messages before send suspends; defaults to 1.
+-- @return Paired Sender and Receiver endpoints sharing the channel.
+-- @usage standard-library-thread.md
+function channel<|T|>(capacity: integer?): (Sender<|T|>, Receiver<|T|>)
+  const cap = capacity or 1
+  if cap < 1 then
+    raise "channel capacity must be positive"
+  end
+  if cap > (ffi.TITAN_BROWSER_THREAD_MAX_CAPACITY as integer) then
+    raise "channel capacity exceeds browser limit"
+  end
+  const tx = new_sender<|T|>()
+  const rx = new_receiver<|T|>()
+  local chan: foreign uint32_t = 0
+  const rc: integer = ffi.titan_browser_thread_channel_create(cap as foreign uint32_t, chan)
+  if rc == ffi.TITAN_BROWSER_THREAD_POISONED then
+    raise POISONED_ERROR
+  elseif rc ~= ffi.TITAN_BROWSER_THREAD_OK or chan == 0 then
+    raise "thread: out of memory allocating channel"
+  end
+  const ptr = u32_to_ptr(chan)
+  tx.native = ptr
+  rx.native = ptr
+  return tx, rx
+end
+
+--- Send a message through the channel, suspending the current Task only when the buffer is full.
+-- @param message Value to transfer into the channel buffer.
+-- @usage standard-library-thread.md
+function Sender:send(message: T)
+  send_wire(self.native, message as value, true)
+end
+
+--- Attempt to send a message without blocking.
+-- @param message Value to transfer if buffer space is immediately available.
+-- @return True if enqueued; false if the channel buffer is currently full.
+-- @usage standard-library-thread.md
+function Sender:try_send(message: T): boolean
+  return send_wire(self.native, message as value, false)
+end
+
+--- Close the channel for sending while preserving already-buffered messages for receivers.
+-- @usage standard-library-thread.md
+function Sender:close()
+  if self.native == nil then return end
+  -- Idempotent teardown: a poisoned domain has already abandoned its SAB.
+  ffi.titan_browser_thread_channel_release(
+    ptr_to_u32(self.native), 0 as foreign int32_t, 1 as foreign int32_t)
+end
+
+--- Report whether the channel has been closed.
+-- @return True once closed by a sender or receiver or when all peers have been dropped.
+-- @usage standard-library-thread.md
+function Sender:is_closed(): boolean
+  if self.native == nil then return true end
+  const rc: integer = ffi.titan_browser_thread_channel_is_closed(ptr_to_u32(self.native))
+  if rc == ffi.TITAN_BROWSER_THREAD_POISONED then raise POISONED_ERROR end
+  return rc ~= 0
+end
+
+--- Create a new local Sender handle sharing the same underlying channel.
+-- @return Cloned Sender endpoint.
+-- @usage standard-library-thread.md
+function Sender:clone(): Sender<|T|>
+  if self.native == nil then raise "channel is closed" end
+  const tx = new_sender<|T|>()
+  const rc: integer = ffi.titan_browser_thread_channel_retain(
+    ptr_to_u32(self.native), 0 as foreign int32_t)
+  if rc == ffi.TITAN_BROWSER_THREAD_POISONED then raise POISONED_ERROR end
+  tx.native = self.native
+  return tx
+end
+
+--- Attach a retained sender reference to the current transfer packet.
+-- @return Serialized transfer payload bytes.
+-- @usage standard-library-thread.md
+function Sender:to_transfer_payload(): string
+  return transfer.attach_resource(
+    self.native, channel_retain_sender_native, channel_release_sender_native)
+end
+
+--- Reconstruct a Sender endpoint adopting the sender reference retained by to_transfer_payload.
+-- @param payload Serialized transfer payload bytes.
+-- @return Reconstructed Sender endpoint.
+-- @usage standard-library-thread.md
+function Sender.from_transfer_payload(payload: string): Sender<|T|>
+  const tx = new_sender<|T|>()
+  tx.native = transfer.claim_resource(payload, channel_release_sender_native)
+  return tx
+end
+
+--- Receive the next message from the channel, suspending when empty and raising if closed and drained.
+-- @return Next message from the channel.
+-- @usage standard-library-thread.md
+function Receiver:receive(): T
+  local ok, pkt, pkt_len = dequeue_or_wait_wire(self.native)
+  if not ok then raise "channel is closed" end
+  return decode_and_discard_wire(pkt, pkt_len) as T
+end
+
+--- Receive the next message or a closed status without raising on clean stream completion.
+-- @return ReceiveResult.message(value) or ReceiveResult.closed().
+-- @usage standard-library-thread.md
+function Receiver:receive_result(): ReceiveResult<|T|>
+  local ok, pkt, pkt_len = dequeue_or_wait_wire(self.native)
+  if not ok then return ReceiveResult<|T|>.closed() end
+  return ReceiveResult<|T|>.message(decode_and_discard_wire(pkt, pkt_len) as T)
+end
+
+--- Attempt to receive a buffered message without blocking.
+-- @return True and the message when available; false and nil when currently empty.
+-- @usage standard-library-thread.md
+function Receiver:try_receive(): (boolean, T?)
+  if self.native == nil then return false, nil end
+  local rc, pkt, pkt_len = try_recv_malloc_wire(ptr_to_u32(self.native))
+  if rc == ffi.TITAN_BROWSER_THREAD_OK then
+    return true, decode_and_discard_wire(pkt, pkt_len) as T
+  elseif rc == ffi.TITAN_BROWSER_THREAD_POISONED then
+    raise POISONED_ERROR
+  end
+  return false, nil
+end
+
+--- Return a generic-for iterator triple that yields a true continuation and each message until closed and drained.
+-- @return Iterator function, this Receiver state, and nil control variable.
+-- @usage standard-library-thread.md
+function Receiver:incoming(): (function (Receiver<|T|>, boolean?): (boolean?, T?), Receiver<|T|>, nil)
+  return function (rx: Receiver<|T|>, _: boolean?): (boolean?, T?)
+    local ok, pkt, pkt_len = dequeue_or_wait_wire(rx.native)
+    if not ok then return nil, nil end
+    return true, decode_and_discard_wire(pkt, pkt_len) as T
+  end, self, nil
+end
+
+--- Close the channel from the consumer side and discard any unread buffered messages.
+-- @usage standard-library-thread.md
+function Receiver:close()
+  if self.native == nil then return end
+  -- Idempotent teardown: a poisoned domain has already abandoned its SAB.
+  ffi.titan_browser_thread_channel_release(
+    ptr_to_u32(self.native), 1 as foreign int32_t, 1 as foreign int32_t)
+end
+
+--- Report whether the channel has been closed.
+-- @return True once closed by a sender or receiver or when all peers have been dropped.
+-- @usage standard-library-thread.md
+function Receiver:is_closed(): boolean
+  if self.native == nil then return true end
+  const rc: integer = ffi.titan_browser_thread_channel_is_closed(ptr_to_u32(self.native))
+  if rc == ffi.TITAN_BROWSER_THREAD_POISONED then raise POISONED_ERROR end
+  return rc ~= 0
+end
+
+--- Create a new local Receiver handle sharing the same underlying channel.
+-- @return Cloned Receiver endpoint.
+-- @usage standard-library-thread.md
+function Receiver:clone(): Receiver<|T|>
+  if self.native == nil then raise "channel is closed" end
+  const rx = new_receiver<|T|>()
+  const rc: integer = ffi.titan_browser_thread_channel_retain(
+    ptr_to_u32(self.native), 1 as foreign int32_t)
+  if rc == ffi.TITAN_BROWSER_THREAD_POISONED then raise POISONED_ERROR end
+  rx.native = self.native
+  return rx
+end
+
+--- Attach a retained receiver reference to the current transfer packet.
+-- @return Serialized transfer payload bytes.
+-- @usage standard-library-thread.md
+function Receiver:to_transfer_payload(): string
+  return transfer.attach_resource(
+    self.native, channel_retain_receiver_native, channel_release_receiver_native)
+end
+
+--- Reconstruct a Receiver endpoint adopting the receiver reference retained by to_transfer_payload.
+-- @param payload Serialized transfer payload bytes.
+-- @return Reconstructed Receiver endpoint.
+-- @usage standard-library-thread.md
+function Receiver.from_transfer_payload(payload: string): Receiver<|T|>
+  const rx = new_receiver<|T|>()
+  rx.native = transfer.claim_resource(payload, channel_release_receiver_native)
+  return rx
+end

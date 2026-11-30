@@ -11,7 +11,7 @@ const playwrightVersion = '1.64.1';
 const diagnostic = text => process.stderr.write(`titan-playwright-run: ${text}\n`);
 const usage = `usage: node spec/browser/playwright-run.mjs --engine chromium|firefox|webkit
        [--root DIR] [--sdk DIR] [--timeout MS] [--grace MS] [--imports FILE]
-       [--persistent-context DIR] [--allow-degraded-trace] [--image] FILE [-- ARG...]
+       [--persistent-context DIR] [--allow-degraded-trace] [--cross-origin-isolated] [--image] FILE [-- ARG...]
 
 FILE is a portable run(context) test unless --image selects a Titan image.
 --imports names a module beneath --root whose default export is create's
@@ -31,6 +31,7 @@ export function parseOptions(argv) {
     if (arg === '--help' || arg === '-h') { options.help = true; continue; }
     if (arg === '--image') { options.jsTest = false; continue; }
     if (arg === '--allow-degraded-trace') { options.allowDegradedTrace = true; continue; }
+    if (arg === '--cross-origin-isolated') { options.crossOriginIsolated = true; continue; }
     if (arg.startsWith('--') && values.has(arg.slice(2))) {
       if (++index === argv.length) throw new Error(`${arg} requires a value`);
       options[arg.slice(2)] = argv[index];
@@ -122,8 +123,13 @@ async function run(options) {
           response.writeHead(405); response.end(); return;
         }
         const raw = (request.url ?? '').split('?')[0];
+        const isolation = options.crossOriginIsolated ? {
+          'Cross-Origin-Opener-Policy': 'same-origin',
+          'Cross-Origin-Embedder-Policy': 'require-corp',
+          'Cross-Origin-Resource-Policy': 'same-origin',
+        } : {};
         if (raw === '/') {
-          const headers = {'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store'};
+          const headers = {'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...isolation};
           if (options.csp) headers['Content-Security-Policy'] = options.csp;
           response.writeHead(200, headers);
           response.end(request.method === 'HEAD' ? undefined : html); return;
@@ -135,7 +141,7 @@ async function run(options) {
         const type = path.endsWith('.wasm') ? 'application/wasm' :
           /\.(?:mjs|js)$/.test(path) ? 'text/javascript; charset=utf-8' :
           /\.(?:json|map)$/.test(path) ? 'application/json' : 'application/octet-stream';
-        response.writeHead(200, {'Content-Type': type, 'Content-Length': bytes.length, 'Cache-Control': 'no-store'});
+        response.writeHead(200, {'Content-Type': type, 'Content-Length': bytes.length, 'Cache-Control': 'no-store', ...isolation});
         response.end(request.method === 'HEAD' ? undefined : bytes);
       })().catch(() => { if (!response.headersSent) response.writeHead(404); response.end(); });
     });

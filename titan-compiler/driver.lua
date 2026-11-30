@@ -9728,6 +9728,86 @@ function driver.finalize_resolver_context(context)
             context.linked_modules = modules
         end
     end
+    -- Browser worker-thread preload inventory: walk only modules actually
+    -- reached by this executable/test/emit-only graph (never dormant siblings
+    -- carried in an omnibus static archive), and populate it iff titan.thread
+    -- is reached. Unthreaded images keep ABI-2 compatibility with pre-T2
+    -- browser archives lacking `imports`; threaded images require complete
+    -- inventories on every reached static or embedded provider entry
+    -- (distinguishing absent `nil` from explicit empty `{}`).
+    context.browser_thread_modules = nil
+    if context.target == "browser" and executable then
+        local reached, queue, head = {}, {}, 1
+        local providers = {}
+        for _, provider in ipairs(selected_static_providers) do
+            for name in pairs(provider.entries) do providers[name] = provider end
+        end
+        for _, provider in ipairs(selected_embedded_providers) do
+            for name in pairs(provider.entries) do
+                if not providers[name] then providers[name] = provider end
+            end
+        end
+        local function visit(name)
+            if type(name) ~= "string" or reached[name] then return end
+            reached[name] = true
+            queue[#queue + 1] = name
+        end
+        for name in pairs(source_names) do visit(name) end
+        for name in pairs(selected_static_modules) do visit(name) end
+        for name in pairs(selected_embedded_modules) do visit(name) end
+        local missing_inventory = {}
+        while head <= #queue do
+            local name = queue[head]
+            head = head + 1
+            local mod = driver.imported[name]
+            if mod and mod ~= CIRCULAR_MARK then
+                for dep in pairs(mod.deps or {}) do visit(dep) end
+                if mod.object_metadata then
+                    for _, dep in ipairs(mod.object_metadata.imports or {}) do
+                        visit(type(dep) == "table" and dep.name or dep)
+                    end
+                    for dep in pairs(mod.object_metadata.bindings or {}) do visit(dep) end
+                end
+            end
+            local provider = providers[name]
+            local entry = provider and provider.entries[name]
+            if entry then
+                if entry.imports == nil then
+                    missing_inventory[#missing_inventory + 1] = {
+                        name = name,
+                        provider = provider.archive or provider.provider_file,
+                        embedded = provider.archive == nil,
+                    }
+                else
+                    for _, dep in ipairs(entry.imports) do visit(dep) end
+                end
+                for _, dep in ipairs(entry.source_requirements or {}) do visit(dep) end
+            end
+        end
+        if reached["titan.thread"] then
+            if #missing_inventory > 0 then
+                table.sort(missing_inventory, function(left, right)
+                    return util.bytewise_less(left.name, right.name)
+                end)
+                for _, item in ipairs(missing_inventory) do
+                    local label = item.embedded and "embedded provider" or "static provider"
+                    errors[#errors + 1] = label .. " '" .. tostring(item.provider) ..
+                        "' module '" .. item.name ..
+                        "' lacks an import inventory required for browser threads; rebuild the archive with this compiler"
+                end
+            else
+                local runner_name = require("titan-compiler.test_runner").MODULE_NAME
+                local thread_modules = {}
+                for name in pairs(reached) do
+                    if name ~= runner_name and (source_names[name] or providers[name]) then
+                        thread_modules[#thread_modules + 1] = name
+                    end
+                end
+                table.sort(thread_modules, util.bytewise_less)
+                context.browser_thread_modules = thread_modules
+            end
+        end
+    end
 
     -- Simple recovered aliases may reuse a canonical registry owner while
     -- final interfaces are replayed, so contextual resolution callbacks are
@@ -12357,8 +12437,7 @@ end
 
 function driver.browser_entrypoint_contents(modname, program_name, options)
     options = options or {}
-    local initializer = [[
-static int titan_browser_initialize_worker(lua_State *L) {
+    local preloads = [[
     luaL_openlibs(L);
     titan_browser_install_tmp_io(L);
     titan_install_searcher(L);
@@ -12371,9 +12450,46 @@ static int titan_browser_initialize_worker(lua_State *L) {
     lua_pushcfunction(L, $LUAOPEN);
     lua_setfield(L, -2, "$MODNAME");
     lua_settop(L, 0);
-    $LINKED_MODULE_INSTALL
+    $LINKED_MODULE_INSTALL]]
+    local initializer = "static int titan_browser_initialize_worker(lua_State *L) {\n" .. preloads .. [[
+
     lua_getglobal(L, "require");
     lua_pushliteral(L, "$MODNAME");
+    lua_call(L, 1, 0);
+    return 0;
+}
+]]
+    local thread_initializer = "static int titan_browser_install_preloads(lua_State *L) {\n" .. preloads .. [[
+
+    return 0;
+}
+static int titan_browser_initialize_worker(lua_State *L) {
+    titan_browser_install_preloads(L);
+    lua_getglobal(L, "require");
+    lua_pushliteral(L, "$MODNAME");
+    lua_call(L, 1, 0);
+    return 0;
+}
+static int titan_browser_initialize_thread_worker(lua_State *L) {
+    size_t i;
+    titan_browser_install_preloads(L);
+    for (i = 0; i < sizeof(titan_thread_preloads) / sizeof(*titan_thread_preloads); i++) {
+        titan_module_preload(L, titan_thread_preloads[i].name,
+            titan_thread_preloads[i].length, titan_thread_preloads[i].loader,
+            titan_thread_preloads[i].symbols);
+    }
+    lua_getglobal(L, "require");
+    lua_pushliteral(L, "titan.thread");
+    lua_call(L, 1, 0);
+    return 0;
+}
+static int titan_browser_thread_worker(lua_State *L) {
+    uint32_t ctrl = *(const uint32_t *)lua_touserdata(L, 1);
+    lua_settop(L, 0);
+    lua_getfield(L, LUA_REGISTRYINDEX, "_TITAN_THREAD_BOOTSTRAP");
+    if (lua_isnil(L, -1))
+        return luaL_error(L, "browser thread bootstrap is unavailable");
+    lua_pushinteger(L, (lua_Integer)ctrl);
     lua_call(L, 1, 0);
     return 0;
 }
@@ -12427,16 +12543,58 @@ static int titan_browser_worker(lua_State *L) {
 ]]
     local opener = "luaopen_" .. driver.mangle_module_name(modname)
     local modules = options.context and options.context.linked_modules
+    local thread_modules = options.context and options.context.browser_thread_modules
+    local has_thread = thread_modules ~= nil and #thread_modules > 0
     local declarations = "extern int luaopen_titan(lua_State *L);\nextern int " .. opener .. "(lua_State *L);"
     if modules then declarations = declarations .. "\n" .. perf.linked_module_catalog(modules) end
+    if has_thread then
+        local private_symbol = require("titan-compiler.coder.core").coder._private_symbol
+        local preload_decls, preload_entries, seen_openers, seen_resolvers = {}, {}, { [opener] = true }, {}
+        if modules then
+            for _, entry in ipairs(modules) do
+                if not entry.provider then
+                    seen_resolvers[private_symbol(entry.name, "native_symbol")] = true
+                end
+            end
+        else
+            preload_decls[#preload_decls + 1] = require("titan-compiler.cpreamble").source_visibility
+        end
+        for _, name in ipairs(thread_modules) do
+            local mod_opener = "luaopen_" .. driver.mangle_module_name(name)
+            if not seen_openers[mod_opener] then
+                seen_openers[mod_opener] = true
+                preload_decls[#preload_decls + 1] = "extern int " .. mod_opener .. "(lua_State *L);"
+            end
+            local resolver = private_symbol(name, "native_symbol")
+            if not seen_resolvers[resolver] then
+                seen_resolvers[resolver] = true
+                preload_decls[#preload_decls + 1] = "TITAN_SOURCE_LOCAL void *" .. resolver .. "(const char *symbol);"
+            end
+            local cname = c_string_contents(name)
+            preload_entries[#preload_entries + 1] = string.format(
+                '    { "%s", sizeof("%s") - 1, %s, %s },',
+                cname, cname, mod_opener, resolver)
+        end
+        declarations = declarations .. "\n" .. table.concat(preload_decls, "\n") .. [[
+
+struct titan_thread_preload_entry {
+    const char *name;
+    size_t length;
+    lua_CFunction loader;
+    TitanModuleSymbols symbols;
+};
+static const struct titan_thread_preload_entry titan_thread_preloads[] = {
+]] .. table.concat(preload_entries, "\n") .. "\n};"
+    end
     return driver.browser_c_image_contents(util.render(worker, {
         LUAOPEN = opener, MODNAME = c_string_contents(modname),
         SKIP = options.no_uv_bootstrap and "1" or "0",
     }), { declarations = declarations,
-        initializer = util.render(initializer, {
+        initializer = util.render(has_thread and thread_initializer or initializer, {
             LUAOPEN = opener, MODNAME = c_string_contents(modname),
             LINKED_MODULE_INSTALL = modules and perf.catalog_install("&titan_linked_modules") or "",
         }),
+        thread_entry = has_thread,
         program_name = c_string_contents(program_name or modname:gsub(".*[.]", "")) })
 end
 
@@ -16260,7 +16418,7 @@ function driver.compile_browser_image(contents, entrypoint, executable,
     if not executable then return nil, wasm end
     local sdk_inputs = { assets.runtime, context.target_descriptor.paths.liblua,
         context.target_descriptor.paths.lua_record, assets.factory, assets.loader,
-        assets.vfs, assets.sql, assets.storage_worker, assets.sqlite_service, assets.process }
+        assets.vfs, assets.sql, assets.storage_worker, assets.sqlite_service, assets.process, assets.threads }
     local inputs = { table.unpack(sdk_inputs) }
     append_argv(inputs, objects)
     append_argv(inputs, archives)
@@ -16383,6 +16541,7 @@ function driver.compile_browser_image(contents, entrypoint, executable,
     -- The storage runtime the linked image imports: its JavaScript joins the
     -- module, its worker (and SQLite service) are published beside it.
     local linked_storage, storage = driver.browserlink.storage(inventory.imports), nil
+    local linked_threads, threads_bytes = driver.browserlink.threads(inventory.imports), nil
     -- Titan owns a companion an earlier link evidently wrote: a worker with
     -- Titan's sentinel line, or a service the predecessor module names by
     -- digest. A link replaces or retires only those; any other file of that
@@ -16442,8 +16601,12 @@ function driver.compile_browser_image(contents, entrypoint, executable,
         process_bytes, err = context.io:read_file(assets.process)
         if not process_bytes then return nil, err end
     end
+    if linked_threads then
+        threads_bytes, err = context.io:read_file(assets.threads)
+        if not threads_bytes then return nil, err end
+    end
     module_bytes, err = driver.browserlink.embed(factory_bytes, loader_bytes, wasm:match("([^/\\]+)$"), identity,
-        storage, process_bytes)
+        storage, process_bytes, threads_bytes)
     if not module_bytes then return nil, err end
     valid, err = context.io:write_file(staged, module_bytes)
     if not valid then return nil, err end

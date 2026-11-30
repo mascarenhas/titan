@@ -40,7 +40,8 @@ async function bounded(promise, milliseconds) {
 }
 const usage = "usage: titan-browser-run [--engine node|chromium] [--timeout MS] [--grace MS]\n" +
     "                         [--chrome PATH] [--cdp pipe|port] [--root DIR]\n" +
-    "                         [--allow-degraded-trace] [--imports FILE] [--processes FILE] [--js-test] FILE [-- ARG...]\n";
+    "                         [--allow-degraded-trace] [--cross-origin-isolated]\n" +
+    "                         [--imports FILE] [--processes FILE] [--js-test] FILE [-- ARG...]\n";
 
 function parse(argv) {
     const options = { engine: "node", timeout: 30000, grace: 1500, cdp: "pipe", args: [], jsTest: false };
@@ -53,6 +54,7 @@ function parse(argv) {
         if (arg === "--probe") { options.probe = true; continue; }
         if (arg === "--js-test") { options.jsTest = true; continue; }
         if (arg === "--allow-degraded-trace") { options.allowDegradedTrace = true; continue; }
+        if (arg === "--cross-origin-isolated") { options.crossOriginIsolated = true; continue; }
         if (arg.startsWith("--") && values.has(arg.slice(2))) {
             if (++index === argv.length) throw new Error(`${arg} requires a value`);
             options[arg.slice(2)] = argv[index];
@@ -502,8 +504,13 @@ class ChromiumEngine {
     async serve(request, response, config) {
         if (request.method !== "GET" && request.method !== "HEAD") { response.writeHead(405); response.end(); return; }
         const raw = (request.url ?? "").split("?")[0];
+        const isolation = this.options.crossOriginIsolated ? {
+            "Cross-Origin-Opener-Policy": "same-origin",
+            "Cross-Origin-Embedder-Policy": "require-corp",
+            "Cross-Origin-Resource-Policy": "same-origin",
+        } : {};
         if (raw === "/") {
-            response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+            response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", ...isolation });
             response.end(request.method === "HEAD" ? undefined : this.html ?? ""); return;
         }
         const mount = raw.startsWith("/root/") ? config.root : raw.startsWith("/sdk/") ? assets : null;
@@ -515,7 +522,7 @@ class ChromiumEngine {
         if (!within(mount, path) || !(await stat(path)).isFile()) throw new Error("asset escapes mount");
         const type = path.endsWith(".wasm") ? "application/wasm" : path.endsWith(".mjs") || path.endsWith(".js") ? "text/javascript; charset=utf-8" : "application/octet-stream";
         const bytes = await readFile(path);
-        response.writeHead(200, { "Content-Type": type, "Content-Length": bytes.length, "Cache-Control": "no-store" });
+        response.writeHead(200, { "Content-Type": type, "Content-Length": bytes.length, "Cache-Control": "no-store", ...isolation });
         response.end(request.method === "HEAD" ? undefined : bytes);
     }
     event(message) {

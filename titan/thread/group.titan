@@ -174,12 +174,18 @@ local function Group:finish_thread(spawned: Thread<|nil|>,
   -- async and must not strand Group admission/completion accounting.
   self.active_threads[spawned] = nil
   defer self:release_slot()
-  const status = spawned:status()
   local failure: Error? = nil
-  case status
-  when failed(err) then
-    failure = err
-  else
+  do
+    const status = spawned:status()
+    case status
+    when failed(err) then
+      failure = err
+    else
+    end
+  catch
+    failure = Error(error, traceback)
+  end
+  if failure == nil then
     case monitor_status
     when failed(err) then
       failure = Error(err.error, err.traceback)

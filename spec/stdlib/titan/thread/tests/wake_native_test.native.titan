@@ -1,0 +1,71 @@
+-- Native-only retirement fault interposition tests (Linux static linkage).
+
+local function thread_native_retirement_case(context: test.Context,
+    workspace: string, scenario: string)
+  context:run(scenario, function (_: test.Context)
+    -- This is a safety deadline only, never an interleaving oracle. A broken
+    -- native cancellation/barrier cannot strand the aggregate indefinitely.
+    local output, why, code = thread_fault_command.capture({
+      "timeout", "--signal=KILL", "45s",
+      thread_fault_command.program(workspace, "thread_retirement_fault_app"), scenario,
+    }, workspace)
+    test.assert(why == "exit" and code == 0,
+      "native thread retirement scenario failed at " .. scenario .. ": " .. output)
+    test.assert(strings.find(output, "THREAD_RETIREMENT_OK") ~= nil,
+      "native thread retirement fixture omitted its checked join receipt")
+  end)
+end
+
+function test_native_thread_retirement_exit_join_retry_and_allocation_faults(context: test.Context)
+  if thread_fault_common.is_windows() then
+    test.skip("platform: retirement interposition requires Linux static archive linkage")
+  end
+  local host, why, code = thread_fault_command.capture({"uname", "-s"})
+  test.assert(why == "exit" and code == 0, host)
+  if host ~= "Linux\n" then
+    test.skip("platform: retirement interposition requires Linux static archive linkage")
+  end
+  local workspace = ""
+  runtime_test.run(function ()
+    workspace = thread_fault_fs.tmpname()
+    thread_fault_fs.unlink(workspace)
+    thread_fault_fs.mkdir(workspace)
+    context:cleanup(function () thread_fault_command.remove_tree(workspace) end)
+    thread_fault_fs.write_file(workspace .. "/thread_retirement_fault_api.h",
+      thread_fault_fs.read_file("spec/fixtures/stdlib/native/thread_retirement_fault_api.h"))
+    thread_fault_fs.write_file(workspace .. "/thread_retirement_fault_app.titan",
+      thread_fault_fs.read_file("spec/fixtures/stdlib/titan/thread_retirement_fault_app.titan"))
+    local flags = thread_fault_os.getenv("TITAN_EXTRA_LDFLAGS") or ""
+    flags = flags .. " -Wl,--wrap=uv_thread_create,--wrap=uv_thread_join" ..
+      ",--wrap=luaD_growstack,--wrap=luaS_newudata,--wrap=luaF_newCclosure,--wrap=luaH_set,--wrap=malloc"
+    local output, compile_why, status = thread_fault_command.compile(workspace,
+      "thread_retirement_fault_app",
+      {"--no-uv-bootstrap", "-X", thread_fault_command.fixture_object("thread_retirement_fault")},
+      true, {["TITAN_EXTRA_LDFLAGS"] = flags})
+    test.assert(compile_why == "exit" and status == 0,
+      "could not compile unchanged-provider retirement child: " .. output)
+  end)
+  thread_native_retirement_case(context, workspace, "prestart")
+  thread_native_retirement_case(context, workspace, "waiting")
+  thread_native_retirement_case(context, workspace, "proxy-success")
+  thread_native_retirement_case(context, workspace, "proxy-failure")
+  thread_native_retirement_case(context, workspace, "cached-success-join")
+  thread_native_retirement_case(context, workspace, "cached-failure-join")
+  thread_native_retirement_case(context, workspace, "cached-cancel-join")
+  thread_native_retirement_case(context, workspace, "slow-normal-join")
+  thread_native_retirement_case(context, workspace, "accepted-child-reason")
+  thread_native_retirement_case(context, workspace, "join-retry")
+  thread_native_retirement_case(context, workspace, "group-linked-join-retry")
+  thread_native_retirement_case(context, workspace, "group-finished-constructor-join-retry")
+  thread_native_retirement_case(context, workspace, "group-listener-return-oom")
+  thread_native_retirement_case(context, workspace, "group-listener-registration-oom")
+  thread_native_retirement_case(context, workspace, "group-map-admission-oom")
+  thread_native_retirement_case(context, workspace, "prepare-userdata-oom")
+  thread_native_retirement_case(context, workspace, "forwarding-stack-oom")
+  thread_native_retirement_case(context, workspace, "native-fallback-copy-oom")
+  thread_native_retirement_case(context, workspace, "child-prestart-cancel")
+  thread_native_retirement_case(context, workspace, "child-prestart-native-fallback")
+  thread_native_retirement_case(context, workspace, "wide-body-entry-oom")
+  thread_native_retirement_case(context, workspace, "wide-cleanup-entry-oom")
+  thread_native_retirement_case(context, workspace, "wide-prestart-cleanup-helper-oom")
+end

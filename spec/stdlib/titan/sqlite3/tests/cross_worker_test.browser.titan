@@ -1,0 +1,61 @@
+-- Browser cross-worker non-destructive SQLite Connection pre-detach guard tests (ARCH-5).
+local cw_sql_transfer = import "transfer"
+
+record CwSqlConnBox
+  const conn: sqlite3.Connection
+end
+
+record CwSqlDelegatingHook
+  local const conn: sqlite3.Connection
+end
+
+function CwSqlDelegatingHook.new(conn: sqlite3.Connection): CwSqlDelegatingHook
+  return { conn = conn }
+end
+
+function CwSqlDelegatingHook:to_transfer_payload(): string
+  return self.conn:to_transfer_payload()
+end
+
+function CwSqlDelegatingHook.from_transfer_payload(payload: string): CwSqlDelegatingHook
+  return { conn = sqlite3.Connection.from_transfer_payload(payload) }
+end
+
+local function cw_sql_expect_cross_worker_rejected(candidate: value, label: string)
+  const failure = expect_wrapper_error(function ()
+    const raw = cw_sql_transfer.encode_cross_worker_message(candidate)
+    defer cw_sql_transfer.discard_message(raw)
+  end)
+  test.assert(failure.message == "cannot transfer a browser SQLite Connection across threads" and
+      failure.operation == "to_transfer_payload",
+      label .. ": wrong SQLite cross-worker rejection: " .. failure.message)
+end
+
+function test_sqlite3_browser_cross_worker_pre_detach(_: test.Context)
+  runtime_test.run(function ()
+    const conn = sqlite3.connect(":memory:")
+    defer conn:close()
+    execute_sql(conn, "CREATE TABLE t (v INTEGER)")
+    execute_sql(conn, "INSERT INTO t VALUES (10)")
+    conn:set_autocommit(false)
+    execute_sql(conn, "INSERT INTO t VALUES (20)")
+
+    -- Direct, nested record, closure capture, and delegating custom hook must all
+    -- reject BEFORE calling detach(id), keeping the source Connection and its
+    -- open transaction intact.
+    cw_sql_expect_cross_worker_rejected(conn, "direct Connection")
+    cw_sql_expect_cross_worker_rejected(CwSqlConnBox(conn), "record Connection")
+    cw_sql_expect_cross_worker_rejected(function (): boolean
+      return conn:get_autocommit()
+    end, "closure-captured Connection")
+    cw_sql_expect_cross_worker_rejected(CwSqlDelegatingHook(conn), "delegating hook Connection")
+
+    test.assert(not conn:get_autocommit(),
+        "rejected cross-worker encode lost explicit transaction")
+    test.assert(scalar_integer(conn, "SELECT sum(v) FROM t") == 30,
+        "rejected cross-worker encode corrupted or detached Connection")
+    conn:commit()
+    test.assert(conn:get_autocommit() and scalar_integer(conn, "SELECT sum(v) FROM t") == 30,
+        "Connection could not commit after rejected cross-worker encode")
+  end)
+end

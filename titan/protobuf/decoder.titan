@@ -61,11 +61,12 @@ local function WireReader:field(number: integer, wire: integer,
   if wire == 5 then return 0, self:take(4), 4 end
   if wire == 3 then
     require_depth(depth)
+    const start = self.position
     while self.position < self.limit do
       local nested_number, nested_wire = self:key()
       if nested_wire == 4 then
         if nested_number ~= number then raise "protobuf: mismatched end group" end
-        return 0, 0, 0
+        return 0, start, self.position - start
       end
       self:field(nested_number, nested_wire, depth + 1)
     end
@@ -315,17 +316,22 @@ local function decode_record(message: Message, descriptor: reflect.RecordType,
   return decode_record_fields(message, descriptor, depth)
 end
 
-local function Message:union_variant(descriptor: reflect.UnionType):
-    (reflect.VariantType, Message)
+-- Select the active union variant under Protocol Buffers oneof reset rules:
+-- switching to another recognized variant discards earlier chunks of prior
+-- variants, while consecutive occurrences of the final variant merge in order.
+local function Message:select_union_variant(variant_count: integer):
+    (integer, foreign const *uint8_t, integer, integer, string?, boolean)
   local selected = 0
   local selected_field = 0
   local extra_chunks: {integer}? = nil
+  local saw_other = false
   for index = 1, self.count do
     const field = self:entry(index)
     const ordinal = field_ordinal(field.number)
-    if ordinal >= 1 and ordinal <= #descriptor.variants then
+    if ordinal >= 1 and ordinal <= variant_count then
       require_wire(field, 2)
       if selected ~= ordinal then
+        if selected ~= 0 then saw_other = true end
         selected = ordinal
         selected_field = index
         extra_chunks = nil
@@ -340,7 +346,6 @@ local function Message:union_variant(descriptor: reflect.UnionType):
   if selected == 0 then
     raise "protobuf: union has no recognized variant"
   end
-  const variant = descriptor.variants[selected]
   if extra_chunks ~= nil then
     const payload = string.writer()
     for index = 1, #extra_chunks do
@@ -348,11 +353,18 @@ local function Message:union_variant(descriptor: reflect.UnionType):
       payload:write(slice_to_string(self.base, chunk.offset, chunk.length))
     end
     const merged = payload:drain()
-    return variant, read_message_slice(merged, 0, #merged, merged, self.context)
+    return selected, merged, 0, #merged, merged, saw_other
   end
   const field = self:entry(selected_field)
-  return variant, read_message_slice(
-      self.base, field.offset, field.length, self.holder, self.context)
+  return selected, self.base, field.offset, field.length, self.holder, saw_other
+end
+
+local function Message:union_variant(descriptor: reflect.UnionType):
+    (reflect.VariantType, Message)
+  local selected, base, offset, length, holder?, _ =
+    self:select_union_variant(#descriptor.variants)
+  return descriptor.variants[selected],
+    read_message_slice(base, offset, length, holder, self.context)
 end
 
 local function decode_union(message: Message, descriptor: reflect.UnionType,
@@ -697,4 +709,513 @@ end
 -- payload exactly as a field of that nominal type.
 local function decode_dynamic_nominal(message: Message, depth: integer): value
   return decode_field(message, 3, message:dynamic_descriptor(depth), depth)
+end
+
+-- Cross-worker wire validation and recursive TransferValue.is_closure
+-- transcoding reusing Message's indexed field directory, union oneof reset
+-- rules, type resolution, and protobuf buffer writers.
+local const TRANSCODE_PROCESS_LOCAL_ERROR =
+  "cannot transfer a process-local Lua state, C function, or pointer across browser threads"
+local const TRANSCODE_FOREIGN_POINTER_ERROR =
+  "cannot transfer a foreign pointer across browser threads"
+
+local type ClosureEntryTranslator = function (string, integer, boolean): (integer, integer)
+
+local function write_raw_slice(buf: foreign *titan_protobuf_buffer,
+    base: foreign const *uint8_t, offset: integer, length: integer)
+  if length <= 0 then return end
+  if ffi.titan_protobuf_buf_write_raw(
+      buf, (base + offset) as foreign const *char, length as foreign size_t) == 0 then
+    raise "protobuf: out of memory"
+  end
+end
+
+local function write_raw_field(buf: foreign *titan_protobuf_buffer,
+    base: foreign const *uint8_t, field: foreign const *titan_protobuf_field)
+  write_key(buf, field.number, field.wire)
+  if field.wire == 0 then
+    write_varint(buf, field.bits)
+  elseif field.wire == 1 or field.wire == 5 or field.wire == 3 then
+    write_raw_slice(buf, base, field.offset, field.length)
+  elseif field.wire == 2 then
+    write_varint(buf, field.length)
+    write_raw_slice(buf, base, field.offset, field.length)
+  else
+    raise "protobuf: invalid wire type"
+  end
+end
+local function wrap_single_bytes_field(number: integer, payload: string): string
+  const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  defer ffi.titan_protobuf_buf_free_heap(buf)
+  write_bytes(buf, number, payload)
+  return buffer_to_string(buf)
+end
+
+local function wrap_raw_field(base: foreign const *uint8_t,
+    field: foreign const *titan_protobuf_field): string
+  const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  defer ffi.titan_protobuf_buf_free_heap(buf)
+  write_raw_field(buf, base, field)
+  return buffer_to_string(buf)
+end
+
+local function wrap_transfer_triple(selected: integer, first: string,
+    second_bytes: string?, second_fixed64: integer, third: string): string
+  const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  defer ffi.titan_protobuf_buf_free_heap(buf)
+  const mark = begin_nested(buf, selected)
+  write_bytes(buf, 1, first)
+  if second_bytes ~= nil then
+    write_bytes(buf, 2, second_bytes)
+  else
+    write_fixed64(buf, 2, second_fixed64)
+  end
+  write_bytes(buf, 3, third)
+  end_nested(buf, mark)
+  return buffer_to_string(buf)
+end
+
+local function rebuild_indexed_field(message: Message, number: integer,
+    updates: {integer: string}): string
+  const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  defer ffi.titan_protobuf_buf_free_heap(buf)
+  for index = 1, message.count do
+    const updated? = updates[index]
+    if updated ~= nil then
+      write_bytes(buf, number, updated)
+    else
+      write_raw_field(buf, message.base, message:entry(index))
+    end
+  end
+  return buffer_to_string(buf)
+end
+
+local function Message:rebuild(rewritten: {integer: string}): string
+  const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  defer ffi.titan_protobuf_buf_free_heap(buf)
+  for index = 1, self.count do
+    const field = self:entry(index)
+    const replacement? = rewritten[field.number]
+    if replacement ~= nil then
+      if index == self:last_index(field.number) then
+        write_bytes(buf, field.number, replacement)
+      end
+    else
+      write_raw_field(buf, self.base, field)
+    end
+  end
+  return buffer_to_string(buf)
+end
+
+local function Message:required_bytes(number: integer): string
+  const field = self:last(number)
+  if field == nil then raise "protobuf: missing required field " .. number end
+  require_wire(field, 2)
+  return slice_to_string(self.base, field.offset, field.length)
+end
+
+local function Message:required_fixed64(number: integer): integer
+  const field = self:last(number)
+  if field == nil then raise "protobuf: missing required field " .. number end
+  require_wire(field, 1)
+  return ffi.titan_protobuf_read_fixed64(self.base, field.offset as foreign size_t)
+end
+
+local function transcode_load_nominal(module: string, name: string): reflect.NominalType
+  local found? = reflect.find_nominal(name)
+  if found == nil and nominal_loader ~= nil then
+    nominal_loader(module, name)
+    found = reflect.find_nominal(name)
+  end
+  if found == nil then raise "protobuf: unknown nominal type " .. name end
+  return found
+end
+
+local function transcode_array_wire(message: Message, element: reflect.Type,
+    depth: integer, translate: ClosureEntryTranslator, to_wire: boolean): (string, boolean)
+  require_depth(depth)
+  local changed = false
+  const slot_updates: {integer: string} = {}
+  for index = 1, message.count do
+    const field = message:entry(index)
+    if field.number == 1 then
+      require_wire(field, 2)
+      const slot = read_message_slice(
+          message.base, field.offset, field.length, message.holder, nil)
+      if slot:last(1) ~= nil then
+        local new_elem, elem_changed =
+          transcode_field_wire(slot, 1, element, depth + 1, translate, to_wire)
+        if elem_changed then
+          slot_updates[index] = slot:rebuild({ [1] = new_elem })
+          changed = true
+        end
+      end
+    elseif field.number == 2 then
+      require_wire(field, 0)
+      if field.bits ~= 0 and field.bits ~= 1 then raise "protobuf: invalid boolean" end
+    end
+  end
+  if not changed then return "", false end
+  return rebuild_indexed_field(message, 1, slot_updates), true
+end
+
+local function transcode_foreign_array_wire(message: Message, element: reflect.Type,
+    depth: integer, translate: ClosureEntryTranslator, to_wire: boolean): (string, boolean)
+  require_depth(depth)
+  for index = 1, message.count do
+    const field = message:entry(index)
+    if field.number == 1 then
+      require_wire(field, 2)
+      const slot = read_message_slice(
+          message.base, field.offset, field.length, message.holder, nil)
+      transcode_field_wire(slot, 1, element, depth + 1, translate, to_wire)
+    end
+  end
+  return "", false
+end
+
+local function transcode_foreign_struct_wire(message: Message,
+    structure: reflect.ForeignStructType, depth: integer,
+    translate: ClosureEntryTranslator, to_wire: boolean): (string, boolean)
+  require_depth(depth)
+  require_struct(structure)
+  for index = 1, #structure.fields do
+    transcode_field_wire(message, field_number(index),
+      structure.fields[index].type, depth + 1, translate, to_wire)
+  end
+  return "", false
+end
+
+local function transcode_value_wire(message: Message, depth: integer,
+    translate: ClosureEntryTranslator, to_wire: boolean): (string, boolean)
+  local selected = 0
+  local switched = false
+  for index = 1, message.count do
+    const number: integer = message:entry(index).number
+    if number >= 1 and number <= 6 then
+      if selected ~= 0 and selected ~= number then switched = true end
+      selected = number
+    end
+  end
+  if selected == 0 then return "", false end
+  if selected <= 4 then
+    const field = message:last(selected)
+    if selected == 1 then
+      require_wire(field, 0)
+      if field.bits ~= 0 and field.bits ~= 1 then raise "protobuf: invalid boolean" end
+    elseif selected == 2 then
+      require_wire(field, 0)
+    elseif selected == 3 then
+      require_wire(field, 1)
+    else
+      require_wire(field, 2)
+    end
+    if not switched then return "", false end
+    return wrap_raw_field(message.base, field), true
+  elseif selected == 5 then
+    const nominal_msg = message:merged_message(5)
+    const module = nominal_msg:required_bytes(1)
+    const name = nominal_msg:required_bytes(2)
+    const found = transcode_load_nominal(module, name)
+    local new_payload = ""
+    local payload_changed = false
+    case found
+    when is_record(record_type) then
+      new_payload, payload_changed = transcode_field_wire(
+          nominal_msg, 3, reflect.Type.is_record(record_type), depth, translate, to_wire)
+    when is_union(union_type) then
+      new_payload, payload_changed = transcode_field_wire(
+          nominal_msg, 3, reflect.Type.is_union(union_type), depth, translate, to_wire)
+    else raise "protobuf: nominal kind mismatch for " .. name
+    end
+    if not payload_changed and not switched then return "", false end
+    if payload_changed then
+      return wrap_single_bytes_field(5, nominal_msg:rebuild({ [3] = new_payload })), true
+    end
+    local base, offset, length, _? = message:merged_slice(5)
+    return wrap_single_bytes_field(5, slice_to_string(base, offset, length)), true
+  else
+    const arr_msg = message:merged_message(6)
+    local new_arr, arr_changed =
+      transcode_array_wire(arr_msg, dynamic_value, depth, translate, to_wire)
+    if not arr_changed and not switched then return "", false end
+    if arr_changed then
+      return wrap_single_bytes_field(6, new_arr), true
+    end
+    local base, offset, length, _? = message:merged_slice(6)
+    return wrap_single_bytes_field(6, slice_to_string(base, offset, length)), true
+  end
+end
+
+local function transcode_transfer_value_wire(
+    base: foreign const *uint8_t, offset: integer, length: integer,
+    holder: string?, depth: integer,
+    translate: ClosureEntryTranslator, to_wire: boolean): (string, boolean)
+  require_depth(depth)
+  check_message_size(length)
+  const message = read_message_slice(base, offset, length, holder, nil)
+  local selected, vbase, voff, vlen, vholder?, saw_other = message:select_union_variant(12)
+  if selected == 6 or selected == 7 or selected == 8 then
+    raise TRANSCODE_PROCESS_LOCAL_ERROR
+  end
+  const parts = read_message_slice(vbase, voff, vlen, vholder, nil)
+  if selected == 1 then
+    if not saw_other then return "", false end
+    return wrap_single_bytes_field(1, slice_to_string(vbase, voff, vlen)), true
+  elseif selected <= 5 then
+    const field = parts:last(1)
+    if field == nil then raise "protobuf: missing required field 1" end
+    if selected == 2 then
+      require_wire(field, 0)
+      if field.bits ~= 0 and field.bits ~= 1 then raise "protobuf: invalid boolean" end
+    elseif selected == 3 then
+      require_wire(field, 0)
+    elseif selected == 4 then
+      require_wire(field, 1)
+    else
+      require_wire(field, 2)
+    end
+    if not saw_other then return "", false end
+    return wrap_single_bytes_field(selected, slice_to_string(vbase, voff, vlen)), true
+  elseif selected == 9 or selected == 10 then
+    const module = parts:required_bytes(1)
+    const name = parts:required_bytes(2)
+    const data = parts:required_bytes(3)
+    const nominal = transcode_load_nominal(module, name)
+    local new_data = ""
+    local data_changed = false
+    if selected == 9 then
+      case nominal
+      when is_record(descriptor) then
+        new_data, data_changed = transcode_record_wire(
+            data, 0, #data, data, descriptor, depth + 1, translate, to_wire)
+      else raise "protobuf: nominal kind mismatch for " .. name
+      end
+    else
+      case nominal
+      when is_union(descriptor) then
+        new_data, data_changed = transcode_union_wire(
+            data, 0, #data, data, descriptor, depth + 1, translate, to_wire)
+      else raise "protobuf: nominal kind mismatch for " .. name
+      end
+    end
+    if not data_changed and not saw_other then return "", false end
+    return wrap_transfer_triple(
+        selected, module, name, 0, data_changed and new_data or data), true
+  elseif selected == 11 then
+    const module = parts:required_bytes(1)
+    const entry_bits = parts:required_fixed64(2)
+    const data = parts:required_bytes(3)
+    local target_bits, capture_count = translate(module, entry_bits, to_wire)
+    local new_data, data_changed = transcode_closure_wire(
+        data, 0, #data, data, capture_count, depth + 1, translate, to_wire)
+    return wrap_transfer_triple(
+        11, module, nil, target_bits, data_changed and new_data or data), true
+  else
+    const module = parts:required_bytes(1)
+    const name = parts:required_bytes(2)
+    const payload = parts:required_bytes(3)
+    if not saw_other then return "", false end
+    return wrap_transfer_triple(12, module, name, 0, payload), true
+  end
+end
+
+local function transcode_scalar_field(field: foreign const *titan_protobuf_field,
+    descriptor: reflect.Type)
+  case descriptor
+  when is_nil() then require_wire(field, 2)
+  when is_boolean() then
+    require_wire(field, 0)
+    if field.bits ~= 0 and field.bits ~= 1 then raise "protobuf: invalid boolean" end
+  when is_integer() then require_wire(field, 0)
+  when is_float() then require_wire(field, 1)
+  when is_string() then require_wire(field, 2)
+  when is_foreign_integer() then require_wire(field, 0)
+  when is_foreign_float(spelling) then
+    if spelling == "long double" then require_wire(field, 2)
+    elseif spelling == "float" then require_wire(field, 5)
+    elseif spelling == "double" then require_wire(field, 1)
+    else raise "protobuf: unsupported foreign floating type " .. spelling
+    end
+  when is_foreign_pointer() then
+    require_wire(field, 1)
+    raise TRANSCODE_FOREIGN_POINTER_ERROR
+  else raise "protobuf: unsupported field type"
+  end
+end
+
+local function transcode_field_wire(message: Message, number: integer,
+    descriptor: reflect.Type, depth: integer,
+    translate: ClosureEntryTranslator, to_wire: boolean): (string, boolean)
+  require_depth(depth)
+  local resolved = resolve_type(descriptor)
+  const field = message:last(number)
+  while true do
+    case resolved
+    when is_option(base) then
+      if field == nil then return "", false end
+      resolved = resolve_type(base)
+    else break
+    end
+  end
+  if field == nil then
+    case resolved
+    when is_nil() then return "", false
+    when is_value() then return "", false
+    end
+    raise "protobuf: missing required field " .. number
+  end
+  case resolved
+  when is_value() then
+    return transcode_value_wire(message:merged_message(number), depth, translate, to_wire)
+  when is_array{elem_descriptor} then
+    return transcode_array_wire(
+        message:merged_message(number), elem_descriptor, depth, translate, to_wire)
+  when is_record(record_type) then
+    if find_resource_codec_by_name(record_type.name) ~= nil then
+      require_wire(field, 2)
+      return "", false
+    end
+    local _?, decode? = find_transfer_hooks(record_type, "protobuf")
+    if decode ~= nil then
+      require_wire(field, 2)
+      return "", false
+    end
+    local base, offset, length, holder? = message:merged_slice(number)
+    return transcode_record_wire(
+        base, offset, length, holder, record_type, depth, translate, to_wire)
+  when is_union(union_type) then
+    local base, offset, length, holder? = message:merged_slice(number)
+    return transcode_union_wire(
+        base, offset, length, holder, union_type, depth, translate, to_wire)
+  when is_foreign_struct(structure) then
+    return transcode_foreign_struct_wire(
+        message:merged_message(number), structure, depth, translate, to_wire)
+  when is_foreign_array{elem_descriptor, len} then
+    require_foreign_array(len)
+    return transcode_foreign_array_wire(
+        message:merged_message(number), elem_descriptor, depth, translate, to_wire)
+  else
+    transcode_scalar_field(field, resolved)
+    return "", false
+  end
+end
+
+local function transcode_record_wire(
+    base: foreign const *uint8_t, offset: integer, length: integer,
+    holder: string?, descriptor: reflect.RecordType, depth: integer,
+    translate: ClosureEntryTranslator, to_wire: boolean): (string, boolean)
+  require_depth(depth)
+  require_record(descriptor)
+  check_message_size(length)
+  const message = read_message_slice(base, offset, length, holder, nil)
+  local changed = false
+  const rewritten: {integer: string} = {}
+  for index = 1, #descriptor.fields do
+    const number = field_number(index)
+    local new_field, field_changed = transcode_field_wire(
+        message, number, descriptor.fields[index].type, depth + 1, translate, to_wire)
+    if field_changed then
+      rewritten[number] = new_field
+      changed = true
+    end
+  end
+  if not changed then return "", false end
+  return message:rebuild(rewritten), true
+end
+
+local function transcode_union_wire(
+    base: foreign const *uint8_t, offset: integer, length: integer,
+    holder: string?, descriptor: reflect.UnionType, depth: integer,
+    translate: ClosureEntryTranslator, to_wire: boolean): (string, boolean)
+  if descriptor.name == "titan.transfer.TransferValue" then
+    return transcode_transfer_value_wire(
+        base, offset, length, holder, depth, translate, to_wire)
+  end
+  require_depth(depth)
+  require_union(descriptor)
+  check_message_size(length)
+  const message = read_message_slice(base, offset, length, holder, nil)
+  local selected, vbase, voff, vlen, vholder?, saw_other =
+    message:select_union_variant(#descriptor.variants)
+  const variant = descriptor.variants[selected]
+  const variant_number = field_number(selected)
+  const parts = read_message_slice(vbase, voff, vlen, vholder, nil)
+  local changed = false
+  const rewritten: {integer: string} = {}
+  for index = 1, #variant.parts do
+    const number = field_number(index)
+    local new_part, part_changed = transcode_field_wire(
+        parts, number, variant.parts[index].type, depth + 1, translate, to_wire)
+    if part_changed then
+      rewritten[number] = new_part
+      changed = true
+    end
+  end
+  if not changed and not saw_other then return "", false end
+  return wrap_single_bytes_field(variant_number,
+      changed and parts:rebuild(rewritten) or slice_to_string(vbase, voff, vlen)), true
+end
+
+local function transcode_closure_wire(
+    base: foreign const *uint8_t, offset: integer, length: integer,
+    holder: string?, capture_count: integer, depth: integer,
+    translate: ClosureEntryTranslator, to_wire: boolean): (string, boolean)
+  require_depth(depth)
+  check_message_size(length)
+  const message = read_message_slice(base, offset, length, holder, nil)
+  if message:last(1) == nil then raise "protobuf: missing required field 1" end
+  if message:last(2) == nil then raise "protobuf: missing required field 2" end
+  const policies_msg = message:merged_message(1)
+  const was_msg = message:merged_message(2)
+  local policy_count = 0
+  local policies_changed = false
+  const slot_updates: {integer: string} = {}
+  for index = 1, policies_msg.count do
+    const field = policies_msg:entry(index)
+    if field.number == 1 then
+      require_wire(field, 2)
+      policy_count = policy_count + 1
+      const slot = read_message_slice(
+          policies_msg.base, field.offset, field.length, policies_msg.holder, nil)
+      if slot:last(1) == nil then raise "invalid closure capture count" end
+      local sbase, soff, slen, sholder? = slot:merged_slice(1)
+      local new_policy, policy_changed = transcode_transfer_value_wire(
+          sbase, soff, slen, sholder, depth + 1, translate, to_wire)
+      if policy_changed then
+        slot_updates[index] = slot:rebuild({ [1] = new_policy })
+        policies_changed = true
+      end
+    elseif field.number == 2 then
+      require_wire(field, 0)
+      if field.bits ~= 0 and field.bits ~= 1 then raise "protobuf: invalid boolean" end
+    end
+  end
+  local was_count = 0
+  for index = 1, was_msg.count do
+    const field = was_msg:entry(index)
+    if field.number == 1 then
+      require_wire(field, 2)
+      was_count = was_count + 1
+      const slot = read_message_slice(
+          was_msg.base, field.offset, field.length, was_msg.holder, nil)
+      const flag = slot:last(1)
+      if flag == nil then raise "invalid closure capture count" end
+      require_wire(flag, 0)
+      if flag.bits ~= 0 and flag.bits ~= 1 then raise "protobuf: invalid boolean" end
+    elseif field.number == 2 then
+      require_wire(field, 0)
+      if field.bits ~= 0 and field.bits ~= 1 then raise "protobuf: invalid boolean" end
+    end
+  end
+  if policy_count ~= capture_count or was_count ~= capture_count then
+    raise "invalid closure capture count"
+  end
+  if not policies_changed then return "", false end
+  return message:rebuild({ [1] = rebuild_indexed_field(policies_msg, 1, slot_updates) }), true
 end

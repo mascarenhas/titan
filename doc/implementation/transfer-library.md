@@ -467,38 +467,41 @@ These rules are generic; domain chapters keep only their gate and schema:
   module state: Runtime initialization binds it, shutdown admission clears it,
   and native reconstruction refuses an absent binding.
 
+## Cross-worker wire packets and closure transcoding
+
+`titan.transfer` supports cross-worker transports (such as browser `titan.thread`) while maintaining strict **one-way dependency inversion**: neither `transfer`, `fs`, `sqlite3`, nor `async` imports `titan.thread`.
+
+- **Provider-gated attachments and pre-detach scope flag:** `register_cross_worker_provider(can_attach?)` stores an optional module-local callback `cross_worker_can_attach` (populated by `titan.thread` at module init). `ResourceScope.cross_worker` marks cross-worker encode scopes: `ResourceScope:attach` calls `cross_worker_can_attach(release)` before reserving or retaining and raises `"cannot attach a process-local native resource across browser threads"` if the provider is unset or returns `< 0`. `is_cross_worker_encode()` exposes the active scope flag so instance-local hooks (browser `fs.File` and `sqlite3.Connection`) can reject cross-worker transfers non-destructively before detaching.
+- **Closure-ordinal transcoding (`protobuf.transcode_transfer_wire`):** Because raw function pointers are meaningless across independent WebAssembly linear memories, `encode_cross_worker_message` rejects process-local kinds (`STATE`, `FUNCTION`, `POINTER`, and foreign pointers), replaces a top-level closure's `message.entry` with its `uint32` manifest ordinal in `message.integer` (`entry == nil`), and invokes `protobuf.transcode_transfer_wire` to validate and rewrite nested `TransferValue.is_closure` entries using tagged 64-bit ordinals (`CLOSURE_ORDINAL_TAG = 0x434C4F5300000000 | uint32_ordinal`). When transcoding replaces a nominal or closure buffer, `move_message_resources` moves committed resource entries into the replacement packet in one non-throwing native interval.
+- **Wire validation and two-phase decode claim masking:** `protobuf.transcode_transfer_wire` (`titan/protobuf/decoder.titan`) reuses `Message`'s indexed field directory, enforces the shared `TITAN_CODEC_DEPTH_LIMIT = 128`, applies Protocol Buffers oneof-reset rules via `Message:select_union_variant`, and validates nested protobuf framing even for unit variants (`TransferValue.is_nil()` / zero-part union variants). `decode_cross_worker_message` runs in two phases: Phase 1 keeps `scope.message = nil` (blocking `claim_resource` / `claim_registered_resource`) while `transcode_transfer_wire` validates structure and translates ordinals back to destination manifest entries; Phase 2 assigns `scope.message = message` and transfers packet ownership into the scope before calling `protobuf.deserialize_nominal_buffer_with_context` or `restore_closure_from_buffer`.
+
 ## Browser subset and verification
 
 `titan.transfer` is part of the [browser standard
 library](browser-target.md#the-browser-standard-library) because its imports
 (`reflect`, `protobuf`, `gc`, and through them `string`, `peg`, and
-`iteration`) reach no native-only module. It is delivered for same-instance
-data behavior: encoding, decoding, copying, and discarding packets, the scoped
-resource table, and `transfer_load_module` through the image's static preload
-table. Threads and async Receivers are unavailable there, so no packet leaves
-the instance. Synchronous independent `lua` states use the shared transfer
-policies through the Lua-value carrier, not packet transport. Nominal
-encoding and decoding use protobuf's shared
-[nesting limit](protobuf-library.md#nesting-limit): 127 accepted record levels
-on both native and browser targets.
+`iteration`) reach no native-only module. On the browser target it serves both
+same-instance data transfer (including synchronous independent `lua` states
+through the Lua-value carrier) and cross-worker `titan.thread` packets (through
+`encode_cross_worker_message` / `decode_cross_worker_message`); `async.Receiver`
+remains native-only. Nominal encoding, decoding, and cross-worker transcoding
+all share protobuf's [nesting limit](protobuf-library.md#nesting-limit): 127
+accepted record levels (`TITAN_CODEC_DEPTH_LIMIT = 128`) on both native and
+browser targets.
 
-The same-instance cases live in the `transfer.tests` folder owner
-(`spec/stdlib/titan/transfer/tests/`), which imports only the browser subset,
-owner-local support, and `support.common.titan`, and runs in both the native
-aggregate and the browser core stdlib suite. It exercises all three raw
-exports: `copy_message` and `discard_message` (nil handling, copied scalar
-ownership, refusal to copy a packet with resources, retained and released
-resource ownership) and `transfer_load_module` on the current state (an
-explicit canonical-name length with trailing bytes beyond it, one pushed
-userdata equal to the registered module, and identity on a second load).
-`depth_test.titan` (`test_target_depth_boundaries`) derives its depths and
-message from `ffi.TITAN_CODEC_DEPTH_LIMIT` and checks, through both
-`TransferValue` policies and raw packets on the generated and reflective
-paths, that the accepted chain round-trips, that encoding and decoding one
-level deeper raise the protobuf nesting error, and that a rejected packet is
-still consumed; the same 127/128 boundary holds on both targets. The shared
+The same-instance and cross-worker cases live in the `transfer.tests` folder
+owner (`spec/stdlib/titan/transfer/tests/`), which imports only the browser
+subset, owner-local support, and `support.common.titan`, and runs in both the
+native aggregate and the browser core stdlib suite. Alongside `copy_message`,
+`discard_message`, `transfer_load_module`, and `depth_test.titan`
+(`test_target_depth_boundaries`), `cross_worker_test.titan` verifies
+`register_cross_worker_provider`, `is_cross_worker_encode`,
+`encode_cross_worker_message`, `decode_cross_worker_message`, recursive closure
+ordinal transcoding, oneof-reset and unit-variant framing checks, two-phase
+claim masking, and process-local rejection on both targets. The shared
 `lua.tests` contributors exercise the independent-state carrier through both
 `run` and `run_from_loader`, including copied closures and custom record hooks.
 Native Receiver and cross-thread consumers remain in the `async.tests`
 contributors `transfer_payload_test.native.titan` and
-`transfer_scope_reuse_test.native.titan` and in `thread.tests`.
+`transfer_scope_reuse_test.native.titan` and in `thread.tests` (which runs on
+both native and browser).

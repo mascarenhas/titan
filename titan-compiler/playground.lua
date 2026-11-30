@@ -375,7 +375,7 @@ end
 -- `worker` sources and its `sqlite` service bytes; `companions` lists each
 -- `{ name, bytes }` to publish beside `app.wasm` (`app.worker.mjs`, then
 -- `app.sqlite3.wasm`).
-function playground.build_trace(linked, identity, factory, loader, storage)
+function playground.build_trace(linked, identity, factory, loader, storage, threads)
     local image, map = browsertrace.dwarf_map(linked, IMAGE .. ".map", IMAGE)
     if not image then return nil, map end
     local inventory, err, oversized = browserlink.image_inventory(image)
@@ -419,8 +419,17 @@ function playground.build_trace(linked, identity, factory, loader, storage)
         end
         process_source = storage.process
     end
+    local linked_threads, thread_source = browserlink.threads(inventory.imports), nil
+    if linked_threads then
+        local thread_arg = threads
+        if thread_arg == nil and type(storage) == "table" then thread_arg = storage.threads end
+        if type(thread_arg) ~= "string" then
+            return nil, "this image links the browser thread runtime; pass the bundle's thread source"
+        end
+        thread_source = thread_arg
+    end
     local module
-    module, err = browserlink.embed(factory, loader, IMAGE, identity, embedded, process_source)
+    module, err = browserlink.embed(factory, loader, IMAGE, identity, embedded, process_source, thread_source)
     if not module then return nil, err end
     return { mjs = module, wasm = image, trace = trace, map = map, companions = companions }
 end
@@ -529,11 +538,50 @@ function operations.emit_c(service, strings)
     return ok(result)
 end
 
--- The bundle's storage sources follow the loader, all four or none.
+-- The bundle's optional runtime sources follow the loader as explicitly tagged
+-- entries so payload bytes can never collide with tags:
+--   - ("storage", vfs, sql, worker, sqlite),
+--   - ("process", source),
+--   - ("threads", source).
 function operations.build_trace(_, strings)
-    if strings[6] ~= nil and strings[9] == nil then error("incomplete browser storage sources", 0) end
-    local image, err = playground.build_trace(strings[2], strings[3], strings[4], strings[5], strings[6] and
-        { vfs = strings[6], sql = strings[7], worker = strings[8], sqlite = strings[9], process = strings[10] })
+    local index, storage, process, threads = 6, nil, nil, nil
+    while strings[index] ~= nil do
+        local tag = strings[index]
+        if tag == "storage" then
+            if storage ~= nil or strings[index + 4] == nil then
+                error("incomplete browser storage sources", 0)
+            end
+            storage = {
+                vfs = strings[index + 1], sql = strings[index + 2],
+                worker = strings[index + 3], sqlite = strings[index + 4],
+            }
+            index = index + 5
+        elseif tag == "process" then
+            if process ~= nil or strings[index + 1] == nil then
+                error("incomplete browser storage sources", 0)
+            end
+            process = strings[index + 1]
+            index = index + 2
+        elseif tag == "threads" then
+            if threads ~= nil or strings[index + 1] == nil then
+                error("incomplete browser storage sources", 0)
+            end
+            threads = strings[index + 1]
+            index = index + 2
+        else
+            error("incomplete browser storage sources", 0)
+        end
+    end
+    if process ~= nil then
+        storage = storage or {}
+        storage.process = process
+    end
+    local image, err
+    if threads ~= nil then
+        image, err = playground.build_trace(strings[2], strings[3], strings[4], strings[5], storage, threads)
+    else
+        image, err = playground.build_trace(strings[2], strings[3], strings[4], strings[5], storage)
+    end
     if not image then error(err, 0) end
     local names, files = array(), {}
     for index, companion in ipairs(image.companions) do

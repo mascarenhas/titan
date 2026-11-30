@@ -1,0 +1,14 @@
+foreign import "custom_imp.h"
+local io = import "io"
+local thread = import "thread"
+
+function main(_args: {string}): integer
+  const w = thread.spawn(function (): integer
+    return ffi.custom_thread_add(19, 23) as integer
+  end)
+  const st = w:join()
+  local ok, val? = st:has_succeeded()
+  if not ok or val ~= 42 then raise "unexpected custom import result" end
+  io.print("custom-import-ok:" .. val)
+  return 0
+end

@@ -1,8 +1,8 @@
 # Thread standard library
 
-The `thread` module provides shared-nothing OS worker threads (`Thread<|R|>`), bounded multi-producer multi-consumer channels (`Sender<|T|>` / `Receiver<|T|>`), and structured worker pools (`Group`). Import it in Titan with `local thread = import "thread"` or load it in Lua with `require "titan.thread"`.
+The `thread` module provides shared-nothing worker threads (`Thread<|R|>`), bounded multi-producer multi-consumer channels (`Sender<|T|>` / `Receiver<|T|>`), and structured worker pools (`Group`). Import it in Titan with `local thread = import "thread"` or load it in Lua with `require "titan.thread"`.
 
-**Target availability:** Native only (unavailable on the browser target).
+**Target availability:** Native & Browser (complete — all 52 members; browser requires `crossOriginIsolated`, growable `SharedArrayBuffer`, `Atomics.waitAsync`, and Web Workers or Node 26+ `worker_threads`; see [On the browser](#on-the-browser)).
 
 For a walkthrough of Tasks, channels, threads, and coroutines together, see [Concurrency: Tasks, Channels, and Threads](concurrency.md). For single-state cooperative Tasks, see [Asynchronous I/O and tasks](async-io.md); for manual independent-state control, see [Lua states and loading](standard-library-lua.md).
 
@@ -52,9 +52,9 @@ end
 
 ## Core concepts
 
-Each spawned `Thread` runs a dedicated OS thread with its own isolated Lua/Titan state, garbage collector, and `async` event loop. Threads never share mutable GC objects: arguments, closure captures, channel messages, and return values are serialized into native message packets using the [`TransferValue`](standard-library-transfer.md) policy and reconstructed in the destination state.
+Each spawned `Thread` runs a dedicated OS thread natively (or a dedicated Web Worker on `--target browser`) with its own isolated Lua/Titan state, garbage collector, and `async` event loop. Threads never share mutable GC objects: arguments, closure captures, channel messages, and return values are serialized into message packets using the [`TransferValue`](standard-library-transfer.md) policy and reconstructed in the destination state.
 
-Blocking channel operations (`send`, `receive`, `receive_result`, `incoming`), `Thread:join()`, `Group:spawn*` admission waits, and `Group:wait()` suspend only the calling `async.Task` via the Runtime's shared external wake bridge so other Tasks on the same loop keep running.
+Blocking channel operations (`send`, `receive`, `receive_result`, `incoming`), `Thread:join()`, `Group:spawn*` admission waits, and `Group:wait()` suspend only the calling `async.Task` so other Tasks on the same loop keep running.
 
 ## Cross-thread channels
 
@@ -231,3 +231,19 @@ function Group:wait(): {Error}
 - **Immediate join failure for an already-finished child:** `Group:spawn*` raises that error while keeping the `Thread` and slot admitted; a subsequent `Group:wait()` retries setup once.
 
 On Runtime shutdown, every active member proxy is cancelled like any other Task, forwarding cancellation to the worker and releasing its slot only after the OS join completes.
+
+## On the browser
+
+On `--target browser`, `titan.thread` provides all **52** public members—`channel`, `Sender<|T|>`, `Receiver<|T|>`, `ReceiveResult<|T|>`, `Thread<|R|>`, `Thread:task()`, `Group`, `ThreadStatus<|R|>`, `Error`, `spawn` through `spawn_five`, and the native endpoint retain/release hooks—over a growable `SharedArrayBuffer` arena and dedicated module Workers. Images that do not import `titan.thread` embed **0 bytes** of the thread runtime and require no cross-origin isolation.
+
+- **Cross-origin isolation requirement:** Browser hosts must provide `crossOriginIsolated === true`, growable `SharedArrayBuffer`, `Atomics.waitAsync`, and `Worker` (serve the page with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`, and serve scripts/Wasm with `Cross-Origin-Resource-Policy: same-origin`). Node 26+ hosts require `node:worker_threads`, growable `SharedArrayBuffer`, and `Atomics.waitAsync`. Unisolated browser pages fail fast during initialization with `TitanBrowserError` code `TITAN_BROWSER_CAPABILITY`; there is no `MessagePort` fallback. Applications targeting unisolated pages should omit `titan.thread`.
+- **Child Worker environment:** Each `spawn*` starts a fresh dedicated module Worker (Workers are not pooled across spawns) running its own WebAssembly instance, Lua state, and `async` Runtime:
+  - `os.stdout` and `os.stderr` forward to the parent instance's output sinks; reading `os.stdin` raises `async.OperationError` with `ENOSYS`.
+  - Each child receives an isolated ephemeral in-memory VFS (and an OPFS-free eager SQLite service when `sqlite3` is linked).
+  - Each child inherits a raw byte-preserving snapshot of the spawning thread's `environ` (including across nested spawns).
+  - If the image declares custom non-SDK WebAssembly imports, the host must pass `create({ importsModule })` naming an ES module whose default export provides the `imports` object or factory; otherwise `spawn*` raises `"browser thread worker requires options.importsModule URL to load custom Wasm imports"`.
+  - Worker startup failures follow two paths depending on when the host reports them: synchronous failures (`new Worker` throws, worker IDs are exhausted, or a child's `postMessage` fails) raise `async.OperationError` (`EACCES`, `"browser thread worker failed to start"`, operation `"thread.spawn"`) directly from `spawn*`; asynchronous pre-admission failures (a Worker `error` before ready/start, `boot_rejected` including a failed `importsModule` import, or a CSP block reported asynchronously) return a `Thread` handle from `spawn*` whose `join()`/`status()` settles to `ThreadStatus.failed(Error)` with that failure string (such as `"browser thread worker failed to start"`) rather than raising `OperationError`.
+- **Cross-worker transfer limits:** Instance-local browser handles cannot cross threads. Encoding a browser `fs.File` (`"cannot transfer a browser File across threads"`) or `sqlite3.Connection` (`sqlite3.Error`, `"cannot transfer a browser SQLite Connection across threads"`) across workers fails non-destructively before detaching, leaving the source handle open and usable. Process-local `TransferValue` variants (`is_lua_state`, `is_function`, `is_pointer`) and foreign pointers are likewise rejected before leaving the worker.
+- **Failure domains (per-thread faults vs. shared-memory abandonment):**
+  - *Per-thread faults:* Titan `raise` errors, uncaught failures, and WebAssembly traps inside a child Worker unwind or fail only that thread (`ThreadStatus.failed(Error(...))` followed by normal retirement), leaving the parent, sibling Workers, and channels usable.
+  - *Shared-memory domain abandonment:* If a Worker holding an internal shared-memory lock stalls past the bounded contention timeout (`250 ms` default—which can also occur during a benign OS scheduling pause inside a short host critical section), if an already-started Worker terminates abruptly outside normal shutdown, or if `instance.dispose({ force: true })` is called, the runtime permanently poisons the shared-memory domain and terminates all live child Workers. Every active waiter and subsequent channel, `Thread`, `Thread:task()`, or `Group` operation wakes or fails with `"thread: shared memory domain poisoned"` rather than returning a successful `join` or confirming physical Worker retirement. Because Worker termination is asynchronous, already-admitted descheduled Workers may transiently execute instructions against the abandoned `SharedArrayBuffer` before `worker.terminate()` takes effect.

@@ -207,7 +207,7 @@ function loop()
     const task? = runtime.tasks[index]
     if task ~= nil then
       const barrier? = task.cleanup_wait
-      if barrier ~= nil and barrier.native.status < 0 then barrier.native.status = 1 end
+      if barrier ~= nil and not barrier.abandoned and barrier.native.status < 0 then barrier.native.status = 1 end
     end
   end
   local recover_native = true

@@ -82,9 +82,9 @@ print(m.sum_list(m.sample())) --> 10
 ### Part III — Standard Library Reference
 
 Titan ships **27** standard modules (**26** native modules plus browser-only
-`browser`; **23** modules are available on `--target browser`: 14 complete
-shared modules, 8 browser-adapted modules, and `browser`). Titan source imports
-each module by its short name; Lua loads the same module via `titan.<name>`.
+`browser`; **24** modules are available on `--target browser`: 17 complete
+shared modules, 6 browser-adapted subset modules, and `browser`). Titan source
+imports each module by its short name; Lua loads the same module via `titan.<name>`.
 
 #### Strings, Parsing, Math, and Iteration
 
@@ -109,10 +109,10 @@ each module by its short name; Lua loads the same module via `titan.<name>`.
 | Module | Titan `import` | Lua `require` | Targets | Purpose |
 | --- | --- | --- | --- | --- |
 | [async](async-io.md) | `"async"` | `"titan.async"` | Native & Browser (subset) | Cooperative Tasks, combinators, cancellation, channels, subscriptions, and runtime shutdown. |
-| [timer](standard-library-timer.md) | `"timer"` | `"titan.timer"` | Native & Browser (subset) | One-shot `sleep` delays and recurring `Ticker` handles on libuv or JavaScript timers. |
-| [thread](standard-library-thread.md) | `"thread"` | `"titan.thread"` | Native only | Isolated OS worker threads, bounded cross-thread MPMC channels, and `thread.Group`. |
+| [timer](standard-library-timer.md) | `"timer"` | `"titan.timer"` | Native & Browser | One-shot `sleep` delays and recurring `Ticker` handles on libuv or JavaScript timers. |
+| [thread](standard-library-thread.md) | `"thread"` | `"titan.thread"` | Native & Browser | Isolated worker threads (OS threads natively, Web Workers on the browser), bounded cross-thread MPMC channels, and `thread.Group`. |
 | [coroutine](coroutines.md) | `"coroutine"` | `"titan.coroutine"` | Native & Browser | Stackful asymmetric coroutines, tagged yield, error injection, and unwind cleanup. |
-| [transfer](standard-library-transfer.md) | `"transfer"` | `"titan.transfer"` | Native & Browser | Canonical `TransferValue` copy/borrow rules, cross-state packets, and manual resource handoff. |
+| [transfer](standard-library-transfer.md) | `"transfer"` | `"titan.transfer"` | Native & Browser | Canonical `TransferValue` copy/borrow rules, cross-state and cross-worker packets, and manual resource handoff. |
 
 #### Networking and Web
 

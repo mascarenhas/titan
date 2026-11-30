@@ -431,13 +431,14 @@ installed browser SDK and a Git checkout containing the pinned objects.
    and `BINARYEN_ROOT` set and `set -euo pipefail`,
    `make titan-stdlib-browser-test PREFIX="$PREFIX"` runs once, unfiltered, its
    output copied to `$RUNNER_TEMP/browser-stdlib.log`. It builds all
-   twenty-three browser-portable owners into one validation-profile
+   twenty-five browser-portable owners into one validation-profile
    `images/stdlib.mjs` image, subject to the compiler's general Wasm byte bounds,
    checks dependency closure and the image's `entry,vfs,sqlite3,process` imports
    against the [import manifest](browser-target.md#import-manifest), applies
    the [subset parity
-   gate](browser-target.md#subset-parity-gate) to the fourteen shared
-   modules, `async`, `timer`, `os`, `lua`, `http`, and `websocket`, then
+   gate](browser-target.md#subset-parity-gate) to the shared browser modules
+   (`thread.tests` runs separately under COOP/COEP in
+   `coder/browser_thread_spec.lua`), then
    runs the image under Node and Chromium using the pinned `TITAN_NODE` and
    `TITAN_CHROME`. Each engine must execute every owner with complete nonzero
    status/count/timing accounting and pass every image test the status
@@ -455,7 +456,7 @@ installed browser SDK and a Git checkout containing the pinned objects.
    | --- | --- |
    | `sdk` | `coder/browser_bridge_spec.lua`, `coder/browser_stdlib_gate_spec.lua`, `coder/browser_entry_gate_spec.lua`, `coder/browser_images_spec.lua`, `coder/browser_net_spec.lua`, `minicoro_spec.lua`, `coder/browser_fixtures_spec.lua`, `coder/browser_providers_spec.lua` |
    | `scheduler` | `coder/browser_scheduler_spec.lua`, `coder/browser_incremental_spec.lua`, `browser_isolation_spec.lua`, `coder/browser_stdlib_closure_spec.lua`, `coder/browser_protocol_spec.lua` |
-   | `playground` | `browser_sdk_spec.lua`, `playground_spec.lua` |
+   | `playground` | `browser_sdk_spec.lua`, `playground_spec.lua`, `coder/browser_thread_spec.lua` |
 
    The CI-contract spec requires these lists to cover the full gate exactly
    once, without overlap, and the core suite to run only in `sdk`. A missing
@@ -629,7 +630,21 @@ cell has four vCPUs and a 60-minute timeout and runs after `build-compiler`:
    `$RUNNER_TEMP/browser-playwright-os-process-<engine>.log`,
    `$RUNNER_TEMP/browser-playwright-os-process-csp-self-<engine>.log`, and
    `$RUNNER_TEMP/browser-playwright-os-process-csp-none-<engine>.log`.
-11. **The complete application (all engines).** `lua -E
+11. **Browser `titan.thread` cross-engine gate (all engines).** `lua -E
+   spec/browser/build-thread.lua "$TITAN_THREAD_OUTPUT"` (`out/browser-thread`,
+   built before step 8's live network run and logged to
+   `$RUNNER_TEMP/browser-playwright-thread-build.log`) builds six
+   images (`thread_tests`, `scenarios`, `control`, `custom_app`, `csp_app`, and
+   `malloc_fault` linked with `-Wl,--wrap=malloc`). With
+   `TITAN_REQUIRE_BROWSER_TOOLCHAIN=1`,
+   `TITAN_PLAYWRIGHT_TEST_ENGINES="${TITAN_TRACE_ENGINES// /,}" "$TITAN_NODE"
+   --test spec/browser/thread.test.mjs` runs the cross-engine thread gate
+   (COOP/COEP `SharedArrayBuffer` threads and channels, unisolated fail-fast
+   `TITAN_BROWSER_CAPABILITY`, F1/F2 abandonment, `WaitHub`, CSP `worker-src
+   'self'`/`'none'`, `importsModule`, and `malloc_fault` OOM propagation) across
+   Chromium, Firefox, and WebKit, logged to
+   `$RUNNER_TEMP/browser-playwright-thread.log`.
+12. **The complete application (all engines).** `lua -E
    spec/browser/build-delivery.lua "$TITAN_DELIVERY_OUTPUT"`
    (`out/browser-delivery`, logged to
    `$RUNNER_TEMP/browser-playwright-delivery-build.log`) builds the browser
@@ -648,7 +663,7 @@ cell has four vCPUs and a 60-minute timeout and runs after `build-compiler`:
    --timeout 120000 --root "$TITAN_DELIVERY_OUTPUT" --js-test
    "$TITAN_DELIVERY_OUTPUT/dod.test.mjs"`
    (`$RUNNER_TEMP/browser-playwright-delivery-node.log`).
-12. **The browser chapter's examples (`chromium`, both profiles).** These two
+13. **The browser chapter's examples (`chromium`, both profiles).** These two
    cells install `vite@8.3.6` into `TITAN_VITE_ROOT` (`out/vite-tools`) with
    the pinned Node runtime. With `TITAN_REQUIRE_BROWSER_TOOLCHAIN=1`,
    `TITAN_REQUIRE_BROWSER_DEPLOYMENT=1`, and `TITAN_PROBE_CACHE_DISABLE=1`,
@@ -665,7 +680,7 @@ cell has four vCPUs and a 60-minute timeout and runs after `build-compiler`:
    page's `requireTrace: true`. Its output is
    `$RUNNER_TEMP/browser-playwright-docs.log`. Non-Chromium cells do not
    install an additional engine for this gate.
-13. **Production-only pins (`production` × `chromium` only).** With
+14. **Production-only pins (`production` × `chromium` only).** With
    `TITAN_REQUIRE_BROWSER_TOOLCHAIN=1` and `TITAN_PROBE_CACHE_DISABLE=1`,
    `"$PREFIX/bin/busted" -o gtest -v spec/coder/browser_images_spec.lua
    --filter="keeps frame flags on test owners" --filter="checks the linked
@@ -675,7 +690,7 @@ cell has four vCPUs and a 60-minute timeout and runs after `build-compiler`:
    cannot stand in for the frame-flags pin, so it is pending in every
    validation run, including the `browser-stdlib` job; the linked-image case
    runs there too, on a validation image.
-14. **Production trace gate on Node (same cell).** Node is the binding engine
+15. **Production trace gate on Node (same cell).** Node is the binding engine
    for the [browser C-call limit](browser-target.md#the-browser-c-call-limit),
    and the `browser-toolchain` job's Node gate runs a validation installation
    only. The cell's installed `titan-browser-run --engine node --timeout 300000
@@ -688,7 +703,7 @@ cell has four vCPUs and a 60-minute timeout and runs after `build-compiler`:
    (`$RUNNER_TEMP/browser-playwright-node-policy.log`),
    and the `--allow-degraded-trace ... -- --degraded` run covers the degraded
    rows (`$RUNNER_TEMP/browser-playwright-node-degraded.log`).
-15. **Engine records (`production` × `firefox` and `webkit`).** Recursion
+16. **Engine records (`production` × `firefox` and `webkit`).** Recursion
    depth is engine-specific, so these cells add their engine to the Node and
    Chromium records of [`browser-packaging`](#browser-packaging-job). With
    `WASI_SDK_PATH` and `BINARYEN_ROOT` set, `lua -E spec/browser/build-records.lua`
@@ -697,7 +712,7 @@ cell has four vCPUs and a 60-minute timeout and runs after `build-compiler`:
    --engines "$TITAN_TRACE_ENGINE" --measure memory,recursion` writes
    `out/browser-records/records-<engine>.json`
    (`$RUNNER_TEMP/browser-playwright-records.log`; [records](browser-target.md#records)).
-16. **Complete browser core stdlib suite (`validation` only, last).** With
+17. **Complete browser core stdlib suite (`validation` only, last).** With
    `WASI_SDK_PATH` and `BINARYEN_ROOT` set, `make titan-stdlib-browser-test PREFIX="$PREFIX"
    TITAN_BROWSER_TEST_ENGINES="$TITAN_TRACE_ENGINES"
    TITAN_BROWSER_TEST_RUNNER="\"$TITAN_NODE\" spec/browser/playwright-run.mjs
@@ -705,13 +720,13 @@ cell has four vCPUs and a 60-minute timeout and runs after `build-compiler`:
    stdlib image as `browser-stdlib`'s `sdk` shard and runs it on every
    managed engine in the cell (`$RUNNER_TEMP/browser-playwright-stdlib.log`).
    It runs last, so a failing case leaves every earlier gate's receipts.
-17. **Receipts.** On `always()`, `actions/upload-artifact` uploads
+18. **Receipts.** On `always()`, `actions/upload-artifact` uploads
    `${{ runner.temp }}/browser-playwright-*.log`,
    `${{ runner.temp }}/browser-production-pins.log`,
    `${{ env.TITAN_TRACE_OUTPUT }}`, `${{ env.TITAN_BRIDGE_OUTPUT }}`,
-   `${{ env.TITAN_NET_OUTPUT }}`, the complete application's
-   `delivery.json` and staged `browser-app/site`, and the stdlib suite's
-   per-engine `out/browser-stdlib/*.log` as
+   `${{ env.TITAN_NET_OUTPUT }}`, `${{ env.TITAN_THREAD_OUTPUT }}`, the
+   complete application's `delivery.json` and staged `browser-app/site`, and
+   the stdlib suite's per-engine `out/browser-stdlib/*.log` as
    `browser-playwright-${{ matrix.profile }}-${{ matrix.engine }}` for seven
    days. `production` cells also upload `out/browser-records/` as
    `browser-records-playwright-${{ matrix.engine }}`.

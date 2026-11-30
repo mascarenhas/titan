@@ -911,7 +911,7 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
     local encoded_layouts = assert(coder._own_nominal_layouts(modname, ast, initctx))
     local metadata, metadata_err =
         staticmetadata.render(modname, abi, serialized_type, encoded_layouts,
-            not tlcontext.browser_trace and coder._sorted_keys(mprefixes) or nil,
+            coder._sorted_keys(mprefixes),
             options.source_requirements, options.dynamic_providers)
     assert(metadata, metadata_err)
     local initializer, initializer_err =

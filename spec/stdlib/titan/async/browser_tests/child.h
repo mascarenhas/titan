@@ -11,4 +11,5 @@ void scheduler_close_child(lua_State *L, TValue owner);
  * allocation (spec/fixtures/browser_runtime/fixture-imports.mjs). */
 TITAN_WASM_IMPORT("scheduler_fail_deliveries") void scheduler_fail_deliveries(int count);
 TITAN_WASM_IMPORT("scheduler_delivery_failures") int scheduler_delivery_failures(void);
+void scheduler_publish_controls(void);
 #endif

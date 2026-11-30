@@ -4,12 +4,19 @@
 foreign import "async_receiver_native.h"
 local iteration = import "iteration"
 
-local foreign function retirement_poll_native(state: *titan_async_retirement): int
+local foreign function retirement_poll_native(
+    state: *titan_async_retirement, has_abandon: int, abandon_code: int): int
+  if has_abandon ~= 0 then
+    if state.status == abandon_code then return state.status end
+  end
   if state.ready ~= 0 then return 0 end
   if state.status < 0 then return state.status end
   local status = state.retire(state.context)
   state.status = status
   if status == 0 then state.ready = 1 end
+  if has_abandon ~= 0 then
+    if status == abandon_code then state.ready = 1 end
+  end
   return status
 end
 
@@ -35,11 +42,33 @@ record ExternalWait
   local registered: boolean
   local notified: boolean
   local retired: boolean
+  local has_abandon_code: boolean
+  local abandon_code: integer
+  local abandon_message: string
+  local abandoned: boolean
   local cleanup_task: Task?
   local native: foreign titan_async_retirement
   local native_owner: value
   local awaited: boolean
   local close_requested: boolean
+end
+
+local function ExternalWait:is_abandoned_code(status: integer): boolean
+  return self.has_abandon_code and status == self.abandon_code
+end
+
+local function ExternalWait:poll_native(): integer
+  if self.abandoned then return self.abandon_code end
+  if self.has_abandon_code and (self.native.status as integer) == self.abandon_code then
+    self.abandoned = true
+    return self.abandon_code
+  end
+  const status: integer = retirement_poll_native(
+    self.native,
+    (self.has_abandon_code and 1 or 0) as foreign int,
+    self.abandon_code as foreign int)
+  if self:is_abandoned_code(status) then self.abandoned = true end
+  return status
 end
 
 local function ExternalWait:check_cleanup_binding(runtime: Runtime)
@@ -74,14 +103,23 @@ local function ExternalWait:admit_cleanup()
     "async.native_retirement.activate")
   -- All callbacks and their traced owner exist before native admission.
   -- The register contract has no linked waiter/ref on a negative result.
-  const status = self.native.register_wait(
+  const status: integer = self.native.register_wait(
     self.native.context, self.target)
+  if self:is_abandoned_code(status) then raise self.abandon_message end
   if status < 0 then check_status(status, "async.native_retirement.register") end
   self.native.armed = 1
   self.used = true
   self.registered = status ~= 0
   if status == 0 then
-    const retired = retirement_poll_native(self.native)
+    const retired = self:poll_native()
+    if self:is_abandoned_code(retired) then
+      self.abandoned = true
+      const target = self.target
+      self.target = nil
+      self.bridge.waits[self.identity] = nil
+      if target ~= nil then self.bridge.wake:unregister(target) end
+      raise self.abandon_message
+    end
     if retired > 0 then raise "native retirement is not complete" end
     check_status(retired, "async.native_retirement.retire")
     const target = self.target
@@ -126,7 +164,21 @@ end
 -- The bound Task's publication gate: false while native retirement is pending
 -- or has failed.
 local function ExternalWait:complete_retirement(task: Task): boolean
-  const status = retirement_poll_native(self.native)
+  const status = self:poll_native()
+  if self:is_abandoned_code(status) then
+    self.abandoned = true
+    task.terminal_kind = TERMINAL_FAILED
+    task.cancel_value = nil
+    task.terminal_value = self.abandon_message
+    task.terminal_trace = ""
+    const target = self.target
+    self.target = nil
+    self.bridge.waits[self.identity] = nil
+    self.registered = false
+    if target ~= nil then self.bridge.wake:unregister(target) end
+    self:retire()
+    return true
+  end
   if status > 0 then return false end
   if status < 0 then
     if task.runtime.retirement_error == nil then task.runtime.retirement_error = self end
@@ -149,8 +201,9 @@ local function ExternalWait:poll_retirement(task: Task)
   if self.native.armed ~= 0 and self.native.ready == 0 then
     const notified = uv.native_external_wake_is_notified(self.target) ~= 0
     if notified or task.root_done or self.awaited then
-      const status = retirement_poll_native(self.native)
-      if status == 0 then
+      const status = self:poll_native()
+      if status == 0 or self:is_abandoned_code(status) then
+        if self:is_abandoned_code(status) then self.abandoned = true end
         const target = self.target
         self.target = nil
         self.bridge.waits[self.identity] = nil
@@ -271,8 +324,9 @@ local function ExternalBridge:drain()
       if owner.native.retire ~= nil then
         -- The durable native receipt is retired/latching-ready before entering
         -- any ordinary notification method which could grow the Lua stack.
-        const retired = retirement_poll_native(owner.native)
-        if retired == 0 then
+        const retired = owner:poll_native()
+        if retired == 0 or owner:is_abandoned_code(retired) then
+          if owner:is_abandoned_code(retired) then owner.abandoned = true end
           const target = owner.target
           owner.target = nil
           self.waits[owner.identity] = nil
@@ -332,7 +386,9 @@ local function prepare_wait(
     register_fn = register_fn, unregister_fn = unregister_fn,
     token = ResumeToken("async.external_wait"), cancel_action = nil,
     done = nil, number = 0, used = false, registered = false,
-    notified = false, retired = false, cleanup_task = nil,
+    notified = false, retired = false,
+    has_abandon_code = false, abandon_code = 0, abandon_message = "", abandoned = false,
+    cleanup_task = nil,
     native = foreign titan_async_retirement.new(), native_owner = native_owner,
     awaited = false, close_requested = false
   }
@@ -451,7 +507,16 @@ local function ExternalWait:await(policy: integer)
     end
     -- This exact cleanup boundary follows the domain's ordinary forwarding
     -- attempt. The native callback may begin approved reasonless retirement.
-    const status = retirement_poll_native(self.native)
+    const status = self:poll_native()
+    if self:is_abandoned_code(status) then
+      self.abandoned = true
+      const target = self.target
+      self.target = nil
+      self.bridge.waits[self.identity] = nil
+      self.registered = false
+      if target ~= nil then self.bridge.wake:unregister(target) end
+      raise self.abandon_message
+    end
     if status == 0 then
       const target = self.target
       self.target = nil
@@ -467,6 +532,10 @@ local function ExternalWait:await(policy: integer)
     const result = coroutine.yield(
       completion<|ExternalWait, nil, value|>(self, start_native_retirement_wait, WAIT_CLEANUP),
       ASYNC_TAG) as Result<|nil, value|>
+    if self.abandoned or self:is_abandoned_code(self.native.status as integer) then
+      self.abandoned = true
+      raise self.abandon_message
+    end
     case result
     when error(failure) then raise failure
     else
@@ -499,6 +568,27 @@ end
 --- Await with cancellation shielding; native waits require bound Task cleanup.
 function ExternalWait:wait_cleanup()
   self:await(WAIT_CLEANUP)
+end
+
+--- Opt this unused, unbound native retirement barrier into terminal abandonment
+-- when its register or retire callback returns `code`.
+-- @param code Negative 32-bit C `int` sentinel signaling permanent domain abandonment.
+-- @param message Non-empty error message published as the Task failure.
+-- @usage async-io.md
+function ExternalWait:allow_terminal_abandonment(code: integer, message: string)
+  if self.used or self.retired or self.cleanup_task ~= nil or
+      self.native.armed ~= 0 or self.native.retire == nil then
+    raise "terminal abandonment requires an unused, unbound native retirement barrier"
+  end
+  if code >= 0 or code < -2147483648 then
+    raise "terminal abandonment code must be a negative 32-bit integer"
+  end
+  if #message == 0 then
+    raise "terminal abandonment message must not be empty"
+  end
+  self.has_abandon_code = true
+  self.abandon_code = code
+  self.abandon_message = message
 end
 
 --- Prepare, await and close one ordinary cancellable external wait.

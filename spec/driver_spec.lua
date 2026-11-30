@@ -14307,7 +14307,6 @@ describe("target-aware source resolver", function()
     local excluded_stdlib = {
         { "net", "net" }, { "ssl", "ssl" },
         { "uv", "uv/uv", "tcp" },
-        { "thread", "thread/thread", "channel" },
     }
     for _, entry in ipairs(excluded_stdlib) do
         local name = "titan." .. entry[1]
@@ -14587,6 +14586,41 @@ describe("target-aware source resolver", function()
                 assert.equal("blocked", assert(blocked, part).kind, part)
                 assert.equal(stdlib_root .. "/titan/os/" .. part .. "." .. member .. ".titan",
                     paths.to_slash(blocked.contributor), target .. " " .. part)
+            end
+        end
+    end)
+
+    it("composes titan.thread from shared group and the target's main and contributors", function()
+        for _, target in ipairs(driver.SOURCE_LABELS) do
+            local member = target == "browser" and "browser" or "native"
+            local selected = assert(driver.resolve_source(context(target), "titan.thread", stdlib_root))
+            assert.equal("folder", selected.kind, target)
+            assert.equal(stdlib_root .. "/titan/thread/thread." .. member .. ".titan",
+                paths.to_slash(selected.main), target)
+            assert.equal(stdlib_root .. "/titan/thread/thread.titan",
+                paths.to_slash(selected.native_output), target)
+            local files = {}
+            for index, filename in ipairs(selected.files) do files[index] = paths.basename(filename) end
+            assert.same(target == "browser" and {
+                "thread.browser.titan", "channel.browser.titan", "group.titan",
+                "spawn.browser.titan", "wire.browser.titan",
+            } or {
+                "thread.native.titan", "channel.native.titan", "group.titan",
+                "spawn.native.titan",
+            }, files, target)
+            for _, part in ipairs({ "channel", "group", "spawn", "wire" }) do
+                local blocked = driver.resolve_source(context(target), "titan.thread." .. part, stdlib_root)
+                local shared = part == "group"
+                if target ~= "browser" and part == "wire" then
+                    assert.is_nil(blocked, part)
+                else
+                    assert.equal("blocked", assert(blocked, part).kind, part)
+                    assert.equal(stdlib_root .. "/titan/thread/thread.browser.titan",
+                        paths.to_slash(blocked.main), target .. " " .. part)
+                    local suffix = shared and "" or "." .. member
+                    assert.equal(stdlib_root .. "/titan/thread/" .. part .. suffix .. ".titan",
+                        paths.to_slash(blocked.contributor), target .. " " .. part)
+                end
             end
         end
     end)

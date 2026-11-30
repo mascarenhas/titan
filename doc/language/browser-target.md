@@ -284,9 +284,9 @@ Browser Lua, Titan's runtime, generated C, and authored C helpers all compile an
 | File | Purpose |
 | --- | --- |
 | `libtitan.a`, `libtitan-lpeglabel.a` | Browser runtime and LPegLabel archives |
-| `titan.a` | The 23-module [browser standard library](#the-browser-standard-library) archive |
+| `titan.a` | The 24-module [browser standard library](#the-browser-standard-library) archive |
 | `titan-browser.mjs`, `titan-wasm-factory.mjs` | Embedded loader and zero-dependency WebAssembly factory (inlined into each `<stem>.mjs`, not copied separately to pages) |
-| `titan-browser-vfs.mjs`, `titan-browser-sql.mjs`, `titan-browser-process.mjs` | Embedded browser filesystem, SQLite transport, and virtual-process runtime modules (inlined into `<stem>.mjs` only when linked) |
+| `titan-browser-vfs.mjs`, `titan-browser-sql.mjs`, `titan-browser-process.mjs`, `titan-browser-thread.mjs` | Embedded browser filesystem, SQLite transport, virtual-process, and thread runtime modules (inlined into `<stem>.mjs` only when linked) |
 | `titan-storage-worker.mjs`, `titan-sqlite3-service.wasm` | Storage worker and standalone SQLite service Wasm reactor (copied beside `<stem>.mjs` as `<stem>.worker.mjs` and `<stem>.sqlite3.wasm` only when linked) |
 | `titan-protobuf.mjs` | Standalone JavaScript peer for typed `protobuf` record exchange |
 | `titan-browser-run`, `titan-browser-run.mjs`, `titan-browser-page.mjs`, `titan-browser-node-worker.mjs` | Command-line runner for Node and Chromium |
@@ -369,7 +369,7 @@ All async methods (`initialize`, `run`, `call`, `callTask`, `drain`, `dispose`) 
 - **`callTask(callable, args = [], { signal } = {})`** (or `callable.callTask(...)`) — Runs a callable as an `async.Task` ([Task-form calls](#task-form-calls)).
 - **`notify(callable, ...args)`** — Synchronously snapshots arguments and enqueues a notification without entering Wasm; throws `TypeError` or `TitanBrowserError` immediately on invalid arguments or state.
 - **`drain(): Promise<void>`** — Delivers one detached FIFO batch of queued notifications. Handler failures report through `onNotificationError` without skipping remaining notifications.
-- **`dispose(options = {}): Promise<void>`** — Closes admission immediately, cancels active Tasks (if an `async` Runtime is active), retires host requests, runs Lua finalizers, flushes output and durable mounts, stops any storage worker and virtual-process Workers, and releases the instance permanently. Pass `{ force: true }` to terminate the storage worker and virtual-process Workers immediately without waiting for in-flight durable writes or SQLite work (see [Filesystem and durable storage](#filesystem-and-durable-storage)).
+- **`dispose(options = {}): Promise<void>`** — Closes admission immediately, cancels active Tasks (if an `async` Runtime is active), retires host requests, runs Lua finalizers, flushes output and durable mounts, stops any storage worker, virtual-process Workers, and thread Workers, and releases the instance permanently. Pass `{ force: true }` to terminate the storage worker, virtual-process Workers, and thread Workers immediately (abandoning any active `titan.thread` shared-memory domain) without waiting for in-flight durable writes or SQLite work (see [Filesystem and durable storage](#filesystem-and-durable-storage)).
 - **`callable.release()`** — Synchronously and idempotently invalidates a callable wrapper and drops Titan's pin immediately without running user Titan code or finalizers.
 - **`instance.trace`** — Fresh frozen `{ state, reason }` snapshot of the trace table's status.
 
@@ -385,6 +385,7 @@ All async methods (`initialize`, `run`, `call`, `callTask`, `drain`, `dispose`) 
 | `requireTrace` | If `true` (default `false`), fail initialization if `<stem>.wasm.trace` cannot be loaded or mismatches. |
 | `bindings` | Object of explicit per-instance JS functions/values for `browser.binding(name)` (names starting with `titan:` are reserved). |
 | `imports` | Plain object (ordinary or null-prototype, from any realm; module maps must also be plain objects) or `(context) => importObject` supplying user WebAssembly imports declared by `--c-source` or C headers (`wasi_snapshot_preview1.*`, `env.titan_browser_*`, and `env.titan_mco_*` are reserved; invalid/reserved object forms throw `TypeError` synchronously in `create()`, while invalid/reserved function forms reject `initialize()`/`run()` with `TITAN_BROWSER_PROTOCOL` whose `cause` is that `TypeError`). |
+| `importsModule` | Optional module URL string whose default export supplies custom `imports` to spawned [`titan.thread`](standard-library-thread.md#on-the-browser) Workers when an image declares custom non-SDK WebAssembly imports (non-string throws `TypeError`). |
 | `env` | Initial instance environment map (string keys/values; default empty; isolated from host and peers). |
 | `vfs` | Optional [filesystem and durable-mount configuration](#filesystem-and-durable-storage) (`{ mounts, maxHydratedBytes }`) for images that link the browser storage runtime. |
 | `processes` | Optional [virtual-process registry](#virtual-processes) mapping binary names to module URLs, `{ module, export }`, or `{ worker: () => Worker }` factories for images that link `os.spawn`. |
@@ -406,7 +407,7 @@ All async methods (`initialize`, `run`, `call`, `callTask`, `drain`, `dispose`) 
 | `TITAN_BROWSER_HANDLE` | Released or foreign callable wrapper, or handle of a closed Lua state. |
 | `TITAN_BROWSER_SINK` | Output sink threw, rejected, or returned an invalid value (`stream` names the stream). |
 | `TITAN_BROWSER_HOST` | Host cleanup hook (`cancel`, `unregister`, `onNotificationError`) threw. |
-| `TITAN_BROWSER_CAPABILITY` | Host lacks WebAssembly JSPI. |
+| `TITAN_BROWSER_CAPABILITY` | Host lacks WebAssembly JSPI, or (when linking `titan.thread`) lacks `crossOriginIsolated`, growable `SharedArrayBuffer`, `Atomics.waitAsync`, or Web Workers / Node `worker_threads`. |
 | `TITAN_BROWSER_ABORT`, `TITAN_BROWSER_TRAP`, `TITAN_BROWSER_PROTOCOL` | Fatal Wasm abort, trap, or protocol mismatch; instance is permanently poisoned. |
 
 Invalid `create` options, out-of-range `BigInt` values (outside signed 64-bit), and ill-formed UTF-16 strings (lone surrogates) throw or reject with `TypeError`.
@@ -509,6 +510,15 @@ Return a safe integer exit code (or `undefined` for `0`; non-safe-integer values
 
 **Isolation and Content Security Policy.** Virtual processes use standard dedicated module Workers (`type: "module"`) and a single `MessageChannel` with transferred buffers—they require **no** `Cross-Origin-Opener-Policy` / `Cross-Origin-Embedder-Policy` headers and **no** `SharedArrayBuffer`. Images run under strict CSP `worker-src 'self'` without `blob:` URLs or `unsafe-eval`. Under `worker-src 'none'` (or a policy blocking the Worker), module-URL entries correlate the enforced `worker-src`/`child-src` violation against the exact Worker URL and raise `async.OperationError` with `EACCES`; opaque `{ worker }` factories map a synchronous `SecurityError` from the factory to `EACCES` and conservatively map unattributable asynchronous Worker startup errors to `EIO`.
 
+
+### Web Worker threads
+
+`titanc --target browser` links the browser thread runtime (`titan-browser-thread.mjs`) automatically whenever an image reaches `titan.thread`. Images that do not use `titan.thread` embed **0 bytes** of thread JavaScript, emit no extra files, and require no cross-origin isolation. Linked thread images emit **no** extra `.worker.mjs` companion file: spawned Workers self-load the image's own `.mjs` URL via `import.meta.url` as a dedicated module Worker (`type: "module"`), compatible with strict CSP `worker-src 'self'`.
+
+- **Required isolation headers:** Browser pages running a `titan.thread` image must be cross-origin isolated (`crossOriginIsolated === true`) by serving the document with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` (and serving the `.mjs`/`.wasm` assets with `Cross-Origin-Resource-Policy: same-origin`). Node 26+ hosts use `node:worker_threads` with growable `SharedArrayBuffer` and `Atomics.waitAsync`. Unisolated browser pages fail fast at initialization with `TitanBrowserError` code `TITAN_BROWSER_CAPABILITY`; there is no `MessagePort` fallback.
+- **Custom WebAssembly imports in Workers:** If a `titan.thread` image also declares custom non-SDK WebAssembly imports (`--c-source` / `TITAN_WASM_IMPORT`), pass `importsModule` (an ES module URL string whose default export provides the `imports` object or factory) to `create(options)` so each spawned Worker can load the same imports.
+- **Runtime contract:** See [`titan.thread` on the browser](standard-library-thread.md#on-the-browser) for child Worker environment rules (fresh Worker per spawn, isolated ephemeral VFS/SQLite, `os.stdin` `ENOSYS`, raw `environ` preservation), non-destructive cross-worker handle rejection, and per-thread vs. shared-memory abandonment failure domains.
+
 ### Synchronous C callbacks
 
 Host JavaScript imports can invoke a C function pointer synchronously through `context.table.get(fnPtr)`. A C callback that invokes pinned Titan code via `titan_browser_call_sync` runs immediately whenever the instance is open (refused after `dispose()`, exit, or engine failure). Inside any JS binding called from that callback, `call`/`callTask`/`drain`/`run` reject with `TITAN_BROWSER_REENTRY`; outside a binding, they queue until after the callback returns. See [`titan.browser` synchronous C callbacks](standard-library-browser.md#synchronous-c-callbacks).
@@ -534,6 +544,7 @@ Pass program or test-runner arguments after `--`. Key options:
 | `--imports FILE` | Regular `.mjs` ES module under `--root` whose default export is passed as `create({ imports })` for direct images (and passed to `--js-test` harnesses as `context.imports` so the harness can forward it to `create`) on both Node and Chromium. |
 | `--processes FILE` | Regular `.mjs` ES module under `--root` whose default export is a plain object mapping binary names to virtual-process entries, passed as `create({ processes })` for direct images (and exposed as `context.processes` to `--js-test` harnesses). Module specifiers resolve relative to `FILE` and must stay beneath `--root` (escaping `--root` fails before execution). |
 | `--allow-degraded-trace` | Allow missing/mismatched `.wasm.trace` (`requireTrace: false`). |
+| `--cross-origin-isolated` | Serve Chromium pages and assets with `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, and `Cross-Origin-Resource-Policy: same-origin` so `titan.thread` images run in cross-origin-isolated mode. |
 | `--probe` | Print JSON describing the discovered Node and Chrome binaries without running an image. |
 
 Exit statuses: `status & 255` for normal completion (0/1/2 for test suites), `2` for invalid runner options, `70` abort, `71` Wasm trap, `72` timeout, `73` trap/abort during grace period, `74` unhandled Promise rejection, `75` runner/environment error, and `76` sink error. Set `TITAN_BROWSER_ROOT_NO_SANDBOX=1` when running Chromium as `root` inside a container.
@@ -548,15 +559,16 @@ At initialization, the loader eagerly fetches `<stem>.wasm.trace` (derived from 
 
 ## The browser standard library
 
-The browser SDK's `titan.a` provides **23 standard modules**: **14 complete shared modules**, **8 browser-adapted shared modules**, and **1 browser-only module** (`browser`):
+The browser SDK's `titan.a` provides **24 standard modules**: **17 complete shared modules** (14 identical plus 3 browser-adapted with the full native API: `timer`, `sqlite3`, and `thread`), **6 browser-adapted subset modules**, and **1 browser-only module** (`browser`):
 
 | Module | Browser support | Notes |
 | --- | --- | --- |
 | [`coroutine`](coroutines.md), [`gc`](standard-library-gc.md), [`io`](standard-library-io.md), [`iteration`](standard-library-iteration.md), [`json`](standard-library-json.md), [`math`](standard-library-math.md), [`path`](standard-library-path.md), [`peg`](standard-library-peg.md), [`protobuf`](standard-library-protobuf.md), [`reflect`](standard-library-reflect.md), [`string`](standard-library-string.md), [`test`](standard-library-test.md), [`transfer`](standard-library-transfer.md), [`url`](standard-library-url.md) | **Complete** (14 modules) | Full native public API. `path` uses POSIX rules (`/`). |
 | [`timer`](standard-library-timer.md#on-the-browser) | **Browser-adapted** (complete API) | `sleep`, `yield`, and coalescing `Ticker` backed by JavaScript timers (subject to browser clamping/throttling). |
 | [`sqlite3`](standard-library-sqlite3.md#on-the-browser) | **Browser-adapted** (complete API) | All 26 members: cooperative async SQLite connections, statements, cursors, transactions, and `Connection` transfer over the worker-hosted SQLite service. |
+| [`thread`](standard-library-thread.md#on-the-browser) | **Browser-adapted** (complete API) | All 52 members: Web Worker threads, bounded `SharedArrayBuffer` MPMC channels, `Thread:task()`, and `thread.Group`. Requires `crossOriginIsolated` (COOP/COEP) in browsers or Node 26+ `worker_threads`. |
 | [`fs`](standard-library-fs.md#on-the-browser) | **Browser-adapted** (subset) | 27 of 35 members: binary files, metadata, directories, `realpath`, `tmpname`, `File` transfer, and all seven `io` Interfaces over the browser VFS. `Watcher`, `WatcherEvent`, and `watcher` are absent. |
-| [`async`](async-io.md#the-browser-target) | **Browser-adapted** (subset) | Tasks, cancellation, `async.channel`, `reader_writer_channel`, combinators, and subscriptions on the owner state. Libuv waits, `run_foreign`, `Receiver`, and `current_loop` are absent. |
+| [`async`](async-io.md#the-browser-target) | **Browser-adapted** (subset) | Tasks, cancellation, `async.channel`, `reader_writer_channel`, combinators, subscriptions, and pre-armed `prepare_native_retirement` / `ExternalWait` cleanup barriers on the owner state. Libuv waits, `run_foreign`, `Receiver`, and `current_loop` are absent. |
 | [`os`](standard-library-os.md#on-the-browser) | **Browser-adapted** (subset) | Calendars, wall time, locale, per-instance `getenv`/`setenv`/`unsetenv`, `cwd`/`chdir`/`homedir`/`tmpdir`, Task `exit`, embedding `stdin`/`stdout`/`stderr`, and Web Worker virtual processes (`spawn`, `Process`, `ExitStatus`, `SpawnConfig`, `SpawnOption`, `with_*`). CPU `clock`, host identity (`hostname`, `exepath`, `pid`, `ppid`), `wait_signal`, `popen`, and `InputOutputStream` are absent. |
 | [`lua`](standard-library-lua.md#on-the-browser) | **Browser-adapted** (subset) | `load`, `load_from_reader`, `dofile`, `require` (including `package.path` VFS search), and synchronous `lua.new()` states. `Lua:run_async` and `Lua:run_async_from_loader` are absent. |
 | [`http`](standard-library-http.md#on-the-browser) | **Browser-adapted** (subset) | Streaming HTTP client (`Client`, `get`, `request`, `Headers`, `RequestOptions`) over browser `fetch` (follows redirects by default; respects browser CORS/cookies/cache). Servers and upgrades are absent. |
@@ -569,13 +581,12 @@ C target differences on WebAssembly (`wasm32`): `size_t` and C `long` are 4 byte
 
 ### Modules that are not available
 
-Four native standard-library modules are absent on the browser target and fail at compile time with `"not available for target 'browser': <reason>"`:
+Three native standard-library modules are absent on the browser target and fail at compile time with `"not available for target 'browser': <reason>"`:
 
 | Module | Reason |
 | --- | --- |
 | `net` | requires native sockets |
 | `ssl` | requires OpenSSL and native sockets |
-| `thread` | requires OS threads |
 | `uv` | requires libuv |
 
 ## Limits

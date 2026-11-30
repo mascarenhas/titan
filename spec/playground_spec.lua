@@ -575,6 +575,9 @@ describe("playground compiler", function()
         assert.truthy(image.map:find('"./main.titan"', 1, true))
         assert.same({}, image.companions)
         assert.is_nil(image.mjs:find("titanBrowserStorage", 1, true))
+        assert.is_nil(emitted.files[emitted.entry]:find("titan_browser_initialize_thread", 1, true))
+        assert.is_nil(emitted.files[emitted.entry]:find("titan_browser_thread_entry", 1, true))
+        assert.is_nil(image.mjs:find("titanBrowserThreads", 1, true))
         publish(workspace, image)
         local runner = path.join(SDK, "titan-browser-run")
         local ok, output = run({ runner, "--engine", "node", path.join(workspace, "app.mjs") })
@@ -639,6 +642,228 @@ describe("playground compiler", function()
         assert.is_true(ok, output)
         assert.equal("vfs\n", output)
         files.remove(workspace)
+    end)
+
+    it("publishes the thread runtime alone and alongside storage when linked", function()
+        local opened, why = open(); if not opened then pending(why); return end
+        local info
+        info, why = toolchain.require({ node = true, sdk = true }); if not info then pending(why) return end
+        local workspace = temporary.name(); assert(os.remove(workspace)); files.mkdir(workspace)
+        finally(function() files.remove(workspace) end)
+        local identity = string.rep("0123456789abcdef", 4)
+        local storage = { vfs = read(path.join(SDK, "titan-browser-vfs.mjs")),
+            sql = read(path.join(SDK, "titan-browser-sql.mjs")),
+            worker = read(path.join(SDK, "titan-storage-worker.mjs")),
+            sqlite = read(path.join(SDK, "titan-sqlite3-service.wasm")),
+            process = read(path.join(SDK, "titan-browser-process.mjs")) }
+        local threads = read(path.join(SDK, "titan-browser-thread.mjs"))
+        local factory, loader = read(path.join(SDK, "titan-wasm-factory.mjs")), read(path.join(SDK, "titan-browser.mjs"))
+
+        local plain_emitted = service:emit_c({ ["main.titan"] = 'function main(args: {string}): integer\n  return #args\nend\n' }, identity)
+        assert.same({}, plain_emitted.diagnostics)
+        local plain_linked = link_emitted(workspace, plain_emitted)
+        -- Passing threads for an unlinked image still embeds 0 B of thread runtime.
+        local unlinked = assert(playground.build_trace(plain_linked, identity, factory, loader, nil, threads))
+        assert.same({}, unlinked.companions)
+        assert.is_nil(unlinked.mjs:find("titanBrowserThreads", 1, true))
+        assert.is_nil(unlinked.mjs:find("moduleUrl", 1, true))
+
+        -- Thread-only image (no storage): requires threads, embeds titanBrowserThreads, zero companions.
+        files.write(path.join(workspace, "thread_probe.c"), '#include <stdint.h>\n' ..
+            '__attribute__((import_module("env"), import_name("titan_browser_thread_channel_is_closed")))\n' ..
+            "int32_t titan_browser_thread_channel_is_closed(uint32_t chan);\n" ..
+            '__attribute__((export_name("thread_probe"))) int32_t thread_probe(void) { return titan_browser_thread_channel_is_closed(0); }\n')
+        local thread_linked = link_emitted(workspace, plain_emitted, { "thread_probe.c" })
+        assert.same({ nil, "this image links the browser thread runtime; pass the bundle's thread source" },
+            { playground.build_trace(thread_linked, identity, factory, loader) })
+        local thread_img = assert(playground.build_trace(thread_linked, identity, factory, loader, nil, threads))
+        assert.same({}, thread_img.companions)
+        assert.truthy(thread_img.mjs:find("\nfunction titanBrowserThreads(owner, image)", 1, true))
+        assert.truthy(thread_img.mjs:find("threads: titanBrowserThreads, moduleUrl: import.meta.url});\n}\n" ..
+            "titanBrowserThreads.boot?.(create);\n", 1, true))
+        assert.is_nil(thread_img.mjs:find("titanBrowserStorage", 1, true))
+        publish(workspace, thread_img)
+        local checked, check_out = run({ info.node.path, "--check", path.join(workspace, "app.mjs") })
+        assert.is_true(checked, check_out)
+
+        -- Combined storage (VFS + SQLite) + threads image: requires both, embeds both, keeps companions & SQLite digest.
+        local vfs_emitted = service:emit_c({ ["main.titan"] = 'local lua = import "lua"\n\n' ..
+            'function main(args: {string}): integer\n  local state = lua.new()\n  state:close()\n  return #args\nend\n' }, identity)
+        assert.same({}, vfs_emitted.diagnostics)
+        files.write(path.join(workspace, "sql_probe.c"), '#include <stdint.h>\n' ..
+            '__attribute__((import_module("env"), import_name("titan_browser_sql_retire_sync")))\n' ..
+            "void titan_browser_sql_retire_sync(int32_t state, int64_t conn_id);\n" ..
+            '__attribute__((export_name("sql_probe"))) void sql_probe(void) { titan_browser_sql_retire_sync(0, 0); }\n')
+        local both_linked = link_emitted(workspace, vfs_emitted, { "sql_probe.c", "thread_probe.c" })
+        assert.same({ nil, "this image links the browser thread runtime; pass the bundle's thread source" },
+            { playground.build_trace(both_linked, identity, factory, loader, storage) })
+        assert.same({ nil, "this image links the browser storage runtime; pass the bundle's storage sources" },
+            { playground.build_trace(both_linked, identity, factory, loader, nil, threads) })
+        local both_img = assert(playground.build_trace(both_linked, identity, factory, loader, storage, threads))
+        assert.same({ "app.worker.mjs", "app.sqlite3.wasm" }, { both_img.companions[1].name, both_img.companions[2].name })
+        assert.equal(require("titan-compiler.sha256").hex(storage.sqlite),
+            driver.browserlink.embedded_sqlite_digest(both_img.mjs))
+        assert.truthy(both_img.mjs:find("\nfunction titanBrowserStorage(", 1, true))
+        assert.truthy(both_img.mjs:find("\nfunction titanBrowserSql(", 1, true))
+        assert.truthy(both_img.mjs:find("\nfunction titanBrowserProcess(", 1, true))
+        assert.truthy(both_img.mjs:find("\nfunction titanBrowserThreads(", 1, true))
+        assert.truthy(both_img.mjs:find("process: titanBrowserProcess,\n    threads: titanBrowserThreads, moduleUrl: import.meta.url});\n}\n" ..
+            "titanBrowserThreads.boot?.(create);\n", 1, true))
+        checked, check_out = run({ info.node.path, "--check", path.join(workspace, "app.mjs") })
+        assert.is_true(checked, check_out)
+    end)
+
+    it("elects thread launcher exports and reached preloads in emit-only contexts without dormant siblings", function()
+        local info, why = toolchain.require({ sdk = true })
+        if not info then pending(why); return end
+        local workspace = temporary.name(); assert(os.remove(workspace)); files.mkdir(workspace)
+        finally(function() files.remove(workspace) end)
+        local src, out = path.join(workspace, "src"), path.join(workspace, "out")
+        files.write(path.join(src, "titan/thread/used_dep.titan"), 'function label(): string return "used" end\n')
+        files.write(path.join(src, "titan/thread/dormant.titan"), 'function unused(): string return "dormant" end\n')
+        files.write(path.join(src, "titan/thread/other.titan"), 'function other(): string return "other" end\n')
+        files.write(path.join(src, "titan/thread.titan"),
+            'local dep = import "titan.thread.used_dep"\nfunction mark(): string return dep.label() end\n')
+        local setup = string.format("package.path=%q..package.path;",
+            toolchain.repository .. "/?.lua;" .. toolchain.repository .. "/?/init.lua;")
+        local built, build_out = run({ "env", "TITAN_ROOT=" .. info.prefix, "TITAN_TARGET=", "TITAN_PATH_0_6=",
+            "TITAN_EXTRA_CPPFLAGS=", "TITAN_EXTRA_CFLAGS=", "TITAN_EXTRA_LDFLAGS=",
+            info.lua, "-E", "-e", setup, path.join(toolchain.repository, "titanc"),
+            "-q", "--target", "browser", "--tree", src, "-o", out,
+            "titan.thread", "titan.thread.used_dep", "titan.thread.dormant", "titan.thread.other" })
+        assert.is_true(built, build_out)
+        local archive = read(path.join(out, "titan/thread.a"))
+        local sha = require "titan-compiler.sha256"
+        local support = require "titan"
+        local browser_target = require "titan-compiler.browsertarget"
+        local digest_ctx = { cache_adapter = { sha256_binary = support._sha256_binary } }
+        local analysis = assert(browser_target.decode_analysis(digest_ctx, read(path.join(SDK, "analysis-target"))))
+        analysis.provider_sha256 = sha.hex_via(support._sha256_binary, archive)
+        analysis.absent_sha256 = sha.hex_via(support._sha256_binary, "")
+        local analysis_bytes = assert(browser_target.encode_analysis_data(digest_ctx, analysis))
+        local sem_root = path.join(workspace, "sem")
+        local sem_bin = driver.installed_paths(sem_root, "browser").titan_bin
+        files.write(path.join(sem_bin, "titan.a"), archive)
+        files.write(path.join(sem_bin, "analysis-target"), analysis_bytes)
+        files.write(path.join(sem_bin, "absent-modules"), "")
+        local handle = assert(driver.browser_analysis_target(sem_root))
+        local catalog = assert(driver.browser_analysis_catalog(handle))
+        local svc = assert(playground.open({ catalog = catalog, analysis_target = analysis_bytes, absent_modules = "" }))
+        local identity = string.rep("0123456789abcdef", 4)
+
+        local threaded = svc:emit_c({
+            ["helper.titan"] = 'function tag(): string return "h" end\n',
+            ["main.titan"] = 'local helper = import "helper"\nlocal thread = import "thread"\n' ..
+                'function main(args: {string}): integer return #(helper.tag() .. thread.mark()) + #args end\n',
+        }, identity)
+        assert.same({}, threaded.diagnostics)
+        local entry_c = threaded.files[threaded.entry]
+        for _, present in ipairs({
+            'TITAN_WASM_EXPORT("titan_browser_initialize_thread")',
+            'TITAN_WASM_EXPORT("titan_browser_thread_entry")',
+            '"helper"', '"main"', '"titan.thread"', '"titan.thread.used_dep"',
+        }) do
+            assert.truthy(entry_c:find(present, 1, true), "emit_c missing " .. present)
+        end
+        for _, absent in ipairs({ "titan.thread.dormant", "titan.thread.other" }) do
+            assert.is_nil(entry_c:find(absent, 1, true), "emit_c pulled dormant " .. absent)
+        end
+
+        local unthreaded = svc:emit_c({
+            ["main.titan"] = 'local other = import "titan.thread.other"\n' ..
+                'function main(args: {string}): integer return #other.other() + #args end\n',
+        }, identity)
+        assert.same({}, unthreaded.diagnostics)
+        local plain_c = unthreaded.files[unthreaded.entry]
+        for _, absent in ipairs({ "titan_browser_initialize_thread", "titan_browser_thread_entry", "titan_thread_preloads" }) do
+            assert.is_nil(plain_c:find(absent, 1, true), "unthreaded emit_c unexpectedly contained " .. absent)
+        end
+    end)
+
+    it("rejects reached catalog modules lacking import inventories for threaded emit-only builds while accepting empty lists and unthreaded builds", function()
+        local info, why = toolchain.require({ sdk = true })
+        if not info then pending(why); return end
+        local staticmetadata = require "titan-compiler.staticmetadata"
+        local graphcodec = require "titan-compiler.graphcodec"
+        local workspace = temporary.name(); assert(os.remove(workspace)); files.mkdir(workspace)
+        finally(function() files.remove(workspace) end)
+        local src, out = path.join(workspace, "src"), path.join(workspace, "out")
+        files.write(path.join(src, "titan/thread.titan"), 'function ready(): integer return 1 end\n')
+        files.write(path.join(src, "titan/lib_empty.titan"), 'function answer(): integer return 42 end\n')
+        files.write(path.join(src, "titan/legacy_hidden.titan"), 'function val(): integer return 7 end\n')
+        files.write(path.join(src, "titan/legacy_entry.titan"),
+            'local hidden = import "titan.legacy_hidden"\nfunction get(): integer return hidden.val() end\n')
+        local setup = string.format("package.path=%q..package.path;",
+            toolchain.repository .. "/?.lua;" .. toolchain.repository .. "/?/init.lua;")
+        local built, build_out = run({ "env", "TITAN_ROOT=" .. info.prefix, "TITAN_TARGET=", "TITAN_PATH_0_6=",
+            "TITAN_EXTRA_CPPFLAGS=", "TITAN_EXTRA_CFLAGS=", "TITAN_EXTRA_LDFLAGS=",
+            info.lua, "-E", "-e", setup, path.join(toolchain.repository, "titanc"),
+            "-q", "--target", "browser", "--tree", src, "-o", out,
+            "titan.thread", "titan.lib_empty", "titan.legacy_entry", "titan.legacy_hidden" })
+        assert.is_true(built, build_out)
+        -- Build a genuine semantic catalog and strip `imports` from titan.legacy_entry only,
+        -- leaving titan.thread and titan.lib_empty with explicit empty `imports = {}`.
+        local archive = read(path.join(out, "titan.a"))
+        local sha = require "titan-compiler.sha256"
+        local support = require "titan"
+        local browser_target = require "titan-compiler.browsertarget"
+        local digest_ctx = { cache_adapter = { sha256_binary = support._sha256_binary } }
+        local analysis = assert(browser_target.decode_analysis(digest_ctx, read(path.join(SDK, "analysis-target"))))
+        local scan_opts = { expected_abi = driver.TITAN_ABI_VERSION, target = analysis.fingerprint }
+        local scanned = assert(staticmetadata.scan_bytes(archive, "titan.a", scan_opts))
+        assert.same({}, scanned.entries["titan.thread"].imports)
+        assert.same({}, scanned.entries["titan.lib_empty"].imports)
+        assert.same({ "titan.legacy_hidden" }, scanned.entries["titan.legacy_entry"].imports)
+        local combined_modules = {}
+        for modname, entry in pairs(scanned.entries) do
+            local payload = entry.payload
+            if modname == "titan.legacy_entry" then
+                payload = assert(staticmetadata.render(modname, entry.abi, entry.types, entry.layouts))
+            end
+            combined_modules[modname] = { payload = payload, member = "(" .. modname .. ".o)" }
+        end
+        analysis.provider_sha256 = sha.hex_via(support._sha256_binary, archive)
+        analysis.absent_sha256 = sha.hex_via(support._sha256_binary, "")
+        local analysis_bytes = assert(browser_target.encode_analysis_data(digest_ctx, analysis))
+        local catalog = assert(graphcodec.encode({
+            format = "titan-browser-catalog-1",
+            abi = driver.TITAN_ABI_VERSION,
+            provider_sha256 = analysis.provider_sha256,
+            modules = combined_modules,
+        }, { canonical_string_keys = true }))
+        local svc = assert(playground.open({ catalog = catalog, analysis_target = analysis_bytes, absent_modules = "" }))
+        local identity = string.rep("0123456789abcdef", 4)
+
+        -- 1. Unthreaded emit_c importing titan.legacy_entry (imports == nil) succeeds.
+        local unthreaded = svc:emit_c({
+            ["main.titan"] = 'local legacy = import "titan.legacy_entry"\n' ..
+                'function main(args: {string}): integer return legacy.get() + #args end\n',
+        }, identity)
+        assert.same({}, unthreaded.diagnostics)
+        assert.is_nil(unthreaded.files[unthreaded.entry]:find("titan_browser_initialize_thread", 1, true))
+
+        -- 2. Threaded emit_c importing titan.lib_empty (imports = {}) succeeds and emits Worker exports.
+        local empty_ok = svc:emit_c({
+            ["main.titan"] = 'local lib = import "titan.lib_empty"\nlocal thread = import "thread"\n' ..
+                'function main(args: {string}): integer return lib.answer() + thread.ready() + #args end\n',
+        }, identity)
+        assert.same({}, empty_ok.diagnostics)
+        assert.truthy(empty_ok.files[empty_ok.entry]:find('TITAN_WASM_EXPORT("titan_browser_initialize_thread")', 1, true))
+        assert.truthy(empty_ok.files[empty_ok.entry]:find('"titan.lib_empty"', 1, true))
+
+        -- 3. Threaded emit_c importing titan.legacy_entry (imports == nil) fails before emitting C.
+        local rejected = svc:emit_c({
+            ["main.titan"] = 'local legacy = import "titan.legacy_entry"\nlocal thread = import "thread"\n' ..
+                'function main(args: {string}): integer return legacy.get() + thread.ready() + #args end\n',
+        }, identity)
+        assert.equal("", rejected.entry)
+        assert.same({}, rejected.files)
+        assert.equal(1, #rejected.diagnostics)
+        assert.truthy(rejected.diagnostics[1].message:find("static provider '/titan/lib/titan-browser/0.6/titan.a'",
+            1, true), rejected.diagnostics[1].message)
+        assert.truthy(rejected.diagnostics[1].message:find(
+            "module 'titan.legacy_entry' lacks an import inventory required for browser threads; rebuild the archive with this compiler",
+            1, true), rejected.diagnostics[1].message)
     end)
 end)
 
@@ -719,15 +944,59 @@ describe("playground wire protocol", function()
         assert.same({ "wasm", "id", "factory", "loader", n = 5 }, calls.build_trace)
         results.build_trace = { mjs = "m", wasm = "w", trace = "t", map = "p", companions = {} }
         assert.same({ "ok", "[]", "m", "w", "t", "p" }, reply("build_trace", "wasm", "id", "factory", "loader"))
-        -- The bundle's storage sources follow the loader; companions follow the map.
+        -- The bundle's optional storage, process, and threads sources follow the
+        -- loader as explicitly tagged entries; companions follow the map.
         results.build_trace.companions = { { name = "app.worker.mjs", bytes = "W" },
             { name = "app.sqlite3.wasm", bytes = "S" } }
         assert.same({ "ok", '["app.worker.mjs","app.sqlite3.wasm"]', "m", "w", "t", "p", "W", "S" },
-            reply("build_trace", "wasm", "id", "factory", "loader", "vfs", "sql", "worker", "sqlite"))
+            reply("build_trace", "wasm", "id", "factory", "loader", "storage", "vfs", "sql", "worker", "sqlite"))
         assert.same({ vfs = "vfs", sql = "sql", worker = "worker", sqlite = "sqlite" }, calls.build_trace[5])
         assert.same({ "error", "incomplete browser storage sources" },
-            reply("build_trace", "wasm", "id", "factory", "loader", "vfs", "sql", "worker"))
-
+            reply("build_trace", "wasm", "id", "factory", "loader", "storage", "vfs", "sql", "worker"))
+        -- Tagged optional process/threads wire framing in all combinations,
+        -- including payloads whose text equals a tag name (INT-1).
+        results.build_trace.companions = {}
+        assert.same({ "ok", "[]", "m", "w", "t", "p" },
+            reply("build_trace", "wasm", "id", "factory", "loader", "storage", "threads", "", "", ""))
+        assert.same({ vfs = "threads", sql = "", worker = "", sqlite = "" }, calls.build_trace[5])
+        assert.is_nil(calls.build_trace[6])
+        assert.same({ "ok", "[]", "m", "w", "t", "p" },
+            reply("build_trace", "wasm", "id", "factory", "loader", "storage", "process", "storage", "threads", "",
+                "process", "threads", "threads", "storage"))
+        assert.same({ vfs = "process", sql = "storage", worker = "threads", sqlite = "", process = "threads" },
+            calls.build_trace[5])
+        assert.equal("storage", calls.build_trace[6])
+        assert.same({ "ok", "[]", "m", "w", "t", "p" },
+            reply("build_trace", "wasm", "id", "factory", "loader", "process", "P"))
+        assert.same({ process = "P" }, calls.build_trace[5])
+        assert.is_nil(calls.build_trace[6])
+        assert.same({ "ok", "[]", "m", "w", "t", "p" },
+            reply("build_trace", "wasm", "id", "factory", "loader", "threads", "T"))
+        assert.is_nil(calls.build_trace[5])
+        assert.equal("T", calls.build_trace[6])
+        assert.same({ "ok", "[]", "m", "w", "t", "p" },
+            reply("build_trace", "wasm", "id", "factory", "loader", "process", "P", "threads", "T"))
+        assert.same({ process = "P" }, calls.build_trace[5])
+        assert.equal("T", calls.build_trace[6])
+        results.build_trace.companions = { { name = "app.worker.mjs", bytes = "W" } }
+        assert.same({ "ok", '["app.worker.mjs"]', "m", "w", "t", "p", "W" },
+            reply("build_trace", "wasm", "id", "factory", "loader", "storage", "vfs", "sql", "worker", "sqlite", "process", "P"))
+        assert.same({ vfs = "vfs", sql = "sql", worker = "worker", sqlite = "sqlite", process = "P" }, calls.build_trace[5])
+        assert.is_nil(calls.build_trace[6])
+        assert.same({ "ok", '["app.worker.mjs"]', "m", "w", "t", "p", "W" },
+            reply("build_trace", "wasm", "id", "factory", "loader", "storage", "vfs", "sql", "worker", "sqlite", "threads", "T"))
+        assert.same({ vfs = "vfs", sql = "sql", worker = "worker", sqlite = "sqlite" }, calls.build_trace[5])
+        assert.equal("T", calls.build_trace[6])
+        assert.same({ "ok", '["app.worker.mjs"]', "m", "w", "t", "p", "W" },
+            reply("build_trace", "wasm", "id", "factory", "loader", "storage", "vfs", "sql", "worker", "sqlite",
+                "process", "P", "threads", "T"))
+        assert.same({ vfs = "vfs", sql = "sql", worker = "worker", sqlite = "sqlite", process = "P" }, calls.build_trace[5])
+        assert.equal("T", calls.build_trace[6])
+        assert.same({ "error", "incomplete browser storage sources" },
+            reply("build_trace", "wasm", "id", "factory", "loader", "vfs", "T"))
+        assert.same({ "error", "incomplete browser storage sources" },
+            reply("build_trace", "wasm", "id", "factory", "loader", "storage", "vfs", "sql", "worker", "sqlite",
+                "storage", "vfs", "sql", "worker", "sqlite"))
         results.check = { { line = 1.5 } }
         assert.same({ "error", "cannot encode number as JSON" }, reply("check", "main.titan", "x"))
         results.check = function() error({ "not a string" }) end

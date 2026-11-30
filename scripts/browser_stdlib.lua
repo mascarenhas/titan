@@ -830,6 +830,7 @@ M.harness_owners = {
     ["os.browser_tests"] = "spec/coder/browser_scheduler_spec.lua",
     ["http.browser_tests"] = "spec/coder/browser_net_spec.lua",
     ["websocket.browser_tests"] = "spec/coder/browser_net_spec.lua",
+    ["thread.tests"] = "spec/coder/browser_thread_spec.lua",
 }
 
 -- Every test the inventory names, with its owner and the row naming it.

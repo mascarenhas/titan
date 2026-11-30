@@ -341,7 +341,8 @@ assert.throws(() => opaque(), TypeError);
         for key in pairs(assets) do keys[#keys + 1] = key end
         table.sort(keys)
         assert.same({ "build_profile", "factory", "loader", "lpeglabel", "node_worker", "page", "process", "provider",
-            "runner", "runner_module", "runtime", "sdk_digests", "sql", "sqlite_service", "storage_worker", "vfs" }, keys)
+            "runner", "runner_module", "runtime", "sdk_digests", "sql", "sqlite_service", "storage_worker",
+            "threads", "vfs" }, keys)
     end)
 
     it("requires only readable runtime and JS assets, in bootstrap order", function()
@@ -356,7 +357,7 @@ assert.throws(() => opaque(), TypeError);
             end,
         } }
         for _, key in ipairs({ "runtime", "factory", "loader", "runner", "runner_module", "node_worker",
-                "page", "vfs", "sql", "storage_worker", "sqlite_service", "process", "build_profile" }) do
+                "page", "vfs", "sql", "storage_worker", "sqlite_service", "process", "threads", "build_profile" }) do
             local found, err = browserlink.require_sdk(context, descriptor, { prefix = "/prefix", rocks_tree = "/rocks" })
             assert.is_nil(found)
             assert.equal("browser SDK is incomplete: missing " .. string.format("%q", assets[key]) ..
@@ -410,6 +411,516 @@ assert.throws(() => opaque(), TypeError);
         for _, name in ipairs({ "emscripten", "__wasi_fd_write", "__syscall_", "titan_browser_host_output" }) do
             assert.is_nil(source:find(name, 1, true), name)
         end
+        -- Non-thread images omit worker-mode thread launcher exports completely.
+        for _, name in ipairs({ "titan_browser_initialize_thread", "titan_browser_thread_entry",
+                "_TITAN_THREAD_BOOTSTRAP" }) do
+            assert.is_nil(source:find(name, 1, true), name)
+        end
+        -- Unlinked launcher keeps exact single blank line before invoke export (no trailing empty line drift).
+        assert.truthy(source:find("        titan_browser_owner, titan_browser_worker, &arguments, 1);\n}\n\n" ..
+            'TITAN_WASM_EXPORT("titan_browser_invoke")', 1, true), source)
+    end)
+
+    it("elects titan_browser_initialize_thread and titan_browser_thread_entry from the reached browser module graph", function()
+        local plain = driver.browser_entrypoint_contents("app.main", "app", {
+            context = {},
+        })
+        for _, absent in ipairs({ "titan_browser_initialize_thread", "titan_browser_thread_entry",
+                "_TITAN_THREAD_BOOTSTRAP", "titan_browser_install_preloads", "titan_thread_preloads" }) do
+            assert.is_nil(plain:find(absent, 1, true), absent)
+        end
+        assert.truthy(plain:find("        titan_browser_owner, titan_browser_worker, &arguments, 1);\n}\n\n" ..
+            'TITAN_WASM_EXPORT("titan_browser_invoke")', 1, true), plain)
+
+        local info, why = toolchain.require({ node = true, sdk = true })
+        if not info then return end
+        local dir = temporary.name(); assert(os.remove(dir)); files.mkdir(dir)
+        finally(function() files.remove(dir) end)
+
+        -- Build a real static browser archive `pkg.a` holding pkg.used (importing
+        -- pkg.used_dep), an unused dormant sibling pkg.dormant, and pkg.other.
+        -- `titan.thread` itself comes from the installed browser SDK `titan.a`.
+        local prov_src, prov_out = dir .. "/prov_src", dir .. "/prov_out"
+        files.write(prov_src .. "/pkg/used_dep.titan",
+            'function label(): string\n  return "used-dep"\nend\n')
+        files.write(prov_src .. "/pkg/used.titan", [[
+local used_dep = import "pkg.used_dep"
+
+function marker(): string
+  return used_dep.label()
+end
+]])
+        files.write(prov_src .. "/pkg/dormant.titan",
+            'function dormant_marker(): string\n  return "dormant-never-reached"\nend\n')
+        files.write(prov_src .. "/pkg/other.titan",
+            'function other_tag(): string\n  return "other-ok"\nend\n')
+        local setup = string.format("package.path=%q..package.path;",
+            repository .. "/?.lua;" .. repository .. "/?/init.lua;")
+        local function run_titanc(titan_path, tree, out_dir, ...)
+            local argv = { "env", "TITAN_ROOT=" .. info.prefix, "TITAN_TARGET=",
+                "TITAN_PATH_0_6=" .. (titan_path or ""), "TITAN_EXTRA_CPPFLAGS=",
+                "TITAN_EXTRA_CFLAGS=", "TITAN_EXTRA_LDFLAGS=",
+                "TITAN_BUILD_PROFILE=" .. driver.BUILD_PROFILE,
+                info.lua, "-E", "-e", setup, repository .. "/titanc",
+                "-q", "--target", "browser", "--tree", tree, "-o", out_dir }
+            for _, arg in ipairs({ ... }) do argv[#argv + 1] = arg end
+            return run(argv)
+        end
+        local built_archive = run_titanc("", prov_src, prov_out,
+            "pkg.used", "pkg.used_dep", "pkg.dormant", "pkg.other")
+        assert.is_true(built_archive.ok, built_archive.output)
+        assert.equal("file", lfs.attributes(prov_out .. "/pkg.a", "mode"))
+
+        local app_src = dir .. "/app_src"
+        files.write(app_src .. "/app/helper.titan", 'function tag(): string\n  return "helper-loaded"\nend\n')
+        files.write(app_src .. "/app/main.titan", [[
+foreign import "stdio.h"
+local helper = import "app.helper"
+local pkg = import "pkg.used"
+local thread = import "thread"
+
+function main(args: {string}): integer
+  local err = thread.Error(helper.tag() .. ":" .. pkg.marker(), "")
+  return #err.traceback + #args
+end
+
+do
+  ffi.puts("main-init")
+end
+]])
+        files.write(app_src .. "/suite.titan", [[
+foreign import "stdio.h"
+local test = import "test"
+local helper = import "app.helper"
+local pkg = import "pkg.used"
+local thread = import "thread"
+
+function test_uses_thread(_ctx: test.Context)
+  local err = thread.Error(helper.tag() .. ":" .. pkg.marker(), "")
+  test.assert(err.error == "helper-loaded:used-dep")
+end
+
+do
+  ffi.puts("suite-init")
+end
+]])
+        files.write(app_src .. "/no_thread.titan", [[
+local io = import "io"
+local other = import "pkg.other"
+
+function main(args: {string}): integer
+  io.print(other.other_tag())
+  return #args
+end
+]])
+        local worker_node_script = [[
+import {readFileSync} from 'node:fs';
+const wasm = readFileSync(process.argv[1]);
+const ctrl = Number(process.argv[2]);
+let memory, out = '', pending = null, completed = [], seenCtrl = -1, stateRec = 0, nextSlot = 0;
+const dec = new TextDecoder();
+const u8 = () => new Uint8Array(memory.buffer);
+const dv = () => new DataView(memory.buffer);
+const envOverrides = {
+  titan_browser_entry_allowed: (id, kind) => (pending && pending.id === id && pending.kind === kind ? 1 : 0),
+  titan_browser_complete: ptr => {
+    const view = dv();
+    const msgPtr = view.getUint32(ptr + 28, true), msgLen = view.getUint32(ptr + 32, true);
+    const msg = msgLen ? dec.decode(u8().subarray(msgPtr, msgPtr + msgLen)) : '';
+    completed.push({ id: Number(view.getBigUint64(ptr, true)), op: view.getUint32(ptr + 8, true),
+      status: view.getUint32(ptr + 12, true), msg });
+  },
+  titan_browser_host_state_open: rec => { stateRec = rec >>> 0; return 1; },
+  titan_browser_host_state_record: s => (s === 1 ? stateRec : 0),
+  titan_browser_host_binding: (state, _name, _len, resp) => {
+    const view = dv();
+    view.setUint32(resp + 0, 0, true);
+    view.setUint32(resp + 4, state, true);
+    view.setUint32(resp + 8, 6, true);
+    view.setUint32(resp + 12, state, true);
+    view.setUint32(resp + 32, ++nextSlot, true);
+    view.setUint32(resp + 36, 1, true);
+    return 0;
+  },
+  titan_browser_host_identity_live: () => 1,
+  titan_browser_host_adopt: () => 1,
+  titan_browser_host_retain: () => 1,
+  titan_browser_host_callable: () => 1,
+  titan_browser_host_state_closing: () => {},
+  titan_browser_host_state_closed: () => { stateRec = 0; },
+  titan_browser_trace_capture: () => 0,
+  titan_browser_trace_symbolize: () => 0,
+  titan_browser_localtime: () => 0,
+  titan_browser_mktime: () => -1n,
+  titan_browser_thread_take_entry: c => { seenCtrl = c >>> 0; return 4; },
+  titan_browser_thread_status: () => 0,
+};
+const imports = {
+  wasi_snapshot_preview1: {
+    clock_time_get: () => 0,
+    environ_sizes_get: (c, s) => { dv().setUint32(c, 0, true); dv().setUint32(s, 0, true); return 0; },
+    environ_get: () => 0,
+    fd_write: (fd, iovs, count, written) => {
+      let total = 0;
+      for (let i = 0; i < count; i++) {
+        const ptr = dv().getUint32(iovs + i * 8, true), len = dv().getUint32(iovs + i * 8 + 4, true);
+        if (fd === 1) out += dec.decode(u8().subarray(ptr, ptr + len));
+        total += len;
+      }
+      dv().setUint32(written, total, true);
+      return 0;
+    },
+    fd_read: () => 52, fd_close: () => 0, fd_seek: () => 70,
+    fd_fdstat_get: () => 0, fd_fdstat_set_flags: () => 52,
+    fd_prestat_get: () => 8, fd_prestat_dir_name: () => 8,
+    fd_renumber: () => 52, path_open: () => 52, path_rename: () => 52,
+    path_filestat_get: () => 52, path_unlink_file: () => 52, path_remove_directory: () => 52,
+    proc_exit: code => { throw new Error('proc_exit:' + code); },
+    random_get: (ptr, len) => { u8().fill(1, ptr, ptr + len); return 0; },
+  },
+  env: new Proxy(envOverrides, {
+    get(target, prop) {
+      if (Object.hasOwn(target, prop)) return target[prop];
+      return () => 0;
+    },
+  }),
+};
+const {instance} = await WebAssembly.instantiate(wasm, imports);
+memory = instance.exports.memory;
+instance.exports.__set_stack_limits(instance.exports.__stack_high.value >>> 0, instance.exports.__stack_low.value >>> 0);
+instance.exports._initialize();
+const initThread = WebAssembly.promising(instance.exports.titan_browser_initialize_thread);
+const threadEntry = WebAssembly.promising(instance.exports.titan_browser_thread_entry);
+const close = WebAssembly.promising(instance.exports.titan_browser_close);
+pending = { id: 1n, kind: 1 };
+if (await initThread(1n) !== 0) throw new Error('initThread failed');
+pending = { id: 2n, kind: 2 };
+if (await threadEntry(2n, ctrl) !== 0) throw new Error('threadEntry failed');
+pending = { id: 3n, kind: 5 };
+if (await close(3n) !== 0) throw new Error('close failed');
+if (completed.length !== 3 || completed[0].status !== 0 || completed[2].status !== 0) {
+  throw new Error('bad completions: ' + JSON.stringify(completed));
+}
+process.stdout.write(`ctrl=${seenCtrl}:out=${out}\n`);
+]]
+        local function find_entry_c(out_dir, suffix)
+            local found
+            local function scan(base)
+                for entry in lfs.dir(base) do
+                    if entry ~= "." and entry ~= ".." then
+                        local full = base .. "/" .. entry
+                        local mode = lfs.attributes(full, "mode")
+                        if mode == "directory" then scan(full)
+                        elseif entry:sub(-#suffix) == suffix then found = full end
+                    end
+                end
+            end
+            scan(out_dir)
+            return assert(found, "missing *" .. suffix .. " under " .. out_dir)
+        end
+
+        -- 1. Ordinary program build reaching SDK `titan.thread` and static `pkg.a`.
+        local out_prog = dir .. "/out_prog"
+        local prog_res = run_titanc(prov_out, app_src, out_prog, "--exe", out_prog .. "/app.mjs", "app.main")
+        assert.is_true(prog_res.ok, prog_res.output)
+        local prog_inv = assert(browserlink.image_inventory(read(out_prog .. "/app.wasm")))
+        local prog_exports = {}
+        for _, exp in ipairs(prog_inv.exports) do prog_exports[exp.name] = exp end
+        assert.equal("(i64)->(i32)", prog_exports.titan_browser_initialize_thread and prog_exports.titan_browser_initialize_thread.signature)
+        assert.equal("(i64,i32)->(i32)", prog_exports.titan_browser_thread_entry and prog_exports.titan_browser_thread_entry.signature)
+        local prog_entry = read(find_entry_c(out_prog, "__entrypoint.c"))
+        for _, present in ipairs({ '"app.helper"', '"app.main"', '"pkg.used"', '"pkg.used_dep"', '"titan.thread"' }) do
+            assert.truthy(prog_entry:find(present, 1, true), "prog missing " .. present)
+        end
+        for _, absent in ipairs({ "pkg.dormant", "pkg.other" }) do
+            assert.is_nil(prog_entry:find(absent, 1, true), "prog pulled dormant " .. absent)
+        end
+        local prog_verify = run({ info.node.path, "--input-type=module", "-e", worker_node_script,
+            out_prog .. "/app.wasm", "77" })
+        assert.is_true(prog_verify.ok, prog_verify.output)
+        assert.equal("ctrl=77:out=\n", prog_verify.output)
+
+        -- 2. `--test --no-uv-bootstrap` build reaching SDK `titan.thread` and static `pkg.a`.
+        local out_test = dir .. "/out_test"
+        local test_res = run_titanc(prov_out, app_src, out_test, "--test", "--no-uv-bootstrap",
+            "--exe", out_test .. "/suite.mjs", "suite")
+        assert.is_true(test_res.ok, test_res.output)
+        local test_inv = assert(browserlink.image_inventory(read(out_test .. "/suite.wasm")))
+        local test_exports = {}
+        for _, exp in ipairs(test_inv.exports) do test_exports[exp.name] = exp end
+        assert.equal("(i64)->(i32)", test_exports.titan_browser_initialize_thread and test_exports.titan_browser_initialize_thread.signature)
+        assert.equal("(i64,i32)->(i32)", test_exports.titan_browser_thread_entry and test_exports.titan_browser_thread_entry.signature)
+        local test_entry = read(find_entry_c(out_test, "__test_entrypoint.c"))
+        for _, present in ipairs({ '"app.helper"', '"suite"', '"titan.test"', '"pkg.used"', '"pkg.used_dep"', '"titan.thread"' }) do
+            assert.truthy(test_entry:find(present, 1, true), "test missing " .. present)
+        end
+        for _, absent in ipairs({ "pkg.dormant", "pkg.other", '"titan.test.runner", sizeof("titan.test.runner")' }) do
+            assert.is_nil(test_entry:find(absent, 1, true), "test pulled unexpected " .. absent)
+        end
+        local test_verify = run({ info.node.path, "--input-type=module", "-e", worker_node_script,
+            out_test .. "/suite.wasm", "99" })
+        assert.is_true(test_verify.ok, test_verify.output)
+        assert.equal("ctrl=99:out=\n", test_verify.output)
+
+        -- 3. Negative: selecting SDK `titan.io` (from `titan.a`, which holds dormant `titan.thread`)
+        -- and `pkg.other` must emit ZERO Worker exports and ZERO preloads.
+        local out_neg = dir .. "/out_neg"
+        local neg_res = run_titanc(prov_out, app_src, out_neg, "--exe", out_neg .. "/no_thread.mjs", "no_thread")
+        assert.is_true(neg_res.ok, neg_res.output)
+        local neg_inv = assert(browserlink.image_inventory(read(out_neg .. "/no_thread.wasm")))
+        for _, exp in ipairs(neg_inv.exports) do
+            assert.not_equal("titan_browser_initialize_thread", exp.name)
+            assert.not_equal("titan_browser_thread_entry", exp.name)
+        end
+        local neg_entry = read(find_entry_c(out_neg, "__entrypoint.c"))
+        assert.is_nil(neg_entry:find("titan_thread_preloads", 1, true))
+        assert.is_nil(neg_entry:find("titan_browser_initialize_thread", 1, true))
+        assert.is_nil(read(out_neg .. "/no_thread.mjs"):find("titanBrowserThreads", 1, true))
+    end)
+
+    it("requires complete archive import inventories for browser thread images while preserving unthreaded legacy archives", function()
+        local info, why = toolchain.require({ node = true, sdk = true })
+        if not info then return end
+        local staticmetadata = require "titan-compiler.staticmetadata"
+        local private_symbol = require("titan-compiler.coder.core").coder._private_symbol
+        local dir = temporary.name(); assert(os.remove(dir)); files.mkdir(dir)
+        finally(function() files.remove(dir) end)
+
+        local setup = string.format("package.path=%q..package.path;",
+            repository .. "/?.lua;" .. repository .. "/?/init.lua;")
+        local function run_titanc(titan_path, tree, out_dir, ...)
+            local argv = { "env", "TITAN_ROOT=" .. info.prefix, "TITAN_TARGET=",
+                "TITAN_PATH_0_6=" .. (titan_path or ""), "TITAN_EXTRA_CPPFLAGS=",
+                "TITAN_EXTRA_CFLAGS=", "TITAN_EXTRA_LDFLAGS=",
+                "TITAN_BUILD_PROFILE=" .. driver.BUILD_PROFILE,
+                info.lua, "-E", "-e", setup, repository .. "/titanc",
+                "-q", "--target", "browser", "--tree", tree, "-o", out_dir }
+            for _, arg in ipairs({ ... }) do argv[#argv + 1] = arg end
+            return run(argv)
+        end
+
+        local function strip_imports_from_c(csource, modname, entry)
+            local symbol = private_symbol(modname, "titan_metadata")
+            local header = symbol .. "[] = "
+            local _, header_end = csource:find(header, 1, true)
+            assert.truthy(header_end, "missing metadata array " .. symbol)
+            local value_start = header_end + 1
+            local decl_end = assert(csource:find(";", value_start, true))
+            local value_end = decl_end - 1
+            while csource:sub(value_end, value_end):match("%s") do value_end = value_end - 1 end
+            local legacy_payload = assert(staticmetadata.render(modname, entry.abi, entry.types, entry.layouts))
+            return csource:sub(1, value_start - 1) ..
+                assert(staticmetadata.c_initializer(legacy_payload)) ..
+                csource:sub(value_end + 1)
+        end
+
+        local prov_src, prov_out = dir .. "/prov_src", dir .. "/prov_out"
+        -- Real `titan.thread` comes from the installed browser SDK `titan.a`.
+        files.write(prov_src .. "/lib_empty.titan", 'function answer(): integer return 42 end\n')
+        files.write(prov_src .. "/legacy/hidden.titan", [[
+function make_closure(): function(): integer
+  return function(): integer return 7 end
+end
+]])
+        files.write(prov_src .. "/legacy/entry.titan", [[
+local hidden = import "legacy.hidden"
+function make(): function(): integer
+  return hidden.make_closure()
+end
+]])
+        files.write(prov_src .. "/mixed/fresh.titan", 'function ok(): integer return 5 end\n')
+        files.write(prov_src .. "/mixed/old_dormant.titan", 'function unused(): integer return 9 end\n')
+
+        -- 1. Build current archives: lib_empty.a (explicit `{}`),
+        -- legacy.a (to be rewritten as pre-T2 `imports == nil`), and mixed.a.
+        assert.is_true(run_titanc("", prov_src, prov_out, "lib_empty").ok)
+        local legacy_build = run_titanc("", prov_src, prov_out, "legacy.entry", "legacy.hidden")
+        assert.is_true(legacy_build.ok, legacy_build.output)
+        local mixed_build = run_titanc("", prov_src, prov_out, "mixed.fresh", "mixed.old_dormant")
+        assert.is_true(mixed_build.ok, mixed_build.output)
+
+        -- Rewrite legacy.a members to omit `imports` (authentic pre-T2 ABI-2 browser archive)
+        -- and rewrite only mixed.old_dormant in mixed.a to omit `imports`.
+        local previous_root = driver.TITAN_ROOT
+        driver.TITAN_ROOT = info.prefix
+        local context = assert(driver.new_resolver_context({ target = "browser", io = compiler_io.new_sync() }))
+        local prep_ok, prep_err = xpcall(function()
+            local target_fp = context.target_descriptor.fingerprint
+            local scan_opts = { expected_abi = driver.TITAN_ABI_VERSION, target = target_fp }
+            local empty_scan = assert(staticmetadata.scan_bytes(read(prov_out .. "/lib_empty.a"), "lib_empty.a", scan_opts))
+            assert.same({}, empty_scan.entries["lib_empty"].imports)
+            local sdk_scan = assert(staticmetadata.scan_bytes(read(info.sdk_root .. "/titan.a"), "titan.a", scan_opts))
+            assert.is_table(sdk_scan.entries["titan.thread"].imports)
+
+            local function compile_obj(c_path, o_path)
+                local cc = assert(driver.generated_compile_prefix(context))
+                cc[#cc + 1] = "-I"; cc[#cc + 1] = prov_out
+                cc[#cc + 1] = "-c"; cc[#cc + 1] = c_path; cc[#cc + 1] = "-o"; cc[#cc + 1] = o_path
+                local res = run(cc)
+                assert.is_true(res.ok, res.output)
+            end
+            local function pack_archive(archive_path, objects)
+                os.remove(archive_path)
+                local ar = { context.target_descriptor.tools.ar[1], "rcs", archive_path }
+                for _, obj in ipairs(objects) do ar[#ar + 1] = obj end
+                local res = run(ar)
+                assert.is_true(res.ok, res.output)
+            end
+
+            local legacy_scan = assert(staticmetadata.scan_bytes(read(prov_out .. "/legacy.a"), "legacy.a", scan_opts))
+            assert.same({ "legacy.hidden" }, legacy_scan.entries["legacy.entry"].imports)
+            local legacy_entry_c = dir .. "/legacy_entry.c"
+            local legacy_hidden_c = dir .. "/legacy_hidden.c"
+            local legacy_entry_o = dir .. "/legacy_entry.o"
+            local legacy_hidden_o = dir .. "/legacy_hidden.o"
+            files.write(legacy_entry_c, strip_imports_from_c(read(prov_out .. "/legacy/entry.c"),
+                "legacy.entry", legacy_scan.entries["legacy.entry"]))
+            files.write(legacy_hidden_c, strip_imports_from_c(read(prov_out .. "/legacy/hidden.c"),
+                "legacy.hidden", legacy_scan.entries["legacy.hidden"]))
+            compile_obj(legacy_entry_c, legacy_entry_o)
+            compile_obj(legacy_hidden_c, legacy_hidden_o)
+            pack_archive(prov_out .. "/legacy.a", { legacy_entry_o, legacy_hidden_o })
+            local rewritten_legacy = assert(staticmetadata.scan_bytes(read(prov_out .. "/legacy.a"), "legacy.a", scan_opts))
+            assert.is_nil(rewritten_legacy.entries["legacy.entry"].imports)
+            assert.is_nil(rewritten_legacy.entries["legacy.hidden"].imports)
+
+            local mixed_scan = assert(staticmetadata.scan_bytes(read(prov_out .. "/mixed.a"), "mixed.a", scan_opts))
+            assert.same({}, mixed_scan.entries["mixed.fresh"].imports)
+            local dormant_c = dir .. "/mixed_old_dormant.c"
+            local dormant_o = dir .. "/mixed_old_dormant.o"
+            local fresh_o = dir .. "/mixed_fresh.o"
+            files.write(dormant_c, strip_imports_from_c(read(prov_out .. "/mixed/old_dormant.c"),
+                "mixed.old_dormant", mixed_scan.entries["mixed.old_dormant"]))
+            compile_obj(prov_out .. "/mixed/fresh.c", fresh_o)
+            compile_obj(dormant_c, dormant_o)
+            pack_archive(prov_out .. "/mixed.a", { fresh_o, dormant_o })
+            local rewritten_mixed = assert(staticmetadata.scan_bytes(read(prov_out .. "/mixed.a"), "mixed.a", scan_opts))
+            assert.same({}, rewritten_mixed.entries["mixed.fresh"].imports)
+            assert.is_nil(rewritten_mixed.entries["mixed.old_dormant"].imports)
+        end, debug.traceback)
+        driver.close_resolver_context(context)
+        driver.TITAN_ROOT = previous_root
+        assert(prep_ok, prep_err)
+
+        local app_src = dir .. "/app_src"
+        files.write(app_src .. "/unthreaded_legacy.titan", [[
+local legacy = import "legacy.entry"
+function main(args: {string}): integer
+  local f = legacy.make()
+  return f() - 7 + #args
+end
+]])
+        files.write(app_src .. "/threaded_empty.titan", [[
+local lib = import "lib_empty"
+local thread = import "thread"
+function main(args: {string}): integer
+  local err = thread.Error("ok", "")
+  return lib.answer() - 42 + #err.traceback + #args
+end
+]])
+        files.write(app_src .. "/threaded_empty_suite.titan", [[
+local test = import "test"
+local lib = import "lib_empty"
+local thread = import "thread"
+function test_empty_imports(_ctx: test.Context)
+  local err = thread.Error("ok", "")
+  test.assert(lib.answer() == 42 and err.error == "ok")
+end
+]])
+        files.write(app_src .. "/threaded_legacy.titan", [[
+local legacy = import "legacy.entry"
+local thread = import "thread"
+function main(args: {string}): integer
+  local f = legacy.make()
+  local err = thread.Error("ok", "")
+  return f() + #err.traceback + #args
+end
+]])
+        files.write(app_src .. "/threaded_legacy_suite.titan", [[
+local test = import "test"
+local legacy = import "legacy.entry"
+local thread = import "thread"
+function test_legacy_rejected(_ctx: test.Context)
+  local err = thread.Error("ok", "")
+  test.assert(legacy.make()() == 7 and err.error == "ok")
+end
+]])
+        files.write(app_src .. "/threaded_mixed.titan", [[
+local fresh = import "mixed.fresh"
+local thread = import "thread"
+function main(args: {string}): integer
+  local err = thread.Error("ok", "")
+  return fresh.ok() + #err.traceback + #args
+end
+]])
+
+        -- Case 1: unthreaded browser image importing pre-T2 legacy archive (`imports == nil`) succeeds & runs.
+        local out_unthreaded = dir .. "/out_unthreaded"
+        local unthreaded_res = run_titanc(prov_out, app_src, out_unthreaded,
+            "--exe", out_unthreaded .. "/unthreaded_legacy.mjs", "unthreaded_legacy")
+        assert.is_true(unthreaded_res.ok, unthreaded_res.output)
+        local unthreaded_inv = assert(browserlink.image_inventory(read(out_unthreaded .. "/unthreaded_legacy.wasm")))
+        for _, exp in ipairs(unthreaded_inv.exports) do
+            assert.not_equal("titan_browser_initialize_thread", exp.name)
+            assert.not_equal("titan_browser_thread_entry", exp.name)
+        end
+        local run_unthreaded = run({ browserlink.sdk_assets(driver.installed_paths(info.prefix, "browser")).runner,
+            "--engine", "node", out_unthreaded .. "/unthreaded_legacy.mjs" })
+        assert.is_true(run_unthreaded.ok, run_unthreaded.output)
+
+        -- Case 2: threaded browser program & `--test` importing valid `entry.imports = {}` archive succeed.
+        local out_empty = dir .. "/out_empty"
+        local empty_res = run_titanc(prov_out, app_src, out_empty,
+            "--exe", out_empty .. "/threaded_empty.mjs", "threaded_empty")
+        assert.is_true(empty_res.ok, empty_res.output)
+        local empty_inv = assert(browserlink.image_inventory(read(out_empty .. "/threaded_empty.wasm")))
+        local empty_exports = {}
+        for _, exp in ipairs(empty_inv.exports) do empty_exports[exp.name] = true end
+        assert.is_true(empty_exports.titan_browser_initialize_thread)
+        assert.is_true(empty_exports.titan_browser_thread_entry)
+
+        local out_empty_test = dir .. "/out_empty_test"
+        local empty_test_res = run_titanc(prov_out, app_src, out_empty_test, "--test", "--no-uv-bootstrap",
+            "--exe", out_empty_test .. "/threaded_empty_suite.mjs", "threaded_empty_suite")
+        assert.is_true(empty_test_res.ok, empty_test_res.output)
+
+        -- Case 3: threaded browser program & `--test` reaching `entry.imports == nil` fail before publication.
+        for _, case in ipairs({
+            { name = "threaded_legacy", args = { "--exe", dir .. "/out_legacy/app.mjs", "threaded_legacy" },
+              mjs = dir .. "/out_legacy/app.mjs", wasm = dir .. "/out_legacy/app.wasm", out = dir .. "/out_legacy" },
+            { name = "threaded_legacy_suite", args = { "--test", "--no-uv-bootstrap", "--exe",
+                dir .. "/out_legacy_test/suite.mjs", "threaded_legacy_suite" },
+              mjs = dir .. "/out_legacy_test/suite.mjs", wasm = dir .. "/out_legacy_test/suite.wasm",
+              out = dir .. "/out_legacy_test" },
+        }) do
+            local res = run_titanc(prov_out, app_src, case.out, table.unpack(case.args))
+            assert.is_false(res.ok, case.name .. " unexpectedly succeeded: " .. res.output)
+            assert.truthy(res.output:find(prov_out .. "/legacy.a", 1, true), res.output)
+            assert.truthy(res.output:find("module 'legacy.entry' lacks an import inventory required for browser threads; rebuild the archive with this compiler",
+                1, true), res.output)
+            assert.is_nil(lfs.attributes(case.mjs, "mode"), case.name .. " published .mjs on rejection")
+            assert.is_nil(lfs.attributes(case.wasm, "mode"), case.name .. " published .wasm on rejection")
+        end
+
+        -- Case 4: unreached dormant sibling with `imports == nil` does not fail or enter preloads.
+        local out_mixed = dir .. "/out_mixed"
+        local mixed_res = run_titanc(prov_out, app_src, out_mixed,
+            "--exe", out_mixed .. "/threaded_mixed.mjs", "threaded_mixed")
+        assert.is_true(mixed_res.ok, mixed_res.output)
+        local mixed_entry
+        local function scan_entry(base)
+            for item in lfs.dir(base) do
+                if item ~= "." and item ~= ".." then
+                    local full = base .. "/" .. item
+                    if lfs.attributes(full, "mode") == "directory" then scan_entry(full)
+                    elseif item:sub(-14) == "__entrypoint.c" then mixed_entry = full end
+                end
+            end
+        end
+        scan_entry(out_mixed)
+        local mixed_c = read(assert(mixed_entry))
+        assert.truthy(mixed_c:find('"mixed.fresh"', 1, true))
+        assert.is_nil(mixed_c:find("mixed.old_dormant", 1, true))
     end)
 
     it("links a validation program as a stack-checked reactor exporting the factory's interface", function()
