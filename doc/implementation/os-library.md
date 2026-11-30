@@ -18,7 +18,7 @@ process and stdio policy stays here.
 | `os_platform.h`, `os_environment.h` | Native platform operations, beside the canonical main; imported only by native contributors. |
 | `clock.browser.titan` | Current timestamp through libc `time`; no CPU-clock member. |
 | `environment.browser.titan` | Instance-local libc environment operations and browser `OperationError` construction (`EINVAL`, `ENOENT`, `EACCES`, `ENOSYS`, `ENOTSUP`, `EPIPE`, `EIO`, `ENOMEM`, fallback `UNKNOWN`). |
-| `environment.browser.h` | Declarations for POSIX `setenv`, `unsetenv`, and `extern char **environ;` hidden by `wasi-libc`'s `stdlib.h` without feature macros; a feature macro here would arrive too late in the generated translation unit. No function bodies (`0` runtime `.c` lines, `0` new `lua_*` calls). |
+| `environment.browser.h` | Declarations for POSIX `setenv`/`unsetenv` (hidden by `wasi-libc`'s `stdlib.h` without feature macros) and `extern char **environ;` (guarded by `_GNU_SOURCE` in `wasi-libc`'s `unistd.h`); a feature macro here would arrive too late in the generated translation unit. No function bodies (`0` runtime `.c` lines, `0` new `lua_*` calls). |
 | `process.browser.titan` | Task-only graceful exit through `async.request_exit`, `cwd`/`chdir` over `wasi-libc` (`getcwd`/`chdir`, mapping `ENOTCAPABLE` to `EBADF`), `homedir`/`tmpdir` over instance environment defaults (`HOME` → `"/home"`, `TMPDIR`/`TMP`/`TEMP`/`TEMPDIR` → `"/tmp"`), and browser virtual processes (`ExitStatus`, `SpawnConfig`, `SpawnOption`, `Process`, `with_*`, `spawn`, `wait`, `kill`, `is_running`, and `ProcessOwner`). |
 | `stdio.browser.titan` | Unified private `Stdio` owner covering both SDK-backed parent streams (`is_pipe = false`) and captured virtual-process pipes (`is_pipe = true`) with Titan-side credit accounting, declared kinds, read state, and parent-only transfer hooks (refusing captured browser pipes). |
 
@@ -113,9 +113,9 @@ calls:
   `environment.browser.h` via `extern char **environ;`), filters overridden
   names, appends `with_env` entries in insertion order, and packs both `args`
   and `env` as little-endian `<I4` count + `<I4` length-prefixed byte strings.
-  `spawn_cwd()` calls `cwd()` and falls back to `"/"` strictly when `cwd()`
-  raises `async.OperationError` with `name == "ENOSYS"` (no VFS linked); any
-  other error propagates.
+  `spawn_cwd()` calls `cwd()` (which returns `wasi-libc`'s default `"/"` even
+  when no browser VFS is linked), defensively maps `async.OperationError` with
+  `name == "ENOSYS"` to `"/"`, and propagates any other error.
 - **Titan-side validation, signals, and compact representation:**
   `process.browser.titan` validates NUL bytes in `file`, `args`, and `with_env`
   (plus empty names and `=`), enforces `SpawnConfig` single-use (`consumed`),

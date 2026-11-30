@@ -589,10 +589,10 @@ through [`create({ processes })`](browser-target.md#virtual-processes):
   `with_parent_stdin`, `with_parent_stdout`, `with_parent_stderr`,
   `with_merged_output`, and `with_env` behave as on native targets.
 - **Working directory (`cwd`):** `spawn` snapshots the current working
-  directory with `os.cwd()`. When the browser filesystem runtime is not linked
-  and `os.cwd()` raises `async.OperationError` with `name == "ENOSYS"`,
-  `spawn` passes `"/"` to the child instead; any other `os.cwd()` error
-  propagates.
+  directory with `os.cwd()`. Without a linked browser filesystem runtime,
+  `os.cwd()` returns `wasi-libc`'s default `"/"`; `spawn` also defensively
+  falls back to `"/"` if `os.cwd()` raises `async.OperationError` with
+  `name == "ENOSYS"`, and propagates any other `os.cwd()` error.
 - **Strict UTF-8 and NUL validation:** `file`, `args`, and `with_env` names and
   values reject embedded NUL bytes (`EINVAL` with `process.spawn.file`,
   `process.spawn.argument`, or `process.spawn.config`, which also rejects empty
@@ -611,8 +611,11 @@ through [`create({ processes })`](browser-target.md#virtual-processes):
 - **Exit codes and signals:** Safe JavaScript integers returned by the virtual
   binary map directly to `ExitStatus.code` (with `-0` normalized to `0`);
   non-safe-integer or non-number returns become `1`. Returning `undefined`
-  exits with `0` unless an unhandled cooperative signal arrived; throwing an
-  error exits with `1`, except propagating the cooperative signal's
+  exits with `{ code = 0, signal = nil, signal_number = 0 }`, unless a
+  cooperative signal arrived with no `onSignal` listener registered
+  (`AbortSignal` listeners alone do not mark a signal handled), in which case
+  the child exits with `{ code = 0, signal = name, signal_number = n }`.
+  Throwing an error exits with `1`, except propagating the cooperative signal's
   `AbortError` reports `{ code = 0, signal, signal_number }`. `Process:kill`
   supports `"hup"`, `"int"`, `"quit"`, `"term"`, `"usr1"`, `"usr2"` (delivered
   cooperatively via `onSignal` and `AbortSignal`), and `"kill"` (unconditional
