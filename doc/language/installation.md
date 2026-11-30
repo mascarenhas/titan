@@ -93,8 +93,8 @@ brew install cmake readline openssl@3 pkgconf
 ```
 
 During `luarocks install titan`, the build downloads and verifies its pinned
-native dependencies—libuv 1.53.0, llhttp 9.4.3, SQLite 3.53.4, libbacktrace
-(from `LIBBT_URL`), and OpenSSL 3.5.7 when `OPENSSL_MODE=bundled`—plus four
+native dependencies—libuv 1.53.0, llhttp 9.4.4, SQLite 3.54.1, libbacktrace
+(from `LIBBT_URL`), and OpenSSL 4.1.0 when `OPENSSL_MODE=bundled`—plus four
 Lua rocks (`lpeglabel`, `inspect`, `argparse`, `luafilesystem`).
 
 ## Choosing the prefix
@@ -108,7 +108,7 @@ layout.
   for module lookup, but LuaRocks's Unix `bin/titanc` wrapper embeds the
   original interpreter path. After copying or moving a Unix prefix, reinstall
   Titan in the copy or set `TITAN_ROOT` to the new directory.
-- **Versions:** Titan `0.6.2` uses library version `0.6` in paths such as
+- **Versions:** Titan `0.6.3` uses library version `0.6` in paths such as
   `lib/titan/0.6` and `TITAN_PATH_0_6`. Patch releases in the same series share
   that namespace and stay compatible when the ABI, artifact format versions,
   and (for browser companions) the pinned `wasi-sdk` and Binaryen versions do
@@ -152,7 +152,7 @@ luarocks make
 ### Bundled OpenSSL
 
 By default, `titan.ssl` links against system OpenSSL 3.0+ discovered through
-`pkg-config`. To download, verify, and statically bundle pinned OpenSSL 3.5.7
+`pkg-config`. To download, verify, and statically bundle pinned OpenSSL 4.1.0
 instead (requires Perl), set `OPENSSL_MODE=bundled`:
 
 ```sh
@@ -229,7 +229,7 @@ Windows requires `PREFIX` and `ROCKS_TREE` to be identical.
 After installing Titan into a prefix, pack a binary rock from a checkout with
 `make binary-rock` (do not use `luarocks pack --pack-binary-rock`, and note
 that plain `luarocks pack titan` mislabels native files as `.all.rock`).
-Install the resulting `titan-0.6.2-1.<arch>.rock` with `luarocks install` to
+Install the resulting `titan-0.6.3-1.<arch>.rock` with `luarocks install` to
 deploy without compiling.
 
 ### A debug (validation) installation
@@ -410,7 +410,7 @@ local extension = require "my.libuv_extension"
 ### llhttp, SQLite, and OpenSSL
 
 `titan.http` and `titan.sqlite3` always bundle pinned private builds of llhttp
-9.4.3 and SQLite 3.53.4 inside `titan.so` and `titan.a`. OpenSSL defaults to
+9.4.4 and SQLite 3.54.1 inside `titan.so` and `titan.a`. OpenSSL defaults to
 system OpenSSL 3.0+ and supports [Bundled OpenSSL](#bundled-openssl).
 
 ## Uninstalling

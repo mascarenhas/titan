@@ -128,16 +128,18 @@ local function pem_bio()
   end)
 end
 
-local function trust_store_insertion()
+local function trust_store_insertion(layout: integer)
+  const line = layout == 2 and 637 or 481
   run_case(function ()
-    adoption_failure("x509_lu.c", 481, 1, "ssl.client.trust",
+    adoption_failure("x509_lu.c", line, 1, "ssl.client.trust",
                       "ca.pem")
   end)
 end
 
-local function verification_host_copy()
+local function verification_host_copy(layout: integer)
+  const line = layout == 2 and 62 or 60
   run_case(function ()
-    adoption_failure("x509_vpm.c", 60, 1, "ssl.connect.verify-host", nil)
+    adoption_failure("x509_vpm.c", line, 1, "ssl.connect.verify-host", nil)
   end)
 end
 
@@ -317,10 +319,11 @@ function main(args: {string}): integer
     return 77
   end
   local scenario = args[1]
+  const layout = ffi.titan_ssl_allocator_layout_supported()
   if scenario ~= "client_context" and scenario ~= "ssl_object" and
       scenario ~= "server_context" and scenario ~= "accepted_engine" and
-      scenario ~= "state_close" and ffi.titan_ssl_allocator_layout_supported() ~= 1 then
-    ffi.puts("capability: targeted allocator callback locations require OpenSSL 3.5.7 or 3.5.9")
+      scenario ~= "state_close" and layout == 0 then
+    ffi.puts("capability: targeted allocator callback locations require OpenSSL 3.5.7, 3.5.9, or 4.1.0")
     return 77
   end
   if scenario == "input_growth" or scenario == "write_growth" or scenario == "shutdown" then established_failure(scenario)
@@ -330,8 +333,8 @@ function main(args: {string}): integer
   elseif scenario == "output_bio" then output_bio()
   elseif scenario == "server_context" then server_context()
   elseif scenario == "pem_bio" then pem_bio()
-  elseif scenario == "trust_store_insertion" then trust_store_insertion()
-  elseif scenario == "verification_host_copy" then verification_host_copy()
+  elseif scenario == "trust_store_insertion" then trust_store_insertion(layout as integer)
+  elseif scenario == "verification_host_copy" then verification_host_copy(layout as integer)
   elseif scenario == "accepted_engine" then accepted_engine()
   elseif scenario == "state_close" then state_close()
   else raise "unknown SSL allocator fixture scenario"

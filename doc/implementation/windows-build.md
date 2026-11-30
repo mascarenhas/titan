@@ -508,7 +508,7 @@ runtime gates.
 ## Private native dependency SDK
 
 The experimental `native` target uses the same CLANG64/UCRT compiler to build
-libuv 1.53.0, llhttp 9.4.3, and SQLite 3.53.4 with CMake/Ninja from the pinned,
+libuv 1.53.0, llhttp 9.4.4, and SQLite 3.54.1 with CMake/Ninja from the pinned,
 checksum-verified sources recorded in `vendor/windows-native/dependencies.tsv`.
 Those pins match the ordinary Makefile. OpenSSL defaults to
 `OPENSSL_MODE=system`, using an already installed binary SDK. Install
@@ -527,13 +527,13 @@ files in place when `OPENSSL_MODE=system` and `OPENSSL_PREFIX` already names
 `PREFIX`, while still recording the selected pair). It does not download or
 compile OpenSSL in this mode.
 
-`OPENSSL_MODE=bundled` selects the pinned OpenSSL 3.5.7 source build with its
+`OPENSSL_MODE=bundled` selects the pinned OpenSSL 4.1.0 source build with its
 upstream `mingw64` configuration, Perl, MSYS GNU Make (`pacman -S make`), and
 `llvm-windres`. This optional upstream build invokes `make` from the CLANG64
 shell; the Titan Makefile and LuaRocks use the selected native GNU Make. Both
 modes run the same import-library identification and deliver the same GNU
 import-library names (`libcrypto.dll.a`, `libssl.dll.a`); bundled mode
-produces `libcrypto-3-x64.dll` and `libssl-3-x64.dll`, while system mode
+produces `libcrypto-4-x64.dll` and `libssl-4-x64.dll`, while system mode
 delivers the two DLL basenames selected by the installed OpenSSL package (for
 example `libcrypto-4-x64.dll` and `libssl-4-x64.dll` under MSYS2 OpenSSL 4).
 Changing OpenSSL mode or system prefix does not rebuild the other native
@@ -558,8 +558,8 @@ mingw32-make -f Makefile.win native OPENSSL_MODE=bundled
 | `libuv-1.dll` | `libuv.dll.a` |
 | `libllhttp-9.4.dll` | `libllhttp.dll.a` |
 | `libsqlite3-0.dll` | `libsqlite3.dll.a` |
-| Selected `libcrypto` DLL (e.g. `libcrypto-3-x64.dll` bundled; `libcrypto-4-x64.dll` MSYS2 4.x) | `libcrypto.dll.a` |
-| Selected `libssl` DLL (e.g. `libssl-3-x64.dll` bundled; `libssl-4-x64.dll` MSYS2 4.x) | `libssl.dll.a` |
+| Selected `libcrypto` DLL (e.g. `libcrypto-4-x64.dll` bundled / MSYS2 4.x; `libcrypto-3-x64.dll` OpenSSL 3.x) | `libcrypto.dll.a` |
+| Selected `libssl` DLL (e.g. `libssl-4-x64.dll` bundled / MSYS2 4.x; `libssl-3-x64.dll` OpenSSL 3.x) | `libssl.dll.a` |
 
 The runtime names express the reviewed upstream ABI versions. OpenSSL's system
 release is selected by the caller's installed SDK; the bundled releases and
@@ -645,7 +645,7 @@ other native dependency DLLs, unchanged import libraries, and headers.
 mingw32-make -f Makefile.win luarocks PREFIX=/c/Titan/sdk
 export LUAROCKS_CONFIG=C:/Titan/sdk/etc/luarocks/config-5.5.lua
 /c/Titan/sdk/bin/luarocks.exe --lua-version=5.5 \
-  --tree=C:/Titan/sdk make titan-0.6.2-1.rockspec
+  --tree=C:/Titan/sdk make titan-0.6.3-1.rockspec
 ```
 
 Users who already have compatible Lua and LuaRocks installations can run the

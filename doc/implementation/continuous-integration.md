@@ -953,7 +953,7 @@ that may be ReFS. The aggregate cell uses the [complete Windows aggregate
 harness](windows-build.md#test-ownership-and-keep-going), with the same
 platform and capability skip rules as local validation. Busted workers use
 the existing Windows Job Object supervisor and its private checkout and
-TEMP paths. The aggregate and compiler cells build with the pinned bundled OpenSSL 3.5.7
+TEMP paths. The aggregate and compiler cells build with the pinned bundled OpenSSL 4.1.0
 (`OPENSSL_MODE=bundled`), while the `native-retained` cell builds and installs
 with MSYS2's installed [system OpenSSL](../language/windows-build.md#install-from-source)
 (`OPENSSL_MODE=system`) and runs `mingw32-make -f Makefile.win native-check

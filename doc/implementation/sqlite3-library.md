@@ -16,7 +16,7 @@ without linking any SQLite C header or archive into the browser guest
 
 ## Provider and dependency
 
-The Makefile pins the official SQLite 3.53.4 autoconf source archive
+The Makefile pins the official SQLite 3.54.1 autoconf source archive
 (`SQLITE3_VERSION`, `SQLITE3_SHA256`), which contains the matching amalgamated
 `sqlite3.c` and `sqlite3.h`, and verifies its SHA-256 before extraction.
 `make sqlite3` uses the effective CC, AR, RANLIB, optimization/sanitizer inputs

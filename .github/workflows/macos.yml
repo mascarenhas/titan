@@ -39,16 +39,16 @@ jobs:
       LIBUV_VERSION: "1.53.0"
       # Bump when any CMake option that affects the cached archive changes.
       LIBUV_BUILD_PROFILE: "static-pic-validation-tests-off-v3"
-      LLHTTP_VERSION: "9.4.3"
-      LLHTTP_SHA256: "1eb813c7437b31a87496a1cd3ed79f00746720f5e7e29c79b42c02cb69f36c39"
+      LLHTTP_VERSION: "9.4.4"
+      LLHTTP_SHA256: "5600adb1498f82a9c719b8eb19310021737388e0d92362a6d47be532710d3c96"
       LLHTTP_BUILD_PROFILE: "static-pic-hidden-c99-v1"
-      SQLITE3_VERSION: "3.53.4"
-      SQLITE3_RELEASE: "3530400"
-      SQLITE3_SHA256: "0e9483900e92cd5de8fd48d16bf9200145a61f7fd5be542a5ac81d8a9516eb9c"
+      SQLITE3_VERSION: "3.54.1"
+      SQLITE3_RELEASE: "3540100"
+      SQLITE3_SHA256: "926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e"
       SQLITE3_BUILD_PROFILE: "static-pic-hidden-c99-threadsafe1-v1"
-      OPENSSL_VERSION: "3.5.7"
-      OPENSSL_SHA256: "a8c0d28a529ca480f9f36cf5792e2cd21984552a3c8e4aa11a24aa31aeac98e8"
-      OPENSSL_BUILD_PROFILE: "static-pic-hidden-minimal-v1"
+      OPENSSL_VERSION: "4.1.0"
+      OPENSSL_SHA256: "50c17baf54cb008f6ce42d50deb4b28050a1aad711636cabd4b241c7e90cc2fd"
+      OPENSSL_BUILD_PROFILE: "static-pic-hidden-minimal-v2"
 
     steps:
       - name: Install macOS build tools
@@ -122,7 +122,7 @@ jobs:
             .lua/lib/lua/5.5
             .lua/lib/luarocks
             .lua/share/lua/5.5
-          key: ${{ steps.toolchain.outputs.identity }}-rocks-layout-v1-${{ steps.toolchain.outputs.lua-build }}-abi-${{ env.TITAN_ABI_VERSION }}-3.13.0-${{ hashFiles('Makefile', 'titan-0.6.2-1.rockspec') }}
+          key: ${{ steps.toolchain.outputs.identity }}-rocks-layout-v1-${{ steps.toolchain.outputs.lua-build }}-abi-${{ env.TITAN_ABI_VERSION }}-3.13.0-${{ hashFiles('Makefile', 'titan-0.6.3-1.rockspec') }}
 
       # Bump layout-v1 only when the cache path list changes.
       - name: Restore bundled libuv source and static build

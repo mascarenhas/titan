@@ -20,7 +20,7 @@ license texts are listed below.
 
 `Makefile.win` packages the pinned Lua, libuv, llhttp, and SQLite providers
 as application-private DLLs. OpenSSL defaults to an installed binary SDK;
-`OPENSSL_MODE=bundled` builds the pinned OpenSSL 3.5.7 source instead. The
+`OPENSSL_MODE=bundled` builds the pinned OpenSSL 4.1.0 source instead. The
 corresponding attribution and
 license texts below also accompany those DLLs. Windows does not link GNU
 Readline. The private namespaced LPegLabel payload remains statically embedded
@@ -51,10 +51,10 @@ license texts and this attribution.
 
 ## luv
 
-The compiler installs luv `1.52.1-0` on every platform, obtained from
-<https://github.com/luvit/luv/releases/tag/1.52.1-0>. Luv is Copyright 2014
+The compiler installs luv `1.53.0-1` on every platform, obtained from
+<https://github.com/luvit/luv/releases/tag/1.53.0-1>. Luv is Copyright 2014
 The Luvit Authors and is distributed under the Apache License 2.0, included in
-the dependency's `LICENSE.txt`. Its bundled libuv 1.52.1 retains the same
+the dependency's `LICENSE.txt`. Its bundled libuv 1.53.0 retains the same
 libuv, Joyent, Niels Provos, and ISC license texts listed above.
 
 ## libbacktrace
@@ -78,9 +78,9 @@ to their selected toolchain.
 
 ## OpenSSL
 
-Titan's `titan.ssl` standard module may statically incorporate OpenSSL 3.5.7,
+Titan's `titan.ssl` standard module may statically incorporate OpenSSL 4.1.0,
 obtained from
-<https://github.com/openssl/openssl/releases/tag/openssl-3.5.7>. OpenSSL is
+<https://github.com/openssl/openssl/releases/tag/openssl-4.1.0>. OpenSSL is
 distributed under the Apache License 2.0; its unmodified license text is
 distributed as `LICENSES/openssl-LICENSE` (or in the installer's corresponding
 license directory).
@@ -94,15 +94,15 @@ headers for deployment.
 ## llhttp
 
 Titan's `titan.http` standard module statically incorporates the generated C
-parser from llhttp 9.4.3, obtained from
-<https://github.com/nodejs/llhttp/releases/tag/release%2Fv9.4.3>. llhttp is
+parser from llhttp 9.4.4, obtained from
+<https://github.com/nodejs/llhttp/releases/tag/release%2Fv9.4.4>. llhttp is
 Copyright Fedor Indutny, 2018, and is distributed under the MIT license
 reproduced in `LICENSES/llhttp-LICENSE`.
 
 ## SQLite
 
-Titan's `titan.sqlite3` standard module statically incorporates SQLite 3.53.4,
-obtained from <https://sqlite.org/2026/sqlite-autoconf-3530400.tar.gz>.
+Titan's `titan.sqlite3` standard module statically incorporates SQLite 3.54.1,
+obtained from <https://sqlite.org/2026/sqlite-autoconf-3540100.tar.gz>.
 The official amalgamation and its matching header are in the public domain.
 The source's author disclaimer and blessing are reproduced in
 `LICENSES/sqlite3-LICENSE`. See <https://sqlite.org/copyright.html>.

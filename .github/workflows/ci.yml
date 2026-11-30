@@ -62,7 +62,7 @@ jobs:
             .lua/lib/lua/5.5
             .lua/lib/luarocks
             .lua/share/lua/5.5
-          key: ubuntu-24.04-${{ runner.arch }}-${{ env.TITAN_BUILD_PROFILE }}-gcc14-prefix-stock-luarocks-host-optimized-v2-abi-${{ env.TITAN_ABI_VERSION }}-rocks-3.13.0-${{ hashFiles('titan-0.6.2-1.rockspec') }}
+          key: ubuntu-24.04-${{ runner.arch }}-${{ env.TITAN_BUILD_PROFILE }}-gcc14-prefix-stock-luarocks-host-optimized-v2-abi-${{ env.TITAN_ABI_VERSION }}-rocks-3.13.0-${{ hashFiles('titan-0.6.3-1.rockspec') }}
           restore-keys: |
             ubuntu-24.04-${{ runner.arch }}-${{ env.TITAN_BUILD_PROFILE }}-gcc14-prefix-stock-luarocks-host-optimized-v2-abi-${{ env.TITAN_ABI_VERSION }}-rocks-3.13.0-
 
@@ -1723,16 +1723,16 @@ jobs:
       LIBUV_VERSION: "1.53.0"
       # Bump when any CMake option that affects the cached archive changes.
       LIBUV_BUILD_PROFILE: "static-pic-validation-tests-off-v3"
-      LLHTTP_VERSION: "9.4.3"
-      LLHTTP_SHA256: "1eb813c7437b31a87496a1cd3ed79f00746720f5e7e29c79b42c02cb69f36c39"
+      LLHTTP_VERSION: "9.4.4"
+      LLHTTP_SHA256: "5600adb1498f82a9c719b8eb19310021737388e0d92362a6d47be532710d3c96"
       LLHTTP_BUILD_PROFILE: "static-pic-hidden-c99-v1"
-      SQLITE3_VERSION: "3.53.4"
-      SQLITE3_RELEASE: "3530400"
-      SQLITE3_SHA256: "0e9483900e92cd5de8fd48d16bf9200145a61f7fd5be542a5ac81d8a9516eb9c"
+      SQLITE3_VERSION: "3.54.1"
+      SQLITE3_RELEASE: "3540100"
+      SQLITE3_SHA256: "926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e"
       SQLITE3_BUILD_PROFILE: "static-pic-hidden-c99-threadsafe1-v1"
-      OPENSSL_VERSION: "3.5.7"
-      OPENSSL_SHA256: "a8c0d28a529ca480f9f36cf5792e2cd21984552a3c8e4aa11a24aa31aeac98e8"
-      OPENSSL_BUILD_PROFILE: "static-pic-hidden-minimal-v1"
+      OPENSSL_VERSION: "4.1.0"
+      OPENSSL_SHA256: "50c17baf54cb008f6ce42d50deb4b28050a1aad711636cabd4b241c7e90cc2fd"
+      OPENSSL_BUILD_PROFILE: "static-pic-hidden-minimal-v2"
 
     steps:
       - uses: actions/checkout@v6
@@ -2029,13 +2029,13 @@ jobs:
       SANITIZER_LUA_VERSION: "5.5.1"
       SANITIZER_LIBUV_VERSION: "1.53.0"
       SANITIZER_LIBUV_SHA256: "cb0d6dd2128d5a95bd242c6cc982a24fe608fa93da57b6b4ec763b0018c53e64"
-      SANITIZER_LLHTTP_VERSION: "9.4.3"
-      SANITIZER_LLHTTP_SHA256: "1eb813c7437b31a87496a1cd3ed79f00746720f5e7e29c79b42c02cb69f36c39"
-      SANITIZER_SQLITE3_VERSION: "3.53.4"
-      SANITIZER_SQLITE3_RELEASE: "3530400"
-      SANITIZER_SQLITE3_SHA256: "0e9483900e92cd5de8fd48d16bf9200145a61f7fd5be542a5ac81d8a9516eb9c"
-      SANITIZER_OPENSSL_VERSION: "3.5.7"
-      SANITIZER_OPENSSL_SHA256: "a8c0d28a529ca480f9f36cf5792e2cd21984552a3c8e4aa11a24aa31aeac98e8"
+      SANITIZER_LLHTTP_VERSION: "9.4.4"
+      SANITIZER_LLHTTP_SHA256: "5600adb1498f82a9c719b8eb19310021737388e0d92362a6d47be532710d3c96"
+      SANITIZER_SQLITE3_VERSION: "3.54.1"
+      SANITIZER_SQLITE3_RELEASE: "3540100"
+      SANITIZER_SQLITE3_SHA256: "926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e"
+      SANITIZER_OPENSSL_VERSION: "4.1.0"
+      SANITIZER_OPENSSL_SHA256: "50c17baf54cb008f6ce42d50deb4b28050a1aad711636cabd4b241c7e90cc2fd"
       # Generated Titan translation units are large enough that combining
       # optimization with sanitizer instrumentation can exhaust this job's
       # budget. O0 retains the complete ASan/UBSan instrumentation;

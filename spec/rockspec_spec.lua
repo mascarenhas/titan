@@ -427,12 +427,12 @@ describe("standalone-prefix source installation", function()
             "Converting regexes to Parsing Expression Grammars",
             "Marcelo Oikawa", "Ana Lucia de Moura",
             "lstrlib.c", "Lua 5.5.1",
-            "OpenSSL 3.5.7", "OPENSSL_MODE=system",
-            "llhttp 9.4.3", "Copyright Fedor Indutny, 2018",
-            "SQLite 3.53.4", "public domain",
+            "OpenSSL 4.1.0", "OPENSSL_MODE=system",
+            "llhttp 9.4.4", "Copyright Fedor Indutny, 2018",
+            "SQLite 3.54.1", "public domain",
             "LICENSES/libuv-LICENSE-extra", "LICENSES/libuv-tree-LICENSE",
             "LICENSES/libuv-inet-LICENSE", "Niels Provos", "Internet Systems Consortium",
-            "The Luvit Authors", "luv `1.52.1-0`",
+            "The Luvit Authors", "luv `1.53.0-1`",
             "## uwasi", "LICENSES/uwasi-LICENSE",
         }) do
             assert.truthy(notices:find(notice, 1, true), notice)
@@ -538,7 +538,7 @@ int titan_sdk_headers(void) { return LUA_VERSION_NUM + SQLITE_VERSION_NUMBER; }
         assert.truthy(headers_ok, headers_output)
 
         local manifest_path = PREFIX ..
-            "/lib/luarocks/rocks-5.5/titan/0.6.2-1/rock_manifest"
+            "/lib/luarocks/rocks-5.5/titan/0.6.3-1/rock_manifest"
         local manifest = read_file(manifest_path)
         local manifest_table = load_rock_manifest(manifest_path)
         local retained_native = manifest_table["titan-sdk"].lib.titan["0.6"]
@@ -619,14 +619,14 @@ int titan_sdk_headers(void) { return LUA_VERSION_NUM + SQLITE_VERSION_NUMBER; }
                 end
             end
         end
-        audit_tree(PREFIX .. "/lib/luarocks/rocks-5.5/titan/0.6.2-1", "")
+        audit_tree(PREFIX .. "/lib/luarocks/rocks-5.5/titan/0.6.3-1", "")
 
         -- The installer recorded every approved SDK native link input,
         -- including the selected Lua archive; titanc admits and reuses each
         -- digest without reading the bytes.
         local incremental = require "titan-compiler.incremental"
         local location = assert(loadfile(PREFIX ..
-            "/lib/luarocks/rocks-5.5/titan/0.6.2-1/installer/location.lua", "t", {}))()
+            "/lib/luarocks/rocks-5.5/titan/0.6.3-1/installer/location.lua", "t", {}))()
         assert.equal("lib/titan/0.6/" .. incremental.SDK_DIGESTS, location.digests)
         local support = require "titan"
         local certified = { io = compiler_io.new_sync(),
@@ -704,7 +704,7 @@ int titan_sdk_headers(void) { return LUA_VERSION_NUM + SQLITE_VERSION_NUMBER; }
                 tostring(code) .. ")")
         end
 
-        local rockspec = read_file("titan-0.6.2-1.rockspec")
+        local rockspec = read_file("titan-0.6.3-1.rockspec")
         local replacement_count
         local rockspec_environment = {}
         assert(load(rockspec, "=packed rockspec", "t", rockspec_environment))()
@@ -719,7 +719,7 @@ int titan_sdk_headers(void) { return LUA_VERSION_NUM + SQLITE_VERSION_NUMBER; }
                     source_repository:gsub("\\", "/") .. '"'
             end)
         assert.equal(1, replacement_count)
-        local packed_rockspec = workspace .. "/titan-0.6.2-1.rockspec"
+        local packed_rockspec = workspace .. "/titan-0.6.3-1.rockspec"
         write_file(packed_rockspec, rockspec)
 
         ok, output, why, code = run(clean_environment({
@@ -727,7 +727,7 @@ int titan_sdk_headers(void) { return LUA_VERSION_NUM + SQLITE_VERSION_NUMBER; }
         }), workspace)
         assert.truthy(ok, output .. "\n(" .. tostring(why) .. ", " ..
             tostring(code) .. ")")
-        local source_rock = workspace .. "/titan-0.6.2-1.src.rock"
+        local source_rock = workspace .. "/titan-0.6.3-1.src.rock"
         assert_file(source_rock)
 
         ok, output, why, code = run(clean_environment({
@@ -1874,7 +1874,7 @@ install:
 	install -m 0755 %s "$(INST_LIBDIR)/%s"
 ]], support_name, support_name))
         local specification = {}
-        assert(load(read_file("titan-0.6.2-1.rockspec"), "=production rockspec", "t", specification))()
+        assert(load(read_file("titan-0.6.3-1.rockspec"), "=production rockspec", "t", specification))()
         local hook = assert(specification.hooks.post_install)
         if platform.windows then hook = assert(specification.hooks.platforms.windows.post_install) end
         local copy_directories = {}
@@ -1883,11 +1883,11 @@ install:
             write_file(source .. "/" .. directory .. "/fixture.txt", directory .. "\n")
             copy_directories[#copy_directories + 1] = string.format("%q", directory)
         end
-        local rockspec = source .. "/titan-0.6.2-1.rockspec"
+        local rockspec = source .. "/titan-0.6.3-1.rockspec"
         write_file(rockspec, string.format([[
 rockspec_format = "3.0"
 package = "titan"
-version = "0.6.2-1"
+version = "0.6.3-1"
 source = { url = %q }
 description = { summary = "Tiny Titan installation fixture", license = "MIT" }
 dependencies = { "lua ~> 5.5" }
@@ -1917,7 +1917,7 @@ build = {
             return output
         end
         local function private(tree)
-            return tree .. "/lib/luarocks/rocks-5.5/titan/0.6.2-1"
+            return tree .. "/lib/luarocks/rocks-5.5/titan/0.6.3-1"
         end
         local function assert_installed(tree)
             local retained = private(tree)
@@ -1946,7 +1946,7 @@ build = {
         assert_installed(trees[1])
         local packed, pack_output = run(environment({ LUAROCKS, "pack", rockspec }), outside)
         assert.truthy(packed, pack_output)
-        local source_rock = outside .. "/titan-0.6.2-1.src.rock"
+        local source_rock = outside .. "/titan-0.6.3-1.src.rock"
         assert_file(source_rock)
         luarocks(trees[2], "install", source_rock, "--deps-mode=none")
         assert_installed(trees[2])
@@ -1956,7 +1956,7 @@ build = {
             "PREFIX=" .. PREFIX, "ROCKS_TREE=" .. trees[1], "TITAN_LUAROCKS=" .. LUAROCKS,
             "binary-rock" }), outside)
         assert.truthy(ok, output)
-        local binary_rock = outside .. "/titan-0.6.2-1." .. arch .. ".rock"
+        local binary_rock = outside .. "/titan-0.6.3-1." .. arch .. ".rock"
         assert_file(binary_rock)
         luarocks(trees[3], "install", binary_rock, "--deps-mode=none",
             "MAKE=" .. workspace .. "/unavailable make")
@@ -1977,7 +1977,7 @@ build = { type = "builtin", modules = { [%q] = %q } }
             luarocks(trees[3], "make", path, "--deps-mode=none")
         end
         install_dependency("titan-install-test-keep", "fixture_dependency", '"lua ~> 5.5"')
-        install_dependency("titan-install-test-dependent", "fixture_dependent", '"titan == 0.6.2-1"')
+        install_dependency("titan-install-test-dependent", "fixture_dependent", '"titan == 0.6.3-1"')
 
         -- Exercise the real deployed wrapper and LuaRocks' own exact-version
         -- removal, including rollback of a refused post_install hook.
@@ -2002,7 +2002,7 @@ build = { type = "builtin", modules = { [%q] = %q } }
         ok, output = module_tool("uninstall", "titan-install-test-keep")
         assert.falsy(ok, output)
         assert.truthy(output:find("no active Titan module publication", 1, true), output)
-        assert.falsy(module_tool("uninstall", "titan", "0.6.2-1"))
+        assert.falsy(module_tool("uninstall", "titan", "0.6.3-1"))
         local function module_rock(name, version, payload, expected_error)
             local base = workspace .. "/" .. name .. "-" .. version
             make_directory(base)
@@ -2013,7 +2013,7 @@ package = %q
 version = %q
 source = { url = "file:///unused" }
 description = { license = "MIT" }
-dependencies = { "titan == 0.6.2-1" }
+dependencies = { "titan == 0.6.3-1" }
 hooks = { post_install = '"$(SCRIPTS_DIR)/titan-install" --path "$(PREFIX)"' }
 build = { type = "builtin", modules = {}, copy_directories = { "dist" } }
 ]], name, version))
@@ -2774,6 +2774,94 @@ describe("relocatable Lua build configuration", function()
         local ok, detail = audit("libcrypto-3-x64.dll")
         assert.is_false(ok)
         assert.matches("Unexpected native dependency: libcrypto-3-x64.dll", detail, 1, true)
+    end)
+
+    it("installs Windows OpenSSL headers as writable files in bundled and system modes", function()
+        if platform.windows then
+            pending("POSIX shell fixture for Windows native OpenSSL header installation")
+            return
+        end
+        workspace = temporary_directory("windows-openssl-headers")
+        local repository = assert(lfs.currentdir())
+        local tools = workspace .. "/tools"
+        make_directory(tools)
+        write_file(tools .. "/cmake", "#!/bin/sh\nexit 0\n")
+        write_file(tools .. "/cygpath", "#!/bin/sh\nset -eu\ntest \"$1\" = -u\nprintf '%s\\n' \"$2\"\n")
+        write_file(tools .. "/llvm-dlltool", [[#!/bin/sh
+set -eu
+case "$3" in
+  */libcrypto.dll.a) printf 'libcrypto-4-x64.dll\n' ;;
+  */libssl.dll.a) printf 'libssl-4-x64.dll\n' ;;
+  *) echo "unexpected archive: $3" >&2; exit 2 ;;
+esac
+]])
+        write_file(tools .. "/perl", [[#!/bin/sh
+set -eu
+test -d apps/include
+for arg do
+  test "$arg" != no-atexit
+done
+: > Makefile
+]])
+        write_file(tools .. "/make", [[#!/bin/sh
+set -eu
+dir="$2"
+mkdir -p "$dir/include/openssl"
+printf 'generated\n' > "$dir/include/openssl/asn1.h"
+chmod 0444 "$dir/include/openssl/asn1.h"
+for name in libcrypto-4-x64.dll libssl-4-x64.dll libcrypto.dll.a libssl.dll.a; do
+  printf '%s\n' "$name" > "$dir/$name"
+done
+]])
+        local ok, output = run({ "chmod", "+x",
+            tools .. "/cmake", tools .. "/cygpath", tools .. "/llvm-dlltool",
+            tools .. "/perl", tools .. "/make" })
+        assert.truthy(ok, output)
+        local path_env = "PATH=" .. tools .. ":" .. (os.getenv("PATH") or "/usr/bin:/bin")
+
+        local bundled_build = workspace .. "/bundled-build"
+        local bundled_prefix = workspace .. "/bundled-prefix"
+        make_directory(bundled_build .. "/native-src/openssl-4.1.0/include/openssl")
+        write_file(bundled_build .. "/native-src/openssl-4.1.0/include/openssl/ssl.h", "source\n")
+        ok, output = run({ "chmod", "0444",
+            bundled_build .. "/native-src/openssl-4.1.0/include/openssl/ssl.h" })
+        assert.truthy(ok, output)
+        ok, output = run({
+            "env", "MSYSTEM=CLANG64", "OPENSSL_MODE=bundled", path_env,
+            "bash", repository .. "/scripts/build_windows_native.sh",
+            bundled_build, bundled_prefix,
+        }, repository)
+        assert.truthy(ok, output)
+        for _, header in ipairs({ "asn1.h", "ssl.h" }) do
+            local installed = bundled_prefix .. "/include/openssl/" .. header
+            assert.equal("rw-r--r--", assert(lfs.attributes(installed, "permissions")), header)
+        end
+
+        local system_build = workspace .. "/system-build"
+        local system_prefix = workspace .. "/system-prefix"
+        local system_openssl = workspace .. "/system-openssl"
+        make_directory(system_openssl .. "/bin")
+        make_directory(system_openssl .. "/lib")
+        make_directory(system_openssl .. "/include/openssl")
+        for _, dll in ipairs({ "libcrypto-4-x64.dll", "libssl-4-x64.dll" }) do
+            write_file(system_openssl .. "/bin/" .. dll, dll .. "\n")
+        end
+        for _, lib in ipairs({ "libcrypto.dll.a", "libssl.dll.a" }) do
+            write_file(system_openssl .. "/lib/" .. lib, lib .. "\n")
+        end
+        write_file(system_openssl .. "/include/openssl/asn1.h", "system\n")
+        ok, output = run({ "chmod", "0444", system_openssl .. "/include/openssl/asn1.h" })
+        assert.truthy(ok, output)
+        ok, output = run({
+            "env", "MSYSTEM=CLANG64", "OPENSSL_MODE=system",
+            "OPENSSL_PREFIX=" .. system_openssl, path_env,
+            "bash", repository .. "/scripts/build_windows_native.sh",
+            system_build, system_prefix,
+        }, repository)
+        assert.truthy(ok, output)
+        local system_perms = assert(lfs.attributes(
+            system_prefix .. "/include/openssl/asn1.h", "permissions"))
+        assert.equal("rw", system_perms:sub(1, 2), system_perms)
     end)
 
     it("stages the Windows rock SDK without copying Lua or changing the prepared prefix", function()
