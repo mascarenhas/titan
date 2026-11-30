@@ -62,10 +62,11 @@ if [[ $OPENSSL_MODE == bundled || ! $openssl_prefix -ef $prefix ]]; then
   rm -rf "$prefix/include/openssl"
   if [[ $OPENSSL_MODE == bundled ]]; then
     mkdir -p "$prefix/include/openssl"
-    cp "$sources/openssl-4.1.0/include/openssl/"*.h \
+    install -m 0644 "$sources/openssl-4.1.0/include/openssl/"*.h \
       "$work/openssl/include/openssl/"*.h "$prefix/include/openssl/"
   else
     cp -R "$openssl_prefix/include/openssl" "$prefix/include/"
+    chmod -R u+w "$prefix/include/openssl"
   fi
 fi
 printf '%s\n' "$selected" > "$work/openssl-dlls"

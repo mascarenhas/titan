@@ -2776,6 +2776,94 @@ describe("relocatable Lua build configuration", function()
         assert.matches("Unexpected native dependency: libcrypto-3-x64.dll", detail, 1, true)
     end)
 
+    it("installs Windows OpenSSL headers as writable files in bundled and system modes", function()
+        if platform.windows then
+            pending("POSIX shell fixture for Windows native OpenSSL header installation")
+            return
+        end
+        workspace = temporary_directory("windows-openssl-headers")
+        local repository = assert(lfs.currentdir())
+        local tools = workspace .. "/tools"
+        make_directory(tools)
+        write_file(tools .. "/cmake", "#!/bin/sh\nexit 0\n")
+        write_file(tools .. "/cygpath", "#!/bin/sh\nset -eu\ntest \"$1\" = -u\nprintf '%s\\n' \"$2\"\n")
+        write_file(tools .. "/llvm-dlltool", [[#!/bin/sh
+set -eu
+case "$3" in
+  */libcrypto.dll.a) printf 'libcrypto-4-x64.dll\n' ;;
+  */libssl.dll.a) printf 'libssl-4-x64.dll\n' ;;
+  *) echo "unexpected archive: $3" >&2; exit 2 ;;
+esac
+]])
+        write_file(tools .. "/perl", [[#!/bin/sh
+set -eu
+test -d apps/include
+for arg do
+  test "$arg" != no-atexit
+done
+: > Makefile
+]])
+        write_file(tools .. "/make", [[#!/bin/sh
+set -eu
+dir="$2"
+mkdir -p "$dir/include/openssl"
+printf 'generated\n' > "$dir/include/openssl/asn1.h"
+chmod 0444 "$dir/include/openssl/asn1.h"
+for name in libcrypto-4-x64.dll libssl-4-x64.dll libcrypto.dll.a libssl.dll.a; do
+  printf '%s\n' "$name" > "$dir/$name"
+done
+]])
+        local ok, output = run({ "chmod", "+x",
+            tools .. "/cmake", tools .. "/cygpath", tools .. "/llvm-dlltool",
+            tools .. "/perl", tools .. "/make" })
+        assert.truthy(ok, output)
+        local path_env = "PATH=" .. tools .. ":" .. (os.getenv("PATH") or "/usr/bin:/bin")
+
+        local bundled_build = workspace .. "/bundled-build"
+        local bundled_prefix = workspace .. "/bundled-prefix"
+        make_directory(bundled_build .. "/native-src/openssl-4.1.0/include/openssl")
+        write_file(bundled_build .. "/native-src/openssl-4.1.0/include/openssl/ssl.h", "source\n")
+        ok, output = run({ "chmod", "0444",
+            bundled_build .. "/native-src/openssl-4.1.0/include/openssl/ssl.h" })
+        assert.truthy(ok, output)
+        ok, output = run({
+            "env", "MSYSTEM=CLANG64", "OPENSSL_MODE=bundled", path_env,
+            "bash", repository .. "/scripts/build_windows_native.sh",
+            bundled_build, bundled_prefix,
+        }, repository)
+        assert.truthy(ok, output)
+        for _, header in ipairs({ "asn1.h", "ssl.h" }) do
+            local installed = bundled_prefix .. "/include/openssl/" .. header
+            assert.equal("rw-r--r--", assert(lfs.attributes(installed, "permissions")), header)
+        end
+
+        local system_build = workspace .. "/system-build"
+        local system_prefix = workspace .. "/system-prefix"
+        local system_openssl = workspace .. "/system-openssl"
+        make_directory(system_openssl .. "/bin")
+        make_directory(system_openssl .. "/lib")
+        make_directory(system_openssl .. "/include/openssl")
+        for _, dll in ipairs({ "libcrypto-4-x64.dll", "libssl-4-x64.dll" }) do
+            write_file(system_openssl .. "/bin/" .. dll, dll .. "\n")
+        end
+        for _, lib in ipairs({ "libcrypto.dll.a", "libssl.dll.a" }) do
+            write_file(system_openssl .. "/lib/" .. lib, lib .. "\n")
+        end
+        write_file(system_openssl .. "/include/openssl/asn1.h", "system\n")
+        ok, output = run({ "chmod", "0444", system_openssl .. "/include/openssl/asn1.h" })
+        assert.truthy(ok, output)
+        ok, output = run({
+            "env", "MSYSTEM=CLANG64", "OPENSSL_MODE=system",
+            "OPENSSL_PREFIX=" .. system_openssl, path_env,
+            "bash", repository .. "/scripts/build_windows_native.sh",
+            system_build, system_prefix,
+        }, repository)
+        assert.truthy(ok, output)
+        local system_perms = assert(lfs.attributes(
+            system_prefix .. "/include/openssl/asn1.h", "permissions"))
+        assert.equal("rw", system_perms:sub(1, 2), system_perms)
+    end)
+
     it("stages the Windows rock SDK without copying Lua or changing the prepared prefix", function()
         if platform.windows then
             pending("POSIX model of Windows Make staging without native compilation")
