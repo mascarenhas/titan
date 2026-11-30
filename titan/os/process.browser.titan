@@ -599,11 +599,17 @@ local function start_spawn_handle(file: string, stdin_mode: integer,
                                   directory: string, packed_args: string,
                                   packed_env: string): browser.BrowserHandle
   local raw_handle: browser.BrowserHandle? = nil
+  local returned = false
   local request: browser.BrowserRequest? = nil
   local finished = false
   defer do
     finished = true
     if request ~= nil then request:close() end
+    if not returned and raw_handle ~= nil then
+      const orphan = raw_handle
+      raw_handle = nil
+      abort_raw_handle(orphan)
+    end
   end
   const outcome = async.await<|nil, async.OperationError|>(function (resolve, reject, fatal)
     const completed = function (...: Value): Value
@@ -650,6 +656,7 @@ local function start_spawn_handle(file: string, stdin_mode: integer,
   if raw_handle == nil then
     raise make_error(ffi.EIO, "process.spawn", "browser process host did not return a handle")
   end
+  returned = true
   return raw_handle
 end
 

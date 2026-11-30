@@ -185,6 +185,10 @@ local function publish_entries()
   publish(target, "proc_two_runtime_check", proc_two_runtime_check)
   publish(target, "proc_status_fidelity", proc_status_fidelity)
   publish(target, "proc_utf8_bom_env_and_cwd", proc_utf8_bom_env_and_cwd)
+  publish(target, "proc_merged_abort_blocked", proc_merged_abort_blocked)
+  publish(target, "proc_spawn_cancel_cleanup", proc_spawn_cancel_cleanup)
+  publish(target, "proc_parent_detach_streams", proc_parent_detach_streams)
+  publish(target, "proc_overlapping_start", proc_overlapping_start)
 end
 
 local function publish(target: browser.BrowserHandle, name: string,

@@ -1,13 +1,14 @@
 // Titan's browser virtual-process runtime (os.spawn). Embedded in `<stem>.mjs`
 // only when the image imports `env.titan_browser_process_linked`, and wired as
 // the image binding's `process` entry. Owns only host-only Web Worker /
-// node:worker_threads Worker creation, MessageChannel pipe framing, and the
-// child Worker module harness; validation, signal tables, and captured stdin
-// credit accounting remain in titan/os/{process,stdio}.browser.titan.
+// node:worker_threads Worker creation, MessageChannel pipe framing, serialized
+// shared parent stdin (when linked), and the child Worker module harness;
+// validation, signal tables, and captured stdin credit accounting remain in
+// titan/os/{process,stdio}.browser.titan.
 
 // Top-level detachable continuations and pure helpers deliberately live outside
 // `titanBrowserProcess` so externally retained host stdin Promises or retry
-// timers keep only a cleared cell, never a retired ProcessEntry or owner.
+// timers keep only a cleared cell, never a retired InputChannel or owner.
 function _tbpCopySlice(view, offset, n) {
   const copy = new Uint8Array(n);
   copy.set(new Uint8Array(view.buffer, view.byteOffset + offset, n));
@@ -19,27 +20,27 @@ function _tbpNormalizeExitCode(value) {
   return null;
 }
 
-function _tbpStdinResolved(cell, value) {
+function _tbpInResolved(cell, value) {
   const target = cell.target;
   if (target) {
     cell.target = null;
-    target.onParentStdinChunk(value);
+    target.onResolved(value);
   }
 }
 
-function _tbpStdinRejected(cell) {
+function _tbpInRejected(cell, err) {
   const target = cell.target;
   if (target) {
     cell.target = null;
-    target.onParentStdinError();
+    target.onError(err);
   }
 }
 
-function _tbpStdinRetry(cell) {
+function _tbpInRetry(cell) {
   const target = cell.target;
   if (target) {
     cell.target = null;
-    target.onParentStdinRetry();
+    target.onRetry();
   }
 }
 
@@ -134,6 +135,160 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
     return env;
   };
 
+  // Single serialized owner for shared parent stdin (os.stdin + inherited child
+  // in_pull). Preserves unread suffixes across consumers and retired requesters,
+  // serializes host options.stdin() pulls, and detaches pending Promises on dispose.
+  class InputChannel {
+    constructor() {
+      this.remainder = null;
+      this.waiters = [];
+      this.activeCell = null;
+      this.retryCell = null;
+      this.retryTimer = null;
+      this.disposed = false;
+    }
+
+    dropCancelled() {
+      while (this.waiters.length > 0 && this.waiters[0].cancelled) this.waiters.shift();
+    }
+
+    read(maxBytes, allowEmpty) {
+      let resolve, reject;
+      const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+      const waiter = { maxBytes, allowEmpty, resolve, reject, cancelled: false };
+      this.waiters.push(waiter);
+      this.pump();
+      return {
+        promise,
+        cancel: () => {
+          waiter.cancelled = true;
+          const idx = this.waiters.indexOf(waiter);
+          if (idx !== -1) this.waiters.splice(idx, 1);
+        },
+      };
+    }
+
+    pump() {
+      this.dropCancelled();
+      while (!this.disposed && this.waiters.length > 0) {
+        const head = this.waiters[0];
+        if (this.remainder !== null && this.remainder.byteLength > 0) {
+          this.waiters.shift();
+          const n = Math.min(this.remainder.byteLength, head.maxBytes);
+          const out = head.allowEmpty
+            ? (n === this.remainder.byteLength ? this.remainder : this.remainder.subarray(0, n))
+            : _tbpCopySlice(this.remainder, 0, n);
+          this.remainder = n < this.remainder.byteLength ? this.remainder.subarray(n) : null;
+          head.resolve(out);
+          this.dropCancelled();
+          continue;
+        }
+        if (this.activeCell !== null || this.retryTimer !== null) return;
+        const stdinFn = owner.options?.stdin;
+        if (!stdinFn) {
+          this.waiters.shift();
+          head.resolve(null);
+          this.dropCancelled();
+          continue;
+        }
+        const cell = { target: this };
+        this.activeCell = cell;
+        let raw;
+        try {
+          owner.inHost++;
+          try { raw = stdinFn(); }
+          finally { owner.inHost--; }
+        } catch (err) {
+          cell.target = null;
+          this.activeCell = null;
+          this.onError(err);
+          return;
+        }
+        Promise.resolve(raw).then(
+          _tbpInResolved.bind(undefined, cell),
+          _tbpInRejected.bind(undefined, cell));
+        return;
+      }
+    }
+
+    onResolved(raw) {
+      this.activeCell = null;
+      if (this.disposed) return;
+      this.dropCancelled();
+      if (raw === null || raw === undefined) {
+        if (this.waiters.length > 0) {
+          const head = this.waiters.shift();
+          head.resolve(null);
+          this.pump();
+        }
+        return;
+      }
+      let bytes = null;
+      if (raw instanceof Uint8Array) bytes = raw;
+      else if (ArrayBuffer.isView(raw)) bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+      else if (raw instanceof ArrayBuffer) bytes = new Uint8Array(raw);
+      if (bytes === null) {
+        if (this.waiters.length > 0) {
+          const head = this.waiters.shift();
+          if (head.allowEmpty) head.resolve(raw);
+          else head.reject(new TypeError('stdin source returned a value that is not bytes'));
+          this.pump();
+        }
+        return;
+      }
+      if (bytes.byteLength === 0) {
+        if (this.waiters.length > 0 && this.waiters[0].allowEmpty) {
+          const head = this.waiters.shift();
+          head.resolve(bytes);
+          this.pump();
+        } else if (this.waiters.length > 0) {
+          const retryCell = { target: this };
+          this.retryCell = retryCell;
+          this.retryTimer = setTimeout(_tbpInRetry.bind(undefined, retryCell), 0);
+        }
+        return;
+      }
+      this.remainder = bytes;
+      this.pump();
+    }
+
+    onRetry() {
+      this.retryCell = null;
+      this.retryTimer = null;
+      this.pump();
+    }
+
+    onError(err) {
+      this.activeCell = null;
+      if (this.disposed) return;
+      this.dropCancelled();
+      if (this.waiters.length > 0) {
+        const head = this.waiters.shift();
+        head.reject(err);
+      }
+      this.pump();
+    }
+
+    dispose() {
+      this.disposed = true;
+      this.remainder = null;
+      if (this.activeCell) {
+        this.activeCell.target = null;
+        this.activeCell = null;
+      }
+      if (this.retryCell) {
+        this.retryCell.target = null;
+        this.retryCell = null;
+      }
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+      for (const waiter of this.waiters) waiter.cancelled = true;
+      this.waiters.length = 0;
+    }
+  }
+
+  const stdinChannel = new InputChannel();
+
   class ProcessEntry {
     constructor(worker, port, mode) {
       this.worker = worker;
@@ -147,11 +302,7 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
       this.workerTerminated = false;
       this.stdinClosed = false;
       this.stdinDemands = 0;
-      this.stdinPending = null;
-      this.stdinPendingOffset = 0;
-      this.stdinCell = null;
-      this.stdinRetryCell = null;
-      this.stdinRetryTimer = null;
+      this.stdinPull = null;
       this.parentOutPending = 0;
       this.outEof = { 1: false, 2: false };
       this.rclosed = { 1: false, 2: false };
@@ -171,8 +322,8 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
       }
     }
 
-    armStartup(resolve, reject, detachCsp, getCsp) {
-      this.startup = { resolve, reject, detachCsp, getCsp, errorTimer: null, cspTimer: null };
+    armStartup(resolve, reject, detachCsp, getCsp, canCorrelateCsp) {
+      this.startup = { resolve, reject, detachCsp, getCsp, canCorrelateCsp, errorTimer: null };
     }
 
     clearStartup() {
@@ -180,7 +331,6 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
       if (!st) return null;
       this.startup = null;
       clearTimeout(st.errorTimer);
-      clearTimeout(st.cspTimer);
       st.detachCsp();
       return st;
     }
@@ -192,16 +342,7 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
 
     noteCsp(message) {
       const st = this.startup;
-      if (!st) return;
-      if (st.errorTimer !== null) {
-        this.failStartup(true, message);
-        return;
-      }
-      if (st.cspTimer === null) {
-        st.cspTimer = setTimeout(() => {
-          if (this.startup) this.failStartup(true, message);
-        }, 50);
-      }
+      if (st && st.errorTimer !== null) this.failStartup(true, message);
     }
 
     failStartup(isCsp, detail) {
@@ -230,19 +371,9 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
 
     detachStdin() {
       this.stdinDemands = 0;
-      this.stdinPending = null;
-      this.stdinPendingOffset = 0;
-      if (this.stdinCell) {
-        this.stdinCell.target = null;
-        this.stdinCell = null;
-      }
-      if (this.stdinRetryCell) {
-        this.stdinRetryCell.target = null;
-        this.stdinRetryCell = null;
-      }
-      if (this.stdinRetryTimer !== null) {
-        clearTimeout(this.stdinRetryTimer);
-        this.stdinRetryTimer = null;
+      if (this.stdinPull !== null) {
+        this.stdinPull.cancel();
+        this.stdinPull = null;
       }
     }
 
@@ -293,23 +424,24 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
         if (s !== 1 && s !== 2) return;
         const b = msg.b instanceof Uint8Array ? msg.b : new Uint8Array(msg.b);
         if (this.mode[s] === MODE_PARENT) {
+          const byteLength = b.byteLength;
           const channel = s === 1 ? owner.out : owner.err;
           this.parentOutPending++;
           const req = channel.write(b);
           if (owner.pumpable(owner.active)) channel.pump(owner.active);
           req.promise.then(() => {
             this.parentOutPending--;
-            if (!this.elected && !this.outEof[s] && !this.rclosed[s] && b.byteLength > 0) {
-              this.post({ t: 'credit', s, bytes: b.byteLength, frames: 1 });
+            if (!this.elected && !this.outEof[s] && !this.rclosed[s] && byteLength > 0) {
+              this.post({ t: 'credit', s, bytes: byteLength, frames: 1 });
             }
-            if (this.elected && this.parentOutPending === 0) this.publishTerminal();
+            if (this.elected && !this.published && this.parentOutPending === 0) this.publishTerminal();
           }, () => {
             this.parentOutPending--;
             if (!this.elected && !this.rclosed[s]) {
               this.rclosed[s] = true;
               this.post({ t: 'rclose', s });
             }
-            if (this.elected && this.parentOutPending === 0) this.publishTerminal();
+            if (this.elected && !this.published && this.parentOutPending === 0) this.publishTerminal();
           });
           return;
         }
@@ -351,8 +483,8 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
           this.failStartup(true, csp);
           return;
         }
-        if (!threads && this.startup.errorTimer === null) {
-          // Allow a same-turn securitypolicyviolation task to arrive before classifying.
+        if (this.startup.canCorrelateCsp && this.startup.errorTimer === null) {
+          // Allow a same-turn correlated securitypolicyviolation task to arrive.
           this.startup.errorTimer = setTimeout(() => {
             if (!this.startup) return;
             const lateCsp = this.startup.getCsp();
@@ -360,7 +492,7 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
           }, 0);
           return;
         }
-        if (threads) this.failStartup(false, detail || 'worker failed to start');
+        this.failStartup(false, detail || 'worker failed to start');
         return;
       }
       if (this.elected) return;
@@ -416,85 +548,29 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
     }
 
     serviceParentStdin() {
-      while (!this.elected && !this.stdinClosed && this.stdinDemands > 0 &&
-             !this.stdinCell && this.stdinRetryTimer === null) {
-        if (this.stdinPending !== null) {
-          const n = Math.min(this.stdinPending.byteLength - this.stdinPendingOffset, CHUNK_BYTES);
-          const copy = _tbpCopySlice(this.stdinPending, this.stdinPendingOffset, n);
-          this.stdinPendingOffset += n;
-          if (this.stdinPendingOffset >= this.stdinPending.byteLength) {
-            this.stdinPending = null;
-            this.stdinPendingOffset = 0;
-          }
-          this.stdinDemands--;
-          this.post({ t: 'data', s: 0, b: copy }, [copy.buffer]);
-          continue;
-        }
-        const stdinFn = owner.options?.stdin;
-        if (!stdinFn) {
+      if (this.elected || this.stdinClosed || this.stdinDemands <= 0 || this.stdinPull !== null) return;
+      const req = stdinChannel.read(CHUNK_BYTES, false);
+      this.stdinPull = req;
+      req.promise.then(chunk => {
+        if (this.stdinPull !== req) return;
+        this.stdinPull = null;
+        if (this.elected || this.stdinClosed) return;
+        if (chunk === null) {
           this.stdinClosed = true;
           this.post({ t: 'in_eof' });
           return;
         }
-        const cell = { target: this };
-        this.stdinCell = cell;
-        let raw;
-        try {
-          owner.inHost++;
-          try { raw = stdinFn(); }
-          finally { owner.inHost--; }
-        } catch {
-          cell.target = null;
-          this.stdinCell = null;
-          this.onParentStdinError();
-          return;
+        this.stdinDemands--;
+        this.post({ t: 'data', s: 0, b: chunk }, [chunk.buffer]);
+        this.serviceParentStdin();
+      }, () => {
+        if (this.stdinPull !== req) return;
+        this.stdinPull = null;
+        if (!this.elected && !this.stdinClosed) {
+          this.stdinClosed = true;
+          this.post({ t: 'in_eof' });
         }
-        Promise.resolve(raw).then(
-          _tbpStdinResolved.bind(undefined, cell),
-          _tbpStdinRejected.bind(undefined, cell));
-        return;
-      }
-    }
-
-    onParentStdinChunk(raw) {
-      this.stdinCell = null;
-      if (this.elected || this.stdinClosed) return;
-      if (raw === null || raw === undefined) {
-        this.stdinClosed = true;
-        this.post({ t: 'in_eof' });
-        return;
-      }
-      let bytes;
-      if (raw instanceof Uint8Array) bytes = raw;
-      else if (ArrayBuffer.isView(raw)) bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
-      else if (raw instanceof ArrayBuffer) bytes = new Uint8Array(raw);
-      else {
-        this.onParentStdinError();
-        return;
-      }
-      if (bytes.byteLength === 0) {
-        const retryCell = { target: this };
-        this.stdinRetryCell = retryCell;
-        this.stdinRetryTimer = setTimeout(_tbpStdinRetry.bind(undefined, retryCell), 0);
-        return;
-      }
-      this.stdinPending = bytes;
-      this.stdinPendingOffset = 0;
-      this.serviceParentStdin();
-    }
-
-    onParentStdinRetry() {
-      this.stdinRetryCell = null;
-      this.stdinRetryTimer = null;
-      this.serviceParentStdin();
-    }
-
-    onParentStdinError() {
-      this.stdinCell = null;
-      if (!this.elected && !this.stdinClosed) {
-        this.stdinClosed = true;
-        this.post({ t: 'in_eof' });
-      }
+      });
     }
   }
 
@@ -505,9 +581,13 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
     const args = [file, ...unpackStrings(packedArgs, 'arguments')];
     const env = buildEnvObject(unpackStrings(packedEnv, 'environment'));
 
-    const expectedUrl = entry.kind === 'module' ? _tbpStripHash(image.moduleUrl) :
-      entry.url ? _tbpStripHash(entry.url) : null;
+    // Strictly attributable CSP correlation applies only when this host knows
+    // the Worker's bootstrap URL (entry.kind === 'module'). Opaque { worker }
+    // factories report synchronous SecurityError as EACCES and unattributable
+    // async worker errors conservatively as EIO.
+    const expectedUrl = entry.kind === 'module' ? _tbpStripHash(image.moduleUrl) : null;
     const expectedOrigin = expectedUrl ? new URL(expectedUrl).origin : null;
+    const canCorrelateCsp = Boolean(expectedUrl && !threads && typeof globalThis.addEventListener === 'function');
     let cspError = null;
     let onCspDetected = null;
     const onCsp = ev => {
@@ -518,24 +598,21 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
         vio.startsWith('worker-src') || vio.startsWith('child-src');
       if (!isWorkerDirective) return;
       const blocked = ev.blockedURI || '';
-      if (blocked === 'inline' || blocked === 'eval') return;
-      if (expectedUrl && blocked) {
-        try {
-          const parsed = new URL(blocked);
-          if (parsed.pathname && parsed.pathname !== '/') {
-            if (_tbpStripHash(blocked) !== expectedUrl) return;
-          } else if (parsed.origin !== expectedOrigin) {
-            return;
-          }
-        } catch { return; }
-      }
+      if (!blocked || blocked === 'inline' || blocked === 'eval') return;
+      try {
+        const parsed = new URL(blocked, expectedUrl);
+        if (parsed.pathname && parsed.pathname !== '/') {
+          if (_tbpStripHash(parsed.href) !== expectedUrl) return;
+        } else if (parsed.origin !== expectedOrigin) {
+          return;
+        }
+      } catch { return; }
       cspError = `Content Security Policy blocked worker (${eff || vio})`;
       onCspDetected?.(cspError);
     };
-    const hasCspEvents = !threads && typeof globalThis.addEventListener === 'function';
-    if (hasCspEvents) globalThis.addEventListener('securitypolicyviolation', onCsp);
+    if (canCorrelateCsp) globalThis.addEventListener('securitypolicyviolation', onCsp);
     const detachCsp = () => {
-      if (hasCspEvents) globalThis.removeEventListener('securitypolicyviolation', onCsp);
+      if (canCorrelateCsp) globalThis.removeEventListener('securitypolicyviolation', onCsp);
     };
 
     let worker;
@@ -571,9 +648,8 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
       throw new Error(`EIO:${cause instanceof Error ? cause.message : String(cause)}`);
     }
     const startup = new Promise((resolve, reject) => {
-      proc.armStartup(resolve, reject, detachCsp, () => cspError);
+      proc.armStartup(resolve, reject, detachCsp, () => cspError, canCorrelateCsp);
       onCspDetected = msg => proc.noteCsp(msg);
-      if (cspError) proc.noteCsp(cspError);
     });
     onCreated(proc);
     return await startup;
@@ -651,7 +727,7 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
       if (a.elected) return false;
       const name = b, num = Number(c);
       if (num === 9) {
-        a.hardKill(false);
+        a.hardKill(true);
         return true;
       }
       a.post({ t: 'sig', name, num });
@@ -662,8 +738,13 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
 
   return {
     binding,
+    stdinSource() {
+      const req = stdinChannel.read(Infinity, true);
+      return { kind: 'detachable', promise: req.promise, cancel: req.cancel };
+    },
     imports: () => ({ titan_browser_process_linked: () => 1 }),
     terminateAll() {
+      stdinChannel.dispose();
       for (const proc of [...liveProcesses]) proc.hardKill(true);
       return Promise.all([...terminating]);
     },
@@ -733,17 +814,19 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
         this.wake();
         port.postMessage({ t: 'out_eof', s: this.streamId });
       },
-      async write(rawChunk) {
+      async write(rawChunk, endpoint) {
         const view = toBytes(rawChunk);
+        if (endpoint.aborted) throw endpoint.reason;
         if (this.peerClosed || this.transportClosed) throw makeEpipe();
         const total = view.byteLength;
         if (total === 0) return;
         let offset = 0;
         while (offset < total) {
           while ((this.byteCredit === 0 || this.frameCredit === 0) &&
-                 !this.peerClosed && !this.transportClosed) {
+                 !this.peerClosed && !this.transportClosed && !endpoint.aborted) {
             await new Promise(resolve => this.waiters.push(resolve));
           }
+          if (endpoint.aborted) throw endpoint.reason;
           if (this.peerClosed || this.transportClosed) throw makeEpipe();
           const n = Math.min(total - offset, this.byteCredit, CHUNK_BYTES);
           const copy = _tbpCopySlice(view, offset, n);
@@ -756,22 +839,31 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
     });
 
     const makeWritable = sink => {
-      let ended = false;
+      const endpoint = { ended: false, aborted: false, reason: null };
       const endOnce = () => {
-        if (ended) return;
-        ended = true;
+        if (endpoint.ended) return;
+        endpoint.ended = true;
         sink.endEndpoint();
+      };
+      const abortOnce = reason => {
+        if (!endpoint.aborted) {
+          endpoint.aborted = true;
+          endpoint.reason = reason === undefined ? makeEpipe() : reason;
+        }
+        endOnce();
+        sink.wake();
       };
       return new WritableStream({
         start(controller) {
-          controller.signal?.addEventListener('abort', endOnce, { once: true });
+          controller.signal?.addEventListener('abort', () => abortOnce(controller.signal.reason), { once: true });
         },
         write(chunk) {
-          if (ended) return Promise.reject(makeEpipe());
-          return sink.write(chunk);
+          if (endpoint.aborted) return Promise.reject(endpoint.reason);
+          if (endpoint.ended) return Promise.reject(makeEpipe());
+          return sink.write(chunk, endpoint);
         },
         close() { endOnce(); },
-        abort() { endOnce(); },
+        abort(reason) { abortOnce(reason); },
       });
     };
 

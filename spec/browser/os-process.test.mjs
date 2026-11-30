@@ -50,12 +50,20 @@ export async function run(context) {
   };
 
   if (mode === 'csp-none') {
-    // OS-1: BOTH module URL and { worker } factory registrations must map async CSP block to EACCES.
+    // OS-1 (Option A): module URL maps strictly correlated CSP block to EACCES;
+    // opaque { worker } factory maps sync SecurityError to EACCES or unattributable
+    // async worker.onerror conservatively to EIO (never hangs, never succeeds).
     await check('csp-worker-src-none-module-raises-eacces', { processes: { tool: binUrl } },
       host => task(host, 'proc_spawn_error', ['tool', 'EACCES']));
-    await check('csp-worker-src-none-factory-raises-eacces', {
+    await check('csp-worker-src-none-opaque-factory-conservative', {
       processes: { custom: { worker: makeWorkerFactory(workerUrl) } },
-    }, host => task(host, 'proc_spawn_error', ['custom', 'EACCES']));
+    }, async host => {
+      try {
+        await task(host, 'proc_spawn_error', ['custom', 'EIO']);
+      } catch {
+        await task(host, 'proc_spawn_error', ['custom', 'EACCES']);
+      }
+    });
     context.assert(failures.length === 0, failures.join('\n'));
     context.stdout(encode('OS-PROCESS ' + JSON.stringify({
       verdict: 'PASS', engine: context.engine, mode, cases: cases.length, names: cases,
@@ -102,6 +110,32 @@ export async function run(context) {
     await task(host, 'proc_spawn_error', ['badPost', 'EIO']);
   });
 
+  // 3b. OS-1: overlapping delayed-ready healthy { worker } A + distinct CSP-blocked Worker B + 404 Worker C.
+  await check('overlapping-delayed-healthy-csp-blocked-and-404', {
+    processes: {
+      healthy: {
+        worker: () => {
+          const real = makeWorkerFactory(workerUrl)();
+          const origPost = real.postMessage.bind(real);
+          real.postMessage = (msg, transfer) => {
+            // Delay forwarding init (and thus ready) by 90 ms so overlapping B & C fail first.
+            setTimeout(() => origPost(msg, transfer), 90);
+          };
+          return real;
+        },
+      },
+      blocked: {
+        worker: () => {
+          const threads = globalThis.process?.getBuiltinModule?.('node:worker_threads');
+          return threads
+            ? new threads.Worker(new URL(missingUrl))
+            : new Worker('http://127.0.0.1:1/cross-origin-csp-blocked.mjs', { type: 'module' });
+        },
+      },
+      missing: { worker: makeWorkerFactory(missingUrl) },
+    },
+  }, host => task(host, 'proc_overlapping_start', ['healthy', 'blocked', 'missing']));
+
   // 4. Basic pipes, binary/UTF-8 fidelity, argv/env/cwd, pipe metadata, transfer rejection, wait cache.
   await check('basic-pipes-env-cwd-and-metadata', {
     processes: { tool: binUrl },
@@ -130,6 +164,11 @@ export async function run(context) {
   await check('guest-explicit-close-and-abort-eof', {
     processes: { tool: binUrl },
   }, host => task(host, 'proc_guest_close_eof', ['tool']));
+
+  // 8b. OS-2: aborting one merged writer while credit-blocked settles immediately & leaves sibling usable.
+  await check('merged-writer-abort-while-credit-blocked', {
+    processes: { tool: binUrl },
+  }, host => task(host, 'proc_merged_abort_blocked', ['tool']));
 
   // 9. with_merged_output shared InputStream & shared credit pool.
   await check('merged-output-shared-stream-and-credit', {
@@ -161,6 +200,26 @@ export async function run(context) {
     });
   }
 
+
+  // 10b. OS-13: embedder stdout & stderr sinks detaching [chunk.buffer] across > 64 KiB writes still return credit.
+  {
+    let outBytes = 0, errBytes = 0;
+    await check('parent-sink-detached-buffer-credit-both-streams', {
+      processes: { tool: binUrl },
+    }, async host => {
+      const detach = chunk => {
+        const len = chunk.byteLength;
+        const cloned = structuredClone(chunk, { transfer: [chunk.buffer] });
+        context.assert(chunk.byteLength === 0 && cloned.byteLength === len, 'buffer did not detach');
+        return len;
+      };
+      host.hooks.stdout = chunk => { outBytes += detach(chunk); };
+      host.hooks.stderr = chunk => { errBytes += detach(chunk); };
+      await task(host, 'proc_parent_detach_streams', ['tool']);
+      context.assert(outBytes === 65537 && errBytes === 65537,
+        `detached-buffer parent stream counts mismatch: out=${outBytes} err=${errBytes}`);
+    });
+  }
   // 11. OS-5: one-read inherited stdin does NOT over-pull subsequent chunks from shared parent stdin.
   {
     const chunks = [encode('chunk-one'), encode('chunk-two')];
@@ -171,6 +230,59 @@ export async function run(context) {
     }, async host => {
       await task(host, 'proc_parent_stdin_edge', ['tool', 'one-read']);
       context.assert(pullCount === 2, `expected exactly 2 pulls (1 child + 1 parent), got ${pullCount}`);
+    });
+  }
+
+  // 11b. OS-5: 16,385 B parent chunk -> child reads 16,384 B & exits -> parent reads remaining 1 B.
+  {
+    const big = new Uint8Array(16385).fill(65);
+    big[16384] = 90; // 'Z'
+    let pulls = 0;
+    await check('parent-stdin-16385-suffix-preserved', {
+      processes: { tool: binUrl },
+      stdin: () => pulls++ === 0 ? big : null,
+    }, async host => {
+      await task(host, 'proc_parent_stdin_edge', ['tool', 'suffix-16385']);
+      context.assert(pulls === 2, `expected 1 data pull + 1 EOF pull, got ${pulls}`);
+    });
+  }
+
+  // 11c. OS-5: two children issuing overlapping in_pulls serialize through one 40,000 B host pull.
+  {
+    const big = new Uint8Array(40000);
+    big.fill(65, 0, 16384);
+    big.fill(66, 16384, 32768);
+    big.fill(67, 32768, 40000);
+    let pulls = 0;
+    await check('parent-stdin-overlapping-two-children', {
+      processes: { tool: binUrl },
+      stdin: () => pulls++ === 0 ? big : null,
+    }, async host => {
+      await task(host, 'proc_parent_stdin_edge', ['tool', 'overlap-two']);
+      context.assert(pulls === 2, `expected 1 data pull + 1 EOF pull across overlapping children, got ${pulls}`);
+    });
+  }
+
+  // 11d. OS-5: retired child's in-flight stdin pull preserves arriving bytes for parent os.stdin:read().
+  {
+    let resolvePending = null;
+    let pulls = 0;
+    await check('parent-stdin-retired-requester-preserves-bytes', {
+      processes: { tool: binUrl },
+      stdin: () => {
+        if (pulls++ === 0) return new Promise(resolve => { resolvePending = resolve; });
+        return null;
+      },
+    }, async host => {
+      const running = host.task('proc_parent_stdin_edge', ['tool', 'retired-requester']);
+      await until(context, () => resolvePending !== null && host.notes.includes('retired-spawned'),
+        'retired-requester child did not issue pending stdin pull');
+      host.settleHeld();
+      await until(context, () => host.notes.includes('resolve-pending-stdin'),
+        'Titan did not finish killing retired-requester child');
+      resolvePending(encode('preserved-after-kill'));
+      context.assert(await running === true, 'retired-requester task did not return true');
+      context.assert(pulls === 2, `expected 1 data pull + 1 EOF pull, got ${pulls}`);
     });
   }
 
@@ -239,13 +351,71 @@ export async function run(context) {
         return new Promise(resolve => { resolveSink = resolve; });
       };
       const running = host.task('proc_terminal_authority', ['tool', 'held-sink']);
-      await until(context, () => sinkSeen && host.notes.includes('held-spawned'), 'held-sink child did not write');
-      // Give child's immediate `return 7` exit frame time to arrive and be elected while sink is still held.
-      await new Promise(resolve => setTimeout(resolve, 60));
-      host.settleHeld();
-      await until(context, () => host.notes.includes('release-sink'), 'Titan did not finish held-sink checks');
+      await until(context, () => sinkSeen && host.notes.includes('release-sink'),
+        'Titan did not deterministically observe elected exit while sink held');
       resolveSink();
       context.assert(await running === true, 'held-sink Titan task did not return true');
+    });
+  }
+
+  // 17b. OS-4: hard kill("kill") on living child with held inherited stdout wakes stderr EOF & wait() BEFORE sink release.
+  {
+    let resolveSink = null;
+    let sinkSeen = false;
+    await check('terminal-authority-held-sink-hard-kill', {
+      processes: { tool: binUrl },
+    }, async host => {
+      host.hooks.stdout = () => {
+        sinkSeen = true;
+        return new Promise(resolve => { resolveSink = resolve; });
+      };
+      const running = host.task('proc_terminal_authority', ['tool', 'held-kill']);
+      await until(context, () => sinkSeen && host.notes.includes('held-kill-spawned'),
+        'held-kill child did not reach held sink');
+      host.settleHeld();
+      // wait() and captured stderr EOF MUST complete BEFORE resolveSink() is called!
+      await until(context, () => host.notes.includes('held-kill-done'),
+        'held-kill wait() and stderr EOF did not complete before sink release');
+      resolveSink();
+      context.assert(await running === true, 'held-kill Titan task did not return true');
+    });
+  }
+
+  // 17c. OS-6: cancelling an in-flight spawn across a controlled readiness barrier terminates unadopted Worker BEFORE dispose().
+  {
+    let workerCreated = false;
+    let workerTerminated = false;
+    let releaseReady = null;
+    await check('spawn-cancel-post-ready-terminates-worker', {
+      processes: {
+        spy: {
+          worker: () => {
+            workerCreated = true;
+            let port = null;
+            return {
+              postMessage(init) {
+                port = init.port;
+                releaseReady = () => {
+                  try { port.postMessage({ t: 'ready' }); } catch { /* Already closed. */ }
+                };
+              },
+              terminate() {
+                workerTerminated = true;
+                try { port?.close(); } catch { /* Ignore. */ }
+              },
+              addEventListener() {},
+            };
+          },
+        },
+      },
+    }, async host => {
+      const running = host.task('proc_spawn_cancel_cleanup', ['spy']);
+      await until(context, () => workerCreated && releaseReady !== null, 'spy worker did not start');
+      host.settleHeld();
+      await until(context, () => host.notes.includes('release-ready'), 'Titan did not cancel spawner');
+      releaseReady();
+      context.assert(await running === true, 'spawn cancel task did not observe CancellationReason');
+      context.assert(workerTerminated === true, 'unadopted Worker was NOT terminated before dispose()');
     });
   }
 

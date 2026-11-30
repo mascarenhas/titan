@@ -302,5 +302,43 @@ export default async function ({ args, env, cwd, stdin, stdout, stderr, signal, 
     await writeAll(stdout, encoder.encode(lines));
     return 0;
   }
+  if (cmd === 'abort-merged-blocked') {
+    // OS-2: fill merged 64 KiB window with an 80 KiB stdout write, abort stdout
+    // BEFORE parent drains (must settle immediately without sending the 14,464 B
+    // suffix), wait for stdin 'go', then write 'sibling-ok' on stderr and close it.
+    const wo = stdout.getWriter();
+    const writePromise = wo.write(new Uint8Array(80000).fill(65));
+    let writeRejected = false;
+    writePromise.catch(() => { writeRejected = true; });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    await wo.abort('merged-stop');
+    wo.releaseLock();
+    if (!writeRejected) throw new Error('aborted merged write did not reject');
+    const reader = stdin.getReader();
+    const first = await reader.read();
+    reader.releaseLock();
+    if (first.done) throw new Error('expected stdin handshake after abort');
+    const we = stderr.getWriter();
+    await we.write(encoder.encode('sibling-ok'));
+    await we.close();
+    we.releaseLock();
+    return 0;
+  }
+  if (cmd === 'held-parent-kill') {
+    // OS-4: write to inherited stdout (sink held by embedder), then stay alive waiting on stdin.
+    await writeAll(stdout, encoder.encode('held-before-kill\n'));
+    const reader = stdin.getReader();
+    try { await reader.read(); } finally { reader.releaseLock(); }
+    return 0;
+  }
+  if (cmd === 'parent-detach-write') {
+    // OS-13: write 65,537 B to BOTH inherited stdout and inherited stderr while
+    // embedder sinks transfer/detach each delivered Uint8Array buffer.
+    await Promise.all([
+      writeAll(stdout, new Uint8Array(65537).fill(83)),
+      writeAll(stderr, new Uint8Array(65537).fill(69)),
+    ]);
+    return 0;
+  }
   throw new Error(`unknown fixture command ${cmd}`);
 }

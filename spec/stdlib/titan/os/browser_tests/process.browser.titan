@@ -653,14 +653,35 @@ local function proc_terminal_authority(...: Value): Value
     test.assert(st.code == 0 and st.signal == "kill" and st.signal_number == 9,
       "same-turn kill status mismatch")
     return Value.is_boolean(true)
+  elseif mode == "held-kill" then
+    -- OS-4: living child with held inherited stdout sink + captured stderr; hard kill
+    -- must wake stderr EOF and wait() BEFORE the held stdout sink is released.
+    const proc = system.spawn(bin, {"held-parent-kill"},
+      system.with_stdin, system.with_parent_stdout, system.with_stderr)
+    const pin? = proc.stdin
+    const perr? = proc.stderr
+    test.assert(pin ~= nil and proc.stdout == nil and perr ~= nil, "held-kill streams missing")
+    defer pin:close()
+    defer perr:close()
+    note("held-kill-spawned")
+    suspend_on("held")
+    proc:kill("kill")
+    test.assert(not proc:is_running(), "held-kill is_running() still true")
+    test.assert(perr:read() == nil, "held-kill captured stderr did not reach EOF before sink release")
+    const st = proc:wait()
+    test.assert(st.code == 0 and st.signal == "kill" and st.signal_number == 9,
+      "held-kill status mismatch")
+    note("held-kill-done")
+    return Value.is_boolean(true)
   end
   -- Held inherited parent stdout sink around normal exit (code 7).
   const proc = system.spawn(bin, {"held-parent-exit"},
     system.with_parent_stdin, system.with_parent_stdout, system.with_parent_stderr)
   note("held-spawned")
-  suspend_on("held")
-  -- Child has sent { t: "exit", code: 7 } and received exit_ack, while parent stdout sink is still held!
-  test.assert(not proc:is_running(), "is_running() still true while exit awaits held parent sink")
+  -- Wait deterministically until normal exit is elected while the host sink is still held.
+  while proc:is_running() do
+    timer.sleep(1)
+  end
   expect_text(function () proc:kill("kill") end, "cannot signal an exited Process")
   note("release-sink")
   const st = proc:wait()
@@ -684,6 +705,72 @@ local function proc_parent_stdin_edge(...: Value): Value
     test.assert(st.code == 0 and child_got == "chunk-one", "one-read child got: " .. child_got)
     const parent_got? = system.stdin:read()
     test.assert(parent_got == "chunk-two", "parent lost second stdin chunk: " .. (parent_got or "nil"))
+    return Value.is_boolean(true)
+  elseif mode == "suffix-16385" then
+    -- OS-5: host returns one 16,385 B chunk (16,384 'A' + 'Z') then EOF; child reads one
+    -- 16,384 B frame and exits; parent os.stdin:read() must receive the remaining 'Z'.
+    const proc = system.spawn(bin, {"read-one-chunk"}, system.with_parent_stdin)
+    const pout? = proc.stdout
+    const perr? = proc.stderr
+    test.assert(proc.stdin == nil and pout ~= nil and perr ~= nil, "suffix streams missing")
+    defer pout:close()
+    defer perr:close()
+    const child_got = drain_input(pout)
+    const st = proc:wait()
+    test.assert(st.code == 0 and #child_got == 16384 and strings.byte(child_got, 1) == 65 and
+      strings.byte(child_got, 16384) == 65, "suffix child chunk mismatch: len=" .. #child_got)
+    const tail? = system.stdin:read()
+    test.assert(tail == "Z", "parent lost 16385th byte: got " .. (tail or "nil"))
+    test.assert(system.stdin:read() == nil, "unexpected bytes after suffix EOF")
+    return Value.is_boolean(true)
+  elseif mode == "overlap-two" then
+    -- OS-5: two children issue overlapping in_pulls on one 40,000 B chunk (16384 A + 16384 B + 7232 C).
+    const p1 = system.spawn(bin, {"read-one-chunk"}, system.with_parent_stdin)
+    const p2 = system.spawn(bin, {"read-one-chunk"}, system.with_parent_stdin)
+    const o1? = p1.stdout
+    const e1? = p1.stderr
+    const o2? = p2.stdout
+    const e2? = p2.stderr
+    test.assert(o1 ~= nil and e1 ~= nil and o2 ~= nil and e2 ~= nil, "overlap streams missing")
+    defer o1:close()
+    defer e1:close()
+    defer o2:close()
+    defer e2:close()
+    const d1, d2 = async.all_two(
+      async.run<|string, value|>(function (): string return drain_input(o1) end),
+      async.run<|string, value|>(function (): string return drain_input(o2) end))
+    const s1 = p1:wait()
+    const s2 = p2:wait()
+    test.assert(s1.code == 0 and s2.code == 0, "overlap child exit failed")
+    test.assert(#d1 == 16384 and #d2 == 16384, "overlap child lengths: " .. #d1 .. "," .. #d2)
+    const b1 = strings.byte(d1, 1)
+    const b2 = strings.byte(d2, 1)
+    test.assert((b1 == 65 and b2 == 66) or (b1 == 66 and b2 == 65),
+      "overlap children did not partition A/B chunks cleanly")
+    const rest? = system.stdin:read()
+    test.assert(rest ~= nil and #rest == 7232 and strings.byte(rest, 1) == 67 and
+      strings.byte(rest, 7232) == 67, "overlap parent tail mismatch: len=" .. #(rest or ""))
+    test.assert(system.stdin:read() == nil, "unexpected bytes after overlap EOF")
+    return Value.is_boolean(true)
+  elseif mode == "retired-requester" then
+    -- OS-5: child starts pulling a pending host stdin Promise, gets hard-killed before
+    -- it resolves, host resolves it after child exits, and parent os.stdin:read() gets it!
+    const proc = system.spawn(bin, {"read-one-chunk"}, system.with_parent_stdin)
+    const pout? = proc.stdout
+    const perr? = proc.stderr
+    test.assert(pout ~= nil and perr ~= nil, "retired-requester streams missing")
+    defer pout:close()
+    defer perr:close()
+    note("retired-spawned")
+    suspend_on("held")
+    proc:kill("kill")
+    const st = proc:wait()
+    test.assert(st.signal == "kill" and st.signal_number == 9, "retired kill status mismatch")
+    note("resolve-pending-stdin")
+    const parent_got? = system.stdin:read()
+    test.assert(parent_got == "preserved-after-kill",
+      "retired requester bytes lost: got " .. (parent_got or "nil"))
+    test.assert(system.stdin:read() == nil, "unexpected bytes after retired-requester EOF")
     return Value.is_boolean(true)
   elseif mode == "empty-fairness" then
     const proc = system.spawn(bin, {"read-until-kill"}, system.with_parent_stdin)
@@ -860,5 +947,109 @@ local function proc_utf8_bom_env_and_cwd(...: Value): Value
   const want = "arg2_codes:65279,65\nplain_k:plain\nbom_k:with-bom\nfrom_create:c-val\n" ..
     "from_setenv:s-val\nto_unset:<nil>\nto_override:new\ncwd:/tmp\n"
   test.assert(out == want, "bom/env/cwd mismatch:\ngot:\n" .. out .. "\nwant:\n" .. want)
+  return Value.is_boolean(true)
+end
+
+local function proc_merged_abort_blocked(...: Value): Value
+  const bin = text_of(...[1])
+  const proc = system.spawn(bin, {"abort-merged-blocked"}, system.with_stdin, system.with_merged_output)
+  const pin? = proc.stdin
+  const pout? = proc.stdout
+  test.assert(pin ~= nil and pout ~= nil, "merged-abort streams missing")
+  defer pin:close()
+  defer pout:close()
+  timer.sleep(60)
+  pin:write("go")
+  pin:close()
+  const got = drain_input(pout)
+  const st = proc:wait()
+  test.assert(st.code == 0, "merged-abort exit failed: " .. st.code)
+  test.assert(#got == 65536 + 10, "merged-abort len mismatch: got " .. #got .. " want 65546")
+  test.assert(strings.sub(got, 65537) == "sibling-ok",
+    "merged-abort tail mismatch: " .. strings.sub(got, 65537))
+  return Value.is_boolean(true)
+end
+
+local function proc_spawn_cancel_cleanup(...: Value): Value
+  const bin = text_of(...[1])
+  const reason = async.CancellationReason.simple("cancel-in-flight-spawn")
+  local observed: value = nil
+  local returned_proc = false
+  const spawner = async.run<|nil, value|>(function (): nil
+    do
+      const _ = system.spawn(bin, {})
+      returned_proc = true
+    catch
+      observed = error
+    end
+    return nil
+  end)
+  defer retire(spawner)
+  suspend_on("held")
+  spawner:cancel(reason)
+  note("release-ready")
+  async.join(spawner)
+  test.assert(not returned_proc and observed == reason, "spawn cancel did not raise CancellationReason")
+  return Value.is_boolean(true)
+end
+
+local function proc_parent_detach_streams(...: Value): Value
+  const bin = text_of(...[1])
+  const proc = system.spawn(bin, {"parent-detach-write"},
+    system.with_parent_stdin, system.with_parent_stdout, system.with_parent_stderr)
+  const st = proc:wait()
+  test.assert(st.code == 0 and st.signal == nil and st.signal_number == 0,
+    "parent-detach-write exit mismatch: " .. st.code)
+  return Value.is_boolean(true)
+end
+
+local function proc_overlapping_start(...: Value): Value
+  const healthy_bin = text_of(...[1])
+  const blocked_bin = text_of(...[2])
+  const missing_bin = text_of(...[3])
+
+  const t_healthy = async.run<|string, value|>(function (): string
+    const p = system.spawn(healthy_bin, {"ping"})
+    const pin? = p.stdin
+    const pout? = p.stdout
+    const perr? = p.stderr
+    test.assert(pin ~= nil and pout ~= nil and perr ~= nil, "healthy streams missing")
+    defer pin:close()
+    defer pout:close()
+    defer perr:close()
+    pin:write("alive")
+    pin:close()
+    const out = drain_input(pout)
+    const st = p:wait()
+    test.assert(st.code == 5, "healthy worker exit mismatch: " .. st.code)
+    return out
+  end)
+  const t_blocked = async.run<|string, value|>(function (): string
+    const _ = system.spawn(blocked_bin, {})
+    return "unexpected-success"
+  catch
+    if not (error is async.OperationError) then raise end
+    const failure: async.OperationError = error
+    return failure.name
+  end)
+  const t_missing = async.run<|string, value|>(function (): string
+    const _ = system.spawn(missing_bin, {})
+    return "unexpected-success"
+  catch
+    if not (error is async.OperationError) then raise end
+    const failure: async.OperationError = error
+    return failure.name
+  end)
+  const healthy_out, blocked_err = async.all_two(t_healthy, t_blocked)
+  local missing_err = ""
+  case async.join(t_missing)
+  when succeeded(name) then missing_err = name
+  else raise "t_missing task did not complete"
+  end
+  test.assert(healthy_out == "worker:" .. healthy_bin .. ":ping:alive",
+    "healthy delayed worker was disrupted: " .. healthy_out)
+  test.assert(blocked_err == "EIO" or blocked_err == "EACCES",
+    "blocked worker unexpected error: " .. blocked_err)
+  test.assert(missing_err == "EIO", "non-CSP 404 worker misclassified as: " .. missing_err)
   return Value.is_boolean(true)
 end

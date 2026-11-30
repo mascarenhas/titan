@@ -254,9 +254,9 @@ const sdkBindings = Object.freeze(Object.assign(Object.create(null), {
   'titan:stdout': owner => owner.out.write.bind(owner.out),
   'titan:stderr': owner => owner.err.write.bind(owner.err),
   // The embedder's byte source runs under hostInvoke, including synchronous throws.
-  'titan:stdin': owner => owner.options.stdin && (() => ({
+  'titan:stdin': owner => owner.options.stdin && (owner.processes?.stdinSource ?? (() => ({
     kind: 'detachable', promise: new Promise(resolve => resolve(owner.options.stdin())),
-  })),
+  }))),
   'titan:stdio': owner => name => owner.options[name + 'Kind'], // The embedder's declared backings; Titan validates them.
   // The image's filesystem and SQLite runtime (titan-browser-vfs.mjs, titan-browser-sql.mjs).
   'titan:vfs': owner => owner.storage?.vfs ?? vfsUnlinked,
