@@ -827,7 +827,6 @@ jobs:
               spec/minicoro_spec.lua
               spec/coder/browser_fixtures_spec.lua
               spec/coder/browser_providers_spec.lua
-              spec/coder/browser_thread_spec.lua
           - shard: scheduler
             stdlib-suite: false
             gate-specs: >-
@@ -841,6 +840,7 @@ jobs:
             gate-specs: >-
               spec/browser_sdk_spec.lua
               spec/playground_spec.lua
+              spec/coder/browser_thread_spec.lua
     permissions:
       contents: read
       # The browser gate uploads its own compiler coverage report.

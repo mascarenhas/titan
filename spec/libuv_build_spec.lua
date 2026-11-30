@@ -6405,6 +6405,7 @@ printf '%s\n' "${schedule[@]}"
                 { array = assert(stdlib_shards.playground), specs = {
                     "spec/browser_sdk_spec.lua",
                     "spec/playground_spec.lua",
+                    "spec/coder/browser_thread_spec.lua",
                 } },
             }) do
                 local actual = {}
