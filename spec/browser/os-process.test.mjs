@@ -52,18 +52,34 @@ export async function run(context) {
   if (mode === 'csp-none') {
     // OS-1 (Option A): module URL maps strictly correlated CSP block to EACCES;
     // opaque { worker } factory maps sync SecurityError to EACCES or unattributable
-    // async worker.onerror conservatively to EIO (never hangs, never succeeds).
+    // async worker.onerror strictly to EIO — verified in a single spawn with no retry.
     await check('csp-worker-src-none-module-raises-eacces', { processes: { tool: binUrl } },
       host => task(host, 'proc_spawn_error', ['tool', 'EACCES']));
-    await check('csp-worker-src-none-opaque-factory-conservative', {
-      processes: { custom: { worker: makeWorkerFactory(workerUrl) } },
-    }, async host => {
-      try {
-        await task(host, 'proc_spawn_error', ['custom', 'EIO']);
-      } catch {
-        await task(host, 'proc_spawn_error', ['custom', 'EACCES']);
-      }
-    });
+    {
+      let threwSyncSecurity = false;
+      let factoryCalls = 0;
+      const innerFactory = makeWorkerFactory(workerUrl);
+      await check('csp-worker-src-none-opaque-factory-conservative', {
+        processes: {
+          custom: {
+            worker: () => {
+              factoryCalls++;
+              try { return innerFactory(); }
+              catch (err) {
+                if (err?.name === 'SecurityError') threwSyncSecurity = true;
+                throw err;
+              }
+            },
+          },
+        },
+      }, async host => {
+        const actual = await host.task('proc_spawn_error_name', ['custom']);
+        const expected = threwSyncSecurity ? 'EACCES' : 'EIO';
+        context.assert(factoryCalls === 1, `expected single spawn attempt, got ${factoryCalls}`);
+        context.assert(actual === expected,
+          `opaque CSP mismatch: threwSyncSecurity=${threwSyncSecurity} expected=${expected} got=${actual}`);
+      });
+    }
     context.assert(failures.length === 0, failures.join('\n'));
     context.stdout(encode('OS-PROCESS ' + JSON.stringify({
       verdict: 'PASS', engine: context.engine, mode, cases: cases.length, names: cases,
@@ -93,7 +109,7 @@ export async function run(context) {
     },
   }, host => task(host, 'proc_named_and_custom', ['named', 'custom', 'broken']));
 
-  // 3. OS-1: non-CSP Worker 404 bootstrap failure & postMessage failure raise EIO (not EACCES, no unhandled rejection).
+  // 3. OS-1: non-CSP 404 bootstrap, postMessage failure, and untyped Error('csp-helper missing') raise EIO (not EACCES).
   await check('non-csp-bootstrap-and-postmessage-raise-eio', {
     processes: {
       missingWorker: { worker: makeWorkerFactory(missingUrl) },
@@ -104,10 +120,14 @@ export async function run(context) {
           addEventListener() {},
         }),
       },
+      cspTextErr: {
+        worker: () => { throw new Error('csp-helper missing'); },
+      },
     },
   }, async host => {
     await task(host, 'proc_spawn_error', ['missingWorker', 'EIO']);
     await task(host, 'proc_spawn_error', ['badPost', 'EIO']);
+    await task(host, 'proc_spawn_error', ['cspTextErr', 'EIO']);
   });
 
   // 3b. OS-1: overlapping delayed-ready healthy { worker } A + distinct CSP-blocked Worker B + 404 Worker C.
@@ -245,6 +265,57 @@ export async function run(context) {
       await task(host, 'proc_parent_stdin_edge', ['tool', 'suffix-16385']);
       context.assert(pulls === 2, `expected 1 data pull + 1 EOF pull, got ${pulls}`);
     });
+  }
+
+  // 11b2. OS-14: Uint8Array subclass with throwing subarray() returning 16,385 B must not strand reads.
+  {
+    class HostileU8 extends Uint8Array {
+      subarray() { throw new Error('hostile subarray must never be invoked'); }
+    }
+    const hostile = new HostileU8(16385).fill(65);
+    hostile[16384] = 90; // 'Z'
+    let pulls = 0;
+    await check('parent-stdin-subclass-throwing-subarray', {
+      processes: { tool: binUrl },
+      stdin: () => pulls++ === 0 ? hostile : null,
+    }, async host => {
+      await task(host, 'proc_parent_stdin_edge', ['tool', 'suffix-16385']);
+      context.assert(pulls === 2, `expected 1 data pull + 1 EOF pull, got ${pulls}`);
+    });
+  }
+
+  // 11b3. OS-14: producer mutating & detaching its 16,385 B buffer after frame 1 must not corrupt remainder.
+  {
+    const producer = new Uint8Array(16385).fill(65);
+    producer[16384] = 90; // 'Z'
+    let pulls = 0;
+    await check('parent-stdin-producer-mutates-and-detaches-buffer', {
+      processes: { tool: binUrl },
+      stdin: () => pulls++ === 0 ? producer : null,
+    }, async host => {
+      const running = host.task('proc_parent_stdin_edge', ['tool', 'suffix-mutate-detach']);
+      await until(context, () => host.notes.includes('mutate-producer-buffer'),
+        'child did not finish frame 1 before mutation barrier');
+      producer[16384] = 33; // '!'
+      const detached = structuredClone(producer, { transfer: [producer.buffer] });
+      context.assert(producer.byteLength === 0 && detached.byteLength === 16385,
+        'producer buffer did not detach');
+      host.settleHeld();
+      context.assert(await running === true, 'mutate-detach task did not return true');
+      context.assert(pulls === 2, `expected 1 data pull + 1 EOF pull, got ${pulls}`);
+    });
+  }
+
+  // 11b4. OS-14: linked parent os.stdin:read() rejects Uint16Array & DataView with EIO (matching unlinked stdin).
+  for (const [label, makeBad] of [
+    ['uint16array', () => new Uint16Array([0x4142, 0x4344])],
+    ['dataview', () => new DataView(new ArrayBuffer(4))],
+  ]) {
+    let pulls = 0;
+    await check(`parent-stdin-linked-rejects-${label}-as-eio`, {
+      processes: { tool: binUrl },
+      stdin: () => pulls++ === 0 ? makeBad() : null,
+    }, host => task(host, 'proc_parent_stdin_edge', ['tool', 'non-uint8-eio']));
   }
 
   // 11c. OS-5: two children issuing overlapping in_pulls serialize through one 40,000 B host pull.

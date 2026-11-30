@@ -189,6 +189,7 @@ local function publish_entries()
   publish(target, "proc_spawn_cancel_cleanup", proc_spawn_cancel_cleanup)
   publish(target, "proc_parent_detach_streams", proc_parent_detach_streams)
   publish(target, "proc_overlapping_start", proc_overlapping_start)
+  publish(target, "proc_spawn_error_name", proc_spawn_error_name)
 end
 
 local function publish(target: browser.BrowserHandle, name: string,

@@ -9,9 +9,21 @@
 // Top-level detachable continuations and pure helpers deliberately live outside
 // `titanBrowserProcess` so externally retained host stdin Promises or retry
 // timers keep only a cleared cell, never a retired InputChannel or owner.
+const _tbpTypedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
+const _tbpTypedArrayTag = Object.getOwnPropertyDescriptor(_tbpTypedArrayProto, Symbol.toStringTag).get;
+const _tbpTypedArrayLength = Object.getOwnPropertyDescriptor(_tbpTypedArrayProto, 'length').get;
+const _tbpTypedArraySet = Uint8Array.prototype.set;
+const _tbpTypedArraySubarray = Uint8Array.prototype.subarray;
+
+function _tbpCopyUint8Array(value) {
+  const copy = new Uint8Array(_tbpTypedArrayLength.call(value));
+  _tbpTypedArraySet.call(copy, value);
+  return copy;
+}
+
 function _tbpCopySlice(view, offset, n) {
   const copy = new Uint8Array(n);
-  copy.set(new Uint8Array(view.buffer, view.byteOffset + offset, n));
+  _tbpTypedArraySet.call(copy, new Uint8Array(view.buffer, view.byteOffset + offset, n));
   return copy;
 }
 
@@ -176,9 +188,9 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
           this.waiters.shift();
           const n = Math.min(this.remainder.byteLength, head.maxBytes);
           const out = head.allowEmpty
-            ? (n === this.remainder.byteLength ? this.remainder : this.remainder.subarray(0, n))
+            ? (n === this.remainder.byteLength ? this.remainder : _tbpTypedArraySubarray.call(this.remainder, 0, n))
             : _tbpCopySlice(this.remainder, 0, n);
-          this.remainder = n < this.remainder.byteLength ? this.remainder.subarray(n) : null;
+          this.remainder = n < this.remainder.byteLength ? _tbpTypedArraySubarray.call(this.remainder, n) : null;
           head.resolve(out);
           this.dropCancelled();
           continue;
@@ -223,17 +235,23 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
         }
         return;
       }
-      let bytes = null;
-      if (raw instanceof Uint8Array) bytes = raw;
-      else if (ArrayBuffer.isView(raw)) bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
-      else if (raw instanceof ArrayBuffer) bytes = new Uint8Array(raw);
-      if (bytes === null) {
+      let isU8 = false;
+      try { isU8 = _tbpTypedArrayTag.call(raw) === 'Uint8Array'; }
+      catch { isU8 = false; }
+      if (!isU8) {
         if (this.waiters.length > 0) {
           const head = this.waiters.shift();
           if (head.allowEmpty) head.resolve(raw);
           else head.reject(new TypeError('stdin source returned a value that is not bytes'));
           this.pump();
         }
+        return;
+      }
+      let bytes;
+      try {
+        bytes = _tbpCopyUint8Array(raw);
+      } catch (err) {
+        this.onError(err);
         return;
       }
       if (bytes.byteLength === 0) {
@@ -586,7 +604,6 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
     // factories report synchronous SecurityError as EACCES and unattributable
     // async worker errors conservatively as EIO.
     const expectedUrl = entry.kind === 'module' ? _tbpStripHash(image.moduleUrl) : null;
-    const expectedOrigin = expectedUrl ? new URL(expectedUrl).origin : null;
     const canCorrelateCsp = Boolean(expectedUrl && !threads && typeof globalThis.addEventListener === 'function');
     let cspError = null;
     let onCspDetected = null;
@@ -601,11 +618,7 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
       if (!blocked || blocked === 'inline' || blocked === 'eval') return;
       try {
         const parsed = new URL(blocked, expectedUrl);
-        if (parsed.pathname && parsed.pathname !== '/') {
-          if (_tbpStripHash(parsed.href) !== expectedUrl) return;
-        } else if (parsed.origin !== expectedOrigin) {
-          return;
-        }
+        if (_tbpStripHash(parsed.href) !== expectedUrl) return;
       } catch { return; }
       cspError = `Content Security Policy blocked worker (${eff || vio})`;
       onCspDetected?.(cspError);
@@ -623,7 +636,7 @@ export function titanBrowserProcess(owner, rawProcesses, image) {
     } catch (cause) {
       detachCsp();
       const message = cspError || (cause instanceof Error ? cause.message : String(cause));
-      if (cspError || cause?.name === 'SecurityError' || /content security policy|csp|worker-src/i.test(message)) {
+      if (cspError || cause?.name === 'SecurityError') {
         throw new Error(`EACCES:${message}`);
       }
       throw new Error(`EIO:${message}`);

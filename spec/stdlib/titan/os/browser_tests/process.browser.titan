@@ -723,6 +723,30 @@ local function proc_parent_stdin_edge(...: Value): Value
     test.assert(tail == "Z", "parent lost 16385th byte: got " .. (tail or "nil"))
     test.assert(system.stdin:read() == nil, "unexpected bytes after suffix EOF")
     return Value.is_boolean(true)
+  elseif mode == "suffix-mutate-detach" then
+    -- OS-14: child reads 16,384 B frame; host then mutates & detaches producer buffer;
+    -- parent os.stdin:read() must still receive the untouched original 16,385th byte 'Z'.
+    const proc = system.spawn(bin, {"read-one-chunk"}, system.with_parent_stdin)
+    const pout? = proc.stdout
+    const perr? = proc.stderr
+    test.assert(proc.stdin == nil and pout ~= nil and perr ~= nil, "mutate-detach streams missing")
+    defer pout:close()
+    defer perr:close()
+    const child_got = drain_input(pout)
+    const st = proc:wait()
+    test.assert(st.code == 0 and #child_got == 16384 and strings.byte(child_got, 1) == 65 and
+      strings.byte(child_got, 16384) == 65, "mutate-detach child chunk mismatch: len=" .. #child_got)
+    note("mutate-producer-buffer")
+    suspend_on("held")
+    const tail? = system.stdin:read()
+    test.assert(tail == "Z", "mutated/detached producer corrupted remainder: got " .. (tail or "nil"))
+    test.assert(system.stdin:read() == nil, "unexpected bytes after mutate-detach EOF")
+    return Value.is_boolean(true)
+  elseif mode == "non-uint8-eio" then
+    -- OS-14: linked parent os.stdin:read() must reject Uint16Array/DataView with EIO
+    -- identically to unlinked titan:stdin.
+    expect_operation(function () system.stdin:read() end, "stdio.read", "EIO")
+    return Value.is_boolean(true)
   elseif mode == "overlap-two" then
     -- OS-5: two children issue overlapping in_pulls on one 40,000 B chunk (16384 A + 16384 B + 7232 C).
     const p1 = system.spawn(bin, {"read-one-chunk"}, system.with_parent_stdin)
@@ -1052,4 +1076,15 @@ local function proc_overlapping_start(...: Value): Value
     "blocked worker unexpected error: " .. blocked_err)
   test.assert(missing_err == "EIO", "non-CSP 404 worker misclassified as: " .. missing_err)
   return Value.is_boolean(true)
+end
+
+local function proc_spawn_error_name(...: Value): Value
+  const bin = text_of(...[1])
+  const _ = system.spawn(bin, {})
+  raise "spawn unexpectedly succeeded"
+catch
+  if not (error is async.OperationError) then raise end
+  const failure: async.OperationError = error
+  test.assert(failure.operation == "process.spawn", "unexpected operation: " .. failure.operation)
+  return Value.is_string(failure.name)
 end

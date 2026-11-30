@@ -26,6 +26,7 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
 import {createWasiImports} from '../../titan-runtime/browser/titan-wasm-factory.mjs';
 import {titanBrowserStorage} from '../../titan-runtime/browser/titan-browser-vfs.mjs';
 import {titanBrowserSql} from '../../titan-runtime/browser/titan-browser-sql.mjs';
+import {titanBrowserProcess} from '../../titan-runtime/browser/titan-browser-process.mjs';
 import {create} from '../../titan-runtime/browser/titan-browser.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -1322,4 +1323,110 @@ test('a tampered SQLite service never runs', wasm, async () => {
   const storage = titanBrowserStorage(owner, undefined, {directory: '', worker: 'app.worker.mjs',
     sqlite: {wasm: 'app.sqlite3.wasm', sha256: sha256.replace(/^./, c => c === '0' ? '1' : '0')}, sql: titanBrowserSql});
   await assert.rejects(storage.start(), /digest/);
+});
+
+test('OS-1 & OS-14: strict CSP URL/SecurityError attribution and InputChannel intrinsic Uint8Array parity', async () => {
+  // 1. OS-1: browser module bootstrap 404/error + unrelated origin-only CSP violation -> EIO;
+  //    exact module URL CSP violation -> EACCES; Error("csp-helper missing") -> EIO; SecurityError -> EACCES.
+  const origGetBuiltin = process.getBuiltinModule;
+  const origWorker = globalThis.Worker;
+  const origAdd = globalThis.addEventListener;
+  const origRemove = globalThis.removeEventListener;
+  const cspListeners = new Set();
+  const dispatchCsp = ev => { for (const fn of [...cspListeners]) fn(ev); };
+  let onNextWorker = null;
+  class FakeBrowserWorker {
+    constructor(url) {
+      this.url = String(url);
+      this.listeners = new Map();
+      this.terminated = false;
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    postMessage() { onNextWorker?.(this); }
+    emitError(msg = 'worker error') {
+      for (const fn of [...(this.listeners.get('error') || [])]) fn({ message: msg, preventDefault() {} });
+    }
+    terminate() { this.terminated = true; }
+  }
+  try {
+    process.getBuiltinModule = undefined;
+    globalThis.Worker = FakeBrowserWorker;
+    globalThis.addEventListener = (t, fn) => { if (t === 'securitypolicyviolation') cspListeners.add(fn); };
+    globalThis.removeEventListener = (t, fn) => { if (t === 'securitypolicyviolation') cspListeners.delete(fn); };
+
+    const owner = { options: {}, inHost: 0, pumpable: () => false };
+    const emptyPacked = new Uint8Array(4);
+    const procMod = titanBrowserProcess(owner, {
+      mod: 'https://host.example/bin.mjs',
+      cspText: { worker: () => { throw new Error('csp-helper missing'); } },
+      realSec: { worker: () => { throw new DOMException('blocked', 'SecurityError'); } },
+    }, { moduleUrl: 'https://host.example/app.mjs' });
+
+    // 1a. Origin-only violation ("https://host.example/") MUST NOT match "https://host.example/app.mjs" -> EIO!
+    onNextWorker = w => queueMicrotask(() => {
+      dispatchCsp({
+        disposition: 'enforce', effectiveDirective: 'worker-src', violatedDirective: 'worker-src',
+        blockedURI: 'https://host.example/',
+      });
+      w.emitError('404 not found');
+    });
+    await assert.rejects(
+      procMod.binding('create', 'mod', 1, 1, 1, '/', emptyPacked, emptyPacked).promise,
+      /^Error: EIO:/);
+
+    // 1b. Exact module URL violation ("https://host.example/app.mjs#titan-os-process") -> EACCES!
+    onNextWorker = w => queueMicrotask(() => {
+      dispatchCsp({
+        disposition: 'enforce', effectiveDirective: 'worker-src', violatedDirective: 'worker-src',
+        blockedURI: 'https://host.example/app.mjs#titan-os-process',
+      });
+      w.emitError('blocked by CSP');
+    });
+    await assert.rejects(
+      procMod.binding('create', 'mod', 1, 1, 1, '/', emptyPacked, emptyPacked).promise,
+      /^Error: EACCES:/);
+
+    // 1c. Untyped Error('csp-helper missing') -> EIO; real SecurityError -> EACCES.
+    await assert.rejects(
+      procMod.binding('create', 'cspText', 1, 1, 1, '/', emptyPacked, emptyPacked).promise,
+      /^Error: EIO:csp-helper missing$/);
+    await assert.rejects(
+      procMod.binding('create', 'realSec', 1, 1, 1, '/', emptyPacked, emptyPacked).promise,
+      /^Error: EACCES:blocked$/);
+    await procMod.terminateAll();
+  } finally {
+    process.getBuiltinModule = origGetBuiltin;
+    globalThis.Worker = origWorker;
+    globalThis.addEventListener = origAdd;
+    globalThis.removeEventListener = origRemove;
+  }
+
+  // 2. OS-14: linked InputChannel matches unlinked titan:stdin on Uint16Array & DataView,
+  //    and copies intrinsic Uint8Array safely without invoking overridden subarray().
+  for (const bad of [new Uint16Array([1, 2]), new DataView(new ArrayBuffer(4))]) {
+    const unlinked = () => new Promise(resolve => resolve(bad));
+    const owner = { options: { stdin: () => bad }, inHost: 0 };
+    const procMod = titanBrowserProcess(owner, {}, { moduleUrl: import.meta.url });
+    const [uVal, lVal] = await Promise.all([unlinked(), procMod.stdinSource().promise]);
+    assert.strictEqual(lVal, uVal, 'linked parent stdin altered non-Uint8Array value before bridge validation');
+    await procMod.terminateAll();
+  }
+  class HostileU8 extends Uint8Array {
+    subarray() { throw new Error('must not call subclass subarray'); }
+  }
+  const src = new HostileU8(16385).fill(65);
+  src[16384] = 90;
+  let calls = 0;
+  const owner = { options: { stdin: () => calls++ === 0 ? src : null }, inHost: 0 };
+  const procMod = titanBrowserProcess(owner, {}, { moduleUrl: import.meta.url });
+  const got = await procMod.stdinSource().promise;
+  src[16384] = 33;
+  structuredClone(src, { transfer: [src.buffer] });
+  assert.equal(src.byteLength, 0);
+  assert.equal(got.byteLength, 16385);
+  assert.equal(got[16384], 90);
+  await procMod.terminateAll();
 });
