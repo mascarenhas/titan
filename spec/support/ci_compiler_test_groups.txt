@@ -43,7 +43,7 @@
 # the browser chapter page case pends outside the browser CI gates.
 # The playground compiler row uses the same unmeasured 1.000 planning weight;
 # its catalog, emission and linked-image cases pend outside the browser CI
-# gates, which run them in the browser-stdlib scheduler shard.
+# gates, which run them in the browser-stdlib playground shard.
 # The titanc --lint row uses the same unmeasured 1.000 planning weight; its
 # browser-target case pends when the selected installation lacks a browser SDK.
 # The gc.keep_alive row uses the same unmeasured 1.000 planning weight; its

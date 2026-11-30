@@ -14,11 +14,11 @@ coverage reports upload from `out/coverage/report`.
 
 ## Linux job graph and concurrency
 
-Linux runs on pushes. Eight job definitions produce fourteen runner
+Linux runs on pushes. Eight job definitions produce fifteen runner
 executions: `build-compiler`, `sanitizer`, and
 [`browser-packaging`](#browser-packaging-job) start independently; after
 `build-compiler`, two `test-linux-compiler` shard pairs, `native-coverage`,
-[`browser-toolchain`](#browser-toolchain-job), two
+[`browser-toolchain`](#browser-toolchain-job), three
 [`browser-stdlib`](#browser-stdlib-job) shards and five
 [`browser-playwright`](#browser-playwright-job) cells start in parallel.
 Both profiles still run Chromium, Firefox, and WebKit; the validation
@@ -207,14 +207,15 @@ Local reporting never uploads.
 ## `browser-toolchain` job
 
 The [browser target](browser-target.md)'s real-toolchain validation runs in
-three parallel jobs, each on its own four-vCPU runner with a 60-minute timeout,
+four parallel jobs, each on its own four-vCPU runner with a 60-minute timeout,
 separately from the compiler shards and from the stdlib and sanitizer jobs.
 `browser-toolchain` (`browser target real toolchain`) runs the toolchain,
 trace-map, trace-entry, and budget gate files and the loader, runner, and trace
-suites; the two [`browser-stdlib`](#browser-stdlib-job) shards run the browser
-core stdlib suite and the SDK, provider, image, protocol, bridge, scheduler,
-network, and stdlib gate files. The long-running budget fixtures stay with the
-JavaScript suites. No browser job depends on another or shares its prefix.
+suites; the three [`browser-stdlib`](#browser-stdlib-job) shards run the browser
+core stdlib suite, the playground bundle check, and the SDK, provider, image,
+protocol, bridge, scheduler, network, playground, and stdlib gate files. The
+long-running budget fixtures stay with the JavaScript suites. No browser job
+depends on another or shares its prefix.
 Each needs `build-compiler` and consumes the same prepared
 `titan-linux-prepared.tar.gz` artifact and `$GITHUB_PATH` setup as the compiler
 shards, so its validation prefix starts as the compiler SDK installed from
@@ -225,7 +226,7 @@ to write the record; the workflow hardcodes no fork revision. Pins live in
 `TITAN_WASI_SDK_ROOT`, `TITAN_BINARYEN_VERSION`, `TITAN_BINARYEN_SHA256`,
 `TITAN_BINARYEN_ROOT`, `TITAN_CHROME_VERSION`, `TITAN_CHROME_SHA256`,
 `TITAN_CHROME_ROOT`), and each job sets `permissions.id-token: write` for its
-own Codecov upload. All three jobs use the same seven setup stages after the
+own Codecov upload. All four jobs use the same seven setup stages after the
 disk-space step:
 
 1. **`wasi-sdk` and Binaryen.** `actions/cache@v4` restores `.wasi-sdk` and
@@ -404,8 +405,8 @@ browser SDK consumers.
 
 ## `browser-stdlib` job
 
-`browser-stdlib` (`browser SDK and core stdlib <shard>`) is a two-cell matrix.
-Both `sdk` and `scheduler` repeat steps 1–7 of the
+`browser-stdlib` (`browser SDK and core stdlib <shard>`) is a three-cell matrix.
+All three shards (`sdk`, `scheduler`, and `playground`) repeat steps 1–7 of the
 [`browser-toolchain` job](#browser-toolchain-job) on their own runner and
 prefix, with `fail-fast: false`. They use the pinned Chrome for Testing
 executable with its default renderer-memory limits and enabled sandbox; no
@@ -453,7 +454,8 @@ installed browser SDK and a Git checkout containing the pinned objects.
    | Shard | Spec files (`spec/`-relative) |
    | --- | --- |
    | `sdk` | `coder/browser_bridge_spec.lua`, `coder/browser_stdlib_gate_spec.lua`, `coder/browser_entry_gate_spec.lua`, `coder/browser_images_spec.lua`, `coder/browser_net_spec.lua`, `minicoro_spec.lua`, `coder/browser_fixtures_spec.lua`, `coder/browser_providers_spec.lua` |
-   | `scheduler` | `coder/browser_scheduler_spec.lua`, `coder/browser_incremental_spec.lua`, `browser_sdk_spec.lua`, `browser_isolation_spec.lua`, `coder/browser_stdlib_closure_spec.lua`, `coder/browser_protocol_spec.lua`, `playground_spec.lua` |
+   | `scheduler` | `coder/browser_scheduler_spec.lua`, `coder/browser_incremental_spec.lua`, `browser_isolation_spec.lua`, `coder/browser_stdlib_closure_spec.lua`, `coder/browser_protocol_spec.lua` |
+   | `playground` | `browser_sdk_spec.lua`, `playground_spec.lua` |
 
    The CI-contract spec requires these lists to cover the full gate exactly
    once, without overlap, and the core suite to run only in `sdk`. A missing
@@ -470,7 +472,7 @@ installed browser SDK and a Git checkout containing the pinned objects.
    stream/environment harness. The scheduler and network specs require every
    test of their owners that the status inventory names to have passed
    ([test evidence](browser-target.md#subset-parity-gate)).
-10. **Playground bundle (`scheduler` only).** With `WASI_SDK_PATH` and
+10. **Playground bundle (`playground` only).** With `WASI_SDK_PATH` and
     `BINARYEN_ROOT` set, `make playground-sdk PREFIX="$PREFIX"
     PLAYGROUND_OUT="$RUNNER_TEMP/playground"` builds the
     [playground bundle](playground-bundle.md) from the shard's validation
@@ -480,7 +482,7 @@ installed browser SDK and a Git checkout containing the pinned objects.
 11. **Browser SDK and stdlib compiler coverage.** Each shard runs the same
     report commands and uploads its own `luacov.codecov.out` with
     `name: browser-stdlib-${{ matrix.shard }}` and `flags: compiler`.
-    Codecov merges both with the other compiler uploads, so the real provider,
+    Codecov merges all three with the other compiler uploads, so the real provider,
     image, SDK, and executing-protocol paths that are pending in the
     toolchain-free shards are measured.
 12. **Failure logs.** On failure, `actions/upload-artifact` uploads each

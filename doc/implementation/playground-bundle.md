@@ -284,7 +284,7 @@ emitted C whose trace names its frames (with the browser toolchain), the
 and every refusal, with no SDK), a native `--no-source-records` build whose
 objects carry no record, and the recipe's refusal of directories it does not
 own. Its SDK cases pend without the browser toolchain and SDK and run in the
-[`browser-stdlib`](continuous-integration.md#browser-stdlib-job) scheduler
+[`browser-stdlib`](continuous-integration.md#browser-stdlib-job) playground
 shard, which also builds the bundle. `spec/driver_spec.lua` publishes lean
 worker objects from the records the coordinator carries, and
 `spec/titanc_parallel_spec.lua` checks the option's conflicts. `make

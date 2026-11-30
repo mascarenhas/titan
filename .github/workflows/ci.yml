@@ -814,9 +814,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Hosted file times plus the same-host init-gate speedup estimate:
-          # sdk ~21.2 minutes including its core suite, scheduler ~21.4 before
-          # its playground spec and bundle check were added (not yet measured).
+          # Measured hosted run times (including ~10 min setup/SDK): sdk ~46m
+          # (with core suite), scheduler ~41m, playground ~36m (with bundle).
           - shard: sdk
             stdlib-suite: true
             gate-specs: >-
@@ -833,10 +832,13 @@ jobs:
             gate-specs: >-
               spec/coder/browser_scheduler_spec.lua
               spec/coder/browser_incremental_spec.lua
-              spec/browser_sdk_spec.lua
               spec/browser_isolation_spec.lua
               spec/coder/browser_stdlib_closure_spec.lua
               spec/coder/browser_protocol_spec.lua
+          - shard: playground
+            stdlib-suite: false
+            gate-specs: >-
+              spec/browser_sdk_spec.lua
               spec/playground_spec.lua
     permissions:
       contents: read
@@ -1067,7 +1069,7 @@ jobs:
       # The bundle's own check (scripts/playground_smoke.mjs) drives the real
       # titanc.wasm adapter: operations, failure recovery and disposal.
       - name: Build and check the browser playground bundle
-        if: matrix.shard == 'scheduler'
+        if: matrix.shard == 'playground'
         run: |
           set -euo pipefail
           export WASI_SDK_PATH="$TITAN_WASI_SDK_ROOT" BINARYEN_ROOT="$TITAN_BINARYEN_ROOT"
