@@ -611,8 +611,8 @@ through [`create({ processes })`](browser-target.md#virtual-processes):
 - **Exit codes and signals:** Safe JavaScript integers returned by the virtual
   binary map directly to `ExitStatus.code` (with `-0` normalized to `0`);
   non-safe-integer or non-number returns become `1`. Returning `undefined`
-  exits with `{ code = 0, signal = nil, signal_number = 0 }`, unless a
-  cooperative signal arrived with no `onSignal` listener registered
+  exits with `{ code = 0, signal = nil, signal_number = 0 }`, unless the most
+  recent cooperative signal arrived while no `onSignal` handler was registered
   (`AbortSignal` listeners alone do not mark a signal handled), in which case
   the child exits with `{ code = 0, signal = name, signal_number = n }`.
   Throwing an error exits with `1`, except propagating the cooperative signal's
