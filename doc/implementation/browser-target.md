@@ -299,6 +299,7 @@ prefix`.
 | `sql` | `titan-browser-sql.mjs` | the `titan:sqlite3` transport and per-state lease ledger, embedded alongside `vfs` only when an image links `titan.sqlite3` |
 | `storage_worker` | `titan-storage-worker.mjs` | [the storage worker](#the-storage-worker) (`uwasi` OPFS and memory mirror and SQLite service host), published as `<stem>.worker.mjs` only when `vfs` is embedded |
 | `sqlite_service` | `titan-sqlite3-service.wasm` | the standalone SQLite service reactor (`sqlite3_service.c` + pinned SQLite amalgamation, no Lua or Titan runtime), published as `<stem>.sqlite3.wasm` only when `sql` is embedded |
+| `process` | `titan-browser-process.mjs` | [the browser virtual-process runtime](#the-browser-virtual-process-runtime) (`titanBrowserProcess`, `InputChannel`, `ProcessEntry`, and child Worker harness), embedded only when an image imports `env.titan_browser_process_linked` |
 | `runner` | `titan-browser-run` | the [runner](#the-runner)'s POSIX shell launcher (mode 0755) |
 | `runner_module` | `titan-browser-run.mjs` | the runner's supervisor |
 | `node_worker` | `titan-browser-node-worker.mjs` | the runner's Node worker |
@@ -403,7 +404,8 @@ WebAssembly build and image-runtime files are not part of this artifact.
 
 `browserlink.require_sdk(context, descriptor, install)` checks, in the order
 `runtime`, `factory`, `loader`, `runner`, `runner_module`, `node_worker`,
-`page`, `vfs`, `sql`, `storage_worker`, `sqlite_service`, `build_profile`, that
+`page`, `vfs`, `sql`, `storage_worker`, `sqlite_service`, `process`,
+`build_profile`, that
 each asset is a regular file that `context.io` can open and read (a bounded
 read of at most one byte). It executes nothing, reads no manifest, and does
 not require `lpeglabel`, `provider`, or `sdk_digests`: the initial provider
@@ -584,15 +586,20 @@ fields, which the gate's normalization leaves out of the comparison.
 
 `titan.os` composes its shared main with browser clock, environment, process,
 and stdio contributors. Calendar and locale code stays shared; environment
-and wall time use libc, `cwd`/`chdir`/`homedir`/`tmpdir` use `wasi-libc` and
-instance environment defaults, Task exit uses `async.request_exit`, and parent
-streams use SDK sources. Native host identity (`hostname`, `exepath`, `pid`,
-`ppid`), CPU time, processes, options, and signals are absent. The status
+and wall time use libc (`environment.browser.h` exposes `setenv`, `unsetenv`,
+and `extern char **environ;`), `cwd`/`chdir`/`homedir`/`tmpdir` use `wasi-libc`
+and instance environment defaults, Task exit uses `async.request_exit`, parent
+streams use SDK sources, and `spawn` / `Process` / `ExitStatus` / `SpawnConfig`
+/ `SpawnOption` / `with_*` run registered virtual binaries in dedicated Web
+Workers via `titan:process` (`0` runtime `.c` lines, `0` new `lua_*` calls).
+Native host identity (`hostname`, `exepath`, `pid`, `ppid`), CPU `clock`,
+`wait_signal`, `popen`, and `InputOutputStream` stay absent. The status
 inventory records those absences; `InputStream` and `OutputStream` hold
 browser-specific private fields and keep every public method. See
-[the browser owner](os-library.md#browser-parent-stream-owner). The complete
-shared `titan.io` facade imports that composition and adds no foreign boundary
-or target variant.
+[the browser owner](os-library.md#browser-parent-stream-owner) and
+[browser virtual processes](os-library.md#browser-virtual-processes). The
+complete shared `titan.io` facade imports that composition and adds no foreign
+boundary or target variant.
 
 `titan.fs` selects `titan/fs.browser.titan` (with declaration-only
 `titan/fs.browser.h`) and delivers 27 of 35 members over the instance's
@@ -970,7 +977,7 @@ inventory is the authority for each member.
 | `async` | yes, from its shared main and browser contributors | the libuv-typed `current_loop`, `await_with`, `await_cleanup_with`, `await_cancellable_with`, `await_cancellable`; the native-only `run_foreign`, `prepare_native_retirement`, `wait_external_native`, `prepare_external_wait`, `wait_external`, `wait_external_cleanup`, `version`, `receiver`, `send`, `Receiver`; and `ExternalWait:close`, `:wait`, `:wait_cleanup`, with `ExternalWait` and `Completion` type-only | `async.tests` (its portable contributors; the rest are `.native.titan` contributors), and the scheduler gate owner `async.browser_tests` driven by the scheduler spec | builds the nil-result caches, registers `titan:driver` in the owner state, and registers the bootstrap hook | none |
 | `timer` | yes, from its browser variant `titan/timer.browser.titan` | none | `timer.tests` (portable cases; the native-only ones are in `tests/timers.native.titan`), and the timer cases of `async.browser_tests` | none | none |
 | `io` | yes, from its complete shared source | none | `io.tests` (shared in-memory cases and browser parent-stream cases; captured-stdio printing is native-only); `os.browser_tests` for embedding-sensitive printing and line iteration | none | none |
-| `os` | yes, from its shared main and browser contributors | `clock`; `cwd`, `chdir`, `homedir`, `tmpdir`, `hostname`, `exepath`, `pid`, `ppid`; `spawn`, every `with_*` option, `popen`, `wait_signal`; `ExitStatus`, `SpawnConfig`, `SpawnOption`, `Process`, `InputOutputStream` | `os.tests` (portable calendar/environment cases and browser streams; host commands, CPU time, and forced time zones are native-only); `os.browser_tests` for embedding options and stream lifetimes | constructs stable parent facades and transfer-field descriptors; Stdio owners remain lazy | none |
+| `os` | yes, from its shared main and browser contributors (52 of 67 inventory rows implemented) | `clock`; `hostname`, `exepath`, `pid`, `ppid`; `popen`, `wait_signal`; `InputOutputStream` and its 7 methods (15 rows) | `os.tests` (portable calendar/environment/directory cases, browser SDK parent streams, and `tests/browser_process.browser.titan` covering `ExitStatus` and spawn validation; host identity, CPU time, and forced time zones are in its native contributors); `os.browser_tests` for embedding options, stream lifetimes, and `process-*` virtual-process cases; native `spawn`, `popen`, `wait_signal`, and native stream tests stay in native-only `os.process_tests` | constructs stable parent facades and transfer-field descriptors; Stdio owners remain lazy | none |
 | `lua` | yes, from its shared main and browser contributors | `dofile`, `Lua:run_async`, `Lua:run_async_from_loader` | `lua.tests` (portable loading, searcher, preload, synchronous state and browser stock-library cases) | none | none |
 | `http` | yes, from its shared main, `headers.titan`, `options.titan`, and the browser contributor `client.browser.titan` | `ClientResponse:take_upgrade`, `Exchange`, `Handler`, `Request`, `Response`, `Server`, `UpgradedStream`, `listen`, `listen_tls`, `request_upgrade_on` | `http.tests` (portable header, request-option, fail-fast validation and `lua.new()` refusal cases; socket, server and TLS contributors are `.native.titan`); `http.browser_tests` in the [live network harness](#the-live-browser-network-harness) | none | none |
 | `websocket` | yes, from its browser main `websocket.browser.titan`, the shared `types.titan` and `utf8.titan`, and the browser contributor `client.browser.titan` | `AcceptOptions`, `accept`, `Connection:ping`, `Connection:to_transfer_payload`, `Connection.from_transfer_payload`, `Connection.discard_transfer_payload` | `websocket.tests` (portable `DialOptions`, UTF-8 and fail-fast cases; socket, server and transfer contributors are `.native.titan`); `websocket.browser_tests` in the [live network harness](#the-live-browser-network-harness) | none | none |
@@ -1074,11 +1081,15 @@ and their portable cases, while target-selected contributors (such as
 contributor `drive.native.titan`.
 `io.tests` keeps captured-stdio printing in `printing.native.titan`, while
 its shared contributors cover in-memory Readers and `streams.browser.titan`
-covers parent-stream conversions and printing. `os.tests` keeps host commands,
-CPU clocks, and forced time zones in native contributors; shared cases cover
-portable calendars and environment mutations, and browser contributors cover
-SDK parent streams and target-specific libc behavior. `os.process_tests`
-remains native-only.
+covers parent-stream conversions and printing. `os.tests` keeps host identity
+(and its Lua-host `exepath` probe), CPU clocks, and forced time zones in
+native contributors; shared cases cover portable calendars, directories, and
+environment mutations, and browser contributors cover SDK parent streams,
+target-specific libc behavior, and `tests/browser_process.browser.titan`
+(`ExitStatus` and spawn validation). `os.browser_tests` owns
+embedding-sensitive streams and `process-*` virtual-process cases; native
+`spawn`, `popen`, `wait_signal`, and native process-stream cases remain in
+native-only `os.process_tests`.
 `lua.tests` keeps synchronous loading and independent-state cases shared,
 including transfer-policy, nominal, custom-hook and closure assertions run
 through both chunk and borrowed-Reader entry points. Native contributors own
@@ -2524,29 +2535,33 @@ plus optional `profile`, `link_extra_flags`, `before_commit`, `after_publish`,
    bytes, then write `<staged>.wasm`, `<staged>.wasm.map`, and
    `<staged>.wasm.trace`;
 8. inspect `inventory.imports` with `browserlink.storage(inventory.imports)` to
-   determine whether the linked Wasm imports the storage runtime: `"sql"` when
+   determine whether the linked Wasm imports the storage runtime (`"sql"` when
    it imports `env.titan_browser_sql_retire_sync`, `"vfs"` when it imports
    `env.titan_browser_vfs_linked` or `env.titan_browser_vfs_retire_sync`, or
-   `nil` otherwise. Read the installed `titan-wasm-factory.mjs` and
-   `titan-browser.mjs` (plus `titan-browser-vfs.mjs` and
-   `titan-storage-worker.mjs` for `"vfs"`, and `titan-browser-sql.mjs` and
-   `titan-sqlite3-service.wasm` for `"sql"`). Before writing companions,
-   verify ownership of any existing `<stem>.worker.mjs` (must begin with
-   Titan's `// Titan-Generated-Browser-Worker: <64-hex>` sentinel line via
-   `browserlink.generated_worker`) and `<stem>.sqlite3.wasm` (its SHA-256 must
-   match the digest embedded in the predecessor `<stem>.mjs` via
-   `browserlink.embedded_sqlite_digest`): a link refuses to overwrite an
+   `nil` otherwise) and with `browserlink.process(inventory.imports)` to
+   determine whether it imports `env.titan_browser_process_linked`. Read the
+   installed `titan-wasm-factory.mjs` and `titan-browser.mjs` (plus
+   `titan-browser-vfs.mjs` and `titan-storage-worker.mjs` for `"vfs"`,
+   `titan-browser-sql.mjs` and `titan-sqlite3-service.wasm` for `"sql"`, and
+   `titan-browser-process.mjs` when `browserlink.process` is true). Before
+   writing companions, verify ownership of any existing `<stem>.worker.mjs`
+   (must begin with Titan's `// Titan-Generated-Browser-Worker: <64-hex>`
+   sentinel line via `browserlink.generated_worker`) and `<stem>.sqlite3.wasm`
+   (its SHA-256 must match the digest embedded in the predecessor `<stem>.mjs`
+   via `browserlink.embedded_sqlite_digest`): a link refuses to overwrite an
    unowned file before touching any predecessor, and retires an owned stale
    companion when the new link no longer needs it. Stage any published
    companions (`worker_module` prepends the sentinel with the new image
    `identity`) and call `browserlink.embed(factory, loader, wasm_name,
-   identity, storage)` to emit `<staged>.mjs`: `embed` rewrites top-level
-   `export function NAME(` seams in the factory and any embedded storage
-   sources to plain `function NAME(`, removes the factory's trailing
-   `export default IDENT;`, encloses the loader, and installs the single
-   `export default function create(options)` wrapper binding `{identity, wasm,
-   directory}` (plus `storage`, `worker`, and, for `"sql"`, `sql` and
-   `sqlite: {wasm, sha256}`) with bundler-visible literal
+   identity, storage, process_source)` to emit `<staged>.mjs`: `embed` rewrites
+   top-level `export function NAME(` seams in the factory and any embedded
+   storage or process sources to plain `function NAME(`, removes the factory's
+   trailing `export default IDENT;`, encloses the loader, and installs the
+   single `export default function create(options)` wrapper binding `{identity,
+   wasm, directory}` (plus `storage`, `worker`, and, for `"sql"`, `sql` and
+   `sqlite: {wasm, sha256}`; and, when `process_source` is present,
+   `process: titanBrowserProcess, moduleUrl: import.meta.url`, with no separate
+   companion file published) with bundler-visible literal
    `new URL("<basename>.*", import.meta.url)` expressions (honoring caller
    `locateFile(name, directory)`). `directory` is
    `new URL('.', import.meta.url).href`, except that a module evaluated from an
@@ -2554,7 +2569,8 @@ plus optional `profile`, `link_extra_flags`, `before_commit`, `after_publish`,
    `data:` modules, which the playground builds from verified bytes) binds `''`
    when the caller supplies `locateFile`; without one, such a module still
    fails in `create`, since neither default URL can resolve. Factory, loader,
-   and storage asset digests participate in image and certificate identity.
+   storage, and process asset digests participate in image and certificate
+   identity.
    Then run `before_commit` (which invalidates the link record);
 9. validate that any existing destination in `{ <stem>.wasm.trace,
    <stem>.wasm.map, <stem>.wasm, <companions...>, <stem>.mjs }` is a regular
@@ -2647,9 +2663,11 @@ One generated `.mjs` serves pages, bundlers, and Node without external module
 imports. `browserlink.embed` concatenates the zero-dependency
 `titan-wasm-factory.mjs` (rewriting its named `export function NAME(` unit-test
 seams to plain `function NAME(` and stripping its trailing `export default`),
-any linked storage modules (`titan-browser-vfs.mjs`, and `titan-browser-sql.mjs`
-for `titan.sqlite3`, rewritten the same way), and `titan-browser.mjs`, then
-emits a single `export default function create(options)` wrapper. Node local
+any linked storage or process modules (`titan-browser-vfs.mjs`,
+`titan-browser-sql.mjs` for `titan.sqlite3`, and `titan-browser-process.mjs`
+for `os.spawn`/`titan.lua`, rewritten the same way), and `titan-browser.mjs`,
+then emits a single `export default function create(options)` wrapper. Node
+local
 file and `file:` URL reads inside `titan-wasm-factory.mjs` use
 `process.getBuiltinModule('node:fs')` directly, with no `import` declarations,
 dynamic `import()`, or `require()`. Page
@@ -2678,7 +2696,8 @@ browser image may contain. The maintainer reviews every change to it, as for the
 
 Every image has the `entry` class: programs, test images, and provider protocol
 probes, which all link Titan's launcher. An image that links the filesystem
-runtime adds the `vfs` class (and `sqlite3` when it links `titan.sqlite3`).
+runtime adds the `vfs` class (and `sqlite3` when it links `titan.sqlite3`); an
+image that links the virtual-process runtime adds the `process` class.
 `service:sqlite3` is never an image class: `make browser-sdk` checks the
 standalone `titan-sqlite3-service.wasm` reactor against exactly its 23
 `wasi_snapshot_preview1` rows via `check_service`. A repository test image
@@ -2689,6 +2708,7 @@ pass in an image that does not link that fixture:
 | --- | --- |
 | `vfs` | images that link the filesystem runtime (`titan.fs`, `titan.sqlite3`, `os.cwd`, `os.chdir`, or `titan.lua`): `env.titan_browser_vfs_linked`, `env.titan_browser_vfs_retire_sync`, and the `wasi_snapshot_preview1` filesystem calls served by `uwasi` |
 | `sqlite3` | images that link `titan.sqlite3` (always alongside `vfs`): `env.titan_browser_sql_retire_sync` |
+| `process` | images that link the browser virtual-process runtime (`os.spawn` or `titan.lua`): `env.titan_browser_process_linked` |
 | `service:sqlite3` | the SDK's standalone `titan-sqlite3-service.wasm` reactor (exact 23 WASI imports; never an image class) |
 | `fixture:controls` | `spec/fixtures/browser_runtime/fixture_controls.h`, the `TITAN_WASM_IMPORT` controls that several C helpers include |
 | `fixture:trace` | `spec/fixtures/browser_trace/trace_support.c` |
@@ -2744,13 +2764,13 @@ classes:
 
 | Where | Images and classes |
 | --- | --- |
-| `make titan-stdlib-browser-test`, after the closure check | `images/stdlib.wasm`: `entry,vfs,sqlite3` |
+| `make titan-stdlib-browser-test`, after the closure check | `images/stdlib.wasm`: `entry,vfs,sqlite3,process` |
 | `spec/browser/build-trace.lua` | the runtime, uncaught and async images: `entry,fixture:trace` (the degraded variants copy the runtime image's `.wasm`) |
-| `spec/browser/build-bridge.lua` | `bridge`: `entry,fixture:controls`; `public-states`: `entry,fixture:controls,vfs`; `counter`: `entry,fixture:click`; `durable`: `entry,vfs,sqlite3`; `initializer-failure`, `responsive`, and `stock-novfs`: `entry` |
-| `spec/browser/build-net.lua` | `http`: `entry,vfs`; `websocket`: `entry,fixture:net` |
-| `spec/browser/build-delivery.lua` | `hello`: `entry`; the chapter's complete application `app`: `entry,vfs` |
+| `spec/browser/build-bridge.lua` | `bridge`: `entry,fixture:controls`; `public-states`: `entry,fixture:controls,vfs,process`; `counter`: `entry,fixture:click`; `durable`: `entry,vfs,sqlite3,process`; `os-process`: `entry,vfs,process`; `initializer-failure`, `responsive`, and `stock-novfs`: `entry` |
+| `spec/browser/build-net.lua` | `http`: `entry,vfs,process`; `websocket`: `entry,fixture:net` |
+| `spec/browser/build-delivery.lua` | `hello`: `entry`; the chapter's complete application `app`: `entry,vfs,process` |
 | The [`browser-toolchain`](continuous-integration.md#browser-toolchain-job) runner and loader image steps | the runner images and `loader_names`: `entry`; `loader_app`, `fidelity`, and the optimized `loader_app` and `fidelity`: `entry,fixture:loader,fixture:controls` |
-| `spec/support/browser_toolchain.lua` `check_imports`, called by each spec's build | bridge spec: as `build-bridge.lua`; entry gate: the `gate.c` images `entry,fixture:gate,fixture:controls`, the `entry_lifetimes.c` image `entry,fixture:controls`; scheduler: the mini driver and the scheduler owner `entry,fixture:scheduler`, the others `entry`; images spec: `entry-close` `entry,fixture:images`, the other `entry-*`, `stdio-only`, `dynamic-guards`, and real-image cases `entry`; `browser_toolchain_spec`'s exnref image: `entry`; budget probes: `entry,fixture:budget`; the documented `hello` image of the documentation gate, the archive-only consumer of `browser_protocol_spec.lua`, and the stdlib gate, fixture and minicoro images: `entry` |
+| `spec/support/browser_toolchain.lua` `check_imports`, called by each spec's build | bridge spec: as `build-bridge.lua`; entry gate: the `gate.c` images `entry,fixture:gate,fixture:controls`, the `entry_lifetimes.c` image `entry,fixture:controls`; scheduler: `mini-driver` `entry,fixture:scheduler`, `scheduler` `entry,fixture:scheduler,vfs,process`, `os-streams` `entry,vfs,process`, `os-process-cli` `entry,process`, `stream-kinds` and `bootstrap` `entry`; images spec: `entry-close` `entry,fixture:images`, the other `entry-*`, `stdio-only`, `dynamic-guards`, and real-image cases `entry`; `browser_toolchain_spec`'s exnref image: `entry`; budget probes: `entry,fixture:budget`; stdlib gate: `init_fs` `entry,vfs`, `init_lua` `entry,vfs,process`, `init_sqlite3` `entry,vfs,sqlite3`, `init_lua_states` and `init_subset` `entry,vfs,sqlite3,process`, all others `entry`; the documented `hello` image of the documentation gate, the archive-only consumer of `browser_protocol_spec.lua`, and the fixture and minicoro images: `entry` |
 
 The trace-adapter units of the `browser-toolchain` job link
 `spec/fixtures/browser_trace_adapter/lifecycle.c` and `filter.c` directly with
@@ -2773,9 +2793,11 @@ uses them:
 * **Compiler marker (`coder/generate.lua`):** `coder._note_browser_storage`
   (called from `coder/calls.lua` and `coder/expressions.lua`) sets
   `tlcontext.browser_storage = true` whenever a browser unit calls or reads
-  `titan.os.cwd` or `titan.os.chdir`; `coder.generate` sets the same flag when
-  a browser unit has a top-level `import "titan.lua"`. When set, `coder.generate`
-  declares `TITAN_WASM_IMPORT("titan_browser_vfs_linked") int
+  `titan.os.cwd` or `titan.os.chdir` (and `tlcontext.browser_process = true`
+  when it references `titan.os.spawn`); `coder.generate` sets both flags when
+  a browser unit has a top-level `import "titan.lua"` (conservatively, because
+  Lua code can load `titan.os` dynamically). When `browser_storage` is set,
+  `coder.generate` declares `TITAN_WASM_IMPORT("titan_browser_vfs_linked") int
   titan_browser_vfs_linked(void);` and prepends
   `(void)titan_browser_vfs_linked();` to the unit's module initializer.
 * **`titan.fs` retirement import (`titan/fs.browser.h`):** `titan/fs.browser.titan`
@@ -2831,6 +2853,29 @@ It owns:
   reports `TITAN_BROWSER_DISPOSED_DIRTY` whenever unapplied guest ops,
   in-flight requests, unflushed durable writes, a latched writeback failure, or
   an active SQLite write transaction may have been lost.
+
+### The browser virtual-process runtime
+
+Virtual-process linking follows the same object-level caller-marker pattern as
+storage linking: whenever a browser unit references `titan.os.spawn` (from
+another module) or has a top-level `import "titan.lua"`, `coder.generate`
+declares `TITAN_WASM_IMPORT("titan_browser_process_linked") int
+titan_browser_process_linked(void);` and prepends
+`(void)titan_browser_process_linked();` to that unit's module initializer.
+Because the marker lives in the caller unit's `.o`, incremental builds and
+prebuilt archives preserve demand automatically while images that do not reach
+`os.spawn` or `titan.lua` link `0 B` of `titan-browser-process.mjs`.
+
+At link time `browserlink.process(inventory.imports)` checks for
+`env.titan_browser_process_linked`, embeds `titan-browser-process.mjs` into
+`<stem>.mjs`, and adds `process: titanBrowserProcess, moduleUrl:
+import.meta.url` to the image descriptor. No separate companion file is
+published: for module-URL entries, the host spawns `<stem>.mjs` itself as a
+dedicated module Worker (`new URL('#titan-os-process', image.moduleUrl)` in
+browsers, or `workerData: { titanOsProcess: true }` in Node `worker_threads`),
+and the embedded Worker half runs its harness when that guard matches. See
+[Browser virtual processes](os-library.md#browser-virtual-processes) and
+[Virtual-process host binding](browser-bridge.md#virtual-process-host-binding).
 
 ## The browser entrypoint
 
@@ -3892,14 +3937,23 @@ explicit `TITAN_NODE` before resolving their directories.
 
 `titan-browser-run.mjs` parses `[--engine node|chromium] [--timeout MS]
 [--grace MS] [--chrome PATH] [--cdp pipe|port] [--root DIR]
-[--imports FILE] [--allow-degraded-trace] [--js-test] FILE [-- ARG...]`.
-Defaults are Node, the CDP pipe, 30000 ms, and 1500 ms; the timeout is a
-positive and the grace a nonnegative safe integer. `--imports FILE` must name a
-regular `.mjs` file beneath `--root` (otherwise `--imports must name a regular
-.mjs file beneath --root`; `--probe` refuses `--imports`), whose default export
-is passed as `create({ imports })` for direct images (and exposed as
-`context.imports` to `--js-test` harnesses) on both Node and Chromium. Misuse
-prints `titan-browser-run: <detail>` and the usage to stderr and exits 2;
+[--allow-degraded-trace] [--imports FILE] [--processes FILE] [--js-test] FILE
+[-- ARG...]`. Defaults are Node, the CDP pipe, 30000 ms, and 1500 ms; the
+timeout is a positive and the grace a nonnegative safe integer. `--imports
+FILE` must name a regular `.mjs` file beneath `--root` (otherwise `--imports
+must name a regular .mjs file beneath --root`; `--probe` refuses `--imports`),
+whose default export is passed as `create({ imports })` for direct images (and
+exposed as `context.imports` to `--js-test` harnesses) on both Node and
+Chromium. `--processes FILE` likewise requires a regular `.mjs` file beneath
+`--root` (`--processes must name a regular .mjs file beneath --root`; refused
+with `--probe`) whose default export is a plain object mapping binary names to
+virtual-process entries (`normalizeProcessesManifest` in
+`titan-browser-page.mjs`), passed as `create({ processes })` for direct images
+and exposed as `context.processes` to `--js-test` harnesses; module specifiers
+resolve relative to `FILE` and are contained beneath `--root` (resolving
+symlinks and dangling symlinks up to 40 hops on Node and checking the served
+URL prefix on Chromium; escaping fails with `process path escapes --root`).
+Misuse prints `titan-browser-run: <detail>` and the usage to stderr and exits 2;
 `--help` prints the usage and `--version` prints `titan-browser-run: Titan
 0.6.3 browser runner (Node 26+)`, both to stderr with exit 0. `FILE` must be a
 regular `.mjs` file beneath the root, which defaults to its directory. Stdout
@@ -4606,6 +4660,12 @@ same texts.
   Chromium, the DOM click counter of synchronous C callbacks (`create({ imports })`
   and `context.table`) and the async driver's responsiveness page test
   (`responsive.mjs`) ([browser bridge runtime](browser-bridge.md#test-layers)).
+  `build-bridge.lua` also builds `images/os-process.mjs` (`os.browser_tests`,
+  `entry,vfs,process`) and stages `spec/browser/os-process.test.mjs`, which
+  `browser_scheduler_spec.lua` (Node and Chromium) and `browser-playwright`
+  (Chromium, Firefox, and WebKit, unisolated plus CSP `worker-src 'self'` and
+  `worker-src 'none'`) run alongside the `titan-browser-process.mjs` unit tests
+  in `spec/browser/vfs-unit.test.mjs`.
   `browser_bridge_spec.lua` also runs `environment.mjs` with the libc
   environment fixture under Node and Chromium, checking validation, empty
   defaults, UTF-8, mutation, and instance isolation.

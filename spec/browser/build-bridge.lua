@@ -48,19 +48,22 @@ for _, target in ipairs({
   {name="initializer-failure", owner="initializer_failure", tree=fixture, imports={"entry"}},
   -- integration.mjs's third image: public lua.new lifetimes, kept apart so the
   -- legacy bridge image stays without Lua's async owner driver. Importing
-  -- titan.lua links the filesystem runtime (D14).
+  -- titan.lua links the filesystem and process runtimes.
   {name="public-states", owner="browser.public_state_tests", testing=true,
     tree=path.join(repository, "spec/stdlib/titan"),
-    source=path.join(fixture, "independent_states.c"), wrap=true, imports={"entry", "fixture:controls", "vfs"}},
+    source=path.join(fixture, "independent_states.c"), wrap=true, imports={"entry", "fixture:controls", "vfs", "process"}},
   -- Page tests of their own images, which need a DOM: the click counter of
   -- synchronous callbacks and the async driver's responsiveness.
   {name="counter", owner="counter", tree=fixture, imports={"entry", "fixture:click"}},
   {name="responsive", owner="responsive", tree=fixture, imports={"entry"}},
   -- The real-browser durable storage gate (vfs-durable.test.mjs): its
-  -- scenario program links the filesystem and SQLite runtime, and the
-  -- stock-novfs control links none of it. Both run main in a Task.
-  {name="durable", owner="durable", tree=durable, bootstrap=true, imports={"entry", "vfs", "sqlite3"}},
+  -- scenario program links the filesystem, SQLite, and process (via titan.lua)
+  -- runtimes, and the stock-novfs control links none of them. Both run main in a Task.
+  {name="durable", owner="durable", tree=durable, bootstrap=true, imports={"entry", "vfs", "sqlite3", "process"}},
   {name="stock-novfs", owner="stock_novfs", tree=durable, bootstrap=true, imports={"entry"}},
+  -- The cross-engine Web Worker titan.os virtual-process gate (os-process.test.mjs).
+  {name="os-process", owner="os.browser_tests", tree=path.join(repository, "spec/stdlib/titan"),
+    imports={"entry", "vfs", "process"}},
 }) do
   -- The installed compiler links each image with this installation's
   -- profile, exactly as the portable trace builder does. No mock runtime is
@@ -102,6 +105,12 @@ end
 for _, name in ipairs({"bindings.mjs", "integration.mjs", "unhandled.mjs", "unhandled-result.mjs",
     "poison-retirement.mjs", "counter.mjs", "responsive.mjs"}) do
   write(path.join(output, name), read(path.join(fixture, name)))
+end
+write(path.join(output, "spec/browser/os-process.test.mjs"),
+  read(path.join(repository, "spec/browser/os-process.test.mjs")))
+for _, name in ipairs({"support.mjs", "os-process-bin.mjs", "os-process-custom-worker.mjs"}) do
+  write(path.join(output, "spec/fixtures/browser_scheduler/" .. name),
+    read(path.join(repository, "spec/fixtures/browser_scheduler/" .. name)))
 end
 -- The host imports of the fixtures' C sources, which the runner passes on.
 write(path.join(output, "fixture-imports.mjs"),

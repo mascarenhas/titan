@@ -67,8 +67,9 @@ const storage = compiler.emit_c({'main.titan': 'local lua = import "lua"\n\nfunc
   '  local state = lua.new()\n  state:close()\n  return 0\nend\n'}, 'fedcba9876543210'.repeat(4));
 assert.deepEqual(storage.diagnostics, []);
 assert.ok(storage.files['main.c'].includes('(void)titan_browser_vfs_linked();'));
+assert.ok(storage.files['main.c'].includes('(void)titan_browser_process_linked();'));
 for (const name of ['titan-browser-vfs.mjs', 'titan-browser-sql.mjs', 'titan-storage-worker.mjs',
-  'titan-sqlite3-service.wasm']) {
+  'titan-sqlite3-service.wasm', 'titan-browser-process.mjs']) {
   assert.ok((await asset(name)).length > 0, name);
 }
 

@@ -40,11 +40,11 @@ async function bounded(promise, milliseconds) {
 }
 const usage = "usage: titan-browser-run [--engine node|chromium] [--timeout MS] [--grace MS]\n" +
     "                         [--chrome PATH] [--cdp pipe|port] [--root DIR]\n" +
-    "                         [--allow-degraded-trace] [--imports FILE] [--js-test] FILE [-- ARG...]\n";
+    "                         [--allow-degraded-trace] [--imports FILE] [--processes FILE] [--js-test] FILE [-- ARG...]\n";
 
 function parse(argv) {
     const options = { engine: "node", timeout: 30000, grace: 1500, cdp: "pipe", args: [], jsTest: false };
-    const values = new Set(["engine", "timeout", "grace", "chrome", "cdp", "root", "imports"]);
+    const values = new Set(["engine", "timeout", "grace", "chrome", "cdp", "root", "imports", "processes"]);
     for (let index = 0; index < argv.length; index++) {
         const arg = argv[index];
         if (arg === "--") { options.args = argv.slice(index + 1); break; }
@@ -70,7 +70,7 @@ function parse(argv) {
         options[key] = Number(options[key]);
     }
     if (!options.help && !options.version && !options.probe && !options.file) throw new Error("FILE is required");
-    if (options.probe && (options.file || options.args.length || options.jsTest || options.imports)) throw new Error("--probe does not accept FILE, --imports or arguments");
+    if (options.probe && (options.file || options.args.length || options.jsTest || options.imports || options.processes)) throw new Error("--probe does not accept FILE, --imports, --processes or arguments");
     return options;
 }
 
@@ -647,8 +647,16 @@ async function main() {
         }
         imports = relative(root, module).split(sep).join("/");
     }
+    let processes;
+    if (options.processes !== undefined) {
+        const module = await realpath(resolve(options.processes));
+        if (!(await stat(module)).isFile() || !within(root, module) || !module.endsWith(".mjs")) {
+            throw new Error("--processes must name a regular .mjs file beneath --root");
+        }
+        processes = relative(root, module).split(sep).join("/");
+    }
     const config = { engine: options.engine, root, file: relative(root, file).split(sep).join("/"), args: options.args,
-        jsTest: options.jsTest, allowDegradedTrace: !!options.allowDegradedTrace, imports };
+        jsTest: options.jsTest, allowDegradedTrace: !!options.allowDegradedTrace, imports, processes };
     const monitor = new Monitor(options);
     const engine = options.engine === "node" ? new NodeEngine(monitor) : new ChromiumEngine(monitor, options, chrome);
     const interrupted = signal => monitor.fail("harness", `interrupted by ${signal}`);

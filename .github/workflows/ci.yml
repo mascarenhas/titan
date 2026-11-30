@@ -513,7 +513,7 @@ jobs:
           for installed in libtitan.a titan.a titan-browser.mjs titan-wasm-factory.mjs \
               titan-browser-run titan-browser-run.mjs \
               titan-browser-node-worker.mjs titan-browser-page.mjs \
-              titan-browser-vfs.mjs titan-browser-sql.mjs titan-storage-worker.mjs titan-sqlite3-service.wasm \
+              titan-browser-vfs.mjs titan-browser-sql.mjs titan-storage-worker.mjs titan-sqlite3-service.wasm titan-browser-process.mjs \
               titan-protobuf.mjs build-profile absent-modules sdk-digests; do
             test -f "$PREFIX/lib/titan-browser/0.6/$installed"
           done
@@ -814,9 +814,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Hosted file times plus the same-host init-gate speedup estimate:
-          # sdk ~21.2 minutes including its core suite, scheduler ~21.4 before
-          # its playground spec and bundle check were added (not yet measured).
+          # Measured hosted run times (including ~10 min setup/SDK): sdk ~46m
+          # (with core suite), scheduler ~41m, playground ~36m (with bundle).
           - shard: sdk
             stdlib-suite: true
             gate-specs: >-
@@ -833,10 +832,13 @@ jobs:
             gate-specs: >-
               spec/coder/browser_scheduler_spec.lua
               spec/coder/browser_incremental_spec.lua
-              spec/browser_sdk_spec.lua
               spec/browser_isolation_spec.lua
               spec/coder/browser_stdlib_closure_spec.lua
               spec/coder/browser_protocol_spec.lua
+          - shard: playground
+            stdlib-suite: false
+            gate-specs: >-
+              spec/browser_sdk_spec.lua
               spec/playground_spec.lua
     permissions:
       contents: read
@@ -1022,7 +1024,7 @@ jobs:
           for installed in libtitan.a titan.a titan-browser.mjs titan-wasm-factory.mjs \
               titan-browser-run titan-browser-run.mjs \
               titan-browser-node-worker.mjs titan-browser-page.mjs \
-              titan-browser-vfs.mjs titan-browser-sql.mjs titan-storage-worker.mjs titan-sqlite3-service.wasm \
+              titan-browser-vfs.mjs titan-browser-sql.mjs titan-storage-worker.mjs titan-sqlite3-service.wasm titan-browser-process.mjs \
               titan-protobuf.mjs build-profile analysis-target absent-modules sdk-digests; do
             test -f "$PREFIX/lib/titan-browser/0.6/$installed"
           done
@@ -1067,7 +1069,7 @@ jobs:
       # The bundle's own check (scripts/playground_smoke.mjs) drives the real
       # titanc.wasm adapter: operations, failure recovery and disposal.
       - name: Build and check the browser playground bundle
-        if: matrix.shard == 'scheduler'
+        if: matrix.shard == 'playground'
         run: |
           set -euo pipefail
           export WASI_SDK_PATH="$TITAN_WASI_SDK_ROOT" BINARYEN_ROOT="$TITAN_BINARYEN_ROOT"
@@ -1407,6 +1409,30 @@ jobs:
           TITAN_PLAYWRIGHT_TEST_ENGINES="${TITAN_TRACE_ENGINES// /,}" \
             "$TITAN_NODE" --test spec/browser/vfs-durable.test.mjs \
             2>&1 | tee "$RUNNER_TEMP/browser-playwright-durable.log"
+
+      - name: Run the Web Worker titan.os virtual-process and CSP gate on each managed engine
+        run: |
+          set -euo pipefail
+          read -ra engines <<< "$TITAN_TRACE_ENGINES"
+          csp_self="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; worker-src 'self'"
+          csp_none="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; worker-src 'none'"
+          for engine in "${engines[@]}"; do
+            "$TITAN_NODE" spec/browser/playwright-run.mjs \
+              --engine "$engine" --timeout 180000 --grace 2000 \
+              --sdk "$PREFIX/lib/titan-browser/0.6" --root "$TITAN_BRIDGE_OUTPUT" \
+              "$TITAN_BRIDGE_OUTPUT/spec/browser/os-process.test.mjs" -- images/os-process.mjs full \
+              2>&1 | tee "$RUNNER_TEMP/browser-playwright-os-process-$engine.log"
+            "$TITAN_NODE" spec/browser/playwright-run.mjs \
+              --engine "$engine" --timeout 180000 --grace 2000 --csp "$csp_self" \
+              --sdk "$PREFIX/lib/titan-browser/0.6" --root "$TITAN_BRIDGE_OUTPUT" \
+              "$TITAN_BRIDGE_OUTPUT/spec/browser/os-process.test.mjs" -- images/os-process.mjs full \
+              2>&1 | tee "$RUNNER_TEMP/browser-playwright-os-process-csp-self-$engine.log"
+            "$TITAN_NODE" spec/browser/playwright-run.mjs \
+              --engine "$engine" --timeout 180000 --grace 2000 --csp "$csp_none" \
+              --sdk "$PREFIX/lib/titan-browser/0.6" --root "$TITAN_BRIDGE_OUTPUT" \
+              "$TITAN_BRIDGE_OUTPUT/spec/browser/os-process.test.mjs" -- images/os-process.mjs csp-none \
+              2>&1 | tee "$RUNNER_TEMP/browser-playwright-os-process-csp-none-$engine.log"
+          done
 
       # The browser chapter's complete application, built by the commands its
       # section documents in this cell's profile, then served by the documented

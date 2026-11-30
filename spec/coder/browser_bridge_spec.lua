@@ -43,7 +43,7 @@ local function build(info, tree, module, name, is_test, c_source, wrap, cppflags
     -- runtime (D14).
     local classes = c_source and { "entry", "fixture:controls" } or
         module == "counter" and { "entry", "fixture:click" } or { "entry" }
-    if module == "browser.public_state_tests" then classes[#classes + 1] = "vfs" end
+    if module == "browser.public_state_tests" then classes[#classes + 1] = "vfs"; classes[#classes + 1] = "process" end
     toolchain.check_imports(image, classes)
     return "out/images/" .. name .. ".mjs"
 end

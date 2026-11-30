@@ -382,6 +382,7 @@ elseif action == "stage-runtime" then
     copy_file_atomic(browser_src .. "/titan-browser-vfs.mjs", assets.vfs, false)
     copy_file_atomic(browser_src .. "/titan-browser-sql.mjs", assets.sql, false)
     copy_file_atomic(browser_src .. "/titan-storage-worker.mjs", assets.storage_worker, false)
+    copy_file_atomic(browser_src .. "/titan-browser-process.mjs", assets.process, false)
     build_sqlite_service(descriptor, build_dir, repo_root, assets.sqlite_service)
     if platform.windows then
         for _, relative in ipairs(browserlink.windows_runner_files(driver.TITAN_LIBRARY_VERSION)) do
@@ -484,7 +485,7 @@ elseif action == "finalize" then
     end
     for _, key in ipairs({
         "runtime", "factory", "loader", "runner",
-        "runner_module", "node_worker", "page", "vfs", "sql", "storage_worker", "sqlite_service",
+        "runner_module", "node_worker", "page", "vfs", "sql", "storage_worker", "sqlite_service", "process",
         "build_profile", "lpeglabel", "provider",
     }) do
         local asset_path = assets[key]

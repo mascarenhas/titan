@@ -39,6 +39,23 @@ export function knownTrap(error) {
     return false;
 }
 
+export async function normalizeProcessesManifest(raw, resolveEntry) {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new Error("--processes module must default-export a plain object");
+    }
+    const out = Object.create(null);
+    for (const [name, entry] of Object.entries(raw)) {
+        if (typeof entry === "string" || entry instanceof URL) {
+            out[name] = await resolveEntry(entry);
+        } else if (entry !== null && typeof entry === "object" && entry.module !== undefined) {
+            out[name] = { ...entry, module: await resolveEntry(entry.module) };
+        } else {
+            out[name] = entry;
+        }
+    }
+    return out;
+}
+
 // Observation wraps the public image creator, never its private Wasm factory.
 // The loader poisons first and contains observer exceptions.
 export function observeImage(create, control, allowDegradedTrace = false) {
@@ -70,10 +87,12 @@ export async function execute(config, host) {
     // --imports names a module whose default export is create's `imports`.
     const imports = config.imports === undefined ? undefined : (await host.module(config.imports)).default;
     if (config.imports !== undefined && imports === undefined) throw new Error("--imports module must have a default export");
+    const processes = config.processes === undefined ? undefined : await host.processes(config.processes);
     const context = Object.freeze({
         engine: config.engine,
         args: Object.freeze([...config.args]),
         imports,
+        processes,
         image: async path => Object.freeze(await host.image(relativePath(path))),
         bytes: async path => new Uint8Array(await host.bytes(relativePath(path))),
         stdout, stderr,
@@ -105,7 +124,7 @@ export async function execute(config, host) {
         return;
     }
     const { create, locateFile } = await context.image(config.file);
-    const instance = create({ stdout, stderr, locateFile, imports, stdoutKind: config.stdoutKind, stderrKind: config.stderrKind });
+    const instance = create({ stdout, stderr, locateFile, imports, processes, stdoutKind: config.stdoutKind, stderrKind: config.stderrKind });
     try {
         try { await instance.initialize(); }
         catch (error) {
@@ -160,6 +179,17 @@ export async function startPage(config) {
         stderr: chunk => send({ type: "bytes", stream: "stderr", data: base64(chunk) }),
         control: send,
         module: path => import(url(path)),
+        async processes(path) {
+            const manifestUrl = url(path);
+            const mod = await import(manifestUrl);
+            return normalizeProcessesManifest(mod.default, specifier => {
+                if (specifier instanceof URL) specifier = specifier.href;
+                if (typeof specifier !== "string" || !specifier || specifier.includes("\0")) return specifier;
+                const resolved = new URL(specifier, manifestUrl).href;
+                if (!resolved.startsWith(config.root)) throw new Error("process path escapes --root");
+                return resolved;
+            });
+        },
         image(path) {
             if (!images.has(path)) images.set(path, import(url(path)).then(module => {
                 if (typeof module.default !== "function") throw new Error("image must export a default create function");

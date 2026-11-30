@@ -147,7 +147,7 @@ titan-stdlib-browser-test: ## Build one complete browser stdlib image, audit all
 	$(BROWSER_SDK_ENV) $(call make_shell_quote,$(TITAN_LUA)) -E scripts/check_browser_stdlib.lua closure \
 	  "$$compiler_dir" $(call make_shell_quote,$(TITAN_BROWSER_TEST_SDK)/titan.a) "$$build_dir/images/stdlib.wasm"; \
 	$(BROWSER_SDK_ENV) $(call make_shell_quote,$(TITAN_LUA)) -E scripts/check_browser_stdlib.lua imports \
-	  entry,vfs,sqlite3 "$$build_dir/images/stdlib.wasm"; \
+	  entry,vfs,sqlite3,process "$$build_dir/images/stdlib.wasm"; \
 	$(BROWSER_NATIVE_PARITY); \
 	filter=$(call make_shell_quote_value,TITAN_FILTER); \
 	overall=0; \

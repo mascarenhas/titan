@@ -190,7 +190,7 @@ local OUT_MARKER = ".playground-bundle"
 -- publish an image that links titan.fs, titan.sqlite3, os.cwd, os.chdir or
 -- titan.lua (`app.worker.mjs`, `app.sqlite3.wasm`).
 local STORAGE = { "titan-browser-vfs.mjs", "titan-browser-sql.mjs", "titan-storage-worker.mjs",
-    "titan-sqlite3-service.wasm" }
+    "titan-sqlite3-service.wasm", "titan-browser-process.mjs" }
 local BUNDLE = { ["titanc.wasm"] = "file", ["titanc.mjs"] = "file", ["stdlib_catalog.bin"] = "file",
     ["analysis-target"] = "file", ["absent-modules"] = "file", ["stdlib-sources.json"] = "file",
     ["titan.a"] = "file", ["libtitan.a"] = "file", ["libtitan-lpeglabel.a"] = "file", ["liblua.a"] = "file",

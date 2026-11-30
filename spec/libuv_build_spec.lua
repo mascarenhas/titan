@@ -6354,7 +6354,7 @@ printf '%s\n' "${schedule[@]}"
             end
             local playground_gate = named_step(browser_stdlib_job, "Build and check the browser playground bundle")
             for _, contract in ipairs({
-                "if: matrix.shard == 'scheduler'",
+                "if: matrix.shard == 'playground'",
                 'export WASI_SDK_PATH="$TITAN_WASI_SDK_ROOT" BINARYEN_ROOT="$TITAN_BINARYEN_ROOT"',
                 'make playground-sdk PREFIX="$PREFIX" PLAYGROUND_OUT="$RUNNER_TEMP/playground"',
             }) do
@@ -6394,10 +6394,12 @@ printf '%s\n' "${schedule[@]}"
                 { array = assert(stdlib_shards.scheduler), specs = {
                     "spec/coder/browser_scheduler_spec.lua",
                     "spec/coder/browser_incremental_spec.lua",
-                    "spec/browser_sdk_spec.lua",
                     "spec/browser_isolation_spec.lua",
                     "spec/coder/browser_stdlib_closure_spec.lua",
                     "spec/coder/browser_protocol_spec.lua",
+                } },
+                { array = assert(stdlib_shards.playground), specs = {
+                    "spec/browser_sdk_spec.lua",
                     "spec/playground_spec.lua",
                 } },
             }) do
@@ -6413,7 +6415,7 @@ printf '%s\n' "${schedule[@]}"
                 end
                 assert.is_nil(next(actual), "unexpected gate spec")
             end
-            stdlib_shards.sdk, stdlib_shards.scheduler = nil, nil
+            stdlib_shards.sdk, stdlib_shards.scheduler, stdlib_shards.playground = nil, nil, nil
             assert.is_nil(next(stdlib_shards), "unexpected browser stdlib shard")
             for _, contract in ipairs({
                 "browser-loader.log", "browser-guard.log",
@@ -6599,6 +6601,22 @@ printf '%s\n' "${schedule[@]}"
             local bridge_builder = read_file("spec/browser/build-bridge.lua")
             assert.truthy(bridge_builder:find(
                 '{name="public-states", owner="browser.public_state_tests", testing=true,', 1, true), bridge_builder)
+            assert.truthy(bridge_builder:find(
+                '{name="os-process", owner="os.browser_tests",', 1, true), bridge_builder)
+            local os_proc_gate = named_step(playwright_job,
+                "Run the Web Worker titan.os virtual-process and CSP gate on each managed engine")
+            assert.falsy(os_proc_gate:find("if:", 1, true), os_proc_gate)
+            for _, contract in ipairs({
+                'spec/browser/playwright-run.mjs',
+                'os-process.test.mjs',
+                'images/os-process.mjs full',
+                'images/os-process.mjs csp-none',
+                "worker-src 'self'",
+                "worker-src 'none'",
+                'browser-playwright-os-process-$engine.log',
+            }) do
+                assert.truthy(os_proc_gate:find(contract, 1, true), contract)
+            end
             local net_build = named_step(playwright_job,
                 "Build the live browser HTTP and WebSocket client fixtures")
             assert.falsy(net_build:find("if:", 1, true), net_build)

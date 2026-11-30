@@ -599,7 +599,8 @@ describe("playground compiler", function()
         local storage = { vfs = read(path.join(SDK, "titan-browser-vfs.mjs")),
             sql = read(path.join(SDK, "titan-browser-sql.mjs")),
             worker = read(path.join(SDK, "titan-storage-worker.mjs")),
-            sqlite = read(path.join(SDK, "titan-sqlite3-service.wasm")) }
+            sqlite = read(path.join(SDK, "titan-sqlite3-service.wasm")),
+            process = read(path.join(SDK, "titan-browser-process.mjs")) }
         local factory, loader = read(path.join(SDK, "titan-wasm-factory.mjs")), read(path.join(SDK, "titan-browser.mjs"))
         local emitted = service:emit_c({ ["main.titan"] = 'local io = import "io"\nlocal lua = import "lua"\n\n' ..
             'function main(args: {string}): integer\n  local state = lua.new()\n  state:close()\n' ..
@@ -612,7 +613,7 @@ describe("playground compiler", function()
         local image = assert(playground.build_trace(linked, identity, factory, loader, storage))
         assert.same({ { name = "app.worker.mjs", bytes = driver.browserlink.worker_module(storage.worker, identity) } },
             image.companions)
-        assert.truthy(image.mjs:find('storage: titanBrowserStorage, worker: "app.worker.mjs"});', 1, true))
+        assert.truthy(image.mjs:find('storage: titanBrowserStorage, worker: "app.worker.mjs",\n    process: titanBrowserProcess, moduleUrl: import.meta.url});', 1, true))
         assert.is_nil(image.mjs:find("titanBrowserSql", 1, true))
         publish(workspace, image)
         local runner = path.join(SDK, "titan-browser-run")

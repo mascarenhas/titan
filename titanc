@@ -930,7 +930,7 @@ if not args.compile_only and not args.print_ast then
         end
         if not browser_profile then exit(err) end
         for _, key in ipairs({ "runtime", "factory", "loader", "runner", "runner_module",
-                "node_worker", "page", "vfs", "sql", "storage_worker", "sqlite_service" }) do
+                "node_worker", "page", "vfs", "sql", "storage_worker", "sqlite_service", "process" }) do
             runtime[#runtime + 1] = browser_assets[key]
         end
         runtime[#runtime + 1] = resolver_context.target_descriptor.paths.liblua

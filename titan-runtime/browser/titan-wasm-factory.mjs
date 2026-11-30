@@ -858,7 +858,7 @@ async function instantiate(bridge) {
   const storage = bridge.storage?.imports(context, imports.wasi_snapshot_preview1);
   if (storage) imports.wasi_snapshot_preview1 = storage.wasi;
   imports.env = Object.assign(Object.create(null), imports.env, backend.imports(), bridgeImports(bridge),
-    calendarImports(context), storage?.env, {
+    calendarImports(context), storage?.env, bridge.processes?.imports(), {
       titan_browser_trace_capture: (out, capacity) => trace.capture(out, capacity),
       titan_browser_trace_symbolize: (record, base, baseBytes, symbol, symbolBytes, line) =>
         trace.symbolize(record, base, baseBytes, symbol, symbolBytes, line),

@@ -85,3 +85,747 @@ function tmpdir(): string
   end
   return directory
 end
+
+local const MODE_CAPTURE = 1
+local const MODE_PARENT = 2
+local const MODE_MERGED = 3
+
+--- Terminal child-process exit code and signal information.
+-- @field code Process exit code.
+-- @field signal Signal name when recognized, otherwise nil.
+-- @field signal_number Numeric terminating signal, or zero for an ordinary exit.
+-- @usage standard-library-os.md
+record ExitStatus
+  code: integer
+  signal: string?
+  signal_number: integer
+end
+
+-- Private process configuration and ownership stay compact records with plain
+-- local helpers (matching process.native.titan) so titan.os emits no unused
+-- bound-Lua method wrappers and stays well within the browser provider budget.
+local record ProcessConfig
+  stdin_mode: integer
+  stdout_mode: integer
+  stderr_mode: integer
+  const env_overrides: {string: string}
+  const env_keys: {string}
+  consumed: boolean
+end
+
+--- Opaque child-process configuration borrowed by SpawnOption callbacks.
+-- @usage standard-library-os.md
+record SpawnConfig
+  local const handle: ProcessConfig
+end
+
+--- Child-process option callback returning a native status code.
+-- @usage standard-library-os.md
+type SpawnOption = function (SpawnConfig): (integer)
+
+local record ProcessOwner
+  const runtime_epoch: integer
+  handle: browser.BrowserHandle?
+  listener: browser.BrowserRequest?
+  stdin_pipe: Stdio?
+  stdout_pipe: Stdio?
+  stderr_pipe: Stdio?
+  exited: boolean
+  exit_code: integer
+  exit_signal: string?
+  exit_signal_number: integer
+  waiter: async.Task?
+  wait_token: async.ResumeToken?
+  live_index: integer
+end
+
+--- Spawned process with independently owned optional captured streams.
+-- @field stdin Writable child stdin endpoint, or nil when inherited.
+-- @field stdout Readable child stdout endpoint, or nil when inherited.
+-- @field stderr Readable child stderr endpoint, possibly shared with stdout, or nil.
+-- @usage standard-library-os.md
+record Process
+  local const handle: ProcessOwner
+  stdin: OutputStream?
+  stdout: InputStream?
+  stderr: InputStream?
+end
+
+local process_binding: browser.BrowserHandle? = nil
+local current_runtime_epoch = 0
+local runtime_epoch_registered = false
+local live_owners: {ProcessOwner} = {}
+
+local function process_source(): browser.BrowserHandle
+  local opened? = process_binding
+  if opened == nil then
+    opened = browser.binding("titan:process")
+    process_binding = opened
+  end
+  return opened
+end
+
+local function process_runtime_active(owner: ProcessOwner): boolean
+  return runtime_epoch_registered and owner.runtime_epoch == current_runtime_epoch
+end
+
+local function validate_process(owner: ProcessOwner)
+  async.running()
+  if not process_runtime_active(owner) then
+    raise "Process belongs to a different async Runtime"
+  end
+end
+
+local function unlink_live_owner(owner: ProcessOwner)
+  const index = owner.live_index
+  if index <= 0 then return end
+  owner.live_index = 0
+  const last = #live_owners
+  if index ~= last then
+    const replacement = live_owners[last]
+    live_owners[index] = replacement
+    replacement.live_index = index
+  end
+  live_owners[last] = nil
+end
+
+local function process_release_host(self: ProcessOwner)
+  unlink_live_owner(self)
+  const listener? = self.listener
+  self.listener = nil
+  const handle? = self.handle
+  self.handle = nil
+  defer if handle ~= nil then handle:close() end
+  if listener ~= nil then listener:close() end
+end
+
+local function ensure_runtime_epoch(): integer
+  async.running()
+  if not runtime_epoch_registered then
+    current_runtime_epoch = current_runtime_epoch + 1
+    async.add_close_listener(function ()
+      runtime_epoch_registered = false
+      current_runtime_epoch = current_runtime_epoch + 1
+      const owners = live_owners
+      live_owners = {}
+      for index = 1, #owners do
+        const owner? = owners[index]
+        if owner ~= nil then
+          owner.live_index = 0
+          process_release_host(owner)
+        end
+      end
+    end)
+    runtime_epoch_registered = true
+  end
+  return current_runtime_epoch
+end
+
+local function contains_nul(text: string): boolean
+  return ffi.strlen(text) ~= (#text as foreign size_t)
+end
+
+local function signal_number(name: string): integer
+  if name == "hup" then return 1 end
+  if name == "int" then return 2 end
+  if name == "quit" then return 3 end
+  if name == "kill" then return 9 end
+  if name == "usr1" then return 10 end
+  if name == "usr2" then return 12 end
+  if name == "term" then return 15 end
+  return 0
+end
+
+local function validate_config(config: ProcessConfig): integer
+  async.running()
+  if config.consumed then return -ffi.EINVAL end
+  return 0
+end
+
+--- Capture child stdin as a writable parent endpoint.
+-- @param config Borrowed spawn configuration; pass this function as a SpawnOption.
+-- @return Zero on success or a negative native status code.
+-- @usage standard-library-os.md
+function with_stdin(config: SpawnConfig): integer
+  const status = validate_config(config.handle)
+  if status < 0 then return status end
+  config.handle.stdin_mode = MODE_CAPTURE
+  return 0
+end
+
+--- Capture child stdout as a readable parent endpoint.
+-- @param config Borrowed spawn configuration; pass this function as a SpawnOption.
+-- @return Zero on success or a negative native status code.
+-- @usage standard-library-os.md
+function with_stdout(config: SpawnConfig): integer
+  const status = validate_config(config.handle)
+  if status < 0 then return status end
+  if config.handle.stderr_mode == MODE_MERGED then
+    config.handle.stderr_mode = MODE_CAPTURE
+  end
+  config.handle.stdout_mode = MODE_CAPTURE
+  return 0
+end
+
+--- Capture child stderr as a readable parent endpoint.
+-- @param config Borrowed spawn configuration; pass this function as a SpawnOption.
+-- @return Zero on success or a negative native status code.
+-- @usage standard-library-os.md
+function with_stderr(config: SpawnConfig): integer
+  const status = validate_config(config.handle)
+  if status < 0 then return status end
+  if config.handle.stdout_mode == MODE_MERGED then
+    config.handle.stdout_mode = MODE_CAPTURE
+  end
+  config.handle.stderr_mode = MODE_CAPTURE
+  return 0
+end
+
+--- Let the child inherit the parent standard input.
+-- @param config Borrowed spawn configuration; pass this function as a SpawnOption.
+-- @return Zero on success or a negative native status code.
+-- @usage standard-library-os.md
+function with_parent_stdin(config: SpawnConfig): integer
+  const status = validate_config(config.handle)
+  if status < 0 then return status end
+  config.handle.stdin_mode = MODE_PARENT
+  return 0
+end
+
+--- Let the child inherit the parent standard output.
+-- @param config Borrowed spawn configuration; pass this function as a SpawnOption.
+-- @return Zero on success or a negative native status code.
+-- @usage standard-library-os.md
+function with_parent_stdout(config: SpawnConfig): integer
+  const status = validate_config(config.handle)
+  if status < 0 then return status end
+  if config.handle.stderr_mode == MODE_MERGED then
+    config.handle.stderr_mode = MODE_CAPTURE
+  end
+  config.handle.stdout_mode = MODE_PARENT
+  return 0
+end
+
+--- Let the child inherit the parent standard error.
+-- @param config Borrowed spawn configuration; pass this function as a SpawnOption.
+-- @return Zero on success or a negative native status code.
+-- @usage standard-library-os.md
+function with_parent_stderr(config: SpawnConfig): integer
+  const status = validate_config(config.handle)
+  if status < 0 then return status end
+  if config.handle.stdout_mode == MODE_MERGED then
+    config.handle.stdout_mode = MODE_CAPTURE
+  end
+  config.handle.stderr_mode = MODE_PARENT
+  return 0
+end
+
+--- Capture child stdout and stderr through one shared readable endpoint.
+-- @param config Borrowed spawn configuration; pass this function as a SpawnOption.
+-- @return Zero on success or a negative native status code.
+-- @usage standard-library-os.md
+function with_merged_output(config: SpawnConfig): integer
+  const status = validate_config(config.handle)
+  if status < 0 then return status end
+  config.handle.stdout_mode = MODE_MERGED
+  config.handle.stderr_mode = MODE_MERGED
+  return 0
+end
+
+--- Create a child-only environment override without changing the parent environment.
+-- @param name Environment variable name.
+-- @param contents Value inherited by the child instead of the parent value.
+-- @return SpawnOption applying the override.
+-- @usage standard-library-os.md
+function with_env(name: string, contents: string): SpawnOption
+  return function (config: SpawnConfig): integer
+    const state = config.handle
+    const status = validate_config(state)
+    if status < 0 then return status end
+    if #name == 0 or contains_nul(name) or contains_nul(contents) then
+      return -ffi.EINVAL
+    end
+    const bytes = name as foreign const *unsigned char
+    for index = 0, #name - 1 do
+      if bytes[index] == 61 then return -ffi.EINVAL end
+    end
+    if state.env_overrides[name] == nil then
+      state.env_keys[#state.env_keys + 1] = name
+    end
+    state.env_overrides[name] = contents
+    return 0
+  end
+end
+
+local function pack_strings_into(writer: string.StringWriter, items: {string}): integer
+  local count = 0
+  for index = 1, #items do
+    const item? = items[index]
+    if item ~= nil then
+      count = count + 1
+      writer:write(string.pack("<I4", #item))
+      writer:write(item)
+    end
+  end
+  return count
+end
+
+local function pack_strings(items: {string}): string
+  const writer = string.writer()
+  defer writer:close()
+  const count = pack_strings_into(writer, items)
+  return string.pack("<I4", count) .. writer:drain()
+end
+
+local function pack_environment_into(writer: string.StringWriter,
+                                     overrides: {string: string}, keys: {string}): integer
+  local count = 0
+  const envp = ffi.environ
+  if envp ~= nil then
+    local index = 0
+    while envp[index] ~= nil do
+      const entry = envp[index] as string
+      const eq? = string.find(entry, "=")
+      if eq ~= nil and overrides[string.sub(entry, 1, eq - 1)] == nil then
+        count = count + 1
+        writer:write(string.pack("<I4", #entry))
+        writer:write(entry)
+      end
+      index = index + 1
+    end
+  end
+  for pos = 1, #keys do
+    const name = keys[pos]
+    const contents? = overrides[name]
+    if contents ~= nil then
+      const pair = name .. "=" .. contents
+      count = count + 1
+      writer:write(string.pack("<I4", #pair))
+      writer:write(pair)
+    end
+  end
+  return count
+end
+
+local function pack_environment(overrides: {string: string}, keys: {string}): string
+  const writer = string.writer()
+  defer writer:close()
+  const count = pack_environment_into(writer, overrides, keys)
+  return string.pack("<I4", count) .. writer:drain()
+end
+
+local function spawn_cwd(): string
+  return cwd()
+catch
+  if error is async.OperationError then
+    const failure: async.OperationError = error
+    if failure.name == "ENOSYS" then return "/" end
+  end
+  raise
+end
+
+local function translate_spawn_error(message: string): async.OperationError
+  const prefix = string.sub(message, 1, 7)
+  if prefix == "ENOENT:" then
+    return make_error(ffi.ENOENT, "process.spawn", string.sub(message, 8))
+  elseif prefix == "EACCES:" then
+    return make_error(ffi.EACCES, "process.spawn", string.sub(message, 8))
+  elseif prefix == "EINVAL:" then
+    return make_error(ffi.EINVAL, "process.spawn", string.sub(message, 8))
+  elseif prefix == "ENOSYS:" then
+    return make_error(ffi.ENOSYS, "process.spawn", string.sub(message, 8))
+  end
+  return make_error(ffi.EIO, "process.spawn", message)
+end
+
+-- Single synchronous titan:process call boundary; unused trailing parameters
+-- pass Value.is_nil() so titan.os emits one variadic call site instead of seven.
+local function process_call(op: string, handle: browser.BrowserHandle,
+                            a: Value, b: Value, c: Value,
+                            operation: string?): boolean
+  const result = process_source():call(Value.is_string(op),
+    Value.is_handle(handle), a, b, c)
+  case result
+  when is_boolean(flag) then return flag
+  when is_handle(other) then other:close(); return false
+  else return false
+  end
+catch
+  if error is browser.BrowserError then
+    const failure: browser.BrowserError = error
+    const message = failure.message
+    failure:close()
+    if operation ~= nil then raise make_error(ffi.EIO, operation, message) end
+    return false
+  end
+  raise
+end
+
+local function abort_raw_handle(handle: browser.BrowserHandle)
+  defer handle:close()
+  process_call("abort", handle, Value.is_nil(), Value.is_nil(), Value.is_nil(), nil)
+end
+
+local function process_abort_unadopted(self: ProcessOwner)
+  unlink_live_owner(self)
+  const listener? = self.listener
+  self.listener = nil
+  const handle? = self.handle
+  self.handle = nil
+  defer if handle ~= nil then abort_raw_handle(handle) end
+  if listener ~= nil then listener:close() end
+end
+
+local function process_send_credit(self: ProcessOwner, stream_id: integer,
+                                   bytes: integer, frames: integer)
+  const handle? = self.handle
+  if handle == nil then return end
+  process_call("credit", handle, Value.is_integer(stream_id),
+    Value.is_integer(bytes), Value.is_integer(frames), nil)
+end
+
+local function process_send_rclose(self: ProcessOwner, stream_id: integer,
+                                   merged: boolean)
+  const handle? = self.handle
+  if handle == nil then return end
+  process_call("rclose", handle, Value.is_integer(stream_id),
+    Value.is_boolean(merged), Value.is_nil(), nil)
+end
+
+local function process_send_stdin_chunk(self: ProcessOwner, chunk: string): boolean
+  const handle? = self.handle
+  if handle == nil then return false end
+  return process_call("write", handle, Value.is_bytes(chunk),
+    Value.is_nil(), Value.is_nil(), nil)
+end
+
+local function process_send_stdin_eof(self: ProcessOwner)
+  const handle? = self.handle
+  if handle == nil then return end
+  process_call("in_eof", handle, Value.is_nil(), Value.is_nil(), Value.is_nil(), nil)
+end
+
+local function process_finish(self: ProcessOwner, code: integer,
+                              signal: string?, signum: integer)
+  if self.exited then return end
+  self.exited = true
+  self.exit_code = code
+  self.exit_signal = signal
+  self.exit_signal_number = signum
+  const stdin_pipe? = self.stdin_pipe
+  if stdin_pipe ~= nil then pipe_mark_peer_closed(stdin_pipe) end
+  const stdout_pipe? = self.stdout_pipe
+  if stdout_pipe ~= nil then pipe_mark_eof(stdout_pipe) end
+  const stderr_pipe? = self.stderr_pipe
+  if stderr_pipe ~= nil and stderr_pipe ~= stdout_pipe then pipe_mark_eof(stderr_pipe) end
+  process_release_host(self)
+  const waiter? = self.waiter
+  const token? = self.wait_token
+  if waiter ~= nil and token ~= nil then waiter:resume(token) end
+end
+
+local function decode_int(v: Value): integer
+  case v
+  when is_integer(number) then return number
+  when is_handle(other) then other:close(); return 0
+  else return 0
+  end
+end
+
+local function decode_optional_string(v: Value): string?
+  case v
+  when is_string(text) then return text
+  when is_handle(other) then other:close(); return nil
+  else return nil
+  end
+end
+
+local function process_on_event(self: ProcessOwner, ...: Value): Value
+  const kind? = decode_optional_string(...[1])
+  if kind == nil then return Value.is_nil() end
+  if kind == "data" then
+    const stream_id = decode_int(...[2])
+    case ...[3]
+    when is_bytes(chunk) then
+      if stream_id == 1 then
+        const pipe? = self.stdout_pipe
+        if pipe ~= nil then pipe_push_chunk(pipe, chunk) end
+      elseif stream_id == 2 then
+        const pipe? = self.stderr_pipe
+        if pipe ~= nil then pipe_push_chunk(pipe, chunk) end
+      end
+    when is_handle(other) then other:close()
+    else
+    end
+  elseif kind == "credit" then
+    const pipe? = self.stdin_pipe
+    if pipe ~= nil then
+      pipe_add_credit(pipe, decode_int(...[2]), decode_int(...[3]))
+    end
+  elseif kind == "in_closed" then
+    const pipe? = self.stdin_pipe
+    if pipe ~= nil then pipe_mark_peer_closed(pipe) end
+  elseif kind == "out_eof" then
+    const stream_id = decode_int(...[2])
+    if stream_id == 1 then
+      const pipe? = self.stdout_pipe
+      if pipe ~= nil then pipe_mark_eof(pipe) end
+    elseif stream_id == 2 then
+      const pipe? = self.stderr_pipe
+      if pipe ~= nil then pipe_mark_eof(pipe) end
+    end
+  elseif kind == "exit" then
+    process_finish(self, decode_int(...[2]),
+      decode_optional_string(...[3]), decode_int(...[4]))
+  end
+  return Value.is_nil()
+end
+
+local function apply_spawn_options(state: ProcessConfig, config: SpawnConfig,
+                                   ...: SpawnOption): integer
+  defer state.consumed = true
+  local status = 0
+  local option_index = 1
+  while status >= 0 and option_index <= #... do
+    const option = ...[option_index]
+    status = option(config)
+    option_index = option_index + 1
+  end
+  return status
+end
+
+local function start_spawn_handle(file: string, stdin_mode: integer,
+                                  stdout_mode: integer, stderr_mode: integer,
+                                  directory: string, packed_args: string,
+                                  packed_env: string): browser.BrowserHandle
+  local raw_handle: browser.BrowserHandle? = nil
+  local returned = false
+  local request: browser.BrowserRequest? = nil
+  local finished = false
+  defer do
+    finished = true
+    if request ~= nil then request:close() end
+    if not returned and raw_handle ~= nil then
+      const orphan = raw_handle
+      raw_handle = nil
+      abort_raw_handle(orphan)
+    end
+  end
+  const outcome = async.await<|nil, async.OperationError|>(function (resolve, reject, fatal)
+    const completed = function (...: Value): Value
+      case ...[1]
+      when is_handle(handle) then
+        if finished then
+          abort_raw_handle(handle)
+        else
+          raw_handle = handle
+          resolve(nil)
+        end
+      else
+        reject(make_error(ffi.EIO, "process.spawn", "browser process host did not return a handle"))
+      end
+      return Value.is_nil()
+    catch
+      fatal(error, traceback)
+      raise
+    end
+    const failed = function (...: Value): Value
+      const message? = browser.failure_text(...[1], ...[2])
+      reject(translate_spawn_error(message or "browser process spawn failed"))
+      return Value.is_nil()
+    catch
+      fatal(error, traceback)
+      raise
+    end
+    request = process_source():start(completed, failed,
+      Value.is_string("create"), Value.is_string(file),
+      Value.is_integer(stdin_mode), Value.is_integer(stdout_mode),
+      Value.is_integer(stderr_mode), Value.is_string(directory),
+      Value.is_bytes(packed_args), Value.is_bytes(packed_env))
+  catch
+    if not (error is browser.BrowserError) then raise end
+    const failure: browser.BrowserError = error
+    const message = failure.message
+    failure:close()
+    reject(translate_spawn_error(message))
+  end)
+  case outcome
+  when success() then
+  when error(failure) then raise failure
+  end
+  if raw_handle == nil then
+    raise make_error(ffi.EIO, "process.spawn", "browser process host did not return a handle")
+  end
+  returned = true
+  return raw_handle
+end
+
+local function attach_process_listener(created: ProcessOwner,
+                                       handle: browser.BrowserHandle): browser.BrowserRequest
+  return process_source():listen(
+    function (...: Value): Value return process_on_event(created, ...) end,
+    function (...: Value): Value
+      const _ = browser.failure_text(...[1], ...[2])
+      process_finish(created, 1, nil, 0)
+      return Value.is_nil()
+    end,
+    Value.is_string("attach"), Value.is_handle(handle))
+catch
+  if error is browser.BrowserError then
+    const failure: browser.BrowserError = error
+    const message = failure.message
+    failure:close()
+    raise make_error(ffi.EIO, "process.spawn", message)
+  end
+  raise
+end
+
+local function adopt_spawned_process(epoch: integer, raw_handle: browser.BrowserHandle,
+                                     stdin_mode: integer, stdout_mode: integer,
+                                     stderr_mode: integer): Process
+  local owner: ProcessOwner? = nil
+  local adopted = false
+  defer if not adopted then
+    if owner ~= nil then
+      process_abort_unadopted(owner)
+    else
+      abort_raw_handle(raw_handle)
+    end
+  end
+  const created = ProcessOwner(epoch, raw_handle, nil, nil, nil, nil, false, 0, nil, 0, nil, nil, 0)
+  owner = created
+  local input: OutputStream? = nil
+  if stdin_mode == MODE_CAPTURE then
+    const pipe = new_pipe_stdio(created, 0, false)
+    created.stdin_pipe = pipe
+    input = OutputStream { handle = pipe, parent_descriptor = -1 }
+  end
+  local output: InputStream? = nil
+  if stdout_mode == MODE_CAPTURE or stdout_mode == MODE_MERGED then
+    const merged = stdout_mode == MODE_MERGED
+    const pipe = new_pipe_stdio(created, 1, merged)
+    created.stdout_pipe = pipe
+    output = InputStream { handle = pipe, parent_descriptor = -1, excess = "" }
+  end
+  local diagnostics: InputStream? = nil
+  if stderr_mode == MODE_MERGED then
+    created.stderr_pipe = created.stdout_pipe
+    diagnostics = output
+  elseif stderr_mode == MODE_CAPTURE then
+    const pipe = new_pipe_stdio(created, 2, false)
+    created.stderr_pipe = pipe
+    diagnostics = InputStream { handle = pipe, parent_descriptor = -1, excess = "" }
+  end
+  created.listener = attach_process_listener(created, raw_handle)
+  const slot = #live_owners + 1
+  live_owners[slot] = created
+  created.live_index = slot
+  const proc = Process {
+    handle = created,
+    stdin = input,
+    stdout = output,
+    stderr = diagnostics,
+  }
+  adopted = true
+  return proc
+end
+
+--- Execute a child directly with explicit argv and optional stdio configuration.
+-- @param file Registered virtual-binary name.
+-- @param args Arguments excluding argv[0].
+-- @param ... SpawnOption callbacks; by default all three descriptors are captured.
+-- @return Process whose captured streams must be drained and closed by their owners.
+-- @usage standard-library-os.md
+function spawn(file: string, args: {string}, ...: SpawnOption): Process
+  async.running()
+  if async.is_closing() then
+    raise "cannot spawn a Process while async Runtime is shutting down"
+  end
+  const state = ProcessConfig(MODE_CAPTURE, MODE_CAPTURE, MODE_CAPTURE, {}, {}, false)
+  const config = SpawnConfig(state)
+  const status = apply_spawn_options(state, config, ...)
+  if status < 0 then
+    raise make_error(-status, "process.spawn.config")
+  end
+  const stdin_mode, stdout_mode, stderr_mode =
+    state.stdin_mode, state.stdout_mode, state.stderr_mode
+  if contains_nul(file) then
+    raise make_error(ffi.EINVAL, "process.spawn.file")
+  end
+  for index = 1, #args do
+    const arg? = args[index]
+    if arg ~= nil and contains_nul(arg) then
+      raise make_error(ffi.EINVAL, "process.spawn.argument")
+    end
+  end
+  const epoch = ensure_runtime_epoch()
+  const directory = spawn_cwd()
+  const packed_args = pack_strings(args)
+  const packed_env = pack_environment(state.env_overrides, state.env_keys)
+  const raw_handle = start_spawn_handle(file, stdin_mode, stdout_mode, stderr_mode,
+    directory, packed_args, packed_env)
+  return adopt_spawned_process(epoch, raw_handle, stdin_mode, stdout_mode, stderr_mode)
+end
+
+local function process_wait_exit(owner: ProcessOwner)
+  const task = async.running()
+  const token = async.ResumeToken("process.wait")
+  owner.waiter = task
+  owner.wait_token = token
+  const detach = function ()
+    if owner.waiter == task then
+      owner.waiter = nil
+      owner.wait_token = nil
+    end
+  end
+  defer detach()
+  while not owner.exited do
+    async.suspend(token, detach)
+  end
+end
+
+--- Wait for child termination without closing captured streams.
+-- @return Terminal exit status.
+-- @usage standard-library-os.md
+function Process:wait(): ExitStatus
+  const owner = self.handle
+  validate_process(owner)
+  async.checkpoint()
+  if not owner.exited then
+    if owner.waiter ~= nil then raise "Process already has a waiting Task" end
+    process_wait_exit(owner)
+  end
+  return ExitStatus {
+    code = owner.exit_code,
+    signal = owner.exit_signal,
+    signal_number = owner.exit_signal_number,
+  }
+end
+
+--- Send a signal to the child process.
+-- @param signal Supported signal name such as term.
+-- @usage standard-library-os.md
+function Process:kill(signal: string)
+  const owner = self.handle
+  validate_process(owner)
+  const signum = signal_number(signal)
+  if signum <= 0 then raise "unsupported process signal name '" .. signal .. "'" end
+  if owner.exited then raise "cannot signal an exited Process" end
+  const handle? = owner.handle
+  if handle == nil then raise "cannot signal an exited Process" end
+  const signalled = process_call("kill", handle,
+    Value.is_string(signal), Value.is_integer(signum), Value.is_nil(), "process.kill")
+  if not signalled then raise "cannot signal an exited Process" end
+end
+
+--- Query whether child termination has been observed.
+-- @return True while the process is running.
+-- @usage standard-library-os.md
+function Process:is_running(): boolean
+  const owner = self.handle
+  validate_process(owner)
+  if owner.exited then return false end
+  const handle? = owner.handle
+  if handle == nil then return false end
+  return process_call("is_running", handle, Value.is_nil(), Value.is_nil(), Value.is_nil(), nil)
+end

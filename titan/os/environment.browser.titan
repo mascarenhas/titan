@@ -1,3 +1,5 @@
+local async = import "async"
+local browser = import "browser"
 foreign import "stdlib.h"
 foreign import "errno.h"
 foreign import "environment.browser.h"
@@ -9,6 +11,10 @@ local function make_error(code: integer, operation: string,
                           detail: string?): async.OperationError
   if code == ffi.EINVAL then
     return async.OperationError(-code, "EINVAL", detail or "invalid argument", operation)
+  elseif code == ffi.ENOENT then
+    return async.OperationError(-code, "ENOENT", detail or "no such file or directory", operation)
+  elseif code == ffi.EACCES then
+    return async.OperationError(-code, "EACCES", detail or "permission denied", operation)
   elseif code == ffi.ENOSYS then
     return async.OperationError(-code, "ENOSYS", detail or "function not implemented", operation)
   elseif code == ffi.ENOTSUP then

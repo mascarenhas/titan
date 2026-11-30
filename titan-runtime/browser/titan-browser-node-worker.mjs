@@ -1,7 +1,7 @@
-import { readFile, realpath } from "node:fs/promises";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
-import { pathToFileURL } from "node:url";
-import { classify, execute, knownTrap, observeImage, reason, relativePath } from "./titan-browser-page.mjs";
+import { lstat, readFile, readlink, realpath } from "node:fs/promises";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { classify, execute, knownTrap, normalizeProcessesManifest, observeImage, reason, relativePath } from "./titan-browser-page.mjs";
 
 const control = message => process.send?.(message);
 const failure = (error, terminal = false) =>
@@ -35,6 +35,49 @@ async function run(config) {
         stderr: chunk => { process.stderr.write(Buffer.from(chunk)); },
         control,
         module: async path => import(pathToFileURL(await asset(path)).href),
+        async processes(path) {
+            const manifestFile = await asset(path);
+            const baseDir = dirname(manifestFile);
+            const mod = await import(pathToFileURL(manifestFile).href);
+            const containPath = async targetPath => {
+                let current = resolve(targetPath);
+                const tail = [];
+                let hops = 0;
+                while (true) {
+                    try {
+                        const real = await realpath(current);
+                        const finalPath = tail.length ? resolve(real, ...tail.reverse()) : real;
+                        const rel = relative(root, finalPath);
+                        if (isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep)) {
+                            throw new Error("process path escapes --root");
+                        }
+                        return finalPath;
+                    } catch (error) {
+                        if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+                        let isLink = false;
+                        try { isLink = (await lstat(current)).isSymbolicLink(); } catch { /* Missing segment. */ }
+                        if (isLink) {
+                            if (++hops > 40) throw new Error("process path escapes --root");
+                            current = resolve(dirname(current), await readlink(current));
+                            continue;
+                        }
+                        const parent = dirname(current);
+                        if (parent === current) throw new Error("process path escapes --root");
+                        tail.push(basename(current));
+                        current = parent;
+                    }
+                }
+            };
+            return normalizeProcessesManifest(mod.default, async specifier => {
+                if (specifier instanceof URL) specifier = specifier.href;
+                if (typeof specifier !== "string" || !specifier || specifier.includes("\0")) return specifier;
+                if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(specifier) && !specifier.startsWith("file:")) {
+                    throw new Error("process path escapes --root");
+                }
+                const targetPath = specifier.startsWith("file:") ? fileURLToPath(specifier) : resolve(baseDir, specifier);
+                return pathToFileURL(await containPath(targetPath)).href;
+            });
+        },
         image(path) {
             if (!images.has(path)) images.set(path, (async () => {
                 const file = await asset(path);

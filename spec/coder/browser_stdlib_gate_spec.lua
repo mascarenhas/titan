@@ -74,9 +74,11 @@ describe("browser stdlib initialization and byte fidelity gate", function()
         -- The images importing titan.fs or titan.lua link the filesystem
         -- runtime, and those importing titan.sqlite3 its SQL transport too (D14).
         local vfs = { "entry", "vfs" }
+        local vfs_proc = { "entry", "vfs", "process" }
         local sql = { "entry", "vfs", "sqlite3" }
-        local storage = { init_fs = vfs, init_lua = vfs, init_sqlite3 = sql,
-            init_lua_states = sql, init_subset = sql }
+        local sql_proc = { "entry", "vfs", "sqlite3", "process" }
+        local storage = { init_fs = vfs, init_lua = vfs_proc, init_sqlite3 = sql,
+            init_lua_states = sql_proc, init_subset = sql_proc }
         for _, name in ipairs(names) do
             toolchain.check_imports(workspace .. "/" .. image(name), storage[name] or { "entry" })
         end
