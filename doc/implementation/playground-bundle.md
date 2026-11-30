@@ -52,7 +52,7 @@ changed.
 | `headers.tar` | Two include roots, `lua` (the verified browser Lua headers) and `sdk` (`browsertarget.SDK_HEADERS`), as a deterministic ustar archive with relative names of at most 100 bytes and directory entries without a trailing slash. |
 | `link-plan.json` | `compile_flags`, `include_roots` and the program profile's `link_flags` and `optimizer_flags`, all from the real validated [descriptor](browser-target.md#the-descriptor). |
 | `titan-browser.mjs`, `titan-wasm-factory.mjs` | The SDK loader and factory `build_trace` embeds. |
-| `titan-browser-vfs.mjs`, `titan-browser-sql.mjs`, `titan-storage-worker.mjs`, `titan-sqlite3-service.wasm` | The SDK storage runtime assets `build_trace` embeds or publishes as `app.worker.mjs` and `app.sqlite3.wasm` when a playground program links the filesystem or SQLite. |
+| `titan-browser-vfs.mjs`, `titan-browser-sql.mjs`, `titan-storage-worker.mjs`, `titan-sqlite3-service.wasm`, `titan-browser-process.mjs` | The SDK storage and virtual-process runtime assets `build_trace` embeds (or publishes as `app.worker.mjs` and `app.sqlite3.wasm`) when a playground program links the filesystem, SQLite, or `os.spawn`/`titan.lua`. |
 | `LICENSE`, `THIRD_PARTY_NOTICES.md`, `LICENSES/` | Notices for every redistributed file (including `LICENSES/uwasi-LICENSE`). |
 
 `scripts/playground_sdk.lua` builds them in order:
@@ -231,7 +231,7 @@ misspelled target label is a diagnostic on its file.
 | `hover(files, cursor)` | In the module owning the cursor's file, the innermost checked node whose written name covers the byte offset: `{ at, signature, summary?, declaration? }`. |
 | `complete(files, cursor)` | `completion.prepare`, then, in the module owning the cursor's file, a private analysis context over the transformed snapshot: `{ replace, items }`. Inside an import string the host answers instead, as the [completion contract](completion.md) asks: every import spelling the parser maps to a loadable module, namely the other project modules as `name` and `name.titan`, and each SDK module by its canonical name and its standard shorthand (`driver.browser_analysis_modules`). A spelling `parser.normalize_import` maps to a different module is not offered, and modules absent from the target are not in the catalog. |
 | `emit_c(files, identity)` | An emit-only context rooted at `main`: `{ files, units, entry, diagnostics }`; language errors return diagnostics and no units. |
-| `build_trace(linked, identity, factory, loader, storage?)` | `browsertrace.dwarf_map`, `browserlink.image_inventory`, `browsertrace.rewrite`, `browserlink.storage`, and `browserlink.embed` on the optimized image (`app.wasm`), returning `{ mjs, wasm, trace, map, companions }` where `companions` holds `app.worker.mjs` (and `app.sqlite3.wasm` for SQLite) when linked. |
+| `build_trace(linked, identity, factory, loader, storage?)` | `browsertrace.dwarf_map`, `browserlink.image_inventory`, `browsertrace.rewrite`, `browserlink.storage`, `browserlink.process`, and `browserlink.embed` on the optimized image (`app.wasm`), returning `{ mjs, wasm, trace, map, companions }` where `companions` holds `app.worker.mjs` (and `app.sqlite3.wasm` for SQLite) when linked. |
 
 The private wire format is a little-endian `u32` count of `u32`-length-prefixed
 byte strings in both directions: the operation and its arguments (file maps as
@@ -239,9 +239,12 @@ path and contents pairs, offsets in decimal), then `ok` and a JSON result or
 `error` and a message. For `build_trace`, the four optional storage sources
 (`vfs`, `sql`, `worker`, `sqlite`) follow `loader` as all four or none (a
 partial tuple throws `TypeError` in `titanc.mjs` and errors in
-`operations.build_trace`); the reply's JSON result lists companion filenames
-and its trailing binary strings carry `mjs`, `wasm`, `trace`, `map`, and each
-companion's bytes in order.
+`operations.build_trace`), and an optional fifth `process` source (`string` or
+`Uint8Array`, padded with empty storage slots when passed without storage)
+supplies `titan-browser-process.mjs` when the linked image imports
+`env.titan_browser_process_linked`; the reply's JSON result lists companion
+filenames and its trailing binary strings carry `mjs`, `wasm`, `trace`, `map`,
+and each companion's bytes in order.
 
 `titan-runtime/playground/titanc.mjs` instantiates the module with exactly the
 WASI functions it imports (standard output and error and the clocks work;

@@ -102,7 +102,7 @@ each module by its short name; Lua loads the same module via `titan.<name>`.
 | [io](standard-library-io.md) | `"io"` | `"titan.io"` | Native & Browser | Shared `Reader`/`Writer`/`Closer` Interfaces, `print`, and ownership-safe `lines` iteration. |
 | [path](standard-library-path.md) | `"path"` | `"titan.path"` | Native & Browser | Lexical path joining, splitting, normalization, extensions, and Windows volumes. |
 | [fs](standard-library-fs.md) | `"fs"` | `"titan.fs"` | Native & Browser (subset) | Asynchronous binary files, metadata, directory operations, and `File` transfer; native adds filesystem watchers. |
-| [os](standard-library-os.md) | `"os"` | `"titan.os"` | Native & Browser (subset) | Time/dates, environment, directories, stdio streams, exit; native adds clocks, host identity, signals, and processes. |
+| [os](standard-library-os.md) | `"os"` | `"titan.os"` | Native & Browser (subset) | Time/dates, environment, directories, stdio streams, exit, and `spawn` processes (Web Worker virtual processes on the browser); native adds clocks, host identity, `wait_signal`, and `popen`. |
 
 #### Concurrency, Runtime, and Transfer
 

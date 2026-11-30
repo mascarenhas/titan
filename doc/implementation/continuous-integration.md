@@ -432,8 +432,9 @@ installed browser SDK and a Git checkout containing the pinned objects.
    output copied to `$RUNNER_TEMP/browser-stdlib.log`. It builds all
    twenty-three browser-portable owners into one validation-profile
    `images/stdlib.mjs` image, subject to the compiler's general Wasm byte bounds,
-   checks dependency closure and the image's `entry` imports against the
-   [import manifest](browser-target.md#import-manifest), applies the [subset parity
+   checks dependency closure and the image's `entry,vfs,sqlite3,process` imports
+   against the [import manifest](browser-target.md#import-manifest), applies
+   the [subset parity
    gate](browser-target.md#subset-parity-gate) to the fourteen shared
    modules, `async`, `timer`, `os`, `lua`, `http`, and `websocket`, then
    runs the image under Node and Chromium using the pinned `TITAN_NODE` and
@@ -536,7 +537,7 @@ cell has four vCPUs and a 60-minute timeout and runs after `build-compiler`:
    uncaught and async-bootstrap program images with the cell's installed
    `titanc` and stages the degraded-map variants, `trace.test.mjs`, and
    `manifest.json`. Like `build-bridge.lua`,
-   `build-net.lua` and `build-delivery.lua` (steps 7, 8, and 10), it checks each
+   `build-net.lua` and `build-delivery.lua` (steps 7, 8, and 11), it checks each
    image it builds against the [import manifest](browser-target.md#import-manifest)
    classes of the fixtures that image links.
 5. **Positive trace gate.** `"$TITAN_NODE" spec/browser/playwright-run.mjs --engine
@@ -569,9 +570,11 @@ cell has four vCPUs and a 60-minute timeout and runs after `build-compiler`:
    initializer image, the `browser.public_state_tests` image of public `lua.new`
    lifetimes (same C helper), the DOM click counter of synchronous C callbacks
    (`create({ imports })` with `context.table`), the async driver's
-   responsiveness program (`responsive.titan`), and the `durable` and
-   `stock-novfs` images for the durable storage gate. It stages those images
-   and the portable JavaScript fixtures in `out/browser/bridge-<profile>-<cell>`.
+   responsiveness program (`responsive.titan`), the `durable` and `stock-novfs`
+   images for the durable storage gate, and `os-process` (`os.browser_tests`,
+   `entry,vfs,process`) for the virtual-process gate. It stages those images
+   and the portable JavaScript fixtures (including `os-process.test.mjs`) in
+   `out/browser/bridge-<profile>-<cell>`.
    `integration.mjs` receives the
    first three images, and the negative scripts only the legacy bridge image.
    Each managed engine runs the full lifecycle, typed values, callbacks,
@@ -615,7 +618,16 @@ cell has four vCPUs and a 60-minute timeout and runs after `build-compiler`:
    over the `durable` and `stock-novfs` images from step 7 across each cell's
    managed engine (Chromium, Firefox, and WebKit), with output copied to
    `$RUNNER_TEMP/browser-playwright-durable.log`.
-10. **The complete application (all engines).** `lua -E
+10. **Web Worker `titan.os` virtual-process and CSP gate (all engines).** On
+   each cell's managed engine (Chromium, Firefox, and WebKit),
+   `playwright-run.mjs` runs `$TITAN_BRIDGE_OUTPUT/spec/browser/os-process.test.mjs`
+   against `images/os-process.mjs` in three passes: unisolated `full` (no
+   COOP/COEP), `full` under `--csp` with `worker-src 'self'`, and `csp-none`
+   under `--csp` with `worker-src 'none'`, logged to
+   `$RUNNER_TEMP/browser-playwright-os-process-<engine>.log`,
+   `$RUNNER_TEMP/browser-playwright-os-process-csp-self-<engine>.log`, and
+   `$RUNNER_TEMP/browser-playwright-os-process-csp-none-<engine>.log`.
+11. **The complete application (all engines).** `lua -E
    spec/browser/build-delivery.lua "$TITAN_DELIVERY_OUTPUT"`
    (`out/browser-delivery`, logged to
    `$RUNNER_TEMP/browser-playwright-delivery-build.log`) builds the browser
@@ -634,7 +646,7 @@ cell has four vCPUs and a 60-minute timeout and runs after `build-compiler`:
    --timeout 120000 --root "$TITAN_DELIVERY_OUTPUT" --js-test
    "$TITAN_DELIVERY_OUTPUT/dod.test.mjs"`
    (`$RUNNER_TEMP/browser-playwright-delivery-node.log`).
-11. **The browser chapter's examples (`chromium`, both profiles).** These two
+12. **The browser chapter's examples (`chromium`, both profiles).** These two
    cells install `vite@8.3.6` into `TITAN_VITE_ROOT` (`out/vite-tools`) with
    the pinned Node runtime. With `TITAN_REQUIRE_BROWSER_TOOLCHAIN=1`,
    `TITAN_REQUIRE_BROWSER_DEPLOYMENT=1`, and `TITAN_PROBE_CACHE_DISABLE=1`,
@@ -651,7 +663,7 @@ cell has four vCPUs and a 60-minute timeout and runs after `build-compiler`:
    page's `requireTrace: true`. Its output is
    `$RUNNER_TEMP/browser-playwright-docs.log`. Non-Chromium cells do not
    install an additional engine for this gate.
-12. **Production-only pins (`production` × `chromium` only).** With
+13. **Production-only pins (`production` × `chromium` only).** With
    `TITAN_REQUIRE_BROWSER_TOOLCHAIN=1` and `TITAN_PROBE_CACHE_DISABLE=1`,
    `"$PREFIX/bin/busted" -o gtest -v spec/coder/browser_images_spec.lua
    --filter="keeps frame flags on test owners" --filter="checks the linked
@@ -661,7 +673,7 @@ cell has four vCPUs and a 60-minute timeout and runs after `build-compiler`:
    cannot stand in for the frame-flags pin, so it is pending in every
    validation run, including the `browser-stdlib` job; the linked-image case
    runs there too, on a validation image.
-13. **Production trace gate on Node (same cell).** Node is the binding engine
+14. **Production trace gate on Node (same cell).** Node is the binding engine
    for the [browser C-call limit](browser-target.md#the-browser-c-call-limit),
    and the `browser-toolchain` job's Node gate runs a validation installation
    only. The cell's installed `titan-browser-run --engine node --timeout 300000
@@ -674,33 +686,33 @@ cell has four vCPUs and a 60-minute timeout and runs after `build-compiler`:
    (`$RUNNER_TEMP/browser-playwright-node-policy.log`),
    and the `--allow-degraded-trace ... -- --degraded` run covers the degraded
    rows (`$RUNNER_TEMP/browser-playwright-node-degraded.log`).
-14. **Engine records (`production` × `firefox` and `webkit`).** Recursion
-    depth is engine-specific, so these cells add their engine to the Node and
+15. **Engine records (`production` × `firefox` and `webkit`).** Recursion
+   depth is engine-specific, so these cells add their engine to the Node and
    Chromium records of [`browser-packaging`](#browser-packaging-job). With
    `WASI_SDK_PATH` and `BINARYEN_ROOT` set, `lua -E spec/browser/build-records.lua`
    builds the records programs with the cell's installation
    (`$RUNNER_TEMP/browser-playwright-records-build.log`), and `collect.mjs
-    --engines "$TITAN_TRACE_ENGINE" --measure memory,recursion` writes
-    `out/browser-records/records-<engine>.json`
-    (`$RUNNER_TEMP/browser-playwright-records.log`; [records](browser-target.md#records)).
-15. **Complete browser core stdlib suite (`validation` only, last).** With
-    `WASI_SDK_PATH` and `BINARYEN_ROOT` set, `make titan-stdlib-browser-test PREFIX="$PREFIX"
-    TITAN_BROWSER_TEST_ENGINES="$TITAN_TRACE_ENGINES"
-    TITAN_BROWSER_TEST_RUNNER="\"$TITAN_NODE\" spec/browser/playwright-run.mjs
-    --image --sdk \"$PREFIX/lib/titan-browser/0.6\""` builds the same single
-    stdlib image as `browser-stdlib`'s `sdk` shard and runs it on every
-    managed engine in the cell (`$RUNNER_TEMP/browser-playwright-stdlib.log`).
-    It runs last, so a failing case leaves every earlier gate's receipts.
-16. **Receipts.** On `always()`, `actions/upload-artifact` uploads
-    `${{ runner.temp }}/browser-playwright-*.log`,
-    `${{ runner.temp }}/browser-production-pins.log`,
-    `${{ env.TITAN_TRACE_OUTPUT }}`, `${{ env.TITAN_BRIDGE_OUTPUT }}`,
-    `${{ env.TITAN_NET_OUTPUT }}`, the complete application's
-    `delivery.json` and staged `browser-app/site`, and the stdlib suite's
-    per-engine `out/browser-stdlib/*.log` as
-    `browser-playwright-${{ matrix.profile }}-${{ matrix.engine }}` for seven
-    days. `production` cells also upload `out/browser-records/` as
-    `browser-records-playwright-${{ matrix.engine }}`.
+   --engines "$TITAN_TRACE_ENGINE" --measure memory,recursion` writes
+   `out/browser-records/records-<engine>.json`
+   (`$RUNNER_TEMP/browser-playwright-records.log`; [records](browser-target.md#records)).
+16. **Complete browser core stdlib suite (`validation` only, last).** With
+   `WASI_SDK_PATH` and `BINARYEN_ROOT` set, `make titan-stdlib-browser-test PREFIX="$PREFIX"
+   TITAN_BROWSER_TEST_ENGINES="$TITAN_TRACE_ENGINES"
+   TITAN_BROWSER_TEST_RUNNER="\"$TITAN_NODE\" spec/browser/playwright-run.mjs
+   --image --sdk \"$PREFIX/lib/titan-browser/0.6\""` builds the same single
+   stdlib image as `browser-stdlib`'s `sdk` shard and runs it on every
+   managed engine in the cell (`$RUNNER_TEMP/browser-playwright-stdlib.log`).
+   It runs last, so a failing case leaves every earlier gate's receipts.
+17. **Receipts.** On `always()`, `actions/upload-artifact` uploads
+   `${{ runner.temp }}/browser-playwright-*.log`,
+   `${{ runner.temp }}/browser-production-pins.log`,
+   `${{ env.TITAN_TRACE_OUTPUT }}`, `${{ env.TITAN_BRIDGE_OUTPUT }}`,
+   `${{ env.TITAN_NET_OUTPUT }}`, the complete application's
+   `delivery.json` and staged `browser-app/site`, and the stdlib suite's
+   per-engine `out/browser-stdlib/*.log` as
+   `browser-playwright-${{ matrix.profile }}-${{ matrix.engine }}` for seven
+   days. `production` cells also upload `out/browser-records/` as
+   `browser-records-playwright-${{ matrix.engine }}`.
 
 ## `browser-packaging` job
 

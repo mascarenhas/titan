@@ -404,6 +404,7 @@ should use [`timer`](standard-library-timer.md#on-the-browser),
 | `titan:stdio` | `call(is_string(name))` | Returns declared `stdinKind`/`stdoutKind`/`stderrKind`, or `is_nil()`. |
 | `titan:fetch` | `call` (`has-cache`, `new`, `close`); `start` (`open`, `read`) | Host `fetch` session with `AbortController`, NUL-delimited header pack, and streamed body chunks. |
 | `titan:websocket` | `listen` (`connect`); `call` (`take`, `buffered`, `send`, `close`) | Host `WebSocket` lifecycle (`open`, `text`, `binary`, `close`), message extraction, and send/close. |
+| `titan:process` | `start` (`create`); `listen` (`attach`); `call` (`write`, `in_eof`, `credit`, `rclose`, `is_running`, `kill`, `abort`) | Browser virtual-process runtime (`create({ processes })`), present only when the image links `os.spawn` or `lua`. |
 
 Output requests have no host cancellation: cancelling or closing withdraws
 callbacks without cancelling already-admitted bytes

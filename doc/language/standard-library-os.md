@@ -10,7 +10,8 @@ table.
 **Target availability:** Native (complete on Linux and macOS; Windows omits
 `"usr1"`/`"usr2"` signals and TCP parent streams) & Browser (subset: calendars,
 wall time, locale, instance environment, `cwd`/`chdir`/`homedir`/`tmpdir`, Task
-`exit`, and embedding parent streams; see [On the browser](#on-the-browser)).
+`exit`, embedding parent streams, and Web Worker virtual processes via
+`os.spawn`; see [On the browser](#on-the-browser)).
 
 ## Example
 
@@ -239,7 +240,9 @@ function Process:kill(signal: string)
 function Process:is_running(): boolean
 ```
 
-Native-only.
+Available on both native and browser targets. On the browser, `spawn` runs
+registered virtual binaries in isolated Web Workers; see
+[Browser virtual processes](#browser-virtual-processes).
 
 ### Spawn configuration
 
@@ -264,9 +267,10 @@ earlier ones:
   entries for the same name win; empty values are kept; empty names or names
   containing `=` or NUL raise).
 
-If child creation succeeds but post-spawn setup fails, `spawn` closes captured
-streams, sends `SIGTERM` (escalating to `SIGKILL` after 30 seconds), waits for
-the child to exit, and rethrows the original error.
+On native targets, if child creation succeeds but post-spawn setup fails,
+`spawn` closes captured streams, sends `SIGTERM` (escalating to `SIGKILL` after
+30 seconds), waits for the child to exit, and rethrows the original error. On
+the browser, an aborted or failed startup terminates the Worker immediately.
 
 ### Process lifecycle
 
@@ -462,13 +466,15 @@ function OutputStream.discard_transfer_payload(payload: string): integer
 [`TransferValue`](async-io.md#transfer-values) handoff across Lua states under
 the [shared manual-handoff rules](standard-library-transfer.md#shared-manual-handoff-rules):
 
-- **Captured child pipes:** `to_transfer_payload()` synchronously detaches an
-  idle captured pipe (preserving excess bytes, queued chunks, and EOF/error
-  state) for adoption by another state's active, nonclosing Runtime. Pending
-  reads (including Windows overlapped background reads), waiting readers, or
-  accepted writes are rejected before detaching. After detachment, source reads
-  return `nil` and source writes raise. The owning `Process` stays in the
-  originating Runtime, which must stay alive to reap the child.
+- **Captured child pipes:** On native targets, `to_transfer_payload()`
+  synchronously detaches an idle captured pipe (preserving excess bytes, queued
+  chunks, and EOF/error state) for adoption by another state's active,
+  nonclosing Runtime. Pending reads (including Windows overlapped background
+  reads), waiting readers, or accepted writes are rejected before detaching.
+  After detachment, source reads return `nil` and source writes raise. The
+  owning `Process` stays in the originating Runtime, which must stay alive to
+  reap the child. On the browser target, captured process pipes cannot be
+  transferred (`to_transfer_payload()` raises).
 - **Parent `stdin`/`stdout`/`stderr` facades:** Unused facades copy their
   descriptor identity (leaving the source usable) and resolve a fresh owner in
   the destination Runtime. Started `os.stdin` reads and pending `os.stdout` /
@@ -512,11 +518,12 @@ the module interface rather than raising stubs):
 | `getenv`, `setenv`, `unsetenv` | Available in the instance's isolated environment. |
 | `cwd`, `chdir`, `homedir`, `tmpdir` | Available (`cwd`/`chdir` use the browser VFS; `homedir` defaults to `"/home"`, `tmpdir` to `"/tmp"`). |
 | `exit` | Available inside an async Task. |
-| `InputStream`, `OutputStream`, `stdin`, `stdout`, `stderr` | Available as [Browser parent streams](#browser-parent-streams). |
+| `InputStream`, `OutputStream`, `stdin`, `stdout`, `stderr` | Available as [Browser parent streams](#browser-parent-streams) and captured process pipes. |
+| `spawn`, `Process` (`wait`, `kill`, `is_running`), `ExitStatus` (`ExitStatus.new`), `SpawnConfig`, `SpawnOption`, `with_*` | Available as [Browser virtual processes](#browser-virtual-processes). |
 | `clock` | Absent. |
 | `hostname`, `exepath`, `pid`, `ppid` | Absent. |
-| `spawn`, `popen`, `with_*`, `wait_signal` | Absent. |
-| `ExitStatus`, `SpawnConfig`, `SpawnOption`, `Process`, `InputOutputStream` | Absent. |
+| `wait_signal` | Absent. |
+| `popen`, `InputOutputStream` | Absent. |
 
 - **Instance environment:** `create({ env })` seeds the instance's environment
   map (empty by default, including `HOME` and `USER`). Mutations affect only
@@ -569,3 +576,53 @@ require an async Task except `close()`, which is an idempotent no-op.
   identity and enforce the same refusal rules (started `stdin` read, pending
   output write/shutdown). Explicit instance disposal delivers sticky
   `"instance disposed"` cancellation to waiting writers.
+
+### Browser virtual processes
+
+On the browser target, `os.spawn` runs registered virtual binaries inside
+dedicated Web Workers (or `node:worker_threads` under Node 26+) registered
+through [`create({ processes })`](browser-target.md#virtual-processes):
+
+- **Binary lookup and options:** `file` must name an entry in the instance's
+  `processes` map; unregistered names raise `async.OperationError` (`ENOENT`,
+  `process.spawn`). `with_stdin`, `with_stdout`, `with_stderr`,
+  `with_parent_stdin`, `with_parent_stdout`, `with_parent_stderr`,
+  `with_merged_output`, and `with_env` behave as on native targets.
+- **Working directory (`cwd`):** `spawn` snapshots the current working
+  directory with `os.cwd()`. When the browser filesystem runtime is not linked
+  and `os.cwd()` raises `async.OperationError` with `name == "ENOSYS"`,
+  `spawn` passes `"/"` to the child instead; any other `os.cwd()` error
+  propagates.
+- **Strict UTF-8 and NUL validation:** `file`, `args`, and `with_env` names and
+  values reject embedded NUL bytes (`EINVAL` with `process.spawn.file`,
+  `process.spawn.argument`, or `process.spawn.config`, which also rejects empty
+  variable names and `=` in names). Arguments and inherited or overridden
+  environment strings must be valid UTF-8 (`EINVAL`, `process.spawn`); a
+  leading UTF-8 BOM (`U+FEFF`) is preserved verbatim.
+- **Captured and inherited streams:** Captured child endpoints report
+  `kind() == "pipe"` and `is_tty() == false`, reject `shutdown()` with
+  `ENOTSUP` (`stdio.shutdown`), and reject `to_transfer_payload()`.
+  `with_merged_output` connects `stdout` and `stderr` to one shared
+  `InputStream`. `with_parent_stdin` shares the embedding `stdin` source with
+  parent `os.stdin` in FIFO order without discarding unread byte remainders;
+  `with_parent_stdout` and `with_parent_stderr` forward chunks to the embedding
+  output sinks with backpressure and never close the parent sinks when the
+  child exits.
+- **Exit codes and signals:** Safe JavaScript integers returned by the virtual
+  binary map directly to `ExitStatus.code` (with `-0` normalized to `0`);
+  non-safe-integer or non-number returns become `1`. Returning `undefined`
+  exits with `0` unless an unhandled cooperative signal arrived; throwing an
+  error exits with `1`, except propagating the cooperative signal's
+  `AbortError` reports `{ code = 0, signal, signal_number }`. `Process:kill`
+  supports `"hup"`, `"int"`, `"quit"`, `"term"`, `"usr1"`, `"usr2"` (delivered
+  cooperatively via `onSignal` and `AbortSignal`), and `"kill"` (unconditional
+  `worker.terminate()`, reporting `code == 0`, `signal == "kill"`,
+  `signal_number == 9`).
+- **CSP and startup failures:** Blocked Worker creation raises
+  `async.OperationError` (`EACCES` or `EIO`, `process.spawn`); see
+  [Content Security Policy](browser-target.md#virtual-processes).
+- **Lifetimes:** `Process:wait()`, `Process:kill()`, and `Process:is_running()`
+  require an active async Task in the owning Runtime. Async Runtime shutdown
+  detaches host listeners without terminating live Workers; instance disposal
+  (`dispose()` and `dispose({ force: true })`) terminates all remaining
+  Workers.

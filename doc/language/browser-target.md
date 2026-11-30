@@ -286,7 +286,7 @@ Browser Lua, Titan's runtime, generated C, and authored C helpers all compile an
 | `libtitan.a`, `libtitan-lpeglabel.a` | Browser runtime and LPegLabel archives |
 | `titan.a` | The 23-module [browser standard library](#the-browser-standard-library) archive |
 | `titan-browser.mjs`, `titan-wasm-factory.mjs` | Embedded loader and zero-dependency WebAssembly factory (inlined into each `<stem>.mjs`, not copied separately to pages) |
-| `titan-browser-vfs.mjs`, `titan-browser-sql.mjs` | Embedded browser filesystem and SQLite transport modules (inlined into `<stem>.mjs` only when linked) |
+| `titan-browser-vfs.mjs`, `titan-browser-sql.mjs`, `titan-browser-process.mjs` | Embedded browser filesystem, SQLite transport, and virtual-process runtime modules (inlined into `<stem>.mjs` only when linked) |
 | `titan-storage-worker.mjs`, `titan-sqlite3-service.wasm` | Storage worker and standalone SQLite service Wasm reactor (copied beside `<stem>.mjs` as `<stem>.worker.mjs` and `<stem>.sqlite3.wasm` only when linked) |
 | `titan-protobuf.mjs` | Standalone JavaScript peer for typed `protobuf` record exchange |
 | `titan-browser-run`, `titan-browser-run.mjs`, `titan-browser-page.mjs`, `titan-browser-node-worker.mjs` | Command-line runner for Node and Chromium |
@@ -369,7 +369,7 @@ All async methods (`initialize`, `run`, `call`, `callTask`, `drain`, `dispose`) 
 - **`callTask(callable, args = [], { signal } = {})`** (or `callable.callTask(...)`) — Runs a callable as an `async.Task` ([Task-form calls](#task-form-calls)).
 - **`notify(callable, ...args)`** — Synchronously snapshots arguments and enqueues a notification without entering Wasm; throws `TypeError` or `TitanBrowserError` immediately on invalid arguments or state.
 - **`drain(): Promise<void>`** — Delivers one detached FIFO batch of queued notifications. Handler failures report through `onNotificationError` without skipping remaining notifications.
-- **`dispose(options = {}): Promise<void>`** — Closes admission immediately, cancels active Tasks (if an `async` Runtime is active), retires host requests, runs Lua finalizers, flushes output and durable mounts, stops any storage worker, and releases the instance permanently. Pass `{ force: true }` to terminate the storage worker immediately without waiting for in-flight durable writes or SQLite work (see [Filesystem and durable storage](#filesystem-and-durable-storage)).
+- **`dispose(options = {}): Promise<void>`** — Closes admission immediately, cancels active Tasks (if an `async` Runtime is active), retires host requests, runs Lua finalizers, flushes output and durable mounts, stops any storage worker and virtual-process Workers, and releases the instance permanently. Pass `{ force: true }` to terminate the storage worker and virtual-process Workers immediately without waiting for in-flight durable writes or SQLite work (see [Filesystem and durable storage](#filesystem-and-durable-storage)).
 - **`callable.release()`** — Synchronously and idempotently invalidates a callable wrapper and drops Titan's pin immediately without running user Titan code or finalizers.
 - **`instance.trace`** — Fresh frozen `{ state, reason }` snapshot of the trace table's status.
 
@@ -387,6 +387,7 @@ All async methods (`initialize`, `run`, `call`, `callTask`, `drain`, `dispose`) 
 | `imports` | Plain object (ordinary or null-prototype, from any realm; module maps must also be plain objects) or `(context) => importObject` supplying user WebAssembly imports declared by `--c-source` or C headers (`wasi_snapshot_preview1.*`, `env.titan_browser_*`, and `env.titan_mco_*` are reserved; invalid/reserved object forms throw `TypeError` synchronously in `create()`, while invalid/reserved function forms reject `initialize()`/`run()` with `TITAN_BROWSER_PROTOCOL` whose `cause` is that `TypeError`). |
 | `env` | Initial instance environment map (string keys/values; default empty; isolated from host and peers). |
 | `vfs` | Optional [filesystem and durable-mount configuration](#filesystem-and-durable-storage) (`{ mounts, maxHydratedBytes }`) for images that link the browser storage runtime. |
+| `processes` | Optional [virtual-process registry](#virtual-processes) mapping binary names to module URLs, `{ module, export }`, or `{ worker: () => Worker }` factories for images that link `os.spawn`. |
 | `onNotificationError({ kind, operation, error })` | Observes errors that cannot return to a caller (notification callback failures, secondary cleanup errors); defaults to `console.error`. |
 | `requestDrain()` | Coalesced hook notified whenever work is queued while idle. |
 | `onEngineFailure({ kind, cause })` | Observes terminal `"abort"`, `"trap"`, or `"protocol"` engine failures that poison the instance. |
@@ -469,6 +470,45 @@ const instance = create({
 
 **Stock Lua filesystem APIs.** When the filesystem runtime is linked, stock Lua `io.open`, `io.lines`, `io.input`, `io.output`, `io.tmpfile` (creating an immediately unlinked file under `/tmp`), `os.tmpname` (creating a unique path under `/tmp`), `os.remove`, `os.rename`, `dofile`, `loadfile`, and `package.path` operate directly against the instance's VFS. Without a linked filesystem runtime, `wasi-libc` has no preopened directory, so path calls (`io.open`, `io.lines`, `os.remove`, `os.rename`, `dofile`, `loadfile`) fail with `ENOENT` (`"No such file or directory"`).
 
+### Virtual processes
+
+`titanc --target browser` links the browser virtual-process runtime automatically—with no extra CLI flag—whenever a program references `os.spawn` or statically imports `lua`. Programs that do not reach either embed **0 bytes** of `titan-browser-process.mjs`, emit no extra companion files, and incur zero process-runtime overhead; passing `processes` to `create()` on such an image throws `TypeError` synchronously.
+
+**Registering virtual binaries.** Supply `options.processes` to `create()` as a plain object mapping non-empty, NUL-free binary names to one of three entry forms:
+
+```javascript
+const instance = create({
+  processes: {
+    // 1. Module URL string or URL instance (imports its default export)
+    echo: new URL("./bins/echo.mjs", import.meta.url),
+    // 2. Module URL with an explicit named export (defaults to "default")
+    upper: { module: "./bins/tools.mjs", export: "upper" },
+    // 3. Explicit Worker factory (for bundlers or custom protocol Workers)
+    custom: {
+      worker: () => new Worker(new URL("./bins/custom-worker.mjs", import.meta.url), { type: "module" }),
+    },
+  },
+});
+```
+
+Passing a raw JavaScript function (such as `{ echo: () => 0 }`) throws `TypeError` synchronously: every spawned process executes in an isolated Worker rather than on the host thread. Relative URLs resolve against `document.baseURI` (falling back to the image module URL); absolute filesystem paths under Node convert to `file:` URLs.
+
+**Guest virtual-binary Worker contract.** Module entries (`url` or `{ module, export }`) run inside the image's built-in Worker harness and invoke the exported function as `async function (ctx)` with a frozen `ctx` object:
+
+| Property | Type / Behavior |
+| --- | --- |
+| `args` | Frozen string array `[file, ...args]` (`args[0]` is the spawned binary name). |
+| `env` | Frozen null-prototype object mapping environment variable names to UTF-8 strings. |
+| `cwd` | Current working directory string (`"/"` when the image links no browser VFS). |
+| `stdin` | WHATWG `ReadableStream` yielding `Uint8Array` chunks (`cancel()` signals peer close to the parent). |
+| `stdout`, `stderr` | WHATWG `WritableStream` sinks accepting `Uint8Array`, `ArrayBufferView`, `ArrayBuffer`, or UTF-8 `string` chunks with backpressure; writes reject with an `Error` having `code === "EPIPE"` if the parent closes its read end. |
+| `signal` | `AbortSignal` aborted when the parent sends a cooperative signal (`"hup"`, `"int"`, `"quit"`, `"term"`, `"usr1"`, `"usr2"`) with an `AbortError` carrying `.signal` and `.signalNumber`. |
+| `onSignal(handler)` | Registers `(name, num) => void` for cooperative signals and returns an unsubscribe function. |
+
+Return a safe integer exit code (or `undefined` for `0`; non-safe-integer values become `1`). Calling `Process:kill("kill")` in Titan terminates the Worker unconditionally via `worker.terminate()` without invoking `onSignal` or `AbortSignal`.
+
+**Isolation and Content Security Policy.** Virtual processes use standard dedicated module Workers (`type: "module"`) and a single `MessageChannel` with transferred buffers—they require **no** `Cross-Origin-Opener-Policy` / `Cross-Origin-Embedder-Policy` headers and **no** `SharedArrayBuffer`. Images run under strict CSP `worker-src 'self'` without `blob:` URLs or `unsafe-eval`. Under `worker-src 'none'` (or a policy blocking the Worker), module-URL entries correlate the enforced `worker-src`/`child-src` violation against the exact Worker URL and raise `async.OperationError` with `EACCES`; opaque `{ worker }` factories map a synchronous `SecurityError` from the factory to `EACCES` and conservatively map unattributable asynchronous Worker startup errors to `EIO`.
+
 ### Synchronous C callbacks
 
 Host JavaScript imports can invoke a C function pointer synchronously through `context.table.get(fnPtr)`. A C callback that invokes pinned Titan code via `titan_browser_call_sync` runs immediately whenever the instance is open (refused after `dispose()`, exit, or engine failure). Inside any JS binding called from that callback, `call`/`callTask`/`drain`/`run` reject with `TITAN_BROWSER_REENTRY`; outside a binding, they queue until after the callback returns. See [`titan.browser` synchronous C callbacks](standard-library-browser.md#synchronous-c-callbacks).
@@ -492,6 +532,7 @@ Pass program or test-runner arguments after `--`. Key options:
 | `--chrome PATH`, `--cdp pipe\|port` | Headless Chrome/Chromium binary (overrides `TITAN_CHROME`) and DevTools transport. |
 | `--root DIR` | Served directory containing `.mjs`, `.wasm`, and `.wasm.trace` (default: directory of `.mjs`). |
 | `--imports FILE` | Regular `.mjs` ES module under `--root` whose default export is passed as `create({ imports })` for direct images (and passed to `--js-test` harnesses as `context.imports` so the harness can forward it to `create`) on both Node and Chromium. |
+| `--processes FILE` | Regular `.mjs` ES module under `--root` whose default export is a plain object mapping binary names to virtual-process entries, passed as `create({ processes })` for direct images (and exposed as `context.processes` to `--js-test` harnesses). Module specifiers resolve relative to `FILE` and must stay beneath `--root` (escaping `--root` fails before execution). |
 | `--allow-degraded-trace` | Allow missing/mismatched `.wasm.trace` (`requireTrace: false`). |
 | `--probe` | Print JSON describing the discovered Node and Chrome binaries without running an image. |
 
@@ -516,7 +557,7 @@ The browser SDK's `titan.a` provides **23 standard modules**: **14 complete shar
 | [`sqlite3`](standard-library-sqlite3.md#on-the-browser) | **Browser-adapted** (complete API) | All 26 members: cooperative async SQLite connections, statements, cursors, transactions, and `Connection` transfer over the worker-hosted SQLite service. |
 | [`fs`](standard-library-fs.md#on-the-browser) | **Browser-adapted** (subset) | 27 of 35 members: binary files, metadata, directories, `realpath`, `tmpname`, `File` transfer, and all seven `io` Interfaces over the browser VFS. `Watcher`, `WatcherEvent`, and `watcher` are absent. |
 | [`async`](async-io.md#the-browser-target) | **Browser-adapted** (subset) | Tasks, cancellation, `async.channel`, `reader_writer_channel`, combinators, and subscriptions on the owner state. Libuv waits, `run_foreign`, `Receiver`, and `current_loop` are absent. |
-| [`os`](standard-library-os.md#on-the-browser) | **Browser-adapted** (subset) | Calendars, wall time, locale, per-instance `getenv`/`setenv`/`unsetenv`, `cwd`/`chdir`/`homedir`/`tmpdir`, Task `exit`, and embedding `stdin`/`stdout`/`stderr`. CPU `clock`, host identity (`hostname`, `exepath`, `pid`, `ppid`), processes, and signals are absent. |
+| [`os`](standard-library-os.md#on-the-browser) | **Browser-adapted** (subset) | Calendars, wall time, locale, per-instance `getenv`/`setenv`/`unsetenv`, `cwd`/`chdir`/`homedir`/`tmpdir`, Task `exit`, embedding `stdin`/`stdout`/`stderr`, and Web Worker virtual processes (`spawn`, `Process`, `ExitStatus`, `SpawnConfig`, `SpawnOption`, `with_*`). CPU `clock`, host identity (`hostname`, `exepath`, `pid`, `ppid`), `wait_signal`, `popen`, and `InputOutputStream` are absent. |
 | [`lua`](standard-library-lua.md#on-the-browser) | **Browser-adapted** (subset) | `load`, `load_from_reader`, `dofile`, `require` (including `package.path` VFS search), and synchronous `lua.new()` states. `Lua:run_async` and `Lua:run_async_from_loader` are absent. |
 | [`http`](standard-library-http.md#on-the-browser) | **Browser-adapted** (subset) | Streaming HTTP client (`Client`, `get`, `request`, `Headers`, `RequestOptions`) over browser `fetch` (follows redirects by default; respects browser CORS/cookies/cache). Servers and upgrades are absent. |
 | [`websocket`](standard-library-websocket.md#on-the-browser) | **Browser-adapted** (subset) | Message-oriented client over host `WebSocket`. Server upgrades, `ping`, custom dial headers/`ca_file`, and transfer hooks are absent. |

@@ -17,19 +17,19 @@ process and stdio policy stays here.
 | `process.native.titan` | Child processes, shell streams, signals, host identity, graceful exit, and the sized-buffer helper shared with environment queries. |
 | `os_platform.h`, `os_environment.h` | Native platform operations, beside the canonical main; imported only by native contributors. |
 | `clock.browser.titan` | Current timestamp through libc `time`; no CPU-clock member. |
-| `environment.browser.titan` | Instance-local libc environment operations and browser `OperationError` construction. |
-| `environment.browser.h` | The two POSIX `setenv`/`unsetenv` declarations hidden by `wasi-libc`'s `stdlib.h` without feature macros; a feature macro here would arrive too late in the generated translation unit. No function bodies. |
-| `process.browser.titan` | Task-only graceful exit through `async.request_exit`, plus `cwd`/`chdir` over `wasi-libc` (`getcwd`/`chdir`, mapping `ENOTCAPABLE` to `EBADF`) and `homedir`/`tmpdir` over instance environment defaults (`HOME` → `"/home"`, `TMPDIR`/`TMP`/`TEMP`/`TEMPDIR` → `"/tmp"`). |
-| `stdio.browser.titan` | SDK-backed parent streams, declared kinds, read state, and parent-only transfer hooks. |
+| `environment.browser.titan` | Instance-local libc environment operations and browser `OperationError` construction (`EINVAL`, `ENOENT`, `EACCES`, `ENOSYS`, `ENOTSUP`, `EPIPE`, `EIO`, `ENOMEM`, fallback `UNKNOWN`). |
+| `environment.browser.h` | Declarations for POSIX `setenv`, `unsetenv`, and `extern char **environ;` hidden by `wasi-libc`'s `stdlib.h` without feature macros; a feature macro here would arrive too late in the generated translation unit. No function bodies (`0` runtime `.c` lines, `0` new `lua_*` calls). |
+| `process.browser.titan` | Task-only graceful exit through `async.request_exit`, `cwd`/`chdir` over `wasi-libc` (`getcwd`/`chdir`, mapping `ENOTCAPABLE` to `EBADF`), `homedir`/`tmpdir` over instance environment defaults (`HOME` → `"/home"`, `TMPDIR`/`TMP`/`TEMP`/`TEMPDIR` → `"/tmp"`), and browser virtual processes (`ExitStatus`, `SpawnConfig`, `SpawnOption`, `Process`, `with_*`, `spawn`, `wait`, `kill`, `is_running`, and `ProcessOwner`). |
+| `stdio.browser.titan` | Unified private `Stdio` owner covering both SDK-backed parent streams (`is_pipe = false`) and captured virtual-process pipes (`is_pipe = true`) with Titan-side credit accounting, declared kinds, read state, and parent-only transfer hooks (refusing captured browser pipes). |
 
 Contributors share the module's private namespace. The main calls `os_time`,
 `os_getenv`, `os_setenv`, `os_unsetenv`, `os_exit`, and `read_stream`; both
 targets define those seams and the private `Stdio` named by the unchanged
 stream fields. `captured_input_is_closed` is shared because it reads only
 `InputStream` fields. Shared imports precede the stream variables and
-transfer-field initializers. Native-only process, signal, host-identity
-(`hostname`, `exepath`, `pid`, `ppid`), and CPU clock members have no browser
-declarations.
+transfer-field initializers. Native-only `popen`, `InputOutputStream`,
+`wait_signal`, host-identity (`hostname`, `exepath`, `pid`, `ppid`), and CPU
+`clock` members have no browser declarations.
 
 Calendar, formatting, locale, and time-difference operations keep their ISO C
 implementation, adapted from Lua 5.5.1 `loslib.c`, with Lua-compatible
@@ -100,6 +100,83 @@ consume the thrown handle; the OS adapter chooses the operation and fallback
 text. Environment calls capture errno immediately; `ENOMEM` is included
 because libc `setenv` can allocate. Browser exit catches only failure of the
 Task lookup, leaving the sticky cancellation from `request_exit` untouched.
+
+## Browser virtual processes
+
+Browser `os.spawn` runs registered virtual binaries in dedicated Web Workers
+(or `node:worker_threads` under Node 26+) without COOP/COEP headers or
+`SharedArrayBuffer`, adding **0** runtime `.c` lines and **0** new `lua_*`
+calls:
+
+- **Environment and `cwd` snapshot (`process.browser.titan`):**
+  `pack_environment_into` iterates `ffi.environ` (declared in
+  `environment.browser.h` via `extern char **environ;`), filters overridden
+  names, appends `with_env` entries in insertion order, and packs both `args`
+  and `env` as little-endian `<I4` count + `<I4` length-prefixed byte strings.
+  `spawn_cwd()` calls `cwd()` and falls back to `"/"` strictly when `cwd()`
+  raises `async.OperationError` with `name == "ENOSYS"` (no VFS linked); any
+  other error propagates.
+- **Titan-side validation, signals, and compact representation:**
+  `process.browser.titan` validates NUL bytes in `file`, `args`, and `with_env`
+  (plus empty names and `=`), enforces `SpawnConfig` single-use (`consumed`),
+  and owns the 7-entry signal table (`hup`=1, `int`=2, `quit`=3, `kill`=9,
+  `usr1`=10, `usr2`=12, `term`=15). Private process config/ownership records
+  (`ProcessConfig`, `ProcessOwner`) use plain local helpers rather than methods
+  so `titan_os.o` emits no unused bound-Lua wrappers, and a single synchronous
+  `process_call` variadic boundary dispatches `titan:process` calls.
+- **Unified `Stdio` owner and credit loop (`stdio.browser.titan`):** One
+  private `Stdio` record serves both parent streams (`is_pipe = false`,
+  direction-specific queues nil) and captured child pipes (`is_pipe = true`).
+  Captured stdin runs a Titan-side credit loop initialized to
+  `PIPE_WINDOW_BYTES = 65536` (64 KiB) and `PIPE_WINDOW_FRAMES = 256`, slicing
+  writes into at most `PIPE_CHUNK_BYTES = 16384` (16 KiB) chunks and
+  serializing concurrent writers through `writing` plus `waiter_tasks` /
+  `waiter_tokens`. Captured stdout/stderr buffer chunks in `chunks` with
+  in-place trailing-nil reset and compaction above `PIPE_COMPACT_MIN = 32`;
+  `pipe_read` returns credit via `process_send_credit`, and `pipe_close_input`
+  notifies the Worker via `process_send_rclose`. Captured pipes report
+  `kind() == "pipe"`, `is_tty() == false`, reject `shutdown()` with `ENOTSUP`,
+  and reject `to_transfer_payload()`.
+- **`ProcessOwner` and `runtime_epoch`:** Each spawned process records
+  `current_runtime_epoch` and joins `live_owners` (`live_index` swap-remove).
+  `ensure_runtime_epoch()` registers one `async.add_close_listener` per active
+  Runtime that bumps `current_runtime_epoch` and releases every live owner's
+  host listener and handle (`process_release_host`) without terminating live
+  Workers (matching native Runtime-close semantics). `validate_process` and
+  `validate_pipe` reject stale-Runtime handles.
+- **Link-gated host runtime (`titan-browser-process.mjs`) and shared
+  `InputChannel`:** Embedded into `<stem>.mjs` only when the linked Wasm
+  imports `env.titan_browser_process_linked` (`0 B` when unused; see
+  [the browser virtual-process runtime](browser-target.md#the-browser-virtual-process-runtime)).
+  When linked, `titan-browser.mjs` delegates `titan:stdin` via a 1-line hook
+  (`owner.processes?.stdinSource ?? ...`) to `InputChannel` inside
+  `titan-browser-process.mjs`. `InputChannel` serializes parent `os.stdin`
+  reads and overlapping inherited-stdin child `in_pull` requests in one FIFO
+  waiter queue, preserves unread `remainder` bytes, copies host chunks through
+  intrinsic `Uint8Array` prototype getters/methods (`_tbpCopyUint8Array`),
+  transfers full standalone buffers directly without a second copy, and uses
+  top-level detachable `activeCell` / `retryCell` continuations so retained
+  host Promises cannot pin a retired owner.
+- **Single `MessageChannel` protocol and terminal arbitration (`ProcessEntry`):**
+  Host startup posts `{ t: 'init', port: channel.port2, args, env, cwd, mode,
+  module?, exportName? }` to the Worker (using strict `TextDecoder('utf-8',
+  { fatal: true, ignoreBOM: true })` so invalid UTF-8 raises `EINVAL` and
+  leading BOMs stay intact). Over the transferred port, host and Worker
+  exchange `ready`, `data` (`s: 0|1|2`, transferred `ArrayBuffer`), `credit`,
+  `in_pull`, `in_eof`, `rclose`, `in_closed`, `out_eof`, `sig`, `exit`, and
+  `exit_ack`. `ProcessEntry` separates terminal election (`elected`) from
+  Titan-visible publication (`published`): inherited `with_parent_stdout` /
+  `with_parent_stderr` chunks write to `owner.out` / `owner.err` without
+  closing them, increment `parentOutPending`, replenish credit only when the
+  parent sink settles (or send `rclose` on sink failure), and hold
+  `publishTerminal()` until `parentOutPending === 0` so inherited output drains
+  before `Process:wait()` resolves.
+- **Disposal ordering:** `dispose({ force: true })` immediately invokes
+  `this.processes?.terminateAll()` alongside `this.storage?.terminate()`.
+  During `retireOwner(owner)`, Lua closes and `owner.storage` shuts down first,
+  then `await owner.processes?.terminateAll()` disposes `stdinChannel`,
+  hard-kills every entry in `liveProcesses`, and awaits tracked
+  `worker.terminate()` promises before the final `OutputChannel` drains.
 
 The domain-owner table and native I/O sections below describe the native
 composition.
