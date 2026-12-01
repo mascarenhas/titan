@@ -97,7 +97,7 @@ foreign function channel_release_receiver_native(raw: *void): void
 `thread.channel<|T|>(capacity?)` allocates a thread-safe, bounded FIFO channel and returns its initial `(Sender<|T|>, Receiver<|T|>)` pair.
 
 - `capacity` defaults to `1` when omitted or `nil`; `capacity <= 0` raises `"channel capacity must be positive"`.
-- Any value accepted by [transfer values](async-io.md#transfer-values) may cross a channel, including primitives, strings, public records and unions, Titan closures with transferable captures, custom-hook records, and `Sender<|T|>` / `Receiver<|T|>` endpoints (at top level or nested in records, unions, and their Array fields). Top-level Arrays and Maps are not directly transferable; wrap an Array in a public `record` or `union`.
+- Any value accepted by [transfer values](async-io.md#transfer-values) may cross a channel, including primitives, strings, Arrays (`{T}` and `const {T}`), counted primitive `owned T[]` arrays, public records and unions, Titan closures with transferable captures, custom-hook records, and `Sender<|T|>` / `Receiver<|T|>` endpoints (at top level or nested in records, unions, and Arrays). Maps, single `owned *T` pointers, and non-primitive `owned T[]` arrays are not transferable.
 
 ### Sending and receiving
 

@@ -770,7 +770,8 @@ local function spawn_managed_worker(
       fw:wait_cleanup()
     end
     if started and not finished then
-      do handle:cancel(reason) catch end
+      handle:cancel(reason)
+    catch
     end
   end, fw)
   monitor_admitted = true

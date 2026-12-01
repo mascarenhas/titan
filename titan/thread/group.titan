@@ -451,14 +451,17 @@ local function MapState:abort_map(reason: async.CancellationReason<|value|>)
   do self.results_tx:close() catch end
   const sub? = self.submitter_task
   if sub ~= nil then
-    do sub:cancel(effective) catch end
+    sub:cancel(effective)
+  catch
   end
   const col? = self.collector_task
   if col ~= nil then
-    do col:cancel(effective) catch end
+    col:cancel(effective)
+  catch
   end
   for worker, _ in iteration.pairs(self.workers_active) do
-    do worker:cancel(effective) catch end
+    worker:cancel(effective)
+  catch
   end
   self:wake_waiter()
 end

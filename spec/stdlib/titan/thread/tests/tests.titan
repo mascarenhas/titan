@@ -963,7 +963,7 @@ local function attempt_discarded_endpoint_sends(
   end, "record must be public with only public fields")
 
   -- 3. Mid-encode failure in a closure capture list rolls back tx3's retained ref.
-  const bad_capture: value = {1, 2}
+  const bad_capture: value = { ["k"] = 1 }
   expect_error(function ()
     any_tx:try_send(function (): integer
       tx3:try_send(1)
@@ -1137,7 +1137,7 @@ function test_non_transferable_error_leaves_channel_usable(_context: test.Contex
     end, "record must be public with only public fields")
 
     expect_error(function ()
-      tx:try_send({1, 2})
+      tx:try_send({ ["k"] = 1 })
     end, "transfer: unsupported value")
 
     expect_error(function ()
@@ -1152,7 +1152,7 @@ function test_non_transferable_error_leaves_channel_usable(_context: test.Contex
 
     -- Non-transferable return value from a thread becomes ThreadStatus.failed and is cached.
     const bad_ret = thread.spawn(function (): value
-      return {1, 2}
+      return { ["k"] = 1 }
     end)
     const st_ret1 = bad_ret:join()
     const st_ret2 = bad_ret:status()
