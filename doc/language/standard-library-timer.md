@@ -88,7 +88,7 @@ function monotonic_ns(): integer
 `monotonic_ns()` returns a non-negative (`>= 0`) monotonic timestamp in nanoseconds from an unspecified origin.
 
 - **Synchronous and Task-independent:** `monotonic_ns()` does not yield, does not check pending Task cancellation, and requires no running `async.Task` or `Runtime`.
-- **Local origin and non-decreasing order:** The clock origin is process-local on native targets and realm-local on the browser; do not subtract raw timestamps taken in different processes, Web Workers, or `os.spawn` Workers. Consecutive calls on the same thread or realm are non-decreasing (`t2 >= t1`). Equal consecutive readings (`t2 == t1`) are valid under host clock tick granularity or browser timer coarsening; integer nanosecond units do not imply 1 ns hardware resolution.
+- **Comparability and non-decreasing order:** The clock origin is unspecified, and readings are guaranteed comparable only within one process on native targets and within one realm on the browser; do not subtract raw timestamps taken in different processes, Web Workers, or `os.spawn` Workers. Consecutive calls on the same thread or realm are non-decreasing (`t2 >= t1`). Equal consecutive readings (`t2 == t1`) are valid under host clock tick granularity or browser timer coarsening; integer nanosecond units do not imply 1 ns hardware resolution.
 - **Errors:** Raises `"cannot read monotonic clock"` if the platform clock fails or the timestamp exceeds `integer` range.
 
 ```titan

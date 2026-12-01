@@ -280,7 +280,7 @@ For finite index-ordered transforms over an Array, prefer [`thread.map`](#parall
 2. In each worker, wrap the receive loop with `catch in_rx:close(); raise end` so a worker failure closes the job receiver and wakes a producer blocked on `jobs_tx:send`.
 3. Start the **producer** Task concurrently with `defer jobs_tx:close()` so sending jobs and draining results overlap.
 4. Call `local errs = pool:wait()`, then `results_tx:close()` so the collector observes EOF once buffered results drain, then join **both** helper Tasks with `async.join(producer)` and `async.join(collector)`.
-5. Explicitly inspect both `async.TaskStatus` results (`async.join` returns a status and does not re-raise automatically) alongside `#errs > 0`. Check `#errs` before treating a producer failure as primary, because worker failure intentionally closes `jobs_rx` to wake the producer with `"channel is closed"`.
+5. Explicitly inspect both `async.TaskStatus` results (`async.join` returns a status and does not re-raise automatically) alongside `#errs > 0`. Check causes in reverse backpressure order—collector `failed`/`cancelled` first, then worker `errs`, then producer `failed`/`cancelled`, and only then return the collector's `succeeded(total)`—because a collector failure intentionally closes `results_rx` to wake workers with `"channel is closed"`, and a worker failure intentionally closes `jobs_rx` to wake the producer with `"channel is closed"`.
 
 ```titan
 local async = import "async"
@@ -330,6 +330,11 @@ function run_pipeline(item_count: integer): integer
   local prod_status = async.join(producer)
   local col_status = async.join(collector)
 
+  case col_status
+  when failed(err) then raise err.error, err.traceback
+  when cancelled(reason) then raise reason
+  else
+  end
   if #errs > 0 then
     raise errs[1].error, errs[1].traceback
   end
@@ -340,8 +345,6 @@ function run_pipeline(item_count: integer): integer
   end
   case col_status
   when succeeded(total) then return total
-  when failed(err) then raise err.error, err.traceback
-  when cancelled(reason) then raise reason
   else raise "collector did not finish"
   end
 end
