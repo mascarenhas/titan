@@ -32,9 +32,10 @@
 #include "titan_winloader.h"
 #endif
 
-/* Private runner wall clock. Keep platform declarations out of generated C
-** and keep titan.test usable without libuv on native and browser targets. */
-lua_Integer titan_test_monotonic_ns(void) {
+/* Shared monotonic clock in nanoseconds. Keep platform declarations out of
+** generated C so titan.timer and dependency-free titan.test share one
+** implementation on native and browser targets. */
+lua_Integer titan_monotonic_ns(void) {
 #if defined(_WIN32)
     LARGE_INTEGER counter, frequency;
     lua_Integer seconds, nanoseconds;
@@ -55,6 +56,10 @@ lua_Integer titan_test_monotonic_ns(void) {
         return -1;
     return (lua_Integer)now.tv_sec * 1000000000 + now.tv_nsec;
 #endif
+}
+
+lua_Integer titan_test_monotonic_ns(void) {
+    return titan_monotonic_ns();
 }
 
 #if defined(TITAN_TARGET_BROWSER)

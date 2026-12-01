@@ -4,10 +4,6 @@ local thread_fault_command = import "support.command.titan"
 
 local const THREAD_TEST_IS_BROWSER = false
 
-local function monotonic_ns(): integer
-  return uv.hrtime()
-end
-
 local function trigger_fatal_shutdown(marker: string)
   async.await<|nil, nil|>(function (_resolve, _reject, fatal)
     const alarm = uv.timer_t()

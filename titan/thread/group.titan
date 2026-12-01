@@ -328,3 +328,582 @@ function Group:wait(): {Error}
   end
   return result
 end
+
+local type MapEnvelope = function (): (integer, value)
+
+local function make_envelope(index: integer, payload: value): MapEnvelope
+  return function (): (integer, value)
+    return index, payload
+  end
+end
+
+local function run_map_worker<|T, R|>(
+    jobs_rx: Receiver<|MapEnvelope|>,
+    results_tx: Sender<|MapEnvelope|>,
+    fn: function (T): (R))
+  local sending = false
+  do
+    for _, job in jobs_rx:incoming() do
+      local idx, item = job()
+      const res: value = fn(item as T)
+      sending = true
+      results_tx:send(make_envelope(idx, res))
+      sending = false
+    end
+  catch
+    -- When thread.map aborts and closes results_rx/results_tx, an innocent
+    -- sibling worker blocked in results_tx:send exits cleanly instead of
+    -- logging a spurious channel-closed worker failure.
+    if sending and error == "channel is closed" and results_tx:is_closed() then
+      return
+    end
+    raise
+  end
+end
+
+local function make_map_worker_entry<|T, R|>(
+    jobs_rx: Receiver<|MapEnvelope|>,
+    results_tx: Sender<|MapEnvelope|>,
+    fn: function (T): (R)): function (): (nil)
+  return function (): nil
+    run_map_worker<|T, R|>(jobs_rx, results_tx, fn)
+    return nil
+  end
+end
+
+local record MapState
+  const jobs_tx: Sender<|MapEnvelope|>
+  const jobs_rx: Receiver<|MapEnvelope|>
+  const results_tx: Sender<|MapEnvelope|>
+  const results_rx: Receiver<|MapEnvelope|>
+  const expected_jobs: integer
+  const workers_active: {Thread<|nil|>: boolean}
+  const completed: {integer: boolean}
+  completed_count: integer
+  live_workers: integer
+  spawning_done: boolean
+  aborted: boolean
+  abort_reason: async.CancellationReason<|value|>?
+  first_error: Error?
+  first_cancel: async.CancellationReason<|value|>?
+  submitter_task: async.Task<|nil, value|>?
+  collector_task: async.Task<|nil, value|>?
+  submitter_observed: boolean
+  collector_observed: boolean
+  submitter_done: boolean
+  collector_done: boolean
+  waiter: GroupWaiter?
+  cleanup_resolve: (function (boolean): ())?
+end
+
+local function MapState:record_error(err: Error)
+  if self.first_error == nil and self.first_cancel == nil then
+    self.first_error = err
+  end
+end
+
+local function MapState:record_cancel(reason: async.CancellationReason<|value|>)
+  if self.first_error == nil and self.first_cancel == nil then
+    self.first_cancel = reason
+  end
+end
+
+local function MapState:all_done(): boolean
+  return self.spawning_done and self.live_workers == 0 and
+    self.submitter_done and self.collector_done
+end
+
+local function MapState:wake_waiter()
+  const w? = self.waiter
+  if w ~= nil and w.active then
+    w.active = false
+    self.waiter = nil
+    do
+      w.task:resume(w.token)
+    catch
+    end
+  end
+end
+
+local function MapState:wake_if_ready()
+  const done = self:all_done()
+  if done or self.aborted then
+    self:wake_waiter()
+  end
+  if done then
+    const resolve? = self.cleanup_resolve
+    if resolve ~= nil then
+      self.cleanup_resolve = nil
+      do
+        resolve(true)
+      catch
+      end
+    end
+  end
+end
+
+local function MapState:abort_map(reason: async.CancellationReason<|value|>)
+  if not self.aborted then
+    self.aborted = true
+    self.abort_reason = reason
+  end
+  const effective = self.abort_reason or reason
+  do self.jobs_tx:close() catch end
+  do self.jobs_rx:close() catch end
+  do self.results_rx:close() catch end
+  do self.results_tx:close() catch end
+  const sub? = self.submitter_task
+  if sub ~= nil then
+    do sub:cancel(effective) catch end
+  end
+  const col? = self.collector_task
+  if col ~= nil then
+    do col:cancel(effective) catch end
+  end
+  for worker, _ in iteration.pairs(self.workers_active) do
+    do worker:cancel(effective) catch end
+  end
+  self:wake_waiter()
+end
+
+local function MapState:on_actor_retired()
+  if self.spawning_done and self.live_workers == 0 then
+    do self.results_tx:close() catch end
+    if not self.submitter_done and not self.aborted then
+      self:abort_map(async.CancellationReason.simple("thread.map workers exited early"))
+    end
+  end
+  self:wake_if_ready()
+end
+
+local function MapState:finish_submitter(status: async.TaskStatus<|nil, value|>)
+  if self.submitter_done then return end
+  self.submitter_done = true
+  defer self:on_actor_retired()
+  if not self.aborted then
+    case status
+    when failed(err) then
+      self:record_error(Error(err.error, err.traceback))
+      self:abort_map(async.CancellationReason.simple("thread.map submitter failed"))
+    when cancelled(reason) then
+      self:record_cancel(reason)
+      self:abort_map(reason)
+    else
+    end
+  end
+end
+
+local function MapState:observe_submitter()
+  const task? = self.submitter_task
+  if task == nil or self.submitter_done then return end
+  const st = task:status()
+  if st:has_finished() then
+    self:finish_submitter(st)
+    return
+  end
+  if self.submitter_observed then return end
+  if self.aborted then
+    do task:cancel(self.abort_reason or async.CancellationReason.simple("thread.map aborted")) catch end
+  end
+  task:add_terminal_listener(function (terminal: async.TaskStatus<|nil, value|>)
+    self:finish_submitter(terminal)
+  end)
+  self.submitter_observed = true
+end
+
+local function MapState:finish_collector(status: async.TaskStatus<|nil, value|>)
+  if self.collector_done then return end
+  self.collector_done = true
+  defer self:on_actor_retired()
+  if not self.aborted then
+    case status
+    when failed(err) then
+      self:record_error(Error(err.error, err.traceback))
+      self:abort_map(async.CancellationReason.simple("thread.map collector failed"))
+    when cancelled(reason) then
+      self:record_cancel(reason)
+      self:abort_map(reason)
+    else
+    end
+  end
+end
+
+local function MapState:observe_collector()
+  const task? = self.collector_task
+  if task == nil or self.collector_done then return end
+  const st = task:status()
+  if st:has_finished() then
+    self:finish_collector(st)
+    return
+  end
+  if self.collector_observed then return end
+  if self.aborted then
+    do task:cancel(self.abort_reason or async.CancellationReason.simple("thread.map aborted")) catch end
+  end
+  task:add_terminal_listener(function (terminal: async.TaskStatus<|nil, value|>)
+    self:finish_collector(terminal)
+  end)
+  self.collector_observed = true
+end
+
+local function MapState:finish_worker(spawned: Thread<|nil|>,
+    monitor_status: async.TaskStatus<|nil, value|>)
+  if self.workers_active[spawned] == nil then return end
+  -- Retire membership before fallible projection so an isolated listener error
+  -- cannot strand retirement accounting.
+  self.workers_active[spawned] = nil
+  self.live_workers = self.live_workers - 1
+  defer self:on_actor_retired()
+
+  local failure: Error? = nil
+  local cancel_reason: async.CancellationReason<|value|>? = nil
+  do
+    const status = spawned:status()
+    case status
+    when failed(err) then
+      failure = err
+    when cancelled(reason) then
+      cancel_reason = reason
+    else
+    end
+  catch
+    failure = Error(error, traceback)
+  end
+  if failure == nil and cancel_reason == nil then
+    case monitor_status
+    when failed(err) then
+      failure = Error(err.error, err.traceback)
+    when cancelled(reason) then
+      cancel_reason = reason
+    else
+    end
+  end
+  if not self.aborted then
+    if failure ~= nil then
+      self:record_error(failure)
+      self:abort_map(async.CancellationReason.simple("thread.map worker failed"))
+    elseif cancel_reason ~= nil then
+      self:record_cancel(cancel_reason)
+      self:abort_map(cancel_reason)
+    end
+  end
+end
+
+local function MapState:observe_worker(spawned: Thread<|nil|>)
+  const observed? = self.workers_active[spawned]
+  if observed == nil then return end
+  const monitor = spawned:task()
+  const status = monitor:status()
+  if status:has_finished() then
+    self:finish_worker(spawned, status)
+    return
+  end
+  if observed then return end
+  if self.aborted then
+    do spawned:cancel(self.abort_reason or async.CancellationReason.simple("thread.map aborted")) catch end
+  end
+  monitor:add_terminal_listener(function (terminal: async.TaskStatus<|nil, value|>)
+    self:finish_worker(spawned, terminal)
+  end)
+  self.workers_active[spawned] = true
+end
+
+local function MapState:reconcile_observers()
+  local first_err: value = nil
+  local first_trace: string = ""
+  local failed = false
+  do
+    self:observe_submitter()
+  catch
+    failed = true
+    first_err = error
+    first_trace = traceback
+  end
+  do
+    self:observe_collector()
+  catch
+    if not failed then
+      failed = true
+      first_err = error
+      first_trace = traceback
+    end
+  end
+  local unobserved: {Thread<|nil|>}? = nil
+  for th, observed in iteration.pairs(self.workers_active) do
+    if not observed then
+      local list? = unobserved
+      if list == nil then
+        list = {}
+        unobserved = list
+      end
+      list[#list + 1] = th
+    end
+  end
+  const list? = unobserved
+  if list ~= nil then
+    for index = 1, #list do
+      do
+        self:observe_worker(list[index])
+      catch
+        if not failed then
+          failed = true
+          first_err = error
+          first_trace = traceback
+        end
+      end
+    end
+  end
+  if failed then
+    raise first_err, first_trace
+  end
+end
+
+--- Map items across a bounded worker pool and collect results in input index order.
+-- @param limit Maximum number of concurrent worker threads (must be positive).
+-- @param items Input Array (mutable or const) snapshotted synchronously before yielding.
+-- @param worker Closure executed in worker threads on each present input element.
+-- @return Array containing each worker result at its original input index.
+-- @usage standard-library-thread.md
+function map<|T, R|>(limit: integer, items: const? {T}, worker: function (T): (R)): {R}
+  if limit < 1 then
+    raise "thread.map limit must be positive"
+  end
+  const caller = async.running()
+  async.checkpoint()
+
+  -- Snapshot items once synchronously before any yield so later caller
+  -- mutations cannot alter job count or output indices.
+  const n = #items
+  const job_indices: {integer} = {}
+  const job_values: {value} = {}
+  local expected_jobs = 0
+  for index = 1, n do
+    const entry? = items[index]
+    if entry ~= nil then
+      expected_jobs = expected_jobs + 1
+      job_indices[expected_jobs] = index
+      job_values[expected_jobs] = entry
+    end
+  end
+  const out: {R} = {}
+  if expected_jobs == 0 then
+    return out
+  end
+
+  local worker_count = limit
+  if worker_count > expected_jobs then
+    worker_count = expected_jobs
+  end
+  local cap = worker_count * 2
+  if cap > 64 then cap = 64 end
+  if cap < 1 then cap = 1 end
+  if cap > expected_jobs then cap = expected_jobs end
+
+  local jobs_tx, jobs_rx = channel<|MapEnvelope|>(cap)
+  defer do jobs_tx:close() catch end
+  defer do jobs_rx:close() catch end
+  local results_tx, results_rx = channel<|MapEnvelope|>(cap)
+  defer do results_tx:close() catch end
+  defer do results_rx:close() catch end
+
+  const state = MapState {
+    jobs_tx = jobs_tx,
+    jobs_rx = jobs_rx,
+    results_tx = results_tx,
+    results_rx = results_rx,
+    expected_jobs = expected_jobs,
+    workers_active = {},
+    completed = {},
+    completed_count = 0,
+    live_workers = 0,
+    spawning_done = false,
+    aborted = false,
+    abort_reason = nil,
+    first_error = nil,
+    first_cancel = nil,
+    submitter_task = nil,
+    collector_task = nil,
+    submitter_observed = false,
+    collector_observed = false,
+    submitter_done = true,
+    collector_done = true,
+    waiter = nil,
+    cleanup_resolve = nil
+  }
+
+  local caller_cancelled = false
+  local caller_err: value = nil
+  local caller_trace: string = ""
+  local has_startup_err = false
+  local startup_err: value = nil
+  local startup_trace: string = ""
+
+  -- Guard from before the first async.run so startup, observation, or caller
+  -- cancellation always transitions into abort_map and Phase 2 retirement.
+  do
+    const collector = async.run<|nil, value|>(function (): nil
+      defer do results_rx:close() catch end
+      for _, env in results_rx:incoming() do
+        local idx, res = env()
+        if res ~= nil then
+          out[idx] = res as R
+        else
+          out[idx] = nil
+        end
+        if not state.completed[idx] then
+          state.completed[idx] = true
+          state.completed_count = state.completed_count + 1
+        end
+      end
+      return nil
+    catch
+      if not state.aborted then
+        if error is async.CancellationReason<|value|> then
+          const reason: async.CancellationReason<|value|> = error
+          state:record_cancel(reason)
+          state:abort_map(reason)
+        else
+          state:record_error(Error(error, traceback))
+          state:abort_map(async.CancellationReason.simple("thread.map collector failed"))
+        end
+      end
+      return nil
+    end)
+    state.collector_task = collector
+    state.collector_done = false
+    state:observe_collector()
+
+    const submitter = async.run<|nil, value|>(function (): nil
+      defer do jobs_tx:close() catch end
+      for pos = 1, expected_jobs do
+        if state.aborted then return nil end
+        jobs_tx:send(make_envelope(job_indices[pos], job_values[pos]))
+      end
+      return nil
+    catch
+      if not state.aborted then
+        if error is async.CancellationReason<|value|> then
+          const reason: async.CancellationReason<|value|> = error
+          state:record_cancel(reason)
+          state:abort_map(reason)
+        else
+          state:record_error(Error(error, traceback))
+          state:abort_map(async.CancellationReason.simple("thread.map submitter failed"))
+        end
+      end
+      return nil
+    end)
+    state.submitter_task = submitter
+    state.submitter_done = false
+    state:observe_submitter()
+
+    const worker_entry = make_map_worker_entry<|T, R|>(jobs_rx, results_tx, worker)
+    for k = 1, worker_count do
+      if k > 1 and (state.aborted or state.completed_count >= expected_jobs) then
+        break
+      end
+      const spawned = spawn_raw<|nil|>(worker_entry, true, state.workers_active)
+      state.live_workers = state.live_workers + 1
+      state:observe_worker(spawned)
+    end
+    state.spawning_done = true
+    if state.live_workers == 0 then
+      state:on_actor_retired()
+    end
+
+    -- Phase 1: cancellable normal wait.
+    while not state:all_done() and not state.aborted do
+      state:reconcile_observers()
+      if state:all_done() or state.aborted then break end
+      const token = async.ResumeToken("thread.map.wait")
+      const waiter = GroupWaiter {
+        task = caller,
+        token = token,
+        active = true,
+        granted = false
+      }
+      const withdraw = function ()
+        waiter.active = false
+        if state.waiter == waiter then
+          state.waiter = nil
+        end
+      end
+      state.waiter = waiter
+      defer withdraw()
+      -- Recheck after publishing state.waiter before suspending.
+      if state:all_done() or state.aborted then break end
+      async.suspend(token, withdraw)
+    end
+  catch
+    state.spawning_done = true
+    if error is async.CancellationReason<|value|> then
+      const reason: async.CancellationReason<|value|> = error
+      caller_cancelled = true
+      caller_err = reason
+      caller_trace = traceback
+      state:abort_map(reason)
+    else
+      has_startup_err = true
+      startup_err = error
+      startup_trace = traceback
+      state:record_error(Error(error, traceback))
+      state:abort_map(async.CancellationReason.simple("thread.map aborted"))
+    end
+  end
+
+  -- Phase 2: cancellation-insensitive retirement barrier after abort.
+  if not state:all_done() then
+    if not state.aborted then
+      state:abort_map(async.CancellationReason.simple("thread.map aborted"))
+    end
+    while not state:all_done() do
+      do
+        state:reconcile_observers()
+      catch
+        if not has_startup_err then
+          has_startup_err = true
+          startup_err = error
+          startup_trace = traceback
+        end
+        state:record_error(Error(error, traceback))
+        break
+      end
+      if state:all_done() then break end
+      defer state.cleanup_resolve = nil
+      const outcome = async.await_cleanup<|boolean, value|>(
+        function (resolve, _reject, _fatal)
+          state.cleanup_resolve = resolve
+          if state:all_done() then
+            state.cleanup_resolve = nil
+            resolve(true)
+          end
+        end)
+      case outcome
+      when error(failure) then
+        state:record_error(Error(failure, ""))
+        break
+      else
+      end
+    end
+  end
+
+  -- Phase 3: deterministic first-cause raise.
+  if caller_cancelled then
+    raise caller_err, caller_trace
+  end
+  const err? = state.first_error
+  if err ~= nil then
+    raise err.error, err.traceback
+  end
+  const cancel? = state.first_cancel
+  if cancel ~= nil then
+    raise cancel
+  end
+  if has_startup_err then
+    raise startup_err, startup_trace
+  end
+  if state.completed_count ~= expected_jobs then
+    raise "thread.map did not complete all items"
+  end
+  return out
+end

@@ -2,6 +2,7 @@
 -- @module titan.timer
 -- @usage standard-library-timer.md
 
+foreign import "titan/ffi.h"
 local async = import "async"
 local uv = import "uv"
 
@@ -154,6 +155,15 @@ end
 -- @usage standard-library-timer.md#one-shot-delays
 function yield()
   async.yield()
+end
+
+--- Read the current monotonic clock in nanoseconds without requiring an async Task.
+-- @return Non-negative monotonic timestamp in nanoseconds from an unspecified local origin.
+-- @usage standard-library-timer.md
+function monotonic_ns(): integer
+  const now: integer = ffi.titan_monotonic_ns()
+  if now < 0 then raise "cannot read monotonic clock" end
+  return now
 end
 
 --- Create a recurring timer with a positive interval in milliseconds.

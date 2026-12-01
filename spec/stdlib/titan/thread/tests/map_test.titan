@@ -1,0 +1,527 @@
+-- Portable (native & browser) tests for thread.map fan-out/fan-in and the
+-- capacity-1 manual fan-in recipe.
+
+record MapDecodeFail
+  const tag: string
+end
+
+function MapDecodeFail:to_transfer_payload(): string
+  return self.tag
+end
+
+function MapDecodeFail.from_transfer_payload(payload: string): MapDecodeFail
+  if payload == "FAIL_DECODE" then
+    raise "collector decode boom"
+  end
+  return MapDecodeFail(payload)
+end
+
+record MapDelayJob
+  const value: integer
+  const delay_ms: integer
+  const trace_tx: thread.Sender<|integer|>
+end
+
+local function make_adder_closure(delta: integer): function (integer): (integer)
+  return function (base: integer): integer
+    return base + delta
+  end
+end
+
+function test_thread_map_validation_and_empty(_context: test.Context)
+  -- Calling thread.map outside an async Task raises.
+  expect_raises(function ()
+    thread.map(1, {1}, function (x: integer): integer return x end)
+  end)
+
+  runtime_test.run(function ()
+    expect_error(function ()
+      thread.map(0, {1}, function (x: integer): integer return x end)
+    end, "thread.map limit must be positive")
+    expect_error(function ()
+      thread.map(-2, {1}, function (x: integer): integer return x end)
+    end, "thread.map limit must be positive")
+
+    const empty_mut: {integer} = {}
+    const out_mut = thread.map(2, empty_mut, function (x: integer): integer
+      raise "worker must not run on empty input"
+      return x
+    end)
+    test.assert(#out_mut == 0, "empty mutable input should return empty Array")
+
+    const empty_const: const {integer} = {}
+    const out_const = thread.map(2, empty_const, function (x: integer): integer
+      raise "worker must not run on empty const input"
+      return x
+    end)
+    test.assert(#out_const == 0, "empty const input should return empty Array")
+  end)
+end
+
+function test_thread_map_exceeds_channel_capacity_and_order(_context: test.Context)
+  runtime_test.run(function ()
+    -- 40 items > channel capacity under both limit = 1 (cap 2) and limit = 2 (cap 4).
+    const items: {integer} = {}
+    for i = 1, 40 do
+      items[i] = i
+    end
+    const out1 = thread.map(1, items, function (x: integer): integer
+      return x * x + 1
+    end)
+    test.assert(#out1 == 40, "limit=1 map lost elements")
+    for i = 1, 40 do
+      test.assert(out1[i] == i * i + 1, "limit=1 mismatch at index " .. i)
+    end
+
+    const out2 = thread.map(2, items, function (x: integer): integer
+      return x * 3 - 2
+    end)
+    test.assert(#out2 == 40, "limit=2 map lost elements")
+    for i = 1, 40 do
+      test.assert(out2[i] == i * 3 - 2, "limit=2 mismatch at index " .. i)
+    end
+
+    -- Out-of-order completion preserves original input indices.
+    local trace_tx, trace_rx = thread.channel<|integer|>(8)
+    defer trace_tx:close()
+    defer trace_rx:close()
+    const jobs: {MapDelayJob} = {
+      MapDelayJob(1, 30, trace_tx),
+      MapDelayJob(2, 0, trace_tx),
+      MapDelayJob(3, 20, trace_tx),
+      MapDelayJob(4, 0, trace_tx),
+      MapDelayJob(5, 10, trace_tx),
+      MapDelayJob(6, 0, trace_tx)
+    }
+    const ordered = thread.map(3, jobs, function (job: MapDelayJob): string
+      if job.delay_ms > 0 then
+        timer.sleep(job.delay_ms)
+      end
+      job.trace_tx:send(job.value)
+      return "item:" .. job.value
+    end)
+    trace_tx:close()
+    local seen = 0
+    for _, _ in trace_rx:incoming() do
+      seen = seen + 1
+    end
+    test.assert(seen == 6, "out-of-order map did not run all 6 jobs")
+    test.assert(#ordered == 6, "out-of-order map wrong output length")
+    for i = 1, 6 do
+      test.assert(ordered[i] == "item:" .. i, "out-of-order index mismatch at " .. i)
+    end
+  end)
+end
+
+function test_thread_map_holes_nil_returns_booleans_and_const_input(_context: test.Context)
+  runtime_test.run(function ()
+    -- Interior holes in input remain holes in output and are not sent to workers.
+    const holed: {integer} = {}
+    holed[1] = 10
+    holed[3] = 30
+    holed[5] = 50
+    const mapped_holed = thread.map(2, holed, function (x: integer): integer
+      return x * 2
+    end)
+    test.assert(#mapped_holed == 5, "holed map changed outer length")
+    const v1? = mapped_holed[1]
+    const v2? = mapped_holed[2]
+    const v3? = mapped_holed[3]
+    const v4? = mapped_holed[4]
+    const v5? = mapped_holed[5]
+    test.assert(v1 == 20 and v2 == nil and v3 == 60 and v4 == nil and v5 == 100,
+                "holed map failed to preserve interior holes")
+
+    -- Nil-returning worker (R = integer?) produces interior holes and trims trailing nil.
+    const filtered = thread.map(2, {1, 2, 3, 4, 5}, function (x: integer): integer?
+      if x % 2 == 0 then
+        return x * 10
+      end
+      return nil
+    end)
+    test.assert(#filtered == 4, "nil-returning map did not trim trailing nil")
+    const f1? = filtered[1]
+    const f2? = filtered[2]
+    const f3? = filtered[3]
+    const f4? = filtered[4]
+    const f5? = filtered[5]
+    test.assert(f1 == nil and f2 == 20 and f3 == nil and f4 == 40 and f5 == nil,
+                "nil-returning map corrupted holes or values")
+
+    -- const {T} input works directly.
+    const readonly_nums: const {integer} = {7, 8, 9, 10}
+    const doubled = thread.map(2, readonly_nums, function (x: integer): integer
+      return x + 100
+    end)
+    test.assert(#doubled == 4 and doubled[1] == 107 and doubled[4] == 110,
+                "const input map produced wrong values")
+
+    -- false values are real entries, never skipped as nil holes.
+    const flags: {boolean} = {false, true, false, true}
+    const flipped = thread.map(2, flags, function (b: boolean): boolean
+      return not b
+    end)
+    test.assert(#flipped == 4 and flipped[1] == true and flipped[2] == false and
+                flipped[3] == true and flipped[4] == false,
+                "boolean false entries were treated as holes")
+  end)
+end
+
+function test_thread_map_snapshots_items_synchronously_against_mutation(_context: test.Context)
+  runtime_test.run(function ()
+    local gate_tx, gate_rx = thread.channel<|integer|>(1)
+    defer gate_tx:close()
+    defer gate_rx:close()
+    local started_tx, started_rx = thread.channel<|integer|>(1)
+    defer started_tx:close()
+    defer started_rx:close()
+
+    const items: {integer} = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+
+    const mutator = spawn_task(function (): boolean
+      -- Wait until worker 1 has started (meaning thread.map has yielded while
+      -- submitter is still blocked sending later items into cap=2 channel).
+      test.assert(started_rx:receive() == 1)
+      for i = 1, #items do
+        items[i] = 9999
+      end
+      items[5] = nil
+      items[11] = 8888
+      items[12] = 7777
+      gate_tx:close()
+      return true
+    end, "map input mutator")
+
+    const out = thread.map(1, items, function (x: integer): integer
+      if x == 1 then
+        started_tx:send(1)
+        gate_rx:receive_result()
+      end
+      return x * 10
+    end)
+    test.assert(await_task(mutator))
+    test.assert(#out == 10, "concurrent mutation changed output length: " .. #out)
+    for i = 1, 10 do
+      test.assert(out[i] == i * 10, "concurrent mutation affected index " .. i)
+    end
+  end)
+end
+
+function test_thread_map_closures_and_endpoints(_context: test.Context)
+  runtime_test.run(function ()
+    -- Closures as both T and R.
+    const fns: {function (integer): (integer)} = {
+      make_adder_closure(1),
+      make_adder_closure(20),
+      make_adder_closure(300)
+    }
+    const result_fns = thread.map(2, fns,
+      function (fn: function (integer): (integer)): function (integer): (integer)
+        const base = fn(5)
+        return make_adder_closure(base)
+      end)
+    test.assert(#result_fns == 3)
+    test.assert(result_fns[1](10) == 16 and result_fns[2](10) == 35 and result_fns[3](10) == 315,
+                "closure items/results did not round-trip accurately")
+
+    -- Channel endpoints as T and R.
+    local sink_tx, sink_rx = thread.channel<|string|>(4)
+    defer sink_tx:close()
+    defer sink_rx:close()
+    const packets: {JobPacket} = {
+      JobPacket(11, sink_tx),
+      JobPacket(22, sink_tx),
+      JobPacket(33, sink_tx)
+    }
+    const reply_rxs = thread.map(2, packets, function (pkt: JobPacket): thread.Receiver<|integer|>
+      pkt.reply:send("done:" .. pkt.id)
+      local tx, rx = thread.channel<|integer|>(1)
+      tx:send(pkt.id * 2)
+      tx:close()
+      return rx
+    end)
+    sink_tx:close()
+    local notifications = 0
+    for _, _ in sink_rx:incoming() do
+      notifications = notifications + 1
+    end
+    test.assert(notifications == 3, "endpoint T did not deliver all messages")
+    test.assert(#reply_rxs == 3)
+    for i = 1, 3 do
+      const rx = reply_rxs[i]
+      defer rx:close()
+      test.assert(rx:receive() == i * 11 * 2, "endpoint R returned wrong payload at " .. i)
+    end
+  end)
+end
+
+function test_thread_map_worker_error_unblocks_submitter(context: test.Context)
+  context:log("BEGIN expected uncaught async Task diagnostics")
+  runtime_test.run(function ()
+    const items: {integer} = {}
+    for i = 1, 20 do
+      items[i] = i
+    end
+    -- limit=1 (cap=2) with 20 items: submitter blocks on full jobs_tx while
+    -- worker raises on item 2. Must abort and wake submitter cleanly.
+    expect_error(function ()
+      thread.map(1, items, function (x: integer): integer
+        if x == 2 then
+          raise "worker map kaboom"
+        end
+        return x
+      end)
+    end, "worker map kaboom")
+
+    -- limit=2: one worker fails while sibling worker is sleeping.
+    expect_error(function ()
+      thread.map(2, {1, 2, 3, 4, 5, 6}, function (x: integer): integer
+        if x == 1 then
+          timer.sleep(60000)
+        elseif x == 2 then
+          raise "sibling worker kaboom"
+        end
+        return x
+      end)
+    end, "sibling worker kaboom")
+  end)
+  context:log("END expected uncaught async Task diagnostics")
+end
+
+function test_thread_map_submitter_and_startup_failure_wake_workers(_context: test.Context)
+  runtime_test.run(function ()
+    -- Submitter fails mid-slice on an untransferable item while workers wait
+    -- on jobs_rx after processing the earlier items.
+    const mixed: {value} = {1, 2, 3, 4, PrivateNonTransferable(99), 6, 7, 8}
+    expect_error(function ()
+      thread.map(2, mixed, function (item: value): integer
+        return (item as integer) + 1
+      end)
+    end, "record must be public with only public fields")
+
+    -- Pre-start spawn failure (untransferable worker closure capture) retires
+    -- already-started submitter and collector Tasks cleanly.
+    const secret = PrivateNonTransferable(7)
+    expect_error(function ()
+      thread.map(2, {1, 2, 3}, function (x: integer): integer
+        const _ = secret
+        return x
+      end)
+    end, "record must be public with only public fields")
+  end)
+end
+
+function test_thread_map_collector_decode_and_worker_send_failure(context: test.Context)
+  runtime_test.run(function ()
+    -- Real collector-side decode failure: worker results_tx:send SUCCEEDS
+    -- (to_transfer_payload succeeds on worker), and parent collector throws in
+    -- results_rx:incoming() -> from_transfer_payload. Remaining workers blocked
+    -- on full results_tx / jobs_rx must wake and retire cleanly.
+    const items: {integer} = {}
+    for i = 1, 20 do
+      items[i] = i
+    end
+    for limit = 1, 2 do
+      expect_error(function ()
+        thread.map(limit, items, function (x: integer): MapDecodeFail
+          if x == 2 then
+            return MapDecodeFail("FAIL_DECODE")
+          end
+          return MapDecodeFail("ok:" .. x)
+        end)
+      end, "collector decode boom")
+    end
+  end)
+
+  -- Worker-side untransferable return failure (encode fails inside worker).
+  context:log("BEGIN expected uncaught async Task diagnostics")
+  runtime_test.run(function ()
+    expect_error(function ()
+      thread.map(2, {1, 2, 3, 4, 5, 6}, function (x: integer): PrivateNonTransferable
+        return PrivateNonTransferable(x)
+      end)
+    end, "record must be public with only public fields")
+  end)
+  context:log("END expected uncaught async Task diagnostics")
+end
+
+function test_thread_map_worker_self_cancellation(_context: test.Context)
+  runtime_test.run(function ()
+    const items: {integer} = {}
+    for i = 1, 12 do
+      items[i] = i
+    end
+    local caught_reason: async.CancellationReason<|value|>? = nil
+    do
+      thread.map(2, items, function (x: integer): integer
+        if x == 2 then
+          async.running():cancel(async.CancellationReason.simple("worker self stop"))
+          async.checkpoint()
+        end
+        return x
+      end)
+    catch
+      test.assert(error is async.CancellationReason<|value|>,
+                  "expected CancellationReason, got: " .. strings.tostring(error))
+      caught_reason = error as async.CancellationReason<|value|>
+    end
+    test.assert(caught_reason ~= nil and reason_text(caught_reason) == "worker self stop",
+                "worker self-cancellation reason was lost or overwritten")
+  end)
+end
+
+function test_thread_map_external_caller_cancellation_retires_actors(_context: test.Context)
+  runtime_test.run(function ()
+    local started_tx, started_rx = thread.channel<|integer|>(4)
+    defer started_tx:close()
+    defer started_rx:close()
+    local retired_tx, retired_rx = thread.channel<|integer|>(4)
+    defer retired_tx:close()
+    defer retired_rx:close()
+
+    const caller = spawn_task(function (): {integer}
+      return thread.map(2, {1, 2, 3, 4}, function (x: integer): integer
+        defer retired_tx:send(x)
+        started_tx:send(x)
+        timer.sleep(60000)
+        return x
+      end)
+    end, "cancelled map caller")
+
+    -- Wait until both workers are live and suspended inside timer.sleep.
+    test.assert(started_rx:receive() > 0)
+    test.assert(started_rx:receive() > 0)
+
+    const reason = async.CancellationReason<|value|>.simple("caller cancelled map")
+    caller:cancel(reason)
+    const status = async.join(caller)
+    local is_cancelled, actual? = status:has_cancelled()
+    test.assert(is_cancelled and actual ~= nil and reason_text(actual) == "caller cancelled map",
+                "caller Task did not propagate external cancellation reason")
+
+    -- Phase 2 must have retired both workers BEFORE thread.map unwound.
+    local ok1, _? = retired_rx:try_receive()
+    local ok2, _? = retired_rx:try_receive()
+    test.assert(ok1 and ok2, "thread.map unwound before all workers retired")
+  end)
+end
+
+function test_thread_manual_capacity_one_fanin_recipe(context: test.Context)
+  -- Happy path: capacity-1 jobs and results channels with 6 items.
+  runtime_test.run(function ()
+    local jobs_tx, jobs_rx = thread.channel<|integer|>(1)
+    defer jobs_tx:close()
+    defer jobs_rx:close()
+    local results_tx, results_rx = thread.channel<|integer|>(1)
+    defer results_tx:close()
+    defer results_rx:close()
+
+    const collector = spawn_task(function (): integer
+      defer results_rx:close()
+      local total = 0
+      for _, val in results_rx:incoming() do
+        total = total + val
+      end
+      return total
+    end, "recipe collector")
+
+    const pool = thread.group(2, true)
+    for _ = 1, 2 do
+      pool:spawn_two(function (in_rx: thread.Receiver<|integer|>,
+                               out_tx: thread.Sender<|integer|>)
+        do
+          for _, job in in_rx:incoming() do
+            out_tx:send(job * 10)
+          end
+        catch
+          in_rx:close()
+          raise
+        end
+      end, jobs_rx, results_tx)
+    end
+
+    const producer = spawn_task(function (): nil
+      defer jobs_tx:close()
+      for i = 1, 6 do
+        jobs_tx:send(i)
+      end
+      return nil
+    end, "recipe producer")
+
+    const errs = pool:wait()
+    results_tx:close()
+
+    case async.join(producer)
+    when failed(err) then raise err.error, err.traceback
+    when cancelled(r) then raise r
+    else
+    end
+
+    local total = 0
+    case async.join(collector)
+    when succeeded(sum) then total = sum
+    when failed(err) then raise err.error, err.traceback
+    when cancelled(r) then raise r
+    else raise "collector did not finish"
+    end
+
+    if #errs > 0 then raise errs[1].error, errs[1].traceback end
+    test.assert(total == 210, "manual capacity-1 fan-in recipe wrong sum: " .. total)
+  end)
+
+  -- Worker-failure path: worker closes jobs_rx in catch so blocked capacity-1
+  -- producer wakes immediately without deadlocking.
+  context:log("BEGIN expected uncaught async Task diagnostics")
+  runtime_test.run(function ()
+    local jobs_tx, jobs_rx = thread.channel<|integer|>(1)
+    defer jobs_tx:close()
+    defer jobs_rx:close()
+    local results_tx, results_rx = thread.channel<|integer|>(1)
+    defer results_tx:close()
+    defer results_rx:close()
+
+    const collector = spawn_task(function (): integer
+      defer results_rx:close()
+      local total = 0
+      for _, val in results_rx:incoming() do
+        total = total + val
+      end
+      return total
+    end, "failing recipe collector")
+
+    const pool = thread.group(2, true)
+    for _ = 1, 2 do
+      pool:spawn_two(function (in_rx: thread.Receiver<|integer|>,
+                               out_tx: thread.Sender<|integer|>)
+        do
+          for _, job in in_rx:incoming() do
+            if job == 2 then
+              raise "recipe worker boom"
+            end
+            out_tx:send(job * 10)
+          end
+        catch
+          in_rx:close()
+          raise
+        end
+      end, jobs_rx, results_tx)
+    end
+
+    const producer = spawn_task(function (): nil
+      defer jobs_tx:close()
+      for i = 1, 10 do
+        jobs_tx:send(i)
+      end
+      return nil
+    end, "failing recipe producer")
+
+    const errs = pool:wait()
+    results_tx:close()
+    async.join(producer)
+    async.join(collector)
+    test.assert(#errs > 0, "expected worker failure from capacity-1 recipe")
+    test.assert(errs[1].error == "recipe worker boom",
+                "unexpected recipe error: " .. strings.tostring(errs[1].error))
+  end)
+  context:log("END expected uncaught async Task diagnostics")
+end
