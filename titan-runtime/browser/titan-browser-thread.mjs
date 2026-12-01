@@ -2428,11 +2428,9 @@ function bootWorker(create) {
       importsModule,
       vfs: undefined,
     };
-    if (storageUrls) {
-      childOptions.locateFile = name =>
-        name.endsWith('.worker.mjs') && storageUrls.worker ? storageUrls.worker :
-        name.endsWith('.sqlite3.wasm') && storageUrls.sqlite ? storageUrls.sqlite : name;
-    }
+    childOptions.locateFile = name =>
+      name.endsWith('.worker.mjs') && storageUrls?.worker ? storageUrls.worker :
+      name.endsWith('.sqlite3.wasm') && storageUrls?.sqlite ? storageUrls.sqlite : name;
 
     let instance;
     pendingWorkerBoot = {

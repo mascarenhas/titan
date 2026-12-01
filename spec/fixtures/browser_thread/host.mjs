@@ -10,7 +10,8 @@ function failure(error) {
 }
 
 export async function runScenario(url, args = [], opts = {}) {
-  const {default: create} = await import(url);
+  const blobUrls = [];
+  let locateFile;
   let stdout = '';
   let stderr = '';
   const outDec = new TextDecoder();
@@ -45,6 +46,22 @@ export async function runScenario(url, args = [], opts = {}) {
   };
 
   try {
+    let moduleUrl = url;
+    if (opts.asBlob) {
+      const fetchBlob = async (src, type) => {
+        const res = await fetch(src);
+        if (!res.ok) throw new Error(`fetch ${src}: HTTP ${res.status}`);
+        const blobUrl = URL.createObjectURL(new Blob([await res.arrayBuffer()], {type}));
+        blobUrls.push(blobUrl);
+        return blobUrl;
+      };
+      const base = url.replace(/\.mjs$/, '');
+      moduleUrl = await fetchBlob(url, 'text/javascript');
+      const wasmUrl = await fetchBlob(`${base}.wasm`, 'application/wasm');
+      const traceUrl = await fetchBlob(`${base}.wasm.trace`, 'application/octet-stream');
+      locateFile = name => (name.endsWith('.wasm.trace') ? traceUrl : wasmUrl);
+    }
+    const {default: create} = await import(moduleUrl);
     let imports;
     if (opts.loadImportsFrom) {
       imports = (await import(opts.loadImportsFrom)).default;
@@ -168,6 +185,7 @@ export async function runScenario(url, args = [], opts = {}) {
       stdout: bytes => { stdout += outDec.decode(bytes, {stream: true}); },
       stderr: bytes => { stderr += errDec.decode(bytes, {stream: true}); },
       bindings,
+      ...(locateFile ? {locateFile} : {}),
       ...(imports ? {imports} : {}),
       ...(opts.importsModule ? {importsModule: opts.importsModule} : {}),
     };
@@ -192,6 +210,7 @@ export async function runScenario(url, args = [], opts = {}) {
     restoreNotify();
     globalThis.__titanThreadTestHook = prevHook;
     if (instance) live.delete(instance);
+    for (const blobUrl of blobUrls) URL.revokeObjectURL(blobUrl);
   }
   return {
     kind: result?.kind ?? null,

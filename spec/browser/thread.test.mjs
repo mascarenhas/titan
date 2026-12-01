@@ -45,6 +45,9 @@ const strictCsp =
 const cspWorkerNone =
   "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'none'; " +
   "connect-src 'self'; img-src 'self'";
+const cspBlob =
+  "default-src 'none'; script-src 'self' blob: 'wasm-unsafe-eval'; worker-src 'self' blob:; " +
+  "connect-src 'self' blob:; img-src 'self'";
 function assertClean(report, expectedStdout) {
   const ctx = JSON.stringify(report);
   assert.equal(report.error, null, ctx);
@@ -298,8 +301,10 @@ async function serve() {
   const server = createServer((request, response) => {
     const raw = (request.url ?? '').split('?')[0];
     const cspNone = raw.startsWith('/isolated-csp-none/');
-    const isolated = cspNone || raw.startsWith('/isolated/');
+    const cspAllowBlob = raw.startsWith('/isolated-blob/');
+    const isolated = cspNone || cspAllowBlob || raw.startsWith('/isolated/');
     const stripped = cspNone ? raw.slice('/isolated-csp-none'.length) :
+      cspAllowBlob ? raw.slice('/isolated-blob'.length) :
       isolated ? raw.slice('/isolated'.length) :
       raw.startsWith('/plain/') ? raw.slice('/plain'.length) : raw;
     (async () => {
@@ -316,7 +321,7 @@ async function serve() {
         headers['Cross-Origin-Opener-Policy'] = 'same-origin';
         headers['Cross-Origin-Embedder-Policy'] = 'require-corp';
         headers['Cross-Origin-Resource-Policy'] = 'same-origin';
-        headers['Content-Security-Policy'] = cspNone ? cspWorkerNone : strictCsp;
+        headers['Content-Security-Policy'] = cspNone ? cspWorkerNone : cspAllowBlob ? cspBlob : strictCsp;
       }
       response.writeHead(200, headers);
       response.end(bytes);
@@ -407,6 +412,28 @@ async function runBrowserSuite(t, browser) {
     } finally {
       await cspPage.call('forceDisposeAll').catch(() => {});
       await cspPage.close();
+    }
+
+    // 22. COOP/COEP + blob: module URL on a thread-only (non-storage) image boots child Workers cleanly.
+    const blobIso = at('/isolated-blob');
+    const blobPage = await browser.page();
+    try {
+      await blobPage.goto(blobIso.page);
+      await t.test('22. Non-storage thread image loaded from blob: URL boots child Worker cleanly', async () => {
+        const report = await blobPage.call('runScenario', blobIso.custom, [], {
+          asBlob: true,
+          loadImportsFrom: blobIso.customImports,
+          importsModule: blobIso.customImports,
+        });
+        assertClean(report, 'custom-import-ok:42\n');
+        assert.equal(report.stats?.poisoned, false, JSON.stringify(report.stats));
+        assert.equal(report.stats?.workers, 0, JSON.stringify(report.stats));
+        const violations = await blobPage.call('violations');
+        assert.deepEqual(violations, []);
+      });
+    } finally {
+      await blobPage.call('forceDisposeAll').catch(() => {});
+      await blobPage.close();
     }
   } finally {
     await server.close();
