@@ -205,7 +205,7 @@ messaging adds no scheduler and does not resize the pool.
 holds only scalars, pointer tokens and borrowed byte ranges. It has no resource
 table and opens no attachment or claim scope, so `thread.Sender` and
 `thread.Receiver` cannot cross this boundary, even inside nominal payloads,
-custom hooks or closure captures. Use a thread packet route or an
+Arrays, custom hooks or closure captures. Use a thread packet route or an
 `async.Receiver` for them; see the
 [Lua API restriction](../language/standard-library-lua.md#transferring-values)
 and [packet scope rules](transfer-library.md#scoped-resource-table-and-manual-resource-ownership).
@@ -216,10 +216,12 @@ Array. Inside the protected call, `lua_state_execute` pushes nil, booleans,
 numbers and copied strings directly; state and pointer tokens as
 lightuserdata (a thread-tagged value for a foreign state's pointer would
 install a GC reference owned by the wrong state); a C function token as a
-zero-upvalue closure; and record, union, closure and record-payload entries
-through `lua_state_push_packet`. That helper calls the matching destination
-`TransferValue` constructor (`is_record`, `is_union`, `from_closure_payload`,
-`is_record_payload`) and then its `to_value`, so the chunk sees the
+zero-upvalue closure; and record, union, closure, record-payload, Array
+(`TITAN_LUA_ARRAY`), and counted primitive `owned T[]` (`TITAN_LUA_OWNED_ARRAY`)
+entries through `lua_state_push_packet`. That helper calls the matching
+destination `TransferValue` constructor (`is_record`, `is_union`,
+`from_closure_payload`, `is_record_payload`, `is_array`,
+`is_owned_foreign_array`) and then its `to_value`, so the chunk sees the
 reconstructed value. `titan.transfer` is loaded in the destination with
 `transfer_load_module` ([native module loading](transfer-library.md#native-module-loading)),
 not a global `require`.
@@ -232,7 +234,7 @@ each result by `lua_type`:
 | nil, boolean, integer, float, string | same kind; string bytes stay rooted in the result slot |
 | thread | borrowed `lua_State *` |
 | light userdata | pointer, same address |
-| full userdata | an explicit `TransferValue` (canonical metatable via `luaL_testudata`, read through its `TITAN_MT_PAYLOAD` reader; `lua_state_transfer_value`); else a branded Titan record or union through `TransferValue.from_value` (`lua_state_nominal_value`); else the `lua_touserdata` payload address |
+| full userdata | an explicit `TransferValue` (canonical metatable via `luaL_testudata`, read through its `TITAN_MT_PAYLOAD` reader; `lua_state_transfer_value`); else a branded Titan record, union, Array (`TITAN_ARRAY`/`TITAN_CONST_ARRAY`), or counted primitive `owned T[]` (`TITAN_OWNED` with an integer `TITAN_MT_PAYLOAD`) through `TransferValue.from_value` (`lua_state_nominal_value`); else the `lua_touserdata` payload address |
 | function | `TransferValue.from_value` (`lua_state_converted_value`): a zero-upvalue C function becomes its function pointer, a Titan closure becomes a [closure snapshot](transfer-library.md#closure-snapshots), anything else raises |
 | table, other | raises `cannot transfer Lua <type> from an independent state` |
 
@@ -241,8 +243,9 @@ wrapper and its strings until the host has copied them. Custom record hooks
 take precedence over structural encoding and must not yield
 ([hook rules](transfer-library.md#flat-packets-and-direct-classification)).
 After native execution, `LuaCall:values` copies every string into the host and
-builds host `TransferValue` wrappers. Returned record, union and closure entries
-stay policies: the host reconstructs them only through an explicit `to_value`.
+builds host `TransferValue` wrappers. Returned record, union, closure, Array,
+and `owned T[]` entries stay policies: the host reconstructs them only through
+an explicit `to_value`.
 
 Pointer results do not retain their source object. Callers must keep a
 source-state root for a returned thread or userdata after the result slot is

@@ -250,9 +250,11 @@ signedness varies across targets follow each target's ABI.
 or `TitanValue_OwnedCArray owned_c_array = 7`. `TitanValue_Nominal` carries the
 declaring module name at field 1, the qualified nominal name at field 2, and the
 nominal's wire bytes at field 3. `TitanValue_OwnedCArray` carries a
-`TitanValue_OwnedCArrayType` descriptor at field 1 (`module = 1`, `builtin = 2`,
-`repeated TitanValue_CTypedef typedefs = 3` with `name = 1`, `quals = 2`,
-`origin = 3`, and `wire_family = 4`) and the packed `items = 1` payload message
+`TitanValue_OwnedCArrayType` descriptor at field 1 (`optional bytes module = 1`,
+`optional bytes builtin = 2`, `repeated TitanValue_CTypedef typedefs = 3` where
+each `TitanValue_CTypedef` carries `optional bytes name = 1`,
+`repeated bytes quals = 2`, and `optional bytes origin = 3`, and
+`optional uint32 wire_family = 4`) and the packed `items = 1` payload message
 bytes at field 2. Decoding takes the last recognized arm and treats an empty
 message as `nil`.
 

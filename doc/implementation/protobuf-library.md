@@ -113,12 +113,12 @@ buffers from any external or caller-decorated `grow` callback without reading
 buffers all initialize through `init_heap_buffer`.
 
 To keep `buf->grow` invariant across every generated borrow without adding
-per-field checks, both `encoder.titan` (`Encoder:hook_field`,
-`encode_resource_field` via `buffer_grow_changed`) and `titan-runtime/transfer.h`
-(`titan_codec_encode_handoff` around `titan_codec_call`) snapshot `buf->grow`
-before invoking a user hook or resource callback and raise
-`"protobuf: buffer grow callback changed during encode"` immediately if the
-callback replaced it.
+per-field checks, `encoder.titan` (`Encoder:hook_field`), `protobuf.titan`
+(`encode_resource_field`, both via `buffer_grow_changed`), and
+`titan-runtime/transfer.h` (`titan_codec_encode_handoff` around
+`titan_codec_call`) snapshot `buf->grow` before invoking a user hook or
+resource callback and raise `"protobuf: buffer grow callback changed during encode"`
+immediately if the callback replaced it.
 
 `buf` must point to a live, initialized `titan_protobuf_buffer`. Each
 inspected-root helper records its starting length, creates one `Encoder`
@@ -490,10 +490,12 @@ new string before polling, without an extra byte copy. Deferring the poll to
 the next entry would let a trimming allocator such as glibc's return its free
 tail before each large string allocation, repeatedly releasing and faulting
 the same pages.
-inspected-root entries, `deserialize`, `deserialize_nominal*`, transfer
-packets, and every nested record or union reached by either codec; a nominal
-with a codec always decodes through it. The collaboration entry
-`serialize_generated_to_buffer` runs the supplied generated root even when
+
+Generated codecs serve `serialize_to_buffer` (before `reflect.inspect`, on
+trusted buffers), the inspected-root entries, `deserialize`,
+`deserialize_nominal*`, transfer packets, and every nested record or union
+reached by either codec; a nominal with a codec always decodes through it. The
+collaboration entry `serialize_generated_to_buffer` runs the supplied generated root even when
 the diagnostic `use_generated_codecs(false)` disables ordinary generated
 lookup. Native differential tests use that diagnostic as the reflective
 oracle, comparing error messages up to the optional abbreviated suffix.
@@ -507,6 +509,7 @@ The execution roots have function-level `catch` clauses:
 `serialize_array_to_buffer_with_context`, `deserialize_record_buffer`,
 `deserialize_union_buffer`, `deserialize_fields_slice`, and
 `deserialize_array_slice` (`is_array_root`). Public entries that
+forward to these roots, including `PortableCodec:encode` and `decode`, do not
 add a second catch.
 
 `locate_encoding` and `locate_decoding` ignore non-string errors and strings
@@ -614,11 +617,14 @@ ordinary metadata and a one-endpoint attachment tail fit in its slack.
 Callers allocate the buffer descriptor as GC-owned storage
 (`owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()`). The
 descriptor's GC ownership is separate from its heap buffer: pair
-`titan_protobuf_buf_init_heap` with `defer ffi.titan_protobuf_buf_free_heap(buf)`
-so `buf->data` is freed on normal exit or unwind. This storage choice is not a
-requirement of caught-error recovery: an automatic descriptor passed through a
-tracked mutable address also retains the serializer's completed writes.
-String-returning entry points
+`protobuf.init_heap_buffer(buf, 0)` with `defer ffi.titan_protobuf_buf_free_heap(buf)`
+so `buf->data` is freed on normal exit or unwind. Initializing directly with the
+C inline `titan_protobuf_buf_init_heap` installs the header's `static inline
+titan_protobuf_heap_grow`, which `is_trusted_buffer` treats as an untrusted
+custom `grow` callback and therefore encodes on the reflective path. This
+storage choice is not a requirement of caught-error recovery: an automatic
+descriptor passed through a tracked mutable address also retains the
+serializer's completed writes.
 use such a heap buffer outside the Lua GC and materialize the final Lua string
 once at the root. Never keep an interior `data` pointer across a reservation.
 
@@ -658,35 +664,43 @@ A Titan Array's backing `Table *` stores its `Udata *` proxy at physical index
 0, its logical length in `*lenhint(backing)`, and positive elements `1..len` in
 Lua 5.5's split tag/value lanes (`*getArrTag(backing, i)` and
 `*getArrVal(backing, i)`). `titan_codec_scan_packed_array` (`transfer.h`) walks
-`*getArrTag` directly across `1..len` (`len < backing->asize`) without casting
-or coercing:
+`*getArrTag` directly across `1..len` (`len < backing->asize`):
 
-- Typed `{boolean}` / `{boolean?}`, `{integer}` / `{integer?}`, and `{float}` /
-  `{float?}` require every tag in `1..len` to match `LUA_VFALSE`/`LUA_VTRUE`,
-  `LUA_VNUMINT`, or `LUA_VNUMFLT` respectively and target field `packed = 3`.
+- Typed `{boolean}` / `{boolean?}` require `LUA_VFALSE`/`LUA_VTRUE` and typed
+  `{integer}` / `{integer?}` require `LUA_VNUMINT` without coercion, while typed
+  `{float}` / `{float?}` accept both `LUA_VNUMFLT` and `LUA_VNUMINT` (widening
+  integers via `(double)i`); all three target field `packed = 3`.
 - Dynamic `{value}` / erased `{T}` / root transferred Arrays classify from
   element 1 and require every remaining tag in `1..len` to match the same exact
-  scalar lane (`packed_bool = 3`, `packed_int = 4`, `packed_float = 5`).
+  scalar lane without coercion (`packed_bool = 3`, `packed_int = 4`,
+  `packed_float = 5` with strict `LUA_VNUMFLT`).
 - Empty Arrays (`len == 0`) emit only `is_const = 2` (checked at `depth`,
-  never guessing a packed lane). Non-empty packed Arrays check `depth + 1 <=
-  TITAN_CODEC_DEPTH_LIMIT`, reserve exact body bytes once, and write via
+  distinguishing absence from an empty container and never guessing a packed
+  lane). Non-empty packed Arrays check `depth + 1 <= TITAN_CODEC_DEPTH_LIMIT`,
+  reserve exact body bytes once, and write via
   `titan_codec_write_packed_array_body_unchecked`. When `!trusted_buf` in
   `titan_codec_try_put_packed_array_value`, the Array proxy is rooted on the
   Lua stack across the custom `grow` call and re-scanned afterward before any
   unchecked write (falling back to slot-1 if mutated past fit).
 - Arrays containing interior `nil` holes, mixed types, or non-scalar elements
   fall back to `items = 1` slot messages, where nil slots produce empty element
-  messages and `is_const = 2` preserves maybe-const state.
+  messages and `is_const = 2` preserves maybe-const state. Nil/optional omission
+  and explicit scalar defaults match the presence markers in generated proto3
+  schemas.
 
 Decoding uses `titan_codec_try_get_packed_array` /
 `titan_codec_try_get_packed_array_value` for single-resize bulk construction:
 pass 1 validates wire framing, enforces `depth + 1` only when a packed field is
-non-empty (`length > 0`), and counts elements (`titan_codec_validate_packed_bools`,
-`titan_codec_validate_packed_varints`, or 8-byte float stride); pass 2 allocates
-one Array proxy and sizes its backing `Table *` once (capped by
-`titan_codec_array_max_capacity()`) and populates `*getArrTag`/`*getArrVal`
-directly. Legacy `items = 1` wire, interleaved packed/slot occurrences, or
-errors requiring path attribution fall back to reflective `decode_array`.
+non-empty (`length > 0`), and counts elements inline (single-byte fast scan or
+`titan_codec_varint` for booleans, `titan_codec_varint` for integers, 8-byte
+stride for floats); pass 2 allocates one Array proxy and sizes its backing
+`Table *` once (capped by `titan_codec_array_max_capacity()`) and populates
+`*getArrTag`/`*getArrVal` directly. The standalone helpers
+`titan_codec_validate_packed_bools` and `titan_codec_validate_packed_varints`
+are instead used by the cross-worker transcode and owned-array wire validators
+in `decoder.titan`. Legacy `items = 1` wire, interleaved packed/slot
+occurrences, or errors requiring path attribution fall back to reflective
+`decode_array`.
 
 ### Owned and fixed primitive C arrays
 
@@ -697,9 +711,10 @@ primitive C arrays emit `packed = 3` (`Encoder:foreign_array` and
 `titan_codec_put_c_array_field`) and verify exact length `N` on decode; counted
 `owned T[]` arrays emit `items = 1` (`Encoder:owned_foreign_array_field`,
 `serialize_owned_foreign_array_to_buffer`, and `titan_codec_put_owned_c_field`,
-using `titan_codec_put_owned_c_data` with Lua-stack rooting and re-check across
-custom `grow` callbacks). Static `owned char[]` and `foreign char[N]` use
-`TITAN_CODEC_WIRE_SINT64` on every target.
+using `titan_codec_put_owned_c_data`, which re-measures integer varint lengths
+after a custom `grow` callback and falls back to checked nested varint appends
+if the payload grew past capacity). Static `owned char[]` and `foreign char[N]`
+use `TITAN_CODEC_WIRE_SINT64` on every target.
 
 Destination metatable identity and element byte size never come from wire bytes:
 

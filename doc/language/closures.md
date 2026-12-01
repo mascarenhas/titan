@@ -355,14 +355,17 @@ Capture rules across states:
 - **Allowed captures:** Primitive values, strings, nested Titan closures,
   bound concrete methods (copying their receiver), public records and unions
   eligible for protobuf serialization, public records defining
-  [custom transfer hooks](async-io.md#custom-record-transfer), retained
+  [custom transfer hooks](async-io.md#custom-record-transfer), Titan Arrays
+  (`{T}` and `const {T}` of transferable elements), counted primitive
+  `owned T[]` arrays (1–64-bit C integers or `float`/`double`), retained
   `TransferValue` wrappers (preserved as wrappers rather than unwrapped), and
   raw C pointers (keeping caller-managed lifetimes). Callable adjustments
   preserve both source and target signatures.
 - **Rejected captures:** Cycles (including a closure capturing itself through
-  a mutable variable), direct Arrays, Maps, Interfaces (including bound
-  Interface methods), `owned` C storage, `local` nominal types, and non-`nil`
-  Lua `Udata` pointers.
+  a mutable variable), Maps, Interfaces (including bound Interface methods),
+  non-counted `owned *T` pointers, `owned T[]` over aggregates, pointers,
+  `long double`, or integers wider than 64 bits, `local` nominal types, and
+  non-`nil` Lua `Udata` pointers.
 
 The snapshot retains no reference to the source state's closures, strings, or
 heap objects. See [Concurrency](concurrency.md) and

@@ -317,7 +317,8 @@ Values passed across `thread.spawn*`, `thread.channel`, `Thread` returns, `async
 | Titan closures | Entry plus snapshotted captures; mutable captures become independent fresh cells in the destination; module variables bind to the destination's module instance |
 | `thread.Sender<|T|>`, `thread.Receiver<|T|>` | Reference-counted packet attachments; automatically released if an unread packet is discarded |
 | Manual-handoff resources (`net.Connection`, `ssl.Connection`, `http.Exchange`, `websocket.Connection`, `fs.File`, `os` streams, `sqlite3.Connection`) | Transferred via `to_transfer_payload` / `from_transfer_payload`; sender detaches ownership and caller must adopt once or explicitly discard |
-| Top-level Arrays `{T}`, Maps `{K: V}`, Interfaces, Lua closures | Rejected directly; wrap an Array in a public `record` or `union` before sending |
+| Titan Arrays (`{T}`, `const {T}`) and counted primitive `owned T[]` arrays | Serialized via [protobuf](standard-library-protobuf.md) (Arrays preserve `const` status, interior `nil` holes, nested nominals, and hook-bearing elements under packet-scope rules; counted primitive `owned T[]` resolves destination metatable/sizing locally and preloads typedef modules on demand) |
+| Maps `{K: V}`, Interfaces, Lua closures, non-counted `owned *T` pointers, and `owned T[]` over aggregates, pointers, `long double`, or >64-bit integers | Rejected directly |
 
 Do **not** hold blocking OS locks (`uv.mutex_t`) across an `async` suspension point or wait for a sibling Task on the same event loop to unlock them: `uv.mutex_t` blocks the entire OS thread. Use `thread.channel` for cross-thread coordination instead.
 
