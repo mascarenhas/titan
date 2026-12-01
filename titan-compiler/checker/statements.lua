@@ -48,7 +48,8 @@ function checkrepeat(node, st, errors)
     local after_body = da_state()
     node._until_unreachable = (not after_body.reachable) or nil
     checkcondition(node.condition, st, errors)
-    return after_body
+    da_set_state(after_body)
+    return ret
 end
 
 -- Typechecks a for loop statement
@@ -1096,24 +1097,31 @@ checkstat_visitor = util.make_visitor({
         loop_depth = loop_depth + 1
         table.insert(loop_frames, frame)
         da_set_state(cur)
+        local body_returns
         local after_body
         if node.block._tag == "Ast.StatBlock" then
-            after_body = st:with_block(checkrepeat, node, st, errors)
-            after_body = da_prune(after_body, #st.blocks)
+            body_returns = st:with_block(checkrepeat, node, st, errors)
+            after_body = da_prune(da_state(), #st.blocks)
         else
             -- `repeat ... catch ... until` parses `node.block` as an
             -- `Ast.StatTry` whose body and catch are sibling scopes; neither
             -- sibling's inner locals remain visible in `until`.
-            local tret = checkstat(node.block, st, errors)
-            if tret then da_set_state(DA_DEAD) end
+            body_returns = checkstat(node.block, st, errors)
+            if body_returns then da_set_state(DA_DEAD) end
             after_body = da_state()
             node._until_unreachable = (not after_body.reachable) or nil
             checkcondition(node.condition, st, errors)
+            da_set_state(after_body)
         end
         table.remove(loop_frames)
         loop_depth = loop_depth - 1
-        da_set_state(da_meet(after_body, frame.da_break_exit))
-        return false
+
+        local literal_false = node.condition._tag == "Ast.ExpBool"
+            and node.condition.value == false
+        local normal_exit = literal_false and DA_DEAD or after_body
+        local exit_da = da_meet(normal_exit, frame.da_break_exit)
+        da_set_state(exit_da)
+        return (body_returns or literal_false) and not frame.has_break
     end,
 
     ["Ast.StatFor"] = function(node, st, errors)
@@ -1159,7 +1167,7 @@ checkstat_visitor = util.make_visitor({
         end
         if valid then
             local frame = loop_frames[#loop_frames]
-            if frame then
+            if frame and da_state().reachable then
                 frame.has_break = true
                 da_record_break(frame)
             else
@@ -1274,13 +1282,14 @@ checkstat_visitor = util.make_visitor({
             prot_exit = body_da
         end
 
-        local fret = false
+        local finally_diverges = false
         if node.finallyblock then
             -- A finally is straight-line: no `return` and no finally-escaping
-            -- `break` may leave it (only a `raise` overrides). Bump `in_finally`
-            -- and stamp `finally_loop_floor` to the current loop depth (so a
-            -- `break` to a loop opened INSIDE the finally is still legal),
-            -- saving/restoring the outer floor for nested constructs.
+            -- `break` may leave it (only a `raise` or non-exiting loop
+            -- overrides). Bump `in_finally` and stamp `finally_loop_floor` to
+            -- the current loop depth (so a `break` to a loop opened INSIDE the
+            -- finally is still legal), saving/restoring the outer floor for
+            -- nested constructs.
             st:open_block(node.finallyblock)
             in_finally = in_finally + 1
             local saved_catch = catch_depth
@@ -1288,12 +1297,15 @@ checkstat_visitor = util.make_visitor({
             local saved_floor = finally_loop_floor
             finally_loop_floor = loop_depth
             da_set_state(entry_da)
-            fret = checkstat(node.finallyblock, st, errors)
+            local fret = checkstat(node.finallyblock, st, errors)
+            local finally_da = da_state()
             finally_loop_floor = saved_floor
             catch_depth = saved_catch
             in_finally = in_finally - 1
             st:close_block()
-            if fret then
+            finally_diverges = fret
+                or (entry_da.reachable and not finally_da.reachable)
+            if finally_diverges then
                 prot_exit = DA_DEAD
                 if target_loop then
                     target_loop.has_break = saved_has_break
@@ -1313,10 +1325,8 @@ checkstat_visitor = util.make_visitor({
         da_set_state(prot_exit)
         -- Non-fallthrough (B.2): the construct cannot reach its successor iff
         -- the finally cannot fall through, OR the body cannot fall through and
-        -- (there is no catch, or the catch also cannot fall through). `raise`
-        -- counts as a terminator, so an unconditional finally raise satisfies
-        -- `fret`.
-        return (node.finallyblock and fret)
+        -- (there is no catch, or the catch also cannot fall through).
+        return (node.finallyblock and finally_diverges)
             or (bret and (not node.catchblock or cret))
     end,
 

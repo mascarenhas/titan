@@ -126,9 +126,12 @@ local function statement_expressions(node, visit)
         return visit(node.exp) or visit(node.trace)
     elseif tag == "Ast.StatCase" then
         return visit(node.exp)
-    elseif tag == "Ast.StatWhile"
-           or (tag == "Ast.StatRepeat" and not node._until_unreachable) then
+    elseif tag == "Ast.StatWhile" then
         return visit(node.condition)
+    elseif tag == "Ast.StatRepeat" then
+        if not node._until_unreachable then
+            return visit(node.condition)
+        end
     elseif tag == "Ast.StatFor" then
         return visit(node.start) or visit(node.finish) or visit(node.inc)
     elseif tag == "Ast.StatIf" then
@@ -454,23 +457,24 @@ collect_writes_stat = function(node, out)
     elseif tag == "Ast.StatRaise" then
         coder._collect_writes_exp(node.exp, out)
         coder._collect_writes_exp(node.trace, out)
-    elseif tag == "Ast.StatWhile" or tag == "Ast.StatRepeat"
-            or tag == "Ast.StatFor" or tag == "Ast.StatForIn" then
-        if tag == "Ast.StatWhile"
-           or (tag == "Ast.StatRepeat" and not node._until_unreachable) then
+    elseif tag == "Ast.StatWhile" then
+        coder._collect_writes_exp(node.condition, out)
+        collect_writes_stat(node.block, out)
+    elseif tag == "Ast.StatRepeat" then
+        collect_writes_stat(node.block, out)
+        if not node._until_unreachable then
             coder._collect_writes_exp(node.condition, out)
-        elseif tag == "Ast.StatFor" then
-            coder._collect_writes_exp(node.start, out)
-            coder._collect_writes_exp(node.finish, out)
-            coder._collect_writes_exp(node.inc, out)
-        else
-            for _, exp in ipairs(node.exps) do
-                coder._collect_writes_exp(exp, out)
-            end
         end
-        if tag == "Ast.StatForIn" then
-            for _, decl in ipairs(node.decls) do set_add(out, decl) end
+    elseif tag == "Ast.StatFor" then
+        coder._collect_writes_exp(node.start, out)
+        coder._collect_writes_exp(node.finish, out)
+        coder._collect_writes_exp(node.inc, out)
+        collect_writes_stat(node.block, out)
+    elseif tag == "Ast.StatForIn" then
+        for _, exp in ipairs(node.exps) do
+            coder._collect_writes_exp(exp, out)
         end
+        for _, decl in ipairs(node.decls) do set_add(out, decl) end
         collect_writes_stat(node.block, out)
     elseif tag == "Ast.StatIf" then
         for _, t in ipairs(node.thens) do

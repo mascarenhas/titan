@@ -908,11 +908,46 @@ describe("definite assignment for uninitialized locals (typechecker)", function(
                     end
                     return x
                 end
+                function overridden_repeat_defer_break(b: boolean): integer
+                    local x: integer
+                    while true do
+                        if b then
+                            defer do repeat raise "stop" until true end
+                            break
+                        end
+                        x = 1
+                        break
+                    end
+                    return x
+                end
+                function overridden_repeat_in_try(b: boolean): integer
+                    local x: integer
+                    while true do
+                        do
+                            defer do repeat raise "stop" until true end
+                            if b then break end
+                        catch
+                            x = 2
+                            break
+                        end
+                        x = 1
+                        break
+                    end
+                    return x
+                end
                 function overridden_infinite(): integer
                     while true do
                         defer do raise "always" end
                         break
                     end
+                end
+                function repeat_dead_nested_in_try(): integer
+                    do
+                        repeat break until false
+                    catch
+                        return -1
+                    end
+                    return 42
                 end
             ]])
             assert.is_true(find_function(ast_dead, "dead_until_break").block.stats[1]._until_unreachable)
@@ -960,6 +995,44 @@ describe("definite assignment for uninitialized locals (typechecker)", function(
                             break
                         end
                         x = 2
+                        break
+                    end
+                    return x
+                end
+            ]])
+
+            assert_error("local variable 'x' may be uninitialized when used", [[
+                function repeat_break_defer_falls_through(b: boolean): integer
+                    local x: integer
+                    while true do
+                        if b then
+                            defer do
+                                repeat
+                                    break
+                                until false
+                            end
+                            break
+                        end
+                        x = 1
+                        break
+                    end
+                    return x
+                end
+            ]])
+
+            assert_error("local variable 'x' may be uninitialized when used", [[
+                function repeat_conditional_raise_defer(b: boolean, c: boolean): integer
+                    local x: integer
+                    while true do
+                        if b then
+                            defer do
+                                repeat
+                                    if c then raise "stop" else break end
+                                until false
+                            end
+                            break
+                        end
+                        x = 1
                         break
                     end
                     return x

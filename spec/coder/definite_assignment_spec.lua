@@ -461,11 +461,63 @@ describe("definite assignment for uninitialized locals (code generator)", functi
                     return foreign_dead_until() as integer
                 end
 
+                function dead_until_nested_in_try(): integer
+                    do
+                        repeat break until false
+                    catch
+                        return -1
+                    end
+                    return 42
+                end
+
+                function dead_until_nested_in_try_spill(flag: boolean): integer
+                    local x = 1
+                    do
+                        repeat
+                            x = 2
+                            if flag then raise "boom" end
+                            break
+                        until false
+                    catch
+                        return x
+                    end
+                    return x + 40
+                end
+
                 function overridden_defer_break(b: boolean): integer
                     local x: integer
                     while true do
                         if b then
                             defer do raise "stop" end
+                            break
+                        end
+                        x = 1
+                        break
+                    end
+                    return x
+                end
+
+                function overridden_repeat_defer_break(b: boolean): integer
+                    local x: integer
+                    while true do
+                        if b then
+                            defer do repeat raise "stop" until true end
+                            break
+                        end
+                        x = 1
+                        break
+                    end
+                    return x
+                end
+
+                function overridden_repeat_in_try(b: boolean): integer
+                    local x: integer
+                    while true do
+                        do
+                            defer do repeat raise "stop" until true end
+                            if b then break end
+                        catch
+                            x = 2
                             break
                         end
                         x = 1
@@ -488,10 +540,18 @@ describe("definite assignment for uninitialized locals (code generator)", functi
                 assert(test.dead_until_defer() == 1)
                 assert(test.dead_until_before_break(true) == 4)
                 assert(test.dead_until_before_break(false) == 4)
+                assert(test.dead_until_nested_in_try() == 42)
+                assert(test.dead_until_nested_in_try_spill(false) == 42)
+                assert(test.dead_until_nested_in_try_spill(true) == 2)
                 assert(test.run_foreign_dead_until() == 3)
                 assert(test.overridden_defer_break(false) == 1)
                 local ok, err = pcall(test.overridden_defer_break, true)
                 assert(not ok and tostring(err):find("stop", 1, true), tostring(err))
+                assert(test.overridden_repeat_defer_break(false) == 1)
+                local ok2, err2 = pcall(test.overridden_repeat_defer_break, true)
+                assert(not ok2 and tostring(err2):find("stop", 1, true), tostring(err2))
+                assert(test.overridden_repeat_in_try(false) == 2)
+                assert(test.overridden_repeat_in_try(true) == 2)
                 assert(test.assignable_const_ptr_target() == 54)
             ]])
         end)
