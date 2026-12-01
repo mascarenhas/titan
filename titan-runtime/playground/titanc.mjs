@@ -243,7 +243,14 @@ export async function openCompiler({wasm, catalog, analysisTarget, absentModules
     // titan-storage-worker.mjs, titan-sqlite3-service.wasm) let an image that
     // links the storage runtime embed it; `companions` maps each file to
     // publish beside app.wasm to its bytes.
-    build_trace({linked, identity, factory, loader, vfs, sql, worker, sqlite, process, threads}) {
+    prepare_trace(linked) {
+      if (!(linked instanceof Uint8Array)) {
+        throw new TypeError('prepare_trace linked image must be bytes');
+      }
+      const {value, rest: [wasmBytes, mapBytes]} = call(['prepare_trace', linked]);
+      return {wasm: wasmBytes.slice(), map: mapBytes.slice(), capabilities: value};
+    },
+    build_trace({linked, map: preMap, identity, factory, loader, vfs, sql, worker, sqlite, process, threads}) {
       const parts = [vfs, sql, worker, sqlite];
       const hasStorage = parts.some(part => part !== undefined);
       if (hasStorage && parts.some(part => typeof part !== 'string' && !(part instanceof Uint8Array))) {
@@ -255,14 +262,18 @@ export async function openCompiler({wasm, catalog, analysisTarget, absentModules
       if (threads !== undefined && typeof threads !== 'string' && !(threads instanceof Uint8Array)) {
         throw new TypeError('build_trace threads source must be a string or bytes');
       }
+      if (preMap !== undefined && typeof preMap !== 'string' && !(preMap instanceof Uint8Array)) {
+        throw new TypeError('build_trace source map must be a string or bytes');
+      }
       const optional = hasStorage ? ['storage', ...parts] : [];
       if (process !== undefined) optional.push('process', process);
       if (threads !== undefined) optional.push('threads', threads);
+      if (preMap !== undefined) optional.push('map', preMap);
       const {value, rest: [mjs, wasmBytes, trace, map, ...files]} =
         call(['build_trace', linked, identity, factory, loader, ...optional]);
-      const companions = Object.fromEntries(value.map((name, index) => [name, files[index].slice()]));
+      const companions = Object.fromEntries(value.companions.map((name, index) => [name, files[index].slice()]));
       return {mjs: decoder.decode(mjs), wasm: wasmBytes.slice(), trace: trace.slice(), map: decoder.decode(map),
-        companions};
+        companions, capabilities: value.capabilities};
     },
     dispose: retire,
   };

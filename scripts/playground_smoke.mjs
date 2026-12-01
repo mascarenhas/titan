@@ -2,16 +2,36 @@
 // adapter, opens over its own catalog; checks, describes, completes and emits
 // a program; recovers from refused requests; and refuses work once disposed.
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
+import {access, readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-
+import {gunzipSync} from 'node:zlib';
 const bundle = process.argv[2];
 const asset = name => readFile(join(bundle, name)).then(bytes => new Uint8Array(bytes));
 const {openCompiler} = await import(pathToFileURL(join(bundle, 'titanc.mjs')).href);
 const assets = {wasm: await asset('titanc.wasm'), catalog: await asset('stdlib_catalog.bin'),
   analysisTarget: await asset('analysis-target'), absentModules: await asset('absent-modules')};
 
+// Canonical titan.a.gz replaces raw titan.a, stays under 25 MiB, uses a
+// normalized RFC 1952 header, and binds its decoded SHA-256 to link-plan.json
+// and analysis-target.
+await assert.rejects(access(join(bundle, 'titan.a')));
+const providerGz = await asset('titan.a.gz');
+assert.ok(providerGz.length > 0 && providerGz.length < 25 * 1024 * 1024);
+assert.equal(providerGz[0], 0x1f);
+assert.equal(providerGz[1], 0x8b);
+assert.equal(providerGz[2], 8);
+assert.equal(providerGz[3], 0);
+assert.deepEqual([...providerGz.subarray(4, 8)], [0, 0, 0, 0]);
+assert.equal(providerGz[9], 0xff);
+const providerRaw = gunzipSync(providerGz);
+const providerSha = createHash('sha256').update(providerRaw).digest('hex');
+const linkPlan = JSON.parse(new TextDecoder().decode(await asset('link-plan.json')));
+assert.deepEqual(linkPlan.provider_archive, {
+  path: 'titan.a.gz', encoding: 'gzip', bytes: providerRaw.length, sha256: providerSha,
+});
+assert.ok(Buffer.from(assets.analysisTarget).includes(Buffer.from(providerSha, 'utf8')));
 // A damaged catalog fails the open itself.
 const damaged = assets.catalog.slice();
 damaged[damaged.length - 1] ^= 0xff;
@@ -34,6 +54,14 @@ const broken = compiler.check({...files, 'moons.titan': 'function count(): integ
 assert.equal(broken.length, 1);
 assert.deepEqual(broken[0].at, {path: 'moons.titan', from: 35, to: 35});
 assert.match(broken[0].message, /expected integer but found string/);
+// Exercise definite-assignment analysis packed into titanc.wasm (PR #464).
+assert.deepEqual(compiler.check({'main.titan':
+  'function pick(flag: boolean): integer\n  local x: integer\n  if flag then x = 1 else x = 2 end\n  return x\nend\n' +
+  'function main(_args: {string}): integer\n  return pick(true)\nend\n'}), []);
+const unassigned = compiler.check({'main.titan':
+  'function pick(flag: boolean): integer\n  local x: integer\n  if flag then x = 1 end\n  return x\nend\n'});
+assert.equal(unassigned.length, 1);
+assert.match(unassigned[0].message, /may be uninitialized when used/);
 
 const count = main.indexOf('count()');
 const hover = compiler.hover(files, {path: 'main.titan', offset: count + 1});
@@ -73,13 +101,25 @@ for (const name of ['titan-browser-vfs.mjs', 'titan-browser-sql.mjs', 'titan-sto
   assert.ok((await asset(name)).length > 0, name);
 }
 
-// Exercise the real titanc.mjs -> titanc.wasm -> playground.lua build_trace
-// gating path across process, threads, storage, and combined sources.
+// Exercise the real titanc.mjs -> titanc.wasm -> playground.lua prepare_trace
+// and build_trace gating paths across storage, process, threads, and map args.
 const enc = new TextEncoder();
-const wasmSection = (id, body) => [id, body.length, ...body];
+const uleb = n => {
+  const out = [];
+  do {
+    let b = n & 0x7f;
+    n >>>= 7;
+    if (n) b |= 0x80;
+    out.push(b);
+  } while (n);
+  return out;
+};
+const wasmSection = (id, body) => [id, ...uleb(body.length), ...body];
 const wasmStr = s => { const b = [...enc.encode(s)]; return [b.length, ...b]; };
-const minimalWasm = ({withProcess = false, withThread = false} = {}) => {
+const minimalWasm = ({withVfs = false, withSql = false, withProcess = false, withThread = false, withDebug = true} = {}) => {
   const imps = [];
+  if (withVfs) imps.push([...wasmStr('env'), ...wasmStr('titan_browser_vfs_linked'), 0, 1]);
+  if (withSql) imps.push([...wasmStr('env'), ...wasmStr('titan_browser_sql_retire_sync'), 0, 0]);
   if (withProcess) imps.push([...wasmStr('env'), ...wasmStr('titan_browser_process_linked'), 0, 1]);
   if (withThread) imps.push([...wasmStr('env'), ...wasmStr('titan_browser_thread_channel_is_closed'), 0, 2]);
   return new Uint8Array([
@@ -88,7 +128,7 @@ const minimalWasm = ({withProcess = false, withThread = false} = {}) => {
     ...(imps.length ? wasmSection(2, [imps.length, ...imps.flat()]) : []),
     ...wasmSection(3, [1, 0]),
     ...wasmSection(10, [1, 2, 0, 0x0b]),
-    ...wasmSection(0, wasmStr('.debug_line')),
+    ...(withDebug ? wasmSection(0, wasmStr('.debug_line')) : []),
   ]);
 };
 const factorySrc = await asset('titan-wasm-factory.mjs');
@@ -103,9 +143,36 @@ const smokeId = '0123456789abcdef'.repeat(4);
 const plainTrace = compiler.build_trace({linked: minimalWasm(), identity: smokeId,
   factory: factorySrc, loader: loaderSrc, process: processSrc, threads: threadSrc});
 assert.deepEqual(plainTrace.companions, {});
+assert.deepEqual(plainTrace.capabilities, {storage: null, process: false, threads: false});
 assert.ok(!plainTrace.mjs.includes('titanBrowserProcess'));
 assert.ok(!plainTrace.mjs.includes('titanBrowserThreads'));
 assert.ok(!plainTrace.mjs.includes('moduleUrl'));
+// prepare_trace strips .debug_* and reports authoritative capabilities, and
+// build_trace accepts the precomputed map while refusing unstripped DWARF.
+const plainPrep = compiler.prepare_trace(minimalWasm());
+assert.deepEqual(plainPrep.capabilities, {storage: null, process: false, threads: false});
+assert.deepEqual(JSON.parse(new TextDecoder().decode(plainPrep.map)),
+  {version: 3, sources: [], names: [], mappings: ''});
+const plainMapped = compiler.build_trace({linked: plainPrep.wasm, map: plainPrep.map, identity: smokeId,
+  factory: factorySrc, loader: loaderSrc});
+assert.deepEqual(plainMapped.capabilities, plainPrep.capabilities);
+assert.deepEqual(plainMapped.companions, {});
+assert.deepEqual(plainMapped.wasm, plainTrace.wasm);
+assert.deepEqual(plainMapped.trace, plainTrace.trace);
+assert.equal(plainMapped.map, plainTrace.map);
+assert.throws(() => compiler.build_trace({linked: minimalWasm(), map: plainPrep.map, identity: smokeId,
+  factory: factorySrc, loader: loaderSrc}), /unstripped DWARF section in pre-mapped image/);
+assert.deepEqual(compiler.prepare_trace(minimalWasm({withVfs: true})).capabilities,
+  {storage: 'vfs', process: false, threads: false});
+assert.deepEqual(compiler.prepare_trace(minimalWasm({withSql: true})).capabilities,
+  {storage: 'sql', process: false, threads: false});
+const allPrep = compiler.prepare_trace(minimalWasm({withVfs: true, withSql: true, withProcess: true, withThread: true}));
+assert.deepEqual(allPrep.capabilities, {storage: 'sql', process: true, threads: true});
+const allMapped = compiler.build_trace({linked: allPrep.wasm, map: allPrep.map, identity: smokeId,
+  factory: factorySrc, loader: loaderSrc, vfs: vfsSrc, sql: sqlSrc, worker: workerSrc, sqlite: sqliteSrc,
+  process: processSrc, threads: threadSrc});
+assert.deepEqual(allMapped.capabilities, allPrep.capabilities);
+assert.deepEqual(Object.keys(allMapped.companions), ['app.worker.mjs', 'app.sqlite3.wasm']);
 // Tag-valued unused storage payloads ("threads" / "process" / "storage") must not collide with section tags (INT-1).
 const tagValuedPlain = compiler.build_trace({linked: minimalWasm(), identity: smokeId,
   factory: factorySrc, loader: loaderSrc, vfs: 'threads', sql: '', worker: '', sqlite: ''});
@@ -125,6 +192,7 @@ assert.throws(() => compiler.build_trace({linked: processWasm, identity: smokeId
 const processOnlyTrace = compiler.build_trace({linked: processWasm, identity: smokeId,
   factory: factorySrc, loader: loaderSrc, process: processSrc});
 assert.deepEqual(processOnlyTrace.companions, {});
+assert.deepEqual(processOnlyTrace.capabilities, {storage: null, process: true, threads: false});
 assert.ok(processOnlyTrace.mjs.includes('\nfunction titanBrowserProcess('));
 assert.ok(processOnlyTrace.mjs.includes('process: titanBrowserProcess, moduleUrl: import.meta.url'));
 assert.ok(!processOnlyTrace.mjs.includes('titanBrowserThreads'));
@@ -134,6 +202,7 @@ assert.throws(() => compiler.build_trace({linked: threadWasm, identity: smokeId,
 const threadOnlyTrace = compiler.build_trace({linked: threadWasm, identity: smokeId,
   factory: factorySrc, loader: loaderSrc, threads: threadSrc});
 assert.deepEqual(threadOnlyTrace.companions, {});
+assert.deepEqual(threadOnlyTrace.capabilities, {storage: null, process: false, threads: true});
 assert.ok(threadOnlyTrace.mjs.includes('\nfunction titanBrowserThreads(owner, image)'));
 assert.ok(threadOnlyTrace.mjs.includes('threads: titanBrowserThreads, moduleUrl: import.meta.url'));
 assert.ok(threadOnlyTrace.mjs.includes('titanBrowserThreads.boot?.(create);\n'));
@@ -142,6 +211,7 @@ const bothWasm = minimalWasm({withProcess: true, withThread: true});
 const bothTrace = compiler.build_trace({linked: bothWasm, identity: smokeId,
   factory: factorySrc, loader: loaderSrc, process: processSrc, threads: threadSrc});
 assert.deepEqual(bothTrace.companions, {});
+assert.deepEqual(bothTrace.capabilities, {storage: null, process: true, threads: true});
 assert.ok(bothTrace.mjs.includes('\nfunction titanBrowserProcess('));
 assert.ok(bothTrace.mjs.includes('\nfunction titanBrowserThreads(owner, image)'));
 assert.ok(bothTrace.mjs.includes('process: titanBrowserProcess,\n    threads: titanBrowserThreads, moduleUrl: import.meta.url'));
@@ -165,6 +235,10 @@ assert.throws(() => compiler.build_trace({linked: new Uint8Array(), identity: '0
   loader: '', process: 7}), TypeError);
 assert.throws(() => compiler.build_trace({linked: new Uint8Array(), identity: '0'.repeat(64), factory: '',
   loader: '', threads: 7}), TypeError);
+assert.throws(() => compiler.build_trace({linked: new Uint8Array(), map: 7, identity: '0'.repeat(64), factory: '',
+  loader: ''}), TypeError);
+assert.throws(() => compiler.prepare_trace('not bytes'), TypeError);
+assert.throws(() => compiler.prepare_trace(new Uint8Array([1, 2, 3])), /invalid Wasm header/);
 assert.deepEqual(compiler.check(files), []);
 
 // A second compiler is independent; disposal is idempotent and final.

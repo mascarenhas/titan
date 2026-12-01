@@ -63,10 +63,8 @@ local cdriver = require "c-parser.cdriver"
 
 local strategy = compiler_io.new_sync()
 -- Every bundle file is a public asset; the page's static host refuses larger
--- files. `titan.a` uses an interim Phase 3 allowance pending the playground
--- bundle/link-time revision.
+-- files.
 local MAX_ASSET_BYTES = 25 * 1024 * 1024
-local MAX_PROVIDER_BYTES = 32 * 1024 * 1024
 local function fail(message)
     io.stderr:write("playground-sdk: ", tostring(message), "\n")
     os.exit(1)
@@ -117,14 +115,18 @@ local function json(value, out)
             local escapes = { ['"'] = '\\"', ['\\'] = '\\\\', ['\n'] = '\\n', ['\t'] = '\\t', ['\r'] = '\\r' }
             return escapes[char] or string.format("\\u%04x", char:byte())
         end) .. '"'
-    elseif value[1] ~= nil then
+    elseif math.type(value) == "integer" then
+        out[#out + 1] = string.format("%d", value)
+    elseif type(value) == "boolean" then
+        out[#out + 1] = tostring(value)
+    elseif type(value) == "table" and value[1] ~= nil then
         out[#out + 1] = "["
         for index, item in ipairs(value) do
             if index > 1 then out[#out + 1] = "," end
             json(item, out)
         end
         out[#out + 1] = "]"
-    else
+    elseif type(value) == "table" then
         out[#out + 1] = "{"
         for index, key in ipairs(sorted_keys(value)) do
             if index > 1 then out[#out + 1] = "," end
@@ -133,6 +135,8 @@ local function json(value, out)
             json(value[key], out)
         end
         out[#out + 1] = "}"
+    else
+        fail("cannot encode " .. type(value) .. " as JSON")
     end
     return out
 end
@@ -194,11 +198,14 @@ local STORAGE = { "titan-browser-vfs.mjs", "titan-browser-sql.mjs", "titan-stora
     "titan-sqlite3-service.wasm", "titan-browser-process.mjs" }
 local BUNDLE = { ["titanc.wasm"] = "file", ["titanc.mjs"] = "file", ["stdlib_catalog.bin"] = "file",
     ["analysis-target"] = "file", ["absent-modules"] = "file", ["stdlib-sources.json"] = "file",
-    ["titan.a"] = "file", ["libtitan.a"] = "file", ["libtitan-lpeglabel.a"] = "file", ["liblua.a"] = "file",
+    ["titan.a.gz"] = "file", ["libtitan.a"] = "file", ["libtitan-lpeglabel.a"] = "file", ["liblua.a"] = "file",
     ["headers.tar"] = "file", ["link-plan.json"] = "file", ["titan-browser.mjs"] = "file",
     ["titan-wasm-factory.mjs"] = "file", ["titan-browser-thread.mjs"] = "file",
     ["LICENSE"] = "file", ["THIRD_PARTY_NOTICES.md"] = "file", ["LICENSES"] = "directory" }
 for _, name in ipairs(STORAGE) do BUNDLE[name] = "file" end
+-- Legacy bundle files an earlier `.playground-bundle` output may carry and
+-- that this run migrates away from before writing the new bundle.
+local LEGACY_BUNDLE = { ["titan.a"] = "file" }
 local NOTICES = {}
 for name in lfs.dir(paths.join(repository, "LICENSES")) do
     if name:sub(1, 1) ~= "." then NOTICES[#NOTICES + 1] = name end
@@ -277,6 +284,7 @@ if lfs.attributes(out_dir, "mode") then
     for _, name in ipairs(NOTICES) do notices[name] = "file" end
     local expected = { [OUT_MARKER] = "file" }
     for name, kind in pairs(BUNDLE) do expected[name] = kind end
+    for name, kind in pairs(LEGACY_BUNDLE) do expected[name] = kind end
     for _, listing in ipairs({ { out_dir, expected }, { paths.join(out_dir, "LICENSES"), notices } }) do
         if lfs.symlinkattributes(listing[1], "mode") then
             for _, name in ipairs(entries(listing[1])) do
@@ -440,17 +448,47 @@ do
     for _, root in ipairs(roots) do arguments[#arguments + 1] = root end
     titanc(arguments, "building the link-only provider", provider_sources)
 end
-local provider = read(paths.join(lean_dir, "titan.a"))
-if #provider >= MAX_PROVIDER_BYTES then
-    fail("the link-only provider is " .. #provider .. " bytes; the limit is " .. MAX_PROVIDER_BYTES)
+local node = getenv("TITAN_NODE") or "node"
+local provider_path = paths.join(lean_dir, "titan.a")
+local provider = read(provider_path)
+local digest_context = { cache_adapter = { sha256_binary = support._sha256_binary } }
+local provider_sha256 = sha256.hex_via(support._sha256_binary, provider)
+-- Publish deterministic `titan.a.gz` (< 25 MiB) while keeping raw `titan.a`
+-- inside `build_dir` for canonical semantic binding and catalog scanning.
+local provider_gz_path = paths.join(lean_dir, "titan.a.gz")
+local gzip_script = [[
+const fs = require('node:fs');
+const zlib = require('node:zlib');
+const crypto = require('node:crypto');
+const [src, dst, expectedSha] = process.argv.slice(1);
+const raw = fs.readFileSync(src);
+const rawSha = crypto.createHash('sha256').update(raw).digest('hex');
+if (rawSha !== expectedSha) throw new Error(`provider sha256 mismatch: ${rawSha} !== ${expectedSha}`);
+const gz = zlib.gzipSync(raw, { level: 9 });
+if (gz.length < 10 || gz[0] !== 0x1f || gz[1] !== 0x8b || gz[2] !== 8 || gz[3] !== 0) {
+  throw new Error('unexpected gzip header');
+}
+gz[4] = 0; gz[5] = 0; gz[6] = 0; gz[7] = 0; gz[9] = 0xff;
+const decoded = zlib.gunzipSync(gz);
+if (!decoded.equals(raw)) throw new Error('gzip round-trip byte mismatch');
+const decodedSha = crypto.createHash('sha256').update(decoded).digest('hex');
+if (decodedSha !== expectedSha) throw new Error(`round-trip sha256 mismatch: ${decodedSha} !== ${expectedSha}`);
+fs.writeFileSync(dst, gz);
+]]
+run({ node, "-e", gzip_script, "--", provider_path, provider_gz_path, provider_sha256 }, "compressing titan.a")
+for name in pairs(LEGACY_BUNDLE) do
+    local stale = paths.join(out_dir, name)
+    if lfs.symlinkattributes(stale, "mode") == "file" then
+        local removed, remove_err = os.remove(stale)
+        if not removed then fail("cannot remove legacy bundle file '" .. stale .. "': " .. tostring(remove_err)) end
+    end
 end
-write(output("titan.a"), provider)
+write(output("titan.a.gz"), read(provider_gz_path))
 
 -- 3. The semantic assets: analysis-target rebound to this provider, and the
 -- catalog captured from one validated scan of it.
-local digest_context = { cache_adapter = { sha256_binary = support._sha256_binary } }
 local analysis = assert(browser_target.decode_analysis(digest_context, read(paths.join(sdk.titan_bin, "analysis-target"))))
-analysis.provider_sha256 = sha256.hex_via(support._sha256_binary, provider)
+analysis.provider_sha256 = provider_sha256
 local analysis_bytes = assert(browser_target.encode_analysis_data(digest_context, analysis))
 local absent = read(paths.join(sdk.titan_bin, "absent-modules"))
 local semantic_root = paths.join(build_dir, "semantic")
@@ -493,6 +531,12 @@ do
     write_json(output("link-plan.json"), {
         compile_flags = compile_flags, include_roots = { "lua", "sdk" },
         link_flags = plan.link_flags, optimizer_flags = plan.optimizer_flags,
+        provider_archive = {
+            path = "titan.a.gz",
+            encoding = "gzip",
+            bytes = #provider,
+            sha256 = analysis.provider_sha256,
+        },
     })
 end
 
@@ -602,13 +646,12 @@ table.sort(published, util.bytewise_less)
 for _, name in ipairs(published) do
     local size = lfs.symlinkattributes(output(name), "mode") == "file" and lfs.attributes(output(name), "size")
     if not size then fail("the bundle file '" .. name .. "' was not written") end
-    local limit = name == "titan.a" and MAX_PROVIDER_BYTES or MAX_ASSET_BYTES
-    if size >= limit then
-        fail("the bundle file '" .. name .. "' is " .. size .. " bytes; the limit is " .. limit)
+    if size >= MAX_ASSET_BYTES then
+        fail("the bundle file '" .. name .. "' is " .. size .. " bytes; the limit is " .. MAX_ASSET_BYTES)
     end
 end
 
 -- 9. The compiler must open over its own catalog and emit a program.
-run({ getenv("TITAN_NODE") or "node", paths.join(repository, "scripts/playground_smoke.mjs"), out_dir },
+run({ node, paths.join(repository, "scripts/playground_smoke.mjs"), out_dir },
     "checking titanc.wasm")
 print("playground-sdk: wrote " .. out_dir)
