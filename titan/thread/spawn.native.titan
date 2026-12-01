@@ -393,6 +393,15 @@ local foreign function thread_control_retire_native(context: *void): int
   return thread_control_join_native(context as *titan_thread_control, 1)
 end
 
+local foreign function thread_control_cancel_unstarted_native(
+    ctrl: *titan_thread_control)
+  if ctrl == nil then return end
+  uv.native_mutex_lock(ctrl.mutex)
+  ctrl.os_joined = 1
+  uv.native_mutex_unlock(ctrl.mutex)
+  thread_control_complete_native(ctrl)
+end
+
 local function safe_value_to_thread_message(item: value): foreign *titan_thread_message
   local msg: foreign *titan_thread_message = nil
   do
@@ -944,6 +953,98 @@ local function spawn_raw<|R|>(
     raise async.OperationError(rc, uv.err_name(rc), uv.strerror(rc), "thread.spawn")
   end
   ctrl.os_thread = token
+  ctrl = nil
+  return handle
+end
+
+-- Pre-arm the native retirement barrier, bound monitor Task, and terminal
+-- listener BEFORE calling uv.create_native_thread. Any preparation, admission,
+-- or listener failure aborts with zero OS threads created; once created, the
+-- monitor's terminal publication (post-complete_retirement) is the sole owner
+-- of slot release, remaining immune to async.request_exit and retryable join
+-- failures.
+local function spawn_managed_worker(
+    entry: function (): (nil),
+    admission: {Thread<|nil|>: boolean},
+    on_terminal: function (Thread<|nil|>, async.TaskStatus<|nil, value|>): ()): Thread<|nil|>
+  const handle = Thread<|nil|> {
+    native = nil,
+    monitor_task = nil,
+    cached_status = nil
+  }
+  gc.finalizable(handle, thread_finalize)
+  const mutex = uv.mutex_t.create_native()
+  local ctrl = thread_control_new_native(mutex)
+  if ctrl == nil then
+    raise "thread: out of memory allocating control block"
+  end
+  local final_wait: async.ExternalWait? = nil
+  local monitor_admitted = false
+  local started = false
+  local finished = false
+  defer if ctrl ~= nil then
+    admission[handle] = nil
+    if ctrl.child_state ~= nil then
+      const child = ctrl.child_state
+      ctrl.child_state = nil
+      ffi.lua_close(child)
+    end
+    if monitor_admitted then
+      -- final_wait roots handle (which holds ctrl's 1 refcount via
+      -- thread_finalize), so ctrl remains valid until final_wait retires.
+      thread_control_cancel_unstarted_native(ctrl)
+    else
+      const fw? = final_wait
+      if fw ~= nil then
+        final_wait = nil
+        fw:close()
+      end
+      handle.native = nil
+      ctrl.refcount = 1 as foreign size_t
+      thread_control_release_native(ctrl)
+    end
+  end
+  ctrl.observed = 1
+  ctrl.entry_msg = value_to_thread_message(entry)
+  const child_state = lua.new()
+  ctrl.child_state = child_state:detach()
+  handle.native = ctrl
+  const fw = async.prepare_native_retirement(
+    handle, ctrl as foreign *void,
+    thread_control_register_retirement_native,
+    thread_control_unregister_retirement_native,
+    thread_control_retire_native)
+  final_wait = fw
+  admission[handle] = true
+  const monitor = async.run_with_cleanup<|nil, value|>(function (): nil
+    if not started then return nil end
+    handle:wait_until_finished()
+    finished = true
+    return nil
+  end, function (reason: async.CancellationReason<|value|>?)
+    defer if ffi.titan_state_closing(L) == 0 then
+      defer fw:close()
+      fw:wait_cleanup()
+    end
+    if started and not finished then
+      do handle:cancel(reason) catch end
+    end
+  end, fw)
+  monitor_admitted = true
+  monitor:add_terminal_listener(function (terminal: async.TaskStatus<|nil, value|>)
+    if not started then return end
+    on_terminal(handle, terminal)
+  end)
+  ctrl.refcount = 2 as foreign size_t
+  local rc, token = uv.create_native_thread(thread_worker_main, ctrl as foreign *void)
+  if rc < 0 then
+    -- Reclaim the unstarted worker's refcount while preserving handle's 1 ref.
+    thread_control_release_native(ctrl)
+    raise async.OperationError(rc, uv.err_name(rc), uv.strerror(rc), "thread.spawn")
+  end
+  ctrl.os_thread = token
+  started = true
+  handle.monitor_task = monitor
   ctrl = nil
   return handle
 end

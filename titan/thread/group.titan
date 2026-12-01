@@ -473,142 +473,46 @@ local function MapState:on_actor_retired()
   self:wake_if_ready()
 end
 
-local function start_map_worker_supervisor(
-    state: MapState,
-    worker_entry: function (): (nil),
-    slot: integer,
-    expected_jobs: integer)
-  local spawned: Thread<|nil|>? = nil
-  local retired = false
-  local finished_slot = false
-  const finish_slot = function ()
-    if finished_slot then return end
-    finished_slot = true
-    const th? = spawned
-    if th ~= nil then
-      state.workers_active[th] = nil
-    end
-    state.live_workers = state.live_workers - 1
-    state:on_actor_retired()
-  end
-  state.live_workers = state.live_workers + 1
+local function MapState:finish_worker(spawned: Thread<|nil|>,
+    terminal_status: async.TaskStatus<|nil, value|>)
+  if self.workers_active[spawned] == nil then return end
+  -- Sole membership release: invoked only by the pre-armed proxy's terminal
+  -- publication after native retirement (or documented browser F2 abandonment).
+  self.workers_active[spawned] = nil
+  self.live_workers = self.live_workers - 1
+  defer self:on_actor_retired()
+
+  local failure: Error? = nil
+  local cancel_reason: async.CancellationReason<|value|>? = nil
   do
-    async.run_with_cleanup<|nil, value|>(function (): nil
-      if state.aborted or (slot > 1 and state.completed_count >= expected_jobs) then
-        retired = true
-        return nil
-      end
-      const th = spawn_raw<|nil|>(worker_entry, true, state.workers_active)
-      spawned = th
-      if state.aborted then
-        do th:cancel(state.abort_reason or
-            async.CancellationReason.simple("thread.map aborted")) catch end
-      end
-      -- Prefer Thread:task() so Runtime shutdown enforces native retirement;
-      -- fall back to event-driven th:join() if Thread:task() or listener setup
-      -- fails (independent of add_terminal_listener).
-      local observed_ok = false
-      local monitor: async.Task<|nil, value|>? = nil
-      local monitor_status: async.TaskStatus<|nil, value|>? = nil
-      do
-        const mon = th:task()
-        monitor = mon
-        monitor_status = async.join(mon)
-        observed_ok = true
-      catch
-        if not state.aborted then
-          if error is async.CancellationReason<|value|> then
-            const reason: async.CancellationReason<|value|> = error
-            state:record_cancel(reason)
-            state:abort_map(reason)
-          else
-            state:record_error(Error(error, traceback))
-            state:abort_map(async.CancellationReason.simple("thread.map worker observation failed"))
-          end
-        end
-        const mon? = monitor
-        if mon ~= nil then
-          do mon:cancel(state.abort_reason or
-              async.CancellationReason.simple("thread.map aborted")) catch end
-        end
-        if error is async.CancellationReason<|value|> then
-          raise
-        end
-      end
-      local worker_status: ThreadStatus<|nil|>? = nil
-      if observed_ok then
-        retired = true
-        do
-          worker_status = th:status()
-        catch
-          if not state.aborted then
-            state:record_error(Error(error, traceback))
-            state:abort_map(async.CancellationReason.simple("thread.map worker failed"))
-          end
-        end
-      else
-        -- abort_map cancels `th` (never this supervisor Task), so th:join()
-        -- waits event-driven until physical OS-thread / Web-Worker retirement.
-        worker_status = th:join()
-        retired = true
-      end
-      if not state.aborted then
-        local failure: Error? = nil
-        local cancel_reason: async.CancellationReason<|value|>? = nil
-        const st? = worker_status
-        if st ~= nil then
-          case st
-          when failed(err) then
-            failure = err
-          when cancelled(reason) then
-            cancel_reason = reason
-          else
-          end
-        end
-        if failure == nil and cancel_reason == nil then
-          const mst? = monitor_status
-          if mst ~= nil then
-            case mst
-            when failed(err) then
-              failure = Error(err.error, err.traceback)
-            when cancelled(reason) then
-              cancel_reason = reason
-            else
-            end
-          end
-        end
-        if failure ~= nil then
-          state:record_error(failure)
-          state:abort_map(async.CancellationReason.simple("thread.map worker failed"))
-        elseif cancel_reason ~= nil then
-          state:record_cancel(cancel_reason)
-          state:abort_map(cancel_reason)
-        end
-      end
-      return nil
-    catch
-      if not state.aborted then
-        if error is async.CancellationReason<|value|> then
-          const reason: async.CancellationReason<|value|> = error
-          state:record_cancel(reason)
-          state:abort_map(reason)
-        else
-          state:record_error(Error(error, traceback))
-          state:abort_map(async.CancellationReason.simple("thread.map worker failed"))
-        end
-      end
-      return nil
-    end, function (reason: async.CancellationReason<|value|>?)
-      defer finish_slot()
-      const th? = spawned
-      if th ~= nil and not retired then
-        do th:cancel(reason or state.abort_reason or
-            async.CancellationReason.simple("thread.map aborted")) catch end
-      end
-    end, nil)
+    const status = spawned:status()
+    case status
+    when failed(err) then
+      failure = err
+    when cancelled(reason) then
+      cancel_reason = reason
+    else
+    end
   catch
-    state.live_workers = state.live_workers - 1
-    raise
+    failure = Error(error, traceback)
+  end
+  if failure == nil and cancel_reason == nil then
+    case terminal_status
+    when failed(err) then
+      failure = Error(err.error, err.traceback)
+    when cancelled(reason) then
+      cancel_reason = reason
+    else
+    end
+  end
+  if not self.aborted then
+    if failure ~= nil then
+      self:record_error(failure)
+      self:abort_map(async.CancellationReason.simple("thread.map worker failed"))
+    elseif cancel_reason ~= nil then
+      self:record_cancel(cancel_reason)
+      self:abort_map(cancel_reason)
+    end
   end
 end
 
@@ -761,9 +665,14 @@ function map<|T, R|>(limit: integer, items: const? {T}, worker: function (T): (R
     state.submitter_task = submitter
     state.submitter_done = false
 
+    const on_worker_terminal = function (th: Thread<|nil|>,
+        terminal_status: async.TaskStatus<|nil, value|>)
+      state:finish_worker(th, terminal_status)
+    end
     const worker_entry = make_map_worker_entry<|T, R|>(jobs_rx, results_tx, worker)
-    for slot = 1, worker_count do
-      start_map_worker_supervisor(state, worker_entry, slot, expected_jobs)
+    for _ = 1, worker_count do
+      spawn_managed_worker(worker_entry, state.workers_active, on_worker_terminal)
+      state.live_workers = state.live_workers + 1
     end
     state.spawning_done = true
 
