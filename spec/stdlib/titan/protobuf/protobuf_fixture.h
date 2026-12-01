@@ -35,6 +35,11 @@ typedef struct titan_protobuf_grow_mut_ctx {
   int fired;
 } titan_protobuf_grow_mut_ctx;
 
+typedef struct titan_protobuf_decorated_buf {
+  titan_protobuf_buffer buf;
+  titan_protobuf_grow_mut_ctx *ctx;
+} titan_protobuf_decorated_buf;
+
 static inline long double titan_protobuf_long_double(void) {
   return 0x1.000000000000001p0L;
 }

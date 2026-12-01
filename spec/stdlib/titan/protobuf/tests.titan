@@ -1468,7 +1468,7 @@ local function generated_wire(candidate: value): string
   const codec = protobuf.find_generated_codec(candidate)
   test.assert(codec ~= nil, "missing generated codec")
   const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  test.assert(protobuf.init_heap_buffer(buf as foreign *void, 0))
   defer ffi.titan_protobuf_buf_free_heap(buf)
   test.assert(protobuf.serialize_generated_to_buffer(buf as foreign *void, codec,
       candidate, nil), "the generated codec did not match its value")
@@ -2302,7 +2302,7 @@ function test_generated_codecs_maximum_width_depth_on_coroutine_stack(_: test.Co
     const previous = protobuf.use_generated_codecs(false)
     defer protobuf.use_generated_codecs(previous)
     const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-    ffi.titan_protobuf_buf_init_heap(buf, 0)
+    test.assert(protobuf.init_heap_buffer(buf as foreign *void, 0))
     defer ffi.titan_protobuf_buf_free_heap(buf)
     const explicit = raised_message(function ()
       test.assert(protobuf.serialize_generated_to_buffer(
@@ -3708,6 +3708,21 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
   end)
 end
 
+-- WW-9: Decorated grow callback that reads its state via container-of while
+-- leaving buf->context completely untouched (nil) after init_heap / init_heap_buffer.
+local foreign function decorated_collect_grow(
+    buf: *titan_protobuf_buffer, min_capacity: size_t): int
+  if ffi.titan_protobuf_heap_grow(buf, min_capacity) == 0 then return 0 end
+  local dbuf = buf as *titan_protobuf_decorated_buf
+  local ctx = dbuf.ctx
+  if ctx.fired == 0 then
+    ctx.fired = 1
+    ffi.lua_pushvalue(ctx.L, ctx.callback_stack_idx)
+    ffi.lua_callk(ctx.L, 0, 0, 0, nil)
+  end
+  return 1
+end
+
 -- WW-3: Caller-supplied synchronous buf->grow callback mutating source data mid-encode.
 local foreign function mutate_source_on_grow(
     buf: *titan_protobuf_buffer, min_capacity: size_t): int
@@ -3984,6 +3999,147 @@ function test_custom_grow_callback_mutating_packed_and_owned_inputs(context: tes
       end
     end)
   end
+
+  -- WW-9 (#108): Decorate ONLY buf.grow (leaving buf.context untouched == nil!)
+  -- on BOTH ffi.titan_protobuf_buf_init_heap AND protobuf.init_heap_buffer across
+  -- serialize_to_buffer, serialize_generated_to_buffer, and serialize_inspected_record_to_buffer.
+  local invoke_decorated = function (buf: foreign *titan_protobuf_buffer,
+      owner: value, entry_mode: integer)
+    const prev = protobuf.use_generated_codecs(true)
+    defer protobuf.use_generated_codecs(prev)
+    if entry_mode == 1 then
+      protobuf.serialize_to_buffer(buf as foreign *void, owner)
+    elseif entry_mode == 2 then
+      const codec = protobuf.find_generated_codec(owner)
+      test.assert(codec ~= nil, "expected generated codec for GrowMutable* owner")
+      test.assert(protobuf.serialize_generated_to_buffer(
+          buf as foreign *void, codec, owner, nil))
+    else
+      case reflect.inspect(owner)
+      when is_record(rv) then
+        protobuf.serialize_inspected_record_to_buffer(buf as foreign *void, rv, nil)
+      else raise "expected record for serialize_inspected_record_to_buffer"
+      end
+    end
+  end
+  for init_kind = 1, 2 do
+    for entry_mode = 1, 3 do
+      context:run("ww9_decorated_grow_init" .. init_kind .. "_entry" .. entry_mode,
+          function (_: test.Context)
+        -- (a) Mutable {integer} replaced & collected via decorated buf.grow (buf.context untouched!)
+        do
+          const top = ffi.lua_gettop(L)
+          defer ffi.lua_settop(L, top)
+          const oracle: {value: value} = {}
+          gc.weak(oracle)
+          const box = GrowOwnerBox(make_arr_owner(oracle))
+          const cb: value = function ()
+            const cur: GrowMutableArrOwner = box.owner
+            cur.nums = {999}
+            box.owner = nil
+            churn_and_collect()
+          end
+          ffi.lua_pushtvalue(L, cb)
+          const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
+          ctx.L = L; ctx.callback_stack_idx = ffi.lua_gettop(L); ctx.mode = 4; ctx.fired = 0
+          const dbuf: owned *titan_protobuf_decorated_buf = foreign titan_protobuf_decorated_buf.new()
+          const buf_ptr = (dbuf as foreign *void) as foreign *titan_protobuf_buffer
+          if init_kind == 1 then
+            ffi.titan_protobuf_buf_init_heap(buf_ptr, 0)
+          else
+            test.assert(protobuf.init_heap_buffer(buf_ptr as foreign *void, 0))
+          end
+          defer ffi.titan_protobuf_buf_free_heap(buf_ptr)
+          test.assert(dbuf.buf.context == nil)
+          dbuf.buf.grow = decorated_collect_grow
+          dbuf.ctx = ctx
+          test.assert(dbuf.buf.context == nil)
+          invoke_decorated(buf_ptr, box.owner, entry_mode)
+          test.assert(ctx.fired == 1)
+          gc.collect(); gc.collect()
+          test.assert(oracle[1] == nil, "test held an external strong ref to decorated nums")
+          const dec: GrowMutableArrOwner = protobuf.deserialize_nominal_buffer(
+              dbuf.buf.data as foreign const *void, dbuf.buf.length as integer,
+              "protobuf.tests.GrowMutableArrOwner", false)
+          test.assert(#dec.nums == 96 and dec.nums[1] == -293 and dec.nums[96] == 372)
+        end
+        -- (b) Mutable owned int64_t[] replaced & collected via decorated buf.grow (buf.context untouched!)
+        do
+          const top = ffi.lua_gettop(L)
+          defer ffi.lua_settop(L, top)
+          const oracle: {value: value} = {}
+          gc.weak(oracle)
+          const box = GrowOwnerBox(make_i64_owner(oracle))
+          const cb: value = function ()
+            const cur: GrowMutableOwnedI64Owner = box.owner
+            cur.raw = foreign int64_t.new_array(1)
+            box.owner = nil
+            churn_and_collect()
+          end
+          ffi.lua_pushtvalue(L, cb)
+          const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
+          ctx.L = L; ctx.callback_stack_idx = ffi.lua_gettop(L); ctx.mode = 4; ctx.fired = 0
+          const dbuf: owned *titan_protobuf_decorated_buf = foreign titan_protobuf_decorated_buf.new()
+          const buf_ptr = (dbuf as foreign *void) as foreign *titan_protobuf_buffer
+          if init_kind == 1 then
+            ffi.titan_protobuf_buf_init_heap(buf_ptr, 0)
+          else
+            test.assert(protobuf.init_heap_buffer(buf_ptr as foreign *void, 0))
+          end
+          defer ffi.titan_protobuf_buf_free_heap(buf_ptr)
+          dbuf.buf.grow = decorated_collect_grow
+          dbuf.ctx = ctx
+          test.assert(dbuf.buf.context == nil)
+          invoke_decorated(buf_ptr, box.owner, entry_mode)
+          test.assert(ctx.fired == 1)
+          gc.collect(); gc.collect()
+          test.assert(oracle[1] == nil, "test held an external strong ref to decorated raw_i64")
+          const dec: GrowMutableOwnedI64Owner = protobuf.deserialize_nominal_buffer(
+              dbuf.buf.data as foreign const *void, dbuf.buf.length as integer,
+              "protobuf.tests.GrowMutableOwnedI64Owner", false)
+          test.assert(#dec.raw == 96 and (dec.raw[0] as integer) == -4500000
+              and (dec.raw[95] as integer) == 5000000)
+        end
+        -- (c) Mutable C-only child holding embedded foreign int32_t[4] via decorated buf.grow
+        do
+          const top = ffi.lua_gettop(L)
+          defer ffi.lua_settop(L, top)
+          const oracle: {value: value} = {}
+          gc.weak(oracle)
+          const box = GrowOwnerBox(make_child_owner(oracle))
+          const cb: value = function ()
+            const cur: GrowMutableChildOwner = box.owner
+            cur.child = GrowFixedOnly(foreign int32_t.new_array(4))
+            box.owner = nil
+            churn_and_collect()
+          end
+          ffi.lua_pushtvalue(L, cb)
+          const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
+          ctx.L = L; ctx.callback_stack_idx = ffi.lua_gettop(L); ctx.mode = 4; ctx.fired = 0
+          const dbuf: owned *titan_protobuf_decorated_buf = foreign titan_protobuf_decorated_buf.new()
+          const buf_ptr = (dbuf as foreign *void) as foreign *titan_protobuf_buffer
+          if init_kind == 1 then
+            ffi.titan_protobuf_buf_init_heap(buf_ptr, 0)
+          else
+            test.assert(protobuf.init_heap_buffer(buf_ptr as foreign *void, 0))
+          end
+          defer ffi.titan_protobuf_buf_free_heap(buf_ptr)
+          dbuf.buf.grow = decorated_collect_grow
+          dbuf.ctx = ctx
+          test.assert(dbuf.buf.context == nil)
+          invoke_decorated(buf_ptr, box.owner, entry_mode)
+          test.assert(ctx.fired == 1)
+          gc.collect(); gc.collect()
+          test.assert(oracle[1] == nil, "test held an external strong ref to decorated child")
+          const dec: GrowMutableChildOwner = protobuf.deserialize_nominal_buffer(
+              dbuf.buf.data as foreign const *void, dbuf.buf.length as integer,
+              "protobuf.tests.GrowMutableChildOwner", false)
+          test.assert((dec.child.row[0] as integer) == -111111
+              and (dec.child.row[3] as integer) == 444444)
+        end
+      end)
+    end
+  end
 end
 
 function test_fixed_foreign_arrays_packed_encode_and_decode(context: test.Context)
@@ -4052,6 +4208,201 @@ function test_fixed_foreign_arrays_packed_encode_and_decode(context: test.Contex
     expect_path(function () protobuf.deserialize(oob_u16, u16_desc) end,
         "protobuf: unsigned integer out of range at $[\"row\"][2]")
   end)
+end
+
+record NominalGcHook
+  local const tag: string
+end
+
+function NominalGcHook.new(tag: string): NominalGcHook
+  return { tag = tag }
+end
+
+function NominalGcHook:to_transfer_payload(): string
+  gc.collect()
+  return self.tag
+end
+
+function NominalGcHook.from_transfer_payload(payload: string): NominalGcHook
+  -- Force full GC while earlier fast-path decoded fields
+  -- (_fast_arr, _fast_owned) and _scratch slots are live.
+  local junk: {string} = {}
+  for i = 1, 200 do junk[i] = payload .. ":" .. i end
+  gc.collect()
+  gc.collect()
+  return NominalGcHook(payload)
+end
+
+record NominalMixedGcStress
+  const ints: {integer}
+  const raw: owned int64_t[]
+  const fixed: foreign titan_protobuf_i32_4
+  const hook: NominalGcHook
+  const tail: {float}
+end
+
+record NominalFastThenHole
+  const fast_ints: {integer}
+  const holed_ints: {integer}
+  const fast_owned: owned int64_t[]
+end
+
+record CanonicalDsoLink
+  const nums: {integer}
+  const raw: owned int64_t[]
+  const fixed: foreign titan_protobuf_i32_4
+  const next: CanonicalDsoLink?
+end
+
+local foreign function benign_decorated_grow(
+    buf: *titan_protobuf_buffer, min_capacity: size_t): int
+  return ffi.titan_protobuf_heap_grow(buf, min_capacity)
+end
+
+function test_nominal_codec_fast_path_gc_stress_and_hole_fallback(context: test.Context)
+  context:run("gc_stress_during_later_field_hooks", function (_: test.Context)
+    const ints: {integer} = {}
+    for i = 1, 256 do ints[i] = i * 3 - 500 end
+    const raw: owned int64_t[] = foreign int64_t.new_array(256)
+    for i = 0, 255 do raw[i] = ((i as integer) * 100000 - 1234567) as foreign int64_t end
+    local fixed = foreign int32_t.new_array(4)
+    fixed[0] = -11; fixed[1] = 22; fixed[2] = -33; fixed[3] = 44
+    const tail: {float} = {1.5, -0.0, 42.25}
+    const orig = NominalMixedGcStress(ints, raw, fixed, NominalGcHook("gc-live"), tail)
+    test.assert(protobuf.find_generated_codec(orig) ~= nil)
+    const target = descriptor(orig)
+    for _ = 1, 8 do
+      const wire = protobuf.serialize(orig)
+      gc.collect()
+      const dec: NominalMixedGcStress = protobuf.deserialize(wire, target)
+      gc.collect()
+      test.assert(#dec.ints == 256 and dec.ints[1] == -497 and dec.ints[256] == 268)
+      test.assert(#dec.raw == 256 and (dec.raw[0] as integer) == -1234567
+          and (dec.raw[255] as integer) == 24265433)
+      test.assert((dec.fixed[0] as integer) == -11 and (dec.fixed[3] as integer) == 44)
+      test.assert(#dec.tail == 3 and (1.0 / dec.tail[2]) < 0.0 and dec.tail[3] == 42.25)
+    end
+  end)
+
+  context:run("fast_path_hole_fallback", function (_: test.Context)
+    const holed: {integer} = {10}
+    holed[4] = 40
+    const raw: owned int64_t[] = foreign int64_t.new_array(3)
+    raw[0] = 7; raw[1] = -8; raw[2] = 9
+    const orig = NominalFastThenHole({1, 2, 3}, holed, raw)
+    test.assert(protobuf.find_generated_codec(orig) ~= nil)
+    const wire = protobuf.serialize(orig)
+    gc.collect()
+    const dec: NominalFastThenHole = protobuf.deserialize(wire, descriptor(orig))
+    gc.collect()
+    test.assert(#dec.fast_ints == 3 and dec.fast_ints[3] == 3)
+    test.assert(#dec.holed_ints == 4 and dec.holed_ints[1] == 10
+        and dec.holed_ints[2] == nil and dec.holed_ints[4] == 40)
+    test.assert(#dec.fast_owned == 3 and (dec.fast_owned[1] as integer) == -8)
+  end)
+end
+
+function test_canonical_heap_buffer_fast_path_vs_decorated_and_external_growers(_: test.Context)
+  local make_node = function (next: CanonicalDsoLink?): CanonicalDsoLink
+    const raw: owned int64_t[] = foreign int64_t.new_array(8)
+    for i = 0, 7 do raw[i] = ((i as integer) * 100 - 350) as foreign int64_t end
+    local fixed = foreign int32_t.new_array(4)
+    fixed[0] = -1; fixed[1] = 2; fixed[2] = -3; fixed[3] = 4
+    return CanonicalDsoLink({10, 20, 30, 40}, raw, fixed, next)
+  end
+  const good = make_node(make_node(make_node(nil)))
+  const prev = protobuf.use_generated_codecs(true)
+  defer protobuf.use_generated_codecs(prev)
+  const codec = protobuf.find_generated_codec(good)
+  test.assert(codec ~= nil, "missing generated codec for CanonicalDsoLink")
+  const baseline = protobuf.serialize(good)
+  const dec: CanonicalDsoLink = protobuf.deserialize(baseline, descriptor(good))
+  test.assert(#dec.nums == 4 and dec.nums[2] == 20 and #dec.raw == 8 and (dec.fixed[3] as integer) == 4)
+
+  -- Measure Lua GC allocation bytes across 16 encodes on a pre-warmed buffer:
+  -- generated fast path (`encode_generated_root`) allocates ZERO Lua bytes (delta == 0),
+  -- while reflective routing (`encode_record_root`) allocates Encoder/reflect wrappers (delta > 0).
+  local measure_mode = function (mode: integer): (string, integer)
+    const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+    const backing: owned uint8_t[] = foreign uint8_t.new_array(4096)
+    if mode == 5 then
+      ffi.titan_protobuf_buf_init(buf, backing, 0, 4096, nil, nil)
+    elseif mode == 1 or mode == 2 then
+      test.assert(protobuf.init_heap_buffer(buf as foreign *void, 0))
+    else
+      ffi.titan_protobuf_buf_init_heap(buf, 0)
+    end
+    defer do
+      if mode ~= 5 then ffi.titan_protobuf_buf_free_heap(buf) end
+    end
+    test.assert(buf.context == nil)
+    if mode == 2 or mode == 4 then
+      -- Decorate ONLY buf.grow, leaving buf.context completely untouched (nil).
+      buf.grow = benign_decorated_grow
+      test.assert(buf.context == nil)
+    end
+    -- Warm once so heap buffer capacity is already sized.
+    test.assert(protobuf.serialize_generated_to_buffer(buf as foreign *void, codec, good, nil))
+    const wire = buf.data as string(buf.length)
+    gc.collect()
+    const was_paused = gc.paused()
+    gc.pause()
+    defer do
+      if not was_paused then gc.resume() end
+    end
+    const before = gc.count()
+    for _ = 1, 16 do
+      buf.length = 0
+      test.assert(protobuf.serialize_generated_to_buffer(buf as foreign *void, codec, good, nil))
+    end
+    const delta = gc.count() - before
+    return wire, delta
+  end
+
+  -- Modes 1 (undecorated canonical init_heap_buffer) and 5 (fixed grow == nil):
+  -- MUST run generated fast path with ZERO Lua GC allocations!
+  const fast_modes: {integer} = {1, 5}
+  for idx = 1, #fast_modes do
+    const m = fast_modes[idx]
+    local w, delta = measure_mode(m)
+    test.assert(w == baseline, "wire mismatch on mode " .. m)
+    test.assert(delta == 0, "expected zero-alloc generated fast path on mode " .. m .. ", got " .. delta)
+  end
+  -- Modes 2 (decorated init_heap_buffer with untouched nil context),
+  -- 3 (external TU ffi.titan_protobuf_buf_init_heap), and
+  -- 4 (decorated external TU init_heap with untouched nil context):
+  -- MUST conservatively route through the ownership-safe reflective encoder!
+  const safe_modes: {integer} = {2, 3, 4}
+  for idx = 1, #safe_modes do
+    const m = safe_modes[idx]
+    local w, delta = measure_mode(m)
+    test.assert(w == baseline, "wire mismatch on mode " .. m)
+    test.assert(delta > 0, "expected reflective routing on mode " .. m .. ", got delta=" .. delta)
+  end
+
+  -- protobuf.serialize(good) itself uses init_heap_buffer and takes the generated fast path:
+  -- compare Lua GC bytes allocated in generated vs reflective mode over 16 calls.
+  local measure_serialize = function (gen: boolean): integer
+    const saved = protobuf.use_generated_codecs(gen)
+    defer protobuf.use_generated_codecs(saved)
+    local _ = protobuf.serialize(good)
+    gc.collect()
+    const was_paused = gc.paused()
+    gc.pause()
+    defer do
+      if not was_paused then gc.resume() end
+    end
+    const before = gc.count()
+    for _ = 1, 16 do
+      const s = protobuf.serialize(good)
+      test.assert(#s == #baseline)
+    end
+    return gc.count() - before
+  end
+  const gen_bytes = measure_serialize(true)
+  const ref_bytes = measure_serialize(false)
+  test.assert(ref_bytes > gen_bytes + 4096,
+      "protobuf.serialize did not use generated fast path (gen=" .. gen_bytes .. ", ref=" .. ref_bytes .. ")")
 end
 
 do

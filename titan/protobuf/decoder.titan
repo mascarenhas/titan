@@ -1229,7 +1229,7 @@ local function write_raw_field(buf: foreign *titan_protobuf_buffer,
 end
 local function wrap_single_bytes_field(number: integer, payload: string): string
   const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  init_heap_buffer(buf as foreign *void, 0)
   defer ffi.titan_protobuf_buf_free_heap(buf)
   write_bytes(buf, number, payload)
   return buffer_to_string(buf)
@@ -1238,7 +1238,7 @@ end
 local function wrap_raw_field(base: foreign const *uint8_t,
     field: foreign const *titan_protobuf_field): string
   const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  init_heap_buffer(buf as foreign *void, 0)
   defer ffi.titan_protobuf_buf_free_heap(buf)
   write_raw_field(buf, base, field)
   return buffer_to_string(buf)
@@ -1247,7 +1247,7 @@ end
 local function wrap_transfer_triple(selected: integer, first: string,
     second_bytes: string?, second_fixed64: integer, third: string): string
   const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  init_heap_buffer(buf as foreign *void, 0)
   defer ffi.titan_protobuf_buf_free_heap(buf)
   const mark = begin_nested(buf, selected)
   write_bytes(buf, 1, first)
@@ -1264,7 +1264,7 @@ end
 local function rebuild_indexed_field(message: Message, number: integer,
     updates: {integer: string}): string
   const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  init_heap_buffer(buf as foreign *void, 0)
   defer ffi.titan_protobuf_buf_free_heap(buf)
   for index = 1, message.count do
     const updated? = updates[index]
@@ -1279,7 +1279,7 @@ end
 
 local function Message:rebuild(rewritten: {integer: string}): string
   const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  init_heap_buffer(buf as foreign *void, 0)
   defer ffi.titan_protobuf_buf_free_heap(buf)
   for index = 1, self.count do
     const field = self:entry(index)
@@ -1622,7 +1622,7 @@ local function transcode_transfer_value_wire(
     validate_owned_foreign_array_slices(type_data, 0, #type_data, data, 0, #data, to_wire, depth + 1)
     if not saw_other then return "", false end
     const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-    ffi.titan_protobuf_buf_init_heap(buf, 0)
+    init_heap_buffer(buf as foreign *void, 0)
     defer ffi.titan_protobuf_buf_free_heap(buf)
     const mark = begin_nested(buf, 14)
     write_bytes(buf, 1, type_data)

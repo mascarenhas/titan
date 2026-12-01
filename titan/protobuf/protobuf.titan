@@ -84,6 +84,46 @@ local record OwnedCArrayMeta
   const spelling: string
 end
 
+
+-- Single canonical non-inline heap grower owned by titan.protobuf.
+-- Any buffer with grow == nil (fixed) or grow == protobuf_canonical_heap_grow
+-- is provably non-reentrant across translation units and DSOs; decorating
+-- buf.grow breaks pointer equality regardless of buf.context.
+local foreign function protobuf_canonical_heap_grow(
+    buf: *titan_protobuf_buffer, min_capacity: size_t): int
+  return ffi.titan_protobuf_heap_grow(buf, min_capacity)
+end
+
+local foreign function is_trusted_buffer_raw(
+    buf: const *titan_protobuf_buffer,
+    canonical: titan_protobuf_grow_fn): int
+  if buf == nil then return 1 end
+  if buf.grow == nil then return 1 end
+  if buf.grow == canonical then return 1 end
+  return 0
+end
+
+local function is_trusted_buffer(buf: foreign const *titan_protobuf_buffer): boolean
+  return is_trusted_buffer_raw(buf, protobuf_canonical_heap_grow) ~= 0
+end
+
+--- Initialize a heap-backed buffer with titan.protobuf's canonical heap grower.
+-- @param buf Pointer to an uninitialized titan_protobuf_buffer.
+-- @param prefix_size Leading zeroed bytes to reserve before payload bytes.
+-- @return True on success, false if initial prefix reservation failed.
+-- @usage standard-library-protobuf.md#api
+function init_heap_buffer(buf: foreign *void, prefix_size: integer): boolean
+  if prefix_size < 0 then return false end
+  const pbuf = buf as foreign *titan_protobuf_buffer
+  ffi.titan_protobuf_buf_init(pbuf, nil, 0, 0, nil, protobuf_canonical_heap_grow)
+  if prefix_size > 0 then
+    const ps = prefix_size as foreign size_t
+    if ffi.titan_protobuf_buf_reserve(pbuf, ps) == 0 then return false end
+    ffi.memset(pbuf.data, 0, ps)
+    pbuf.length = ps
+  end
+  return true
+end
 -- Transfer installs the packet-scope resolver exactly once. Protobuf never
 -- imports the transport, and an unresolved or direction-mismatched execution
 -- yields no context, so a standalone protobuf call carries no authority.
@@ -964,8 +1004,7 @@ function serialize_generated_to_buffer(buf: foreign *void, codec: foreign const 
   local resources: foreign TValue = resource_codecs as value
   const bound = ffi.titan_codec_find(L, resources, raw)
   if codec == nil or bound ~= codec as foreign const *TitanTransferCodec then return false end
-  if ffi.titan_protobuf_buf_has_custom_grow(
-      buf as foreign const *titan_protobuf_buffer) ~= 0 then
+  if not is_trusted_buffer(buf as foreign const *titan_protobuf_buffer) then
     case reflect.inspect(candidate)
     when is_record(record_value) then
       encode_record_root(buf, record_value, context)
@@ -981,8 +1020,7 @@ end
 
 local function serialize_generated(buf: foreign *void, candidate: value,
     context: value): boolean
-  if ffi.titan_protobuf_buf_has_custom_grow(
-      buf as foreign const *titan_protobuf_buffer) ~= 0 then
+  if not is_trusted_buffer(buf as foreign const *titan_protobuf_buffer) then
     return false
   end
   const codec = find_generated_codec(candidate)
@@ -1026,7 +1064,7 @@ end
 -- @usage standard-library-protobuf.md#api
 function serialize(candidate: value): string
   const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  init_heap_buffer(buf as foreign *void, 0)
   defer ffi.titan_protobuf_buf_free_heap(buf)
   serialize_to_buffer(buf as foreign *void, candidate)
   return buffer_to_string(buf)
@@ -1146,7 +1184,7 @@ end
 -- @usage standard-library-protobuf.md#anonymous-messages
 function serialize_fields(fields: const {reflect.Type}, ...: value): string
   const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  init_heap_buffer(buf as foreign *void, 0)
   defer ffi.titan_protobuf_buf_free_heap(buf)
   serialize_fields_to_buffer(buf as foreign *void, fields, ...)
   return buffer_to_string(buf)
@@ -1334,7 +1372,7 @@ end
 
 function serialize_array_with_context(candidate: value, context: value): string
   const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  init_heap_buffer(buf as foreign *void, 0)
   defer ffi.titan_protobuf_buf_free_heap(buf)
   serialize_array_to_buffer_with_context(buf as foreign *void, candidate, context)
   return buffer_to_string(buf)
@@ -1383,7 +1421,7 @@ function serialize_owned_foreign_array_to_buffer(
       "protobuf: unsupported owned foreign array type",
       "protobuf: unsupported owned foreign array type")
   const tbuf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-  ffi.titan_protobuf_buf_init_heap(tbuf, 0)
+  init_heap_buffer(tbuf as foreign *void, 0)
   defer ffi.titan_protobuf_buf_free_heap(tbuf)
   encode_owned_c_type_info_to_buf(tbuf, mt, meta)
   const type_data = buffer_to_string(tbuf)
@@ -1392,14 +1430,15 @@ function serialize_owned_foreign_array_to_buffer(
   local prof = foreign TitanCodecCProfile.new()
   fill_c_profile(prof, meta.wire_family, meta)
   ffi.titan_codec_put_owned_c_data(L, pbuf, src_ptr, count, prof,
-      1 as foreign int, 1 as foreign int)
+      1 as foreign int, 1 as foreign int,
+      (is_trusted_buffer(pbuf) and 1 or 0) as foreign int)
   check_message_size((pbuf.length as integer) - start)
   return type_data
 end
 
 function serialize_owned_foreign_array(candidate: value): (string, string)
   const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  init_heap_buffer(buf as foreign *void, 0)
   defer ffi.titan_protobuf_buf_free_heap(buf)
   const type_data = serialize_owned_foreign_array_to_buffer(buf as foreign *void, candidate)
   return type_data, buffer_to_string(buf)

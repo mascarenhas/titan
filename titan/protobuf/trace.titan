@@ -120,7 +120,7 @@ end
 local function CodecTrace:encode(original: string, candidate: value,
     fields: const {reflect.Type}?, context: value, ...: value): string?
   const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  init_heap_buffer(buf as foreign *void, 0)
   defer ffi.titan_protobuf_buf_free_heap(buf)
   if fields ~= nil then
     serialize_fields_to_buffer_with_context(buf as foreign *void, fields, context, ...)

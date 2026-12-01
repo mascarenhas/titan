@@ -94,7 +94,8 @@ local function Encoder:array(
     if ak >= 0 then
       local raw: foreign TValue = candidate
       if ffi.titan_codec_try_put_packed_array_value(
-          L, buf, raw, ak as foreign int, depth as foreign int) ~= 0 then
+          L, buf, raw, ak as foreign int, depth as foreign int,
+          (is_trusted_buffer(buf) and 1 or 0) as foreign int) ~= 0 then
         return
       end
     end
@@ -195,7 +196,8 @@ local function Encoder:owned_foreign_array_field(
   local prof = foreign TitanCodecCProfile.new()
   fill_c_profile(prof, actual.wire_family, actual)
   ffi.titan_codec_put_owned_c_data(L, buf, src_ptr, count, prof,
-      1 as foreign int, depth as foreign int)
+      1 as foreign int, depth as foreign int,
+      (is_trusted_buffer(buf) and 1 or 0) as foreign int)
   end_nested(buf, mark)
 end
 
@@ -219,7 +221,8 @@ local function Encoder:dynamic_owned_foreign_array(
   local prof = foreign TitanCodecCProfile.new()
   fill_c_profile(prof, meta.wire_family, meta)
   ffi.titan_codec_put_owned_c_data(L, buf, src_ptr, count, prof,
-      1 as foreign int, depth as foreign int)
+      1 as foreign int, depth as foreign int,
+      (is_trusted_buffer(buf) and 1 or 0) as foreign int)
   end_nested(buf, dmark)
   end_nested(buf, mark)
 end
@@ -296,7 +299,7 @@ local function Encoder:record_field(
     self:resource_field(buf, number, candidate, expected.name, codec)
     return
   end
-  if ffi.titan_protobuf_buf_has_custom_grow(buf) == 0 then
+  if is_trusted_buffer(buf) then
     const generated = find_field_codec(candidate, expected.name, false)
     if generated ~= nil then
       self:generated(buf, generated, number, candidate, depth)
@@ -317,7 +320,7 @@ end
 local function Encoder:union_field(
     buf: foreign *titan_protobuf_buffer, number: integer,
     candidate: value, expected: reflect.UnionType, depth: integer)
-  if ffi.titan_protobuf_buf_has_custom_grow(buf) == 0 then
+  if is_trusted_buffer(buf) then
     const generated = find_field_codec(candidate, expected.name, true)
     if generated ~= nil then
       self:generated(buf, generated, number, candidate, depth)

@@ -762,7 +762,7 @@ end
 
 local function snapshot_record(candidate: reflect.RecordValue): string
   const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  protobuf.init_heap_buffer(buf as foreign *void, 0)
   defer ffi.titan_protobuf_buf_free_heap(buf)
   protobuf.serialize_inspected_record_to_buffer(buf as foreign *void, candidate)
   return buf.data as string(buf.length)
@@ -770,7 +770,7 @@ end
 
 local function snapshot_union(candidate: reflect.UnionValue): string
   const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  protobuf.init_heap_buffer(buf as foreign *void, 0)
   defer ffi.titan_protobuf_buf_free_heap(buf)
   protobuf.serialize_inspected_union_to_buffer(buf as foreign *void, candidate)
   return buf.data as string(buf.length)
@@ -1103,7 +1103,7 @@ local function init_packet_buffer(buf: foreign *titan_protobuf_buffer,
   if module_length > ffi.SIZE_MAX - header_size - name_length then return false end
   local trailer_size = name_length + module_length
   if trailer_size > 64 then trailer_size = 64 end
-  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  if not protobuf.init_heap_buffer(buf as foreign *void, 0) then return false end
   if ffi.titan_protobuf_buf_reserve(buf, header_size + trailer_size) == 0 then
     return false
   end
@@ -1227,7 +1227,7 @@ local function encode_packet(candidate: value, scope: ResourceScope): foreign *v
       capacity = packet_storage_size(capacity, 1 as foreign size_t)
       if capacity == 0 then raise "transfer: out of memory copying message" end
       const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-      ffi.titan_protobuf_buf_init_heap(buf, 0)
+      protobuf.init_heap_buffer(buf as foreign *void, 0)
       defer ffi.titan_protobuf_buf_free_heap(buf)
       -- Header, index, metadata, and the one-entry aligned tail are known:
       -- finish growth before the resource is attached.

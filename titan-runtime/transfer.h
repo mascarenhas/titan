@@ -130,34 +130,15 @@ static inline void titan_protobuf_buf_init(
   buf->grow = grow;
 }
 
-/* Process-wide sentinel identifying buffers initialized by
- * titan_protobuf_buf_init_heap across translation units and shared libraries,
- * since static inline titan_protobuf_heap_grow has per-TU addresses. */
-#define TITAN_PROTOBUF_HEAP_CONTEXT \
-  ((void *)(uintptr_t)UINT64_C(0x5A3E8F1C4B2D79E3))
-
 static inline int titan_protobuf_buf_init_heap(
     titan_protobuf_buffer *buf, size_t prefix_size) {
-  titan_protobuf_buf_init(buf, NULL, 0, 0, TITAN_PROTOBUF_HEAP_CONTEXT,
-                          titan_protobuf_heap_grow);
+  titan_protobuf_buf_init(buf, NULL, 0, 0, NULL, titan_protobuf_heap_grow);
   if (prefix_size > 0) {
     if (!titan_protobuf_buf_reserve(buf, prefix_size)) {
       return 0;
     }
     memset(buf->data, 0, prefix_size);
     buf->length = prefix_size;
-  }
-  return 1;
-}
-
-static inline int titan_protobuf_buf_has_custom_grow(
-    const titan_protobuf_buffer *buf) {
-  if (buf == NULL || buf->grow == NULL) {
-    return 0;
-  }
-  if (buf->grow == titan_protobuf_heap_grow ||
-      buf->context == TITAN_PROTOBUF_HEAP_CONTEXT) {
-    return 0;
   }
   return 1;
 }
@@ -1465,7 +1446,7 @@ static inline uint8_t *titan_codec_write_packed_array_body_unchecked(
  * TValue. Returns 1 if emitted, 0 if caller should run legacy slot loop. */
 static inline int titan_codec_try_put_packed_array_value(
     lua_State *L, titan_protobuf_buffer *buf, TValue candidate,
-    int array_kind, int depth) {
+    int array_kind, int depth, int trusted_buf) {
   if (!ttisfulluserdata(&candidate)) {
     return 0;
   }
@@ -1506,7 +1487,7 @@ static inline int titan_codec_try_put_packed_array_value(
   if (body_len > 2147483647u) {
     titan_codec_raise(L, "protobuf: message exceeds 2 GiB");
   }
-  int custom_grow = titan_protobuf_buf_has_custom_grow(buf);
+  int custom_grow = !trusted_buf;
   int ran_custom_grow = 0;
   if (buf->capacity < buf->length || body_len > buf->capacity - buf->length) {
     if (custom_grow) {
@@ -1563,16 +1544,12 @@ static inline int titan_codec_try_put_packed_array_value(
 
 /* Emit a complete nested field for a generated-codec Type.Array field.
  * Leaves state->buf untouched and returns 0 when fallback to handoff is needed.
- * Custom-grow buffers are routed to the reflective encoder at entry; the
- * guard here ensures this helper never invokes a synchronous callback with an
- * unrooted backing Table. */
+ * Generated codecs are entered only after titan.protobuf confirms a trusted
+ * non-reentrant buffer (fixed grow == NULL or canonical heap grower). */
 static inline int titan_codec_try_put_packed_array_field(
     lua_State *L, TitanCodecState *state, Table *backing, int is_const,
     int array_kind, int number, int depth) {
   titan_protobuf_buffer *buf = state->buf;
-  if (titan_protobuf_buf_has_custom_grow(buf)) {
-    return 0;
-  }
   int field_num = 0, elem_kind = 0;
   size_t payload_len = 0;
   if (!titan_codec_scan_packed_array(backing, array_kind, &field_num,
@@ -2196,7 +2173,7 @@ static inline lua_Integer titan_codec_validate_packed_c_ints(
  * protects against caller-supplied synchronous `buf->grow` mutations. */
 static inline void titan_codec_put_owned_c_data(
     lua_State *L, titan_protobuf_buffer *buf, const uint8_t *src, size_t count,
-    const TitanCodecCProfile *p, int field_number, int depth) {
+    const TitanCodecCProfile *p, int field_number, int depth, int trusted_buf) {
   titan_codec_check_c_profile(L, p);
   if (count == 0) {
     return;
@@ -2252,7 +2229,7 @@ static inline void titan_codec_put_owned_c_data(
                  titan_codec_varint_size(payload) + payload;
   int ran_custom_grow = 0;
   if (buf->capacity < buf->length || total > buf->capacity - buf->length) {
-    ran_custom_grow = titan_protobuf_buf_has_custom_grow(buf);
+    ran_custom_grow = !trusted_buf;
     if (!titan_protobuf_buf_reserve(buf, total) ||
         buf->capacity < buf->length || total > buf->capacity - buf->length) {
       titan_codec_raise(L, "protobuf: out of memory");
@@ -2308,7 +2285,7 @@ static inline void titan_codec_put_owned_c_field(
   }
   int64_t mark = titan_codec_begin(L, state, (int64_t)number * 8 + 2);
   titan_codec_put_owned_c_data(L, state->buf, (const uint8_t *)getudatamem(u),
-      (size_t)raw_count, p, 1, depth);
+      (size_t)raw_count, p, 1, depth, 1);
   titan_codec_end(L, state, mark);
 }
 
@@ -2318,7 +2295,7 @@ static inline void titan_codec_put_c_array_field(
   titan_codec_check_c_profile(L, p);
   int64_t mark = titan_codec_begin(L, state, (int64_t)number * 8 + 2);
   titan_codec_put_owned_c_data(L, state->buf, (const uint8_t *)src, count,
-      p, 3, depth);
+      p, 3, depth, 1);
   titan_codec_end(L, state, mark);
 }
 
