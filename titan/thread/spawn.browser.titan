@@ -718,13 +718,16 @@ local function spawn_managed_worker(
     raise "thread: out of memory allocating retirement slot"
   end
   owner.slot = slot
-  local pkt, pkt_len = encode_wire(entry, 2)
+  -- Declare all rollback and closure-captured locals (which allocate capture
+  -- boxes) BEFORE encode_wire so defer runs immediately after raw packet
+  -- acquisition with zero allocations or endpoint leaks in between.
   local committed = false
   local admitted = false
   local final_wait: async.ExternalWait? = nil
   local monitor_admitted = false
   local started = false
   local finished = false
+  local pkt, pkt_len = encode_wire(entry, 2)
   defer do
     if committed then
       ffi.free(pkt)

@@ -973,15 +973,18 @@ local function spawn_managed_worker(
     cached_status = nil
   }
   gc.finalizable(handle, thread_finalize)
+  -- Declare all rollback and closure-captured locals (which allocate capture
+  -- boxes) BEFORE acquiring the native mutex/control block so defer runs
+  -- immediately after thread_control_new_native with zero allocations between.
+  local final_wait: async.ExternalWait? = nil
+  local monitor_admitted = false
+  local started = false
+  local finished = false
   const mutex = uv.mutex_t.create_native()
   local ctrl = thread_control_new_native(mutex)
   if ctrl == nil then
     raise "thread: out of memory allocating control block"
   end
-  local final_wait: async.ExternalWait? = nil
-  local monitor_admitted = false
-  local started = false
-  local finished = false
   defer if ctrl ~= nil then
     admission[handle] = nil
     if ctrl.child_state ~= nil then

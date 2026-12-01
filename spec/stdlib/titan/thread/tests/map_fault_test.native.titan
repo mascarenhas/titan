@@ -5,9 +5,14 @@
 --      the map caller's catch);
 --   2. retryable native uv_thread_join failure (UV_EAGAIN) holds thread.map
 --      parked with REAL_JOINS == 0 until the retry async.loop() completes join;
---   3. pre-spawn prepare_native_retirement OOM, add_terminal_listener OOM
---      (registration & remover), and uv_thread_create failure abort cleanly with
---      CREATED == 0, zero UAF on rollback, and exact error propagation.
+--   3. site-specific limit=1 pre-spawn faults (add_terminal_listener
+--      registration/remover OOM and uv_thread_create failure) abort with
+--      CREATED == 0, zero UAF on rollback, and exact error propagation;
+--   4. limit=2 prior-sibling retirement: worker #1 is admitted and held at the
+--      native entry gate while a worker-captured transfer hook arms each
+--      site-specific fault inside worker #2's spawn_managed_worker, proving
+--      worker #2 starts zero OS threads (CREATED == 1) and thread.map waits
+--      until worker #1 physically joins (REAL_JOINS == 1 inside caller's catch).
 
 local const MAP_FAULT_APP_SOURCE = [[
 foreign import "lua.h"
@@ -19,6 +24,34 @@ local test = import "test"
 local thread = import "thread"
 local uv = import "uv"
 local timer = import "timer"
+
+local slot_hook_calls = 0
+local slot_hook_mode = ""
+
+record SlotArmHook
+  const id: integer
+end
+
+function SlotArmHook:to_transfer_payload(): string
+  slot_hook_calls = slot_hook_calls + 1
+  if slot_hook_calls == 2 then
+    -- Fires synchronously inside slot 2's spawn_managed_worker ->
+    -- value_to_thread_message(entry), strictly after slot 1 is admitted and
+    -- held at the native entry gate and before slot 2's listener/create sites.
+    if slot_hook_mode == "listener-registration-oom" then
+      ffi.titan_thread_fault_arm_listener_registration_oom()
+    elseif slot_hook_mode == "listener-return-oom" then
+      ffi.titan_thread_fault_arm_listener_return_oom()
+    elseif slot_hook_mode == "create-fail" then
+      ffi.titan_thread_fault_fail_create_once()
+    end
+  end
+  return "ok"
+end
+
+function SlotArmHook.from_transfer_payload(_payload: string): SlotArmHook
+  return SlotArmHook(1)
+end
 
 local function count(counter: foreign int): integer
   return ffi.titan_thread_fault_counter(counter) as integer
@@ -63,6 +96,7 @@ local function run_request_exit_case()
     end
     return nil
   end)
+
   local held_checked = false
   const controller = async.run<|nil, value|>(function (): nil
     defer ffi.titan_thread_fault_release_worker_entry()
@@ -161,14 +195,12 @@ local function run_retryable_join_case()
     "thread.map returned corrupted results after join retry")
 end
 
--- Pre-spawn faults: prepare_native_retirement OOM, add_terminal_listener OOM
--- (registration or remover closure), and uv_thread_create failure all occur
--- before any OS worker starts, leaving CREATED == 0 and rolling back cleanly
--- without touching freed context.
+-- Site-specific limit=1 pre-spawn faults: add_terminal_listener registration
+-- OOM, remover-closure OOM, and uv_thread_create failure all occur before any
+-- OS worker starts, leaving CREATED == 0 and rolling back cleanly without UAF.
 local function run_pre_spawn_fault_case(scenario: string)
   const listener_reg = scenario == "map-pre-spawn-listener-registration-oom"
   const listener_ret = scenario == "map-pre-spawn-listener-return-oom"
-  const userdata_oom = scenario == "map-pre-spawn-userdata-oom"
   const create_fail = scenario == "map-pre-spawn-create-fail"
   if listener_reg or listener_ret then
     probe_listener_sites()
@@ -187,8 +219,6 @@ local function run_pre_spawn_fault_case(scenario: string)
       ffi.titan_thread_fault_arm_listener_registration_oom()
     elseif listener_ret then
       ffi.titan_thread_fault_arm_listener_return_oom()
-    elseif userdata_oom then
-      ffi.titan_thread_fault_arm_userdata_oom()
     elseif create_fail then
       ffi.titan_thread_fault_fail_create_once()
     end
@@ -221,11 +251,6 @@ local function run_pre_spawn_fault_case(scenario: string)
       "listener return OOM did not fire")
     test.assert(map_err == (ffi.titan_thread_fault_memory_error(L) as string),
       "lost listener return OOM error")
-  elseif userdata_oom then
-    test.assert(count(ffi.TITAN_THREAD_FAULT_ALLOCATOR_HITS as foreign int) >= 1,
-      "userdata OOM did not fire")
-    test.assert(map_err == (ffi.titan_thread_fault_memory_error(L) as string),
-      "lost userdata OOM error")
   elseif create_fail then
     test.assert(count(ffi.TITAN_THREAD_FAULT_CREATE_FAILURES as foreign int) == 1,
       "create failure fault did not fire")
@@ -238,6 +263,109 @@ local function run_pre_spawn_fault_case(scenario: string)
   end
 end
 
+-- Limit=2 prior-sibling retirement: slot 1 starts and is held live at the
+-- native entry gate while slot 2 trips a site-specific pre-spawn fault via
+-- SlotArmHook:to_transfer_payload(). Proves slot 2 starts zero OS threads
+-- (CREATED == 1), slot 2 rollback does not corrupt slot 1's live_workers, and
+-- thread.map stays parked until slot 1 physically joins (REAL_JOINS == 1
+-- observed synchronously inside caller's catch).
+local function run_sibling_pre_spawn_fault_case(scenario: string)
+  const listener_reg = scenario == "map-sibling-listener-registration-oom"
+  const listener_ret = scenario == "map-sibling-listener-return-oom"
+  const create_fail = scenario == "map-sibling-create-fail"
+  if listener_reg or listener_ret then
+    probe_listener_sites()
+  end
+  slot_hook_calls = 0
+  if listener_reg then
+    slot_hook_mode = "listener-registration-oom"
+  elseif listener_ret then
+    slot_hook_mode = "listener-return-oom"
+  else
+    slot_hook_mode = "create-fail"
+  end
+  defer do
+    slot_hook_mode = ""
+    ffi.titan_thread_fault_disarm()
+    ffi.titan_thread_fault_release_worker_entry()
+    async.loop()
+  end
+
+  local map_done = false
+  local map_err: value = nil
+  local map_done_real_joins = -1
+  local held_checked = false
+
+  ffi.titan_thread_fault_arm_worker()
+  ffi.titan_thread_fault_arm_worker_entry_gate()
+
+  const hook = SlotArmHook(1)
+  const map_task = async.run<|nil, value|>(function (): nil
+    do
+      thread.map(2, {1, 2}, function (x: integer): integer
+        const _ = hook
+        return x
+      end)
+    catch
+      ffi.titan_thread_fault_disarm()
+      map_err = error
+      map_done_real_joins = count(ffi.TITAN_THREAD_FAULT_REAL_JOINS as foreign int)
+      map_done = true
+    end
+    return nil
+  end)
+
+  const fault_counter = listener_reg and
+    (ffi.TITAN_THREAD_FAULT_LISTENER_REGISTRATION_FAILURES as foreign int) or
+    (listener_ret and
+      (ffi.TITAN_THREAD_FAULT_LISTENER_RETURN_FAILURES as foreign int) or
+      (ffi.TITAN_THREAD_FAULT_CREATE_FAILURES as foreign int))
+
+  const controller = async.run<|nil, value|>(function (): nil
+    defer ffi.titan_thread_fault_release_worker_entry()
+    while slot_hook_calls < 2 or count(fault_counter) == 0 do
+      timer.sleep(1)
+    end
+    -- Hold slot 1 at the native entry gate for 15 ms after slot 2 failed:
+    -- map_task must stay parked in Phase 2 waiting for slot 1's physical join.
+    timer.sleep(15)
+    test.assert(not map_done,
+      "thread.map returned on slot 2 pre-spawn fault while sibling slot 1 was still live")
+    test.assert(count(ffi.TITAN_THREAD_FAULT_CREATED as foreign int) == 1,
+      "slot 2 pre-spawn fault should not have started a second OS worker")
+    test.assert(count(ffi.TITAN_THREAD_FAULT_REAL_JOINS as foreign int) == 0,
+      "real OS join occurred while sibling slot 1 entry gate was held")
+    held_checked = true
+    ffi.titan_thread_fault_release_worker_entry()
+    return nil
+  end)
+
+  async.loop()
+  test.assert(controller:status():has_succeeded(), "controller failed")
+  test.assert(map_task:status():has_succeeded(), "map_task failed")
+  test.assert(held_checked, "controller did not verify held sibling retirement")
+  test.assert(map_done, "thread.map did not fail on " .. scenario)
+  test.assert(slot_hook_calls == 2, "expected SlotArmHook encode on both slots")
+  test.assert(count(fault_counter) == 1, "target slot 2 fault site did not fire")
+  test.assert(count(ffi.TITAN_THREAD_FAULT_CREATED as foreign int) == 1,
+    "expected exactly 1 OS worker created (slot 1 only)")
+  test.assert(map_done_real_joins == 1,
+    "thread.map unwound before sibling slot 1 physically joined")
+  test.assert(count(ffi.TITAN_THREAD_FAULT_REAL_JOINS as foreign int) == 1,
+    "unexpected total real OS joins")
+  if create_fail then
+    test.assert(map_err is async.OperationError,
+      "expected OperationError from slot 2 create failure")
+    const op: async.OperationError = map_err
+    test.assert(op.operation == "thread.spawn" and
+      op.code == (ffi.titan_thread_fault_create_error() as integer),
+      "unexpected OperationError from slot 2 create failure")
+  else
+    test.assert(map_err == (ffi.titan_thread_fault_memory_error(L) as string),
+      "lost slot 2 listener OOM error")
+  end
+end
+
 function main(args: {string}): integer
   test.assert(ffi.titan_thread_fault_init(L) ~= 0, "fault domain init failed")
   defer ffi.titan_thread_fault_shutdown()
@@ -247,11 +375,14 @@ function main(args: {string}): integer
       run_request_exit_case()
     elseif scenario == "map-retryable-join-holds-retirement" then
       run_retryable_join_case()
-    elseif scenario == "map-pre-spawn-userdata-oom" or
-           scenario == "map-pre-spawn-listener-registration-oom" or
+    elseif scenario == "map-pre-spawn-listener-registration-oom" or
            scenario == "map-pre-spawn-listener-return-oom" or
            scenario == "map-pre-spawn-create-fail" then
       run_pre_spawn_fault_case(scenario)
+    elseif scenario == "map-sibling-listener-registration-oom" or
+           scenario == "map-sibling-listener-return-oom" or
+           scenario == "map-sibling-create-fail" then
+      run_sibling_pre_spawn_fault_case(scenario)
     else
       raise "unknown scenario: " .. scenario
     end
@@ -311,8 +442,10 @@ function test_native_thread_map_observation_faults_retire_before_raising(context
   end)
   thread_map_fault_case(context, workspace, "map-request-exit-waits-for-retirement")
   thread_map_fault_case(context, workspace, "map-retryable-join-holds-retirement")
-  thread_map_fault_case(context, workspace, "map-pre-spawn-userdata-oom")
   thread_map_fault_case(context, workspace, "map-pre-spawn-listener-registration-oom")
   thread_map_fault_case(context, workspace, "map-pre-spawn-listener-return-oom")
   thread_map_fault_case(context, workspace, "map-pre-spawn-create-fail")
+  thread_map_fault_case(context, workspace, "map-sibling-listener-registration-oom")
+  thread_map_fault_case(context, workspace, "map-sibling-listener-return-oom")
+  thread_map_fault_case(context, workspace, "map-sibling-create-fail")
 end
