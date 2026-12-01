@@ -550,11 +550,43 @@ describe("playground compiler", function()
         return read(path.join(workspace, "app.optimized.wasm"))
     end
 
-    local function optimize_mapped(workspace, plan, descriptor, stripped, in_map)
+    -- The playground strips `-O1` from Binaryen `optimizer_flags` while keeping
+    -- `-O1` on user C compilation and `--debuginfo --stack-check` plus feature
+    -- flags on `wasm-opt` (see design §2.2 and build-playground-assets.mjs).
+    local function playground_optimizer_flags(plan)
+        local flags, saw_o1, saw_debug, saw_stack = {}, false, false, false
+        for _, flag in ipairs(plan.optimizer_flags) do
+            if flag == "-O1" then
+                saw_o1 = true
+            else
+                if flag == "--debuginfo" then saw_debug = true end
+                if flag == "--stack-check" then saw_stack = true end
+                flags[#flags + 1] = flag
+            end
+        end
+        assert.is_true(saw_o1, "expected -O1 in validation optimizer_flags")
+        assert.is_true(saw_debug, "expected --debuginfo in optimizer_flags")
+        assert.is_true(saw_stack, "expected --stack-check in optimizer_flags")
+        return flags
+    end
+
+    local function optimize_dwarf(workspace, flags, descriptor, raw_wasm)
+        files.write(path.join(workspace, "app.raw.wasm"), raw_wasm)
+        local optimize = { table.unpack(descriptor.tools.optimizer.argv) }
+        for _, flag in ipairs(flags) do optimize[#optimize + 1] = flag end
+        for _, argument in ipairs({ "app.raw.wasm", "-o", "app.dwarf.wasm" }) do
+            optimize[#optimize + 1] = argument
+        end
+        local ok, output = run(optimize, workspace)
+        assert.is_true(ok, output)
+        return read(path.join(workspace, "app.dwarf.wasm"))
+    end
+
+    local function optimize_mapped(workspace, flags, descriptor, stripped, in_map)
         files.write(path.join(workspace, "app.stripped.wasm"), stripped)
         files.write(path.join(workspace, "app.in.map"), in_map)
         local optimize = { table.unpack(descriptor.tools.optimizer.argv) }
-        for _, flag in ipairs(plan.optimizer_flags) do optimize[#optimize + 1] = flag end
+        for _, flag in ipairs(flags) do optimize[#optimize + 1] = flag end
         for _, argument in ipairs({ "app.stripped.wasm", "-ism", "app.in.map", "-osm", "app.out.map",
                 "-osu", "app.wasm.map", "-o", "app.mapped.wasm" }) do
             optimize[#optimize + 1] = argument
@@ -562,6 +594,14 @@ describe("playground compiler", function()
         local ok, output = run(optimize, workspace)
         assert.is_true(ok, output)
         return read(path.join(workspace, "app.mapped.wasm")), read(path.join(workspace, "app.out.map"))
+    end
+
+    local function has_export(wasm_bytes, export_name)
+        local info = assert(staticmetadata.browser_trace_image(wasm_bytes))
+        for _, exp in ipairs(info.exports) do
+            if exp.name == export_name then return true end
+        end
+        return false
     end
 
     local function publish(workspace, image)
@@ -752,14 +792,19 @@ describe("playground compiler", function()
         local emitted = service:emit_c({ ["main.titan"] = json_program }, identity)
         assert.same({}, emitted.diagnostics)
         local raw_linked, plan, descriptor = link_emitted(workspace, emitted, nil, { raw = true })
-        local post_opt = link_emitted(workspace, emitted)
+        local pg_opt_flags = playground_optimizer_flags(plan)
+        local post_opt = optimize_dwarf(workspace, pg_opt_flags, descriptor, raw_linked)
         local p3_image = assert(playground.build_trace(post_opt, identity, factory, loader))
         assert.same({ storage = nil, process = false, threads = false }, p3_image.capabilities)
         local prep = assert(playground.prepare_trace(raw_linked))
         assert.same({ storage = nil, process = false, threads = false }, prep.capabilities)
-        local opt_wasm, opt_map = optimize_mapped(workspace, plan, descriptor, prep.wasm, prep.map)
+        local opt_wasm, opt_map = optimize_mapped(workspace, pg_opt_flags, descriptor, prep.wasm, prep.map)
         local p4_image = assert(playground.build_trace(opt_wasm, identity, factory, loader, nil, nil, opt_map))
         assert.same(prep.capabilities, p4_image.capabilities)
+        local p3_meta = assert(staticmetadata.browser_trace_image(p3_image.wasm))
+        local p4_meta = assert(staticmetadata.browser_trace_image(p4_image.wasm))
+        assert.same(p3_meta.exports, p4_meta.exports)
+        assert.same(p3_meta.imports, p4_meta.imports)
         -- Unstripped DWARF must be refused when precomputed_map is supplied.
         local refused, refused_err = playground.build_trace(raw_linked, identity, factory, loader, nil, nil, opt_map)
         assert.is_nil(refused)
@@ -798,8 +843,9 @@ describe("playground compiler", function()
         files.mkdir(shallow_dir)
         local shallow_emit = service:emit_c({ ["main.titan"] = make_recursion(16) }, identity)
         local shallow_raw, s_plan, s_desc = link_emitted(shallow_dir, shallow_emit, nil, { raw = true })
+        local s_flags = playground_optimizer_flags(s_plan)
         local shallow_prep = assert(playground.prepare_trace(shallow_raw))
-        local shallow_opt, shallow_map = optimize_mapped(shallow_dir, s_plan, s_desc, shallow_prep.wasm, shallow_prep.map)
+        local shallow_opt, shallow_map = optimize_mapped(shallow_dir, s_flags, s_desc, shallow_prep.wasm, shallow_prep.map)
         publish(shallow_dir, assert(playground.build_trace(shallow_opt, identity, factory, loader, nil, nil, shallow_map)))
         local s_ok, s_out = run({ runner, "--engine", "node", path.join(shallow_dir, "app.mjs") })
         assert.is_true(s_ok, s_out)
@@ -809,8 +855,12 @@ describe("playground compiler", function()
         files.mkdir(deep_dir)
         local deep_emit = service:emit_c({ ["main.titan"] = make_recursion(2000) }, identity)
         local deep_raw, d_plan, d_desc = link_emitted(deep_dir, deep_emit, nil, { raw = true })
+        local d_flags = playground_optimizer_flags(d_plan)
+        -- Negative control (design §2.4): raw pre-opt link lacks __set_stack_limits.
+        assert.is_false(has_export(deep_raw, "__set_stack_limits"))
         local deep_prep = assert(playground.prepare_trace(deep_raw))
-        local deep_opt, deep_map = optimize_mapped(deep_dir, d_plan, d_desc, deep_prep.wasm, deep_prep.map)
+        local deep_opt, deep_map = optimize_mapped(deep_dir, d_flags, d_desc, deep_prep.wasm, deep_prep.map)
+        assert.is_true(has_export(deep_opt, "__set_stack_limits"))
         publish(deep_dir, assert(playground.build_trace(deep_opt, identity, factory, loader, nil, nil, deep_map)))
         local d_ok, d_out = run({ runner, "--engine", "node", path.join(deep_dir, "app.mjs") })
         assert.is_false(d_ok)
@@ -1169,11 +1219,19 @@ describe("playground wire protocol", function()
         assert.same({ vfs = "vfs", sql = "sql", worker = "worker", sqlite = "sqlite", process = "P" }, calls.build_trace[5])
         assert.equal("T", calls.build_trace[6])
         assert.equal("M", calls.build_trace[7])
-        assert.same({ "error", "incomplete browser storage sources" },
+        assert.same({ "error", 'unknown build_trace section "vfs"' },
             reply("build_trace", "wasm", "id", "factory", "loader", "vfs", "T"))
-        assert.same({ "error", "incomplete browser storage sources" },
+        assert.same({ "error", "incomplete browser process source" },
+            reply("build_trace", "wasm", "id", "factory", "loader", "process"))
+        assert.same({ "error", "duplicate browser process source" },
+            reply("build_trace", "wasm", "id", "factory", "loader", "process", "A", "process", "B"))
+        assert.same({ "error", "incomplete browser thread source" },
+            reply("build_trace", "wasm", "id", "factory", "loader", "threads"))
+        assert.same({ "error", "duplicate browser thread source" },
+            reply("build_trace", "wasm", "id", "factory", "loader", "threads", "A", "threads", "B"))
+        assert.same({ "error", "incomplete precomputed source map" },
             reply("build_trace", "wasm", "id", "factory", "loader", "map"))
-        assert.same({ "error", "incomplete browser storage sources" },
+        assert.same({ "error", "duplicate precomputed source map" },
             reply("build_trace", "wasm", "id", "factory", "loader", "map", "A", "map", "B"))
         assert.same({ "error", "incomplete browser storage sources" },
             reply("build_trace", "wasm", "id", "factory", "loader", "storage", "vfs", "sql", "worker", "sqlite",
@@ -1370,6 +1428,29 @@ describe("make playground-sdk directory ownership", function()
         assert.is_false(ok)
         assert.matches("holds 'notes.txt', which is not a bundle file", output)
         assert.equal("legacy", read(path.join(legacy_mixed, "titan.a")))
+        -- A reused marked build directory containing a symlink (such as a
+        -- planted provider/titan.a.gz) or a symlinked build directory must be
+        -- refused before touching any file so foreign targets stay untouched.
+        local foreign_target = path.join(workspace, "foreign-secret.txt")
+        files.write(foreign_target, "must stay untouched")
+        local poisoned_build = path.join(workspace, "poisoned-build")
+        files.write(path.join(poisoned_build, ".playground-build"), "")
+        files.mkdir(path.join(poisoned_build, "provider"))
+        assert(lfs.link(foreign_target, path.join(poisoned_build, "provider/titan.a.gz"), true))
+        ok, output = playground_sdk(poisoned_build, fresh_out)
+        assert.is_false(ok)
+        assert.matches("contains symbolic link", output)
+        assert.equal("must stay untouched", read(foreign_target))
+        assert.is_nil((strategy:stat(fresh_out)))
+
+        local linked_build = path.join(workspace, "linked-build")
+        local marked_build = path.join(workspace, "marked-build")
+        files.write(path.join(marked_build, ".playground-build"), "")
+        assert(lfs.link(marked_build, linked_build, true))
+        ok, output = playground_sdk(linked_build, fresh_out)
+        assert.is_false(ok)
+        assert.matches("is a symbolic link", output)
+        assert.equal("must stay untouched", read(foreign_target))
         assert.is_nil((strategy:stat(path.join(workspace, "build"))))
         assert.is_nil((strategy:stat(fresh_out)))
         files.remove(workspace)

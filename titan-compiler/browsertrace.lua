@@ -399,8 +399,33 @@ local function leb(bytes, pos, limit, signed)
     return value, pos
 end
 
+-- Wasm u32 LEB128: at most 5 bytes, high bits of the 5th byte zero, matching
+-- staticmetadata.lua's bounded reader. Keeps DWARF signed operands in `leb`.
+local function wasm_u32(bytes, pos, limit)
+    if pos <= limit then
+        local digit = byte(bytes, pos)
+        if digit < 0x80 then return digit, pos + 1 end
+    end
+    local value, shift, count = 0, 1, 0
+    while true do
+        require_value(pos <= limit, "truncated LEB128 value")
+        local digit = byte(bytes, pos)
+        pos, count = pos + 1, count + 1
+        if count == 5 then
+            if digit >= 0x80 then
+                require_value(pos <= limit, "truncated LEB128 value")
+                reject("LEB128 value is too long")
+            end
+            require_value(digit <= 0x0f, "Wasm u32 LEB128 overflows")
+        end
+        value = value + (digit & 0x7f) * shift
+        if digit < 0x80 then return value, pos end
+        shift = shift * 128
+    end
+end
+
 local function fixed(bytes, pos, size, limit)
-    require_value(pos + size - 1 <= limit, "truncated .debug_line value")
+    require_value(size <= limit - pos + 1, "truncated .debug_line value")
     return string.unpack("<I" .. size, bytes, pos)
 end
 
@@ -420,13 +445,13 @@ local function line_sequences(bytes, pos, limit, live)
         local length, version, header_length
         length, pos = fixed(bytes, pos, 4, limit)
         require_value(length < 0xfffffff0, "64-bit DWARF .debug_line is unsupported")
+        require_value(length <= limit - pos + 1, "truncated .debug_line unit")
         local stop = pos + length - 1
-        require_value(stop <= limit, "truncated .debug_line unit")
         version, pos = fixed(bytes, pos, 2, stop)
         require_value(version == 4, "expected DWARF v4 .debug_line, found version " .. version)
         header_length, pos = fixed(bytes, pos, 4, stop)
+        require_value(header_length <= stop - pos + 1 and header_length >= 6, "truncated .debug_line header")
         local program = pos + header_length
-        require_value(program - 1 <= stop and pos + 5 < program, "truncated .debug_line header")
         local min_length, max_ops, _, line_base, line_range, opcode_base =
             string.unpack("<BBBbBB", bytes, pos)
         require_value(max_ops == 1 and line_range > 0 and opcode_base > 0 and pos + 5 + opcode_base <= program,
@@ -477,9 +502,9 @@ local function line_sequences(bytes, pos, limit, live)
                 row()
             elseif op == 0 then
                 local size
-                size, pos = leb(bytes, pos, stop)
+                size, pos = wasm_u32(bytes, pos, stop)
+                require_value(size > 0 and size <= stop - pos + 1, "truncated .debug_line extended opcode")
                 local finish = pos + size - 1
-                require_value(size > 0 and finish <= stop, "truncated .debug_line extended opcode")
                 local sub = byte(bytes, pos)
                 if sub == 1 then
                     if nr > 0 and rows[1] >= live[1] and address <= live[2] then
@@ -608,27 +633,39 @@ local function disjoint(sequences, bodies)
     return kept
 end
 
+-- Walks a well-formed Wasm section stream with bounded u32 LEB lengths and
+-- remaining-byte checks before any cursor addition, guaranteeing monotonic
+-- advancement across every section.
+local function walk_wasm_sections(wasm, on_section)
+    require_value(type(wasm) == "string" and wasm:sub(1, 8) == WASM_HEADER, "invalid Wasm header")
+    local limit, pos = #wasm, 9
+    require_value(limit <= U32, "Wasm image exceeds u32 offsets")
+    while pos <= limit do
+        local id = byte(wasm, pos)
+        local size, start = wasm_u32(wasm, pos + 1, limit)
+        require_value(size <= limit - start + 1, "truncated Wasm section")
+        local finish = start + size - 1
+        local name, payload
+        if id == 0 then
+            local length
+            length, payload = wasm_u32(wasm, start, finish)
+            require_value(length <= finish - payload + 1, "truncated Wasm custom section name")
+            name = wasm:sub(payload, payload + length - 1)
+            payload = payload + length
+        end
+        on_section(id, pos, start, finish, size, name, payload)
+        pos = finish + 1
+    end
+end
+
 -- Returns the image without its `.debug_*` sections, ending in a
 -- `sourceMappingURL` section that names `map_name` (relative to the image),
 -- and the source map of its line table, with offsets in that image.
 function M.dwarf_map(wasm, map_name, origin)
     local ok, image, map = pcall(function()
-        require_value(type(wasm) == "string" and wasm:sub(1, 8) == WASM_HEADER, "invalid Wasm header")
-        local kept, removed, limit, pos = { WASM_HEADER }, 0, #wasm, 9
+        local kept, removed = { WASM_HEADER }, 0
         local code_offset, live, bodies, line_start, line_limit
-        while pos <= limit do
-            local id = wasm:byte(pos)
-            local size, start = leb(wasm, pos + 1, limit)
-            local finish = start + size - 1
-            require_value(finish <= limit, "truncated Wasm section")
-            local name, payload
-            if id == 0 then
-                local length
-                length, payload = leb(wasm, start, finish)
-                require_value(payload + length - 1 <= finish, "truncated Wasm custom section name")
-                name = wasm:sub(payload, payload + length - 1)
-                payload = payload + length
-            end
+        walk_wasm_sections(wasm, function(id, pos, start, finish, size, name, payload)
             if name and (name:sub(1, 7) == ".debug_" or name == "sourceMappingURL") then
                 if name == ".debug_line" then
                     require_value(not line_start, "duplicate .debug_line section")
@@ -640,12 +677,13 @@ function M.dwarf_map(wasm, map_name, origin)
                     -- Body bounds in .debug_line addresses: offsets from the
                     -- code section's payload.
                     code_offset = start - 1 - removed
-                    local count, at = leb(wasm, start, finish)
+                    local count, at = wasm_u32(wasm, start, finish)
+                    require_value(count <= finish - at + 1, "invalid Wasm function body count")
                     bodies = {}
                     for index = 1, count do
                         local length
-                        length, at = leb(wasm, at, finish)
-                        require_value(at + length - 1 <= finish, "truncated Wasm function body")
+                        length, at = wasm_u32(wasm, at, finish)
+                        require_value(length <= finish - at + 1, "truncated Wasm function body")
                         bodies[index] = { at - start, at - start + length }
                         at = at + length
                     end
@@ -653,8 +691,7 @@ function M.dwarf_map(wasm, map_name, origin)
                 end
                 kept[#kept + 1] = wasm:sub(pos, finish)
             end
-            pos = finish + 1
-        end
+        end)
         require_value(code_offset, "Wasm image has no code section")
         require_value(line_start, "Wasm image has no .debug_line section")
         local sequences = disjoint(line_sequences(wasm, line_start, line_limit, live), bodies)
@@ -698,22 +735,11 @@ end
 -- precomputed source map instead of running `dwarf_map`).
 function M.check_stripped(wasm, origin)
     local ok, result = pcall(function()
-        require_value(type(wasm) == "string" and wasm:sub(1, 8) == WASM_HEADER, "invalid Wasm header")
-        local limit, pos = #wasm, 9
-        while pos <= limit do
-            local id = byte(wasm, pos)
-            local size, start = leb(wasm, pos + 1, limit)
-            local finish = start + size - 1
-            require_value(finish <= limit, "truncated Wasm section")
-            if id == 0 then
-                local length, payload = leb(wasm, start, finish)
-                require_value(payload + length - 1 <= finish, "truncated Wasm custom section name")
-                local name = wasm:sub(payload, payload + length - 1)
-                require_value(name:sub(1, 7) ~= ".debug_",
-                    "unstripped DWARF section in pre-mapped image: " .. name)
+        walk_wasm_sections(wasm, function(_, _, _, _, _, name)
+            if name and name:sub(1, 7) == ".debug_" then
+                reject("unstripped DWARF section in pre-mapped image: " .. name)
             end
-            pos = finish + 1
-        end
+        end)
         return true
     end)
     if not ok then

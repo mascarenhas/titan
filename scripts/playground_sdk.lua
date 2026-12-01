@@ -259,12 +259,12 @@ local function entries(directory)
     return names
 end
 
-for _, directory in ipairs({ build_dir, out_dir }) do
-    local mode = lfs.attributes(directory, "mode")
-    if mode and mode ~= "directory" then fail("'" .. directory .. "' is not a directory") end
-end
-if lfs.symlinkattributes(out_dir, "mode") == "link" then
-    fail("the output directory '" .. out_dir .. "' is a symbolic link; name the directory itself")
+for _, spec in ipairs({ { "the build directory", build_dir }, { "the output directory", out_dir } }) do
+    if lfs.symlinkattributes(spec[2], "mode") == "link" then
+        fail(spec[1] .. " '" .. spec[2] .. "' is a symbolic link; name the directory itself")
+    end
+    local mode = lfs.attributes(spec[2], "mode")
+    if mode and mode ~= "directory" then fail("'" .. spec[2] .. "' is not a directory") end
 end
 -- Whether `directory` exists with entries but without its run's marker.
 local function unowned(directory, marker)
@@ -278,6 +278,22 @@ end
 if unowned(out_dir, OUT_MARKER) then
     fail("the output directory '" .. out_dir .. "' is not empty and is not an earlier playground bundle; " ..
         "choose an empty or missing PLAYGROUND_OUT")
+end
+-- A reused build directory never legitimately holds symlinks; refuse any before
+-- touching either directory so no intermediate write can escape the build tree.
+local function refuse_symlinks(directory)
+    for _, name in ipairs(entries(directory)) do
+        local full = paths.join(directory, name)
+        local mode = lfs.symlinkattributes(full, "mode")
+        if mode == "link" then
+            fail("the build directory '" .. build_dir .. "' contains symbolic link '" .. full .. "'")
+        elseif mode == "directory" then
+            refuse_symlinks(full)
+        end
+    end
+end
+if lfs.symlinkattributes(build_dir, "mode") == "directory" then
+    refuse_symlinks(build_dir)
 end
 if lfs.attributes(out_dir, "mode") then
     local notices = {}
@@ -453,11 +469,13 @@ local provider_path = paths.join(lean_dir, "titan.a")
 local provider = read(provider_path)
 local digest_context = { cache_adapter = { sha256_binary = support._sha256_binary } }
 local provider_sha256 = sha256.hex_via(support._sha256_binary, provider)
--- Publish deterministic `titan.a.gz` (< 25 MiB) while keeping raw `titan.a`
--- inside `build_dir` for canonical semantic binding and catalog scanning.
-local provider_gz_path = paths.join(lean_dir, "titan.a.gz")
+-- Publish deterministic `titan.a.gz` (< 25 MiB) directly into `out_dir` via an
+-- exclusively created temporary file and atomic rename (no named intermediate
+-- in `build_dir`), while keeping raw `titan.a` inside `build_dir` for canonical
+-- semantic binding and catalog scanning.
 local gzip_script = [[
 const fs = require('node:fs');
+const path = require('node:path');
 const zlib = require('node:zlib');
 const crypto = require('node:crypto');
 const [src, dst, expectedSha] = process.argv.slice(1);
@@ -473,9 +491,20 @@ const decoded = zlib.gunzipSync(gz);
 if (!decoded.equals(raw)) throw new Error('gzip round-trip byte mismatch');
 const decodedSha = crypto.createHash('sha256').update(decoded).digest('hex');
 if (decodedSha !== expectedSha) throw new Error(`round-trip sha256 mismatch: ${decodedSha} !== ${expectedSha}`);
-fs.writeFileSync(dst, gz);
+const tmp = path.join(path.dirname(dst), `.titan.a.gz.${process.pid}.${crypto.randomBytes(8).toString('hex')}.tmp`);
+let fd;
+try {
+  fd = fs.openSync(tmp, 'wx', 0o644);
+  fs.writeFileSync(fd, gz);
+  fs.closeSync(fd);
+  fd = undefined;
+  fs.renameSync(tmp, dst);
+} catch (err) {
+  if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+  try { fs.unlinkSync(tmp); } catch {}
+  throw err;
+}
 ]]
-run({ node, "-e", gzip_script, "--", provider_path, provider_gz_path, provider_sha256 }, "compressing titan.a")
 for name in pairs(LEGACY_BUNDLE) do
     local stale = paths.join(out_dir, name)
     if lfs.symlinkattributes(stale, "mode") == "file" then
@@ -483,7 +512,7 @@ for name in pairs(LEGACY_BUNDLE) do
         if not removed then fail("cannot remove legacy bundle file '" .. stale .. "': " .. tostring(remove_err)) end
     end
 end
-write(output("titan.a.gz"), read(provider_gz_path))
+run({ node, "-e", gzip_script, "--", provider_path, output("titan.a.gz"), provider_sha256 }, "compressing titan.a")
 
 -- 3. The semantic assets: analysis-target rebound to this provider, and the
 -- catalog captured from one validated scan of it.

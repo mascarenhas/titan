@@ -615,25 +615,31 @@ function operations.build_trace(_, strings)
             }
             index = index + 5
         elseif tag == "process" then
-            if process ~= nil or strings[index + 1] == nil then
-                error("incomplete browser storage sources", 0)
+            if process ~= nil then
+                error("duplicate browser process source", 0)
+            elseif strings[index + 1] == nil then
+                error("incomplete browser process source", 0)
             end
             process = strings[index + 1]
             index = index + 2
         elseif tag == "threads" then
-            if threads ~= nil or strings[index + 1] == nil then
-                error("incomplete browser storage sources", 0)
+            if threads ~= nil then
+                error("duplicate browser thread source", 0)
+            elseif strings[index + 1] == nil then
+                error("incomplete browser thread source", 0)
             end
             threads = strings[index + 1]
             index = index + 2
         elseif tag == "map" then
-            if precomputed_map ~= nil or strings[index + 1] == nil then
-                error("incomplete browser storage sources", 0)
+            if precomputed_map ~= nil then
+                error("duplicate precomputed source map", 0)
+            elseif strings[index + 1] == nil then
+                error("incomplete precomputed source map", 0)
             end
             precomputed_map = strings[index + 1]
             index = index + 2
         else
-            error("incomplete browser storage sources", 0)
+            error("unknown build_trace section " .. string.format("%q", tostring(tag)), 0)
         end
     end
     if process ~= nil then

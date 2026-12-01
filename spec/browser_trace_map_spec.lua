@@ -745,6 +745,13 @@ describe("browser DWARF line map", function()
             { image(custom(".debug_line", "") .. custom(".debug_line", "")), "duplicate .debug_line section" },
             { HEADER .. custom(".debug_line", ""), "Wasm image has no code section" },
             { HEADER .. section(10, "\1\9\0") .. custom(".debug_line", ""), "truncated Wasm function body" },
+            { HEADER .. "\0" .. string.rep("\128", 5) .. "\0", "LEB128 value is too long" },
+            { HEADER .. "\0\128\128\128\128\16", "Wasm u32 LEB128 overflows" },
+            { HEADER .. "\0" .. string.rep("\255", 9) .. "\1", "LEB128 value is too long" },
+            { HEADER .. section(0, string.rep("\128", 5) .. "\0"), "LEB128 value is too long" },
+            { HEADER .. section(0, "\128\128\128\128\16"), "Wasm u32 LEB128 overflows" },
+            { HEADER .. section(10, "\10\0") .. custom(".debug_line", ""), "invalid Wasm function body count" },
+            { HEADER .. section(10, "\1\128\128\128\128\16") .. custom(".debug_line", ""), "Wasm u32 LEB128 overflows" },
             { image(), "Wasm image has no .debug_line section" },
             { with_lines("\1\0"), "truncated .debug_line value" },
             { with_lines("\255\255\255\255"), "64-bit DWARF .debug_line is unsupported" },
@@ -763,6 +770,8 @@ describe("browser DWARF line map", function()
             { with_lines(fixtures.line_unit({}, files, L.set_address(2) .. L.copy)), "unterminated .debug_line sequence" },
             { with_lines(fixtures.line_unit({}, files, "\9\1")), "truncated .debug_line value" },
             { with_lines(fixtures.line_unit({}, files, "\2")), "truncated LEB128 value" },
+            { with_lines(fixtures.line_unit({}, files, "\0" .. string.rep("\128", 5) .. "\0")),
+                "LEB128 value is too long" },
         }) do
             local stripped, err = trace.dwarf_map(case[1], "t.wasm.map", "t.wasm")
             assert.is_nil(stripped)
@@ -784,7 +793,13 @@ describe("browser DWARF line map", function()
         for _, case in ipairs({
             { nil, "invalid Wasm header" },
             { HEADER .. "\10\5\0", "truncated Wasm section" },
+            { HEADER .. "\10\128", "truncated LEB128 value" },
+            { HEADER .. "\0" .. string.rep("\128", 5) .. "\0", "LEB128 value is too long" },
+            { HEADER .. "\0\128\128\128\128\16", "Wasm u32 LEB128 overflows" },
+            { HEADER .. "\0" .. string.rep("\255", 9) .. "\1", "LEB128 value is too long" },
             { HEADER .. section(0, "\5ab"), "truncated Wasm custom section name" },
+            { HEADER .. section(0, string.rep("\128", 5) .. "\0"), "LEB128 value is too long" },
+            { HEADER .. section(0, "\128\128\128\128\16"), "Wasm u32 LEB128 overflows" },
         }) do
             local ok, err = trace.check_stripped(case[1], "t.wasm")
             assert.is_nil(ok)
