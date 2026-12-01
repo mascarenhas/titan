@@ -368,16 +368,44 @@ function Service:emit_c(files, identity)
     end)
 end
 
--- The published image of an optimized link: the stripped Wasm, its source
--- map and trace table, the loader module embedding factory and loader, and,
--- for an image that links the storage runtime, that runtime's JavaScript
--- and its companions. `storage` holds the bundle's `vfs`, `sql` and
--- `worker` sources and its `sqlite` service bytes; `companions` lists each
--- `{ name, bytes }` to publish beside `app.wasm` (`app.worker.mjs`, then
--- `app.sqlite3.wasm`).
-function playground.build_trace(linked, identity, factory, loader, storage, threads)
+-- Strips `.debug_*` from a freshly linked Wasm image, extracts its pre-opt
+-- source map, and classifies its link-gated browser capabilities from the
+-- image's import section (`browserlink.storage/process/threads`).
+function playground.prepare_trace(linked)
     local image, map = browsertrace.dwarf_map(linked, IMAGE .. ".map", IMAGE)
     if not image then return nil, map end
+    local info, err = staticmetadata.browser_trace_image(image, IMAGE)
+    if not info then return nil, err end
+    return {
+        wasm = image,
+        map = map,
+        capabilities = {
+            storage = browserlink.storage(info.imports),
+            process = browserlink.process(info.imports),
+            threads = browserlink.threads(info.imports),
+        },
+    }
+end
+
+-- The published image of an optimized link: the stripped Wasm, its source
+-- map and trace table, the loader module embedding factory and loader, and,
+-- for an image that links the storage, process or thread runtimes, those
+-- runtime sources and companions. When `precomputed_map` is supplied (from
+-- `prepare_trace` rewritten through `wasm-opt -ism/-osm/-osu`), `linked` must
+-- already have no `.debug_*` sections and `dwarf_map` is skipped.
+function playground.build_trace(linked, identity, factory, loader, storage, threads, precomputed_map)
+    local image, map
+    if precomputed_map ~= nil then
+        if type(precomputed_map) ~= "string" then
+            return nil, "precomputed source map must be a string"
+        end
+        local stripped, strip_err = browsertrace.check_stripped(linked, IMAGE)
+        if not stripped then return nil, strip_err end
+        image, map = linked, precomputed_map
+    else
+        image, map = browsertrace.dwarf_map(linked, IMAGE .. ".map", IMAGE)
+        if not image then return nil, map end
+    end
     local inventory, err, oversized = browserlink.image_inventory(image)
     if not inventory then
         if oversized then
@@ -431,7 +459,18 @@ function playground.build_trace(linked, identity, factory, loader, storage, thre
     local module
     module, err = browserlink.embed(factory, loader, IMAGE, identity, embedded, process_source, thread_source)
     if not module then return nil, err end
-    return { mjs = module, wasm = image, trace = trace, map = map, companions = companions }
+    return {
+        mjs = module,
+        wasm = image,
+        trace = trace,
+        map = map,
+        companions = companions,
+        capabilities = {
+            storage = linked_storage,
+            process = linked_process,
+            threads = linked_threads,
+        },
+    }
 end
 
 -- The titanc.wasm protocol, private to that host and its titanc.mjs adapter.
@@ -439,7 +478,7 @@ end
 -- strings. Requests name an operation then its arguments (file maps as
 -- path/contents pairs, byte offsets in decimal); replies are `ok` and a JSON
 -- result, or `error` and a message. Image bytes travel as further strings.
-local ARRAY = {}
+local ARRAY, NULL = {}, {}
 
 local function array(list)
     return setmetatable(list or {}, ARRAY)
@@ -448,7 +487,7 @@ end
 local ESCAPES = { ['"'] = '\\"', ['\\'] = '\\\\', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t' }
 local function encode_json(value, out)
     local kind = type(value)
-    if value == nil then
+    if value == nil or value == NULL then
         out[#out + 1] = "null"
     elseif kind == "boolean" then
         out[#out + 1] = tostring(value)
@@ -538,13 +577,32 @@ function operations.emit_c(service, strings)
     return ok(result)
 end
 
--- The bundle's optional runtime sources follow the loader as explicitly tagged
--- entries so payload bytes can never collide with tags:
+local function wire_capabilities(capabilities)
+    local caps = capabilities or {}
+    return {
+        storage = caps.storage or NULL,
+        process = caps.process == true,
+        threads = caps.threads == true,
+    }
+end
+
+function operations.prepare_trace(_, strings)
+    if #strings ~= 2 then error("malformed prepare_trace request", 0) end
+    local prepared, err = playground.prepare_trace(strings[2])
+    if not prepared then error(err, 0) end
+    return encode_message("ok", table.concat(encode_json(wire_capabilities(prepared.capabilities), {})),
+        prepared.wasm, prepared.map)
+end
+
+-- The bundle's optional runtime sources and precomputed source map follow the
+-- loader as explicitly tagged entries so payload bytes can never collide with
+-- tags:
 --   - ("storage", vfs, sql, worker, sqlite),
 --   - ("process", source),
---   - ("threads", source).
+--   - ("threads", source),
+--   - ("map", source_map).
 function operations.build_trace(_, strings)
-    local index, storage, process, threads = 6, nil, nil, nil
+    local index, storage, process, threads, precomputed_map = 6, nil, nil, nil, nil
     while strings[index] ~= nil do
         local tag = strings[index]
         if tag == "storage" then
@@ -557,19 +615,31 @@ function operations.build_trace(_, strings)
             }
             index = index + 5
         elseif tag == "process" then
-            if process ~= nil or strings[index + 1] == nil then
-                error("incomplete browser storage sources", 0)
+            if process ~= nil then
+                error("duplicate browser process source", 0)
+            elseif strings[index + 1] == nil then
+                error("incomplete browser process source", 0)
             end
             process = strings[index + 1]
             index = index + 2
         elseif tag == "threads" then
-            if threads ~= nil or strings[index + 1] == nil then
-                error("incomplete browser storage sources", 0)
+            if threads ~= nil then
+                error("duplicate browser thread source", 0)
+            elseif strings[index + 1] == nil then
+                error("incomplete browser thread source", 0)
             end
             threads = strings[index + 1]
             index = index + 2
+        elseif tag == "map" then
+            if precomputed_map ~= nil then
+                error("duplicate precomputed source map", 0)
+            elseif strings[index + 1] == nil then
+                error("incomplete precomputed source map", 0)
+            end
+            precomputed_map = strings[index + 1]
+            index = index + 2
         else
-            error("incomplete browser storage sources", 0)
+            error("unknown build_trace section " .. string.format("%q", tostring(tag)), 0)
         end
     end
     if process ~= nil then
@@ -577,7 +647,10 @@ function operations.build_trace(_, strings)
         storage.process = process
     end
     local image, err
-    if threads ~= nil then
+    if precomputed_map ~= nil then
+        image, err = playground.build_trace(strings[2], strings[3], strings[4], strings[5], storage, threads,
+            precomputed_map)
+    elseif threads ~= nil then
         image, err = playground.build_trace(strings[2], strings[3], strings[4], strings[5], storage, threads)
     else
         image, err = playground.build_trace(strings[2], strings[3], strings[4], strings[5], storage)
@@ -587,7 +660,8 @@ function operations.build_trace(_, strings)
     for index, companion in ipairs(image.companions) do
         names[index], files[index] = companion.name, companion.bytes
     end
-    return encode_message("ok", table.concat(encode_json(names, {})), image.mjs, image.wasm, image.trace, image.map,
+    local meta = { companions = names, capabilities = wire_capabilities(image.capabilities) }
+    return encode_message("ok", table.concat(encode_json(meta, {})), image.mjs, image.wasm, image.trace, image.map,
         table.unpack(files))
 end
 

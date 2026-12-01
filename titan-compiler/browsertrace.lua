@@ -4,6 +4,7 @@ local M = {}
 local NULL, ARRAY = {}, {}
 local LITERALS = { ["null"] = NULL, ["true"] = true, ["false"] = false }
 local U32 = 0xffffffff
+local byte = string.byte
 
 local function reject(message) error({ browsertrace = message }, 0) end
 local function require_value(condition, message)
@@ -116,18 +117,28 @@ local function json(bytes)
 end
 
 local BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-local base64 = {}
-for index = 1, 64 do base64[BASE64:byte(index)] = index - 1 end
+local base64, B64_CHAR = {}, {}
+for index = 1, 64 do
+    base64[BASE64:byte(index)] = index - 1
+    B64_CHAR[index - 1] = BASE64:sub(index, index)
+end
 -- Validates every segment; `visit(generated, source, line)` sees each one in
 -- order, with a nil source for an unmapped segment (0-based indexes).
 local function mappings(map, range, visit)
-    local bytes, pos = map.mappings, 1
+    local bytes, pos, len = map.mappings, 1, #map.mappings
     local source, line, column, name, generated = 0, 0, 0, 0, 0
     local first
     local function vlq()
-        local result, scale = 0, 1
-        for _ = 1, 7 do
-            local digit = base64[bytes:byte(pos)]
+        local digit = base64[byte(bytes, pos)]
+        if digit and digit < 32 then
+            pos = pos + 1
+            return (digit & 1) == 0 and (digit >> 1) or -(digit >> 1)
+        end
+        require_value(digit, "invalid source-map VLQ")
+        pos = pos + 1
+        local result, scale = digit & 31, 32
+        for _ = 2, 7 do
+            digit = base64[byte(bytes, pos)]
             require_value(digit, "invalid source-map VLQ")
             pos = pos + 1
             result = result + (digit & 31) * scale
@@ -140,8 +151,8 @@ local function mappings(map, range, visit)
         end
         reject("source-map VLQ is too long")
     end
-    while pos <= #bytes do
-        if bytes:sub(pos, pos) == ";" then
+    while pos <= len do
+        if byte(bytes, pos) == 59 then
             require_value(not bytes:find("[^;]", pos), "invalid generated source-map line")
             break
         else
@@ -149,7 +160,7 @@ local function mappings(map, range, visit)
             require_value(delta >= 0 and generated <= U32 - delta, "nonmonotonic or overflowing generated offset")
             generated = generated + delta
             local count, ds, dl, dc, dn = 0
-            local next_byte = bytes:byte(pos)
+            local next_byte = byte(bytes, pos)
             while next_byte and next_byte ~= 44 and next_byte ~= 59 do
                 count = count + 1
                 local field = vlq()
@@ -158,7 +169,7 @@ local function mappings(map, range, visit)
                 elseif count == 3 then dc = field
                 elseif count == 4 then dn = field
                 else reject("invalid source-map segment arity") end
-                next_byte = bytes:byte(pos)
+                next_byte = byte(bytes, pos)
             end
             require_value(count == 0 or count == 3 or count == 4, "invalid source-map segment arity")
             if count > 0 then
@@ -177,9 +188,10 @@ local function mappings(map, range, visit)
                 first = count > 0 and { source = source, line = line, column = column,
                     generated = generated } or nil
             end
-            if bytes:sub(pos, pos) == "," then
+            if next_byte == 44 then
                 pos = pos + 1
-                require_value(pos <= #bytes and not bytes:sub(pos, pos):find("[,;]"), "empty source-map segment")
+                local after = byte(bytes, pos)
+                require_value(after and after ~= 44 and after ~= 59, "empty source-map segment")
             end
         end
     end
@@ -233,20 +245,24 @@ local TABLE_MAGIC, TABLE_VERSION, TABLE_BASES, CHUNK = "TTRC", 1, 32767, 4096
 -- A little-endian array packed in chunks, so a large image never holds one
 -- Lua value per row.
 local function packed(format)
-    local parts, values, count = {}, {}, 0
+    local parts, values, n, count = {}, {}, 0, 0
     local chunk = "<" .. string.rep(format, CHUNK)
     local array = {}
     function array.add(value)
         count = count + 1
-        values[#values + 1] = value
-        if #values == CHUNK then
-            parts[#parts + 1] = string.pack(chunk, table.unpack(values))
-            values = {}
+        n = n + 1
+        values[n] = value
+        if n == CHUNK then
+            parts[#parts + 1] = string.pack(chunk, table.unpack(values, 1, CHUNK))
+            n = 0
         end
     end
     function array.count() return count end
     function array.bytes()
-        parts[#parts + 1] = string.pack("<" .. string.rep(format, #values), table.unpack(values))
+        if n > 0 then
+            parts[#parts + 1] = string.pack("<" .. string.rep(format, n), table.unpack(values, 1, n))
+            n = 0
+        end
         return table.concat(parts)
     end
     return array
@@ -362,11 +378,20 @@ end
 local WASM_HEADER = "\0asm\1\0\0\0"
 
 local function leb(bytes, pos, limit, signed)
+    if pos <= limit then
+        local digit = byte(bytes, pos)
+        if digit and digit < 0x80 then
+            if signed and (digit & 0x40) ~= 0 then
+                return digit | -128, pos + 1
+            end
+            return digit, pos + 1
+        end
+    end
     local value, shift, digit = 0, 0, nil
     repeat
         require_value(pos <= limit, "truncated LEB128 value")
         require_value(shift < 64, "LEB128 value is too long")
-        digit = bytes:byte(pos)
+        digit = byte(bytes, pos)
         value = value | ((digit & 0x7f) << shift)
         pos, shift = pos + 1, shift + 7
     until digit < 0x80
@@ -374,8 +399,33 @@ local function leb(bytes, pos, limit, signed)
     return value, pos
 end
 
+-- Wasm u32 LEB128: at most 5 bytes, high bits of the 5th byte zero, matching
+-- staticmetadata.lua's bounded reader. Keeps DWARF signed operands in `leb`.
+local function wasm_u32(bytes, pos, limit)
+    if pos <= limit then
+        local digit = byte(bytes, pos)
+        if digit < 0x80 then return digit, pos + 1 end
+    end
+    local value, shift, count = 0, 1, 0
+    while true do
+        require_value(pos <= limit, "truncated LEB128 value")
+        local digit = byte(bytes, pos)
+        pos, count = pos + 1, count + 1
+        if count == 5 then
+            if digit >= 0x80 then
+                require_value(pos <= limit, "truncated LEB128 value")
+                reject("LEB128 value is too long")
+            end
+            require_value(digit <= 0x0f, "Wasm u32 LEB128 overflows")
+        end
+        value = value + (digit & 0x7f) * shift
+        if digit < 0x80 then return value, pos end
+        shift = shift * 128
+    end
+end
+
 local function fixed(bytes, pos, size, limit)
-    require_value(pos + size - 1 <= limit, "truncated .debug_line value")
+    require_value(size <= limit - pos + 1, "truncated .debug_line value")
     return string.unpack("<I" .. size, bytes, pos)
 end
 
@@ -395,13 +445,13 @@ local function line_sequences(bytes, pos, limit, live)
         local length, version, header_length
         length, pos = fixed(bytes, pos, 4, limit)
         require_value(length < 0xfffffff0, "64-bit DWARF .debug_line is unsupported")
+        require_value(length <= limit - pos + 1, "truncated .debug_line unit")
         local stop = pos + length - 1
-        require_value(stop <= limit, "truncated .debug_line unit")
         version, pos = fixed(bytes, pos, 2, stop)
         require_value(version == 4, "expected DWARF v4 .debug_line, found version " .. version)
         header_length, pos = fixed(bytes, pos, 4, stop)
+        require_value(header_length <= stop - pos + 1 and header_length >= 6, "truncated .debug_line header")
         local program = pos + header_length
-        require_value(program - 1 <= stop and pos + 5 < program, "truncated .debug_line header")
         local min_length, max_ops, _, line_base, line_range, opcode_base =
             string.unpack("<BBBbBB", bytes, pos)
         require_value(max_ops == 1 and line_range > 0 and opcode_base > 0 and pos + 5 + opcode_base <= program,
@@ -434,15 +484,16 @@ local function line_sequences(bytes, pos, limit, live)
             pos = entry(name, pos, program - 1)
         end
         pos = program
-        local address, file, line, column, rows, backwards = 0, 1, 1, 0, {}, false
+        local address, file, line, column, rows, nr, backwards = 0, 1, 1, 0, {}, 0, false
         local function row()
             local path = line > 0 and files[file]
             require_value(path or line <= 0, "a .debug_line row names an undefined file")
-            backwards = backwards or #rows > 0 and address < rows[#rows - 3]
-            rows[#rows + 1], rows[#rows + 2], rows[#rows + 3], rows[#rows + 4] = address, path, line, column
+            backwards = backwards or nr > 0 and address < rows[nr - 3]
+            rows[nr + 1], rows[nr + 2], rows[nr + 3], rows[nr + 4] = address, path, line, column
+            nr = nr + 4
         end
         while pos <= stop do
-            local op = bytes:byte(pos)
+            local op = byte(bytes, pos)
             pos = pos + 1
             if op >= opcode_base then
                 local adjusted = op - opcode_base
@@ -451,17 +502,17 @@ local function line_sequences(bytes, pos, limit, live)
                 row()
             elseif op == 0 then
                 local size
-                size, pos = leb(bytes, pos, stop)
+                size, pos = wasm_u32(bytes, pos, stop)
+                require_value(size > 0 and size <= stop - pos + 1, "truncated .debug_line extended opcode")
                 local finish = pos + size - 1
-                require_value(size > 0 and finish <= stop, "truncated .debug_line extended opcode")
-                local sub = bytes:byte(pos)
+                local sub = byte(bytes, pos)
                 if sub == 1 then
-                    if #rows > 0 and rows[1] >= live[1] and address <= live[2] then
+                    if nr > 0 and rows[1] >= live[1] and address <= live[2] then
                         line = 0
                         row()
                         if not backwards then sequences[#sequences + 1] = rows end
                     end
-                    address, file, line, column, rows, backwards = 0, 1, 1, 0, {}, false
+                    address, file, line, column, rows, nr, backwards = 0, 1, 1, 0, {}, 0, false
                 elseif sub == 2 then
                     require_value(size <= 9, "invalid .debug_line address size")
                     address = fixed(bytes, pos + 1, size - 1, finish)
@@ -495,21 +546,31 @@ local function line_sequences(bytes, pos, limit, live)
                 for _ = 1, lengths[op] do pos = select(2, leb(bytes, pos, stop)) end
             end
         end
-        require_value(#rows == 0, "unterminated .debug_line sequence")
+        require_value(nr == 0, "unterminated .debug_line sequence")
     end
     return sequences
 end
 
-local function vlq(value)
+local function encode_vlq(value)
     value = value < 0 and (-value << 1 | 1) or value << 1
-    local digits = {}
+    if value >= 0 and value < 32 then return B64_CHAR[value] end
+    local d1 = (value & 31) | 32
+    value = value >> 5
+    if value >= 0 and value < 32 then return B64_CHAR[d1] .. B64_CHAR[value] end
+    local digits = { B64_CHAR[d1] }
     repeat
         local digit = value & 31
         value = value >> 5
         if value > 0 then digit = digit | 32 end
-        digits[#digits + 1] = BASE64:sub(digit + 1, digit + 1)
+        digits[#digits + 1] = B64_CHAR[digit]
     until value == 0
     return table.concat(digits)
+end
+
+local VLQ_CACHE = {}
+for value = -2048, 2048 do VLQ_CACHE[value] = encode_vlq(value) end
+local function vlq(value)
+    return VLQ_CACHE[value] or encode_vlq(value)
 end
 
 local function uleb(value)
@@ -572,27 +633,39 @@ local function disjoint(sequences, bodies)
     return kept
 end
 
+-- Walks a well-formed Wasm section stream with bounded u32 LEB lengths and
+-- remaining-byte checks before any cursor addition, guaranteeing monotonic
+-- advancement across every section.
+local function walk_wasm_sections(wasm, on_section)
+    require_value(type(wasm) == "string" and wasm:sub(1, 8) == WASM_HEADER, "invalid Wasm header")
+    local limit, pos = #wasm, 9
+    require_value(limit <= U32, "Wasm image exceeds u32 offsets")
+    while pos <= limit do
+        local id = byte(wasm, pos)
+        local size, start = wasm_u32(wasm, pos + 1, limit)
+        require_value(size <= limit - start + 1, "truncated Wasm section")
+        local finish = start + size - 1
+        local name, payload
+        if id == 0 then
+            local length
+            length, payload = wasm_u32(wasm, start, finish)
+            require_value(length <= finish - payload + 1, "truncated Wasm custom section name")
+            name = wasm:sub(payload, payload + length - 1)
+            payload = payload + length
+        end
+        on_section(id, pos, start, finish, size, name, payload)
+        pos = finish + 1
+    end
+end
+
 -- Returns the image without its `.debug_*` sections, ending in a
 -- `sourceMappingURL` section that names `map_name` (relative to the image),
 -- and the source map of its line table, with offsets in that image.
 function M.dwarf_map(wasm, map_name, origin)
     local ok, image, map = pcall(function()
-        require_value(type(wasm) == "string" and wasm:sub(1, 8) == WASM_HEADER, "invalid Wasm header")
-        local kept, removed, limit, pos = { WASM_HEADER }, 0, #wasm, 9
+        local kept, removed = { WASM_HEADER }, 0
         local code_offset, live, bodies, line_start, line_limit
-        while pos <= limit do
-            local id = wasm:byte(pos)
-            local size, start = leb(wasm, pos + 1, limit)
-            local finish = start + size - 1
-            require_value(finish <= limit, "truncated Wasm section")
-            local name, payload
-            if id == 0 then
-                local length
-                length, payload = leb(wasm, start, finish)
-                require_value(payload + length - 1 <= finish, "truncated Wasm custom section name")
-                name = wasm:sub(payload, payload + length - 1)
-                payload = payload + length
-            end
+        walk_wasm_sections(wasm, function(id, pos, start, finish, size, name, payload)
             if name and (name:sub(1, 7) == ".debug_" or name == "sourceMappingURL") then
                 if name == ".debug_line" then
                     require_value(not line_start, "duplicate .debug_line section")
@@ -604,12 +677,13 @@ function M.dwarf_map(wasm, map_name, origin)
                     -- Body bounds in .debug_line addresses: offsets from the
                     -- code section's payload.
                     code_offset = start - 1 - removed
-                    local count, at = leb(wasm, start, finish)
+                    local count, at = wasm_u32(wasm, start, finish)
+                    require_value(count <= finish - at + 1, "invalid Wasm function body count")
                     bodies = {}
                     for index = 1, count do
                         local length
-                        length, at = leb(wasm, at, finish)
-                        require_value(at + length - 1 <= finish, "truncated Wasm function body")
+                        length, at = wasm_u32(wasm, at, finish)
+                        require_value(length <= finish - at + 1, "truncated Wasm function body")
                         bodies[index] = { at - start, at - start + length }
                         at = at + length
                     end
@@ -617,8 +691,7 @@ function M.dwarf_map(wasm, map_name, origin)
                 end
                 kept[#kept + 1] = wasm:sub(pos, finish)
             end
-            pos = finish + 1
-        end
+        end)
         require_value(code_offset, "Wasm image has no code section")
         require_value(line_start, "Wasm image has no .debug_line section")
         local sequences = disjoint(line_sequences(wasm, line_start, line_limit, live), bodies)
@@ -655,6 +728,25 @@ function M.dwarf_map(wasm, map_name, origin)
             (type(image) == "table" and image.browsertrace or tostring(image))
     end
     return image, map
+end
+
+-- Verifies that `wasm` is a well-formed Wasm section stream with no remaining
+-- `.debug_*` custom sections (required when `build_trace` consumes a
+-- precomputed source map instead of running `dwarf_map`).
+function M.check_stripped(wasm, origin)
+    local ok, result = pcall(function()
+        walk_wasm_sections(wasm, function(_, _, _, _, _, name)
+            if name and name:sub(1, 7) == ".debug_" then
+                reject("unstripped DWARF section in pre-mapped image: " .. name)
+            end
+        end)
+        return true
+    end)
+    if not ok then
+        return nil, (origin or "browser trace") .. ": " ..
+            (type(result) == "table" and result.browsertrace or tostring(result))
+    end
+    return true
 end
 
 -- Error-path attribution uses the same validated mapping walk as publication.

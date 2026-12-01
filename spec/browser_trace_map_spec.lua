@@ -401,6 +401,33 @@ describe("browser trace table", function()
         assert.equal(layout, #table_bytes)
     end)
 
+    it("preserves exact packed chunks across multi-chunk boundaries and large VLQ deltas", function()
+        -- > 2 * 4096 rows exercises packed() index-reset array reuse across flushes,
+        -- and wide line/pc jumps cross the 1-byte and VLQ_CACHE (+/-2048) edges.
+        local sources = { "alpha.titan", "beta.titan" }
+        local segments, expected = {}, {}
+        local pc, line = 10, 0
+        local line_steps = { 1, -1, 15, -15, 16, -16, 2048, -2048, 2049, -2049, 5000, -5000 }
+        for index = 1, 8200 do
+            local delta_line = line_steps[((index - 1) % #line_steps) + 1]
+            local next_line = line + delta_line
+            if next_line < 0 then next_line = 3000 + (index % 17) end
+            line = next_line
+            pc = pc + (index == 4096 and 4097 or index == 8192 and 65537 or 2)
+            local src = (index % 2 == 0) and 0 or 1
+            segments[index] = { pc, src, line }
+            expected[index] = { pc, sources[src + 1], line + 1 }
+        end
+        local ranges = { { 10, pc + 10 } }
+        local result = decode(assert(trace.trace_table(extended(sources, segments, ranges))))
+        assert.equal(8200, #result.rows)
+        for _, probe in ipairs({ 1, 2, 4095, 4096, 4097, 8191, 8192, 8193, 8200 }) do
+            assert.same(expected[probe], result.rows[probe], "row " .. probe)
+            assert.same({ expected[probe][2], expected[probe][3] }, { locate(result, expected[probe][1]) },
+                "pc " .. expected[probe][1])
+        end
+    end)
+
     it("rejects a final map whose extensions cannot describe an image", function()
         local sources, segments, ranges = { "one.titan" }, { { 10, 0, 1 } }, { { 10, 20 } }
         local valid = extended(sources, segments, ranges)
@@ -718,6 +745,13 @@ describe("browser DWARF line map", function()
             { image(custom(".debug_line", "") .. custom(".debug_line", "")), "duplicate .debug_line section" },
             { HEADER .. custom(".debug_line", ""), "Wasm image has no code section" },
             { HEADER .. section(10, "\1\9\0") .. custom(".debug_line", ""), "truncated Wasm function body" },
+            { HEADER .. "\0" .. string.rep("\128", 5) .. "\0", "LEB128 value is too long" },
+            { HEADER .. "\0\128\128\128\128\16", "Wasm u32 LEB128 overflows" },
+            { HEADER .. "\0" .. string.rep("\255", 9) .. "\1", "LEB128 value is too long" },
+            { HEADER .. section(0, string.rep("\128", 5) .. "\0"), "LEB128 value is too long" },
+            { HEADER .. section(0, "\128\128\128\128\16"), "Wasm u32 LEB128 overflows" },
+            { HEADER .. section(10, "\10\0") .. custom(".debug_line", ""), "invalid Wasm function body count" },
+            { HEADER .. section(10, "\1\128\128\128\128\16") .. custom(".debug_line", ""), "Wasm u32 LEB128 overflows" },
             { image(), "Wasm image has no .debug_line section" },
             { with_lines("\1\0"), "truncated .debug_line value" },
             { with_lines("\255\255\255\255"), "64-bit DWARF .debug_line is unsupported" },
@@ -736,6 +770,8 @@ describe("browser DWARF line map", function()
             { with_lines(fixtures.line_unit({}, files, L.set_address(2) .. L.copy)), "unterminated .debug_line sequence" },
             { with_lines(fixtures.line_unit({}, files, "\9\1")), "truncated .debug_line value" },
             { with_lines(fixtures.line_unit({}, files, "\2")), "truncated LEB128 value" },
+            { with_lines(fixtures.line_unit({}, files, "\0" .. string.rep("\128", 5) .. "\0")),
+                "LEB128 value is too long" },
         }) do
             local stripped, err = trace.dwarf_map(case[1], "t.wasm.map", "t.wasm")
             assert.is_nil(stripped)
@@ -744,5 +780,68 @@ describe("browser DWARF line map", function()
         local stripped, err = trace.dwarf_map(image(), "t.wasm.map")
         assert.is_nil(stripped)
         assert.equal("browser trace: Wasm image has no .debug_line section", err)
+    end)
+
+    it("checks that pre-mapped images carry no remaining .debug_* custom sections", function()
+        local stripped = image(names("\1\0" .. text("run")) .. custom("sourceMappingURL", text("t.wasm.map")))
+        assert.is_true(trace.check_stripped(stripped, "t.wasm"))
+        for _, name in ipairs({ ".debug_line", ".debug_info", ".debug_abbrev" }) do
+            local ok, err = trace.check_stripped(image(custom(name, "data")), "t.wasm")
+            assert.is_nil(ok)
+            assert.equal("t.wasm: unstripped DWARF section in pre-mapped image: " .. name, err)
+        end
+        for _, case in ipairs({
+            { nil, "invalid Wasm header" },
+            { HEADER .. "\10\5\0", "truncated Wasm section" },
+            { HEADER .. "\10\128", "truncated LEB128 value" },
+            { HEADER .. "\0" .. string.rep("\128", 5) .. "\0", "LEB128 value is too long" },
+            { HEADER .. "\0\128\128\128\128\16", "Wasm u32 LEB128 overflows" },
+            { HEADER .. "\0" .. string.rep("\255", 9) .. "\1", "LEB128 value is too long" },
+            { HEADER .. section(0, "\5ab"), "truncated Wasm custom section name" },
+            { HEADER .. section(0, string.rep("\128", 5) .. "\0"), "LEB128 value is too long" },
+            { HEADER .. section(0, "\128\128\128\128\16"), "Wasm u32 LEB128 overflows" },
+        }) do
+            local ok, err = trace.check_stripped(case[1], "t.wasm")
+            assert.is_nil(ok)
+            assert.equal("t.wasm: " .. case[2], err)
+        end
+    end)
+
+    it("matches reference VLQ and LEB128 encoding across 1-byte and cache boundaries", function()
+        local L = fixtures.line
+        -- Exercise signed/unsigned 1-byte and multi-byte LEB128 boundaries and
+        -- VLQ_CACHE edges (-2049..-2048, -16..-15, 0, 15..16, 2048..2049, 100000).
+        local deltas = { 0, 1, 15, 16, 63, 64, 127, 128, 2048, 2049, -1, -15, -16, -64, -65, -2048, -2049, 100000 }
+        local body_size = #deltas * 4 + 4
+        local program = L.set_address(2)
+        local cur_addr, cur_line = 2, 1
+        local expected_rows = {}
+        for _, d in ipairs(deltas) do
+            local step = d
+            if cur_line + step <= 0 then step = 5000 - cur_line end
+            cur_line = cur_line + step
+            program = program .. L.advance_line(step) .. L.copy .. L.advance_pc(4)
+            expected_rows[#expected_rows + 1] = { cur_addr, cur_line }
+            cur_addr = cur_addr + 4
+        end
+        program = program .. L.end_sequence
+        local body = "\0" .. string.rep("\1", body_size - 2) .. "\11"
+        local code_sec = section(10, "\1" .. leb(#body) .. body)
+        local wasm = HEADER .. section(3, "\1\0") .. code_sec ..
+            custom(".debug_line", fixtures.line_unit({}, { { "edge.titan", 0 } }, program))
+        local stripped, map = assert(trace.dwarf_map(wasm, "edge.wasm.map", "edge.wasm"))
+        local code_offset = #HEADER + #section(3, "\1\0") + (#code_sec - (#body + 1 + #leb(#body)))
+        local segs, prev_g, prev_l = {}, 0, 0
+        for _, row in ipairs(expected_rows) do
+            local g = code_offset + row[1]
+            local l = row[2] - 1
+            segs[#segs + 1] = vlq(g - prev_g) .. vlq(0) .. vlq(l - prev_l) .. vlq(0)
+            prev_g, prev_l = g, l
+        end
+        segs[#segs + 1] = vlq(code_offset + cur_addr - prev_g)
+        assert.equal('{"version":3,"sources":["edge.titan"],"names":[],"mappings":"' ..
+            table.concat(segs, ",") .. '"}', map)
+        local _, table_bytes = assert(trace.rewrite(stripped, map, ID, "edge.wasm.map"))
+        assert.equal("TTRC", table_bytes:sub(1, 4))
     end)
 end)
