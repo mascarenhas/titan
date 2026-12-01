@@ -30,7 +30,7 @@ context (`titan/reflect.titan` `hydrate_type`) reads:
 | `TITAN_MT_MEMBERMAP` | field accessors cached in `FieldType`; method closures for `Method` descriptors |
 | `TITAN_MT_STATICS` | constructor and static-function closures for `StaticMethod` and `Variant` descriptors |
 | `TITAN_MT_MOD` | declaring module owner for accessor calls and construction |
-| `TITAN_MT_PAYLOAD` | union payload reader cached in `UnionType` ([union payloads](#union-payloads)) |
+| `TITAN_MT_PAYLOAD` | union payload reader cached in `UnionType` ([union payloads](#union-payloads)); element `sizeof(T)` integer on counted primitive `owned T[]` metatables |
 | `TITAN_MT_PROJECT`, `TITAN_MT_CONSTRUCT` | storage projector and default constructor ([native projections](#native-projections-and-default-construction)) |
 | `TITAN_MT_PUBLIC` | `is_public` of record and union descriptors |
 
@@ -106,6 +106,15 @@ reflective paths. It is not an identity contract: no library code compares or
 keys `Type` values by identity, and native tests assert resolution kinds and
 names, never wrapper identity.
 
+`find_owned_foreign_array(registry_key: string): OwnedForeignArrayType?`
+performs a direct `LUA_REGISTRYINDEX` lookup for `registry_key` (`lua_rawget`
+with `lua_checkstack(L, 2)` and a deferred `lua_settop`), verifies that the
+entry is a table with `mt[TITAN_BRAND] == TITAN_OWNED`, and delegates to
+`get_or_hydrate_from_metatable(mt)` (reusing `mt_cache`), returning the
+descriptor only when hydration yields `Type.is_owned_foreign_array`. It queries
+existing registry entries only: it never imports modules, inserts registry
+entries, or hydrates descriptors from wire data.
+
 Record and union hydration retain the generated projector, constructor, and
 declaring module owner. Existing serialized total field/variant counts are
 compared with the visible descriptor count to compute `all_public`;
@@ -130,10 +139,13 @@ registry lookup. It does not recursively expand the descriptor graph.
 ### Recursive C declarations
 
 The serializer uses `CNamed` to refer back to a C struct, union, or typedef
-already encountered in the current declaration graph. Hydration represents
-that reference as `Type.is_foreign_named(ForeignNamedType)` and records each
-completed C declaration in a per-hydration table. A `ForeignNamedType` retains
-that table privately alongside its public qualified `name`, so later
+already encountered in the current declaration graph. `CTypedef` metadata also
+carries an optional `origin: string?` (populated from
+`types.c_declaration_origin`) exposed as the fourth part of
+`Type.is_foreign_typedef` (`init_hydration_env`). Hydration represents
+`CNamed` references as `Type.is_foreign_named(ForeignNamedType)` and records
+each completed C declaration in a per-hydration table. A `ForeignNamedType`
+retains that table privately alongside its public qualified `name`, so later
 inspection or collection cannot replace the reference's resolution context.
 
 `ForeignNamedType:resolve()` looks up one retained declaration and raises
@@ -212,8 +224,9 @@ userdata once, rooting it before any field conversion. It uses the existing
 native nominal layout and store operations, including traced-slot barriers.
 Owned foreign values occupy traced slots and follow ordinary boxing and
 conversion, including optional absence; direct C provenance alone does not
-select native payload access. The protobuf codec separately rejects owned
-resources when encountered.
+select native payload access. The protobuf codec supports counted primitive
+`owned T[]` arrays while separately rejecting `owned *T` pointers and
+non-primitive `owned T[]` when encountered.
 Ordinary fields retain their checker-owned dynamic conversion plans; native
 projections use typed C writes with tag, range, and structure checks. Const
 fields are initialized as part of creating the fresh value. No public `new`
