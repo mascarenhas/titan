@@ -3341,8 +3341,8 @@ function test_packed_scalar_arrays_wire_interop_and_depth(context: test.Context)
       end
     end
     const fs: const {reflect.Type} = {t}
-    const _ok_empty = protobuf.serialize_fields(fs, empty_val)
-    const _ok_zero = protobuf.deserialize_fields(backpatch_field(1, zero_packed), fs)
+    local _ = protobuf.serialize_fields(fs, empty_val)
+    local _ = protobuf.deserialize_fields(backpatch_field(1, zero_packed), fs)
     expect_path(function () protobuf.serialize_fields(fs, nonempty_val) end,
         CODEC_DEPTH_ERROR .. " at $" .. string.rep("[1]", CODEC_DEPTH_LIMIT))
     expect_path(function () protobuf.serialize_fields(fs, holed_val) end,
@@ -3355,7 +3355,7 @@ function test_packed_scalar_arrays_wire_interop_and_depth(context: test.Context)
 end
 
 function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
-  local make_all = function (): OwnedPrimitiveRec
+  const make_all = function (): OwnedPrimitiveRec
     const b: owned bool[] = foreign bool.new_array(2); b[0] = 1; b[1] = 0
     const c: owned char[] = foreign char.new_array(2); c[0] = 65; c[1] = 0
     const sc: owned signed char[] = foreign signed char.new_array(2); sc[0] = -128; sc[1] = 127
@@ -3795,7 +3795,7 @@ function test_custom_grow_callback_mutating_packed_and_owned_inputs(context: tes
         and dec.data[n - 1] == (ffi.LLONG_MIN as foreign int64_t))
   end)
 
-  local run_array_grow_case = function (mode: integer, gen: boolean)
+  const run_array_grow_case = function (mode: integer, gen: boolean)
     const prev = protobuf.use_generated_codecs(gen)
     defer protobuf.use_generated_codecs(prev)
     const top = ffi.lua_gettop(L)
@@ -3840,32 +3840,32 @@ function test_custom_grow_callback_mutating_packed_and_owned_inputs(context: tes
   -- WW-9: Collecting grow callback replaces writable fields (and drops owner box)
   -- while NO independent strong reference to the original fields exists, verified
   -- by a weak-value GC oracle after serialize returns!
-  local make_arr_owner = function (oracle: {value: value}): GrowMutableArrOwner
+  const make_arr_owner = function (oracle: {value: value}): GrowMutableArrOwner
     const nums: {integer} = {}
     for i = 1, 96 do nums[i] = i * 7 - 300 end
     oracle[1] = nums
     return GrowMutableArrOwner(nums)
   end
-  local make_i64_owner = function (oracle: {value: value}): GrowMutableOwnedI64Owner
+  const make_i64_owner = function (oracle: {value: value}): GrowMutableOwnedI64Owner
     const raw: owned int64_t[] = foreign int64_t.new_array(96)
     for i = 0, 95 do raw[i] = ((i as integer) * 100000 - 4500000) as foreign int64_t end
     oracle[1] = raw
     return GrowMutableOwnedI64Owner(raw)
   end
-  local make_dbl_owner = function (oracle: {value: value}): GrowMutableOwnedDblOwner
+  const make_dbl_owner = function (oracle: {value: value}): GrowMutableOwnedDblOwner
     const raw: owned double[] = foreign double.new_array(64)
     for i = 0, 63 do raw[i] = ((i as float) * 0.25 - 7.5) as foreign double end
     oracle[1] = raw
     return GrowMutableOwnedDblOwner(raw)
   end
-  local make_child_owner = function (oracle: {value: value}): GrowMutableChildOwner
+  const make_child_owner = function (oracle: {value: value}): GrowMutableChildOwner
     local row = foreign int32_t.new_array(4)
     row[0] = -111111; row[1] = 222222; row[2] = -333333; row[3] = 444444
     const child = GrowFixedOnly(row)
     oracle[1] = child
     return GrowMutableChildOwner(child)
   end
-  local churn_and_collect = function ()
+  const churn_and_collect = function ()
     const junk: {string} = {}
     for i = 1, 200 do junk[i] = "gc-churn-" .. i end
     gc.collect()
@@ -3874,7 +3874,7 @@ function test_custom_grow_callback_mutating_packed_and_owned_inputs(context: tes
   -- Shared stack-safe runner for both context-carried custom growers
   -- (buf_kind == 0) and grow-only decorated buffers with untouched nil context
   -- (buf_kind == 1: ffi.titan_protobuf_buf_init_heap, buf_kind == 2: protobuf.init_heap_buffer).
-  local run_collecting_grow_case = function (
+  const run_collecting_grow_case = function (
       buf_kind: integer,
       entry_mode: integer,
       make_owner: function ({value: value}): (value),
@@ -3939,40 +3939,40 @@ function test_custom_grow_callback_mutating_packed_and_owned_inputs(context: tes
     check_wire(dbuf.buf.data as foreign const *void, dbuf.buf.length as integer)
   end
 
-  local mutate_arr = function (owner: value)
+  const mutate_arr = function (owner: value)
     const cur: GrowMutableArrOwner = owner
     cur.nums = {999}
   end
-  local check_arr = function (data: foreign const *void, len: integer)
+  const check_arr = function (data: foreign const *void, len: integer)
     const dec: GrowMutableArrOwner = protobuf.deserialize_nominal_buffer(
         data, len, "protobuf.tests.GrowMutableArrOwner", false)
     test.assert(#dec.nums == 96 and dec.nums[1] == -293 and dec.nums[96] == 372)
   end
-  local mutate_i64 = function (owner: value)
+  const mutate_i64 = function (owner: value)
     const cur: GrowMutableOwnedI64Owner = owner
     cur.raw = foreign int64_t.new_array(1)
   end
-  local check_i64 = function (data: foreign const *void, len: integer)
+  const check_i64 = function (data: foreign const *void, len: integer)
     const dec: GrowMutableOwnedI64Owner = protobuf.deserialize_nominal_buffer(
         data, len, "protobuf.tests.GrowMutableOwnedI64Owner", false)
     test.assert(#dec.raw == 96 and (dec.raw[0] as integer) == -4500000
         and (dec.raw[95] as integer) == 5000000)
   end
-  local mutate_dbl = function (owner: value)
+  const mutate_dbl = function (owner: value)
     const cur: GrowMutableOwnedDblOwner = owner
     cur.raw = foreign double.new_array(1)
   end
-  local check_dbl = function (data: foreign const *void, len: integer)
+  const check_dbl = function (data: foreign const *void, len: integer)
     const dec: GrowMutableOwnedDblOwner = protobuf.deserialize_nominal_buffer(
         data, len, "protobuf.tests.GrowMutableOwnedDblOwner", false)
     test.assert(#dec.raw == 64 and (dec.raw[0] as float) == -7.5
         and (dec.raw[63] as float) == 8.25)
   end
-  local mutate_child = function (owner: value)
+  const mutate_child = function (owner: value)
     const cur: GrowMutableChildOwner = owner
     cur.child = GrowFixedOnly(foreign int32_t.new_array(4))
   end
-  local check_child = function (data: foreign const *void, len: integer)
+  const check_child = function (data: foreign const *void, len: integer)
     const dec: GrowMutableChildOwner = protobuf.deserialize_nominal_buffer(
         data, len, "protobuf.tests.GrowMutableChildOwner", false)
     test.assert((dec.child.row[0] as integer) == -111111
@@ -4100,7 +4100,7 @@ function test_in_flight_hook_and_resource_grow_mutation_rejected(context: test.C
   test.assert(protobuf.find_generated_codec(hook_rec) ~= nil)
   test.assert(protobuf.find_generated_codec(res_rec) ~= nil)
 
-  local run_case = function (is_resource: boolean, fixed_buf: boolean, entry_mode: integer)
+  const run_case = function (is_resource: boolean, fixed_buf: boolean, entry_mode: integer)
     const rec: value = is_resource and (res_rec as value) or (hook_rec as value)
     const dbuf: owned *titan_protobuf_decorated_buf = foreign titan_protobuf_decorated_buf.new()
     const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
@@ -4251,7 +4251,7 @@ function test_init_heap_buffer_prefix_contract(_: test.Context)
 end
 
 function test_fixed_foreign_arrays_packed_encode_and_decode(context: test.Context)
-  local make_fixed = function (): FixedPrimitiveArraysRec
+  const make_fixed = function (): FixedPrimitiveArraysRec
     local ints = foreign int32_t.new_array(4)
     ints[0] = -10; ints[1] = 0; ints[2] = 25; ints[3] = 100000
     local uints = foreign uint16_t.new_array(3)
@@ -4334,7 +4334,7 @@ end
 function NominalGcHook.from_transfer_payload(payload: string): NominalGcHook
   -- Force full GC while earlier fast-path decoded fields
   -- (_fast_arr, _fast_owned) and _scratch slots are live.
-  local junk: {string} = {}
+  const junk: {string} = {}
   for i = 1, 200 do junk[i] = payload .. ":" .. i end
   gc.collect()
   gc.collect()
@@ -4411,7 +4411,7 @@ function test_nominal_codec_fast_path_gc_stress_and_hole_fallback(context: test.
 end
 
 function test_canonical_heap_buffer_fast_path_vs_decorated_and_external_growers(_: test.Context)
-  local make_node = function (next: CanonicalDsoLink?): CanonicalDsoLink
+  const make_node = function (next: CanonicalDsoLink?): CanonicalDsoLink
     const raw: owned int64_t[] = foreign int64_t.new_array(8)
     for i = 0, 7 do raw[i] = ((i as integer) * 100 - 350) as foreign int64_t end
     local fixed = foreign int32_t.new_array(4)
@@ -4430,7 +4430,7 @@ function test_canonical_heap_buffer_fast_path_vs_decorated_and_external_growers(
   -- Measure Lua GC allocation bytes across 16 encodes on a pre-warmed buffer:
   -- generated fast path (`encode_generated_root`) allocates ZERO Lua bytes (delta == 0),
   -- while reflective routing (`encode_record_root`) allocates Encoder/reflect wrappers (delta > 0).
-  local measure_mode = function (mode: integer): (string, integer)
+  const measure_mode = function (mode: integer): (string, integer)
     const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
     const backing: owned uint8_t[] = foreign uint8_t.new_array(4096)
     if mode == 5 then
@@ -4490,7 +4490,7 @@ function test_canonical_heap_buffer_fast_path_vs_decorated_and_external_growers(
 
   -- protobuf.serialize(good) itself uses init_heap_buffer and takes the generated fast path:
   -- compare Lua GC bytes allocated in generated vs reflective mode over 16 calls.
-  local measure_serialize = function (gen: boolean): integer
+  const measure_serialize = function (gen: boolean): integer
     const saved = protobuf.use_generated_codecs(gen)
     defer protobuf.use_generated_codecs(saved)
     local _ = protobuf.serialize(good)

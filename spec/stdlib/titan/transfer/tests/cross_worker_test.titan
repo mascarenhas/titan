@@ -725,7 +725,7 @@ function test_cross_worker_wire_policies(context: test.Context)
       -- (1) Encode-side Phase 1 rejects malformed was_policy and releases retained handle.
       local enc_err = ""
       do
-        local raw_enc = transfer.encode_cross_worker_message(
+        const raw_enc = transfer.encode_cross_worker_message(
             CwHandleAndPolicyBox(handle, bad_closure_tv))
         transfer.discard_message(raw_enc)
       catch
@@ -791,7 +791,7 @@ function test_cross_worker_wire_policies(context: test.Context)
     const hole_tv = transfer.TransferValue.from_closure_payload(mod3, entry3, hole_data)
     local hole_err = ""
     do
-      local raw_h = transfer.encode_cross_worker_message(CwHandleAndPolicyBox(handle, hole_tv))
+      const raw_h = transfer.encode_cross_worker_message(CwHandleAndPolicyBox(handle, hole_tv))
       transfer.discard_message(raw_h)
     catch
       if error is string then hole_err = error end
@@ -975,10 +975,10 @@ function test_cross_worker_wire_policies(context: test.Context)
     end
     local raw_z = transfer.encode_cross_worker_message(transfer.TransferValue.is_array(z_wire))
     defer transfer.discard_message(raw_z)
-    const _z_out = transfer.decode_cross_worker_message(raw_z)
+    local _ = transfer.decode_cross_worker_message(raw_z)
     local slot_depth_err = ""
     do
-      local raw_e = transfer.encode_cross_worker_message(transfer.TransferValue.is_array(e_wire))
+      const raw_e = transfer.encode_cross_worker_message(transfer.TransferValue.is_array(e_wire))
       transfer.discard_message(raw_e)
     catch
       if error is string then slot_depth_err = error end
