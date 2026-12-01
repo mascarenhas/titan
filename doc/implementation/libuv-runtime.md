@@ -885,6 +885,17 @@ waits for native timer close before returning or finishing cancellation unwind.
 A `Ticker` is a persistent coalescing subscription that uses its typed close
 callback only for ownership retirement. Neither promises an exact libuv phase.
 
+### Monotonic clock
+
+`titan_monotonic_ns()` (`titan-runtime/titan.c`, declared in `titan-runtime/titan/ffi.h` as `TITAN_RUNTIME_FUNC lua_Integer titan_monotonic_ns(void)`) is the shared, allocation-free monotonic nanosecond clock used by both `titan.timer` (`timer.monotonic_ns()`) and the dependency-free `titan.test` runner:
+
+- **Windows (`_WIN32`):** Reads `QueryPerformanceFrequency` and `QueryPerformanceCounter`, splits whole seconds (`counter.QuadPart / frequency.QuadPart`) from the subsecond remainder (`counter.QuadPart % frequency.QuadPart`), and scales only the remainder by `10^9` via `long double` to avoid 64-bit multiplication overflow. Returns `-1` on API failure, non-positive frequency, negative counter, or overflow past `LUA_MAXINTEGER`.
+- **POSIX and browser (`wasi-libc`):** Calls `clock_gettime(CLOCK_MONOTONIC, &now)` and returns `-1` on failure, negative `tv_sec`, or overflow past `LUA_MAXINTEGER`.
+- **Browser Wasm backing:** `wasi-libc` lowers `clock_gettime(CLOCK_MONOTONIC)` through the existing `entry`-class Wasm import `wasi_snapshot_preview1.clock_time_get` (`scripts/browser_imports.lua`), which `createWasiImports` in `titan-runtime/browser/titan-wasm-factory.mjs` implements as `BigInt(Math.round(performance.now() * 1e6))` for clock IDs `1..3` (`CLOCK_MONOTONIC` is `1`). Exposing `timer.monotonic_ns()` adds **zero** new Wasm imports and **0 B** of browser JavaScript.
+- **ABI forwarder:** `titan_test_monotonic_ns()` remains exported in `titan-runtime/titan.c` and declared in `titan-runtime/titan/ffi.h` as a one-line forwarder to `titan_monotonic_ns()` to preserve existing runtime symbol/ABI compatibility.
+
+Both `titan/timer.native.titan` and `titan/timer.browser.titan` import `"titan/ffi.h"` and implement `monotonic_ns()` directly over `ffi.titan_monotonic_ns()`, raising `"cannot read monotonic clock"` if `< 0`. Neither variant calls `async.running()` or `async.checkpoint()`, nor touches libuv or browser host timers.
+
 ### Worker floating-point state
 
 On Windows every new thread starts with x87 precision control at 53 bits
@@ -960,6 +971,7 @@ state.
     loop closes its leftover timers before any close listener runs.
 - **`Ticker:tick()`** returns `false` once the ticker is closed. Natively it
   also compares the ticker's loop with the current one.
+- **`monotonic_ns()`** calls `ffi.titan_monotonic_ns()` directly (see [Monotonic clock](#monotonic-clock)), using `wasi-libc`'s `clock_gettime(CLOCK_MONOTONIC)` over the existing `wasi_snapshot_preview1.clock_time_get` `entry` import with zero new JS or Wasm imports and no Task requirement.
 
 The browser `Ticker` keeps its methods but holds a host request instead of a
 uv timer in its private fields, which the [subset parity
@@ -988,6 +1000,7 @@ scheduler or adapter APIs:
   site, so new adapters should use the named form.
 - `timer.sleep` allocates a native timer owner, a `Sleep`, and a `ResumeToken`,
   and no closure.
+- `timer.monotonic_ns()` allocates nothing per call and requires no Task or Runtime.
 - Zero steady-state allocation does not make module loading, first Task
   creation, or Runtime teardown free.
 

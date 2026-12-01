@@ -1,8 +1,8 @@
 # Thread standard library
 
-The `thread` module provides shared-nothing worker threads (`Thread<|R|>`), bounded multi-producer multi-consumer channels (`Sender<|T|>` / `Receiver<|T|>`), and structured worker pools (`Group`). Import it in Titan with `local thread = import "thread"` or load it in Lua with `require "titan.thread"`.
+The `thread` module provides shared-nothing worker threads (`Thread<|R|>`), bounded multi-producer multi-consumer channels (`Sender<|T|>` / `Receiver<|T|>`), structured worker pools (`Group`), and bounded parallel mapping (`map`). Import it in Titan with `local thread = import "thread"` or load it in Lua with `require "titan.thread"`.
 
-**Target availability:** Native & Browser (complete — all 52 members; browser requires `crossOriginIsolated`, growable `SharedArrayBuffer`, `Atomics.waitAsync`, and Web Workers or Node 26+ `worker_threads`; see [On the browser](#on-the-browser)).
+**Target availability:** Native & Browser (complete — all 53 members; browser requires `crossOriginIsolated`, growable `SharedArrayBuffer`, `Atomics.waitAsync`, and Web Workers or Node 26+ `worker_threads`; see [On the browser](#on-the-browser)).
 
 For a walkthrough of Tasks, channels, threads, and coroutines together, see [Concurrency: Tasks, Channels, and Threads](concurrency.md). For single-state cooperative Tasks, see [Asynchronous I/O and tasks](async-io.md); for manual independent-state control, see [Lua states and loading](standard-library-lua.md).
 
@@ -54,7 +54,7 @@ end
 
 Each spawned `Thread` runs a dedicated OS thread natively (or a dedicated Web Worker on `--target browser`) with its own isolated Lua/Titan state, garbage collector, and `async` event loop. Threads never share mutable GC objects: arguments, closure captures, channel messages, and return values are serialized into message packets using the [`TransferValue`](standard-library-transfer.md) policy and reconstructed in the destination state.
 
-Blocking channel operations (`send`, `receive`, `receive_result`, `incoming`), `Thread:join()`, `Group:spawn*` admission waits, and `Group:wait()` suspend only the calling `async.Task` so other Tasks on the same loop keep running.
+Blocking channel operations (`send`, `receive`, `receive_result`, `incoming`), `Thread:join()`, `Group:spawn*` admission waits, `Group:wait()`, and `map()` suspend only the calling `async.Task` so other Tasks on the same loop keep running.
 
 ## Cross-thread channels
 
@@ -232,9 +232,129 @@ function Group:wait(): {Error}
 
 On Runtime shutdown, every active member proxy is cancelled like any other Task, forwarding cancellation to the worker and releasing its slot only after the OS join completes.
 
+## Parallel map
+
+```text
+function map<|T, R|>(
+    limit: integer, items: const? {T}, worker: function (T): (R)): {R}
+```
+
+`thread.map` evaluates `worker(item)` across a bounded pool of up to `limit` worker threads and returns a new `{R}` Array with each result placed at its original input index.
+
+- **Task requirement and validation:** Must be called from a running `async.Task`; checks pending cancellation before launching work. Passing `limit < 1` raises `"thread.map limit must be positive"`.
+- **Synchronous input snapshot and empty fast path:** `items` accepts either a mutable `{T}` or a read-only `const {T}` (`const? {T}`). `map` snapshots indices `1..#items` synchronously once before yielding, so concurrent mutations to `items` by other Tasks while `map` is suspended do not change the dispatched jobs or output indices. If `#items == 0` or every position is a `nil` hole, `map` returns `{}` immediately without spawning workers or invoking `worker`.
+- **Bounded concurrency and index order:** At most `min(limit, present_items)` workers are spawned. Items and results flow concurrently through bounded internal channels—avoiding backpressure deadlocks even when `#items` exceeds internal channel capacity—and results are written to their original input index regardless of worker completion order.
+- **Transferability:** `worker` (including its captures), every present `T` element, and every returned `R` value must be transferable under [transfer values](async-io.md#transfer-values). Top-level Arrays and Maps are not directly transferable; wrap an Array in a public `record` or `union`.
+- **Hole and `nil`-return preservation:** Interior `nil` holes in `items` are skipped (not passed to `worker`) and remain `nil` holes in the returned Array. When `R` admits `nil` (for example `integer?`), a worker returning `nil` leaves a hole at that index, and trailing `nil` entries trim `#result` under ordinary Array semantics.
+- **Failure, cancellation, and retirement:**
+  - If any worker raises an uncaught error, self-cancels, fails to start, or fails to transfer an input or result (including result decoding on the caller), `map` aborts remaining work, unblocks waiting workers and channels, cancels active workers, waits for every started worker to finish and retire (including OS thread join natively, or Worker retirement / domain abandonment on the browser), and then raises the first cause (preserving the original error value and traceback for errors, or re-raising the `CancellationReason` for cancellations).
+  - If the calling Task is cancelled externally—either while work is running or while waiting for started workers to retire after an earlier abort—`map` still waits for every started worker to retire before unwinding, and then re-raises the caller's `CancellationReason` (taking precedence over worker or transfer failures).
+  - If workers exit without completing every item and no earlier error or cancellation was recorded, `map` raises `"thread.map did not complete all items"` after retirement.
+- **Browser parity:** `thread.map` has the same signature and contract on `--target browser`, subject to browser cross-worker transfer limits and shared-memory domain poisoning (`"thread: shared memory domain poisoned"`).
+
+```titan
+local io = import "io"
+local thread = import "thread"
+
+function main(args: {string}): integer
+  const inputs: const {integer} = { 1, 2, 3, 4, 5, 6 }
+  const squares = thread.map(2, inputs, function (x: integer): integer
+    return x * x
+  end)
+  local sum = 0
+  for i = 1, #squares do
+    sum = sum + squares[i]
+  end
+  io.print("sum of squares = " .. sum)
+  return 0
+end
+```
+
+## Deadlock-free manual fan-in with channels
+
+The introductory [example](#example) avoids backpressure deadlock only because `results_tx` has capacity `6` for `6` items. Whenever the number of items can exceed the result channel's capacity, feeding all jobs synchronously before draining `results_rx` deadlocks: workers fill `results_tx` and block on `send`, so they stop reading `jobs_rx`, while the caller blocks on `jobs_tx:send` or `pool:wait()`.
+
+For finite index-ordered transforms over an Array, prefer [`thread.map`](#parallel-map). When you need streaming inputs, zero-or-many outputs per job, or a custom channel protocol with `thread.Group`, run the producer and collector concurrently and close the opposing receivers on failure so blocked senders always wake:
+
+1. Start the **collector** Task first with `defer results_rx:close()` so collector failure or cancellation immediately wakes workers blocked on `results_tx:send`.
+2. In each worker, wrap the receive loop with `catch in_rx:close(); raise end` so a worker failure closes the job receiver and wakes a producer blocked on `jobs_tx:send`.
+3. Start the **producer** Task concurrently with `defer jobs_tx:close()` so sending jobs and draining results overlap.
+4. Call `local errs = pool:wait()`, then `results_tx:close()` so the collector observes EOF once buffered results drain, then join **both** helper Tasks with `async.join(producer)` and `async.join(collector)`.
+5. Explicitly inspect both `async.TaskStatus` results (`async.join` returns a status and does not re-raise automatically) alongside `#errs > 0`. Check `#errs` before treating a producer failure as primary, because worker failure intentionally closes `jobs_rx` to wake the producer with `"channel is closed"`.
+
+```titan
+local async = import "async"
+local io = import "io"
+local thread = import "thread"
+
+function run_pipeline(item_count: integer): integer
+  local jobs_tx, jobs_rx = thread.channel<|integer|>(1)
+  defer jobs_tx:close()
+  defer jobs_rx:close()
+  local results_tx, results_rx = thread.channel<|integer|>(1)
+  defer results_tx:close()
+  defer results_rx:close()
+
+  local collector = async.run(function (): integer
+    defer results_rx:close()
+    local total = 0
+    for _, val in results_rx:incoming() do
+      total = total + val
+    end
+    return total
+  end)
+
+  local pool = thread.group(2, true)
+  for _ = 1, 2 do
+    pool:spawn_two(function (in_rx: thread.Receiver<|integer|>,
+                             out_tx: thread.Sender<|integer|>)
+      for _, job in in_rx:incoming() do
+        out_tx:send(job * 10)
+      end
+    catch
+      in_rx:close()
+      raise
+    end, jobs_rx, results_tx)
+  end
+
+  local producer = async.run(function (): nil
+    defer jobs_tx:close()
+    for i = 1, item_count do
+      jobs_tx:send(i)
+    end
+    return nil
+  end)
+
+  local errs = pool:wait()
+  results_tx:close()
+  local prod_status = async.join(producer)
+  local col_status = async.join(collector)
+
+  if #errs > 0 then
+    raise errs[1].error, errs[1].traceback
+  end
+  case prod_status
+  when failed(err) then raise err.error, err.traceback
+  when cancelled(reason) then raise reason
+  else
+  end
+  case col_status
+  when succeeded(total) then return total
+  when failed(err) then raise err.error, err.traceback
+  when cancelled(reason) then raise reason
+  else raise "collector did not finish"
+  end
+end
+
+function main(args: {string}): integer
+  io.print("total = " .. run_pipeline(10))
+  return 0
+end
+```
+
 ## On the browser
 
-On `--target browser`, `titan.thread` provides all **52** public members—`channel`, `Sender<|T|>`, `Receiver<|T|>`, `ReceiveResult<|T|>`, `Thread<|R|>`, `Thread:task()`, `Group`, `ThreadStatus<|R|>`, `Error`, `spawn` through `spawn_five`, and the native endpoint retain/release hooks—over a growable `SharedArrayBuffer` arena and dedicated module Workers. Images that do not import `titan.thread` embed **0 bytes** of the thread runtime and require no cross-origin isolation.
+On `--target browser`, `titan.thread` provides all **53** public members—`channel`, `Sender<|T|>`, `Receiver<|T|>`, `ReceiveResult<|T|>`, `Thread<|R|>`, `Thread:task()`, `Group`, `map`, `ThreadStatus<|R|>`, `Error`, `spawn` through `spawn_five`, and the native endpoint retain/release hooks—over a growable `SharedArrayBuffer` arena and dedicated module Workers. Images that do not import `titan.thread` embed **0 bytes** of the thread runtime and require no cross-origin isolation.
 
 - **Cross-origin isolation requirement:** Browser hosts must provide `crossOriginIsolated === true`, growable `SharedArrayBuffer`, `Atomics.waitAsync`, and `Worker` (serve the page with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`, and serve scripts/Wasm with `Cross-Origin-Resource-Policy: same-origin`). Node 26+ hosts require `node:worker_threads`, growable `SharedArrayBuffer`, and `Atomics.waitAsync`. Unisolated browser pages fail fast during initialization with `TitanBrowserError` code `TITAN_BROWSER_CAPABILITY`; there is no `MessagePort` fallback. Applications targeting unisolated pages should omit `titan.thread`.
 - **Child Worker environment:** Each `spawn*` starts a fresh dedicated module Worker (Workers are not pooled across spawns) running its own WebAssembly instance, Lua state, and `async` Runtime:
@@ -246,4 +366,4 @@ On `--target browser`, `titan.thread` provides all **52** public members—`chan
 - **Cross-worker transfer limits:** Instance-local browser handles cannot cross threads. Encoding a browser `fs.File` (`"cannot transfer a browser File across threads"`) or `sqlite3.Connection` (`sqlite3.Error`, `"cannot transfer a browser SQLite Connection across threads"`) across workers fails non-destructively before detaching, leaving the source handle open and usable. Process-local `TransferValue` variants (`is_lua_state`, `is_function`, `is_pointer`) and foreign pointers are likewise rejected before leaving the worker.
 - **Failure domains (per-thread faults vs. shared-memory abandonment):**
   - *Per-thread faults:* Titan `raise` errors, uncaught failures, and WebAssembly traps inside a child Worker unwind or fail only that thread (`ThreadStatus.failed(Error(...))` followed by normal retirement), leaving the parent, sibling Workers, and channels usable.
-  - *Shared-memory domain abandonment:* If a Worker holding an internal shared-memory lock stalls past the bounded contention timeout (`250 ms` default—which can also occur during a benign OS scheduling pause inside a short host critical section), if an already-started Worker terminates abruptly outside normal shutdown, or if `instance.dispose({ force: true })` is called, the runtime permanently poisons the shared-memory domain and terminates all live child Workers. Every active waiter and subsequent channel, `Thread`, `Thread:task()`, or `Group` operation wakes or fails with `"thread: shared memory domain poisoned"` rather than returning a successful `join` or confirming physical Worker retirement. Because Worker termination is asynchronous, already-admitted descheduled Workers may transiently execute instructions against the abandoned `SharedArrayBuffer` before `worker.terminate()` takes effect.
+  - *Shared-memory domain abandonment:* If a Worker holding an internal shared-memory lock stalls past the bounded contention timeout (`250 ms` default—which can also occur during a benign OS scheduling pause inside a short host critical section), if an already-started Worker terminates abruptly outside normal shutdown, or if `instance.dispose({ force: true })` is called, the runtime permanently poisons the shared-memory domain and terminates all live child Workers. Every active waiter and subsequent channel, `Thread`, `Thread:task()`, `Group`, or `map` operation wakes or fails with `"thread: shared memory domain poisoned"` rather than returning a successful `join` or confirming physical Worker retirement. Because Worker termination is asynchronous, already-admitted descheduled Workers may transiently execute instructions against the abandoned `SharedArrayBuffer` before `worker.terminate()` takes effect.
