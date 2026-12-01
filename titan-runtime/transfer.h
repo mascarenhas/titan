@@ -130,9 +130,16 @@ static inline void titan_protobuf_buf_init(
   buf->grow = grow;
 }
 
+/* Process-wide sentinel identifying buffers initialized by
+ * titan_protobuf_buf_init_heap across translation units and shared libraries,
+ * since static inline titan_protobuf_heap_grow has per-TU addresses. */
+#define TITAN_PROTOBUF_HEAP_CONTEXT \
+  ((void *)(uintptr_t)UINT64_C(0x5A3E8F1C4B2D79E3))
+
 static inline int titan_protobuf_buf_init_heap(
     titan_protobuf_buffer *buf, size_t prefix_size) {
-  titan_protobuf_buf_init(buf, NULL, 0, 0, NULL, titan_protobuf_heap_grow);
+  titan_protobuf_buf_init(buf, NULL, 0, 0, TITAN_PROTOBUF_HEAP_CONTEXT,
+                          titan_protobuf_heap_grow);
   if (prefix_size > 0) {
     if (!titan_protobuf_buf_reserve(buf, prefix_size)) {
       return 0;
@@ -143,6 +150,17 @@ static inline int titan_protobuf_buf_init_heap(
   return 1;
 }
 
+static inline int titan_protobuf_buf_has_custom_grow(
+    const titan_protobuf_buffer *buf) {
+  if (buf == NULL || buf->grow == NULL) {
+    return 0;
+  }
+  if (buf->grow == titan_protobuf_heap_grow ||
+      buf->context == TITAN_PROTOBUF_HEAP_CONTEXT) {
+    return 0;
+  }
+  return 1;
+}
 static inline void titan_protobuf_buf_free_heap(titan_protobuf_buffer *buf) {
   if (buf->data != NULL) {
     free(buf->data);
@@ -1488,33 +1506,48 @@ static inline int titan_codec_try_put_packed_array_value(
   if (body_len > 2147483647u) {
     titan_codec_raise(L, "protobuf: message exceeds 2 GiB");
   }
+  int custom_grow = titan_protobuf_buf_has_custom_grow(buf);
   int ran_custom_grow = 0;
   if (buf->capacity < buf->length || body_len > buf->capacity - buf->length) {
-    ran_custom_grow = (buf->grow != NULL && buf->grow != titan_protobuf_heap_grow);
+    if (custom_grow) {
+      /* Keep the Array proxy (and its backing Table) rooted across any
+       * arbitrary synchronous grow callback that may replace the field and
+       * invoke GC. */
+      titan_codec_reserve(L, 1);
+      setuvalue(L, s2v(L->top.p), u);
+      L->top.p++;
+      ran_custom_grow = 1;
+    }
     if (!titan_protobuf_buf_reserve(buf, body_len) ||
         buf->capacity < buf->length || body_len > buf->capacity - buf->length) {
+      if (ran_custom_grow) L->top.p--;
       titan_codec_raise(L, "protobuf: out of memory");
     }
   }
   if (ran_custom_grow) {
+    backing = hvalue(&u->uv[0].uv);
     /* A caller-supplied grow callback ran synchronously; re-scan before any
      * unchecked write, falling back to checked slot-1 if mutated past fit. */
     if (!titan_codec_scan_packed_array(backing, array_kind, &field_num,
                                        &elem_kind, &payload_len)) {
+      L->top.p--;
       return 0;
     }
     len = (size_t)(*lenhint(backing));
     if (len > 0) {
       titan_codec_depth(L, depth + 1);
       if (payload_len > 2147483647u) {
+        L->top.p--;
         titan_codec_raise(L, "protobuf: message exceeds 2 GiB");
       }
     }
     body_len = (len > 0 ? (1u + titan_codec_varint_size(payload_len) + payload_len) : 0u) + 2u;
     if (body_len > 2147483647u) {
+      L->top.p--;
       titan_codec_raise(L, "protobuf: message exceeds 2 GiB");
     }
     if (body_len > buf->capacity - buf->length) {
+      L->top.p--;
       return 0;
     }
   }
@@ -1522,14 +1555,24 @@ static inline int titan_codec_try_put_packed_array_value(
       buf->data + buf->length, backing, is_const, field_num, elem_kind,
       payload_len);
   buf->length = (size_t)(out - buf->data);
+  if (ran_custom_grow) {
+    L->top.p--;
+  }
   return 1;
 }
 
 /* Emit a complete nested field for a generated-codec Type.Array field.
- * Leaves state->buf untouched and returns 0 when fallback to handoff is needed. */
+ * Leaves state->buf untouched and returns 0 when fallback to handoff is needed.
+ * Custom-grow buffers are routed to the reflective encoder at entry; the
+ * guard here ensures this helper never invokes a synchronous callback with an
+ * unrooted backing Table. */
 static inline int titan_codec_try_put_packed_array_field(
     lua_State *L, TitanCodecState *state, Table *backing, int is_const,
     int array_kind, int number, int depth) {
+  titan_protobuf_buffer *buf = state->buf;
+  if (titan_protobuf_buf_has_custom_grow(buf)) {
+    return 0;
+  }
   int field_num = 0, elem_kind = 0;
   size_t payload_len = 0;
   if (!titan_codec_scan_packed_array(backing, array_kind, &field_num,
@@ -1558,42 +1601,10 @@ static inline int titan_codec_try_put_packed_array_field(
   uint64_t key_bits = (uint64_t)number * 8u + 2u;
   size_t total = titan_codec_varint_size(key_bits) +
                  titan_codec_varint_size(body_len) + body_len;
-  titan_protobuf_buffer *buf = state->buf;
-  int ran_custom_grow = 0;
   if (buf->capacity < buf->length || total > buf->capacity - buf->length) {
-    ran_custom_grow = (buf->grow != NULL && buf->grow != titan_protobuf_heap_grow);
     if (!titan_protobuf_buf_reserve(buf, total) ||
         buf->capacity < buf->length || total > buf->capacity - buf->length) {
       titan_codec_raise(L, "protobuf: out of memory");
-    }
-  }
-  if (ran_custom_grow) {
-    if (!titan_codec_scan_packed_array(backing, array_kind, &field_num,
-                                       &elem_kind, &payload_len)) {
-      return 0;
-    }
-    if (is_const < 0) {
-      Table *mut_mt = NULL;
-      Table *const_mt = NULL;
-      titan_array_cached_metatables(L, &mut_mt, &const_mt);
-      Udata *proxy = gco2u(getArrVal(backing, 0)->gc);
-      resolved_const = (proxy->metatable == const_mt) ? 1 : 0;
-    }
-    len = (size_t)(*lenhint(backing));
-    if (len > 0) {
-      titan_codec_depth(L, depth + 1);
-      if (payload_len > 2147483647u) {
-        titan_codec_raise(L, "protobuf: message exceeds 2 GiB");
-      }
-    }
-    body_len = (len > 0 ? (1u + titan_codec_varint_size(payload_len) + payload_len) : 0u) + 2u;
-    if (body_len > 2147483647u) {
-      titan_codec_raise(L, "protobuf: message exceeds 2 GiB");
-    }
-    total = titan_codec_varint_size(key_bits) +
-            titan_codec_varint_size(body_len) + body_len;
-    if (total > buf->capacity - buf->length) {
-      return 0;
     }
   }
   uint8_t *out = buf->data + buf->length;
@@ -1871,8 +1882,13 @@ static inline Table *titan_registry_lookup_owned_mt(
   return mt;
 }
 
+/* Resolve a vetted builtin owned C array metatable with one contract:
+ * - Always verify any existing registry entry (non-table, wrong brand,
+ *   disagreeing TITAN_MT_TYPE, or missing/wrong TITAN_MT_PAYLOAD raises).
+ * - When absent: return NULL with zero registry insertions if
+ *   !create_if_missing; otherwise publish and return the metatable. */
 static inline Table *titan_owned_builtin_metatable(
-    lua_State *L, const TitanOwnedBuiltin *b) {
+    lua_State *L, const TitanOwnedBuiltin *b, int create_if_missing) {
   char tag_buf[96];
   int n;
   if (b->is_float) {
@@ -1918,6 +1934,9 @@ static inline Table *titan_owned_builtin_metatable(
       titan_codec_raise(L, "invalid Titan owned C metatable registry entry");
     }
     return mt;
+  }
+  if (!create_if_missing) {
+    return NULL;
   }
   titan_codec_reserve(L, 4);
   lua_newtable(L);
@@ -2233,7 +2252,7 @@ static inline void titan_codec_put_owned_c_data(
                  titan_codec_varint_size(payload) + payload;
   int ran_custom_grow = 0;
   if (buf->capacity < buf->length || total > buf->capacity - buf->length) {
-    ran_custom_grow = (buf->grow != NULL && buf->grow != titan_protobuf_heap_grow);
+    ran_custom_grow = titan_protobuf_buf_has_custom_grow(buf);
     if (!titan_protobuf_buf_reserve(buf, total) ||
         buf->capacity < buf->length || total > buf->capacity - buf->length) {
       titan_codec_raise(L, "protobuf: out of memory");

@@ -453,11 +453,11 @@ local function quals_bitmask(quals: const {string}): integer
   return mask
 end
 
--- Classify a hydrated/declared owned C element descriptor (from `reflect.inspect`,
--- `reflect.find_owned_foreign_array`, or a static field `reflect.Type`).
--- Never called on wire-provided text; uses Titan's canonical hydrated types.
-local function classify_owned_elem_type(
-    element: reflect.Type, known_elem_size: integer): OwnedCArrayMeta?
+-- Classify a declared owned C element `reflect.Type` (deriving element size
+-- from the type descriptor). Used for static declarations and fixed arrays;
+-- destination metatables MUST go through `classify_owned_mt_meta`, which
+-- requires an authoritative positive `TITAN_MT_PAYLOAD`.
+local function classify_owned_elem_type_decl(element: reflect.Type): OwnedCArrayMeta?
   local cur = element
   const hops: {OwnedCTypedefHop} = {}
   local stopped = false
@@ -484,18 +484,16 @@ local function classify_owned_elem_type(
     if bits < 1 or bits > 64 then return nil end
     const is_bool = spelling == "_Bool" or spelling == "bool"
     const char_bits: integer = ffi.CHAR_BIT
-    local elem_size = known_elem_size
+    local elem_size = 0
     if is_bool then
       const bool_size: integer = foreign bool.sizeof
-      if elem_size == 0 then elem_size = bool_size end
-      if elem_size ~= bool_size then return nil end
+      elem_size = bool_size
       if bits ~= 1 and bits ~= bool_size * char_bits then return nil end
     else
       if (bits % char_bits) ~= 0 then return nil end
       const derived = bits // char_bits
       if derived ~= 1 and derived ~= 2 and derived ~= 4 and derived ~= 8 then return nil end
-      if elem_size == 0 then elem_size = derived end
-      if elem_size ~= derived then return nil end
+      elem_size = derived
     end
     const wf = (is_signed or spelling == "char") and 1 or 2
     const builtin = (#hops == 0) and (is_bool and "bool" or spelling) or ""
@@ -504,17 +502,27 @@ local function classify_owned_elem_type(
   when is_foreign_float(spelling) then
     local wf = 0
     local bits = 0
-    local derived = 0
-    if spelling == "float" then wf = 3; bits = 32; derived = 4
-    elseif spelling == "double" then wf = 4; bits = 64; derived = 8
+    local elem_size = 0
+    if spelling == "float" then wf = 3; bits = 32; elem_size = 4
+    elseif spelling == "double" then wf = 4; bits = 64; elem_size = 8
     else return nil end
-    const elem_size = known_elem_size == 0 and derived or known_elem_size
-    if elem_size ~= derived then return nil end
     const builtin = (#hops == 0) and spelling or ""
     return OwnedCArrayMeta(builtin, hops as const {OwnedCTypedefHop},
         wf, true, false, bits, elem_size, spelling)
   else return nil
   end
+end
+
+-- Resolve a live or destination owned C metatable together with its hydrated
+-- element descriptor. Rejects absent, non-integer, nonpositive, or disagreeing
+-- `TITAN_MT_PAYLOAD` (never substituting an inferred size).
+local function classify_owned_mt_meta(
+    mt: foreign *Table, elem_desc: reflect.Type): OwnedCArrayMeta?
+  const elem_size: integer = ffi.titan_owned_mt_elem_size(mt)
+  if elem_size <= 0 then return nil end
+  const meta? = classify_owned_elem_type_decl(elem_desc)
+  if meta == nil or meta.elem_size ~= elem_size then return nil end
+  return meta
 end
 
 local function owned_meta_exact_match(a: OwnedCArrayMeta, b: OwnedCArrayMeta): boolean
@@ -551,14 +559,12 @@ local function inspect_owned_candidate(candidate: value, expected_err: string,
   local raw: foreign TValue = candidate
   const mt = ffi.titan_owned_udata_metatable(raw)
   if mt == nil then raise expected_err end
-  const elem_size: integer = ffi.titan_owned_mt_elem_size(mt)
-  if elem_size <= 0 then raise unsupported_err end
   local elem_desc: reflect.Type? = nil
   case reflect.inspect(candidate)
   when is_owned_foreign_array{arr_t = type} then elem_desc = arr_t.elem_descriptor
   else raise unsupported_err
   end
-  const meta? = classify_owned_elem_type(elem_desc, elem_size)
+  const meta? = classify_owned_mt_meta(mt, elem_desc)
   if meta == nil then raise unsupported_err end
   local src_ptr: foreign const *uint8_t = nil
   local count: foreign size_t = 0
@@ -909,36 +915,9 @@ catch
   raise
 end
 
---- Append a nominal root with its generated codec.
--- The generated encoder writes exactly the reflective encoder's bytes and raises
--- its errors; a nil `context` resolves the current execution's encode scope only
--- if a field needs it, as the reflective root does.
--- @param buf Pointer to an initialized titan_protobuf_buffer.
--- @param codec Handle returned by find_generated_codec for this candidate.
--- @param candidate The exact nominal instance the handle was found for.
--- @param context Packet scope to carry, or nil.
--- @return False, appending nothing, when `codec` is not this candidate's codec.
--- @usage standard-library-protobuf.md#generated-codecs
-function serialize_generated_to_buffer(buf: foreign *void, codec: foreign const *void,
-    candidate: value, context: value): boolean
-  local raw: foreign TValue = candidate
-  local resources: foreign TValue = resource_codecs as value
-  const bound = ffi.titan_codec_find(L, resources, raw)
-  if codec == nil or bound ~= codec as foreign const *TitanTransferCodec then return false end
-  encode_generated_root(buf, bound, candidate, context)
-  return true
-end
-
-local function serialize_generated(buf: foreign *void, candidate: value,
-    context: value): boolean
-  const codec = find_generated_codec(candidate)
-  if codec == nil then return false end
-  encode_generated_root(buf, codec as foreign const *TitanTransferCodec, candidate, context)
-  return true
-end
-
 -- Reflective roots. Encoder retains the visibility, cycle, depth, hook,
--- resource, and size guards for everything a generated codec declined.
+-- resource, GC-rooting (including across custom buf->grow callbacks), and size
+-- guards for everything a generated codec declined.
 local function encode_record_root(
     buf: foreign *void, candidate: reflect.RecordValue, context: value)
   const pbuf = buf as foreign *titan_protobuf_buffer
@@ -965,6 +944,51 @@ catch
   const located? = locate_encoding(error, candidate.value, nil, context, false)
   if located ~= nil then raise located, traceback end
   raise
+end
+
+--- Append a nominal root with its generated codec.
+-- The generated encoder writes exactly the reflective encoder's bytes and raises
+-- its errors; a nil `context` resolves the current execution's encode scope only
+-- if a field needs it, as the reflective root does. Caller-supplied custom
+-- grow callbacks route through the ownership-safe reflective encoder while
+-- ordinary heap and fixed buffers run the generated codec directly.
+-- @param buf Pointer to an initialized titan_protobuf_buffer.
+-- @param codec Handle returned by find_generated_codec for this candidate.
+-- @param candidate The exact nominal instance the handle was found for.
+-- @param context Packet scope to carry, or nil.
+-- @return False, appending nothing, when `codec` is not this candidate's codec.
+-- @usage standard-library-protobuf.md#generated-codecs
+function serialize_generated_to_buffer(buf: foreign *void, codec: foreign const *void,
+    candidate: value, context: value): boolean
+  local raw: foreign TValue = candidate
+  local resources: foreign TValue = resource_codecs as value
+  const bound = ffi.titan_codec_find(L, resources, raw)
+  if codec == nil or bound ~= codec as foreign const *TitanTransferCodec then return false end
+  if ffi.titan_protobuf_buf_has_custom_grow(
+      buf as foreign const *titan_protobuf_buffer) ~= 0 then
+    case reflect.inspect(candidate)
+    when is_record(record_value) then
+      encode_record_root(buf, record_value, context)
+    when is_union(union_value) then
+      encode_union_root(buf, union_value, context)
+    else return false
+    end
+    return true
+  end
+  encode_generated_root(buf, bound, candidate, context)
+  return true
+end
+
+local function serialize_generated(buf: foreign *void, candidate: value,
+    context: value): boolean
+  if ffi.titan_protobuf_buf_has_custom_grow(
+      buf as foreign const *titan_protobuf_buffer) ~= 0 then
+    return false
+  end
+  const codec = find_generated_codec(candidate)
+  if codec == nil then return false end
+  encode_generated_root(buf, codec as foreign const *TitanTransferCodec, candidate, context)
+  return true
 end
 
 -- Internal compiled transfer entries. Callers supply the already inspected

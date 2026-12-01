@@ -30,6 +30,7 @@ typedef struct titan_protobuf_grow_mut_ctx {
   int64_t *owned_data;
   size_t owned_count;
   int array_stack_idx;
+  int callback_stack_idx;
   int mode;
   int fired;
 } titan_protobuf_grow_mut_ctx;

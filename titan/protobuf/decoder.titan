@@ -617,7 +617,7 @@ end
 
 local function resolve_static_owned_destination(
     element: reflect.Type, materialize_builtin_mt: boolean): (foreign *Table, OwnedCArrayMeta)
-  const declared? = classify_owned_elem_type(element, 0)
+  const declared? = classify_owned_elem_type_decl(element)
   if declared == nil then raise "protobuf: unsupported field type" end
   if declared.builtin ~= "" then
     const b = ffi.titan_owned_find_builtin(declared.builtin, #declared.builtin as foreign size_t)
@@ -631,8 +631,9 @@ local function resolve_static_owned_destination(
     end
     const elem_size = b.elem_size as integer
     const bits = elem_size * (ffi.CHAR_BIT as integer)
-    local mt: foreign *Table = nil
-    if materialize_builtin_mt then mt = ffi.titan_owned_builtin_metatable(L, b) end
+    -- Always verify any existing registry entry; publish only when materializing.
+    const mt = ffi.titan_owned_builtin_metatable(L, b,
+        (materialize_builtin_mt and 1 or 0) as foreign int)
     const dst_meta = OwnedCArrayMeta(declared.builtin, declared.typedefs,
         b.wire_family as integer, b.is_signed ~= 0, b.is_bool ~= 0,
         bits, elem_size, b.spelling as string)
@@ -646,8 +647,7 @@ local function resolve_static_owned_destination(
   if mt == nil then raise "protobuf: unknown owned foreign array type" end
   const hydrated? = reflect.find_owned_foreign_array(key)
   if hydrated == nil then raise "protobuf: incompatible owned foreign array type" end
-  const elem_size: integer = ffi.titan_owned_mt_elem_size(mt)
-  const dst_meta? = classify_owned_elem_type(hydrated.elem_descriptor, elem_size)
+  const dst_meta? = classify_owned_mt_meta(mt, hydrated.elem_descriptor)
   if dst_meta == nil or not owned_meta_exact_match(declared, dst_meta) then
     raise "protobuf: incompatible owned foreign array type"
   end
@@ -804,8 +804,9 @@ local function resolve_dynamic_owned_destination(
     end
     const elem_size = b.elem_size as integer
     const bits = elem_size * (ffi.CHAR_BIT as integer)
-    local mt: foreign *Table = nil
-    if materialize_builtin_mt then mt = ffi.titan_owned_builtin_metatable(L, b) end
+    -- Always verify any existing registry entry; publish only when materializing.
+    const mt = ffi.titan_owned_builtin_metatable(L, b,
+        (materialize_builtin_mt and 1 or 0) as foreign int)
     const dst_meta = OwnedCArrayMeta(builtin, typedefs,
         b.wire_family as integer, b.is_signed ~= 0, b.is_bool ~= 0,
         bits, elem_size, b.spelling as string)
@@ -821,8 +822,7 @@ local function resolve_dynamic_owned_destination(
   if mt == nil then raise "protobuf: unknown owned foreign array type" end
   const hydrated? = reflect.find_owned_foreign_array(key)
   if hydrated == nil then raise "protobuf: incompatible owned foreign array type" end
-  const elem_size: integer = ffi.titan_owned_mt_elem_size(mt)
-  const dst_meta? = classify_owned_elem_type(hydrated.elem_descriptor, elem_size)
+  const dst_meta? = classify_owned_mt_meta(mt, hydrated.elem_descriptor)
   if dst_meta == nil or #dst_meta.typedefs ~= #typedefs then
     raise "protobuf: incompatible owned foreign array type"
   end
@@ -1401,7 +1401,7 @@ local function transcode_foreign_array_wire(message: Message, element: reflect.T
   local prof = foreign TitanCodecCProfile.new()
   local has_int_prof = false
   if not to_wire and (wf == 1 or wf == 2) then
-    const meta? = classify_owned_elem_type(element, 0)
+    const meta? = classify_owned_elem_type_decl(element)
     if meta ~= nil then
       fill_c_profile(prof, wf, meta)
       has_int_prof = true

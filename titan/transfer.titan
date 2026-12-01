@@ -408,9 +408,12 @@ local function packet_context(encoding: boolean): value
   return scope
 end
 
--- Carries transfer module-lookup permission independently of resource claim
--- authority: active decode scopes retain claim authority, while unscoped
--- TransferValue:to_value calls pass `true` (loader permitted, claims rejected).
+-- Carries transfer module-lookup permission strictly for flat root Arrays and
+-- dynamic owned typedef arrays outside an active packet decode scope: active
+-- decode scopes retain claim authority, while unscoped new-carrier `to_value`
+-- calls pass `true` (loader permitted, resource claims rejected). Legacy
+-- standalone `is_record`/`is_union`/`is_closure` keep `packet_context(false)`
+-- (nil outside a packet), preserving their documented no-nested-load contract.
 local function transfer_decode_context(): value
   const scope = packet_context(false)
   if scope ~= nil then return scope end
@@ -943,15 +946,15 @@ function TransferValue:to_value(): value
   when is_record(module, name, data) then
     const nominal? = initialize_nominal_raw(module, #module as foreign size_t, name)
     return protobuf.deserialize_nominal_buffer_with_context(
-        data as foreign const *void, #data, nominal, name, false, transfer_decode_context())
+        data as foreign const *void, #data, nominal, name, false, packet_context(false))
   when is_union(module, name, data) then
     const nominal? = initialize_nominal_raw(module, #module as foreign size_t, name)
     return protobuf.deserialize_nominal_buffer_with_context(
-        data as foreign const *void, #data, nominal, name, true, transfer_decode_context())
+        data as foreign const *void, #data, nominal, name, true, packet_context(false))
   when is_closure(module, token, data) then
     -- data remains rooted in self throughout restore_closure_from_buffer.
     return restore_closure_from_buffer(
-        module, #module, token, data, #data, transfer_decode_context())
+        module, #module, token, data, #data, packet_context(false))
   when is_record_payload(module, name, payload) then
     initialize_nominal(module, name)
     const codec? = protobuf.find_resource_codec_by_name(name)

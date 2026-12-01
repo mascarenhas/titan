@@ -3114,6 +3114,30 @@ record OwnedSingleBool
   const data: owned bool[]
 end
 
+record GrowFixedOnly
+  row: foreign titan_protobuf_i32_4
+end
+
+record GrowMutableArrOwner
+  nums: {integer}
+end
+
+record GrowMutableOwnedI64Owner
+  raw: owned int64_t[]
+end
+
+record GrowMutableOwnedDblOwner
+  raw: owned double[]
+end
+
+record GrowMutableChildOwner
+  child: GrowFixedOnly
+end
+
+record GrowOwnerBox
+  owner: value
+end
+
 record OwnedSingleChar
   const data: owned char[]
 end
@@ -3620,6 +3644,67 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
     end, "protobuf: incompatible owned foreign array type")
     const after = count_owned_registry_entries()
     test.assert(after == before, "hostile owned C wire grew LUA_REGISTRYINDEX on loaded state")
+
+    -- WW-1: Registered typedef metatable with genuine primitive TITAN_MT_TYPE
+    -- but absent/non-integer/nonpositive TITAN_MT_PAYLOAD MUST reject even on an
+    -- empty well-formed wire value (never deriving size from the type tag).
+    const pb_key = "Titan owned C owned " .. user_i64_origin .. ".PbUserI64[] metatable"
+    const static_user_i64_desc = reflect.Type.is_owned_foreign_array(
+        reflect.OwnedForeignArrayType(reflect.Type.is_foreign_typedef{
+          name = "PbUserI64",
+          target_descriptor = reflect.Type.is_foreign_typedef{
+            name = "int64_t",
+            target_descriptor = reflect.Type.is_foreign_integer{
+              spelling = "long", is_signed = true, rank = 4, bits = 64,
+            },
+            quals = {},
+            origin = i64_origin,
+          },
+          quals = {},
+          origin = user_i64_origin,
+        }))
+    const empty_dyn_user_i64 = value_wire(backpatch_field(7,
+        backpatch_field(1, exact_i64_chain .. string.char(32, 1))
+        .. backpatch_field(2, "")))
+    const empty_static_wire = backpatch_field(1, "")
+    const set_pb_payload = function (val: value)
+      const top = ffi.lua_gettop(L)
+      defer ffi.lua_settop(L, top)
+      test.assert(ffi.lua_checkstack(L, 3) ~= 0)
+      ffi.lua_pushlstring(L, pb_key, #pb_key as foreign size_t)
+      test.assert(ffi.lua_rawget(L, ffi.LUA_REGISTRYINDEX) == ffi.LUA_TTABLE)
+      ffi.lua_pushtvalue(L, val)
+      ffi.lua_rawsetp(L, -2, ffi.TITAN_MT_PAYLOAD)
+    end
+    const saved_payload = (function (): integer
+      const top = ffi.lua_gettop(L)
+      defer ffi.lua_settop(L, top)
+      test.assert(ffi.lua_checkstack(L, 3) ~= 0)
+      ffi.lua_pushlstring(L, pb_key, #pb_key as foreign size_t)
+      test.assert(ffi.lua_rawget(L, ffi.LUA_REGISTRYINDEX) == ffi.LUA_TTABLE)
+      ffi.lua_rawgetp(L, -1, ffi.TITAN_MT_PAYLOAD)
+      return ffi.lua_tointegerx(L, -1, nil) as integer
+    end)()
+    test.assert(saved_payload == 8)
+    for bad_kind = 1, 3 do
+      defer set_pb_payload(saved_payload)
+      if bad_kind == 1 then set_pb_payload(nil)
+      elseif bad_kind == 2 then set_pb_payload(0)
+      else set_pb_payload("bad") end
+      expect_error(function ()
+        protobuf.deserialize(empty_dyn_user_i64, descriptor(AnyValue(nil)))
+      end, "protobuf: incompatible owned foreign array type")
+      expect_error(function ()
+        protobuf.deserialize_fields(empty_static_wire, {static_user_i64_desc})
+      end, "protobuf: incompatible owned foreign array type")
+      expect_error(function ()
+        protobuf.serialize(AnyValue(foreign PbUserI64.new_array(0)))
+      end, "protobuf: unsupported dynamic value")
+    end
+    -- Restored metatable decodes empty wire cleanly again.
+    const restored_empty: AnyValue = protobuf.deserialize(empty_dyn_user_i64, descriptor(AnyValue(nil)))
+    const restored_arr: owned PbUserI64[] = restored_empty.item
+    test.assert(#restored_arr == 0)
   end)
 end
 
@@ -3628,6 +3713,14 @@ local foreign function mutate_source_on_grow(
     buf: *titan_protobuf_buffer, min_capacity: size_t): int
   if ffi.titan_protobuf_heap_grow(buf, min_capacity) == 0 then return 0 end
   local ctx = buf.context as *titan_protobuf_grow_mut_ctx
+  if ctx.mode == 4 then
+    if ctx.fired == 0 then
+      ctx.fired = 1
+      ffi.lua_pushvalue(ctx.L, ctx.callback_stack_idx)
+      ffi.lua_callk(ctx.L, 0, 0, 0, nil)
+    end
+    return 1
+  end
   if ctx.fired == 0 then
     if min_capacity > 64 then
       ctx.fired = 1
@@ -3720,6 +3813,175 @@ function test_custom_grow_callback_mutating_packed_and_owned_inputs(context: tes
     end)
     context:run("array_mode_" .. mode .. "_reflective", function (_: test.Context)
       run_array_grow_case(mode, false)
+    end)
+  end
+
+  -- WW-9: Collecting grow callback replaces writable fields (and drops owner box)
+  -- while NO independent strong reference to the original fields exists, verified
+  -- by a weak-value GC oracle after serialize returns!
+  local make_arr_owner = function (oracle: {value: value}): GrowMutableArrOwner
+    const nums: {integer} = {}
+    for i = 1, 96 do nums[i] = i * 7 - 300 end
+    oracle[1] = nums
+    return GrowMutableArrOwner(nums)
+  end
+  local make_i64_owner = function (oracle: {value: value}): GrowMutableOwnedI64Owner
+    const raw: owned int64_t[] = foreign int64_t.new_array(96)
+    for i = 0, 95 do raw[i] = ((i as integer) * 100000 - 4500000) as foreign int64_t end
+    oracle[1] = raw
+    return GrowMutableOwnedI64Owner(raw)
+  end
+  local make_dbl_owner = function (oracle: {value: value}): GrowMutableOwnedDblOwner
+    const raw: owned double[] = foreign double.new_array(64)
+    for i = 0, 63 do raw[i] = ((i as float) * 0.25 - 7.5) as foreign double end
+    oracle[1] = raw
+    return GrowMutableOwnedDblOwner(raw)
+  end
+  local make_child_owner = function (oracle: {value: value}): GrowMutableChildOwner
+    local row = foreign int32_t.new_array(4)
+    row[0] = -111111; row[1] = 222222; row[2] = -333333; row[3] = 444444
+    const child = GrowFixedOnly(row)
+    oracle[1] = child
+    return GrowMutableChildOwner(child)
+  end
+  local churn_and_collect = function ()
+    const junk: {string} = {}
+    for i = 1, 200 do junk[i] = "gc-churn-" .. i end
+    gc.collect()
+    gc.collect()
+  end
+  local invoke_serialize = function (buf: foreign *titan_protobuf_buffer,
+      owner: value, entry_mode: integer)
+    if entry_mode == 3 then
+      const prev = protobuf.use_generated_codecs(true)
+      defer protobuf.use_generated_codecs(prev)
+      const codec = protobuf.find_generated_codec(owner)
+      test.assert(codec ~= nil, "expected generated codec for GrowMutable* owner")
+      test.assert(protobuf.serialize_generated_to_buffer(
+          buf as foreign *void, codec, owner, nil))
+    else
+      const prev = protobuf.use_generated_codecs(entry_mode == 1)
+      defer protobuf.use_generated_codecs(prev)
+      protobuf.serialize_to_buffer(buf as foreign *void, owner)
+    end
+  end
+  for entry_mode = 1, 3 do
+    context:run("ww9_collecting_callback_entry_" .. entry_mode, function (_: test.Context)
+      -- (1) Mutable {integer} replaced & collected mid-grow
+      do
+        const top = ffi.lua_gettop(L)
+        defer ffi.lua_settop(L, top)
+        const oracle: {value: value} = {}
+        gc.weak(oracle)
+        const box = GrowOwnerBox(make_arr_owner(oracle))
+        const cb: value = function ()
+          const cur: GrowMutableArrOwner = box.owner
+          cur.nums = {999}
+          box.owner = nil
+          churn_and_collect()
+        end
+        ffi.lua_pushtvalue(L, cb)
+        const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
+        ctx.L = L; ctx.callback_stack_idx = ffi.lua_gettop(L); ctx.mode = 4; ctx.fired = 0
+        const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+        ffi.titan_protobuf_buf_init(buf, nil, 0, 0, ctx as foreign *void, mutate_source_on_grow)
+        defer ffi.titan_protobuf_buf_free_heap(buf)
+        invoke_serialize(buf, box.owner, entry_mode)
+        test.assert(ctx.fired == 1)
+        gc.collect(); gc.collect()
+        test.assert(oracle[1] == nil, "test held an external strong ref to original nums")
+        const dec: GrowMutableArrOwner = protobuf.deserialize_nominal_buffer(
+            buf.data as foreign const *void, buf.length as integer,
+            "protobuf.tests.GrowMutableArrOwner", false)
+        test.assert(#dec.nums == 96 and dec.nums[1] == -293 and dec.nums[96] == 372)
+      end
+      -- (2) Mutable owned int64_t[] replaced & collected mid-grow
+      do
+        const top = ffi.lua_gettop(L)
+        defer ffi.lua_settop(L, top)
+        const oracle: {value: value} = {}
+        gc.weak(oracle)
+        const box = GrowOwnerBox(make_i64_owner(oracle))
+        const cb: value = function ()
+          const cur: GrowMutableOwnedI64Owner = box.owner
+          cur.raw = foreign int64_t.new_array(1)
+          box.owner = nil
+          churn_and_collect()
+        end
+        ffi.lua_pushtvalue(L, cb)
+        const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
+        ctx.L = L; ctx.callback_stack_idx = ffi.lua_gettop(L); ctx.mode = 4; ctx.fired = 0
+        const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+        ffi.titan_protobuf_buf_init(buf, nil, 0, 0, ctx as foreign *void, mutate_source_on_grow)
+        defer ffi.titan_protobuf_buf_free_heap(buf)
+        invoke_serialize(buf, box.owner, entry_mode)
+        test.assert(ctx.fired == 1)
+        gc.collect(); gc.collect()
+        test.assert(oracle[1] == nil, "test held an external strong ref to original raw_i64")
+        const dec: GrowMutableOwnedI64Owner = protobuf.deserialize_nominal_buffer(
+            buf.data as foreign const *void, buf.length as integer,
+            "protobuf.tests.GrowMutableOwnedI64Owner", false)
+        test.assert(#dec.raw == 96 and (dec.raw[0] as integer) == -4500000
+            and (dec.raw[95] as integer) == 5000000)
+      end
+      -- (3) Mutable owned double[] replaced & collected mid-grow
+      do
+        const top = ffi.lua_gettop(L)
+        defer ffi.lua_settop(L, top)
+        const oracle: {value: value} = {}
+        gc.weak(oracle)
+        const box = GrowOwnerBox(make_dbl_owner(oracle))
+        const cb: value = function ()
+          const cur: GrowMutableOwnedDblOwner = box.owner
+          cur.raw = foreign double.new_array(1)
+          box.owner = nil
+          churn_and_collect()
+        end
+        ffi.lua_pushtvalue(L, cb)
+        const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
+        ctx.L = L; ctx.callback_stack_idx = ffi.lua_gettop(L); ctx.mode = 4; ctx.fired = 0
+        const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+        ffi.titan_protobuf_buf_init(buf, nil, 0, 0, ctx as foreign *void, mutate_source_on_grow)
+        defer ffi.titan_protobuf_buf_free_heap(buf)
+        invoke_serialize(buf, box.owner, entry_mode)
+        test.assert(ctx.fired == 1)
+        gc.collect(); gc.collect()
+        test.assert(oracle[1] == nil, "test held an external strong ref to original raw_dbl")
+        const dec: GrowMutableOwnedDblOwner = protobuf.deserialize_nominal_buffer(
+            buf.data as foreign const *void, buf.length as integer,
+            "protobuf.tests.GrowMutableOwnedDblOwner", false)
+        test.assert(#dec.raw == 64 and (dec.raw[0] as float) == -7.5
+            and (dec.raw[63] as float) == 8.25)
+      end
+      -- (4) Mutable C-only child holding embedded foreign int32_t[4] replaced & collected mid-grow
+      do
+        const top = ffi.lua_gettop(L)
+        defer ffi.lua_settop(L, top)
+        const oracle: {value: value} = {}
+        gc.weak(oracle)
+        const box = GrowOwnerBox(make_child_owner(oracle))
+        const cb: value = function ()
+          const cur: GrowMutableChildOwner = box.owner
+          cur.child = GrowFixedOnly(foreign int32_t.new_array(4))
+          box.owner = nil
+          churn_and_collect()
+        end
+        ffi.lua_pushtvalue(L, cb)
+        const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
+        ctx.L = L; ctx.callback_stack_idx = ffi.lua_gettop(L); ctx.mode = 4; ctx.fired = 0
+        const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+        ffi.titan_protobuf_buf_init(buf, nil, 0, 0, ctx as foreign *void, mutate_source_on_grow)
+        defer ffi.titan_protobuf_buf_free_heap(buf)
+        invoke_serialize(buf, box.owner, entry_mode)
+        test.assert(ctx.fired == 1)
+        gc.collect(); gc.collect()
+        test.assert(oracle[1] == nil, "test held an external strong ref to original child")
+        const dec: GrowMutableChildOwner = protobuf.deserialize_nominal_buffer(
+            buf.data as foreign const *void, buf.length as integer,
+            "protobuf.tests.GrowMutableChildOwner", false)
+        test.assert((dec.child.row[0] as integer) == -111111
+            and (dec.child.row[3] as integer) == 444444)
+      end
     end)
   end
 end

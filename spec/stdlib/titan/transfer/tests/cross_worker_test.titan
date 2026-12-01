@@ -985,5 +985,136 @@ function test_cross_worker_wire_policies(context: test.Context)
     end
     test.assert(cw_string.find(slot_depth_err, TRANSFER_DEPTH_ERROR, 1) ~= nil,
         "empty legacy Slot at depth 128 was not rejected by cross-worker preflight: " .. slot_depth_err)
+
+    -- (6) WW-2: Existing corrupt builtin registry entry rejects in Phase 1 BEFORE
+    -- sibling CwAllowedHandle is claimed (both non-table and missing TITAN_MT_PAYLOAD),
+    -- and an absent builtin entry suffers ZERO registry insertion on failing Phase 1!
+    const set_registry_key = function (key: string, val: value)
+      const top = ffi.lua_gettop(L)
+      defer ffi.lua_settop(L, top)
+      test.assert(ffi.lua_checkstack(L, 3) ~= 0)
+      ffi.lua_pushlstring(L, key, #key as foreign size_t)
+      ffi.lua_pushtvalue(L, val)
+      ffi.lua_rawset(L, ffi.LUA_REGISTRYINDEX)
+    end
+    const get_registry_key = function (key: string): value
+      const top = ffi.lua_gettop(L)
+      defer ffi.lua_settop(L, top)
+      test.assert(ffi.lua_checkstack(L, 2) ~= 0)
+      ffi.lua_pushlstring(L, key, #key as foreign size_t)
+      ffi.lua_rawget(L, ffi.LUA_REGISTRYINDEX)
+      return ffi.lua_totvalue(L, -1) as value
+    end
+    const set_mt_payload = function (key: string, val: value)
+      const top = ffi.lua_gettop(L)
+      defer ffi.lua_settop(L, top)
+      test.assert(ffi.lua_checkstack(L, 3) ~= 0)
+      ffi.lua_pushlstring(L, key, #key as foreign size_t)
+      test.assert(ffi.lua_rawget(L, ffi.LUA_REGISTRYINDEX) == ffi.LUA_TTABLE)
+      ffi.lua_pushtvalue(L, val)
+      ffi.lua_rawsetp(L, -2, ffi.TITAN_MT_PAYLOAD)
+    end
+    const get_mt_payload = function (key: string): integer
+      const top = ffi.lua_gettop(L)
+      defer ffi.lua_settop(L, top)
+      test.assert(ffi.lua_checkstack(L, 3) ~= 0)
+      ffi.lua_pushlstring(L, key, #key as foreign size_t)
+      test.assert(ffi.lua_rawget(L, ffi.LUA_REGISTRYINDEX) == ffi.LUA_TTABLE)
+      ffi.lua_rawgetp(L, -1, ffi.TITAN_MT_PAYLOAD)
+      return ffi.lua_tointegerx(L, -1, nil) as integer
+    end
+    const short_key = "Titan owned C owned short[] metatable"
+    do
+      const saved_short = get_registry_key(short_key)
+      defer set_registry_key(short_key, saved_short)
+      -- (6a) Non-table entry at builtin short[] key -> rejected in Phase 1 before claim!
+      set_registry_key(short_key, 999)
+      local raw_nt = transfer.encode_message(CwHandleAndPolicyBox(
+          CwAllowedHandle(inner_cell as foreign *void),
+          transfer.TransferValue.is_owned_foreign_array("\18\5short\32\1", "")))
+      defer transfer.discard_message(raw_nt)
+      test.assert(inner_cell[0] == 2)
+      local nt_err = ""
+      do
+        transfer.decode_cross_worker_message(raw_nt)
+      catch
+        if error is string then nt_err = error end
+      end
+      test.assert(raw_nt == nil and inner_cell[0] == 1
+          and cw_string.find(nt_err, "invalid Titan owned C metatable registry entry", 1) ~= nil,
+          "non-table builtin entry leaked sibling or missed Phase 1 check: " .. nt_err)
+    end
+    -- (6b) Existing bool[] table with missing TITAN_MT_PAYLOAD -> BOTH dynamic AND
+    -- static CwHandleAndOwnedBool reject in Phase 1 BEFORE claiming sibling handle!
+    const _ensure_bool_mt: owned bool[] = foreign bool.new_array(0)
+    test.assert(#_ensure_bool_mt == 0)
+    const bool_key = "Titan owned C owned bool[] metatable"
+    do
+      const saved_bool_sz = get_mt_payload(bool_key)
+      test.assert(saved_bool_sz > 0)
+      defer set_mt_payload(bool_key, saved_bool_sz)
+      set_mt_payload(bool_key, nil)
+      -- Dynamic owned bool[] with empty well-formed wire:
+      local raw_bd = transfer.encode_message(CwHandleAndPolicyBox(
+          CwAllowedHandle(inner_cell as foreign *void),
+          transfer.TransferValue.is_owned_foreign_array("\18\4bool\32\2", "")))
+      defer transfer.discard_message(raw_bd)
+      test.assert(inner_cell[0] == 2)
+      local bd_err = ""
+      do
+        transfer.decode_cross_worker_message(raw_bd)
+      catch
+        if error is string then bd_err = error end
+      end
+      test.assert(raw_bd == nil and inner_cell[0] == 1
+          and cw_string.find(bd_err, "invalid Titan owned C metatable registry entry", 1) ~= nil,
+          "missing-payload dynamic builtin leaked sibling: " .. bd_err)
+      -- Static CwHandleAndOwnedBool with empty well-formed wire:
+      const empty_static_bool_rec = cw_protobuf.serialize_fields({
+        cw_reflect.Type.is_string(),
+        cw_reflect.Type.is_string(),
+      }, idx0, "")
+      local raw_bs = transfer.encode_message(CwHandleAndPolicyBox(
+          CwAllowedHandle(inner_cell as foreign *void),
+          transfer.TransferValue.is_record("transfer.tests",
+              "transfer.tests.CwHandleAndOwnedBool", empty_static_bool_rec)))
+      defer transfer.discard_message(raw_bs)
+      test.assert(inner_cell[0] == 2)
+      local bs_err = ""
+      do
+        transfer.decode_cross_worker_message(raw_bs)
+      catch
+        if error is string then bs_err = error end
+      end
+      test.assert(raw_bs == nil and inner_cell[0] == 1
+          and cw_string.find(bs_err, "invalid Titan owned C metatable registry entry", 1) ~= nil,
+          "missing-payload static builtin leaked sibling: " .. bs_err)
+    end
+    -- (6c) Absent builtin key ("signed char") failing Phase-1 wire leaves key ABSENT in registry!
+    const schar_key = "Titan owned C owned signed char[] metatable"
+    do
+      const top = ffi.lua_gettop(L)
+      defer ffi.lua_settop(L, top)
+      test.assert(ffi.lua_checkstack(L, 3) ~= 0)
+      ffi.lua_pushlstring(L, schar_key, #schar_key as foreign size_t)
+      const was_absent = ffi.lua_rawget(L, ffi.LUA_REGISTRYINDEX) == ffi.LUA_TNIL
+      ffi.lua_settop(L, top)
+      if was_absent then
+        local raw_sc = transfer.encode_message(CwHandleAndPolicyBox(
+            CwAllowedHandle(inner_cell as foreign *void),
+            transfer.TransferValue.is_owned_foreign_array("\18\11signed char\32\1", "\10\1\128")))
+        defer transfer.discard_message(raw_sc)
+        local sc_err = ""
+        do
+          transfer.decode_cross_worker_message(raw_sc)
+        catch
+          if error is string then sc_err = error end
+        end
+        test.assert(raw_sc == nil and inner_cell[0] == 1 and #sc_err > 0)
+        ffi.lua_pushlstring(L, schar_key, #schar_key as foreign size_t)
+        test.assert(ffi.lua_rawget(L, ffi.LUA_REGISTRYINDEX) == ffi.LUA_TNIL,
+            "Phase 1 inserted an absent builtin metatable into LUA_REGISTRYINDEX")
+      end
+    end
   end)
 end

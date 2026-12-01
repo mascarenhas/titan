@@ -51,8 +51,8 @@ local function Encoder:record_value(
   for index = 1, #candidate.type.fields do
     const field = candidate.type.fields[index]
     trace_member(field.name)
-    self:field(buf, field_number(index), candidate:project(index),
-               field.type, depth + 1)
+    const projected: value = candidate:project(index)
+    self:field(buf, field_number(index), projected, field.type, depth + 1)
     trace_leave()
   end
 end
@@ -72,8 +72,8 @@ local function Encoder:union_value(
       for part = 1, #variant.parts do
         const part_type = variant.parts[part]
         trace_member(part_type.name)
-        self:field(buf, field_number(part), candidate:project(part),
-                   part_type.type, depth + 1)
+        const projected: value = candidate:project(part)
+        self:field(buf, field_number(part), projected, part_type.type, depth + 1)
         trace_leave()
       end
       end_nested(buf, mark)
@@ -177,7 +177,7 @@ local function Encoder:owned_foreign_array_field(
     candidate: value,
     element: reflect.Type,
     depth: integer)
-  const declared? = classify_owned_elem_type(element, 0)
+  const declared? = classify_owned_elem_type_decl(element)
   if declared == nil then raise "protobuf: unsupported field type" end
   local _, actual, src_ptr, count = inspect_owned_candidate(
       candidate,
@@ -296,10 +296,12 @@ local function Encoder:record_field(
     self:resource_field(buf, number, candidate, expected.name, codec)
     return
   end
-  const generated = find_field_codec(candidate, expected.name, false)
-  if generated ~= nil then
-    self:generated(buf, generated, number, candidate, depth)
-    return
+  if ffi.titan_protobuf_buf_has_custom_grow(buf) == 0 then
+    const generated = find_field_codec(candidate, expected.name, false)
+    if generated ~= nil then
+      self:generated(buf, generated, number, candidate, depth)
+      return
+    end
   end
   const actual = inspected_record(candidate, expected.name)
   const encode? = trace_checked_hooks(expected)
@@ -315,10 +317,12 @@ end
 local function Encoder:union_field(
     buf: foreign *titan_protobuf_buffer, number: integer,
     candidate: value, expected: reflect.UnionType, depth: integer)
-  const generated = find_field_codec(candidate, expected.name, true)
-  if generated ~= nil then
-    self:generated(buf, generated, number, candidate, depth)
-    return
+  if ffi.titan_protobuf_buf_has_custom_grow(buf) == 0 then
+    const generated = find_field_codec(candidate, expected.name, true)
+    if generated ~= nil then
+      self:generated(buf, generated, number, candidate, depth)
+      return
+    end
   end
   case reflect.inspect(candidate)
   when is_union(actual) then

@@ -41,6 +41,15 @@ union TransferUnion
   present(record: TransferRecord, label: string)
 end
 
+record TransferValueBox
+  const item: value
+end
+
+union TransferValueChoice
+  empty()
+  boxed(item: value)
+end
+
 record PrivateField
   public_field: integer
   local const private_field: integer
