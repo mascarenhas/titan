@@ -794,12 +794,13 @@ end
     it("evaluates sequential cross-contributor const chains in main -> a -> b order", function()
         local folder = fixture.source .. "/constchain"
         fixtures.write(folder .. "/constchain.titan", [[
-local io = import "io"
+foreign import "stdio.h"
 const BASE = 10
 const end = 3
 
 function main(args: {string}): integer
-    io.print(BASE, FROM_MAIN, FROM_A, TOTAL)
+    ffi.printf("%d\t%d\t%d\t%d\n", BASE as foreign int, FROM_MAIN as foreign int,
+        FROM_A as foreign int, TOTAL as foreign int)
     return 0
 end
 ]])

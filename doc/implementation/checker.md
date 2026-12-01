@@ -303,9 +303,11 @@ an error string (`dependency` or `lambda_exposure`, or `nil`) indicating whether
 the expression's value can carry one: a lambda, a bound `Ast.ExpMethodRef` whose
 method is own, an `_*adjustment`/`_*conversion`/`_*adapter` plan containing an
 `interface_implementation` with an own concrete method, an earlier `const`
-carrying `_init_callable_error`, or a value whose type (after unwrapping any
-`Type.Option` layers) is an own record or union with own methods
-(`own_nominal_callable`). The last case is latent: another body, even one that
+carrying `_init_callable_error`, or a value whose type is an own record or union
+with own methods (`own_nominal_callable`; real instances carried through
+`Type.Option` bindings inherit `callable_err` from their inner nominal
+subexpression and `_init_callable_error`, leaving `nil as Own?` and nil-only
+`const` Options callback-free). The last case is latent: another body, even one that
 never runs, can publish an Interface witness, and an imported callee can then
 reach the methods through a dynamic `value` projection. A call's callee
 expression, including a method-call receiver such as an Interface-dispatch

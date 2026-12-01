@@ -145,7 +145,8 @@ which returns `st.current_module_decl` only when `st.initializer_order ~= nil`
 and no top-level value, type alias, foreign alias, or Interface declares `M`.
 
 Lambdas, bound own methods, own Interface implementations, and own
-method-bearing record/union values (including through `Type.Option` wrappers)
+method-bearing record/union values (including when carried through `Type.Option`
+bindings, while nil-only Options stay callback-free)
 may be stored because creating them runs no body; they are rejected where an
 explicit or implicit call evaluated by the initializer could invoke them.
 `initializer_error` returns `(err, callable_err)` and `toplevel_visitor` caches

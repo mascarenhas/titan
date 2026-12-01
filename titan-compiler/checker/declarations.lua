@@ -508,9 +508,6 @@ function initializer_error(root, modname, consumer_is_const)
     local seen_nodes, seen_exposed_nodes, plan_callables = {}, {}, {}
     local nominal_callables = {}
     local function own_nominal_callable(typ)
-        while typ and typ._tag == "Type.Option" do
-            typ = typ.base
-        end
         if not typ or typ._tag ~= "Type.Nominal" then return false end
         local owner = types.registry[typ.fqtn]
         if not owner or (owner._tag ~= "Type.Record"

@@ -4,6 +4,7 @@ local platform = require "titan-compiler.platform"
 local temporary = require "spec.support.temporary"
 
 local generated = {}
+local mapped_dlls = {}
 local serial = 0
 
 local function scoped(text)
@@ -89,14 +90,21 @@ end
 describe("definite assignment for uninitialized locals (code generator)", function()
     before_each(function() serial = serial + 1 end)
     after_each(function()
-        generated["test"] = true
-        for name in pairs(generated) do
+        local to_clean = generated
+        local mapped = mapped_dlls
+        generated = {}
+        mapped_dlls = {}
+        to_clean["test"] = true
+        for name in pairs(to_clean) do
             for _, suffix in ipairs({ ".c", ".o", ".so", ".dll", ".dll.def", ".a",
                 ".ffi.h", ".titan.h", "__entrypoint.c", "__entrypoint.o", ".so.dSYM" }) do
-                remove_tree(name .. suffix)
+                if platform.windows and suffix == ".dll" and mapped[name] then
+                    os.remove(name .. suffix)
+                else
+                    remove_tree(name .. suffix)
+                end
             end
         end
-        generated = {}
     end)
 
     it("executes multi-return destructuring, mixed lists, closures, and all Titan types", function()
@@ -580,6 +588,7 @@ describe("definite assignment for uninitialized locals (code generator)", functi
                 end
             ]])
             generated[scoped("da463_const_provider")] = true
+            mapped_dlls[scoped("da463_const_provider")] = true
             assert.equal(1, #errs)
             assert.match("local variable 's' of non%-assignable C aggregate type", errs[1])
             local holder = types.registry[scoped("da463_const_provider") .. ".Holder"]

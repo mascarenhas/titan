@@ -848,6 +848,24 @@ describe("module initializer dependencies (typechecker)", function()
             end
             assert.truthy(holder_node and holder_node.value._binary_initializer_constructor)
             assert.is_true(imported_holder.main.ast._binary_usage.dep.records.Holder.literal)
+
+            -- Nil-only Option const over an own method-bearing nominal carries no callable.
+            local ok_nil_opt, err_nil_opt, imported_nil_opt = run_checker_modules({
+                dep = [[
+                    record ValueHolder item: value end
+                    function touch(v: value): integer return 1 end
+                ]],
+                main = [[
+                    local dep = import "dep"
+                    record Box n: integer end
+                    function Box:read(): integer return self.n end
+                    const empty: Box? = nil
+                    const kept = dep.ValueHolder(empty)
+                    const touched = dep.touch(empty)
+                ]],
+            }, "main")
+            assert.truthy(ok_nil_opt, err_nil_opt)
+            assert.is_nil(imported_nil_opt.main.ast._binary_usage.dep.records.ValueHolder.literal)
         end)
     end)
 end)
