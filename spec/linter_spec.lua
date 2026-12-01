@@ -686,6 +686,53 @@ function collab_case(k: collab.Kind): integer
 end
 ]==])
 
+fixture("definite_assignment", { "unused-local-binding", "prefer-const-local",
+    "dso-closed-union-case" }, [==[
+local http = import "http"
+
+local function compute(): integer
+  return 1
+end
+
+function da_locals(mode: http.RedirectMode): integer
+  local unused_da: integer --! unused-local-binding
+  local unused_nil: integer? --! unused-local-binding
+  local assigned_once: integer
+  assigned_once = 1
+  local from_case: integer
+  case mode --! dso-closed-union-case
+  when follow() then from_case = 1
+  when error() then from_case = 2
+  when manual() then from_case = 3
+  end
+  local from_else: integer
+  case mode
+  when follow() then from_else = 1
+  when error() then from_else = 2
+  when manual() then from_else = 3
+  else from_else = 4
+  end
+  local from_break: integer
+  while true do
+    case mode --! dso-closed-union-case
+    when follow() then from_break = 1; break
+    when error() then from_break = 2; break
+    when manual() then from_break = 3; break
+    end
+    break
+  end
+  local repeated: integer
+  repeat
+    local unused_body = 1 --! unused-local-binding
+    repeated = compute()
+  catch
+    local unused_catch = 2 --! unused-local-binding
+    repeated = 0
+  until repeated >= 0
+  return assigned_once + from_case + from_else + from_break + repeated
+end
+]==])
+
 fixture("gcs", { "gc-finalizable-non-collectable-arg", "gc-finalizable-captures-target" }, [==[
 local gc = import "gc"
 
@@ -1175,6 +1222,13 @@ describe("driver.lint_modules", function()
                     d.message == "field 'Session.label' of local record 'Session' is never assigned " ..
                     "in this module; consider 'const' (unless a '.titan' source importer or Lua code " ..
                     "assigns it)", d.message)
+            elseif d.rule == "unused-local-binding" and basename(d.file) == "definite_assignment.titan" then
+                if d.message:find("unused_da", 1, true) or d.message:find("unused_nil", 1, true) then
+                    assert.is_nil(d.message:find("its initializer still runs", 1, true), d.message)
+                    assert.matches("is never used; rename it to '_'$", d.message)
+                else
+                    assert.matches("its initializer still runs", d.message, 1, true)
+                end
             end
         end
         for _, rule in ipairs({ "prefer-record-call-shorthand", "unmatched-public-test-signature",

@@ -161,7 +161,7 @@ typefromnode = util.make_visitor({
     ["Ast.TypeQualName"] = function(node, st, errors,
                                         defer_c_enum_carrier)
         completion_qualified_type(node, st, errors)
-        local mod = st:find_symbol(node.module)
+        local mod = st:resolve_current_module_qualifier(node.module)
         if mod then node._module_decl = mod end
         if mod and mod._current_module then
             -- The implicit M denotes this module, not a lexical value or

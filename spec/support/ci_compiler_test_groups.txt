@@ -83,6 +83,7 @@ compiler spec/checker/const_values_spec.lua 0.508 5.418 0.891
 compiler spec/checker/contextual_value_calls_spec.lua 0.667 6.962 2.234
 compiler spec/checker/declaration_order_spec.lua 0.400 5.502 19.468
 compiler spec/checker/defer_spec.lua 0.498 7.763 0.812
+compiler spec/checker/definite_assignment_spec.lua 0.971 - 0.971
 compiler spec/checker/dense_arrays_spec.lua 0.684 7.052 1.500
 compiler spec/checker/error_handling_spec.lua 0.417 4.134 1.000
 compiler spec/checker/first_class_functions_spec.lua 0.479 6.155 1.281
@@ -153,6 +154,8 @@ stdlib spec/coder/compiler_build_scenarios_spec.lua 1.000 115.379 615.625
 compiler spec/coder/const_values_spec.lua 1.177 6.224 12.610
 compiler spec/coder/contextual_value_calls_spec.lua 2.592 7.007 8.422
 compiler spec/coder/coverage_attribution_spec.lua 1.531 9.242 6.390
+compiler spec/coder/declaration_order_spec.lua 0.825 - 0.825
+compiler spec/coder/definite_assignment_spec.lua 3.285 - 3.285
 compiler spec/coder/defer_spec.lua 1.543 6.407 5.328
 compiler spec/coder/dense_arrays_spec.lua 6.434 20.570 36.906
 stdlib spec/coder/documentation_spec.lua 0.749 1.215 3.531

@@ -82,6 +82,7 @@ function checkfuncbody(node, st, errors, opts)
         node = node,
         module_initializer = opts.module_initializer and st.modname or nil,
     }
+    da_init_frame(frame)
     table.insert(func_stack, frame)
     -- Synthesized constructors contain only member initializers, so they have
     -- no source body that can refer to the L/M builtins. Their parameter names
@@ -480,6 +481,7 @@ end
 
 local function initializer_own_declaration(decl, modname)
     if not decl or decl._foreign_namespace then return false end
+    if decl._current_module then return true end
     local tag = decl._tag
     if tag == "Ast.TopLevelVar" or tag == "Ast.TopLevelFunc"
        or tag == "Ast.TopLevelForeignFunc"
@@ -498,12 +500,17 @@ end
 
 -- Initialization safety is a dependency rule, not constant folding. Follow the
 -- existing expression/variable shapes without entering declaration backrefs.
-function initializer_error(root, modname)
+function initializer_error(root, modname, consumer_is_const)
     local dependency =
         "module variable initializer cannot reference this module's variables, functions, or methods"
+    local lambda_exposure =
+        "module variable initializer cannot expose an anonymous function to a call"
     local seen_nodes, seen_exposed_nodes, plan_callables = {}, {}, {}
     local nominal_callables = {}
     local function own_nominal_callable(typ)
+        while typ and typ._tag == "Type.Option" do
+            typ = typ.base
+        end
         if not typ or typ._tag ~= "Type.Nominal" then return false end
         local owner = types.registry[typ.fqtn]
         if not owner or (owner._tag ~= "Type.Record"
@@ -604,26 +611,26 @@ function initializer_error(root, modname)
 
     local visit
     local function visit_list(exps, call_exposed)
-        local has_callable = false
+        local callable_err = nil
         for _, exp in ipairs(exps) do
             local err, child_callable = visit(exp, call_exposed)
             if err then return err end
-            has_callable = has_callable or child_callable
+            callable_err = callable_err or child_callable
         end
-        return nil, has_callable
+        return nil, callable_err
     end
     visit = function(node, call_exposed, constructor)
-        if not node then return nil, false end
+        if not node then return nil, nil end
         -- Shared projections must retain both exposure and stored-callable
         -- facts. Only completed visits are memoized; errors are never cached
         -- as success, and the direct-callee exemption is not a value use.
         local seen = call_exposed and seen_exposed_nodes or seen_nodes
         if not constructor and seen[node] ~= nil then
-            return nil, seen[node]
+            return nil, seen[node] or nil
         end
         -- A bare own nominal can reach a concrete method through a dynamic
         -- Interface witness published by another (even unexecuted) body.
-        local has_callable = own_nominal_callable(node._type)
+        local callable_err = own_nominal_callable(node._type) and dependency or nil
         -- Use binary_collect_usage's selective plan convention. AST argument
         -- expressions are mirrored in the ordinary children, not followed
         -- through plan backrefs. An `is` proof constructs no wrapper.
@@ -633,14 +640,16 @@ function initializer_error(root, modname)
                    and key ~= "_arg_adjustment" and key ~= "_generic_arg_adjustment"
                    and (key:match("adjustment$") or key:match("conversion$")
                         or key:match("adapter$")) then
-                    has_callable = own_plan_callable(child) or has_callable
+                    if own_plan_callable(child) then
+                        callable_err = callable_err or dependency
+                    end
                 end
             end
         end
-        if call_exposed and has_callable then return dependency end
+        if call_exposed and callable_err then return callable_err end
 
         local tag = node._tag
-        local err, child_callable = nil, false
+        local err, child_callable = nil, nil
         if tag == "Ast.ExpNil" or tag == "Ast.ExpBool"
            or tag == "Ast.ExpInteger" or tag == "Ast.ExpFloat"
            or tag == "Ast.ExpString" or tag == "Ast.ExpForeignType" then
@@ -651,11 +660,11 @@ function initializer_error(root, modname)
                 if type(field.name) == "table" then
                     err, child_callable = visit(field.name, call_exposed)
                     if err then return err end
-                    has_callable = has_callable or child_callable
+                    callable_err = callable_err or child_callable
                 end
                 err, child_callable = visit(field.exp, call_exposed)
                 if err then return err end
-                has_callable = has_callable or child_callable
+                callable_err = callable_err or child_callable
             end
 
         elseif tag == "Ast.ExpCall" then
@@ -665,8 +674,8 @@ function initializer_error(root, modname)
             end
             local generated = isconstructor(node.exp)
             local expose_args = call_exposed or not generated
-            local argument_callable = own_plan_callable(node._arg_adjustment)
-            if expose_args and argument_callable then return dependency end
+            local arg_plan_err = own_plan_callable(node._arg_adjustment) and dependency or nil
+            if expose_args and arg_plan_err then return arg_plan_err end
             -- The callee expression (including an Interface receiver) is an
             -- invoking position independently of the result's destination.
             err = visit(node.exp, true, generated)
@@ -678,7 +687,7 @@ function initializer_error(root, modname)
             if err then return err end
             if generated then
                 local nominal = node._nominal_constructor
-                argument_callable = false
+                local argument_callable = nil
                 if nominal then
                     local fixed = node._arg_adjustment
                         and node._arg_adjustment.fixed
@@ -693,13 +702,21 @@ function initializer_error(root, modname)
                         node._binary_initializer_constructor = true
                     end
                 end
-                has_callable = has_callable or argument_callable
+                callable_err = callable_err or argument_callable
             end
 
         elseif tag == "Ast.ExpVar" then
             local var = node.var
-            if not constructor
-               and initializer_own_declaration(var._decl, modname) then
+            local decl = var._decl
+            if consumer_is_const and not constructor
+               and decl and decl._tag == "Ast.TopLevelVar"
+               and decl.isconst and not decl._initializerless_const then
+                child_callable = decl._init_callable_error
+                if call_exposed and child_callable then
+                    return child_callable
+                end
+            elseif not constructor
+               and initializer_own_declaration(decl, modname) then
                 return dependency
             elseif var._tag == "Ast.VarDot" then
                 err, child_callable = visit(var.exp, call_exposed)
@@ -707,79 +724,81 @@ function initializer_error(root, modname)
                 local exposed = call_exposed or map_receiver_exposed(var.exp1)
                 err, child_callable = visit(var.exp1, exposed)
                 if err then return err end
-                has_callable = has_callable or child_callable
+                callable_err = callable_err or child_callable
                 err, child_callable = visit(var.exp2, exposed)
             else
                 assert(var._tag == "Ast.VarName")
             end
-            has_callable = has_callable or child_callable
+            callable_err = callable_err or child_callable
 
         elseif tag == "Ast.ExpConcat" then
             err, child_callable = visit_list(node.exps, call_exposed)
-            has_callable = has_callable or child_callable
+            callable_err = callable_err or child_callable
 
         elseif tag == "Ast.ExpBinop" then
             local exposed = call_exposed or map_equality_exposed(node)
             err, child_callable = visit(node.lhs, exposed)
             if err then return err end
-            has_callable = has_callable or child_callable
+            callable_err = callable_err or child_callable
             err, child_callable = visit(node.rhs, exposed)
-            has_callable = has_callable or child_callable
+            callable_err = callable_err or child_callable
 
         elseif tag == "Ast.ExpAdjust" and node._adjusted_spread then
-            err = visit(node._adjusted_spread, call_exposed)
+            err, child_callable = visit(node._adjusted_spread, call_exposed)
             if err then return err end
+            callable_err = callable_err or child_callable
             err, child_callable = visit(node.exp, call_exposed)
-            has_callable = has_callable or child_callable
+            callable_err = callable_err or child_callable
 
         elseif tag == "Ast.ExpUnop" then
             local exposed = call_exposed
                 or (node.op == "#" and not node._c_operator
                     and map_receiver_exposed(node.exp))
             err, child_callable = visit(node.exp, exposed)
-            has_callable = has_callable or child_callable
+            callable_err = callable_err or child_callable
 
         elseif tag == "Ast.ExpCast" or tag == "Ast.ExpIs" or tag == "Ast.ExpAdjust"
                or tag == "Ast.ExpExtra" or tag == "Ast.ExpDotsIndex" then
             err, child_callable = visit(node.exp, call_exposed)
             if err then return err end
-            has_callable = has_callable or child_callable
+            callable_err = callable_err or child_callable
             if node.length then
                 err, child_callable = visit(node.length, call_exposed)
-                has_callable = has_callable or child_callable
+                callable_err = callable_err or child_callable
             end
 
         elseif tag == "Ast.ExpFunction" then
             if call_exposed then
-                return "module variable initializer cannot expose an anonymous function to a call"
+                return lambda_exposure
             end
-            has_callable = true
+            callable_err = callable_err or lambda_exposure
 
         elseif tag == "Ast.ExpMethodRef" then
-            has_callable = initializer_own_declaration(node._decl, modname)
-                or initializer_own_declaration(node._method, modname)
-                or has_callable
-            if call_exposed and has_callable then return dependency end
+            if initializer_own_declaration(node._decl, modname)
+               or initializer_own_declaration(node._method, modname) then
+                callable_err = callable_err or dependency
+            end
+            if call_exposed and callable_err then return callable_err end
             err, child_callable = visit(node.exp, call_exposed)
-            has_callable = has_callable or child_callable
+            callable_err = callable_err or child_callable
 
         elseif tag == "Ast.ExpSubset" or tag == "Ast.ExpSpread" then
             local exposed = call_exposed
                 or (node._spread_kind == "map" and map_receiver_exposed(node.exp))
             err, child_callable = visit(node.exp, exposed)
             if err then return err end
-            has_callable = has_callable or child_callable
+            callable_err = callable_err or child_callable
             err = visit(node.first, call_exposed)
             if err then return err end
             err = visit(node.last, call_exposed)
 
         elseif tag == "Ast.ExpSpreadIndex" then
             err, child_callable = visit(node.spread, call_exposed)
-            has_callable = has_callable or child_callable
+            callable_err = callable_err or child_callable
 
         elseif tag == "Ast.ExpUnionInit" then
             err, child_callable = visit_list(node.values, call_exposed)
-            has_callable = has_callable or child_callable
+            callable_err = callable_err or child_callable
 
         elseif tag ~= "Ast.ExpDots" and tag ~= "Ast.ExpDotsLen" then
             error("invalid module initializer expression " .. tostring(tag))
@@ -794,13 +813,13 @@ function initializer_error(root, modname)
            and (result_tag == "Type.Nil" or result_tag == "Type.Boolean"
                 or result_tag == "Type.Integer" or result_tag == "Type.Float"
                 or result_tag == "Type.String") then
-            has_callable = false
+            callable_err = nil
         end
-        if not constructor then seen[node] = has_callable and true or false end
-        return nil, has_callable
+        if not constructor then seen[node] = callable_err or false end
+        return nil, callable_err
     end
-    local err = visit(root, false)
-    return err
+    local err, callable_err = visit(root, false)
+    return err, callable_err
 end
 
 -- Return the name given the toplevel node
@@ -1104,7 +1123,9 @@ toplevel_visitor = util.make_visitor({
         -- generated setter rejects every attempted Lua write.
         node._lua_write_dynamic_plan =
             maybe3.from_optional(types.dynamic_coercion(node._type))
-        local err = initializer_error(node.value, st.modname)
+        local init_const = node.isconst and not node._initializerless_const
+        local err, callable_err = initializer_error(node.value, st.modname, init_const)
+        node._init_callable_error = (err == nil) and callable_err or nil
         if err then
             checker.typeerror(errors, node.value.loc, "%s", err)
         end

@@ -2027,9 +2027,9 @@ function codelambdadec(tlcontext, node)
 end
 
 function codevardec(ctx, initvars, switch_get, switch_set, gvar_map, node)
-    local cstats, cexp = codeexp(ctx, node.value)
     node._slot = render("&_mod->uv[$INDEX].uv",
         { INDEX = c_integer_literal(node._upvalue) })
+    local cstats, cexp = codeexp(ctx, node.value)
     table.insert(initvars, coverage_region(node, render([[
         $CSTATS
         {

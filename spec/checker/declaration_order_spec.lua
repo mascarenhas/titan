@@ -377,7 +377,7 @@ describe("module initializer dependencies (typechecker)", function()
 
     local dependencies = {
         {"an earlier variable", [[local bad = seed]]},
-        {"a const variable", [[const bad = fixed]]},
+        {"a const variable from a mutable initializer", [[local bad = fixed]]},
         {"a nested variable", [[local bad = {seed + 1}]]},
         {"a map key", [[local bad: {integer: integer} = {[seed] = 1}]]},
         {"a cast operand", [[local bad = seed as float]]},
@@ -635,6 +635,220 @@ describe("module initializer dependencies (typechecker)", function()
         assert.falsy(ok)
         assert.match("member 'read' not found", err)
         assert.match("member 'secret' not found", err)
+    end)
+
+    describe("sequential same-module const reads", function()
+        it("accepts chains, diamond DAGs, M.name, keyword members, and constructors", function()
+            assert_check([[
+                record Box
+                    n: integer
+                end
+                union Choice
+                    item(integer)
+                end
+                const base = 10
+                local const half = base // 2
+                const end = 2
+                const via_m = M.base + M.half + M.end * 2
+                const diamond = base + half + via_m
+                const arr: const {integer} = { base, half, diamond }
+                const map: {string: integer} = { ["k"] = M.end }
+                const imap: {integer: integer} = { [1] = M.end }
+                const looked_up: integer = map["k"]
+                const same_map = map == map
+                const map_len = #imap
+                const boxed: M.Box = M.Box(diamond)
+                const unboxed = boxed.n
+                const tagged = Choice.item(unboxed)
+            ]])
+        end)
+
+        it("preserves M when declared as a type alias or import", function()
+            assert_check([[
+                record Box
+                    n: integer
+                end
+                type M = Box
+                const a = M.new(1)
+                const b = M(2)
+            ]])
+
+            local ok, err = run_checker_modules({
+                dep = [[ const answer = 7 ]],
+                main = [[
+                    local M = import "dep"
+                    const value = M.answer
+                ]],
+            }, "main")
+            assert.truthy(ok, err)
+
+            ok, err = run_checker_modules({
+                dep = [[ const answer = 7 ]],
+                main = [[
+                    const early = 1
+                    const bad = M.early
+                    local M = import "dep"
+                ]],
+            }, "main")
+            assert.falsy(ok)
+            assert.match("variable 'M' not declared", err)
+        end)
+
+        it("rejects self, forward, initializer-less const, mutable, and bare M references", function()
+            assert_error("variable 'self_ref' not declared", [[
+                const self_ref = self_ref
+            ]])
+            assert_error("variable 'self_ref' not declared", [[
+                const self_ref = M.self_ref
+            ]])
+            assert_error("variable 'later' not declared", [[
+                const first = later
+                const later = 1
+            ]])
+            assert_error("variable 'later' not declared", [[
+                const first = M.later
+                const later = 1
+            ]])
+            assert_error("module variable initializer cannot reference", [[
+                const deferred: integer?
+                const bad = deferred
+            ]])
+            assert_error("module variable initializer cannot reference", [[
+                const deferred: integer?
+                const bad = M.deferred
+            ]])
+            assert_error("module variable initializer cannot reference", [[
+                local mutable = 1
+                const bad = mutable
+            ]])
+            assert_error("module variable initializer cannot reference", [[
+                local mutable = 1
+                const bad = M.mutable
+            ]])
+            assert_error("module variable initializer cannot reference", [[
+                const fixed = 2
+                local bad = M.fixed
+            ]])
+            assert_error("variable 'M' not declared", [[
+                const bad = M
+            ]])
+        end)
+
+        it("propagates call-exposure provenance across const chains in O(1)", function()
+            assert_check([[
+                record Box
+                    n: integer
+                end
+                function Box:read(): integer return self.n end
+                function later(): integer return 1 end
+                const fn1 = function(): integer return later() end
+                const fn2 = fn1
+                const arr = { fn2 }
+                const bound1 = Box(1):read
+                const bound2 = bound1
+                const opt_box: Box? = Box(2)
+                const opt_box2 = opt_box
+                const scalar_num = Box(3).n
+            ]])
+
+            local dep_mod = [[
+                record Holder
+                    cb: function(): integer
+                end
+                function apply(f: function(): integer): integer return f() end
+                function touch(v: value): integer return 1 end
+                function keep(n: integer): integer return n end
+            ]]
+
+            -- Scalar projection clears carried callable provenance.
+            local ok, err = run_checker_modules({
+                dep = dep_mod,
+                main = [[
+                    local dep = import "dep"
+                    record Box n: integer end
+                    function Box:read(): integer return self.n end
+                    const b = Box(5)
+                    const n = b.n
+                    const ok = dep.keep(n)
+                ]],
+            }, "main")
+            assert.truthy(ok, err)
+
+            -- Direct and indirect exposure of carried lambda.
+            local lambda_cases = {
+                [[ const bad = fn2() ]],
+                [[ const bad = dep.apply(fn2) ]],
+                [[ const bad = dep.touch(arr) ]],
+                [[ const bad = #cb_imap ]],
+                [[ const bad = cb_map["f"] ]],
+                [[ const bad = cb_map == cb_map ]],
+                [[ const bad = {...cb_imap} ]],
+            }
+            for _, tail in ipairs(lambda_cases) do
+                ok, err = run_checker_modules({
+                    dep = dep_mod,
+                    main = [[
+                        local dep = import "dep"
+                        function later(): integer return 1 end
+                        const fn1 = function(): integer return later() end
+                        const fn2 = fn1
+                        const arr = { fn2 }
+                        const cb_map: {string: function(): integer} = { ["f"] = fn2 }
+                        const cb_imap: {integer: function(): integer} = { [1] = fn2 }
+                    ]] .. tail,
+                }, "main")
+                assert.falsy(ok, tail)
+                assert.match("cannot expose an anonymous function to a call", err)
+            end
+
+            -- Exposure of carried own method-bearing nominal (including Option) and bound method.
+            local method_cases = {
+                [[ const bad = dep.touch(bound2) ]],
+                [[ const bad = dep.touch(box2) ]],
+                [[ const bad = dep.touch(opt_box2) ]],
+                [[ const bad = box_map["b"] ]],
+            }
+            for _, tail in ipairs(method_cases) do
+                ok, err = run_checker_modules({
+                    dep = dep_mod,
+                    main = [[
+                        local dep = import "dep"
+                        record Box n: integer end
+                        function Box:read(): integer return self.n end
+                        const bound1 = Box(1):read
+                        const bound2 = bound1
+                        const box1 = Box(2)
+                        const box2 = box1
+                        const opt_box: Box? = box1
+                        const opt_box2 = opt_box
+                        const box_map: {string: Box} = { ["b"] = box2 }
+                    ]] .. tail,
+                }, "main")
+                assert.falsy(ok, tail)
+                assert.match("module variable initializer cannot reference", err)
+            end
+
+            -- Imported generated default constructor stores carried lambda -> stamps binary obligation.
+            local ok_holder, err_holder, imported_holder = run_checker_modules({
+                dep = dep_mod,
+                main = [[
+                    local dep = import "dep"
+                    function later(): integer return 1 end
+                    const fn1 = function(): integer return later() end
+                    const fn2 = fn1
+                    const holder = dep.Holder(fn2)
+                ]],
+            }, "main")
+            assert.truthy(ok_holder, err_holder)
+            local holder_node
+            for _, node in ipairs(imported_holder.main.ast) do
+                if node._tag == "Ast.TopLevelVar" and node.decl.name == "holder" then
+                    holder_node = node
+                end
+            end
+            assert.truthy(holder_node and holder_node.value._binary_initializer_constructor)
+            assert.is_true(imported_holder.main.ast._binary_usage.dep.records.Holder.literal)
+        end)
     end)
 end)
 

@@ -83,24 +83,27 @@ end
 --   boxvar:   name of the `Udata*` C variable to declare
 --   slot: relocation-safe expression for the box's anchor slot
 -- Implementation notes: doc/implementation/values-and-gc.md#3-anchor-fresh-objects-before-the-next-allocation
-function newbox(ctx, typ, boxvar, slot)
+function newbox(ctx, typ, boxvar, slot, predeclared)
+    local decl_prefix = predeclared and "" or "Udata *"
     if is_rawbox(typ) then
         return render([[
-            Udata *$BOXVAR = titan_new_udata_object(L, sizeudata(0, sizeof($CT)));
+            $DECL_PREFIX$BOXVAR = titan_new_udata_object(L, sizeudata(0, sizeof($CT)));
             $BOXVAR->len = sizeof($CT); $BOXVAR->nuvalue = 0; $BOXVAR->metatable = NULL;
             setuvalue(L, $SLOT, $BOXVAR);
         ]], {
+            DECL_PREFIX = decl_prefix,
             BOXVAR = boxvar,
             SLOT = slot,
             CT = ctype(typ),
         })
     else
         return render([[
-            Udata *$BOXVAR = titan_new_udata_object(L, sizeudata(1, 0));
+            $DECL_PREFIX$BOXVAR = titan_new_udata_object(L, sizeudata(1, 0));
             $BOXVAR->len = 0; $BOXVAR->nuvalue = 1; $BOXVAR->metatable = NULL;
             setnilvalue(&$BOXVAR->uv[0].uv);
             setuvalue(L, $SLOT, $BOXVAR);
         ]], {
+            DECL_PREFIX = decl_prefix,
             BOXVAR = boxvar,
             SLOT = slot,
         })
@@ -246,17 +249,24 @@ end
 
 function coderepeat(ctx, node)
     pushd(ctx)
+    push_spillscope(ctx)
     local frame = open_loop(ctx, node)
     local nallocs = ctx.allocations
-    -- In Lua the `until` condition is in the scope of the body, so it may
-    -- reference body-local variables. Code the body's statements INLINE (not
-    -- wrapped in a nested C block) and then the condition, so both share one
-    -- C scope and the body locals' C names are bound and still visible.
-    local cblk = table.concat(codestats(ctx, node.block.stats), "\n")
+    -- For a plain/defer body (`Ast.StatBlock`), the `until` condition shares
+    -- the body's scope, so code its statements inline in one C scope. For
+    -- `repeat ... catch ... until`, `node.block` is an `Ast.StatTry` whose
+    -- body and catch are sibling scopes closed before `until`.
+    local cblk
+    if node.block._tag == "Ast.StatBlock" then
+        cblk = table.concat(codestats(ctx, node.block.stats), "\n")
+    else
+        cblk = codestat(ctx, node.block)
+    end
     local cstats, cexp = codeexp(ctx, node.condition, true)
     nallocs = ctx.allocations - nallocs
     if nallocs > 0 then ctx.uses_base_off = true end
     close_loop(ctx)
+    pop_spillscope(ctx)
     popd(ctx)
     local loopsave = loop_save_lines(frame)
     local condition_begin, condition_end = "", ""
@@ -2702,7 +2712,19 @@ function predeclare_defer_tail(ctx, block)
         for _, stat in ipairs(b.stats) do
             if stat._tag == "Ast.StatDecl" then
                 for _, decl in ipairs(stat.decls) do
-                    if decl._used and not (decl._captured and decl._assigned)
+                    if decl._captured and decl._assigned
+                       and not decl._defer_tail_predeclared then
+                        decl._defer_tail_predeclared = true
+                        decl._box = "_box_" .. localname(ctx, decl.name)
+                        decl._box_slot = newslot(ctx)
+                        table.insert(out, render([[
+                            Udata * volatile $BOX = NULL;
+                            setnilvalue($SLOT);
+                        ]], {
+                            BOX = decl._box,
+                            SLOT = decl._box_slot,
+                        }))
+                    elseif decl._used and not (decl._captured and decl._assigned)
                        and not decl._defer_tail_predeclared then
                         decl._defer_tail_predeclared = true
                         local plan = decl._c_allocation_plan
@@ -2716,11 +2738,14 @@ function predeclare_defer_tail(ctx, block)
                             decl._defer_tail_spill_predeclared = true
                         else
                             decl._cvar = "_local_" .. localname(ctx, decl.name)
-                            if coder._decl_volatile_home(decl)
-                               and types.is_gc(decl._type) then
-                                -- Earlier recovery can visit this zeroed home
-                                -- before its initializer is reached.
+                            if types.is_gc(decl._type)
+                               and (coder._decl_volatile_home(decl)
+                                    or decl_needs_spill(decl)) then
+                                -- Earlier recovery can visit this home or reload
+                                -- its root slot before the declaration executes.
                                 decl._slot = newslot(ctx)
+                                table.insert(out,
+                                    "setnilvalue(" .. decl._slot .. ");")
                             end
                             local init = coder._decl_volatile_home(decl)
                                 and types.is_gc(decl._type)
@@ -2980,10 +3005,10 @@ function coder._codeinitializeddecl(ctx, decl, cstats, cexp)
         -- and anchor the box, then write it with the ordinary barrier.
         local typ = decl._type
         local isgc = types.is_gc(typ)
-        local n = localname(ctx, decl.name)
+        local n = not decl._box and localname(ctx, decl.name) or nil
         local ctmp, tmpname, tmpslot = newtmp(ctx, typ, isgc)
-        decl._box = "_box_" .. n
-        local boxslot = newslot(ctx)
+        decl._box = decl._box or ("_box_" .. n)
+        local boxslot = decl._box_slot or newslot(ctx)
         local anchortmp = tmpslot
             and setslot(typ, tmpslot, tmpname) or ""
         return render([[
@@ -2999,7 +3024,8 @@ function coder._codeinitializeddecl(ctx, decl, cstats, cexp)
             TMPNAME = tmpname,
             CEXP = cexp,
             ANCHORTMP = anchortmp,
-            NEWBOX = newbox(ctx, typ, decl._box, boxslot),
+            NEWBOX = newbox(ctx, typ, decl._box, boxslot,
+                decl._defer_tail_predeclared),
             SETSLOT = box_write(typ, decl._box, tmpname),
         })
     elseif decl._used then
@@ -3016,8 +3042,7 @@ function coder._codeinitializeddecl(ctx, decl, cstats, cexp)
             and "" or spill_decl_zero(ctx, decl)
         local cspillset = spill_update(decl)
         if types.is_gc(typ) then
-            if not (decl._defer_tail_predeclared
-                    and coder._decl_volatile_home(decl)) then
+            if not decl._slot then
                 decl._slot = newslot(ctx)
             end
             cset = render([[
@@ -3051,6 +3076,75 @@ function coder._codeinitializeddecl(ctx, decl, cstats, cexp)
         CSTATS = cstats,
         CEXP = cexp,
     })
+end
+
+-- Materialize a valid C99 nil rvalue for a nil-admitting sibling in a mixed
+-- uninitialized declaration list (e.g. `local n: integer, p: integer?`).
+local function code_nil_rvalue(ctx, typ)
+    if typ._tag == "Type.Nil" then
+        return "", "0"
+    elseif types.resolve_c_typedef(typ)._tag == "Type.CPointer" then
+        return "", foreigncast("0", coder._c_value_type(typ))
+    elseif coder._is_native_option(typ) then
+        return "", "(" .. coder._native_option_ctype(typ) .. "){0}"
+    else
+        local ctmp, tmpname = newtmp(ctx, typ, false)
+        return ctmp .. "\nsetnilvalue(&" .. tmpname .. ");", tmpname
+    end
+end
+
+-- Reserve storage and GC-safe nil tags for a definite-assignment uninitialized
+-- local without publishing an initial value.
+function coder._codeuninitializeddecl(ctx, decl)
+    decl._boxed = decl._captured and decl._assigned
+    if decl._boxed then
+        local typ = decl._type
+        decl._box = decl._box or ("_box_" .. localname(ctx, decl.name))
+        local boxslot = decl._box_slot or newslot(ctx)
+        return newbox(ctx, typ, decl._box, boxslot,
+            decl._defer_tail_predeclared)
+    elseif decl._used then
+        local typ = decl._type
+        if not decl._cvar then
+            decl._cvar = "_local_" .. localname(ctx, decl.name)
+        end
+        local cdecl = ""
+        if coder._decl_volatile_home(decl) and types.is_gc(typ) then
+            if decl._defer_tail_predeclared then
+                if types.is_c_tvalue(typ) then
+                    cdecl = "setnilvalue(&" .. decl._cvar .. ");"
+                else
+                    cdecl = decl._cvar .. " = NULL;"
+                end
+            else
+                cdecl = coder._local_cvardecl(ctx, decl)
+                    .. " = " .. initval(typ) .. ";"
+            end
+        elseif not decl._defer_tail_predeclared then
+            cdecl = coder._local_cvardecl(ctx, decl) .. ";"
+        end
+        local cspilldecl = decl._defer_tail_spill_predeclared
+            and "" or spill_decl_zero(ctx, decl)
+        local cset = ""
+        if types.is_gc(typ) then
+            if not decl._slot then
+                decl._slot = newslot(ctx)
+            end
+            -- Clear any stale TValue left in a reused stack depth by a prior
+            -- sibling block or loop iteration.
+            cset = "setnilvalue(" .. decl._slot .. ");"
+        end
+        return render([[
+            $CDECL
+            $CSPILLDECL
+            $CSET
+        ]], {
+            CDECL = cdecl,
+            CSPILLDECL = cspilldecl,
+            CSET = cset,
+        })
+    end
+    return ""
 end
 
 -- Emit a tag-only switch whose arms live outside the switch. This preserves
@@ -3149,6 +3243,19 @@ end
 function codestat_dispatch(ctx, node)
     local tag = node._tag
     if tag == "Ast.StatDecl" then
+        if node._has_uninitialized then
+            local code = {}
+            for _, decl in ipairs(node.decls) do
+                if decl._uninitialized then
+                    table.insert(code, coder._codeuninitializeddecl(ctx, decl))
+                else
+                    local cstats, cexp = code_nil_rvalue(ctx, decl._type)
+                    table.insert(code, coder._codeinitializeddecl(
+                        ctx, decl, cstats, cexp))
+                end
+            end
+            return table.concat(code, "\n")
+        end
         local has_automatic_allocation = false
         for _, decl in ipairs(node.decls) do
             if decl._c_allocation_plan

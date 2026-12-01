@@ -970,13 +970,38 @@ function coder._spill_address_roots(ctx)
     local roots = {}
     for _, decl in ipairs(ctx.active_spill_decls or {}) do
         if coder._decl_volatile_home(decl) and types.is_gc(decl._type) then
-            table.insert(roots, setslot(decl._type,
-                assert(decl._slot, "mutable GC home has no root"), decl._cvar))
+            local slot = assert(decl._slot, "mutable GC home has no root")
+            if decl._type._tag == "Type.COwned" then
+                table.insert(roots, render([[
+                    do {
+                        Udata *_titan_u = (Udata *)($SRC);
+                        if (_titan_u == NULL) setnilvalue($DST);
+                        else setuvalue(L, $DST, _titan_u);
+                    } while (0);
+                ]], { DST = slot, SRC = decl._cvar }))
+            else
+                table.insert(roots, setslot(decl._type, slot, decl._cvar))
+            end
         end
     end
     if #roots == 0 then return "" end
     return "/* publish mutable GC homes before recovery can collect */\n"
         .. "_base = restorestack(L, _base_off);\n" .. table.concat(roots, "\n")
+end
+
+local function getslot_or_null(typ, dst, src)
+    local tag = typ._tag
+    if tag == "Type.String" then
+        return render("$DST = ttisnil($SRC) ? NULL : tsvalue($SRC)",
+            { DST = dst, SRC = src })
+    elseif tag == "Type.Array" or tag == "Type.Map" then
+        return render("$DST = ttisnil($SRC) ? NULL : hvalue($SRC)",
+            { DST = dst, SRC = src })
+    elseif tag == "Type.Nominal" or tag == "Type.COwned" then
+        return render("$DST = ttisnil($SRC) ? NULL : uvalue($SRC)",
+            { DST = dst, SRC = src })
+    end
+    return getslot(typ, dst, src)
 end
 
 function spill_reload(ctx)
@@ -987,8 +1012,11 @@ function spill_reload(ctx)
         if decl_needs_spill(decl) then
             if types.is_gc(decl._type) then
                 if decl._slot then
-                    table.insert(lines,
-                        getslot(decl._type, decl._cvar, decl._slot) .. ";")
+                    local reload = (decl._uninitialized
+                                    or decl._defer_tail_predeclared)
+                        and getslot_or_null(decl._type, decl._cvar, decl._slot)
+                        or getslot(decl._type, decl._cvar, decl._slot)
+                    table.insert(lines, reload .. ";")
                 end
             elseif decl._spill_cvar then
                 if types.is_c_aggregate(decl._type)

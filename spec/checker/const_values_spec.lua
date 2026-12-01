@@ -56,21 +56,22 @@ describe("const values (typechecker)", function()
         assert.equal("Ast.ExpNil", many.exps[2].exp._tag)
     end)
 
-    it("requires an explicit genuinely nil-bearing omitted local type",
+    it("requires an explicit type for omitted locals while admitting typed uninitialized locals",
     function()
         local errs = check_errs([[
             function bad(): nil
                 local inferred
+                local inferred_opt?
                 local integer_value: integer
                 local boolean_value: boolean
                 return nil
             end
         ]])
-        assert.equal(3, #errs)
+        assert.equal(2, #errs)
         assert.match("without an initializer requires an explicit type",
             errs[1])
-        assert.match("type 'integer' does not accept nil", errs[2])
-        assert.match("type 'boolean' does not accept nil", errs[3])
+        assert.match("without an initializer requires an explicit type",
+            errs[2])
     end)
 
     it("marks every binding in a const local declaration read-only",

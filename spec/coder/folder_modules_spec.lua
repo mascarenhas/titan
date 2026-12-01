@@ -791,6 +791,40 @@ end
         assert.matches("ensemble." .. fixture.host .. ".titan", result.output, 1, true)
     end)
 
+    it("evaluates sequential cross-contributor const chains in main -> a -> b order", function()
+        local folder = fixture.source .. "/constchain"
+        fixtures.write(folder .. "/constchain.titan", [[
+local io = import "io"
+const BASE = 10
+const end = 3
+
+function main(args: {string}): integer
+    io.print(BASE, FROM_MAIN, FROM_A, TOTAL)
+    return 0
+end
+]])
+        fixtures.write(folder .. "/a.titan", [[
+const FROM_MAIN = BASE + M.end * 2
+local const LOCAL_A = FROM_MAIN + 4
+]])
+        fixtures.write(folder .. "/b.titan", [[
+const FROM_A = FROM_MAIN + LOCAL_A
+const TOTAL = M.BASE + M.FROM_A
+]])
+        fixture:compiled({ "-q", "constchain" })
+        local result = fixture:program("constchain", "constchain__main")
+        assert.is_true(result.ok, result.output)
+        assert.equal("10\t16\t36\t46\n", result.output)
+
+        -- Contributor `a.titan` precedes `b.titan` and must not read `b.titan`'s consts.
+        fixtures.write(folder .. "/a.titan", [[
+const FROM_MAIN = FROM_A + 1
+]])
+        result = fixture:compile({ "-q", "constchain" })
+        assert.is_false(result.ok)
+        assert.matches("variable 'FROM_A' not declared", result.output, 1, true)
+    end)
+
     it("source imports select the composition without treating a variant as an importable file", function()
         fixtures.write(fixture.source .. "/ensemble/ensemble." .. fixture.host .. ".titan",
             "local function hidden(): integer return 19 end\n")

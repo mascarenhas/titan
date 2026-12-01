@@ -1365,6 +1365,7 @@ checkexp = util.make_visitor({
         st:open_block(node)
         local _, frame = checkfuncbody(node, st, errors)
         st:close_block()
+        da_check_closure_captures(node.loc, frame.captures, errors)
 
         -- Save the ordered list of enclosing decls this lambda captures, for
         -- codegen (closure-creation pushes + lambda-body upvalue indexing).
