@@ -4019,10 +4019,10 @@ local foreign function in_flight_counting_grow(
 end
 
 local foreign function in_flight_counting_grow_tracked(
-    buf: *titan_protobuf_buffer, min_capacity: size_t): int
+    buf: *titan_protobuf_buffer, _min_capacity: size_t): int
   local dbuf = buf as *titan_protobuf_decorated_buf
   if dbuf.ctx ~= nil then dbuf.ctx.fired = dbuf.ctx.fired + 1 end
-  return ffi.titan_protobuf_heap_grow(buf, min_capacity)
+  return 0
 end
 
 record InFlightGrowHook
@@ -4168,9 +4168,12 @@ function test_in_flight_hook_and_resource_grow_mutation_rejected(context: test.C
     context:run("resource_heap_entry_" .. entry_mode, function (_: test.Context)
       run_case(true, false, entry_mode)
     end)
+    context:run("resource_fixed_entry_" .. entry_mode, function (_: test.Context)
+      run_case(true, true, entry_mode)
+    end)
   end
 
-  -- Also verify mutating to a simple non-ctx grow function fails cleanly.
+  -- Positive control: pre-entry custom grow with a non-mutating hook succeeds.
   context:run("hook_simple_grow_fn", function (_: test.Context)
     const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
     test.assert(protobuf.init_heap_buffer(buf as foreign *void, 0))

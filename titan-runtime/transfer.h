@@ -726,13 +726,9 @@ static inline void titan_codec_put_nominal(lua_State *L, TitanCodecState *state,
     const TitanTransferCodec *codec =
         titan_codec_for_metatable(L, &state->resources, metatable);
     if (codec != NULL) {
-      titan_codec_reserve(L, 1);
-      setobj2s(L, L->top.p, field);
-      L->top.p++;
       int64_t mark = titan_codec_begin(L, state, (int64_t)number * 8 + 2);
       codec->encode(L, state, uvalue(field), path, depth);
       titan_codec_end(L, state, mark);
-      L->top.p--;
       return;
     }
   }
