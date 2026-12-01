@@ -226,11 +226,68 @@ export function portable(description, types = Object.create(null)) {
         try {
           writer.nested(field, path, () => {
             if (kind === 'array') {
-              let length = value.length;
-              while (length && value[length - 1] == null) length--;
-              for (let i = 0; i < length; i++) writer.nested(1, `${path}[${i + 1}]`, () => {
-                if (value[i] != null) encode(writer, 1, type[2], value[i], depth + 1, `${path}[${i + 1}]`);
-              });
+              const rawLen = value.length, snap = new Array(rawLen);
+              let logicalLen = 0;
+              for (let i = 0; i < rawLen; i++) {
+                if (i in value) {
+                  const v = value[i];
+                  if (v != null) { snap[i] = v; logicalLen = i + 1; }
+                }
+              }
+              let packed = false;
+              if (logicalLen > 0) {
+                let elemType = type[2];
+                while (Array.isArray(elemType) && elemType[0] === 'option') elemType = elemType[1];
+                let packedField = 0, packedKind = null;
+                if (elemType === 'boolean' || elemType === 'integer' || elemType === 'float') {
+                  packedField = 3; packedKind = elemType;
+                } else if (elemType === 'value') {
+                  const first = snap[0];
+                  if (typeof first === 'boolean') { packedField = 3; packedKind = 'boolean'; }
+                  else if (typeof first === 'bigint') { packedField = 4; packedKind = 'integer'; }
+                  else if (typeof first === 'number') { packedField = 5; packedKind = 'float'; }
+                }
+                if (packedKind) {
+                  packed = true;
+                  for (let i = 0; i < logicalLen; i++) {
+                    const v = snap[i];
+                    if (v === undefined
+                        || (packedKind === 'boolean' && typeof v !== 'boolean')
+                        || (packedKind === 'integer' && (typeof v !== 'bigint' || v < -(1n << 63n) || v >= 1n << 63n))
+                        || (packedKind === 'float' && typeof v !== 'number')) {
+                      packed = false; break;
+                    }
+                  }
+                  if (packed) {
+                    depthCheck(depth + 1, `${path}[1]`);
+                    if (packedKind === 'float') {
+                      const byteLen = logicalLen * 8;
+                      if (byteLen >= LIMIT) fail(path, 'limit_exceeded', 'message exceeds size limit');
+                      writer.key(packedField, 2, path); writer.varint(BigInt(byteLen), path);
+                      writer.reserve(byteLen, path);
+                      const view = new DataView(writer.bytes.buffer, writer.bytes.byteOffset);
+                      for (let i = 0; i < logicalLen; i++) { view.setFloat64(writer.length, snap[i], true); writer.length += 8; }
+                    } else if (packedKind === 'boolean') {
+                      writer.key(packedField, 2, path); writer.varint(BigInt(logicalLen), path);
+                      writer.reserve(logicalLen, path);
+                      for (let i = 0; i < logicalLen; i++) writer.bytes[writer.length++] = snap[i] ? 1 : 0;
+                    } else {
+                      writer.nested(packedField, path, () => {
+                        for (let i = 0; i < logicalLen; i++) {
+                          const v = snap[i];
+                          writer.varint((v << 1n) ^ (v >> 63n), `${path}[${i + 1}]`);
+                        }
+                      });
+                    }
+                  }
+                }
+              }
+              if (!packed) {
+                for (let i = 0; i < logicalLen; i++) writer.nested(1, `${path}[${i + 1}]`, () => {
+                  depthCheck(depth + 1, `${path}[${i + 1}]`);
+                  if (snap[i] !== undefined) encode(writer, 1, type[2], snap[i], depth + 1, `${path}[${i + 1}]`);
+                });
+              }
               encode(writer, 2, 'boolean', type[1] === 'const' || type[1] === 'maybe' && Object.isFrozen(value), depth, path);
             } else {
               const entry = nominals[type[1]];
@@ -264,8 +321,9 @@ export function portable(description, types = Object.create(null)) {
       case 'bytes': return Uint8Array.prototype.slice.call(value);
       case 'text': try { return text.decode(value); } catch { fail(path, 'invalid_utf8', 'invalid UTF-8 text'); }
       case 'value': {
-        const entries = message(chunks, path), selected = entries.findLast(entry => entry[0] >= 1 && entry[0] <= 6)?.[0];
+        const entries = message(chunks, path), selected = entries.findLast(entry => entry[0] >= 1 && entry[0] <= 7)?.[0];
         if (!selected) return null;
+        if (selected === 7) fail(path, 'non_portable_type', 'owned foreign array is not portable');
         if (selected !== 5) return decode([null, 'boolean', 'integer', 'float', 'bytes', null, ['array', 'maybe', 'value']][selected], matches(entries, selected), depth, path);
         const nominal = message(matches(entries, 5), path);
         decode('bytes', matches(nominal, 1), depth, `${path}[1]`);
@@ -275,11 +333,86 @@ export function portable(description, types = Object.create(null)) {
       }
       case 'array': {
         const entries = message(chunks, path), result = []; let frozen = false, count = 0;
+        let elemType = type[2];
+        while (Array.isArray(elemType) && elemType[0] === 'option') elemType = elemType[1];
+        const readPackedVarint = (bytes, pos, p) => {
+          let val = 0n;
+          for (let i = 0; i < 10; i++) {
+            if (pos === bytes.length) fail(p, 'malformed_wire', 'truncated varint');
+            const byte = bytes[pos++];
+            if (i === 9 && byte > 1) fail(p, 'malformed_wire', 'varint overflow');
+            val |= BigInt(byte & 127) << BigInt(i * 7);
+            if (byte < 128) return [val, pos];
+          }
+          fail(p, 'malformed_wire', 'varint overflow');
+        };
         for (const entry of entries) {
-          if (entry[0] === 1) {
+          const num = entry[0], kindW = entry[1];
+          if (num === 1) {
             const slot = message([entry], `${path}[${++count}]`), fields = matches(slot, 1);
+            depthCheck(depth + 1, `${path}[${count}]`);
             result.push(fields.length ? decode(type[2], fields, depth + 1, `${path}[${count}]`) : null);
-          } else if (entry[0] === 2) frozen = decode('boolean', [entry], depth, path);
+          } else if (num === 2) frozen = decode('boolean', [entry], depth, path);
+          else {
+            let pk = null;
+            if (elemType === 'value') {
+              if (num === 3) pk = 'boolean';
+              else if (num === 4) pk = 'integer';
+              else if (num === 5) pk = 'float';
+            } else if (num === 3 && (elemType === 'boolean' || elemType === 'integer' || elemType === 'float')) {
+              pk = elemType;
+            }
+            if (!pk) continue;
+            if (pk === 'boolean') {
+              if (kindW === 0) {
+                depthCheck(depth + 1, `${path}[${++count}]`);
+                if (entry[2] !== 0n && entry[2] !== 1n) fail(`${path}[${count}]`, 'malformed_wire', 'invalid boolean');
+                result.push(entry[2] === 1n);
+              } else {
+                wire(entry, 2, path);
+                const bytes = entry[2];
+                if (bytes.length > 0) {
+                  depthCheck(depth + 1, `${path}[${count + 1}]`);
+                  for (let pos = 0; pos < bytes.length;) {
+                    let bits; [bits, pos] = readPackedVarint(bytes, pos, `${path}[${count + 1}]`);
+                    if (bits !== 0n && bits !== 1n) fail(`${path}[${count + 1}]`, 'malformed_wire', 'invalid boolean');
+                    count++; result.push(bits === 1n);
+                  }
+                }
+              }
+            } else if (pk === 'integer') {
+              if (kindW === 0) {
+                depthCheck(depth + 1, `${path}[${++count}]`);
+                result.push((entry[2] >> 1n) ^ -(entry[2] & 1n));
+              } else {
+                wire(entry, 2, path);
+                const bytes = entry[2];
+                if (bytes.length > 0) {
+                  depthCheck(depth + 1, `${path}[${count + 1}]`);
+                  for (let pos = 0; pos < bytes.length;) {
+                    let bits; [bits, pos] = readPackedVarint(bytes, pos, `${path}[${count + 1}]`);
+                    count++; result.push((bits >> 1n) ^ -(bits & 1n));
+                  }
+                }
+              }
+            } else {
+              if (kindW === 1) {
+                depthCheck(depth + 1, `${path}[${++count}]`);
+                result.push(new DataView(entry[2].buffer, entry[2].byteOffset, 8).getFloat64(0, true));
+              } else {
+                wire(entry, 2, path);
+                const bytes = entry[2];
+                if (bytes.length % 8 !== 0) fail(path, 'malformed_wire', 'truncated field');
+                if (bytes.length > 0) {
+                  depthCheck(depth + 1, `${path}[${count + 1}]`);
+                  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+                  for (let off = 0; off < bytes.length; off += 8) {
+                    count++; result.push(view.getFloat64(off, true));
+                  }
+                }
+              }
+            }
+          }
         }
         while (result.length && result.at(-1) === null) result.pop();
         return type[1] === 'const' || type[1] === 'maybe' && frozen ? Object.freeze(result) : result;

@@ -51,8 +51,8 @@ local function Encoder:record_value(
   for index = 1, #candidate.type.fields do
     const field = candidate.type.fields[index]
     trace_member(field.name)
-    self:field(buf, field_number(index), candidate:project(index),
-               field.type, depth + 1)
+    const projected: value = candidate:project(index)
+    self:field(buf, field_number(index), projected, field.type, depth + 1)
     trace_leave()
   end
 end
@@ -72,8 +72,8 @@ local function Encoder:union_value(
       for part = 1, #variant.parts do
         const part_type = variant.parts[part]
         trace_member(part_type.name)
-        self:field(buf, field_number(part), candidate:project(part),
-                   part_type.type, depth + 1)
+        const projected: value = candidate:project(part)
+        self:field(buf, field_number(part), projected, part_type.type, depth + 1)
         trace_leave()
       end
       end_nested(buf, mark)
@@ -89,6 +89,17 @@ local function Encoder:array(
     element: reflect.Type,
     depth: integer)
   require_depth(depth)
+  if codec_trace == nil then
+    const ak = scalar_array_kind(element)
+    if ak >= 0 then
+      local raw: foreign TValue = candidate
+      if ffi.titan_codec_try_put_packed_array_value(
+          L, buf, raw, ak as foreign int, depth as foreign int,
+          (is_trusted_buffer(buf) and 1 or 0) as foreign int) ~= 0 then
+        return
+      end
+    end
+  end
   self:enter(candidate)
   defer self.active[candidate] = nil
   local entries: const? {value}, is_const_arr: boolean =
@@ -101,6 +112,7 @@ local function Encoder:array(
     end)(candidate)
   for index = 1, #entries do
     trace_index(index)
+    require_depth(depth + 1)
     const item: value = entries[index]
     const slot_mark = begin_nested(buf, 1)
     -- A missing Array slot is legal independently of its element descriptor.
@@ -119,6 +131,38 @@ local function Encoder:foreign_array(
     depth: integer)
   require_depth(depth)
   const entries: const {value} = candidate
+  if codec_trace == nil then
+    local wf, is_signed, _, bits, spelling = c_scalar_wire_info(element)
+    if wf ~= 0 then
+      if #entries == 0 then return end
+      require_depth(depth + 1)
+      const mark = begin_nested(buf, 3)
+      if wf == 1 or wf == 2 then
+        for index = 1, #entries do
+          const num: integer = entries[index]
+          check_integer(num, spelling, is_signed, bits)
+          if wf == 1 then write_varint(buf, zigzag(num))
+          else write_varint(buf, num) end
+        end
+      elseif wf == 3 then
+        for index = 1, #entries do
+          const num: float = entries[index]
+          if ffi.titan_protobuf_buf_write_float32_raw(buf, num) == 0 then
+            raise "protobuf: out of memory"
+          end
+        end
+      else
+        for index = 1, #entries do
+          const num: float = entries[index]
+          if ffi.titan_protobuf_buf_write_double_raw(buf, num) == 0 then
+            raise "protobuf: out of memory"
+          end
+        end
+      end
+      end_nested(buf, mark)
+      return
+    end
+  end
   for index = 1, #entries do
     trace_index(index)
     const slot_mark = begin_nested(buf, 1)
@@ -128,6 +172,60 @@ local function Encoder:foreign_array(
   end
 end
 
+local function Encoder:owned_foreign_array_field(
+    buf: foreign *titan_protobuf_buffer,
+    number: integer,
+    candidate: value,
+    element: reflect.Type,
+    depth: integer)
+  const declared? = classify_owned_elem_type_decl(element)
+  if declared == nil then raise "protobuf: unsupported field type" end
+  local _, actual, src_ptr, count = inspect_owned_candidate(
+      candidate,
+      "protobuf: expected an owned foreign array",
+      "protobuf: unsupported field type")
+  if not owned_meta_exact_match(declared, actual) then
+    raise "protobuf: incompatible owned foreign array type"
+  end
+  const mark = begin_nested(buf, number)
+  if codec_trace ~= nil and count > 0 then
+    trace_index(1)
+    require_depth(depth + 1)
+    trace_leave()
+  end
+  local prof = foreign TitanCodecCProfile.new()
+  fill_c_profile(prof, actual.wire_family, actual)
+  ffi.titan_codec_put_owned_c_data(L, buf, src_ptr, count, prof,
+      1 as foreign int, depth as foreign int,
+      (is_trusted_buffer(buf) and 1 or 0) as foreign int)
+  end_nested(buf, mark)
+end
+
+local function Encoder:dynamic_owned_foreign_array(
+    buf: foreign *titan_protobuf_buffer,
+    candidate: value,
+    depth: integer)
+  require_depth(depth)
+  if self.context is PortableCodec then
+    raise "protobuf: owned foreign array is not portable"
+  end
+  local mt, meta, src_ptr, count = inspect_owned_candidate(
+      candidate,
+      "protobuf: unsupported dynamic value",
+      "protobuf: unsupported dynamic value")
+  const mark = begin_nested(buf, 7)
+  const tmark = begin_nested(buf, 1)
+  encode_owned_c_type_info_to_buf(buf, mt, meta)
+  end_nested(buf, tmark)
+  const dmark = begin_nested(buf, 2)
+  local prof = foreign TitanCodecCProfile.new()
+  fill_c_profile(prof, meta.wire_family, meta)
+  ffi.titan_codec_put_owned_c_data(L, buf, src_ptr, count, prof,
+      1 as foreign int, depth as foreign int,
+      (is_trusted_buffer(buf) and 1 or 0) as foreign int)
+  end_nested(buf, dmark)
+  end_nested(buf, mark)
+end
 local function Encoder:foreign_struct(
     buf: foreign *titan_protobuf_buffer,
     candidate: value,
@@ -188,8 +286,12 @@ local function Encoder:hook_field(
   self:enter(actual.value)
   defer self.active[actual.value] = nil
   if codec_trace ~= nil then return end
+  const saved_grow = buf.grow
   const payload = encode_transfer_payload(
       actual.value, encode, "protobuf: cyclic object graph")
+  if buffer_grow_changed(buf, saved_grow) ~= 0 then
+    raise "protobuf: buffer grow callback changed during encode"
+  end
   write_bytes(buf, number, payload)
 end
 
@@ -201,10 +303,12 @@ local function Encoder:record_field(
     self:resource_field(buf, number, candidate, expected.name, codec)
     return
   end
-  const generated = find_field_codec(candidate, expected.name, false)
-  if generated ~= nil then
-    self:generated(buf, generated, number, candidate, depth)
-    return
+  if is_trusted_buffer(buf) then
+    const generated = find_field_codec(candidate, expected.name, false)
+    if generated ~= nil then
+      self:generated(buf, generated, number, candidate, depth)
+      return
+    end
   end
   const actual = inspected_record(candidate, expected.name)
   const encode? = trace_checked_hooks(expected)
@@ -220,10 +324,12 @@ end
 local function Encoder:union_field(
     buf: foreign *titan_protobuf_buffer, number: integer,
     candidate: value, expected: reflect.UnionType, depth: integer)
-  const generated = find_field_codec(candidate, expected.name, true)
-  if generated ~= nil then
-    self:generated(buf, generated, number, candidate, depth)
-    return
+  if is_trusted_buffer(buf) then
+    const generated = find_field_codec(candidate, expected.name, true)
+    if generated ~= nil then
+      self:generated(buf, generated, number, candidate, depth)
+      return
+    end
   end
   case reflect.inspect(candidate)
   when is_union(actual) then
@@ -339,6 +445,8 @@ local function Encoder:field(
     self:struct_field(buf, number, candidate, structure, depth)
   when is_foreign_array{elem_descriptor, len} then
     self:foreign_array_field(buf, number, candidate, elem_descriptor, len, depth)
+  when is_owned_foreign_array(arr_t) then
+    self:owned_foreign_array_field(buf, number, candidate, arr_t.elem_descriptor, depth)
   else encode_scalar_field(buf, number, candidate, resolved)
   end
 end
@@ -387,6 +495,8 @@ local function Encoder:dynamic(
       const mark = begin_nested(buf, 6)
       self:array(buf, candidate, dynamic_value, depth)
       end_nested(buf, mark)
+    when is_owned_foreign_array() then
+      self:dynamic_owned_foreign_array(buf, candidate, depth)
     else raise "protobuf: unsupported dynamic value"
     end
   end

@@ -430,7 +430,7 @@ union Type
   is_foreign_array(elem_descriptor: Type, len: value, quals: const { string })
   is_foreign_struct(ForeignStructType)
   is_foreign_union(ForeignUnionType)
-  is_foreign_typedef(name: string, target_descriptor: Type, quals: const { string })
+  is_foreign_typedef(name: string, target_descriptor: Type, quals: const { string }, origin: string?)
 end
 
 --- A registered public record, union, or Interface descriptor.
@@ -952,7 +952,8 @@ local function init_hydration_env()
     const t = Type.is_foreign_typedef{
       name = name,
       target_descriptor = target,
-      quals = to_array(quals)
+      quals = to_array(quals),
+      origin = origin
     }
     seen_ctypes[foreign_declaration_key("typedef", origin, name)] = t
     return t
@@ -1097,6 +1098,34 @@ function find_nominal(name: string): NominalType?
   end
   nominal_cache[name] = nom
   return nom
+end
+
+--- Look up an initialized owned foreign array metatable in the Lua registry without importing.
+-- @param registry_key Canonical owned C metatable registry key.
+-- @return Hydrated OwnedForeignArrayType descriptor, or nil when absent or not an owned array.
+-- @usage standard-library-reflect.md#nominal-lookup-and-resolution
+function find_owned_foreign_array(registry_key: string): OwnedForeignArrayType?
+  const top = ffi.lua_gettop(L)
+  defer ffi.lua_settop(L, top)
+  if ffi.lua_checkstack(L, 2) == 0 then
+    raise "cannot reserve stack for owned foreign array lookup"
+  end
+  ffi.lua_pushlstring(L, registry_key, #registry_key as foreign size_t)
+  if ffi.lua_rawget(L, ffi.LUA_REGISTRYINDEX) ~= ffi.LUA_TTABLE then
+    return nil
+  end
+  const mt_val: value = ffi.lua_totvalue(L, -1)
+  const mt: {value: value} = mt_val
+  const brand: integer? = mt[ffi.TITAN_BRAND]
+  if brand == nil or brand ~= (ffi.TITAN_OWNED as integer) then
+    return nil
+  end
+  case get_or_hydrate_from_metatable(mt)
+  when is_owned_foreign_array(arr_t) then
+    return arr_t
+  else
+    return nil
+  end
 end
 
 local function is_titan_closure(cl: foreign *CClosure): boolean

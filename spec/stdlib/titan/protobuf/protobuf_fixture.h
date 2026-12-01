@@ -4,6 +4,12 @@
 /* Use the authoritative raw-buffer collaboration contract, not a layout mirror. */
 #include "../../../../titan/protobuf/native.h"
 typedef int titan_protobuf_row[1 + 2];
+typedef int32_t titan_protobuf_i32_4[4];
+typedef uint16_t titan_protobuf_u16_3[3];
+typedef float titan_protobuf_f32_3[3];
+typedef double titan_protobuf_f64_2[2];
+typedef char titan_protobuf_char_4[4];
+typedef _Bool titan_protobuf_bool_3[3];
 
 typedef struct titan_protobuf_pair {
   int x;
@@ -18,6 +24,21 @@ typedef struct titan_protobuf_packet {
   unsigned int mode : 3;
   signed int offset : 5;
 } titan_protobuf_packet;
+
+typedef struct titan_protobuf_grow_mut_ctx {
+  lua_State *L;
+  int64_t *owned_data;
+  size_t owned_count;
+  int array_stack_idx;
+  int callback_stack_idx;
+  int mode;
+  int fired;
+} titan_protobuf_grow_mut_ctx;
+
+typedef struct titan_protobuf_decorated_buf {
+  titan_protobuf_buffer buf;
+  titan_protobuf_grow_mut_ctx *ctx;
+} titan_protobuf_decorated_buf;
 
 static inline long double titan_protobuf_long_double(void) {
   return 0x1.000000000000001p0L;

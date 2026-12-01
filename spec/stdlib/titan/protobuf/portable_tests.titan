@@ -1008,3 +1008,20 @@ function test_described_union_module_matches_dynamic_nominal_wire(_: test.Contex
   test.assert(string.find(codec:describe(), '"module":"' .. module .. '"', 1) ~= nil)
   test.assert(module == "protobuf.portable_tests")
 end
+
+function test_portable_rejects_owned_foreign_arrays_and_arm_seven(_: test.Context)
+  const arr: owned int[] = foreign int.new_array(2)
+  arr[0] = 1; arr[1] = 2
+  const dynamic = protobuf.portable({reflect.Type.is_value()})
+  expect_error(function() dynamic:encode(arr) end, "owned foreign array is not portable")
+  const arm7 = string.char(10, 4, 58, 2, 10, 0)
+  expect_error(function() dynamic:decode(arm7) end, "owned foreign array is not portable")
+  -- Packed scalar array round-trip through portable codec matches packed golden bytes.
+  const c = protobuf.portable({
+    reflect.Type.is_array(reflect.ArrayTypeConstness.is_mutable(), reflect.Type.is_integer()),
+  })
+  const w = c:encode({0, -1, 1})
+  test.assert(w == string.char(10, 7, 26, 3, 0, 1, 2, 16, 0))
+  const d: {integer} = c:decode(w)
+  test.assert(#d == 3 and d[1] == 0 and d[2] == -1 and d[3] == 1)
+end

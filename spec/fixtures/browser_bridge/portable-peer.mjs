@@ -206,7 +206,11 @@ export async function peerTests(peerURL = new URL('./titan-protobuf.mjs', import
   equal(codec(['integer']).decode(hex('08020804900301')), [2n], 'last scalar and unknown varint');
   equal(codec(['integer']).decode(hex('080299030000000000000000a20302ffffad0300000000')), [1n], 'unknown fixed64, bytes and fixed32');
   equal(codec(['value']).decode(hex('0a0408011002')), [1n], 'last dynamic arm');
-  equal(codec(['value']).decode(hex('0a023801')), [null], 'no recognized dynamic arm');
+  equal(codec(['value']).decode(hex('0a024001')), [null], 'no recognized dynamic arm');
+  rejects(() => codec(['value']).decode(hex('0a023a00')), 'non_portable_type', '$[1]');
+  rejects(() => codec(['value']).decode(hex('0a023801')), 'non_portable_type', '$[1]');
+  equal(codec(['value']).decode(hex('0a043a001002')), [1n], 'arm 7 superseded by scalar arm');
+  rejects(() => codec(['value']).decode(hex('0a0410023a00')), 'non_portable_type', '$[1]');
   equal(codec(['value']).decode(hex('0a0208010a021002')), [1n], 'dynamic messages merge');
   equal(codec([['array', 'maybe', 'integer']]).decode(hex('0a060a02080210000a060a0208041001')), [Object.freeze([1n, 2n])], 'arrays merge and append');
   equal(codec([['array', 'maybe', 'value']]).decode(hex('0a060a020a001000')), [[]], 'empty dynamic slot does not extend length');
@@ -250,5 +254,97 @@ export async function peerTests(peerURL = new URL('./titan-protobuf.mjs', import
   const reserved = codec(reservedFields), reservedBytes = hex('80e20902');
   equal(reserved.encode(...reservedValues), reservedBytes, 'reserved ordinals skipped');
   equal(reserved.decode(reservedBytes), reservedValues, 'reserved ordinal decode');
+
+  // Packed scalar Titan array parity, getter single-read preflight, and wire interop.
+  equal(scalarRound(['array', 'mutable', 'boolean'], [true, false, true]),
+    hex('0a071a030100011000'), 'packed boolean array golden');
+  equal(scalarRound(['array', 'const', 'integer'], Object.freeze([0n, -1n, 1n, -2n, 2n])),
+    hex('0a091a0500010203041001'), 'packed const integer array golden');
+  equal(scalarRound(['array', 'maybe', 'integer'], [0n, 1n]),
+    hex('0a061a0200021000'), 'packed maybe mutable integer array golden');
+  equal(scalarRound(['array', 'maybe', 'integer'], Object.freeze([0n, 1n])),
+    hex('0a061a0200021001'), 'packed maybe frozen integer array golden');
+  equal(scalarRound(['array', 'mutable', ['option', 'integer']], [1n, 2n]),
+    hex('0a061a0202041000'), 'packed dense optional integer array golden');
+  equal(scalarRound(['array', 'mutable', 'float'], [1.5, -0, NaN]),
+    hex('0a1c1a18000000000000f83f0000000000000080000000000000f87f1000'), 'packed float array golden');
+  equal(scalarRound(['array', 'mutable', 'integer'], []),
+    hex('0a021000'), 'empty integer array emits only is_const');
+  equal(scalarRound(['array', 'mutable', 'value'], []),
+    hex('0a021000'), 'empty dynamic array emits only is_const');
+  equal(scalarRound('value', [true, false]),
+    hex('0a0832061a0201001000'), 'dynamic homogeneous bool array uses packed_bool=3');
+  equal(scalarRound('value', [1n, -1n]),
+    hex('0a083206220202011000'), 'dynamic homogeneous int array uses packed_int=4');
+  equal(scalarRound('value', [1.5]),
+    hex('0a0e320c2a08000000000000f83f1000'), 'dynamic homogeneous float array uses packed_float=5');
+  // Sparse holes & mixed dynamic arrays fall back to slot-1 and trim trailing holes.
+  const sparseInts = [1n, , 3n, ,];
+  equal(codec([['array', 'mutable', 'integer']]).decode(codec([['array', 'mutable', 'integer']]).encode(sparseInts)),
+    [[1n, null, 3n]], 'sparse JS array keeps interior hole and trims trailing hole');
+  const mixedDynamic = [1n, 1.5, true];
+  equal(dynamicCodec.decode(dynamicCodec.encode(mixedDynamic)), [mixedDynamic], 'heterogeneous dynamic array round-trip');
+  // Getter-counted single-read array preflight (packed and hole-fallback paths).
+  for (const [label, arrType, items] of [
+    ['packed int', ['array', 'mutable', 'integer'], [10n, 20n, 30n]],
+    ['holed int', ['array', 'mutable', 'integer'], [10n, null, 30n]],
+    ['packed dynamic', 'value', [1.25, 2.5]],
+    ['mixed dynamic', 'value', [1n, 2.5, 'bad' === 'ok']],
+  ]) {
+    const reads = new Array(items.length).fill(0);
+    const holder = new Array(items.length);
+    for (let i = 0; i < items.length; i++) {
+      Object.defineProperty(holder, i, {
+        enumerable: true,
+        get() { reads[i]++; return items[i]; },
+      });
+    }
+    const c = codec([arrType]);
+    const encoded = c.encode(holder);
+    equal(reads, new Array(items.length).fill(1), `single-read getter (${label})`);
+    equal(c.decode(encoded), [items], `single-read roundtrip (${label})`);
+  }
+  // Interleaved legacy slot-1, packed, and proto3 unpacked scalar wire decoding.
+  equal(codec([['array', 'mutable', 'integer']]).decode(
+    hex('0a100a0208021a02040618080a02080a1000')), [[1n, 2n, 3n, 4n, 5n]], 'interleaved slot1+packed+unpacked int');
+  equal(codec([['array', 'mutable', 'boolean']]).decode(
+    hex('0a0a18011a02000118001000')), [[true, false, true, false]], 'interleaved unpacked+packed bool');
+  equal(codec(['value']).decode(
+    hex('0a1432121a01012201022a08000000000000f83f1000')), [[true, 1n, 1.5]], 'dynamic mixed packed 3+4+5');
+  let zeroDepthType = 'integer';
+  let zeroDepthWire = hex('1a001000'); // empty packed field 3 at depth 128
+  for (let i = 0; i < 127; i++) {
+    zeroDepthType = ['array', 'mutable', zeroDepthType];
+    if (i > 0) zeroDepthWire = concat(nested(1, nested(1, zeroDepthWire)), hex('1000'));
+  }
+  equal(codec([zeroDepthType]).decode(nested(1, zeroDepthWire)).length, 1, 'zero-length packed slice accepted at max depth');
+  rejects(() => codec([['array', 'mutable', 'boolean']]).decode(hex('0a051a01021000')), 'malformed_wire');
+  // Non-empty 1-element packed slice AND present empty legacy Slot at depth 128 exceed limit.
+  let oneDepthWire = hex('1a01021000');
+  let emptySlotWire = hex('0a001000');
+  let holedAtMax = [null, 1n];
+  for (let i = 1; i < 127; i++) {
+    oneDepthWire = concat(nested(1, nested(1, oneDepthWire)), hex('1000'));
+    emptySlotWire = concat(nested(1, nested(1, emptySlotWire)), hex('1000'));
+    holedAtMax = [holedAtMax];
+  }
+  rejects(() => codec([zeroDepthType]).decode(nested(1, oneDepthWire)), 'limit_exceeded');
+  rejects(() => codec([zeroDepthType]).decode(nested(1, emptySlotWire)), 'limit_exceeded');
+  rejects(() => codec([zeroDepthType]).encode(holedAtMax), 'limit_exceeded', '$' + '[1]'.repeat(128));
+  for (const [label, target] of [['proxy packed', [5n, 6n, 7n]], ['proxy holed', [5n, null, 7n]]]) {
+    const reads = [0, 0, 0];
+    const proxy = new Proxy(target, {
+      get(t, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/.test(prop)) reads[Number(prop)]++;
+        return Reflect.get(t, prop, receiver);
+      },
+    });
+    const c = codec([['array', 'mutable', 'integer']]);
+    const out = c.decode(c.encode(proxy));
+    equal(reads, [1, 1, 1], `Proxy single-read (${label})`);
+    equal(out, [target], `Proxy roundtrip (${label})`);
+  }
+  rejects(() => codec([['array', 'mutable', 'float']]).decode(hex('0a071a030102031000')), 'malformed_wire');
+  rejects(() => codec([['array', 'mutable', 'integer']]).decode(hex('0a051a01801000')), 'malformed_wire');
   return assertions;
 }

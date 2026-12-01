@@ -625,7 +625,11 @@ function test_transfer_payload_explicit_policies_and_structural_fallback(_contex
   const native: function (...: value): (...: value) =
     transfer_mod.TransferValue.is_function(transfer_test_callback):to_value()
   test.assert(native(23) == 23)
-  transfer_payload_error(function () transfer_mod.TransferValue.from_value({1, 2, 3}) end,
+  const arr_policy = transfer_mod.TransferValue.from_value({1, 2, 3})
+  const arr_copy: {integer} = arr_policy:to_value()
+  test.assert(#arr_copy == 3 and arr_copy[1] == 1 and arr_copy[3] == 3)
+  const bad_map: {string: integer} = {["k"] = 1}
+  transfer_payload_error(function () transfer_mod.TransferValue.from_value(bad_map) end,
                          "unsupported value")
 end
 
@@ -875,14 +879,12 @@ function test_transfer_scalar_and_structural_codec_equivalence(context: test.Con
         transfer_roundtrip_value(null_fn_policy)
       end, "cannot send a NULL Lua C function")
 
-      const owned_arr: owned int[] = foreign int.new_array(2)
+      const owned_ptr: owned *int = foreign int.new()
       const map_val: {string: integer} = {["a"] = 1}
       const lua_fn = make_plain_lua_function()
       const unsupported: {value} = {
-        {1, 2},
-        ({1, 2} as const {integer}),
         map_val,
-        owned_arr,
+        owned_ptr,
         lua_fn,
       }
       for i = 1, #unsupported do
@@ -897,6 +899,14 @@ function test_transfer_scalar_and_structural_codec_equivalence(context: test.Con
           transfer_roundtrip_value(function (): value return bad end)
         end, "transfer: unsupported value")
       end
+      -- Non-primitive counted owned arrays (e.g. pointer elements) remain rejected.
+      const owned_ptrs: owned (*int)[] = foreign (*int).new_array(2)
+      transfer_payload_error(function ()
+        transfer_mod.TransferValue.from_value(owned_ptrs)
+      end, "unsupported owned foreign array type")
+      transfer_payload_error(function ()
+        transfer_roundtrip_value(owned_ptrs)
+      end, "unsupported owned foreign array type")
     end)
 
   context:run("structural-wire-equivalence-and-single-hook-invocation",
@@ -1045,5 +1055,106 @@ function test_transfer_consuming_raw_decode(_context: test.Context)
     caught_empty = true
   end
   test.assert(caught_empty, "raw decoder consumed an empty slot twice")
+end
+
+foreign type TransferTestI64 = long long
+
+function test_transfer_root_and_captured_arrays_and_owned_c_arrays(context: test.Context)
+  context:run("root-and-captured-titan-arrays", function (_: test.Context)
+    const dense_ints = {10, -20, 30}
+    const frozen_floats = {1.5, -0.0, 4.25} as const {float}
+    const holed: {integer} = {7}
+    holed[4] = 9
+    const hooked_arr = {TransferPayloadHookStep("a", false, false),
+                        TransferPayloadHookStep("b", false, false)}
+
+    -- TransferValue round-trip
+    const p_ints = transfer_mod.TransferValue.from_value(dense_ints)
+    case p_ints when is_array() then else raise "expected TransferValue.is_array" end
+    const out_ints: {integer} = p_ints:to_value()
+    test.assert(#out_ints == 3 and out_ints[1] == 10 and out_ints[2] == -20 and out_ints[3] == 30)
+
+    const out_floats: const {float} = transfer_roundtrip_value(frozen_floats)
+    test.assert(#out_floats == 3 and out_floats[1] == 1.5 and (1.0 / out_floats[2]) < 0.0)
+    case transfer_reflect.inspect(out_floats)
+    when is_const_array() then
+    else raise "const root array lost constness"
+    end
+
+    const out_holed: {integer} = transfer_roundtrip_value(holed)
+    test.assert(#out_holed == 4 and out_holed[1] == 7 and out_holed[2] == nil and out_holed[4] == 9)
+
+    -- Hook-bearing elements inside root arrays honor ordinary encode/decode hooks.
+    reset_transfer_hook_state()
+    const out_hooked: {TransferPayloadHookStep} = transfer_roundtrip_value(hooked_arr)
+    test.assert(#out_hooked == 2 and out_hooked[1].label == "a" and out_hooked[2].label == "b")
+    test.assert(#transfer_hook_log == 4)
+
+    -- Resource-bearing root array: rejected standalone via TransferValue.from_value,
+    -- accepted inside encode_message/decode_message scope.
+    const rcell: owned int[] = foreign int.new_array(1)
+    rcell[0] = 1
+    const rprobe = TransferPayloadCustomResourceProbe("ok", rcell as foreign *void)
+    transfer_payload_raises(function ()
+      transfer_mod.TransferValue.from_value({rprobe})
+    end, "resource in root array succeeded outside encode scope")
+    test.assert(rcell[0] == 1)
+    local rraw = transfer_mod.encode_message({rprobe})
+    defer transfer_mod.discard_message(rraw)
+    test.assert(rcell[0] == 2)
+    const rdecoded: {TransferPayloadCustomResourceProbe} = transfer_mod.decode_message(rraw)
+    test.assert(#rdecoded == 1 and rdecoded[1].ptr == rcell as foreign *void and rcell[0] == 2)
+    test_resource_release(rdecoded[1].ptr)
+    test.assert(rcell[0] == 1)
+
+    -- Closure capturing Titan arrays (mutable + const).
+    const cap_fn = function (): integer
+      return dense_ints[2] + (#frozen_floats * 10)
+    end
+    const restored_fn: function (): integer = transfer_roundtrip_value(cap_fn)
+    test.assert(restored_fn() == 10)
+  end)
+
+  context:run("root-captured-and-copied-owned-c-arrays", function (_: test.Context)
+    const ints: owned int[] = foreign int.new_array(4)
+    ints[0] = -7; ints[1] = 0; ints[2] = 42; ints[3] = 100000
+    const p_owned = transfer_mod.TransferValue.from_value(ints)
+    case p_owned when is_owned_foreign_array() then else raise "expected is_owned_foreign_array" end
+    const dec_ints: owned int[] = p_owned:to_value()
+    test.assert(#dec_ints == 4 and dec_ints[0] == -7 and dec_ints[3] == 100000)
+    ints[0] = 999
+    test.assert(dec_ints[0] == -7, "owned array transfer aliased source memory")
+
+    -- copy_message covers TITAN_ASYNC_MESSAGE_ARRAY and TITAN_ASYNC_MESSAGE_OWNED_ARRAY
+    -- (verifying flat byte-carrier upper bound transfer.titan:128-140).
+    local raw_arr = transfer_mod.encode_message({11, 22, 33})
+    defer transfer_mod.discard_message(raw_arr)
+    local copy_arr = transfer_mod.copy_message(raw_arr)
+    defer transfer_mod.discard_message(copy_arr)
+    test.assert(copy_arr ~= nil)
+    transfer_mod.discard_message(raw_arr); raw_arr = nil
+    const dec_copy_arr: {integer} = transfer_mod.decode_message(copy_arr)
+    test.assert(#dec_copy_arr == 3 and dec_copy_arr[2] == 22)
+
+    const td: owned TransferTestI64[] = foreign TransferTestI64.new_array(3)
+    td[0] = -100000000000; td[1] = 0; td[2] = 900000000000
+    local raw_owned = transfer_mod.encode_message(td)
+    defer transfer_mod.discard_message(raw_owned)
+    local copy_owned = transfer_mod.copy_message(raw_owned)
+    defer transfer_mod.discard_message(copy_owned)
+    test.assert(copy_owned ~= nil)
+    transfer_mod.discard_message(raw_owned); raw_owned = nil
+    const dec_copy_owned: owned TransferTestI64[] = transfer_mod.decode_message(copy_owned)
+    test.assert(#dec_copy_owned == 3 and (dec_copy_owned[0] as integer) == -100000000000
+        and (dec_copy_owned[2] as integer) == 900000000000)
+
+    -- Closure capturing owned T[] (builtin + typedef) and empty owned bool[].
+    const empty_bools: owned bool[] = foreign bool.new_array(0)
+    const cap_owned = function (): integer
+      return (td[2] as integer) + (#empty_bools)
+    end
+    const restored_owned: function (): integer = transfer_roundtrip_value(cap_owned)
+    test.assert(restored_owned() == 900000000000)
+  end)
 end
 
