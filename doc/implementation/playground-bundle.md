@@ -25,7 +25,8 @@ The prefix must hold a validation installation with its browser Lua and SDK
 (`make lua-browser`, `make browser-sdk` with `TITAN_BUILD_PROFILE=validation`);
 a production SDK is refused. The recipe needs the browser toolchain
 (`wasi-sdk` 34 and Binaryen `version_133`, discovered as for `--target browser`)
-and Node 26 or newer (`TITAN_NODE` or `node`) for its final check.
+and Node 26 or newer (`TITAN_NODE` or `node`), which compresses, verifies, and
+publishes `titan.a.gz` in step 2 and runs the final check.
 `TITAN_PLAYGROUND_BUILD_DIR` (default `out/playground-build`) holds
 intermediate outputs; keep it inside the checkout so its relative layout, and
 with it the bytes, stay the same on every machine.
@@ -43,7 +44,8 @@ build tree can escape it. Only the build directory's own contents are ever
 replaced. A marked output directory may hold only the bundle's regular files
 and directories (`LICENSES/` holding only the checkout's notices), a legacy
 regular `titan.a` from an earlier bundle, or the single reserved non-published
-staging regular file `.titan.a.gz.stage`. File names alone never prove
+staging regular file `.titan.a.gz.stage`; the run replaces the bundle files
+and removes legacy `titan.a`. File names alone never prove
 ownership: `.titan.a.gz.stage` is refused in an unmarked output or as a
 symbolic link, arbitrary `*.tmp` entries and mixed unowned files are refused,
 and any preflight failure leaves both directories untouched.
@@ -62,7 +64,7 @@ without a provider and can be retried cleanly.
 | `stdlib_catalog.bin` | The provider's metadata, captured from one validated scan ([semantic catalog](#the-semantic-catalog)). |
 | `analysis-target`, `absent-modules` | The SDK's semantic assets, `analysis-target` rebound to the raw (uncompressed) `titan.a` digest (`provider_sha256`). |
 | `stdlib-sources.json` | `{ "titan/…": source }`: every selected source file of every provider module, keyed by its checkout-relative path. |
-| `titan.a.gz` | Deterministic gzip-compressed [link-only provider](#the-link-only-provider) (`node:zlib` level 9, normalized RFC 1952 header with `mtime = 0` and `OS = 0xff`, verified via in-memory gunzip against raw `provider_sha256`). Raw `lean_dir/titan.a` stays unpublished inside `build_dir` for canonical semantic binding and catalog scanning; Tier 1 catalog analysis never reads the archive. |
+| `titan.a.gz` | Deterministic gzip-compressed [link-only provider](#the-link-only-provider) (`node:zlib` level 9, normalized RFC 1952 header with `mtime = 0` and `OS = 0xff` after requiring flags `0`, verified via in-memory gunzip against raw `provider_sha256`). Raw `lean_dir/titan.a` stays unpublished inside `build_dir` for canonical semantic binding and catalog scanning; catalog-backed analysis ([semantic catalog](#the-semantic-catalog)) never reads the archive. |
 | `libtitan.a`, `libtitan-lpeglabel.a`, `liblua.a` | The runtime, LPegLabel and browser Lua archives a program links. |
 | `headers.tar` | Two include roots, `lua` (the verified browser Lua headers) and `sdk` (`browsertarget.SDK_HEADERS`), as a deterministic ustar archive with relative names of at most 100 bytes and directory entries without a trailing slash. |
 | `link-plan.json` | `compile_flags`, `include_roots` (`["lua", "sdk"]`), the program profile's `link_flags` and `optimizer_flags` from the real validated [descriptor](browser-target.md#the-descriptor), and `provider_archive` (`{ path: "titan.a.gz", encoding: "gzip", bytes, sha256 }` giving the uncompressed byte length and raw SHA-256 of `titan.a`). |
@@ -89,7 +91,9 @@ without a provider and can be retried cleanly.
 3. `analysis-target` with `provider_sha256` set to the raw `lean_dir/titan.a`
    digest (`browsertarget.encode_analysis_data`), and `stdlib_catalog.bin` from
    `driver.browser_analysis_target` over that staged semantic pack in
-   `build_dir/semantic` (Tier 1 catalog loading stays archive-free).
+   `build_dir/semantic` (catalog-backed analysis via
+   `driver.browser_analysis_target(prefix, { catalog = bytes })` never reads
+   the archive).
 4. `stdlib-sources.json`, from `driver.resolve_source` on a browser analysis
    context.
 5. `link-plan.json`, from `driver.context_target_descriptor` and
@@ -114,8 +118,9 @@ without a provider and can be retried cleanly.
 
 ### Reproducible bytes
 
-The bundle is byte-identical for the same sources and tools wherever the
-checkout, prefix and `wasi-sdk` live. Every C object it ships is compiled with
+The bundle is byte-identical for the same sources and tools (including the
+Node / `node:zlib` build that compresses `titan.a.gz`) wherever the checkout,
+prefix and `wasi-sdk` live. Every C object it ships is compiled with
 `-ffile-prefix-map` entries that rename the checkout, the provider's build
 output root (`lean_dir`), and the provider's source copy (`provider_sources`)
 to `.`, the installation to `titan-sdk`, and `wasi-sdk` to `wasi-sdk` (sorted
@@ -130,9 +135,10 @@ belongs to the fork's own build, whose line tables name the builder's paths;
 Lua's C rows never reach a trace table (it keeps only `.titan` rows), so the
 bundle's copy is the SDK archive with its debug sections removed
 (`llvm-objcopy --strip-debug`). `titan.a.gz` fixes `node:zlib` level 9 and
-normalizes the RFC 1952 header (`mtime = 0`, `OS = 0xff`, flags `0`), the tar
-writer zeroes owners and times, JSON objects are written with sorted keys, and
-the catalog is a `graphcodec` encoding with canonical key order.
+normalizes the RFC 1952 header (`mtime = 0`, `OS = 0xff`) after requiring
+flags `0`, the tar writer zeroes owners and times, JSON objects are written
+with sorted keys, and the catalog is a `graphcodec` encoding with canonical
+key order.
 
 ## The link-only provider
 
@@ -278,9 +284,10 @@ a precomputed source map follow `loader` as explicitly tagged sections, each
 permitted at most once in any order:
 
 - `"storage"` followed by all four storage payloads (`vfs`, `sql`, `worker`,
-  `sqlite`; a partial tuple throws `TypeError` in `titanc.mjs`, and missing or
-  duplicate storage sections error with `"incomplete browser storage sources"`
-  in `operations.build_trace`),
+  `sqlite`; a partial tuple throws `TypeError` in `titanc.mjs`, and a
+  `"storage"` section with fewer than four payloads or a repeated `"storage"`
+  tag errors with `"incomplete browser storage sources"` in
+  `operations.build_trace`),
 - `"process"` followed by `titan-browser-process.mjs` (`"duplicate browser
   process source"` / `"incomplete browser process source"`),
 - `"threads"` followed by `titan-browser-thread.mjs` (`"duplicate browser
@@ -362,8 +369,10 @@ JSON with explicit `null` storage, tag-specific wire diagnostics, and every
 refusal, with no SDK), a native `--no-source-records` build whose objects carry
 no record, and the recipe's ownership hardening (refusal of unowned or
 symlinked `build_dir`/`out_dir`, recursive symlink refusal in reused
-`build_dir`, legacy `titan.a` migration, and `.titan.a.gz.stage`
-interrupted-migration recovery vs. symlink or arbitrary `*.tmp` refusal).
+`build_dir`, legacy `titan.a` refusal in unmarked/symlinked/mixed outputs and
+preservation when a retry fails before publication, and `.titan.a.gz.stage`
+preflight refusal as unmarked/symlink/mixed or arbitrary `*.tmp` plus
+post-preflight stale-stage reclamation).
 `spec/browser_trace_map_spec.lua` covers `browsertrace.check_stripped`, bounded
 5-byte `wasm_u32` and section/body framing rejections, and multi-chunk
 `packed()` / wide-VLQ parity. `spec/playground_spec.lua`'s SDK cases pend
