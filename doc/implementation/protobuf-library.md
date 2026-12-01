@@ -625,6 +625,7 @@ custom `grow` callback and therefore encodes on the reflective path. This
 storage choice is not a requirement of caught-error recovery: an automatic
 descriptor passed through a tracked mutable address also retains the
 serializer's completed writes.
+String-returning entry points
 use such a heap buffer outside the Lua GC and materialize the final Lua string
 once at the root. Never keep an interior `data` pointer across a reservation.
 
