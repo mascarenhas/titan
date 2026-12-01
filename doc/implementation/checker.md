@@ -1100,13 +1100,15 @@ ordinary Titan functions.
   scope. When no entry exceeds `max_depth`, `da_prune` returns `state`
   unchanged with zero allocations.
 * **Loops and `loop_frames`.** `StatWhile`, `StatRepeat`, `StatFor`, and
-  `StatForIn` each push `{ has_break = false, da_break_exit = DA_DEAD,
-  block_depth = #st.blocks }` onto `loop_frames`. A reachable `StatBreak` sets
-  `frame.has_break = true` and calls `da_record_break(frame)`, which meets
-  `da_prune(frame.da, frame.block_depth)` into `frame.da_break_exit` and sets
-  `frame.da = DA_DEAD`. `StatFor`, `StatForIn`, and non-literal-`true`
+  `StatForIn` each push a loop frame `{ has_break = false, da_break_exit =
+  DA_DEAD, block_depth = #st.blocks }` onto `loop_frames`. A reachable
+  `StatBreak` sets `loop_frame.has_break = true` and calls
+  `da_record_break(loop_frame)`, which meets `da_prune(func_frame.da,
+  loop_frame.block_depth)` (reading `da` from the current function frame on
+  `func_stack`) into `loop_frame.da_break_exit` and sets
+  `func_frame.da = DA_DEAD`. `StatFor`, `StatForIn`, and non-literal-`true`
   `StatWhile` restore entry `cur` on exit; literal `while true` exits with
-  `frame.da_break_exit`.
+  `loop_frame.da_break_exit`.
 * **`StatRepeat` `StatBlock` vs `StatTry`.** When `node.block._tag ==
   "Ast.StatBlock"` (plain or `_defer_tail`), `checkrepeat` checks the body and
   `until` condition inside one shared block scope, stamps
@@ -1139,13 +1141,14 @@ ordinary Titan functions.
 
 ## Non-fallthrough analysis
 
-Every `checkstat` handler returns whether control is guaranteed not to reach
-the following statement by returning, raising, or entering a non-exiting loop.
-`StatReturn` and `StatRaise` return `true`; `StatIf` returns `true` only if
-every then-block is non-fallthrough *and* an `else` exists and is
-non-fallthrough. `StatCase` can also prove non-fallthrough from the closed
-variant set of its `Type.Union` (all arms terminate and either cover
-`nvariants` or a terminating `else` exists); the rule is in
+Every `checkstat` handler returns a boolean indicating whether a reachable
+statement in the construct returns, raises, or enters a non-exiting loop so
+that control cannot fall through to the following statement. `StatReturn` and
+`StatRaise` return `true`; `StatIf` returns `true` only if every then-block is
+non-fallthrough *and* an `else` exists and is non-fallthrough. `StatCase` can
+also prove non-fallthrough from the closed variant set of its `Type.Union` (all
+arms terminate and either cover `nvariants` or a terminating `else` exists);
+the rule is in
 [Case checking and control flow](unions.md#case-checking-and-control-flow).
 `StatTry` returns `(node.finallyblock and finally_diverges) or (bret and (not
 node.catchblock or cret))`, where `finally_diverges` accounts for both `fret`
@@ -1155,9 +1158,12 @@ and any reachable `finally` that leaves DA unreachable (see
 `checkstat` (`checker/statements.lua`) records two complementary facts on every
 checked statement:
 
-* `_always_returns = ret and true or false` — true when control cannot leave
-  the statement normally *or* via an enclosing-loop `break` (return, raise, or
-  non-exiting loop).
+* `_always_returns = ret and true or false` — the folded result of the handler
+  above (a reachable statement in the sequence returns, raises, or loops
+  forever). Because `checkblock` folds statements with `or`, `_always_returns`
+  does *not* exclude an earlier reachable conditional `break` inside the same
+  compound block (for example, `do if x then break end return 1 end` receives
+  `_always_returns = true` while its `break` remains reachable).
 * `_no_fallthrough = (ret or not da_state().reachable) and true or nil` — true
   whenever the statement has no normal fallthrough to the next statement in its
   block, including `break` and compound statements whose paths all return,
@@ -1188,6 +1194,7 @@ final statement (the grammar enforces it), but a non-fallthrough `if`/`else`,
 dead tail reachable. *Limitation:* statements in such a dead tail go completely
 unchecked, so a type error placed there is not reported. The checker performs
 no dead-code analysis to flag or prune them.
+
 `checkfuncbody` consumes the result. Zero-return and flex-only functions may
 fall through, as may a function whose complete fixed prefix is exactly one
 `Type.Nil`; a flexible tail on that last shape is independently empty. Every

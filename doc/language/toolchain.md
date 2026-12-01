@@ -683,9 +683,12 @@ Key rules for safe replacements:
   fields public and keep the default generated `new`.
 - **Private union variants and `case`:** Adding or reordering `local` variants
   preserves public tags and is safe unless the consumer relied on complete
-  coverage of the closed union to prove a `case` cannot fall through (for
-  example, returning from every `when` arm without an `else`). Adding an
-  explicit terminating `else` avoids that dependency.
+  coverage of the closed union to prove non-fallthrough or definite assignment
+  (for example, returning from or assigning a typed uninitialized local in
+  every `when` arm without an `else`, or with a falling-through `else` that
+  does not establish the same termination or assignment facts). Adding an
+  explicit terminating `else`—or, when the `when` arms themselves can fall
+  through, an `else` that assigns the required locals—avoids that dependency.
 - **Type aliases:** Removing or retargeting a public alias referenced by a
   consumer fails load-time checks even if the new target has identical fields.
 

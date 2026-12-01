@@ -163,8 +163,9 @@ writes unconditionally while skipping `node.condition` when
 `node._until_unreachable` is set. `analyze_try_spills_block` stops collecting
 statements at `is_terminator(stat)` (`Ast.StatBreak`, `_always_returns == true`,
 or `_no_fallthrough == true`), but resets live-after reads to
-`reads ∪ return_reads` only on `stat._always_returns == true` so `break` paths
-retain post-loop `after_reads`.
+`reads ∪ return_reads` only on `stat._always_returns == true`, so direct
+`break` statements and break-only compound statements (`_no_fallthrough == true`
+without `_always_returns == true`) retain post-loop `after_reads`.
 
 The `$CHECKGC` poll is emitted only when the condition plus body reserved
 stack slots; the rule is in

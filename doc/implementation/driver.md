@@ -3098,6 +3098,7 @@ matchers rely on resolved declarations and types, never on spellings:
   `StatDecl`, the diagnostic appends `(its initializer still runs)` only when
   the declaration had a written initializer (neither empty `node.exps` nor a
   checker-synthesized `Ast.ExpNil` at `decl.loc`).
+* `prefer-record-call-shorthand` matches an `ExpCall` of
   `ExpVar(VarDot(namespace, "new"))` whose namespace has `Type.Record` and whose
   `_decl` is a `Type.StaticMethod`, without call type arguments or the
   `_shorthand_record_call` mark that the checker sets when it rewrites
@@ -3156,6 +3157,7 @@ matchers rely on resolved declarations and types, never on spellings:
   existing `else` arm can fall through without establishing the same
   control-flow or assignment facts; otherwise it advises adding an `else` arm
   that terminates or assigns any required locals.
+* The packaging rules (`header-dependent-public-c-export` and both `dso-*`
   rules) skip every module that defines a discovered test
   (`test_runner.is_test_function`). This is a conservative v1 exclusion, not
   a proof that the module has no importers: a module that mixes tests with

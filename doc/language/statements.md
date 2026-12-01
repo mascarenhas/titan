@@ -183,10 +183,15 @@ end
 ```text
 local count: integer
 local bad = count + 1       -- compile error: may be uninitialized when used
+```
+
+```text
+local limit: integer
 local fn = function (): integer
-    return count            -- compile error: cannot capture potentially uninitialized local
+    return limit            -- compile error: cannot capture potentially uninitialized local
 end
 ```
+
 ### `const` locals
 
 Read-only block locals are declared with `const` or `local const` (the two

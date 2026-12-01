@@ -467,7 +467,8 @@ slot supplies reachability. Neither replaces the other.
 
 `mutable_out_anchor` publishes a foreign call's current out-values immediately
 after a normal return and stack rebasing. Ordinary Titan calls publish their
-If the callee exits nonlocally, `coder._spill_address_roots` publishes every
+tracked GC out-values at the same handoff. If the callee exits nonlocally,
+`coder._spill_address_roots` publishes every
 active canonical GC home at the error landing, **before** Lua-frame close,
 `__close`, unwind helpers or any other recovery action that can collect. For
 `Type.COwned`, it checks the pointer against `NULL` (`if (_titan_u == NULL)
@@ -492,6 +493,7 @@ predeclare boxed captured locals as `Udata * volatile` initialized to `NULL`
 with a nil-initialized box root slot before an earlier protected region can
 fail. Normal locals, named parameters and lambda parameters use the same home
 rule.
+
 Foreign code still roots fresh objects through the complete call/error
 handoff, just as it does before a normal out-value anchor. This mechanism
 does not infer raw-pointer aliases or make unrooted intermediate C objects

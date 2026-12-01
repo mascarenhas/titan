@@ -162,6 +162,7 @@ In `coder/declarations.lua`, `codevardec` assigns
 Because top-level variables are lowered in AST declaration order, every earlier
 `const` already has its `_slot` populated when a later `const` initializer reads
 it directly from `_mod->uv`.
+
 Every initializer-less `TopLevelVar` requires an explicit nil-bearing type;
 the checker replaces `value == nil` with a checked `ExpNil`. A const one also
 receives `_initializerless_const` and its owning `_module_name`

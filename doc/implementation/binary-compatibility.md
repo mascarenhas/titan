@@ -145,10 +145,14 @@ or entry state `cur`), and `closed_exit = arms_exit`, and sets
 `_binary_closed_union = union.name` whenever `(all_arms_return and not
 else_returns) or da_strictly_stronger(closed_exit, open_exit)`. This covers
 both an omitted `else` and an explicit falling-through `else` that does not
-independently terminate or establish the same assigned locals; an `else` that
-terminates (or assigns every required local) needs no inventory requirement. A
-provider that adds a variant therefore rejects only consumers that relied on
-the closed inventory.
+independently terminate or establish the same assigned locals. An `else` arm
+removes the inventory requirement when it terminates, or—provided the `when`
+arms themselves can fall through—when it assigns every local established by
+`closed_exit` (if every `when` arm terminates, a falling-through `else` still
+locks the union even when it assigns locals, because `all_arms_return and not
+else_returns` holds). A provider that adds a variant therefore rejects only
+consumers that relied on the closed inventory.
+
 Public variant tags occupy the initial zero-based range in their relative
 source order; private variants follow in their relative source order. This
 keeps public dispatch stable when private variants change. See [Case checking

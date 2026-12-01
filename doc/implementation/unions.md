@@ -299,8 +299,9 @@ machinery. This shape means that:
 
 Case labels use `ctx.case_id`, a per-function counter, so nested cases get
 distinct labels. Each arm and the else body push their own declaration and
-spill scopes. Statement-list generation stops after a statement whose
-`_always_returns` is true, as described in
+spill scopes. Statement-list generation stops after the first statement where
+`is_terminator` holds (`Ast.StatBreak`, `_always_returns == true`, or
+`_no_fallthrough == true`), as described in
 [codegen constructs](codegen-constructs.md#unions-and-case).
 
 For generic code, `generic_lower_case` (`checker/lowering.lua`) projects each

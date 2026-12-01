@@ -619,9 +619,13 @@ as a pointer pointee, including within a callback signature.
 
 Named `CTypedef`, `CStruct`, and `CUnion` declarations additionally carry a
 compact `origin` identity copied from their defining header provenance, and
-`CStruct`/`CUnion` optionally carry `has_const_member = true` when any named or
-anonymous member makes whole-object C99 assignment illegal. `types.serialize`
-emits `has_const_member` only when true (as a trailing `,true` after `origin`),
+`CStruct`/`CUnion` optionally carry `has_const_member = true` when a direct
+named field is `const`-qualified or an anonymous member (such as
+`const int : 4;` or an anonymous nested aggregate) is `const`-qualified or
+recursively non-assignable; a named nested aggregate that contains a `const`
+member leaves the outer `has_const_member` `nil` and is caught recursively by
+`c_unassignable_aggregate` during checking. `types.serialize` emits
+`has_const_member` only when true (as a trailing `,true` after `origin`),
 `nominallayout.lua` appends it as an optional 9th recipe element (still
 accepting 8-element recipes), and `declarationschemas.lua` (`boolean?`),
 `driver.lua` (`portable_c_descriptor_fields`), and `sourceinterface.lua`
@@ -699,6 +703,7 @@ from `owner.fields` but checked via `has_const_qualifier` and
 `prototype_tag_reextractions_compatible` compare `has_const_member` alongside
 `has_fam` and field shape. Definitions from the complete module C environment
 complete that canonical owner before any module initializer is checked.
+
 Foreign function declarations are stored in the C module's value namespace
 as their authoritative `Type.CFunction`. Its `params`, single `ret`, C
 `vararg` bit, ABI, prototype/old-style state, return qualifiers, typedef
