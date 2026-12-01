@@ -3325,11 +3325,12 @@ local portable_c_descriptor_fields = {
         fields = true,
         complete = true,
         has_fam = true,
+        has_const_member = true,
         origin = true,
     },
     ["Type.CUnion"] = {
         _tag = true, cname = true, tagname = true, typedef = true,
-        fields = true, complete = true, origin = true,
+        fields = true, complete = true, has_const_member = true, origin = true,
     },
     ["Type.CArray"] = {
         _tag = true, elem = true, len = true, quals = true,

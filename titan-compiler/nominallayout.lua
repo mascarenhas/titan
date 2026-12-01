@@ -298,6 +298,7 @@ local function type_recipe(typ, seen)
             typ.tagname or false, typ.typedef or false
         recipe[5], recipe[6], recipe[7], recipe[8] = {}, typ.complete,
             typ.has_fam or false, types.c_declaration_origin(typ)
+        if typ.has_const_member then recipe[9] = true end
         for index, field in ipairs(typ.fields) do
             recipe[5][index] = {field.name, type_recipe(field.type, seen),
                 field.bitfield or false, field.flexible_array}
@@ -352,15 +353,24 @@ local function recipe_type(recipe, depth, seen)
         seen[recipe] = typ
         typ.target = recipe_type(recipe[3], depth, seen)
     elseif tag == "Type.CStruct" or tag == "Type.CUnion" then
-        array(recipe, 8, "C aggregate declaration")
+        array(recipe, nil, "C aggregate declaration")
+        if #recipe ~= 8 and #recipe ~= 9 then
+            fail("C aggregate declaration has wrong length")
+        end
+        local has_const_member = recipe[9]
+        if has_const_member ~= nil and has_const_member ~= true then
+            fail("C aggregate const-member flag must be true when present")
+        end
         array(recipe[5], nil, "C aggregate fields")
         if tag == "Type.CStruct" then
             typ = types.CStruct(recipe[2] or nil, recipe[3] or nil,
-                recipe[4] or nil, {}, recipe[6], recipe[7], recipe[8])
+                recipe[4] or nil, {}, recipe[6], recipe[7], recipe[8],
+                has_const_member)
         else
             if recipe[7] ~= false then fail("C union has a flexible-array flag") end
             typ = types.CUnion(recipe[2] or nil, recipe[3] or nil,
-                recipe[4] or nil, {}, recipe[6], recipe[8])
+                recipe[4] or nil, {}, recipe[6], recipe[8],
+                has_const_member)
         end
         seen[recipe] = typ
         for index, field in ipairs(recipe[5]) do

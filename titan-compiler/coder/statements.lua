@@ -262,13 +262,28 @@ function coderepeat(ctx, node)
     else
         cblk = codestat(ctx, node.block)
     end
-    local cstats, cexp = codeexp(ctx, node.condition, true)
+    local cstats, cexp = "", nil
+    if not node._until_unreachable then
+        cstats, cexp = codeexp(ctx, node.condition, true)
+    end
     nallocs = ctx.allocations - nallocs
     if nallocs > 0 then ctx.uses_base_off = true end
     close_loop(ctx)
     pop_spillscope(ctx)
     popd(ctx)
     local loopsave = loop_save_lines(frame)
+    if node._until_unreachable then
+        return render([[
+            $LOOPSAVE
+            while(1) {
+                $CBLK
+            }$AFTER
+        ]], {
+            LOOPSAVE = loopsave,
+            CBLK = cblk,
+            AFTER = after_loop_label(frame),
+        })
+    end
     local condition_begin, condition_end = "", ""
     if coder._coverage_source_regions and not ctx._coverage_generated then
         local locations = require("titan-compiler.coverage_lines")
@@ -2712,7 +2727,10 @@ function predeclare_defer_tail(ctx, block)
         for _, stat in ipairs(b.stats) do
             if stat._tag == "Ast.StatDecl" then
                 for _, decl in ipairs(stat.decls) do
-                    if decl._captured and decl._assigned
+                    if decl._uninitialized and not decl._assigned then
+                        -- Never assigned anywhere; DA proves no reachable code
+                        -- can read it, so omit C storage to avoid unused vars.
+                    elseif decl._captured and decl._assigned
                        and not decl._defer_tail_predeclared then
                         decl._defer_tail_predeclared = true
                         decl._box = "_box_" .. localname(ctx, decl.name)
@@ -2763,6 +2781,7 @@ function predeclare_defer_tail(ctx, block)
             elseif stat._tag == "Ast.StatTry" and stat._defer_tail then
                 visit_block(stat.block)
             end
+            if is_terminator(stat) then break end
         end
     end
     visit_block(block)
@@ -3096,6 +3115,7 @@ end
 -- Reserve storage and GC-safe nil tags for a definite-assignment uninitialized
 -- local without publishing an initial value.
 function coder._codeuninitializeddecl(ctx, decl)
+    if not decl._assigned then return "" end
     decl._boxed = decl._captured and decl._assigned
     if decl._boxed then
         local typ = decl._type

@@ -11,7 +11,9 @@ local _ENV = core
 -- always produced unchecked nodes; it only became reachable now that `raise`
 -- routinely precedes dead code in try bodies.)
 function is_terminator(node)
-    return node._tag == "Ast.StatBreak" or node._always_returns == true
+    return node._tag == "Ast.StatBreak"
+        or node._always_returns == true
+        or node._no_fallthrough == true
 end
 
 -- The last statement that control can reach in a function body (the first
@@ -124,7 +126,8 @@ local function statement_expressions(node, visit)
         return visit(node.exp) or visit(node.trace)
     elseif tag == "Ast.StatCase" then
         return visit(node.exp)
-    elseif tag == "Ast.StatWhile" or tag == "Ast.StatRepeat" then
+    elseif tag == "Ast.StatWhile"
+           or (tag == "Ast.StatRepeat" and not node._until_unreachable) then
         return visit(node.condition)
     elseif tag == "Ast.StatFor" then
         return visit(node.start) or visit(node.finish) or visit(node.inc)
@@ -390,7 +393,9 @@ collect_reads_stat = function(node, out)
         collect_reads_stat(node.block, out)
     elseif tag == "Ast.StatRepeat" then
         collect_reads_stat(node.block, out)
-        collect_reads_exp(node.condition, out)
+        if not node._until_unreachable then
+            collect_reads_exp(node.condition, out)
+        end
     elseif tag == "Ast.StatFor" then
         collect_reads_exp(node.start, out)
         collect_reads_exp(node.finish, out)
@@ -451,7 +456,8 @@ collect_writes_stat = function(node, out)
         coder._collect_writes_exp(node.trace, out)
     elseif tag == "Ast.StatWhile" or tag == "Ast.StatRepeat"
             or tag == "Ast.StatFor" or tag == "Ast.StatForIn" then
-        if tag == "Ast.StatWhile" or tag == "Ast.StatRepeat" then
+        if tag == "Ast.StatWhile"
+           or (tag == "Ast.StatRepeat" and not node._until_unreachable) then
             coder._collect_writes_exp(node.condition, out)
         elseif tag == "Ast.StatFor" then
             coder._collect_writes_exp(node.start, out)
@@ -610,7 +616,7 @@ analyze_try_spills_block = function(block, after_reads, return_reads)
         coder._analyze_try_spills_stat(stat, after, return_reads)
 
         local reads = collect_reads_stat(stat)
-        if is_terminator(stat) then
+        if stat._always_returns == true then
             -- A return from an inline body resumes its caller expression.
             -- Retain that continuation through compound terminating statements
             -- too; ordinary separately emitted functions pass no such reads.

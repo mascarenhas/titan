@@ -1,6 +1,8 @@
 local h = require "spec.support.helpers"
 local checker = require "titan-compiler.checker"
 local types = require "titan-compiler.types"
+local driver = require "titan-compiler.driver"
+local layout = require "titan-compiler.nominallayout"
 local temporary = require "spec.support.temporary"
 local run_checker = h.run_checker
 local check_errs = h.check_errs
@@ -234,6 +236,171 @@ describe("definite assignment for uninitialized locals (typechecker)", function(
                     assert.match("of non%-assignable C aggregate type .* requires an initializer",
                         errs[index])
                 end
+            end)
+        end)
+
+        it("rejects inline const scalar, nested aggregate, const pointer, and anonymous const C members while accepting pointer-to-const", function()
+            with_header([[
+                typedef struct da_inner_plain { int x; } da_inner_plain;
+                typedef struct da_inline_const { const int n; } da_inline_const;
+                typedef struct da_nested_inline_const {
+                    struct { const int n; } inner;
+                } da_nested_inline_const;
+                typedef union da_inline_const_union {
+                    const int a;
+                    int b;
+                } da_inline_const_union;
+                typedef struct da_nested_const_union {
+                    da_inline_const_union u;
+                } da_nested_const_union;
+                typedef struct da_const_tag_member {
+                    const struct da_inner_plain p;
+                } da_const_tag_member;
+                typedef struct da_const_ptr_member {
+                    int * const p;
+                } da_const_ptr_member;
+                typedef struct da_const_ptr_to_const {
+                    const int * const p;
+                } da_const_ptr_to_const;
+                typedef struct da_const_fnptr {
+                    int (* const fn)(int);
+                } da_const_fnptr;
+                typedef struct da_const_ptr_arr {
+                    int * const a[3];
+                } da_const_ptr_arr;
+                typedef struct da_anon_struct_const {
+                    struct { const int x; };
+                } da_anon_struct_const;
+                typedef struct da_anon_const_bitfield {
+                    const int : 4;
+                    int x;
+                } da_anon_const_bitfield;
+
+                typedef struct da_ptr_to_const {
+                    const int *p;
+                    int x;
+                } da_ptr_to_const;
+                typedef struct da_mut_fnptr {
+                    int (*fn)(int);
+                } da_mut_fnptr;
+                typedef struct da_ptr_to_const_arr {
+                    const int *a[3];
+                } da_ptr_to_const_arr;
+                typedef struct da_anon_mut_bitfield {
+                    int : 4;
+                    int x;
+                } da_anon_mut_bitfield;
+
+                static da_ptr_to_const da_get_p2c(void) { da_ptr_to_const s = {0, 1}; return s; }
+                static da_mut_fnptr da_get_fn(void) { da_mut_fnptr s = {0}; return s; }
+                static da_ptr_to_const_arr da_get_pa(void) { da_ptr_to_const_arr s = {{0}}; return s; }
+                static da_anon_mut_bitfield da_get_bf(void) { da_anon_mut_bitfield s = {2}; return s; }
+            ]], function(header)
+                local errs = check_errs('foreign import "' .. header .. '"\n' .. [[
+                    function bad()
+                        local a: foreign da_inline_const
+                        local b: foreign da_nested_inline_const
+                        local c: foreign da_inline_const_union
+                        local d: foreign da_nested_const_union
+                        local e: foreign da_const_tag_member
+                        local f: foreign da_const_ptr_member
+                        local g: foreign da_const_ptr_to_const
+                        local h: foreign da_const_fnptr
+                        local i: foreign da_const_ptr_arr
+                        local j: foreign da_anon_struct_const
+                        local k: foreign da_anon_const_bitfield
+                    end
+                ]])
+                assert.equal(11, #errs)
+                for index = 1, 11 do
+                    assert.match("of non%-assignable C aggregate type .* requires an initializer",
+                        errs[index])
+                end
+
+                assert_check('foreign import "' .. header .. '"\n' .. [[
+                    function good(): integer
+                        local a: foreign da_ptr_to_const
+                        local b: foreign da_mut_fnptr
+                        local c: foreign da_ptr_to_const_arr
+                        local d: foreign da_anon_mut_bitfield
+                        a = ffi.da_get_p2c()
+                        b = ffi.da_get_fn()
+                        c = ffi.da_get_pa()
+                        d = ffi.da_get_bf()
+                        local _ = b
+                        local _ = c
+                        return (a.x as integer) + (d.x as integer)
+                    end
+                ]])
+
+                -- Source-import C header inheritance preserves has_const_member.
+                local ok_src, err_src = h.run_checker_modules({
+                    dep = 'foreign import "' .. header .. '"\n' .. [[
+                        record Holder
+                            const item: foreign da_inline_const
+                        end
+                    ]],
+                    main = [[
+                        local dep = import "dep.titan"
+                        function bad()
+                            local s: foreign da_inline_const
+                            local u: foreign da_inline_const_union
+                            local b: foreign da_anon_const_bitfield
+                            local _ = dep.Holder
+                        end
+                    ]],
+                }, "main", { interface = "source" })
+                assert.falsy(ok_src)
+                assert.match("local variable 's' of non%-assignable C aggregate type", err_src)
+                assert.match("local variable 'u' of non%-assignable C aggregate type", err_src)
+                assert.match("local variable 'b' of non%-assignable C aggregate type", err_src)
+
+                -- Warm foreigncache hit preserves has_const_member.
+                local probe_session = h.new_checker_probe_session()
+                local ok1, err1 = run_checker('foreign import "' .. header .. '"\n' .. [[
+                    function ok(): integer return 1 end
+                ]], probe_session)
+                assert.truthy(ok1, err1)
+                local ok2, err2 = run_checker('foreign import "' .. header .. '"\n' .. [[
+                    function bad()
+                        local s: foreign da_inline_const
+                        local b: foreign da_anon_const_bitfield
+                    end
+                ]], probe_session)
+                h.close_checker_probe_session(probe_session)
+                assert.falsy(ok2)
+                assert.match("local variable 's' of non%-assignable C aggregate type", err2)
+                assert.match("local variable 'b' of non%-assignable C aggregate type", err2)
+
+                -- Compiled interface serialization & nominal layout round-trip
+                -- preserve has_const_member on CStruct and CUnion without
+                -- changing assignable descriptors.
+                local c_int = types.CInteger("int", true, 3, 32)
+                local plain = types.CStruct(nil, "da_plain_rt", nil, {}, true, false, "rt.h")
+                local cs = types.CStruct(nil, "da_const_rt", nil, {}, true, false, "rt.h", true)
+                local cu = types.CUnion(nil, "da_const_u_rt", nil, {}, true, "rt.h", true)
+                plain.fields = { types.CField(plain, "x", c_int, nil, false) }
+                plain.fields.x = plain.fields[1]
+                cs.fields = { types.CField(cs, "x", c_int, nil, false) }
+                cs.fields.x = cs.fields[1]
+                cu.fields = { types.CField(cu, "x", c_int, nil, false) }
+                cu.fields.x = cu.fields[1]
+                local mod = types.Module("sample", {}, { Plain = plain, ConstS = cs, ConstU = cu })
+                local serialized = types.serialize(mod)
+                assert.is_nil(serialized:find('"da_plain_rt",nil,{CField(nil,"x",CInteger("int",true,3,32),nil,false)},true,false,"rt.h",true', 1, true))
+                local decoded = assert(driver.decode_module_interface(serialized, "sample"))
+                assert.is_nil(decoded.type_members.Plain.has_const_member)
+                assert.is_true(decoded.type_members.ConstS.has_const_member)
+                assert.is_true(decoded.type_members.ConstU.has_const_member)
+                assert.is_false(types.equals(plain, types.CStruct(nil, "da_plain_rt", nil, plain.fields, true, false, "rt.h", true)))
+                local owner = types.Record("sample.Wrap", {
+                    types.Field("sample.Wrap", "s", cs, 0, true),
+                    types.Field("sample.Wrap", "u", cu, 1, true),
+                }, {}, {}, 2)
+                local plan = assert(layout.record(owner))
+                local restored = assert(layout.decode(assert(layout.encode("sample", { plan })), "sample"))
+                assert.is_true(restored.records[owner.name].by_index[0].type.has_const_member)
+                assert.is_true(restored.records[owner.name].by_index[1].type.has_const_member)
             end)
         end)
 
@@ -516,6 +683,34 @@ describe("definite assignment for uninitialized locals (typechecker)", function(
                     end
                     return x
                 end
+                function arm_local_only(u: Choice): integer
+                    case u
+                    when a() then
+                        local t: integer
+                        t = 1
+                        local _ = t
+                    when b() then
+                        local t2: integer
+                        t2 = 2
+                        local _ = t2
+                    end
+                    return 0
+                end
+                function single_arm_local(u: Choice): integer
+                    local consume = function(n: integer) end
+                    case u
+                    when a() then
+                        defer consume(0)
+                        local t: integer
+                        t = 1
+                        consume(t)
+                    when b() then
+                        local t: integer
+                        t = 2
+                        consume(t)
+                    end
+                    return 0
+                end
             ]])
 
             assert.equal("test.Choice",
@@ -528,7 +723,10 @@ describe("definite assignment for uninitialized locals (typechecker)", function(
                 find_case(find_function(ast_exhaustive, "break_reachability"))._binary_closed_union)
             assert.is_nil(
                 find_case(find_function(ast_exhaustive, "ordinary_init"))._binary_closed_union)
-
+            assert.is_nil(
+                find_case(find_function(ast_exhaustive, "arm_local_only"))._binary_closed_union)
+            assert.is_nil(
+                find_case(find_function(ast_exhaustive, "single_arm_local"))._binary_closed_union)
             assert_error("local variable 'x' may be uninitialized when used", [[
                 union Choice a(); b() end
                 function nonexhaustive(u: Choice): integer
@@ -663,6 +861,107 @@ describe("definite assignment for uninitialized locals (typechecker)", function(
                     catch
                         x = 0
                     until inner > 0
+                    return x
+                end
+            ]])
+        end)
+
+        it("marks dead repeat until conditions unreachable and retracts breaks overridden by raising defer", function()
+            local ast_dead = assert_check([[
+                function dead_until_break(): integer
+                    repeat
+                        break
+                        local n: integer
+                    until n > 0
+                    return 1
+                end
+                function dead_until_branch(c: boolean): integer
+                    repeat
+                        if c then break else break end
+                        local n: integer
+                    until n > 0
+                    return 1
+                end
+                function overridden_break(b: boolean): integer
+                    local x: integer
+                    while true do
+                        if b then
+                            defer do raise "stop" end
+                            break
+                        end
+                        x = 1
+                        break
+                    end
+                    return x
+                end
+                function nested_defer_overridden_break(b: boolean): integer
+                    local cleanup = function() end
+                    local x: integer
+                    while true do
+                        if b then
+                            defer do raise "outer" end
+                            defer cleanup()
+                            break
+                        end
+                        x = 1
+                        break
+                    end
+                    return x
+                end
+                function overridden_infinite(): integer
+                    while true do
+                        defer do raise "always" end
+                        break
+                    end
+                end
+            ]])
+            assert.is_true(find_function(ast_dead, "dead_until_break").block.stats[1]._until_unreachable)
+            assert.is_true(find_function(ast_dead, "dead_until_branch").block.stats[1]._until_unreachable)
+
+            assert_error("local variable 'x' may be uninitialized when used", [[
+                function conditionally_raising_defer(b: boolean, c: boolean): integer
+                    local x: integer
+                    while true do
+                        if b then
+                            defer do if c then raise "stop" end end
+                            break
+                        end
+                        x = 1
+                        break
+                    end
+                    return x
+                end
+            ]])
+
+            assert_error("local variable 'x' may be uninitialized when used", [[
+                function falling_through_defer(b: boolean): integer
+                    local cleanup = function() end
+                    local x: integer
+                    while true do
+                        if b then
+                            defer cleanup()
+                            break
+                        end
+                        x = 1
+                        break
+                    end
+                    return x
+                end
+            ]])
+
+            assert_error("local variable 'x' may be uninitialized when used", [[
+                function prior_unassigned_break_kept(a: boolean, b: boolean): integer
+                    local x: integer
+                    while true do
+                        if a then break end
+                        if b then
+                            defer do raise "stop" end
+                            x = 1
+                            break
+                        end
+                        x = 2
+                        break
+                    end
                     return x
                 end
             ]])

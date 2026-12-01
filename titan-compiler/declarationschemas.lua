@@ -110,12 +110,14 @@ local schemas = {
         cname = "c_name?", tagname = "c_name?", typedef = "c_name?",
         origin = "string?",
         fields = "members", complete = "boolean", has_fam = "boolean",
+        has_const_member = "boolean?",
         _c_tag_scope = "string?", _definition_order = "integer?",
     },
     ["Type.CUnion"] = {
         cname = "c_name?", tagname = "c_name?", typedef = "c_name?",
         origin = "string?",
-        fields = "members", complete = "boolean", _c_tag_scope = "string?", _definition_order = "integer?",
+        fields = "members", complete = "boolean", has_const_member = "boolean?",
+        _c_tag_scope = "string?", _definition_order = "integer?",
     },
     ["Type.CField"] = {
         owner = "type?", name = "string", type = "type", bitfield = "extent?", flexible_array = "boolean",

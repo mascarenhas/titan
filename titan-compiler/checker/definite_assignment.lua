@@ -16,7 +16,6 @@ DA_DEAD = { reachable = false, assigned = nil }
 function da_init_frame(frame)
     frame.da = DA_EMPTY
     frame.da_tracked_count = 0
-    frame.da_loops = {}
 end
 
 function da_state()
@@ -80,6 +79,33 @@ function da_meet(left, right)
     return { reachable = true, assigned = out }
 end
 
+-- Project a DA state onto declarations still in lexical scope at `max_depth`.
+-- Returns `state` unchanged with zero allocations when no entry exceeds
+-- `max_depth` (including all `DA_EMPTY`/`DA_DEAD` fast paths).
+function da_prune(state, max_depth)
+    if not state or not state.reachable or state.assigned == nil then
+        return state
+    end
+    local needs_prune = false
+    for d in pairs(state.assigned) do
+        if (d._da_block_depth or 0) > max_depth then
+            needs_prune = true
+            break
+        end
+    end
+    if not needs_prune then
+        return state
+    end
+    local out
+    for d in pairs(state.assigned) do
+        if (d._da_block_depth or 0) <= max_depth then
+            if not out then out = {} end
+            out[d] = true
+        end
+    end
+    return out and { reachable = true, assigned = out } or DA_EMPTY
+end
+
 -- Returns true when assuming closed union coverage strictly strengthens
 -- normal-exit reachability or outgoing definite-assignment facts relative to
 -- open-inventory fallthrough (`open_exit`).
@@ -125,26 +151,13 @@ function da_mark_assigned(decl)
     end
 end
 
-function da_push_loop()
-    local frame = func_stack[#func_stack]
-    if not frame then return nil end
-    local loop = { break_exit = DA_DEAD }
-    frame.da_loops[#frame.da_loops + 1] = loop
-    return loop
-end
-
-function da_pop_loop()
-    local frame = func_stack[#func_stack]
-    if not frame then return nil end
-    return table.remove(frame.da_loops)
-end
-
-function da_record_break()
+function da_record_break(loop_frame)
     local frame = func_stack[#func_stack]
     if not frame then return end
-    local loop = frame.da_loops[#frame.da_loops]
-    if loop then
-        loop.break_exit = da_meet(loop.break_exit, frame.da)
+    if loop_frame then
+        loop_frame.da_break_exit = da_meet(
+            loop_frame.da_break_exit,
+            da_prune(frame.da, loop_frame.block_depth))
     end
     frame.da = DA_DEAD
 end

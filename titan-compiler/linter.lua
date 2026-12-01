@@ -716,10 +716,20 @@ local HANDLERS = {
         local closed = node._binary_closed_union
         local owner_mod = closed and binary_owner(w, closed)
         if owner_mod then
-            emit(w, "dso-closed-union-case", node,
-                "exhaustive 'case' on '" .. closed .. "' from the compiled provider '" .. owner_mod ..
-                "' without an 'else' fixes its variant count at this use site; if the provider is " ..
-                "replaced independently and may add variants, add an 'else' arm")
+            local message
+            if node.elseblock then
+                message = "exhaustive 'case' on '" .. closed .. "' from the compiled provider '" ..
+                    owner_mod .. "' relies on its current variant inventory because its 'else' arm " ..
+                    "can fall through without establishing the same control-flow or assignment facts; " ..
+                    "if the provider is replaced independently and may add variants, make the 'else' " ..
+                    "arm terminate or assign the required locals"
+            else
+                message = "exhaustive 'case' on '" .. closed .. "' from the compiled provider '" ..
+                    owner_mod .. "' relies on its current variant inventory at this use site; if " ..
+                    "the provider is replaced independently and may add variants, add an 'else' arm " ..
+                    "that terminates or assigns any required locals"
+            end
+            emit(w, "dso-closed-union-case", node, message)
         end
         for _, arm in ipairs(node.arms) do
             if not w.seen[arm] then

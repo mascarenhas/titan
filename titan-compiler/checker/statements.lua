@@ -46,6 +46,7 @@ function checkrepeat(node, st, errors)
         end
     end
     local after_body = da_state()
+    node._until_unreachable = (not after_body.reachable) or nil
     checkcondition(node.condition, st, errors)
     return after_body
 end
@@ -136,12 +137,9 @@ function checkfor(node, st, errors)
     end
 
     local cur = da_state()
-    da_push_loop()
     da_set_state(cur)
     checkstat(node.block, st, errors)
-    da_pop_loop()
     da_set_state(cur)
-
     return false
 end
 
@@ -751,10 +749,8 @@ function checkforin(node, st, errors)
         declare(decl, st, errors)
     end
     local cur = da_state()
-    da_push_loop()
     da_set_state(cur)
     checkstat(node.block, st, errors)
-    da_pop_loop()
     da_set_state(cur)
     return false
 end
@@ -945,6 +941,7 @@ checkstat_visitor = util.make_visitor({
                         value._type = types.Invalid()
                     else
                         decl._uninitialized = true
+                        decl._da_block_depth = #st.blocks
                         has_uninitialized = true
                         da_track_decl()
                     end
@@ -1055,26 +1052,30 @@ checkstat_visitor = util.make_visitor({
     end,
 
     ["Ast.StatBlock"] = function(node, st, errors)
-        return st:with_block(checkblock, node, st, errors)
+        local ret = st:with_block(checkblock, node, st, errors)
+        da_set_state(da_prune(da_state(), #st.blocks))
+        return ret
     end,
 
     ["Ast.StatWhile"] = function(node, st, errors)
         checkcondition(node.condition, st, errors)
         local cur = da_state()
-        local da_loop = da_push_loop()
-        local frame = { has_break = false }
+        local frame = {
+            has_break = false,
+            da_break_exit = DA_DEAD,
+            block_depth = #st.blocks,
+        }
         loop_depth = loop_depth + 1
         table.insert(loop_frames, frame)
         da_set_state(cur)
         st:with_block(checkstat, node.block, st, errors)
         table.remove(loop_frames)
         loop_depth = loop_depth - 1
-        da_pop_loop()
 
         local literal_true = node.condition._tag == "Ast.ExpBool"
             and node.condition.value == true
         if literal_true then
-            da_set_state(da_loop.break_exit)
+            da_set_state(frame.da_break_exit)
         else
             da_set_state(cur)
         end
@@ -1087,13 +1088,18 @@ checkstat_visitor = util.make_visitor({
 
     ["Ast.StatRepeat"] = function(node, st, errors)
         local cur = da_state()
-        local da_loop = da_push_loop()
+        local frame = {
+            has_break = false,
+            da_break_exit = DA_DEAD,
+            block_depth = #st.blocks,
+        }
         loop_depth = loop_depth + 1
-        table.insert(loop_frames, { has_break = false })
+        table.insert(loop_frames, frame)
         da_set_state(cur)
         local after_body
         if node.block._tag == "Ast.StatBlock" then
             after_body = st:with_block(checkrepeat, node, st, errors)
+            after_body = da_prune(after_body, #st.blocks)
         else
             -- `repeat ... catch ... until` parses `node.block` as an
             -- `Ast.StatTry` whose body and catch are sibling scopes; neither
@@ -1101,17 +1107,21 @@ checkstat_visitor = util.make_visitor({
             local tret = checkstat(node.block, st, errors)
             if tret then da_set_state(DA_DEAD) end
             after_body = da_state()
+            node._until_unreachable = (not after_body.reachable) or nil
             checkcondition(node.condition, st, errors)
         end
         table.remove(loop_frames)
         loop_depth = loop_depth - 1
-        da_pop_loop()
-        da_set_state(da_meet(after_body, da_loop.break_exit))
+        da_set_state(da_meet(after_body, frame.da_break_exit))
         return false
     end,
 
     ["Ast.StatFor"] = function(node, st, errors)
-        local frame = { has_break = false }
+        local frame = {
+            has_break = false,
+            da_break_exit = DA_DEAD,
+            block_depth = #st.blocks,
+        }
         loop_depth = loop_depth + 1
         table.insert(loop_frames, frame)
         st:with_block(checkfor, node, st, errors)
@@ -1120,7 +1130,11 @@ checkstat_visitor = util.make_visitor({
     end,
 
     ["Ast.StatForIn"] = function(node, st, errors)
-        local frame = { has_break = false }
+        local frame = {
+            has_break = false,
+            da_break_exit = DA_DEAD,
+            block_depth = #st.blocks,
+        }
         loop_depth = loop_depth + 1
         table.insert(loop_frames, frame)
         st:with_block(checkforin, node, st, errors)
@@ -1147,8 +1161,10 @@ checkstat_visitor = util.make_visitor({
             local frame = loop_frames[#loop_frames]
             if frame then
                 frame.has_break = true
+                da_record_break(frame)
+            else
+                da_set_state(DA_DEAD)
             end
-            da_record_break()
         else
             da_set_state(DA_DEAD)
         end
@@ -1191,6 +1207,19 @@ checkstat_visitor = util.make_visitor({
         -- error fires, so it must not be visible in catch/finally. Check each in
         -- its own block, closing the previous one first.
         local entry_da = da_state()
+        -- A `finally`/`defer` that cannot fall through overrides any pending
+        -- `break` targeting the enclosing loop (`dispatch_after_finally` is
+        -- never reached). Isolate pending breaks for the innermost loop while
+        -- checking body/catch, then either commit or retract them once `fret`
+        -- is known.
+        local target_loop = node.finallyblock and loop_frames[#loop_frames] or nil
+        local saved_has_break, saved_break_exit
+        if target_loop then
+            saved_has_break = target_loop.has_break
+            saved_break_exit = target_loop.da_break_exit
+            target_loop.has_break = false
+            target_loop.da_break_exit = DA_DEAD
+        end
         local saved_block_index, saved_body_block
         local bret
         da_set_state(entry_da)
@@ -1209,7 +1238,9 @@ checkstat_visitor = util.make_visitor({
             bret = st:with_block(checkstat, node.block, st, errors)
         end
         if bret then da_set_state(DA_DEAD) end
-        local body_da = da_state()
+        local body_da = node._defer_tail
+            and da_state()
+            or da_prune(da_state(), #st.blocks)
 
         local cret = false
         local prot_exit
@@ -1238,7 +1269,7 @@ checkstat_visitor = util.make_visitor({
             catch_depth = catch_depth - 1
             st:close_block()
             if cret then da_set_state(DA_DEAD) end
-            prot_exit = da_meet(body_da, da_state())
+            prot_exit = da_meet(body_da, da_prune(da_state(), #st.blocks))
         else
             prot_exit = body_da
         end
@@ -1264,6 +1295,14 @@ checkstat_visitor = util.make_visitor({
             st:close_block()
             if fret then
                 prot_exit = DA_DEAD
+                if target_loop then
+                    target_loop.has_break = saved_has_break
+                    target_loop.da_break_exit = saved_break_exit
+                end
+            elseif target_loop then
+                target_loop.has_break = saved_has_break or target_loop.has_break
+                target_loop.da_break_exit = da_meet(
+                    saved_break_exit, target_loop.da_break_exit)
             end
         end
 
@@ -1272,7 +1311,6 @@ checkstat_visitor = util.make_visitor({
         end
 
         da_set_state(prot_exit)
-
         -- Non-fallthrough (B.2): the construct cannot reach its successor iff
         -- the finally cannot fall through, OR the body cannot fall through and
         -- (there is no catch, or the catch also cannot fall through). `raise`
@@ -1576,8 +1614,8 @@ checkstat_visitor = util.make_visitor({
             else
                 all_arms_return = false
             end
-            arms_exit = da_meet(arms_exit, da_state())
             st:close_block()
+            arms_exit = da_meet(arms_exit, da_prune(da_state(), #st.blocks))
         end
 
         local else_returns = false
@@ -1588,7 +1626,7 @@ checkstat_visitor = util.make_visitor({
             if else_returns then
                 da_set_state(DA_DEAD)
             end
-            open_exit = da_meet(arms_exit, da_state())
+            open_exit = da_meet(arms_exit, da_prune(da_state(), #st.blocks))
         else
             open_exit = da_meet(arms_exit, cur)
         end
@@ -1646,6 +1684,7 @@ checkstat_visitor = util.make_visitor({
 checkstat = function(node, st, errors)
     local ret = checkstat_visitor(node, st, errors)
     node._always_returns = ret and true or false
+    node._no_fallthrough = (ret or not da_state().reachable) and true or nil
     return ret
 end
 

@@ -405,6 +405,129 @@ describe("definite assignment for uninitialized locals (code generator)", functi
         end)
     end)
 
+    it("executes dead repeat until conditions and raising-defer-overridden breaks cleanly", function()
+        with_header([[
+            typedef struct da_p2c { const int *p; int v; } da_p2c;
+            typedef struct da_bf { int : 4; int v; } da_bf;
+            static const int da_val = 7;
+            static da_p2c da_make_p2c(void) { da_p2c s = { &da_val, 35 }; return s; }
+            static da_bf da_make_bf(void) { da_bf s = { 12 }; return s; }
+        ]], function(header)
+            h.run_coder('foreign import "' .. header .. '"\n' .. [[
+                function dead_until_break(): integer
+                    repeat
+                        break
+                        local n: integer
+                    until n > 0
+                    return 1
+                end
+
+                function dead_until_branch(c: boolean): integer
+                    repeat
+                        if c then break else break end
+                        local n: integer
+                    until n > 0
+                    return 2
+                end
+
+                function dead_until_defer(): integer
+                    local ran = 0
+                    repeat
+                        defer ran = ran + 1
+                        break
+                        local n: integer
+                    until n > 0
+                    return ran
+                end
+
+                function dead_until_before_break(c: boolean): integer
+                    repeat
+                        local n: integer
+                        if c then break else break end
+                        local dead_read = n + 1
+                    until dead_read > 0
+                    return 4
+                end
+
+                foreign function foreign_dead_until(): int
+                    repeat
+                        break
+                        local n: int = 1
+                    until n > 0
+                    return 3
+                end
+
+                function run_foreign_dead_until(): integer
+                    return foreign_dead_until() as integer
+                end
+
+                function overridden_defer_break(b: boolean): integer
+                    local x: integer
+                    while true do
+                        if b then
+                            defer do raise "stop" end
+                            break
+                        end
+                        x = 1
+                        break
+                    end
+                    return x
+                end
+
+                function assignable_const_ptr_target(): integer
+                    local s: foreign da_p2c
+                    local bf: foreign da_bf
+                    s = ffi.da_make_p2c()
+                    bf = ffi.da_make_bf()
+                    return (s.p[0] as integer) + (s.v as integer) + (bf.v as integer)
+                end
+            ]], [[
+                assert(test.dead_until_break() == 1)
+                assert(test.dead_until_branch(true) == 2)
+                assert(test.dead_until_branch(false) == 2)
+                assert(test.dead_until_defer() == 1)
+                assert(test.dead_until_before_break(true) == 4)
+                assert(test.dead_until_before_break(false) == 4)
+                assert(test.run_foreign_dead_until() == 3)
+                assert(test.overridden_defer_break(false) == 1)
+                local ok, err = pcall(test.overridden_defer_break, true)
+                assert(not ok and tostring(err):find("stop", 1, true), tostring(err))
+                assert(test.assignable_const_ptr_target() == 54)
+            ]])
+        end)
+    end)
+
+    it("preserves C aggregate has_const_member across compiled .so interfaces", function()
+        with_header([[
+            typedef struct da_inline_const_so { const int n; } da_inline_const_so;
+        ]], function(header)
+            local types = require "titan-compiler.types"
+            local errs, modtype = h.check_against_so({
+                {
+                    name = scoped("da463_const_provider"),
+                    src = 'foreign import "' .. header .. '"\n' .. [[
+                        record Holder
+                            const item: foreign da_inline_const_so
+                        end
+                    ]],
+                },
+            }, scoped("da463_const_consumer"), 'foreign import "' .. header .. '"\n' ..
+                'local p = import "' .. scoped("da463_const_provider") .. '"\n' .. [[
+                function bad(holder: p.Holder)
+                    local s: foreign da_inline_const_so
+                    local _ = holder.item.n
+                end
+            ]])
+            generated[scoped("da463_const_provider")] = true
+            assert.equal(1, #errs)
+            assert.match("local variable 's' of non%-assignable C aggregate type", errs[1])
+            local holder = types.registry[scoped("da463_const_provider") .. ".Holder"]
+            assert.truthy(holder)
+            assert.is_true(types.resolve_c_typedef(holder.fields[1].type).has_const_member)
+            assert.truthy(modtype)
+        end)
+    end)
+
     describe("DSO closed-union compatibility under definite assignment", function()
         it("rejects private variant additions when exhaustive case establishes DA", function()
             local image = dso_fixture([[
@@ -504,6 +627,31 @@ describe("definite assignment for uninitialized locals (code generator)", functi
                 function make(): Choice return Choice.hidden() end
             ]], image_accept)
             dso_runs("assert(consumer.run() == 99)")
+        end)
+
+        it("accepts private variant additions when an exhaustive case only assigns arm-local uninitialized vars", function()
+            local image = dso_fixture([[
+                union Choice only() end
+                function make(): Choice return Choice.only() end
+            ]], [[
+                local p = import "da463_provider"
+                local function consume(n: integer) end
+                function run(): integer
+                    case p.make()
+                    when only() then
+                        local t: integer
+                        t = 1
+                        consume(t)
+                    end
+                    return 0
+                end
+            ]])
+            dso_runs("assert(consumer.run() == 0)")
+            dso_replace([[
+                union Choice local hidden(); only() end
+                function make(): Choice return Choice.hidden() end
+            ]], image)
+            dso_runs("assert(consumer.run() == 0)")
         end)
     end)
 end)

@@ -712,6 +712,13 @@ function da_locals(mode: http.RedirectMode): integer
   when manual() then from_else = 3
   else from_else = 4
   end
+  local from_falling_else: integer
+  case mode --! dso-closed-union-case
+  when follow() then from_falling_else = 1
+  when error() then from_falling_else = 2
+  when manual() then from_falling_else = 3
+  else local ignored = 0 --! unused-local-binding
+  end
   local from_break: integer
   while true do
     case mode --! dso-closed-union-case
@@ -729,7 +736,7 @@ function da_locals(mode: http.RedirectMode): integer
     local unused_catch = 2 --! unused-local-binding
     repeated = 0
   until repeated >= 0
-  return assigned_once + from_case + from_else + from_break + repeated
+  return assigned_once + from_case + from_else + from_falling_else + from_break + repeated
 end
 ]==])
 
@@ -1229,10 +1236,22 @@ describe("driver.lint_modules", function()
                 else
                     assert.matches("its initializer still runs", d.message, 1, true)
                 end
+            elseif d.rule == "dso-closed-union-case" and basename(d.file) == "definite_assignment.titan" then
+                if d.line == 26 then
+                    seen["dso-closed-union-case:explicit-else"] = true
+                    assert.is_nil(d.message:find("without an 'else'", 1, true), d.message)
+                    assert.is_nil(d.message:find("add an 'else' arm", 1, true), d.message)
+                    assert.matches("because its 'else' arm can fall through", d.message, 1, true)
+                    assert.matches("make the 'else' arm terminate or assign", d.message, 1, true)
+                else
+                    seen["dso-closed-union-case:no-else"] = true
+                    assert.matches("add an 'else' arm that terminates or assigns", d.message, 1, true)
+                end
             end
         end
         for _, rule in ipairs({ "prefer-record-call-shorthand", "unmatched-public-test-signature",
-                "union-identity-equality", "prefer-const-local-field" }) do
+                "union-identity-equality", "prefer-const-local-field",
+                "dso-closed-union-case:explicit-else", "dso-closed-union-case:no-else" }) do
             assert.is_true(seen[rule] == true, rule)
         end
     end)

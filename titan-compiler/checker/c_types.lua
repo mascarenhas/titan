@@ -794,7 +794,8 @@ function c_unassignable_aggregate(typ, seen)
     seen = seen or {}
     if seen[rtyp] then return false end
     seen[rtyp] = true
-    if rtyp._tag == "Type.CStruct" and rtyp.has_fam then
+    if (rtyp._tag == "Type.CStruct" and rtyp.has_fam)
+       or rtyp.has_const_member then
         return true
     end
     for _, field in ipairs(rtyp.fields or {}) do
