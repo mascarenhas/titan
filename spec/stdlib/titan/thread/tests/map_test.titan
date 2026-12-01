@@ -16,12 +16,6 @@ function MapDecodeFail.from_transfer_payload(payload: string): MapDecodeFail
   return MapDecodeFail(payload)
 end
 
-record MapDelayJob
-  const value: integer
-  const delay_ms: integer
-  const trace_tx: thread.Sender<|integer|>
-end
-
 local function make_adder_closure(delta: integer): function (integer): (integer)
   return function (base: integer): integer
     return base + delta
@@ -81,33 +75,22 @@ function test_thread_map_exceeds_channel_capacity_and_order(_context: test.Conte
       test.assert(out2[i] == i * 3 - 2, "limit=2 mismatch at index " .. i)
     end
 
-    -- Out-of-order completion preserves original input indices.
-    local trace_tx, trace_rx = thread.channel<|integer|>(8)
-    defer trace_tx:close()
-    defer trace_rx:close()
-    const jobs: {MapDelayJob} = {
-      MapDelayJob(1, 30, trace_tx),
-      MapDelayJob(2, 0, trace_tx),
-      MapDelayJob(3, 20, trace_tx),
-      MapDelayJob(4, 0, trace_tx),
-      MapDelayJob(5, 10, trace_tx),
-      MapDelayJob(6, 0, trace_tx)
-    }
-    const ordered = thread.map(3, jobs, function (job: MapDelayJob): string
-      if job.delay_ms > 0 then
-        timer.sleep(job.delay_ms)
+    -- Forced out-of-order completion via handshake (no sleeps): job 1 blocks
+    -- until the second worker has already finished job 2, emitted its result,
+    -- and pulled job 3. Original index mapping must still hold on both targets.
+    local release_job1_tx, release_job1_rx = thread.channel<|integer|>(1)
+    defer release_job1_tx:close()
+    defer release_job1_rx:close()
+    const ordered = thread.map(2, {1, 2, 3, 4}, function (x: integer): string
+      if x == 1 then
+        release_job1_rx:receive_result()
+      elseif x == 3 then
+        release_job1_tx:close()
       end
-      job.trace_tx:send(job.value)
-      return "item:" .. job.value
+      return "item:" .. x
     end)
-    trace_tx:close()
-    local seen = 0
-    for _, _ in trace_rx:incoming() do
-      seen = seen + 1
-    end
-    test.assert(seen == 6, "out-of-order map did not run all 6 jobs")
-    test.assert(#ordered == 6, "out-of-order map wrong output length")
-    for i = 1, 6 do
+    test.assert(#ordered == 4, "out-of-order map wrong output length")
+    for i = 1, 4 do
       test.assert(ordered[i] == "item:" .. i, "out-of-order index mismatch at " .. i)
     end
   end)
@@ -406,122 +389,152 @@ function test_thread_map_external_caller_cancellation_retires_actors(_context: t
   end)
 end
 
-function test_thread_manual_capacity_one_fanin_recipe(context: test.Context)
-  -- Happy path: capacity-1 jobs and results channels with 6 items.
+function test_thread_map_caller_cancel_during_phase2_precedes_worker_error(context: test.Context)
+  context:log("BEGIN expected uncaught async Task diagnostics")
   runtime_test.run(function ()
-    local jobs_tx, jobs_rx = thread.channel<|integer|>(1)
-    defer jobs_tx:close()
-    defer jobs_rx:close()
-    local results_tx, results_rx = thread.channel<|integer|>(1)
-    defer results_tx:close()
-    defer results_rx:close()
+    local w1_ready_tx, w1_ready_rx = thread.channel<|integer|>(1)
+    defer w1_ready_tx:close()
+    defer w1_ready_rx:close()
+    local w1_cancel_tx, w1_cancel_rx = thread.channel<|integer|>(1)
+    defer w1_cancel_tx:close()
+    defer w1_cancel_rx:close()
+    local w1_unwound_tx, w1_unwound_rx = thread.channel<|integer|>(1)
+    defer w1_unwound_tx:close()
+    defer w1_unwound_rx:close()
+    local w1_release_tx, w1_release_rx = thread.channel<|integer|>(1)
+    defer w1_release_tx:close()
+    defer w1_release_rx:close()
 
-    const collector = spawn_task(function (): integer
-      defer results_rx:close()
-      local total = 0
-      for _, val in results_rx:incoming() do
-        total = total + val
-      end
-      return total
-    end, "recipe collector")
-
-    const pool = thread.group(2, true)
-    for _ = 1, 2 do
-      pool:spawn_two(function (in_rx: thread.Receiver<|integer|>,
-                               out_tx: thread.Sender<|integer|>)
-        do
-          for _, job in in_rx:incoming() do
-            out_tx:send(job * 10)
+    local caught_err: value = nil
+    const caller = spawn_task(function (): nil
+      do
+        thread.map(2, {1, 2}, function (x: integer): integer
+          if x == 1 then
+            -- Keep worker 1's event loop alive until the parent closes
+            -- w1_release_tx so caller parks in Phase 2 await_cleanup after
+            -- worker 2 fails and aborts the map.
+            async.run<|nil, value|>(function (): nil
+              w1_release_rx:receive_result()
+              return nil
+            end)
+            defer w1_unwound_tx:try_send(1)
+            w1_ready_tx:send(1)
+            w1_cancel_rx:receive_result()
+            return 1
           end
-        catch
-          in_rx:close()
-          raise
-        end
-      end, jobs_rx, results_tx)
-    end
-
-    const producer = spawn_task(function (): nil
-      defer jobs_tx:close()
-      for i = 1, 6 do
-        jobs_tx:send(i)
+          test.assert(w1_ready_rx:receive() == 1)
+          raise "worker two failure"
+          return 2
+        end)
+      catch
+        caught_err = error
       end
       return nil
-    end, "recipe producer")
+    end, "phase2 cancelled map caller")
 
-    const errs = pool:wait()
-    results_tx:close()
+    -- Wait until worker 2 failed, abort_map ran, and worker 1's root Task
+    -- unwound while its sibling Task still holds worker 1 alive.
+    test.assert(w1_unwound_rx:receive() == 1)
+    wait_until_waiting(caller)
 
-    case async.join(producer)
-    when failed(err) then raise err.error, err.traceback
-    when cancelled(r) then raise r
-    else
-    end
+    -- Cancel caller while it is parked in cancellation-insensitive Phase 2,
+    -- then release worker 1 so retirement finishes.
+    caller:cancel(async.CancellationReason.simple("phase2 caller cancel"))
+    w1_release_tx:close()
+    async.join(caller)
 
+    test.assert(caught_err is async.CancellationReason<|value|>,
+                "expected caller CancellationReason in catch, got: " .. strings.tostring(caught_err))
+    test.assert(reason_text(caught_err as async.CancellationReason<|value|>) == "phase2 caller cancel",
+                "phase2 caller cancellation lost precedence to worker error")
+  end)
+  context:log("END expected uncaught async Task diagnostics")
+end
+
+local function run_manual_capacity_one_recipe(item_count: integer, fail_on: integer?):
+    (integer, {thread.Error}, async.TaskStatus<|nil, value|>, async.TaskStatus<|integer, value|>)
+  local jobs_tx, jobs_rx = thread.channel<|integer|>(1)
+  defer jobs_tx:close()
+  defer jobs_rx:close()
+  local results_tx, results_rx = thread.channel<|integer|>(1)
+  defer results_tx:close()
+  defer results_rx:close()
+
+  const collector = spawn_task(function (): integer
+    defer results_rx:close()
     local total = 0
-    case async.join(collector)
-    when succeeded(sum) then total = sum
-    when failed(err) then raise err.error, err.traceback
-    when cancelled(r) then raise r
-    else raise "collector did not finish"
+    for _, val in results_rx:incoming() do
+      total = total + val
     end
+    return total
+  end, "recipe collector")
 
-    if #errs > 0 then raise errs[1].error, errs[1].traceback end
+  const pool = thread.group(2, true)
+  for _ = 1, 2 do
+    pool:spawn_two(function (in_rx: thread.Receiver<|integer|>,
+                             out_tx: thread.Sender<|integer|>)
+      for _, job in in_rx:incoming() do
+        if fail_on ~= nil and job == fail_on then
+          raise "recipe worker boom"
+        end
+        out_tx:send(job * 10)
+      end
+    catch
+      in_rx:close()
+      raise
+    end, jobs_rx, results_tx)
+  end
+
+  const producer = spawn_task(function (): nil
+    defer jobs_tx:close()
+    for i = 1, item_count do
+      jobs_tx:send(i)
+    end
+    return nil
+  end, "recipe producer")
+
+  const errs = pool:wait()
+  results_tx:close()
+  const prod_status = async.join(producer)
+  const col_status = async.join(collector)
+
+  local total = 0
+  case col_status
+  when succeeded(sum) then total = sum
+  else
+  end
+  return total, errs, prod_status, col_status
+end
+
+function test_thread_manual_capacity_one_fanin_recipe(context: test.Context)
+  -- Happy path: same recipe, inspect worker errors and both joined Task statuses.
+  runtime_test.run(function ()
+    local total, errs, prod_status, col_status = run_manual_capacity_one_recipe(6, nil)
+    test.assert(#errs == 0, "happy capacity-1 recipe reported worker errors")
+    test.assert(prod_status:has_succeeded(), "happy capacity-1 producer did not succeed")
+    test.assert(col_status:has_succeeded(), "happy capacity-1 collector did not succeed")
     test.assert(total == 210, "manual capacity-1 fan-in recipe wrong sum: " .. total)
   end)
 
-  -- Worker-failure path: worker closes jobs_rx in catch so blocked capacity-1
-  -- producer wakes immediately without deadlocking.
+  -- Worker-failure path: same recipe, join both actors first, assert worker
+  -- sentinel is primary failure, collector drained cleanly, and producer only
+  -- succeeded or saw the expected induced channel-closed error.
   context:log("BEGIN expected uncaught async Task diagnostics")
   runtime_test.run(function ()
-    local jobs_tx, jobs_rx = thread.channel<|integer|>(1)
-    defer jobs_tx:close()
-    defer jobs_rx:close()
-    local results_tx, results_rx = thread.channel<|integer|>(1)
-    defer results_tx:close()
-    defer results_rx:close()
-
-    const collector = spawn_task(function (): integer
-      defer results_rx:close()
-      local total = 0
-      for _, val in results_rx:incoming() do
-        total = total + val
-      end
-      return total
-    end, "failing recipe collector")
-
-    const pool = thread.group(2, true)
-    for _ = 1, 2 do
-      pool:spawn_two(function (in_rx: thread.Receiver<|integer|>,
-                               out_tx: thread.Sender<|integer|>)
-        do
-          for _, job in in_rx:incoming() do
-            if job == 2 then
-              raise "recipe worker boom"
-            end
-            out_tx:send(job * 10)
-          end
-        catch
-          in_rx:close()
-          raise
-        end
-      end, jobs_rx, results_tx)
-    end
-
-    const producer = spawn_task(function (): nil
-      defer jobs_tx:close()
-      for i = 1, 10 do
-        jobs_tx:send(i)
-      end
-      return nil
-    end, "failing recipe producer")
-
-    const errs = pool:wait()
-    results_tx:close()
-    async.join(producer)
-    async.join(collector)
+    local _, errs, prod_status, col_status = run_manual_capacity_one_recipe(10, 2)
     test.assert(#errs > 0, "expected worker failure from capacity-1 recipe")
     test.assert(errs[1].error == "recipe worker boom",
                 "unexpected recipe error: " .. strings.tostring(errs[1].error))
+    test.assert(col_status:has_succeeded(),
+                "collector did not drain cleanly on worker failure: " .. col_status:as_string())
+    case prod_status
+    when succeeded(_) then
+    when failed(err) then
+      test.assert(err.error == "channel is closed",
+                  "unexpected producer error: " .. strings.tostring(err.error))
+    else
+      test.assert(false, "unexpected producer status: " .. prod_status:as_string())
+    end
   end)
   context:log("END expected uncaught async Task diagnostics")
 end

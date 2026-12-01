@@ -1,0 +1,218 @@
+-- Native-only thread.map observation fault interposition tests (Linux static linkage).
+-- Reuses the unmodified thread_retirement_fault fixture to inject real allocator
+-- OOMs into Task:add_terminal_listener and a real native join error into
+-- Thread:task(), proving thread.map never raises before physical OS retirement.
+
+local const MAP_FAULT_APP_SOURCE = [[
+foreign import "lua.h"
+foreign import "stdio.h"
+foreign import "thread_retirement_fault_api.h"
+
+local async = import "async"
+local test = import "test"
+local thread = import "thread"
+local timer = import "timer"
+
+local function count(counter: foreign int): integer
+  return ffi.titan_thread_fault_counter(counter) as integer
+end
+
+local function probe_listener_sites()
+  const probe = async.run<|nil, value|>(function (): nil return nil end)
+  ffi.titan_thread_fault_begin_listener_probe()
+  const remove = probe:add_terminal_listener(function (_: async.TaskStatus<|nil, value|>) end)
+  const probed = ffi.titan_thread_fault_finish_listener_probe() ~= 0
+  remove()
+  async.loop()
+  test.assert(probed, "listener OOM probe did not observe add_terminal_listener sites")
+end
+
+local function run_listener_oom_case(scenario: string)
+  probe_listener_sites()
+  const return_fault = scenario == "map-listener-return-oom"
+  defer do
+    ffi.titan_thread_fault_disarm()
+    ffi.titan_thread_fault_release_worker_entry()
+    async.loop()
+  end
+
+  local map_done = false
+  local map_err: value = nil
+  local map_done_real_joins = -1
+
+  ffi.titan_thread_fault_arm_worker()
+  ffi.titan_thread_fault_arm_worker_entry_gate()
+  if return_fault then
+    ffi.titan_thread_fault_arm_listener_return_oom()
+  else
+    ffi.titan_thread_fault_arm_listener_registration_oom()
+  end
+
+  const map_task = async.run<|nil, value|>(function (): nil
+    do
+      thread.map(1, {1, 2}, function (x: integer): integer
+        return x
+      end)
+    catch
+      map_err = error
+      map_done_real_joins = count(ffi.TITAN_THREAD_FAULT_REAL_JOINS as foreign int)
+      map_done = true
+    end
+    return nil
+  end)
+
+  const controller = async.run<|nil, value|>(function (): nil
+    defer ffi.titan_thread_fault_release_worker_entry()
+    const fault_counter = return_fault and
+      (ffi.TITAN_THREAD_FAULT_LISTENER_RETURN_FAILURES as foreign int) or
+      (ffi.TITAN_THREAD_FAULT_LISTENER_REGISTRATION_FAILURES as foreign int)
+    while count(fault_counter) == 0 or
+          count(ffi.TITAN_THREAD_FAULT_CREATED as foreign int) == 0 do
+      timer.sleep(1)
+    end
+    -- Re-arm a second listener OOM while the real OS worker thread is held
+    -- live at the native entry gate; retirement must succeed without relying
+    -- on repeated add_terminal_listener installation.
+    if return_fault then
+      ffi.titan_thread_fault_arm_listener_return_oom()
+    else
+      ffi.titan_thread_fault_arm_listener_registration_oom()
+    end
+    for _ = 1, 5 do
+      async.yield()
+    end
+    test.assert(not map_done, "thread.map returned before live OS worker retired")
+    test.assert(count(ffi.TITAN_THREAD_FAULT_REAL_JOINS as foreign int) == 0,
+      "real OS join occurred while worker entry gate was held")
+    ffi.titan_thread_fault_release_worker_entry()
+    return nil
+  end)
+
+  async.loop()
+  ffi.titan_thread_fault_disarm()
+  test.assert(controller:status():has_succeeded(), "controller failed")
+  test.assert(map_task:status():has_succeeded(), "map_task failed")
+  test.assert(map_done, "thread.map did not fail on listener OOM")
+  test.assert(map_err == (ffi.titan_thread_fault_memory_error(L) as string),
+    "thread.map lost the listener OOM error")
+  test.assert(map_done_real_joins == 1,
+    "thread.map unwound before physical OS thread join completed")
+  test.assert(count(ffi.TITAN_THREAD_FAULT_REAL_JOINS as foreign int) == 1,
+    "unexpected total real OS joins")
+end
+
+local function run_task_constructor_join_fail_case()
+  ffi.titan_thread_fault_arm_worker()
+  ffi.titan_thread_fault_release_cleanup()
+  ffi.titan_thread_fault_arm_finished_before_create_return()
+  ffi.titan_thread_fault_fail_join_once()
+  defer do
+    ffi.titan_thread_fault_disarm()
+    ffi.titan_thread_fault_release_cleanup()
+    async.loop()
+  end
+
+  local map_done = false
+  local map_err: value = nil
+  local map_done_real_joins = -1
+
+  const map_task = async.run<|nil, value|>(function (): nil
+    do
+      thread.map(1, {1}, function (x: integer): integer
+        defer ffi.titan_thread_fault_child_cleanup()
+        ffi.titan_thread_fault_child_started()
+        return x
+      end)
+    catch
+      map_err = error
+      map_done_real_joins = count(ffi.TITAN_THREAD_FAULT_REAL_JOINS as foreign int)
+      map_done = true
+    end
+    return nil
+  end)
+
+  async.loop()
+  test.assert(map_task:status():has_succeeded(), "map_task failed")
+  test.assert(map_done, "thread.map did not propagate Thread:task constructor failure")
+  test.assert(map_err is async.OperationError,
+    "expected OperationError from Thread:task constructor failure")
+  const op: async.OperationError = map_err
+  test.assert(op.operation == "async.native_retirement.retire" and
+    op.code == (ffi.titan_thread_fault_join_error() as integer),
+    "unexpected OperationError from Thread:task constructor failure")
+  test.assert(count(ffi.TITAN_THREAD_FAULT_JOIN_FAILURES as foreign int) == 1,
+    "join failure fault did not fire")
+  test.assert(map_done_real_joins == 1,
+    "thread.map unwound before fallback th:join() physically joined the worker")
+end
+
+function main(args: {string}): integer
+  test.assert(ffi.titan_thread_fault_init(L) ~= 0, "fault domain init failed")
+  defer ffi.titan_thread_fault_shutdown()
+  const scenario = args[1]
+  do
+    if scenario == "map-listener-registration-oom" or scenario == "map-listener-return-oom" then
+      run_listener_oom_case(scenario)
+    elseif scenario == "map-task-constructor-join-fail" then
+      run_task_constructor_join_fail_case()
+    else
+      raise "unknown scenario: " .. scenario
+    end
+    ffi.puts("MAP_FAULT_OK:" .. scenario)
+    ffi.fflush(nil)
+    return 0
+  catch
+    ffi.puts("MAP_FAULT_FAILED:" .. scenario)
+    if error is string then ffi.puts(error as string) end
+    ffi.puts(traceback)
+    ffi.fflush(nil)
+    return 1
+  end
+end
+]]
+
+local function thread_map_fault_case(context: test.Context, workspace: string, scenario: string)
+  context:run(scenario, function (_: test.Context)
+    local output, why, code = thread_fault_command.capture({
+      "timeout", "--signal=KILL", "45s",
+      thread_fault_command.program(workspace, "thread_map_fault_app"), scenario,
+    }, workspace)
+    test.assert(why == "exit" and code == 0,
+      "native thread.map fault scenario failed at " .. scenario .. ": " .. output)
+    test.assert(strings.find(output, "MAP_FAULT_OK:" .. scenario) ~= nil,
+      "native thread.map fault fixture omitted receipt: " .. output)
+  end)
+end
+
+function test_native_thread_map_observation_faults_retire_before_raising(context: test.Context)
+  if thread_fault_common.is_windows() then
+    test.skip("platform: retirement interposition requires Linux static archive linkage")
+  end
+  local host, why, code = thread_fault_command.capture({"uname", "-s"})
+  test.assert(why == "exit" and code == 0, host)
+  if host ~= "Linux\n" then
+    test.skip("platform: retirement interposition requires Linux static archive linkage")
+  end
+  local workspace = ""
+  runtime_test.run(function ()
+    workspace = thread_fault_fs.tmpname()
+    thread_fault_fs.unlink(workspace)
+    thread_fault_fs.mkdir(workspace)
+    context:cleanup(function () thread_fault_command.remove_tree(workspace) end)
+    thread_fault_fs.write_file(workspace .. "/thread_retirement_fault_api.h",
+      thread_fault_fs.read_file("spec/fixtures/stdlib/native/thread_retirement_fault_api.h"))
+    thread_fault_fs.write_file(workspace .. "/thread_map_fault_app.titan", MAP_FAULT_APP_SOURCE)
+    local flags = thread_fault_os.getenv("TITAN_EXTRA_LDFLAGS") or ""
+    flags = flags .. " -Wl,--wrap=uv_thread_create,--wrap=uv_thread_join" ..
+      ",--wrap=luaD_growstack,--wrap=luaS_newudata,--wrap=luaF_newCclosure,--wrap=luaH_set,--wrap=malloc"
+    local output, compile_why, status = thread_fault_command.compile(workspace,
+      "thread_map_fault_app",
+      {"--no-uv-bootstrap", "-X", thread_fault_command.fixture_object("thread_retirement_fault")},
+      true, {["TITAN_EXTRA_LDFLAGS"] = flags})
+    test.assert(compile_why == "exit" and status == 0,
+      "could not compile thread.map fault child: " .. output)
+  end)
+  thread_map_fault_case(context, workspace, "map-listener-registration-oom")
+  thread_map_fault_case(context, workspace, "map-listener-return-oom")
+  thread_map_fault_case(context, workspace, "map-task-constructor-join-fail")
+end
