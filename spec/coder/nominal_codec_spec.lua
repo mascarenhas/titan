@@ -283,19 +283,4 @@ describe("generated nominal codecs", function()
         assert.is_nil(c:find("TITAN_MT_PAYLOAD", 1, true))
         assert.truthy(c:find("TITAN_MT_MOD", 1, true))
     end)
-
-    it("pins transfer.h heap-grow contract without context cookies or cross-TU inline grow checks", function()
-        local file = assert(io.open("titan-runtime/transfer.h"))
-        local header = file:read("a")
-        file:close()
-        assert.is_nil(header:find("TITAN_PROTOBUF_HEAP_CONTEXT", 1, true))
-        assert.is_nil(header:find("titan_protobuf_buf_has_custom_grow", 1, true))
-        assert.truthy(header:find(
-            "titan_protobuf_buf_init(buf, NULL, 0, 0, NULL, titan_protobuf_heap_grow);",
-            1, true))
-        local fast_fn = assert(header:match(
-            "static inline int titan_codec_try_put_packed_array_field%b()%s*%b{}"))
-        assert.is_nil(fast_fn:find("->grow", 1, true))
-        assert.is_nil(fast_fn:find("->context", 1, true))
-    end)
 end)

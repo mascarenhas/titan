@@ -700,7 +700,11 @@ static inline void titan_codec_encode_handoff(lua_State *L,
   request.buf = state->buf;
   request.path = path;
   request.keep = op == TITAN_CODEC_ENCODE_FIELD ? state->encoder : -1;
+  titan_protobuf_grow_fn saved_grow = state->buf->grow;
   (void)titan_codec_call(L, state, &request, item);
+  if (state->buf->grow != saved_grow) {
+    titan_codec_raise(L, "protobuf: buffer grow callback changed during encode");
+  }
 }
 
 /* Encoder:field for a statically typed record or union field. A registered
@@ -722,9 +726,13 @@ static inline void titan_codec_put_nominal(lua_State *L, TitanCodecState *state,
     const TitanTransferCodec *codec =
         titan_codec_for_metatable(L, &state->resources, metatable);
     if (codec != NULL) {
+      titan_codec_reserve(L, 1);
+      setobj2s(L, L->top.p, field);
+      L->top.p++;
       int64_t mark = titan_codec_begin(L, state, (int64_t)number * 8 + 2);
       codec->encode(L, state, uvalue(field), path, depth);
       titan_codec_end(L, state, mark);
+      L->top.p--;
       return;
     }
   }

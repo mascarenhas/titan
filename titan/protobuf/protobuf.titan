@@ -102,20 +102,37 @@ local foreign function is_trusted_buffer_raw(
   if buf.grow == canonical then return 1 end
   return 0
 end
+local foreign function buffer_grow_changed(
+    buf: const *titan_protobuf_buffer,
+    saved: titan_protobuf_grow_fn): int
+  if buf == nil then return 0 end
+  if buf.grow ~= saved then return 1 end
+  return 0
+end
 
 local function is_trusted_buffer(buf: foreign const *titan_protobuf_buffer): boolean
   return is_trusted_buffer_raw(buf, protobuf_canonical_heap_grow) ~= 0
 end
 
 --- Initialize a heap-backed buffer with titan.protobuf's canonical heap grower.
+-- Always initializes `buf` to a defined empty heap-buffer state (`data = nil`,
+-- `length = 0`, `capacity = 0`, `context = nil`) before validating or reserving
+-- `prefix_size`, so a `false` return leaves `buf` safe for cleanup with zero
+-- allocation.
 -- @param buf Pointer to an uninitialized titan_protobuf_buffer.
 -- @param prefix_size Leading zeroed bytes to reserve before payload bytes.
--- @return True on success, false if initial prefix reservation failed.
+-- @return True on success, false if `prefix_size` is negative, unrepresentable
+--   as `size_t` on the current target, or cannot be reserved.
 -- @usage standard-library-protobuf.md#api
 function init_heap_buffer(buf: foreign *void, prefix_size: integer): boolean
-  if prefix_size < 0 then return false end
   const pbuf = buf as foreign *titan_protobuf_buffer
   ffi.titan_protobuf_buf_init(pbuf, nil, 0, 0, nil, protobuf_canonical_heap_grow)
+  if prefix_size < 0 then return false end
+  const size_bytes: integer = foreign size_t.sizeof
+  if size_bytes < 8 then
+    const max_size = (1 << (size_bytes * 8)) - 1
+    if prefix_size > max_size then return false end
+  end
   if prefix_size > 0 then
     const ps = prefix_size as foreign size_t
     if ffi.titan_protobuf_buf_reserve(pbuf, ps) == 0 then return false end
@@ -842,7 +859,11 @@ local function encode_resource_field(buf: foreign *titan_protobuf_buffer,
   if identity == nil then raise "protobuf: expected a record" end
   if identity ~= codec.identity then raise "protobuf: record type mismatch" end
   if codec_trace ~= nil then return end
+  const saved_grow = buf.grow
   const index = codec.encode(context, candidate)
+  if buffer_grow_changed(buf, saved_grow) ~= 0 then
+    raise "protobuf: buffer grow callback changed during encode"
+  end
   write_key(buf, number, 2)
   write_varint(buf, 4)
   if write_resource_index(buf as foreign *void, index as foreign unsigned int) == 0 then

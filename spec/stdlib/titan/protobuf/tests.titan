@@ -3717,6 +3717,7 @@ local foreign function decorated_collect_grow(
   local ctx = dbuf.ctx
   if ctx.fired == 0 then
     ctx.fired = 1
+    if ffi.lua_checkstack(ctx.L, 2) == 0 then return 0 end
     ffi.lua_pushvalue(ctx.L, ctx.callback_stack_idx)
     ffi.lua_callk(ctx.L, 0, 0, 0, nil)
   end
@@ -3731,6 +3732,7 @@ local foreign function mutate_source_on_grow(
   if ctx.mode == 4 then
     if ctx.fired == 0 then
       ctx.fired = 1
+      if ffi.lua_checkstack(ctx.L, 2) == 0 then return 0 end
       ffi.lua_pushvalue(ctx.L, ctx.callback_stack_idx)
       ffi.lua_callk(ctx.L, 0, 0, 0, nil)
     end
@@ -3747,12 +3749,15 @@ local foreign function mutate_source_on_grow(
           i = i + 1
         end
       elseif ctx.mode == 1 then
+        if ffi.lua_checkstack(ctx.L, 2) == 0 then return 0 end
         ffi.lua_pushinteger(ctx.L, ffi.LLONG_MAX as lua_Integer)
         ffi.lua_seti(ctx.L, ctx.array_stack_idx, 1)
       elseif ctx.mode == 2 then
+        if ffi.lua_checkstack(ctx.L, 2) == 0 then return 0 end
         ffi.lua_pushnil(ctx.L)
         ffi.lua_seti(ctx.L, ctx.array_stack_idx, 2)
       elseif ctx.mode == 3 then
+        if ffi.lua_checkstack(ctx.L, 2) == 0 then return 0 end
         local k: lua_Integer = 1
         while k <= 64 do
           ffi.lua_pushinteger(ctx.L, (1000000 + k) as lua_Integer)
@@ -3797,6 +3802,7 @@ function test_custom_grow_callback_mutating_packed_and_owned_inputs(context: tes
     defer ffi.lua_settop(L, top)
     const arr: {integer} = {}
     for i = 1, 80 do arr[i] = 0 end
+    test.assert(ffi.lua_checkstack(L, 2) ~= 0)
     ffi.lua_pushtvalue(L, arr as value)
     const arr_idx = ffi.lua_gettop(L)
     const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
@@ -3865,280 +3871,379 @@ function test_custom_grow_callback_mutating_packed_and_owned_inputs(context: tes
     gc.collect()
     gc.collect()
   end
-  local invoke_serialize = function (buf: foreign *titan_protobuf_buffer,
-      owner: value, entry_mode: integer)
-    if entry_mode == 3 then
-      const prev = protobuf.use_generated_codecs(true)
-      defer protobuf.use_generated_codecs(prev)
-      const codec = protobuf.find_generated_codec(owner)
-      test.assert(codec ~= nil, "expected generated codec for GrowMutable* owner")
-      test.assert(protobuf.serialize_generated_to_buffer(
-          buf as foreign *void, codec, owner, nil))
+  -- Shared stack-safe runner for both context-carried custom growers
+  -- (buf_kind == 0) and grow-only decorated buffers with untouched nil context
+  -- (buf_kind == 1: ffi.titan_protobuf_buf_init_heap, buf_kind == 2: protobuf.init_heap_buffer).
+  local run_collecting_grow_case = function (
+      buf_kind: integer,
+      entry_mode: integer,
+      make_owner: function ({value: value}): (value),
+      mutate_owner: function (value): (),
+      check_wire: function (foreign const *void, integer): (),
+      label: string)
+    const top = ffi.lua_gettop(L)
+    defer ffi.lua_settop(L, top)
+    const oracle: {value: value} = {}
+    gc.weak(oracle)
+    const box = GrowOwnerBox(make_owner(oracle))
+    const cb: value = function ()
+      mutate_owner(box.owner)
+      box.owner = nil
+      churn_and_collect()
+    end
+    test.assert(ffi.lua_checkstack(L, 2) ~= 0)
+    ffi.lua_pushtvalue(L, cb)
+    const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
+    ctx.L = L; ctx.callback_stack_idx = ffi.lua_gettop(L); ctx.mode = 4; ctx.fired = 0
+    const dbuf: owned *titan_protobuf_decorated_buf = foreign titan_protobuf_decorated_buf.new()
+    const buf_ptr = (dbuf as foreign *void) as foreign *titan_protobuf_buffer
+    if buf_kind == 0 then
+      ffi.titan_protobuf_buf_init(buf_ptr, nil, 0, 0, ctx as foreign *void, mutate_source_on_grow)
+    elseif buf_kind == 1 then
+      ffi.titan_protobuf_buf_init_heap(buf_ptr, 0)
+      test.assert(dbuf.buf.context == nil)
+      dbuf.buf.grow = decorated_collect_grow
+      dbuf.ctx = ctx
+      test.assert(dbuf.buf.context == nil)
     else
+      test.assert(protobuf.init_heap_buffer(buf_ptr as foreign *void, 0))
+      test.assert(dbuf.buf.context == nil)
+      dbuf.buf.grow = decorated_collect_grow
+      dbuf.ctx = ctx
+      test.assert(dbuf.buf.context == nil)
+    end
+    defer ffi.titan_protobuf_buf_free_heap(buf_ptr)
+    if entry_mode == 1 or entry_mode == 2 then
       const prev = protobuf.use_generated_codecs(entry_mode == 1)
       defer protobuf.use_generated_codecs(prev)
-      protobuf.serialize_to_buffer(buf as foreign *void, owner)
-    end
-  end
-  for entry_mode = 1, 3 do
-    context:run("ww9_collecting_callback_entry_" .. entry_mode, function (_: test.Context)
-      -- (1) Mutable {integer} replaced & collected mid-grow
-      do
-        const top = ffi.lua_gettop(L)
-        defer ffi.lua_settop(L, top)
-        const oracle: {value: value} = {}
-        gc.weak(oracle)
-        const box = GrowOwnerBox(make_arr_owner(oracle))
-        const cb: value = function ()
-          const cur: GrowMutableArrOwner = box.owner
-          cur.nums = {999}
-          box.owner = nil
-          churn_and_collect()
-        end
-        ffi.lua_pushtvalue(L, cb)
-        const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
-        ctx.L = L; ctx.callback_stack_idx = ffi.lua_gettop(L); ctx.mode = 4; ctx.fired = 0
-        const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-        ffi.titan_protobuf_buf_init(buf, nil, 0, 0, ctx as foreign *void, mutate_source_on_grow)
-        defer ffi.titan_protobuf_buf_free_heap(buf)
-        invoke_serialize(buf, box.owner, entry_mode)
-        test.assert(ctx.fired == 1)
-        gc.collect(); gc.collect()
-        test.assert(oracle[1] == nil, "test held an external strong ref to original nums")
-        const dec: GrowMutableArrOwner = protobuf.deserialize_nominal_buffer(
-            buf.data as foreign const *void, buf.length as integer,
-            "protobuf.tests.GrowMutableArrOwner", false)
-        test.assert(#dec.nums == 96 and dec.nums[1] == -293 and dec.nums[96] == 372)
-      end
-      -- (2) Mutable owned int64_t[] replaced & collected mid-grow
-      do
-        const top = ffi.lua_gettop(L)
-        defer ffi.lua_settop(L, top)
-        const oracle: {value: value} = {}
-        gc.weak(oracle)
-        const box = GrowOwnerBox(make_i64_owner(oracle))
-        const cb: value = function ()
-          const cur: GrowMutableOwnedI64Owner = box.owner
-          cur.raw = foreign int64_t.new_array(1)
-          box.owner = nil
-          churn_and_collect()
-        end
-        ffi.lua_pushtvalue(L, cb)
-        const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
-        ctx.L = L; ctx.callback_stack_idx = ffi.lua_gettop(L); ctx.mode = 4; ctx.fired = 0
-        const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-        ffi.titan_protobuf_buf_init(buf, nil, 0, 0, ctx as foreign *void, mutate_source_on_grow)
-        defer ffi.titan_protobuf_buf_free_heap(buf)
-        invoke_serialize(buf, box.owner, entry_mode)
-        test.assert(ctx.fired == 1)
-        gc.collect(); gc.collect()
-        test.assert(oracle[1] == nil, "test held an external strong ref to original raw_i64")
-        const dec: GrowMutableOwnedI64Owner = protobuf.deserialize_nominal_buffer(
-            buf.data as foreign const *void, buf.length as integer,
-            "protobuf.tests.GrowMutableOwnedI64Owner", false)
-        test.assert(#dec.raw == 96 and (dec.raw[0] as integer) == -4500000
-            and (dec.raw[95] as integer) == 5000000)
-      end
-      -- (3) Mutable owned double[] replaced & collected mid-grow
-      do
-        const top = ffi.lua_gettop(L)
-        defer ffi.lua_settop(L, top)
-        const oracle: {value: value} = {}
-        gc.weak(oracle)
-        const box = GrowOwnerBox(make_dbl_owner(oracle))
-        const cb: value = function ()
-          const cur: GrowMutableOwnedDblOwner = box.owner
-          cur.raw = foreign double.new_array(1)
-          box.owner = nil
-          churn_and_collect()
-        end
-        ffi.lua_pushtvalue(L, cb)
-        const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
-        ctx.L = L; ctx.callback_stack_idx = ffi.lua_gettop(L); ctx.mode = 4; ctx.fired = 0
-        const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-        ffi.titan_protobuf_buf_init(buf, nil, 0, 0, ctx as foreign *void, mutate_source_on_grow)
-        defer ffi.titan_protobuf_buf_free_heap(buf)
-        invoke_serialize(buf, box.owner, entry_mode)
-        test.assert(ctx.fired == 1)
-        gc.collect(); gc.collect()
-        test.assert(oracle[1] == nil, "test held an external strong ref to original raw_dbl")
-        const dec: GrowMutableOwnedDblOwner = protobuf.deserialize_nominal_buffer(
-            buf.data as foreign const *void, buf.length as integer,
-            "protobuf.tests.GrowMutableOwnedDblOwner", false)
-        test.assert(#dec.raw == 64 and (dec.raw[0] as float) == -7.5
-            and (dec.raw[63] as float) == 8.25)
-      end
-      -- (4) Mutable C-only child holding embedded foreign int32_t[4] replaced & collected mid-grow
-      do
-        const top = ffi.lua_gettop(L)
-        defer ffi.lua_settop(L, top)
-        const oracle: {value: value} = {}
-        gc.weak(oracle)
-        const box = GrowOwnerBox(make_child_owner(oracle))
-        const cb: value = function ()
-          const cur: GrowMutableChildOwner = box.owner
-          cur.child = GrowFixedOnly(foreign int32_t.new_array(4))
-          box.owner = nil
-          churn_and_collect()
-        end
-        ffi.lua_pushtvalue(L, cb)
-        const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
-        ctx.L = L; ctx.callback_stack_idx = ffi.lua_gettop(L); ctx.mode = 4; ctx.fired = 0
-        const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-        ffi.titan_protobuf_buf_init(buf, nil, 0, 0, ctx as foreign *void, mutate_source_on_grow)
-        defer ffi.titan_protobuf_buf_free_heap(buf)
-        invoke_serialize(buf, box.owner, entry_mode)
-        test.assert(ctx.fired == 1)
-        gc.collect(); gc.collect()
-        test.assert(oracle[1] == nil, "test held an external strong ref to original child")
-        const dec: GrowMutableChildOwner = protobuf.deserialize_nominal_buffer(
-            buf.data as foreign const *void, buf.length as integer,
-            "protobuf.tests.GrowMutableChildOwner", false)
-        test.assert((dec.child.row[0] as integer) == -111111
-            and (dec.child.row[3] as integer) == 444444)
-      end
-    end)
-  end
-
-  -- WW-9 (#108): Decorate ONLY buf.grow (leaving buf.context untouched == nil!)
-  -- on BOTH ffi.titan_protobuf_buf_init_heap AND protobuf.init_heap_buffer across
-  -- serialize_to_buffer, serialize_generated_to_buffer, and serialize_inspected_record_to_buffer.
-  local invoke_decorated = function (buf: foreign *titan_protobuf_buffer,
-      owner: value, entry_mode: integer)
-    const prev = protobuf.use_generated_codecs(true)
-    defer protobuf.use_generated_codecs(prev)
-    if entry_mode == 1 then
-      protobuf.serialize_to_buffer(buf as foreign *void, owner)
-    elseif entry_mode == 2 then
-      const codec = protobuf.find_generated_codec(owner)
-      test.assert(codec ~= nil, "expected generated codec for GrowMutable* owner")
+      protobuf.serialize_to_buffer(buf_ptr as foreign *void, box.owner)
+    elseif entry_mode == 3 then
+      const prev = protobuf.use_generated_codecs(true)
+      defer protobuf.use_generated_codecs(prev)
+      const codec = protobuf.find_generated_codec(box.owner)
+      test.assert(codec ~= nil, "expected generated codec for " .. label)
       test.assert(protobuf.serialize_generated_to_buffer(
-          buf as foreign *void, codec, owner, nil))
+          buf_ptr as foreign *void, codec, box.owner, nil))
     else
-      case reflect.inspect(owner)
+      const prev = protobuf.use_generated_codecs(true)
+      defer protobuf.use_generated_codecs(prev)
+      case reflect.inspect(box.owner)
       when is_record(rv) then
-        protobuf.serialize_inspected_record_to_buffer(buf as foreign *void, rv, nil)
+        protobuf.serialize_inspected_record_to_buffer(buf_ptr as foreign *void, rv, nil)
       else raise "expected record for serialize_inspected_record_to_buffer"
       end
     end
+    test.assert(ctx.fired == 1, "grow callback did not fire for " .. label)
+    gc.collect(); gc.collect()
+    test.assert(oracle[1] == nil, "test held an external strong ref to original " .. label)
+    check_wire(dbuf.buf.data as foreign const *void, dbuf.buf.length as integer)
   end
+
+  local mutate_arr = function (owner: value)
+    const cur: GrowMutableArrOwner = owner
+    cur.nums = {999}
+  end
+  local check_arr = function (data: foreign const *void, len: integer)
+    const dec: GrowMutableArrOwner = protobuf.deserialize_nominal_buffer(
+        data, len, "protobuf.tests.GrowMutableArrOwner", false)
+    test.assert(#dec.nums == 96 and dec.nums[1] == -293 and dec.nums[96] == 372)
+  end
+  local mutate_i64 = function (owner: value)
+    const cur: GrowMutableOwnedI64Owner = owner
+    cur.raw = foreign int64_t.new_array(1)
+  end
+  local check_i64 = function (data: foreign const *void, len: integer)
+    const dec: GrowMutableOwnedI64Owner = protobuf.deserialize_nominal_buffer(
+        data, len, "protobuf.tests.GrowMutableOwnedI64Owner", false)
+    test.assert(#dec.raw == 96 and (dec.raw[0] as integer) == -4500000
+        and (dec.raw[95] as integer) == 5000000)
+  end
+  local mutate_dbl = function (owner: value)
+    const cur: GrowMutableOwnedDblOwner = owner
+    cur.raw = foreign double.new_array(1)
+  end
+  local check_dbl = function (data: foreign const *void, len: integer)
+    const dec: GrowMutableOwnedDblOwner = protobuf.deserialize_nominal_buffer(
+        data, len, "protobuf.tests.GrowMutableOwnedDblOwner", false)
+    test.assert(#dec.raw == 64 and (dec.raw[0] as float) == -7.5
+        and (dec.raw[63] as float) == 8.25)
+  end
+  local mutate_child = function (owner: value)
+    const cur: GrowMutableChildOwner = owner
+    cur.child = GrowFixedOnly(foreign int32_t.new_array(4))
+  end
+  local check_child = function (data: foreign const *void, len: integer)
+    const dec: GrowMutableChildOwner = protobuf.deserialize_nominal_buffer(
+        data, len, "protobuf.tests.GrowMutableChildOwner", false)
+    test.assert((dec.child.row[0] as integer) == -111111
+        and (dec.child.row[3] as integer) == 444444)
+  end
+
+  -- Context-carried custom grower across serialize_to_buffer (gen/ref) and serialize_generated_to_buffer.
+  for entry_mode = 1, 3 do
+    context:run("ww9_collecting_callback_entry_" .. entry_mode, function (_: test.Context)
+      run_collecting_grow_case(0, entry_mode, make_arr_owner, mutate_arr, check_arr, "nums")
+      run_collecting_grow_case(0, entry_mode, make_i64_owner, mutate_i64, check_i64, "raw_i64")
+      run_collecting_grow_case(0, entry_mode, make_dbl_owner, mutate_dbl, check_dbl, "raw_dbl")
+      run_collecting_grow_case(0, entry_mode, make_child_owner, mutate_child, check_child, "child")
+    end)
+  end
+
+  -- Grow-only decorated buffers (leaving buf.context == nil untouched!) on BOTH
+  -- ffi.titan_protobuf_buf_init_heap and protobuf.init_heap_buffer across
+  -- serialize_to_buffer (1), serialize_generated_to_buffer (3), and
+  -- serialize_inspected_record_to_buffer (4).
+  const dec_entries: {integer} = {1, 3, 4}
   for init_kind = 1, 2 do
-    for entry_mode = 1, 3 do
+    for idx = 1, #dec_entries do
+      const entry_mode = dec_entries[idx]
       context:run("ww9_decorated_grow_init" .. init_kind .. "_entry" .. entry_mode,
           function (_: test.Context)
-        -- (a) Mutable {integer} replaced & collected via decorated buf.grow (buf.context untouched!)
-        do
-          const top = ffi.lua_gettop(L)
-          defer ffi.lua_settop(L, top)
-          const oracle: {value: value} = {}
-          gc.weak(oracle)
-          const box = GrowOwnerBox(make_arr_owner(oracle))
-          const cb: value = function ()
-            const cur: GrowMutableArrOwner = box.owner
-            cur.nums = {999}
-            box.owner = nil
-            churn_and_collect()
-          end
-          ffi.lua_pushtvalue(L, cb)
-          const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
-          ctx.L = L; ctx.callback_stack_idx = ffi.lua_gettop(L); ctx.mode = 4; ctx.fired = 0
-          const dbuf: owned *titan_protobuf_decorated_buf = foreign titan_protobuf_decorated_buf.new()
-          const buf_ptr = (dbuf as foreign *void) as foreign *titan_protobuf_buffer
-          if init_kind == 1 then
-            ffi.titan_protobuf_buf_init_heap(buf_ptr, 0)
-          else
-            test.assert(protobuf.init_heap_buffer(buf_ptr as foreign *void, 0))
-          end
-          defer ffi.titan_protobuf_buf_free_heap(buf_ptr)
-          test.assert(dbuf.buf.context == nil)
-          dbuf.buf.grow = decorated_collect_grow
-          dbuf.ctx = ctx
-          test.assert(dbuf.buf.context == nil)
-          invoke_decorated(buf_ptr, box.owner, entry_mode)
-          test.assert(ctx.fired == 1)
-          gc.collect(); gc.collect()
-          test.assert(oracle[1] == nil, "test held an external strong ref to decorated nums")
-          const dec: GrowMutableArrOwner = protobuf.deserialize_nominal_buffer(
-              dbuf.buf.data as foreign const *void, dbuf.buf.length as integer,
-              "protobuf.tests.GrowMutableArrOwner", false)
-          test.assert(#dec.nums == 96 and dec.nums[1] == -293 and dec.nums[96] == 372)
-        end
-        -- (b) Mutable owned int64_t[] replaced & collected via decorated buf.grow (buf.context untouched!)
-        do
-          const top = ffi.lua_gettop(L)
-          defer ffi.lua_settop(L, top)
-          const oracle: {value: value} = {}
-          gc.weak(oracle)
-          const box = GrowOwnerBox(make_i64_owner(oracle))
-          const cb: value = function ()
-            const cur: GrowMutableOwnedI64Owner = box.owner
-            cur.raw = foreign int64_t.new_array(1)
-            box.owner = nil
-            churn_and_collect()
-          end
-          ffi.lua_pushtvalue(L, cb)
-          const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
-          ctx.L = L; ctx.callback_stack_idx = ffi.lua_gettop(L); ctx.mode = 4; ctx.fired = 0
-          const dbuf: owned *titan_protobuf_decorated_buf = foreign titan_protobuf_decorated_buf.new()
-          const buf_ptr = (dbuf as foreign *void) as foreign *titan_protobuf_buffer
-          if init_kind == 1 then
-            ffi.titan_protobuf_buf_init_heap(buf_ptr, 0)
-          else
-            test.assert(protobuf.init_heap_buffer(buf_ptr as foreign *void, 0))
-          end
-          defer ffi.titan_protobuf_buf_free_heap(buf_ptr)
-          dbuf.buf.grow = decorated_collect_grow
-          dbuf.ctx = ctx
-          test.assert(dbuf.buf.context == nil)
-          invoke_decorated(buf_ptr, box.owner, entry_mode)
-          test.assert(ctx.fired == 1)
-          gc.collect(); gc.collect()
-          test.assert(oracle[1] == nil, "test held an external strong ref to decorated raw_i64")
-          const dec: GrowMutableOwnedI64Owner = protobuf.deserialize_nominal_buffer(
-              dbuf.buf.data as foreign const *void, dbuf.buf.length as integer,
-              "protobuf.tests.GrowMutableOwnedI64Owner", false)
-          test.assert(#dec.raw == 96 and (dec.raw[0] as integer) == -4500000
-              and (dec.raw[95] as integer) == 5000000)
-        end
-        -- (c) Mutable C-only child holding embedded foreign int32_t[4] via decorated buf.grow
-        do
-          const top = ffi.lua_gettop(L)
-          defer ffi.lua_settop(L, top)
-          const oracle: {value: value} = {}
-          gc.weak(oracle)
-          const box = GrowOwnerBox(make_child_owner(oracle))
-          const cb: value = function ()
-            const cur: GrowMutableChildOwner = box.owner
-            cur.child = GrowFixedOnly(foreign int32_t.new_array(4))
-            box.owner = nil
-            churn_and_collect()
-          end
-          ffi.lua_pushtvalue(L, cb)
-          const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
-          ctx.L = L; ctx.callback_stack_idx = ffi.lua_gettop(L); ctx.mode = 4; ctx.fired = 0
-          const dbuf: owned *titan_protobuf_decorated_buf = foreign titan_protobuf_decorated_buf.new()
-          const buf_ptr = (dbuf as foreign *void) as foreign *titan_protobuf_buffer
-          if init_kind == 1 then
-            ffi.titan_protobuf_buf_init_heap(buf_ptr, 0)
-          else
-            test.assert(protobuf.init_heap_buffer(buf_ptr as foreign *void, 0))
-          end
-          defer ffi.titan_protobuf_buf_free_heap(buf_ptr)
-          dbuf.buf.grow = decorated_collect_grow
-          dbuf.ctx = ctx
-          test.assert(dbuf.buf.context == nil)
-          invoke_decorated(buf_ptr, box.owner, entry_mode)
-          test.assert(ctx.fired == 1)
-          gc.collect(); gc.collect()
-          test.assert(oracle[1] == nil, "test held an external strong ref to decorated child")
-          const dec: GrowMutableChildOwner = protobuf.deserialize_nominal_buffer(
-              dbuf.buf.data as foreign const *void, dbuf.buf.length as integer,
-              "protobuf.tests.GrowMutableChildOwner", false)
-          test.assert((dec.child.row[0] as integer) == -111111
-              and (dec.child.row[3] as integer) == 444444)
-        end
+        run_collecting_grow_case(init_kind, entry_mode, make_arr_owner, mutate_arr, check_arr, "decorated nums")
+        run_collecting_grow_case(init_kind, entry_mode, make_i64_owner, mutate_i64, check_i64, "decorated raw_i64")
+        run_collecting_grow_case(init_kind, entry_mode, make_child_owner, mutate_child, check_child, "decorated child")
       end)
     end
+  end
+end
+
+-- WW-9 (#115): Fail-closed rejection when a to_transfer_payload hook or
+-- registered resource callback mutates active_buf.grow during an encode.
+local in_flight_hook_calls = 0
+local in_flight_resource_calls = 0
+local in_flight_target_buf: foreign *titan_protobuf_buffer = nil
+
+local foreign function in_flight_counting_grow(
+    buf: *titan_protobuf_buffer, min_capacity: size_t): int
+  return ffi.titan_protobuf_heap_grow(buf, min_capacity)
+end
+
+local foreign function in_flight_counting_grow_tracked(
+    buf: *titan_protobuf_buffer, min_capacity: size_t): int
+  local dbuf = buf as *titan_protobuf_decorated_buf
+  if dbuf.ctx ~= nil then dbuf.ctx.fired = dbuf.ctx.fired + 1 end
+  return ffi.titan_protobuf_heap_grow(buf, min_capacity)
+end
+
+record InFlightGrowHook
+  local const tag: string
+end
+
+function InFlightGrowHook.new(tag: string): InFlightGrowHook
+  return { tag = tag }
+end
+
+function InFlightGrowHook:to_transfer_payload(): string
+  in_flight_hook_calls = in_flight_hook_calls + 1
+  if in_flight_target_buf ~= nil then
+    in_flight_target_buf.grow = in_flight_counting_grow_tracked
+  end
+  return self.tag
+end
+
+function InFlightGrowHook.from_transfer_payload(payload: string): InFlightGrowHook
+  return InFlightGrowHook(payload)
+end
+
+record InFlightHookWithTail
+  const hook: InFlightGrowHook
+  const ints: {integer}
+  const raw: owned int64_t[]
+  const fixed: foreign titan_protobuf_i32_4
+  const tail: string
+end
+
+record InFlightGrowResource
+  const id: integer
+end
+
+record InFlightResourceWithTail
+  const res: InFlightGrowResource
+  const ints: {integer}
+  const raw: owned int64_t[]
+  const fixed: foreign titan_protobuf_i32_4
+  const tail: string
+end
+
+local in_flight_resource_registered = false
+
+function test_in_flight_hook_and_resource_grow_mutation_rejected(context: test.Context)
+  if not in_flight_resource_registered then
+    in_flight_resource_registered = true
+    const proto = InFlightGrowResource(0)
+    case reflect.inspect(proto)
+    when is_record(rv) then
+      protobuf.register_resource_codec(proto, rv.type,
+          function (_ctx: value, _val: value): integer
+            in_flight_resource_calls = in_flight_resource_calls + 1
+            if in_flight_target_buf ~= nil then
+              in_flight_target_buf.grow = in_flight_counting_grow_tracked
+            end
+            return 7
+          end,
+          function (_ctx: value, _data: foreign const *void, _len: integer): value
+            return InFlightGrowResource(7)
+          end)
+    else raise "expected record for InFlightGrowResource"
+    end
+  end
+
+  const ints: {integer} = {}
+  for i = 1, 96 do ints[i] = i * 5 - 200 end
+  const raw: owned int64_t[] = foreign int64_t.new_array(96)
+  for i = 0, 95 do raw[i] = ((i as integer) * 10000 - 500000) as foreign int64_t end
+  local fixed = foreign int32_t.new_array(4)
+  fixed[0] = 1; fixed[1] = 2; fixed[2] = 3; fixed[3] = 4
+  const tail_str = string.rep("tail-", 32)
+  const hook_rec = InFlightHookWithTail(InFlightGrowHook("in-flight"), ints, raw, fixed, tail_str)
+  const res_rec = InFlightResourceWithTail(InFlightGrowResource(1), ints, raw, fixed, tail_str)
+  test.assert(protobuf.find_generated_codec(hook_rec) ~= nil)
+  test.assert(protobuf.find_generated_codec(res_rec) ~= nil)
+
+  local run_case = function (is_resource: boolean, fixed_buf: boolean, entry_mode: integer)
+    const rec: value = is_resource and (res_rec as value) or (hook_rec as value)
+    const dbuf: owned *titan_protobuf_decorated_buf = foreign titan_protobuf_decorated_buf.new()
+    const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
+    ctx.fired = 0
+    dbuf.ctx = ctx
+    const buf_ptr = (dbuf as foreign *void) as foreign *titan_protobuf_buffer
+    const backing: owned uint8_t[] = foreign uint8_t.new_array(512)
+    if fixed_buf then
+      ffi.titan_protobuf_buf_init(buf_ptr, backing, 0, 512, nil, nil)
+    else
+      test.assert(protobuf.init_heap_buffer(buf_ptr as foreign *void, 0))
+    end
+    defer do
+      in_flight_target_buf = nil
+      if not fixed_buf then ffi.titan_protobuf_buf_free_heap(buf_ptr) end
+    end
+    in_flight_hook_calls = 0
+    in_flight_resource_calls = 0
+    in_flight_target_buf = buf_ptr
+    test.assert(dbuf.buf.context == nil)
+    local err_msg = ""
+    do
+      if entry_mode == 1 or entry_mode == 2 then
+        const prev = protobuf.use_generated_codecs(entry_mode == 1)
+        defer protobuf.use_generated_codecs(prev)
+        protobuf.serialize_to_buffer(buf_ptr as foreign *void, rec)
+      elseif entry_mode == 3 then
+        const prev = protobuf.use_generated_codecs(true)
+        defer protobuf.use_generated_codecs(prev)
+        const codec = protobuf.find_generated_codec(rec)
+        test.assert(codec ~= nil)
+        test.assert(protobuf.serialize_generated_to_buffer(
+            buf_ptr as foreign *void, codec, rec, nil))
+      else
+        const prev = protobuf.use_generated_codecs(entry_mode == 4)
+        defer protobuf.use_generated_codecs(prev)
+        case reflect.inspect(rec)
+        when is_record(rv) then
+          protobuf.serialize_inspected_record_to_buffer(buf_ptr as foreign *void, rv, nil)
+        else raise "expected record"
+        end
+      end
+      raise "expected buffer grow callback changed error"
+    catch
+      test.assert(error is string)
+      err_msg = error as string
+    end
+    test.assert(err_msg == "protobuf: buffer grow callback changed during encode",
+        "unexpected error: " .. err_msg)
+    test.assert(ctx.fired == 0, "decorated grow callback must never have been invoked")
+    if is_resource then
+      test.assert(in_flight_resource_calls == 1, "resource callback ran " .. in_flight_resource_calls .. " times")
+    else
+      test.assert(in_flight_hook_calls == 1, "hook callback ran " .. in_flight_hook_calls .. " times")
+    end
+  end
+
+  for entry_mode = 1, 5 do
+    context:run("hook_heap_entry_" .. entry_mode, function (_: test.Context)
+      run_case(false, false, entry_mode)
+    end)
+    context:run("hook_fixed_entry_" .. entry_mode, function (_: test.Context)
+      run_case(false, true, entry_mode)
+    end)
+    context:run("resource_heap_entry_" .. entry_mode, function (_: test.Context)
+      run_case(true, false, entry_mode)
+    end)
+  end
+
+  -- Also verify mutating to a simple non-ctx grow function fails cleanly.
+  context:run("hook_simple_grow_fn", function (_: test.Context)
+    const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+    test.assert(protobuf.init_heap_buffer(buf as foreign *void, 0))
+    defer ffi.titan_protobuf_buf_free_heap(buf)
+    buf.grow = in_flight_counting_grow
+    -- Pre-entry custom grow with benign hook that does NOT change buf.grow succeeds!
+    in_flight_target_buf = nil
+    in_flight_hook_calls = 0
+    protobuf.serialize_to_buffer(buf as foreign *void, hook_rec)
+    test.assert(in_flight_hook_calls == 1)
+    const dec: InFlightHookWithTail = protobuf.deserialize_nominal_buffer(
+        buf.data as foreign const *void, buf.length as integer,
+        "protobuf.tests.InFlightHookWithTail", false)
+    test.assert(#dec.ints == 96 and #dec.raw == 96 and dec.tail == tail_str)
+  end)
+end
+
+-- WW9F-1: protobuf.init_heap_buffer prefix validation, zero-fill, and failure state contract.
+function test_init_heap_buffer_prefix_contract(_: test.Context)
+  -- (1) Zero prefix: initialized empty, ready for serialize_to_buffer.
+  do
+    const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+    test.assert(protobuf.init_heap_buffer(buf as foreign *void, 0))
+    defer ffi.titan_protobuf_buf_free_heap(buf)
+    test.assert(buf.data == nil and (buf.length as integer) == 0
+        and (buf.capacity as integer) == 0 and buf.context == nil and buf.grow ~= nil)
+    protobuf.serialize_to_buffer(buf as foreign *void, IntegerValue(42))
+    const dec: IntegerValue = protobuf.deserialize_nominal_buffer(
+        buf.data as foreign const *void, buf.length as integer,
+        "protobuf.tests.IntegerValue", false)
+    test.assert(dec.number == 42)
+  end
+  -- (2) Nonzero prefixes (1 and 16): zero-filled, length == prefix_size, append follows prefix.
+  const prefixes: {integer} = {1, 16}
+  for idx = 1, #prefixes do
+    const p = prefixes[idx]
+    const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+    test.assert(protobuf.init_heap_buffer(buf as foreign *void, p))
+    defer ffi.titan_protobuf_buf_free_heap(buf)
+    test.assert(buf.data ~= nil and (buf.length as integer) == p
+        and (buf.capacity as integer) >= p and buf.context == nil)
+    const lead = buf.data as string(p)
+    test.assert(lead == string.rep("\0", p))
+    protobuf.serialize_to_buffer(buf as foreign *void, IntegerValue(99))
+    const full = buf.data as string(buf.length)
+    test.assert(string.sub(full, 1, p) == string.rep("\0", p))
+    const body = string.sub(full, p + 1)
+    const dec: IntegerValue = protobuf.deserialize(body, descriptor(IntegerValue(0)))
+    test.assert(dec.number == 99)
+  end
+  -- (3) Negative prefixes: return false, leave buf in defined empty free-safe state.
+  const negs: {integer} = {-1, -4294967296}
+  for idx = 1, #negs do
+    const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+    -- Seed non-zero fields to verify init_heap_buffer always resets buf on failure.
+    buf.length = 77
+    buf.capacity = 88
+    test.assert(not protobuf.init_heap_buffer(buf as foreign *void, negs[idx]))
+    defer ffi.titan_protobuf_buf_free_heap(buf)
+    test.assert(buf.data == nil and (buf.length as integer) == 0
+        and (buf.capacity as integer) == 0 and buf.context == nil and buf.grow ~= nil)
+  end
+  -- (4) Target-conditional unrepresentable positive prefix (> SIZE_MAX on 32-bit/Wasm32).
+  const size_bytes: integer = foreign size_t.sizeof
+  if size_bytes < 8 then
+    const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+    buf.length = 77
+    buf.capacity = 88
+    const too_big = 1 << (size_bytes * 8)
+    test.assert(not protobuf.init_heap_buffer(buf as foreign *void, too_big))
+    defer ffi.titan_protobuf_buf_free_heap(buf)
+    test.assert(buf.data == nil and (buf.length as integer) == 0
+        and (buf.capacity as integer) == 0 and buf.context == nil and buf.grow ~= nil)
   end
 end
 

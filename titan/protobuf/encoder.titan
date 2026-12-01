@@ -286,8 +286,12 @@ local function Encoder:hook_field(
   self:enter(actual.value)
   defer self.active[actual.value] = nil
   if codec_trace ~= nil then return end
+  const saved_grow = buf.grow
   const payload = encode_transfer_payload(
       actual.value, encode, "protobuf: cyclic object graph")
+  if buffer_grow_changed(buf, saved_grow) ~= 0 then
+    raise "protobuf: buffer grow callback changed during encode"
+  end
   write_bytes(buf, number, payload)
 end
 
