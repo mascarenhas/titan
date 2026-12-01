@@ -33,12 +33,14 @@ $SIGS
 -- no loader data at all.
 postamble = [[
 ${DEFLINE}int $LUAOPEN_NAME(lua_State *L) {
+    int _is_preload = 0;
     int _file_load = lua_type(L, 2) == LUA_TSTRING;
     if (_file_load) {
         size_t _data_len;
         const char *_data = lua_tolstring(L, 2, &_data_len);
-        _file_load = _data_len != sizeof(":preload:") - 1 ||
-            memcmp(_data, ":preload:", _data_len) != 0;
+        _is_preload = _data_len == sizeof(":preload:") - 1 &&
+            memcmp(_data, ":preload:", _data_len) == 0;
+        _file_load = !_is_preload;
     }
     if (_file_load && lua_type(L, 1) == LUA_TSTRING) {
         size_t _requested_len;
@@ -48,7 +50,9 @@ ${DEFLINE}int $LUAOPEN_NAME(lua_State *L) {
             return luaL_error(L, "module name mismatch: requested '%s', "
                 "provider defines '%s'", _requested, $LOGICALNAME);
     }
-    titan_invalidate_backtrace_state(L);
+    if (!_is_preload) {
+        titan_invalidate_backtrace_state(L);
+    }
     Udata *mod = $INITNAME(L);
     setuvalue(L, s2v(L->top.p), mod);
     L->top.p++;

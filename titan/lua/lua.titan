@@ -288,12 +288,14 @@ local function Lua:initialize()
     entries[index - 1].loader = snapshot[index].loader
     entries[index - 1].symbols = snapshot[index].symbols
   end
+  const bt_shared = ffi.titan_backtrace_shared_handle(L)
   self.handle = ffi.luaL_newstate()
   if not self.handle then raise "cannot create independent Lua state" end
   local initialization = foreign titan_lua_open.new()
   initialization.state = self.handle
   initialization.preloads = entries
   initialization.count = #snapshot
+  initialization.bt_shared = bt_shared
   const status = lua_state_open(initialization)
   if status ~= ffi.LUA_OK then
     if ffi.lua_gettop(self.handle) > 0 then

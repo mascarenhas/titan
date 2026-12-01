@@ -509,11 +509,10 @@ local function check_arrays_and_owned_c_transfer(run: IndependentRun)
   const out_bi: owned int[] = r_bi:to_value()
   test.assert(#out_bi == 3 and out_bi[0] == -5 and out_bi[2] == 17)
 
-  -- Typedef owned LuaFixtureI64[] demand-loads lua.transfer_fixture in a fresh state.
-  const fresh = tlua.new()
-  defer fresh:close()
+  -- Typedef owned LuaFixtureI64[] demand-loads lua.transfer_fixture in `state`
+  -- (which has not yet loaded lua.transfer_fixture).
   const td = transfer_fixture.owned_fixture_i64()
-  const r_td: async.TransferValue = run(fresh, [[
+  const r_td: async.TransferValue = run(state, [[
     local arr = ...
     local fixture = require('lua.transfer_fixture')
     return fixture.sum_owned_fixture_i64(arr), arr
@@ -537,68 +536,9 @@ local function check_arrays_and_owned_c_transfer(run: IndependentRun)
     return box[2].number
   ]], nil, async.TransferValue.from_value(mixed_root_arr))
   test.assert(transfer_integer(r_fresh_arr) == 42)
+end
 
-  -- WW-10: Standalone legacy record/union TransferValue:to_value() outside a packet
-  -- MUST NOT invoke nested arm-5 module loaders, whereas flat root Arrays DO load
-  -- on demand (and standalone protobuf.deserialize never loads).
-  const ww10_state = tlua.new()
-  defer ww10_state:close()
-  const ww10_ok: async.TransferValue = run(ww10_state, [[
-    local tr = require('titan.transfer')
-    local pb = require('titan.protobuf')
-    require('lua.transfer_fixture')
-
-    local function bytes_field(num, s)
-      return string.char(num * 8 + 2, #s) .. s
-    end
-    local function arm5_value_bytes(mod_name)
-      local nom = bytes_field(1, mod_name) .. bytes_field(2, mod_name .. ".Hidden") .. bytes_field(3, "")
-      return bytes_field(5, nom)
-    end
-
-    local calls = { legacy = 0, flat_arr = 0, standalone_pb = 0 }
-    package.preload['ww10_legacy_probe'] = function() calls.legacy = calls.legacy + 1; return {} end
-    package.preload['ww10_arr_probe'] = function() calls.flat_arr = calls.flat_arr + 1; return {} end
-    package.preload['ww10_pb_probe'] = function() calls.standalone_pb = calls.standalone_pb + 1; return {} end
-
-    -- (1) Standalone TransferValue.is_record outside packet: MUST reject WITHOUT invoking preload!
-    local rec_wire = bytes_field(1, arm5_value_bytes('ww10_legacy_probe'))
-    local ok_rec, err_rec = pcall(function()
-      return tr.TransferValue.is_record('lua.transfer_fixture',
-          'lua.transfer_fixture.TransferValueBox', rec_wire):to_value()
-    end)
-    assert(not ok_rec and tostring(err_rec):find('unknown nominal type ww10_legacy_probe.Hidden', 1, true), tostring(err_rec))
-    assert(calls.legacy == 0, 'standalone is_record:to_value invoked nested arm-5 initializer!')
-
-    -- (2) Standalone TransferValue.is_union outside packet: MUST reject WITHOUT invoking preload!
-    local union_wire = bytes_field(2, bytes_field(1, arm5_value_bytes('ww10_legacy_probe')))
-    local ok_uni, err_uni = pcall(function()
-      return tr.TransferValue.is_union('lua.transfer_fixture',
-          'lua.transfer_fixture.TransferValueChoice', union_wire):to_value()
-    end)
-    assert(not ok_uni and tostring(err_uni):find('unknown nominal type ww10_legacy_probe.Hidden', 1, true), tostring(err_uni))
-    assert(calls.legacy == 0, 'standalone is_union:to_value invoked nested arm-5 initializer!')
-
-    -- (3) Standalone protobuf.deserialize: MUST reject WITHOUT invoking preload!
-    local pb_rec_wire = bytes_field(1, arm5_value_bytes('ww10_pb_probe'))
-    local ok_pb, err_pb = pcall(function()
-      return pb.deserialize(pb_rec_wire,
-          require('titan.reflect').Type.is_named(
-              require('titan.reflect').NamedType('lua.transfer_fixture.TransferValueBox')))
-    end)
-    assert(not ok_pb and tostring(err_pb):find('unknown nominal type ww10_pb_probe.Hidden', 1, true), tostring(err_pb))
-    assert(calls.standalone_pb == 0, 'standalone protobuf.deserialize invoked nested initializer!')
-
-    -- (4) Positive control: flat root Array TransferValue.is_array DOES invoke loader!
-    local arr_wire = bytes_field(1, bytes_field(1, arm5_value_bytes('ww10_arr_probe'))) .. '\16\0'
-    local ok_arr = pcall(function()
-      return tr.TransferValue.is_array(arr_wire):to_value()
-    end)
-    assert(not ok_arr and calls.flat_arr == 1, 'flat root Array did not invoke nested loader: ' .. tostring(calls.flat_arr))
-    return calls.legacy == 0 and calls.standalone_pb == 0 and calls.flat_arr == 1
-  ]])
-  test.assert(ww10_ok:to_value() == true)
-
+local function check_standalone_load_policy_and_hostile_owned_wire()
   -- WW-7: Single-fault descriptor disagreements on BOTH fresh and already-loaded states,
   -- verifying ZERO lasting LUA_REGISTRYINDEX growth on every rejection!
   const real_i64_td = transfer_fixture.owned_fixture_type_data("i64")
@@ -619,7 +559,7 @@ local function check_arrays_and_owned_c_transfer(run: IndependentRun)
   for stage = 1, 2 do
     const hostile_state = tlua.new()
     defer hostile_state:close()
-    const reg_delta: async.TransferValue = run(hostile_state, [[
+    const reg_delta: async.TransferValue = hostile_state:run([[
       local preload_first, i64_wf, dbl_wf, struct_int, dbl_qual = ...
       local tr = require('titan.transfer')
       local reg = debug.getregistry()
@@ -678,7 +618,53 @@ local function check_arrays_and_owned_c_transfer(run: IndependentRun)
       end)
       assert(not ok7 and tostring(err7):find("unknown owned foreign array type", 1, true), tostring(err7))
       assert(reg["Titan owned C owned bogus.ffi.Bogus[] metatable"] == nil)
-      return count_owned() - after_legit_load
+      local delta = count_owned() - after_legit_load
+      if preload_first == 2 then
+        -- WW-10: Standalone legacy record/union TransferValue:to_value() outside a packet
+        -- MUST NOT invoke nested arm-5 module loaders, whereas flat root Arrays DO load
+        -- on demand (and standalone protobuf.deserialize never loads).
+        local pb = require('titan.protobuf')
+        local function bytes_field(num, s)
+          return string.char(num * 8 + 2, #s) .. s
+        end
+        local function arm5_value_bytes(mod_name)
+          local nom = bytes_field(1, mod_name) .. bytes_field(2, mod_name .. ".Hidden") .. bytes_field(3, "")
+          return bytes_field(5, nom)
+        end
+        local calls = { legacy = 0, flat_arr = 0, standalone_pb = 0 }
+        package.preload['ww10_legacy_probe'] = function() calls.legacy = calls.legacy + 1; return {} end
+        package.preload['ww10_arr_probe'] = function() calls.flat_arr = calls.flat_arr + 1; return {} end
+        package.preload['ww10_pb_probe'] = function() calls.standalone_pb = calls.standalone_pb + 1; return {} end
+        local rec_wire = bytes_field(1, arm5_value_bytes('ww10_legacy_probe'))
+        local ok_rec, err_rec = pcall(function()
+          return tr.TransferValue.is_record('lua.transfer_fixture',
+              'lua.transfer_fixture.TransferValueBox', rec_wire):to_value()
+        end)
+        assert(not ok_rec and tostring(err_rec):find('unknown nominal type ww10_legacy_probe.Hidden', 1, true), tostring(err_rec))
+        assert(calls.legacy == 0, 'standalone is_record:to_value invoked nested arm-5 initializer!')
+        local union_wire = bytes_field(2, bytes_field(1, arm5_value_bytes('ww10_legacy_probe')))
+        local ok_uni, err_uni = pcall(function()
+          return tr.TransferValue.is_union('lua.transfer_fixture',
+              'lua.transfer_fixture.TransferValueChoice', union_wire):to_value()
+        end)
+        assert(not ok_uni and tostring(err_uni):find('unknown nominal type ww10_legacy_probe.Hidden', 1, true), tostring(err_uni))
+        assert(calls.legacy == 0, 'standalone is_union:to_value invoked nested arm-5 initializer!')
+        local pb_rec_wire = bytes_field(1, arm5_value_bytes('ww10_pb_probe'))
+        local ok_pb, err_pb = pcall(function()
+          return pb.deserialize(pb_rec_wire,
+              require('titan.reflect').Type.is_named(
+                  require('titan.reflect').NamedType('lua.transfer_fixture.TransferValueBox')))
+        end)
+        assert(not ok_pb and tostring(err_pb):find('unknown nominal type ww10_pb_probe.Hidden', 1, true), tostring(err_pb))
+        assert(calls.standalone_pb == 0, 'standalone protobuf.deserialize invoked nested initializer!')
+        local arr_wire = bytes_field(1, bytes_field(1, arm5_value_bytes('ww10_arr_probe'))) .. '\16\0'
+        local ok_arr = pcall(function()
+          return tr.TransferValue.is_array(arr_wire):to_value()
+        end)
+        assert(not ok_arr and calls.flat_arr == 1, 'flat root Array did not invoke nested loader: ' .. tostring(calls.flat_arr))
+        assert(calls.legacy == 0 and calls.standalone_pb == 0 and calls.flat_arr == 1)
+      end
+      return delta
     ]], nil,
       async.TransferValue.is_integer(stage),
       async.TransferValue.is_string(i64_wrong_wf),
@@ -693,4 +679,7 @@ end
 function test_lua_independent_transfers_arrays_and_owned_c_arrays(
     context: test.Context)
   with_independent_runners(context, check_arrays_and_owned_c_transfer)
+  context:run("standalone_load_policy_and_hostile_owned_wire", function (_: test.Context)
+    check_standalone_load_policy_and_hostile_owned_wire()
+  end)
 end

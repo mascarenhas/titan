@@ -157,6 +157,57 @@ TITAN_RUNTIME_FUNC TITAN_COLD l_noret titan_unwind_guard_failed(lua_State *L,
 #define TITAN_PATH_KEY "ec10e486-d8fd-11e7-87f4-e7e9581a929c"
 #define TITAN_LIBS_KEY "ecfc9174-d8fd-11e7-8be2-abbaa3ded45f"
 #define TITAN_BT_STATE_KEY "a222927d-0e7b-4f7a-93d9-1a6ce7111a5c"
+#define TITAN_BT_CACHE_MT "a222927d-0e7b-4f7a-93d9-1a6ce7111a5c:mt"
+
+#if !defined(TITAN_TARGET_BROWSER)
+/* Shared across a Lua state and every independent state / worker thread it
+** spawns via lua.new(). Refcounted so the final lua_close frees the holder
+** cleanly under LeakSanitizer while keeping the libbacktrace snapshot warm.
+** Permanent provider loads bump `generation` and clear `state` in place;
+** Lua C-library opens detach the opening state so a child's dlclose cannot
+** point its parent at an unloaded image. */
+typedef struct titan_bt_shared {
+    void *state;
+    uint64_t generation;
+    size_t refs;
+    int init_lock;
+} titan_bt_shared;
+
+typedef struct titan_bt_cache {
+    titan_bt_shared *shared;
+} titan_bt_cache;
+
+static inline void titan_bt_shared_retain(titan_bt_shared *shared) {
+    if (shared != NULL) {
+        __atomic_fetch_add(&shared->refs, (size_t)1, __ATOMIC_RELAXED);
+    }
+}
+
+static inline void titan_bt_shared_release(titan_bt_shared *shared) {
+    if (shared != NULL &&
+            __atomic_fetch_sub(&shared->refs, (size_t)1, __ATOMIC_ACQ_REL) == 1) {
+        free(shared);
+    }
+}
+
+static inline void titan_bt_invalidate_shared(lua_State *L) {
+    int top = lua_gettop(L);
+    if (!lua_checkstack(L, 2)) return;
+    lua_pushliteral(L, TITAN_BT_STATE_KEY);
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    if (lua_type(L, -1) == LUA_TUSERDATA &&
+            lua_rawlen(L, -1) == sizeof(titan_bt_cache)) {
+        titan_bt_cache *cache = (titan_bt_cache *)lua_touserdata(L, -1);
+        if (cache->shared != NULL) {
+            __atomic_fetch_add(&cache->shared->generation, (uint64_t)1,
+                               __ATOMIC_SEQ_CST);
+            __atomic_store_n(&cache->shared->state, (void *)NULL,
+                             __ATOMIC_SEQ_CST);
+        }
+    }
+    lua_settop(L, top);
+}
+#endif
 
 /* Registry sub-table mapping a native Titan C symbol name (the mangled name the
 ** coder emits for a function/method/static/anonymous native entry) -> the

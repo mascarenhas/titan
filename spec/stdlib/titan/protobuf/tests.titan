@@ -6,6 +6,7 @@ local string = import "string"
 local gc = import "gc"
 local transfer = import "transfer"
 local coroutine = import "coroutine"
+local owned_fixture = import "protobuf.owned_fixture.titan"
 foreign import "titan/ffi.h"
 foreign import "limits.h"
 foreign import "protobuf_fixture.h"
@@ -3051,10 +3052,6 @@ function test_reflective_dynamic_coroutine_stack(context: test.Context)
   end)
 end
 
-foreign type PbUserI64 = int64_t
-foreign type PbUserF32 = float
-foreign type PbUserF64 = double
-foreign type PbUserStruct = titan_protobuf_packet
 
 record PackedScalarsRec
   const bools: {boolean}
@@ -3071,117 +3068,6 @@ record ValueArrayFieldRec
   const opt_items: {value?}
 end
 
-record OwnedPrimitiveRec
-  const b: owned bool[]
-  const c: owned char[]
-  const sc: owned signed char[]
-  const uc: owned unsigned char[]
-  const s: owned short[]
-  const us: owned unsigned short[]
-  const i: owned int[]
-  const ui: owned unsigned int[]
-  const l: owned long[]
-  const ul: owned unsigned long[]
-  const ll: owned long long[]
-  const ull: owned unsigned long long[]
-  const f: owned float[]
-  const d: owned double[]
-  const i64: owned int64_t[]
-  const u64: owned uint64_t[]
-  const sz: owned size_t[]
-  const pd: owned ptrdiff_t[]
-  const ip: owned intptr_t[]
-  const up: owned uintptr_t[]
-  const u_i64: owned PbUserI64[]
-  const u_f32: owned PbUserF32[]
-  const u_f64: owned PbUserF64[]
-end
-
-record OwnedOptionalRec
-  const present: owned int32_t[]?
-  const absent: owned int32_t[]?
-end
-
-record OwnedSingleInt64
-  const data: owned int64_t[]
-end
-
-record OwnedSingleUint64
-  const data: owned uint64_t[]
-end
-
-record OwnedSingleBool
-  const data: owned bool[]
-end
-
-record GrowFixedOnly
-  row: foreign titan_protobuf_i32_4
-end
-
-record GrowMutableArrOwner
-  nums: {integer}
-end
-
-record GrowMutableOwnedI64Owner
-  raw: owned int64_t[]
-end
-
-record GrowMutableOwnedDblOwner
-  raw: owned double[]
-end
-
-record GrowMutableChildOwner
-  child: GrowFixedOnly
-end
-
-record GrowOwnerBox
-  owner: value
-end
-
-record OwnedSingleChar
-  const data: owned char[]
-end
-
-record OwnedSingleUserI64
-  const data: owned PbUserI64[]
-end
-
-record OwnedSingleUserF64
-  const data: owned PbUserF64[]
-end
-
-record OwnedSingleUserStruct
-  const data: owned PbUserStruct[]
-end
-
-record OwnedSingleInts
-  const data: {integer}
-end
-
-record OwnedUnsupportedPtr
-  const p: owned *int
-end
-
-record OwnedUnsupportedPtrArr
-  const p: owned (*int)[]
-end
-
-record FixedPrimitiveArraysRec
-  const ints: foreign titan_protobuf_i32_4
-  const uints: foreign titan_protobuf_u16_3
-  const f32s: foreign titan_protobuf_f32_3
-  const f64s: foreign titan_protobuf_f64_2
-  const chars: foreign titan_protobuf_char_4
-  const bools: foreign titan_protobuf_bool_3
-end
-
-record FixedSingleInt3
-  const row: foreign titan_protobuf_row
-end
-
-record FixedSingleU16_3
-  const row: foreign titan_protobuf_u16_3
-end
 
 local function count_owned_registry_entries(): integer
   const top = ffi.lua_gettop(L)
@@ -3355,7 +3241,7 @@ function test_packed_scalar_arrays_wire_interop_and_depth(context: test.Context)
 end
 
 function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
-  const make_all = function (): OwnedPrimitiveRec
+  const make_all = function (): owned_fixture.OwnedPrimitiveRec
     const b: owned bool[] = foreign bool.new_array(2); b[0] = 1; b[1] = 0
     const c: owned char[] = foreign char.new_array(2); c[0] = 65; c[1] = 0
     const sc: owned signed char[] = foreign signed char.new_array(2); sc[0] = -128; sc[1] = 127
@@ -3379,7 +3265,7 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
     const u_i64: owned PbUserI64[] = foreign PbUserI64.new_array(2); u_i64[0] = -999; u_i64[1] = 999
     const u_f32: owned PbUserF32[] = foreign PbUserF32.new_array(0)
     const u_f64: owned PbUserF64[] = foreign PbUserF64.new_array(2); u_f64[0] = -0.5; u_f64[1] = 2.5
-    return OwnedPrimitiveRec(b, c, sc, uc, s, us, i, ui, l, ul, ll, ull, f, d,
+    return owned_fixture.OwnedPrimitiveRec(b, c, sc, uc, s, us, i, ui, l, ul, ll, ull, f, d,
         i64, u64, sz, pd, ip, up, u_i64, u_f32, u_f64)
   end
 
@@ -3389,7 +3275,7 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
 
     const orig = make_all()
     const wire = protobuf.serialize(orig)
-    const dec: OwnedPrimitiveRec = protobuf.deserialize(wire, descriptor(orig))
+    const dec: owned_fixture.OwnedPrimitiveRec = protobuf.deserialize(wire, descriptor(orig))
     test.assert(#dec.b == 2 and (dec.b[0] as integer) == 1 and (dec.b[1] as integer) == 0)
     test.assert(#dec.c == 2 and (dec.c[0] as integer) == 65 and (dec.c[1] as integer) == 0)
     test.assert(#dec.sc == 2 and (dec.sc[0] as integer) == -128 and (dec.sc[1] as integer) == 127)
@@ -3415,7 +3301,7 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
     -- Optional owned T[] present and absent.
     const opt_arr: owned int32_t[] = foreign int32_t.new_array(2)
     opt_arr[0] = -42; opt_arr[1] = 42
-    const opt_d: OwnedOptionalRec = roundtrip(OwnedOptionalRec(opt_arr, nil))
+    const opt_d: owned_fixture.OwnedOptionalRec = roundtrip(owned_fixture.OwnedOptionalRec(opt_arr, nil))
     const opt_p? = opt_d.present
     test.assert(opt_p ~= nil and #opt_p == 2 and (opt_p[0] as integer) == -42 and opt_d.absent == nil)
 
@@ -3432,9 +3318,9 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
 
     -- Static plain `char` emits sint64 on every target (ZigZag 65 -> 130 -> 0x82 0x01).
     const ch_arr: owned char[] = foreign char.new_array(1); ch_arr[0] = 65
-    const ch_wire = protobuf.serialize(OwnedSingleChar(ch_arr))
+    const ch_wire = protobuf.serialize(owned_fixture.OwnedSingleChar(ch_arr))
     test.assert(ch_wire == string.char(10, 4, 10, 2, 130, 1))
-    const ch_schema = protobuf.schema(descriptor(OwnedSingleChar(ch_arr)))
+    const ch_schema = protobuf.schema(descriptor(owned_fixture.OwnedSingleChar(ch_arr)))
     test.assert(string.find(ch_schema, "repeated sint64 items = 1;") ~= nil, ch_schema)
   end
   context:run("generated", function (_: test.Context) run_mode(true) end)
@@ -3444,7 +3330,7 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
     -- Out-of-range _Bool in wire (value 2) raises exact diagnostic.
     const bad_bool_wire = backpatch_field(1, backpatch_field(1, string.char(2)))
     expect_error(function ()
-      protobuf.deserialize(bad_bool_wire, descriptor(OwnedSingleBool(foreign bool.new_array(0))))
+      protobuf.deserialize(bad_bool_wire, descriptor(owned_fixture.OwnedSingleBool(foreign bool.new_array(0))))
     end, "protobuf: foreign boolean out of range")
 
     -- Mathematical 64-bit cross-signedness checks via arm 7:
@@ -3469,20 +3355,80 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
 
     -- Unsupported owned C types remain rejected.
     expect_error(function ()
-      protobuf.serialize(OwnedUnsupportedPtr(foreign int.new()))
+      protobuf.serialize(owned_fixture.OwnedUnsupportedPtr(foreign int.new()))
     end, "unsupported field type")
     expect_error(function ()
-      protobuf.serialize(OwnedUnsupportedPtrArr(foreign (*int).new_array(1)))
+      protobuf.serialize(owned_fixture.OwnedUnsupportedPtrArr(foreign (*int).new_array(1)))
     end, "unsupported field type")
     expect_error(function ()
       protobuf.serialize(AnyValue(foreign int.new()))
     end, "unsupported dynamic value")
 
+    -- Extract real hydrated descriptors and origins for PbUserI64, int64_t, PbUserF64, and PbUserStruct.
+    local static_user_i64_desc_opt: reflect.Type? = nil
+    local i64_typedef_desc_opt: reflect.Type? = nil
+    local i64_target_desc_opt: reflect.Type? = nil
+    local user_i64_origin = ""
+    local i64_origin = ""
+    local user_f64_origin = ""
+    local user_struct_origin = ""
+    case descriptor(owned_fixture.OwnedSingleUserI64(foreign PbUserI64.new_array(0)))
+    when is_record(rt) then
+      static_user_i64_desc_opt = rt.fields[1].type
+      case rt.fields[1].type
+      when is_owned_foreign_array(oa) then
+        case oa.elem_descriptor
+        when is_foreign_typedef{origin, target_descriptor} then
+          if origin ~= nil then user_i64_origin = origin end
+          i64_typedef_desc_opt = target_descriptor
+          case target_descriptor
+          when is_foreign_typedef{iorig = origin, itarget = target_descriptor} then
+            if iorig ~= nil then i64_origin = iorig end
+            i64_target_desc_opt = itarget
+          end
+        end
+      end
+    end
+    case descriptor(owned_fixture.OwnedSingleUserF64(foreign PbUserF64.new_array(0)))
+    when is_record(rt) then
+      case rt.fields[1].type
+      when is_owned_foreign_array(oa) then
+        case oa.elem_descriptor
+        when is_foreign_typedef{origin} then
+          if origin ~= nil then user_f64_origin = origin end
+        end
+      end
+    end
+    const _touch_struct = owned_fixture.OwnedSingleUserStruct(foreign PbUserStruct.new_array(0))
+    case descriptor(_touch_struct)
+    when is_record(rt) then
+      case rt.fields[1].type
+      when is_owned_foreign_array(oa) then
+        case oa.elem_descriptor
+        when is_foreign_typedef{origin} then
+          if origin ~= nil then user_struct_origin = origin end
+        end
+      end
+    end
+    while i64_target_desc_opt ~= nil do
+      case i64_target_desc_opt
+      when is_foreign_typedef{target_descriptor} then
+        i64_target_desc_opt = target_descriptor
+      else break
+      end
+    end
+    test.assert(static_user_i64_desc_opt ~= nil and i64_typedef_desc_opt ~= nil and i64_target_desc_opt ~= nil)
+    const static_user_i64_desc = static_user_i64_desc_opt
+    const i64_typedef_desc = i64_typedef_desc_opt
+    const i64_target_desc = i64_target_desc_opt
+    test.assert(#user_i64_origin > 0 and #i64_origin > 0
+        and #user_f64_origin > 0 and #user_struct_origin > 0)
+
     -- Descriptor-disagreement & zero registry growth on loaded state (Erratum #2):
     const before = count_owned_registry_entries()
     -- (1) Unknown typedef name/origin must not insert into LUA_REGISTRYINDEX.
-    const bogus_td = backpatch_field(1, "protobuf.tests")
-        .. backpatch_field(3, backpatch_field(1, "NoSuchType") .. backpatch_field(3, "protobuf.tests.ffi"))
+    const bogus_td = backpatch_field(1, "protobuf.owned_fixture")
+        .. backpatch_field(3, backpatch_field(1, "NoSuchType") .. backpatch_field(3, "protobuf.owned_fixture.ffi"))
         .. string.char(32, 1)
     expect_error(function ()
       protobuf.deserialize(value_wire(backpatch_field(7, backpatch_field(1, bogus_td))),
@@ -3501,10 +3447,8 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
         reflect.OwnedForeignArrayType(reflect.Type.is_foreign_float("double")))
     const flt_desc = reflect.Type.is_owned_foreign_array(
         reflect.OwnedForeignArrayType(reflect.Type.is_foreign_float("float")))
-    const long_desc = reflect.Type.is_owned_foreign_array(
-        reflect.OwnedForeignArrayType(reflect.Type.is_foreign_integer{
-          spelling = "long", is_signed = true, rank = 4, bits = 64,
-        }))
+    const underlying_i64_desc = reflect.Type.is_owned_foreign_array(
+        reflect.OwnedForeignArrayType(i64_target_desc))
     expect_error(function ()
       protobuf.serialize_fields({dbl_desc}, u8_arr)
     end, "protobuf: incompatible owned foreign array type")
@@ -3512,51 +3456,8 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
       protobuf.serialize_fields({flt_desc}, foreign int.new_array(2))
     end, "protobuf: incompatible owned foreign array type")
     expect_error(function ()
-      protobuf.serialize_fields({long_desc}, foreign int64_t.new_array(2))
+      protobuf.serialize_fields({underlying_i64_desc}, foreign int64_t.new_array(2))
     end, "protobuf: incompatible owned foreign array type")
-
-    -- Extract real hydrated origins for PbUserI64, int64_t, PbUserF64, and PbUserStruct.
-    local user_i64_origin = ""
-    local i64_origin = ""
-    local user_f64_origin = ""
-    local user_struct_origin = ""
-    case descriptor(OwnedSingleUserI64(foreign PbUserI64.new_array(0)))
-    when is_record(rt) then
-      case rt.fields[1].type
-      when is_owned_foreign_array(oa) then
-        case oa.elem_descriptor
-        when is_foreign_typedef{origin, target_descriptor} then
-          if origin ~= nil then user_i64_origin = origin end
-          case target_descriptor
-          when is_foreign_typedef{iorig = origin} then
-            if iorig ~= nil then i64_origin = iorig end
-          end
-        end
-      end
-    end
-    case descriptor(OwnedSingleUserF64(foreign PbUserF64.new_array(0)))
-    when is_record(rt) then
-      case rt.fields[1].type
-      when is_owned_foreign_array(oa) then
-        case oa.elem_descriptor
-        when is_foreign_typedef{origin} then
-          if origin ~= nil then user_f64_origin = origin end
-        end
-      end
-    end
-    const _touch_struct = OwnedSingleUserStruct(foreign PbUserStruct.new_array(0))
-    case descriptor(_touch_struct)
-    when is_record(rt) then
-      case rt.fields[1].type
-      when is_owned_foreign_array(oa) then
-        case oa.elem_descriptor
-        when is_foreign_typedef{origin} then
-          if origin ~= nil then user_struct_origin = origin end
-        end
-      end
-    end
-    test.assert(#user_i64_origin > 0 and #i64_origin > 0
-        and #user_f64_origin > 0 and #user_struct_origin > 0)
 
     -- WW-1: Static deserialize_fields with caller-forged reflect.Type typedef target/quals/signedness.
     const forged_static_double_on_i64 = reflect.Type.is_owned_foreign_array(
@@ -3574,14 +3475,7 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
     const forged_static_qual_on_i64 = reflect.Type.is_owned_foreign_array(
         reflect.OwnedForeignArrayType(reflect.Type.is_foreign_typedef{
           name = "PbUserI64",
-          target_descriptor = reflect.Type.is_foreign_typedef{
-            name = "int64_t",
-            target_descriptor = reflect.Type.is_foreign_integer{
-              spelling = "long", is_signed = true, rank = 4, bits = 64,
-            },
-            quals = {},
-            origin = i64_origin,
-          },
+          target_descriptor = i64_typedef_desc,
           quals = {"const"},
           origin = user_i64_origin,
         }))
@@ -3590,10 +3484,16 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
           backpatch_field(1, backpatch_field(1, string.char(2))),
           {forged_static_qual_on_i64})
     end, "protobuf: incompatible owned foreign array type")
-    const forged_static_signedness = reflect.Type.is_owned_foreign_array(
-        reflect.OwnedForeignArrayType(reflect.Type.is_foreign_integer{
-          spelling = "long", is_signed = false, rank = 4, bits = 64,
-        }))
+    local forged_static_signedness_opt: reflect.Type? = nil
+    case i64_target_desc
+    when is_foreign_integer{spelling, rank, bits} then
+      forged_static_signedness_opt = reflect.Type.is_owned_foreign_array(
+          reflect.OwnedForeignArrayType(reflect.Type.is_foreign_integer{
+            spelling = spelling, is_signed = false, rank = rank, bits = bits,
+          }))
+    end
+    test.assert(forged_static_signedness_opt ~= nil)
+    const forged_static_signedness = forged_static_signedness_opt
     expect_error(function ()
       protobuf.deserialize_fields(
           backpatch_field(1, backpatch_field(1, string.char(2))),
@@ -3601,7 +3501,7 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
     end, "protobuf: incompatible owned foreign array type")
 
     -- WW-7: Independent SINGLE-FAULT dynamic arm-7 disagreement tests (zero registry growth).
-    const exact_i64_chain = backpatch_field(1, "protobuf.tests")
+    const exact_i64_chain = backpatch_field(1, "protobuf.owned_fixture")
         .. backpatch_field(3, backpatch_field(1, "PbUserI64") .. backpatch_field(3, user_i64_origin))
         .. backpatch_field(3, backpatch_field(1, "int64_t") .. backpatch_field(3, i64_origin))
     -- (3a) Single fault: ONLY wire_family changed (1 -> 4 float64) on EXACT valid PbUserI64 chain!
@@ -3611,7 +3511,7 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
           descriptor(AnyValue(nil)))
     end, "protobuf: incompatible owned foreign array type")
     -- (3b) Single fault: ONLY qualifier "const" added on PbUserI64 hop, wire_family stays 1!
-    const qual_only_fault = backpatch_field(1, "protobuf.tests")
+    const qual_only_fault = backpatch_field(1, "protobuf.owned_fixture")
         .. backpatch_field(3, backpatch_field(1, "PbUserI64")
             .. backpatch_field(2, "const") .. backpatch_field(3, user_i64_origin))
         .. backpatch_field(3, backpatch_field(1, "int64_t") .. backpatch_field(3, i64_origin))
@@ -3621,7 +3521,7 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
           descriptor(AnyValue(nil)))
     end, "protobuf: incompatible owned foreign array type")
     -- (3c) Single fault: real declared double typedef PbUserF64 claiming wire_family=1 (sint64)!
-    const dbl_td_as_int = backpatch_field(1, "protobuf.tests")
+    const dbl_td_as_int = backpatch_field(1, "protobuf.owned_fixture")
         .. backpatch_field(3, backpatch_field(1, "PbUserF64") .. backpatch_field(3, user_f64_origin))
         .. string.char(32, 1)
     expect_error(function ()
@@ -3629,7 +3529,7 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
           descriptor(AnyValue(nil)))
     end, "protobuf: incompatible owned foreign array type")
     -- (3d) Single fault: real declared struct typedef PbUserStruct claiming wire_family=1 (sint64)!
-    const struct_td_as_int = backpatch_field(1, "protobuf.tests")
+    const struct_td_as_int = backpatch_field(1, "protobuf.owned_fixture")
         .. backpatch_field(3, backpatch_field(1, "PbUserStruct") .. backpatch_field(3, user_struct_origin))
         .. string.char(32, 1)
     expect_error(function ()
@@ -3649,20 +3549,6 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
     -- but absent/non-integer/nonpositive TITAN_MT_PAYLOAD MUST reject even on an
     -- empty well-formed wire value (never deriving size from the type tag).
     const pb_key = "Titan owned C owned " .. user_i64_origin .. ".PbUserI64[] metatable"
-    const static_user_i64_desc = reflect.Type.is_owned_foreign_array(
-        reflect.OwnedForeignArrayType(reflect.Type.is_foreign_typedef{
-          name = "PbUserI64",
-          target_descriptor = reflect.Type.is_foreign_typedef{
-            name = "int64_t",
-            target_descriptor = reflect.Type.is_foreign_integer{
-              spelling = "long", is_signed = true, rank = 4, bits = 64,
-            },
-            quals = {},
-            origin = i64_origin,
-          },
-          quals = {},
-          origin = user_i64_origin,
-        }))
     const empty_dyn_user_i64 = value_wire(backpatch_field(7,
         backpatch_field(1, exact_i64_chain .. string.char(32, 1))
         .. backpatch_field(2, "")))
@@ -3705,6 +3591,9 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
     const restored_empty: AnyValue = protobuf.deserialize(empty_dyn_user_i64, descriptor(AnyValue(nil)))
     const restored_arr: owned PbUserI64[] = restored_empty.item
     test.assert(#restored_arr == 0)
+    const restored_static: owned PbUserI64[] = protobuf.deserialize_fields(
+        empty_static_wire, {static_user_i64_desc})
+    test.assert(#restored_static == 0)
   end)
 end
 
@@ -3785,11 +3674,11 @@ function test_custom_grow_callback_mutating_packed_and_owned_inputs(context: tes
     const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
     ffi.titan_protobuf_buf_init(buf, nil, 0, 0, ctx as foreign *void, mutate_source_on_grow)
     defer ffi.titan_protobuf_buf_free_heap(buf)
-    protobuf.serialize_to_buffer(buf as foreign *void, OwnedSingleInt64(raw))
+    protobuf.serialize_to_buffer(buf as foreign *void, owned_fixture.OwnedSingleInt64(raw))
     test.assert(ctx.fired == 1, "owned grow callback did not fire on bulk write")
-    const dec: OwnedSingleInt64 = protobuf.deserialize_nominal_buffer(
+    const dec: owned_fixture.OwnedSingleInt64 = protobuf.deserialize_nominal_buffer(
         buf.data as foreign const *void, buf.length as integer,
-        "protobuf.tests.OwnedSingleInt64", false)
+        "protobuf.owned_fixture.OwnedSingleInt64", false)
     test.assert(#dec.data == n and dec.data[0] == (ffi.LLONG_MAX as foreign int64_t)
         and dec.data[1] == (ffi.LLONG_MIN as foreign int64_t)
         and dec.data[n - 1] == (ffi.LLONG_MIN as foreign int64_t))
@@ -3815,11 +3704,11 @@ function test_custom_grow_callback_mutating_packed_and_owned_inputs(context: tes
     const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
     ffi.titan_protobuf_buf_init(buf, nil, 0, 0, ctx as foreign *void, mutate_source_on_grow)
     defer ffi.titan_protobuf_buf_free_heap(buf)
-    protobuf.serialize_to_buffer(buf as foreign *void, OwnedSingleInts(arr))
+    protobuf.serialize_to_buffer(buf as foreign *void, owned_fixture.OwnedSingleInts(arr))
     test.assert(ctx.fired == 1, "array grow callback did not fire for mode " .. mode)
-    const dec: OwnedSingleInts = protobuf.deserialize_nominal_buffer(
+    const dec: owned_fixture.OwnedSingleInts = protobuf.deserialize_nominal_buffer(
         buf.data as foreign const *void, buf.length as integer,
-        "protobuf.tests.OwnedSingleInts", false)
+        "protobuf.owned_fixture.OwnedSingleInts", false)
     if mode == 1 then
       test.assert(#dec.data == 80 and dec.data[1] == (ffi.LLONG_MAX as integer) and dec.data[80] == 0)
     elseif mode == 2 then
@@ -3840,30 +3729,30 @@ function test_custom_grow_callback_mutating_packed_and_owned_inputs(context: tes
   -- WW-9: Collecting grow callback replaces writable fields (and drops owner box)
   -- while NO independent strong reference to the original fields exists, verified
   -- by a weak-value GC oracle after serialize returns!
-  const make_arr_owner = function (oracle: {value: value}): GrowMutableArrOwner
+  const make_arr_owner = function (oracle: {value: value}): owned_fixture.GrowMutableArrOwner
     const nums: {integer} = {}
     for i = 1, 96 do nums[i] = i * 7 - 300 end
     oracle[1] = nums
-    return GrowMutableArrOwner(nums)
+    return owned_fixture.GrowMutableArrOwner(nums)
   end
-  const make_i64_owner = function (oracle: {value: value}): GrowMutableOwnedI64Owner
+  const make_i64_owner = function (oracle: {value: value}): owned_fixture.GrowMutableOwnedI64Owner
     const raw: owned int64_t[] = foreign int64_t.new_array(96)
     for i = 0, 95 do raw[i] = ((i as integer) * 100000 - 4500000) as foreign int64_t end
     oracle[1] = raw
-    return GrowMutableOwnedI64Owner(raw)
+    return owned_fixture.GrowMutableOwnedI64Owner(raw)
   end
-  const make_dbl_owner = function (oracle: {value: value}): GrowMutableOwnedDblOwner
+  const make_dbl_owner = function (oracle: {value: value}): owned_fixture.GrowMutableOwnedDblOwner
     const raw: owned double[] = foreign double.new_array(64)
     for i = 0, 63 do raw[i] = ((i as float) * 0.25 - 7.5) as foreign double end
     oracle[1] = raw
-    return GrowMutableOwnedDblOwner(raw)
+    return owned_fixture.GrowMutableOwnedDblOwner(raw)
   end
-  const make_child_owner = function (oracle: {value: value}): GrowMutableChildOwner
+  const make_child_owner = function (oracle: {value: value}): owned_fixture.GrowMutableChildOwner
     local row = foreign int32_t.new_array(4)
     row[0] = -111111; row[1] = 222222; row[2] = -333333; row[3] = 444444
-    const child = GrowFixedOnly(row)
+    const child = owned_fixture.GrowFixedOnly(row)
     oracle[1] = child
-    return GrowMutableChildOwner(child)
+    return owned_fixture.GrowMutableChildOwner(child)
   end
   const churn_and_collect = function ()
     const junk: {string} = {}
@@ -3885,7 +3774,7 @@ function test_custom_grow_callback_mutating_packed_and_owned_inputs(context: tes
     defer ffi.lua_settop(L, top)
     const oracle: {value: value} = {}
     gc.weak(oracle)
-    const box = GrowOwnerBox(make_owner(oracle))
+    const box = owned_fixture.GrowOwnerBox(make_owner(oracle))
     const cb: value = function ()
       mutate_owner(box.owner)
       box.owner = nil
@@ -3940,41 +3829,41 @@ function test_custom_grow_callback_mutating_packed_and_owned_inputs(context: tes
   end
 
   const mutate_arr = function (owner: value)
-    const cur: GrowMutableArrOwner = owner
+    const cur: owned_fixture.GrowMutableArrOwner = owner
     cur.nums = {999}
   end
   const check_arr = function (data: foreign const *void, len: integer)
-    const dec: GrowMutableArrOwner = protobuf.deserialize_nominal_buffer(
-        data, len, "protobuf.tests.GrowMutableArrOwner", false)
+    const dec: owned_fixture.GrowMutableArrOwner = protobuf.deserialize_nominal_buffer(
+        data, len, "protobuf.owned_fixture.GrowMutableArrOwner", false)
     test.assert(#dec.nums == 96 and dec.nums[1] == -293 and dec.nums[96] == 372)
   end
   const mutate_i64 = function (owner: value)
-    const cur: GrowMutableOwnedI64Owner = owner
+    const cur: owned_fixture.GrowMutableOwnedI64Owner = owner
     cur.raw = foreign int64_t.new_array(1)
   end
   const check_i64 = function (data: foreign const *void, len: integer)
-    const dec: GrowMutableOwnedI64Owner = protobuf.deserialize_nominal_buffer(
-        data, len, "protobuf.tests.GrowMutableOwnedI64Owner", false)
+    const dec: owned_fixture.GrowMutableOwnedI64Owner = protobuf.deserialize_nominal_buffer(
+        data, len, "protobuf.owned_fixture.GrowMutableOwnedI64Owner", false)
     test.assert(#dec.raw == 96 and (dec.raw[0] as integer) == -4500000
         and (dec.raw[95] as integer) == 5000000)
   end
   const mutate_dbl = function (owner: value)
-    const cur: GrowMutableOwnedDblOwner = owner
+    const cur: owned_fixture.GrowMutableOwnedDblOwner = owner
     cur.raw = foreign double.new_array(1)
   end
   const check_dbl = function (data: foreign const *void, len: integer)
-    const dec: GrowMutableOwnedDblOwner = protobuf.deserialize_nominal_buffer(
-        data, len, "protobuf.tests.GrowMutableOwnedDblOwner", false)
+    const dec: owned_fixture.GrowMutableOwnedDblOwner = protobuf.deserialize_nominal_buffer(
+        data, len, "protobuf.owned_fixture.GrowMutableOwnedDblOwner", false)
     test.assert(#dec.raw == 64 and (dec.raw[0] as float) == -7.5
         and (dec.raw[63] as float) == 8.25)
   end
   const mutate_child = function (owner: value)
-    const cur: GrowMutableChildOwner = owner
-    cur.child = GrowFixedOnly(foreign int32_t.new_array(4))
+    const cur: owned_fixture.GrowMutableChildOwner = owner
+    cur.child = owned_fixture.GrowFixedOnly(foreign int32_t.new_array(4))
   end
   const check_child = function (data: foreign const *void, len: integer)
-    const dec: GrowMutableChildOwner = protobuf.deserialize_nominal_buffer(
-        data, len, "protobuf.tests.GrowMutableChildOwner", false)
+    const dec: owned_fixture.GrowMutableChildOwner = protobuf.deserialize_nominal_buffer(
+        data, len, "protobuf.owned_fixture.GrowMutableChildOwner", false)
     test.assert((dec.child.row[0] as integer) == -111111
         and (dec.child.row[3] as integer) == 444444)
   end
@@ -4009,80 +3898,30 @@ end
 
 -- WW-9 (#115): Fail-closed rejection when a to_transfer_payload hook or
 -- registered resource callback mutates active_buf.grow during an encode.
-local in_flight_hook_calls = 0
 local in_flight_resource_calls = 0
-local in_flight_target_buf: foreign *titan_protobuf_buffer = nil
 
 local foreign function in_flight_counting_grow(
     buf: *titan_protobuf_buffer, min_capacity: size_t): int
   return ffi.titan_protobuf_heap_grow(buf, min_capacity)
 end
 
-local foreign function in_flight_counting_grow_tracked(
-    buf: *titan_protobuf_buffer, _min_capacity: size_t): int
-  local dbuf = buf as *titan_protobuf_decorated_buf
-  if dbuf.ctx ~= nil then dbuf.ctx.fired = dbuf.ctx.fired + 1 end
-  return 0
-end
-
-record InFlightGrowHook
-  local const tag: string
-end
-
-function InFlightGrowHook.new(tag: string): InFlightGrowHook
-  return { tag = tag }
-end
-
-function InFlightGrowHook:to_transfer_payload(): string
-  in_flight_hook_calls = in_flight_hook_calls + 1
-  if in_flight_target_buf ~= nil then
-    in_flight_target_buf.grow = in_flight_counting_grow_tracked
-  end
-  return self.tag
-end
-
-function InFlightGrowHook.from_transfer_payload(payload: string): InFlightGrowHook
-  return InFlightGrowHook(payload)
-end
-
-record InFlightHookWithTail
-  const hook: InFlightGrowHook
-  const ints: {integer}
-  const raw: owned int64_t[]
-  const fixed: foreign titan_protobuf_i32_4
-  const tail: string
-end
-
-record InFlightGrowResource
-  const id: integer
-end
-
-record InFlightResourceWithTail
-  const res: InFlightGrowResource
-  const ints: {integer}
-  const raw: owned int64_t[]
-  const fixed: foreign titan_protobuf_i32_4
-  const tail: string
-end
 
 local in_flight_resource_registered = false
 
 function test_in_flight_hook_and_resource_grow_mutation_rejected(context: test.Context)
   if not in_flight_resource_registered then
     in_flight_resource_registered = true
-    const proto = InFlightGrowResource(0)
+    const proto = owned_fixture.InFlightGrowResource(0)
     case reflect.inspect(proto)
     when is_record(rv) then
       protobuf.register_resource_codec(proto, rv.type,
           function (_ctx: value, _val: value): integer
             in_flight_resource_calls = in_flight_resource_calls + 1
-            if in_flight_target_buf ~= nil then
-              in_flight_target_buf.grow = in_flight_counting_grow_tracked
-            end
+            owned_fixture.mutate_in_flight_target_grow()
             return 7
           end,
           function (_ctx: value, _data: foreign const *void, _len: integer): value
-            return InFlightGrowResource(7)
+            return owned_fixture.InFlightGrowResource(7)
           end)
     else raise "expected record for InFlightGrowResource"
     end
@@ -4095,8 +3934,8 @@ function test_in_flight_hook_and_resource_grow_mutation_rejected(context: test.C
   local fixed = foreign int32_t.new_array(4)
   fixed[0] = 1; fixed[1] = 2; fixed[2] = 3; fixed[3] = 4
   const tail_str = string.rep("tail-", 32)
-  const hook_rec = InFlightHookWithTail(InFlightGrowHook("in-flight"), ints, raw, fixed, tail_str)
-  const res_rec = InFlightResourceWithTail(InFlightGrowResource(1), ints, raw, fixed, tail_str)
+  const hook_rec = owned_fixture.InFlightHookWithTail(owned_fixture.InFlightGrowHook("in-flight"), ints, raw, fixed, tail_str)
+  const res_rec = owned_fixture.InFlightResourceWithTail(owned_fixture.InFlightGrowResource(1), ints, raw, fixed, tail_str)
   test.assert(protobuf.find_generated_codec(hook_rec) ~= nil)
   test.assert(protobuf.find_generated_codec(res_rec) ~= nil)
 
@@ -4114,12 +3953,12 @@ function test_in_flight_hook_and_resource_grow_mutation_rejected(context: test.C
       test.assert(protobuf.init_heap_buffer(buf_ptr as foreign *void, 0))
     end
     defer do
-      in_flight_target_buf = nil
+      owned_fixture.set_in_flight_target_buf(nil)
       if not fixed_buf then ffi.titan_protobuf_buf_free_heap(buf_ptr) end
     end
-    in_flight_hook_calls = 0
+    owned_fixture.reset_in_flight_hook_calls()
     in_flight_resource_calls = 0
-    in_flight_target_buf = buf_ptr
+    owned_fixture.set_in_flight_target_buf(buf_ptr as foreign *void)
     test.assert(dbuf.buf.context == nil)
     local err_msg = ""
     do
@@ -4154,7 +3993,7 @@ function test_in_flight_hook_and_resource_grow_mutation_rejected(context: test.C
     if is_resource then
       test.assert(in_flight_resource_calls == 1, "resource callback ran " .. in_flight_resource_calls .. " times")
     else
-      test.assert(in_flight_hook_calls == 1, "hook callback ran " .. in_flight_hook_calls .. " times")
+      test.assert(owned_fixture.get_in_flight_hook_calls() == 1, "hook callback ran " .. owned_fixture.get_in_flight_hook_calls() .. " times")
     end
   end
 
@@ -4180,13 +4019,13 @@ function test_in_flight_hook_and_resource_grow_mutation_rejected(context: test.C
     defer ffi.titan_protobuf_buf_free_heap(buf)
     buf.grow = in_flight_counting_grow
     -- Pre-entry custom grow with benign hook that does NOT change buf.grow succeeds!
-    in_flight_target_buf = nil
-    in_flight_hook_calls = 0
+    owned_fixture.set_in_flight_target_buf(nil)
+    owned_fixture.reset_in_flight_hook_calls()
     protobuf.serialize_to_buffer(buf as foreign *void, hook_rec)
-    test.assert(in_flight_hook_calls == 1)
-    const dec: InFlightHookWithTail = protobuf.deserialize_nominal_buffer(
+    test.assert(owned_fixture.get_in_flight_hook_calls() == 1)
+    const dec: owned_fixture.InFlightHookWithTail = protobuf.deserialize_nominal_buffer(
         buf.data as foreign const *void, buf.length as integer,
-        "protobuf.tests.InFlightHookWithTail", false)
+        "protobuf.owned_fixture.InFlightHookWithTail", false)
     test.assert(#dec.ints == 96 and #dec.raw == 96 and dec.tail == tail_str)
   end)
 end
@@ -4251,7 +4090,7 @@ function test_init_heap_buffer_prefix_contract(_: test.Context)
 end
 
 function test_fixed_foreign_arrays_packed_encode_and_decode(context: test.Context)
-  const make_fixed = function (): FixedPrimitiveArraysRec
+  const make_fixed = function (): owned_fixture.FixedPrimitiveArraysRec
     local ints = foreign int32_t.new_array(4)
     ints[0] = -10; ints[1] = 0; ints[2] = 25; ints[3] = 100000
     local uints = foreign uint16_t.new_array(3)
@@ -4264,14 +4103,14 @@ function test_fixed_foreign_arrays_packed_encode_and_decode(context: test.Contex
     chars[0] = 65; chars[1] = 66; chars[2] = 67; chars[3] = 0
     local bools = foreign bool.new_array(3)
     bools[0] = 1; bools[1] = 0; bools[2] = 1
-    return FixedPrimitiveArraysRec(ints, uints, f32s, f64s, chars, bools)
+    return owned_fixture.FixedPrimitiveArraysRec(ints, uints, f32s, f64s, chars, bools)
   end
   const run_mode = function (gen: boolean)
     const prev = protobuf.use_generated_codecs(gen)
     defer protobuf.use_generated_codecs(prev)
     const orig = make_fixed()
     const wire = protobuf.serialize(orig)
-    const dec: FixedPrimitiveArraysRec = protobuf.deserialize(wire, descriptor(orig))
+    const dec: owned_fixture.FixedPrimitiveArraysRec = protobuf.deserialize(wire, descriptor(orig))
     test.assert((dec.ints[0] as integer) == -10 and (dec.ints[3] as integer) == 100000)
     test.assert((dec.uints[2] as integer) == 65535)
     test.assert((dec.f32s[0] as float) == -1.5 and (dec.f32s[2] as float) == 3.25)
@@ -4290,17 +4129,17 @@ function test_fixed_foreign_arrays_packed_encode_and_decode(context: test.Contex
     test.assert(string.find(s, "repeated uint64 packed = 3;") ~= nil, s)
     test.assert(string.find(s, "repeated float packed = 3;") ~= nil, s)
     test.assert(string.find(s, "repeated double packed = 3;") ~= nil, s)
-    const f3_desc = descriptor(FixedSingleInt3(foreign int.new_array(3)))
+    const f3_desc = descriptor(owned_fixture.FixedSingleInt3(foreign int.new_array(3)))
     -- Legacy slot-1 wire decodes into fixed int[3] in both generated and reflective modes.
     const legacy_w = backpatch_field(1,
         backpatch_field(1, string.char(8, 2))
         .. backpatch_field(1, string.char(8, 4))
         .. backpatch_field(1, string.char(8, 6)))
-    const d_leg: FixedSingleInt3 = protobuf.deserialize(legacy_w, f3_desc)
+    const d_leg: owned_fixture.FixedSingleInt3 = protobuf.deserialize(legacy_w, f3_desc)
     test.assert((d_leg.row[0] as integer) == 1 and (d_leg.row[1] as integer) == 2 and (d_leg.row[2] as integer) == 3)
     -- Proto3 unpacked field 3 decodes into fixed int[3].
     const unpacked_w = backpatch_field(1, string.char(24, 8, 24, 10, 24, 12))
-    const d_unp: FixedSingleInt3 = protobuf.deserialize(unpacked_w, f3_desc)
+    const d_unp: owned_fixture.FixedSingleInt3 = protobuf.deserialize(unpacked_w, f3_desc)
     test.assert((d_unp.row[0] as integer) == 4 and (d_unp.row[1] as integer) == 5 and (d_unp.row[2] as integer) == 6)
     -- Length mismatch (2 elements or 4 elements) fails cleanly.
     expect_error(function ()
@@ -4310,7 +4149,7 @@ function test_fixed_foreign_arrays_packed_encode_and_decode(context: test.Contex
       protobuf.deserialize(backpatch_field(1, string.char(26, 4, 2, 4, 6, 8)), f3_desc)
     end, "reflected construction has too many values")
     -- Out-of-range element (70000 for uint16_t[3]) raises unsigned range error with path.
-    const u16_desc = descriptor(FixedSingleU16_3(foreign uint16_t.new_array(3)))
+    const u16_desc = descriptor(owned_fixture.FixedSingleU16_3(foreign uint16_t.new_array(3)))
     -- 70000 = 0x11170 -> varint: 0xF0 0xA2 0x04
     const oob_u16 = backpatch_field(1, string.char(26, 5, 1, 240, 162, 4, 2))
     expect_path(function () protobuf.deserialize(oob_u16, u16_desc) end,
@@ -4318,49 +4157,6 @@ function test_fixed_foreign_arrays_packed_encode_and_decode(context: test.Contex
   end)
 end
 
-record NominalGcHook
-  local const tag: string
-end
-
-function NominalGcHook.new(tag: string): NominalGcHook
-  return { tag = tag }
-end
-
-function NominalGcHook:to_transfer_payload(): string
-  gc.collect()
-  return self.tag
-end
-
-function NominalGcHook.from_transfer_payload(payload: string): NominalGcHook
-  -- Force full GC while earlier fast-path decoded fields
-  -- (_fast_arr, _fast_owned) and _scratch slots are live.
-  const junk: {string} = {}
-  for i = 1, 200 do junk[i] = payload .. ":" .. i end
-  gc.collect()
-  gc.collect()
-  return NominalGcHook(payload)
-end
-
-record NominalMixedGcStress
-  const ints: {integer}
-  const raw: owned int64_t[]
-  const fixed: foreign titan_protobuf_i32_4
-  const hook: NominalGcHook
-  const tail: {float}
-end
-
-record NominalFastThenHole
-  const fast_ints: {integer}
-  const holed_ints: {integer}
-  const fast_owned: owned int64_t[]
-end
-
-record CanonicalDsoLink
-  const nums: {integer}
-  const raw: owned int64_t[]
-  const fixed: foreign titan_protobuf_i32_4
-  const next: CanonicalDsoLink?
-end
 
 local foreign function benign_decorated_grow(
     buf: *titan_protobuf_buffer, min_capacity: size_t): int
@@ -4376,13 +4172,13 @@ function test_nominal_codec_fast_path_gc_stress_and_hole_fallback(context: test.
     local fixed = foreign int32_t.new_array(4)
     fixed[0] = -11; fixed[1] = 22; fixed[2] = -33; fixed[3] = 44
     const tail: {float} = {1.5, -0.0, 42.25}
-    const orig = NominalMixedGcStress(ints, raw, fixed, NominalGcHook("gc-live"), tail)
+    const orig = owned_fixture.NominalMixedGcStress(ints, raw, fixed, owned_fixture.NominalGcHook("gc-live"), tail)
     test.assert(protobuf.find_generated_codec(orig) ~= nil)
     const target = descriptor(orig)
     for _ = 1, 8 do
       const wire = protobuf.serialize(orig)
       gc.collect()
-      const dec: NominalMixedGcStress = protobuf.deserialize(wire, target)
+      const dec: owned_fixture.NominalMixedGcStress = protobuf.deserialize(wire, target)
       gc.collect()
       test.assert(#dec.ints == 256 and dec.ints[1] == -497 and dec.ints[256] == 268)
       test.assert(#dec.raw == 256 and (dec.raw[0] as integer) == -1234567
@@ -4397,11 +4193,11 @@ function test_nominal_codec_fast_path_gc_stress_and_hole_fallback(context: test.
     holed[4] = 40
     const raw: owned int64_t[] = foreign int64_t.new_array(3)
     raw[0] = 7; raw[1] = -8; raw[2] = 9
-    const orig = NominalFastThenHole({1, 2, 3}, holed, raw)
+    const orig = owned_fixture.NominalFastThenHole({1, 2, 3}, holed, raw)
     test.assert(protobuf.find_generated_codec(orig) ~= nil)
     const wire = protobuf.serialize(orig)
     gc.collect()
-    const dec: NominalFastThenHole = protobuf.deserialize(wire, descriptor(orig))
+    const dec: owned_fixture.NominalFastThenHole = protobuf.deserialize(wire, descriptor(orig))
     gc.collect()
     test.assert(#dec.fast_ints == 3 and dec.fast_ints[3] == 3)
     test.assert(#dec.holed_ints == 4 and dec.holed_ints[1] == 10
@@ -4411,12 +4207,12 @@ function test_nominal_codec_fast_path_gc_stress_and_hole_fallback(context: test.
 end
 
 function test_canonical_heap_buffer_fast_path_vs_decorated_and_external_growers(_: test.Context)
-  const make_node = function (next: CanonicalDsoLink?): CanonicalDsoLink
+  const make_node = function (next: owned_fixture.CanonicalDsoLink?): owned_fixture.CanonicalDsoLink
     const raw: owned int64_t[] = foreign int64_t.new_array(8)
     for i = 0, 7 do raw[i] = ((i as integer) * 100 - 350) as foreign int64_t end
     local fixed = foreign int32_t.new_array(4)
     fixed[0] = -1; fixed[1] = 2; fixed[2] = -3; fixed[3] = 4
-    return CanonicalDsoLink({10, 20, 30, 40}, raw, fixed, next)
+    return owned_fixture.CanonicalDsoLink({10, 20, 30, 40}, raw, fixed, next)
   end
   const good = make_node(make_node(make_node(nil)))
   const prev = protobuf.use_generated_codecs(true)
@@ -4424,7 +4220,7 @@ function test_canonical_heap_buffer_fast_path_vs_decorated_and_external_growers(
   const codec = protobuf.find_generated_codec(good)
   test.assert(codec ~= nil, "missing generated codec for CanonicalDsoLink")
   const baseline = protobuf.serialize(good)
-  const dec: CanonicalDsoLink = protobuf.deserialize(baseline, descriptor(good))
+  const dec: owned_fixture.CanonicalDsoLink = protobuf.deserialize(baseline, descriptor(good))
   test.assert(#dec.nums == 4 and dec.nums[2] == 20 and #dec.raw == 8 and (dec.fixed[3] as integer) == 4)
 
   -- Measure Lua GC allocation bytes across 16 encodes on a pre-warmed buffer:

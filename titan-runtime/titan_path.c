@@ -1337,9 +1337,7 @@ static int titan_path_push_canonical_module(lua_State *L, const char *name,
 ** registry slot titan_invalidate_backtrace_state clears; the support module
 ** does not link titan.c, so the operation stays local. */
 static void titan_path_invalidate_backtrace(lua_State *L) {
-    lua_pushliteral(L, TITAN_BT_STATE_KEY);
-    lua_pushnil(L);
-    lua_rawset(L, LUA_REGISTRYINDEX);
+    titan_bt_invalidate_shared(L);
 }
 
 /* Does a pathname exist? lstat semantics: a dangling symlink or any other

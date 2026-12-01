@@ -62,6 +62,7 @@ typedef struct titan_lua_open {
   lua_State *state;
   const titan_lua_preload *preloads;
   int count;
+  void *bt_shared;
 } titan_lua_open;
 
 typedef struct titan_lua_call {

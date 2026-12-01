@@ -737,51 +737,174 @@ static const char *titan_funcname(lua_Debug *ar, char *out, size_t outsz) {
 ** (loadlib() and the Titan searcher in titan_path.c) and generated luaopen_*
 ** functions invalidate this cached state after successful
 ** loads; the next capture lazily re-creates it and re-snapshots. The state is
-** never freed (a small, bounded leak), never recreated per-error. Keep the
-** pointer in the Lua registry so every titan.o image in that state shares the
-** cache without relying on mutable per-DSO C globals. */
-typedef struct {
-    struct backtrace_state *state;
-} titan_bt_cache;
-
+** never freed (a small, bounded leak), never recreated per-error. Keep a
+** refcounted holder in the Lua registry so every titan.o image in that state
+** AND every independent state / thread worker spawned from it shares one
+** snapshot without relying on mutable per-DSO C globals. */
 static void titan_bt_error(void *data, const char *msg, int errnum) {
     (void)data; (void)msg; (void)errnum;  /* swallow: a missing frame is fine */
 }
 
-static struct backtrace_state *titan_backtrace_state(lua_State *L) {
-    int top = lua_gettop(L);
-    struct backtrace_state *state = NULL;
-    titan_bt_cache *cache;
+static void titan_bt_warm_syminfo_cb(void *data, uintptr_t pc,
+                                     const char *symname, uintptr_t symval,
+                                     uintptr_t symsize) {
+    (void)data; (void)pc; (void)symname; (void)symval; (void)symsize;
+}
 
+static int titan_bt_cache_gc(lua_State *L) {
+    if (lua_type(L, 1) == LUA_TUSERDATA &&
+            lua_rawlen(L, 1) == sizeof(titan_bt_cache)) {
+        titan_bt_cache *cache = (titan_bt_cache *)lua_touserdata(L, 1);
+        titan_bt_shared *shared = cache->shared;
+        cache->shared = NULL;
+        titan_bt_shared_release(shared);
+    }
+    return 0;
+}
+
+static void titan_bt_lock(titan_bt_shared *shared) {
+    while (__atomic_exchange_n(&shared->init_lock, 1, __ATOMIC_ACQUIRE) != 0) {
+#if defined(_WIN32)
+        Sleep(1);
+#else
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = 1000000;
+        nanosleep(&ts, NULL);
+#endif
+    }
+}
+
+static void titan_bt_unlock(titan_bt_shared *shared) {
+    __atomic_store_n(&shared->init_lock, 0, __ATOMIC_RELEASE);
+}
+
+/* Install a new registry cache userdata in `L` and bind `shared` AFTER all Lua
+** allocations succeed (OOM-safe: no native leak or refcount drift on LUA_ERRMEM). */
+static titan_bt_shared *titan_bt_install_cache(lua_State *L,
+                                               titan_bt_shared *shared,
+                                               int retain) {
+    int top = lua_gettop(L);
+    titan_bt_cache *cache;
+    if (!lua_checkstack(L, 5)) return NULL;
+    cache = (titan_bt_cache *)lua_newuserdatauv(L, sizeof(titan_bt_cache), 0);
+    cache->shared = NULL;
+    lua_pushliteral(L, TITAN_BT_CACHE_MT);
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    if (lua_type(L, -1) != LUA_TTABLE) {
+        lua_pop(L, 1);
+        lua_createtable(L, 0, 1);
+        lua_pushcfunction(L, titan_bt_cache_gc);
+        lua_setfield(L, -2, "__gc");
+        lua_pushliteral(L, TITAN_BT_CACHE_MT);
+        lua_pushvalue(L, -2);
+        lua_rawset(L, LUA_REGISTRYINDEX);
+    }
+    lua_setmetatable(L, -2);
+    lua_pushliteral(L, TITAN_BT_STATE_KEY);
+    lua_pushvalue(L, -2);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    lua_settop(L, top);
+
+    if (shared == NULL) {
+        shared = (titan_bt_shared *)calloc(1, sizeof(titan_bt_shared));
+        if (shared != NULL) {
+            shared->refs = 1;
+        }
+    } else if (retain) {
+        titan_bt_shared_retain(shared);
+    }
+    cache->shared = shared;
+    return shared;
+}
+
+static titan_bt_shared *titan_bt_ensure_slot(lua_State *L) {
+    int top = lua_gettop(L);
+    titan_bt_cache *cache = NULL;
+    if (!lua_checkstack(L, 2)) return NULL;
     lua_pushliteral(L, TITAN_BT_STATE_KEY);
     lua_rawget(L, LUA_REGISTRYINDEX);
     if (lua_type(L, -1) == LUA_TUSERDATA &&
             lua_rawlen(L, -1) == sizeof(titan_bt_cache)) {
         cache = (titan_bt_cache *)lua_touserdata(L, -1);
-        state = cache->state;
     }
     lua_settop(L, top);
+    if (cache != NULL) {
+        if (cache->shared == NULL) {
+            titan_bt_shared *fresh =
+                (titan_bt_shared *)calloc(1, sizeof(titan_bt_shared));
+            if (fresh != NULL) {
+                fresh->refs = 1;
+                cache->shared = fresh;
+            }
+        }
+        return cache->shared;
+    }
+    return titan_bt_install_cache(L, NULL, 0);
+}
+
+static struct backtrace_state *titan_backtrace_state(lua_State *L) {
+    titan_bt_shared *shared = titan_bt_ensure_slot(L);
+    struct backtrace_state *state;
+    if (shared == NULL) return NULL;
+    state = (struct backtrace_state *)__atomic_load_n(
+        &shared->state, __ATOMIC_ACQUIRE);
     if (state != NULL) return state;
 
-    state = backtrace_create_state(NULL, 1, titan_bt_error, NULL);
-    if (state == NULL) return NULL;
-
-    cache = (titan_bt_cache *)lua_newuserdatauv(
-        L, sizeof(titan_bt_cache), 0);
-    cache->state = state;
-    lua_pushliteral(L, TITAN_BT_STATE_KEY);
-    lua_pushvalue(L, -2);
-    lua_rawset(L, LUA_REGISTRYINDEX);
-    lua_settop(L, top);
+    titan_bt_lock(shared);
+    for (;;) {
+        uint64_t gen;
+        state = (struct backtrace_state *)__atomic_load_n(
+            &shared->state, __ATOMIC_ACQUIRE);
+        if (state != NULL) break;
+        gen = __atomic_load_n(&shared->generation, __ATOMIC_SEQ_CST);
+        state = backtrace_create_state(NULL, 1, titan_bt_error, NULL);
+        if (state == NULL) break;
+        /* Warm fileline_initialize synchronously under our lock so concurrent
+        ** worker threads never race in fileline_initialize and leak duplicate
+        ** image symbol/DWARF tables. */
+        backtrace_syminfo(state, 0, titan_bt_warm_syminfo_cb,
+                          titan_bt_error, NULL);
+        __atomic_store_n(&shared->state, (void *)state, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&shared->generation, __ATOMIC_SEQ_CST) == gen) {
+            break;
+        }
+        __atomic_store_n(&shared->state, (void *)NULL, __ATOMIC_SEQ_CST);
+    }
+    titan_bt_unlock(shared);
     return state;
 }
 
-/* Reset after a slow-path provider load or a Lua require that mapped a provider.
-** Every titan.o copy clears the same per-state registry slot. The next capture
-** recreates it with the now-complete process image snapshot. */
+void *titan_backtrace_shared_handle(lua_State *L) {
+    return (void *)titan_bt_ensure_slot(L);
+}
+
+void titan_backtrace_inherit(lua_State *L, void *raw) {
+    titan_bt_shared *shared = (titan_bt_shared *)raw;
+    if (shared == NULL) return;
+    titan_invalidate_backtrace_state(L);
+    (void)titan_bt_install_cache(L, shared, 1);
+}
+
+/* Detach this Lua state from its cached snapshot after a Lua C-library open
+** (`require` file load or `package.loadlib`). Detaching instead of mutating a
+** shared parent holder ensures a child state's dlclose cannot expose an
+** unloaded image to its parent. Permanent provider loads use
+** titan_bt_invalidate_shared to refresh the shared holder in place. */
 /* Implementation notes: doc/implementation/error-handling.md#backtrace-state-invalidation */
 void titan_invalidate_backtrace_state(lua_State *L) {
     int top = lua_gettop(L);
+    if (!lua_checkstack(L, 2)) return;
+    lua_pushliteral(L, TITAN_BT_STATE_KEY);
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    if (lua_type(L, -1) == LUA_TUSERDATA &&
+            lua_rawlen(L, -1) == sizeof(titan_bt_cache)) {
+        titan_bt_cache *cache = (titan_bt_cache *)lua_touserdata(L, -1);
+        titan_bt_shared *shared = cache->shared;
+        cache->shared = NULL;
+        titan_bt_shared_release(shared);
+    }
+    lua_pop(L, 1);
     lua_pushliteral(L, TITAN_BT_STATE_KEY);
     lua_pushnil(L);
     lua_rawset(L, LUA_REGISTRYINDEX);
@@ -1219,6 +1342,13 @@ static void titan_push_unified_trace(lua_State *L, luaL_Buffer *buf
 #ifndef TITAN_HAVE_LIBBACKTRACE
 void titan_invalidate_backtrace_state(lua_State *L) {
     (void)L;  /* no cached state to reset */
+}
+void *titan_backtrace_shared_handle(lua_State *L) {
+    (void)L;
+    return NULL;
+}
+void titan_backtrace_inherit(lua_State *L, void *shared) {
+    (void)L; (void)shared;
 }
 #endif
 

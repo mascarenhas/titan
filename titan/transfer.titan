@@ -539,7 +539,7 @@ foreign function transfer_load_module(state: *lua_State,
   end
   local native_length = length as size_t
   local top = ffi.lua_gettop(state)
-  ffi.luaL_checkstack(state, 3, "loading a transfer module")
+  ffi.luaL_checkstack(state, 4, "loading a transfer module")
   ffi.lua_pushstring(state, ffi.LUA_PRELOAD_TABLE)
   ffi.lua_rawget(state, ffi.LUA_REGISTRYINDEX)
   if ffi.lua_type(state, -1) ~= ffi.LUA_TTABLE then
@@ -554,7 +554,9 @@ foreign function transfer_load_module(state: *lua_State,
   end
   ffi.lua_copy(state, -1, top + 1)
   ffi.lua_settop(state, top + 1)
-  ffi.lua_callk(state, 0, 1, 0, nil)
+  ffi.lua_pushlstring(state, name, native_length)
+  ffi.lua_pushstring(state, ":preload:")
+  ffi.lua_callk(state, 2, 1, 0, nil)
   -- The generated initializer publishes this exact module before returning.
   -- A preload wrapper may not substitute unrelated native userdata.
   ffi.lua_pushstring(state, "Titan module ")

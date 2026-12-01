@@ -1,0 +1,237 @@
+-- Owned/fixed foreign-array fixture records and C typedefs for protobuf.tests.
+-- Kept in a helper module imported by protobuf.tests so the synthetic aggregate
+-- test runner sees no C typedef declarations on protobuf.tests's public interface.
+local gc = import "gc"
+foreign import "titan/ffi.h"
+foreign import "protobuf_fixture.h"
+foreign import "stdint.h"
+foreign import "stddef.h"
+
+foreign type PbUserI64 = int64_t
+foreign type PbUserF32 = float
+foreign type PbUserF64 = double
+foreign type PbUserStruct = titan_protobuf_packet
+
+record OwnedPrimitiveRec
+  const b: owned bool[]
+  const c: owned char[]
+  const sc: owned signed char[]
+  const uc: owned unsigned char[]
+  const s: owned short[]
+  const us: owned unsigned short[]
+  const i: owned int[]
+  const ui: owned unsigned int[]
+  const l: owned long[]
+  const ul: owned unsigned long[]
+  const ll: owned long long[]
+  const ull: owned unsigned long long[]
+  const f: owned float[]
+  const d: owned double[]
+  const i64: owned int64_t[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const u64: owned uint64_t[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const sz: owned size_t[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const pd: owned ptrdiff_t[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const ip: owned intptr_t[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const up: owned uintptr_t[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const u_i64: owned PbUserI64[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const u_f32: owned PbUserF32[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const u_f64: owned PbUserF64[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+end
+
+record OwnedOptionalRec
+  const present: owned int32_t[]? -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const absent: owned int32_t[]? -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+end
+
+record OwnedSingleInt64
+  const data: owned int64_t[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+end
+
+record OwnedSingleUint64
+  const data: owned uint64_t[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+end
+
+record OwnedSingleBool
+  const data: owned bool[]
+end
+
+record GrowFixedOnly
+  row: foreign titan_protobuf_i32_4 -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+end
+
+record GrowMutableArrOwner
+  nums: {integer}
+end
+
+record GrowMutableOwnedI64Owner
+  raw: owned int64_t[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+end
+
+record GrowMutableOwnedDblOwner
+  raw: owned double[]
+end
+
+record GrowMutableChildOwner
+  child: GrowFixedOnly -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+end
+
+record GrowOwnerBox
+  owner: value
+end
+
+record OwnedSingleChar
+  const data: owned char[]
+end
+
+record OwnedSingleUserI64
+  const data: owned PbUserI64[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+end
+
+record OwnedSingleUserF64
+  const data: owned PbUserF64[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+end
+
+record OwnedSingleUserStruct
+  const data: owned PbUserStruct[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+end
+
+record OwnedSingleInts
+  const data: {integer}
+end
+
+record OwnedUnsupportedPtr
+  const p: owned *int
+end
+
+record OwnedUnsupportedPtrArr
+  const p: owned (*int)[]
+end
+
+record FixedPrimitiveArraysRec
+  const ints: foreign titan_protobuf_i32_4 -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const uints: foreign titan_protobuf_u16_3 -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const f32s: foreign titan_protobuf_f32_3 -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const f64s: foreign titan_protobuf_f64_2 -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const chars: foreign titan_protobuf_char_4 -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const bools: foreign titan_protobuf_bool_3 -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+end
+
+record FixedSingleInt3
+  const row: foreign titan_protobuf_row -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+end
+
+record FixedSingleU16_3
+  const row: foreign titan_protobuf_u16_3 -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+end
+
+-- WW-9 (#115): Fail-closed rejection when a to_transfer_payload hook or
+-- registered resource callback mutates active_buf.grow during an encode.
+local in_flight_hook_calls = 0
+local in_flight_target_buf: foreign *titan_protobuf_buffer = nil
+
+local foreign function in_flight_counting_grow_tracked(
+    buf: *titan_protobuf_buffer, _min_capacity: size_t): int
+  local dbuf = buf as *titan_protobuf_decorated_buf
+  if dbuf.ctx ~= nil then dbuf.ctx.fired = dbuf.ctx.fired + 1 end
+  return 0
+end
+
+function reset_in_flight_hook_calls()
+  in_flight_hook_calls = 0
+end
+
+function get_in_flight_hook_calls(): integer
+  return in_flight_hook_calls
+end
+
+function set_in_flight_target_buf(buf: foreign *void)
+  in_flight_target_buf = buf as foreign *titan_protobuf_buffer
+end
+
+function mutate_in_flight_target_grow()
+  if in_flight_target_buf ~= nil then
+    in_flight_target_buf.grow = in_flight_counting_grow_tracked
+  end
+end
+
+record InFlightGrowHook
+  local const tag: string
+end
+
+function InFlightGrowHook.new(tag: string): InFlightGrowHook
+  return { tag = tag }
+end
+
+function InFlightGrowHook:to_transfer_payload(): string
+  in_flight_hook_calls = in_flight_hook_calls + 1
+  mutate_in_flight_target_grow()
+  return self.tag
+end
+
+function InFlightGrowHook.from_transfer_payload(payload: string): InFlightGrowHook
+  return InFlightGrowHook(payload)
+end
+
+record InFlightHookWithTail
+  const hook: InFlightGrowHook
+  const ints: {integer}
+  const raw: owned int64_t[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const fixed: foreign titan_protobuf_i32_4 -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const tail: string
+end
+
+record InFlightGrowResource
+  const id: integer
+end
+
+record InFlightResourceWithTail
+  const res: InFlightGrowResource
+  const ints: {integer}
+  const raw: owned int64_t[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const fixed: foreign titan_protobuf_i32_4 -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const tail: string
+end
+
+record NominalGcHook
+  local const tag: string
+end
+
+function NominalGcHook.new(tag: string): NominalGcHook
+  return { tag = tag }
+end
+
+function NominalGcHook:to_transfer_payload(): string
+  gc.collect()
+  return self.tag
+end
+
+function NominalGcHook.from_transfer_payload(payload: string): NominalGcHook
+  -- Force full GC while earlier fast-path decoded fields
+  -- (_fast_arr, _fast_owned) and _scratch slots are live.
+  const junk: {string} = {}
+  for i = 1, 200 do junk[i] = payload .. ":" .. i end
+  gc.collect()
+  gc.collect()
+  return NominalGcHook(payload)
+end
+
+record NominalMixedGcStress
+  const ints: {integer}
+  const raw: owned int64_t[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const fixed: foreign titan_protobuf_i32_4 -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const hook: NominalGcHook
+  const tail: {float}
+end
+
+record NominalFastThenHole
+  const fast_ints: {integer}
+  const holed_ints: {integer}
+  const fast_owned: owned int64_t[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+end
+
+record CanonicalDsoLink
+  const nums: {integer}
+  const raw: owned int64_t[] -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const fixed: foreign titan_protobuf_i32_4 -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+  const next: CanonicalDsoLink? -- titan-lint: allow(header-dependent-public-c-export): protobuf C-type test fixture
+end

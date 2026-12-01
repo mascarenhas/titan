@@ -14,6 +14,7 @@ foreign import "native.h"
 local foreign function lua_state_open_libraries(state: *lua_State): int
   local initialization = ffi.lua_touserdata(state, 1) as *titan_lua_open
   ffi.titan_lua_openlibs(state)
+  ffi.titan_backtrace_inherit(state, initialization.bt_shared)
   for index = 0, initialization.count - 1 do
     local entry = initialization.preloads[index]
     ffi.titan_module_preload(
