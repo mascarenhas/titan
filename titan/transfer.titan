@@ -395,7 +395,7 @@ end
 -- or cached: the decoder keeps its owning ResourceScope traced for this call.
 function claim_registered_resource(context: value, data: foreign const *void,
     length: integer, expected_release: foreign function(*void): void): foreign *void
-  if context == nil then raise "transfer: resource claim requires a decode scope" end
+  if not (context is ResourceScope) then raise "transfer: resource claim requires a decode scope" end
   const scope: ResourceScope = context
   return scope:claim(data, length, expected_release)
 end
@@ -406,6 +406,15 @@ local function packet_context(encoding: boolean): value
   if scope.encoding ~= encoding then return nil end
   if not encoding and scope.message == nil then return nil end
   return scope
+end
+
+-- Carries transfer module-lookup permission independently of resource claim
+-- authority: active decode scopes retain claim authority, while unscoped
+-- TransferValue:to_value calls pass `true` (loader permitted, claims rejected).
+local function transfer_decode_context(): value
+  const scope = packet_context(false)
+  if scope ~= nil then return scope end
+  return true
 end
 
 -- Register only exact typed accessors and finalizer-first constructors. These
@@ -420,7 +429,9 @@ function register_resource(candidate: value,
   when is_record(record_value) then
     protobuf.register_resource_codec(candidate, record_value.type,
         function (context: value, endpoint: value): integer
-          if context == nil then raise "transfer: resource attachment requires an encode scope" end
+          if not (context is ResourceScope) then
+            raise "transfer: resource attachment requires an encode scope"
+          end
           const scope: ResourceScope = context
           return scope:attach(get(endpoint), retain, release)
         end,
@@ -930,15 +941,17 @@ function TransferValue:to_value(): value
   when is_pointer(item) then return item
   when is_function(item) then return cfunction_to_value(item)
   when is_record(module, name, data) then
-    initialize_nominal(module, name)
-    return protobuf.deserialize_nominal(data, name, false)
+    const nominal? = initialize_nominal_raw(module, #module as foreign size_t, name)
+    return protobuf.deserialize_nominal_buffer_with_context(
+        data as foreign const *void, #data, nominal, name, false, transfer_decode_context())
   when is_union(module, name, data) then
-    initialize_nominal(module, name)
-    return protobuf.deserialize_nominal(data, name, true)
+    const nominal? = initialize_nominal_raw(module, #module as foreign size_t, name)
+    return protobuf.deserialize_nominal_buffer_with_context(
+        data as foreign const *void, #data, nominal, name, true, transfer_decode_context())
   when is_closure(module, token, data) then
     -- data remains rooted in self throughout restore_closure_from_buffer.
     return restore_closure_from_buffer(
-        module, #module, token, data, #data, packet_context(false))
+        module, #module, token, data, #data, transfer_decode_context())
   when is_record_payload(module, name, payload) then
     initialize_nominal(module, name)
     const codec? = protobuf.find_resource_codec_by_name(name)
@@ -948,11 +961,11 @@ function TransferValue:to_value(): value
     return decode_initialized_record_payload(name, payload)
   when is_array(data) then
     return protobuf.deserialize_array_buffer_with_context(
-        data as foreign const *void, #data, packet_context(false))
+        data as foreign const *void, #data, transfer_decode_context())
   when is_owned_foreign_array(type_data, data) then
     return protobuf.deserialize_owned_foreign_array_buffer_with_context(
         type_data as foreign const *void, #type_data,
-        data as foreign const *void, #data, true)
+        data as foreign const *void, #data, transfer_decode_context())
   end
 end
 
@@ -1665,7 +1678,7 @@ local function transcode_policy_to_wire_message(
   when is_owned_foreign_array(type_data, data) then
     protobuf.validate_owned_foreign_array_transfer_wire(
         type_data as foreign const *void, #type_data,
-        data as foreign const *void, #data)
+        data as foreign const *void, #data, true)
     return new_nominal_message(ffi.TITAN_ASYNC_MESSAGE_OWNED_ARRAY,
         "", type_data, data, nil, nil)
   else
@@ -1715,7 +1728,7 @@ local function transcode_live_message(raw: foreign *void): foreign *void
   elseif mkind == ffi.TITAN_ASYNC_MESSAGE_OWNED_ARRAY then
     protobuf.validate_owned_foreign_array_transfer_wire(
         message.name as foreign const *void, message.name_length as integer,
-        message.bytes as foreign const *void, message.length as integer)
+        message.bytes as foreign const *void, message.length as integer, true)
   end
   return raw
 end
@@ -1821,8 +1834,8 @@ local function decode_cross_worker_body(slot: foreign *(*void),
   elseif kind == ffi.TITAN_ASYNC_MESSAGE_OWNED_ARRAY then
     protobuf.validate_owned_foreign_array_transfer_wire(
         message.name as foreign const *void, message.name_length as integer,
-        message.bytes as foreign const *void, message.length as integer)
-    -- Phase 2 (adoption): wire validated; confer claim authority.
+        message.bytes as foreign const *void, message.length as integer, false)
+    -- Phase 2 (adoption): destination profile and wire validated; confer claim authority.
     scope.message = message
     move_slot_to_scope(scope.native, slot)
     return protobuf.deserialize_owned_foreign_array_buffer_with_context(

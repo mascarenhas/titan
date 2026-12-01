@@ -284,6 +284,7 @@ export function portable(description, types = Object.create(null)) {
               }
               if (!packed) {
                 for (let i = 0; i < logicalLen; i++) writer.nested(1, `${path}[${i + 1}]`, () => {
+                  depthCheck(depth + 1, `${path}[${i + 1}]`);
                   if (snap[i] !== undefined) encode(writer, 1, type[2], snap[i], depth + 1, `${path}[${i + 1}]`);
                 });
               }
@@ -349,6 +350,7 @@ export function portable(description, types = Object.create(null)) {
           const num = entry[0], kindW = entry[1];
           if (num === 1) {
             const slot = message([entry], `${path}[${++count}]`), fields = matches(slot, 1);
+            depthCheck(depth + 1, `${path}[${count}]`);
             result.push(fields.length ? decode(type[2], fields, depth + 1, `${path}[${count}]`) : null);
           } else if (num === 2) frozen = decode('boolean', [entry], depth, path);
           else {

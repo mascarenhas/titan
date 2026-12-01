@@ -111,6 +111,7 @@ local function Encoder:array(
     end)(candidate)
   for index = 1, #entries do
     trace_index(index)
+    require_depth(depth + 1)
     const item: value = entries[index]
     const slot_mark = begin_nested(buf, 1)
     -- A missing Array slot is legal independently of its element descriptor.
@@ -130,7 +131,7 @@ local function Encoder:foreign_array(
   require_depth(depth)
   const entries: const {value} = candidate
   if codec_trace == nil then
-    local wf, is_signed, is_bool, bits, spelling = c_scalar_wire_info(element)
+    local wf, is_signed, _, bits, spelling = c_scalar_wire_info(element)
     if wf ~= 0 then
       if #entries == 0 then return end
       require_depth(depth + 1)
@@ -176,21 +177,14 @@ local function Encoder:owned_foreign_array_field(
     candidate: value,
     element: reflect.Type,
     depth: integer)
-  local wf, is_signed, is_bool, _, _ = c_scalar_wire_info(element)
-  if wf == 0 then raise "protobuf: unsupported field type" end
-  local raw: foreign TValue = candidate
-  const mt = ffi.titan_owned_udata_metatable(raw)
-  if mt == nil then raise "protobuf: expected an owned foreign array" end
-  const meta? = parse_owned_mt_meta(mt)
-  if meta == nil then raise "protobuf: unsupported field type" end
-  local src_ptr: foreign const *uint8_t = nil
-  local count: foreign size_t = 0
-  local byte_len: foreign size_t = 0
-  if ffi.titan_owned_udata_info(raw, src_ptr, count, byte_len) == 0 then
-    raise "protobuf: invalid owned foreign array"
-  end
-  if count > byte_len / (meta.elem_size as foreign size_t) then
-    raise "protobuf: invalid owned foreign array"
+  const declared? = classify_owned_elem_type(element, 0)
+  if declared == nil then raise "protobuf: unsupported field type" end
+  local _, actual, src_ptr, count = inspect_owned_candidate(
+      candidate,
+      "protobuf: expected an owned foreign array",
+      "protobuf: unsupported field type")
+  if not owned_meta_exact_match(declared, actual) then
+    raise "protobuf: incompatible owned foreign array type"
   end
   const mark = begin_nested(buf, number)
   if codec_trace ~= nil and count > 0 then
@@ -198,11 +192,10 @@ local function Encoder:owned_foreign_array_field(
     require_depth(depth + 1)
     trace_leave()
   end
-  ffi.titan_codec_put_owned_c_data(L, buf, src_ptr, count,
-      wf as foreign int,
-      (is_signed and 1 or 0) as foreign int,
-      (is_bool and 1 or 0) as foreign int,
-      meta.elem_size as foreign size_t, 1 as foreign int, depth as foreign int)
+  local prof = foreign TitanCodecCProfile.new()
+  fill_c_profile(prof, actual.wire_family, actual)
+  ffi.titan_codec_put_owned_c_data(L, buf, src_ptr, count, prof,
+      1 as foreign int, depth as foreign int)
   end_nested(buf, mark)
 end
 
@@ -214,30 +207,19 @@ local function Encoder:dynamic_owned_foreign_array(
   if self.context is PortableCodec then
     raise "protobuf: owned foreign array is not portable"
   end
-  local raw: foreign TValue = candidate
-  const mt = ffi.titan_owned_udata_metatable(raw)
-  if mt == nil then raise "protobuf: unsupported dynamic value" end
-  const meta? = parse_owned_mt_meta(mt)
-  if meta == nil then raise "protobuf: unsupported dynamic value" end
-  local src_ptr: foreign const *uint8_t = nil
-  local count: foreign size_t = 0
-  local byte_len: foreign size_t = 0
-  if ffi.titan_owned_udata_info(raw, src_ptr, count, byte_len) == 0 then
-    raise "protobuf: invalid owned foreign array"
-  end
-  if count > byte_len / (meta.elem_size as foreign size_t) then
-    raise "protobuf: invalid owned foreign array"
-  end
+  local mt, meta, src_ptr, count = inspect_owned_candidate(
+      candidate,
+      "protobuf: unsupported dynamic value",
+      "protobuf: unsupported dynamic value")
   const mark = begin_nested(buf, 7)
   const tmark = begin_nested(buf, 1)
   encode_owned_c_type_info_to_buf(buf, mt, meta)
   end_nested(buf, tmark)
   const dmark = begin_nested(buf, 2)
-  ffi.titan_codec_put_owned_c_data(L, buf, src_ptr, count,
-      meta.wire_family as foreign int,
-      (meta.is_signed and 1 or 0) as foreign int,
-      (meta.is_bool and 1 or 0) as foreign int,
-      meta.elem_size as foreign size_t, 1 as foreign int, depth as foreign int)
+  local prof = foreign TitanCodecCProfile.new()
+  fill_c_profile(prof, meta.wire_family, meta)
+  ffi.titan_codec_put_owned_c_data(L, buf, src_ptr, count, prof,
+      1 as foreign int, depth as foreign int)
   end_nested(buf, dmark)
   end_nested(buf, mark)
 end

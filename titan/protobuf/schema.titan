@@ -34,33 +34,14 @@ local function Schema:field(output: string.StringWriter, name: string,
   output:write(type_name .. " f_" .. identifier(name) .. " = " .. number .. ";\n")
 end
 
-local function schema_packed_type(element: reflect.Type, titan_array: boolean): string?
-  local current = resolve_type(element)
-  if titan_array then
-    while true do
-      case current
-      when is_option(base) then current = resolve_type(base)
-      else break
-      end
-    end
-    case current
-    when is_boolean() then return "bool"
-    when is_integer() then return "sint64"
-    when is_float() then return "double"
-    else return nil
-    end
+local function schema_c_packed_type(element: reflect.Type): string?
+  local wf, _, _, _, _ = c_scalar_wire_info(element)
+  if wf == 1 then return "sint64"
+  elseif wf == 2 then return "uint64"
+  elseif wf == 3 then return "float"
+  elseif wf == 4 then return "double"
   end
-  case current
-  when is_foreign_integer{spelling, is_signed, bits} then
-    if bits < 1 or bits > 64 then return nil end
-    if is_signed or spelling == "char" then return "sint64" end
-    return "uint64"
-  when is_foreign_float(spelling) then
-    if spelling == "float" then return "float" end
-    if spelling == "double" then return "double" end
-    return nil
-  else return nil
-  end
+  return nil
 end
 
 local function Schema:array(element: reflect.Type, name: string,
@@ -70,14 +51,22 @@ local function Schema:array(element: reflect.Type, name: string,
   body:write("message " .. slot .. " {\n")
   self:field(body, "value", 1, element, slot .. "_Value", depth + 1)
   body:write("}\n\nmessage " .. name .. " {\n  repeated " .. slot .. " items = 1;\n")
-  if name == "TitanValue_Array" then
+  if titan_array then
     body:write("  optional bool is_const = 2;\n")
-    body:write("  repeated bool packed_bool = 3;\n")
-    body:write("  repeated sint64 packed_int = 4;\n")
-    body:write("  repeated double packed_float = 5;\n")
+    const ak = scalar_array_kind(element)
+    if ak == 0 then
+      body:write("  repeated bool packed_bool = 3;\n")
+      body:write("  repeated sint64 packed_int = 4;\n")
+      body:write("  repeated double packed_float = 5;\n")
+    elseif ak == 1 then
+      body:write("  repeated bool packed = 3;\n")
+    elseif ak == 2 then
+      body:write("  repeated sint64 packed = 3;\n")
+    elseif ak == 3 then
+      body:write("  repeated double packed = 3;\n")
+    end
   else
-    if titan_array then body:write("  optional bool is_const = 2;\n") end
-    const packed? = schema_packed_type(element, titan_array)
+    const packed? = schema_c_packed_type(element)
     if packed ~= nil then
       body:write("  repeated " .. packed .. " packed = 3;\n")
     end
@@ -190,7 +179,7 @@ local function Schema:type_name(descriptor: reflect.Type, hint: string,
     require_foreign_array(len)
     return self:array(elem_descriptor, hint .. "_CArray", false, depth), false
   when is_owned_foreign_array(arr_t) then
-    const packed? = schema_packed_type(arr_t.elem_descriptor, false)
+    const packed? = schema_c_packed_type(arr_t.elem_descriptor)
     if packed == nil then raise "protobuf: unsupported field type" end
     require_depth(depth + 1)
     const name = hint .. "_OwnedCArray"

@@ -108,80 +108,20 @@ end
 -- counted owned arrays (`count == true`) over supported complete primitive
 -- pointees (CInteger 1..64 bits or CFloat "float"|"double"). Returns nil for
 -- owned pointers, incomplete types, aggregates, functions, long double, or >64-bit ints.
-local function owned_primitive_sizeof_ctype(tag)
-    if type(tag) ~= "string" then return nil end
-    local inner = tag:match("^COwned%((.+),true%)$")
-    if not inner then return nil end
-    local cur = inner
-    for _ = 1, 64 do
-        if cur:sub(1, 9) == "CTypedef(" then
-            local pos = 10
-            if cur:sub(pos, pos) ~= '"' then return nil end
-            pos = pos + 1
-            while pos <= #cur do
-                local ch = cur:sub(pos, pos)
-                if ch == "\\" then
-                    pos = pos + 2
-                elseif ch == '"' then
-                    pos = pos + 1
-                    break
-                else
-                    pos = pos + 1
-                end
-            end
-            if cur:sub(pos, pos) ~= "," then return nil end
-            pos = pos + 1
-            local target_start = pos
-            local depth = 0
-            local in_str = false
-            while pos <= #cur do
-                local ch = cur:sub(pos, pos)
-                if in_str then
-                    if ch == "\\" then
-                        pos = pos + 2
-                    elseif ch == '"' then
-                        in_str = false
-                        pos = pos + 1
-                    else
-                        pos = pos + 1
-                    end
-                else
-                    if ch == '"' then
-                        in_str = true
-                        pos = pos + 1
-                    elseif ch == "(" or ch == "{" then
-                        depth = depth + 1
-                        pos = pos + 1
-                    elseif ch == ")" or ch == "}" then
-                        depth = depth - 1
-                        pos = pos + 1
-                    elseif ch == "," and depth == 0 then
-                        break
-                    else
-                        pos = pos + 1
-                    end
-                end
-            end
-            if cur:sub(pos, pos) ~= "," then return nil end
-            cur = cur:sub(target_start, pos - 1)
-        else
-            break
+local function owned_primitive_sizeof_ctype(entry)
+    local typ = entry.type
+    if typ == nil and type(entry.tag) == "string" then
+        local loader = load("return " .. entry.tag, "owned C descriptor", "t", types)
+        if loader then
+            local ok, loaded = pcall(loader)
+            if ok then typ = loaded end
         end
     end
-    local int_spelling, signed_str, _, bits_str =
-        cur:match('^CInteger%("([^"]+)",(%a+),(%d+),(%d+)%)$')
-    if int_spelling and (signed_str == "true" or signed_str == "false") then
-        local bits = tonumber(bits_str)
-        if bits and bits >= 1 and bits <= 64 then
-            return int_spelling
-        end
+    if type(typ) ~= "table" or rawget(typ, "_tag") ~= "Type.COwned" or typ.count ~= true then
         return nil
     end
-    local float_spelling = cur:match('^CFloat%("([^"]+)"%)$')
-    if float_spelling == "float" or float_spelling == "double" then
-        return float_spelling
-    end
-    return nil
+    local info = types.c_primitive_scalar_info(typ.pointee)
+    return info and info.ctype or nil
 end
 
 local function sorted_string_keys(tbl)
@@ -1128,7 +1068,7 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
     end
     for _, key in ipairs(coder._sorted_keys(tlcontext.owned_c_metatables)) do
         local entry = tlcontext.owned_c_metatables[key]
-        local elem_ctype = owned_primitive_sizeof_ctype(entry.tag)
+        local elem_ctype = owned_primitive_sizeof_ctype(entry)
         local set_payload = ""
         local check_payload = ""
         if elem_ctype then

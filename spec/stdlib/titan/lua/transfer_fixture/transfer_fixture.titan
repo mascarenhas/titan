@@ -9,7 +9,8 @@ foreign import "float.h"
 foreign import "titan/ffi.h"
 foreign import "stdint.h"
 foreign type LuaFixtureI64 = int64_t
-
+foreign type LuaFixtureDouble = double
+foreign type LuaFixtureStruct = lua_Debug
 record TransferRecord
   const number: integer
   text: string
@@ -173,6 +174,16 @@ function owned_fixture_i64(): value
   return arr
 end
 
+function owned_fixture_double(): value
+  const arr: owned LuaFixtureDouble[] = foreign LuaFixtureDouble.new_array(1)
+  arr[0] = 3.5
+  return arr
+end
+
+function owned_fixture_struct(): value
+  return foreign LuaFixtureStruct.new_array(1)
+end
+
 function sum_owned_fixture_i64(candidate: value): integer
   const arr: owned LuaFixtureI64[] = candidate
   local total = 0
@@ -180,6 +191,26 @@ function sum_owned_fixture_i64(candidate: value): integer
   return total
 end
 
+function owned_fixture_type_data(kind: string): string
+  local tv = async.TransferValue.is_nil()
+  if kind == "i64" then
+    tv = async.TransferValue.from_value(owned_fixture_i64())
+  elseif kind == "double" then
+    tv = async.TransferValue.from_value(owned_fixture_double())
+  else
+    case reflect.inspect(owned_fixture_struct())
+    when is_owned_foreign_array{arr_t = type} then
+      case arr_t.elem_descriptor
+      when is_foreign_typedef{origin} then return origin or ""
+      end
+    end
+    return ""
+  end
+  case tv
+  when is_owned_foreign_array(td, _) then return td
+  else return ""
+  end
+end
 function closure_private_nominal(): function (): integer
   const item = private_value()
   return function (): integer return item.public_field end

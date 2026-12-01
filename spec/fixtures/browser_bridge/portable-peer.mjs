@@ -319,11 +319,18 @@ export async function peerTests(peerURL = new URL('./titan-protobuf.mjs', import
   }
   equal(codec([zeroDepthType]).decode(nested(1, zeroDepthWire)).length, 1, 'zero-length packed slice accepted at max depth');
   rejects(() => codec([['array', 'mutable', 'boolean']]).decode(hex('0a051a01021000')), 'malformed_wire');
-  // Non-empty 1-element packed slice at depth 128 exceeds limit (depth + 1 == 129).
+  // Non-empty 1-element packed slice AND present empty legacy Slot at depth 128 exceed limit.
   let oneDepthWire = hex('1a01021000');
-  for (let i = 1; i < 127; i++) oneDepthWire = concat(nested(1, nested(1, oneDepthWire)), hex('1000'));
+  let emptySlotWire = hex('0a001000');
+  let holedAtMax = [null, 1n];
+  for (let i = 1; i < 127; i++) {
+    oneDepthWire = concat(nested(1, nested(1, oneDepthWire)), hex('1000'));
+    emptySlotWire = concat(nested(1, nested(1, emptySlotWire)), hex('1000'));
+    holedAtMax = [holedAtMax];
+  }
   rejects(() => codec([zeroDepthType]).decode(nested(1, oneDepthWire)), 'limit_exceeded');
-  // Proxy trap single-read verification on packed and holed arrays.
+  rejects(() => codec([zeroDepthType]).decode(nested(1, emptySlotWire)), 'limit_exceeded');
+  rejects(() => codec([zeroDepthType]).encode(holedAtMax), 'limit_exceeded', '$' + '[1]'.repeat(128));
   for (const [label, target] of [['proxy packed', [5n, 6n, 7n]], ['proxy holed', [5n, null, 7n]]]) {
     const reads = [0, 0, 0];
     const proxy = new Proxy(target, {

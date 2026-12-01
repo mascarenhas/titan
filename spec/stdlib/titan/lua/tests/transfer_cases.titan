@@ -1,5 +1,6 @@
 local transfer_fixture = import "lua.transfer_fixture"
 local transfer_protobuf = import "protobuf"
+local tc_string = import "string"
 
 local type IndependentRun = function (tlua.Lua, string, string?,
   ...: async.TransferValue): (...: async.TransferValue)
@@ -519,44 +520,113 @@ local function check_arrays_and_owned_c_transfer(run: IndependentRun)
   ]], nil, async.TransferValue.from_value(td))
   test.assert(transfer_integer(r_td) == 0)
 
-  -- Hostile/unknown owned C typedef in a fresh independent state fails with ZERO registry growth.
-  const hostile_state = tlua.new()
-  defer hostile_state:close()
-  const reg_check: async.TransferValue = run(hostile_state, [[
-    local tr = require('titan.transfer')
-    local reg = debug.getregistry()
-    local function count_owned()
-      local n = 0
-      for k in pairs(reg) do
-        if type(k) == 'string' and k:sub(1, 14) == 'Titan owned C ' then n = n + 1 end
+  -- WW-5: Root Titan Array containing a user typedef owned LuaFixtureI64[] AND a
+  -- user nominal record demand-loads lua.transfer_fixture in a fresh state!
+  const fresh_arr_state = tlua.new()
+  defer fresh_arr_state:close()
+  const mixed_root_arr: {value} = {
+    transfer_fixture.owned_fixture_i64(),
+    transfer_fixture.TransferRecord(42, "fresh-arr", {7, 8}),
+  }
+  const r_fresh_arr: async.TransferValue = run(fresh_arr_state, [[
+    local box = ...
+    local fixture = require('lua.transfer_fixture')
+    assert(#box == 2)
+    assert(fixture.sum_owned_fixture_i64(box[1]) == 0)
+    assert(box[2].number == 42 and box[2].text == "fresh-arr" and box[2].entries[2] == 8)
+    return box[2].number
+  ]], nil, async.TransferValue.from_value(mixed_root_arr))
+  test.assert(transfer_integer(r_fresh_arr) == 42)
+
+  -- WW-7: Single-fault descriptor disagreements on BOTH fresh and already-loaded states,
+  -- verifying ZERO lasting LUA_REGISTRYINDEX growth on every rejection!
+  const real_i64_td = transfer_fixture.owned_fixture_type_data("i64")
+  const real_dbl_td = transfer_fixture.owned_fixture_type_data("double")
+  const real_struct_origin = transfer_fixture.owned_fixture_type_data("struct")
+  test.assert(#real_i64_td > 2 and #real_dbl_td > 2 and #real_struct_origin > 0)
+  const i64_wrong_wf = tc_string.sub(real_i64_td, 1, #real_i64_td - 1) .. "\4"
+  const dbl_wrong_wf = tc_string.sub(real_dbl_td, 1, #real_dbl_td - 1) .. "\1"
+  const struct_hop = "\10\16LuaFixtureStruct\26"
+      .. tc_string.char(#real_struct_origin) .. real_struct_origin
+  const struct_as_int = "\10\20lua.transfer_fixture\26"
+      .. tc_string.char(#struct_hop) .. struct_hop .. "\32\1"
+  const dbl_hop = "\10\16LuaFixtureDouble\18\5const\26"
+      .. tc_string.char(#real_struct_origin) .. real_struct_origin
+  const dbl_wrong_qual = "\10\20lua.transfer_fixture\26"
+      .. tc_string.char(#dbl_hop) .. dbl_hop .. "\32\4"
+
+  for stage = 1, 2 do
+    const hostile_state = tlua.new()
+    defer hostile_state:close()
+    const reg_delta: async.TransferValue = run(hostile_state, [[
+      local preload_first, i64_wf, dbl_wf, struct_int, dbl_qual = ...
+      local tr = require('titan.transfer')
+      local reg = debug.getregistry()
+      local function count_owned()
+        local n = 0
+        for k in pairs(reg) do
+          if type(k) == 'string' and k:sub(1, 14) == 'Titan owned C ' then n = n + 1 end
+        end
+        return n
       end
-      return n
-    end
-    local before = count_owned()
-    -- (1) Forged builtin "int64_t" (not in closed 14-entry profile) on fresh state: zero growth.
-    local bad_builtin = tr.TransferValue.is_owned_foreign_array("\18\7int64_t\32\1", "")
-    local ok1, err1 = pcall(function() return bad_builtin:to_value() end)
-    assert(not ok1 and tostring(err1):find("unknown owned foreign array type", 1, true))
-    -- (2) Forged typedef targeting nonexistent module on fresh state: zero growth.
-    local bad_mod_td = tr.TransferValue.is_owned_foreign_array(
-      "\10\11no.such.mod\26\18\10\5Bogus\26\9bogus.ffi\32\1", "")
-    local ok2, err2 = pcall(function() return bad_mod_td:to_value() end)
-    assert(not ok2)
-    local after_fresh = count_owned()
-    assert(after_fresh == before, "fresh state grew owned C registry")
-    -- (3) After legitimately loading lua.transfer_fixture, forged Bogus typedef adds zero entries.
-    require('lua.transfer_fixture')
-    local before_loaded = count_owned()
-    local bad_loaded_td = tr.TransferValue.is_owned_foreign_array(
-      "\10\20lua.transfer_fixture\26\18\10\5Bogus\26\9bogus.ffi\32\1", "")
-    local ok3, err3 = pcall(function() return bad_loaded_td:to_value() end)
-    assert(not ok3 and tostring(err3):find("unknown owned foreign array type", 1, true))
-    assert(reg["Titan owned C owned bogus.ffi.Bogus[] metatable"] == nil)
-    local after_loaded = count_owned()
-    return after_loaded - before_loaded
-  ]])
-  test.assert(transfer_integer(reg_check) == 0,
-      "hostile owned C wire grew LUA_REGISTRYINDEX")
+      if preload_first == 2 then require('lua.transfer_fixture') end
+      local before = count_owned()
+      -- (1) Forged builtin outside 14-entry profile ("int64_t"): zero growth.
+      local ok1, err1 = pcall(function()
+        return tr.TransferValue.is_owned_foreign_array("\18\7int64_t\32\1", ""):to_value()
+      end)
+      assert(not ok1 and tostring(err1):find("unknown owned foreign array type", 1, true))
+      -- (2) Nonexistent module/typedef: zero growth.
+      local ok2 = pcall(function()
+        return tr.TransferValue.is_owned_foreign_array(
+          "\10\11no.such.mod\26\18\10\5Bogus\26\9bogus.ffi\32\1", ""):to_value()
+      end)
+      assert(not ok2)
+      assert(reg["Titan owned C owned bogus.ffi.Bogus[] metatable"] == nil)
+      if preload_first == 1 then
+        assert(count_owned() == before, "fresh state grew owned C registry before module load")
+      end
+      -- (3) Matching declared LuaFixtureStruct claiming int (loads module on fresh state, rejects wire).
+      local ok3, err3 = pcall(function()
+        return tr.TransferValue.is_owned_foreign_array(struct_int, ""):to_value()
+      end)
+      assert(not ok3 and tostring(err3):find("incompatible owned foreign array type", 1, true), tostring(err3))
+      local after_legit_load = count_owned()
+      if preload_first == 2 then
+        assert(after_legit_load == before, "loaded state grew owned C registry on struct disagreement")
+      end
+      -- (4) Single-fault: exact LuaFixtureDouble chain claiming sint64 (wf=1).
+      local ok4, err4 = pcall(function()
+        return tr.TransferValue.is_owned_foreign_array(dbl_wf, ""):to_value()
+      end)
+      assert(not ok4 and tostring(err4):find("incompatible owned foreign array type", 1, true), tostring(err4))
+      -- (5) Single-fault: exact LuaFixtureI64 chain claiming float64 (wf=4).
+      local ok5, err5 = pcall(function()
+        return tr.TransferValue.is_owned_foreign_array(i64_wf, ""):to_value()
+      end)
+      assert(not ok5 and tostring(err5):find("incompatible owned foreign array type", 1, true), tostring(err5))
+      -- (6) Single-fault: LuaFixtureDouble with qualifier "const" added (wf still 4).
+      local ok6, err6 = pcall(function()
+        return tr.TransferValue.is_owned_foreign_array(dbl_qual, ""):to_value()
+      end)
+      assert(not ok6 and tostring(err6):find("incompatible owned foreign array type", 1, true), tostring(err6))
+      -- (7) Unknown typedef in loaded module: zero growth.
+      local ok7, err7 = pcall(function()
+        return tr.TransferValue.is_owned_foreign_array(
+          "\10\20lua.transfer_fixture\26\18\10\5Bogus\26\9bogus.ffi\32\1", ""):to_value()
+      end)
+      assert(not ok7 and tostring(err7):find("unknown owned foreign array type", 1, true), tostring(err7))
+      assert(reg["Titan owned C owned bogus.ffi.Bogus[] metatable"] == nil)
+      return count_owned() - after_legit_load
+    ]], nil,
+      async.TransferValue.is_integer(stage),
+      async.TransferValue.is_string(i64_wrong_wf),
+      async.TransferValue.is_string(dbl_wrong_wf),
+      async.TransferValue.is_string(struct_as_int),
+      async.TransferValue.is_string(dbl_wrong_qual))
+    test.assert(transfer_integer(reg_delta) == 0,
+        "hostile owned C wire grew LUA_REGISTRYINDEX on stage " .. stage)
+  end
 end
 
 function test_lua_independent_transfers_arrays_and_owned_c_arrays(

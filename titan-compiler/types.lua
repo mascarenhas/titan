@@ -5217,6 +5217,51 @@ local function foreign_type_string(t, grouped, scoped)
     return result
 end
 
+-- Canonical classification of complete C primitive scalars supported by
+-- packed wire codecs and counted `owned T[]` payload metadata. Shared by
+-- `coder/generate.lua` (for `TITAN_MT_PAYLOAD`) and `coder/nominal_codec.lua`.
+function types.c_primitive_scalar_info(typ)
+    if type(typ) ~= "table" then return nil end
+    local resolved = types.resolve_c_typedef(typ)
+    if type(resolved) ~= "table" then return nil end
+    if resolved._tag == "Type.CInteger" then
+        if not resolved.bits or resolved.bits < 1 or resolved.bits > 64 then
+            return nil
+        end
+        local is_bool = resolved.spelling == "_Bool" or resolved.spelling == "bool"
+        local is_char = resolved.spelling == "char"
+        -- Static plain `char` emits sint64 on every target.
+        local wire_family = (resolved.signed or is_char)
+            and "TITAN_CODEC_WIRE_SINT64" or "TITAN_CODEC_WIRE_UINT64"
+        return {
+            wire_family = wire_family,
+            is_signed = resolved.signed and 1 or 0,
+            is_bool = is_bool and 1 or 0,
+            bits = resolved.bits,
+            ctype = resolved.spelling,
+        }
+    elseif resolved._tag == "Type.CFloat" then
+        if resolved.spelling == "float" then
+            return {
+                wire_family = "TITAN_CODEC_WIRE_FLOAT32",
+                is_signed = 1,
+                is_bool = 0,
+                bits = 32,
+                ctype = "float",
+            }
+        elseif resolved.spelling == "double" then
+            return {
+                wire_family = "TITAN_CODEC_WIRE_FLOAT64",
+                is_signed = 1,
+                is_bool = 0,
+                bits = 64,
+                ctype = "double",
+            }
+        end
+    end
+    return nil
+end
+
 function types.tostring(t, wrap, scoped)
     local tag = t._tag
     if foreign_display_tags[tag] then

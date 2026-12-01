@@ -11,6 +11,7 @@ foreign import "limits.h"
 foreign import "protobuf_fixture.h"
 foreign import "lua.h"
 foreign import "stdint.h"
+foreign import "stddef.h"
 
 local CODEC_DEPTH_LIMIT = 0
 local CODEC_ACCEPTED_DEPTH = 0
@@ -3052,6 +3053,8 @@ end
 
 foreign type PbUserI64 = int64_t
 foreign type PbUserF32 = float
+foreign type PbUserF64 = double
+foreign type PbUserStruct = titan_protobuf_packet
 
 record PackedScalarsRec
   const bools: {boolean}
@@ -3061,6 +3064,11 @@ record PackedScalarsRec
   const maybe_ints: const? {integer}
   const opt_ints: {integer?}
   const dyn: value
+end
+
+record ValueArrayFieldRec
+  const items: {value}
+  const opt_items: {value?}
 end
 
 record OwnedPrimitiveRec
@@ -3080,8 +3088,13 @@ record OwnedPrimitiveRec
   const d: owned double[]
   const i64: owned int64_t[]
   const u64: owned uint64_t[]
+  const sz: owned size_t[]
+  const pd: owned ptrdiff_t[]
+  const ip: owned intptr_t[]
+  const up: owned uintptr_t[]
   const u_i64: owned PbUserI64[]
   const u_f32: owned PbUserF32[]
+  const u_f64: owned PbUserF64[]
 end
 
 record OwnedOptionalRec
@@ -3107,6 +3120,18 @@ end
 
 record OwnedSingleUserI64
   const data: owned PbUserI64[]
+end
+
+record OwnedSingleUserF64
+  const data: owned PbUserF64[]
+end
+
+record OwnedSingleUserStruct
+  const data: owned PbUserStruct[]
+end
+
+record OwnedSingleInts
+  const data: {integer}
 end
 
 record OwnedUnsupportedPtr
@@ -3250,20 +3275,45 @@ function test_packed_scalar_arrays_wire_interop_and_depth(context: test.Context)
     test.assert(string.find(s, "repeated double packed_float = 5;") ~= nil, s)
     test.assert(string.find(s, "TitanValue_OwnedCArray owned_c_array = 7;") ~= nil, s)
 
-    -- At depth CODEC_ACCEPTED_DEPTH (127 arrays under anonymous root -> innermost array at depth 128),
-    -- an empty array and a zero-length packed slice are accepted; a 1-element packed array fails at depth 129!
+    -- WW-4: `{value}` and `{value?}` fields emit dynamic packed lanes 3/4/5 in their own wrapper messages.
+    const sv = protobuf.schema(descriptor(ValueArrayFieldRec({}, {})))
+    const f1_start? = string.find(sv, "message T_protobuf_2etests_2eValueArrayFieldRec_Field1_Array {", 1)
+    test.assert(f1_start ~= nil, sv)
+    const f1_end? = string.find(sv, "}", f1_start)
+    test.assert(f1_end ~= nil, sv)
+    const f1_block = string.sub(sv, f1_start, f1_end)
+    test.assert(string.find(f1_block, "repeated bool packed_bool = 3;") ~= nil, f1_block)
+    test.assert(string.find(f1_block, "repeated sint64 packed_int = 4;") ~= nil, f1_block)
+    test.assert(string.find(f1_block, "repeated double packed_float = 5;") ~= nil, f1_block)
+    const f2_start? = string.find(sv, "message T_protobuf_2etests_2eValueArrayFieldRec_Field2_Array {", 1)
+    test.assert(f2_start ~= nil, sv)
+    const f2_end? = string.find(sv, "}", f2_start)
+    test.assert(f2_end ~= nil, sv)
+    const f2_block = string.sub(sv, f2_start, f2_end)
+    test.assert(string.find(f2_block, "repeated bool packed_bool = 3;") ~= nil, f2_block)
+    test.assert(string.find(f2_block, "repeated sint64 packed_int = 4;") ~= nil, f2_block)
+    test.assert(string.find(f2_block, "repeated double packed_float = 5;") ~= nil, f2_block)
+    -- WW-6: At depth CODEC_ACCEPTED_DEPTH (innermost array at depth 128),
+    -- an empty array `{}` and a zero-length packed slice `1a 00 10 00` are accepted;
+    -- a 1-element packed slice, a present empty legacy Slot `0a 00 10 00`, AND encoding
+    -- a holed array `{nil, 1}` fail at depth 129 with path `[1]`!
     local t = reflect.Type.is_integer()
     local empty_val: {value} = {}
     local nonempty_val: {value} = {1}
+    local holed_val: {value} = {}
+    holed_val[2] = 1
     local zero_packed = string.char(26, 0, 16, 0)
     local one_packed = string.char(26, 1, 2, 16, 0)
+    local empty_slot = string.char(10, 0, 16, 0)
     for idx = 1, CODEC_ACCEPTED_DEPTH do
       t = reflect.Type.is_array(reflect.ArrayTypeConstness.is_mutable(), t)
       if idx > 1 then
         empty_val = {empty_val}
         nonempty_val = {nonempty_val}
+        holed_val = {holed_val}
         zero_packed = backpatch_field(1, backpatch_field(1, zero_packed)) .. string.char(16, 0)
         one_packed = backpatch_field(1, backpatch_field(1, one_packed)) .. string.char(16, 0)
+        empty_slot = backpatch_field(1, backpatch_field(1, empty_slot)) .. string.char(16, 0)
       end
     end
     const fs: const {reflect.Type} = {t}
@@ -3271,7 +3321,11 @@ function test_packed_scalar_arrays_wire_interop_and_depth(context: test.Context)
     const _ok_zero = protobuf.deserialize_fields(backpatch_field(1, zero_packed), fs)
     expect_path(function () protobuf.serialize_fields(fs, nonempty_val) end,
         CODEC_DEPTH_ERROR .. " at $" .. string.rep("[1]", CODEC_DEPTH_LIMIT))
+    expect_path(function () protobuf.serialize_fields(fs, holed_val) end,
+        CODEC_DEPTH_ERROR .. " at $" .. string.rep("[1]", CODEC_DEPTH_LIMIT))
     expect_path(function () protobuf.deserialize_fields(backpatch_field(1, one_packed), fs) end,
+        CODEC_DEPTH_ERROR .. " at $" .. string.rep("[1]", CODEC_DEPTH_LIMIT))
+    expect_path(function () protobuf.deserialize_fields(backpatch_field(1, empty_slot), fs) end,
         CODEC_DEPTH_ERROR .. " at $" .. string.rep("[1]", CODEC_DEPTH_LIMIT))
   end)
 end
@@ -3294,9 +3348,15 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
     const d: owned double[] = foreign double.new_array(2); d[0] = -0.0; d[1] = 0.0 / 0.0
     const i64: owned int64_t[] = foreign int64_t.new_array(2); i64[0] = ffi.LLONG_MIN as foreign int64_t; i64[1] = ffi.LLONG_MAX as foreign int64_t
     const u64: owned uint64_t[] = foreign uint64_t.new_array(2); u64[0] = 0; u64[1] = ffi.ULLONG_MAX as foreign uint64_t
+    const sz: owned size_t[] = foreign size_t.new_array(2); sz[0] = 0; sz[1] = 123456
+    const pd: owned ptrdiff_t[] = foreign ptrdiff_t.new_array(2); pd[0] = -4096; pd[1] = 4096
+    const ip: owned intptr_t[] = foreign intptr_t.new_array(2); ip[0] = -99999; ip[1] = 99999
+    const up: owned uintptr_t[] = foreign uintptr_t.new_array(2); up[0] = 0; up[1] = 99999
     const u_i64: owned PbUserI64[] = foreign PbUserI64.new_array(2); u_i64[0] = -999; u_i64[1] = 999
     const u_f32: owned PbUserF32[] = foreign PbUserF32.new_array(0)
-    return OwnedPrimitiveRec(b, c, sc, uc, s, us, i, ui, l, ul, ll, ull, f, d, i64, u64, u_i64, u_f32)
+    const u_f64: owned PbUserF64[] = foreign PbUserF64.new_array(2); u_f64[0] = -0.5; u_f64[1] = 2.5
+    return OwnedPrimitiveRec(b, c, sc, uc, s, us, i, ui, l, ul, ll, ull, f, d,
+        i64, u64, sz, pd, ip, up, u_i64, u_f32, u_f64)
   end
 
   const run_mode = function (gen: boolean)
@@ -3320,8 +3380,13 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
     test.assert(#dec.d == 2 and (1.0 / (dec.d[0] as float)) < 0.0 and (dec.d[1] as float) ~= (dec.d[1] as float))
     test.assert(#dec.i64 == 2 and dec.i64[0] == ffi.LLONG_MIN and dec.i64[1] == ffi.LLONG_MAX)
     test.assert(#dec.u64 == 2 and dec.u64[0] == 0 and dec.u64[1] == ffi.ULLONG_MAX)
+    test.assert(#dec.sz == 2 and (dec.sz[1] as integer) == 123456)
+    test.assert(#dec.pd == 2 and (dec.pd[0] as integer) == -4096 and (dec.pd[1] as integer) == 4096)
+    test.assert(#dec.ip == 2 and (dec.ip[0] as integer) == -99999 and (dec.ip[1] as integer) == 99999)
+    test.assert(#dec.up == 2 and (dec.up[1] as integer) == 99999)
     test.assert(#dec.u_i64 == 2 and (dec.u_i64[0] as integer) == -999 and (dec.u_i64[1] as integer) == 999)
     test.assert(#dec.u_f32 == 0)
+    test.assert(#dec.u_f64 == 2 and (dec.u_f64[0] as float) == -0.5 and (dec.u_f64[1] as float) == 2.5)
 
     -- Optional owned T[] present and absent.
     const opt_arr: owned int32_t[] = foreign int32_t.new_array(2)
@@ -3405,27 +3470,149 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
       protobuf.deserialize(value_wire(backpatch_field(7, backpatch_field(1, bogus_builtin))),
           descriptor(AnyValue(nil)))
     end, "protobuf: unknown owned foreign array type")
-    -- (3) Existing typedef PbUserI64 in loaded state with disagreeing wire_family=4 (float64) must reject.
-    local real_origin = ""
+    -- WW-1 & WW-7: Static fields API descriptor/value and typedef disagreement (zero OOB read/write).
+    const u8_arr: owned uint8_t[] = foreign uint8_t.new_array(2)
+    u8_arr[0] = 1; u8_arr[1] = 2
+    const dbl_desc = reflect.Type.is_owned_foreign_array(
+        reflect.OwnedForeignArrayType(reflect.Type.is_foreign_float("double")))
+    const flt_desc = reflect.Type.is_owned_foreign_array(
+        reflect.OwnedForeignArrayType(reflect.Type.is_foreign_float("float")))
+    const long_desc = reflect.Type.is_owned_foreign_array(
+        reflect.OwnedForeignArrayType(reflect.Type.is_foreign_integer{
+          spelling = "long", is_signed = true, rank = 4, bits = 64,
+        }))
+    expect_error(function ()
+      protobuf.serialize_fields({dbl_desc}, u8_arr)
+    end, "protobuf: incompatible owned foreign array type")
+    expect_error(function ()
+      protobuf.serialize_fields({flt_desc}, foreign int.new_array(2))
+    end, "protobuf: incompatible owned foreign array type")
+    expect_error(function ()
+      protobuf.serialize_fields({long_desc}, foreign int64_t.new_array(2))
+    end, "protobuf: incompatible owned foreign array type")
+
+    -- Extract real hydrated origins for PbUserI64, int64_t, PbUserF64, and PbUserStruct.
+    local user_i64_origin = ""
+    local i64_origin = ""
+    local user_f64_origin = ""
+    local user_struct_origin = ""
     case descriptor(OwnedSingleUserI64(foreign PbUserI64.new_array(0)))
     when is_record(rt) then
       case rt.fields[1].type
       when is_owned_foreign_array(oa) then
         case oa.elem_descriptor
-        when is_foreign_typedef{origin} then
-          if origin ~= nil then real_origin = origin end
+        when is_foreign_typedef{origin, target_descriptor} then
+          if origin ~= nil then user_i64_origin = origin end
+          case target_descriptor
+          when is_foreign_typedef{iorig = origin} then
+            if iorig ~= nil then i64_origin = iorig end
+          end
         end
       end
     end
-    test.assert(#real_origin > 0, "could not read real origin of PbUserI64")
-    const disagree_wf = backpatch_field(1, "protobuf.tests")
-        .. backpatch_field(3, backpatch_field(1, "PbUserI64") .. backpatch_field(3, real_origin))
-        .. backpatch_field(3, backpatch_field(1, "int64_t") .. backpatch_field(3, "wrong"))
-        .. string.char(32, 4)
+    case descriptor(OwnedSingleUserF64(foreign PbUserF64.new_array(0)))
+    when is_record(rt) then
+      case rt.fields[1].type
+      when is_owned_foreign_array(oa) then
+        case oa.elem_descriptor
+        when is_foreign_typedef{origin} then
+          if origin ~= nil then user_f64_origin = origin end
+        end
+      end
+    end
+    const _touch_struct = OwnedSingleUserStruct(foreign PbUserStruct.new_array(0))
+    case descriptor(_touch_struct)
+    when is_record(rt) then
+      case rt.fields[1].type
+      when is_owned_foreign_array(oa) then
+        case oa.elem_descriptor
+        when is_foreign_typedef{origin} then
+          if origin ~= nil then user_struct_origin = origin end
+        end
+      end
+    end
+    test.assert(#user_i64_origin > 0 and #i64_origin > 0
+        and #user_f64_origin > 0 and #user_struct_origin > 0)
+
+    -- WW-1: Static deserialize_fields with caller-forged reflect.Type typedef target/quals/signedness.
+    const forged_static_double_on_i64 = reflect.Type.is_owned_foreign_array(
+        reflect.OwnedForeignArrayType(reflect.Type.is_foreign_typedef{
+          name = "PbUserI64",
+          target_descriptor = reflect.Type.is_foreign_float("double"),
+          quals = {},
+          origin = user_i64_origin,
+        }))
     expect_error(function ()
-      protobuf.deserialize(value_wire(backpatch_field(7, backpatch_field(1, disagree_wf))),
+      protobuf.deserialize_fields(
+          backpatch_field(1, backpatch_field(1, string.rep("\0", 8))),
+          {forged_static_double_on_i64})
+    end, "protobuf: incompatible owned foreign array type")
+    const forged_static_qual_on_i64 = reflect.Type.is_owned_foreign_array(
+        reflect.OwnedForeignArrayType(reflect.Type.is_foreign_typedef{
+          name = "PbUserI64",
+          target_descriptor = reflect.Type.is_foreign_typedef{
+            name = "int64_t",
+            target_descriptor = reflect.Type.is_foreign_integer{
+              spelling = "long", is_signed = true, rank = 4, bits = 64,
+            },
+            quals = {},
+            origin = i64_origin,
+          },
+          quals = {"const"},
+          origin = user_i64_origin,
+        }))
+    expect_error(function ()
+      protobuf.deserialize_fields(
+          backpatch_field(1, backpatch_field(1, string.char(2))),
+          {forged_static_qual_on_i64})
+    end, "protobuf: incompatible owned foreign array type")
+    const forged_static_signedness = reflect.Type.is_owned_foreign_array(
+        reflect.OwnedForeignArrayType(reflect.Type.is_foreign_integer{
+          spelling = "long", is_signed = false, rank = 4, bits = 64,
+        }))
+    expect_error(function ()
+      protobuf.deserialize_fields(
+          backpatch_field(1, backpatch_field(1, string.char(2))),
+          {forged_static_signedness})
+    end, "protobuf: incompatible owned foreign array type")
+
+    -- WW-7: Independent SINGLE-FAULT dynamic arm-7 disagreement tests (zero registry growth).
+    const exact_i64_chain = backpatch_field(1, "protobuf.tests")
+        .. backpatch_field(3, backpatch_field(1, "PbUserI64") .. backpatch_field(3, user_i64_origin))
+        .. backpatch_field(3, backpatch_field(1, "int64_t") .. backpatch_field(3, i64_origin))
+    -- (3a) Single fault: ONLY wire_family changed (1 -> 4 float64) on EXACT valid PbUserI64 chain!
+    expect_error(function ()
+      protobuf.deserialize(value_wire(backpatch_field(7,
+          backpatch_field(1, exact_i64_chain .. string.char(32, 4)))),
           descriptor(AnyValue(nil)))
     end, "protobuf: incompatible owned foreign array type")
+    -- (3b) Single fault: ONLY qualifier "const" added on PbUserI64 hop, wire_family stays 1!
+    const qual_only_fault = backpatch_field(1, "protobuf.tests")
+        .. backpatch_field(3, backpatch_field(1, "PbUserI64")
+            .. backpatch_field(2, "const") .. backpatch_field(3, user_i64_origin))
+        .. backpatch_field(3, backpatch_field(1, "int64_t") .. backpatch_field(3, i64_origin))
+        .. string.char(32, 1)
+    expect_error(function ()
+      protobuf.deserialize(value_wire(backpatch_field(7, backpatch_field(1, qual_only_fault))),
+          descriptor(AnyValue(nil)))
+    end, "protobuf: incompatible owned foreign array type")
+    -- (3c) Single fault: real declared double typedef PbUserF64 claiming wire_family=1 (sint64)!
+    const dbl_td_as_int = backpatch_field(1, "protobuf.tests")
+        .. backpatch_field(3, backpatch_field(1, "PbUserF64") .. backpatch_field(3, user_f64_origin))
+        .. string.char(32, 1)
+    expect_error(function ()
+      protobuf.deserialize(value_wire(backpatch_field(7, backpatch_field(1, dbl_td_as_int))),
+          descriptor(AnyValue(nil)))
+    end, "protobuf: incompatible owned foreign array type")
+    -- (3d) Single fault: real declared struct typedef PbUserStruct claiming wire_family=1 (sint64)!
+    const struct_td_as_int = backpatch_field(1, "protobuf.tests")
+        .. backpatch_field(3, backpatch_field(1, "PbUserStruct") .. backpatch_field(3, user_struct_origin))
+        .. string.char(32, 1)
+    expect_error(function ()
+      protobuf.deserialize(value_wire(backpatch_field(7, backpatch_field(1, struct_td_as_int))),
+          descriptor(AnyValue(nil)))
+    end, "protobuf: incompatible owned foreign array type")
+    -- (3e) Builtin float with wire_family=4 (float64) rejects.
     const disagree_flt = backpatch_field(2, "float") .. string.char(32, 4)
     expect_error(function ()
       protobuf.deserialize(value_wire(backpatch_field(7, backpatch_field(1, disagree_flt))),
@@ -3434,6 +3621,107 @@ function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
     const after = count_owned_registry_entries()
     test.assert(after == before, "hostile owned C wire grew LUA_REGISTRYINDEX on loaded state")
   end)
+end
+
+-- WW-3: Caller-supplied synchronous buf->grow callback mutating source data mid-encode.
+local foreign function mutate_source_on_grow(
+    buf: *titan_protobuf_buffer, min_capacity: size_t): int
+  if ffi.titan_protobuf_heap_grow(buf, min_capacity) == 0 then return 0 end
+  local ctx = buf.context as *titan_protobuf_grow_mut_ctx
+  if ctx.fired == 0 then
+    if min_capacity > 64 then
+      ctx.fired = 1
+      if ctx.mode == 0 then
+        local i: size_t = 0
+        while i < ctx.owned_count do
+          if (i % 2) == 0 then ctx.owned_data[i] = ffi.LLONG_MAX as int64_t
+          else ctx.owned_data[i] = ffi.LLONG_MIN as int64_t end
+          i = i + 1
+        end
+      elseif ctx.mode == 1 then
+        ffi.lua_pushinteger(ctx.L, ffi.LLONG_MAX as lua_Integer)
+        ffi.lua_seti(ctx.L, ctx.array_stack_idx, 1)
+      elseif ctx.mode == 2 then
+        ffi.lua_pushnil(ctx.L)
+        ffi.lua_seti(ctx.L, ctx.array_stack_idx, 2)
+      elseif ctx.mode == 3 then
+        local k: lua_Integer = 1
+        while k <= 64 do
+          ffi.lua_pushinteger(ctx.L, (1000000 + k) as lua_Integer)
+          ffi.lua_seti(ctx.L, ctx.array_stack_idx, 80 + k)
+          k = k + 1
+        end
+      end
+    end
+  end
+  return 1
+end
+
+function test_custom_grow_callback_mutating_packed_and_owned_inputs(context: test.Context)
+  context:run("owned_int64_varints_grown_during_callback", function (_: test.Context)
+    const n = 96
+    const raw: owned int64_t[] = foreign int64_t.new_array(n)
+    for i = 0, n - 1 do raw[i] = 0 end
+    const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
+    ctx.L = L
+    ctx.owned_data = raw as foreign *int64_t
+    ctx.owned_count = n as foreign size_t
+    ctx.array_stack_idx = 0
+    ctx.mode = 0
+    ctx.fired = 0
+    const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+    ffi.titan_protobuf_buf_init(buf, nil, 0, 0, ctx as foreign *void, mutate_source_on_grow)
+    defer ffi.titan_protobuf_buf_free_heap(buf)
+    protobuf.serialize_to_buffer(buf as foreign *void, OwnedSingleInt64(raw))
+    test.assert(ctx.fired == 1, "owned grow callback did not fire on bulk write")
+    const dec: OwnedSingleInt64 = protobuf.deserialize_nominal_buffer(
+        buf.data as foreign const *void, buf.length as integer,
+        "protobuf.tests.OwnedSingleInt64", false)
+    test.assert(#dec.data == n and dec.data[0] == (ffi.LLONG_MAX as foreign int64_t)
+        and dec.data[1] == (ffi.LLONG_MIN as foreign int64_t)
+        and dec.data[n - 1] == (ffi.LLONG_MIN as foreign int64_t))
+  end)
+
+  local run_array_grow_case = function (mode: integer, gen: boolean)
+    const prev = protobuf.use_generated_codecs(gen)
+    defer protobuf.use_generated_codecs(prev)
+    const top = ffi.lua_gettop(L)
+    defer ffi.lua_settop(L, top)
+    const arr: {integer} = {}
+    for i = 1, 80 do arr[i] = 0 end
+    ffi.lua_pushtvalue(L, arr as value)
+    const arr_idx = ffi.lua_gettop(L)
+    const ctx: owned *titan_protobuf_grow_mut_ctx = foreign titan_protobuf_grow_mut_ctx.new()
+    ctx.L = L
+    ctx.owned_data = nil
+    ctx.owned_count = 0
+    ctx.array_stack_idx = arr_idx
+    ctx.mode = mode as foreign int
+    ctx.fired = 0
+    const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+    ffi.titan_protobuf_buf_init(buf, nil, 0, 0, ctx as foreign *void, mutate_source_on_grow)
+    defer ffi.titan_protobuf_buf_free_heap(buf)
+    protobuf.serialize_to_buffer(buf as foreign *void, OwnedSingleInts(arr))
+    test.assert(ctx.fired == 1, "array grow callback did not fire for mode " .. mode)
+    const dec: OwnedSingleInts = protobuf.deserialize_nominal_buffer(
+        buf.data as foreign const *void, buf.length as integer,
+        "protobuf.tests.OwnedSingleInts", false)
+    if mode == 1 then
+      test.assert(#dec.data == 80 and dec.data[1] == (ffi.LLONG_MAX as integer) and dec.data[80] == 0)
+    elseif mode == 2 then
+      test.assert(#dec.data == 80 and dec.data[1] == 0 and dec.data[2] == nil and dec.data[3] == 0)
+    else
+      test.assert(#dec.data == 144 and dec.data[81] == 1000001 and dec.data[144] == 1000064)
+    end
+  end
+  for mode = 1, 3 do
+    context:run("array_mode_" .. mode .. "_generated", function (_: test.Context)
+      run_array_grow_case(mode, true)
+    end)
+    context:run("array_mode_" .. mode .. "_reflective", function (_: test.Context)
+      run_array_grow_case(mode, false)
+    end)
+  end
 end
 
 function test_fixed_foreign_arrays_packed_encode_and_decode(context: test.Context)

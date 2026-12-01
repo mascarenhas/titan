@@ -25,6 +25,15 @@ typedef struct titan_protobuf_packet {
   signed int offset : 5;
 } titan_protobuf_packet;
 
+typedef struct titan_protobuf_grow_mut_ctx {
+  lua_State *L;
+  int64_t *owned_data;
+  size_t owned_count;
+  int array_stack_idx;
+  int mode;
+  int fired;
+} titan_protobuf_grow_mut_ctx;
+
 static inline long double titan_protobuf_long_double(void) {
   return 0x1.000000000000001p0L;
 }

@@ -66,46 +66,6 @@ local function all_public(owner)
     return (owner.nvariants or #owner.variants) == #owner.variants
 end
 
-local function c_scalar_info(typ)
-    local resolved = types.resolve_c_typedef(typ)
-    if resolved._tag == "Type.CInteger" then
-        if not resolved.bits or resolved.bits < 1 or resolved.bits > 64 then
-            return nil
-        end
-        local is_bool = resolved.spelling == "_Bool" or resolved.spelling == "bool"
-        local is_char = resolved.spelling == "char"
-        -- Static plain `char` emits sint64 on every target.
-        local wire_family = (resolved.signed or is_char)
-            and "TITAN_CODEC_WIRE_SINT64" or "TITAN_CODEC_WIRE_UINT64"
-        return {
-            wire_family = wire_family,
-            is_signed = resolved.signed and 1 or 0,
-            is_bool = is_bool and 1 or 0,
-            bits = resolved.bits,
-            ctype = resolved.spelling,
-        }
-    elseif resolved._tag == "Type.CFloat" then
-        if resolved.spelling == "float" then
-            return {
-                wire_family = "TITAN_CODEC_WIRE_FLOAT32",
-                is_signed = 1,
-                is_bool = 0,
-                bits = 32,
-                ctype = "float",
-            }
-        elseif resolved.spelling == "double" then
-            return {
-                wire_family = "TITAN_CODEC_WIRE_FLOAT64",
-                is_signed = 1,
-                is_bool = 0,
-                bits = 64,
-                ctype = "double",
-            }
-        end
-    end
-    return nil
-end
-
 local function scalar_array_kind(elem)
     elem = erased(elem)
     while elem._tag == "Type.Option" do
@@ -140,7 +100,7 @@ local function encodable(typ)
     end
     if tag == "Type.Nominal" then return nominal_owner(typ) ~= nil end
     if tag == "Type.COwned" then
-        return typ.count == true and c_scalar_info(typ.pointee) ~= nil
+        return typ.count == true and types.c_primitive_scalar_info(typ.pointee) ~= nil
     end
     if types.is_direct_c(typ) then
         local resolved = types.resolve_c_typedef(typ)._tag
@@ -172,7 +132,7 @@ local function native_kind(typ)
             return { tag = tag, type = typ, array_kind = ak }
         end
     elseif tag == "Type.COwned" then
-        local info = typ.count == true and c_scalar_info(typ.pointee)
+        local info = typ.count == true and types.c_primitive_scalar_info(typ.pointee)
         if info then
             return { tag = tag, type = typ, info = info }
         end
@@ -181,7 +141,7 @@ local function native_kind(typ)
         if c_res._tag == "Type.CArray"
            and type(c_res.len) == "number" and c_res.len >= 1
            and c_res.len % 1 == 0 then
-            local info = c_scalar_info(c_res.elem)
+            local info = types.c_primitive_scalar_info(c_res.elem)
             if info then
                 return { tag = "Type.CArray", type = typ, info = info, count = c_res.len }
             end
@@ -305,14 +265,20 @@ end
 local function encode_owned_c(kind, number, source)
     local info = kind.info
     return render([[
-        titan_codec_put_owned_c_field(L, _st, uvalue($SOURCE), $NUMBER,
-            $WIRE_FAMILY, $IS_SIGNED, $IS_BOOL, sizeof($CTYPE), _depth + 1);
+        {
+            const TitanCodecCProfile _prof = {
+                $WIRE_FAMILY, $IS_SIGNED, $IS_BOOL, $BITS, sizeof($CTYPE)
+            };
+            titan_codec_put_owned_c_field(L, _st, uvalue($SOURCE), $NUMBER,
+                &_prof, _depth + 1);
+        }
     ]], {
         SOURCE = source,
         NUMBER = c_integer_literal(number),
         WIRE_FAMILY = info.wire_family,
         IS_SIGNED = c_integer_literal(info.is_signed),
         IS_BOOL = c_integer_literal(info.is_bool),
+        BITS = c_integer_literal(info.bits),
         CTYPE = info.ctype,
     })
 end
@@ -320,9 +286,13 @@ end
 local function encode_c_array(kind, number, array_expr)
     local info = kind.info
     return render([[
-        titan_codec_put_c_array_field(L, _st, (const void *)&(($ARRAY)[0]),
-            $COUNT, $NUMBER, $WIRE_FAMILY, $IS_SIGNED, $IS_BOOL,
-            sizeof($CTYPE), _depth + 1);
+        {
+            const TitanCodecCProfile _prof = {
+                $WIRE_FAMILY, $IS_SIGNED, $IS_BOOL, $BITS, sizeof($CTYPE)
+            };
+            titan_codec_put_c_array_field(L, _st, (const void *)&(($ARRAY)[0]),
+                $COUNT, $NUMBER, &_prof, _depth + 1);
+        }
     ]], {
         ARRAY = array_expr,
         COUNT = c_integer_literal(kind.count),
@@ -330,6 +300,7 @@ local function encode_c_array(kind, number, array_expr)
         WIRE_FAMILY = info.wire_family,
         IS_SIGNED = c_integer_literal(info.is_signed),
         IS_BOOL = c_integer_literal(info.is_bool),
+        BITS = c_integer_literal(info.bits),
         CTYPE = info.ctype,
     })
 end
@@ -552,11 +523,12 @@ local function decode_field(ctx, plan, env, field, ordinal, fallback_k)
         local meta_slot = owned_c_metatable(ctx, base.type)
         local present_body = render([[
             if (($ENTRY)->count == 1 && ($ENTRY)->wire == 2) {
+                const TitanCodecCProfile _prof = {
+                    $WIRE_FAMILY, $IS_SIGNED, $IS_BOOL, $BITS, sizeof($CTYPE)
+                };
                 Udata *_fast_owned = titan_codec_decode_owned_c_data(L,
                     $DATA + ($ENTRY)->offset, ($ENTRY)->length,
-                    hvalue(&_mod->uv[$META].uv),
-                    $WIRE_FAMILY, $IS_SIGNED, $IS_BOOL, $BITS, sizeof($CTYPE),
-                    _depth + 1);
+                    hvalue(&_mod->uv[$META].uv), &_prof, _depth + 1);
                 setuvalue(L, $DEST, _fast_owned);
                 luaC_barrierback(L, obj2gco(_rec), $DEST);
                 setnilvalue2s(L->top.p - 1);
@@ -593,10 +565,12 @@ local function decode_field(ctx, plan, env, field, ordinal, fallback_k)
         local set_present = required and "" or ("(" .. member .. ").present = 1;")
         local present_body = render([[
             if (($ENTRY)->count == 1 && ($ENTRY)->wire == 2) {
+                const TitanCodecCProfile _prof = {
+                    $WIRE_FAMILY, $IS_SIGNED, $IS_BOOL, $BITS, sizeof($CTYPE)
+                };
                 if (titan_codec_try_get_packed_c_array(L,
                     $DATA + ($ENTRY)->offset, ($ENTRY)->length,
-                    $DST_ADDR, $COUNT, $WIRE_FAMILY, $IS_SIGNED, $IS_BOOL,
-                    $BITS, sizeof($CTYPE), _depth + 1)) {
+                    $DST_ADDR, $COUNT, &_prof, _depth + 1)) {
                     $SET_PRESENT
                     titan_codec_reserve(L, 1);
                     setnilvalue2s(L->top.p);
