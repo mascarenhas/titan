@@ -9,10 +9,11 @@ checkout; nothing installed is modified.
 
 The page never runs `titanc`, a coordinator or a subprocess. The compiler
 checks, describes, completes and emits C entirely in memory; the page compiles
-the C, links it with the bundle's archives, runs Binaryen and hands the
-optimized image back for its trace table and loader module, exactly as
-[`driver.compile_browser_image`](browser-target.md#program-and-test-images)
-does for a native build.
+the C, links it with the bundle's archives, optionally strips DWARF before
+Binaryen via `prepare_trace` (passing the pre-opt source map through `wasm-opt
+-ism/-osm/-osu`), and hands the optimized image back to `build_trace` for its
+trace table and loader module, matching
+[`driver.compile_browser_image`](browser-target.md#program-and-test-images).
 
 ## Building the bundle
 
@@ -31,26 +32,40 @@ with it the bytes, stay the same on every machine.
 
 Before writing or removing anything, the recipe checks both directories by
 their physical paths. Neither may overlap the checkout's `titan/` sources,
-the installation, the prefix, `wasi-sdk` or the other. Each must be missing,
-empty or marked by an earlier run: the build directory with
-`.playground-build`, the output directory with `.playground-bundle`, a hidden
-marker the packager never reads (it reads the bundle's files by name). Only
-the build directory's own contents are ever replaced. The output directory
-may not be a symbolic link, and a marked one may hold only the bundle's file
-names (and `LICENSES/` only the checkout's notices), which the run replaces.
-File names alone never prove ownership. Anything else is refused with nothing
-changed.
+the installation, the prefix, `wasi-sdk` or the other, and neither directory
+itself may be a symbolic link. Each must be missing, empty or marked by an
+earlier run: the build directory with `.playground-build`, the output directory
+with `.playground-bundle`, a hidden marker the packager never reads (it reads
+the bundle's files by name). Before touching either directory, any existing
+build directory is walked recursively with `lfs.symlinkattributes` and refused
+if it contains any symbolic link, so no intermediate write inside a reused
+build tree can escape it. Only the build directory's own contents are ever
+replaced. A marked output directory may hold only the bundle's regular files
+and directories (`LICENSES/` holding only the checkout's notices), a legacy
+regular `titan.a` from an earlier bundle, or the single reserved non-published
+staging regular file `.titan.a.gz.stage`. File names alone never prove
+ownership: `.titan.a.gz.stage` is refused in an unmarked output or as a
+symbolic link, arbitrary `*.tmp` entries and mixed unowned files are refused,
+and any preflight failure leaves both directories untouched.
+
+After full preflight passes, any stale regular `.titan.a.gz.stage` left by an
+interrupted run is reclaimed before building. During publication, `titan.a.gz`
+is written directly into the output directory by creating `.titan.a.gz.stage`
+exclusively (`wx`, mode `0644`, with a `created`-guarded unlink on error) and
+atomically renaming it to `titan.a.gz`; legacy `titan.a` is removed only after
+that rename succeeds, so an interrupted migration never leaves a marked output
+without a provider and can be retried cleanly.
 
 | File | Contents |
 | --- | --- |
 | `titanc.wasm`, `titanc.mjs` | The compiler and its adapter (`openCompiler`). |
 | `stdlib_catalog.bin` | The provider's metadata, captured from one validated scan ([semantic catalog](#the-semantic-catalog)). |
-| `analysis-target`, `absent-modules` | The SDK's semantic assets, `analysis-target` rebound to the bundle's `titan.a`. |
+| `analysis-target`, `absent-modules` | The SDK's semantic assets, `analysis-target` rebound to the raw (uncompressed) `titan.a` digest (`provider_sha256`). |
 | `stdlib-sources.json` | `{ "titan/…": source }`: every selected source file of every provider module, keyed by its checkout-relative path. |
-| `titan.a` | The [link-only provider](#the-link-only-provider): the browser standard library without object source records. |
+| `titan.a.gz` | Deterministic gzip-compressed [link-only provider](#the-link-only-provider) (`node:zlib` level 9, normalized RFC 1952 header with `mtime = 0` and `OS = 0xff`, verified via in-memory gunzip against raw `provider_sha256`). Raw `lean_dir/titan.a` stays unpublished inside `build_dir` for canonical semantic binding and catalog scanning; Tier 1 catalog analysis never reads the archive. |
 | `libtitan.a`, `libtitan-lpeglabel.a`, `liblua.a` | The runtime, LPegLabel and browser Lua archives a program links. |
 | `headers.tar` | Two include roots, `lua` (the verified browser Lua headers) and `sdk` (`browsertarget.SDK_HEADERS`), as a deterministic ustar archive with relative names of at most 100 bytes and directory entries without a trailing slash. |
-| `link-plan.json` | `compile_flags`, `include_roots` and the program profile's `link_flags` and `optimizer_flags`, all from the real validated [descriptor](browser-target.md#the-descriptor). |
+| `link-plan.json` | `compile_flags`, `include_roots` (`["lua", "sdk"]`), the program profile's `link_flags` and `optimizer_flags` from the real validated [descriptor](browser-target.md#the-descriptor), and `provider_archive` (`{ path: "titan.a.gz", encoding: "gzip", bytes, sha256 }` giving the uncompressed byte length and raw SHA-256 of `titan.a`). |
 | `titan-browser.mjs`, `titan-wasm-factory.mjs` | The SDK loader and factory `build_trace` embeds. |
 | `titan-browser-vfs.mjs`, `titan-browser-sql.mjs`, `titan-storage-worker.mjs`, `titan-sqlite3-service.wasm`, `titan-browser-process.mjs`, `titan-browser-thread.mjs` | The SDK storage, virtual-process, and thread runtime assets `build_trace` embeds (or publishes as `app.worker.mjs` and `app.sqlite3.wasm`) when a playground program links the filesystem, SQLite, `os.spawn`/`titan.lua`, or `titan.thread`. |
 | `LICENSE`, `THIRD_PARTY_NOTICES.md`, `LICENSES/` | Notices for every redistributed file (including `LICENSES/uwasi-LICENSE`). |
@@ -61,28 +76,41 @@ changed.
    --c-source` from the same sources and descriptor flags as the SDK's, with
    members named after their sources.
 2. The browser standard library roots, rebuilt with `--no-source-records`
-   against that LPegLabel archive into `titan.a`. The build claims its output
-   directory for the browser target (`driver.validate_output_target`, as titanc
-   claims an empty one), copies the checkout's `titan/` tree inside it, and
-   runs there with `TITAN_PATH_0_6=.`.
-3. `analysis-target` with `provider_sha256` set to the new archive's digest
-   (`browsertarget.encode_analysis_data`), and the catalog from
-   `driver.browser_analysis_target` over that semantic pack.
+   against that LPegLabel archive into an unpublished `lean_dir/titan.a` inside
+   `build_dir`. The build claims its output directory for the browser target
+   (`driver.validate_output_target`, as titanc claims an empty one), copies the
+   checkout's `titan/` tree inside it, and runs there with `TITAN_PATH_0_6=.`.
+   Node then compresses `lean_dir/titan.a` with `node:zlib` (`level: 9`),
+   checks the 10-byte RFC 1952 header (`flags == 0`), normalizes `mtime = 0`
+   and `OS = 0xff`, verifies in-memory `gunzipSync` byte equality and decoded
+   SHA-256 against `provider_sha256`, publishes `titan.a.gz` directly into
+   `out_dir` via exclusive `.titan.a.gz.stage` (`wx`) and atomic rename, and
+   only then removes any legacy regular `titan.a`.
+3. `analysis-target` with `provider_sha256` set to the raw `lean_dir/titan.a`
+   digest (`browsertarget.encode_analysis_data`), and `stdlib_catalog.bin` from
+   `driver.browser_analysis_target` over that staged semantic pack in
+   `build_dir/semantic` (Tier 1 catalog loading stays archive-free).
 4. `stdlib-sources.json`, from `driver.resolve_source` on a browser analysis
    context.
 5. `link-plan.json`, from `driver.context_target_descriptor` and
    `browserlink.profile(descriptor, { purpose = "program" })`, with the
-   script's own build flags cleared first.
+   script's own build flags cleared first, plus `provider_archive` recording
+   `titan.a.gz`'s `encoding`, raw `bytes`, and raw `sha256`.
 6. `headers.tar`.
 7. `titanc.wasm`.
 8. The remaining archives, JavaScript, storage/process/thread assets, and
    notices, followed by a size check requiring every published file—including
-   every notice under `LICENSES/`—to stay below `MAX_ASSET_BYTES` (25 MiB),
-   with an interim Phase 3 allowance of `MAX_PROVIDER_BYTES` (32 MiB) applied
-   specifically to `titan.a` pending the upcoming playground bundle/link-time
-   revision.
-9. `scripts/playground_smoke.mjs`, which opens the new compiler over its own
-   catalog and checks, describes, completes and emits a two-module program.
+   `titan.a.gz` and every notice under `LICENSES/`—to exist as a regular file
+   strictly below `MAX_ASSET_BYTES` (25 MiB; the interim 32 MiB
+   `MAX_PROVIDER_BYTES` exception for raw `titan.a` is retired), and confirming
+   `.titan.a.gz.stage` did not remain in `out_dir`.
+9. `scripts/playground_smoke.mjs`, which verifies canonical `titan.a.gz`
+   (header, `< 25 MiB` cap, decoded SHA-256 matching `link-plan.json` and
+   `analysis-target`, absence of `titan.a` and `.titan.a.gz.stage`), opens the
+   new compiler over its own catalog, and exercises `check` (including
+   definite-assignment diagnostics), `hover`, `complete`, `emit_c`,
+   `prepare_trace`, and `build_trace` across storage, process, thread, and
+   pre-mapped paths.
 
 ### Reproducible bytes
 
@@ -101,19 +129,21 @@ those identities do not name the checkout either. The browser Lua archive
 belongs to the fork's own build, whose line tables name the builder's paths;
 Lua's C rows never reach a trace table (it keeps only `.titan` rows), so the
 bundle's copy is the SDK archive with its debug sections removed
-(`llvm-objcopy --strip-debug`). The tar writer zeroes owners and times, JSON
-objects are written with sorted keys, and the catalog is a `graphcodec`
-encoding with canonical key order.
+(`llvm-objcopy --strip-debug`). `titan.a.gz` fixes `node:zlib` level 9 and
+normalizes the RFC 1952 header (`mtime = 0`, `OS = 0xff`, flags `0`), the tar
+writer zeroes owners and times, JSON objects are written with sorted keys, and
+the catalog is a `graphcodec` encoding with canonical key order.
 
 ## The link-only provider
 
 `titanc --no-source-records` omits the trusted source record
 ([`objectmetadata`](incremental-compilation.md#trusted-source-record)) that
 every module object normally carries in its `.titan.source` section. For the
-standard library that record is about 8.8 MiB of a 32 MiB browser `titan.a`;
-without it the archive keeps its public `.titan.meta` metadata, nominal
-layouts, initializers, function names and `.debug_line`, and links and
-archives exactly as before.
+standard library that record is about 8.8 MiB of the uncompressed browser SDK
+`titan.a`; without it the unpublished `lean_dir/titan.a` keeps its public
+`.titan.meta` metadata, nominal layouts, initializers, function names and
+`.debug_line`, links and archives exactly as before, and compresses into
+published `titan.a.gz` well under the 25 MiB asset cap.
 
 The build coordinator still needs each record: workers restore planned
 dependencies from it and publication revalidates the module's inputs against
@@ -234,19 +264,34 @@ misspelled target label is a diagnostic on its file.
 | `hover(files, cursor)` | In the module owning the cursor's file, the innermost checked node whose written name covers the byte offset: `{ at, signature, summary?, declaration? }`. |
 | `complete(files, cursor)` | `completion.prepare`, then, in the module owning the cursor's file, a private analysis context over the transformed snapshot: `{ replace, items }`. Inside an import string the host answers instead, as the [completion contract](completion.md) asks: every import spelling the parser maps to a loadable module, namely the other project modules as `name` and `name.titan`, and each SDK module by its canonical name and its standard shorthand (`driver.browser_analysis_modules`). A spelling `parser.normalize_import` maps to a different module is not offered, and modules absent from the target are not in the catalog. |
 | `emit_c(files, identity)` | An emit-only context rooted at `main`: `{ files, units, entry, diagnostics }`; language errors return diagnostics and no units. |
-| `build_trace(linked, identity, factory, loader, storage?, threads?)` | `browsertrace.dwarf_map`, `browserlink.image_inventory`, `browsertrace.rewrite`, `browserlink.storage`, `browserlink.process`, `browserlink.threads`, and `browserlink.embed` on the optimized image (`app.wasm`), returning `{ mjs, wasm, trace, map, companions }` where `companions` holds `app.worker.mjs` (and `app.sqlite3.wasm` for SQLite) when linked. |
+| `prepare_trace(linked)` | Runs `browsertrace.dwarf_map` (stripping `.debug_*` and any prior `sourceMappingURL`, appending `sourceMappingURL` for `app.wasm.map`, and extracting the pre-opt source map) and `staticmetadata.browser_trace_image` on a freshly linked image, returning `{ wasm, map, capabilities }` where `capabilities` uses the authoritative `browserlink.storage`, `browserlink.process`, and `browserlink.threads` import classifiers (with absent `storage` serialized as explicit JSON `null` on the wire). |
+| `build_trace(linked, identity, factory, loader, storage?, threads?, precomputed_map?)` | When `precomputed_map` is supplied (from `prepare_trace` rewritten through `wasm-opt -ism/-osm/-osu`), requires a string (`"precomputed source map must be a string"`), verifies via `browsertrace.check_stripped` that no `.debug_*` custom sections remain (refusing any with `"unstripped DWARF section in pre-mapped image: <name>"`), and skips `browsertrace.dwarf_map`; otherwise runs `browsertrace.dwarf_map` as before. Runs `browserlink.image_inventory` (preserving the `MAX_BODY_BYTES = 7,654,321` defined-function-body guard and attributing oversized bodies via `browsertrace.function_source` from either `precomputed_map` or `dwarf_map`), `browsertrace.rewrite`, `browserlink.storage`, `browserlink.process`, `browserlink.threads`, and `browserlink.embed` on `app.wasm`, returning `{ mjs, wasm, trace, map, companions, capabilities }` where `companions` holds `app.worker.mjs` (and `app.sqlite3.wasm` for SQLite) when linked. |
 
 The private wire format is a little-endian `u32` count of `u32`-length-prefixed
 byte strings in both directions: the operation and its arguments (file maps as
 path and contents pairs, offsets in decimal), then `ok` and a JSON result or
-`error` and a message. For `build_trace`, optional runtime sources follow
-`loader` as explicitly tagged sections: `"storage"` followed by all four
-storage payloads (`vfs`, `sql`, `worker`, `sqlite`; a partial tuple throws
-`TypeError` in `titanc.mjs` and errors in `operations.build_trace`),
-`"process"` followed by `titan-browser-process.mjs`, and `"threads"` followed
-by `titan-browser-thread.mjs` (each tag may appear at most once in any order;
-unknown or duplicate tags error). The reply's JSON result lists companion
-filenames and its trailing binary strings carry `mjs`, `wasm`, `trace`, `map`,
+`error` and a message. `prepare_trace` expects two strings (`"prepare_trace"`
+and `linked`, else `"malformed prepare_trace request"`) and replies `ok`, JSON
+`capabilities` (`{ storage: null | "vfs" | "sql", process: boolean, threads:
+boolean }`), `wasm`, and `map`. For `build_trace`, optional runtime sources and
+a precomputed source map follow `loader` as explicitly tagged sections, each
+permitted at most once in any order:
+
+- `"storage"` followed by all four storage payloads (`vfs`, `sql`, `worker`,
+  `sqlite`; a partial tuple throws `TypeError` in `titanc.mjs`, and missing or
+  duplicate storage sections error with `"incomplete browser storage sources"`
+  in `operations.build_trace`),
+- `"process"` followed by `titan-browser-process.mjs` (`"duplicate browser
+  process source"` / `"incomplete browser process source"`),
+- `"threads"` followed by `titan-browser-thread.mjs` (`"duplicate browser
+  thread source"` / `"incomplete browser thread source"`), and
+- `"map"` followed by the precomputed source map (`"duplicate precomputed
+  source map"` / `"incomplete precomputed source map"`).
+
+Any unrecognized section tag errors with `"unknown build_trace section
+<quoted-tag>"`. The `build_trace` reply's JSON result is `{ companions,
+capabilities }` (encoding absent `capabilities.storage` as explicit JSON
+`null`), and its trailing binary strings carry `mjs`, `wasm`, `trace`, `map`,
 and each companion's bytes in order.
 
 `titan-runtime/playground/titanc.mjs` instantiates the module with exactly the
@@ -255,12 +300,36 @@ files and processes fail), and exposes `openCompiler({ wasm, catalog,
 analysisTarget, absentModules })`. It converts the page's 0-based UTF-16
 offsets to UTF-8 byte offsets on the way in and byte offsets and line/column
 positions back on the way out, so its results use the editor's coordinates;
-each file is encoded once per request. A refused request (an `error` reply)
-leaves the compiler usable. A trap leaves the reactor undefined, so the
-adapter then drops the instance, as `dispose()` (idempotent) does, and every
-later call is refused before it allocates; a failed open drops it too.
+each file is encoded once per request. Its trace methods are
+`prepare_trace(linked)` (requiring a `Uint8Array` and returning `{ wasm, map,
+capabilities }`) and `build_trace({ linked, map, identity, factory, loader,
+vfs, sql, worker, sqlite, process, threads })` (validating optional `map` as a
+string or `Uint8Array`, forwarding it under the `"map"` tag, and returning
+`{ mjs, wasm, trace, map, companions, capabilities }`). A refused request (an
+`error` reply) leaves the compiler usable. A trap leaves the reactor undefined,
+so the adapter then drops the instance, as `dispose()` (idempotent) does, and
+every later call is refused before it allocates; a failed open drops it too.
 `titanc.c` copies a request into the Lua state inside the protected call, so
 no Lua allocation happens unprotected.
+
+### Bounded Wasm framing and trace fast paths
+
+`titan-compiler/browsertrace.lua` shares a single bounded Wasm section walker
+(`walk_wasm_sections`) and 5-byte `wasm_u32` LEB128 decoder across both
+`dwarf_map` and `check_stripped`. Matching `staticmetadata.lua`, it requires
+`#wasm <= U32`, bounds every section length, custom-section name length, code
+body count, code body length, and DWARF extended-opcode length against
+remaining bytes before advancing the cursor, and rejects LEB128 values longer
+than 5 bytes or with a 5th byte above `0x0f`.
+
+To keep pure-Lua trace extraction and rewriting fast inside `titanc.wasm`,
+`browsertrace.lua` caches `string.byte`, precomputes Base64 character lookup
+(`B64_CHAR`) and signed Base64-VLQ encodings for `[-2048, 2048]` (`VLQ_CACHE`),
+uses 1-byte fast paths in `leb()`, `wasm_u32()`, and `mappings`' `vlq()`
+decoder (preserving signed two's-complement sign extension and `-0` handling),
+reuses `packed()`'s 4096-element chunk table via an explicit count `n`
+(`table.unpack(values, 1, CHUNK)` / `table.unpack(values, 1, n)`), and tracks
+row counts in `line_sequences` with a local `nr` counter instead of `#rows`.
 
 ## Limits
 
@@ -282,15 +351,30 @@ installed SDK (module selection with folders and target variants,
 import-string completion, request and project errors, the entry's reserved
 directory and pure source imports across directories), a foreign-function
 dependency's relative header through a host strategy, a program linked from
-emitted C whose trace names its frames (with the browser toolchain), the
-`titanc.wasm` request handler over a stand-in service (framing, JSON results
-and every refusal, with no SDK), a native `--no-source-records` build whose
-objects carry no record, and the recipe's refusal of directories it does not
-own. Its SDK cases pend without the browser toolchain and SDK and run in the
+emitted C whose trace names its frames (with the browser toolchain) across both
+post-opt DWARF and pre-opt `prepare_trace` -> `wasm-opt -ism/-osm/-osu` ->
+`build_trace(..., map)` pipelines (including the playground Binaryen recipe
+modeled by `playground_optimizer_flags` without `-O1`, exact trace parity,
+256 KiB coroutine stack-check trapping, `MAX_BODY_BYTES = 7,654,321` body
+attribution on pre-mapped images, and unstripped `.debug_*` refusal), the
+`titanc.wasm` request handler over a stand-in service (framing, `capabilities`
+JSON with explicit `null` storage, tag-specific wire diagnostics, and every
+refusal, with no SDK), a native `--no-source-records` build whose objects carry
+no record, and the recipe's ownership hardening (refusal of unowned or
+symlinked `build_dir`/`out_dir`, recursive symlink refusal in reused
+`build_dir`, legacy `titan.a` migration, and `.titan.a.gz.stage`
+interrupted-migration recovery vs. symlink or arbitrary `*.tmp` refusal).
+`spec/browser_trace_map_spec.lua` covers `browsertrace.check_stripped`, bounded
+5-byte `wasm_u32` and section/body framing rejections, and multi-chunk
+`packed()` / wide-VLQ parity. `spec/playground_spec.lua`'s SDK cases pend
+without the browser toolchain and SDK and run in the
 [`browser-stdlib`](continuous-integration.md#browser-stdlib-job) playground
 shard, which also builds the bundle. `spec/driver_spec.lua` publishes lean
 worker objects from the records the coordinator carries, and
 `spec/titanc_parallel_spec.lua` checks the option's conflicts. `make
-playground-sdk` ends with `scripts/playground_smoke.mjs`, which drives the new
-`titanc.wasm` through its adapter: every operation, UTF-16 offsets, a failed
-open, recovery after refused requests, independent instances and disposal.
+playground-sdk` ends with `scripts/playground_smoke.mjs`, which verifies
+canonical `titan.a.gz` against `link-plan.json` and `analysis-target` and
+drives the new `titanc.wasm` through its adapter: every operation (including
+`prepare_trace` and pre-mapped `build_trace` capability gating), UTF-16
+offsets, a failed open, recovery after refused requests, independent instances
+and disposal.
