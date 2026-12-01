@@ -75,9 +75,9 @@ describe("sequential same-module const initializers (code generator)", function(
             {
                 name = "const_dep",
                 src = [[
-                    local gc = import "gc"
+                    foreign import "titan/ffi.h"
                     function echo_with_gc(s: string, xs: const {integer}): string
-                        gc.collect()
+                        ffi.lua_gc(L, ffi.LUA_GCCOLLECT)
                         local total = 0
                         for i = 1, #xs do total = total + xs[i] end
                         return s .. ":" .. (total == 6 and "six" or "bad")

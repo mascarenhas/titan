@@ -89,9 +89,10 @@ end
 describe("definite assignment for uninitialized locals (code generator)", function()
     before_each(function() serial = serial + 1 end)
     after_each(function()
+        generated["test"] = true
         for name in pairs(generated) do
             for _, suffix in ipairs({ ".c", ".o", ".so", ".dll", ".dll.def", ".a",
-                ".ffi.h", ".titan.h", ".so.dSYM" }) do
+                ".ffi.h", ".titan.h", "__entrypoint.c", "__entrypoint.o", ".so.dSYM" }) do
                 remove_tree(name .. suffix)
             end
         end
