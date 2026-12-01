@@ -2,6 +2,7 @@
 -- TransferValue wire transcoding (ARCH-4, ARCH-5, ARCH-8).
 local cw_protobuf = import "protobuf"
 local cw_reflect = import "reflect"
+local cw_string = import "string"
 
 
 local foreign function cw_allowed_retain(resource: *void)
@@ -632,5 +633,141 @@ function test_cross_worker_wire_policies(context: test.Context)
         "enclosing outer decode scope was corrupted or claimed by validation")
     cw_allowed_release(outer_out.handle.cell)
     test.assert(outer_cell[0] == 1)
+  end)
+
+  context:run("cross_worker_root_arrays_owned_c_and_was_policy_validation",
+      function (_: test.Context)
+    -- Root Titan Array + root owned T[] across cross-worker transcode + decode.
+    const arr_out: {integer} = cw_roundtrip({3, -5, 8, 13})
+    test.assert(#arr_out == 4 and arr_out[1] == 3 and arr_out[2] == -5 and arr_out[4] == 13)
+    const holed_in: {integer} = {1}
+    holed_in[3] = 4
+    const holed_out: {integer} = cw_roundtrip(holed_in)
+    test.assert(#holed_out == 3 and holed_out[1] == 1 and holed_out[2] == nil and holed_out[3] == 4)
+
+    const d_arr: owned double[] = foreign double.new_array(3)
+    d_arr[0] = -1.25; d_arr[1] = -0.0; d_arr[2] = 42.5
+    const d_out: owned double[] = cw_roundtrip(d_arr)
+    test.assert(#d_out == 3 and (d_out[0] as float) == -1.25
+        and (1.0 / (d_out[1] as float)) < 0.0 and (d_out[2] as float) == 42.5)
+
+    -- Closure capturing an owned T[] and a Titan Array transcodes cleanly (packed was_policy).
+    const nums = {10, 20}
+    const cl_out: function (): integer = cw_roundtrip(function (): integer
+      return nums[1] + nums[2] + ((d_arr[2] as float) == 42.5 and 5 or 0)
+    end)
+    test.assert(cl_out() == 35)
+
+    -- Erratum #1: Closure was_policy validator rejects holes / wrong counts / invalid bool
+    -- across legacy slot-1, packed field 3, and unpacked field 3 BEFORE claiming attachments.
+    const cell: owned int[] = foreign int.new_array(1)
+    cell[0] = 1
+    const noop_cell: owned int[] = foreign int.new_array(1)
+    noop_cell[0] = 1
+    cw_register_handles(cell as foreign *void, noop_cell as foreign *void)
+    const saved_provider? = transfer.register_cross_worker_provider(cw_can_attach)
+    defer transfer.register_cross_worker_provider(saved_provider)
+
+    const handle = CwAllowedHandle(cell as foreign *void)
+    const dummy_cap = 1
+    const base_closure = function (): integer
+      return dummy_cap
+    end
+    const policy_one = transfer.TransferValue.from_value(
+        transfer.TransferValue.is_integer(7))
+    const raw_one_field: const {cw_reflect.Type} = {
+      cw_reflect.Type.is_array(cw_reflect.ArrayTypeConstness.is_mutable(),
+          cw_reflect.Type.is_named(cw_reflect.NamedType("titan.transfer.TransferValue"))),
+      cw_reflect.Type.is_string(),
+    }
+    local mod_name = ""
+    local entry_ptr: foreign const *void = nil
+    case transfer.TransferValue.from_value(base_closure)
+    when is_closure(m, e, _) then mod_name = m; entry_ptr = e
+    else raise "expected is_closure"
+    end
+    -- Also capture the real cross-worker tagged ordinal for direct decode-side tests.
+    local raw_base = transfer.encode_cross_worker_message(base_closure)
+    defer transfer.discard_message(raw_base)
+    const wire_ordinal: integer = (raw_base as foreign *titan_async_message).integer as integer
+    transfer.discard_message(raw_base); raw_base = nil
+
+    -- Craft malformed was_policy payloads for a 1-capture closure:
+    -- (a) legacy slot-1 with nil hole: field 1 empty message "\10\0\16\0"
+    -- (b) packed field 3 with 2 bools when capture_count == 1: "\26\2\0\0\16\0"
+    -- (c) packed field 3 with invalid bool 2: "\26\1\2\16\0"
+    -- (d) unpacked field 3 with 2 bools when capture_count == 1: "\24\0\24\0\16\0"
+    const bad_was_wires: {string} = {
+      "\10\0\16\0",
+      "\26\2\0\0\16\0",
+      "\26\1\2\16\0",
+      "\24\0\24\0\16\0",
+    }
+    const expected_errs: {string} = {
+      "invalid closure capture count",
+      "invalid closure capture count",
+      "protobuf: invalid boolean",
+      "invalid closure capture count",
+    }
+    for i = 1, #bad_was_wires do
+      const bad_data = cw_protobuf.serialize_fields(raw_one_field, {policy_one}, bad_was_wires[i])
+      const bad_closure_tv = transfer.TransferValue.from_closure_payload(mod_name, entry_ptr, bad_data)
+      -- (1) Encode-side Phase 1 rejects malformed was_policy and releases retained handle.
+      local enc_err = ""
+      do
+        local raw_enc = transfer.encode_cross_worker_message(
+            CwHandleAndPolicyBox(handle, bad_closure_tv))
+        transfer.discard_message(raw_enc)
+      catch
+        if error is string then enc_err = error end
+      end
+      test.assert(cell[0] == 1, "encode_cross_worker_message leaked handle on case " .. i)
+      test.assert(cw_string.find(enc_err, expected_errs[i], 1) ~= nil,
+          "unexpected encode was_policy error on case " .. i .. ": " .. enc_err)
+
+      -- (2) Decode-side Phase 1 rejects malformed was_policy BEFORE claiming retained handle.
+      const tagged_ordinal = (0x434C4F53 << 32) | wire_ordinal
+      const cw_closure_parts = cw_protobuf.serialize_fields({cw_reflect.Type.is_string()}, mod_name)
+          .. "\17" .. cw_string.pack("<I8", tagged_ordinal)
+          .. cw_protobuf.serialize_fields(
+              {cw_reflect.Type.is_nil(), cw_reflect.Type.is_nil(), cw_reflect.Type.is_string()},
+              nil, nil, bad_data)
+      const cw_closure_tv_wire = cw_protobuf.serialize_fields({
+        cw_reflect.Type.is_nil(), cw_reflect.Type.is_nil(), cw_reflect.Type.is_nil(),
+        cw_reflect.Type.is_nil(), cw_reflect.Type.is_nil(), cw_reflect.Type.is_nil(),
+        cw_reflect.Type.is_nil(), cw_reflect.Type.is_nil(), cw_reflect.Type.is_nil(),
+        cw_reflect.Type.is_nil(), cw_reflect.Type.is_string(),
+      }, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cw_closure_parts)
+      local raw_dec = transfer.encode_message(CwHandleAndPolicyBox(handle,
+          transfer.TransferValue.is_record("transfer.tests", "transfer.tests.CwPolicyBox",
+              cw_protobuf.serialize_fields(
+                  {cw_reflect.Type.is_string(), cw_reflect.Type.is_string()},
+                  "bad-" .. i, cw_closure_tv_wire))))
+      defer transfer.discard_message(raw_dec)
+      test.assert(cell[0] == 2, "decode setup did not retain handle")
+      local dec_err = ""
+      do
+        transfer.decode_cross_worker_message(raw_dec)
+      catch
+        if error is string then dec_err = error end
+      end
+      test.assert(raw_dec == nil and cell[0] == 1,
+          "decode_cross_worker_message leaked or claimed handle on case " .. i)
+      test.assert(cw_string.find(dec_err, expected_errs[i], 1) ~= nil,
+          "unexpected decode was_policy error on case " .. i .. ": " .. dec_err)
+    end
+    -- Valid legacy slot-1 and valid proto3 unpacked field-3 was_policy MUST succeed.
+    const good_was_wires: {string} = {
+      "\10\2\8\0\16\0", -- legacy slot-1: [false]
+      "\24\0\16\0",     -- proto3 unpacked field 3: [false]
+    }
+    for i = 1, #good_was_wires do
+      const ok_data = cw_protobuf.serialize_fields(raw_one_field,
+          {transfer.TransferValue.is_integer(7)}, good_was_wires[i])
+      const ok_tv = transfer.TransferValue.from_closure_payload(mod_name, entry_ptr, ok_data)
+      const box_in = CwPolicyBox("ok-" .. i, ok_tv)
+      const box_out: CwPolicyBox = cw_roundtrip(transfer.TransferValue.from_value(box_in))
+      test.assert(box_out.tag == "ok-" .. i)
+    end
   end)
 end

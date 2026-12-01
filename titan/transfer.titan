@@ -130,8 +130,8 @@ foreign function copy_message(raw: const *void): *void
   if input.kind == ffi.TITAN_ASYNC_MESSAGE_STRING then
     length = input.length
   elseif input.kind >= ffi.TITAN_ASYNC_MESSAGE_RECORD then
-    -- The four contiguous nominal kinds are the only other byte carriers.
-    if input.kind <= ffi.TITAN_ASYNC_MESSAGE_RECORD_PAYLOAD then
+    -- Contiguous byte-carrier kinds (RECORD..OWNED_ARRAY).
+    if input.kind <= ffi.TITAN_ASYNC_MESSAGE_OWNED_ARRAY then
       length = input.length
       name_length = input.name_length
       module_length = input.module_length
@@ -608,6 +608,8 @@ union TransferValue
   is_union(module: string, name: string, data: string)
   is_closure(module: string, entry: foreign const *void, data: string)
   is_record_payload(module: string, name: string, data: string)
+  is_array(data: string)
+  is_owned_foreign_array(type_data: string, data: string)
 end
 
 local transfer_active_closures: {value: boolean} = {}
@@ -811,6 +813,15 @@ function TransferValue.from_value(candidate: value): TransferValue
   case reflect.inspect(candidate)
   when is_lua_userdata() then
     return TransferValue.is_pointer(ffi.lmacro_getudatamem(ffi.lmacro_uvalue(raw)))
+  when is_array() then
+    return TransferValue.is_array(
+        protobuf.serialize_array_with_context(candidate, packet_context(true)))
+  when is_const_array() then
+    return TransferValue.is_array(
+        protobuf.serialize_array_with_context(candidate, packet_context(true)))
+  when is_owned_foreign_array() then
+    local type_data, data = protobuf.serialize_owned_foreign_array(candidate)
+    return TransferValue.is_owned_foreign_array(type_data, data)
   when is_record(record_value) then
     const encode? = protobuf.find_transfer_hooks(record_value.type, "transfer")
     const module = nominal_module(candidate)
@@ -935,6 +946,13 @@ function TransferValue:to_value(): value
       return codec.decode(packet_context(false), payload, #payload)
     end
     return decode_initialized_record_payload(name, payload)
+  when is_array(data) then
+    return protobuf.deserialize_array_buffer_with_context(
+        data as foreign const *void, #data, packet_context(false))
+  when is_owned_foreign_array(type_data, data) then
+    return protobuf.deserialize_owned_foreign_array_buffer_with_context(
+        type_data as foreign const *void, #type_data,
+        data as foreign const *void, #data, true)
   end
 end
 
@@ -1156,6 +1174,12 @@ local function transfer_policy_to_message(
   when is_record_payload(module, name, payload) then
     return new_nominal_message(
         ffi.TITAN_ASYNC_MESSAGE_RECORD_PAYLOAD, module, name, payload, nil, nil)
+  when is_array(bytes) then
+    return new_nominal_message(
+        ffi.TITAN_ASYNC_MESSAGE_ARRAY, "", "", bytes, nil, nil)
+  when is_owned_foreign_array(type_data, bytes) then
+    return new_nominal_message(
+        ffi.TITAN_ASYNC_MESSAGE_OWNED_ARRAY, "", type_data, bytes, nil, nil)
   end
 end
 
@@ -1248,6 +1272,34 @@ local function encode_packet(candidate: value, scope: ResourceScope): foreign *v
   when is_lua_userdata() then
     return new_scalar_message(ffi.TITAN_ASYNC_MESSAGE_POINTER, 0, 0.0, nil, 0, nil, nil,
         ffi.lmacro_getudatamem(ffi.lmacro_uvalue(raw))) as foreign *void
+  when is_array() then
+    const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+    if not init_packet_buffer(buf, 0, 0) then
+      raise "transfer: out of memory copying message"
+    end
+    defer ffi.titan_protobuf_buf_free_heap(buf)
+    protobuf.serialize_array_to_buffer_with_context(buf as foreign *void, candidate, scope)
+    return finalize_buf_message(buf, ffi.TITAN_ASYNC_MESSAGE_ARRAY,
+        "", "", nil, scope.native) as foreign *void
+  when is_const_array() then
+    const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+    if not init_packet_buffer(buf, 0, 0) then
+      raise "transfer: out of memory copying message"
+    end
+    defer ffi.titan_protobuf_buf_free_heap(buf)
+    protobuf.serialize_array_to_buffer_with_context(buf as foreign *void, candidate, scope)
+    return finalize_buf_message(buf, ffi.TITAN_ASYNC_MESSAGE_ARRAY,
+        "", "", nil, scope.native) as foreign *void
+  when is_owned_foreign_array() then
+    const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+    if not init_packet_buffer(buf, 0, 0) then
+      raise "transfer: out of memory copying message"
+    end
+    defer ffi.titan_protobuf_buf_free_heap(buf)
+    const type_data = protobuf.serialize_owned_foreign_array_to_buffer(
+        buf as foreign *void, candidate)
+    return finalize_buf_message(buf, ffi.TITAN_ASYNC_MESSAGE_OWNED_ARRAY,
+        type_data, "", nil, scope.native) as foreign *void
   when is_record(record_value) then
     const encode? = protobuf.find_transfer_hooks(record_value.type, "transfer")
     const module = nominal_module(candidate)
@@ -1396,6 +1448,16 @@ local function decode_message_worker(slot: foreign *(*void)): value
     end
     const payload = message.bytes as string(message.length)
     return decode_initialized_record_payload(name, payload)
+  elseif kind == ffi.TITAN_ASYNC_MESSAGE_ARRAY then
+    return protobuf.deserialize_array_buffer_with_context(
+        message.bytes as foreign const *void,
+        message.length as integer, scope)
+  elseif kind == ffi.TITAN_ASYNC_MESSAGE_OWNED_ARRAY then
+    return protobuf.deserialize_owned_foreign_array_buffer_with_context(
+        message.name as foreign const *void,
+        message.name_length as integer,
+        message.bytes as foreign const *void,
+        message.length as integer, scope)
   end
   raise "invalid transfer message kind"
 end
@@ -1595,6 +1657,17 @@ local function transcode_policy_to_wire_message(
         module, "", changed and new_data or data, nil, nil)
     message.integer = ordinal
     return message
+  when is_array(data) then
+    local new_data, changed = protobuf.transcode_array_transfer_wire(
+        data as foreign const *void, #data, translate_nested_closure, true)
+    return new_nominal_message(ffi.TITAN_ASYNC_MESSAGE_ARRAY,
+        "", "", changed and new_data or data, nil, nil)
+  when is_owned_foreign_array(type_data, data) then
+    protobuf.validate_owned_foreign_array_transfer_wire(
+        type_data as foreign const *void, #type_data,
+        data as foreign const *void, #data)
+    return new_nominal_message(ffi.TITAN_ASYNC_MESSAGE_OWNED_ARRAY,
+        "", type_data, data, nil, nil)
   else
     return transfer_policy_to_message(policy)
   end
@@ -1632,6 +1705,17 @@ local function transcode_live_message(raw: foreign *void): foreign *void
     if changed then
       return replace_message_payload(message, new_data, nil, 0) as foreign *void
     end
+  elseif mkind == ffi.TITAN_ASYNC_MESSAGE_ARRAY then
+    local new_data, changed = protobuf.transcode_array_transfer_wire(
+        message.bytes as foreign const *void, message.length as integer,
+        translate_nested_closure, true)
+    if changed then
+      return replace_message_payload(message, new_data, nil, 0) as foreign *void
+    end
+  elseif mkind == ffi.TITAN_ASYNC_MESSAGE_OWNED_ARRAY then
+    protobuf.validate_owned_foreign_array_transfer_wire(
+        message.name as foreign const *void, message.name_length as integer,
+        message.bytes as foreign const *void, message.length as integer)
   end
   return raw
 end
@@ -1721,6 +1805,29 @@ local function decode_cross_worker_body(slot: foreign *(*void),
     end
     const payload = message.bytes as string(message.length)
     return decode_initialized_record_payload(name, payload)
+  elseif kind == ffi.TITAN_ASYNC_MESSAGE_ARRAY then
+    local new_data, changed = protobuf.transcode_array_transfer_wire(
+        message.bytes as foreign const *void, message.length as integer,
+        translate_nested_closure, false)
+    -- Phase 2 (adoption): array validated; confer claim authority.
+    scope.message = message
+    move_slot_to_scope(scope.native, slot)
+    if changed then
+      return protobuf.deserialize_array_buffer_with_context(
+          new_data as foreign const *void, #new_data, scope)
+    end
+    return protobuf.deserialize_array_buffer_with_context(
+        message.bytes as foreign const *void, message.length as integer, scope)
+  elseif kind == ffi.TITAN_ASYNC_MESSAGE_OWNED_ARRAY then
+    protobuf.validate_owned_foreign_array_transfer_wire(
+        message.name as foreign const *void, message.name_length as integer,
+        message.bytes as foreign const *void, message.length as integer)
+    -- Phase 2 (adoption): wire validated; confer claim authority.
+    scope.message = message
+    move_slot_to_scope(scope.native, slot)
+    return protobuf.deserialize_owned_foreign_array_buffer_with_context(
+        message.name as foreign const *void, message.name_length as integer,
+        message.bytes as foreign const *void, message.length as integer, scope)
   end
   raise "invalid transfer message kind"
 end

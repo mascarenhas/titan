@@ -378,8 +378,14 @@ local function check_closure_capture_failures(run: IndependentRun)
     run(state, "return function() return 42 end")
   end, "transfer")
   assert_state_reusable(state)
+  -- Closures capturing Titan Arrays now transfer cleanly across independent states.
+  const arr_cl_res: async.TransferValue = run(state,
+    "return require('lua.transfer_fixture').closure_array()")
+  const arr_cl: function (): integer = transfer_closure(arr_cl_res)
+  test.assert(arr_cl() == 1, "closure capturing Titan Array did not transfer")
+  assert_state_reusable(state)
   common.assert_raises_contains(function ()
-    run(state, "return require('lua.transfer_fixture').closure_array()")
+    run(state, "return require('lua.transfer_fixture').closure_map()")
   end, "transfer")
   assert_state_reusable(state)
   common.assert_raises_contains(function ()
@@ -392,14 +398,14 @@ local function check_closure_capture_failures(run: IndependentRun)
   assert_state_reusable(state)
   const partial = [[
     local fixture = require('lua.transfer_fixture')
-    return fixture.closure_counter(), fixture.closure_array()
+    return fixture.closure_counter(), fixture.closure_map()
   ]]
   common.assert_raises_contains(function () run(state, partial) end, "transfer")
   assert_state_reusable(state)
   common.assert_raises_contains(function ()
     run(state, "return ...", nil,
       async.TransferValue.from_value(transfer_fixture.closure_counter()),
-      async.TransferValue.from_value(transfer_fixture.closure_array()))
+      async.TransferValue.from_value(transfer_fixture.closure_map()))
   end, "transfer")
   assert_state_reusable(state)
 end
@@ -473,4 +479,87 @@ end
 function test_lua_independent_closure_rejects_managed_native_pointer_captures(
     context: test.Context)
   with_independent_runners(context, check_closure_managed_pointers)
+end
+
+local function check_arrays_and_owned_c_transfer(run: IndependentRun)
+  const state = tlua.new()
+  defer state:close()
+
+  -- Round-trip mutable and const Titan Arrays as arguments and return values.
+  const in_arr = {10, -20, 30}
+  const in_const = {1.25, -0.0, 2.5} as const {float}
+  local r_arr: async.TransferValue, r_const: async.TransferValue = run(state, [[
+    local a, c = ...
+    assert(#a == 3 and a[1] == 10 and a[2] == -20 and a[3] == 30)
+    a[4] = 40
+    assert(#c == 3 and c[1] == 1.25 and (1.0 / c[2]) < 0.0 and c[3] == 2.5)
+    return a, c
+  ]], nil, async.TransferValue.from_value(in_arr), async.TransferValue.from_value(in_const))
+  const out_arr: {integer} = r_arr:to_value()
+  const out_const: const {float} = r_const:to_value()
+  test.assert(#out_arr == 4 and out_arr[4] == 40 and #in_arr == 3)
+  test.assert(#out_const == 3 and (1.0 / out_const[2]) < 0.0)
+
+  -- Builtin owned int[] crosses into a fresh independent state without preloading anything.
+  const bi: owned int[] = foreign int.new_array(3)
+  bi[0] = -5; bi[1] = 0; bi[2] = 17
+  const r_bi: async.TransferValue = run(state, "return ...", nil,
+      async.TransferValue.from_value(bi))
+  const out_bi: owned int[] = r_bi:to_value()
+  test.assert(#out_bi == 3 and out_bi[0] == -5 and out_bi[2] == 17)
+
+  -- Typedef owned LuaFixtureI64[] demand-loads lua.transfer_fixture in a fresh state.
+  const fresh = tlua.new()
+  defer fresh:close()
+  const td = transfer_fixture.owned_fixture_i64()
+  const r_td: async.TransferValue = run(fresh, [[
+    local arr = ...
+    local fixture = require('lua.transfer_fixture')
+    return fixture.sum_owned_fixture_i64(arr), arr
+  ]], nil, async.TransferValue.from_value(td))
+  test.assert(transfer_integer(r_td) == 0)
+
+  -- Hostile/unknown owned C typedef in a fresh independent state fails with ZERO registry growth.
+  const hostile_state = tlua.new()
+  defer hostile_state:close()
+  const reg_check: async.TransferValue = run(hostile_state, [[
+    local tr = require('titan.transfer')
+    local reg = debug.getregistry()
+    local function count_owned()
+      local n = 0
+      for k in pairs(reg) do
+        if type(k) == 'string' and k:sub(1, 14) == 'Titan owned C ' then n = n + 1 end
+      end
+      return n
+    end
+    local before = count_owned()
+    -- (1) Forged builtin "int64_t" (not in closed 14-entry profile) on fresh state: zero growth.
+    local bad_builtin = tr.TransferValue.is_owned_foreign_array("\18\7int64_t\32\1", "")
+    local ok1, err1 = pcall(function() return bad_builtin:to_value() end)
+    assert(not ok1 and tostring(err1):find("unknown owned foreign array type", 1, true))
+    -- (2) Forged typedef targeting nonexistent module on fresh state: zero growth.
+    local bad_mod_td = tr.TransferValue.is_owned_foreign_array(
+      "\10\11no.such.mod\26\18\10\5Bogus\26\9bogus.ffi\32\1", "")
+    local ok2, err2 = pcall(function() return bad_mod_td:to_value() end)
+    assert(not ok2)
+    local after_fresh = count_owned()
+    assert(after_fresh == before, "fresh state grew owned C registry")
+    -- (3) After legitimately loading lua.transfer_fixture, forged Bogus typedef adds zero entries.
+    require('lua.transfer_fixture')
+    local before_loaded = count_owned()
+    local bad_loaded_td = tr.TransferValue.is_owned_foreign_array(
+      "\10\20lua.transfer_fixture\26\18\10\5Bogus\26\9bogus.ffi\32\1", "")
+    local ok3, err3 = pcall(function() return bad_loaded_td:to_value() end)
+    assert(not ok3 and tostring(err3):find("unknown owned foreign array type", 1, true))
+    assert(reg["Titan owned C owned bogus.ffi.Bogus[] metatable"] == nil)
+    local after_loaded = count_owned()
+    return after_loaded - before_loaded
+  ]])
+  test.assert(transfer_integer(reg_check) == 0,
+      "hostile owned C wire grew LUA_REGISTRYINDEX")
+end
+
+function test_lua_independent_transfers_arrays_and_owned_c_arrays(
+    context: test.Context)
+  with_independent_runners(context, check_arrays_and_owned_c_transfer)
 end

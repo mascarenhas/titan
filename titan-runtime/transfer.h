@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
+#include <stdio.h>
 
 #if defined(__wasm__)
 #include <lua.h>
@@ -1144,12 +1146,12 @@ static inline void titan_codec_get_value(lua_State *L, TitanCodecState *state,
     return;
   }
   if (field->count == 1 && field->wire == 2) {
-    TitanCodecField arms[6];
+    TitanCodecField arms[7];
     const uint8_t *slice = data + field->offset;
     uint32_t total = 0;
     uint32_t only = 0;
-    titan_codec_parse(L, slice, field->length, arms, 6);
-    for (uint32_t arm = 1; arm <= 6; arm++) {
+    titan_codec_parse(L, slice, field->length, arms, 7);
+    for (uint32_t arm = 1; arm <= 7; arm++) {
       if (arms[arm - 1].count != 0) {
         total += arms[arm - 1].count;
         only = arm;
@@ -1202,6 +1204,1271 @@ static inline void titan_codec_decode_nominal(lua_State *L, TValue resources,
     titan_codec_raise(L, "protobuf: invalid codec handoff");
   }
   codec->decode(L, &state, module, (const uint8_t *)data, length, (int)depth);
+}
+
+/* ------------------------------------------------------------------------
+ * Packed Titan Array, vetted builtin owned-C profile, and bulk C-array codecs.
+ * Shared by compiler-generated nominal codecs and titan.protobuf.
+ * ------------------------------------------------------------------------ */
+
+#define TITAN_CODEC_ARRAY_DYNAMIC 0
+#define TITAN_CODEC_ARRAY_BOOL 1
+#define TITAN_CODEC_ARRAY_INT 2
+#define TITAN_CODEC_ARRAY_FLOAT 3
+
+#define TITAN_CODEC_CONST_MUTABLE 0
+#define TITAN_CODEC_CONST_YES 1
+#define TITAN_CODEC_CONST_MAYBE 2
+
+#define TITAN_CODEC_WIRE_SINT64 1
+#define TITAN_CODEC_WIRE_UINT64 2
+#define TITAN_CODEC_WIRE_FLOAT32 3
+#define TITAN_CODEC_WIRE_FLOAT64 4
+
+#define TITAN_OWNED_MAX_HEADER 64u
+
+TITAN_RUNTIME_FUNC void titan_array_metatables(lua_State *L, Table **mutable_out,
+                                               Table **const_out);
+TITAN_RUNTIME_FUNC void titan_array_cached_metatables(lua_State *L,
+                                                      Table **mutable_out,
+                                                      Table **const_out);
+TITAN_RUNTIME_FUNC Table *titan_array_new_impl(lua_State *L, Table *metatable,
+                                               lua_Unsigned capacity,
+                                               const TValue *writer, int mutable,
+                                               StkId result);
+
+static inline size_t titan_codec_varint_size(uint64_t v) {
+  if (v < (UINT64_C(1) << 7)) return 1;
+  if (v < (UINT64_C(1) << 14)) return 2;
+  if (v < (UINT64_C(1) << 21)) return 3;
+  if (v < (UINT64_C(1) << 28)) return 4;
+  if (v < (UINT64_C(1) << 35)) return 5;
+  if (v < (UINT64_C(1) << 42)) return 6;
+  if (v < (UINT64_C(1) << 49)) return 7;
+  if (v < (UINT64_C(1) << 56)) return 8;
+  if (v < (UINT64_C(1) << 63)) return 9;
+  return 10;
+}
+
+static inline uint8_t *titan_codec_write_varint_unchecked(
+    uint8_t *out, uint64_t remaining) {
+  while (remaining >= 128u) {
+    *out++ = (uint8_t)((remaining & 127u) | 128u);
+    remaining >>= 7;
+  }
+  *out++ = (uint8_t)remaining;
+  return out;
+}
+
+static inline void titan_codec_write_u32_le(uint8_t *out, uint32_t u) {
+  out[0] = (uint8_t)(u);
+  out[1] = (uint8_t)(u >> 8);
+  out[2] = (uint8_t)(u >> 16);
+  out[3] = (uint8_t)(u >> 24);
+}
+
+static inline void titan_codec_write_u64_le(uint8_t *out, uint64_t u) {
+  out[0] = (uint8_t)(u);
+  out[1] = (uint8_t)(u >> 8);
+  out[2] = (uint8_t)(u >> 16);
+  out[3] = (uint8_t)(u >> 24);
+  out[4] = (uint8_t)(u >> 32);
+  out[5] = (uint8_t)(u >> 40);
+  out[6] = (uint8_t)(u >> 48);
+  out[7] = (uint8_t)(u >> 56);
+}
+
+static inline uint32_t titan_codec_read_u32_le(const uint8_t *p) {
+  return ((uint32_t)p[0]) |
+         ((uint32_t)p[1] << 8) |
+         ((uint32_t)p[2] << 16) |
+         ((uint32_t)p[3] << 24);
+}
+
+static inline uint64_t titan_codec_read_u64_le(const uint8_t *p) {
+  return ((uint64_t)p[0]) |
+         ((uint64_t)p[1] << 8) |
+         ((uint64_t)p[2] << 16) |
+         ((uint64_t)p[3] << 24) |
+         ((uint64_t)p[4] << 32) |
+         ((uint64_t)p[5] << 40) |
+         ((uint64_t)p[6] << 48) |
+         ((uint64_t)p[7] << 56);
+}
+
+static inline double titan_protobuf_read_float32(
+    const uint8_t *base, size_t offset) {
+  uint32_t u = titan_codec_read_u32_le(base + offset);
+  float f;
+  memcpy(&f, &u, sizeof(f));
+  return (double)f;
+}
+
+static inline int titan_protobuf_buf_write_float32_raw(
+    titan_protobuf_buffer *buf, double value) {
+  if (!titan_protobuf_buf_reserve(buf, 4)) return 0;
+  float f = (float)value;
+  uint32_t u;
+  memcpy(&u, &f, sizeof(u));
+  titan_codec_write_u32_le(buf->data + buf->length, u);
+  buf->length += 4;
+  return 1;
+}
+
+static inline int titan_protobuf_buf_write_double_raw(
+    titan_protobuf_buffer *buf, double value) {
+  if (!titan_protobuf_buf_reserve(buf, 8)) return 0;
+  uint64_t u;
+  memcpy(&u, &value, sizeof(u));
+  titan_codec_write_u64_le(buf->data + buf->length, u);
+  buf->length += 8;
+  return 1;
+}
+
+static inline size_t titan_codec_array_max_capacity(void) {
+  size_t lim1 = (size_t)1u << (l_numbits(int) - 1);
+  size_t lim2 = (size_t)(MAX_SIZET / (sizeof(Value) + 1));
+  return lim1 < lim2 ? lim1 : lim2;
+}
+
+/* Scan a dense Titan Array backing Table for packed scalar eligibility.
+ * Returns 1 if eligible (empty or hole-free matching array_kind) with
+ * `*out_field` (0 if empty, else 3/4/5) and `*out_payload_len`, else 0. */
+static inline int titan_codec_scan_packed_array(
+    Table *backing, int array_kind, int *out_field, int *out_elem_kind,
+    size_t *out_payload_len) {
+  size_t len = (size_t)(*lenhint(backing));
+  if (len == 0) {
+    *out_field = 0;
+    *out_elem_kind = 0;
+    *out_payload_len = 0;
+    return 1;
+  }
+  if (len >= (size_t)backing->asize) {
+    return 0;
+  }
+  int ek = array_kind;
+  int fnum = 3;
+  if (array_kind == TITAN_CODEC_ARRAY_DYNAMIC) {
+    lu_byte t1 = *getArrTag(backing, 1u);
+    if (t1 == LUA_VFALSE || t1 == LUA_VTRUE) {
+      ek = TITAN_CODEC_ARRAY_BOOL;
+      fnum = 3;
+    } else if (t1 == LUA_VNUMINT) {
+      ek = TITAN_CODEC_ARRAY_INT;
+      fnum = 4;
+    } else if (t1 == LUA_VNUMFLT) {
+      ek = TITAN_CODEC_ARRAY_FLOAT;
+      fnum = 5;
+    } else {
+      return 0;
+    }
+  }
+  if (ek == TITAN_CODEC_ARRAY_BOOL) {
+    for (size_t i = 1; i <= len; i++) {
+      lu_byte tag = *getArrTag(backing, (unsigned)i);
+      if (tag != LUA_VFALSE && tag != LUA_VTRUE) {
+        return 0;
+      }
+    }
+    *out_field = fnum;
+    *out_elem_kind = ek;
+    *out_payload_len = len;
+    return 1;
+  }
+  if (ek == TITAN_CODEC_ARRAY_INT) {
+    size_t total = 0;
+    for (size_t i = 1; i <= len; i++) {
+      lu_byte tag = *getArrTag(backing, (unsigned)i);
+      if (tag != LUA_VNUMINT) {
+        return 0;
+      }
+      uint64_t zz = (uint64_t)titan_codec_zigzag(getArrVal(backing, (unsigned)i)->i);
+      size_t sz = titan_codec_varint_size(zz);
+      if (total <= 2147483647u) {
+        total += sz;
+      }
+    }
+    *out_field = fnum;
+    *out_elem_kind = ek;
+    *out_payload_len = total;
+    return 1;
+  }
+  if (ek == TITAN_CODEC_ARRAY_FLOAT) {
+    int strict_float = (array_kind == TITAN_CODEC_ARRAY_DYNAMIC);
+    for (size_t i = 1; i <= len; i++) {
+      lu_byte tag = *getArrTag(backing, (unsigned)i);
+      if (strict_float) {
+        if (tag != LUA_VNUMFLT) {
+          return 0;
+        }
+      } else {
+        if (tag != LUA_VNUMFLT && tag != LUA_VNUMINT) {
+          return 0;
+        }
+      }
+    }
+    *out_field = fnum;
+    *out_elem_kind = ek;
+    *out_payload_len = (len > 2147483647u / 8u) ? (size_t)2147483648ULL : (len * 8u);
+    return 1;
+  }
+  return 0;
+}
+
+static inline uint8_t *titan_codec_write_packed_array_body_unchecked(
+    uint8_t *out, Table *backing, int is_const, int field_num, int elem_kind,
+    size_t payload_len) {
+  size_t len = (size_t)(*lenhint(backing));
+  if (len > 0) {
+    *out++ = (uint8_t)((field_num << 3) | 2);
+    out = titan_codec_write_varint_unchecked(out, (uint64_t)payload_len);
+    if (elem_kind == TITAN_CODEC_ARRAY_BOOL) {
+      for (size_t i = 1; i <= len; i++) {
+        *out++ = (*getArrTag(backing, (unsigned)i) == LUA_VTRUE) ? 1u : 0u;
+      }
+    } else if (elem_kind == TITAN_CODEC_ARRAY_INT) {
+      for (size_t i = 1; i <= len; i++) {
+        uint64_t zz = (uint64_t)titan_codec_zigzag(
+            getArrVal(backing, (unsigned)i)->i);
+        out = titan_codec_write_varint_unchecked(out, zz);
+      }
+    } else {
+      for (size_t i = 1; i <= len; i++) {
+        lu_byte tag = *getArrTag(backing, (unsigned)i);
+        double d = (tag == LUA_VNUMFLT)
+            ? getArrVal(backing, (unsigned)i)->n
+            : (double)getArrVal(backing, (unsigned)i)->i;
+        uint64_t u;
+        memcpy(&u, &d, sizeof(u));
+        titan_codec_write_u64_le(out, u);
+        out += 8;
+      }
+    }
+  }
+  *out++ = 16u;
+  *out++ = is_const ? 1u : 0u;
+  return out;
+}
+
+/* Emit packed array message body (without outer field key/len) from a proxy
+ * TValue. Returns 1 if emitted, 0 if caller should run legacy slot loop. */
+static inline int titan_codec_try_put_packed_array_value(
+    lua_State *L, titan_protobuf_buffer *buf, TValue candidate,
+    int array_kind, int depth) {
+  if (!ttisfulluserdata(&candidate)) {
+    return 0;
+  }
+  Udata *u = uvalue(&candidate);
+  Table *mt = u->metatable;
+  if (mt == NULL) {
+    return 0;
+  }
+  TValue bkey, bval;
+  setpvalue(&bkey, TITAN_BRAND);
+  if (tagisempty(luaH_get(mt, &bkey, &bval)) || !ttisinteger(&bval)) {
+    return 0;
+  }
+  lua_Integer brand = ivalue(&bval);
+  int is_const;
+  if (brand == TITAN_ARRAY) {
+    is_const = 0;
+  } else if (brand == TITAN_CONST_ARRAY) {
+    is_const = 1;
+  } else {
+    return 0;
+  }
+  Table *backing = hvalue(&u->uv[0].uv);
+  int field_num = 0, elem_kind = 0;
+  size_t payload_len = 0;
+  if (!titan_codec_scan_packed_array(backing, array_kind, &field_num,
+                                     &elem_kind, &payload_len)) {
+    return 0;
+  }
+  size_t len = (size_t)(*lenhint(backing));
+  if (len > 0) {
+    titan_codec_depth(L, depth + 1);
+    if (payload_len > 2147483647u) {
+      titan_codec_raise(L, "protobuf: message exceeds 2 GiB");
+    }
+  }
+  size_t body_len = (len > 0 ? (1u + titan_codec_varint_size(payload_len) + payload_len) : 0u) + 2u;
+  if (body_len > 2147483647u) {
+    titan_codec_raise(L, "protobuf: message exceeds 2 GiB");
+  }
+  if (!titan_protobuf_buf_reserve(buf, body_len)) {
+    titan_codec_raise(L, "protobuf: out of memory");
+  }
+  uint8_t *out = titan_codec_write_packed_array_body_unchecked(
+      buf->data + buf->length, backing, is_const, field_num, elem_kind,
+      payload_len);
+  buf->length = (size_t)(out - buf->data);
+  return 1;
+}
+
+/* Emit a complete nested field for a generated-codec Type.Array field.
+ * Leaves state->buf untouched and returns 0 when fallback to handoff is needed. */
+static inline int titan_codec_try_put_packed_array_field(
+    lua_State *L, TitanCodecState *state, Table *backing, int is_const,
+    int array_kind, int number, int depth) {
+  int field_num = 0, elem_kind = 0;
+  size_t payload_len = 0;
+  if (!titan_codec_scan_packed_array(backing, array_kind, &field_num,
+                                     &elem_kind, &payload_len)) {
+    return 0;
+  }
+  if (is_const < 0) {
+    Table *mut_mt = NULL;
+    Table *const_mt = NULL;
+    titan_array_cached_metatables(L, &mut_mt, &const_mt);
+    Udata *proxy = gco2u(getArrVal(backing, 0)->gc);
+    is_const = (proxy->metatable == const_mt) ? 1 : 0;
+  }
+  size_t len = (size_t)(*lenhint(backing));
+  if (len > 0) {
+    titan_codec_depth(L, depth + 1);
+    if (payload_len > 2147483647u) {
+      titan_codec_raise(L, "protobuf: message exceeds 2 GiB");
+    }
+  }
+  size_t body_len = (len > 0 ? (1u + titan_codec_varint_size(payload_len) + payload_len) : 0u) + 2u;
+  if (body_len > 2147483647u) {
+    titan_codec_raise(L, "protobuf: message exceeds 2 GiB");
+  }
+  uint64_t key_bits = (uint64_t)number * 8u + 2u;
+  size_t total = titan_codec_varint_size(key_bits) +
+                 titan_codec_varint_size(body_len) + body_len;
+  if (!titan_protobuf_buf_reserve(state->buf, total)) {
+    titan_codec_raise(L, "protobuf: out of memory");
+  }
+  uint8_t *out = state->buf->data + state->buf->length;
+  out = titan_codec_write_varint_unchecked(out, key_bits);
+  out = titan_codec_write_varint_unchecked(out, (uint64_t)body_len);
+  out = titan_codec_write_packed_array_body_unchecked(
+      out, backing, is_const, field_num, elem_kind, payload_len);
+  state->buf->length = (size_t)(out - state->buf->data);
+  return 1;
+}
+
+/* Fast bulk decode of a packed or empty Titan Array message.
+ * On success, leaves the backing Table anchored at L->top.p - 1 and returns it.
+ * On fallback (field 1 items, multiple packed fields, unpacked wire), leaves
+ * L->top.p unchanged and returns NULL. */
+static inline Table *titan_codec_try_get_packed_array(
+    lua_State *L, const uint8_t *data, size_t length, int array_kind,
+    int constness, Table *mut_mt, Table *const_mt, const TValue *writer,
+    int depth) {
+  size_t position = 0;
+  int packed_count = 0;
+  uint32_t packed_num = 0;
+  size_t packed_off = 0;
+  size_t packed_len = 0;
+  int is_const = 0;
+  int bad_const_wire = 0;
+  int bad_const_bool = 0;
+  while (position < length) {
+    uint32_t number;
+    uint32_t wire;
+    TitanCodecField entry;
+    titan_codec_key(L, data, length, &position, &number, &wire);
+    titan_codec_field(L, data, length, &position, number, wire, 1, &entry);
+    if (number == 1) {
+      return NULL;
+    } else if (number == 2) {
+      if (wire != 0) {
+        bad_const_wire = 1;
+      } else if (entry.bits > 1) {
+        bad_const_bool = 1;
+      } else {
+        is_const = (int)entry.bits;
+      }
+    } else if ((array_kind == TITAN_CODEC_ARRAY_DYNAMIC &&
+                (number == 3 || number == 4 || number == 5)) ||
+               (array_kind >= TITAN_CODEC_ARRAY_BOOL && number == 3)) {
+      if (packed_count > 0 || wire != 2) {
+        return NULL;
+      }
+      packed_count = 1;
+      packed_num = number;
+      packed_off = entry.offset;
+      packed_len = entry.length;
+    }
+  }
+  if (bad_const_wire || bad_const_bool) {
+    return NULL;
+  }
+  size_t count = 0;
+  int elem_kind = array_kind;
+  int bool_fast = 1;
+  const uint8_t *slice = data + packed_off;
+  if (packed_count == 1 && packed_len > 0) {
+    titan_codec_depth(L, depth + 1);
+    if (array_kind == TITAN_CODEC_ARRAY_DYNAMIC) {
+      elem_kind = (packed_num == 3) ? TITAN_CODEC_ARRAY_BOOL
+                : (packed_num == 4) ? TITAN_CODEC_ARRAY_INT
+                                    : TITAN_CODEC_ARRAY_FLOAT;
+    }
+    if (elem_kind == TITAN_CODEC_ARRAY_BOOL) {
+      for (size_t i = 0; i < packed_len; i++) {
+        if (slice[i] > 1u) {
+          bool_fast = 0;
+          break;
+        }
+      }
+      if (bool_fast) {
+        count = packed_len;
+      } else {
+        size_t pos = 0;
+        while (pos < packed_len) {
+          uint64_t b = titan_codec_varint(L, slice, packed_len, &pos);
+          if (b > 1u) {
+            return NULL;
+          }
+          count++;
+        }
+      }
+    } else if (elem_kind == TITAN_CODEC_ARRAY_INT) {
+      size_t pos = 0;
+      while (pos < packed_len) {
+        (void)titan_codec_varint(L, slice, packed_len, &pos);
+        count++;
+      }
+    } else {
+      if (packed_len % 8u != 0) {
+        return NULL;
+      }
+      count = packed_len / 8u;
+    }
+  }
+  if (count > titan_codec_array_max_capacity()) {
+    titan_codec_raise(L, "protobuf: array exceeds capacity");
+  }
+  int want_const = (constness == TITAN_CODEC_CONST_YES) ||
+                   (constness == TITAN_CODEC_CONST_MAYBE && is_const);
+  titan_codec_reserve(L, 2);
+  StkId anchor = L->top.p++;
+  setnilvalue(s2v(anchor));
+  Table *backing = titan_array_new_impl(
+      L, want_const ? const_mt : mut_mt, (lua_Unsigned)count,
+      want_const ? NULL : writer, want_const ? 0 : 1, anchor);
+  if (count > 0) {
+    if (elem_kind == TITAN_CODEC_ARRAY_BOOL) {
+      if (bool_fast) {
+        for (size_t i = 0; i < count; i++) {
+          *getArrTag(backing, (unsigned)(i + 1u)) =
+              slice[i] ? LUA_VTRUE : LUA_VFALSE;
+        }
+      } else {
+        size_t pos = 0;
+        for (size_t i = 0; i < count; i++) {
+          uint64_t b = titan_codec_varint(L, slice, packed_len, &pos);
+          *getArrTag(backing, (unsigned)(i + 1u)) =
+              b ? LUA_VTRUE : LUA_VFALSE;
+        }
+      }
+    } else if (elem_kind == TITAN_CODEC_ARRAY_INT) {
+      size_t pos = 0;
+      for (size_t i = 0; i < count; i++) {
+        uint64_t b = titan_codec_varint(L, slice, packed_len, &pos);
+        *getArrTag(backing, (unsigned)(i + 1u)) = LUA_VNUMINT;
+        getArrVal(backing, (unsigned)(i + 1u))->i = titan_codec_unzigzag(b);
+      }
+    } else {
+      for (size_t i = 0; i < count; i++) {
+        *getArrTag(backing, (unsigned)(i + 1u)) = LUA_VNUMFLT;
+        getArrVal(backing, (unsigned)(i + 1u))->n =
+            titan_protobuf_read_double(slice, i * 8u);
+      }
+    }
+    *lenhint(backing) = cast_uint(count);
+  }
+  return backing;
+}
+
+static inline int titan_codec_try_get_packed_array_value(
+    lua_State *L, const uint8_t *data, size_t length, int array_kind,
+    int constness, TValue writer_array, int depth, TValue *out) {
+  Table *mut_mt = NULL;
+  Table *const_mt = NULL;
+  titan_array_metatables(L, &mut_mt, &const_mt);
+  const TValue *writer = NULL;
+  if (constness != TITAN_CODEC_CONST_YES) {
+    if (!ttisfulluserdata(&writer_array)) {
+      return 0;
+    }
+    writer = &uvalue(&writer_array)->uv[1].uv;
+  }
+  Table *backing = titan_codec_try_get_packed_array(
+      L, data, length, array_kind, constness, mut_mt, const_mt, writer, depth);
+  if (backing == NULL) {
+    return 0;
+  }
+  Udata *proxy = gco2u(getArrVal(backing, 0)->gc);
+  setuvalue(L, out, proxy);
+  L->top.p--;
+  return 1;
+}
+
+static inline lua_Integer titan_codec_validate_packed_bools(
+    lua_State *L, const uint8_t *data, size_t length) {
+  size_t pos = 0;
+  lua_Integer count = 0;
+  while (pos < length) {
+    uint64_t b = titan_codec_varint(L, data, length, &pos);
+    if (b > 1u) {
+      titan_codec_raise(L, "protobuf: invalid boolean");
+    }
+    count++;
+  }
+  return count;
+}
+
+static inline lua_Integer titan_codec_validate_packed_varints(
+    lua_State *L, const uint8_t *data, size_t length) {
+  size_t pos = 0;
+  lua_Integer count = 0;
+  while (pos < length) {
+    (void)titan_codec_varint(L, data, length, &pos);
+    count++;
+  }
+  return count;
+}
+
+/* ------------------------------------------------------------------------
+ * Closed 14-entry vetted builtin owned-C profile & non-inserting registry probe.
+ * ------------------------------------------------------------------------ */
+
+typedef struct TitanOwnedBuiltin {
+  const char *surface;
+  const char *spelling;
+  const char *registry_key;
+  size_t elem_size;
+  int is_float;
+  int is_bool;
+  int is_signed;
+  int rank;
+  int wire_family;
+} TitanOwnedBuiltin;
+
+static inline const TitanOwnedBuiltin *titan_owned_find_builtin(
+    const char *name, size_t len) {
+  static const TitanOwnedBuiltin builtins[14] = {
+    { "bool", "_Bool", "Titan owned C owned bool[] metatable",
+      sizeof(_Bool), 0, 1, 0, 0, TITAN_CODEC_WIRE_UINT64 },
+    { "char", "char", "Titan owned C owned char[] metatable",
+      sizeof(char), 0, 0, ((char)-1 < 0) ? 1 : 0, 1, TITAN_CODEC_WIRE_SINT64 },
+    { "signed char", "signed char", "Titan owned C owned signed char[] metatable",
+      sizeof(signed char), 0, 0, 1, 1, TITAN_CODEC_WIRE_SINT64 },
+    { "unsigned char", "unsigned char", "Titan owned C owned unsigned char[] metatable",
+      sizeof(unsigned char), 0, 0, 0, 1, TITAN_CODEC_WIRE_UINT64 },
+    { "short", "short", "Titan owned C owned short[] metatable",
+      sizeof(short), 0, 0, 1, 2, TITAN_CODEC_WIRE_SINT64 },
+    { "unsigned short", "unsigned short", "Titan owned C owned unsigned short[] metatable",
+      sizeof(unsigned short), 0, 0, 0, 2, TITAN_CODEC_WIRE_UINT64 },
+    { "int", "int", "Titan owned C owned int[] metatable",
+      sizeof(int), 0, 0, 1, 3, TITAN_CODEC_WIRE_SINT64 },
+    { "unsigned int", "unsigned int", "Titan owned C owned unsigned int[] metatable",
+      sizeof(unsigned int), 0, 0, 0, 3, TITAN_CODEC_WIRE_UINT64 },
+    { "long", "long", "Titan owned C owned long[] metatable",
+      sizeof(long), 0, 0, 1, 4, TITAN_CODEC_WIRE_SINT64 },
+    { "unsigned long", "unsigned long", "Titan owned C owned unsigned long[] metatable",
+      sizeof(unsigned long), 0, 0, 0, 4, TITAN_CODEC_WIRE_UINT64 },
+    { "long long", "long long", "Titan owned C owned long long[] metatable",
+      sizeof(long long), 0, 0, 1, 5, TITAN_CODEC_WIRE_SINT64 },
+    { "unsigned long long", "unsigned long long", "Titan owned C owned unsigned long long[] metatable",
+      sizeof(unsigned long long), 0, 0, 0, 5, TITAN_CODEC_WIRE_UINT64 },
+    { "float", "float", "Titan owned C owned float[] metatable",
+      sizeof(float), 1, 0, 1, 0, TITAN_CODEC_WIRE_FLOAT32 },
+    { "double", "double", "Titan owned C owned double[] metatable",
+      sizeof(double), 1, 0, 1, 0, TITAN_CODEC_WIRE_FLOAT64 }
+  };
+  if (name == NULL || len == 0 || len > 20) {
+    return NULL;
+  }
+  for (size_t i = 0; i < 14u; i++) {
+    if (strlen(builtins[i].surface) == len &&
+        memcmp(builtins[i].surface, name, len) == 0) {
+      return &builtins[i];
+    }
+  }
+  return NULL;
+}
+
+/* Pure non-inserting lookup in LUA_REGISTRYINDEX. Never mutates the registry. */
+static inline Table *titan_registry_lookup_owned_mt(
+    lua_State *L, const char *key, size_t key_len) {
+  if (key == NULL || key_len == 0 || !ttistable(&G(L)->l_registry)) {
+    return NULL;
+  }
+  TString *ts = luaS_newlstr(L, key, key_len);
+  TValue slot;
+  lu_byte tag = luaH_getstr(hvalue(&G(L)->l_registry), ts, &slot);
+  if (tagisempty(tag) || !ttistable(&slot)) {
+    return NULL;
+  }
+  Table *mt = hvalue(&slot);
+  TValue bkey, bval;
+  setpvalue(&bkey, TITAN_BRAND);
+  if (tagisempty(luaH_get(mt, &bkey, &bval)) ||
+      !ttisinteger(&bval) || ivalue(&bval) != TITAN_OWNED) {
+    return NULL;
+  }
+  return mt;
+}
+
+static inline Table *titan_owned_builtin_metatable(
+    lua_State *L, const TitanOwnedBuiltin *b) {
+  char tag_buf[96];
+  int n;
+  if (b->is_float) {
+    n = snprintf(tag_buf, sizeof(tag_buf), "COwned(CFloat(\"%s\"),true)",
+                 b->spelling);
+  } else {
+    unsigned bits = (unsigned)(b->elem_size * (size_t)CHAR_BIT);
+    n = snprintf(tag_buf, sizeof(tag_buf),
+                 "COwned(CInteger(\"%s\",%s,%d,%u),true)",
+                 b->spelling, b->is_signed ? "true" : "false", b->rank, bits);
+  }
+  if (n <= 0 || (size_t)n >= sizeof(tag_buf)) {
+    titan_codec_raise(L, "invalid Titan owned C metatable registry entry");
+  }
+  size_t tag_len = (size_t)n;
+  size_t key_len = strlen(b->registry_key);
+  if (!ttistable(&G(L)->l_registry)) {
+    titan_codec_raise(L, "invalid Titan owned C metatable registry entry");
+  }
+  TString *ts = luaS_newlstr(L, b->registry_key, key_len);
+  TValue slot;
+  lu_byte tag = luaH_getstr(hvalue(&G(L)->l_registry), ts, &slot);
+  if (!tagisempty(tag)) {
+    if (!ttistable(&slot)) {
+      titan_codec_raise(L, "invalid Titan owned C metatable registry entry");
+    }
+    Table *mt = hvalue(&slot);
+    TValue k, v;
+    setpvalue(&k, TITAN_BRAND);
+    if (tagisempty(luaH_get(mt, &k, &v)) || !ttisinteger(&v) ||
+        ivalue(&v) != TITAN_OWNED) {
+      titan_codec_raise(L, "invalid Titan owned C metatable registry entry");
+    }
+    setpvalue(&k, TITAN_MT_TYPE);
+    if (tagisempty(luaH_get(mt, &k, &v)) || !ttisstring(&v) ||
+        tsslen(tsvalue(&v)) != tag_len ||
+        memcmp(getstr(tsvalue(&v)), tag_buf, tag_len) != 0) {
+      titan_codec_raise(L, "invalid Titan owned C metatable registry entry");
+    }
+    setpvalue(&k, TITAN_MT_PAYLOAD);
+    if (tagisempty(luaH_get(mt, &k, &v)) || !ttisinteger(&v) ||
+        ivalue(&v) != (lua_Integer)b->elem_size) {
+      titan_codec_raise(L, "invalid Titan owned C metatable registry entry");
+    }
+    return mt;
+  }
+  titan_codec_reserve(L, 4);
+  lua_newtable(L);
+  lua_pushinteger(L, TITAN_OWNED);
+  lua_rawsetp(L, -2, TITAN_BRAND);
+  lua_pushlstring(L, b->registry_key, key_len);
+  lua_setfield(L, -2, "__name");
+  lua_pushlstring(L, tag_buf, tag_len);
+  lua_rawsetp(L, -2, TITAN_MT_TYPE);
+  lua_pushinteger(L, (lua_Integer)b->elem_size);
+  lua_rawsetp(L, -2, TITAN_MT_PAYLOAD);
+  lua_pushliteral(L, "__metatable");
+  lua_pushlstring(L, b->registry_key, key_len);
+  lua_settable(L, -3);
+  Table *mt = hvalue(s2v(L->top.p - 1));
+  lua_setfield(L, LUA_REGISTRYINDEX, b->registry_key);
+  return mt;
+}
+
+static inline Table *titan_owned_udata_metatable(TValue candidate) {
+  if (!ttisfulluserdata(&candidate)) {
+    return NULL;
+  }
+  Table *mt = uvalue(&candidate)->metatable;
+  if (mt == NULL) {
+    return NULL;
+  }
+  TValue k, v;
+  setpvalue(&k, TITAN_BRAND);
+  if (tagisempty(luaH_get(mt, &k, &v)) || !ttisinteger(&v) ||
+      ivalue(&v) != TITAN_OWNED) {
+    return NULL;
+  }
+  return mt;
+}
+
+static inline const char *titan_owned_mt_type_str(Table *mt, size_t *out_len) {
+  if (mt == NULL) return NULL;
+  TValue k, v;
+  setpvalue(&k, TITAN_MT_TYPE);
+  if (tagisempty(luaH_get(mt, &k, &v)) || !ttisstring(&v)) {
+    return NULL;
+  }
+  TString *ts = tsvalue(&v);
+  if (out_len != NULL) *out_len = tsslen(ts);
+  return getstr(ts);
+}
+
+static inline const char *titan_owned_mt_module_name(Table *mt) {
+  Udata *module = titan_codec_module(mt);
+  if (module == NULL || module->len < sizeof(TitanModuleData)) {
+    return NULL;
+  }
+  const TitanModuleData *data = (const TitanModuleData *)getudatamem(module);
+  if (data->symbols == NULL) {
+    return NULL;
+  }
+  const TitanTransferModule *manifest = (const TitanTransferModule *)
+      data->symbols(TITAN_TRANSFER_MANIFEST_SYMBOL);
+  return manifest != NULL ? manifest->name : NULL;
+}
+
+static inline lua_Integer titan_owned_mt_elem_size(Table *mt) {
+  if (mt == NULL) return 0;
+  TValue k, v;
+  setpvalue(&k, TITAN_MT_PAYLOAD);
+  if (tagisempty(luaH_get(mt, &k, &v)) || !ttisinteger(&v)) {
+    return 0;
+  }
+  lua_Integer sz = ivalue(&v);
+  return sz > 0 ? sz : 0;
+}
+
+static inline int titan_owned_udata_info(
+    TValue candidate, const uint8_t **out_data, size_t *out_count,
+    size_t *out_byte_len) {
+  if (!ttisfulluserdata(&candidate)) {
+    return 0;
+  }
+  Udata *u = uvalue(&candidate);
+  if (u->nuvalue < 1 || !ttisinteger(&u->uv[0].uv)) {
+    return 0;
+  }
+  lua_Integer cnt = ivalue(&u->uv[0].uv);
+  if (cnt < 0) {
+    return 0;
+  }
+  *out_data = (const uint8_t *)getudatamem(u);
+  *out_count = (size_t)cnt;
+  *out_byte_len = u->len;
+  return 1;
+}
+
+/* Read one C integer from unaligned memory, returning its raw bits as either
+ * ZigZag-encoded sint64 (wire_family == 1) or unsigned uint64 (wire_family == 2). */
+static inline uint64_t titan_codec_load_c_int_wire(
+    lua_State *L, const uint8_t *src, int wire_family, int src_is_signed,
+    int src_is_bool, size_t elem_size) {
+  if (src_is_bool) {
+    uint64_t bv = 0;
+    if (elem_size == 1u) {
+      uint8_t x; memcpy(&x, src, 1); bv = x;
+    } else if (elem_size == 2u) {
+      uint16_t x; memcpy(&x, src, 2); bv = x;
+    } else if (elem_size == 4u) {
+      uint32_t x; memcpy(&x, src, 4); bv = x;
+    } else if (elem_size == 8u) {
+      uint64_t x; memcpy(&x, src, 8); bv = x;
+    } else {
+      titan_codec_raise(L, "protobuf: unsupported foreign integer width");
+    }
+    if (bv > 1u) {
+      titan_codec_raise(L, "protobuf: foreign boolean out of range");
+    }
+    return wire_family == TITAN_CODEC_WIRE_SINT64
+        ? (uint64_t)titan_codec_zigzag((lua_Integer)bv) : bv;
+  }
+  if (src_is_signed) {
+    int64_t sv = 0;
+    if (elem_size == 1u) {
+      int8_t x; memcpy(&x, src, 1); sv = x;
+    } else if (elem_size == 2u) {
+      int16_t x; memcpy(&x, src, 2); sv = x;
+    } else if (elem_size == 4u) {
+      int32_t x; memcpy(&x, src, 4); sv = x;
+    } else if (elem_size == 8u) {
+      int64_t x; memcpy(&x, src, 8); sv = x;
+    } else {
+      titan_codec_raise(L, "protobuf: unsupported foreign integer width");
+    }
+    if (wire_family == TITAN_CODEC_WIRE_SINT64) {
+      return (uint64_t)titan_codec_zigzag((lua_Integer)sv);
+    }
+    if (sv < 0) {
+      titan_codec_raise(L, "protobuf: unsigned integer out of range");
+    }
+    return (uint64_t)sv;
+  } else {
+    uint64_t uv = 0;
+    if (elem_size == 1u) {
+      uint8_t x; memcpy(&x, src, 1); uv = x;
+    } else if (elem_size == 2u) {
+      uint16_t x; memcpy(&x, src, 2); uv = x;
+    } else if (elem_size == 4u) {
+      uint32_t x; memcpy(&x, src, 4); uv = x;
+    } else if (elem_size == 8u) {
+      uint64_t x; memcpy(&x, src, 8); uv = x;
+    } else {
+      titan_codec_raise(L, "protobuf: unsupported foreign integer width");
+    }
+    if (wire_family == TITAN_CODEC_WIRE_SINT64) {
+      if (uv > (uint64_t)INT64_MAX) {
+        titan_codec_raise(L, "protobuf: signed integer out of range");
+      }
+      return (uint64_t)titan_codec_zigzag((lua_Integer)(int64_t)uv);
+    }
+    return uv;
+  }
+}
+
+/* Mathematical signedness range check (including 64-bit cross-signedness and
+ * _Bool) and strict-aliasing-safe store into destination C storage. */
+static inline void titan_codec_check_and_store_c_int(
+    lua_State *L, uint8_t *dst, uint64_t raw_bits, int wire_family,
+    int dst_is_signed, int dst_is_bool, int dst_bits, size_t dst_elem_size) {
+  if (wire_family == TITAN_CODEC_WIRE_SINT64) {
+    int64_t val = (int64_t)titan_codec_unzigzag(raw_bits);
+    if (dst_is_bool) {
+      if (val != 0 && val != 1) {
+        titan_codec_raise(L, "protobuf: foreign boolean out of range");
+      }
+      if (dst != NULL) {
+        _Bool b = (val != 0);
+        memcpy(dst, &b, sizeof(_Bool));
+      }
+      return;
+    }
+    if (dst_is_signed) {
+      if (dst_bits < 64) {
+        int64_t max_v = (INT64_C(1) << (dst_bits - 1)) - 1;
+        int64_t min_v = -max_v - 1;
+        if (val < min_v || val > max_v) {
+          titan_codec_raise(L, "protobuf: signed integer out of range");
+        }
+      }
+      if (dst != NULL) {
+        if (dst_elem_size == 1u) { int8_t x = (int8_t)val; memcpy(dst, &x, 1); }
+        else if (dst_elem_size == 2u) { int16_t x = (int16_t)val; memcpy(dst, &x, 2); }
+        else if (dst_elem_size == 4u) { int32_t x = (int32_t)val; memcpy(dst, &x, 4); }
+        else { memcpy(dst, &val, 8); }
+      }
+    } else {
+      if (val < 0) {
+        titan_codec_raise(L, "protobuf: unsigned integer out of range");
+      }
+      uint64_t uval = (uint64_t)val;
+      if (dst_bits < 64) {
+        uint64_t max_u = (UINT64_C(1) << dst_bits) - 1u;
+        if (uval > max_u) {
+          titan_codec_raise(L, "protobuf: unsigned integer out of range");
+        }
+      }
+      if (dst != NULL) {
+        if (dst_elem_size == 1u) { uint8_t x = (uint8_t)uval; memcpy(dst, &x, 1); }
+        else if (dst_elem_size == 2u) { uint16_t x = (uint16_t)uval; memcpy(dst, &x, 2); }
+        else if (dst_elem_size == 4u) { uint32_t x = (uint32_t)uval; memcpy(dst, &x, 4); }
+        else { memcpy(dst, &uval, 8); }
+      }
+    }
+  } else {
+    uint64_t uval = raw_bits;
+    if (dst_is_bool) {
+      if (uval > 1u) {
+        titan_codec_raise(L, "protobuf: foreign boolean out of range");
+      }
+      if (dst != NULL) {
+        _Bool b = (uval != 0);
+        memcpy(dst, &b, sizeof(_Bool));
+      }
+      return;
+    }
+    if (dst_is_signed) {
+      uint64_t max_s = (dst_bits == 64)
+          ? (uint64_t)INT64_MAX
+          : ((UINT64_C(1) << (dst_bits - 1)) - 1u);
+      if (uval > max_s) {
+        titan_codec_raise(L, "protobuf: signed integer out of range");
+      }
+      int64_t sval = (int64_t)uval;
+      if (dst != NULL) {
+        if (dst_elem_size == 1u) { int8_t x = (int8_t)sval; memcpy(dst, &x, 1); }
+        else if (dst_elem_size == 2u) { int16_t x = (int16_t)sval; memcpy(dst, &x, 2); }
+        else if (dst_elem_size == 4u) { int32_t x = (int32_t)sval; memcpy(dst, &x, 4); }
+        else { memcpy(dst, &sval, 8); }
+      }
+    } else {
+      if (dst_bits < 64) {
+        uint64_t max_u = (UINT64_C(1) << dst_bits) - 1u;
+        if (uval > max_u) {
+          titan_codec_raise(L, "protobuf: unsigned integer out of range");
+        }
+      }
+      if (dst != NULL) {
+        if (dst_elem_size == 1u) { uint8_t x = (uint8_t)uval; memcpy(dst, &x, 1); }
+        else if (dst_elem_size == 2u) { uint16_t x = (uint16_t)uval; memcpy(dst, &x, 2); }
+        else if (dst_elem_size == 4u) { uint32_t x = (uint32_t)uval; memcpy(dst, &x, 4); }
+        else { memcpy(dst, &uval, 8); }
+      }
+    }
+  }
+}
+
+/* Append packed C primitive array elements under `field_number` (1 for owned T[],
+ * 3 for fixed foreign T[N]). Checks depth + 1 iff count >= 1. */
+static inline void titan_codec_put_owned_c_data(
+    lua_State *L, titan_protobuf_buffer *buf, const uint8_t *src, size_t count,
+    int wire_family, int src_is_signed, int src_is_bool, size_t elem_size,
+    int field_number, int depth) {
+  if (count == 0) {
+    return;
+  }
+  titan_codec_depth(L, depth + 1);
+  uint64_t key = (uint64_t)field_number * 8u + 2u;
+  if (wire_family == TITAN_CODEC_WIRE_FLOAT32) {
+    if (count > 2147483647u / 4u) {
+      titan_codec_raise(L, "protobuf: message exceeds 2 GiB");
+    }
+    size_t payload = count * 4u;
+    size_t total = titan_codec_varint_size(key) +
+                   titan_codec_varint_size(payload) + payload;
+    if (!titan_protobuf_buf_reserve(buf, total)) {
+      titan_codec_raise(L, "protobuf: out of memory");
+    }
+    uint8_t *out = buf->data + buf->length;
+    out = titan_codec_write_varint_unchecked(out, key);
+    out = titan_codec_write_varint_unchecked(out, (uint64_t)payload);
+    for (size_t i = 0; i < count; i++) {
+      float f;
+      uint32_t u;
+      memcpy(&f, src + i * 4u, 4);
+      memcpy(&u, &f, 4);
+      titan_codec_write_u32_le(out, u);
+      out += 4;
+    }
+    buf->length = (size_t)(out - buf->data);
+    return;
+  }
+  if (wire_family == TITAN_CODEC_WIRE_FLOAT64) {
+    if (count > 2147483647u / 8u) {
+      titan_codec_raise(L, "protobuf: message exceeds 2 GiB");
+    }
+    size_t payload = count * 8u;
+    size_t total = titan_codec_varint_size(key) +
+                   titan_codec_varint_size(payload) + payload;
+    if (!titan_protobuf_buf_reserve(buf, total)) {
+      titan_codec_raise(L, "protobuf: out of memory");
+    }
+    uint8_t *out = buf->data + buf->length;
+    out = titan_codec_write_varint_unchecked(out, key);
+    out = titan_codec_write_varint_unchecked(out, (uint64_t)payload);
+    for (size_t i = 0; i < count; i++) {
+      double d;
+      uint64_t u;
+      memcpy(&d, src + i * 8u, 8);
+      memcpy(&u, &d, 8);
+      titan_codec_write_u64_le(out, u);
+      out += 8;
+    }
+    buf->length = (size_t)(out - buf->data);
+    return;
+  }
+  size_t payload = 0;
+  for (size_t i = 0; i < count; i++) {
+    uint64_t w = titan_codec_load_c_int_wire(
+        L, src + i * elem_size, wire_family, src_is_signed, src_is_bool,
+        elem_size);
+    size_t sz = titan_codec_varint_size(w);
+    if (payload > 2147483647u - sz) {
+      titan_codec_raise(L, "protobuf: message exceeds 2 GiB");
+    }
+    payload += sz;
+  }
+  size_t total = titan_codec_varint_size(key) +
+                 titan_codec_varint_size(payload) + payload;
+  if (!titan_protobuf_buf_reserve(buf, total)) {
+    titan_codec_raise(L, "protobuf: out of memory");
+  }
+  uint8_t *out = buf->data + buf->length;
+  out = titan_codec_write_varint_unchecked(out, key);
+  out = titan_codec_write_varint_unchecked(out, (uint64_t)payload);
+  for (size_t i = 0; i < count; i++) {
+    uint64_t w = titan_codec_load_c_int_wire(
+        L, src + i * elem_size, wire_family, src_is_signed, src_is_bool,
+        elem_size);
+    out = titan_codec_write_varint_unchecked(out, w);
+  }
+  buf->length = (size_t)(out - buf->data);
+}
+
+static inline void titan_codec_put_owned_c_field(
+    lua_State *L, TitanCodecState *state, Udata *u, int number,
+    int wire_family, int src_is_signed, int src_is_bool, size_t elem_size,
+    int depth) {
+  lua_Integer raw_count = (u->nuvalue >= 1 && ttisinteger(&u->uv[0].uv))
+      ? ivalue(&u->uv[0].uv) : -1;
+  if (raw_count < 0) {
+    titan_codec_raise(L, "protobuf: invalid owned foreign array");
+  }
+  size_t count = (size_t)raw_count;
+  if (elem_size == 0 || count > u->len / elem_size) {
+    titan_codec_raise(L, "protobuf: invalid owned foreign array");
+  }
+  int64_t mark = titan_codec_begin(L, state, (int64_t)number * 8 + 2);
+  titan_codec_put_owned_c_data(L, state->buf, (const uint8_t *)getudatamem(u),
+      count, wire_family, src_is_signed, src_is_bool, elem_size, 1, depth);
+  titan_codec_end(L, state, mark);
+}
+
+static inline void titan_codec_put_c_array_field(
+    lua_State *L, TitanCodecState *state, const void *src, size_t count,
+    int number, int wire_family, int src_is_signed, int src_is_bool,
+    size_t elem_size, int depth) {
+  int64_t mark = titan_codec_begin(L, state, (int64_t)number * 8 + 2);
+  titan_codec_put_owned_c_data(L, state->buf, (const uint8_t *)src, count,
+      wire_family, src_is_signed, src_is_bool, elem_size, 3, depth);
+  titan_codec_end(L, state, mark);
+}
+
+/* Decode OwnedCArrayData (field 1 packed and/or unpacked occurrences) into a
+ * freshly allocated Udata rooted at L->top.p - 1. */
+static inline Udata *titan_codec_decode_owned_c_data(
+    lua_State *L, const uint8_t *data, size_t length, Table *mt,
+    int wire_family, int dst_is_signed, int dst_is_bool, int dst_bits,
+    size_t dst_elem_size, int depth) {
+  uint32_t scalar_wire = (wire_family == TITAN_CODEC_WIRE_FLOAT32) ? 5u
+                       : (wire_family == TITAN_CODEC_WIRE_FLOAT64) ? 1u : 0u;
+  size_t position = 0;
+  size_t total_count = 0;
+  while (position < length) {
+    uint32_t number, wire;
+    TitanCodecField entry;
+    titan_codec_key(L, data, length, &position, &number, &wire);
+    titan_codec_field(L, data, length, &position, number, wire, 1, &entry);
+    if (number != 1) {
+      continue;
+    }
+    if (wire == 2) {
+      if (entry.length > 0) {
+        const uint8_t *slice = data + entry.offset;
+        if (wire_family == TITAN_CODEC_WIRE_FLOAT32) {
+          if (entry.length % 4u != 0) {
+            titan_codec_raise(L, "protobuf: truncated field");
+          }
+          total_count += entry.length / 4u;
+        } else if (wire_family == TITAN_CODEC_WIRE_FLOAT64) {
+          if (entry.length % 8u != 0) {
+            titan_codec_raise(L, "protobuf: truncated field");
+          }
+          total_count += entry.length / 8u;
+        } else {
+          size_t pos = 0;
+          while (pos < entry.length) {
+            (void)titan_codec_varint(L, slice, entry.length, &pos);
+            total_count++;
+          }
+          if (pos != entry.length) {
+            titan_codec_raise(L, "protobuf: truncated field");
+          }
+        }
+      }
+    } else if (wire == scalar_wire) {
+      total_count++;
+    } else {
+      titan_codec_raise(L, "protobuf: unexpected wire type");
+    }
+  }
+  if (total_count > 0) {
+    titan_codec_depth(L, depth + 1);
+  }
+  size_t max_bytes = ((size_t)PTRDIFF_MAX > TITAN_OWNED_MAX_HEADER)
+      ? ((size_t)PTRDIFF_MAX - TITAN_OWNED_MAX_HEADER) : 0u;
+  if (dst_elem_size == 0 ||
+      total_count > max_bytes / dst_elem_size ||
+      (uint64_t)total_count > (uint64_t)LUA_MAXINTEGER) {
+    titan_codec_raise(L, "protobuf: owned foreign array exceeds memory limit");
+  }
+  size_t byte_len = total_count * dst_elem_size;
+  titan_codec_reserve(L, 2);
+  Udata *u = luaS_newudata(L, byte_len, 1);
+  setuvalue(L, s2v(L->top.p), u);
+  L->top.p++;
+  u->metatable = mt;
+  luaC_objbarrier(L, u, mt);
+  setivalue(&u->uv[0].uv, (lua_Integer)total_count);
+  if (total_count > 0) {
+    uint8_t *dst = (uint8_t *)getudatamem(u);
+    size_t written = 0;
+    position = 0;
+    while (position < length) {
+      uint32_t number, wire;
+      TitanCodecField entry;
+      titan_codec_key(L, data, length, &position, &number, &wire);
+      titan_codec_field(L, data, length, &position, number, wire, 1, &entry);
+      if (number != 1) {
+        continue;
+      }
+      if (wire == 2) {
+        const uint8_t *slice = data + entry.offset;
+        if (wire_family == TITAN_CODEC_WIRE_FLOAT32) {
+          for (size_t off = 0; off < entry.length; off += 4u) {
+            uint32_t bits = titan_codec_read_u32_le(slice + off);
+            float f;
+            memcpy(&f, &bits, 4);
+            memcpy(dst + written, &f, 4);
+            written += 4u;
+          }
+        } else if (wire_family == TITAN_CODEC_WIRE_FLOAT64) {
+          for (size_t off = 0; off < entry.length; off += 8u) {
+            uint64_t bits = titan_codec_read_u64_le(slice + off);
+            double d;
+            memcpy(&d, &bits, 8);
+            memcpy(dst + written, &d, 8);
+            written += 8u;
+          }
+        } else {
+          size_t pos = 0;
+          while (pos < entry.length) {
+            uint64_t bits = titan_codec_varint(L, slice, entry.length, &pos);
+            titan_codec_check_and_store_c_int(
+                L, dst + written, bits, wire_family, dst_is_signed,
+                dst_is_bool, dst_bits, dst_elem_size);
+            written += dst_elem_size;
+          }
+          if (pos != entry.length) {
+            titan_codec_raise(L, "protobuf: truncated field");
+          }
+        }
+      } else {
+        if (wire_family == TITAN_CODEC_WIRE_FLOAT32) {
+          uint32_t bits = titan_codec_read_u32_le(data + entry.offset);
+          float f;
+          memcpy(&f, &bits, 4);
+          memcpy(dst + written, &f, 4);
+          written += 4u;
+        } else if (wire_family == TITAN_CODEC_WIRE_FLOAT64) {
+          uint64_t bits = titan_codec_read_u64_le(data + entry.offset);
+          double d;
+          memcpy(&d, &bits, 8);
+          memcpy(dst + written, &d, 8);
+          written += 8u;
+        } else {
+          titan_codec_check_and_store_c_int(
+              L, dst + written, entry.bits, wire_family, dst_is_signed,
+              dst_is_bool, dst_bits, dst_elem_size);
+          written += dst_elem_size;
+        }
+      }
+    }
+    if (written != byte_len) {
+      titan_codec_raise(L, "protobuf: truncated field");
+    }
+  }
+  luaC_checkGC(L);
+  return u;
+}
+
+static inline void titan_codec_push_owned_decode_result(
+    lua_State *L, const uint8_t *data, size_t length, Table *mt,
+    int wire_family, int dst_is_signed, int dst_is_bool, int dst_bits,
+    size_t dst_elem_size, int depth, TValue *out) {
+  Udata *u = titan_codec_decode_owned_c_data(
+      L, data, length, mt, wire_family, dst_is_signed, dst_is_bool, dst_bits,
+      dst_elem_size, depth);
+  setuvalue(L, out, u);
+  L->top.p--;
+}
+
+/* Fast bulk decode for a generated-codec fixed foreign T[N] field.
+ * Takes fast path iff no field 1 items, at most one packed field 3 (wire == 2),
+ * and exact element count == expected_count. Validates all N elements before
+ * mutating dst. Returns 1 on fast path, 0 for reflective handoff. */
+static inline int titan_codec_try_get_packed_c_array(
+    lua_State *L, const uint8_t *data, size_t length, void *dst,
+    size_t expected_count, int wire_family, int dst_is_signed, int dst_is_bool,
+    int dst_bits, size_t dst_elem_size, int depth) {
+  size_t position = 0;
+  int packed_count = 0;
+  size_t packed_off = 0;
+  size_t packed_len = 0;
+  while (position < length) {
+    uint32_t number, wire;
+    TitanCodecField entry;
+    titan_codec_key(L, data, length, &position, &number, &wire);
+    titan_codec_field(L, data, length, &position, number, wire, 1, &entry);
+    if (number == 1) {
+      return 0;
+    }
+    if (number == 3) {
+      if (packed_count > 0 || wire != 2) {
+        return 0;
+      }
+      packed_count = 1;
+      packed_off = entry.offset;
+      packed_len = entry.length;
+    }
+  }
+  if (packed_count == 0 || packed_len == 0) {
+    return expected_count == 0 ? 1 : 0;
+  }
+  titan_codec_depth(L, depth + 1);
+  const uint8_t *slice = data + packed_off;
+  if (wire_family == TITAN_CODEC_WIRE_FLOAT32) {
+    if (packed_len % 4u != 0) {
+      titan_codec_raise(L, "protobuf: truncated field");
+    }
+    if (packed_len / 4u != expected_count) {
+      return 0;
+    }
+    uint8_t *out = (uint8_t *)dst;
+    for (size_t i = 0; i < expected_count; i++) {
+      uint32_t bits = titan_codec_read_u32_le(slice + i * 4u);
+      float f;
+      memcpy(&f, &bits, 4);
+      memcpy(out + i * 4u, &f, 4);
+    }
+    return 1;
+  }
+  if (wire_family == TITAN_CODEC_WIRE_FLOAT64) {
+    if (packed_len % 8u != 0) {
+      titan_codec_raise(L, "protobuf: truncated field");
+    }
+    if (packed_len / 8u != expected_count) {
+      return 0;
+    }
+    uint8_t *out = (uint8_t *)dst;
+    for (size_t i = 0; i < expected_count; i++) {
+      uint64_t bits = titan_codec_read_u64_le(slice + i * 8u);
+      double d;
+      memcpy(&d, &bits, 8);
+      memcpy(out + i * 8u, &d, 8);
+    }
+    return 1;
+  }
+  /* Pass 1: count and validate framing + range without mutating dst. */
+  size_t pos = 0;
+  size_t count = 0;
+  while (pos < packed_len) {
+    uint64_t bits = titan_codec_varint(L, slice, packed_len, &pos);
+    titan_codec_check_and_store_c_int(
+        L, NULL, bits, wire_family, dst_is_signed, dst_is_bool, dst_bits,
+        dst_elem_size);
+    count++;
+  }
+  if (count != expected_count) {
+    return 0;
+  }
+  /* Pass 2: store validated elements directly into dst. */
+  uint8_t *out = (uint8_t *)dst;
+  pos = 0;
+  for (size_t i = 0; i < expected_count; i++) {
+    uint64_t bits = titan_codec_varint(L, slice, packed_len, &pos);
+    titan_codec_check_and_store_c_int(
+        L, out + i * dst_elem_size, bits, wire_family, dst_is_signed,
+        dst_is_bool, dst_bits, dst_elem_size);
+  }
+  return 1;
 }
 
 #endif

@@ -5205,9 +5205,10 @@ local function foreign_type_string(t, grouped, scoped)
     else
         error("not a foreign type: " .. tostring(tag))
     end
-    if scoped and t._ffi_scope
+    local origin = scoped and types.c_declaration_origin(t)
+    if origin
        and (tag == "Type.CTypedef" or tag == "Type.CStruct" or tag == "Type.CUnion") then
-        result = t._ffi_scope .. "." .. result
+        result = origin .. "." .. result
     end
     if grouped and (tag == "Type.CPointer" or tag == "Type.CArray"
                     or tag == "Type.COwned") then

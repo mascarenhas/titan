@@ -34,6 +34,35 @@ local function Schema:field(output: string.StringWriter, name: string,
   output:write(type_name .. " f_" .. identifier(name) .. " = " .. number .. ";\n")
 end
 
+local function schema_packed_type(element: reflect.Type, titan_array: boolean): string?
+  local current = resolve_type(element)
+  if titan_array then
+    while true do
+      case current
+      when is_option(base) then current = resolve_type(base)
+      else break
+      end
+    end
+    case current
+    when is_boolean() then return "bool"
+    when is_integer() then return "sint64"
+    when is_float() then return "double"
+    else return nil
+    end
+  end
+  case current
+  when is_foreign_integer{spelling, is_signed, bits} then
+    if bits < 1 or bits > 64 then return nil end
+    if is_signed or spelling == "char" then return "sint64" end
+    return "uint64"
+  when is_foreign_float(spelling) then
+    if spelling == "float" then return "float" end
+    if spelling == "double" then return "double" end
+    return nil
+  else return nil
+  end
+end
+
 local function Schema:array(element: reflect.Type, name: string,
                              titan_array: boolean, depth: integer): string
   const slot = name .. "_Slot"
@@ -41,14 +70,25 @@ local function Schema:array(element: reflect.Type, name: string,
   body:write("message " .. slot .. " {\n")
   self:field(body, "value", 1, element, slot .. "_Value", depth + 1)
   body:write("}\n\nmessage " .. name .. " {\n  repeated " .. slot .. " items = 1;\n")
-  if titan_array then body:write("  optional bool is_const = 2;\n") end
+  if name == "TitanValue_Array" then
+    body:write("  optional bool is_const = 2;\n")
+    body:write("  repeated bool packed_bool = 3;\n")
+    body:write("  repeated sint64 packed_int = 4;\n")
+    body:write("  repeated double packed_float = 5;\n")
+  else
+    if titan_array then body:write("  optional bool is_const = 2;\n") end
+    const packed? = schema_packed_type(element, titan_array)
+    if packed ~= nil then
+      body:write("  repeated " .. packed .. " packed = 3;\n")
+    end
+  end
   body:write("}\n\n")
   self.output:write(body:drain())
   return name
 end
 
 -- One shared TitanValue oneof for every `value` field; its Array arm reuses
--- the ordinary Titan Array message with TitanValue elements.
+-- the ordinary Titan Array message with TitanValue elements and packed fast lanes.
 local function Schema:dynamic(depth: integer): string
   const name = "TitanValue"
   if self.seen["value:"] ~= nil then return name end
@@ -56,9 +96,18 @@ local function Schema:dynamic(depth: integer): string
   const array = self:array(dynamic_value, "TitanValue_Array", true, depth)
   self.output:write("message TitanValue_Nominal {\n  optional bytes module = 1;\n"
       .. "  optional bytes name = 2;\n  optional bytes message = 3;\n}\n\n")
+  self.output:write("message TitanValue_CTypedef {\n  optional bytes name = 1;\n"
+      .. "  repeated bytes quals = 2;\n  optional bytes origin = 3;\n}\n\n")
+  self.output:write("message TitanValue_OwnedCArrayType {\n  optional bytes module = 1;\n"
+      .. "  optional bytes builtin = 2;\n  repeated TitanValue_CTypedef typedefs = 3;\n"
+      .. "  optional uint32 wire_family = 4;\n}\n\n")
+  self.output:write("message TitanValue_OwnedCArray {\n"
+      .. "  optional TitanValue_OwnedCArrayType type_info = 1;\n"
+      .. "  optional bytes data = 2;\n}\n\n")
   self.output:write("message TitanValue {\n  oneof kind {\n    bool boolean = 1;\n"
       .. "    sint64 integer = 2;\n    double number = 3;\n    bytes string = 4;\n"
-      .. "    TitanValue_Nominal nominal = 5;\n    " .. array .. " array = 6;\n  }\n}\n\n")
+      .. "    TitanValue_Nominal nominal = 5;\n    " .. array .. " array = 6;\n"
+      .. "    TitanValue_OwnedCArray owned_c_array = 7;\n  }\n}\n\n")
   return name
 end
 
@@ -127,7 +176,7 @@ local function Schema:type_name(descriptor: reflect.Type, hint: string,
     body:write("  }\n}\n\n")
     self.output:write(body:drain())
     return name, false
-  when is_foreign_integer{is_signed, bits} then
+  when is_foreign_integer{spelling, is_signed, bits} then
     if bits < 1 or bits > 64 then raise "protobuf: unsupported foreign integer width" end
     if is_signed then return "sint64", true end
     return "uint64", true
@@ -140,6 +189,13 @@ local function Schema:type_name(descriptor: reflect.Type, hint: string,
   when is_foreign_array{elem_descriptor, len} then
     require_foreign_array(len)
     return self:array(elem_descriptor, hint .. "_CArray", false, depth), false
+  when is_owned_foreign_array(arr_t) then
+    const packed? = schema_packed_type(arr_t.elem_descriptor, false)
+    if packed == nil then raise "protobuf: unsupported field type" end
+    require_depth(depth + 1)
+    const name = hint .. "_OwnedCArray"
+    self.output:write("message " .. name .. " {\n  repeated " .. packed .. " items = 1;\n}\n\n")
+    return name, false
   when is_foreign_struct(structure) then
     require_struct(structure)
     const name = hint .. "_Struct"

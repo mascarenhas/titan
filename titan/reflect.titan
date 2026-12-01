@@ -430,7 +430,7 @@ union Type
   is_foreign_array(elem_descriptor: Type, len: value, quals: const { string })
   is_foreign_struct(ForeignStructType)
   is_foreign_union(ForeignUnionType)
-  is_foreign_typedef(name: string, target_descriptor: Type, quals: const { string })
+  is_foreign_typedef(name: string, target_descriptor: Type, quals: const { string }, origin: string?)
 end
 
 --- A registered public record, union, or Interface descriptor.
@@ -952,7 +952,8 @@ local function init_hydration_env()
     const t = Type.is_foreign_typedef{
       name = name,
       target_descriptor = target,
-      quals = to_array(quals)
+      quals = to_array(quals),
+      origin = origin
     }
     seen_ctypes[foreign_declaration_key("typedef", origin, name)] = t
     return t

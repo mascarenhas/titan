@@ -384,11 +384,13 @@ local function decode_union(message: Message, descriptor: reflect.UnionType,
   return descriptor:construct(variant.tag, frozen)
 end
 
--- Elements decode in wire order, and every constness flag occurrence is
--- validated in that same walk. The linear result lets a const caller freeze it.
+-- Elements decode in wire order, accepting legacy slot-1 messages, packed
+-- scalar fields, and proto3 unpacked scalar occurrences, while validating
+-- every constness flag occurrence in wire order.
 local function decode_array_entries(message: Message, element: reflect.Type,
                                     depth: integer): {value}
   const entries: {value} = {}
+  const ak = scalar_array_kind(element)
   local count = 0
   for index = 1, message.count do
     const field = message:entry(index)
@@ -405,6 +407,87 @@ local function decode_array_entries(message: Message, element: reflect.Type,
     elseif field.number == 2 then
       require_wire(field, 0)
       if field.bits ~= 0 and field.bits ~= 1 then raise "protobuf: invalid boolean" end
+    elseif (ak == 0 and (field.number == 3 or field.number == 4 or field.number == 5))
+        or (ak >= 1 and field.number == 3) then
+      local ek = ak
+      if ak == 0 then
+        if field.number == 3 then ek = 1
+        elseif field.number == 4 then ek = 2
+        else ek = 3 end
+      end
+      if ek == 1 then
+        if field.wire == 0 then
+          trace_index(count + 1)
+          require_depth(depth + 1)
+          if field.bits ~= 0 and field.bits ~= 1 then raise "protobuf: invalid boolean" end
+          count = count + 1
+          entries[count] = field.bits == 1
+          trace_leave()
+        else
+          require_wire(field, 2)
+          if field.length > 0 then
+            trace_index(count + 1)
+            require_depth(depth + 1)
+            trace_leave()
+            const reader = WireReader(message.base, field.offset + field.length, field.offset)
+            while reader.position < reader.limit do
+              count = count + 1
+              if codec_trace ~= nil then trace_index(count) end
+              const bits = reader:varint()
+              if bits ~= 0 and bits ~= 1 then raise "protobuf: invalid boolean" end
+              entries[count] = bits == 1
+              if codec_trace ~= nil then trace_leave() end
+            end
+          end
+        end
+      elseif ek == 2 then
+        if field.wire == 0 then
+          trace_index(count + 1)
+          require_depth(depth + 1)
+          count = count + 1
+          entries[count] = unzigzag(field.bits)
+          trace_leave()
+        else
+          require_wire(field, 2)
+          if field.length > 0 then
+            trace_index(count + 1)
+            require_depth(depth + 1)
+            trace_leave()
+            const reader = WireReader(message.base, field.offset + field.length, field.offset)
+            while reader.position < reader.limit do
+              count = count + 1
+              if codec_trace ~= nil then trace_index(count) end
+              entries[count] = unzigzag(reader:varint())
+              if codec_trace ~= nil then trace_leave() end
+            end
+          end
+        end
+      else
+        if field.wire == 1 then
+          trace_index(count + 1)
+          require_depth(depth + 1)
+          count = count + 1
+          entries[count] = ffi.titan_protobuf_read_double(
+              message.base, field.offset as foreign size_t)
+          trace_leave()
+        else
+          require_wire(field, 2)
+          if (field.length % 8) ~= 0 then raise "protobuf: truncated field" end
+          if field.length > 0 then
+            trace_index(count + 1)
+            require_depth(depth + 1)
+            trace_leave()
+            local off = field.offset
+            const ending = field.offset + field.length
+            while off < ending do
+              count = count + 1
+              entries[count] = ffi.titan_protobuf_read_double(
+                  message.base, off as foreign size_t)
+              off = off + 8
+            end
+          end
+        end
+      end
     end
   end
   return entries
@@ -439,6 +522,7 @@ local function decode_foreign_array(message: Message, element: reflect.Type,
                                      depth: integer): value
   require_depth(depth)
   const entries: {value} = {}
+  local wf, is_signed, _is_bool, bits, spelling = c_scalar_wire_info(element)
   local count = 0
   for index = 1, message.count do
     const field = message:entry(index)
@@ -450,10 +534,353 @@ local function decode_foreign_array(message: Message, element: reflect.Type,
           message.base, field.offset, field.length, message.holder, message.context)
       entries[count] = decode_field(slot, 1, element, depth + 1)
       trace_leave()
+    elseif field.number == 3 and wf ~= 0 then
+      if wf == 1 or wf == 2 then
+        if field.wire == 0 then
+          trace_index(count + 1)
+          require_depth(depth + 1)
+          count = count + 1
+          entries[count] = check_decoded_c_integer(field.bits, wf, spelling, is_signed, bits)
+          trace_leave()
+        else
+          require_wire(field, 2)
+          if field.length > 0 then
+            trace_index(count + 1)
+            require_depth(depth + 1)
+            trace_leave()
+            const reader = WireReader(message.base, field.offset + field.length, field.offset)
+            while reader.position < reader.limit do
+              count = count + 1
+              if codec_trace ~= nil then trace_index(count) end
+              entries[count] = check_decoded_c_integer(
+                  reader:varint(), wf, spelling, is_signed, bits)
+              if codec_trace ~= nil then trace_leave() end
+            end
+          end
+        end
+      elseif wf == 3 then
+        if field.wire == 5 then
+          trace_index(count + 1)
+          require_depth(depth + 1)
+          count = count + 1
+          entries[count] = read_float32(message.base, field.offset)
+          trace_leave()
+        else
+          require_wire(field, 2)
+          if (field.length % 4) ~= 0 then raise "protobuf: truncated field" end
+          if field.length > 0 then
+            trace_index(count + 1)
+            require_depth(depth + 1)
+            trace_leave()
+            local off = field.offset
+            const ending = field.offset + field.length
+            while off < ending do
+              count = count + 1
+              entries[count] = read_float32(message.base, off)
+              off = off + 4
+            end
+          end
+        end
+      else
+        if field.wire == 1 then
+          trace_index(count + 1)
+          require_depth(depth + 1)
+          count = count + 1
+          entries[count] = ffi.titan_protobuf_read_double(
+              message.base, field.offset as foreign size_t)
+          trace_leave()
+        else
+          require_wire(field, 2)
+          if (field.length % 8) ~= 0 then raise "protobuf: truncated field" end
+          if field.length > 0 then
+            trace_index(count + 1)
+            require_depth(depth + 1)
+            trace_leave()
+            local off = field.offset
+            const ending = field.offset + field.length
+            while off < ending do
+              count = count + 1
+              entries[count] = ffi.titan_protobuf_read_double(
+                  message.base, off as foreign size_t)
+              off = off + 8
+            end
+          end
+        end
+      end
     end
   end
   const frozen = entries as const {value}
   return frozen
+end
+
+local function decode_owned_foreign_array_static(
+    base: foreign const *uint8_t, offset: integer, length: integer,
+    element: reflect.Type, depth: integer): value
+  require_depth(depth)
+  local wf, is_signed, is_bool, bits, spelling = c_scalar_wire_info(element)
+  if wf == 0 then raise "protobuf: unsupported field type" end
+  local surface_elem = element
+  for _ = 1, 128 do
+    case surface_elem
+    when is_foreign_named(named) then surface_elem = named:resolve()
+    else break
+    end
+  end
+  local mt: foreign *Table = nil
+  local elem_size = 0
+  case surface_elem
+  when is_foreign_typedef{name, origin} then
+    const key = (origin ~= nil and origin ~= "")
+        and ("Titan owned C owned " .. origin .. "." .. name .. "[] metatable")
+        or ("Titan owned C owned " .. name .. "[] metatable")
+    mt = ffi.titan_registry_lookup_owned_mt(L, key, #key as foreign size_t)
+    if mt == nil then raise "protobuf: unknown owned foreign array type" end
+    const dst_meta? = parse_owned_mt_meta(mt)
+    if dst_meta == nil then raise "protobuf: incompatible owned foreign array type" end
+    elem_size = dst_meta.elem_size
+    is_signed = dst_meta.is_signed
+    is_bool = dst_meta.is_bool
+    bits = dst_meta.bits
+  else
+    const surface = is_bool and "bool" or spelling
+    const builtin = ffi.titan_owned_find_builtin(surface, #surface as foreign size_t)
+    if builtin == nil then raise "protobuf: unsupported field type" end
+    mt = ffi.titan_owned_builtin_metatable(L, builtin)
+    elem_size = builtin.elem_size as integer
+    is_signed = builtin.is_signed ~= 0
+    is_bool = builtin.is_bool ~= 0
+    bits = elem_size * (ffi.CHAR_BIT as integer)
+  end
+  if codec_trace ~= nil and depth >= ffi.TITAN_CODEC_DEPTH_LIMIT then
+    trace_index(1)
+    defer trace_leave()
+  end
+  local out: foreign TValue = nil
+  ffi.titan_codec_push_owned_decode_result(L, base + offset, length as foreign size_t,
+      mt, wf as foreign int, (is_signed and 1 or 0) as foreign int,
+      (is_bool and 1 or 0) as foreign int, bits as foreign int,
+      elem_size as foreign size_t, depth as foreign int, out)
+  return out as value
+end
+
+local function validate_owned_c_type_info(
+    base: foreign const *uint8_t, offset: integer, length: integer):
+    (string, string, const {OwnedCTypedefHop}, integer)
+  if length > 1024 then raise "protobuf: invalid owned foreign array type" end
+  const msg = read_message_slice(base, offset, length, nil, nil)
+  local module = ""
+  const mod_field = msg:last(1)
+  if mod_field ~= nil then
+    require_wire(mod_field, 2)
+    module = slice_to_string(msg.base, mod_field.offset, mod_field.length)
+    if #module > 512 or not has_no_nul(module) then
+      raise "protobuf: invalid owned foreign array type"
+    end
+  end
+  local builtin = ""
+  const builtin_field = msg:last(2)
+  if builtin_field ~= nil then
+    require_wire(builtin_field, 2)
+    builtin = slice_to_string(msg.base, builtin_field.offset, builtin_field.length)
+    if #builtin > 32 or not has_no_nul(builtin) then
+      raise "protobuf: invalid owned foreign array type"
+    end
+  end
+  const typedefs: {OwnedCTypedefHop} = {}
+  for index = 1, msg.count do
+    const field = msg:entry(index)
+    if field.number == 3 then
+      require_wire(field, 2)
+      if #typedefs >= 16 then raise "protobuf: invalid owned foreign array type" end
+      const tmsg = read_message_slice(msg.base, field.offset, field.length, nil, nil)
+      const nf = tmsg:last(1)
+      if nf == nil then raise "protobuf: invalid owned foreign array type" end
+      require_wire(nf, 2)
+      const tname = slice_to_string(tmsg.base, nf.offset, nf.length)
+      if not is_c_identifier(tname) then
+        raise "protobuf: invalid owned foreign array type"
+      end
+      const quals: {string} = {}
+      for qi = 1, tmsg.count do
+        const qf = tmsg:entry(qi)
+        if qf.number == 2 then
+          require_wire(qf, 2)
+          quals[#quals + 1] = slice_to_string(tmsg.base, qf.offset, qf.length)
+        end
+      end
+      const frozen_quals = quals as const {string}
+      if quals_bitmask(frozen_quals) < 0 then
+        raise "protobuf: invalid owned foreign array type"
+      end
+      local origin = ""
+      const of = tmsg:last(3)
+      if of ~= nil then
+        require_wire(of, 2)
+        origin = slice_to_string(tmsg.base, of.offset, of.length)
+      end
+      if #origin > 512 or not has_no_nul(origin) then
+        raise "protobuf: invalid owned foreign array type"
+      end
+      if #typedefs == 0 and #origin == 0 then
+        raise "protobuf: invalid owned foreign array type"
+      end
+      typedefs[#typedefs + 1] = OwnedCTypedefHop(tname, frozen_quals, origin)
+    end
+  end
+  const wf_field = msg:last(4)
+  if wf_field == nil then raise "protobuf: invalid owned foreign array type" end
+  require_wire(wf_field, 0)
+  const wf: integer = wf_field.bits
+  if wf < 1 or wf > 4 then raise "protobuf: invalid owned foreign array type" end
+  if builtin ~= "" then
+    if #typedefs > 0 or #module > 0 then
+      raise "protobuf: invalid owned foreign array type"
+    end
+  else
+    if #typedefs == 0 or #module == 0 then
+      raise "protobuf: invalid owned foreign array type"
+    end
+  end
+  return module, builtin, typedefs as const {OwnedCTypedefHop}, wf
+end
+
+local function validate_owned_c_data_wire(
+    base: foreign const *uint8_t, offset: integer, length: integer,
+    wire_family: integer, depth: integer)
+  require_depth(depth)
+  const msg = read_message_slice(base, offset, length, nil, nil)
+  const scalar_wire = wire_family == 3 and 5 or (wire_family == 4 and 1 or 0)
+  local total = 0
+  for index = 1, msg.count do
+    const field = msg:entry(index)
+    if field.number == 1 then
+      if field.wire == 2 then
+        if field.length > 0 then
+          const flen: integer = field.length
+          if wire_family == 3 then
+            if (flen % 4) ~= 0 then raise "protobuf: truncated field" end
+            total = total + (flen // 4)
+          elseif wire_family == 4 then
+            if (flen % 8) ~= 0 then raise "protobuf: truncated field" end
+            total = total + (flen // 8)
+          else
+            total = total + (ffi.titan_codec_validate_packed_varints(
+                L, msg.base + field.offset, field.length as foreign size_t) as integer)
+          end
+        end
+      elseif field.wire == scalar_wire then
+        total = total + 1
+      else
+        raise "protobuf: unexpected wire type"
+      end
+    end
+  end
+  if total > 0 then require_depth(depth + 1) end
+end
+
+local function validate_owned_foreign_array_slices(
+    type_base: foreign const *uint8_t, type_off: integer, type_len: integer,
+    data_base: foreign const *uint8_t, data_off: integer, data_len: integer,
+    depth: integer)
+  local _, builtin, _, wf = validate_owned_c_type_info(type_base, type_off, type_len)
+  if builtin ~= "" then
+    const b = ffi.titan_owned_find_builtin(builtin, #builtin as foreign size_t)
+    if b == nil then raise "protobuf: unknown owned foreign array type" end
+    if b.is_float ~= 0 then
+      if (b.elem_size == 4 and wf ~= 3) or (b.elem_size == 8 and wf ~= 4) then
+        raise "protobuf: incompatible owned foreign array type"
+      end
+    elseif wf ~= 1 and wf ~= 2 then
+      raise "protobuf: incompatible owned foreign array type"
+    end
+  end
+  validate_owned_c_data_wire(data_base, data_off, data_len, wf, depth)
+end
+
+local function decode_owned_foreign_array_dynamic_slices(
+    type_base: foreign const *uint8_t, type_off: integer, type_len: integer,
+    data_base: foreign const *uint8_t, data_off: integer, data_len: integer,
+    allow_load: boolean, depth: integer): value
+  require_depth(depth)
+  local module, builtin, typedefs, wf =
+      validate_owned_c_type_info(type_base, type_off, type_len)
+  local mt: foreign *Table = nil
+  local dst_signed = false
+  local dst_bool = false
+  local dst_bits = 0
+  local dst_elem_size = 0
+  if builtin ~= "" then
+    const b = ffi.titan_owned_find_builtin(builtin, #builtin as foreign size_t)
+    if b == nil then raise "protobuf: unknown owned foreign array type" end
+    if b.is_float ~= 0 then
+      if (b.elem_size == 4 and wf ~= 3) or (b.elem_size == 8 and wf ~= 4) then
+        raise "protobuf: incompatible owned foreign array type"
+      end
+    elseif wf ~= 1 and wf ~= 2 then
+      raise "protobuf: incompatible owned foreign array type"
+    end
+    mt = ffi.titan_owned_builtin_metatable(L, b)
+    dst_signed = b.is_signed ~= 0
+    dst_bool = b.is_bool ~= 0
+    dst_elem_size = b.elem_size as integer
+    dst_bits = dst_elem_size * (ffi.CHAR_BIT as integer)
+  else
+    const key = "Titan owned C owned " .. typedefs[1].origin .. "."
+        .. typedefs[1].name .. "[] metatable"
+    mt = ffi.titan_registry_lookup_owned_mt(L, key, #key as foreign size_t)
+    if mt == nil and allow_load and nominal_loader ~= nil and codec_trace == nil then
+      nominal_loader(module, "")
+      mt = ffi.titan_registry_lookup_owned_mt(L, key, #key as foreign size_t)
+    end
+    if mt == nil then raise "protobuf: unknown owned foreign array type" end
+    const dst_meta? = parse_owned_mt_meta(mt)
+    if dst_meta == nil then raise "protobuf: incompatible owned foreign array type" end
+    if #dst_meta.typedefs ~= #typedefs then
+      raise "protobuf: incompatible owned foreign array type"
+    end
+    for i = 1, #typedefs do
+      const dh = dst_meta.typedefs[i]
+      const wh = typedefs[i]
+      if dh.name ~= wh.name or dh.origin ~= wh.origin
+          or quals_bitmask(dh.quals) ~= quals_bitmask(wh.quals) then
+        raise "protobuf: incompatible owned foreign array type"
+      end
+    end
+    if wf == 1 or wf == 2 then
+      if dst_meta.wire_family ~= 1 and dst_meta.wire_family ~= 2 then
+        raise "protobuf: incompatible owned foreign array type"
+      end
+    elseif wf == 3 then
+      if dst_meta.wire_family ~= 3 or dst_meta.elem_size ~= 4 then
+        raise "protobuf: incompatible owned foreign array type"
+      end
+    else
+      if dst_meta.wire_family ~= 4 or dst_meta.elem_size ~= 8 then
+        raise "protobuf: incompatible owned foreign array type"
+      end
+    end
+    dst_signed = dst_meta.is_signed
+    dst_bool = dst_meta.is_bool
+    dst_bits = dst_meta.bits
+    dst_elem_size = dst_meta.elem_size
+  end
+  local out: foreign TValue = nil
+  ffi.titan_codec_push_owned_decode_result(L, data_base + data_off,
+      data_len as foreign size_t, mt, wf as foreign int,
+      (dst_signed and 1 or 0) as foreign int,
+      (dst_bool and 1 or 0) as foreign int,
+      dst_bits as foreign int, dst_elem_size as foreign size_t,
+      depth as foreign int, out)
+  return out as value
+end
+
+local function decode_dynamic_owned_foreign_array(message: Message,
+    depth: integer): value
+  if message:last(1) == nil then raise "protobuf: missing required field 1" end
+  local tbase, toff, tlen, _? = message:merged_slice(1)
+  local dbase, doff, dlen, _? = message:merged_slice(2)
+  return decode_owned_foreign_array_dynamic_slices(
+      tbase, toff, tlen, dbase, doff, dlen, message.context ~= nil, depth)
 end
 
 local function decode_foreign_struct(message: Message,
@@ -479,6 +906,20 @@ end
 local function Message:array_field(number: integer,
     constness: reflect.ArrayTypeConstness, element: reflect.Type,
     depth: integer): value
+  if codec_trace == nil then
+    const ak = scalar_array_kind(element)
+    if ak >= 0 then
+      local base, offset, length, _? = self:merged_slice(number)
+      local out: foreign TValue = nil
+      local holder_arr: foreign TValue = value_array_holder as value
+      if ffi.titan_codec_try_get_packed_array_value(L, base + offset,
+          length as foreign size_t, ak as foreign int,
+          array_constness_code(constness) as foreign int,
+          holder_arr, depth as foreign int, out) ~= 0 then
+        return out as value
+      end
+    end
+  end
   return decode_array(self:merged_message(number), constness, element, depth)
 end
 
@@ -605,6 +1046,9 @@ local function Message:other_field(number: integer,
   when is_foreign_array{elem_descriptor, len} then
     require_foreign_array(len)
     return decode_foreign_array(self:merged_message(number), elem_descriptor, depth)
+  when is_owned_foreign_array(arr_t) then
+    local base, offset, length, _? = self:merged_slice(number)
+    return decode_owned_foreign_array_static(base, offset, length, arr_t.elem_descriptor, depth)
   else raise "protobuf: unsupported field type"
   end
 end
@@ -658,7 +1102,7 @@ local function Message:dynamic_arm(): integer
   local selected = 0
   for index = 1, self.count do
     const number: integer = self:entry(index).number
-    if number >= 1 and number <= 6 then selected = number end
+    if number >= 1 and number <= 7 then selected = number end
   end
   return selected
 end
@@ -679,6 +1123,20 @@ local function decode_dynamic(message: Message, depth: integer): value
     return message:dynamic_scalar(selected, depth)
   elseif selected == 5 then
     return decode_dynamic_nominal(message:merged_message(5), depth)
+  elseif selected == 7 then
+    if message.context is PortableCodec then
+      raise "protobuf: owned foreign array is not portable"
+    end
+    return decode_dynamic_owned_foreign_array(message:merged_message(7), depth)
+  end
+  if codec_trace == nil then
+    local base, offset, length, _? = message:merged_slice(6)
+    local out: foreign TValue = nil
+    local holder_arr: foreign TValue = value_array_holder as value
+    if ffi.titan_codec_try_get_packed_array_value(L, base + offset,
+        length as foreign size_t, 0, 2, holder_arr, depth as foreign int, out) ~= 0 then
+      return out as value
+    end
   end
   return decode_array(message:merged_message(6), dynamic_constness, dynamic_value, depth)
 end
@@ -836,9 +1294,12 @@ local function transcode_load_nominal(module: string, name: string): reflect.Nom
   return found
 end
 
+-- Validate packed/unpacked scalar array fields during Phase 1 cross-worker
+-- transcoding before any resource claim, preserving raw packed slices.
 local function transcode_array_wire(message: Message, element: reflect.Type,
     depth: integer, translate: ClosureEntryTranslator, to_wire: boolean): (string, boolean)
   require_depth(depth)
+  const ak = scalar_array_kind(element)
   local changed = false
   const slot_updates: {integer: string} = {}
   for index = 1, message.count do
@@ -858,6 +1319,46 @@ local function transcode_array_wire(message: Message, element: reflect.Type,
     elseif field.number == 2 then
       require_wire(field, 0)
       if field.bits ~= 0 and field.bits ~= 1 then raise "protobuf: invalid boolean" end
+    elseif (ak == 0 and (field.number == 3 or field.number == 4 or field.number == 5))
+        or (ak >= 1 and field.number == 3) then
+      local ek = ak
+      if ak == 0 then
+        if field.number == 3 then ek = 1
+        elseif field.number == 4 then ek = 2
+        else ek = 3 end
+      end
+      if ek == 1 then
+        if field.wire == 0 then
+          require_depth(depth + 1)
+          if field.bits ~= 0 and field.bits ~= 1 then raise "protobuf: invalid boolean" end
+        else
+          require_wire(field, 2)
+          if field.length > 0 then
+            require_depth(depth + 1)
+            ffi.titan_codec_validate_packed_bools(
+                L, message.base + field.offset, field.length as foreign size_t)
+          end
+        end
+      elseif ek == 2 then
+        if field.wire == 0 then
+          require_depth(depth + 1)
+        else
+          require_wire(field, 2)
+          if field.length > 0 then
+            require_depth(depth + 1)
+            ffi.titan_codec_validate_packed_varints(
+                L, message.base + field.offset, field.length as foreign size_t)
+          end
+        end
+      else
+        if field.wire == 1 then
+          require_depth(depth + 1)
+        else
+          require_wire(field, 2)
+          if (field.length % 8) ~= 0 then raise "protobuf: truncated field" end
+          if field.length > 0 then require_depth(depth + 1) end
+        end
+      end
     end
   end
   if not changed then return "", false end
@@ -867,6 +1368,8 @@ end
 local function transcode_foreign_array_wire(message: Message, element: reflect.Type,
     depth: integer, translate: ClosureEntryTranslator, to_wire: boolean): (string, boolean)
   require_depth(depth)
+  local wf, _, _, _, _ = c_scalar_wire_info(element)
+  const scalar_wire = wf == 3 and 5 or (wf == 4 and 1 or 0)
   for index = 1, message.count do
     const field = message:entry(index)
     if field.number == 1 then
@@ -874,6 +1377,24 @@ local function transcode_foreign_array_wire(message: Message, element: reflect.T
       const slot = read_message_slice(
           message.base, field.offset, field.length, message.holder, nil)
       transcode_field_wire(slot, 1, element, depth + 1, translate, to_wire)
+    elseif field.number == 3 and wf ~= 0 then
+      if field.wire == 2 then
+        if field.length > 0 then
+          require_depth(depth + 1)
+          if wf == 3 then
+            if (field.length % 4) ~= 0 then raise "protobuf: truncated field" end
+          elseif wf == 4 then
+            if (field.length % 8) ~= 0 then raise "protobuf: truncated field" end
+          else
+            ffi.titan_codec_validate_packed_varints(
+                L, message.base + field.offset, field.length as foreign size_t)
+          end
+        end
+      elseif field.wire == scalar_wire then
+        require_depth(depth + 1)
+      else
+        raise "protobuf: unexpected wire type"
+      end
     end
   end
   return "", false
@@ -897,7 +1418,7 @@ local function transcode_value_wire(message: Message, depth: integer,
   local switched = false
   for index = 1, message.count do
     const number: integer = message:entry(index).number
-    if number >= 1 and number <= 6 then
+    if number >= 1 and number <= 7 then
       if selected ~= 0 and selected ~= number then switched = true end
       selected = number
     end
@@ -939,6 +1460,15 @@ local function transcode_value_wire(message: Message, depth: integer,
     end
     local base, offset, length, _? = message:merged_slice(5)
     return wrap_single_bytes_field(5, slice_to_string(base, offset, length)), true
+  elseif selected == 7 then
+    const owned_msg = message:merged_message(7)
+    if owned_msg:last(1) == nil then raise "protobuf: missing required field 1" end
+    local tbase, toff, tlen, _? = owned_msg:merged_slice(1)
+    local dbase, doff, dlen, _? = owned_msg:merged_slice(2)
+    validate_owned_foreign_array_slices(tbase, toff, tlen, dbase, doff, dlen, depth)
+    if not switched then return "", false end
+    local base, offset, length, _? = message:merged_slice(7)
+    return wrap_single_bytes_field(7, slice_to_string(base, offset, length)), true
   else
     const arr_msg = message:merged_message(6)
     local new_arr, arr_changed =
@@ -959,7 +1489,7 @@ local function transcode_transfer_value_wire(
   require_depth(depth)
   check_message_size(length)
   const message = read_message_slice(base, offset, length, holder, nil)
-  local selected, vbase, voff, vlen, vholder?, saw_other = message:select_union_variant(12)
+  local selected, vbase, voff, vlen, vholder?, saw_other = message:select_union_variant(14)
   if selected == 6 or selected == 7 or selected == 8 then
     raise TRANSCODE_PROCESS_LOCAL_ERROR
   end
@@ -1016,12 +1546,33 @@ local function transcode_transfer_value_wire(
         data, 0, #data, data, capture_count, depth + 1, translate, to_wire)
     return wrap_transfer_triple(
         11, module, nil, target_bits, data_changed and new_data or data), true
-  else
+  elseif selected == 12 then
     const module = parts:required_bytes(1)
     const name = parts:required_bytes(2)
     const payload = parts:required_bytes(3)
     if not saw_other then return "", false end
     return wrap_transfer_triple(12, module, name, 0, payload), true
+  elseif selected == 13 then
+    const data = parts:required_bytes(1)
+    const arr_msg = read_message_slice(data, 0, #data, data, nil)
+    local new_arr, arr_changed = transcode_array_wire(
+        arr_msg, dynamic_value, depth + 1, translate, to_wire)
+    if not arr_changed and not saw_other then return "", false end
+    return wrap_single_bytes_field(13,
+        wrap_single_bytes_field(1, arr_changed and new_arr or data)), true
+  else
+    const type_data = parts:required_bytes(1)
+    const data = parts:required_bytes(2)
+    validate_owned_foreign_array_slices(type_data, 0, #type_data, data, 0, #data, depth + 1)
+    if not saw_other then return "", false end
+    const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+    ffi.titan_protobuf_buf_init_heap(buf, 0)
+    defer ffi.titan_protobuf_buf_free_heap(buf)
+    const mark = begin_nested(buf, 14)
+    write_bytes(buf, 1, type_data)
+    write_bytes(buf, 2, data)
+    end_nested(buf, mark)
+    return buffer_to_string(buf), true
   end
 end
 
@@ -1100,6 +1651,12 @@ local function transcode_field_wire(message: Message, number: integer,
     require_foreign_array(len)
     return transcode_foreign_array_wire(
         message:merged_message(number), elem_descriptor, depth, translate, to_wire)
+  when is_owned_foreign_array(arr_t) then
+    local wf, _, _, _, _ = c_scalar_wire_info(arr_t.elem_descriptor)
+    if wf == 0 then raise "protobuf: unsupported field type" end
+    local base, offset, length, _? = message:merged_slice(number)
+    validate_owned_c_data_wire(base, offset, length, wf, depth)
+    return "", false
   else
     transcode_scalar_field(field, resolved)
     return "", false
@@ -1196,11 +1753,15 @@ local function transcode_closure_wire(
       if field.bits ~= 0 and field.bits ~= 1 then raise "protobuf: invalid boolean" end
     end
   end
+  -- Validate was_policy ({boolean}) across legacy items=1, packed=3 (wire 2),
+  -- and proto3 unpacked field 3 (wire 0), rejecting nil holes and requiring
+  -- exact capture_count before any resource claim (#24 erratum 1).
   local was_count = 0
   for index = 1, was_msg.count do
     const field = was_msg:entry(index)
     if field.number == 1 then
       require_wire(field, 2)
+      require_depth(depth + 1)
       was_count = was_count + 1
       const slot = read_message_slice(
           was_msg.base, field.offset, field.length, was_msg.holder, nil)
@@ -1211,6 +1772,19 @@ local function transcode_closure_wire(
     elseif field.number == 2 then
       require_wire(field, 0)
       if field.bits ~= 0 and field.bits ~= 1 then raise "protobuf: invalid boolean" end
+    elseif field.number == 3 then
+      if field.wire == 0 then
+        require_depth(depth + 1)
+        if field.bits ~= 0 and field.bits ~= 1 then raise "protobuf: invalid boolean" end
+        was_count = was_count + 1
+      else
+        require_wire(field, 2)
+        if field.length > 0 then
+          require_depth(depth + 1)
+          was_count = was_count + (ffi.titan_codec_validate_packed_bools(
+              L, was_msg.base + field.offset, field.length as foreign size_t) as integer)
+        end
+      end
     end
   end
   if policy_count ~= capture_count or was_count ~= capture_count then

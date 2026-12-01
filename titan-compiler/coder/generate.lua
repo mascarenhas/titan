@@ -104,6 +104,161 @@ function coder._assert_erased_boundary(ast)
     walk(types.registry, "active type registry", false)
 end
 
+-- Extract the underlying C primitive spelling for `sizeof(...)` ONLY for
+-- counted owned arrays (`count == true`) over supported complete primitive
+-- pointees (CInteger 1..64 bits or CFloat "float"|"double"). Returns nil for
+-- owned pointers, incomplete types, aggregates, functions, long double, or >64-bit ints.
+local function owned_primitive_sizeof_ctype(tag)
+    if type(tag) ~= "string" then return nil end
+    local inner = tag:match("^COwned%((.+),true%)$")
+    if not inner then return nil end
+    local cur = inner
+    for _ = 1, 64 do
+        if cur:sub(1, 9) == "CTypedef(" then
+            local pos = 10
+            if cur:sub(pos, pos) ~= '"' then return nil end
+            pos = pos + 1
+            while pos <= #cur do
+                local ch = cur:sub(pos, pos)
+                if ch == "\\" then
+                    pos = pos + 2
+                elseif ch == '"' then
+                    pos = pos + 1
+                    break
+                else
+                    pos = pos + 1
+                end
+            end
+            if cur:sub(pos, pos) ~= "," then return nil end
+            pos = pos + 1
+            local target_start = pos
+            local depth = 0
+            local in_str = false
+            while pos <= #cur do
+                local ch = cur:sub(pos, pos)
+                if in_str then
+                    if ch == "\\" then
+                        pos = pos + 2
+                    elseif ch == '"' then
+                        in_str = false
+                        pos = pos + 1
+                    else
+                        pos = pos + 1
+                    end
+                else
+                    if ch == '"' then
+                        in_str = true
+                        pos = pos + 1
+                    elseif ch == "(" or ch == "{" then
+                        depth = depth + 1
+                        pos = pos + 1
+                    elseif ch == ")" or ch == "}" then
+                        depth = depth - 1
+                        pos = pos + 1
+                    elseif ch == "," and depth == 0 then
+                        break
+                    else
+                        pos = pos + 1
+                    end
+                end
+            end
+            if cur:sub(pos, pos) ~= "," then return nil end
+            cur = cur:sub(target_start, pos - 1)
+        else
+            break
+        end
+    end
+    local int_spelling, signed_str, _, bits_str =
+        cur:match('^CInteger%("([^"]+)",(%a+),(%d+),(%d+)%)$')
+    if int_spelling and (signed_str == "true" or signed_str == "false") then
+        local bits = tonumber(bits_str)
+        if bits and bits >= 1 and bits <= 64 then
+            return int_spelling
+        end
+        return nil
+    end
+    local float_spelling = cur:match('^CFloat%("([^"]+)"%)$')
+    if float_spelling == "float" or float_spelling == "double" then
+        return float_spelling
+    end
+    return nil
+end
+
+local function sorted_string_keys(tbl)
+    local keys = {}
+    if not tbl then return keys end
+    for k in pairs(tbl) do
+        if type(k) == "string" then keys[#keys + 1] = k end
+    end
+    table.sort(keys, util.bytewise_less)
+    return keys
+end
+
+local function register_reachable_owned_c_arrays(ctx, ast)
+    local seen = {}
+    local function visit(t)
+        if type(t) ~= "table" or seen[t] then return end
+        seen[t] = true
+        local tag = rawget(t, "_tag")
+        if tag == "Type.COwned" then
+            if t.count then
+                owned_c_metatable(ctx, t)
+            end
+            return
+        elseif tag == "Type.Option" then
+            visit(t.base)
+        elseif tag == "Type.Array" then
+            visit(t.elem)
+        elseif tag == "Type.Map" then
+            visit(t.keys)
+            visit(t.values)
+        elseif tag == "Type.Function" or tag == "Type.Method" or tag == "Type.StaticMethod" then
+            for _, p in ipairs(t.params or {}) do visit(p) end
+            for _, r in ipairs(t.rettypes or {}) do visit(r) end
+            if t.varargtype then visit(t.varargtype) end
+            if t.flexrettype then visit(t.flexrettype) end
+        elseif tag == "Type.Record" then
+            for _, f in ipairs(t.fields or {}) do visit(f.type) end
+            for _, name in ipairs(sorted_string_keys(t.functions)) do
+                visit(t.functions[name])
+            end
+            for _, name in ipairs(sorted_string_keys(t.methods)) do
+                visit(t.methods[name])
+            end
+        elseif tag == "Type.Union" then
+            for _, v in ipairs(t.variants or {}) do
+                for _, p in ipairs(v.parts or {}) do visit(p.type) end
+            end
+            for _, name in ipairs(sorted_string_keys(t.functions)) do
+                visit(t.functions[name])
+            end
+            for _, name in ipairs(sorted_string_keys(t.methods)) do
+                visit(t.methods[name])
+            end
+        elseif tag == "Type.Interface" then
+            for _, f in ipairs(t.fields or {}) do visit(f.type) end
+            for _, name in ipairs(sorted_string_keys(t.methods)) do
+                visit(t.methods[name])
+            end
+        elseif tag == "Type.Module" then
+            for _, name in ipairs(sorted_string_keys(t.members)) do
+                visit(t.members[name])
+            end
+            for _, name in ipairs(sorted_string_keys(t.type_members)) do
+                visit(t.type_members[name])
+            end
+        elseif tag == "Type.ModuleMember" or tag == "Type.ModuleVariable" then
+            visit(t.type)
+        end
+    end
+    if ast._type then visit(ast._type) end
+    for _, node in ipairs(ast) do
+        if not node._ignore and node._type then
+            visit(node._type)
+        end
+    end
+end
+
 -- Source-defined foreign helpers normally live inline in source headers.
 -- Coverage-tree modules use one producer body even when unselected, keeping
 -- incremental callers stable as the instrumentation selection changes.
@@ -350,6 +505,7 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
             end
         end
     end
+    register_reachable_owned_c_arrays(initctx, ast)
 
     -- Create each nominal's static-namespace table (what `m.Rec`/`m.Union`
     -- returns) before statics run, then expose public nominals as read-only
@@ -972,6 +1128,26 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
     end
     for _, key in ipairs(coder._sorted_keys(tlcontext.owned_c_metatables)) do
         local entry = tlcontext.owned_c_metatables[key]
+        local elem_ctype = owned_primitive_sizeof_ctype(entry.tag)
+        local set_payload = ""
+        local check_payload = ""
+        if elem_ctype then
+            set_payload = render([[
+                lua_pushinteger(L, (lua_Integer)sizeof($ELEM_CTYPE));
+                lua_rawsetp(L, -2, TITAN_MT_PAYLOAD);
+            ]], { ELEM_CTYPE = elem_ctype })
+            check_payload = render([[
+                {
+                    int _ptag = lua_rawgetp(L, -1, TITAN_MT_PAYLOAD);
+                    if (_ptag != LUA_TNUMBER || !lua_isinteger(L, -1) ||
+                        ivalue(s2v(L->top.p - 1)) != (lua_Integer)sizeof($ELEM_CTYPE)) {
+                        luaL_error(L,
+                            "invalid Titan owned C metatable registry entry");
+                    }
+                    lua_pop(L, 1);
+                }
+            ]], { ELEM_CTYPE = elem_ctype })
+        end
         table.insert(initrecs, render([[
             luaL_getmetatable(L, $NAME);
             if (lua_isnil(L, -1)) {
@@ -983,6 +1159,9 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
                 lua_setfield(L, -2, "__name");
                 lua_pushliteral(L, $TAG);
                 lua_rawsetp(L, -2, TITAN_MT_TYPE);
+                titan_pushmodule(L, _mod);
+                lua_rawsetp(L, -2, TITAN_MT_MOD);
+                $SET_PAYLOAD
                 lua_pushliteral(L, "__metatable");
                 lua_pushliteral(L, $DISPLAY);
                 lua_settable(L, -3);
@@ -994,15 +1173,25 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
                         "invalid Titan owned C metatable registry entry");
                 }
                 int tag = lua_rawgetp(L, -1, TITAN_BRAND);
-                if (tag != LUA_TNUMBER) {
-                    luaL_error(L,
-                        "invalid Titan owned C metatable registry entry");
-                }
-                if (ivalue(s2v(L->top.p - 1)) != TITAN_OWNED) {
+                if (tag != LUA_TNUMBER || !lua_isinteger(L, -1) ||
+                    ivalue(s2v(L->top.p - 1)) != TITAN_OWNED) {
                     luaL_error(L,
                         "invalid Titan owned C metatable registry entry");
                 }
                 lua_pop(L, 1);
+                {
+                    int _ttag = lua_rawgetp(L, -1, TITAN_MT_TYPE);
+                    size_t _tlen = 0;
+                    const char *_tstr = (_ttag == LUA_TSTRING)
+                        ? lua_tolstring(L, -1, &_tlen) : NULL;
+                    if (_tstr == NULL || _tlen != sizeof($TAG) - 1 ||
+                        memcmp(_tstr, $TAG, sizeof($TAG) - 1) != 0) {
+                        luaL_error(L,
+                            "invalid Titan owned C metatable registry entry");
+                    }
+                    lua_pop(L, 1);
+                }
+                $CHECK_PAYLOAD
             }
             setobj2t(L, &_mod->uv[$INDEX].uv, s2v(L->top.p - 1));
             luaC_barrierback(L, obj2gco(_mod), &_mod->uv[$INDEX].uv);
@@ -1012,6 +1201,8 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
             DISPLAY = c_string_literal(entry.name),
             TAG = c_string_literal(entry.tag),
             INDEX = c_integer_literal(entry.slot),
+            SET_PAYLOAD = set_payload,
+            CHECK_PAYLOAD = check_payload,
         }))
     end
 

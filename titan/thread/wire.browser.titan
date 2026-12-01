@@ -71,7 +71,7 @@ end
 local foreign function valid_wire_kind(kind: uint32_t): int
   if kind <= (4 as uint32_t) then return 1 end
   if kind >= (8 as uint32_t) then
-    if kind <= (11 as uint32_t) then return 1 end
+    if kind <= (13 as uint32_t) then return 1 end
   end
   return 0
 end

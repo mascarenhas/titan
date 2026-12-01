@@ -4,6 +4,12 @@
 /* Use the authoritative raw-buffer collaboration contract, not a layout mirror. */
 #include "../../../../titan/protobuf/native.h"
 typedef int titan_protobuf_row[1 + 2];
+typedef int32_t titan_protobuf_i32_4[4];
+typedef uint16_t titan_protobuf_u16_3[3];
+typedef float titan_protobuf_f32_3[3];
+typedef double titan_protobuf_f64_2[2];
+typedef char titan_protobuf_char_4[4];
+typedef _Bool titan_protobuf_bool_3[3];
 
 typedef struct titan_protobuf_pair {
   int x;

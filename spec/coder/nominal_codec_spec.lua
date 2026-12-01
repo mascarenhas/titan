@@ -1,4 +1,5 @@
 local h = require "spec.support.helpers"
+local temporary = require "spec.support.temporary"
 
 describe("generated nominal codecs", function()
     after_each(function()
@@ -237,5 +238,175 @@ describe("generated nominal codecs", function()
         local function squeeze(text) return (text:gsub("%s+", "")) end
         assert.equal(squeeze(core.function_sig("TitanCodecHandoffEntry", ftype, true)),
             squeeze(assert(typedef)))
+    end)
+
+    it("emits fast paths for scalar arrays, owned primitive arrays, and fixed primitive C arrays", function()
+        local header = temporary.name(".h")
+        local f = assert(io.open(header, "w"))
+        assert(f:write("#include <stdint.h>\ntypedef int32_t fast_i32_4[4];\n"))
+        assert(f:close())
+        local ok, err = pcall(function()
+            local c = h.compile_and_read_c([[
+                foreign import "]] .. header .. [["
+                record FastBatch
+                    nums: {integer}
+                    maybe_nums: const? {float}
+                    raw: owned int64_t[]
+                    fixed: foreign fast_i32_4
+                end
+            ]])
+            assert.is_true(has_codec(c, "test.FastBatch"))
+            assert.truthy(c:find("titan_codec_try_put_packed_array_field", 1, true))
+            assert.truthy(c:find("titan_codec_try_get_packed_array", 1, true))
+            assert.truthy(c:find("titan_codec_put_owned_c_field", 1, true))
+            assert.truthy(c:find("titan_codec_decode_owned_c_data", 1, true))
+            assert.truthy(c:find("titan_codec_put_c_array_field", 1, true))
+            assert.truthy(c:find("titan_codec_try_get_packed_c_array", 1, true))
+            assert.truthy(c:find("_fast_done_1", 1, true))
+            assert.truthy(c:find("TITAN_MT_PAYLOAD", 1, true))
+            assert.truthy(c:find("TITAN_MT_MOD", 1, true))
+        end)
+        os.remove(header)
+        assert.truthy(ok, err)
+    end)
+
+    it("emits TITAN_MT_PAYLOAD only for counted owned primitive arrays, never owned *void", function()
+        local c = h.compile_and_read_c([[
+            record OnlyOpaque
+                p: owned *int
+            end
+            function touch(): owned *int
+                return foreign int.new()
+            end
+        ]])
+        assert.is_nil(c:find("TITAN_MT_PAYLOAD", 1, true))
+        assert.truthy(c:find("TITAN_MT_MOD", 1, true))
+    end)
+
+    it("preserves fast-path decoded arrays and owned arrays across GC during later field hooks", function()
+        local header = temporary.name(".h")
+        local f = assert(io.open(header, "w"))
+        assert(f:write("#include <stdint.h>\ntypedef int32_t gc_i32_4[4];\n"))
+        assert(f:close())
+        local run_ok, run_err = pcall(function()
+            h.compile_and_read_c([[
+                foreign import "lua.h"
+                foreign import "]] .. header .. [["
+
+                record GcHook
+                    local const tag: string
+                end
+
+                function GcHook.new(tag: string): GcHook
+                    return { tag = tag }
+                end
+
+                function GcHook:to_transfer_payload(): string
+                    ffi.lua_gc(L, ffi.LUA_GCCOLLECT)
+                    return self.tag
+                end
+
+                function GcHook.from_transfer_payload(payload: string): GcHook
+                    -- Force full GC while earlier fast-path decoded fields
+                    -- (_fast_arr, _fast_owned) and _scratch slots are live!
+                    local junk: {string} = {}
+                    for i = 1, 200 do junk[i] = payload .. ":" .. i end
+                    ffi.lua_gc(L, ffi.LUA_GCCOLLECT)
+                    ffi.lua_gc(L, ffi.LUA_GCCOLLECT)
+                    return GcHook(payload)
+                end
+
+                record MixedGcStress
+                    const ints: {integer}
+                    const raw: owned int64_t[]
+                    const fixed: foreign gc_i32_4
+                    const hook: GcHook
+                    const tail: {float}
+                end
+
+                function make_stress(): MixedGcStress
+                    const ints: {integer} = {}
+                    for i = 1, 256 do ints[i] = i * 3 - 500 end
+                    const raw: owned int64_t[] = foreign int64_t.new_array(256)
+                    for i = 0, 255 do raw[i] = (i as integer) * 100000 - 1234567 end
+                    local fixed = foreign int32_t.new_array(4)
+                    fixed[0] = -11; fixed[1] = 22; fixed[2] = -33; fixed[3] = 44
+                    const tail: {float} = {1.5, -0.0, 42.25}
+                    return MixedGcStress(ints, raw, fixed, GcHook("gc-live"), tail)
+                end
+
+                function check_stress(dec: MixedGcStress): boolean
+                    if #dec.ints ~= 256 or dec.ints[1] ~= -497 or dec.ints[256] ~= 268 then
+                        return false
+                    end
+                    if #dec.raw ~= 256 or (dec.raw[0] as integer) ~= -1234567
+                        or (dec.raw[255] as integer) ~= 24265433 then
+                        return false
+                    end
+                    if (dec.fixed[0] as integer) ~= -11 or (dec.fixed[3] as integer) ~= 44 then
+                        return false
+                    end
+                    if #dec.tail ~= 3 or (1.0 / dec.tail[2]) >= 0.0 or dec.tail[3] ~= 42.25 then
+                        return false
+                    end
+                    return true
+                end
+            ]])
+            local ok, err = h.call("test", [[
+                local protobuf = require "titan.protobuf"
+                local reflect = require "titan.reflect"
+                local orig = test.make_stress()
+                local target = reflect.Type.is_named(reflect.NamedType("test.MixedGcStress"))
+                for _ = 1, 8 do
+                    local wire = protobuf.serialize(orig)
+                    collectgarbage("collect")
+                    local dec = protobuf.deserialize(wire, target)
+                    collectgarbage("collect")
+                    assert(test.check_stress(dec) == true)
+                end
+            ]])
+            assert.truthy(ok, err)
+        end)
+        os.remove(header)
+        assert.truthy(run_ok, run_err)
+    end)
+
+    it("reuses nominal_codec fast paths safely when a hole falls back to reflective store", function()
+        h.compile_and_read_c([[
+            foreign import "stdint.h"
+
+            record FastThenHole
+                const fast_ints: {integer}
+                const holed_ints: {integer}
+                const fast_owned: owned int64_t[]
+            end
+
+            function make_mixed(): FastThenHole
+                const holed: {integer} = {10}
+                holed[4] = 40
+                const raw: owned int64_t[] = foreign int64_t.new_array(3)
+                raw[0] = 7; raw[1] = -8; raw[2] = 9
+                return FastThenHole({1, 2, 3}, holed, raw)
+            end
+
+            function check_mixed(dec: FastThenHole): boolean
+                return #dec.fast_ints == 3 and dec.fast_ints[3] == 3
+                    and #dec.holed_ints == 4 and dec.holed_ints[1] == 10
+                    and dec.holed_ints[2] == nil and dec.holed_ints[4] == 40
+                    and #dec.fast_owned == 3 and (dec.fast_owned[1] as integer) == -8
+            end
+        ]])
+        local ok, err = h.call("test", [[
+            local protobuf = require "titan.protobuf"
+            local reflect = require "titan.reflect"
+            local orig = test.make_mixed()
+            local target = reflect.Type.is_named(reflect.NamedType("test.FastThenHole"))
+            local wire = protobuf.serialize(orig)
+            collectgarbage("collect")
+            local dec = protobuf.deserialize(wire, target)
+            collectgarbage("collect")
+            assert(test.check_mixed(dec) == true)
+        ]])
+        assert.truthy(ok, err)
     end)
 end)

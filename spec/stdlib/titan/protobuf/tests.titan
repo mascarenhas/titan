@@ -9,6 +9,8 @@ local coroutine = import "coroutine"
 foreign import "titan/ffi.h"
 foreign import "limits.h"
 foreign import "protobuf_fixture.h"
+foreign import "lua.h"
+foreign import "stdint.h"
 
 local CODEC_DEPTH_LIMIT = 0
 local CODEC_ACCEPTED_DEPTH = 0
@@ -3045,6 +3047,460 @@ function test_reflective_dynamic_coroutine_stack(context: test.Context)
     candidate.item = candidate
     expect_path(function () protobuf.serialize(candidate) end,
         "protobuf: cyclic object graph at $[\"item\"]")
+  end)
+end
+
+foreign type PbUserI64 = int64_t
+foreign type PbUserF32 = float
+
+record PackedScalarsRec
+  const bools: {boolean}
+  const ints: {integer}
+  const floats: {float}
+  const frozen_ints: const {integer}
+  const maybe_ints: const? {integer}
+  const opt_ints: {integer?}
+  const dyn: value
+end
+
+record OwnedPrimitiveRec
+  const b: owned bool[]
+  const c: owned char[]
+  const sc: owned signed char[]
+  const uc: owned unsigned char[]
+  const s: owned short[]
+  const us: owned unsigned short[]
+  const i: owned int[]
+  const ui: owned unsigned int[]
+  const l: owned long[]
+  const ul: owned unsigned long[]
+  const ll: owned long long[]
+  const ull: owned unsigned long long[]
+  const f: owned float[]
+  const d: owned double[]
+  const i64: owned int64_t[]
+  const u64: owned uint64_t[]
+  const u_i64: owned PbUserI64[]
+  const u_f32: owned PbUserF32[]
+end
+
+record OwnedOptionalRec
+  const present: owned int32_t[]?
+  const absent: owned int32_t[]?
+end
+
+record OwnedSingleInt64
+  const data: owned int64_t[]
+end
+
+record OwnedSingleUint64
+  const data: owned uint64_t[]
+end
+
+record OwnedSingleBool
+  const data: owned bool[]
+end
+
+record OwnedSingleChar
+  const data: owned char[]
+end
+
+record OwnedSingleUserI64
+  const data: owned PbUserI64[]
+end
+
+record OwnedUnsupportedPtr
+  const p: owned *int
+end
+
+record OwnedUnsupportedPtrArr
+  const p: owned (*int)[]
+end
+
+record FixedPrimitiveArraysRec
+  const ints: foreign titan_protobuf_i32_4
+  const uints: foreign titan_protobuf_u16_3
+  const f32s: foreign titan_protobuf_f32_3
+  const f64s: foreign titan_protobuf_f64_2
+  const chars: foreign titan_protobuf_char_4
+  const bools: foreign titan_protobuf_bool_3
+end
+
+record FixedSingleInt3
+  const row: foreign titan_protobuf_row
+end
+
+record FixedSingleU16_3
+  const row: foreign titan_protobuf_u16_3
+end
+
+local function count_owned_registry_entries(): integer
+  const top = ffi.lua_gettop(L)
+  defer ffi.lua_settop(L, top)
+  if ffi.lua_checkstack(L, 4) == 0 then raise "registry count stack" end
+  local count = 0
+  ffi.lua_pushnil(L)
+  while ffi.lua_next(L, ffi.LUA_REGISTRYINDEX) ~= 0 do
+    if ffi.lua_type(L, -2) == ffi.LUA_TSTRING then
+      local klen: foreign size_t = 0
+      const kptr = ffi.lua_tolstring(L, -2, klen)
+      if kptr ~= nil and (klen as integer) >= 14 then
+        const prefix = kptr as string(14)
+        if prefix == "Titan owned C " then count = count + 1 end
+      end
+    end
+    ffi.lua_settop(L, top + 1)
+  end
+  return count
+end
+
+function test_packed_scalar_arrays_wire_interop_and_depth(context: test.Context)
+  const run_mode = function (gen: boolean)
+    const prev = protobuf.use_generated_codecs(gen)
+    defer protobuf.use_generated_codecs(prev)
+
+    -- Golden wire bytes for dense packed scalar arrays.
+    const f_bool: const {reflect.Type} = {
+      reflect.Type.is_array(reflect.ArrayTypeConstness.is_mutable(), reflect.Type.is_boolean()),
+    }
+    const b_wire = protobuf.serialize_fields(f_bool, {true, false, true})
+    test.assert(b_wire == string.char(10, 7, 26, 3, 1, 0, 1, 16, 0), "packed bool golden mismatch")
+    const b_dec: {boolean} = protobuf.deserialize_fields(b_wire, f_bool)
+    test.assert(#b_dec == 3 and b_dec[1] == true and b_dec[2] == false and b_dec[3] == true)
+
+    const f_int: const {reflect.Type} = {
+      reflect.Type.is_array(reflect.ArrayTypeConstness.is_const(), reflect.Type.is_integer()),
+    }
+    const i_wire = protobuf.serialize_fields(f_int, {0, -1, 1, -2, 2} as const {integer})
+    test.assert(i_wire == string.char(10, 9, 26, 5, 0, 1, 2, 3, 4, 16, 1), "packed int golden mismatch")
+    const i_dec: const {integer} = protobuf.deserialize_fields(i_wire, f_int)
+    test.assert(#i_dec == 5 and i_dec[2] == -1 and i_dec[5] == 2)
+
+    -- Empty array emits ONLY is_const (pre-#463 identical).
+    const empty_wire = protobuf.serialize_fields(f_int, {} as const {integer})
+    test.assert(empty_wire == string.char(10, 2, 16, 1))
+
+    -- Dynamic homogeneous arrays pick packed_bool=3, packed_int=4, packed_float=5;
+    -- heterogeneous arrays fall back to slot-1.
+    const dyn_bool_w = protobuf.serialize(AnyValue({true, false}))
+    test.assert(dyn_bool_w == value_wire(string.char(50, 6, 26, 2, 1, 0, 16, 0)))
+    const dyn_int_w = protobuf.serialize(AnyValue({1, -1}))
+    test.assert(dyn_int_w == value_wire(string.char(50, 6, 34, 2, 2, 1, 16, 0)))
+    const dyn_flt_w = protobuf.serialize(AnyValue({-0.0, 1.5}))
+    const dyn_flt_r: AnyValue = protobuf.deserialize(dyn_flt_w, descriptor(AnyValue(nil)))
+    const dyn_flt_arr: {float} = dyn_flt_r.item
+    test.assert(#dyn_flt_arr == 2 and (1.0 / dyn_flt_arr[1]) < 0.0 and dyn_flt_arr[2] == 1.5)
+    const mixed_vals: {value} = {1, 2.0}
+    const dyn_mix_w = protobuf.serialize(AnyValue(mixed_vals))
+    const dyn_mix_r: AnyValue = protobuf.deserialize(dyn_mix_w, descriptor(AnyValue(nil)))
+    const dyn_mix_arr: {value} = dyn_mix_r.item
+    case reflect.inspect(dyn_mix_arr[1])
+    when is_integer(n) then test.assert(n == 1)
+    else raise "mixed dynamic int became float"
+    end
+    case reflect.inspect(dyn_mix_arr[2])
+    when is_float(f) then test.assert(f == 2.0)
+    else raise "mixed dynamic float became int"
+    end
+
+    -- Full generated + reflective record with all scalar array shapes.
+    const rec = PackedScalarsRec(
+      {true, false}, {10, -20, 30}, {1.5, -0.0, 0.0 / 0.0},
+      {7, 8} as const {integer}, {9, 10} as const {integer},
+      {100, 200}, {1, 2, 3})
+    const rec_w = protobuf.serialize(rec)
+    const rec_d: PackedScalarsRec = protobuf.deserialize(rec_w, descriptor(rec))
+    test.assert(#rec_d.bools == 2 and rec_d.bools[1] and not rec_d.bools[2])
+    test.assert(#rec_d.ints == 3 and rec_d.ints[2] == -20)
+    test.assert(#rec_d.floats == 3 and (1.0 / rec_d.floats[2]) < 0.0 and rec_d.floats[3] ~= rec_d.floats[3])
+    case reflect.inspect(rec_d.maybe_ints)
+    when is_const_array() then
+    else raise "maybe_ints lost constness"
+    end
+    test.assert(#rec_d.opt_ints == 2 and rec_d.opt_ints[2] == 200)
+
+    -- Interleaved legacy slot-1 + packed field 3 + proto3 unpacked field 3 wire decoding.
+    const interleaved = string.char(10, 16,
+      10, 2, 8, 2,    -- slot 1: 1
+      26, 2, 4, 6,    -- packed field 3: 2, 3
+      24, 8,          -- unpacked field 3: 4
+      10, 2, 8, 10,   -- slot 1: 5
+      16, 0)          -- is_const = false
+    const inter_dec: {integer} = protobuf.deserialize_fields(interleaved, {
+      reflect.Type.is_array(reflect.ArrayTypeConstness.is_mutable(), reflect.Type.is_integer()),
+    })
+    test.assert(#inter_dec == 5 and inter_dec[1] == 1 and inter_dec[2] == 2
+        and inter_dec[3] == 3 and inter_dec[4] == 4 and inter_dec[5] == 5)
+
+    -- Packed error path attribution: invalid packed bool at index 2.
+    const bad_bool_wire = string.char(10, 6, 26, 2, 1, 2, 16, 0)
+    expect_path(function () protobuf.deserialize_fields(bad_bool_wire, f_bool) end,
+        "protobuf: invalid boolean at $[1][2]")
+  end
+  context:run("generated", function (_: test.Context) run_mode(true) end)
+  context:run("reflective", function (_: test.Context) run_mode(false) end)
+
+  context:run("schema_and_depth_boundary", function (_: test.Context)
+    const s = protobuf.schema(descriptor(PackedScalarsRec({}, {}, {}, {} as const {integer}, {}, {}, nil)))
+    test.assert(string.find(s, "repeated bool packed = 3;") ~= nil, s)
+    test.assert(string.find(s, "repeated sint64 packed = 3;") ~= nil, s)
+    test.assert(string.find(s, "repeated double packed = 3;") ~= nil, s)
+    test.assert(string.find(s, "repeated bool packed_bool = 3;") ~= nil, s)
+    test.assert(string.find(s, "repeated sint64 packed_int = 4;") ~= nil, s)
+    test.assert(string.find(s, "repeated double packed_float = 5;") ~= nil, s)
+    test.assert(string.find(s, "TitanValue_OwnedCArray owned_c_array = 7;") ~= nil, s)
+
+    -- At depth CODEC_ACCEPTED_DEPTH (127 arrays under anonymous root -> innermost array at depth 128),
+    -- an empty array and a zero-length packed slice are accepted; a 1-element packed array fails at depth 129!
+    local t = reflect.Type.is_integer()
+    local empty_val: {value} = {}
+    local nonempty_val: {value} = {1}
+    local zero_packed = string.char(26, 0, 16, 0)
+    local one_packed = string.char(26, 1, 2, 16, 0)
+    for idx = 1, CODEC_ACCEPTED_DEPTH do
+      t = reflect.Type.is_array(reflect.ArrayTypeConstness.is_mutable(), t)
+      if idx > 1 then
+        empty_val = {empty_val}
+        nonempty_val = {nonempty_val}
+        zero_packed = backpatch_field(1, backpatch_field(1, zero_packed)) .. string.char(16, 0)
+        one_packed = backpatch_field(1, backpatch_field(1, one_packed)) .. string.char(16, 0)
+      end
+    end
+    const fs: const {reflect.Type} = {t}
+    const _ok_empty = protobuf.serialize_fields(fs, empty_val)
+    const _ok_zero = protobuf.deserialize_fields(backpatch_field(1, zero_packed), fs)
+    expect_path(function () protobuf.serialize_fields(fs, nonempty_val) end,
+        CODEC_DEPTH_ERROR .. " at $" .. string.rep("[1]", CODEC_DEPTH_LIMIT))
+    expect_path(function () protobuf.deserialize_fields(backpatch_field(1, one_packed), fs) end,
+        CODEC_DEPTH_ERROR .. " at $" .. string.rep("[1]", CODEC_DEPTH_LIMIT))
+  end)
+end
+
+function test_owned_foreign_primitive_arrays_and_security(context: test.Context)
+  local make_all = function (): OwnedPrimitiveRec
+    const b: owned bool[] = foreign bool.new_array(2); b[0] = 1; b[1] = 0
+    const c: owned char[] = foreign char.new_array(2); c[0] = 65; c[1] = 0
+    const sc: owned signed char[] = foreign signed char.new_array(2); sc[0] = -128; sc[1] = 127
+    const uc: owned unsigned char[] = foreign unsigned char.new_array(2); uc[0] = 0; uc[1] = 255
+    const s: owned short[] = foreign short.new_array(2); s[0] = -32768; s[1] = 32767
+    const us: owned unsigned short[] = foreign unsigned short.new_array(2); us[0] = 0; us[1] = 65535
+    const i: owned int[] = foreign int.new_array(2); i[0] = -100000; i[1] = 100000
+    const ui: owned unsigned int[] = foreign unsigned int.new_array(2); ui[0] = 0; ui[1] = 4000000000
+    const l: owned long[] = foreign long.new_array(2); l[0] = -50000; l[1] = 50000
+    const ul: owned unsigned long[] = foreign unsigned long.new_array(2); ul[0] = 0; ul[1] = 100000
+    const ll: owned long long[] = foreign long long.new_array(2); ll[0] = ffi.LLONG_MIN; ll[1] = ffi.LLONG_MAX
+    const ull: owned unsigned long long[] = foreign unsigned long long.new_array(2); ull[0] = 0; ull[1] = ffi.ULLONG_MAX
+    const f: owned float[] = foreign float.new_array(2); f[0] = -1.5; f[1] = 2.25
+    const d: owned double[] = foreign double.new_array(2); d[0] = -0.0; d[1] = 0.0 / 0.0
+    const i64: owned int64_t[] = foreign int64_t.new_array(2); i64[0] = ffi.LLONG_MIN as foreign int64_t; i64[1] = ffi.LLONG_MAX as foreign int64_t
+    const u64: owned uint64_t[] = foreign uint64_t.new_array(2); u64[0] = 0; u64[1] = ffi.ULLONG_MAX as foreign uint64_t
+    const u_i64: owned PbUserI64[] = foreign PbUserI64.new_array(2); u_i64[0] = -999; u_i64[1] = 999
+    const u_f32: owned PbUserF32[] = foreign PbUserF32.new_array(0)
+    return OwnedPrimitiveRec(b, c, sc, uc, s, us, i, ui, l, ul, ll, ull, f, d, i64, u64, u_i64, u_f32)
+  end
+
+  const run_mode = function (gen: boolean)
+    const prev = protobuf.use_generated_codecs(gen)
+    defer protobuf.use_generated_codecs(prev)
+
+    const orig = make_all()
+    const wire = protobuf.serialize(orig)
+    const dec: OwnedPrimitiveRec = protobuf.deserialize(wire, descriptor(orig))
+    test.assert(#dec.b == 2 and (dec.b[0] as integer) == 1 and (dec.b[1] as integer) == 0)
+    test.assert(#dec.c == 2 and (dec.c[0] as integer) == 65 and (dec.c[1] as integer) == 0)
+    test.assert(#dec.sc == 2 and (dec.sc[0] as integer) == -128 and (dec.sc[1] as integer) == 127)
+    test.assert(#dec.uc == 2 and (dec.uc[0] as integer) == 0 and (dec.uc[1] as integer) == 255)
+    test.assert(#dec.s == 2 and (dec.s[0] as integer) == -32768 and (dec.s[1] as integer) == 32767)
+    test.assert(#dec.us == 2 and (dec.us[0] as integer) == 0 and (dec.us[1] as integer) == 65535)
+    test.assert(#dec.i == 2 and (dec.i[0] as integer) == -100000 and (dec.i[1] as integer) == 100000)
+    test.assert(#dec.ui == 2 and (dec.ui[1] as integer) == 4000000000)
+    test.assert(#dec.ll == 2 and dec.ll[0] == ffi.LLONG_MIN and dec.ll[1] == ffi.LLONG_MAX)
+    test.assert(#dec.ull == 2 and dec.ull[0] == 0 and dec.ull[1] == ffi.ULLONG_MAX)
+    test.assert(#dec.f == 2 and (dec.f[0] as float) == -1.5 and (dec.f[1] as float) == 2.25)
+    test.assert(#dec.d == 2 and (1.0 / (dec.d[0] as float)) < 0.0 and (dec.d[1] as float) ~= (dec.d[1] as float))
+    test.assert(#dec.i64 == 2 and dec.i64[0] == ffi.LLONG_MIN and dec.i64[1] == ffi.LLONG_MAX)
+    test.assert(#dec.u64 == 2 and dec.u64[0] == 0 and dec.u64[1] == ffi.ULLONG_MAX)
+    test.assert(#dec.u_i64 == 2 and (dec.u_i64[0] as integer) == -999 and (dec.u_i64[1] as integer) == 999)
+    test.assert(#dec.u_f32 == 0)
+
+    -- Optional owned T[] present and absent.
+    const opt_arr: owned int32_t[] = foreign int32_t.new_array(2)
+    opt_arr[0] = -42; opt_arr[1] = 42
+    const opt_d: OwnedOptionalRec = roundtrip(OwnedOptionalRec(opt_arr, nil))
+    const opt_p? = opt_d.present
+    test.assert(opt_p ~= nil and #opt_p == 2 and (opt_p[0] as integer) == -42 and opt_d.absent == nil)
+
+    -- Dynamic value arm 7 round-trip for builtin, standard typedef, and user typedef.
+    const dyn_b: AnyValue = roundtrip(AnyValue(orig.i))
+    const dyn_b_arr: owned int[] = dyn_b.item
+    test.assert(#dyn_b_arr == 2 and (dyn_b_arr[0] as integer) == -100000)
+    const dyn_i64: AnyValue = roundtrip(AnyValue(orig.i64))
+    const dyn_i64_arr: owned int64_t[] = dyn_i64.item
+    test.assert(#dyn_i64_arr == 2 and dyn_i64_arr[1] == ffi.LLONG_MAX)
+    const dyn_user: AnyValue = roundtrip(AnyValue(orig.u_i64))
+    const dyn_user_arr: owned PbUserI64[] = dyn_user.item
+    test.assert(#dyn_user_arr == 2 and (dyn_user_arr[1] as integer) == 999)
+
+    -- Static plain `char` emits sint64 on every target (ZigZag 65 -> 130 -> 0x82 0x01).
+    const ch_arr: owned char[] = foreign char.new_array(1); ch_arr[0] = 65
+    const ch_wire = protobuf.serialize(OwnedSingleChar(ch_arr))
+    test.assert(ch_wire == string.char(10, 4, 10, 2, 130, 1))
+    const ch_schema = protobuf.schema(descriptor(OwnedSingleChar(ch_arr)))
+    test.assert(string.find(ch_schema, "repeated sint64 items = 1;") ~= nil, ch_schema)
+  end
+  context:run("generated", function (_: test.Context) run_mode(true) end)
+  context:run("reflective", function (_: test.Context) run_mode(false) end)
+
+  context:run("bounds_bool_signedness_and_descriptor_disagreement", function (_: test.Context)
+    -- Out-of-range _Bool in wire (value 2) raises exact diagnostic.
+    const bad_bool_wire = backpatch_field(1, backpatch_field(1, string.char(2)))
+    expect_error(function ()
+      protobuf.deserialize(bad_bool_wire, descriptor(OwnedSingleBool(foreign bool.new_array(0))))
+    end, "protobuf: foreign boolean out of range")
+
+    -- Mathematical 64-bit cross-signedness checks via arm 7:
+    -- (a) uint64 wire with high bit (2^63) into signed long long -> signed integer out of range
+    const high_u64_varint = string.char(128, 128, 128, 128, 128, 128, 128, 128, 128, 1)
+    const type_ll_u64 = backpatch_field(2, "long long") .. string.char(32, 2)
+    const data_u64_hi = backpatch_field(1, high_u64_varint)
+    const arm7_u64_to_ll = value_wire(backpatch_field(7,
+        backpatch_field(1, type_ll_u64) .. backpatch_field(2, data_u64_hi)))
+    expect_error(function ()
+      protobuf.deserialize(arm7_u64_to_ll, descriptor(AnyValue(nil)))
+    end, "protobuf: signed integer out of range")
+
+    -- (b) negative sint64 wire (-1 -> ZigZag 1) into unsigned long long -> unsigned integer out of range
+    const type_ull_s64 = backpatch_field(2, "unsigned long long") .. string.char(32, 1)
+    const data_neg_s64 = backpatch_field(1, string.char(1))
+    const arm7_neg_to_ull = value_wire(backpatch_field(7,
+        backpatch_field(1, type_ull_s64) .. backpatch_field(2, data_neg_s64)))
+    expect_error(function ()
+      protobuf.deserialize(arm7_neg_to_ull, descriptor(AnyValue(nil)))
+    end, "protobuf: unsigned integer out of range")
+
+    -- Unsupported owned C types remain rejected.
+    expect_error(function ()
+      protobuf.serialize(OwnedUnsupportedPtr(foreign int.new()))
+    end, "unsupported field type")
+    expect_error(function ()
+      protobuf.serialize(OwnedUnsupportedPtrArr(foreign (*int).new_array(1)))
+    end, "unsupported field type")
+    expect_error(function ()
+      protobuf.serialize(AnyValue(foreign int.new()))
+    end, "unsupported dynamic value")
+
+    -- Descriptor-disagreement & zero registry growth on loaded state (Erratum #2):
+    const before = count_owned_registry_entries()
+    -- (1) Unknown typedef name/origin must not insert into LUA_REGISTRYINDEX.
+    const bogus_td = backpatch_field(1, "protobuf.tests")
+        .. backpatch_field(3, backpatch_field(1, "NoSuchType") .. backpatch_field(3, "protobuf.tests.ffi"))
+        .. string.char(32, 1)
+    expect_error(function ()
+      protobuf.deserialize(value_wire(backpatch_field(7, backpatch_field(1, bogus_td))),
+          descriptor(AnyValue(nil)))
+    end, "protobuf: unknown owned foreign array type")
+    -- (2) Forged builtin outside 14-entry profile ("int64_t") must not insert into registry.
+    const bogus_builtin = backpatch_field(2, "int64_t") .. string.char(32, 1)
+    expect_error(function ()
+      protobuf.deserialize(value_wire(backpatch_field(7, backpatch_field(1, bogus_builtin))),
+          descriptor(AnyValue(nil)))
+    end, "protobuf: unknown owned foreign array type")
+    -- (3) Existing typedef PbUserI64 in loaded state with disagreeing wire_family=4 (float64) must reject.
+    local real_origin = ""
+    case descriptor(OwnedSingleUserI64(foreign PbUserI64.new_array(0)))
+    when is_record(rt) then
+      case rt.fields[1].type
+      when is_owned_foreign_array(oa) then
+        case oa.elem_descriptor
+        when is_foreign_typedef{origin} then
+          if origin ~= nil then real_origin = origin end
+        end
+      end
+    end
+    test.assert(#real_origin > 0, "could not read real origin of PbUserI64")
+    const disagree_wf = backpatch_field(1, "protobuf.tests")
+        .. backpatch_field(3, backpatch_field(1, "PbUserI64") .. backpatch_field(3, real_origin))
+        .. backpatch_field(3, backpatch_field(1, "int64_t") .. backpatch_field(3, "wrong"))
+        .. string.char(32, 4)
+    expect_error(function ()
+      protobuf.deserialize(value_wire(backpatch_field(7, backpatch_field(1, disagree_wf))),
+          descriptor(AnyValue(nil)))
+    end, "protobuf: incompatible owned foreign array type")
+    const disagree_flt = backpatch_field(2, "float") .. string.char(32, 4)
+    expect_error(function ()
+      protobuf.deserialize(value_wire(backpatch_field(7, backpatch_field(1, disagree_flt))),
+          descriptor(AnyValue(nil)))
+    end, "protobuf: incompatible owned foreign array type")
+    const after = count_owned_registry_entries()
+    test.assert(after == before, "hostile owned C wire grew LUA_REGISTRYINDEX on loaded state")
+  end)
+end
+
+function test_fixed_foreign_arrays_packed_encode_and_decode(context: test.Context)
+  local make_fixed = function (): FixedPrimitiveArraysRec
+    local ints = foreign int32_t.new_array(4)
+    ints[0] = -10; ints[1] = 0; ints[2] = 25; ints[3] = 100000
+    local uints = foreign uint16_t.new_array(3)
+    uints[0] = 0; uints[1] = 42; uints[2] = 65535
+    local f32s = foreign float.new_array(3)
+    f32s[0] = -1.5; f32s[1] = 0.0; f32s[2] = 3.25
+    local f64s = foreign double.new_array(2)
+    f64s[0] = -0.0; f64s[1] = 123.5
+    local chars = foreign char.new_array(4)
+    chars[0] = 65; chars[1] = 66; chars[2] = 67; chars[3] = 0
+    local bools = foreign bool.new_array(3)
+    bools[0] = 1; bools[1] = 0; bools[2] = 1
+    return FixedPrimitiveArraysRec(ints, uints, f32s, f64s, chars, bools)
+  end
+  const run_mode = function (gen: boolean)
+    const prev = protobuf.use_generated_codecs(gen)
+    defer protobuf.use_generated_codecs(prev)
+    const orig = make_fixed()
+    const wire = protobuf.serialize(orig)
+    const dec: FixedPrimitiveArraysRec = protobuf.deserialize(wire, descriptor(orig))
+    test.assert((dec.ints[0] as integer) == -10 and (dec.ints[3] as integer) == 100000)
+    test.assert((dec.uints[2] as integer) == 65535)
+    test.assert((dec.f32s[0] as float) == -1.5 and (dec.f32s[2] as float) == 3.25)
+    test.assert((1.0 / (dec.f64s[0] as float)) < 0.0 and (dec.f64s[1] as float) == 123.5)
+    test.assert((dec.chars[0] as integer) == 65 and (dec.chars[3] as integer) == 0)
+    test.assert((dec.bools[0] as integer) == 1 and (dec.bools[1] as integer) == 0 and (dec.bools[2] as integer) == 1)
+    -- Generated and reflective wires must be byte-for-byte identical.
+    protobuf.use_generated_codecs(not gen)
+    test.assert(protobuf.serialize(orig) == wire, "generated vs reflective fixed C array wire differed")
+  end
+  context:run("generated", function (_: test.Context) run_mode(true) end)
+  context:run("reflective", function (_: test.Context) run_mode(false) end)
+  context:run("schema_legacy_unpacked_length_and_range_checks", function (_: test.Context)
+    const s = protobuf.schema(descriptor(make_fixed()))
+    test.assert(string.find(s, "repeated sint64 packed = 3;") ~= nil, s)
+    test.assert(string.find(s, "repeated uint64 packed = 3;") ~= nil, s)
+    test.assert(string.find(s, "repeated float packed = 3;") ~= nil, s)
+    test.assert(string.find(s, "repeated double packed = 3;") ~= nil, s)
+    const f3_desc = descriptor(FixedSingleInt3(foreign int.new_array(3)))
+    -- Legacy slot-1 wire decodes into fixed int[3] in both generated and reflective modes.
+    const legacy_w = backpatch_field(1,
+        backpatch_field(1, string.char(8, 2))
+        .. backpatch_field(1, string.char(8, 4))
+        .. backpatch_field(1, string.char(8, 6)))
+    const d_leg: FixedSingleInt3 = protobuf.deserialize(legacy_w, f3_desc)
+    test.assert((d_leg.row[0] as integer) == 1 and (d_leg.row[1] as integer) == 2 and (d_leg.row[2] as integer) == 3)
+    -- Proto3 unpacked field 3 decodes into fixed int[3].
+    const unpacked_w = backpatch_field(1, string.char(24, 8, 24, 10, 24, 12))
+    const d_unp: FixedSingleInt3 = protobuf.deserialize(unpacked_w, f3_desc)
+    test.assert((d_unp.row[0] as integer) == 4 and (d_unp.row[1] as integer) == 5 and (d_unp.row[2] as integer) == 6)
+    -- Length mismatch (2 elements or 4 elements) fails cleanly.
+    expect_error(function ()
+      protobuf.deserialize(backpatch_field(1, string.char(26, 2, 2, 4)), f3_desc)
+    end, "native integer projection requires integer bits")
+    expect_error(function ()
+      protobuf.deserialize(backpatch_field(1, string.char(26, 4, 2, 4, 6, 8)), f3_desc)
+    end, "reflected construction has too many values")
+    -- Out-of-range element (70000 for uint16_t[3]) raises unsigned range error with path.
+    const u16_desc = descriptor(FixedSingleU16_3(foreign uint16_t.new_array(3)))
+    -- 70000 = 0x11170 -> varint: 0xF0 0xA2 0x04
+    const oob_u16 = backpatch_field(1, string.char(26, 5, 1, 240, 162, 4, 2))
+    expect_path(function () protobuf.deserialize(oob_u16, u16_desc) end,
+        "protobuf: unsigned integer out of range at $[\"row\"][2]")
   end)
 end
 

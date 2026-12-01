@@ -66,9 +66,69 @@ local function all_public(owner)
     return (owner.nvariants or #owner.variants) == #owner.variants
 end
 
+local function c_scalar_info(typ)
+    local resolved = types.resolve_c_typedef(typ)
+    if resolved._tag == "Type.CInteger" then
+        if not resolved.bits or resolved.bits < 1 or resolved.bits > 64 then
+            return nil
+        end
+        local is_bool = resolved.spelling == "_Bool" or resolved.spelling == "bool"
+        local is_char = resolved.spelling == "char"
+        -- Static plain `char` emits sint64 on every target.
+        local wire_family = (resolved.signed or is_char)
+            and "TITAN_CODEC_WIRE_SINT64" or "TITAN_CODEC_WIRE_UINT64"
+        return {
+            wire_family = wire_family,
+            is_signed = resolved.signed and 1 or 0,
+            is_bool = is_bool and 1 or 0,
+            bits = resolved.bits,
+            ctype = resolved.spelling,
+        }
+    elseif resolved._tag == "Type.CFloat" then
+        if resolved.spelling == "float" then
+            return {
+                wire_family = "TITAN_CODEC_WIRE_FLOAT32",
+                is_signed = 1,
+                is_bool = 0,
+                bits = 32,
+                ctype = "float",
+            }
+        elseif resolved.spelling == "double" then
+            return {
+                wire_family = "TITAN_CODEC_WIRE_FLOAT64",
+                is_signed = 1,
+                is_bool = 0,
+                bits = 64,
+                ctype = "double",
+            }
+        end
+    end
+    return nil
+end
+
+local function scalar_array_kind(elem)
+    elem = erased(elem)
+    while elem._tag == "Type.Option" do
+        elem = erased(elem.base)
+    end
+    if elem._tag == "Type.Value" then return "TITAN_CODEC_ARRAY_DYNAMIC"
+    elseif elem._tag == "Type.Boolean" then return "TITAN_CODEC_ARRAY_BOOL"
+    elseif elem._tag == "Type.Integer" then return "TITAN_CODEC_ARRAY_INT"
+    elseif elem._tag == "Type.Float" then return "TITAN_CODEC_ARRAY_FLOAT"
+    end
+    return nil
+end
+
+local function array_constness_const(tag)
+    if tag == "yes" then return "TITAN_CODEC_CONST_YES"
+    elseif tag == "maybe" then return "TITAN_CODEC_CONST_MAYBE"
+    end
+    return "TITAN_CODEC_CONST_MUTABLE"
+end
+
 -- Field types the reflective codec can encode at all. A nominal with any
--- other field (callables, Maps, Interfaces, owned or union C types) stays
--- entirely reflective: no generated code for a field that always raises.
+-- other field (callables, Maps, Interfaces, unsupported owned or union C types)
+-- stays entirely reflective: no generated code for a field that always raises.
 local function encodable(typ)
     typ = erased(typ)
     local tag = typ._tag
@@ -79,6 +139,9 @@ local function encodable(typ)
         return true
     end
     if tag == "Type.Nominal" then return nominal_owner(typ) ~= nil end
+    if tag == "Type.COwned" then
+        return typ.count == true and c_scalar_info(typ.pointee) ~= nil
+    end
     if types.is_direct_c(typ) then
         local resolved = types.resolve_c_typedef(typ)._tag
         return resolved == "Type.CInteger" or resolved == "Type.CFloat"
@@ -90,6 +153,8 @@ end
 
 -- The natively encoded kind of a field, or nil for a reflective handoff.
 -- `value` fields, including erased generic parameters, dispatch at run time.
+-- Scalar Arrays, eligible owned primitive arrays, and fixed primitive C arrays
+-- emit fast native paths with reflective fallback slots.
 local function native_kind(typ)
     typ = erased(typ)
     local tag = typ._tag
@@ -101,6 +166,26 @@ local function native_kind(typ)
         if owner then
             return { tag = tag, owner = owner, type = types.Nominal(owner.name) }
         end
+    elseif tag == "Type.Array" then
+        local ak = scalar_array_kind(typ.elem)
+        if ak then
+            return { tag = tag, type = typ, array_kind = ak }
+        end
+    elseif tag == "Type.COwned" then
+        local info = typ.count == true and c_scalar_info(typ.pointee)
+        if info then
+            return { tag = tag, type = typ, info = info }
+        end
+    elseif types.is_direct_c(typ) then
+        local c_res = types.resolve_c_typedef(typ)
+        if c_res._tag == "Type.CArray"
+           and type(c_res.len) == "number" and c_res.len >= 1
+           and c_res.len % 1 == 0 then
+            local info = c_scalar_info(c_res.elem)
+            if info then
+                return { tag = "Type.CArray", type = typ, info = info, count = c_res.len }
+            end
+        end
     elseif tag == "Type.Option" then
         local base = native_kind(typ.base)
         if base and base.tag == "Type.Value" then return base end
@@ -110,7 +195,6 @@ local function native_kind(typ)
     end
     return nil
 end
-
 -- A generated decoder keeps at most 64 32-byte directory entries on the C
 -- stack, at up to 128 nesting levels: a record's fields, or one union selector
 -- plus its largest variant's parts. Wider frames stay reflective, so deep
@@ -183,6 +267,73 @@ local function encode_reference(kind, number, source, env, ordinal)
         .. where.VARIANT .. ", " .. where.INDEX .. ");"
 end
 
+local function encode_array(ctx, kind, number, source, env, ordinal)
+    local where = coordinates(env, ordinal)
+    local is_const_expr
+    if kind.type.isconst.tag == "yes" then
+        is_const_expr = "1"
+    elseif kind.type.isconst.tag == "no" then
+        is_const_expr = "0"
+    else
+        is_const_expr = "-1"
+    end
+    return render([[
+        {
+            Table *_arr = hvalue($SOURCE);
+            if (!titan_codec_try_put_packed_array_field(L, _st, _arr, $IS_CONST,
+                $ARRAY_KIND, $NUMBER, _depth + 1)) {
+                titan_ensure_stack(L, 2);
+                setuvalue(L, s2v(L->top.p), titan_array_require_proxy(_arr));
+                L->top.p++;
+                titan_codec_encode_handoff(L, _st, TITAN_CODEC_ENCODE_FIELD,
+                    $OWNER, $VARIANT, $INDEX, $NUMBER, &_self, _depth + 1,
+                    s2v(L->top.p - 1));
+                L->top.p--;
+            }
+        }
+    ]], {
+        SOURCE = source,
+        IS_CONST = is_const_expr,
+        ARRAY_KIND = kind.array_kind,
+        NUMBER = c_integer_literal(number),
+        OWNER = where.OWNER,
+        VARIANT = where.VARIANT,
+        INDEX = where.INDEX,
+    })
+end
+
+local function encode_owned_c(kind, number, source)
+    local info = kind.info
+    return render([[
+        titan_codec_put_owned_c_field(L, _st, uvalue($SOURCE), $NUMBER,
+            $WIRE_FAMILY, $IS_SIGNED, $IS_BOOL, sizeof($CTYPE), _depth + 1);
+    ]], {
+        SOURCE = source,
+        NUMBER = c_integer_literal(number),
+        WIRE_FAMILY = info.wire_family,
+        IS_SIGNED = c_integer_literal(info.is_signed),
+        IS_BOOL = c_integer_literal(info.is_bool),
+        CTYPE = info.ctype,
+    })
+end
+
+local function encode_c_array(kind, number, array_expr)
+    local info = kind.info
+    return render([[
+        titan_codec_put_c_array_field(L, _st, (const void *)&(($ARRAY)[0]),
+            $COUNT, $NUMBER, $WIRE_FAMILY, $IS_SIGNED, $IS_BOOL,
+            sizeof($CTYPE), _depth + 1);
+    ]], {
+        ARRAY = array_expr,
+        COUNT = c_integer_literal(kind.count),
+        NUMBER = c_integer_literal(number),
+        WIRE_FAMILY = info.wire_family,
+        IS_SIGNED = c_integer_literal(info.is_signed),
+        IS_BOOL = c_integer_literal(info.is_bool),
+        CTYPE = info.ctype,
+    })
+end
+
 -- Encoder:field for one declared field or part at depth `_depth + 1`. The
 -- enclosing frame has already checked that depth.
 local function encode_field(ctx, plan, env, field, ordinal)
@@ -218,6 +369,15 @@ local function encode_field(ctx, plan, env, field, ordinal)
     elseif tag == "Type.String" or tag == "Type.Nominal" then
         assert(slot.storage == "uv")
         return encode_reference(kind, number, uv_of(slot), env, ordinal)
+    elseif tag == "Type.Array" then
+        assert(slot.storage == "uv")
+        return encode_array(ctx, kind, number, uv_of(slot), env, ordinal)
+    elseif tag == "Type.COwned" then
+        assert(slot.storage == "uv")
+        return encode_owned_c(kind, number, uv_of(slot))
+    elseif tag == "Type.CArray" then
+        assert(slot.storage == "payload")
+        return encode_c_array(kind, number, coder._nominal_member(plan, slot, "_rec"))
     elseif tag == "Type.Option" then
         local base = kind.base
         if base.tag == "Type.String" or base.tag == "Type.Nominal" then
@@ -225,6 +385,21 @@ local function encode_field(ctx, plan, env, field, ordinal)
             local source = uv_of(slot)
             return "if (!ttisnil(" .. source .. ")) {\n"
                 .. encode_reference(base, number, source, env, ordinal) .. "\n}"
+        elseif base.tag == "Type.Array" then
+            assert(slot.storage == "uv")
+            local source = uv_of(slot)
+            return "if (!ttisnil(" .. source .. ")) {\n"
+                .. encode_array(ctx, base, number, source, env, ordinal) .. "\n}"
+        elseif base.tag == "Type.COwned" then
+            assert(slot.storage == "uv")
+            local source = uv_of(slot)
+            return "if (!ttisnil(" .. source .. ")) {\n"
+                .. encode_owned_c(base, number, source) .. "\n}"
+        elseif base.tag == "Type.CArray" then
+            assert(slot.storage == "payload")
+            local member = coder._nominal_member(plan, slot, "_rec")
+            return "if ((" .. member .. ").present) {\n"
+                .. encode_c_array(base, number, "(" .. member .. ").value") .. "\n}"
         end
         assert(slot.storage == "payload" and slot.kind == "option")
         local member = coder._nominal_member(plan, slot, "_rec")
@@ -268,10 +443,17 @@ local function decode_reference(ctx, kind, field, number, env, ordinal, destinat
         .. where.VARIANT .. ", " .. where.INDEX .. ", _scratch);\n" .. store_top(destination)
 end
 
+local function has_fallback_result(kind)
+    if not kind then return true end
+    local base = kind.tag == "Type.Option" and kind.base or kind
+    return base.tag == "Type.Array" or base.tag == "Type.COwned"
+        or base.tag == "Type.CArray"
+end
+
 -- Whether decoding a field can call titan_codec_decode_field, which reuses
 -- the frame's one-field Message slot (`_scratch`).
 local function decodes_reflectively(kind)
-    if not kind then return true end
+    if has_fallback_result(kind) then return true end
     local base = kind.tag == "Type.Option" and kind.base or kind
     return kind.tag == "Type.Nil" or kind.tag == "Type.Value"
         or base.tag == "Type.Nominal"
@@ -283,10 +465,12 @@ end
 -- decoder validates), use the reflective field decoder: on the field's single
 -- occurrence, or on the whole message when the field repeats. An absent
 -- optional field is nil without a handoff, as decode_field returns nil before
--- touching it. A reflective result stays on the stack (`_scratch` + k) until
--- store_results, because the reflective constructor converts fields only
--- after decode_record has decoded every one of them.
-local function decode_field(ctx, plan, env, field, ordinal)
+-- touching it. Fast-path-with-fallback fields (scalar Arrays, owned primitive
+-- arrays, fixed primitive C arrays) reserve their result slot (`_scratch` + k)
+-- and set `_fast_done_k = 1` when decoded natively, pushing `nil` so later
+-- slot offsets remain exact across GC/stack relocation; otherwise they fall
+-- back to `handoff` and convert in `store_results`.
+local function decode_field(ctx, plan, env, field, ordinal, fallback_k)
     local slot = assert(plan.by_index[field.index], "generated codec slot")
     local number = field_number(ordinal)
     local entry = "&" .. env.fields .. "[" .. (ordinal - 1) .. "]"
@@ -303,7 +487,7 @@ local function decode_field(ctx, plan, env, field, ordinal)
     if not kind then
         if erased(field.type)._tag == "Type.Option" then
             return "if ((" .. entry .. ")->count == 0) {\n"
-                .. "setnilvalue2s(L->top.p);\nL->top.p++;\n} else {\n"
+                .. "titan_codec_reserve(L, 1);\nsetnilvalue2s(L->top.p);\nL->top.p++;\n} else {\n"
                 .. handoff .. "\n}"
         end
         return handoff
@@ -320,6 +504,129 @@ local function decode_field(ctx, plan, env, field, ordinal)
     end
     local required = tag ~= "Type.Option"
     local base = required and kind or kind.base
+    if base.tag == "Type.Array" then
+        assert(slot.storage == "uv" and fallback_k)
+        local writer_expr = "NULL"
+        if base.type.isconst.tag ~= "yes" then
+            local writer_elem = erased(base.type.elem)
+            local writer_plan = types.dynamic_coercion(writer_elem)
+            local writer_entry = coder._array_writer(ctx, writer_elem, writer_plan)
+            writer_expr = "&_mod->uv[" .. c_integer_literal(writer_entry.slot) .. "].uv"
+        end
+        local present_body = render([[
+            if (($ENTRY)->count == 1 && ($ENTRY)->wire == 2) {
+                Table *_fast_arr = titan_codec_try_get_packed_array(L,
+                    $DATA + ($ENTRY)->offset, ($ENTRY)->length,
+                    $ARRAY_KIND, $CONSTNESS, $MUT_MT, $CONST_MT, $WRITER,
+                    _depth + 1);
+                if (_fast_arr != NULL) {
+                    sethvalue(L, $DEST, _fast_arr);
+                    luaC_barrierback(L, obj2gco(_rec), $DEST);
+                    setnilvalue2s(L->top.p - 1);
+                    _fast_done_$K = 1;
+                }
+            }
+            if (!_fast_done_$K) {
+                $HANDOFF
+            }
+        ]], {
+            ENTRY = entry, DATA = env.data,
+            ARRAY_KIND = base.array_kind,
+            CONSTNESS = array_constness_const(base.type.isconst.tag),
+            MUT_MT = array_metatable_kind(ctx, false),
+            CONST_MT = array_metatable_kind(ctx, true),
+            WRITER = writer_expr,
+            DEST = uv_of(slot),
+            K = c_integer_literal(fallback_k),
+            HANDOFF = handoff,
+        })
+        if required then
+            return "titan_codec_need(L, " .. entry .. ", " .. number .. ");\n" .. present_body
+        end
+        return "if ((" .. entry .. ")->count == 0) {\n"
+            .. "titan_codec_reserve(L, 1);\nsetnilvalue2s(L->top.p);\nL->top.p++;\n"
+            .. "_fast_done_" .. fallback_k .. " = 1;\n} else {\n" .. present_body .. "\n}"
+    elseif base.tag == "Type.COwned" then
+        assert(slot.storage == "uv" and fallback_k)
+        local info = base.info
+        local meta_slot = owned_c_metatable(ctx, base.type)
+        local present_body = render([[
+            if (($ENTRY)->count == 1 && ($ENTRY)->wire == 2) {
+                Udata *_fast_owned = titan_codec_decode_owned_c_data(L,
+                    $DATA + ($ENTRY)->offset, ($ENTRY)->length,
+                    hvalue(&_mod->uv[$META].uv),
+                    $WIRE_FAMILY, $IS_SIGNED, $IS_BOOL, $BITS, sizeof($CTYPE),
+                    _depth + 1);
+                setuvalue(L, $DEST, _fast_owned);
+                luaC_barrierback(L, obj2gco(_rec), $DEST);
+                setnilvalue2s(L->top.p - 1);
+                _fast_done_$K = 1;
+            }
+            if (!_fast_done_$K) {
+                $HANDOFF
+            }
+        ]], {
+            ENTRY = entry, DATA = env.data,
+            META = c_integer_literal(meta_slot),
+            WIRE_FAMILY = info.wire_family,
+            IS_SIGNED = c_integer_literal(info.is_signed),
+            IS_BOOL = c_integer_literal(info.is_bool),
+            BITS = c_integer_literal(info.bits),
+            CTYPE = info.ctype,
+            DEST = uv_of(slot),
+            K = c_integer_literal(fallback_k),
+            HANDOFF = handoff,
+        })
+        if required then
+            return "titan_codec_need(L, " .. entry .. ", " .. number .. ");\n" .. present_body
+        end
+        return "if ((" .. entry .. ")->count == 0) {\n"
+            .. "titan_codec_reserve(L, 1);\nsetnilvalue2s(L->top.p);\nL->top.p++;\n"
+            .. "_fast_done_" .. fallback_k .. " = 1;\n} else {\n" .. present_body .. "\n}"
+    elseif base.tag == "Type.CArray" then
+        assert(slot.storage == "payload" and fallback_k)
+        local info = base.info
+        local member = coder._nominal_member(plan, slot, "_rec")
+        local dst_addr = required
+            and ("(void *)&((" .. member .. ")[0])")
+            or ("(void *)&(((" .. member .. ").value)[0])")
+        local set_present = required and "" or ("(" .. member .. ").present = 1;")
+        local present_body = render([[
+            if (($ENTRY)->count == 1 && ($ENTRY)->wire == 2) {
+                if (titan_codec_try_get_packed_c_array(L,
+                    $DATA + ($ENTRY)->offset, ($ENTRY)->length,
+                    $DST_ADDR, $COUNT, $WIRE_FAMILY, $IS_SIGNED, $IS_BOOL,
+                    $BITS, sizeof($CTYPE), _depth + 1)) {
+                    $SET_PRESENT
+                    titan_codec_reserve(L, 1);
+                    setnilvalue2s(L->top.p);
+                    L->top.p++;
+                    _fast_done_$K = 1;
+                }
+            }
+            if (!_fast_done_$K) {
+                $HANDOFF
+            }
+        ]], {
+            ENTRY = entry, DATA = env.data,
+            DST_ADDR = dst_addr,
+            COUNT = c_integer_literal(base.count),
+            WIRE_FAMILY = info.wire_family,
+            IS_SIGNED = c_integer_literal(info.is_signed),
+            IS_BOOL = c_integer_literal(info.is_bool),
+            BITS = c_integer_literal(info.bits),
+            CTYPE = info.ctype,
+            SET_PRESENT = set_present,
+            K = c_integer_literal(fallback_k),
+            HANDOFF = handoff,
+        })
+        if required then
+            return "titan_codec_need(L, " .. entry .. ", " .. number .. ");\n" .. present_body
+        end
+        return "if ((" .. entry .. ")->count == 0) {\n"
+            .. "titan_codec_reserve(L, 1);\nsetnilvalue2s(L->top.p);\nL->top.p++;\n"
+            .. "_fast_done_" .. fallback_k .. " = 1;\n} else {\n" .. present_body .. "\n}"
+    end
     local body
     if base.tag == "Type.String" or base.tag == "Type.Nominal" then
         assert(slot.storage == "uv")
@@ -372,7 +679,7 @@ local function decode_plan(fields)
     for _, field in ipairs(fields) do
         local kind = native_kind(field.type)
         if decodes_reflectively(kind) then scratch = true end
-        if not kind then results = results + 1 end
+        if has_fallback_result(kind) then results = results + 1 end
     end
     return scratch, results
 end
@@ -388,31 +695,57 @@ local function decode_fields(ctx, plan, env, node, fields)
     end
     if #fields > 0 then code[#code + 1] = "titan_codec_depth(L, _depth + 1);" end
     local reflective = {}
+    local next_k = 0
+    for _, field in ipairs(fields) do
+        local kind = native_kind(field.type)
+        if has_fallback_result(kind) then
+            next_k = next_k + 1
+            if kind ~= nil then
+                code[#code + 1] = "int _fast_done_" .. next_k .. " = 0;"
+            end
+        end
+    end
+    next_k = 0
     for ordinal, field in ipairs(fields) do
-        code[#code + 1] = decode_field(ctx, plan, env, field, ordinal)
-        if not native_kind(field.type) then reflective[#reflective + 1] = field end
+        local kind = native_kind(field.type)
+        local fallback_k = nil
+        if has_fallback_result(kind) then
+            next_k = next_k + 1
+            fallback_k = next_k
+            reflective[#reflective + 1] = {
+                k = next_k, field = field, has_fast = kind ~= nil,
+            }
+        end
+        code[#code + 1] = decode_field(ctx, plan, env, field, ordinal, fallback_k)
     end
     -- store_results: construction conversions in field order, after decoding.
-    for k, field in ipairs(reflective) do
-        code[#code + 1] = "{ TValue _source = *s2v(restorestack(L, _scratch) + "
-            .. k .. ");\n"
-            .. coder._reflection_store(ctx, node.loc, plan, field, "_rec", "&_source")
+    for _, item in ipairs(reflective) do
+        local store = "{ TValue _source = *s2v(restorestack(L, _scratch) + "
+            .. item.k .. ");\n"
+            .. coder._reflection_store(ctx, node.loc, plan, item.field, "_rec", "&_source")
             .. "\n}"
+        if item.has_fast then
+            code[#code + 1] = "if (!_fast_done_" .. item.k .. ") " .. store
+        else
+            code[#code + 1] = store
+        end
     end
     if scratch then code[#code + 1] = "L->top.p = restorestack(L, _scratch);" end
     return table.concat(code, "\n")
 end
 
 -- Whether encoding the fields can run Titan code (a handoff, a resource
--- codec, a `value` holding a nominal or Array, or a nested frame that hands
--- off): such a frame roots its record on the Lua stack, since a hook may drop
--- the last reference to it.
+-- codec, a `value` holding a nominal or Array, a scalar Array falling back on
+-- holes, or a nested frame that hands off): such a frame roots its record on
+-- the Lua stack, since a hook may drop the last reference to it.
 local function encodes_reflectively(fields)
     for _, field in ipairs(fields) do
         local kind = native_kind(field.type)
         if not kind or kind.tag == "Type.Value" then return true end
         local base = kind.tag == "Type.Option" and kind.base or kind
-        if base.tag == "Type.Nominal" then return true end
+        if base.tag == "Type.Nominal" or base.tag == "Type.Array" then
+            return true
+        end
     end
     return false
 end

@@ -65,6 +65,23 @@ local dynamic_integer = reflect.Type.is_integer()
 local dynamic_float = reflect.Type.is_float()
 local dynamic_string = reflect.Type.is_string()
 local dynamic_constness = reflect.ArrayTypeConstness.is_maybe_const()
+local value_array_holder: {value} = {}
+
+local record OwnedCTypedefHop
+  const name: string
+  const quals: const {string}
+  const origin: string
+end
+
+local record OwnedCArrayMeta
+  const builtin: string
+  const typedefs: const {OwnedCTypedefHop}
+  const wire_family: integer
+  const is_signed: boolean
+  const is_bool: boolean
+  const bits: integer
+  const elem_size: integer
+end
 
 -- Transfer installs the packet-scope resolver exactly once. Protobuf never
 -- imports the transport, and an unresolved or direction-mismatched execution
@@ -295,6 +312,360 @@ local function check_integer(number: integer, spelling: string,
       raise "protobuf: unsigned integer out of range"
     end
   end
+end
+
+local function scalar_array_kind(element: reflect.Type): integer
+  local current = resolve_type(element)
+  while true do
+    case current
+    when is_option(base) then current = resolve_type(base)
+    else break
+    end
+  end
+  case current
+  when is_value() then return 0
+  when is_boolean() then return 1
+  when is_integer() then return 2
+  when is_float() then return 3
+  else return -1
+  end
+end
+
+local function array_constness_code(constness: reflect.ArrayTypeConstness): integer
+  case constness
+  when is_const() then return 1
+  when is_maybe_const() then return 2
+  else return 0
+  end
+end
+
+local function c_scalar_wire_info(element: reflect.Type):
+    (integer, boolean, boolean, integer, string)
+  const resolved = resolve_type(element)
+  case resolved
+  when is_foreign_integer{spelling, is_signed, bits} then
+    if bits < 1 or bits > 64 then return 0, false, false, 0, "" end
+    const is_bool = spelling == "_Bool" or spelling == "bool"
+    const wf = (is_signed or spelling == "char") and 1 or 2
+    return wf, is_signed, is_bool, bits, spelling
+  when is_foreign_float(spelling) then
+    if spelling == "float" then return 3, true, false, 32, "float" end
+    if spelling == "double" then return 4, true, false, 64, "double" end
+    return 0, false, false, 0, ""
+  else return 0, false, false, 0, ""
+  end
+end
+
+local function check_decoded_c_integer(raw_bits: integer, wire_family: integer,
+    spelling: string, dst_signed: boolean, dst_bits: integer): integer
+  if dst_bits < 1 or dst_bits > 64 then
+    raise "protobuf: unsupported foreign integer width"
+  end
+  const is_bool = spelling == "_Bool" or spelling == "bool"
+  if wire_family == 1 then
+    const val = unzigzag(raw_bits)
+    if is_bool then
+      if val ~= 0 and val ~= 1 then raise "protobuf: foreign boolean out of range" end
+      return val
+    end
+    if dst_signed then
+      if dst_bits < 64 then
+        const max_v = (1 << (dst_bits - 1)) - 1
+        if val < -max_v - 1 or val > max_v then
+          raise "protobuf: signed integer out of range"
+        end
+      end
+      return val
+    else
+      if val < 0 then raise "protobuf: unsigned integer out of range" end
+      if dst_bits < 64 and val > (1 << dst_bits) - 1 then
+        raise "protobuf: unsigned integer out of range"
+      end
+      return val
+    end
+  else
+    if is_bool then
+      if raw_bits ~= 0 and raw_bits ~= 1 then raise "protobuf: foreign boolean out of range" end
+      return raw_bits
+    end
+    if dst_signed then
+      if raw_bits < 0 then raise "protobuf: signed integer out of range" end
+      if dst_bits < 64 then
+        const max_v = (1 << (dst_bits - 1)) - 1
+        if raw_bits > max_v then raise "protobuf: signed integer out of range" end
+      end
+      return raw_bits
+    else
+      if dst_bits < 64 then
+        if raw_bits < 0 or raw_bits > (1 << dst_bits) - 1 then
+          raise "protobuf: unsigned integer out of range"
+        end
+      end
+      return raw_bits
+    end
+  end
+end
+
+local function is_standard_fixed_alias(name: string): boolean
+  return name == "int8_t" or name == "int16_t" or name == "int32_t" or name == "int64_t"
+      or name == "uint8_t" or name == "uint16_t" or name == "uint32_t" or name == "uint64_t"
+      or name == "size_t" or name == "ptrdiff_t" or name == "intptr_t" or name == "uintptr_t"
+end
+
+local function has_no_nul(text: string): boolean
+  const bytes = text as foreign const *uint8_t
+  for i = 0, #text - 1 do
+    if bytes[i] == 0 then return false end
+  end
+  return true
+end
+
+local function is_c_identifier(name: string): boolean
+  if #name < 1 or #name > 255 then return false end
+  const bytes = name as foreign const *uint8_t
+  const first: integer = bytes[0]
+  if not ((first >= 65 and first <= 90) or (first >= 97 and first <= 122) or first == 95) then
+    return false
+  end
+  for i = 1, #name - 1 do
+    const b: integer = bytes[i]
+    if not ((b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        or (b >= 48 and b <= 57) or b == 95) then
+      return false
+    end
+  end
+  return true
+end
+
+local function quals_bitmask(quals: const {string}): integer
+  local mask = 0
+  for i = 1, #quals do
+    const q = quals[i]
+    local bit = 0
+    if q == "const" then bit = 1
+    elseif q == "restrict" then bit = 2
+    elseif q == "volatile" then bit = 4
+    else return -1 end
+    if (mask & bit) ~= 0 then return -1 end
+    mask = mask | bit
+  end
+  return mask
+end
+
+local function mt_parse_quoted(bytes: foreign const *uint8_t, len: integer,
+    pos: integer): (string?, integer)
+  if pos >= len or bytes[pos] ~= 34 then return nil, pos end
+  local cur = pos + 1
+  const out = string.writer()
+  while cur < len do
+    const b: integer = bytes[cur]
+    if b == 34 then
+      return out:drain(), cur + 1
+    elseif b == 92 then
+      cur = cur + 1
+      if cur >= len then return nil, cur end
+      const esc: integer = bytes[cur]
+      if esc == 34 or esc == 92 then
+        out:write(string.char(esc))
+        cur = cur + 1
+      elseif esc == 110 then out:write("\n"); cur = cur + 1
+      elseif esc == 114 then out:write("\r"); cur = cur + 1
+      elseif esc == 116 then out:write("\t"); cur = cur + 1
+      elseif esc >= 48 and esc <= 57 then
+        local code = esc - 48
+        cur = cur + 1
+        local digits = 1
+        while digits < 3 and cur < len and bytes[cur] >= 48 and bytes[cur] <= 57 do
+          code = code * 10 + ((bytes[cur] as integer) - 48)
+          cur = cur + 1
+          digits = digits + 1
+        end
+        if code > 255 then return nil, cur end
+        out:write(string.char(code))
+      else
+        out:write(string.char(esc))
+        cur = cur + 1
+      end
+    else
+      out:write(string.char(b))
+      cur = cur + 1
+    end
+  end
+  return nil, cur
+end
+
+local function mt_parse_quals(bytes: foreign const *uint8_t, len: integer,
+    pos: integer): ((const {string})?, integer)
+  if pos >= len or bytes[pos] ~= 123 then return nil, pos end
+  local cur = pos + 1
+  const result: {string} = {}
+  if cur < len and bytes[cur] == 125 then
+    return result as const {string}, cur + 1
+  end
+  while cur < len do
+    local q?, next_pos = mt_parse_quoted(bytes, len, cur)
+    if q == nil then return nil, next_pos end
+    result[#result + 1] = q
+    cur = next_pos
+    if cur < len and bytes[cur] == 44 then
+      cur = cur + 1
+    elseif cur < len and bytes[cur] == 125 then
+      return result as const {string}, cur + 1
+    else
+      return nil, cur
+    end
+  end
+  return nil, cur
+end
+
+local function mt_parse_uint(bytes: foreign const *uint8_t, len: integer,
+    pos: integer): (integer?, integer)
+  if pos >= len or bytes[pos] < 48 or bytes[pos] > 57 then return nil, pos end
+  local value = 0
+  local cur = pos
+  while cur < len and bytes[cur] >= 48 and bytes[cur] <= 57 do
+    value = value * 10 + ((bytes[cur] as integer) - 48)
+    if value > 1000000 then return nil, cur end
+    cur = cur + 1
+  end
+  return value, cur
+end
+
+-- Parse trusted compiler-emitted destination mt[TITAN_MT_TYPE] + mt[TITAN_MT_PAYLOAD].
+local function parse_owned_mt_meta(mt: foreign *Table): OwnedCArrayMeta?
+  local raw_len: foreign size_t = 0
+  const raw_ptr = ffi.titan_owned_mt_type_str(mt, raw_len)
+  if raw_ptr == nil then return nil end
+  const elem_size: integer = ffi.titan_owned_mt_elem_size(mt)
+  if elem_size <= 0 then return nil end
+  const full = raw_ptr as string(raw_len)
+  if #full < 14 or string.sub(full, 1, 7) ~= "COwned("
+      or string.sub(full, #full - 5, #full) ~= ",true)" then
+    return nil
+  end
+  local cur = string.sub(full, 8, #full - 6)
+  const hops: {OwnedCTypedefHop} = {}
+  local stopped = false
+  for _ = 1, 64 do
+    if #cur < 10 or string.sub(cur, 1, 9) ~= "CTypedef(" then break end
+    const cb = cur as foreign const *uint8_t
+    const clen = #cur
+    local tname?, pos = mt_parse_quoted(cb, clen, 9)
+    if tname == nil or pos >= clen or cb[pos] ~= 44 then return nil end
+    pos = pos + 1
+    const target_start = pos
+    local depth = 0
+    local in_str = false
+    while pos < clen do
+      const ch: integer = cb[pos]
+      if in_str then
+        if ch == 92 then pos = pos + 2
+        elseif ch == 34 then in_str = false; pos = pos + 1
+        else pos = pos + 1 end
+      else
+        if ch == 34 then in_str = true; pos = pos + 1
+        elseif ch == 40 or ch == 123 then depth = depth + 1; pos = pos + 1
+        elseif ch == 41 or ch == 125 then depth = depth - 1; pos = pos + 1
+        elseif ch == 44 and depth == 0 then break
+        else pos = pos + 1 end
+      end
+    end
+    if pos >= clen or cb[pos] ~= 44 then return nil end
+    const target = string.sub(cur, target_start + 1, pos)
+    local quals?, after_quals = mt_parse_quals(cb, clen, pos + 1)
+    if quals == nil then return nil end
+    if quals_bitmask(quals) < 0 then return nil end
+    local origin = ""
+    pos = after_quals
+    if pos < clen and cb[pos] == 44 then
+      local parsed_origin?, after_origin = mt_parse_quoted(cb, clen, pos + 1)
+      if parsed_origin == nil then return nil end
+      origin = parsed_origin
+      pos = after_origin
+    end
+    if pos ~= clen - 1 or cb[pos] ~= 41 then return nil end
+    if not stopped then
+      hops[#hops + 1] = OwnedCTypedefHop(tname, quals, origin)
+      if is_standard_fixed_alias(tname) then stopped = true end
+    end
+    cur = target
+  end
+  const tb = cur as foreign const *uint8_t
+  const tlen = #cur
+  if #cur >= 11 and string.sub(cur, 1, 9) == "CInteger(" and tb[tlen - 1] == 41 then
+    local spelling?, pos = mt_parse_quoted(tb, tlen, 9)
+    if spelling == nil or pos >= tlen or tb[pos] ~= 44 then return nil end
+    pos = pos + 1
+    local is_signed = false
+    if string.sub(cur, pos + 1, pos + 5) == "true," then
+      is_signed = true
+      pos = pos + 5
+    elseif string.sub(cur, pos + 1, pos + 6) == "false," then
+      is_signed = false
+      pos = pos + 6
+    else return nil end
+    local rank?, after_rank = mt_parse_uint(tb, tlen, pos)
+    if rank == nil or after_rank >= tlen or tb[after_rank] ~= 44 then return nil end
+    local bits?, after_bits = mt_parse_uint(tb, tlen, after_rank + 1)
+    if bits == nil or after_bits ~= tlen - 1 or bits < 1 or bits > 64 then return nil end
+    const is_bool = spelling == "_Bool" or spelling == "bool"
+    const char_bits: integer = ffi.CHAR_BIT
+    if is_bool then
+      const bool_size: integer = foreign bool.sizeof
+      if elem_size ~= bool_size then return nil end
+      if bits ~= 1 and bits ~= bool_size * char_bits then return nil end
+    else
+      if elem_size * char_bits ~= bits then return nil end
+    end
+    const wf = (is_signed or spelling == "char") and 1 or 2
+    local builtin = ""
+    if #hops == 0 then
+      builtin = is_bool and "bool" or spelling
+    end
+    return OwnedCArrayMeta(builtin, hops as const {OwnedCTypedefHop},
+        wf, is_signed, is_bool, bits, elem_size)
+  elseif #cur >= 9 and string.sub(cur, 1, 7) == "CFloat(" and tb[tlen - 1] == 41 then
+    local spelling?, pos = mt_parse_quoted(tb, tlen, 7)
+    if spelling == nil or pos ~= tlen - 1 then return nil end
+    local wf = 0
+    local bits = 0
+    if spelling == "float" then
+      if elem_size ~= 4 then return nil end
+      wf = 3; bits = 32
+    elseif spelling == "double" then
+      if elem_size ~= 8 then return nil end
+      wf = 4; bits = 64
+    else return nil end
+    local builtin = ""
+    if #hops == 0 then builtin = spelling end
+    return OwnedCArrayMeta(builtin, hops as const {OwnedCTypedefHop},
+        wf, true, false, bits, elem_size)
+  end
+  return nil
+end
+
+local function encode_owned_c_type_info_to_buf(
+    buf: foreign *titan_protobuf_buffer, mt: foreign *Table, meta: OwnedCArrayMeta)
+  if meta.builtin ~= "" then
+    write_bytes(buf, 1, "")
+    write_bytes(buf, 2, meta.builtin)
+  else
+    const mod_ptr = ffi.titan_owned_mt_module_name(mt)
+    if mod_ptr == nil then raise "protobuf: owned foreign array has no declaring module" end
+    write_bytes(buf, 1, mod_ptr as string)
+    for i = 1, #meta.typedefs do
+      const hop = meta.typedefs[i]
+      const tmark = begin_nested(buf, 3)
+      write_bytes(buf, 1, hop.name)
+      for q = 1, #hop.quals do
+        write_bytes(buf, 2, hop.quals[q])
+      end
+      write_bytes(buf, 3, hop.origin)
+      end_nested(buf, tmark)
+    end
+  end
+  write_key(buf, 4, 0)
+  write_varint(buf, meta.wire_family)
 end
 
 local function make_key(number: integer, wire: integer): integer
@@ -994,6 +1365,126 @@ function transcode_transfer_wire(
     end
   end
   raise "protobuf: nominal kind mismatch for " .. name
+end
+
+-- Internal compiled collaboration used by `titan.transfer` for root/captured
+-- Titan Arrays and trusted owned foreign primitive arrays.
+function serialize_array_to_buffer_with_context(
+    buf: foreign *void, candidate: value, context: value)
+  const pbuf = buf as foreign *titan_protobuf_buffer
+  const start = pbuf.length as integer
+  const encoder = Encoder({}, context, nil)
+  encoder:array(pbuf, candidate, dynamic_value, 1)
+  check_message_size((pbuf.length as integer) - start)
+catch
+  const located? = locate_encoding(error, candidate, nil, context, false)
+  if located ~= nil then raise located, traceback end
+  raise
+end
+
+function serialize_array_with_context(candidate: value, context: value): string
+  const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  defer ffi.titan_protobuf_buf_free_heap(buf)
+  serialize_array_to_buffer_with_context(buf as foreign *void, candidate, context)
+  return buffer_to_string(buf)
+end
+
+local function deserialize_array_slice(
+    base: foreign const *uint8_t, length: integer, context: value, holder: string?): value
+  check_message_size(length)
+  if codec_trace == nil then
+    local out: foreign TValue = nil
+    local holder_arr: foreign TValue = value_array_holder as value
+    if ffi.titan_codec_try_get_packed_array_value(
+        L, base, length as foreign size_t, 0, 2, holder_arr, 1, out) ~= 0 then
+      return out as value
+    end
+  end
+  const message = read_message_slice(base, 0, length, holder, context)
+  return decode_array(message, dynamic_constness, dynamic_value, 1)
+catch
+  const located? = locate_decoding { original = error,
+      data = base as foreign const *void, length = length,
+      record_type = nil, union_type = nil, fields = nil,
+      context = context, holder = holder, is_array_root = true }
+  if located ~= nil then raise located, traceback end
+  raise
+end
+
+function deserialize_array_buffer_with_context(
+    data: foreign const *void, length: integer, context: value): value
+  return deserialize_array_slice(data as foreign const *uint8_t, length, context, nil)
+end
+
+function transcode_array_transfer_wire(
+    data: foreign const *void, length: integer,
+    translate_closure: ClosureEntryTranslator,
+    to_wire: boolean): (string, boolean)
+  check_message_size(length)
+  const message = read_message_slice(data as foreign const *uint8_t, 0, length, nil, nil)
+  return transcode_array_wire(message, dynamic_value, 1, translate_closure, to_wire)
+end
+
+function serialize_owned_foreign_array_to_buffer(
+    buf: foreign *void, candidate: value): string
+  local raw: foreign TValue = candidate
+  const mt = ffi.titan_owned_udata_metatable(raw)
+  if mt == nil then raise "protobuf: unsupported owned foreign array type" end
+  const meta? = parse_owned_mt_meta(mt)
+  if meta == nil then raise "protobuf: unsupported owned foreign array type" end
+  local src_ptr: foreign const *uint8_t = nil
+  local count: foreign size_t = 0
+  local byte_len: foreign size_t = 0
+  if ffi.titan_owned_udata_info(raw, src_ptr, count, byte_len) == 0 then
+    raise "protobuf: invalid owned foreign array"
+  end
+  if count > byte_len / (meta.elem_size as foreign size_t) then
+    raise "protobuf: invalid owned foreign array"
+  end
+  const tbuf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+  ffi.titan_protobuf_buf_init_heap(tbuf, 0)
+  defer ffi.titan_protobuf_buf_free_heap(tbuf)
+  encode_owned_c_type_info_to_buf(tbuf, mt, meta)
+  const type_data = buffer_to_string(tbuf)
+  const pbuf = buf as foreign *titan_protobuf_buffer
+  const start = pbuf.length as integer
+  ffi.titan_codec_put_owned_c_data(L, pbuf, src_ptr, count,
+      meta.wire_family as foreign int,
+      (meta.is_signed and 1 or 0) as foreign int,
+      (meta.is_bool and 1 or 0) as foreign int,
+      meta.elem_size as foreign size_t, 1 as foreign int, 1 as foreign int)
+  check_message_size((pbuf.length as integer) - start)
+  return type_data
+end
+
+function serialize_owned_foreign_array(candidate: value): (string, string)
+  const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  defer ffi.titan_protobuf_buf_free_heap(buf)
+  const type_data = serialize_owned_foreign_array_to_buffer(buf as foreign *void, candidate)
+  return type_data, buffer_to_string(buf)
+end
+
+function deserialize_owned_foreign_array_buffer_with_context(
+    type_data: foreign const *void, type_length: integer,
+    data: foreign const *void, data_length: integer, context: value): value
+  check_message_size(type_length)
+  check_message_size(data_length)
+  return decode_owned_foreign_array_dynamic_slices(
+      type_data as foreign const *uint8_t, 0, type_length,
+      data as foreign const *uint8_t, 0, data_length,
+      context ~= nil, 1)
+end
+
+function validate_owned_foreign_array_transfer_wire(
+    type_data: foreign const *void, type_length: integer,
+    data: foreign const *void, data_length: integer)
+  check_message_size(type_length)
+  check_message_size(data_length)
+  validate_owned_foreign_array_slices(
+      type_data as foreign const *uint8_t, 0, type_length,
+      data as foreign const *uint8_t, 0, data_length, 1)
 end
 
 do
