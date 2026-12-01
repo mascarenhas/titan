@@ -177,6 +177,7 @@ pass propagates unchanged, without a rerun.
 | `source_imports` | modules imported explicitly from source ([Source-import visibility](source-import-visibility.md)) |
 | `generic_type_scopes`, `generic_scope_bindings` | the separate lexical namespace of generic type parameters |
 | `modname` | the module prefix `typefromnode` uses to qualify nominal names: `Point` in module `geo` becomes `types.Nominal("geo.Point")` |
+| `current_module_decl` | synthetic `Ast.Decl` for `M` (`_current_module`, `_builtin`, `_readonly`, `_cvar = "_mod"`) used by `resolve_current_module_qualifier` at top-level initializer frontiers |
 
 Scoping rules an engineer must keep:
 
@@ -198,6 +199,13 @@ Scoping rules an engineer must keep:
   `TopLevelForeignImport` bindings after it. The complete `ffi` environment
   remains visible, including macros and aggregate completion from later
   foreign directives. Outside this mode all ordinary module names are visible.
+* `symtab:resolve_current_module_qualifier(name)` resolves qualified `M.`
+  prefixes (`Ast.VarDot`, `Ast.TypeQualName`, and `completion_qualified_type`)
+  without changing ordinary `find_symbol` lookup: when `find_symbol` misses and
+  `name == "M"` at a module-variable frontier (`initializer_order ~= nil`), it
+  returns `st.current_module_decl` only if none of `blocks[1]["M"]`,
+  `type_aliases["M"]`, `foreign_aliases["M"]`, or `interface_declarations["M"]`
+  declares `M`.
 * A combined folder AST creates one symbol table, so top-level `local`
   declarations are private to the logical module but visible from every
   contributor; there is no file-private block.
@@ -262,40 +270,55 @@ without creating value symbols. Alias resolution and cycle detection are in
    see only earlier imports and module variables (see the symbol-table rules
    above), followed by initializer-dependency validation.
 
-Initializer validation (`initializer_error` in `checker/declarations.lua`)
-operates on the checked expression, not its source spelling or compile-time
-evaluability. It applies two separate predicates.
+Initializer validation (`initializer_error(root, modname, consumer_is_const)`
+in `checker/declarations.lua`) operates on the checked expression, not its
+source spelling or compile-time evaluability. It applies two separate
+predicates and returns `(err, callable_err)`.
 
 **Own data** is a dependency wherever it occurs, stored or evaluated: a
-reference to a current-module variable, function, static, or source foreign
-function, including a nominal function reached through an alias, a custom
-constructor, or a generated constructor used as a value. A call is rejected
-when its resolved method or selected declaration is own.
-`initializer_own_declaration` classifies declarations; an Interface's abstract
-method requirement is not an own declaration. Only a direct callee that
-`isconstructor` validates (a generated record/union constructor whose
-synthesized metadata matches the owner projection, or a C allocation
-pseudo-constructor) escapes the own-declaration test. Foreign
-references/calls and imported members/calls are safe dependencies.
+reference to a current-module variable, function, static, source foreign
+function, or bare `M` (`decl._current_module`), including a nominal function
+reached through an alias, a custom constructor, or a generated constructor used
+as a value. A call is rejected when its resolved method or selected declaration
+is own. `initializer_own_declaration` classifies declarations; an Interface's
+abstract method requirement is not an own declaration. Two cases escape the
+own-declaration rejection:
+
+* a direct callee that `isconstructor` validates (a generated record/union
+  constructor whose synthesized metadata matches the owner projection, or a C
+  allocation pseudo-constructor); and
+
+* when `consumer_is_const` is true (`node.isconst and not
+  node._initializerless_const`), an `Ast.ExpVar` referencing an earlier
+  initialized `const` `TopLevelVar` (`decl.isconst and not
+  decl._initializerless_const`) of the same module. Instead of rejecting or
+  re-walking the provider's AST, the visitor propagates
+  `decl._init_callable_error` in O(1) and rejects immediately if the reference
+  is call-exposed.
+
+Foreign references/calls and imported members/calls are safe dependencies.
 
 **Own callables** are dependencies only when call-exposed. Each visit reports
-whether the expression's value can carry one: a lambda, a bound
-`Ast.ExpMethodRef` whose method is own, an `_*adjustment`/`_*conversion`/
-`_*adapter` plan containing an `interface_implementation` with an own concrete
-method, or a value whose type is an own record or union with own methods
-(`own_nominal_callable`). The last case is latent: another body, even one
-that never runs, can publish an Interface witness, and an imported callee can
-then reach the methods through a dynamic `value` projection. A call's callee
+an error string (`dependency` or `lambda_exposure`, or `nil`) indicating whether
+the expression's value can carry one: a lambda, a bound `Ast.ExpMethodRef` whose
+method is own, an `_*adjustment`/`_*conversion`/`_*adapter` plan containing an
+`interface_implementation` with an own concrete method, an earlier `const`
+carrying `_init_callable_error`, or a value whose type (after unwrapping any
+`Type.Option` layers) is an own record or union with own methods
+(`own_nominal_callable`). The last case is latent: another body, even one that
+never runs, can publish an Interface witness, and an imported callee can then
+reach the methods through a dynamic `value` projection. A call's callee
 expression, including a method-call receiver such as an Interface-dispatch
-receiver, is always exposed, and so are all evaluated arguments of a call
-that is not a validated generated constructor, including discarded surplus.
-Exposure is inherited by every nested container, constructor, operator, cast,
-index, spread, and adjustment, and is never reset; a generated constructor
-neither creates nor clears it. An exposed lambda reports `module variable
-initializer cannot expose an anonymous function to a call`; other exposed
-callables report the general own-reference diagnostic. Lambda bodies are
-never traversed, and an `is` satisfaction test creates no wrapper, so its plan
-is not scanned.
+receiver, is always exposed, and so are all evaluated arguments of a call that
+is not a validated generated constructor, including discarded surplus. Exposure
+is inherited by every nested container, constructor, operator, cast, index,
+spread, and adjustment, and is never reset; a generated constructor neither
+creates nor clears it. An exposed lambda reports `module variable initializer
+cannot expose an anonymous function to a call`; other exposed callables report
+the general own-reference diagnostic. `toplevel_visitor` stores `(err == nil)
+and callable_err or nil` on `node._init_callable_error` for subsequent `const`
+consumers. Lambda bodies are never traversed, and an `is` satisfaction test
+creates no wrapper, so its plan is not scanned.
 
 Implicit calls strengthen the same exposure state. A potentially
 metatable-bearing Map read exposes its base and key; Map/Map and Map/`value`
@@ -355,11 +378,14 @@ An implicit call computed inside an argument is checked independently of this
 storage proof.
 
 Constness is an exact boolean on local declarations, record fields, module
-variables, and Array types. An omitted mutable initializer (local or module
-variable) is normalized to a checked nil expression list only when every
-written type passes `types.accepts_missing_nil`; const locals always arrive
-with an RHS. A const module variable may be assigned only by the directly
-executing root initializer of its owning module. See
+variables, and Array types. An omitted mutable module initializer, or an omitted
+local initializer inside a `foreign function`, is normalized to a checked nil
+expression list only when every written type passes `types.accepts_missing_nil`.
+In ordinary Titan bodies, omitted mutable local initializers accept both
+`accepts_missing_nil` types (nil-defaulted) and assignable non-nil types
+(tracked by definite assignment); const locals always arrive with an RHS. A
+const module variable may be assigned only by the directly executing root
+initializer of its owning module. See
 [Const-value implementation](const-values.md#checker-rules-for-declarations).
 
 Methods and nominal functions perform their own conflict checks against
@@ -1028,42 +1054,140 @@ nil-accepting result-bearing target through the checker-frozen callable plan.
   annotations, aliases, `as`, and `is` may name `Message` but not
   `Message.move`; `case` is the only variant test.
 
+## Definite assignment
+
+`titan-compiler/checker/definite_assignment.lua` (loaded by `checker.lua`)
+implements a forward must-analysis for typed uninitialized mutable locals in
+ordinary Titan functions.
+
+* **Persistent lattice and zero-allocation fast path.** States are never mutated
+  in place. Two module-level singletons cover the common cases:
+  `DA_EMPTY = { reachable = true, assigned = nil }` (reachable, no tracked
+  locals definitely assigned) and `DA_DEAD = { reachable = false, assigned = nil }`
+  (unreachable, the top element for meet `da_meet`). `checkfuncbody` calls
+  `da_init_frame(frame)`, initializing `frame.da = DA_EMPTY` and
+  `frame.da_tracked_count = 0`. Whenever `da_tracked_count == 0`,
+  `da_check_read`, `da_mark_assigned`, `da_check_closure_captures`, `da_meet`,
+  and `da_prune` operate on the immutable singletons with zero table
+  allocations.
+* **Declaration admission and C assignability.** `Ast.StatDecl`
+  (`checker/statements.lua`) marks non-nil-admitting assignable types with
+  `decl._uninitialized = true`, `decl._da_block_depth = #st.blocks`,
+  `node._has_uninitialized = true`, and increments `da_tracked_count` via
+  `da_track_decl()`. `CVoid`, raw `CFunction`, incomplete C objects, `CArray`,
+  and `c_unassignable_aggregate(typ, seen)` (`checker/c_types.lua` — covering
+  `const`-qualified aggregate typedefs, `has_fam`, `has_const_member`, and
+  recursively `const` fields or array elements) are rejected. Inside
+  `foreign function` bodies (`_foreign_function_depth > 0`), DA tracking is not
+  used and only `accepts_missing_nil` (nullable C pointers) may omit an
+  initializer.
+* **Universal read chokepoint and capture checking.** `Ast.VarName` in
+  `checker/variables.lua` takes `mode` (`"write"` only for the outer target of
+  an assignment). Every non-write lookup that is not a statement-head
+  completion placeholder (`not node._completion_statement_head`) on an
+  uninitialized local of the current function (`decl._funcdepth == #func_stack`)
+  calls `da_check_read(node.loc, decl, errors)`, which reports
+  `"local variable '%s' may be uninitialized when used"` and marks `decl`
+  assigned to suppress cascading errors. `Ast.StatAssign` calls
+  `da_mark_assigned(var._decl)` only after target preparation and RHS checking,
+  so self-reads (`x = x + 1`, `x, x.f = ...`) still fire. After checking a
+  lambda body, `Ast.ExpFunction` (`checker/expressions.lua`) calls
+  `da_check_closure_captures(node.loc, frame.captures, errors)` to reject
+  capturing any potentially unassigned local of the enclosing frame.
+* **Lexical scope pruning (`da_prune`).** `da_prune(state, max_depth)` drops
+  entries with `(d._da_block_depth or 0) > max_depth` whenever a block, `case`
+  arm, `else`, `repeat` body, `try` body/catch, or `break` leaves a lexical
+  scope. When no entry exceeds `max_depth`, `da_prune` returns `state`
+  unchanged with zero allocations.
+* **Loops and `loop_frames`.** `StatWhile`, `StatRepeat`, `StatFor`, and
+  `StatForIn` each push `{ has_break = false, da_break_exit = DA_DEAD,
+  block_depth = #st.blocks }` onto `loop_frames`. A reachable `StatBreak` sets
+  `frame.has_break = true` and calls `da_record_break(frame)`, which meets
+  `da_prune(frame.da, frame.block_depth)` into `frame.da_break_exit` and sets
+  `frame.da = DA_DEAD`. `StatFor`, `StatForIn`, and non-literal-`true`
+  `StatWhile` restore entry `cur` on exit; literal `while true` exits with
+  `frame.da_break_exit`.
+* **`StatRepeat` `StatBlock` vs `StatTry`.** When `node.block._tag ==
+  "Ast.StatBlock"` (plain or `_defer_tail`), `checkrepeat` checks the body and
+  `until` condition inside one shared block scope, stamps
+  `node._until_unreachable = (not after_body.reachable) or nil`, checks
+  `node.condition`, restores `after_body`, and prunes to `#st.blocks`. When
+  `repeat ... catch ... until` produces an `Ast.StatTry` in `node.block`, the
+  try body and catch are sibling scopes closed before `until`: the handler
+  checks `node.block` directly, sets `after_body = da_state()` (or `DA_DEAD` if
+  `body_returns`), stamps `node._until_unreachable`, checks `node.condition`,
+  and restores `after_body`. In both shapes, the post-loop state is
+  `da_meet(literal_false and DA_DEAD or after_body, frame.da_break_exit)`.
+* **`StatCase` and `da_strictly_stronger`.** Each `when` arm is checked from
+  entry `cur`, pruned to `#st.blocks`, and met into `arms_exit`. `open_exit`
+  meets `arms_exit` with the pruned `elseblock` exit (or `cur` if no `else`).
+  When `variants_exhausted`, `closed_exit = arms_exit` becomes the outgoing DA
+  state, and `node._binary_closed_union = union.name` is set whenever
+  `(all_arms_return and not else_returns) or da_strictly_stronger(closed_exit,
+  open_exit)` (meaning closed coverage eliminates fallthrough or adds at least
+  one outgoing assigned local not proved by `open_exit`).
+* **`StatTry` and diverging-`finally` break retraction.** Body, `catch`, and
+  `finally` each start from `entry_da`. `prot_exit` meets `body_da` (unpruned
+  for `_defer_tail`, pruned otherwise) with the pruned `catch` exit. If
+  `finallyblock` exists, pending breaks targeting the innermost enclosing
+  `target_loop` are isolated before checking body/catch. After checking
+  `finallyblock` from `entry_da`, `finally_diverges = fret or
+  (entry_da.reachable and not finally_da.reachable)`. When `finally_diverges` is
+  true, `prot_exit = DA_DEAD` and `target_loop.has_break` /
+  `target_loop.da_break_exit` revert to their saved pre-try values; otherwise
+  the isolated breaks merge back into `target_loop`.
+
 ## Non-fallthrough analysis
 
 Every `checkstat` handler returns whether control is guaranteed not to reach
-the following statement. `StatReturn` and `StatRaise` return `true`; `StatIf`
-returns `true` only if every then-block is non-fallthrough *and* an `else`
-exists and is non-fallthrough. `StatCase` can also prove non-fallthrough from
-the closed variant set of its `Type.Union` (all arms terminate and either
-cover `nvariants` or a terminating `else` exists); the rule is in
+the following statement by returning, raising, or entering a non-exiting loop.
+`StatReturn` and `StatRaise` return `true`; `StatIf` returns `true` only if
+every then-block is non-fallthrough *and* an `else` exists and is
+non-fallthrough. `StatCase` can also prove non-fallthrough from the closed
+variant set of its `Type.Union` (all arms terminate and either cover
+`nvariants` or a terminating `else` exists); the rule is in
 [Case checking and control flow](unions.md#case-checking-and-control-flow).
-`StatTry` uses its body/catch/finally rule from
-[Error handling](error-handling.md#checker-rules). The result is cached on
-every statement as `_always_returns` by `checkstat`
-(`checker/statements.lua`), and it is the shared checker-to-coder
-reachability fact for direct terminators and compound `StatBlock`, `StatIf`,
-`StatTry`, and `StatCase` nodes. Despite its name it is also true after a
-`raise` and a proven infinite loop. A bare `do … end` propagates its own
-fold, so `do return 1 end` is non-fallthrough.
+`StatTry` returns `(node.finallyblock and finally_diverges) or (bret and (not
+node.catchblock or cret))`, where `finally_diverges` accounts for both `fret`
+and any reachable `finally` that leaves DA unreachable (see
+[Error handling](error-handling.md#checker-rules)).
 
-`StatWhile` is non-fallthrough only when its condition is the literal `true`
-and no reachable `break` targets that loop. The checker maintains one flow
-frame per enclosing loop, so a break in a nested loop marks only that nested
-frame. Since statement-list checking stops after a proven terminator, a break
-in a dead tail is not recorded. Other `while` conditions and every other loop
-form remain fallthrough. The ordinary `StatTry` composition is essential: if a
-catch covers the loop, a falling-through catch keeps the construct fallthrough,
-while a non-fallthrough catch preserves the proof.
+`checkstat` (`checker/statements.lua`) records two complementary facts on every
+checked statement:
 
-`checkblock` folds the results with `ret = ret or checkstat(stat, st,
-errors)`. Because of the short-circuit, once `ret` is true **later statements
-in the block are not visited at all**. A plain `return` can only be a block's
+* `_always_returns = ret and true or false` — true when control cannot leave
+  the statement normally *or* via an enclosing-loop `break` (return, raise, or
+  non-exiting loop).
+* `_no_fallthrough = (ret or not da_state().reachable) and true or nil` — true
+  whenever the statement has no normal fallthrough to the next statement in its
+  block, including `break` and compound statements whose paths all return,
+  raise, or break (such as `if c then break else break end`).
+
+Together with `StatRepeat._until_unreachable` and `finally_diverges`, these
+form one unified normal-exit invariant consumed by codegen (`is_terminator` in
+`coder/flow.lua`, `coderepeat`, `predeclare_defer_tail`, and
+`_foreign_raw_block`). A bare `do … end` propagates its own fold, so
+`do return 1 end` is non-fallthrough.
+
+`StatWhile` is non-fallthrough when its condition is the literal `true` and no
+reachable `break` targets that loop. `StatRepeat` is non-fallthrough when
+`(body_returns or literal_false) and not frame.has_break`, where `literal_false`
+is a literal `false` `until` condition. Each loop maintains its frame on
+`loop_frames`, so a break in a nested loop marks only that nested frame, and a
+break inside a dead tail or retracted by a diverging `defer` is not recorded.
+Other `while` conditions, `for`, and `for ... in` remain fallthrough. The
+ordinary `StatTry` composition is essential: if a catch covers the loop, a
+falling-through catch keeps the construct fallthrough, while a non-fallthrough
+catch preserves the proof.
+
+`checkblock` and `checkrepeat` stop iterating once `ret` becomes true (and set
+`da_set_state(DA_DEAD)`), so **later statements after a returning statement in
+the same block are not visited at all**. A plain `return` can only be a block's
 final statement (the grammar enforces it), but a non-fallthrough `if`/`else`,
-`case`, `try`, or literal-true `while` mid-block makes the case reachable.
-*Limitation:* statements in such a dead tail go completely unchecked, so a
-type error placed there is not reported. The checker performs no dead-code
-analysis to flag or prune them.
-
+`case`, `try`, literal-true `while`, or non-exiting `repeat` mid-block makes a
+dead tail reachable. *Limitation:* statements in such a dead tail go completely
+unchecked, so a type error placed there is not reported. The checker performs
+no dead-code analysis to flag or prune them.
 `checkfuncbody` consumes the result. Zero-return and flex-only functions may
 fall through, as may a function whose complete fixed prefix is exactly one
 `Type.Nil`; a flexible tail on that last shape is independently empty. Every

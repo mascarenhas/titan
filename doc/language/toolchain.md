@@ -155,14 +155,14 @@ status 0 otherwise, warnings included.
 
 | Rule | Default | Reports |
 | --- | --- | --- |
-| `unused-local-binding` | warning | A local or loop variable that is never read or written; rename it to `_` (its initializer still runs). |
+| `unused-local-binding` | warning | A local or loop variable that is never read or written; rename it to `_` (if it has a written initializer, the initializer still runs). |
 | `unused-lambda-param` | warning | The only named parameter of a lambda when it is never used; rename it to `_`. |
 | `prefer-record-call-shorthand` | warning | `Record.new(...)` where deleting `.new` gives the same call ([calling a record](records.md#calling-a-record)); keep any owner type arguments. |
 | `unmatched-public-test-signature` | hint | A public `test_*` function in a module importing `test` that `--test` does not discover (it does not take exactly one `test.Context`). |
 | `union-identity-equality` | hint | `==`/`~=` against a freshly constructed variant of an `async`, `uv`, HTTP mode, `reflect.Type`, or `websocket.MessageType` union: union equality is identity, so the result never changes. |
 | `stdlib-import-spelling` | hint | `import "titan.<name>"` where the short standard-library spelling `"<name>"` exists. |
 | `prefer-const-local-field` | hint | A non-const `local` field of any record, or any non-const field of a `local record` (other than inline C storage), that this module never assigns. |
-| `prefer-const-local` | hint | A single-name local with a written initializer, other than inline C storage, that is read but never reassigned. |
+| `prefer-const-local` | hint | A single-name local with a written initializer (excluding uninitialized and nil-defaulted declarations and inline C storage) that is read but never reassigned. |
 | `boolean-option-silent-truthiness-local` | hint | An unannotated local initialized from a `boolean?`, which turns nil into false. |
 | `ephemeral-interface-map-key` | hint | Indexing a Map keyed by an Interface with a concrete value, which builds a new wrapper key each time. |
 | `catch-reraise-resets-trace` | hint | `raise error` inside `catch`, which starts a new traceback (bare `raise` keeps it). |
@@ -173,7 +173,7 @@ status 0 otherwise, warnings included.
 | `race-any-unmanaged-losers` | hint | An inline `async.run*` argument to `async.race_*`/`any_*`, whose losing Task can never be cancelled. |
 | `header-dependent-public-c-export` | hint | A public declaration whose type, including the public fields and variants of the records and unions it reaches, exposes a header-dependent C type, so importers need the same headers. |
 | `dso-imported-record-literal` | hint | A raw record literal for a record from a compiled provider. |
-| `dso-closed-union-case` | hint | An exhaustive `case` without `else` on a union from a compiled provider. |
+| `dso-closed-union-case` | hint | An exhaustive `case` on a union from a compiled provider that relies on its current variant inventory for non-fallthrough or definite assignment (either without `else`, or with an `else` arm that can fall through without establishing the same termination or assignment facts). |
 
 The last two matter when that provider is replaced independently of the code
 that uses it ([Replacing shared-library dependencies](#replacing-shared-library-dependencies)).

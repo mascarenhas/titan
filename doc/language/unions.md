@@ -205,15 +205,16 @@ If a `nil` value reaches `case` without an earlier guard, the unwrap raises a ru
 
 `case` statements do not require exhaustive coverage. If no arm matches and there is no `else`, `case` simply does nothing and execution continues after `end`.
 
-When a function must return a value on every path, however, Titan's control-flow analysis uses the closed variant set of the scrutinee's union type. A `case` statement is proven **non-fallthrough** when every `when` arm terminates (via `return`, `raise`, or `break`) and either:
+When a function must return a value on every path—or when a typed uninitialized local must be definitely assigned before later use ([Definite assignment](statements.md#definite-assignment))—Titan's control-flow analysis uses the closed variant set of the scrutinee's union type.
 
-1. the `when` arms cover **every variant** of the closed union; or
-2. an explicit `else` arm is present and also terminates.
+- A `case` statement is proven **non-fallthrough** when every `when` arm terminates (via `return`, `raise`, `break`, or a non-exiting loop) and either the `when` arms cover **every variant** of the closed union or an explicit `else` arm is present and also terminates.
+- A typed uninitialized local is **definitely assigned** after `case` when every reachable `when` arm assigns it and either the `when` arms cover every variant of the closed union or an explicit `else` arm is present and assigns it (or terminates).
 
 In the `describe` and `classify` functions above, listing every variant lets the function omit a dummy `else` clause cleanly. If complete coverage is followed by a redundant `else`, the compiler still type-checks the `else` block, though it cannot be reached at run time.
 
-An imported public union may contain `local` variants declared inside its defining module. Importers cannot name those private variants, so listing every public variant does not cover the closed union; an importer must supply a terminating `else` to prove non-fallthrough. When relying on exhaustive coverage over a separately loaded shared-library union, adding a private variant to that shared library later is detected at load time (see [Appendix B: Toolchain and Linking](toolchain.md)).
+An imported public union may contain `local` variants declared inside its defining module. Importers cannot name those private variants, so listing every public variant does not cover the closed union; an importer must supply an `else` arm that terminates (or assigns the required locals) to satisfy the proof.
 
+When either non-fallthrough **or** definite assignment relies on exhaustive variant coverage over a union from a separately loaded shared-library provider—whether there is no `else` arm or an explicit `else` arm that can fall through without establishing the same termination or assignment facts—the compiled consumer locks that union's total variant count. Replacing the provider with one that adds a variant (public or private) is then detected at load time (see [Appendix B: Toolchain and Linking](toolchain.md#replacing-shared-library-dependencies)). Making the `else` arm terminate or assign the required locals removes that variant-count dependency.
 ## Methods, functions, equality, and Interfaces
 
 Unions support static union functions (`function Message.default(): Message`) and instance methods (`function Message:length(): integer`) under the same rules as [records](records.md):

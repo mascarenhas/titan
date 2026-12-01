@@ -3026,8 +3026,12 @@ checked declaration (`_type` set) and records the `seq` at which it becomes
 visible (after its initializer) and, when its scope closes, the scope's final
 `seq`; it is reported only if `prefix[exit] - prefix[ready]` is zero. A
 `defer` tail (`_defer_tail`) opens no scope of its own, so its bindings close
-with the enclosing block, after the deferred cleanup; a `repeat` scope closes
-after its `until` condition. A module that declares `_` at top level (an
+with the enclosing block, after the deferred cleanup. For `Ast.StatRepeat`,
+when `node.block._tag == "Ast.StatBlock"` the body scope stays open through
+`node.condition`; when `repeat ... catch ... until` produces an `Ast.StatTry`
+in `node.block`, the walker visits `block` and `node.condition` separately
+because body and `catch` are sibling scopes closed before `until`. A module
+that declares `_` at top level (an
 import, variable, function, or type named `_`) gets no rename hints at all:
 the checker replaces written cast and `is` targets with their resolved
 types, so a hidden `_.T` reference cannot be ruled out. The check is
@@ -3090,9 +3094,10 @@ matchers rely on resolved declarations and types, never on spellings:
   `unused-lambda-param` (an `ExpFunction` with exactly one named parameter)
   require a checked declaration with `_used == nil`, no `_assigned` (a
   write-only scalar has no `_used`), not `_catch_implicit`, a name other than
-  `_`, and an empty rename interval. An unused binding has no storage, and its
-  initializer still runs, so the rename preserves behavior.
-* `prefer-record-call-shorthand` matches an `ExpCall` of
+  `_`, and an empty rename interval. An unused binding has no storage; for
+  `StatDecl`, the diagnostic appends `(its initializer still runs)` only when
+  the declaration had a written initializer (neither empty `node.exps` nor a
+  checker-synthesized `Ast.ExpNil` at `decl.loc`).
   `ExpVar(VarDot(namespace, "new"))` whose namespace has `Type.Record` and whose
   `_decl` is a `Type.StaticMethod`, without call type arguments or the
   `_shorthand_record_call` mark that the checker sets when it rewrites
@@ -3143,10 +3148,14 @@ matchers rely on resolved declarations and types, never on spellings:
   cycle shares the header type found on any of its edges, and each owner is
   expanded once per module.
 * `dso-imported-record-literal` and `dso-closed-union-case` match a record
-  literal or a `_binary_closed_union` exhaustive `case` whose owner module is
+  literal or a `_binary_closed_union` exhaustive `case` (covering both
+  non-fallthrough and definite-assignment strengthening) whose owner module is
   neither the current module nor a `source_required` import and was selected
-  from a compiled provider (`provider_kind` is not `source`).
-* The packaging rules (`header-dependent-public-c-export` and both `dso-*`
+  from a compiled provider (`provider_kind` is not `source`). When
+  `node.elseblock` is present, `dso-closed-union-case` explains that the
+  existing `else` arm can fall through without establishing the same
+  control-flow or assignment facts; otherwise it advises adding an `else` arm
+  that terminates or assigns any required locals.
   rules) skip every module that defines a discovered test
   (`test_runner.is_test_function`). This is a conservative v1 exclusion, not
   a proof that the module has no importers: a module that mixes tests with

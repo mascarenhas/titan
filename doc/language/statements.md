@@ -76,23 +76,117 @@ values[1]` has type `integer`). Append `?` to the variable name
 (`local second? = values[2]`) to preserve an option type without repeating its
 base type. `local b?: integer = e` is equivalent to `local b: integer? = e`.
 
-A mutable `local` may omit its initializer only when every declared name has
-an explicit type that admits a missing `nil` representation: `nil`, `value`,
-an Option `T?`, or a nullable C pointer. The compiler initializes each slot to
-typed `nil`. Truthiness does not make `boolean` nil-admitting, and numeric,
-string, container, and nominal types require an initializer:
+A mutable `local` may omit its initializer whenever every declared name has an
+explicit type annotation:
+
+- If a name's type admits a missing `nil` representation (`nil`, `value`, an
+  Option `T?`, or a nullable C pointer), the compiler initializes that variable
+  to typed `nil` (or `NULL`), so it can be read immediately.
+- For any other assignable type—such as `integer`, `float`, `boolean`,
+  `string`, Arrays, Maps, records, unions, Interfaces, function types, owned C
+  buffers, C scalars, and assignable complete C structs or unions—the variable
+  starts **unassigned** and must be **definitely assigned** before it is read
+  or captured by a closure (see [Definite assignment](#definite-assignment)).
+
+A single `local` statement may mix nil-initialized and unassigned typed
+declarations: `local count: integer, note: string?` initializes `note` to `nil`
+and tracks `count` under definite assignment. Omitting both the type annotation
+and the initializer (`local inferred`) is always a compile-time error.
+
+```titan
+local function next_sample(state: integer): (integer, float)
+    const next_state = (state * 1103515245 + 12345) & 0x7fffffff
+    return next_state, (next_state as float) / 2147483648.0
+end
+
+function sample_twice(seed: integer): float
+    local rng = seed
+    local u: float
+    rng, u = next_sample(rng)
+    const first = u
+    rng, u = next_sample(rng)
+    return first + u
+end
+```
 
 ```text
--- compile error: boolean does not admit missing nil
-local ready: boolean
-
--- compile error: integer requires an initializer
-local count: integer
-
 -- compile error: no initializer to infer type from
 local inferred
 ```
 
+### Definite assignment
+
+Typed uninitialized mutable locals of non-nil-admitting types are checked by
+definite-assignment analysis before code generation:
+
+- **Reads and captures.** Every reachable read of an unassigned local—as a bare
+  variable, a call or method receiver, a field or index base, an operand, a
+  branch condition, or a `return`/`raise` expression—is a compile-time error
+  until every control-flow path reaching that point has assigned the local.
+  Capturing a potentially unassigned local in an anonymous function (lambda) is
+  also a compile-time error, even if the lambda is not called immediately.
+- **Assignment timing.** A simple assignment (`x = expr` or `a, x = exprs`)
+  marks `x` assigned only *after* all target subexpressions and right-hand
+  expressions have been checked. Self-referential statements such as
+  `x = x + 1` or `x, x.field = make(), 1` still reject reading `x` before its
+  first assignment.
+- **Branches (`if` and `case`).** After `if ... elseif ... else ... end`, a
+  local is definitely assigned if every reachable branch assigns it (an `if`
+  without `else` preserves the entry state along the false path). After
+  `case ... when ... else ... end`, a local is definitely assigned if every
+  reachable arm assigns it and either every variant of the closed union is
+  covered or an explicit `else` arm is present and assigns it or terminates
+  (see [Tagged Unions and Pattern Matching](unions.md#coverage-and-non-fallthrough-proof)).
+  Branches that terminate via `return`, `raise`, `break`, or a non-exiting loop
+  do not contribute to fallthrough.
+- **Loops (`while`, `repeat`, `for`).** Because `while`, numeric `for`, and
+  generic `for` may execute zero times, assignments inside their bodies do not
+  establish definite assignment after the loop—except for a literal
+  `while true` loop, whose post-loop state is the intersection of all reachable
+  `break` statements targeting it. A `repeat ... until` loop always executes
+  its body at least once: its `until` condition sees the state after the body
+  (or, for `repeat ... catch ... until`, the intersection of the reachable
+  normal exits of the body and `catch`), and its post-loop state intersects the
+  normal condition exit (omitted when the condition is literal `false`) with
+  all reachable `break` states.
+- **`catch` and `defer`.** Because a protected region may fail before reaching
+  an assignment, both `catch` and `defer` start from the definite-assignment
+  state at entry to the protected region. After a block with `catch`, a local
+  is definitely assigned when every reachable normal exit of both the body and
+  `catch` assigns it. A `defer` that cannot fall through (such as one that
+  raises unconditionally or enters a non-exiting loop) overrides both normal
+  fallthrough and any pending `break` targeting an enclosing loop (see
+  [Errors and Resource Cleanup](error-handling.md#handling-errors-with-catch)).
+- **Non-assignable C types and `foreign function`.** Uninitialized `local`
+  declarations reject C types that cannot be declared or assigned as ordinary
+  objects: `foreign void`, raw C function types (use a function pointer
+  instead), incomplete C aggregates, fixed C arrays, and non-assignable C
+  aggregates (structs with flexible array members, `const`-qualified aggregate
+  typedefs, or structs/unions containing a `const` field, anonymous `const`
+  member, or `const`-element array). Inside a source-defined `foreign function`
+  body, definite-assignment uninitialized locals do not apply: only nullable C
+  pointers may omit an initializer (defaulting to `NULL`), and all other C
+  locals require an initializer.
+
+```titan
+function choose_label(flag: boolean): string
+    local label: string
+    if flag then
+        label = "yes"
+    else
+        label = "no"
+    end
+    return label
+end
+```
+
+```text
+local count: integer
+local bad = count + 1       -- compile error: may be uninitialized when used
+local fn = function (): integer
+    return count            -- compile error: cannot capture potentially uninitialized local
+end
+```
 ### `const` locals
 
 Read-only block locals are declared with `const` or `local const` (the two
@@ -237,8 +331,13 @@ stops when the `until` condition is truthy. Both conditions accept any type
 under Lua truthiness—remember that `0` is truthy, so `while n do` does not
 stop when `n` reaches `0`.
 
-As in Lua, the `until` expression is evaluated inside the scope of the loop
-body, so it can read locals declared in the body:
+As in Lua, for a plain `repeat ... until` loop (including one with `defer`),
+the `until` expression is evaluated inside the scope of the loop body, so it
+can read locals declared in the body. When `repeat` carries a `catch` trailer
+(`repeat ... catch ... until`), the protected body and `catch` are sibling
+scopes that both close before `until`, so neither sibling's locals are visible
+in the `until` condition (see
+[Errors and Resource Cleanup](error-handling.md#handling-errors-with-catch)).
 
 ```titan
 function first_present(items: {integer}): integer?
@@ -419,8 +518,10 @@ statement of its block (optionally followed by `;`).
   reachable control path must end in `return`, `raise`, or a non-fallthrough
   construct. Non-fallthrough analysis recognizes complete `if`/`elseif`/`else`
   chains, exhaustive `case` statements over a closed union (or with a
-  terminating `else`), and literal `while true` loops with no reachable
-  `break` and no falling-through enclosing `catch`.
+  terminating `else`), literal `while true` loops with no reachable `break`,
+  `repeat ... until false` loops (or `repeat` loops whose body cannot fall
+  through) with no reachable `break`, and blocks with a non-falling-through
+  `defer`, provided no enclosing `catch` falls through.
 - A function returning only a flexible tail `(...: T)` may fall off the end or
   use bare `return` to return zero values.
 

@@ -97,7 +97,7 @@ A module initializes at most once per Lua state; subsequent imports or `require`
 Three readonly names are predeclared inside ordinary Titan code:
 
 - `ffi` names the module's compile-time C namespace populated by `foreign import` directives. A declaration may shadow `ffi`, but assignment cannot replace it.
-- `M` identifies the current module inside functions, methods, lambdas, and the module initializer. `M.member` reaches a module declaration—including local or keyword-named members—even when a local shadows its name, and `M.Type` selects a module type in annotations despite a local or generic shadow. With `foreign import "titan/ffi.h"`, `M as foreign *Udata` exposes the borrowed native module pointer.
+- `M` identifies the current module inside functions, methods, lambdas, and the module initializer. `M.member` reaches a module declaration—including local or keyword-named members—even when a local shadows its name, and `M.Type` selects a module type in annotations despite a local or generic shadow. Inside a module-variable initializer, qualified `M.member` and `M.Type` also refer to the current module unless a top-level declaration, import, type alias, foreign alias, or Interface shadows `M`. With `foreign import "titan/ffi.h"`, `M as foreign *Udata` exposes the borrowed native module pointer inside ordinary bodies.
 - `L` is the current call's `foreign *lua_State` inside ordinary functions, methods, lambdas, and the module initializer ([Chapter 16](ffi.md)).
 
 Source-defined `foreign function` bodies receive neither `L` nor `M`.
@@ -166,13 +166,36 @@ local magnitude: integer = ffi.abs(-7)
 local divider = strings.rep("-", 16)
 ```
 
-An initializer **cannot** evaluate a reference to the current module's own variables, functions, or methods—even earlier or `const` ones—so initialization cannot observe partially constructed module state. Synthesized default record `new` and union-variant constructors are the sole exception because they only allocate and fill fields; a custom `Record.new` or a named own function used as a value is rejected.
+In addition, a **`const` module variable with a written initializer** (`[local] const name [: type] = expression`) may read **earlier, initialized `const` module variables** of the same logical module—both exported (`const`) and module-private (`local const`). References may use the bare name or qualified `M.name` (including keyword-named members such as `M.end`, as long as no top-level binding, import, alias, or Interface shadows `M`). In a folder module, "earlier" follows logical declaration order: main file declarations first, then contributors in bytewise filename order, so a later contributor may derive constants from the main file or earlier contributors.
+
+```titan
+local const base_port = 8000
+const http_port = base_port + 80
+const end = 2
+const double_end = M.end * 2
+
+function ports(): (integer, integer)
+  return http_port, double_end
+end
+```
+
+All other same-module dependencies remain rejected during module-variable initialization so initializers cannot observe partially constructed or mutable module state:
+
+- **No cycles or forward references:** A `const` initializer cannot read itself or any later module variable; they are not yet visible at its frontier.
+- **No initializer-less `const` reads:** An earlier `const x: T?` without a written initializer is populated later by the root `do ... end` block, so reading it from a subsequent `const` initializer is rejected.
+- **No mutable variable reads or consumers:** Reading an earlier mutable module variable is rejected, and a mutable module-variable initializer cannot read any same-module variable (including an earlier `const`).
+- **No own callables:** Neither mutable nor `const` initializers may evaluate references or calls to the current module's own functions, methods, static functions, custom `Record.new`, source `foreign function`s, or generated constructors used as first-class values. Direct calls to synthesized default record `new` and union-variant constructors are the sole exception because they only allocate and fill fields.
 
 ```text
-seed = 10
-next_seed = seed + 1          -- compile error: reads own module variable
-computed = compute()          -- compile error: calls own module function
-callback = compute            -- compile error: reads own module function
+const pending: integer?
+local seed = 10
+const later_read = forward_const   -- compile error: not yet declared at this frontier
+const forward_const = 1
+const from_pending = pending       -- compile error: reads initializer-less const
+const from_mutable = seed + 1      -- compile error: reads mutable module variable
+next_seed = forward_const + 1      -- compile error: mutable initializer reads own const
+computed = compute()               -- compile error: calls own module function
+callback = compute                 -- compile error: reads own module function
 ```
 
 Creating a callable without running it is allowed: an initializer may store a lambda, a bound own method (`Counter(1):current`), or an own record/union converted to an Interface, directly or inside containers and constructors. A lambda body may freely refer to the module's declarations because it runs only when called later:
@@ -200,10 +223,13 @@ do
 end
 ```
 
-An initializer must not **expose** any own callable—a lambda, a bound own method, an Interface holding an own value, or a value of an own record/union that has methods—to an explicit or implicit call evaluated during initialization. Passing one as an argument to a call (even nested inside an Array, Map, or constructor), calling it directly, or passing it into a Map operation that could invoke a metamethod (`__index`, `__eq`, `__len`, or Map spread on a non-fresh Map) is rejected:
+An initializer must not **expose** any own callable—a lambda, a bound own method, an Interface holding an own value, or a value of an own record/union that has methods (including inside an Option)—to an explicit or implicit call evaluated during initialization. Passing one as an argument to a call (even nested inside an Array, Map, or constructor), calling it directly, or passing it into a Map operation that could invoke a metamethod (`__index`, `__eq`, `__len`, or Map spread on a non-fresh Map) is rejected. Call-exposure tracking propagates across same-module `const` reads: a later `const` may store or copy an earlier `const` that holds an own callable, but invoking it or passing it to a call or metatable-bearing Map operation is rejected with the same rule:
 
 ```text
 -- Assume `sorter` and `registry` are imported modules:
+const fn_const = function (x: integer): integer return x + 1 end
+const fn_alias = fn_const                 -- ok: stored, not invoked or exposed
+const bad_call = fn_const(1)              -- compile error: exposes anonymous function
 a = Counter(1):current()                  -- compile error: invokes own method
 b = sorter.sort({3, 1}, function (x: integer, y: integer): boolean
   return x < y
@@ -211,7 +237,7 @@ end)                                      -- compile error: passes lambda to cal
 c = registry.add({Counter(1):current})    -- compile error: nested in call argument
 ```
 
-Fresh Map literals have no metatable, so indexing, `#`, spread, or equality between fresh Map literals does not trigger exposure. Likewise, if an initializer stores an own callable through an imported record's generated default constructor, the compiled consumer requires that the imported provider keeps its default generated `new` rather than replacing it with custom code.
+Fresh Map literals have no metatable, so indexing, `#`, spread, or equality between fresh Map literals does not trigger exposure. Likewise, if an initializer stores an own callable through an imported record's generated default constructor (directly or via an earlier `const`), the compiled consumer requires that the imported provider keeps its default generated `new` rather than replacing it with custom code.
 
 ### Module initialization block
 

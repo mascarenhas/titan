@@ -57,22 +57,22 @@ print(m.sum_list(m.sample())) --> 10
 | ---: | --- | --- |
 | 1 | [A Tour of Titan](tour.md) | Runnable walkthrough of executables, containers, options, records, unions, cleanup, Lua modules, async tasks, threads, and native tests. |
 | 2 | [Lexical Structure, Values, and Expressions](expressions.md) | Tokens, literals, basic scalar types, Lua-faithful arithmetic and comparisons, Option-aware `and`/`or`, concatenation, length, and `as`/`is`. |
-| 3 | [Statements, Scope, and Control Flow](statements.md) | Lexical blocks, `local` and `const` bindings, assignment, `if` truthiness, `while`/`repeat`, numeric and generic `for`, `return`, and `break`. |
+| 3 | [Statements, Scope, and Control Flow](statements.md) | Lexical blocks, `local` and `const` bindings, typed uninitialized locals and definite assignment, assignment, `if` truthiness, `while`/`repeat`, numeric and generic `for`, `return`, and `break`. |
 | 4 | [Functions, Arguments, and Results](functions.md) | Declarations, arity adjustment, optional `T?` parameters, named calls, multiple and flexible returns, variadics, spreads, and standalone `main`. |
 | 5 | [First-Class Functions and Closures](closures.md) | Function types, functions as values, contextual lambda inference, lexical captures, bound methods, callable adjustment, and cross-state snapshots. |
 | 6 | [Arrays, Maps, and Iteration](arrays-maps.md) | Distinct Arrays and Maps, 1-based indexing and holes, concrete Array literals and optional maybe-const views, Map equality, and iteration. |
 | 7 | [Records and Methods](records.md) | Nominal records, `Record(...)` shorthand and custom `new`, mutable/`const`/`local` fields, instance methods, static functions, and optional receivers. |
-| 8 | [Tagged Unions and Pattern Matching](unions.md) | Closed nominal unions, positional and named payload parts, variant constructors, `case ... when ... else`, and non-fallthrough coverage analysis. |
+| 8 | [Tagged Unions and Pattern Matching](unions.md) | Closed nominal unions, positional and named payload parts, variant constructors, `case ... when ... else`, and closed-union non-fallthrough and definite-assignment analysis. |
 | 9 | [Interfaces](interfaces.md) | Nominal behavioral views, `const` field snapshots, structural satisfaction at conversion sites, `io` interfaces in practice, and `is`/`as` downcasts. |
 | 10 | [Generics](generics.md) | Type parameters `<\|T\|>` on records, unions, Interfaces, and functions, Interface constraints, local inference, erasure, dynamic boundaries, and [optional generic containers](generics.md#optional-arrays-and-maps). |
 | 11 | [Type Aliases, Options, and Dynamic `value`](types.md) | Transparent `type` aliases, `T?` auto-unwrapping and `?` bindings, checked dynamism with `value`, strict projections, and conversion boundaries. |
-| 12 | [Errors and Resource Cleanup](error-handling.md) | Choosing options versus `raise`, lexical `defer` cleanup, `catch` with `error` and `traceback`, re-raising, and `titan.backtrace()`. |
+| 12 | [Errors and Resource Cleanup](error-handling.md) | Choosing options versus `raise`, lexical `defer` cleanup, `catch` with `error` and `traceback`, definite assignment across `catch`/`defer`/`repeat`, re-raising, and `titan.backtrace()`. |
 
 ### Part II — Modules, Concurrency, and Interoperability
 
 | Ch. | Chapter | Summary |
 | ---: | --- | --- |
-| 13 | [Modules and Program Structure](modules.md) | Flat and folder modules, visibility, module initializers, standard short imports, target variants, `.titan` source imports, LDoc comments, and [LuaRocks module packaging](modules.md#packaging-and-distributing-modules-with-luarocks). |
+| 13 | [Modules and Program Structure](modules.md) | Flat and folder modules, visibility, module initializers and same-module `const` derivation, standard short imports, target variants, `.titan` source imports, LDoc comments, and [LuaRocks module packaging](modules.md#packaging-and-distributing-modules-with-luarocks). |
 | 14 | [Concurrency: Tasks, Channels, and Threads](concurrency.md) | Cooperative `async` Tasks, combinators, cancellation, same-state channels, multi-core OS threads, bounded MPMC channels, and stackful coroutines. |
 | 15 | [Interoperating with Lua](lua-interop.md) | Requiring Titan modules from Lua, cross-boundary representations, dynamic conversions versus strict guards, calling Lua via `lua`, and multiple states. |
 | 16 | [Calling C: The Foreign Function Interface](ffi.md) | Unsafe boundary rules, `foreign import`, C types, pointers, operators, casts, strings, automatic and `owned` storage, embedded C fields, and linking. |

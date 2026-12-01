@@ -469,12 +469,16 @@ COwned       = {"pointee", "count"}
 CModule      = {"name", "members", "type_members"}
 ```
 
-Declaration origins are not constructor fields: conversion sets `origin` on
-named typedefs and aggregates, and `types.c_declaration_origin(typ)` reads
-`typ.origin` or `typ._ffi_scope`. `CNamed` is the serialized backreference used
-for aggregate cycles (below). `CFunction` deliberately has no parameter-name
-field. Callback/function-pointer types remain structural; declaration
-spellings stay on raw CTypes until a direct foreign member is built.
+Declaration origins and `has_const_member` are optional fields outside the
+`typedecl` constructor tuple: conversion sets `origin` on named typedefs and
+aggregates, `types.c_declaration_origin(typ)` reads `typ.origin` or
+`typ._ffi_scope`, and `types.CStruct`/`types.CUnion` accept an optional trailing
+`has_const_member` boolean (stored only when `true`, left `nil` otherwise, and
+included in `type_equals` and `types.is_exportable_c_type_graph`). `CNamed` is
+the serialized backreference used for aggregate cycles (below). `CFunction`
+deliberately has no parameter-name field. Callback/function-pointer types remain
+structural; declaration spellings stay on raw CTypes until a direct foreign
+member is built.
 
 `types.resolve_c_typedef` unwraps `CTypedef` chains. The type predicates keep
 three different questions separate:
@@ -614,15 +618,22 @@ state. The intrinsic opaque `lua_State` descriptor is additionally accepted
 as a pointer pointee, including within a callback signature.
 
 Named `CTypedef`, `CStruct`, and `CUnion` declarations additionally carry a
-compact `origin` identity copied from their defining header provenance.
-Their recursively exportable fields, fixed `CArray` extents, qualifiers, and
-completeness enter the public metadata. Cycles through aggregate pointers use
-qualified `CNamed` backreferences; decoding resolves them before publication
-and restores field owner/name views. By-value cycles, FAM aggregates,
-unspellable anonymous aggregates, enum identities, and noncanonical array
-expressions are rejected. Native layout recipes retain the same checked graph.
-Neither metadata format transports header contents or emits replacement C
-definitions.
+compact `origin` identity copied from their defining header provenance, and
+`CStruct`/`CUnion` optionally carry `has_const_member = true` when any named or
+anonymous member makes whole-object C99 assignment illegal. `types.serialize`
+emits `has_const_member` only when true (as a trailing `,true` after `origin`),
+`nominallayout.lua` appends it as an optional 9th recipe element (still
+accepting 8-element recipes), and `declarationschemas.lua` (`boolean?`),
+`driver.lua` (`portable_c_descriptor_fields`), and `sourceinterface.lua`
+(`flag`) all admit it optionally so existing ABI, header-cache, and layout
+version constants remain frozen and backward-compatible. Their recursively
+exportable fields, fixed `CArray` extents, qualifiers, and completeness enter
+the public metadata. Cycles through aggregate pointers use qualified `CNamed`
+backreferences; decoding resolves them before publication and restores field
+owner/name views. By-value cycles, FAM aggregates, unspellable anonymous
+aggregates, enum identities, and noncanonical array expressions are rejected.
+Native layout recipes retain the same checked graph. Neither metadata format
+transports header contents or emits replacement C definitions.
 
 After final C-environment extraction, the checker compares imported public C
 declarations with the consumer's visible declarations by origin and shape.
@@ -679,9 +690,15 @@ Pointer and array suffixes are applied in declaration order. Typedefs become
 `CTypedef(name, target)`. Structs and unions become `CStruct`/`CUnion` objects
 with a named field table and array part; the converter registers a composite
 owner in `symtab.foreign_types` before walking fields so recursive pointer
-fields reuse the same owner. Definitions from the complete module C environment
+fields reuse the same owner. `populate_struct_or_union` also computes
+`owner.has_const_member` (stored as `true` or `nil`) by checking `const`
+qualifiers on named fields (`convert_type`) and inspecting anonymous members
+(such as `const int : 4;` or anonymous nested aggregates, which are omitted
+from `owner.fields` but checked via `has_const_qualifier` and
+`c_member_nonassignable`); `anonymous_aggregates_compatible` and
+`prototype_tag_reextractions_compatible` compare `has_const_member` alongside
+`has_fam` and field shape. Definitions from the complete module C environment
 complete that canonical owner before any module initializer is checked.
-
 Foreign function declarations are stored in the C module's value namespace
 as their authoritative `Type.CFunction`. Its `params`, single `ret`, C
 `vararg` bit, ABI, prototype/old-style state, return qualifiers, typedef
@@ -732,6 +749,20 @@ The checker has FFI-specific handling in a few narrow places:
   their component/signature types. Record fields and union parts instead use
   separate nominal-storage eligibility, which admits complete fixed non-GC
   aggregates and arrays without granting them a general boxed representation.
+* `Ast.StatDecl` without an initializer (`checker/statements.lua`) enforces C
+  assignability rules differently inside and outside source `foreign function`
+  bodies:
+  - Inside a `foreign function` (`checker._foreign_function_depth > 0`), only
+    types passing `types.accepts_missing_nil` (nullable C pointers) may omit an
+    initializer (defaulting to `NULL`); all other C locals require an
+    initializer.
+  - In ordinary Titan functions, nullable C pointers still default to `NULL`,
+    while assignable C scalars and complete C structs/unions enter
+    [definite-assignment tracking](checker.md#definite-assignment). `CVoid`,
+    raw `CFunction`, incomplete C objects, `CArray`, and
+    `c_unassignable_aggregate(typ, seen)` (`checker/c_types.lua` — covering
+    const-qualified aggregate typedefs, `has_fam`, `has_const_member`, and
+    recursively const fields or array elements) are rejected.
 * `Ast.VarDot` on a `CModule` selects only ordinary C value members.
   `Ast.ExpForeignType` is the dedicated type receiver for `foreign T.new()`,
   `.new_array(n)`, `.sizeof`, and `.alignof`; same-named values do not interfere.
