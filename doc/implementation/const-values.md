@@ -93,22 +93,31 @@ precedes it are in
 
 ## Checker rules for declarations
 
-`types.accepts_missing_nil` is the shared narrow predicate for omitted local
-initializers, initializer-less module variables, callable missing-result
+`types.accepts_missing_nil` is the shared narrow predicate for nil-defaulted
+omitted initializers, initializer-less module variables, callable missing-result
 fill, and other missing-slot rules. It admits Nil, Value, Option, and CPointer
 targets: the actual nil-bearing representation domain, not general assignment
 adjustment. In particular, truthiness cannot make a Boolean declaration
-initializer-less.
+nil-defaulted.
 
 For a mutable `StatDecl` with no expression list
-(`checker/statements.lua`, the `Ast.StatDecl` visitor), the checker:
+(`checker/statements.lua`, the `Ast.StatDecl` visitor), the checker branches on
+`checker._foreign_function_depth`:
 
-1. requires every declaration to have a written type;
-2. resolves and validates each type;
-3. requires `accepts_missing_nil` for each slot;
-4. synthesizes one `Ast.ExpNil` per declaration; and
-5. runs the ordinary finite expression-list adjustment so the coder sees the
-   same normalized shape as an explicit nil list.
+- Inside a source `foreign function` body (`_foreign_function_depth > 0`), every
+  declaration must have a written type satisfying `types.accepts_missing_nil`
+  (nullable C pointers), and the checker normalizes `node.exps` to synthesized
+  `Ast.ExpNil` nodes.
+- In ordinary Titan code, every declaration still requires a written type and
+  goes through `checkdecl`. Each `types.accepts_missing_nil` slot receives a
+  checked `Ast.ExpNil`. `CVoid`, raw `CFunction`, incomplete C objects,
+  `CArray`, and `c_unassignable_aggregate` are rejected. Every other valid type
+  marks `decl._uninitialized = true`, records `decl._da_block_depth = #st.blocks`,
+  calls `da_track_decl()`, and sets `node._has_uninitialized = true` (leaving
+  `node.exps = {}` and `node._result_adjustment = nil`) for
+  [definite-assignment checking](checker.md#definite-assignment). If no slot is
+  unassigned, `node.exps` keeps the synthesized `ExpNil` list and normal
+  expression-list adjustment.
 
 Const locals arrive only with an expression list. Their `Decl.isconst` flag is
 checked after lvalue resolution and before `_assigned` bookkeeping, which keeps
@@ -117,16 +126,43 @@ storage.
 
 Initialized const and mutable `TopLevelVar` nodes share the
 [initializer dependency check](checker.md#staged-top-level-collection-and-body-checking)
-in `checker/declarations.lua`. This is a runtime initialization-safety rule,
-not constant folding: foreign values/calls and earlier imported members/calls
-are valid, while evaluating a reference to an own-module variable, function,
-or method is not. Lambdas, bound own methods, own Interface implementations,
-and own method-bearing record/union values may be stored because creating them
-runs no body; they are rejected where an explicit or implicit call evaluated
-by the initializer could invoke them. The shared check classifies Map index,
-equality, length, and spread dispatch; an operation whose dispatching operands
-all have fixed origins creates no Map exposure. Constness adds no separate
-exception or exposure state.
+(`initializer_error(root, modname, consumer_is_const)` in
+`checker/declarations.lua`). This is a runtime initialization-safety rule, not
+constant folding: foreign values/calls and earlier imported members/calls are
+valid, while evaluating a reference to an own-module function, method, or
+mutable variable is not.
+
+When the consumer is an initialized `const` (`node.isconst and not
+node._initializerless_const`, passed as `consumer_is_const`), an `Ast.ExpVar`
+referencing an earlier initialized `const` `TopLevelVar` (`decl.isconst and not
+decl._initializerless_const`) of the same logical module is permitted.
+`mark_toplevel_duplicates` stamps `_toplevel_order` in flat or combined folder
+order, and `symtab:hidden_from_initializer` hides any `TopLevelVar` with
+`_toplevel_order >= st.initializer_order`, so forward references and cycles are
+rejected as undeclared. Qualified `M.name` and `M.Type` work at module-variable
+frontiers through `symtab:resolve_current_module_qualifier` (`symtab.lua`),
+which returns `st.current_module_decl` only when `st.initializer_order ~= nil`
+and no top-level value, type alias, foreign alias, or Interface declares `M`.
+
+Lambdas, bound own methods, own Interface implementations, and own
+method-bearing record/union values (including when carried through `Type.Option`
+bindings, while nil-only Options stay callback-free)
+may be stored because creating them runs no body; they are rejected where an
+explicit or implicit call evaluated by the initializer could invoke them.
+`initializer_error` returns `(err, callable_err)` and `toplevel_visitor` caches
+`node._init_callable_error = (err == nil) and callable_err or nil`. When a
+subsequent `const` reads an earlier `const`, `initializer_error` propagates
+`decl._init_callable_error` in O(1) without re-traversing the provider's AST,
+preserving the distinction between `dependency` and `lambda_exposure`
+diagnostics. The shared check classifies Map index, equality, length, and spread
+dispatch; an operation whose dispatching operands all have fixed origins creates
+no Map exposure.
+
+In `coder/declarations.lua`, `codevardec` assigns
+`node._slot = "&_mod->uv[index].uv"` before calling `codeexp(ctx, node.value)`.
+Because top-level variables are lowered in AST declaration order, every earlier
+`const` already has its `_slot` populated when a later `const` initializer reads
+it directly from `_mod->uv`.
 
 Every initializer-less `TopLevelVar` requires an explicit nil-bearing type;
 the checker replaces `value == nil` with a checked `ExpNil`. A const one also
@@ -292,7 +328,10 @@ qualifier; the semantic type, never the C carrier alone, chooses the tag.
 
 ## Generated storage and Lua writes
 
-Checker-synthesized nil values keep local/module declaration lowering uniform.
+Checker-synthesized nil values keep nil-defaulted module and local declaration
+lowering uniform, while definite-assignment uninitialized locals lower through
+`coder._codeuninitializeddecl` (with `code_nil_rvalue` for nil-admitting
+siblings in mixed lists; see [Locals and assignment](codegen-constructs.md#locals-and-assignment)).
 The coder asserts that a rejected const assignment cannot reach a native store
 (`coder/statements.lua`). Generated Lua write dispatch keeps an explicit arm
 for each const member that raises instead of omitting the setter, which would

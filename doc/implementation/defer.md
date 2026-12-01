@@ -87,17 +87,38 @@ tail after a `defer`.
   defer tail it checks the tail in the current block, saves the resulting
   bindings for the code that follows, and temporarily restores the defer-point
   bindings while it checks the cleanup as the sibling finally. Cleanup
-  therefore sees bindings that existed at the defer point but not locals
-  declared in the tail. The ordinary finally bans on `return` and escaping
-  `break` apply ([checker rules](error-handling.md#checker-rules)).
-  `checker/declarations.lua` rejects `defer` inside a source-defined foreign
-  function with a defer-specific message.
+  therefore sees bindings and definite-assignment state (`entry_da`) that
+  existed at the defer point, not locals declared or assigned later in the
+  tail. The ordinary finally bans on `return` and escaping `break` apply
+  ([checker rules](error-handling.md#checker-rules)). When cleanup cannot fall
+  through (`finally_diverges = fret or (entry_da.reachable and not
+  finally_da.reachable)`), `Ast.StatTry` retracts any pending `break`s
+  accumulated for the innermost enclosing loop (`target_loop.has_break`,
+  `target_loop.da_break_exit`) back to their saved pre-try values, because
+  `dispatch_after_finally` is never reached. `checker/declarations.lua` rejects
+  `defer` inside a source-defined foreign function with a defer-specific
+  message.
 * **Code generator** (`titan-compiler/coder/statements.lua`): `codetry` emits a
   defer tail with `codetransparentblock` instead of a nested C block, and the
   statement dispatcher first calls `predeclare_defer_tail` to hoist the tail's
-  local (and spill) declarations ahead of the boundary, so tail locals remain in
-  C scope for a following `repeat` condition. Everything else, including
-  pending-action dispatch and recovery, is the shared `finally` path.
+  local, capture-box, root-slot, and spill declarations ahead of the boundary,
+  so tail locals remain in C scope for a following `repeat` condition and are
+  in a GC-safe state before any earlier recovery landing can fire.
+  `predeclare_defer_tail`:
+  - skips never-assigned uninitialized locals (`decl._uninitialized and not
+    decl._assigned`);
+  - predeclares boxed captured locals (`decl._captured and decl._assigned`) as
+    `Udata * volatile _box_<name> = NULL;` with a nil-initialized `_box_slot`,
+    which `coder._codeinitializeddecl` and `coder._codeuninitializeddecl` reuse
+    by passing `predeclared = true` to `newbox(ctx, typ, boxvar, slot,
+    predeclared)`;
+  - reserves `decl._slot` and emits `setnilvalue(decl._slot)` for unboxed
+    GC-bearing locals that are either volatile-home or `decl_needs_spill`
+    (paired with `getslot_or_null` in `spill_reload`); and
+  - stops scanning a defer tail at `is_terminator(stat)` so unreachable
+    statements are not predeclared.
+  Everything else, including pending-action dispatch and recovery, is the
+  shared `finally` path.
 
 Deferred cleanup participates in the same setjmp liveness analysis as any
 finally; see

@@ -74,10 +74,22 @@ selection, and qualifies every saved identity with its committed generation.
 The observation points (`completion_lexical`, `completion_qualified_type`,
 `completion_members`, `completion_foreign`, and `completion_finish` in
 `titan-compiler/checker/completion.lua`) precede failed lookup of the dummy and the current-module
-`M.member` rewrite. Standalone references are checked far enough to capture their
-receiver in completion mode; their ordinary statement error remains. Lexical
-facts observe the symbol table at its actual initializer, loop, repeat, catch,
-closure and generic lifetime. Member facts use the resolved and specialized
+`M.member` rewrite. `completion_qualified_type` resolves the module qualifier
+through `st:resolve_current_module_qualifier(node.module)`, enabling `M.@` type
+completion at module-variable initializer frontiers while preserving any
+top-level binding, alias, or Interface named `M`. Standalone references are
+checked far enough to capture their receiver in completion mode (and `StatCall`
+stamps standalone statement-head `VarName` nodes
+`_completion_statement_head = true`); their ordinary statement error remains.
+Lexical facts observe the symbol table at its actual initializer, loop, repeat,
+catch, closure and generic lifetime. `completion_lexical` accepts the lookup
+`mode` threaded from `Ast.VarName`/`Ast.VarDot` (`checker/variables.lua`): in
+`kind == 'lexical'` positions, it filters out unassigned definite-assignment
+locals (`da_is_unassigned_local(decl)`) whenever they belong to an outer
+function (`decl._funcdepth ~= #func_stack`, where capturing them would fail) or
+whenever the caret is in a read position (`mode ~= 'write' and not
+node._completion_statement_head`), while still offering them at write targets
+and unfinished statement heads. Member facts use the resolved and specialized
 receiver, direct source-import visibility, interface view, and dot/colon split.
 C field candidates reuse the real aggregate/typedef/pointer/owned and final
 macro-projection lookup. Foreign names use the distinct C type environment,

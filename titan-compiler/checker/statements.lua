@@ -36,11 +36,20 @@ function checkcondition(node, st, errors)
 end
 
 function checkrepeat(node, st, errors)
+    local ret = false
     for _, stat in ipairs(node.block.stats) do
-        checkstat(stat, st, errors)
+        if not ret then
+            ret = checkstat(stat, st, errors)
+            if ret then
+                da_set_state(DA_DEAD)
+            end
+        end
     end
+    local after_body = da_state()
+    node._until_unreachable = (not after_body.reachable) or nil
     checkcondition(node.condition, st, errors)
-    return false
+    da_set_state(after_body)
+    return ret
 end
 
 -- Typechecks a for loop statement
@@ -128,8 +137,10 @@ function checkfor(node, st, errors)
             node.decl._type, node.inc, errors, node.inc.loc)
     end
 
+    local cur = da_state()
+    da_set_state(cur)
     checkstat(node.block, st, errors)
-
+    da_set_state(cur)
     return false
 end
 
@@ -738,7 +749,10 @@ function checkforin(node, st, errors)
     for _, decl in ipairs(node.decls) do
         declare(decl, st, errors)
     end
+    local cur = da_state()
+    da_set_state(cur)
     checkstat(node.block, st, errors)
+    da_set_state(cur)
     return false
 end
 
@@ -751,7 +765,12 @@ end
 function checkblock(node, st, errors)
     local ret = false
     for _, stat in ipairs(node.stats) do
-        ret = ret or checkstat(stat, st, errors)
+        if not ret then
+            ret = checkstat(stat, st, errors)
+            if ret then
+                da_set_state(DA_DEAD)
+            end
+        end
     end
     return ret
 end
@@ -831,7 +850,51 @@ end
 checkstat_visitor = util.make_visitor({
     ["Ast.StatDecl"] = function(node, st, errors)
         if #node.exps == 0 then
+            if checker._foreign_function_depth > 0 then
+                local nils = {}
+                local missing_init = false
+                for index, decl in ipairs(node.decls) do
+                    local value = ast.ExpNil(decl.loc)
+                    if not decl.type then
+                        checker.typeerror(errors, decl.loc,
+                            "local variable '%s' without an initializer requires an explicit type",
+                            decl.name)
+                        decl._type = types.Invalid()
+                        value._type = decl._type
+                    else
+                        checkdecl(decl, st, errors)
+                        if decl._type._tag == "Type.Invalid" then
+                            value._type = decl._type
+                        elseif types.accepts_missing_nil(decl._type) then
+                            checkexp(value, st, errors, decl._type)
+                            value = coerce_and_check(
+                                value, decl._type,
+                                "nil initialization of local variable " ..
+                                    decl.name,
+                                errors, decl.loc)
+                        else
+                            missing_init = true
+                        end
+                    end
+                    nils[index] = value
+                    declare(decl, st, errors)
+                end
+                if not missing_init then
+                    node.exps = nils
+                    node._result_adjustment = {
+                        kind = "expression_list_adjustment",
+                        exps = nils,
+                        fixed = nils,
+                        tail_scalars = {},
+                        discards = {},
+                        open_source = nil,
+                    }
+                end
+                return
+            end
+
             local nils = {}
+            local has_uninitialized = false
             for index, decl in ipairs(node.decls) do
                 local value = ast.ExpNil(decl.loc)
                 if not decl.type then
@@ -842,32 +905,66 @@ checkstat_visitor = util.make_visitor({
                     value._type = decl._type
                 else
                     checkdecl(decl, st, errors)
-                    if not types.accepts_missing_nil(decl._type) then
+                    local typ = decl._type
+                    local rtyp = types.is_direct_c(typ) and c_resolve(typ) or nil
+                    if typ._tag == "Type.Invalid" then
+                        value._type = typ
+                    elseif rtyp and rtyp._tag == "Type.CVoid" then
                         checker.typeerror(errors, decl.loc,
-                            "local variable '%s' cannot be initialized with nil because type '%s' does not accept nil",
-                            decl.name, types.tostring(decl._type))
-                        value._type = types.Invalid()
-                    else
-                        checkexp(value, st, errors, decl._type)
+                            "local variable '%s' cannot have C void type",
+                            decl.name)
+                        decl._type = types.Invalid()
+                        value._type = decl._type
+                    elseif rtyp and rtyp._tag == "Type.CFunction" then
+                        checker.typeerror(errors, decl.loc,
+                            "local variable '%s' cannot have raw C function type '%s'; use a function pointer",
+                            decl.name, types.tostring(typ))
+                        decl._type = types.Invalid()
+                        value._type = decl._type
+                    elseif types.accepts_missing_nil(typ) then
+                        checkexp(value, st, errors, typ)
                         value = coerce_and_check(
-                            value, decl._type,
+                            value, typ,
                             "nil initialization of local variable " ..
                                 decl.name,
                             errors, decl.loc)
+                    elseif incomplete_c_object_error(typ, st, "declaration") then
+                        value._type = types.Invalid()
+                    elseif types.is_c_array(typ) then
+                        checker.typeerror(errors, decl.loc,
+                            "local variable '%s' of C array type '%s' requires an initializer",
+                            decl.name, types.tostring(typ))
+                        value._type = types.Invalid()
+                    elseif c_unassignable_aggregate(typ) then
+                        checker.typeerror(errors, decl.loc,
+                            "local variable '%s' of non-assignable C aggregate type '%s' requires an initializer",
+                            decl.name, types.tostring(typ))
+                        value._type = types.Invalid()
+                    else
+                        decl._uninitialized = true
+                        decl._da_block_depth = #st.blocks
+                        has_uninitialized = true
+                        da_track_decl()
                     end
                 end
                 nils[index] = value
                 declare(decl, st, errors)
             end
-            node.exps = nils
-            node._result_adjustment = {
-                kind = "expression_list_adjustment",
-                exps = nils,
-                fixed = nils,
-                tail_scalars = {},
-                discards = {},
-                open_source = nil,
-            }
+            if has_uninitialized then
+                node._has_uninitialized = true
+                node.exps = {}
+                node._result_adjustment = nil
+            else
+                node.exps = nils
+                node._result_adjustment = {
+                    kind = "expression_list_adjustment",
+                    exps = nils,
+                    fixed = nils,
+                    tail_scalars = {},
+                    discards = {},
+                    open_source = nil,
+                }
+            end
             return
         end
 
@@ -956,37 +1053,83 @@ checkstat_visitor = util.make_visitor({
     end,
 
     ["Ast.StatBlock"] = function(node, st, errors)
-        return st:with_block(checkblock, node, st, errors)
+        local ret = st:with_block(checkblock, node, st, errors)
+        da_set_state(da_prune(da_state(), #st.blocks))
+        return ret
     end,
 
     ["Ast.StatWhile"] = function(node, st, errors)
         checkcondition(node.condition, st, errors)
-        local frame = { has_break = false }
+        local cur = da_state()
+        local frame = {
+            has_break = false,
+            da_break_exit = DA_DEAD,
+            block_depth = #st.blocks,
+        }
         loop_depth = loop_depth + 1
         table.insert(loop_frames, frame)
+        da_set_state(cur)
         st:with_block(checkstat, node.block, st, errors)
         table.remove(loop_frames)
         loop_depth = loop_depth - 1
 
+        local literal_true = node.condition._tag == "Ast.ExpBool"
+            and node.condition.value == true
+        if literal_true then
+            da_set_state(frame.da_break_exit)
+        else
+            da_set_state(cur)
+        end
+
         -- A literal-true while cannot fall through unless a reachable break
         -- targets it. Errors still compose soundly: a surrounding StatTry
         -- requires its catch to be non-fallthrough too.
-        return node.condition._tag == "Ast.ExpBool"
-            and node.condition.value == true
-            and not frame.has_break
+        return literal_true and not frame.has_break
     end,
 
     ["Ast.StatRepeat"] = function(node, st, errors)
+        local cur = da_state()
+        local frame = {
+            has_break = false,
+            da_break_exit = DA_DEAD,
+            block_depth = #st.blocks,
+        }
         loop_depth = loop_depth + 1
-        table.insert(loop_frames, { has_break = false })
-        st:with_block(checkrepeat, node, st, errors)
+        table.insert(loop_frames, frame)
+        da_set_state(cur)
+        local body_returns
+        local after_body
+        if node.block._tag == "Ast.StatBlock" then
+            body_returns = st:with_block(checkrepeat, node, st, errors)
+            after_body = da_prune(da_state(), #st.blocks)
+        else
+            -- `repeat ... catch ... until` parses `node.block` as an
+            -- `Ast.StatTry` whose body and catch are sibling scopes; neither
+            -- sibling's inner locals remain visible in `until`.
+            body_returns = checkstat(node.block, st, errors)
+            if body_returns then da_set_state(DA_DEAD) end
+            after_body = da_state()
+            node._until_unreachable = (not after_body.reachable) or nil
+            checkcondition(node.condition, st, errors)
+            da_set_state(after_body)
+        end
         table.remove(loop_frames)
         loop_depth = loop_depth - 1
-        return false
+
+        local literal_false = node.condition._tag == "Ast.ExpBool"
+            and node.condition.value == false
+        local normal_exit = literal_false and DA_DEAD or after_body
+        local exit_da = da_meet(normal_exit, frame.da_break_exit)
+        da_set_state(exit_da)
+        return (body_returns or literal_false) and not frame.has_break
     end,
 
     ["Ast.StatFor"] = function(node, st, errors)
-        local frame = { has_break = false }
+        local frame = {
+            has_break = false,
+            da_break_exit = DA_DEAD,
+            block_depth = #st.blocks,
+        }
         loop_depth = loop_depth + 1
         table.insert(loop_frames, frame)
         st:with_block(checkfor, node, st, errors)
@@ -995,7 +1138,11 @@ checkstat_visitor = util.make_visitor({
     end,
 
     ["Ast.StatForIn"] = function(node, st, errors)
-        local frame = { has_break = false }
+        local frame = {
+            has_break = false,
+            da_break_exit = DA_DEAD,
+            block_depth = #st.blocks,
+        }
         loop_depth = loop_depth + 1
         table.insert(loop_frames, frame)
         st:with_block(checkforin, node, st, errors)
@@ -1020,9 +1167,14 @@ checkstat_visitor = util.make_visitor({
         end
         if valid then
             local frame = loop_frames[#loop_frames]
-            if frame then
+            if frame and da_state().reachable then
                 frame.has_break = true
+                da_record_break(frame)
+            else
+                da_set_state(DA_DEAD)
             end
+        else
+            da_set_state(DA_DEAD)
         end
         return false
     end,
@@ -1052,6 +1204,7 @@ checkstat_visitor = util.make_visitor({
                     node.trace, types.String(), "raise trace", errors)
             end
         end
+        da_set_state(DA_DEAD)
         -- `raise` is a terminator: control never falls through it.
         return true
     end,
@@ -1061,8 +1214,23 @@ checkstat_visitor = util.make_visitor({
         -- SIBLING scopes, not nested: a body local may be undeclared when the
         -- error fires, so it must not be visible in catch/finally. Check each in
         -- its own block, closing the previous one first.
+        local entry_da = da_state()
+        -- A `finally`/`defer` that cannot fall through overrides any pending
+        -- `break` targeting the enclosing loop (`dispatch_after_finally` is
+        -- never reached). Isolate pending breaks for the innermost loop while
+        -- checking body/catch, then either commit or retract them once `fret`
+        -- is known.
+        local target_loop = node.finallyblock and loop_frames[#loop_frames] or nil
+        local saved_has_break, saved_break_exit
+        if target_loop then
+            saved_has_break = target_loop.has_break
+            saved_break_exit = target_loop.da_break_exit
+            target_loop.has_break = false
+            target_loop.da_break_exit = DA_DEAD
+        end
         local saved_block_index, saved_body_block
         local bret
+        da_set_state(entry_da)
         if node._defer_tail then
             -- Parser-lowered `defer` protects the rest of the same simpleblock.
             -- A `repeat ... until` condition is scoped with its body, so locals
@@ -1077,8 +1245,13 @@ checkstat_visitor = util.make_visitor({
         else
             bret = st:with_block(checkstat, node.block, st, errors)
         end
+        if bret then da_set_state(DA_DEAD) end
+        local body_da = node._defer_tail
+            and da_state()
+            or da_prune(da_state(), #st.blocks)
 
         local cret = false
+        local prot_exit
         if node.catchblock then
             -- The catch block binds two implicit locals: `error: value` (the
             -- raised value) and `traceback: string` (its captured trace). They
@@ -1099,41 +1272,61 @@ checkstat_visitor = util.make_visitor({
             node._error_decl = errdecl
             node._traceback_decl = tbdecl
             catch_depth = catch_depth + 1
+            da_set_state(entry_da)
             cret = checkstat(node.catchblock, st, errors)
             catch_depth = catch_depth - 1
             st:close_block()
+            if cret then da_set_state(DA_DEAD) end
+            prot_exit = da_meet(body_da, da_prune(da_state(), #st.blocks))
+        else
+            prot_exit = body_da
         end
 
-        local fret = false
+        local finally_diverges = false
         if node.finallyblock then
             -- A finally is straight-line: no `return` and no finally-escaping
-            -- `break` may leave it (only a `raise` overrides). Bump `in_finally`
-            -- and stamp `finally_loop_floor` to the current loop depth (so a
-            -- `break` to a loop opened INSIDE the finally is still legal),
-            -- saving/restoring the outer floor for nested constructs.
+            -- `break` may leave it (only a `raise` or non-exiting loop
+            -- overrides). Bump `in_finally` and stamp `finally_loop_floor` to
+            -- the current loop depth (so a `break` to a loop opened INSIDE the
+            -- finally is still legal), saving/restoring the outer floor for
+            -- nested constructs.
             st:open_block(node.finallyblock)
             in_finally = in_finally + 1
             local saved_catch = catch_depth
             catch_depth = 0
             local saved_floor = finally_loop_floor
             finally_loop_floor = loop_depth
-            fret = checkstat(node.finallyblock, st, errors)
+            da_set_state(entry_da)
+            local fret = checkstat(node.finallyblock, st, errors)
+            local finally_da = da_state()
             finally_loop_floor = saved_floor
             catch_depth = saved_catch
             in_finally = in_finally - 1
             st:close_block()
+            finally_diverges = fret
+                or (entry_da.reachable and not finally_da.reachable)
+            if finally_diverges then
+                prot_exit = DA_DEAD
+                if target_loop then
+                    target_loop.has_break = saved_has_break
+                    target_loop.da_break_exit = saved_break_exit
+                end
+            elseif target_loop then
+                target_loop.has_break = saved_has_break or target_loop.has_break
+                target_loop.da_break_exit = da_meet(
+                    saved_break_exit, target_loop.da_break_exit)
+            end
         end
 
         if saved_body_block then
             st.blocks[saved_block_index] = saved_body_block
         end
 
+        da_set_state(prot_exit)
         -- Non-fallthrough (B.2): the construct cannot reach its successor iff
         -- the finally cannot fall through, OR the body cannot fall through and
-        -- (there is no catch, or the catch also cannot fall through). `raise`
-        -- counts as a terminator, so an unconditional finally raise satisfies
-        -- `fret`.
-        return (node.finallyblock and fret)
+        -- (there is no catch, or the catch also cannot fall through).
+        return (node.finallyblock and finally_diverges)
             or (bret and (not node.catchblock or cret))
     end,
 
@@ -1252,6 +1445,15 @@ checkstat_visitor = util.make_visitor({
                     end
                 end
             end
+            if var._tag == "Ast.VarName" and var._decl
+               and var._decl._tag == "Ast.Decl"
+               and var._decl._uninitialized
+               and not var._const_write_rejected
+               and not var._decl._readonly
+               and not var._decl._forcontrol
+               and not var._decl._catch_implicit then
+                da_mark_assigned(var._decl)
+            end
         end
         node.exps = adjusted.exps
     end,
@@ -1259,7 +1461,13 @@ checkstat_visitor = util.make_visitor({
     ["Ast.StatCall"] = function(node, st, errors)
         if node.callexp._tag ~= "Ast.ExpCall" then
             local marked = completion_contains(node.callexp, st)
-            if marked then checkexp(node.callexp, st, errors) end
+            if marked then
+                if node.callexp._tag == "Ast.ExpVar"
+                   and node.callexp.var._tag == "Ast.VarName" then
+                    node.callexp.var._completion_statement_head = true
+                end
+                checkexp(node.callexp, st, errors)
+            end
             checker.typeerror(errors, node.callexp.loc,
                 "only a function call may be used as a statement")
             if marked then
@@ -1301,6 +1509,7 @@ checkstat_visitor = util.make_visitor({
             }), st, errors)
         node.exps = adjusted.exps
         node._result_adjustment = adjusted
+        da_set_state(DA_DEAD)
         return true
     end,
 
@@ -1337,6 +1546,8 @@ checkstat_visitor = util.make_visitor({
             end
         end
 
+        local cur = da_state()
+        local arms_exit = DA_DEAD
         local seen_variants = {}
         local covered_variants = 0
         local all_arms_return = true
@@ -1406,34 +1617,72 @@ checkstat_visitor = util.make_visitor({
                 declare(binding, st, errors)
             end
 
+            da_set_state(cur)
             local arm_returns = checkstat(arm.block, st, errors)
-            if not arm_returns then all_arms_return = false end
+            if arm_returns then
+                da_set_state(DA_DEAD)
+            else
+                all_arms_return = false
+            end
             st:close_block()
+            arms_exit = da_meet(arms_exit, da_prune(da_state(), #st.blocks))
         end
 
         local else_returns = false
+        local open_exit
         if node.elseblock then
+            da_set_state(cur)
             else_returns = checkstat(node.elseblock, st, errors)
+            if else_returns then
+                da_set_state(DA_DEAD)
+            end
+            open_exit = da_meet(arms_exit, da_prune(da_state(), #st.blocks))
+        else
+            open_exit = da_meet(arms_exit, cur)
         end
         local variants_exhausted = union ~= nil
             and covered_variants == union.nvariants
-        if all_arms_return and variants_exhausted and not else_returns then
-            node._binary_closed_union = union.name
+        if variants_exhausted then
+            local closed_exit = arms_exit
+            if (all_arms_return and not else_returns)
+               or da_strictly_stronger(closed_exit, open_exit) then
+                node._binary_closed_union = union.name
+            end
+            da_set_state(closed_exit)
+        else
+            da_set_state(open_exit)
         end
         return all_arms_return and (variants_exhausted or else_returns)
     end,
 
     ["Ast.StatIf"] = function(node, st, errors)
+        local cur = da_state()
+        local exit = DA_DEAD
         local ret = true
         for _, thn in ipairs(node.thens) do
+            da_set_state(cur)
             checkcondition(thn.condition, st, errors)
-            ret = checkstat(thn.block, st, errors) and ret
+            da_set_state(cur)
+            local branch_ret = checkstat(thn.block, st, errors)
+            if branch_ret then
+                da_set_state(DA_DEAD)
+            end
+            exit = da_meet(exit, da_state())
+            ret = branch_ret and ret
         end
         if node.elsestat then
-            ret = checkstat(node.elsestat, st, errors) and ret
+            da_set_state(cur)
+            local else_ret = checkstat(node.elsestat, st, errors)
+            if else_ret then
+                da_set_state(DA_DEAD)
+            end
+            exit = da_meet(exit, da_state())
+            ret = else_ret and ret
         else
+            exit = da_meet(exit, cur)
             ret = false
         end
+        da_set_state(exit)
         return ret
     end,
 })
@@ -1445,6 +1694,7 @@ checkstat_visitor = util.make_visitor({
 checkstat = function(node, st, errors)
     local ret = checkstat_visitor(node, st, errors)
     node._always_returns = ret and true or false
+    node._no_fallthrough = (ret or not da_state().reachable) and true or nil
     return ret
 end
 

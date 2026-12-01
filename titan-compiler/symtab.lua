@@ -1,10 +1,22 @@
 local symtab = {}
 local maybe3 = require "titan-compiler.maybe3"
+local ast = require "titan-compiler.ast"
+local types = require "titan-compiler.types"
 
 symtab.__index = symtab
 
 -- Implementation notes: doc/implementation/checker.md#the-symbol-table-symtablua
 function symtab.new(modname)
+    local current_module_decl
+    if type(modname) == "string" then
+        current_module_decl = ast.Decl(nil, "M", nil, false, false)
+        current_module_decl._type = types.Module(modname, {}, {})
+        current_module_decl._type._current_module = true
+        current_module_decl._current_module = true
+        current_module_decl._builtin = true
+        current_module_decl._readonly = true
+        current_module_decl._cvar = "_mod"
+    end
     local self = {
         blocks = { {} },
         type_aliases = {},
@@ -35,7 +47,8 @@ function symtab.new(modname)
         -- (scope,index) identities without consulting erased carriers.
         generic_type_scopes = {},
         generic_scope_bindings = {},
-        modname = modname
+        modname = modname,
+        current_module_decl = current_module_decl,
     }
     return setmetatable(self, symtab)
 end
@@ -77,6 +90,29 @@ function symtab:find_symbol(name)
         end
     end
     return decl or (name == "ffi" and self.ffi_namespace) or nil
+end
+
+-- Resolve a qualified `M.` prefix without altering ordinary `find_symbol`
+-- lookup. Outside function bodies, `M` falls back to the current module only
+-- at a module-variable initializer frontier when no top-level namespace
+-- declares `M` (preserving `local M = import ...`, `type M = Box`, foreign
+-- aliases, and interfaces).
+function symtab:resolve_current_module_qualifier(name)
+    local binding = self:find_symbol(name)
+    if binding ~= nil then
+        return binding
+    end
+    if name == "M"
+       and self.initializer_order ~= nil
+       and self.current_module_decl ~= nil
+       and self.blocks[1]["M"] == nil
+       and self.type_aliases["M"] == nil
+       and self.foreign_aliases["M"] == nil
+       and not (self.interface_declarations
+                and self.interface_declarations["M"] ~= nil) then
+        return self.current_module_decl
+    end
+    return nil
 end
 
 -- Imports and module variables are the two sequential parts of top-level

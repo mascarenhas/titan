@@ -587,10 +587,14 @@ linear walks include it as a public AST field.
 
 `Ast.TypeCArray` represents unsized foreign arrays. At a direct initialized
 local sink, `foreign T[]` is an uncounted borrowed pointer view. There is no
-written `T[N]` source form, and aggregates, fixed arrays and const locals still
-require an initializer. Foreign function bodies accept the automatic plans
-below and reject every plan that needs an owner, because they have no Lua
-allocation or root context
+written `T[N]` source form; fixed C arrays, incomplete or non-assignable C
+aggregates (with flexible array members or `const` members), and `const` locals
+still require an initializer (assignable complete C structs and unions may omit
+an initializer in ordinary Titan functions under
+[definite-assignment tracking](checker.md#definite-assignment)). Foreign
+function bodies accept the automatic plans below, continue to require
+initializers for all non-pointer locals, and reject every plan that needs an
+owner, because they have no Lua allocation or root context
 ([foreign-body storage](foreign-functions.md#allocation-and-recovery-storage)).
 
 ### Selection at the direct declaration sink

@@ -189,12 +189,15 @@ local SCHEMAS = {
     ["Type.CStruct"] = {
         { "cname", "name" }, { "tagname", "name" },
         { "typedef", "name" }, { "origin", "atom" },
+        { "has_const_member", "flag" },
         { "_c_tag_scope", "atom" }, { "_ffi_scope", "atom" },
         { "_c_origin_header", "header" },
     },
     ["Type.CUnion"] = {
         { "cname", "name" }, { "tagname", "name" },
-        { "typedef", "name" }, { "origin", "atom" }, { "_c_tag_scope", "atom" },
+        { "typedef", "name" }, { "origin", "atom" },
+        { "has_const_member", "flag" },
+        { "_c_tag_scope", "atom" },
         { "_ffi_scope", "atom" }, { "_c_origin_header", "header" },
     },
     ["Type.CField"] = {

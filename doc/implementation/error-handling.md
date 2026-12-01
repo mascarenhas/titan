@@ -649,8 +649,10 @@ or
 ```
 
 As with `StatBlock`, `StatIf`, and `StatCase`, `checkstat` records that result
-on the node as `_always_returns`. Statement-list code generation consumes this
-decoration when stopping at a dead tail; see
+on the node as `_always_returns` (and records `_no_fallthrough` whenever normal
+fallthrough is unreachable). Statement-list code generation stops at
+`is_terminator` (`Ast.StatBreak`, `_always_returns == true`, or
+`_no_fallthrough == true`); see
 [non-fallthrough analysis](checker.md#non-fallthrough-analysis).
 
 ## Code generator overview

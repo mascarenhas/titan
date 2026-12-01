@@ -128,16 +128,20 @@ function types.CTypedef(name, target, quals, origin)
 end
 
 local raw_CStruct = types.CStruct
-function types.CStruct(cname, tagname, typedef, fields, complete, has_fam, origin)
+function types.CStruct(cname, tagname, typedef, fields, complete, has_fam,
+                       origin, has_const_member)
     local result = raw_CStruct(cname, tagname, typedef, fields, complete, has_fam)
     result.origin = origin
+    if has_const_member then result.has_const_member = true end
     return result
 end
 
 local raw_CUnion = types.CUnion
-function types.CUnion(cname, tagname, typedef, fields, complete, origin)
+function types.CUnion(cname, tagname, typedef, fields, complete, origin,
+                      has_const_member)
     local result = raw_CUnion(cname, tagname, typedef, fields, complete)
     result.origin = origin
+    if has_const_member then result.has_const_member = true end
     return result
 end
 
@@ -743,7 +747,9 @@ function types.is_exportable_c_type_graph(root)
                             tostring(typ.tagname))
                     and type(typ.complete) == "boolean"
                     and (typ.complete or position == "pointee")
-                    and not typ.has_fam and type(typ.fields) == "table"
+                    and not typ.has_fam
+                    and (typ.has_const_member == nil or typ.has_const_member == true)
+                    and type(typ.fields) == "table"
                 if ok then
                     for _, field in ipairs(typ.fields) do
                         if field._tag ~= "Type.CField" or not c_identifier(field.name)
@@ -2329,6 +2335,7 @@ type_equals = function(t1, t2, seen)
                t1.typedef == t2.typedef and
                t1.complete == t2.complete and
                t1.has_fam == t2.has_fam and
+               (t1.has_const_member == true) == (t2.has_const_member == true) and
                same_value(t1.fields, t2.fields, seen)
     elseif tag1 == "Type.CUnion" then
         return types.c_declaration_origin(t1) == types.c_declaration_origin(t2) and
@@ -2336,6 +2343,7 @@ type_equals = function(t1, t2, seen)
                t1.tagname == t2.tagname and
                t1.typedef == t2.typedef and
                t1.complete == t2.complete and
+               (t1.has_const_member == true) == (t2.has_const_member == true) and
                same_value(t1.fields, t2.fields, seen)
     elseif tag1 == "Type.CField" then
         return t1.name == t2.name and
@@ -5744,14 +5752,19 @@ function types.serialize(t, seen_ctypes)
         for _, field in ipairs(t.fields) do
             table.insert(fields, types.serialize(field, seen_ctypes))
         end
+        local origin = types.c_declaration_origin(t)
+        local tail = ""
+        if t.has_const_member then
+            tail = "," .. serialize_literal(origin) .. ",true"
+        elseif origin then
+            tail = "," .. serialize_literal(origin)
+        end
         return "CStruct(" .. serialize_literal(t.cname) .. "," ..
             serialize_literal(t.tagname) .. "," ..
             serialize_literal(t.typedef) .. ",{" ..
             table.concat(fields, ",") .. "}," ..
             tostring(t.complete or false) .. "," ..
-            tostring(t.has_fam or false) ..
-            (types.c_declaration_origin(t) and "," ..
-                serialize_literal(types.c_declaration_origin(t)) or "") .. ")"
+            tostring(t.has_fam or false) .. tail .. ")"
     elseif tag == "Type.CUnion" then
         local name = types.c_reference_key(t)
         if name then
@@ -5764,13 +5777,18 @@ function types.serialize(t, seen_ctypes)
         for _, field in ipairs(t.fields) do
             table.insert(fields, types.serialize(field, seen_ctypes))
         end
+        local origin = types.c_declaration_origin(t)
+        local tail = ""
+        if t.has_const_member then
+            tail = "," .. serialize_literal(origin) .. ",true"
+        elseif origin then
+            tail = "," .. serialize_literal(origin)
+        end
         return "CUnion(" .. serialize_literal(t.cname) .. "," ..
             serialize_literal(t.tagname) .. "," ..
             serialize_literal(t.typedef) .. ",{" ..
             table.concat(fields, ",") .. "}," ..
-            tostring(t.complete or false) ..
-            (types.c_declaration_origin(t) and "," ..
-                serialize_literal(types.c_declaration_origin(t)) or "") .. ")"
+            tostring(t.complete or false) .. tail .. ")"
     elseif tag == "Type.CField" then
         return "CField(nil," ..
             string.format("%q", t.name) .. "," ..

@@ -134,13 +134,25 @@ discarded surplus and spread setup carriers do not independently request
 implicit Map call evaluated inside an argument is checked separately and
 cannot be made safe by this storage capability.
 
-A `case` whose non-fallthrough proof depends on complete variant coverage
-([case checking and control flow](unions.md#case-checking-and-control-flow)) is marked
+A `case` whose closed variant coverage strictly strengthens control flow or
+definite assignment ([case checking and control flow](unions.md#case-checking-and-control-flow),
+[definite assignment](checker.md#definite-assignment)) is marked
 `_binary_closed_union`, and the usage manifest then requests the union's total
-variant count. This includes a falling-through `else` made unreachable by
-complete coverage; an independently terminating `else` needs no inventory
-requirement. A provider that adds a variant therefore rejects only consumers
-that relied on the closed inventory.
+variant count. Specifically, when `variants_exhausted` holds, `Ast.StatCase`
+computes `arms_exit` (meeting all `when` arms pruned to `#st.blocks` via
+`da_prune`), `open_exit` (meeting `arms_exit` with the pruned `elseblock` exit
+or entry state `cur`), and `closed_exit = arms_exit`, and sets
+`_binary_closed_union = union.name` whenever `(all_arms_return and not
+else_returns) or da_strictly_stronger(closed_exit, open_exit)`. This covers
+both an omitted `else` and an explicit falling-through `else` that does not
+independently terminate or establish the same assigned locals. An `else` arm
+removes the inventory requirement when it returns, raises, or loops forever (a
+`break`ing `else` still locks when every `when` arm returns), or—provided the
+`when` arms themselves can fall through—when it assigns every local established
+by `closed_exit` (if every `when` arm terminates, a falling-through `else` still
+locks the union even when it assigns locals, because `all_arms_return and not
+else_returns` holds). A provider that adds a variant therefore rejects only
+consumers that relied on the closed inventory.
 
 Public variant tags occupy the initial zero-based range in their relative
 source order; private variants follow in their relative source order. This

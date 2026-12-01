@@ -1009,7 +1009,7 @@ function coder._foreign_raw_block(ctx, block, braces)
     local stats = {}
     for _, stat in ipairs(block.stats) do
         stats[#stats + 1] = coder._foreign_raw_stat(ctx, stat)
-        if stat._always_returns then break end
+        if is_terminator(stat) then break end
     end
     local body = table.concat(stats, "\n")
     if braces == false then return body end
@@ -1114,8 +1114,12 @@ local function foreign_raw_stat_dispatch(ctx, node)
             .. ")) break;\n" .. coder._foreign_raw_block(ctx, node.block, false)
             .. "\n}"
     elseif tag == "Ast.StatRepeat" then
+        local body = coder._foreign_raw_block(ctx, node.block, false)
+        if node._until_unreachable then
+            return "do {\n" .. body .. "\n} while (1);"
+        end
         local stats, condition = coder._foreign_raw_exp(ctx, node.condition)
-        return "do {\n" .. coder._foreign_raw_block(ctx, node.block, false)
+        return "do {\n" .. body
             .. "\n" .. coverage_region(node.condition,
                 stats .. "\nif (" .. condition .. ") break;", ctx)
             .. "\n} while (1);"
@@ -2027,9 +2031,9 @@ function codelambdadec(tlcontext, node)
 end
 
 function codevardec(ctx, initvars, switch_get, switch_set, gvar_map, node)
-    local cstats, cexp = codeexp(ctx, node.value)
     node._slot = render("&_mod->uv[$INDEX].uv",
         { INDEX = c_integer_literal(node._upvalue) })
+    local cstats, cexp = codeexp(ctx, node.value)
     table.insert(initvars, coverage_region(node, render([[
         $CSTATS
         {

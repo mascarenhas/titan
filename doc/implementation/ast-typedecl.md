@@ -406,13 +406,17 @@ remain booleans.
 | `_variant`, `_variant_index` | `CaseArm` | checker | coder | the resolved `Type.Variant` and its absolute zero-based dispatch tag |
 | `part`, `_part_loc` | `Decl` in a named `CaseArm.bindings` list | parser | checker, source analysis | selected source part name and location; the declaration's own `name` is its local alias |
 | `_part`, `_part_index` | checked case-binding `Decl` | checker | generic lowering, coder | resolved `Type.Field` and its one-based logical part index |
-| `_always_returns` | every statement | checker (`checkstat`) | checker, coder | cached non-fallthrough result ([Non-fallthrough analysis](checker.md#non-fallthrough-analysis)) |
+| `_always_returns` | every statement | checker (`checkstat`) | checker, coder | cached folded return/raise/infinite-loop result ([Non-fallthrough analysis](checker.md#non-fallthrough-analysis)) |
+| `_no_fallthrough` | statements without normal fallthrough | checker (`checkstat`) | coder (`is_terminator`) | `true` when `ret` holds or `not da_state().reachable` (covers `break` and break-only compounds) |
+| `_until_unreachable` | `StatRepeat` | checker (`checkrepeat`, `StatRepeat`) | coder (`coderepeat`, `foreign_raw_stat_dispatch`, `coder/flow.lua`) | `true` when the repeat body cannot reach its `until` condition |
 | `_method` | `ExpCall` (method calls) | checker | coder | the resolved `Type.Method` |
 | `_paramnames` | `TopLevelFunc`, `TopLevelForeignFunc` | checker callable-signature stage | checker, module-interface builder | dense names of fixed declared parameters, kept on the declaration rather than the function type |
 | `_named_arg_order`, `_named_call_kind`, `_surface_named_args` | checked named `ExpCall` | checker | coder (`_surface_named_args`: semantic tooling only; `coder.generate` skips it) | named-call lowering order and the retained written fields ([Named arguments](named-arguments.md#checker-elaboration)) |
 | `_named_omitted` | synthesized nil fill in a named call or record constructor | checker | coder assertions for named calls; specs | distinguishes checked omissions from explicit expressions |
 | `_field` | `Field` (record constructors) | checker | coder | the resolved `Type.Field`, including synthesized omitted fields; `index` is the zero-based logical declaration position |
 | `_initializerless_const` | const `TopLevelVar` | checker | assignment authorization, coder | the source omitted the module initializer; only the owner root initializer may assign it |
+| `_uninitialized`, `_da_block_depth` | `Decl` | checker (`StatDecl`) | checker (`definite_assignment.lua`, `completion.lua`), coder (`_codeuninitializeddecl`, `predeclare_defer_tail`, `spill_reload`) | marks a typed uninitialized local tracked by definite assignment and its lexical block depth for `da_prune` |
+| `_has_uninitialized` | `StatDecl` | checker (`StatDecl`) | coder (`codestat_dispatch`) | `true` when an omitted-initializer declaration contains at least one definite-assignment local |
 | `_forcontrol` | `Decl` | checker | checker | numeric and generic `for` control variables are read-only assignment targets |
 | `_tuple_decls`, `_result_decls`, `_init_call`, `_next_call`, `_close_call`, `_visible_stat`, `_has_close`, `_runtime_optional_close` | `StatForIn` | checker | coder | the elaborated iterator protocol ([Generic `for` tuple elaboration](checker.md#generic-for-tuple-elaboration)) |
 | `_forin_nil_guard` | `StatCall` synthesized by `codeforin` | coder | coder | the hidden close declaration whose `TValue` must be non-nil before the close call in the generated `finally` |

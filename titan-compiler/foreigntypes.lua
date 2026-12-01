@@ -145,6 +145,7 @@ local function anonymous_aggregates_compatible(
        or not is_anonymous_aggregate(right)
        or left.complete ~= right.complete
        or left.has_fam ~= right.has_fam
+       or (left.has_const_member == true) ~= (right.has_const_member == true)
        or #(left.fields or {}) ~= #(right.fields or {}) then
         return false
     end
@@ -183,6 +184,7 @@ local function prototype_tag_reextractions_compatible(
        or left.typedef ~= right.typedef
        or left.complete ~= right.complete
        or left.has_fam ~= right.has_fam
+       or (left.has_const_member == true) ~= (right.has_const_member == true)
        or #(left.fields or {}) ~= #(right.fields or {}) then
         return false
     end
@@ -844,6 +846,35 @@ local function apply_pointer_suffixes(base, suffixes)
     return base, quals
 end
 
+local function has_const_qualifier(quals)
+    for _, qual in ipairs(quals or {}) do
+        if qual == "const" then return true end
+    end
+    return false
+end
+
+local function c_member_nonassignable(typ, seen)
+    if not typ then return false end
+    if has_const_qualifier(types.c_type_qualifiers(typ)) then return true end
+    local rtyp = types.resolve_c_typedef(typ)
+    if not rtyp then return false end
+    if rtyp._tag == "Type.CStruct" or rtyp._tag == "Type.CUnion" then
+        seen = seen or {}
+        if seen[rtyp] then return false end
+        seen[rtyp] = true
+        if (rtyp._tag == "Type.CStruct" and rtyp.has_fam)
+           or rtyp.has_const_member then
+            return true
+        end
+        for _, field in ipairs(rtyp.fields or {}) do
+            if c_member_nonassignable(field.type, seen) then return true end
+        end
+    elseif rtyp._tag == "Type.CArray" then
+        return c_member_nonassignable(rtyp.elem, seen)
+    end
+    return false
+end
+
 local function populate_struct_or_union(st, owner, ftype)
     if not ftype.fields then
         return owner
@@ -851,9 +882,10 @@ local function populate_struct_or_union(st, owner, ftype)
 
     local fields = {}
     local has_fam = false
+    local has_const_member = false
     for _, field in ipairs(ftype.fields) do
         if not field.anonymous and field.name then
-            local ftyp, err = convert_type(st, field)
+            local ftyp, err, fquals = convert_type(st, field)
             if not ftyp then return nil, err end
             local cfield = types.CField(owner, field.name, ftyp,
                 field.bitfield and field.width or nil,
@@ -861,6 +893,26 @@ local function populate_struct_or_union(st, owner, ftype)
             table.insert(fields, cfield)
             fields[field.name] = cfield
             has_fam = has_fam or (field.flexible_array and true or false)
+            if has_const_qualifier(fquals) then
+                has_const_member = true
+            end
+        else
+            -- Anonymous members (such as `const int : 4;`) are omitted from
+            -- `owner.fields`, yet still govern C99 whole-object assignability.
+            has_fam = has_fam or (field.flexible_array and true or false)
+            local ftyp, _, fquals = convert_type(st, field)
+            if ftyp then
+                if has_const_qualifier(fquals)
+                   or c_member_nonassignable(ftyp) then
+                    has_const_member = true
+                end
+            else
+                local raw = field._declarator_base
+                    or (type(field.type) == "table" and field.type)
+                if has_const_qualifier(raw) then
+                    has_const_member = true
+                end
+            end
         end
     end
     -- Completion is atomic. A seeded raw tag can be visited before typedefs
@@ -875,6 +927,7 @@ local function populate_struct_or_union(st, owner, ftype)
     if owner._tag == "Type.CStruct" then
         owner.has_fam = has_fam
     end
+    owner.has_const_member = has_const_member or nil
     return owner
 end
 

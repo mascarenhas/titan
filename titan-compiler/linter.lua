@@ -615,12 +615,22 @@ local HANDLERS = {
         -- A local enters scope only after its whole declaration.
         visit(w, node.exps)
         check_decl_rules(w, node)
-        for _, decl in ipairs(node.decls) do
+        for index, decl in ipairs(node.decls) do
             visit_decl(w, decl)
             if unused_binding(decl) then
-                rename_candidate(w, "unused-local-binding", decl,
-                    "local '" .. decl.name .. "' is never used; rename it to '_' to discard it " ..
-                    "intentionally (its initializer still runs)")
+                local has_written_init = #node.exps > 0
+                if has_written_init and #node.exps == #node.decls then
+                    local exp = unwrap(node.exps[index])
+                    if exp and exp._tag == "Ast.ExpNil"
+                       and exp.loc == decl.loc then
+                        has_written_init = false
+                    end
+                end
+                local message = has_written_init
+                    and ("local '" .. decl.name .. "' is never used; rename it to '_' to discard it " ..
+                         "intentionally (its initializer still runs)")
+                    or ("local '" .. decl.name .. "' is never used; rename it to '_'")
+                rename_candidate(w, "unused-local-binding", decl, message)
             end
         end
     end,
@@ -637,17 +647,24 @@ local HANDLERS = {
     end,
 
     ["Ast.StatRepeat"] = function(w, node)
-        -- The `until` condition shares the body's scope.
         local block = node.block
-        check_owner_block(w, block)
-        open_scope(w)
-        if not w.seen[block] then
-            w.seen[block] = true
-            tick(w)
-            visit_stats(w, block)
+        if block._tag == "Ast.StatBlock" then
+            -- The `until` condition shares the body's scope.
+            check_owner_block(w, block)
+            open_scope(w)
+            if not w.seen[block] then
+                w.seen[block] = true
+                tick(w)
+                visit_stats(w, block)
+            end
+            visit(w, node.condition)
+            close_scope(w)
+        else
+            -- `repeat ... catch ... until` protects two sibling scopes, so
+            -- neither sibling's locals are visible to `until`.
+            visit(w, block)
+            visit(w, node.condition)
         end
-        visit(w, node.condition)
-        close_scope(w)
     end,
 
     ["Ast.StatFor"] = function(w, node)
@@ -699,10 +716,20 @@ local HANDLERS = {
         local closed = node._binary_closed_union
         local owner_mod = closed and binary_owner(w, closed)
         if owner_mod then
-            emit(w, "dso-closed-union-case", node,
-                "exhaustive 'case' on '" .. closed .. "' from the compiled provider '" .. owner_mod ..
-                "' without an 'else' fixes its variant count at this use site; if the provider is " ..
-                "replaced independently and may add variants, add an 'else' arm")
+            local message
+            if node.elseblock then
+                message = "exhaustive 'case' on '" .. closed .. "' from the compiled provider '" ..
+                    owner_mod .. "' relies on its current variant inventory because its 'else' arm " ..
+                    "can fall through without establishing the same control-flow or assignment facts; " ..
+                    "if the provider is replaced independently and may add variants, make the 'else' " ..
+                    "arm terminate or assign the required locals"
+            else
+                message = "exhaustive 'case' on '" .. closed .. "' from the compiled provider '" ..
+                    owner_mod .. "' relies on its current variant inventory at this use site; if " ..
+                    "the provider is replaced independently and may add variants, add an 'else' arm " ..
+                    "that terminates or assigns any required locals"
+            end
+            emit(w, "dso-closed-union-case", node, message)
         end
         for _, arm in ipairs(node.arms) do
             if not w.seen[arm] then

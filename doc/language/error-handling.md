@@ -83,7 +83,7 @@ function with_hooks(flush: function (): (), finish: function (): (), work: funct
 end
 ```
 
-- **Control flow inside `defer`:** `return` inside a deferred statement is a compile-time error, as is a `break` targeting a loop outside the `defer`. `raise` is permitted: an error raised during cleanup replaces the pending fallthrough, `return`, `break`, or earlier error, while outer `defer` and `catch` blocks still run.
+- **Control flow and definite assignment inside `defer`:** `return` inside a deferred statement is a compile-time error, as is a `break` targeting a loop outside the `defer`. `raise` is permitted: an error raised during cleanup replaces the pending fallthrough, `return`, `break`, or earlier error, while outer `defer` and `catch` blocks still run. A deferred statement starts from the definite-assignment state at its registration point rather than observing assignments made later in the protected tail, so it cannot read a typed uninitialized local that is assigned only after the `defer`. If a `defer` cannot fall through (for example, it unconditionally raises or enters a non-exiting loop), it overrides both normal exit and any pending `break` targeting an enclosing loop, so those retracted breaks do not contribute to enclosing loop exit reachability or definite assignment.
 - **Memory exhaustion and abandoned coroutines:** Entering a registered `defer` allocates no memory, so non-allocating cleanup still runs after `"not enough memory"`. If a suspended coroutine is garbage-collected or still suspended when its Lua state closes, its `defer` statements run inside a Lua finalizer where yielding raises and `catch` blocks do not run (see [Coroutines](coroutines.md#abandoned-coroutines)).
 
 ## Raising errors
@@ -170,7 +170,7 @@ Inside `catch`, two implicit read-only locals are in scope:
 
 Assigning to `error` or `traceback` is a compile-time error.
 
-The protected body and its `catch` clause are **sibling scopes**: locals declared inside the body are not visible in `catch`, because the body may have failed before initializing them. (In a union `case` arm, variant payload bindings are established before the arm's protected block and remain visible in that arm's `catch`.)
+The protected body and its `catch` clause are **sibling scopes**: locals declared inside the body are not visible in `catch`, because the body may have failed before initializing them. (In a union `case` arm, variant payload bindings are established before the arm's protected block and remain visible in that arm's `catch`.) In a `repeat ... catch ... until` loop, both sibling scopes close before the `until` condition, so neither body locals nor `catch` locals are visible in `until`.
 
 ```text
 do
@@ -182,7 +182,7 @@ catch
 end
 ```
 
-If `catch` finishes normally, the error is handled and execution continues after the construct. Entering `catch` does not allocate memory, so recovery still runs after an out-of-memory error (in which case `traceback` may be empty if trace capture could not allocate).
+If `catch` finishes normally, the error is handled and execution continues after the construct. For typed uninitialized locals ([Definite assignment](statements.md#definite-assignment)), `catch` starts with the definite-assignment state from entry to the protected block—not from assignments made inside the body—and execution after the construct sees the intersection of every reachable normal exit of the body and `catch` (for `repeat ... catch ... until`, that intersection also feeds the `until` condition). Entering `catch` does not allocate memory, so recovery still runs after an out-of-memory error (in which case `traceback` may be empty if trace capture could not allocate).
 
 ## Lua `pcall`/`xpcall`, standalone errors, and `titan.backtrace()`
 

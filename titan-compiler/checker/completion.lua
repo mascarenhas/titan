@@ -91,7 +91,7 @@ local function type_declarations(result,st,errors,depth,current_module)
 end
 
 -- Implementation notes: doc/implementation/completion.md#context-and-candidates
-function completion_lexical(node,st,errors,kind,current_module)
+function completion_lexical(node,st,errors,kind,current_module,mode)
     if not completion_matches(node,st) then return false end
     local result=begin(st,kind)
     if kind=='type' then type_declarations(result,st,errors,#st.blocks,current_module) end
@@ -110,6 +110,10 @@ function completion_lexical(node,st,errors,kind,current_module)
                     or decl._tag=='Ast.TopLevelImport' and decl._source_import
                 if kind=='type' then
                     permitted=permitted and typ and (typ._tag=='Type.Module' or decl._current_module)
+                elseif kind=='lexical' and da_is_unassigned_local(decl)
+                       and (decl._funcdepth~=#func_stack
+                            or (mode~='write' and not node._completion_statement_head)) then
+                    permitted=false
                 end
                 if permitted then add(result,name,typ,decl,'value','module:'..st.modname,'',depth) end
             end
@@ -168,7 +172,7 @@ end
 
 function completion_qualified_type(node,st,errors)
     if not completion_matches(node,st) then return false end
-    local binding=st:find_symbol(node.module)
+    local binding=st:resolve_current_module_qualifier(node.module)
     if binding and binding._current_module then return completion_lexical(node,st,errors,'type',true) end
     local result=begin(st,'type')
     if binding and binding._type and binding._type._tag=='Type.Module' then

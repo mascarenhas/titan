@@ -761,6 +761,51 @@ function report_incomplete_c_object(typ, st, subject, loc, errors)
     return true
 end
 
+local function has_const_c_qualifier(typ)
+    for _, qual in ipairs(types.c_type_qualifiers(typ)) do
+        if qual == "const" then return true end
+    end
+    return false
+end
+
+local function c_type_unassignable_member(typ, seen)
+    if not typ then return false end
+    if has_const_c_qualifier(typ) then return true end
+    local rtyp = c_resolve(typ)
+    if not rtyp then return false end
+    if rtyp._tag == "Type.CStruct" or rtyp._tag == "Type.CUnion" then
+        return c_unassignable_aggregate(typ, seen)
+    elseif rtyp._tag == "Type.CArray" then
+        return c_type_unassignable_member(rtyp.elem, seen)
+    end
+    return false
+end
+
+-- A complete C struct or union cannot be assigned after declaration in C99 if
+-- it has a flexible array member, is itself const-qualified through a typedef,
+-- or recursively contains a const-qualified field or array element.
+function c_unassignable_aggregate(typ, seen)
+    if not typ then return false end
+    local rtyp = c_resolve(typ)
+    if not rtyp or (rtyp._tag ~= "Type.CStruct" and rtyp._tag ~= "Type.CUnion") then
+        return false
+    end
+    if has_const_c_qualifier(typ) then return true end
+    seen = seen or {}
+    if seen[rtyp] then return false end
+    seen[rtyp] = true
+    if (rtyp._tag == "Type.CStruct" and rtyp.has_fam)
+       or rtyp.has_const_member then
+        return true
+    end
+    for _, field in ipairs(rtyp.fields or {}) do
+        if c_type_unassignable_member(field.type, seen) then
+            return true
+        end
+    end
+    return false
+end
+
 -- A nominal member owns fixed C bytes, but observing those bytes borrows an
 -- interior address. Keep this separate from TValue representation: admitting
 -- an embedded aggregate must not make it boxable in containers or calls.

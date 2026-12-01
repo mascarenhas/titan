@@ -236,12 +236,16 @@ result, although it is still checked. This is a control-flow proof only: it
 neither requires coverage nor diagnoses omitted variants. The rules for other
 statements are in [non-fallthrough analysis](checker.md#non-fallthrough-analysis).
 
-When complete coverage supplies the proof and an explicit `else` does not
-terminate on its own, the handler also sets `_binary_closed_union` to the
-union name. `checker/binary_usage.lua` then adds the union's total variant
-count to the consumer's compatibility requirements, so a provider that adds a
-private variant rejects that unchanged consumer at load time. Cases still fall
-through on no match; no trap is generated. See [Construction and closed-union
+When complete coverage supplies the non-fallthrough proof without an
+independently terminating `else`, or when closed coverage strictly strengthens
+definite assignment relative to open-inventory fallthrough
+(`da_strictly_stronger(closed_exit, open_exit)` after `da_prune`; see
+[Definite assignment](checker.md#definite-assignment)), the handler sets
+`_binary_closed_union` to the union name. `checker/binary_usage.lua` then adds
+the union's total variant count to the consumer's compatibility requirements,
+so a provider that adds a variant (public or private) rejects that unchanged
+consumer at load time. Cases still fall through on no match; no trap is
+generated. See [Construction and closed-union
 proofs](binary-compatibility.md#construction-and-closed-union-proofs).
 
 ## Run-time representation
@@ -295,8 +299,9 @@ machinery. This shape means that:
 
 Case labels use `ctx.case_id`, a per-function counter, so nested cases get
 distinct labels. Each arm and the else body push their own declaration and
-spill scopes. Statement-list generation stops after a statement whose
-`_always_returns` is true, as described in
+spill scopes. Statement-list generation stops after the first statement where
+`is_terminator` holds (`Ast.StatBreak`, `_always_returns == true`, or
+`_no_fallthrough == true`), as described in
 [codegen constructs](codegen-constructs.md#unions-and-case).
 
 For generic code, `generic_lower_case` (`checker/lowering.lua`) projects each

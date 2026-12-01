@@ -11,7 +11,9 @@ local _ENV = core
 -- always produced unchecked nodes; it only became reachable now that `raise`
 -- routinely precedes dead code in try bodies.)
 function is_terminator(node)
-    return node._tag == "Ast.StatBreak" or node._always_returns == true
+    return node._tag == "Ast.StatBreak"
+        or node._always_returns == true
+        or node._no_fallthrough == true
 end
 
 -- The last statement that control can reach in a function body (the first
@@ -124,8 +126,12 @@ local function statement_expressions(node, visit)
         return visit(node.exp) or visit(node.trace)
     elseif tag == "Ast.StatCase" then
         return visit(node.exp)
-    elseif tag == "Ast.StatWhile" or tag == "Ast.StatRepeat" then
+    elseif tag == "Ast.StatWhile" then
         return visit(node.condition)
+    elseif tag == "Ast.StatRepeat" then
+        if not node._until_unreachable then
+            return visit(node.condition)
+        end
     elseif tag == "Ast.StatFor" then
         return visit(node.start) or visit(node.finish) or visit(node.inc)
     elseif tag == "Ast.StatIf" then
@@ -390,7 +396,9 @@ collect_reads_stat = function(node, out)
         collect_reads_stat(node.block, out)
     elseif tag == "Ast.StatRepeat" then
         collect_reads_stat(node.block, out)
-        collect_reads_exp(node.condition, out)
+        if not node._until_unreachable then
+            collect_reads_exp(node.condition, out)
+        end
     elseif tag == "Ast.StatFor" then
         collect_reads_exp(node.start, out)
         collect_reads_exp(node.finish, out)
@@ -449,22 +457,24 @@ collect_writes_stat = function(node, out)
     elseif tag == "Ast.StatRaise" then
         coder._collect_writes_exp(node.exp, out)
         coder._collect_writes_exp(node.trace, out)
-    elseif tag == "Ast.StatWhile" or tag == "Ast.StatRepeat"
-            or tag == "Ast.StatFor" or tag == "Ast.StatForIn" then
-        if tag == "Ast.StatWhile" or tag == "Ast.StatRepeat" then
+    elseif tag == "Ast.StatWhile" then
+        coder._collect_writes_exp(node.condition, out)
+        collect_writes_stat(node.block, out)
+    elseif tag == "Ast.StatRepeat" then
+        collect_writes_stat(node.block, out)
+        if not node._until_unreachable then
             coder._collect_writes_exp(node.condition, out)
-        elseif tag == "Ast.StatFor" then
-            coder._collect_writes_exp(node.start, out)
-            coder._collect_writes_exp(node.finish, out)
-            coder._collect_writes_exp(node.inc, out)
-        else
-            for _, exp in ipairs(node.exps) do
-                coder._collect_writes_exp(exp, out)
-            end
         end
-        if tag == "Ast.StatForIn" then
-            for _, decl in ipairs(node.decls) do set_add(out, decl) end
+    elseif tag == "Ast.StatFor" then
+        coder._collect_writes_exp(node.start, out)
+        coder._collect_writes_exp(node.finish, out)
+        coder._collect_writes_exp(node.inc, out)
+        collect_writes_stat(node.block, out)
+    elseif tag == "Ast.StatForIn" then
+        for _, exp in ipairs(node.exps) do
+            coder._collect_writes_exp(exp, out)
         end
+        for _, decl in ipairs(node.decls) do set_add(out, decl) end
         collect_writes_stat(node.block, out)
     elseif tag == "Ast.StatIf" then
         for _, t in ipairs(node.thens) do
@@ -610,7 +620,7 @@ analyze_try_spills_block = function(block, after_reads, return_reads)
         coder._analyze_try_spills_stat(stat, after, return_reads)
 
         local reads = collect_reads_stat(stat)
-        if is_terminator(stat) then
+        if stat._always_returns == true then
             -- A return from an inline body resumes its caller expression.
             -- Retain that continuation through compound terminating statements
             -- too; ordinary separately emitted functions pass no such reads.
@@ -970,13 +980,38 @@ function coder._spill_address_roots(ctx)
     local roots = {}
     for _, decl in ipairs(ctx.active_spill_decls or {}) do
         if coder._decl_volatile_home(decl) and types.is_gc(decl._type) then
-            table.insert(roots, setslot(decl._type,
-                assert(decl._slot, "mutable GC home has no root"), decl._cvar))
+            local slot = assert(decl._slot, "mutable GC home has no root")
+            if decl._type._tag == "Type.COwned" then
+                table.insert(roots, render([[
+                    do {
+                        Udata *_titan_u = (Udata *)($SRC);
+                        if (_titan_u == NULL) setnilvalue($DST);
+                        else setuvalue(L, $DST, _titan_u);
+                    } while (0);
+                ]], { DST = slot, SRC = decl._cvar }))
+            else
+                table.insert(roots, setslot(decl._type, slot, decl._cvar))
+            end
         end
     end
     if #roots == 0 then return "" end
     return "/* publish mutable GC homes before recovery can collect */\n"
         .. "_base = restorestack(L, _base_off);\n" .. table.concat(roots, "\n")
+end
+
+local function getslot_or_null(typ, dst, src)
+    local tag = typ._tag
+    if tag == "Type.String" then
+        return render("$DST = ttisnil($SRC) ? NULL : tsvalue($SRC)",
+            { DST = dst, SRC = src })
+    elseif tag == "Type.Array" or tag == "Type.Map" then
+        return render("$DST = ttisnil($SRC) ? NULL : hvalue($SRC)",
+            { DST = dst, SRC = src })
+    elseif tag == "Type.Nominal" or tag == "Type.COwned" then
+        return render("$DST = ttisnil($SRC) ? NULL : uvalue($SRC)",
+            { DST = dst, SRC = src })
+    end
+    return getslot(typ, dst, src)
 end
 
 function spill_reload(ctx)
@@ -987,8 +1022,11 @@ function spill_reload(ctx)
         if decl_needs_spill(decl) then
             if types.is_gc(decl._type) then
                 if decl._slot then
-                    table.insert(lines,
-                        getslot(decl._type, decl._cvar, decl._slot) .. ";")
+                    local reload = (decl._uninitialized
+                                    or decl._defer_tail_predeclared)
+                        and getslot_or_null(decl._type, decl._cvar, decl._slot)
+                        or getslot(decl._type, decl._cvar, decl._slot)
+                    table.insert(lines, reload .. ";")
                 end
             elseif decl._spill_cvar then
                 if types.is_c_aggregate(decl._type)

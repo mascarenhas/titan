@@ -39,6 +39,18 @@ every later assignment. The generated shape is shown in
   or parameter `_used` when it is assigned, even if nothing reads it, so
   every assignment has a slot to store into
   ([home roots](values-and-gc.md#2-home-roots-shadow-slots-and-borrowed-c-copies)).
+- When `Ast.StatDecl` has `node._has_uninitialized` (an omitted-initializer
+  statement containing at least one definite-assignment local),
+  `codestat_dispatch` lowers each declaration independently:
+  `decl._uninitialized` uses `coder._codeuninitializeddecl`, while any
+  nil-admitting sibling in the same mixed list materializes its initial value
+  via `code_nil_rvalue` (`0` for `Type.Nil`, casted `0` for `Type.CPointer`,
+  `(T){0}` for native options, or a `setnilvalue` `TValue` temporary) and runs
+  `coder._codeinitializeddecl`. `coder._codeuninitializeddecl` emits nothing
+  when `not decl._assigned` (eliding C storage for never-assigned locals), calls
+  `newbox` when `_captured and _assigned`, or declares the local/spill and
+  emits `setnilvalue(decl._slot)` for GC-bearing types so a reused stack depth
+  cannot expose stale slots.
 - An unassigned, unspilled parameter (`_param_<name>`) is only its C formal.
   The caller keeps it reachable until the call returns
   ([calls](values-and-gc.md#calls-c-only-inputs-immediate-result-roots-and-vm-transport)),
@@ -132,8 +144,28 @@ while(1) {
 }
 ```
 
-`coderepeat` is the same trick with the test at the bottom:
-`while(1) { $CBLK $CSTATS if($CEXP) { break; } $CHECKGC }`.
+`coderepeat` (`coder/statements.lua`) wraps the loop in
+`push_spillscope`/`pop_spillscope` and uses the same test-at-the-bottom trick:
+`while(1) { $CBLK $CSTATS if($CEXP) { break; } $CHECKGC }`. When
+`node.block._tag == "Ast.StatBlock"` (a plain or `_defer_tail` body), it emits
+the body statements inline in one C scope so `until` sees body locals; for
+`repeat ... catch ... until` (`node.block._tag == "Ast.StatTry"`), it emits
+`codestat(ctx, node.block)` directly because body and `catch` are sibling
+scopes closed before `until`. When the checker marks `node._until_unreachable`,
+`coderepeat` skips condition generation and emits `while(1) { $CBLK }` (and
+`foreign_raw_stat_dispatch` in `coder/declarations.lua` similarly emits
+`do { <body> } while (1);`).
+
+In `coder/flow.lua`, `statement_expressions`, `collect_reads_stat`, and
+`collect_writes_stat` dispatch `Ast.StatRepeat` in its own arm (separate from
+`Ast.StatWhile`, `Ast.StatFor`, and `Ast.StatForIn`), collecting body reads and
+writes unconditionally while skipping `node.condition` when
+`node._until_unreachable` is set. `analyze_try_spills_block` stops collecting
+statements at `is_terminator(stat)` (`Ast.StatBreak`, `_always_returns == true`,
+or `_no_fallthrough == true`), but resets live-after reads to
+`reads ∪ return_reads` only on `stat._always_returns == true`, so direct
+`break` statements and break-only compound statements (`_no_fallthrough == true`
+without `_always_returns == true`) retain post-loop `after_reads`.
 
 The `$CHECKGC` poll is emitted only when the condition plus body reserved
 stack slots; the rule is in
@@ -490,9 +522,12 @@ traced slots; the layout is in [Native nominal storage](nominal-storage.md).
 native tag through a goto-only `switch` whose arm bodies live outside it; see
 [Generated case dispatch](unions.md#generated-case-dispatch).
 
-Statement-list generation stops after `break` or after the first statement
-whose checker decoration has `_always_returns = true`. The checker does not
-decorate a dead tail, so the coder must not generate it; the proof is in
+Statement-list generation (`codestats`, `predeclare_defer_tail`, and
+`_foreign_raw_block`) stops after the first statement where `is_terminator`
+(`coder/flow.lua`) holds: `Ast.StatBreak`, `_always_returns == true`, or
+`_no_fallthrough == true`. The checker does not decorate a dead tail after a
+returning statement, and unreachable statements after a break or non-fallthrough
+compound statement need not be emitted; the proof is in
 [Non-fallthrough analysis](checker.md#non-fallthrough-analysis).
 
 ## Strings

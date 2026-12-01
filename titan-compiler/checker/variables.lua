@@ -13,8 +13,8 @@ local _ENV = core
 --   mode: "write" only for the outer variable of an assignment target
 --   annotates the node with its type in a "_type" field
 checkvar = util.make_visitor({
-    ["Ast.VarName"] = function(node, st, errors, _)
-        completion_lexical(node, st, errors, node._current_module_member and "dot" or "lexical", node._current_module_member)
+    ["Ast.VarName"] = function(node, st, errors, _, mode)
+        completion_lexical(node, st, errors, node._current_module_member and "dot" or "lexical", node._current_module_member, mode)
         local decl
         if node._current_module_member then
             decl = st.blocks[1][node.name]
@@ -49,6 +49,11 @@ checkvar = util.make_visitor({
         else
             node._decl = decl
             node._type = decl._type
+            if mode ~= "write" and not node._completion_statement_head
+               and decl._tag == "Ast.Decl" and decl._uninitialized
+               and decl._funcdepth == #func_stack then
+                da_check_read(node.loc, decl, errors)
+            end
             if node._type and (node._type._tag == "Type.Record"
                     or node._type._tag == "Type.Union") then
                 node._generic_namespace_owner = node._type.scope ~= nil
@@ -108,14 +113,14 @@ checkvar = util.make_visitor({
         local receiver = node.exp
         if receiver._tag == "Ast.ExpVar"
            and receiver.var._tag == "Ast.VarName" then
-            local binding = st:find_symbol(receiver.var.name)
+            local binding = st:resolve_current_module_qualifier(receiver.var.name)
             if binding and binding._current_module then
-                completion_lexical(node, st, errors, "dot", true)
+                completion_lexical(node, st, errors, "dot", true, mode)
                 node._tag = "Ast.VarName"
                 node._module_loc = receiver.loc
                 node._current_module_member = true
                 node.exp = nil
-                return checkvar(node, st, errors, context)
+                return checkvar(node, st, errors, context, mode)
             end
         end
         return generic_with_inference_operation(node, st,

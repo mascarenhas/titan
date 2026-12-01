@@ -438,6 +438,13 @@ not anything reads it:
   creates it for every delivered initializer, and the `Ast.StatDecl` branch
   for a statement that also declares automatic C storage calls
   `materialize_code` for its GC-bearing initializers.
+- An uninitialized definite-assignment local (`decl._uninitialized`) that is
+  never assigned (`not decl._assigned`) emits no C variable, no box, and no
+  stack slot at all: DA proves no reachable code can read it. When it *is*
+  assigned and `_used`, `coder._codeuninitializeddecl` reserves its stack slot
+  and emits `setnilvalue(decl._slot)` at the declaration site so a reused frame
+  slot from an earlier sibling block or loop iteration cannot leave a stale
+  `TValue` visible to the collector or recovery before the first assignment.
 
 This keeps a value alive; it does not release one early. Assigning `nil`
 clears the local's slot, but a temporary of a block that is still open can
@@ -461,17 +468,31 @@ slot supplies reachability. Neither replaces the other.
 `mutable_out_anchor` publishes a foreign call's current out-values immediately
 after a normal return and stack rebasing. Ordinary Titan calls publish their
 tracked GC out-values at the same handoff. If the callee exits nonlocally,
-`coder._spill_address_roots` publishes every active canonical GC home at the
-error landing, **before** Lua-frame close, `__close`, unwind helpers or any
-other recovery action that can collect. These are nonallocating `setslot`
-stores through the restored stack offset, without a heap barrier or new owner.
-The landing must not reload the prior slot into the C home: doing so would
-lose the fresh value or reinstate a cleared owner. A cleared home publishes
-nil, so the old object can become collectable during close.
+`coder._spill_address_roots` publishes every
+active canonical GC home at the error landing, **before** Lua-frame close,
+`__close`, unwind helpers or any other recovery action that can collect. For
+`Type.COwned`, it checks the pointer against `NULL` (`if (_titan_u == NULL)
+setnilvalue(slot); else setuvalue(L, slot, _titan_u);`) because an uninitialized
+or defer-tail-predeclared `COwned` home can still be `NULL` at an earlier
+landing; other types emit nonallocating `setslot` stores through the restored
+stack offset without a heap barrier or new owner. The landing must not reload
+the prior slot into the C home: doing so would lose the fresh value or reinstate
+a cleared owner. A cleared home publishes nil, so the old object can become
+collectable during close.
 
-Defer-tail predeclarations initialize these C homes to nil/NULL and reserve
-their root slots before an earlier protected region can fail. Normal locals,
-named parameters and lambda parameters use the same home rule.
+For non-address-exposed GC-bearing locals reloaded by `spill_reload`
+(`coder/flow.lua`), declarations marked `decl._uninitialized` or
+`decl._defer_tail_predeclared` use `getslot_or_null` instead of `getslot`: for
+`Type.String`, `Type.Array`, `Type.Map`, `Type.Nominal`, and `Type.COwned`, it
+emits `ttisnil(slot) ? NULL : ...` so an error landing reached before the first
+assignment never dereferences a nil slot as a GC pointer.
+
+Defer-tail predeclarations initialize volatile GC homes to nil/NULL, reserve
+and `setnilvalue` root slots for volatile-home and spilled GC locals, and
+predeclare boxed captured locals as `Udata * volatile` initialized to `NULL`
+with a nil-initialized box root slot before an earlier protected region can
+fail. Normal locals, named parameters and lambda parameters use the same home
+rule.
 
 Foreign code still roots fresh objects through the complete call/error
 handoff, just as it does before a normal out-value anchor. This mechanism
@@ -489,9 +510,16 @@ immediately, before another allocation or poll:
 
 - A record or union constructor roots the fresh udata in its stack slot before
   any field expression runs; each field store then uses the back barrier.
-- A capture box (`newbox`, `coder/statements.lua`) is anchored in its own slot
-  before its initial value is written, and a GC-bearing box's `uv[0]` is set to
-  nil before anchoring.
+- A capture box (`newbox(ctx, typ, boxvar, slot, predeclared)`,
+  `coder/statements.lua`) is anchored in its own slot before its initial value
+  is written. A GC-bearing box (`nuvalue = 1`) sets `setnilvalue(&box->uv[0].uv)`
+  before anchoring; a rawbox (`is_rawbox(typ)`) allocates via
+  `titan_new_udata_object(L, sizeudata(0, sizeof($CT)))` without initializing
+  its raw C payload, which is safe for uninitialized locals because DA proves
+  no reachable read or capture occurs before the first assignment writes through
+  the box. When `predeclared` is true, `newbox` omits the `Udata *` declaration
+  prefix and writes into the `Udata * volatile` predeclared by
+  `predeclare_defer_tail`.
 - A string result (literals, concatenation, number-to-string) is stored to its
   temporary's slot immediately after creation.
 - `titan_array_new` roots the backing in the caller's result slot before
