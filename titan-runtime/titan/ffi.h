@@ -68,8 +68,10 @@ TITAN_RUNTIME_FUNC void titan_install_searcher(lua_State *L);
 TITAN_RUNTIME_FUNC void titan_browser_install_tmp_io(lua_State *L);
 #endif
 
-/* Allocation-free monotonic wall-clock nanoseconds for titan.test.
-** Returns -1 when the platform clock fails or exceeds lua_Integer range. */
+/* Allocation-free monotonic clock in nanoseconds for titan.timer and
+** titan.test. Returns -1 when the platform clock fails or exceeds
+** lua_Integer range. */
+TITAN_RUNTIME_FUNC lua_Integer titan_monotonic_ns(void);
 TITAN_RUNTIME_FUNC lua_Integer titan_test_monotonic_ns(void);
 
 /*

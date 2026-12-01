@@ -305,16 +305,23 @@ failed cases 1, and all other runs 0. Reporting uses C99 `putchar`, not
 
 ### Wall-time accounting and output
 
-The internal runtime entry `titan_test_monotonic_ns` returns monotonic
+`titan/test.titan` (`monotonic_now`) calls the shared runtime entry
+`ffi.titan_monotonic_ns()` (`titan-runtime/titan.c`, declared in
+`titan-runtime/titan/ffi.h` and shared with `titan.timer`; see
+[Monotonic clock](libuv-runtime.md#monotonic-clock)), which returns monotonic
 nanoseconds as a `lua_Integer`, with no allocation or Lua-state access.
 Unix and browser builds use libc `clock_gettime(CLOCK_MONOTONIC)`; Windows
-uses `QueryPerformanceCounter` with its actual `QueryPerformanceFrequency`.
-The Windows conversion splits whole seconds from the subsecond remainder
-before scaling, avoiding overflow from multiplying the full counter by a
-billion. Clock failure or an unrepresentable timestamp returns `-1`; the
-Titan caller raises rather than inventing a zero duration. This helper is
-declared in the existing internal `titan/ffi.h`, so `titan.test` gains no
-Titan imports, native-only dependency, asynchronous bridge, or public API.
+uses `QueryPerformanceCounter` with its actual `QueryPerformanceFrequency`,
+splitting whole seconds from the subsecond remainder before scaling by `10^9`
+to avoid multiplying the full counter by a billion. Clock failure or an
+unrepresentable timestamp returns `-1`; `titan/test.titan` raises
+`"cannot read monotonic test clock"` rather than inventing a zero duration.
+Calling the `titan/ffi.h` primitive directly keeps `titan.test` a
+dependency-free `core = true` module (it does not import `titan.timer` or
+`titan.async` and gains no native-only dependency or asynchronous bridge).
+`titan_test_monotonic_ns` remains exported in `titan-runtime/titan.c` and
+declared in `titan-runtime/titan/ffi.h` as a one-line forwarder to
+`titan_monotonic_ns()` to preserve runtime C-ABI compatibility.
 
 `execute` starts its interval immediately before invoking the body and stops
 after all selected descendants and LIFO cleanup finish. It returns the elapsed

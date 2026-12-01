@@ -51,12 +51,12 @@ local const POLL_DEADLINE_SECONDS = 5
 
 -- Start the deadline of one poll loop, in monotonic nanoseconds.
 local function poll_deadline(): integer
-  return monotonic_ns() + POLL_DEADLINE_SECONDS * 1000000000
+  return timer.monotonic_ns() + POLL_DEADLINE_SECONDS * 1000000000
 end
 
 -- Fail the test once the poll for `progress` has passed its deadline.
 local function check_poll_deadline(deadline: integer, progress: string)
-  if monotonic_ns() > deadline then
+  if timer.monotonic_ns() > deadline then
     test.assert(false, progress .. " did not happen within " ..
                 POLL_DEADLINE_SECONDS .. " s")
   end
@@ -81,7 +81,7 @@ local function drain_group(group: thread.Group, progress: string)
     return nil
   end)
   const deadline = poll_deadline()
-  while not observer:status():has_finished() and monotonic_ns() <= deadline do
+  while not observer:status():has_finished() and timer.monotonic_ns() <= deadline do
     timer.sleep(1)
   end
   if not observer:status():has_finished() then observer:cancel() end
