@@ -146,9 +146,10 @@ or entry state `cur`), and `closed_exit = arms_exit`, and sets
 else_returns) or da_strictly_stronger(closed_exit, open_exit)`. This covers
 both an omitted `else` and an explicit falling-through `else` that does not
 independently terminate or establish the same assigned locals. An `else` arm
-removes the inventory requirement when it terminates, or—provided the `when`
-arms themselves can fall through—when it assigns every local established by
-`closed_exit` (if every `when` arm terminates, a falling-through `else` still
+removes the inventory requirement when it returns, raises, or loops forever (a
+`break`ing `else` still locks when every `when` arm returns), or—provided the
+`when` arms themselves can fall through—when it assigns every local established
+by `closed_exit` (if every `when` arm terminates, a falling-through `else` still
 locks the union even when it assigns locals, because `all_arms_return and not
 else_returns` holds). A provider that adds a variant therefore rejects only
 consumers that relied on the closed inventory.
