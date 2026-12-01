@@ -302,6 +302,7 @@ union NominalType
 end
 
 function find_nominal(name: string): NominalType?
+function find_owned_foreign_array(registry_key: string): OwnedForeignArrayType?
 function NamedType:resolve(): Type
 function Type:resolve(): Type
 ```
@@ -334,6 +335,12 @@ Repeated lookups of a registered name reuse a cached descriptor, whereas misses
 are never cached (so a module initialized later resolves on the next call).
 `Type` values have no identity contract: inspect them with `case` rather than
 comparing with `==` or using them as Map keys.
+
+`find_owned_foreign_array` looks up an already-initialized counted owned C array
+metatable in the Lua registry by its canonical `registry_key` and returns its
+hydrated `OwnedForeignArrayType` descriptor, or `nil` when absent or when the
+entry is not an owned array. Like `find_nominal`, it never imports modules or
+creates new registry entries.
 
 `Type:resolve()` resolves `is_named` and `is_foreign_named` receivers by one
 step and returns every other `Type` unchanged without recursively expanding
@@ -378,7 +385,7 @@ union Type
   is_foreign_struct(value: ForeignStructType)
   is_foreign_union(value: ForeignUnionType)
   is_foreign_typedef(name: string, target_descriptor: Type,
-                     quals: const {string})
+                     quals: const {string}, origin: string?)
 end
 ```
 
@@ -552,8 +559,9 @@ function ForeignNamedType:resolve(): Type
 `is_foreign_array` carry qualifier arrays (`quals`), and arrays also report
 `len`. `ForeignStructType` and `ForeignUnionType` report C tag/typedef names,
 fields, completeness, and flexible-array presence (`has_fam`).
-`is_foreign_typedef` exposes `name`, `target_descriptor`, and `quals`. Public
-exportability follows the [FFI export rules](ffi.md).
+`is_foreign_typedef` exposes `name`, `target_descriptor`, `quals`, and optional
+`origin` (the declaring module name for module-scoped C typedefs, or `nil` when
+absent). Public exportability follows the [FFI export rules](ffi.md).
 
 Recursive C declarations break cycles with `Type.is_foreign_named(ForeignNamedType)`.
 Calling `ForeignNamedType:resolve()` (or `Type:resolve()`) resolves one step to

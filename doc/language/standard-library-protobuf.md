@@ -104,6 +104,7 @@ rejected type, value, or wire condition.
 ### Buffer entry points
 
 ```text
+function init_heap_buffer(buf: foreign *void, prefix_size: integer): boolean
 function serialize_to_buffer(buf: foreign *void, candidate: value)
 function serialize_fields_to_buffer(buf: foreign *void,
                                     fields: const {reflect.Type}, ...: value)
@@ -113,13 +114,28 @@ function deserialize_fields_buffer(data: foreign const *void, length: integer,
                                    fields: const {reflect.Type}): (...: value)
 ```
 
+`init_heap_buffer` initializes an uninitialized `titan_protobuf_buffer` (`buf`)
+with `titan.protobuf`'s canonical heap grower and reserves `prefix_size`
+zero-filled leading bytes before any appended payload. It always initializes
+`buf` to a defined, empty, freeable state before validating or reserving
+`prefix_size`, and returns `false` (without raising or allocating) when
+`prefix_size` is negative, unrepresentable as `size_t` on the current target,
+or cannot be reserved.
+
 The `*_to_buffer` functions append wire bytes directly to a caller-initialized
 `titan_protobuf_buffer` (`buf`) without allocating a Lua string. The caller owns
 the buffer and its `context` until the call returns, and frees or detaches the
-storage afterward. Its `grow` callback may run synchronously during an append
-and must supply at least the requested capacity. The `deserialize_*_buffer`
-functions decode from a caller-owned byte range of `length` bytes at `data`,
-which must stay alive and unchanged until the call returns or raises.
+storage afterward. Buffers initialized with `init_heap_buffer` or fixed buffers
+with a `nil` `grow` callback execute generated fast paths directly; buffers with
+a custom `grow` callback remain supported and run through the ownership-safe
+reflective encoder. A `grow` callback may run synchronously during an append and
+must supply at least the requested capacity. A `to_transfer_payload` hook or
+registered resource callback must not replace the active buffer's `grow`
+callback while an encode call is in progress; doing so raises
+`protobuf: buffer grow callback changed during encode`. The
+`deserialize_*_buffer` functions decode from a caller-owned byte range of
+`length` bytes at `data`, which must stay alive and unchanged until the call
+returns or raises.
 
 ### Errors
 
@@ -156,14 +172,19 @@ Eligible field and payload types:
 - Public records and unions whose encountered values satisfy these rules.
 - Mutable, `const`, and `const?` Titan Arrays of eligible elements.
 - `value` slots (including erased generic parameters) holding `nil`, scalars,
-  public records or unions, or Titan Arrays of eligible values.
-- Foreign integer and float scalars, object and function pointers, complete
-  embedded C structs, and fixed embedded C arrays containing eligible data.
+  public records or unions, Titan Arrays of eligible values, or counted
+  `owned T[]` arrays of supported C primitive scalars.
+- Foreign integer (1–64 bits) and float (`float`, `double`, `long double`)
+  scalars, object and function pointers, complete embedded C structs, fixed
+  embedded C arrays containing eligible data, and counted `owned T[]` arrays
+  whose element type resolves (through typedefs) to a C integer of 1–64 bits
+  or C `float` / `double`.
 
-Maps, Interfaces, Titan and Lua callables, owned foreign storage, C unions,
-incomplete C aggregates, and flexible C arrays are rejected. A `value` holding
-an unsupported kind raises `protobuf: unsupported dynamic value`. Foreign C
-visibility follows the [FFI rules](ffi.md).
+Maps, Interfaces, Titan and Lua callables, non-counted `owned *T` pointers,
+`owned T[]` over aggregates, pointers, `long double`, or integers wider than
+64 bits, C unions, incomplete C aggregates, and flexible C arrays are rejected.
+A `value` holding an unsupported kind raises `protobuf: unsupported dynamic value`.
+Foreign C visibility follows the [FFI rules](ffi.md).
 
 `serialize` inspects the runtime value graph lazily, so an absent Option or
 empty Array does not fail even if its declared element type is unsupported;
@@ -191,25 +212,63 @@ range 19000–19999.
 | Foreign object or function pointer | `optional fixed64` address |
 | Record or embedded C struct | Nested message |
 | Union | Nested message with `oneof` variant messages |
-| Titan Array or fixed C array | Nested message with repeated element-slot messages |
+| Titan Array or fixed C array | Nested message with repeated element-slot messages and packed primitive fields |
+| Counted `owned T[]` primitive array | Nested message with packed `items = 1` (`sint64`, `uint64`, `float`, or `double`) |
 | `value` | Nested `TitanValue` message (absent when `nil`) |
 
-Array elements are wrapped in slot messages carrying their element at field 1;
-an empty slot preserves an interior `nil` hole without shifting later indices.
-An empty Array is distinct from an absent optional Array, and trailing absent
-elements do not extend `#array`. Titan Array wrappers also store constness at
-field 2, which `const?` targets preserve on decode. Fixed C arrays verify exact
-length on decode.
+Titan Arrays use a nested message carrying slot messages at `items = 1` and
+constness at `is_const = 2` (which `const?` targets preserve on decode). Dense,
+hole-free scalar Arrays (`{boolean}`, `{integer}`, `{float}`, and their
+optional or `const` / `const?` variants) encode via a packed field at
+`packed = 3` (`repeated bool`, `repeated sint64`, or `repeated double`).
+`TitanValue_Array` (used for `{value}`, erased generic `{T}`, and root
+transferred Arrays) adds `repeated bool packed_bool = 3`,
+`repeated sint64 packed_int = 4`, and `repeated double packed_float = 5`, using
+the matching packed field whenever a non-empty array is hole-free and
+homogeneous in exact `boolean`, `integer`, or `float` runtime tags. Empty Arrays
+emit only `is_const = 2`, distinct from an absent optional Array. Arrays with
+interior `nil` holes, mixed types, or non-scalar elements fall back to `items = 1`
+slot messages carrying each element at field 1 (an empty slot preserves an
+interior `nil` hole without shifting later indices, and trailing absent slots do
+not extend `#array`).
+
+Fixed embedded `foreign T[N]` arrays over supported C primitive integers
+(1–64 bits) or `float` / `double` encode via `repeated <scalar> packed = 3`
+(`sint64` for signed integers and plain `char`, `uint64` for unsigned integers,
+`float`, or `double`) and verify exact length `N` on decode; other fixed C
+arrays (structs, pointers, `long double`) continue using `items = 1` slots.
+Counted `owned T[]` primitive arrays encode as a nested message with packed
+`repeated <scalar> items = 1` using the same scalar wire families. Static
+`owned char[]` and embedded `foreign char[N]` schemas always emit
+`repeated sint64` on every target (independent of whether `char` is signed or
+unsigned on the host ABI), whereas static user typedefs whose underlying
+signedness varies across targets follow each target's ABI.
 
 `value` fields use a self-describing `TitanValue` message with one `oneof`:
 `bool boolean = 1`, `sint64 integer = 2`, `double number = 3`,
-`bytes string = 4`, `TitanValue_Nominal nominal = 5`, or an Array of
-`TitanValue` at field 6. `TitanValue_Nominal` carries the declaring module name
-at field 1, the qualified nominal name at field 2, and the nominal's wire bytes
-at field 3. Decoding takes the last recognized arm and treats an empty message
-as `nil`. Nominals inside `value` must already be initialized in the receiving
-state (except during cross-state transfer packets, which preload declaring
-modules on demand).
+`bytes string = 4`, `TitanValue_Nominal nominal = 5`, `TitanValue_Array array = 6`,
+or `TitanValue_OwnedCArray owned_c_array = 7`. `TitanValue_Nominal` carries the
+declaring module name at field 1, the qualified nominal name at field 2, and the
+nominal's wire bytes at field 3. `TitanValue_OwnedCArray` carries a
+`TitanValue_OwnedCArrayType` descriptor at field 1 (`module = 1`, `builtin = 2`,
+`repeated TitanValue_CTypedef typedefs = 3` with `name = 1`, `quals = 2`,
+`origin = 3`, and `wire_family = 4`) and the packed `items = 1` payload message
+bytes at field 2. Decoding takes the last recognized arm and treats an empty
+message as `nil`.
+
+Metatable identity and element byte sizing for `owned T[]` always come from the
+receiving state's compiled types or vetted builtin C primitives—wire bytes never
+grant registry-key or element-size authority. Standalone `protobuf` decoding
+never loads modules: both nominals and typedef-based `owned T[]` inside `value`
+(and static typedef `owned T[]` fields) must already be initialized in the
+receiving state, except during cross-state transfer operations that preload
+declaring modules on demand. When wire integer signedness (`sint64` vs `uint64`)
+differs from the destination C integer's signedness—including at 64 bits—decoding
+range-checks the mathematical value before narrowing (rejecting `uint64` values
+`>= 2^63` for signed `int64_t` with `protobuf: signed integer out of range`, and
+negative `sint64` values for unsigned `uint64_t` with
+`protobuf: unsigned integer out of range`). `_Bool` elements accept only `0` or
+`1` and raise `protobuf: foreign boolean out of range` otherwise.
 
 Absent options and `nil` fields emit no wire bytes. Present scalars always emit,
 even for protobuf zero defaults, and decoding requires every non-optional field
@@ -219,14 +278,22 @@ names. Field numbers follow Titan declaration order, so reordering fields
 changes the wire format.
 
 Decoding skips unknown fields, takes the last repeated scalar, merges repeated
-singular messages (including Array slot sequences), and replaces earlier union
-variants with later ones. Malformed wire framing, groups, wrong wire types,
-out-of-range integers, missing required fields, unrecognized union tags, and
-messages above 2 GiB raise.
+singular messages (including Array slot and packed sequences), accepts legacy
+`items = 1` slot wire, packed fields, proto3 unpacked scalar occurrences on
+packed field numbers, and interleaved occurrences in wire encounter order, and
+replaces earlier union variants with later ones. Because proto3 readers skip
+unknown field numbers, packed array wire and `TitanValue` arm 7 require updated
+decoders and recompilation of any prebuilt modules carrying generated nominal
+codecs. Malformed wire framing, groups, wrong wire types, out-of-range integers,
+missing required fields, unrecognized union tags, and messages above 2 GiB raise.
 
 Nesting depth is bounded at 128 levels across encoding, decoding, and `schema`
 on both native and browser targets (127 chained records under a nominal root, or
-126 under an anonymous root field). Deeper graphs raise
+126 under an anonymous root field). For Arrays and `owned T[]`, depth increments
+(`depth + 1`) only when a packed field contains at least one element
+(`length > 0`) or when an `items = 1` slot message is present (every present
+slot-1 counts `depth + 1`); empty Arrays and zero-length packed fields are
+allowed at the maximum depth. Deeper graphs raise
 `protobuf: nesting exceeds 128 levels`. String entry points retain their input
 string throughout decoding, and decoded byte fields are independent strings.
 
@@ -297,10 +364,12 @@ The codec closes over every record and union reachable from `fields` and the
 optional `dynamic` list (each `dynamic` entry must resolve to a record or
 union). A `value` slot may carry supported scalars, Arrays, and only nominals in
 this closed set; any other nominal raises
-`protobuf: <name> is not in this portable codec`. Portable codecs never load
-modules on demand, run transfer hooks, or attach packet resources. Creation
-errors report the offending descriptor path (for example `$[1]`,
-`$[1]["items"][1]`, `$["dynamic"][2]`).
+`protobuf: <name> is not in this portable codec`, and a wire `TitanValue`
+arm 7 (`owned_c_array`) is rejected (`protobuf: owned foreign array is not portable`
+in Titan; `TypeError` with `.code === "non_portable_type"` in
+`titan-protobuf.mjs`). Portable codecs never load modules on demand, run
+transfer hooks, or attach packet resources. Creation errors report the offending
+descriptor path (for example `$[1]`, `$[1]["items"][1]`, `$["dynamic"][2]`).
 
 `encode` requires one argument per root field and `decode` returns that exact
 number of values. For values accepted by both APIs, portable wire bytes are
@@ -365,10 +434,15 @@ function use_generated_codecs(enabled: boolean): boolean
 
 The compiler generates native encoders and decoders for every all-public record
 (up to 64 fields) and all-public union (up to 63 parts per variant) whose fields
-are protobuf-eligible and that defines no custom transfer hooks. Every protobuf
-and transfer call uses generated codecs automatically, falling back to
-reflection only for individual fields they do not handle natively (Arrays,
-foreign types, hooked records, `thread` endpoints, and dynamic nominals).
+are protobuf-eligible (including counted `owned T[]` primitive arrays) and that
+defines no custom transfer hooks. Every protobuf and transfer call uses
+generated codecs automatically on trusted buffers (`init_heap_buffer` or fixed
+buffers with a `nil` `grow` callback), handling hole-free scalar Titan Arrays,
+eligible `owned T[]` primitive arrays, and fixed primitive `foreign T[N]` arrays
+natively and falling back to reflection only for individual fields they do not
+handle natively (Arrays with holes or non-scalar/mixed elements, non-primitive
+foreign types, hooked records, `thread` endpoints, and dynamic nominals) or when
+a buffer supplies a custom `grow` callback.
 
 `use_generated_codecs(false)` forces subsequent codec lookups in the current Lua
 state to use the reflective path and returns the previous setting, useful for
@@ -376,9 +450,11 @@ diagnostic comparisons.
 
 ## Independent states and transfer collaboration
 
-`transfer.TransferValue.is_record(module, name, bytes)` and
-`is_union(module, name, bytes)` (`async.TransferValue` is a transparent alias)
-carry serialized nominals across independent Lua states and threads.
+`transfer.TransferValue.is_record(module, name, bytes)`,
+`is_union(module, name, bytes)`, `is_array(bytes)`, and
+`is_owned_foreign_array(type_bytes, bytes)` (`async.TransferValue` is a
+transparent alias) carry serialized nominals, Titan Arrays, and counted
+`owned T[]` primitive arrays across independent Lua states and threads.
 `TransferValue:to_value()` checks the destination registry and, on a miss,
 preloads the declaring module before decoding; `protobuf.deserialize_nominal`
 only queries already-initialized types. See
@@ -417,6 +493,7 @@ record ResourceCodec
   const decode: function(value, foreign const *void, integer): value
 end
 
+function init_heap_buffer(buf: foreign *void, prefix_size: integer): boolean
 function find_transfer_hooks(descriptor: reflect.RecordType,
                              prefix: string): (reflect.MethodType?,
                                                reflect.StaticFunctionType?)
@@ -441,6 +518,26 @@ function deserialize_nominal_buffer_with_context(data: foreign const *void,
                                                  name: string,
                                                  is_union: boolean,
                                                  context: value): value
+function serialize_array_to_buffer_with_context(buf: foreign *void,
+                                                candidate: value,
+                                                context: value)
+function serialize_array_with_context(candidate: value, context: value): string
+function deserialize_array_buffer_with_context(data: foreign const *void,
+                                               length: integer,
+                                               context: value): value
+function transcode_array_transfer_wire(
+    data: foreign const *void, length: integer,
+    translate_closure: function(string, integer, boolean): (integer, integer),
+    to_wire: boolean): (string, boolean)
+function serialize_owned_foreign_array_to_buffer(buf: foreign *void,
+                                                 candidate: value): string
+function serialize_owned_foreign_array(candidate: value): (string, string)
+function deserialize_owned_foreign_array_buffer_with_context(
+    type_data: foreign const *void, type_length: integer,
+    data: foreign const *void, data_length: integer, context: value): value
+function validate_owned_foreign_array_transfer_wire(
+    type_data: foreign const *void, type_length: integer,
+    data: foreign const *void, data_length: integer, to_wire: boolean)
 function find_generated_codec(candidate: value): foreign const *void
 function serialize_generated_to_buffer(buf: foreign *void,
                                        codec: foreign const *void,
@@ -459,6 +556,9 @@ function set_packet_context_provider(provider: function(boolean): value)
 function set_nominal_loader(loader: function(string, string))
 ```
 
+- `init_heap_buffer` initializes a `titan_protobuf_buffer` with `titan.protobuf`'s
+  canonical heap grower and an optional zeroed leading prefix, returning `false`
+  with a defined empty buffer on invalid or unreservable `prefix_size`.
 - `find_transfer_hooks` returns validated `to_transfer_payload` and
   `from_transfer_payload` descriptors (or `(nil, nil)`), labeling validation
   errors with `prefix`. `encode_transfer_payload` runs the encode hook under the
@@ -467,13 +567,25 @@ function set_nominal_loader(loader: function(string, string))
   buffer with all visibility, cycle, nesting, hook, and size checks active.
 - `context` is valid only for the duration of the call that receives it. The
   `*_with_context` entries use only the passed `context` (`nil` grants no
-  resource scope); `serialize_inspected_*` and `serialize_generated_to_buffer`
-  fall back to the current execution's encode scope when `context` is `nil`.
-  `deserialize_nominal_buffer_with_context` accepts a pre-looked-up `nominal`
-  and uses `name` in diagnostics.
+  resource scope or module-loading permission); `serialize_inspected_*` and
+  `serialize_generated_to_buffer` fall back to the current execution's encode
+  scope when `context` is `nil`. `deserialize_nominal_buffer_with_context`
+  accepts a pre-looked-up `nominal` and uses `name` in diagnostics.
+- `serialize_array_to_buffer_with_context`, `serialize_array_with_context`,
+  `deserialize_array_buffer_with_context`, and `transcode_array_transfer_wire`
+  encode, decode, and cross-worker-transcode root dynamic Titan Arrays
+  (`TitanValue_Array`, carrying arbitrary transferable elements including holes
+  and constness).
+- `serialize_owned_foreign_array_to_buffer`, `serialize_owned_foreign_array`,
+  `deserialize_owned_foreign_array_buffer_with_context`, and
+  `validate_owned_foreign_array_transfer_wire` encode, decode, and validate
+  counted `owned T[]` primitive arrays as separate `type_data`
+  (`TitanValue_OwnedCArrayType`) and `data` (`items = 1`) slices; a non-nil
+  `context` authorizes on-demand declaring-module loading for typedef arrays.
 - `find_generated_codec` returns a nominal's generated codec handle or `nil`;
-  `serialize_generated_to_buffer` encodes with it or returns `false` if the
-  handle does not match `candidate`.
+  `serialize_generated_to_buffer` encodes with it on trusted buffers (or routes
+  through the reflective encoder on custom `grow` callbacks) and returns `false`
+  if the handle does not match `candidate`.
 - `register_resource_codec` registers a packet-scoped resource record keyed by
   erased type (`find_resource_codec` and `find_resource_codec_by_name` query
   it). `write_resource_index_bytes` and `write_resource_index` write a 4-byte

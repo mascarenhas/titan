@@ -27,14 +27,20 @@ bytes, the `name`/`module` strings, and, when resources are attached, an aligned
 tail of `titan_transfer_resource` entries. Nominal and custom-record packets
 carry the declaring module, the qualified nominal name and opaque bytes. A
 closure packet carries its defining module, the immutable entry token and the
-snapshot bytes.
+snapshot bytes. A root Array packet (`TITAN_ASYNC_MESSAGE_ARRAY`, kind 12)
+carries serialized `TitanValue_Array` bytes in `bytes`/`length`. A counted
+`owned T[]` primitive array packet (`TITAN_ASYNC_MESSAGE_OWNED_ARRAY`, kind 13)
+carries serialized `TitanValue_OwnedCArrayType` bytes in `name`/`name_length`
+and packed `items = 1` bytes in `bytes`/`length`. `copy_message` treats the
+contiguous byte-carrier range `RECORD..OWNED_ARRAY`
+(`input.kind <= TITAN_ASYNC_MESSAGE_OWNED_ARRAY`) uniformly.
 
 `encode_message` classifies its candidate in this order. Only the last row
 acquires a `ResourceScope`; the first two leave any enclosing scope intact.
 
 | Order | Test | Packet path |
 | --- | --- | --- |
-| 1 | `candidate is TransferValue` | `transfer_policy_to_message`: `new_scalar_message`, or `new_nominal_message(..., nil)` for `is_record`/`is_union`/`is_closure`/`is_record_payload` |
+| 1 | `candidate is TransferValue` | `transfer_policy_to_message`: `new_scalar_message`, or `new_nominal_message(..., nil)` for `is_record`/`is_union`/`is_closure`/`is_record_payload`/`is_array`/`is_owned_foreign_array` |
 | 2 | `scalar_message_kind(candidate) >= 0` | `scalar_value_to_message` → `new_scalar_message` |
 | 3 | otherwise | acquire a scope, then `encode_packet(candidate, scope)` |
 
@@ -59,11 +65,17 @@ acquires a `ResourceScope`; the first two leave any enclosing scope intact.
    first such field, so attachment order and errors match the reflective root
    ([generated nominal codecs](protobuf-library.md#generated-nominal-codecs)).
 4. **One `reflect.inspect`.** `is_lua_userdata` becomes a `POINTER` scalar
-   packet. A record with transfer hooks (`protobuf.find_transfer_hooks`) becomes
-   a `RECORD_PAYLOAD` packet through `new_nominal_message(..., scope.native)`,
-   which commits the scope's attachments. Other records and unions pass the
-   inspected descriptor and `scope` to
-   `protobuf.serialize_inspected_record_to_buffer` /
+   packet. `is_array` / `is_const_array` initialize a packet buffer via
+   `init_packet_buffer`, call `protobuf.serialize_array_to_buffer_with_context`
+   with `scope`, and finalize a `TITAN_ASYNC_MESSAGE_ARRAY` packet.
+   `is_owned_foreign_array` calls
+   `protobuf.serialize_owned_foreign_array_to_buffer` into a packet buffer and
+   finalizes a `TITAN_ASYNC_MESSAGE_OWNED_ARRAY` packet (storing `type_data` in
+   `name`/`name_length`). A record with transfer hooks
+   (`protobuf.find_transfer_hooks`) becomes a `RECORD_PAYLOAD` packet through
+   `new_nominal_message(..., scope.native)`, which commits the scope's
+   attachments. Other records and unions pass the inspected descriptor and
+   `scope` to `protobuf.serialize_inspected_record_to_buffer` /
    `serialize_inspected_union_to_buffer`, avoiding a second root inspection.
    Anything else raises `"transfer: unsupported value"`.
 
@@ -87,8 +99,10 @@ lookup:
 never stage an automatic header or go through `copy_message`. Structural
 packets use `init_packet_buffer` and `finalize_buf_message`:
 
-- `init_packet_buffer` reserves the header plus at most 64 bytes of metadata
-  credit in a heap `titan_protobuf_buffer` and leaves the header prefix
+- `init_packet_buffer` initializes the heap `titan_protobuf_buffer` through
+  `protobuf.init_heap_buffer(buf, 0)` (installing `titan.protobuf`'s canonical
+  heap grower so generated codecs execute across DSOs), reserves the header
+  plus at most 64 bytes of metadata credit, and leaves the header prefix
   uninitialized. Serializers only append at `buf.length`, and
   `titan_protobuf_buf_free_heap` never reads the header.
 - `finalize_buf_message` reserves the exact trailer (`packet_storage_size`),
@@ -106,23 +120,47 @@ must not yield. Resolve the record's declaring module (`nominal_module`, from
 `TITAN_MT_MOD`) before invoking an encoder, because the encoder can detach
 native resources. Never derive the module by splitting a qualified name.
 
+`TransferValue` carries `is_array(data: string)` (union tag 12) and
+`is_owned_foreign_array(type_data: string, data: string)` (union tag 13)
+alongside the scalar, borrowed-address, nominal, closure, and payload arms.
 `TransferValue.from_value` shares `scalar_message_kind` and opens no scope. For
 userdata whose metatable has no metatable it checks
 `protobuf.find_resource_codec` before reflective hook lookup and passes
-`packet_context(true)`. `TransferValue:to_value` resolves the capability with
-`protobuf.find_resource_codec_by_name` and passes `packet_context(false)`. Both
-keep the four-byte index inside `is_record_payload`. Without an enclosing packet
-scope, `packet_context` is nil and endpoint hooks raise.
+`packet_context(true)`. Arrays serialize via
+`protobuf.serialize_array_with_context(candidate, packet_context(true))`, and
+counted primitive `owned T[]` arrays serialize via
+`protobuf.serialize_owned_foreign_array(candidate)`.
+
+`TransferValue:to_value` distinguishes legacy standalone carriers from the flat
+root array carriers (`WW-10`):
+
+- `is_record`, `is_union`, `is_closure`, and `is_record_payload` pass
+  `packet_context(false)` (the active `ResourceScope` inside a packet decode
+  scope, or `nil` outside one). Outside a packet, they initialize only their
+  root nominal's module; a nominal named only inside a `value` field must
+  already be registered in the destination state, and resource claims raise.
+- `is_array` and `is_owned_foreign_array` pass `transfer_decode_context()`,
+  which returns `packet_context(false)` when inside a packet decode scope and
+  `true` otherwise. Because `protobuf` treats any non-nil `context` as
+  module-loading permission (`context ~= nil`) while `claim_registered_resource`
+  and `register_resource` require `context is ResourceScope`, flat root Arrays
+  and `owned T[]` typedef arrays preload declaring modules on demand outside a
+  packet while still rejecting packet-scoped resource claims.
 
 Nominal reconstruction (`initialize_nominal_raw`) queries `reflect.find_nominal`
 first. Only a miss calls `transfer_load_module` for the recorded module and
 retries. No initializer capability or module userdata crosses states. The
 module initializer installs `initialize_nominal` with
-`protobuf.set_nominal_loader`, so a nominal held in a `value` or erased generic
-field anywhere in a packet loads its declaring module on demand during packet
-decode. `TransferValue:to_value` outside a packet initializes only its root
-nominal's module; a nominal named only inside a `value` field must already be
-registered in the destination state.
+`protobuf.set_nominal_loader`, so a nominal or typedef `owned T[]` held in a
+`value`, erased generic, or root Array field loads its declaring module on
+demand whenever `context ~= nil`.
+
+The independent-state Lua carrier (`titan/lua/native.h`, `titan/lua/lua.titan`,
+`titan/lua/worker.titan`) mirrors the same two arms via `TITAN_LUA_ARRAY` and
+`TITAN_LUA_OWNED_ARRAY`. `lua_state_transfer_value` reads union tags 12 and 13
+directly, and `lua_state_nominal_value` recognizes `TITAN_OWNED` metatables
+carrying an integer `TITAN_MT_PAYLOAD` so `owned T[]` values cross `lua.Lua:run*`
+directly alongside `TransferValue.is_array` and `is_owned_foreign_array`.
 
 ### Consuming raw-slot decode
 
@@ -150,19 +188,21 @@ light C function (`cfunction_to_value`, the one value that needs
 `lua_pushcclosure`), while the slot still owns the packet, and then discards
 it. A `FUNCTION` packet with a NULL pointer, or a Lua stack that cannot take
 that one slot, raises with the packet still in the slot. Neither acquires a
-scope. `RECORD`, `UNION`,
-`CLOSURE` and `RECORD_PAYLOAD` packets acquire a scope, install its retiring
-`defer`, and only then call `move_slot_to_scope`, so every earlier failure
-(worker entry, scope preparation) leaves the packet in the caller's slot for the
-catch. `RECORD`/`UNION` decode through
-`protobuf.deserialize_nominal_buffer_with_context` with the scope and the
-`reflect.NominalType?` from `initialize_nominal_raw`; `CLOSURE` through
-`restore_closure_from_buffer`. A `RECORD_PAYLOAD` whose name has a registered
-resource codec calls `codec.decode(scope, bytes, length)` on the borrowed packet
-slice; other hooked records copy the payload and call `from_transfer_payload`.
-Scope retirement then disposes the packet and any unclaimed attachments; claimed
-endpoint wrappers keep their own finalized ownership.
-
+scope. `RECORD`, `UNION`, `CLOSURE`, `RECORD_PAYLOAD`, `ARRAY`, and
+`OWNED_ARRAY` packets acquire a scope, install its retiring `defer`, and only
+then call `move_slot_to_scope`, so every earlier failure (worker entry, scope
+preparation) leaves the packet in the caller's slot for the catch.
+`RECORD`/`UNION` decode through `protobuf.deserialize_nominal_buffer_with_context`
+with the scope and the `reflect.NominalType?` from `initialize_nominal_raw`;
+`CLOSURE` through `restore_closure_from_buffer`; `ARRAY` through
+`protobuf.deserialize_array_buffer_with_context(..., scope)`; `OWNED_ARRAY`
+through `protobuf.deserialize_owned_foreign_array_buffer_with_context(message.name,
+message.name_length, message.bytes, message.length, scope)`. A `RECORD_PAYLOAD`
+whose name has a registered resource codec calls
+`codec.decode(scope, bytes, length)` on the borrowed packet slice; other hooked
+records copy the payload and call `from_transfer_payload`. Scope retirement then
+disposes the packet and any unclaimed attachments; claimed endpoint wrappers
+keep their own finalized ownership.
 | Outcome | Caller slot | Lua stack |
 | --- | --- | --- |
 | value returned | nil; packet disposed | unchanged |
@@ -472,8 +512,8 @@ These rules are generic; domain chapters keep only their gate and schema:
 `titan.transfer` supports cross-worker transports (such as browser `titan.thread`) while maintaining strict **one-way dependency inversion**: neither `transfer`, `fs`, `sqlite3`, nor `async` imports `titan.thread`.
 
 - **Provider-gated attachments and pre-detach scope flag:** `register_cross_worker_provider(can_attach?)` stores an optional module-local callback `cross_worker_can_attach` (populated by `titan.thread` at module init). `ResourceScope.cross_worker` marks cross-worker encode scopes: `ResourceScope:attach` calls `cross_worker_can_attach(release)` before reserving or retaining and raises `"cannot attach a process-local native resource across browser threads"` if the provider is unset or returns `< 0`. `is_cross_worker_encode()` exposes the active scope flag so instance-local hooks (browser `fs.File` and `sqlite3.Connection`) can reject cross-worker transfers non-destructively before detaching.
-- **Closure-ordinal transcoding (`protobuf.transcode_transfer_wire`):** Because raw function pointers are meaningless across independent WebAssembly linear memories, `encode_cross_worker_message` rejects process-local kinds (`STATE`, `FUNCTION`, `POINTER`, and foreign pointers), replaces a top-level closure's `message.entry` with its `uint32` manifest ordinal in `message.integer` (`entry == nil`), and invokes `protobuf.transcode_transfer_wire` to validate and rewrite nested `TransferValue.is_closure` entries using tagged 64-bit ordinals (`CLOSURE_ORDINAL_TAG = 0x434C4F5300000000 | uint32_ordinal`). When transcoding replaces a nominal or closure buffer, `move_message_resources` moves committed resource entries into the replacement packet in one non-throwing native interval.
-- **Wire validation and two-phase decode claim masking:** `protobuf.transcode_transfer_wire` (`titan/protobuf/decoder.titan`) reuses `Message`'s indexed field directory, enforces the shared `TITAN_CODEC_DEPTH_LIMIT = 128`, applies Protocol Buffers oneof-reset rules via `Message:select_union_variant`, and validates nested protobuf framing even for unit variants (`TransferValue.is_nil()` / zero-part union variants). `decode_cross_worker_message` runs in two phases: Phase 1 keeps `scope.message = nil` (blocking `claim_resource` / `claim_registered_resource`) while `transcode_transfer_wire` validates structure and translates ordinals back to destination manifest entries; Phase 2 assigns `scope.message = message` and transfers packet ownership into the scope before calling `protobuf.deserialize_nominal_buffer_with_context` or `restore_closure_from_buffer`.
+- **Closure-ordinal transcoding & root array/owned-array framing (`TWP\x02`):** Because raw function pointers are meaningless across independent WebAssembly linear memories, `encode_cross_worker_message` rejects process-local kinds (`STATE`, `FUNCTION`, `POINTER`, and foreign pointers), replaces a top-level closure's `message.entry` with its `uint32` manifest ordinal in `message.integer` (`entry == nil`), and invokes `protobuf.transcode_transfer_wire` (for `RECORD`/`UNION`/`CLOSURE`), `protobuf.transcode_array_transfer_wire` (for `ARRAY`), or `protobuf.validate_owned_foreign_array_transfer_wire` (for `OWNED_ARRAY`, with `to_wire = true`) to validate and rewrite nested `TransferValue.is_closure` entries using tagged 64-bit ordinals (`CLOSURE_ORDINAL_TAG = 0x434C4F5300000000 | uint32_ordinal`). In `titan/thread/wire.browser.titan`, `valid_wire_kind` accepts kinds `<= 13` so `TITAN_ASYNC_MESSAGE_ARRAY` (12) and `TITAN_ASYNC_MESSAGE_OWNED_ARRAY` (13) travel in `TWP\x02` frames. When transcoding replaces a nominal, closure, or Array buffer, `move_message_resources` moves committed resource entries into the replacement packet in one non-throwing native interval.
+- **Phase-1 egress vs. ingress validation and two-phase decode claim masking:** `protobuf.transcode_transfer_wire`, `protobuf.transcode_array_transfer_wire`, and `protobuf.validate_owned_foreign_array_transfer_wire` (`titan/protobuf/decoder.titan`) reuse `Message`'s indexed field directory, enforce `TITAN_CODEC_DEPTH_LIMIT = 128`, apply Protocol Buffers oneof-reset rules via `Message:select_union_variant`, validate nested protobuf framing even for unit variants (`TransferValue.is_nil()` / zero-part union variants), and validate closure `was_policy` (`{boolean}`) across packed, unpacked, and legacy `items = 1` wire before any resource claim. On egress (`to_wire = true`), `validate_owned_foreign_array_transfer_wire` validates `TitanValue_OwnedCArrayType` syntax, vetted builtin profiles, framing, and non-empty depth without loading destination modules or assuming destination typedef ABI. On ingress (`decode_cross_worker_message` Phase 1, with `scope.message = nil` blocking `claim_resource` / `claim_registered_resource`), `to_wire = false` resolves destination profiles with `materialize_builtin_mt = false`—verifying any existing builtin registry entry (raising on tampered table, brand, `TITAN_MT_TYPE`, or `TITAN_MT_PAYLOAD`) without inserting new metatables, loading typedef declaring modules without claim authority, and validating framing, extent, mathematical integer ranges, and depth (`titan_codec_validate_owned_c_data`)—before Phase 2 assigns `scope.message = message`, transfers packet ownership into the scope (`move_slot_to_scope`), and runs the destination decoder (which materializes absent builtin metatables and claims resources).
 
 ## Browser subset and verification
 
