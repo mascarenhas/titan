@@ -17,6 +17,7 @@ const assets = {wasm: await asset('titanc.wasm'), catalog: await asset('stdlib_c
 // normalized RFC 1952 header, and binds its decoded SHA-256 to link-plan.json
 // and analysis-target.
 await assert.rejects(access(join(bundle, 'titan.a')));
+await assert.rejects(access(join(bundle, '.titan.a.gz.stage')));
 const providerGz = await asset('titan.a.gz');
 assert.ok(providerGz.length > 0 && providerGz.length < 25 * 1024 * 1024);
 assert.equal(providerGz[0], 0x1f);

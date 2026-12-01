@@ -191,6 +191,10 @@ end
 -- replaces; only the build directory's own contents are ever removed.
 local BUILD_MARKER = ".playground-build"
 local OUT_MARKER = ".playground-bundle"
+-- Single reserved non-published staging filename for atomic `titan.a.gz`
+-- publication; recognized only as a regular file inside a marked output so an
+-- interrupted run can be retried cleanly without accepting arbitrary `*.tmp`.
+local PROVIDER_STAGE = ".titan.a.gz.stage"
 -- The storage runtime's JavaScript, worker and SQLite service let the page
 -- publish an image that links titan.fs, titan.sqlite3, os.cwd, os.chdir or
 -- titan.lua (`app.worker.mjs`, `app.sqlite3.wasm`).
@@ -298,7 +302,7 @@ end
 if lfs.attributes(out_dir, "mode") then
     local notices = {}
     for _, name in ipairs(NOTICES) do notices[name] = "file" end
-    local expected = { [OUT_MARKER] = "file" }
+    local expected = { [OUT_MARKER] = "file", [PROVIDER_STAGE] = "file" }
     for name, kind in pairs(BUNDLE) do expected[name] = kind end
     for name, kind in pairs(LEGACY_BUNDLE) do expected[name] = kind end
     for _, listing in ipairs({ { out_dir, expected }, { paths.join(out_dir, "LICENSES"), notices } }) do
@@ -345,6 +349,11 @@ ensure_dir(build_dir)
 write(paths.join(build_dir, BUILD_MARKER), "")
 ensure_dir(out_dir)
 write(paths.join(out_dir, OUT_MARKER), "")
+local stage_path = paths.join(out_dir, PROVIDER_STAGE)
+if lfs.symlinkattributes(stage_path, "mode") == "file" then
+    local removed, remove_err = os.remove(stage_path)
+    if not removed then fail("cannot reclaim interrupted staging file '" .. stage_path .. "': " .. tostring(remove_err)) end
+end
 
 -- Every C object the bundle ships is compiled by the same titanc browser
 -- recipe as the SDK's, plus prefix maps: line tables and `__FILE__` name the
@@ -469,16 +478,16 @@ local provider_path = paths.join(lean_dir, "titan.a")
 local provider = read(provider_path)
 local digest_context = { cache_adapter = { sha256_binary = support._sha256_binary } }
 local provider_sha256 = sha256.hex_via(support._sha256_binary, provider)
--- Publish deterministic `titan.a.gz` (< 25 MiB) directly into `out_dir` via an
--- exclusively created temporary file and atomic rename (no named intermediate
--- in `build_dir`), while keeping raw `titan.a` inside `build_dir` for canonical
--- semantic binding and catalog scanning.
+-- Publish deterministic `titan.a.gz` (< 25 MiB) directly into `out_dir` via the
+-- reserved staging name and atomic rename (no named intermediate in `build_dir`),
+-- keeping raw `titan.a` inside `build_dir` for canonical semantic binding and
+-- catalog scanning. Legacy `titan.a` is removed only after `titan.a.gz` is in
+-- place so an interruption before rename never leaves a bundle without a provider.
 local gzip_script = [[
 const fs = require('node:fs');
-const path = require('node:path');
 const zlib = require('node:zlib');
 const crypto = require('node:crypto');
-const [src, dst, expectedSha] = process.argv.slice(1);
+const [src, stage, dst, expectedSha] = process.argv.slice(1);
 const raw = fs.readFileSync(src);
 const rawSha = crypto.createHash('sha256').update(raw).digest('hex');
 if (rawSha !== expectedSha) throw new Error(`provider sha256 mismatch: ${rawSha} !== ${expectedSha}`);
@@ -491,20 +500,22 @@ const decoded = zlib.gunzipSync(gz);
 if (!decoded.equals(raw)) throw new Error('gzip round-trip byte mismatch');
 const decodedSha = crypto.createHash('sha256').update(decoded).digest('hex');
 if (decodedSha !== expectedSha) throw new Error(`round-trip sha256 mismatch: ${decodedSha} !== ${expectedSha}`);
-const tmp = path.join(path.dirname(dst), `.titan.a.gz.${process.pid}.${crypto.randomBytes(8).toString('hex')}.tmp`);
-let fd;
+let fd, created = false;
 try {
-  fd = fs.openSync(tmp, 'wx', 0o644);
+  fd = fs.openSync(stage, 'wx', 0o644);
+  created = true;
   fs.writeFileSync(fd, gz);
   fs.closeSync(fd);
   fd = undefined;
-  fs.renameSync(tmp, dst);
+  fs.renameSync(stage, dst);
 } catch (err) {
   if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
-  try { fs.unlinkSync(tmp); } catch {}
+  if (created) { try { fs.unlinkSync(stage); } catch {} }
   throw err;
 }
 ]]
+run({ node, "-e", gzip_script, "--", provider_path, stage_path, output("titan.a.gz"), provider_sha256 },
+    "compressing titan.a")
 for name in pairs(LEGACY_BUNDLE) do
     local stale = paths.join(out_dir, name)
     if lfs.symlinkattributes(stale, "mode") == "file" then
@@ -512,7 +523,6 @@ for name in pairs(LEGACY_BUNDLE) do
         if not removed then fail("cannot remove legacy bundle file '" .. stale .. "': " .. tostring(remove_err)) end
     end
 end
-run({ node, "-e", gzip_script, "--", provider_path, output("titan.a.gz"), provider_sha256 }, "compressing titan.a")
 
 -- 3. The semantic assets: analysis-target rebound to this provider, and the
 -- catalog captured from one validated scan of it.
@@ -678,6 +688,9 @@ for _, name in ipairs(published) do
     if size >= MAX_ASSET_BYTES then
         fail("the bundle file '" .. name .. "' is " .. size .. " bytes; the limit is " .. MAX_ASSET_BYTES)
     end
+end
+if lfs.symlinkattributes(stage_path, "mode") ~= nil then
+    fail("the staging file '" .. PROVIDER_STAGE .. "' remained in '" .. out_dir .. "'")
 end
 
 -- 9. The compiler must open over its own catalog and emit a program.

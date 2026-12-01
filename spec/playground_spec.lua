@@ -1451,6 +1451,56 @@ describe("make playground-sdk directory ownership", function()
         assert.is_false(ok)
         assert.matches("is a symbolic link", output)
         assert.equal("must stay untouched", read(foreign_target))
+        -- Reserved provider staging file (.titan.a.gz.stage): never trusted in
+        -- an unmarked output, never accepted as a symlink or beside unowned
+        -- files, and arbitrary *.tmp files remain refused.
+        local stage_unmarked = path.join(workspace, "stage-unmarked")
+        files.write(path.join(stage_unmarked, ".titan.a.gz.stage"), "partial")
+        ok, output = playground_sdk(path.join(workspace, "build"), stage_unmarked)
+        assert.is_false(ok)
+        assert.matches("is not empty and is not an earlier playground bundle", output)
+        assert.equal("partial", read(path.join(stage_unmarked, ".titan.a.gz.stage")))
+
+        local stage_symlink = path.join(workspace, "stage-symlink")
+        files.write(path.join(stage_symlink, ".playground-bundle"), "")
+        assert(lfs.link(foreign_target, path.join(stage_symlink, ".titan.a.gz.stage"), true))
+        ok, output = playground_sdk(path.join(workspace, "build"), stage_symlink)
+        assert.is_false(ok)
+        assert.matches("holds '%.titan%.a%.gz%.stage', which is not a bundle file", output)
+        assert.equal("must stay untouched", read(foreign_target))
+
+        local arbitrary_tmp = path.join(workspace, "arbitrary-tmp")
+        files.write(path.join(arbitrary_tmp, ".playground-bundle"), "")
+        files.write(path.join(arbitrary_tmp, ".titan.a.gz.1234.tmp"), "stray")
+        ok, output = playground_sdk(path.join(workspace, "build"), arbitrary_tmp)
+        assert.is_false(ok)
+        assert.matches("holds '%.titan%.a%.gz%.1234%.tmp', which is not a bundle file", output)
+
+        local stage_mixed = path.join(workspace, "stage-mixed")
+        files.write(path.join(stage_mixed, ".playground-bundle"), "")
+        files.write(path.join(stage_mixed, ".titan.a.gz.stage"), "partial")
+        files.write(path.join(stage_mixed, "notes.txt"), "user notes")
+        ok, output = playground_sdk(path.join(workspace, "build"), stage_mixed)
+        assert.is_false(ok)
+        assert.matches("holds 'notes.txt', which is not a bundle file", output)
+        assert.equal("partial", read(path.join(stage_mixed, ".titan.a.gz.stage")))
+
+        -- A marked output left with both a regular .titan.a.gz.stage and legacy
+        -- titan.a from an interrupted migration passes preflight, reclaims the
+        -- stale stage, and preserves legacy titan.a if the retry fails before
+        -- publishing titan.a.gz.
+        if toolchain.require({ sdk = true }) then
+            local recover_build = path.join(workspace, "recover-build")
+            local recover_out = path.join(workspace, "recover-out")
+            files.write(path.join(recover_out, ".playground-bundle"), "")
+            files.write(path.join(recover_out, "titan.a"), "legacy provider")
+            files.write(path.join(recover_out, ".titan.a.gz.stage"), "interrupted bytes")
+            ok, output = playground_sdk(recover_build, recover_out)
+            assert.is_false(ok)
+            assert.matches("compiling the runtime failed", output)
+            assert.is_nil((strategy:lstat(path.join(recover_out, ".titan.a.gz.stage"))))
+            assert.equal("legacy provider", read(path.join(recover_out, "titan.a")))
+        end
         assert.is_nil((strategy:stat(path.join(workspace, "build"))))
         assert.is_nil((strategy:stat(fresh_out)))
         files.remove(workspace)
