@@ -1018,6 +1018,11 @@ from silently loading stale build artifacts.
   attribution, standalone top-level error handler.
 * `spec/coder/so_trace_names_spec.lua`: dlopened module trace-name
   registration and libbacktrace state invalidation.
+* `spec/coder/so_trace_names_stdlib_spec.lua`: cross-state shared libbacktrace
+  holders, mixed ABI-2 bidirectional attribution, transient `_CLIBS` close
+  isolation, permanent-provider reuse, and GC-reentry coverage under the
+  installed `titan.lua` and `titan.transfer` modules (a stdlib compiler spec,
+  run after the full provider is installed).
 * `spec/checker/error_handling_spec.lua`: catch/finally scopes, bare raise
   legality, finally transfer bans, and non-fallthrough analysis.
 * `spec/coder/error_handling_spec.lua`: catch, fresh raise versus re-raise,
