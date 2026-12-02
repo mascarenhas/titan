@@ -164,6 +164,12 @@ describe(".so-only cross-module trace names", function()
                     ffi.lua_settop(L, -2)
                     return val
                 end
+                function legacy_slot_kind(): integer
+                    ffi.lua_getfield(L, ffi.LUA_REGISTRYINDEX, "a222927d-0e7b-4f7a-93d9-1a6ce7111a5c")
+                    local t = ffi.lua_type(L, -1) as integer
+                    ffi.lua_settop(L, -2)
+                    return t
+                end
                 function boom(): integer
                     raise "abi-first"
                     return 0
@@ -175,26 +181,110 @@ describe(".so-only cross-module trace names", function()
                     return 0
                 end
             ]] },
+            { name = "btabi_perm", src = [[
+                foreign import "titan/ffi.h"
+                function clear_legacy_slot()
+                    ffi.lua_pushnil(L)
+                    ffi.lua_setfield(L, ffi.LUA_REGISTRYINDEX, "a222927d-0e7b-4f7a-93d9-1a6ce7111a5c")
+                end
+                function legacy_slot_kind(): integer
+                    ffi.lua_getfield(L, ffi.LUA_REGISTRYINDEX, "a222927d-0e7b-4f7a-93d9-1a6ce7111a5c")
+                    local t = ffi.lua_type(L, -1) as integer
+                    ffi.lua_settop(L, -2)
+                    return t
+                end
+                function snapshot_id(): integer
+                    local gen = foreign lua_Integer.new_array(1)
+                    local snap = foreign lua_Integer.new_array(1)
+                    if ffi.titan_backtrace_snapshot_info(L, gen, snap) == 0 then return 0 end
+                    return snap[0] as integer
+                end
+                function boom(): integer
+                    raise "abi-perm"
+                    return 0
+                end
+            ]] },
+            { name = "btabi_perm2", src = [[
+                function boom(): integer
+                    raise "abi-perm2"
+                    return 0
+                end
+            ]] },
         })
         assert.truthy(ok, err)
-        local rok, out = call("btabi_first", [[
+        local rok, out = call("btabi_first", [==[
             local titan = require 'titan'
+            local tlua = require 'titan.lua'
+            -- Forward direction: legacy sentinel userdata at TITAN_BT_STATE_KEY stays
+            -- untouched by v2 trace and is cleared without freeing 0x1234 on new load.
             btabi_first.plant_legacy_sentinel()
             local ok1, err1 = pcall(btabi_first.boom)
             assert(not ok1 and err1 == "abi-first")
             local bt1 = titan.backtrace()
             assert(bt1:find("in btabi_first.boom", 1, true), bt1)
-            -- v2 holder lives under a disjoint key; legacy sentinel must stay intact.
             assert(btabi_first.legacy_sentinel_int() == 0x1234)
 
-            -- Loading a new provider clears the legacy slot without freeing 0x1234.
             local second = require 'btabi_second'
             assert(btabi_first.legacy_sentinel_int() == -1)
             local ok2, err2 = pcall(second.boom)
             assert(not ok2 and err2 == "abi-second")
             local bt2 = titan.backtrace()
             assert(bt2:find("in btabi_second.boom", 1, true), bt2)
-        ]])
+            -- Warm v2 holder armed boolean sentinel `true` (LUA_TBOOLEAN == 1) at legacy slot.
+            assert(btabi_first.legacy_slot_kind() == 1)
+
+            -- Pre-load btabi_perm and btabi_perm2 permanently in parent so both are
+            -- ALREADY KNOWN in the shared family, then establish and warm the pinned
+            -- shared snapshot across parent + children.
+            local saved_cpath = package.cpath
+            package.cpath = ""
+            local perm_p = require 'btabi_perm'
+            local perm_p2 = require 'btabi_perm2'
+            package.cpath = saved_cpath
+            local warmup = tlua.new()
+            warmup:close()
+            local okp, errp = pcall(perm_p.boom)
+            assert(not okp and errp == "abi-perm")
+            local parent_snap = perm_p.snapshot_id()
+            assert(parent_snap ~= 0)
+
+            -- Reverse direction (XP-1): in a child inheriting the warm shared family,
+            -- simulate an old ABI-2 opener clearing ONLY TITAN_BT_STATE_KEY = nil,
+            -- followed by a disk-backed permanent load of ALREADY-KNOWN btabi_perm2.
+            -- That known-permanent load must NOT overwrite the pending nil with true,
+            -- and the next v2 trace in the child must detach/refresh to a new snapshot
+            -- while leaving parent's warm snapshot untouched!
+            local child = tlua.new()
+            child:run([=[
+                local titan = require("titan")
+                package.cpath = ""
+                local perm = require("btabi_perm")
+                assert(perm.legacy_slot_kind() == 1)
+                local snap_before = perm.snapshot_id()
+                assert(snap_before ~= 0)
+                -- Old ABI-2 opener clears legacy slot to nil.
+                perm.clear_legacy_slot()
+                assert(perm.legacy_slot_kind() == 0)
+                -- Force disk-backed titan_path_open_global -> titan_bt_on_permanent_load
+                -- for ALREADY-KNOWN permanent provider btabi_perm2.
+                package.preload["btabi_perm2"] = nil
+                local perm2 = require("btabi_perm2")
+                assert(perm.legacy_slot_kind() == 0,
+                       "known-permanent load clobbered pending legacy ABI-2 clear")
+                -- Next v2 trace must detect nil, detach, build a fresh snapshot, and re-arm true.
+                local ok3, err3 = pcall(perm2.boom)
+                assert(not ok3 and err3 == "abi-perm2")
+                local bt3 = titan.backtrace()
+                assert(bt3:find("in btabi_perm2.boom", 1, true), bt3)
+                assert(perm.legacy_slot_kind() == 1)
+                local snap_after = perm.snapshot_id()
+                assert(snap_after ~= 0 and snap_after ~= snap_before,
+                       "v2 lookup did not refresh after old ABI-2 opener cleared legacy slot")
+            ]=])
+            child:close()
+            assert(perm_p.snapshot_id() == parent_snap,
+                   "child reverse invalidation disturbed parent shared snapshot")
+        ]==])
         assert.truthy(rok, out)
     end)
 
@@ -334,27 +424,19 @@ describe(".so-only cross-module trace names", function()
                 end
             ]] },
             { name = "btperm_host", src = [[
-                foreign import "stdint.h"
                 foreign import "titan/ffi.h"
                 function boom(): integer
                     raise "perm-host"
                     return 0
                 end
-                -- Inspects (generation, current_snapshot_ptr) of TITAN_BT_SHARED_KEY.
+                -- Typed observation of (generation, snapshot_id) without struct punning.
                 function holder_state(): (integer, integer)
-                    ffi.lua_getfield(L, ffi.LUA_REGISTRYINDEX, "a222927d-0e7b-4f7a-93d9-1a6ce7111a5c:v2")
-                    if ffi.lua_type(L, -1) ~= ffi.LUA_TUSERDATA then
-                        ffi.lua_settop(L, -2)
+                    local gen = foreign lua_Integer.new_array(1)
+                    local snap = foreign lua_Integer.new_array(1)
+                    if ffi.titan_backtrace_snapshot_info(L, gen, snap) == 0 then
                         return -1, 0
                     end
-                    local cache = ffi.lua_touserdata(L, -1) as foreign *(*void)
-                    local shared = cache[0] as foreign *uint64_t
-                    ffi.lua_settop(L, -2)
-                    if shared == nil then return -1, 0 end
-                    -- Layout in titan_bt_shared: [0] = current ptr, [1] = generation.
-                    local cur = shared[0] as integer
-                    local gen = shared[1] as integer
-                    return gen, cur
+                    return gen[0] as integer, snap[0] as integer
                 end
             ]] },
         })
@@ -436,6 +518,31 @@ describe(".so-only cross-module trace names", function()
                 pcall(a.boom)
             ]=])
             cf2:close()
+
+            -- XP-6: GC finalizer firing during lua.new() / titan_backtrace_shared_handle
+            -- invalidating TITAN_BT_SHARED_KEY via a transient loadlib opener must not UAF.
+            local gc_parent = tlua.new()
+            gc_parent:run([=[
+                local titan = require("titan")
+                local tlua_inner = require("titan.lua")
+                local suffix = package.cpath:find("%.dll", 1, true) and ".dll" or ".so"
+                local a = require("btperm_a")
+                pcall(a.boom)
+                for _ = 1, 12 do
+                    local dead = setmetatable({}, {
+                        __gc = function()
+                            local open = assert(package.loadlib("./btperm_b" .. suffix, "luaopen_btperm_b"))
+                            open()
+                        end
+                    })
+                    dead = nil
+                    collectgarbage("step", 1)
+                    local ch = tlua_inner.new()
+                    ch:run("local t = require('titan'); local a = require('btperm_a'); pcall(a.boom); assert(t.backtrace():find('in btperm_a.boom', 1, true))")
+                    ch:close()
+                end
+            ]=])
+            gc_parent:close()
         ]==])
         assert.truthy(rok, out)
     end)
