@@ -571,7 +571,8 @@ support-helper caches). The complete inventory:
 | `TITAN_MAIN_BOOTSTRAP_KEY` (`"41c48a97-55a5-4514-a76f-79ab028ae6e0"`) | an optional standalone hook installed by `titan.async` |
 | `TITAN_MAIN_ARGC_KEY` (`"fd9c8d85-f521-4052-92e6-8af5c349e5bb"`) | the process argument count published by a standalone entrypoint |
 | `TITAN_MAIN_ARGV_KEY` (`"fc1376f3-2cb7-48d4-969c-c02df930cf68"`) | the process argument vector, replaced by the pointer `uv_setup_args` returns when `uv.setup_process_args()` runs |
-| `TITAN_BT_STATE_KEY` (`"a222927d-0e7b-4f7a-93d9-1a6ce7111a5c"`) | userdata holding the per-state `backtrace_state *`; invalidation clears it so the next capture resnapshots loaded objects |
+| `TITAN_BT_STATE_KEY` (`"a222927d-0e7b-4f7a-93d9-1a6ce7111a5c"`) | legacy ABI-2 per-state `backtrace_state *` userdata slot; cleared on invalidation for mixed-generation providers |
+| `TITAN_BT_SHARED_KEY` (`"a222927d-0e7b-4f7a-93d9-1a6ce7111a5c:v2"`) | userdata referencing a refcounted `titan_bt_shared` libbacktrace holder shared with OS-pinned `lua.new()` children and worker threads (`TITAN_BT_SHARED_MT` owns its `__gc`) |
 | `TITAN_BACKTRACE_KEY` (`"57d80578-2534-4856-ad3b-bde8cba4c445"`) | the last error's raw merged backtrace string |
 | `TITAN_NAMES_KEY` (`"a7c4e2f0-1d6b-4e3a-9c5f-8b2d7e0a4f16"`) | native-symbol display names for trace formatting |
 | `TITAN_TRACE_PINNED` (`"5b3f0f7e-4b1a-4d2e-9a8c-2f6d4c1e7a90"`) | the one-shot flag that preserves an existing traceback for a bare re-raise or a `raise <exp>, <trace>` |

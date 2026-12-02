@@ -513,40 +513,53 @@ set (or bounded Lua-only fallback enumeration is cut short), it appends
 libbacktrace snapshots the process's loaded objects on its first symbol lookup,
 so a newly mapped provider must invalidate it. Every generated module selects
 `titan.o` from `libtitan.a` into its own image, so the cache cannot be a C
-static: every runtime copy reads the same registry-owned userdata at
-`TITAN_BT_STATE_KEY`, whose payload points to a refcounted shared holder
-(`titan_bt_shared`). Independent Lua states and OS worker threads spawned via
-`lua.new()` inherit a reference to their parent's holder (through
-`titan_backtrace_shared_handle` and `titan_backtrace_inherit`), and the final
-`lua_close` frees the holder cleanly. Cold initialization runs
-`backtrace_create_state` and a warm `backtrace_syminfo` under the holder's
-atomic initialization lock with a generation check so concurrent workers do not
-race in `fileline_initialize` and duplicate/leak image symbol tables.
+static: every runtime copy reads a registry-owned userdata at the versioned key
+`TITAN_BT_SHARED_KEY` (disjoint from the legacy ABI-2 `TITAN_BT_STATE_KEY`
+slot), whose payload points to a refcounted shared holder (`titan_bt_shared`).
+Independent Lua states and OS worker threads spawned via `lua.new()` inherit a
+reference to their parent's holder (through `titan_backtrace_shared_handle` and
+`titan_backtrace_inherit`) only when the holder's snapshot builder resides in an
+OS-pinned image (`GetModuleHandleExW(... | PIN)` on Windows; main executable or
+verified `dlopen(..., RTLD_NOLOAD | RTLD_NODELETE)` on Unix); unpinned transient
+holders never escape a state, and `titan_state_closing` prevents acquiring new
+native holders once `lua_close` begins. The final `lua_close` frees the holder,
+its snapshot wrappers, and its permanent-image list cleanly. Cold initialization
+runs `backtrace_create_state` and a warm `backtrace_syminfo` inside the holder's
+owner image under `init_lock`, embedding the snapshot's generation so the
+lock-free fast path verifies `snap->generation == shared->generation` and never
+consumes an already-invalidated snapshot.
 
-The cached snapshot is invalidated by:
+The cached snapshot is tracked and invalidated by actual OS image identity
+(never by Lua's `":preload:"` marker):
 
 * the run-time provider loader (`titan_path_open_global` in
   `titan-runtime/titan_path.c` and `titan_win_load_library` in
   `titan-runtime/titan_winloader.h`, shared by compiled imports' `loadlib` and
-  the [Titan package searcher](driver.md#the-titan-package-searcher)), which
-  atomically bumps `generation` and clears `state` in place through
-  `titan_bt_invalidate_shared` only when mapping a new permanent image (the
-  cached-handle fast path does not invalidate); and
-* every generated `luaopen_*` (the postamble in `titan-compiler/coder/module.lua`),
-  through `titan_invalidate_backtrace_state`, only when not invoked via
-  `package.preload` (`":preload:"`). That detaches the opening Lua state from
-  any shared parent holder and clears its registry slot, covering modules
-  loaded by Lua's own `require` or `package.loadlib` while ensuring a child
-  state's later `dlclose` cannot expose an unloaded image to its parent.
+  the [Titan package searcher](driver.md#the-titan-package-searcher)) calls the
+  inline `titan_bt_on_permanent_load` helper, which clears legacy
+  `TITAN_BT_STATE_KEY`, records the permanent OS handle/base in the shared
+  family, and bumps `generation` / clears `current` only when that image was not
+  already known to the family (so fresh child states opening an already-loaded
+  permanent provider do not discard a warm parent snapshot); and
+* every generated `luaopen_*` (the postamble in `titan-compiler/coder/module.lua`)
+  calls `titan_backtrace_on_open` with its own code address. Main-executable
+  images, the holder's own image, and permanent providers already recorded in
+  the family keep the shared holder warm; permanent providers recorded only in
+  the state's `TITAN_LIBS_KEY` (such as loads from an older ABI-2 support
+  module) record and refresh in place; any other image (Lua `searcher_C` or
+  `package.loadlib`, even if placed into `package.preload`) detaches the opening
+  Lua state from any shared holder and clears both slots so transient `_CLIBS`
+  libraries stay isolated and unloadable.
 
-`titan_path.c` and `titan_winloader.h` use the inline
-`titan_bt_invalidate_shared` helper directly rather than calling into `titan.o`,
-because the support module that also links them does not link `titan.o`.
+`titan_path.c` and `titan_winloader.h` use the inline `titan_bt_on_permanent_load`
+and `titan_bt_record_permanent_base` helpers directly rather than calling into
+`titan.o`, because the support module that also links them does not link
+`titan.o`.
 
-The opaque state may retain function pointers into the image whose
-libbacktrace copy created it. Titan never `dlclose`s dependency handles during
-the process lifetime, and a Lua C-library handle stays mapped until its state
-closes.
+The opaque state retains function pointers into the image whose `create_state`
+built it. For shared holders that image is OS-pinned for process lifetime; for
+state-local holders it stays mapped until that Lua state closes. Titan never
+`dlclose`s permanent dependency handles during the process lifetime.
 
 Windows uses libbacktrace's PE/COFF reader and the LLVM static unwinder. The
 Windows dependency patch relocates COFF symbols to each loaded image's actual

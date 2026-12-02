@@ -36,6 +36,9 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#if defined(__linux__)
+#include <link.h>
+#endif
 #endif
 #include <fcntl.h>
 #include <limits.h>
@@ -1333,13 +1336,19 @@ static int titan_path_push_canonical_module(lua_State *L, const char *name,
 /* ======================================================================== */
 
 #if !defined(TITAN_TARGET_BROWSER)
-/* Clear the libbacktrace snapshot after mapping a new image. This is the same
-** registry slot titan_invalidate_backtrace_state clears; the support module
-** does not link titan.c, so the operation stays local. */
-static void titan_path_invalidate_backtrace(lua_State *L) {
-    titan_bt_invalidate_shared(L);
+/* Record a newly mapped permanent image in the shared backtrace family and
+** invalidate only if it was not already known to that family. The support
+** module does not link titan.c, so the operation uses the inline helper. */
+static void titan_path_invalidate_backtrace(lua_State *L, void *lib) {
+    uintptr_t base = 0;
+#if defined(__linux__)
+    struct link_map *lm = NULL;
+    if (lib != NULL && dlinfo(lib, RTLD_DI_LINKMAP, &lm) == 0 && lm != NULL) {
+        base = (uintptr_t)lm->l_addr;
+    }
+#endif
+    titan_bt_on_permanent_load(L, lib, base);
 }
-
 /* Does a pathname exist? lstat semantics: a dangling symlink or any other
 ** occupied name counts, so a broken provider is never skipped silently. */
 static int titan_path_occupied(lua_State *L, const char *filename) {
@@ -1421,7 +1430,7 @@ static void *titan_path_open_global(lua_State *L, int canonical) {
     lua_pushlightuserdata(L, lib);
     lua_rawset(L, -3);
     lua_pop(L, 1);
-    titan_path_invalidate_backtrace(L);
+    titan_path_invalidate_backtrace(L, lib);
     return lib;
 }
 #endif
@@ -1734,6 +1743,15 @@ static int titan_path_try_candidate(lua_State *L, const char *filename,
     if (opener == NULL)
         luaL_error(L, "Titan provider '%s' claims module '%s' but is missing "
             "entry '%s'", provider, module, opener_name);
+#if !defined(_WIN32)
+    {
+        Dl_info info;
+        if (dladdr(titan_cast_func(const void *, opener), &info) != 0 &&
+                info.dli_fbase != NULL) {
+            titan_bt_record_permanent_base(L, lib, (uintptr_t)info.dli_fbase);
+        }
+    }
+#endif
     lua_pushcfunction(L, opener);
     lua_pushvalue(L, top + 3);
     lua_replace(L, top + 2);

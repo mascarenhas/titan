@@ -120,10 +120,10 @@ static HMODULE titan_win_load_library(lua_State *L, const char *filename,
     lua_pushvalue(L, top + 3);
     lua_pushlightuserdata(L, library);
     lua_rawset(L, top + 4);
-    /* Clear the shared libbacktrace snapshot only when a new image is mapped.
-    ** Keep this registry operation local: the support-only bootstrap does not
-    ** link the full Titan runtime. Generated openers also invalidate it. */
-    titan_bt_invalidate_shared(L);
+    /* Record the permanent image handle/base in the shared backtrace family and
+    ** invalidate only when this image was not already known to the family.
+    ** Keep this inline: the support-only bootstrap does not link titan.o. */
+    titan_bt_on_permanent_load(L, (void *)library, (uintptr_t)library);
     lua_settop(L, top);
     return library;
 failed:
