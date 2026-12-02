@@ -288,7 +288,7 @@ static inline int titan_bt_legacy_matches(lua_State *L, int cache_idx,
 ** Fast no-op when registry[TITAN_BT_STATE_KEY] is not LUA_TUSERDATA.
 ** When it IS LUA_TUSERDATA, the key already exists in LUA_REGISTRYINDEX, so
 ** updating it in place (to true or nil) never rehashes, allocates, or throws.
-** Requires 3 free stack slots (XP-1 / XP-6). */
+** Requires 4 free stack slots (XP-1 / XP-6). */
 static inline void titan_bt_invalidate_legacy_if_userdata(lua_State *L,
                                                           int state_key_idx,
                                                           int shared_key_idx) {

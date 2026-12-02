@@ -962,17 +962,19 @@ static void *titan_bt_find_in_libs_by_key(lua_State *L, int libs_key_idx,
 }
 
 /* Seed `shared->perm_images` from all permanent providers in `L`'s
-** TITAN_LIBS_KEY using a pre-pushed key at `libs_key_idx`. Performs zero Lua
-** allocations / GC checks and never holds perm_lock across Lua calls (XP-6). */
-static void titan_bt_seed_perm_from_libs_by_key(lua_State *L, int libs_key_idx,
-                                                titan_bt_shared *shared) {
+** TITAN_LIBS_KEY using a pre-pushed key at `libs_key_idx`. Returns 1 if any
+** entry was previously unrecorded on `shared`, 0 otherwise. Performs zero Lua
+** allocations / GC checks and never holds perm_lock across Lua calls (XP-6/9). */
+static int titan_bt_seed_perm_from_libs_by_key(lua_State *L, int libs_key_idx,
+                                               titan_bt_shared *shared) {
     int top = lua_gettop(L);
-    if (shared == NULL || !lua_checkstack(L, 3)) return;
+    int added_new = 0;
+    if (shared == NULL || !lua_checkstack(L, 3)) return 0;
     lua_pushvalue(L, libs_key_idx);
     lua_rawget(L, LUA_REGISTRYINDEX);
     if (!lua_istable(L, -1)) {
         lua_settop(L, top);
-        return;
+        return 0;
     }
     lua_pushnil(L);
     while (lua_next(L, -2) != 0) {
@@ -981,11 +983,14 @@ static void titan_bt_seed_perm_from_libs_by_key(lua_State *L, int libs_key_idx,
         if (lib != NULL) {
             uintptr_t base = titan_bt_handle_base(lib);
             titan_bt_spin_lock(&shared->perm_lock);
-            (void)titan_bt_perm_add_locked(shared, lib, base);
+            if (!titan_bt_perm_add_locked(shared, lib, base)) {
+                added_new = 1;
+            }
             titan_bt_spin_unlock(&shared->perm_lock);
         }
     }
     lua_settop(L, top);
+    return added_new;
 }
 
 static int titan_bt_cache_gc(lua_State *L) {
@@ -1317,13 +1322,33 @@ void *titan_backtrace_shared_handle(lua_State *L) {
             existing->cache_gc != NULL) {
         const void *fn_addr = titan_cast_func(const void *, existing->create_state);
         uintptr_t owner_base = existing->owner_base;
+        void *owner_lib = titan_bt_find_in_libs_by_key(
+            L, libs_key_idx, fn_addr, owner_base);
         int known_perm = titan_bt_is_main_executable(fn_addr) ||
-            titan_bt_find_in_libs_by_key(L, libs_key_idx, fn_addr, owner_base) != NULL;
+            owner_lib != NULL;
         if (known_perm && titan_bt_pin_image(fn_addr, &owner_base)) {
-            titan_bt_seed_perm_from_libs_by_key(L, libs_key_idx, existing);
+            int added_new;
+            /* Record the holder's own image first so matching it in
+            ** TITAN_LIBS_KEY does not trigger a redundant rebuild. */
             titan_bt_spin_lock(&existing->perm_lock);
-            (void)titan_bt_perm_add_locked(existing, NULL, owner_base);
+            (void)titan_bt_perm_add_locked(existing, owner_lib, owner_base);
             titan_bt_spin_unlock(&existing->perm_lock);
+            added_new = titan_bt_seed_perm_from_libs_by_key(
+                L, libs_key_idx, existing);
+            /* XP-9: if a warm local holder learns of previously unrecorded
+            ** TITAN_LIBS_KEY handles during one-time promotion, invalidate its
+            ** pre-promotion snapshot once before sharing it. */
+            if (added_new &&
+                    __atomic_load_n(&existing->current, __ATOMIC_ACQUIRE) != NULL) {
+                titan_bt_spin_lock(&existing->perm_lock);
+                __atomic_fetch_add(&existing->generation, (uint64_t)1,
+                                   __ATOMIC_SEQ_CST);
+                __atomic_store_n(&existing->current, (titan_bt_snapshot *)NULL,
+                                 __ATOMIC_SEQ_CST);
+                titan_bt_spin_unlock(&existing->perm_lock);
+                titan_bt_invalidate_legacy_if_userdata(
+                    L, state_key_idx, shared_key_idx);
+            }
             __atomic_store_n(&existing->pinned, 1, __ATOMIC_RELEASE);
             lua_settop(L, top);
             return (void *)existing;
@@ -1344,7 +1369,7 @@ void *titan_backtrace_shared_handle(lua_State *L) {
         return NULL;
     }
     fresh->owner_base = self_base;
-    titan_bt_seed_perm_from_libs_by_key(L, libs_key_idx, fresh);
+    (void)titan_bt_seed_perm_from_libs_by_key(L, libs_key_idx, fresh);
     titan_bt_spin_lock(&fresh->perm_lock);
     (void)titan_bt_perm_add_locked(fresh, NULL, self_base);
     titan_bt_spin_unlock(&fresh->perm_lock);

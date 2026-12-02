@@ -530,6 +530,9 @@ handle matching on macOS); unpinned transient holders never escape a state, and
 begins. When `titan.lua` itself was loaded via Lua `_CLIBS` and creates a fresh
 shared holder, pinning that `titan.lua` image makes it process-lifetime; all
 other user/transient `_CLIBS` modules are never pinned and remain unloadable.
+If promoting an already-warm local holder seeds any `TITAN_LIBS_KEY` handle not
+yet recorded on that holder, promotion invalidates its snapshot once before
+sharing it so unnotified permanent loads cannot be treated as already scanned.
 Registry key strings are pre-pushed before borrowing any native holder so GC
 reentry cannot free a borrowed holder, and `lua.new()` acquires the shared
 handle immediately before the foreign child-open call. The final `lua_close`
