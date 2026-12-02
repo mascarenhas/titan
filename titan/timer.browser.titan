@@ -6,6 +6,7 @@ local async = import "async"
 local browser = import "browser"
 
 foreign import "errno.h"
+foreign import "titan/ffi.h"
 
 local type Value = browser.BrowserValue
 
@@ -97,6 +98,15 @@ end
 -- @usage standard-library-timer.md#one-shot-delays
 function yield()
   async.yield()
+end
+
+--- Read the current monotonic clock in nanoseconds without requiring an async Task.
+-- @return Non-negative monotonic timestamp in nanoseconds from an unspecified local origin.
+-- @usage standard-library-timer.md
+function monotonic_ns(): integer
+  const now: integer = ffi.titan_monotonic_ns()
+  if now < 0 then raise "cannot read monotonic clock" end
+  return now
 end
 
 -- Close the ticker's listener request. The Runtime's close listener calls

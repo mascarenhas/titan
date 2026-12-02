@@ -864,32 +864,69 @@ local function enqueue_root_endpoint_probes(
   return sender_peer, release_sender, receiver_peer, release_receiver
 end
 
-local function reject_top_level_endpoint_arrays(): (
+local function transfer_top_level_endpoint_arrays_and_reject_maps(): (
+  thread.Receiver<|integer|>, function (): (),
+  thread.Sender<|integer|>, function (): (),
   thread.Receiver<|integer|>, function (): (),
   thread.Sender<|integer|>, function (): ()
 )
-  local any_tx, any_rx = thread.channel<|value|>(2)
+  -- 1. Top-level endpoint Arrays transfer across channels/spawn and release once when unread/discarded.
+  const tx_arr_tx, tx_arr_rx = thread.channel<|{thread.Sender<|integer|>}|>(2)
+  const rx_arr_tx, rx_arr_rx = thread.channel<|{thread.Receiver<|integer|>}|>(2)
+  defer tx_arr_tx:close()
+  defer tx_arr_rx:close()
+  defer rx_arr_tx:close()
+  defer rx_arr_rx:close()
+
+  local live_tx, live_rx = thread.channel<|integer|>(2)
+  defer live_tx:close()
+  defer live_rx:close()
+  tx_arr_tx:send({ live_tx })
+  rx_arr_tx:send({ live_rx })
+  const worker = thread.spawn_two(function (
+    in_txs: thread.Receiver<|{thread.Sender<|integer|>}|>,
+    in_rxs: thread.Receiver<|{thread.Receiver<|integer|>}|>
+  ): integer
+    const txs = in_txs:receive()
+    const rxs = in_rxs:receive()
+    txs[1]:send(909)
+    return rxs[1]:receive()
+  end, tx_arr_rx, rx_arr_rx)
+  const st = worker:join()
+  local ok, val? = st:has_succeeded()
+  test.assert(ok and val == 909, "top-level endpoint Array round-trip failed")
+
+  local disc_tx, disc_sender_peer, disc_release_sender = make_sender_release_once_probe()
+  local disc_receiver_peer, disc_rx, disc_release_receiver = make_receiver_release_once_probe()
+  tx_arr_tx:send({ disc_tx })
+  rx_arr_tx:send({ disc_rx })
+  tx_arr_rx:close()
+  rx_arr_rx:close()
+
+  -- 2. Top-level Maps remain non-transferable even when carrying endpoints.
+  const any_tx, any_rx = thread.channel<|value|>(2)
   defer any_tx:close()
   defer any_rx:close()
-  local tx, sender_peer, release_sender = make_sender_release_once_probe()
-  local receiver_peer, rx, release_receiver = make_receiver_release_once_probe()
-  const sender_array: {thread.Sender<|integer|>} = {tx}
-  const receiver_array: {thread.Receiver<|integer|>} = {rx}
+  local map_tx, sender_peer, release_sender = make_sender_release_once_probe()
+  local receiver_peer, map_rx, release_receiver = make_receiver_release_once_probe()
+  const sender_map: {string: thread.Sender<|integer|>} = { ["a"] = map_tx }
+  const receiver_map: {string: thread.Receiver<|integer|>} = { ["a"] = map_rx }
   expect_error(function ()
-    any_tx:send(sender_array)
+    any_tx:send(sender_map)
   end, "transfer: unsupported value")
   expect_error(function ()
-    any_tx:try_send(receiver_array)
+    any_tx:try_send(receiver_map)
   end, "transfer: unsupported value")
   expect_error(function ()
-    thread.spawn_one(function (_: {thread.Sender<|integer|>}): integer
+    thread.spawn_one(function (_: {string: thread.Sender<|integer|>}): integer
       return 1
-    end, sender_array)
+    end, sender_map)
   end, "transfer: unsupported value")
-  return sender_peer, release_sender, receiver_peer, release_receiver
+  return disc_sender_peer, disc_release_sender, disc_receiver_peer, disc_release_receiver,
+      sender_peer, release_sender, receiver_peer, release_receiver
 end
 
-function test_endpoint_carriers_duplicates_and_top_level_array_rejection(context: test.Context)
+function test_endpoint_carriers_duplicates_top_level_arrays_and_map_rejection(context: test.Context)
   context:run("root_sender_and_receiver_transfer_and_discard", function (_: test.Context)
     runtime_test.run(function ()
       local tx_ch_tx, tx_ch_rx = thread.channel<|thread.Sender<|integer|>|>(2)
@@ -1082,13 +1119,19 @@ function test_endpoint_carriers_duplicates_and_top_level_array_rejection(context
     end)
   end)
 
-  context:run("top_level_arrays_rejected_even_with_endpoints", function (_: test.Context)
+  context:run("top_level_endpoint_arrays_transfer_and_maps_rejected", function (_: test.Context)
     runtime_test.run(function ()
-      local peer_rx, release_tx, peer_tx, release_rx = reject_top_level_endpoint_arrays()
+      local d_peer_rx, d_release_tx, d_peer_tx, d_release_rx,
+          peer_rx, release_tx, peer_tx, release_rx =
+          transfer_top_level_endpoint_arrays_and_reject_maps()
+      defer d_peer_rx:close()
+      defer d_peer_tx:close()
       defer peer_rx:close()
       defer peer_tx:close()
-      assert_sender_released_exactly_once(peer_rx, release_tx, "rejected top-level Sender array")
-      assert_receiver_released_exactly_once(peer_tx, release_rx, "rejected top-level Receiver array")
+      assert_sender_released_exactly_once(d_peer_rx, d_release_tx, "discarded top-level Sender array")
+      assert_receiver_released_exactly_once(d_peer_tx, d_release_rx, "discarded top-level Receiver array")
+      assert_sender_released_exactly_once(peer_rx, release_tx, "rejected top-level Sender map")
+      assert_receiver_released_exactly_once(peer_tx, release_rx, "rejected top-level Receiver map")
     end)
   end)
 end

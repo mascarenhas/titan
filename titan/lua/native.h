@@ -30,7 +30,9 @@ typedef enum titan_lua_kind {
   TITAN_LUA_RECORD,
   TITAN_LUA_UNION,
   TITAN_LUA_CLOSURE,
-  TITAN_LUA_RECORD_PAYLOAD
+  TITAN_LUA_RECORD_PAYLOAD,
+  TITAN_LUA_ARRAY,
+  TITAN_LUA_OWNED_ARRAY
 } titan_lua_kind;
 
 typedef struct titan_lua_value {
@@ -60,6 +62,7 @@ typedef struct titan_lua_open {
   lua_State *state;
   const titan_lua_preload *preloads;
   int count;
+  void *bt_shared;
 } titan_lua_open;
 
 typedef struct titan_lua_call {

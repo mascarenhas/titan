@@ -294,6 +294,7 @@ local function Lua:initialize()
   initialization.state = self.handle
   initialization.preloads = entries
   initialization.count = #snapshot
+  initialization.bt_shared = ffi.titan_backtrace_shared_handle(L)
   const status = lua_state_open(initialization)
   if status ~= ffi.LUA_OK then
     if ffi.lua_gettop(self.handle) > 0 then
@@ -407,6 +408,16 @@ local function LuaCall:prepare()
       input.name_length = #name
       input.bytes = payload
       input.length = #payload
+    when is_array(data) then
+      input.kind = ffi.TITAN_LUA_ARRAY
+      input.bytes = data
+      input.length = #data
+    when is_owned_foreign_array(type_data, data) then
+      input.kind = ffi.TITAN_LUA_OWNED_ARRAY
+      input.name = type_data
+      input.name_length = #type_data
+      input.bytes = data
+      input.length = #data
     end
   end
 end
@@ -451,6 +462,13 @@ local function LuaCall:values(): {async.TransferValue}
     elseif item.kind == ffi.TITAN_LUA_RECORD_PAYLOAD then
       results[index] = async.TransferValue.is_record_payload(
         item.module as string(item.module_length),
+        item.name as string(item.name_length),
+        item.bytes as string(item.length))
+    elseif item.kind == ffi.TITAN_LUA_ARRAY then
+      results[index] = async.TransferValue.is_array(
+        item.bytes as string(item.length))
+    elseif item.kind == ffi.TITAN_LUA_OWNED_ARRAY then
+      results[index] = async.TransferValue.is_owned_foreign_array(
         item.name as string(item.name_length),
         item.bytes as string(item.length))
     else

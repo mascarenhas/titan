@@ -396,7 +396,7 @@ local function count_text(count: integer): string
 end
 
 local function monotonic_now(): integer
-  const now: integer = ffi.titan_test_monotonic_ns()
+  const now: integer = ffi.titan_monotonic_ns()
   if now < 0 then raise "cannot read monotonic test clock" end
   return now
 end

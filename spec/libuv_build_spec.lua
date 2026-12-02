@@ -6526,7 +6526,7 @@ printf '%s\n' "${schedule[@]}"
 
             for _, contract in ipairs({
                 "needs: build-compiler",
-                "timeout-minutes: 60",
+                "timeout-minutes: 75",
                 "profile: [validation, production]",
                 "engine: [chromium, firefox, webkit]",
                 "exclude:\n          - profile: validation\n            engine: firefox\n" ..
@@ -6809,7 +6809,7 @@ printf '%s\n' "${schedule[@]}"
                 "name: stdlib build, tests and coverage (ubuntu-24.04, GCC 14)",
                 "needs: build-compiler",
                 'MAKEFLAGS: "-j4"', 'TITAN_JOBS: "4"',
-                "timeout-minutes: 60", "\n      CC: gcc-14\n",
+                "timeout-minutes: 75", "\n      CC: gcc-14\n",
                 "\n      GCOV: gcov-14\n", "gcc-14 clang-format python3-venv",
                 "name: titan-linux-prepared.tar.gz",
                 'pip" install -r scripts/titan-coverage-requirements.txt',

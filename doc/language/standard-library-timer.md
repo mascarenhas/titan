@@ -1,8 +1,8 @@
 # Timer standard library
 
-The `timer` module provides cooperative delays and recurring intervals for [`async.Task`](async-io.md#scheduling-and-driving-tasks) code. Import it in Titan with `local timer = import "timer"` or load it in Lua with `require "titan.timer"`.
+The `timer` module provides cooperative delays and recurring intervals for [`async.Task`](async-io.md#scheduling-and-driving-tasks) code, plus a portable monotonic clock. Import it in Titan with `local timer = import "timer"` or load it in Lua with `require "titan.timer"`.
 
-**Target availability:** Native & Browser (full API on both targets; browser timing uses JavaScript timers — see [On the browser](#on-the-browser)).
+**Target availability:** Native & Browser (full API on both targets; browser delays and tickers use JavaScript timers, and `monotonic_ns()` reads the host monotonic clock — see [On the browser](#on-the-browser)).
 
 ## Example
 
@@ -36,7 +36,7 @@ end
 
 ## Core concepts
 
-Every function and method in `timer` must be called from a running `async.Task`. Calling them outside a Task raises.
+`sleep`, `yield`, `ticker`, and `Ticker` methods must be called from a running `async.Task`; calling them outside a Task raises. `monotonic_ns()` is synchronous, allocation-free, and non-yielding: it requires no running Task or Runtime and may be called outside a Task, inside `lua.new()` states, inside synchronous browser callbacks, inside worker threads, or from Lua (`require("titan.timer").monotonic_ns()`).
 
 A `Ticker` belongs to the `async` Runtime that created it and satisfies the [`io.Closer`](standard-library-io.md#standard-implementations) Interface. Pair `timer.ticker(...)` immediately with `defer ticker:close()` so the underlying timer stops when the owning scope exits.
 
@@ -79,12 +79,38 @@ function Ticker:close()
 
 A live `Ticker` belongs to its creating Runtime and cannot be used from another Runtime. When a Runtime drains after its last Task finishes, any `Ticker` left open is closed automatically.
 
+## Monotonic clock
+
+```text
+function monotonic_ns(): integer
+```
+
+`monotonic_ns()` returns a non-negative (`>= 0`) monotonic timestamp in nanoseconds from an unspecified origin.
+
+- **Synchronous and Task-independent:** `monotonic_ns()` does not yield, does not check pending Task cancellation, and requires no running `async.Task` or `Runtime`.
+- **Comparability and non-decreasing order:** The clock origin is unspecified, and readings are guaranteed comparable only within one process on native targets and within one realm on the browser; do not subtract raw timestamps taken in different processes, Web Workers, or `os.spawn` Workers. Consecutive calls on the same thread or realm are non-decreasing (`t2 >= t1`). Equal consecutive readings (`t2 == t1`) are valid under host clock tick granularity or browser timer coarsening; integer nanosecond units do not imply 1 ns hardware resolution.
+- **Errors:** Raises `"cannot read monotonic clock"` if the platform clock fails or the timestamp exceeds `integer` range.
+
+```titan
+local io = import "io"
+local timer = import "timer"
+
+function measure_pause(): integer
+  local started = timer.monotonic_ns()
+  timer.sleep(10)
+  local elapsed = timer.monotonic_ns() - started
+  io.print("elapsed ns: " .. elapsed)
+  return elapsed
+end
+```
+
 ## On the browser
 
-`timer` is part of the [browser standard library](browser-target.md#the-browser-standard-library) with the same API and semantics, backed by JavaScript timers owned by the browser SDK:
+`timer` is part of the [browser standard library](browser-target.md#the-browser-standard-library) with the same API and semantics, backed by JavaScript timers and the host monotonic clock owned by the browser SDK:
 
 - **`sleep(milliseconds)`** waits at least the requested duration, subject to browser timer clamping and background-tab throttling. Because JavaScript timers cap single delays at 2,147,483,647 ms (about 24.8 days), longer delays chain multiple timers automatically. Cancelling an active sleep clears its JavaScript timer immediately.
 - **Negative durations** raise `async.OperationError` with `name == "EINVAL"`, `operation == "timer.sleep"`, and the browser target's negated `EINVAL` `code`.
 - **`sleep(0)` and `yield()`** do not schedule a JavaScript `setTimeout`; instead, the Task resumes on a later turn of the [browser driver](async-io.md#the-browser-target) after one macrotask, avoiding the 4 ms clamping applied to nested `setTimeout` calls.
 - **`Ticker`** uses `setInterval` for periods up to 2,147,483,647 ms and chains one-shot timers for longer periods, preserving missed-interval coalescing. Open tickers close automatically when the Runtime finishes, after which `tick()` returns `false`.
+- **`monotonic_ns()`** reads the host monotonic clock backed by JavaScript `performance.now()`. Timestamps are realm-local relative to each Worker or main-thread `performance.timeOrigin` (never subtract raw readings across Web Workers or `os.spawn` Workers) and reflect browser timer coarsening, so consecutive calls may tie. Unlike `sleep` and `Ticker`, `monotonic_ns()` works synchronously outside Tasks, inside `lua.new()` states, and inside synchronous callbacks.
 - **Instance disposal:** Calling `dispose()` cancels every Task with `"instance disposed"`, causing a `sleep` inside Task cleanup to raise that cancellation. No new JavaScript timer starts after `dispose()`.

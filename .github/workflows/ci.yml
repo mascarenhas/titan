@@ -1121,7 +1121,7 @@ jobs:
     needs: build-compiler
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
     permissions:
       contents: read
     strategy:
@@ -1752,7 +1752,7 @@ jobs:
     needs: build-compiler
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
     permissions:
       contents: read
       id-token: write

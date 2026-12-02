@@ -40,6 +40,7 @@ The ordinary compiled API includes narrowly typed collaboration entries used by
 `titan.transfer`:
 
 ```text
+init_heap_buffer(buf: foreign *void, prefix_size: integer): boolean
 serialize_inspected_record_to_buffer(buf: foreign *void,
                                      candidate: reflect.RecordValue,
                                      context: value)
@@ -58,6 +59,26 @@ deserialize_fields_buffer_with_context(data: foreign const *void,
                                        length: integer,
                                        fields: const {reflect.Type},
                                        context: value): (...: value)
+serialize_array_to_buffer_with_context(buf: foreign *void,
+                                       candidate: value,
+                                       context: value)
+serialize_array_with_context(candidate: value, context: value): string
+deserialize_array_buffer_with_context(data: foreign const *void,
+                                      length: integer,
+                                      context: value): value
+transcode_array_transfer_wire(
+    data: foreign const *void, length: integer,
+    translate_closure: ClosureEntryTranslator,
+    to_wire: boolean): (string, boolean)
+serialize_owned_foreign_array_to_buffer(buf: foreign *void,
+                                        candidate: value): string
+serialize_owned_foreign_array(candidate: value): (string, string)
+deserialize_owned_foreign_array_buffer_with_context(
+    type_data: foreign const *void, type_length: integer,
+    data: foreign const *void, data_length: integer, context: value): value
+validate_owned_foreign_array_transfer_wire(
+    type_data: foreign const *void, type_length: integer,
+    data: foreign const *void, data_length: integer, to_wire: boolean)
 
 record ResourceCodec
   const identity: value
@@ -76,6 +97,29 @@ foreign function write_resource_index_bytes(dst: *void, index: unsigned int)
 foreign function write_resource_index(raw_buf: *void, index: unsigned int): int
 ```
 
+`init_heap_buffer` initializes `buf` via `titan_protobuf_buf_init(pbuf, nil, 0,
+0, nil, protobuf_canonical_heap_grow)` *before* validating `prefix_size >= 0`
+and target `size_t` representability (`sizeof(size_t) < 8` caps `prefix_size`
+at `(1 << (size_bytes * 8)) - 1`, rejecting `>= 2^32` on Wasm32), then reserves
+and zeroes `prefix_size` bytes when positive. Any failure returns `false` with
+zero allocation and a defined, empty, `titan_protobuf_buf_free_heap`-safe
+buffer. `protobuf_canonical_heap_grow` is a single non-inline `local foreign
+function` owned by `titan.protobuf` that forwards to `ffi.titan_protobuf_heap_grow`;
+because it has one canonical function-pointer address across translation units
+and DSOs, `is_trusted_buffer(buf)` (`buf == nil or buf.grow == nil or buf.grow
+== protobuf_canonical_heap_grow`) cleanly separates fixed and canonical heap
+buffers from any external or caller-decorated `grow` callback without reading
+`buf.context`. Internal protobuf, portable, trace, and `titan.transfer` heap
+buffers all initialize through `init_heap_buffer`.
+
+To keep `buf->grow` invariant across every generated borrow without adding
+per-field checks, `encoder.titan` (`Encoder:hook_field`), `protobuf.titan`
+(`encode_resource_field`, both via `buffer_grow_changed`), and
+`titan-runtime/transfer.h` (`titan_codec_encode_handoff` around
+`titan_codec_call`) snapshot `buf->grow` before invoking a user hook or
+resource callback and raise `"protobuf: buffer grow callback changed during encode"`
+immediately if the callback replaced it.
+
 `buf` must point to a live, initialized `titan_protobuf_buffer`. Each
 inspected-root helper records its starting length, creates one `Encoder`
 carrying `context`, appends the already-inspected root at depth 1, and checks
@@ -87,18 +131,25 @@ retains buffer ownership and must provide its normal native-buffer cleanup;
 these entries neither initialize nor finalize that storage.
 
 `deserialize_nominal_buffer_with_context`,
-`serialize_fields_to_buffer_with_context`, and
-`deserialize_fields_buffer_with_context` have no such fallback. They hand the
-caller's already-resolved encode or decode `context` to the `Encoder` or
-`Message` verbatim, so an explicit `nil` carries no attachment/claim authority:
-the registered `ResourceCodec` callbacks raise
+`serialize_fields_to_buffer_with_context`,
+`deserialize_fields_buffer_with_context`,
+`serialize_array_to_buffer_with_context`, `serialize_array_with_context`,
+`deserialize_array_buffer_with_context`, and
+`deserialize_owned_foreign_array_buffer_with_context` have no such fallback.
+They hand the caller's already-resolved encode or decode `context` to the
+`Encoder` or `Message` verbatim, so an explicit `nil` carries no attachment,
+claim, or module-loading authority: registered `ResourceCodec` callbacks raise
 `transfer: resource attachment requires an encode scope` or
-`transfer: resource claim requires a decode scope`, even when the call is made
-from an opaque `to_transfer_payload` / `from_transfer_payload` hook whose packet
-scope is active for the same execution. The public `deserialize_nominal_buffer`,
-`serialize_fields_to_buffer`, and `deserialize_fields_buffer` wrappers resolve
-`packet_context(true)` / `packet_context(false)` once and delegate to them, and
-`titan.transfer` passes its already-resolved `ResourceScope` directly.
+`transfer: resource claim requires a decode scope`, even when called from an
+opaque `to_transfer_payload` / `from_transfer_payload` hook whose packet scope
+is active for the same execution. Passing a non-nil non-`ResourceScope` token
+(such as `transfer`'s flat-root `true` marker) authorizes on-demand
+declaring-module loading (`context ~= nil`) while still rejecting resource
+claims (`not (context is ResourceScope)`). The public
+`deserialize_nominal_buffer`, `serialize_fields_to_buffer`, and
+`deserialize_fields_buffer` wrappers resolve `packet_context(true)` /
+`packet_context(false)` once and delegate to them, and `titan.transfer` passes
+its already-resolved `ResourceScope` (or flat-root marker) directly.
 
 Nominal roots likewise carry the descriptor the caller already found. The
 `nominal` argument of `deserialize_nominal_buffer_with_context` is the caller's
@@ -242,21 +293,23 @@ reflective codec could encode (`coder/nominal_codec.lua`): every field or
 variant is public, no member is named `to_transfer_payload` or
 `from_transfer_payload`, and every field or part type is `nil`, a boolean,
 integer, float, string, `value` (including erased generic parameters),
-record, union, Titan Array, or a foreign integer, float, pointer, complete
-struct, or fixed array, or an Option of one of those. Eligibility is per
-nominal, so recursive declarations never depend on declaration order. A
-nominal with a field the reflective codec always rejects (callables, Maps,
-Interfaces, owned or union C types), private members, or hooks stays entirely
-reflective, as does a nominal whose decoder frame would exceed 64 directory
-entries: a record's fields, or one union selector plus the largest variant's
-parts. Each entry is 32 bytes at up to `TITAN_CODEC_DEPTH_LIMIT` nesting
-levels (128 on both native and browser targets). The union selector
-validates the complete wire message but stores only the one recognized
-occurrence; zero, repeated, replaced, or non-message variants hand back to the
-reflective decoder after that validation. One shared parts directory serves
-the selected variant, so variant count does not grow that directory. Wider
-records or payloads stay reflective, whose per-level C stack does not grow
-with field count.
+record, union, Titan Array, a counted `owned T[]` over a supported complete C
+primitive scalar (`types.c_primitive_scalar_info`: 1–64-bit `Type.CInteger`,
+`float`, or `double`), or a foreign integer, float, pointer, complete struct,
+or fixed array, or an Option of one of those. Eligibility is per nominal, so
+recursive declarations never depend on declaration order. A nominal with a
+field the reflective codec always rejects (callables, Maps, Interfaces,
+non-counted `owned *T`, non-primitive `owned T[]`, or union C types), private
+members, or hooks stays entirely reflective, as does a nominal whose decoder
+frame would exceed 64 directory entries: a record's fields, or one union
+selector plus the largest variant's parts. Each entry is 32 bytes at up to
+`TITAN_CODEC_DEPTH_LIMIT` nesting levels (128 on both native and browser
+targets). The union selector validates the complete wire message but stores
+only the one recognized occurrence; zero, repeated, replaced, or non-message
+variants hand back to the reflective decoder after that validation. One shared
+parts directory serves the selected variant, so variant count does not grow
+that directory. Wider records or payloads stay reflective, whose per-level C
+stack does not grow with field count.
 
 The declaring module emits one `TitanTransferCodec` entry per codec and
 binds the nominal's canonical metatable to it under `TITAN_MT_CODEC`
@@ -306,17 +359,31 @@ context, the reflective `Encoder`'s active Map, a C-stack path of the open
 generated frames, and one Lua stack slot holding the root's reusable
 `Encoder`. It writes identical bytes and raises the same diagnostics before
 failure-only position attribution; a generated subtree's position can be
-abbreviated. Booleans, integers, floats,
-strings, their Options, nested records and unions, and the nil and scalar arms
-of `value` fields are encoded natively, nested nominals through their own bound
-codec after the same registered-resource check by expected type. Every other
-field, including a `value` holding a nominal or Array, is handed to the
-reflective field codec through one fixed Titan entry (`codec_handoff`), called
-through its native entry like any first-class Titan call. Each call checks
-only the closure's shape and `TITAN_BRAND` by pointer, with no string
-comparison. `titan.protobuf`'s initializer, the sole producer of
-`TitanCodecState.handoff`, checks once per Lua state that `codec_handoff`'s
-function-type tag spells `TITAN_CODEC_HANDOFF_TYPE`, the exact type
+abbreviated. All generated-codec entries (`serialize_generated`,
+`serialize_generated_to_buffer`, `Encoder:record_field`, `Encoder:union_field`)
+gate on `is_trusted_buffer(buf)` before entering generated code, so a buffer
+carrying a custom `grow` callback routes through the ownership-safe reflective
+encoder without adding checks inside generated frames, and
+`titan_codec_put_nominal` remains zero-overhead.
+
+Booleans, integers, floats, strings, their Options, nested records and unions,
+the nil and scalar arms of `value` fields, hole-free scalar and homogeneous
+dynamic Titan Arrays (`TITAN_CODEC_ARRAY_{DYNAMIC,BOOL,INT,FLOAT}` via
+`titan_codec_try_put_packed_array_field`), eligible counted `owned T[]`
+primitive arrays (`titan_codec_put_owned_c_field`), and fixed primitive
+`foreign T[N]` arrays (`len >= 1`, via `titan_codec_put_c_array_field`) are
+encoded natively. Nested nominals dispatch through their own bound codec after
+the same registered-resource check by expected type. Owned and fixed primitive
+C array helpers take a stack-allocated `TitanCodecCProfile` (`wire_family`,
+`is_signed`, `is_bool`, `bits`, `elem_size`). Every other field—including a
+`value` holding a nominal, Array, or `owned T[]`, or a scalar Array containing
+holes or mixed elements—is handed to the reflective field codec through one
+fixed Titan entry (`codec_handoff`), called through its native entry like any
+first-class Titan call. Each call checks only the closure's shape and
+`TITAN_BRAND` by pointer, with no string comparison. `titan.protobuf`'s
+initializer, the sole producer of `TitanCodecState.handoff`, checks once per
+Lua state that `codec_handoff`'s function-type tag spells
+`TITAN_CODEC_HANDOFF_TYPE`, the exact type
 `function (value, value, value, value): (value)`, and raises
 `protobuf: invalid codec handoff` otherwise, so a changed handoff signature
 fails module initialization. `spec/coder/nominal_codec_spec.lua` pins that
@@ -325,42 +392,44 @@ function-type identity and native-entry signature. A generated codec compiled
 against another `transfer.h` relies on the one-SDK rule. A registered resource
 field runs the reflective resource branch with the carried context (resolved
 from the current execution only when the root carried none). Any other field
-runs `Encoder:field` with the
-field's hydrated descriptor on the state's `Encoder`: the enclosing reflective
-`Encoder` when `Encoder:generated` entered the codec, otherwise one created by
-the root's first such handoff and rooted in the state's stack slot until the
-root returns. Each handoff sets that `Encoder`'s `path` to the handing frame's
-path for the field. In the other direction `Encoder:field` and `decode_field`
-check resources before calling a generated record or union codec, if present.
-The encoder looks up the codec before hooks, while the decoder checks hooks
-first; behavior is identical because hooked nominals never receive a generated
-codec. These checks precede value inspection. Cycle detection consults
-both the active Map and the path, so cycles through mixed frames raise
-`protobuf: cyclic object graph` exactly as on the reflective path, and depth
-is passed through both sides unchanged. An encoding frame with any field that
-can reach the reflective codec (a handed-off field, a `value`, or a nested
-nominal) pushes its record onto the Lua stack, so a hook that drops the last
-reference to it and collects cannot free the record under the frame.
-Generated nil result and reusable scratch slots are initialized through
-`setnilvalue2s` before advancing the Lua stack top, following the coder's
-stack-aware slot-initialization contract.
+runs `Encoder:field` with the field's hydrated descriptor on the state's
+`Encoder`: the enclosing reflective `Encoder` when `Encoder:generated` entered
+the codec, otherwise one created by the root's first such handoff and rooted in
+the state's stack slot until the root returns. Each handoff sets that
+`Encoder`'s `path` to the handing frame's path for the field. In the other
+direction `Encoder:field` and `decode_field` check resources before calling a
+generated record or union codec, if present. The encoder looks up the codec
+before hooks, while the decoder checks hooks first; behavior is identical
+because hooked nominals never receive a generated codec. These checks precede
+value inspection. Cycle detection consults both the active Map and the path, so
+cycles through mixed frames raise `protobuf: cyclic object graph` exactly as on
+the reflective path, and depth is passed through both sides unchanged. An
+encoding frame with any field that can reach the reflective codec (a handed-off
+field, a `value`, a nested nominal, or a `Type.Array` that may fall back on
+holes) pushes its record onto the Lua stack (`encodes_reflectively`), so a hook
+that drops the last reference to it and collects cannot free the record under
+the frame. Generated nil result and reusable scratch slots are initialized
+through `setnilvalue2s` before advancing the Lua stack top, following the
+coder's stack-aware slot-initialization contract.
 
 A `value` field is one nested `TitanValue` message (absent when nil) holding a
 single arm: 1 boolean, 2 sint64, 3 double, 4 bytes, 5 a nominal as {1 module,
-2 qualified name, 3 the bytes a field of that nominal type carries}, or 6 a
-Titan Array of `TitanValue` elements. The reflective `Encoder:dynamic` and
-`decode_dynamic` own the arms; decoding selects the last recognized arm, a
-message with none is nil, and Array constness is the observed one. The nominal
-arm decodes through `decode_field` with the resolved record or union
-descriptor, so hooks, registered resources, and generated codecs apply as for
-a static field. Lookup uses the registered nominal; `titan.transfer`
-installs `set_nominal_loader(initialize_nominal)` so a packet decode (a
-non-nil context) loads the named module on demand, exactly as for a packet
-root, in any destination state. A generated decoder reads one length-delimited
-`TitanValue` holding at most one scalar arm natively and hands every other
-`TitanValue` to `decode_field` through the frame's one-field `Message`; a
-generated encoder writes the nil and scalar arms and hands a nominal or Array
-to the state's `Encoder`.
+2 qualified name, 3 the bytes a field of that nominal type carries}, 6 a Titan
+Array of `TitanValue` elements (`TitanValue_Array`, with packed scalar lanes
+3/4/5), or 7 a `TitanValue_OwnedCArray` carrying `TitanValue_OwnedCArrayType`
+(field 1) and packed `items = 1` bytes (field 2). The reflective
+`Encoder:dynamic` and `decode_dynamic` own the arms; decoding selects the last
+recognized arm, a message with none is nil, and Array constness is the observed
+one. The nominal arm decodes through `decode_field` with the resolved record or
+union descriptor, so hooks, registered resources, and generated codecs apply as
+for a static field. Lookup uses the registered nominal; `titan.transfer`
+installs `set_nominal_loader(initialize_nominal)` so a packet decode (or
+transfer flat-root context, any non-nil `Message.context`) loads the named
+module on demand, exactly as for a packet root, in any destination state. A
+generated decoder reads one length-delimited `TitanValue` holding at most one
+scalar arm natively and hands every other `TitanValue` to `decode_field`
+through the frame's one-field `Message`; a generated encoder writes the nil and
+scalar arms and hands a nominal, Array, or `owned T[]` to the state's `Encoder`.
 
 The generated decoder mirrors `read_message_slice` and `decode_field`: it
 validates the complete message first with the same pre-suffix error strings (keys,
@@ -377,15 +446,41 @@ rooted in a frame stack slot, serves all of the frame's handed-off fields. A
 repeated field, which merges, reparses the frame's message instead, as does a
 union message with other than exactly one length-delimited recognized
 occurrence for the whole union. An absent optional field is nil without a
-handoff. Decoding allocates the destination with the reflective constructor's
-storage steps (`luaS_newudata`, module metatable, zeroed payload), roots it
-before any other allocation, stores traced fields with `luaC_barrierback`, and
-never calls `new`. Reflectively decoded fields stay on the Lua stack until the
-frame has decoded every field and are then stored through the reflective
-constructor's field conversions in field order, because `decode_record`
-decodes every field before `construct` converts any: a later malformed field
-therefore raises before an earlier field's conversion error, and every
-field's hooks and resource claims run first, as on the reflective path.
+handoff.
+
+Scalar Titan Arrays, eligible counted `owned T[]` primitive arrays, and fixed
+primitive `foreign T[N]` arrays also have generated decode fast paths backed by
+fallback `_scratch` slots and per-field `_fast_done_k` flags
+(`has_fallback_result`):
+
+- When `entry->count == 1` and `entry->wire == 2`, a scalar `Type.Array` tries
+  `titan_codec_try_get_packed_array`, allocates the single-resized Array into
+  `_rec->uv[slot.uv].uv` with `luaC_barrierback(L, obj2gco(_rec), &_rec->uv[slot.uv].uv)`
+  and `luaC_checkGC(L)`, pushes `nil` into `_scratch + k`, and sets
+  `_fast_done_k = 1`.
+- An eligible `Type.COwned` decodes via `titan_codec_decode_owned_c_data` into
+  a fresh counted `Udata` tagged with the module's own cached metatable
+  (`_mod->uv[mt_slot].uv`), installs it in `_rec->uv[slot.uv].uv` with
+  `luaC_barrierback` and `luaC_checkGC`, pushes `nil` into `_scratch + k`, and
+  sets `_fast_done_k = 1`.
+- A fixed primitive `Type.CArray` validates framing, exact count `N`, and
+  numeric bounds before writing all `N` C scalars directly into the embedded
+  member via `titan_codec_try_get_packed_c_array`, pushes `nil` into
+  `_scratch + k`, and sets `_fast_done_k = 1`.
+- Whenever fallback is needed (`entry->count != 1`, legacy `items = 1` wire,
+  mixed/hole-bearing arrays, wrong fixed-array count, or malformed wire needing
+  reflective error replay), `_fast_done_k` stays `0` and the generated decoder
+  runs `titan_codec_decode_field` into `_scratch + k`.
+
+Decoding allocates the destination with the reflective constructor's storage
+steps (`luaS_newudata`, module metatable, zeroed payload), roots it before any
+other allocation, stores traced fields with `luaC_barrierback`, and never calls
+`new`. Reflectively decoded fields stay on the Lua stack until the frame has
+decoded every field and are then stored in field order (`if (!_fast_done_k)`
+for fields with a fast path) through `coder._reflection_store`, because
+`decode_record` decodes every field before `construct` converts any: a later
+malformed field therefore raises before an earlier field's conversion error,
+and every field's hooks and resource claims run first, as on the reflective path.
 
 Native string decoding publishes the new `TString` into the rooted record or
 union and applies its backward barrier before `luaC_checkGC`. The scalar
@@ -396,11 +491,11 @@ the next entry would let a trimming allocator such as glibc's return its free
 tail before each large string allocation, repeatedly releasing and faulting
 the same pages.
 
-Generated codecs serve `serialize_to_buffer` (before `reflect.inspect`), the
-inspected-root entries, `deserialize`, `deserialize_nominal*`, transfer
-packets, and every nested record or union reached by either codec; a nominal
-with a codec always decodes through it. The collaboration entry
-`serialize_generated_to_buffer` runs the supplied generated root even when
+Generated codecs serve `serialize_to_buffer` (before `reflect.inspect`, on
+trusted buffers), the inspected-root entries, `deserialize`,
+`deserialize_nominal*`, transfer packets, and every nested record or union
+reached by either codec; a nominal with a codec always decodes through it. The
+collaboration entry `serialize_generated_to_buffer` runs the supplied generated root even when
 the diagnostic `use_generated_codecs(false)` disables ordinary generated
 lookup. Native differential tests use that diagnostic as the reflective
 oracle, comparing error messages up to the optional abbreviated suffix.
@@ -410,8 +505,10 @@ oracle, comparing error messages up to the optional abbreviated suffix.
 Encoding and decoding locate failures only after the original traversal raises.
 The execution roots have function-level `catch` clauses:
 `encode_generated_root`, `encode_record_root`, `encode_union_root`,
-`serialize_fields_to_buffer_with_context`, `deserialize_record_buffer`,
-`deserialize_union_buffer` and `deserialize_fields_slice`. Public entries that
+`serialize_fields_to_buffer_with_context`,
+`serialize_array_to_buffer_with_context`, `deserialize_record_buffer`,
+`deserialize_union_buffer`, `deserialize_fields_slice`, and
+`deserialize_array_slice` (`is_array_root`). Public entries that
 forward to these roots, including `PortableCodec:encode` and `decode`, do not
 add a second catch.
 
@@ -520,10 +617,14 @@ ordinary metadata and a one-endpoint attachment tail fit in its slack.
 Callers allocate the buffer descriptor as GC-owned storage
 (`owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()`). The
 descriptor's GC ownership is separate from its heap buffer: pair
-`titan_protobuf_buf_init_heap` with `defer ffi.titan_protobuf_buf_free_heap(buf)`
-so `buf->data` is freed on normal exit or unwind. This storage choice is not a
-requirement of caught-error recovery: an automatic descriptor passed through a
-tracked mutable address also retains the serializer's completed writes.
+`protobuf.init_heap_buffer(buf, 0)` with `defer ffi.titan_protobuf_buf_free_heap(buf)`
+so `buf->data` is freed on normal exit or unwind. Initializing directly with the
+C inline `titan_protobuf_buf_init_heap` installs the header's `static inline
+titan_protobuf_heap_grow`, which `is_trusted_buffer` treats as an untrusted
+custom `grow` callback and therefore encodes on the reflective path. This
+storage choice is not a requirement of caught-error recovery: an automatic
+descriptor passed through a tracked mutable address also retains the
+serializer's completed writes.
 String-returning entry points
 use such a heap buffer outside the Lua GC and materialize the final Lua string
 once at the root. Never keep an interior `data` pointer across a reservation.
@@ -558,10 +659,107 @@ function for their resource fields. Other nested records that provide both
 `to_transfer_payload` and `from_transfer_payload` encode as `optional bytes`
 through their hooks instead of requiring public fields.
 
-Array wrappers retain slot positions and distinguish absence from an empty
-container. Nil slots produce empty element messages. The constness field
-preserves a maybe-const Array's actual state. Nil/optional omission and explicit
-scalar defaults match the presence markers in generated proto3 schemas.
+### Packed scalar Arrays and Lua 5.5 array lanes
+
+A Titan Array's backing `Table *` stores its `Udata *` proxy at physical index
+0, its logical length in `*lenhint(backing)`, and positive elements `1..len` in
+Lua 5.5's split tag/value lanes (`*getArrTag(backing, i)` and
+`*getArrVal(backing, i)`). `titan_codec_scan_packed_array` (`transfer.h`) walks
+`*getArrTag` directly across `1..len` (`len < backing->asize`):
+
+- Typed `{boolean}` / `{boolean?}` require `LUA_VFALSE`/`LUA_VTRUE` and typed
+  `{integer}` / `{integer?}` require `LUA_VNUMINT` without coercion, while typed
+  `{float}` / `{float?}` accept both `LUA_VNUMFLT` and `LUA_VNUMINT` (widening
+  integers via `(double)i`); all three target field `packed = 3`.
+- Dynamic `{value}` / erased `{T}` / root transferred Arrays classify from
+  element 1 and require every remaining tag in `1..len` to match the same exact
+  scalar lane without coercion (`packed_bool = 3`, `packed_int = 4`,
+  `packed_float = 5` with strict `LUA_VNUMFLT`).
+- Empty Arrays (`len == 0`) emit only `is_const = 2` (checked at `depth`,
+  distinguishing absence from an empty container and never guessing a packed
+  lane). Non-empty packed Arrays check `depth + 1 <= TITAN_CODEC_DEPTH_LIMIT`,
+  reserve exact body bytes once, and write via
+  `titan_codec_write_packed_array_body_unchecked`. When `!trusted_buf` in
+  `titan_codec_try_put_packed_array_value`, the Array proxy is rooted on the
+  Lua stack across the custom `grow` call and re-scanned afterward before any
+  unchecked write (falling back to slot-1 if mutated past fit).
+- Arrays containing interior `nil` holes, mixed types, or non-scalar elements
+  fall back to `items = 1` slot messages, where nil slots produce empty element
+  messages and `is_const = 2` preserves maybe-const state. Nil/optional omission
+  and explicit scalar defaults match the presence markers in generated proto3
+  schemas.
+
+Decoding uses `titan_codec_try_get_packed_array` /
+`titan_codec_try_get_packed_array_value` for single-resize bulk construction:
+pass 1 validates wire framing, enforces `depth + 1` only when a packed field is
+non-empty (`length > 0`), and counts elements inline (single-byte fast scan or
+`titan_codec_varint` for booleans, `titan_codec_varint` for integers, 8-byte
+stride for floats); pass 2 allocates one Array proxy and sizes its backing
+`Table *` once (capped by `titan_codec_array_max_capacity()`) and populates
+`*getArrTag`/`*getArrVal` directly. The standalone helpers
+`titan_codec_validate_packed_bools` and `titan_codec_validate_packed_varints`
+are instead used by the cross-worker transcode and owned-array wire validators
+in `decoder.titan`. Legacy `items = 1` wire, interleaved packed/slot
+occurrences, or errors requiring path attribution fall back to reflective
+`decode_array`.
+
+### Owned and fixed primitive C arrays
+
+Counted `owned T[]` and fixed `foreign T[N]` arrays over supported complete C
+primitive scalars share `types.c_primitive_scalar_info` (compiler),
+`c_scalar_wire_info` (runtime), and `TitanCodecCProfile` (`transfer.h`). Fixed
+primitive C arrays emit `packed = 3` (`Encoder:foreign_array` and
+`titan_codec_put_c_array_field`) and verify exact length `N` on decode; counted
+`owned T[]` arrays emit `items = 1` (`Encoder:owned_foreign_array_field`,
+`serialize_owned_foreign_array_to_buffer`, and `titan_codec_put_owned_c_field`,
+using `titan_codec_put_owned_c_data`, which re-measures integer varint lengths
+after a custom `grow` callback and falls back to checked nested varint appends
+if the payload grew past capacity). Static `owned char[]` and `foreign char[N]`
+use `TITAN_CODEC_WIRE_SINT64` on every target.
+
+Destination metatable identity and element byte size never come from wire bytes:
+
+- **Builtins:** `titan_owned_find_builtin` (`transfer.h`) holds a closed
+  14-entry `TitanOwnedBuiltin` table (`bool`, `char`, `signed char`,
+  `unsigned char`, `short`, `unsigned short`, `int`, `unsigned int`, `long`,
+  `unsigned long`, `long long`, `unsigned long long`, `float`, `double`).
+  `titan_owned_builtin_metatable(L, b, create_if_missing)` always verifies any
+  existing registry entry (`LUA_TTABLE`, `TITAN_BRAND == TITAN_OWNED`, exact
+  `TITAN_MT_TYPE`, and `TITAN_MT_PAYLOAD == b->elem_size`), raising
+  `"invalid Titan owned C metatable registry entry"` on tampering, and publishes
+  a new metatable only when `create_if_missing != 0`.
+- **Typedefs & compiler `_init` verification:** `titan-compiler/types.lua`
+  records module declaration scope via `types.c_declaration_origin` (exposed on
+  `reflect.Type.is_foreign_typedef.origin`). `titan-compiler/coder/generate.lua`
+  (`register_reachable_owned_c_arrays`, `owned_primitive_sizeof_ctype`) emits
+  `[TITAN_MT_MOD]` on owned metatables and `[TITAN_MT_PAYLOAD] = (lua_Integer)sizeof(ctype)`
+  **only** for counted owned arrays over supported complete primitive pointees
+  (never `sizeof` on `owned *void`, incomplete aggregates, or function pointees).
+  Module `_init` verifies `[TITAN_BRAND]`, `[TITAN_MT_TYPE]`, and
+  `[TITAN_MT_PAYLOAD]` on any preexisting registry entry before adopting it.
+  At decode time, `titan_registry_lookup_owned_mt` performs a pure non-inserting
+  probe; `reflect.find_owned_foreign_array` + `classify_owned_mt_meta` verify
+  authoritative positive `TITAN_MT_PAYLOAD` against the hydrated descriptor,
+  stopping typedef-hop matching at recognized standard fixed-width/size aliases
+  (`is_standard_fixed_alias`: `int8_t..int64_t`, `uint8_t..uint64_t`, `size_t`,
+  `ptrdiff_t`, `intptr_t`, `uintptr_t`) so libc-internal intermediate aliases do
+  not need to match across platforms.
+- **Numeric bounds and `_Bool`:** `check_decoded_c_integer` (`protobuf.titan`)
+  and `titan_codec_check_and_store_c_int` (`transfer.h`) range-check
+  mathematical values across signed/unsigned wire families including at 64 bits
+  (`uint64 >= 2^63` rejected for signed `int64_t`; negative `sint64 < 0`
+  rejected for unsigned `uint64_t`). `_Bool` uses `sizeof(_Bool)` /
+  `TITAN_MT_PAYLOAD` for byte stride and rejects values outside `{0, 1}` with
+  `"protobuf: foreign boolean out of range"`.
+
+### Cross-worker `was_policy` validation
+
+`transcode_closure_wire` (`titan/protobuf/decoder.titan`) validates a closure
+snapshot's `was_policy` (`{boolean}`) array across legacy `items = 1` slots,
+packed `packed = 3` (wire `2` via `titan_codec_validate_packed_bools`), and
+proto3 unpacked field `3` (wire `0`), enforcing `depth + 1` on non-empty packed
+and slot entries, rejecting `nil` holes, and requiring exact `capture_count`
+before Phase 2 confers packet resource-claim authority.
 
 ## Decoding
 
@@ -769,9 +967,25 @@ string as holder. Generated frames preserve the non-nil context and never
 request lazy packet-context resolution. No transfer hook, resource callback,
 new Lua C API call, or host-specific bridge is needed for this policy.
 
-The wire mapping is unchanged. Values accepted by both the portable codec and
-ordinary anonymous messages produce the same bytes; the portable context only
-relaxes the nominal public-view policy.
+The wire mapping is unchanged for values accepted by both APIs: portable codecs
+and ordinary anonymous messages produce identical bytes (including packed
+scalar arrays), with the portable context relaxing only nominal public-view
+policy and rejecting `TitanValue` arm 7 (`owned_c_array`) with
+`"protobuf: owned foreign array is not portable"`.
+
+The browser JavaScript peer (`titan-runtime/browser/titan-protobuf.mjs`) matches
+the same packed scalar array encoding and decoding rules:
+
+- On array encode, it preflights logical length and element values into one flat
+  scratch array (`const snap = new Array(rawLen)`, leaving `undefined` for
+  sparse holes and `null`/`undefined` entries rather than allocating per-element
+  wrapper objects), emits `packed = 3` (or `packed_bool = 3` / `packed_int = 4`
+  / `packed_float = 5` on `value` arrays) when non-empty, hole-free, and
+  homogeneous, and falls back to `items = 1` slots otherwise.
+- On decode, it accepts `items = 1`, packed wire, and proto3 unpacked scalar
+  occurrences on packed field numbers, enforces `depth + 1` only on non-empty
+  packed slices and present slots, and rejects `TitanValue` arm 7
+  (`owned_c_array`) with `fail(path, 'non_portable_type', 'owned foreign array is not portable')`.
 
 ## Schema generation
 
@@ -783,9 +997,16 @@ builder share field-number assignment, including the protobuf reserved range.
 
 Every scalar field is proto3 `optional`; messages already carry presence. Union
 variants are `oneof` members whose nested messages support empty and multipart
-payloads. Arrays have a repeated slot-message field, rather than scalar packed
-fields, because nil positions and nested Arrays need explicit slots. Titan
-strings use protobuf bytes so arbitrary byte sequences round-trip.
+payloads. Titan Arrays emit `repeated <Slot> items = 1` and `optional bool
+is_const = 2`, plus `repeated bool/sint64/double packed = 3` for typed scalar
+Arrays or `packed_bool = 3` / `packed_int = 4` / `packed_float = 5` on
+`TitanValue_Array`. Fixed C arrays emit `items = 1` plus `packed = 3` for
+supported primitive scalars (`sint64` for signed integers and plain `char`,
+`uint64` for unsigned integers, `float`, `double`). Counted `owned T[]`
+primitive fields emit a nested message with `repeated <scalar> items = 1`, and
+`TitanValue` includes arm 7 (`TitanValue_OwnedCArray owned_c_array = 7` with
+`TitanValue_OwnedCArrayType` and `TitanValue_CTypedef`). Titan strings use
+protobuf bytes so arbitrary byte sequences round-trip.
 
 ## Integration and verification
 

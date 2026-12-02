@@ -14,6 +14,7 @@ foreign import "native.h"
 local foreign function lua_state_open_libraries(state: *lua_State): int
   local initialization = ffi.lua_touserdata(state, 1) as *titan_lua_open
   ffi.titan_lua_openlibs(state)
+  ffi.titan_backtrace_inherit(state, initialization.bt_shared)
   for index = 0, initialization.count - 1 do
     local entry = initialization.preloads[index]
     ffi.titan_module_preload(
@@ -124,6 +125,21 @@ local foreign function lua_state_transfer_value(state: *lua_State, position: int
   elseif tag == 7 then
     result.kind = ffi.TITAN_LUA_POINTER
     result.pointer = ffi.lua_touserdata(state, -1)
+  elseif tag == 12 then
+    result.kind = ffi.TITAN_LUA_ARRAY
+    local length = 0 as size_t
+    result.bytes = ffi.lua_tolstring(state, -1, length)
+    result.length = length
+  elseif tag == 13 then
+    result.kind = ffi.TITAN_LUA_OWNED_ARRAY
+    local type_length = 0 as size_t
+    result.name = ffi.lua_tolstring(state, -1, type_length)
+    result.name_length = type_length
+    reader(state, owner, 2 as lua_Integer, part)
+    ffi.lua_pushtvalue(state, part)
+    local length = 0 as size_t
+    result.bytes = ffi.lua_tolstring(state, -1, length)
+    result.length = length
   elseif tag >= 8 then
     if tag > 11 then return ffi.luaL_error(state, "invalid independent Lua TransferValue variant") end
     if tag == 8 then result.kind = ffi.TITAN_LUA_RECORD
@@ -182,9 +198,21 @@ local foreign function lua_state_nominal_value(state: *lua_State, position: int,
   if ffi.lua_getmetatable(state, position) == 0 then return 0 end
   ffi.lua_rawgetp(state, -1, ffi.TITAN_BRAND)
   local brand = ffi.lua_tointegerx(state, -1, nil)
+  if brand == ffi.TITAN_OWNED then
+    ffi.lua_settop(state, top + 1)
+    ffi.lua_rawgetp(state, -1, ffi.TITAN_MT_PAYLOAD)
+    local is_int = ffi.lua_isinteger(state, -1)
+    ffi.lua_settop(state, top)
+    if is_int == 0 then return 0 end
+    return lua_state_converted_value(state, position, result)
+  end
   ffi.lua_settop(state, top)
   if brand ~= ffi.TITAN_RECORD then
-    if brand ~= ffi.TITAN_UNION then return 0 end
+    if brand ~= ffi.TITAN_UNION then
+      if brand ~= ffi.TITAN_ARRAY then
+        if brand ~= ffi.TITAN_CONST_ARRAY then return 0 end
+      end
+    end
   end
   return lua_state_converted_value(state, position, result)
 end
@@ -193,20 +221,31 @@ end
 -- Titan method initialize the owner and restore the semantic value.
 local foreign function lua_state_push_packet(state: *lua_State,
                                        argument: *titan_lua_value): int
-  local constructor = "is_record"
-  if argument.kind == ffi.TITAN_LUA_UNION then constructor = "is_union"
-  elseif argument.kind == ffi.TITAN_LUA_CLOSURE then constructor = "from_closure_payload"
-  elseif argument.kind == ffi.TITAN_LUA_RECORD_PAYLOAD then constructor = "is_record_payload"
-  elseif argument.kind ~= ffi.TITAN_LUA_RECORD then
-    return ffi.luaL_error(state, "invalid independent Lua argument kind")
+  if argument.kind == ffi.TITAN_LUA_ARRAY then
+    lua_state_transfer_function(state, "is_array")
+    ffi.lua_pushlstring(state, argument.bytes, argument.length)
+    ffi.lua_callk(state, 1, 1, 0, nil)
+  elseif argument.kind == ffi.TITAN_LUA_OWNED_ARRAY then
+    lua_state_transfer_function(state, "is_owned_foreign_array")
+    ffi.lua_pushlstring(state, argument.name, argument.name_length)
+    ffi.lua_pushlstring(state, argument.bytes, argument.length)
+    ffi.lua_callk(state, 2, 1, 0, nil)
+  else
+    local constructor = "is_record"
+    if argument.kind == ffi.TITAN_LUA_UNION then constructor = "is_union"
+    elseif argument.kind == ffi.TITAN_LUA_CLOSURE then constructor = "from_closure_payload"
+    elseif argument.kind == ffi.TITAN_LUA_RECORD_PAYLOAD then constructor = "is_record_payload"
+    elseif argument.kind ~= ffi.TITAN_LUA_RECORD then
+      return ffi.luaL_error(state, "invalid independent Lua argument kind")
+    end
+    lua_state_transfer_function(state, constructor)
+    ffi.lua_pushlstring(state, argument.module, argument.module_length)
+    if argument.kind == ffi.TITAN_LUA_CLOSURE then
+      ffi.lua_pushconstlightuserdata(state, argument.entry)
+    else ffi.lua_pushlstring(state, argument.name, argument.name_length) end
+    ffi.lua_pushlstring(state, argument.bytes, argument.length)
+    ffi.lua_callk(state, 3, 1, 0, nil)
   end
-  lua_state_transfer_function(state, constructor)
-  ffi.lua_pushlstring(state, argument.module, argument.module_length)
-  if argument.kind == ffi.TITAN_LUA_CLOSURE then
-    ffi.lua_pushconstlightuserdata(state, argument.entry)
-  else ffi.lua_pushlstring(state, argument.name, argument.name_length) end
-  ffi.lua_pushlstring(state, argument.bytes, argument.length)
-  ffi.lua_callk(state, 3, 1, 0, nil)
   ffi.lua_getfield(state, -1, "to_value")
   ffi.lua_pushvalue(state, -2)
   ffi.lua_callk(state, 1, 1, 0, nil)

@@ -41,6 +41,83 @@ local foreign function retire_browser(context: *void): int
     1 as uintptr_t, 0 as uintptr_t, 0 as uintptr_t, 0 as uintptr_t) as int
 end
 
+-- Slot layout for pre-armed managed retirement (5 x uint32_t):
+-- [0]=ctrl, [1]=id.state, [2]=id.slot, [3]=id.generation,
+-- [4]=flags (bit 0: not_started, bit 1: registered_on_host).
+local record BrowserManagedRetireOwner
+  local const thread: Thread<|nil|>
+  local slot: foreign *uint32_t
+end
+
+local function browser_managed_retire_owner_finalize(candidate: value)
+  const self: BrowserManagedRetireOwner = candidate
+  const ptr = self.slot
+  self.slot = nil
+  if ptr ~= nil then ffi.free(ptr) end
+end
+
+local foreign function register_managed_retirement_browser(context: *void, target: *void): int
+  if context == nil then return -1 as int end
+  if target == nil then return -1 as int end
+  local slot = context as *uint32_t
+  local id = target as const *titan_browser_identity
+  slot[1] = id.state
+  slot[2] = id.slot
+  slot[3] = id.generation
+  return 1 as int
+end
+
+local foreign function unregister_managed_retirement_browser(context: *void)
+  if context == nil then return end
+  local slot = context as *uint32_t
+  local ctrl = slot[0]
+  if ctrl ~= (0 as uint32_t) then
+    if (slot[4] & (2 as uint32_t)) ~= (0 as uint32_t) then
+      slot[4] = slot[4] - (2 as uint32_t)
+      ffi.titan_browser_thread_status(
+        ctrl,
+        ffi.TITAN_BROWSER_THREAD_ACT_UNREGISTER_RETIRE as uint32_t,
+        0 as uintptr_t, 0 as uintptr_t, 0 as uintptr_t, 0 as uintptr_t)
+    end
+  end
+end
+
+local foreign function retire_managed_browser(context: *void): int
+  if context == nil then return -1 as int end
+  local slot = context as *uint32_t
+  if (slot[4] & (1 as uint32_t)) ~= (0 as uint32_t) then
+    return 0 as int
+  end
+  local ctrl = slot[0]
+  if ctrl == (0 as uint32_t) then
+    return 0 as int
+  end
+  return ffi.titan_browser_thread_status(
+    ctrl,
+    ffi.TITAN_BROWSER_THREAD_ACT_POLL_RETIRE as uint32_t,
+    1 as uintptr_t, 0 as uintptr_t, 0 as uintptr_t, 0 as uintptr_t) as int
+end
+
+local foreign function mark_unstarted_retirement_browser(slot: *uint32_t)
+  if slot == nil then return end
+  slot[4] = slot[4] | (1 as uint32_t)
+end
+
+local foreign function bind_managed_retirement_browser(slot: *uint32_t, ctrl: uint32_t): int
+  slot[0] = ctrl
+  local rc = ffi.titan_browser_thread_status(
+    ctrl,
+    ffi.TITAN_BROWSER_THREAD_ACT_REGISTER_RETIRE as uint32_t,
+    slot[1] as uintptr_t,
+    slot[2] as uintptr_t,
+    slot[3] as uintptr_t,
+    0 as uintptr_t) as int
+  if rc == (1 as int) then
+    slot[4] = slot[4] | (2 as uint32_t)
+  end
+  return rc
+end
+
 local foreign function poll_ctrl_status(
     ctrl: uint32_t, action: uint32_t,
     out_kind: *uint32_t, out_flags: *uint32_t,
@@ -612,6 +689,112 @@ local function spawn_raw<|R|>(
   end
   committed = true
   handle.native = ctrl as integer
+  return handle
+end
+
+-- Pre-arm the browser retirement barrier, bound monitor Task, and terminal
+-- listener BEFORE calling titan_browser_thread_spawn. Any preparation,
+-- admission, or listener failure aborts with zero Web Workers started; once
+-- started, the monitor's terminal publication (post-complete_retirement,
+-- including documented F2 abandonment) is the sole owner of slot release.
+local function spawn_managed_worker(
+    entry: function (): (nil),
+    admission: {Thread<|nil|>: boolean},
+    on_terminal: function (Thread<|nil|>, async.TaskStatus<|nil, value|>): ()): Thread<|nil|>
+  if is_domain_poisoned() then raise POISONED_ERROR end
+  const handle = Thread<|nil|> {
+    native = 0,
+    monitor_task = nil,
+    cached_status = nil
+  }
+  gc.finalizable<|value|>(handle, thread_finalize)
+  const owner = BrowserManagedRetireOwner {
+    thread = handle,
+    slot = nil
+  }
+  gc.finalizable<|value|>(owner, browser_managed_retire_owner_finalize)
+  const slot = ffi.calloc(5 as foreign size_t, 4 as foreign size_t) as foreign *uint32_t
+  if slot == nil then
+    raise "thread: out of memory allocating retirement slot"
+  end
+  owner.slot = slot
+  -- Declare all rollback and closure-captured locals (which allocate capture
+  -- boxes) BEFORE encode_wire so defer runs immediately after raw packet
+  -- acquisition with zero allocations or endpoint leaks in between.
+  local committed = false
+  local admitted = false
+  local final_wait: async.ExternalWait? = nil
+  local monitor_admitted = false
+  local started = false
+  local finished = false
+  local pkt, pkt_len = encode_wire(entry, 2)
+  defer do
+    if committed then
+      ffi.free(pkt)
+    else
+      if admitted then admission[handle] = nil end
+      if monitor_admitted then
+        -- final_wait roots owner (which owns slot until final_wait retires).
+        mark_unstarted_retirement_browser(slot)
+      else
+        const fw? = final_wait
+        if fw ~= nil then
+          final_wait = nil
+          fw:close()
+        end
+      end
+      discard_wire_packet(pkt, pkt_len as foreign uint32_t)
+    end
+  end
+  const env_bytes = snapshot_environ_bytes()
+  thread_source():call(BValue.is_bytes(thread_cap_key), BValue.is_string("set_spawn_env"), BValue.is_bytes(env_bytes))
+  const fw = async.prepare_native_retirement(
+    owner, slot as foreign *void,
+    register_managed_retirement_browser,
+    unregister_managed_retirement_browser,
+    retire_managed_browser)
+  final_wait = fw
+  fw:allow_terminal_abandonment(
+    ffi.TITAN_BROWSER_THREAD_RETIRE_ABANDONED as integer, POISONED_ERROR)
+  admission[handle] = true
+  admitted = true
+  const monitor = async.run_with_cleanup<|nil, value|>(function (): nil
+    if not started then return nil end
+    const c = require_ctrl(handle.native)
+    wait_ctrl_flag(c, ffi.TITAN_BROWSER_THREAD_FLAG_FINISHED as integer, "wait_finish")
+    finished = true
+    return nil
+  end, function (reason: async.CancellationReason<|value|>?)
+    defer if ffi.titan_state_closing(L) == 0 then
+      defer fw:close()
+      fw:wait_cleanup()
+    end
+    if started and not finished then
+      handle:cancel(reason)
+    catch
+    end
+  end, fw)
+  monitor_admitted = true
+  monitor:add_terminal_listener(function (terminal: async.TaskStatus<|nil, value|>)
+    if not started then return end
+    on_terminal(handle, terminal)
+  end)
+  local ctrl: foreign uint32_t = 0
+  const rc: integer = ffi.titan_browser_thread_spawn(pkt, pkt_len as foreign uint32_t, ctrl)
+  if rc == ffi.TITAN_BROWSER_THREAD_POISONED then
+    raise POISONED_ERROR
+  elseif rc == ffi.TITAN_BROWSER_THREAD_NEED_IMPORTS_MODULE then
+    raise "browser thread worker requires options.importsModule URL to load custom Wasm imports"
+  elseif rc == ffi.TITAN_BROWSER_THREAD_SPAWN_FAILED then
+    raise async.OperationError(-13, "EACCES", "browser thread worker failed to start", "thread.spawn")
+  elseif rc ~= ffi.TITAN_BROWSER_THREAD_OK or ctrl == 0 then
+    raise "thread: out of memory allocating control block"
+  end
+  committed = true
+  handle.native = ctrl as integer
+  handle.monitor_task = monitor
+  bind_managed_retirement_browser(slot, ctrl)
+  started = true
   return handle
 end
 

@@ -206,6 +206,8 @@ is a transparent alias):
 | `is_union(module, name, data)` | Fresh union decoded from protobuf | Public union serialized via protobuf |
 | `is_closure(module, entry, data)` | Reconstructed Titan closure | Titan closure (including adjusted/bound methods) |
 | `is_record_payload(module, name, data)` | Reconstructed via static transfer hook | Public record with custom transfer hooks |
+| `is_array(data)` | Fresh Titan Array decoded from protobuf (preserving `const` status and holes) | Titan Array (`{T}` or `const {T}`) serialized via protobuf |
+| `is_owned_foreign_array(type_data, data)` | Fresh counted primitive `owned T[]` decoded from protobuf | Counted primitive `owned T[]` serialized via protobuf |
 
 Key boundary rules:
 
@@ -220,9 +222,9 @@ Key boundary rules:
   the caller ensures single adoption and handles recovery on failed delivery.
 - **No packet attachments:** `Lua:run` and `Lua:run_async` open no transfer
   packet scope, so packet-attached endpoints (`thread.Sender`,
-  `thread.Receiver`) cannot cross through them directly, nested in records, or
-  in closure captures. Use [`titan.thread`](standard-library-thread.md) or
-  [`async.Receiver`](async-io.md#cross-state-receivers) to transfer channel
+  `thread.Receiver`) cannot cross through them directly, nested in records or
+  Arrays, or in closure captures. Use [`titan.thread`](standard-library-thread.md)
+  or [`async.Receiver`](async-io.md#cross-state-receivers) to transfer channel
   endpoints.
 - **Closures:** Titan closures snapshot their captures via
   `TransferValue.from_value`, preload their owning module in the destination,

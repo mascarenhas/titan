@@ -4,9 +4,6 @@ local sqlite3 = import "sqlite3"
 
 local const THREAD_TEST_IS_BROWSER = true
 
-local function monotonic_ns(): integer
-  return thread_fault_os.time() * 1000000000
-end
 local function trigger_fatal_shutdown(marker: string)
   const timeout = browser.binding("titan:timeout")
   defer timeout:close()

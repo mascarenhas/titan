@@ -34,8 +34,8 @@ free SSD space.
 | `build-compiler` | 2 | 30 min |
 | `test-linux-compiler` | 2 | 45 min |
 | `browser-packaging` | 4 | 45 min |
-| `browser-toolchain`, `browser-stdlib`, `browser-playwright`, `native-coverage` | 4 | 60 min |
-| `sanitizer` | 4 | 75 min |
+| `browser-toolchain`, `browser-stdlib` | 4 | 60 min |
+| `browser-playwright`, `native-coverage`, `sanitizer` | 4 | 75 min |
 
 No lane previously required a runner larger than four vCPUs and 16 GB.
 Sanitizer compilation has the tightest memory margin: a local `act` run
@@ -505,7 +505,7 @@ one `validation` Chromium cell, and one `validation` Firefox and WebKit cell.
 The paired engines share a prefix and build each image once, then run each
 engine's gates. The separate cells took 17m12s and 16m49s in hosted run
 44861279745, 34m01s combined before sharing setup and image builds. Each
-cell has four vCPUs and a 60-minute timeout and runs after `build-compiler`:
+cell has four vCPUs and a 75-minute timeout and runs after `build-compiler`:
 
 1. **Prefix preparation (`validation` versus `production`).** `validation`
    cells restore `titan-linux-prepared.tar.gz` into `$GITHUB_WORKSPACE/.lua`.

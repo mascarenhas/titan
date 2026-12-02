@@ -21,6 +21,10 @@ The Unix acquisition route is independent.
   a caller's transient callback data, and discards its registration cookie.
   Titan instead invalidates its shared snapshot after ordinary provider loads;
   the next capture enumerates the current modules outside that callback.
+- `coff_add` clears `str_view_valid` before publishing COFF symbol data via
+  `coff_add_syminfo_data` (matching `elf.c`), so a later DWARF view or parse
+  allocation failure on `fail:` cannot free the string table while published
+  `coff_symbol.name` pointers still reference it.
 
 Microsoft's [loader notification contract](https://learn.microsoft.com/en-us/windows/win32/devnotes/ldrdllnotification)
 forbids calls into other modules from the notification callback. The original

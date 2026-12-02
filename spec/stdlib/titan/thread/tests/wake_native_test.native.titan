@@ -68,4 +68,12 @@ function test_native_thread_retirement_exit_join_retry_and_allocation_faults(con
   thread_native_retirement_case(context, workspace, "wide-body-entry-oom")
   thread_native_retirement_case(context, workspace, "wide-cleanup-entry-oom")
   thread_native_retirement_case(context, workspace, "wide-prestart-cleanup-helper-oom")
+  thread_native_retirement_case(context, workspace, "map-request-exit-waits-for-retirement")
+  thread_native_retirement_case(context, workspace, "map-retryable-join-holds-retirement")
+  thread_native_retirement_case(context, workspace, "map-pre-spawn-listener-registration-oom")
+  thread_native_retirement_case(context, workspace, "map-pre-spawn-listener-return-oom")
+  thread_native_retirement_case(context, workspace, "map-pre-spawn-create-fail")
+  thread_native_retirement_case(context, workspace, "map-sibling-listener-registration-oom")
+  thread_native_retirement_case(context, workspace, "map-sibling-listener-return-oom")
+  thread_native_retirement_case(context, workspace, "map-sibling-create-fail")
 end

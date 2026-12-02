@@ -109,10 +109,10 @@ imports each module by its short name; Lua loads the same module via `titan.<nam
 | Module | Titan `import` | Lua `require` | Targets | Purpose |
 | --- | --- | --- | --- | --- |
 | [async](async-io.md) | `"async"` | `"titan.async"` | Native & Browser (subset) | Cooperative Tasks, combinators, cancellation, channels, subscriptions, and runtime shutdown. |
-| [timer](standard-library-timer.md) | `"timer"` | `"titan.timer"` | Native & Browser | One-shot `sleep` delays and recurring `Ticker` handles on libuv or JavaScript timers. |
-| [thread](standard-library-thread.md) | `"thread"` | `"titan.thread"` | Native & Browser | Isolated worker threads (OS threads natively, Web Workers on the browser), bounded cross-thread MPMC channels, and `thread.Group`. |
+| [timer](standard-library-timer.md) | `"timer"` | `"titan.timer"` | Native & Browser | Monotonic nanosecond clock (`monotonic_ns`), one-shot `sleep` delays, and recurring `Ticker` handles on libuv or JavaScript timers. |
+| [thread](standard-library-thread.md) | `"thread"` | `"titan.thread"` | Native & Browser | Isolated worker threads (OS threads natively, Web Workers on the browser), bounded cross-thread MPMC channels, `thread.Group`, and `thread.map`. |
 | [coroutine](coroutines.md) | `"coroutine"` | `"titan.coroutine"` | Native & Browser | Stackful asymmetric coroutines, tagged yield, error injection, and unwind cleanup. |
-| [transfer](standard-library-transfer.md) | `"transfer"` | `"titan.transfer"` | Native & Browser | Canonical `TransferValue` copy/borrow rules, cross-state and cross-worker packets, and manual resource handoff. |
+| [transfer](standard-library-transfer.md) | `"transfer"` | `"titan.transfer"` | Native & Browser | Canonical `TransferValue` copy/borrow rules (including Arrays and owned C primitive arrays), cross-state and cross-worker packets, and manual resource handoff. |
 
 #### Networking and Web
 
@@ -129,7 +129,7 @@ imports each module by its short name; Lua loads the same module via `titan.<nam
 | Module | Titan `import` | Lua `require` | Targets | Purpose |
 | --- | --- | --- | --- | --- |
 | [json](standard-library-json.md) | `"json"` | `"titan.json"` | Native & Browser | JSON encoding, reflection-directed typed decoding, null policies, and structured diagnostics. |
-| [protobuf](standard-library-protobuf.md) | `"protobuf"` | `"titan.protobuf"` | Native & Browser | Proto3 encoding/decoding for records and unions, portable codecs, and anonymous messages. |
+| [protobuf](standard-library-protobuf.md) | `"protobuf"` | `"titan.protobuf"` | Native & Browser | Proto3 encoding/decoding for records, unions, packed scalar Arrays, and owned/fixed C primitive arrays, portable codecs, and anonymous messages. |
 | [sqlite3](standard-library-sqlite3.md) | `"sqlite3"` | `"titan.sqlite3"` | Native & Browser | Asynchronous embedded SQLite connections, prepared statements, transactions, and record mapping. |
 | [reflect](standard-library-reflect.md) | `"reflect"` | `"titan.reflect"` | Native & Browser | Runtime value inspection, nominal type descriptors, field access, and dynamic construction. |
 

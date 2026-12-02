@@ -2,6 +2,7 @@
 -- TransferValue wire transcoding (ARCH-4, ARCH-5, ARCH-8).
 local cw_protobuf = import "protobuf"
 local cw_reflect = import "reflect"
+local cw_string = import "string"
 
 
 local foreign function cw_allowed_retain(resource: *void)
@@ -55,6 +56,16 @@ end
 record CwHandleAndPolicyBox
   const handle: CwAllowedHandle
   const policy: transfer.TransferValue
+end
+
+record CwHandleAndOwnedBool
+  const handle: CwAllowedHandle
+  const flags: owned bool[]
+end
+
+record CwHandleAndFixedU16
+  const handle: CwAllowedHandle
+  const row: foreign cw_u16_3
 end
 
 local cw_outer_probe_fn: (function (): ())? = nil
@@ -632,5 +643,478 @@ function test_cross_worker_wire_policies(context: test.Context)
         "enclosing outer decode scope was corrupted or claimed by validation")
     cw_allowed_release(outer_out.handle.cell)
     test.assert(outer_cell[0] == 1)
+  end)
+
+  context:run("cross_worker_root_arrays_owned_c_and_was_policy_validation",
+      function (_: test.Context)
+    -- Root Titan Array + root owned T[] across cross-worker transcode + decode.
+    const arr_out: {integer} = cw_roundtrip({3, -5, 8, 13})
+    test.assert(#arr_out == 4 and arr_out[1] == 3 and arr_out[2] == -5 and arr_out[4] == 13)
+    const holed_in: {integer} = {1}
+    holed_in[3] = 4
+    const holed_out: {integer} = cw_roundtrip(holed_in)
+    test.assert(#holed_out == 3 and holed_out[1] == 1 and holed_out[2] == nil and holed_out[3] == 4)
+
+    const d_arr: owned double[] = foreign double.new_array(3)
+    d_arr[0] = -1.25; d_arr[1] = -0.0; d_arr[2] = 42.5
+    const d_out: owned double[] = cw_roundtrip(d_arr)
+    test.assert(#d_out == 3 and (d_out[0] as float) == -1.25
+        and (1.0 / (d_out[1] as float)) < 0.0 and (d_out[2] as float) == 42.5)
+
+    -- Closure capturing an owned T[] and a Titan Array transcodes cleanly (packed was_policy).
+    const nums = {10, 20}
+    const cl_out: function (): integer = cw_roundtrip(function (): integer
+      return nums[1] + nums[2] + ((d_arr[2] as float) == 42.5 and 5 or 0)
+    end)
+    test.assert(cl_out() == 35)
+
+    -- Erratum #1: Closure was_policy validator rejects holes / wrong counts / invalid bool
+    -- across legacy slot-1, packed field 3, and unpacked field 3 BEFORE claiming attachments.
+    const cell: owned int[] = foreign int.new_array(1)
+    cell[0] = 1
+    const noop_cell: owned int[] = foreign int.new_array(1)
+    noop_cell[0] = 1
+    cw_register_handles(cell as foreign *void, noop_cell as foreign *void)
+    const saved_provider? = transfer.register_cross_worker_provider(cw_can_attach)
+    defer transfer.register_cross_worker_provider(saved_provider)
+
+    const handle = CwAllowedHandle(cell as foreign *void)
+    const dummy_cap = 1
+    const base_closure = function (): integer
+      return dummy_cap
+    end
+    const policy_one = transfer.TransferValue.from_value(
+        transfer.TransferValue.is_integer(7))
+    const raw_one_field: const {cw_reflect.Type} = {
+      cw_reflect.Type.is_array(cw_reflect.ArrayTypeConstness.is_mutable(),
+          cw_reflect.Type.is_named(cw_reflect.NamedType("titan.transfer.TransferValue"))),
+      cw_reflect.Type.is_string(),
+    }
+    local mod_name = ""
+    local entry_ptr: foreign const *void = nil
+    case transfer.TransferValue.from_value(base_closure)
+    when is_closure(m, e, _) then mod_name = m; entry_ptr = e
+    else raise "expected is_closure"
+    end
+    -- Also capture the real cross-worker tagged ordinal for direct decode-side tests.
+    local raw_base = transfer.encode_cross_worker_message(base_closure)
+    defer transfer.discard_message(raw_base)
+    const wire_ordinal: integer = (raw_base as foreign *titan_async_message).integer as integer
+    transfer.discard_message(raw_base); raw_base = nil
+
+    -- Craft malformed was_policy payloads for a 1-capture closure:
+    -- (a) legacy slot-1 with nil hole: field 1 empty message "\10\0\16\0"
+    -- (b) packed field 3 with 2 bools when capture_count == 1: "\26\2\0\0\16\0"
+    -- (c) packed field 3 with invalid bool 2: "\26\1\2\16\0"
+    -- (d) unpacked field 3 with 2 bools when capture_count == 1: "\24\0\24\0\16\0"
+    const bad_was_wires: {string} = {
+      "\10\0\16\0",
+      "\26\2\0\0\16\0",
+      "\26\1\2\16\0",
+      "\24\0\24\0\16\0",
+    }
+    const expected_errs: {string} = {
+      "invalid closure capture count",
+      "invalid closure capture count",
+      "protobuf: invalid boolean",
+      "invalid closure capture count",
+    }
+    for i = 1, #bad_was_wires do
+      const bad_data = cw_protobuf.serialize_fields(raw_one_field, {policy_one}, bad_was_wires[i])
+      const bad_closure_tv = transfer.TransferValue.from_closure_payload(mod_name, entry_ptr, bad_data)
+      -- (1) Encode-side Phase 1 rejects malformed was_policy and releases retained handle.
+      local enc_err = ""
+      do
+        const raw_enc = transfer.encode_cross_worker_message(
+            CwHandleAndPolicyBox(handle, bad_closure_tv))
+        transfer.discard_message(raw_enc)
+      catch
+        if error is string then enc_err = error end
+      end
+      test.assert(cell[0] == 1, "encode_cross_worker_message leaked handle on case " .. i)
+      test.assert(cw_string.find(enc_err, expected_errs[i], 1) ~= nil,
+          "unexpected encode was_policy error on case " .. i .. ": " .. enc_err)
+
+      -- (2) Decode-side Phase 1 rejects malformed was_policy BEFORE claiming retained handle.
+      const tagged_ordinal = (0x434C4F53 << 32) | wire_ordinal
+      const cw_closure_parts = cw_protobuf.serialize_fields({cw_reflect.Type.is_string()}, mod_name)
+          .. "\17" .. cw_string.pack("<I8", tagged_ordinal)
+          .. cw_protobuf.serialize_fields(
+              {cw_reflect.Type.is_nil(), cw_reflect.Type.is_nil(), cw_reflect.Type.is_string()},
+              nil, nil, bad_data)
+      const cw_closure_tv_wire = cw_protobuf.serialize_fields({
+        cw_reflect.Type.is_nil(), cw_reflect.Type.is_nil(), cw_reflect.Type.is_nil(),
+        cw_reflect.Type.is_nil(), cw_reflect.Type.is_nil(), cw_reflect.Type.is_nil(),
+        cw_reflect.Type.is_nil(), cw_reflect.Type.is_nil(), cw_reflect.Type.is_nil(),
+        cw_reflect.Type.is_nil(), cw_reflect.Type.is_string(),
+      }, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cw_closure_parts)
+      local raw_dec = transfer.encode_message(CwHandleAndPolicyBox(handle,
+          transfer.TransferValue.is_record("transfer.tests", "transfer.tests.CwPolicyBox",
+              cw_protobuf.serialize_fields(
+                  {cw_reflect.Type.is_string(), cw_reflect.Type.is_string()},
+                  "bad-" .. i, cw_closure_tv_wire))))
+      defer transfer.discard_message(raw_dec)
+      test.assert(cell[0] == 2, "decode setup did not retain handle")
+      local dec_err = ""
+      do
+        transfer.decode_cross_worker_message(raw_dec)
+      catch
+        if error is string then dec_err = error end
+      end
+      test.assert(raw_dec == nil and cell[0] == 1,
+          "decode_cross_worker_message leaked or claimed handle on case " .. i)
+      test.assert(cw_string.find(dec_err, expected_errs[i], 1) ~= nil,
+          "unexpected decode was_policy error on case " .. i .. ": " .. dec_err)
+    end
+    -- WW-7: Interior hole between valid captures in legacy slot-1 rejects BEFORE resource claim!
+    const cap_a = 10
+    const cap_b = transfer.TransferValue.is_integer(20)
+    const cap_c = 30
+    const three_cap_closure = function (): integer
+      const a_part = cap_a * 1000
+      const b_val: integer = cap_b:to_value()
+      return a_part + b_val * 10 + cap_c
+    end
+    local mod3 = ""
+    local entry3: foreign const *void = nil
+    case transfer.TransferValue.from_value(three_cap_closure)
+    when is_closure(m, e, _) then mod3 = m; entry3 = e
+    else raise "expected 3-capture is_closure"
+    end
+    const three_policies: {transfer.TransferValue} = {
+      transfer.TransferValue.is_integer(11),
+      transfer.TransferValue.is_integer(22),
+      transfer.TransferValue.is_integer(33),
+    }
+    const hole_between = "\10\2\8\0\10\0\10\2\8\0\16\0"
+    const hole_data = cw_protobuf.serialize_fields(raw_one_field, three_policies, hole_between)
+    const hole_tv = transfer.TransferValue.from_closure_payload(mod3, entry3, hole_data)
+    local hole_err = ""
+    do
+      const raw_h = transfer.encode_cross_worker_message(CwHandleAndPolicyBox(handle, hole_tv))
+      transfer.discard_message(raw_h)
+    catch
+      if error is string then hole_err = error end
+    end
+    test.assert(cell[0] == 1 and cw_string.find(hole_err, "invalid closure capture count", 1) ~= nil,
+        "interior hole in was_policy did not reject cleanly: " .. hole_err)
+
+    -- WW-7: Valid INTERLEAVED was_policy (slot-1 false + packed-3 [true] + unpacked-3 false)
+    -- distinguishes all 3 recovered captures AND raw vs TransferValue capture flags!
+    const mixed_was = "\10\2\8\0\26\1\1\24\0\16\0"
+    const mixed_data = cw_protobuf.serialize_fields(raw_one_field, three_policies, mixed_was)
+    const mixed_tv = transfer.TransferValue.from_closure_payload(mod3, entry3, mixed_data)
+    const mixed_box_out: CwPolicyBox = cw_roundtrip(
+        transfer.TransferValue.from_value(CwPolicyBox("mixed-3", mixed_tv)))
+    const restored_three: function (): integer = mixed_box_out.policy:to_value()
+    test.assert(restored_three() == 11 * 1000 + 22 * 10 + 33,
+        "interleaved was_policy did not preserve distinct captures and TransferValue flag")
+
+    -- Valid legacy slot-1 and valid proto3 unpacked field-3 was_policy MUST also preserve capture values.
+    const good_was_wires: {string} = {
+      "\10\2\8\0\16\0", -- legacy slot-1: [false]
+      "\24\0\16\0",     -- proto3 unpacked field 3: [false]
+    }
+    for i = 1, #good_was_wires do
+      const ok_data = cw_protobuf.serialize_fields(raw_one_field,
+          {transfer.TransferValue.is_integer(40 + i)}, good_was_wires[i])
+      const ok_tv = transfer.TransferValue.from_closure_payload(mod_name, entry_ptr, ok_data)
+      const box_in = CwPolicyBox("ok-" .. i, ok_tv)
+      const box_out: CwPolicyBox = cw_roundtrip(transfer.TransferValue.from_value(box_in))
+      const restored_one: function (): integer = box_out.policy:to_value()
+      test.assert(box_out.tag == "ok-" .. i and restored_one() == 40 + i)
+    end
+  end)
+
+  context:run("ww2_owned_c_ingress_masks_initializer_and_rolls_back_siblings",
+      function (_: test.Context)
+    const inner_cell: owned int[] = foreign int.new_array(1)
+    const outer_cell: owned int[] = foreign int.new_array(1)
+    inner_cell[0] = 1
+    outer_cell[0] = 1
+    cw_register_handles(inner_cell as foreign *void, outer_cell as foreign *void)
+    const saved_provider? = transfer.register_cross_worker_provider(cw_can_attach)
+    defer transfer.register_cross_worker_provider(saved_provider)
+
+    const probe_mod = "cw_test_owned_validation_probe_mod"
+    local probe_ran = false
+    local probe_claim_err = ""
+    const idx0 = "\0\0\0\0"
+    cw_set_preload(probe_mod, function (): value
+      probe_ran = true
+      do
+        transfer.claim_resource(idx0, cw_allowed_release)
+      catch
+        if error is string then probe_claim_err = error end
+      end
+      return nil
+    end)
+    defer cw_set_preload(probe_mod, nil)
+
+    -- TypeInfo targeting probe_mod: field 1 = probe_mod, field 3 = (name="ProbeT", origin="probe.ffi"), field 4 = 1
+    const probe_td_msg = cw_protobuf.serialize_fields({
+      cw_reflect.Type.is_string(),
+      cw_reflect.Type.is_nil(),
+      cw_reflect.Type.is_string(),
+    }, "ProbeT", nil, "probe.ffi")
+    const probe_type_data = cw_protobuf.serialize_fields({
+      cw_reflect.Type.is_string(),
+      cw_reflect.Type.is_nil(),
+      cw_reflect.Type.is_string(),
+    }, probe_mod, nil, probe_td_msg) .. "\32\1"
+
+    -- (1) Nested TransferValue.is_owned_foreign_array alongside retained CwAllowedHandle
+    -- inside an active outer decode scope: initializer runs in Phase 1 with ZERO claim authority!
+    local pending_inner = transfer.encode_message(CwHandleAndPolicyBox(
+        CwAllowedHandle(inner_cell as foreign *void),
+        transfer.TransferValue.is_owned_foreign_array(probe_type_data, "")))
+    defer transfer.discard_message(pending_inner)
+    test.assert(inner_cell[0] == 2)
+    local outer_raw = transfer.encode_message(
+        CwOuterDecodeTrigger(CwAllowedHandle(outer_cell as foreign *void)))
+    defer transfer.discard_message(outer_raw)
+    local nested_failed = false
+    local nested_cleared = false
+    cw_outer_probe_fn = function ()
+      local slot = pending_inner
+      pending_inner = nil
+      defer transfer.discard_message(slot)
+      do
+        transfer.decode_cross_worker_message(slot)
+      catch
+        nested_failed = true
+      end
+      nested_cleared = slot == nil
+    end
+    defer do cw_outer_probe_fn = nil end
+    const outer_out: CwOuterDecodeTrigger = transfer.decode_message(outer_raw)
+    test.assert(probe_ran, "owned typedef ingress validation did not invoke first-load initializer")
+    test.assert(probe_claim_err == "transfer: resource claim requires a decode scope",
+        "owned typedef initializer saw claim authority: " .. probe_claim_err)
+    test.assert(nested_failed and nested_cleared and inner_cell[0] == 1,
+        "invalid owned typedef packet leaked or claimed sibling handle")
+    test.assert(outer_out.handle.cell == outer_cell as foreign *void and outer_cell[0] == 2)
+    cw_allowed_release(outer_out.handle.cell)
+    test.assert(outer_cell[0] == 1)
+
+    -- (2) Out-of-range _Bool (value 2) in nested TransferValue.is_owned_foreign_array
+    -- rejects in Phase 1 BEFORE sibling CwAllowedHandle is claimed!
+    const bool_type_data = "\18\4bool\32\2"
+    const bad_bool_data = "\10\1\2"
+    local raw_bad_dyn = transfer.encode_message(CwHandleAndPolicyBox(
+        CwAllowedHandle(inner_cell as foreign *void),
+        transfer.TransferValue.is_owned_foreign_array(bool_type_data, bad_bool_data)))
+    defer transfer.discard_message(raw_bad_dyn)
+    test.assert(inner_cell[0] == 2)
+    local bad_dyn_err = ""
+    do
+      transfer.decode_cross_worker_message(raw_bad_dyn)
+    catch
+      if error is string then bad_dyn_err = error end
+    end
+    test.assert(raw_bad_dyn == nil and inner_cell[0] == 1
+        and cw_string.find(bad_dyn_err, "foreign boolean out of range", 1) ~= nil,
+        "bad dynamic owned bool did not reject in Phase 1 before claim: " .. bad_dyn_err)
+
+    -- (3) Out-of-range static owned bool[] in CwHandleAndOwnedBool rejects in Phase 1 before claim!
+    const bad_static_rec = cw_protobuf.serialize_fields({
+      cw_reflect.Type.is_string(),
+      cw_reflect.Type.is_string(),
+    }, idx0, bad_bool_data)
+    local raw_bad_static = transfer.encode_message(CwHandleAndPolicyBox(
+        CwAllowedHandle(inner_cell as foreign *void),
+        transfer.TransferValue.is_record("transfer.tests",
+            "transfer.tests.CwHandleAndOwnedBool", bad_static_rec)))
+    defer transfer.discard_message(raw_bad_static)
+    test.assert(inner_cell[0] == 2)
+    local bad_static_err = ""
+    do
+      transfer.decode_cross_worker_message(raw_bad_static)
+    catch
+      if error is string then bad_static_err = error end
+    end
+    test.assert(raw_bad_static == nil and inner_cell[0] == 1
+        and cw_string.find(bad_static_err, "foreign boolean out of range", 1) ~= nil,
+        "bad static owned bool did not reject in Phase 1 before claim: " .. bad_static_err)
+
+    -- (4) Out-of-range fixed foreign uint16_t[3] (70000) rejects in Phase 1 before claim!
+    const oob_u16_rec = cw_protobuf.serialize_fields({
+      cw_reflect.Type.is_string(),
+      cw_reflect.Type.is_string(),
+    }, idx0, "\26\5\1\240\162\4\2")
+    local raw_bad_fixed = transfer.encode_message(CwHandleAndPolicyBox(
+        CwAllowedHandle(inner_cell as foreign *void),
+        transfer.TransferValue.is_record("transfer.tests",
+            "transfer.tests.CwHandleAndFixedU16", oob_u16_rec)))
+    defer transfer.discard_message(raw_bad_fixed)
+    test.assert(inner_cell[0] == 2)
+    local bad_fixed_err = ""
+    do
+      transfer.decode_cross_worker_message(raw_bad_fixed)
+    catch
+      if error is string then bad_fixed_err = error end
+    end
+    test.assert(raw_bad_fixed == nil and inner_cell[0] == 1
+        and cw_string.find(bad_fixed_err, "unsigned integer out of range", 1) ~= nil,
+        "bad fixed u16 did not reject in Phase 1 before claim: " .. bad_fixed_err)
+
+    -- (5) WW-6 cross-worker preflight: empty legacy Slot at depth 128 rejected; zero-length packed accepted!
+    const wrap_arr_slot = function (inner: string): string
+      const dyn_arm6 = cw_protobuf.serialize_fields({
+        cw_reflect.Type.is_nil(), cw_reflect.Type.is_nil(), cw_reflect.Type.is_nil(),
+        cw_reflect.Type.is_nil(), cw_reflect.Type.is_nil(), cw_reflect.Type.is_string(),
+      }, nil, nil, nil, nil, nil, inner)
+      const slot_msg = cw_protobuf.serialize_fields({cw_reflect.Type.is_string()}, dyn_arm6)
+      return cw_protobuf.serialize_fields({cw_reflect.Type.is_string()}, slot_msg) .. "\16\0"
+    end
+    local z_wire = "\26\0\16\0"
+    local e_wire = "\10\0\16\0"
+    for _ = 1, TRANSFER_DEPTH_LIMIT - 1 do
+      z_wire = wrap_arr_slot(z_wire)
+      e_wire = wrap_arr_slot(e_wire)
+    end
+    local raw_z = transfer.encode_cross_worker_message(transfer.TransferValue.is_array(z_wire))
+    defer transfer.discard_message(raw_z)
+    local _ = transfer.decode_cross_worker_message(raw_z)
+    local slot_depth_err = ""
+    do
+      const raw_e = transfer.encode_cross_worker_message(transfer.TransferValue.is_array(e_wire))
+      transfer.discard_message(raw_e)
+    catch
+      if error is string then slot_depth_err = error end
+    end
+    test.assert(cw_string.find(slot_depth_err, TRANSFER_DEPTH_ERROR, 1) ~= nil,
+        "empty legacy Slot at depth 128 was not rejected by cross-worker preflight: " .. slot_depth_err)
+
+    -- (6) WW-2: Existing corrupt builtin registry entry rejects in Phase 1 BEFORE
+    -- sibling CwAllowedHandle is claimed (both non-table and missing TITAN_MT_PAYLOAD),
+    -- and an absent builtin entry suffers ZERO registry insertion on failing Phase 1!
+    const set_registry_key = function (key: string, val: value)
+      const top = ffi.lua_gettop(L)
+      defer ffi.lua_settop(L, top)
+      test.assert(ffi.lua_checkstack(L, 3) ~= 0)
+      ffi.lua_pushlstring(L, key, #key as foreign size_t)
+      ffi.lua_pushtvalue(L, val)
+      ffi.lua_rawset(L, ffi.LUA_REGISTRYINDEX)
+    end
+    const get_registry_key = function (key: string): value
+      const top = ffi.lua_gettop(L)
+      defer ffi.lua_settop(L, top)
+      test.assert(ffi.lua_checkstack(L, 2) ~= 0)
+      ffi.lua_pushlstring(L, key, #key as foreign size_t)
+      ffi.lua_rawget(L, ffi.LUA_REGISTRYINDEX)
+      return ffi.lua_totvalue(L, -1) as value
+    end
+    const set_mt_payload = function (key: string, val: value)
+      const top = ffi.lua_gettop(L)
+      defer ffi.lua_settop(L, top)
+      test.assert(ffi.lua_checkstack(L, 3) ~= 0)
+      ffi.lua_pushlstring(L, key, #key as foreign size_t)
+      test.assert(ffi.lua_rawget(L, ffi.LUA_REGISTRYINDEX) == ffi.LUA_TTABLE)
+      ffi.lua_pushtvalue(L, val)
+      ffi.lua_rawsetp(L, -2, ffi.TITAN_MT_PAYLOAD)
+    end
+    const get_mt_payload = function (key: string): integer
+      const top = ffi.lua_gettop(L)
+      defer ffi.lua_settop(L, top)
+      test.assert(ffi.lua_checkstack(L, 3) ~= 0)
+      ffi.lua_pushlstring(L, key, #key as foreign size_t)
+      test.assert(ffi.lua_rawget(L, ffi.LUA_REGISTRYINDEX) == ffi.LUA_TTABLE)
+      ffi.lua_rawgetp(L, -1, ffi.TITAN_MT_PAYLOAD)
+      return ffi.lua_tointegerx(L, -1, nil) as integer
+    end
+    const short_key = "Titan owned C owned short[] metatable"
+    do
+      const saved_short = get_registry_key(short_key)
+      defer set_registry_key(short_key, saved_short)
+      -- (6a) Non-table entry at builtin short[] key -> rejected in Phase 1 before claim!
+      set_registry_key(short_key, 999)
+      local raw_nt = transfer.encode_message(CwHandleAndPolicyBox(
+          CwAllowedHandle(inner_cell as foreign *void),
+          transfer.TransferValue.is_owned_foreign_array("\18\5short\32\1", "")))
+      defer transfer.discard_message(raw_nt)
+      test.assert(inner_cell[0] == 2)
+      local nt_err = ""
+      do
+        transfer.decode_cross_worker_message(raw_nt)
+      catch
+        if error is string then nt_err = error end
+      end
+      test.assert(raw_nt == nil and inner_cell[0] == 1
+          and cw_string.find(nt_err, "invalid Titan owned C metatable registry entry", 1) ~= nil,
+          "non-table builtin entry leaked sibling or missed Phase 1 check: " .. nt_err)
+    end
+    -- (6b) Existing bool[] table with missing TITAN_MT_PAYLOAD -> BOTH dynamic AND
+    -- static CwHandleAndOwnedBool reject in Phase 1 BEFORE claiming sibling handle!
+    const _ensure_bool_mt: owned bool[] = foreign bool.new_array(0)
+    test.assert(#_ensure_bool_mt == 0)
+    const bool_key = "Titan owned C owned bool[] metatable"
+    do
+      const saved_bool_sz = get_mt_payload(bool_key)
+      test.assert(saved_bool_sz > 0)
+      defer set_mt_payload(bool_key, saved_bool_sz)
+      set_mt_payload(bool_key, nil)
+      -- Dynamic owned bool[] with empty well-formed wire:
+      local raw_bd = transfer.encode_message(CwHandleAndPolicyBox(
+          CwAllowedHandle(inner_cell as foreign *void),
+          transfer.TransferValue.is_owned_foreign_array("\18\4bool\32\2", "")))
+      defer transfer.discard_message(raw_bd)
+      test.assert(inner_cell[0] == 2)
+      local bd_err = ""
+      do
+        transfer.decode_cross_worker_message(raw_bd)
+      catch
+        if error is string then bd_err = error end
+      end
+      test.assert(raw_bd == nil and inner_cell[0] == 1
+          and cw_string.find(bd_err, "invalid Titan owned C metatable registry entry", 1) ~= nil,
+          "missing-payload dynamic builtin leaked sibling: " .. bd_err)
+      -- Static CwHandleAndOwnedBool with empty well-formed wire:
+      const empty_static_bool_rec = cw_protobuf.serialize_fields({
+        cw_reflect.Type.is_string(),
+        cw_reflect.Type.is_string(),
+      }, idx0, "")
+      local raw_bs = transfer.encode_message(CwHandleAndPolicyBox(
+          CwAllowedHandle(inner_cell as foreign *void),
+          transfer.TransferValue.is_record("transfer.tests",
+              "transfer.tests.CwHandleAndOwnedBool", empty_static_bool_rec)))
+      defer transfer.discard_message(raw_bs)
+      test.assert(inner_cell[0] == 2)
+      local bs_err = ""
+      do
+        transfer.decode_cross_worker_message(raw_bs)
+      catch
+        if error is string then bs_err = error end
+      end
+      test.assert(raw_bs == nil and inner_cell[0] == 1
+          and cw_string.find(bs_err, "invalid Titan owned C metatable registry entry", 1) ~= nil,
+          "missing-payload static builtin leaked sibling: " .. bs_err)
+    end
+    -- (6c) Absent builtin key ("signed char") failing Phase-1 wire leaves key ABSENT in registry!
+    const schar_key = "Titan owned C owned signed char[] metatable"
+    do
+      const top = ffi.lua_gettop(L)
+      defer ffi.lua_settop(L, top)
+      test.assert(ffi.lua_checkstack(L, 3) ~= 0)
+      ffi.lua_pushlstring(L, schar_key, #schar_key as foreign size_t)
+      const was_absent = ffi.lua_rawget(L, ffi.LUA_REGISTRYINDEX) == ffi.LUA_TNIL
+      ffi.lua_settop(L, top)
+      if was_absent then
+        local raw_sc = transfer.encode_message(CwHandleAndPolicyBox(
+            CwAllowedHandle(inner_cell as foreign *void),
+            transfer.TransferValue.is_owned_foreign_array("\18\11signed char\32\1", "\10\1\128")))
+        defer transfer.discard_message(raw_sc)
+        local sc_err = ""
+        do
+          transfer.decode_cross_worker_message(raw_sc)
+        catch
+          if error is string then sc_err = error end
+        end
+        test.assert(raw_sc == nil and inner_cell[0] == 1 and #sc_err > 0)
+        ffi.lua_pushlstring(L, schar_key, #schar_key as foreign size_t)
+        test.assert(ffi.lua_rawget(L, ffi.LUA_REGISTRYINDEX) == ffi.LUA_TNIL,
+            "Phase 1 inserted an absent builtin metatable into LUA_REGISTRYINDEX")
+      end
+    end
   end)
 end

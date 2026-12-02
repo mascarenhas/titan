@@ -5,6 +5,7 @@ local test = import "test"
 local thread = import "thread"
 local uv = import "uv"
 local transfer = import "transfer"
+local timer = import "timer"
 foreign import "stdio.h"
 foreign import "thread_retirement_fault_api.h"
 
@@ -1015,14 +1016,350 @@ local function exercise_wide_entry(scenario: string)
   assert_real_retirement()
 end
 
+local slot_hook_calls = 0
+local slot_hook_mode = ""
+
+record SlotArmHook
+  const id: integer
+end
+
+function SlotArmHook:to_transfer_payload(): string
+  slot_hook_calls = slot_hook_calls + 1
+  if slot_hook_calls == 2 then
+    -- Fires synchronously inside slot 2's spawn_managed_worker ->
+    -- value_to_thread_message(entry), strictly after slot 1 is admitted and
+    -- held at the native entry gate and before slot 2's listener/create sites.
+    if slot_hook_mode == "listener-registration-oom" then
+      ffi.titan_thread_fault_arm_listener_registration_oom()
+    elseif slot_hook_mode == "listener-return-oom" then
+      ffi.titan_thread_fault_arm_listener_return_oom()
+    elseif slot_hook_mode == "create-fail" then
+      ffi.titan_thread_fault_fail_create_once()
+    end
+  end
+  return "ok"
+end
+
+function SlotArmHook.from_transfer_payload(_payload: string): SlotArmHook
+  return SlotArmHook(1)
+end
+
+local function probe_map_listener_sites()
+  const probe = async.run<|nil, value|>(function (): nil return nil end)
+  ffi.titan_thread_fault_begin_listener_probe()
+  const remove = probe:add_terminal_listener(function (_: async.TaskStatus<|nil, value|>) end)
+  const probed = ffi.titan_thread_fault_finish_listener_probe() ~= 0
+  remove()
+  async.loop()
+  test.assert(probed, "listener OOM probe did not observe add_terminal_listener sites")
+end
+
+local function run_map_request_exit_case()
+  defer do
+    ffi.titan_thread_fault_disarm()
+    ffi.titan_thread_fault_release_worker_entry()
+    async.loop()
+  end
+
+  local map_done = false
+  local map_err: value = nil
+  local map_done_real_joins = -1
+
+  ffi.titan_thread_fault_arm_worker()
+  ffi.titan_thread_fault_arm_worker_entry_gate()
+
+  const map_task = async.run<|nil, value|>(function (): nil
+    do
+      thread.map(1, {1, 2}, function (x: integer): integer
+        return x
+      end)
+    catch
+      map_err = error
+      map_done_real_joins = count(ffi.TITAN_THREAD_FAULT_REAL_JOINS as foreign int)
+      map_done = true
+    end
+    return nil
+  end)
+
+  local held_checked = false
+  const controller = async.run<|nil, value|>(function (): nil
+    defer ffi.titan_thread_fault_release_worker_entry()
+    while count(ffi.TITAN_THREAD_FAULT_CREATED as foreign int) == 0 do
+      timer.sleep(1)
+    end
+    do async.request_exit(0) catch end
+    async.await_cleanup<|nil, nil|>(function (resolve, _reject, _fatal)
+      const alarm = uv.timer_t()
+      const handle = alarm:as_handle_t()
+      test.assert(uv.timer_init(async.current_loop(), alarm) == 0)
+      test.assert(uv.timer_start(alarm, function (_: uv.timer_t)
+        uv.close(handle, function (_: uv.handle_t)
+          resolve(nil)
+        end)
+      end, 15, 0) == 0)
+    end)
+    test.assert(not map_done,
+      "thread.map released its caller on request_exit while worker was still held")
+    test.assert(count(ffi.TITAN_THREAD_FAULT_REAL_JOINS as foreign int) == 0,
+      "real OS join occurred while worker entry gate was held")
+    held_checked = true
+    ffi.titan_thread_fault_release_worker_entry()
+    return nil
+  end)
+
+  async.loop()
+  test.assert(held_checked, "controller did not verify held retirement after request_exit")
+  test.assert(map_done, "thread.map did not finish after worker release on request_exit")
+  test.assert(map_err is async.CancellationReason<|value|>,
+    "expected exit CancellationReason in map caller catch")
+  test.assert(map_done_real_joins == 1,
+    "map caller catch ran before physical OS thread join completed")
+  test.assert(count(ffi.TITAN_THREAD_FAULT_REAL_JOINS as foreign int) == 1,
+    "unexpected total real OS joins after request_exit")
+  test.assert(controller:status():has_finished(), "controller did not finish")
+  test.assert(map_task:status():has_finished(), "map_task did not finish")
+end
+
+local function run_map_retryable_join_case()
+  defer do
+    ffi.titan_thread_fault_disarm()
+    async.loop()
+  end
+
+  local map_done = false
+  local map_done_real_joins = -1
+  local out_len = 0
+  local out_first = 0
+  local out_second = 0
+
+  ffi.titan_thread_fault_arm_worker()
+  ffi.titan_thread_fault_fail_join_once()
+
+  const map_task = async.run<|nil, value|>(function (): nil
+    const res = thread.map(1, {3, 4}, function (x: integer): integer
+      return x * 10
+    end)
+    map_done_real_joins = count(ffi.TITAN_THREAD_FAULT_REAL_JOINS as foreign int)
+    out_len = #res
+    out_first = res[1]
+    out_second = res[2]
+    map_done = true
+    return nil
+  end)
+
+  local first_loop_err: value = nil
+  do
+    async.loop()
+  catch
+    first_loop_err = error
+  end
+  test.assert(first_loop_err is async.OperationError,
+    "expected driver OperationError on retryable uv_thread_join failure")
+  test.assert(count(ffi.TITAN_THREAD_FAULT_JOIN_FAILURES as foreign int) == 1,
+    "retryable join failure did not fire")
+  test.assert(count(ffi.TITAN_THREAD_FAULT_REAL_JOINS as foreign int) == 0,
+    "unexpected real OS join before retry")
+  test.assert(not map_done,
+    "thread.map returned before retryable native join succeeded")
+
+  async.loop()
+  test.assert(map_task:status():has_succeeded(), "map_task did not succeed on join retry")
+  test.assert(map_done, "thread.map did not complete after join retry")
+  test.assert(map_done_real_joins == 1,
+    "thread.map completed before real OS join succeeded on retry")
+  test.assert(out_len == 2 and out_first == 30 and out_second == 40,
+    "thread.map returned corrupted results after join retry")
+end
+
+local function run_map_pre_spawn_fault_case(scenario: string)
+  const listener_reg = scenario == "map-pre-spawn-listener-registration-oom"
+  const listener_ret = scenario == "map-pre-spawn-listener-return-oom"
+  const create_fail = scenario == "map-pre-spawn-create-fail"
+  if listener_reg or listener_ret then
+    probe_map_listener_sites()
+  end
+  defer do
+    ffi.titan_thread_fault_disarm()
+    async.loop()
+  end
+
+  local map_done = false
+  local map_err: value = nil
+
+  const map_task = async.run<|nil, value|>(function (): nil
+    ffi.titan_thread_fault_arm_worker()
+    if listener_reg then
+      ffi.titan_thread_fault_arm_listener_registration_oom()
+    elseif listener_ret then
+      ffi.titan_thread_fault_arm_listener_return_oom()
+    elseif create_fail then
+      ffi.titan_thread_fault_fail_create_once()
+    end
+    do
+      thread.map(1, {1, 2}, function (x: integer): integer
+        return x
+      end)
+    catch
+      ffi.titan_thread_fault_disarm()
+      map_err = error
+      map_done = true
+    end
+    return nil
+  end)
+
+  async.loop()
+  test.assert(map_task:status():has_succeeded(), "map_task failed")
+  test.assert(map_done, "thread.map did not raise on " .. scenario)
+  test.assert(count(ffi.TITAN_THREAD_FAULT_CREATED as foreign int) == 0,
+    "pre-spawn fault still started an OS worker thread")
+  test.assert(count(ffi.TITAN_THREAD_FAULT_REAL_JOINS as foreign int) == 0,
+    "pre-spawn fault unexpectedly called real uv_thread_join")
+  if listener_reg then
+    test.assert(count(ffi.TITAN_THREAD_FAULT_LISTENER_REGISTRATION_FAILURES as foreign int) == 1,
+      "listener registration OOM did not fire")
+    test.assert(map_err == (ffi.titan_thread_fault_memory_error(L) as string),
+      "lost listener registration OOM error")
+  elseif listener_ret then
+    test.assert(count(ffi.TITAN_THREAD_FAULT_LISTENER_RETURN_FAILURES as foreign int) == 1,
+      "listener return OOM did not fire")
+    test.assert(map_err == (ffi.titan_thread_fault_memory_error(L) as string),
+      "lost listener return OOM error")
+  elseif create_fail then
+    test.assert(count(ffi.TITAN_THREAD_FAULT_CREATE_FAILURES as foreign int) == 1,
+      "create failure fault did not fire")
+    test.assert(map_err is async.OperationError,
+      "expected OperationError from uv_thread_create failure")
+    const op: async.OperationError = map_err
+    test.assert(op.operation == "thread.spawn" and
+      op.code == (ffi.titan_thread_fault_create_error() as integer),
+      "unexpected OperationError from create failure")
+  end
+end
+
+local function run_map_sibling_pre_spawn_fault_case(scenario: string)
+  const listener_reg = scenario == "map-sibling-listener-registration-oom"
+  const listener_ret = scenario == "map-sibling-listener-return-oom"
+  const create_fail = scenario == "map-sibling-create-fail"
+  if listener_reg or listener_ret then
+    probe_map_listener_sites()
+  end
+  slot_hook_calls = 0
+  if listener_reg then
+    slot_hook_mode = "listener-registration-oom"
+  elseif listener_ret then
+    slot_hook_mode = "listener-return-oom"
+  else
+    slot_hook_mode = "create-fail"
+  end
+  defer do
+    slot_hook_mode = ""
+    ffi.titan_thread_fault_disarm()
+    ffi.titan_thread_fault_release_worker_entry()
+    async.loop()
+  end
+
+  local map_done = false
+  local map_err: value = nil
+  local map_done_real_joins = -1
+  local held_checked = false
+
+  ffi.titan_thread_fault_arm_worker()
+  ffi.titan_thread_fault_arm_worker_entry_gate()
+
+  const hook = SlotArmHook(1)
+  const map_task = async.run<|nil, value|>(function (): nil
+    do
+      thread.map(2, {1, 2}, function (x: integer): integer
+        const _ = hook
+        return x
+      end)
+    catch
+      ffi.titan_thread_fault_disarm()
+      map_err = error
+      map_done_real_joins = count(ffi.TITAN_THREAD_FAULT_REAL_JOINS as foreign int)
+      map_done = true
+    end
+    return nil
+  end)
+
+  const fault_counter = listener_reg and
+    (ffi.TITAN_THREAD_FAULT_LISTENER_REGISTRATION_FAILURES as foreign int) or
+    (listener_ret and
+      (ffi.TITAN_THREAD_FAULT_LISTENER_RETURN_FAILURES as foreign int) or
+      (ffi.TITAN_THREAD_FAULT_CREATE_FAILURES as foreign int))
+
+  const controller = async.run<|nil, value|>(function (): nil
+    defer ffi.titan_thread_fault_release_worker_entry()
+    while slot_hook_calls < 2 or count(fault_counter) == 0 do
+      timer.sleep(1)
+    end
+    timer.sleep(15)
+    test.assert(not map_done,
+      "thread.map returned on slot 2 pre-spawn fault while sibling slot 1 was still live")
+    test.assert(count(ffi.TITAN_THREAD_FAULT_CREATED as foreign int) == 1,
+      "slot 2 pre-spawn fault should not have started a second OS worker")
+    test.assert(count(ffi.TITAN_THREAD_FAULT_REAL_JOINS as foreign int) == 0,
+      "real OS join occurred while sibling slot 1 entry gate was held")
+    held_checked = true
+    ffi.titan_thread_fault_release_worker_entry()
+    return nil
+  end)
+
+  async.loop()
+  test.assert(controller:status():has_succeeded(), "controller failed")
+  test.assert(map_task:status():has_succeeded(), "map_task failed")
+  test.assert(held_checked, "controller did not verify held sibling retirement")
+  test.assert(map_done, "thread.map did not fail on " .. scenario)
+  test.assert(slot_hook_calls == 2, "expected SlotArmHook encode on both slots")
+  test.assert(count(fault_counter) == 1, "target slot 2 fault site did not fire")
+  test.assert(count(ffi.TITAN_THREAD_FAULT_CREATED as foreign int) == 1,
+    "expected exactly 1 OS worker created (slot 1 only)")
+  test.assert(map_done_real_joins == 1,
+    "thread.map unwound before sibling slot 1 physically joined")
+  test.assert(count(ffi.TITAN_THREAD_FAULT_REAL_JOINS as foreign int) == 1,
+    "unexpected total real OS joins")
+  if create_fail then
+    test.assert(map_err is async.OperationError,
+      "expected OperationError from slot 2 create failure")
+    const op: async.OperationError = map_err
+    test.assert(op.operation == "thread.spawn" and
+      op.code == (ffi.titan_thread_fault_create_error() as integer),
+      "unexpected OperationError from slot 2 create failure")
+  else
+    test.assert(map_err == (ffi.titan_thread_fault_memory_error(L) as string),
+      "lost slot 2 listener OOM error")
+  end
+end
+
 function main(args: {string}): integer
   test.assert(#args == 1, "retirement fixture requires one scenario")
   test.assert(ffi.titan_thread_fault_init(L) == 1, "native fixture setup failed")
   defer ffi.titan_thread_fault_shutdown()
   defer ffi.titan_thread_fault_report()
+  local scenario = args[1]
+  if scenario == "map-request-exit-waits-for-retirement" then
+    run_map_request_exit_case()
+    ffi.puts("THREAD_RETIREMENT_OK")
+    return 0
+  elseif scenario == "map-retryable-join-holds-retirement" then
+    run_map_retryable_join_case()
+    ffi.puts("THREAD_RETIREMENT_OK")
+    return 0
+  elseif scenario == "map-pre-spawn-listener-registration-oom" or
+         scenario == "map-pre-spawn-listener-return-oom" or
+         scenario == "map-pre-spawn-create-fail" then
+    run_map_pre_spawn_fault_case(scenario)
+    ffi.puts("THREAD_RETIREMENT_OK")
+    return 0
+  elseif scenario == "map-sibling-listener-registration-oom" or
+         scenario == "map-sibling-listener-return-oom" or
+         scenario == "map-sibling-create-fail" then
+    run_map_sibling_pre_spawn_fault_case(scenario)
+    ffi.puts("THREAD_RETIREMENT_OK")
+    return 0
+  end
   gc.pause()
   defer gc.resume()
-  local scenario = args[1]
   if scenario == "prestart" or scenario == "waiting" or
      scenario == "proxy-success" or scenario == "proxy-failure" or
      scenario == "accepted-child-reason" or scenario == "join-retry" or

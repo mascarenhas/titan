@@ -156,7 +156,250 @@ TITAN_RUNTIME_FUNC TITAN_COLD l_noret titan_unwind_guard_failed(lua_State *L,
 ** expansion and no SDK fallback). */
 #define TITAN_PATH_KEY "ec10e486-d8fd-11e7-87f4-e7e9581a929c"
 #define TITAN_LIBS_KEY "ecfc9174-d8fd-11e7-8be2-abbaa3ded45f"
+/* Legacy ABI-2 per-state backtrace_state * slot. New images never store a
+** titan_bt_cache here; instead each per-state titan_bt_cache userdata roots
+** the exact non-nil legacy-slot value it saw in uservalue slot 1 (initially
+** arming LUA_TBOOLEAN(true) when nil) so both directions of mixed ABI-2
+** invalidation work across every legal legacy slot transition without
+** ping-pong (XP-1). */
 #define TITAN_BT_STATE_KEY "a222927d-0e7b-4f7a-93d9-1a6ce7111a5c"
+/* Versioned v2 refcounted shared holder slot (disjoint from legacy slot).
+** Each registry userdata has 1 uservalue slot (expected legacy token) and
+** receives a fresh 1-entry metatable bound to shared->cache_gc so no escaping
+** finalizer ever dispatches into an unpinned image (XP-2). */
+#define TITAN_BT_SHARED_KEY "a222927d-0e7b-4f7a-93d9-1a6ce7111a5c:v2"
+
+#if !defined(TITAN_TARGET_BROWSER)
+typedef struct titan_bt_snapshot {
+    void *state;
+    uint64_t generation;
+    struct titan_bt_snapshot *next;
+} titan_bt_snapshot;
+
+typedef struct titan_bt_perm_image {
+    void *handle;
+    uintptr_t base;
+} titan_bt_perm_image;
+
+/* Shared across a Lua state and independent states / worker threads spawned via
+** lua.new() when backed by an OS-pinned owner image. Both `create_state` and
+** `cache_gc` reside in that same owner image. Refcounted so the final lua_close
+** frees the holder, snapshot wrappers, and permanent-image list cleanly under
+** LeakSanitizer. */
+typedef struct titan_bt_shared {
+    titan_bt_snapshot *current;
+    uint64_t generation;
+    void *(*create_state)(void);
+    lua_CFunction cache_gc;
+    uintptr_t owner_base;
+    size_t refs;
+    int init_lock;
+    int perm_lock;
+    int pinned;
+    titan_bt_snapshot *snapshots;
+    titan_bt_perm_image *perm_images;
+    size_t perm_count;
+    size_t perm_cap;
+} titan_bt_shared;
+
+typedef struct titan_bt_cache {
+    titan_bt_shared *shared;
+} titan_bt_cache;
+
+static inline void titan_bt_spin_lock(int *lock) {
+    while (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE) != 0) {
+    }
+}
+
+static inline void titan_bt_spin_unlock(int *lock) {
+    __atomic_store_n(lock, 0, __ATOMIC_RELEASE);
+}
+
+static inline void titan_bt_shared_retain(titan_bt_shared *shared) {
+    if (shared != NULL) {
+        __atomic_fetch_add(&shared->refs, (size_t)1, __ATOMIC_RELAXED);
+    }
+}
+
+static inline void titan_bt_shared_release(titan_bt_shared *shared) {
+    if (shared != NULL &&
+            __atomic_fetch_sub(&shared->refs, (size_t)1, __ATOMIC_ACQ_REL) == 1) {
+        titan_bt_snapshot *snap = shared->snapshots;
+        while (snap != NULL) {
+            titan_bt_snapshot *next = snap->next;
+            free(snap);
+            snap = next;
+        }
+        free(shared->perm_images);
+        free(shared);
+    }
+}
+
+/* Record a permanent provider image in `shared` without invalidating; returns 1
+** if the handle or base was already known in this shared family, 0 if new. */
+static inline int titan_bt_perm_add_locked(titan_bt_shared *shared,
+                                           void *handle, uintptr_t base) {
+    size_t i;
+    for (i = 0; i < shared->perm_count; i++) {
+        if ((handle != NULL && shared->perm_images[i].handle == handle) ||
+                (base != 0 && shared->perm_images[i].base == base)) {
+            if (shared->perm_images[i].handle == NULL && handle != NULL)
+                shared->perm_images[i].handle = handle;
+            if (shared->perm_images[i].base == 0 && base != 0)
+                shared->perm_images[i].base = base;
+            return 1;
+        }
+    }
+    if (shared->perm_count == shared->perm_cap) {
+        size_t new_cap = shared->perm_cap ? shared->perm_cap * 2 : 8;
+        titan_bt_perm_image *grown = (titan_bt_perm_image *)realloc(
+            shared->perm_images, new_cap * sizeof(titan_bt_perm_image));
+        if (grown != NULL) {
+            shared->perm_images = grown;
+            shared->perm_cap = new_cap;
+        }
+    }
+    if (shared->perm_count < shared->perm_cap) {
+        shared->perm_images[shared->perm_count].handle = handle;
+        shared->perm_images[shared->perm_count].base = base;
+        shared->perm_count++;
+    }
+    return 0;
+}
+
+/* Non-allocating check: returns 1 iff registry[TITAN_BT_STATE_KEY] is non-nil
+** and rawequal to the expected legacy token rooted in cache_idx's uv[1].
+** Requires 2 free stack slots; never allocates, collects, or throws (XP-1/6). */
+static inline int titan_bt_legacy_matches(lua_State *L, int cache_idx,
+                                          int state_key_idx) {
+    int cur_type, exp_type, eq;
+    lua_pushvalue(L, state_key_idx);
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    cur_type = lua_type(L, -1);
+    exp_type = lua_getiuservalue(L, cache_idx, 1);
+    eq = (cur_type != LUA_TNIL && exp_type != LUA_TNONE &&
+          exp_type != LUA_TNIL && lua_rawequal(L, -2, -1));
+    lua_pop(L, 2);
+    return eq;
+}
+
+/* Invalidate any legacy ABI-2 userdata currently stored at TITAN_BT_STATE_KEY
+** without disturbing all-v2 states or erasing a pending old-ABI-2 mismatch.
+** Fast no-op when registry[TITAN_BT_STATE_KEY] is not LUA_TUSERDATA.
+** When it IS LUA_TUSERDATA, the key already exists in LUA_REGISTRYINDEX, so
+** updating it in place (to true or nil) never rehashes, allocates, or throws.
+** Requires 4 free stack slots (XP-1 / XP-6). */
+static inline void titan_bt_invalidate_legacy_if_userdata(lua_State *L,
+                                                          int state_key_idx,
+                                                          int shared_key_idx) {
+    int cur_idx, cache_idx;
+    lua_pushvalue(L, state_key_idx);
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    if (lua_type(L, -1) != LUA_TUSERDATA) {
+        lua_pop(L, 1);
+        return;
+    }
+    cur_idx = lua_gettop(L);
+    lua_pushvalue(L, shared_key_idx);
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    cache_idx = lua_gettop(L);
+    if (lua_type(L, cache_idx) == LUA_TUSERDATA &&
+            lua_rawlen(L, cache_idx) == sizeof(titan_bt_cache)) {
+        titan_bt_cache *cache = (titan_bt_cache *)lua_touserdata(L, cache_idx);
+        if (cache->shared != NULL) {
+            int matched = (lua_getiuservalue(L, cache_idx, 1) == LUA_TUSERDATA &&
+                           lua_rawequal(L, cur_idx, -1));
+            lua_pop(L, 1);
+            if (matched) {
+                /* Matched legacy userdata: overwrite with boolean true and sync
+                ** uv[1] = true so old readers rebuild while v2 stays attached. */
+                lua_pushvalue(L, state_key_idx);
+                lua_pushboolean(L, 1);
+                lua_rawset(L, LUA_REGISTRYINDEX);
+                lua_pushboolean(L, 1);
+                lua_setiuservalue(L, cache_idx, 1);
+                lua_pop(L, 2);
+                return;
+            }
+        }
+    }
+    /* Absent v2 cache or diverged legacy userdata: clear to nil so old readers
+    ** rebuild AND any v2 cache keeps its mismatch against uv[1]. */
+    lua_pushvalue(L, state_key_idx);
+    lua_pushnil(L);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    lua_pop(L, 2);
+}
+
+/* Notify this state's shared family that a permanent provider image was opened
+** through loadlib or the Titan searcher. Invalidates any legacy ABI-2 userdata
+** without clobbering pending clears or refilled mismatches (XP-1), pre-pushes
+** registry string keys before borrowing `shared` (XP-6), records the permanent
+** image in the v2 holder, and invalidates the shared snapshot ONLY when this
+** image was not already known to the family (XP-3/5). */
+static inline void titan_bt_on_permanent_load(lua_State *L, void *handle,
+                                              uintptr_t base) {
+    int top = lua_gettop(L);
+    int state_key_idx, shared_key_idx;
+    titan_bt_shared *shared = NULL;
+    if (!lua_checkstack(L, 6)) return;
+
+    lua_pushliteral(L, TITAN_BT_STATE_KEY);
+    state_key_idx = top + 1;
+    lua_pushliteral(L, TITAN_BT_SHARED_KEY);
+    shared_key_idx = top + 2;
+
+    titan_bt_invalidate_legacy_if_userdata(L, state_key_idx, shared_key_idx);
+
+    lua_pushvalue(L, shared_key_idx);
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    if (lua_type(L, -1) == LUA_TUSERDATA &&
+            lua_rawlen(L, -1) == sizeof(titan_bt_cache)) {
+        titan_bt_cache *cache = (titan_bt_cache *)lua_touserdata(L, -1);
+        shared = cache->shared;
+    }
+    lua_settop(L, top);
+    if (shared == NULL) return;
+
+    titan_bt_spin_lock(&shared->perm_lock);
+    if (!titan_bt_perm_add_locked(shared, handle, base)) {
+        __atomic_fetch_add(&shared->generation, (uint64_t)1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&shared->current, (titan_bt_snapshot *)NULL,
+                         __ATOMIC_SEQ_CST);
+    }
+    titan_bt_spin_unlock(&shared->perm_lock);
+}
+
+/* Attach an OS image base address to a permanent handle already recorded in
+** this state's shared family (never invalidates; used by the Unix Titan
+** searcher once a symbol address is resolved). */
+static inline void titan_bt_record_permanent_base(lua_State *L, void *handle,
+                                                  uintptr_t base) {
+    int top = lua_gettop(L);
+    titan_bt_shared *shared = NULL;
+    if (handle == NULL || base == 0 || !lua_checkstack(L, 2)) return;
+    lua_pushliteral(L, TITAN_BT_SHARED_KEY);
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    if (lua_type(L, -1) == LUA_TUSERDATA &&
+            lua_rawlen(L, -1) == sizeof(titan_bt_cache)) {
+        titan_bt_cache *cache = (titan_bt_cache *)lua_touserdata(L, -1);
+        shared = cache->shared;
+    }
+    lua_settop(L, top);
+    if (shared == NULL) return;
+    titan_bt_spin_lock(&shared->perm_lock);
+    {
+        size_t i;
+        for (i = 0; i < shared->perm_count; i++) {
+            if (shared->perm_images[i].handle == handle) {
+                shared->perm_images[i].base = base;
+                break;
+            }
+        }
+    }
+    titan_bt_spin_unlock(&shared->perm_lock);
+}
+#endif
 
 /* Registry sub-table mapping a native Titan C symbol name (the mangled name the
 ** coder emits for a function/method/static/anonymous native entry) -> the
@@ -405,6 +648,7 @@ TITAN_RUNTIME_FUNC void titan_check_module_compatibility(lua_State *L,
 TITAN_RUNTIME_FUNC void titan_check_abi_entry(lua_State *L, void *raw,
     const char *sym, const char *file, const char *error);
 TITAN_RUNTIME_FUNC void titan_invalidate_backtrace_state(lua_State *L);
+TITAN_RUNTIME_FUNC void titan_backtrace_on_open(lua_State *L, const void *opener);
 /* Support-module members `_executable_dir`, `_compiler_root`, and
 ** `_expand_titan_path`, implemented in titan_path.c. */
 TITAN_RUNTIME_FUNC int titan_path_lua_executable_dir(lua_State *L);

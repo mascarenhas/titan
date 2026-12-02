@@ -1,6 +1,6 @@
 --- a/pecoff.c
 +++ b/pecoff.c
-@@ -62,33 +62,6 @@
+@@ -62,35 +62,8 @@
  #endif
  #endif
  
@@ -8,8 +8,8 @@
 -#define NTAPI
 -#else
 -#define NTAPI __stdcall
--#endif
--
+ #endif
+ 
 -/* This is a simplified (but binary compatible) version of what Microsoft
 -   defines in their documentation. */
 -struct dll_notification_data
@@ -31,10 +31,12 @@
 -typedef NTSTATUS (NTAPI *LDR_REGISTER_FUNCTION)(ULONG,
 -						LDR_DLL_NOTIFICATION, PVOID,
 -						PVOID*);
- #endif
- 
+-#endif
+-
  /* Coff file header.  */
-@@ -501,9 +474,22 @@
+ 
+ typedef struct {
+@@ -501,10 +474,23 @@
        i += asym->number_of_aux_symbols;
      }
  
@@ -48,7 +50,7 @@
 +    {
 +      uintptr_t size = sects[i].virtual_size;
 +      uintptr_t end;
-+
+ 
 +      if (size < sects[i].size_of_raw_data)
 +        size = sects[i].size_of_raw_data;
 +      end = libbacktrace_add_base ((uintptr_t) sects[i].virtual_address + size,
@@ -56,9 +58,10 @@
 +      if (end > coff_sym->address)
 +        coff_sym->address = end;
 +    }
- 
++
    backtrace_qsort (coff_symbols, coff_symbol_count,
  		   sizeof (struct coff_symbol), coff_symbol_compare);
+ 
 @@ -854,7 +840,13 @@
        if (sdata == NULL)
  	goto fail;
@@ -74,7 +77,18 @@
  				    sects, sects_num,
  				    syms_view.data, syms_size,
  				    str_view.data, str_size,
-@@ -954,52 +946,6 @@
+@@ -864,6 +856,10 @@
+ 	  goto fail;
+ 	}
+ 
++      /* Published symbols point directly into str_view.data, so later DWARF
++         allocation failures must not release the string table.  */
++      str_view_valid = 0;
++
+       *found_sym = 1;
+ 
+       coff_add_syminfo_data (state, sdata);
+@@ -954,53 +950,7 @@
    return 0;
  }
  
@@ -85,7 +99,7 @@
 -  backtrace_error_callback error_callback;
 -  void *data;
 -};
--
+ 
 -static VOID CALLBACK
 -dll_notification (ULONG reason,
 -		  struct dll_notification_data *notification_data,
@@ -124,10 +138,11 @@
 -	    &found_dwarf, (uintptr_t) module_handle);
 -}
 -#endif /* defined(HAVE_WINDOWS_H) */
- 
+-
  /* Initialize the backtrace data we need from an ELF executable.  At
     the ELF level, all we need to do is find the debug info
-@@ -1019,12 +965,11 @@
+    sections.  */
+@@ -1019,12 +969,11 @@
  #ifdef HAVE_TLHELP32_H
    fileline module_fileline_fn;
    int module_found_sym;
@@ -141,7 +156,7 @@
    module_handle = (uintptr_t) GetModuleHandle (NULL);
  #endif
  
-@@ -1061,9 +1006,13 @@
+@@ -1061,9 +1010,13 @@
  	  if (descriptor < 0)
  	    continue;
  
@@ -158,7 +173,7 @@
  	  if (module_found_sym)
  	    found_sym = 1;
  	}
-@@ -1072,34 +1021,9 @@
+@@ -1072,35 +1025,10 @@
      }
  #endif
  
@@ -170,7 +185,10 @@
 -      const char register_name[] = "LdrRegisterDllNotification";
 -      register_func = (void*) GetProcAddress (nt_dll_handle,
 -					      register_name);
--
++  /* Titan invalidates its shared state after ordinary provider loads.
++     Do not parse images from loader notifications: those callbacks cannot
++     safely call Win32/CRT functions and must not retain transient DATA.  */
+ 
 -      if (register_func)
 -	{
 -	  PVOID cookie;
@@ -190,9 +208,7 @@
 -	}
 -    }
 -#endif /* defined(HAVE_WINDOWS_H) */
-+  /* Titan invalidates its shared state after ordinary provider loads.
-+     Do not parse images from loader notifications: those callbacks cannot
-+     safely call Win32/CRT functions and must not retain transient DATA.  */
- 
+-
    if (!state->threaded)
      {
+       if (found_sym)

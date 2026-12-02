@@ -748,6 +748,8 @@ union TransferValue
   is_union(module: string, name: string, data: string)
   is_closure(module: string, entry: foreign const *void, data: string)
   is_record_payload(module: string, name: string, data: string)
+  is_array(data: string)
+  is_owned_foreign_array(type_data: string, data: string)
 end
 
 function TransferValue.from_value(candidate: value): TransferValue
@@ -759,7 +761,8 @@ function TransferValue:to_value(): value
 - **Scalars & strings:** `nil`, `boolean`, `integer`, and `float` (including integral floats and `-0.0`) preserve exact kind; `string` copies all bytes including embedded NULs.
 - **Borrowed addresses:** Light userdata and non-Titan full userdata become `is_pointer`; Lua threads become `is_lua_state`; light C functions and upvalue-free C closures become `is_function` (NULL rejected). Borrowed addresses retain nothing—keep storage, code, and originating roots alive across the borrow.
 - **Nominals:** Public records with [custom hooks](#custom-record-transfer) become `is_record_payload`; `thread.Sender` / `thread.Receiver` become packet-scoped `is_record_payload` (requiring an active packet scope); other public records and unions serialize via [protobuf](standard-library-protobuf.md) as `is_record` / `is_union`, recording their defining module and qualified name so `to_value()` can load the module on demand.
-- **Rejected:** Lua closures, C closures with upvalues, top-level Arrays and Maps, Interfaces, and owned foreign storage.
+- **Arrays & owned C arrays:** Root and captured Titan Arrays (`{T}` and `const {T}`) serialize via [protobuf](standard-library-protobuf.md) as `is_array`, preserving mutable vs. `const` status, interior `nil` holes, nested nominals, and hook-bearing elements (packet-scoped endpoints inside Arrays still require an active packet scope). Counted `owned T[]` arrays of supported C primitive integers (1–64 bits) or `float`/`double` (including typedefs) serialize as `is_owned_foreign_array`, resolving destination metatable identity and sizing from the receiving state's compiled types or vetted builtins and preloading declaring modules on demand for typedef arrays.
+- **Rejected:** Lua closures, C closures with upvalues, Maps, Interfaces, non-counted `owned *T` pointers, and `owned T[]` over aggregates, pointers, `long double`, or integers wider than 64 bits.
 
 ### Closure snapshots
 

@@ -1,4 +1,5 @@
 local h = require "spec.support.helpers"
+local temporary = require "spec.support.temporary"
 
 describe("generated nominal codecs", function()
     after_each(function()
@@ -237,5 +238,49 @@ describe("generated nominal codecs", function()
         local function squeeze(text) return (text:gsub("%s+", "")) end
         assert.equal(squeeze(core.function_sig("TitanCodecHandoffEntry", ftype, true)),
             squeeze(assert(typedef)))
+    end)
+
+    it("emits fast paths for scalar arrays, owned primitive arrays, and fixed primitive C arrays", function()
+        local header = temporary.name(".h")
+        local f = assert(io.open(header, "w"))
+        assert(f:write("#include <stdint.h>\ntypedef int32_t fast_i32_4[4];\n"))
+        assert(f:close())
+        local ok, err = pcall(function()
+            local c = h.compile_and_read_c([[
+                foreign import "]] .. header .. [["
+                record FastBatch
+                    nums: {integer}
+                    maybe_nums: const? {float}
+                    raw: owned int64_t[]
+                    fixed: foreign fast_i32_4
+                end
+            ]])
+            assert.is_true(has_codec(c, "test.FastBatch"))
+            assert.truthy(c:find("titan_codec_try_put_packed_array_field", 1, true))
+            assert.truthy(c:find("titan_codec_try_get_packed_array", 1, true))
+            assert.truthy(c:find("titan_codec_put_owned_c_field", 1, true))
+            assert.truthy(c:find("titan_codec_decode_owned_c_data", 1, true))
+            assert.truthy(c:find("titan_codec_put_c_array_field", 1, true))
+            assert.truthy(c:find("titan_codec_try_get_packed_c_array", 1, true))
+            assert.truthy(c:find("TitanCodecCProfile", 1, true))
+            assert.truthy(c:find("_fast_done_1", 1, true))
+            assert.truthy(c:find("TITAN_MT_PAYLOAD", 1, true))
+            assert.truthy(c:find("TITAN_MT_MOD", 1, true))
+        end)
+        os.remove(header)
+        assert.truthy(ok, err)
+    end)
+
+    it("emits TITAN_MT_PAYLOAD only for counted owned primitive arrays, never owned *void", function()
+        local c = h.compile_and_read_c([[
+            record OnlyOpaque
+                p: owned *int
+            end
+            function touch(): owned *int
+                return foreign int.new()
+            end
+        ]])
+        assert.is_nil(c:find("TITAN_MT_PAYLOAD", 1, true))
+        assert.truthy(c:find("TITAN_MT_MOD", 1, true))
     end)
 end)

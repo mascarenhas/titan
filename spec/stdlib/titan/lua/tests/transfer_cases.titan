@@ -1,5 +1,6 @@
 local transfer_fixture = import "lua.transfer_fixture"
 local transfer_protobuf = import "protobuf"
+local tc_string = import "string"
 
 local type IndependentRun = function (tlua.Lua, string, string?,
   ...: async.TransferValue): (...: async.TransferValue)
@@ -378,8 +379,14 @@ local function check_closure_capture_failures(run: IndependentRun)
     run(state, "return function() return 42 end")
   end, "transfer")
   assert_state_reusable(state)
+  -- Closures capturing Titan Arrays now transfer cleanly across independent states.
+  const arr_cl_res: async.TransferValue = run(state,
+    "return require('lua.transfer_fixture').closure_array()")
+  const arr_cl: function (): integer = transfer_closure(arr_cl_res)
+  test.assert(arr_cl() == 1, "closure capturing Titan Array did not transfer")
+  assert_state_reusable(state)
   common.assert_raises_contains(function ()
-    run(state, "return require('lua.transfer_fixture').closure_array()")
+    run(state, "return require('lua.transfer_fixture').closure_map()")
   end, "transfer")
   assert_state_reusable(state)
   common.assert_raises_contains(function ()
@@ -392,14 +399,14 @@ local function check_closure_capture_failures(run: IndependentRun)
   assert_state_reusable(state)
   const partial = [[
     local fixture = require('lua.transfer_fixture')
-    return fixture.closure_counter(), fixture.closure_array()
+    return fixture.closure_counter(), fixture.closure_map()
   ]]
   common.assert_raises_contains(function () run(state, partial) end, "transfer")
   assert_state_reusable(state)
   common.assert_raises_contains(function ()
     run(state, "return ...", nil,
       async.TransferValue.from_value(transfer_fixture.closure_counter()),
-      async.TransferValue.from_value(transfer_fixture.closure_array()))
+      async.TransferValue.from_value(transfer_fixture.closure_map()))
   end, "transfer")
   assert_state_reusable(state)
 end
@@ -473,4 +480,206 @@ end
 function test_lua_independent_closure_rejects_managed_native_pointer_captures(
     context: test.Context)
   with_independent_runners(context, check_closure_managed_pointers)
+end
+
+local function check_arrays_and_owned_c_transfer(run: IndependentRun)
+  const state = tlua.new()
+  defer state:close()
+
+  -- Round-trip mutable and const Titan Arrays as arguments and return values.
+  const in_arr = {10, -20, 30}
+  const in_const = {1.25, -0.0, 2.5} as const {float}
+  local r_arr: async.TransferValue, r_const: async.TransferValue = run(state, [[
+    local a, c = ...
+    assert(#a == 3 and a[1] == 10 and a[2] == -20 and a[3] == 30)
+    a[4] = 40
+    assert(#c == 3 and c[1] == 1.25 and (1.0 / c[2]) < 0.0 and c[3] == 2.5)
+    return a, c
+  ]], nil, async.TransferValue.from_value(in_arr), async.TransferValue.from_value(in_const))
+  const out_arr: {integer} = r_arr:to_value()
+  const out_const: const {float} = r_const:to_value()
+  test.assert(#out_arr == 4 and out_arr[4] == 40 and #in_arr == 3)
+  test.assert(#out_const == 3 and (1.0 / out_const[2]) < 0.0)
+
+  -- Builtin owned int[] crosses into a fresh independent state without preloading anything.
+  const bi: owned int[] = foreign int.new_array(3)
+  bi[0] = -5; bi[1] = 0; bi[2] = 17
+  const r_bi: async.TransferValue = run(state, "return ...", nil,
+      async.TransferValue.from_value(bi))
+  const out_bi: owned int[] = r_bi:to_value()
+  test.assert(#out_bi == 3 and out_bi[0] == -5 and out_bi[2] == 17)
+
+  -- Typedef owned LuaFixtureI64[] demand-loads lua.transfer_fixture in `state`
+  -- (which has not yet loaded lua.transfer_fixture).
+  const td = transfer_fixture.owned_fixture_i64()
+  const r_td: async.TransferValue = run(state, [[
+    local arr = ...
+    local fixture = require('lua.transfer_fixture')
+    return fixture.sum_owned_fixture_i64(arr), arr
+  ]], nil, async.TransferValue.from_value(td))
+  test.assert(transfer_integer(r_td) == 0)
+
+  -- WW-5: Root Titan Array containing a user typedef owned LuaFixtureI64[] AND a
+  -- user nominal record demand-loads lua.transfer_fixture in a fresh state!
+  const fresh_arr_state = tlua.new()
+  defer fresh_arr_state:close()
+  const mixed_root_arr: {value} = {
+    transfer_fixture.owned_fixture_i64(),
+    transfer_fixture.TransferRecord(42, "fresh-arr", {7, 8}),
+  }
+  const r_fresh_arr: async.TransferValue = run(fresh_arr_state, [[
+    local box = ...
+    local fixture = require('lua.transfer_fixture')
+    assert(#box == 2)
+    assert(fixture.sum_owned_fixture_i64(box[1]) == 0)
+    assert(box[2].number == 42 and box[2].text == "fresh-arr" and box[2].entries[2] == 8)
+    return box[2].number
+  ]], nil, async.TransferValue.from_value(mixed_root_arr))
+  test.assert(transfer_integer(r_fresh_arr) == 42)
+end
+
+local function check_standalone_load_policy_and_hostile_owned_wire()
+  -- WW-7: Single-fault descriptor disagreements on BOTH fresh and already-loaded states,
+  -- verifying ZERO lasting LUA_REGISTRYINDEX growth on every rejection!
+  const real_i64_td = transfer_fixture.owned_fixture_type_data("i64")
+  const real_dbl_td = transfer_fixture.owned_fixture_type_data("double")
+  const real_struct_origin = transfer_fixture.owned_fixture_type_data("struct")
+  test.assert(#real_i64_td > 2 and #real_dbl_td > 2 and #real_struct_origin > 0)
+  const i64_wrong_wf = tc_string.sub(real_i64_td, 1, #real_i64_td - 1) .. "\4"
+  const dbl_wrong_wf = tc_string.sub(real_dbl_td, 1, #real_dbl_td - 1) .. "\1"
+  const struct_hop = "\10\16LuaFixtureStruct\26"
+      .. tc_string.char(#real_struct_origin) .. real_struct_origin
+  const struct_as_int = "\10\20lua.transfer_fixture\26"
+      .. tc_string.char(#struct_hop) .. struct_hop .. "\32\1"
+  const dbl_hop = "\10\16LuaFixtureDouble\18\5const\26"
+      .. tc_string.char(#real_struct_origin) .. real_struct_origin
+  const dbl_wrong_qual = "\10\20lua.transfer_fixture\26"
+      .. tc_string.char(#dbl_hop) .. dbl_hop .. "\32\4"
+
+  for stage = 1, 2 do
+    const hostile_state = tlua.new()
+    defer hostile_state:close()
+    const reg_delta: async.TransferValue = hostile_state:run([[
+      local preload_first, i64_wf, dbl_wf, struct_int, dbl_qual = ...
+      local tr = require('titan.transfer')
+      local reg = debug.getregistry()
+      local function count_owned()
+        local n = 0
+        for k in pairs(reg) do
+          if type(k) == 'string' and k:sub(1, 14) == 'Titan owned C ' then n = n + 1 end
+        end
+        return n
+      end
+      if preload_first == 2 then require('lua.transfer_fixture') end
+      local before = count_owned()
+      -- (1) Forged builtin outside 14-entry profile ("int64_t"): zero growth.
+      local ok1, err1 = pcall(function()
+        return tr.TransferValue.is_owned_foreign_array("\18\7int64_t\32\1", ""):to_value()
+      end)
+      assert(not ok1 and tostring(err1):find("unknown owned foreign array type", 1, true))
+      -- (2) Nonexistent module/typedef: zero growth.
+      local ok2 = pcall(function()
+        return tr.TransferValue.is_owned_foreign_array(
+          "\10\11no.such.mod\26\18\10\5Bogus\26\9bogus.ffi\32\1", ""):to_value()
+      end)
+      assert(not ok2)
+      assert(reg["Titan owned C owned bogus.ffi.Bogus[] metatable"] == nil)
+      if preload_first == 1 then
+        assert(count_owned() == before, "fresh state grew owned C registry before module load")
+      end
+      -- (3) Matching declared LuaFixtureStruct claiming int (loads module on fresh state, rejects wire).
+      local ok3, err3 = pcall(function()
+        return tr.TransferValue.is_owned_foreign_array(struct_int, ""):to_value()
+      end)
+      assert(not ok3 and tostring(err3):find("incompatible owned foreign array type", 1, true), tostring(err3))
+      local after_legit_load = count_owned()
+      if preload_first == 2 then
+        assert(after_legit_load == before, "loaded state grew owned C registry on struct disagreement")
+      end
+      -- (4) Single-fault: exact LuaFixtureDouble chain claiming sint64 (wf=1).
+      local ok4, err4 = pcall(function()
+        return tr.TransferValue.is_owned_foreign_array(dbl_wf, ""):to_value()
+      end)
+      assert(not ok4 and tostring(err4):find("incompatible owned foreign array type", 1, true), tostring(err4))
+      -- (5) Single-fault: exact LuaFixtureI64 chain claiming float64 (wf=4).
+      local ok5, err5 = pcall(function()
+        return tr.TransferValue.is_owned_foreign_array(i64_wf, ""):to_value()
+      end)
+      assert(not ok5 and tostring(err5):find("incompatible owned foreign array type", 1, true), tostring(err5))
+      -- (6) Single-fault: LuaFixtureDouble with qualifier "const" added (wf still 4).
+      local ok6, err6 = pcall(function()
+        return tr.TransferValue.is_owned_foreign_array(dbl_qual, ""):to_value()
+      end)
+      assert(not ok6 and tostring(err6):find("incompatible owned foreign array type", 1, true), tostring(err6))
+      -- (7) Unknown typedef in loaded module: zero growth.
+      local ok7, err7 = pcall(function()
+        return tr.TransferValue.is_owned_foreign_array(
+          "\10\20lua.transfer_fixture\26\18\10\5Bogus\26\9bogus.ffi\32\1", ""):to_value()
+      end)
+      assert(not ok7 and tostring(err7):find("unknown owned foreign array type", 1, true), tostring(err7))
+      assert(reg["Titan owned C owned bogus.ffi.Bogus[] metatable"] == nil)
+      local delta = count_owned() - after_legit_load
+      if preload_first == 2 then
+        -- WW-10: Standalone legacy record/union TransferValue:to_value() outside a packet
+        -- MUST NOT invoke nested arm-5 module loaders, whereas flat root Arrays DO load
+        -- on demand (and standalone protobuf.deserialize never loads).
+        local pb = require('titan.protobuf')
+        local function bytes_field(num, s)
+          return string.char(num * 8 + 2, #s) .. s
+        end
+        local function arm5_value_bytes(mod_name)
+          local nom = bytes_field(1, mod_name) .. bytes_field(2, mod_name .. ".Hidden") .. bytes_field(3, "")
+          return bytes_field(5, nom)
+        end
+        local calls = { legacy = 0, flat_arr = 0, standalone_pb = 0 }
+        package.preload['ww10_legacy_probe'] = function() calls.legacy = calls.legacy + 1; return {} end
+        package.preload['ww10_arr_probe'] = function() calls.flat_arr = calls.flat_arr + 1; return {} end
+        package.preload['ww10_pb_probe'] = function() calls.standalone_pb = calls.standalone_pb + 1; return {} end
+        local rec_wire = bytes_field(1, arm5_value_bytes('ww10_legacy_probe'))
+        local ok_rec, err_rec = pcall(function()
+          return tr.TransferValue.is_record('lua.transfer_fixture',
+              'lua.transfer_fixture.TransferValueBox', rec_wire):to_value()
+        end)
+        assert(not ok_rec and tostring(err_rec):find('unknown nominal type ww10_legacy_probe.Hidden', 1, true), tostring(err_rec))
+        assert(calls.legacy == 0, 'standalone is_record:to_value invoked nested arm-5 initializer!')
+        local union_wire = bytes_field(2, bytes_field(1, arm5_value_bytes('ww10_legacy_probe')))
+        local ok_uni, err_uni = pcall(function()
+          return tr.TransferValue.is_union('lua.transfer_fixture',
+              'lua.transfer_fixture.TransferValueChoice', union_wire):to_value()
+        end)
+        assert(not ok_uni and tostring(err_uni):find('unknown nominal type ww10_legacy_probe.Hidden', 1, true), tostring(err_uni))
+        assert(calls.legacy == 0, 'standalone is_union:to_value invoked nested arm-5 initializer!')
+        local pb_rec_wire = bytes_field(1, arm5_value_bytes('ww10_pb_probe'))
+        local ok_pb, err_pb = pcall(function()
+          return pb.deserialize(pb_rec_wire,
+              require('titan.reflect').Type.is_named(
+                  require('titan.reflect').NamedType('lua.transfer_fixture.TransferValueBox')))
+        end)
+        assert(not ok_pb and tostring(err_pb):find('unknown nominal type ww10_pb_probe.Hidden', 1, true), tostring(err_pb))
+        assert(calls.standalone_pb == 0, 'standalone protobuf.deserialize invoked nested initializer!')
+        local arr_wire = bytes_field(1, bytes_field(1, arm5_value_bytes('ww10_arr_probe'))) .. '\16\0'
+        local ok_arr = pcall(function()
+          return tr.TransferValue.is_array(arr_wire):to_value()
+        end)
+        assert(not ok_arr and calls.flat_arr == 1, 'flat root Array did not invoke nested loader: ' .. tostring(calls.flat_arr))
+        assert(calls.legacy == 0 and calls.standalone_pb == 0 and calls.flat_arr == 1)
+      end
+      return delta
+    ]], nil,
+      async.TransferValue.is_integer(stage),
+      async.TransferValue.is_string(i64_wrong_wf),
+      async.TransferValue.is_string(dbl_wrong_wf),
+      async.TransferValue.is_string(struct_as_int),
+      async.TransferValue.is_string(dbl_wrong_qual))
+    test.assert(transfer_integer(reg_delta) == 0,
+        "hostile owned C wire grew LUA_REGISTRYINDEX on stage " .. stage)
+  end
+end
+
+function test_lua_independent_transfers_arrays_and_owned_c_arrays(
+    context: test.Context)
+  with_independent_runners(context, check_arrays_and_owned_c_transfer)
+  context:run("standalone_load_policy_and_hostile_owned_wire", function (_: test.Context)
+    check_standalone_load_policy_and_hostile_owned_wire()
+  end)
 end

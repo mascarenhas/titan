@@ -1,0 +1,784 @@
+-- Portable (native & browser) tests for thread.map fan-out/fan-in and the
+-- capacity-1 manual fan-in recipe.
+
+foreign import "stdint.h"
+
+record MapDecodeFail
+  const tag: string
+end
+
+function MapDecodeFail:to_transfer_payload(): string
+  return self.tag
+end
+
+function MapDecodeFail.from_transfer_payload(payload: string): MapDecodeFail
+  if payload == "FAIL_DECODE" then
+    raise "collector decode boom"
+  end
+  return MapDecodeFail(payload)
+end
+
+local function make_adder_closure(delta: integer): function (integer): (integer)
+  return function (base: integer): integer
+    return base + delta
+  end
+end
+
+function test_thread_map_validation_and_empty(_context: test.Context)
+  -- Calling thread.map outside an async Task raises.
+  expect_raises(function ()
+    thread.map(1, {1}, function (x: integer): integer return x end)
+  end)
+
+  runtime_test.run(function ()
+    expect_error(function ()
+      thread.map(0, {1}, function (x: integer): integer return x end)
+    end, "thread.map limit must be positive")
+    expect_error(function ()
+      thread.map(-2, {1}, function (x: integer): integer return x end)
+    end, "thread.map limit must be positive")
+
+    const empty_mut: {integer} = {}
+    const out_mut = thread.map(2, empty_mut, function (x: integer): integer
+      raise "worker must not run on empty input"
+      return x
+    end)
+    test.assert(#out_mut == 0, "empty mutable input should return empty Array")
+
+    const empty_const: const {integer} = {}
+    const out_const = thread.map(2, empty_const, function (x: integer): integer
+      raise "worker must not run on empty const input"
+      return x
+    end)
+    test.assert(#out_const == 0, "empty const input should return empty Array")
+  end)
+end
+
+function test_thread_map_exceeds_channel_capacity_and_order(_context: test.Context)
+  runtime_test.run(function ()
+    -- 40 items > channel capacity under both limit = 1 (cap 2) and limit = 2 (cap 4).
+    const items: {integer} = {}
+    for i = 1, 40 do
+      items[i] = i
+    end
+    const out1 = thread.map(1, items, function (x: integer): integer
+      return x * x + 1
+    end)
+    test.assert(#out1 == 40, "limit=1 map lost elements")
+    for i = 1, 40 do
+      test.assert(out1[i] == i * i + 1, "limit=1 mismatch at index " .. i)
+    end
+
+    const out2 = thread.map(2, items, function (x: integer): integer
+      return x * 3 - 2
+    end)
+    test.assert(#out2 == 40, "limit=2 map lost elements")
+    for i = 1, 40 do
+      test.assert(out2[i] == i * 3 - 2, "limit=2 mismatch at index " .. i)
+    end
+
+    -- Forced out-of-order completion via handshake (no sleeps): job 1 blocks
+    -- until the second worker has already finished job 2, emitted its result,
+    -- and pulled job 3. Original index mapping must still hold on both targets.
+    local release_job1_tx, release_job1_rx = thread.channel<|integer|>(1)
+    defer release_job1_tx:close()
+    defer release_job1_rx:close()
+    const ordered = thread.map(2, {1, 2, 3, 4}, function (x: integer): string
+      if x == 1 then
+        release_job1_rx:receive_result()
+      elseif x == 3 then
+        release_job1_tx:close()
+      end
+      return "item:" .. x
+    end)
+    test.assert(#ordered == 4, "out-of-order map wrong output length")
+    for i = 1, 4 do
+      test.assert(ordered[i] == "item:" .. i, "out-of-order index mismatch at " .. i)
+    end
+  end)
+end
+
+function test_thread_map_holes_nil_returns_booleans_and_const_input(_context: test.Context)
+  runtime_test.run(function ()
+    -- Interior holes in input remain holes in output and are not sent to workers.
+    const holed: {integer} = {}
+    holed[1] = 10
+    holed[3] = 30
+    holed[5] = 50
+    const mapped_holed = thread.map(2, holed, function (x: integer): integer
+      return x * 2
+    end)
+    test.assert(#mapped_holed == 5, "holed map changed outer length")
+    const v1? = mapped_holed[1]
+    const v2? = mapped_holed[2]
+    const v3? = mapped_holed[3]
+    const v4? = mapped_holed[4]
+    const v5? = mapped_holed[5]
+    test.assert(v1 == 20 and v2 == nil and v3 == 60 and v4 == nil and v5 == 100,
+                "holed map failed to preserve interior holes")
+
+    -- Nil-returning worker (R = integer?) produces interior holes and trims trailing nil.
+    const filtered = thread.map(2, {1, 2, 3, 4, 5}, function (x: integer): integer?
+      if x % 2 == 0 then
+        return x * 10
+      end
+      return nil
+    end)
+    test.assert(#filtered == 4, "nil-returning map did not trim trailing nil")
+    const f1? = filtered[1]
+    const f2? = filtered[2]
+    const f3? = filtered[3]
+    const f4? = filtered[4]
+    const f5? = filtered[5]
+    test.assert(f1 == nil and f2 == 20 and f3 == nil and f4 == 40 and f5 == nil,
+                "nil-returning map corrupted holes or values")
+
+    -- const {T} input works directly.
+    const readonly_nums: const {integer} = {7, 8, 9, 10}
+    const doubled = thread.map(2, readonly_nums, function (x: integer): integer
+      return x + 100
+    end)
+    test.assert(#doubled == 4 and doubled[1] == 107 and doubled[4] == 110,
+                "const input map produced wrong values")
+
+    -- false values are real entries, never skipped as nil holes.
+    const flags: {boolean} = {false, true, false, true}
+    const flipped = thread.map(2, flags, function (b: boolean): boolean
+      return not b
+    end)
+    test.assert(#flipped == 4 and flipped[1] == true and flipped[2] == false and
+                flipped[3] == true and flipped[4] == false,
+                "boolean false entries were treated as holes")
+  end)
+end
+
+function test_thread_map_snapshots_items_synchronously_against_mutation(_context: test.Context)
+  runtime_test.run(function ()
+    local gate_tx, gate_rx = thread.channel<|integer|>(1)
+    defer gate_tx:close()
+    defer gate_rx:close()
+    local started_tx, started_rx = thread.channel<|integer|>(1)
+    defer started_tx:close()
+    defer started_rx:close()
+
+    const items: {integer} = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+
+    const mutator = spawn_task(function (): boolean
+      -- Wait until worker 1 has started (meaning thread.map has yielded while
+      -- submitter is still blocked sending later items into cap=2 channel).
+      test.assert(started_rx:receive() == 1)
+      for i = 1, #items do
+        items[i] = 9999
+      end
+      items[5] = nil
+      items[11] = 8888
+      items[12] = 7777
+      gate_tx:close()
+      return true
+    end, "map input mutator")
+
+    const out = thread.map(1, items, function (x: integer): integer
+      if x == 1 then
+        started_tx:send(1)
+        gate_rx:receive_result()
+      end
+      return x * 10
+    end)
+    test.assert(await_task(mutator))
+    test.assert(#out == 10, "concurrent mutation changed output length: " .. #out)
+    for i = 1, 10 do
+      test.assert(out[i] == i * 10, "concurrent mutation affected index " .. i)
+    end
+  end)
+end
+
+function test_thread_map_closures_and_endpoints(_context: test.Context)
+  runtime_test.run(function ()
+    -- Closures as both T and R.
+    const fns: {function (integer): (integer)} = {
+      make_adder_closure(1),
+      make_adder_closure(20),
+      make_adder_closure(300)
+    }
+    const result_fns = thread.map(2, fns,
+      function (fn: function (integer): (integer)): function (integer): (integer)
+        const base = fn(5)
+        return make_adder_closure(base)
+      end)
+    test.assert(#result_fns == 3)
+    test.assert(result_fns[1](10) == 16 and result_fns[2](10) == 35 and result_fns[3](10) == 315,
+                "closure items/results did not round-trip accurately")
+
+    -- Channel endpoints as T and R.
+    local sink_tx, sink_rx = thread.channel<|string|>(4)
+    defer sink_tx:close()
+    defer sink_rx:close()
+    const packets: {JobPacket} = {
+      JobPacket(11, sink_tx),
+      JobPacket(22, sink_tx),
+      JobPacket(33, sink_tx)
+    }
+    const reply_rxs = thread.map(2, packets, function (pkt: JobPacket): thread.Receiver<|integer|>
+      pkt.reply:send("done:" .. pkt.id)
+      local tx, rx = thread.channel<|integer|>(1)
+      tx:send(pkt.id * 2)
+      tx:close()
+      return rx
+    end)
+    sink_tx:close()
+    local notifications = 0
+    for _, _ in sink_rx:incoming() do
+      notifications = notifications + 1
+    end
+    test.assert(notifications == 3, "endpoint T did not deliver all messages")
+    test.assert(#reply_rxs == 3)
+    for i = 1, 3 do
+      const rx = reply_rxs[i]
+      defer rx:close()
+      test.assert(rx:receive() == i * 11 * 2, "endpoint R returned wrong payload at " .. i)
+    end
+  end)
+end
+
+function test_thread_map_worker_error_unblocks_submitter(context: test.Context)
+  context:log("BEGIN expected uncaught async Task diagnostics")
+  runtime_test.run(function ()
+    const items: {integer} = {}
+    for i = 1, 20 do
+      items[i] = i
+    end
+    -- limit=1 (cap=2) with 20 items: submitter blocks on full jobs_tx while
+    -- worker raises on item 2. Must abort and wake submitter cleanly.
+    expect_error(function ()
+      thread.map(1, items, function (x: integer): integer
+        if x == 2 then
+          raise "worker map kaboom"
+        end
+        return x
+      end)
+    end, "worker map kaboom")
+
+    -- limit=2: one worker fails while sibling worker is sleeping.
+    expect_error(function ()
+      thread.map(2, {1, 2, 3, 4, 5, 6}, function (x: integer): integer
+        if x == 1 then
+          timer.sleep(60000)
+        elseif x == 2 then
+          raise "sibling worker kaboom"
+        end
+        return x
+      end)
+    end, "sibling worker kaboom")
+  end)
+  context:log("END expected uncaught async Task diagnostics")
+end
+
+function test_thread_map_submitter_and_startup_failure_wake_workers(_context: test.Context)
+  runtime_test.run(function ()
+    -- Submitter fails mid-slice on an untransferable item while workers wait
+    -- on jobs_rx after processing the earlier items.
+    const mixed: {value} = {1, 2, 3, 4, PrivateNonTransferable(99), 6, 7, 8}
+    expect_error(function ()
+      thread.map(2, mixed, function (item: value): integer
+        return (item as integer) + 1
+      end)
+    end, "record must be public with only public fields")
+
+    -- Pre-start spawn failure (untransferable worker closure capture) retires
+    -- already-started submitter and collector Tasks cleanly.
+    const secret = PrivateNonTransferable(7)
+    expect_error(function ()
+      thread.map(2, {1, 2, 3}, function (x: integer): integer
+        const _ = secret
+        return x
+      end)
+    end, "record must be public with only public fields")
+  end)
+end
+
+function test_thread_map_collector_decode_and_worker_send_failure(context: test.Context)
+  runtime_test.run(function ()
+    -- Real collector-side decode failure: worker results_tx:send SUCCEEDS
+    -- (to_transfer_payload succeeds on worker), and parent collector throws in
+    -- results_rx:incoming() -> from_transfer_payload. Remaining workers blocked
+    -- on full results_tx / jobs_rx must wake and retire cleanly.
+    const items: {integer} = {}
+    for i = 1, 20 do
+      items[i] = i
+    end
+    for limit = 1, 2 do
+      expect_error(function ()
+        thread.map(limit, items, function (x: integer): MapDecodeFail
+          if x == 2 then
+            return MapDecodeFail("FAIL_DECODE")
+          end
+          return MapDecodeFail("ok:" .. x)
+        end)
+      end, "collector decode boom")
+    end
+  end)
+
+  -- Worker-side untransferable return failure (encode fails inside worker).
+  context:log("BEGIN expected uncaught async Task diagnostics")
+  runtime_test.run(function ()
+    expect_error(function ()
+      thread.map(2, {1, 2, 3, 4, 5, 6}, function (x: integer): PrivateNonTransferable
+        return PrivateNonTransferable(x)
+      end)
+    end, "record must be public with only public fields")
+  end)
+  context:log("END expected uncaught async Task diagnostics")
+end
+
+function test_thread_map_worker_self_cancellation(_context: test.Context)
+  runtime_test.run(function ()
+    const items: {integer} = {}
+    for i = 1, 12 do
+      items[i] = i
+    end
+    local caught_reason: async.CancellationReason<|value|>? = nil
+    do
+      thread.map(2, items, function (x: integer): integer
+        if x == 2 then
+          async.running():cancel(async.CancellationReason.simple("worker self stop"))
+          async.checkpoint()
+        end
+        return x
+      end)
+    catch
+      test.assert(error is async.CancellationReason<|value|>,
+                  "expected CancellationReason, got: " .. strings.tostring(error))
+      caught_reason = error as async.CancellationReason<|value|>
+    end
+    test.assert(caught_reason ~= nil and reason_text(caught_reason) == "worker self stop",
+                "worker self-cancellation reason was lost or overwritten")
+  end)
+end
+
+function test_thread_map_external_caller_cancellation_retires_actors(_context: test.Context)
+  runtime_test.run(function ()
+    local started_tx, started_rx = thread.channel<|integer|>(4)
+    defer started_tx:close()
+    defer started_rx:close()
+    local retired_tx, retired_rx = thread.channel<|integer|>(4)
+    defer retired_tx:close()
+    defer retired_rx:close()
+
+    const caller = spawn_task(function (): {integer}
+      return thread.map(2, {1, 2, 3, 4}, function (x: integer): integer
+        defer retired_tx:send(x)
+        started_tx:send(x)
+        timer.sleep(60000)
+        return x
+      end)
+    end, "cancelled map caller")
+
+    -- Wait until both workers are live and suspended inside timer.sleep.
+    test.assert(started_rx:receive() > 0)
+    test.assert(started_rx:receive() > 0)
+
+    const reason = async.CancellationReason<|value|>.simple("caller cancelled map")
+    caller:cancel(reason)
+    const status = async.join(caller)
+    local is_cancelled, actual? = status:has_cancelled()
+    test.assert(is_cancelled and actual ~= nil and reason_text(actual) == "caller cancelled map",
+                "caller Task did not propagate external cancellation reason")
+
+    -- Phase 2 must have retired both workers BEFORE thread.map unwound.
+    local ok1, _? = retired_rx:try_receive()
+    local ok2, _? = retired_rx:try_receive()
+    test.assert(ok1 and ok2, "thread.map unwound before all workers retired")
+  end)
+end
+
+function test_thread_map_caller_cancel_during_phase2_precedes_worker_error(context: test.Context)
+  context:log("BEGIN expected uncaught async Task diagnostics")
+  runtime_test.run(function ()
+    local w1_ready_tx, w1_ready_rx = thread.channel<|integer|>(1)
+    defer w1_ready_tx:close()
+    defer w1_ready_rx:close()
+    local w1_cancel_tx, w1_cancel_rx = thread.channel<|integer|>(1)
+    defer w1_cancel_tx:close()
+    defer w1_cancel_rx:close()
+    local w1_unwound_tx, w1_unwound_rx = thread.channel<|integer|>(1)
+    defer w1_unwound_tx:close()
+    defer w1_unwound_rx:close()
+    local w1_release_tx, w1_release_rx = thread.channel<|integer|>(1)
+    defer w1_release_tx:close()
+    defer w1_release_rx:close()
+
+    local caught_err: value = nil
+    const caller = spawn_task(function (): nil
+      do
+        thread.map(2, {1, 2}, function (x: integer): integer
+          if x == 1 then
+            -- Keep worker 1's event loop alive until the parent closes
+            -- w1_release_tx so caller parks in Phase 2 await_cleanup after
+            -- worker 2 fails and aborts the map.
+            async.run<|nil, value|>(function (): nil
+              w1_release_rx:receive_result()
+              return nil
+            end)
+            defer w1_unwound_tx:try_send(1)
+            w1_ready_tx:send(1)
+            w1_cancel_rx:receive_result()
+            return 1
+          end
+          test.assert(w1_ready_rx:receive() == 1)
+          raise "worker two failure"
+          return 2
+        end)
+      catch
+        caught_err = error
+      end
+      return nil
+    end, "phase2 cancelled map caller")
+
+    -- Wait until worker 2 failed, abort_map ran, and worker 1's root Task
+    -- unwound while its sibling Task still holds worker 1 alive.
+    test.assert(w1_unwound_rx:receive() == 1)
+    wait_until_waiting(caller)
+
+    -- Cancel caller while it is parked in cancellation-insensitive Phase 2,
+    -- then release worker 1 so retirement finishes.
+    caller:cancel(async.CancellationReason.simple("phase2 caller cancel"))
+    w1_release_tx:close()
+    async.join(caller)
+
+    test.assert(caught_err is async.CancellationReason<|value|>,
+                "expected caller CancellationReason in catch, got: " .. strings.tostring(caught_err))
+    test.assert(reason_text(caught_err as async.CancellationReason<|value|>) == "phase2 caller cancel",
+                "phase2 caller cancellation lost precedence to worker error")
+  end)
+  context:log("END expected uncaught async Task diagnostics")
+end
+
+local function run_manual_capacity_one_recipe(
+    item_count: integer,
+    fail_worker_on: integer?,
+    fail_collector_on: integer?,
+    fail_producer_on: integer?): integer
+  local jobs_tx, jobs_rx = thread.channel<|integer|>(1)
+  defer jobs_tx:close()
+  defer jobs_rx:close()
+  local results_tx, results_rx = thread.channel<|integer|>(1)
+  defer results_tx:close()
+  defer results_rx:close()
+
+  const collector = spawn_task(function (): integer
+    defer results_rx:close()
+    local total = 0
+    local seen = 0
+    for _, val in results_rx:incoming() do
+      seen = seen + 1
+      if fail_collector_on ~= nil and seen == fail_collector_on then
+        raise "recipe collector boom"
+      end
+      total = total + val
+    end
+    return total
+  end, "recipe collector")
+
+  const pool = thread.group(2, true)
+  for _ = 1, 2 do
+    pool:spawn_two(function (in_rx: thread.Receiver<|integer|>,
+                             out_tx: thread.Sender<|integer|>)
+      for _, job in in_rx:incoming() do
+        if fail_worker_on ~= nil and job == fail_worker_on then
+          raise "recipe worker boom"
+        end
+        out_tx:send(job * 10)
+      end
+    catch
+      in_rx:close()
+      raise
+    end, jobs_rx, results_tx)
+  end
+
+  const producer = spawn_task(function (): nil
+    defer jobs_tx:close()
+    for i = 1, item_count do
+      if fail_producer_on ~= nil and i == fail_producer_on then
+        raise "recipe producer boom"
+      end
+      jobs_tx:send(i)
+    end
+    return nil
+  end, "recipe producer")
+
+  const errs = pool:wait()
+  results_tx:close()
+  const prod_status = async.join(producer)
+  const col_status = async.join(collector)
+
+  case col_status
+  when failed(err) then raise err.error, err.traceback
+  when cancelled(reason) then raise reason
+  else
+  end
+  if #errs > 0 then
+    raise errs[1].error, errs[1].traceback
+  end
+  case prod_status
+  when failed(err) then raise err.error, err.traceback
+  when cancelled(reason) then raise reason
+  else
+  end
+  case col_status
+  when succeeded(total) then return total
+  else raise "collector did not finish"
+  end
+end
+
+function test_thread_manual_capacity_one_fanin_recipe(context: test.Context)
+  -- Happy path: capacity-1 channels over 6 items without deadlock.
+  runtime_test.run(function ()
+    const total = run_manual_capacity_one_recipe(6, nil, nil, nil)
+    test.assert(total == 210, "manual capacity-1 fan-in recipe wrong sum: " .. total)
+  end)
+
+  context:log("BEGIN expected uncaught async Task diagnostics")
+  -- Collector-failure path: collector failure wins over induced worker/producer channel-closed errors.
+  runtime_test.run(function ()
+    local caught: value = nil
+    do
+      run_manual_capacity_one_recipe(10, nil, 1, nil)
+    catch
+      caught = error
+    end
+    test.assert(caught == "recipe collector boom",
+                "expected collector failure precedence, got: " .. strings.tostring(caught))
+  end)
+
+  -- Worker-failure path: worker failure wins over induced producer channel-closed error.
+  runtime_test.run(function ()
+    local caught: value = nil
+    do
+      run_manual_capacity_one_recipe(10, 2, nil, nil)
+    catch
+      caught = error
+    end
+    test.assert(caught == "recipe worker boom",
+                "expected worker failure precedence, got: " .. strings.tostring(caught))
+  end)
+
+  -- Producer-failure path: producer failure propagates cleanly after workers drain.
+  runtime_test.run(function ()
+    local caught: value = nil
+    do
+      run_manual_capacity_one_recipe(10, nil, nil, 3)
+    catch
+      caught = error
+    end
+    test.assert(caught == "recipe producer boom",
+                "expected producer failure precedence, got: " .. strings.tostring(caught))
+  end)
+  context:log("END expected uncaught async Task diagnostics")
+end
+
+function test_thread_channel_bulk_titan_and_owned_arrays(_context: test.Context)
+  runtime_test.run(function ()
+    -- 1. Dense, holed, and const Titan {integer} / {float} channels across threads.
+    const int_tx, int_rx = thread.channel<|{integer}|>(2)
+    defer int_tx:close()
+    defer int_rx:close()
+    const cint_tx, cint_rx = thread.channel<|const {integer}|>(1)
+    defer cint_tx:close()
+    defer cint_rx:close()
+    const flt_tx, flt_rx = thread.channel<|{float}|>(1)
+    defer flt_tx:close()
+    defer flt_rx:close()
+
+    const dense_in: {integer} = {}
+    for i = 1, 256 do
+      dense_in[i] = (i * 17) - 1000
+    end
+    const holed_in: {integer} = { 10, 20, 30, 40 }
+    holed_in[2] = nil
+    const flt_in: {float} = {}
+    for i = 1, 128 do
+      flt_in[i] = (i == 1) and -0.0 or (i * 1.25)
+    end
+
+    const worker = thread.spawn_three(
+        function (irx: thread.Receiver<|{integer}|>,
+                  ctx: thread.Sender<|const {integer}|>,
+                  frx: thread.Receiver<|{float}|>): {float}
+          const got_dense = irx:receive()
+          const got_holed = irx:receive()
+          if #got_dense ~= 256 or #got_holed ~= 4 or got_holed[2] ~= nil or got_holed[4] ~= 40 then
+            raise "unexpected {integer} channel payload"
+          end
+          const out_c: {integer} = {}
+          for i = 1, #got_dense do
+            out_c[i] = got_dense[i] + 3
+          end
+          ctx:send(out_c as const {integer})
+
+          const got_flt = frx:receive()
+          if #got_flt ~= 128 or got_flt[1] ~= 0.0 or (1.0 / got_flt[1]) >= 0.0 then
+            raise "lost -0.0 in {float} channel payload"
+          end
+          got_flt[128] = -0.0
+          return got_flt
+        end, int_rx, cint_tx, flt_rx)
+
+    int_tx:send(dense_in)
+    int_tx:send(holed_in)
+    flt_tx:send(flt_in)
+
+    const frozen_back = cint_rx:receive()
+    test.assert(#frozen_back == 256 and frozen_back[1] == -980 and frozen_back[256] == 3355,
+                "const {integer} channel round-trip mismatch")
+    const flt_back = await_task(worker:task())
+    test.assert(#flt_back == 128 and (1.0 / flt_back[128]) < 0.0 and flt_back[4] == 5.0,
+                "{float} worker return mismatch")
+
+    -- 2. Owned C primitive arrays (`owned int64_t[]` typedef + `owned double[]` builtin) across threads.
+    const i64_tx, i64_rx = thread.channel<|owned int64_t[]|>(1)
+    defer i64_tx:close()
+    defer i64_rx:close()
+    const dbl_tx, dbl_rx = thread.channel<|owned double[]|>(1)
+    defer dbl_tx:close()
+    defer dbl_rx:close()
+
+    const i64_buf: owned int64_t[] = foreign int64_t.new_array(128)
+    for i = 0, 127 do
+      if i == 0 then
+        i64_buf[i] = 9223372036854775807
+      elseif i == 1 then
+        i64_buf[i] = -9223372036854775807 - 1
+      else
+        i64_buf[i] = (i * 1000003) as foreign int64_t
+      end
+    end
+    const dbl_buf: owned double[] = foreign double.new_array(64)
+    for i = 0, 63 do
+      dbl_buf[i] = (i == 0) and -0.0 or (i * 0.5)
+    end
+
+    const owned_worker = thread.spawn_two(
+        function (rx_i64: thread.Receiver<|owned int64_t[]|>,
+                  rx_dbl: thread.Receiver<|owned double[]|>): (owned double[])
+          const b64 = rx_i64:receive()
+          if #b64 ~= 128 or (b64[0] as integer) ~= 9223372036854775807
+              or (b64[1] as integer) ~= (-9223372036854775807 - 1) then
+            raise "owned int64_t[] channel mismatch"
+          end
+          -- Mutate worker copy to verify zero aliasing with sender storage.
+          b64[2] = -77
+          const bd = rx_dbl:receive()
+          if #bd ~= 64 or (1.0 / (bd[0] as float)) >= 0.0 then
+            raise "owned double[] channel mismatch"
+          end
+          const reply: owned double[] = foreign double.new_array(64)
+          for i = 0, 63 do
+            reply[i] = (bd[i] as float) * 2.0
+          end
+          return reply
+        end, i64_rx, dbl_rx)
+
+    i64_tx:send(i64_buf)
+    dbl_tx:send(dbl_buf)
+    const dbl_reply = await_task(owned_worker:task())
+    test.assert((i64_buf[2] as integer) == 2000006, "sender owned int64_t[] was mutated across threads")
+    test.assert(#dbl_reply == 64 and (1.0 / (dbl_reply[0] as float)) < 0.0
+                and (dbl_reply[63] as float) == 63.0,
+                "owned double[] worker return mismatch")
+  end)
+end
+
+function test_thread_map_bulk_arrays_and_owned_buffers(_context: test.Context)
+  runtime_test.run(function ()
+    -- 1. thread.map over bulk {integer} slices returning bulk {integer} prefix sums.
+    const chunks: {{integer}} = {}
+    for c = 1, 8 do
+      const row: {integer} = {}
+      for j = 1, 96 do
+        row[j] = c * 100 + j
+      end
+      chunks[c] = row
+    end
+    const prefix_rows = thread.map(2, chunks, function (row: {integer}): {integer}
+      const out: {integer} = {}
+      local acc = 0
+      for j = 1, #row do
+        acc = acc + row[j]
+        out[j] = acc
+      end
+      return out
+    end)
+    test.assert(#prefix_rows == 8, "thread.map bulk {integer} count mismatch")
+    for c = 1, 8 do
+      const row = prefix_rows[c]
+      const expected_last = (c * 100 * 96) + ((96 * 97) // 2)
+      test.assert(#row == 96 and row[1] == (c * 100 + 1) and row[96] == expected_last,
+                  "thread.map bulk {integer} sum mismatch at chunk " .. c)
+    end
+
+    -- 2. thread.map over owned double[] buffers returning owned int64_t[] buffers.
+    const owned_inputs: {owned double[]} = {}
+    for c = 1, 6 do
+      const buf: owned double[] = foreign double.new_array(48)
+      for j = 0, 47 do
+        buf[j] = (c * 10 + j) * 0.25
+      end
+      owned_inputs[c] = buf
+    end
+    const owned_outputs = thread.map(2, owned_inputs,
+        function (buf: owned double[]): owned int64_t[]
+          const n = #buf
+          const res: owned int64_t[] = foreign int64_t.new_array(n)
+          for j = 0, n - 1 do
+            res[j] = ((buf[j] as float) * 4.0) as integer
+          end
+          return res
+        end)
+    test.assert(#owned_outputs == 6, "thread.map owned buffer output count mismatch")
+    for c = 1, 6 do
+      const res = owned_outputs[c]
+      test.assert(#res == 48 and (res[0] as integer) == (c * 10)
+                  and (res[47] as integer) == (c * 10 + 47),
+                  "thread.map owned int64_t[] output mismatch at chunk " .. c)
+    end
+  end)
+end
+
+function test_thread_worker_captured_closure_was_policy(_context: test.Context)
+  runtime_test.run(function ()
+    -- Spawn a real worker (native OS thread / browser Web Worker) whose entry closure
+    -- captures an interleaved mix of raw values, owned arrays, endpoints, and explicit
+    -- TransferValue wrappers so `was_policy` ({boolean} = {false, true, false, true, false})
+    -- traverses packed wire encoding, TWP\x02 cross-worker validation, and worker decode.
+    const raw_scale = 7
+    const wrapped_nums = transfer.TransferValue.from_value({ 10, 20, 30 } as const {integer})
+    const raw_owned: owned int64_t[] = foreign int64_t.new_array(3)
+    raw_owned[0] = 4
+    raw_owned[1] = 5
+    raw_owned[2] = 6
+    const wrapped_label = transfer.TransferValue.from_value("ok")
+    const reply_tx, reply_rx = thread.channel<|string|>(1)
+    defer reply_tx:close()
+    defer reply_rx:close()
+
+    const worker = thread.spawn(function (): integer
+      const nums: const {integer} = wrapped_nums:to_value()
+      const label: string = wrapped_label:to_value()
+      local sum = 0
+      for i = 1, #nums do
+        sum = sum + nums[i]
+      end
+      for i = 0, #raw_owned - 1 do
+        sum = sum + (raw_owned[i] as integer)
+      end
+      const total = sum * raw_scale
+      reply_tx:send(label .. ":" .. total)
+      return total
+    end)
+
+    const msg = reply_rx:receive()
+    const ret = await_task(worker:task())
+    test.assert(msg == "ok:525" and ret == 525,
+                "captured worker closure with mixed was_policy produced: " .. msg .. " / " .. ret)
+  end)
+end

@@ -60,6 +60,17 @@ TITAN_RUNTIME_FUNC void titan_module_preload(lua_State *L, const char *name,
 ** Titan-owned state calls it after opening the Lua libraries. Implemented in
 ** titan_path.c; preserves the entry top. */
 TITAN_RUNTIME_FUNC void titan_install_searcher(lua_State *L);
+/* Share one refcounted libbacktrace snapshot holder across a Lua state and the
+** independent states / worker threads it spawns via titan.lua. All helpers
+** preserve the entry stack top; non-libbacktrace targets treat them as no-ops.
+** titan_backtrace_snapshot_info is a diagnostic quiescent-state observer:
+** generation and snapshot_id are read as independent atomic loads (not an
+** atomic pair under concurrent invalidation), and snapshot_id is an opaque
+** identity token valid only while the holder remains live. */
+TITAN_RUNTIME_FUNC void *titan_backtrace_shared_handle(lua_State *L);
+TITAN_RUNTIME_FUNC void titan_backtrace_inherit(lua_State *L, void *shared);
+TITAN_RUNTIME_FUNC int titan_backtrace_snapshot_info(lua_State *L,
+    lua_Integer *generation, lua_Integer *snapshot_id);
 #if defined(TITAN_TARGET_BROWSER)
 /* Replace io.tmpfile and os.tmpname, which the browser's stock Lua cannot
 ** provide, with versions that create files under /tmp. Every browser Lua
@@ -68,8 +79,10 @@ TITAN_RUNTIME_FUNC void titan_install_searcher(lua_State *L);
 TITAN_RUNTIME_FUNC void titan_browser_install_tmp_io(lua_State *L);
 #endif
 
-/* Allocation-free monotonic wall-clock nanoseconds for titan.test.
-** Returns -1 when the platform clock fails or exceeds lua_Integer range. */
+/* Allocation-free monotonic clock in nanoseconds for titan.timer and
+** titan.test. Returns -1 when the platform clock fails or exceeds
+** lua_Integer range. */
+TITAN_RUNTIME_FUNC lua_Integer titan_monotonic_ns(void);
 TITAN_RUNTIME_FUNC lua_Integer titan_test_monotonic_ns(void);
 
 /*

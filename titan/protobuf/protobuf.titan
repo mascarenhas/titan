@@ -65,7 +65,82 @@ local dynamic_integer = reflect.Type.is_integer()
 local dynamic_float = reflect.Type.is_float()
 local dynamic_string = reflect.Type.is_string()
 local dynamic_constness = reflect.ArrayTypeConstness.is_maybe_const()
+local value_array_holder: {value} = {}
 
+local record OwnedCTypedefHop
+  const name: string
+  const quals: const {string}
+  const origin: string
+end
+
+local record OwnedCArrayMeta
+  const builtin: string
+  const typedefs: const {OwnedCTypedefHop}
+  const wire_family: integer
+  const is_signed: boolean
+  const is_bool: boolean
+  const bits: integer
+  const elem_size: integer
+  const spelling: string
+end
+
+
+-- Single canonical non-inline heap grower owned by titan.protobuf.
+-- Any buffer with grow == nil (fixed) or grow == protobuf_canonical_heap_grow
+-- is provably non-reentrant across translation units and DSOs; decorating
+-- buf.grow breaks pointer equality regardless of buf.context.
+local foreign function protobuf_canonical_heap_grow(
+    buf: *titan_protobuf_buffer, min_capacity: size_t): int
+  return ffi.titan_protobuf_heap_grow(buf, min_capacity)
+end
+
+local foreign function is_trusted_buffer_raw(
+    buf: const *titan_protobuf_buffer,
+    canonical: titan_protobuf_grow_fn): int
+  if buf == nil then return 1 end
+  if buf.grow == nil then return 1 end
+  if buf.grow == canonical then return 1 end
+  return 0
+end
+local foreign function buffer_grow_changed(
+    buf: const *titan_protobuf_buffer,
+    saved: titan_protobuf_grow_fn): int
+  if buf == nil then return 0 end
+  if buf.grow ~= saved then return 1 end
+  return 0
+end
+
+local function is_trusted_buffer(buf: foreign const *titan_protobuf_buffer): boolean
+  return is_trusted_buffer_raw(buf, protobuf_canonical_heap_grow) ~= 0
+end
+
+--- Initialize a heap-backed buffer with titan.protobuf's canonical heap grower.
+-- Always initializes `buf` to a defined empty heap-buffer state (`data = nil`,
+-- `length = 0`, `capacity = 0`, `context = nil`) before validating or reserving
+-- `prefix_size`, so a `false` return leaves `buf` safe for cleanup with zero
+-- allocation.
+-- @param buf Pointer to an uninitialized titan_protobuf_buffer.
+-- @param prefix_size Leading zeroed bytes to reserve before payload bytes.
+-- @return True on success, false if `prefix_size` is negative, unrepresentable
+--   as `size_t` on the current target, or cannot be reserved.
+-- @usage standard-library-protobuf.md#api
+function init_heap_buffer(buf: foreign *void, prefix_size: integer): boolean
+  const pbuf = buf as foreign *titan_protobuf_buffer
+  ffi.titan_protobuf_buf_init(pbuf, nil, 0, 0, nil, protobuf_canonical_heap_grow)
+  if prefix_size < 0 then return false end
+  const size_bytes: integer = foreign size_t.sizeof
+  if size_bytes < 8 then
+    const max_size = (1 << (size_bytes * 8)) - 1
+    if prefix_size > max_size then return false end
+  end
+  if prefix_size > 0 then
+    const ps = prefix_size as foreign size_t
+    if ffi.titan_protobuf_buf_reserve(pbuf, ps) == 0 then return false end
+    ffi.memset(pbuf.data, 0, ps)
+    pbuf.length = ps
+  end
+  return true
+end
 -- Transfer installs the packet-scope resolver exactly once. Protobuf never
 -- imports the transport, and an unresolved or direction-mismatched execution
 -- yields no context, so a standalone protobuf call carries no authority.
@@ -297,6 +372,291 @@ local function check_integer(number: integer, spelling: string,
   end
 end
 
+local function scalar_array_kind(element: reflect.Type): integer
+  local current = resolve_type(element)
+  while true do
+    case current
+    when is_option(base) then current = resolve_type(base)
+    else break
+    end
+  end
+  case current
+  when is_value() then return 0
+  when is_boolean() then return 1
+  when is_integer() then return 2
+  when is_float() then return 3
+  else return -1
+  end
+end
+
+local function array_constness_code(constness: reflect.ArrayTypeConstness): integer
+  case constness
+  when is_const() then return 1
+  when is_maybe_const() then return 2
+  else return 0
+  end
+end
+
+local function c_scalar_wire_info(element: reflect.Type):
+    (integer, boolean, boolean, integer, string)
+  const resolved = resolve_type(element)
+  case resolved
+  when is_foreign_integer{spelling, is_signed, bits} then
+    if bits < 1 or bits > 64 then return 0, false, false, 0, "" end
+    const is_bool = spelling == "_Bool" or spelling == "bool"
+    const wf = (is_signed or spelling == "char") and 1 or 2
+    return wf, is_signed, is_bool, bits, spelling
+  when is_foreign_float(spelling) then
+    if spelling == "float" then return 3, true, false, 32, "float" end
+    if spelling == "double" then return 4, true, false, 64, "double" end
+    return 0, false, false, 0, ""
+  else return 0, false, false, 0, ""
+  end
+end
+
+local function check_decoded_c_integer(raw_bits: integer, wire_family: integer,
+    spelling: string, dst_signed: boolean, dst_bits: integer): integer
+  if dst_bits < 1 or dst_bits > 64 then
+    raise "protobuf: unsupported foreign integer width"
+  end
+  const is_bool = spelling == "_Bool" or spelling == "bool"
+  if wire_family == 1 then
+    const val = unzigzag(raw_bits)
+    if is_bool then
+      if val ~= 0 and val ~= 1 then raise "protobuf: foreign boolean out of range" end
+      return val
+    end
+    if dst_signed then
+      if dst_bits < 64 then
+        const max_v = (1 << (dst_bits - 1)) - 1
+        if val < -max_v - 1 or val > max_v then
+          raise "protobuf: signed integer out of range"
+        end
+      end
+      return val
+    else
+      if val < 0 then raise "protobuf: unsigned integer out of range" end
+      if dst_bits < 64 and val > (1 << dst_bits) - 1 then
+        raise "protobuf: unsigned integer out of range"
+      end
+      return val
+    end
+  else
+    if is_bool then
+      if raw_bits ~= 0 and raw_bits ~= 1 then raise "protobuf: foreign boolean out of range" end
+      return raw_bits
+    end
+    if dst_signed then
+      if raw_bits < 0 then raise "protobuf: signed integer out of range" end
+      if dst_bits < 64 then
+        const max_v = (1 << (dst_bits - 1)) - 1
+        if raw_bits > max_v then raise "protobuf: signed integer out of range" end
+      end
+      return raw_bits
+    else
+      if dst_bits < 64 then
+        if raw_bits < 0 or raw_bits > (1 << dst_bits) - 1 then
+          raise "protobuf: unsigned integer out of range"
+        end
+      end
+      return raw_bits
+    end
+  end
+end
+
+local function is_standard_fixed_alias(name: string): boolean
+  return name == "int8_t" or name == "int16_t" or name == "int32_t" or name == "int64_t"
+      or name == "uint8_t" or name == "uint16_t" or name == "uint32_t" or name == "uint64_t"
+      or name == "size_t" or name == "ptrdiff_t" or name == "intptr_t" or name == "uintptr_t"
+end
+
+local function has_no_nul(text: string): boolean
+  const bytes = text as foreign const *uint8_t
+  for i = 0, #text - 1 do
+    if bytes[i] == 0 then return false end
+  end
+  return true
+end
+
+local function is_c_identifier(name: string): boolean
+  if #name < 1 or #name > 255 then return false end
+  const bytes = name as foreign const *uint8_t
+  const first: integer = bytes[0]
+  if not ((first >= 65 and first <= 90) or (first >= 97 and first <= 122) or first == 95) then
+    return false
+  end
+  for i = 1, #name - 1 do
+    const b: integer = bytes[i]
+    if not ((b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        or (b >= 48 and b <= 57) or b == 95) then
+      return false
+    end
+  end
+  return true
+end
+
+local function quals_bitmask(quals: const {string}): integer
+  local mask = 0
+  for i = 1, #quals do
+    const q = quals[i]
+    local bit = 0
+    if q == "const" then bit = 1
+    elseif q == "restrict" then bit = 2
+    elseif q == "volatile" then bit = 4
+    else return -1 end
+    if (mask & bit) ~= 0 then return -1 end
+    mask = mask | bit
+  end
+  return mask
+end
+
+-- Classify a declared owned C element `reflect.Type` (deriving element size
+-- from the type descriptor). Used for static declarations and fixed arrays;
+-- destination metatables MUST go through `classify_owned_mt_meta`, which
+-- requires an authoritative positive `TITAN_MT_PAYLOAD`.
+local function classify_owned_elem_type_decl(element: reflect.Type): OwnedCArrayMeta?
+  local cur = element
+  const hops: {OwnedCTypedefHop} = {}
+  local stopped = false
+  local resolved_leaf = false
+  for _ = 1, 128 do
+    case cur
+    when is_foreign_named(named) then
+      cur = named:resolve()
+    when is_foreign_typedef{name, target_descriptor, quals, origin} then
+      if quals_bitmask(quals) < 0 then return nil end
+      if not stopped then
+        hops[#hops + 1] = OwnedCTypedefHop(name, quals, origin or "")
+        if is_standard_fixed_alias(name) then stopped = true end
+      end
+      cur = target_descriptor
+    else
+      resolved_leaf = true
+      break
+    end
+  end
+  if not resolved_leaf then return nil end
+  case cur
+  when is_foreign_integer{spelling, is_signed, bits} then
+    if bits < 1 or bits > 64 then return nil end
+    const is_bool = spelling == "_Bool" or spelling == "bool"
+    const char_bits: integer = ffi.CHAR_BIT
+    local elem_size = 0
+    if is_bool then
+      const bool_size: integer = foreign bool.sizeof
+      elem_size = bool_size
+      if bits ~= 1 and bits ~= bool_size * char_bits then return nil end
+    else
+      if (bits % char_bits) ~= 0 then return nil end
+      const derived = bits // char_bits
+      if derived ~= 1 and derived ~= 2 and derived ~= 4 and derived ~= 8 then return nil end
+      elem_size = derived
+    end
+    const wf = (is_signed or spelling == "char") and 1 or 2
+    const builtin = (#hops == 0) and (is_bool and "bool" or spelling) or ""
+    return OwnedCArrayMeta(builtin, hops as const {OwnedCTypedefHop},
+        wf, is_signed, is_bool, bits, elem_size, spelling)
+  when is_foreign_float(spelling) then
+    local wf = 0
+    local bits = 0
+    local elem_size = 0
+    if spelling == "float" then wf = 3; bits = 32; elem_size = 4
+    elseif spelling == "double" then wf = 4; bits = 64; elem_size = 8
+    else return nil end
+    const builtin = (#hops == 0) and spelling or ""
+    return OwnedCArrayMeta(builtin, hops as const {OwnedCTypedefHop},
+        wf, true, false, bits, elem_size, spelling)
+  else return nil
+  end
+end
+
+-- Resolve a live or destination owned C metatable together with its hydrated
+-- element descriptor. Rejects absent, non-integer, nonpositive, or disagreeing
+-- `TITAN_MT_PAYLOAD` (never substituting an inferred size).
+local function classify_owned_mt_meta(
+    mt: foreign *Table, elem_desc: reflect.Type): OwnedCArrayMeta?
+  const elem_size: integer = ffi.titan_owned_mt_elem_size(mt)
+  if elem_size <= 0 then return nil end
+  const meta? = classify_owned_elem_type_decl(elem_desc)
+  if meta == nil or meta.elem_size ~= elem_size then return nil end
+  return meta
+end
+
+local function owned_meta_exact_match(a: OwnedCArrayMeta, b: OwnedCArrayMeta): boolean
+  if a.builtin ~= b.builtin or #a.typedefs ~= #b.typedefs then return false end
+  for i = 1, #a.typedefs do
+    const ah = a.typedefs[i]
+    const bh = b.typedefs[i]
+    if ah.name ~= bh.name or ah.origin ~= bh.origin
+        or quals_bitmask(ah.quals) ~= quals_bitmask(bh.quals) then
+      return false
+    end
+  end
+  if a.wire_family ~= b.wire_family or a.is_signed ~= b.is_signed
+      or a.is_bool ~= b.is_bool or a.elem_size ~= b.elem_size then
+    return false
+  end
+  if not a.is_bool then
+    if a.bits ~= b.bits or a.spelling ~= b.spelling then return false end
+  end
+  return true
+end
+
+local function fill_c_profile(prof: foreign *TitanCodecCProfile,
+    wire_family: integer, meta: OwnedCArrayMeta)
+  prof.wire_family = wire_family as foreign int
+  prof.is_signed = (meta.is_signed and 1 or 0) as foreign int
+  prof.is_bool = (meta.is_bool and 1 or 0) as foreign int
+  prof.bits = meta.bits as foreign int
+  prof.elem_size = meta.elem_size as foreign size_t
+end
+
+local function inspect_owned_candidate(candidate: value, expected_err: string,
+    unsupported_err: string): (foreign *Table, OwnedCArrayMeta, foreign const *uint8_t, foreign size_t)
+  local raw: foreign TValue = candidate
+  const mt = ffi.titan_owned_udata_metatable(raw)
+  if mt == nil then raise expected_err end
+  local elem_desc: reflect.Type? = nil
+  case reflect.inspect(candidate)
+  when is_owned_foreign_array{arr_t = type} then elem_desc = arr_t.elem_descriptor
+  else raise unsupported_err
+  end
+  const meta? = classify_owned_mt_meta(mt, elem_desc)
+  if meta == nil then raise unsupported_err end
+  local src_ptr: foreign const *uint8_t = nil
+  local count: foreign size_t = 0
+  local byte_len: foreign size_t = 0
+  if ffi.titan_owned_udata_info(raw, src_ptr, count, byte_len) == 0
+      or count > byte_len / (meta.elem_size as foreign size_t) then
+    raise "protobuf: invalid owned foreign array"
+  end
+  return mt, meta, src_ptr, count
+end
+
+local function encode_owned_c_type_info_to_buf(
+    buf: foreign *titan_protobuf_buffer, mt: foreign *Table, meta: OwnedCArrayMeta)
+  if meta.builtin ~= "" then
+    write_bytes(buf, 1, "")
+    write_bytes(buf, 2, meta.builtin)
+  else
+    const mod_ptr = ffi.titan_owned_mt_module_name(mt)
+    if mod_ptr == nil then raise "protobuf: owned foreign array has no declaring module" end
+    write_bytes(buf, 1, mod_ptr as string)
+    for i = 1, #meta.typedefs do
+      const hop = meta.typedefs[i]
+      const tmark = begin_nested(buf, 3)
+      write_bytes(buf, 1, hop.name)
+      for q = 1, #hop.quals do
+        write_bytes(buf, 2, hop.quals[q])
+      end
+      write_bytes(buf, 3, hop.origin)
+      end_nested(buf, tmark)
+    end
+  end
+  write_key(buf, 4, 0)
+  write_varint(buf, meta.wire_family)
+end
+
 local function make_key(number: integer, wire: integer): integer
   if number < 1 or number > 536870911 then raise "protobuf: too many fields" end
   return (number << 3) | wire
@@ -499,7 +859,11 @@ local function encode_resource_field(buf: foreign *titan_protobuf_buffer,
   if identity == nil then raise "protobuf: expected a record" end
   if identity ~= codec.identity then raise "protobuf: record type mismatch" end
   if codec_trace ~= nil then return end
+  const saved_grow = buf.grow
   const index = codec.encode(context, candidate)
+  if buffer_grow_changed(buf, saved_grow) ~= 0 then
+    raise "protobuf: buffer grow callback changed during encode"
+  end
   write_key(buf, number, 2)
   write_varint(buf, 4)
   if write_resource_index(buf as foreign *void, index as foreign unsigned int) == 0 then
@@ -612,36 +976,9 @@ catch
   raise
 end
 
---- Append a nominal root with its generated codec.
--- The generated encoder writes exactly the reflective encoder's bytes and raises
--- its errors; a nil `context` resolves the current execution's encode scope only
--- if a field needs it, as the reflective root does.
--- @param buf Pointer to an initialized titan_protobuf_buffer.
--- @param codec Handle returned by find_generated_codec for this candidate.
--- @param candidate The exact nominal instance the handle was found for.
--- @param context Packet scope to carry, or nil.
--- @return False, appending nothing, when `codec` is not this candidate's codec.
--- @usage standard-library-protobuf.md#generated-codecs
-function serialize_generated_to_buffer(buf: foreign *void, codec: foreign const *void,
-    candidate: value, context: value): boolean
-  local raw: foreign TValue = candidate
-  local resources: foreign TValue = resource_codecs as value
-  const bound = ffi.titan_codec_find(L, resources, raw)
-  if codec == nil or bound ~= codec as foreign const *TitanTransferCodec then return false end
-  encode_generated_root(buf, bound, candidate, context)
-  return true
-end
-
-local function serialize_generated(buf: foreign *void, candidate: value,
-    context: value): boolean
-  const codec = find_generated_codec(candidate)
-  if codec == nil then return false end
-  encode_generated_root(buf, codec as foreign const *TitanTransferCodec, candidate, context)
-  return true
-end
-
 -- Reflective roots. Encoder retains the visibility, cycle, depth, hook,
--- resource, and size guards for everything a generated codec declined.
+-- resource, GC-rooting (including across custom buf->grow callbacks), and size
+-- guards for everything a generated codec declined.
 local function encode_record_root(
     buf: foreign *void, candidate: reflect.RecordValue, context: value)
   const pbuf = buf as foreign *titan_protobuf_buffer
@@ -668,6 +1005,49 @@ catch
   const located? = locate_encoding(error, candidate.value, nil, context, false)
   if located ~= nil then raise located, traceback end
   raise
+end
+
+--- Append a nominal root with its generated codec.
+-- The generated encoder writes exactly the reflective encoder's bytes and raises
+-- its errors; a nil `context` resolves the current execution's encode scope only
+-- if a field needs it, as the reflective root does. Caller-supplied custom
+-- grow callbacks route through the ownership-safe reflective encoder while
+-- ordinary heap and fixed buffers run the generated codec directly.
+-- @param buf Pointer to an initialized titan_protobuf_buffer.
+-- @param codec Handle returned by find_generated_codec for this candidate.
+-- @param candidate The exact nominal instance the handle was found for.
+-- @param context Packet scope to carry, or nil.
+-- @return False, appending nothing, when `codec` is not this candidate's codec.
+-- @usage standard-library-protobuf.md#generated-codecs
+function serialize_generated_to_buffer(buf: foreign *void, codec: foreign const *void,
+    candidate: value, context: value): boolean
+  local raw: foreign TValue = candidate
+  local resources: foreign TValue = resource_codecs as value
+  const bound = ffi.titan_codec_find(L, resources, raw)
+  if codec == nil or bound ~= codec as foreign const *TitanTransferCodec then return false end
+  if not is_trusted_buffer(buf as foreign const *titan_protobuf_buffer) then
+    case reflect.inspect(candidate)
+    when is_record(record_value) then
+      encode_record_root(buf, record_value, context)
+    when is_union(union_value) then
+      encode_union_root(buf, union_value, context)
+    else return false
+    end
+    return true
+  end
+  encode_generated_root(buf, bound, candidate, context)
+  return true
+end
+
+local function serialize_generated(buf: foreign *void, candidate: value,
+    context: value): boolean
+  if not is_trusted_buffer(buf as foreign const *titan_protobuf_buffer) then
+    return false
+  end
+  const codec = find_generated_codec(candidate)
+  if codec == nil then return false end
+  encode_generated_root(buf, codec as foreign const *TitanTransferCodec, candidate, context)
+  return true
 end
 
 -- Internal compiled transfer entries. Callers supply the already inspected
@@ -705,7 +1085,7 @@ end
 -- @usage standard-library-protobuf.md#api
 function serialize(candidate: value): string
   const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  init_heap_buffer(buf as foreign *void, 0)
   defer ffi.titan_protobuf_buf_free_heap(buf)
   serialize_to_buffer(buf as foreign *void, candidate)
   return buffer_to_string(buf)
@@ -825,7 +1205,7 @@ end
 -- @usage standard-library-protobuf.md#anonymous-messages
 function serialize_fields(fields: const {reflect.Type}, ...: value): string
   const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  init_heap_buffer(buf as foreign *void, 0)
   defer ffi.titan_protobuf_buf_free_heap(buf)
   serialize_fields_to_buffer(buf as foreign *void, fields, ...)
   return buffer_to_string(buf)
@@ -994,6 +1374,116 @@ function transcode_transfer_wire(
     end
   end
   raise "protobuf: nominal kind mismatch for " .. name
+end
+
+-- Internal compiled collaboration used by `titan.transfer` for root/captured
+-- Titan Arrays and trusted owned foreign primitive arrays.
+function serialize_array_to_buffer_with_context(
+    buf: foreign *void, candidate: value, context: value)
+  const pbuf = buf as foreign *titan_protobuf_buffer
+  const start = pbuf.length as integer
+  const encoder = Encoder({}, context, nil)
+  encoder:array(pbuf, candidate, dynamic_value, 1)
+  check_message_size((pbuf.length as integer) - start)
+catch
+  const located? = locate_encoding(error, candidate, nil, context, false)
+  if located ~= nil then raise located, traceback end
+  raise
+end
+
+function serialize_array_with_context(candidate: value, context: value): string
+  const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+  init_heap_buffer(buf as foreign *void, 0)
+  defer ffi.titan_protobuf_buf_free_heap(buf)
+  serialize_array_to_buffer_with_context(buf as foreign *void, candidate, context)
+  return buffer_to_string(buf)
+end
+
+local function deserialize_array_slice(
+    base: foreign const *uint8_t, length: integer, context: value, holder: string?): value
+  check_message_size(length)
+  if codec_trace == nil then
+    local out: foreign TValue = nil
+    local holder_arr: foreign TValue = value_array_holder as value
+    if ffi.titan_codec_try_get_packed_array_value(
+        L, base, length as foreign size_t, 0, 2, holder_arr, 1, out) ~= 0 then
+      return out as value
+    end
+  end
+  const message = read_message_slice(base, 0, length, holder, context)
+  return decode_array(message, dynamic_constness, dynamic_value, 1)
+catch
+  const located? = locate_decoding { original = error,
+      data = base as foreign const *void, length = length,
+      record_type = nil, union_type = nil, fields = nil,
+      context = context, holder = holder, is_array_root = true }
+  if located ~= nil then raise located, traceback end
+  raise
+end
+
+function deserialize_array_buffer_with_context(
+    data: foreign const *void, length: integer, context: value): value
+  return deserialize_array_slice(data as foreign const *uint8_t, length, context, nil)
+end
+
+function transcode_array_transfer_wire(
+    data: foreign const *void, length: integer,
+    translate_closure: ClosureEntryTranslator,
+    to_wire: boolean): (string, boolean)
+  check_message_size(length)
+  const message = read_message_slice(data as foreign const *uint8_t, 0, length, nil, nil)
+  return transcode_array_wire(message, dynamic_value, 1, translate_closure, to_wire)
+end
+
+function serialize_owned_foreign_array_to_buffer(
+    buf: foreign *void, candidate: value): string
+  local mt, meta, src_ptr, count = inspect_owned_candidate(
+      candidate,
+      "protobuf: unsupported owned foreign array type",
+      "protobuf: unsupported owned foreign array type")
+  const tbuf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+  init_heap_buffer(tbuf as foreign *void, 0)
+  defer ffi.titan_protobuf_buf_free_heap(tbuf)
+  encode_owned_c_type_info_to_buf(tbuf, mt, meta)
+  const type_data = buffer_to_string(tbuf)
+  const pbuf = buf as foreign *titan_protobuf_buffer
+  const start = pbuf.length as integer
+  local prof = foreign TitanCodecCProfile.new()
+  fill_c_profile(prof, meta.wire_family, meta)
+  ffi.titan_codec_put_owned_c_data(L, pbuf, src_ptr, count, prof,
+      1 as foreign int, 1 as foreign int,
+      (is_trusted_buffer(pbuf) and 1 or 0) as foreign int)
+  check_message_size((pbuf.length as integer) - start)
+  return type_data
+end
+
+function serialize_owned_foreign_array(candidate: value): (string, string)
+  const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
+  init_heap_buffer(buf as foreign *void, 0)
+  defer ffi.titan_protobuf_buf_free_heap(buf)
+  const type_data = serialize_owned_foreign_array_to_buffer(buf as foreign *void, candidate)
+  return type_data, buffer_to_string(buf)
+end
+
+function deserialize_owned_foreign_array_buffer_with_context(
+    type_data: foreign const *void, type_length: integer,
+    data: foreign const *void, data_length: integer, context: value): value
+  check_message_size(type_length)
+  check_message_size(data_length)
+  return decode_owned_foreign_array_dynamic_slices(
+      type_data as foreign const *uint8_t, 0, type_length,
+      data as foreign const *uint8_t, 0, data_length,
+      context ~= nil, 1)
+end
+
+function validate_owned_foreign_array_transfer_wire(
+    type_data: foreign const *void, type_length: integer,
+    data: foreign const *void, data_length: integer, to_wire: boolean)
+  check_message_size(type_length)
+  check_message_size(data_length)
+  validate_owned_foreign_array_slices(
+      type_data as foreign const *uint8_t, 0, type_length,
+      data as foreign const *uint8_t, 0, data_length, to_wire, 1)
 end
 
 do

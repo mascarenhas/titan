@@ -48,7 +48,7 @@ ${DEFLINE}int $LUAOPEN_NAME(lua_State *L) {
             return luaL_error(L, "module name mismatch: requested '%s', "
                 "provider defines '%s'", _requested, $LOGICALNAME);
     }
-    titan_invalidate_backtrace_state(L);
+    titan_backtrace_on_open(L, titan_cast_func(const void *, &$LUAOPEN_NAME));
     Udata *mod = $INITNAME(L);
     setuvalue(L, s2v(L->top.p), mod);
     L->top.p++;

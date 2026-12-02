@@ -3384,13 +3384,15 @@ selected logical provider.
 * **The libs registry** — a table under `TITAN_LIBS_KEY` maps the realpath
   of each opened image (the absolute `GetFullPathNameW` spelling on Windows)
   to its light-userdata handle. `loadlib` and the searcher share it, which
-  avoids repeated `dlopen` calls within a state, and every new mapping clears
-  `TITAN_BT_STATE_KEY` so the next traceback resnapshots loaded objects. Titan
-  deliberately does not call `dlclose` at
-  state shutdown: generated modules form a manually wired dependency graph for
-  which neither insertion nor reverse-insertion order is universally safe, and
-  finalizable Lua objects can still retain native entry pointers. The operating
-  system reclaims the mapped images when the process exits.
+  avoids repeated `dlopen` calls within a state, and each new permanent mapping
+  calls `titan_bt_on_permanent_load` to clear legacy `TITAN_BT_STATE_KEY`,
+  record the image in the shared `TITAN_BT_SHARED_KEY` family, and invalidate
+  the shared snapshot only when the image is new to that family. Titan
+  deliberately does not call `dlclose` at state shutdown: generated modules form
+  a manually wired dependency graph for which neither insertion nor
+  reverse-insertion order is universally safe, and finalizable Lua objects can
+  still retain native entry pointers. The operating system reclaims the mapped
+  images when the process exits.
 * **`loadlib(L, file)`** — selects the first *occupied* `<entry>/<file>`
   (`lstat`) along the effective path, then the SDK fallback, and opens it with
   `dlopen(realpath, RTLD_LAZY | RTLD_GLOBAL)`. An occupied image that cannot be

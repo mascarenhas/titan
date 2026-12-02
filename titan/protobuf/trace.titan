@@ -120,7 +120,7 @@ end
 local function CodecTrace:encode(original: string, candidate: value,
     fields: const {reflect.Type}?, context: value, ...: value): string?
   const buf: owned *titan_protobuf_buffer = foreign titan_protobuf_buffer.new()
-  ffi.titan_protobuf_buf_init_heap(buf, 0)
+  init_heap_buffer(buf as foreign *void, 0)
   defer ffi.titan_protobuf_buf_free_heap(buf)
   if fields ~= nil then
     serialize_fields_to_buffer_with_context(buf as foreign *void, fields, context, ...)
@@ -130,6 +130,10 @@ local function CodecTrace:encode(original: string, candidate: value,
       serialize_inspected_record_to_buffer(buf as foreign *void, record_value, context)
     when is_union(union_value) then
       serialize_inspected_union_to_buffer(buf as foreign *void, union_value, context)
+    when is_array() then
+      serialize_array_to_buffer_with_context(buf as foreign *void, candidate, context)
+    when is_const_array() then
+      serialize_array_to_buffer_with_context(buf as foreign *void, candidate, context)
     else return nil
     end
   end
@@ -156,9 +160,12 @@ end
 
 local function CodecTrace:decode(original: string, data: foreign const *void,
     length: integer, record_type: reflect.RecordType?, union_type: reflect.UnionType?,
-    fields: const {reflect.Type}?, context: value, holder: string?): string?
+    fields: const {reflect.Type}?, is_array_root: boolean, context: value,
+    holder: string?): string?
   if fields ~= nil then
     deserialize_fields_slice(data as foreign const *uint8_t, length, fields, context, holder)
+  elseif is_array_root then
+    deserialize_array_slice(data as foreign const *uint8_t, length, context, holder)
   elseif record_type ~= nil then
     deserialize_record_buffer(data, length, record_type, context, holder)
   else
@@ -171,7 +178,8 @@ end
 
 local function locate_decoding(original: value, data: foreign const *void,
     length: integer, record_type: reflect.RecordType?, union_type: reflect.UnionType?,
-    fields: const {reflect.Type}?, context: value, holder: string?): string?
+    fields: const {reflect.Type}?, context: value, holder: string?,
+    is_array_root: boolean?): string?
   if codec_trace ~= nil or not (original is string) then return nil end
   const message: string = original
   if string.sub(message, 1, 10) ~= "protobuf: " then return nil end
@@ -180,7 +188,8 @@ local function locate_decoding(original: value, data: foreign const *void,
       validating_hooks = false, hand_back_depth = 0 }
   codec_trace = trace
   defer codec_trace = nil
-  return trace:decode(message, data, length, record_type, union_type, fields, context, holder)
+  return trace:decode(message, data, length, record_type, union_type, fields,
+      is_array_root == true, context, holder)
 catch
   return nil
 end

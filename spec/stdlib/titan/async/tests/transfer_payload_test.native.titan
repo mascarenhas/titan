@@ -844,7 +844,7 @@ local function check_duplicate_adoption_release(
   test.assert(tx_peer:is_closed(), "dropping last duplicate Receiver did not close channel")
 end
 
-function test_transfer_resource_nested_shapes_duplicates_and_array_rejection(
+function test_transfer_resource_nested_shapes_duplicates_arrays_and_map_rejection(
     context: test.Context)
   context:run("nested-graph-and-closure", function (_: test.Context)
     reset_transfer_hook_state()
@@ -911,31 +911,74 @@ function test_transfer_resource_nested_shapes_duplicates_and_array_rejection(
     check_duplicate_adoption_release(holders, rx_peer, tx_peer)
   end)
 
-  context:run("top-level-array-rejected-without-leaking", function (_: test.Context)
-    const make_rejected_array = function (): transfer_thread.Receiver<|integer|>
-      local tx, rx = transfer_thread.channel<|integer|>(1)
-      const top_array: {transfer_thread.Sender<|integer|>} = {tx}
-      transfer_payload_error(function ()
-        async.TransferValue.from_value(top_array)
-      end, "transfer: unsupported value")
-      local rejected_raw: foreign *void = nil
-      defer do transfer_mod.discard_message(rejected_raw) end
-      transfer_payload_error(function ()
-        rejected_raw = transfer_mod.encode_message(top_array)
-      end, "transfer: unsupported value")
-      const const_array: const {integer} = {1, 2, 3}
-      local rejected_const_raw: foreign *void = nil
-      defer do transfer_mod.discard_message(rejected_const_raw) end
-      transfer_payload_error(function ()
-        rejected_const_raw = transfer_mod.encode_message(const_array)
-      end, "transfer: unsupported value")
-      return rx
+  context:run("top-level-array-transfer-and-map-rejection", function (_: test.Context)
+    -- 1. Top-level const {integer} and {Sender} succeed in encode_message and release cleanly.
+    const const_array: const {integer} = {1, 2, 3}
+    local const_raw: foreign *void = transfer_mod.encode_message(const_array)
+    defer do transfer_mod.discard_message(const_raw) end
+    const decoded_const = transfer_mod.decode_message(const_raw) as const {integer}
+    const_raw = nil
+    test.assert(#decoded_const == 3 and decoded_const[1] == 1 and decoded_const[3] == 3,
+                "top-level const {integer} encode_message round-trip mismatch")
+
+    const make_adopted_and_discarded_arrays = function (): (
+        transfer_thread.Receiver<|integer|>,
+        transfer_thread.Receiver<|integer|>)
+      local tx_adopt, rx_adopt = transfer_thread.channel<|integer|>(1)
+      local adopt_raw: foreign *void = transfer_mod.encode_message(
+          {tx_adopt} as {transfer_thread.Sender<|integer|>})
+      defer do transfer_mod.discard_message(adopt_raw) end
+      const adopted = transfer_mod.decode_message(adopt_raw) as {transfer_thread.Sender<|integer|>}
+      adopt_raw = nil
+      test.assert(#adopted == 1 and adopted[1]:try_send(77),
+                  "decoded top-level {Sender} failed to send")
+
+      local tx_disc, rx_disc = transfer_thread.channel<|integer|>(1)
+      const disc_raw: foreign *void = transfer_mod.encode_message(
+          {tx_disc} as {transfer_thread.Sender<|integer|>})
+      transfer_mod.discard_message(disc_raw)
+      return rx_adopt, rx_disc
     end
-    const rx = make_rejected_array()
-    defer rx:close()
+    local rx_adopt, rx_disc = make_adopted_and_discarded_arrays()
+    defer rx_adopt:close()
+    defer rx_disc:close()
+    local got_ok, got_val? = rx_adopt:try_receive()
+    test.assert(got_ok and got_val == 77, "top-level {Sender} message did not arrive")
     support.collect_garbage()
     support.collect_garbage()
-    test.assert(rx:is_closed(), "rejected top-level Array leaked an endpoint reference")
+    test.assert(rx_adopt:is_closed(), "adopted top-level {Sender} leaked after GC")
+    test.assert(rx_disc:is_closed(), "discarded top-level {Sender} leaked after discard_message")
+
+    -- 2. Flat TransferValue.from_value({tx}) fails with missing-scope error without leaking tx;
+    --    Map { [1] = tx } fails with unsupported-value error in both flat and scoped paths without leaking.
+    const make_rejected_cases = function (): (
+        transfer_thread.Receiver<|integer|>,
+        transfer_thread.Receiver<|integer|>)
+      local tx_flat, rx_flat = transfer_thread.channel<|integer|>(1)
+      const flat_array: {transfer_thread.Sender<|integer|>} = {tx_flat}
+      transfer_payload_error(function ()
+        async.TransferValue.from_value(flat_array)
+      end, "transfer: resource attachment requires an encode scope")
+
+      local tx_map, rx_map = transfer_thread.channel<|integer|>(1)
+      const top_map: {integer: transfer_thread.Sender<|integer|>} = { [1] = tx_map }
+      transfer_payload_error(function ()
+        async.TransferValue.from_value(top_map)
+      end, "transfer: unsupported value")
+      local rejected_map_raw: foreign *void = nil
+      defer do transfer_mod.discard_message(rejected_map_raw) end
+      transfer_payload_error(function ()
+        rejected_map_raw = transfer_mod.encode_message(top_map)
+      end, "transfer: unsupported value")
+      return rx_flat, rx_map
+    end
+    local rx_flat, rx_map = make_rejected_cases()
+    defer rx_flat:close()
+    defer rx_map:close()
+    support.collect_garbage()
+    support.collect_garbage()
+    test.assert(rx_flat:is_closed(), "rejected flat TransferValue.from_value({tx}) leaked Sender")
+    test.assert(rx_map:is_closed(), "rejected Map { [1] = tx } leaked Sender")
   end)
 end
 

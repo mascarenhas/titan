@@ -9,6 +9,7 @@ local runtime_test = import "support.runtime.titan"
 local async = import "async"
 local timer = import "timer"
 local gc = import "gc"
+local lua = import "lua"
 local task_support = import "support.async.titan"
 
 -- Check that the native timer count is `delta` above `baseline`, where the
@@ -247,5 +248,41 @@ function test_timer_ticker_from_an_earlier_runtime(_context: test.Context)
     test.assert(not ticker:tick(), "a Ticker from an earlier Runtime ticked")
     ticker:close()
     test.assert(not ticker:tick(), "closing an earlier Runtime's Ticker revived it")
+  end)
+end
+
+function test_timer_monotonic_ns(_context: test.Context)
+  -- Synchronous outside any async Task or Runtime.
+  const outside_first = timer.monotonic_ns()
+  test.assert(outside_first >= 0, "monotonic_ns returned a negative timestamp outside a Task")
+  local prev = outside_first
+  for _ = 1, 200 do
+    const now = timer.monotonic_ns()
+    test.assert(now >= 0 and now >= prev, "monotonic_ns moved backwards outside a Task")
+    prev = now
+  end
+
+  -- Synchronous inside an independent lua.new() state.
+  const state = lua.new()
+  defer state:close()
+  const ok_val: async.TransferValue? = state:run(
+    "local t = require('titan.timer')\n" ..
+    "local a = t.monotonic_ns()\n" ..
+    "local b = t.monotonic_ns()\n" ..
+    "return type(a) == 'number' and math.type(a) == 'integer' and a >= 0 and b >= a\n",
+    "timer_monotonic_ns")
+  test.assert(ok_val ~= nil and ok_val:to_value() == true,
+              "timer.monotonic_ns failed inside lua.new()")
+
+  -- Inside an async Task across timer.sleep(20); ties remain legal under coarse clocks.
+  runtime_test.run(function ()
+    const baseline? = native_timers()
+    const before = timer.monotonic_ns()
+    check_native_timers(baseline, 0, "monotonic_ns allocated a native timer handle")
+    timer.sleep(20)
+    const after = timer.monotonic_ns()
+    test.assert(before >= 0 and after >= before,
+                "monotonic_ns moved backwards across timer.sleep")
+    check_native_timers(baseline, 0, "monotonic_ns left a native timer handle")
   end)
 end
