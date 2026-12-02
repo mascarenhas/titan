@@ -1036,6 +1036,49 @@ static titan_bt_shared *titan_bt_alloc_shared(void *(*create_fn)(void),
 ** prior image's registry metatable). All allocating Lua calls and the legacy
 ** TITAN_BT_STATE_KEY sentinel arming run BEFORE reading `old_cache` or
 ** acquiring/retaining `shared` (XP-1 / XP-4 / XP-6). */
+static void titan_bt_detach_v2_by_key(lua_State *L, int shared_key_idx) {
+    lua_pushvalue(L, shared_key_idx);
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    if (lua_type(L, -1) == LUA_TUSERDATA &&
+            lua_rawlen(L, -1) == sizeof(titan_bt_cache)) {
+        titan_bt_cache *cache = (titan_bt_cache *)lua_touserdata(L, -1);
+        titan_bt_shared *shared = cache->shared;
+        cache->shared = NULL;
+        titan_bt_shared_release(shared);
+    }
+    lua_pop(L, 1);
+    lua_pushvalue(L, shared_key_idx);
+    lua_pushnil(L);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+}
+
+/* Read the current v2 holder using pre-pushed keys; if the legacy ABI-2 slot
+** diverged from uv[1], sets `*stale_out = 1` and returns NULL (XP-1/6). */
+static titan_bt_shared *titan_bt_current_valid_shared(lua_State *L,
+                                                      int state_key_idx,
+                                                      int shared_key_idx,
+                                                      int *stale_out) {
+    titan_bt_shared *shared = NULL;
+    int cache_idx;
+    if (stale_out != NULL) *stale_out = 0;
+    lua_pushvalue(L, shared_key_idx);
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    cache_idx = lua_gettop(L);
+    if (lua_type(L, cache_idx) == LUA_TUSERDATA &&
+            lua_rawlen(L, cache_idx) == sizeof(titan_bt_cache)) {
+        titan_bt_cache *cache = (titan_bt_cache *)lua_touserdata(L, cache_idx);
+        if (cache->shared != NULL) {
+            if (titan_bt_legacy_matches(L, cache_idx, state_key_idx)) {
+                shared = cache->shared;
+            } else if (stale_out != NULL) {
+                *stale_out = 1;
+            }
+        }
+    }
+    lua_pop(L, 1);
+    return shared;
+}
+
 static titan_bt_shared *titan_bt_install_cache(lua_State *L,
                                                titan_bt_shared *shared,
                                                int retain,
@@ -1045,7 +1088,7 @@ static titan_bt_shared *titan_bt_install_cache(lua_State *L,
     lua_CFunction gc_fn = (shared != NULL) ? shared->cache_gc : titan_bt_cache_gc;
     titan_bt_cache *old_cache = NULL;
     titan_bt_cache *cache;
-    if (gc_fn == NULL || titan_state_closing(L) || !lua_checkstack(L, 9)) {
+    if (gc_fn == NULL || titan_state_closing(L) || !lua_checkstack(L, 10)) {
         return NULL;
     }
 
@@ -1058,7 +1101,8 @@ static titan_bt_shared *titan_bt_install_cache(lua_State *L,
     lua_pushliteral(L, "__gc");
     gc_key_idx = top + 3;
 
-    cache = (titan_bt_cache *)lua_newuserdatauv(L, sizeof(titan_bt_cache), 0);
+    /* 1 uservalue slot roots the expected legacy token (preventing ABA). */
+    cache = (titan_bt_cache *)lua_newuserdatauv(L, sizeof(titan_bt_cache), 1);
     cache_idx = top + 4;
     cache->shared = NULL;
     lua_createtable(L, 0, 1);
@@ -1067,16 +1111,24 @@ static titan_bt_shared *titan_bt_install_cache(lua_State *L,
     lua_rawset(L, -3);
     lua_setmetatable(L, cache_idx);
 
-    /* Re-arm legacy sentinel `true` if nil; leave a legacy userdata intact. */
+    /* Preserve an existing legacy userdata (zero thrash for valid old handlers)
+    ** and root it in uv[1]; otherwise ensure TITAN_BT_STATE_KEY == true and
+    ** store true in uv[1] (XP-1). */
     lua_pushvalue(L, state_key_idx);
     lua_rawget(L, LUA_REGISTRYINDEX);
-    if (lua_type(L, -1) == LUA_TNIL) {
-        lua_pop(L, 1);
-        lua_pushvalue(L, state_key_idx);
-        lua_pushboolean(L, 1);
-        lua_rawset(L, LUA_REGISTRYINDEX);
+    if (lua_type(L, -1) == LUA_TUSERDATA) {
+        lua_setiuservalue(L, cache_idx, 1);
     } else {
+        int already_true =
+            (lua_type(L, -1) == LUA_TBOOLEAN && lua_toboolean(L, -1) != 0);
         lua_pop(L, 1);
+        if (!already_true) {
+            lua_pushvalue(L, state_key_idx);
+            lua_pushboolean(L, 1);
+            lua_rawset(L, LUA_REGISTRYINDEX);
+        }
+        lua_pushboolean(L, 1);
+        lua_setiuservalue(L, cache_idx, 1);
     }
 
     if (titan_state_closing(L)) {
@@ -1133,36 +1185,27 @@ static titan_bt_shared *titan_bt_current_shared(lua_State *L) {
 static titan_bt_shared *titan_bt_ensure_slot(lua_State *L) {
     int top = lua_gettop(L);
     int state_key_idx, shared_key_idx;
-    int legacy_type;
-    titan_bt_shared *shared = NULL;
-    if (!lua_checkstack(L, 4)) return NULL;
+    int stale = 0;
+    titan_bt_shared *shared;
+    if (!lua_checkstack(L, 6)) return NULL;
 
-    /* Pre-push keys before borrowing `shared` (XP-6) and detect any legacy
-    ** ABI-2 opener clear of TITAN_BT_STATE_KEY to nil (XP-1). */
+    /* Pre-push keys before borrowing `shared` (XP-6) and verify the legacy
+    ** ABI-2 slot still matches uv[1] (XP-1). */
     lua_pushliteral(L, TITAN_BT_STATE_KEY);
     state_key_idx = top + 1;
     lua_pushliteral(L, TITAN_BT_SHARED_KEY);
     shared_key_idx = top + 2;
 
-    lua_pushvalue(L, state_key_idx);
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    legacy_type = lua_type(L, -1);
-    lua_pop(L, 1);
-
-    lua_pushvalue(L, shared_key_idx);
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    if (lua_type(L, -1) == LUA_TUSERDATA &&
-            lua_rawlen(L, -1) == sizeof(titan_bt_cache)) {
-        titan_bt_cache *cache = (titan_bt_cache *)lua_touserdata(L, -1);
-        shared = cache->shared;
+    shared = titan_bt_current_valid_shared(L, state_key_idx, shared_key_idx, &stale);
+    if (shared != NULL) {
+        lua_settop(L, top);
+        return shared;
+    }
+    if (stale && titan_state_closing(L)) {
+        /* Detach stale v2 holder on close without disturbing legacy slot. */
+        titan_bt_detach_v2_by_key(L, shared_key_idx);
     }
     lua_settop(L, top);
-
-    if (shared != NULL && legacy_type == LUA_TNIL) {
-        titan_invalidate_backtrace_state(L);
-        shared = NULL;
-    }
-    if (shared != NULL) return shared;
     /* XP-4: never acquire a new native holder once lua_close has started. */
     if (titan_state_closing(L)) return NULL;
     return titan_bt_install_cache(L, NULL, 0, 0);
@@ -1233,11 +1276,11 @@ static struct backtrace_state *titan_backtrace_state(lua_State *L) {
 void *titan_backtrace_shared_handle(lua_State *L) {
     int top = lua_gettop(L);
     int state_key_idx, shared_key_idx, libs_key_idx;
-    int legacy_type;
-    titan_bt_shared *existing = NULL;
+    int stale = 0;
+    titan_bt_shared *existing;
     uintptr_t self_base = 0;
     titan_bt_shared *fresh;
-    if (titan_state_closing(L) || !lua_checkstack(L, 6)) return NULL;
+    if (titan_state_closing(L) || !lua_checkstack(L, 8)) return NULL;
 
     lua_pushliteral(L, TITAN_BT_STATE_KEY);
     state_key_idx = top + 1;
@@ -1251,22 +1294,11 @@ void *titan_backtrace_shared_handle(lua_State *L) {
         return NULL;
     }
 
-    lua_pushvalue(L, state_key_idx);
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    legacy_type = lua_type(L, -1);
-    lua_pop(L, 1);
-
-    lua_pushvalue(L, shared_key_idx);
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    if (lua_type(L, -1) == LUA_TUSERDATA &&
-            lua_rawlen(L, -1) == sizeof(titan_bt_cache)) {
-        titan_bt_cache *cache = (titan_bt_cache *)lua_touserdata(L, -1);
-        existing = cache->shared;
-    }
-    lua_pop(L, 1);
-
-    if (existing != NULL && legacy_type == LUA_TNIL) {
-        titan_invalidate_backtrace_state(L);
+    existing = titan_bt_current_valid_shared(L, state_key_idx, shared_key_idx, &stale);
+    if (stale) {
+        /* Detach stale pre-plugin v2 holder without disturbing a refilled
+        ** post-plugin legacy userdata; fall through to bind a fresh holder. */
+        titan_bt_detach_v2_by_key(L, shared_key_idx);
         existing = NULL;
     }
 
@@ -1366,51 +1398,36 @@ void titan_invalidate_backtrace_state(lua_State *L) {
     lua_pushnil(L);
     lua_rawset(L, LUA_REGISTRYINDEX);
 
-    lua_pushvalue(L, shared_key_idx);
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    if (lua_type(L, -1) == LUA_TUSERDATA &&
-            lua_rawlen(L, -1) == sizeof(titan_bt_cache)) {
-        titan_bt_cache *cache = (titan_bt_cache *)lua_touserdata(L, -1);
-        titan_bt_shared *shared = cache->shared;
-        cache->shared = NULL;
-        titan_bt_shared_release(shared);
-    }
-    lua_pop(L, 1);
-    lua_pushvalue(L, shared_key_idx);
-    lua_pushnil(L);
-    lua_rawset(L, LUA_REGISTRYINDEX);
+    titan_bt_detach_v2_by_key(L, shared_key_idx);
     lua_settop(L, top);
 }
 
 /* Called by generated luaopen_* with the opener's own code address. Judges
 ** permanence and snapshot membership from the actual OS image rather than
 ** Lua's ":preload:" marker (XP-2 / XP-5). Pre-pushes registry keys before
-** borrowing `shared` (XP-6). */
+** borrowing `shared` (XP-6), and invalidates any per-state legacy ABI-2
+** userdata before returning on a family-known image (XP-1). */
 void titan_backtrace_on_open(lua_State *L, const void *opener) {
     int top = lua_gettop(L);
-    int shared_key_idx, libs_key_idx;
+    int state_key_idx, shared_key_idx, libs_key_idx;
+    int stale = 0;
     uintptr_t base = titan_bt_image_base(opener);
-    titan_bt_shared *shared = NULL;
+    titan_bt_shared *shared;
     void *state_lib;
     if (base != 0 && titan_bt_is_main_executable(opener)) return;
-    if (!lua_checkstack(L, 5)) {
+    if (!lua_checkstack(L, 8)) {
         titan_invalidate_backtrace_state(L);
         return;
     }
 
+    lua_pushliteral(L, TITAN_BT_STATE_KEY);
+    state_key_idx = top + 1;
     lua_pushliteral(L, TITAN_BT_SHARED_KEY);
-    shared_key_idx = top + 1;
+    shared_key_idx = top + 2;
     lua_pushliteral(L, TITAN_LIBS_KEY);
-    libs_key_idx = top + 2;
+    libs_key_idx = top + 3;
 
-    lua_pushvalue(L, shared_key_idx);
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    if (lua_type(L, -1) == LUA_TUSERDATA &&
-            lua_rawlen(L, -1) == sizeof(titan_bt_cache)) {
-        titan_bt_cache *cache = (titan_bt_cache *)lua_touserdata(L, -1);
-        shared = cache->shared;
-    }
-    lua_pop(L, 1);
+    shared = titan_bt_current_valid_shared(L, state_key_idx, shared_key_idx, &stale);
 
     if (shared != NULL && base != 0) {
         int known = (base == shared->owner_base);
@@ -1452,6 +1469,7 @@ void titan_backtrace_on_open(lua_State *L, const void *opener) {
         }
 #endif
         if (known) {
+            titan_bt_invalidate_legacy_if_userdata(L, state_key_idx, shared_key_idx);
             lua_settop(L, top);
             return;
         }

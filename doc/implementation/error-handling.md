@@ -523,8 +523,9 @@ unpinned caller's metatable. Independent Lua states and OS worker threads
 spawned via `lua.new()` inherit a reference to their parent's holder (through
 `titan_backtrace_shared_handle` and `titan_backtrace_inherit`) only when that
 owner image is OS-pinned (`GetModuleHandleExW(... | PIN)` on Windows; main
-executable or `dlinfo`-verified `dlopen(..., RTLD_NOLOAD | RTLD_NODELETE)` on
-Unix); unpinned transient holders never escape a state, and
+executable or `dlopen(..., RTLD_NOLOAD | RTLD_NODELETE)` on Unix, with link-map
+base verification via `dlinfo` on Linux and `dladdr` + `dlopen(RTLD_NOLOAD)`
+handle matching on macOS); unpinned transient holders never escape a state, and
 `titan_state_closing` prevents acquiring new native holders once `lua_close`
 begins. When `titan.lua` itself was loaded via Lua `_CLIBS` and creates a fresh
 shared holder, pinning that `titan.lua` image makes it process-lifetime; all
@@ -540,11 +541,22 @@ the lock-free fast path verifies `snap->generation == shared->generation` and
 never consumes an already-invalidated snapshot or leaks an unpublished state on
 OOM.
 
-For bidirectional mixed-generation ABI-2 compatibility, installing a v2 holder
-arms `LUA_TBOOLEAN(true)` at legacy `TITAN_BT_STATE_KEY` when that slot is
-`nil` (legacy readers require `LUA_TUSERDATA` and ignore booleans). If an old
-ABI-2 opener or support loader clears `TITAN_BT_STATE_KEY` to `nil`, the next
-v2 lookup detects `LUA_TNIL` and detaches the state to refresh cleanly.
+For bidirectional mixed-generation ABI-2 compatibility, each per-state
+`titan_bt_cache` userdata has one uservalue slot (`uv[1]`) that strongly roots
+the exact non-nil legacy value observed at `TITAN_BT_STATE_KEY` (preserving an
+existing legacy userdata to avoid thrash, or arming `LUA_TBOOLEAN(true)` when
+nil). Because `uv[1]` keeps any observed legacy userdata alive, an old ABI-2
+opener clearing `TITAN_BT_STATE_KEY` to `nil`—even if an old ABI-2 trace then
+refills it with a new userdata—is guaranteed to fail `lua_rawequal` against
+`uv[1]`; the next v2 lookup or `lua.new()` inheritance detaches/replaces only
+the stale v2 slot (preserving any fresh post-plugin legacy userdata) and
+refreshes cleanly. Conversely, `titan_bt_invalidate_legacy_if_userdata` runs on
+both permanent loads and family-known `titan_backtrace_on_open` calls (a zero-cost
+no-op for all-v2 states where `TITAN_BT_STATE_KEY` is boolean `true`), turning a
+matched legacy userdata into `true` + syncing `uv[1] = true` (invalidating the
+per-state legacy cache after a sibling permanent load without dropping the warm
+v2 family) or clearing a diverged legacy userdata to `nil` so both generations
+refresh.
 
 The cached snapshot is tracked and invalidated by actual OS image identity
 (never by Lua's `":preload:"` marker):
@@ -553,21 +565,23 @@ The cached snapshot is tracked and invalidated by actual OS image identity
   `titan-runtime/titan_path.c` and `titan_win_load_library` in
   `titan-runtime/titan_winloader.h`, shared by compiled imports' `loadlib` and
   the [Titan package searcher](driver.md#the-titan-package-searcher)) calls the
-  inline `titan_bt_on_permanent_load` helper, which invalidates any legacy
-  ABI-2 userdata at `TITAN_BT_STATE_KEY` without overwriting a pending
-  `LUA_TNIL` clear, records the permanent OS handle/base in the shared family,
-  and bumps `generation` / clears `current` only when that image was not
-  already known to the family (so fresh child states opening an already-loaded
-  permanent provider do not discard a warm parent snapshot); and
+  inline `titan_bt_on_permanent_load` helper, which runs
+  `titan_bt_invalidate_legacy_if_userdata`, records the permanent OS handle/base
+  in the shared family, and bumps `generation` / clears `current` only when that
+  image was not already known to the family (so fresh child states opening an
+  already-loaded permanent provider do not discard a warm parent snapshot); and
 * every generated `luaopen_*` (the postamble in `titan-compiler/coder/module.lua`)
   calls `titan_backtrace_on_open` with its own code address. Main-executable
   images, the holder's own image, and permanent providers already recorded in
-  the family keep the shared holder warm; permanent providers recorded only in
-  the state's `TITAN_LIBS_KEY` (such as loads from an older ABI-2 support
-  module) record and refresh in place; any other image (Lua `searcher_C` or
-  `package.loadlib`, even if placed into `package.preload`) detaches the opening
-  Lua state from any shared holder and clears both slots so transient `_CLIBS`
-  libraries stay isolated and unloadable.
+  the family keep a valid shared holder warm after running
+  `titan_bt_invalidate_legacy_if_userdata` (closing sibling permanent loads
+  reopened via Lua's stock searcher); stale v2 caches fall through instead of
+  returning warm; permanent providers recorded only in the state's
+  `TITAN_LIBS_KEY` (such as loads from an older ABI-2 support module) record and
+  refresh in place; any other image (Lua `searcher_C` or `package.loadlib`, even
+  if placed into `package.preload`) detaches the opening Lua state from any
+  shared holder and clears both slots so transient `_CLIBS` libraries stay
+  isolated and unloadable.
 
 `titan_path.c` and `titan_winloader.h` use the inline `titan_bt_on_permanent_load`
 and `titan_bt_record_permanent_base` helpers directly rather than calling into
