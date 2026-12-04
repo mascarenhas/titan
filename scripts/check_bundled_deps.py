@@ -3,7 +3,7 @@
 
 Parses authoritative pins directly from the repository (Makefile,
 vendor/*/dependencies.tsv, vendor/*/UPSTREAM.md, scripts/build_uwasi_bundle.mjs,
-titan-*.rockspec, and luarocks.lock), verifies cross-file pin parity, and
+titan-<ver>-<rev>.rockspec, and luarocks.lock), verifies cross-file pin parity, and
 compares them against upstream GitHub releases/tags/commits and the LuaRocks
 5.5 manifest.
 
@@ -34,6 +34,7 @@ SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 ROCK_VERSION_RE = re.compile(r"^(\d+(?:\.\d+)*)-(\d+)$")
 SIMPLE_VERSION_RE = re.compile(r"^(\d+(?:\.\d+)*)(?:-(\d+))?$")
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+TITAN_ROCKSPEC_RE = re.compile(r"^titan-(\d+(?:\.\d+)*)-(\d+)\.rockspec$")
 
 
 @dataclass
@@ -197,9 +198,13 @@ def parse_rockspec_table(text: str, key: str) -> List[Tuple[str, str]]:
 
 
 def read_rockspec(root: Path) -> Tuple[Path, List[Tuple[str, str]], List[Tuple[str, str]]]:
-    candidates = sorted(root.glob("titan-*.rockspec"))
+    candidates = sorted(
+        path for path in root.glob("titan-*.rockspec") if TITAN_ROCKSPEC_RE.match(path.name)
+    )
     if len(candidates) != 1:
-        raise ValueError(f"expected exactly one titan-*.rockspec in {root}, found {len(candidates)}")
+        raise ValueError(
+            f"expected exactly one titan-<ver>-<rev>.rockspec in {root}, found {len(candidates)}"
+        )
     path = candidates[0]
     text = path.read_text(encoding="utf-8")
     return (

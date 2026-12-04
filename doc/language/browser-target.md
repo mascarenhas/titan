@@ -262,16 +262,15 @@ export BINARYEN_ROOT=/path/to/binaryen-version_133
   Titan checks `WASM_OPT`, then `$BINARYEN_ROOT/bin/wasm-opt`, then `PATH`, and verifies `wasm-opt --version` reports `133`.
 - **Node 26+ with WebAssembly JSPI:** Used by `titanc` to validate browser archives and by `titan-browser-run`. Set `TITAN_NODE` or put Node 26+ on `PATH`.
 - **JSPI-capable browser:** Chrome/Chromium 137+, Firefox 153+, or Safari 27+ (the loader checks `WebAssembly.promising` and `WebAssembly.Suspending`). For `titan-browser-run --engine chromium`, set `TITAN_CHROME` or put Chrome/Chromium on `PATH`.
-- **Browser Lua and Browser SDK:** Installed into your Titan `PREFIX` in order:
+- **Browser Lua and Browser SDK:** Installed into your Titan `PREFIX` via LuaRocks:
 
 ```sh
 export WASI_SDK_PATH=/path/to/wasi-sdk-34.0
 export BINARYEN_ROOT=/path/to/binaryen-version_133
-make lua-browser PREFIX="$PREFIX"
-make browser-sdk PREFIX="$PREFIX"
+luarocks install titan-browser
 ```
 
-  On MSYS2 CLANG64, use `make -f Makefile.win lua-browser` and `make -f Makefile.win browser-sdk`. See [Appendix A.1](installation.md#the-browser-lua-and-sdk) for separate `ROCKS_TREE` and uninstall commands.
+  `titan-browser` depends on the matching `titan` release (`titan == 0.6.3`) and inherits `TITAN_BUILD_PROFILE` (`production` by default; pass `TITAN_BUILD_PROFILE=validation` for a validation prefix). From a Titan source checkout, you can run `make lua-browser PREFIX="$PREFIX"` and `make browser-sdk PREFIX="$PREFIX"` directly (or `make -f Makefile.win lua-browser` and `make -f Makefile.win browser-sdk` on MSYS2 CLANG64). See [Appendix A.1](installation.md#the-browser-lua-and-sdk) for separate `ROCKS_TREE` and uninstall commands.
 
 ### Wasm-EH longjmp contract
 
@@ -279,8 +278,7 @@ Browser Lua, Titan's runtime, generated C, and authored C helpers all compile an
 
 ### Installing the browser SDK
 
-`make lua-browser` installs `liblua.a`, Lua headers, and the build record `liblua-config.txt` under `<PREFIX>/lib/browser/`. `make browser-sdk` installs the browser runtime, loader, runner, and standard library under `<PREFIX>/lib/titan-browser/0.6/`:
-
+`luarocks install titan-browser` runs the `lua-browser` and `browser-sdk` targets in sequence. `lua-browser` installs `liblua.a`, Lua headers, and the build record `liblua-config.txt` under `<PREFIX>/lib/browser/`. `browser-sdk` installs the browser runtime, loader, runner, and standard library under `<PREFIX>/lib/titan-browser/0.6/`:
 | File | Purpose |
 | --- | --- |
 | `libtitan.a`, `libtitan-lpeglabel.a` | Browser runtime and LPegLabel archives |

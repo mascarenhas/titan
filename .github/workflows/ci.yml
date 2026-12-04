@@ -128,8 +128,8 @@ jobs:
 
       - name: Install compiler and test dependencies
         run: |
-          luarocks make --only-deps
-          luarocks test --prepare
+          luarocks make --only-deps titan-0.6.3-1.rockspec
+          luarocks test --prepare titan-0.6.3-1.rockspec
 
       - name: Build the bundled libbacktrace
         run: LIBBT_URL="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/ianlancetaylor/libbacktrace.git" make libbacktrace
@@ -503,7 +503,7 @@ jobs:
           rm -f "$PREFIX/bin/titanc"
           rm -rf "$PREFIX/share/lua/5.5/titan-compiler"
           rm -rf "$PREFIX/share/lua/5.5/c-parser"
-          "$PREFIX/bin/luarocks" make
+          "$PREFIX/bin/luarocks" make titan-0.6.3-1.rockspec
 
       - name: Build and install the browser SDK
         run: |
@@ -1015,7 +1015,7 @@ jobs:
           rm -f "$PREFIX/bin/titanc"
           rm -rf "$PREFIX/share/lua/5.5/titan-compiler"
           rm -rf "$PREFIX/share/lua/5.5/c-parser"
-          "$PREFIX/bin/luarocks" make
+          "$PREFIX/bin/luarocks" make titan-0.6.3-1.rockspec
 
       - name: Build and install the browser SDK
         run: |
@@ -1199,8 +1199,8 @@ jobs:
           export PATH="$PREFIX/bin:$PATH"
           echo "$PREFIX/bin" >> "$GITHUB_PATH"
           "$PREFIX/bin/lua" -v
-          "$PREFIX/bin/luarocks" make --only-deps
-          "$PREFIX/bin/luarocks" test --prepare
+          "$PREFIX/bin/luarocks" make --only-deps titan-0.6.3-1.rockspec
+          "$PREFIX/bin/luarocks" test --prepare titan-0.6.3-1.rockspec
           LIBBT_URL="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/ianlancetaylor/libbacktrace.git" \
             make libbacktrace
 
@@ -1213,7 +1213,7 @@ jobs:
           rm -f "$PREFIX/bin/titanc"
           rm -rf "$PREFIX/share/lua/5.5/titan-compiler"
           rm -rf "$PREFIX/share/lua/5.5/c-parser"
-          "$PREFIX/bin/luarocks" make
+          "$PREFIX/bin/luarocks" make titan-0.6.3-1.rockspec
 
       - *restore-browser-toolchain
 
@@ -1877,7 +1877,7 @@ jobs:
           rm -f "$PREFIX/bin/titanc"
           rm -rf "$PREFIX/share/lua/5.5/titan-compiler" \
             "$PREFIX/share/lua/5.5/c-parser"
-          luarocks make --force
+          luarocks make --force titan-0.6.3-1.rockspec
           provider="$PREFIX/lib/titan/0.6/titan.so"
           static_archive="${provider%.so}.a"
           runtime_archive="$PREFIX/lib/titan/0.6/libtitan.a"
@@ -1967,7 +1967,7 @@ jobs:
 
       - name: Certify identical SDK reinstall without coverage compilation or linking
         run: |
-          luarocks make --force
+          luarocks make --force titan-0.6.3-1.rockspec
           log="$RUNNER_TEMP/titan-coverage-identical-reinstall.log"
           make titan-native-coverage-build TITAN_VERBOSE=1 TITAN_COVERAGE_GCOV=gcov-14 \
             TITAN_COVERAGE_FORMATS='html lcov cobertura' \
@@ -2010,7 +2010,7 @@ jobs:
           make clean-stdlib
           OPENSSL_MODE=system TITAN_EXTRA_CFLAGS='-O0 -fno-lto' \
             TITAN_EXTRA_LDFLAGS=-fno-lto \
-            luarocks make --force
+            luarocks make --force titan-0.6.3-1.rockspec
           TITAN_EXPECT_OPENSSL_MODE=system \
             TITAN_PROBE_CACHE_DISABLE=1 \
             "$PREFIX/bin/busted" -o gtest -v spec/rockspec_spec.lua \
@@ -2308,7 +2308,7 @@ jobs:
       - name: Build sanitizer-enabled Titan artifacts
         run: |
           bash spec/support/ci_sanitizer_capture.sh titan-artifacts \
-            luarocks make --force
+            luarocks make --force titan-0.6.3-1.rockspec
           provider="$PREFIX/lib/titan/0.6/titan.so"
           static_archive="${provider%.so}.a"
           runtime_archive="$PREFIX/lib/titan/0.6/libtitan.a"
@@ -2351,7 +2351,7 @@ jobs:
           # The first install owns the immutable failure-diagnostic snapshot.
           # Only this identical reinstall skips taking a second snapshot.
           bash spec/support/ci_sanitizer_capture.sh identical-reinstall \
-            env TITAN_STDLIB_DIAGNOSTIC_SNAPSHOT= luarocks make --force
+            env TITAN_STDLIB_DIAGNOSTIC_SNAPSHOT= luarocks make --force titan-0.6.3-1.rockspec
           cmp "$TITAN_STDLIB_DIAGNOSTIC_SNAPSHOT/provider.so" \
             "$PREFIX/lib/titan/0.6/titan.so"
           log="$RUNNER_TEMP/titan-sanitizer-identical-reinstall.log"

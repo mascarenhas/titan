@@ -134,7 +134,7 @@ export PREFIX="$HOME/.local/titan/my-project"
 make lua PREFIX="$PREFIX"
 export PATH="$PREFIX/bin:$PATH"
 make luarocks
-luarocks make
+luarocks make titan-0.6.3-1.rockspec
 ```
 
 - If you cloned without `--recurse-submodules`, initialize the pinned
@@ -239,7 +239,7 @@ payloads with `-O0 -fno-lto -g`. Always give it its own prefix:
 
 ```sh
 TITAN_BUILD_PROFILE=validation make lua luarocks PREFIX="$PWD/.lua-validation"
-TITAN_BUILD_PROFILE=validation .lua-validation/bin/luarocks make --force
+TITAN_BUILD_PROFILE=validation .lua-validation/bin/luarocks make --force titan-0.6.3-1.rockspec
 ```
 
 An installation records its profile in `etc/titan/build-profile`. See
@@ -269,13 +269,29 @@ Targeting WebAssembly (`titanc --target browser`) requires **`wasi-sdk` 34**
 (LLVM 23.1), **Binaryen `version_133`** (`wasm-opt`), Node 26+ with JSPI, the
 browser Lua archive, and the browser SDK in the same prefix as Titan (plus
 headless Chrome/Chromium for browser-engine runs with `titan-browser-run`).
-Plain `luarocks install titan` and `luarocks make` never require `wasi-sdk` or
-Binaryen.
+Plain `luarocks install titan` and `luarocks make titan-0.6.3-1.rockspec` never
+require `wasi-sdk` or Binaryen.
 
-After installing Titan from a checkout and making `wasi-sdk` 34 and Binaryen
-`version_133` available (for example, by setting `WASI_SDK_PATH` and
+After installing Titan and making `wasi-sdk` 34, Binaryen `version_133`, and
+Node 26+ available (for example, by setting `WASI_SDK_PATH` and
 `BINARYEN_ROOT`, or placing their `bin` directories on `PATH`), install the
-browser Lua and browser SDK:
+browser Lua and browser SDK with LuaRocks:
+
+```sh
+export WASI_SDK_PATH=/path/to/wasi-sdk-34.0
+export BINARYEN_ROOT=/path/to/binaryen-version_133
+luarocks install titan-browser
+```
+
+`titan-browser` depends on the matching `titan` release (`titan == 0.6.3`),
+inherits `TITAN_BUILD_PROFILE` (`production` by default; set
+`TITAN_BUILD_PROFILE=validation` for a validation prefix, or reinstall with
+`luarocks install --force titan-browser`), and installs into the active rocks
+tree (pass `--tree "$ROCKS_TREE"` for a
+[separate rocks tree](#a-separate-rocks-tree)).
+
+From a Titan Git checkout, you can also run the underlying Make targets
+directly:
 
 <!-- doc-check: run -->
 ```sh
@@ -283,8 +299,9 @@ make lua-browser PREFIX="$PREFIX"
 make browser-sdk PREFIX="$PREFIX"
 ```
 
-On Windows, run `make -f Makefile.win lua-browser` and
-`make -f Makefile.win browser-sdk` from MSYS2 CLANG64 (see
+On Windows, run `luarocks.exe install titan-browser` (or
+`make -f Makefile.win lua-browser` and `make -f Makefile.win browser-sdk` from
+a checkout) from MSYS2 CLANG64 (see
 [Build for the browser](windows-build.md#build-for-the-browser)).
 
 - `titanc` locates `clang` (along with `llvm-ar`, `llvm-ranlib`, `wasm-ld`,
@@ -308,9 +325,11 @@ On Windows, run `make -f Makefile.win lua-browser` and
 - To install the browser Lua directly from a standalone source archive of the
   pinned fork commit, pass `FORK_REVISION=<40-hex commit>` to
   `make install-browser PREFIX="$PREFIX"`.
-- Re-run both targets after updating `wasi-sdk`, Binaryen, the Lua fork, or
-  Titan. Use `make uninstall-browser-sdk PREFIX="$PREFIX"` to remove only the
-  browser SDK.
+- Reinstall with `luarocks install --force titan-browser` (or re-run both Make
+  targets in a checkout) after updating `wasi-sdk`, Binaryen, the Lua fork, or
+  Titan. Use `luarocks remove titan-browser` to unregister the browser rock and
+  `make uninstall-browser-sdk PREFIX="$PREFIX"` to remove only the browser SDK
+  files in `lib/titan-browser/0.6/`.
 
 ## What gets installed
 
@@ -417,18 +436,25 @@ system OpenSSL 3.0+ and supports [Bundled OpenSSL](#bundled-openssl).
 
 Run `titan-uninstall` with no arguments from the installation to remove Titan
 itself (plain `luarocks remove titan` leaves external SDK and provider files
-behind). It asks LuaRocks to remove all installed Titan rock versions in the
-tree and, on success, deletes Titan's SDK headers, providers, runtime archive,
-notices, build-profile marker, and `make browser-sdk` files—leaving Lua,
-LuaRocks, dependency rocks, user archives, and `lib/browser/` intact. Pass
-`--luarocks PATH` to select a specific LuaRocks executable.
+behind). If `titan-browser` is installed, remove it first with
+`luarocks remove titan-browser` so LuaRocks' dependency check allows `titan` to
+be removed. `titan-uninstall` asks LuaRocks to remove all installed Titan rock
+versions in the tree and, on success, deletes Titan's SDK headers, providers,
+runtime archive, notices, build-profile marker, and browser SDK files in
+`lib/titan-browser/0.6/`—leaving Lua, LuaRocks, dependency rocks, user
+archives, and `lib/browser/` intact. Pass `--luarocks PATH` to select a
+specific LuaRocks executable.
 
 To remove a Titan module rock installed through `titan-install`, pass its rock
 name (and optional full rock version) as `titan-uninstall ROCK [VERSION]`; see
 [Uninstalling modules](modules.md#uninstalling).
 
-Run `make uninstall-browser-sdk PREFIX="$PREFIX"` from a checkout to remove
-only the browser SDK files in `lib/titan-browser/0.6/`.
+To remove only the browser SDK without uninstalling Titan, run
+`luarocks remove titan-browser` (if installed via LuaRocks) and either delete
+`lib/titan-browser/0.6/`'s SDK files with
+`make uninstall-browser-sdk PREFIX="$PREFIX"` from a checkout or remove the
+files manually (`titan-browser` is not published through `titan-install`, so
+`titan-uninstall titan-browser` does not apply).
 
 ## Cleaning a checkout
 
@@ -441,9 +467,10 @@ dependency at a time with `clean-luarocks`, `clean-libbacktrace`,
 
 | Command | Removes |
 | --- | --- |
-| `titan-uninstall` | Titan rock, native SDK/provider files, and `make browser-sdk` files in `lib/titan-browser/<ver>/`. |
+| `titan-uninstall` | Titan rock, native SDK/provider files, and browser SDK files in `lib/titan-browser/<ver>/` (run `luarocks remove titan-browser` first if `titan-browser` is installed). |
 | `titan-uninstall ROCK [VERSION]` | Selected Titan module rock and its `titan-install`-published files under `lib/titan/<ver>/`, `include/`, and `lib/` ([Uninstalling modules](modules.md#uninstalling)). |
-| `make uninstall-browser-sdk` | `make browser-sdk` files in `lib/titan-browser/0.6/` (and the directory when empty). |
+| `luarocks remove titan-browser` | The `titan-browser` LuaRocks registration only (`lib/titan-browser/0.6/` is cleaned by `titan-uninstall` or `make uninstall-browser-sdk`; `lib/browser/` stays with `PREFIX`'s Lua installation until deleted manually). |
+| `make uninstall-browser-sdk` | Browser SDK files in `lib/titan-browser/0.6/` (and the directory when empty). |
 | `make clean` | Checkout `out/` tree (including browser SDK/stdlib builds) and generated build artifacts. |
 | `make distclean` | Everything `make clean` removes, plus downloaded dependency trees and checkout-local `.lua`. |
 | *(manual)* | Browser Lua in `lib/browser/` stays with `PREFIX`'s Lua installation until deleted manually. |
