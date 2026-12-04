@@ -70,7 +70,8 @@ The implementation is spread over:
   and the runner `titan-browser-run` with `titan-browser-run.mjs`,
   `titan-browser-node-worker.mjs`, and `titan-browser-page.mjs`; and
 * the Make targets `lua-browser` (`scripts/lua_browser.sh`), `browser-sdk`
-  (`scripts/browser_sdk.lua`), and `titan-stdlib-browser-test`, with the
+  (`scripts/browser_sdk.lua`), and `titan-stdlib-browser-test`, packaged for
+  LuaRocks installations by `titan-browser-0.6.3-1.rockspec`, with the
   build-owned [standard-library checks](#the-browser-standard-library) in
   `scripts/browser_stdlib.lua`, its command-line front end
   `scripts/check_browser_stdlib.lua`, and the suite's stream-separating runner
@@ -128,9 +129,22 @@ the provider as its only native payload. Every runtime and
 LPegLabel object comes from `titanc --target browser -c --incremental
 --print-c-objects --c-source ...`, so Make never duplicates the descriptor's
 flags, and the archives go through the descriptor's `llvm-ar`/`llvm-ranlib` and the
-staged member-verification path. `luarocks make` stays independent of `wasi-sdk` and Binaryen,
-and `make browser-sdk` works into an empty destination. A missing standard
-provider is an ordinary provider miss with source fallback.
+staged member-verification path. The main `titan` rock (`luarocks make
+titan-0.6.3-1.rockspec` / `luarocks install titan`) stays independent of
+`wasi-sdk` and Binaryen, and `make browser-sdk` works into an empty
+destination. A missing standard provider is an ordinary provider miss with
+source fallback.
+
+For installed prefixes outside a checkout, the companion source rock
+`titan-browser` (`titan-browser-0.6.3-1.rockspec`, depending on `lua ~> 5.5`
+and `titan == 0.6.3`) packages steps (1) and (4)–(6) through LuaRocks' `make`
+backend: its build pass runs `lua-browser` and its install pass runs
+`browser-sdk` (selecting `Makefile.win` and `OPENSSL_MODE=system` on Windows so
+`native-source` fetches SQLite without OpenSSL), passing `PREFIX=$(LUA_DIR)`,
+`ROCKS_TREE=$(SCRIPTS_DIR)/..`, `ROCK_LUA=$(LUA)`, and the pinned
+`FORK_REVISION`, while inheriting `TITAN_BUILD_PROFILE` (`production` default;
+`validation` when set in the environment) and the browser toolchain environment
+variables (`WASI_SDK_PATH`, `BINARYEN_ROOT`, `WASM_OPT`, `TITAN_NODE`).
 
 `Makefile` and `Makefile.win` include `scripts/browser.mk`. On Windows the
 recipes pass drive-letter paths to native `lua.exe` and `titanc.exe`; shell
@@ -247,7 +261,7 @@ the fork's `install-browser` with the selected tools and flags (the fork's
 configuration stamp rebuilds stale objects in its separate browser object
 directory), and verifies the installed archive again. Corrupt installed files
 are rebuilt from verified build outputs, never blessed by rewriting the record.
-`luarocks make` and `make browser-sdk` never invoke it.
+The main `titan` rock (`luarocks make titan-0.6.3-1.rockspec`) and `make browser-sdk` never invoke it; `luarocks install titan-browser` invokes `lua-browser` in its build pass before `browser-sdk` in its install pass.
 
 ## Installed paths
 

@@ -118,18 +118,27 @@ Windows output layout and limits:
 Run browser builds from the MSYS2 CLANG64 shell (not `cmd` or PowerShell).
 Install `wasi-sdk` 34 and Binaryen `version_133` (set `WASI_SDK_PATH` and
 `BINARYEN_ROOT` or `WASM_OPT`), install Node 26+, and set `TITAN_NODE` (or put
-Node 26+ first on `PATH`):
+Node 26+ first on `PATH`). With `LUAROCKS_CONFIG` pointing at your SDK's
+`config-5.5.lua`, install the browser Lua and SDK with LuaRocks:
 
 ```sh
-make -f Makefile.win lua-browser PREFIX="$PREFIX"
-make -f Makefile.win browser-sdk PREFIX="$PREFIX"
+export LUAROCKS_CONFIG="$(cygpath -m "$PREFIX/etc/luarocks/config-5.5.lua")"
+"$PREFIX/bin/luarocks.exe" --lua-version=5.5 --tree="$PREFIX" install titan-browser
 titanc --target browser -o out-browser --exe out-browser/app.mjs app
 sh "$PREFIX/lib/titan-browser/0.6/titan-browser-run" out-browser/app.mjs
 ```
 
-Keep `TITAN_BUILD_PROFILE` consistent between `make browser-sdk` and consumer
-links. For Chromium runs, set `TITAN_CHROME` to the headless browser
-executable. See [WebAssembly and the browser target](browser-target.md).
+From a Titan source checkout, you can run the underlying Make targets directly:
+
+```sh
+make -f Makefile.win lua-browser PREFIX="$PREFIX"
+make -f Makefile.win browser-sdk PREFIX="$PREFIX"
+```
+
+Keep `TITAN_BUILD_PROFILE` consistent between `luarocks.exe install titan-browser`
+(or `make -f Makefile.win browser-sdk`) and consumer links. For Chromium runs,
+set `TITAN_CHROME` to the headless browser executable. See
+[WebAssembly and the browser target](browser-target.md).
 
 ## Long double on worker threads
 

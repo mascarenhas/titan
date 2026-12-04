@@ -225,9 +225,9 @@ jobs:
       - name: Prepare compiler and test dependencies
         run: |
           bash spec/support/ci_retry_luarocks_dependencies.sh \
-            luarocks make --only-deps
+            luarocks make --only-deps titan-0.6.3-1.rockspec
           bash spec/support/ci_retry_luarocks_dependencies.sh \
-            luarocks test --prepare
+            luarocks test --prepare titan-0.6.3-1.rockspec
 
       - name: Save the Lua SDK and libbacktrace build
         if: contains(fromJSON('["native","full"]'), matrix.suite) && steps.core-cache.outputs.cache-hit != 'true'
@@ -273,7 +273,7 @@ jobs:
 
       - name: Build and install the rock
         run: |
-          luarocks make --force
+          luarocks make --force titan-0.6.3-1.rockspec
           provider="$PREFIX/lib/titan/0.6/titan.so"
           static_archive="${provider%.so}.a"
           runtime_archive="$PREFIX/lib/titan/0.6/libtitan.a"
@@ -311,7 +311,7 @@ jobs:
         if: contains(fromJSON('["native","full"]'), matrix.suite)
         run: |
           make stdlib-test EXTRA_TEST_FLAGS="-o gtest -v"
-          luarocks make --force
+          luarocks make --force titan-0.6.3-1.rockspec
           log="$RUNNER_TEMP/titan-native-identical-reinstall.log"
           make titan-stdlib-test-build TITAN_VERBOSE=1 2>&1 | tee "$log"
           grep -Eq '^Titan object hit ' "$log"

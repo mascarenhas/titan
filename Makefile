@@ -581,7 +581,7 @@ help: ## Show this help
 	@echo "For a standalone installation, choose one writable PREFIX and run:"
 	@echo "  make lua PREFIX=/path"
 	@echo "  export PATH=/path/bin:\$$PATH"
-	@echo "  make luarocks && luarocks make"
+	@echo "  make luarocks && luarocks make titan-$(TITAN_ROCK_VERSION).rockspec"
 	@echo "Later Make commands detect PREFIX from Titan's Lua on PATH."
 
 include $(TITAN_MAKEFILE_DIR)scripts/install_compiler.mk
@@ -1633,14 +1633,14 @@ endif
 test: lua luarocks ## Build/install the rock and run the suite via `luarocks test`
 	+$(RECURSIVE_WRAPPER_GUARD) unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 TITAN_TARGET; \
 	  PREFIX="$(PREFIX)" PATH="$(PREFIX)/bin:$$PATH" \
-	  "$(PREFIX)/bin/luarocks" make --force
+	  "$(PREFIX)/bin/luarocks" make --force titan-$(TITAN_ROCK_VERSION).rockspec
 	+$(RECURSIVE_WRAPPER_GUARD) unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 TITAN_TARGET; \
 		PREFIX="$(PREFIX)" PATH="$(PREFIX)/bin:$$PATH" \
 		EXTRA_TEST_FLAGS=$(call make_shell_quote,$(strip $(EXTRA_TEST_FLAGS))) \
 		BUSTED_FILTER=$(call make_shell_quote_value,BUSTED_FILTER) \
 		TITAN_FILTER=$(call make_shell_quote_value,TITAN_FILTER) \
 		TITAN_TEST_TIMEOUT=$(call make_shell_quote,$(TITAN_TEST_TIMEOUT)) \
-		"$(PREFIX)/bin/luarocks" test
+		"$(PREFIX)/bin/luarocks" test titan-$(TITAN_ROCK_VERSION).rockspec
 
 clean-stdlib: ## Remove standard-library compiler outputs
 	rm -rf $(call make_shell_quote,$(TITAN_OUTPUT_DIR)/titan) $(call make_shell_quote,$(TITAN_OUTPUT_DIR)/.titan-links)
