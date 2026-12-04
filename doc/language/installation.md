@@ -469,7 +469,7 @@ dependency at a time with `clean-luarocks`, `clean-libbacktrace`,
 | --- | --- |
 | `titan-uninstall` | Titan rock, native SDK/provider files, and browser SDK files in `lib/titan-browser/<ver>/` (run `luarocks remove titan-browser` first if `titan-browser` is installed). |
 | `titan-uninstall ROCK [VERSION]` | Selected Titan module rock and its `titan-install`-published files under `lib/titan/<ver>/`, `include/`, and `lib/` ([Uninstalling modules](modules.md#uninstalling)). |
-| `luarocks remove titan-browser` | The `titan-browser` LuaRocks registration (keeps `lib/titan-browser/0.6/` and `lib/browser/` until cleaned up by `titan-uninstall` or `make uninstall-browser-sdk`). |
+| `luarocks remove titan-browser` | The `titan-browser` LuaRocks registration only (`lib/titan-browser/0.6/` is cleaned by `titan-uninstall` or `make uninstall-browser-sdk`; `lib/browser/` stays with `PREFIX`'s Lua installation until deleted manually). |
 | `make uninstall-browser-sdk` | Browser SDK files in `lib/titan-browser/0.6/` (and the directory when empty). |
 | `make clean` | Checkout `out/` tree (including browser SDK/stdlib builds) and generated build artifacts. |
 | `make distclean` | Everything `make clean` removes, plus downloaded dependency trees and checkout-local `.lua`. |
