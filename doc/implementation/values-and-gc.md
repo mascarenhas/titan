@@ -221,25 +221,26 @@ metatable cached in `_mod` (`coder._nominal_metatable_expr`) and uses the udata
 as the value:
 
 ```c
-if (TITAN_LIKELY(ttisfulluserdata($EXP))) {
-  Udata* _ud = uvalue($EXP);
-  if (TITAN_LIKELY(_ud->metatable == $MT)) {
-    $VAR = _ud;
+{
+  const TValue *_titan_nv = ($EXP);
+  if (TITAN_LIKELY(ttisfulluserdata(_titan_nv)
+      && uvalue(_titan_nv)->metatable == $MT)) {
+    $VAR = uvalue(_titan_nv);
   } else {
-    /* luaH_get(hvalue(&G(L)->l_registry), metatable pointer) for the found name */
-    $THROWUNKNOWN or $THROWNAMED
+    $THROW /* calls titan_found_type_name(L, _titan_nv) */
   }
-} else { $THROWPRIM }
+}
 ```
 
-All three failure arms raise `file:line:col: type error, expected %s but found
-%s`, with the expected name printed as the FQTN and the found name taken from
-the reverse metatable-to-name registry entry when the value is some *other*
-Titan nominal, or from `lua_typename` for a non-userdata. The lookup uses
-`luaH_get` directly on `G(L)->l_registry`, so it does not push or pop Lua stack
-slots. A userdata without a reverse entry reports the static name `userdata`; it
-neither consults `__name` nor invokes `__tostring`. `spec/coder/coder_spec.lua`
-asserts both `expected test.Rec but found test.Point` and
+Failure raises `file:line:col: type error, expected %s but found %s`, with the
+expected name printed as the FQTN and the found name returned by
+`titan_found_type_name(L, _titan_nv)` (`titan-runtime/titan.c`): the reverse
+metatable-to-name registry entry when the value is some *other* Titan nominal
+(read with `luaH_get` directly on `G(L)->l_registry`, including a `NULL`
+metatable key, so it never pushes or pops Lua stack slots), `"userdata"` for an
+unknown full userdata (neither consulting `__name` nor invoking `__tostring`),
+or `lua_typename` for any non-userdata. `spec/coder/coder_spec.lua` asserts
+both `expected test.Rec but found test.Point` and
 `expected test.Rec but found number`, and proves that an unknown userdata's
 `__tostring` is not called. Interface targets use a separate branch that can
 also accept a compiler-witnessed metatable entry; see

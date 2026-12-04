@@ -513,7 +513,7 @@ end
 -- File-local Lua wrappers, lambdas, and module initializers deliberately do
 -- not participate. Source-visible local native entries have hidden cross-object
 -- linkage and do participate because they can still collide at final link.
-function coder.external_symbols(modname, ast)
+function coder.external_symbols(modname, ast, options)
     local mangled = mangle_qn(modname)
     local symbols = {
         { symbol = mangled .. "_abi", owner = "module ABI entry" },
@@ -550,11 +550,18 @@ function coder.external_symbols(modname, ast)
                 local owner = "method '" .. node._type.fqtn .. ":" ..
                     node._type.name .. "'"
                 add(method_name(node._type), owner)
-                add(bound_method_name(node._type), owner .. " bound entry")
-                add(bound_method_luaname(node._type),
-                    owner .. " bound Lua entry")
-                add(coder._bound_method_strictname(node._type),
-                    owner .. " bound strict entry")
+                local emit_bound = not node.islocal
+                    or not (options and options.seal_locals)
+                    or (options.bound_local_methods
+                        and options.bound_local_methods[
+                            node._type.fqtn .. ":" .. node._type.name])
+                if emit_bound then
+                    add(bound_method_name(node._type), owner .. " bound entry")
+                    add(bound_method_luaname(node._type),
+                        owner .. " bound Lua entry")
+                    add(coder._bound_method_strictname(node._type),
+                        owner .. " bound strict entry")
+                end
             elseif node._tag == "Ast.TopLevelInterface" then
                 for _, method in ipairs(node._type.methods) do
                     local owner = "interface method '" .. method.fqtn

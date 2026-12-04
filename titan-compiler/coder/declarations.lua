@@ -366,37 +366,18 @@ function genluaentry(tlcontext, titan_name, titan_entry, typ, loc,
     local argcheck
     if varargtype then
         argcheck = render([[
-        ptrdiff_t _nargs = L->top.p - func - 1 - $HIDDEN;
-        if (_nargs < $EXPECTED) {
-            ptrdiff_t _missing = $EXPECTED - _nargs;
-            titan_ensure_stack(L, (int)_missing);
-            func = L->ci->func.p;
-            while (_missing-- > 0) {
-                setnilvalue2s(L->top.p);
-                L->top.p++;
-                _nargs++;
-            }
-        }]], {
+        ptrdiff_t _nargs = titan_lua_entry_pad_args(L, $EXPECTED, $HIDDEN);]], {
             EXPECTED = c_integer_literal(#params),
             HIDDEN = c_integer_literal(hidden),
-            NAME = c_string_literal(titan_name),
+        })
+    elseif #params > 0 then
+        argcheck = render([[
+        (void)titan_lua_entry_pad_args(L, $EXPECTED, $HIDDEN);]], {
+            EXPECTED = c_integer_literal(#params),
+            HIDDEN = c_integer_literal(hidden),
         })
     else
-        argcheck = render([[
-        ptrdiff_t _nargs = L->top.p - func - 1 - $HIDDEN;
-        if (_nargs < $EXPECTED) {
-            ptrdiff_t _missing = $EXPECTED - _nargs;
-            titan_ensure_stack(L, (int)_missing);
-            func = L->ci->func.p;
-            while (_missing-- > 0) {
-                setnilvalue2s(L->top.p);
-                L->top.p++;
-                _nargs++;
-            }
-        }]], {
-            EXPECTED = c_integer_literal(#params),
-            HIDDEN = c_integer_literal(hidden),
-        })
+        argcheck = ""
     end
     local module_setup = "Udata *_mod = uvalue(&_fn->upvalue[0]);"
     local carrier
@@ -408,34 +389,11 @@ function genluaentry(tlcontext, titan_name, titan_entry, typ, loc,
                 or types.equals(adapter.target, typ),
                 "callable strict relay has a mismatched target")
             carrier = render([[
-            ptrdiff_t _strict_raw_nargs = L->top.p - func - 1;
-            if (TITAN_UNLIKELY(_strict_raw_nargs < 1
-                    || !ttisCclosure(s2v(func + 1)))) {
-                return luaL_error(L,
-                    "invalid callable strict-relay carrier");
-            }
-            CClosure *_fn = clCvalue(s2v(func + 1));
-            if (TITAN_UNLIKELY(_fn->nupvalues < 6
-                    || !ttisfulluserdata(&_fn->upvalue[0])
-                    || !ttislightuserdata(&_fn->upvalue[1])
-                    || !ttislightuserdata(&_fn->upvalue[2])
-                    || !ttislightuserdata(&_fn->upvalue[3])
-                    || !ttisCclosure(
-                        &_fn->upvalue[_fn->nupvalues - 2])
-                    || !ttislcf(&_fn->upvalue[
-                        _fn->nupvalues - 1])
-                    || pvalue(&_fn->upvalue[2])
-                        != titan_cast_func(void *, $ADAPTER)
-                    || pvalue(&_fn->upvalue[3])
-                        != TITAN_BRAND
-                    || fvalue(&_fn->upvalue[_fn->nupvalues - 1])
-                        != $STRICTENTRY)) {
-                return luaL_error(L,
-                    "invalid callable strict-relay wrapper");
-            }
+            CClosure *_fn = titan_strict_adapter_carrier(
+                L, titan_cast_func(void *, $ADAPTER), $STRICTENTRY,
+                sizeof($NATIVETYPE));
             Udata *_mod = uvalue(&_fn->upvalue[0]);
-            if (TITAN_UNLIKELY(_mod->len < sizeof($NATIVETYPE)
-                    || pvalue(&_fn->upvalue[1]) != $FUNCTAG)) {
+            if (TITAN_UNLIKELY(pvalue(&_fn->upvalue[1]) != $FUNCTAG)) {
                 return luaL_error(L,
                     "invalid callable strict-relay wrapper");
             }
@@ -448,25 +406,10 @@ function genluaentry(tlcontext, titan_name, titan_entry, typ, loc,
         else
             assert(options.lua_entry)
             carrier = render([[
-            ptrdiff_t _strict_raw_nargs = L->top.p - func - 1;
-            if (TITAN_UNLIKELY(_strict_raw_nargs < 1
-                    || !ttisCclosure(s2v(func + 1)))) {
-                return luaL_error(L, "invalid Titan strict-call carrier");
-            }
-            CClosure *_fn = clCvalue(s2v(func + 1));
-            if (TITAN_UNLIKELY(_fn->nupvalues < 5
-                    || _fn->f != $LUAENTRY
-                    || !ttisfulluserdata(&_fn->upvalue[0])
-                    || !ttislightuserdata(&_fn->upvalue[1])
-                    || !ttislightuserdata(&_fn->upvalue[2])
-                    || !ttislcf(&_fn->upvalue[_fn->nupvalues - 1])
-                    || fvalue(&_fn->upvalue[_fn->nupvalues - 1])
-                        != $STRICTENTRY)) {
-                return luaL_error(L, "invalid Titan strict-call closure");
-            }
+            CClosure *_fn = titan_strict_entry_carrier(
+                L, $LUAENTRY, $STRICTENTRY, sizeof($NATIVETYPE));
             Udata *_mod = uvalue(&_fn->upvalue[0]);
-            if (TITAN_UNLIKELY(_mod->len < sizeof($NATIVETYPE) ||
-                    pvalue(&_fn->upvalue[1]) != $FUNCTAG)) {
+            if (TITAN_UNLIKELY(pvalue(&_fn->upvalue[1]) != $FUNCTAG)) {
                 return luaL_error(L, "mistagged Titan strict-call closure");
             }
             ]], {
@@ -479,32 +422,12 @@ function genluaentry(tlcontext, titan_name, titan_entry, typ, loc,
         module_setup = ""
     else
         carrier = render([[
-        CClosure *_fn = clCvalue(s2v(func));
-        /* Callable views keep the source's genuine-Lua entry, but their
-         * native adapter and module belong to the adapting consumer. Follow
-         * the checked source trailer before reading source-owned payload. */
-        while (_fn->nupvalues >= 6
-                && ttisfulluserdata(&_fn->upvalue[0])
-                && ttislightuserdata(&_fn->upvalue[3])
-                && pvalue(&_fn->upvalue[3]) == TITAN_BRAND
-                && ttislightuserdata(&_fn->upvalue[2])
-                && ttislcf(&_fn->upvalue[_fn->nupvalues - 1])
-                && ttisCclosure(&_fn->upvalue[_fn->nupvalues - 2])
-                && pvalue(&_fn->upvalue[2])
-                    != titan_cast_func(void *, $NATIVE)) {
-            CClosure *_source = clCvalue(
-                &_fn->upvalue[_fn->nupvalues - 2]);
-            if (TITAN_UNLIKELY(_source->f != _fn->f
-                    || _source->nupvalues + 1 != _fn->nupvalues)) {
-                return luaL_error(L, "invalid callable Lua-entry source");
-            }
-            _fn = _source;
-        }
+        CClosure *_fn = titan_lua_entry_carrier(
+            L, titan_cast_func(void *, $NATIVE));
         ]], { NATIVE = options.native_carrier_entry or titan_entry })
     end
     return definitionline(loc) .. render([[
     $STORAGE int $LUANAME(lua_State *L) {
-        StkId func = L->ci->func.p;
         $CARRIER
         $ARGCHECK
         $ERRORSLOT
@@ -1225,14 +1148,7 @@ end
 --     immediately after return, before later work can collect it; returning
 --     itself cannot run the collector.
 -- Implementation notes: doc/implementation/codegen-overview.md#the-titan-native-function-and-its-calling-convention
-function codefuncdec(tlcontext, node)
-    local ctx = newcontext(tlcontext)
-    ctx._coverage_generated = node._record_constructor or node._union_constructor
-    local stats = {}
-    local rettype = node._type.rettypes[1]
-    local has_function_value = node._tag ~= "Ast.TopLevelFunc"
-        or not node.islocal
-        or node._closure_upvalue
+function coder._emit_func_wrappers(tlcontext, node)
     local fname, luaname, strictname, tracename
     if node._tag == "Ast.TopLevelFunc" then
         fname = func_name(tlcontext.module, node.name, node.islocal)
@@ -1240,26 +1156,71 @@ function codefuncdec(tlcontext, node)
         strictname = coder._func_strictname(
             tlcontext.module, node.name, node.islocal)
         tracename = tlcontext.module .. "." .. node.name
-        register_trace_name(tlcontext, fname, tracename)
-        if has_function_value then
-            register_trace_name(tlcontext, strictname, tracename)
-        end
     elseif node._tag == "Ast.TopLevelStatic" then
         fname = static_name(node._type)
         luaname = static_luaname(node._type)
         strictname = coder._static_strictname(node._type)
-        -- fqtn is "<module>.<record>"; a static is "<module>.<record>.<static>".
         tracename = node._type.fqtn .. "." .. node._type.name
-        register_trace_name(tlcontext, fname, tracename)
-        register_trace_name(tlcontext, strictname, tracename)
     else
         assert(node._tag == "Ast.TopLevelMethod")
         fname = method_name(node._type)
         luaname = method_luaname(node._type)
+        tracename = node._type.fqtn .. ":" .. node._type.name
+    end
+    coder._record_private_symbol(tlcontext, luaname,
+        "function '" .. tracename .. "' Lua entry")
+    node._luabody = genluaentry(
+        tlcontext, node.name, fname, node._type, node.loc, luaname, {
+            dynamic_plans = node._lua_dynamic_plans,
+            dynamic_vararg_plan = node._lua_vararg_dynamic_plan,
+        })
+    local sig = "TITAN_MODULE_PRIVATE int " .. luaname .. "(lua_State *L);"
+    if strictname then
+        register_trace_name(tlcontext, strictname, tracename)
+        coder._record_private_symbol(tlcontext, strictname,
+            "function '" .. tracename .. "' strict entry")
+        node._strictbody = genluaentry(
+            tlcontext, node.name, fname, node._type, node.loc, strictname, {
+                strict = true,
+                strict_name = strictname,
+                lua_entry = luaname,
+                strict_plans = node._strict_guard_plans,
+                strict_vararg_plan = node._strict_vararg_guard_plan,
+            })
+        sig = sig .. "\n    TITAN_MODULE_PRIVATE int " .. strictname
+            .. "(lua_State *L);"
+        coder._transfer_register_source(tlcontext,
+            types.Function(node._type.params, node._type.rettypes, false,
+                node._type.varargtype, node._type.flexrettype),
+            fname, luaname, strictname, {}, node.loc)
+    end
+    return sig
+end
+
+function codefuncdec(tlcontext, node)
+    node._luabody = nil
+    node._strictbody = nil
+    node._boundsig = nil
+    node._boundbody = nil
+    local ctx = newcontext(tlcontext)
+    ctx._coverage_generated = node._record_constructor or node._union_constructor
+    local stats = {}
+    local rettype = node._type.rettypes[1]
+    local fname, tracename
+    if node._tag == "Ast.TopLevelFunc" then
+        fname = func_name(tlcontext.module, node.name, node.islocal)
+        tracename = tlcontext.module .. "." .. node.name
+    elseif node._tag == "Ast.TopLevelStatic" then
+        fname = static_name(node._type)
+        -- fqtn is "<module>.<record>"; a static is "<module>.<record>.<static>".
+        tracename = node._type.fqtn .. "." .. node._type.name
+    else
+        assert(node._tag == "Ast.TopLevelMethod")
+        fname = method_name(node._type)
         -- fqtn is "<module>.<record>"; a method is "<module>.<record>:<method>".
         tracename = node._type.fqtn .. ":" .. node._type.name
-        register_trace_name(tlcontext, fname, tracename)
     end
+    register_trace_name(tlcontext, fname, tracename)
     -- Detect a `StatTry` in this function's body up front. Nested
     -- function/lambda bodies have their own contexts and are not scanned.
     ctx.has_try = stat_contains_try(node.block)
@@ -1403,34 +1364,13 @@ function codefuncdec(tlcontext, node)
         ISLOCAL = node.islocal and "TITAN_SOURCE_LOCAL" or "",
         SIGNATURE = nativesig,
     })
-    node._luabody = genluaentry(
-        tlcontext, node.name, fname, node._type, node.loc, luaname, {
-            dynamic_plans = node._lua_dynamic_plans,
-            dynamic_vararg_plan = node._lua_vararg_dynamic_plan,
-        })
-    if has_function_value then
-        coder._record_private_symbol(tlcontext, luaname,
-            "function '" .. tracename .. "' Lua entry")
-        node._sig = node._sig .. "\n    TITAN_MODULE_PRIVATE int " .. luaname
-            .. "(lua_State *L);"
-    end
-    if strictname and has_function_value then
-        coder._record_private_symbol(tlcontext, strictname,
-            "function '" .. tracename .. "' strict entry")
-        node._strictbody = genluaentry(
-            tlcontext, node.name, fname, node._type, node.loc, strictname, {
-                strict = true,
-                strict_name = strictname,
-                lua_entry = luaname,
-                strict_plans = node._strict_guard_plans,
-                strict_vararg_plan = node._strict_vararg_guard_plan,
-            })
-        node._sig = node._sig .. "\n    TITAN_MODULE_PRIVATE int " .. strictname
-            .. "(lua_State *L);"
-        coder._transfer_register_source(tlcontext,
-            types.Function(node._type.params, node._type.rettypes, false,
-                node._type.varargtype, node._type.flexrettype),
-            fname, luaname, strictname, {}, node.loc)
+    local deferred = tlcontext.seal_locals and node.islocal
+    local emit_wrappers = not deferred
+        and (node._tag ~= "Ast.TopLevelFunc"
+             or not node.islocal
+             or node._closure_upvalue ~= nil)
+    if emit_wrappers then
+        node._sig = node._sig .. "\n    " .. coder._emit_func_wrappers(tlcontext, node)
     end
 end
 
@@ -1636,7 +1576,8 @@ end
 -- (codelambdadec) read these; assigning here (lazily) keeps the native/Lua names
 -- stable across the two.
 function lambda_register(tlcontext, node)
-    if not node._lambda_native then
+    if not tlcontext.lambda_seen[node] then
+        tlcontext.lambda_seen[node] = true
         local n = tlcontext.lambda_count
         tlcontext.lambda_count = n + 1
         local stem = coder._private_symbol(tlcontext.module, "lambda", n)
@@ -1811,6 +1752,11 @@ function codemethodref(ctx, node)
         modexpr = render("uvalue(&_mod->uv[$INDEX].uv)", {
             INDEX = c_integer_literal(ctx.modules[mod]),
         })
+    elseif not is_interface and tlcontext.seal_locals then
+        local method_key = mtype.fqtn .. ":" .. mtype.name
+        if tlcontext.local_method_nodes[method_key] then
+            tlcontext.demanded_local_methods[method_key] = true
+        end
     end
 
     ctx.uses_base_off = true

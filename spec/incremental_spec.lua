@@ -163,7 +163,7 @@ local function certificate()
     return { configuration = configuration(), layout = "flat",
         roots = {}, generated = { { bytes = 9, sha256 = sha256.hex("generated"), semantic = "expanded" } },
         sources = { { path = fixture_path("/src/main.titan"), sha256 = sha256.hex("source") } },
-        stem = fixture_path("/out/main"), codegen = { c_parts = 1, split_threshold = 0, test_flags = false },
+        stem = fixture_path("/out/main"), codegen = { c_parts = 1, split_threshold = 0, test_flags = false, seal_locals = false },
         imports = {}, owners = {}, bindings = {}, providers = {},
         interface = { public = "public", source = "source-private" }, object_identity = "recipe" }
 end
@@ -2756,5 +2756,32 @@ describe("incremental local certification", function()
         local ok, err = pcall(incremental.certify_local, interrupted, "main", interrupted_source)
         assert.is_false(ok)
         assert.equal(cancelled, err)
+    end)
+
+    it("checks codegen.seal_locals in verdict rather than certify_local and requires boolean schema", function()
+        local open_rec = record()
+        local sealed_cert = certificate()
+        sealed_cert.codegen.seal_locals = true
+        local sealed_rec = record(sealed_cert)
+
+        local open_plan = plan({})
+        local sealed_plan = plan({})
+        sealed_plan.sealed_modules = { main = true }
+
+        assert.equal("hit", incremental.verdict(open_rec, open_plan).status)
+        assert.equal("hit", incremental.verdict(sealed_rec, sealed_plan).status)
+        -- Open object is a strict superset and is reused by a sealed plan.
+        assert.equal("hit", incremental.verdict(open_rec, sealed_plan).status)
+
+        local to_open = incremental.verdict(sealed_rec, open_plan)
+        assert.equal("miss", to_open.status)
+        assert.equal("codegen-options", to_open.reason)
+        assert.equal("seal_locals", to_open.detail)
+
+        local bad_cert = certificate()
+        bad_cert.codegen.seal_locals = nil
+        local invalid = incremental.verdict(record(bad_cert), open_plan)
+        assert.equal("miss", invalid.status)
+        assert.equal("record-schema", invalid.reason)
     end)
 end)

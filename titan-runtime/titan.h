@@ -861,4 +861,66 @@ static l_inline Table *titan_ensure_metatables_table(lua_State *L) {
   return hvalue(v);
 }
 
+/* Cold nominal mismatch diagnostic helper: returns the Titan FQTN from the
+** reverse metatable registry (including a NULL metatable key), "userdata" for
+** an unknown full userdata, or lua_typename for any other value, without
+** pushing onto or popping from the Lua stack. */
+TITAN_RUNTIME_FUNC const char *titan_found_type_name(lua_State *L,
+                                                     const TValue *v);
+
+/* Shared Lua-stack entry carrier, argument padding, and closure-transfer
+** helpers used by generated module C to avoid duplicating boilerplate across
+** every wrapper and transfer entry. */
+TITAN_RUNTIME_FUNC CClosure *titan_lua_entry_unwrap(lua_State *L,
+                                                    CClosure *fn,
+                                                    void *native);
+static l_inline CClosure *titan_lua_entry_carrier(lua_State *L, void *native) {
+  CClosure *fn = clCvalue(s2v(L->ci->func.p));
+  if (TITAN_UNLIKELY(fn->nupvalues >= 6 &&
+                     ttislightuserdata(&fn->upvalue[2]) &&
+                     pvalue(&fn->upvalue[2]) != native)) {
+    return titan_lua_entry_unwrap(L, fn, native);
+  }
+  return fn;
+}
+
+TITAN_RUNTIME_FUNC CClosure *titan_strict_entry_carrier(
+    lua_State *L, lua_CFunction lua_entry, lua_CFunction strict_entry,
+    size_t native_size);
+TITAN_RUNTIME_FUNC CClosure *titan_strict_adapter_carrier(
+    lua_State *L, void *adapter, lua_CFunction strict_entry,
+    size_t native_size);
+
+TITAN_RUNTIME_FUNC void titan_lua_entry_pad_nil(lua_State *L,
+                                                ptrdiff_t missing);
+static l_inline ptrdiff_t titan_lua_entry_pad_args(lua_State *L,
+                                                   ptrdiff_t expected,
+                                                   int hidden) {
+  ptrdiff_t nargs = L->top.p - L->ci->func.p - 1 - hidden;
+  if (TITAN_UNLIKELY(nargs < expected)) {
+    titan_lua_entry_pad_nil(L, expected - nargs);
+    return expected;
+  }
+  return nargs;
+}
+
+TITAN_RUNTIME_FUNC void titan_transfer_project_empty(lua_State *L,
+                                                     CClosure *fn,
+                                                     lua_CFunction coercive);
+TITAN_RUNTIME_FUNC void titan_transfer_restore_empty(lua_State *L,
+                                                     Udata *mod,
+                                                     lua_CFunction coercive,
+                                                     const void *tag,
+                                                     void *native,
+                                                     lua_CFunction strict);
+TITAN_RUNTIME_FUNC void titan_transfer_project_adapter(lua_State *L,
+                                                       CClosure *fn);
+TITAN_RUNTIME_FUNC void titan_transfer_restore_adapter(lua_State *L,
+                                                       Udata *mod,
+                                                       int capture_base,
+                                                       const void *source_tag,
+                                                       const void *target_tag,
+                                                       void *native,
+                                                       lua_CFunction strict);
+
 #endif

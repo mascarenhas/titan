@@ -215,11 +215,16 @@ function codevar(ctx, node)
                     "function", node._decl),
             }))
         elseif node._decl._tag == "Type.StaticMethod"
-               and ctx.tlcontext.static_slots[node._decl.fqtn .. "." .. node._decl.name] then
+               and (ctx.tlcontext.static_slots[node._decl.fqtn .. "." .. node._decl.name]
+                    or (ctx.tlcontext.seal_locals
+                        and ctx.tlcontext.local_static_nodes[
+                            node._decl.fqtn .. "." .. node._decl.name])) then
             -- Same-module nominal static: read its canonical closure directly.
+            local key = node._decl.fqtn .. "." .. node._decl.name
+            local slot = ctx.tlcontext.static_slots[key]
+                or coder._demand_local_static(ctx.tlcontext, key)
             return "", getslot(node._type, nil, render("&_mod->uv[$SLOT].uv", {
-                SLOT = c_integer_literal(
-                    ctx.tlcontext.static_slots[node._decl.fqtn .. "." .. node._decl.name]),
+                SLOT = c_integer_literal(slot),
             }))
         elseif node._decl._tag == "Type.StaticMethod"
                and node._alias_namespace then
@@ -267,8 +272,13 @@ function codevar(ctx, node)
     elseif node._decl._tag == "Ast.TopLevelFunc" then
         -- Reference to a top-level function as a first-class value: read its
         -- canonical closure from the shadow upvalue slot, boxed as a TValue.
+        local slot = node._decl._closure_upvalue
+        if slot == nil and ctx.tlcontext.seal_locals and node._decl.islocal then
+            slot = coder._demand_local_func(ctx.tlcontext, node._decl)
+        end
+        assert(slot ~= nil, "top-level function lacks canonical closure slot")
         return "", getslot(node._type, nil, render("&_mod->uv[$SLOT].uv", {
-            SLOT = c_integer_literal(node._decl._closure_upvalue)
+            SLOT = c_integer_literal(slot)
         }))
     elseif ctx.captures and ctx.captures[node._decl] then
         -- Inside a lambda body: the variable is captured from an enclosing

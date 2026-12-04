@@ -2464,3 +2464,162 @@ l_noret titan_unwind(lua_State *L) {
     L = titan_unwind_cross(L, outermost);
   }
 }
+
+/* Implementation notes: doc/implementation/lua-interop-internals.md#dynamic-boundary-conversion */
+const char *titan_found_type_name(lua_State *L, const TValue *v) {
+  if (ttisfulluserdata(v)) {
+    Udata *ud = uvalue(v);
+    TValue key;
+    TValue name;
+    setpvalue(&key, (void *)ud->metatable);
+    lu_byte tag = luaH_get(hvalue(&G(L)->l_registry), &key, &name);
+    if (!tagisempty(tag) && ttisstring(&name)) {
+      return getstr(tsvalue(&name));
+    }
+    return "userdata";
+  }
+  return lua_typename(L, ttype(v));
+}
+
+/* Implementation notes: doc/implementation/lua-interop-internals.md#the-two-lua-stack-entries-genluaentry */
+CClosure *titan_lua_entry_unwrap(lua_State *L, CClosure *fn, void *native) {
+  while (fn->nupvalues >= 6 &&
+         ttisfulluserdata(&fn->upvalue[0]) &&
+         ttislightuserdata(&fn->upvalue[3]) &&
+         pvalue(&fn->upvalue[3]) == TITAN_BRAND &&
+         ttislightuserdata(&fn->upvalue[2]) &&
+         ttislcf(&fn->upvalue[fn->nupvalues - 1]) &&
+         ttisCclosure(&fn->upvalue[fn->nupvalues - 2]) &&
+         pvalue(&fn->upvalue[2]) != native) {
+    CClosure *source = clCvalue(&fn->upvalue[fn->nupvalues - 2]);
+    if (TITAN_UNLIKELY(source->f != fn->f ||
+                       source->nupvalues + 1 != fn->nupvalues)) {
+      luaL_error(L, "invalid callable Lua-entry source");
+    }
+    fn = source;
+  }
+  return fn;
+}
+
+CClosure *titan_strict_entry_carrier(lua_State *L, lua_CFunction lua_entry,
+                                     lua_CFunction strict_entry,
+                                     size_t native_size) {
+  StkId func = L->ci->func.p;
+  ptrdiff_t raw_nargs = L->top.p - func - 1;
+  if (TITAN_UNLIKELY(raw_nargs < 1 || !ttisCclosure(s2v(func + 1)))) {
+    luaL_error(L, "invalid Titan strict-call carrier");
+  }
+  CClosure *fn = clCvalue(s2v(func + 1));
+  if (TITAN_UNLIKELY(fn->nupvalues < 5 ||
+                     fn->f != lua_entry ||
+                     !ttisfulluserdata(&fn->upvalue[0]) ||
+                     !ttislightuserdata(&fn->upvalue[1]) ||
+                     !ttislightuserdata(&fn->upvalue[2]) ||
+                     !ttislcf(&fn->upvalue[fn->nupvalues - 1]) ||
+                     fvalue(&fn->upvalue[fn->nupvalues - 1]) != strict_entry)) {
+    luaL_error(L, "invalid Titan strict-call closure");
+  }
+  Udata *mod = uvalue(&fn->upvalue[0]);
+  if (TITAN_UNLIKELY(mod->len < native_size)) {
+    luaL_error(L, "mistagged Titan strict-call closure");
+  }
+  return fn;
+}
+
+CClosure *titan_strict_adapter_carrier(lua_State *L, void *adapter,
+                                       lua_CFunction strict_entry,
+                                       size_t native_size) {
+  StkId func = L->ci->func.p;
+  ptrdiff_t raw_nargs = L->top.p - func - 1;
+  if (TITAN_UNLIKELY(raw_nargs < 1 || !ttisCclosure(s2v(func + 1)))) {
+    luaL_error(L, "invalid callable strict-relay carrier");
+  }
+  CClosure *fn = clCvalue(s2v(func + 1));
+  if (TITAN_UNLIKELY(fn->nupvalues < 6 ||
+                     !ttisfulluserdata(&fn->upvalue[0]) ||
+                     !ttislightuserdata(&fn->upvalue[1]) ||
+                     !ttislightuserdata(&fn->upvalue[2]) ||
+                     !ttislightuserdata(&fn->upvalue[3]) ||
+                     !ttisCclosure(&fn->upvalue[fn->nupvalues - 2]) ||
+                     !ttislcf(&fn->upvalue[fn->nupvalues - 1]) ||
+                     pvalue(&fn->upvalue[2]) != adapter ||
+                     pvalue(&fn->upvalue[3]) != TITAN_BRAND ||
+                     fvalue(&fn->upvalue[fn->nupvalues - 1]) != strict_entry)) {
+    luaL_error(L, "invalid callable strict-relay wrapper");
+  }
+  Udata *mod = uvalue(&fn->upvalue[0]);
+  if (TITAN_UNLIKELY(mod->len < native_size)) {
+    luaL_error(L, "invalid callable strict-relay wrapper");
+  }
+  return fn;
+}
+
+void titan_lua_entry_pad_nil(lua_State *L, ptrdiff_t missing) {
+  luaD_checkstack(L, (int)missing);
+  if (L->ci->top.p < L->top.p + missing)
+    L->ci->top.p = L->top.p + missing;
+  while (missing-- > 0) {
+    setnilvalue2s(L->top.p);
+    L->top.p++;
+  }
+}
+
+void titan_transfer_project_empty(lua_State *L, CClosure *fn,
+                                  lua_CFunction coercive) {
+  if (fn->nupvalues != 5 || fn->f != coercive)
+    luaL_error(L, "closure does not match its transfer entry");
+}
+
+void titan_transfer_restore_empty(lua_State *L, Udata *mod,
+                                  lua_CFunction coercive, const void *tag,
+                                  void *native, lua_CFunction strict) {
+  CClosure *closure = luaF_newCclosure(L, 5);
+  closure->f = coercive;
+  setuvalue(L, &closure->upvalue[0], mod);
+  setpvalue(&closure->upvalue[1], (void *)tag);
+  setpvalue(&closure->upvalue[2], native);
+  setpvalue(&closure->upvalue[3], TITAN_BRAND);
+  setfvalue(&closure->upvalue[4], strict);
+  setclCvalue(L, s2v(L->top.p), closure);
+  L->top.p++;
+  lua_assert(iswhite(closure));
+  luaC_checkGC(L);
+}
+
+void titan_transfer_project_adapter(lua_State *L, CClosure *fn) {
+  if (fn->nupvalues < 6)
+    luaL_error(L, "invalid adjusted closure capture");
+  lua_pushtvalue(L, fn->upvalue[fn->nupvalues - 2]);
+}
+
+void titan_transfer_restore_adapter(lua_State *L, Udata *mod, int capture_base,
+                                    const void *source_tag,
+                                    const void *target_tag, void *native,
+                                    lua_CFunction strict) {
+  capture_base = lua_absindex(L, capture_base);
+  TValue source_value = lua_totvalue(L, capture_base);
+  CClosure *source = ttisCclosure(&source_value)
+      ? clCvalue(&source_value) : NULL;
+  if (source == NULL || source->nupvalues < 5 ||
+      source->nupvalues >= MAXUPVAL ||
+      !ttislightuserdata(&source->upvalue[1]) ||
+      pvalue(&source->upvalue[1]) != source_tag ||
+      !ttislightuserdata(&source->upvalue[3]) ||
+      pvalue(&source->upvalue[3]) != TITAN_BRAND) {
+    luaL_error(L, "invalid source closure for transferred adjustment");
+  }
+  unsigned count = source->nupvalues;
+  CClosure *closure = luaF_newCclosure(L, (int)(count + 1));
+  closure->f = source->f;
+  for (unsigned i = 0; i < count - 1; ++i)
+    setobj2n(L, &closure->upvalue[i], &source->upvalue[i]);
+  setuvalue(L, &closure->upvalue[0], mod);
+  setpvalue(&closure->upvalue[1], (void *)target_tag);
+  setpvalue(&closure->upvalue[2], native);
+  setclCvalue(L, &closure->upvalue[count - 1], source);
+  setfvalue(&closure->upvalue[count], strict);
+  lua_assert(iswhite(closure));
+  setclCvalue(L, s2v(L->top.p), closure);
+  L->top.p++;
+  luaC_checkGC(L);
+}

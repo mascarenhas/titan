@@ -295,33 +295,19 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
             EXP = exp,
             VAR = cvar,
             NAME = types.tostring(typ),
-            THROWUNKNOWN = codethrow(loc, "%s:%d:%d: type error, expected %s but found %s", { "$FILE", "$LINE", "$COL", '"$NAME"', '"userdata"' }),
-            THROWNAMED = codethrow(loc, "%s:%d:%d: type error, expected %s but found %s", { "$FILE", "$LINE", "$COL", '"$NAME"', "getstr(tsvalue(&_titan_nominal_name))" }),
-            THROWPRIM = codethrow(loc, "%s:%d:%d: type error, expected %s but found %s", { "$FILE", "$LINE", "$COL", '"$NAME"', "lua_typename(L, ttype($EXP))" })
+            THROW = codethrow(loc, "%s:%d:%d: type error, expected %s but found %s",
+                { "$FILE", "$LINE", "$COL", '"$NAME"', "titan_found_type_name(L, _titan_nv)" }),
         }
         if not coder._is_interface_nominal(typ) then
             return render([[
-                if (TITAN_LIKELY(ttisfulluserdata($EXP))) {
-                  Udata* _ud = uvalue($EXP);
-                  if (TITAN_LIKELY(_ud->metatable == $MT)) {
-                    $VAR = _ud;
-                  } else {
-                    TValue _titan_nominal_key;
-                    TValue _titan_nominal_name;
-                    setpvalue(&_titan_nominal_key,
-                        (void *)_ud->metatable);
-                    lu_byte _titan_nominal_name_tag = luaH_get(
-                        hvalue(&G(L)->l_registry),
-                        &_titan_nominal_key, &_titan_nominal_name);
-                    if (tagisempty(_titan_nominal_name_tag)
-                            || !ttisstring(&_titan_nominal_name)) {
-                        $THROWUNKNOWN
+                {
+                    const TValue *_titan_nv = ($EXP);
+                    if (TITAN_LIKELY(ttisfulluserdata(_titan_nv)
+                            && uvalue(_titan_nv)->metatable == $MT)) {
+                        $VAR = uvalue(_titan_nv);
                     } else {
-                        $THROWNAMED
+                        $THROW
                     }
-                  }
-                } else {
-                  $THROWPRIM
                 }
             ]], common)
         end
@@ -329,59 +315,49 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
         common.RESTORE_TOP = retain_interface_result and "" or
             "L->top.p = restorestack(L, _titan_interface_call);"
         return render([[
-            if (TITAN_LIKELY(ttisfulluserdata($EXP))) {
-                Udata *_ud = uvalue($EXP);
-                Table *_titan_interface_target = $MT;
-                if (TITAN_LIKELY(
-                        _ud->metatable == _titan_interface_target)) {
-                    $VAR = _ud;
-                } else {
-                    TValue _titan_interface_key;
-                    TValue _titan_interface_witness;
-                    lu_byte _titan_interface_witness_tag = LUA_VNIL;
-                    if (_ud->metatable != NULL) {
-                        sethvalue(L, &_titan_interface_key,
-                            _titan_interface_target);
-                        _titan_interface_witness_tag = luaH_get(
-                            _ud->metatable, &_titan_interface_key,
-                            &_titan_interface_witness);
-                    }
+            {
+                const TValue *_titan_nv = ($EXP);
+                if (TITAN_LIKELY(ttisfulluserdata(_titan_nv))) {
+                    Udata *_ud = uvalue(_titan_nv);
+                    Table *_titan_interface_target = $MT;
                     if (TITAN_LIKELY(
-                            !tagisempty(_titan_interface_witness_tag))) {
-                        ptrdiff_t _titan_interface_call =
-                            savestack(L, L->top.p);
-                        titan_ensure_stack(L, 2);
-                        StkId _titan_interface_func =
-                            restorestack(L, _titan_interface_call);
-                        setobj2s(L, _titan_interface_func,
-                            &_titan_interface_witness);
-                        setuvalue(L,
-                            s2v(_titan_interface_func + 1), _ud);
-                        L->top.p = _titan_interface_func + 2;
-                        luaD_callnoyield(L,
-                            restorestack(L, _titan_interface_call), 1);
-                        $VAR = uvalue(s2v(restorestack(
-                            L, _titan_interface_call)));
-                        $RESTORE_TOP
+                            _ud->metatable == _titan_interface_target)) {
+                        $VAR = _ud;
                     } else {
-                        TValue _titan_nominal_key;
-                        TValue _titan_nominal_name;
-                        setpvalue(&_titan_nominal_key,
-                            (void *)_ud->metatable);
-                        lu_byte _titan_nominal_name_tag = luaH_get(
-                            hvalue(&G(L)->l_registry),
-                            &_titan_nominal_key,
-                            &_titan_nominal_name);
-                        if (tagisempty(_titan_nominal_name_tag)
-                                || !ttisstring(&_titan_nominal_name)) {
-                            $THROWUNKNOWN
+                        TValue _titan_interface_key;
+                        TValue _titan_interface_witness;
+                        lu_byte _titan_interface_witness_tag = LUA_VNIL;
+                        if (_ud->metatable != NULL) {
+                            sethvalue(L, &_titan_interface_key,
+                                _titan_interface_target);
+                            _titan_interface_witness_tag = luaH_get(
+                                _ud->metatable, &_titan_interface_key,
+                                &_titan_interface_witness);
+                        }
+                        if (TITAN_LIKELY(
+                                !tagisempty(_titan_interface_witness_tag))) {
+                            ptrdiff_t _titan_interface_call =
+                                savestack(L, L->top.p);
+                            titan_ensure_stack(L, 2);
+                            StkId _titan_interface_func =
+                                restorestack(L, _titan_interface_call);
+                            setobj2s(L, _titan_interface_func,
+                                &_titan_interface_witness);
+                            setuvalue(L,
+                                s2v(_titan_interface_func + 1), _ud);
+                            L->top.p = _titan_interface_func + 2;
+                            luaD_callnoyield(L,
+                                restorestack(L, _titan_interface_call), 1);
+                            $VAR = uvalue(s2v(restorestack(
+                                L, _titan_interface_call)));
+                            $RESTORE_TOP
                         } else {
-                            $THROWNAMED
+                            $THROW
                         }
                     }
+                } else {
+                    $THROW
                 }
-            } else {
-                $THROWPRIM
             }
         ]], common)
     else

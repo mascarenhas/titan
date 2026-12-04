@@ -3166,9 +3166,7 @@ static struct titan_symlink_origin *titan_symlink_origin_get(void) {
         for _, name in ipairs({ "expect_record", "expect_interface" }) do
             local native = generated_native_function(csrc, name)
             assert.truthy(native:find(
-                "hvalue(&G(L)->l_registry)", 1, true), native)
-            assert.truthy(native:find(
-                "getstr(tsvalue(&_titan_nominal_name))", 1, true), native)
+                "titan_found_type_name(L, _titan_nv)", 1, true), native)
             for _, forbidden in ipairs({
                 "luaL_tolstring(",
                 "luaT_objtypename(",

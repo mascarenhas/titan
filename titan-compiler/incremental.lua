@@ -1563,7 +1563,8 @@ local function valid_certificate(value, modname)
     local policy = value.codegen
     if math.type(policy.c_parts) ~= "integer" or policy.c_parts < 1
         or math.type(policy.split_threshold) ~= "integer" or policy.split_threshold < 0
-        or type(policy.test_flags) ~= "boolean" then return false end
+        or type(policy.test_flags) ~= "boolean"
+        or type(policy.seal_locals) ~= "boolean" then return false end
     if policy.coverage ~= nil and (type(policy.coverage) ~= "table"
         or type(policy.coverage.enabled) ~= "boolean"
         or type(policy.coverage.backend) ~= "string") then return false end
@@ -2053,6 +2054,14 @@ function incremental.verdict(record, plan)
     local recorded = cert.source_requirements
     if recorded ~= expected and table.concat(recorded or {}, "\n") ~= table.concat(expected or {}, "\n") then
         return miss("source-requirements", modname)
+    end
+    -- An open object (`seal_locals == false`) is a strict superset of a sealed
+    -- one: it carries all public and source-private slots/wrappers and can be
+    -- reused directly by a closed executable link without recompilation. Only
+    -- the reverse transition (`sealed -> open`) requires recompiling.
+    local expected_seal = plan.sealed_modules ~= nil and plan.sealed_modules[modname] == true
+    if cert.codegen.seal_locals and not expected_seal then
+        return miss("codegen-options", "seal_locals")
     end
     local direct, pending, pending_set, known = {}, {}, {}, {}
     if modname then direct[modname], known[modname] = true, true end

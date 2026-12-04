@@ -204,11 +204,14 @@ dependencies (`imports`, `source_requirements`, `dynamic_providers`) and
 decoded nominal layouts in such a context, decoded once per handle.
 
 After `driver.finalize_resolver_context`, `driver.emit_module_c(context,
-modname)` returns one checked source module's translation unit and generated
-headers, `{ unit = { filename, code }, headers = { ... } }`, named after the
-module's logical path (`a/b.c`, `a/b.ffi.h`, `a/b.priv.h`). It runs the same
-generation as object compilation (`perf.generate_module_code`, which
-`prepare_compile` also calls) with one part, so the unit is the object
+modname, options)` returns one checked source module's translation unit and
+generated headers, `{ unit = { filename, code }, headers = { ... } }`, named
+after the module's logical path (`a/b.c`, `a/b.ffi.h`, and optional
+`a/b.titan.h`). `playground.lua`'s `Service:emit_c` enables
+`options.seal_locals = true` for every source module with no incoming explicit
+`.titan` source import. It runs the same generation as object compilation
+(`perf.generate_module_code`, which `prepare_compile` also calls) with one part,
+so the unit is the object
 compilation's C with two differences: no source record is appended, and every
 include of a generated header is relative. The unit includes its `.ffi.h`
 (and, with foreign functions, `.titan.h`) by the leaf name beside it, and a

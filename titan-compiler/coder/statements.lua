@@ -2722,6 +2722,8 @@ end
 
 -- Implementation notes: doc/implementation/defer.md#defer-tail-scope
 function predeclare_defer_tail(ctx, block)
+    ctx.defer_tail_predeclared = ctx.defer_tail_predeclared or {}
+    local predeclared = ctx.defer_tail_predeclared
     local out = {}
     local function visit_block(b)
         for _, stat in ipairs(b.stats) do
@@ -2731,8 +2733,14 @@ function predeclare_defer_tail(ctx, block)
                         -- Never assigned anywhere; DA proves no reachable code
                         -- can read it, so omit C storage to avoid unused vars.
                     elseif decl._captured and decl._assigned
-                       and not decl._defer_tail_predeclared then
+                       and not predeclared[decl] then
+                        predeclared[decl] = true
                         decl._defer_tail_predeclared = true
+                        decl._defer_tail_spill_predeclared = nil
+                        decl._c_allocation_predeclared = nil
+                        decl._slot = nil
+                        decl._cvar = nil
+                        decl._spill_cvar = nil
                         decl._box = "_box_" .. localname(ctx, decl.name)
                         decl._box_slot = newslot(ctx)
                         table.insert(out, render([[
@@ -2743,8 +2751,16 @@ function predeclare_defer_tail(ctx, block)
                             SLOT = decl._box_slot,
                         }))
                     elseif decl._used and not (decl._captured and decl._assigned)
-                       and not decl._defer_tail_predeclared then
+                       and not predeclared[decl] then
+                        predeclared[decl] = true
                         decl._defer_tail_predeclared = true
+                        decl._defer_tail_spill_predeclared = nil
+                        decl._c_allocation_predeclared = nil
+                        decl._slot = nil
+                        decl._box = nil
+                        decl._box_slot = nil
+                        decl._cvar = nil
+                        decl._spill_cvar = nil
                         local plan = decl._c_allocation_plan
                         if plan and plan.storage:match("^automatic") then
                             local declaration =
@@ -3017,9 +3033,18 @@ end
 -- native value. Case payload binders use this same path as source StatDecls so
 -- capture boxes, GC roots, and setjmp spills remain one implementation.
 function coder._codeinitializeddecl(ctx, decl, cstats, cexp)
+    if not (ctx.defer_tail_predeclared and ctx.defer_tail_predeclared[decl]) then
+        decl._defer_tail_predeclared = nil
+        decl._defer_tail_spill_predeclared = nil
+        decl._c_allocation_predeclared = nil
+        decl._slot = nil
+        decl._box = nil
+        decl._box_slot = nil
+        decl._cvar = nil
+        decl._spill_cvar = nil
+    end
     decl._boxed = decl._captured and decl._assigned
     if decl._boxed then
-        -- Captured-and-mutated: storage is a heap box (Udata cell). Ordering
         -- avoids an unanchored-box window: freeze+anchor the value, allocate
         -- and anchor the box, then write it with the ordinary barrier.
         local typ = decl._type
@@ -3116,6 +3141,16 @@ end
 -- local without publishing an initial value.
 function coder._codeuninitializeddecl(ctx, decl)
     if not decl._assigned then return "" end
+    if not (ctx.defer_tail_predeclared and ctx.defer_tail_predeclared[decl]) then
+        decl._defer_tail_predeclared = nil
+        decl._defer_tail_spill_predeclared = nil
+        decl._c_allocation_predeclared = nil
+        decl._slot = nil
+        decl._box = nil
+        decl._box_slot = nil
+        decl._cvar = nil
+        decl._spill_cvar = nil
+    end
     decl._boxed = decl._captured and decl._assigned
     if decl._boxed then
         local typ = decl._type

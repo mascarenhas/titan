@@ -44,11 +44,8 @@ describe("closure transfer metadata generation", function()
                 end
             end
         ]])
-        assert.truthy(c:find("_fn->upvalue[_fn->nupvalues - 2]", 1, true))
-        assert.truthy(c:find("lua_totvalue(L, _capture_base)", 1, true))
-        assert.truthy(c:find("_closure->f = _source->f", 1, true))
-        assert.truthy(c:find("&_closure->upvalue[_i], &_source->upvalue[_i]", 1, true))
-        assert.truthy(c:find("invalid source closure for transferred adjustment", 1, true))
+        assert.truthy(c:find("titan_transfer_project_adapter(L, _fn)", 1, true))
+        assert.truthy(c:find("titan_transfer_restore_adapter(L, _mod, _capture_base,", 1, true))
     end)
 
     it("refreshes reconstruction plans after erasing generic captures", function()
