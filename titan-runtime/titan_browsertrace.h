@@ -108,13 +108,16 @@ static int bt_buf_append(bt_buf *b, const void *src, size_t n) {
   return 1;
 }
 
-/* Generic array growth helper: returns 1 on success, 0 on overflow/OOM. */
-static int bt_vec_grow(void **ptr, size_t *cap, size_t len, size_t extra,
-                       size_t elem_size) {
+/* Strict-aliasing-safe array growth helper (C99 6.5p7): takes the existing
+** pointer by value and returns the grown block (or NULL on overflow/OOM,
+** leaving the caller's pointer untouched for cleanup). Requires extra > 0 so a
+** successful return is always non-NULL. */
+static void *bt_vec_grow_raw(void *ptr, size_t *cap, size_t len, size_t extra,
+                             size_t elem_size) {
   size_t need, new_cap, bytes;
   void *grown;
-  if (!bt_add_size(len, extra, &need)) return 0;
-  if (need <= *cap) return 1;
+  if (extra == 0u || !bt_add_size(len, extra, &need)) return NULL;
+  if (need <= *cap) return ptr;
   new_cap = *cap > 0 ? *cap : 16u;
   while (new_cap < need) {
     if (new_cap > SIZE_MAX / 2u) {
@@ -123,12 +126,11 @@ static int bt_vec_grow(void **ptr, size_t *cap, size_t len, size_t extra,
     }
     new_cap *= 2u;
   }
-  if (!bt_mul_size(new_cap, elem_size, &bytes)) return 0;
-  grown = realloc(*ptr, bytes);
-  if (grown == NULL) return 0;
-  *ptr = grown;
+  if (!bt_mul_size(new_cap, elem_size, &bytes)) return NULL;
+  grown = realloc(ptr, bytes);
+  if (grown == NULL) return NULL;
   *cap = new_cap;
-  return 1;
+  return grown;
 }
 
 typedef struct {
@@ -289,8 +291,12 @@ static int bt_intern_put(bt_intern *t, const unsigned char *p, size_t len,
     }
     pos = (pos + 1u) & mask;
   }
-  if (!bt_vec_grow((void **)&t->items, &t->cap, t->count, 1u, sizeof(bt_slice)))
-    return 0;
+  {
+    bt_slice *grown = (bt_slice *)bt_vec_grow_raw(
+        t->items, &t->cap, t->count, 1u, sizeof(bt_slice));
+    if (grown == NULL) return 0;
+    t->items = grown;
+  }
   off = t->arena.len;
   if (!bt_buf_append(&t->arena, p, len)) return 0;
   t->items[t->count].off = off;
@@ -664,9 +670,11 @@ static int bt_register_file_entry(bt_dwarf_ctx *c, const unsigned char *bytes,
     if (!bt_intern_put(&c->paths, name, name_len, &path_id)) return -1;
   }
 
-  if (!bt_vec_grow((void **)&c->cu_files, &c->cu_files_cap, c->cu_files_len,
-                   1u, sizeof(int32_t))) {
-    return -1;
+  {
+    int32_t *grown = (int32_t *)bt_vec_grow_raw(
+        c->cu_files, &c->cu_files_cap, c->cu_files_len, 1u, sizeof(int32_t));
+    if (grown == NULL) return -1;
+    c->cu_files = grown;
   }
   c->cu_files[c->cu_files_len++] = path_id;
   *out_at = at;
@@ -689,9 +697,11 @@ static int bt_emit_dwarf_row(bt_dwarf_ctx *c, int64_t addr, int64_t file,
   }
   if (*cur_nr > 0 && addr < *prev_addr) *backwards = 1;
   if (*cur_nr == 0) *seq_first_addr = addr;
-  if (!bt_vec_grow((void **)&c->all_rows, &c->all_rows_cap, c->all_rows_len,
-                   1u, sizeof(bt_row))) {
-    return -1;
+  {
+    bt_row *grown = (bt_row *)bt_vec_grow_raw(
+        c->all_rows, &c->all_rows_cap, c->all_rows_len, 1u, sizeof(bt_row));
+    if (grown == NULL) return -1;
+    c->all_rows = grown;
   }
   r = &c->all_rows[c->all_rows_len++];
   r->addr = addr;
@@ -757,9 +767,11 @@ static int bt_parse_debug_line(bt_dwarf_ctx *c, const unsigned char *bytes,
 
     /* Directory table: index 0 is always "". */
     c->cu_dirs_len = 0;
-    if (!bt_vec_grow((void **)&c->cu_dirs, &c->cu_dirs_cap, 0, 1u,
-                     sizeof(bt_slice))) {
-      return -1;
+    {
+      bt_slice *grown = (bt_slice *)bt_vec_grow_raw(
+          c->cu_dirs, &c->cu_dirs_cap, 0, 1u, sizeof(bt_slice));
+      if (grown == NULL) return -1;
+      c->cu_dirs = grown;
     }
     c->cu_dirs[0].off = 0;
     c->cu_dirs[0].len = 0;
@@ -769,9 +781,11 @@ static int bt_parse_debug_line(bt_dwarf_ctx *c, const unsigned char *bytes,
       if (!bt_read_cstr(bytes, pos, program, &d_off, &d_len, &pos, &c->err))
         return 0;
       if (d_len == 0) break;
-      if (!bt_vec_grow((void **)&c->cu_dirs, &c->cu_dirs_cap, c->cu_dirs_len,
-                       1u, sizeof(bt_slice))) {
-        return -1;
+      {
+        bt_slice *grown = (bt_slice *)bt_vec_grow_raw(
+            c->cu_dirs, &c->cu_dirs_cap, c->cu_dirs_len, 1u, sizeof(bt_slice));
+        if (grown == NULL) return -1;
+        c->cu_dirs = grown;
       }
       c->cu_dirs[c->cu_dirs_len].off = d_off;
       c->cu_dirs[c->cu_dirs_len].len = d_len;
@@ -832,9 +846,11 @@ static int bt_parse_debug_line(bt_dwarf_ctx *c, const unsigned char *bytes,
             if (rc <= 0) return rc;
             if (!backwards) {
               bt_seq *s;
-              if (!bt_vec_grow((void **)&c->seqs, &c->seqs_cap, c->seqs_len,
-                               1u, sizeof(bt_seq))) {
-                return -1;
+              {
+                bt_seq *grown = (bt_seq *)bt_vec_grow_raw(
+                    c->seqs, &c->seqs_cap, c->seqs_len, 1u, sizeof(bt_seq));
+                if (grown == NULL) return -1;
+                c->seqs = grown;
               }
               s = &c->seqs[c->seqs_len];
               s->row_off = cur_seq_start;
@@ -995,9 +1011,12 @@ static int bt_filter_disjoint(bt_dwarf_ctx *c) {
         if (bt_find_owned_body(c->bodies, c->bodies_len,
                                c->seqs[at].start_addr, c->seqs[at].end_addr,
                                &bidx)) {
-          if (!bt_vec_grow((void **)&c->cluster_owners, &c->cluster_owners_cap,
-                           owners_len, 1u, sizeof(bt_owner_pair))) {
-            return -1;
+          {
+            bt_owner_pair *grown = (bt_owner_pair *)bt_vec_grow_raw(
+                c->cluster_owners, &c->cluster_owners_cap, owners_len, 1u,
+                sizeof(bt_owner_pair));
+            if (grown == NULL) return -1;
+            c->cluster_owners = grown;
           }
           c->cluster_owners[owners_len].seq_at = at;
           c->cluster_owners[owners_len].body_idx = bidx;
@@ -1146,9 +1165,12 @@ static int titan_browsertrace_dwarf_map(lua_State *L) {
       live_end = (int64_t)size;
     }
 
-    if (!bt_vec_grow((void **)&c->kept_spans, &c->kept_spans_cap,
-                     c->kept_spans_len, 1u, sizeof(bt_span))) {
-      goto oom_error;
+    {
+      bt_span *grown = (bt_span *)bt_vec_grow_raw(
+          c->kept_spans, &c->kept_spans_cap, c->kept_spans_len, 1u,
+          sizeof(bt_span));
+      if (grown == NULL) goto oom_error;
+      c->kept_spans = grown;
     }
     c->kept_spans[c->kept_spans_len].start = pos;
     c->kept_spans[c->kept_spans_len].len = finish - pos;
@@ -1437,9 +1459,11 @@ static int bt_trace_base_of(bt_trace_ctx *c, int64_t src_idx, int16_t *out_base)
     c->err = "too many Titan source names for the trace table";
     return 0;
   }
-  if (!bt_vec_grow((void **)&c->bases, &c->bases_cap, c->nbases, 1u,
-                   sizeof(bt_slice))) {
-    return -1;
+  {
+    bt_slice *grown = (bt_slice *)bt_vec_grow_raw(
+        c->bases, &c->bases_cap, c->nbases, 1u, sizeof(bt_slice));
+    if (grown == NULL) return -1;
+    c->bases = grown;
   }
   c->bases[c->nbases].off = ent->off;
   c->bases[c->nbases].len = len;
@@ -1528,13 +1552,21 @@ static int bt_trace_flush(bt_trace_ctx *c, bt_visit_state *v) {
       c->err = "trace table row count exceeds u32";
       return 0;
     }
-    if (!bt_vec_grow((void **)&c->pc_deltas, &c->pc_cap, c->nrows, 1u,
-                     sizeof(uint32_t)) ||
-        !bt_vec_grow((void **)&c->line_deltas, &c->line_cap, c->nrows, 1u,
-                     sizeof(uint32_t)) ||
-        !bt_vec_grow((void **)&c->row_sources, &c->row_src_cap, c->nrows, 1u,
-                     sizeof(int16_t))) {
-      return -1;
+    {
+      uint32_t *grown_pc = (uint32_t *)bt_vec_grow_raw(
+          c->pc_deltas, &c->pc_cap, c->nrows, 1u, sizeof(uint32_t));
+      uint32_t *grown_line;
+      int16_t *grown_src;
+      if (grown_pc == NULL) return -1;
+      c->pc_deltas = grown_pc;
+      grown_line = (uint32_t *)bt_vec_grow_raw(
+          c->line_deltas, &c->line_cap, c->nrows, 1u, sizeof(uint32_t));
+      if (grown_line == NULL) return -1;
+      c->line_deltas = grown_line;
+      grown_src = (int16_t *)bt_vec_grow_raw(
+          c->row_sources, &c->row_src_cap, c->nrows, 1u, sizeof(int16_t));
+      if (grown_src == NULL) return -1;
+      c->row_sources = grown_src;
     }
     c->pc_deltas[c->nrows] = v->pending_pc - v->last_pc;
     c->line_deltas[c->nrows] = row_line - v->last_line;

@@ -700,14 +700,12 @@ end
 -- `sourceMappingURL` section that names `map_name` (relative to the image),
 -- and the source map of its line table, with offsets in that image.
 function M.dwarf_map(wasm, map_name, origin)
-    if use_native then
-        local image, map = NATIVE_DWARF_MAP(wasm, map_name)
-        if not image then
-            return nil, (origin or "browser trace") .. ": " .. tostring(map)
-        end
-        return image, map
-    end
     local ok, image, map = pcall(function()
+        if use_native then
+            local out_image, out_map = NATIVE_DWARF_MAP(wasm, map_name)
+            require_value(out_image, out_map)
+            return out_image, out_map
+        end
         local kept, removed = { WASM_HEADER }, 0
         local code_offset, live, bodies, line_start, line_limit
         walk_wasm_sections(wasm, function(id, pos, start, finish, size, name, payload)

@@ -341,8 +341,11 @@ internal C99 helpers (`_browsertrace_dwarf_map`, `_browsertrace_build_trace`,
 `#if !defined(TITAN_TARGET_BROWSER)` (so browser user apps linking `libtitan.a`
 carry zero bytes of compiler-only trace code and zero extra Wasm imports), and
 `titan-runtime/playground/titanc.c` registers them on the preloaded `titan`
-module exclusively inside `titanc.wasm`. `browsertrace.lua` detects these
-helpers automatically and retains its pure-Lua implementation (with cached
+module exclusively inside `titanc.wasm`. `scripts/playground_sdk.lua` asserts
+`browsertrace._native_available()` during `titanc-bundle.lua` initialization
+before returning the request handler so the bundled `titanc.wasm` cannot
+silently fall back to pure Lua. `browsertrace.lua` detects these helpers
+automatically and retains its pure-Lua implementation (with cached
 `string.byte`, precomputed `B64_CHAR`/`VLQ_CACHE`, 1-byte LEB/VLQ fast paths,
 reused 4096-element `packed()` chunks, deterministic `(start, end, seq_index)`
 sorting, and `nr` row counting) as a fallback and differential test oracle.

@@ -45,7 +45,11 @@ local function rejected(wasm, map, fragment, id)
     assert.truthy(err:find(fragment, 1, true), err)
 end
 
-describe("browser final trace map", function()
+for _, backend in ipairs({ { label = "native C", enabled = true }, { label = "pure Lua", enabled = false } }) do
+describe("browser final trace map (" .. backend.label .. ")", function()
+    local previous_native
+    before_each(function() previous_native = trace._set_native(backend.enabled) end)
+    after_each(function() trace._set_native(previous_native) end)
     it("preserves the complete standard map and optional extensions while adding final body bounds", function()
         local wasm = image(names("\2\0" .. text("module_ℳ_run_titan") .. "\1" .. text('quoted"name')))
         local result = assert(trace.rewrite(wasm, MAP, ID))
@@ -210,8 +214,13 @@ describe("browser final trace map", function()
         rejected(image(), MAP, "identity", "UPPER")
     end)
 end)
+end
 
-describe("browser trace table", function()
+for _, backend in ipairs({ { label = "native C", enabled = true }, { label = "pure Lua", enabled = false } }) do
+describe("browser trace table (" .. backend.label .. ")", function()
+    local previous_native
+    before_each(function() previous_native = trace._set_native(backend.enabled) end)
+    after_each(function() trace._set_native(previous_native) end)
     -- Decodes `<stem>.wasm.trace` independently of the runtime reader.
     local function decode(bytes)
         assert.equal("TTRC", bytes:sub(1, 4))
@@ -510,6 +519,7 @@ describe("browser trace table", function()
         end
     end)
 end)
+end
 
 describe("browser image byte limits", function()
     local BODY, IMAGE = 7654321, 1073741824
@@ -576,7 +586,11 @@ describe("browser image byte limits", function()
     end)
 end)
 
-describe("browser rejected-body source attribution", function()
+for _, backend in ipairs({ { label = "native C", enabled = true }, { label = "pure Lua", enabled = false } }) do
+describe("browser rejected-body source attribution (" .. backend.label .. ")", function()
+    local previous_native
+    before_each(function() previous_native = trace._set_native(backend.enabled) end)
+    after_each(function() trace._set_native(previous_native) end)
     local function map(mappings, extra)
         return '{"version":3,"sources":["previous.c","actual.browser.titan"],"names":[],"mappings":"' ..
             mappings .. '"' .. (extra or "") .. '}'
@@ -618,6 +632,7 @@ describe("browser rejected-body source attribution", function()
         assert.equal("invalid source-map sourceRoot", err)
     end)
 end)
+end
 
 describe("browser content-derived image identity", function()
     it("changes for entry, target, toolchain bytes, flags, file contents, paths and order but not timestamps", function()
@@ -695,7 +710,11 @@ describe("browser content-derived image identity", function()
     end)
 end)
 
-describe("browser DWARF line map", function()
+for _, backend in ipairs({ { label = "native C", enabled = true }, { label = "pure Lua", enabled = false } }) do
+describe("browser DWARF line map (" .. backend.label .. ")", function()
+    local previous_native
+    before_each(function() previous_native = trace._set_native(backend.enabled) end)
+    after_each(function() trace._set_native(previous_native) end)
     local L, custom = fixtures.line, fixtures.custom_section
     local DIRECTORIES = { "app" }
     local FILES = { { "demo.titan", 1 }, { "/abs/x.c", 1 }, { "plain.c", 0 }, { "C:\\w\\y.titan", 1 } }
@@ -845,6 +864,7 @@ describe("browser DWARF line map", function()
         assert.equal("TTRC", table_bytes:sub(1, 4))
     end)
 end)
+end
 
 describe("native C browsertrace parity and hardening", function()
     local L, custom = fixtures.line, fixtures.custom_section
@@ -1016,22 +1036,32 @@ describe("native C browsertrace parity and hardening", function()
             fixtures.line_unit({}, { { "a.titan", 0 } }, L.set_address(2) .. L.copy .. L.end_sequence)))
 
         -- 1. Invalid Wasm header wins over non-string map_name in both C and Lua.
-        for _, bad_url in ipairs({ nil, 42, {} }) do
+        local bad_urls_1 = table.pack(nil, 42, {})
+        local checked_1 = 0
+        for i = 1, bad_urls_1.n do
+            checked_1 = checked_1 + 1
+            local bad_url = bad_urls_1[i]
             local res, err = assert_same_pair(function()
                 return trace.dwarf_map("not-wasm", bad_url, "bad.wasm")
             end)
             assert.is_nil(res)
             assert.equal("bad.wasm: invalid Wasm header", err)
         end
+        assert.equal(3, checked_1)
 
         -- 2. Valid Wasm + valid .debug_line + non-string map_name -> identical late URL error.
-        for _, bad_url in ipairs({ nil, 42, false, {} }) do
+        local bad_urls_2 = table.pack(nil, 42, false, {})
+        local checked_2 = 0
+        for i = 1, bad_urls_2.n do
+            checked_2 = checked_2 + 1
+            local bad_url = bad_urls_2[i]
             local res, err = assert_same_pair(function()
                 return trace.dwarf_map(valid_wasm, bad_url, "late.wasm")
             end)
             assert.is_nil(res)
             assert.equal("late.wasm: invalid source-map URL", err)
         end
+        assert.equal(4, checked_2)
         local def_res, def_err = assert_same_pair(function()
             return trace.dwarf_map(valid_wasm, nil)
         end)
@@ -1104,6 +1134,45 @@ describe("native C browsertrace parity and hardening", function()
         end
     end)
 
+    it("returns a single-origin (nil, err) pair when a native backend helper raises (P3-C2)", function()
+        local saved_support = package.loaded["titan"]
+        local saved_bt = package.loaded["titan-compiler.browsertrace"]
+        finally(function()
+            package.loaded["titan"] = saved_support
+            package.loaded["titan-compiler.browsertrace"] = saved_bt
+        end)
+
+        package.loaded["titan"] = {
+            _browsertrace_dwarf_map = function() error("forced native dwarf failure", 0) end,
+            _browsertrace_build_trace = function() error("forced native trace failure", 0) end,
+            _browsertrace_scan_json_string = support._browsertrace_scan_json_string,
+        }
+        package.loaded["titan-compiler.browsertrace"] = nil
+        local fresh = require "titan-compiler.browsertrace"
+        assert.is_true(fresh._native_available())
+
+        local valid_wasm = image(custom(".debug_line",
+            fixtures.line_unit({}, { { "a.titan", 0 } }, L.set_address(2) .. L.copy .. L.end_sequence)))
+        local img, err = fresh.dwarf_map(valid_wasm, "t.wasm.map", "oom.wasm")
+        assert.is_nil(img)
+        assert.equal("oom.wasm: forced native dwarf failure", err)
+
+        local img2, err2 = fresh.dwarf_map(valid_wasm, "t.wasm.map")
+        assert.is_nil(img2)
+        assert.equal("browser trace: forced native dwarf failure", err2)
+
+        local rw, rw_err = fresh.rewrite(image(), MAP, ID, "oom.wasm.map")
+        assert.is_nil(rw)
+        assert.equal("oom.wasm.map: forced native trace failure", rw_err)
+
+        local ext_map = '{"version":3,"sources":["a.titan"],"names":[],"mappings":"UAAA",' ..
+            '"x_titan_image":"' .. ID .. '","x_titan_function_imports":0,' ..
+            '"x_titan_function_ranges":[[10,12]],"x_titan_function_names":["f"]}'
+        local tbl, tbl_err = fresh.trace_table(ext_map)
+        assert.is_nil(tbl)
+        assert.equal("forced native trace failure", tbl_err)
+    end)
+
     it("handles wide 64-bit positions and non-coerced arguments safely in direct helpers (P3-D4, P3-D5)", function()
         local sample = 'hello"world'
         for _, case in ipairs({
@@ -1142,7 +1211,7 @@ describe("native C browsertrace parity and hardening", function()
         end)
     end)
 
-    it("snapshots mutable tables against GC reentry and frees all buffers on OOM (P3-D2)", function()
+    it("snapshots mutable tables deterministically at luaL_buffinitsize, catches dwarf_map OOM as a pair, and frees all buffers (P3-C1, P3-C2, P3-C3)", function()
         local root = assert(temporary.name("_bt_p3_d2"))
         os.remove(root)
         assert.truthy(lfs.mkdir(root))
@@ -1161,14 +1230,10 @@ describe("native C browsertrace parity and hardening", function()
 #include "lua.h"
 #include "lauxlib.h"
 #include "lualib.h"
-#include "titan_browsertrace.h"
 
 typedef struct {
   lua_Alloc delegate;
   void *delegate_ud;
-  int count_large;
-  size_t large_threshold;
-  int large_allocs;
   int fail_large;
   size_t fail_threshold;
   int oom_fired;
@@ -1176,9 +1241,6 @@ typedef struct {
 
 static void *test_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
   TestAlloc *a = (TestAlloc *)ud;
-  if (a->count_large && ptr == NULL && nsize >= a->large_threshold) {
-    a->large_allocs++;
-  }
   if (a->fail_large && ptr == NULL && nsize >= a->fail_threshold) {
     a->oom_fired++;
     return NULL;
@@ -1187,10 +1249,9 @@ static void *test_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
 }
 
 typedef struct {
-  TestAlloc *alloc;
   int armed;
+  int hook_calls;
   int fired;
-  int fired_during_large;
   int sources_ref;
   int fn_names_ref;
 } MutatorState;
@@ -1200,19 +1261,37 @@ static MutatorState g_mut;
 static int gc_mutator(lua_State *L) {
   if (!g_mut.armed) return 0;
   g_mut.fired++;
-  if (g_mut.alloc->large_allocs > 0) {
-    g_mut.fired_during_large++;
-  }
   lua_rawgeti(L, LUA_REGISTRYINDEX, g_mut.sources_ref);
-  lua_pushliteral(L, "MUTATED_SOURCE.titan");
+  lua_pushliteral(L, "MUTATED_SOURCE_LONGER_THAN_SNAPSHOT.titan");
   lua_rawseti(L, -2, 1);
   lua_pop(L, 1);
   lua_rawgeti(L, LUA_REGISTRYINDEX, g_mut.fn_names_ref);
-  lua_pushliteral(L, "MUTATED_FN_NAME_THAT_WOULD_OVERFLOW_IF_REREAD");
+  lua_pushliteral(L, "MUTATED_FN_NAME_THAT_WOULD_CORRUPT_AND_OVERFLOW_IF_REREAD");
   lua_rawseti(L, -2, 1);
+  lua_pushnil(L);
+  lua_rawseti(L, -2, 2);
   lua_pop(L, 1);
   return 0;
 }
+
+/* Test-only shim at the exact return-from-luaL_buffinitsize boundary: runs a
+** full GC synchronously after the output buffer is allocated and strictly
+** BEFORE bt_writer writes any bytes into it. If titan_browsertrace_build_trace
+** reread sources[] or fn_names[] while writing, this deterministically fails. */
+static char *test_buffinitsize_hook(lua_State *L, luaL_Buffer *B, size_t sz) {
+  char *out = luaL_buffinitsize(L, B, sz);
+  if (g_mut.armed) {
+    g_mut.hook_calls++;
+    assert(g_mut.fired == 0);
+    lua_gc(L, LUA_GCCOLLECT);
+    assert(g_mut.fired > 0);
+  }
+  return out;
+}
+
+#define luaL_buffinitsize(L, B, sz) test_buffinitsize_hook((L), (B), (sz))
+#include "titan_browsertrace.h"
+#undef luaL_buffinitsize
 
 static void push_build_args(lua_State *L, size_t fn_len,
                             int *out_sources_ref, int *out_fn_ref) {
@@ -1271,7 +1350,6 @@ static void test_gc_reentry_snapshot(void) {
   size_t expected_len = 0, got_len = 0;
   const char *expected_ptr, *got_ptr;
   char *expected_copy;
-  int i;
 
   assert(L != NULL);
   luaL_openlibs(L);
@@ -1300,12 +1378,12 @@ static void test_gc_reentry_snapshot(void) {
   memcpy(expected_copy, expected_ptr, expected_len);
   lua_pop(L, 2);
 
-  /* 2. Arm finalizers that mutate sources[] and fn_names[] when luaL_buffinitsize triggers GC. */
+  /* 2. Arm finalizers that mutate sources[] and fn_names[] synchronously at the
+  **    exact return-from-luaL_buffinitsize boundary before bt_writer writes. */
   lua_gc(L, LUA_GCCOLLECT);
   lua_gc(L, LUA_GCSTOP);
 
   memset(&g_mut, 0, sizeof(g_mut));
-  g_mut.alloc = &ta;
   g_mut.sources_ref = LUA_NOREF;
   g_mut.fn_names_ref = LUA_NOREF;
 
@@ -1313,47 +1391,43 @@ static void test_gc_reentry_snapshot(void) {
   lua_getfield(L, -1, "_browsertrace_build_trace");
   push_build_args(L, 131072u, &g_mut.sources_ref, &g_mut.fn_names_ref);
 
-  /* Allocate dead tables with __gc = gc_mutator while GC is stopped. */
+  /* Allocate dead table with __gc = gc_mutator while GC is stopped so it runs
+  ** ONLY inside test_buffinitsize_hook's synchronous lua_gc(L, LUA_GCCOLLECT). */
   lua_createtable(L, 0, 1);
   lua_pushcfunction(L, gc_mutator);
   lua_setfield(L, -2, "__gc");
-  for (i = 0; i < 64; i++) {
-    lua_newtable(L);
-    lua_pushvalue(L, -2);
-    lua_setmetatable(L, -2);
-    lua_pop(L, 1);
-  }
-  lua_pop(L, 1);
+  lua_newtable(L);
+  lua_pushvalue(L, -2);
+  lua_setmetatable(L, -2);
+  lua_pop(L, 2);
 
-  /* Configure incremental GC so the ~262 KiB luaL_buffinitsize allocation sweeps
-  ** the dead tables and runs gc_mutator right during output publication. */
-  ta.count_large = 1;
-  ta.large_threshold = 65536u;
-  ta.large_allocs = 0;
   g_mut.armed = 1;
-  lua_gc(L, LUA_GCINC);
-  lua_gc(L, LUA_GCPARAM, LUA_GCPPAUSE, 100);
-  lua_gc(L, LUA_GCPARAM, LUA_GCPSTEPMUL, 5000);
-  lua_gc(L, LUA_GCRESTART);
-
   assert(lua_pcall(L, 8, 1, 0) == LUA_OK);
   g_mut.armed = 0;
-  ta.count_large = 0;
 
-  /* Proof that the injected GC finalizer actually fired during large publication
-  ** AND mutated the live Lua tables, yet the output matches the immutable snapshot. */
-  assert(ta.large_allocs > 0);
-  assert(g_mut.fired > 0);
-  assert(g_mut.fired_during_large > 0);
+  /* Proof that the hook ran exactly once, fired gc_mutator before bt_writer
+  ** wrote any output bytes, mutated the live Lua tables, and still produced
+  ** the exact immutable snapshot bytes. */
+  assert(g_mut.hook_calls == 1);
+  assert(g_mut.fired == 1);
 
   got_ptr = lua_tolstring(L, -1, &got_len);
   assert(got_len == expected_len);
   assert(memcmp(got_ptr, expected_copy, expected_len) == 0);
 
+  lua_rawgeti(L, LUA_REGISTRYINDEX, g_mut.sources_ref);
+  lua_rawgeti(L, -1, 1);
+  assert(strcmp(lua_tostring(L, -1),
+                "MUTATED_SOURCE_LONGER_THAN_SNAPSHOT.titan") == 0);
+  lua_pop(L, 2);
+
   lua_rawgeti(L, LUA_REGISTRYINDEX, g_mut.fn_names_ref);
   lua_rawgeti(L, -1, 1);
   assert(strcmp(lua_tostring(L, -1),
-                "MUTATED_FN_NAME_THAT_WOULD_OVERFLOW_IF_REREAD") == 0);
+                "MUTATED_FN_NAME_THAT_WOULD_CORRUPT_AND_OVERFLOW_IF_REREAD") == 0);
+  lua_pop(L, 1);
+  lua_rawgeti(L, -1, 2);
+  assert(lua_isnil(L, -1));
   lua_pop(L, 2);
 
   luaL_unref(L, LUA_REGISTRYINDEX, g_mut.sources_ref);
@@ -1362,8 +1436,7 @@ static void test_gc_reentry_snapshot(void) {
   lua_setallocf(L, ta.delegate, ta.delegate_ud);
   lua_close(L);
 }
-
-static void test_oom_guard_cleanup(void) {
+static void test_oom_guard_cleanup(const char *bt_lua_path) {
   /* Minimal valid Wasm with code section (1 body of 3 bytes) + .debug_line section. */
   static const unsigned char WASM[] = {
     0x00,'a','s','m', 1,0,0,0,
@@ -1422,12 +1495,50 @@ static void test_oom_guard_cleanup(void) {
   lua_pop(L, 2);
   lua_gc(L, LUA_GCCOLLECT);
 
-  /* 3. Subsequent clean call succeeds after OOM recovery. */
+  /* 3. Public browsertrace.dwarf_map() catches real C LUA_ERRMEM and returns
+  **    a recoverable (nil, "oom.wasm: not enough memory") pair with one origin. */
+  luaL_getsubtable(L, LUA_REGISTRYINDEX, LUA_LOADED_TABLE);
   lua_getglobal(L, "titan");
-  lua_getfield(L, -1, "_browsertrace_dwarf_map");
+  lua_setfield(L, -2, "titan");
+  lua_newtable(L);
+  lua_setfield(L, -2, "titan-compiler.staticmetadata");
+  lua_newtable(L);
+  lua_setfield(L, -2, "titan-compiler.incremental");
+  lua_pop(L, 1);
+
+  assert(luaL_dofile(L, bt_lua_path) == LUA_OK);
+  assert(lua_istable(L, -1));
+  lua_getfield(L, -1, "_native_available");
+  assert(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_toboolean(L, -1));
+  lua_pop(L, 1);
+
+  big_url = (char *)malloc(16384u);
+  assert(big_url != NULL);
+  memset(big_url, 'q', 16384u);
+  lua_getfield(L, -1, "dwarf_map");
+  lua_pushlstring(L, (const char *)WASM, sizeof(WASM));
+  lua_pushlstring(L, big_url, 16384u);
+  lua_pushliteral(L, "oom.wasm");
+  free(big_url);
+  ta.fail_large = 1;
+  ta.fail_threshold = 8192u;
+  ta.oom_fired = 0;
+  status = lua_pcall(L, 3, 2, 0);
+  ta.fail_large = 0;
+  assert(status == LUA_OK);
+  assert(ta.oom_fired > 0);
+  assert(lua_isnil(L, -2));
+  assert(lua_type(L, -1) == LUA_TSTRING);
+  assert(strcmp(lua_tostring(L, -1), "oom.wasm: not enough memory") == 0);
+  lua_pop(L, 2);
+  lua_gc(L, LUA_GCCOLLECT);
+
+  /* 4. Subsequent clean call succeeds after OOM recovery. */
+  lua_getfield(L, -1, "dwarf_map");
   lua_pushlstring(L, (const char *)WASM, sizeof(WASM));
   lua_pushliteral(L, "ok.wasm.map");
-  assert(lua_pcall(L, 2, 2, 0) == LUA_OK);
+  lua_pushliteral(L, "ok.wasm");
+  assert(lua_pcall(L, 3, 2, 0) == LUA_OK);
   assert(lua_type(L, -2) == LUA_TSTRING);
   assert(lua_type(L, -1) == LUA_TSTRING);
   lua_pop(L, 3);
@@ -1436,9 +1547,10 @@ static void test_oom_guard_cleanup(void) {
   lua_close(L);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+  assert(argc == 2);
   test_gc_reentry_snapshot();
-  test_oom_guard_cleanup();
+  test_oom_guard_cleanup(argv[1]);
   puts("browsertrace reentry and oom ok");
   return 0;
 }
@@ -1449,8 +1561,8 @@ int main(void) {
 
         local argv = assert(cdriver.split_shell_words(os.getenv("CC") or "cc"))
         for _, word in ipairs({
-            "-std=c99", "-O0", "-fno-lto", "-g",
-            "-Wall", "-Wextra", "-Werror",
+            "-std=c99", "-O2", "-fstrict-aliasing", "-Wstrict-aliasing=2",
+            "-fno-lto", "-g", "-Wall", "-Wextra", "-Werror",
             "-Ititan-runtime", "-I" .. prefix .. "/include",
         }) do
             argv[#argv + 1] = word
@@ -1484,7 +1596,7 @@ int main(void) {
 
         local build_res = compiler_io.new_sync():run(argv)
         assert.is_true(build_res.ok, build_res.output or build_res.diagnostic)
-        local run_res = compiler_io.new_sync():run({ exe_path })
+        local run_res = compiler_io.new_sync():run({ exe_path, "titan-compiler/browsertrace.lua" })
         assert.is_true(run_res.ok, run_res.output or run_res.diagnostic)
         assert.truthy((run_res.output or ""):find("browsertrace reentry and oom ok", 1, true),
             run_res.output)
