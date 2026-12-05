@@ -3310,8 +3310,14 @@ function coder._codecase(ctx, node)
             assert(arm._variant.parts[part.index],
                 "case binder refers to a missing payload part")
             local plan = coder._nominal_plan(ctx, node.exp._type, arm._variant)
+            local slot = assert(plan.by_index[part.index])
+            if slot.kind == "aggregate" or slot.kind == "array"
+               or (slot.storage == "payload" and slot.kind == "scalar"
+                   and types.resolve_c_typedef(slot.type)._tag == "Type.CPointer") then
+                ctx.pin_stmt_slots = true
+            end
             local reads, value = coder._nominal_read(ctx, plan,
-                assert(plan.by_index[part.index]), part.type, scrutinee)
+                slot, part.type, scrutinee)
             bindings[#bindings + 1] = coder._codeinitializeddecl(
                 ctx, binding, reads, value)
         end

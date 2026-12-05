@@ -147,6 +147,62 @@ end
 
 coder._has_stable_root = has_stable_root
 
+-- Whether a GC-bearing expression already resides in a scope-, activation-, or
+-- module-lifetime root (never a rewindable statement temporary slot). Must
+-- imply `has_stable_root(ctx, node)`.
+local function has_scope_root(ctx, node)
+    if not types.is_gc(node._type) then return true end
+    local tag = node._tag
+    if tag == "Ast.ExpVar" then
+        return has_scope_root(ctx, node.var)
+    elseif tag == "Ast.VarName" then
+        local decl = node._decl
+        if decl._tag == "Ast.TopLevelFunc" then return true end
+        if decl._tag == "Ast.TopLevelVar" then return false end
+        local capture = ctx.captures and ctx.captures[decl]
+        if capture then return not capture.boxed end
+        if decl._boxed then return false end
+        return (decl._slot ~= nil or decl._borrows_root == true)
+            and not decl._c_address_taken
+    elseif tag == "Ast.VarDot" then
+        local decl = node._decl
+        return decl ~= nil and (decl._tag == "Type.StaticMethod"
+            or (decl._tag == "Type.ModuleMember"
+                and node._type._tag == "Type.Function"))
+    elseif tag == "Ast.ExpDotsIndex" then
+        return true
+    elseif tag == "Ast.ExpAdjust" then
+        return not (node._adjusted_spread or node._adjustvoid)
+            and has_scope_root(ctx, node.exp)
+    end
+    return false
+end
+
+coder._has_scope_root = has_scope_root
+
+-- Anchor an evaluated GC owner when deriving a raw C pointer or borrowed C
+-- projection from it. Unstable homes (`not has_stable_root`: record fields,
+-- module variables, capture boxes, foreign results) are frozen and rooted in a
+-- borrowed slot before deriving the pointer so later argument evaluation or GC
+-- cannot collect the owner. When `pin_block` is true and the owner does not
+-- already live in a scope-lifetime root (`has_scope_root`), pin statement
+-- temporary slots until enclosing block exit.
+function coder._anchor_gc_borrow(ctx, exp, cexp, pin_block)
+    if not types.is_gc(exp._type) then
+        return "", cexp
+    end
+    if not has_stable_root(ctx, exp) then
+        if pin_block ~= false then
+            ctx.pin_stmt_slots = true
+        end
+        return coder._stabilize_input_code(ctx, exp._type, "", cexp, exp)
+    end
+    if pin_block ~= false and not has_scope_root(ctx, exp) then
+        ctx.pin_stmt_slots = true
+    end
+    return "", cexp
+end
+
 -- Stabilize one already generated native-call input: the callee value, the
 -- receiver, an argument or a static variadic element. It is frozen in C at
 -- its source position, and published in a slot of this frame when it has no
@@ -623,10 +679,8 @@ function nativetoforeignexp(ctx, exp, cexp, target, projection)
 
     if stype._tag == "Type.COwned"
         and (not ttype or ttype._tag == "Type.CPointer") then
-        -- Raw pointer borrows a GC-managed Udata payload; pin any temporary
-        -- owner root created during this statement until enclosing block exit.
-        ctx.pin_stmt_slots = true
-        return "", render("getudatamem($EXP)", { EXP = cexp })
+        local astats, aexp = coder._anchor_gc_borrow(ctx, exp, cexp, true)
+        return astats, render("getudatamem($EXP)", { EXP = aexp })
     end
 
     if target and stype._tag == "Type.CArray"
@@ -638,12 +692,6 @@ function nativetoforeignexp(ctx, exp, cexp, target, projection)
     end
 
     if types.is_direct_c(exp._type) then
-        if stype._tag == "Type.CArray"
-            and (not ttype or ttype._tag == "Type.CPointer") then
-            -- A decayed C array may reside in a temporary owned C object or
-            -- nominal record/union payload; pin statement roots until exit.
-            ctx.pin_stmt_slots = true
-        end
         return "", cexp
     end
 
@@ -661,15 +709,15 @@ function nativetoforeignexp(ctx, exp, cexp, target, projection)
         if target and not (ttype and ttype._tag == "Type.CPointer") then
             return "", cexp
         end
-        -- Raw `const char *` borrows a GC-managed TString buffer; pin any
-        -- temporary string root created during this statement until block exit.
-        ctx.pin_stmt_slots = true
+        local astats, aexp = coder._anchor_gc_borrow(ctx, exp, cexp, true)
         local texp, tmp = newforeigntmp(ctx, exp._type)
-        local cvtexp = render([[getstr($CEXP)]], { CEXP = cexp })
+        local cvtexp = render([[getstr($CEXP)]], { CEXP = aexp })
         return render([[
+            $ASTATS
             $TEXP
             $TMP = $CVTEXP;
         ]], {
+            ASTATS = astats,
             TEXP = texp,
             TMP = tmp,
             CVTEXP = cvtexp,
@@ -679,9 +727,6 @@ function nativetoforeignexp(ctx, exp, cexp, target, projection)
     if exp._type._tag == "Type.Value" and target then
         assert(projection and projection._tag == "Ast.ExpCast",
             "boxed value to foreign target lacks its checker cast node")
-        if ttype and ttype._tag == "Type.CPointer" then
-            ctx.pin_stmt_slots = true
-        end
         local texp, tmp = newforeigntmp(ctx, target)
         return render([[
             $TEXP

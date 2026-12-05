@@ -384,10 +384,15 @@ so the local home persists for the enclosing block while RHS expression
 temporaries are reused by the next statement. `ctx.allocations` is never
 rewound, so loop GC-polling decisions stay exact. Statements containing
 `gc.keep_alive` or GC-backed raw C-pointer borrows (`owned_borrow` in
-`codecpseudonew` and GC-to-C-pointer conversions in `nativetoforeignexp`) pin
-their statement slots (`ctx.pin_stmt_slots = true`) until the enclosing block's
-`popd` (and `codeimmediatecall` saves/restores that pin across inline frames).
-`nslots` records the high-water mark that sizes the preamble.
+`codecpseudonew`, `materialize_address_tmp` for GC values, and
+`coder._anchor_gc_borrow` across `nativetoforeignexp`, `owned` C-field/index
+projections, and nominal embedded C aggregate/array/pointer projections) anchor
+any unstable GC owner (`not has_stable_root`) in a `newborrowedslot` before
+deriving the pointer and pin statement temporary slots (`ctx.pin_stmt_slots =
+true`) whenever the owner does not already reside in a scope-lifetime root
+(`has_scope_root`) until the enclosing block's `popd` (and `codeimmediatecall`
+saves/restores that pin across inline frames). `nslots` records the high-water
+mark that sizes the preamble.
 A return through the native ABI restores `L->top.p = _base` before its C
 `return` (`codereturn`); a return routed through `finally` reaches that reset
 after the pending action, and an

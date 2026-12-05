@@ -784,9 +784,7 @@ describe("P2-2 native body and stack-root compaction", function()
                     return ffi.p22_borrow_get_deferred()
                 end
             ]]
-            local csrc = h.compile_and_read_c(source)
-            -- Verify the two owned_borrow locals received distinct root slots!
-            assert.truthy(csrc:find("borrow_across_gc_and_defer_titan", 1, true))
+            h.compile_and_read_c(source)
             local ok, err = h.call("test", [[
                 local weak = setmetatable({}, { __mode = "v" })
                 local function make_box()
@@ -807,6 +805,373 @@ describe("P2-2 native body and stack-root compaction", function()
                 collectgarbage("collect")
                 collectgarbage("collect")
                 assert(weak[1] == nil, "gc_identity_to_void_pointer root leaked past block exit")
+            ]])
+            assert.truthy(ok, err)
+        end)
+    end)
+
+    it("anchors unstable GC owners on GC-to-C borrows across mutating FFI arguments and collects after return (P22-C6)", function()
+        with_header([[
+            #include <string.h>
+            typedef int p22_arr4[4];
+            typedef struct P22MutBox {
+                int value;
+                int tag;
+                int arr[4];
+            } P22MutBox;
+            static int p22_mut_check_str(const char *s, int flag) {
+                return (flag == 1 && s != NULL
+                        && strncmp(s, "dyn_long_borrow_payload_", 24) == 0
+                        && strlen(s) > 48) ? 1 : 0;
+            }
+            static int p22_mut_check_box(const P22MutBox *box, int flag) {
+                return (flag == 1 && box != NULL
+                        && box->value == 1234 && box->tag == 56) ? 1 : 0;
+            }
+            static int p22_mut_check_box_rev(int flag, const P22MutBox *box) {
+                return (flag == 1 && box != NULL
+                        && box->value == 1234 && box->tag == 56) ? 1 : 0;
+            }
+            static int p22_mut_check_arr(const int *arr, int flag) {
+                return (flag == 1 && arr != NULL
+                        && arr[0] == 400 && arr[1] == 10
+                        && arr[2] == 20 && arr[3] == 30) ? 1 : 0;
+            }
+            static int p22_mut_check_tail(const char *buf, int flag) {
+                return (flag == 1 && buf != NULL
+                        && memcmp(buf, "TAIL_OK", 7) == 0) ? 1 : 0;
+            }
+        ]], function(header)
+            local source = [[
+                foreign import "]] .. header .. [["
+
+                record EmbedRec
+                    const c_box: foreign P22MutBox
+                    const c_arr: foreign p22_arr4
+                end
+
+                record TailRec
+                    const data: foreign char[]
+                end
+
+                record Holder
+                    text: string
+                    buf: owned *P22MutBox
+                    rec: EmbedRec
+                    tail: TailRec
+                    ints: owned int[]
+                end
+
+                local mod_buf: owned *P22MutBox = foreign P22MutBox.new()
+
+                function make_owned_box(v: integer, t: integer): owned *P22MutBox
+                    local b: owned *P22MutBox = foreign P22MutBox.new()
+                    b.value = v
+                    b.tag = t
+                    b.arr[0] = v
+                    b.arr[1] = 10
+                    b.arr[2] = 20
+                    b.arr[3] = 30
+                    return b
+                end
+
+                function make_embed_rec(v: integer, t: integer): EmbedRec
+                    local b = foreign P22MutBox.new()
+                    b.value = v
+                    b.tag = t
+                    local a = foreign int.new_array(4)
+                    a[0] = v
+                    a[1] = 10
+                    a[2] = 20
+                    a[3] = 30
+                    return EmbedRec.new(b, a)
+                end
+
+                function make_tail_rec(tag: integer): TailRec
+                    local r = TailRec.new(foreign char.new_array(16))
+                    if tag == 1 then
+                        r.data[0] = 84 -- T
+                        r.data[1] = 65 -- A
+                        r.data[2] = 73 -- I
+                        r.data[3] = 76 -- L
+                        r.data[4] = 95 -- _
+                        r.data[5] = 79 -- O
+                        r.data[6] = 75 -- K
+                        r.data[7] = 0
+                    else
+                        r.data[0] = 88 -- X
+                        r.data[1] = 0
+                    end
+                    return r
+                end
+
+                function make_owned_ints(v: integer): owned int[]
+                    local a: owned int[] = foreign int.new_array(4)
+                    a[0] = v
+                    a[1] = v + 1
+                    a[2] = v + 2
+                    a[3] = v + 3
+                    return a
+                end
+
+                function make_holder(text: string, buf: owned *P22MutBox, rec: EmbedRec, tail: TailRec, ints: owned int[]): Holder
+                    return Holder.new(text, buf, rec, tail, ints)
+                end
+                function set_mod_buf(buf: owned *P22MutBox)
+                    mod_buf = buf
+                end
+
+                function call_pos_str(h: Holder, mut: function (): integer): integer
+                    return ffi.p22_mut_check_str(h.text, mut()) as integer
+                end
+
+                function call_named_str(h: Holder, mut: function (): integer): integer
+                    return ffi.p22_mut_check_str { s = h.text, flag = mut() } as integer
+                end
+
+                function call_pos_owned(h: Holder, mut: function (): integer): integer
+                    return ffi.p22_mut_check_box(h.buf, mut()) as integer
+                end
+
+                function call_named_owned(h: Holder, mut: function (): integer): integer
+                    return ffi.p22_mut_check_box { box = h.buf, flag = mut() } as integer
+                end
+
+                function call_named_owned_rev(h: Holder, mut: function (): integer): integer
+                    return ffi.p22_mut_check_box_rev { box = h.buf, flag = mut() } as integer
+                end
+
+                function call_pos_owned_arr(h: Holder, mut: function (): integer): integer
+                    return ffi.p22_mut_check_arr(h.buf.arr, mut()) as integer
+                end
+
+                function call_pos_embed_struct(h: Holder, mut: function (): integer): integer
+                    return ffi.p22_mut_check_box(h.rec.c_box, mut()) as integer
+                end
+
+                function call_pos_embed_arr(h: Holder, mut: function (): integer): integer
+                    return ffi.p22_mut_check_arr(h.rec.c_arr, mut()) as integer
+                end
+
+                function call_pos_tail(h: Holder, mut: function (): integer): integer
+                    return ffi.p22_mut_check_tail(h.tail.data, mut()) as integer
+                end
+
+                function call_pos_mod_buf(mut: function (): integer): integer
+                    return ffi.p22_mut_check_box(mod_buf, mut()) as integer
+                end
+
+                function call_owned_index_mut(h: Holder, mut: function (): integer): integer
+                    return h.ints[mut()] as integer
+                end
+
+                function call_pos_boxed_capture(
+                    register_weak: function (owned *P22MutBox),
+                    on_replace: function (function ()): integer
+                ): integer
+                    local cap: owned *P22MutBox = make_owned_box(1234, 56)
+                    register_weak(cap)
+                    local replace_cap = function()
+                        cap = make_owned_box(999, 99)
+                    end
+                    return ffi.p22_mut_check_box(cap, on_replace(replace_cap)) as integer
+                end
+            ]]
+            h.compile_and_read_c(source)
+            local ok, err = h.call("test", [[
+                local function gc_and_churn(prefix)
+                    collectgarbage("collect")
+                    collectgarbage("collect")
+                    local acc = 0
+                    for i = 1, 64 do
+                        local s = prefix .. "_" .. tostring(i) .. "_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                        acc = acc + #s
+                        local b = test.make_owned_box(700 + i, 99)
+                        acc = acc + (b and 1 or 0)
+                    end
+                    collectgarbage("collect")
+                    collectgarbage("collect")
+                    assert(acc > 0)
+                end
+
+                local function new_holder(n)
+                    local dyn = "dyn_long_borrow_payload_" .. tostring(n) .. "_" .. string.rep("A", 40)
+                    return test.make_holder(
+                        dyn,
+                        test.make_owned_box(1234, 56),
+                        test.make_embed_rec(1234, 56),
+                        test.make_tail_rec(1),
+                        test.make_owned_ints(500)
+                    )
+                end
+
+                -- 1. Mutable record string field (positional & named FFI).
+                for idx, fn in ipairs({ test.call_pos_str, test.call_named_str }) do
+                    local h = new_holder(idx)
+                    local res = fn(h, function()
+                        h.text = "replaced_short"
+                        gc_and_churn("str" .. idx)
+                        return 1
+                    end)
+                    assert(res == 1, "mutable string field borrow failed at case " .. idx)
+                end
+
+                -- 2. Mutable record owned field (positional, named, reverse-order named):
+                --    verify weak-ref liveness during C call AND collectability after return.
+                for idx, fn in ipairs({ test.call_pos_owned, test.call_named_owned, test.call_named_owned_rev }) do
+                    local weak = setmetatable({}, { __mode = "v" })
+                    local h = new_holder(10 + idx)
+                    weak[1] = h.buf
+                    local alive_in_arg2 = false
+                    local res = fn(h, function()
+                        h.buf = test.make_owned_box(999, 99)
+                        gc_and_churn("own" .. idx)
+                        alive_in_arg2 = (weak[1] ~= nil)
+                        return 1
+                    end)
+                    assert(alive_in_arg2, "owned borrow collected before C call at case " .. idx)
+                    assert(res == 1, "owned borrow read corrupted data at case " .. idx)
+                    collectgarbage("collect")
+                    collectgarbage("collect")
+                    assert(weak[1] == nil, "owned borrow leaked past return at case " .. idx)
+                end
+
+                -- 3. Mutable record owned.arr field.
+                do
+                    local weak = setmetatable({}, { __mode = "v" })
+                    local h = new_holder(20)
+                    h.buf = test.make_owned_box(400, 7)
+                    weak[1] = h.buf
+                    local alive_in_arg2 = false
+                    local res = test.call_pos_owned_arr(h, function()
+                        h.buf = test.make_owned_box(999, 99)
+                        gc_and_churn("arr")
+                        alive_in_arg2 = (weak[1] ~= nil)
+                        return 1
+                    end)
+                    assert(alive_in_arg2, "owned.arr owner collected before C call")
+                    assert(res == 1, "owned.arr borrow read corrupted data")
+                    collectgarbage("collect")
+                    collectgarbage("collect")
+                    assert(weak[1] == nil, "owned.arr owner leaked past return")
+                end
+
+                -- 4. Mutable record embedded C struct and embedded C array fields.
+                do
+                    local weak = setmetatable({}, { __mode = "v" })
+                    local h = new_holder(30)
+                    weak[1] = h.rec
+                    local alive_in_arg2 = false
+                    local res = test.call_pos_embed_struct(h, function()
+                        h.rec = test.make_embed_rec(999, 99)
+                        gc_and_churn("erec")
+                        alive_in_arg2 = (weak[1] ~= nil)
+                        return 1
+                    end)
+                    assert(alive_in_arg2, "embedded C struct nominal owner collected before C call")
+                    assert(res == 1, "embedded C struct borrow read corrupted data")
+                    collectgarbage("collect")
+                    collectgarbage("collect")
+                    assert(weak[1] == nil, "embedded C struct nominal owner leaked past return")
+                end
+                do
+                    local weak = setmetatable({}, { __mode = "v" })
+                    local h = new_holder(31)
+                    h.rec = test.make_embed_rec(400, 7)
+                    weak[1] = h.rec
+                    local alive_in_arg2 = false
+                    local res = test.call_pos_embed_arr(h, function()
+                        h.rec = test.make_embed_rec(999, 99)
+                        gc_and_churn("earr")
+                        alive_in_arg2 = (weak[1] ~= nil)
+                        return 1
+                    end)
+                    assert(alive_in_arg2, "embedded C array nominal owner collected before C call")
+                    assert(res == 1, "embedded C array borrow read corrupted data")
+                    collectgarbage("collect")
+                    collectgarbage("collect")
+                    assert(weak[1] == nil, "embedded C array nominal owner leaked past return")
+                end
+
+                -- 5. Mutable record fused trailing array field.
+                do
+                    local weak = setmetatable({}, { __mode = "v" })
+                    local h = new_holder(40)
+                    weak[1] = h.tail
+                    local alive_in_arg2 = false
+                    local res = test.call_pos_tail(h, function()
+                        h.tail = test.make_tail_rec(2)
+                        gc_and_churn("tail")
+                        alive_in_arg2 = (weak[1] ~= nil)
+                        return 1
+                    end)
+                    assert(alive_in_arg2, "fused trailing array owner collected before C call")
+                    assert(res == 1, "fused trailing array borrow read corrupted data")
+                    collectgarbage("collect")
+                    collectgarbage("collect")
+                    assert(weak[1] == nil, "fused trailing array owner leaked past return")
+                end
+
+                -- 6. Module variable owned borrow.
+                do
+                    local weak = setmetatable({}, { __mode = "v" })
+                    do
+                        local b = test.make_owned_box(1234, 56)
+                        weak[1] = b
+                        test.set_mod_buf(b)
+                    end
+                    local alive_in_arg2 = false
+                    local res = test.call_pos_mod_buf(function()
+                        test.set_mod_buf(test.make_owned_box(999, 99))
+                        gc_and_churn("mod")
+                        alive_in_arg2 = (weak[1] ~= nil)
+                        return 1
+                    end)
+                    assert(alive_in_arg2, "module-var owned borrow collected before C call")
+                    assert(res == 1, "module-var owned borrow read corrupted data")
+                    collectgarbage("collect")
+                    collectgarbage("collect")
+                    assert(weak[1] == nil, "module-var owned borrow leaked past return")
+                end
+
+                -- 7. Boxed captured local owned borrow.
+                do
+                    local weak = setmetatable({}, { __mode = "v" })
+                    local alive_in_arg2 = false
+                    local res = test.call_pos_boxed_capture(
+                        function(b) weak[1] = b end,
+                        function(replace_cap)
+                            replace_cap()
+                            gc_and_churn("cap")
+                            alive_in_arg2 = (weak[1] ~= nil)
+                            return 1
+                        end
+                    )
+                    assert(alive_in_arg2, "boxed-capture owned borrow collected before C call")
+                    assert(res == 1, "boxed-capture owned borrow read corrupted data")
+                    collectgarbage("collect")
+                    collectgarbage("collect")
+                    assert(weak[1] == nil, "boxed-capture owned borrow leaked past return")
+                end
+
+                -- 8. Mutable owned int[] field indexed with a mutating index callback.
+                do
+                    local weak = setmetatable({}, { __mode = "v" })
+                    local h = new_holder(50)
+                    weak[1] = h.ints
+                    local alive_in_idx = false
+                    local res = test.call_owned_index_mut(h, function()
+                        h.ints = test.make_owned_ints(900)
+                        gc_and_churn("idx")
+                        alive_in_idx = (weak[1] ~= nil)
+                        return 2
+                    end)
+                    assert(alive_in_idx, "owned int[] collected during index evaluation")
+                    assert(res == 502, "expected 502 from original owned int[], got " .. tostring(res))
+                    collectgarbage("collect")
+                    collectgarbage("collect")
+                    assert(weak[1] == nil, "owned int[] root leaked past return")
+                end
             ]])
             assert.truthy(ok, err)
         end)
