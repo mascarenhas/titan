@@ -272,7 +272,7 @@ describe("P2-1 wrapper compaction and sealed locals", function()
                     TITAN_ROOT = prefix,
                     TITAN_RUNTIME_PREBUILT = "1",
                     TITAN_PROBE_CACHE_DISABLE = "1",
-                    TITAN_PATH_0_6 = work .. ";" .. prefix .. "/lib/titan/0.6",
+                    TITAN_PATH_0_6 = work .. ";" .. prefix .. "/lib/titan/0.6;;",
                     TITAN_EXTRA_CFLAGS = "-O0 -fno-lto",
                     TITAN_EXTRA_LDFLAGS = "-fno-lto",
                     PATH = prefix .. "/bin" .. (platform.windows and ";" or ":") .. (os.getenv("PATH") or ""),

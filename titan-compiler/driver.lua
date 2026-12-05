@@ -5544,6 +5544,7 @@ local function expected_codegen_options(policy, modname, native)
         test_flags = #driver.test_owner_flags(
             policy.test, native.test_functions) > 0,
         coverage = coverage,
+        seal_locals = policy.seal_locals == true,
     }
 end
 
