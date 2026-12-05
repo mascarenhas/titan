@@ -760,6 +760,7 @@ end
 function newcontext(tlcontext)
     return {
         tmp = 1,    -- next temporary index (for generating temporary names)
+        owned_tmps = {}, -- producer-owned `_tmp_N` -> monotonic tmp index
         nslots = 0, -- number of slots needed by function
         allocations = 0, -- number of allocations
         depth = 0,  -- current stack depth
@@ -1056,6 +1057,7 @@ function newtmp(ctx --[[:table]], typ --[[:table]], isgc --[[:boolean]],
     local tmp = ctx.tmp or 1
     ctx.tmp = tmp + 1
     local tmpname = "_tmp_" .. tmp
+    if ctx.owned_tmps then ctx.owned_tmps[tmpname] = tmp end
     -- A temporary freezes an expression value, so a C array/function uses its
     -- adjusted pointer representation. Direct array declarators are reserved
     -- for actual object storage (locals/fields), never assignment-based temps.
@@ -1069,7 +1071,7 @@ function newtmp(ctx --[[:table]], typ --[[:table]], isgc --[[:boolean]],
         ]], {
             DECL = cvardecl(ctx, tmptype, tmpname),
             INIT = initializer or initval(typ)
-        }), tmpname, slot, stackslotat(depth)
+        }), tmpname, slot, stackslotat(depth), depth
     else
         return render([[
             $DECL = $INIT;

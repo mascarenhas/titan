@@ -5544,6 +5544,7 @@ local function expected_codegen_options(policy, modname, native)
         test_flags = #driver.test_owner_flags(
             policy.test, native.test_functions) > 0,
         coverage = coverage,
+        seal_locals = policy.seal_locals == true,
     }
 end
 
@@ -8324,6 +8325,7 @@ function driver.plan_descriptor(plan, modname)
         reservations = plan.reservations,
         source_requirements = plan.requirements_by_module and plan.requirements_by_module[modname],
         application_source_requirements = plan.application_source_requirements,
+        seal_locals = plan.sealed_modules ~= nil and plan.sealed_modules[modname] == true,
     }
 end
 
@@ -8689,6 +8691,7 @@ function driver.compile_planned_module(context, modname, options)
             c_parts = c_parts,
             split_threshold = policy.split_threshold,
             source_records = policy.source_records,
+            seal_locals = plan.seal_locals == true,
             staged = true,
         },
     }
@@ -10102,6 +10105,7 @@ local RUNTIME_ARCHIVE_INPUTS = {
     "titan/ffi.h",
     "titan_path.c",
     "ltitanlib.c",
+    "titan_browsertrace.h",
 }
 local RUNTIME_ARCHIVE_MEMBERS = {
     "titan.o",
@@ -10846,6 +10850,7 @@ function perf.generate_module_code(context, modname, ast, static_deps, options, 
             private_header_output = paths.private_header,
             source_output_stem = paths.stem,
             foreign_header_plan = options.foreign_header_plan,
+            seal_locals = options.seal_locals == true,
         })
     return generated, requirements, dynamic_providers
 end
@@ -10919,6 +10924,7 @@ local function prepare_compile(
             c_parts = effective_c_parts,
             split_threshold = split_threshold,
             foreign_header_plan = header_plan,
+            seal_locals = options and options.seal_locals == true,
         }, {
             private_header = normalized_absolute_filename(priv_header_path),
             stem = normalized_absolute_filename(stem),
@@ -11001,7 +11007,7 @@ local function prepare_compile(
         has_main = checker.has_main(ast) and true or false,
         test_functions = test_functions,
         coverage_test_functions = coverage.test_functions(ast),
-        external_symbols = coder.external_symbols(modname, ast),
+        external_symbols = generated.external_symbols,
         private_symbols = private_symbols,
         native_references = native_references,
         foreign_header = header_plan and header_plan.recipe,
@@ -11028,6 +11034,7 @@ local function prepare_compile(
                         c_parts = effective_c_parts,
                         split_threshold = split_threshold,
                         test_flags = #test_flags > 0,
+                        seal_locals = options and options.seal_locals == true,
                         coverage = options and options.coverage_backend and {
                             enabled = options.coverage == true,
                             backend = options.coverage_backend,
@@ -11376,7 +11383,7 @@ end
 -- itself and its explicit source dependencies' headers by relative paths, so
 -- the files compile wherever they are placed. Returns
 -- `{ unit = {filename, code}, headers = {{filename, contents}...} }`.
-function driver.emit_module_c(context, modname)
+function driver.emit_module_c(context, modname, options)
     driver.assert_target_context(context)
     if not context.emit_c_only then
         error("C emission requires an emit-only browser context", 2)
@@ -11406,6 +11413,7 @@ function driver.emit_module_c(context, modname)
     coder.prepare_coverage(ast, false)
     local generated = perf.generate_module_code(context, modname, ast, context.native_static_names, {
         nominal_layouts = context.nominal_layouts, c_parts = 1, split_threshold = coder.DEFAULT_SPLIT_THRESHOLD,
+        seal_locals = options and options.seal_locals == true,
     }, { private_header = stem .. ".priv.h", stem = stem })
     local part = assert(#generated.parts == 1 and generated.parts[1])
     local headers = { { filename = stem .. ".ffi.h", contents = coder.generate_ffi_header(modname, ast) } }

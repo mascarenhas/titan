@@ -124,14 +124,14 @@ describe("generated Lua-stack capacity", function()
         assert.truthy(csrc:find(
             "titan_ensure_stack(L, 1);", 1, true))
         assert.truthy(csrc:find(
-            "titan_ensure_stack(L, (int)_missing);", 1, true))
+            "titan_lua_entry_pad_args(L,", 1, true))
         assert.truthy(csrc:find(
             "titan_ensure_stack(L, 0 + _flexcap);", 1, true))
         assert.truthy(csrc:find(
             "titan_ensure_stack(L, 3);", 1, true))
 
         local _, calls = csrc:gsub("titan_ensure_stack%(L,", "")
-        assert.is_true(calls >= 10,
-            "representative module omitted stack-reserving paths")
+        assert.is_true(calls >= 6,
+            "representative module omitted stack-reserving paths (got " .. tostring(calls) .. ")")
     end)
 end)

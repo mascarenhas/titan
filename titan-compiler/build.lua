@@ -1015,6 +1015,40 @@ function build.run(context, request)
         local ready, preflight_err = request.preflight(plan)
         if not ready then return nil, append_all({}, preflight_err) end
     end
+    -- Non-incremental closed executable builds (`program` or `test`, not `-c`,
+    -- not `--incremental`) without graph errors or cycles omit unused local
+    -- callable wrappers on every source module with no incoming explicit
+    -- `.titan` source import. `--incremental` builds stay open so `-c`,
+    -- applications, and white-box `import "<mod>.titan"` tests share objects.
+    if (plan.link_kind == "program" or plan.link_kind == "test")
+       and not request.compile_only and not request.incremental then
+        local can_seal, source_imported = true, {}
+        for _, module in pairs(plan.modules) do
+            if module.kind == "unavailable" then
+                can_seal = false
+                break
+            elseif module.kind == "source" then
+                if module.error or module.cyclic or type(module.imports) ~= "table" then
+                    can_seal = false
+                    break
+                end
+                for _, imp in ipairs(module.imports) do
+                    if imp.source_required then
+                        source_imported[imp.name] = true
+                    end
+                end
+            end
+        end
+        if can_seal then
+            local sealed = {}
+            for name, module in pairs(plan.modules) do
+                if module.kind == "source" and not source_imported[name] then
+                    sealed[name] = true
+                end
+            end
+            plan.sealed_modules = sealed
+        end
+    end
 
     -- The CLI's reporter (nil for the library, the language server and -q):
     -- every hook below is a no-op without it.

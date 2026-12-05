@@ -258,7 +258,7 @@ describe("browser traceback entry generation", function()
             for name, definition in pairs(all) do
                 local generated_only = generated_names[name]
                     or name:find("array_writer_", 1, true) or name:find("native_symbol", 1, true)
-                    or name:find("preload", 1, true)
+                    or name:find("preload", 1, true) or name:find("_vcslow_", 1, true)
                     or name == "entries_\\u2133_meta_index" or name == "entries_\\u2133_meta_newindex"
                 if generated_only then
                     assert.equal("1 TITAN_GENERATED_C_FILE", definition.stamp, name)

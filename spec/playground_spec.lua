@@ -907,6 +907,122 @@ describe("playground compiler", function()
         assert.truthy(err:find('; first mapped source "huge.titan":42:1', 1, true), err)
     end)
 
+    it("excludes compiler browsertrace helpers from browser libtitan.a and validates 64-bit scan positions on wasm32 (P3-D4, P3-D6)", function()
+        local opened, why = open(); if not opened then pending(why); return end
+        local info
+        info, why = toolchain.require({ node = true, sdk = true }); if not info then pending(why) return end
+        local workspace = temporary.name(); assert(os.remove(workspace)); files.mkdir(workspace)
+        finally(function() files.remove(workspace) end)
+
+        local context = driver.new_resolver_context({ target = "browser" })
+        local descriptor = assert(driver.context_target_descriptor(context))
+        finally(function() driver.close_resolver_context(context) end)
+
+        -- 1. P3-D6: browser libtitan.a must contain zero compiler-only browsertrace symbols.
+        local compiler_bin = assert(descriptor.tools.cc and descriptor.tools.cc[1])
+        local objdump = path.join(path.dirname(compiler_bin),
+            "llvm-objdump" .. (platform.windows and ".exe" or ""))
+        local sym_ok, sym_out = run({ objdump, "-t", descriptor.paths.libtitan }, workspace)
+        assert.is_true(sym_ok, sym_out)
+        assert.is_nil(sym_out:lower():find("browsertrace", 1, true), sym_out)
+
+        -- 2. P3-D6 + P3-D4: compile a wasm32-wasip1 harness linking browser libtitan.a + liblua.a
+        --    (checking luaopen_titan excludes _browsertrace_* while exposing backtrace) AND
+        --    testing titan_browsertrace.h on true 32-bit size_t with 64-bit lua_Integer positions.
+        local repo_root = assert(lfs.currentdir())
+        local probe_c = path.join(workspace, "bt_wasm32_probe.c")
+        files.write(probe_c, [[
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "lua.h"
+#include "lauxlib.h"
+#include "lualib.h"
+#include "titan_browsertrace.h"
+
+extern int luaopen_titan(lua_State *L);
+
+int main(void) {
+  _Static_assert(sizeof(size_t) == 4, "expected 32-bit size_t on wasm32");
+  _Static_assert(sizeof(lua_Integer) == 8, "expected 64-bit lua_Integer");
+  lua_State *L = luaL_newstate();
+  assert(L != NULL);
+  luaL_openlibs(L);
+
+  /* Browser libtitan.a luaopen_titan must expose backtrace but NOT _browsertrace_*. */
+  luaopen_titan(L);
+  assert(lua_getfield(L, -1, "backtrace") == LUA_TFUNCTION);
+  lua_pop(L, 1);
+  assert(lua_getfield(L, -1, "_browsertrace_dwarf_map") == LUA_TNIL);
+  lua_pop(L, 1);
+  assert(lua_getfield(L, -1, "_browsertrace_build_trace") == LUA_TNIL);
+  lua_pop(L, 1);
+  assert(lua_getfield(L, -1, "_browsertrace_scan_json_string") == LUA_TNIL);
+  lua_pop(L, 2);
+
+  /* Direct wasm32 test of titan_browsertrace_register + 64-bit pos boundaries. */
+  lua_newtable(L);
+  titan_browsertrace_register(L);
+  static const struct { lua_Integer pos; lua_Integer exp_stop; int exp_close; } cases[] = {
+    { -5, 6, 1 },
+    { 0, 6, 1 },
+    { 1, 6, 1 },
+    { 6, 6, 1 },
+    { 7, 12, 0 },
+    { 11, 12, 0 },
+    { 12, 12, 0 },
+    { (lua_Integer)INT64_C(0x100000001), 12, 0 },
+    { (lua_Integer)INT64_C(0x100000002), 12, 0 },
+    { LUA_MAXINTEGER, 12, 0 },
+    { LUA_MININTEGER, 6, 1 },
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    lua_getfield(L, -1, "_browsertrace_scan_json_string");
+    lua_pushliteral(L, "hello\"world");
+    lua_pushinteger(L, cases[i].pos);
+    assert(lua_pcall(L, 2, 2, 0) == LUA_OK);
+    assert(lua_tointeger(L, -2) == cases[i].exp_stop);
+    assert(lua_toboolean(L, -1) == cases[i].exp_close);
+    lua_pop(L, 2);
+  }
+  lua_pop(L, 1);
+  lua_close(L);
+  puts("WASM32_BT_PROBE_OK");
+  return 0;
+}
+]])
+        local wasm_path = path.join(workspace, "bt_wasm32_probe.wasm")
+        local argv = driver._browser_target.compiler_argv(descriptor.tools)
+        for _, flag in ipairs(descriptor.compile_flags) do argv[#argv + 1] = flag end
+        for _, arg in ipairs({
+            "-std=c11", "-Wall", "-Wextra", "-Werror",
+            "-I" .. descriptor.paths.lua_source,
+            "-I" .. path.join(repo_root, "titan-runtime"),
+            probe_c,
+            descriptor.paths.libtitan,
+            descriptor.paths.liblua,
+            "-lsetjmp", "-lwasi-emulated-process-clocks", "-lc-printscan-long-double",
+            "-o", wasm_path,
+        }) do
+            argv[#argv + 1] = arg
+        end
+        local c_ok, c_out = run(argv, workspace)
+        assert.is_true(c_ok, c_out)
+
+        local runner_mjs = path.join(workspace, "run_probe.mjs")
+        files.write(runner_mjs, [[
+import { readFileSync } from "node:fs";
+import { WASI } from "node:wasi";
+const wasi = new WASI({ version: "preview1" });
+const wasm = await WebAssembly.compile(readFileSync(process.argv[2]));
+const instance = await WebAssembly.instantiate(wasm, wasi.getImportObject());
+wasi.start(instance);
+]])
+        local r_ok, r_out = run({ info.node.path, "--no-warnings", runner_mjs, wasm_path }, workspace)
+        assert.is_true(r_ok, r_out)
+        assert.truthy(r_out:find("WASM32_BT_PROBE_OK", 1, true), r_out)
+    end)
+
     it("elects thread launcher exports and reached preloads in emit-only contexts without dormant siblings", function()
         local info, why = toolchain.require({ sdk = true })
         if not info then pending(why); return end

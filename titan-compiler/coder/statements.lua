@@ -134,12 +134,81 @@ function pop_spillscope(ctx)
     end
 end
 
+local function ensure_decl_fresh(ctx, decl)
+    ctx.decl_seen = ctx.decl_seen or {}
+    if ctx.decl_seen[decl] then return end
+    ctx.decl_seen[decl] = true
+    decl._defer_tail_predeclared = nil
+    decl._defer_tail_spill_predeclared = nil
+    decl._c_allocation_predeclared = nil
+    decl._slot = nil
+    decl._box = nil
+    decl._box_slot = nil
+    decl._cvar = nil
+    decl._spill_cvar = nil
+end
+
+local function preallocate_decl_slots(ctx, stat)
+    local has_unused_gc = false
+    for _, decl in ipairs(stat.decls) do
+        if not decl._used and types.is_gc(decl._type) then
+            has_unused_gc = true
+            break
+        end
+    end
+    if has_unused_gc then
+        for _, decl in ipairs(stat.decls) do
+            ensure_decl_fresh(ctx, decl)
+        end
+        return true
+    end
+    for _, decl in ipairs(stat.decls) do
+        ensure_decl_fresh(ctx, decl)
+        if decl._uninitialized and not decl._assigned then
+            -- Never assigned; no C storage or root slot.
+        elseif decl._captured and decl._assigned then
+            if not decl._box_slot then
+                decl._box_slot = newslot(ctx)
+            end
+        elseif decl._used and types.is_gc(decl._type) then
+            if not decl._slot then
+                decl._slot = newslot(ctx)
+            end
+        end
+    end
+    return false
+end
+
+local REWINDABLE_STATS = {
+    ["Ast.StatDecl"] = true,
+    ["Ast.StatAssign"] = true,
+    ["Ast.StatCall"] = true,
+    ["Ast.StatIf"] = true,
+    ["Ast.StatCase"] = true,
+}
+
 -- Emit the statements of a block's `stats` list, stopping after the first
--- terminator (the rest is unreachable, unchecked dead code).
+-- terminator (the rest is unreachable, unchecked dead code). Temporary stack
+-- root slots created while evaluating a statement are dead once it completes,
+-- so rewind `ctx.depth` after statement completion unless the statement pinned
+-- a block-scoped root (`gc.keep_alive` or an unused GC-typed declaration).
 function codestats(ctx, stats_list)
     local out = {}
     for _, stat in ipairs(stats_list) do
+        local can_rewind = REWINDABLE_STATS[stat._tag] == true
+        if stat._tag == "Ast.StatDecl" then
+            if preallocate_decl_slots(ctx, stat) then
+                can_rewind = false
+            end
+        end
+        local stmt_depth = ctx.depth
+        local prev_pin = ctx.pin_stmt_slots
+        ctx.pin_stmt_slots = false
         table.insert(out, codestat(ctx, stat))
+        if can_rewind and not ctx.pin_stmt_slots then
+            ctx.depth = stmt_depth
+        end
+        ctx.pin_stmt_slots = prev_pin
         if is_terminator(stat) then break end
     end
     return out
@@ -1272,6 +1341,7 @@ function coder._codeadjustedfixed(ctx, node, stabilize)
 
     local stats, names, exptypes = {}, {}, {}
     for _, exp in ipairs(adjusted.exps) do
+        local mark = ctx.tmp
         local cstats, cexp = codeexp(ctx, exp)
         local i = fixed_index[exp]
         if i then
@@ -1306,7 +1376,7 @@ function coder._codeadjustedfixed(ctx, node, stabilize)
                 })
             else
                 mstats, name = stabilize(ctx, exp._type,
-                    cstats, cexp, exp)
+                    cstats, cexp, exp, mark)
             end
             table.insert(stats, mstats)
             names[i], exptypes[i] = name, exp._type
@@ -1323,6 +1393,42 @@ function codesingleassignment(ctx, node)
     local var = node.vars[1]
     local lvalue_stats, lvalue =
         coder._materialize_assignment_lvalue(ctx, var)
+    local adjusted = node._result_adjustment
+        or { exps = node.exps, fixed = node.exps, tail_scalars = {},
+             discards = {}, open_source = nil }
+    local exp = adjusted.exps[1]
+    local storage = var._nominal_storage
+    local is_fixed_c_array = storage and storage.kind == "fixed_aggregate"
+        and types.resolve_c_typedef(storage.storage_type)._tag == "Type.CArray"
+    if not adjusted.open_source and #adjusted.tail_scalars == 0
+       and #adjusted.exps == 1 and adjusted.fixed[1] == exp
+       and not is_fixed_c_array
+       and not (types.is_direct_c(exp._type) and not types.is_gc(exp._type)) then
+        local vtag = var._tag
+        if vtag == "Ast.VarName"
+           or (vtag == "Ast.VarDot" and var._decl
+               and (var._decl._tag == "Type.Field"
+                    or var._decl._tag == "Type.ModuleVariable")) then
+            local cstats, cexp = codeexp(ctx, exp)
+            return table.concat({
+                lvalue_stats,
+                cstats,
+                codeassignment(ctx, var, cexp, exp._type, lvalue),
+            }, "\n")
+        elseif vtag == "Ast.VarBracket"
+               and (var.exp1._type._tag == "Type.Array"
+                    or var.exp1._type._tag == "Type.Map") then
+            local mark = ctx.tmp
+            local cstats, cexp = codeexp(ctx, exp)
+            local mstats, name = coder._stabilize_input_code(
+                ctx, exp._type, cstats, cexp, exp, mark)
+            return table.concat({
+                lvalue_stats,
+                mstats,
+                codeassignment(ctx, var, name, exp._type, lvalue),
+            }, "\n")
+        end
+    end
     local stats, tmps, exptypes = coder._codeadjustedfixed(ctx, node)
     table.insert(stats, 1, lvalue_stats)
     table.insert(stats, codeassignment(ctx, var,
@@ -2722,6 +2828,8 @@ end
 
 -- Implementation notes: doc/implementation/defer.md#defer-tail-scope
 function predeclare_defer_tail(ctx, block)
+    ctx.defer_tail_predeclared = ctx.defer_tail_predeclared or {}
+    local predeclared = ctx.defer_tail_predeclared
     local out = {}
     local function visit_block(b)
         for _, stat in ipairs(b.stats) do
@@ -2731,7 +2839,9 @@ function predeclare_defer_tail(ctx, block)
                         -- Never assigned anywhere; DA proves no reachable code
                         -- can read it, so omit C storage to avoid unused vars.
                     elseif decl._captured and decl._assigned
-                       and not decl._defer_tail_predeclared then
+                       and not predeclared[decl] then
+                        ensure_decl_fresh(ctx, decl)
+                        predeclared[decl] = true
                         decl._defer_tail_predeclared = true
                         decl._box = "_box_" .. localname(ctx, decl.name)
                         decl._box_slot = newslot(ctx)
@@ -2743,7 +2853,9 @@ function predeclare_defer_tail(ctx, block)
                             SLOT = decl._box_slot,
                         }))
                     elseif decl._used and not (decl._captured and decl._assigned)
-                       and not decl._defer_tail_predeclared then
+                       and not predeclared[decl] then
+                        ensure_decl_fresh(ctx, decl)
+                        predeclared[decl] = true
                         decl._defer_tail_predeclared = true
                         local plan = decl._c_allocation_plan
                         if plan and plan.storage:match("^automatic") then
@@ -2985,6 +3097,7 @@ function coder._automatic_allocation_storage(plan, home)
 end
 
 function coder._codeautomaticallocationdecl(ctx, decl)
+    ensure_decl_fresh(ctx, decl)
     local plan = assert(decl._c_allocation_plan)
     decl._boxed = false
     if decl._c_allocation_predeclared or not decl._used then return "" end
@@ -3017,9 +3130,9 @@ end
 -- native value. Case payload binders use this same path as source StatDecls so
 -- capture boxes, GC roots, and setjmp spills remain one implementation.
 function coder._codeinitializeddecl(ctx, decl, cstats, cexp)
+    ensure_decl_fresh(ctx, decl)
     decl._boxed = decl._captured and decl._assigned
     if decl._boxed then
-        -- Captured-and-mutated: storage is a heap box (Udata cell). Ordering
         -- avoids an unanchored-box window: freeze+anchor the value, allocate
         -- and anchor the box, then write it with the ordinary barrier.
         local typ = decl._type
@@ -3116,6 +3229,7 @@ end
 -- local without publishing an initial value.
 function coder._codeuninitializeddecl(ctx, decl)
     if not decl._assigned then return "" end
+    ensure_decl_fresh(ctx, decl)
     decl._boxed = decl._captured and decl._assigned
     if decl._boxed then
         local typ = decl._type
@@ -3196,8 +3310,14 @@ function coder._codecase(ctx, node)
             assert(arm._variant.parts[part.index],
                 "case binder refers to a missing payload part")
             local plan = coder._nominal_plan(ctx, node.exp._type, arm._variant)
+            local slot = assert(plan.by_index[part.index])
+            if slot.kind == "aggregate" or slot.kind == "array"
+               or (slot.storage == "payload" and slot.kind == "scalar"
+                   and types.resolve_c_typedef(slot.type)._tag == "Type.CPointer") then
+                ctx.pin_stmt_slots = true
+            end
             local reads, value = coder._nominal_read(ctx, plan,
-                assert(plan.by_index[part.index]), part.type, scrutinee)
+                slot, part.type, scrutinee)
             bindings[#bindings + 1] = coder._codeinitializeddecl(
                 ctx, binding, reads, value)
         end
@@ -3308,6 +3428,23 @@ function codestat_dispatch(ctx, node)
             return table.concat(code, "\n")
         end
 
+        if #node.decls == 1 then
+            local decl = node.decls[1]
+            local adjusted = node._result_adjustment
+                or { exps = node.exps, fixed = node.exps, tail_scalars = {},
+                     discards = {}, open_source = nil }
+            local exp = adjusted.exps[1]
+            if decl._used and not adjusted.open_source
+               and #adjusted.tail_scalars == 0
+               and #adjusted.exps == 1 and adjusted.fixed[1] == exp
+               and not (types.is_direct_c(exp._type)
+                        and not types.is_gc(exp._type)) then
+                local cstats, cexp = codeexp(ctx, exp)
+                local initcode = coder._codeinitializeddecl(ctx, decl, "", cexp)
+                if cstats == "" then return initcode end
+                return cstats .. "\n" .. initcode
+            end
+        end
         local code, initnames = coder._codeadjustedfixed(ctx, node)
         for i = 1, #node.decls do
             local decl = node.decls[i]

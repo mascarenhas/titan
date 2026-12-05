@@ -99,6 +99,25 @@ local function restore_value(ctx, cap, target)
 end
 
 local function emit_source_entry(tlcontext, entry)
+    if #entry.captures == 0 then
+        return render([[
+            ${DEFLINE}TITAN_MODULE_PRIVATE void ${ID}_project(lua_State *L, CClosure *_fn) {
+                titan_transfer_project_empty(L, _fn, $COERCIVE);
+            }
+            ${DEFLINE}TITAN_MODULE_PRIVATE void ${ID}_restore(lua_State *L, Udata *_mod, int _capture_base) {
+                (void)_capture_base;
+                titan_transfer_restore_empty(L, _mod, $COERCIVE,
+                    (const void *)$TAG, titan_cast_func(void *, $NATIVE), $STRICT);
+            }
+        ]], {
+            DEFLINE = definitionline(entry.loc),
+            ID = entry.id,
+            COERCIVE = entry.coercive,
+            NATIVE = entry.native,
+            STRICT = entry.strict,
+            TAG = function_type_tag(tlcontext, entry.ftype),
+        })
+    end
     local ctx = newcontext(tlcontext)
     local project, restore = {}, {}
     for ordinal, cap in ipairs(entry.captures) do
@@ -131,15 +150,12 @@ local function emit_source_entry(tlcontext, entry)
         restore[#restore + 1] = "{\nTValue _value = lua_totvalue(L, _capture_base + "
             .. index .. ");\n(void)_value;\n" .. body .. "\n}"
     end
-    local copy_captures = ""
-    if #entry.captures > 0 then
-        copy_captures = render([[
-            for (unsigned _i = 0; _i < $COUNT; ++_i) {
-                TValue _slot = lua_totvalue(L, _top + 1 + (int)_i);
-                setobj2n(L, &_closure->upvalue[4 + _i], &_slot);
-            }
-        ]], { COUNT = #entry.captures })
-    end
+    local copy_captures = render([[
+        for (unsigned _i = 0; _i < $COUNT; ++_i) {
+            TValue _slot = lua_totvalue(L, _top + 1 + (int)_i);
+            setobj2n(L, &_closure->upvalue[4 + _i], &_slot);
+        }
+    ]], { COUNT = #entry.captures })
     return render([[
         ${DEFLINE}TITAN_MODULE_PRIVATE void ${ID}_project(lua_State *L, CClosure *_fn) {
             if (_fn->nupvalues != $NUP || _fn->f != $COERCIVE)
@@ -190,35 +206,12 @@ end
 local function emit_adapter_entry(tlcontext, entry)
     return render([[
         ${DEFLINE}TITAN_MODULE_PRIVATE void ${ID}_project(lua_State *L, CClosure *_fn) {
-            if (_fn->nupvalues < 6)
-                luaL_error(L, "invalid adjusted closure capture");
-            lua_pushtvalue(L, _fn->upvalue[_fn->nupvalues - 2]);
+            titan_transfer_project_adapter(L, _fn);
         }
         ${DEFLINE}TITAN_MODULE_PRIVATE void ${ID}_restore(lua_State *L, Udata *_mod, int _capture_base) {
-            _capture_base = lua_absindex(L, _capture_base);
-            TValue _source_value = lua_totvalue(L, _capture_base);
-            CClosure *_source = ttisCclosure(&_source_value)
-                ? clCvalue(&_source_value) : NULL;
-            if (_source == NULL || _source->nupvalues < 5
-                || _source->nupvalues >= MAXUPVAL
-                || !ttislightuserdata(&_source->upvalue[1])
-                || pvalue(&_source->upvalue[1]) != $SOURCE_TAG
-                || !ttislightuserdata(&_source->upvalue[3])
-                || pvalue(&_source->upvalue[3]) != TITAN_BRAND)
-                luaL_error(L, "invalid source closure for transferred adjustment");
-            unsigned _count = _source->nupvalues;
-            CClosure *_closure = luaF_newCclosure(L, _count + 1);
-            _closure->f = _source->f;
-            for (unsigned _i = 0; _i < _count - 1; ++_i)
-                setobj2n(L, &_closure->upvalue[_i], &_source->upvalue[_i]);
-            setuvalue(L, &_closure->upvalue[0], _mod);
-            setpvalue(&_closure->upvalue[1], (void *)$TARGET_TAG);
-            setpvalue(&_closure->upvalue[2], titan_cast_func(void *, $NATIVE));
-            setclCvalue(L, &_closure->upvalue[_count - 1], _source);
-            setfvalue(&_closure->upvalue[_count], $STRICT);
-            lua_assert(iswhite(_closure));
-            setclCvalue(L, s2v(L->top.p), _closure); L->top.p++;
-            luaC_checkGC(L);
+            titan_transfer_restore_adapter(L, _mod, _capture_base,
+                (const void *)$SOURCE_TAG, (const void *)$TARGET_TAG,
+                titan_cast_func(void *, $NATIVE), $STRICT);
         }
     ]], {
         DEFLINE = definitionline(entry.loc),

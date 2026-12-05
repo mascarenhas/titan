@@ -55,39 +55,33 @@ the native entry used by exact-tag Titan→Titan calls, a coercive
 `lua_CFunction` used by genuine Lua calls, and a strict Lua-stack entry used
 after a branded exact-tag mismatch. `genluaentry`
 (`titan-compiler/coder/declarations.lua`) emits the two stack-convention
-entries for every top-level function (`…_titanentry_lua` and
-`…_titanentry_strict`) and every static (`…_titanentry_luastatic` and
-`…_titanentry_strictstatic`). Local top-level functions and statics also get
-both entries and a canonical closure in a source-private module slot
-(`allocate_upvalues`, `coder/module.lua`), but are not exported through the
-module member map. A method has its `…_titanentry_luamethod`, with the record's
-nominal type prepended to the parameter list so `self` is checked like any
-record argument; each bound method value has separate `…_boundlua` and
-`…_boundstrict` trampolines. Name construction is in `coder/names.lua`; the
-naming scheme is described in
+entries for every public top-level function (`…_titanentry_lua` and
+`…_titanentry_strict`) and every public static (`…_titanentry_luastatic` and
+`…_titanentry_strictstatic`). In open builds (`seal_locals = false`), local
+top-level functions and statics also get both entries and a canonical closure
+in a source-private module slot (`allocate_upvalues`, `coder/module.lua`),
+without being exported through the module member map; under `seal_locals = true`
+(non-incremental closed `program`/`test` executables and playground C emission
+with no incoming `.titan` source import), local functions, local statics, and
+local methods emit stack/bound wrappers only on demand from first-class value
+or bound-method lowering. A method has its `…_titanentry_luamethod`, with the
+record's nominal type prepended to the
+parameter list so `self` is checked like any record argument; each bound method
+value has separate `…_boundlua` and `…_boundstrict` trampolines. Name
+construction is in `coder/names.lua`; the naming scheme is described in
 [the translation-unit anatomy](codegen-overview.md#anatomy-of-a-generated-translation-unit).
 
 Named arguments do not affect these entries: a Titan named call is lowered to
 positions by the checker, and a Lua table passed as `f { x = 1 }` is one
 ordinary positional value. See [named-argument internals](named-arguments.md).
 
-The abridged coercive entry for `fmod`, without adapter-source traversal and
-the two argument conversions:
+The abridged coercive entry for `fmod`, eliding the two argument conversions:
 
 ```c
 static int interop_\u2133_fmod_titanentry_lua(lua_State *L) {
-    StkId func = L->ci->func.p;
-    ptrdiff_t _nargs = L->top.p - func - 1;
-    if (_nargs < 2) {
-        ptrdiff_t _missing = 2 - _nargs;
-        titan_ensure_stack(L, (int)_missing);
-        func = L->ci->func.p;
-        while (_missing-- > 0) {
-            setnilvalue2s(L->top.p);
-            L->top.p++;
-            _nargs++;
-        }
-    }
+    CClosure *_fn = titan_lua_entry_carrier(
+        L, titan_cast_func(void *, interop_\u2133_fmod_titan));
+    (void)titan_lua_entry_pad_args(L, 2, 0);
     ptrdiff_t __save_errfunc = L->errfunc;
     int __installed_errfunc = 0;
     if (TITAN_UNLIKELY(!titan_errfunc_is_errorhandler(L))) {
@@ -95,12 +89,11 @@ static int interop_\u2133_fmod_titanentry_lua(lua_State *L) {
         L->errfunc = savestack(L, L->top.p - 1);
         __installed_errfunc = 1;
     }
-    CClosure *_fn = clCvalue(s2v(func));
     Udata *_mod = uvalue(&_fn->upvalue[0]);
     lua_Number _param_1 = 0;
-    /* ...checkandget(float) from s2v(func + 1)... */
+    /* ...checkandget(float) from s2v(L->ci->func.p + 1)... */
     lua_Integer _param_2 = 0;
-    /* ...checkandget(integer) from s2v(func + 2)... */
+    /* ...checkandget(integer) from s2v(L->ci->func.p + 2)... */
     TString* _outparam_2 = 0;
     lua_pushvalue(L, 1); /* make space for error slot */
     lua_pushnil(L);
@@ -123,13 +116,16 @@ static int interop_\u2133_fmod_titanentry_lua(lua_State *L) {
 
 Walking through it:
 
-* **Argument count adjustment.** Missing arguments are padded with nil in
-  fresh stack slots before any parameter is read; the conversions then accept
-  or reject those nils by parameter type. `titan_ensure_stack` uses Lua's
-  internal raising growth path and can relocate the stack, so the entry reloads
-  `func = L->ci->func.p` afterward. A fixed-parameter entry ignores surplus
-  arguments; an input-variadic entry collects them into a descriptor (see
-  [Lua-entry vararg collection](variadic-parameters.md#lua-entry-vararg-collection)).
+* **Argument count adjustment.** When fixed parameters or varargs are present,
+  `titan_lua_entry_pad_args` (`titan-runtime/titan.h`) checks the stack count
+  inline and delegates the cold missing-argument path to
+  `titan_lua_entry_pad_nil` (`titan-runtime/titan.c`), growing the stack via
+  `luaD_checkstack` and padding fresh slots with nil before any parameter is
+  read. Zero-parameter non-variadic entries omit argument padding completely.
+  All subsequent argument reads address `L->ci->func.p` directly so stack
+  relocation cannot leave a stale pointer. A fixed-parameter entry ignores
+  surplus arguments; an input-variadic entry collects them into a descriptor
+  (see [Lua-entry vararg collection](variadic-parameters.md#lua-entry-vararg-collection)).
 * **Error handler.** The entry checks whether `L->errfunc` already points at
   Titan's runtime `errorhandler`. If not, it pushes the handler with
   `lua_pushcfunction` (it has no upvalues), points `L->errfunc` at it, and
@@ -144,10 +140,12 @@ Walking through it:
 * **Module recovery.** The canonical source closure holds the module `Udata`
   in upvalue 0, then its type tag, native entry pointer, fixed brand, captures,
   and the declaration strict-entry trailer
-  ([closures](codegen-overview.md#closures-and-captured-variables)). A
-  realized adjustment wrapper copies the source's `f`, so its Lua entry follows
-  the guarded immediate-source links back to the original closure and uses the
-  original provider's `_mod` and captures; see
+  ([closures](codegen-overview.md#closures-and-captured-variables)).
+  `titan_lua_entry_carrier` (`titan-runtime/titan.h`) fast-paths unadapted
+  closures inline and delegates realized adjustment wrappers (whose `f` copies
+  the source's coercive entry) to `titan_lua_entry_unwrap`
+  (`titan-runtime/titan.c`) to walk the guarded immediate-source links back to
+  the original closure and its `_mod` and captures; see
   [Closure adjustment wrappers](closure-adjustment-wrappers.md#source-lua-entry-and-target-strict-relay).
 * **Arguments.** Each parameter is a C local of its native
   [`ctype`](values-and-gc.md#the-ctype-map), filled from `s2v(func + i)` by the
@@ -164,17 +162,20 @@ Walking through it:
 
 The strict entry shares the arity, error-frame, tail, result-request and
 relocation machinery, but takes one hidden first argument: the Titan closure
-selected by dispatch. The declaration strict entry verifies that the hidden
-value is a C closure whose coercive entry, private header, final strict-entry
-trailer and source function tag match the declaration. The dispatch site has
-already checked the brand, so the entry does not repeat it. It roots and
-passes the source closure as `_fn`, excludes the hidden argument from every
-arity calculation, consumes strict `GuardPlan`s for formals and tail, and boxes
-results under the source type before the caller's strict result actions run.
-Numeric conversion and Lua truthiness are unavailable on this path. A realized
-wrapper cannot reuse the declaration strict entry because its target tag would
-fail the source-tag check; it uses a consumer-local target relay built from the
-same shell, described in
+selected by dispatch. `titan_strict_entry_carrier` (`titan-runtime/titan.c`)
+verifies that the hidden value is a C closure whose coercive entry, private
+header, final strict-entry trailer, and module payload length
+(`_mod->len >= sizeof(<prefix>native_data)`) match the declaration before
+generated code recovers `_mod` and checks `pvalue(&_fn->upvalue[1])` against
+the module's source function tag. The dispatch site has already checked the
+brand, so the entry does not repeat it. It roots and passes the source closure
+as `_fn`, excludes the hidden argument from every arity calculation, consumes
+strict `GuardPlan`s for formals and tail, and boxes results under the source
+type before the caller's strict result actions run. Numeric conversion and Lua
+truthiness are unavailable on this path. A realized wrapper cannot reuse the
+declaration strict entry because its target tag would fail the source-tag
+check; its consumer-local target relay validates its carrier with
+`titan_strict_adapter_carrier` before checking the target tag, described in
 [Closure adjustment wrappers](closure-adjustment-wrappers.md#source-lua-entry-and-target-strict-relay).
 
 How `codevaluecall` chooses between the native pointer, the strict trailer,
@@ -219,12 +220,14 @@ The record/union case compares the userdata's metatable with the owner's
 canonical metatable (cached in a `_mod` user value) and on a match uses the
 userdata itself as the value; see
 [values and the GC](values-and-gc.md#wrap-and-unwrap-at-the-boundary). The
-found part of the failure message has three arms: another Titan record or
-union reports its FQTN from the registry's reverse metatable→name entry
-(read directly with `luaH_get` on `G(L)->l_registry`), giving
-`expected test.Rec but found test.Point`; an unknown full userdata reports
-`userdata` without consulting `__name` or `__tostring`; anything else reports
-`lua_typename` (`expected test.Rec but found number`).
+found part of the failure message is produced by `titan_found_type_name`
+(`titan-runtime/titan.c`): another Titan record or union reports its FQTN from
+the registry's reverse metatable→name entry (read directly with `luaH_get` on
+`G(L)->l_registry`, including a `NULL` metatable key, without pushing or
+popping Lua stack slots), giving `expected test.Rec but found test.Point`; an
+unknown full userdata reports `userdata` without consulting `__name` or
+`__tostring`; anything else reports `lua_typename` (`expected test.Rec but
+found number`).
 
 The Interface case keeps the exact metatable comparison as its fast path.
 After a miss it requires full userdata with a metatable and does a raw lookup

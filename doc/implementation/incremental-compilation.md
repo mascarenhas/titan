@@ -181,7 +181,7 @@ chunk (`-- Titan object source metadata`) returning the envelope:
 ```lua
 {
     abi = version.TITAN_ABI_VERSION,        -- "2"
-    schema = version.OBJECT_RECORD_SCHEMA,  -- "1"
+    schema = version.OBJECT_RECORD_SCHEMA,  -- "2"
     digest = version.CERTIFICATE_DIGEST,    -- "sha256"
     canonicalization = version.CERTIFICATE_CANONICALIZATION,
                                             -- "titan-certificate-v1"
@@ -195,7 +195,7 @@ All version constants live in `titan-compiler/version.lua`:
 | Constant | Value | Role |
 | --- | --- | --- |
 | `version.TITAN_ABI_VERSION` | `"2"` | Generated-code and provider binary ABI. Never used as a cache-invalidation knob. |
-| `version.OBJECT_RECORD_SCHEMA` | `"1"` | `.titan.source` envelope and `object_metadata.certificate` layout version. |
+| `version.OBJECT_RECORD_SCHEMA` | `"2"` | `.titan.source` envelope and `object_metadata.certificate` layout version. |
 | `version.TITAN_LINK_RECORD_SCHEMA` | `"1"` | Final-link record schema (`titan-compiler/linkcertificate.lua`). |
 | `version.TITAN_NATIVE_RECORD_SCHEMA` | `"1"` | `--c-source` native-object record schema (`titan-compiler/nativeinputs.lua`). |
 | `version.CERTIFICATE_DIGEST` | `"sha256"` | Digest algorithm for object, native-C, and final-link certificates. |
@@ -475,7 +475,7 @@ does not reject unknown extra keys:
 | `layout` | `"flat"` \| `"folder"` | Source module layout from the tagged source resolver. |
 | `sources` | `{ { path, sha256 }, ... }` | Dense ordered own-source list (the selected main first, then the selected contributors in bytewise order of logical filenames). |
 | `stem` | `string` | Output stem with a compiler-owned root label when applicable (`<stem>.o` without `.o`). |
-| `codegen` | `{ c_parts, split_threshold, test_flags, coverage? }` | Per-module code-generation policy (`coverage` is `nil` or `{ enabled, backend }`). |
+| `codegen` | `{ c_parts, split_threshold, test_flags, seal_locals, coverage? }` | Per-module code-generation policy (`seal_locals` is verified in stage 2 `verdict` against final-plan `plan.sealed_modules`; `coverage` is `nil` or `{ enabled, backend }`). |
 | `imports` | `{ { name, source_required, view, interface }, ... }` | Direct imports in declaration/constituent order (`view` is `"source"` or `"public"`). |
 | `owners` | `{ { name, interface }, ... }` | Bytewise-sorted contextually exposed nominal owners not in `imports` or `{modname}`. |
 | `bindings` | `{ [name] = "direct" \| "handle" \| "global" }` | Coder native binding mode per referenced module (`name` must be self, an import, or an owner). |
@@ -1119,7 +1119,17 @@ checks the decoded certificate against the final resolution `plan`:
    (even if public types and layouts did not change), while keeping library
    objects as hits across compatible implementation-only edits to an external
    installed source.
-2. For every entry in `cert.imports` (using `item.view`) and `cert.owners`
+2. It checks `cert.codegen.seal_locals` against
+   `expected_seal = plan.sealed_modules ~= nil and plan.sealed_modules[modname] == true`:
+   an open object (`seal_locals == false`, emitted by `--incremental`, `-c`,
+   library builds, and targets of explicit `.titan` source imports) is a strict
+   superset of a sealed one and is reused seamlessly across `-c`, application,
+   and white-box `--test` builds, while a sealed object left by a prior
+   non-incremental executable build requested by an open/incremental build
+   returns `miss("codegen-options", "seal_locals")`. Because reverse
+   `source_required` edges and `plan.link_kind` settle only after preflight,
+   this check belongs to stage 2 `verdict` rather than stage 1 `certify_local`.
+3. For every entry in `cert.imports` (using `item.view`) and `cert.owners`
    (using `"public"`):
    * when an `owners` entry records `item.carrier`, `verdict` queries
      `plan.carrier_digest(name, item.carrier)` first; if it fails with any
@@ -1134,7 +1144,7 @@ checks the decoded certificate against the final resolution `plan`:
    * in either path, if the returned digest differs from `item.interface`,
      `verdict` returns `miss("import-interface", "<name> (<view>)")` or
      `miss("owner-interface", name)`.
-3. For every module name in `keys(cert.bindings) ∪ keys(cert.providers)`, sorted
+4. For every module name in `keys(cert.bindings) ∪ keys(cert.providers)`, sorted
    bytewise, `verdict` computes the expected binding from the plan:
    * `linked = (name == modname) or plan.linked(name)` (true when `name` is an
      owned source module compiled into the build or carried by a selected
@@ -1153,7 +1163,7 @@ checks the decoded certificate against the final resolution `plan`:
    `miss("import-binding", "<name>: <before> -> <after>")` for a direct import
    or `miss("owner-binding", "<name>: <before> -> <after>")` for a contextual
    owner.
-4. For `cert.carriers` (checked after bindings so a relinked owner reports
+5. For `cert.carriers` (checked after bindings so a relinked owner reports
    `owner-binding` rather than a lost carrier): `verdict` verifies that the
    object's emitted `record.object_metadata.dynamic_providers` matches
    `cert.carriers` exactly (`miss("record-schema", "uncertified dynamic
@@ -1164,7 +1174,7 @@ checks the decoded certificate against the final resolution `plan`:
    and was absent from `cert.bindings`) or
    `miss("carrier-interface", "<name> (<relative>)")` when the carrier's public
    digest differs from `item.interface`.
-5. If any dependency was pending and no earlier check missed, `verdict` returns
+6. If any dependency was pending and no earlier check missed, `verdict` returns
    `{ status = "pending", names = pending }`; otherwise it returns
    `{ status = "hit" }`.
 
@@ -1225,7 +1235,7 @@ The complete `-v` object-decision vocabulary written to `stderr` is:
 | `Titan object miss <mod>: source-set added\|removed <path>` | Folder contributor added/removed, path spelling changed, or flat/folder layout changed. |
 | `Titan object miss <mod>: source-content <path>` | Main or contributor `.titan` file bytes changed or could not be read. |
 | `Titan object miss <mod>: output-moved` | Current output stem differs from `certificate.stem`. |
-| `Titan object miss <mod>: codegen-options c_parts\|split_threshold\|test_flags\|coverage` | Per-module split policy, test-owner compile flag requirement, or coverage selection/backend changed. |
+| `Titan object miss <mod>: codegen-options c_parts\|split_threshold\|test_flags\|coverage\|seal_locals` | Per-module split policy, test-owner compile flag requirement, coverage selection/backend, or closed-program local-sealing policy changed. |
 | `Titan object miss <mod>: parts <detail>` | Recorded `.c`/`.priv.h`/`.part<k>.o` companion missing, non-regular, metadata-bearing, or target-mismatched. |
 | `Titan object miss <mod>: coverage-artifacts <path>` | Coverage `.c` or `.gcno` file missing or inventory count mismatched. |
 | `Titan object miss <mod>: c-input <path>: content\|provenance\|missing\|unreadable\|candidate\|changed-during-read` | Recorded C header file, search candidate, or declaring realpath origin changed. |

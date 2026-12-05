@@ -1,12 +1,57 @@
 local core = require "titan-compiler.coder.core"
 local _ENV = core
 
+-- Leaf compile-time constants (including pooled module string literals, which
+-- emit empty prelude stats and read an immutable state-lifetime slot) need no
+-- C temporary copy and never represent a TValue or C aggregate.
+function coder._is_pure_constant_node(node, stats)
+    if not node or stats ~= "" then return false end
+    local typ = node._type
+    if not typ or types.is_c_aggregate(typ)
+       or typ._tag == "Type.Value" or typ._tag == "Type.Option"
+       or typ._tag == "Type.Function" or types.is_c_tvalue(typ) then
+        return false
+    end
+    local tag = node._tag
+    return tag == "Ast.ExpNil"
+        or tag == "Ast.ExpBool"
+        or tag == "Ast.ExpInteger"
+        or tag == "Ast.ExpFloat"
+        or tag == "Ast.ExpString"
+end
+
+-- Producer-owned temporary check: proves `newtmp` itself created `exp` during
+-- this expression's lowering (`>= mark_before`), never matching raw variable
+-- or foreign-C identifier spellings that happen to resemble `_tmp_N`.
+function coder._is_fresh_owned_tmp(ctx, typ, stats, exp, mark_before, node)
+    if types.is_c_aggregate(typ) or mark_before == nil
+       or stats == "" or type(exp) ~= "string" then
+        return false
+    end
+    local owned = ctx.owned_tmps
+    if not owned or owned[exp] == nil or owned[exp] < mark_before then
+        return false
+    end
+    if node then
+        local tag = node._tag
+        if tag == "Ast.ExpVar" or tag == "Ast.VarName"
+           or tag == "Ast.VarDot" then
+            return false
+        end
+    end
+    return true
+end
+
 -- Freeze an already generated value in a C temporary for lexical evaluation
 -- order without publishing a tracing root. Native calls transport arguments in
 -- C formals, not Lua-stack slots. The expression's ordinary allocation/result
 -- publication and traced program homes retain ownership; any fresh allocation
 -- performed while evaluating it establishes its own root immediately.
-function coder._freeze_code(ctx, typ, stats, exp)
+function coder._freeze_code(ctx, typ, stats, exp, node, mark_before)
+    if coder._is_pure_constant_node(node, stats)
+       or coder._is_fresh_owned_tmp(ctx, typ, stats, exp, mark_before, node) then
+        return stats, exp
+    end
     if types.is_c_aggregate(typ) then
         local decl, name = newforeigntmp(ctx, typ, exp)
         return stats .. "\n" .. decl, name
@@ -25,8 +70,9 @@ function coder._freeze_code(ctx, typ, stats, exp)
 end
 
 function coder._freeze(ctx, node)
+    local mark = ctx.tmp
     local stats, exp = codeexp(ctx, node)
-    return coder._freeze_code(ctx, node._type, stats, exp)
+    return coder._freeze_code(ctx, node._type, stats, exp, node, mark)
 end
 
 function coder._nominal_owner_module_expr(ctx, fqtn)

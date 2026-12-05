@@ -639,6 +639,8 @@ do
         chunks[#chunks + 1] = string.format("module(%q, %q, ", modname, "@" .. item.file) ..
             long_string(item.source) .. ")\n"
     end
+    chunks[#chunks + 1] = 'assert(require("titan-compiler.browsertrace")._native_available(), ' ..
+        '"playground titanc.wasm must register native browsertrace helpers")\n'
     chunks[#chunks + 1] = 'return require("titan-compiler.playground").host()\n'
     local wasm_dir = paths.join(build_dir, "titanc")
     write(paths.join(wasm_dir, "titanc-bundle.lua"), table.concat(chunks))

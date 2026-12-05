@@ -16,20 +16,23 @@ codecindex_parts = function(ctx, node)
         if access.kind == "owned" then
             local owner_node = assert(node.exp1.var).exp
             local owner_stats, owner_exp = codeexp(ctx, owner_node)
-            local owner_decl, owner_name = newtmp(ctx, owner_node._type)
+            local elem_res = types.resolve_c_typedef(node._type)
+            local pin_owner = elem_res._tag == "Type.CArray"
+            local astats, aexp = coder._anchor_gc_borrow(
+                ctx, owner_node, owner_exp, pin_owner)
+            local owner_name, owner_bind
+            if astats ~= "" then
+                owner_name = aexp
+                owner_bind = astats
+            else
+                local owner_decl
+                owner_decl, owner_name = newtmp(ctx, owner_node._type)
+                owner_bind = owner_decl .. "\n" .. owner_name .. " = " .. aexp .. ";"
+            end
             local owner_type = types.resolve_c_typedef(owner_node._type)
             local payload = coder._render_c_declaration(
                 owner_type.pointee, "")
-            bstats = render([[
-                $STATS
-                $DECL
-                $OWNER = $EXP;
-            ]], {
-                STATS = owner_stats,
-                DECL = owner_decl,
-                OWNER = owner_name,
-                EXP = owner_exp,
-            })
+            bstats = owner_stats ~= "" and (owner_stats .. "\n" .. owner_bind) or owner_bind
             baseexp = "((" .. payload .. " *)getudatamem("
                 .. owner_name .. "))->" .. access.field.name
             lenexp = "ivalue(&" .. owner_name .. "->uv[0].uv)"
@@ -61,6 +64,21 @@ codecindex_parts = function(ctx, node)
 
     local basetype = types.resolve_c_typedef(node.exp1._type)
     local bstats, bexp = codeexp(ctx, node.exp1)
+    if basetype._tag == "Type.COwned" then
+        local elem_res = types.resolve_c_typedef(node._type)
+        local pin_owner = elem_res._tag == "Type.CArray"
+        local astats, aexp = coder._anchor_gc_borrow(
+            ctx, node.exp1, bexp, pin_owner)
+        if astats ~= "" then
+            bstats = bstats ~= "" and (bstats .. "\n" .. astats) or astats
+            bexp = aexp
+        elseif not coder._has_scope_root(ctx, node.exp1) then
+            local cbase, basename = newtmp(ctx, node.exp1._type)
+            local bind = cbase .. "\n" .. basename .. " = " .. aexp .. ";"
+            bstats = bstats ~= "" and (bstats .. "\n" .. bind) or bind
+            bexp = basename
+        end
+    end
     local istats, iexp = codeexp(ctx, node.exp2)
     local cidx, idxname = newtmp(ctx, types.Integer())
     local baseexp, lenexp, bounds
@@ -150,8 +168,18 @@ codecfield = function(ctx, node)
             FIELD = field.name,
         })
     elseif basetype._tag == "Type.COwned" then
+        local field_res = types.resolve_c_typedef(node._type)
+        local astats, aexp = "", cexp
+        if field_res._tag == "Type.CArray"
+           or field_res._tag == "Type.CStruct"
+           or field_res._tag == "Type.CUnion" then
+            astats, aexp = coder._anchor_gc_borrow(ctx, node.exp, cexp, true)
+        end
+        if astats ~= "" then
+            cstats = cstats ~= "" and (cstats .. "\n" .. astats) or astats
+        end
         return cstats, render("$BASE->$FIELD", {
-            BASE = code_owned_payload(cexp, basetype.pointee),
+            BASE = code_owned_payload(aexp, basetype.pointee),
             FIELD = field.name,
         })
     else
@@ -181,12 +209,30 @@ function codevar(ctx, node)
                 index = 2 + index
             end
             if node._interface_field then
+                local astats, aexp = "", cexp
+                local fres = types.resolve_c_typedef(node._type)
+                if fres and fres._tag == "Type.CPointer" then
+                    astats, aexp = coder._anchor_gc_borrow(ctx, node.exp, cexp, true)
+                end
+                if astats ~= "" then
+                    cstats = cstats ~= "" and (cstats .. "\n" .. astats) or astats
+                end
                 return cstats, getslot(node._type, nil,
-                    "&((" .. cexp .. ")->uv[" .. index .. "].uv)")
+                    "&((" .. aexp .. ")->uv[" .. index .. "].uv)")
             end
             local plan = coder._nominal_plan(ctx, node.exp._type)
+            local slot = assert(plan.by_index[index])
+            local astats, aexp = "", cexp
+            if slot.kind == "aggregate" or slot.kind == "array"
+               or (slot.storage == "payload" and slot.kind == "scalar"
+                   and types.resolve_c_typedef(slot.type)._tag == "Type.CPointer") then
+                astats, aexp = coder._anchor_gc_borrow(ctx, node.exp, cexp, true)
+            end
             local reads, value = coder._nominal_read(ctx, plan,
-                assert(plan.by_index[index]), node._decl.type, cexp)
+                slot, node._decl.type, aexp)
+            if astats ~= "" then
+                cstats = cstats ~= "" and (cstats .. "\n" .. astats) or astats
+            end
             return cstats .. "\n" .. reads, value
         elseif node._decl._tag == "Type.CField" then
             return codecfield(ctx, node)
@@ -215,11 +261,16 @@ function codevar(ctx, node)
                     "function", node._decl),
             }))
         elseif node._decl._tag == "Type.StaticMethod"
-               and ctx.tlcontext.static_slots[node._decl.fqtn .. "." .. node._decl.name] then
+               and (ctx.tlcontext.static_slots[node._decl.fqtn .. "." .. node._decl.name]
+                    or (ctx.tlcontext.seal_locals
+                        and ctx.tlcontext.local_static_nodes[
+                            node._decl.fqtn .. "." .. node._decl.name])) then
             -- Same-module nominal static: read its canonical closure directly.
+            local key = node._decl.fqtn .. "." .. node._decl.name
+            local slot = ctx.tlcontext.static_slots[key]
+                or coder._demand_local_static(ctx.tlcontext, key)
             return "", getslot(node._type, nil, render("&_mod->uv[$SLOT].uv", {
-                SLOT = c_integer_literal(
-                    ctx.tlcontext.static_slots[node._decl.fqtn .. "." .. node._decl.name]),
+                SLOT = c_integer_literal(slot),
             }))
         elseif node._decl._tag == "Type.StaticMethod"
                and node._alias_namespace then
@@ -267,8 +318,13 @@ function codevar(ctx, node)
     elseif node._decl._tag == "Ast.TopLevelFunc" then
         -- Reference to a top-level function as a first-class value: read its
         -- canonical closure from the shadow upvalue slot, boxed as a TValue.
+        local slot = node._decl._closure_upvalue
+        if slot == nil and ctx.tlcontext.seal_locals and node._decl.islocal then
+            slot = coder._demand_local_func(ctx.tlcontext, node._decl)
+        end
+        assert(slot ~= nil, "top-level function lacks canonical closure slot")
         return "", getslot(node._type, nil, render("&_mod->uv[$SLOT].uv", {
-            SLOT = c_integer_literal(node._decl._closure_upvalue)
+            SLOT = c_integer_literal(slot)
         }))
     elseif ctx.captures and ctx.captures[node._decl] then
         -- Inside a lambda body: the variable is captured from an enclosing
@@ -304,6 +360,27 @@ function codevalue(ctx, node, target)
     elseif tag == "Ast.ExpFloat" then
         return "", util.c_float_literal(node.value)
     elseif tag == "Ast.ExpString" then
+        local tl = ctx and ctx.tlcontext
+        if tl and not tl.disable_string_pool then
+            local val = node.value
+            local idx = tl.string_constant_slots[val]
+            if idx == nil then
+                local vlen = #val
+                if vlen <= tl.string_pool_max_literal_bytes
+                   and #tl.string_constant_list < tl.string_pool_max_literals
+                   and tl.string_pool_bytes + vlen <= tl.string_pool_max_total_bytes then
+                    idx = #tl.string_constant_list
+                    tl.string_constant_slots[val] = idx
+                    tl.string_constant_list[idx + 1] = val
+                    tl.string_pool_bytes = tl.string_pool_bytes + vlen
+                end
+            end
+            if idx ~= nil then
+                return "", "tsvalue(&"
+                    .. coder._module_native_ref(ctx, "string_pool")
+                    .. "[" .. c_integer_literal(idx) .. "].uv)"
+            end
+        end
         return makestring(ctx, c_string_literal(node.value), target,
             tostring(#node.value))
     else
@@ -1960,6 +2037,9 @@ function codecpseudonew(ctx, node)
         META = c_integer_literal(owned_c_metatable(ctx, owner_type)),
     })
     if plan.storage == "owned_borrow" then
+        -- The returned `foreign *T` is non-GC and points into `$OWNER`'s
+        -- hidden Udata payload; keep its root slot pinned until block exit.
+        ctx.pin_stmt_slots = true
         return stats, render("(($CT *)getudatamem($OWNER))", {
             CT = coder._render_c_declaration(ctyp, ""),
             OWNER = tmpname,
@@ -2929,10 +3009,12 @@ function codeexp_dispatch(ctx, node, iscondition, target)
         local cstats, cexp = codeexp(ctx, node.exp)
         local fstats, fexp =
             nativetoforeignexp(ctx, node.exp, cexp, node._type, node)
+        local combined = cstats == "" and fstats
+            or (fstats == "" and cstats or (cstats .. "\n" .. fstats))
         if types.is_c_tvalue(node._type) then
-            return cstats .. fstats, fexp
+            return combined, fexp
         end
-        return cstats .. fstats, foreigncast(fexp, node._type)
+        return combined, foreigncast(fexp, node._type)
     elseif tag == "Ast.ExpCast" and types.is_direct_c(node.exp._type)
            and node._type._tag == "Type.Integer" then
         local cstats, cexp = codeexp(ctx, node.exp)
@@ -3473,7 +3555,9 @@ function codeforeignexp(ctx, node, target)
         -- its string bytes, including when a variadic sink has no target.
         local cstats, cexp = codeexp(ctx, node)
         local fstats, fexp = nativetoforeignexp(ctx, node, cexp, target)
-        return cstats .. fstats, fexp
+        local combined = cstats == "" and fstats
+            or (fstats == "" and cstats or (cstats .. "\n" .. fstats))
+        return combined, fexp
     elseif tag == "Ast.ExpCast"
            and node._c_conversion
            and node._c_conversion.kind ==
@@ -3493,14 +3577,18 @@ function codeforeignexp(ctx, node, target)
         local cstats, cexp = codeexp(ctx, node.exp)
         local fstats, fexp =
             nativetoforeignexp(ctx, node.exp, cexp, node._type, node)
+        local combined = cstats == "" and fstats
+            or (fstats == "" and cstats or (cstats .. "\n" .. fstats))
         if types.is_c_tvalue(node._type) then
-            return cstats .. fstats, fexp
+            return combined, fexp
         end
-        return cstats .. fstats, foreigncast(fexp, node._type)
+        return combined, foreigncast(fexp, node._type)
     else
         local cstat, cexp = codeexp(ctx, node)
         local fstat, fexp = nativetoforeignexp(ctx, node, cexp, target)
-        return cstat .. fstat, fexp
+        local combined = cstat == "" and fstat
+            or (fstat == "" and cstat or (cstat .. "\n" .. fstat))
+        return combined, fexp
     end
 end
 

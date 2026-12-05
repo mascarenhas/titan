@@ -204,11 +204,14 @@ dependencies (`imports`, `source_requirements`, `dynamic_providers`) and
 decoded nominal layouts in such a context, decoded once per handle.
 
 After `driver.finalize_resolver_context`, `driver.emit_module_c(context,
-modname)` returns one checked source module's translation unit and generated
-headers, `{ unit = { filename, code }, headers = { ... } }`, named after the
-module's logical path (`a/b.c`, `a/b.ffi.h`, `a/b.priv.h`). It runs the same
-generation as object compilation (`perf.generate_module_code`, which
-`prepare_compile` also calls) with one part, so the unit is the object
+modname, options)` returns one checked source module's translation unit and
+generated headers, `{ unit = { filename, code }, headers = { ... } }`, named
+after the module's logical path (`a/b.c`, `a/b.ffi.h`, and optional
+`a/b.titan.h`). `playground.lua`'s `Service:emit_c` enables
+`options.seal_locals = true` for every source module with no incoming explicit
+`.titan` source import. It runs the same generation as object compilation
+(`perf.generate_module_code`, which `prepare_compile` also calls) with one part,
+so the unit is the object
 compilation's C with two differences: no source record is appended, and every
 include of a generated header is relative. The unit includes its `.ffi.h`
 (and, with foreign functions, `.titan.h`) by the leaf name beside it, and a
@@ -329,14 +332,23 @@ body count, code body length, and DWARF extended-opcode length against
 remaining bytes before advancing the cursor, and rejects LEB128 values longer
 than 5 bytes or with a 5th byte above `0x0f`.
 
-To keep pure-Lua trace extraction and rewriting fast inside `titanc.wasm`,
-`browsertrace.lua` caches `string.byte`, precomputes Base64 character lookup
-(`B64_CHAR`) and signed Base64-VLQ encodings for `[-2048, 2048]` (`VLQ_CACHE`),
-uses 1-byte fast paths in `leb()`, `wasm_u32()`, and `mappings`' `vlq()`
-decoder (preserving signed two's-complement sign extension and `-0` handling),
-reuses `packed()`'s 4096-element chunk table via an explicit count `n`
-(`table.unpack(values, 1, CHUNK)` / `table.unpack(values, 1, n)`), and tracks
-row counts in `line_sequences` with a local `nr` counter instead of `#rows`.
+To accelerate trace extraction and rewriting inside both native `titanc` and
+the playground's `titanc.wasm` without adding compiler-only code to user
+browser applications, `titan-runtime/titan_browsertrace.h` implements three
+internal C99 helpers (`_browsertrace_dwarf_map`, `_browsertrace_build_trace`,
+`_browsertrace_scan_json_string`) using public Lua C API headers only:
+`titan-runtime/ltitanlib.c` registers them strictly under
+`#if !defined(TITAN_TARGET_BROWSER)` (so browser user apps linking `libtitan.a`
+carry zero bytes of compiler-only trace code and zero extra Wasm imports), and
+`titan-runtime/playground/titanc.c` registers them on the preloaded `titan`
+module exclusively inside `titanc.wasm`. `scripts/playground_sdk.lua` asserts
+`browsertrace._native_available()` during `titanc-bundle.lua` initialization
+before returning the request handler so the bundled `titanc.wasm` cannot
+silently fall back to pure Lua. `browsertrace.lua` detects these helpers
+automatically and retains its pure-Lua implementation (with cached
+`string.byte`, precomputed `B64_CHAR`/`VLQ_CACHE`, 1-byte LEB/VLQ fast paths,
+reused 4096-element `packed()` chunks, deterministic `(start, end, seq_index)`
+sorting, and `nr` row counting) as a fallback and differential test oracle.
 
 ## Limits
 
@@ -374,16 +386,21 @@ preservation when a retry fails before publication, and `.titan.a.gz.stage`
 preflight refusal as unmarked/symlink/mixed or arbitrary `*.tmp` plus
 post-preflight stale-stage reclamation).
 `spec/browser_trace_map_spec.lua` covers `browsertrace.check_stripped`, bounded
-5-byte `wasm_u32` and section/body framing rejections, and multi-chunk
-`packed()` / wide-VLQ parity. `spec/playground_spec.lua`'s SDK cases pend
-without the browser toolchain and SDK and run in the
+5-byte `wasm_u32` and section/body framing rejections, multi-chunk `packed()` /
+wide-VLQ parity, differential native-C-vs-pure-Lua byte-for-byte parity
+(including deterministic equal-span tie-breaking, late URL/error precedence,
+64-bit scan positions, and a C GC-reentry / OOM guard fixture).
+`spec/playground_spec.lua`'s SDK cases pend without the browser toolchain and
+SDK and run in the
 [`browser-stdlib`](continuous-integration.md#browser-stdlib-job) playground
-shard, which also builds the bundle. `spec/driver_spec.lua` publishes lean
-worker objects from the records the coordinator carries, and
-`spec/titanc_parallel_spec.lua` checks the option's conflicts. `make
-playground-sdk` ends with `scripts/playground_smoke.mjs`, which verifies
-canonical `titan.a.gz` against `link-plan.json` and `analysis-target` and
-drives the new `titanc.wasm` through its adapter: every operation (including
-`prepare_trace` and pre-mapped `build_trace` capability gating), UTF-16
-offsets, a failed open, recovery after refused requests, independent instances
-and disposal.
+shard, which also builds the bundle and verifies `libtitan.a` excludes
+compiler-only browsertrace symbols while `wasm32` honors 64-bit scan positions.
+`spec/driver_spec.lua` publishes lean worker objects from the records the
+coordinator carries, and `spec/titanc_parallel_spec.lua` checks the option's
+conflicts. `make playground-sdk` ends with `scripts/playground_smoke.mjs`,
+which verifies canonical `titan.a.gz` against `link-plan.json` and
+`analysis-target`, exercises DWARF `.debug_line` extraction and `TTRC` encoding
+through `titanc.wasm`, and drives the new `titanc.wasm` through its adapter:
+every operation (including `prepare_trace` and pre-mapped `build_trace`
+capability gating), UTF-16 offsets, a failed open, recovery after refused
+requests, independent instances and disposal.

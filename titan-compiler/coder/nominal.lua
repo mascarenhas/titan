@@ -173,10 +173,12 @@ function coder._nominal_read(ctx, plan, slot, typ, object)
     return "", member
 end
 
-function coder._nominal_store(ctx, plan, slot, typ, object, value)
+function coder._nominal_store(ctx, plan, slot, typ, object, value, fresh)
     if slot.storage == "uv" then
         local dst = coder._nominal_uv(slot, object)
-        return setslot(typ, dst, value) .. "\n"
+        local store = setslot(typ, dst, value)
+        if fresh then return store end
+        return store .. "\n"
             .. "luaC_barrierback(L, obj2gco(" .. object .. "), " .. dst .. ");"
     end
     local member = coder._nominal_member(plan, slot, object)

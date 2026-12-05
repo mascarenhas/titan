@@ -82,9 +82,9 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
         ]], {
             EXP = exp,
             VAR = cvar,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROWFLOAT = codethrow(loc, "%s:%d:%d: type error, number '%f' has no integer representation", { "$FILE", "$LINE", "$COL", "_v" }),
             THROWINTEGER = codethrow(loc, "%s:%d:%d: type error, expected integer but found %s", { "$FILE", "$LINE", "$COL", "lua_typename(L, ttype($EXP))" })
         })
@@ -100,9 +100,9 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
         ]], {
             EXP = exp,
             VAR = cvar,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROW = codethrow(loc, "%s:%d:%d: type error, expected float but found %s", { "$FILE", "$LINE", "$COL", "lua_typename(L, ttype($EXP))" })
         })
     elseif typ._tag == "Type.Boolean" then
@@ -144,9 +144,9 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
             EXP = exp,
             VAR = cvar,
             CT = coder._render_c_type_name(typ),
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROW = codethrow(loc, "%s:%d:%d: type error, expected C userdata pointer but found %s", { "$FILE", "$LINE", "$COL", "lua_typename(L, ttype($EXP))" })
         })
     elseif typ._tag == "Type.CPointer" or
@@ -163,9 +163,9 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
             EXP = exp,
             VAR = cvar,
             CT = coder._render_c_type_name(typ),
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROW = codethrow(loc, "%s:%d:%d: type error, expected C pointer but found %s", { "$FILE", "$LINE", "$COL", "lua_typename(L, ttype($EXP))" })
         })
     elseif typ._tag == "Type.COwned" then
@@ -180,9 +180,9 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
             EXP = exp,
             VAR = cvar,
             META = coder._owned_c_metatable_expr(ctx, typ),
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROW = codethrow(loc, "%s:%d:%d: type error, expected %s but found %s", {
                 "$FILE", "$LINE", "$COL",
                 c_string_literal(types.tostring(typ)),
@@ -209,9 +209,9 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
                 MUTABLE_META = array_metatable_kind(ctx, false),
                 CONST_META = array_metatable_kind(ctx, true),
                 VAR = cvar,
-                FILE = c_string_literal(loc.filename),
-                LINE = c_integer_literal(loc.line),
-                COL = c_integer_literal(loc.col),
+                FILE = coder._loc_file_expr(loc),
+                LINE = coder._loc_line_expr(loc),
+                COL = coder._loc_col_expr(loc),
                 THROW = codethrow(loc,
                     "%s:%d:%d: type error, expected array but found %s",
                     { "$FILE", "$LINE", "$COL",
@@ -231,9 +231,9 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
             EXP = exp,
             META = array_metatable(ctx, typ),
             VAR = cvar,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROW = codethrow(loc,
                 "%s:%d:%d: type error, expected array but found %s",
                 { "$FILE", "$LINE", "$COL",
@@ -289,39 +289,25 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
         local metatable = coder._nominal_metatable_expr(ctx, typ)
         local common = {
             MT = metatable,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             EXP = exp,
             VAR = cvar,
             NAME = types.tostring(typ),
-            THROWUNKNOWN = codethrow(loc, "%s:%d:%d: type error, expected %s but found %s", { "$FILE", "$LINE", "$COL", '"$NAME"', '"userdata"' }),
-            THROWNAMED = codethrow(loc, "%s:%d:%d: type error, expected %s but found %s", { "$FILE", "$LINE", "$COL", '"$NAME"', "getstr(tsvalue(&_titan_nominal_name))" }),
-            THROWPRIM = codethrow(loc, "%s:%d:%d: type error, expected %s but found %s", { "$FILE", "$LINE", "$COL", '"$NAME"', "lua_typename(L, ttype($EXP))" })
+            THROW = codethrow(loc, "%s:%d:%d: type error, expected %s but found %s",
+                { "$FILE", "$LINE", "$COL", '"$NAME"', "titan_found_type_name(L, _titan_nv)" }),
         }
         if not coder._is_interface_nominal(typ) then
             return render([[
-                if (TITAN_LIKELY(ttisfulluserdata($EXP))) {
-                  Udata* _ud = uvalue($EXP);
-                  if (TITAN_LIKELY(_ud->metatable == $MT)) {
-                    $VAR = _ud;
-                  } else {
-                    TValue _titan_nominal_key;
-                    TValue _titan_nominal_name;
-                    setpvalue(&_titan_nominal_key,
-                        (void *)_ud->metatable);
-                    lu_byte _titan_nominal_name_tag = luaH_get(
-                        hvalue(&G(L)->l_registry),
-                        &_titan_nominal_key, &_titan_nominal_name);
-                    if (tagisempty(_titan_nominal_name_tag)
-                            || !ttisstring(&_titan_nominal_name)) {
-                        $THROWUNKNOWN
+                {
+                    const TValue *_titan_nv = ($EXP);
+                    if (TITAN_LIKELY(ttisfulluserdata(_titan_nv)
+                            && uvalue(_titan_nv)->metatable == $MT)) {
+                        $VAR = uvalue(_titan_nv);
                     } else {
-                        $THROWNAMED
+                        $THROW
                     }
-                  }
-                } else {
-                  $THROWPRIM
                 }
             ]], common)
         end
@@ -329,59 +315,49 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
         common.RESTORE_TOP = retain_interface_result and "" or
             "L->top.p = restorestack(L, _titan_interface_call);"
         return render([[
-            if (TITAN_LIKELY(ttisfulluserdata($EXP))) {
-                Udata *_ud = uvalue($EXP);
-                Table *_titan_interface_target = $MT;
-                if (TITAN_LIKELY(
-                        _ud->metatable == _titan_interface_target)) {
-                    $VAR = _ud;
-                } else {
-                    TValue _titan_interface_key;
-                    TValue _titan_interface_witness;
-                    lu_byte _titan_interface_witness_tag = LUA_VNIL;
-                    if (_ud->metatable != NULL) {
-                        sethvalue(L, &_titan_interface_key,
-                            _titan_interface_target);
-                        _titan_interface_witness_tag = luaH_get(
-                            _ud->metatable, &_titan_interface_key,
-                            &_titan_interface_witness);
-                    }
+            {
+                const TValue *_titan_nv = ($EXP);
+                if (TITAN_LIKELY(ttisfulluserdata(_titan_nv))) {
+                    Udata *_ud = uvalue(_titan_nv);
+                    Table *_titan_interface_target = $MT;
                     if (TITAN_LIKELY(
-                            !tagisempty(_titan_interface_witness_tag))) {
-                        ptrdiff_t _titan_interface_call =
-                            savestack(L, L->top.p);
-                        titan_ensure_stack(L, 2);
-                        StkId _titan_interface_func =
-                            restorestack(L, _titan_interface_call);
-                        setobj2s(L, _titan_interface_func,
-                            &_titan_interface_witness);
-                        setuvalue(L,
-                            s2v(_titan_interface_func + 1), _ud);
-                        L->top.p = _titan_interface_func + 2;
-                        luaD_callnoyield(L,
-                            restorestack(L, _titan_interface_call), 1);
-                        $VAR = uvalue(s2v(restorestack(
-                            L, _titan_interface_call)));
-                        $RESTORE_TOP
+                            _ud->metatable == _titan_interface_target)) {
+                        $VAR = _ud;
                     } else {
-                        TValue _titan_nominal_key;
-                        TValue _titan_nominal_name;
-                        setpvalue(&_titan_nominal_key,
-                            (void *)_ud->metatable);
-                        lu_byte _titan_nominal_name_tag = luaH_get(
-                            hvalue(&G(L)->l_registry),
-                            &_titan_nominal_key,
-                            &_titan_nominal_name);
-                        if (tagisempty(_titan_nominal_name_tag)
-                                || !ttisstring(&_titan_nominal_name)) {
-                            $THROWUNKNOWN
+                        TValue _titan_interface_key;
+                        TValue _titan_interface_witness;
+                        lu_byte _titan_interface_witness_tag = LUA_VNIL;
+                        if (_ud->metatable != NULL) {
+                            sethvalue(L, &_titan_interface_key,
+                                _titan_interface_target);
+                            _titan_interface_witness_tag = luaH_get(
+                                _ud->metatable, &_titan_interface_key,
+                                &_titan_interface_witness);
+                        }
+                        if (TITAN_LIKELY(
+                                !tagisempty(_titan_interface_witness_tag))) {
+                            ptrdiff_t _titan_interface_call =
+                                savestack(L, L->top.p);
+                            titan_ensure_stack(L, 2);
+                            StkId _titan_interface_func =
+                                restorestack(L, _titan_interface_call);
+                            setobj2s(L, _titan_interface_func,
+                                &_titan_interface_witness);
+                            setuvalue(L,
+                                s2v(_titan_interface_func + 1), _ud);
+                            L->top.p = _titan_interface_func + 2;
+                            luaD_callnoyield(L,
+                                restorestack(L, _titan_interface_call), 1);
+                            $VAR = uvalue(s2v(restorestack(
+                                L, _titan_interface_call)));
+                            $RESTORE_TOP
                         } else {
-                            $THROWNAMED
+                            $THROW
                         }
                     }
+                } else {
+                    $THROW
                 }
-            } else {
-                $THROWPRIM
             }
         ]], common)
     else
@@ -398,9 +374,9 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
         TAG = c_string_literal(tag),
         PREDICATE = 'ttis'..tag,
         GETSLOT = getslot(typ, cvar, exp),
-        FILE = c_string_literal(loc.filename),
-        LINE = c_integer_literal(loc.line),
-        COL = c_integer_literal(loc.col),
+        FILE = coder._loc_file_expr(loc),
+        LINE = coder._loc_line_expr(loc),
+        COL = coder._loc_col_expr(loc),
         THROW = codethrow(loc, "%s:%d:%d: type error, expected %s but found %s", { "$FILE", "$LINE", "$COL", "$TAG", "lua_typename(L, ttype($EXP))" })
     })
 end
@@ -751,9 +727,9 @@ function coder._dynamiccheckandget(
             $THROW
         ]], {
             EXP = exp,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             TYPE = c_string_literal(types.tostring(typ)),
             THROW = codethrow(loc,
                 "%s:%d:%d: type error, dynamic coercion to %s is unavailable",
@@ -1778,9 +1754,9 @@ function coder._strictcheckandget(
             $THROW
         ]], {
             EXP = exp,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             TYPE = c_string_literal(types.tostring(typ)),
             THROW = codethrow(loc,
                 "%s:%d:%d: type error, strict observation of %s is unavailable",
@@ -1799,9 +1775,9 @@ function coder._strictcheckandget(
         ]], {
             EXP = exp,
             VAR = cvar,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROW = codethrow(loc,
                 "%s:%d:%d: type error, expected integer tag but found %s",
                 { "$FILE", "$LINE", "$COL",
@@ -1817,9 +1793,9 @@ function coder._strictcheckandget(
         ]], {
             EXP = exp,
             VAR = cvar,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROW = codethrow(loc,
                 "%s:%d:%d: type error, expected float tag but found %s",
                 { "$FILE", "$LINE", "$COL",
@@ -1835,9 +1811,9 @@ function coder._strictcheckandget(
         ]], {
             EXP = exp,
             VAR = cvar,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROW = codethrow(loc,
                 "%s:%d:%d: type error, expected boolean tag but found %s",
                 { "$FILE", "$LINE", "$COL",
@@ -1945,9 +1921,9 @@ function coder._strictcheckandgetmixed(
                 MUTABLE_META = array_metatable_kind(ctx, false),
                 CONST_META = array_metatable_kind(ctx, true),
                 VAR = cvar,
-                FILE = c_string_literal(loc.filename),
-                LINE = c_integer_literal(loc.line),
-                COL = c_integer_literal(loc.col),
+                FILE = coder._loc_file_expr(loc),
+                LINE = coder._loc_line_expr(loc),
+                COL = coder._loc_col_expr(loc),
                 THROW = codethrow(loc,
                     "%s:%d:%d: type error, expected array but found %s",
                     { "$FILE", "$LINE", "$COL",
@@ -1974,9 +1950,9 @@ function coder._strictcheckandgetmixed(
             EXP = exp,
             META = array_metatable(ctx, typ),
             VAR = cvar,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROW = codethrow(loc,
                 "%s:%d:%d: type error, expected array but found %s",
                 { "$FILE", "$LINE", "$COL",

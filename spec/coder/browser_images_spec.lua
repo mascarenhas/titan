@@ -1692,6 +1692,64 @@ end
         end
     end)
 
+    it("attributes outlined vcslow failures to each distinct Titan caller without exposing _vcslow_ frames", function()
+        local info, why = toolchain.require({ node = true, sdk = true }); if not info then pending(why) return end
+        workspace = temporary.name(); assert(os.remove(workspace)); files.mkdir(workspace)
+        files.mkdir(workspace .. "/src")
+        files.write(workspace .. "/src/vcslow_trace.titan", [[
+local io = import "titan.io"
+local function wide_bad(_: value): value
+    return "not-an-int"
+end
+function call_a(f: function (integer): integer, x: integer): integer
+    return f(x) + 1
+end
+function call_b(f: function (integer): integer, x: integer): integer
+    return f(x) + 2
+end
+function main(_args: {string}): integer
+    local dyn: value = wide_bad
+    local fn = dyn as function (integer): integer
+    do
+        local _ = call_a(fn, 1)
+    catch
+        io.print("ERR_A=" .. (error as string))
+        io.print("TB_A_BEGIN")
+        io.print(traceback)
+        io.print("TB_A_END")
+    end
+    do
+        local _ = call_b(fn, 1)
+    catch
+        io.print("ERR_B=" .. (error as string))
+        io.print("TB_B_BEGIN")
+        io.print(traceback)
+        io.print("TB_B_END")
+    end
+    return 0
+end
+]])
+        local result = cli(info, "vcslow_trace")
+        assert.is_true(result.ok, result.output or result.diagnostic)
+        local csrc = read(workspace .. "/out/vcslow_trace.c")
+        local _, defs = csrc:gsub(
+            "TITAN_MODULE_PRIVATE TITAN_NOINLINE [^\n]-_vcslow_%d+%([^\n]-%)%s*{", "")
+        assert.equal(1, defs)
+        local _, calls = csrc:gsub("_vcslow_1%(L, _mod, _vc_callee,", "")
+        assert.equal(2, calls)
+        local run_res = run(toolchain.runner(info, "--grace", "0", workspace .. "/out/vcslow_trace.mjs"))
+        assert.is_true(run_res.ok, run_res.output or run_res.diagnostic)
+        local out = run_res.output or ""
+        assert.truthy(out:find("ERR_A=.-vcslow_trace%.titan:6:13: type error"), out)
+        assert.truthy(out:find("ERR_B=.-vcslow_trace%.titan:9:13: type error"), out)
+        local tb_a = assert(out:match("TB_A_BEGIN\n(.-)\nTB_A_END"), out)
+        local tb_b = assert(out:match("TB_B_BEGIN\n(.-)\nTB_B_END"), out)
+        assert.truthy(tb_a:find("vcslow_trace.titan:6: in vcslow_trace.call_a", 1, true), tb_a)
+        assert.truthy(tb_b:find("vcslow_trace.titan:9: in vcslow_trace.call_b", 1, true), tb_b)
+        assert.is_nil(tb_a:find("_vcslow_", 1, true), tb_a)
+        assert.is_nil(tb_b:find("_vcslow_", 1, true), tb_b)
+    end)
+
     it("contains initialization, conversion and allocation failures through the protected entry", function()
         local info, why = toolchain.require({ node = true, chrome = true, sdk = true }); if not info then pending(why) return end
         workspace = temporary.name(); assert(os.remove(workspace)); files.mkdir(workspace)

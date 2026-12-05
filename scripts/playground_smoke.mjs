@@ -163,6 +163,38 @@ assert.deepEqual(plainMapped.trace, plainTrace.trace);
 assert.equal(plainMapped.map, plainTrace.map);
 assert.throws(() => compiler.build_trace({linked: minimalWasm(), map: plainPrep.map, identity: smokeId,
   factory: factorySrc, loader: loaderSrc}), /unstripped DWARF section in pre-mapped image/);
+// Exercise non-empty DWARF .debug_line extraction + TTRC encoding inside titanc.wasm.
+const dwarfUnit = (() => {
+  const fileName = [...enc.encode('smoke.titan'), 0, 0, 0, 0, 0];
+  const opLens = [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1];
+  const hdr = [1, 1, 1, 0xfb, 14, 13, ...opLens, 0, ...fileName];
+  const prog = [
+    0, 5, 2, 2, 0, 0, 0, // DW_LNE_set_address(2)
+    3, 6,                // DW_LNS_advance_line(+6 -> line 7)
+    1,                   // DW_LNS_copy
+    2, 2,                // DW_LNS_advance_pc(+2)
+    0, 1, 1,             // DW_LNE_end_sequence
+  ];
+  const u32 = n => [n & 0xff, (n >> 8) & 0xff, (n >> 16) & 0xff, (n >> 24) & 0xff];
+  const body = [4, 0, ...u32(hdr.length), ...hdr, ...prog];
+  return [...u32(body.length), ...body];
+})();
+const dwarfWasm = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  ...wasmSection(1, [1, 0x60, 0, 0]),
+  ...wasmSection(3, [1, 0]),
+  ...wasmSection(10, [1, 2, 0, 0x0b]),
+  ...wasmSection(0, [...wasmStr('name'), 1, ...uleb(1 + 1 + 1 + 4), 1, 0, ...wasmStr('main')]),
+  ...wasmSection(0, [...wasmStr('.debug_line'), ...dwarfUnit]),
+]);
+const dwarfPrep = compiler.prepare_trace(dwarfWasm);
+const dwarfMapObj = JSON.parse(new TextDecoder().decode(dwarfPrep.map));
+assert.deepEqual(dwarfMapObj.sources, ['smoke.titan']);
+assert.ok(dwarfMapObj.mappings.length > 0);
+const dwarfBuilt = compiler.build_trace({linked: dwarfPrep.wasm, map: dwarfPrep.map, identity: smokeId,
+  factory: factorySrc, loader: loaderSrc});
+assert.equal(new TextDecoder().decode(dwarfBuilt.trace.subarray(0, 4)), 'TTRC');
+assert.ok(new TextDecoder().decode(dwarfBuilt.trace).includes('smoke.titan'));
 assert.deepEqual(compiler.prepare_trace(minimalWasm({withVfs: true})).capabilities,
   {storage: 'vfs', process: false, threads: false});
 assert.deepEqual(compiler.prepare_trace(minimalWasm({withSql: true})).capabilities,

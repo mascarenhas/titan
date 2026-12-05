@@ -98,6 +98,7 @@ ${DEFLINE}Udata *$INITNAME(lua_State *L) {
         $LOADMODULES1
         $INITMODULES
         $LOADGLOBALS
+        $INITSTRINGCONSTS
         lua_setfield(L, LUA_REGISTRYINDEX, $MODNAMESTR);
         $INITRECORDS
         $INITFUNCTAGS
@@ -1306,14 +1307,33 @@ function allocate_upvalues(tlcontext, ast)
     -- compiler-private region. It includes mutable module variables and every
     -- first-class local callable, but is deliberately absent from metadata and
     -- Lua member maps.
+    -- Clear prior local callable slot decorations before allocation so
+    -- repeated generation on the same checked AST (e.g., open -> sealed -> open)
+    -- never inherits stale slots.
+    local source_layout = coder._source_prefix_layout(ast._type)
+    for _, entry in ipairs(source_layout) do
+        if entry.kind ~= "variable" then
+            entry.value._closure_upvalue = nil
+        end
+    end
+    for _, node in ipairs(ast) do
+        if not node._ignore then
+            if (node._tag == "Ast.TopLevelFunc"
+                or node._tag == "Ast.TopLevelStatic") and node.islocal then
+                node._closure_upvalue = nil
+            end
+        end
+    end
     local source_slots = {}
-    for _, entry in ipairs(coder._source_prefix_layout(ast._type)) do
-        local slot = nextupvalue(tlcontext)
-        source_slots[entry.key] = slot
-        if entry.kind == "variable" then
-            entry.value._upvalue = slot
-        else
-            entry.value._closure_upvalue = slot
+    for _, entry in ipairs(source_layout) do
+        if entry.kind == "variable" or not tlcontext.seal_locals then
+            local slot = nextupvalue(tlcontext)
+            source_slots[entry.key] = slot
+            if entry.kind == "variable" then
+                entry.value._upvalue = slot
+            else
+                entry.value._closure_upvalue = slot
+            end
         end
     end
     for _, node in ipairs(ast) do
@@ -1321,12 +1341,21 @@ function allocate_upvalues(tlcontext, ast)
             if node._tag == "Ast.TopLevelVar" and node.islocal then
                 node._upvalue = assert(
                     source_slots["variable:" .. node.decl.name])
-            elseif node._tag == "Ast.TopLevelFunc" and node.islocal then
+            elseif node._tag == "Ast.TopLevelFunc" and node.islocal
+                and not tlcontext.seal_locals then
                 node._closure_upvalue = assert(
                     source_slots["function:" .. node.name])
             elseif node._tag == "Ast.TopLevelStatic" and node.islocal then
-                node._closure_upvalue = assert(source_slots[
-                "static:" .. node._type.fqtn .. "." .. node._type.name])
+                local key = node._type.fqtn .. "." .. node._type.name
+                if tlcontext.seal_locals then
+                    tlcontext.local_static_nodes[key] = node
+                else
+                    node._closure_upvalue = assert(source_slots["static:" .. key])
+                end
+            elseif node._tag == "Ast.TopLevelMethod" and node.islocal
+                and tlcontext.seal_locals then
+                tlcontext.local_method_nodes[
+                    node._type.fqtn .. ":" .. node._type.name] = node
             end
         end
     end
@@ -1341,11 +1370,13 @@ function allocate_upvalues(tlcontext, ast)
     for _, node in ipairs(ast) do
         if not node._ignore then
             if node._tag == "Ast.TopLevelStatic" then
-                assert(node._closure_upvalue,
-                    "static lacks public or source-private closure slot")
-                tlcontext.static_slots[
-                node._type.fqtn .. "." .. node._type.name] =
-                    node._closure_upvalue
+                if not (tlcontext.seal_locals and node.islocal) then
+                    assert(node._closure_upvalue,
+                        "static lacks public or source-private closure slot")
+                    tlcontext.static_slots[
+                    node._type.fqtn .. "." .. node._type.name] =
+                        node._closure_upvalue
+                end
             elseif node._tag == "Ast.TopLevelRecord"
                 or node._tag == "Ast.TopLevelUnion" then
                 tlcontext.nominal_namespace_slots[node._type.name] =

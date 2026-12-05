@@ -665,11 +665,12 @@ async function resultRepairs(context, host, engineFailures) {
       'outer invoke OOM leaked provisional callable capture');
     context.assert((await host.call('valid_after_failure')) === 42n, 'outer invoke OOM poisoned the instance');
 
-    // The input includes the base-function slot: 21 refuses admission.
-    // At 22, the handler and 2-slot entry leave 18 slots, so apply_release
-    // must grow its 18-slot frame under catch; 23 leaves 19 and retires.
+    // The input includes the base-function slot: 21 refuses admission (status 4).
+    // At 22 (the minimum admitting stack budget), the error handler (1),
+    // release_entry (2), and apply_release (compacted to 7 slots) fit within
+    // LUA_MINSTACK with zero stack growth and retire the pin cleanly.
     for (const [freeSlots, weight, status, retired] of [
-      [21, 55n, 4, false], [22, 66n, 0, false], [23, 77n, 0, true],
+      [21, 55n, 4, false], [22, 66n, 0, true], [23, 77n, 0, true],
     ]) {
       const wrapper = await host.call('make_pinned_wrapper', weight);
       const records = [], beforeErrors = host.notificationErrors.length;

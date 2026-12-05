@@ -28,6 +28,16 @@ function apply(f: function (integer): integer, n: integer): integer return f(n) 
 local MAIN = [[
 local dependency = import "dependency"
 local foreign function relay(n: int): int return n end
+local function unused_local(n: integer): integer return n + 10 end
+local function demanded_direct(n: integer): integer return n * 2 end
+local function demanded_in_lambda(n: integer): integer return n * 3 end
+local record PrivateBox
+    x: integer
+end
+local function PrivateBox.unused_make(n: integer): PrivateBox return PrivateBox.new(n) end
+local function PrivateBox.demanded_make(n: integer): PrivateBox return PrivateBox.new(n) end
+local function PrivateBox:unused_step(d: integer): integer return self.x + d end
+local function PrivateBox:bound_step(d: integer): integer return self.x + d end
 record Alpha
     value: integer
 end
@@ -43,7 +53,16 @@ function Alpha:peek(): integer return self.value + 1 end
 function forward(alpha: Alpha, n: integer): integer
     local bound = alpha:first
     local accepted = dependency.accept
+    local direct_fn: function (integer): integer = demanded_direct
+    local make_box: function (integer): PrivateBox = PrivateBox.demanded_make
+    local box = PrivateBox.unused_make(unused_local(n))
+    local bound_local: function (integer): integer = box:bound_step
+    local via_lambda = function (k: integer): integer
+        local inner: function (integer): integer = demanded_in_lambda
+        return inner(k)
+    end
     return dependency.apply(accepted, bound()) + accepted(n) + dependency.accept(n)
+        + direct_fn(n) + make_box(box:unused_step(1)).x + bound_local(2) + via_lambda(3)
 end
 function owned_values(n: integer): value
     local integer_cell = foreign int.new()
@@ -54,19 +73,22 @@ function owned_values(n: integer): value
     local short_dynamic: value = short_cell
     return integer_dynamic
 end
-function use(reader: Reader, f: function (integer): integer): integer
-    return reader:read() + reader:peek() + f(2) + relay(1)
+function use(reader: Reader, f: function (integer): integer, g: function (integer): integer): integer
+    local a = "alpha"
+    local b = "beta"
+    local c = "alpha"
+    local p = Alpha.new(f(1) + g(2))
+    return reader:read() + reader:peek() + f(2) + g(3) + relay(1) + p.value + #a + #b + #c
 end
-do use(Alpha.make(1), dependency.accept); forward(Alpha.make(1), 3); owned_values(1) end
+do use(Alpha.make(1), dependency.accept, dependency.accept); forward(Alpha.make(1), 3); owned_values(1) end
 ]]
-
 local CHILD = [[
 package.path = "./?.lua;./?/init.lua;" .. package.path
 local h = require "spec.support.helpers"
 local coder = require "titan-compiler.coder"
 local driver = require "titan-compiler.driver"
 
-local function generate()
+local function generate_one(sealed)
     local ok, err, imported = h.run_checker_modules({
         dependency = $DEPENDENCY,
         determinism = $MAIN,
@@ -82,12 +104,17 @@ local function generate()
             c_parts = 4,
             split_threshold = 1,
             source_output_stem = "/generated/determinism",
+            seal_locals = sealed,
         })
     assert(generated.private_header and generated.private_header ~= "")
     assert(generated.foreign_header and generated.foreign_header ~= "")
     local texts = { generated.private_header or "", generated.foreign_header or "" }
     for _, part in ipairs(generated.parts) do texts[#texts + 1] = part.code end
     return table.concat(texts, "\n")
+end
+
+local function generate()
+    return generate_one(false) .. "\n-- SEALED --\n" .. generate_one(true)
 end
 
 local text = generate()

@@ -30,10 +30,14 @@ The implementation is spread over:
   identity before entrypoint compilation, extracts DWARF `.debug_line` from the
   post-`wasm-opt` `.wasm` via `browsertrace.dwarf_map(wasm, map_name, origin)`
   against the final stripped `CODE` payload base (stripping `.debug_*` and any
-  existing `sourceMappingURL` section, then appending the new
+  existing `sourceMappingURL` section, sorting sequences deterministically by
+  `(start, end, seq_index)` before overlap filtering, and appending the new
   `sourceMappingURL` custom section as the image's last section after `name`),
   then runs `browsertrace.rewrite` to emit the extended v3 `.wasm.map`
-  (`x_titan_*`) and binary [trace table](#the-trace-table);
+  (`x_titan_*`) and binary [trace table](#the-trace-table); uses native C
+  acceleration from `titan-runtime/titan_browsertrace.h` (`_browsertrace_dwarf_map`,
+  `_browsertrace_build_trace`, `_browsertrace_scan_json_string`) when the
+  compiler support module exposes them, falling back to pure Lua otherwise;
 * `titan-compiler/browserentry.lua`, the generated browser launcher (`initialize`,
   `entry`, `close`, shared `titan_entry_error_message` conversion), `localtime_r`/
   `localtime`/`mktime` calendar wrappers, and weak C forwards to `titan.browser`'s
@@ -1643,9 +1647,10 @@ profiles](#build-profiles).
 Object compilation uses `-gdwarf-4 -gline-tables-only` so every `.o` carries
 compact DWARF v4 line tables without full variable debug info; the final link
 retains those `.debug_*` sections through `wasm-opt --debuginfo`, after which
-`browsertrace.lua` extracts `.wasm.map` and `.wasm.trace` in pure Lua and
-strips `.debug_*` from the published `.wasm` while preserving the Wasm `name`
-section. Lua's own `-O2` and debug policy in `liblua.a` stay independent
+`browsertrace.lua` extracts `.wasm.map` and `.wasm.trace` (via the native C
+codec in `titan-runtime/titan_browsertrace.h` when available, with a pure-Lua
+fallback) and strips `.debug_*` from the published `.wasm` while preserving
+the Wasm `name` section. Lua's own `-O2` and debug policy in `liblua.a` stay independent
 because Lua C frames are filtered out of Titan traces. The host descriptor
 emits no new define. Validation requires both target defines in this order
 (`inconsistent browser target defines`) and requires each in

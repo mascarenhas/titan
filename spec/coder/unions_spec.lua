@@ -216,7 +216,7 @@ describe("unions (end-to-end)", function()
                     end
                 end
             ]])
-            assert.match("luaS_newudata%s*%(%s*L,%s*sizeof%([^%)]+%),%s*3%s*%)", csrc)
+            assert.match("titan_new_nominal_udata%s*%(%s*L,%s*sizeof%([^%)]+%),%s*3,", csrc)
             assert.match("sethvalue%s*%(%s*L,%s*&%(%(_tmp_%d+%)%->uv%[0%]%.uv%)", csrc)
             assert.match("hvalue%s*%(%s*&%(%(_tmp_%d+%)%->uv%[0%]%.uv%)%s*%)", csrc)
             assert.not_match("lua_getiuservalue", csrc)
@@ -1002,8 +1002,8 @@ describe("unions (end-to-end)", function()
             "sethvalue%s*%(%s*L,%s*&%(%(_tmp_%d+%)%->uv%[0%]%.uv%),%s*", csrc)
         assert.match(
             "hvalue%s*%(%s*&%(%(_tmp_%d+%)%->uv%[0%]%.uv%)%s*%)", csrc)
-        assert.match("luaS_newudata%s*%(%s*L,%s*sizeof%([^%)]+%),%s*0%s*%)", csrc)
-        assert.match("luaS_newudata%s*%(%s*L,%s*sizeof%([^%)]+%),%s*1%s*%)", csrc)
+        assert.match("titan_new_nominal_udata%s*%(%s*L,%s*sizeof%([^%)]+%),%s*0,", csrc)
+        assert.match("titan_new_nominal_udata%s*%(%s*L,%s*sizeof%([^%)]+%),%s*1,", csrc)
         assert.not_match("titan_array_require_proxy",
             native_bodies(ast))
         assert.match("switch%s*%(%s*_case_%d+_tag%s*%)", csrc)
@@ -1101,9 +1101,7 @@ describe("unions (end-to-end)", function()
                 "hvalue%s*%(%s*&%(%(_tmp_%d+%)%->uv%[0%]%.uv%)%s*%)", csrc)
             assert.not_match("titan_array_require_proxy",
                 native_bodies(ast))
-            assert.match(
-                "luaC_barrierback%s*%(%s*L,%s*obj2gco%s*%(%s*_tmp_%d+%s*%)"
-                .. ",%s*&%(%(_tmp_%d+%)%->uv%[0%]%.uv%)%s*%)",
+            assert.match("lua_assert%s*%(%s*iswhite%s*%(%s*_tmp_%d+%s*%)%s*%)",
                 csrc)
 
             local ok, err = h.call("test", [[
@@ -1401,9 +1399,7 @@ describe("unions (end-to-end)", function()
                 "hvalue%s*%(%s*&%(%(_tmp_%d+%)%->uv%[0%]%.uv%)%s*%)", csrc)
             assert.not_match("titan_array_require_proxy",
                 native_bodies(ast))
-            assert.match(
-                "luaC_barrierback%s*%(%s*L,%s*obj2gco%s*%(%s*_tmp_%d+%s*%)"
-                .. ",%s*&%(%(_tmp_%d+%)%->uv%[0%]%.uv%)%s*%)",
+            assert.match("lua_assert%s*%(%s*iswhite%s*%(%s*_tmp_%d+%s*%)%s*%)",
                 csrc)
 
             local rok, err = h.call("test", [[

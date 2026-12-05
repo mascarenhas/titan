@@ -221,25 +221,26 @@ metatable cached in `_mod` (`coder._nominal_metatable_expr`) and uses the udata
 as the value:
 
 ```c
-if (TITAN_LIKELY(ttisfulluserdata($EXP))) {
-  Udata* _ud = uvalue($EXP);
-  if (TITAN_LIKELY(_ud->metatable == $MT)) {
-    $VAR = _ud;
+{
+  const TValue *_titan_nv = ($EXP);
+  if (TITAN_LIKELY(ttisfulluserdata(_titan_nv)
+      && uvalue(_titan_nv)->metatable == $MT)) {
+    $VAR = uvalue(_titan_nv);
   } else {
-    /* luaH_get(hvalue(&G(L)->l_registry), metatable pointer) for the found name */
-    $THROWUNKNOWN or $THROWNAMED
+    $THROW /* calls titan_found_type_name(L, _titan_nv) */
   }
-} else { $THROWPRIM }
+}
 ```
 
-All three failure arms raise `file:line:col: type error, expected %s but found
-%s`, with the expected name printed as the FQTN and the found name taken from
-the reverse metatable-to-name registry entry when the value is some *other*
-Titan nominal, or from `lua_typename` for a non-userdata. The lookup uses
-`luaH_get` directly on `G(L)->l_registry`, so it does not push or pop Lua stack
-slots. A userdata without a reverse entry reports the static name `userdata`; it
-neither consults `__name` nor invokes `__tostring`. `spec/coder/coder_spec.lua`
-asserts both `expected test.Rec but found test.Point` and
+Failure raises `file:line:col: type error, expected %s but found %s`, with the
+expected name printed as the FQTN and the found name returned by
+`titan_found_type_name(L, _titan_nv)` (`titan-runtime/titan.c`): the reverse
+metatable-to-name registry entry when the value is some *other* Titan nominal
+(read with `luaH_get` directly on `G(L)->l_registry`, including a `NULL`
+metatable key, so it never pushes or pops Lua stack slots), `"userdata"` for an
+unknown full userdata (neither consulting `__name` nor invoking `__tostring`),
+or `lua_typename` for any non-userdata. `spec/coder/coder_spec.lua` asserts
+both `expected test.Rec but found test.Point` and
 `expected test.Rec but found number`, and proves that an unknown userdata's
 `__tostring` is not called. Interface targets use a separate branch that can
 also accept a compiler-witnessed metatable entry; see
@@ -374,15 +375,31 @@ Slots are addressed through the saved stack offset, never through a cached
 pointer: `newslot`/`reserveslot` (`coder/flow.lua`) return
 `s2v(restorestack(L, _base_off) + k)` and mark the function `uses_base_off`.
 `pushd`/`popd` save and restore the depth around blocks and loop bodies so
-sibling scopes reuse slots, and `nslots` records the high-water mark that sizes
-the preamble. A return through the native ABI restores `L->top.p = _base`
-before its C `return` (`codereturn`); a return routed through `finally` reaches
-that reset after the pending action, and an
+sibling scopes reuse slots, and `codestats` (`coder/statements.lua`) also
+reclaims pure statement-evaluation temporary slots at statement boundaries
+(`StatDecl`, `StatAssign`, `StatCall`, `StatIf`, `StatCase`): for a `StatDecl`
+without unused GC-typed bindings, declaring-scope home slots (`decl._slot` /
+`decl._box_slot`) are allocated before the statement's temporary depth snapshot
+so the local home persists for the enclosing block while RHS expression
+temporaries are reused by the next statement. `ctx.allocations` is never
+rewound, so loop GC-polling decisions stay exact. Statements containing
+`gc.keep_alive` or GC-backed raw C-pointer borrows (`owned_borrow` in
+`codecpseudonew`, `materialize_address_tmp` for GC values, and
+`coder._anchor_gc_borrow` across `nativetoforeignexp`, `owned` C-field/index
+projections, and nominal embedded C aggregate/array/pointer projections) anchor
+any unstable GC owner (`not has_stable_root`) in a `newborrowedslot` before
+deriving the pointer and pin statement temporary slots (`ctx.pin_stmt_slots =
+true`) whenever the owner does not already reside in a scope-lifetime root
+(`has_scope_root`) until the enclosing block's `popd` (and `codeimmediatecall`
+saves/restores that pin across inline frames). `nslots` records the high-water
+mark that sizes the preamble.
+A return through the native ABI restores `L->top.p = _base` before its C
+`return` (`codereturn`); a return routed through `finally` reaches that reset
+after the pending action, and an
 [immediate function](immediate-functions.md)'s inline return never resets the
 containing frame. The module `_init`'s variable-initializer section reserves
 and nil-initializes its slots the same way when it needs any, without an entry
 GC poll.
-
 ### 2. Home roots, shadow slots, and borrowed C copies
 
 A GC-bearing value that must live across allocation has a traced **home**: a
@@ -416,12 +433,15 @@ setsvalue(L, s2v((restorestack(L, _base_off) + 0)), _local_t_1);
 
 The slot is refreshed at the declaration and at **every assignment** to the
 local. Mutable C out-parameters additionally use the handoff rules below.
-Parameters (including method `self`) get a slot only when the body assigns to
-them or the checker marks them for spill across a catchable call. That is a
-semantic local/spill home, not argument transport; otherwise the parameter
-remains only its native C formal, and its caller keeps the argument reachable
-until the call returns (the declaration is marked `_borrows_root`). Module
-variables need no shadow: their `_mod` user value is itself GC-visible.
+Parameters (including method `self`) get a declaring-scope home slot at
+function entry whenever the body assigns to them, takes a mutable C address of
+them (`_c_address_taken`), or the checker marks them for spill across a
+catchable call (`mutable_out_anchor` asserts that declaring-scope home exists
+rather than lazily allocating inside an inner block). That is a semantic
+local/spill home, not argument transport; otherwise the parameter remains only
+its native C formal, and its caller keeps the argument reachable until the call
+returns (the declaration is marked `_borrows_root`). Module variables need no
+shadow: their `_mod` user value is itself GC-visible.
 
 A local roots its value from its declaration until its block ends, whether or
 not anything reads it:
@@ -508,8 +528,16 @@ failure; later allocations or explicit polls can collect an unpublished object.
 Every successfully created object therefore receives its own traced root
 immediately, before another allocation or poll:
 
-- A record or union constructor roots the fresh udata in its stack slot before
-  any field expression runs; each field store then uses the back barrier.
+- A record literal (`ExpInitList`) roots the fresh udata in its stack slot
+  before any field expression runs; each field store then uses the back barrier.
+  Direct nominal constructors (`coder._codenominalcall`) instead evaluate and
+  complete every non-pure-constant argument before calling
+  `titan_new_nominal_udata` (`titan-runtime/titan.c`), which allocates, roots
+  at `restorestack(L, base_off) + slot_depth`, attaches the metatable, zeroes
+  native storage, and writes any union tag in one call; because zero
+  allocations or user expressions run before the field-store loop finishes, the
+  new object is guaranteed fresh-white (`lua_assert(iswhite(object))`) and UV
+  stores elide `luaC_barrierback`.
 - A capture box (`newbox(ctx, typ, boxvar, slot, predeclared)`,
   `coder/statements.lua`) is anchored in its own slot before its initial value
   is written. A GC-bearing box (`nuvalue = 1`) sets `setnilvalue(&box->uv[0].uv)`
@@ -520,8 +548,10 @@ immediately, before another allocation or poll:
   the box. When `predeclared` is true, `newbox` omits the `Udata *` declaration
   prefix and writes into the `Udata * volatile` predeclared by
   `predeclare_defer_tail`.
-- A string result (literals, concatenation, number-to-string) is stored to its
-  temporary's slot immediately after creation.
+- A pooled string literal reads its state-lifetime `TString *` directly from
+  the module's `_mod`-traced string pool (`titan_init_string_pool`); unpooled
+  string results (oversized literals, concatenation, number-to-string) are
+  stored to their temporary's slot immediately after creation.
 - `titan_array_new` roots the backing in the caller's result slot before
   allocating the proxy and leaves the completed cycle there
   ([Dense Arrays](dense-arrays.md#runtime-construction)). Map constructors
@@ -625,13 +655,16 @@ inputs as C values and roots none of them. The caller upholds one invariant:
   invariant. A stable input gets no store. Stable inputs are:
 
   1. a value that is not collectable;
-  2. a local with a frame slot of its own: only this function's statements
-     write that slot, and the callee's frame lies above it. A local that a
-     closure captures and assigns lives in a box instead and is not stable;
-  3. a parameter or `self`, which this function's caller roots by the same
-     invariant (`_borrows_root`), and a catch's `error` and `traceback`, which
-     the try's anchored slots hold. An assigned parameter has a slot and falls
-     under 2;
+  2. a local with a frame slot of its own that has not had its mutable C
+     address taken (`not decl._c_address_taken`): only this function's
+     statements write that slot, and the callee's frame lies above it. A local
+     that a closure captures and assigns lives in a box instead, and an
+     address-taken local may be overwritten through a later C out-argument, so
+     neither is stable;
+  3. a parameter or `self` without `_c_address_taken`, which this function's
+     caller roots by the same invariant (`_borrows_root`), and a catch's `error`
+     and `traceback`, which the try's anchored slots hold. An assigned
+     parameter has a slot and falls under 2;
   4. a by-value capture (`_fn->upvalue[i]` is never rewritten, and `_fn` is
      itself an input of this activation), and a canonical function or static
      closure in a module slot;
@@ -650,10 +683,11 @@ inputs as C values and roots none of them. The caller upholds one invariant:
   `newborrowedslot` (`coder/flow.lua`) at the position where it is evaluated.
   That slot is not an allocation, so it does not make a loop poll the
   collector. Like every temporary's slot it is never cleared: it holds its
-  value until a later temporary of the function reuses the slot, which cannot
-  happen before the enclosing block ends. An input therefore stays reachable
-  after its call has returned, even when its home is cleared in the meantime,
-  and a finalizer that depends on it waits. Code that must observe that
+  value until a subsequent statement or sibling block reuses the slot (for
+  `gc.keep_alive` and GC-backed raw C-pointer borrows, pinning holds the slot
+  until the enclosing block exits). An input therefore stays reachable after
+  its call has returned until overwritten, and a finalizer that depends on it
+  waits. Code that must observe that
   finalization makes the call in another frame: a helper function, or an
   [immediate function](immediate-functions.md#captures-roots-and-protected-control-flow),
   whose root range is cleared at its continuation

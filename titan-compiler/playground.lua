@@ -349,11 +349,21 @@ function Service:emit_c(files, identity)
             add_diagnostics(result.diagnostics, seen, finalize_errors)
             return result
         end
-        local sources = {}
-        for name in pairs(context.source_names) do sources[#sources + 1] = name end
+        local sources, source_imported = {}, {}
+        for name in pairs(context.source_names) do
+            sources[#sources + 1] = name
+            local mod = driver.imported[name]
+            for _, node in ipairs(mod and mod.ast or {}) do
+                if not node._ignore and node._tag == "Ast.TopLevelImport" and node._source_import then
+                    source_imported[node.modname] = true
+                end
+            end
+        end
         table.sort(sources, util.bytewise_less)
         for _, name in ipairs(sources) do
-            local emitted, emit_error = driver.emit_module_c(context, name)
+            local emitted, emit_error = driver.emit_module_c(context, name, {
+                seal_locals = not source_imported[name],
+            })
             if not emitted then error(emit_error, 0) end
             result.files[emitted.unit.filename] = emitted.unit.code
             result.units[#result.units + 1] = emitted.unit.filename

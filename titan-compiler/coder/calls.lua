@@ -111,7 +111,8 @@ has_stable_root = function(ctx, node)
         local capture = ctx.captures and ctx.captures[decl]
         if capture then return not capture.boxed end
         if decl._boxed then return false end
-        return decl._slot ~= nil or decl._borrows_root == true
+        return (decl._slot ~= nil or decl._borrows_root == true)
+            and not decl._c_address_taken
     elseif tag == "Ast.VarDot" then
         local decl = node._decl
         return decl ~= nil and (decl._tag == "Type.StaticMethod"
@@ -146,12 +147,69 @@ end
 
 coder._has_stable_root = has_stable_root
 
+-- Whether a GC-bearing expression already resides in a scope-, activation-, or
+-- module-lifetime root (never a rewindable statement temporary slot). Must
+-- imply `has_stable_root(ctx, node)`.
+local function has_scope_root(ctx, node)
+    if not types.is_gc(node._type) then return true end
+    local tag = node._tag
+    if tag == "Ast.ExpVar" then
+        return has_scope_root(ctx, node.var)
+    elseif tag == "Ast.VarName" then
+        local decl = node._decl
+        if decl._tag == "Ast.TopLevelFunc" then return true end
+        if decl._tag == "Ast.TopLevelVar" then return false end
+        local capture = ctx.captures and ctx.captures[decl]
+        if capture then return not capture.boxed end
+        if decl._boxed then return false end
+        return (decl._slot ~= nil or decl._borrows_root == true)
+            and not decl._c_address_taken
+    elseif tag == "Ast.VarDot" then
+        local decl = node._decl
+        return decl ~= nil and (decl._tag == "Type.StaticMethod"
+            or (decl._tag == "Type.ModuleMember"
+                and node._type._tag == "Type.Function"))
+    elseif tag == "Ast.ExpDotsIndex" then
+        return true
+    elseif tag == "Ast.ExpAdjust" then
+        return not (node._adjusted_spread or node._adjustvoid)
+            and has_scope_root(ctx, node.exp)
+    end
+    return false
+end
+
+coder._has_scope_root = has_scope_root
+
+-- Anchor an evaluated GC owner when deriving a raw C pointer or borrowed C
+-- projection from it. Unstable homes (`not has_stable_root`: record fields,
+-- module variables, capture boxes, foreign results) are frozen and rooted in a
+-- borrowed slot before deriving the pointer so later argument evaluation or GC
+-- cannot collect the owner. When `pin_block` is true and the owner does not
+-- already live in a scope-lifetime root (`has_scope_root`), pin statement
+-- temporary slots until enclosing block exit.
+function coder._anchor_gc_borrow(ctx, exp, cexp, pin_block)
+    if not types.is_gc(exp._type) then
+        return "", cexp
+    end
+    if not has_stable_root(ctx, exp) then
+        if pin_block ~= false then
+            ctx.pin_stmt_slots = true
+        end
+        return coder._stabilize_input_code(ctx, exp._type, "", cexp, exp)
+    end
+    if pin_block ~= false and not has_scope_root(ctx, exp) then
+        ctx.pin_stmt_slots = true
+    end
+    return "", cexp
+end
+
 -- Stabilize one already generated native-call input: the callee value, the
 -- receiver, an argument or a static variadic element. It is frozen in C at
 -- its source position, and published in a slot of this frame when it has no
 -- stable root. The slot lives until the enclosing block ends.
-function coder._stabilize_input_code(ctx, typ, stats, exp, node)
-    local frozen, name = coder._freeze_code(ctx, typ, stats, exp)
+function coder._stabilize_input_code(ctx, typ, stats, exp, node, mark_before)
+    local frozen, name = coder._freeze_code(
+        ctx, typ, stats, exp, node, mark_before)
     if not types.is_gc(typ) or has_stable_root(ctx, node) then
         return frozen, name
     end
@@ -159,17 +217,20 @@ function coder._stabilize_input_code(ctx, typ, stats, exp, node)
 end
 
 function coder._stabilize_input(ctx, node)
+    local mark = ctx.tmp
     local stats, exp = codeexp(ctx, node)
-    return coder._stabilize_input_code(ctx, node._type, stats, exp, node)
+    return coder._stabilize_input_code(ctx, node._type, stats, exp, node, mark)
 end
 
 function ordered_call_args(ctx, args, n)
     local coded = {}
     for i = 1, n do
+        local mark = ctx.tmp
         local stats, exp = codeexp(ctx, args[i])
         coded[i] = {
             stats = stats,
             exp = exp,
+            mark = mark,
             typ = args[i]._type,
             contains_call = expression_contains_call(args[i]),
         }
@@ -189,7 +250,7 @@ function ordered_call_args(ctx, args, n)
         local c = coded[i]
         if freeze[i] or not has_stable_root(ctx, args[i]) then
             stats[i], exps[i] = coder._stabilize_input_code(
-                ctx, c.typ, c.stats, c.exp, args[i])
+                ctx, c.typ, c.stats, c.exp, args[i], c.mark)
         else
             stats[i], exps[i] = c.stats, c.exp
         end
@@ -211,9 +272,10 @@ function named_ordered_call_args(ctx, args, order)
         assert(not seen[index], "duplicate formal index in named call order")
         assert(not args[index]._named_omitted)
         seen[index] = true
+        local mark = ctx.tmp
         local cstats, cexp = codeexp(ctx, args[index])
         local mstats, mexp = coder._stabilize_input_code(
-            ctx, args[index]._type, cstats, cexp, args[index])
+            ctx, args[index]._type, cstats, cexp, args[index], mark)
         table.insert(stats, mstats)
         exps[index] = mexp
     end
@@ -221,9 +283,10 @@ function named_ordered_call_args(ctx, args, order)
         if not seen[index] then
             assert(arg._named_omitted,
                 "named call order omitted an explicit argument")
+            local mark = ctx.tmp
             local cstats, cexp = codeexp(ctx, arg)
             local mstats, mexp = coder._stabilize_input_code(
-                ctx, arg._type, cstats, cexp, arg)
+                ctx, arg._type, cstats, cexp, arg, mark)
             table.insert(stats, mstats)
             exps[index] = mexp
         end
@@ -309,6 +372,9 @@ function materialize_address_tmp(ctx, exp, cexp)
     ctx.tmp = ctx.tmp + 1
     local tmpname = "_tmp_" .. tmp
     local slot = types.is_gc(exp._type) and newslot(ctx) or nil
+    if slot then
+        ctx.pin_stmt_slots = true
+    end
     return render([[
         $CDECL;
         $TMPNAME = $CEXP;
@@ -363,9 +429,8 @@ function mutable_out_anchor(ctx, exp, target)
         return nil
     end
     local decl = source.var._decl
-    if not decl._slot then
-        decl._slot = newslot(ctx)
-    end
+    assert(decl._slot,
+        "mutable C out-argument GC declaration lacks a declaring-scope home slot")
     return setslot(source._type, decl._slot, decl._cvar)
 end
 
@@ -547,8 +612,9 @@ function nativetoforeignexp(ctx, exp, cexp, target, projection)
 
     if operation == "gc_identity_to_void_pointer" then
         -- Freeze and anchor the native representation before any later call
-        -- argument can collect it. Array/Map/record expressions already
-        -- evaluate to their Table*/Udata* identity.
+        -- argument can collect it. The result is a non-GC `void *`, so pin
+        -- its temporary root slot for the enclosing block.
+        ctx.pin_stmt_slots = true
         local rootstats, source =
             materialize_code(ctx, exp._type, "", cexp)
         if stype._tag ~= "Type.Function" then
@@ -613,7 +679,8 @@ function nativetoforeignexp(ctx, exp, cexp, target, projection)
 
     if stype._tag == "Type.COwned"
         and (not ttype or ttype._tag == "Type.CPointer") then
-        return "", render("getudatamem($EXP)", { EXP = cexp })
+        local astats, aexp = coder._anchor_gc_borrow(ctx, exp, cexp, true)
+        return astats, render("getudatamem($EXP)", { EXP = aexp })
     end
 
     if target and stype._tag == "Type.CArray"
@@ -642,12 +709,15 @@ function nativetoforeignexp(ctx, exp, cexp, target, projection)
         if target and not (ttype and ttype._tag == "Type.CPointer") then
             return "", cexp
         end
+        local astats, aexp = coder._anchor_gc_borrow(ctx, exp, cexp, true)
         local texp, tmp = newforeigntmp(ctx, exp._type)
-        local cvtexp = render([[getstr($CEXP)]], { CEXP = cexp })
+        local cvtexp = render([[getstr($CEXP)]], { CEXP = aexp })
         return render([[
+            $ASTATS
             $TEXP
             $TMP = $CVTEXP;
         ]], {
+            ASTATS = astats,
             TEXP = texp,
             TMP = tmp,
             CVTEXP = cvtexp,
@@ -1689,6 +1759,271 @@ end
 -- frame, which would dangle this native function's `_base`. We therefore use
 -- savestack/restorestack offsets for everything that must survive the call and
 -- recompute `_base` from `_base_off` afterwards (see codefuncdec).
+local VCSLOW_LEAF_OPS = {
+    integer = true,
+    float = true,
+    boolean = true,
+    truthiness = true,
+    ["nil"] = true,
+    string = true,
+    value = true,
+    callable = true,
+    c_integer = true,
+    c_float = true,
+    c_owned = true,
+    c_tvalue = true,
+}
+
+local function vcslow_eligible_type(typ)
+    if types.is_c_aggregate(typ) then return false end
+    if types.is_direct_c(typ) and #types.c_type_qualifiers(typ) > 0 then
+        return false
+    end
+    return true
+end
+
+local function vcslow_serialize_type(typ)
+    local ok, encoded = pcall(types.serialize_semantic, typ)
+    if not ok or type(encoded) ~= "string" then return nil end
+    return encoded
+end
+
+local function encode_vcslow_plan(plan, expected_kind, active)
+    if type(plan) ~= "table" or plan.kind ~= expected_kind or active[plan] then
+        return nil
+    end
+    local target = plan.target and vcslow_serialize_type(plan.target)
+    if not target then return nil end
+    local op = plan.op
+    active[plan] = true
+    local detail
+    if op == "option" then
+        local inner = encode_vcslow_plan(plan.inner, expected_kind, active)
+        if not inner then active[plan] = nil; return nil end
+        detail = "option(" .. inner .. ")"
+    elseif op == "array" then
+        local tag = plan.isconst and plan.isconst.tag
+        if type(tag) ~= "string" then active[plan] = nil; return nil end
+        if expected_kind == "gradual_guard" then
+            local elem = encode_vcslow_plan(plan.element, expected_kind, active)
+            if not elem then active[plan] = nil; return nil end
+            detail = "array(" .. tag .. "," .. elem .. ")"
+        else
+            detail = "array(" .. tag .. ")"
+        end
+    elseif op == "map" then
+        if expected_kind == "gradual_guard" then
+            local k = encode_vcslow_plan(plan.key, expected_kind, active)
+            local v = encode_vcslow_plan(plan.value, expected_kind, active)
+            if not k or not v then active[plan] = nil; return nil end
+            detail = "map(" .. k .. "," .. v .. ")"
+        else
+            detail = "map"
+        end
+    elseif op == "nominal" then
+        if type(plan.name) ~= "string" then active[plan] = nil; return nil end
+        detail = "nominal(" .. string.format("%q", plan.name) .. ")"
+    elseif VCSLOW_LEAF_OPS[op] then
+        detail = op
+    else
+        active[plan] = nil
+        return nil
+    end
+    active[plan] = nil
+    return expected_kind .. ":" .. detail .. "@" .. target
+end
+
+local function canonical_vcslow_key(argtypes, visible_types, strict_plans, lua_plans)
+    local parts = { "A" .. tostring(#argtypes) }
+    for i = 1, #argtypes do
+        if not vcslow_eligible_type(argtypes[i]) then return nil end
+        local enc = vcslow_serialize_type(argtypes[i])
+        if not enc then return nil end
+        parts[#parts + 1] = enc
+    end
+    parts[#parts + 1] = "R" .. tostring(#visible_types)
+    local strict_unwrapped, lua_unwrapped = {}, {}
+    for i = 1, #visible_types do
+        if not vcslow_eligible_type(visible_types[i]) then return nil end
+        local enc = vcslow_serialize_type(visible_types[i])
+        if not enc then return nil end
+        parts[#parts + 1] = enc
+        local sp = maybe3.get_checked(strict_plans[i], "call result plan")
+        local lp = maybe3.get_checked(lua_plans[i], "call result plan")
+        strict_unwrapped[i] = sp
+        lua_unwrapped[i] = lp
+        if sp == nil then
+            parts[#parts + 1] = "S:unavailable"
+        else
+            local senc = encode_vcslow_plan(sp, "gradual_guard", {})
+            if not senc then return nil end
+            parts[#parts + 1] = "S:" .. senc
+        end
+        if lp == nil then
+            parts[#parts + 1] = "L:unavailable"
+        else
+            local lenc = encode_vcslow_plan(lp, "dynamic_coercion", {})
+            if not lenc then return nil end
+            parts[#parts + 1] = "L:" .. lenc
+        end
+    end
+    return table.concat(parts, "\0"), strict_unwrapped, lua_unwrapped
+end
+
+local function get_or_create_vcslow(tlcontext, argtypes, visible_types,
+        strict_plans, lua_plans)
+    local key, strict_unwrapped, lua_unwrapped = canonical_vcslow_key(
+        argtypes, visible_types, strict_plans, lua_plans)
+    if not key then return nil end
+    local existing = tlcontext.vcslow_map[key]
+    if existing then return existing.name end
+    local index = #tlcontext.vcslow_list + 1
+    local name = coder._private_symbol(tlcontext.module, "vcslow", index)
+    coder._record_private_symbol(tlcontext, name,
+        "value-call cold dispatch helper " .. tostring(index))
+    local entry = {
+        name = name,
+        argtypes = argtypes,
+        visible_types = visible_types,
+        strict_plans = strict_unwrapped,
+        lua_plans = lua_unwrapped,
+    }
+    tlcontext.vcslow_map[key] = entry
+    tlcontext.vcslow_list[index] = entry
+    return name
+end
+
+function coder._emit_vcslow_helpers(tlcontext, sigs, emit_item)
+    local dynamic_loc = {
+        _c_file = "_vc_file",
+        _c_line = "_vc_line",
+        _c_col = "_vc_col",
+    }
+    for _, entry in ipairs(tlcontext.vcslow_list) do
+        local helper_ctx = newcontext(tlcontext)
+        local cparams = {
+            "lua_State *L",
+            "Udata *_mod",
+            "CClosure *_vc_callee",
+            "const TValue *_vc_fn",
+        }
+        local argpushes = {}
+        for i, atype in ipairs(entry.argtypes) do
+            local adj = types.is_direct_c(atype)
+                and cdeclarator.adjust_parameter_type(atype) or atype
+            local aname = "_arg_" .. i
+            table.insert(cparams, cvardecl(helper_ctx, adj, aname))
+            table.insert(argpushes,
+                setboxed(helper_ctx, atype, "s2v(L->top.p)", aname)
+                .. " L->top.p++;")
+        end
+        local nresults = #entry.visible_types
+        for i = 2, nresults do
+            table.insert(cparams,
+                cpointerdecl(entry.visible_types[i], "_out_" .. i))
+        end
+        table.insert(cparams, "const char *_vc_file")
+        table.insert(cparams, "int _vc_line")
+        table.insert(cparams, "int _vc_col")
+
+        local decl_sig = cfunctiondecl(
+            entry.visible_types[1], entry.name,
+            table.concat(cparams, ", "), false)
+        table.insert(sigs,
+            "TITAN_MODULE_PRIVATE TITAN_NOINLINE " .. decl_sig .. ";")
+
+        local res_decls = {}
+        local res_outs = {}
+        for i, rtype in ipairs(entry.visible_types) do
+            local rname = "_vc_r_" .. i
+            local adj = types.is_direct_c(rtype)
+                and cdeclarator.adjust_parameter_type(rtype) or rtype
+            table.insert(res_decls,
+                cvardecl(helper_ctx, adj, rname) .. " = " .. initval(rtype) .. ";")
+            if i >= 2 then
+                table.insert(res_outs, "*_out_" .. i .. " = " .. rname .. ";")
+            end
+        end
+
+        local function make_reads(strict)
+            local reads = {}
+            for i = 1, nresults do
+                local rtype = entry.visible_types[i]
+                local rname = "_vc_r_" .. i
+                local source =
+                    "s2v(restorestack(L, _vc_func) + " .. (i - 1) .. ")"
+                local check
+                if strict then
+                    check = coder._strictcheckandget(
+                        helper_ctx, entry.strict_plans[i], rtype, rname, source,
+                        dynamic_loc, "branded Titan callable result")
+                else
+                    check = coder._dynamiccheckandget(
+                        helper_ctx, entry.lua_plans[i], rtype, rname, source,
+                        dynamic_loc, "non-Titan Lua callable result")
+                end
+                table.insert(reads, check)
+                if i < nresults and coder._may_discover_interface(rtype) then
+                    table.insert(reads, setslot(rtype, source, rname))
+                end
+            end
+            return table.concat(reads, "\n")
+        end
+
+        local strict_reads = make_reads(true)
+        local lua_reads = make_reads(false)
+        assert(helper_ctx.nslots == 0 and not helper_ctx.uses_base_off,
+            "vcslow helper must not allocate frame slots or reference caller _base_off")
+
+        local npushfixed = 2 + #entry.argtypes + nresults
+        local arg_block = table.concat(argpushes, "\n")
+        local body = definitionline() .. render([[
+TITAN_MODULE_PRIVATE TITAN_NOINLINE $DECL_SIG {
+    (void)_mod;
+    (void)_vc_file;
+    (void)_vc_line;
+    (void)_vc_col;
+    $RES_DECLS
+    titan_ensure_stack(L, $NPUSH);
+    ptrdiff_t _vc_func = savestack(L, L->top.p);
+    int _vc_is_titan =
+        _vc_callee != NULL
+        && _vc_callee->nupvalues >= 5
+        && pvalueraw(valraw(&_vc_callee->upvalue[3])) == TITAN_BRAND;
+    if (_vc_is_titan) {
+        setobj2s(L, L->top.p, &_vc_callee->upvalue[_vc_callee->nupvalues - 1]);
+        L->top.p++;
+        setobj2s(L, L->top.p, _vc_fn);
+        L->top.p++;
+        $ARGPUSHES
+        luaD_callnoyield(L, restorestack(L, _vc_func), $NRESULTS);
+        $STRICTREADS
+    } else {
+        setobj2s(L, L->top.p, _vc_fn);
+        L->top.p++;
+        $ARGPUSHES
+        luaD_callnoyield(L, restorestack(L, _vc_func), $NRESULTS);
+        $LUAREADS
+    }
+    $RES_OUTS
+    L->top.p = restorestack(L, _vc_func);
+    $RETURN_STMT
+}
+]], {
+            DECL_SIG = decl_sig,
+            RES_DECLS = table.concat(res_decls, "\n"),
+            NPUSH = c_integer_literal(npushfixed),
+            ARGPUSHES = arg_block,
+            NRESULTS = c_integer_literal(nresults),
+            STRICTREADS = strict_reads,
+            LUAREADS = lua_reads,
+            RES_OUTS = table.concat(res_outs, "\n"),
+            RETURN_STMT = nresults >= 1 and "return _vc_r_1;" or "",
+        })
+        emit_item("callable", body)
+    end
+end
+
 -- Implementation notes: doc/implementation/codegen-overview.md#calling-function-values-codevaluecall
 function codevaluecall(ctx, node)
     assert(not node._named_arg_order)
@@ -1712,9 +2047,10 @@ function codevaluecall(ctx, node)
     -- stable root: the exact Titan branch passes it as the callee's `_fn`
     -- through the native convention. Only the slow branches later publish it
     -- on the Lua stack as an actual Lua-convention argument.
+    local fmark = ctx.tmp
     local fstat, fexp = codeexp(ctx, node.exp)
     local fstats, fname = coder._stabilize_input_code(
-        ctx, ftype, fstat, fexp, node.exp)
+        ctx, ftype, fstat, fexp, node.exp, fmark)
     table.insert(stats, fstats)
 
     -- A variadic callee value: `ftype.varargtype` is set. The argument list holds
@@ -1771,13 +2107,13 @@ function codevaluecall(ctx, node)
     else
         for i = 1, nstatic do
             local arg = args[i]
+            local amark = ctx.tmp
             local astat, aexp = codeexp(ctx, arg)
-            table.insert(stats, astat)
             if i <= npassed then
                 local atype = (callee_vararg and i > nfixed) and callee_vararg
                     or ftype.params[i]
                 local mstats, aname = coder._stabilize_input_code(
-                    ctx, atype, "", aexp, arg)
+                    ctx, atype, astat, aexp, arg, amark)
                 table.insert(stats, mstats)
                 if callee_vararg and i > nfixed then
                     table.insert(vargexps, aname)
@@ -1788,6 +2124,7 @@ function codevaluecall(ctx, node)
             else
                 -- Positional Titan surplus is effect-only.  Keep the lexical
                 -- expression exactly once without adding it to the callable ABI.
+                table.insert(stats, astat)
                 table.insert(stats, "(void)(" .. aexp .. ");")
             end
         end
@@ -1803,16 +2140,33 @@ function codevaluecall(ctx, node)
         table.insert(stats, rdecl)
         abinames[i] = rname
     end
+    local sources = node._result_sources or {}
+    local abi_refcount = {}
+    for i = 1, nresults do
+        local source = sources[i] or { kind = "fixed", index = i }
+        if source.kind == "fixed" then
+            abi_refcount[source.index] = (abi_refcount[source.index] or 0) + 1
+        end
+    end
+    local abi_reused = {}
     local visnames, visslots = {}, {}
     for i, rtype in ipairs(visible_types) do
-        local rdecl, rname = newtmp(ctx, rtype)
-        table.insert(stats, rdecl)
-        visnames[i] = rname
+        local source = sources[i] or { kind = "fixed", index = i }
+        if source.kind == "fixed"
+           and abi_refcount[source.index] == 1
+           and abinames[source.index]
+           and types.equals(rtype, node._types[source.index]) then
+            visnames[i] = abinames[source.index]
+            abi_reused[source.index] = true
+        else
+            local rdecl, rname = newtmp(ctx, rtype)
+            table.insert(stats, rdecl)
+            visnames[i] = rname
+        end
         if types.is_gc(rtype) then
             visslots[i] = slotat(reserveslot(ctx))
         end
     end
-
     -- Build the backing struct (`_varargs`, `_start`) when the callee is variadic
     -- and its arguments are a static list (a trailing `...` selects `inputrun`).
     -- The two struct C exprs go into `vargca` (consumed by `fastargs`); the setup
@@ -1858,12 +2212,13 @@ function codevaluecall(ctx, node)
     end
 
     local fastprojections = {}
-    local sources = node._result_sources or {}
     for i, name in ipairs(visnames) do
         local source = sources[i] or { kind = "fixed", index = i }
         if source.kind == "fixed" then
-            table.insert(fastprojections,
-                name .. " = " .. assert(abinames[source.index]) .. ";")
+            local abiname = assert(abinames[source.index])
+            if name ~= abiname then
+                table.insert(fastprojections, name .. " = " .. abiname .. ";")
+            end
         else
             assert(source.kind == "flex" and flexrun)
             table.insert(fastprojections, render([[
@@ -1881,21 +2236,115 @@ function codevaluecall(ctx, node)
             }))
         end
     end
-    -- ABI holders are assigned only by the exact native branch. Mark even a
+    -- ABI holders are assigned only by the exact native branch. Mark any
     -- consumer-hidden holder used in that branch so discarded fixed results do
     -- not trigger -Wunused-but-set-variable, without reading uninitialized
     -- storage after the generic branch.
-    for _, name in ipairs(abinames) do
-        table.insert(fastprojections, "(void)" .. name .. ";")
+    for i, name in ipairs(abinames) do
+        if not abi_reused[i] then
+            table.insert(fastprojections, "(void)" .. name .. ";")
+        end
     end
     if flexrun and flexrun.isopen then
         table.insert(fastprojections, coder._anchor_result_run(flexrun))
         node._coder_result_run = flexrun
     end
+    -- 4b. generic path: outline fixed-arity non-variadic non-open value calls
+    -- into deduplicated TITAN_NOINLINE cold helpers when eligible; otherwise
+    -- emit the inline generic path below.
+    local vcslow_name
+    if not callee_vararg and not dots_tail and not inputrun and not inputvarg
+       and not flexrun and not node._open_results
+       and npassed == nfixed and #argnames == nfixed and #argtypes == nfixed then
+        local strict_plans = nresults > 0
+            and assert(node._strict_result_guard_plans,
+                "generic call lacks checker strict result guards") or {}
+        local lua_plans = nresults > 0
+            and assert(node._lua_result_dynamic_plans,
+                "generic call lacks checker dynamic result plans") or {}
+        local ok_plans = true
+        for i = 1, nresults do
+            if strict_plans[i] == nil or lua_plans[i] == nil then
+                ok_plans = false
+                break
+            end
+        end
+        if ok_plans then
+            vcslow_name = get_or_create_vcslow(
+                ctx.tlcontext, argtypes, visible_types, strict_plans, lua_plans)
+        end
+    end
 
-    -- 4b. generic path: box function + args and call through the Lua stack. For a
-    -- variadic callee, push every fixed and surplus static arg, then (when
-    -- forwarding) each `...` element one by one; the callee's genluaentry reads
+    if vcslow_name then
+        local anchors = {}
+        for i, rtype in ipairs(visible_types) do
+            if visslots[i] then
+                table.insert(anchors, setslot(rtype, visslots[i], visnames[i]))
+            end
+        end
+        local call_args = { "L", "_mod", "_vc_callee", "&" .. fname }
+        for i = 1, #argnames do
+            table.insert(call_args, argnames[i])
+        end
+        for i = 2, nresults do
+            table.insert(call_args, "&" .. visnames[i])
+        end
+        table.insert(call_args, coder._loc_file_expr(node.loc))
+        table.insert(call_args, coder._loc_line_expr(node.loc))
+        table.insert(call_args, coder._loc_col_expr(node.loc))
+        local slowcall_helper = vcslow_name .. "("
+            .. table.concat(call_args, ", ") .. ");"
+        if nresults >= 1 then
+            slowcall_helper = visnames[1] .. " = " .. slowcall_helper
+        end
+        table.insert(stats, render([[
+        {
+        CClosure *_vc_callee =
+            ttisCclosure(&$FNAME) ? clCvalue(&$FNAME) : NULL;
+        if (TITAN_LIKELY(_vc_callee != NULL
+                && _vc_callee->nupvalues >= 5
+                && pvalueraw(valraw(&_vc_callee->upvalue[1]))
+                    == $FUNCTAG)) {
+            Udata *_vc_mod = uvalue(&_vc_callee->upvalue[0]);
+            $FPTYPEDEF;
+            $FPTYPE _vc_fp = titan_cast_func($FPTYPE,
+                pvalue(&_vc_callee->upvalue[2]));
+            $LINEDIR
+            $FASTCALL
+            $FASTPROJECTIONS
+        } else {
+            $LINEDIR
+            $SLOWCALL_HELPER
+        }
+        _base = restorestack(L, _base_off);
+        $ANCHORS
+        }
+        ]], {
+            FNAME = fname,
+            FUNCTAG = function_type_tag(ctx.tlcontext, ftype),
+            FPTYPEDEF = "typedef " .. function_sig(fptype, ftype, true),
+            FPTYPE = fptype,
+            LINEDIR = emitline(node),
+            FASTCALL = fastcall,
+            FASTPROJECTIONS = table.concat(fastprojections, "\n"),
+            SLOWCALL_HELPER = slowcall_helper,
+            ANCHORS = table.concat(anchors, "\n"),
+        }))
+        if nresults >= 2 then
+            node._extras = node._extras or {}
+            for i = 2, nresults do
+                node._extras[i] = visnames[i]
+            end
+        end
+        local cstats = table.concat(stats, "\n")
+        if nresults == 0 then
+            return cstats, "((void)0)"
+        else
+            return cstats, visnames[1]
+        end
+    end
+
+    -- Inline generic path (variadic / open-result / flex-result / fallback):
     -- `nfixed` fixed params and the rest as vararg, coercing each.
     local argpushes = {}
     local pushfixed = callee_vararg and nfixed or npassed
@@ -2163,7 +2612,7 @@ function codevaluecall(ctx, node)
             $LINEDIR
             $FASTCALL
             $FASTPROJECTIONS
-            _base = restorestack(L, _base_off);
+            $FASTREBASE
             $FASTINPUTCLEANUP
         } else {
             int _vc_is_titan =
@@ -2213,6 +2662,7 @@ function codevaluecall(ctx, node)
         LINEDIR = emitline(node),
         FASTCALL = fastcall,
         FASTPROJECTIONS = table.concat(fastprojections, "\n"),
+        FASTREBASE = inputvarg and "_base = restorestack(L, _base_off);" or "",
         FASTINPUTCLEANUP = coder._cleanup_result_run(inputvarg),
         NPUSH = c_integer_literal(npushfixed) .. npush_dynamic,
         STRICTPUSHES = table.concat(strict_pushes, "\n"),
@@ -2260,6 +2710,7 @@ local function code_keep_alive(ctx, node)
             exps = args,
         }, coder._stabilize_input_code)
     end
+    ctx.pin_stmt_slots = true
     table.insert(stats, "(void)(" .. assert(names[1]) .. ");")
     return table.concat(stats, "\n"), "((void)0)"
 end
@@ -2555,18 +3006,36 @@ local function lower_call(ctx, node)
 
     local visible = node._visible_types or node._types
     local sources = node._result_sources or {}
+    local abi_refcount = {}
+    for i = 1, #visible do
+        local source = sources[i] or { kind = "fixed", index = i }
+        if source.kind == "fixed" then
+            abi_refcount[source.index] = (abi_refcount[source.index] or 0) + 1
+        end
+    end
     local visnames, visslots, projections = {}, {}, {}
     for i, typ in ipairs(visible) do
-        local decl, name = newtmp(ctx, typ)
-        table.insert(castats, decl)
+        local source = sources[i] or { kind = "fixed", index = i }
+        local name
+        if source.kind == "fixed"
+           and abi_refcount[source.index] == 1
+           and abinames[source.index]
+           and types.equals(typ, node._types[source.index]) then
+            name = abinames[source.index]
+        else
+            local decl
+            decl, name = newtmp(ctx, typ)
+            table.insert(castats, decl)
+        end
         visnames[i] = name
         if types.is_gc(typ) then
             visslots[i] = slotat(reserveslot(ctx))
         end
-        local source = sources[i] or { kind = "fixed", index = i }
         if source.kind == "fixed" then
-            table.insert(projections,
-                name .. " = " .. assert(abinames[source.index]) .. ";")
+            local abiname = assert(abinames[source.index])
+            if name ~= abiname then
+                table.insert(projections, name .. " = " .. abiname .. ";")
+            end
         else
             assert(source.kind == "flex" and flexrun)
             table.insert(projections, render([[
@@ -2584,7 +3053,6 @@ local function lower_call(ctx, node)
             }))
         end
     end
-
     local anchors = {}
     for i, typ in ipairs(visible) do
         if visslots[i] then

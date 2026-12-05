@@ -161,15 +161,16 @@ the exported entry or boxing the argument into `value`:
    marked calls to `code_keep_alive`, which evaluates arguments through the
    ordinary native-call input helpers (`named_ordered_call_args` or
    `coder._codeadjustedfixed` with `coder._stabilize_input_code`), preserving
-   positional, named, surplus, and raising-argument order. It then emits
-   `(void)(<name>);` and yields `((void)0)`. Unboxed locals and parameters
-   already root their values in the frame (`has_stable_root`), and referencing
-   them keeps them live through the call point under optimizing C compilers;
-   any other GC-bearing argument (such as a boxed local, module variable, or
-   record field read that reentrant code could overwrite) is stabilized in a
-   borrowed frame slot until the enclosing block exits
+   positional, named, surplus, and raising-argument order. It then pins the
+   statement's slot depth (`ctx.pin_stmt_slots = true`) so statement-scoped
+   temporary reuse cannot reclaim its borrowed slot, emits `(void)(<name>);`,
+   and yields `((void)0)`. Unboxed locals and parameters already root their
+   values in the frame (`has_stable_root`), and referencing them keeps them
+   live through the call point under optimizing C compilers; any other
+   GC-bearing argument (such as a boxed local, module variable, or record field
+   read that reentrant code could overwrite) is stabilized in a borrowed frame
+   slot until the enclosing block exits
    ([home roots and borrowed copies](values-and-gc.md#2-home-roots-shadow-slots-and-borrowed-c-copies)).
-
 In the standard library, `titan/uv` (`stream_owners.titan`, `udp.titan`, and
 `uv.native.titan`) pairs `const` bindings with `gc.keep_alive` after callback
 delivery so retired request buffers and strings stay rooted across reentrant
