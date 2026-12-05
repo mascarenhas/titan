@@ -280,6 +280,16 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
     assert(type(split_threshold) == "number" and split_threshold >= 0
         and split_threshold % 1 == 0,
         "coder.generate split_threshold must be a nonnegative integer")
+    local function checked_pool_limit(key, default_max)
+        local value = options[key]
+        if value == nil then return default_max end
+        assert(math.type(value) == "integer" and value >= 0 and value <= default_max,
+            string.format("coder.generate %s must be an integer in [0, %d]", key, default_max))
+        return value
+    end
+    local string_pool_max_literal_bytes = checked_pool_limit("string_pool_max_literal_bytes", 1024)
+    local string_pool_max_total_bytes = checked_pool_limit("string_pool_max_total_bytes", 65536)
+    local string_pool_max_literals = checked_pool_limit("string_pool_max_literals", 2048)
     coder.prepare_coverage(ast, coder._coverage_source_regions or
         options.coverage_backend ~= nil)
     assert(type(abi) == "string" and abi ~= "",
@@ -344,6 +354,15 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
         demanded_local_funcs = {},
         demanded_local_statics = {},
         demanded_local_methods = {},
+        vcslow_map = {},
+        vcslow_list = {},
+        disable_string_pool = options.disable_string_pool == true,
+        string_pool_max_literal_bytes = string_pool_max_literal_bytes,
+        string_pool_max_total_bytes = string_pool_max_total_bytes,
+        string_pool_max_literals = string_pool_max_literals,
+        string_constant_slots = {},
+        string_constant_list = {},
+        string_pool_bytes = 0,
         upvalue = 0
     }
 
@@ -777,6 +796,11 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
             end
         end
     end
+
+    -- Emit deduplicated cold-path value-call helpers after all native bodies,
+    -- lambdas, and sealed local wrappers so every nominal/owned-C metatable
+    -- slot they reference is registered before module init finalization.
+    coder._emit_vcslow_helpers(tlcontext, sigs, emit_item)
 
     -- Capture reconstruction can introduce ordinary type identities and
     -- conversion helpers, so emit it before the dependency/writer fixpoints.
@@ -1342,9 +1366,49 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
         }))
     end
 
-    assert(tlcontext.upvalue <= 0xFFFF,
+    local max_uv = options.max_module_upvalues or 0xFFFF
+    assert(type(max_uv) == "number" and max_uv >= 1 and max_uv <= 0xFFFF
+        and max_uv % 1 == 0,
+        "coder.generate max_module_upvalues must be an integer in 1..65535")
+    assert(tlcontext.upvalue <= max_uv,
         ("module '%s' requires %d module-state slots; Lua supports at most %d")
-        :format(modname, tlcontext.upvalue, 0xFFFF))
+        :format(modname, tlcontext.upvalue, max_uv))
+    local initstringconsts = ""
+    if #tlcontext.string_constant_list > 0 then
+        if tlcontext.upvalue >= max_uv then
+            local retry_options = {}
+            for k, v in pairs(options) do retry_options[k] = v end
+            retry_options.disable_string_pool = true
+            return coder.generate(modname, ast, static_deps, abi,
+                emit_line_directives, retry_options)
+        end
+        local pool_slot = nextupvalue(tlcontext)
+        tlcontext.native_fields["string_pool"] = "UValue *string_pool;"
+        local consts_name = coder._private_symbol(modname, "string_consts")
+        coder._record_private_symbol(tlcontext, consts_name,
+            "module string constant pool table")
+        local entries = {}
+        for _, str in ipairs(tlcontext.string_constant_list) do
+            entries[#entries + 1] = "  { " .. tostring(#str) .. "u, "
+                .. c_string_literal(str) .. " },"
+        end
+        emit_item("pinned", definitionline() .. render([[
+static const TitanStringConst $NAME[] = {
+$ENTRIES
+};
+]], {
+            NAME = consts_name,
+            ENTRIES = table.concat(entries, "\n"),
+        }))
+        initstringconsts = render([[
+            $FIELD = titan_init_string_pool(L, _mod, $SLOT, $NAME, $COUNT);
+        ]], {
+            FIELD = coder._module_native_ref(tlcontext, "string_pool"),
+            SLOT = c_integer_literal(pool_slot),
+            NAME = consts_name,
+            COUNT = tostring(#tlcontext.string_constant_list) .. "u",
+        })
+    end
     if tlcontext.browser_trace then
         for _, node in ipairs(ast) do
             if not node._ignore and node._tag == "Ast.TopLevelImport" and node.modname == "titan.lua" then
@@ -1379,6 +1443,7 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
         INITMODULES = table.concat(initmods, "\n"),
         LOADMODULES1 = table.concat(loadmods, "\n"),
         LOADGLOBALS = table.concat(loadglobals, "\n"),
+        INITSTRINGCONSTS = initstringconsts,
         INITFUNCTAGS = table.concat(initfunctags, "\n"),
         INITPAIRS = table.concat(interface_pair_inits, "\n"),
         INITARRAYWRITERS = table.concat(array_writer_inits, "\n"),

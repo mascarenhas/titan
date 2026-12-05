@@ -98,6 +98,7 @@ ${DEFLINE}Udata *$INITNAME(lua_State *L) {
         $LOADMODULES1
         $INITMODULES
         $LOADGLOBALS
+        $INITSTRINGCONSTS
         lua_setfield(L, LUA_REGISTRYINDEX, $MODNAMESTR);
         $INITRECORDS
         $INITFUNCTAGS

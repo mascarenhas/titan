@@ -132,7 +132,7 @@ function codeimmediatecall(ctx, node)
     end
     local fields = { "rettypes", "flexrettype", "flexwant", "varargs",
         "inline_return", "finally_stack", "loopstack", "entry_try",
-        "catch_error_decl", "catch_traceback_decl" }
+        "catch_error_decl", "catch_traceback_decl", "pin_stmt_slots" }
     local saved = {}
     for _, field in ipairs(fields) do saved[field] = ctx[field] end
     ctx.rettypes, ctx.flexrettype = ftype.rettypes, ftype.flexrettype
@@ -140,6 +140,7 @@ function codeimmediatecall(ctx, node)
     ctx.inline_return = destination
     ctx.finally_stack, ctx.loopstack = {}, {}
     ctx.entry_try, ctx.catch_error_decl, ctx.catch_traceback_decl = nil, nil, nil
+    ctx.pin_stmt_slots = false
     for i, param in ipairs(fixed_params(lambda.params)) do
         table.insert(body, coder._codeinitializeddecl(
             ctx, param, "", assert(arguments[i])))

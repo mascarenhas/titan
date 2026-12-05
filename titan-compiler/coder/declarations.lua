@@ -1239,8 +1239,13 @@ function codefuncdec(tlcontext, node)
         local self = node._self
         self._cvar = "__self__"
         self._borrows_root = true
+        self._slot = nil
+        self._box = nil
+        self._box_slot = nil
+        self._spill_cvar = nil
         self._boxed = self._captured and self._assigned
-        if types.is_gc(self._type) and (self._assigned or self._needs_spill) then
+        if types.is_gc(self._type)
+           and (self._assigned or self._needs_spill or self._c_address_taken) then
             self._slot = newslot(ctx)
             -- anchor the incoming gc self before the box allocation (which can
             -- trigger GC), so a reassigned/captured self stays live
@@ -1255,8 +1260,13 @@ function codefuncdec(tlcontext, node)
     for _, param in ipairs(fixed_params(node.params)) do
         param._cvar = "_param_" .. param.name
         param._borrows_root = true
+        param._slot = nil
+        param._box = nil
+        param._box_slot = nil
+        param._spill_cvar = nil
         param._boxed = param._captured and param._assigned
-        if types.is_gc(param._type) and (param._assigned or param._needs_spill) then
+        if types.is_gc(param._type)
+           and (param._assigned or param._needs_spill or param._c_address_taken) then
             param._slot = newslot(ctx)
             -- anchor the incoming gc param in its own slot before the box
             -- allocation (which can trigger GC) — see codeboxparam
@@ -1848,8 +1858,13 @@ function codelambdadec(tlcontext, node)
     for _, param in ipairs(fixed_params(node.params)) do
         param._cvar = "_param_" .. param.name
         param._borrows_root = true
+        param._slot = nil
+        param._box = nil
+        param._box_slot = nil
+        param._spill_cvar = nil
         param._boxed = param._captured and param._assigned
-        if types.is_gc(param._type) and (param._assigned or param._needs_spill) then
+        if types.is_gc(param._type)
+           and (param._assigned or param._needs_spill or param._c_address_taken) then
             param._slot = newslot(ctx)
             table.insert(stats, setslot(param._type, param._slot, param._cvar))
         end

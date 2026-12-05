@@ -313,8 +313,9 @@ describe("native nominal storage", function()
             if node.name == "make" then body = node._body end
         end
         assert.truthy(body)
-        local _, allocations = body:gsub("luaS_newudata", "")
+        local _, allocations = body:gsub("titan_new_nominal_udata", "")
         assert.equal(1, allocations)
+        assert.falsy(body:find("luaS_newudata", 1, true))
         assert.falsy(body:find("_backing", 1, true))
         local ok, err = h.call("test", [[
             local a = test.NativeIntArray.make(4)

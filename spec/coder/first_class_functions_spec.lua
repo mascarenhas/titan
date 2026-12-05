@@ -49,23 +49,26 @@ describe("first-class function values (end-to-end)", function()
         assert.falsy(before:find("setobj2s(L", 1, true), before)
         assert.falsy(before:find("setsvalue(L", 1, true), before)
 
-        local fast = assert(body:find(
-            "/* fast path: exact function-type match", dispatch, true))
         local native = assert(body:find(
-            "_vc_fp(L, _vc_mod, _vc_callee, _tmp_", fast, true))
-        local strict = assert(body:find(
-            "/* Branded non-exact Titan closure", native, true))
-        local strict_callee = assert(body:find(
-            "setobj2s(L, L->top.p, &_tmp_", strict, true))
-        local strict_arg = assert(body:find(
-            "setsvalue(L, s2v(L->top.p), _tmp_", strict_callee, true))
-        local generic = assert(body:find(
-            "/* Genuine Lua/dynamic callable", strict_arg, true))
-        local generic_callee = assert(body:find(
-            "setobj2s(L, L->top.p, &_tmp_", generic, true))
-        local generic_arg = assert(body:find(
-            "setsvalue(L, s2v(L->top.p), _tmp_", generic_callee, true))
-        assert.is_true(fast < native and native < strict
+            "_vc_fp(L, _vc_mod, _vc_callee, _tmp_", dispatch, true))
+        local fallback = assert(body:find("} else {", native, true))
+        assert.truthy(body:find("_vcslow_1(L, _mod, _vc_callee,", fallback, true))
+        assert.falsy(body:sub(dispatch, fallback - 1):find("setobj2s(L", 1, true), body)
+        assert.falsy(body:sub(dispatch, fallback - 1):find("setsvalue(L", 1, true), body)
+
+        local vcslow = assert(csrc:match(
+            "TITAN_MODULE_PRIVATE TITAN_NOINLINE [^\n]-_vcslow_1%b()%s*(%b{})"))
+        local strict = assert(vcslow:find("if (_vc_is_titan)", 1, true))
+        local strict_callee = assert(vcslow:find(
+            "setobj2s(L, L->top.p, _vc_fn);", strict, true))
+        local strict_arg = assert(vcslow:find(
+            "setsvalue(L, s2v(L->top.p), _arg_1);", strict_callee, true))
+        local generic = assert(vcslow:find("} else {", strict_arg, true))
+        local generic_callee = assert(vcslow:find(
+            "setobj2s(L, L->top.p, _vc_fn);", generic, true))
+        local generic_arg = assert(vcslow:find(
+            "setsvalue(L, s2v(L->top.p), _arg_1);", generic_callee, true))
+        assert.is_true(dispatch < native and native < fallback
             and strict < strict_callee and strict_callee < strict_arg
             and strict_arg < generic and generic < generic_callee
             and generic_callee < generic_arg)

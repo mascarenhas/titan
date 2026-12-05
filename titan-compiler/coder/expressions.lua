@@ -314,6 +314,27 @@ function codevalue(ctx, node, target)
     elseif tag == "Ast.ExpFloat" then
         return "", util.c_float_literal(node.value)
     elseif tag == "Ast.ExpString" then
+        local tl = ctx and ctx.tlcontext
+        if tl and not tl.disable_string_pool then
+            local val = node.value
+            local idx = tl.string_constant_slots[val]
+            if idx == nil then
+                local vlen = #val
+                if vlen <= tl.string_pool_max_literal_bytes
+                   and #tl.string_constant_list < tl.string_pool_max_literals
+                   and tl.string_pool_bytes + vlen <= tl.string_pool_max_total_bytes then
+                    idx = #tl.string_constant_list
+                    tl.string_constant_slots[val] = idx
+                    tl.string_constant_list[idx + 1] = val
+                    tl.string_pool_bytes = tl.string_pool_bytes + vlen
+                end
+            end
+            if idx ~= nil then
+                return "", "tsvalue(&"
+                    .. coder._module_native_ref(ctx, "string_pool")
+                    .. "[" .. c_integer_literal(idx) .. "].uv)"
+            end
+        end
         return makestring(ctx, c_string_literal(node.value), target,
             tostring(#node.value))
     else

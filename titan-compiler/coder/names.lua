@@ -110,6 +110,22 @@ function emitline(node)
         .. util.c_line_filename(loc.filename) .. "\n"
 end
 
+-- Runtime error location expressions. Shared cold helpers pass C variables via
+-- `loc._c_file` / `_c_line` / `_c_col` while ordinary call sites embed literal
+-- coordinates. Because synthetic dynamic locations omit `.filename` and `.line`,
+-- `emitline` naturally emits nothing inside shared helpers.
+function coder._loc_file_expr(loc)
+    return (loc and loc._c_file) or c_string_literal(loc.filename)
+end
+
+function coder._loc_line_expr(loc)
+    return (loc and loc._c_line) or c_integer_literal(loc.line)
+end
+
+function coder._loc_col_expr(loc)
+    return (loc and loc._c_col) or c_integer_literal(loc.col)
+end
+
 -- The two flags that decide whether point stamps and scoped coverage markers
 -- are emitted. `coder.generate` derives them from its own options; every
 -- out-of-band render (foreign and checking headers, which happen before C

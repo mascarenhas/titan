@@ -923,4 +923,19 @@ TITAN_RUNTIME_FUNC void titan_transfer_restore_adapter(lua_State *L,
                                                        void *native,
                                                        lua_CFunction strict);
 
+/* Single-owner per-module string-literal pool and compact direct nominal
+** construction helpers used by generated native module C. */
+typedef struct TitanStringConst {
+  size_t len;
+  const char *data;
+} TitanStringConst;
+
+TITAN_RUNTIME_FUNC UValue *titan_init_string_pool(
+    lua_State *L, Udata *mod, int slot,
+    const TitanStringConst *consts, size_t count);
+
+TITAN_RUNTIME_FUNC Udata *titan_new_nominal_udata(
+    lua_State *L, size_t size, unsigned short nuv, Table *metatable,
+    ptrdiff_t base_off, int slot_depth, int union_tag);
+
 #endif

@@ -122,8 +122,8 @@ describe("gc.keep_alive intrinsic", function()
                                      "setobj", "luaC_checkGC", "_base_off" }) do
             assert.falsy(contains(direct, forbidden), forbidden .. "\n" .. direct)
         end
-        assert.equal(6, count(direct, "(void)(_tmp_"), direct)
-
+        assert.equal(5, count(direct, "(void)(_tmp_"), direct)
+        assert.equal(1, count(direct, "(void)(42);"), direct)
         -- A field read is re-read from a home other code can overwrite, so
         -- the intrinsic roots it in one borrowed frame slot without a call.
         local field = native_body(csrc, "rooted_field")
@@ -408,5 +408,47 @@ typedef int (*keep_alive_compare)(const void *, const void *);
         end)
         os.remove(header)
         assert.truthy(completed, failure)
+    end)
+
+    it("pins its borrowed slot across subsequent churning statements until block exit", function()
+        build([[
+            local gc = import "gc"
+
+            record Box
+                text: string
+            end
+
+            record Owner
+                slot: Box?
+            end
+
+            function hold_across_churn(owner: Owner, check: function (): boolean): boolean
+                gc.keep_alive(owner.slot)
+                owner.slot = nil
+                local total = 0
+                for i = 1, 16 do
+                    local t = { Box.new("c" .. i) }
+                    total = total + #t
+                end
+                gc.collect()
+                gc.collect()
+                return check() and total == 16
+            end
+        ]])
+        local ok, err = h.call("test", [[
+            local weak = setmetatable({}, { __mode = "v" })
+            local b = test.Box.new("payload")
+            weak[1] = b
+            local owner = test.Owner.new(b)
+            b = nil
+            local alive = test.hold_across_churn(owner, function()
+                return weak[1] ~= nil
+            end)
+            assert(alive, "gc.keep_alive slot was overwritten by statement-level slot reuse")
+            collectgarbage("collect")
+            collectgarbage("collect")
+            assert(weak[1] == nil, "gc.keep_alive leaked past block exit")
+        ]])
+        assert.truthy(ok, err)
     end)
 end)

@@ -82,9 +82,9 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
         ]], {
             EXP = exp,
             VAR = cvar,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROWFLOAT = codethrow(loc, "%s:%d:%d: type error, number '%f' has no integer representation", { "$FILE", "$LINE", "$COL", "_v" }),
             THROWINTEGER = codethrow(loc, "%s:%d:%d: type error, expected integer but found %s", { "$FILE", "$LINE", "$COL", "lua_typename(L, ttype($EXP))" })
         })
@@ -100,9 +100,9 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
         ]], {
             EXP = exp,
             VAR = cvar,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROW = codethrow(loc, "%s:%d:%d: type error, expected float but found %s", { "$FILE", "$LINE", "$COL", "lua_typename(L, ttype($EXP))" })
         })
     elseif typ._tag == "Type.Boolean" then
@@ -144,9 +144,9 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
             EXP = exp,
             VAR = cvar,
             CT = coder._render_c_type_name(typ),
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROW = codethrow(loc, "%s:%d:%d: type error, expected C userdata pointer but found %s", { "$FILE", "$LINE", "$COL", "lua_typename(L, ttype($EXP))" })
         })
     elseif typ._tag == "Type.CPointer" or
@@ -163,9 +163,9 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
             EXP = exp,
             VAR = cvar,
             CT = coder._render_c_type_name(typ),
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROW = codethrow(loc, "%s:%d:%d: type error, expected C pointer but found %s", { "$FILE", "$LINE", "$COL", "lua_typename(L, ttype($EXP))" })
         })
     elseif typ._tag == "Type.COwned" then
@@ -180,9 +180,9 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
             EXP = exp,
             VAR = cvar,
             META = coder._owned_c_metatable_expr(ctx, typ),
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROW = codethrow(loc, "%s:%d:%d: type error, expected %s but found %s", {
                 "$FILE", "$LINE", "$COL",
                 c_string_literal(types.tostring(typ)),
@@ -209,9 +209,9 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
                 MUTABLE_META = array_metatable_kind(ctx, false),
                 CONST_META = array_metatable_kind(ctx, true),
                 VAR = cvar,
-                FILE = c_string_literal(loc.filename),
-                LINE = c_integer_literal(loc.line),
-                COL = c_integer_literal(loc.col),
+                FILE = coder._loc_file_expr(loc),
+                LINE = coder._loc_line_expr(loc),
+                COL = coder._loc_col_expr(loc),
                 THROW = codethrow(loc,
                     "%s:%d:%d: type error, expected array but found %s",
                     { "$FILE", "$LINE", "$COL",
@@ -231,9 +231,9 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
             EXP = exp,
             META = array_metatable(ctx, typ),
             VAR = cvar,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROW = codethrow(loc,
                 "%s:%d:%d: type error, expected array but found %s",
                 { "$FILE", "$LINE", "$COL",
@@ -289,9 +289,9 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
         local metatable = coder._nominal_metatable_expr(ctx, typ)
         local common = {
             MT = metatable,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             EXP = exp,
             VAR = cvar,
             NAME = types.tostring(typ),
@@ -374,9 +374,9 @@ function checkandget(ctx, typ --[[:table]], cvar --[[:string]], exp --[[:string]
         TAG = c_string_literal(tag),
         PREDICATE = 'ttis'..tag,
         GETSLOT = getslot(typ, cvar, exp),
-        FILE = c_string_literal(loc.filename),
-        LINE = c_integer_literal(loc.line),
-        COL = c_integer_literal(loc.col),
+        FILE = coder._loc_file_expr(loc),
+        LINE = coder._loc_line_expr(loc),
+        COL = coder._loc_col_expr(loc),
         THROW = codethrow(loc, "%s:%d:%d: type error, expected %s but found %s", { "$FILE", "$LINE", "$COL", "$TAG", "lua_typename(L, ttype($EXP))" })
     })
 end
@@ -727,9 +727,9 @@ function coder._dynamiccheckandget(
             $THROW
         ]], {
             EXP = exp,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             TYPE = c_string_literal(types.tostring(typ)),
             THROW = codethrow(loc,
                 "%s:%d:%d: type error, dynamic coercion to %s is unavailable",
@@ -1754,9 +1754,9 @@ function coder._strictcheckandget(
             $THROW
         ]], {
             EXP = exp,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             TYPE = c_string_literal(types.tostring(typ)),
             THROW = codethrow(loc,
                 "%s:%d:%d: type error, strict observation of %s is unavailable",
@@ -1775,9 +1775,9 @@ function coder._strictcheckandget(
         ]], {
             EXP = exp,
             VAR = cvar,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROW = codethrow(loc,
                 "%s:%d:%d: type error, expected integer tag but found %s",
                 { "$FILE", "$LINE", "$COL",
@@ -1793,9 +1793,9 @@ function coder._strictcheckandget(
         ]], {
             EXP = exp,
             VAR = cvar,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROW = codethrow(loc,
                 "%s:%d:%d: type error, expected float tag but found %s",
                 { "$FILE", "$LINE", "$COL",
@@ -1811,9 +1811,9 @@ function coder._strictcheckandget(
         ]], {
             EXP = exp,
             VAR = cvar,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROW = codethrow(loc,
                 "%s:%d:%d: type error, expected boolean tag but found %s",
                 { "$FILE", "$LINE", "$COL",
@@ -1921,9 +1921,9 @@ function coder._strictcheckandgetmixed(
                 MUTABLE_META = array_metatable_kind(ctx, false),
                 CONST_META = array_metatable_kind(ctx, true),
                 VAR = cvar,
-                FILE = c_string_literal(loc.filename),
-                LINE = c_integer_literal(loc.line),
-                COL = c_integer_literal(loc.col),
+                FILE = coder._loc_file_expr(loc),
+                LINE = coder._loc_line_expr(loc),
+                COL = coder._loc_col_expr(loc),
                 THROW = codethrow(loc,
                     "%s:%d:%d: type error, expected array but found %s",
                     { "$FILE", "$LINE", "$COL",
@@ -1950,9 +1950,9 @@ function coder._strictcheckandgetmixed(
             EXP = exp,
             META = array_metatable(ctx, typ),
             VAR = cvar,
-            FILE = c_string_literal(loc.filename),
-            LINE = c_integer_literal(loc.line),
-            COL = c_integer_literal(loc.col),
+            FILE = coder._loc_file_expr(loc),
+            LINE = coder._loc_line_expr(loc),
+            COL = coder._loc_col_expr(loc),
             THROW = codethrow(loc,
                 "%s:%d:%d: type error, expected array but found %s",
                 { "$FILE", "$LINE", "$COL",

@@ -38,30 +38,34 @@ describe("contextual calls through value (code generation)", function()
             end
         ]])
 
-            local exact = assert(generated:find(
+            local invoke_body = assert(generated:match(
+                "test_\\u2133_invoke_titan%b()%s*(%b{})"))
+            local exact = assert(invoke_body:find(
                 "if (TITAN_LIKELY(_vc_callee != NULL", 1, true))
-            local static_tag = assert(generated:find(
+            local static_tag = assert(invoke_body:find(
                 "pvalueraw(valraw(&_vc_callee->upvalue[1]))", exact, true))
-            local fallback = assert(generated:find(
+            local fallback = assert(invoke_body:find(
                 "} else {", static_tag, true))
-            local brand = assert(generated:find(
-                "pvalueraw(valraw(&_vc_callee->upvalue[3]))",
-                fallback, true))
-            local strict_dispatch = assert(generated:find(
-                "if (_vc_is_titan)", brand, true))
             assert.is_true(exact < static_tag)
             assert.is_true(static_tag < fallback)
-            assert.is_true(fallback < brand)
-            assert.is_true(brand < strict_dispatch)
 
-            local exact_segment = generated:sub(exact, fallback - 1)
+            local exact_segment = invoke_body:sub(exact, fallback - 1)
             assert.truthy(exact_segment:find(
                 "_vc_callee->nupvalues >= 5", 1, true))
             assert.is_nil(exact_segment:find("ttislightuserdata", 1, true))
             assert.is_nil(exact_segment:find("ttisfulluserdata", 1, true))
             assert.is_nil(exact_segment:find("ttislcf", 1, true))
 
-            local classifier = generated:sub(fallback, strict_dispatch - 1)
+            assert.truthy(invoke_body:find("_vcslow_1(L, _mod, _vc_callee,", fallback, true))
+            local vcslow_body = assert(generated:match(
+                "TITAN_MODULE_PRIVATE TITAN_NOINLINE [^\n]-_vcslow_1%b()%s*(%b{})"))
+            local brand = assert(vcslow_body:find(
+                "pvalueraw(valraw(&_vc_callee->upvalue[3]))", 1, true))
+            local strict_dispatch = assert(vcslow_body:find(
+                "if (_vc_is_titan)", brand, true))
+            assert.is_true(brand < strict_dispatch)
+
+            local classifier = vcslow_body:sub(1, strict_dispatch - 1)
             assert.truthy(classifier:find(
                 "_vc_callee->nupvalues >= 5", 1, true))
             assert.truthy(classifier:find(
@@ -487,11 +491,14 @@ describe("contextual calls through value (code generation)", function()
             local csrc = generate(source)
             local _, finite_calls = csrc:gsub(
                 "luaD_callnoyield%(L, restorestack%(L, _vc_func%), 1%);", "")
-            assert.equal(6, finite_calls)
+            -- All three fixed-arity () -> integer sinks share one vcslow helper
+            -- (one strict + one Lua luaD_callnoyield(..., 1)), with zero LUA_MULTRET.
+            assert.equal(2, finite_calls)
+            local _, vcslow_calls = csrc:gsub("_vcslow_1%(L, _mod, _vc_callee,", "")
+            assert.equal(3, vcslow_calls)
             assert.not_match(
                 "luaD_callnoyield%(L, restorestack%(L, _vc_func%), LUA_MULTRET%)",
                 csrc)
-
             run_coder(source, [[
             local function check(f, expected)
                 local xs = test.array_sink(f)

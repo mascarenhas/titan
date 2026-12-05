@@ -6,6 +6,7 @@
  * through ordinary API calls. No Lua stack metadata or Task slots are changed. */
 #include "thread_retirement_fault_api.h"
 #include "uv.h"
+#include "titan.h"
 #include "lstate.h"
 #include "lobject.h"
 #include "lstring.h"
@@ -21,6 +22,8 @@ int __real_uv_thread_create(uv_thread_t *, uv_thread_cb, void *);
 int __real_uv_thread_join(uv_thread_t *);
 int __real_luaD_growstack(lua_State *, int, int);
 Udata *__real_luaS_newudata(lua_State *, size_t, unsigned short);
+Udata *__real_titan_new_nominal_udata(
+    lua_State *, size_t, unsigned short, Table *, ptrdiff_t, int, int);
 CClosure *__real_luaF_newCclosure(lua_State *, int);
 void __real_luaH_set(lua_State *, Table *, const TValue *, TValue *);
 void *__real_malloc(size_t);
@@ -93,6 +96,7 @@ typedef struct thread_fault_domain {
   int listener_probe;
   void *listener_return_caller;
   void *listener_registration_caller;
+  Table *listener_registration_metatable;
   int listener_return_armed;
   int listener_registration_armed;
   int listener_return_failures;
@@ -369,19 +373,10 @@ CClosure *__wrap_luaF_newCclosure(lua_State *thread, int upvalues) {
 Udata *__wrap_luaS_newudata(lua_State *thread, size_t size, unsigned short values) {
   thread_fault_domain *state = domain;
   Udata *result;
-  void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
   int host = state && on_host(state) && G(thread) == state->host_global;
-  int registration = host && state->listener_registration_armed &&
-    caller == state->listener_registration_caller;
-  if (host && state->listener_probe)
-    state->listener_registration_caller = caller;
-  if (!host || (!state->userdata_armed && !registration))
+  if (!host || !state->userdata_armed)
     return __real_luaS_newudata(thread, size, values);
   state->userdata_armed = 0;
-  if (registration) {
-    state->listener_registration_armed = 0;
-    state->listener_registration_failures++;
-  }
   state->userdata_entry++;
   state->userdata_size = 0;
   /* Normal first try plus Lua's emergency-collection retry. This is a scoped
@@ -393,10 +388,50 @@ Udata *__wrap_luaS_newudata(lua_State *thread, size_t size, unsigned short value
   return result;
 }
 
+Udata *__wrap_titan_new_nominal_udata(
+    lua_State *thread, size_t size, unsigned short values,
+    Table *metatable, ptrdiff_t base_off, int slot_depth, int union_tag) {
+  thread_fault_domain *state = domain;
+  Udata *result;
+  void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
+  int host = state && on_host(state) && G(thread) == state->host_global;
+  int registration = host && state->listener_registration_armed &&
+    caller == state->listener_registration_caller &&
+    metatable == state->listener_registration_metatable;
+  if (host && state->listener_probe) {
+    state->listener_registration_caller = caller;
+    state->listener_registration_metatable = metatable;
+  }
+  if (!registration)
+    return __real_titan_new_nominal_udata(
+        thread, size, values, metatable, base_off, slot_depth, union_tag);
+  state->listener_registration_armed = 0;
+  state->listener_registration_failures++;
+  state->userdata_entry++;
+  state->userdata_size = 0;
+  install_allocator(state, thread, 2);
+  result = __real_titan_new_nominal_udata(
+      thread, size, values, metatable, base_off, slot_depth, union_tag);
+  restore_allocator(state);
+  state->allocator_budget = 0;
+  return result;
+}
+
 
 int titan_thread_fault_init(lua_State *thread) {
   thread_fault_domain *state;
   int initialized = 0;
+  {
+    Udata *(*check_decl)(lua_State *, size_t, unsigned short, Table *, ptrdiff_t, int, int) =
+        titan_new_nominal_udata;
+    Udata *(*check_real)(lua_State *, size_t, unsigned short, Table *, ptrdiff_t, int, int) =
+        __real_titan_new_nominal_udata;
+    Udata *(*check_wrap)(lua_State *, size_t, unsigned short, Table *, ptrdiff_t, int, int) =
+        __wrap_titan_new_nominal_udata;
+    (void)check_decl;
+    (void)check_real;
+    (void)check_wrap;
+  }
   if (domain) return 0;
   state = calloc(1, sizeof(*state));
   if (!state) return 0;
@@ -592,18 +627,22 @@ int titan_thread_fault_retire(void *context) {
 void titan_thread_fault_begin_listener_probe(void) {
   domain->listener_return_caller = NULL;
   domain->listener_registration_caller = NULL;
+  domain->listener_registration_metatable = NULL;
   domain->listener_probe = 1;
 }
 int titan_thread_fault_finish_listener_probe(void) {
   domain->listener_probe = 0;
   return domain->listener_return_caller != NULL &&
-    domain->listener_registration_caller != NULL;
+    domain->listener_registration_caller != NULL &&
+    domain->listener_registration_metatable != NULL;
 }
 void titan_thread_fault_arm_listener_return_oom(void) {
   domain->listener_return_armed = domain->listener_return_caller != NULL;
 }
 void titan_thread_fault_arm_listener_registration_oom(void) {
-  domain->listener_registration_armed = domain->listener_registration_caller != NULL;
+  domain->listener_registration_armed =
+    domain->listener_registration_caller != NULL &&
+    domain->listener_registration_metatable != NULL;
 }
 
 void titan_thread_fault_begin_map_probe(void) {

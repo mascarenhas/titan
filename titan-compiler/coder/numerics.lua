@@ -298,9 +298,9 @@ function coder._numeric_range_throw(loc, source_type, target_type)
     return codethrow(loc,
         "%s:%d:%d: type error, numeric value is outside the range of %s",
         {
-            c_string_literal(loc.filename),
-            c_integer_literal(loc.line),
-            c_integer_literal(loc.col),
+            coder._loc_file_expr(loc),
+            coder._loc_line_expr(loc),
+            coder._loc_col_expr(loc),
             c_string_literal(types.tostring(target_type)),
         })
 end
@@ -442,9 +442,9 @@ function coder._code_checked_boxed_numeric(
         THROW = codethrow(loc,
             "%s:%d:%d: type error, expected representable %s but found %s",
             {
-                c_string_literal(loc.filename),
-                c_integer_literal(loc.line),
-                c_integer_literal(loc.col),
+                coder._loc_file_expr(loc),
+                coder._loc_line_expr(loc),
+                coder._loc_col_expr(loc),
                 c_string_literal(tag_name),
                 "lua_typename(L, ttype(" .. source .. "))",
             }),

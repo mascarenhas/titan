@@ -37,7 +37,7 @@ function test_native_thread_retirement_exit_join_retry_and_allocation_faults(con
       thread_fault_fs.read_file("spec/fixtures/stdlib/titan/thread_retirement_fault_app.titan"))
     local flags = thread_fault_os.getenv("TITAN_EXTRA_LDFLAGS") or ""
     flags = flags .. " -Wl,--wrap=uv_thread_create,--wrap=uv_thread_join" ..
-      ",--wrap=luaD_growstack,--wrap=luaS_newudata,--wrap=luaF_newCclosure,--wrap=luaH_set,--wrap=malloc"
+      ",--wrap=luaD_growstack,--wrap=luaS_newudata,--wrap=titan_new_nominal_udata,--wrap=luaF_newCclosure,--wrap=luaH_set,--wrap=malloc"
     local output, compile_why, status = thread_fault_command.compile(workspace,
       "thread_retirement_fault_app",
       {"--no-uv-bootstrap", "-X", thread_fault_command.fixture_object("thread_retirement_fault")},

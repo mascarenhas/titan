@@ -196,6 +196,7 @@ compiler spec/coder/nominal_storage_spec.lua 9.308 49.925 13.312
 compiler spec/coder/numeric_semantics_spec.lua 5.254 9.180 22.078
 compiler spec/coder/optional_metadata_spec.lua 0.450 4.561 0.782
 compiler spec/coder/optional_parameters_spec.lua 1.514 6.406 4.828
+compiler spec/coder/p22_compaction_spec.lua 1.000
 compiler spec/coder/parallel_compilation_spec.lua 20.984 24.313 71.031
 compiler spec/coder/provider_link_pipeline_spec.lua 14.264 - 0.171
 compiler spec/coder/record_constructors_spec.lua 2.524 7.992 8.562

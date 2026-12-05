@@ -2623,3 +2623,40 @@ void titan_transfer_restore_adapter(lua_State *L, Udata *mod, int capture_base,
   L->top.p++;
   luaC_checkGC(L);
 }
+
+UValue *titan_init_string_pool(lua_State *L, Udata *mod, int slot,
+                               const TitanStringConst *consts, size_t count) {
+  if (TITAN_UNLIKELY(slot < 0 || count == 0 || count > 0xFFFFu))
+    luaL_error(L, "string pool size out of range");
+  luaD_checkstack(L, 1);
+  if (L->ci->top.p < L->top.p + 1)
+    L->ci->top.p = L->top.p + 1;
+  Udata *pool = luaS_newudata(L, 0, (unsigned short)count);
+  setuvalue(L, s2v(L->top.p), pool);
+  L->top.p++;
+  for (size_t i = 0; i < count; i++) {
+    TString *ts = luaS_newlstr(L, consts[i].data, consts[i].len);
+    setsvalue(L, &pool->uv[i].uv, ts);
+    luaC_barrierback(L, obj2gco(pool), &pool->uv[i].uv);
+  }
+  setuvalue(L, &mod->uv[slot].uv, pool);
+  luaC_barrierback(L, obj2gco(mod), &mod->uv[slot].uv);
+  L->top.p--;
+  return pool->uv;
+}
+
+Udata *titan_new_nominal_udata(lua_State *L, size_t size, unsigned short nuv,
+                               Table *metatable, ptrdiff_t base_off,
+                               int slot_depth, int union_tag) {
+  Udata *u = luaS_newudata(L, size, nuv);
+  setuvalue(L, s2v(restorestack(L, base_off) + slot_depth), u);
+  u->metatable = metatable;
+  if (size > 0)
+    memset(getudatamem(u), 0, size);
+  if (union_tag >= 0) {
+    unsigned int tag = (unsigned int)union_tag;
+    lua_assert(size >= sizeof(tag));
+    memcpy(getudatamem(u), &tag, sizeof(tag));
+  }
+  return u;
+}

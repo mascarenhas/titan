@@ -73,12 +73,15 @@ function owned_values(n: integer): value
     local short_dynamic: value = short_cell
     return integer_dynamic
 end
-function use(reader: Reader, f: function (integer): integer): integer
-    return reader:read() + reader:peek() + f(2) + relay(1)
+function use(reader: Reader, f: function (integer): integer, g: function (integer): integer): integer
+    local a = "alpha"
+    local b = "beta"
+    local c = "alpha"
+    local p = Alpha.new(f(1) + g(2))
+    return reader:read() + reader:peek() + f(2) + g(3) + relay(1) + p.value + #a + #b + #c
 end
-do use(Alpha.make(1), dependency.accept); forward(Alpha.make(1), 3); owned_values(1) end
+do use(Alpha.make(1), dependency.accept, dependency.accept); forward(Alpha.make(1), 3); owned_values(1) end
 ]]
-
 local CHILD = [[
 package.path = "./?.lua;./?/init.lua;" .. package.path
 local h = require "spec.support.helpers"

@@ -12,9 +12,21 @@ function coder._codenominalcall(ctx, node)
     assert(plan.complete, "direct constructor requires its complete layout")
     local stats, values, tails = {}, {}, {}
     for index = 1, #constructor.slots do values[index] = maybe3.unknown() end
-    local total = fresh_lowering_name(ctx, "_nominal_size_")
-    stats[#stats + 1] = "size_t " .. total .. " = " .. coder._nominal_size(plan) .. ";"
-
+    local has_tail = false
+    for _, allocation in pairs(constructor.allocation_plans) do
+        if allocation and allocation.storage == "nominal_tail" then
+            has_tail = true
+            break
+        end
+    end
+    local total
+    if has_tail then
+        total = fresh_lowering_name(ctx, "_nominal_size_")
+        stats[#stats + 1] = "size_t " .. total .. " = "
+            .. coder._nominal_size(plan) .. ";"
+    else
+        total = coder._nominal_size(plan)
+    end
     local function failure(loc, message)
         return "luaL_error(L, " .. c_string_literal("%s:%d:%d: " .. message)
             .. ", " .. c_string_literal(loc.filename) .. ", " .. loc.line
@@ -88,15 +100,17 @@ function coder._codenominalcall(ctx, node)
     local function evaluate(exp, index)
         local allocation = index and constructor.allocation_plans[index]
         if allocation then return fresh(index, exp, allocation) end
+        local mark = ctx.tmp
         local cstats, value = codeexp(ctx, exp)
-        stats[#stats + 1] = cstats
         if not index then
+            stats[#stats + 1] = cstats
             stats[#stats + 1] = "(void)(" .. value .. ");"
             return
         end
         local typ = assert(constructor.slots[index]).type
         local slot = assert(plan.by_index[constructor.field_indices[index]])
         if slot.kind == "array" then
+            stats[#stats + 1] = cstats
             local snapshot = fresh_lowering_name(ctx, "_nominal_snapshot_")
             stats[#stats + 1] = "unsigned char " .. snapshot .. "[sizeof("
                 .. cdeclarator.render_declaration(typ, "") .. ")];"
@@ -104,7 +118,11 @@ function coder._codenominalcall(ctx, node)
                 .. ", sizeof(" .. snapshot .. "));"
             values[index] = maybe3.just(snapshot)
         else
-            local frozen, name = materialize_code(ctx, exp._type, "", value)
+            -- Complete every non-pure-constant input before allocation so no
+            -- user expression or volatile C read crosses into the fresh-white
+            -- field-store interval.
+            local frozen, name = coder._stabilize_input_code(
+                ctx, exp._type, cstats, value, exp, mark)
             stats[#stats + 1] = frozen
             values[index] = maybe3.just(name)
         end
@@ -131,17 +149,15 @@ function coder._codenominalcall(ctx, node)
     end
 
     local nominal_type = types.Nominal(constructor.owner.name)
-    local decl, object, root = newtmp(ctx, nominal_type, true)
+    local decl, object, _, _, depth = newtmp(ctx, nominal_type, true)
     stats[#stats + 1] = decl
-    stats[#stats + 1] = object .. " = luaS_newudata(L, " .. total .. ", " .. plan.nuv .. ");"
-    stats[#stats + 1] = "setuvalue(L, " .. root .. ", " .. object .. ");"
-    stats[#stats + 1] = object .. "->metatable = hvalue(&_mod->uv["
-        .. type2metatable(ctx, nominal_type) .. "].uv);"
-    -- Zero once after rooting. This initializes fresh fixed objects and every
-    -- aligned tail without a temporary C buffer or separate owned userdata.
-    stats[#stats + 1] = "memset(getudatamem(" .. object .. "), 0, " .. total .. ");"
-    if constructor.variant then
-        stats[#stats + 1] = coder._nominal_tag(object) .. " = " .. plan.tag .. ";"
+    stats[#stats + 1] = object .. " = titan_new_nominal_udata(L, " .. total
+        .. ", " .. c_integer_literal(plan.nuv) .. ", hvalue(&_mod->uv["
+        .. c_integer_literal(type2metatable(ctx, nominal_type))
+        .. "].uv), _base_off, " .. c_integer_literal(depth) .. ", "
+        .. (constructor.variant and c_integer_literal(plan.tag) or "-1") .. ");"
+    if plan.nuv > 0 then
+        stats[#stats + 1] = "lua_assert(iswhite(" .. object .. "));"
     end
     for index, field in ipairs(constructor.slots) do
         local slot = assert(plan.by_index[field.index])
@@ -153,7 +169,7 @@ function coder._codenominalcall(ctx, node)
         local value = maybe3.get_checked(values[index], "nominal constructor slot")
         if value ~= nil then
             stats[#stats + 1] = coder._nominal_store(ctx, plan, slot,
-                field.type, object, value)
+                field.type, object, value, true)
         end
     end
     return table.concat(stats, "\n"), object

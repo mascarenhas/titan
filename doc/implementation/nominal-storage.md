@@ -92,17 +92,23 @@ snapshots ordinary fixed objects, checks each fresh count at that position, and
 computes offsets without allocating an intermediate C owner. Checks cover
 negative counts, integer-to-size narrowing, multiplication, FAM prefix size,
 minimum object size, alignment padding, cumulative size and Lua's userdata
-allocation limit. Empty arrays reserve distinct aligned addresses. After the
-arguments succeed, one final `luaS_newudata` allocation is rooted, its native
-region is zeroed, and tail pointers point into that same allocation. A tail
-pointer is uncounted; fusion does not add bounds metadata to raw pointers.
+allocation limit. Empty arrays reserve distinct aligned addresses. Every
+non-pure-constant argument is completed before allocation; one final
+`titan_new_nominal_udata` (`titan-runtime/titan.c`) call allocates via
+`luaS_newudata`, roots at `restorestack(L, base_off) + slot_depth`, attaches
+the metatable, zeroes the native region, and writes any union tag, and tail
+pointers point into that same allocation. Because no user expression or
+allocation runs between `titan_new_nominal_udata` and the field stores, the
+object is guaranteed fresh-white (`lua_assert(iswhite(object))`) and traced UV
+stores elide `luaC_barrierback`. A tail pointer is uncounted; fusion does not
+add bounds metadata to raw pointers.
 
 The allocation guarantee is therefore exact: a direct constructor whose fixed
 fields and fresh tails are all eligible performs one userdata allocation and no
 temporary backing allocation, at any tail length including zero.
 `spec/coder/nominal_storage_spec.lua` proves this for a native-array record
-with a Lua allocator probe and by counting `luaS_newudata` in the generated
-body.
+with a Lua allocator probe and by counting `titan_new_nominal_udata` (and zero
+direct `luaS_newudata`) in the generated body.
 
 ## Exact native options and boxing
 

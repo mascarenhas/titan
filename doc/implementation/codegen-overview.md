@@ -455,6 +455,8 @@ CAPITAL P). The families are:
 | `titanentry_module_initializer` | the computed module-initializer body; it keeps the `titanentry` stack marker |
 | `lambda_<n>` | a hoisted lambda's native entry; its Lua and strict entries append `_titanentry_lua`/`_titanentry_strict` |
 | `callable_adapter_<n>` | a realized non-exact callable adapter site and its strict relay |
+| `vcslow_<n>` | a deduplicated `TITAN_NOINLINE` cold fallback helper for fixed-arity `codevaluecall` sites |
+| `string_consts` | the static `TitanStringConst` table backing the module's single-owner string pool |
 | `array_writer_<n>` | a constructed Array element writer |
 | `transfer_entry_<n>` | a closure-transfer entry; its functions append `_project`/`_restore` |
 | `transfer_entries`, `transfer_codecs`, `transfer_manifest` | the closure-transfer entry table, nominal codec table, and module manifest |
@@ -500,17 +502,18 @@ emission items only. It never parses rendered C or divides a function.
   Interface (field accessors, metamethods, the `__call` entry, codecs,
   reflection helpers); the out-of-line definition of a source foreign
   function; a hoisted lambda with its three entries;
-  one closure-transfer `project`/`restore` pair; an Array writer; an Interface
-  pair wrapper or adapter; a realized callable adapter with its transfer
-  entry; or the module `meta_index`/`meta_newindex` pair.
+  one closure-transfer `project`/`restore` pair; an Array writer; a `vcslow_<n>`
+  value-call cold helper; an Interface pair wrapper or adapter; a realized
+  callable adapter with its transfer entry; or the module
+  `meta_index`/`meta_newindex` pair.
 - `pinned` items stay in part 0 because they define data or a single module
   identity: the module identity function and its static token, the computed
   module-initializer body, the transfer entry, codec, and manifest tables,
   `<prefix>_types`, `<prefix>_layouts`, `<prefix>_abi`, `<prefix>_compatibility`
   and the public slot constants, imported foreign-binding pointers, the
-  function-type tag strings, `<prefix>_init` with the preload helper,
-  `luaopen_<prefix>`, and the native-symbol resolver. A large initializer is
-  never divided.
+  function-type tag strings, the `string_consts` table, `<prefix>_init` with
+  the preload helper, `luaopen_<prefix>`, and the native-symbol resolver. A
+  large initializer is never divided.
 - The `metadata` item, the `.titan.meta` section payload, also stays in part 0.
 
 **Size and threshold.** An item's `code_bytes` is the byte length of its
@@ -870,14 +873,36 @@ checker-attached `DynamicCoercionPlan` for each expected result.
 The branded and Lua paths share the finite/open shape machinery but keep
 distinct strict versus dynamic element policies.
 
+**Cold-path outlining (`vcslow_<n>`).** Fixed-arity, non-variadic, non-open
+`codevaluecall` sites whose argument and visible-result types exclude C
+aggregates and top-level qualified direct-C types outline their combined branded
+strict + genuine-Lua `else` branch into a deduplicated `TITAN_MODULE_PRIVATE
+TITAN_NOINLINE` helper (`coder._emit_vcslow_helpers`, `coder/calls.lua`).
+Helpers are keyed by canonical `types.serialize_semantic` argument/result types
+plus a graph-safe encoding of each result's `gradual_guard` and
+`dynamic_coercion` plans (`plan.kind` / `plan.op`); unrecognized or cyclic plan
+shapes fall back inline. Signatures render through `cfunctiondecl`,
+parameter-adjusted `cvardecl`, and `cpointerdecl`. Each helper is prefixed with
+`definitionline()` so its own frames carry generated-C provenance (dropped by
+native and browser traceback filters), is never registered in
+`TITAN_NAMES_KEY` or `TITAN_ENTRIES_KEY`, and receives the caller's
+`(_vc_file, _vc_line, _vc_col)` so runtime type errors keep exact caller
+coordinates while `emitline(node)` stamps the caller's call instruction. On
+multi-return calls whose earlier result may discover an Interface wrapper, the
+helper roots the converted wrapper back into its consumed Lua stack slot before
+converting later results.
+
 Because the generic branches can grow and relocate the Lua stack,
 `codevaluecall` marks the function `uses_base_off`, saves stack positions as
-offsets, and recomputes `_base = restorestack(L, _base_off)` after every
-branch. Before branch selection the callee and arguments are only stable C
+offsets, and recomputes `_base = restorestack(L, _base_off)` after branch
+convergence (and before fast-path open-input cleanup when `inputvarg` is
+present). Before branch selection the callee and arguments are only stable C
 values; the exact branch passes them directly, and the other two push them
 because those slots are their real VM call frame. After the branches join,
-each live fixed result is published into its caller result slot.
-
+each live fixed result is published into its caller result slot. Both
+`lower_call` and `codevaluecall` reuse a fixed ABI result temporary directly as
+the visible holder whenever exactly one visible position reads that slot with an
+equal type.
 ### The two Lua-stack entries
 
 `genluaentry` (`coder/declarations.lua`) emits one shared
@@ -1481,10 +1506,24 @@ slot, so `NUPVALS` equals the number of slots. The order is:
    demanded sealed-local callable closures (when `seal_locals = true`);
    module-local Array writers; record, union, Interface, and owned-C
    metatables; concrete-owner module caches needed by wrappers; transitive
-   module `Udata` caches; and up to three error-recovery `TString` anchors
+   module `Udata` caches; up to three error-recovery `TString` anchors
    (`TITAN_BACKTRACE_KEY`, `TITAN_TRACE_PINNED`, and `""`) requested by
-   generated `catch`/`defer`/re-raise code. These categories may interleave,
-   and no order among them is serialized.
+   generated `catch`/`defer`/re-raise code; and, once all mandatory slots are
+   finalized, at most one optional slot holding the module's string-constant
+   pool `Udata`. These categories may interleave, and no order among them is
+   serialized.
+
+**Bounded module string-constant pool.** Ordinary `Ast.ExpString` literals up
+to `1024` bytes (capped at `65,536` total bytes and `2,048` distinct literals
+per module) are pooled into one dedicated `Udata` owned by `_mod` via that
+single optional slot, with `UValue *string_pool` cached in `$NATIVETYPE`.
+Pooled literal evaluations emit no `luaS_newlstr` call, temporary, or stack
+slot (`tsvalue(&((<prefix>native_data *)getudatamem(_mod))->string_pool[i].uv)`).
+Literals exceeding the per-literal, aggregate-byte, or literal-count caps fall
+back to `makestring`. If mandatory user-value slots already saturate
+`max_module_upvalues` (`0xFFFF`), `coder.generate` declines optional string
+pooling and re-emits once with `disable_string_pool = true` so the pool never
+displaces a mandatory slot or detaches its lifetime from `_mod`.
 
 Who reconstructs which part:
 
@@ -1503,6 +1542,11 @@ Initialization order inside `_init`:
 - Requested error-recovery `TString` slots are initialized first (`$INITNAME`),
   right after `titan_pushmodule(L, _mod)` and before metatables, dependency
   loading, or generated code can enter a protected boundary.
+- When the module has pooled string constants, `titan_init_string_pool`
+  (`titan-runtime/titan.c`) runs after `$LOADGLOBALS` (so ABI and dependency
+  checks fail before allocating strings) and before `lua_setfield` publishes
+  `_mod` in the registry (so allocation failure never publishes a partial
+  module or leaves an orphan pool). Each Lua state initializes its own pool.
 - Function-type tags are published before any variable initializer runs,
   because an initializer may build a lambda or bound-method closure and must
   copy a live exact tag into it. The tags live in the module native payload,
@@ -1514,7 +1558,6 @@ Initialization order inside `_init`:
   slot.
 - Canonical top-level and static closures are populated before variable
   initializers and before module exposure.
-
 `$INITVARS` evaluates module-variable initializers in AST declaration order.
 Imported and foreign calls use the ordinary expression/call lowerings and may
 relocate the Lua stack. `coder/generate.lua` therefore declares `_base` and its
