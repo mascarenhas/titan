@@ -10105,6 +10105,7 @@ local RUNTIME_ARCHIVE_INPUTS = {
     "titan/ffi.h",
     "titan_path.c",
     "ltitanlib.c",
+    "titan_browsertrace.h",
 }
 local RUNTIME_ARCHIVE_MEMBERS = {
     "titan.o",

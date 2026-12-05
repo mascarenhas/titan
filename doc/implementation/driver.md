@@ -3442,7 +3442,11 @@ not initialize any standard module or compute or probe a path. Its table
 (`ltitanlib.c` `titanlib`) exports the user-facing `backtrace`, the internal
 testing helpers `pin` and `clear` used to exercise the traceback pin
 discipline, the loader helpers `_loadlib` and `_loadlibglobal`, the compiler
-digests `_sha256_binary` and `_sha256_stream`, the output-tree lock
+digests `_sha256_binary` and `_sha256_stream`, the non-browser compiler trace
+helpers `_browsertrace_dwarf_map`, `_browsertrace_build_trace`, and
+`_browsertrace_scan_json_string` (from `titan-runtime/titan_browsertrace.h`,
+compiled out under `TITAN_TARGET_BROWSER` and registered separately in
+`titan-runtime/playground/titanc.c` for `titanc.wasm`), the output-tree lock
 `_output_lock_open`, the precise file observation `_stat_precise`, the module
 location queries `_executable_dir`, `_compiler_root`, and
 `_expand_titan_path`, on Windows only `_abivalue`,

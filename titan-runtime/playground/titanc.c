@@ -13,6 +13,13 @@
 
 extern int luaopen_titan(lua_State *L);
 extern int titan_lpeglabel_open(lua_State *L);
+#include "../titan_browsertrace.h"
+
+static int open_playground_titan(lua_State *L) {
+    luaopen_titan(L);
+    titan_browsertrace_register(L);
+    return 1;
+}
 
 /* The generated Lua chunk installing every bundled module as a preload
  * loader; it returns the request handler. */
@@ -27,7 +34,7 @@ static lua_State *state;
 static int open_compiler(lua_State *L) {
     luaL_openlibs(L);
     luaL_getsubtable(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE);
-    lua_pushcfunction(L, luaopen_titan);
+    lua_pushcfunction(L, open_playground_titan);
     lua_setfield(L, -2, "titan");
     lua_pushcfunction(L, titan_lpeglabel_open);
     lua_setfield(L, -2, "lpeglabel");

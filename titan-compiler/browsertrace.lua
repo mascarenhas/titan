@@ -6,6 +6,27 @@ local LITERALS = { ["null"] = NULL, ["true"] = true, ["false"] = false }
 local U32 = 0xffffffff
 local byte = string.byte
 
+local ok_support, titan_support = pcall(require, "titan")
+local NATIVE_DWARF_MAP = ok_support and type(titan_support) == "table" and
+    titan_support._browsertrace_dwarf_map or nil
+local NATIVE_BUILD_TRACE = ok_support and type(titan_support) == "table" and
+    titan_support._browsertrace_build_trace or nil
+local NATIVE_SCAN_JSON_STRING = ok_support and type(titan_support) == "table" and
+    titan_support._browsertrace_scan_json_string or nil
+local NATIVE_AVAILABLE = NATIVE_DWARF_MAP ~= nil and NATIVE_BUILD_TRACE ~= nil and
+    NATIVE_SCAN_JSON_STRING ~= nil
+local use_native = NATIVE_AVAILABLE
+
+function M._native_available()
+    return NATIVE_AVAILABLE
+end
+
+function M._set_native(enabled)
+    local previous = use_native
+    use_native = enabled and NATIVE_AVAILABLE or false
+    return previous
+end
+
 local function reject(message) error({ browsertrace = message }, 0) end
 local function require_value(condition, message)
     if not condition then reject(message) end
@@ -24,6 +45,14 @@ local function json(bytes)
         b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
     local function string_value()
         pos = pos + 1
+        if use_native then
+            local stop, ascii_close = NATIVE_SCAN_JSON_STRING(bytes, pos)
+            if ascii_close then
+                local start = pos
+                pos = stop + 1
+                return bytes:sub(start, stop - 1)
+            end
+        end
         local parts = {}
         while true do
             local start = pos
@@ -514,7 +543,7 @@ local function line_sequences(bytes, pos, limit, live)
                     end
                     address, file, line, column, rows, nr, backwards = 0, 1, 1, 0, {}, 0, false
                 elseif sub == 2 then
-                    require_value(size <= 9, "invalid .debug_line address size")
+                    require_value(size >= 2 and size <= 9, "invalid .debug_line address size")
                     address = fixed(bytes, pos + 1, size - 1, finish)
                 elseif sub == 3 then
                     local name, at = c_string(bytes, pos + 1, finish)
@@ -593,9 +622,18 @@ end
 -- even when it ends inside its body (optimized images have those).
 local function disjoint(sequences, bodies)
     local function finish(rows) return rows[#rows - 3] end
-    table.sort(sequences, function(left, right)
-        return left[1] < right[1] or left[1] == right[1] and finish(left) < finish(right)
+    local ordered = {}
+    for index = 1, #sequences do
+        ordered[index] = { sequences[index], index }
+    end
+    table.sort(ordered, function(left, right)
+        local l, r = left[1], right[1]
+        if l[1] ~= r[1] then return l[1] < r[1] end
+        local lf, rf = finish(l), finish(r)
+        if lf ~= rf then return lf < rf end
+        return left[2] < right[2]
     end)
+    for index = 1, #ordered do sequences[index] = ordered[index][1] end
     local function owned(rows)
         local first, last = 1, #bodies
         while first <= last do
@@ -662,6 +700,13 @@ end
 -- `sourceMappingURL` section that names `map_name` (relative to the image),
 -- and the source map of its line table, with offsets in that image.
 function M.dwarf_map(wasm, map_name, origin)
+    if use_native then
+        local image, map = NATIVE_DWARF_MAP(wasm, map_name)
+        if not image then
+            return nil, (origin or "browser trace") .. ": " .. tostring(map)
+        end
+        return image, map
+    end
     local ok, image, map = pcall(function()
         local kept, removed = { WASM_HEADER }, 0
         local code_offset, live, bodies, line_start, line_limit
@@ -718,8 +763,26 @@ function M.dwarf_map(wasm, map_name, origin)
                 generated = next_generated
             end
         end
-        local url = uleb(#"sourceMappingURL") .. "sourceMappingURL" .. uleb(#map_name) .. map_name
-        kept[#kept + 1] = "\0" .. uleb(#url) .. url
+        require_value(type(map_name) == "string", "invalid source-map URL")
+        local map_name_len = #map_name
+        require_value(map_name_len <= U32, "source-map URL exceeds u32 offsets")
+        local function uleb_len(value)
+            local n = 1
+            while value >= 0x80 do
+                value = value >> 7
+                n = n + 1
+            end
+            return n
+        end
+        local url_name = "sourceMappingURL"
+        local url_payload_len = uleb_len(#url_name) + #url_name + uleb_len(map_name_len) + map_name_len
+        require_value(url_payload_len <= U32, "source-map URL exceeds u32 offsets")
+        local url_sec_len = 1 + uleb_len(url_payload_len) + url_payload_len
+        require_value(url_sec_len <= U32, "source-map URL exceeds u32 offsets")
+        local kept_len = #wasm - removed
+        require_value(kept_len <= U32 - url_sec_len, "Wasm image exceeds u32 offsets")
+        local url = uleb(#url_name) .. url_name .. uleb(map_name_len) .. map_name
+        kept[#kept + 1] = "\0" .. uleb(url_payload_len) .. url
         return table.concat(kept), '{"version":3,"sources":[' .. table.concat(sources, ",") ..
             '],"names":[],"mappings":"' .. table.concat(segments, ",") .. '"}'
     end)
@@ -779,8 +842,19 @@ function M.rewrite(wasm, bytes, identity, origin)
         require_value(image, err)
         local map, close = json(bytes)
         check_map(map)
-        local visit, encode = trace_table(map, image.function_ranges)
-        mappings(map, nil, visit)
+        local encoded_trace
+        if use_native then
+            local tbl, tbl_err = NATIVE_BUILD_TRACE(map.mappings, map.sources, #map.names,
+                image.function_ranges, identity, image.function_imports,
+                image.function_names, image.function_count)
+            require_value(tbl, tbl_err)
+            encoded_trace = tbl
+        else
+            local visit, encode = trace_table(map, image.function_ranges)
+            mappings(map, nil, visit)
+            encoded_trace = encode(identity, image.function_imports,
+                image.function_names, image.function_count)
+        end
         local ranges, names = {}, {}
         for index, range in ipairs(image.function_ranges) do
             ranges[index] = "[" .. range[1] .. "," .. range[2] .. "]"
@@ -793,8 +867,7 @@ function M.rewrite(wasm, bytes, identity, origin)
             ',"x_titan_function_imports":' .. image.function_imports ..
             ',"x_titan_function_ranges":[' .. table.concat(ranges, ",") ..
             '],"x_titan_function_names":[' .. table.concat(names, ",") .. ']\n'
-        return bytes:sub(1, close - 1) .. "," .. fields .. bytes:sub(close),
-            encode(identity, image.function_imports, image.function_names, image.function_count)
+        return bytes:sub(1, close - 1) .. "," .. fields .. bytes:sub(close), encoded_trace
     end)
     if not ok then
         return nil, (origin or "browser trace") .. ": " ..
@@ -827,6 +900,12 @@ function M.trace_table(bytes)
         local count = #names
         for index = 1, count do
             require_value(names[index] == NULL or type(names[index]) == "string", "invalid x_titan_function_names entry")
+        end
+        if use_native then
+            local tbl, tbl_err = NATIVE_BUILD_TRACE(map.mappings, map.sources, #map.names,
+                ranges, identity, imports, names, count)
+            require_value(tbl, tbl_err)
+            return tbl
         end
         local visit, encode = trace_table(map, ranges)
         mappings(map, nil, visit)

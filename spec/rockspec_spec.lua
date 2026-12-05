@@ -2492,7 +2492,7 @@ inspect-lua-sdk:
         copy_tree("LICENSE", workspace .. "/LICENSE")
         for _, source in ipairs({
             "titan.c", "titan.h", "minicoro.c", "minicoro.h", "transfer.h",
-            "titan_path.c", "ltitanlib.c", "titan/ffi.h", "titan/browser.h",
+            "titan_path.c", "ltitanlib.c", "titan_browsertrace.h", "titan/ffi.h", "titan/browser.h",
         }) do
             copy_tree("titan-runtime/" .. source,
                 workspace .. "/titan-runtime/" .. source)

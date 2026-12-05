@@ -34,6 +34,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(TITAN_TARGET_BROWSER)
+#include "titan_browsertrace.h"
+#endif
 
 #define TITAN_BACKTRACE_KEY "57d80578-2534-4856-ad3b-bde8cba4c445"
 #define TITAN_TRACE_PINNED "5b3f0f7e-4b1a-4d2e-9a8c-2f6d4c1e7a90"
@@ -1789,5 +1792,8 @@ TITAN_SUPPORT_API int luaopen_titan(lua_State *L) {
   lua_pop(L, 1);
 #endif
   luaL_newlib(L, titanlib);
+#if !defined(TITAN_TARGET_BROWSER)
+  titan_browsertrace_register(L);
+#endif
   return 1;
 }
