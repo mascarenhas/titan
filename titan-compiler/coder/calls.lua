@@ -316,6 +316,9 @@ function materialize_address_tmp(ctx, exp, cexp)
     ctx.tmp = ctx.tmp + 1
     local tmpname = "_tmp_" .. tmp
     local slot = types.is_gc(exp._type) and newslot(ctx) or nil
+    if slot then
+        ctx.pin_stmt_slots = true
+    end
     return render([[
         $CDECL;
         $TMPNAME = $CEXP;
@@ -553,8 +556,9 @@ function nativetoforeignexp(ctx, exp, cexp, target, projection)
 
     if operation == "gc_identity_to_void_pointer" then
         -- Freeze and anchor the native representation before any later call
-        -- argument can collect it. Array/Map/record expressions already
-        -- evaluate to their Table*/Udata* identity.
+        -- argument can collect it. The result is a non-GC `void *`, so pin
+        -- its temporary root slot for the enclosing block.
+        ctx.pin_stmt_slots = true
         local rootstats, source =
             materialize_code(ctx, exp._type, "", cexp)
         if stype._tag ~= "Type.Function" then
@@ -619,6 +623,9 @@ function nativetoforeignexp(ctx, exp, cexp, target, projection)
 
     if stype._tag == "Type.COwned"
         and (not ttype or ttype._tag == "Type.CPointer") then
+        -- Raw pointer borrows a GC-managed Udata payload; pin any temporary
+        -- owner root created during this statement until enclosing block exit.
+        ctx.pin_stmt_slots = true
         return "", render("getudatamem($EXP)", { EXP = cexp })
     end
 
@@ -631,6 +638,12 @@ function nativetoforeignexp(ctx, exp, cexp, target, projection)
     end
 
     if types.is_direct_c(exp._type) then
+        if stype._tag == "Type.CArray"
+            and (not ttype or ttype._tag == "Type.CPointer") then
+            -- A decayed C array may reside in a temporary owned C object or
+            -- nominal record/union payload; pin statement roots until exit.
+            ctx.pin_stmt_slots = true
+        end
         return "", cexp
     end
 
@@ -648,6 +661,9 @@ function nativetoforeignexp(ctx, exp, cexp, target, projection)
         if target and not (ttype and ttype._tag == "Type.CPointer") then
             return "", cexp
         end
+        -- Raw `const char *` borrows a GC-managed TString buffer; pin any
+        -- temporary string root created during this statement until block exit.
+        ctx.pin_stmt_slots = true
         local texp, tmp = newforeigntmp(ctx, exp._type)
         local cvtexp = render([[getstr($CEXP)]], { CEXP = cexp })
         return render([[
@@ -663,6 +679,9 @@ function nativetoforeignexp(ctx, exp, cexp, target, projection)
     if exp._type._tag == "Type.Value" and target then
         assert(projection and projection._tag == "Ast.ExpCast",
             "boxed value to foreign target lacks its checker cast node")
+        if ttype and ttype._tag == "Type.CPointer" then
+            ctx.pin_stmt_slots = true
+        end
         local texp, tmp = newforeigntmp(ctx, target)
         return render([[
             $TEXP

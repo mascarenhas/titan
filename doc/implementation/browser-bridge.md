@@ -526,9 +526,10 @@ consults it.
 The bracket is exact only if no raise can skip the restore. `release_entry`
 reserves its own small frame before its `catch` begins, so that frame must
 fit in what is left of the `LUA_MINSTACK` reservation after the pushed error
-handler takes one slot. `apply_release`'s larger frame is reserved inside the
-`catch`: when the stack cannot grow for it, the raise is caught and the pin
-stays.
+handler takes one slot. `apply_release` runs inside the `catch` (with
+statement-level slot reclamation its frame also fits within `LUA_MINSTACK`):
+if stack growth or an error ever raises inside it, the raise is caught and the
+pin stays.
 
 ### Refused releases
 

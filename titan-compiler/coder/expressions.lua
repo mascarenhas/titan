@@ -1991,6 +1991,9 @@ function codecpseudonew(ctx, node)
         META = c_integer_literal(owned_c_metatable(ctx, owner_type)),
     })
     if plan.storage == "owned_borrow" then
+        -- The returned `foreign *T` is non-GC and points into `$OWNER`'s
+        -- hidden Udata payload; keep its root slot pinned until block exit.
+        ctx.pin_stmt_slots = true
         return stats, render("(($CT *)getudatamem($OWNER))", {
             CT = coder._render_c_declaration(ctyp, ""),
             OWNER = tmpname,

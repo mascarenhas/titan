@@ -692,6 +692,126 @@ describe("P2-2 native body and stack-root compaction", function()
         end)
     end)
 
+    it("pins statement slots for owned_borrow and GC-to-C-pointer borrows across GC and defer", function()
+        with_header([[
+            #include <string.h>
+            typedef struct P22BorrowBox {
+                int value;
+                int tag;
+                int arr[4];
+            } P22BorrowBox;
+            typedef const char *p22_cstr_t;
+            static int p22_borrow_deferred_val = 0;
+            static void p22_borrow_defer_touch(P22BorrowBox *b) {
+                p22_borrow_deferred_val = b ? b->value : -999;
+            }
+            static int p22_borrow_get_deferred(void) {
+                return p22_borrow_deferred_val;
+            }
+            static int p22_borrow_check_cstr(p22_cstr_t s) {
+                return (s != NULL && strcmp(s, "p22_live") == 0) ? 1 : 0;
+            }
+            static int p22_borrow_ptr_nonnull(const void *p) {
+                return p != NULL ? 1 : 0;
+            }
+            static int p22_borrow_arr_sum(const int *a) {
+                return a ? (a[0] + a[1] + a[2] + a[3]) : -1;
+            }
+        ]], function(header)
+            local source = [[
+                foreign import "]] .. header .. [["
+
+                record Box
+                    label: string
+                end
+
+                local function make_owned_box(v: integer): owned *P22BorrowBox
+                    local b: owned *P22BorrowBox = foreign P22BorrowBox.new()
+                    b.value = v
+                    b.tag = 7
+                    b.arr[0] = v
+                    b.arr[1] = 10
+                    b.arr[2] = 20
+                    b.arr[3] = 30
+                    return b
+                end
+                function borrow_across_gc_and_defer(
+                    tag: string,
+                    collect: function (),
+                    make_box: function (): Box,
+                    is_box_alive: function (): boolean
+                ): integer
+                    -- Two sequential owned_borrow locals + defer + full GC + churn.
+                    const first: foreign *P22BorrowBox = foreign P22BorrowBox.new()
+                    first.value = 111
+                    first.tag = 1
+                    const second: foreign *P22BorrowBox = foreign P22BorrowBox.new()
+                    defer ffi.p22_borrow_defer_touch(second)
+                    second.value = 222
+                    second.tag = 2
+                    -- Borrowed C string from temporary concatenation.
+                    const cstr: foreign p22_cstr_t = "p22_" .. tag
+                    -- Borrowed raw C pointer from temporary owned allocation.
+                    const owned_ptr: foreign *P22BorrowBox = make_owned_box(333)
+                    -- Borrowed decayed C array pointer from temporary owned struct field.
+                    const arr_ptr: foreign *int = make_owned_box(400).arr
+                    -- Borrowed void* from temporary GC object (gc_identity_to_void_pointer).
+                    const obj_ptr: foreign *void = make_box() as foreign *void
+                    local acc: integer = 0
+                    for i = 1, 32 do
+                        local s: string = "churn_" .. i .. "_" .. tag
+                        local b = Box.new(s)
+                        acc = acc + #b.label
+                    end
+                    collect()
+                    collect()
+                    -- Allocate another owned_borrow (would reuse freed first/second memory if unpinned).
+                    const third: foreign *P22BorrowBox = foreign P22BorrowBox.new()
+                    third.value = 444
+                    third.tag = 3
+                    if first.value ~= 111 or first.tag ~= 1 then return -1 end
+                    if second.value ~= 222 or second.tag ~= 2 then return -2 end
+                    if ffi.p22_borrow_check_cstr(cstr) ~= 1 then return -3 end
+                    if owned_ptr.value ~= 333 or owned_ptr.tag ~= 7 then return -4 end
+                    if ffi.p22_borrow_arr_sum(arr_ptr) ~= 460 then return -8 end
+                    if ffi.p22_borrow_ptr_nonnull(obj_ptr) ~= 1 then return -5 end
+                    if not is_box_alive() then return -6 end
+                    if acc <= 0 then return -7 end
+                    return first.value + second.value + owned_ptr.value + third.value
+                end
+
+                function deferred_value(): integer
+                    return ffi.p22_borrow_get_deferred()
+                end
+            ]]
+            local csrc = h.compile_and_read_c(source)
+            -- Verify the two owned_borrow locals received distinct root slots!
+            assert.truthy(csrc:find("borrow_across_gc_and_defer_titan", 1, true))
+            local ok, err = h.call("test", [[
+                local weak = setmetatable({}, { __mode = "v" })
+                local function make_box()
+                    local b = test.Box.new("keep_identity")
+                    weak[1] = b
+                    return b
+                end
+                local function is_alive()
+                    return weak[1] ~= nil
+                end
+                local function do_collect()
+                    collectgarbage("collect")
+                end
+                local total = test.borrow_across_gc_and_defer("live", do_collect, make_box, is_alive)
+                assert(total == 1110, "expected 1110, got " .. tostring(total))
+                assert(test.deferred_value() == 222,
+                    "expected deferred second.value == 222, got " .. tostring(test.deferred_value()))
+                collectgarbage("collect")
+                collectgarbage("collect")
+                assert(weak[1] == nil, "gc_identity_to_void_pointer root leaked past block exit")
+            ]])
+            assert.truthy(ok, err)
+        end)
+    end)
+
     it("regenerates open -> sealed -> open idempotently with vcslow, string pool, and slot reuse", function()
         local source = [[
             local function helper(n: integer): integer

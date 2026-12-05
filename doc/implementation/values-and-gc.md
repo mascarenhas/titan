@@ -383,9 +383,11 @@ without unused GC-typed bindings, declaring-scope home slots (`decl._slot` /
 so the local home persists for the enclosing block while RHS expression
 temporaries are reused by the next statement. `ctx.allocations` is never
 rewound, so loop GC-polling decisions stay exact. Statements containing
-`gc.keep_alive` pin their borrowed slot (`ctx.pin_stmt_slots = true`) until the
-enclosing block's `popd` (and `codeimmediatecall` saves/restores that pin across
-inline frames). `nslots` records the high-water mark that sizes the preamble.
+`gc.keep_alive` or GC-backed raw C-pointer borrows (`owned_borrow` in
+`codecpseudonew` and GC-to-C-pointer conversions in `nativetoforeignexp`) pin
+their statement slots (`ctx.pin_stmt_slots = true`) until the enclosing block's
+`popd` (and `codeimmediatecall` saves/restores that pin across inline frames).
+`nslots` records the high-water mark that sizes the preamble.
 A return through the native ABI restores `L->top.p = _base` before its C
 `return` (`codereturn`); a return routed through `finally` reaches that reset
 after the pending action, and an
@@ -677,9 +679,10 @@ inputs as C values and roots none of them. The caller upholds one invariant:
   That slot is not an allocation, so it does not make a loop poll the
   collector. Like every temporary's slot it is never cleared: it holds its
   value until a subsequent statement or sibling block reuses the slot (for
-  `gc.keep_alive`, pinning holds the slot until the enclosing block exits). An
-  input therefore stays reachable after its call has returned until overwritten,
-  and a finalizer that depends on it waits. Code that must observe that
+  `gc.keep_alive` and GC-backed raw C-pointer borrows, pinning holds the slot
+  until the enclosing block exits). An input therefore stays reachable after
+  its call has returned until overwritten, and a finalizer that depends on it
+  waits. Code that must observe that
   finalization makes the call in another frame: a helper function, or an
   [immediate function](immediate-functions.md#captures-roots-and-protected-control-flow),
   whose root range is cleared at its continuation
