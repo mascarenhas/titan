@@ -919,7 +919,7 @@ describe("playground compiler", function()
         finally(function() driver.close_resolver_context(context) end)
 
         -- 1. P3-D6: browser libtitan.a must contain zero compiler-only browsertrace symbols.
-        local compiler_bin = driver._browser_target.compiler_argv(descriptor.tools)[1]
+        local compiler_bin = assert(descriptor.tools.cc and descriptor.tools.cc[1])
         local objdump = path.join(path.dirname(compiler_bin),
             "llvm-objdump" .. (platform.windows and ".exe" or ""))
         local sym_ok, sym_out = run({ objdump, "-t", descriptor.paths.libtitan }, workspace)
