@@ -1,14 +1,23 @@
 # JavaScript bindings (`titan.browser`)
 
-`titan.browser` connects WebAssembly programs compiled with `--target browser`
-to host JavaScript bindings, `BrowserValue` marshalling, pinned callbacks,
-asynchronous requests and listeners, and synchronous C callbacks.
-See [WebAssembly and the Browser Target](browser-target.md) (and its
-[complete application](browser-target.md#a-complete-application)) for image
-lifecycle, loader options, output sinks, and deployment.
+`titan.browser` is the browser-only bridge connecting WebAssembly programs
+compiled with `--target browser` to host JavaScript values, callbacks,
+reflection, bulk byte buffers, and DOM events. See
+[WebAssembly and the Browser Target](browser-target.md) (its
+[complete application](browser-target.md#a-complete-application) and
+[`.d.ts` binding generator](browser-target.md#generating-typed-bindings-from-dts))
+for image lifecycle, loader options, offline binding generation, and deployment.
 
 - **Import:** `local browser = import "browser"` (Titan) · `require "titan.browser"` (Lua)
 - **Targets:** Browser only (`--target browser`; depends only on `gc`, with no libuv requirement)
+
+| Topic | Sections |
+| --- | --- |
+| Core bridge & marshalling | [Quick example](#quick-example), [Public surface and marshalling](#public-surface-and-marshalling), [Copying typed values](#copying-typed-values) |
+| Handles, callables, errors & requests | [JavaScript values](#javascript-values), [Callables and pinning](#callables-and-pinning), [Errors](#errors), [Requests and listeners](#requests-and-listeners) |
+| Structured values & reflection | [Safe integers](#safe-integers), [Outbound options bags](#outbound-options-bags), [Capability-attenuated reflection](#capability-attenuated-reflection) |
+| Bulk buffers, async & DOM events | [Bulk byte transfer](#bulk-byte-transfer), [Promise async wrappers](#promise-async-wrappers), [Synchronous JavaScript callbacks](#synchronous-javascript-callbacks), [Coalescing DOM event adapters](#coalescing-dom-event-adapters), [Handle scopes](#handle-scopes) |
+| Low-level runtime & C interop | [Reserved SDK bindings](#reserved-sdk-bindings), [Driver interface (low-level)](#driver-interface-low-level), [Synchronous C callbacks](#synchronous-c-callbacks), [State close and C SDK](#state-close-and-c-sdk) |
 
 ## Quick example
 
@@ -81,6 +90,12 @@ run state finalizers.
 ```text
 record BrowserHandle
 record BrowserRequest
+record BrowserPin
+record BrowserSyncCallback
+record BrowserOptions
+record HandleScope
+record DomEventSpec
+record DomEventConfig
 record BrowserError
   const message: string
   const thrown: BrowserHandle
@@ -88,13 +103,15 @@ end
 
 union BrowserValue
   is_nil()
-  is_boolean(value: boolean)
-  is_integer(value: integer)
-  is_float(value: float)
-  is_string(value: string)
-  is_bytes(value: string)
-  is_handle(value: BrowserHandle)
-  is_callable(value: function(...: BrowserValue): BrowserValue)
+  is_boolean(boolean)
+  is_integer(integer)
+  is_float(float)
+  is_string(string)
+  is_bytes(string)
+  is_handle(BrowserHandle)
+  is_callable(function (...: BrowserValue): BrowserValue)
+  is_sync_callable(BrowserSyncCallback)
+  is_options(BrowserOptions)
 end
 
 function binding(name: string): BrowserHandle
@@ -119,7 +136,9 @@ Values cross the JavaScript boundary as `BrowserValue` by runtime type:
 | `Number` | `is_float(float)` | `Number` (`NaN` and `-0` preserved) |
 | `string` (well-formed UTF-16) | `is_string(string)` (UTF-8) | `string` (UTF-8 decoded) |
 | `Uint8Array` | `is_bytes(string)` (copied) | `Uint8Array` (copied) |
-| Titan callable wrapper | `is_callable(fn)` (original function) | Same wrapper |
+| Titan async callable wrapper | `is_callable(fn)` (original function) | Same wrapper |
+| `BrowserSyncCallback` wrapper (outbound) | `is_sync_callable(BrowserSyncCallback)` | Stable synchronous JS function |
+| `BrowserOptions` bag (outbound only) | `is_options(BrowserOptions)` | Null-prototype plain JS object |
 | Any other value (objects, Arrays, JS functions, Promises) | `is_handle(BrowserHandle)` | Underlying JS value |
 
 Marshalling rules:
@@ -132,9 +151,11 @@ Marshalling rules:
   lone surrogates raise `TypeError`) and valid UTF-8 from Titan.
 - `is_bytes` copies arbitrary binary bytes (including empty buffers, embedded
   NULs, and non-UTF-8 bytes) to and from `Uint8Array`.
+- `is_options` is outbound only: JavaScript objects returned to Titan always
+  arrive as `is_handle`, never as `is_options`.
 - A JavaScript `Promise` returned by a binding arrives as `is_handle`. Holding
   the handle does not observe rejections; attach rejection handling on the host
-  side when needed.
+  side or pass it to [`await_promise`](#promise-async-wrappers) when needed.
 
 ## Copying typed values
 
@@ -275,19 +296,24 @@ exceptions are ordinary live handles.
 ## Callables and pinning
 
 A Titan `function(...: BrowserValue): BrowserValue` crosses to JavaScript via
-`BrowserValue.is_callable(fn)` (or as `start`/`listen` callbacks). Each
-exported function receives one pin slot and one JavaScript wrapper per Lua
-state (`w1 === w2`), and passing that wrapper back to Titan recovers the
-original function—preserving shared mutable capture cells without copying.
+`BrowserValue.is_callable(fn)` (or as `start`, `listen`, `invoke_async`,
+`call_async`, `await_promise`, `listen_dom_events`, `listen_raf`, or
+`listen_resize` callbacks). Each exported function receives one pin slot and
+one JavaScript wrapper per Lua state (`w1 === w2`), and passing that wrapper
+back to Titan recovers the original function—preserving shared mutable capture
+cells without copying.
 
 A callable stays pinned while any holder is active:
 
 | Holder | Released when |
 | --- | --- |
 | JavaScript wrapper | `wrapper.release()` is called (synchronously via `release_callable`) |
-| One-shot request (`start`) | `completion`/`failure` returns or raises, or the request cancels/closes |
-| Listener (`listen`) | The request cancels or closes |
+| One-shot request (`start`, `invoke_async`, `call_async`, `await_promise`) | `completion`/`failure` returns or raises, or the request cancels/closes |
+| Listener (`listen`, `listen_dom_events`, `listen_raf`, `listen_resize`) | The request cancels or closes (including automatic close on `AbortSignal` termination) |
 | [`BrowserPin`](#synchronous-c-callbacks) | The pin closes or is collected |
+
+[`BrowserSyncCallback`](#synchronous-javascript-callbacks) allocates its own
+explicit-lifetime synchronous slot and is never shared with `is_callable` pins.
 
 State close releases all remaining holds. `wrapper.release()` invalidates the
 wrapper immediately and drops its hold synchronously via the bridge's
@@ -385,6 +411,592 @@ active drive, the driver delivers queued events between turns. After
 cleanup runs, while new `start`/`listen` calls raise `BrowserError` with
 `"browser state is closing"`.
 
+## Safe integers
+
+JavaScript APIs such as Canvas, WebGL, and DOM attributes expect IEEE-754
+`Number` values rather than `BigInt`. `BrowserValue.safe_int` and
+`BrowserValue:as_safe_int` convert integers within the exact IEEE-754 safe
+integer range `[-9007199254740991, 9007199254740991]` (`±(2^53 - 1)`):
+
+```text
+function BrowserValue.safe_int(n: integer): BrowserValue
+function BrowserValue:as_safe_int(): integer?
+```
+
+- `BrowserValue.safe_int(n)` raises if `n` lies outside `±(2^53 - 1)` and
+  otherwise returns `BrowserValue.is_float(n as float)`, which marshals as a
+  JavaScript `Number` without precision loss.
+- `v:as_safe_int()` returns the exact `integer` when `v` is `is_integer(n)`
+  within `±(2^53 - 1)` or `is_float(x)` where `x` is finite, integral, and
+  within `±(2^53 - 1)`; otherwise it returns `nil` (for non-numeric values,
+  fractional floats, `NaN`, infinities, and out-of-range numbers).
+
+## Outbound options bags
+
+`BrowserOptions` builds a validated, outbound-only plain JavaScript object for
+dictionary arguments (such as WebIDL option bags) without allocating temporary
+JS handles.
+
+```text
+function BrowserOptions.new(): BrowserOptions
+function BrowserOptions:set(key: string, val: BrowserValue): BrowserOptions
+function BrowserOptions:set_null(key: string): BrowserOptions
+function BrowserOptions:set_boolean(key: string, val: boolean): BrowserOptions
+function BrowserOptions:set_integer(key: string, val: integer): BrowserOptions
+function BrowserOptions:set_safe_int(key: string, val: integer): BrowserOptions
+function BrowserOptions:set_float(key: string, val: float): BrowserOptions
+function BrowserOptions:set_string(key: string, val: string): BrowserOptions
+function BrowserOptions:set_bytes(key: string, val: string): BrowserOptions
+function BrowserOptions:set_handle(key: string, val: BrowserHandle): BrowserOptions
+function BrowserOptions:set_options(key: string, val: BrowserOptions): BrowserOptions
+function BrowserOptions:set_opt_boolean(key: string, val: boolean?): BrowserOptions
+function BrowserOptions:set_opt_integer(key: string, val: integer?): BrowserOptions
+function BrowserOptions:set_opt_safe_int(key: string, val: integer?): BrowserOptions
+function BrowserOptions:set_opt_float(key: string, val: float?): BrowserOptions
+function BrowserOptions:set_opt_string(key: string, val: string?): BrowserOptions
+function BrowserOptions:set_opt_bytes(key: string, val: string?): BrowserOptions
+function BrowserOptions:set_opt_handle(key: string, val: BrowserHandle?): BrowserOptions
+function BrowserOptions:set_opt_options(key: string, val: BrowserOptions?): BrowserOptions
+function BrowserOptions:len(): integer
+```
+
+Every setter returns `self` for chaining. `set_null(key)` emits an own property
+whose value is JavaScript `null`; the `set_opt_*` helpers omit `key` completely
+when `val` is `nil`. `len()` returns the count of top-level entries.
+
+### Bounded options bags
+
+`BrowserOptions:set` enforces fixed structural bounds before modifying the bag
+(if validation or allocation raises, the bag remains unchanged):
+
+- **Keys:** Valid UTF-8, at most **256** UTF-8 bytes, never `"__proto__"`, and
+  never duplicated within the same bag.
+- **Total pairs:** At most **64** total key-value entries across a bag and its
+  nested child bags.
+- **Nesting depth:** At most **2** levels. A top-level bag may contain flat
+  depth-1 child bags via `set_options` or `set_opt_options`, and child bags are
+  shallow-snapshotted on insertion so later mutations to the child do not alter
+  the parent. Inserting a bag into itself or inserting a bag that already holds
+  a nested bag raises.
+- **Values:** Callables (`is_callable` and `is_sync_callable`) are rejected, and
+  `is_string` values must be valid UTF-8. Handle liveness and Lua-state
+  ownership for `is_handle` entries are checked when the bag is marshalled to
+  JavaScript.
+
+On the JavaScript side, the loader decodes an options bag into a null-prototype
+plain object (`Object.create(null)`) with own enumerable data properties.
+
+## Capability-attenuated reflection
+
+`BrowserHandle` exposes eight synchronous reflection operations that run
+against JavaScript objects, constructors, and 1-hop property paths without
+hand-written per-method JS glue:
+
+```text
+function BrowserHandle:get(member: string): BrowserValue
+function BrowserHandle:set(member: string, val: BrowserValue)
+function BrowserHandle:invoke(member: string, ...: BrowserValue): BrowserValue
+function BrowserHandle:construct(...: BrowserValue): BrowserHandle
+function BrowserHandle:instance_of(ctor: BrowserHandle): boolean
+function BrowserHandle:get_path(first: string, second: string): BrowserValue
+function BrowserHandle:set_path(first: string, second: string, val: BrowserValue)
+function BrowserHandle:invoke_path(first: string, second: string, ...: BrowserValue): BrowserValue
+```
+
+- `get`, `set`, and `invoke` read, write, or invoke a manifest-authorized
+  member on `self`.
+- `construct(...)` invokes a constructor handle authorized for `construct` and
+  returns the new `BrowserHandle`.
+- `instance_of(ctor)` evaluates `self instanceof ctor` when `self` carries
+  reflection capability and `ctor` is authorized for `instanceof`.
+- `get_path`, `set_path`, and `invoke_path` execute a 1-hop operation
+  (`self[first][second]`, `self[first][second] = val`, or
+  `self[first][second](...)`) without allocating an intermediate `BrowserHandle`;
+  both hops must be authorized by the reflection manifest.
+
+Reflection is **closed by default** and **manifest-only** (there is no
+unrestricted mode). Calling any reflection method on an instance created
+without `create({ reflection })` raises a capability error. Most projects
+generate the exact least-privilege manifest automatically with
+[`titan-dts-gen`](browser-target.md#generating-typed-bindings-from-dts).
+
+### Reflection manifest schema
+
+Pass `reflection` to `create({ reflection })` as either a single version-1
+manifest object or a non-empty array of version-1 manifests (compiled and
+merged once in `create()`; unknown keys or conflicting policies throw
+`TypeError` synchronously):
+
+| Top-level key | Type | Purpose |
+| --- | --- | --- |
+| `version` | `1` (required) | Schema version; must equal `1`. |
+| `brands` | `Array<Brand>` | Prototype, constructor, target, or nominal brand rules. |
+| `bindingCaps` | `{ [name]: { nominalBrand?, caps?, construct?, awaitPolicy? } }` | Initial capabilities, nominal brand tag, constructor opt-out (`construct: false`), and `awaitPolicy` granted to `browser.binding(name)`. |
+| `bindingPolicies` | `{ [name]: BindingPolicy }` | Argument validation (`argBrands`, `argCaps`, `acceptsOpaque`) and return egress policy (`returnCaps`, `resultBrand`, `callableReturn`, `passableFnReturn`, `opaqueReturn`, `declassifyReturn`, `awaitPolicy`) for synchronous `binding:call(...)`. |
+| `bindingsAsync` | `{ [name]: AsyncBindingPolicy }` | Promise ownership (`ownership: "detachable" | "retained"`), `AbortSignal` wiring (`signalArg`, `signalProp`), and shared argument/return egress policy for `binding:call_async(...)`. |
+
+Shared security predicates (`acceptsOpaque`, `returnCaps`, `resultBrand`,
+`callableReturn`, `passableFnReturn`, `opaqueReturn`, `awaitPolicy`,
+`argBrands`, `argCaps`) are normalized across `bindingPolicies` and
+`bindingsAsync` so synchronous and asynchronous calls on the same binding
+enforce identical authority.
+
+Each entry in `brands` specifies an optional `id` string, **exactly one**
+anchor, and instance operation arrays (`get`, `set`, `invoke`, `invokeAsync`):
+
+| Brand anchor | Accepted value | Extra brand fields |
+| --- | --- | --- |
+| `ctor` | JavaScript constructor function (forbidden: `Object`, `Function`, `Proxy`, `Reflect`, `eval`, `AsyncFunction`, `GeneratorFunction`, `AsyncGeneratorFunction`, or any constructor whose `.prototype` is missing, `Object.prototype`, or `Function.prototype`). Registers instance rules on `ctor.prototype`. | `construct` (`boolean` or policy object), `instanceof` (`boolean`), `call` (`boolean`), `staticGet`, `staticSet`, `staticInvoke`, `staticInvokeAsync` |
+| `prototype` | Prototype object (never `Object.prototype` or `Function.prototype`). | None |
+| `target` | One specific object or function identity (never `globalThis` or a forbidden constructor). | None |
+| `nominal` | Non-empty brand name string attached via `resultBrand` or `bindingCaps[name].nominalBrand`; dispatches own data properties and own methods only. | None |
+
+Each entry in `get`, `set`, `invoke`, `invokeAsync` (and their `static*`
+equivalents) is either a member name string or a descriptor object
+`{ name, ... }`. Forbidden member names (`__proto__`, `prototype`,
+`constructor`, `__defineGetter__`, `__defineSetter__`, `__lookupGetter__`,
+`__lookupSetter__`) are rejected at manifest compile time and at runtime.
+
+| Descriptor option | Applies to | Purpose |
+| --- | --- | --- |
+| `resultBrand`, `returnCaps`, `awaitPolicy` | Member, `construct`, `bindingPolicies`, `bindingsAsync` | Grant nominal brand tag, named capabilities, or nested `Promise` fulfillment egress policy. |
+| `callableReturn`, `passableFnReturn` | Member, `bindingPolicies`, `bindingsAsync` | Grant callable/passable-function rights on returned function handles (not allowed on `construct`). |
+| `opaqueReturn` | Member, `construct`, `bindingPolicies`, `bindingsAsync` | Return a zero-capability opaque handle (mutually exclusive with `returnCaps`, `resultBrand`, `callableReturn`, `passableFnReturn`, and `declassifyReturn`). |
+| `declassifyReturn` | `bindingPolicies` only | Mutually exclusive with `opaqueReturn`; grants reflection (plus callable and passable-function rights when the value is a function) along with any configured `returnCaps`, `resultBrand`, and `awaitPolicy` to an object or function returned by that binding. |
+| `acceptsOpaque` | `bindingPolicies`, `bindingsAsync` | Permit passing opaque handles as arguments to that binding. |
+| `argBrands` | Member, `construct`, `bindingPolicies`, `bindingsAsync` | Maps non-negative argument index strings (`"0"`, `"1"`, …) to a brand name string or `{ anyOf: string[], nullable?: boolean, optional?: boolean }`. |
+| `argCaps` | Member, `construct`, `bindingPolicies`, `bindingsAsync` | Maps non-negative argument index strings to arrays of required capability names. |
+| `own` | `invoke`, `invokeAsync` | Permit dispatching an own data function on the target. |
+| `createOwn` | `set` | Allow defining a new own data property on an extensible object. |
+| `accessor` | `get`, `set` | Required (`true`) to invoke an own accessor on a `target` anchor. |
+| `optional` | `get` | Allow a missing own data property to return `undefined` (`is_nil()`) provided no prototype up to depth 32 shadows it. |
+| `ownership`, `signalArg`, `signalProp` | `invokeAsync`, `staticInvokeAsync`, `bindingsAsync` | Set Promise ownership (`"detachable"` default, or `"retained"`) and `AbortController` signal injection (`signalArg` index or `null`, `signalProp` default `"signal"`). |
+
+Manifest-grantable capability names (`returnCaps`, `argCaps`, `bindingCaps.caps`):
+
+| Capability | Authorizes |
+| --- | --- |
+| `bufferRead` | `typed_array_byte_length`, `typed_array_length`, `typed_array_read_bytes`, `typed_array_subarray` |
+| `bufferWrite` | `typed_array_write_bytes`, `typed_array_write_byte_range`, `typed_array_write_owned_*` |
+| `domObserve` | `listen_dom_events`, `listen_resize` |
+| `domPrevent` | `prevent_default`, `prevent_codes`, `stop_propagation` in `listen_dom_events` |
+| `domExtract` | `ignore_selector`, `match_selector`, `extract_attr` in `listen_dom_events` |
+| `construct` | `BrowserHandle:construct`, `BrowserHandle:instance_of` |
+| `await` | `BrowserHandle:await_promise` |
+
+**Default capabilities (without vs. with `create({ reflection })`):**
+
+- **Without `reflection`:** Non-function handles obtained directly from
+  `browser.binding(name)` automatically receive argument-passing, `await`,
+  `bufferRead`, `bufferWrite`, `domObserve`, `domPrevent`, and `domExtract`
+  rights; function bindings receive call, argument-passing, function-passing,
+  and `await` rights. Handles returned by calls or request settlements receive
+  only argument-passing and `await` rights (plus call/function-passing for
+  functions), and handles created by `typed_array_alloc` / `typed_array_from_*`
+  receive argument-passing, `bufferRead`, and `bufferWrite`. Consequently,
+  without a reflection manifest, `listen_dom_events` and `listen_resize` work
+  only on targets obtained directly from `browser.binding(name)`, not on
+  elements returned from a binding call.
+- **With `reflection`:** Handles from `browser.binding(name)` receive
+  argument-passing and reflection rights (plus call and function-passing for
+  functions, and `construct` for manifest-authorized constructors unless
+  `bindingCaps[name].construct === false`), together with any capabilities
+  explicitly listed in `bindingCaps[name].caps`.
+
+Prototype-anchored methods and accessors are pinned at manifest compile time
+and checked for prototype-chain shadowing before every invocation.
+
+## Bulk byte transfer
+
+`titan.browser` separates bulk byte transfer into two modes so numeric arrays,
+pixel buffers, and blobs cross the Wasm/JS boundary without extra copies or
+dangling Wasm memory views.
+
+### Mode 1: Retained TypedArrays
+
+Mode 1 allocates JS-owned `TypedArray` handles whose backing `ArrayBuffer`
+survives Wasm `memory.grow()` and Lua GC:
+
+```text
+const TYPED_U8: integer = 1          -- Uint8Array
+const TYPED_U8_CLAMPED: integer = 2  -- Uint8ClampedArray
+const TYPED_I8: integer = 3          -- Int8Array
+const TYPED_I16: integer = 4         -- Int16Array
+const TYPED_U16: integer = 5         -- Uint16Array
+const TYPED_I32: integer = 6         -- Int32Array
+const TYPED_U32: integer = 7         -- Uint32Array
+const TYPED_F32: integer = 8         -- Float32Array
+const TYPED_F64: integer = 9         -- Float64Array
+
+function typed_array_alloc(kind: integer, elem_count: integer): BrowserHandle
+function typed_array_from_bytes(kind: integer, bytes: string): BrowserHandle
+function typed_array_from_owned_u8(kind: integer, src: owned unsigned char[],
+    byte_offset: integer?, byte_length: integer?): BrowserHandle
+function typed_array_from_owned_f32(src: owned float[],
+    src_offset: integer?, count: integer?): BrowserHandle
+function typed_array_byte_length(handle: BrowserHandle): integer
+function typed_array_length(handle: BrowserHandle): integer
+function typed_array_read_bytes(handle: BrowserHandle,
+    byte_offset: integer?, byte_length: integer?): string
+function typed_array_subarray(handle: BrowserHandle,
+    begin: integer, finish: integer?): BrowserHandle
+function typed_array_write_bytes(dst: BrowserHandle, elem_offset: integer, src: string)
+function typed_array_write_byte_range(dst: BrowserHandle, byte_offset: integer, src: string)
+function typed_array_write_owned_u8(dst: BrowserHandle, elem_offset: integer,
+    src: owned unsigned char[], src_offset: integer?, count: integer?)
+function typed_array_write_owned_i8(dst: BrowserHandle, elem_offset: integer,
+    src: owned signed char[], src_offset: integer?, count: integer?)
+function typed_array_write_owned_i16(dst: BrowserHandle, elem_offset: integer,
+    src: owned short[], src_offset: integer?, count: integer?)
+function typed_array_write_owned_u16(dst: BrowserHandle, elem_offset: integer,
+    src: owned unsigned short[], src_offset: integer?, count: integer?)
+function typed_array_write_owned_i32(dst: BrowserHandle, elem_offset: integer,
+    src: owned int[], src_offset: integer?, count: integer?)
+function typed_array_write_owned_u32(dst: BrowserHandle, elem_offset: integer,
+    src: owned unsigned int[], src_offset: integer?, count: integer?)
+function typed_array_write_owned_f32(dst: BrowserHandle, elem_offset: integer,
+    src: owned float[], src_offset: integer?, count: integer?)
+function typed_array_write_owned_f64(dst: BrowserHandle, elem_offset: integer,
+    src: owned double[], src_offset: integer?, count: integer?)
+```
+
+- Fresh handles from `typed_array_alloc` and `typed_array_from_*` carry both
+  `bufferRead` and `bufferWrite` capabilities (plus reflection capability when
+  reflection is active).
+- Read helpers (`typed_array_byte_length`, `typed_array_length`,
+  `typed_array_read_bytes`, `typed_array_subarray`) require `bufferRead`,
+  reject detached buffers and views backed by Wasm linear memory, and preserve
+  capabilities on `typed_array_subarray` without ever minting write access on a
+  read-only handle.
+- Write helpers require `bufferWrite`. `typed_array_write_bytes` writes at
+  element index `elem_offset` and requires `#src` to be an exact multiple of
+  the destination element width; `typed_array_write_byte_range` writes at raw
+  `byte_offset`; each `typed_array_write_owned_*` checks that `dst` has the
+  expected `TypedArray` kind and copies little-endian bytes bit-for-bit.
+
+### Mode 2: Zero-copy leaf browser sinks
+
+Mode 2 feeds Titan `string` or counted `owned` C-array slices directly to
+browser leaf sinks without creating an intermediate JS `TypedArray` handle:
+
+```text
+function blob_from_bytes(src: string, mime_type: string?): BrowserHandle
+function blob_from_owned_u8(src: owned unsigned char[],
+    byte_offset: integer?, byte_length: integer?, mime_type: string?): BrowserHandle
+function image_data_from_rgba(width: integer, height: integer, rgba: string): BrowserHandle
+function image_data_from_owned_rgba(width: integer, height: integer,
+    src: owned unsigned char[], byte_offset: integer?): BrowserHandle
+function webgl_buffer_sub_data(gl: BrowserHandle, target: integer,
+    dst_byte_offset: integer, src: string)
+function webgl_buffer_sub_data_f32(gl: BrowserHandle, target: integer,
+    dst_byte_offset: integer, src: owned float[],
+    src_offset: integer?, count: integer?)
+function webgl_tex_sub_image_2d(gl: BrowserHandle, target: integer, level: integer,
+    xoffset: integer, yoffset: integer, width: integer, height: integer,
+    format: integer, pixel_type: integer, src: string)
+function webgl_tex_sub_image_2d_u8(gl: BrowserHandle, target: integer, level: integer,
+    xoffset: integer, yoffset: integer, width: integer, height: integer,
+    format: integer, pixel_type: integer, src: owned unsigned char[],
+    byte_offset: integer?, byte_length: integer?)
+function webgl_tex_sub_image_2d_f32(gl: BrowserHandle, target: integer, level: integer,
+    xoffset: integer, yoffset: integer, width: integer, height: integer,
+    format: integer, pixel_type: integer, src: owned float[],
+    src_offset: integer?, count: integer?)
+```
+
+- **`Blob` sinks and `directBlobBorrow`:** By default (`create({ directBlobBorrow: false })`),
+  `blob_from_bytes` and `blob_from_owned_u8` copy bytes into a fresh
+  `ArrayBuffer` before calling `new Blob(...)` so non-WebIDL hosts (such as
+  Node) never retain a view into Wasm memory. When a native WebIDL browser host
+  explicitly passes `create({ directBlobBorrow: true })` and Wasm memory is a
+  non-shared `ArrayBuffer`, the sink constructs `Blob` directly from a
+  transient `Uint8Array` view. `titan-browser-run --engine chromium` defaults
+  `directBlobBorrow` to `true` unless overridden; Node runs keep `false`.
+- **`ImageData` sinks:** Require positive 32-bit `width` and `height` with
+  exact RGBA byte length `width * height * 4` (for `image_data_from_rgba`) or
+  at least `width * height * 4` bytes from `byte_offset` (for
+  `image_data_from_owned_rgba`).
+- **WebGL sinks:** Require reflection manifest authorization for
+  `invoke: "bufferSubData"` or `invoke: "texSubImage2D"` on `gl` (without
+  `argBrands` or `argCaps` on that rule) and validate pixel-type alignment for
+  `webgl_tex_sub_image_2d*` before creating a transient view over Wasm memory.
+
+## Promise async wrappers
+
+Three methods turn reflection-authorized Promise-returning methods,
+Promise-returning bindings, and existing JavaScript `Promise` handles into
+tracked one-shot `BrowserRequest`s:
+
+```text
+function BrowserHandle:invoke_async(
+    member: string,
+    completion: function (...: BrowserValue): BrowserValue,
+    failure: function (...: BrowserValue): BrowserValue,
+    ...: BrowserValue): BrowserRequest
+function BrowserHandle:call_async(
+    completion: function (...: BrowserValue): BrowserValue,
+    failure: function (...: BrowserValue): BrowserValue,
+    ...: BrowserValue): BrowserRequest
+function BrowserHandle:await_promise(
+    completion: function (...: BrowserValue): BrowserValue,
+    failure: function (...: BrowserValue): BrowserValue): BrowserRequest
+```
+
+- **`invoke_async(member, completion, failure, ...)`** invokes a member
+  authorized in the reflection manifest's `invokeAsync` or `staticInvokeAsync`
+  list and attaches fulfillment/rejection delivery to `completion`/`failure`.
+- **`call_async(completion, failure, ...)`** calls an authorized
+  Promise-returning function handle using any manifest `bindingsAsync` policy.
+- **Ownership (`detachable` vs `retained`):** Both `invoke_async` and
+  `call_async` default to `detachable` ownership unless the manifest rule
+  declares `ownership: "retained"`.
+- **`AbortSignal` wiring:** When the manifest rule declares `signalArg` (and
+  optional `signalProp`, default `"signal"`), the host creates an
+  `AbortController`, injects `controller.signal` into the options bag at
+  argument position `signalArg` (allocating a plain object if the argument is
+  omitted or `nil`, or adding `signalProp` if not already set on a passed
+  `BrowserOptions` bag), and aborts the controller if `request:cancel()` or
+  `dispose()` cancels the request.
+- **`await_promise(completion, failure)`** awaits an existing native JavaScript
+  `Promise` handle as a detachable one-shot request. When reflection is active,
+  the handle must carry the `await` capability; fulfillment marshals through
+  the handle's `awaitPolicy` if present, or argument-passing-only egress for
+  objects (no reflection or buffer capabilities) and no rights for functions
+  otherwise.
+
+## Synchronous JavaScript callbacks
+
+Ordinary `BrowserValue.is_callable` wrappers always return JavaScript Promises.
+When a browser API requires a synchronous JavaScript callback (such as
+`Array.prototype.sort`, a custom element callback, or a synchronous visitor),
+pin a restricted non-yielding callable with `browser.sync_callback`:
+
+```text
+record BrowserSyncCallback
+
+function sync_callback(
+    callback: function (...: BrowserValue): BrowserValue): BrowserSyncCallback
+function BrowserSyncCallback:is_open(): boolean
+function BrowserSyncCallback:close()
+```
+
+Pass a live handle to JavaScript with `BrowserValue.is_sync_callable(cb)`:
+
+- **Explicit lifetime:** Each `sync_callback(fn)` allocates a dedicated
+  synchronous callback slot (separate from `is_callable` pins) and exposes one
+  stable frozen JavaScript function until `cb:close()` is called. Always close
+  explicitly with `defer cb:close()` or a [`HandleScope`](#handle-scopes);
+  `cb:close()` invalidates the JavaScript wrapper synchronously (subsequent JS
+  calls throw `TITAN_BROWSER_HANDLE`) and is idempotent. While any owner-state
+  `BrowserSyncCallback` is open, [`relinquish(true)`](#driver-interface-low-level)
+  waits rather than returning `RELINQUISH_IDLE`.
+- **No suspension and reentry limits:** Invoking the JavaScript wrapper enters
+  `titan_browser_call_sync` on a reusable callback thread in no-switch mode.
+  Coroutine switches and `async` waits raise, calling
+  `initialize`/`run`/`call`/`callTask`/`drain` while a sync callback is active
+  rejects with `TITAN_BROWSER_REENTRY`, and synchronous callback nesting is
+  capped at **16** levels.
+- **Errors and return values:** A Titan `raise` inside the callback throws a
+  JavaScript error to the caller without poisoning the instance; a Wasm trap
+  poisons the instance. Calling a closed handle, or calling after disposal,
+  exit, or poison, fails before entering Wasm.
+
+## Coalescing DOM event adapters
+
+Three high-level adapters wrap reserved SDK sources (`titan:dom_events`,
+`titan:raf`, `titan:resize`) so high-frequency DOM, animation-frame, and resize
+notifications coalesce in JavaScript and arrive as flat scalar tuples without
+re-entering Wasm on every dispatch:
+
+```text
+record DomEventSpec
+  const type: string
+  const coalesce: string?          -- "none", "replace", or "accumulate"
+  const passive: boolean?
+  const capture: boolean?
+  const prevent_default: boolean?
+  const prevent_codes: string?     -- comma-separated KeyboardEvent.code list
+  const stop_propagation: boolean?
+  const ignore_selector: string?   -- CSS selector via closest()
+  const ignore_skips_emit: boolean?
+  const match_selector: string?    -- CSS selector via closest() for delegation
+  const extract_attr: string?      -- attribute extracted from matched element
+end
+
+record DomEventConfig
+  const max_queue: integer?        -- [1, 4096], default 256
+  const signal: BrowserHandle?     -- optional AbortSignal handle
+end
+
+function listen_dom_events(
+    target: BrowserHandle,
+    specs: {DomEventSpec},
+    on_event: function (...: BrowserValue): BrowserValue,
+    on_error: function (...: BrowserValue): BrowserValue,
+    config: DomEventConfig?): BrowserRequest
+
+function listen_raf(
+    on_frame: function (float, integer): (),
+    on_error: (function (string, BrowserHandle, boolean): ())?,
+    signal: BrowserHandle?): BrowserRequest
+
+function listen_resize(
+    target: BrowserHandle,
+    on_resize: function (float, float, float, float, float): (),
+    on_error: (function (string, BrowserHandle, boolean): ())?,
+    box: string?,
+    signal: BrowserHandle?): BrowserRequest
+```
+
+- **`listen_dom_events(target, specs, on_event, on_error, config?)`** attaches
+  between **1** and **32** `DomEventSpec` entries to an `EventTarget` handle.
+  `target` must carry `domObserve` capability, plus `domPrevent` whenever any
+  spec sets `prevent_default`, `prevent_codes`, or `stop_propagation`, and
+  `domExtract` whenever any spec sets `ignore_selector`, `match_selector`, or
+  `extract_attr`. CSS selectors are validated eagerly before any listener
+  attaches.
+  - **Coalescing defaults:** `"replace"` for `pointermove`, `mousemove`,
+    `touchmove`, and `scroll`; `"accumulate"` for `wheel` (only valid on
+    `wheel`; sums `deltaX`/`deltaY`/`deltaZ` and event count while `deltaMode`
+    matches); `"none"` for all other events.
+  - **Passive and filtering rules:** `passive = true` cannot combine with
+    `prevent_default` or `prevent_codes` (omitting `passive` defaults to
+    `false` when preventing default). `ignore_skips_emit` defaults to `true`.
+  - **Queue overflow and abort termination:** `on_error` receives
+    `(message, thrown_handle, is_terminal)`. Discrete events exceeding
+    `max_queue` (default `256`, ceiling `4096`) emit a non-terminal
+    `TITAN_BROWSER_OVERFLOW` failure (`is_terminal == false`). When
+    `config.signal` aborts, the host detaches listeners, delivers one terminal
+    failure (`is_terminal == true`), and the wrapper closes the `BrowserRequest`
+    automatically; if `signal` is already aborted, the returned request is
+    already closed.
+- **`listen_raf(on_frame, on_error?, signal?)`** subscribes to coalescing
+  `requestAnimationFrame` callbacks delivering `(timestamp: float, skipped_count: integer)`.
+- **`listen_resize(target, on_resize, on_error?, box?, signal?)`** subscribes
+  to coalescing `ResizeObserver` snapshots on an `Element` handle carrying
+  `domObserve`, delivering `(content_width, content_height, border_width, border_height, device_pixel_ratio)`.
+  `box`, when supplied, must be `"content-box"`, `"border-box"`, or
+  `"device-pixel-content-box"`.
+
+Per-family scalar tuples delivered to `listen_dom_events`'s `on_event`:
+
+| Family | Event types | Tuple arguments |
+| --- | --- | --- |
+| Keyboard | `keydown`, `keyup` | `(type, timeStamp, defaultPrevented, code, key, repeat, shiftKey, ctrlKey, altKey, metaKey)` |
+| Pointer / Mouse | `pointerdown`, `pointermove`, `pointerup`, `pointercancel`, `mousemove`, `mousedown`, `mouseup`, `click`, `dblclick`, `contextmenu` | `(type, timeStamp, defaultPrevented, clientX, clientY, button, buttons, pointerId, pointerType, shiftKey, ctrlKey, altKey, metaKey, matchedAttr)` |
+| Wheel | `wheel` | `(type, timeStamp, defaultPrevented, deltaX, deltaY, deltaZ, deltaMode, clientX, clientY, shiftKey, ctrlKey, altKey, metaKey, count)` |
+| Input | `input`, `change` | `(type, timeStamp, defaultPrevented, value, checked, inputType, matchedAttr)` |
+| Visibility | `visibilitychange` | `(type, timeStamp, defaultPrevented, hidden, visibilityState)` |
+| Other | Any other DOM event | `(type, timeStamp, defaultPrevented, matchedAttr)` |
+
+```titan
+local browser = import "browser"
+local type Value = browser.BrowserValue
+
+function attach_controls(
+    canvas: browser.BrowserHandle,
+    signal: browser.BrowserHandle,
+    on_tick: function(float, integer): ()): (browser.BrowserRequest, browser.BrowserRequest)
+  local input = browser.listen_dom_events(
+      canvas,
+      {
+        browser.DomEventSpec { type = "pointermove", coalesce = "replace" },
+        browser.DomEventSpec {
+          type = "keydown",
+          prevent_codes = "Space,ArrowUp,ArrowDown",
+        },
+      },
+      function(...: Value): Value
+        -- Handle per-family scalar tuple.
+        return Value.is_nil()
+      end,
+      function(...: Value): Value
+        if #... >= 2 then
+          browser.failure_text(...[1], ...[2])
+        end
+        return Value.is_nil()
+      end,
+      browser.DomEventConfig { max_queue = 128, signal = signal })
+  local raf = browser.listen_raf(on_tick, nil, signal)
+  return input, raf
+end
+```
+
+## Handle scopes
+
+`HandleScope` is a pure-Titan LIFO cleanup owner for heterogeneous
+`BrowserHandle`, `BrowserRequest`, `BrowserSyncCallback`, and synchronous
+domain cleanup closures:
+
+```text
+record HandleScope
+
+function HandleScope.new(initial_capacity: integer?): HandleScope
+function HandleScope:reserve(additional: integer)
+function HandleScope:acquire_handle(factory: function (): BrowserHandle): BrowserHandle
+function HandleScope:acquire_request(factory: function (): BrowserRequest): BrowserRequest
+function HandleScope:acquire_sync_callback(
+    callback: function (...: BrowserValue): BrowserValue): BrowserSyncCallback
+function HandleScope:track_handle(handle: BrowserHandle): BrowserHandle
+function HandleScope:track_request(request: BrowserRequest): BrowserRequest
+function HandleScope:track_sync_callback(cb: BrowserSyncCallback): BrowserSyncCallback
+function HandleScope:track_cleanup(cleanup: function (): ())
+function HandleScope:detach_handle(handle: BrowserHandle): boolean
+function HandleScope:detach_request(request: BrowserRequest): boolean
+function HandleScope:detach_sync_callback(cb: BrowserSyncCallback): boolean
+function HandleScope:detach_all()
+function HandleScope:move_to(target: HandleScope)
+function HandleScope:move_handle_to(handle: BrowserHandle, target: HandleScope): boolean
+function HandleScope:move_request_to(request: BrowserRequest, target: HandleScope): boolean
+function HandleScope:move_sync_callback_to(
+    cb: BrowserSyncCallback, target: HandleScope): boolean
+function HandleScope:len(): integer
+function HandleScope:is_closed(): boolean
+function HandleScope:close()
+```
+
+- Pair `local scope = browser.HandleScope()` with `defer scope:close()`.
+- Prefer `acquire_handle`, `acquire_request`, and `acquire_sync_callback` over
+  `track_*`: they pre-reserve slot headroom before invoking `factory` or
+  `sync_callback` so adoption cannot fail with out-of-memory after host
+  acquisition, and immediately close the newly acquired resource if the scope
+  closed during acquisition.
+- `track_handle`, `track_request`, and `track_sync_callback` close the passed
+  resource before re-raising if the scope is closed/closing or headroom
+  reservation fails. `track_cleanup` accepts only synchronous (non-yielding)
+  closures and raises without invoking `cleanup` on failure.
+- `detach_*` removes the most recently tracked occurrence without closing it
+  (returning `true` if found); `move_to` and `move_*_to` pre-reserve headroom
+  on `target` before mutating `self` so failed transfers leave `self` intact.
+- `close()` runs all tracked cleanups synchronously in LIFO order, continues
+  closing remaining entries if an earlier cleanup raises, and re-raises the
+  first error with its original traceback. `close()` is idempotent once closed
+  and raises if called reentrantly while already closing.
+
+```titan
+local browser = import "browser"
+local type Value = browser.BrowserValue
+
+function draw_box(canvas: browser.BrowserHandle, x: float, y: float)
+  local scope = browser.HandleScope()
+  defer scope:close()
+
+  local opts = browser.BrowserOptions()
+  opts:set_boolean("alpha", false)
+  local ctx = scope:acquire_handle(function(): browser.BrowserHandle
+    local result = canvas:invoke("getContext", Value.is_string("2d"),
+        Value.is_options(opts))
+    case result
+    when is_handle(h) then return h
+    end
+    raise "expected 2D context handle"
+  end)
+  ctx:set("fillStyle", Value.is_string("#336699"))
+  ctx:invoke("fillRect", Value.is_float(x), Value.is_float(y),
+      Value.is_float(80.0), Value.is_float(40.0))
+end
+```
+
 ## Reserved SDK bindings
 
 Binding names starting with `titan:` are reserved for the browser SDK (passing
@@ -405,6 +1017,9 @@ should use [`timer`](standard-library-timer.md#on-the-browser),
 | `titan:stdio` | `call(is_string(name))` | Returns declared `stdinKind`/`stdoutKind`/`stderrKind`, or `is_nil()`. |
 | `titan:fetch` | `call` (`has-cache`, `new`, `close`); `start` (`open`, `read`) | Host `fetch` session with `AbortController`, NUL-delimited header pack, and streamed body chunks. |
 | `titan:websocket` | `listen` (`connect`); `call` (`take`, `buffered`, `send`, `close`) | Host `WebSocket` lifecycle (`open`, `text`, `binary`, `close`), message extraction, and send/close. |
+| `titan:dom_events` | `listen(on_event, on_error, target, config?, ...specs)` | Coalescing / bounded-discrete DOM `EventTarget` listener backing [`listen_dom_events`](#coalescing-dom-event-adapters). |
+| `titan:raf` | `listen(on_frame, on_error, options?)` | Coalescing `requestAnimationFrame` listener backing [`listen_raf`](#coalescing-dom-event-adapters). |
+| `titan:resize` | `listen(on_resize, on_error, target, options?)` | Coalescing `ResizeObserver` listener backing [`listen_resize`](#coalescing-dom-event-adapters). |
 | `titan:process` | `start` (`create`); `listen` (`attach`); `call` (`write`, `in_eof`, `credit`, `rclose`, `is_running`, `kill`, `abort`) | Browser virtual-process runtime (`create({ processes })`), present only when the image links `os.spawn` or `lua`. |
 | `titan:thread` | `call` (`set_spawn_env`); `start` (`wait_send`, `wait_recv`, `wait_finish`, `wait_retire`); `listen` (`cancel`) | Browser thread runtime (`SharedArrayBuffer` WaitHub and spawn environment handoff, authenticated by per-instance 128-bit capability key), present only when the image links `titan.thread`. |
 
@@ -439,9 +1054,9 @@ function main_failed(message: string, trace: string)
   (`setImmediate` / `MessageChannel`) and flushes buffered output. With
   `wait = false`, it resumes after one macrotask (`RELINQUISH_RESUMED`). With
   `wait = true`, it returns `RELINQUISH_IDLE` immediately when no wake source
-  exists (no queued item, open request/listener, open `BrowserPin`, or pending
-  wake); otherwise it sleeps until woken. Once `dispose()` starts, resumed
-  relinquishes return `RELINQUISH_DISPOSING`.
+  exists (no queued item, open request/listener, open `BrowserPin`, open
+  `BrowserSyncCallback`, or pending wake); otherwise it sleeps until woken.
+  Once `dispose()` starts, resumed relinquishes return `RELINQUISH_DISPOSING`.
 - `drive_end(exit_code)` ends the drive; a non-nil `exit_code` latches exit
   status on the instance ([loader exit](browser-target.md#exit)).
 - `wake()` wakes a waiting drive safely from any state or handler.

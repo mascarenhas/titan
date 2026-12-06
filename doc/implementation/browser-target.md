@@ -63,8 +63,9 @@ The implementation is spread over:
   host-only paths compile out under `TITAN_TARGET_BROWSER`, and the runtime
   headers `titan.h`, `titan/ffi.h`, and `transfer.h`, which carry a `__wasm__`
   include branch;
-* the installed bridge contract `titan/browser.h` and the browser-only module
-  `titan/browser.browser.titan` ([browser bridge runtime](browser-bridge.md));
+* the installed bridge contract `titan/browser.h` and the browser-only folder
+  module `titan/browser/` (`browser.browser.titan` and its contributors;
+  [browser bridge runtime](browser-bridge.md));
 * `titan-runtime/browser/`: the private C/JS trace adapter header
   `titan-browser-trace.h`, the zero-dependency WebAssembly factory
   `titan-wasm-factory.mjs` (owning JSPI, the 19 WASI imports, bridge and
@@ -574,11 +575,12 @@ whole-file variants: `TITAN_COROUTINE_STACK_SIZE` for `coroutine`, and
 for `path`. The [library nesting policies](#nesting-limits) are shared with
 native targets and need no browser-specific defines.
 
-The provider includes the browser-only `titan.browser` in
-`titan/browser.browser.titan`, with no native placeholder. It imports only
-`gc`; its [foreign entry points and state lifecycle](browser-bridge.md) live in
-`titan/browser.browser.titan` and the generated launcher, not in a native-only
-dependency or a second coroutine driver.
+The provider includes the browser-only `titan.browser` folder module under
+`titan/browser/` (`browser.browser.titan` plus `reflection`, `options`,
+`buffers`, `events`, and `handle_scope`), with no native placeholder. It
+imports only `gc`; its [foreign entry points and state lifecycle](browser-bridge.md)
+live in `titan/browser/browser.browser.titan` and the generated launcher, not
+in a native-only dependency or a second coroutine driver.
 
 `titan.async` is composed for the browser from its shared
 main `titan/async/async.titan` and the contributors
@@ -1034,7 +1036,7 @@ does not register a second driver.
 | `io` | Imports the selected OS facade and string helpers; no explicit initializer or host operation. | [`io.titan`](../../titan/io.titan) |
 | `os` | Constructs stable parent facades and transfer descriptors, with empty lazy Stdio storage. Sources and kind metadata are acquired only by later stream operations. | `stdin`, `stdout` and `stderr` in [`os.titan`](../../titan/os/os.titan); `parent_streams`, `Stdio:open_source` and `Stdio:kind` in [`stdio.browser.titan`](../../titan/os/stdio.browser.titan) |
 | `lua` | Creates its loading Map; creating and opening an independent state happens only in `new`, not at module load. The protected state opener installs the same stock profile and searcher as the launcher. | `loading` and `new` in [`lua.titan`](../../titan/lua/lua.titan); `lua_state_open_libraries` in [`worker.titan`](../../titan/lua/worker.titan) |
-| `browser` | Allocates and registers its state record, callback thread and handlers. Both owner and independent states initialize without an embedding attach step; only the owner identifies itself as the driver owner. | `state_record` and the module `do` block of [`browser.browser.titan`](../../titan/browser.browser.titan) |
+| `browser` | Allocates and registers its state record, callback thread and handlers. Both owner and independent states initialize without an embedding attach step; only the owner identifies itself as the driver owner. | `state_record` and the module `do` block of [`browser.browser.titan`](../../titan/browser/browser.browser.titan) |
 | `math` | Seeds its generator. | the module `do` block of [`math.titan`](../../titan/math.titan) |
 | `transfer` | Installs protobuf packet-context and nominal-loader callbacks, configures ephemerons, and builds closure-field descriptors. | the module `do` block of [`transfer.titan`](../../titan/transfer.titan) |
 | `coroutine` | Allocates its per-state `mco_runtime` in module storage. | the `runtime` variable of [`coroutine.titan`](../../titan/coroutine.titan) |
@@ -4013,7 +4015,8 @@ explicit `TITAN_NODE` before resolving their directories.
 
 `titan-browser-run.mjs` parses `[--engine node|chromium] [--timeout MS]
 [--grace MS] [--chrome PATH] [--cdp pipe|port] [--root DIR]
-[--allow-degraded-trace] [--imports FILE] [--processes FILE] [--js-test] FILE
+[--allow-degraded-trace] [--cross-origin-isolated] [--imports FILE]
+[--processes FILE] [--bindings FILE]... [--import-map FILE] [--js-test] FILE
 [-- ARG...]`. Defaults are Node, the CDP pipe, 30000 ms, and 1500 ms; the
 timeout is a positive and the grace a nonnegative safe integer. `--imports
 FILE` must name a regular `.mjs` file beneath `--root` (otherwise `--imports
@@ -4029,9 +4032,28 @@ and exposed as `context.processes` to `--js-test` harnesses; module specifiers
 resolve relative to `FILE` and are contained beneath `--root` (resolving
 symlinks and dangling symlinks up to 40 hops on Node and checking the served
 URL prefix on Chromium; escaping fails with `process path escapes --root`).
-Misuse prints `titan-browser-run: <detail>` and the usage to stderr and exits 2;
-`--help` prints the usage and `--version` prints `titan-browser-run: Titan
-0.6.4 browser runner (Node 26+)`, both to stderr with exit 0. `FILE` must be a
+`--bindings FILE` is repeatable and requires a regular `.mjs` or `.js` file
+beneath `--root` (refused with `--probe`); `execute()` in
+`titan-browser-page.mjs` loads each module and passes the list to
+`normalizeBindingsModules(loaded, env.host, { allowAmbient: true })` with a
+runner-managed host `{ root, canvas, signal }` (cleaned up in `finally`),
+forwarding the merged `bindings` and `reflection` to `create()` for direct
+images and exposing them on `context.bindings` / `context.reflection` for
+`--js-test`. `--import-map FILE` requires a regular `.json` file beneath
+`--root` (refused with `--probe`); `loadImportMap` accepts only a plain JSON
+object with a sole `"imports"` key mapping valid bare package specifiers
+(`isValidBareSpecifier`, matching `dts/naming.lua`) to relative `.mjs` or `.js`
+targets resolving beneath `--root`. On Chromium, the runner injects a
+`<script type="importmap">` tag (escaping `<` as `\u003c`) ahead of the page
+module script; on Node, `titan-browser-node-worker.mjs` installs a scoped
+`node:module` `registerHooks` resolver around `execute()` and deregisters it in
+`finally`. File and manifest validation errors for `--imports`, `--processes`,
+`--bindings`, and `--import-map` are thrown after `parse()` and exit 75 with
+`titan-browser-run: harness failure: <detail>` (without usage). CLI
+option-parsing misuse prints `titan-browser-run: <detail>` and the usage to
+stderr and exits 2; `--help` prints the usage and `--version` prints
+`titan-browser-run: Titan 0.6.4 browser runner (Node 26+)`, both to stderr with
+exit 0. `FILE` must be a
 regular `.mjs` file beneath the root, which defaults to its directory. Stdout
 carries only program bytes; every runner diagnostic goes to stderr. The module
 exports `within(root, path)` and `Monitor` and guards its top-level `main()`
@@ -4583,6 +4605,91 @@ the numbers never fail the test. `dod.test.mjs`, copied into the output with
 `expectations.mjs`, runs the image under `titan-browser-run --engine node
 --js-test` with the page's two bindings and the same server, and checks the
 same texts.
+
+## Offline `.d.ts` binding generator
+
+User-facing CLI, annotation, and composition reference:
+[Generating typed bindings from `.d.ts`](../language/browser-target.md#generating-typed-bindings-from-dts);
+in-browser compiler integration: [Browser playground bundle](playground-bundle.md).
+
+`titan-compiler/dts.lua` and its seven submodules under `titan-compiler/dts/`
+(`lexer.lua`, `parser.lua`, `jsdoc.lua`, `naming.lua`, `lower.lua`,
+`emit_titan.lua`, `emit_js.lua`) form a pure-Lua compiler pipeline with zero
+host I/O, zero `lfs`, and zero `argparse`. The same modules power both the
+offline CLI (`scripts/titan-dts-gen`, installed to
+`$(TITAN_INSTALL_TREE)/bin/titan-dts-gen` by `scripts/install_compiler.mk`,
+which installs `titan-compiler/dts/*.lua` under
+`$(TITAN_INSTALL_TREE)/share/lua/5.5/titan-compiler/dts/`) and in-memory
+browser compilation in `titan-compiler/playground.lua` (`titanc.wasm`).
+
+### Linear-time and browser-Lua-safe invariants
+
+Because `titanc.wasm` runs under browser Lua's `LUAI_MAXCCALLS = 100` ceiling
+and processes untrusted `.d.ts` inputs, every stage enforces explicit budgets
+and avoids quadratic backtracking:
+
+- **Hard compiler budgets (`dts.lua` / `dts/lexer.lua` / `dts/lower.lua`):**
+  `MAX_PROJECT_BYTES = 4 MiB`, `MAX_FILE_BYTES = 4 MiB`,
+  `MAX_TOKENS = 500,000`, `MAX_AST_NODES = 250,000`, `MAX_DIAGNOSTICS = 64`,
+  `MAX_NESTING_DEPTH = 64`, `MAX_INHERITANCE_DEPTH = 32`,
+  `MAX_FLATTENED_MEMBERS_PER_TYPE = 2,048`, `MAX_TOTAL_EMITTED_DECLS = 16,384`,
+  and `MAX_OUTPUT_BYTES = 8 MiB`.
+- **Single-pass LPegLabel lexer (`dts/lexer.lua`):** Tokenizes with zero `Cmt`
+  callbacks, zero Lua function captures inside `lpeg.match`, and zero recursive
+  `V(...)` rules (avoiding recursive C/LPeg stack growth under browser Lua's
+  `LUAI_MAXCCALLS = 100` ceiling). Tracks `(line, col)` inline in O(1) per
+  token and precomputes an O(M) bracket-match table (`match_close`) in one pass.
+- **Zero-backtracking parser (`dts/parser.lua`):** Advances monotonically over
+  the flat token array, resolves `(...)` vs `(...) => R` in O(1) through
+  `match_close[i]`, disambiguates object literals vs mapped types with 5-token
+  O(1) lookahead, and parses unions (`|`), intersections (`&`), and postfix
+  types iteratively within `MAX_NESTING_DEPTH = 64`.
+- **JSDoc and naming (`dts/jsdoc.lua`, `dts/naming.lua`):** Single-pass linear
+  scans (no backtracking `gsub`). `jsdoc.KNOWN_TITAN_TAGS` pins the 18 valid
+  `@titan-*` directives and diagnoses unknown `@titan-*` tags immediately.
+  `naming.to_snake_case` converts ASCII `camelCase` in O(L) bytes,
+  `naming.is_valid_bare_specifier` enforces bare package specifiers, and the
+  `Scope` collision tracker pre-reserves synthesized wrapper methods
+  (`from_handle`, `borrow_handle`, `raw_handle`, `is_owned`, `close`) while
+  citing both source locations on any collision.
+- **Semantic lowering (`dts/lower.lua`):** Resolves cross-file ambient
+  declarations, inheritance (`MAX_INHERITANCE_DEPTH = 32`), type aliases
+  (`resolve_type_alias` with cycle detection and context-keyed memoization),
+  and options records (`lower_options_symbol` enforcing `MAX_OPTIONS_DEPTH = 2`,
+  `MAX_OPTIONS_PAIRS = 64`, `MAX_OPTIONS_KEY_BYTES = 256`) iteratively without
+  unbounded recursion or outer-depth cache poisoning. `string_literal_union`
+  payloads (`values` + canonical `values_key`) are immutable shared arrays
+  copied in O(1) by `copy_type_ir` across alias chains. Callback transport
+  validation (`validate_callback_param_transport`) runs at each use site so
+  cached alias IR stays transport-agnostic and errors attribute to the calling
+  declaration.
+- **Streaming budgeted emitters (`dts.new_output_sink`, `dts/emit_titan.lua`, `dts/emit_js.lua`):**
+  `dts.new_output_sink(max_bytes)` provides a transactional multi-stream sink
+  (`begin_file`, `stream`, `write`, `line`, `write_escaped`, `abort`, `finish`)
+  that charges every fragment against `max_bytes` before retaining it.
+  `write_escaped` runs a zero-allocation exact escaped-length precheck
+  (`titan_string_len`, `js_string_len`, `js_comment_line_len`,
+  `sanitize_comment_line_len`) before allocating any escaped string so
+  escape-heavy inputs abort immediately upon exceeding remaining budget.
+  `emit_titan.lua` encodes control bytes as fixed-width `\xHH` and emits
+  lint-clean `.browser.titan` wrappers prefixed with `-- Generated by titan-dts-gen`.
+  `emit_js.lua` escapes `<`/`>`/`/`/`U+2028`/`U+2029` (structurally preventing
+  `</script`/`<!--`/`-->`), prefixes output with `// Generated by titan-dts-gen`,
+  and emits `createReflection`, `createGeneratedBindings`, `createGenerated`,
+  `bindingsEnvelope`, `composeBindings`, and frozen `requested*`/`required*`
+  host-approval metadata (with `options.allowAmbient` defaulting to `false`).
+
+### CLI host safety (`scripts/titan-dts-gen`)
+
+`scripts/titan-dts-gen` enforces bounded input reads (`MAX_FILE_BYTES`,
+`MAX_PROJECT_BYTES`), canonicalizes `--out-dir` and every planned output path
+before compilation and again after `mkdir_p` (rejecting symlinked outputs,
+path escapes, input overwrites, and physical destination aliases), classifies
+existing files strictly by their line-1 generator sentinel (`"generated"` vs
+`"user"`), checks byte-for-byte parity in `--check` mode without modifying disk,
+and replaces outputs atomically via a sibling temporary file (`wx` for
+brand-new targets; `uv.fs_mkstemp` when replacing an existing Unix file or
+writing on Windows), Unix `fs_fchmod` permission preservation, and `fs_rename`.
 
 ## Validation
 

@@ -77,7 +77,7 @@ print(m.sum_list(m.sample())) --> 10
 | 15 | [Interoperating with Lua](lua-interop.md) | Requiring Titan modules from Lua, cross-boundary representations, dynamic conversions versus strict guards, calling Lua via `lua`, and multiple states. |
 | 16 | [Calling C: The Foreign Function Interface](ffi.md) | Unsafe boundary rules, `foreign import`, C types, pointers, operators, casts, strings, automatic and `owned` storage, embedded C fields, and linking. |
 | 17 | [Foreign Functions and C Callbacks](foreign-functions.md) | Exporting C-ABI functions (`foreign function`, `.titan.h`), writing `local foreign function` callbacks, the GC-free raw-C subset, and safe wrappers. |
-| 18 | [WebAssembly and the Browser Target](browser-target.md) | First web page and Vite deployment, complete browser application, Browser SDK setup, `--target browser` outputs, loader API, and browser limits. |
+| 18 | [WebAssembly and the Browser Target](browser-target.md) | First web page and Vite deployment, complete browser application, Browser SDK setup, `--target browser` outputs, `.d.ts` binding generation (`titan-dts-gen`), loader API, `titan-browser-run`, and browser limits. |
 
 ### Part III — Standard Library Reference
 
@@ -140,7 +140,7 @@ imports each module by its short name; Lua loads the same module via `titan.<nam
 | [test](standard-library-test.md) | `"test"` | `"titan.test"` | Native & Browser | Native `test_*` discovery, assertions, subtests, scoped cleanup, skips, and filtering. |
 | [gc](standard-library-gc.md) | `"gc"` | `"titan.gc"` | Native & Browser | Weak Maps, ephemerons, reachability finalizers, `gc.keep_alive`, collector modes, and Lua 5.5 tuning. |
 | [lua](standard-library-lua.md) | `"lua"` | `"titan.lua"` | Native & Browser (subset) | Loading Lua chunks, `dofile`, `require`, and isolated `lua.Lua` states; native adds `run_async`. |
-| [browser](standard-library-browser.md) | `"browser"` | `"titan.browser"` | Browser only | Typed JavaScript handles, `BrowserValue` marshalling, async requests, and pinned callbacks. |
+| [browser](standard-library-browser.md) | `"browser"` | `"titan.browser"` | Browser only | Typed JavaScript handles, `BrowserValue` marshalling, capability-attenuated reflection, `BrowserOptions`, bulk `TypedArray`/zero-copy sinks, `Promise` wrappers, sync/async callbacks, coalescing DOM events, and `HandleScope`. |
 | [uv](standard-library-uv.md) | `"uv"` | `"titan.uv"` | Native only | Low-level public libuv binding for event loops, handles, requests, threads, and locks. |
 
 ### Part IV — Reference Appendices

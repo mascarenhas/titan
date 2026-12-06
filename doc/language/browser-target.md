@@ -382,6 +382,8 @@ All async methods (`initialize`, `run`, `call`, `callTask`, `drain`, `dispose`) 
 | `locateFile(name, directory)` | Custom URL resolver for `<stem>.wasm`, `<stem>.wasm.trace`, `<stem>.worker.mjs`, and `<stem>.sqlite3.wasm`; `directory` is the module's folder URL, or `""` for a module evaluated from an opaque (`blob:` or `data:`) URL. |
 | `requireTrace` | If `true` (default `false`), fail initialization if `<stem>.wasm.trace` cannot be loaded or mismatches. |
 | `bindings` | Object of explicit per-instance JS functions/values for `browser.binding(name)` (names starting with `titan:` are reserved). |
+| `reflection` | Optional version-1 [reflection manifest](standard-library-browser.md#reflection-manifest-schema) object or non-empty array of version-1 manifests authorizing `BrowserHandle` reflection, argument/return policies, and async Promise wrappers (closed by default; manifest-only). |
+| `directBlobBorrow` | Optional boolean (default `false`). When `true` and linear Wasm memory is a non-shared `ArrayBuffer`, `browser.blob_from_*` constructs `Blob` directly from a transient Wasm memory view; otherwise it copies into a fresh `ArrayBuffer` first. `titan-browser-run --engine chromium` defaults `directBlobBorrow` to `true` unless overridden; Node runs keep `false`. |
 | `imports` | Plain object (ordinary or null-prototype, from any realm; module maps must also be plain objects) or `(context) => importObject` supplying user WebAssembly imports declared by `--c-source` or C headers (`wasi_snapshot_preview1.*`, `env.titan_browser_*`, and `env.titan_mco_*` are reserved; invalid/reserved object forms throw `TypeError` synchronously in `create()`, while invalid/reserved function forms reject `initialize()`/`run()` with `TITAN_BROWSER_PROTOCOL` whose `cause` is that `TypeError`). |
 | `importsModule` | Optional module URL string whose default export supplies custom `imports` to spawned [`titan.thread`](standard-library-thread.md#on-the-browser) Workers when an image declares custom non-SDK WebAssembly imports (non-string throws `TypeError`). |
 | `env` | Initial instance environment map (string keys/values; default empty; isolated from host and peers). |
@@ -405,7 +407,8 @@ All async methods (`initialize`, `run`, `call`, `callTask`, `drain`, `dispose`) 
 | `TITAN_BROWSER_HANDLE` | Released or foreign callable wrapper, or handle of a closed Lua state. |
 | `TITAN_BROWSER_SINK` | Output sink threw, rejected, or returned an invalid value (`stream` names the stream). |
 | `TITAN_BROWSER_HOST` | Host cleanup hook (`cancel`, `unregister`, `onNotificationError`) threw. |
-| `TITAN_BROWSER_CAPABILITY` | Host lacks WebAssembly JSPI, or (when linking `titan.thread`) lacks `crossOriginIsolated`, growable `SharedArrayBuffer`, `Atomics.waitAsync`, or Web Workers / Node `worker_threads`. |
+| `TITAN_BROWSER_CAPABILITY` | Host lacks WebAssembly JSPI, lacks `titan.thread` prerequisites (`crossOriginIsolated`, growable `SharedArrayBuffer`, `Atomics.waitAsync`, or Workers), or a reflection/buffer/DOM capability check denied an operation. |
+| `TITAN_BROWSER_OVERFLOW` | Discrete DOM event queue exceeded `max_queue` (`limit` and `dropped` carry the configured cap and dropped count). |
 | `TITAN_BROWSER_ABORT`, `TITAN_BROWSER_TRAP`, `TITAN_BROWSER_PROTOCOL` | Fatal Wasm abort, trap, or protocol mismatch; instance is permanently poisoned. |
 
 Invalid `create` options, out-of-range `BigInt` values (outside signed 64-bit), and ill-formed UTF-16 strings (lone surrogates) throw or reject with `TypeError`.
@@ -521,6 +524,125 @@ Return a safe integer exit code (or `undefined` for `0`; non-safe-integer values
 
 Host JavaScript imports can invoke a C function pointer synchronously through `context.table.get(fnPtr)`. A C callback that invokes pinned Titan code via `titan_browser_call_sync` runs immediately whenever the instance is open (refused after `dispose()`, exit, or engine failure). Inside any JS binding called from that callback, `call`/`callTask`/`drain`/`run` reject with `TITAN_BROWSER_REENTRY`; outside a binding, they queue until after the callback returns. See [`titan.browser` synchronous C callbacks](standard-library-browser.md#synchronous-c-callbacks).
 
+## Generating typed bindings from `.d.ts`
+
+`titan-dts-gen` (installed in your Titan tree's `bin/titan-dts-gen`) translates ambient TypeScript `.d.ts` declarations into typed, lint-clean `.browser.titan` wrappers and least-privilege `.bindings.mjs` JavaScript modules backed by [`titan.browser`](standard-library-browser.md). The same pure-Lua compiler pipeline ([offline `.d.ts` binding generator internals](../implementation/browser-target.md#offline-dts-binding-generator)) runs offline in `titan-dts-gen` and in memory inside the browser playground (`titanc.wasm`), with no Node or npm dependency at generation time.
+
+### Command-line interface (`titan-dts-gen`)
+
+```sh
+titan-dts-gen -o src/gen canvas.d.ts
+titan-dts-gen -o src/gen --combined-bindings bindings.gen.mjs dom.d.ts canvas.d.ts
+titan-dts-gen -o src/gen --check canvas.d.ts
+```
+
+| Option | Purpose |
+| --- | --- |
+| `-o`, `--out-dir DIR` | Output directory (default `.`). Every output path is verified to stay strictly within `DIR` and never overwrite a symlink or input file. |
+| `-m`, `--module NAME` | Explicit portable Titan logical module name (valid only with a single `.d.ts` input). Otherwise derived from the normalized input path stem (excluding `.d.ts`; absolute or `..`-escaping inputs are made relative to the longest common parent directory of all inputs). Portable module names refuse reserved target suffixes (such as `.browser.d.ts`), exact `titan`, and `titan.*`. |
+| `--combined-bindings PATH` | Emit one self-contained `.bindings.mjs` merging all input `.d.ts` files (must resolve beneath `--out-dir`; cannot combine with `--no-js`). |
+| `--no-js` | Emit only `.browser.titan` modules, omitting `.bindings.mjs` files. |
+| `--check` | Verify byte-for-byte parity between generated output and existing files on disk without modifying disk. |
+| `-q`, `--quiet` | Suppress informational `wrote ...` / `up to date` lines on stdout. |
+| `--version` | Print `titan-dts-gen <version>` and exit `0`. |
+
+**Exit codes:** `0` on success (or up-to-date `--check`), `1` on `.d.ts` diagnostics, policy/collision errors, symlink/escape/alias/non-generated-file refusals, or `--check` drift, and `2` on CLI usage or host I/O errors (including an output directory blocked by a non-directory).
+
+**Generator ownership and atomic writes:** Every emitted `.browser.titan` begins on line 1 with `-- Generated by titan-dts-gen`, and every emitted `.bindings.mjs` begins on line 1 with `// Generated by titan-dts-gen`. `titan-dts-gen` refuses to overwrite existing files lacking that line-1 sentinel, refuses symlinks and non-regular files, and replaces outputs atomically via a sibling temporary file and rename (preserving existing Unix file permissions).
+
+### Ambient TypeScript subset and naming
+
+`titan-dts-gen` accepts ambient TypeScript declarations: `declare interface`, `declare class`, `declare function`, `declare const`/`var`, `declare type` aliases (including string-literal unions), `declare namespace`, `import * as ns from "pkg"` (bare package specifiers only; relative, absolute, and URL-scheme specifiers are refused), constructors, properties, getters/setters, static members, methods, and overload signatures.
+
+- **Primitive and built-in types:** TypeScript `number`, `string`, `boolean`, `bigint`, `void`, `undefined`, `null`, `Uint8Array`, `Promise<T>`, function callbacks, and standard DOM/WebGL/TypedArray handle types map directly to `titan.browser` primitives. Use `TitanInt` for exact IEEE-754 safe integers (`±(2^53 - 1)`), marshalled via `BrowserValue.safe_int` / `as_safe_int`.
+- **Automatic `snake_case` naming:** JavaScript `camelCase` identifiers convert automatically to Titan `snake_case` (`fillRect` → `fill_rect`, `drawImage` → `draw_image`) unless overridden with `@titan-rename`. Post-conversion collisions are diagnosed deterministically citing both source locations (no silent `_1`/`_2` suffixes). Parameter names that collide with Titan keywords or `self` (on methods) escape with a trailing `_` (or `_param` if that collides).
+- **Overloads and literal tags:** Attach `/** @titan-rename <name> */` per overload signature to assign distinct valid non-keyword Titan identifiers. Literal-tag factory overloads (such as `getContext(id: "2d", ...)`) elide the fixed literal parameter once disambiguated. Remaining JSDoc prose, `@param`, and `@return` text emit as `---` Titan doc comments.
+- **Synthesized wrapper surface:** Generated handle wrapper records pre-reserve `from_handle`, `borrow_handle`, `raw_handle`, `is_owned`, and `close`. Plain options interfaces (`@titan-options` or inferred flat option shapes) emit Titan records with a `to_browser_options()` method.
+
+For example, given `canvas.d.ts`:
+
+```typescript
+/** @titan-root roots.ctx */
+declare const ctx: CanvasRenderingContext2D;
+
+declare interface CanvasRenderingContext2D {
+  fillStyle: string;
+  fillRect(x: number, y: number, w: number, h: number): void;
+}
+```
+
+Running `titan-dts-gen -o gen canvas.d.ts` generates `gen/canvas.browser.titan` and `gen/canvas.bindings.mjs`, letting Titan code use typed `snake_case` methods directly:
+
+```titan
+local canvas = import "gen.canvas"
+
+function draw_banner()
+  local ctx = canvas.ctx()
+  defer ctx:close()
+  ctx:set_fill_style("#336699")
+  ctx:fill_rect(10.0, 10.0, 120.0, 40.0)
+end
+```
+
+### Companion JSDoc annotations
+
+Unknown `@titan-*` tags are diagnosed immediately as errors. All 18 supported directives map directly to [`titan.browser`](standard-library-browser.md) runtime policies:
+
+| Annotation | Valid on | Purpose |
+| --- | --- | --- |
+| `@titan-rename <name>` | Declarations, members, overloads | Use `<name>` verbatim as the Titan identifier (must be a legal non-keyword identifier). |
+| `@titan-sync` | Callback parameters, callback type aliases | Marshal callback as a restricted non-yielding [`BrowserSyncCallback`](standard-library-browser.md#synchronous-javascript-callbacks) (mutually exclusive with `@titan-async-callback`). |
+| `@titan-async-callback` | Callback parameters of custom `declare function` bindings, callback type aliases | Marshal callback as an async `BrowserValue.is_callable` wrapper (mutually exclusive with `@titan-sync`). |
+| `@titan-retained` | `Promise`-returning methods or `declare function` | Set manifest async ownership to `"retained"` instead of default `"detachable"`. |
+| `@titan-signal <paramName> [propName]` | `Promise`-returning methods or `declare function` | Wire `AbortController` injection (`signalArg`, plus optional `signalProp`, default `"signal"`) for `invoke_async` / `call_async`. |
+| `@titan-caps <cap...>` | Return types / roots / members | Grant one or more [capability names](standard-library-browser.md#reflection-manifest-schema) (`bufferRead`, `bufferWrite`, `domObserve`, `domPrevent`, `domExtract`, `construct`, `await`). |
+| `@titan-param-caps <paramName> <cap...>` | Methods, constructors, functions | Require named capabilities on argument `<paramName>` (`argCaps`). |
+| `@titan-opaque` | Return types / declarations | Mark returned handles as `opaqueReturn: true` (zero reflection/call rights; mutually exclusive with `@titan-caps` and `@titan-callable-return`). |
+| `@titan-accepts-opaque` | Top-level custom `declare function` bindings or their parameters | Allow passing opaque handles into this custom binding (`acceptsOpaque: true`). |
+| `@titan-callable-return` | Methods, properties, functions | Allow returning callable JS function handles (`callableReturn: true`). |
+| `@titan-own` | Class/interface methods, mutable properties, or setters | Dispatch as an own method (`own: true`) or allow creating a new own data property (`createOwn: true`). |
+| `@titan-accessor` | Properties, getters, setters | Declare `accessor: true` for own accessors on `target`-anchored brands. |
+| `@titan-nominal` | `interface` | Emit a `nominal`-anchored brand rather than a prototype/target brand (cannot combine with `@titan-options`). |
+| `@titan-options` | `interface` | Emit a Titan options record lowering to [`BrowserOptions`](standard-library-browser.md#outbound-options-bags) (cannot combine with `@titan-nominal`). |
+| `@titan-path <get\|set\|call> <prop>.<member>` | Interface/class methods, properties, getters, setters | Lower to a zero-intermediate-handle 1-hop path (`get_path`, `set_path`, `invoke_path`). |
+| `@titan-root <path>` | `declare const`/`var`, `declare class`, or `interface` | Bind a host root or constructor anchor (`roots.<prop>`, `globalThis.<prop>`, or `<importAlias>.<prop>`, max depth 8; bare `globalThis` and `roots` are forbidden). |
+| `@titan-binding <key>` | Top-level `declare function` | Bind to custom JS binding key `<key>` in `create({ bindings })` (non-empty, NUL-free, cannot start with `titan:`). |
+| `@titan-module <bare-specifier>` | `declare namespace` | Import the namespace from a bare ES module specifier (for example `"three"` or `"@scope/pkg"`). |
+
+### Composing generated and custom bindings
+
+Each generated `.bindings.mjs` exports:
+
+| Export | Purpose |
+| --- | --- |
+| `requestedImports`, `requestedRoots`, `requestedGlobalAnchors`, `requiredCustomBindings` | Frozen string arrays declaring host-approval metadata (bare ES module imports, host roots, ambient global anchors, and required custom binding names). |
+| `createReflection(roots = {}, options = {})` | Builds the version-1 reflection manifest. Single-segment ambient anchors may be delegated via `roots`; otherwise reading `globalThis` requires `options.allowAmbient = true` or an `Array`/`Set` of approved anchor names (default `false`). |
+| `createGeneratedBindings(roots = {}, options = {})` | Builds the generated internal bindings map using the same `roots` and `options.allowAmbient` rules. |
+| `createGenerated(roots = {}, options = {})` | Convenience wrapper returning `{ bindings, reflection, requiredCustomBindings }`. |
+| `reflection` | Eager reflection manifest when all anchors are self-contained, or `null` when host roots or ambient globals are required. |
+| `bindingsEnvelope(bindings, reflection?)` | Brands a `{ bindings, reflection }` pair with `Symbol.for("titan.browser.bindingsEnvelope")` so custom factories can return both without ambiguity. |
+| `composeBindings(generated, customBindings?, customReflection?)` | Merges one `createGenerated()` entry (or an array of them) with optional custom bindings (plain object or `bindingsEnvelope(...)`) and optional custom reflection manifest(s), returning `{ bindings, reflection }`. Throws `TypeError` on reserved `titan:` keys, duplicate binding keys, missing/non-function `requiredCustomBindings`, or passing both a `bindingsEnvelope` and a third `customReflection` argument. |
+
+Three composition workflows are supported:
+
+1. **Generated only:** Pass `createGenerated(roots, { allowAmbient: true })` directly to `create(...)` when `requiredCustomBindings` is empty (no hand-written `bindings.js`; `create()` ignores `requiredCustomBindings`, which only `composeBindings` and `titan-browser-run` enforce).
+2. **Custom only:** Pass `{ bindings, reflection? }` directly to `create(...)` (backward compatible with plain `bindings` objects).
+3. **Generated + custom:** Combine one or more generated modules with custom bindings via `composeBindings(...)` and pass `{ ...composed, ... }` to `create(...)`:
+
+```javascript
+import create from "./out/app.mjs";
+import { createGenerated, composeBindings } from "./gen/canvas.bindings.mjs";
+import customBindings, { reflection as customReflection } from "./bindings.js";
+
+const host = { ctx: document.querySelector("#stage").getContext("2d") };
+const composed = composeBindings(
+  createGenerated(host, { allowAmbient: true }),
+  typeof customBindings === "function" ? customBindings(host) : customBindings,
+  customReflection,
+);
+const instance = create({ ...composed, directBlobBorrow: true });
+```
+
 ## Testing from the command line
 
 `titan-browser-run` (installed at `<PREFIX>/lib/titan-browser/0.6/titan-browser-run`) runs any browser `.mjs` program or `--test` image under Node 26+ or headless Chrome/Chromium through the same loader used by web pages:
@@ -541,11 +663,13 @@ Pass program or test-runner arguments after `--`. Key options:
 | `--root DIR` | Served directory containing `.mjs`, `.wasm`, and `.wasm.trace` (default: directory of `.mjs`). |
 | `--imports FILE` | Regular `.mjs` ES module under `--root` whose default export is passed as `create({ imports })` for direct images (and passed to `--js-test` harnesses as `context.imports` so the harness can forward it to `create`) on both Node and Chromium. |
 | `--processes FILE` | Regular `.mjs` ES module under `--root` whose default export is a plain object mapping binary names to virtual-process entries, passed as `create({ processes })` for direct images (and exposed as `context.processes` to `--js-test` harnesses). Module specifiers resolve relative to `FILE` and must stay beneath `--root` (escaping `--root` fails before execution). |
+| `--bindings FILE` | Repeatable. Regular `.mjs` or `.js` ES module under `--root` exporting `createGenerated()` (from `titan-dts-gen`) or a default bindings factory/object (optionally returning `bindingsEnvelope(bindings, reflection)` or exporting named `reflection` / `createReflection`). Modules are merged in order with `{ allowAmbient: true }` and a runner host `{ root, canvas, signal }`, passed as `create({ bindings, reflection })` for direct images, and exposed as `context.bindings` / `context.reflection` to `--js-test` harnesses. |
+| `--import-map FILE` | Regular `.json` file under `--root` containing only a top-level `"imports"` object mapping valid bare package specifiers (no relative, absolute, or URL-scheme specifiers) to relative `.mjs` or `.js` files beneath `--root`. Injected as `<script type="importmap">` in Chromium and registered via Node 26 `node:module` `registerHooks` in Node. |
 | `--allow-degraded-trace` | Allow missing/mismatched `.wasm.trace` (`requireTrace: false`). |
 | `--cross-origin-isolated` | Serve Chromium pages and assets with `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, and `Cross-Origin-Resource-Policy: same-origin` so `titan.thread` images run in cross-origin-isolated mode. |
 | `--probe` | Print JSON describing the discovered Node and Chrome binaries without running an image. |
 
-Exit statuses: `status & 255` for normal completion (0/1/2 for test suites), `2` for invalid runner options, `70` abort, `71` Wasm trap, `72` timeout, `73` trap/abort during grace period, `74` unhandled Promise rejection, `75` runner/environment error, and `76` sink error. Set `TITAN_BROWSER_ROOT_NO_SANDBOX=1` when running Chromium as `root` inside a container.
+Exit statuses: `status & 255` for normal completion (0/1/2 for test suites), `2` for CLI option-parsing misuse (printed with usage), `70` abort, `71` Wasm trap, `72` timeout, `73` trap/abort during grace period, `74` unhandled Promise rejection, `75` runner/environment error (including `--imports`, `--processes`, `--bindings`, and `--import-map` file or manifest validation failures, reported as `harness failure:` without usage), and `76` sink error. Set `TITAN_BROWSER_ROOT_NO_SANDBOX=1` when running Chromium as `root` inside a container.
 
 ### Traces
 
@@ -571,7 +695,7 @@ The browser SDK's `titan.a` provides **24 standard modules**: **17 complete shar
 | [`lua`](standard-library-lua.md#on-the-browser) | **Browser-adapted** (subset) | `load`, `load_from_reader`, `dofile`, `require` (including `package.path` VFS search), and synchronous `lua.new()` states. `Lua:run_async` and `Lua:run_async_from_loader` are absent. |
 | [`http`](standard-library-http.md#on-the-browser) | **Browser-adapted** (subset) | Streaming HTTP client (`Client`, `get`, `request`, `Headers`, `RequestOptions`) over browser `fetch` (follows redirects by default; respects browser CORS/cookies/cache). Servers and upgrades are absent. |
 | [`websocket`](standard-library-websocket.md#on-the-browser) | **Browser-adapted** (subset) | Message-oriented client over host `WebSocket`. Server upgrades, `ping`, custom dial headers/`ca_file`, and transfer hooks are absent. |
-| [`browser`](standard-library-browser.md) | **Browser only** (1 module) | JavaScript `bindings`, `BrowserValue` marshalling, handles, pinned callables, tracked requests/listeners, and synchronous C callbacks. |
+| [`browser`](standard-library-browser.md) | **Browser only** (1 module) | JavaScript `bindings`, `BrowserValue` marshalling, capability-attenuated reflection, `BrowserOptions`, bulk `TypedArray`/zero-copy sinks, `Promise` wrappers, sync/async callbacks, coalescing DOM events, `HandleScope`, tracked requests/listeners, and synchronous C callbacks. |
 
 Every retained declaration in a subset module keeps its exact native signature; absent declarations fail at compile time. Operations that depend on optional host setup—such as reading `os.stdin` without an embedding `stdin` sink, or calling `os.exit` outside a Task—raise a documented `OperationError` (`ENOSYS`) or availability error rather than silently failing.
 
