@@ -15,6 +15,7 @@ lower.MAX_OPTIONS_DEPTH = 2
 lower.MAX_OPTIONS_PAIRS = 64
 lower.MAX_OPTIONS_KEY_BYTES = 256
 lower.MAX_ROOT_PATH_DEPTH = 8
+lower.MAX_TYPE_DEPTH = 64
 
 -- Valid Wave 1 `CAP_NAMES` (`titan-runtime/browser/titan-browser.mjs:145-153`).
 local VALID_CAPS = {
@@ -95,59 +96,29 @@ local function encode_mod_id(modname)
     end))
 end
 
--- Strict bare ES package specifier check (`W2-C7`), delegating to `naming.is_valid_bare_specifier`
--- when available (with an identical inline fallback).
-local function is_valid_bare_specifier(spec)
-    if naming.is_valid_bare_specifier then
-        return naming.is_valid_bare_specifier(spec)
-    end
-    if type(spec) ~= "string" or spec == "" then
-        return false, "module specifier must be a non-empty bare package name"
-    end
-    if spec:find("\0", 1, true) or spec:find("\\", 1, true) or spec:find("[%s%c]") then
-        return false, "module specifier '" .. spec .. "' contains invalid control, backslash, or whitespace characters"
-    end
-    local c1 = spec:sub(1, 1)
-    if c1 == "." or c1 == "/" then
-        return false, "relative or root-relative module specifier '" .. spec .. "' is not allowed; use a bare package specifier"
-    end
-    if spec:match("^[A-Za-z][A-Za-z0-9+%.%-]*:") then
-        return false, "URL/scheme module specifier '" .. spec .. "' is not allowed; use a bare package specifier"
-    end
-    if spec:sub(-1) == "/" or spec:find("//", 1, true) then
-        return false, "module specifier '" .. spec .. "' cannot contain empty path segments"
-    end
-    local segs = {}
-    for seg in spec:gmatch("[^/]+") do
-        segs[#segs + 1] = seg
-    end
-    if #segs == 0 then
-        return false, "module specifier must be a non-empty bare package name"
-    end
-    local start_idx = 1
-    if segs[1]:sub(1, 1) == "@" then
-        if #segs < 2 or not segs[1]:match("^@[A-Za-z0-9._%-]+$") then
-            return false, "scoped module specifier '" .. spec .. "' must have form '@scope/pkg[/subpath]'"
-        end
-        local scope_body = segs[1]:sub(2)
-        if scope_body == "" or scope_body == "." or scope_body == ".." then
-            return false, "scoped module specifier '" .. spec .. "' has an invalid scope name"
-        end
-        start_idx = 2
-    end
-    for i = start_idx, #segs do
-        local seg = segs[i]
-        if seg == "." or seg == ".." or not seg:match("^[A-Za-z0-9._%-]+$") then
-            return false, "module specifier '" .. spec .. "' contains invalid path segment '" .. seg .. "'"
-        end
-    end
-    return true, nil
-end
-
+-- Deep-clone a semantic `TypeIR` (including compound `callback`, `promise`, and
+-- `string_literal_union` sub-tables) so cached/shared `TypeIR` stays strictly immutable (`W2-C3`).
 local function copy_type_ir(t)
     if not t then return nil end
     local c = {}
     for k, v in pairs(t) do c[k] = v end
+    if t.kind == "callback" then
+        local ps = {}
+        for i, cp in ipairs(t.params or {}) do
+            local cpc = {}
+            for k, v in pairs(cp) do cpc[k] = v end
+            cpc.type_ir = copy_type_ir(cp.type_ir)
+            ps[i] = cpc
+        end
+        c.params = ps
+        c.return_type = copy_type_ir(t.return_type)
+    elseif t.kind == "promise" and t.inner then
+        c.inner = copy_type_ir(t.inner)
+    elseif t.kind == "string_literal_union" and t.values then
+        local vs = {}
+        for i, v in ipairs(t.values) do vs[i] = v end
+        c.values = vs
+    end
     return c
 end
 
@@ -295,6 +266,7 @@ local function policy_equal(a, b)
         and (a.own == true) == (b.own == true)
         and (a.createOwn == true) == (b.createOwn == true)
         and (a.accessor == true) == (b.accessor == true)
+        and (a.optional == true) == (b.optional == true)
         and (a.ownership or "detachable") == (b.ownership or "detachable")
         and a.signalArg == b.signalArg
         and (a.signalProp or "signal") == (b.signalProp or "signal")
@@ -315,12 +287,70 @@ local function policy_is_empty(p)
         and not p.own
         and not p.createOwn
         and not p.accessor
+        and not p.optional
         and p.awaitPolicy == nil
         and p.argBrands == nil
         and p.argCaps == nil
         and p.ownership == nil
         and p.signalArg == nil
         and p.signalProp == nil
+end
+
+-- Central validation of all result/value sink TypeIRs (`W2-C4`) so unsupported kinds
+-- (`literal_const`, `null_only`, nested `Promise<Promise<T>>`, `options`, `callback`)
+-- always produce isolated located diagnostics instead of crashing in `emit_titan`.
+local VALID_RESULT_KINDS = {
+    boolean = true,
+    number = true,
+    safe_int = true,
+    bigint = true,
+    string = true,
+    bytes = true,
+    string_literal_union = true,
+    wrapper = true,
+    raw_handle = true,
+    opaque_handle = true,
+}
+
+local function validate_result_type(project, fs, loc, ret_ir, label, allow_void, allow_promise, allow_nullable_promise)
+    if not ret_ir then return false end
+    local k = ret_ir.kind
+    if k == "void" then
+        if allow_void then
+            return true
+        end
+        add_diag(project, fs, loc, label .. " cannot have type 'void' or 'undefined'")
+        return false
+    elseif k == "promise" then
+        if not allow_promise then
+            add_diag(project, fs, loc, label .. " cannot have nested or unsupported Promise<T> type")
+            return false
+        end
+        if not allow_nullable_promise and (ret_ir.nullable or ret_ir.has_undefined) then
+            add_diag(project, fs, loc, label .. " cannot return a nullable Promise<T> (return Promise<T | null> instead)")
+            return false
+        end
+        return validate_result_type(project, fs, loc, ret_ir.inner, label .. " Promise inner type", true, false, false)
+    elseif k == "literal_const" then
+        add_diag(project, fs, loc,
+            label .. " cannot have singleton literal type; use 'string', 'number', 'boolean', or a closed string-literal union")
+        return false
+    elseif k == "null_only" then
+        add_diag(project, fs, loc, label .. " cannot have 'null' type; use 'T | null' or 'void'")
+        return false
+    elseif k == "options" then
+        add_diag(project, fs, loc,
+            label .. " cannot have outbound-only options type '" .. tostring(ret_ir.sym and ret_ir.sym.ts_name or "options") .. "'")
+        return false
+    elseif k == "callback" then
+        add_diag(project, fs, loc, label .. " cannot have callback function type")
+        return false
+    elseif VALID_RESULT_KINDS[k] then
+        return true
+    else
+        add_diag(project, fs, loc, label .. " has unsupported result type '" .. tostring(k) .. "'")
+        return false
+    end
 end
 
 -- Parse a validated `@titan-root` path expression.
@@ -695,7 +725,7 @@ local function parse_annotations(project, file_state, raw_doc, kind, node_loc, i
                 if #spec >= 2 and ((q1 == '"' and q2 == '"') or (q1 == "'" and q2 == "'")) then
                     spec = spec:sub(2, -2)
                 end
-                local ok_spec, spec_err = is_valid_bare_specifier(spec)
+                local ok_spec, spec_err = naming.is_valid_bare_specifier(spec)
                 if not ok_spec then
                     add_diag(project, file_state, tloc, "@titan-module: " .. tostring(spec_err))
                 else
@@ -861,8 +891,10 @@ function lower.lower_project(plan_entries, asts, options)
         lex_steps = 0,
         parse_steps = 0,
         naming_steps = 0,
+        lower_steps = 0,
         emitted_decls = 0,
     }
+    stats.lower_steps = stats.lower_steps or 0
     stats.naming_steps = stats.naming_steps or 0
     stats.emitted_decls = stats.emitted_decls or 0
 
@@ -921,6 +953,7 @@ function lower.lower_project(plan_entries, asts, options)
             generated_bindings = {},
             generated_binding_keys = {},
             generated_binding_locs = {},
+            generated_binding_by_key = {},
             requested_roots = {},
             requested_global_anchors = {},
             required_custom_bindings = {},
@@ -950,7 +983,7 @@ function lower.lower_project(plan_entries, asts, options)
     -- Helper: register a JS module import specifier on a file.
     -- Returns true if registered/matching, false on conflict (`W2-C12`).
     local function register_js_import(fs, ts_alias, specifier, loc)
-        local ok_spec, spec_err = is_valid_bare_specifier(specifier)
+        local ok_spec, spec_err = naming.is_valid_bare_specifier(specifier)
         if not ok_spec then
             add_diag(project, fs, loc, tostring(spec_err))
             return false
@@ -1385,9 +1418,12 @@ function lower.lower_project(plan_entries, asts, options)
                     local path_pos = {}
                     local cur = start_sym
                     local cycle_start = nil
-                    local over_depth = false
 
+                    -- Walk to the true root (or already-finalized ancestor / cycle / invalid symbol).
+                    -- NEVER stop early at `#path > max_depth + 1` so near-root ancestors receive their
+                    -- true intrinsic `inh_depth` and remain valid across separate files (`W2-C1`)!
                     while cur and state[cur] ~= 2 do
+                        project.stats.lower_steps = project.stats.lower_steps + 1
                         local seen_idx = path_pos[cur]
                         if seen_idx then
                             cycle_start = seen_idx
@@ -1396,10 +1432,6 @@ function lower.lower_project(plan_entries, asts, options)
                         path[#path + 1] = cur
                         path_pos[cur] = #path
                         if cur.invalid then
-                            break
-                        end
-                        if #path > max_depth + 1 then
-                            over_depth = true
                             break
                         end
                         cur = cur.base_sym
@@ -1422,8 +1454,9 @@ function lower.lower_project(plan_entries, asts, options)
                             state[n] = 2
                         end
                     else
-                        -- Resolve bottom-up from the deepest node on `path` back to `start_sym`.
+                        -- Resolve bottom-up from the true root (or finalized ancestor) back to `start_sym`.
                         for i = #path, 1, -1 do
+                            project.stats.lower_steps = project.stats.lower_steps + 1
                             local n = path[i]
                             if n.invalid then
                                 n.base_sym = nil
@@ -1434,40 +1467,40 @@ function lower.lower_project(plan_entries, asts, options)
                                 n.inh_depth = 0
                             else
                                 local base = n.base_sym
+                                local base_depth = base.inh_depth or (base.ancestors and #base.ancestors) or 0
+                                local ndepth = base_depth + 1
                                 if base.invalid then
+                                    if base.over_depth then
+                                        add_diag(project, n.owner_file, n.loc,
+                                            "inheritance depth for '" .. n.ts_name .. "' exceeds maximum (" .. tostring(max_depth) .. ")")
+                                        n.over_depth = true
+                                    end
                                     n.invalid = true
                                     n.base_sym = nil
                                     n.ancestors = {}
-                                    n.inh_depth = 0
-                                    if over_depth then
-                                        add_diag(project, n.owner_file, n.loc,
-                                            "inheritance depth for '" .. n.ts_name .. "' exceeds maximum (" .. tostring(max_depth) .. ")")
-                                    end
+                                    n.inh_depth = ndepth
+                                elseif ndepth > max_depth then
+                                    add_diag(project, n.owner_file, n.loc,
+                                        "inheritance depth for '" .. n.ts_name .. "' exceeds maximum (" .. tostring(max_depth) .. ")")
+                                    n.invalid = true
+                                    n.over_depth = true
+                                    n.base_sym = nil
+                                    n.ancestors = {}
+                                    n.inh_depth = ndepth
                                 else
-                                    local base_depth = base.inh_depth or (base.ancestors and #base.ancestors) or 0
-                                    local ndepth = base_depth + 1
-                                    if ndepth > max_depth or (over_depth and i == #path) then
-                                        add_diag(project, n.owner_file, n.loc,
-                                            "inheritance depth for '" .. n.ts_name .. "' exceeds maximum (" .. tostring(max_depth) .. ")")
-                                        n.invalid = true
-                                        n.base_sym = nil
-                                        n.ancestors = {}
-                                        n.inh_depth = 0
-                                    else
-                                        local anc = { base }
-                                        local banc = base.ancestors or {}
-                                        for j = 1, #banc do
-                                            anc[j + 1] = banc[j]
-                                        end
-                                        n.ancestors = anc
-                                        n.inh_depth = ndepth
-                                        if n.ann and n.ann.nominal then
-                                            for j = 1, #anc do
-                                                local a = anc[j]
-                                                a.has_derived_nominal = true
-                                                a.derived_nominals = a.derived_nominals or {}
-                                                a.derived_nominals[n.ts_name] = true
-                                            end
+                                    local anc = { base }
+                                    local banc = base.ancestors or {}
+                                    for j = 1, #banc do
+                                        anc[j + 1] = banc[j]
+                                    end
+                                    n.ancestors = anc
+                                    n.inh_depth = ndepth
+                                    if n.ann and n.ann.nominal then
+                                        for j = 1, #anc do
+                                            local a = anc[j]
+                                            a.has_derived_nominal = true
+                                            a.derived_nominals = a.derived_nominals or {}
+                                            a.derived_nominals[n.ts_name] = true
                                         end
                                     end
                                 end
@@ -1578,63 +1611,150 @@ function lower.lower_project(plan_entries, asts, options)
     local alias_visiting = {}
     local resolve_type
 
-    -- Resolve a TypeAliasDecl with cycle detection AND context-keyed memoization (`W2-C1`).
-    local function alias_ctx_key(position, ctx)
+    -- Resolve a TypeAliasDecl iteratively (`O(1)` Lua frames even on 250-hop reverse-ordered chains)
+    -- with cycle detection AND context-keyed memoization (`W2-C1`).
+    -- Cache keys omit `self_sym` unless the resolved alias actually references `this`, so resolving
+    -- a shared alias chain across N distinct interfaces stays O(N) instead of O(N^2).
+    local resolve_used_this = false
+
+    local function alias_ctx_key(position, ctx, include_self)
         local c = ctx or {}
         local caps_s = ""
         if c.caps then
             caps_s = table.concat(sorted_keys(c.caps), ",")
         end
-        local self_s = c.self_sym and c.self_sym.ts_name or ""
+        local self_s = (include_self and c.self_sym) and c.self_sym.ts_name or ""
+        local cb_s = c.cb_alias_sym and c.cb_alias_sym.ts_name or ""
         return tostring(position or "") .. "|"
             .. (c.cb_sync and "1" or "0")
             .. (c.cb_async and "1" or "0")
             .. (c.opaque and "1" or "0")
             .. (c.accepts_opaque and "1" or "0")
             .. (c.callable_return and "1" or "0")
-            .. "|" .. caps_s .. "|" .. self_s
+            .. "|" .. caps_s .. "|" .. self_s .. "|" .. cb_s
     end
 
-    local function resolve_type_alias(sym, position, ctx)
-        if sym.resolved_alias_err then return nil end
-        local ckey = alias_ctx_key(position, ctx)
-        if sym.alias_cache and sym.alias_cache[ckey] ~= nil then
-            local cached = sym.alias_cache[ckey]
-            if cached == false then return nil end
-            return copy_type_ir(cached)
+    local function resolve_type_alias(start_sym, position, ctx, depth)
+        local prev_used_this = resolve_used_this
+        resolve_used_this = false
+        local chain = {}
+        local chain_seen = {}
+        local cur_sym = start_sym
+        local cur_ctx = ctx or {}
+        local terminal_res = nil
+        local hit_self_cache = false
+
+        while true do
+            project.stats.lower_steps = project.stats.lower_steps + 1
+            if cur_sym.resolved_alias_err then
+                terminal_res = nil
+                break
+            end
+            local ckey_shared = alias_ctx_key(position, cur_ctx, false)
+            local ckey_self = cur_ctx.self_sym and alias_ctx_key(position, cur_ctx, true) or ckey_shared
+            if cur_sym.alias_cache then
+                if cur_sym.alias_cache[ckey_shared] ~= nil then
+                    local cached = cur_sym.alias_cache[ckey_shared]
+                    terminal_res = (cached ~= false) and cached or nil
+                    break
+                elseif ckey_self ~= ckey_shared and cur_sym.alias_cache[ckey_self] ~= nil then
+                    local cached = cur_sym.alias_cache[ckey_self]
+                    terminal_res = (cached ~= false) and cached or nil
+                    hit_self_cache = true
+                    break
+                end
+            end
+            local seen_idx = chain_seen[cur_sym]
+            if seen_idx then
+                for ci = seen_idx, #chain do
+                    local csym = chain[ci].sym
+                    add_diag(project, csym.owner_file, csym.loc,
+                        "circular type alias detected involving '" .. csym.ts_name .. "'")
+                    csym.resolved_alias_err = true
+                end
+                terminal_res = nil
+                break
+            end
+            if alias_visiting[cur_sym] then
+                add_diag(project, cur_sym.owner_file, cur_sym.loc,
+                    "circular type alias detected involving '" .. cur_sym.ts_name .. "'")
+                cur_sym.resolved_alias_err = true
+                terminal_res = nil
+                break
+            end
+
+            local hop_idx = #chain + 1
+            chain_seen[cur_sym] = hop_idx
+            chain[hop_idx] = { sym = cur_sym, ckey_shared = ckey_shared, ckey_self = ckey_self }
+            alias_visiting[cur_sym] = true
+
+            local next_ctx = {}
+            for k, v in pairs(cur_ctx) do next_ctx[k] = v end
+            if cur_sym.ann and cur_sym.ann.sync then
+                next_ctx.cb_sync = true
+                next_ctx.cb_alias_sym = cur_sym
+            end
+            if cur_sym.ann and cur_sym.ann.async_callback then
+                next_ctx.cb_async = true
+                next_ctx.cb_alias_sym = cur_sym
+            end
+            if cur_sym.ann and cur_sym.ann.opaque then
+                next_ctx.opaque = true
+            end
+            if cur_sym.ann and cur_sym.ann.caps then
+                next_ctx.caps = cur_sym.ann.caps
+            end
+
+            local target = unwrap_paren(cur_sym.decl.value)
+            local chased = false
+            if target and target.tag == "RefType" and #(target.type_args or {}) == 0 then
+                local parts = target.parts or {}
+                if not (#parts == 1 and (parts[1] == "TitanInt" or parts[1] == "Promise")) then
+                    local tloc = loc_or_default(target.loc, cur_sym.owner_file.path)
+                    local next_sym, dep_failed = lookup_symbol(cur_sym.owner_file, parts, cur_sym.ns_prefix, tloc)
+                    if dep_failed then
+                        terminal_res = nil
+                        break
+                    elseif next_sym and next_sym.kind == "type_alias" then
+                        if next_sym.invalid then
+                            cur_sym.owner_file.has_errors = true
+                            terminal_res = nil
+                            break
+                        end
+                        cur_sym = next_sym
+                        cur_ctx = next_ctx
+                        chased = true
+                    end
+                end
+            end
+            if not chased then
+                terminal_res = resolve_type(cur_sym.owner_file, target, position, next_ctx, cur_sym.ns_prefix, depth)
+                break
+            end
         end
-        if alias_visiting[sym] then
-            add_diag(project, sym.owner_file, sym.loc,
-                "circular type alias detected involving '" .. sym.ts_name .. "'")
-            sym.resolved_alias_err = true
-            return nil
+
+        for i = 1, #chain do
+            alias_visiting[chain[i].sym] = nil
         end
-        alias_visiting[sym] = true
-        local child_ctx = {}
-        for k, v in pairs(ctx or {}) do child_ctx[k] = v end
-        if sym.ann and sym.ann.sync then
-            child_ctx.cb_sync = true
-            child_ctx.cb_alias_sym = sym
+
+        local chain_used_this = resolve_used_this or hit_self_cache
+        resolve_used_this = prev_used_this or chain_used_this
+
+        local cur_res = terminal_res
+        for i = #chain, 1, -1 do
+            local hop = chain[i]
+            local hsym = hop.sym
+            local stored = cur_res
+            if stored and stored.kind == "string_literal_union" then
+                stored = copy_type_ir(stored)
+                stored.alias_sym = hsym
+            end
+            hsym.alias_cache = hsym.alias_cache or {}
+            local store_key = chain_used_this and hop.ckey_self or hop.ckey_shared
+            hsym.alias_cache[store_key] = stored or false
+            cur_res = stored
         end
-        if sym.ann and sym.ann.async_callback then
-            child_ctx.cb_async = true
-            child_ctx.cb_alias_sym = sym
-        end
-        if sym.ann and sym.ann.opaque then
-            child_ctx.opaque = true
-        end
-        if sym.ann and sym.ann.caps then
-            child_ctx.caps = sym.ann.caps
-        end
-        local res = resolve_type(sym.owner_file, sym.decl.value, position, child_ctx, sym.ns_prefix)
-        alias_visiting[sym] = nil
-        if res and res.kind == "string_literal_union" then
-            res = copy_type_ir(res)
-            res.alias_sym = sym
-        end
-        sym.alias_cache = sym.alias_cache or {}
-        sym.alias_cache[ckey] = res or false
-        return res and copy_type_ir(res) or nil
+        return cur_res and copy_type_ir(cur_res) or nil
     end
     -- Flatten union arms iteratively.
     local function flatten_union(tnode, out)
@@ -1658,15 +1778,21 @@ function lower.lower_project(plan_entries, asts, options)
     --            "string_literal"|"string_literal_union"|"literal_const"|
     --            "wrapper"|"raw_handle"|"opaque_handle"|"options"|"promise"|"callback",
     --     nullable = boolean, has_undefined = boolean, ... }
-    resolve_type = function(fs, tnode, position, ctx, ns_prefix)
+    resolve_type = function(fs, tnode, position, ctx, ns_prefix, depth)
         ctx = ctx or {}
+        depth = (depth or 0) + 1
+        project.stats.lower_steps = project.stats.lower_steps + 1
         if not tnode then
             return { kind = "void" }
         end
         tnode = unwrap_paren(tnode)
         local tag = tnode.tag
         local loc = loc_or_default(tnode.loc, fs.path)
-
+        if depth > lower.MAX_TYPE_DEPTH then
+            add_diag(project, fs, loc,
+                "type expression nesting exceeds maximum depth of " .. tostring(lower.MAX_TYPE_DEPTH))
+            return nil
+        end
         if tag == "PrimType" then
             local name = tnode.name
             if name == "void" then
@@ -1684,6 +1810,7 @@ function lower.lower_project(plan_entries, asts, options)
             elseif name == "string" then
                 return { kind = "string" }
             elseif name == "this" then
+                resolve_used_this = true
                 if ctx.self_sym then
                     return { kind = "wrapper", sym = ctx.self_sym }
                 end
@@ -1745,8 +1872,11 @@ function lower.lower_project(plan_entries, asts, options)
                     return nil
                 end
                 local inner_ctx = { self_sym = ctx.self_sym, opaque = ctx.opaque, callable_return = ctx.callable_return, caps = ctx.caps }
-                local inner = resolve_type(fs, targs[1], "return", inner_ctx, ns_prefix)
+                local inner = resolve_type(fs, targs[1], "return", inner_ctx, ns_prefix, depth)
                 if not inner then return nil end
+                if not validate_result_type(project, fs, loc, inner, "Promise<T> inner type", true, false, false) then
+                    return nil
+                end
                 return { kind = "promise", inner = inner }
             end
 
@@ -1766,7 +1896,7 @@ function lower.lower_project(plan_entries, asts, options)
                     return nil
                 end
                 if sym.kind == "type_alias" then
-                    return resolve_type_alias(sym, position, ctx)
+                    return resolve_type_alias(sym, position, ctx, depth)
                 elseif sym.role == "wrapper" then
                     return { kind = "wrapper", sym = sym }
                 elseif sym.role == "options" then
@@ -1860,10 +1990,9 @@ function lower.lower_project(plan_entries, asts, options)
             end
 
             if #non_null == 1 then
-                local inner = resolve_type(fs, non_null[1], position, ctx, ns_prefix)
+                local inner = resolve_type(fs, non_null[1], position, ctx, ns_prefix, depth)
                 if not inner then return nil end
-                local copy = {}
-                for k, v in pairs(inner) do copy[k] = v end
+                local copy = copy_type_ir(inner)
                 if has_null then copy.nullable = true end
                 if has_undefined then copy.has_undefined = true end
                 return copy
@@ -1933,7 +2062,7 @@ function lower.lower_project(plan_entries, asts, options)
                     add_diag(project, fs, ploc, "callback parameter '" .. pname .. "' must have an explicit type annotation")
                     return nil
                 end
-                local pt = resolve_type(fs, cp.type_ann, "callback_param", { self_sym = ctx.self_sym }, ns_prefix)
+                local pt = resolve_type(fs, cp.type_ann, "callback_param", { self_sym = ctx.self_sym }, ns_prefix, depth)
                 if not pt then return nil end
                 if pt.kind == "options" or pt.kind == "callback" or pt.kind == "promise"
                     or pt.kind == "void" or pt.kind == "null_only" or pt.kind == "literal_const" then
@@ -1958,11 +2087,9 @@ function lower.lower_project(plan_entries, asts, options)
                 }
             end
 
-            local cb_ret = resolve_type(fs, tnode.return_type, "callback_return", { self_sym = ctx.self_sym }, ns_prefix)
+            local cb_ret = resolve_type(fs, tnode.return_type, "callback_return", { self_sym = ctx.self_sym }, ns_prefix, depth)
             if not cb_ret then return nil end
-            if cb_ret.kind == "options" or cb_ret.kind == "callback" or cb_ret.kind == "promise"
-                or cb_ret.kind == "null_only" or cb_ret.kind == "literal_const" then
-                add_diag(project, fs, loc, "callback return type cannot be " .. cb_ret.kind)
+            if not validate_result_type(project, fs, loc, cb_ret, "callback return type", true, false, false) then
                 return nil
             end
             if cb_ret.has_undefined or cb_ret.explicit_undefined then
@@ -1990,7 +2117,7 @@ function lower.lower_project(plan_entries, asts, options)
                     "'readonly T[]' is not supported; use a TypedArray or a custom binding in bindings.js")
                 return nil
             end
-            return resolve_type(fs, tnode.inner, position, ctx, ns_prefix)
+            return resolve_type(fs, tnode.inner, position, ctx, ns_prefix, depth)
         elseif tag == "TupleType" then
             add_diag(project, fs, loc,
                 "tuple type is not supported; use an interface, options bag, or custom binding in bindings.js")
@@ -2059,6 +2186,7 @@ function lower.lower_project(plan_entries, asts, options)
     end
 
     -- Intern a shared typed callback thunk (`__dts_thunk_<N>`) on `fs`.
+    -- Allocates fresh per-module parameter entries so consumer finalization never mutates shared IR (`W2-C3`).
     local function intern_callback_thunk(fs, cb_ir)
         local parts = {}
         for _, p in ipairs(cb_ir.params) do
@@ -2068,11 +2196,20 @@ function lower.lower_project(plan_entries, asts, options)
         local existing = fs.thunk_by_sig[key]
         if existing then return existing end
         local idx = #fs.callbacks + 1
+        local fresh_params = {}
+        for i, cp in ipairs(cb_ir.params or {}) do
+            fresh_params[i] = {
+                name = cp.name,
+                type_ir = copy_type_ir(cp.type_ir),
+                optional = cp.optional,
+                nullable = cp.nullable,
+            }
+        end
         local thunk = {
             id = "__dts_thunk_" .. tostring(idx),
-            params = cb_ir.params,
+            params = fresh_params,
             min_args = cb_ir.min_args,
-            return_type = cb_ir.return_type,
+            return_type = copy_type_ir(cb_ir.return_type),
         }
         fs.callbacks[idx] = thunk
         fs.thunk_by_sig[key] = thunk
@@ -2229,14 +2366,24 @@ function lower.lower_project(plan_entries, asts, options)
 
     local function add_generated_binding(fs, key, spec, loc)
         if fs.generated_binding_keys[key] then
+            local prev = fs.generated_binding_by_key[key]
+            -- Identical imported namespace function target (`W2-C9`): reuse the single binding entry
+            -- so renamed overloads of one imported export share one JS binding cleanly.
+            if prev and prev.spec.kind == "ns_fn" and spec.kind == "ns_fn"
+                and prev.spec.specifier == spec.specifier and prev.spec.member == spec.member then
+                return true
+            end
             add_diag(project, fs, loc or { file = fs.path, line = 1, col = 1 },
                 "duplicate generated browser binding key '" .. key .. "' (first generated at " ..
                 format_loc(fs.generated_binding_locs[key]) .. ")")
             return false
         end
+        local eloc = loc or { file = fs.path, line = 1, col = 1 }
+        local entry = { key = key, spec = spec, loc = eloc }
         fs.generated_binding_keys[key] = true
-        fs.generated_binding_locs[key] = loc or { file = fs.path, line = 1, col = 1 }
-        fs.generated_bindings[#fs.generated_bindings + 1] = { key = key, spec = spec, loc = fs.generated_binding_locs[key] }
+        fs.generated_binding_locs[key] = eloc
+        fs.generated_binding_by_key[key] = entry
+        fs.generated_bindings[#fs.generated_bindings + 1] = entry
         return true
     end
 
@@ -2529,7 +2676,11 @@ function lower.lower_project(plan_entries, asts, options)
                 local thunk = nil
                 if pt.kind == "callback" then
                     fs.needs_browser = true
-                    thunk = intern_callback_thunk(fs, pt)
+                    local sync_owned_externally = (pt.mode == "sync" and pt.alias_sym ~= nil
+                        and pt.alias_sym.ann and pt.alias_sym.ann.sync and pt.alias_sym.owner_file ~= fs)
+                    if not sync_owned_externally then
+                        thunk = intern_callback_thunk(fs, pt)
+                    end
                     if pt.mode == "sync" then
                         local factory_name
                         if pt.alias_sym then
@@ -2649,189 +2800,253 @@ function lower.lower_project(plan_entries, asts, options)
     end
 
     -- Pass 3: Lower `@titan-options` interfaces first (so methods know `has_abort_signal_field` & depth!).
-    -- Enforces pre-descent nesting depth cap and cycle safety (`W2-C1`).
-    local options_visiting = {}
+    -- Uses an iterative post-order stack to compute each interface's TRUE intrinsic depth bottom-up
+    -- with ZERO outer `cur_depth` poisoning of shared child options modules (`W2-C1`).
+    local opt_state = {} -- nil = unvisited, 1 = on stack (visiting), 2 = finalized
 
-    local function lower_options_symbol(sym, cur_depth)
-        cur_depth = cur_depth or 1
-        if sym.invalid then
-            sym.options_ir = false
-            return false
+    local function lower_options_symbol(start_sym)
+        if opt_state[start_sym] == 2 then
+            return start_sym.options_ir
         end
-        if sym.options_ir ~= nil then return sym.options_ir end
-        if options_visiting[sym] then
-            add_diag(project, sym.owner_file, sym.loc,
-                "circular nesting detected in options interface '" .. sym.ts_name .. "'")
-            sym.options_ir = false
-            sym.invalid = true
-            return false
-        end
-        options_visiting[sym] = true
-        local fs = sym.owner_file
+        local stack = { { sym = start_sym, phase = "enter" } }
 
-        -- Collect inherited + own properties safely (Pass 2B already cleared cyclic edges; guard visited too).
-        local chain = {}
-        local chain_seen = {}
-        local cur = sym
-        while cur and not chain_seen[cur] and not cur.invalid do
-            chain_seen[cur] = true
-            chain[#chain + 1] = cur
-            cur = cur.base_sym
-        end
-        local merged_members = {}
-        local by_js_key = {}
-        for ci = #chain, 1, -1 do
-            local csym = chain[ci]
-            for _, m in ipairs(csym.decl.members or {}) do
-                local mloc = loc_or_default(m.loc, fs.path)
-                if m.tag ~= "PropertySig" or m.static then
-                    add_diag(project, fs, mloc,
-                        "options interface '" .. sym.ts_name .. "' can only contain non-static property fields")
+        while #stack > 0 do
+            local frame = stack[#stack]
+            local sym = frame.sym
+
+            if frame.phase == "enter" then
+                if opt_state[sym] == 2 then
+                    stack[#stack] = nil
+                elseif sym.invalid then
+                    sym.options_ir = false
+                    opt_state[sym] = 2
+                    stack[#stack] = nil
                 else
-                    local existing_idx = by_js_key[m.name]
-                    if existing_idx then
-                        merged_members[existing_idx] = { member = m, owner = csym }
-                    else
-                        local idx = #merged_members + 1
-                        by_js_key[m.name] = idx
-                        merged_members[idx] = { member = m, owner = csym }
+                    project.stats.lower_steps = project.stats.lower_steps + 1
+                    opt_state[sym] = 1
+                    local fs = sym.owner_file
+
+                    -- Collect inherited + own properties safely (Pass 2B already cleared cyclic edges; guard visited too).
+                    local chain = {}
+                    local chain_seen = {}
+                    local cur = sym
+                    while cur and not chain_seen[cur] and not cur.invalid do
+                        chain_seen[cur] = true
+                        chain[#chain + 1] = cur
+                        cur = cur.base_sym
                     end
-                end
-            end
-        end
-
-        local field_scope = naming.new_scope()
-        field_scope:reserve("to_browser_options", sym.loc, "synthesized method")
-
-        local fields = {}
-        local total_pairs = 0
-        local max_child_depth = 0
-        local has_abort_signal = false
-
-        for _, entry in ipairs(merged_members) do
-            local m = entry.member
-            local mloc = loc_or_default(m.loc, fs.path)
-            local mann = parse_annotations(project, fs, m.doc, "property", mloc, fs.import_aliases)
-            local js_key = m.name
-
-            if js_key == "__proto__" then
-                add_diag(project, fs, mloc, "options field '__proto__' is forbidden by titan.browser")
-            elseif #js_key > lower.MAX_OPTIONS_KEY_BYTES then
-                add_diag(project, fs, mloc,
-                    "options field '" .. js_key .. "' exceeds maximum of " .. tostring(lower.MAX_OPTIONS_KEY_BYTES) .. " UTF-8 bytes")
-            end
-
-            local ft = nil
-            if not m.type_ann then
-                add_diag(project, fs, mloc, "options field '" .. js_key .. "' must have an explicit type annotation")
-            else
-                ft = resolve_type(fs, m.type_ann, "options_field", { opaque = mann.opaque, caps = mann.caps }, sym.ns_prefix)
-            end
-            if ft then
-                if ft.kind == "callback" or ft.kind == "promise" or ft.kind == "void"
-                    or ft.kind == "null_only" or ft.kind == "literal_const" then
-                    add_diag(project, fs, mloc,
-                        "options field '" .. js_key .. "' cannot have type " .. ft.kind)
-                else
-                    local is_opt = m.optional == true
-                    local has_null = ft.nullable == true
-                    if not is_opt and (ft.has_undefined or ft.explicit_undefined) then
-                        add_diag(project, fs, mloc,
-                            "non-optional options field '" .. js_key .. "' includes 'undefined' without '?'; use '" ..
-                            js_key .. "?: T' or '" .. js_key .. ": T | null'")
-                    end
-
-                    -- Detect `signal?: AbortSignal` for automatic async `signalArg` wiring.
-                    if js_key == "signal" then
-                        if (ft.kind == "raw_handle" and ft.builtin_name == "AbortSignal")
-                            or (ft.kind == "wrapper" and ft.sym.short_name == "AbortSignal") then
-                            has_abort_signal = true
+                    local merged_members = {}
+                    local by_js_key = {}
+                    for ci = #chain, 1, -1 do
+                        local csym = chain[ci]
+                        for _, m in ipairs(csym.decl.members or {}) do
+                            local mloc = loc_or_default(m.loc, fs.path)
+                            if m.tag ~= "PropertySig" or m.static then
+                                add_diag(project, fs, mloc,
+                                    "options interface '" .. sym.ts_name .. "' can only contain non-static property fields")
+                            else
+                                local existing_idx = by_js_key[m.name]
+                                if existing_idx then
+                                    merged_members[existing_idx] = { member = m, owner = csym }
+                                else
+                                    local idx = #merged_members + 1
+                                    by_js_key[m.name] = idx
+                                    merged_members[idx] = { member = m, owner = csym }
+                                end
+                            end
                         end
                     end
 
-                    -- Depth & total pair count validation (enforced BEFORE descending, `W2-C1`).
+                    local field_items = {}
+                    local has_abort_signal = false
+                    local to_push = {}
+                    local pushed_set = {}
+                    local hit_cycle = false
+
+                    for _, entry in ipairs(merged_members) do
+                        project.stats.lower_steps = project.stats.lower_steps + 1
+                        local m = entry.member
+                        local mloc = loc_or_default(m.loc, fs.path)
+                        local mann = parse_annotations(project, fs, m.doc, "property", mloc, fs.import_aliases)
+                        local js_key = m.name
+
+                        if js_key == "__proto__" then
+                            add_diag(project, fs, mloc, "options field '__proto__' is forbidden by titan.browser")
+                        elseif #js_key > lower.MAX_OPTIONS_KEY_BYTES then
+                            add_diag(project, fs, mloc,
+                                "options field '" .. js_key .. "' exceeds maximum of " .. tostring(lower.MAX_OPTIONS_KEY_BYTES) .. " UTF-8 bytes")
+                        end
+
+                        local ft = nil
+                        if not m.type_ann then
+                            add_diag(project, fs, mloc, "options field '" .. js_key .. "' must have an explicit type annotation")
+                        else
+                            ft = resolve_type(fs, m.type_ann, "options_field", { opaque = mann.opaque, caps = mann.caps }, sym.ns_prefix)
+                        end
+                        if ft then
+                            if ft.kind == "callback" or ft.kind == "promise" or ft.kind == "void"
+                                or ft.kind == "null_only" or ft.kind == "literal_const" then
+                                add_diag(project, fs, mloc,
+                                    "options field '" .. js_key .. "' cannot have type " .. ft.kind)
+                            else
+                                local is_opt = m.optional == true
+                                local has_null = ft.nullable == true
+                                if not is_opt and (ft.has_undefined or ft.explicit_undefined) then
+                                    add_diag(project, fs, mloc,
+                                        "required options field '" .. js_key .. "' includes 'undefined' without '?'; use '" ..
+                                        js_key .. "?: T' or '" .. js_key .. ": T | null'")
+                                end
+
+                                -- Detect `signal?: AbortSignal` for automatic async `signalArg` wiring.
+                                if js_key == "signal" then
+                                    if (ft.kind == "raw_handle" and ft.builtin_name == "AbortSignal")
+                                        or (ft.kind == "wrapper" and ft.sym.short_name == "AbortSignal") then
+                                        has_abort_signal = true
+                                    end
+                                end
+
+                                local child_cyclic = false
+                                local child_invalid = false
+                                if ft.kind == "options" then
+                                    local csym = ft.sym
+                                    if csym.invalid then
+                                        child_invalid = true
+                                        fs.has_errors = true
+                                    elseif opt_state[csym] == 1 then
+                                        add_diag(project, fs, mloc,
+                                            "circular nesting detected in options interface '" .. sym.ts_name .. "' via '" .. js_key .. "'")
+                                        if csym.owner_file ~= fs then
+                                            add_diag(project, csym.owner_file, csym.loc,
+                                                "circular nesting detected involving options interface '" .. csym.ts_name .. "'")
+                                        end
+                                        child_cyclic = true
+                                        hit_cycle = true
+                                        csym.invalid = true
+                                    elseif opt_state[csym] == nil and not pushed_set[csym] then
+                                        pushed_set[csym] = true
+                                        to_push[#to_push + 1] = csym
+                                    end
+                                end
+
+                                field_items[#field_items + 1] = {
+                                    js_key = js_key,
+                                    mann = mann,
+                                    mloc = mloc,
+                                    ft = ft,
+                                    is_opt = is_opt,
+                                    has_null = has_null,
+                                    child_cyclic = child_cyclic,
+                                    child_invalid = child_invalid,
+                                }
+                            end
+                        end
+                    end
+
+                    frame.phase = "finish"
+                    frame.field_items = field_items
+                    frame.has_abort_signal = has_abort_signal
+                    frame.hit_cycle = hit_cycle
+                    for pi = #to_push, 1, -1 do
+                        stack[#stack + 1] = { sym = to_push[pi], phase = "enter" }
+                    end
+                end
+            else
+                -- Post-order finish: all non-cyclic children already have finalized intrinsic `depth` & `total_pairs`.
+                local fs = sym.owner_file
+                local field_scope = naming.new_scope()
+                field_scope:reserve("to_browser_options", sym.loc, "synthesized method")
+
+                local fields = {}
+                local total_pairs = 0
+                local max_child_depth = 0
+                local failed = frame.hit_cycle or sym.invalid == true
+
+                for _, item in ipairs(frame.field_items) do
+                    local ft = item.ft
                     local pair_weight = 1
                     if ft.kind == "options" then
-                        if ft.sym.invalid then
+                        local csym = ft.sym
+                        if item.child_cyclic then
+                            failed = true
+                        elseif item.child_invalid or csym.invalid or not csym.options_ir then
+                            failed = true
                             fs.has_errors = true
-                        elseif options_visiting[ft.sym] then
-                            add_diag(project, fs, mloc,
-                                "circular nesting detected in options interface '" .. sym.ts_name .. "' via '" .. js_key .. "'")
-                        elseif cur_depth + 1 > lower.MAX_OPTIONS_DEPTH then
-                            add_diag(project, fs, mloc,
-                                "options interface '" .. sym.ts_name .. "' nesting via '" .. js_key ..
-                                "' exceeds maximum depth of " .. tostring(lower.MAX_OPTIONS_DEPTH))
                         else
-                            local child_ir = lower_options_symbol(ft.sym, cur_depth + 1)
-                            if child_ir then
-                                local child_depth = child_ir.depth
-                                if child_depth + 1 > lower.MAX_OPTIONS_DEPTH then
-                                    add_diag(project, fs, mloc,
-                                        "options interface '" .. sym.ts_name .. "' nesting via '" .. js_key ..
-                                        "' exceeds maximum depth of " .. tostring(lower.MAX_OPTIONS_DEPTH))
-                                end
-                                if child_depth > max_child_depth then
-                                    max_child_depth = child_depth
-                                end
-                                pair_weight = 1 + child_ir.total_pairs
+                            local child_ir = csym.options_ir
+                            local child_depth = child_ir.depth
+                            if child_depth + 1 > lower.MAX_OPTIONS_DEPTH then
+                                add_diag(project, fs, item.mloc,
+                                    "options interface '" .. sym.ts_name .. "' nesting via '" .. item.js_key ..
+                                    "' exceeds maximum depth of " .. tostring(lower.MAX_OPTIONS_DEPTH))
+                                failed = true
                             end
+                            if child_depth > max_child_depth then
+                                max_child_depth = child_depth
+                            end
+                            pair_weight = 1 + child_ir.total_pairs
                         end
                     end
                     total_pairs = total_pairs + pair_weight
 
-                    local fname = resolve_decl_name(project, fs, js_key, mann, mloc, false, "options field")
-                    if fname and declare_in_scope(project, fs, field_scope, fname, mloc, "options field") then
+                    local fname = resolve_decl_name(project, fs, item.js_key, item.mann, item.mloc, false, "options field")
+                    if fname and declare_in_scope(project, fs, field_scope, fname, item.mloc, "options field") then
                         local mode, null_flag_name
-                        if not is_opt and not has_null then
+                        if not item.is_opt and not item.has_null then
                             mode = "required"
-                        elseif not is_opt and has_null then
+                        elseif not item.is_opt and item.has_null then
                             mode = "required_null"
-                        elseif is_opt and not has_null then
+                        elseif item.is_opt and not item.has_null then
                             mode = "optional"
                         else
                             mode = "optional_null"
                             null_flag_name = fname .. "_null"
-                            declare_in_scope(project, fs, field_scope, null_flag_name, mloc, "synthesized options null flag")
+                            declare_in_scope(project, fs, field_scope, null_flag_name, item.mloc, "synthesized options null flag")
                         end
 
                         fields[#fields + 1] = {
-                            js_key = js_key,
+                            js_key = item.js_key,
                             titan_name = fname,
                             null_flag_name = null_flag_name,
                             mode = mode,
                             type_ir = ft,
-                            doc = mann.doc,
-                            loc = mloc,
+                            doc = item.mann.doc,
+                            loc = item.mloc,
                         }
                     end
                 end
+
+                if total_pairs > lower.MAX_OPTIONS_PAIRS then
+                    add_diag(project, fs, sym.loc,
+                        "options interface '" .. sym.ts_name .. "' exceeds maximum of " .. tostring(lower.MAX_OPTIONS_PAIRS) .. " total pairs")
+                    failed = true
+                end
+
+                if failed then
+                    sym.invalid = true
+                    sym.options_ir = false
+                else
+                    sym.has_abort_signal_field = frame.has_abort_signal
+                    sym.options_ir = {
+                        sym = sym,
+                        name = sym.titan_name,
+                        fields = fields,
+                        depth = 1 + max_child_depth,
+                        total_pairs = total_pairs,
+                        doc = sym.ann.doc,
+                        loc = sym.loc,
+                    }
+                end
+                opt_state[sym] = 2
+                stack[#stack] = nil
             end
         end
-
-        if total_pairs > lower.MAX_OPTIONS_PAIRS then
-            add_diag(project, fs, sym.loc,
-                "options interface '" .. sym.ts_name .. "' exceeds maximum of " .. tostring(lower.MAX_OPTIONS_PAIRS) .. " total pairs")
-        end
-
-        sym.has_abort_signal_field = has_abort_signal
-        local ir = {
-            sym = sym,
-            name = sym.titan_name,
-            fields = fields,
-            depth = 1 + max_child_depth,
-            total_pairs = total_pairs,
-            doc = sym.ann.doc,
-            loc = sym.loc,
-        }
-        sym.options_ir = ir
-        options_visiting[sym] = nil
-        return ir
+        return start_sym.options_ir
     end
 
     for _, fs in ipairs(project.files) do
         for _, sym in ipairs(fs.local_symbols) do
             if sym.role == "options" and not sym.invalid then
-                lower_options_symbol(sym, 1)
+                lower_options_symbol(sym)
             end
         end
     end
@@ -2899,6 +3114,8 @@ function lower.lower_project(plan_entries, asts, options)
             else
                 if not sym_is_same_or_derived(expected.sym, actual.sym) then return false end
             end
+        elseif actual.kind == "raw_handle" then
+            if actual.builtin_name ~= expected.builtin_name then return false end
         elseif actual.kind == "string_literal_union" then
             if not caps_equal(actual.values, expected.values) then return false end
         elseif actual.kind == "literal_const" then
@@ -3043,6 +3260,7 @@ function lower.lower_project(plan_entries, asts, options)
         -- Helper to lower one member (property/getter/setter/method) onto a wrapper.
         -- `target_brand` receives manifest rules ONLY when `is_own_member` OR nominal flattening.
         local function lower_wrapper_member(sym, member, member_owner, member_scope, out_list, is_static, record_manifest)
+            project.stats.lower_steps = project.stats.lower_steps + 1
             local mloc = loc_or_default(member.loc, member_owner.owner_file.path)
             if member.access == "private" or member.access == "protected" then
                 return
@@ -3126,8 +3344,8 @@ function lower.lower_project(plan_entries, asts, options)
                         return
                     end
                     local ret_ir = resolve_type(fs, ret_tnode, "return", { self_sym = sym, opaque = mann.opaque, caps = mann.caps }, member_owner.ns_prefix)
-                    if not ret_ir or ret_ir.kind == "void" or ret_ir.kind == "null_only" or ret_ir.kind == "promise" then
-                        add_diag(project, fs, mloc, "@titan-path get '" .. js_name .. "' must return a non-void synchronous value")
+                    if not ret_ir then return end
+                    if not validate_result_type(project, fs, mloc, ret_ir, "@titan-path get '" .. js_name .. "'", false, false, false) then
                         return
                     end
                     -- Validate terminal property signature compatibility (`W2-C6`).
@@ -3147,6 +3365,7 @@ function lower.lower_project(plan_entries, asts, options)
                     end
                     local egress, eerr = build_egress_policy(ret_ir, mann, false)
                     if eerr then add_diag(project, fs, mloc, eerr); return end
+                    if h2_m.optional and not h2_mann.accessor then egress.optional = true end
                     local h2_brand = get_or_create_brand(h2_owner.owner_file, h2_owner)
                     if not h2_brand then return end
                     if not count_emitted_decl(project, fs, mloc, 1) then return end
@@ -3234,8 +3453,7 @@ function lower.lower_project(plan_entries, asts, options)
                     end
                     local ret_ir = resolve_type(fs, member.return_type, "return", { self_sym = sym, opaque = mann.opaque, caps = mann.caps }, member_owner.ns_prefix)
                     if not ret_ir then return end
-                    if ret_ir.kind == "promise" then
-                        add_diag(project, fs, mloc, "@titan-path call does not support Promise returns")
+                    if not validate_result_type(project, fs, mloc, ret_ir, "@titan-path call '" .. js_name .. "'", true, false, false) then
                         return
                     end
                     local lp = lower_params(fs, member.params or {}, mann, {
@@ -3267,11 +3485,25 @@ function lower.lower_project(plan_entries, asts, options)
                                 cm_types[ppos] = { type_ir = ct, optional = cp.optional == true }
                                 if not cp.optional then cm_min = ppos end
                             end
-                            if cm_ok and #lp.js_params >= cm_min and #lp.js_params <= #cm_types then
+                            local synth_min = 0
+                            local synth_max = #lp.js_params
+                            for pi = 1, synth_max do
+                                local jp = lp.js_params[pi]
+                                if jp.elided_literal or not jp.optional then
+                                    synth_min = pi
+                                end
+                            end
+                            if cm_ok and synth_min >= cm_min and synth_max <= #cm_types then
                                 local all_match = true
-                                for pi = 1, #lp.js_params do
+                                for pi = 1, synth_max do
                                     local jp = lp.js_params[pi]
                                     local expected = cm_types[pi]
+                                    if not jp.elided_literal and jp.optional then
+                                        if not (expected.optional == true or expected.type_ir.has_undefined == true) then
+                                            all_match = false
+                                            break
+                                        end
+                                    end
                                     local actual_t = jp.elided_literal
                                         and { kind = "literal_const", lit_kind = jp.lit_kind, value = jp.lit_value }
                                         or jp.type_ir
@@ -3325,8 +3557,7 @@ function lower.lower_project(plan_entries, asts, options)
                 end
                 local orig_ir = resolve_type(fs, member.type_ann, "return", { self_sym = sym, opaque = mann.opaque, callable_return = mann.callable_return, caps = mann.caps }, member_owner.ns_prefix)
                 if not orig_ir then return end
-                if orig_ir.kind == "void" or orig_ir.kind == "null_only" or orig_ir.kind == "literal_const" then
-                    add_diag(project, fs, mloc, "property '" .. js_name .. "' cannot have type '" .. orig_ir.kind .. "' or 'undefined'")
+                if not validate_result_type(project, fs, mloc, orig_ir, "property '" .. js_name .. "'", false, true, true) then
                     return
                 end
                 -- Preserve `?` optionality on non-options properties (`W2-C4`)!
@@ -3363,6 +3594,7 @@ function lower.lower_project(plan_entries, asts, options)
                         if eerr then add_diag(project, fs, mloc, eerr); return end
                     end
                     if mann.accessor then egress.accessor = true end
+                    if member.optional and not mann.accessor then egress.optional = true end
                     if record_manifest then
                         local b = get_or_create_brand(fs, sym)
                         if not b then return end
@@ -3424,8 +3656,7 @@ function lower.lower_project(plan_entries, asts, options)
                 end
                 local ret_ir = resolve_type(fs, member.return_type, "return", { self_sym = sym, opaque = mann.opaque, callable_return = mann.callable_return, caps = mann.caps }, member_owner.ns_prefix)
                 if not ret_ir then return end
-                if ret_ir.kind == "void" or ret_ir.kind == "null_only" or ret_ir.kind == "literal_const" then
-                    add_diag(project, fs, mloc, "getter '" .. js_name .. "' cannot have type '" .. ret_ir.kind .. "' or 'undefined'")
+                if not validate_result_type(project, fs, mloc, ret_ir, "getter '" .. js_name .. "'", false, true, true) then
                     return
                 end
                 local pw = nil
@@ -3519,6 +3750,9 @@ function lower.lower_project(plan_entries, asts, options)
                 if not fn_name then return end
                 local ret_ir = resolve_type(fs, member.return_type, "return", { self_sym = sym, opaque = mann.opaque, callable_return = mann.callable_return, caps = mann.caps }, member_owner.ns_prefix)
                 if not ret_ir then return end
+                if not validate_result_type(project, fs, mloc, ret_ir, "method '" .. js_name .. "'", true, true, false) then
+                    return
+                end
                 local is_async = (ret_ir.kind == "promise")
                 if not is_async and (mann.retained or mann.signal) then
                     add_diag(project, fs, mloc,
@@ -3778,6 +4012,7 @@ function lower.lower_project(plan_entries, asts, options)
         for _, sym in ipairs(fs.decls_flat) do
             if project.decl_budget_exceeded then break end
             if sym.kind == "var" and not sym.invalid then
+                project.stats.lower_steps = project.stats.lower_steps + 1
                 fs.needs_browser = true
                 local ann = sym.ann
                 local fn_name = resolve_decl_name(project, fs, sym.short_name, ann, sym.loc, false, "root declaration")
@@ -3787,8 +4022,7 @@ function lower.lower_project(plan_entries, asts, options)
                 else
                     t_ir = resolve_type(fs, sym.decl.type_ann, "return", { opaque = ann.opaque, callable_return = ann.callable_return, caps = ann.caps }, sym.ns_prefix)
                 end
-                if t_ir and (t_ir.kind == "void" or t_ir.kind == "null_only" or t_ir.kind == "literal_const") then
-                    add_diag(project, fs, sym.loc, "ambient variable '" .. sym.short_name .. "' cannot have type '" .. t_ir.kind .. "' or 'undefined'")
+                if t_ir and not validate_result_type(project, fs, sym.loc, t_ir, "ambient variable '" .. sym.short_name .. "'", false, true, true) then
                     t_ir = nil
                 end
                 if fn_name and t_ir and declare_in_scope(project, fs, fs.module_scope, fn_name, sym.loc, "root") then
@@ -3864,14 +4098,15 @@ function lower.lower_project(plan_entries, asts, options)
                             if pw ~= false and count_emitted_decl(project, fs, sym.loc, 1) then
                                 local bkey = make_private_key("root", sym)
                                 if is_nullable_handle then
-                                    -- Nullable handle root (`W2-C4`): use a 0-arg getter (`expect_object = "nullable"`)
-                                    -- so JS `null` arrives as `BrowserValue.is_nil()` rather than a wrapped `null` handle!
+                                    -- Nullable / `T | undefined` handle root (`W2-C4`): use a 0-arg getter with
+                                    -- explicit `expect_object` and `allow_undefined` so JS `null` vs `undefined` vs
+                                    -- missing path vs bare function are strictly distinguished!
                                     add_generated_binding(fs, bkey, {
                                         kind = "getter",
                                         root_spec = root_spec,
-                                        expect_object = "nullable",
+                                        expect_object = t_ir.nullable and "nullable" or true,
+                                        allow_undefined = t_ir.has_undefined == true,
                                     }, sym.loc)
-                                    local pol = {}
                                     if pw then
                                         pol.returnCaps = promise_caps
                                         pol.awaitPolicy = promise_await_policy
@@ -3931,6 +4166,7 @@ function lower.lower_project(plan_entries, asts, options)
                                     kind = "getter",
                                     root_spec = root_spec,
                                     expect_object = false,
+                                    allow_undefined = t_ir.has_undefined == true,
                                 }, sym.loc)
                                 local is_immutable_const = (sym.var_kind == "const")
                                     and (t_ir.kind == "boolean" or t_ir.kind == "number" or t_ir.kind == "safe_int"
@@ -3948,10 +4184,14 @@ function lower.lower_project(plan_entries, asts, options)
                     end
                 end
             elseif sym.kind == "function" and not sym.invalid then
+                project.stats.lower_steps = project.stats.lower_steps + 1
                 fs.needs_browser = true
                 local ann = sym.ann
                 local fn_name = resolve_decl_name(project, fs, sym.short_name, ann, sym.loc, false, "function")
                 local ret_ir = resolve_type(fs, sym.decl.return_type, "return", { opaque = ann.opaque, callable_return = ann.callable_return, caps = ann.caps }, sym.ns_prefix)
+                if ret_ir and not validate_result_type(project, fs, sym.loc, ret_ir, "function '" .. sym.short_name .. "'", true, true, false) then
+                    ret_ir = nil
+                end
                 if fn_name and ret_ir then
                     local is_async = (ret_ir.kind == "promise")
                     if not is_async and (ann.retained or ann.signal) then
@@ -3976,12 +4216,22 @@ function lower.lower_project(plan_entries, asts, options)
                                     fs.has_errors = true
                                     binding_key = nil
                                 else
-                                    binding_key = make_private_key("fn", sym)
+                                    -- Stable bijective target identity `(specifier, export_path)` (`W2-C9`).
+                                    -- `encode_mod_id` encodes `_` as `_5f`, so `"__"` is an unambiguous separator.
+                                    local export_path = sym.short_name
+                                    if sym.ns_prefix and sym.ns_import_alias and sym.ns_prefix ~= sym.ns_import_alias then
+                                        local pfx = sym.ns_import_alias .. "."
+                                        if sym.ns_prefix:sub(1, #pfx) == pfx then
+                                            export_path = sym.ns_prefix:sub(#pfx + 1) .. "." .. sym.short_name
+                                        end
+                                    end
+                                    binding_key = "__dts_" .. fs.mod_id .. "_nsfn_" ..
+                                        encode_mod_id(sym.ns_import_spec) .. "__" .. encode_mod_id(export_path)
                                     add_generated_binding(fs, binding_key, {
                                         kind = "ns_fn",
                                         js_alias = imp.alias,
                                         specifier = sym.ns_import_spec,
-                                        member = sym.short_name,
+                                        member = export_path,
                                     }, sym.loc)
                                 end
                             else
@@ -4064,6 +4314,7 @@ function lower.lower_project(plan_entries, asts, options)
 
         local function finalize_type_ir(t)
             if not t then return nil end
+            project.stats.lower_steps = project.stats.lower_steps + 1
             if (t.kind == "wrapper" or t.kind == "options") and t.sym then
                 if t.sym.owner_file ~= fs then
                     fs.ext_mods[t.sym.owner_file.modname] = true
@@ -4078,11 +4329,22 @@ function lower.lower_project(plan_entries, asts, options)
                 c.inner = finalize_type_ir(t.inner)
                 return c
             elseif t.kind == "callback" then
-                for _, cp in ipairs(t.params or {}) do
-                    cp.type_ir = finalize_type_ir(cp.type_ir)
+                -- `@titan-sync` parameter types emit `browser.BrowserSyncCallback` (any local thunk is finalized via `fs.callbacks`).
+                if t.mode == "sync" then
+                    return t
                 end
-                t.return_type = finalize_type_ir(t.return_type)
-                return t
+                -- Strictly immutable (`W2-C3`): never mutate `t` or `cp` in place!
+                local c = copy_type_ir(t)
+                local fps = {}
+                for i, cp in ipairs(t.params or {}) do
+                    local cpc = {}
+                    for k, v in pairs(cp) do cpc[k] = v end
+                    cpc.type_ir = finalize_type_ir(cp.type_ir)
+                    fps[i] = cpc
+                end
+                c.params = fps
+                c.return_type = finalize_type_ir(t.return_type)
+                return c
             end
             return t
         end
@@ -4103,12 +4365,6 @@ function lower.lower_project(plan_entries, asts, options)
         end
         for _, pw in ipairs(fs.promise_wrappers) do
             pw.inner = finalize_type_ir(pw.inner)
-        end
-        for _, cb in ipairs(fs.callbacks) do
-            for _, cp in ipairs(cb.params or {}) do
-                cp.type_ir = finalize_type_ir(cp.type_ir)
-            end
-            cb.return_type = finalize_type_ir(cb.return_type)
         end
         for _, w in ipairs(fs.wrappers) do
             for _, up in ipairs(w.upcasts or {}) do
@@ -4141,6 +4397,17 @@ function lower.lower_project(plan_entries, asts, options)
         for _, fn in ipairs(fs.custom_functions) do
             finalize_params_ir(fn.params_ir)
             fn.return_type = finalize_type_ir(fn.return_type)
+        end
+        for _, cb in ipairs(fs.callbacks) do
+            local fps = {}
+            for i, cp in ipairs(cb.params or {}) do
+                local cpc = {}
+                for k, v in pairs(cp) do cpc[k] = v end
+                cpc.type_ir = finalize_type_ir(cp.type_ir)
+                fps[i] = cpc
+            end
+            cb.params = fps
+            cb.return_type = finalize_type_ir(cb.return_type)
         end
 
         -- Finalize sorted cross-file external Titan imports (`__dts_mod_1`, `__dts_mod_2`, ...).

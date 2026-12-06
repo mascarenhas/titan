@@ -436,6 +436,14 @@ declare function inspectOpaque(v: unknown, /** @titan-async-callback */ cb: (x: 
             { "path set type mismatch", "interface H { x: number; }\ninterface C { readonly h: H; /** @titan-path set h.x */ setX(v: string): void; }" },
             { "path set arity mismatch", "interface H { x: number; }\ninterface C { readonly h: H; /** @titan-path set h.x */ setX(a: number, b: number): void; }" },
             { "path call arity mismatch", "interface H { scale(f: number): number; }\ninterface C { readonly h: H; /** @titan-path call h.scale */ scale(): number; }" },
+            -- W2-C6 R3: @titan-path call optional-wrapping-required & raw_handle builtin mismatch
+            { "path call optional wrapping required", "interface H { scale(f: number): number; }\ninterface C { readonly h: H; /** @titan-path call h.scale */ scale(f?: number): number; }" },
+            { "path call Blob vs Float32Array mismatch", "interface Blob {}\ninterface Float32Array {}\ninterface H { getBuf(): Float32Array; }\ninterface C { readonly h: H; /** @titan-path call h.getBuf */ getBlob(): Blob; }" },
+            -- W2-C4 R3: singleton literal / null / nested Promise<Promise<T>> result sinks diagnosed
+            { "singleton literal fn return", 'declare function status(): "ok";' },
+            { "singleton literal method return", '/** @titan-nominal */ interface S { status(): "ok"; }' },
+            { "null-only method return", "/** @titan-nominal */ interface S { nothing(): null; }" },
+            { "nested Promise<Promise<number>> return", "declare function deepP(): Promise<Promise<number>>;" },
             -- W2-C7: relative, absolute, and URL specifiers refused on both import and @titan-module
             { "relative import ./", 'import * as M from "./local.mjs";\ndeclare namespace M { function f(): void; }' },
             { "relative import ../", 'import * as M from "../parent.mjs";\ndeclare namespace M { function f(): void; }' },
@@ -599,6 +607,59 @@ declare function useOpts(o: OptA): void;
         local res_a = dts.compile_file("alias_chain.d.ts", table.concat(alias_parts, "\n"))
         assert.equal(0, #res_a.diagnostics, format_diags(res_a.diagnostics))
         assert.is_true(os.clock() - ta < 2.0, "deep alias chain exceeded linear budget")
+
+        -- W2-C1 R3: Reverse-ordered (longest-first: A250 -> A249 -> ... -> A1 -> string) 250-hop alias chain
+        local rev_alias = {}
+        for i = 250, 1, -1 do
+            rev_alias[#rev_alias + 1] = string.format("type RA%d = RA%d;", i, i - 1)
+        end
+        rev_alias[#rev_alias + 1] = "type RA0 = string;"
+        rev_alias[#rev_alias + 1] = "declare function useRev(x: RA250): RA125;"
+        local tr = os.clock()
+        local res_ra = dts.compile_file("rev_alias.d.ts", table.concat(rev_alias, "\n"))
+        assert.equal(0, #res_ra.diagnostics, format_diags(res_ra.diagnostics))
+        assert.is_true(os.clock() - tr < 2.0, "reverse 250-hop alias chain exceeded linear budget")
+
+        -- W2-C1 R3: Reverse-ordered 34-edge inheritance chain across separate files:
+        -- depth <= 32 ancestors (`c0`, `c20`, `c32`) MUST remain valid & emitted while only depth > 32 (`c33`, `c34`) fail!
+        local chain_files = {}
+        for i = 34, 1, -1 do
+            chain_files[#chain_files + 1] = {
+                path = string.format("c%d.d.ts", i),
+                source = string.format("/** @titan-nominal */ interface N%d extends N%d { m%d(): void; }", i, i - 1, i),
+            }
+        end
+        chain_files[#chain_files + 1] = {
+            path = "c0.d.ts",
+            source = "/** @titan-nominal */ interface N0 { m0(): void; }",
+        }
+        local res_ch = dts.compile_project(chain_files)
+        assert.is_true(#res_ch.diagnostics >= 2, "expected depth > 32 diagnostics")
+        assert.is_string(res_ch.files["c0.browser.titan"], "root ancestor c0 (depth 0) must stay valid")
+        assert.is_string(res_ch.files["c20.browser.titan"], "mid ancestor c20 (depth 20) must stay valid")
+        assert.is_string(res_ch.files["c32.browser.titan"], "depth-32 ancestor c32 must stay valid")
+        assert.is_nil(res_ch.files["c33.browser.titan"], "depth-33 c33 must fail")
+        assert.is_nil(res_ch.files["c34.browser.titan"], "depth-34 c34 must fail")
+
+        -- W2-C1 R3: Separate-file legal child options module (depth 1) referenced by overdeep outer options (depth 3):
+        -- child_opt MUST remain valid & emitted while only outer_opt fails!
+        local res_opt = dts.compile_project({
+            {
+                path = "outer_opt.d.ts",
+                source = "/** @titan-options */ interface OuterOpt { mid?: MidOpt; }\n" ..
+                    "/** @titan-options */ interface MidOpt { child?: ChildOpt; }\n" ..
+                    "declare function useOuter(o: OuterOpt): void;\n",
+            },
+            {
+                path = "child_opt.d.ts",
+                source = "/** @titan-options */ interface LeafOpt { x?: number; }\n" ..
+                    "/** @titan-options */ interface ChildOpt { leaf?: LeafOpt; }\n" ..
+                    "declare function useChild(o: ChildOpt): void;\n",
+            },
+        })
+        assert.is_true(#res_opt.diagnostics >= 1)
+        assert.is_nil(res_opt.files["outer_opt.browser.titan"], "overdeep outer_opt must fail")
+        assert.is_string(res_opt.files["child_opt.browser.titan"], "legal child_opt must stay valid & emitted")
     end)
 
     it("enforces reduced configurable budgets without over-budget or dependent output and isolates malformed files past diag cap (W2-C2)", function()
@@ -640,6 +701,31 @@ declare function useOpts(o: OptA): void;
         assert.is_nil(res_cap.files["bad1.browser.titan"])
         assert.is_nil(res_cap.files["bad2.browser.titan"])
         assert.is_string(res_cap.files["good.browser.titan"])
+
+        -- 4. W2-C2 R3: Tiny-budget amplified single record aborts mid-record without allocating a giant block!
+        local long_name = "AmplifiedRecord" .. string.rep("X", 80)
+        local amp_members = {}
+        for i = 1, 40 do
+            amp_members[i] = string.format("  methodNumber%d(a: TitanInt, b: string): boolean;", i)
+        end
+        local amp_src = "/** @titan-nominal */\ninterface " .. long_name .. " {\n" ..
+            table.concat(amp_members, "\n") .. "\n}\n"
+        local res_amp = dts.compile_file("amp.d.ts", amp_src, { max_output_bytes = 512 })
+        assert.is_true(#res_amp.diagnostics > 0)
+        assert.is_nil(res_amp.files["amp.browser.titan"])
+        local amp_charged = res_amp.stats and res_amp.stats.output_bytes_charged
+        assert.is_true(type(amp_charged) == "number" and amp_charged <= 512 + 256,
+            "streaming sink should abort mid-record <= 768 bytes, charged: " .. tostring(amp_charged))
+
+        -- 5. W2-C2 R3 (#127): Escape-heavy string literal whose raw bytes fit (<= 512) but escaped form exceeds 512!
+        local raw_200_nuls = string.rep("\\x00", 200) -- 200 raw bytes, expands to 800 bytes escaped in Titan!
+        local esc_src = 'type EscUnion = "' .. raw_200_nuls .. '" | "ok";\ndeclare function useEsc(v: EscUnion): void;\n'
+        local res_esc = dts.compile_file("esc_budget.d.ts", esc_src, { max_output_bytes = 512 })
+        assert.is_true(#res_esc.diagnostics > 0)
+        assert.is_nil(res_esc.files["esc_budget.browser.titan"])
+        local esc_charged = res_esc.stats and res_esc.stats.output_bytes_charged
+        assert.is_true(type(esc_charged) == "number" and esc_charged <= 512 + 256,
+            "escape-heavy write should abort within budget, charged: " .. tostring(esc_charged))
     end)
 
     it("diagnoses unsupported sink TypeIRs, preserves non-options optional properties, handles +-2^53 tags, and avoids private record field clashes (W2-C4, W2-C6, W2-C9, W2-C10)", function()
@@ -913,6 +999,32 @@ interface Holder {
             assert.equal(0, #c4_lint.diagnostics, format_diags(c4_lint.diagnostics))
             lint_browser_sources(c4_lint.files, { "c4_lint" })
         end
+
+        -- 5. W2-C3 R3: Two consumer files sharing ONE callback alias with different local literal-union IDs
+        local shared_cb = dts.compile_project({
+            {
+                path = "defs.d.ts",
+                source = '/** @titan-async-callback */\ntype ModeCb = (mode: "a" | "b") => void;\n',
+            },
+            {
+                path = "c1.d.ts",
+                source = 'type Prior = "x" | "y";\ndeclare function usePrior(p: Prior): void;\n' ..
+                    "declare function reg1(cb: ModeCb): void;\n",
+            },
+            {
+                path = "c2.d.ts",
+                source = "declare function reg2(cb: ModeCb): void;\n",
+            },
+        })
+        assert.equal(0, #shared_cb.diagnostics, format_diags(shared_cb.diagnostics))
+        assert.matches("local function __dts_check_lit_1", shared_cb.files["c1.browser.titan"])
+        assert.matches("local function __dts_check_lit_2", shared_cb.files["c1.browser.titan"])
+        assert.matches("__dts_check_lit_2", shared_cb.files["c1.browser.titan"])
+        assert.matches("local function __dts_check_lit_1", shared_cb.files["c2.browser.titan"])
+        assert.is_nil(shared_cb.files["c2.browser.titan"]:find("__dts_check_lit_2", 1, true))
+        if info then
+            lint_browser_sources(shared_cb.files, { "defs", "c1", "c2" })
+        end
     end)
 
     it("diagnoses generated-vs-generated a/a.d.ts + a.d.ts folder collisions and allows --no-js beside handwritten .bindings.mjs (W2-C8)", function()
@@ -935,6 +1047,68 @@ interface Holder {
         assert.equal(0, #nojs.diagnostics, format_diags(nojs.diagnostics))
         assert.equal(1, #nojs.entries)
         assert.is_nil(nojs.entries[1].js_path)
+
+        -- W2-C8 R3: Standalone single-input `a/a.d.ts` rejected (while `--module a` succeeds!)
+        local solo_aa = dts.plan_project({
+            { path = "a/a.d.ts", source = "declare function f(): void;" },
+        })
+        assert.is_true(#solo_aa.diagnostics > 0, "standalone a/a.d.ts must be rejected as unimportable folder-main")
+        local solo_aa_override = dts.plan_project({
+            { path = "a/a.d.ts", source = "declare function f(): void;", module_override = "a" },
+        })
+        assert.equal(0, #solo_aa_override.diagnostics, format_diags(solo_aa_override.diagnostics))
+        assert.equal("a", solo_aa_override.entries[1].modname)
+
+        -- W2-C9 R3: Two packages exporting same name `draw` get distinct private bindings;
+        -- two @titan-rename overloads of ONE imported export reuse ONE binding; incompatible overload policies diagnose!
+        local two_pkgs = compile_ok("two_pkgs.d.ts", [[
+import * as A from "pkg-a";
+import * as B from "pkg-b";
+declare namespace A {
+    /** @titan-rename draw_a */
+    function draw(x: TitanInt): TitanInt;
+}
+declare namespace B {
+    /** @titan-rename draw_b */
+    function draw(x: TitanInt): TitanInt;
+}
+]])
+        assert.matches("draw_a", two_pkgs.files["two_pkgs.browser.titan"])
+        assert.matches("draw_b", two_pkgs.files["two_pkgs.browser.titan"])
+        local nsfn_keys = {}
+        for k in two_pkgs.bindings["two_pkgs.bindings.mjs"]:gmatch('bindings%[("[^"]+_nsfn_[^"]+")%]') do
+            nsfn_keys[k] = true
+        end
+        local nsfn_count = 0
+        for _ in pairs(nsfn_keys) do nsfn_count = nsfn_count + 1 end
+        assert.equal(2, nsfn_count, "two packages exporting draw must emit 2 distinct private nsfn bindings")
+
+        local ov_same = compile_ok("ov_same.d.ts", [[
+import * as A from "pkg-a";
+declare namespace A {
+    /** @titan-rename draw_num */
+    function draw(x: TitanInt): TitanInt;
+    /** @titan-rename draw_str */
+    function draw(x: string): string;
+}
+]])
+        local ov_keys = {}
+        for k in ov_same.bindings["ov_same.bindings.mjs"]:gmatch('bindings%[("[^"]+_nsfn_[^"]+")%]') do
+            ov_keys[k] = true
+        end
+        local ov_count = 0
+        for _ in pairs(ov_keys) do ov_count = ov_count + 1 end
+        assert.equal(1, ov_count, "two overloads of one imported export must reuse ONE nsfn binding")
+
+        compile_err("ov_incompat.d.ts", [[
+import * as A from "pkg-a";
+declare namespace A {
+    /** @titan-rename draw_sync */
+    function draw(x: TitanInt): TitanInt;
+    /** @titan-rename draw_async */
+    function draw(x: string): Promise<string>;
+}
+]])
     end)
 
     it("enforces canonical dts.plan_project spelling, folder-shadowing, and user-vs-generated inventory", function()
@@ -1036,9 +1210,39 @@ declare namespace Object {
 export const VERSION = 7;
 export class Widget { ping() {} }
 ]])
+        -- 4. W2-C4 R3: T | undefined delegated object root (present undefined -> nil; missing prop -> throws)
+        local _, _, opt_root_js = compile_ok("opt_root.d.ts", [[
+/** @titan-nominal */
+interface R { readonly ok: boolean; }
+/** @titan-root roots.optRoot */
+declare const OPT_ROOT: R | undefined;
+]])
+        -- 5. W2-C9 R3: Two packages exporting `draw` + overloaded single imported export execute cleanly in Node ESM!
+        local _, _, pkgs_js = compile_ok("pkgs_rt.d.ts", [[
+import * as A from "pkg-a";
+import * as B from "pkg-b";
+declare namespace A {
+    /** @titan-rename draw_a_num */
+    function draw(x: TitanInt): TitanInt;
+    /** @titan-rename draw_a_str */
+    function draw(x: string): string;
+}
+declare namespace B {
+    /** @titan-rename draw_b */
+    function draw(x: TitanInt): TitanInt;
+}
+]])
+        files.mkdir(paths.join(dir, "node_modules/pkg-a"))
+        files.write(paths.join(dir, "node_modules/pkg-a/package.json"), '{"type":"module","exports":"./index.mjs"}\n')
+        files.write(paths.join(dir, "node_modules/pkg-a/index.mjs"), 'export function draw(x) { return typeof x === "number" ? x + 10 : "A:" + x; }\n')
+        files.mkdir(paths.join(dir, "node_modules/pkg-b"))
+        files.write(paths.join(dir, "node_modules/pkg-b/package.json"), '{"type":"module","exports":"./index.mjs"}\n')
+        files.write(paths.join(dir, "node_modules/pkg-b/index.mjs"), 'export function draw(x) { return x * 10; }\n')
         files.write(paths.join(dir, "dom.bindings.mjs"), dom_js)
         files.write(paths.join(dir, "nom.bindings.mjs"), nom_js)
         files.write(paths.join(dir, "obj_alias.bindings.mjs"), obj_js)
+        files.write(paths.join(dir, "opt_root.bindings.mjs"), opt_root_js)
+        files.write(paths.join(dir, "pkgs_rt.bindings.mjs"), pkgs_js)
         -- Default-only legacy custom bindings.js (no named `reflection` export!)
         files.write(paths.join(dir, "legacy_custom.mjs"), [[
 export default function createCustom(_host) {
@@ -1049,14 +1253,14 @@ export default function createCustom(_host) {
     };
 }
 ]])
-
         local res = run_node_esm(info, dir, "verify_js.mjs", [[
 import assert from "node:assert/strict";
 import * as domMod from "./dom.bindings.mjs";
 import * as nomMod from "./nom.bindings.mjs";
 import * as objMod from "./obj_alias.bindings.mjs";
+import * as optRootMod from "./opt_root.bindings.mjs";
+import * as pkgsMod from "./pkgs_rt.bindings.mjs";
 import * as customMod from "./legacy_custom.mjs";
-
 // Node-safe eager vs null reflection
 assert.equal(domMod.reflection, null, "global WebIDL module must export reflection === null");
 assert.ok(nomMod.reflection && nomMod.reflection.version === 1, "nominal-only module must export eager reflection");
@@ -1105,6 +1309,19 @@ assert.ok(Array.isArray(mergedEnv.reflection));
 assert.throws(() => nomMod.composeBindings(nomGen, env, { version: 1, brands: [] }), /both/i);
 // Reserved titan: prefix and duplicate keys rejected
 assert.throws(() => nomMod.composeBindings(nomGen, { makeToken() {}, "titan:evil"() {} }), /titan:/);
+// W2-C4 R3: T | undefined delegated object root: present undefined -> undefined; missing prop -> throws
+const optGetterPresent = Object.values(optRootMod.createGeneratedBindings({ optRoot: undefined }))[0];
+assert.equal(optGetterPresent(), undefined);
+const optObj = { ok: true };
+const optGetterObj = Object.values(optRootMod.createGeneratedBindings({ optRoot: optObj }))[0];
+assert.equal(optGetterObj(), optObj);
+const optGetterMissing = Object.values(optRootMod.createGeneratedBindings({}))[0];
+assert.throws(() => optGetterMissing(), /missing required host root/i);
+// W2-C9 R3: Two packages exporting draw + overloaded single imported export execute cleanly
+const pkgBindings = Object.values(pkgsMod.createGeneratedBindings());
+assert.equal(pkgBindings.length, 2);
+const results = pkgBindings.map(fn => fn(3)).sort((a, b) => a - b);
+assert.deepEqual(results, [13, 30]);
 console.log("NODE_JS_BINDINGS_OK");
 ]])
         assert.is_true(res.ok, res.output)
@@ -1528,6 +1745,77 @@ describe("titan-dts-gen CLI publication, --check, and safety (W2-D8)", function(
             })
             assert.equal(0, ures.status, ures.output or ures.diagnostic)
             assert.equal("rw-------", lfs.attributes(paths.join(umask_dir, "demo.browser.titan"), "permissions"))
+
+            -- W2-C8 R3: Standalone `a/a.d.ts` rejected by CLI, while `-m a` on `a/a.d.ts` succeeds!
+            local aa_src = paths.join(dir, "aa_src")
+            local aa_out = paths.join(dir, "aa_out")
+            files.mkdir(paths.join(aa_src, "a"))
+            files.mkdir(aa_out)
+            files.write(paths.join(aa_src, "a/a.d.ts"), "declare function f(): void;\n")
+            local aa_fail = run_dts_gen(aa_src, { "-o", aa_out, "a/a.d.ts" })
+            assert.equal(1, aa_fail.status, aa_fail.output)
+            local aa_ok = run_dts_gen(aa_src, { "-o", aa_out, "-m", "a", "a/a.d.ts" })
+            assert.equal(0, aa_ok.status, aa_ok.output)
+            assert.equal("file", lfs.attributes(paths.join(aa_out, "a.browser.titan"), "mode"))
+
+            -- W2-C8 R3: Out-of-tree linked stem directory (`out/foo -> outside_dir`) refused WITHOUT descending!
+            local outside = make_tempdir()
+            files.write(paths.join(outside, "secret.txt"), "do not read\n")
+            -- Place a self-loop inside outside_dir too: descending would waste work; refusing at stem avoids it completely
+            process.capture({ "ln", "-s", ".", paths.join(outside, "loop") })
+            local oot_src = paths.join(dir, "oot_src")
+            local oot_out = paths.join(dir, "oot_out")
+            files.mkdir(oot_src)
+            files.mkdir(oot_out)
+            files.write(paths.join(oot_src, "foo.d.ts"), "declare function f(): void;\n")
+            local ln_oot = process.capture({ "ln", "-s", outside, paths.join(oot_out, "foo") })
+            assert.is_true(ln_oot.ok, ln_oot.output or ln_oot.diagnostic)
+            local oot_res = run_dts_gen(oot_src, { "-o", oot_out, "foo.d.ts" })
+            assert.equal(1, oot_res.status, oot_res.output)
+            assert.is_nil(lfs.attributes(paths.join(oot_out, "foo.browser.titan"), "mode"))
+        end
+    end)
+
+    it("enforces ONE identical bare-specifier grammar across naming.is_valid_bare_specifier and titan-browser-run --import-map (W2-C7)", function()
+        local cases = {
+            { "three", true },
+            { "@scope/pkg/sub", true },
+            { "__proto__", false },
+            { "constructor", false },
+            { "prototype", false },
+            { "@.scope/pkg", false },
+            { "@scope/.pkg", false },
+            { ".pkg", false },
+            { "pkg/.", false },
+            { "pkg/..", false },
+            { "pkg//sub", false },
+            { "http://x", false },
+            { "./rel", false },
+        }
+        for _, tc in ipairs(cases) do
+            local ok = naming.is_valid_bare_specifier(tc[1])
+            assert.equal(tc[2], ok == true, "naming.is_valid_bare_specifier mismatch for " .. tc[1])
+        end
+
+        local info = toolchain.require({ node = true, sdk = true })
+        if info then
+            local dir = make_tempdir()
+            files.write(paths.join(dir, "mod.mjs"), "export const x = 1;\n")
+            files.write(paths.join(dir, "dummy.mjs"), "export default function() {}\n")
+            for idx, tc in ipairs(cases) do
+                if not tc[2] then
+                    local map_path = paths.join(dir, "bad_" .. idx .. ".json")
+                    files.write(map_path, string.format('{"imports":{%q:"./mod.mjs"}}\n', tc[1]))
+                    local argv = toolchain.runner(info, "--engine", "node",
+                        "--root", dir, "--import-map", map_path, "dummy.mjs")
+                    local res = process.capture(argv, {
+                        cwd = dir,
+                        stderr_to_stdout = true,
+                        env = { TITAN_NODE = info.node.path },
+                    })
+                    assert.is_false(res.ok, "titan-browser-run --import-map unexpectedly accepted invalid specifier: " .. tc[1])
+                end
+            end
         end
     end)
 end)
@@ -1677,6 +1965,7 @@ end
 interface Widget {
     readonly id: TitanInt;
     label: string;
+    readonly optTag?: string;
 }
 /** @titan-nominal */
 interface SubWidget extends Widget {
@@ -1741,10 +2030,14 @@ interface Harness {
     verifyMalformedRetired(): Promise<boolean>;
     runSyncOptNum(cb: OptNumCb, x: number | null): string;
     makeWidget(id: TitanInt): Widget;
+    makeTaggedWidget(id: TitanInt, tag: string): Widget;
+    makeShadowedWidget(id: TitanInt): Widget;
     makeSubWidget(id: TitanInt, tag: string): SubWidget;
     makeAlien(): Alien;
     acceptWidget(w: Widget): TitanInt;
     acceptOptWidget(w: Widget | null): TitanInt;
+    optWidgetOnly(p?: Widget): TitanInt;
+    getOptWidgetCalls(): TitanInt;
     resolveLater(x: TitanInt): Promise<TitanInt>;
     rejectLater(msg: string): Promise<TitanInt>;
 }
@@ -1755,6 +2048,8 @@ declare function protoBinding(x: TitanInt): TitanInt;
 declare const ROOT_WIDGET: Widget;
 /** @titan-root globalThis.__w2_dts_state.nullWidget */
 declare const NULL_WIDGET: Widget | null;
+/** @titan-root globalThis.__w2_dts_state.undefWidget */
+declare const UNDEF_WIDGET: Widget | undefined;
 /** @titan-root globalThis.__w2_dts_state.scalarConst */
 declare const SCALAR_CONST: TitanInt;
 /** @titan-root globalThis.__w2_dts_state.bytesConst */
@@ -1795,6 +2090,7 @@ const state = {
     liveVar: 10,
     rootWidget,
     nullWidget: null,
+    undefWidget: undefined,
     bytesConst: buf,
     get scalarConst() {
         state.scalarReads += 1;
@@ -1804,6 +2100,7 @@ const state = {
 globalThis.__w2_dts_state = state;
 
 let malformedWeakRef = null;
+let optWidgetCalls = 0;
 const hop = { value: 5, scale(f) { return this.value * f; } };
 const harness = {
     hop,
@@ -1872,10 +2169,14 @@ const harness = {
     },
     runSyncOptNum(cb, x) { return cb(x); },
     makeWidget(id) { return { id, label: "w" + id }; },
+    makeTaggedWidget(id, tag) { return { id, label: "w" + id, optTag: tag }; },
+    makeShadowedWidget(id) { return Object.assign(Object.create({ optTag: "proto-shadow" }), { id, label: "s" + id }); },
     makeSubWidget(id, tag) { return { id, label: "s" + id, tag }; },
     makeAlien() { return { code: 404 }; },
     acceptWidget(w) { return w.id; },
     acceptOptWidget(w) { return w === null ? -1 : w.id; },
+    optWidgetOnly(p) { optWidgetCalls += 1; return p === undefined ? -1 : p.id; },
+    getOptWidgetCalls() { return optWidgetCalls; },
     resolveLater(x) { return Promise.resolve(x + 1); },
     rejectLater(msg) { return Promise.reject(new Error(msg)); },
 };
@@ -2050,14 +2351,26 @@ function main(_: {string}): integer
   const async_ok = h.run_async_pick(function (a: h.Widget, _: h.Widget): h.Widget return a end, w1, w2)
   if not async_ok then raise "async handle pick mismatch" end
 
-  -- 12. W2-C4 nullable object root returning JS null
+  -- 12. W2-C4 nullable & undefined object roots + absent/present/shadowed optional own-data properties
   const nw? = h.null_widget()
   if nw ~= nil then
     nw:close()
     raise "nullable object root should return nil for JS null"
   end
+  const uw? = h.undef_widget()
+  if uw ~= nil then
+    uw:close()
+    raise "T | undefined object root with present undefined should return nil"
+  end
+  if w1:opt_tag() ~= nil then raise "absent optional own property must return nil" end
+  const tw = api:make_tagged_widget(11, "gold")
+  defer tw:close()
+  if tw:opt_tag() ~= "gold" then raise "present optional own property mismatch" end
+  const shw = api:make_shadowed_widget(12)
+  defer shw:close()
+  must_raise(function () shw:opt_tag() end, "prototype-shadowed optional property must raise capability error")
 
-  -- 13. W2-C6 polymorphic & nullable nominal argBrands enforcement
+  -- 13. W2-C6 polymorphic & nullable nominal argBrands + optional-only (nullable=false) 3-case oracle!
   if api:accept_widget(w1) ~= 1 then raise "accept_widget(Widget) failed" end
   if api:accept_widget(sw:as_widget()) ~= 7 then raise "accept_widget(SubWidget) failed" end
   if api:accept_opt_widget(nil) ~= -1 then raise "accept_opt_widget(nil) failed" end
@@ -2067,8 +2380,16 @@ function main(_: {string}): integer
   const forged = h.Widget.borrow_handle(alien:raw_handle())
   must_raise(function () api:accept_widget(forged) end, "accept_widget must reject Alien brand")
   must_raise(function () api:accept_opt_widget(forged) end, "accept_opt_widget must reject Alien brand")
+  -- Direct 3-case test on optional: true, nullable: false (`p?: Widget`) with independent host-call counter
+  if api:opt_widget_only(nil) ~= -1 then raise "opt_widget_only omitted failed" end
+  if api:get_opt_widget_calls() ~= 1 then raise "opt_widget_only call count after omit != 1" end
+  must_raise(function ()
+    api:raw_handle():invoke("optWidgetOnly", browser.BrowserValue.is_nil())
+  end, "optional-only argBrands must REJECT present raw-wire null")
+  if api:get_opt_widget_calls() ~= 1 then raise "rejected present null must NOT invoke host method" end
+  if api:opt_widget_only(w1) ~= 1 then raise "opt_widget_only(w1) failed" end
+  if api:get_opt_widget_calls() ~= 2 then raise "opt_widget_only call count after Widget != 2" end
 
-  -- 14. W2-C9 "__proto__" custom binding key roundtrip
   if h.proto_binding(21) ~= 42 then raise "__proto__ custom binding key failed" end
 
   -- 15. W2-C10 standalone Promise<PlainEl> & Promise<PlainEl | null> (non-nominal prototype wrapper!)

@@ -97,15 +97,16 @@ function isValidBareSpecifier(spec) {
     if (spec.startsWith("@")) {
         if (segments.length < 2) return false;
         const scope = segments[0].slice(1);
-        if (!scope || scope === "." || scope === ".." || !/^[A-Za-z0-9._-]+$/.test(scope)) return false;
+        if (!scope || scope === "." || scope === ".." || scope.startsWith(".") || !/^[A-Za-z0-9._-]+$/.test(scope)) return false;
         for (let i = 1; i < segments.length; i++) {
             const seg = segments[i];
-            if (!seg || seg === "." || seg === ".." || !/^[A-Za-z0-9._-]+$/.test(seg)) return false;
+            if (!seg || seg === "." || seg === ".." || (i === 1 && seg.startsWith(".")) || !/^[A-Za-z0-9._-]+$/.test(seg)) return false;
         }
         return true;
     }
-    for (const seg of segments) {
-        if (!seg || seg === "." || seg === ".." || !/^[A-Za-z0-9._-]+$/.test(seg)) return false;
+    for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i];
+        if (!seg || seg === "." || seg === ".." || (i === 0 && seg.startsWith(".")) || !/^[A-Za-z0-9._-]+$/.test(seg)) return false;
     }
     return true;
 }

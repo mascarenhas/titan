@@ -688,7 +688,7 @@ function samePolicy(a, b) {
   if (!a || !b) return false;
   return a.dispatch === b.dispatch && a.owner === b.owner && a.fn === b.fn &&
     a.get === b.get && a.set === b.set && Object.is(a.value, b.value) &&
-    a.createOwn === b.createOwn && a.returnCaps === b.returnCaps &&
+    a.createOwn === b.createOwn && a.optional === b.optional && a.returnCaps === b.returnCaps &&
     a.resultBrand === b.resultBrand && a.callableReturn === b.callableReturn &&
     a.passableFnReturn === b.passableFnReturn && a.opaqueReturn === b.opaqueReturn &&
     a.declassifyReturn === b.declassifyReturn && a.acceptsOpaque === b.acceptsOpaque &&
@@ -737,17 +737,17 @@ function compileMemberRule(rawEntry, opName, anchorKind, anchorObj, isStatic) {
   const allowed = new Set(['name', ...ALLOWED_MEMBER_BASE_KEYS]);
   if (isInvoke) allowed.add('own');
   if (opName === 'set') { allowed.add('createOwn'); allowed.add('accessor'); }
-  if (opName === 'get') allowed.add('accessor');
+  if (opName === 'get') { allowed.add('accessor'); allowed.add('optional'); }
   if (isAsync) { allowed.add('ownership'); allowed.add('signalArg'); allowed.add('signalProp'); }
   assertOnlyKeys(rawObj, allowed, `${opName}('${name}')`);
-  for (const flag of ['own', 'createOwn', 'accessor']) {
+  for (const flag of ['own', 'createOwn', 'accessor', 'optional']) {
     if (rawObj[flag] !== undefined && typeof rawObj[flag] !== 'boolean') {
       throw new TypeError(`browser reflection ${opName}('${name}').${flag} must be a boolean`);
     }
   }
   const egress = parseEgressPolicy(pickKeys(rawObj, ALLOWED_MEMBER_BASE_KEYS), `${opName}('${name}')`, ALLOWED_MEMBER_BASE_KEYS);
   const asyncMeta = isAsync ? parseAsyncFields(rawObj, `${opName}('${name}')`) : {ownership: undefined, signalArg: undefined, signalProp: undefined};
-  let dispatch, owner = null, fn = null, get = null, set = null, value = undefined, createOwn = rawObj.createOwn === true;
+  let dispatch, owner = null, fn = null, get = null, set = null, value = undefined, createOwn = rawObj.createOwn === true, optional = rawObj.optional === true;
 
   if (anchorKind === 'nominal') {
     dispatch = isInvoke ? 'own-method' : 'own-data';
@@ -802,7 +802,7 @@ function compileMemberRule(rawEntry, opName, anchorKind, anchorObj, isStatic) {
       }
     } else dispatch = 'own-data';
   }
-  return {name, dispatch, owner, fn, get, set, value, createOwn, ...egress, ...asyncMeta};
+  return {name, dispatch, owner, fn, get, set, value, createOwn, optional, ...egress, ...asyncMeta};
 }
 
 function compileReflectionManifest(raw) {
@@ -2809,8 +2809,9 @@ class BrowserOwner {
         }
         const idx = pos + argOffset;
         const entry = decoded.entries?.[idx];
-        if (!entry && (decoded.values[idx] === null || decoded.values[idx] === undefined) && (spec.nullable || spec.optional)) {
-          continue;
+        if (!entry && (decoded.values[idx] === null || decoded.values[idx] === undefined)) {
+          if (spec.nullable) continue;
+          throw this.capabilityError(`browser argument ${pos} requires nominal brand '${spec.anyOf.join('|')}'`);
         }
         if (!entry || !spec.anyOf.includes(entry.nominalBrand)) {
           throw this.capabilityError(`browser argument ${pos} requires nominal brand '${spec.anyOf.join('|')}'`);
@@ -3324,7 +3325,24 @@ class BrowserOwner {
       return rule.value;
     }
     const own = reflectGetOwnPropertyDescriptor(target, member);
-    if (!own || !('value' in own)) {
+    if (own === undefined) {
+      if (rule.optional) {
+        let cur = reflectGetPrototypeOf(target), depth = 0;
+        while (cur !== null && depth < 32) {
+          if (reflectGetOwnPropertyDescriptor(cur, member) !== undefined) {
+            throw this.capabilityError(`browser reflection member '${member}' is shadowed on prototype`);
+          }
+          cur = reflectGetPrototypeOf(cur);
+          depth++;
+        }
+        if (cur !== null) {
+          throw this.capabilityError(`browser reflection prototype chain depth limit exceeded for '${member}'`);
+        }
+        return undefined;
+      }
+      throw this.capabilityError(`browser reflection member '${member}' is not an own data property`);
+    }
+    if (!('value' in own)) {
       throw this.capabilityError(`browser reflection member '${member}' is not an own data property`);
     }
     return own.value;

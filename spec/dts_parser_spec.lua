@@ -716,9 +716,9 @@ describe("dts adversarial O(N) scaling (W2-D1)", function()
         end
     end)
 
-    it("scales linearly across full resolved-graph lowering and emission with output-budget telemetry (W2-C11)", function()
+    it("scales linearly across full resolved-graph lowering and emission using real work/cost counters (W2-C2, W2-C11)", function()
         local full_sizes = { 40, 80, 160, 320 }
-        local base_bytes
+        local base_lower, base_charged
         for idx, n in ipairs(full_sizes) do
             local parts = { "/** @titan-nominal */ interface BaseItem { readonly id: TitanInt; }" }
             -- Include a chain of aliases + interfaces exercising full resolution, lowering, and Titan+JS emission
@@ -733,15 +733,23 @@ describe("dts adversarial O(N) scaling (W2-D1)", function()
             local res = dts.compile_file("full_scale.d.ts", table.concat(parts, "\n"))
             local dt = os.clock() - t0
             assert.equal(0, #res.diagnostics, format_diags(res.diagnostics))
-            local total_bytes = #(res.files["full_scale.browser.titan"] or "") + #(res.bindings["full_scale.bindings.mjs"] or "")
-            assert.is_true(total_bytes > 0)
+            local lower_steps = res.stats and res.stats.lower_steps
+            local charged = res.stats and res.stats.output_bytes_charged
+            local actual_bytes = #(res.files["full_scale.browser.titan"] or "") + #(res.bindings["full_scale.bindings.mjs"] or "")
+            assert.is_true(type(lower_steps) == "number" and lower_steps >= n,
+                "expected deterministic stats.lower_steps >= " .. tostring(n) .. ", got " .. tostring(lower_steps))
+            assert.is_true(type(charged) == "number" and charged >= actual_bytes and charged > 0,
+                "expected deterministic stats.output_bytes_charged >= actual output bytes")
             assert.is_true(dt < 2.0, string.format("full compile_file took %.3fs at N=%d", dt, n))
             if idx == 1 then
-                base_bytes = total_bytes
+                base_lower = lower_steps
+                base_charged = charged
             else
                 local k = n / full_sizes[1]
-                assert.is_true(total_bytes <= base_bytes * k * 1.25 + 4096,
-                    string.format("super-linear emitted output at N=%d: %d bytes (base=%d)", n, total_bytes, base_bytes))
+                assert.is_true(lower_steps <= base_lower * k * 1.35 + 128,
+                    string.format("super-linear lower_steps at N=%d: %d (base=%d)", n, lower_steps, base_lower))
+                assert.is_true(charged <= base_charged * k * 1.25 + 4096,
+                    string.format("super-linear output_bytes_charged at N=%d: %d (base=%d)", n, charged, base_charged))
             end
         end
     end)

@@ -1376,13 +1376,16 @@ end
         assert.is_true(#deep_gen.diagnostics >= 1)
         assert.equal("deep.d.ts", deep_gen.diagnostics[1].path)
 
-        -- 5b. W2-C12: Malformed symbol (resolve_decl_name failure) + conflicting @titan-module namespace
-        -- alongside a healthy unrelated .d.ts returns located errors + healthy module with ZERO Lua crash
+        -- 5b. W2-C12 & W2-C4: Malformed symbol (resolve_decl_name failure), conflicting @titan-module namespace,
+        -- and unsupported singleton literal / null / Promise<Promise<number>> return sinks alongside healthy .d.ts
+        -- return located errors + healthy module with ZERO Lua crash
         local c12_project = {
             ["bad_sym.d.ts"] = "/** @titan-rename 123bad */\ninterface BadName { x: number; }\n" ..
                 "/** @titan-sync */\ntype BadCb = (a: BadName) => void;\n",
             ["bad_ns.d.ts"] = 'import * as M from "pkg-a";\n/** @titan-module pkg-b */\n' ..
                 "declare namespace M {\n  class Item { ping(): void; }\n  function make(): Item;\n}\n",
+            ["bad_ret.d.ts"] = 'declare function status(): "ok";\n' ..
+                '/** @titan-nominal */ interface S { tag(): "ok"; none(): null; deep(): Promise<Promise<number>>; }\n',
             ["healthy.d.ts"] = "/** @titan-nominal */ interface OkSvc { readonly ready: boolean; }\n",
             ["main.titan"] = 'local h = import "healthy"\nfunction ok(s: h.OkSvc): boolean return s:ready() end\n' ..
                 "function main(_: {string}): integer return 0 end\n",
@@ -1391,17 +1394,19 @@ end
         assert.is_table(c12_gen)
         assert.is_nil(c12_gen.files["bad_sym.browser.titan"])
         assert.is_nil(c12_gen.files["bad_ns.browser.titan"])
+        assert.is_nil(c12_gen.files["bad_ret.browser.titan"])
         assert.is_string(c12_gen.files["healthy.browser.titan"])
-        local saw_bad_sym, saw_bad_ns = false, false
+        local saw_bad_sym, saw_bad_ns, saw_bad_ret = false, false, false
         for _, d in ipairs(c12_gen.diagnostics) do
             if d.path == "bad_sym.d.ts" then saw_bad_sym = true end
             if d.path == "bad_ns.d.ts" then saw_bad_ns = true end
+            if d.path == "bad_ret.d.ts" then saw_bad_ret = true end
         end
         assert.is_true(saw_bad_sym, "expected located diagnostic for bad_sym.d.ts")
         assert.is_true(saw_bad_ns, "expected located diagnostic for bad_ns.d.ts")
+        assert.is_true(saw_bad_ret, "expected located diagnostic for bad_ret.d.ts")
         local c12_chk = service:check(c12_project)
-        assert.is_true(#c12_chk >= 2)
-
+        assert.is_true(#c12_chk >= 3)
         -- 6. Compiler dts Lua footprint stays bounded (and optional titanc.wasm asset check if staged)
         local total_dts_bytes = 0
         for _, rel in ipairs({

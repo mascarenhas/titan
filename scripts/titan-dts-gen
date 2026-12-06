@@ -459,13 +459,39 @@ local function scan_existing_files(dts, out_dir_real, plan_entries, combined_rel
     -- loops via visited directory identity (dev:ino with realpath fallback).
     local function record_stem_tree(stem_rel)
         local root_abs = path.from_slash(out_dir_real .. "/" .. stem_rel)
-        local root_st = uv.fs_stat(root_abs)
-        if not root_st or root_st.type ~= "directory" then return end
+        local root_lst = uv.fs_lstat(root_abs)
+        if not root_lst then return end
+        local root_ltype = root_lst.type
         local visited_dirs = {}
         if out_dir_id then
             visited_dirs[out_dir_id] = true
         end
-        visited_dirs[dir_identity(root_abs, root_st)] = true
+        if root_ltype == "link" then
+            local target_real = uv.fs_realpath(root_abs)
+            local target_slash = target_real and trim_trailing_slash(path.to_slash(target_real)) or nil
+            local target_st = target_real and uv.fs_stat(root_abs) or nil
+            if not target_slash or not is_within(out_dir_real, target_slash)
+                    or not target_st or target_st.type ~= "directory" then
+                existing_files[stem_rel .. "/."] = "user"
+                return
+            end
+            local id = dir_identity(root_abs, target_st)
+            if visited_dirs[id] then
+                existing_files[stem_rel .. "/."] = "user"
+                return
+            end
+            visited_dirs[id] = true
+        elseif root_ltype == "directory" then
+            local real = uv.fs_realpath(root_abs)
+            local real_slash = real and trim_trailing_slash(path.to_slash(real)) or nil
+            if not real_slash or not is_within(out_dir_real, real_slash) then
+                existing_files[stem_rel .. "/."] = "user"
+                return
+            end
+            visited_dirs[dir_identity(root_abs, root_lst)] = true
+        else
+            return
+        end
         local stack = { { rel = stem_rel, abs = root_abs } }
         while #stack > 0 do
             local cur = stack[#stack]
@@ -507,7 +533,7 @@ local function scan_existing_files(dts, out_dir_real, plan_entries, combined_rel
                     end
                 end
                 if not found_any and not existing_files[cur.rel] then
-                    existing_files[cur.rel .. "/"] = "user"
+                    existing_files[cur.rel .. "/."] = "user"
                 end
             end
         end

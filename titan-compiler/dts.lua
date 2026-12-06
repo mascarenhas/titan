@@ -121,55 +121,166 @@ local function push_diag(list, seen, path, line, col, message, max_diags)
     end
 end
 
--- Shared transactional budgeted output sink (`W2-C2`).
--- Aborts immediately before allocating or retaining chunks past `max_bytes`.
+-- Shared transactional streaming budgeted output sink (`W2-C2`).
+-- Charges every fragment/line before allocation/retention, supports multi-stream files
+-- (e.g. header + body sharing one live counter), and exposes monotonic work/cost counters.
 function dts.new_output_sink(max_bytes)
     local sink = {
         max_bytes = max_bytes or dts.MAX_OUTPUT_BYTES,
         used = 0,
+        in_flight = 0,
+        charged = 0,
+        write_ops = 0,
         exceeded = false,
     }
+    function sink:remaining()
+        if sink.exceeded then return 0 end
+        local rem = sink.max_bytes - sink.used - sink.in_flight
+        return rem > 0 and rem or 0
+    end
     function sink:begin_file()
-        local chunks = {}
-        local n = 0
-        local local_bytes = 0
-        local buf = {}
-        function buf:write(s)
-            if sink.exceeded then return false end
-            local len = #s
-            if sink.used + local_bytes + len > sink.max_bytes then
-                sink.exceeded = true
+        sink.in_flight = 0
+        local all_streams = {}
+        local tx = {}
+        local function make_stream()
+            local chunks = {}
+            local n = 0
+            local st = {}
+            function st:remaining()
+                return sink:remaining()
+            end
+            function st:abort()
                 chunks = nil
+                n = 0
+            end
+            function st:exceed()
+                sink.exceeded = true
+                tx:abort()
                 return false
             end
-            n = n + 1
-            chunks[n] = s
-            local_bytes = local_bytes + len
-            return true
-        end
-        function buf:line(s)
-            if sink.exceeded then return false end
-            local len = #s + 1
-            if sink.used + local_bytes + len > sink.max_bytes then
-                sink.exceeded = true
-                chunks = nil
-                return false
+            function st:write(s)
+                if sink.exceeded or not chunks then return false end
+                local len = #s
+                if len == 0 then return true end
+                if sink.used + sink.in_flight + len > sink.max_bytes then
+                    sink.exceeded = true
+                    tx:abort()
+                    return false
+                end
+                sink.in_flight = sink.in_flight + len
+                sink.charged = sink.charged + len
+                sink.write_ops = sink.write_ops + 1
+                n = n + 1
+                chunks[n] = s
+                return true
             end
-            n = n + 1
-            chunks[n] = s
-            n = n + 1
-            chunks[n] = "\n"
-            local_bytes = local_bytes + len
-            return true
+            function st:line(s)
+                if sink.exceeded or not chunks then return false end
+                local len = #s + 1
+                if sink.used + sink.in_flight + len > sink.max_bytes then
+                    sink.exceeded = true
+                    tx:abort()
+                    return false
+                end
+                sink.in_flight = sink.in_flight + len
+                sink.charged = sink.charged + len
+                sink.write_ops = sink.write_ops + 1
+                if #s > 0 then
+                    n = n + 1
+                    chunks[n] = s
+                end
+                n = n + 1
+                chunks[n] = "\n"
+                return true
+            end
+            -- `#127` escape-expansion guard: measure exact escaped byte length BEFORE allocating
+            -- the escaped string so escape-heavy strings exceeding remaining budget abort cleanly!
+            function st:write_escaped(raw, escaped_len_fn, escape_fn)
+                if sink.exceeded or not chunks then return false end
+                local elen = escaped_len_fn(raw)
+                if sink.used + sink.in_flight + elen > sink.max_bytes then
+                    sink.exceeded = true
+                    tx:abort()
+                    return false
+                end
+                local encoded = escape_fn(raw)
+                if #encoded == 0 then return true end
+                if sink.used + sink.in_flight + #encoded > sink.max_bytes then
+                    sink.exceeded = true
+                    tx:abort()
+                    return false
+                end
+                sink.in_flight = sink.in_flight + #encoded
+                sink.charged = sink.charged + #encoded
+                sink.write_ops = sink.write_ops + 1
+                n = n + 1
+                chunks[n] = encoded
+                return true
+            end
+            function st:_chunks()
+                return chunks, n
+            end
+            all_streams[#all_streams + 1] = st
+            return st
         end
-        function buf:finish()
-            if sink.exceeded or not chunks then return nil end
-            local text = table.concat(chunks)
-            chunks = nil
-            sink.used = sink.used + local_bytes
+        local primary = make_stream()
+        function tx:stream()
+            return make_stream()
+        end
+        function tx:remaining()
+            return sink:remaining()
+        end
+        function tx:write(s)
+            return primary:write(s)
+        end
+        function tx:line(s)
+            return primary:line(s)
+        end
+        function tx:write_escaped(raw, escaped_len_fn, escape_fn)
+            return primary:write_escaped(raw, escaped_len_fn, escape_fn)
+        end
+        function tx:abort()
+            for i = 1, #all_streams do
+                all_streams[i]:abort()
+            end
+            sink.in_flight = 0
+        end
+        function tx:finish(...)
+            if sink.exceeded then
+                tx:abort()
+                return nil
+            end
+            local argc = select("#", ...)
+            local text
+            if argc == 0 then
+                local c = primary:_chunks()
+                if not c then tx:abort(); return nil end
+                text = table.concat(c)
+            elseif argc == 1 then
+                local s1 = select(1, ...)
+                local c = s1:_chunks()
+                if not c then tx:abort(); return nil end
+                text = table.concat(c)
+            else
+                local merged = {}
+                local mn = 0
+                for i = 1, argc do
+                    local si = select(i, ...)
+                    local c, cn = si:_chunks()
+                    if not c then tx:abort(); return nil end
+                    for j = 1, cn do
+                        mn = mn + 1
+                        merged[mn] = c[j]
+                    end
+                end
+                text = table.concat(merged)
+            end
+            local committed = sink.in_flight
+            tx:abort()
+            sink.used = sink.used + committed
             return text
         end
-        return buf
+        return tx
     end
     return sink
 end
@@ -350,26 +461,28 @@ function dts.plan_project(inputs, existing_files, options)
         end
     end
 
-    -- Pass 2: Check generated-vs-generated folder ownership collisions (`W2-C8`).
+    -- Pass 2: Check folder-main ownership & generated-vs-generated collisions (`W2-C8`).
     -- Titan treats `<dir>/<leaf>.browser.titan` (e.g. `a/a.browser.titan`) as the folder main
-    -- for logical module `<dir>` (`a`), shadowing flat `a.browser.titan` and claiming sibling
-    -- `a/*.browser.titan` files as folder contributors rather than submodules.
-    if #entries > 1 then
+    -- for logical module `<dir>` (`a`), making the advertised `a.a` identity unimportable even
+    -- when `a/a.d.ts` is the only planned file, shadowing flat `a.browser.titan`, and claiming
+    -- sibling `a/*.browser.titan` files as folder contributors rather than submodules.
+    if #entries > 0 then
         local gen_by_stem_ci = {}
         local gen_folder_mains = {} -- [dir_ci] = entry
         for _, e in ipairs(entries) do
             gen_by_stem_ci[e.mod_slash:lower()] = e
             local fdir = folder_main_dir(e.mod_slash)
             if fdir then
-                gen_folder_mains[fdir:lower()] = e
+                gen_folder_mains[fdir:lower()] = { entry = e, dir = fdir }
             end
         end
         local bad_entries = {}
-        for fdir_ci, fentry in pairs(gen_folder_mains) do
+        for fdir_ci, info in pairs(gen_folder_mains) do
+            local fentry = info.entry
             local flat = gen_by_stem_ci[fdir_ci]
             if flat and flat ~= fentry then
                 local msg = "declaration file '" .. fentry.path .. "' (" .. fentry.titan_path ..
-                    ") creates Titan folder main for module '" .. fdir_ci:gsub("/", ".") ..
+                    ") creates Titan folder main for module '" .. info.dir:gsub("/", ".") ..
                     "', colliding with flat module '" .. flat.path .. "' (" .. flat.titan_path .. ")"
                 push_diag(diagnostics, diag_seen, fentry.path, 1, 1, msg)
                 push_diag(diagnostics, diag_seen, flat.path, 1, 1, msg)
@@ -380,17 +493,30 @@ function dts.plan_project(inputs, existing_files, options)
         for _, e in ipairs(entries) do
             local parent_prefix = e.mod_slash:match("^(.*)/[^/]+$")
             while parent_prefix and parent_prefix ~= "" do
-                local fentry = gen_folder_mains[parent_prefix:lower()]
-                if fentry and fentry ~= e then
+                local info = gen_folder_mains[parent_prefix:lower()]
+                if info and info.entry ~= e then
                     local msg = "declaration file '" .. e.path .. "' (" .. e.titan_path ..
-                        ") sits inside generated folder module '" .. parent_prefix .. "/' owned by '" .. fentry.path .. "'"
+                        ") sits inside generated folder module '" .. parent_prefix .. "/' owned by '" .. info.entry.path .. "'"
                     push_diag(diagnostics, diag_seen, e.path, 1, 1, msg)
-                    push_diag(diagnostics, diag_seen, fentry.path, 1, 1, msg)
+                    push_diag(diagnostics, diag_seen, info.entry.path, 1, 1, msg)
                     bad_entries[e] = true
-                    bad_entries[fentry] = true
+                    bad_entries[info.entry] = true
                     break
                 end
                 parent_prefix = parent_prefix:match("^(.*)/[^/]+$")
+            end
+        end
+        -- Unconditionally reject any remaining folder-main entry (including standalone `a/a.d.ts`, `W2-C8`)!
+        for _, fdir_ci in ipairs(sorted_keys(gen_folder_mains)) do
+            local info = gen_folder_mains[fdir_ci]
+            local fentry = info.entry
+            if not bad_entries[fentry] then
+                local owner_mod = info.dir:gsub("/", ".")
+                push_diag(diagnostics, diag_seen, fentry.path, 1, 1,
+                    "declaration file '" .. fentry.path .. "' would emit '" .. fentry.titan_path ..
+                    "', which Titan treats as folder module '" .. owner_mod .. "' rather than '" .. fentry.modname ..
+                    "'; rename the file or pass --module " .. owner_mod)
+                bad_entries[fentry] = true
             end
         end
         if next(bad_entries) ~= nil then
@@ -567,7 +693,10 @@ function dts.compile_project(inputs, existing_files, options)
         lex_steps = 0,
         parse_steps = 0,
         naming_steps = 0,
+        lower_steps = 0,
         emitted_decls = 0,
+        output_bytes_charged = 0,
+        output_write_ops = 0,
     }
 
     -- Enforce per-file & aggregate project byte limits BEFORE `plan_project` (`W2-C2`).
@@ -706,6 +835,7 @@ function dts.compile_project(inputs, existing_files, options)
                 end
                 if sink.exceeded or not titan_src or (not no_js and mod_ir.js_path and not js_src) then
                     sink.used = saved_used
+                    sink.in_flight = 0
                     titan_src = nil
                     js_src = nil
                     mod_ok = false
@@ -780,6 +910,7 @@ function dts.compile_project(inputs, existing_files, options)
         combined_bindings = emit_js.emit_combined(ok_module_irs, sink)
         if sink.exceeded or not combined_bindings then
             sink.used = saved_used
+            sink.in_flight = 0
             combined_bindings = nil
             if not budget_diag_recorded then
                 budget_diag_recorded = true
@@ -789,6 +920,8 @@ function dts.compile_project(inputs, existing_files, options)
         end
     end
 
+    stats.output_bytes_charged = sink.charged
+    stats.output_write_ops = sink.write_ops
     sort_diagnostics(all_diagnostics)
 
     return {

@@ -270,6 +270,12 @@ function naming.is_valid_bare_specifier(spec)
     if type(spec) ~= "string" or #spec == 0 then
         return false, "ES module specifier must be a non-empty bare package name"
     end
+    if spec == "__proto__" or spec == "constructor" or spec == "prototype" then
+        return false, format(
+            "ES module specifier '%s' cannot use reserved JavaScript object property name '%s'",
+            spec, spec
+        )
+    end
     local len = #spec
     for idx = 1, len do
         local b = byte(spec, idx)
