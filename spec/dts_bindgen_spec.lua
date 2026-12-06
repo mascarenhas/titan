@@ -1027,6 +1027,82 @@ interface Holder {
         end
     end)
 
+    it("validates callback alias transport at use sites in both source orders and shares immutable literal-union payloads in O(H+L) (W2-C1)", function()
+        -- 1. Same @titan-async-callback alias used by BOTH a custom declare function (legal)
+        -- and a reflected interface method (illegal) in all 3 file orderings:
+        -- reflected method MUST fail with a located diagnostic on method_user.d.ts, while
+        -- defs.d.ts and custom_user.d.ts remain 100% valid and emitted!
+        local f_defs = {
+            path = "defs.d.ts",
+            source = "/** @titan-async-callback */\ntype ModeCb = (x: number) => void;\n",
+        }
+        local f_custom = {
+            path = "custom_user.d.ts",
+            source = "declare function runCustom(cb: ModeCb): void;\n",
+        }
+        local f_method = {
+            path = "method_user.d.ts",
+            source = "interface Widget { onTick(cb: ModeCb): void; }\n",
+        }
+        local orders = {
+            { f_defs, f_custom, f_method },
+            { f_defs, f_method, f_custom },
+            { f_method, f_custom, f_defs },
+        }
+        for oi, entries in ipairs(orders) do
+            local res = dts.compile_project(entries)
+            local dtxt = format_diags(res.diagnostics)
+            assert.is_true(#res.diagnostics > 0, "order " .. oi .. " must reject reflected @titan-async-callback")
+            assert.matches("method_user%.d%.ts:1:", dtxt, "order " .. oi .. " must attribute diagnostic to method_user.d.ts")
+            assert.matches("@titan%-async%-callback is only valid on top%-level custom", dtxt)
+            assert.is_nil(res.files["method_user.browser.titan"], "order " .. oi .. " must not emit invalid method_user")
+            assert.is_string(res.files["defs.browser.titan"], "order " .. oi .. " must keep defs valid")
+            assert.is_string(res.files["custom_user.browser.titan"], "order " .. oi .. " must keep custom_user valid")
+            assert.matches("function run_custom", res.files["custom_user.browser.titan"])
+        end
+
+        -- Conflicting @titan-sync parameter referencing @titan-async-callback alias also attributes to bad caller only.
+        local conflict = dts.compile_project({
+            f_defs,
+            f_custom,
+            { path = "conflict_user.d.ts", source = "declare function badMix(/** @titan-sync */ cb: ModeCb): void;\n" },
+        })
+        local ctxt = format_diags(conflict.diagnostics)
+        assert.matches("conflict_user%.d%.ts", ctxt)
+        assert.matches("cannot combine", ctxt)
+        assert.is_nil(conflict.files["conflict_user.browser.titan"])
+        assert.is_string(conflict.files["custom_user.browser.titan"])
+
+        -- 2. Product-shaped H x L nullable literal-union alias chain (reverse order):
+        -- MUST share ONE immutable sorted L-element payload (O(H + L), NOT O(H * L))!
+        local function build_product_chain(H, L)
+            local labels = {}
+            for j = 1, L do labels[j] = string.format('"lbl_%03d"', j) end
+            local lines = {}
+            for i = H, 1, -1 do
+                lines[#lines + 1] = string.format("type U%d = U%d;", i, i - 1)
+            end
+            lines[#lines + 1] = "type U0 = " .. table.concat(labels, " | ") .. " | null;"
+            return dts.compile_project({
+                { path = "unions.d.ts", source = table.concat(lines, "\n") .. "\n" },
+                { path = "consumer.d.ts", source = string.format("declare function takeA(x: U%d): void;\ndeclare function takeB(y: U%d): void;\n", H, math.floor(H / 2)) },
+            })
+        end
+        local r1 = build_product_chain(80, 60)
+        assert.equal(0, #r1.diagnostics, format_diags(r1.diagnostics))
+        assert.is_string(r1.files["consumer.browser.titan"])
+        assert.equal(60, r1.stats.lit_values_copied,
+            "H=80 x L=60 alias chain must copy L=60 labels once, not H*L=4800")
+
+        local r2 = build_product_chain(160, 60)
+        assert.equal(0, #r2.diagnostics, format_diags(r2.diagnostics))
+        assert.equal(60, r2.stats.lit_values_copied,
+            "H=160 x L=60 alias chain must STILL copy L=60 labels once, not H*L=9600")
+        assert.is_true(r2.stats.lower_steps < r1.stats.lower_steps * 2.5,
+            string.format("expected linear lower_steps scaling across 2x H (H=80: %d, H=160: %d)",
+                r1.stats.lower_steps, r2.stats.lower_steps))
+    end)
+
     it("diagnoses generated-vs-generated a/a.d.ts + a.d.ts folder collisions and allows --no-js beside handwritten .bindings.mjs (W2-C8)", function()
         -- Generated-vs-generated folder main collision (`a/a.d.ts` + `a.d.ts`) on a fresh tree cites BOTH files
         local col = dts.plan_project({

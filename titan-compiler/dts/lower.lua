@@ -96,8 +96,11 @@ local function encode_mod_id(modname)
     end))
 end
 
--- Deep-clone a semantic `TypeIR` (including compound `callback`, `promise`, and
--- `string_literal_union` sub-tables) so cached/shared `TypeIR` stays strictly immutable (`W2-C3`).
+-- Deep-clone a semantic `TypeIR` (including compound `callback` and `promise`
+-- sub-tables) so cached/shared `TypeIR` stays strictly immutable (`W2-C3`).
+-- `string_literal_union.values` is a strictly immutable shared sorted array
+-- (paired with its canonical `values_key`), so copying a literal-union `TypeIR`
+-- shares the payload in O(1) without O(H*L) duplication across alias chains (`W2-C1`).
 local function copy_type_ir(t)
     if not t then return nil end
     local c = {}
@@ -114,10 +117,6 @@ local function copy_type_ir(t)
         c.return_type = copy_type_ir(t.return_type)
     elseif t.kind == "promise" and t.inner then
         c.inner = copy_type_ir(t.inner)
-    elseif t.kind == "string_literal_union" and t.values then
-        local vs = {}
-        for i, v in ipairs(t.values) do vs[i] = v end
-        c.values = vs
     end
     return c
 end
@@ -897,6 +896,7 @@ function lower.lower_project(plan_entries, asts, options)
     stats.lower_steps = stats.lower_steps or 0
     stats.naming_steps = stats.naming_steps or 0
     stats.emitted_decls = stats.emitted_decls or 0
+    stats.lit_values_copied = stats.lit_values_copied or 0
 
     local project = {
         files = {},
@@ -910,6 +910,7 @@ function lower.lower_project(plan_entries, asts, options)
         max_flattened_members = options.max_flattened_members or lower.MAX_FLATTENED_MEMBERS_PER_TYPE,
         decl_budget_exceeded = false,
         stats = stats,
+        lit_union_cache = {},
     }
     -- Build per-file states and copy parser diagnostics.
     for i, entry in ipairs(plan_entries) do
@@ -1515,10 +1516,24 @@ function lower.lower_project(plan_entries, asts, options)
 
     -- Helper: register a string-literal union validation helper on `fs`.
     -- Uses injective length-prefixed serialization (`W2-C3`) so embedded NUL bytes cannot collide.
-    local function intern_lit_check(fs, values)
+    local function intern_lit_check(fs, values, pre_key)
+        if pre_key then
+            local existing = fs.lit_check_by_key[pre_key]
+            if existing then return existing end
+            local idx = #fs.lit_checks + 1
+            local rec = {
+                id = "__dts_check_lit_" .. tostring(idx),
+                values = values, -- shared immutable sorted array (O(1))
+                key = pre_key,
+            }
+            fs.lit_checks[idx] = rec
+            fs.lit_check_by_key[pre_key] = rec
+            return rec
+        end
         local sorted = {}
         local seen = {}
         for _, v in ipairs(values) do
+            project.stats.lit_values_copied = project.stats.lit_values_copied + 1
             if not seen[v] then
                 seen[v] = true
                 sorted[#sorted + 1] = v
@@ -1536,6 +1551,7 @@ function lower.lower_project(plan_entries, asts, options)
         local rec = {
             id = "__dts_check_lit_" .. tostring(idx),
             values = sorted,
+            key = key,
         }
         fs.lit_checks[idx] = rec
         fs.lit_check_by_key[key] = rec
@@ -1917,7 +1933,7 @@ function lower.lower_project(plan_entries, asts, options)
                         return { kind = "safe_int", enum_sym = sym }
                     else
                         local check = intern_lit_check(fs, er.str_values)
-                        return { kind = "string_literal_union", values = check.values, lit_check = check, enum_sym = sym }
+                        return { kind = "string_literal_union", values = check.values, values_key = check.key, lit_check = check, enum_sym = sym }
                     end
                 else
                     add_diag(project, fs, loc, "'" .. qname .. "' is not a type")
@@ -1979,10 +1995,18 @@ function lower.lower_project(plan_entries, asts, options)
                 if #str_vals == 1 and not has_null and not has_undefined then
                     return { kind = "literal_const", lit_kind = "string", value = str_vals[1], loc = loc }
                 end
-                local check = intern_lit_check(fs, str_vals)
+                local cached_u = project.lit_union_cache[tnode]
+                local check
+                if cached_u then
+                    check = intern_lit_check(fs, cached_u.values, cached_u.key)
+                else
+                    check = intern_lit_check(fs, str_vals)
+                    project.lit_union_cache[tnode] = { values = check.values, key = check.key }
+                end
                 return {
                     kind = "string_literal_union",
                     values = check.values,
+                    values_key = check.key,
                     lit_check = check,
                     nullable = has_null,
                     has_undefined = has_undefined,
@@ -2016,22 +2040,12 @@ function lower.lower_project(plan_entries, asts, options)
                 add_diag(project, fs, loc, "constructor function type is not supported")
                 return nil
             end
+            -- Transport validation (`@titan-sync` vs `@titan-async-callback` vs unannotated,
+            -- and custom-function vs reflected-method rules) is enforced at the semantic use
+            -- site (`validate_callback_param_transport`) so cached alias IR stays transport-
+            -- agnostic and diagnostics attribute strictly to the calling declaration (`W2-C1`).
             local is_sync = ctx.cb_sync == true
             local is_async = ctx.cb_async == true
-            if position == "param" then
-                if not is_sync and not is_async then
-                    add_diag(project, fs, loc,
-                        "callback parameter '" .. tostring(ctx.param_name or "cb") ..
-                        "' requires /** @titan-sync */ (synchronous JS function via BrowserSyncCallback), " ..
-                        "browser.listen_* for DOM/rAF/resize events, or /** @titan-async-callback */ on a custom declare function expecting CallableView")
-                    return nil
-                end
-                if is_async and not ctx.is_custom_fn then
-                    add_diag(project, fs, loc,
-                        "@titan-async-callback is only valid on top-level custom 'declare function' bindings (use /** @titan-sync */ on reflected methods)")
-                    return nil
-                end
-            end
 
             -- Lower callback's own params & return type.
             local cb_params = {}
@@ -2100,6 +2114,7 @@ function lower.lower_project(plan_entries, asts, options)
             return {
                 kind = "callback",
                 mode = is_async and "async" or (is_sync and "sync" or "unannotated"),
+                conflict_mode = (is_sync and is_async) or nil,
                 alias_sym = ctx.cb_alias_sym,
                 params = cb_params,
                 min_args = min_args,
@@ -2473,6 +2488,32 @@ function lower.lower_project(plan_entries, asts, options)
         return p, nil
     end
 
+    -- Use-site callback transport validation (`W2-C1`): attributes transport errors to the
+    -- actual calling declaration `fs`/`loc` rather than an imported alias's defining file,
+    -- and keeps alias cache hits independent of `is_custom_fn`.
+    local function validate_callback_param_transport(fs, loc, pt, param_name, is_custom_fn)
+        if not pt or pt.kind ~= "callback" then return true end
+        if pt.conflict_mode then
+            add_diag(project, fs, loc,
+                "callback parameter '" .. tostring(param_name or "cb") ..
+                "' cannot combine /** @titan-sync */ and /** @titan-async-callback */")
+            return false
+        end
+        if pt.mode == "unannotated" then
+            add_diag(project, fs, loc,
+                "callback parameter '" .. tostring(param_name or "cb") ..
+                "' requires /** @titan-sync */ (synchronous JS function via BrowserSyncCallback), " ..
+                "browser.listen_* for DOM/rAF/resize events, or /** @titan-async-callback */ on a custom declare function expecting CallableView")
+            return false
+        end
+        if pt.mode == "async" and not is_custom_fn then
+            add_diag(project, fs, loc,
+                "@titan-async-callback is only valid on top-level custom 'declare function' bindings (use /** @titan-sync */ on reflected methods)")
+            return false
+        end
+        return true
+    end
+
     -- Lower a callable's parameter list (shared by methods, constructors, custom functions, path calls).
     local function lower_params(fs, raw_params, ann, ctx)
         local is_method = ctx.is_method == true
@@ -2552,6 +2593,7 @@ function lower.lower_project(plan_entries, asts, options)
             end
             local pt = resolve_type(fs, rp.type_ann, "param", pctx, ns_prefix)
             if not pt then return nil end
+            if not validate_callback_param_transport(fs, ploc, pt, raw_name, is_custom_fn) then return nil end
             if pt.kind == "null_only" or (pt.kind == "void" and not pt.explicit_undefined) then
                 add_diag(project, fs, ploc, "parameter '" .. raw_name .. "' cannot have type '" .. pt.kind .. "'")
                 return nil
@@ -3709,6 +3751,7 @@ function lower.lower_project(plan_entries, asts, options)
                 end
                 local s_type = resolve_type(fs, sp.type_ann, "param", { self_sym = sym }, member_owner.ns_prefix)
                 if not s_type then return end
+                if not validate_callback_param_transport(fs, mloc, s_type, js_name, false) then return end
                 if s_type.kind == "void" or s_type.kind == "null_only" or s_type.kind == "literal_const" then
                     add_diag(project, fs, mloc, "setter '" .. js_name .. "' cannot accept type '" .. s_type.kind .. "' or 'undefined'")
                     return
@@ -4322,7 +4365,7 @@ function lower.lower_project(plan_entries, asts, options)
                 return t
             elseif t.kind == "string_literal_union" and t.values then
                 local c = copy_type_ir(t)
-                c.lit_check = intern_lit_check(fs, t.values)
+                c.lit_check = intern_lit_check(fs, t.values, t.values_key)
                 return c
             elseif t.kind == "promise" and t.inner then
                 local c = copy_type_ir(t)
