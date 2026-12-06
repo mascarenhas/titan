@@ -147,6 +147,10 @@ local function setup_dom_events(...: Value): Value
       type = "pointerdown",
       coalesce = "none",
     },
+    browser.DomEventSpec {
+      type = "pointerleave",
+      coalesce = "none",
+    },
   }
 
   dom_req = browser.listen_dom_events(container, specs,
@@ -176,6 +180,11 @@ local function setup_dom_events(...: Value): Value
       elseif ev_type == "pointerdown" then
         const cx = expect_float(...[4])
         dom_log[#dom_log + 1] = "pdown:" .. (cx as integer)
+      elseif ev_type == "pointerleave" then
+        const cx = expect_float(...[4])
+        const pid = (...[8]):as_safe_int() or -1
+        const ptype = expect_string(...[9])
+        dom_log[#dom_log + 1] = "pleave:" .. (cx as integer) .. ":" .. pid .. ":" .. ptype
       end
       return Value.is_nil()
     end,

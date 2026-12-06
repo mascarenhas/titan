@@ -355,6 +355,7 @@ export async function run(context) {
     for (let i = 200; i <= 210; i++) {
       plainDiv.dispatchEvent(new MouseEvent('pointermove', { clientX: i, bubbles: true }));
     }
+    container.dispatchEvent(new PointerEvent('pointerleave', { clientX: 88, pointerId: 42, pointerType: 'touch', bubbles: false }));
 
     await inst.drain();
     const domOut = await inst.call(callbacks.get('read_dom_events'));
@@ -368,6 +369,7 @@ export async function run(context) {
       'pmove:50',
       'pdown:77',
       'pmove:210',
+      'pleave:88:42:touch',
     ].join('|') + '##';
     context.assert(domOut === expectedDom, `DOM events mismatch:\n  got: ${domOut}\n  exp: ${expectedDom}`);
     await inst.call(callbacks.get('close_dom_events'));

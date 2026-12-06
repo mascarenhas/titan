@@ -1130,7 +1130,12 @@ const ALLOWED_DOM_SPEC_KEYS = new Set([
 ]);
 const REPLACE_DEFAULT_EVENTS = new Set(['pointermove', 'mousemove', 'touchmove', 'scroll']);
 const KEYBOARD_EVENTS = new Set(['keydown', 'keyup']);
-const POINTER_EVENTS = new Set(['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'mousemove', 'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu']);
+const POINTER_EVENTS = new Set([
+  'pointerdown', 'pointermove', 'pointerup', 'pointercancel',
+  'pointerenter', 'pointerleave', 'pointerover', 'pointerout',
+  'gotpointercapture', 'lostpointercapture',
+  'mousemove', 'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu',
+]);
 const INPUT_EVENTS = new Set(['input', 'change']);
 
 function mergeWheelTuples(prev, next) {

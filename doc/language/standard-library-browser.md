@@ -883,7 +883,7 @@ Per-family scalar tuples delivered to `listen_dom_events`'s `on_event`:
 | Family | Event types | Tuple arguments |
 | --- | --- | --- |
 | Keyboard | `keydown`, `keyup` | `(type, timeStamp, defaultPrevented, code, key, repeat, shiftKey, ctrlKey, altKey, metaKey)` |
-| Pointer / Mouse | `pointerdown`, `pointermove`, `pointerup`, `pointercancel`, `mousemove`, `mousedown`, `mouseup`, `click`, `dblclick`, `contextmenu` | `(type, timeStamp, defaultPrevented, clientX, clientY, button, buttons, pointerId, pointerType, shiftKey, ctrlKey, altKey, metaKey, matchedAttr)` |
+| Pointer / Mouse | `pointerdown`, `pointermove`, `pointerup`, `pointercancel`, `pointerenter`, `pointerleave`, `pointerover`, `pointerout`, `gotpointercapture`, `lostpointercapture`, `mousemove`, `mousedown`, `mouseup`, `click`, `dblclick`, `contextmenu` | `(type, timeStamp, defaultPrevented, clientX, clientY, button, buttons, pointerId, pointerType, shiftKey, ctrlKey, altKey, metaKey, matchedAttr)` |
 | Wheel | `wheel` | `(type, timeStamp, defaultPrevented, deltaX, deltaY, deltaZ, deltaMode, clientX, clientY, shiftKey, ctrlKey, altKey, metaKey, count)` |
 | Input | `input`, `change` | `(type, timeStamp, defaultPrevented, value, checked, inputType, matchedAttr)` |
 | Visibility | `visibilitychange` | `(type, timeStamp, defaultPrevented, hidden, visibilityState)` |
