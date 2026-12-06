@@ -1596,6 +1596,7 @@ class BrowserOwner {
     this.exited = undefined;
     this.driver = undefined;
     this.inHost = 0;
+    this.syncCallbackDepth = 0;
     this.batch = [];
     this.delivering = undefined;
     this.openTasks = new Set();
@@ -1618,7 +1619,7 @@ class BrowserOwner {
     if (this.terminal) return this.terminal;
     if (this.exited) return this.exitedError();
     if (this.closing) return failure('DISPOSED', 'browser instance is disposed');
-    if (this.active || this.inHost > 0 || (this.backend?.callbackDepth ?? 0) > 0) {
+    if (this.active || this.inHost > 0 || this.syncCallbackDepth > 0) {
       return failure('REENTRY', reentryMessage);
     }
     if (requireReady && this.state !== 'ready') return failure('STATE', stateMessage);
@@ -1817,10 +1818,10 @@ class BrowserOwner {
   }
 
   initialize() {
-    if ((this.backend?.callbackDepth ?? 0) > 0) return Promise.reject(failure('REENTRY', reentryMessage));
     if (this.terminal) {
       return this.initialized && !this.initializationSucceeded ? this.initialized : Promise.reject(this.terminal);
     }
+    if (this.syncCallbackDepth > 0) return Promise.reject(failure('REENTRY', reentryMessage));
     if (this.closing) return Promise.reject(failure('DISPOSED', 'browser instance is disposed'));
     if (this.initialized) return this.initialized;
     const error = this.admission(false);
@@ -2001,7 +2002,7 @@ class BrowserOwner {
   // otherwise they queue for the driver. Idle calls use ordinary admission.
   callAdmission() {
     if (this.drive && !this.terminal && !this.exited && !this.closing &&
-        this.inHost === 0 && (this.backend?.callbackDepth ?? 0) === 0) return undefined;
+        this.inHost === 0 && this.syncCallbackDepth === 0) return undefined;
     return this.admission();
   }
 
@@ -3748,10 +3749,13 @@ class BrowserOwner {
         this.writeValue(argvPtr + i * valueSize, state, copied[i], allocations, borrowedHandles, false);
       }
       let status;
+      this.syncCallbackDepth++;
       try {
         status = callSyncExport(idPtr, copied.length, argvPtr, resultPtr) >>> 0;
       } catch (cause) {
         throw this.poison(cause);
+      } finally {
+        this.syncCallbackDepth--;
       }
       if (this.terminal) throw this.terminal;
       // Re-fetch memory buffer after potential memory.grow() during sync callback.
@@ -4439,7 +4443,7 @@ class BrowserOwner {
         options.force !== undefined && typeof options.force !== 'boolean') {
       return Promise.reject(new TypeError('browser dispose options must be an object with a boolean force'));
     }
-    if ((this.backend?.callbackDepth ?? 0) > 0) {
+    if (this.syncCallbackDepth > 0) {
       return Promise.reject(failure('REENTRY', 'cannot dispose browser instance inside a synchronous callback'));
     }
     // A forced disposal stops the storage worker now, even under a running
