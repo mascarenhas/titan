@@ -218,6 +218,14 @@ export async function openCompiler({wasm, catalog, analysisTarget, absentModules
       if (!value) return null;
       const result = {at: span(known, value.at), signature: value.signature};
       if (value.summary !== undefined) result.summary = value.summary;
+      if (value.description !== undefined) result.description = value.description;
+      if (Array.isArray(value.sections) && value.sections.length > 0) result.sections = value.sections;
+      if (Array.isArray(value.tags) && value.tags.length > 0) result.tags = value.tags;
+      if (value.origin && typeof value.origin.path === 'string') {
+        const origin = {path: value.origin.path, line: value.origin.line, col: value.origin.col};
+        if (value.origin.end_col !== undefined) origin.endCol = value.origin.end_col;
+        result.origin = origin;
+      }
       const declaration = span(known, value.declaration);
       if (declaration) result.declaration = declaration;
       return result;

@@ -557,9 +557,20 @@ end
 -- Other compiler-owned graph cloners use their own edge policy and memo. Let
 -- them preserve CPP provenance through that same memo without exposing either
 -- weak side table or independently copying shared token nodes.
-function cpp.copy_graph_annotations(source, target, clone)
+function cpp.has_any_graph_annotations()
+    return next(pp_spacing) ~= nil or next(pp_raw_spelling) ~= nil
+end
+
+function cpp.copy_graph_annotations(source, target, clone, memo)
+    if not pp_spacing[source] and not pp_raw_spelling[source] then return end
     local annotations = graph_annotations(source)
-    if annotations then restore_graph_annotations(target, clone(annotations)) end
+    if annotations then
+        if memo ~= nil then
+            restore_graph_annotations(target, clone(annotations, memo))
+        else
+            restore_graph_annotations(target, clone(annotations))
+        end
+    end
 end
 
 local function graph_options(options)

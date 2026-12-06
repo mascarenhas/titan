@@ -1511,6 +1511,7 @@ function parser.parse(filename, source, budget)
             return make_node({
                 tag = "ConstructorSig",
                 loc = loc_of(start_tok),
+                name_loc = loc_of(tok),
                 doc = mdoc,
                 access = access,
                 params = params,
@@ -1535,6 +1536,7 @@ function parser.parse(filename, source, budget)
                 return make_node({
                     tag = "GetterSig",
                     loc = loc_of(start_tok),
+                    name_loc = loc_of(name_tok),
                     doc = mdoc,
                     name = mname,
                     name_quoted = name_quoted,
@@ -1563,6 +1565,7 @@ function parser.parse(filename, source, budget)
                 return make_node({
                     tag = "SetterSig",
                     loc = loc_of(start_tok),
+                    name_loc = loc_of(name_tok),
                     doc = mdoc,
                     name = mname,
                     name_quoted = name_quoted,
@@ -1588,6 +1591,7 @@ function parser.parse(filename, source, budget)
                 return make_node({
                     tag = "MethodSig",
                     loc = loc_of(start_tok),
+                    name_loc = loc_of(name_tok),
                     doc = mdoc,
                     name = mname,
                     name_quoted = name_quoted,
@@ -1612,6 +1616,7 @@ function parser.parse(filename, source, budget)
                 return make_node({
                     tag = "PropertySig",
                     loc = loc_of(start_tok),
+                    name_loc = loc_of(name_tok),
                     doc = mdoc,
                     name = mname,
                     name_quoted = name_quoted,
@@ -2182,6 +2187,7 @@ function parser.parse(filename, source, budget)
             out_decls[#out_decls + 1] = make_node({
                 tag = "InterfaceDecl",
                 loc = loc_of(start_tok),
+                name_loc = name_tok and loc_of(name_tok) or loc_of(start_tok),
                 doc = doc,
                 name = name_tok and name_tok.text or "_",
                 exported = exported,
@@ -2214,6 +2220,7 @@ function parser.parse(filename, source, budget)
             out_decls[#out_decls + 1] = make_node({
                 tag = "ClassDecl",
                 loc = loc_of(start_tok),
+                name_loc = name_tok and loc_of(name_tok) or loc_of(start_tok),
                 doc = doc,
                 name = name_tok and name_tok.text or "_",
                 exported = exported,
@@ -2291,6 +2298,7 @@ function parser.parse(filename, source, budget)
             out_decls[#out_decls + 1] = make_node({
                 tag = "FunctionDecl",
                 loc = loc_of(start_tok),
+                name_loc = name_tok and loc_of(name_tok) or loc_of(start_tok),
                 doc = doc,
                 name = name_tok and name_tok.text or "_",
                 exported = exported,
@@ -2326,6 +2334,7 @@ function parser.parse(filename, source, budget)
                     out_decls[#out_decls + 1] = make_node({
                         tag = "VarDecl",
                         loc = first_var and loc_of(start_tok) or loc_of(vtok),
+                        name_loc = loc_of(vtok),
                         doc = first_var and doc or nil,
                         name = vtok.text,
                         kind = vkind,
@@ -2348,6 +2357,7 @@ function parser.parse(filename, source, budget)
             out_decls[#out_decls + 1] = make_node({
                 tag = "TypeAliasDecl",
                 loc = loc_of(start_tok),
+                name_loc = name_tok and loc_of(name_tok) or loc_of(start_tok),
                 doc = doc,
                 name = name_tok and name_tok.text or "_",
                 exported = exported,

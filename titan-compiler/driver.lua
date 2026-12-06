@@ -1049,14 +1049,25 @@ local function copy_embedded_interface_provider_snapshot(snapshot)
         provider.target_profile = types.clone_graph(snapshot.target_profile, memo)
     end
     for index, name in ipairs(snapshot.key_order) do
-        local entry = snapshot.entries[name]
+        local snapshot_entry = snapshot.entries[name]
         provider.key_order[index] = name
-        provider.entries[name] = {
-            abi = entry.abi,
-            types = entry.types,
-            type = types.clone_graph(entry.type, memo),
-            origin = entry.origin,
+        local entry = {
+            abi = snapshot_entry.abi,
+            types = snapshot_entry.types,
+            origin = snapshot_entry.origin,
         }
+        setmetatable(entry, {
+            __index = function(self, key)
+                if key == "type" then
+                    local cloned = types.clone_graph(snapshot_entry.type, memo)
+                    rawset(self, "type", cloned)
+                    setmetatable(self, nil)
+                    return cloned
+                end
+                return nil
+            end,
+        })
+        provider.entries[name] = entry
     end
     return provider
 end

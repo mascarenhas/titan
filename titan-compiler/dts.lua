@@ -95,6 +95,72 @@ local function validate_rel_path(p)
     return p
 end
 
+-- Derive the canonical generated `.browser.titan`, `.bindings.mjs`, and Titan
+-- module name for one relative `.d.ts` path. Shared by `titan-dts-gen`,
+-- `playground.lua`, and language-server integrations (`vscode-titan`).
+function dts.output_paths_for(raw_path, opts)
+    local ok_path, perr = validate_rel_path(raw_path)
+    if not ok_path then
+        return nil, "invalid declaration file path '" .. tostring(raw_path or "<input>") .. "': " .. tostring(perr)
+    end
+    if not raw_path:match("%.d%.ts$") then
+        return nil, "expected a '.d.ts' declaration file, got '" .. raw_path .. "'"
+    end
+    local stem = raw_path:sub(1, -6)
+    local dir, basename = stem:match("^(.-)([^/]+)$")
+    if not basename or basename == "" then
+        return nil, "declaration file '" .. raw_path .. "' has empty module stem"
+    end
+    local _, target_label, sel_err = source_selection.classify(basename .. ".titan")
+    if sel_err then
+        return nil, "declaration file '" .. raw_path .. "': " .. tostring(sel_err)
+    elseif target_label ~= nil then
+        return nil, "declaration file '" .. raw_path .. "' cannot use reserved target suffix '." .. target_label .. "'"
+    end
+    local modname = (opts and opts.module_override) or (dir .. basename):gsub("/", ".")
+    if not staticmetadata.valid_module_name(modname) then
+        return nil, "derived module name '" .. tostring(modname) .. "' is not a valid portable Titan module name"
+    elseif modname == "titan" or modname:match("^titan%.") then
+        return nil, "module name '" .. modname .. "' uses reserved stdlib prefix 'titan'"
+    end
+    local mod_slash = modname:gsub("%.", "/")
+    local no_js = opts and opts.no_js == true
+    return {
+        path = raw_path,
+        modname = modname,
+        mod_slash = mod_slash,
+        titan = mod_slash .. ".browser.titan",
+        bindings = not no_js and (mod_slash .. ".bindings.mjs") or nil,
+    }
+end
+
+-- Parse a structured `@dts_origin` LDoc tag value emitted into generated
+-- `.browser.titan` modules: `<relpath>:<line>:<col>[:<end_col>]`.
+function dts.parse_origin_tag(value)
+    if type(value) ~= "string" then return nil end
+    local trimmed = value:match("^%s*(.-)%s*$")
+    if not trimmed or trimmed == "" then return nil end
+    local path, line_s, col_s, end_col_s = trimmed:match("^(.+):(%d+):(%d+):(%d+)$")
+    if not path then
+        path, line_s, col_s = trimmed:match("^(.+):(%d+):(%d+)$")
+    end
+    if not path then return nil end
+    if path:find("\0", 1, true) or path:find("\\", 1, true) or path:sub(1, 1) == "/" or path:sub(-1) == "/" or path:find("//", 1, true) then
+        return nil
+    end
+    local line = math.tointeger(line_s)
+    local col = math.tointeger(col_s)
+    local end_col = end_col_s and math.tointeger(end_col_s) or nil
+    if not line or line < 1 or not col or col < 1 then return nil end
+    if end_col and end_col < col then return nil end
+    return {
+        path = path,
+        line = line,
+        col = col,
+        end_col = end_col,
+    }
+end
+
 local function sort_diagnostics(list)
     table.sort(list, function(a, b)
         if a.path ~= b.path then return a.path < b.path end

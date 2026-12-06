@@ -2651,4 +2651,198 @@ end
             end
         end
     end)
+
+    it("exposes dts.output_paths_for, dts.parse_origin_tag, and emits rich .d.ts provenance docs with @dts_origin tags", function()
+        local p = assert(dts.output_paths_for("gfx/three.d.ts"))
+        assert.equal("gfx.three", p.modname)
+        assert.equal("gfx/three.browser.titan", p.titan)
+        assert.equal("gfx/three.bindings.mjs", p.bindings)
+        local p_nojs = assert(dts.output_paths_for("dom.d.ts", { no_js = true }))
+        assert.is_nil(p_nojs.bindings)
+        assert.is_nil(dts.output_paths_for("../escape.d.ts"))
+        assert.is_nil(dts.output_paths_for("titan/dom.d.ts"))
+        assert.is_nil(dts.output_paths_for("dom.browser.d.ts"))
+        assert.is_nil(dts.output_paths_for("dom.titan"))
+
+        assert.same({ path = "three.d.ts", line = 86, col = 5, end_col = 16 },
+            dts.parse_origin_tag("three.d.ts:86:5:16"))
+        assert.same({ path = "../shared/dom.d.ts", line = 12, col = 3 },
+            dts.parse_origin_tag("../shared/dom.d.ts:12:3"))
+        assert.is_nil(dts.parse_origin_tag("/etc/passwd:1:1"))
+        assert.is_nil(dts.parse_origin_tag("a\\b.d.ts:1:1"))
+        assert.is_nil(dts.parse_origin_tag("a.d.ts:0:1"))
+        assert.is_nil(dts.parse_origin_tag("a.d.ts:5:10:4"))
+
+        local src = [[
+import * as THREE from "three";
+/** @titan-options */
+interface Cfg {
+    /**
+     * Enable shadows.
+     * Uses soft PCF filtering.
+     */
+    shadows?: boolean;
+}
+interface Vec {
+    set(x: number, y: number): void;
+}
+class Sprite {
+    constructor(cfg?: Cfg);
+    readonly pos: Vec;
+    /**
+     * @titan-path call pos.set
+     * @titan-rename move_to
+     */
+    moveTo(x: number, y: number): void;
+}
+/** @titan-root globalThis.sprite */
+declare const mainSprite: Sprite;
+/** @titan-root THREE.Scene */
+declare const defaultScene: Sprite;
+declare const stage: Sprite;
+declare function ping(n: TitanInt): TitanInt;
+]]
+        local _, titan_src = compile_ok("ui/sprite.d.ts", src)
+        assert.truthy(titan_src:find("Corresponds to `interface Cfg` from `ui/sprite.d.ts:3`, and encodes an options bag via `@titan-options`.", 1, true))
+        assert.truthy(titan_src:find("-- @dts_origin sprite.d.ts:3:11:14", 1, true))
+        -- PG-8: options field keeps user summary, user description, provenance sentence, AND @dts_origin!
+        assert.truthy(titan_src:find("  --- Enable shadows.\n  -- Uses soft PCF filtering.\n  -- Corresponds to `Cfg#shadows?: boolean` from `ui/sprite.d.ts:8`.\n  -- @dts_origin sprite.d.ts:8:5:12\n", 1, true))
+        assert.truthy(titan_src:find("Corresponds to `Sprite#moveTo(x: number, y: number): void` from `ui/sprite.d.ts:20`, and calls `pos.set` via `@titan-path`; renamed via `@titan-rename`.", 1, true))
+        assert.truthy(titan_src:find("-- @dts_origin sprite.d.ts:20:5:11", 1, true))
+        -- PG-8: explicit @titan-root global, explicit @titan-root import (with member!), and inferred roots.<name> (WITHOUT claiming @titan-root!).
+        assert.truthy(titan_src:find("Corresponds to `declare const mainSprite: Sprite` from `ui/sprite.d.ts:23`, and reads root `globalThis.sprite` via `@titan-root`.", 1, true))
+        assert.truthy(titan_src:find("Corresponds to `declare const defaultScene: Sprite` from `ui/sprite.d.ts:25`, and reads root `three#Scene` via `@titan-root`.", 1, true))
+        assert.truthy(titan_src:find("Corresponds to `declare const stage: Sprite` from `ui/sprite.d.ts:26`, and reads root `roots.stage`.", 1, true))
+        assert.is_nil(titan_src:find("reads root `roots.stage` via `@titan-root`", 1, true))
+        assert.truthy(titan_src:find("Corresponds to `declare function ping(n: TitanInt): TitanInt` from `ui/sprite.d.ts:27`, and calls custom binding `ping`.", 1, true))
+    end)
+
+    it("bounds provenance leaf bytes pre-allocation, shares union/inherited origins, and streams under tight byte budgets (PG-2)", function()
+        -- 1. String-literal union with a huge 16 KiB literal + 40 short arms must build ONE shared
+        --    bounded origin (NOT 40 x 16 KiB) ahead of the output sink!
+        local huge_lit = string.rep("x", 16384)
+        local arms = { '"' .. huge_lit .. '"' }
+        for i = 1, 40 do arms[#arms + 1] = '"arm_' .. i .. '"' end
+        local union_src = "type BigModes = " .. table.concat(arms, " | ") .. ";\n"
+        local ures = dts.compile_project({ { path = "modes.d.ts", source = union_src } })
+        assert.same({}, ures.diagnostics)
+        assert.equal(1, ures.stats.origin_builds)
+        assert.is_true(ures.stats.origin_sig_bytes <= 200,
+            "expected bounded origin signature bytes, got " .. tostring(ures.stats.origin_sig_bytes))
+
+        -- 2. Flattening 10 base methods across 16 subclasses builds each base method origin ONCE (not 160x).
+        local lines = { "interface Base {" }
+        for m = 1, 10 do
+            lines[#lines + 1] = string.format("  op%d(a: number, b: string): void;", m)
+        end
+        lines[#lines + 1] = "}"
+        for c = 1, 16 do
+            lines[#lines + 1] = string.format("interface Sub%d extends Base {}", c)
+        end
+        local inh_res = dts.compile_project({ { path = "inh.d.ts", source = table.concat(lines, "\n") .. "\n" } })
+        assert.same({}, inh_res.diagnostics)
+        -- 17 interface wrapper origins + 10 memoized base method origins = 27 total (vs 17 + 170 = 187 unmemoized).
+        assert.equal(27, inh_res.stats.origin_builds)
+
+        -- 3. Tight max_output_bytes budget on BOTH the huge-literal union and the inheritance fanout
+        --    must fail cleanly via streaming sink without multiplied origin work or retained bytes.
+        local tight_union = dts.compile_project(
+            { { path = "modes.d.ts", source = union_src } },
+            nil,
+            { max_output_bytes = 256 }
+        )
+        assert.is_true(#tight_union.diagnostics > 0)
+        assert.equal(1, tight_union.stats.origin_builds)
+        assert.is_true(tight_union.stats.origin_sig_bytes <= 200)
+
+        local tight = dts.compile_project(
+            { { path = "inh.d.ts", source = table.concat(lines, "\n") .. "\n" } },
+            nil,
+            { max_output_bytes = 256 }
+        )
+        assert.is_true(#tight.diagnostics > 0)
+        assert.equal(27, tight.stats.origin_builds)
+        assert.truthy(tight.diagnostics[1].message:find("maximum size", 1, true)
+            or tight.diagnostics[1].message:find("output", 1, true))
+
+        -- 4. Varying long TS owner name (2 KiB vs 16 KiB, renamed to short Titan name) x many
+        --    distinct methods/properties/accessors/options/roots/functions must retain O(members)
+        --    provenance bytes INDEPENDENT of owner-name length (single budget owner, PG-2)!
+        local function build_long_owner_src(owner_len, member_count)
+            local owner = "LongOwner_" .. string.rep("A", owner_len)
+            local out = {
+                "/** @titan-options @titan-rename Opt */",
+                "interface " .. owner .. "_Opt {",
+                "  /** Option flag. */",
+                "  flag?: boolean;",
+                "}",
+                "/** @titan-rename Short */",
+                "declare class " .. owner .. " {",
+                "  constructor(opt?: " .. owner .. "_Opt);",
+                "  propA: number;",
+                "  get tag(): string;",
+                "  set tag(v: string);",
+            }
+            for m = 1, member_count do
+                out[#out + 1] = string.format("  op_%d(x: number, y: string): void;", m)
+            end
+            out[#out + 1] = "}"
+            out[#out + 1] = "/** @titan-rename root_obj */"
+            out[#out + 1] = "declare const " .. owner .. "_root: " .. owner .. ";"
+            out[#out + 1] = "/** @titan-rename custom_fn */"
+            out[#out + 1] = "declare function " .. owner .. "_fn(a: " .. owner .. "): " .. owner .. ";"
+            return table.concat(out, "\n") .. "\n"
+        end
+
+        local small_owner = dts.compile_project({ { path = "nested/dir/long_owner.d.ts", source = build_long_owner_src(2048, 32) } })
+        assert.same({}, small_owner.diagnostics)
+        local big_owner = dts.compile_project({ { path = "nested/dir/long_owner.d.ts", source = build_long_owner_src(16384, 32) } })
+        assert.same({}, big_owner.diagnostics)
+        -- Scaling owner length 8x (2 KiB -> 16 KiB) MUST keep retained origin_sig_bytes and origin_via_bytes IDENTICAL!
+        assert.equal(small_owner.stats.origin_builds, big_owner.stats.origin_builds)
+        assert.equal(small_owner.stats.origin_sig_bytes, big_owner.stats.origin_sig_bytes)
+        assert.equal(small_owner.stats.origin_via_bytes, big_owner.stats.origin_via_bytes)
+        assert.is_true(big_owner.stats.origin_sig_bytes <= big_owner.stats.origin_builds * 192)
+        assert.is_true(big_owner.stats.origin_via_bytes <= big_owner.stats.origin_builds * 160)
+        -- Full machine-readable @dts_origin path stays intact and unclipped!
+        local big_titan = assert(big_owner.files["nested/dir/long_owner.browser.titan"])
+        assert.truthy(big_titan:find("-- @dts_origin long_owner.d.ts:", 1, true))
+        -- Scaling distinct member count (32 -> 64) scales linearly with members, never with owner length!
+        local more_members = dts.compile_project({ { path = "nested/dir/long_owner.d.ts", source = build_long_owner_src(16384, 64) } })
+        assert.same({}, more_members.diagnostics)
+        assert.is_true(more_members.stats.origin_sig_bytes <= more_members.stats.origin_builds * 192)
+        assert.is_true(more_members.stats.origin_sig_bytes < 16384,
+            "64 distinct methods on 16 KiB owner should retain < 16 KiB total sig bytes, got " .. tostring(more_members.stats.origin_sig_bytes))
+        -- Under tight max_output_bytes = 256, 16 KiB owner x 64 methods still bounds pre-sink provenance identically and fails cleanly!
+        local tight_owner = dts.compile_project(
+            { { path = "nested/dir/long_owner.d.ts", source = build_long_owner_src(16384, 64) } },
+            nil,
+            { max_output_bytes = 256 }
+        )
+        assert.is_true(#tight_owner.diagnostics > 0)
+        assert.equal(more_members.stats.origin_sig_bytes, tight_owner.stats.origin_sig_bytes)
+        assert.equal(more_members.stats.origin_via_bytes, tight_owner.stats.origin_via_bytes)
+
+        -- 5. UTF-8 scalar boundary preservation when eliding text in string literals & multi-byte doc prose!
+        --    31 ASCII bytes + 4-byte emoji (🚀 = \xF0\x9F\x9A\x80) + CJK (漢字 = 3 bytes each) straddling the 36-byte cap.
+        local emoji = "\xF0\x9F\x9A\x80"
+        local cjk = "\xE6\xBC\xA2\xE5\xAD\x97"
+        local utf8_lit_a = string.rep("a", 31) .. emoji .. "tail_after_emoji"
+        local utf8_lit_b = string.rep("b", 27) .. emoji .. cjk .. "more_tail"
+        local utf8_lit_c = string.rep("c", 28) .. cjk .. emoji .. "more"
+        local utf8_src = 'type Utf8Modes = "' .. utf8_lit_a .. '" | "' .. utf8_lit_b .. '" | "' .. utf8_lit_c .. '" | "ok";\n'
+            .. 'declare function check_mode(m: Utf8Modes): void;\n'
+        local utf8_res = dts.compile_project({ { path = "utf8_bound.d.ts", source = utf8_src } })
+        assert.same({}, utf8_res.diagnostics)
+        local utf8_titan = assert(utf8_res.files["utf8_bound.browser.titan"])
+        -- Lua 5.5 utf8.len returns nil + err_pos if ANY byte sequence is malformed UTF-8!
+        local valid_len, bad_pos = utf8.len(utf8_titan)
+        assert.is_number(valid_len, "generated .browser.titan contained invalid UTF-8 at byte " .. tostring(bad_pos))
+        -- 31-ASCII + emoji clips cleanly BEFORE the emoji (leaving 31 'a's + ..."),
+        -- 27-ASCII + emoji retains the intact 4-byte emoji before ...",
+        -- and 28-ASCII + CJK retains the intact first 3-byte CJK scalar before ..."!
+        assert.truthy(utf8_titan:find('"' .. string.rep("a", 31) .. '..."', 1, true))
+        assert.truthy(utf8_titan:find('"' .. string.rep("b", 27) .. emoji .. '..."', 1, true))
+        assert.truthy(utf8_titan:find('"' .. string.rep("c", 28) .. "\xE6\xBC\xA2" .. '..."', 1, true))
+    end)
 end)

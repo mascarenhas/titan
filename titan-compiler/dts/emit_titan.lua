@@ -185,7 +185,75 @@ local function doc_prose_line_len(raw, s_idx, e_idx)
 end
 
 -- Stream LDoc comment lines directly into `st` one line at a time with pre-allocation length checks (`W2-C2`).
-local function stream_doc(st, doc, fallback_summary, param_order)
+-- Zero-allocation exact streaming emitter for `.d.ts` provenance sentences (`PG-2`, `W2-C2`).
+-- Checks total output bytes against `st:remaining()` BEFORE allocating or slicing any string.
+local function has_origin_sentence(origin)
+    return type(origin) == "table" and type(origin.ts_sig) == "string" and origin.ts_sig ~= ""
+end
+
+local function stream_origin_sentence(st, origin, prefix)
+    if not has_origin_sentence(origin) then return true end
+    local file_s = tostring(origin.file or "<unknown>")
+    local line_s = tostring(origin.line or 1)
+    local has_via = type(origin.via) == "string" and origin.via ~= ""
+    -- Exact byte length:
+    --   prefix .. "Corresponds to `" .. sig .. "` from `" .. file .. ":" .. line
+    --   .. (has_via and ("`, and " .. via .. ".\n") or "`.\n")
+    local total = #prefix + 16 + sanitize_comment_line_len(origin.ts_sig)
+        + 8 + sanitize_comment_line_len(file_s) + 1 + #line_s
+    if has_via then
+        total = total + 7 + sanitize_comment_line_len(origin.via) + 2
+    else
+        total = total + 3
+    end
+    if total > st:remaining() then
+        return st:exceed()
+    end
+    if not st:write(prefix) then return false end
+    if not st:write("Corresponds to `") then return false end
+    if not st:write_escaped(origin.ts_sig, sanitize_comment_line_len, sanitize_comment_line) then return false end
+    if not st:write("` from `") then return false end
+    if not st:write_escaped(file_s, sanitize_comment_line_len, sanitize_comment_line) then return false end
+    if not st:write(":") or not st:write(line_s) then return false end
+    if has_via then
+        if not st:write("`, and ") then return false end
+        if not st:write_escaped(origin.via, sanitize_comment_line_len, sanitize_comment_line) then return false end
+        if not st:write(".\n") then return false end
+    else
+        if not st:write("`.\n") then return false end
+    end
+    return true
+end
+local function has_origin_tag(origin)
+    return type(origin) == "table" and type(origin.rel_path) == "string" and origin.rel_path ~= ""
+end
+
+-- Stream `-- @dts_origin <rel_path>:<line>:<col>[:<end_col>]\n` directly from borrowed
+-- location fields under the W2-C2 output sink, keeping full machine-readable paths intact (`PG-2`).
+local function stream_origin_tag(st, origin, cont_prefix)
+    local line_s = tostring(origin.line or 1)
+    local col_s = tostring(origin.col or 1)
+    local end_s = origin.end_col and tostring(origin.end_col) or nil
+    local total = #cont_prefix + 12 + sanitize_comment_line_len(origin.rel_path)
+        + 1 + #line_s + 1 + #col_s + (end_s and (1 + #end_s) or 0) + 1
+    if total > st:remaining() then
+        return st:exceed()
+    end
+    if not st:write(cont_prefix) or not st:write("@dts_origin ") then return false end
+    if not st:write_escaped(origin.rel_path, sanitize_comment_line_len, sanitize_comment_line) then return false end
+    if not st:write(":") or not st:write(line_s) or not st:write(":") or not st:write(col_s) then return false end
+    if end_s then
+        if not st:write(":") or not st:write(end_s) then return false end
+    end
+    if not st:write("\n") then return false end
+    return true
+end
+
+local function stream_doc(st, doc, fallback_summary, param_order, origin, indent)
+    indent = indent or ""
+    local first_prefix = indent .. "--- "
+    local cont_prefix = indent .. "-- "
+    local empty_prefix = indent .. "--"
     local summary = nil
     local desc = nil
     local param_docs = nil
@@ -202,9 +270,10 @@ local function stream_doc(st, doc, fallback_summary, param_order)
             return_doc = doc.return_doc
         end
     end
+    local has_orig = has_origin_sentence(origin)
+    local has_tag = has_origin_tag(origin)
     summary = summary or fallback_summary
     local emitted_any = false
-
     local function stream_prose_block(text)
         local pos = 1
         local len = #text
@@ -214,10 +283,10 @@ local function stream_doc(st, doc, fallback_summary, param_order)
             local plen = doc_prose_line_len(text, pos, e_idx)
             local prefix
             if not emitted_any then
-                prefix = "--- "
+                prefix = first_prefix
                 emitted_any = true
             else
-                prefix = plen > 0 and "-- " or "--"
+                prefix = plen > 0 and cont_prefix or empty_prefix
             end
             if #prefix + plen + 1 > st:remaining() then
                 -- Exceed remaining budget BEFORE slicing/sanitizing this line (zero allocation)!
@@ -239,21 +308,54 @@ local function stream_doc(st, doc, fallback_summary, param_order)
         return true
     end
 
-    if summary and summary ~= "" then
+    if type(summary) == "string" and summary ~= "" then
         if not stream_prose_block(summary) then return false end
+    elseif type(summary) == "table" then
+        -- Stream borrowed multi-fragment fallback prose lines directly under the W2-C2 sink (`PG-2`).
+        for _, line_parts in ipairs(summary) do
+            local plen = 0
+            for _, part in ipairs(line_parts) do
+                plen = plen + sanitize_comment_line_len(part)
+            end
+            local prefix
+            if not emitted_any then
+                prefix = first_prefix
+                emitted_any = true
+            else
+                prefix = plen > 0 and cont_prefix or empty_prefix
+            end
+            if #prefix + plen + 1 > st:remaining() then
+                return st:exceed()
+            end
+            if not st:write(prefix) then return false end
+            for _, part in ipairs(line_parts) do
+                if not st:write_escaped(part, sanitize_comment_line_len, sanitize_comment_line) then return false end
+            end
+            if not st:write("\n") then return false end
+        end
     end
     if desc and desc ~= "" then
         if not stream_prose_block(desc) then return false end
+    end
+    if has_orig then
+        local prefix
+        if not emitted_any then
+            prefix = first_prefix
+            emitted_any = true
+        else
+            prefix = cont_prefix
+        end
+        if not stream_origin_sentence(st, origin, prefix) then return false end
     end
     if param_docs and param_order and #param_order > 0 then
         for _, p in ipairs(param_order) do
             local ptext = param_docs[p.raw_name] or param_docs[p.titan_name]
             if type(ptext) == "string" and ptext ~= "" then
                 if not emitted_any then
-                    if not st:line("--- Generated binding.") then return false end
+                    if not st:write(first_prefix) or not st:line("Generated binding.") then return false end
                     emitted_any = true
                 end
-                if not st:write("-- @param ") or not st:write(p.titan_name) or not st:write(" ") then return false end
+                if not st:write(cont_prefix) or not st:write("@param ") or not st:write(p.titan_name) or not st:write(" ") then return false end
                 if not st:write_escaped(ptext, sanitize_comment_line_len, sanitize_comment_line) then return false end
                 if not st:write("\n") then return false end
             end
@@ -261,12 +363,19 @@ local function stream_doc(st, doc, fallback_summary, param_order)
     end
     if return_doc and return_doc ~= "" then
         if not emitted_any then
-            if not st:line("--- Generated binding.") then return false end
+            if not st:write(first_prefix) or not st:line("Generated binding.") then return false end
             emitted_any = true
         end
-        if not st:write("-- @return ") then return false end
+        if not st:write(cont_prefix) or not st:write("@return ") then return false end
         if not st:write_escaped(return_doc, sanitize_comment_line_len, sanitize_comment_line) then return false end
         if not st:write("\n") then return false end
+    end
+    if has_tag then
+        if not emitted_any then
+            if not st:write(first_prefix) or not st:line("Generated binding.") then return false end
+            emitted_any = true
+        end
+        if not stream_origin_tag(st, origin, cont_prefix) then return false end
     end
     return true
 end
@@ -996,7 +1105,7 @@ function emit_titan.emit_module(mod_ir, sink)
     if #mod_ir.constants > 0 then
         if not start_body_block() then return nil end
         for _, c in ipairs(mod_ir.constants) do
-            if not stream_doc(body, c.doc, nil, nil) then return nil end
+            if not stream_doc(body, c.doc, nil, nil, c.origin) then return nil end
             if not body:write("const ") or not body:write(c.name) or not body:write(": ")
                 or not body:write(c.titan_type) or not body:write(" = ") then return nil end
             if c.titan_type == "string" then
@@ -1011,10 +1120,13 @@ function emit_titan.emit_module(mod_ir, sink)
     -- 2. Options records (`@titan-options`).
     for _, opt_rec in ipairs(mod_ir.options_records) do
         if not start_body_block() then return nil end
-        if not stream_doc(body, opt_rec.doc, "Outbound browser options bag for `" .. opt_rec.name .. "`.", nil) then return nil end
+        if not stream_doc(body, opt_rec.doc, { { "Outbound browser options bag for `", opt_rec.name, "`." } }, nil, opt_rec.origin) then return nil end
         if not body:write("record ") or not body:line(opt_rec.name) then return nil end
         for _, f in ipairs(opt_rec.fields) do
             local fopt = (f.mode ~= "required")
+            if f.origin or f.doc then
+                if not stream_doc(body, f.doc, nil, nil, f.origin, "  ") then return nil end
+            end
             if not body:write("  ") or not body:write(f.titan_name) or not body:write(": ") then return nil end
             if not w_titan_type(body, f.type_ir, fopt) or not body:write("\n") then return nil end
             if f.mode == "optional_null" then
@@ -1142,9 +1254,10 @@ function emit_titan.emit_module(mod_ir, sink)
     -- 4. Wrapper records, constructors, upcasts, downcasts, statics, and methods.
     for _, w in ipairs(mod_ir.wrappers) do
         if not start_body_block() then return nil end
-        if not stream_doc(body, w.doc,
-            "Browser wrapper for `" .. w.ts_name .. "`.\nCalling `:close()` releases the JS bridge slot on owning wrappers only; borrowed views (`:as_*()`, `.borrow_handle()`) are non-owning.",
-            nil) then return nil end
+        if not stream_doc(body, w.doc, {
+            { "Browser wrapper for `", w.ts_name, "`." },
+            { "Calling `:close()` releases the JS bridge slot on owning wrappers only; borrowed views (`:as_*()`, `.borrow_handle()`) are non-owning." },
+        }, nil, w.origin) then return nil end
         if not body:write("record ") or not body:line(w.name) then return nil end
         if not body:line("  local const __dts_handle: browser.BrowserHandle") then return nil end
         if not body:line("  local const __dts_owns_handle: boolean") then return nil end
@@ -1204,7 +1317,7 @@ function emit_titan.emit_module(mod_ir, sink)
         for _, c in ipairs(w.constructors) do
             need_binding_cache()
             if not body:line("") then return nil end
-            if not stream_doc(body, c.doc, "Construct a new `" .. w.ts_name .. "` instance.", c.params_ir.titan_params) then return nil end
+            if not stream_doc(body, c.doc, { { "Construct a new `", w.ts_name, "` instance." } }, c.params_ir.titan_params, c.origin) then return nil end
             if not body:write("function ") or not body:write(w.name) or not body:write(".") or not body:write(c.titan_name)
                 or not body:write("(") or not w_param_list(body, c.params_ir.titan_params)
                 or not body:write("): ") or not body:line(w.name) then return nil end
@@ -1245,7 +1358,7 @@ function emit_titan.emit_module(mod_ir, sink)
             if not body:line("") then return false end
 
             if m.op == "get" or m.op == "static_get" then
-                if not stream_doc(body, m.doc, nil, nil) then return false end
+                if not stream_doc(body, m.doc, nil, nil, m.origin) then return false end
                 if not body:write("function ") or not body:write(w.name) or not body:write(sep)
                     or not body:write(m.titan_name) or not body:write("(): ")
                     or not w_titan_type(body, m.return_type, false, m.promise_wrapper) or not body:write("\n") then return false end
@@ -1255,7 +1368,7 @@ function emit_titan.emit_module(mod_ir, sink)
                 return body:line("end")
 
             elseif m.op == "set" or m.op == "static_set" then
-                if not stream_doc(body, m.doc, nil, nil) then return false end
+                if not stream_doc(body, m.doc, nil, nil, m.origin) then return false end
                 if not body:write("function ") or not body:write(w.name) or not body:write(sep)
                     or not body:write(m.titan_name) or not body:write("(val: ")
                     or not w_titan_type(body, m.value_type, m.value_type.nullable) or not body:line(")") then return false end
@@ -1270,7 +1383,7 @@ function emit_titan.emit_module(mod_ir, sink)
                 return body:line("end")
 
             elseif m.op == "get_path" then
-                if not stream_doc(body, m.doc, nil, nil) then return false end
+                if not stream_doc(body, m.doc, nil, nil, m.origin) then return false end
                 if not body:write("function ") or not body:write(w.name) or not body:write(":") or not body:write(m.titan_name)
                     or not body:write("(): ") or not w_titan_type(body, m.return_type, false, nil) or not body:write("\n") then return false end
                 if not w_return_decode(body, "  ", m.return_type, function(s)
@@ -1279,7 +1392,7 @@ function emit_titan.emit_module(mod_ir, sink)
                 return body:line("end")
 
             elseif m.op == "set_path" then
-                if not stream_doc(body, m.doc, nil, m.params_ir.titan_params) then return false end
+                if not stream_doc(body, m.doc, nil, m.params_ir.titan_params, m.origin) then return false end
                 if not body:write("function ") or not body:write(w.name) or not body:write(":") or not body:write(m.titan_name)
                     or not body:write("(") or not w_param_list(body, m.params_ir.titan_params) or not body:line(")") then return false end
                 if not w_encode_param_local(body, "  ", m.params_ir.js_params[1], "__dts_v") then return false end
@@ -1288,7 +1401,7 @@ function emit_titan.emit_module(mod_ir, sink)
                 return body:line("end")
 
             elseif m.op == "invoke_path" then
-                if not stream_doc(body, m.doc, nil, m.params_ir.titan_params) then return false end
+                if not stream_doc(body, m.doc, nil, m.params_ir.titan_params, m.origin) then return false end
                 if not body:write("function ") or not body:write(w.name) or not body:write(":") or not body:write(m.titan_name)
                     or not body:write("(") or not w_param_list(body, m.params_ir.titan_params) or not body:write(")") then return false end
                 if not is_void_type(m.return_type) then
@@ -1317,7 +1430,7 @@ function emit_titan.emit_module(mod_ir, sink)
                 return body:line("end")
 
             elseif m.op == "invoke" or m.op == "static_invoke" then
-                if not stream_doc(body, m.doc, nil, m.params_ir.titan_params) then return false end
+                if not stream_doc(body, m.doc, nil, m.params_ir.titan_params, m.origin) then return false end
                 if not body:write("function ") or not body:write(w.name) or not body:write(sep) or not body:write(m.titan_name)
                     or not body:write("(") or not w_param_list(body, m.params_ir.titan_params) or not body:write(")") then return false end
                 if not is_void_type(m.return_type) then
@@ -1346,7 +1459,7 @@ function emit_titan.emit_module(mod_ir, sink)
                 return body:line("end")
 
             elseif m.op == "invoke_async" or m.op == "static_invoke_async" then
-                if not stream_doc(body, m.doc, nil, m.params_ir.titan_params) then return false end
+                if not stream_doc(body, m.doc, nil, m.params_ir.titan_params, m.origin) then return false end
                 if not body:write("function ") or not body:write(w.name) or not body:write(sep) or not body:write(m.titan_name)
                     or not body:write("(") or not w_param_list(body, m.params_ir.titan_params) or not body:write(")") then return false end
                 if not is_void_type(m.return_type) then
@@ -1374,7 +1487,7 @@ function emit_titan.emit_module(mod_ir, sink)
     for _, fac in ipairs(mod_ir.sync_factories) do
         used_thunks[fac.thunk.id] = true
         if not start_body_block() then return nil end
-        if not stream_doc(body, fac.doc, "Create a pinned synchronous browser callback (`BrowserSyncCallback`). Caller owns `:close()`.", nil) then return nil end
+        if not stream_doc(body, fac.doc, "Create a pinned synchronous browser callback (`BrowserSyncCallback`). Caller owns `:close()`.", nil, fac.origin) then return nil end
         if not body:write("function ") or not body:write(fac.name) or not body:write("(fn: ")
             or not w_cb_fn_type(body, fac.thunk.params, fac.thunk.return_type) or not body:line("): browser.BrowserSyncCallback") then return nil end
         if not body:write("  return browser.sync_callback(") or not body:write(fac.thunk.id) or not body:line("(fn))") then return nil end
@@ -1384,7 +1497,7 @@ function emit_titan.emit_module(mod_ir, sink)
     -- 6. Host roots (`declare const`/`var`).
     for _, r in ipairs(mod_ir.roots) do
         if not start_body_block() then return nil end
-        if not stream_doc(body, r.doc, nil, nil) then return nil end
+        if not stream_doc(body, r.doc, nil, nil, r.origin) then return nil end
 
         if r.kind == "handle" then
             if not body:write("function ") or not body:write(r.titan_name) or not body:write("(): ")
@@ -1467,7 +1580,7 @@ function emit_titan.emit_module(mod_ir, sink)
     for _, fn in ipairs(mod_ir.custom_functions) do
         need_binding_cache()
         if not start_body_block() then return nil end
-        if not stream_doc(body, fn.doc, nil, fn.params_ir.titan_params) then return nil end
+        if not stream_doc(body, fn.doc, nil, fn.params_ir.titan_params, fn.origin) then return nil end
         if not body:write("function ") or not body:write(fn.titan_name) or not body:write("(")
             or not w_param_list(body, fn.params_ir.titan_params) or not body:write(")") then return nil end
         if not is_void_type(fn.return_type) then

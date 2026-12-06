@@ -75,7 +75,7 @@ assert.match(unassigned[0].message, /may be uninitialized when used/);
 
 const count = main.indexOf('count()');
 const hover = compiler.hover(files, {path: 'main.titan', offset: count + 1});
-assert.equal(hover.signature, 'count: function (): integer');
+assert.equal(hover.signature, 'moons.count(): integer');
 assert.deepEqual(hover.at, {path: 'main.titan', from: count, to: count + 5});
 
 const partial = main.replace('io.print(', 'io.pr(');
@@ -140,8 +140,10 @@ assert.deepEqual(compiler.check(dtsFiles), []);
 
 const greetAt = dtsMain.indexOf('greet("Titan")');
 const dtsHover = compiler.hover(dtsFiles, {path: 'main.titan', offset: greetAt + 1});
-assert.ok(dtsHover && dtsHover.signature.includes('greet'));
+assert.equal(dtsHover && dtsHover.signature, 'dom.Widget:greet(name: string): string');
 assert.ok(dtsHover.summary && dtsHover.summary.includes('Compute a greeting'));
+assert.ok(dtsHover.description && dtsHover.description.includes('Widget#greet(name: string): string') && dtsHover.description.includes('dom.d.ts:5'));
+assert.deepEqual(dtsHover.origin, {path: 'dom.d.ts', line: 5, col: 3, endCol: 8});
 assert.equal(dtsHover.declaration, undefined);
 assert.equal(compiler.hover(dtsFiles, {path: 'dom.d.ts', offset: 10}), null);
 

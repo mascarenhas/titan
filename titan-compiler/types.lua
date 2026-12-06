@@ -1141,16 +1141,28 @@ function types.contains_c_ffi_type(t)
 end
 
 
+local skip_c_numeric_key = {
+    _c_numeric = true,
+    _c_numeric_carriers = true,
+    _documentation = true,
+    _type_documentation = true,
+    _name_loc = true,
+    _end_loc = true,
+    loc = true,
+    paramnames = true,
+}
+
 function types.contains_c_numeric_type(root)
     local seen = {}
     local function visit(value)
         if type(value) ~= "table" or seen[value] then return false end
         seen[value] = true
-        if value._tag == "Type.CInteger" or value._tag == "Type.CFloat" then
+        local tag = value._tag
+        if tag == "Type.CInteger" or tag == "Type.CFloat" then
             return true
         end
         for key, child in pairs(value) do
-            if key ~= "_c_numeric" and key ~= "_c_numeric_carriers"
+            if type(child) == "table" and not skip_c_numeric_key[key]
                and visit(child) then
                 return true
             end
@@ -1172,7 +1184,8 @@ function types.normalize_portable_c_numeric_types(root, profile)
     local function visit(value)
         if type(value) ~= "table" or seen[value] then return true end
         seen[value] = true
-        if value._tag == "Type.CInteger"
+        local tag = value._tag
+        if tag == "Type.CInteger"
            and portable_c_integer_specs[value.spelling]
            and value._c_enum_identity == nil then
             local entry = profile.integers and profile.integers[value.spelling]
@@ -1188,7 +1201,7 @@ function types.normalize_portable_c_numeric_types(root, profile)
             value._c_numeric = canonical._c_numeric
             value._c_numeric_carriers = canonical._c_numeric_carriers
             return true
-        elseif value._tag == "Type.CFloat"
+        elseif tag == "Type.CFloat"
            and portable_c_float_spellings[value.spelling] then
             local entry = profile.floats and profile.floats[value.spelling]
             local canonical = entry and entry.type
@@ -1202,7 +1215,7 @@ function types.normalize_portable_c_numeric_types(root, profile)
             return true
         end
         for key, child in pairs(value) do
-            if key ~= "_c_numeric" and key ~= "_c_numeric_carriers" then
+            if type(child) == "table" and not skip_c_numeric_key[key] then
                 local ok, err = visit(child)
                 if not ok then return nil, err end
             end
@@ -1398,12 +1411,14 @@ end
 function types.clone_graph(value, memo)
     if type(value) ~= "table" then return value end
     memo = memo or {}
-    if memo[value] then return memo[value] end
+    local existing = memo[value]
+    if existing then return existing end
     local copy = {}
     memo[value] = copy
     for key, child in pairs(value) do
-        copy[types.clone_graph(key, memo)] =
-            types.clone_graph(child, memo)
+        local k = type(key) == "table" and types.clone_graph(key, memo) or key
+        local v = type(child) == "table" and types.clone_graph(child, memo) or child
+        copy[k] = v
     end
     return copy
 end

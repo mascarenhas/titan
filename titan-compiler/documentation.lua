@@ -5,7 +5,9 @@ local lexer = require "titan-compiler.lexer"
 local documentation = {}
 local comment = (lexer.COMMENT / 0) * lpeg.Cp()
 local string_literal = (lexer.STRINGLIT / 0) * lpeg.Cp()
-
+local ws_inline = lpeg.S(" \t\f\v")^1 * lpeg.Cp()
+local skip_ws = lpeg.S(" \t\n\r\f\v")^0 * lpeg.Cp()
+local code_span = (1 - lpeg.S(" \t\n\r\f\v\"'[-") + (lpeg.P("-") - lpeg.P("--")))^1 * lpeg.Cp()
 local function trim(value)
     return (value:gsub("^%s+", ""):gsub("%s+$", ""))
 end
@@ -118,9 +120,10 @@ function documentation.attach(tree, source)
             active = nil
         end
     end
-    while pos <= #source do
-        local byte = source:sub(pos, pos)
-        if source:sub(pos, pos + 1) == "--" then
+    local len = #source
+    while pos <= len do
+        local b = source:byte(pos)
+        if b == 45 and source:byte(pos + 1) == 45 then -- "--"
             local last = assert(lpeg.match(comment, source, pos))
             local raw = source:sub(pos, last - 1)
             local equals, body = raw:match("^%-%-%[(=*)%[(.*)$")
@@ -129,7 +132,7 @@ function documentation.attach(tree, source)
                 body = body:sub(1, -(#equals + 3))
                 if body:match("^%-%-") then
                     active = {first = pos, last = last, prefix = not significant,
-                        lines = {body:gsub("^%-%-", "", 1)}}
+                        lines = {(body:gsub("^%-%-", "", 1))}}
                     finish()
                 end
             else
@@ -142,17 +145,21 @@ function documentation.attach(tree, source)
                 end
             end
             pos = last
-        elseif byte:match("%s") then
+        elseif b == 10 or b == 13 then -- "\n" or "\r"
             -- A physical blank line closes a line-comment block; an explicit
             -- `--` line remains part of it and carries a prose/tag paragraph.
-            if byte == "\n" or byte == "\r" then finish() end
+            finish()
             pos = pos + 1
+        elseif b == 32 or b == 9 or b == 11 or b == 12 then -- inline whitespace
+            pos = lpeg.match(ws_inline, source, pos)
+        elseif b == 34 or b == 39 or b == 91 then -- '"', "'", '['
+            finish()
+            significant = true
+            pos = lpeg.match(string_literal, source, pos) or (pos + 1)
         else
             finish()
             significant = true
-            local last = (byte == '"' or byte == "'" or byte == "[")
-                and lpeg.match(string_literal, source, pos)
-            pos = last or pos + 1
+            pos = lpeg.match(code_span, source, pos) or (pos + 1)
         end
     end
     finish()
@@ -162,8 +169,7 @@ function documentation.attach(tree, source)
         if group.prefix and has_tag(group.doc, "module") then
             tree._documentation = tree._documentation or group.doc
         else
-            local next_pos = group.last
-            while source:sub(next_pos, next_pos):match("%s") do next_pos = next_pos + 1 end
+            local next_pos = lpeg.match(skip_ws, source, group.last)
             by_position[next_pos] = group.doc
         end
     end

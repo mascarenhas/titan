@@ -1910,9 +1910,10 @@ function check_imported_c_declarations(module_ast, st, errors)
                     end
                 end
                 for key, child in pairs(typ) do
-                    if type(key) ~= "string" or (key:sub(1, 1) ~= "_"
+                    if type(child) == "table" and (type(key) ~= "string" or (key:byte(1) ~= 95
                        and key ~= "owner" and key ~= "source_members"
-                       and key ~= "source_type_members" and key ~= "dynamic_plan") then
+                       and key ~= "source_type_members" and key ~= "dynamic_plan"
+                       and key ~= "loc" and key ~= "paramnames")) then
                         visit(child)
                     end
                 end

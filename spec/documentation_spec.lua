@@ -347,4 +347,42 @@ function public(value:integer):integer return value end
         assert.is_nil(legacy._documentation)
         assert.is_nil(documentation.for_node({_tag="Ast.Decl",name="plain"}))
     end)
+    it("fast-scans strings, block comments, blank-line breaks, and @dts_origin tags accurately", function()
+        local src = [===[
+--- Module summary.
+-- @module fastscan
+
+local fake_quote = "--- not a doc \" still not"
+local fake_long = [==[
+--- still inside long string
+]==]
+--[=[ ordinary block comment, not a doc comment ]=]
+local ignored = 1
+
+--- Detached doc followed by blank line.
+
+--[[-- Block doc comment.
+@dts_origin ui/widget.d.ts:12:5:11
+]]
+function widget(x: integer): integer
+    return x
+end
+
+--- Line doc with inline `code`.
+-- Second line.
+-- @dts_origin ui/widget.d.ts:20:5:12
+function render(): ()
+end
+]===]
+        local entry = check(src)
+        assert.equal("Module summary.", entry.type._documentation.summary)
+        assert.is_nil(entry.type.members.ignored and entry.type.members.ignored._documentation)
+        local wdoc = assert(entry.type.members.widget._documentation)
+        assert.equal("Block doc comment.", wdoc.summary)
+        assert.same({ name = "dts_origin", value = "ui/widget.d.ts:12:5:11" }, wdoc.tags[1])
+        local rdoc = assert(entry.type.members.render._documentation)
+        assert.equal("Line doc with inline `code`.", rdoc.summary)
+        assert.equal("Second line.", rdoc.description)
+        assert.same({ name = "dts_origin", value = "ui/widget.d.ts:20:5:12" }, rdoc.tags[1])
+    end)
 end)

@@ -139,6 +139,486 @@ local function format_loc(loc)
     return string.format("%s:%d:%d", loc.file or "<unknown>", loc.line or 1, loc.col or 1)
 end
 
+-- Compute POSIX relative path from `from_file`'s directory to `to_file` (for `@dts_origin`).
+local function relative_posix_path(from_file, to_file)
+    if type(from_file) ~= "string" or type(to_file) ~= "string" then return tostring(to_file or "") end
+    local from_segs = {}
+    for seg in from_file:gmatch("[^/]+") do from_segs[#from_segs + 1] = seg end
+    from_segs[#from_segs] = nil -- drop filename, keep directory segments
+    local to_segs = {}
+    for seg in to_file:gmatch("[^/]+") do to_segs[#to_segs + 1] = seg end
+    local common = 0
+    while common < #from_segs and common < #to_segs - 1 and from_segs[common + 1] == to_segs[common + 1] do
+        common = common + 1
+    end
+    local parts = {}
+    for _ = common + 1, #from_segs do parts[#parts + 1] = ".." end
+    for idx = common + 1, #to_segs do parts[#parts + 1] = to_segs[idx] end
+    return table.concat(parts, "/")
+end
+
+-- Single provenance budget owner (`PG-2`): every provenance signature and mapping
+-- string is written fragment-by-fragment directly into a pre-allocated byte budget,
+-- breaking strictly on valid UTF-8 scalar boundaries (never byte-slicing a scalar
+-- or concatenating unbounded strings ahead of `build_origin`).
+local MAX_ORIGIN_SIG_BYTES = 192
+local MAX_ORIGIN_VIA_BYTES = 160
+local MAX_ORIGIN_IDENT_BYTES = 64
+local MAX_ORIGIN_LIT_BYTES = 36
+
+-- Return the longest valid UTF-8 prefix of `s` whose byte length is `<= max_bytes`.
+local function utf8_safe_prefix_len(s, max_bytes)
+    local len = #s
+    if len <= max_bytes then return len end
+    local pos = 1
+    local best = 0
+    while pos <= len and pos <= max_bytes do
+        local b = s:byte(pos)
+        local char_len = 1
+        if b >= 128 then
+            local ok_cp, cp = pcall(utf8.codepoint, s, pos, pos)
+            if ok_cp and cp then
+                char_len = (cp < 0x800 and 2) or (cp < 0x10000 and 3) or 4
+            else
+                char_len = 1
+            end
+        end
+        if pos + char_len - 1 > max_bytes then break end
+        best = pos + char_len - 1
+        pos = pos + char_len
+    end
+    return best
+end
+
+local OriginBuf = {}
+OriginBuf.__index = OriginBuf
+
+local function new_origin_buf(max_bytes)
+    return setmetatable({
+        out = {},
+        used = 0,
+        cap = max_bytes,
+        truncated = false,
+    }, OriginBuf)
+end
+
+function OriginBuf:text(piece)
+    if self.truncated or not piece or piece == "" then return not self.truncated end
+    local len = #piece
+    local rem = self.cap - self.used
+    if len <= rem then
+        self.out[#self.out + 1] = piece
+        self.used = self.used + len
+        return true
+    end
+    if rem >= 3 then
+        local plen = utf8_safe_prefix_len(piece, rem - 3)
+        if plen > 0 then
+            self.out[#self.out + 1] = piece:sub(1, plen)
+            self.used = self.used + plen
+        end
+        self.out[#self.out + 1] = "..."
+        self.used = self.used + 3
+    end
+    self.truncated = true
+    return false
+end
+
+function OriginBuf:sep_via()
+    if self.used > 0 then return self:text("; ") end
+    return not self.truncated
+end
+
+function OriginBuf:ident(raw, max_ident)
+    if self.truncated then return false end
+    local s = tostring(raw or "")
+    local rem = self.cap - self.used
+    local lim = math.min(max_ident or MAX_ORIGIN_IDENT_BYTES, rem)
+    if #s <= lim then
+        if #s > 0 then
+            self.out[#self.out + 1] = s
+            self.used = self.used + #s
+        end
+        return true
+    end
+    if lim >= 4 then
+        local plen = utf8_safe_prefix_len(s, lim - 3)
+        if plen > 0 then
+            self.out[#self.out + 1] = s:sub(1, plen)
+            self.used = self.used + plen
+        end
+        self.out[#self.out + 1] = "..."
+        self.used = self.used + 3
+        if lim == rem then
+            self.truncated = true
+            return false
+        end
+        return true
+    end
+    if rem >= 3 then
+        self.out[#self.out + 1] = "..."
+        self.used = self.used + 3
+    end
+    self.truncated = true
+    return false
+end
+
+-- Scalar-by-scalar UTF-8-safe JS/TS string literal display formatter:
+-- bounds total bytes BEFORE quoting and never splits a UTF-8 scalar or escape.
+function OriginBuf:quoted(raw, max_lit)
+    if self.truncated then return false end
+    local s = tostring(raw or "")
+    local rem = self.cap - self.used
+    local cap = math.min(max_lit or MAX_ORIGIN_LIT_BYTES, rem)
+    if cap < 5 then
+        if rem >= 3 then
+            self.out[#self.out + 1] = "..."
+            self.used = self.used + 3
+        end
+        self.truncated = true
+        return false
+    end
+    local q = { '"' }
+    local qused = 1
+    local pos = 1
+    local len = #s
+    local clipped = false
+    while pos <= len do
+        local b = s:byte(pos)
+        local piece, next_pos
+        if b == 92 then
+            piece, next_pos = "\\\\", pos + 1
+        elseif b == 34 then
+            piece, next_pos = '\\"', pos + 1
+        elseif b == 10 then
+            piece, next_pos = "\\n", pos + 1
+        elseif b == 13 then
+            piece, next_pos = "\\r", pos + 1
+        elseif b == 9 then
+            piece, next_pos = "\\t", pos + 1
+        elseif b == 96 then
+            piece, next_pos = "\\x60", pos + 1
+        elseif b < 32 or b == 127 then
+            piece, next_pos = string.format("\\x%02x", b), pos + 1
+        elseif b < 128 then
+            piece, next_pos = s:sub(pos, pos), pos + 1
+        else
+            local ok_cp, cp = pcall(utf8.codepoint, s, pos, pos)
+            if ok_cp and cp then
+                local char_len = (cp < 0x800 and 2) or (cp < 0x10000 and 3) or 4
+                piece, next_pos = s:sub(pos, pos + char_len - 1), pos + char_len
+            else
+                piece, next_pos = string.format("\\x%02x", b), pos + 1
+            end
+        end
+        local reserve = (next_pos <= len) and 4 or 1
+        if qused + #piece + reserve > cap then
+            clipped = true
+            break
+        end
+        q[#q + 1] = piece
+        qused = qused + #piece
+        pos = next_pos
+    end
+    if clipped then
+        q[#q + 1] = '..."'
+        qused = qused + 4
+    else
+        q[#q + 1] = '"'
+        qused = qused + 1
+    end
+    self.out[#self.out + 1] = table.concat(q)
+    self.used = self.used + qused
+    return not self.truncated
+end
+
+function OriginBuf:type_node(node, depth)
+    if self.truncated then return false end
+    if type(node) ~= "table" then return self:text("unknown") end
+    depth = depth or 0
+    if depth > 4 then return self:text("...") end
+    local tag = node.tag
+    if tag == "PrimType" then
+        return self:ident(node.name or "unknown", MAX_ORIGIN_LIT_BYTES)
+    elseif tag == "LiteralType" then
+        if node.lit_kind == "string" then
+            return self:quoted(node.value or "", MAX_ORIGIN_LIT_BYTES)
+        end
+        return self:ident(node.raw or node.value or "", MAX_ORIGIN_LIT_BYTES)
+    elseif tag == "RefType" or tag == "TypeRef" then
+        if node.name then
+            if not self:ident(node.name, MAX_ORIGIN_IDENT_BYTES) then return false end
+        elseif type(node.parts) == "table" and #node.parts > 0 then
+            local limit = math.min(#node.parts, 6)
+            for idx = 1, limit do
+                if idx > 1 and not self:text(".") then return false end
+                if not self:ident(node.parts[idx], MAX_ORIGIN_LIT_BYTES) then return false end
+            end
+            if #node.parts > limit and not self:text(". ...") then return false end
+        else
+            if not self:text("unknown") then return false end
+        end
+        local args = node.type_args or node.args
+        if type(args) == "table" and #args > 0 then
+            if not self:text("<") then return false end
+            local limit = math.min(#args, 4)
+            for idx = 1, limit do
+                if idx > 1 and not self:text(", ") then return false end
+                if not self:type_node(args[idx], depth + 1) then return false end
+            end
+            if #args > limit and not self:text(", ...") then return false end
+            return self:text(">")
+        end
+        return true
+    elseif tag == "UnionType" then
+        local arms = node.arms or {}
+        local limit = math.min(#arms, 6)
+        for idx = 1, limit do
+            if idx > 1 and not self:text(" | ") then return false end
+            if not self:type_node(arms[idx], depth + 1) then return false end
+        end
+        if #arms > limit then return self:text(" | ...") end
+        return true
+    elseif tag == "IntersectionType" then
+        local arms = node.arms or {}
+        local limit = math.min(#arms, 4)
+        for idx = 1, limit do
+            if idx > 1 and not self:text(" & ") then return false end
+            if not self:type_node(arms[idx], depth + 1) then return false end
+        end
+        if #arms > limit then return self:text(" & ...") end
+        return true
+    elseif tag == "ArrayType" then
+        if not self:type_node(node.elem or node.element or node.inner, depth + 1) then return false end
+        return self:text("[]")
+    elseif tag == "ReadonlyType" then
+        if not self:text("readonly ") then return false end
+        return self:type_node(node.inner, depth + 1)
+    elseif tag == "KeyofType" then
+        if not self:text("keyof ") then return false end
+        return self:type_node(node.inner, depth + 1)
+    elseif tag == "IndexedAccessType" then
+        if not self:type_node(node.object, depth + 1) then return false end
+        if not self:text("[") then return false end
+        if not self:type_node(node.index, depth + 1) then return false end
+        return self:text("]")
+    elseif tag == "ParenType" or tag == "ParenthesizedType" then
+        if not self:text("(") then return false end
+        if not self:type_node(node.inner, depth + 1) then return false end
+        return self:text(")")
+    elseif tag == "FunctionType" then
+        if not self:text("(") then return false end
+        local params = node.params or {}
+        local limit = math.min(#params, 6)
+        for idx = 1, limit do
+            local p = params[idx]
+            if idx > 1 and not self:text(", ") then return false end
+            if p.rest and not self:text("...") then return false end
+            if not self:ident(p.name or ("arg" .. tostring(idx)), 24) then return false end
+            if p.optional and not self:text("?") then return false end
+            if p.type_ann then
+                if not self:text(": ") then return false end
+                if not self:type_node(p.type_ann, depth + 1) then return false end
+            end
+        end
+        if #params > limit and not self:text(", ...") then return false end
+        if not self:text(") => ") then return false end
+        if node.return_type then return self:type_node(node.return_type, depth + 1) end
+        return self:text("void")
+    elseif tag == "TupleType" then
+        local items = node.elements or node.items or {}
+        if not self:text("[") then return false end
+        local limit = math.min(#items, 4)
+        for idx = 1, limit do
+            if idx > 1 and not self:text(", ") then return false end
+            if not self:type_node(items[idx], depth + 1) then return false end
+        end
+        if #items > limit and not self:text(", ...") then return false end
+        return self:text("]")
+    elseif tag == "TypeofType" then
+        if not self:text("typeof ") then return false end
+        local parts = node.parts or {}
+        local limit = math.min(#parts, 6)
+        for idx = 1, limit do
+            if idx > 1 and not self:text(".") then return false end
+            if not self:ident(parts[idx], MAX_ORIGIN_LIT_BYTES) then return false end
+        end
+        return true
+    elseif tag == "TemplateLiteralType" then
+        return self:ident(node.raw or "`...`", MAX_ORIGIN_LIT_BYTES)
+    elseif tag == "ObjectType" then
+        return self:text("{ ... }")
+    end
+    return self:text("unknown")
+end
+
+function OriginBuf:params(params)
+    local count = 0
+    for _, p in ipairs(params or {}) do
+        if not p.is_this then
+            count = count + 1
+            if count > 8 then
+                if count > 1 then self:text(", ") end
+                return self:text("...")
+            end
+            if count > 1 and not self:text(", ") then return false end
+            if p.rest and not self:text("...") then return false end
+            if not self:ident(p.name or ("arg" .. tostring(count)), 28) then return false end
+            if p.optional and not self:text("?") then return false end
+            if p.type_ann then
+                if not self:text(": ") then return false end
+                if not self:type_node(p.type_ann, 0) then return false end
+            end
+        end
+    end
+    return not self.truncated
+end
+
+function OriginBuf:root_spec(root_spec)
+    if type(root_spec) ~= "table" then return false end
+    if root_spec.mode == "global" or root_spec.mode == "roots" then
+        if not self:text(root_spec.mode == "global" and "globalThis." or "roots.") then return false end
+        local segs = root_spec.segments or {}
+        local limit = math.min(#segs, 8)
+        for idx = 1, limit do
+            if idx > 1 and not self:text(".") then return false end
+            if not self:ident(segs[idx], MAX_ORIGIN_IDENT_BYTES) then return false end
+        end
+        if #segs > limit then self:text(". ...") end
+        return not self.truncated
+    elseif root_spec.mode == "import" then
+        if not self:ident(root_spec.specifier, MAX_ORIGIN_IDENT_BYTES) then return false end
+        local segs = root_spec.segments
+        if type(segs) == "table" and #segs > 0 then
+            if not self:text("#") then return false end
+            local limit = math.min(#segs, 8)
+            for idx = 1, limit do
+                if idx > 1 and not self:text(".") then return false end
+                if not self:ident(segs[idx], MAX_ORIGIN_IDENT_BYTES) then return false end
+            end
+            if #segs > limit then self:text(". ...") end
+        end
+        return not self.truncated
+    end
+    return false
+end
+
+function OriginBuf:finish()
+    if self.used == 0 then return nil end
+    return table.concat(self.out)
+end
+
+-- Memoize relative POSIX path ONCE per `(target_fs, owner_file)` so all origins in a
+-- file share the single borrowed machine-readable path without per-member duplication (`PG-2`).
+local function memo_rel_path(target_fs, owner_file)
+    local file = owner_file.path or "<unknown>"
+    if not (target_fs and target_fs.titan_path) then return file end
+    local cache = target_fs.rel_path_cache
+    if cache then
+        local hit = cache[owner_file]
+        if hit ~= nil then return hit end
+        local rel = relative_posix_path(target_fs.titan_path, file)
+        cache[owner_file] = rel
+        return rel
+    end
+    return relative_posix_path(target_fs.titan_path, file)
+end
+
+-- Build structured `.d.ts` source-origin metadata under ONE provenance budget owner (`PG-2`).
+-- `write_sig(buf)` and optional `write_via(buf)` write fragments directly into bounded buffers;
+-- full unclipped `file`/`rel_path` + integer `line`/`col`/`end_col` are borrowed and streamed at emit time.
+local function build_origin(target_fs, owner_file, loc_node, write_sig, write_via)
+    if not owner_file then return nil end
+    local file = owner_file.path or (loc_node and loc_node.file) or "<unknown>"
+    local line = (loc_node and loc_node.line) or 1
+    local col = (loc_node and loc_node.col) or 1
+    local end_col = nil
+    if loc_node and loc_node.pos and loc_node.end_pos and loc_node.end_pos >= loc_node.pos then
+        end_col = col + (loc_node.end_pos - loc_node.pos) + 1
+    end
+    local rel_path = memo_rel_path(target_fs, owner_file)
+    local ts_sig = nil
+    if type(write_sig) == "function" then
+        local sb = new_origin_buf(MAX_ORIGIN_SIG_BYTES)
+        write_sig(sb)
+        ts_sig = sb:finish()
+    end
+    local via = nil
+    if type(write_via) == "function" then
+        local vb = new_origin_buf(MAX_ORIGIN_VIA_BYTES)
+        write_via(vb)
+        via = vb:finish()
+    end
+    if target_fs and target_fs._stats then
+        target_fs._stats.origin_builds = (target_fs._stats.origin_builds or 0) + 1
+        target_fs._stats.origin_sig_bytes = (target_fs._stats.origin_sig_bytes or 0) + (ts_sig and #ts_sig or 0)
+        target_fs._stats.origin_via_bytes = (target_fs._stats.origin_via_bytes or 0) + (via and #via or 0)
+    end
+    return {
+        file = file,
+        rel_path = rel_path,
+        line = line,
+        col = col,
+        end_col = end_col,
+        ts_sig = ts_sig,
+        via = via,
+    }
+end
+
+-- Memoize immutable member origins per `(target_fs, member_ast, variant_key)` so
+-- flattening inherited base interfaces across many subclasses builds each source
+-- member's provenance at most once (`PG-2`).
+local function memo_member_origin(target_fs, member, variant_key, owner_file, loc_node, write_sig, write_via)
+    local cache = target_fs and target_fs.member_origin_cache
+    if cache and member then
+        local by_variant = cache[member]
+        if by_variant and by_variant[variant_key] ~= nil then
+            return by_variant[variant_key]
+        end
+        local origin = build_origin(target_fs, owner_file, loc_node, write_sig, write_via)
+        if not by_variant then
+            by_variant = {}
+            cache[member] = by_variant
+        end
+        by_variant[variant_key] = origin
+        return origin
+    end
+    return build_origin(target_fs, owner_file, loc_node, write_sig, write_via)
+end
+
+local function make_root_origin(fs, sym, ann, root_spec, has_explicit_root)
+    return build_origin(fs, sym.owner_file, sym.decl.name_loc or sym.loc,
+        function(b)
+            b:text("declare ")
+            b:text(sym.var_kind or "const")
+            b:text(" ")
+            b:ident(sym.ts_name)
+            b:text(": ")
+            b:type_node(sym.decl.type_ann, 0)
+        end,
+        function(b)
+            if type(root_spec) == "table" and (root_spec.mode == "global" or root_spec.mode == "roots" or root_spec.mode == "import") then
+                if has_explicit_root then
+                    b:text("reads root `")
+                    b:root_spec(root_spec)
+                    b:text("` via `@titan-root`")
+                elseif root_spec.mode == "import" then
+                    b:text("reads imported binding `")
+                    b:root_spec(root_spec)
+                    b:text("`")
+                else
+                    b:text("reads root `")
+                    b:root_spec(root_spec)
+                    b:text("`")
+                end
+            end
+            if ann.rename then
+                b:sep_via()
+                b:text("renamed via `@titan-rename`")
+            end
+        end)
+end
+
 local function trim(s)
     return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
@@ -897,7 +1377,9 @@ function lower.lower_project(plan_entries, asts, options)
     stats.naming_steps = stats.naming_steps or 0
     stats.emitted_decls = stats.emitted_decls or 0
     stats.lit_values_copied = stats.lit_values_copied or 0
-
+    stats.origin_builds = stats.origin_builds or 0
+    stats.origin_sig_bytes = stats.origin_sig_bytes or 0
+    stats.origin_via_bytes = stats.origin_via_bytes or 0
     local project = {
         files = {},
         file_by_mod = {},
@@ -958,6 +1440,9 @@ function lower.lower_project(plan_entries, asts, options)
             requested_roots = {},
             requested_global_anchors = {},
             required_custom_bindings = {},
+            member_origin_cache = {},
+            rel_path_cache = {},
+            _stats = stats,
             required_custom_binding_locs = {},
             -- IR outputs
             constants = {},
@@ -2971,6 +3456,8 @@ function lower.lower_project(plan_entries, asts, options)
                                 end
 
                                 field_items[#field_items + 1] = {
+                                    member = m,
+                                    owner = entry.owner,
                                     js_key = js_key,
                                     mann = mann,
                                     mloc = mloc,
@@ -3045,6 +3532,18 @@ function lower.lower_project(plan_entries, asts, options)
                             declare_in_scope(project, fs, field_scope, null_flag_name, item.mloc, "synthesized options null flag")
                         end
 
+                        local opt_origin = memo_member_origin(fs, item.member, "optfield", item.owner.owner_file,
+                            item.member.name_loc or item.mloc,
+                            function(b)
+                                b:ident(item.owner.ts_name)
+                                b:text("#")
+                                b:ident(item.js_key)
+                                b:text(item.is_opt and "?: " or ": ")
+                                b:type_node(item.member.type_ann, 0)
+                            end,
+                            (item.mann and item.mann.rename) and function(b)
+                                b:text("renamed via `@titan-rename`")
+                            end or nil)
                         fields[#fields + 1] = {
                             js_key = item.js_key,
                             titan_name = fname,
@@ -3053,6 +3552,7 @@ function lower.lower_project(plan_entries, asts, options)
                             type_ir = ft,
                             doc = item.mann.doc,
                             loc = item.mloc,
+                            origin = opt_origin,
                         }
                     end
                 end
@@ -3076,6 +3576,9 @@ function lower.lower_project(plan_entries, asts, options)
                         total_pairs = total_pairs,
                         doc = sym.ann.doc,
                         loc = sym.loc,
+                        origin = build_origin(fs, sym.owner_file, sym.decl.name_loc or sym.loc,
+                            function(b) b:text("interface "); b:ident(sym.ts_name) end,
+                            sym.ann.options and function(b) b:text("encodes an options bag via `@titan-options`") end or nil),
                     }
                 end
                 opt_state[sym] = 2
@@ -3224,6 +3727,14 @@ function lower.lower_project(plan_entries, asts, options)
                                 thunk = thunk,
                                 loc = sym.loc,
                                 doc = sym.ann.doc,
+                                origin = build_origin(fs, sym.owner_file, sym.decl.name_loc or sym.loc,
+                                    function(b)
+                                        b:text("type ")
+                                        b:ident(sym.ts_name)
+                                        b:text(" = ")
+                                        b:type_node(sym.decl.value, 0)
+                                    end,
+                                    function(b) b:text("synchronous callback via `@titan-sync`") end),
                                 pre_reserved = true,
                             }
                         end
@@ -3269,6 +3780,13 @@ function lower.lower_project(plan_entries, asts, options)
                                     titan_type = item.titan_type,
                                     value = item.value,
                                     doc = item.doc,
+                                    origin = build_origin(fs, sym.owner_file, item.loc or sym.decl.name_loc or sym.loc,
+                                        function(b)
+                                            b:text("enum ")
+                                            b:ident(sym.ts_name)
+                                            b:text(".")
+                                            b:ident(item.name)
+                                        end, nil),
                                 }
                             end
                         end
@@ -3279,6 +3797,7 @@ function lower.lower_project(plan_entries, asts, options)
                 local t = resolve_type_alias(sym, "type_alias", {})
                 if t and t.kind == "string_literal_union" and not t.nullable and not t.has_undefined then
                     local prefix = (sym.ann.rename or sym.short_name):upper()
+                    local alias_origin = nil
                     for _, s in ipairs(t.values) do
                         if project.decl_budget_exceeded then break end
                         local slug = s:gsub("[^A-Za-z0-9]+", "_"):gsub("^_+", ""):gsub("_+$", ""):upper()
@@ -3287,11 +3806,21 @@ function lower.lower_project(plan_entries, asts, options)
                             if naming.is_valid_ident(cname) and not naming.is_keyword(cname) and not fs.module_scope:has(cname) then
                                 declare_in_scope(project, fs, fs.module_scope, cname, sym.loc, "string literal union constant")
                                 if not count_emitted_decl(project, fs, sym.loc, 1) then break end
+                                if not alias_origin then
+                                    alias_origin = build_origin(fs, sym.owner_file, sym.decl.name_loc or sym.loc,
+                                        function(b)
+                                            b:text("type ")
+                                            b:ident(sym.ts_name)
+                                            b:text(" = ")
+                                            b:type_node(sym.decl.value, 0)
+                                        end, nil)
+                                end
                                 fs.constants[#fs.constants + 1] = {
                                     name = cname,
                                     titan_type = "string",
                                     value = s,
                                     doc = sym.ann.doc,
+                                    origin = alias_origin,
                                 }
                             end
                         end
@@ -3412,6 +3941,23 @@ function lower.lower_project(plan_entries, asts, options)
                     if not h2_brand then return end
                     if not count_emitted_decl(project, fs, mloc, 1) then return end
                     add_brand_rule(h2_owner.owner_file, h2_brand, "get", hop2, egress, mann.path.loc)
+                    local m_origin = memo_member_origin(fs, member, "get_path", member_owner.owner_file,
+                        member.name_loc or mloc,
+                        function(b)
+                            b:ident(member_owner.ts_name)
+                            b:text("#")
+                            b:ident(js_name)
+                            b:text(": ")
+                            b:type_node(ret_tnode, 0)
+                        end,
+                        function(b)
+                            b:text("reads `")
+                            b:ident(hop1)
+                            b:text(".")
+                            b:ident(hop2)
+                            b:text("` via `@titan-path`")
+                            if mann.rename then b:sep_via(); b:text("renamed via `@titan-rename`") end
+                        end)
                     out_list[#out_list + 1] = {
                         op = "get_path",
                         titan_name = fn_name,
@@ -3420,6 +3966,7 @@ function lower.lower_project(plan_entries, asts, options)
                         return_type = ret_ir,
                         doc = mann.doc,
                         loc = mloc,
+                        origin = m_origin,
                     }
                     return
 
@@ -3471,6 +4018,24 @@ function lower.lower_project(plan_entries, asts, options)
                     if lp.arg_caps then set_pol.argCaps = lp.arg_caps end
                     if mann.own then set_pol.createOwn = true end
                     add_brand_rule(h2_owner.owner_file, h2_brand, "set", hop2, set_pol, mann.path.loc)
+                    local m_origin = memo_member_origin(fs, member, "set_path", member_owner.owner_file,
+                        member.name_loc or mloc,
+                        function(b)
+                            b:ident(member_owner.ts_name)
+                            b:text("#")
+                            b:ident(js_name)
+                            b:text("(")
+                            b:params(raw_ps)
+                            b:text("): void")
+                        end,
+                        function(b)
+                            b:text("writes `")
+                            b:ident(hop1)
+                            b:text(".")
+                            b:ident(hop2)
+                            b:text("` via `@titan-path`")
+                            if mann.rename then b:sep_via(); b:text("renamed via `@titan-rename`") end
+                        end)
                     out_list[#out_list + 1] = {
                         op = "set_path",
                         titan_name = fn_name,
@@ -3479,6 +4044,7 @@ function lower.lower_project(plan_entries, asts, options)
                         params_ir = lp,
                         doc = mann.doc,
                         loc = mloc,
+                        origin = m_origin,
                     }
                     return
 
@@ -3575,6 +4141,25 @@ function lower.lower_project(plan_entries, asts, options)
                     if not h2_brand then return end
                     if not count_emitted_decl(project, fs, mloc, 1) then return end
                     add_brand_rule(matched_owner.owner_file, h2_brand, "invoke", hop2, egress, mann.path.loc)
+                    local m_origin = memo_member_origin(fs, member, "call_path", member_owner.owner_file,
+                        member.name_loc or mloc,
+                        function(b)
+                            b:ident(member_owner.ts_name)
+                            b:text("#")
+                            b:ident(js_name)
+                            b:text("(")
+                            b:params(member.params)
+                            b:text("): ")
+                            if member.return_type then b:type_node(member.return_type, 0) else b:text("void") end
+                        end,
+                        function(b)
+                            b:text("calls `")
+                            b:ident(hop1)
+                            b:text(".")
+                            b:ident(hop2)
+                            b:text("` via `@titan-path`")
+                            if mann.rename then b:sep_via(); b:text("renamed via `@titan-rename`") end
+                        end)
                     out_list[#out_list + 1] = {
                         op = "invoke_path",
                         titan_name = fn_name,
@@ -3584,6 +4169,7 @@ function lower.lower_project(plan_entries, asts, options)
                         return_type = ret_ir,
                         doc = mann.doc,
                         loc = mloc,
+                        origin = m_origin,
                     }
                     return
                 end
@@ -3643,6 +4229,20 @@ function lower.lower_project(plan_entries, asts, options)
                         add_brand_rule(fs, b, is_static and "staticGet" or "get", js_name, egress, mloc)
                     end
                     if not count_emitted_decl(project, fs, mloc, 1) then return end
+                    local prop_origin = memo_member_origin(fs, member, is_static and "static_get" or "get",
+                        member_owner.owner_file, member.name_loc or mloc,
+                        function(b)
+                            if member.readonly then b:text("readonly ") end
+                            b:ident(member_owner.ts_name)
+                            b:text(is_static and "." or "#")
+                            b:ident(js_name)
+                            b:text(member.optional and "?: " or ": ")
+                            b:type_node(member.type_ann, 0)
+                        end,
+                        (mann.rename or mann.own) and function(b)
+                            if mann.rename then b:text("renamed via `@titan-rename`") end
+                            if mann.own then b:sep_via(); b:text("uses own-property access via `@titan-own`") end
+                        end or nil)
                     out_list[#out_list + 1] = {
                         op = is_static and "static_get" or "get",
                         titan_name = prop_base,
@@ -3651,6 +4251,7 @@ function lower.lower_project(plan_entries, asts, options)
                         promise_wrapper = pw,
                         doc = mann.doc,
                         loc = mloc,
+                        origin = prop_origin,
                     }
                 end
 
@@ -3678,6 +4279,22 @@ function lower.lower_project(plan_entries, asts, options)
                             add_brand_rule(fs, b, is_static and "staticSet" or "set", js_name, set_pol, mloc)
                         end
                         if not count_emitted_decl(project, fs, mloc, 1) then return end
+                        local set_origin = memo_member_origin(fs, member, is_static and "static_set" or "set",
+                            member_owner.owner_file, member.name_loc or mloc,
+                            function(b)
+                                b:ident(member_owner.ts_name)
+                                b:text(is_static and "." or "#")
+                                b:ident(js_name)
+                                b:text(member.optional and "?: " or ": ")
+                                b:type_node(member.type_ann, 0)
+                            end,
+                            function(b)
+                                b:text("sets `")
+                                b:ident(js_name)
+                                b:text("`")
+                                if mann.rename then b:sep_via(); b:text("renamed via `@titan-rename`") end
+                                if mann.own then b:sep_via(); b:text("uses own-property access via `@titan-own`") end
+                            end)
                         out_list[#out_list + 1] = {
                             op = is_static and "static_set" or "set",
                             titan_name = set_name,
@@ -3685,6 +4302,7 @@ function lower.lower_project(plan_entries, asts, options)
                             value_type = orig_ir,
                             doc = mann.doc,
                             loc = mloc,
+                            origin = set_origin,
                         }
                     end
                 end
@@ -3731,6 +4349,17 @@ function lower.lower_project(plan_entries, asts, options)
                         add_brand_rule(fs, b, is_static and "staticGet" or "get", js_name, egress, mloc)
                     end
                     if not count_emitted_decl(project, fs, mloc, 1) then return end
+                    local g_origin = memo_member_origin(fs, member, is_static and "static_getter" or "getter",
+                        member_owner.owner_file, member.name_loc or mloc,
+                        function(b)
+                            b:ident(member_owner.ts_name)
+                            b:text(is_static and "." or "#")
+                            b:text("get ")
+                            b:ident(js_name)
+                            b:text("(): ")
+                            b:type_node(member.return_type, 0)
+                        end,
+                        mann.rename and function(b) b:text("renamed via `@titan-rename`") end or nil)
                     out_list[#out_list + 1] = {
                         op = is_static and "static_get" or "get",
                         titan_name = fn_name,
@@ -3739,6 +4368,7 @@ function lower.lower_project(plan_entries, asts, options)
                         promise_wrapper = pw,
                         doc = mann.doc,
                         loc = mloc,
+                        origin = g_origin,
                     }
                 end
 
@@ -3774,6 +4404,18 @@ function lower.lower_project(plan_entries, asts, options)
                         add_brand_rule(fs, b, is_static and "staticSet" or "set", js_name, set_pol, mloc)
                     end
                     if not count_emitted_decl(project, fs, mloc, 1) then return end
+                    local s_origin = memo_member_origin(fs, member, is_static and "static_setter" or "setter",
+                        member_owner.owner_file, member.name_loc or mloc,
+                        function(b)
+                            b:ident(member_owner.ts_name)
+                            b:text(is_static and "." or "#")
+                            b:text("set ")
+                            b:ident(js_name)
+                            b:text("(")
+                            b:params({ sp })
+                            b:text(")")
+                        end,
+                        mann.rename and function(b) b:text("renamed via `@titan-rename`") end or nil)
                     out_list[#out_list + 1] = {
                         op = is_static and "static_set" or "set",
                         titan_name = base_snake,
@@ -3781,6 +4423,7 @@ function lower.lower_project(plan_entries, asts, options)
                         value_type = s_type,
                         doc = mann.doc,
                         loc = mloc,
+                        origin = s_origin,
                     }
                 end
             elseif tag == "MethodSig" then
@@ -3838,6 +4481,21 @@ function lower.lower_project(plan_entries, asts, options)
                     add_brand_rule(fs, b, bucket, js_name, egress, mloc)
                 end
                 if not count_emitted_decl(project, fs, mloc, 1) then return end
+                local m_origin = memo_member_origin(fs, member, is_static and "static_method" or "method",
+                    member_owner.owner_file, member.name_loc or mloc,
+                    function(b)
+                        b:ident(member_owner.ts_name)
+                        b:text(is_static and "." or "#")
+                        b:ident(js_name)
+                        b:text("(")
+                        b:params(member.params)
+                        b:text("): ")
+                        if member.return_type then b:type_node(member.return_type, 0) else b:text("void") end
+                    end,
+                    (mann.rename or mann.own) and function(b)
+                        if mann.rename then b:text("renamed via `@titan-rename`") end
+                        if mann.own then b:sep_via(); b:text("uses own-property access via `@titan-own`") end
+                    end or nil)
                 out_list[#out_list + 1] = {
                     op = is_static and (is_async and "static_invoke_async" or "static_invoke")
                         or (is_async and "invoke_async" or "invoke"),
@@ -3848,6 +4506,7 @@ function lower.lower_project(plan_entries, asts, options)
                     is_async = is_async,
                     doc = mann.doc,
                     loc = mloc,
+                    origin = m_origin,
                 }
             end
         end
@@ -3972,6 +4631,15 @@ function lower.lower_project(plan_entries, asts, options)
                                         params_ir = lp,
                                         doc = mann.doc,
                                         loc = mloc,
+                                        origin = build_origin(fs, sym.owner_file, m.name_loc or mloc,
+                                            function(b)
+                                                b:text("new ")
+                                                b:ident(sym.ts_name)
+                                                b:text("(")
+                                                b:params(m.params)
+                                                b:text(")")
+                                            end,
+                                            mann.rename and function(b) b:text("renamed via `@titan-rename`") end or nil),
                                     }
                                 end
                             end
@@ -4033,6 +4701,7 @@ function lower.lower_project(plan_entries, asts, options)
                 brand.emit_brand = is_nominal or is_ctor or brand.anchor_kind == "target" or brand.has_any_rules
 
                 if count_emitted_decl(project, fs, sym.loc, 1 + #upcasts + #downcasts) then
+                    local w_kind = sym.kind == "class" and "class " or "interface "
                     fs.wrappers[#fs.wrappers + 1] = {
                         sym = sym,
                         name = sym.titan_name,
@@ -4045,6 +4714,12 @@ function lower.lower_project(plan_entries, asts, options)
                         upcasts = upcasts,
                         downcasts = downcasts,
                         loc = sym.loc,
+                        origin = build_origin(fs, sym.owner_file, sym.decl.name_loc or sym.loc,
+                            function(b) b:text(w_kind); b:ident(sym.ts_name) end,
+                            ((sym.ann and sym.ann.rename) or is_nominal) and function(b)
+                                if sym.ann and sym.ann.rename then b:text("renamed via `@titan-rename`") end
+                                if is_nominal then b:sep_via(); b:text("nominal brand via `@titan-nominal`") end
+                            end or nil),
                     }
                 end
                 end
@@ -4069,6 +4744,7 @@ function lower.lower_project(plan_entries, asts, options)
                     t_ir = nil
                 end
                 if fn_name and t_ir and declare_in_scope(project, fs, fs.module_scope, fn_name, sym.loc, "root") then
+                    local has_explicit_root = (ann.root ~= nil)
                     local root_spec = ann.root
                     if not root_spec then
                         if sym.ns_import_alias then
@@ -4169,6 +4845,7 @@ function lower.lower_project(plan_entries, asts, options)
                                         promise_wrapper = pw,
                                         doc = ann.doc,
                                         loc = sym.loc,
+                                        origin = make_root_origin(fs, sym, ann, root_spec, has_explicit_root),
                                     }
                                 else
                                     add_generated_binding(fs, bkey, {
@@ -4197,6 +4874,7 @@ function lower.lower_project(plan_entries, asts, options)
                                         promise_wrapper = pw,
                                         doc = ann.doc,
                                         loc = sym.loc,
+                                        origin = make_root_origin(fs, sym, ann, root_spec, has_explicit_root),
                                     }
                                 end
                             end
@@ -4221,6 +4899,7 @@ function lower.lower_project(plan_entries, asts, options)
                                     type_ir = t_ir,
                                     doc = ann.doc,
                                     loc = sym.loc,
+                                    origin = make_root_origin(fs, sym, ann, root_spec, has_explicit_root),
                                 }
                             end
                         end
@@ -4323,6 +5002,27 @@ function lower.lower_project(plan_entries, asts, options)
                                         is_async = is_async,
                                         doc = ann.doc,
                                         loc = sym.loc,
+                                        origin = build_origin(fs, sym.owner_file, sym.decl.name_loc or sym.loc,
+                                            function(b)
+                                                b:text("declare function ")
+                                                b:ident(sym.ts_name)
+                                                b:text("(")
+                                                b:params(sym.decl.params)
+                                                b:text("): ")
+                                                if sym.decl.return_type then b:type_node(sym.decl.return_type, 0) else b:text("void") end
+                                            end,
+                                            function(b)
+                                                if sym.ns_import_spec then
+                                                    b:text("imported from `")
+                                                    b:ident(sym.ns_import_spec)
+                                                    b:text("`")
+                                                else
+                                                    b:text("calls custom binding `")
+                                                    b:ident(binding_key)
+                                                    b:text("`")
+                                                end
+                                                if ann.rename then b:sep_via(); b:text("renamed via `@titan-rename`") end
+                                            end),
                                     }
                                 end
                             end
