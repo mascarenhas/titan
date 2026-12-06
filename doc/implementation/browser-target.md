@@ -75,7 +75,7 @@ The implementation is spread over:
   `titan-browser-node-worker.mjs`, and `titan-browser-page.mjs`; and
 * the Make targets `lua-browser` (`scripts/lua_browser.sh`), `browser-sdk`
   (`scripts/browser_sdk.lua`), and `titan-stdlib-browser-test`, packaged for
-  LuaRocks installations by `titan-browser-0.6.3-1.rockspec`, with the
+  LuaRocks installations by `titan-browser-0.6.4-1.rockspec`, with the
   build-owned [standard-library checks](#the-browser-standard-library) in
   `scripts/browser_stdlib.lua`, its command-line front end
   `scripts/check_browser_stdlib.lua`, and the suite's stream-separating runner
@@ -134,14 +134,14 @@ LPegLabel object comes from `titanc --target browser -c --incremental
 --print-c-objects --c-source ...`, so Make never duplicates the descriptor's
 flags, and the archives go through the descriptor's `llvm-ar`/`llvm-ranlib` and the
 staged member-verification path. The main `titan` rock (`luarocks make
-titan-0.6.3-1.rockspec` / `luarocks install titan`) stays independent of
+titan-0.6.4-1.rockspec` / `luarocks install titan`) stays independent of
 `wasi-sdk` and Binaryen, and `make browser-sdk` works into an empty
 destination. A missing standard provider is an ordinary provider miss with
 source fallback.
 
 For installed prefixes outside a checkout, the companion source rock
-`titan-browser` (`titan-browser-0.6.3-1.rockspec`, depending on `lua ~> 5.5`
-and `titan == 0.6.3`) packages steps (1) and (4)–(6) through LuaRocks' `make`
+`titan-browser` (`titan-browser-0.6.4-1.rockspec`, depending on `lua ~> 5.5`
+and `titan == 0.6.4`) packages steps (1) and (4)–(6) through LuaRocks' `make`
 backend: its build pass runs `lua-browser` and its install pass runs
 `browser-sdk` (selecting `Makefile.win` and `OPENSSL_MODE=system` on Windows so
 `native-source` fetches SQLite without OpenSSL), passing `PREFIX=$(LUA_DIR)`,
@@ -265,7 +265,7 @@ the fork's `install-browser` with the selected tools and flags (the fork's
 configuration stamp rebuilds stale objects in its separate browser object
 directory), and verifies the installed archive again. Corrupt installed files
 are rebuilt from verified build outputs, never blessed by rewriting the record.
-The main `titan` rock (`luarocks make titan-0.6.3-1.rockspec`) and `make browser-sdk` never invoke it; `luarocks install titan-browser` invokes `lua-browser` in its build pass before `browser-sdk` in its install pass.
+The main `titan` rock (`luarocks make titan-0.6.4-1.rockspec`) and `make browser-sdk` never invoke it; `luarocks install titan-browser` invokes `lua-browser` in its build pass before `browser-sdk` in its install pass.
 
 ## Installed paths
 
@@ -382,8 +382,8 @@ byte-identical checkout, and the finished `make browser-sdk` installation:
 
 ```sh
 make browser-semantic-pack PREFIX="$P" ROCKS_TREE="$P" \
-    SOURCE_ROCK="$R/titan-0.6.3-1.src.rock" TITAN_COMMIT="$C" \
-    PACK_OUTPUT="$O/titan-0.6.3-1-browser-semantics.tar.gz"
+    SOURCE_ROCK="$R/titan-0.6.4-1.src.rock" TITAN_COMMIT="$C" \
+    PACK_OUTPUT="$O/titan-0.6.4-1-browser-semantics.tar.gz"
 ```
 
 Use the full 40-hex Titan commit and an existing output directory outside
@@ -4031,7 +4031,7 @@ symlinks and dangling symlinks up to 40 hops on Node and checking the served
 URL prefix on Chromium; escaping fails with `process path escapes --root`).
 Misuse prints `titan-browser-run: <detail>` and the usage to stderr and exits 2;
 `--help` prints the usage and `--version` prints `titan-browser-run: Titan
-0.6.3 browser runner (Node 26+)`, both to stderr with exit 0. `FILE` must be a
+0.6.4 browser runner (Node 26+)`, both to stderr with exit 0. `FILE` must be a
 regular `.mjs` file beneath the root, which defaults to its directory. Stdout
 carries only program bytes; every runner diagnostic goes to stderr. The module
 exports `within(root, path)` and `Monitor` and guards its top-level `main()`

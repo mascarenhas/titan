@@ -270,7 +270,7 @@ export BINARYEN_ROOT=/path/to/binaryen-version_133
 luarocks install titan-browser
 ```
 
-  `titan-browser` depends on the matching `titan` release (`titan == 0.6.3`) and inherits `TITAN_BUILD_PROFILE` (`production` by default; pass `TITAN_BUILD_PROFILE=validation` for a validation prefix). From a Titan source checkout, you can run `make lua-browser PREFIX="$PREFIX"` and `make browser-sdk PREFIX="$PREFIX"` directly (or `make -f Makefile.win lua-browser` and `make -f Makefile.win browser-sdk` on MSYS2 CLANG64). See [Appendix A.1](installation.md#the-browser-lua-and-sdk) for separate `ROCKS_TREE` and uninstall commands.
+  `titan-browser` depends on the matching `titan` release (`titan == 0.6.4`) and inherits `TITAN_BUILD_PROFILE` (`production` by default; pass `TITAN_BUILD_PROFILE=validation` for a validation prefix). From a Titan source checkout, you can run `make lua-browser PREFIX="$PREFIX"` and `make browser-sdk PREFIX="$PREFIX"` directly (or `make -f Makefile.win lua-browser` and `make -f Makefile.win browser-sdk` on MSYS2 CLANG64). See [Appendix A.1](installation.md#the-browser-lua-and-sdk) for separate `ROCKS_TREE` and uninstall commands.
 
 ### Wasm-EH longjmp contract
 

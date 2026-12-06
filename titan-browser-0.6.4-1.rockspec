@@ -1,9 +1,9 @@
 rockspec_format = "3.0"
 package = "titan-browser"
-version = "0.6.3-1"
+version = "0.6.4-1"
 source = {
    url = "git+https://github.com/mascarenhas/titan",
-   tag = "v0.6.3"
+   tag = "v0.6.4"
 }
 description = {
    summary = "The Titan WebAssembly/browser target Lua runtime and SDK",
@@ -22,7 +22,7 @@ description = {
 }
 dependencies = {
    "lua ~> 5.5",
-   "titan == 0.6.3"
+   "titan == 0.6.4"
 }
 build = {
    type = "make",
