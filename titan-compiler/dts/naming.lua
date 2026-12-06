@@ -475,28 +475,4 @@ function naming.new_scope(label)
     }, Scope)
 end
 
--- Pre-reserve all synthesized wrapper methods/statics on a wrapper record scope
--- (Design Rev 4 §2.4 & §3.1).
-function naming.reserve_wrapper_scope(scope, type_loc, opts)
-    scope:reserve("from_handle", type_loc, "wrapper static 'from_handle'")
-    scope:reserve("borrow_handle", type_loc, "wrapper static 'borrow_handle'")
-    scope:reserve("raw_handle", type_loc, "wrapper method 'raw_handle'")
-    scope:reserve("is_owned", type_loc, "wrapper method 'is_owned'")
-    scope:reserve("close", type_loc, "wrapper method 'close'")
-    if opts then
-        if opts.has_constructor then
-            scope:reserve("new", type_loc, "constructor 'new'")
-        end
-        if opts.base_names then
-            for _, base_snake in ipairs(opts.base_names) do
-                scope:reserve("as_" .. base_snake, type_loc, "upcast method 'as_" .. base_snake .. "'")
-                if opts.has_instanceof then
-                    scope:reserve("from_" .. base_snake, type_loc, "downcast static 'from_" .. base_snake .. "'")
-                end
-            end
-        end
-    end
-    return scope
-end
-
 return naming

@@ -754,3 +754,183 @@ describe("dts adversarial O(N) scaling (W2-D1)", function()
         end
     end)
 end)
+
+describe("dts lexer, parser, jsdoc, and naming edge cases", function()
+    it("lexes BOM, triple-slash refs, templates, numbers, escapes, and reports malformed inputs", function()
+        local src = "\xEF\xBB\xBF"
+            .. '/// <reference path="./one.d.ts" />\n'
+            .. "/// <reference path='./two.d.ts' />\n"
+            .. "type T1 = `line1\r\nline2\rline3\n\\`\\z\\${x}`;\n"
+            .. "type T2 = `outer ${`inner ${a + { k: 1 }.k}`}`;\n"
+            .. 'type Esc = "\\b\\f\\v\\0\\x41\\u0041\\u{1F600}\\z\\\ncont\\\r\ncont2";\n'
+            .. "declare const nums: [0x1f, 0b1010, 0o77, 1_000, 1.5e-3, 2.5E+2, 42n];\n"
+        local ast = parse_ok(src, "lex_ok.d.ts")
+        assert.equal(2, #ast.triple_slash)
+        assert.equal("./one.d.ts", ast.triple_slash[1].ref_path)
+        assert.equal("./two.d.ts", ast.triple_slash[2].ref_path)
+
+        local _, e1 = parse_err('type BadEsc = "\\8\\9\\u{xyz}\\u{D800}\\xZZ";')
+        assert.truthy(e1:find("invalid numeric escape", 1, true))
+        assert.truthy(e1:find("malformed Unicode escape", 1, true))
+        assert.truthy(e1:find("UTF%-16 surrogate"))
+
+        local _, e2 = parse_err('type BadNums = [1..2, 1e2e3, 1__2, 0x, 123abc];')
+        assert.truthy(e2:find("malformed number literal", 1, true))
+
+        local _, e3 = parse_err("declare const bad = \\;\n")
+        assert.truthy(e3:find("unexpected character", 1, true))
+
+        local _, e4 = parse_err('type Unterm = "abc\\')
+        assert.truthy(e4:find("Unclosed string", 1, true) or e4:find("incomplete escape", 1, true))
+
+        local deep_ast = parser.parse("deep_t2.d.ts", "type DeepT = `a ${`b ${`c ${`d ${x}`}`}`}`;", { max_nesting_depth = 2 })
+        assert.is_true(#deep_ast.diagnostics > 0)
+        assert.truthy(format_diags(deep_ast.diagnostics):find("template literal nesting depth", 1, true))
+
+        local tok_ast = parser.parse("tok_cap.d.ts", "declare function f(a: number, b: number, c: number): void;", { max_tokens = 6 })
+        assert.is_true(#tok_ast.diagnostics > 0)
+        assert.truthy(format_diags(tok_ast.diagnostics):find("token count exceeds limit", 1, true))
+    end)
+
+    it("parses ambient initializers, imports/exports, advanced types, enums, and recovers from syntax errors", function()
+        local ambient = [[
+            import Def1, * as NS from "pkg-a";
+            import Def2, { type Alpha, Beta as Gamma } from "pkg-b";
+            import Req = require("pkg-c");
+            import Alias = NS.Sub;
+            export = Alias;
+            export as namespace GlobalNS;
+            export type { Alpha, type Beta as Beta2 } from "pkg-b";
+            export type * as AllB from "pkg-b";
+            export { Def1, Def2 as D2 };
+            declare const expr = 1 + 2 * (3 - 4) + fn(a, b) + [1, 2] + { k: 1 } + `t ${y}`;
+            declare function withDefaults(public a: number = 1 + (2), { x, y }: Opts, [p, q]: Pair): void;
+            type EmptyTup = [];
+            type OptTup = [string, number?];
+            type GenFn = <T>(x: T) => T;
+            type InlineImp = import("three").Vector3<number>;
+            type PrefixTypes = readonly (keyof typeof NS.Sub)[];
+            type MappedMod<T> = { -readonly [K in keyof T]+?: T[K] };
+            declare enum ComputedFlags { A = 1 << 2, B = A | 1 }
+            interface Complex {
+                [key: string]: number;
+                [Symbol.iterator](): void;
+                (x: number): string;
+                new (x: number): Complex;
+                readonly flag?: boolean;
+                check(x: unknown): asserts x is string;
+                isStr(x: unknown): x is string;
+            }
+        ]]
+        local ast = parse_ok(ambient, "ambient.d.ts")
+        assert.is_true(#ast.decls >= 15)
+
+        local bad_src = [[
+            type NonMappedObj = { +foo: number; };
+            interface BadMembers {
+                a: ;
+                b(x: number y: string): void;
+                c(123): void;
+                d: [string number];
+                e: Foo<number string;
+                ok(): number;
+            }
+            enum BadEnum { 123, X = 1 Y = 2 }
+            export { A B };
+            declare function 999(): void;
+            interface Recovered { ping(): void; }
+        ]]
+        local bad_ast, bad_msg = parse_err(bad_src, "recover.d.ts")
+        assert.is_true(#bad_ast.diagnostics >= 4, bad_msg)
+        assert.is_not_nil(find_decl(bad_ast, "InterfaceDecl", "Recovered"))
+
+        local deep_src = "type D = " .. string.rep("Box<", 8) .. "number" .. string.rep(">", 8) .. ";"
+        local deep_ast = parser.parse("deep.d.ts", deep_src, { max_nesting_depth = 3 })
+        assert.is_true(#deep_ast.diagnostics > 0)
+        assert.truthy(format_diags(deep_ast.diagnostics):find("nesting depth exceeds limit", 1, true))
+
+        local deep_params = "declare function f(a: " .. string.rep("(", 6) .. "x: number) => void" .. string.rep(")", 5) .. "): void;"
+        local deep_p_ast = parser.parse("deep_p.d.ts", deep_params, { max_nesting_depth = 3 })
+        assert.is_true(#deep_p_ast.diagnostics > 0)
+
+        local cap_ast = parser.parse("node_cap.d.ts", ambient, { max_ast_nodes = 12 })
+        assert.is_true(#cap_ast.diagnostics > 0)
+        assert.truthy(format_diags(cap_ast.diagnostics):find("AST node count exceeds limit", 1, true))
+    end)
+
+    it("parses JSDoc @param/@returns braced types, optional defaults, inline tags, CRLF, and lone @", function()
+        local raw = "/**\r\n"
+            .. " * Summary with trailing space   \r\n"
+            .. " * Lead prose @titan-rename renamed_fn\r\n"
+            .. " * @ lone at sign stays prose\r\n"
+            .. ' * @titan-module "my-pkg"\r\n'
+            .. " * @param {number} count - number of items\r\n"
+            .. " * @param {{ a: number, b: { c: string } }} [opts=default] - nested config\r\n"
+            .. " * @param [] empty bracket ignored\r\n"
+            .. " * @returns {{ ok: boolean }} outcome object\r\n"
+            .. " */"
+        local doc = jsdoc.parse(raw, { file = "doc.d.ts", line = 1, col = 1 })
+        assert.equal("Summary with trailing space", doc.summary)
+        assert.equal("number of items", doc.param_docs.count)
+        assert.equal("nested config", doc.param_docs.opts)
+        assert.equal("outcome object", doc.return_doc)
+        local saw_rename, saw_mod = false, false
+        for _, tag in ipairs(doc.tags) do
+            if tag.name == "titan-rename" and tag.value == "renamed_fn" then saw_rename = true end
+            if tag.name == "titan-module" and tag.value == '"my-pkg"' then saw_mod = true end
+        end
+        assert.is_true(saw_rename)
+        assert.is_true(saw_mod)
+        assert.equal(0, #doc.diagnostics)
+        local empty_doc = jsdoc.parse("/*", nil)
+        assert.equal("", empty_doc.summary)
+    end)
+
+    it("validates naming edge cases, parameter collisions, bare specifiers, and Scope guards", function()
+        assert.is_false(naming.is_valid_ident("bad-ident"))
+        local s_empty, e_empty = naming.to_snake_case("")
+        assert.is_nil(s_empty); assert.truthy(e_empty:find("empty", 1, true))
+        local stats = {}
+        local s_under, e_under = naming.to_snake_case("___", stats)
+        assert.equal("___", s_under); assert.is_nil(e_under); assert.is_true((stats.naming_steps or 0) >= 3)
+        local s_bad, e_bad = naming.to_snake_case("foo!bar", stats)
+        assert.is_nil(s_bad); assert.truthy(e_bad:find("not a valid ASCII", 1, true))
+        local s_dol, e_dol = naming.to_snake_case("foo$bar", stats)
+        assert.is_nil(s_dol); assert.truthy(e_dol:find("contains '$'", 1, true))
+        local s_digit, e_digit = naming.to_snake_case("123abc", stats)
+        assert.is_nil(s_digit); assert.truthy(e_digit:find("start with a digit", 1, true))
+
+        local ok_r1, er1 = naming.validate_rename("")
+        assert.is_false(ok_r1); assert.truthy(er1:find("Titan identifier", 1, true))
+        local ok_r2, er2 = naming.validate_rename("integer", true)
+        assert.is_false(ok_r2); assert.truthy(er2:find("primitive type name", 1, true))
+
+        local ok_b1 = naming.is_valid_bare_specifier("")
+        assert.is_false(ok_b1)
+        local ok_b2, eb2 = naming.is_valid_bare_specifier("pkg name")
+        assert.is_false(ok_b2); assert.truthy(eb2:find("whitespace", 1, true))
+        local ok_b3, eb3 = naming.is_valid_bare_specifier("pkg!bad")
+        assert.is_false(ok_b3); assert.truthy(eb3:find("unsupported character", 1, true))
+        local ok_b4, eb4 = naming.is_valid_bare_specifier("@onlyscope")
+        assert.is_false(ok_b4); assert.truthy(eb4:find("both '@scope' and package name", 1, true))
+
+        local used = { end_ = true, dup = true }
+        local p1 = naming.escape_param("end", used, false)
+        assert.equal("end_param", p1)
+        used["end_param"] = true
+        local p2, ep2 = naming.escape_param("end", false, used)
+        assert.is_nil(p2); assert.truthy(ep2:find("collides", 1, true))
+        local p3, ep3 = naming.escape_param("dup", false, used)
+        assert.is_nil(p3); assert.truthy(ep3:find("duplicate parameter", 1, true))
+        local p4 = naming.escape_param("__dts_x", false, {})
+        assert.equal("p___dts_x", p4)
+        local p5, ep5 = naming.escape_param("bad!p", false, {})
+        assert.is_nil(p5); assert.truthy(ep5:find("not a valid ASCII", 1, true))
+
+        local scope = naming.new_scope("test")
+        assert.is_nil(scope:get("missing"))
+        local ok_d, ed = scope:declare("__dts_bad", { file = "a.d.ts", line = 1, col = 1 }, "fn")
+        assert.is_false(ok_d)
+        assert.truthy(ed.message:find("reserved '__dts_' prefix", 1, true))
+    end)
+end)

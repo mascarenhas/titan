@@ -1735,6 +1735,95 @@ end
         assert.same({ path = "api.d.ts", line = 8, col = 5, end_col = 12 }, h_field.origin)
     end)
 
+    it("renders module members, generic types/functions, interfaces, variadics, and warm cached hovers", function()
+        local opened, why = open(); if not opened then pending(why); return end
+        local LIB_SRC = [[
+--- Reusable library module.
+-- Holds records, unions, interfaces, aliases, constants, and generic helpers.
+
+--- Generic box container.
+record Box<|T|>
+    item: T
+end
+
+function Box.make(item: T): Box<|T|>
+    return { item = item }
+end
+
+--- Printable interface.
+interface Printable
+    label: string
+    function format(prefix: string): string
+end
+
+--- Result union.
+union Outcome<|T|>
+    Ok(T)
+    Err(msg: string)
+end
+
+type Label = string
+
+const VERSION: integer = 7
+
+function pick<|T|>(first: T, ...: T): (T, ...: T)
+    return first
+end
+]]
+        local MAIN_SRC = [[
+local lib = import "lib"
+
+local function use_all(p: lib.Printable, b: lib.Box<|integer|>, o: lib.Outcome<|integer|>): string
+    local v = lib.pick<|integer|>(b.item, lib.VERSION)
+    local _ = o
+    return p:format(lib.Box<|string|>.make("x").item) .. tostring(v)
+end
+
+function main(_args: {string}): integer
+    local _ = use_all
+    return 0
+end
+]]
+        -- Use string.format instead of tostring so the module checks cleanly with 0 diagnostics.
+        MAIN_SRC = MAIN_SRC:gsub('local lib = import "lib"', 'local lib = import "lib"\nlocal strings = import "string"')
+            :gsub("tostring%(v%)", 'strings.format("%%%%d", v)')
+        local project = { ["lib.titan"] = LIB_SRC, ["main.titan"] = MAIN_SRC }
+        assert.same({}, service:check(project))
+
+        -- 1. Module identifier hover lists record, union, interface, alias, const, and generic function.
+        local h_mod = service:hover(project, { path = "main.titan", offset = MAIN_SRC:find("lib.pick", 1, true) + 1 })
+        assert.is_table(h_mod)
+        assert.equal("module lib", h_mod.signature)
+        assert.is_table(h_mod.sections)
+        assert.equal("Members", h_mod.sections[1].heading)
+        local mod_text = table.concat(h_mod.sections[1].lines, "\n")
+        assert.truthy(mod_text:find("record Box<|T|>", 1, true), mod_text)
+        assert.truthy(mod_text:find("union Outcome<|T|>", 1, true), mod_text)
+        assert.truthy(mod_text:find("interface Printable", 1, true), mod_text)
+        assert.truthy(mod_text:find("const VERSION: integer", 1, true), mod_text)
+        assert.truthy(mod_text:find("lib.pick<|T|>(", 1, true), mod_text)
+
+        -- 2. Interface hover lists Fields + Methods.
+        local h_iface = service:hover(project, { path = "main.titan", offset = MAIN_SRC:find("lib.Printable", 1, true) + 5 })
+        assert.is_table(h_iface)
+        assert.equal("interface lib.Printable", h_iface.signature)
+        local iface_heads = {}
+        for _, sec in ipairs(h_iface.sections or {}) do iface_heads[sec.heading] = sec.lines end
+        assert.is_table(iface_heads.Fields)
+        assert.is_table(iface_heads.Methods)
+
+        -- 3. Generic variadic / flexible-return function hover & local declaration hover.
+        local h_pick = service:hover(project, { path = "lib.titan", offset = LIB_SRC:find("function pick", 1, true) + 10 })
+        assert.is_table(h_pick)
+        assert.truthy(h_pick.signature:find("pick<|T|>(", 1, true), h_pick.signature)
+        assert.truthy(h_pick.signature:find("...: T", 1, true), h_pick.signature)
+
+        -- 4. Second hover on an unchanged module hits warm cache cleanly and exercises snapshot reuse.
+        local h_warm = service:hover(project, { path = "main.titan", offset = MAIN_SRC:find("p:format", 1, true) + 3 })
+        assert.is_table(h_warm)
+        assert.truthy(h_warm.signature:find("format(prefix: string): string", 1, true), h_warm.signature)
+    end)
+
 end)
 
 -- The titanc.wasm request handler over a stand-in service: framing, JSON

@@ -2846,3 +2846,316 @@ declare function ping(n: TitanInt): TitanInt;
         assert.truthy(utf8_titan:find('"' .. string.rep("c", 28) .. "\xE6\xBC\xA2" .. '..."', 1, true))
     end)
 end)
+
+describe("dts planner, lowering diagnostics, and full-matrix Titan/JS emission coverage", function()
+    local emit_js = require "titan-compiler.dts.emit_js"
+    local emit_titan = require "titan-compiler.dts.emit_titan"
+
+    it("validates output_paths_for, plan_project, compile_project inputs, collisions, and byte budgets", function()
+        local bad_paths = { "", "a\0b.d.ts", "a\\b.d.ts", "/abs.d.ts", "dir//a.d.ts", "dir/.d.ts", "foo.browser.d.ts", "123bad.d.ts", "titan.d.ts" }
+        for _, bp in ipairs(bad_paths) do
+            local info, err = dts.output_paths_for(bp)
+            assert.is_nil(info, "expected rejection for " .. bp)
+            assert.is_string(err)
+        end
+
+        local p_bad = dts.plan_project("not-a-table")
+        assert.is_true(#p_bad.diagnostics > 0)
+        local p_bad_entry = dts.plan_project({ "not-a-table" }, nil, { combined_bindings = "/bad/path.mjs" })
+        assert.is_true(#p_bad_entry.diagnostics >= 2)
+
+        -- Folder-main collision with existing flat Titan file and existing directory contributor
+        local p_fold = dts.plan_project(
+            { { path = "sub/sub.d.ts", source = "declare function f(): void;" } },
+            {
+                ["sub.titan"] = "user",
+                ["sub/helper.titan"] = "user",
+            },
+            { combined_bindings = "gen/all.bindings.mjs" }
+        )
+        local p_fold_msg = format_diags(p_fold.diagnostics)
+        assert.truthy(p_fold_msg:find("folder", 1, true), p_fold_msg)
+
+        local c_bad1 = dts.compile_project("not-a-table")
+        assert.is_true(#c_bad1.diagnostics > 0)
+        local c_bad2 = dts.compile_project({
+            "not-a-table",
+            { path = "nonstr.d.ts", source = 42 },
+            { path = "big.d.ts", source = string.rep(" ", 128) },
+        }, nil, { max_file_bytes = 64 })
+        local c_bad2_msg = format_diags(c_bad2.diagnostics)
+        assert.truthy(c_bad2_msg:find("must be a table", 1, true))
+        assert.truthy(c_bad2_msg:find("must be a string", 1, true))
+        assert.truthy(c_bad2_msg:find("exceeds maximum size", 1, true))
+
+        local c_proj_cap = dts.compile_project({
+            { path = "a.d.ts", source = "declare function a(): void;" },
+            { path = "b.d.ts", source = "declare function b(): void;" },
+        }, nil, { max_project_bytes = 40 })
+        assert.truthy(format_diags(c_proj_cap.diagnostics):find("aggregate .d.ts project size", 1, true))
+
+        -- Combined bindings budget overflow
+        local c_comb = dts.compile_project({
+            { path = "a.d.ts", source = "declare function a(): void;" },
+            { path = "b.d.ts", source = "declare function b(): void;" },
+        }, nil, { combined_bindings = "all.bindings.mjs", max_output_bytes = 1200 })
+        assert.is_true(#c_comb.diagnostics > 0)
+
+        -- Output sink direct edge cases (single-stream finish, remaining, escape overflow)
+        local sink = dts.new_output_sink(10)
+        local tx = sink:begin_file()
+        assert.equal(10, tx:remaining())
+        local s1 = tx:stream()
+        assert.is_true(s1:write("abc"))
+        assert.is_false(s1:write_escaped(string.rep('"', 8), emit_js.js_string_len, emit_js.js_string))
+        assert.is_nil(tx:finish(s1))
+
+        local sink2 = dts.new_output_sink(64)
+        local tx2 = sink2:begin_file()
+        local s2 = tx2:stream()
+        assert.is_true(s2:write("ok"))
+        assert.equal("ok", tx2:finish(s2))
+    end)
+
+    it("diagnoses malformed @titan-* annotations, invalid roots/paths/signals, and unsupported return/param types", function()
+        local cases = {
+            { "/** @titan-rename */\ndeclare function f(): void;", "@titan-rename" },
+            { "/** @titan-rename a b */\ndeclare function f(): void;", "@titan-rename" },
+            { "/** @titan-sync */\ndeclare function f(): void;", "@titan-sync" },
+            { "/** @titan-sync extra */\ntype Cb = (x: number) => void;", "@titan-sync" },
+            { "/** @titan-async-callback */\ninterface Foo { x: number; }", "@titan-async-callback" },
+            { "/** @titan-async-callback extra */\ntype Cb = (x: number) => void;", "@titan-async-callback" },
+            { "/** @titan-retained */\ninterface Foo { x: number; }", "@titan-retained" },
+            { "/** @titan-retained extra */\ndeclare function f(): Promise<void>;", "@titan-retained" },
+            { "/** @titan-signal */\ninterface Foo { x: number; }", "@titan-signal" },
+            { "/** @titan-signal a b c */\ndeclare function f(a: number): Promise<void>;", "@titan-signal" },
+            { "/** @titan-signal a __proto__ */\ndeclare function f(a: number): Promise<void>;", "forbidden" },
+            { "/** @titan-root */\ndeclare const r: Foo;\ninterface Foo { x(): void; }", "@titan-root" },
+            { "/** @titan-root .bad */\ndeclare const r: Foo;\ninterface Foo { x(): void; }", "dot placement" },
+            { "/** @titan-root a!b */\ndeclare const r: Foo;\ninterface Foo { x(): void; }", "plain ASCII identifier" },
+            { "/** @titan-root globalThis.a.b.c.d.e.f.g.h.i.j */\ndeclare const r: Foo;\ninterface Foo { x(): void; }", "exceeds maximum depth" },
+            { "/** @titan-root globalThis */\ndeclare const r: Foo;\ninterface Foo { x(): void; }", "globalThis" },
+            { "/** @titan-root roots */\ndeclare const r: Foo;\ninterface Foo { x(): void; }", "requires a property segment" },
+            { "/** @titan-root UnknownHead.x */\ndeclare const r: Foo;\ninterface Foo { x(): void; }", "must be 'roots'" },
+            { "declare class Foo { /** @titan-path call a.b */ constructor(); }", "@titan-path" },
+            { "declare function f(): Promise<string> | null;", "nullable Promise" },
+            { "/** @titan-options */ interface Opts { a?: number; }\ndeclare function f(): Opts;", "outbound-only" },
+            { "/** @titan-sync */ type Cb = () => void;\ndeclare function f(): Cb;", "callback" },
+            { "type RestCb = (...xs: number[]) => void;\ndeclare function f(/** @titan-sync */ cb: RestCb): void;", "rest parameter" },
+            { "interface Foo { m(x: number, this: Foo): void; }", "'this' parameter" },
+            { "declare enum EmptyEnum {}", "no members" },
+            { "declare enum CompEnum { A = 1 << 2 }", "computed" },
+        }
+        for idx, tc in ipairs(cases) do
+            local _, msg = compile_err("diag_" .. tostring(idx) .. ".d.ts", tc[1])
+            assert.truthy(msg:find(tc[2], 1, true),
+                "case " .. tostring(idx) .. " expected '" .. tc[2] .. "' in:\n" .. msg)
+        end
+    end)
+
+    it("escapes all JS/Titan special characters and emits full callback/options/import/policy matrices", function()
+        -- Cover every escape branch in emit_js.js_string / js_string_len / js_comment_line / emit_titan.titan_string
+        local tricky = '\\"\n\r\t\b\f<>/\xE2\x80\xA8\xE2\x80\xA9\x01\x7f\0ok'
+        local js_s = emit_js.js_string(tricky)
+        assert.equal(emit_js.js_string_len(tricky), #js_s)
+        assert.truthy(js_s:find("\\u003c", 1, true))
+        assert.truthy(js_s:find("\\u2028", 1, true))
+        assert.truthy(js_s:find("\\u2029", 1, true))
+        assert.truthy(js_s:find("\\u0001", 1, true))
+        local js_c = emit_js.js_comment_line("a\nb\rc<d>e\xE2\x80\xA8\xE2\x80\xA9\0")
+        assert.equal(emit_js.js_comment_line_len("a\nb\rc<d>e\xE2\x80\xA8\xE2\x80\xA9\0"), #js_c)
+        local ti_s = emit_titan.titan_string(tricky)
+        assert.equal(emit_titan.titan_string_len(tricky), #ti_s)
+
+        -- Rich .d.ts exercising options (empty + bigint/int/bool/float/string/bytes/nested/wrapper/optional),
+        -- import * as Lib constructors/prototypes/target/dotted fn, construct policies, awaitPolicy,
+        -- createOwn/accessor/signalProp, and full sync + async callback parameter/return matrices.
+        local full_src = [[
+import * as Lib from "my-lib";
+
+/** @titan-options */
+interface EmptyOpts {}
+
+/** @titan-options */
+interface InnerOpts {
+    tag?: string;
+}
+
+/** @titan-options */
+interface FullOpts {
+    flag: boolean;
+    count: TitanInt;
+    big: bigint;
+    ratio: number;
+    label: string;
+    raw: Uint8Array;
+    nested?: InnerOpts;
+    item?: Widget;
+    abortCtrl?: AbortSignal;
+}
+
+type Mode = "fast" | "slow";
+
+/**
+ * Rich widget wrapper.
+ * Second paragraph with CRLF-safe prose.
+ */
+/** @titan-root Lib.Widget */
+declare class Widget {
+    /**
+     * Construct widget with options.
+     * @param opts configuration bag
+     */
+    constructor(opts: FullOpts, empty: EmptyOpts);
+    /** @titan-own @titan-accessor */
+    value: number;
+    /** @titan-own */
+    extra: string;
+    /** @titan-signal opts abortCtrl */
+    load(opts: FullOpts, mode?: Mode): Promise<Widget>;
+    /** @titan-caps await */
+    readonly ready: Promise<Widget>;
+    getOptMode(): Mode | null;
+    /** @titan-opaque */
+    getOptOpaque(): unknown | null;
+    midOpt(a: number, b?: string, c?: TitanInt): void;
+    /**
+     * Full sync callback matrix.
+     * @param cb callback invoked synchronously
+     * @returns result value
+     */
+    onAllSync(
+        /** @titan-sync */
+        cb: (
+            b: boolean, ob: boolean | null,
+            i: TitanInt, oi: TitanInt | null,
+            n: number, on: number | null,
+            s: string, os: string | null,
+            u: Uint8Array, ou: Uint8Array | null,
+            w: Widget, ow: Widget | null,
+            m: Mode, om: Mode | null
+        ) => Widget | null
+    ): void;
+    onRetInt(/** @titan-sync */ cb: () => TitanInt | null): void;
+}
+
+/** @titan-root Lib.Sub.engine */
+declare const subEngine: Widget;
+
+declare function runAsyncAll(
+    /** @titan-async-callback */
+    cb: (w: Widget | null, m: Mode | null, i: TitanInt | null, b: boolean | null) => string | null
+): Promise<void>;
+]]
+        local res, titan_src, js_src = compile_ok("full_matrix.d.ts", full_src)
+        assert.truthy(titan_src:find("EmptyOpts:to_browser_options", 1, true))
+        assert.truthy(titan_src:find("__dts_bag:set_integer(", 1, true))
+        assert.truthy(titan_src:find("expect_opt_boolean", 1, true))
+        assert.truthy(titan_src:find("expect_opt_handle", 1, true))
+        assert.truthy(titan_src:find("expect_opt_string", 1, true))
+        assert.truthy(js_src:find("signalProp:", 1, true))
+        assert.truthy(js_src:find("createOwn: true", 1, true))
+        assert.truthy(js_src:find("accessor: true", 1, true))
+        assert.truthy(js_src:find("__dts_resolveImport", 1, true))
+        assert.truthy(js_src:find("awaitPolicy:", 1, true))
+        assert.is_table(res.bindings)
+    end)
+
+    it("validates remaining annotation conflicts, unsupported TS types, options/member rules, and enum/this types", function()
+        -- Valid numeric enum, string enum, `this` return type, and Uint8Array/Function handle forms
+        local valid_src = [[
+declare enum NumKind { Zero = 0, One = 1 }
+declare enum StrKind { A = "a", B = "b" }
+declare class Chain {
+    setKind(n: NumKind, s: StrKind): this;
+    getNum(): NumKind;
+    getStr(): StrKind;
+    /** @titan-caps bufferRead */
+    getBuf(): Uint8Array;
+}
+]]
+        local _, valid_ti = compile_ok("valid_enums_this.d.ts", valid_src)
+        assert.truthy(valid_ti:find("function Chain:set_kind", 1, true))
+
+        local diag_cases = {
+            -- Annotation duplicates, arguments, placements, and conflicts
+            { "/** @titan-signal a\n * @titan-signal b */\ndeclare function f(a: number): Promise<void>;", "duplicate @titan-signal" },
+            { "/** @titan-caps */\ndeclare function f(): void;", "@titan-caps requires" },
+            { "/** @titan-param-caps x nope */\ndeclare function f(x: number): void;", "unknown or disallowed capability" },
+            { "/** @titan-opaque extra */\ndeclare function f(): unknown;", "@titan-opaque takes no arguments" },
+            { "/** @titan-accepts-opaque extra */\ndeclare function f(x: unknown): void;", "@titan-accepts-opaque takes no arguments" },
+            { "/** @titan-callable-return extra */\ndeclare function f(): unknown;", "@titan-callable-return takes no arguments" },
+            { "/** @titan-own */\ndeclare function f(): void;", "@titan-own is only valid" },
+            { "declare class C { /** @titan-own extra */ x: number; }", "@titan-own takes no arguments" },
+            { "/** @titan-accessor */\ndeclare function f(): void;", "@titan-accessor is only valid" },
+            { "declare class C { /** @titan-accessor extra */ x: number; }", "@titan-accessor takes no arguments" },
+            { "/** @titan-nominal */\ndeclare class C {}", "@titan-nominal is only valid" },
+            { "/** @titan-nominal extra */\ninterface C { x(): void; }", "@titan-nominal takes no arguments" },
+            { "/** @titan-options */\ndeclare class C {}", "@titan-options is only valid" },
+            { "/** @titan-options extra */\ninterface C { x?: number; }", "@titan-options takes no arguments" },
+            { "declare class C { /** @titan-path get a.b\n * @titan-path get a.c */ m(): number; }", "duplicate @titan-path" },
+            { "declare class C { /** @titan-path get a.b.c */ m(): number; }", "exact 1-hop path" },
+            { "declare class C { /** @titan-path get __proto__.x */ m(): number; }", "forbidden property name" },
+            { "/** @titan-root globalThis.a */\ndeclare function f(): void;", "@titan-root is only valid" },
+            { "/** @titan-root globalThis.a\n * @titan-root globalThis.b */\ndeclare const r: C;\ninterface C { x(): void; }", "duplicate @titan-root" },
+            { "/** @titan-binding k */\ninterface C { x(): void; }", "@titan-binding is only valid" },
+            { "/** @titan-binding a\n * @titan-binding b */\ndeclare function f(): void;", "duplicate @titan-binding" },
+            { "/** @titan-binding */\ndeclare function f(): void;", "@titan-binding requires" },
+            { "/** @titan-module my-pkg */\ninterface C { x(): void; }", "@titan-module is only valid" },
+            { "/** @titan-module a\n * @titan-module b */\ndeclare namespace NS { function f(): void; }", "duplicate @titan-module" },
+            { "/** @titan-nominal @titan-options */\ninterface C { x?: number; }", "cannot be combined" },
+            { "/** @titan-sync @titan-async-callback */\ntype Cb = () => void;\ndeclare function f(cb: Cb): void;", "cannot be combined" },
+            -- Unsupported TS types & callback rules
+            { "declare function f(): this;", "'this' type is only valid" },
+            { "declare function f(x: symbol): void;", "not supported without" },
+            { "declare function f(x: TitanInt<number>): void;", "TitanInt does not accept" },
+            { "declare function f(): Promise<number, string>;", "Promise<T> requires exactly 1" },
+            { "interface Box<T> { x(): void; }\ndeclare function f(x: Box<number>): void;", "generic type instantiation" },
+            { 'declare enum Mix { A = 1, B = "b" }\ndeclare function f(x: Mix): void;', "mixed string/numeric enum" },
+            { "declare const Val: number;\ndeclare function f(x: Val): void;", "unknown type" },
+            { "declare function f(x: readonly number[]): void;", "'readonly T[]' is not supported" },
+            { "interface A { x: number; }\ndeclare function f(x: A['x']): void;", "indexed access type" },
+            { "interface A { a(): void; } interface B { b(): void; }\ndeclare function f(x: A & B): void;", "intersection type" },
+            { "declare function f(x: { a: number }): void;", "inline object type literal" },
+            { "declare function f(x: unknown): x is string;", "type predicate" },
+            { "declare function f(/** @titan-sync */ cb: <T>(x: T) => void): void;", "generic callback" },
+            { "declare function f(/** @titan-sync */ cb: new () => void): void;", "constructor function type" },
+            { "declare function f(/** @titan-sync */ cb: (this: unknown, x: number) => void): void;", "'this' parameter in callback" },
+            { "declare function f(/** @titan-sync */ cb: (x) => void): void;", "explicit type annotation" },
+            { "declare function f(/** @titan-sync */ cb: (x?: number, y: number) => void): void;", "cannot follow an optional" },
+            { "declare function f(/** @titan-sync */ cb: () => number | undefined): void;", "callback return type cannot include 'undefined'" },
+            -- Params & options interface rules
+            { "/** @titan-param-caps x bufferRead */\ndeclare function f(x: number): void;", "requires a browser handle type" },
+            { "/** @titan-param-caps x bufferRead */\ndeclare function f(x: Uint8Array | null): void;", "required, non-nullable handle" },
+            { "/** @titan-param-caps missing bufferRead */\ndeclare function f(x: number): void;", "references unknown parameter" },
+            { "/** @titan-signal missing */\ndeclare function f(x: number): Promise<void>;", "references unknown parameter" },
+            { "/** @titan-signal x */\ndeclare function f(x: number): Promise<void>;", "must be an options bag" },
+            { "/** @titan-options */\ninterface BadOpt { run(): void; }", "can only contain non-static property fields" },
+            { "/** @titan-options */\ninterface BadOpt { __proto__?: number; }", "forbidden" },
+            { "/** @titan-options */\ninterface BadOpt { a?; }", "explicit type annotation" },
+            { "/** @titan-options */\ninterface CycA { b?: CycB; }\n/** @titan-options */\ninterface CycB { a?: CycA; }", "circular nesting" },
+            -- Wrapper member rules
+            { "declare class Sub { x: number; }\ndeclare class C { sub: Sub; /** @titan-path get sub.x */ static g(): number; }", "not supported on static" },
+            { "declare class C { sub: number; /** @titan-path get sub.x */ g(): number; }", "must resolve to a non-nullable wrapper" },
+            { "declare class Sub { x: number; }\ndeclare class C { sub: Sub; /** @titan-path get sub.missing */ g(): number; }", "not found" },
+            { "declare class Sub { x: number; }\ndeclare class C { sub: Sub; /** @titan-path get sub.x */ g(a: number): number; }", "must take 0 parameters" },
+            { "declare class Sub { readonly x: number; }\ndeclare class C { sub: Sub; /** @titan-path set sub.x */ s(v: number): void; }", "readonly property" },
+            { "declare class Sub { x: number; }\ndeclare class C { sub: Sub; /** @titan-path set sub.x */ s(v: number): number; }", "must return void" },
+            { "declare class Sub { run(): void; }\ndeclare class C { sub: Sub; /** @titan-path call sub.run */ prop: number; }", "only valid on methods" },
+            { "declare class C { untyped; }", "explicit type annotation" },
+            { "declare class C { readonly p: Promise<number>; }", "requires /** @titan-caps await */" },
+            { "declare class C { /** @titan-caps await */ p: Promise<number>; }", "mutable Promise property" },
+            { "declare class C { get g(); }", "explicit return type" },
+            { "declare class C { get p(): Promise<number>; }", "requires /** @titan-caps await */" },
+            { "declare class C { set s(v); }", "explicit type annotation" },
+            { "declare class C { set s(v: number | undefined); }", "includes 'undefined'" },
+            { "declare class C { gen<T>(x: T): T; }", "generic method" },
+            { "declare class C { /** @titan-retained */ syncM(): number; }", "Promise-returning" },
+        }
+        for idx, tc in ipairs(diag_cases) do
+            local _, msg = compile_err("lower_diag_" .. tostring(idx) .. ".d.ts", tc[1])
+            assert.truthy(msg:find(tc[2], 1, true),
+                "lower_diag_" .. tostring(idx) .. " expected '" .. tc[2] .. "' in:\n" .. msg)
+        end
+    end)
+end)

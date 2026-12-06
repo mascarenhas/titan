@@ -1081,7 +1081,7 @@ function codeunaryop(ctx, node, iscondition)
                 CT = coder._render_c_declaration(etype.pointee, ""),
             })
         else
-            return estats, "tsslen(" .. ecode .. ")"
+            return estats, "((lua_Integer)tsslen(" .. ecode .. "))"
         end
     elseif op == "-" and node.exp._type._tag == "Type.Integer" then
         -- Integer negation wraps two's-complement like Lua (intop(-,0,x));
