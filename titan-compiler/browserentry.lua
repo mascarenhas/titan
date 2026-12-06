@@ -262,7 +262,9 @@ int titan_browser_release_callable(uint32_t state, uint32_t slot, uint32_t gener
     return $RELEASE_FN ? $RELEASE_FN(state, slot, generation) : TITAN_BROWSER_STATE;
 }
 
-/* C-callable synchronous callback entries for authored C in the image. */
+/* Synchronous callback entry, exported for both JS BrowserSyncCallback wrappers
+   and authored C in the image (never wrapped in WebAssembly.promising). */
+TITAN_WASM_EXPORT("titan_browser_call_sync")
 int titan_browser_call_sync(const titan_browser_identity *callable, uint32_t argc,
         const titan_browser_value *args, titan_browser_sync_result *result) {
     if ($CALL_SYNC_FN) return $CALL_SYNC_FN(callable, argc, args, result);

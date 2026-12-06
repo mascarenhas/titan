@@ -102,6 +102,12 @@ return {
             provider = "titan-wasm-factory.mjs", reason = "wraps a pinned Titan callable for JavaScript" },
         { "entry", "env", "titan_browser_host_callable_closed", "(i32,i32,i32)->(i32)",
             provider = "titan-wasm-factory.mjs", reason = "invalidates a released callable wrapper" },
+        { "entry", "env", "titan_browser_host_op", "(i32,i32,i32,i32,i32,i32,i32,i32,i32,i32,i32)->()",
+            provider = "titan-wasm-factory.mjs", reason = "capability-attenuated synchronous reflection on a JavaScript handle" },
+        { "entry", "env", "titan_browser_host_bytes_sink", "(i32,i32,i32,i32,i32,i32,i32,i32,i32,i32,i32)->()",
+            provider = "titan-wasm-factory.mjs", reason = "retained TypedArray operations and zero-copy leaf browser sinks" },
+        { "entry", "env", "titan_browser_host_sync_callable_close", "(i32,i32,i32)->()",
+            provider = "titan-wasm-factory.mjs", reason = "synchronously invalidates a closed BrowserSyncCallback JS wrapper" },
         -- Titan's trace capture.
         { "entry", "env", "titan_browser_trace_capture", "(i32,i32)->(i32)",
             provider = "titan-wasm-factory.mjs", reason = "captures the engine stack for a traceback" },

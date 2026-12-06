@@ -7,6 +7,7 @@
 
 // The two words of the cookie at each coroutine stack's low end.
 const cookieLow = 0x02135467, cookieHigh = 0x89bacdfe;
+const maxSyncCallbackDepth = 16;
 // State-entering exports and their operation kinds; C-only helpers stay raw.
 const promisedEntries = [['titan_browser_initialize', 1], ['titan_browser_initialize_thread', 1],
   ['titan_browser_entry', 2], ['titan_browser_thread_entry', 2],
@@ -166,13 +167,13 @@ class Continuations {
   }
 
   // titan_browser_host_callback: the loader admits a callback unless the
-  // instance is closing, exited or poisoned.
+  // instance is closing, exited, poisoned, or at max synchronous depth.
   callback(delta) {
     if (delta < 0) {
       if (this.callbackDepth > 0) this.callbackDepth--;
       return 1;
     }
-    if (this.poisoned || !this.bridge.callbackAdmit()) return 0;
+    if (this.poisoned || this.callbackDepth >= maxSyncCallbackDepth || !this.bridge.callbackAdmit()) return 0;
     if (this.callbackDepth++ === 0) queueMicrotask(() => this.callbacksLeft());
     return 1;
   }
@@ -384,6 +385,8 @@ function bridgeImports(bridge) {
       trusted('registerCallable', state >>> 0, slot >>> 0, generation >>> 0),
     titan_browser_host_callable_closed: (state, slot, generation) =>
       trusted('invalidateCallable', state >>> 0, slot >>> 0, generation >>> 0),
+    titan_browser_host_sync_callable_close: (state, slot, generation) =>
+      trusted('invalidateSyncCallable', state >>> 0, slot >>> 0, generation >>> 0),
     titan_browser_host_release: (state, slot, generation) =>
       trusted('releaseOwnedSlot', state >>> 0, slot >>> 0, generation >>> 0),
     titan_browser_host_adopt: (state, slot, generation) =>
@@ -402,9 +405,21 @@ function bridgeImports(bridge) {
         failureSlot, failureGeneration, mode, response) =>
       respond(response, state, () => bridge.hostStart(
         state >>> 0, slot >>> 0, generation >>> 0, argc >>> 0, args >>> 0,
-        successSlot >>> 0, successGeneration >>> 0, failureSlot >>> 0, failureGeneration >>> 0, mode !== 0)),
+        successSlot >>> 0, successGeneration >>> 0, failureSlot >>> 0, failureGeneration >>> 0, mode >>> 0)),
     titan_browser_host_cancel: (state, slot, generation, response) =>
       respond(response, state, () => bridge.hostCancel(state >>> 0, slot >>> 0, generation >>> 0)),
+    titan_browser_host_op: (state, op, slot, generation, member, memberLength, sub, subLength,
+        argc, args, response) =>
+      respond(response, state, () => bridge.hostOp(
+        state >>> 0, op >>> 0, slot >>> 0, generation >>> 0,
+        member >>> 0, memberLength >>> 0, sub >>> 0, subLength >>> 0,
+        argc >>> 0, args >>> 0)),
+    titan_browser_host_bytes_sink: (state, op, slot, generation, src, srcLength, text, textLength,
+        argc, params, response) =>
+      respond(response, state, () => bridge.hostBytesSink(
+        state >>> 0, op >>> 0, slot >>> 0, generation >>> 0,
+        src >>> 0, srcLength >>> 0, text >>> 0, textLength >>> 0,
+        argc >>> 0, params >>> 0)),
     titan_browser_host_owner: state => trusted('setOwnerState', state >>> 0),
     titan_browser_host_drive_begin: state => trusted('driveBegin', state >>> 0),
     titan_browser_host_drive_end: (_state, status, exited) => trusted('driveEnd', status | 0, exited !== 0),

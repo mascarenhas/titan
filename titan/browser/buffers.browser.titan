@@ -1,0 +1,860 @@
+--- Retained TypedArray handles (Mode 1) and zero-copy leaf browser sinks (Mode 2) for `titan.browser`.
+-- @module titan.browser
+-- @usage standard-library-browser.md
+
+--- TypedArray kind tag for `Uint8Array`.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+const TYPED_U8 = 1
+
+--- TypedArray kind tag for `Uint8ClampedArray`.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+const TYPED_U8_CLAMPED = 2
+
+--- TypedArray kind tag for `Int8Array`.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+const TYPED_I8 = 3
+
+--- TypedArray kind tag for `Int16Array`.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+const TYPED_I16 = 4
+
+--- TypedArray kind tag for `Uint16Array`.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+const TYPED_U16 = 5
+
+--- TypedArray kind tag for `Int32Array`.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+const TYPED_I32 = 6
+
+--- TypedArray kind tag for `Uint32Array`.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+const TYPED_U32 = 7
+
+--- TypedArray kind tag for `Float32Array`.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+const TYPED_F32 = 8
+
+--- TypedArray kind tag for `Float64Array`.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+const TYPED_F64 = 9
+
+local const MAX_U32 = 0xffffffff
+local const MAX_I31 = 0x7fffffff
+
+local function checked_u32(val: integer, label: string): foreign uint32_t
+  if val < 0 or val > MAX_U32 then
+    raise "browser " .. label .. " is out of unsigned 32-bit range"
+  end
+  return val as foreign uint32_t
+end
+
+local function checked_i31(val: integer, label: string): foreign uint32_t
+  if val < 0 or val > MAX_I31 then
+    raise "browser " .. label .. " is out of non-negative 32-bit signed range"
+  end
+  return val as foreign uint32_t
+end
+
+local function checked_typed_kind(kind: integer): foreign uint32_t
+  if kind < TYPED_U8 or kind > TYPED_F64 then
+    raise "unsupported browser TypedArray kind"
+  end
+  return kind as foreign uint32_t
+end
+
+local function checked_slice_elements(
+    total: integer,
+    src_offset: integer?,
+    count: integer?,
+    elem_size: integer): (integer, integer)
+  const off = src_offset or 0
+  if off < 0 or off > total then
+    raise "browser source offset is out of bounds"
+  end
+  const avail = total - off
+  const eff_count = count or avail
+  if eff_count < 0 or eff_count > avail then
+    raise "browser source count is out of bounds"
+  end
+  if eff_count > MAX_U32 // elem_size then
+    raise "browser source byte length exceeds 32-bit range"
+  end
+  return off, eff_count * elem_size
+end
+
+local function checked_rgba_dimensions(width: integer, height: integer): integer
+  if width < 1 or width > MAX_I31 or height < 1 or height > MAX_I31 then
+    raise "browser image dimensions must be positive 32-bit integers"
+  end
+  if width > (MAX_U32 // 4) // height then
+    raise "browser image dimensions overflow byte length"
+  end
+  return width * height * 4
+end
+
+local function checked_string_bytes(src: string): (foreign const *unsigned char, foreign uint32_t)
+  const byte_len = #src
+  if byte_len > MAX_U32 then
+    raise "browser source byte length exceeds 32-bit range"
+  end
+  if byte_len == 0 then
+    return nil, 0 as foreign uint32_t
+  end
+  return src as foreign const *unsigned char, byte_len as foreign uint32_t
+end
+
+local function checked_optional_utf8(text: string?): (foreign const *unsigned char, foreign uint32_t)
+  if text == nil then
+    return nil, 0 as foreign uint32_t
+  end
+  check_utf8(text)
+  const byte_len = #text
+  if byte_len > MAX_U32 then
+    raise "browser text exceeds 32-bit range"
+  end
+  if byte_len == 0 then
+    return nil, 0 as foreign uint32_t
+  end
+  return text as foreign const *unsigned char, byte_len as foreign uint32_t
+end
+
+local function sink_adopt_handle(response: foreign *titan_browser_response): BrowserHandle
+  check_response(response)
+  if response.value.kind ~= ffi.TITAN_BROWSER_HANDLE then
+    raise "browser bytes sink did not return a handle"
+  end
+  return adopt_handle(response)
+end
+
+local function sink_blob_raw(
+    src_ptr: foreign const *unsigned char,
+    src_len: foreign uint32_t,
+    mime_type: string?): BrowserHandle
+  const state = current_state()
+  const mime_ptr, mime_len = checked_optional_utf8(mime_type)
+  local response = foreign titan_browser_response.new()
+  defer response_dispose(response)
+  ffi.titan_browser_host_bytes_sink(
+      state, ffi.TITAN_BROWSER_SINK_BLOB as foreign uint32_t,
+      0, 0, src_ptr, src_len, mime_ptr, mime_len, 0, nil, response)
+  return sink_adopt_handle(response)
+end
+
+local function sink_image_data_raw(
+    width: integer,
+    height: integer,
+    src_ptr: foreign const *unsigned char,
+    src_len: foreign uint32_t): BrowserHandle
+  const state = current_state()
+  local params = foreign uint32_t.new_array(2)
+  params[0] = width as foreign uint32_t
+  params[1] = height as foreign uint32_t
+  local response = foreign titan_browser_response.new()
+  defer response_dispose(response)
+  ffi.titan_browser_host_bytes_sink(
+      state, ffi.TITAN_BROWSER_SINK_IMAGE_DATA_RGBA as foreign uint32_t,
+      0, 0, src_ptr, src_len, nil, 0, 2, params, response)
+  return sink_adopt_handle(response)
+end
+
+local function sink_typed_from_raw(
+    kind: integer,
+    src_ptr: foreign const *unsigned char,
+    src_len: foreign uint32_t): BrowserHandle
+  const state = current_state()
+  local params = foreign uint32_t.new_array(1)
+  params[0] = checked_typed_kind(kind)
+  local response = foreign titan_browser_response.new()
+  defer response_dispose(response)
+  ffi.titan_browser_host_bytes_sink(
+      state, ffi.TITAN_BROWSER_SINK_TYPED_FROM_BYTES as foreign uint32_t,
+      0, 0, src_ptr, src_len, nil, 0, 1, params, response)
+  return sink_adopt_handle(response)
+end
+
+local function sink_typed_write_raw(
+    dst: BrowserHandle,
+    elem_offset: integer,
+    expected_kind: foreign uint32_t,
+    src_ptr: foreign const *unsigned char,
+    src_len: foreign uint32_t)
+  const state = dst:checked_state()
+  local params = foreign uint32_t.new_array(2)
+  params[0] = checked_u32(elem_offset, "elem_offset")
+  params[1] = expected_kind
+  local response = foreign titan_browser_response.new()
+  defer response_dispose(response)
+  ffi.titan_browser_host_bytes_sink(
+      state, ffi.TITAN_BROWSER_SINK_TYPED_WRITE as foreign uint32_t,
+      dst.slot, dst.generation, src_ptr, src_len, nil, 0, 2, params, response)
+  check_response(response)
+end
+
+local function sink_webgl_buffer_sub_raw(
+    gl: BrowserHandle,
+    target: integer,
+    dst_byte_offset: integer,
+    src_ptr: foreign const *unsigned char,
+    src_len: foreign uint32_t)
+  const state = gl:checked_state()
+  local params = foreign uint32_t.new_array(2)
+  params[0] = checked_u32(target, "target")
+  params[1] = checked_u32(dst_byte_offset, "dst_byte_offset")
+  local response = foreign titan_browser_response.new()
+  defer response_dispose(response)
+  ffi.titan_browser_host_bytes_sink(
+      state, ffi.TITAN_BROWSER_SINK_WEBGL_BUFFER_SUB as foreign uint32_t,
+      gl.slot, gl.generation, src_ptr, src_len, nil, 0, 2, params, response)
+  check_response(response)
+end
+
+local function sink_webgl_tex_sub_2d_raw(
+    gl: BrowserHandle,
+    target: integer,
+    level: integer,
+    xoffset: integer,
+    yoffset: integer,
+    width: integer,
+    height: integer,
+    format: integer,
+    pixel_type: integer,
+    src_ptr: foreign const *unsigned char,
+    src_len: foreign uint32_t)
+  const state = gl:checked_state()
+  local params = foreign uint32_t.new_array(8)
+  params[0] = checked_u32(target, "target")
+  params[1] = checked_i31(level, "level")
+  params[2] = checked_i31(xoffset, "xoffset")
+  params[3] = checked_i31(yoffset, "yoffset")
+  params[4] = checked_i31(width, "width")
+  params[5] = checked_i31(height, "height")
+  params[6] = checked_u32(format, "format")
+  params[7] = checked_u32(pixel_type, "pixel_type")
+  local response = foreign titan_browser_response.new()
+  defer response_dispose(response)
+  ffi.titan_browser_host_bytes_sink(
+      state, ffi.TITAN_BROWSER_SINK_WEBGL_TEX_SUB_2D as foreign uint32_t,
+      gl.slot, gl.generation, src_ptr, src_len, nil, 0, 8, params, response)
+  check_response(response)
+end
+
+--- Allocate a retained JS-owned TypedArray handle of `kind` with `elem_count` zeroed elements.
+-- The backing `ArrayBuffer` is JS-owned and survives Wasm `memory.grow()` and Lua GC.
+-- @param kind One of `TYPED_U8` through `TYPED_F64`.
+-- @param elem_count Non-negative element count.
+-- @return A retained `BrowserHandle` with read and write buffer capabilities.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function typed_array_alloc(kind: integer, elem_count: integer): BrowserHandle
+  const state = current_state()
+  local params = foreign uint32_t.new_array(2)
+  params[0] = checked_typed_kind(kind)
+  params[1] = checked_u32(elem_count, "elem_count")
+  local response = foreign titan_browser_response.new()
+  defer response_dispose(response)
+  ffi.titan_browser_host_bytes_sink(
+      state, ffi.TITAN_BROWSER_SINK_TYPED_ALLOC as foreign uint32_t,
+      0, 0, nil, 0, nil, 0, 2, params, response)
+  return sink_adopt_handle(response)
+end
+
+--- Create a retained JS-owned TypedArray handle initialized directly from `bytes` without an intermediate JS copy.
+-- `#bytes` must be an exact multiple of the target element width.
+-- @param kind One of `TYPED_U8` through `TYPED_F64`.
+-- @param bytes Raw little-endian byte payload.
+-- @return A retained `BrowserHandle` with read and write buffer capabilities.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function typed_array_from_bytes(kind: integer, bytes: string): BrowserHandle
+  const ptr, len = checked_string_bytes(bytes)
+  return sink_typed_from_raw(kind, ptr, len)
+end
+
+--- Return the `byteLength` of a live retained TypedArray handle.
+-- Rejects detached buffers and views backed by Wasm linear memory.
+-- @param handle TypedArray `BrowserHandle` carrying `bufferRead` capability.
+-- @return Exact byte length.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function typed_array_byte_length(handle: BrowserHandle): integer
+  const state = handle:checked_state()
+  local response = foreign titan_browser_response.new()
+  defer response_dispose(response)
+  ffi.titan_browser_host_bytes_sink(
+      state, ffi.TITAN_BROWSER_SINK_TYPED_BYTE_LENGTH as foreign uint32_t,
+      handle.slot, handle.generation, nil, 0, nil, 0, 0, nil, response)
+  check_response(response)
+  if response.value.kind ~= ffi.TITAN_BROWSER_INTEGER then
+    raise "browser typed_array_byte_length did not return an integer"
+  end
+  return response.value.scalar.integer
+end
+
+--- Return the element `length` of a live retained TypedArray handle.
+-- Rejects detached buffers and views backed by Wasm linear memory.
+-- @param handle TypedArray `BrowserHandle` carrying `bufferRead` capability.
+-- @return Exact element count.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function typed_array_length(handle: BrowserHandle): integer
+  const state = handle:checked_state()
+  local response = foreign titan_browser_response.new()
+  defer response_dispose(response)
+  ffi.titan_browser_host_bytes_sink(
+      state, ffi.TITAN_BROWSER_SINK_TYPED_LENGTH as foreign uint32_t,
+      handle.slot, handle.generation, nil, 0, nil, 0, 0, nil, response)
+  check_response(response)
+  if response.value.kind ~= ffi.TITAN_BROWSER_INTEGER then
+    raise "browser typed_array_length did not return an integer"
+  end
+  return response.value.scalar.integer
+end
+
+--- Copy a byte range out of a retained TypedArray handle into a Titan byte string.
+-- Uses a single copy directly into Wasm response memory.
+-- @param handle TypedArray `BrowserHandle` carrying `bufferRead` capability.
+-- @param byte_offset Optional byte offset (default `0`).
+-- @param byte_length Optional exact byte count (defaults to the remainder of the view).
+-- @return Copied raw bytes as a Titan `string`.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function typed_array_read_bytes(
+    handle: BrowserHandle,
+    byte_offset: integer?,
+    byte_length: integer?): string
+  const state = handle:checked_state()
+  local params = foreign uint32_t.new_array(3)
+  params[0] = checked_u32(byte_offset or 0, "byte_offset")
+  if byte_length ~= nil then
+    params[1] = checked_u32(byte_length, "byte_length")
+    params[2] = 1 as foreign uint32_t
+  else
+    params[1] = 0 as foreign uint32_t
+    params[2] = 0 as foreign uint32_t
+  end
+  local response = foreign titan_browser_response.new()
+  defer response_dispose(response)
+  ffi.titan_browser_host_bytes_sink(
+      state, ffi.TITAN_BROWSER_SINK_TYPED_READ as foreign uint32_t,
+      handle.slot, handle.generation, nil, 0, nil, 0, 3, params, response)
+  check_response(response)
+  if response.value.kind ~= ffi.TITAN_BROWSER_BYTES then
+    raise "browser typed_array_read_bytes did not return bytes"
+  end
+  if response.value.length ~= 0 and response.value.bytes == nil then
+    raise "browser typed_array_read_bytes returned no storage"
+  end
+  return response.value.bytes as string(response.value.length)
+end
+
+--- Create a subview sharing the backing `ArrayBuffer` of a retained TypedArray handle.
+-- Inherits `handle`'s buffer capabilities and never mints write access on a read-only handle.
+-- @param handle TypedArray `BrowserHandle` carrying `bufferRead` capability.
+-- @param begin Start element index (0-based).
+-- @param finish Optional exclusive end element index (defaults to `length`).
+-- @return A retained `BrowserHandle` for the TypedArray subview.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function typed_array_subarray(
+    handle: BrowserHandle,
+    begin: integer,
+    finish: integer?): BrowserHandle
+  const state = handle:checked_state()
+  local params = foreign uint32_t.new_array(3)
+  params[0] = checked_u32(begin, "begin")
+  if finish ~= nil then
+    params[1] = checked_u32(finish, "finish")
+    params[2] = 1 as foreign uint32_t
+  else
+    params[1] = 0 as foreign uint32_t
+    params[2] = 0 as foreign uint32_t
+  end
+  local response = foreign titan_browser_response.new()
+  defer response_dispose(response)
+  ffi.titan_browser_host_bytes_sink(
+      state, ffi.TITAN_BROWSER_SINK_TYPED_SUBARRAY as foreign uint32_t,
+      handle.slot, handle.generation, nil, 0, nil, 0, 3, params, response)
+  return sink_adopt_handle(response)
+end
+
+--- Construct a browser `Blob` directly from a Titan byte string via the zero-copy leaf sink.
+-- @param src Raw byte payload.
+-- @param mime_type Optional UTF-8 MIME type (defaults to `""`).
+-- @return A `BrowserHandle` owning the created `Blob`.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function blob_from_bytes(src: string, mime_type: string?): BrowserHandle
+  const ptr, len = checked_string_bytes(src)
+  return sink_blob_raw(ptr, len, mime_type)
+end
+
+--- Construct a browser `ImageData` directly from a packed RGBA byte string.
+-- Requires `width > 0`, `height > 0`, and `#rgba == width * height * 4`.
+-- @param width Image width in pixels.
+-- @param height Image height in pixels.
+-- @param rgba Packed RGBA8 byte string of exact length `width * height * 4`.
+-- @return A `BrowserHandle` owning the created `ImageData`.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function image_data_from_rgba(width: integer, height: integer, rgba: string): BrowserHandle
+  const expected = checked_rgba_dimensions(width, height)
+  if #rgba ~= expected then
+    raise "browser image_data_from_rgba byte length must equal width * height * 4"
+  end
+  return sink_image_data_raw(
+      width, height, rgba as foreign const *unsigned char, expected as foreign uint32_t)
+end
+
+--- Write raw bytes directly into a retained TypedArray handle at element index `elem_offset`.
+-- `#src` must be an exact multiple of the destination TypedArray's element width.
+-- @param dst Destination TypedArray `BrowserHandle` carrying `bufferWrite` capability.
+-- @param elem_offset Non-negative element index in `dst`.
+-- @param src Raw little-endian bytes to copy bit-for-bit.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function typed_array_write_bytes(dst: BrowserHandle, elem_offset: integer, src: string)
+  const ptr, len = checked_string_bytes(src)
+  sink_typed_write_raw(dst, elem_offset, 0 as foreign uint32_t, ptr, len)
+end
+
+--- Write raw bytes directly into a retained TypedArray handle at byte offset `byte_offset`.
+-- @param dst Destination TypedArray `BrowserHandle` carrying `bufferWrite` capability.
+-- @param byte_offset Non-negative byte offset in `dst`.
+-- @param src Raw bytes to copy.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function typed_array_write_byte_range(dst: BrowserHandle, byte_offset: integer, src: string)
+  const state = dst:checked_state()
+  const ptr, len = checked_string_bytes(src)
+  local params = foreign uint32_t.new_array(1)
+  params[0] = checked_u32(byte_offset, "byte_offset")
+  local response = foreign titan_browser_response.new()
+  defer response_dispose(response)
+  ffi.titan_browser_host_bytes_sink(
+      state, ffi.TITAN_BROWSER_SINK_TYPED_WRITE_BYTES as foreign uint32_t,
+      dst.slot, dst.generation, ptr, len, nil, 0, 1, params, response)
+  check_response(response)
+end
+
+--- Upload raw bytes directly to a WebGL buffer via `gl.bufferSubData` without an intermediate JS copy.
+-- Requires reflection manifest authorization for `invoke: "bufferSubData"` on `gl`.
+-- @param gl WebGL1/WebGL2 rendering context handle.
+-- @param target WebGL buffer binding target enum.
+-- @param dst_byte_offset Non-negative destination byte offset in the WebGL buffer.
+-- @param src Raw byte payload.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function webgl_buffer_sub_data(
+    gl: BrowserHandle,
+    target: integer,
+    dst_byte_offset: integer,
+    src: string)
+  const ptr, len = checked_string_bytes(src)
+  sink_webgl_buffer_sub_raw(gl, target, dst_byte_offset, ptr, len)
+end
+
+--- Upload packed pixel bytes directly to a WebGL 2D texture via `gl.texSubImage2D`.
+-- Requires reflection manifest authorization for `invoke: "texSubImage2D"` on `gl`.
+-- @param gl WebGL1/WebGL2 rendering context handle.
+-- @param target WebGL texture target enum.
+-- @param level Mipmap level.
+-- @param xoffset Texture X offset.
+-- @param yoffset Texture Y offset.
+-- @param width Sub-image width.
+-- @param height Sub-image height.
+-- @param format WebGL pixel format enum.
+-- @param pixel_type WebGL pixel component type enum.
+-- @param src Packed pixel byte string.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function webgl_tex_sub_image_2d(
+    gl: BrowserHandle,
+    target: integer,
+    level: integer,
+    xoffset: integer,
+    yoffset: integer,
+    width: integer,
+    height: integer,
+    format: integer,
+    pixel_type: integer,
+    src: string)
+  const ptr, len = checked_string_bytes(src)
+  sink_webgl_tex_sub_2d_raw(
+      gl, target, level, xoffset, yoffset, width, height, format, pixel_type, ptr, len)
+end
+
+--- Construct a browser `Blob` directly from a counted `owned unsigned char[]` slice.
+-- @param src Counted owned byte array.
+-- @param byte_offset Optional byte offset in `src` (default `0`).
+-- @param byte_length Optional byte count (defaults to `#src - byte_offset`).
+-- @param mime_type Optional UTF-8 MIME type (defaults to `""`).
+-- @return A `BrowserHandle` owning the created `Blob`.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function blob_from_owned_u8(
+    src: owned unsigned char[],
+    byte_offset: integer?,
+    byte_length: integer?,
+    mime_type: string?): BrowserHandle
+  const off, len = checked_slice_elements(#src, byte_offset, byte_length, 1)
+  local ptr: foreign const *unsigned char = nil
+  if len > 0 then
+    const base: foreign const *unsigned char = src
+    ptr = base + off
+  end
+  return sink_blob_raw(ptr, len as foreign uint32_t, mime_type)
+end
+
+--- Construct a browser `ImageData` directly from a counted `owned unsigned char[]` RGBA slice.
+-- @param width Image width in pixels.
+-- @param height Image height in pixels.
+-- @param src Counted owned byte array containing at least `width * height * 4` bytes from `byte_offset`.
+-- @param byte_offset Optional byte offset in `src` (default `0`).
+-- @return A `BrowserHandle` owning the created `ImageData`.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function image_data_from_owned_rgba(
+    width: integer,
+    height: integer,
+    src: owned unsigned char[],
+    byte_offset: integer?): BrowserHandle
+  const expected = checked_rgba_dimensions(width, height)
+  const total = #src
+  const off = byte_offset or 0
+  if off < 0 or off > total or total - off < expected then
+    raise "browser image_data_from_owned_rgba source slice is out of bounds"
+  end
+  const base: foreign const *unsigned char = src
+  return sink_image_data_raw(width, height, base + off, expected as foreign uint32_t)
+end
+
+--- Create a retained TypedArray handle initialized directly from an `owned unsigned char[]` byte slice.
+-- @param kind One of `TYPED_U8` through `TYPED_F64`.
+-- @param src Counted owned byte array.
+-- @param byte_offset Optional byte offset in `src` (default `0`).
+-- @param byte_length Optional byte count (defaults to `#src - byte_offset`).
+-- @return A retained `BrowserHandle` with read and write buffer capabilities.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function typed_array_from_owned_u8(
+    kind: integer,
+    src: owned unsigned char[],
+    byte_offset: integer?,
+    byte_length: integer?): BrowserHandle
+  const off, len = checked_slice_elements(#src, byte_offset, byte_length, 1)
+  local ptr: foreign const *unsigned char = nil
+  if len > 0 then
+    const base: foreign const *unsigned char = src
+    ptr = base + off
+  end
+  return sink_typed_from_raw(kind, ptr, len as foreign uint32_t)
+end
+
+--- Create a retained `Float32Array` handle initialized directly from a counted `owned float[]` slice.
+-- @param src Counted owned 32-bit float array.
+-- @param src_offset Optional element offset in `src` (default `0`).
+-- @param count Optional element count (defaults to `#src - src_offset`).
+-- @return A retained `BrowserHandle` for the new `Float32Array`.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function typed_array_from_owned_f32(
+    src: owned float[],
+    src_offset: integer?,
+    count: integer?): BrowserHandle
+  const off, len = checked_slice_elements(#src, src_offset, count, 4)
+  local ptr: foreign const *unsigned char = nil
+  if len > 0 then
+    const base: foreign const *float = src
+    const raw: foreign const *void = base + off
+    ptr = raw as foreign const *unsigned char
+  end
+  return sink_typed_from_raw(TYPED_F32, ptr, len as foreign uint32_t)
+end
+
+--- Write a counted `owned unsigned char[]` slice directly into a `Uint8Array` handle.
+-- @param dst Destination `Uint8Array` handle carrying `bufferWrite` capability.
+-- @param elem_offset Non-negative element offset in `dst`.
+-- @param src Counted owned unsigned byte array.
+-- @param src_offset Optional element offset in `src` (default `0`).
+-- @param count Optional element count (defaults to `#src - src_offset`).
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function typed_array_write_owned_u8(
+    dst: BrowserHandle,
+    elem_offset: integer,
+    src: owned unsigned char[],
+    src_offset: integer?,
+    count: integer?)
+  const off, len = checked_slice_elements(#src, src_offset, count, 1)
+  local ptr: foreign const *unsigned char = nil
+  if len > 0 then
+    const base: foreign const *unsigned char = src
+    ptr = base + off
+  end
+  sink_typed_write_raw(
+      dst, elem_offset, ffi.TITAN_BROWSER_TYPED_U8 as foreign uint32_t,
+      ptr, len as foreign uint32_t)
+end
+
+--- Write a counted `owned signed char[]` slice directly into an `Int8Array` handle.
+-- @param dst Destination `Int8Array` handle carrying `bufferWrite` capability.
+-- @param elem_offset Non-negative element offset in `dst`.
+-- @param src Counted owned signed 8-bit integer array.
+-- @param src_offset Optional element offset in `src` (default `0`).
+-- @param count Optional element count (defaults to `#src - src_offset`).
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function typed_array_write_owned_i8(
+    dst: BrowserHandle,
+    elem_offset: integer,
+    src: owned signed char[],
+    src_offset: integer?,
+    count: integer?)
+  const off, len = checked_slice_elements(#src, src_offset, count, 1)
+  local ptr: foreign const *unsigned char = nil
+  if len > 0 then
+    const base: foreign const *signed char = src
+    const raw: foreign const *void = base + off
+    ptr = raw as foreign const *unsigned char
+  end
+  sink_typed_write_raw(
+      dst, elem_offset, ffi.TITAN_BROWSER_TYPED_I8 as foreign uint32_t,
+      ptr, len as foreign uint32_t)
+end
+
+--- Write a counted `owned short[]` slice directly into an `Int16Array` handle.
+-- @param dst Destination `Int16Array` handle carrying `bufferWrite` capability.
+-- @param elem_offset Non-negative element offset in `dst`.
+-- @param src Counted owned signed 16-bit integer array.
+-- @param src_offset Optional element offset in `src` (default `0`).
+-- @param count Optional element count (defaults to `#src - src_offset`).
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function typed_array_write_owned_i16(
+    dst: BrowserHandle,
+    elem_offset: integer,
+    src: owned short[],
+    src_offset: integer?,
+    count: integer?)
+  const off, len = checked_slice_elements(#src, src_offset, count, 2)
+  local ptr: foreign const *unsigned char = nil
+  if len > 0 then
+    const base: foreign const *short = src
+    const raw: foreign const *void = base + off
+    ptr = raw as foreign const *unsigned char
+  end
+  sink_typed_write_raw(
+      dst, elem_offset, ffi.TITAN_BROWSER_TYPED_I16 as foreign uint32_t,
+      ptr, len as foreign uint32_t)
+end
+
+--- Write a counted `owned unsigned short[]` slice directly into a `Uint16Array` handle.
+-- @param dst Destination `Uint16Array` handle carrying `bufferWrite` capability.
+-- @param elem_offset Non-negative element offset in `dst`.
+-- @param src Counted owned unsigned 16-bit integer array.
+-- @param src_offset Optional element offset in `src` (default `0`).
+-- @param count Optional element count (defaults to `#src - src_offset`).
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function typed_array_write_owned_u16(
+    dst: BrowserHandle,
+    elem_offset: integer,
+    src: owned unsigned short[],
+    src_offset: integer?,
+    count: integer?)
+  const off, len = checked_slice_elements(#src, src_offset, count, 2)
+  local ptr: foreign const *unsigned char = nil
+  if len > 0 then
+    const base: foreign const *unsigned short = src
+    const raw: foreign const *void = base + off
+    ptr = raw as foreign const *unsigned char
+  end
+  sink_typed_write_raw(
+      dst, elem_offset, ffi.TITAN_BROWSER_TYPED_U16 as foreign uint32_t,
+      ptr, len as foreign uint32_t)
+end
+
+--- Write a counted `owned int[]` slice directly into an `Int32Array` handle.
+-- @param dst Destination `Int32Array` handle carrying `bufferWrite` capability.
+-- @param elem_offset Non-negative element offset in `dst`.
+-- @param src Counted owned signed 32-bit integer array.
+-- @param src_offset Optional element offset in `src` (default `0`).
+-- @param count Optional element count (defaults to `#src - src_offset`).
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function typed_array_write_owned_i32(
+    dst: BrowserHandle,
+    elem_offset: integer,
+    src: owned int[],
+    src_offset: integer?,
+    count: integer?)
+  const off, len = checked_slice_elements(#src, src_offset, count, 4)
+  local ptr: foreign const *unsigned char = nil
+  if len > 0 then
+    const base: foreign const *int = src
+    const raw: foreign const *void = base + off
+    ptr = raw as foreign const *unsigned char
+  end
+  sink_typed_write_raw(
+      dst, elem_offset, ffi.TITAN_BROWSER_TYPED_I32 as foreign uint32_t,
+      ptr, len as foreign uint32_t)
+end
+
+--- Write a counted `owned unsigned int[]` slice directly into a `Uint32Array` handle.
+-- @param dst Destination `Uint32Array` handle carrying `bufferWrite` capability.
+-- @param elem_offset Non-negative element offset in `dst`.
+-- @param src Counted owned unsigned 32-bit integer array.
+-- @param src_offset Optional element offset in `src` (default `0`).
+-- @param count Optional element count (defaults to `#src - src_offset`).
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function typed_array_write_owned_u32(
+    dst: BrowserHandle,
+    elem_offset: integer,
+    src: owned unsigned int[],
+    src_offset: integer?,
+    count: integer?)
+  const off, len = checked_slice_elements(#src, src_offset, count, 4)
+  local ptr: foreign const *unsigned char = nil
+  if len > 0 then
+    const base: foreign const *unsigned int = src
+    const raw: foreign const *void = base + off
+    ptr = raw as foreign const *unsigned char
+  end
+  sink_typed_write_raw(
+      dst, elem_offset, ffi.TITAN_BROWSER_TYPED_U32 as foreign uint32_t,
+      ptr, len as foreign uint32_t)
+end
+
+--- Write a counted `owned float[]` slice directly into a `Float32Array` handle bit-for-bit.
+-- @param dst Destination `Float32Array` handle carrying `bufferWrite` capability.
+-- @param elem_offset Non-negative element offset in `dst`.
+-- @param src Counted owned 32-bit float array.
+-- @param src_offset Optional element offset in `src` (default `0`).
+-- @param count Optional element count (defaults to `#src - src_offset`).
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function typed_array_write_owned_f32(
+    dst: BrowserHandle,
+    elem_offset: integer,
+    src: owned float[],
+    src_offset: integer?,
+    count: integer?)
+  const off, len = checked_slice_elements(#src, src_offset, count, 4)
+  local ptr: foreign const *unsigned char = nil
+  if len > 0 then
+    const base: foreign const *float = src
+    const raw: foreign const *void = base + off
+    ptr = raw as foreign const *unsigned char
+  end
+  sink_typed_write_raw(
+      dst, elem_offset, ffi.TITAN_BROWSER_TYPED_F32 as foreign uint32_t,
+      ptr, len as foreign uint32_t)
+end
+
+--- Write a counted `owned double[]` slice directly into a `Float64Array` handle bit-for-bit.
+-- @param dst Destination `Float64Array` handle carrying `bufferWrite` capability.
+-- @param elem_offset Non-negative element offset in `dst`.
+-- @param src Counted owned 64-bit double array.
+-- @param src_offset Optional element offset in `src` (default `0`).
+-- @param count Optional element count (defaults to `#src - src_offset`).
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function typed_array_write_owned_f64(
+    dst: BrowserHandle,
+    elem_offset: integer,
+    src: owned double[],
+    src_offset: integer?,
+    count: integer?)
+  const off, len = checked_slice_elements(#src, src_offset, count, 8)
+  local ptr: foreign const *unsigned char = nil
+  if len > 0 then
+    const base: foreign const *double = src
+    const raw: foreign const *void = base + off
+    ptr = raw as foreign const *unsigned char
+  end
+  sink_typed_write_raw(
+      dst, elem_offset, ffi.TITAN_BROWSER_TYPED_F64 as foreign uint32_t,
+      ptr, len as foreign uint32_t)
+end
+
+--- Upload a counted `owned float[]` slice directly to a WebGL buffer via `gl.bufferSubData`.
+-- Requires reflection manifest authorization for `invoke: "bufferSubData"` on `gl`.
+-- @param gl WebGL1/WebGL2 rendering context handle.
+-- @param target WebGL buffer binding target enum.
+-- @param dst_byte_offset Non-negative destination byte offset in the WebGL buffer.
+-- @param src Counted owned 32-bit float array.
+-- @param src_offset Optional element offset in `src` (default `0`).
+-- @param count Optional element count (defaults to `#src - src_offset`).
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function webgl_buffer_sub_data_f32(
+    gl: BrowserHandle,
+    target: integer,
+    dst_byte_offset: integer,
+    src: owned float[],
+    src_offset: integer?,
+    count: integer?)
+  const off, len = checked_slice_elements(#src, src_offset, count, 4)
+  local ptr: foreign const *unsigned char = nil
+  if len > 0 then
+    const base: foreign const *float = src
+    const raw: foreign const *void = base + off
+    ptr = raw as foreign const *unsigned char
+  end
+  sink_webgl_buffer_sub_raw(gl, target, dst_byte_offset, ptr, len as foreign uint32_t)
+end
+
+--- Upload a counted `owned unsigned char[]` byte slice directly to a WebGL 2D texture via `gl.texSubImage2D`.
+-- Requires reflection manifest authorization for `invoke: "texSubImage2D"` on `gl`.
+-- @param gl WebGL1/WebGL2 rendering context handle.
+-- @param target WebGL texture target enum.
+-- @param level Mipmap level.
+-- @param xoffset Texture X offset.
+-- @param yoffset Texture Y offset.
+-- @param width Sub-image width.
+-- @param height Sub-image height.
+-- @param format WebGL pixel format enum.
+-- @param pixel_type WebGL pixel component type enum.
+-- @param src Counted owned unsigned byte array.
+-- @param byte_offset Optional byte offset in `src` (default `0`).
+-- @param byte_length Optional byte count (defaults to `#src - byte_offset`).
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function webgl_tex_sub_image_2d_u8(
+    gl: BrowserHandle,
+    target: integer,
+    level: integer,
+    xoffset: integer,
+    yoffset: integer,
+    width: integer,
+    height: integer,
+    format: integer,
+    pixel_type: integer,
+    src: owned unsigned char[],
+    byte_offset: integer?,
+    byte_length: integer?)
+  const off, len = checked_slice_elements(#src, byte_offset, byte_length, 1)
+  local ptr: foreign const *unsigned char = nil
+  if len > 0 then
+    const base: foreign const *unsigned char = src
+    ptr = base + off
+  end
+  sink_webgl_tex_sub_2d_raw(
+      gl, target, level, xoffset, yoffset, width, height,
+      format, pixel_type, ptr, len as foreign uint32_t)
+end
+
+--- Upload a counted `owned float[]` slice directly to a WebGL 2D texture via `gl.texSubImage2D`.
+-- Requires reflection manifest authorization for `invoke: "texSubImage2D"` on `gl`.
+-- @param gl WebGL1/WebGL2 rendering context handle.
+-- @param target WebGL texture target enum.
+-- @param level Mipmap level.
+-- @param xoffset Texture X offset.
+-- @param yoffset Texture Y offset.
+-- @param width Sub-image width.
+-- @param height Sub-image height.
+-- @param format WebGL pixel format enum.
+-- @param pixel_type WebGL pixel component type enum (typically `gl.FLOAT`).
+-- @param src Counted owned 32-bit float array.
+-- @param src_offset Optional element offset in `src` (default `0`).
+-- @param count Optional element count (defaults to `#src - src_offset`).
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function webgl_tex_sub_image_2d_f32(
+    gl: BrowserHandle,
+    target: integer,
+    level: integer,
+    xoffset: integer,
+    yoffset: integer,
+    width: integer,
+    height: integer,
+    format: integer,
+    pixel_type: integer,
+    src: owned float[],
+    src_offset: integer?,
+    count: integer?)
+  const off, len = checked_slice_elements(#src, src_offset, count, 4)
+  local ptr: foreign const *unsigned char = nil
+  if len > 0 then
+    const base: foreign const *float = src
+    const raw: foreign const *void = base + off
+    ptr = raw as foreign const *unsigned char
+  end
+  sink_webgl_tex_sub_2d_raw(
+      gl, target, level, xoffset, yoffset, width, height,
+      format, pixel_type, ptr, len as foreign uint32_t)
+end

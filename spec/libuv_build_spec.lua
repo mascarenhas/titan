@@ -6584,15 +6584,21 @@ printf '%s\n' "${schedule[@]}"
                 "process.env.TITAN_TRACE_ENGINES.split(' ')",
                 "const images = ['images/bridge.mjs', 'images/initializer-failure.mjs',",
                 "['integration.mjs', 0,",
+                "['primitives.mjs', 0, 'PRIMITIVES {\"verdict\":\"PASS\"', 'images/primitives.mjs']",
                 "'images/public-states.mjs'];",
+                "singleImage ? [singleImage]",
                 "status === 0 ? images : images.slice(0, 1)",
                 "['unhandled.mjs', 74,",
                 "['unhandled-result.mjs', 74,",
                 "['poison-retirement.mjs', 70, 'poison-retirement-complete']",
                 "const pages = engine === 'node' ? [] : [",
-                "['counter.mjs', 0, 'COUNTER {\"verdict\":\"PASS\"']",
-                "['responsive.mjs', 0, 'RESPONSIVE {\"verdict\":\"PASS\"']",
-                "pages.some(([page]) => page === script) ? [`images/${script}`]",
+                "['counter.mjs', 0, 'COUNTER {\"verdict\":\"PASS\"', 'images/counter.mjs']",
+                "['responsive.mjs', 0, 'RESPONSIVE {\"verdict\":\"PASS\"', 'images/responsive.mjs']",
+                "['dom_events.mjs', 0, 'DOM-EVENTS {\"verdict\":\"PASS\"', 'images/dom-events.mjs']",
+                "\"webglChecked\":true,\"webgl2\":true,\"webgl2F32Tex\":true",
+                "\"vmFallbackVerified\":true",
+                "\"directBlobBorrowTrueWasmBacked\":true",
+                "\"directBlobBorrowFalseOwnedCopy\":true",
                 "!receipt.includes(marker)",
                 "process.env.TITAN_BUILD_PROFILE === 'production' && engines[0] === 'chromium'",
                 "engines.push('node')",
@@ -6606,6 +6612,10 @@ printf '%s\n' "${schedule[@]}"
             local bridge_builder = read_file("spec/browser/build-bridge.lua")
             assert.truthy(bridge_builder:find(
                 '{name="public-states", owner="browser.public_state_tests", testing=true,', 1, true), bridge_builder)
+            assert.truthy(bridge_builder:find(
+                '{name="primitives", owner="browser.primitives_tests", testing=true,', 1, true), bridge_builder)
+            assert.truthy(bridge_builder:find(
+                '{name="dom-events", owner="dom_events", tree=fixture,', 1, true), bridge_builder)
             assert.truthy(bridge_builder:find(
                 '{name="os-process", owner="os.browser_tests",', 1, true), bridge_builder)
             local os_proc_gate = named_step(playwright_job,

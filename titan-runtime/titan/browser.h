@@ -18,7 +18,9 @@ enum titan_browser_kind {
   TITAN_BROWSER_BYTES = 5,
   TITAN_BROWSER_HANDLE = 6,
   TITAN_BROWSER_CALLABLE = 7,
-  TITAN_BROWSER_REQUEST = 8
+  TITAN_BROWSER_REQUEST = 8,
+  TITAN_BROWSER_SYNC_CALLABLE = 9,
+  TITAN_BROWSER_OPTIONS = 10
 };
 enum titan_browser_status {
   TITAN_BROWSER_OK = 0,
@@ -35,8 +37,58 @@ enum titan_browser_operation {
 };
 enum titan_browser_request_mode {
   TITAN_BROWSER_START = 0,
-  TITAN_BROWSER_LISTEN = 1
+  TITAN_BROWSER_LISTEN = 1,
+  TITAN_BROWSER_START_INVOKE_ASYNC = 2,
+  TITAN_BROWSER_START_CALL_ASYNC = 3,
+  TITAN_BROWSER_START_AWAIT_PROMISE = 4
 };
+enum titan_browser_op_kind {
+  TITAN_BROWSER_OP_GET = 1,
+  TITAN_BROWSER_OP_SET = 2,
+  TITAN_BROWSER_OP_INVOKE = 3,
+  TITAN_BROWSER_OP_CONSTRUCT = 4,
+  TITAN_BROWSER_OP_INSTANCEOF = 5,
+  TITAN_BROWSER_OP_GET_PATH = 6,
+  TITAN_BROWSER_OP_SET_PATH = 7,
+  TITAN_BROWSER_OP_INVOKE_PATH = 8
+};
+enum titan_browser_bytes_sink_op {
+  TITAN_BROWSER_SINK_BLOB = 1,
+  TITAN_BROWSER_SINK_IMAGE_DATA_RGBA = 2,
+  TITAN_BROWSER_SINK_TYPED_ALLOC = 3,
+  TITAN_BROWSER_SINK_TYPED_FROM_BYTES = 4,
+  TITAN_BROWSER_SINK_TYPED_WRITE = 5,
+  TITAN_BROWSER_SINK_TYPED_WRITE_BYTES = 6,
+  TITAN_BROWSER_SINK_TYPED_READ = 7,
+  TITAN_BROWSER_SINK_TYPED_BYTE_LENGTH = 8,
+  TITAN_BROWSER_SINK_TYPED_LENGTH = 9,
+  TITAN_BROWSER_SINK_TYPED_SUBARRAY = 10,
+  TITAN_BROWSER_SINK_WEBGL_BUFFER_SUB = 11,
+  TITAN_BROWSER_SINK_WEBGL_TEX_SUB_2D = 12
+};
+enum titan_browser_typed_kind {
+  TITAN_BROWSER_TYPED_U8 = 1,
+  TITAN_BROWSER_TYPED_U8_CLAMPED = 2,
+  TITAN_BROWSER_TYPED_I8 = 3,
+  TITAN_BROWSER_TYPED_I16 = 4,
+  TITAN_BROWSER_TYPED_U16 = 5,
+  TITAN_BROWSER_TYPED_I32 = 6,
+  TITAN_BROWSER_TYPED_U32 = 7,
+  TITAN_BROWSER_TYPED_F32 = 8,
+  TITAN_BROWSER_TYPED_F64 = 9
+};
+
+/* Bounded limits shared by Titan and the JavaScript loader. */
+#define TITAN_BROWSER_MAX_OPTIONS_DEPTH 2u
+#define TITAN_BROWSER_MAX_OPTIONS_PAIRS 64u
+#define TITAN_BROWSER_MAX_OPTIONS_KEY_BYTES 256u
+#define TITAN_BROWSER_MAX_SYNC_CALLBACK_DEPTH 16u
+
+/* Flags in titan_browser_sync_result.reserved (0 for trusted C callers):
+ * - bit 0: JS caller will expose a returned CallableView wrapper and own release/rollback.
+ * - bit 1: JS caller may invoke ONLY PIN_SYNC (BrowserSyncCallback) pins, never PIN_SHARED. */
+#define TITAN_BROWSER_SYNC_EXPOSE_CALLABLE 1u
+#define TITAN_BROWSER_SYNC_REQUIRE_SYNC_PIN 2u
 enum titan_browser_relinquish_mode {
   TITAN_BROWSER_TURN = 0,
   TITAN_BROWSER_WAIT = 1,
@@ -73,6 +125,16 @@ typedef struct titan_browser_value {
   uint32_t slot;
   uint32_t generation;
 } titan_browser_value;
+
+/* Outbound-only options bag entry: 40 bytes, alignment 8 on wasm32.
+ * In titan_browser_value with kind == TITAN_BROWSER_OPTIONS:
+ *   bytes  = (const unsigned char *)entries (8-byte aligned, or NULL when length == 0)
+ *   length = entry_count (0..TITAN_BROWSER_MAX_OPTIONS_PAIRS) */
+typedef struct titan_browser_option_entry {
+  const unsigned char *key;
+  uint32_t key_length;
+  titan_browser_value value;
+} titan_browser_option_entry;
 
 /* Imports fill a zero-initialized response and always return normally.
  * status is independent of value kind; state is filled on every status.
@@ -213,6 +275,13 @@ _Static_assert(offsetof(titan_browser_sync_result, trace_length) == 52, "browser
 _Static_assert(sizeof(titan_browser_callback_frame) == 12, "browser callback frame layout");
 _Static_assert(offsetof(titan_browser_callback_frame, state) == 4, "browser callback frame state offset");
 _Static_assert(offsetof(titan_browser_callback_frame, depth) == 8, "browser callback frame depth offset");
+_Static_assert(sizeof(titan_browser_option_entry) == 40, "browser option entry layout");
+_Static_assert(offsetof(titan_browser_option_entry, key_length) == 4, "browser option key length offset");
+_Static_assert(offsetof(titan_browser_option_entry, value) == 8, "browser option value offset");
+_Static_assert(sizeof(signed char) == 1 && sizeof(unsigned char) == 1, "wasm32 8-bit primitive width");
+_Static_assert(sizeof(short) == 2 && sizeof(unsigned short) == 2, "wasm32 16-bit primitive width");
+_Static_assert(sizeof(int) == 4 && sizeof(unsigned int) == 4, "wasm32 32-bit primitive width");
+_Static_assert(sizeof(float) == 4 && sizeof(double) == 8, "wasm32 float primitive widths");
 #endif
 
 /* Stateful promised exports. The private engine entry is not a gateway. */
@@ -257,6 +326,9 @@ int titan_browser_host_callable(uint32_t state, uint32_t slot,
 TITAN_WASM_IMPORT("titan_browser_host_callable_closed")
 int titan_browser_host_callable_closed(uint32_t state, uint32_t slot,
     uint32_t generation);
+TITAN_WASM_IMPORT("titan_browser_host_sync_callable_close")
+void titan_browser_host_sync_callable_close(uint32_t state, uint32_t slot,
+    uint32_t generation);
 TITAN_WASM_IMPORT("titan_browser_host_release")
 void titan_browser_host_release(uint32_t state, uint32_t slot, uint32_t generation);
 /* Transfer a marshaling temporary to its fully constructed Titan owner. */
@@ -286,6 +358,16 @@ void titan_browser_host_start(uint32_t state, uint32_t slot, uint32_t generation
 TITAN_WASM_IMPORT("titan_browser_host_cancel")
 void titan_browser_host_cancel(uint32_t state, uint32_t slot, uint32_t generation,
     titan_browser_response *response);
+TITAN_WASM_IMPORT("titan_browser_host_op")
+void titan_browser_host_op(uint32_t state, uint32_t op, uint32_t slot,
+    uint32_t generation, const unsigned char *member, uint32_t member_length,
+    const unsigned char *sub, uint32_t sub_length, uint32_t argc,
+    const titan_browser_value *args, titan_browser_response *response);
+TITAN_WASM_IMPORT("titan_browser_host_bytes_sink")
+void titan_browser_host_bytes_sink(uint32_t state, uint32_t op, uint32_t slot,
+    uint32_t generation, const unsigned char *src, uint32_t src_length,
+    const unsigned char *text, uint32_t text_length, uint32_t argc,
+    const uint32_t *params, titan_browser_response *response);
 
 /* Host calendar for the launcher's localtime_r, localtime and mktime, which
  * replace wasi-libc's UTC-only ones. localtime fills tm_sec..tm_isdst and

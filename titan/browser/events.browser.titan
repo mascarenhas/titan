@@ -1,0 +1,270 @@
+--- Coalescing DOM event, animation-frame, and ResizeObserver wrappers for `titan.browser`.
+-- @module titan.browser
+-- @usage standard-library-browser.md
+
+local const MAX_DOM_EVENT_SPECS = 32
+
+--- Specification for one DOM event listener registered via `listen_dom_events`.
+-- @field type DOM event type name (for example `"keydown"`, `"pointermove"`, `"wheel"`, or `"submit"`).
+-- @field coalesce Optional coalescing policy: `"none"`, `"replace"`, or `"accumulate"`.
+-- @field passive Optional passive listener flag (defaults to `false` when preventing default).
+-- @field capture Optional capture-phase flag (default `false`).
+-- @field prevent_default Optional flag calling `preventDefault()` synchronously during dispatch.
+-- @field prevent_codes Optional comma-separated `KeyboardEvent.code` list to prevent synchronously.
+-- @field stop_propagation Optional flag calling `stopPropagation()` synchronously during dispatch.
+-- @field ignore_selector Optional CSS selector matched via `closest()` to ignore matching targets.
+-- @field ignore_skips_emit Optional flag; when `true` (default with `ignore_selector`), ignored events are not emitted.
+-- @field match_selector Optional CSS selector matched via `closest()` for event delegation.
+-- @field extract_attr Optional attribute name extracted synchronously from the matched element.
+-- @usage standard-library-browser.md#coalescing-dom-event-adapters
+record DomEventSpec
+  const type: string
+  const coalesce: string?
+  const passive: boolean?
+  const capture: boolean?
+  const prevent_default: boolean?
+  const prevent_codes: string?
+  const stop_propagation: boolean?
+  const ignore_selector: string?
+  const ignore_skips_emit: boolean?
+  const match_selector: string?
+  const extract_attr: string?
+end
+
+--- Configuration options for `listen_dom_events`.
+-- @field max_queue Optional discrete event queue ceiling in `[1, 4096]` (default `256`).
+-- @field signal Optional `AbortSignal` handle whose abort detaches the listener.
+-- @usage standard-library-browser.md#coalescing-dom-event-adapters
+record DomEventConfig
+  const max_queue: integer?
+  const signal: BrowserHandle?
+end
+
+local record ListenerRef
+  request: BrowserRequest?
+end
+
+local function decode_event_float(item: BrowserValue, label: string): float
+  case item
+  when is_float(x) then
+    return x
+  when is_integer(n) then
+    return n as float
+  end
+  raise "browser " .. label .. " expected numeric value"
+end
+
+local function decode_event_int(item: BrowserValue, label: string): integer
+  const n? = item:as_safe_int()
+  if n == nil then
+    raise "browser " .. label .. " expected safe integer value"
+  end
+  return n
+end
+
+local function make_typed_error_callback(
+    ref: ListenerRef,
+    on_error: (function (string, BrowserHandle, boolean): ())?): Callable
+  return function (...: BrowserValue): BrowserValue
+    local msg = ""
+    if #... >= 1 then
+      case ...[1]
+      when is_string(text) then
+        msg = text
+      end
+    end
+    local thrown: BrowserHandle? = nil
+    if #... >= 2 then
+      case ...[2]
+      when is_handle(handle) then
+        thrown = handle
+      end
+    end
+    local is_terminal = false
+    if #... >= 3 then
+      case ...[3]
+      when is_boolean(flag) then
+        is_terminal = flag
+      end
+    end
+    defer do
+      if is_terminal then
+        const current? = ref.request
+        if current ~= nil then
+          ref.request = nil
+          current:close()
+        end
+      end
+    end
+    if on_error ~= nil then
+      if thrown ~= nil then
+        on_error(msg, thrown, is_terminal)
+      else
+        raise "browser event failure arrived without a thrown handle"
+      end
+    elseif thrown ~= nil then
+      thrown:close()
+    end
+    return BrowserValue.is_nil()
+  end
+end
+
+--- Subscribe to one or more coalescing or bounded-discrete DOM events on `target`.
+-- Wraps the reserved `titan:dom_events` SDK source: validates target DOM capabilities and
+-- CSS selectors before attaching listeners, executes declarative dispatch-time `preventDefault`
+-- and `closest()` filtering without Wasm reentry, delivers ordered per-family scalar tuples to
+-- `on_event`, and automatically closes the request on host `AbortSignal` termination (`is_terminal == true`).
+-- @param target `EventTarget` handle carrying required `domObserve` (and `domPrevent`/`domExtract` when used) rights.
+-- @param specs Non-empty array of 1 to 32 `DomEventSpec` records.
+-- @param on_event Listener callback receiving the ordered per-family event tuple.
+-- @param on_error Failure callback receiving `(message, thrown_handle, is_terminal)` for queue overflow or abort termination.
+-- @param config Optional `DomEventConfig` (`max_queue`, `signal`).
+-- @return A tracked listener `BrowserRequest` (already closed if `config.signal` was pre-aborted).
+-- @usage standard-library-browser.md#coalescing-dom-event-adapters
+function listen_dom_events(
+    target: BrowserHandle,
+    specs: {DomEventSpec},
+    on_event: function (...: BrowserValue): BrowserValue,
+    on_error: function (...: BrowserValue): BrowserValue,
+    config: DomEventConfig?): BrowserRequest
+  const spec_count = #specs
+  if spec_count < 1 or spec_count > MAX_DOM_EVENT_SPECS then
+    raise "browser dom_events requires 1 to 32 event specifications"
+  end
+  const args: {BrowserValue} = {}
+  args[1] = BrowserValue.is_handle(target)
+  if config ~= nil then
+    const cfg = BrowserOptions()
+    cfg:set_opt_safe_int("maxQueue", config.max_queue)
+    cfg:set_opt_handle("signal", config.signal)
+    args[2] = BrowserValue.is_options(cfg)
+  else
+    args[2] = BrowserValue.is_nil()
+  end
+  for index = 1, spec_count do
+    const spec = specs[index]
+    const opt = BrowserOptions()
+    opt:set_string("type", spec.type)
+    opt:set_opt_string("coalesce", spec.coalesce)
+    opt:set_opt_boolean("passive", spec.passive)
+    opt:set_opt_boolean("capture", spec.capture)
+    opt:set_opt_boolean("preventDefault", spec.prevent_default)
+    opt:set_opt_string("preventCodes", spec.prevent_codes)
+    opt:set_opt_boolean("stopPropagation", spec.stop_propagation)
+    opt:set_opt_string("ignoreSelector", spec.ignore_selector)
+    opt:set_opt_boolean("ignoreSkipsEmit", spec.ignore_skips_emit)
+    opt:set_opt_string("matchSelector", spec.match_selector)
+    opt:set_opt_string("extractAttr", spec.extract_attr)
+    args[2 + index] = BrowserValue.is_options(opt)
+  end
+  const source = binding("titan:dom_events")
+  defer source:close()
+  const ref = ListenerRef { request = nil }
+  const wrapped_error = function (...: BrowserValue): BrowserValue
+    local is_terminal = false
+    if #... >= 3 then
+      case ...[3]
+      when is_boolean(flag) then
+        is_terminal = flag
+      end
+    end
+    defer do
+      if is_terminal then
+        const current? = ref.request
+        if current ~= nil then
+          ref.request = nil
+          current:close()
+        end
+      end
+    end
+    return on_error(...)
+  end
+  const req = source:listen(on_event, wrapped_error, ...args)
+  ref.request = req
+  return req
+end
+
+--- Subscribe to coalescing `requestAnimationFrame` callbacks via the reserved `titan:raf` SDK source.
+-- Coalesces queued frames in place before delivery, invoking `on_frame(timestamp, skipped_count)`,
+-- and automatically closes the request when `signal` terminates it.
+-- @param on_frame Frame callback receiving `(timestamp: float, skipped_count: integer)`.
+-- @param on_error Optional failure callback receiving `(message, thrown_handle, is_terminal)`.
+-- @param signal Optional `AbortSignal` handle whose abort cancels the animation-frame loop.
+-- @return A tracked listener `BrowserRequest` (already closed if `signal` was pre-aborted).
+-- @usage standard-library-browser.md#coalescing-dom-event-adapters
+function listen_raf(
+    on_frame: function (float, integer): (),
+    on_error: (function (string, BrowserHandle, boolean): ())?,
+    signal: BrowserHandle?): BrowserRequest
+  const source = binding("titan:raf")
+  defer source:close()
+  const ref = ListenerRef { request = nil }
+  const wrapped_frame = function (...: BrowserValue): BrowserValue
+    if #... < 2 then
+      raise "browser raf callback expected 2 arguments"
+    end
+    const timestamp = decode_event_float(...[1], "raf timestamp")
+    const skipped = decode_event_int(...[2], "raf skipped count")
+    on_frame(timestamp, skipped)
+    return BrowserValue.is_nil()
+  end
+  const wrapped_error = make_typed_error_callback(ref, on_error)
+  local req: BrowserRequest
+  if signal ~= nil then
+    const opt = BrowserOptions()
+    opt:set_handle("signal", signal)
+    req = source:listen(wrapped_frame, wrapped_error, BrowserValue.is_options(opt))
+  else
+    req = source:listen(wrapped_frame, wrapped_error)
+  end
+  ref.request = req
+  return req
+end
+
+--- Subscribe to coalescing `ResizeObserver` notifications on `target` via the reserved `titan:resize` SDK source.
+-- Coalesces resize snapshots in place before delivery without exposing raw `ResizeObserverEntry` handles,
+-- invoking `on_resize(content_width, content_height, border_width, border_height, device_pixel_ratio)`,
+-- and automatically closes the request when `signal` terminates it.
+-- @param target `Element` handle carrying `domObserve` capability.
+-- @param on_resize Resize callback receiving `(content_w, content_h, border_w, border_h, dpr)`.
+-- @param on_error Optional failure callback receiving `(message, thrown_handle, is_terminal)`.
+-- @param box Optional ResizeObserver box model (`"content-box"`, `"border-box"`, or `"device-pixel-content-box"`).
+-- @param signal Optional `AbortSignal` handle whose abort disconnects the observer.
+-- @return A tracked listener `BrowserRequest` (already closed if `signal` was pre-aborted).
+-- @usage standard-library-browser.md#coalescing-dom-event-adapters
+function listen_resize(
+    target: BrowserHandle,
+    on_resize: function (float, float, float, float, float): (),
+    on_error: (function (string, BrowserHandle, boolean): ())?,
+    box: string?,
+    signal: BrowserHandle?): BrowserRequest
+  const source = binding("titan:resize")
+  defer source:close()
+  const ref = ListenerRef { request = nil }
+  const wrapped_resize = function (...: BrowserValue): BrowserValue
+    if #... < 5 then
+      raise "browser resize callback expected 5 arguments"
+    end
+    const content_w = decode_event_float(...[1], "resize content width")
+    const content_h = decode_event_float(...[2], "resize content height")
+    const border_w = decode_event_float(...[3], "resize border width")
+    const border_h = decode_event_float(...[4], "resize border height")
+    const dpr = decode_event_float(...[5], "resize device pixel ratio")
+    on_resize(content_w, content_h, border_w, border_h, dpr)
+    return BrowserValue.is_nil()
+  end
+  const wrapped_error = make_typed_error_callback(ref, on_error)
+  local req: BrowserRequest
+  if box ~= nil or signal ~= nil then
+    const opt = BrowserOptions()
+    opt:set_opt_string("box", box)
+    opt:set_opt_handle("signal", signal)
+    req = source:listen(
+        wrapped_resize, wrapped_error,
+        BrowserValue.is_handle(target), BrowserValue.is_options(opt))
+  else
+    req = source:listen(wrapped_resize, wrapped_error, BrowserValue.is_handle(target))
+  end
+  ref.request = req
+  return req
+end

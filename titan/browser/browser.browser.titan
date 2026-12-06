@@ -2,6 +2,7 @@ local gc = import "gc"
 
 foreign import "stdio.h"
 foreign import "stdlib.h"
+foreign import "stdint.h"
 foreign import "string.h"
 foreign import "lua.h"
 foreign import "lauxlib.h"
@@ -51,6 +52,28 @@ record BrowserPin
   local generation: foreign uint32_t
 end
 
+--- An explicitly owned handle for a restricted non-yielding synchronous JavaScript callback.
+-- @usage standard-library-browser.md#synchronous-javascript-callbacks
+record BrowserSyncCallback
+  local const state: foreign uint32_t
+  local slot: foreign uint32_t
+  local generation: foreign uint32_t
+end
+
+local record OptionPair
+  const key: string
+  const val: BrowserValue
+end
+
+--- Bounded outbound JavaScript plain-object options bag (max depth 2, max 64 total pairs).
+-- @usage standard-library-browser.md#bounded-options-bags
+record BrowserOptions
+  local const entries: {OptionPair}
+  local const seen: {string: boolean}
+  local has_nested: boolean
+  local total_pairs: integer
+end
+
 --- A normally returned JavaScript exception, raised only after the import returns.
 -- @field message Copied diagnostic text.
 -- @field thrown Retained exact thrown JavaScript value.
@@ -71,14 +94,20 @@ union BrowserValue
   is_bytes(string)
   is_handle(BrowserHandle)
   is_callable(function (...: BrowserValue): BrowserValue)
+  is_sync_callable(BrowserSyncCallback)
+  is_options(BrowserOptions)
 end
 
 local type Callable = function (...: BrowserValue): BrowserValue
+
+local const PIN_SHARED = 0
+local const PIN_SYNC = 1
 
 local record Pin
   const slot: integer
   const generation: integer
   const callback: Callable
+  const mode: integer
   wrapper_live: boolean
   holds: integer
   -- A one-shot request's closure pin names the request's holds.
@@ -134,9 +163,9 @@ local owner_state = false
 local drive_active = false
 local delivering = false
 
--- Open BrowserPins of this Lua state, a wake source for its drive: relinquish
--- passes WAIT_HELD while the count is above zero, and closing the last pin
--- wakes a parked drive. A pin counts once its slot is set, drive or no drive.
+-- Open BrowserPins and BrowserSyncCallbacks of this Lua state, a wake source
+-- for its drive: relinquish passes WAIT_HELD while the count is above zero, and
+-- closing the last pin wakes a parked drive. A pin counts once its slot is set.
 local open_pins = 0
 
 local foreign function mark_closing(state: *titan_browser_state_record)
@@ -308,7 +337,7 @@ local function check_utf8(text: string)
   if remaining ~= 0 then raise "browser string is not valid UTF-8" end
 end
 
-local function allocate_pin(callback: Callable): Pin
+local function allocate_pin(callback: Callable, mode: integer): Pin
   local slot = 0
   local generation = 0
   local free_index = #free_slots
@@ -332,11 +361,14 @@ local function allocate_pin(callback: Callable): Pin
     slot = slot,
     generation = generation,
     callback = callback,
+    mode = mode,
     wrapper_live = false,
     holds = 0,
     request = nil,
   }
-  pins_by_fn[callback] = pin
+  if mode == PIN_SHARED then
+    pins_by_fn[callback] = pin
+  end
   do
     pins_by_slot[slot] = pin
     slot_generations[slot] = generation
@@ -347,7 +379,9 @@ local function allocate_pin(callback: Callable): Pin
       free_slots[slot] = nil
     end
   catch
-    pins_by_fn[callback] = nil
+    if mode == PIN_SHARED and pins_by_fn[callback] == pin then
+      pins_by_fn[callback] = nil
+    end
     pins_by_slot[slot] = nil
     raise
   end
@@ -363,7 +397,9 @@ local function Pin:retire_if_unused()
   if not self.wrapper_live and self.holds <= 0 then
     if pins_by_slot[self.slot] == self then
       pins_by_slot[self.slot] = nil
-      pins_by_fn[self.callback] = nil
+      if self.mode == PIN_SHARED and pins_by_fn[self.callback] == self then
+        pins_by_fn[self.callback] = nil
+      end
       free_slots[#free_slots + 1] = self.slot
     end
   end
@@ -394,7 +430,7 @@ local function pin_wrapper(callback: Callable, state: foreign uint32_t,
   const index = #provisioned + 1
   provisioned[index] = entry
   const existing? = pins_by_fn[callback]
-  const pin: Pin = existing or allocate_pin(callback)
+  const pin: Pin = existing or allocate_pin(callback, PIN_SHARED)
   const created = ffi.titan_browser_host_callable(state, pin.slot, pin.generation) ~= 0
   if not pin.wrapper_live or created then
     entry.pin = pin
@@ -411,7 +447,7 @@ local function pin_request_hold(callback: Callable,
   const index = #provisioned + 1
   provisioned[index] = entry
   const existing? = pins_by_fn[callback]
-  const pin: Pin = existing or allocate_pin(callback)
+  const pin: Pin = existing or allocate_pin(callback, PIN_SHARED)
   entry.pin = pin
   pin.holds = pin.holds + 1
   return pin
@@ -469,10 +505,18 @@ local function BrowserHandle:checked_state(): foreign uint32_t
   return state
 end
 
-local function encode_value(item: BrowserValue, state: foreign uint32_t,
-                            slot: foreign *titan_browser_value,
-                            provisioned: {ProvisionalPin},
-                            reusable_entry: ProvisionalPin?)
+local function ensure_provisioned(provisioned: {ProvisionalPin}?): {ProvisionalPin}
+  if provisioned ~= nil then return provisioned end
+  return {}
+end
+
+local function encode_value_ext(
+    item: BrowserValue,
+    state: foreign uint32_t,
+    slot: foreign *titan_browser_value,
+    provisioned: {ProvisionalPin}?,
+    reusable_entry: ProvisionalPin?,
+    bags: {owned titan_browser_option_entry[]}?): ({ProvisionalPin}?, {owned titan_browser_option_entry[]}?)
   case item
   when is_nil() then
     slot.kind = ffi.TITAN_BROWSER_NIL as foreign uint32_t
@@ -503,12 +547,26 @@ local function encode_value(item: BrowserValue, state: foreign uint32_t,
     slot.slot = handle.slot
     slot.generation = handle.generation
   when is_callable(callback) then
-    const pin = pin_wrapper(callback, state, provisioned, reusable_entry)
+    const prov = ensure_provisioned(provisioned)
+    const pin = pin_wrapper(callback, state, prov, reusable_entry)
     slot.kind = ffi.TITAN_BROWSER_CALLABLE as foreign uint32_t
     slot.state = state
     slot.slot = pin.slot
     slot.generation = pin.generation
+    return prov, bags
+  when is_sync_callable(callback) then
+    if callback.slot == 0 or callback.state ~= state then
+      raise "browser sync callback is closed or belongs to another state"
+    end
+    slot.kind = ffi.TITAN_BROWSER_SYNC_CALLABLE as foreign uint32_t
+    slot.state = state
+    slot.slot = callback.slot
+    slot.generation = callback.generation
+  when is_options(bag) then
+    const next_bags? = encode_options_bag(bag, state, slot, bags)
+    return provisioned, next_bags
   end
+  return provisioned, bags
 end
 
 -- `borrowed` marks a C caller's arguments (call_sync), whose handle slots
@@ -547,7 +605,7 @@ local function decode_value(raw: foreign const *titan_browser_value,
       raise "browser callable belongs to another or retired state"
     end
     const pin? = pins_by_slot[raw.slot]
-    if pin == nil or pin.generation ~= raw.generation then
+    if pin == nil or pin.generation ~= raw.generation or pin.mode ~= PIN_SHARED then
       raise "browser callable is released"
     end
     return BrowserValue.is_callable(pin.callback)
@@ -607,7 +665,7 @@ local function invoke_work(
     args: foreign const *titan_browser_value,
     queued: boolean)
   const pin? = pins_by_slot[slot]
-  if pin == nil or pin.generation ~= generation then
+  if pin == nil or pin.generation ~= generation or pin.mode ~= PIN_SHARED then
     raise "browser callable is released"
   end
   const count: integer = argc
@@ -626,7 +684,10 @@ local function invoke_work(
   end
   const result = pin.callback(...decoded)
   local encoded = foreign titan_browser_value.new()
-  encode_value(result, state, encoded, invoke_provisioned, invoke_provisional_item)
+  local bags: {owned titan_browser_option_entry[]}?
+  const _?, encoded_bags? = encode_value_ext(
+      result, state, encoded, invoke_provisioned, invoke_provisional_item, nil)
+  bags = encoded_bags
   -- Observe any close/GC triggered before completion (e.g. identity_gc).
   current_state()
   if (encoded.kind == ffi.TITAN_BROWSER_HANDLE or
@@ -663,7 +724,9 @@ catch
     if not prov_pin.wrapper_live and prov_pin.holds <= 0 then
       if pins_by_slot[prov_pin.slot] == prov_pin then
         pins_by_slot[prov_pin.slot] = nil
-        pins_by_fn[prov_pin.callback] = nil
+        if prov_pin.mode == PIN_SHARED and pins_by_fn[prov_pin.callback] == prov_pin then
+          pins_by_fn[prov_pin.callback] = nil
+        end
         free_slots[#free_slots + 1] = prov_pin.slot
       end
     end
@@ -711,7 +774,9 @@ local function apply_release(slot: foreign uint32_t, generation: foreign uint32_
     if pin.holds <= 0 then
       if pins_by_slot[pin.slot] == pin then
         pins_by_slot[pin.slot] = nil
-        pins_by_fn[pin.callback] = nil
+        if pin.mode == PIN_SHARED and pins_by_fn[pin.callback] == pin then
+          pins_by_fn[pin.callback] = nil
+        end
         free_slots[#free_slots + 1] = pin.slot
       end
     end
@@ -852,13 +917,15 @@ function BrowserHandle:call(...: BrowserValue): BrowserValue
     extra = buffer
     slots = buffer
   end
-  const provisioned: {ProvisionalPin} = {}
+  local provisioned: {ProvisionalPin}?
+  local bags: {owned titan_browser_option_entry[]}?
   do
     for index = 1, count do
-      encode_value(...[index], state, slots + (index - 1), provisioned, nil)
+      provisioned, bags = encode_value_ext(
+          ...[index], state, slots + (index - 1), provisioned, nil, bags)
     end
   catch
-    rollback_provisioned(state, provisioned)
+    if provisioned ~= nil then rollback_provisioned(state, provisioned) end
     raise
   end
   local response = foreign titan_browser_response.new()
@@ -866,7 +933,7 @@ function BrowserHandle:call(...: BrowserValue): BrowserValue
   ffi.titan_browser_host_call(
       state, self.slot, self.generation, count, slots, response)
   if response.status ~= ffi.TITAN_BROWSER_OK then
-    rollback_provisioned(state, provisioned)
+    if provisioned ~= nil then rollback_provisioned(state, provisioned) end
     check_response(response)
   end
   const result = decode_value(response.value, state)
@@ -908,12 +975,14 @@ local function BrowserHandle:request(
     slots = buffer
   end
   const provisioned: {ProvisionalPin} = {}
+  local bags: {owned titan_browser_option_entry[]}?
   local completion_pin: Pin?
   local failure_pin: Pin?
+  const is_one_shot = mode ~= ffi.TITAN_BROWSER_LISTEN
   do
-    -- A one-shot pins closures of its own, so that its holds drop as soon as
-    -- the caller's callback returns or raises.
-    if mode == ffi.TITAN_BROWSER_START then
+    -- One-shot modes (START, INVOKE_ASYNC, CALL_ASYNC, AWAIT_PROMISE) pin
+    -- closures of their own, so holds drop as soon as the callback returns or raises.
+    if is_one_shot then
       completion_pin = pin_request_hold(function (...: BrowserValue): BrowserValue
         defer holds:drop()
         return completion(...)
@@ -927,7 +996,9 @@ local function BrowserHandle:request(
       failure_pin = pin_request_hold(failure, provisioned)
     end
     for index = 1, count do
-      encode_value(...[index], state, slots + (index - 1), provisioned, nil)
+      const _?, next_bags? = encode_value_ext(
+          ...[index], state, slots + (index - 1), provisioned, nil, bags)
+      bags = next_bags
     end
   catch
     rollback_provisioned(state, provisioned)
@@ -946,9 +1017,16 @@ local function BrowserHandle:request(
     rollback_provisioned(state, provisioned)
     check_response(response)
   end
+  if response.value.slot == 0 then
+    rollback_provisioned(state, provisioned)
+    if response.value.scalar.integer ~= 0 then
+      return owner
+    end
+    raise "browser request identity is absent"
+  end
   holds.completion = completion_pin
   holds.failure = failure_pin
-  if mode == ffi.TITAN_BROWSER_START then
+  if is_one_shot then
     completion_pin.request = holds
     failure_pin.request = holds
   end
@@ -989,7 +1067,10 @@ const RELINQUISH_IDLE = 1
 const RELINQUISH_DISPOSING = 2
 
 local function require_drive(message: string)
-  if not drive_active or delivering or L ~= ffi.lmacro_mainthread(L) then raise message end
+  if not drive_active or delivering or L ~= ffi.lmacro_mainthread(L) or
+     ffi.titan_no_switch(L) ~= 0 then
+    raise message
+  end
 end
 
 --- True in the Lua state that the generated launcher created as the instance owner.
@@ -1001,7 +1082,8 @@ end
 --- Begin the instance drive; only the owner state's main thread drives, once at a time.
 -- @usage standard-library-browser.md#driver-interface-low-level
 function drive_begin()
-  if not owner_state or L ~= ffi.lmacro_mainthread(L) then
+  if not owner_state or L ~= ffi.lmacro_mainthread(L) or
+     ffi.titan_no_switch(L) ~= 0 then
     raise "browser drive requires the instance owner's main thread"
   end
   if drive_active then raise "browser drive is already active" end
@@ -1127,7 +1209,7 @@ function pin(callback: Callable): BrowserPin
   const owner = BrowserPin { state = state, slot = 0, generation = 0 }
   gc.finalizable<|value|>(owner, pin_finalize)
   const existing? = pins_by_fn[callback]
-  const entry = existing or allocate_pin(callback)
+  const entry = existing or allocate_pin(callback, PIN_SHARED)
   entry.holds = entry.holds + 1
   owner.slot = entry.slot
   owner.generation = entry.generation
@@ -1156,11 +1238,62 @@ function BrowserPin:close()
   if open_pins == 0 then wake() end
 end
 
+local function sync_callback_finalize(candidate: value)
+  const self: BrowserSyncCallback = candidate
+  self:close()
+end
+
+--- Pin a restricted non-yielding Titan callable for synchronous JavaScript invocation; close explicitly when done.
+-- @param callback Synchronous Titan callable taking marshalled values and returning one value.
+-- @return Owned BrowserSyncCallback handle whose JS wrapper stays stable until close().
+-- @usage standard-library-browser.md#synchronous-javascript-callbacks
+function sync_callback(callback: Callable): BrowserSyncCallback
+  if state_closing() then raise "browser state is closing" end
+  const state = current_state()
+  const owner = BrowserSyncCallback { state = state, slot = 0, generation = 0 }
+  gc.finalizable<|value|>(owner, sync_callback_finalize)
+  const entry = allocate_pin(callback, PIN_SYNC)
+  entry.holds = 1
+  owner.slot = entry.slot
+  owner.generation = entry.generation
+  open_pins = open_pins + 1
+  return owner
+end
+
+--- True while this synchronous callback handle has not been closed.
+-- @usage standard-library-browser.md#synchronous-javascript-callbacks
+function BrowserSyncCallback:is_open(): boolean
+  return self.slot ~= 0
+end
+
+--- Close this synchronous callback, invalidating its JavaScript wrapper and dropping its pin hold.
+-- Closing an already-closed handle is a no-op.
+-- @usage standard-library-browser.md#synchronous-javascript-callbacks
+function BrowserSyncCallback:close()
+  const slot = self.slot
+  if slot == 0 then return end
+  self.slot = 0
+  const generation = self.generation
+  if state_record.token ~= 0 then
+    ffi.titan_browser_host_sync_callable_close(self.state, slot, generation)
+  end
+  const entry? = pins_by_slot[slot]
+  if entry ~= nil and entry.generation == generation then
+    if entry.holds > 0 then entry.holds = entry.holds - 1 end
+    entry:retire_if_unused()
+  end
+  open_pins = open_pins - 1
+  if open_pins == 0 then wake() end
+end
+
 -- Audited stack transaction: makes the next nesting level's callback thread,
 -- once per depth, and publishes it for a nested callback.
 local function prepare_callback_thread()
   const current: foreign *titan_browser_state_record = state_record
   const depth: integer = current.callback_depth
+  if depth >= ffi.TITAN_BROWSER_MAX_SYNC_CALLBACK_DEPTH then
+    return
+  end
   local level? = callback_threads[depth + 1]
   if level == nil then
     const top = ffi.lua_gettop(L)
@@ -1186,21 +1319,28 @@ end
 -- malloc-owned copy of their bytes. Returns false, writing nothing, when that
 -- copy cannot be allocated.
 local function encode_sync_result(item: BrowserValue, state: foreign uint32_t,
-                                  result: foreign *titan_browser_sync_result,
-                                  provisioned: {ProvisionalPin}): boolean
+                                  result: foreign *titan_browser_sync_result): (boolean, {ProvisionalPin}?)
+  case item
+  when is_options(_) then
+    raise "browser options bag cannot be returned from a synchronous callback"
+  end
   local encoded = foreign titan_browser_value.new()
-  encode_value(item, state, encoded, provisioned, nil)
+  const provisioned?, _? = encode_value_ext(item, state, encoded, nil, nil, nil)
   if (encoded.kind == ffi.TITAN_BROWSER_HANDLE or
       encoded.kind == ffi.TITAN_BROWSER_CALLABLE) and
      ffi.titan_browser_host_identity_live(
          encoded.state, encoded.slot, encoded.generation, encoded.kind) == 0 then
+    if provisioned ~= nil then rollback_provisioned(state, provisioned) end
     raise "browser identity is released or belongs to a closed state"
   end
   const length: integer = encoded.length
   if (encoded.kind == ffi.TITAN_BROWSER_STRING or encoded.kind == ffi.TITAN_BROWSER_BYTES) and
      length > 0 then
     const bytes = ffi.malloc(length) as foreign *unsigned char
-    if bytes == nil then return false end
+    if bytes == nil then
+      if provisioned ~= nil then rollback_provisioned(state, provisioned) end
+      return false, nil
+    end
     ffi.memcpy(bytes, encoded.bytes, length)
     result.value.bytes = bytes
     result.value.length = encoded.length
@@ -1210,7 +1350,7 @@ local function encode_sync_result(item: BrowserValue, state: foreign uint32_t,
   result.value.scalar.integer = encoded.scalar.integer
   result.value.slot = encoded.slot
   result.value.generation = encoded.generation
-  return true
+  return true, provisioned
 end
 
 -- Frees and clears a result value that an earlier step wrote.
@@ -1232,13 +1372,15 @@ local function call_sync_work(identity: foreign const *titan_browser_identity,
                               args: foreign const *titan_browser_value,
                               result: foreign *titan_browser_sync_result)
   const state = identity.state
-  -- The handler rolls back `provisioned`, so it lives outside the protected
-  -- block: a body and its catch are sibling scopes.
-  const provisioned: {ProvisionalPin} = {}
   do
     const pin? = pins_by_slot[identity.slot]
     if pin == nil or pin.generation ~= identity.generation then
       raise "browser callable is released"
+    end
+    const reserved: integer = result.reserved
+    if (reserved & ffi.TITAN_BROWSER_SYNC_REQUIRE_SYNC_PIN) ~= 0 and
+       pin.mode ~= PIN_SYNC then
+      raise "browser sync callback requires a BrowserSyncCallback pin"
     end
     const count: integer = argc
     if count > 0 and args == nil then raise "browser callback arguments have no storage" end
@@ -1256,18 +1398,22 @@ local function call_sync_work(identity: foreign const *titan_browser_identity,
       end
     end
     const value = pin.callback(...decoded)
-    const copied = encode_sync_result(value, state, result, provisioned)
-    -- No JavaScript wrapper will hold a returned callable: C's copy stays
-    -- valid only while a BrowserPin or a live wrapper holds the function.
-    rollback_provisioned(state, provisioned)
+    const copied, provisioned? = encode_sync_result(value, state, result)
     if copied then
+      -- C callers (reserved bit 0 clear) do not expose a returned CallableView,
+      -- so provisional wrappers roll back immediately. JS sync-callback callers
+      -- (TITAN_BROWSER_SYNC_EXPOSE_CALLABLE set) own exposing or rolling back
+      -- a returned CallableView wrapper.
+      if provisioned ~= nil and
+         (reserved & ffi.TITAN_BROWSER_SYNC_EXPOSE_CALLABLE) == 0 then
+        rollback_provisioned(state, provisioned)
+      end
       result.status = ffi.TITAN_BROWSER_OK as foreign uint32_t
     else
       result.status = ffi.TITAN_BROWSER_MEMORY as foreign uint32_t
     end
   catch
     const trace = traceback
-    rollback_provisioned(state, provisioned)
     clear_sync_value(result)
     -- Both copies or MEMORY: never an error with its data missing.
     const message = error_message(error)
@@ -1343,6 +1489,10 @@ local foreign function callback_begin(token: uint32_t,
   local state = callback_state(token)
   if state == nil then
     refusal[0] = "browser state is closed, closing or uninitialized"
+    return ffi.TITAN_BROWSER_STATE as int
+  end
+  if state.callback_depth >= ffi.TITAN_BROWSER_MAX_SYNC_CALLBACK_DEPTH then
+    refusal[0] = "synchronous callback nesting limit exceeded"
     return ffi.TITAN_BROWSER_STATE as int
   end
   if ffi.titan_browser_host_callback(token, 1) == 0 then

@@ -1,0 +1,389 @@
+--- Safe-integer conversions and bounded outbound options bags for `titan.browser`.
+-- @module titan.browser
+-- @usage standard-library-browser.md
+
+local const MIN_SAFE_INTEGER = -9007199254740991
+local const MAX_SAFE_INTEGER = 9007199254740991
+local const MIN_SAFE_FLOAT = -9007199254740991.0
+local const MAX_SAFE_FLOAT = 9007199254740991.0
+local const MAX_OPTIONS_PAIRS = 64
+local const MAX_OPTIONS_KEY_BYTES = 256
+
+--- Construct a floating-point BrowserValue from an integer within the exact IEEE-754 safe-integer range.
+-- Raises when `n` lies outside `[-(2^53 - 1), 2^53 - 1]` before converting to `float`.
+-- @param n Exact integer in `[-9007199254740991, 9007199254740991]`.
+-- @return A `BrowserValue.is_float` that marshals as a JavaScript `Number` without precision loss.
+-- @usage standard-library-browser.md#safe-integers
+function BrowserValue.safe_int(n: integer): BrowserValue
+  if n < MIN_SAFE_INTEGER or n > MAX_SAFE_INTEGER then
+    raise "browser safe_int value is outside exact IEEE-754 integer range"
+  end
+  return BrowserValue.is_float(n as float)
+end
+
+--- Decode an exact safe integer from an `is_integer` or finite integral `is_float` BrowserValue.
+-- Returns `nil` for non-numeric values, fractional floats, `NaN`, infinities, and values outside `±(2^53 - 1)`.
+-- @return The exact integer in `[-(2^53 - 1), 2^53 - 1]`, or `nil`.
+-- @usage standard-library-browser.md#safe-integers
+function BrowserValue:as_safe_int(): integer?
+  case self
+  when is_integer(n) then
+    if n >= MIN_SAFE_INTEGER and n <= MAX_SAFE_INTEGER then
+      return n
+    end
+    return nil
+  when is_float(x) then
+    if x == x and x >= MIN_SAFE_FLOAT and x <= MAX_SAFE_FLOAT and (x is integer) then
+      return x as integer
+    end
+    return nil
+  end
+  return nil
+end
+
+--- Create an empty bounded outbound JavaScript options bag (max depth 2, max 64 total pairs).
+-- @return An empty `BrowserOptions` builder.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions.new(): BrowserOptions
+  return {
+    entries = {},
+    seen = {},
+    has_nested = false,
+    total_pairs = 0,
+  }
+end
+
+--- Add a validated key-value entry to this outbound options bag, returning `self` for chaining.
+-- Rejects invalid UTF-8 keys, keys exceeding 256 UTF-8 bytes, `"__proto__"`, duplicate keys,
+-- callables, nesting beyond depth 2, and bags exceeding 64 total pairs. Nested child bags are
+-- shallow-snapshotted on insertion so subsequent mutations to the child do not affect this bag.
+-- If validation or allocation raises, the bag remains completely unchanged.
+-- @param key Valid UTF-8 property name (at most 256 bytes, never `"__proto__"`).
+-- @param val Marshalled outbound `BrowserValue` (never `is_callable` or `is_sync_callable`).
+-- @return `self`.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions:set(key: string, val: BrowserValue): BrowserOptions
+  check_utf8(key)
+  if #key > MAX_OPTIONS_KEY_BYTES then
+    raise "browser option key exceeds maximum of 256 UTF-8 bytes"
+  end
+  if key == "__proto__" then
+    raise "browser option key '__proto__' is forbidden"
+  end
+  if self.seen[key] then
+    raise "duplicate browser option key"
+  end
+  local stored_val: BrowserValue = val
+  local next_total: integer = self.total_pairs + 1
+  local is_nested = false
+  case val
+  when is_callable() then
+    raise "browser options bag cannot contain callables"
+  when is_sync_callable() then
+    raise "browser options bag cannot contain callables"
+  when is_string(text) then
+    check_utf8(text)
+    if next_total > MAX_OPTIONS_PAIRS then
+      raise "browser options exceeds maximum of 64 total pairs"
+    end
+  when is_options(child) then
+    if child == self or child.has_nested then
+      raise "browser options nesting exceeds maximum depth of 2"
+    end
+    const child_entries = child.entries
+    const child_count = #child_entries
+    if self.total_pairs + 1 + child_count > MAX_OPTIONS_PAIRS then
+      raise "browser options exceeds maximum of 64 total pairs"
+    end
+    const copied: {OptionPair} = {}
+    for index = 1, child_count do
+      copied[index] = child_entries[index]
+    end
+    const snap: BrowserOptions = {
+      entries = copied,
+      seen = {},
+      has_nested = false,
+      total_pairs = child_count,
+    }
+    stored_val = BrowserValue.is_options(snap)
+    next_total = self.total_pairs + 1 + child_count
+    is_nested = true
+  else
+    if next_total > MAX_OPTIONS_PAIRS then
+      raise "browser options exceeds maximum of 64 total pairs"
+    end
+  end
+  const pair = OptionPair { key = key, val = stored_val }
+  const idx = #self.entries + 1
+  do
+    self.entries[idx] = pair
+    self.seen[key] = true
+  catch
+    self.entries[idx] = nil
+    self.seen[key] = nil
+    raise
+  end
+  self.total_pairs = next_total
+  if is_nested then
+    self.has_nested = true
+  end
+  return self
+end
+
+--- Set an explicit JavaScript `null` own property for `key`, returning `self`.
+-- Unlike `set_opt_*` with `nil`, this emits a present property whose value is `null`.
+-- @param key Valid UTF-8 property name.
+-- @return `self`.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions:set_null(key: string): BrowserOptions
+  return self:set(key, BrowserValue.is_nil())
+end
+
+--- Set a boolean property for `key`, returning `self`.
+-- @param key Valid UTF-8 property name.
+-- @param val Boolean property value.
+-- @return `self`.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions:set_boolean(key: string, val: boolean): BrowserOptions
+  return self:set(key, BrowserValue.is_boolean(val))
+end
+
+--- Set a 64-bit integer (`BigInt`) property for `key`, returning `self`.
+-- @param key Valid UTF-8 property name.
+-- @param val Signed 64-bit integer value.
+-- @return `self`.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions:set_integer(key: string, val: integer): BrowserOptions
+  return self:set(key, BrowserValue.is_integer(val))
+end
+
+--- Set an exact IEEE-754 safe-integer (`Number`) property for `key`, returning `self`.
+-- @param key Valid UTF-8 property name.
+-- @param val Exact integer in `[-(2^53 - 1), 2^53 - 1]`.
+-- @return `self`.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions:set_safe_int(key: string, val: integer): BrowserOptions
+  return self:set(key, BrowserValue.safe_int(val))
+end
+
+--- Set a floating-point (`Number`) property for `key`, returning `self`.
+-- @param key Valid UTF-8 property name.
+-- @param val Floating-point value.
+-- @return `self`.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions:set_float(key: string, val: float): BrowserOptions
+  return self:set(key, BrowserValue.is_float(val))
+end
+
+--- Set a UTF-8 string property for `key`, returning `self`.
+-- @param key Valid UTF-8 property name.
+-- @param val Valid UTF-8 string value.
+-- @return `self`.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions:set_string(key: string, val: string): BrowserOptions
+  return self:set(key, BrowserValue.is_string(val))
+end
+
+--- Set a copied byte-buffer (`Uint8Array`) property for `key`, returning `self`.
+-- @param key Valid UTF-8 property name.
+-- @param val Raw byte string copied as a `Uint8Array`.
+-- @return `self`.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions:set_bytes(key: string, val: string): BrowserOptions
+  return self:set(key, BrowserValue.is_bytes(val))
+end
+
+--- Set a JavaScript handle property for `key`, returning `self`.
+-- @param key Valid UTF-8 property name.
+-- @param val Live `BrowserHandle` belonging to the current state.
+-- @return `self`.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions:set_handle(key: string, val: BrowserHandle): BrowserOptions
+  return self:set(key, BrowserValue.is_handle(val))
+end
+
+--- Set a nested flat options-bag property for `key` (snapshotted on insertion), returning `self`.
+-- @param key Valid UTF-8 property name.
+-- @param val Flat depth-1 `BrowserOptions` bag.
+-- @return `self`.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions:set_options(key: string, val: BrowserOptions): BrowserOptions
+  return self:set(key, BrowserValue.is_options(val))
+end
+
+--- Set a boolean property when `val` is non-nil; omit `key` completely when `val` is `nil`.
+-- @param key Valid UTF-8 property name.
+-- @param val Optional boolean value.
+-- @return `self`.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions:set_opt_boolean(key: string, val: boolean?): BrowserOptions
+  if val ~= nil then
+    self:set_boolean(key, val)
+  end
+  return self
+end
+
+--- Set a 64-bit integer (`BigInt`) property when `val` is non-nil; omit `key` when `val` is `nil`.
+-- @param key Valid UTF-8 property name.
+-- @param val Optional integer value.
+-- @return `self`.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions:set_opt_integer(key: string, val: integer?): BrowserOptions
+  if val ~= nil then
+    self:set_integer(key, val)
+  end
+  return self
+end
+
+--- Set an exact safe-integer (`Number`) property when `val` is non-nil; omit `key` when `val` is `nil`.
+-- @param key Valid UTF-8 property name.
+-- @param val Optional exact integer in `[-(2^53 - 1), 2^53 - 1]`.
+-- @return `self`.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions:set_opt_safe_int(key: string, val: integer?): BrowserOptions
+  if val ~= nil then
+    self:set_safe_int(key, val)
+  end
+  return self
+end
+
+--- Set a floating-point (`Number`) property when `val` is non-nil; omit `key` when `val` is `nil`.
+-- @param key Valid UTF-8 property name.
+-- @param val Optional floating-point value.
+-- @return `self`.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions:set_opt_float(key: string, val: float?): BrowserOptions
+  if val ~= nil then
+    self:set_float(key, val)
+  end
+  return self
+end
+
+--- Set a UTF-8 string property when `val` is non-nil; omit `key` when `val` is `nil`.
+-- @param key Valid UTF-8 property name.
+-- @param val Optional UTF-8 string value.
+-- @return `self`.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions:set_opt_string(key: string, val: string?): BrowserOptions
+  if val ~= nil then
+    self:set_string(key, val)
+  end
+  return self
+end
+
+--- Set a copied byte-buffer property when `val` is non-nil; omit `key` when `val` is `nil`.
+-- @param key Valid UTF-8 property name.
+-- @param val Optional raw byte string.
+-- @return `self`.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions:set_opt_bytes(key: string, val: string?): BrowserOptions
+  if val ~= nil then
+    self:set_bytes(key, val)
+  end
+  return self
+end
+
+--- Set a JavaScript handle property when `val` is non-nil; omit `key` when `val` is `nil`.
+-- @param key Valid UTF-8 property name.
+-- @param val Optional `BrowserHandle`.
+-- @return `self`.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions:set_opt_handle(key: string, val: BrowserHandle?): BrowserOptions
+  if val ~= nil then
+    self:set_handle(key, val)
+  end
+  return self
+end
+
+--- Set a nested flat options-bag property when `val` is non-nil; omit `key` when `val` is `nil`.
+-- @param key Valid UTF-8 property name.
+-- @param val Optional flat `BrowserOptions` bag.
+-- @return `self`.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions:set_opt_options(key: string, val: BrowserOptions?): BrowserOptions
+  if val ~= nil then
+    self:set_options(key, val)
+  end
+  return self
+end
+
+--- Return the number of top-level key-value entries in this options bag.
+-- @return Top-level pair count.
+-- @usage standard-library-browser.md#outbound-options-bags
+function BrowserOptions:len(): integer
+  return #self.entries
+end
+
+-- Serialize a validated outbound BrowserOptions bag into an owned wasm32
+-- titan_browser_option_entry array rooted in `bags`.
+local function encode_options_bag(
+    bag: BrowserOptions,
+    state: foreign uint32_t,
+    slot: foreign *titan_browser_value,
+    bags: {owned titan_browser_option_entry[]}?): {owned titan_browser_option_entry[]}?
+  const entries = bag.entries
+  const count = #entries
+  slot.kind = ffi.TITAN_BROWSER_OPTIONS as foreign uint32_t
+  if count == 0 then
+    slot.bytes = nil
+    slot.length = 0
+    return bags
+  end
+  const raw: owned titan_browser_option_entry[] =
+      foreign titan_browser_option_entry.new_array(count)
+  local out_bags: {owned titan_browser_option_entry[]}
+  if bags ~= nil then
+    out_bags = bags
+  else
+    out_bags = {}
+  end
+  out_bags[#out_bags + 1] = raw
+  const base: foreign *titan_browser_option_entry = raw
+  for index = 1, count do
+    const pair = entries[index]
+    const key = pair.key
+    const dst = base + (index - 1)
+    dst.key = key as foreign const *unsigned char
+    dst.key_length = #key
+    local encoded = foreign titan_browser_value.new()
+    case pair.val
+    when is_nil() then
+      encoded.kind = ffi.TITAN_BROWSER_NIL as foreign uint32_t
+    when is_boolean(flag) then
+      encoded.kind = ffi.TITAN_BROWSER_BOOLEAN as foreign uint32_t
+      if flag then encoded.scalar.integer = 1 else encoded.scalar.integer = 0 end
+    when is_integer(number) then
+      encoded.kind = ffi.TITAN_BROWSER_INTEGER as foreign uint32_t
+      encoded.scalar.integer = number
+    when is_float(number) then
+      encoded.kind = ffi.TITAN_BROWSER_FLOAT as foreign uint32_t
+      encoded.scalar.number = number
+    when is_string(text) then
+      check_utf8(text)
+      encoded.kind = ffi.TITAN_BROWSER_STRING as foreign uint32_t
+      encoded.bytes = text as foreign const *unsigned char
+      encoded.length = #text
+    when is_bytes(bytes) then
+      encoded.kind = ffi.TITAN_BROWSER_BYTES as foreign uint32_t
+      encoded.bytes = bytes as foreign const *unsigned char
+      encoded.length = #bytes
+    when is_handle(handle) then
+      if handle.slot == 0 or handle.state ~= state then
+        raise "browser handle is closed or belongs to another state"
+      end
+      encoded.kind = ffi.TITAN_BROWSER_HANDLE as foreign uint32_t
+      encoded.state = state
+      encoded.slot = handle.slot
+      encoded.generation = handle.generation
+    when is_options(child) then
+      encode_options_bag(child, state, encoded, out_bags)
+    else
+      raise "browser options bag cannot contain callables"
+    end
+    dst.value = encoded
+  end
+  const raw_ptr: foreign const *void = base
+  slot.bytes = raw_ptr as foreign const *unsigned char
+  slot.length = count
+  return out_bags
+end

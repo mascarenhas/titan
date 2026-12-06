@@ -1383,16 +1383,18 @@ jobs:
             // counter's synchronous C callbacks and the driver's
             // responsiveness while Tasks wait and yield.
             const pages = engine === 'node' ? [] : [
-              ['counter.mjs', 0, 'COUNTER {"verdict":"PASS"'],
-              ['responsive.mjs', 0, 'RESPONSIVE {"verdict":"PASS"']];
-            for (const [script, status, marker] of [
+              ['counter.mjs', 0, 'COUNTER {"verdict":"PASS"', 'images/counter.mjs'],
+              ['responsive.mjs', 0, 'RESPONSIVE {"verdict":"PASS"', 'images/responsive.mjs'],
+              ['dom_events.mjs', 0, 'DOM-EVENTS {"verdict":"PASS"', 'images/dom-events.mjs']];
+            for (const [script, status, marker, singleImage] of [
               ['integration.mjs', 0, '"verdict":"PASS"'],
+              ['primitives.mjs', 0, 'PRIMITIVES {"verdict":"PASS"', 'images/primitives.mjs'],
               ['unhandled.mjs', 74, 'bridge unhandled opaque promise'],
               ['unhandled-result.mjs', 74, 'bridge unhandled reverse result'],
               ['poison-retirement.mjs', 70, 'poison-retirement-complete'],
               ...pages]) {
               console.log(`BRIDGE-RUN engine=${engine} script=${script}`);
-              const args = pages.some(([page]) => page === script) ? [`images/${script}`]
+              const args = singleImage ? [singleImage]
                 : status === 0 ? images : images.slice(0, 1);
               const result = spawnSync(process.execPath,
                 [...runner, resolve(root, script), '--', ...args],
@@ -1401,8 +1403,16 @@ jobs:
               process.stderr.write(result.stderr ?? '');
               const receipt = script === 'poison-retirement.mjs'
                 ? result.stdout ?? '' : (result.stdout ?? '') + (result.stderr ?? '');
-              if (result.error || result.status !== status || !receipt.includes(marker))
-                throw new Error(`${engine}/${script}: expected ${status} and ${marker}, got ${result.status}`,
+              const extraMarkers = [];
+              if (script === 'primitives.mjs' && engine === 'chromium')
+                extraMarkers.push('"webglChecked":true,"webgl2":true,"webgl2F32Tex":true');
+              if (script === 'primitives.mjs' && engine === 'node')
+                extraMarkers.push('"vmFallbackVerified":true');
+              if (script === 'dom_events.mjs')
+                extraMarkers.push('"directBlobBorrowTrueWasmBacked":true', '"directBlobBorrowFalseOwnedCopy":true');
+              if (result.error || result.status !== status || !receipt.includes(marker)
+                || extraMarkers.some(m => !receipt.includes(m)))
+                throw new Error(`${engine}/${script}: expected ${status} and ${marker}${extraMarkers.length ? ' + ' + extraMarkers.join(', ') : ''}, got ${result.status}`,
                   {cause: result.error});
             }
           }

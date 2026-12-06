@@ -58,9 +58,10 @@ export async function normalizeProcessesManifest(raw, resolveEntry) {
 
 // Observation wraps the public image creator, never its private Wasm factory.
 // The loader poisons first and contains observer exceptions.
-export function observeImage(create, control, allowDegradedTrace = false) {
+export function observeImage(create, control, allowDegradedTrace = false, defaultDirectBlobBorrow = false) {
     return (options = {}) => create({
         ...options,
+        ...(defaultDirectBlobBorrow && options?.directBlobBorrow === undefined ? { directBlobBorrow: true } : {}),
         requireTrace: !allowDegradedTrace,
         onEngineFailure(event) {
             try { options.onEngineFailure?.(event); }
@@ -196,7 +197,7 @@ export async function startPage(config) {
             if (!images.has(path)) images.set(path, import(url(path)).then(module => {
                 if (typeof module.default !== "function") throw new Error("image must export a default create function");
                 if (!wrappers.has(module.default)) wrappers.set(module.default,
-                    observeImage(module.default, send, config.allowDegradedTrace));
+                    observeImage(module.default, send, config.allowDegradedTrace, true));
                 return Object.freeze({
                     create: wrappers.get(module.default),
                     locateFile: name => new URL(name.split("/").map(encodeURIComponent).join("/"), url(path)).href,
