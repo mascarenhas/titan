@@ -41,10 +41,11 @@ async function bounded(promise, milliseconds) {
 const usage = "usage: titan-browser-run [--engine node|chromium] [--timeout MS] [--grace MS]\n" +
     "                         [--chrome PATH] [--cdp pipe|port] [--root DIR]\n" +
     "                         [--allow-degraded-trace] [--cross-origin-isolated]\n" +
-    "                         [--imports FILE] [--processes FILE] [--js-test] FILE [-- ARG...]\n";
+    "                         [--imports FILE] [--processes FILE] [--bindings FILE]...\n" +
+    "                         [--js-test] FILE [-- ARG...]\n";
 
 function parse(argv) {
-    const options = { engine: "node", timeout: 30000, grace: 1500, cdp: "pipe", args: [], jsTest: false };
+    const options = { engine: "node", timeout: 30000, grace: 1500, cdp: "pipe", args: [], jsTest: false, bindings: [] };
     const values = new Set(["engine", "timeout", "grace", "chrome", "cdp", "root", "imports", "processes"]);
     for (let index = 0; index < argv.length; index++) {
         const arg = argv[index];
@@ -55,6 +56,11 @@ function parse(argv) {
         if (arg === "--js-test") { options.jsTest = true; continue; }
         if (arg === "--allow-degraded-trace") { options.allowDegradedTrace = true; continue; }
         if (arg === "--cross-origin-isolated") { options.crossOriginIsolated = true; continue; }
+        if (arg === "--bindings") {
+            if (++index === argv.length) throw new Error("--bindings requires a value");
+            options.bindings.push(argv[index]);
+            continue;
+        }
         if (arg.startsWith("--") && values.has(arg.slice(2))) {
             if (++index === argv.length) throw new Error(`${arg} requires a value`);
             options[arg.slice(2)] = argv[index];
@@ -72,7 +78,7 @@ function parse(argv) {
         options[key] = Number(options[key]);
     }
     if (!options.help && !options.version && !options.probe && !options.file) throw new Error("FILE is required");
-    if (options.probe && (options.file || options.args.length || options.jsTest || options.imports || options.processes)) throw new Error("--probe does not accept FILE, --imports, --processes or arguments");
+    if (options.probe && (options.file || options.args.length || options.jsTest || options.imports || options.processes || options.bindings.length)) throw new Error("--probe does not accept FILE, --imports, --processes, --bindings or arguments");
     return options;
 }
 
@@ -662,8 +668,20 @@ async function main() {
         }
         processes = relative(root, module).split(sep).join("/");
     }
+    let bindings;
+    if (options.bindings.length > 0) {
+        bindings = [];
+        for (const entry of options.bindings) {
+            const module = await realpath(resolve(entry));
+            if (!(await stat(module)).isFile() || !within(root, module) ||
+                (!module.endsWith(".mjs") && !module.endsWith(".js"))) {
+                throw new Error("--bindings must name a regular .mjs or .js file beneath --root");
+            }
+            bindings.push(relative(root, module).split(sep).join("/"));
+        }
+    }
     const config = { engine: options.engine, root, file: relative(root, file).split(sep).join("/"), args: options.args,
-        jsTest: options.jsTest, allowDegradedTrace: !!options.allowDegradedTrace, imports, processes };
+        jsTest: options.jsTest, allowDegradedTrace: !!options.allowDegradedTrace, imports, processes, bindings };
     const monitor = new Monitor(options);
     const engine = options.engine === "node" ? new NodeEngine(monitor) : new ChromiumEngine(monitor, options, chrome);
     const interrupted = signal => monitor.fail("harness", `interrupted by ${signal}`);

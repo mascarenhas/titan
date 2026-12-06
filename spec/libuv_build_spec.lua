@@ -1403,7 +1403,7 @@ printf 'target=[%s]\n' "${TITAN_TARGET-<unset>}" >> environment
                 "Makefile", "prepared", "LICENSE", "THIRD_PARTY_NOTICES.md",
                 "scripts/install_compiler.mk", "scripts/browser.mk",
                 "scripts/titan_install.lua", "scripts/titan-uninstall",
-                "scripts/titan-install",
+                "scripts/titan-install", "scripts/titan-dts-gen",
                 "spec/support/stdlib_test_modules.mk",
                 "titanc", "titan-compiler/driver.lua",
                 "titan-compiler/build.lua", "titan-compiler/build_worker.lua",
@@ -1524,6 +1524,7 @@ done
             assert.equal("", build("install", table.unpack(install_arguments)))
             for _, copy in ipairs({
                 { "titanc", "bin/titanc" },
+                { "scripts/titan-dts-gen", "bin/titan-dts-gen" },
                 { "titan-compiler/driver.lua", "share/lua/5.5/titan-compiler/driver.lua" },
                 { "prefix/lib/titan/0.6/libtitan.a", "lib/titan/0.6/libtitan.a" },
                 { "prefix/lib/libbacktrace.a", "lib/libbacktrace.a" },
@@ -1586,6 +1587,8 @@ done
                 read_file(private .. "/bin/titan-install"))
             assert.equal(read_file(root .. "/scripts/titan-uninstall"),
                 read_file(private .. "/bin/titan-uninstall"))
+            assert.equal(read_file(root .. "/scripts/titan-dts-gen"),
+                read_file(private .. "/bin/titan-dts-gen"))
             assert.is_nil(lfs.attributes(private .. "/titan-sdk/share/lua"))
             assert.equal(installed_time, lfs.attributes(
                 installation .. "/lib/titan/0.6/titan.so", "modification"))

@@ -17,6 +17,7 @@ local browserlink = require "titan-compiler.browserlink"
 local staticmetadata = require "titan-compiler.staticmetadata"
 local sha256 = require "titan-compiler.sha256"
 local util = require "titan-compiler.util"
+local dts = require "titan-compiler.dts"
 
 local playground = {}
 
@@ -50,26 +51,98 @@ end
 
 -- Project paths are relative POSIX paths naming real files; `titan/` is the
 -- SDK's. Only `.titan` files reach the compiler.
+local function validate_project_path(name, contents)
+    if type(name) ~= "string" or type(contents) ~= "string" or name == "" or name:find("\0", 1, true) or
+        name:find("\\", 1, true) or name:sub(1, 1) == "/" or name:find("//", 1, true) or
+        name:sub(-1) == "/" then
+        error("invalid project path " .. string.format("%q", tostring(name)), 0)
+    end
+    for segment in name:gmatch("[^/]+") do
+        if segment == "." or segment == ".." then
+            error("invalid project path " .. string.format("%q", name), 0)
+        end
+    end
+    if name == "titan" or name:sub(1, 6) == "titan/" then
+        error("project path " .. string.format("%q", name) .. " names the reserved titan/ mount", 0)
+    end
+end
+
+local function validate_project_files(files)
+    if type(files) ~= "table" then error("project files must be a table", 0) end
+    for name, contents in pairs(files) do
+        validate_project_path(name, contents)
+    end
+end
+
 local function project_io(self, files)
     local tree = {}
     for name, contents in pairs(self.sdk) do tree[name] = contents end
     for name, contents in pairs(files) do
-        if type(name) ~= "string" or type(contents) ~= "string" or name == "" or name:find("\0", 1, true) or
-            name:find("\\", 1, true) or name:sub(1, 1) == "/" or name:find("//", 1, true) or
-            name:sub(-1) == "/" then
-            error("invalid project path " .. string.format("%q", tostring(name)), 0)
-        end
-        for segment in name:gmatch("[^/]+") do
-            if segment == "." or segment == ".." then
-                error("invalid project path " .. string.format("%q", name), 0)
-            end
-        end
-        if name == "titan" or name:sub(1, 6) == "titan/" then
-            error("project path " .. string.format("%q", name) .. " names the reserved titan/ mount", 0)
-        end
+        validate_project_path(name, contents)
         if name:match("%.titan$") then tree["/" .. name] = contents end
     end
     return compiler_io.new_memory({ files = tree })
+end
+
+-- Shared immutable empty envelope for ordinary projects without `.d.ts` files.
+local EMPTY_DTS_RESULT = {
+    has_dts = false,
+    files = {},
+    bindings = {},
+    combined_bindings = nil,
+    imports = {},
+    requested_roots = {},
+    requested_global_anchors = {},
+    diagnostics = {},
+}
+
+local function copy_dts_diagnostics(list)
+    local out = {}
+    for index, item in ipairs(list or {}) do
+        out[index] = {
+            message = item.message,
+            severity = item.severity or "error",
+            path = item.path,
+            line = item.line and math.tointeger(item.line) or 1,
+            col = item.col and math.tointeger(item.col) or 1,
+        }
+    end
+    return out
+end
+
+-- Compile any `.d.ts` files in-memory and inject ONLY successfully compiled
+-- virtual `.browser.titan` modules into a shallow copy of `files` (never
+-- mutating the caller's table or injecting broken `.d.ts` outputs).
+local function expand_dts_files(files)
+    if type(files) ~= "table" then error("project files must be a table", 0) end
+    local dts_paths = {}
+    local existing_files = {}
+    for name, contents in pairs(files) do
+        validate_project_path(name, contents)
+        if name:match("%.d%.ts$") then
+            dts_paths[#dts_paths + 1] = name
+        else
+            existing_files[name] = "user"
+        end
+    end
+    if #dts_paths == 0 then
+        return files, EMPTY_DTS_RESULT
+    end
+    table.sort(dts_paths, util.bytewise_less)
+    local inputs = {}
+    for index, path in ipairs(dts_paths) do
+        inputs[index] = { path = path, source = files[path] }
+    end
+    local compiled = dts.compile_project(inputs, existing_files)
+    local effective = {}
+    for name, contents in pairs(files) do
+        effective[name] = contents
+    end
+    for titan_path, titan_source in pairs(compiled.files or {}) do
+        effective[titan_path] = titan_source
+    end
+    compiled.has_dts = true
+    return effective, compiled
 end
 
 -- The snapshot's logical modules exactly as the ordinary tagged resolver
@@ -161,19 +234,28 @@ end
 
 -- Every project module, checked as a root with the analysis ABI.
 function Service:check(files)
-    return with_context(self, files, { analysis_only = true }, function(context)
-        local modules, _, problems = project_modules(context, files)
+    local effective, dts_result = expand_dts_files(files)
+    local diagnostics = with_context(self, effective, { analysis_only = true }, function(context)
+        local modules, _, problems = project_modules(context, effective)
         local roots = {}
         for _, modname in ipairs(modules) do roots[modname] = true end
         local loader = driver.defaultloader({}, { context = context, source_roots = roots })
-        local diagnostics, seen = problems, {}
+        local list, seen = problems, {}
         for _, modname in ipairs(modules) do
             local ok, failure, errors = loader(modname)
-            add_diagnostics(diagnostics, seen, ok and errors or failure)
-            if not ok then add_diagnostics(diagnostics, seen, errors) end
+            add_diagnostics(list, seen, ok and errors or failure)
+            if not ok then add_diagnostics(list, seen, errors) end
         end
-        return diagnostics
+        return list
     end)
+    if not dts_result.has_dts or #dts_result.diagnostics == 0 then
+        return diagnostics
+    end
+    local merged = copy_dts_diagnostics(dts_result.diagnostics)
+    for _, item in ipairs(diagnostics) do
+        merged[#merged + 1] = item
+    end
+    return merged
 end
 
 -- Zero-based byte offsets of a 1-based line/column location in `text`.
@@ -216,8 +298,11 @@ end
 -- innermost checked node whose written name covers it.
 function Service:hover(files, cursor)
     check_cursor(files, cursor)
-    return with_context(self, files, { analysis_only = true }, function(context)
-        local mod = load_cursor_module(context, files, cursor)
+    validate_project_files(files)
+    if cursor.path:match("%.d%.ts$") then return nil end
+    local effective = expand_dts_files(files)
+    return with_context(self, effective, { analysis_only = true }, function(context)
+        local mod = load_cursor_module(context, effective, cursor)
         if not mod or not mod.ast then return nil end
         local best, best_span
         local visited = {}
@@ -289,18 +374,21 @@ end
 -- files are never changed.
 function Service:complete(files, cursor)
     check_cursor(files, cursor)
+    validate_project_files(files)
+    if cursor.path:match("%.d%.ts$") then return nil end
     local prepared = completion.prepare("./" .. cursor.path, files[cursor.path], cursor.offset)
     if not prepared then return nil end
+    local effective = expand_dts_files(files)
     local replace = { path = cursor.path, from = prepared.replacement_start, to = prepared.replacement_end }
     if prepared.kind == "import" then
-        return with_context(self, files, { analysis_only = true }, function(context)
-            local modules, owners = project_modules(context, files)
+        return with_context(self, effective, { analysis_only = true }, function(context)
+            local modules, owners = project_modules(context, effective)
             if not owners[cursor.path] then return nil end
             return { replace = replace, items = import_candidates(self, modules, owners[cursor.path]) }
         end)
     end
     local snapshot = {}
-    for name, contents in pairs(files) do snapshot[name] = contents end
+    for name, contents in pairs(effective) do snapshot[name] = contents end
     snapshot[cursor.path] = prepared.text
     local rows = with_context(self, snapshot, { analysis_only = true, completion = prepared.request },
         function(context)
@@ -326,7 +414,11 @@ function Service:emit_c(files, identity)
     if type(identity) ~= "string" or not identity:match("^" .. string.rep("[0-9a-f]", 64) .. "$") then
         error("image identity must be 64 lowercase hexadecimal digits", 0)
     end
-    return with_context(self, files, { emit_c_only = true }, function(context)
+    local effective, dts_result = expand_dts_files(files)
+    if #dts_result.diagnostics > 0 then
+        return { files = {}, units = {}, entry = "", diagnostics = copy_dts_diagnostics(dts_result.diagnostics) }
+    end
+    return with_context(self, effective, { emit_c_only = true }, function(context)
         context.link_kind = "program"
         local loader = driver.defaultloader({}, { context = context, source_roots = { main = true } })
         local result = { files = {}, units = {}, entry = "", diagnostics = {} }
@@ -335,7 +427,7 @@ function Service:emit_c(files, identity)
         add_diagnostics(result.diagnostics, seen, errors)
         if #result.diagnostics > 0 then return result end
         if not checker.has_main(driver.imported.main.ast) then
-            local _, owners = project_modules(context, files)
+            local _, owners = project_modules(context, effective)
             local main_file
             for path, owner in pairs(owners) do
                 if owner == "main" and (not main_file or util.bytewise_less(path, main_file)) then main_file = path end
@@ -376,6 +468,31 @@ function Service:emit_c(files, identity)
             browsertrace.declaration(identity)
         return result
     end)
+end
+
+-- Generate virtual `.browser.titan`, per-file `.bindings.mjs`, and combined
+-- bindings from any `.d.ts` files in the project snapshot.
+function Service:generate_dts(files)
+    local _, dts_result = expand_dts_files(files)
+    local out_files = {}
+    for k, v in pairs(dts_result.files or {}) do out_files[k] = v end
+    local out_bindings = {}
+    for k, v in pairs(dts_result.bindings or {}) do out_bindings[k] = v end
+    local imports = {}
+    for index, item in ipairs(dts_result.imports or {}) do imports[index] = item end
+    local requested_roots = {}
+    for index, item in ipairs(dts_result.requested_roots or {}) do requested_roots[index] = item end
+    local requested_global_anchors = {}
+    for index, item in ipairs(dts_result.requested_global_anchors or {}) do requested_global_anchors[index] = item end
+    return {
+        files = out_files,
+        bindings = out_bindings,
+        combined_bindings = dts_result.combined_bindings,
+        imports = imports,
+        requested_roots = requested_roots,
+        requested_global_anchors = requested_global_anchors,
+        diagnostics = copy_dts_diagnostics(dts_result.diagnostics),
+    }
 end
 
 -- Strips `.debug_*` from a freshly linked Wasm image, extracts its pre-opt
@@ -585,6 +702,19 @@ function operations.emit_c(service, strings)
     array(result.units)
     array(result.diagnostics)
     return ok(result)
+end
+
+function operations.generate_dts(service, strings)
+    local result = service:generate_dts(file_map(strings, 2))
+    return ok({
+        files = result.files,
+        bindings = result.bindings,
+        combined_bindings = result.combined_bindings ~= nil and result.combined_bindings or NULL,
+        imports = array(result.imports),
+        requested_roots = array(result.requested_roots),
+        requested_global_anchors = array(result.requested_global_anchors),
+        diagnostics = array(result.diagnostics),
+    })
 end
 
 local function wire_capabilities(capabilities)

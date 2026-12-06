@@ -239,6 +239,19 @@ export async function openCompiler({wasm, catalog, analysisTarget, absentModules
       return {files: value.files, units: value.units, entry: value.entry,
         diagnostics: value.diagnostics.map(item => diagnostic(known, item))};
     },
+    generate_dts(files) {
+      const known = texts(files);
+      const value = call(['generate_dts', ...fileArguments(known)]).value;
+      return {
+        files: value.files,
+        bindings: value.bindings,
+        combined_bindings: value.combined_bindings ?? null,
+        imports: value.imports,
+        requested_roots: value.requested_roots,
+        requested_global_anchors: value.requested_global_anchors,
+        diagnostics: value.diagnostics.map(item => diagnostic(known, item)),
+      };
+    },
     // The bundle's storage sources (titan-browser-vfs.mjs, titan-browser-sql.mjs,
     // titan-storage-worker.mjs, titan-sqlite3-service.wasm) let an image that
     // links the storage runtime embed it; `companions` maps each file to

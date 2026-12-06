@@ -17,7 +17,7 @@ local STDLIB_MODULES = {
     "test", "reflect", "sqlite3", "json", "protobuf", "transfer", "thread",
 }
 local COMPILER_SLICE_PATHS = {}
-for _, owner in ipairs({ "checker", "coder" }) do
+for _, owner in ipairs({ "checker", "coder", "dts" }) do
     for _, path in ipairs(source_inventory.lua_files(
             "titan-compiler/" .. owner)) do
         COMPILER_SLICE_PATHS[#COMPILER_SLICE_PATHS + 1] = assert(
@@ -380,7 +380,7 @@ describe("standalone-prefix source installation", function()
             "csemantics.lua", "io.lua", "sha256.lua", "test_runner.lua",
             "version.lua", "build.lua", "build_worker.lua", "incremental.lua",
             "depfile.lua", "linkcertificate.lua", "nativeinputs.lua", "progress.lua",
-            "testroots.lua", "linter.lua",
+            "testroots.lua", "linter.lua", "dts.lua",
         }) do
             assert_file(PREFIX ..
                 "/share/lua/5.5/titan-compiler/" .. module)
@@ -549,7 +549,9 @@ int titan_sdk_headers(void) { return LUA_VERSION_NUM + SQLITE_VERSION_NUMBER; }
         assert.truthy(manifest_table.installer["titan_install.lua"], manifest)
         assert.truthy(manifest_table.bin["titan-install"], manifest)
         assert.truthy(manifest_table.bin["titan-uninstall"], manifest)
+        assert.truthy(manifest_table.bin["titan-dts-gen"], manifest)
         assert_file(PREFIX .. "/bin/titan-install" .. (platform.windows and ".bat" or ""))
+        assert_file(PREFIX .. "/bin/titan-dts-gen" .. (platform.windows and ".bat" or ""))
         if platform.windows then
             local launch = 'type NUL && "' .. PREFIX .. '/bin/titan-install.bat"'
             assert.truthy(os.execute(launch .. " --help"))
@@ -576,10 +578,17 @@ int titan_sdk_headers(void) { return LUA_VERSION_NUM + SQLITE_VERSION_NUMBER; }
             "cdeclarator.lua", "cpreamble.lua", "cprobe.lua",
             "cprobe_cache.lua", "ffiheaders.lua", "objectmetadata.lua",
             "csemantics.lua", "io.lua", "sha256.lua", "test_runner.lua",
-            "version.lua",
+            "version.lua", "dts.lua",
         }) do
             assert.truthy(manifest:find(
                 '["' .. module .. '"]', 1, true), manifest)
+        end
+        assert.truthy(manifest_table.lua["titan-compiler"].dts, manifest)
+        for _, path in ipairs(COMPILER_SLICE_PATHS) do
+            local owner, file = path:match("^([^/]+)/(.+)$")
+            if owner == "dts" then
+                assert.truthy(manifest_table.lua["titan-compiler"].dts[file], manifest)
+            end
         end
         -- LuaRocks owns the deployed support module and no Lua shims.
         local deployed_native = manifest_table.lib or {}
@@ -2883,7 +2892,7 @@ done
             return path
         end
         for _, path in ipairs({ "Makefile.win", "scripts/install_compiler.mk", "scripts/browser.mk",
-                "scripts/titan_install.lua", "scripts/titan-install", "scripts/titan-uninstall",
+                "scripts/titan_install.lua", "scripts/titan-install", "scripts/titan-uninstall", "scripts/titan-dts-gen",
                 "scripts/windows_openssl.sh", "spec/support/stdlib_test_modules.mk" }) do
             fixture(source, path, read_file(path))
         end
@@ -2978,6 +2987,7 @@ done
             { "titanc", "lua/titan-compiler/titanc.lua" },
             { "scripts/titan-install", "bin/titan-install" },
             { "scripts/titan-uninstall", "bin/titan-uninstall" },
+            { "scripts/titan-dts-gen", "bin/titan-dts-gen" },
             { "scripts/titan_install.lua", "installer/titan_install.lua" },
             { "titan-compiler/driver.lua", "lua/titan-compiler/driver.lua" },
             { "THIRD_PARTY_NOTICES.md", "conf/THIRD_PARTY_NOTICES.md" },
