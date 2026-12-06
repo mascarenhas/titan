@@ -230,6 +230,9 @@ async function runManifestedSuite(context, image) {
   let fakeWsHits = 0;
   let w1C6KeptCallable = null;
   let foreignSyncFn = null;
+  let foreignAsyncCb = null;
+  let diagInspectorCalls = 0;
+  const ordinaryDiagError = new Error('ordinary-diag-error-468');
   const wasmObs = createExportObserver(context.imports);
 
   class Vec {
@@ -241,6 +244,20 @@ async function runManifestedSuite(context, image) {
   const settledTargetObj = new (class SettledObj {
     get label() { return 'settled-label'; }
   })();
+  const diagHost = {
+    throwForeignSync() { throw foreignSyncFn; },
+    throwClosedSync() { throw bothSyncCb; },
+    throwForeignAsync() { throw foreignAsyncCb; },
+    throwOrdinaryError() { throw ordinaryDiagError; },
+    rejectForeignSync() { return Promise.reject(foreignSyncFn); },
+    rejectClosedSync() { return Promise.reject(bothSyncCb); },
+    rejectForeignAsync() { return Promise.reject(foreignAsyncCb); },
+    rejectOrdinaryError() { return Promise.reject(ordinaryDiagError); },
+    makeRejectForeignSyncPromise() { return Promise.reject(foreignSyncFn); },
+    makeRejectClosedSyncPromise() { return Promise.reject(bothSyncCb); },
+    makeRejectForeignAsyncPromise() { return Promise.reject(foreignAsyncCb); },
+    makeRejectOrdinaryPromise() { return Promise.reject(ordinaryDiagError); },
+  };
   const fakeFetchSession = {
     controller: new AbortController(),
     res: { body: { getReader() { fakeFetchHits++; return null; } } },
@@ -509,6 +526,17 @@ async function runManifestedSuite(context, image) {
         target: syncHost,
         invoke: ['testSort', 'checkSameIdentity', 'registerBoth', 'callOnce', 'testSelfClose', 'storeSyncProbe', 'probeReentryDuringCallback'],
       },
+      {
+        target: diagHost,
+        invoke: [
+          'throwForeignSync', 'throwClosedSync', 'throwForeignAsync', 'throwOrdinaryError',
+          { name: 'makeRejectForeignSyncPromise', returnCaps: ['await'] },
+          { name: 'makeRejectClosedSyncPromise', returnCaps: ['await'] },
+          { name: 'makeRejectForeignAsyncPromise', returnCaps: ['await'] },
+          { name: 'makeRejectOrdinaryPromise', returnCaps: ['await'] },
+        ],
+        invokeAsync: ['rejectForeignSync', 'rejectClosedSync', 'rejectForeignAsync', 'rejectOrdinaryError'],
+      },
     ],
     bindingCaps: {
       no_construct_ctor: { construct: false },
@@ -521,6 +549,7 @@ async function runManifestedSuite(context, image) {
     bindingPolicies: {
       inspect_opaque_error: { acceptsOpaque: true },
       inspect_opaque_bytes: { acceptsOpaque: true },
+      inspect_diag_cause: { acceptsOpaque: true },
       branded_async_target: { argBrands: { 0: 'HitResult' } },
       '': { argBrands: { 0: 'HitResult' } },
     },
@@ -614,13 +643,33 @@ async function runManifestedSuite(context, image) {
           `post-OOM bag key count mismatch: ${Object.keys(obj).length} vs ${expectedLen}`);
         return true;
       },
-      get_pin_count() {
-        return BigInt(controls.stateLedger(controls.snapshot().states[0].token).callables.length);
-      },
       branded_async_target(h) { brandedAsyncCalls++; return Promise.resolve(h.distance); },
       async_only_policy_target(h) { asyncPolicyCalls++; return Promise.resolve(h.distance); },
       ''(h) { emptyNameCalls++; return h.distance; },
       inspect_opaque_bytes(v) { return v === secretOpaqueBytes; },
+      diag_host: diagHost,
+      inspect_diag_cause(kindTag, received) {
+        if (kindTag === 'foreign_sync') {
+          context.assert(received !== foreignSyncFn, 'W1-C3 leaked foreign sync wrapper to diagnostic inspector!');
+          context.assert(received instanceof Error && received.code === 'TITAN_BROWSER_HANDLE',
+            `W1-C3 expected local TITAN_BROWSER_HANDLE Error for foreign_sync, got ${received?.code ?? typeof received}`);
+        } else if (kindTag === 'closed_sync') {
+          context.assert(received !== bothSyncCb, 'W1-C3 leaked closed sync wrapper to diagnostic inspector!');
+          context.assert(received instanceof Error && received.code === 'TITAN_BROWSER_HANDLE',
+            `W1-C3 expected local TITAN_BROWSER_HANDLE Error for closed_sync, got ${received?.code ?? typeof received}`);
+        } else if (kindTag === 'foreign_async') {
+          context.assert(received !== foreignAsyncCb, 'W1-C3 leaked foreign async wrapper to diagnostic inspector!');
+          context.assert(received instanceof Error && received.code === 'TITAN_BROWSER_HANDLE',
+            `W1-C3 expected local TITAN_BROWSER_HANDLE Error for foreign_async, got ${received?.code ?? typeof received}`);
+        } else if (kindTag === 'ordinary') {
+          context.assert(received === ordinaryDiagError,
+            'W1-C3 did not preserve exact === identity of ordinary thrown/rejected Error!');
+        } else {
+          context.assert(false, `unknown diag kindTag ${kindTag}`);
+        }
+        diagInspectorCalls++;
+        return true;
+      },
       fake_fetch_session: fakeFetchSession,
       fake_ws_socket: fakeWsSocket,
       fake_ws_frame: fakeWsFrame,
@@ -1089,9 +1138,8 @@ async function runManifestedSuite(context, image) {
         ],
       },
       bindings: {
-        __titanTest(c) { foreignControls = c; },
+        __titanTest() {},
         publish(name, cb) { foreignCallbacks.set(name, cb); },
-        get_pin_count() { return BigInt(foreignControls.stateLedger(foreignControls.snapshot().states[0].token).callables.length); },
         sync_host: foreignSyncHost,
         derived_inst: new ForeignMiniDerived(),
       },
@@ -1099,16 +1147,23 @@ async function runManifestedSuite(context, image) {
     try {
       await foreignInst.initialize();
       await foreignInst.call(foreignCallbacks.get('run_sync_callback_suite'));
+      foreignAsyncCb = foreignCallbacks.get('noop_cb');
       context.assert(typeof foreignSyncFn === 'function', 'failed to mint foreignSyncFn');
+      context.assert(foreignAsyncCb !== undefined, 'failed to mint foreignAsyncCb');
       // Foreign live sync wrapper rejected as JS->Titan call argument
       await expectRejection(context, instance.call(callbacks.get('noop_cb'), foreignSyncFn), 'HANDLE');
       // Closed same-instance sync wrapper (bothSyncCb) rejected as JS->Titan call argument
       await expectRejection(context, instance.call(callbacks.get('noop_cb'), bothSyncCb), 'HANDLE');
-      // Both rejected on binding return ingress too (never minting local handles)
-      context.assert((await instance.call(callbacks.get('run_w1_c3_sync_ingress'))) === true,
+      // Binding return ingress + sync throw + invoke_async/await_promise rejection diagnostic tests (W1-C3)
+      context.assert((await instance.callTask(callbacks.get('run_w1_c3_sync_ingress'), [])) === true,
         'run_w1_c3_sync_ingress failed');
+      context.assert(diagInspectorCalls === 12,
+        `W1-C3 expected 12 diagnostic inspections (4 sync + 4 invoke_async + 4 await_promise), saw ${diagInspectorCalls}`);
+      context.assert(controls.stateLedger(parentToken).requests === 0,
+        'W1-C3 async diagnostic rejection leaked pending request');
     } finally {
       foreignSyncFn = null;
+      foreignAsyncCb = null;
       await foreignInst.dispose();
     }
   } finally {
@@ -1304,7 +1359,6 @@ async function runSyncPostDisposeAndPoison(context, image) {
       bindings: {
         __titanTest(c) { controls = c; },
         publish(name, cb) { callbacks.set(name, cb); },
-        get_pin_count() { return BigInt(controls.stateLedger(controls.snapshot().states[0].token).callables.length); },
         sync_host: syncHost,
         derived_inst: new MiniDerived(),
       },

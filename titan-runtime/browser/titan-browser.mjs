@@ -2528,12 +2528,39 @@ class BrowserOwner {
     return typeof value === 'function' ? LEGACY_FN_META : LEGACY_OBJ_META;
   }
 
+  normalizeDiagnosticCause(state, cause) {
+    if (cause !== null && (typeof cause === 'object' || typeof cause === 'function')) {
+      const syncRec = weakMapGet(syncWrapperRecords, cause);
+      if (syncRec) {
+        if (syncRec.owner !== this || syncRec.closed || (state !== undefined && state !== syncRec.state)) {
+          return failure('HANDLE', 'browser sync callback is foreign, closed, or belongs to another state');
+        }
+        return cause;
+      }
+      const asyncRec = weakMapGet(wrapperRecords, cause);
+      if (asyncRec) {
+        if (asyncRec.owner !== this || asyncRec.released || (state !== undefined && state !== asyncRec.state)) {
+          return failure('HANDLE', 'browser callable is foreign, released, or belongs to a closed state');
+        }
+        return cause;
+      }
+    }
+    return cause;
+  }
+
   thrownHandleMeta(cause) {
-    if (this.reflection || syncWrapperRecords.has(cause) || wrapperRecords.has(cause)) return OPAQUE_META;
+    if (this.reflection || (cause !== null && (typeof cause === 'object' || typeof cause === 'function') &&
+        (weakMapGet(syncWrapperRecords, cause) || weakMapGet(wrapperRecords, cause)))) return OPAQUE_META;
     return typeof cause === 'function' ? LEGACY_THROWN_FN_META : LEGACY_THROWN_OBJ_META;
   }
 
-  snapshotFailureArguments(message, cause, isTerminal = undefined) {
+  snapshotFailureArguments(state, rawCause, explicitMessage = undefined, isTerminal = undefined) {
+    const cause = this.normalizeDiagnosticCause(state, rawCause);
+    let message = explicitMessage;
+    if (message === undefined) {
+      try { message = messageBytes(cause); }
+      catch { message = textEncode(utf8Encoder, 'browser host failure'); }
+    }
     const items = [
       {kind: kind.string, bytes: message},
       {kind: kind.handle, value: cause, meta: this.thrownHandleMeta(cause)},
@@ -3004,7 +3031,7 @@ class BrowserOwner {
     const request = item.request;
     if (!request || item.target === request.rejected) return false;
     this.queue.push({kind: 'notify', target: request.rejected,
-      args: this.snapshotFailureArguments(messageBytes(cause), cause), request});
+      args: this.snapshotFailureArguments(request.state, cause), request});
     return true;
   }
 
@@ -3878,7 +3905,7 @@ class BrowserOwner {
     const err = failure('OVERFLOW', message);
     err.limit = limitState.maxQueue;
     err.dropped = limitState.dropped;
-    const copied = this.snapshotFailureArguments(encodeString(message), err, false);
+    const copied = this.snapshotFailureArguments(request.state, err, encodeString(message), false);
     if (limitState.overflowEntry !== null) {
       limitState.overflowEntry.args = copied;
       return;
@@ -3943,7 +3970,7 @@ class BrowserOwner {
       if (owner && this.drive) this.wakeDriver();
       else this.scheduleSafePoint();
     } catch (cause) {
-      this.emitRequest(request, [messageBytes(cause), cause], true);
+      this.emitRequest(request, [cause], true);
     }
   }
 
@@ -3978,7 +4005,7 @@ class BrowserOwner {
       if (owner && this.drive) this.wakeDriver();
       else this.scheduleSafePoint();
     } catch (cause) {
-      this.emitRequest(request, [messageBytes(cause), cause], true);
+      this.emitRequest(request, [cause], true);
     }
   }
 
@@ -3996,7 +4023,7 @@ class BrowserOwner {
     this.retireRequest(request, true);
     if (!this.closing && !this.terminal && this.states.get(request.state) === 'open') {
       const abortCause = reason !== undefined ? reason : failure('CANCELLED', 'browser listener aborted');
-      const copied = this.snapshotFailureArguments(messageBytes(abortCause), abortCause, true);
+      const copied = this.snapshotFailureArguments(request.state, abortCause, undefined, true);
       this.queue.push({kind: 'notify', target: request.rejected, args: copied, request, gate: undefined, terminalAbort: true});
       if (request.state === this.ownerState && this.drive) this.wakeDriver();
       else this.scheduleSafePoint();
@@ -4012,13 +4039,13 @@ class BrowserOwner {
     const target = rejected ? request.rejected : request.success;
     if (!target || this.states.get(request.state) !== 'open') return;
     try {
-      const copied = rejected ? this.snapshotFailureArguments(args[0], args[1]) :
+      const copied = rejected ? this.snapshotFailureArguments(request.state, args[0]) :
         this.snapshotArguments(request.state, args, resultPolicy);
       this.queue.push({kind: 'notify', target, args: copied, request});
       if (owner && this.drive) this.wakeDriver();
       else this.scheduleSafePoint();
     } catch (cause) {
-      if (!rejected) this.emitRequest(request, [messageBytes(cause), cause], true);
+      if (!rejected) this.emitRequest(request, [cause], true);
       else this.reportNotification('callback', 'notify', cause);
     }
   }
@@ -4028,12 +4055,7 @@ class BrowserOwner {
     try {
       if (!request.cancelled && !this.terminal) {
         if (success) this.emitRequest(request, [value], false, request.resultPolicy);
-        else {
-          let msg;
-          try { msg = messageBytes(value); }
-          catch { msg = textEncode(utf8Encoder, 'browser host failure'); }
-          this.emitRequest(request, [msg, value], true);
-        }
+        else this.emitRequest(request, [value], true);
       }
     } catch (cause) {
       this.reportNotification('callback', 'settle', cause);
@@ -4302,10 +4324,11 @@ class BrowserOwner {
         if (this.terminal) throw this.terminal;
       }
       this.zeroMemory(pointer, 56);
+      const diagCause = this.normalizeDiagnosticCause(state, cause);
       let thrown;
       try {
-        thrown = this.newSlot(state, cause, 'value', false, this.thrownHandleMeta(cause));
-        const message = messageBytes(cause);
+        thrown = this.newSlot(state, diagCause, 'value', false, this.thrownHandleMeta(diagCause));
+        const message = messageBytes(diagCause);
         const msgLen = getTypedArrayByteLength(message);
         const address = this.allocate(msgLen, []);
         if (msgLen) this.writeMemory(address, message);

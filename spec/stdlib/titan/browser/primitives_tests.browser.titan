@@ -1415,6 +1415,42 @@ end
 
 local sync_probes: {browser.BrowserSyncCallback} = {}
 
+-- W1-C9 helpers: allocate a distinct capturing closure inside a helper frame so no outer
+-- stack slot holds a strong reference; track it in a weak-value map to observe real
+-- Titan-side PIN_SYNC retention in pins_by_slot.
+local function weak_has(weak_map: {value: value}, key: value): boolean
+  return weak_map[key] ~= nil
+end
+local function make_fresh_sync_cb(weak_map: {value: value}, key: value, tag: integer): Callable
+  const cell = { tag }
+  const cb: Callable = function (...: Value): Value
+    return Value.is_integer(cell[1])
+  end
+  weak_map[key] = cb
+  return cb
+end
+
+local function run_sync_pin_control(weak_map: {value: value}): browser.BrowserSyncCallback
+  const cb = make_fresh_sync_cb(weak_map, "ctrl", -1)
+  return browser.sync_callback(cb)
+end
+
+local function try_sync_pin_oom_step(weak_map: {value: value}, step: integer): (boolean, integer)
+  const cb = make_fresh_sync_cb(weak_map, step, step)
+  local caught = false
+  local created: browser.BrowserSyncCallback? = nil
+  ffi.titan_bridge_test_arm_alloc_failure(L, step)
+  do
+    created = browser.sync_callback(cb)
+  catch
+    caught = true
+  end
+  const hits: integer = ffi.titan_bridge_test_finish_alloc_failure(L)
+  const pin? = created
+  if pin ~= nil then pin:close() end
+  return caught, hits
+end
+
 local function run_sync_callback_suite(...: Value): Value
   const host_sync = browser.binding("sync_host")
   defer host_sync:close()
@@ -1455,29 +1491,46 @@ local function run_sync_callback_suite(...: Value): Value
   cb_sort:close()
   test.assert(not cb_sort:is_open(), "cb_sort closed")
 
-  -- 3. Post-pin OOM during sync_callback triggers actual allocation failure & leaves exact pin count unchanged (W1-C9)
-  const get_pins = browser.binding("get_pin_count")
-  defer get_pins:close()
-  const pins_before = expect_integer(get_pins:call())
-  local saw_sync_oom = false
-  for step = 0, 16 do
-    local caught_sync_oom = false
-    ffi.titan_bridge_test_arm_alloc_failure(L, step)
-    do
-      const tmp = browser.sync_callback(shared_fn)
-      tmp:close()
-    catch
-      caught_sync_oom = true
-    end
-    const hits: integer = ffi.titan_bridge_test_finish_alloc_failure(L)
-    if caught_sync_oom and hits > 0 then
-      saw_sync_oom = true
+  -- 3. W1-C9: Titan-side weak-value map oracle observing actual PIN_SYNC retention in pins_by_slot.
+  -- Note: browser.sync_callback performs zero allocations after allocate_pin publishes the PIN_SYNC
+  -- entry at titan/browser/browser.browser.titan:1255-1260.
+  const weak_pins: {value: value} = {}
+  gc.weak(weak_pins)
+  -- Positive sensitivity control: live PIN_SYNC keeps closure alive across GC; closing releases it.
+  do
+    const ctrl_pin = run_sync_pin_control(weak_pins)
+    for _ = 1, 3 do gc.collect() end
+    test.assert(weak_has(weak_pins, "ctrl"),
+      "W1-C9 sensitivity control failed: live PIN_SYNC did not retain closure in pins_by_slot")
+    ctrl_pin:close()
+  end
+  for _ = 1, 3 do gc.collect() end
+  test.assert(not weak_has(weak_pins, "ctrl"),
+    "W1-C9 sensitivity control failed: closed PIN_SYNC failed to release closure")
+  -- Bounded OOM sweep walking every allocator fault position through first full success.
+  local oom_faults = 0
+  local last_step = -1
+  local reached_success = false
+  for step = 0, 32 do
+    last_step = step
+    const caught, hits = try_sync_pin_oom_step(weak_pins, step)
+    if caught and hits > 0 then
+      oom_faults = oom_faults + 1
+    elseif not caught then
+      test.assert(hits == 0, "unexpected allocator fault hit on succeeding sync_callback step")
+      reached_success = true
       break
+    else
+      raise "sync_callback raised without allocator fault at step " .. step
     end
   end
-  test.assert(saw_sync_oom, "sync_callback OOM test never triggered an actual allocation failure")
-  test.assert(expect_integer(get_pins:call()) == pins_before,
-    "sync_callback OOM leaked or dropped callable pin retention")
+  test.assert(oom_faults > 0 and reached_success,
+    "sync_callback OOM sweep did not exercise fault+success (faults=" .. oom_faults .. ")")
+  for _ = 1, 3 do gc.collect() end
+  for step = 0, last_step do
+    test.assert(not weak_has(weak_pins, step),
+      "W1-C9 PIN_SYNC leaked closure at OOM step " .. step)
+  end
   test.assert(expect_integer(host_sync:invoke("callOnce", Value.is_sync_callable(sc2), Value.is_integer(5))) == 15,
     "sc2 corrupted after sync_callback OOM")
   -- 4. Wrong-mode (PIN_SHARED identity invoked with TITAN_BROWSER_SYNC_REQUIRE_SYNC_PIN) rejected!
@@ -2063,6 +2116,64 @@ local function run_w1_c1_c2_c4_regressions(...: Value): Value
   return Value.is_boolean(true)
 end
 
+local function check_sync_throw_diag(diag: Handle, inspect: Handle, method: string, tag: string)
+  local caught = false
+  do
+    diag:invoke(method)
+  catch
+    caught = true
+    test.assert(error is browser.BrowserError, "W1-C3 sync " .. method .. " must raise BrowserError")
+    const err: browser.BrowserError = error
+    defer err:close()
+    test.assert(expect_boolean(inspect:call(Value.is_string(tag), Value.is_handle(err.thrown))),
+      "W1-C3 sync " .. method .. " diagnostic inspection failed")
+  end
+  test.assert(caught, "W1-C3 sync " .. method .. " did not throw")
+end
+
+local function check_async_reject_diag(
+    inspect: Handle,
+    start_fn: function (Callable, Callable): browser.BrowserRequest,
+    tag: string)
+  local ok_count = 0
+  local fail_count = 0
+  local inspected = false
+  local inspect_err = ""
+  const task = async.running()
+  const token = async.ResumeToken("w1_c3.diag." .. tag)
+  const req = start_fn(function (...: Value): Value
+    ok_count = ok_count + 1
+    task:resume(token)
+    return Value.is_nil()
+  end, function (...: Value): Value
+    defer task:resume(token)
+    fail_count = fail_count + 1
+    do
+      const thrown_h = expect_handle(...[2])
+      defer thrown_h:close()
+      test.assert(expect_boolean(inspect:call(Value.is_string(tag), Value.is_handle(thrown_h))),
+        "W1-C3 async " .. tag .. " diagnostic inspection failed")
+      inspected = true
+    catch
+      if error is string then
+        inspect_err = error
+      elseif error is browser.BrowserError then
+        const berr: browser.BrowserError = error
+        inspect_err = berr.message
+        berr:close()
+      else
+        inspect_err = "unexpected error object"
+      end
+    end
+    return Value.is_nil()
+  end)
+  defer req:close()
+  async.suspend(token, function () req:cancel() catch end)
+  test.assert(#inspect_err == 0, "W1-C3 async " .. tag .. " callback error: " .. inspect_err)
+  test.assert(ok_count == 0 and fail_count == 1 and inspected,
+    "W1-C3 async " .. tag .. " expected exactly 1 failure (ok=" .. ok_count .. ", fail=" .. fail_count .. ")")
+end
+
 local function run_w1_c3_sync_ingress(...: Value): Value
   const ret_foreign = browser.binding("return_foreign_sync")
   defer ret_foreign:close()
@@ -2080,9 +2191,55 @@ local function run_w1_c3_sync_ingress(...: Value): Value
     when is_handle(h) then h:close()
     end
   end, nil, "W1-C3 closed sync wrapper rejected on binding return ingress")
+
+  -- W1-C3 diagnostic failure routes: sync throw + invoke_async rejection + await_promise rejection
+  -- with foreign sync wrapper, closed sync wrapper, foreign/released async wrapper, and ordinary Error.
+  const diag = browser.binding("diag_host")
+  defer diag:close()
+  const inspect = browser.binding("inspect_diag_cause")
+  defer inspect:close()
+
+  check_sync_throw_diag(diag, inspect, "throwForeignSync", "foreign_sync")
+  check_sync_throw_diag(diag, inspect, "throwClosedSync", "closed_sync")
+  check_sync_throw_diag(diag, inspect, "throwForeignAsync", "foreign_async")
+  check_sync_throw_diag(diag, inspect, "throwOrdinaryError", "ordinary")
+
+  check_async_reject_diag(inspect, function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return diag:invoke_async("rejectForeignSync", ok, fail)
+  end, "foreign_sync")
+  check_async_reject_diag(inspect, function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return diag:invoke_async("rejectClosedSync", ok, fail)
+  end, "closed_sync")
+  check_async_reject_diag(inspect, function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return diag:invoke_async("rejectForeignAsync", ok, fail)
+  end, "foreign_async")
+  check_async_reject_diag(inspect, function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return diag:invoke_async("rejectOrdinaryError", ok, fail)
+  end, "ordinary")
+
+  const p_foreign = expect_handle(diag:invoke("makeRejectForeignSyncPromise"))
+  defer p_foreign:close()
+  check_async_reject_diag(inspect, function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return p_foreign:await_promise(ok, fail)
+  end, "foreign_sync")
+  const p_closed = expect_handle(diag:invoke("makeRejectClosedSyncPromise"))
+  defer p_closed:close()
+  check_async_reject_diag(inspect, function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return p_closed:await_promise(ok, fail)
+  end, "closed_sync")
+  const p_async = expect_handle(diag:invoke("makeRejectForeignAsyncPromise"))
+  defer p_async:close()
+  check_async_reject_diag(inspect, function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return p_async:await_promise(ok, fail)
+  end, "foreign_async")
+  const p_ord = expect_handle(diag:invoke("makeRejectOrdinaryPromise"))
+  defer p_ord:close()
+  check_async_reject_diag(inspect, function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return p_ord:await_promise(ok, fail)
+  end, "ordinary")
+
   return Value.is_boolean(true)
 end
-
 local function run_w1_c6_shadowed_callable_rollback(...: Value): Value
   const shadowed = browser.binding("shadowed_inst")
   defer shadowed:close()
