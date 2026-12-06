@@ -3808,12 +3808,13 @@ int main(void) {
         end
         local root = make_temp_dir()
         local tested, test_error = xpcall(function()
-            for _, directory in ipairs({ "titan-compiler", "lua-source" }) do
+            for _, directory in ipairs({ "titan-compiler", "lua-source", "scripts" }) do
                 assert(lfs.mkdir(root .. "/" .. directory))
             end
             local fixtures = {
                 ["titan-compiler/fixture.lua"] = "return true\n",
                 ["titanc"] = "#!/bin/sh\nexit 0\n",
+                ["scripts/titan-dts-gen"] = "#!/bin/sh\nexit 0\n",
                 ["THIRD_PARTY_NOTICES.md"] = "notices\n",
                 ["LICENSE"] = "license\n",
                 ["fixture.h"] = "runtime header\n",
@@ -3849,7 +3850,8 @@ int main(void) {
             assert.truthy(ok, output)
             for source, destination in pairs({
                 ["titan-compiler/fixture.lua"] = "share/lua/5.5/titan-compiler/fixture.lua",
-                titanc = "bin/titanc", ["THIRD_PARTY_NOTICES.md"] = "etc/THIRD_PARTY_NOTICES.md",
+                titanc = "bin/titanc", ["scripts/titan-dts-gen"] = "bin/titan-dts-gen",
+                ["THIRD_PARTY_NOTICES.md"] = "etc/THIRD_PARTY_NOTICES.md",
                 ["libtitan.a"] = "lib/titan/0.6/libtitan.a",
                 ["libbacktrace.a"] = "lib/libbacktrace.a",
                 ["bootstrap/titan.so"] = "lib/lua/5.5/titan.so",
