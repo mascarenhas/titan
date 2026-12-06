@@ -131,12 +131,27 @@ local function format_float(n)
 end
 
 -- Emit complete `.browser.titan` source for one lowered `ModuleIR`.
-function emit_titan.emit_module(mod_ir)
+-- Accepts an optional shared budgeted `sink` (`W2-C2`); aborts early and returns `nil` on overflow.
+function emit_titan.emit_module(mod_ir, sink)
     local helpers = {}
     local used_ext = {}
     local used_lit_checks = {}
     local used_thunks = {}
     local used_binding_cache = false
+    local est_bytes = 0
+    local function budget_ok()
+        return not (sink and (sink.exceeded or (sink.used + est_bytes > sink.max_bytes)))
+    end
+    local function charge_est(n)
+        if sink then
+            est_bytes = est_bytes + n
+            if sink.used + est_bytes > sink.max_bytes then
+                sink.exceeded = true
+                return false
+            end
+        end
+        return true
+    end
 
     local function need_helper(name)
         helpers[name] = true
@@ -151,6 +166,7 @@ function emit_titan.emit_module(mod_ir)
             return sym.titan_name
         end
         local alias = mod_ir.ext_mod_alias[sym.owner_file.modname]
+        assert(alias, "missing cross-file import alias for module '" .. tostring(sym.owner_file.modname) .. "'")
         used_ext[sym.owner_file.modname] = true
         return alias .. "." .. sym.titan_name
     end
@@ -160,6 +176,7 @@ function emit_titan.emit_module(mod_ir)
             return "__dts_wrap_" .. sym.titan_name .. "(" .. handle_expr .. ", " .. (owned_bool and "true" or "false") .. ")"
         end
         local alias = mod_ir.ext_mod_alias[sym.owner_file.modname]
+        assert(alias, "missing cross-file import alias for module '" .. tostring(sym.owner_file.modname) .. "'")
         used_ext[sym.owner_file.modname] = true
         local ctor = owned_bool and ".from_handle(" or ".borrow_handle("
         return alias .. "." .. sym.titan_name .. ctor .. handle_expr .. ")"
@@ -202,16 +219,20 @@ function emit_titan.emit_module(mod_ir)
                     base = "function (" .. table.concat(pstrs, ", ") .. ")"
                 end
             end
-        elseif t.kind == "null_only" then
-            base = "browser.BrowserValue"
         else
-            base = "browser.BrowserValue"
+            error("internal error: unsupported TypeIR kind '" .. tostring(t.kind) .. "' in emit_titan")
         end
         local is_opt = force_optional or t.nullable == true or (t.has_undefined == true and t.kind ~= "void")
         if is_opt then
             return base .. "?"
         end
         return base
+    end
+
+    local function titan_type_req(t, force_optional, promise_wrapper)
+        local s = titan_type_str(t, force_optional, promise_wrapper)
+        assert(s ~= nil, "internal error: expected non-void Titan type in emit_titan")
+        return s
     end
 
     -- Generate an expression encoding a non-nil Titan value `expr` of TypeIR `t` into `browser.BrowserValue`.
@@ -258,7 +279,7 @@ function emit_titan.emit_module(mod_ir)
             return "browser.BrowserValue.is_boolean(" .. (jp.lit_value and "true" or "false") .. ")"
         elseif jp.lit_kind == "number" then
             local n = jp.lit_value
-            if math.type(n) == "integer" or (math.floor(n) == n and n >= -9007199254740991 and n <= 9007199254740991) then
+            if math.floor(n) == n and n >= -9007199254740991 and n <= 9007199254740991 then
                 return "browser.BrowserValue.safe_int(" .. tostring(math.floor(n)) .. ")"
             end
             return "browser.BrowserValue.is_float(" .. format_float(n) .. ")"
@@ -529,7 +550,7 @@ function emit_titan.emit_module(mod_ir)
     local function format_param_list(titan_params)
         local parts = {}
         for _, p in ipairs(titan_params) do
-            parts[#parts + 1] = p.titan_name .. ": " .. titan_type_str(p.type_ir, p.titan_optional)
+            parts[#parts + 1] = p.titan_name .. ": " .. titan_type_req(p.type_ir, p.titan_optional)
         end
         return table.concat(parts, ", ")
     end
@@ -537,11 +558,13 @@ function emit_titan.emit_module(mod_ir)
     -- Collect all declaration bodies first so we know exactly which imports & helpers are used!
     local body_blocks = {}
     local function push_block(lines)
-        if #lines > 0 then
-            body_blocks[#body_blocks + 1] = table.concat(lines, "\n")
+        if #lines > 0 and budget_ok() then
+            local blk = table.concat(lines, "\n")
+            if charge_est(#blk + 2) then
+                body_blocks[#body_blocks + 1] = blk
+            end
         end
     end
-
     -- 1. Constants (from literal enums & string-literal union type aliases).
     if #mod_ir.constants > 0 then
         local lines = {}
@@ -650,12 +673,12 @@ function emit_titan.emit_module(mod_ir)
         local inner_str = titan_type_str(pw.inner, pw.inner and (pw.inner.nullable or pw.inner.has_undefined))
         lines[#lines + 1] = "--- Owned browser Promise handle wrapper."
         lines[#lines + 1] = "record " .. pw.name
-        lines[#lines + 1] = "  local const handle: browser.BrowserHandle"
-        lines[#lines + 1] = "  local const owns_handle: boolean"
+        lines[#lines + 1] = "  local const __dts_handle: browser.BrowserHandle"
+        lines[#lines + 1] = "  local const __dts_owns_handle: boolean"
         lines[#lines + 1] = "end"
         lines[#lines + 1] = ""
         lines[#lines + 1] = "local function __dts_wrap_" .. pw.name .. "(handle: browser.BrowserHandle, owns_handle: boolean): " .. pw.name
-        lines[#lines + 1] = "  return { handle = handle, owns_handle = owns_handle }"
+        lines[#lines + 1] = "  return { __dts_handle = handle, __dts_owns_handle = owns_handle }"
         lines[#lines + 1] = "end"
         lines[#lines + 1] = ""
         lines[#lines + 1] = "--- Wrap an existing Promise handle as an owning `" .. pw.name .. "`."
@@ -670,43 +693,45 @@ function emit_titan.emit_module(mod_ir)
         lines[#lines + 1] = ""
         lines[#lines + 1] = "--- Return the underlying `browser.BrowserHandle`."
         lines[#lines + 1] = "function " .. pw.name .. ":raw_handle(): browser.BrowserHandle"
-        lines[#lines + 1] = "  return self.handle"
+        lines[#lines + 1] = "  return self.__dts_handle"
         lines[#lines + 1] = "end"
         lines[#lines + 1] = ""
         lines[#lines + 1] = "--- Report whether this wrapper owns its JS bridge slot."
         lines[#lines + 1] = "function " .. pw.name .. ":is_owned(): boolean"
-        lines[#lines + 1] = "  return self.owns_handle"
+        lines[#lines + 1] = "  return self.__dts_owns_handle"
         lines[#lines + 1] = "end"
         lines[#lines + 1] = ""
         lines[#lines + 1] = "--- Release the JS bridge slot if this wrapper owns it."
         lines[#lines + 1] = "function " .. pw.name .. ":close()"
-        lines[#lines + 1] = "  if self.owns_handle then self.handle:close() end"
+        lines[#lines + 1] = "  if self.__dts_owns_handle then self.__dts_handle:close() end"
         lines[#lines + 1] = "end"
         lines[#lines + 1] = ""
         lines[#lines + 1] = "--- Await this JavaScript Promise."
         local sig = inner_str and ("function " .. pw.name .. ":await(): " .. inner_str) or ("function " .. pw.name .. ":await()")
         lines[#lines + 1] = sig
         emit_async_body(lines, "  ", pw.name .. ":await", pw.inner, nil, function()
-            return "self.handle:await_promise(__dts_on_ok, __dts_on_err)"
+            return "self.__dts_handle:await_promise(__dts_on_ok, __dts_on_err)"
         end)
         lines[#lines + 1] = "end"
         push_block(lines)
+        if not budget_ok() then return nil end
     end
 
     -- 4. Wrapper records, constructors, upcasts, downcasts, statics, and methods.
     for _, w in ipairs(mod_ir.wrappers) do
+        if not budget_ok() then return nil end
         local lines = {}
         local dlines = emit_titan.titan_doc_lines(w.doc,
             "Browser wrapper for `" .. w.ts_name .. "`.\nCalling `:close()` releases the JS bridge slot on owning wrappers only; borrowed views (`:as_*()`, `.borrow_handle()`) are non-owning.",
             nil)
         for _, dl in ipairs(dlines) do lines[#lines + 1] = dl end
         lines[#lines + 1] = "record " .. w.name
-        lines[#lines + 1] = "  local const handle: browser.BrowserHandle"
-        lines[#lines + 1] = "  local const owns_handle: boolean"
+        lines[#lines + 1] = "  local const __dts_handle: browser.BrowserHandle"
+        lines[#lines + 1] = "  local const __dts_owns_handle: boolean"
         lines[#lines + 1] = "end"
         lines[#lines + 1] = ""
         lines[#lines + 1] = "local function __dts_wrap_" .. w.name .. "(handle: browser.BrowserHandle, owns_handle: boolean): " .. w.name
-        lines[#lines + 1] = "  return { handle = handle, owns_handle = owns_handle }"
+        lines[#lines + 1] = "  return { __dts_handle = handle, __dts_owns_handle = owns_handle }"
         lines[#lines + 1] = "end"
         lines[#lines + 1] = ""
         lines[#lines + 1] = "--- Wrap an existing JS handle as an owning `" .. w.name .. "`."
@@ -721,17 +746,17 @@ function emit_titan.emit_module(mod_ir)
         lines[#lines + 1] = ""
         lines[#lines + 1] = "--- Return the underlying `browser.BrowserHandle` (lifetime tied to this wrapper's owner)."
         lines[#lines + 1] = "function " .. w.name .. ":raw_handle(): browser.BrowserHandle"
-        lines[#lines + 1] = "  return self.handle"
+        lines[#lines + 1] = "  return self.__dts_handle"
         lines[#lines + 1] = "end"
         lines[#lines + 1] = ""
         lines[#lines + 1] = "--- Report whether this wrapper owns its JS bridge slot."
         lines[#lines + 1] = "function " .. w.name .. ":is_owned(): boolean"
-        lines[#lines + 1] = "  return self.owns_handle"
+        lines[#lines + 1] = "  return self.__dts_owns_handle"
         lines[#lines + 1] = "end"
         lines[#lines + 1] = ""
         lines[#lines + 1] = "--- Release the JS bridge slot if this wrapper owns it (no-op on borrowed views)."
         lines[#lines + 1] = "function " .. w.name .. ":close()"
-        lines[#lines + 1] = "  if self.owns_handle then self.handle:close() end"
+        lines[#lines + 1] = "  if self.__dts_owns_handle then self.__dts_handle:close() end"
         lines[#lines + 1] = "end"
 
         -- Borrowed upcast views (`as_<base>`).
@@ -740,10 +765,9 @@ function emit_titan.emit_module(mod_ir)
             lines[#lines + 1] = ""
             lines[#lines + 1] = "--- Borrow a non-owning `" .. up.base_sym.titan_name .. "` view sharing this handle (calling `:close()` on the view is a no-op)."
             lines[#lines + 1] = "function " .. w.name .. ":" .. up.fn_name .. "(): " .. base_type
-            lines[#lines + 1] = "  return " .. wrap_expr(up.base_sym, "self.handle", false)
+            lines[#lines + 1] = "  return " .. wrap_expr(up.base_sym, "self.__dts_handle", false)
             lines[#lines + 1] = "end"
         end
-
         -- Runtime-checked borrowed downcasts (`from_<base>`, ONLY for `ctor` classes).
         for _, dn in ipairs(w.downcasts) do
             need_binding_cache()
@@ -798,12 +822,12 @@ function emit_titan.emit_module(mod_ir)
                 need_binding_cache()
                 recv_expr = "__dts_cached_binding(" .. emit_titan.titan_string(w.ctor_binding_key) .. ")"
             else
-                recv_expr = "self.handle"
+                recv_expr = "self.__dts_handle"
             end
             lines[#lines + 1] = ""
 
             if m.op == "get" or m.op == "static_get" then
-                local rt = titan_type_str(m.return_type, false, m.promise_wrapper)
+                local rt = titan_type_req(m.return_type, false, m.promise_wrapper)
                 local mdlines = emit_titan.titan_doc_lines(m.doc, nil, nil)
                 for _, dl in ipairs(mdlines) do lines[#lines + 1] = dl end
                 lines[#lines + 1] = "function " .. w.name .. sep .. m.titan_name .. "(): " .. rt
@@ -812,7 +836,7 @@ function emit_titan.emit_module(mod_ir)
                 lines[#lines + 1] = "end"
 
             elseif m.op == "set" or m.op == "static_set" then
-                local vt = titan_type_str(m.value_type, m.value_type.nullable)
+                local vt = titan_type_req(m.value_type, m.value_type.nullable)
                 local mdlines = emit_titan.titan_doc_lines(m.doc, nil, nil)
                 for _, dl in ipairs(mdlines) do lines[#lines + 1] = dl end
                 lines[#lines + 1] = "function " .. w.name .. sep .. m.titan_name .. "(val: " .. vt .. ")"
@@ -827,12 +851,12 @@ function emit_titan.emit_module(mod_ir)
                 lines[#lines + 1] = "end"
 
             elseif m.op == "get_path" then
-                local rt = titan_type_str(m.return_type, false, nil)
+                local rt = titan_type_req(m.return_type, false, nil)
                 local mdlines = emit_titan.titan_doc_lines(m.doc, nil, nil)
                 for _, dl in ipairs(mdlines) do lines[#lines + 1] = dl end
                 lines[#lines + 1] = "function " .. w.name .. ":" .. m.titan_name .. "(): " .. rt
                 emit_return_decode(lines, "  ", m.return_type,
-                    "self.handle:get_path(" .. emit_titan.titan_string(m.hop1) .. ", " .. emit_titan.titan_string(m.hop2) .. ")",
+                    "self.__dts_handle:get_path(" .. emit_titan.titan_string(m.hop1) .. ", " .. emit_titan.titan_string(m.hop2) .. ")",
                     nil, false)
                 lines[#lines + 1] = "end"
 
@@ -841,7 +865,7 @@ function emit_titan.emit_module(mod_ir)
                 for _, dl in ipairs(mdlines) do lines[#lines + 1] = dl end
                 lines[#lines + 1] = "function " .. w.name .. ":" .. m.titan_name .. "(" .. format_param_list(m.params_ir.titan_params) .. ")"
                 emit_encode_param_local(lines, "  ", m.params_ir.js_params[1], "__dts_v")
-                lines[#lines + 1] = "  self.handle:set_path(" .. emit_titan.titan_string(m.hop1) .. ", " ..
+                lines[#lines + 1] = "  self.__dts_handle:set_path(" .. emit_titan.titan_string(m.hop1) .. ", " ..
                     emit_titan.titan_string(m.hop2) .. ", __dts_v)"
                 lines[#lines + 1] = "end"
 
@@ -852,7 +876,7 @@ function emit_titan.emit_module(mod_ir)
                 local sig = "function " .. w.name .. ":" .. m.titan_name .. "(" .. format_param_list(m.params_ir.titan_params) .. ")"
                 if rt then sig = sig .. ": " .. rt end
                 lines[#lines + 1] = sig
-                local prefix = "self.handle:invoke_path(" .. emit_titan.titan_string(m.hop1) .. ", " .. emit_titan.titan_string(m.hop2)
+                local prefix = "self.__dts_handle:invoke_path(" .. emit_titan.titan_string(m.hop1) .. ", " .. emit_titan.titan_string(m.hop2)
                 local function build_call(arg_str)
                     if arg_str == "" then return prefix .. ")" end
                     return prefix .. ", " .. arg_str .. ")"
@@ -951,7 +975,7 @@ function emit_titan.emit_module(mod_ir)
 
         if r.kind == "handle" then
             -- Fresh owning handle slot per call (`W2-D3`: never cache a closable BrowserHandle!).
-            local rt = titan_type_str(r.type_ir, false, r.promise_wrapper)
+            local rt = titan_type_req(r.type_ir, false, r.promise_wrapper)
             lines[#lines + 1] = "function " .. r.titan_name .. "(): " .. rt
             lines[#lines + 1] = "  const __dts_h = browser.binding(" .. emit_titan.titan_string(r.binding_key) .. ")"
             if r.type_ir.kind == "raw_handle" or r.type_ir.kind == "opaque_handle" then
@@ -971,11 +995,20 @@ function emit_titan.emit_module(mod_ir)
             end
             lines[#lines + 1] = "end"
 
+        elseif r.kind == "nullable_handle" then
+            -- Nullable handle root (`W2-C4`): 0-arg getter returns `is_nil()` on JS `null` or `is_handle(h)` on object!
+            need_binding_cache()
+            local rt = titan_type_req(r.type_ir, true, r.promise_wrapper)
+            lines[#lines + 1] = "function " .. r.titan_name .. "(): " .. rt
+            emit_return_decode(lines, "  ", r.type_ir,
+                "__dts_cached_binding(" .. emit_titan.titan_string(r.binding_key) .. "):call()", r.promise_wrapper, false)
+            lines[#lines + 1] = "end"
+
         elseif r.kind == "scalar_const" then
             -- Immutable primitive `declare const`: 0-arg `getter:call()` cached after first read (`W2-D4`).
             need_binding_cache()
             local is_opt = (r.type_ir.nullable == true or r.type_ir.has_undefined == true)
-            local rt = titan_type_str(r.type_ir, is_opt)
+            local rt = titan_type_req(r.type_ir, is_opt)
             local cache_var = "__dts_val_" .. r.titan_name
             if is_opt then
                 local has_var = "__dts_has_" .. r.titan_name
@@ -1074,28 +1107,23 @@ function emit_titan.emit_module(mod_ir)
 
             tlines[#tlines + 1] = "local function " .. th.id .. "(__dts_cb: " .. fn_ty .. "): function (...: browser.BrowserValue): browser.BrowserValue"
             tlines[#tlines + 1] = "  return function (...: browser.BrowserValue): browser.BrowserValue"
-            tlines[#tlines + 1] = "    const __dts_raw: {browser.BrowserHandle} = {}"
             if returns_handle then
                 tlines[#tlines + 1] = "    local __dts_keep: browser.BrowserHandle? = nil"
             end
-            tlines[#tlines + 1] = "    for __dts_i = 1, #... do"
-            tlines[#tlines + 1] = "      case ...[__dts_i]"
-            tlines[#tlines + 1] = "      when is_handle(__dts_h) then"
-            tlines[#tlines + 1] = "        __dts_raw[#__dts_raw + 1] = __dts_h"
-            tlines[#tlines + 1] = "      else"
-            tlines[#tlines + 1] = "      end"
-            tlines[#tlines + 1] = "    end"
+            -- Install deterministic zero-allocation cleanup `defer` BEFORE any allocation or decoding (`W2-C5`).
             tlines[#tlines + 1] = "    defer do"
-            tlines[#tlines + 1] = "      for __dts_i = 1, #__dts_raw do"
+            tlines[#tlines + 1] = "      for __dts_i = 1, #... do"
+            tlines[#tlines + 1] = "        case ...[__dts_i]"
+            tlines[#tlines + 1] = "        when is_handle(__dts_rh) then"
             if returns_handle then
-                tlines[#tlines + 1] = "        const __dts_rh = __dts_raw[__dts_i]"
-                tlines[#tlines + 1] = "        if __dts_rh ~= __dts_keep then __dts_rh:close() end"
+                tlines[#tlines + 1] = "          if __dts_rh ~= __dts_keep then __dts_rh:close() end"
             else
-                tlines[#tlines + 1] = "        __dts_raw[__dts_i]:close()"
+                tlines[#tlines + 1] = "          __dts_rh:close()"
             end
+            tlines[#tlines + 1] = "        else"
+            tlines[#tlines + 1] = "        end"
             tlines[#tlines + 1] = "      end"
             tlines[#tlines + 1] = "    end"
-
             if th.min_args > 0 then
                 tlines[#tlines + 1] = "    if #... < " .. tostring(th.min_args) .. " then"
                 tlines[#tlines + 1] = "      raise \"browser callback expected at least " .. tostring(th.min_args) .. " argument(s)\""
@@ -1180,8 +1208,12 @@ function emit_titan.emit_module(mod_ir)
                     tlines[#tlines + 1] = "    local " .. av .. ": string? = nil"
                     tlines[#tlines + 1] = "    if __dts_ws_" .. tostring(idx) .. " ~= nil then " .. av .. " = " ..
                         cp.type_ir.lit_check.id .. "(__dts_ws_" .. tostring(idx) .. ") end"
+                elseif cp.nullable then
+                    -- Explicitly type required nullable callback arguments (`W2-C5`) so Titan does NOT unwrap `T?`!
+                    local ct = titan_type_req(cp.type_ir, true)
+                    tlines[#tlines + 1] = "    const " .. av .. ": " .. ct .. " = " .. decode_cb_arg_expr(src_expr, true)
                 else
-                    tlines[#tlines + 1] = "    const " .. av .. " = " .. decode_cb_arg_expr(src_expr, cp.nullable)
+                    tlines[#tlines + 1] = "    const " .. av .. " = " .. decode_cb_arg_expr(src_expr, false)
                 end
             end
 
@@ -1227,10 +1259,26 @@ function emit_titan.emit_module(mod_ir)
         end
     end
 
-    -- Assemble final file: sentinel header, conditional imports, conditional helpers, thunks, body blocks.
-    local out = {}
-    out[#out + 1] = emit_titan.SENTINEL .. " from " .. sanitize_comment_line(mod_ir.path) .. " -- do not edit by hand."
-    out[#out + 1] = ""
+    if not budget_ok() then return nil end
+
+    -- Assemble final file via budgeted output sink (`W2-C2`).
+    local buf = sink and sink:begin_file() or nil
+    local out = not buf and {} or nil
+    local function emit_block(blk)
+        if buf then
+            if not buf:write(blk) then return false end
+            if not buf:write("\n\n") then return false end
+            return true
+        else
+            out[#out + 1] = blk
+            out[#out + 1] = ""
+            return true
+        end
+    end
+
+    if not emit_block(emit_titan.SENTINEL .. " from " .. sanitize_comment_line(mod_ir.path) .. " -- do not edit by hand.") then
+        return nil
+    end
 
     local imp_lines = {}
     if mod_ir.needs_browser then
@@ -1245,13 +1293,12 @@ function emit_titan.emit_module(mod_ir)
         end
     end
     if #imp_lines > 0 then
-        out[#out + 1] = table.concat(imp_lines, "\n")
-        out[#out + 1] = ""
+        if not emit_block(table.concat(imp_lines, "\n")) then return nil end
     end
 
     -- Conditional binding cache helper.
     if used_binding_cache then
-        out[#out + 1] = table.concat({
+        if not emit_block(table.concat({
             "local const __dts_binding_cache: {string: browser.BrowserHandle} = {}",
             "",
             "local function __dts_cached_binding(name: string): browser.BrowserHandle",
@@ -1261,21 +1308,19 @@ function emit_titan.emit_module(mod_ir)
             "  __dts_binding_cache[name] = fresh",
             "  return fresh",
             "end",
-        }, "\n")
-        out[#out + 1] = ""
+        }, "\n")) then return nil end
     end
 
     -- Conditional decode helpers (all closed-union safe with `else`, zero handle leaks on mismatch!).
     if helpers.discard then
-        out[#out + 1] = table.concat({
+        if not emit_block(table.concat({
             "local function __dts_discard(val: browser.BrowserValue)",
             "  case val",
             "  when is_handle(h) then h:close()",
             "  else",
             "  end",
             "end",
-        }, "\n")
-        out[#out + 1] = ""
+        }, "\n")) then return nil end
     end
 
     local HELPER_DEFS = {
@@ -1428,46 +1473,39 @@ function emit_titan.emit_module(mod_ir)
     }
     for _, hdef in ipairs(HELPER_DEFS) do
         if helpers[hdef[1]] then
-            out[#out + 1] = hdef[2]
-            out[#out + 1] = ""
+            if not emit_block(hdef[2]) then return nil end
         end
     end
 
-    -- Conditional string-literal union validators.
+    -- Conditional string-literal union validators (re-interned in this consuming module, `W2-C3`).
     for _, lc in ipairs(mod_ir.lit_checks) do
         if used_lit_checks[lc.id] then
             local conds = {}
             for _, v in ipairs(lc.values) do
                 conds[#conds + 1] = "val == " .. emit_titan.titan_string(v)
             end
-            out[#out + 1] = table.concat({
+            if not emit_block(table.concat({
                 "local function " .. lc.id .. "(val: string): string",
                 "  if " .. table.concat(conds, " or ") .. " then return val end",
                 '  raise "value is not a member of string literal union: " .. val',
                 "end",
-            }, "\n")
-            out[#out + 1] = ""
+            }, "\n")) then return nil end
         end
     end
 
-    -- Declaration blocks (options, promise wrappers, wrappers, factories, roots, custom functions).
-    -- Note: emit thunks AFTER wrappers (so `__dts_wrap_Foo` is already declared in lexical scope for Titan local functions!).
-    -- Wait: in Titan, local functions ARE mutually visible across top-level declarations, or wrappers are declared before
-    -- thunks? Placing `thunk_blocks` right before sync factories / custom functions (after records & `__dts_wrap_*`)
-    -- guarantees lexical order as well! Let's append thunks after wrappers? Actually in Titan `local function` is visible
-    -- across the whole module (top-level), AND putting thunks after body_blocks? No, sync_factories and custom_functions
-    -- call `__dts_thunk_N`, and `__dts_thunk_N` calls `__dts_wrap_Foo` — Titan resolves all top-level functions regardless
-    -- of source order (`doc/language/records.md:46`), so putting thunks right before body_blocks OR after wrappers works!
     for _, tb in ipairs(thunk_blocks) do
-        out[#out + 1] = tb
-        out[#out + 1] = ""
+        if not emit_block(tb) then return nil end
     end
 
     for _, blk in ipairs(body_blocks) do
-        out[#out + 1] = blk
-        out[#out + 1] = ""
+        if not emit_block(blk) then return nil end
     end
 
+    if buf then
+        local text = buf:finish()
+        if not text then return nil end
+        return (text:gsub("\n+$", "\n"))
+    end
     local text = table.concat(out, "\n"):gsub("\n+$", "\n")
     return text
 end

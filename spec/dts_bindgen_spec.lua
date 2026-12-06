@@ -133,12 +133,16 @@ local function build_browser_app(info, fx, tree, module_name, image_name)
     return "out/images/" .. image_name .. ".mjs"
 end
 
-local function run_with_bindings(info, fx, engine, bindings_files, image_rel)
+local function run_with_bindings(info, fx, engine, bindings_files, image_rel, import_map)
     local argv = toolchain.runner(info, "--engine", engine,
         "--timeout", "120000", "--grace", "1500", "--root", fx.root)
     for _, bf in ipairs(bindings_files) do
         argv[#argv + 1] = "--bindings"
         argv[#argv + 1] = bf
+    end
+    if import_map then
+        argv[#argv + 1] = "--import-map"
+        argv[#argv + 1] = import_map
     end
     argv[#argv + 1] = image_rel
     return fx:run(argv, {
@@ -383,11 +387,14 @@ declare function inspectOpaque(v: unknown, /** @titan-async-callback */ cb: (x: 
         assert.matches("browser%.sync_callback", titan_src)
         assert.matches("BrowserValue%.is_callable", titan_src)
 
-        -- Manifest schema checks in JS
-        assert.matches('nominal:%s*"DerivedNom"', js_src)
-        -- DerivedNom flattens BaseNom's ping & id into DerivedNom's nominal brand!
-        assert.matches("ping", js_src)
-        -- Window.matchMedia uses own: true on Window.prototype (never target: window)
+        -- Manifest schema checks in JS (W2-C11: verify flattened members specifically inside DerivedNom's brand bucket!)
+        local derived_start = js_src:find('nominal:%s*"DerivedNom"')
+        assert.is_number(derived_start, "missing DerivedNom brand block in manifest")
+        local derived_end = js_src:find("\n", derived_start, true) or #js_src
+        local derived_block = js_src:sub(derived_start, derived_end)
+        assert.matches('"ping"', derived_block, 1, true)
+        assert.matches('"id"', derived_block, 1, true)
+        assert.matches('"label"', derived_block, 1, true)
         assert.matches("matchMedia", js_src)
         assert.matches("own:%s*true", js_src)
         assert.is_nil(js_src:find("target:%s*window"))
@@ -423,6 +430,20 @@ declare function inspectOpaque(v: unknown, /** @titan-async-callback */ cb: (x: 
             { "binding titan: prefix", "/** @titan-binding titan:fetch */ declare function f(): void;" },
             { "options in return position", "/** @titan-options */ interface O { a?: number; }\ndeclare function mk(): O;" },
             { "options depth > 2", "/** @titan-options */ interface L3 { x?: number; }\n/** @titan-options */ interface L2 { l3?: L3; }\n/** @titan-options */ interface L1 { l2?: L2; }\ndeclare function f(o: L1): void;" },
+            -- W2-C6: @titan-param-caps on non-handle scalar & @titan-path signature mismatches
+            { "param-caps on scalar", "declare function f(/** @titan-param-caps bufferRead */ x: number): void;" },
+            { "path get return mismatch", "interface H { x: number; }\ninterface C { readonly h: H; /** @titan-path get h.x */ getX(): string; }" },
+            { "path set type mismatch", "interface H { x: number; }\ninterface C { readonly h: H; /** @titan-path set h.x */ setX(v: string): void; }" },
+            { "path set arity mismatch", "interface H { x: number; }\ninterface C { readonly h: H; /** @titan-path set h.x */ setX(a: number, b: number): void; }" },
+            { "path call arity mismatch", "interface H { scale(f: number): number; }\ninterface C { readonly h: H; /** @titan-path call h.scale */ scale(): number; }" },
+            -- W2-C7: relative, absolute, and URL specifiers refused on both import and @titan-module
+            { "relative import ./", 'import * as M from "./local.mjs";\ndeclare namespace M { function f(): void; }' },
+            { "relative import ../", 'import * as M from "../parent.mjs";\ndeclare namespace M { function f(): void; }' },
+            { "absolute import /", 'import * as M from "/abs.mjs";\ndeclare namespace M { function f(): void; }' },
+            { "url import https:", 'import * as M from "https://cdn.example/mod.mjs";\ndeclare namespace M { function f(): void; }' },
+            { "url import file:", 'import * as M from "file:///tmp/mod.mjs";\ndeclare namespace M { function f(): void; }' },
+            { "relative @titan-module", '/** @titan-module ./local.mjs */\ndeclare namespace M { function f(): void; }' },
+            { "url @titan-module", '/** @titan-module https://cdn.example/mod.mjs */\ndeclare namespace M { function f(): void; }' },
         }
         for _, tc in ipairs(bad_cases) do
             compile_err("bad_ann.d.ts", tc[2])
@@ -539,6 +560,186 @@ declare abstract class Base {
             "interface B3 extends B2 {\n" .. table.concat(b3_m, "\n") .. "\n}\n"
         compile_err("too_many_members.d.ts", big)
     end)
+
+    it("handles explicit options inheritance cycles, forward & reverse 33-level chains, and linear deep alias chains (W2-C1)", function()
+        -- 2-node explicit @titan-options inheritance cycle MUST terminate cleanly with diagnostics
+        local t0 = os.clock()
+        local _, cyc_text = compile_err("opts_cycle2.d.ts", [[
+/** @titan-options */
+interface OptA extends OptB { a?: number; }
+/** @titan-options */
+interface OptB extends OptA { b?: number; }
+declare function useOpts(o: OptA): void;
+]])
+        assert.is_true(os.clock() - t0 < 2.0, "explicit options cycle took too long")
+        assert.matches("cycle", cyc_text:lower())
+
+        -- Forward 33-level inheritance chain (C0 -> C33) rejected
+        local fwd = { "/** @titan-nominal */ interface C0 { m0(): void; }" }
+        for i = 1, 33 do
+            fwd[#fwd + 1] = string.format("/** @titan-nominal */ interface C%d extends C%d { m%d(): void; }", i, i - 1, i)
+        end
+        compile_err("fwd33.d.ts", table.concat(fwd, "\n"))
+
+        -- Reverse-order 33-level inheritance chain (C33 declared FIRST, C0 LAST) rejected BEFORE deep descent!
+        local rev = {}
+        for i = 33, 1, -1 do
+            rev[#rev + 1] = string.format("/** @titan-nominal */ interface R%d extends R%d { m%d(): void; }", i, i - 1, i)
+        end
+        rev[#rev + 1] = "/** @titan-nominal */ interface R0 { m0(): void; }"
+        compile_err("rev33.d.ts", table.concat(rev, "\n"))
+
+        -- Deep alias chain resolves linearly via memoization
+        local alias_parts = { "type AL0 = TitanInt;" }
+        for i = 1, 250 do
+            alias_parts[#alias_parts + 1] = string.format("type AL%d = AL%d;", i, i - 1)
+            alias_parts[#alias_parts + 1] = string.format("declare function fn%d(x: AL%d): AL%d;", i, i, i)
+        end
+        local ta = os.clock()
+        local res_a = dts.compile_file("alias_chain.d.ts", table.concat(alias_parts, "\n"))
+        assert.equal(0, #res_a.diagnostics, format_diags(res_a.diagnostics))
+        assert.is_true(os.clock() - ta < 2.0, "deep alias chain exceeded linear budget")
+    end)
+
+    it("enforces reduced configurable budgets without over-budget or dependent output and isolates malformed files past diag cap (W2-C2)", function()
+        -- 1. Reduced max_output_bytes stops emission, emits zero over-budget files, and invalidates dependents!
+        local res_out = dts.compile_project({
+            {
+                path = "base.d.ts",
+                source = "/** @titan-nominal */ interface BigBase {\n" ..
+                    "  m1(): void; m2(): void; m3(): void; m4(): void; m5(): void;\n" ..
+                    "  m6(): void; m7(): void; m8(): void; m9(): void; m10(): void;\n}\n",
+            },
+            {
+                path = "consumer.d.ts",
+                source = "declare function useBase(b: BigBase): void;\n",
+            },
+        }, nil, { max_output_bytes = 256 })
+        assert.is_true(#res_out.diagnostics > 0)
+        assert.is_nil(res_out.files["base.browser.titan"])
+        assert.is_nil(res_out.files["consumer.browser.titan"])
+        local emitted_total = 0
+        for _, s in pairs(res_out.files) do emitted_total = emitted_total + #s end
+        for _, s in pairs(res_out.bindings) do emitted_total = emitted_total + #s end
+        assert.is_true(emitted_total <= 256, "emitted bytes exceeded max_output_bytes: " .. tostring(emitted_total))
+
+        -- 2. Reduced max_decls stops lowering and omits over-budget module
+        local decls = {}
+        for i = 1, 15 do decls[i] = string.format("declare function f%d(): void;", i) end
+        local res_decls = dts.compile_file("many_decls.d.ts", table.concat(decls, "\n"), { max_decls = 5 })
+        assert.is_true(#res_decls.diagnostics > 0)
+        assert.is_nil(res_decls.files["many_decls.browser.titan"])
+
+        -- 3. Malformed file parsed AFTER shared max_diagnostics cap is full MUST still fail (zero emitted output!)
+        local res_cap = dts.compile_project({
+            { path = "bad1.d.ts", source = 'type A = "\\xZZ";\ntype B = "\\xZZ";\ntype C = "\\xZZ";\n' },
+            { path = "bad2.d.ts", source = 'type D = "\\xZZ";\ninterface Broken { (\n' },
+            { path = "good.d.ts", source = "/** @titan-nominal */ interface Good { readonly ok: boolean; }\n" },
+        }, nil, { max_diagnostics = 2 })
+        assert.is_true(#res_cap.diagnostics > 0 and #res_cap.diagnostics <= 2)
+        assert.is_nil(res_cap.files["bad1.browser.titan"])
+        assert.is_nil(res_cap.files["bad2.browser.titan"])
+        assert.is_string(res_cap.files["good.browser.titan"])
+    end)
+
+    it("diagnoses unsupported sink TypeIRs, preserves non-options optional properties, handles +-2^53 tags, and avoids private record field clashes (W2-C4, W2-C6, W2-C9, W2-C10)", function()
+        -- W2-C4: clean diagnostics (no Lua crash / silent fallback)
+        compile_err("undef_prop.d.ts", "/** @titan-nominal */ interface U { readonly x: undefined; }")
+        compile_err("untyped_param.d.ts", "declare function bad(x): void;")
+        compile_err("opt_lit_param.d.ts", 'declare function bad(kind?: "fast"): void;')
+        compile_err("promise_param.d.ts", "declare function bad(p: Promise<number>): void;")
+        compile_err("inexact_tag.d.ts", "declare function bad(k: 9007199254740993): void;")
+
+        -- W2-C4: ±2^53 numeric literal tag NEVER emits BrowserValue.safe_int(9007199254740992)
+        local tag_res = dts.compile_file("pow53_tag.d.ts", [[
+/** @titan-rename tag_pos */
+declare function tag(k: 9007199254740992): void;
+/** @titan-rename tag_neg */
+declare function tag(k: -9007199254740992): void;
+]])
+        if #tag_res.diagnostics == 0 then
+            local tsrc = tag_res.files["pow53_tag.browser.titan"]
+            assert.is_nil(tsrc:find("safe_int%(9007199254740992", 1))
+            assert.is_nil(tsrc:find("safe_int%(%-9007199254740992", 1))
+        end
+
+        -- W2-C4: non-options optional property `?`, TS method named handle() + ownsHandle, nullable root
+        local _, c4_titan, c4_js = compile_ok("c4_valid.d.ts", [[
+/** @titan-nominal */
+interface OptAndNames {
+    title?: string;
+    count?: TitanInt;
+    handle(): TitanInt;
+    readonly ownsHandle: boolean;
+}
+/** @titan-root roots.maybeItem */
+declare const MAYBE_ITEM: OptAndNames | null;
+]])
+        assert.matches("function OptAndNames:title%(%): string%?", c4_titan)
+        assert.matches("function OptAndNames:count%(%): integer%?", c4_titan)
+        assert.matches("function OptAndNames:handle%(%): integer", c4_titan)
+        assert.matches("function OptAndNames:owns_handle%(%): boolean", c4_titan)
+        assert.matches("__dts_handle", c4_titan)
+        assert.matches("__dts_owns_handle", c4_titan)
+        assert.matches("function maybe_item%(%): OptAndNames%?", c4_titan)
+        assert.is_string(c4_js)
+
+        -- W2-C6: private/protected constructors filtered (NO public new(), NO manifest construct);
+        -- @titan-root on declare class with public constructor emits BOTH new() and root;
+        -- deliberate void discard on @titan-path call succeeds.
+        local _, c6_titan, c6_js = compile_ok("c6_auth.d.ts", [[
+declare class Secret {
+    private constructor();
+    readonly id: TitanInt;
+}
+declare class ProtectedOnly {
+    protected constructor();
+    readonly id: TitanInt;
+}
+/** @titan-root roots.svc */
+declare class Svc {
+    constructor();
+    ping(): void;
+}
+interface Hop {
+    scale(f: number): number;
+}
+interface Host {
+    readonly hop: Hop;
+    /** @titan-path call hop.scale */
+    scaleDiscard(f: number): void;
+}
+]])
+        assert.is_nil(c6_titan:find("function Secret%.new"))
+        assert.is_nil(c6_titan:find("function ProtectedOnly%.new"))
+        local secret_start = c6_js:find('ctor: __dts_resolveCtor%(roots, options, "Secret"%)')
+        assert.is_number(secret_start)
+        local secret_end = c6_js:find("\n", secret_start, true) or #c6_js
+        assert.is_nil(c6_js:sub(secret_start, secret_end):find("construct", 1, true))
+        assert.matches("function Svc%.new%(%): Svc", c6_titan)
+        assert.matches("__dts_resolveRootCtor", c6_js)
+
+        -- W2-C9: generated-vs-custom key collision rejected before emission!
+        compile_err("col_gen_custom.d.ts", [[
+/** @titan-root roots.x */
+declare const X: TitanInt;
+/** @titan-binding __dts_col_5fgen_5fcustom_val_X */
+declare function evil(): TitanInt;
+]])
+
+        -- W2-C10: Promise<T> vs Promise<T | undefined> interning distinctness
+        local _, p_titan = compile_ok("p_distinct.d.ts", [[
+interface El { label(): string; }
+interface Box {
+    /** @titan-caps await */
+    readonly pReq: Promise<El>;
+    /** @titan-caps await */
+    readonly pUndef: Promise<El | undefined>;
+}
+]])
+        assert.matches(":await%(%): El\n", p_titan)
+        assert.matches(":await%(%): El%?\n", p_titan)
+    end)
 end)
 
 describe("dts cross-file resolution, canonical planner, and failure isolation (W2-D8, W2-D9)", function()
@@ -650,6 +851,92 @@ interface Renderer {
         assert.matches("p2%.d%.ts", ap_text)
     end)
 
+    it("preserves cross-file IR imports/validators across 3-file alias chains, grandparent upcasts, and embedded-NUL literal unions (W2-C3)", function()
+        -- 1. 3-file alias chain A -> B -> C (C must import A directly!)
+        local chain = dts.compile_project({
+            { path = "a.d.ts", source = "/** @titan-nominal */ interface Widget { readonly id: TitanInt; }" },
+            { path = "b.d.ts", source = "type WidgetAlias = Widget;" },
+            { path = "c.d.ts", source = "declare function makeW(): WidgetAlias;" },
+        })
+        assert.equal(0, #chain.diagnostics, format_diags(chain.diagnostics))
+        assert.matches('import "a"', chain.files["c.browser.titan"])
+
+        -- 2. 3-file grandparent upcast GP <- Mid <- Leaf (Leaf must import GP!)
+        local gp = dts.compile_project({
+            { path = "gp.d.ts", source = "/** @titan-nominal */ interface GP { readonly g: TitanInt; }" },
+            { path = "mid.d.ts", source = "/** @titan-nominal */ interface Mid extends GP { readonly m: TitanInt; }" },
+            { path = "leaf.d.ts", source = "/** @titan-nominal */ interface Leaf extends Mid { readonly l: TitanInt; }" },
+        })
+        assert.equal(0, #gp.diagnostics, format_diags(gp.diagnostics))
+        assert.matches('import "gp"', gp.files["leaf.browser.titan"])
+        assert.matches('import "mid"', gp.files["leaf.browser.titan"])
+
+        -- 3. Distinct embedded-NUL literal unions in one file MUST NOT collide onto the same validator!
+        local _, nul_titan = compile_ok("nul_lits.d.ts", [[
+type U1 = "a\x00b" | "c";
+type U2 = "a" | "b\x00c";
+declare function f1(x: U1): U1;
+declare function f2(x: U2): U2;
+]])
+        assert.matches("__dts_check_lit_1", nul_titan)
+        assert.matches("__dts_check_lit_2", nul_titan)
+
+        -- 4. Cross-file string-literal union alias re-interns validator locally in consumer!
+        local xlit = dts.compile_project({
+            { path = "lit_def.d.ts", source = 'type Mode = "fast" | "safe";' },
+            { path = "lit_use.d.ts", source = "declare function setMode(m: Mode): Mode;" },
+        })
+        assert.equal(0, #xlit.diagnostics, format_diags(xlit.diagnostics))
+        assert.matches("local function __dts_check_lit_1", xlit.files["lit_use.browser.titan"])
+
+        -- Lint-check cross-file outputs if browser SDK is installed
+        local info = toolchain.require({ sdk = true })
+        if info then
+            lint_browser_sources(chain.files, { "a", "b", "c" })
+            lint_browser_sources(gp.files, { "gp", "mid", "leaf" })
+            lint_browser_sources(xlit.files, { "lit_def", "lit_use" })
+            local c4_lint = dts.compile_file("c4_lint.d.ts", [[
+/** @titan-nominal */
+interface Tricky {
+    title?: string;
+    handle(): TitanInt;
+    readonly ownsHandle: boolean;
+}
+interface PlainEl { label(): string; }
+interface Holder {
+    /** @titan-caps await */
+    readonly pReq: Promise<PlainEl>;
+    /** @titan-caps await */
+    readonly pUndef: Promise<PlainEl | undefined>;
+}
+]])
+            assert.equal(0, #c4_lint.diagnostics, format_diags(c4_lint.diagnostics))
+            lint_browser_sources(c4_lint.files, { "c4_lint" })
+        end
+    end)
+
+    it("diagnoses generated-vs-generated a/a.d.ts + a.d.ts folder collisions and allows --no-js beside handwritten .bindings.mjs (W2-C8)", function()
+        -- Generated-vs-generated folder main collision (`a/a.d.ts` + `a.d.ts`) on a fresh tree cites BOTH files
+        local col = dts.plan_project({
+            { path = "a.d.ts", source = "declare function f(): void;" },
+            { path = "a/a.d.ts", source = "declare function g(): void;" },
+        })
+        assert.is_true(#col.diagnostics > 0)
+        local col_text = format_diags(col.diagnostics)
+        assert.matches("a%.d%.ts", col_text)
+        assert.matches("a/a%.d%.ts", col_text)
+
+        -- `--no-js` beside an existing handwritten `demo.bindings.mjs` MUST succeed!
+        local nojs = dts.plan_project(
+            { { path = "demo.d.ts", source = "declare function f(): void;" } },
+            { ["demo.bindings.mjs"] = "user" },
+            { no_js = true }
+        )
+        assert.equal(0, #nojs.diagnostics, format_diags(nojs.diagnostics))
+        assert.equal(1, #nojs.entries)
+        assert.is_nil(nojs.entries[1].js_path)
+    end)
+
     it("enforces canonical dts.plan_project spelling, folder-shadowing, and user-vs-generated inventory", function()
         -- Reserved target suffixes, invalid module names, reserved titan.*
         for _, bad_path in ipairs({
@@ -732,9 +1019,9 @@ interface Token { readonly id: TitanInt; }
 declare function makeToken(): Token;
 ]])
 
-        -- 3. Innocuous `import * as Object from "./mock_obj.mjs"` must NOT shadow JS intrinsics!
+        -- 3. Innocuous `import * as Object from "mock-obj"` (real bare specifier via node_modules) must NOT shadow JS intrinsics!
         local _, _, obj_js = compile_ok("obj_alias.d.ts", [[
-import * as Object from "./mock_obj.mjs";
+import * as Object from "mock-obj";
 declare namespace Object {
     const VERSION: TitanInt;
     class Widget {
@@ -743,7 +1030,9 @@ declare namespace Object {
     }
 }
 ]])
-        files.write(paths.join(dir, "mock_obj.mjs"), [[
+        files.mkdir(paths.join(dir, "node_modules/mock-obj"))
+        files.write(paths.join(dir, "node_modules/mock-obj/package.json"), '{"type":"module","exports":"./index.mjs"}\n')
+        files.write(paths.join(dir, "node_modules/mock-obj/index.mjs"), [[
 export const VERSION = 7;
 export class Widget { ping() {} }
 ]])
@@ -1180,6 +1469,66 @@ describe("titan-dts-gen CLI publication, --check, and safety (W2-D8)", function(
         local comb_ok = run_dts_gen(dir, { "-o", comb_dir, "--combined-bindings", "all.bindings.mjs", "demo.d.ts" })
         assert.equal(0, comb_ok.status, comb_ok.output)
         assert.is_true(dts.is_generator_owned_js(files.read(paths.join(comb_dir, "all.bindings.mjs"))))
+
+        -- W2-C8: --no-js beside an existing handwritten demo.bindings.mjs SUCCEEDS and preserves JS untouched
+        local nojs_dir = paths.join(dir, "nojs_hand")
+        files.mkdir(nojs_dir)
+        local hand_js = paths.join(nojs_dir, "demo.bindings.mjs")
+        files.write(hand_js, "// handwritten custom bindings\nexport default () => ({});\n")
+        local nojs_res = run_dts_gen(dir, { "-o", nojs_dir, "--no-js", "demo.d.ts" })
+        assert.equal(0, nojs_res.status, nojs_res.output)
+        assert.equal("// handwritten custom bindings\nexport default () => ({});\n", files.read(hand_js))
+
+        -- W2-C8: Deep directory stem parity (> depth 4 under out_dir/demo/) detected just like playground.lua
+        local deep_dir = paths.join(dir, "deep_stem")
+        local deep_nested = paths.join(deep_dir, "demo/d1/d2/d3/d4/d5")
+        files.mkdir(deep_nested)
+        files.write(paths.join(deep_nested, "leaf.titan"), "function x(): integer return 1 end\n")
+        local deep_res = run_dts_gen(dir, { "-o", deep_dir, "demo.d.ts" })
+        assert.equal(1, deep_res.status, deep_res.output)
+        assert.is_nil(lfs.attributes(paths.join(deep_dir, "demo.browser.titan"), "mode"))
+
+        -- W2-C8: POSIX symlinked destination alias refusal + mode preservation / umask respect
+        if not platform.windows then
+            local sym_src = paths.join(dir, "sym_src")
+            local sym_out = paths.join(dir, "sym_out")
+            files.mkdir(paths.join(sym_src, "real"))
+            files.mkdir(paths.join(sym_src, "alias"))
+            files.write(paths.join(sym_src, "real/x.d.ts"), "declare function f1(): void;\n")
+            files.write(paths.join(sym_src, "alias/x.d.ts"), "declare function f2(): void;\n")
+            files.mkdir(paths.join(sym_out, "real"))
+            local ln_res = process.capture({ "ln", "-s", "real", paths.join(sym_out, "alias") })
+            assert.is_true(ln_res.ok, ln_res.output or ln_res.diagnostic)
+            local sym_res = run_dts_gen(sym_src, { "-o", sym_out, "real/x.d.ts", "alias/x.d.ts" })
+            assert.equal(1, sym_res.status, sym_res.output)
+
+            -- Preserve existing POSIX mode (0600) on generator-owned replacement
+            local mode_dir = paths.join(dir, "mode_preserve")
+            files.mkdir(mode_dir)
+            local m1 = run_dts_gen(dir, { "-o", mode_dir, "demo.d.ts" })
+            assert.equal(0, m1.status, m1.output)
+            local mt = paths.join(mode_dir, "demo.browser.titan")
+            local ch = process.capture({ "chmod", "0600", mt })
+            assert.is_true(ch.ok)
+            local m2 = run_dts_gen(dir, { "-o", mode_dir, "demo.d.ts" })
+            assert.equal(0, m2.status, m2.output)
+            assert.equal("rw-------", lfs.attributes(mt, "permissions"))
+
+            -- Honor restrictive umask 077 on first creation (no group/other bits!)
+            local umask_dir = paths.join(dir, "umask_first")
+            files.mkdir(umask_dir)
+            local script_path = paths.join(REPO, "scripts/titan-dts-gen")
+            local cmd = string.format(
+                "umask 077 && %q %q -o %q demo.d.ts",
+                LUA_EXE, script_path, umask_dir)
+            local ures = process.capture({ "/bin/sh", "-c", cmd }, {
+                cwd = dir,
+                stderr_to_stdout = true,
+                env = { TITAN_ROOT = PREFIX, TITAN_SOURCE_ROOT = REPO },
+            })
+            assert.equal(0, ures.status, ures.output or ures.diagnostic)
+            assert.equal("rw-------", lfs.attributes(paths.join(umask_dir, "demo.browser.titan"), "permissions"))
+        end
     end)
 end)
 
@@ -1333,6 +1682,13 @@ interface Widget {
 interface SubWidget extends Widget {
     tag: string;
 }
+/** @titan-nominal */
+interface Alien {
+    readonly code: TitanInt;
+}
+interface PlainEl {
+    label(): string;
+}
 /** @titan-options */
 interface BagOpts {
     req: TitanInt;
@@ -1347,6 +1703,10 @@ type IntMapper = (x: TitanInt) => TitanInt;
 type WidgetPicker = (a: Widget, b: Widget) => Widget;
 /** @titan-sync */
 type WidgetThrower = (a: Widget) => void;
+/** @titan-sync */
+type HandleAndInt = (a: Widget, n: TitanInt) => void;
+/** @titan-sync */
+type OptNumCb = (x: number | null) => string;
 /** @titan-nominal */
 interface HopTarget {
     value: TitanInt;
@@ -1355,6 +1715,12 @@ interface HopTarget {
 /** @titan-nominal */
 interface Harness {
     readonly hop: HopTarget;
+    /** @titan-caps await */
+    readonly readyEl: Promise<PlainEl>;
+    /** @titan-caps await */
+    readonly maybeElSome: Promise<PlainEl | null>;
+    /** @titan-caps await */
+    readonly maybeElNull: Promise<PlainEl | null>;
     /** @titan-path get hop.value */
     getHopValue(): TitanInt;
     /** @titan-path set hop.value */
@@ -1371,14 +1737,24 @@ interface Harness {
     runSyncPick(cb: WidgetPicker, a: Widget, b: Widget): boolean;
     runSyncDupPick(cb: WidgetPicker, a: Widget): boolean;
     runSyncThrow(cb: WidgetThrower, a: Widget): boolean;
+    runSyncMalformed(cb: HandleAndInt): boolean;
+    verifyMalformedRetired(): Promise<boolean>;
+    runSyncOptNum(cb: OptNumCb, x: number | null): string;
     makeWidget(id: TitanInt): Widget;
     makeSubWidget(id: TitanInt, tag: string): SubWidget;
+    makeAlien(): Alien;
+    acceptWidget(w: Widget): TitanInt;
+    acceptOptWidget(w: Widget | null): TitanInt;
     resolveLater(x: TitanInt): Promise<TitanInt>;
     rejectLater(msg: string): Promise<TitanInt>;
 }
 declare function getHarness(): Harness;
+/** @titan-binding __proto__ */
+declare function protoBinding(x: TitanInt): TitanInt;
 /** @titan-root globalThis.__w2_dts_state.rootWidget */
 declare const ROOT_WIDGET: Widget;
+/** @titan-root globalThis.__w2_dts_state.nullWidget */
+declare const NULL_WIDGET: Widget | null;
 /** @titan-root globalThis.__w2_dts_state.scalarConst */
 declare const SCALAR_CONST: TitanInt;
 /** @titan-root globalThis.__w2_dts_state.bytesConst */
@@ -1391,6 +1767,10 @@ declare function runAsyncCb(
     /** @titan-async-callback */ cb: (x: number) => number,
     x: number
 ): Promise<number>;
+declare function runAsyncOptNum(
+    /** @titan-async-callback */ cb: (x: number | null) => string,
+    x: number | null
+): Promise<string>;
 declare function runAsyncPick(
     /** @titan-async-callback */ cb: (a: Widget, b: Widget) => Widget,
     a: Widget,
@@ -1405,10 +1785,16 @@ declare function runAsyncPick(
         files.write(fx.source .. "/harness_custom.mjs", [[
 const buf = new Uint8Array([65, 66, 67]);
 const rootWidget = { id: 99, label: "root" };
+class PlainEl {
+    constructor(name) { this._name = name; }
+    label() { return "el:" + this._name; }
+}
+globalThis.PlainEl = PlainEl;
 const state = {
     scalarReads: 0,
     liveVar: 10,
     rootWidget,
+    nullWidget: null,
     bytesConst: buf,
     get scalarConst() {
         state.scalarReads += 1;
@@ -1417,9 +1803,13 @@ const state = {
 };
 globalThis.__w2_dts_state = state;
 
+let malformedWeakRef = null;
 const hop = { value: 5, scale(f) { return this.value * f; } };
 const harness = {
     hop,
+    readyEl: Promise.resolve(new PlainEl("ready")),
+    maybeElSome: Promise.resolve(new PlainEl("some")),
+    maybeElNull: Promise.resolve(null),
     insertBefore(_node, before) {
         if (arguments.length !== 2) throw new Error("expected argc=2, got " + arguments.length);
         if (before !== null) throw new Error("expected null before");
@@ -1458,41 +1848,77 @@ const harness = {
             return true;
         }
     },
+    runSyncMalformed(cb) {
+        let ephemeral = { id: 999, label: "ephemeral" };
+        malformedWeakRef = new WeakRef(ephemeral);
+        try {
+            cb(ephemeral, "not-an-integer");
+            return false;
+        } catch (_err) {
+            return true;
+        } finally {
+            ephemeral = null;
+        }
+    },
+    async verifyMalformedRetired() {
+        await new Promise(r => setTimeout(r, 0));
+        if (typeof globalThis.gc === "function") {
+            globalThis.gc();
+            await new Promise(r => setTimeout(r, 0));
+            globalThis.gc();
+            return malformedWeakRef !== null && malformedWeakRef.deref() === undefined;
+        }
+        return malformedWeakRef !== null;
+    },
+    runSyncOptNum(cb, x) { return cb(x); },
     makeWidget(id) { return { id, label: "w" + id }; },
     makeSubWidget(id, tag) { return { id, label: "s" + id, tag }; },
+    makeAlien() { return { code: 404 }; },
+    acceptWidget(w) { return w.id; },
+    acceptOptWidget(w) { return w === null ? -1 : w.id; },
     resolveLater(x) { return Promise.resolve(x + 1); },
     rejectLater(msg) { return Promise.reject(new Error(msg)); },
 };
 
 export default function createCustom(_host) {
-    return {
-        getHarness() { return harness; },
-        getScalarReads() { return state.scalarReads; },
-        mutateLiveState() {
-            buf[0] = 90; // 'Z'
-            state.liveVar = 25;
-        },
-        async runAsyncCb(cbView, x) {
-            try {
-                await new Promise(r => setTimeout(r, 0));
-                return await cbView.call(x);
-            } finally {
-                cbView.release();
-            }
-        },
-        async runAsyncPick(cbView, a, b) {
-            try {
-                await new Promise(r => setTimeout(r, 0));
-                const picked = await cbView.call(a, b);
-                return picked === a;
-            } finally {
-                cbView.release();
-            }
-        },
+    const out = Object.create(null);
+    out["__proto__"] = (x) => x * 2;
+    out.getHarness = () => harness;
+    out.getScalarReads = () => state.scalarReads;
+    out.mutateLiveState = () => {
+        buf[0] = 90; // 'Z'
+        state.liveVar = 25;
     };
+    out.runAsyncCb = async (cbView, x) => {
+        try {
+            await new Promise(r => setTimeout(r, 0));
+            return await cbView.call(x);
+        } finally {
+            cbView.release();
+        }
+    };
+    out.runAsyncOptNum = async (cbView, x) => {
+        try {
+            await new Promise(r => setTimeout(r, 0));
+            return await cbView.call(x);
+        } finally {
+            cbView.release();
+        }
+    };
+    out.runAsyncPick = async (cbView, a, b) => {
+        try {
+            await new Promise(r => setTimeout(r, 0));
+            const picked = await cbView.call(a, b);
+            return picked === a;
+        } finally {
+            cbView.release();
+        }
+    };
+    return out;
 }
 ]])
         files.write(fx.source .. "/app_wf3.titan", [[
+local browser = import "browser"
 local io = import "io"
 local h = import "harness"
 
@@ -1582,21 +2008,90 @@ function main(_: {string}): integer
   if not api:run_sync_pick(picker, w1, w2) then raise "sync borrowed return handoff failed" end
   if not api:run_sync_dup_pick(picker, w1) then raise "sync duplicate borrowed return handoff failed" end
 
-  const thrower = h.new_widget_thrower_callback(function (_: h.Widget) raise "boom-sync" end)
+  -- W2-C5: Immediate temporary-handle retirement oracle on throwing & malformed callbacks
+  local captured_throw_handle: browser.BrowserHandle? = nil
+  const thrower = h.new_widget_thrower_callback(function (a: h.Widget)
+    captured_throw_handle = a:raw_handle()
+    raise "boom-sync"
+  end)
   defer thrower:close()
   if not api:run_sync_throw(thrower, w1) then raise "sync throw should propagate to JS" end
-  -- Instance remains healthy after throw cleanup
+  const leaked_h? = captured_throw_handle
+  if leaked_h == nil then raise "thrower callback did not capture handle" end
+  must_raise(function () h.Widget.borrow_handle(leaked_h):id() end, "temporary handle must be closed immediately on throw")
   if w1:id() ~= 1 then raise "w1 damaged after sync throw" end
+
+  const malformed_cb = h.new_handle_and_int_callback(function (_a: h.Widget, _n: integer) end)
+  defer malformed_cb:close()
+  if not api:run_sync_malformed(malformed_cb) then raise "malformed callback ingress must throw" end
+  if not api:verify_malformed_retired() then raise "ephemeral handle slot was not retired on malformed callback" end
+
+  -- W2-C5: Required nullable scalar callback receives JS null cleanly (sync & async)
+  const opt_num_cb = h.new_opt_num_cb_callback(function (x: float?): string
+    if x == nil then return "was-nil" end
+    return "num:" .. (x as integer)
+  end)
+  defer opt_num_cb:close()
+  if api:run_sync_opt_num(opt_num_cb, nil) ~= "was-nil" then raise "sync nullable scalar cb failed on null" end
+  if api:run_sync_opt_num(opt_num_cb, 7.0) ~= "num:7" then raise "sync nullable scalar cb failed on value" end
 
   -- 10. Promise<T> resolve & reject
   if api:resolve_later(41) ~= 42 then raise "resolve_later mismatch" end
   must_raise(function () api:reject_later("nope") end, "reject_later")
 
-  -- 11. @titan-async-callback typed scalar roundtrip & borrowed-handle return handoff
+  -- 11. @titan-async-callback typed scalar, nullable scalar, & borrowed-handle return handoff
   const async_n = h.run_async_cb(function (x: float): float return x + 2.5 end, 4.0)
   if async_n ~= 6.5 then raise "async scalar callback mismatch" end
+  const async_nil = h.run_async_opt_num(function (x: float?): string
+    if x == nil then return "async-nil" end
+    return "async-num"
+  end, nil)
+  if async_nil ~= "async-nil" then raise "async nullable scalar cb failed on null" end
   const async_ok = h.run_async_pick(function (a: h.Widget, _: h.Widget): h.Widget return a end, w1, w2)
   if not async_ok then raise "async handle pick mismatch" end
+
+  -- 12. W2-C4 nullable object root returning JS null
+  const nw? = h.null_widget()
+  if nw ~= nil then
+    nw:close()
+    raise "nullable object root should return nil for JS null"
+  end
+
+  -- 13. W2-C6 polymorphic & nullable nominal argBrands enforcement
+  if api:accept_widget(w1) ~= 1 then raise "accept_widget(Widget) failed" end
+  if api:accept_widget(sw:as_widget()) ~= 7 then raise "accept_widget(SubWidget) failed" end
+  if api:accept_opt_widget(nil) ~= -1 then raise "accept_opt_widget(nil) failed" end
+  if api:accept_opt_widget(sw:as_widget()) ~= 7 then raise "accept_opt_widget(SubWidget) failed" end
+  const alien = api:make_alien()
+  defer alien:close()
+  const forged = h.Widget.borrow_handle(alien:raw_handle())
+  must_raise(function () api:accept_widget(forged) end, "accept_widget must reject Alien brand")
+  must_raise(function () api:accept_opt_widget(forged) end, "accept_opt_widget must reject Alien brand")
+
+  -- 14. W2-C9 "__proto__" custom binding key roundtrip
+  if h.proto_binding(21) ~= 42 then raise "__proto__ custom binding key failed" end
+
+  -- 15. W2-C10 standalone Promise<PlainEl> & Promise<PlainEl | null> (non-nominal prototype wrapper!)
+  const pel_p = api:ready_el()
+  defer pel_p:close()
+  const pel = pel_p:await()
+  defer pel:close()
+  if pel:label() ~= "el:ready" then raise "standalone Promise<PlainEl> label mismatch" end
+
+  const pms_p = api:maybe_el_some()
+  defer pms_p:close()
+  const pms? = pms_p:await()
+  if pms == nil then raise "standalone Promise<PlainEl | null> expected element" end
+  defer pms:close()
+  if pms:label() ~= "el:some" then raise "standalone Promise<PlainEl | null> label mismatch" end
+
+  const pmn_p = api:maybe_el_null()
+  defer pmn_p:close()
+  const pmn? = pmn_p:await()
+  if pmn ~= nil then
+    pmn:close()
+    raise "standalone Promise<PlainEl | null> expected nil"
+  end
 
   io.print("WF3_PASS")
   return 0
@@ -1682,8 +2177,51 @@ function main(_: {string}): integer
 end
 ]])
         local dom_live_img = build_browser_app(info, fx, fx.source, "app_dom_live", "app-dom-live")
+        -- =====================================================================
+        -- Workflow 4 (W2-C7: REAL bare `import * as THREE from "three"` via `--import-map` on Node + Chromium!)
+        -- =====================================================================
+        local wf4_dts = [[
+import * as THREE from "three";
+declare namespace THREE {
+    const VERSION: TitanInt;
+    class Scene {
+        constructor(name: string);
+        describe(): string;
+    }
+}
+]]
+        local _, wf4_titan, wf4_js = compile_ok("three_pkg.d.ts", wf4_dts)
+        files.write(fx.source .. "/three_pkg.browser.titan", wf4_titan)
+        files.write(fx.source .. "/three_pkg.bindings.mjs", wf4_js)
+        files.write(fx.source .. "/mock_three.mjs", [[
+export const VERSION = 42;
+export class Scene {
+    constructor(name) { this._name = name; }
+    describe() { return "scene:" + this._name; }
+}
+]])
+        files.write(fx.source .. "/import_map.json", '{"imports":{"three":"./mock_three.mjs"}}\n')
+        files.write(fx.source .. "/app_wf4.titan", [[
+local io = import "io"
+local three = import "three_pkg"
 
-        -- Execute Workflows 1, 2, 3, and negative sole-generated missing-custom check on BOTH Node & Chromium!
+function main(_: {string}): integer
+  if three.version() ~= 42 then raise "bare three.VERSION mismatch" end
+  const s = three.Scene.new("apollo")
+  defer s:close()
+  if s:describe() ~= "scene:apollo" then raise "bare three.Scene.describe mismatch" end
+  io.print("WF4_PASS")
+  return 0
+end
+]])
+        local wf4_img = build_browser_app(info, fx, fx.source, "app_wf4", "app-wf4")
+
+        -- Rootless generated module requiring a custom binding so createGenerated() succeeds and
+        -- normalizeBindingsModules specifically hits the requiredCustomBindings guard (W2-C11).
+        local _, _, req_only_js = compile_ok("req_only.d.ts", "declare function missingHostFn(): TitanInt;\n")
+        files.write(fx.source .. "/req_only.bindings.mjs", req_only_js)
+
+        -- Execute Workflows 1, 2, 3, 4 (--import-map bare "three"), and negative missing-custom check on BOTH Node & Chromium!
         for _, engine in ipairs({ "node", "chromium" }) do
             local r1 = run_with_bindings(info, fx, engine, { fx.source .. "/web_api.bindings.mjs" }, wf1_img)
             assert.is_true(r1.ok, engine .. " WF1 failed:\n" .. r1.output)
@@ -1698,9 +2236,16 @@ end
             assert.is_true(r3.ok, engine .. " WF3 failed:\n" .. r3.output)
             assert.matches("WF3_PASS", r3.output)
 
-            -- Sole generated module with unsatisfied requiredCustomBindings MUST fail cleanly!
-            local r_neg = run_with_bindings(info, fx, engine, { fx.source .. "/harness.bindings.mjs" }, wf3_img)
+            -- W2-C7: Bare package import `"three"` resolved via standard `--import-map` on BOTH Node & Chromium!
+            local r4 = run_with_bindings(info, fx, engine,
+                { fx.source .. "/three_pkg.bindings.mjs" }, wf4_img, fx.source .. "/import_map.json")
+            assert.is_true(r4.ok, engine .. " WF4 (--import-map three) failed:\n" .. r4.output)
+            assert.matches("WF4_PASS", r4.output)
+
+            -- W2-C11: Sole generated module with unsatisfied requiredCustomBindings MUST fail with specific missing-binding diagnostic!
+            local r_neg = run_with_bindings(info, fx, engine, { fx.source .. "/req_only.bindings.mjs" }, wf2_img)
             assert.is_false(r_neg.ok, engine .. " sole generated module missing custom bindings should fail")
+            assert.matches("missing or non%-function custom binding 'missingHostFn'", r_neg.output)
 
             if engine == "chromium" then
                 local r_dom = run_with_bindings(info, fx, engine, { fx.source .. "/dom_live.bindings.mjs" }, dom_live_img)

@@ -5609,7 +5609,8 @@ printf '%s\n' "${schedule[@]}"
                 "TITAN_COMPILER_LUA := " ..
                 "$(wildcard titan-compiler/*.lua \\\n\t" ..
                 "titan-compiler/checker/*.lua " ..
-                "titan-compiler/coder/*.lua c-parser/*.lua)", 1, true))
+                "titan-compiler/coder/*.lua \\\n\t" ..
+                "titan-compiler/dts/*.lua c-parser/*.lua)", 1, true))
             local publisher_start = assert(makefile:find(
                 "install-stdlib publish-stdlib:", 1, true))
             local publisher_end = assert(makefile:find(
@@ -6408,6 +6409,7 @@ printf '%s\n' "${schedule[@]}"
                 { array = assert(stdlib_shards.playground), specs = {
                     "spec/browser_sdk_spec.lua",
                     "spec/playground_spec.lua",
+                    "spec/dts_bindgen_spec.lua",
                     "spec/coder/browser_thread_spec.lua",
                 } },
             }) do

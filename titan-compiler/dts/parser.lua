@@ -61,6 +61,46 @@ local MEMBER_MODIFIERS = {
     abstract = "abstract",
     override = "override",
     declare = "declare",
+    async = "async",
+}
+
+local INIT_CONT_PREV_KINDS = {
+    EQ = true, PLUS = true, MINUS = true, STAR = true, SLASH = true,
+    PIPE = true, AMP = true, AND2 = true, OR2 = true, QQ = true,
+    EQ2 = true, EQ3 = true, NEQ = true, NEQ2 = true, LT = true, GT = true,
+    CARET = true, BANG = true, TILDE = true, QUESTION = true, COLON = true,
+    DOT = true, QDOT = true, COMMA = true, ARROW = true,
+}
+
+local INIT_CONT_PREV_WORDS = {
+    new = true, typeof = true, keyof = true, void = true, delete = true,
+    ["in"] = true, instanceof = true, as = true, satisfies = true,
+    extends = true, await = true, ["return"] = true, throw = true,
+}
+
+local INIT_CONT_NEXT_KINDS = {
+    PLUS = true, MINUS = true, STAR = true, SLASH = true,
+    PIPE = true, AMP = true, AND2 = true, OR2 = true, QQ = true,
+    EQ2 = true, EQ3 = true, NEQ = true, NEQ2 = true,
+    CARET = true, QUESTION = true, COLON = true, DOT = true, QDOT = true,
+    ARROW = true,
+}
+
+local INIT_CONT_NEXT_WORDS = {
+    as = true, satisfies = true, instanceof = true, ["in"] = true, extends = true,
+}
+
+local HARD_DECL_STARTERS = {
+    export = true, import = true, declare = true, interface = true,
+    abstract = true, namespace = true, module = true,
+    const = true, let = true, var = true, type = true, enum = true,
+    global = true,
+}
+
+local HARD_MEMBER_STARTERS = {
+    public = true, private = true, protected = true, readonly = true,
+    static = true, abstract = true, override = true, declare = true,
+    constructor = true,
 }
 
 local DECL_STARTERS = {
@@ -113,7 +153,9 @@ function parser.parse(filename, source, budget)
     local parse_steps = 0
     local nodes = 0
     local aborted = false
+    local failed = (lex.failed == true) or (#diagnostics > 0)
     local parsed_docs = {}
+    local attached_docs = {}
 
     local function loc_of(tok)
         return {
@@ -137,6 +179,7 @@ function parser.parse(filename, source, budget)
     end
 
     local function add_diag(loc, message)
+        failed = true
         local used = budget and (budget.diagnostics_used or 0) or #diagnostics
         if used >= max_diagnostics then return end
         diagnostics[#diagnostics + 1] = {
@@ -155,10 +198,8 @@ function parser.parse(filename, source, budget)
         add_diag(loc_of(tok), message)
     end
 
-    -- Parse and memoize JSDoc attached to `tok`, merging its diagnostics ONCE.
-    local function get_doc(tok)
-        local idx = tok and tok.doc_index
-        if not idx then return nil end
+    -- Parse and memoize `docs[idx]`, merging its diagnostics ONCE.
+    local function parse_doc_entry(idx)
         local cached = parsed_docs[idx]
         if cached ~= nil then
             return cached
@@ -174,6 +215,36 @@ function parser.parse(filename, source, budget)
             end
         end
         return parsed
+    end
+
+    -- Attach and return JSDoc for a valid AST target token.
+    local function get_doc(tok)
+        local idx = tok and tok.doc_index
+        if not idx then return nil end
+        attached_docs[idx] = true
+        return parse_doc_entry(idx)
+    end
+
+    -- Diagnose any `@titan-*` JSDoc placed between declaration/member/parameter
+    -- modifiers rather than silently dropping it or broadening the interface (W2-C13).
+    local function check_mid_modifier_doc(tok, context_kind)
+        local idx = tok and tok.doc_index
+        if not idx or attached_docs[idx] then return end
+        local raw_entry = docs[idx]
+        if not raw_entry or raw_entry.stacked_diagnosed then return end
+        if not jsdoc.has_titan_tag(raw_entry.raw) then return end
+        local parsed = parse_doc_entry(idx)
+        attached_docs[idx] = true
+        if parsed and #parsed.tags > 0 then
+            local first_tag = parsed.tags[1]
+            add_diag(
+                first_tag.loc,
+                format(
+                    "misplaced '@%s' directive between %s modifiers; move the JSDoc block before the leading modifier",
+                    first_tag.name, context_kind
+                )
+            )
+        end
     end
 
     local function peek(offset)
@@ -312,7 +383,9 @@ function parser.parse(filename, source, budget)
             if in_block and tok.kind == "RBRACE" then
                 return
             end
-            if i > start_i and tok.line > start_line and tok.kind == "IDENT" and DECL_STARTERS[tok.text] then
+            if i > start_i and tok.line > start_line
+                    and (tok.doc_index ~= nil
+                        or (tok.kind == "IDENT" and (DECL_STARTERS[tok.text] or tok.text == "async"))) then
                 return
             end
             if tok.kind == "LBRACE" or tok.kind == "LPAREN" or tok.kind == "LBRACKET" then
@@ -346,6 +419,95 @@ function parser.parse(filename, source, budget)
                 end
             else
                 advance()
+            end
+        end
+    end
+
+    local function is_member_name_tok(tok)
+        return tok.kind == "IDENT" or tok.kind == "STRING" or tok.kind == "NUMBER"
+    end
+
+    local function is_init_cont_prev(tok)
+        if not tok then return false end
+        if INIT_CONT_PREV_KINDS[tok.kind] then return true end
+        return tok.kind == "IDENT" and INIT_CONT_PREV_WORDS[tok.text] == true
+    end
+
+    local function is_init_cont_next(tok)
+        if not tok then return false end
+        if INIT_CONT_NEXT_KINDS[tok.kind] then return true end
+        if tok.kind == "IDENT" and INIT_CONT_NEXT_WORDS[tok.text] then
+            local nk = peek(1).kind
+            if nk == "COLON" or nk == "QUESTION" or nk == "LPAREN" or nk == "LT"
+                    or nk == "EQ" or nk == "SEMI" or nk == "COMMA" or nk == "RBRACE" then
+                return false
+            end
+            return true
+        end
+        return false
+    end
+
+    local function is_newline_decl_or_member_start(tok, is_member, consumed)
+        if tok.doc_index ~= nil then
+            return true
+        end
+        if is_member then
+            if tok.kind == "HASH" then return true end
+            if tok.kind == "IDENT" then
+                local w = tok.text
+                if HARD_MEMBER_STARTERS[w] or HARD_DECL_STARTERS[w] then
+                    return true
+                end
+                local nt = peek(1)
+                if (w == "get" or w == "set" or w == "async")
+                        and nt.line == tok.line
+                        and (is_member_name_tok(nt) or nt.kind == "LBRACKET") then
+                    return true
+                end
+            end
+        else
+            if tok.kind == "IDENT" then
+                local w = tok.text
+                if HARD_DECL_STARTERS[w] then
+                    return true
+                end
+                if consumed > 0 and (DECL_STARTERS[w] or w == "async") then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    -- Skip an initializer expression after `=` while preserving TypeScript line
+    -- boundaries at depth 0 so semicolonless declarations/members on subsequent
+    -- lines are never consumed (W2-C13).
+    local function skip_initializer(eq_tok, is_member)
+        local last_tok = eq_tok
+        local last_line = eq_tok.end_line or eq_tok.line
+        local consumed = 0
+        while i < eof_idx and not aborted do
+            local tok = tokens[i]
+            local k = tok.kind
+            if k == "SEMI" or k == "COMMA" or k == "RBRACE" then
+                break
+            end
+            if tok.line > last_line then
+                if is_newline_decl_or_member_start(tok, is_member, consumed) then
+                    break
+                end
+                if consumed > 0 and not is_init_cont_prev(last_tok) and not is_init_cont_next(tok) then
+                    break
+                end
+            end
+            if skip_balanced_if_opener() then
+                last_tok = tokens[i - 1]
+                last_line = last_tok.end_line or last_tok.line
+                consumed = consumed + 1
+            else
+                last_tok = advance()
+                last_line = last_tok.end_line or last_tok.line
+                consumed = consumed + 1
             end
         end
     end
@@ -512,6 +674,7 @@ function parser.parse(filename, source, budget)
                     and peek(1).kind ~= "COLON" and peek(1).kind ~= "QUESTION"
                     and peek(1).kind ~= "COMMA" and peek(1).kind ~= "RPAREN" do
                 advance()
+                check_mid_modifier_doc(tokens[i], "parameter")
             end
 
             local rest = false
@@ -557,7 +720,8 @@ function parser.parse(filename, source, budget)
                 end
                 -- Skip optional default initializer (`= ...`) if pasted from TS.
                 if match_kind("EQ") then
-                    while i < eof_idx and tokens[i].kind ~= "COMMA" and tokens[i].kind ~= "RPAREN" do
+                    while i < eof_idx and tokens[i].kind ~= "COMMA" and tokens[i].kind ~= "RPAREN"
+                            and tokens[i].kind ~= "SEMI" and tokens[i].kind ~= "RBRACE" do
                         if not skip_balanced_if_opener() then advance() end
                     end
                 end
@@ -611,7 +775,7 @@ function parser.parse(filename, source, budget)
             parts[#parts + 1] = last_tok.text
         end
         local type_args = {}
-        if tokens[i].kind == "LT" then
+        if tokens[i].kind == "LT" and tokens[i].line == (last_tok.end_line or last_tok.line) then
             type_args = parse_type_args(depth + 1)
         end
         return make_node({
@@ -931,6 +1095,15 @@ function parser.parse(filename, source, budget)
     local function parse_postfix_type(depth)
         local base = parse_primary_type(depth)
         while i < eof_idx and not aborted and tokens[i].kind == "LBRACKET" do
+            -- Enforce TypeScript `[no LineTerminator here]` before postfix `[]`/`[K]`
+            -- so semicolonless members followed by `[key: string]: T` or `[Symbol.iterator]()`
+            -- on the next line are never consumed (W2-C13).
+            if i > 1 then
+                local prev = tokens[i - 1]
+                if tokens[i].line > (prev.end_line or prev.line) then
+                    break
+                end
+            end
             if peek(1).kind == "RBRACKET" then
                 advance(); advance()
                 base = make_node({
@@ -939,6 +1112,10 @@ function parser.parse(filename, source, budget)
                     elem = base,
                 })
             else
+                -- `[ident: Type]` is an index signature, never an indexed-access type.
+                if peek(1).kind == "IDENT" and peek(2).kind == "COLON" then
+                    break
+                end
                 advance() -- '['
                 local idx_type = parse_type(depth + 1)
                 expect_kind("RBRACKET", "']'")
@@ -983,7 +1160,7 @@ function parser.parse(filename, source, budget)
                     loc = loc_of(tok),
                     inner = parse_prefix_type(depth + 1),
                 })
-            elseif text == "unique" and is_word(peek(1), "symbol") then
+            elseif text == "unique" and is_word(peek(1), "symbol") and peek(1).line == tok.line then
                 advance(); advance()
                 node = make_node({
                     tag = "PrimType",
@@ -1001,7 +1178,8 @@ function parser.parse(filename, source, budget)
                         parts[#parts + 1] = advance().text
                     end
                 end
-                if tokens[i].kind == "LT" then
+                if tokens[i].kind == "LT" and i > 1
+                        and tokens[i].line == (tokens[i - 1].end_line or tokens[i - 1].line) then
                     -- Optional instantiation expression type arguments `typeof fn<T>`.
                     parse_type_args(depth + 1)
                 end
@@ -1107,20 +1285,24 @@ function parser.parse(filename, source, budget)
         local leading_doc = get_doc(tokens[i])
         local left = parse_union_type(depth)
         if is_word(tokens[i], "extends") then
-            advance()
-            local ext = parse_union_type(depth + 1)
-            expect_kind("QUESTION", "'?'")
-            local true_t = parse_type(depth + 1)
-            expect_kind("COLON", "':'")
-            local false_t = parse_type(depth + 1)
-            left = make_node({
-                tag = "ConditionalType",
-                loc = left.loc,
-                check = left,
-                extends = ext,
-                true_type = true_t,
-                false_type = false_t,
-            })
+            local nk = peek(1).kind
+            if nk ~= "COLON" and nk ~= "QUESTION" and nk ~= "SEMI" and nk ~= "COMMA"
+                    and nk ~= "RBRACE" and nk ~= "EQ" then
+                advance()
+                local ext = parse_union_type(depth + 1)
+                expect_kind("QUESTION", "'?'")
+                local true_t = parse_type(depth + 1)
+                expect_kind("COLON", "':'")
+                local false_t = parse_type(depth + 1)
+                left = make_node({
+                    tag = "ConditionalType",
+                    loc = left.loc,
+                    check = left,
+                    extends = ext,
+                    true_type = true_t,
+                    false_type = false_t,
+                })
+            end
         end
         if leading_doc and left and not left.doc then
             left.doc = leading_doc
@@ -1129,6 +1311,9 @@ function parser.parse(filename, source, budget)
     end
 
     -- Return type position supports type predicates (`x is T`, `asserts x`, `asserts x is T`).
+    -- Enforce TypeScript `[no LineTerminator here]` before the parameter in `asserts x`
+    -- and before `is` in `x is T` / `asserts x is T` so semicolonless next-line members
+    -- (e.g. `get(): Foo\n is(x: any): boolean`) are never consumed (W2-C13).
     parse_return_type = function(depth)
         if depth > max_depth then
             local tok = tokens[i]
@@ -1137,11 +1322,13 @@ function parser.parse(filename, source, budget)
             return error_type_node(tok)
         end
         local tok = tokens[i]
-        if is_word(tok, "asserts") and peek(1).kind == "IDENT" then
+        local t1 = peek(1)
+        if is_word(tok, "asserts") and t1.kind == "IDENT" and t1.line == tok.line then
             advance() -- 'asserts'
             local param_tok = advance()
             local target = nil
-            if match_word("is") then
+            if is_word(tokens[i], "is") and tokens[i].line == param_tok.line then
+                advance() -- 'is'
                 target = parse_type(depth + 1)
             end
             return make_node({
@@ -1151,7 +1338,7 @@ function parser.parse(filename, source, budget)
                 target = target,
                 asserts = true,
             })
-        elseif tok.kind == "IDENT" and is_word(peek(1), "is") then
+        elseif tok.kind == "IDENT" and is_word(t1, "is") and t1.line == tok.line then
             advance() -- param name (or 'this')
             advance() -- 'is'
             local target = parse_type(depth + 1)
@@ -1170,9 +1357,6 @@ function parser.parse(filename, source, budget)
     -- Class / Interface / ObjectType Member List
     -- =====================================================================
 
-    local function is_member_name_tok(tok)
-        return tok.kind == "IDENT" or tok.kind == "STRING" or tok.kind == "NUMBER"
-    end
 
     local function parse_member(depth)
         local start_tok = tokens[i]
@@ -1204,6 +1388,7 @@ function parser.parse(filename, source, budget)
             elseif mkind == "override" then
                 is_override = true
             end
+            check_mid_modifier_doc(tokens[i], "member")
         end
 
         local tok = tokens[i]
@@ -1265,6 +1450,8 @@ function parser.parse(filename, source, budget)
                 else
                     local type_ann = nil
                     if match_kind("COLON") then type_ann = parse_type(depth + 1) end
+                    local eq_tok = match_kind("EQ")
+                    if eq_tok then skip_initializer(eq_tok, true) end
                     return make_node({
                         tag = "PropertySig",
                         loc = loc_of(start_tok),
@@ -1300,7 +1487,8 @@ function parser.parse(filename, source, budget)
         end
 
         -- 3. ConstructSignature `new (...) : R` or `new <T>(...) : R`.
-        if is_word(tok, "new") and (peek(1).kind == "LPAREN" or peek(1).kind == "LT") then
+        if is_word(tok, "new") and (peek(1).kind == "LPAREN" or peek(1).kind == "LT")
+                and peek(1).line == tok.line then
             advance()
             local tparams = tokens[i].kind == "LT" and parse_type_params(depth + 1) or {}
             local params = parse_params(depth + 1)
@@ -1317,7 +1505,7 @@ function parser.parse(filename, source, budget)
         end
 
         -- 4. ConstructorSig `constructor(...)`.
-        if is_word(tok, "constructor") and peek(1).kind == "LPAREN" then
+        if is_word(tok, "constructor") and peek(1).kind == "LPAREN" and peek(1).line == tok.line then
             advance()
             local params = parse_params(depth + 1)
             return make_node({
@@ -1332,9 +1520,11 @@ function parser.parse(filename, source, budget)
         -- 5. GetterSig / SetterSig (`get foo(): T` / `set foo(v: T)`).
         if (is_word(tok, "get") or is_word(tok, "set"))
                 and is_member_name_tok(peek(1))
+                and peek(1).line == tok.line
                 and peek(2).kind == "LPAREN" then
             local is_get = (tok.text == "get")
             advance()
+            check_mid_modifier_doc(tokens[i], "member")
             local name_tok = advance()
             local mname = name_tok.kind == "STRING" and name_tok.value or name_tok.text
             local name_quoted = (name_tok.kind == "STRING")
@@ -1415,12 +1605,9 @@ function parser.parse(filename, source, budget)
                 if match_kind("COLON") then
                     type_ann = parse_type(depth + 1)
                 end
-                if match_kind("EQ") then
-                    -- Optional initializer in pasted class declarations: skip to separator.
-                    while i < eof_idx and tokens[i].kind ~= "SEMI" and tokens[i].kind ~= "COMMA"
-                            and tokens[i].kind ~= "RBRACE" do
-                        if not skip_balanced_if_opener() then advance() end
-                    end
+                local eq_tok = match_kind("EQ")
+                if eq_tok then
+                    skip_initializer(eq_tok, true)
                 end
                 return make_node({
                     tag = "PropertySig",
@@ -1446,6 +1633,10 @@ function parser.parse(filename, source, budget)
             local type_ann = nil
             if match_kind("COLON") then
                 type_ann = parse_type(depth + 1)
+            end
+            local eq_tok = match_kind("EQ")
+            if eq_tok then
+                skip_initializer(eq_tok, true)
             end
             return make_node({
                 tag = "PropertySig",
@@ -1920,18 +2111,20 @@ function parser.parse(filename, source, budget)
         -- Leading `export` modifier or export clause.
         if match_word("export") then
             exported = true
+            check_mid_modifier_doc(tokens[i], "declaration")
             local exp_node = parse_export_clause(start_tok, doc)
             if exp_node then
                 out_decls[#out_decls + 1] = exp_node
                 return
             end
             if match_word("default") then
+                check_mid_modifier_doc(tokens[i], "declaration")
                 -- If not followed by a declaration keyword, parse `export default <ident>;`.
                 local nt = tokens[i]
                 if not (nt.kind == "IDENT" and (
                         nt.text == "class" or nt.text == "abstract" or nt.text == "interface"
                         or nt.text == "function" or nt.text == "declare" or nt.text == "enum"
-                        or nt.text == "const" or nt.text == "namespace")) then
+                        or nt.text == "const" or nt.text == "namespace" or nt.text == "async")) then
                     local id = expect_ident("default export expression")
                     match_kind("SEMI")
                     out_decls[#out_decls + 1] = make_node({
@@ -1949,11 +2142,18 @@ function parser.parse(filename, source, budget)
 
         if match_word("declare") then
             declared = true
+            check_mid_modifier_doc(tokens[i], "declaration")
         end
 
         if is_word(tokens[i], "abstract") and is_word(peek(1), "class") then
             advance()
             is_abstract = true
+            check_mid_modifier_doc(tokens[i], "declaration")
+        end
+
+        if is_word(tokens[i], "async") and is_word(peek(1), "function") then
+            advance()
+            check_mid_modifier_doc(tokens[i], "declaration")
         end
 
         local kw = tokens[i]
@@ -2100,7 +2300,9 @@ function parser.parse(filename, source, budget)
                 return_type = ret,
             })
         elseif kw_text == "const" and is_word(peek(1), "enum") then
-            advance(); advance()
+            advance()
+            check_mid_modifier_doc(tokens[i], "declaration")
+            advance()
             out_decls[#out_decls + 1] = parse_enum_decl(start_tok, doc, true, exported, declared)
         elseif kw_text == "enum" then
             advance()
@@ -2116,12 +2318,9 @@ function parser.parse(filename, source, budget)
                 if match_kind("COLON") then
                     type_ann = parse_type(depth + 1)
                 end
-                if match_kind("EQ") then
-                    -- Skip optional initializer in pasted declarations cleanly.
-                    while i < eof_idx and tokens[i].kind ~= "SEMI" and tokens[i].kind ~= "COMMA"
-                            and tokens[i].kind ~= "RBRACE" do
-                        if not skip_balanced_if_opener() then advance() end
-                    end
+                local eq_tok = match_kind("EQ")
+                if eq_tok then
+                    skip_initializer(eq_tok, false)
                 end
                 if vtok then
                     out_decls[#out_decls + 1] = make_node({
@@ -2198,11 +2397,36 @@ function parser.parse(filename, source, budget)
         if i == before then advance() end
     end
 
+    -- Diagnose any remaining unattached/orphaned `@titan-*` JSDoc directives
+    -- (e.g. before `;`, `}`, EOF, or non-declaration tokens) so meaningful
+    -- annotations never disappear silently (W2-C13).
+    if not aborted and not lex.truncated then
+        for idx = 1, #docs do
+            if not attached_docs[idx] then
+                local raw_entry = docs[idx]
+                if raw_entry and not raw_entry.stacked_diagnosed and jsdoc.has_titan_tag(raw_entry.raw) then
+                    local parsed = parse_doc_entry(idx)
+                    if parsed and #parsed.tags > 0 then
+                        local first_tag = parsed.tags[1]
+                        add_diag(
+                            first_tag.loc,
+                            format(
+                                "unattached '@%s' directive is not attached to any declaration, member, or parameter",
+                                first_tag.name
+                            )
+                        )
+                    end
+                end
+            end
+        end
+    end
+
     return {
         file = filename,
         decls = top_decls,
         imports = top_imports,
         diagnostics = diagnostics,
+        failed = failed,
         triple_slash = lex.triple_slash,
         stats = {
             lex_steps = lex.stats.lex_steps,

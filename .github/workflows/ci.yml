@@ -840,6 +840,7 @@ jobs:
             gate-specs: >-
               spec/browser_sdk_spec.lua
               spec/playground_spec.lua
+              spec/dts_bindgen_spec.lua
               spec/coder/browser_thread_spec.lua
     permissions:
       contents: read

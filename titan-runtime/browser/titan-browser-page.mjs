@@ -90,15 +90,19 @@ const BINDINGS_ENVELOPE = Symbol.for("titan.browser.bindingsEnvelope");
 export function normalizeBindingsModules(modules, bindingsHost, options = { allowAmbient: true }) {
     const isMap = value => value !== null && typeof value === "object" && !Array.isArray(value);
     const mergedBindings = Object.create(null);
+    const customBindingsMap = Object.create(null);
     const manifests = [];
     const required = [];
-    const addBindings = (source, label) => {
+    const addBindings = (source, label, isCustom) => {
         if (source === undefined || source === null) return;
         if (!isMap(source)) throw new TypeError(`${label} bindings must be a plain object`);
-        for (const key of Object.keys(source)) {
+        for (const [key, value] of Object.entries(source)) {
             if (key.startsWith("titan:")) throw new TypeError(`${label} binding '${key}' uses reserved 'titan:' prefix`);
             if (Object.hasOwn(mergedBindings, key)) throw new TypeError(`duplicate browser binding key '${key}'`);
-            mergedBindings[key] = source[key];
+            Object.defineProperty(mergedBindings, key, { value, enumerable: true, writable: true, configurable: true });
+            if (isCustom) {
+                Object.defineProperty(customBindingsMap, key, { value, enumerable: true, writable: true, configurable: true });
+            }
         }
     };
     const addReflection = value => {
@@ -115,10 +119,15 @@ export function normalizeBindingsModules(modules, bindingsHost, options = { allo
             if (!isMap(generated) || !Object.hasOwn(generated, "bindings")) {
                 throw new TypeError("generated bindings module createGenerated() must return { bindings, reflection, requiredCustomBindings }");
             }
-            addBindings(generated.bindings, "generated");
+            addBindings(generated.bindings, "generated", false);
             addReflection(generated.reflection);
             if (Array.isArray(generated.requiredCustomBindings)) {
-                for (const name of generated.requiredCustomBindings) required.push(name);
+                for (const name of generated.requiredCustomBindings) {
+                    if (typeof name !== "string") {
+                        throw new TypeError("generated requiredCustomBindings entries must be strings");
+                    }
+                    required.push(name);
+                }
             }
         } else if (typeof mod.default === "function" || isMap(mod.default)) {
             const raw = typeof mod.default === "function" ? mod.default(bindingsHost) : mod.default;
@@ -134,14 +143,14 @@ export function normalizeBindingsModules(modules, bindingsHost, options = { allo
                 customBindings = raw.bindings;
                 customReflection = raw.reflection;
             }
-            addBindings(customBindings, "custom");
+            addBindings(customBindings, "custom", true);
             addReflection(customReflection);
         } else {
             throw new TypeError("--bindings module must export createGenerated() or a default bindings factory/object");
         }
     }
     for (const name of required) {
-        if (!Object.hasOwn(mergedBindings, name) || typeof mergedBindings[name] !== "function") {
+        if (!Object.hasOwn(customBindingsMap, name) || typeof customBindingsMap[name] !== "function") {
             throw new TypeError(`missing or non-function custom binding '${name}' declared in .d.ts`);
         }
     }

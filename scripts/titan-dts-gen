@@ -125,21 +125,48 @@ local function resolve_canonical_path(cwd, raw)
     return trim_trailing_slash(path.to_slash(abs))
 end
 
-local function read_all_bytes(filepath)
+local function read_bounded_bytes(filepath, max_bytes)
+    local st, stat_err = uv.fs_stat(filepath)
+    if not st then
+        return nil, stat_err or "cannot stat file", false
+    end
+    if st.type ~= "file" then
+        return nil, "not a regular file", false
+    end
+    if max_bytes ~= nil and type(st.size) == "number" and st.size > max_bytes then
+        return nil, "exceeds maximum size", true
+    end
     local f, open_err = io.open(filepath, "rb")
-    if not f then return nil, open_err end
-    local data, read_err = f:read("a")
+    if not f then
+        return nil, open_err, false
+    end
+    local data, read_err
+    if max_bytes ~= nil then
+        data, read_err = f:read(max_bytes + 1)
+    else
+        data, read_err = f:read("a")
+    end
     f:close()
-    if data == nil then return nil, read_err end
-    return data
+    if data == nil then
+        if max_bytes ~= nil and read_err == nil then
+            return "", nil, false
+        end
+        return nil, read_err or "read error", false
+    end
+    if max_bytes ~= nil and #data > max_bytes then
+        return nil, "exceeds maximum size", true
+    end
+    return data, nil, false
 end
 
 local function read_first_line(filepath)
     local f = io.open(filepath, "rb")
     if not f then return nil end
-    local line = f:read("l")
+    local head = f:read(256)
     f:close()
-    if type(line) ~= "string" then return nil end
+    if type(head) ~= "string" then return nil end
+    local line = head:match("^([^\n]*)")
+    if not line then return nil end
     return (line:gsub("\r$", ""))
 end
 
@@ -185,11 +212,51 @@ end
 -- Platform-safe atomic replacement using libuv (rename(2) on POSIX,
 -- MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows). Preserves prior target
 -- bytes intact if writing or renaming fails.
+local function open_temp_for_atomic(native_target, use_mkstemp)
+    if windows or use_mkstemp then
+        local fd, temporary = uv.fs_mkstemp(native_target .. ".titan-dts-XXXXXX")
+        if not fd then
+            return nil, nil, "cannot create temporary file for '" .. native_target .. "': " .. tostring(temporary)
+        end
+        return fd, temporary, nil
+    end
+    -- First creation on POSIX: O_CREAT|O_EXCL with 0666 lets the kernel apply
+    -- the invoking process umask atomically without mutating process umask.
+    local mode666 = tonumber("666", 8)
+    local last_err = nil
+    for attempt = 1, 32 do
+        local rnd = uv.random(6)
+        local hex
+        if type(rnd) == "string" and #rnd == 6 then
+            hex = string.format("%02x%02x%02x%02x%02x%02x", rnd:byte(1, 6))
+        else
+            hex = string.format("%x-%x-%d", uv.os_getpid() or 0, math.floor(uv.hrtime() % 0xffffffff), attempt)
+        end
+        local candidate = native_target .. ".titan-dts-" .. hex
+        local fd, open_err, err_code = uv.fs_open(candidate, "wx", mode666)
+        if fd then
+            return fd, candidate, nil
+        end
+        last_err = open_err
+        if err_code ~= "EEXIST" then
+            break
+        end
+    end
+    return nil, nil, "cannot create temporary file for '" .. native_target .. "': " .. tostring(last_err)
+end
+
 local function write_atomic(target_path, data)
     local native_target = path.from_slash(target_path)
-    local fd, temporary = uv.fs_mkstemp(native_target .. ".titan-dts-XXXXXX")
+    local existing_mode = nil
+    if not windows then
+        local existing_stat = uv.fs_lstat(native_target)
+        if existing_stat and existing_stat.type == "file" and type(existing_stat.mode) == "number" then
+            existing_mode = existing_stat.mode & tonumber("777", 8)
+        end
+    end
+    local fd, temporary, open_err = open_temp_for_atomic(native_target, existing_mode ~= nil)
     if not fd then
-        return nil, "cannot create temporary file for '" .. native_target .. "': " .. tostring(temporary)
+        return nil, open_err
     end
     local renamed = false
     local guard <close> = setmetatable({}, {
@@ -213,8 +280,11 @@ local function write_atomic(target_path, data)
         end
         offset = offset + written
     end
-    if not windows then
-        pcall(uv.fs_fchmod, fd, tonumber("644", 8))
+    if not windows and existing_mode ~= nil then
+        local chmod_ok, chmod_err = uv.fs_fchmod(fd, existing_mode)
+        if not chmod_ok then
+            return nil, "cannot preserve permissions on '" .. native_target .. "': " .. tostring(chmod_err)
+        end
     end
     local closed, close_err = uv.fs_close(fd)
     fd = nil
@@ -359,7 +429,7 @@ local function scan_existing_files(dts, out_dir_real, plan_entries, combined_rel
                 local child_rel = dir_rel == "" and name or (dir_rel .. "/" .. name)
                 if planned_kind[child_rel] then
                     inspect_exact(child_rel)
-                elseif name:match("%.titan$") or name:match("%.bindings%.mjs$") then
+                elseif name:match("%.titan$") or (not no_js and name:match("%.bindings%.mjs$")) then
                     existing_files[child_rel] = "user"
                 end
             end
@@ -370,35 +440,81 @@ local function scan_existing_files(dts, out_dir_real, plan_entries, combined_rel
         scan_dir_shallow(dir_rel)
     end
 
+    local function dir_identity(dir_abs, st)
+        if st and type(st.dev) == "number" and type(st.ino) == "number" and (st.dev ~= 0 or st.ino ~= 0) then
+            return tostring(st.dev) .. ":" .. tostring(st.ino)
+        end
+        local real = uv.fs_realpath(dir_abs)
+        if real then
+            return "path:" .. fold_case(trim_trailing_slash(path.to_slash(real)))
+        end
+        return "path:" .. fold_case(trim_trailing_slash(path.to_slash(dir_abs)))
+    end
+
+    local out_dir_st = uv.fs_stat(path.from_slash(out_dir_real))
+    local out_dir_id = out_dir_st and dir_identity(path.from_slash(out_dir_real), out_dir_st) or nil
+
     -- Detect existing folder modules or directories colliding with a module stem
-    -- (e.g., generating `a.browser.titan` when `a/...` already exists).
-    local function record_stem_tree(stem_rel, depth)
-        if depth > 4 then return end
-        local dir_abs = path.from_slash(out_dir_real .. "/" .. stem_rel)
-        if lfs.attributes(dir_abs, "mode") ~= "directory" then return end
-        local ok, iter, dir_obj = pcall(lfs.dir, dir_abs)
-        if not ok then return end
-        local found_any = false
-        for name in iter, dir_obj do
-            if name ~= "." and name ~= ".." then
-                found_any = true
-                local child_rel = stem_rel .. "/" .. name
-                local child_abs = path.from_slash(out_dir_real .. "/" .. child_rel)
-                local mode = lfs.symlinkattributes(child_abs, "mode")
-                if mode == "directory" then
-                    record_stem_tree(child_rel, depth + 1)
-                elseif not planned_kind[child_rel] and not name:match("%.d%.ts$") then
-                    existing_files[child_rel] = "user"
+    -- recursively across all depths (matching playground.lua), guarding symlink
+    -- loops via visited directory identity (dev:ino with realpath fallback).
+    local function record_stem_tree(stem_rel)
+        local root_abs = path.from_slash(out_dir_real .. "/" .. stem_rel)
+        local root_st = uv.fs_stat(root_abs)
+        if not root_st or root_st.type ~= "directory" then return end
+        local visited_dirs = {}
+        if out_dir_id then
+            visited_dirs[out_dir_id] = true
+        end
+        visited_dirs[dir_identity(root_abs, root_st)] = true
+        local stack = { { rel = stem_rel, abs = root_abs } }
+        while #stack > 0 do
+            local cur = stack[#stack]
+            stack[#stack] = nil
+            local ok, iter, dir_obj = pcall(lfs.dir, cur.abs)
+            if ok then
+                local found_any = false
+                for name in iter, dir_obj do
+                    if name ~= "." and name ~= ".." then
+                        found_any = true
+                        local child_rel = cur.rel .. "/" .. name
+                        local child_abs = path.from_slash(out_dir_real .. "/" .. child_rel)
+                        local lst = uv.fs_lstat(child_abs)
+                        local ltype = lst and lst.type or nil
+                        if ltype == "directory" then
+                            local id = dir_identity(child_abs, lst)
+                            if not visited_dirs[id] then
+                                visited_dirs[id] = true
+                                stack[#stack + 1] = { rel = child_rel, abs = child_abs }
+                            end
+                        elseif ltype == "link" then
+                            local target_st = uv.fs_stat(child_abs)
+                            if target_st and target_st.type == "directory" then
+                                local target_real = uv.fs_realpath(child_abs)
+                                local target_slash = target_real and trim_trailing_slash(path.to_slash(target_real)) or nil
+                                local id = dir_identity(child_abs, target_st)
+                                if target_slash and is_within(out_dir_real, target_slash) and not visited_dirs[id] then
+                                    visited_dirs[id] = true
+                                    stack[#stack + 1] = { rel = child_rel, abs = child_abs }
+                                else
+                                    existing_files[child_rel] = "user"
+                                end
+                            elseif not planned_kind[child_rel] and not name:match("%.d%.ts$") then
+                                existing_files[child_rel] = "user"
+                            end
+                        elseif not planned_kind[child_rel] and not name:match("%.d%.ts$") then
+                            existing_files[child_rel] = "user"
+                        end
+                    end
+                end
+                if not found_any and not existing_files[cur.rel] then
+                    existing_files[cur.rel .. "/"] = "user"
                 end
             end
-        end
-        if not found_any and not existing_files[stem_rel] then
-            existing_files[stem_rel .. "/"] = "user"
         end
     end
 
     for stem_rel in pairs(stems_to_check) do
-        record_stem_tree(stem_rel, 1)
+        record_stem_tree(stem_rel)
     end
 
     return existing_files
@@ -465,19 +581,55 @@ local function main()
     local out_dir_exists = (out_dir_mode == "directory")
     local out_dir_real = resolve_canonical_path(cwd, out_dir_abs)
 
-    -- Read input files and derive logical relative paths.
+    -- Stat-check and bounded-read input files before loading bytes into memory.
+    local max_file_bytes = dts.MAX_FILE_BYTES or (4 * 1024 * 1024)
+    local max_project_bytes = dts.MAX_PROJECT_BYTES or (4 * 1024 * 1024)
+    local total_input_bytes = 0
     local logical_paths = derive_logical_paths(cwd, args.input)
     local inputs = {}
     local input_real_set = {}
     for i, raw in ipairs(args.input) do
-        local mode = lfs.attributes(raw, "mode")
-        if mode ~= "file" then
+        local st = uv.fs_stat(raw)
+        if not st or st.type ~= "file" then
             fail(2, "cannot read input file '" .. raw .. "'")
         end
-        local bytes, read_err = read_all_bytes(raw)
+        if type(st.size) == "number" and st.size > max_file_bytes then
+            io.stderr:write(dts.format_diagnostic({
+                path = logical_paths[i],
+                line = 1,
+                col = 1,
+                message = "declaration file exceeds maximum size (" .. tostring(max_file_bytes) .. " bytes)",
+            }), "\n")
+            os.exit(1)
+        end
+        if type(st.size) == "number" and (total_input_bytes + st.size) > max_project_bytes then
+            io.stderr:write(dts.format_diagnostic({
+                path = logical_paths[i],
+                line = 1,
+                col = 1,
+                message = "aggregate .d.ts project size exceeds maximum (" .. tostring(max_project_bytes) .. " bytes)",
+            }), "\n")
+            os.exit(1)
+        end
+        local remaining = max_project_bytes - total_input_bytes
+        local read_cap = math.min(max_file_bytes, remaining)
+        local bytes, read_err, exceeded = read_bounded_bytes(raw, read_cap)
+        if exceeded then
+            local msg = read_cap < max_file_bytes
+                and ("aggregate .d.ts project size exceeds maximum (" .. tostring(max_project_bytes) .. " bytes)")
+                or ("declaration file exceeds maximum size (" .. tostring(max_file_bytes) .. " bytes)")
+            io.stderr:write(dts.format_diagnostic({
+                path = logical_paths[i],
+                line = 1,
+                col = 1,
+                message = msg,
+            }), "\n")
+            os.exit(1)
+        end
         if bytes == nil then
             fail(2, "cannot read input file '" .. raw .. "': " .. tostring(read_err))
         end
+        total_input_bytes = total_input_bytes + #bytes
         local real_in = resolve_canonical_path(cwd, raw)
         input_real_set[fold_case(real_in)] = raw
         inputs[i] = {
@@ -518,27 +670,58 @@ local function main()
         os.exit(1)
     end
 
-    -- Verify strict containment and non-collision with inputs for every planned destination.
-    local function verify_destination(rel)
-        local target_real = resolve_canonical_path(cwd, out_dir_real .. "/" .. rel)
+    -- Resolve canonical physical destination via canonical parent directory + leaf
+    -- so symlinked directories cannot cause two logical outputs to alias one file.
+    local function resolve_destination_physical(rel)
+        local full_slash = out_dir_real .. "/" .. rel
+        local full_native = path.from_slash(full_slash)
+        local parent_dir, leaf = path.split(full_native)
+        local parent_real = resolve_canonical_path(cwd, parent_dir)
+        local parent_joined = parent_real:sub(-1) == "/" and (parent_real .. leaf) or (parent_real .. "/" .. leaf)
+        local lst = uv.fs_lstat(full_native)
+        if lst and lst.type == "link" then
+            local link_real = uv.fs_realpath(full_native)
+            if link_real then
+                return trim_trailing_slash(path.to_slash(link_real)), true
+            end
+            return parent_joined, true
+        end
+        return parent_joined, false
+    end
+
+    -- Verify strict containment, non-collision with inputs, and physical destination uniqueness.
+    local function verify_destination(rel, seen_physical)
+        local target_real, is_symlink = resolve_destination_physical(rel)
         if not is_within(out_dir_real, target_real) then
             fail(1, "output path '" .. rel .. "' escapes --out-dir '" .. args.out_dir .. "'")
         end
-        local colliding_input = input_real_set[fold_case(target_real)]
+        if is_symlink then
+            fail(1, "refusing to use symlinked output path '" .. rel .. "'")
+        end
+        local key = fold_case(target_real)
+        local colliding_input = input_real_set[key]
         if colliding_input then
             fail(1, "output path '" .. rel .. "' collides with input file '" .. colliding_input .. "'")
+        end
+        if seen_physical then
+            local prev_rel = seen_physical[key]
+            if prev_rel and prev_rel ~= rel then
+                fail(1, "output path '" .. rel .. "' aliases physical destination of '" .. prev_rel .. "'")
+            end
+            seen_physical[key] = rel
         end
         return target_real
     end
 
+    local seen_dry_physical = {}
     for _, entry in ipairs(dry_plan.entries) do
-        verify_destination(entry.titan_path)
+        verify_destination(entry.titan_path, seen_dry_physical)
         if not args.no_js and entry.js_path then
-            verify_destination(entry.js_path)
+            verify_destination(entry.js_path, seen_dry_physical)
         end
     end
     if not args.no_js and combined_rel then
-        verify_destination(combined_rel)
+        verify_destination(combined_rel, seen_dry_physical)
     end
 
     -- Pass 2: classify existing files in --out-dir ("generated" sentinel vs "user") and compile.
@@ -557,12 +740,13 @@ local function main()
     -- Assemble deterministic sorted output list.
     local outputs = {}
     local seen_rel = {}
+    local seen_out_physical = {}
     local function add_output(rel, content)
         if seen_rel[rel] then
             fail(1, "duplicate output path '" .. rel .. "'")
         end
         seen_rel[rel] = true
-        local target_real = verify_destination(rel)
+        local target_real = verify_destination(rel, seen_out_physical)
         outputs[#outputs + 1] = {
             rel = rel,
             abs = target_real,
@@ -596,11 +780,13 @@ local function main()
                 io.stderr:write("titan-dts-gen: missing generated file: ", out.rel, "\n")
                 drifted = true
             else
-                local current, read_err = read_all_bytes(native_abs)
-                if current == nil then
+                local current, read_err, exceeded = read_bounded_bytes(native_abs, #out.content)
+                if exceeded then
+                    io.stderr:write("titan-dts-gen: out-of-date generated file: ", out.rel, "\n")
+                    drifted = true
+                elseif current == nil then
                     fail(2, "cannot read '" .. out.rel .. "': " .. tostring(read_err))
-                end
-                if current ~= out.content then
+                elseif current ~= out.content then
                     io.stderr:write("titan-dts-gen: out-of-date generated file: ", out.rel, "\n")
                     drifted = true
                 end
@@ -622,12 +808,13 @@ local function main()
         out_dir_real = resolve_canonical_path(cwd, out_dir_abs)
     end
 
+    local seen_write_physical = {}
     for _, out in ipairs(outputs) do
         local target_parent = path.dirname(path.from_slash(out.abs))
         local ok_dir, mkdir_err = mkdir_p(target_parent)
         if not ok_dir then fail(2, mkdir_err) end
-        -- Re-verify containment after directory creation (defense against symlinks).
-        local verified_abs = verify_destination(out.rel)
+        -- Re-verify containment and physical destination uniqueness after directory creation.
+        local verified_abs = verify_destination(out.rel, seen_write_physical)
         local native_abs = path.from_slash(verified_abs)
         local existing_mode = lfs.symlinkattributes(native_abs, "mode")
         if existing_mode ~= nil and existing_mode ~= "file" then

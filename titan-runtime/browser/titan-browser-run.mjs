@@ -42,7 +42,7 @@ const usage = "usage: titan-browser-run [--engine node|chromium] [--timeout MS] 
     "                         [--chrome PATH] [--cdp pipe|port] [--root DIR]\n" +
     "                         [--allow-degraded-trace] [--cross-origin-isolated]\n" +
     "                         [--imports FILE] [--processes FILE] [--bindings FILE]...\n" +
-    "                         [--js-test] FILE [-- ARG...]\n";
+    "                         [--import-map FILE] [--js-test] FILE [-- ARG...]\n";
 
 function parse(argv) {
     const options = { engine: "node", timeout: 30000, grace: 1500, cdp: "pipe", args: [], jsTest: false, bindings: [] };
@@ -59,6 +59,11 @@ function parse(argv) {
         if (arg === "--bindings") {
             if (++index === argv.length) throw new Error("--bindings requires a value");
             options.bindings.push(argv[index]);
+            continue;
+        }
+        if (arg === "--import-map") {
+            if (++index === argv.length) throw new Error("--import-map requires a value");
+            options.importMap = argv[index];
             continue;
         }
         if (arg.startsWith("--") && values.has(arg.slice(2))) {
@@ -78,8 +83,73 @@ function parse(argv) {
         options[key] = Number(options[key]);
     }
     if (!options.help && !options.version && !options.probe && !options.file) throw new Error("FILE is required");
-    if (options.probe && (options.file || options.args.length || options.jsTest || options.imports || options.processes || options.bindings.length)) throw new Error("--probe does not accept FILE, --imports, --processes, --bindings or arguments");
+    if (options.probe && (options.file || options.args.length || options.jsTest || options.imports || options.processes || options.bindings.length || options.importMap !== undefined)) throw new Error("--probe does not accept FILE, --imports, --processes, --bindings, --import-map or arguments");
     return options;
+}
+
+function isValidBareSpecifier(spec) {
+    if (typeof spec !== "string" || spec.length === 0) return false;
+    if (spec === "__proto__" || spec === "constructor" || spec === "prototype") return false;
+    if (spec.startsWith(".") || spec.startsWith("/")) return false;
+    if (/[\x00-\x20\x7f\\]/.test(spec) || /\s/.test(spec)) return false;
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(spec)) return false;
+    const segments = spec.split("/");
+    if (spec.startsWith("@")) {
+        if (segments.length < 2) return false;
+        const scope = segments[0].slice(1);
+        if (!scope || scope === "." || scope === ".." || !/^[A-Za-z0-9._-]+$/.test(scope)) return false;
+        for (let i = 1; i < segments.length; i++) {
+            const seg = segments[i];
+            if (!seg || seg === "." || seg === ".." || !/^[A-Za-z0-9._-]+$/.test(seg)) return false;
+        }
+        return true;
+    }
+    for (const seg of segments) {
+        if (!seg || seg === "." || seg === ".." || !/^[A-Za-z0-9._-]+$/.test(seg)) return false;
+    }
+    return true;
+}
+
+async function loadImportMap(mapOption, root) {
+    const mapFile = await realpath(resolve(mapOption));
+    if (!(await stat(mapFile)).isFile() || !within(root, mapFile) || !mapFile.endsWith(".json")) {
+        throw new Error("--import-map must name a regular .json file beneath --root");
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(await readFile(mapFile, "utf8"));
+    } catch (error) {
+        throw new Error(`--import-map invalid JSON: ${error.message}`);
+    }
+    const isPlain = value => value !== null && typeof value === "object" && !Array.isArray(value);
+    if (!isPlain(parsed)) {
+        throw new Error("--import-map JSON must be an object with an 'imports' map");
+    }
+    const topKeys = Object.keys(parsed);
+    if (topKeys.length !== 1 || topKeys[0] !== "imports") {
+        throw new Error("--import-map JSON may only contain the top-level 'imports' key");
+    }
+    if (!isPlain(parsed.imports)) {
+        throw new Error("--import-map 'imports' must be a JSON object");
+    }
+    const mapDir = dirname(mapFile);
+    const normalized = Object.create(null);
+    for (const [spec, rawTarget] of Object.entries(parsed.imports)) {
+        if (!isValidBareSpecifier(spec)) {
+            throw new Error(`--import-map invalid bare package specifier '${spec}'`);
+        }
+        if (typeof rawTarget !== "string" || rawTarget.length === 0 || rawTarget.includes("\0") ||
+            isAbsolute(rawTarget) || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(rawTarget)) {
+            throw new Error(`--import-map target for '${spec}' must be a relative path beneath --root`);
+        }
+        const target = await realpath(resolve(mapDir, rawTarget));
+        if (!(await stat(target)).isFile() || !within(root, target) ||
+            (!target.endsWith(".mjs") && !target.endsWith(".js"))) {
+            throw new Error(`--import-map target for '${spec}' must resolve to a regular .mjs or .js file beneath --root`);
+        }
+        normalized[spec] = relative(root, target).split(sep).join("/");
+    }
+    return normalized;
 }
 
 // Mirrors platform.windows_path_entries in regular executable mode; see
@@ -502,7 +572,15 @@ class ChromiumEngine {
         await cdp.request("Page.enable", {}, sessionId);
         await cdp.request("Runtime.addBinding", { name: "__titanRunner" }, sessionId);
         const pageConfig = { ...config, root: this.origin + "/root/" };
-        this.html = "<!doctype html><meta charset=utf-8><title>Titan browser runner</title><script type=module>" +
+        let importMapTag = "";
+        if (config.importMap) {
+            const browserImports = Object.create(null);
+            for (const [spec, rel] of Object.entries(config.importMap)) {
+                browserImports[spec] = "/root/" + rel.split("/").map(encodeURIComponent).join("/");
+            }
+            importMapTag = `<script type="importmap">${JSON.stringify({ imports: browserImports }).replaceAll("<", "\\u003c")}</script>`;
+        }
+        this.html = `<!doctype html><meta charset=utf-8><title>Titan browser runner</title>${importMapTag}<script type=module>` +
             `import { startPage } from '/sdk/titan-browser-page.mjs'; startPage(${JSON.stringify(pageConfig).replaceAll("<", "\\u003c")});</script>`;
         await cdp.request("Page.navigate", { url: this.origin + "/" }, sessionId);
         await cdp.request("Page.bringToFront", {}, sessionId);
@@ -680,8 +758,12 @@ async function main() {
             bindings.push(relative(root, module).split(sep).join("/"));
         }
     }
+    let importMap;
+    if (options.importMap !== undefined) {
+        importMap = await loadImportMap(options.importMap, root);
+    }
     const config = { engine: options.engine, root, file: relative(root, file).split(sep).join("/"), args: options.args,
-        jsTest: options.jsTest, allowDegradedTrace: !!options.allowDegradedTrace, imports, processes, bindings };
+        jsTest: options.jsTest, allowDegradedTrace: !!options.allowDegradedTrace, imports, processes, bindings, importMap };
     const monitor = new Monitor(options);
     const engine = options.engine === "node" ? new NodeEngine(monitor) : new ChromiumEngine(monitor, options, chrome);
     const interrupted = signal => monitor.fail("harness", `interrupted by ${signal}`);

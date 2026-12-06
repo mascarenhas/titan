@@ -552,6 +552,7 @@ const ALLOWED_MEMBER_BASE_KEYS = new Set([
   'resultBrand', 'returnCaps', 'callableReturn', 'passableFnReturn', 'opaqueReturn', 'awaitPolicy', 'argBrands', 'argCaps',
 ]);
 const ALLOWED_ASYNC_BASE_KEYS = new Set([...ALLOWED_MEMBER_BASE_KEYS, 'acceptsOpaque']);
+const ALLOWED_ARG_BRAND_KEYS = new Set(['anyOf', 'nullable', 'optional']);
 
 function assertOnlyKeys(obj, allowed, label) {
   for (const key of Object.keys(obj)) {
@@ -590,6 +591,38 @@ function parseNonEmptyString(val, label) {
   return val;
 }
 
+function parseArgBrandSpec(val, label) {
+  if (typeof val === 'string') {
+    return {anyOf: [parseNonEmptyString(val, label)], nullable: false, optional: false};
+  }
+  if (!isRecord(val)) {
+    throw new TypeError(`browser reflection ${label} must be a non-empty brand string or plain policy object`);
+  }
+  assertOnlyKeys(val, ALLOWED_ARG_BRAND_KEYS, label);
+  if (!Array.isArray(val.anyOf) || val.anyOf.length === 0) {
+    throw new TypeError(`browser reflection ${label}.anyOf must be a non-empty array of brand names`);
+  }
+  const seen = new Set();
+  for (let i = 0; i < val.anyOf.length; i++) {
+    seen.add(parseNonEmptyString(val.anyOf[i], `${label}.anyOf[${i}]`));
+  }
+  if (val.nullable !== undefined && typeof val.nullable !== 'boolean') {
+    throw new TypeError(`browser reflection ${label}.nullable must be a boolean`);
+  }
+  if (val.optional !== undefined && typeof val.optional !== 'boolean') {
+    throw new TypeError(`browser reflection ${label}.optional must be a boolean`);
+  }
+  return {anyOf: [...seen].sort(), nullable: val.nullable === true, optional: val.optional === true};
+}
+
+function sameArgBrandSpec(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.nullable !== b.nullable || a.optional !== b.optional || a.anyOf.length !== b.anyOf.length) return false;
+  for (let i = 0; i < a.anyOf.length; i++) if (a.anyOf[i] !== b.anyOf[i]) return false;
+  return true;
+}
+
 function parseEgressPolicy(raw, label, allowedKeys) {
   if (!isRecord(raw)) throw new TypeError(`browser reflection ${label} must be a plain object`);
   assertOnlyKeys(raw, allowedKeys, label);
@@ -609,7 +642,7 @@ function parseEgressPolicy(raw, label, allowedKeys) {
   }
   const awaitPolicy = raw.awaitPolicy !== undefined
     ? parseEgressPolicy(raw.awaitPolicy, `${label}.awaitPolicy`, ALLOWED_EGRESS_KEYS) : null;
-  const argBrands = allowedKeys.has('argBrands') ? parsePositionalMap(raw.argBrands, `${label}.argBrands`, parseNonEmptyString) : null;
+  const argBrands = allowedKeys.has('argBrands') ? parsePositionalMap(raw.argBrands, `${label}.argBrands`, parseArgBrandSpec) : null;
   const argCaps = allowedKeys.has('argCaps') ? parsePositionalMap(raw.argCaps, `${label}.argCaps`, parseCapList) : null;
   const explicit = new Set();
   for (const k of Object.keys(raw)) if (raw[k] !== undefined) explicit.add(k);
@@ -643,10 +676,10 @@ function assertUnshadowedOwner(target, owner, member) {
   if (cur !== owner) throw failure('CAPABILITY', `browser reflection member '${member}' descriptor owner was not reached`);
 }
 
-function sameMap(a, b) {
+function sameMap(a, b, eq = Object.is) {
   if (a === b) return true;
   if (!a || !b || a.size !== b.size) return false;
-  for (const [k, v] of a) if (!b.has(k) || b.get(k) !== v) return false;
+  for (const [k, v] of a) if (!b.has(k) || !eq(b.get(k), v)) return false;
   return true;
 }
 
@@ -660,7 +693,7 @@ function samePolicy(a, b) {
     a.passableFnReturn === b.passableFnReturn && a.opaqueReturn === b.opaqueReturn &&
     a.declassifyReturn === b.declassifyReturn && a.acceptsOpaque === b.acceptsOpaque &&
     a.ownership === b.ownership && a.signalArg === b.signalArg && a.signalProp === b.signalProp &&
-    samePolicy(a.awaitPolicy, b.awaitPolicy) && sameMap(a.argBrands, b.argBrands) && sameMap(a.argCaps, b.argCaps);
+    samePolicy(a.awaitPolicy, b.awaitPolicy) && sameMap(a.argBrands, b.argBrands, sameArgBrandSpec) && sameMap(a.argCaps, b.argCaps);
 }
 
 function mergeMapRule(map, key, rule, label) {
@@ -786,7 +819,7 @@ function compileReflectionManifest(raw) {
     if (!p) return;
     if (p.resultBrand) nominalRefs.push([p.resultBrand, `${label}.resultBrand`]);
     if (p.awaitPolicy?.resultBrand) nominalRefs.push([p.awaitPolicy.resultBrand, `${label}.awaitPolicy.resultBrand`]);
-    if (p.argBrands) for (const [pos, b] of p.argBrands) nominalRefs.push([b, `${label}.argBrands[${pos}]`]);
+    if (p.argBrands) for (const [pos, spec] of p.argBrands) for (const b of spec.anyOf) nominalRefs.push([b, `${label}.argBrands[${pos}]`]);
   };
   for (const manifest of manifests) {
     assertOnlyKeys(manifest, ALLOWED_MANIFEST_KEYS, 'manifest');
@@ -913,12 +946,12 @@ function compileReflectionManifest(raw) {
   }
   // W1-C1: Normalize binding security predicates across bindingPolicies & bindingsAsync
   // so sync hostCall/START/LISTEN and async CALL_ASYNC enforce identical authority.
-  const mergePosMap = (a, b, label) => {
+  const mergePosMap = (a, b, label, eq = Object.is) => {
     if (!a && !b) return null;
     const out = new Map(a ?? []);
     if (b) {
       for (const [pos, val] of b) {
-        if (out.has(pos) && out.get(pos) !== val) {
+        if (out.has(pos) && !eq(out.get(pos), val)) {
           throw new TypeError(`browser reflection has conflicting ${label}[${pos}] across bindingPolicies and bindingsAsync`);
         }
         out.set(pos, val);
@@ -936,7 +969,7 @@ function compileReflectionManifest(raw) {
       bindingPolicies.set(name, {...ba, declassifyReturn: false});
     } else {
       const merged = {
-        argBrands: mergePosMap(bp.argBrands, ba.argBrands, `binding '${name}' argBrands`),
+        argBrands: mergePosMap(bp.argBrands, ba.argBrands, `binding '${name}' argBrands`, sameArgBrandSpec),
         argCaps: mergePosMap(bp.argCaps, ba.argCaps, `binding '${name}' argCaps`),
       };
       for (const k of sharedFields) {
@@ -2769,11 +2802,18 @@ class BrowserOwner {
     if (!policy) return;
     const argCount = decoded.values.length - argOffset;
     if (policy.argBrands) {
-      for (const [pos, reqBrand] of policy.argBrands) {
+      for (const [pos, spec] of policy.argBrands) {
+        if (pos >= argCount) {
+          if (spec.optional) continue;
+          throw this.capabilityError(`browser argument ${pos} requires nominal brand '${spec.anyOf.join('|')}'`);
+        }
         const idx = pos + argOffset;
-        const entry = pos < argCount ? decoded.entries?.[idx] : undefined;
-        if (!entry || entry.nominalBrand !== reqBrand) {
-          throw this.capabilityError(`browser argument ${pos} requires nominal brand '${reqBrand}'`);
+        const entry = decoded.entries?.[idx];
+        if (!entry && (decoded.values[idx] === null || decoded.values[idx] === undefined) && (spec.nullable || spec.optional)) {
+          continue;
+        }
+        if (!entry || !spec.anyOf.includes(entry.nominalBrand)) {
+          throw this.capabilityError(`browser argument ${pos} requires nominal brand '${spec.anyOf.join('|')}'`);
         }
       }
     }

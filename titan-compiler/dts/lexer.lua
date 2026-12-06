@@ -828,8 +828,10 @@ function lexer.tokenize(filename, source, budget)
     local triple_slash = {}
     local tok_count = 0
     local lex_steps = 0
+    local failed = false
 
     local function add_diag(line, col, message)
+        failed = true
         local used = budget and (budget.diagnostics_used or 0) or #diagnostics
         if used >= max_diagnostics then return end
         diagnostics[#diagnostics + 1] = {
@@ -861,6 +863,8 @@ function lexer.tokenize(filename, source, budget)
             docs = docs,
             match_close = match_close,
             diagnostics = diagnostics,
+            failed = failed,
+            truncated = false,
             triple_slash = triple_slash,
             stats = { lex_steps = 1, tokens = 0 },
         }
@@ -880,7 +884,7 @@ function lexer.tokenize(filename, source, budget)
     local ts_keywords = lexer.TS_KEYWORDS
     local token_budget_exceeded = false
 
-    local function emit_token(kind, text, value, start_pos, end_pos, tline, tcol, extra_has_subs)
+    local function emit_token(kind, text, value, start_pos, end_pos, tline, tcol, extra_has_subs, end_line)
         local total_used = budget and (budget.tokens_used or 0) or tok_count
         if total_used >= max_tokens then
             if not token_budget_exceeded then
@@ -902,6 +906,9 @@ function lexer.tokenize(filename, source, budget)
             line = tline,
             col = tcol,
         }
+        if end_line and end_line ~= tline then
+            tok.end_line = end_line
+        end
         if kind == "IDENT" then
             tok.is_keyword = ts_keywords[text] == true
         elseif kind == "TEMPLATE" then
@@ -966,6 +973,7 @@ function lexer.tokenize(filename, source, budget)
                 if pending_doc ~= nil then
                     local earlier = docs[pending_doc]
                     if earlier and jsdoc.has_titan_tag(earlier.raw) then
+                        earlier.stacked_diagnosed = true
                         add_diag(
                             earlier.loc.line,
                             earlier.loc.col,
@@ -998,7 +1006,7 @@ function lexer.tokenize(filename, source, budget)
             )
             lex_steps = lex_steps + dsteps
             line, line_start = nline, nls
-            if not emit_token("STRING", raw, decoded, pos, next_pos - 1, tline, tcol) then
+            if not emit_token("STRING", raw, decoded, pos, next_pos - 1, tline, tcol, nil, nline) then
                 break
             end
             pos = next_pos
@@ -1008,7 +1016,7 @@ function lexer.tokenize(filename, source, budget)
             add_diag(tline, tcol, "Unclosed string literal")
             line, line_start = advance_newlines(source, pos, next_pos, line, line_start)
             -- Emit a placeholder empty STRING so error recovery stays monotonic.
-            if not emit_token("STRING", sub(source, pos, next_pos - 1), "", pos, next_pos - 1, tline, tcol) then
+            if not emit_token("STRING", sub(source, pos, next_pos - 1), "", pos, next_pos - 1, tline, tcol, nil, line) then
                 break
             end
             pos = next_pos
@@ -1022,7 +1030,7 @@ function lexer.tokenize(filename, source, budget)
             line, line_start = nline, nls
             if not unclosed then
                 local raw = sub(source, pos, end_next - 1)
-                if not emit_token("TEMPLATE", raw, decoded, pos, end_next - 1, tline, tcol, has_subs) then
+                if not emit_token("TEMPLATE", raw, decoded, pos, end_next - 1, tline, tcol, has_subs, nline) then
                     break
                 end
             end
@@ -1106,6 +1114,8 @@ function lexer.tokenize(filename, source, budget)
         docs = docs,
         match_close = match_close,
         diagnostics = diagnostics,
+        failed = failed,
+        truncated = token_budget_exceeded,
         triple_slash = triple_slash,
         stats = {
             lex_steps = lex_steps,

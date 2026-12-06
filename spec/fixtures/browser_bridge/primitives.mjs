@@ -35,11 +35,16 @@ function expectSyncThrow(context, fn, check, label) {
 }
 
 async function waitCollected(context, refs, label) {
-  for (let attempt = 0; attempt < 40; attempt++) {
+  const deadline = Date.now() + 20000;
+  for (let attempt = 0; attempt < 60; attempt++) {
     await context.tick();
     await context.gc();
-    await context.tick();
+    if (attempt > 0 && attempt % 3 === 0) {
+      new Uint8Array(1 << 20);
+    }
+    await new Promise(resolve => setTimeout(resolve, attempt < 6 ? 10 : 50));
     if (refs.every(ref => ref.deref() === undefined)) return;
+    if (Date.now() > deadline) break;
   }
   context.assert(false, `${label}: WeakRef targets survived GC`);
 }
@@ -1175,47 +1180,48 @@ async function runManifestedSuite(context, image) {
 // Phase 4: Separate dispose() & poison instances (§3.4 + §3.5A)
 // ============================================================================
 
-async function runDisposeAndPoisonSuites(context, image) {
-  // 4A. Detachable pending Promise detaches immediately on dispose(), zero unhandledrejection, collects cleanly
+// Prepared in a separate async function so WebKit/JSC pops inst, controls,
+// detachSignal, and lateReject off the stack frame before waitCollected().
+async function prepareDetachableDispose(context, image) {
   let lateReject;
   let detachSignal;
-  const weakRefs = [];
-  {
-    const callbacks = new Map();
-    let controls;
-    const api = {
-      pendingDetachable(opts) {
-        detachSignal = opts?.signal;
-        return new Promise((_, reject) => { lateReject = reject; });
-      },
-    };
-    let inst = image.create({
-      locateFile: image.locateFile,
-      imports: context.imports,
-      reflection: {
-        version: 1,
-        brands: [{ target: api, invokeAsync: [{ name: 'pendingDetachable', ownership: 'detachable', signalArg: 0 }] }],
-      },
-      bindings: {
-        __titanTest(c) { controls = c; },
-        publish(name, cb) { callbacks.set(name, cb); },
-        async_api: api,
-      },
-    });
-    await inst.initialize();
-    weakRefs.push(...controls.weakTargets(), new WeakRef(inst));
-    await inst.call(callbacks.get('start_pending_async'), 'pendingDetachable');
-    await inst.dispose();
-    context.assert(detachSignal?.aborted === true, 'dispose did not abort detachable AbortSignal');
-    // Late rejection after dispose must NOT cause unhandledrejection!
-    lateReject(new Error('late-detachable-rejection'));
-    await context.tick();
-    controls = undefined;
-    callbacks.clear();
-    inst = undefined;
-  }
-  await waitCollected(context, weakRefs, 'detachable-promise-dispose');
+  const callbacks = new Map();
+  let controls;
+  const api = {
+    pendingDetachable(opts) {
+      detachSignal = opts?.signal;
+      return new Promise((_, reject) => { lateReject = reject; });
+    },
+  };
+  const inst = image.create({
+    locateFile: image.locateFile,
+    imports: context.imports,
+    reflection: {
+      version: 1,
+      brands: [{ target: api, invokeAsync: [{ name: 'pendingDetachable', ownership: 'detachable', signalArg: 0 }] }],
+    },
+    bindings: {
+      __titanTest(c) { controls = c; },
+      publish(name, cb) { callbacks.set(name, cb); },
+      async_api: api,
+    },
+  });
+  await inst.initialize();
+  const weakRefs = [...controls.weakTargets(), new WeakRef(inst)];
+  await inst.call(callbacks.get('start_pending_async'), 'pendingDetachable');
+  await inst.dispose();
+  context.assert(detachSignal?.aborted === true, 'dispose did not abort detachable AbortSignal');
+  // Late rejection after dispose must NOT cause unhandledrejection!
+  lateReject(new Error('late-detachable-rejection'));
+  await context.tick();
+  callbacks.clear();
+  return weakRefs;
+}
 
+async function runDisposeAndPoisonSuites(context, image) {
+  // 4A. Detachable pending Promise detaches immediately on dispose(), zero unhandledrejection, collects cleanly
+  const weakRefs = await prepareDetachableDispose(context, image);
+  await waitCollected(context, weakRefs, 'detachable-promise-dispose');
   // 4B. Explicit retained Promise holds dispose() until settled!
   {
     const callbacks = new Map();

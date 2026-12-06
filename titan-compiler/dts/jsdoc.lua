@@ -6,6 +6,7 @@
 --
 
 local jsdoc = {}
+local naming = require "titan-compiler.dts.naming"
 
 local byte = string.byte
 local find = string.find
@@ -236,6 +237,21 @@ function jsdoc.parse(raw, loc)
                     tloc,
                     "unknown annotation '@" .. tag_name .. "'"
                 )
+            elseif tag_name == "titan-module" then
+                local spec = clean_val
+                if #spec >= 2 then
+                    local q1, q2 = byte(spec, 1), byte(spec, #spec)
+                    if (q1 == 34 and q2 == 34) or (q1 == 39 and q2 == 39) then
+                        spec = sub(spec, 2, -2)
+                    end
+                end
+                local ok, err = naming.is_valid_bare_specifier(spec)
+                if not ok then
+                    doc.diagnostics[#doc.diagnostics + 1] = make_diag(
+                        tloc,
+                        "@titan-module: " .. err
+                    )
+                end
             end
         elseif tag_name == "param" then
             local pname, pdesc = parse_param_doc(clean_val)
@@ -278,57 +294,71 @@ function jsdoc.parse(raw, loc)
             return
         end
 
-        if byte(raw, k) == 64 then -- '@'
-            -- Parse one or more `@tag ...` segments on this line.
-            -- Multiple `@titan-*` tags on one line (e.g. `/** @titan-own @titan-accessor */`)
-            -- split cleanly whenever whitespace precedes another `@titan-` prefix.
-            local cur = k
-            while cur <= j and byte(raw, cur) == 64 do
-                local name_start = cur + 1
-                local name_end = name_start
-                while name_end <= j and is_tag_char(byte(raw, name_end)) do
-                    name_end = name_end + 1
-                end
-                if name_end == name_start then
-                    -- Lone `@`, treat remaining line as prose.
-                    prose_lines[#prose_lines + 1] = sub(raw, cur, j)
-                    return
-                end
-                local tag_name = sub(raw, name_start, name_end - 1)
-                local val_start = name_end
-                local val_end = j
-                local next_tag = nil
-
-                if sub(tag_name, 1, 6) == "titan-" then
-                    -- Linear scan within `val_start..j` for another whitespace-preceded `@titan-`.
-                    local scan = val_start
-                    while scan <= j do
-                        if is_hspace(byte(raw, scan)) then
-                            local after = scan + 1
-                            while after <= j and is_hspace(byte(raw, after)) do
-                                after = after + 1
-                            end
-                            if after + 6 <= j and sub(raw, after, after + 6) == "@titan-" then
-                                val_end = scan - 1
-                                next_tag = after
-                                break
-                            end
-                            scan = after
-                        else
-                            scan = scan + 1
-                        end
+        -- Linear scan within `from_idx..j` for a whitespace-preceded `@titan-` tag.
+        local function find_next_titan_tag(from_idx)
+            local scan = from_idx
+            while scan <= j do
+                if is_hspace(byte(raw, scan)) then
+                    local after = scan + 1
+                    while after <= j and is_hspace(byte(raw, after)) do
+                        after = after + 1
                     end
-                end
-
-                record_tag(tag_name, sub(raw, val_start, val_end), cur, val_end, raw_line_start)
-                if next_tag then
-                    cur = next_tag
+                    if after + 6 <= j and sub(raw, after, after + 6) == "@titan-" then
+                        return scan - 1, after
+                    end
+                    scan = after
                 else
-                    break
+                    scan = scan + 1
                 end
             end
+            return nil, nil
+        end
+
+        local cur = nil
+        if byte(raw, k) == 64 then -- '@'
+            cur = k
         else
-            prose_lines[#prose_lines + 1] = sub(raw, i, j)
+            local prose_end, inline_tag = find_next_titan_tag(k)
+            if inline_tag then
+                local lead = trim(sub(raw, i, prose_end))
+                if #lead > 0 then
+                    prose_lines[#prose_lines + 1] = lead
+                end
+                cur = inline_tag
+            else
+                prose_lines[#prose_lines + 1] = sub(raw, i, j)
+                return
+            end
+        end
+
+        -- Parse one or more `@tag ...` segments on this line.
+        -- Scan ALL tags (including standard tags like `@param` or `@deprecated`)
+        -- for any following whitespace-preceded `@titan-*` directive (W2-C13).
+        while cur <= j and byte(raw, cur) == 64 do
+            local name_start = cur + 1
+            local name_end = name_start
+            while name_end <= j and is_tag_char(byte(raw, name_end)) do
+                name_end = name_end + 1
+            end
+            if name_end == name_start then
+                -- Lone `@`, treat remaining line as prose.
+                prose_lines[#prose_lines + 1] = sub(raw, cur, j)
+                return
+            end
+            local tag_name = sub(raw, name_start, name_end - 1)
+            local val_start = name_end
+            local val_end = j
+            local split_end, next_tag = find_next_titan_tag(val_start)
+            if next_tag then
+                val_end = split_end
+            end
+
+            record_tag(tag_name, sub(raw, val_start, val_end), cur, val_end, raw_line_start)
+            if next_tag then
+                cur = next_tag
+            else
+                break
+            end
         end
     end
 

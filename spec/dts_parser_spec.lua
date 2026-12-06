@@ -492,6 +492,117 @@ interface Window {
         local huge_ast = parse_err(huge, "huge.d.ts")
         assert.is_true(#huge_ast.diagnostics >= 1)
     end)
+
+    it("preserves semicolonless multi-declaration, class-initializer, and postfix/predicate line boundaries and preserves @titan-* JSDoc directives (W2-C13)", function()
+        -- 1. Semicolonless variable initializer followed by another declaration on next line
+        local semi_src = "declare const X = 1\ndeclare function f(): void\n"
+        local semi_ast = parser.parse("semi.d.ts", semi_src)
+        local x_decl = find_decl(semi_ast, "VarDecl", "X")
+        local f_decl = find_decl(semi_ast, "FunctionDecl", "f")
+        assert.is_table(x_decl, "expected VarDecl X to be parsed")
+        assert.is_table(f_decl, "expected semicolonless declare function f() NOT to be swallowed by X's initializer")
+        assert.equal(2, f_decl.loc.line)
+
+        -- 2. Class/property initializer on newline preserves following method
+        local cls_src = [[
+declare class C {
+    readonly a = 1
+    b(): void
+}
+]]
+        local cls_ast = parser.parse("cls_init.d.ts", cls_src)
+        local c_decl = find_decl(cls_ast, "ClassDecl", "C")
+        assert.is_table(c_decl)
+        local found_a, found_b = false, false
+        for _, m in ipairs(c_decl.members) do
+            if m.tag == "PropertySig" and m.name == "a" then found_a = true end
+            if m.tag == "MethodSig" and m.name == "b" then found_b = true end
+        end
+        assert.is_true(found_a, "expected property a")
+        assert.is_true(found_b, "expected method b NOT to be swallowed by property initializer")
+
+        -- 3. Postfix `[` and predicate `is` / `asserts` respect line boundaries across semicolonless members
+        local lb_src = [[
+interface PostfixLB {
+    foo(): Foo
+    [key: string]: number
+}
+interface PredLB {
+    foo(): Foo
+    is(): void
+}
+interface AssertLB {
+    foo(): asserts
+    bar(): void
+}
+]]
+        local lb_ast = parse_ok(lb_src, "line_bounds.d.ts")
+        local p_iface = find_decl(lb_ast, "InterfaceDecl", "PostfixLB")
+        assert.equal(2, #p_iface.members)
+        assert.equal("MethodSig", p_iface.members[1].tag)
+        assert.equal("RefType", p_iface.members[1].return_type.tag)
+        assert.equal("IndexSig", p_iface.members[2].tag)
+
+        local pred_iface = find_decl(lb_ast, "InterfaceDecl", "PredLB")
+        assert.equal(2, #pred_iface.members)
+        assert.equal("RefType", pred_iface.members[1].return_type.tag)
+        assert.equal("MethodSig", pred_iface.members[2].tag)
+        assert.equal("is", pred_iface.members[2].name)
+
+        local asrt_iface = find_decl(lb_ast, "InterfaceDecl", "AssertLB")
+        assert.equal(2, #asrt_iface.members)
+        assert.equal("RefType", asrt_iface.members[1].return_type.tag)
+        assert.equal("MethodSig", asrt_iface.members[2].tag)
+        assert.equal("bar", asrt_iface.members[2].name)
+
+        -- 4. @titan-* after standard JSDoc tags (@deprecated / @param) on the SAME line
+        local same_line_src = [[
+/**
+ * @deprecated @titan-rename legacy_fn
+ */
+declare function oldFn(): void;
+/**
+ * @param x input @titan-sync
+ */
+type Cb = (x: number) => void;
+]]
+        local sl_ast = parse_ok(same_line_src, "same_line_tags.d.ts")
+        local old_fn = find_decl(sl_ast, "FunctionDecl", "oldFn")
+        local cb_decl = find_decl(sl_ast, "TypeAliasDecl", "Cb")
+        local found_rename, found_sync = false, false
+        for _, t in ipairs(old_fn.doc.tags) do
+            if t.name == "titan-rename" and t.value == "legacy_fn" then found_rename = true end
+        end
+        for _, t in ipairs(cb_decl.doc.tags) do
+            if t.name == "titan-sync" then found_sync = true end
+        end
+        assert.is_true(found_rename, "expected @titan-rename after @deprecated on same line")
+        assert.is_true(found_sync, "expected @titan-sync after @param on same line")
+
+        -- 5. Unattached / trailing / mid-modifier @titan-* directives are diagnosed (not silently dropped)
+        parse_err("declare function ok(): void;\n/** @titan-sync */\n", "orphan_eof.d.ts")
+        parse_err("declare /** @titan-rename mid_bad */ function f(): void;\n", "mid_modifier.d.ts")
+        parse_err("interface I { /** @titan-own */\n }\n", "orphan_member.d.ts")
+        -- Plain trailing prose JSDoc without @titan-* remains clean
+        parse_ok("declare function ok(): void;\n/** Trailing prose only. */\n", "plain_eof.d.ts")
+    end)
+
+    it("records per-file ast.failed = true even when shared max_diagnostics cap is already full (W2-C2)", function()
+        local shared_budget = { max_diagnostics = 2 }
+        local bad1 = parser.parse("bad1.d.ts", 'type A = "\\xZZ";\ntype B = "\\xZZ";\ntype C = "\\xZZ";\n', shared_budget)
+        assert.is_true(bad1.failed)
+        assert.equal(2, #bad1.diagnostics)
+
+        -- Shared cap is now full: bad2 records 0 additional display diagnostics yet MUST set failed = true!
+        local bad2 = parser.parse("bad2.d.ts", 'type D = "\\xZZ";\ninterface Broken { (\n', shared_budget)
+        assert.is_true(bad2.failed, "expected bad2.failed == true even with full diagnostic cap")
+        assert.equal(0, #bad2.diagnostics)
+
+        -- A subsequent valid file sharing the same full budget stays failed == false
+        local good = parser.parse("good.d.ts", "interface Good { readonly x: number; }\n", shared_budget)
+        assert.is_false(good.failed)
+        assert.equal(0, #good.diagnostics)
+    end)
 end)
 
 describe("dts adversarial O(N) scaling (W2-D1)", function()
@@ -601,6 +712,36 @@ describe("dts adversarial O(N) scaling (W2-D1)", function()
                 local k = n / acronym_sizes[1]
                 assert.is_true(steps <= base_steps * k * 1.25 + 64,
                     string.format("non-linear naming_steps at L=%d: got %d, base=%d", n, steps, base_steps))
+            end
+        end
+    end)
+
+    it("scales linearly across full resolved-graph lowering and emission with output-budget telemetry (W2-C11)", function()
+        local full_sizes = { 40, 80, 160, 320 }
+        local base_bytes
+        for idx, n in ipairs(full_sizes) do
+            local parts = { "/** @titan-nominal */ interface BaseItem { readonly id: TitanInt; }" }
+            -- Include a chain of aliases + interfaces exercising full resolution, lowering, and Titan+JS emission
+            parts[#parts + 1] = "type A0 = TitanInt;"
+            for i = 1, n do
+                parts[#parts + 1] = string.format("type A%d = A%d;", i, i - 1)
+                parts[#parts + 1] = string.format(
+                    "/** @titan-nominal */\ninterface Item%d extends BaseItem { step(v: A%d): number; }",
+                    i, i)
+            end
+            local t0 = os.clock()
+            local res = dts.compile_file("full_scale.d.ts", table.concat(parts, "\n"))
+            local dt = os.clock() - t0
+            assert.equal(0, #res.diagnostics, format_diags(res.diagnostics))
+            local total_bytes = #(res.files["full_scale.browser.titan"] or "") + #(res.bindings["full_scale.bindings.mjs"] or "")
+            assert.is_true(total_bytes > 0)
+            assert.is_true(dt < 2.0, string.format("full compile_file took %.3fs at N=%d", dt, n))
+            if idx == 1 then
+                base_bytes = total_bytes
+            else
+                local k = n / full_sizes[1]
+                assert.is_true(total_bytes <= base_bytes * k * 1.25 + 4096,
+                    string.format("super-linear emitted output at N=%d: %d bytes (base=%d)", n, total_bytes, base_bytes))
             end
         end
     end)

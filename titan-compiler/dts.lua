@@ -104,7 +104,7 @@ local function sort_diagnostics(list)
     end)
 end
 
-local function push_diag(list, seen, path, line, col, message)
+local function push_diag(list, seen, path, line, col, message, max_diags)
     local d = {
         path = path or "<project>",
         line = line or 1,
@@ -115,8 +115,75 @@ local function push_diag(list, seen, path, line, col, message)
     local k = d.path .. ":" .. tostring(d.line) .. ":" .. tostring(d.col) .. ":" .. d.message
     if not seen[k] then
         seen[k] = true
-        list[#list + 1] = d
+        if not max_diags or #list < max_diags then
+            list[#list + 1] = d
+        end
     end
+end
+
+-- Shared transactional budgeted output sink (`W2-C2`).
+-- Aborts immediately before allocating or retaining chunks past `max_bytes`.
+function dts.new_output_sink(max_bytes)
+    local sink = {
+        max_bytes = max_bytes or dts.MAX_OUTPUT_BYTES,
+        used = 0,
+        exceeded = false,
+    }
+    function sink:begin_file()
+        local chunks = {}
+        local n = 0
+        local local_bytes = 0
+        local buf = {}
+        function buf:write(s)
+            if sink.exceeded then return false end
+            local len = #s
+            if sink.used + local_bytes + len > sink.max_bytes then
+                sink.exceeded = true
+                chunks = nil
+                return false
+            end
+            n = n + 1
+            chunks[n] = s
+            local_bytes = local_bytes + len
+            return true
+        end
+        function buf:line(s)
+            if sink.exceeded then return false end
+            local len = #s + 1
+            if sink.used + local_bytes + len > sink.max_bytes then
+                sink.exceeded = true
+                chunks = nil
+                return false
+            end
+            n = n + 1
+            chunks[n] = s
+            n = n + 1
+            chunks[n] = "\n"
+            local_bytes = local_bytes + len
+            return true
+        end
+        function buf:finish()
+            if sink.exceeded or not chunks then return nil end
+            local text = table.concat(chunks)
+            chunks = nil
+            sink.used = sink.used + local_bytes
+            return text
+        end
+        return buf
+    end
+    return sink
+end
+
+-- Detect if a logical module slash-path (`a/a`, `x/y/y`) has Titan folder-main shape.
+-- Returns the owned folder directory path (`a`, `x/y`) or nil.
+local function folder_main_dir(mod_slash)
+    local dir, leaf = mod_slash:match("^(.*)/([^/]+)$")
+    if not dir or dir == "" then return nil end
+    local dir_leaf = dir:match("([^/]+)$")
+    if dir_leaf and leaf:lower() == dir_leaf:lower() then
+        return dir
+    end
+    return nil
 end
 
 -- Canonical identity, spelling, shadowing, and collision planner (`Rev 4 §1.3 & §4.1`).
@@ -225,12 +292,14 @@ function dts.plan_project(inputs, existing_files, options)
                             else
                                 local mod_slash = modname:gsub("%.", "/")
                                 local titan_path = mod_slash .. ".browser.titan"
-                                local js_path = no_js and nil or (mod_slash .. ".bindings.mjs")
+                                local js_path = nil
+                                if not no_js then
+                                    js_path = mod_slash .. ".bindings.mjs"
+                                end
                                 local mod_ci = modname:lower()
                                 local titan_ci = titan_path:lower()
                                 local js_ci = js_path and js_path:lower() or nil
                                 local ok_entry = true
-
                                 if seen_mod_ci[mod_ci] then
                                     push_diag(diagnostics, diag_seen, raw_path, 1, 1,
                                         "declaration file '" .. raw_path .. "' maps to duplicate module '" .. modname ..
@@ -281,14 +350,77 @@ function dts.plan_project(inputs, existing_files, options)
         end
     end
 
-    -- Check pairwise flat-vs-directory shadowing among generated entries themselves
-    -- (e.g., `a.d.ts` generating `a.browser.titan` alongside `a/b.d.ts` generating `a/b.browser.titan`?
-    --  In Titan, `a/` without `a/a.titan` is a valid submodule directory; ONLY `a/a.d.ts` + `a.d.ts`
-    --  share `a/a` vs `a`, and `a/a.d.ts` would be module `a.a` while `a/` folder module would shadow.)
-    -- Check `existing_files` (`"user"` vs `"generated"`, `W2-D8`).
+    -- Pass 2: Check generated-vs-generated folder ownership collisions (`W2-C8`).
+    -- Titan treats `<dir>/<leaf>.browser.titan` (e.g. `a/a.browser.titan`) as the folder main
+    -- for logical module `<dir>` (`a`), shadowing flat `a.browser.titan` and claiming sibling
+    -- `a/*.browser.titan` files as folder contributors rather than submodules.
+    if #entries > 1 then
+        local gen_by_stem_ci = {}
+        local gen_folder_mains = {} -- [dir_ci] = entry
+        for _, e in ipairs(entries) do
+            gen_by_stem_ci[e.mod_slash:lower()] = e
+            local fdir = folder_main_dir(e.mod_slash)
+            if fdir then
+                gen_folder_mains[fdir:lower()] = e
+            end
+        end
+        local bad_entries = {}
+        for fdir_ci, fentry in pairs(gen_folder_mains) do
+            local flat = gen_by_stem_ci[fdir_ci]
+            if flat and flat ~= fentry then
+                local msg = "declaration file '" .. fentry.path .. "' (" .. fentry.titan_path ..
+                    ") creates Titan folder main for module '" .. fdir_ci:gsub("/", ".") ..
+                    "', colliding with flat module '" .. flat.path .. "' (" .. flat.titan_path .. ")"
+                push_diag(diagnostics, diag_seen, fentry.path, 1, 1, msg)
+                push_diag(diagnostics, diag_seen, flat.path, 1, 1, msg)
+                bad_entries[fentry] = true
+                bad_entries[flat] = true
+            end
+        end
+        for _, e in ipairs(entries) do
+            local parent_prefix = e.mod_slash:match("^(.*)/[^/]+$")
+            while parent_prefix and parent_prefix ~= "" do
+                local fentry = gen_folder_mains[parent_prefix:lower()]
+                if fentry and fentry ~= e then
+                    local msg = "declaration file '" .. e.path .. "' (" .. e.titan_path ..
+                        ") sits inside generated folder module '" .. parent_prefix .. "/' owned by '" .. fentry.path .. "'"
+                    push_diag(diagnostics, diag_seen, e.path, 1, 1, msg)
+                    push_diag(diagnostics, diag_seen, fentry.path, 1, 1, msg)
+                    bad_entries[e] = true
+                    bad_entries[fentry] = true
+                    break
+                end
+                parent_prefix = parent_prefix:match("^(.*)/[^/]+$")
+            end
+        end
+        if next(bad_entries) ~= nil then
+            local kept = {}
+            for _, e in ipairs(entries) do
+                if not bad_entries[e] then
+                    kept[#kept + 1] = e
+                else
+                    exact_dest_ci[e.titan_path:lower()] = nil
+                    if e.js_path then exact_dest_ci[e.js_path:lower()] = nil end
+                end
+            end
+            entries = kept
+        end
+    end
+
+    -- Pass 3: Check `existing_files` (`"user"` vs `"generated"`, `W2-D8` / `W2-C2` / `W2-C8`).
+    -- Pre-index all user files in a single O(U) pass so checking each entry is O(depth), never O(E * U).
     if type(existing_files) == "table" then
-        local user_files = {}
-        local user_titan_folder_mains = {} -- [dir_slash_lower] = existing_path
+        local user_exact_ci = {}          -- [path_ci] = smallest path
+        local user_dir_entry_ci = {}      -- [dir_ci] = smallest path inside `dir/`
+        local user_titan_stem_ci = {}     -- [logical_stem_ci] = smallest `.titan` path
+        local user_titan_folder_mains = {} -- [dir_ci] = smallest folder-main `.titan` path
+
+        local function put_min(map, key, val)
+            local prev = map[key]
+            if prev == nil or val < prev then
+                map[key] = val
+            end
+        end
 
         for raw_u, tag in pairs(existing_files) do
             if type(raw_u) == "string" and raw_u ~= "" then
@@ -297,46 +429,49 @@ function dts.plan_project(inputs, existing_files, options)
                 -- ONLY an exact planned destination explicitly tagged `"generated"` is exempt!
                 local is_owned_dest = (tag == "generated") and (exact_dest_ci[u_ci] ~= nil)
                 if not is_owned_dest then
-                    user_files[#user_files + 1] = { path = u, ci = u_ci }
+                    put_min(user_exact_ci, u_ci, u)
+                    -- Index every ancestor directory prefix of `u`.
+                    local p = u_ci:match("^(.*)/[^/]+$")
+                    while p and p ~= "" do
+                        put_min(user_dir_entry_ci, p, u)
+                        p = p:match("^(.*)/[^/]+$")
+                    end
                     if u:match("%.titan$") then
                         local udir, ubase = u:match("^(.-)([^/]+)$")
+                        local logical = source_selection.classify(ubase) or ubase
+                        local uleaf = logical:gsub("%.titan$", "")
+                        local ustem_ci = (udir .. uleaf):lower()
+                        put_min(user_titan_stem_ci, ustem_ci, u)
                         if udir and udir ~= "" then
-                            local logical = source_selection.classify(ubase) or ubase
-                            local uleaf = logical:gsub("%.titan$", "")
                             local dir_no_slash = udir:sub(1, -2)
                             local folder_leaf = dir_no_slash:match("([^/]+)$")
                             if folder_leaf and uleaf:lower() == folder_leaf:lower() then
-                                user_titan_folder_mains[dir_no_slash:lower()] = u
+                                put_min(user_titan_folder_mains, dir_no_slash:lower(), u)
                             end
                         end
                     end
                 end
             end
         end
-        table.sort(user_files, function(a, b) return a.path < b.path end)
 
-        -- Check combined_bindings against user files.
+        -- Check combined_bindings against user files in O(1).
         if combined_norm and not no_js then
-            local cb_ci = combined_norm:lower()
-            for _, uf in ipairs(user_files) do
-                if uf.ci == cb_ci then
-                    push_diag(diagnostics, diag_seen, combined_norm, 1, 1,
-                        "combined bindings output '" .. combined_norm .. "' collides with existing non-generated file '" .. uf.path .. "'")
-                    break
-                end
+            local hit = user_exact_ci[combined_norm:lower()]
+            if hit then
+                push_diag(diagnostics, diag_seen, combined_norm, 1, 1,
+                    "combined bindings output '" .. combined_norm .. "' collides with existing non-generated file '" .. hit .. "'")
             end
         end
 
-        -- Check each planned entry against every user file (exact, target variants, folder mains/contributors, directory prefix).
+        -- Check each planned entry in O(depth) against pre-indexed user tables.
         local valid_entries = {}
         for _, e in ipairs(entries) do
             local e_ok = true
             local titan_ci = e.titan_path:lower()
             local js_ci = e.js_path and e.js_path:lower() or nil
             local stem_ci = e.mod_slash:lower()
-            local stem_dir_prefix = stem_ci .. "/"
 
-            -- Check if `e` (`a.b`) sits inside an existing user folder module (`a/`).
+            -- Check if `e` sits inside an existing user folder module (`a/`).
             local parent_prefix = e.mod_slash:match("^(.*)/[^/]+$")
             while parent_prefix and parent_prefix ~= "" do
                 local fm = user_titan_folder_mains[parent_prefix:lower()]
@@ -350,30 +485,53 @@ function dts.plan_project(inputs, existing_files, options)
                 parent_prefix = parent_prefix:match("^(.*)/[^/]+$")
             end
 
-            for _, uf in ipairs(user_files) do
-                if uf.ci == titan_ci then
+            local hit_titan = user_exact_ci[titan_ci]
+            if hit_titan then
+                push_diag(diagnostics, diag_seen, e.path, 1, 1,
+                    "declaration file '" .. e.path .. "' refuses to overwrite non-generated file '" .. hit_titan .. "'")
+                e_ok = false
+            end
+            if js_ci then
+                local hit_js = user_exact_ci[js_ci]
+                if hit_js then
                     push_diag(diagnostics, diag_seen, e.path, 1, 1,
-                        "declaration file '" .. e.path .. "' refuses to overwrite non-generated file '" .. uf.path .. "'")
+                        "declaration file '" .. e.path .. "' refuses to overwrite non-generated bindings file '" .. hit_js .. "'")
                     e_ok = false
-                elseif js_ci and uf.ci == js_ci then
+                end
+            end
+            local hit_dir = user_dir_entry_ci[stem_ci]
+            if hit_dir then
+                push_diag(diagnostics, diag_seen, e.path, 1, 1,
+                    "declaration file '" .. e.path .. "' (module '" .. e.modname ..
+                    "') collides with existing directory/folder entry '" .. hit_dir .. "'")
+                e_ok = false
+            end
+            local hit_stem = user_titan_stem_ci[stem_ci]
+            if hit_stem and hit_stem:lower() ~= titan_ci then
+                push_diag(diagnostics, diag_seen, e.path, 1, 1,
+                    "declaration file '" .. e.path .. "' (module '" .. e.modname ..
+                    "') collides with existing Titan source '" .. hit_stem .. "'")
+                e_ok = false
+            end
+            -- If `e` has folder-main shape (`a/a.d.ts`), check against existing flat `a.titan` or `a/*` files!
+            local fdir = folder_main_dir(e.mod_slash)
+            if fdir then
+                local fdir_ci = fdir:lower()
+                local hit_flat = user_titan_stem_ci[fdir_ci]
+                if hit_flat then
                     push_diag(diagnostics, diag_seen, e.path, 1, 1,
-                        "declaration file '" .. e.path .. "' refuses to overwrite non-generated bindings file '" .. uf.path .. "'")
+                        "declaration file '" .. e.path .. "' (" .. e.titan_path ..
+                        ") creates Titan folder main for '" .. fdir:gsub("/", ".") ..
+                        "', colliding with existing Titan source '" .. hit_flat .. "'")
                     e_ok = false
-                elseif uf.ci:sub(1, #stem_dir_prefix) == stem_dir_prefix then
+                end
+                local hit_contrib = user_dir_entry_ci[fdir_ci]
+                if hit_contrib then
                     push_diag(diagnostics, diag_seen, e.path, 1, 1,
-                        "declaration file '" .. e.path .. "' (module '" .. e.modname ..
-                        "') collides with existing directory/folder entry '" .. uf.path .. "'")
+                        "declaration file '" .. e.path .. "' (" .. e.titan_path ..
+                        ") creates Titan folder main for '" .. fdir:gsub("/", ".") ..
+                        "', colliding with existing file '" .. hit_contrib .. "'")
                     e_ok = false
-                elseif uf.path:match("%.titan$") then
-                    local udir, ubase = uf.path:match("^(.-)([^/]+)$")
-                    local logical = source_selection.classify(ubase) or ubase
-                    local ustem = (udir .. logical:gsub("%.titan$", "")):lower()
-                    if ustem == stem_ci then
-                        push_diag(diagnostics, diag_seen, e.path, 1, 1,
-                            "declaration file '" .. e.path .. "' (module '" .. e.modname ..
-                            "') collides with existing Titan source '" .. uf.path .. "'")
-                        e_ok = false
-                    end
                 end
             end
 
@@ -399,14 +557,11 @@ function dts.compile_project(inputs, existing_files, options)
     local max_project_bytes = options.max_project_bytes or dts.MAX_PROJECT_BYTES
     local max_file_bytes = options.max_file_bytes or dts.MAX_FILE_BYTES
     local max_output_bytes = options.max_output_bytes or dts.MAX_OUTPUT_BYTES
+    local max_diagnostics = options.max_diagnostics or dts.MAX_DIAGNOSTICS
+    local max_total_decls = options.max_decls or options.max_total_emitted_decls or dts.MAX_TOTAL_EMITTED_DECLS
 
-    local plan = dts.plan_project(inputs, existing_files, options)
     local all_diagnostics = {}
     local diag_seen = {}
-    for _, d in ipairs(plan.diagnostics) do
-        push_diag(all_diagnostics, diag_seen, d.path, d.line, d.col, d.message)
-    end
-
     local stats = {
         total_bytes = 0,
         lex_steps = 0,
@@ -415,36 +570,72 @@ function dts.compile_project(inputs, existing_files, options)
         emitted_decls = 0,
     }
 
-    -- Enforce aggregate & per-file input byte limits BEFORE parsing (`W2-D1`).
-    local parse_entries = {}
-    local budget_exceeded = false
-    for _, entry in ipairs(plan.entries) do
-        local src = entry.source
+    -- Enforce per-file & aggregate project byte limits BEFORE `plan_project` (`W2-C2`).
+    local bounded_inputs = {}
+    if type(inputs) ~= "table" then
+        push_diag(all_diagnostics, diag_seen, "<project>", 1, 1,
+            "inputs must be an array of { path, source } entries", max_diagnostics)
+        return {
+            files = {},
+            bindings = {},
+            combined_bindings = nil,
+            imports = {},
+            requested_roots = {},
+            requested_global_anchors = {},
+            modules = {},
+            diagnostics = all_diagnostics,
+            stats = stats,
+        }
+    end
+
+    local ordered_inputs = {}
+    for i, item in ipairs(inputs) do
+        if type(item) ~= "table" then
+            push_diag(all_diagnostics, diag_seen, "<project>", 1, 1,
+                "input entry #" .. tostring(i) .. " must be a table", max_diagnostics)
+        else
+            ordered_inputs[#ordered_inputs + 1] = item
+        end
+    end
+    table.sort(ordered_inputs, function(a, b)
+        return tostring(a.path or "") < tostring(b.path or "")
+    end)
+
+    local project_bytes_exceeded = false
+    for _, item in ipairs(ordered_inputs) do
+        local raw_path = tostring(item.path or "<input>")
+        local src = item.source
         if type(src) ~= "string" then
-            push_diag(all_diagnostics, diag_seen, entry.path, 1, 1, "declaration source must be a string")
+            push_diag(all_diagnostics, diag_seen, raw_path, 1, 1,
+                "declaration source must be a string", max_diagnostics)
         elseif #src > max_file_bytes then
-            push_diag(all_diagnostics, diag_seen, entry.path, 1, 1,
-                "declaration file exceeds maximum size (" .. tostring(max_file_bytes) .. " bytes)")
+            push_diag(all_diagnostics, diag_seen, raw_path, 1, 1,
+                "declaration file exceeds maximum size (" .. tostring(max_file_bytes) .. " bytes)", max_diagnostics)
+        elseif project_bytes_exceeded or (stats.total_bytes + #src) > max_project_bytes then
+            if not project_bytes_exceeded then
+                project_bytes_exceeded = true
+                push_diag(all_diagnostics, diag_seen, raw_path, 1, 1,
+                    "aggregate .d.ts project size exceeds maximum (" .. tostring(max_project_bytes) .. " bytes)", max_diagnostics)
+            end
         else
             stats.total_bytes = stats.total_bytes + #src
-            if stats.total_bytes > max_project_bytes then
-                if not budget_exceeded then
-                    budget_exceeded = true
-                    push_diag(all_diagnostics, diag_seen, entry.path, 1, 1,
-                        "aggregate .d.ts project size exceeds maximum (" .. tostring(max_project_bytes) .. " bytes)")
-                end
-            else
-                parse_entries[#parse_entries + 1] = entry
-            end
+            bounded_inputs[#bounded_inputs + 1] = item
         end
     end
 
-    -- Shared frontend budget across all files in the project (`W2-D1`).
+    local plan = dts.plan_project(bounded_inputs, existing_files, options)
+    for _, d in ipairs(plan.diagnostics) do
+        push_diag(all_diagnostics, diag_seen, d.path, d.line, d.col, d.message, max_diagnostics)
+    end
+
+    local parse_entries = plan.entries
+
+    -- Shared frontend budget across all files in the project (`W2-D1` / `W2-C2`).
     local shared_budget = {
         max_file_bytes = max_file_bytes,
         max_tokens = options.max_tokens or dts.MAX_TOKENS,
         max_ast_nodes = options.max_ast_nodes or dts.MAX_AST_NODES,
-        max_diagnostics = options.max_diagnostics or dts.MAX_DIAGNOSTICS,
+        max_diagnostics = max_diagnostics,
         max_nesting_depth = options.max_nesting_depth or dts.MAX_NESTING_DEPTH,
         tokens_used = 0,
         nodes_used = 0,
@@ -464,43 +655,67 @@ function dts.compile_project(inputs, existing_files, options)
     local lowered = lower.lower_project(parse_entries, asts, {
         no_js = no_js,
         stats = stats,
-        max_diagnostics = options.max_diagnostics or dts.MAX_DIAGNOSTICS,
-        max_total_emitted_decls = options.max_total_emitted_decls or dts.MAX_TOTAL_EMITTED_DECLS,
+        max_diagnostics = max_diagnostics,
+        max_total_emitted_decls = max_total_decls,
+        max_inheritance_depth = options.max_inheritance_depth,
+        max_flattened_members = options.max_flattened_members,
     })
 
     for _, d in ipairs(lowered.diagnostics) do
-        push_diag(all_diagnostics, diag_seen, d.path, d.line, d.col, d.message)
+        push_diag(all_diagnostics, diag_seen, d.path, d.line, d.col, d.message, max_diagnostics)
     end
 
+    -- Budgeted emission (`W2-C2`): stop immediately once `max_output_bytes` is hit
+    -- without allocating multi-MiB strings or emitting later modules.
+    local sink = dts.new_output_sink(max_output_bytes)
     local files = {}
     local bindings = {}
     local modules_meta = {}
-    local req_imports_set = {}
-    local req_roots_set = {}
-    local req_anchors_set = {}
-    local ok_module_irs = {}
-    local total_output_bytes = 0
-    local output_budget_exceeded = false
+    local mod_by_name = {}
+    local rev_deps = {}
+    local emit_failed_queue = {}
 
+    for _, mod_ir in ipairs(lowered.modules) do
+        mod_by_name[mod_ir.modname] = mod_ir
+        for _, dep_mod in ipairs(mod_ir.dependencies or {}) do
+            local list = rev_deps[dep_mod]
+            if not list then
+                list = {}
+                rev_deps[dep_mod] = list
+            end
+            list[#list + 1] = mod_ir.modname
+        end
+    end
+
+    local budget_diag_recorded = false
     for _, mod_ir in ipairs(lowered.modules) do
         local mod_ok = mod_ir.ok
         local titan_src = nil
         local js_src = nil
 
         if mod_ok then
-            titan_src = emit_titan.emit_module(mod_ir)
-            total_output_bytes = total_output_bytes + #titan_src
-            if not no_js and mod_ir.js_path then
-                js_src = emit_js.emit_module(mod_ir)
-                total_output_bytes = total_output_bytes + #js_src
-            end
-            if total_output_bytes > max_output_bytes then
+            if sink.exceeded then
                 mod_ok = false
                 mod_ir.ok = false
-                if not output_budget_exceeded then
-                    output_budget_exceeded = true
-                    push_diag(all_diagnostics, diag_seen, mod_ir.path, 1, 1,
-                        "generated output size exceeds maximum (" .. tostring(max_output_bytes) .. " bytes)")
+                emit_failed_queue[#emit_failed_queue + 1] = mod_ir.modname
+            else
+                local saved_used = sink.used
+                titan_src = emit_titan.emit_module(mod_ir, sink)
+                if not sink.exceeded and titan_src and not no_js and mod_ir.js_path then
+                    js_src = emit_js.emit_module(mod_ir, sink)
+                end
+                if sink.exceeded or not titan_src or (not no_js and mod_ir.js_path and not js_src) then
+                    sink.used = saved_used
+                    titan_src = nil
+                    js_src = nil
+                    mod_ok = false
+                    mod_ir.ok = false
+                    emit_failed_queue[#emit_failed_queue + 1] = mod_ir.modname
+                    if not budget_diag_recorded then
+                        budget_diag_recorded = true
+                        push_diag(all_diagnostics, diag_seen, mod_ir.path, 1, 1,
+                            "generated output size exceeds maximum (" .. tostring(max_output_bytes) .. " bytes)", max_diagnostics)
+                    end
                 end
             end
         end
@@ -510,10 +725,6 @@ function dts.compile_project(inputs, existing_files, options)
             if js_src and mod_ir.js_path then
                 bindings[mod_ir.js_path] = js_src
             end
-            for _, spec in ipairs(mod_ir.requested_imports) do req_imports_set[spec] = true end
-            for _, r in ipairs(mod_ir.requested_roots) do req_roots_set[r] = true end
-            for _, a in ipairs(mod_ir.requested_global_anchors) do req_anchors_set[a] = true end
-            ok_module_irs[#ok_module_irs + 1] = mod_ir
         end
 
         modules_meta[mod_ir.modname] = {
@@ -525,13 +736,56 @@ function dts.compile_project(inputs, existing_files, options)
         }
     end
 
+    -- Reverse-dependency BFS invalidation (`W2-C2`): if a later prerequisite was rejected
+    -- during emission (e.g. output byte budget), invalidate any earlier dependent module too!
+    if #emit_failed_queue > 0 then
+        local qhead = 1
+        while qhead <= #emit_failed_queue do
+            local fmod = emit_failed_queue[qhead]
+            qhead = qhead + 1
+            local fmeta = modules_meta[fmod]
+            for _, dep_mod in ipairs(rev_deps[fmod] or {}) do
+                local dmeta = modules_meta[dep_mod]
+                if dmeta and dmeta.ok then
+                    dmeta.ok = false
+                    local d_ir = mod_by_name[dep_mod]
+                    if d_ir then d_ir.ok = false end
+                    files[dmeta.titan_path] = nil
+                    if dmeta.js_path then bindings[dmeta.js_path] = nil end
+                    push_diag(all_diagnostics, diag_seen, dmeta.path, 1, 1,
+                        "depends on '" .. fmeta.path .. "', which failed to emit", max_diagnostics)
+                    emit_failed_queue[#emit_failed_queue + 1] = dep_mod
+                end
+            end
+        end
+    end
+
+    local req_imports_set = {}
+    local req_roots_set = {}
+    local req_anchors_set = {}
+    local ok_module_irs = {}
+    for _, mod_ir in ipairs(lowered.modules) do
+        local meta = modules_meta[mod_ir.modname]
+        if meta and meta.ok then
+            for _, spec in ipairs(mod_ir.requested_imports) do req_imports_set[spec] = true end
+            for _, r in ipairs(mod_ir.requested_roots) do req_roots_set[r] = true end
+            for _, a in ipairs(mod_ir.requested_global_anchors) do req_anchors_set[a] = true end
+            ok_module_irs[#ok_module_irs + 1] = mod_ir
+        end
+    end
+
     local combined_bindings = nil
-    if not no_js and #ok_module_irs > 0 and not output_budget_exceeded then
-        combined_bindings = emit_js.emit_combined(ok_module_irs)
-        if combined_bindings and total_output_bytes + #combined_bindings > max_output_bytes then
+    if not no_js and #ok_module_irs > 0 and not sink.exceeded then
+        local saved_used = sink.used
+        combined_bindings = emit_js.emit_combined(ok_module_irs, sink)
+        if sink.exceeded or not combined_bindings then
+            sink.used = saved_used
             combined_bindings = nil
-            push_diag(all_diagnostics, diag_seen, "<project>", 1, 1,
-                "combined bindings output size exceeds maximum (" .. tostring(max_output_bytes) .. " bytes)")
+            if not budget_diag_recorded then
+                budget_diag_recorded = true
+                push_diag(all_diagnostics, diag_seen, "<project>", 1, 1,
+                    "combined bindings output size exceeds maximum (" .. tostring(max_output_bytes) .. " bytes)", max_diagnostics)
+            end
         end
     end
 

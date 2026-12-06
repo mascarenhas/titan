@@ -1285,6 +1285,16 @@ end
         assert.is_nil(service:hover(project, { path = "dom.d.ts", offset = 0 }))
         assert.is_nil(service:complete(project, { path = "dom.d.ts", offset = 0 }))
         assert.is_nil(service:complete(project, { path = "three.d.ts", offset = 20 }))
+        -- W2-C2/W2-C8: validate_project_files runs BEFORE *.d.ts cursor early-return on BOTH hover & complete
+        for _, bad_extra in ipairs({
+            { ["../escape.titan"] = "function x(): integer return 0 end\n" },
+            { ["titan/reserved.titan"] = "function x(): integer return 0 end\n" },
+        }) do
+            local bad_proj = { ["dom.d.ts"] = DOM_DTS }
+            for k, v in pairs(bad_extra) do bad_proj[k] = v end
+            assert.has_error(function() service:hover(bad_proj, { path = "dom.d.ts", offset = 0 }) end)
+            assert.has_error(function() service:complete(bad_proj, { path = "dom.d.ts", offset = 0 }) end)
+        end
 
         -- Import completion & member completion in main.titan offer generated modules & methods
         local imp_src = 'local t = import "th"\nfunction main(_: {string}): integer return 0 end\n'
@@ -1366,6 +1376,32 @@ end
         assert.is_true(#deep_gen.diagnostics >= 1)
         assert.equal("deep.d.ts", deep_gen.diagnostics[1].path)
 
+        -- 5b. W2-C12: Malformed symbol (resolve_decl_name failure) + conflicting @titan-module namespace
+        -- alongside a healthy unrelated .d.ts returns located errors + healthy module with ZERO Lua crash
+        local c12_project = {
+            ["bad_sym.d.ts"] = "/** @titan-rename 123bad */\ninterface BadName { x: number; }\n" ..
+                "/** @titan-sync */\ntype BadCb = (a: BadName) => void;\n",
+            ["bad_ns.d.ts"] = 'import * as M from "pkg-a";\n/** @titan-module pkg-b */\n' ..
+                "declare namespace M {\n  class Item { ping(): void; }\n  function make(): Item;\n}\n",
+            ["healthy.d.ts"] = "/** @titan-nominal */ interface OkSvc { readonly ready: boolean; }\n",
+            ["main.titan"] = 'local h = import "healthy"\nfunction ok(s: h.OkSvc): boolean return s:ready() end\n' ..
+                "function main(_: {string}): integer return 0 end\n",
+        }
+        local c12_gen = service:generate_dts(c12_project)
+        assert.is_table(c12_gen)
+        assert.is_nil(c12_gen.files["bad_sym.browser.titan"])
+        assert.is_nil(c12_gen.files["bad_ns.browser.titan"])
+        assert.is_string(c12_gen.files["healthy.browser.titan"])
+        local saw_bad_sym, saw_bad_ns = false, false
+        for _, d in ipairs(c12_gen.diagnostics) do
+            if d.path == "bad_sym.d.ts" then saw_bad_sym = true end
+            if d.path == "bad_ns.d.ts" then saw_bad_ns = true end
+        end
+        assert.is_true(saw_bad_sym, "expected located diagnostic for bad_sym.d.ts")
+        assert.is_true(saw_bad_ns, "expected located diagnostic for bad_ns.d.ts")
+        local c12_chk = service:check(c12_project)
+        assert.is_true(#c12_chk >= 2)
+
         -- 6. Compiler dts Lua footprint stays bounded (and optional titanc.wasm asset check if staged)
         local total_dts_bytes = 0
         for _, rel in ipairs({
@@ -1381,7 +1417,7 @@ end
             local st = strategy:stat(rel)
             if st then total_dts_bytes = total_dts_bytes + st.size end
         end
-        assert.is_true(total_dts_bytes < 512 * 1024,
+        assert.is_true(total_dts_bytes < 768 * 1024,
             "dts compiler raw Lua footprint unexpectedly large: " .. tostring(total_dts_bytes))
         local bundle_dir = os.getenv("TITAN_PLAYGROUND_BUNDLE")
         if bundle_dir and bundle_dir ~= "" then

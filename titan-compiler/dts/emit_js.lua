@@ -125,6 +125,20 @@ local function js_pos_map(map, value_fn)
     end
     return "{ " .. table.concat(parts, ", ") .. " }"
 end
+-- Serialize an `argBrands` spec (`"Brand"` or `{ anyOf: [...], nullable?: true, optional?: true }`, `W2-C6`).
+local function serialize_arg_brand_spec(spec)
+    if type(spec) == "string" then
+        return emit_js.js_string(spec)
+    end
+    local parts = { "anyOf: " .. js_string_array(spec.anyOf) }
+    if spec.nullable == true then
+        parts[#parts + 1] = "nullable: true"
+    end
+    if spec.optional == true then
+        parts[#parts + 1] = "optional: true"
+    end
+    return "{ " .. table.concat(parts, ", ") .. " }"
+end
 
 -- Serialize an egress/policy object (only emitting fields allowed for `mode`).
 local function serialize_policy(p, mode)
@@ -154,7 +168,7 @@ local function serialize_policy(p, mode)
         fields[#fields + 1] = "awaitPolicy: " .. serialize_policy(p.awaitPolicy, "egress")
     end
     if p.argBrands and mode ~= "egress" then
-        fields[#fields + 1] = "argBrands: " .. js_pos_map(p.argBrands, emit_js.js_string)
+        fields[#fields + 1] = "argBrands: " .. js_pos_map(p.argBrands, serialize_arg_brand_spec)
     end
     if p.argCaps and mode ~= "egress" then
         fields[#fields + 1] = "argCaps: " .. js_pos_map(p.argCaps, js_string_array)
@@ -181,6 +195,7 @@ local function serialize_policy(p, mode)
             end
         end
     end
+    if #fields == 0 then return "{}", 0 end
     return "{ " .. table.concat(fields, ", ") .. " }", #fields
 end
 
@@ -209,27 +224,46 @@ local function serialize_member_bucket(bucket, mode)
 end
 
 -- Core emitter taking a normalized bundle spec (shared by single-module and combined output).
-local function emit_bundle(bundle)
-    local lines = {}
-    lines[#lines + 1] = emit_js.SENTINEL .. " " .. bundle.header_note .. " -- do not edit by hand."
+-- Supports optional shared budgeted `sink` (`W2-C2`), returning `nil` immediately on overflow.
+local function emit_bundle(bundle, sink)
+    local buf = sink and sink:begin_file() or nil
+    local lines = not buf and {} or nil
+    local function push_line(s)
+        if buf then
+            return buf:line(s)
+        else
+            lines[#lines + 1] = s
+            return true
+        end
+    end
+    local function push_block(s)
+        if buf then
+            return buf:line(s)
+        else
+            lines[#lines + 1] = s
+            return true
+        end
+    end
+
+    if not push_line(emit_js.SENTINEL .. " " .. bundle.header_note .. " -- do not edit by hand.") then return nil end
 
     -- Private sequential JS ES module imports (never shadowing JS intrinsics like Object/Array/Set/Symbol!).
     for _, imp in ipairs(bundle.js_imports) do
-        lines[#lines + 1] = "import * as " .. imp.alias .. " from " .. emit_js.js_string(imp.specifier) .. ";"
+        if not push_line("import * as " .. imp.alias .. " from " .. emit_js.js_string(imp.specifier) .. ";") then return nil end
     end
-    lines[#lines + 1] = ""
+    if not push_line("") then return nil end
 
     -- Exported declarative host-approval metadata (`W2-D6`).
-    lines[#lines + 1] = "export const requestedImports = Object.freeze(" .. js_string_array(bundle.requested_imports) .. ");"
-    lines[#lines + 1] = "export const requestedRoots = Object.freeze(" .. js_string_array(bundle.requested_roots) .. ");"
-    lines[#lines + 1] = "export const requestedGlobalAnchors = Object.freeze(" .. js_string_array(bundle.requested_global_anchors) .. ");"
-    lines[#lines + 1] = "export const requiredCustomBindings = Object.freeze(" .. js_string_array(bundle.required_custom_bindings) .. ");"
-    lines[#lines + 1] = ""
+    if not push_line("export const requestedImports = Object.freeze(" .. js_string_array(bundle.requested_imports) .. ");") then return nil end
+    if not push_line("export const requestedRoots = Object.freeze(" .. js_string_array(bundle.requested_roots) .. ");") then return nil end
+    if not push_line("export const requestedGlobalAnchors = Object.freeze(" .. js_string_array(bundle.requested_global_anchors) .. ");") then return nil end
+    if not push_line("export const requiredCustomBindings = Object.freeze(" .. js_string_array(bundle.required_custom_bindings) .. ");") then return nil end
+    if not push_line("") then return nil end
 
     -- Internal `__dts_*` helpers (strictly isolated from user TS identifiers and JS intrinsics).
-    lines[#lines + 1] = 'const __dts_ENVELOPE = Symbol.for("titan.browser.bindingsEnvelope");'
-    lines[#lines + 1] = ""
-    lines[#lines + 1] = [[function __dts_checkAmbient(options, key, shortKey) {
+    if not push_line('const __dts_ENVELOPE = Symbol.for("titan.browser.bindingsEnvelope");') then return nil end
+    if not push_line("") then return nil end
+    if not push_block([[function __dts_checkAmbient(options, key, shortKey) {
   const allow = options?.allowAmbient;
   if (allow === true) return true;
   if (Array.isArray(allow) && (allow.includes(key) || (shortKey !== undefined && allow.includes(shortKey)))) return true;
@@ -295,6 +329,14 @@ function __dts_checkImportFn(ns, member, label) {
   return fn;
 }
 
+function __dts_checkCtorValue(ctor, label) {
+  const proto = typeof ctor === "function" ? ctor.prototype : null;
+  if (typeof proto !== "object" || proto === null) {
+    throw new TypeError(`missing browser reflection constructor '${label}'`);
+  }
+  return ctor;
+}
+
 function __dts_resolveImportRoot(ns, segments, label, expectObject) {
   let cur = ns;
   for (const seg of segments) {
@@ -307,8 +349,11 @@ function __dts_resolveImportRoot(ns, segments, label, expectObject) {
     }
     cur = next;
   }
-  if (expectObject && (typeof cur !== "object" || cur === null)) {
+  if (expectObject === true && (typeof cur !== "object" || cur === null)) {
     throw new TypeError(`host root '${label}' must be a non-null object (bare functions are refused)`);
+  }
+  if (expectObject === "nullable" && cur !== null && typeof cur !== "object") {
+    throw new TypeError(`nullable host root '${label}' must be an object or null (bare functions are refused)`);
   }
   return cur;
 }
@@ -354,13 +399,26 @@ function __dts_resolveRoot(roots, options, mode, segments, label, expectObject) 
   } else {
     throw new TypeError(`unsupported root mode '${mode}'`);
   }
-  if (expectObject && (typeof cur !== "object" || cur === null)) {
+  if (expectObject === true && (typeof cur !== "object" || cur === null)) {
     throw new TypeError(`host root '${label}' must be a non-null object (bare global functions are refused)`);
+  }
+  if (expectObject === "nullable" && cur !== null && typeof cur !== "object") {
+    throw new TypeError(`nullable host root '${label}' must be an object or null (bare global functions are refused)`);
   }
   return cur;
 }
 
-function __dts_makeGetter(roots, options, mode, segments, label) {
+function __dts_resolveRootCtor(roots, options, mode, segments, label) {
+  const ctor = __dts_resolveRoot(roots, options, mode, segments, label, false);
+  return __dts_checkCtorValue(ctor, label);
+}
+
+function __dts_resolveImportCtor(ns, segments, label) {
+  const ctor = __dts_resolveImportRoot(ns, segments, label, false);
+  return __dts_checkCtorValue(ctor, label);
+}
+
+function __dts_makeGetter(roots, options, mode, segments, label, expectObject = false) {
   // Eagerly enforce ambient approval at startup if not explicitly delegated via roots
   // without prematurely evaluating a getter on `roots[first]`.
   if (mode === "global") {
@@ -369,10 +427,9 @@ function __dts_makeGetter(roots, options, mode, segments, label) {
       __dts_checkAmbient(options, label, segments.length === 1 ? first : undefined);
     }
   }
-  return () => __dts_resolveRoot(roots, options, mode, segments, label, false);
-}]]
-    lines[#lines + 1] = ""
-
+  return () => __dts_resolveRoot(roots, options, mode, segments, label, expectObject);
+}]]) then return nil end
+    if not push_line("") then return nil end
     local function resolve_alias(specifier, fallback_alias)
         if specifier and bundle.spec_to_alias[specifier] then
             return bundle.spec_to_alias[specifier]
@@ -381,8 +438,8 @@ function __dts_makeGetter(roots, options, mode, segments, label) {
     end
 
     -- Emit `createReflection(roots = {}, options = {})`.
-    lines[#lines + 1] = "export function createReflection(roots = {}, options = {}) {"
-    lines[#lines + 1] = "  const brands = ["
+    if not push_line("export function createReflection(roots = {}, options = {}) {") then return nil end
+    if not push_line("  const brands = [") then return nil end
     for _, b in ipairs(bundle.brands) do
         local parts = {}
         parts[#parts + 1] = "id: " .. emit_js.js_string(b.id)
@@ -394,6 +451,17 @@ function __dts_makeGetter(roots, options, mode, segments, label) {
                 local alias = resolve_alias(ar.specifier, ar.js_alias)
                 parts[#parts + 1] = "ctor: __dts_checkImportCtor(" .. alias .. ", " ..
                     emit_js.js_string(ar.member) .. ", " .. emit_js.js_string(b.id) .. ")"
+            elseif ar.kind == "root_ctor" then
+                local rs = ar.root_spec
+                if rs.mode == "import" then
+                    local alias = resolve_alias(rs.specifier, rs.js_alias)
+                    parts[#parts + 1] = "ctor: __dts_resolveImportCtor(" .. alias .. ", " ..
+                        js_string_array(rs.segments) .. ", " .. emit_js.js_string(rs.label) .. ")"
+                else
+                    parts[#parts + 1] = "ctor: __dts_resolveRootCtor(roots, options, " ..
+                        emit_js.js_string(rs.mode) .. ", " .. js_string_array(rs.segments) .. ", " ..
+                        emit_js.js_string(rs.label) .. ")"
+                end
             else
                 parts[#parts + 1] = "ctor: __dts_resolveCtor(roots, options, " .. emit_js.js_string(ar.name) .. ")"
             end
@@ -445,16 +513,16 @@ function __dts_makeGetter(roots, options, mode, segments, label) {
         local bia = serialize_member_bucket(b.invokeAsync, "invokeAsync")
         if bia then parts[#parts + 1] = "invokeAsync: " .. bia end
 
-        lines[#lines + 1] = "    { " .. table.concat(parts, ", ") .. " },"
+        if not push_line("    { " .. table.concat(parts, ", ") .. " },") then return nil end
     end
-    lines[#lines + 1] = "  ];"
+    if not push_line("  ];") then return nil end
 
-    -- bindingCaps
+    -- bindingCaps (null-prototype dictionary with computed keys so arbitrary keys like `"__proto__"` work, `W2-C9`).
     local cap_keys = sorted_keys(bundle.binding_caps)
     if #cap_keys == 0 then
-        lines[#lines + 1] = "  const bindingCaps = {};"
+        if not push_line("  const bindingCaps = Object.create(null);") then return nil end
     else
-        lines[#lines + 1] = "  const bindingCaps = {"
+        if not push_line("  const bindingCaps = { __proto__: null,") then return nil end
         for _, k in ipairs(cap_keys) do
             local bc = bundle.binding_caps[k]
             local bparts = {}
@@ -470,104 +538,119 @@ function __dts_makeGetter(roots, options, mode, segments, label) {
             if bc.awaitPolicy ~= nil then
                 bparts[#bparts + 1] = "awaitPolicy: " .. serialize_policy(bc.awaitPolicy, "egress")
             end
-            lines[#lines + 1] = "    " .. emit_js.js_string(k) .. ": { " .. table.concat(bparts, ", ") .. " },"
+            if not push_line("    [" .. emit_js.js_string(k) .. "]: { " .. table.concat(bparts, ", ") .. " },") then return nil end
         end
-        lines[#lines + 1] = "  };"
+        if not push_line("  };") then return nil end
     end
 
-    -- bindingPolicies
+    -- bindingPolicies (null-prototype dictionary with computed keys, `W2-C9`).
     local bp_keys = sorted_keys(bundle.binding_policies)
     if #bp_keys == 0 then
-        lines[#lines + 1] = "  const bindingPolicies = {};"
+        if not push_line("  const bindingPolicies = Object.create(null);") then return nil end
     else
-        lines[#lines + 1] = "  const bindingPolicies = {"
+        if not push_line("  const bindingPolicies = { __proto__: null,") then return nil end
         for _, k in ipairs(bp_keys) do
             local bp = bundle.binding_policies[k]
             local pstr = serialize_policy(bp.policy, "bindingPolicy")
-            lines[#lines + 1] = "    " .. emit_js.js_string(k) .. ": " .. pstr .. ","
+            if not push_line("    [" .. emit_js.js_string(k) .. "]: " .. pstr .. ",") then return nil end
         end
-        lines[#lines + 1] = "  };"
+        if not push_line("  };") then return nil end
     end
 
-    -- bindingsAsync
+    -- bindingsAsync (null-prototype dictionary with computed keys, `W2-C9`).
     local ba_keys = sorted_keys(bundle.bindings_async)
     if #ba_keys == 0 then
-        lines[#lines + 1] = "  const bindingsAsync = {};"
+        if not push_line("  const bindingsAsync = Object.create(null);") then return nil end
     else
-        lines[#lines + 1] = "  const bindingsAsync = {"
+        if not push_line("  const bindingsAsync = { __proto__: null,") then return nil end
         for _, k in ipairs(ba_keys) do
             local ba = bundle.bindings_async[k]
             local pstr = serialize_policy(ba.policy, "bindingAsync")
-            lines[#lines + 1] = "    " .. emit_js.js_string(k) .. ": " .. pstr .. ","
+            if not push_line("    [" .. emit_js.js_string(k) .. "]: " .. pstr .. ",") then return nil end
         end
-        lines[#lines + 1] = "  };"
+        if not push_line("  };") then return nil end
     end
 
-    lines[#lines + 1] = "  return { version: 1, brands, bindingCaps, bindingPolicies, bindingsAsync };"
-    lines[#lines + 1] = "}"
-    lines[#lines + 1] = ""
+    if not push_line("  return { version: 1, brands, bindingCaps, bindingPolicies, bindingsAsync };") then return nil end
+    if not push_line("}") then return nil end
+    if not push_line("") then return nil end
 
     -- Node-safe eager vs null `export const reflection`.
     if bundle.all_anchors_self_contained then
-        lines[#lines + 1] = "export const reflection = createReflection();"
+        if not push_line("export const reflection = createReflection();") then return nil end
     else
-        lines[#lines + 1] = "export const reflection = null;"
+        if not push_line("export const reflection = null;") then return nil end
     end
-    lines[#lines + 1] = ""
+    if not push_line("") then return nil end
 
     -- Emit `createGeneratedBindings(roots = {}, options = {})`.
-    lines[#lines + 1] = "export function createGeneratedBindings(roots = {}, options = {}) {"
-    lines[#lines + 1] = "  const bindings = Object.create(null);"
+    if not push_line("export function createGeneratedBindings(roots = {}, options = {}) {") then return nil end
+    if not push_line("  const bindings = Object.create(null);") then return nil end
     local gbs = {}
     for _, gb in ipairs(bundle.generated_bindings) do gbs[#gbs + 1] = gb end
     table.sort(gbs, function(a, b) return a.key < b.key end)
     for _, gb in ipairs(gbs) do
         local klit = emit_js.js_string(gb.key)
         local s = gb.spec
+        local line_out = nil
         if s.kind == "ctor" then
             local ar = s.anchor_ref
             if ar.kind == "import" then
                 local alias = resolve_alias(ar.specifier, ar.js_alias)
-                lines[#lines + 1] = "  bindings[" .. klit .. "] = __dts_checkImportCtor(" .. alias .. ", " ..
+                line_out = "  bindings[" .. klit .. "] = __dts_checkImportCtor(" .. alias .. ", " ..
                     emit_js.js_string(ar.member) .. ", " .. emit_js.js_string(ar.member) .. ");"
+            elseif ar.kind == "root_ctor" then
+                local rs = ar.root_spec
+                if rs.mode == "import" then
+                    local alias = resolve_alias(rs.specifier, rs.js_alias)
+                    line_out = "  bindings[" .. klit .. "] = __dts_resolveImportCtor(" .. alias .. ", " ..
+                        js_string_array(rs.segments) .. ", " .. emit_js.js_string(rs.label) .. ");"
+                else
+                    line_out = "  bindings[" .. klit .. "] = __dts_resolveRootCtor(roots, options, " ..
+                        emit_js.js_string(rs.mode) .. ", " .. js_string_array(rs.segments) .. ", " ..
+                        emit_js.js_string(rs.label) .. ");"
+                end
             else
-                lines[#lines + 1] = "  bindings[" .. klit .. "] = __dts_resolveCtor(roots, options, " ..
+                line_out = "  bindings[" .. klit .. "] = __dts_resolveCtor(roots, options, " ..
                     emit_js.js_string(ar.name) .. ");"
             end
         elseif s.kind == "root" then
             local rs = s.root_spec
+            local eo = (s.expect_object == "nullable") and '"nullable"' or (s.expect_object == false and "false" or "true")
             if rs.mode == "import" then
                 local alias = resolve_alias(rs.specifier, rs.js_alias)
-                lines[#lines + 1] = "  bindings[" .. klit .. "] = __dts_resolveImportRoot(" .. alias .. ", " ..
-                    js_string_array(rs.segments) .. ", " .. emit_js.js_string(rs.label) .. ", true);"
+                line_out = "  bindings[" .. klit .. "] = __dts_resolveImportRoot(" .. alias .. ", " ..
+                    js_string_array(rs.segments) .. ", " .. emit_js.js_string(rs.label) .. ", " .. eo .. ");"
             else
-                lines[#lines + 1] = "  bindings[" .. klit .. "] = __dts_resolveRoot(roots, options, " ..
+                line_out = "  bindings[" .. klit .. "] = __dts_resolveRoot(roots, options, " ..
                     emit_js.js_string(rs.mode) .. ", " .. js_string_array(rs.segments) .. ", " ..
-                    emit_js.js_string(rs.label) .. ", true);"
+                    emit_js.js_string(rs.label) .. ", " .. eo .. ");"
             end
         elseif s.kind == "getter" then
             local rs = s.root_spec
+            local eo = (s.expect_object == "nullable") and '"nullable"' or (s.expect_object == true and "true" or "false")
             if rs.mode == "import" then
                 local alias = resolve_alias(rs.specifier, rs.js_alias)
-                lines[#lines + 1] = "  bindings[" .. klit .. "] = () => __dts_resolveImportRoot(" .. alias .. ", " ..
-                    js_string_array(rs.segments) .. ", " .. emit_js.js_string(rs.label) .. ", false);"
+                line_out = "  bindings[" .. klit .. "] = () => __dts_resolveImportRoot(" .. alias .. ", " ..
+                    js_string_array(rs.segments) .. ", " .. emit_js.js_string(rs.label) .. ", " .. eo .. ");"
             else
-                lines[#lines + 1] = "  bindings[" .. klit .. "] = __dts_makeGetter(roots, options, " ..
+                line_out = "  bindings[" .. klit .. "] = __dts_makeGetter(roots, options, " ..
                     emit_js.js_string(rs.mode) .. ", " .. js_string_array(rs.segments) .. ", " ..
-                    emit_js.js_string(rs.label) .. ");"
+                    emit_js.js_string(rs.label) .. ", " .. eo .. ");"
             end
         elseif s.kind == "ns_fn" then
             local alias = resolve_alias(s.specifier, s.js_alias)
-            lines[#lines + 1] = "  bindings[" .. klit .. "] = __dts_checkImportFn(" .. alias .. ", " ..
+            line_out = "  bindings[" .. klit .. "] = __dts_checkImportFn(" .. alias .. ", " ..
                 emit_js.js_string(s.member) .. ", " .. emit_js.js_string(s.member) .. ");"
         end
+        if line_out and not push_line(line_out) then return nil end
     end
-    lines[#lines + 1] = "  return bindings;"
-    lines[#lines + 1] = "}"
-    lines[#lines + 1] = ""
+    if not push_line("  return bindings;") then return nil end
+    if not push_line("}") then return nil end
+    if not push_line("") then return nil end
 
-    -- `createGenerated`, `bindingsEnvelope`, and unambiguous `composeBindings` (`W2-D7`).
-    lines[#lines + 1] = [[export function createGenerated(roots = {}, options = {}) {
+    -- `createGenerated`, `bindingsEnvelope`, and unambiguous `composeBindings` (`W2-D7`, `W2-C9`).
+    if not push_block([[export function createGenerated(roots = {}, options = {}) {
   return {
     bindings: createGeneratedBindings(roots, options),
     reflection: createReflection(roots, options),
@@ -582,14 +665,17 @@ export function bindingsEnvelope(bindings, reflection = undefined) {
 export function composeBindings(generated, customBindings = undefined, customReflection = undefined) {
   const isMap = v => v !== null && typeof v === "object" && !Array.isArray(v);
   const mergedBindings = Object.create(null);
+  const customProvided = Object.create(null);
   const manifests = [];
-  const addBindings = (source, label) => {
+  const addBindings = (source, label, trackTarget = null) => {
     if (source === undefined || source === null) return;
     if (!isMap(source)) throw new TypeError(`${label} bindings must be a plain object`);
     for (const key of Object.keys(source)) {
       if (key.startsWith("titan:")) throw new TypeError(`${label} binding '${key}' uses reserved 'titan:' prefix`);
       if (Object.hasOwn(mergedBindings, key)) throw new TypeError(`duplicate browser binding key '${key}'`);
-      mergedBindings[key] = source[key];
+      const fn = source[key];
+      mergedBindings[key] = fn;
+      if (trackTarget !== null) trackTarget[key] = fn;
     }
   };
   const addReflection = (r) => {
@@ -616,10 +702,10 @@ export function composeBindings(generated, customBindings = undefined, customRef
     resolvedCustom = customBindings.bindings;
     resolvedCustomReflection = customBindings.reflection;
   }
-  addBindings(resolvedCustom, "custom");
+  addBindings(resolvedCustom, "custom", customProvided);
   addReflection(resolvedCustomReflection);
   for (const req of required) {
-    if (!Object.hasOwn(mergedBindings, req) || typeof mergedBindings[req] !== "function") {
+    if (!Object.hasOwn(customProvided, req) || typeof customProvided[req] !== "function") {
       throw new TypeError(`missing or non-function custom binding '${req}' declared in .d.ts`);
     }
   }
@@ -627,13 +713,16 @@ export function composeBindings(generated, customBindings = undefined, customRef
     bindings: mergedBindings,
     reflection: manifests.length === 0 ? undefined : (manifests.length === 1 ? manifests[0] : manifests),
   };
-}]]
+}]]) then return nil end
 
+    if buf then
+        return buf:finish()
+    end
     return table.concat(lines, "\n") .. "\n"
 end
 
 -- Emit `.bindings.mjs` for a single lowered `ModuleIR`.
-function emit_js.emit_module(mod_ir)
+function emit_js.emit_module(mod_ir, sink)
     local spec_to_alias = {}
     for _, imp in ipairs(mod_ir.js_imports) do
         spec_to_alias[imp.specifier] = imp.alias
@@ -652,11 +741,11 @@ function emit_js.emit_module(mod_ir)
         bindings_async = mod_ir.manifest.bindings_async,
         generated_bindings = mod_ir.manifest.generated_bindings,
         all_anchors_self_contained = mod_ir.manifest.all_anchors_self_contained,
-    })
+    }, sink)
 end
 
 -- Emit one self-contained combined `.bindings.mjs` merging multiple lowered `ModuleIR`s.
-function emit_js.emit_combined(module_irs)
+function emit_js.emit_combined(module_irs, sink)
     local spec_set = {}
     local req_roots_set = {}
     local req_anchors_set = {}
@@ -729,7 +818,7 @@ function emit_js.emit_combined(module_irs)
         bindings_async = bindings_async,
         generated_bindings = generated_bindings,
         all_anchors_self_contained = all_self,
-    })
+    }, sink)
 end
 
 return emit_js

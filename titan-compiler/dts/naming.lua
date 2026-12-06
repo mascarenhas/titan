@@ -252,6 +252,86 @@ function naming.validate_rename(name, is_type)
     return true, nil
 end
 
+local function is_bare_pkg_char(b)
+    return (b >= 65 and b <= 90)   -- A-Z
+        or (b >= 97 and b <= 122)  -- a-z
+        or (b >= 48 and b <= 57)   -- 0-9
+        or b == 46                 -- '.'
+        or b == 95                 -- '_'
+        or b == 45                 -- '-'
+end
+
+-- Strict O(L) bare JS package specifier validator (W2-C7):
+-- accepts ONLY `<pkg>(/<seg>)*` or `@<scope>/<pkg>(/<seg>)*` with segment
+-- bytes in `[A-Za-z0-9._-]+`, rejecting empty strings, relative/absolute
+-- paths, empty/`.`/`..` segments, URL schemes, backslashes, whitespace, and
+-- control characters (`<= 0x1F` / `0x7F`).
+function naming.is_valid_bare_specifier(spec)
+    if type(spec) ~= "string" or #spec == 0 then
+        return false, "ES module specifier must be a non-empty bare package name"
+    end
+    local len = #spec
+    for idx = 1, len do
+        local b = byte(spec, idx)
+        if b <= 32 or b == 127 or b == 92 then
+            return false, "ES module specifier must not contain whitespace, control characters, or backslashes"
+        end
+    end
+    local first = byte(spec, 1)
+    if first == 46 or first == 47 then
+        return false, format(
+            "ES module specifier '%s' must be a bare package specifier (relative and absolute paths are not allowed)",
+            spec
+        )
+    end
+    if spec:match("^[A-Za-z][A-Za-z0-9+%.%-]*:") then
+        return false, format(
+            "ES module specifier '%s' cannot use a URL scheme; only bare package specifiers are allowed",
+            spec
+        )
+    end
+
+    local is_scoped = (first == 64) -- '@'
+    local pos = is_scoped and 2 or 1
+    local seg_count = 0
+    local seg_start = pos
+
+    for idx = pos, len + 1 do
+        if idx == len + 1 or byte(spec, idx) == 47 then -- '/'
+            local seg_len = idx - seg_start
+            if seg_len == 0 then
+                return false, format("ES module specifier '%s' contains an empty path segment", spec)
+            end
+            local b0 = byte(spec, seg_start)
+            if (seg_len == 1 and b0 == 46)
+                    or (seg_len == 2 and b0 == 46 and byte(spec, seg_start + 1) == 46) then
+                return false, format("ES module specifier '%s' cannot contain '.' or '..' segments", spec)
+            end
+            if b0 == 46 and (seg_count == 0 or (is_scoped and seg_count == 1)) then
+                return false, format("ES module specifier '%s' package or scope name cannot start with '.'", spec)
+            end
+            for k = seg_start, idx - 1 do
+                if not is_bare_pkg_char(byte(spec, k)) then
+                    return false, format(
+                        "ES module specifier '%s' contains unsupported character '%s' (only [A-Za-z0-9._-] allowed)",
+                        spec, sub(spec, k, k)
+                    )
+                end
+            end
+            seg_count = seg_count + 1
+            seg_start = idx + 1
+        end
+    end
+
+    if is_scoped and seg_count < 2 then
+        return false, format(
+            "scoped ES module specifier '%s' must include both '@scope' and package name",
+            spec
+        )
+    end
+    return true, nil
+end
+
 -- Convert and escape a parameter name (Design Rev 4 §2.1).
 -- Canonical signature: `escape_param(ident, is_method?, used_set?, stats?)`.
 -- Keywords and `self` (on methods) escape to `<name>_` (or `<name>_param` if
