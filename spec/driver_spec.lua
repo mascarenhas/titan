@@ -2025,7 +2025,7 @@ describe("compiler installation discovery", function()
     it("exports the language-server compiler API independently of the ABI",
        function()
         assert.equal("2", driver.TITAN_ABI_VERSION)
-        assert.equal("0.6.3", driver.TITAN_VERSION)
+        assert.equal("0.6.4", driver.TITAN_VERSION)
         assert.equal("0.6", driver.TITAN_LIBRARY_VERSION)
         assert.equal("_0_6", driver.TITAN_LIBRARY_VERSION_SUFFIX)
         assert.equal(1, driver.LANGUAGE_SERVER_API_VERSION)
@@ -14387,7 +14387,24 @@ describe("target-aware source resolver", function()
     end
     it("selects the browser-only bridge without a native placeholder", function()
         local selected = assert(driver.resolve_source(context("browser"), "titan.browser", stdlib_root))
-        assert.equal(stdlib_root .. "/titan/browser.browser.titan", paths.to_slash(selected.main))
+        assert.equal("folder", selected.kind)
+        assert.equal(stdlib_root .. "/titan/browser/browser.browser.titan", paths.to_slash(selected.main))
+        local files = {}
+        for index, filename in ipairs(selected.files) do files[index] = paths.basename(filename) end
+        assert.same({
+            "browser.browser.titan",
+            "buffers.browser.titan",
+            "events.browser.titan",
+            "handle_scope.browser.titan",
+            "options.browser.titan",
+            "reflection.browser.titan",
+        }, files)
+        for _, part in ipairs({ "buffers", "events", "handle_scope", "options", "reflection" }) do
+            local blocked = assert(driver.resolve_source(context("browser"), "titan.browser." .. part, stdlib_root), part)
+            assert.equal("blocked", blocked.kind, part)
+            assert.equal(stdlib_root .. "/titan/browser/" .. part .. ".browser.titan",
+                paths.to_slash(blocked.contributor), part)
+        end
         for _, target in ipairs({ "linux", "darwin", "windows", "native" }) do
             assert.is_nil(driver.resolve_source(context(target), "titan.browser", stdlib_root))
         end

@@ -804,7 +804,7 @@ case "$scope" in
         # The paired publisher replaces both native forms. The earlier
         # bundled smoke consumes that generation first.
         make clean-stdlib
-        OPENSSL_MODE=system "$PREFIX/bin/luarocks" make --force titan-0.6.3-1.rockspec
+        OPENSSL_MODE=system "$PREFIX/bin/luarocks" make --force titan-0.6.4-1.rockspec
         OPENSSL_MODE=system
         check_dependency_mode
         ;;

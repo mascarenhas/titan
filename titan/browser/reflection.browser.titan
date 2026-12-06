@@ -1,0 +1,313 @@
+--- Capability-attenuated JavaScript reflection and Promise async wrappers for `titan.browser`.
+-- @module titan.browser
+-- @usage standard-library-browser.md
+
+local function host_op_none(
+    self: BrowserHandle,
+    op: foreign uint32_t,
+    member: string,
+    sub: string?): BrowserValue
+  const state = self:checked_state()
+  check_utf8(member)
+  local sub_ptr: foreign const *unsigned char = nil
+  local sub_len: integer = 0
+  if sub ~= nil then
+    check_utf8(sub)
+    sub_ptr = sub as foreign const *unsigned char
+    sub_len = #sub
+  end
+  local response = foreign titan_browser_response.new()
+  defer response_dispose(response)
+  ffi.titan_browser_host_op(
+      state, op, self.slot, self.generation,
+      member as foreign const *unsigned char, #member,
+      sub_ptr, sub_len, 0, nil, response)
+  check_response(response)
+  const result = decode_value(response.value, state)
+  if response.value.kind == ffi.TITAN_BROWSER_HANDLE then
+    response.value.slot = 0
+  end
+  return result
+end
+
+local function host_op_void(
+    self: BrowserHandle,
+    op: foreign uint32_t,
+    member: string,
+    sub: string?,
+    val: BrowserValue)
+  const state = self:checked_state()
+  check_utf8(member)
+  local sub_ptr: foreign const *unsigned char = nil
+  local sub_len: integer = 0
+  if sub ~= nil then
+    check_utf8(sub)
+    sub_ptr = sub as foreign const *unsigned char
+    sub_len = #sub
+  end
+  local arg = foreign titan_browser_value.new()
+  local provisioned: {ProvisionalPin}? = nil
+  local bags: {owned titan_browser_option_entry[]}? = nil
+  do
+    provisioned, bags = encode_value_ext(val, state, arg, provisioned, nil, bags)
+  catch
+    if provisioned ~= nil then
+      rollback_provisioned(state, provisioned)
+    end
+    raise
+  end
+  local response = foreign titan_browser_response.new()
+  defer response_dispose(response)
+  ffi.titan_browser_host_op(
+      state, op, self.slot, self.generation,
+      member as foreign const *unsigned char, #member,
+      sub_ptr, sub_len, 1, arg, response)
+  if response.status ~= ffi.TITAN_BROWSER_OK then
+    if provisioned ~= nil then
+      rollback_provisioned(state, provisioned)
+    end
+    check_response(response)
+  end
+end
+
+local function host_op_call(
+    self: BrowserHandle,
+    op: foreign uint32_t,
+    member: string,
+    sub: string?,
+    ...: BrowserValue): BrowserValue
+  const state = self:checked_state()
+  check_utf8(member)
+  local sub_ptr: foreign const *unsigned char = nil
+  local sub_len: integer = 0
+  if sub ~= nil then
+    check_utf8(sub)
+    sub_ptr = sub as foreign const *unsigned char
+    sub_len = #sub
+  end
+  const count = #...
+  local small = foreign titan_browser_value.new_array(8)
+  local slots: foreign *titan_browser_value = small
+  local extra: (owned titan_browser_value[])?
+  if count > 8 then
+    const buffer: owned titan_browser_value[] =
+        foreign titan_browser_value.new_array(count)
+    extra = buffer
+    slots = buffer
+  end
+  local provisioned: {ProvisionalPin}? = nil
+  local bags: {owned titan_browser_option_entry[]}? = nil
+  do
+    for index = 1, count do
+      provisioned, bags = encode_value_ext(
+          ...[index], state, slots + (index - 1), provisioned, nil, bags)
+    end
+  catch
+    if provisioned ~= nil then
+      rollback_provisioned(state, provisioned)
+    end
+    raise
+  end
+  local response = foreign titan_browser_response.new()
+  defer response_dispose(response)
+  ffi.titan_browser_host_op(
+      state, op, self.slot, self.generation,
+      member as foreign const *unsigned char, #member,
+      sub_ptr, sub_len, count, slots, response)
+  if response.status ~= ffi.TITAN_BROWSER_OK then
+    if provisioned ~= nil then
+      rollback_provisioned(state, provisioned)
+    end
+    check_response(response)
+  end
+  const result = decode_value(response.value, state)
+  if response.value.kind == ffi.TITAN_BROWSER_HANDLE then
+    response.value.slot = 0
+  end
+  return result
+end
+
+--- Read a reflection-manifest-authorized property on this JavaScript object handle.
+-- Closed by default unless `create({ reflection })` authorizes `member` for `get`.
+-- @param member Valid UTF-8 property name.
+-- @return The marshalled `BrowserValue`.
+-- @usage standard-library-browser.md#capability-attenuated-reflection
+function BrowserHandle:get(member: string): BrowserValue
+  return host_op_none(self, ffi.TITAN_BROWSER_OP_GET as foreign uint32_t, member, nil)
+end
+
+--- Write a reflection-manifest-authorized property on this JavaScript object handle.
+-- Closed by default unless `create({ reflection })` authorizes `member` for `set`.
+-- @param member Valid UTF-8 property name.
+-- @param val Outbound `BrowserValue` to assign.
+-- @usage standard-library-browser.md#capability-attenuated-reflection
+function BrowserHandle:set(member: string, val: BrowserValue)
+  host_op_void(self, ffi.TITAN_BROWSER_OP_SET as foreign uint32_t, member, nil, val)
+end
+
+--- Invoke a reflection-manifest-authorized synchronous method on this JavaScript handle.
+-- Closed by default unless `create({ reflection })` authorizes `member` for `invoke`.
+-- @param member Valid UTF-8 method name.
+-- @param ... Outbound `BrowserValue` arguments.
+-- @return The marshalled `BrowserValue` return value.
+-- @usage standard-library-browser.md#capability-attenuated-reflection
+function BrowserHandle:invoke(member: string, ...: BrowserValue): BrowserValue
+  return host_op_call(self, ffi.TITAN_BROWSER_OP_INVOKE as foreign uint32_t, member, nil, ...)
+end
+
+--- Construct an instance using a reflection-manifest-authorized JavaScript constructor handle.
+-- Closed by default unless `create({ reflection })` authorizes this constructor for `construct`.
+-- @param ... Outbound `BrowserValue` constructor arguments.
+-- @return A new `BrowserHandle` owning the constructed JavaScript object.
+-- @usage standard-library-browser.md#capability-attenuated-reflection
+function BrowserHandle:construct(...: BrowserValue): BrowserHandle
+  const state = self:checked_state()
+  const count = #...
+  local small = foreign titan_browser_value.new_array(8)
+  local slots: foreign *titan_browser_value = small
+  local extra: (owned titan_browser_value[])?
+  if count > 8 then
+    const buffer: owned titan_browser_value[] =
+        foreign titan_browser_value.new_array(count)
+    extra = buffer
+    slots = buffer
+  end
+  local provisioned: {ProvisionalPin}? = nil
+  local bags: {owned titan_browser_option_entry[]}? = nil
+  do
+    for index = 1, count do
+      provisioned, bags = encode_value_ext(
+          ...[index], state, slots + (index - 1), provisioned, nil, bags)
+    end
+  catch
+    if provisioned ~= nil then
+      rollback_provisioned(state, provisioned)
+    end
+    raise
+  end
+  local response = foreign titan_browser_response.new()
+  defer response_dispose(response)
+  ffi.titan_browser_host_op(
+      state, ffi.TITAN_BROWSER_OP_CONSTRUCT as foreign uint32_t,
+      self.slot, self.generation, nil, 0, nil, 0, count, slots, response)
+  if response.status ~= ffi.TITAN_BROWSER_OK then
+    if provisioned ~= nil then
+      rollback_provisioned(state, provisioned)
+    end
+    check_response(response)
+  end
+  if response.value.kind ~= ffi.TITAN_BROWSER_HANDLE then
+    raise "browser construct did not return a handle"
+  end
+  return adopt_handle(response)
+end
+
+--- Test whether this JavaScript value is an instance of an authorized constructor handle.
+-- Closed by default unless `create({ reflection })` authorizes `ctor` for `instanceof`.
+-- @param ctor Authorized JavaScript constructor handle belonging to the current state.
+-- @return `true` if `self instanceof ctor`, `false` otherwise.
+-- @usage standard-library-browser.md#capability-attenuated-reflection
+function BrowserHandle:instance_of(ctor: BrowserHandle): boolean
+  const state = self:checked_state()
+  ctor:checked_state()
+  local arg = foreign titan_browser_value.new()
+  arg.kind = ffi.TITAN_BROWSER_HANDLE as foreign uint32_t
+  arg.state = state
+  arg.slot = ctor.slot
+  arg.generation = ctor.generation
+  local response = foreign titan_browser_response.new()
+  defer response_dispose(response)
+  ffi.titan_browser_host_op(
+      state, ffi.TITAN_BROWSER_OP_INSTANCEOF as foreign uint32_t,
+      self.slot, self.generation, nil, 0, nil, 0, 1, arg, response)
+  check_response(response)
+  if response.value.kind ~= ffi.TITAN_BROWSER_BOOLEAN then
+    raise "browser instance_of did not return a boolean"
+  end
+  if response.value.scalar.integer ~= 0 and response.value.scalar.integer ~= 1 then
+    raise "browser boolean must be true or false"
+  end
+  return response.value.scalar.integer ~= 0
+end
+
+--- Read a 1-hop property path (`self[first][second]`) without allocating an intermediate handle.
+-- Both hops must be authorized by `create({ reflection })`.
+-- @param first Valid UTF-8 first-hop property name (`get`).
+-- @param second Valid UTF-8 second-hop property name (`get`).
+-- @return The marshalled `BrowserValue`.
+-- @usage standard-library-browser.md#capability-attenuated-reflection
+function BrowserHandle:get_path(first: string, second: string): BrowserValue
+  return host_op_none(self, ffi.TITAN_BROWSER_OP_GET_PATH as foreign uint32_t, first, second)
+end
+
+--- Write a 1-hop property path (`self[first][second] = val`) without allocating an intermediate handle.
+-- Both hops must be authorized by `create({ reflection })`.
+-- @param first Valid UTF-8 first-hop property name (`get`).
+-- @param second Valid UTF-8 second-hop property name (`set`).
+-- @param val Outbound `BrowserValue` to assign.
+-- @usage standard-library-browser.md#capability-attenuated-reflection
+function BrowserHandle:set_path(first: string, second: string, val: BrowserValue)
+  host_op_void(self, ffi.TITAN_BROWSER_OP_SET_PATH as foreign uint32_t, first, second, val)
+end
+
+--- Invoke a 1-hop method path (`self[first][second](...)`) without allocating an intermediate handle.
+-- Both hops must be authorized by `create({ reflection })`.
+-- @param first Valid UTF-8 first-hop property name (`get`).
+-- @param second Valid UTF-8 second-hop method name (`invoke`).
+-- @param ... Outbound `BrowserValue` arguments.
+-- @return The marshalled `BrowserValue` return value.
+-- @usage standard-library-browser.md#capability-attenuated-reflection
+function BrowserHandle:invoke_path(first: string, second: string, ...: BrowserValue): BrowserValue
+  return host_op_call(
+      self, ffi.TITAN_BROWSER_OP_INVOKE_PATH as foreign uint32_t, first, second, ...)
+end
+
+--- Invoke a reflection-permitted Promise-returning method as a tracked one-shot BrowserRequest.
+-- Defaults to `detachable` ownership unless the manifest explicitly declares `ownership: "retained"`.
+-- When the manifest declares `signalArg`, the host injects an `AbortController` signal aborted on cancellation.
+-- @param member Valid UTF-8 async method name authorized in `invokeAsync` / `staticInvokeAsync`.
+-- @param completion One-shot callback invoked on Promise fulfillment.
+-- @param failure One-shot callback invoked on Promise rejection.
+-- @param ... Outbound `BrowserValue` method arguments.
+-- @return A tracked one-shot `BrowserRequest`.
+-- @usage standard-library-browser.md#promise-async-wrappers
+function BrowserHandle:invoke_async(
+    member: string,
+    completion: function (...: BrowserValue): BrowserValue,
+    failure: function (...: BrowserValue): BrowserValue,
+    ...: BrowserValue): BrowserRequest
+  check_utf8(member)
+  return self:request(
+      ffi.TITAN_BROWSER_START_INVOKE_ASYNC as foreign uint32_t,
+      completion, failure, BrowserValue.is_string(member), ...)
+end
+
+--- Call an authorized Promise-returning JavaScript function handle as a tracked one-shot BrowserRequest.
+-- Uses any manifest `bindingsAsync` policy declared for the binding, defaulting to `detachable`.
+-- @param completion One-shot callback invoked on Promise fulfillment.
+-- @param failure One-shot callback invoked on Promise rejection.
+-- @param ... Outbound `BrowserValue` function arguments.
+-- @return A tracked one-shot `BrowserRequest`.
+-- @usage standard-library-browser.md#promise-async-wrappers
+function BrowserHandle:call_async(
+    completion: function (...: BrowserValue): BrowserValue,
+    failure: function (...: BrowserValue): BrowserValue,
+    ...: BrowserValue): BrowserRequest
+  return self:request(
+      ffi.TITAN_BROWSER_START_CALL_ASYNC as foreign uint32_t,
+      completion, failure, ...)
+end
+
+--- Await an existing native JavaScript Promise handle as a detachable one-shot BrowserRequest.
+-- Requires `await` capability on this handle when reflection is active and uses non-minting egress on fulfillment.
+-- @param completion One-shot callback invoked on Promise fulfillment.
+-- @param failure One-shot callback invoked on Promise rejection.
+-- @return A tracked one-shot `BrowserRequest`.
+-- @usage standard-library-browser.md#promise-async-wrappers
+function BrowserHandle:await_promise(
+    completion: function (...: BrowserValue): BrowserValue,
+    failure: function (...: BrowserValue): BrowserValue): BrowserRequest
+  return self:request(
+      ffi.TITAN_BROWSER_START_AWAIT_PROMISE as foreign uint32_t,
+      completion, failure)
+end

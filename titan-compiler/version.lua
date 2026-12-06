@@ -2,7 +2,7 @@
 -- depend on driver.lua without creating an initialization cycle.
 local version = {
     TITAN_ABI_VERSION = "2",
-    TITAN_VERSION = "0.6.3",
+    TITAN_VERSION = "0.6.4",
     LUA_VERSION = "5.5",
     OBJECT_RECORD_SCHEMA = "2",
     DIGEST_CACHE_SCHEMA = "1",

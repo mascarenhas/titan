@@ -1195,7 +1195,7 @@ end
                     argv[#argv + 1] = prefix .. "/bin/titanc" .. executable_suffix
                 else
                     argv[#argv + 1] = prefix .. "/bin/lua"
-                    argv[#argv + 1] = prefix .. "/lib/luarocks/rocks-5.5/titan/0.6.3-1/bin/titanc"
+                    argv[#argv + 1] = prefix .. "/lib/luarocks/rocks-5.5/titan/0.6.4-1/bin/titanc"
                 end
                 for _, argument in ipairs({ "--tree", root, "--output", root .. "/out",
                         "--source-first" }) do
@@ -1403,7 +1403,7 @@ printf 'target=[%s]\n' "${TITAN_TARGET-<unset>}" >> environment
                 "Makefile", "prepared", "LICENSE", "THIRD_PARTY_NOTICES.md",
                 "scripts/install_compiler.mk", "scripts/browser.mk",
                 "scripts/titan_install.lua", "scripts/titan-uninstall",
-                "scripts/titan-install",
+                "scripts/titan-install", "scripts/titan-dts-gen",
                 "spec/support/stdlib_test_modules.mk",
                 "titanc", "titan-compiler/driver.lua",
                 "titan-compiler/build.lua", "titan-compiler/build_worker.lua",
@@ -1411,7 +1411,7 @@ printf 'target=[%s]\n' "${TITAN_TARGET-<unset>}" >> environment
                 "titan-compiler/linkcertificate.lua", "titan-compiler/nativeinputs.lua",
                 "titan-compiler/testroots.lua",
                 "titan/math.titan", "prefix/bin/lua", "prefix/bin/titanc",
-                "prefix/lib/luarocks/rocks-5.5/titan/0.6.3-1/bin/titanc",
+                "prefix/lib/luarocks/rocks-5.5/titan/0.6.4-1/bin/titanc",
                 "prefix/share/lua/5.5/titan-compiler/driver.lua",
                 "prefix/include/minicoro.h", "prefix/include/titan.h",
                 "prefix/include/transfer.h",
@@ -1524,6 +1524,7 @@ done
             assert.equal("", build("install", table.unpack(install_arguments)))
             for _, copy in ipairs({
                 { "titanc", "bin/titanc" },
+                { "scripts/titan-dts-gen", "bin/titan-dts-gen" },
                 { "titan-compiler/driver.lua", "share/lua/5.5/titan-compiler/driver.lua" },
                 { "prefix/lib/titan/0.6/libtitan.a", "lib/titan/0.6/libtitan.a" },
                 { "prefix/lib/libbacktrace.a", "lib/libbacktrace.a" },
@@ -1586,6 +1587,8 @@ done
                 read_file(private .. "/bin/titan-install"))
             assert.equal(read_file(root .. "/scripts/titan-uninstall"),
                 read_file(private .. "/bin/titan-uninstall"))
+            assert.equal(read_file(root .. "/scripts/titan-dts-gen"),
+                read_file(private .. "/bin/titan-dts-gen"))
             assert.is_nil(lfs.attributes(private .. "/titan-sdk/share/lua"))
             assert.equal(installed_time, lfs.attributes(
                 installation .. "/lib/titan/0.6/titan.so", "modification"))
@@ -1599,7 +1602,7 @@ done
             -- objects; the compiler, not Make, decides whether bytes changed.
             for _, changed in ipairs({
                 "prefix/bin/titanc",
-                "prefix/lib/luarocks/rocks-5.5/titan/0.6.3-1/bin/titanc",
+                "prefix/lib/luarocks/rocks-5.5/titan/0.6.4-1/bin/titanc",
                 "prefix/share/lua/5.5/titan-compiler/driver.lua",
                 "prefix/include/titan.h", "prefix/include/transfer.h",
                 "prefix/lib/titan/0.6/libtitan.a",
@@ -3689,7 +3692,7 @@ int main(void) {
                 assert.truthy(makefile:find(contract, 1, true), contract)
             end
 
-            file = assert(io.open("titan-0.6.3-1.rockspec", "rb"))
+            file = assert(io.open("titan-0.6.4-1.rockspec", "rb"))
             local rockspec = file:read("*a")
             file:close()
             for _, contract in ipairs({
@@ -3805,12 +3808,13 @@ int main(void) {
         end
         local root = make_temp_dir()
         local tested, test_error = xpcall(function()
-            for _, directory in ipairs({ "titan-compiler", "lua-source" }) do
+            for _, directory in ipairs({ "titan-compiler", "lua-source", "scripts" }) do
                 assert(lfs.mkdir(root .. "/" .. directory))
             end
             local fixtures = {
                 ["titan-compiler/fixture.lua"] = "return true\n",
                 ["titanc"] = "#!/bin/sh\nexit 0\n",
+                ["scripts/titan-dts-gen"] = "#!/bin/sh\nexit 0\n",
                 ["THIRD_PARTY_NOTICES.md"] = "notices\n",
                 ["LICENSE"] = "license\n",
                 ["fixture.h"] = "runtime header\n",
@@ -3846,7 +3850,8 @@ int main(void) {
             assert.truthy(ok, output)
             for source, destination in pairs({
                 ["titan-compiler/fixture.lua"] = "share/lua/5.5/titan-compiler/fixture.lua",
-                titanc = "bin/titanc", ["THIRD_PARTY_NOTICES.md"] = "etc/THIRD_PARTY_NOTICES.md",
+                titanc = "bin/titanc", ["scripts/titan-dts-gen"] = "bin/titan-dts-gen",
+                ["THIRD_PARTY_NOTICES.md"] = "etc/THIRD_PARTY_NOTICES.md",
                 ["libtitan.a"] = "lib/titan/0.6/libtitan.a",
                 ["libbacktrace.a"] = "lib/libbacktrace.a",
                 ["bootstrap/titan.so"] = "lib/lua/5.5/titan.so",
@@ -5606,7 +5611,8 @@ printf '%s\n' "${schedule[@]}"
                 "TITAN_COMPILER_LUA := " ..
                 "$(wildcard titan-compiler/*.lua \\\n\t" ..
                 "titan-compiler/checker/*.lua " ..
-                "titan-compiler/coder/*.lua c-parser/*.lua)", 1, true))
+                "titan-compiler/coder/*.lua \\\n\t" ..
+                "titan-compiler/dts/*.lua c-parser/*.lua)", 1, true))
             local publisher_start = assert(makefile:find(
                 "install-stdlib publish-stdlib:", 1, true))
             local publisher_end = assert(makefile:find(
@@ -6405,6 +6411,7 @@ printf '%s\n' "${schedule[@]}"
                 { array = assert(stdlib_shards.playground), specs = {
                     "spec/browser_sdk_spec.lua",
                     "spec/playground_spec.lua",
+                    "spec/dts_bindgen_spec.lua",
                     "spec/coder/browser_thread_spec.lua",
                 } },
             }) do
@@ -6584,15 +6591,21 @@ printf '%s\n' "${schedule[@]}"
                 "process.env.TITAN_TRACE_ENGINES.split(' ')",
                 "const images = ['images/bridge.mjs', 'images/initializer-failure.mjs',",
                 "['integration.mjs', 0,",
+                "['primitives.mjs', 0, 'PRIMITIVES {\"verdict\":\"PASS\"', 'images/primitives.mjs']",
                 "'images/public-states.mjs'];",
+                "singleImage ? [singleImage]",
                 "status === 0 ? images : images.slice(0, 1)",
                 "['unhandled.mjs', 74,",
                 "['unhandled-result.mjs', 74,",
                 "['poison-retirement.mjs', 70, 'poison-retirement-complete']",
                 "const pages = engine === 'node' ? [] : [",
-                "['counter.mjs', 0, 'COUNTER {\"verdict\":\"PASS\"']",
-                "['responsive.mjs', 0, 'RESPONSIVE {\"verdict\":\"PASS\"']",
-                "pages.some(([page]) => page === script) ? [`images/${script}`]",
+                "['counter.mjs', 0, 'COUNTER {\"verdict\":\"PASS\"', 'images/counter.mjs']",
+                "['responsive.mjs', 0, 'RESPONSIVE {\"verdict\":\"PASS\"', 'images/responsive.mjs']",
+                "['dom_events.mjs', 0, 'DOM-EVENTS {\"verdict\":\"PASS\"', 'images/dom-events.mjs']",
+                "\"webglChecked\":true,\"webgl2\":true,\"webgl2F32Tex\":true",
+                "\"vmFallbackVerified\":true",
+                "\"directBlobBorrowTrueWasmBacked\":true",
+                "\"directBlobBorrowFalseOwnedCopy\":true",
                 "!receipt.includes(marker)",
                 "process.env.TITAN_BUILD_PROFILE === 'production' && engines[0] === 'chromium'",
                 "engines.push('node')",
@@ -6606,6 +6619,10 @@ printf '%s\n' "${schedule[@]}"
             local bridge_builder = read_file("spec/browser/build-bridge.lua")
             assert.truthy(bridge_builder:find(
                 '{name="public-states", owner="browser.public_state_tests", testing=true,', 1, true), bridge_builder)
+            assert.truthy(bridge_builder:find(
+                '{name="primitives", owner="browser.primitives_tests", testing=true,', 1, true), bridge_builder)
+            assert.truthy(bridge_builder:find(
+                '{name="dom-events", owner="dom_events", tree=fixture,', 1, true), bridge_builder)
             assert.truthy(bridge_builder:find(
                 '{name="os-process", owner="os.browser_tests",', 1, true), bridge_builder)
             local os_proc_gate = named_step(playwright_job,
@@ -6913,7 +6930,7 @@ printf '%s\n' "${schedule[@]}"
                 end
                 assert.equal(platform_id == "macos" and 6 or 2, dependency_key_count, suite)
                 local rocks_cache = named_step(suite, "Restore standalone-prefix LuaRocks dependencies")
-                assert_ordered(rocks_cache, "-rocks-layout-", "hashFiles(", "'titan-0.6.3-1.rockspec'")
+                assert_ordered(rocks_cache, "-rocks-layout-", "hashFiles(", "'titan-0.6.4-1.rockspec'")
                 if platform_id == "macos" then
                     local core_cache = named_step(suite, "Restore the Lua SDK and libbacktrace build")
                     assert_ordered(core_cache, ".lua/bin/lua\n", ".lua/bin/luac\n",

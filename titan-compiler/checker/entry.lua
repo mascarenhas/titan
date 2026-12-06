@@ -69,7 +69,7 @@ local function check_pass(modname, ast, subject, filename, loader, options,
                 "cannot establish stable C header dependencies: %s",
                 tostring(header_error))
         end
-        if #errors == 0 then
+        if #errors == 0 and not options.analysis_only then
             select_linear_array_freezes(ast)
         end
         if #errors == 0 then
@@ -95,9 +95,10 @@ local function check_pass(modname, ast, subject, filename, loader, options,
             end
         end
         if #errors == 0 then
-            binary_collect_usage(ast, st, types.registry)
+            if not options.analysis_only then
+                binary_collect_usage(ast, st, types.registry)
+            end
             if options.analysis_only then
-                -- Semantic clients need the checked source terms, including
                 -- applied call signatures and original case binders. Publish
                 -- the same detached declarations without runtime erasure.
                 local clone_memo

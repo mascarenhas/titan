@@ -62,7 +62,7 @@ jobs:
             .lua/lib/lua/5.5
             .lua/lib/luarocks
             .lua/share/lua/5.5
-          key: ubuntu-24.04-${{ runner.arch }}-${{ env.TITAN_BUILD_PROFILE }}-gcc14-prefix-stock-luarocks-host-optimized-v2-abi-${{ env.TITAN_ABI_VERSION }}-rocks-3.13.0-${{ hashFiles('titan-0.6.3-1.rockspec') }}
+          key: ubuntu-24.04-${{ runner.arch }}-${{ env.TITAN_BUILD_PROFILE }}-gcc14-prefix-stock-luarocks-host-optimized-v2-abi-${{ env.TITAN_ABI_VERSION }}-rocks-3.13.0-${{ hashFiles('titan-0.6.4-1.rockspec') }}
           restore-keys: |
             ubuntu-24.04-${{ runner.arch }}-${{ env.TITAN_BUILD_PROFILE }}-gcc14-prefix-stock-luarocks-host-optimized-v2-abi-${{ env.TITAN_ABI_VERSION }}-rocks-3.13.0-
 
@@ -128,8 +128,8 @@ jobs:
 
       - name: Install compiler and test dependencies
         run: |
-          luarocks make --only-deps titan-0.6.3-1.rockspec
-          luarocks test --prepare titan-0.6.3-1.rockspec
+          luarocks make --only-deps titan-0.6.4-1.rockspec
+          luarocks test --prepare titan-0.6.4-1.rockspec
 
       - name: Build the bundled libbacktrace
         run: LIBBT_URL="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/ianlancetaylor/libbacktrace.git" make libbacktrace
@@ -503,7 +503,7 @@ jobs:
           rm -f "$PREFIX/bin/titanc"
           rm -rf "$PREFIX/share/lua/5.5/titan-compiler"
           rm -rf "$PREFIX/share/lua/5.5/c-parser"
-          "$PREFIX/bin/luarocks" make titan-0.6.3-1.rockspec
+          "$PREFIX/bin/luarocks" make titan-0.6.4-1.rockspec
 
       - name: Build and install the browser SDK
         run: |
@@ -840,6 +840,7 @@ jobs:
             gate-specs: >-
               spec/browser_sdk_spec.lua
               spec/playground_spec.lua
+              spec/dts_bindgen_spec.lua
               spec/coder/browser_thread_spec.lua
     permissions:
       contents: read
@@ -1015,7 +1016,7 @@ jobs:
           rm -f "$PREFIX/bin/titanc"
           rm -rf "$PREFIX/share/lua/5.5/titan-compiler"
           rm -rf "$PREFIX/share/lua/5.5/c-parser"
-          "$PREFIX/bin/luarocks" make titan-0.6.3-1.rockspec
+          "$PREFIX/bin/luarocks" make titan-0.6.4-1.rockspec
 
       - name: Build and install the browser SDK
         run: |
@@ -1199,8 +1200,8 @@ jobs:
           export PATH="$PREFIX/bin:$PATH"
           echo "$PREFIX/bin" >> "$GITHUB_PATH"
           "$PREFIX/bin/lua" -v
-          "$PREFIX/bin/luarocks" make --only-deps titan-0.6.3-1.rockspec
-          "$PREFIX/bin/luarocks" test --prepare titan-0.6.3-1.rockspec
+          "$PREFIX/bin/luarocks" make --only-deps titan-0.6.4-1.rockspec
+          "$PREFIX/bin/luarocks" test --prepare titan-0.6.4-1.rockspec
           LIBBT_URL="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/ianlancetaylor/libbacktrace.git" \
             make libbacktrace
 
@@ -1213,7 +1214,7 @@ jobs:
           rm -f "$PREFIX/bin/titanc"
           rm -rf "$PREFIX/share/lua/5.5/titan-compiler"
           rm -rf "$PREFIX/share/lua/5.5/c-parser"
-          "$PREFIX/bin/luarocks" make titan-0.6.3-1.rockspec
+          "$PREFIX/bin/luarocks" make titan-0.6.4-1.rockspec
 
       - *restore-browser-toolchain
 
@@ -1383,16 +1384,18 @@ jobs:
             // counter's synchronous C callbacks and the driver's
             // responsiveness while Tasks wait and yield.
             const pages = engine === 'node' ? [] : [
-              ['counter.mjs', 0, 'COUNTER {"verdict":"PASS"'],
-              ['responsive.mjs', 0, 'RESPONSIVE {"verdict":"PASS"']];
-            for (const [script, status, marker] of [
+              ['counter.mjs', 0, 'COUNTER {"verdict":"PASS"', 'images/counter.mjs'],
+              ['responsive.mjs', 0, 'RESPONSIVE {"verdict":"PASS"', 'images/responsive.mjs'],
+              ['dom_events.mjs', 0, 'DOM-EVENTS {"verdict":"PASS"', 'images/dom-events.mjs']];
+            for (const [script, status, marker, singleImage] of [
               ['integration.mjs', 0, '"verdict":"PASS"'],
+              ['primitives.mjs', 0, 'PRIMITIVES {"verdict":"PASS"', 'images/primitives.mjs'],
               ['unhandled.mjs', 74, 'bridge unhandled opaque promise'],
               ['unhandled-result.mjs', 74, 'bridge unhandled reverse result'],
               ['poison-retirement.mjs', 70, 'poison-retirement-complete'],
               ...pages]) {
               console.log(`BRIDGE-RUN engine=${engine} script=${script}`);
-              const args = pages.some(([page]) => page === script) ? [`images/${script}`]
+              const args = singleImage ? [singleImage]
                 : status === 0 ? images : images.slice(0, 1);
               const result = spawnSync(process.execPath,
                 [...runner, resolve(root, script), '--', ...args],
@@ -1401,8 +1404,16 @@ jobs:
               process.stderr.write(result.stderr ?? '');
               const receipt = script === 'poison-retirement.mjs'
                 ? result.stdout ?? '' : (result.stdout ?? '') + (result.stderr ?? '');
-              if (result.error || result.status !== status || !receipt.includes(marker))
-                throw new Error(`${engine}/${script}: expected ${status} and ${marker}, got ${result.status}`,
+              const extraMarkers = [];
+              if (script === 'primitives.mjs' && engine === 'chromium')
+                extraMarkers.push('"webglChecked":true,"webgl2":true,"webgl2F32Tex":true');
+              if (script === 'primitives.mjs' && engine === 'node')
+                extraMarkers.push('"vmFallbackVerified":true');
+              if (script === 'dom_events.mjs')
+                extraMarkers.push('"directBlobBorrowTrueWasmBacked":true', '"directBlobBorrowFalseOwnedCopy":true');
+              if (result.error || result.status !== status || !receipt.includes(marker)
+                || extraMarkers.some(m => !receipt.includes(m)))
+                throw new Error(`${engine}/${script}: expected ${status} and ${marker}${extraMarkers.length ? ' + ' + extraMarkers.join(', ') : ''}, got ${result.status}`,
                   {cause: result.error});
             }
           }
@@ -1877,7 +1888,7 @@ jobs:
           rm -f "$PREFIX/bin/titanc"
           rm -rf "$PREFIX/share/lua/5.5/titan-compiler" \
             "$PREFIX/share/lua/5.5/c-parser"
-          luarocks make --force titan-0.6.3-1.rockspec
+          luarocks make --force titan-0.6.4-1.rockspec
           provider="$PREFIX/lib/titan/0.6/titan.so"
           static_archive="${provider%.so}.a"
           runtime_archive="$PREFIX/lib/titan/0.6/libtitan.a"
@@ -1967,7 +1978,7 @@ jobs:
 
       - name: Certify identical SDK reinstall without coverage compilation or linking
         run: |
-          luarocks make --force titan-0.6.3-1.rockspec
+          luarocks make --force titan-0.6.4-1.rockspec
           log="$RUNNER_TEMP/titan-coverage-identical-reinstall.log"
           make titan-native-coverage-build TITAN_VERBOSE=1 TITAN_COVERAGE_GCOV=gcov-14 \
             TITAN_COVERAGE_FORMATS='html lcov cobertura' \
@@ -2010,7 +2021,7 @@ jobs:
           make clean-stdlib
           OPENSSL_MODE=system TITAN_EXTRA_CFLAGS='-O0 -fno-lto' \
             TITAN_EXTRA_LDFLAGS=-fno-lto \
-            luarocks make --force titan-0.6.3-1.rockspec
+            luarocks make --force titan-0.6.4-1.rockspec
           TITAN_EXPECT_OPENSSL_MODE=system \
             TITAN_PROBE_CACHE_DISABLE=1 \
             "$PREFIX/bin/busted" -o gtest -v spec/rockspec_spec.lua \
@@ -2308,7 +2319,7 @@ jobs:
       - name: Build sanitizer-enabled Titan artifacts
         run: |
           bash spec/support/ci_sanitizer_capture.sh titan-artifacts \
-            luarocks make --force titan-0.6.3-1.rockspec
+            luarocks make --force titan-0.6.4-1.rockspec
           provider="$PREFIX/lib/titan/0.6/titan.so"
           static_archive="${provider%.so}.a"
           runtime_archive="$PREFIX/lib/titan/0.6/libtitan.a"
@@ -2351,7 +2362,7 @@ jobs:
           # The first install owns the immutable failure-diagnostic snapshot.
           # Only this identical reinstall skips taking a second snapshot.
           bash spec/support/ci_sanitizer_capture.sh identical-reinstall \
-            env TITAN_STDLIB_DIAGNOSTIC_SNAPSHOT= luarocks make --force titan-0.6.3-1.rockspec
+            env TITAN_STDLIB_DIAGNOSTIC_SNAPSHOT= luarocks make --force titan-0.6.4-1.rockspec
           cmp "$TITAN_STDLIB_DIAGNOSTIC_SNAPSHOT/provider.so" \
             "$PREFIX/lib/titan/0.6/titan.so"
           log="$RUNNER_TEMP/titan-sanitizer-identical-reinstall.log"

@@ -5,7 +5,8 @@ INST_LUADIR ?= $(TITAN_INSTALL_TREE)/share/lua/5.5
 INST_LIBDIR ?= $(TITAN_INSTALL_TREE)/lib/lua/5.5
 INST_CONFDIR ?= $(TITAN_INSTALL_TREE)/etc
 TITAN_COMPILER_LUA := $(wildcard titan-compiler/*.lua \
-	titan-compiler/checker/*.lua titan-compiler/coder/*.lua c-parser/*.lua)
+	titan-compiler/checker/*.lua titan-compiler/coder/*.lua \
+	titan-compiler/dts/*.lua c-parser/*.lua)
 
 # The including Makefile names the built `titan` Lua support module
 # (TITAN_SUPPORT_MODULE). It is an ordinary native Lua module: LuaRocks
@@ -37,6 +38,7 @@ install-compiler:
 	install -p -m 0755 "$(TITAN_SUPPORT_MODULE)" \
 	  "$(INST_LIBDIR)/$(TITAN_SUPPORT_MODULE_NAME)"; \
 	$(TITANC_INSTALL); \
+	install -p -m 0755 scripts/titan-dts-gen "$(INST_BINDIR)/titan-dts-gen"; \
 	install -p -m 0644 THIRD_PARTY_NOTICES.md "$(INST_CONFDIR)/"
 
 # Files outside LuaRocks' lua/lib/bin deployment stay in the version directory

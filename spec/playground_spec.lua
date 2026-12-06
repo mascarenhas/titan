@@ -310,10 +310,10 @@ describe("playground compiler", function()
         local at = MAIN:find("count()", 1, true) - 1
         local hover = service:hover(project, { path = "main.titan", offset = at + 2 })
         assert.same({ path = "main.titan", from = at, to = at + 5 }, hover.at)
-        assert.equal("count: function (): integer", hover.signature)
+        assert.equal("moons.count(): integer", hover.signature)
         local print_at = MAIN:find("print", 1, true) - 1
         hover = service:hover(project, { path = "main.titan", offset = print_at })
-        assert.equal("print: function (...: value): ()", hover.signature)
+        assert.equal("titan.io.print(...: value): ()", hover.signature)
         assert.truthy(hover.summary)
         local partial = MAIN:gsub("moons%.count%(%)", "moons.co()")
         local caret = partial:find("moons.co", 1, true) + 7
@@ -343,7 +343,7 @@ describe("playground compiler", function()
             message = "mis-cased target label in source 'x.Browser.titan'" } }, misspelled)
         local contributor = project["ink/digit.titan"]
         local hover = service:hover(project, { path = "ink/digit.titan", offset = contributor:find("seven") })
-        assert.equal("seven: function (): integer", hover.signature)
+        assert.equal("ink.seven(): integer", hover.signature)
         assert.is_nil(service:hover(project, { path = "extra.native.titan", offset = 0 }))
         local edited = {}
         for name, contents in pairs(project) do edited[name] = contents end
@@ -388,11 +388,11 @@ describe("playground compiler", function()
             "  if m:describe() == helper() then return 0 end\n  return 1\nend\n"
         local project = { ["main.titan"] = text }
         local declaration = service:hover(project, { path = "main.titan", offset = text:find("describe(): string", 1, true) })
-        assert.equal("describe: main.Moon:describe(): string", declaration.signature)
+        assert.equal("main.Moon:describe(): string", declaration.signature)
         local call = service:hover(project, { path = "main.titan", offset = text:find("describe() ==", 1, true) })
-        assert.equal("describe: function (): string", call.signature)
+        assert.equal("main.Moon:describe(): string", call.signature)
         local named = service:hover(project, { path = "main.titan", offset = text:find("helper() then", 1, true) })
-        assert.equal("helper: function (): string", named.signature)
+        assert.equal("main.helper(): string", named.signature)
         local declared = text:find("helper(): string", 1, true) - 1
         assert.same({ path = "main.titan", from = declared, to = declared + 6 }, named.declaration)
     end)
@@ -1175,6 +1175,655 @@ wasi.start(instance);
             "module 'titan.legacy_entry' lacks an import inventory required for browser threads; rebuild the archive with this compiler",
             1, true), rejected.diagnostics[1].message)
     end)
+
+    it("compiles virtual .d.ts files across check, hover, complete, emit_c, and generate_dts while leaving ordinary no-.d.ts projects untouched", function()
+        local opened, why = open(); if not opened then pending(why); return end
+        local identity = string.rep("0123456789abcdef", 4)
+
+        -- 1. Ordinary no-.d.ts regression across all 5 service operations (W2-D9)
+        local ordinary = { ["main.titan"] = MAIN, ["moons.titan"] = MOONS }
+        assert.same({}, service:check(ordinary))
+        local count_at = MAIN:find("count()", 1, true) - 1
+        local ord_hover = service:hover(ordinary, { path = "main.titan", offset = count_at + 2 })
+        assert.equal("moons.count(): integer", ord_hover.signature)
+        local partial_ord = MAIN:gsub("moons%.count%(%)", "moons.co()")
+        local caret_ord = partial_ord:find("moons.co", 1, true) + 7
+        local ord_comp = service:complete({ ["main.titan"] = partial_ord, ["moons.titan"] = MOONS },
+            { path = "main.titan", offset = caret_ord })
+        assert.equal("count", ord_comp.items[1].label)
+        local ord_emit = service:emit_c(ordinary, identity)
+        assert.same({}, ord_emit.diagnostics)
+        assert.same({ "main.c", "moons.c" }, ord_emit.units)
+        local ord_dts = service:generate_dts(ordinary)
+        assert.same({}, ord_dts.files)
+        assert.same({}, ord_dts.bindings)
+        assert.is_nil(ord_dts.combined_bindings)
+        assert.same({}, ord_dts.imports)
+        assert.same({}, ord_dts.requested_roots)
+        assert.same({}, ord_dts.requested_global_anchors)
+        assert.same({}, ord_dts.diagnostics)
+
+        -- 2. Valid multi-file virtual .d.ts project (dom.d.ts + three.d.ts + main.titan)
+        local DOM_DTS = [[
+interface HTMLElement {}
+interface HTMLCanvasElement extends HTMLElement {
+    width: TitanInt;
+    height: TitanInt;
+}
+interface Document {
+    /**
+     * Create a fresh canvas element.
+     * @titan-rename create_canvas
+     */
+    createElement(tag: "canvas"): HTMLCanvasElement;
+}
+/** @titan-root globalThis.document */
+declare const doc: Document;
+]]
+        local THREE_DTS = [[
+import * as THREE from "three";
+/** @titan-options */
+interface RendererParams {
+    canvas?: HTMLCanvasElement;
+    antialias?: boolean;
+}
+declare namespace THREE {
+    class WebGLRenderer {
+        constructor(params?: RendererParams);
+        /** Resize the WebGL drawing buffer. */
+        setSize(w: TitanInt, h: TitanInt): void;
+    }
+}
+]]
+        local APP_MAIN = [[
+local dom = import "dom"
+local three = import "three"
+
+function main(_: {string}): integer
+  const d = dom.doc()
+  defer d:close()
+  const c = d:create_canvas()
+  defer c:close()
+  const r = three.WebGLRenderer.new(three.RendererParams { canvas = c, antialias = true })
+  defer r:close()
+  r:set_size(640, 400)
+  return 0
+end
+]]
+        local project = {
+            ["dom.d.ts"] = DOM_DTS,
+            ["three.d.ts"] = THREE_DTS,
+            ["main.titan"] = APP_MAIN,
+        }
+        local gen = service:generate_dts(project)
+        assert.same({}, gen.diagnostics)
+        assert.truthy(gen.files["dom.browser.titan"]:find("-- Generated by titan-dts-gen", 1, true))
+        assert.truthy(gen.files["three.browser.titan"]:find("-- Generated by titan-dts-gen", 1, true))
+        assert.truthy(gen.bindings["dom.bindings.mjs"]:find("// Generated by titan-dts-gen", 1, true))
+        assert.truthy(gen.bindings["three.bindings.mjs"]:find("// Generated by titan-dts-gen", 1, true))
+        assert.truthy(gen.combined_bindings and gen.combined_bindings:find("// Generated by titan-dts-gen", 1, true))
+        assert.same({ "three" }, gen.imports)
+        local roots_seen, anchors_seen = {}, {}
+        for _, r in ipairs(gen.requested_roots) do roots_seen[r] = true end
+        for _, a in ipairs(gen.requested_global_anchors) do anchors_seen[a] = true end
+        assert.is_true(roots_seen["globalThis.document"])
+        assert.is_true(anchors_seen["Document"])
+        assert.is_true(anchors_seen["HTMLCanvasElement"])
+
+        -- Tier-1 check passes cleanly
+        assert.same({}, service:check(project))
+
+        -- Hover in main.titan over generated method shows signature + JSDoc summary (and nil declaration span)
+        local size_at = APP_MAIN:find("set_size", 1, true) - 1
+        local h_size = service:hover(project, { path = "main.titan", offset = size_at + 2 })
+        assert.is_table(h_size)
+        assert.matches("set_size", h_size.signature)
+        assert.matches("Resize the WebGL drawing buffer", h_size.summary or "")
+        assert.is_nil(h_size.declaration)
+
+        -- Cursors inside *.d.ts return nil immediately in hover AND complete (before completion.prepare)
+        assert.is_nil(service:hover(project, { path = "dom.d.ts", offset = 0 }))
+        assert.is_nil(service:complete(project, { path = "dom.d.ts", offset = 0 }))
+        assert.is_nil(service:complete(project, { path = "three.d.ts", offset = 20 }))
+        -- W2-C2/W2-C8: validate_project_files runs BEFORE *.d.ts cursor early-return on BOTH hover & complete
+        for _, bad_extra in ipairs({
+            { ["../escape.titan"] = "function x(): integer return 0 end\n" },
+            { ["titan/reserved.titan"] = "function x(): integer return 0 end\n" },
+        }) do
+            local bad_proj = { ["dom.d.ts"] = DOM_DTS }
+            for k, v in pairs(bad_extra) do bad_proj[k] = v end
+            assert.has_error(function() service:hover(bad_proj, { path = "dom.d.ts", offset = 0 }) end)
+            assert.has_error(function() service:complete(bad_proj, { path = "dom.d.ts", offset = 0 }) end)
+        end
+
+        -- Import completion & member completion in main.titan offer generated modules & methods
+        local imp_src = 'local t = import "th"\nfunction main(_: {string}): integer return 0 end\n'
+        local imp_caret = imp_src:find('"th"', 1, true) + 2
+        local imp_comp = service:complete({
+            ["dom.d.ts"] = DOM_DTS, ["three.d.ts"] = THREE_DTS, ["main.titan"] = imp_src,
+        }, { path = "main.titan", offset = imp_caret })
+        assert.is_table(imp_comp)
+        local imp_labels = {}
+        for _, item in ipairs(imp_comp.items) do imp_labels[item.label] = true end
+        assert.is_true(imp_labels["three"])
+        assert.is_true(imp_labels["dom"])
+
+        local mem_src = APP_MAIN:gsub("r:set_size%(640, 400%)", "r:set_")
+        local mem_caret = mem_src:find("r:set_", 1, true) + 5
+        local mem_comp = service:complete({
+            ["dom.d.ts"] = DOM_DTS, ["three.d.ts"] = THREE_DTS, ["main.titan"] = mem_src,
+        }, { path = "main.titan", offset = mem_caret })
+        assert.is_table(mem_comp)
+        local mem_labels = {}
+        for _, item in ipairs(mem_comp.items) do mem_labels[item.label] = true end
+        assert.is_true(mem_labels["set_size"])
+
+        -- emit_c emits C units for main AND generated virtual .browser.titan modules
+        local emitted = service:emit_c(project, identity)
+        assert.same({}, emitted.diagnostics)
+        assert.same({ "dom.c", "main.c", "three.c" }, emitted.units)
+        assert.truthy(emitted.files["dom.c"])
+        assert.truthy(emitted.files["three.c"])
+
+        -- 3. Broken .d.ts & dependent isolation vs unrelated healthy .d.ts
+        local iso_project = {
+            ["dom.d.ts"] = "interface HTMLCanvasElement { bad(x: unknown): void; }\n",
+            ["three.d.ts"] = "interface Renderer { mount(c: HTMLCanvasElement): void; }\n",
+            ["audio.d.ts"] = "/** @titan-nominal */ interface AudioCtx { readonly sampleRate: number; }\n",
+            ["main.titan"] = 'local a = import "audio"\nfunction f(c: a.AudioCtx): float return c:sample_rate() end\n' ..
+                'function main(_: {string}): integer return 0 end\n',
+        }
+        local iso_gen = service:generate_dts(iso_project)
+        assert.is_true(#iso_gen.diagnostics >= 2)
+        assert.is_nil(iso_gen.files["dom.browser.titan"])
+        assert.is_nil(iso_gen.files["three.browser.titan"])
+        assert.is_string(iso_gen.files["audio.browser.titan"])
+
+        local iso_chk = service:check(iso_project)
+        local saw_dom, saw_main_err = false, false
+        for _, d in ipairs(iso_chk) do
+            if d.path == "dom.d.ts" then saw_dom = true end
+            if d.path == "main.titan" then saw_main_err = true end
+        end
+        assert.is_true(saw_dom)
+        assert.is_false(saw_main_err)
+
+        -- emit_c short-circuits when any .d.ts has diagnostics
+        local iso_emit = service:emit_c(iso_project, identity)
+        assert.same({}, iso_emit.units)
+        assert.equal("", iso_emit.entry)
+        assert.is_true(#iso_emit.diagnostics >= 2)
+
+        -- 4. Collisions with user-authored files (flat, target-variant, folder, .bindings.mjs)
+        for _, extra in ipairs({
+            { ["dom.titan"] = "function x(): integer return 1 end\n" },
+            { ["dom.browser.titan"] = "function x(): integer return 1 end\n" },
+            { ["dom/dom.titan"] = "function x(): integer return 1 end\n" },
+            { ["dom.bindings.mjs"] = "export default () => ({});\n" },
+        }) do
+            local col_files = { ["dom.d.ts"] = DOM_DTS, ["main.titan"] = "function main(_: {string}): integer return 0 end\n" }
+            for k, v in pairs(extra) do col_files[k] = v end
+            local col_gen = service:generate_dts(col_files)
+            assert.is_true(#col_gen.diagnostics > 0)
+            local col_emit = service:emit_c(col_files, identity)
+            assert.same({}, col_emit.units)
+            assert.is_true(#col_emit.diagnostics > 0)
+        end
+
+        -- 5. Adversarial deep nesting stays safe under browser Lua call limits
+        local deep_dts = "type Deep = " .. string.rep("(", 72) .. "number" .. string.rep(")", 72) .. ";\n"
+        local deep_gen = service:generate_dts({ ["deep.d.ts"] = deep_dts })
+        assert.is_true(#deep_gen.diagnostics >= 1)
+        assert.equal("deep.d.ts", deep_gen.diagnostics[1].path)
+
+        -- 5b. W2-C12 & W2-C4: Malformed symbol (resolve_decl_name failure), conflicting @titan-module namespace,
+        -- and unsupported singleton literal / null / Promise<Promise<number>> return sinks alongside healthy .d.ts
+        -- return located errors + healthy module with ZERO Lua crash
+        local c12_project = {
+            ["bad_sym.d.ts"] = "/** @titan-rename 123bad */\ninterface BadName { x: number; }\n" ..
+                "/** @titan-sync */\ntype BadCb = (a: BadName) => void;\n",
+            ["bad_ns.d.ts"] = 'import * as M from "pkg-a";\n/** @titan-module pkg-b */\n' ..
+                "declare namespace M {\n  class Item { ping(): void; }\n  function make(): Item;\n}\n",
+            ["bad_ret.d.ts"] = 'declare function status(): "ok";\n' ..
+                '/** @titan-nominal */ interface S { tag(): "ok"; none(): null; deep(): Promise<Promise<number>>; }\n',
+            ["healthy.d.ts"] = "/** @titan-nominal */ interface OkSvc { readonly ready: boolean; }\n",
+            ["main.titan"] = 'local h = import "healthy"\nfunction ok(s: h.OkSvc): boolean return s:ready() end\n' ..
+                "function main(_: {string}): integer return 0 end\n",
+        }
+        local c12_gen = service:generate_dts(c12_project)
+        assert.is_table(c12_gen)
+        assert.is_nil(c12_gen.files["bad_sym.browser.titan"])
+        assert.is_nil(c12_gen.files["bad_ns.browser.titan"])
+        assert.is_nil(c12_gen.files["bad_ret.browser.titan"])
+        assert.is_string(c12_gen.files["healthy.browser.titan"])
+        local saw_bad_sym, saw_bad_ns, saw_bad_ret = false, false, false
+        for _, d in ipairs(c12_gen.diagnostics) do
+            if d.path == "bad_sym.d.ts" then saw_bad_sym = true end
+            if d.path == "bad_ns.d.ts" then saw_bad_ns = true end
+            if d.path == "bad_ret.d.ts" then saw_bad_ret = true end
+        end
+        assert.is_true(saw_bad_sym, "expected located diagnostic for bad_sym.d.ts")
+        assert.is_true(saw_bad_ns, "expected located diagnostic for bad_ns.d.ts")
+        assert.is_true(saw_bad_ret, "expected located diagnostic for bad_ret.d.ts")
+        local c12_chk = service:check(c12_project)
+        assert.is_true(#c12_chk >= 3)
+        -- 6. Compiler dts Lua footprint stays bounded (and optional titanc.wasm asset check if staged)
+        local total_dts_bytes = 0
+        for _, rel in ipairs({
+            "titan-compiler/dts.lua",
+            "titan-compiler/dts/lexer.lua",
+            "titan-compiler/dts/parser.lua",
+            "titan-compiler/dts/jsdoc.lua",
+            "titan-compiler/dts/naming.lua",
+            "titan-compiler/dts/lower.lua",
+            "titan-compiler/dts/emit_titan.lua",
+            "titan-compiler/dts/emit_js.lua",
+        }) do
+            local st = strategy:stat(rel)
+            if st then total_dts_bytes = total_dts_bytes + st.size end
+        end
+        assert.is_true(total_dts_bytes < 768 * 1024,
+            "dts compiler raw Lua footprint unexpectedly large: " .. tostring(total_dts_bytes))
+        local bundle_dir = os.getenv("TITAN_PLAYGROUND_BUNDLE")
+        if bundle_dir and bundle_dir ~= "" then
+            local wasm_stat = strategy:stat(path.join(bundle_dir, "titanc.wasm"))
+            if wasm_stat then
+                assert.is_true(wasm_stat.size < 25 * 1024 * 1024,
+                    "titanc.wasm exceeds 25 MiB bundle cap: " .. tostring(wasm_stat.size))
+            end
+        end
+    end)
+
+    it("returns rich named-param hover signatures, aggregate/module sections, TypeQualName hover, and nested .d.ts origin provenance", function()
+        local opened, why = open(); if not opened then pending(why); return end
+        local NESTED_DTS = [[
+/** A 3D scene node. */
+class Node3D {
+    constructor(label: string);
+    /**
+     * @titan-path call rotation.set
+     * @titan-rename set_rotation
+     */
+    setRotation(x: number, y: number, z: number): void;
+    readonly rotation: Vec3;
+}
+interface Vec3 {
+    set(x: number, y: number, z: number): void;
+}
+]]
+        local MAIN_SRC = [[
+local g = import "gfx.scene"
+
+local function orient(node: g.Node3D): ()
+    node:set_rotation(1.0, 2.0, 3.0)
+end
+
+function main(_args: {string}): integer
+    const n = g.Node3D("probe")
+    defer n:close()
+    orient(n)
+    return 0
+end
+]]
+        local project = { ["gfx/scene.d.ts"] = NESTED_DTS, ["main.titan"] = MAIN_SRC }
+        assert.same({}, service:check(project))
+
+        -- 1. Method hover carries named parameters, @titan-path provenance prose, and nested origin path (with @dts_origin stripped from tags).
+        local rot_at = MAIN_SRC:find("set_rotation(", 1, true) - 1
+        local h_rot = service:hover(project, { path = "main.titan", offset = rot_at + 2 })
+        assert.is_table(h_rot)
+        assert.equal("gfx.scene.Node3D:set_rotation(x: float, y: float, z: float): ()", h_rot.signature)
+        assert.truthy(h_rot.summary and h_rot.summary:find("Node3D#setRotation(x: number, y: number, z: number): void", 1, true))
+        assert.truthy(h_rot.summary:find("gfx/scene.d.ts:8", 1, true))
+        assert.truthy(h_rot.summary:find("rotation.set", 1, true))
+        assert.truthy(h_rot.summary:find("@titan-path", 1, true))
+        assert.same({ path = "gfx/scene.d.ts", line = 8, col = 5, end_col = 16 }, h_rot.origin)
+        for _, tag in ipairs(h_rot.tags or {}) do
+            assert.not_equal("dts_origin", tag.name)
+        end
+
+        -- 2. Qualified type annotation (`node: g.Node3D`) hovers the record with Functions (`new` first) + Methods sections and nested origin.
+        local type_at = MAIN_SRC:find("g.Node3D", 1, true) - 1
+        local h_type = service:hover(project, { path = "main.titan", offset = type_at + 3 })
+        assert.is_table(h_type)
+        assert.equal("record gfx.scene.Node3D", h_type.signature)
+        assert.equal("A 3D scene node.", h_type.summary)
+        assert.same({ path = "gfx/scene.d.ts", line = 2, col = 7, end_col = 13 }, h_type.origin)
+        local by_head = {}
+        for _, sec in ipairs(h_type.sections or {}) do by_head[sec.heading] = sec.lines end
+        assert.is_table(by_head.Functions)
+        assert.equal("gfx.scene.Node3D.new(label: string): gfx.scene.Node3D", by_head.Functions[1])
+        assert.is_table(by_head.Methods)
+        local saw_rot = false
+        for _, line in ipairs(by_head.Methods) do
+            if line == "gfx.scene.Node3D:set_rotation(x: float, y: float, z: float): ()" then saw_rot = true end
+        end
+        assert.is_true(saw_rot)
+
+        -- 3. Module qualifier (`g` in `g.Node3D`) hovers `module gfx.scene` with `Members` section.
+        local h_mod = service:hover(project, { path = "main.titan", offset = type_at })
+        assert.is_table(h_mod)
+        assert.equal("module gfx.scene", h_mod.signature)
+        assert.is_table(h_mod.sections)
+        assert.equal("Members", h_mod.sections[1].heading)
+    end)
+
+    it("invalidates incremental module_cache and snapshot_cache across .titan/.d.ts edits, errors, file churn, and keeps emit_c isolated", function()
+        local opened, why = open(); if not opened then pending(why); return end
+        local identity = string.rep("a", 64)
+        local BASE_DTS = [[
+interface Calc {
+    scale(x: number): number;
+}
+/** @titan-root roots.calc */
+declare const calc: Calc;
+]]
+        local LIB_OK = [[
+local api = import "api"
+function run_calc(v: float): float
+    const c = api.calc()
+    defer c:close()
+    return c:scale(v)
+end
+]]
+        local MAIN_OK = [[
+local lib = import "lib"
+function main(_args: {string}): integer
+    if lib.run_calc(2.0) > 0.0 then return 0 end
+    return 1
+end
+]]
+        local project = { ["api.d.ts"] = BASE_DTS, ["lib.titan"] = LIB_OK, ["main.titan"] = MAIN_OK }
+        assert.same({}, service:check(project))
+        -- Identical re-check hits snapshot_cache and returns independent copy.
+        local cached_diag = service:check(project)
+        assert.same({}, cached_diag)
+        cached_diag[1] = { message = "mutated", severity = "error" }
+        assert.same({}, service:check(project))
+
+        -- Edit leaf main.titan: api & lib reuse module_cache, hover reflects new symbol immediately.
+        local edited_main = {
+            ["api.d.ts"] = BASE_DTS,
+            ["lib.titan"] = LIB_OK,
+            ["main.titan"] = MAIN_OK .. "\nlocal function extra_probe(k: integer): integer\n  return k + 1\nend\n",
+        }
+        assert.same({}, service:check(edited_main))
+        local ep_at = edited_main["main.titan"]:find("extra_probe(", 1, true) - 1
+        local h_ep = service:hover(edited_main, { path = "main.titan", offset = ep_at + 2 })
+        assert.is_table(h_ep)
+        assert.equal("main.extra_probe(k: integer): integer", h_ep.signature)
+
+        -- Edit api.d.ts so scale takes 2 args: transitive invalidation MUST flag lib.titan!
+        local broken_dts = {
+            ["api.d.ts"] = BASE_DTS:gsub("scale%(x: number%)", "scale(x: number, y: number)"),
+            ["lib.titan"] = LIB_OK,
+            ["main.titan"] = MAIN_OK,
+        }
+        local dts_change_diags = service:check(broken_dts)
+        assert.is_true(#dts_change_diags > 0)
+        assert.equal("lib.titan", dts_change_diags[1].path)
+
+        -- Introduce .d.ts syntax/semantic error, verify diagnostic, then recover cleanly.
+        local bad_dts = {
+            ["api.d.ts"] = "interface Broken {\n    fn(): unknown_bad_type;\n}\n",
+            ["lib.titan"] = LIB_OK,
+            ["main.titan"] = MAIN_OK,
+        }
+        local bad_diags = service:check(bad_dts)
+        assert.is_true(#bad_diags > 0)
+        assert.equal("api.d.ts", bad_diags[1].path)
+        assert.same({}, service:check(project))
+
+        -- Delete lib.titan -> main.titan fails; restore -> clean; emit_c remains completely isolated from analysis_only cache.
+        local missing_lib = { ["api.d.ts"] = BASE_DTS, ["main.titan"] = MAIN_OK }
+        assert.is_true(#service:check(missing_lib) > 0)
+        assert.same({}, service:check(project))
+        local emitted = service:emit_c(project, identity)
+        assert.same({}, emitted.diagnostics)
+        assert.same({ "api.c", "lib.c", "main.c" }, emitted.units)
+    end)
+
+    it("invalidates stale dependents when hover/complete runs on an edited dependency before check (PG-1)", function()
+        local opened, why = open(); if not opened then pending(why); return end
+        -- Reverse alphabetical order too (`a_main` importing `z_lib`) so module-cache
+        -- publication order cannot accidentally hide dependency version mismatches.
+        local Z_LIB_INT = "function answer(): integer\n  return 42\nend\n"
+        local Z_LIB_STR = "function answer(): string\n  return \"nope\"\nend\n"
+        local A_MAIN = [[
+local z = import "z_lib"
+function main(_args: {string}): integer
+    return z.answer()
+end
+]]
+        local v1 = { ["z_lib.titan"] = Z_LIB_INT, ["a_main.titan"] = A_MAIN }
+        assert.same({}, service:check(v1))
+
+        -- Edit z_lib.answer from integer -> string (z_lib itself stays valid), then hover AND complete
+        -- inside z_lib BEFORE calling check on v2!
+        local v2 = { ["z_lib.titan"] = Z_LIB_STR, ["a_main.titan"] = A_MAIN }
+        local ans_at = Z_LIB_STR:find("answer(", 1, true) - 1
+        local h = service:hover(v2, { path = "z_lib.titan", offset = ans_at + 2 })
+        assert.is_table(h)
+        assert.equal("z_lib.answer(): string", h.signature)
+        service:complete(v2, { path = "z_lib.titan", offset = #Z_LIB_STR })
+
+        -- Now check(v2) MUST re-check a_main and report the type error!
+        local diags = service:check(v2)
+        assert.is_true(#diags > 0, "expected stale dependent a_main.titan to fail check after hover-before-check")
+        assert.equal("a_main.titan", diags[1].path)
+    end)
+
+    it("renders union unit, positional, named, and local variant payloads accurately in hover (PG-3)", function()
+        local opened, why = open(); if not opened then pending(why); return end
+        local UNION_SRC = [[
+--- Structured log event.
+union LogEvent
+    Idle()
+    Code(integer)
+    Write(text: string, count: integer)
+    local Secret(token: string)
+end
+
+local function consume(ev: LogEvent): integer
+    case ev
+    when Idle() then return 0
+    when Code(v) then return v
+    when Write(_t, n) then return n
+    when Secret(_s) then return 1
+    end
+end
+
+function main(_args: {string}): integer
+    return consume(LogEvent.Idle())
+end
+]]
+        local OTHER_SRC = [[
+local u = import "events"
+local function inspect_pub(ev: u.LogEvent): ()
+end
+function main(_args: {string}): integer
+    inspect_pub(u.LogEvent.Idle())
+    return 0
+end
+]]
+        local project = { ["events.titan"] = UNION_SRC, ["main.titan"] = OTHER_SRC }
+        assert.same({}, service:check(project))
+
+        -- Inside declaring module: includes `local Secret(token: string)`.
+        local local_at = UNION_SRC:find("ev: LogEvent", 1, true) + 4
+        local h_local = service:hover(project, { path = "events.titan", offset = local_at })
+        assert.is_table(h_local)
+        assert.equal("union events.LogEvent", h_local.signature)
+        local by_head = {}
+        for _, sec in ipairs(h_local.sections or {}) do by_head[sec.heading] = sec.lines end
+        assert.same({
+            "Idle()",
+            "Code(value: integer)",
+            "Write(text: string, count: integer)",
+            "local Secret(token: string)",
+        }, by_head.Variants)
+
+        -- From external module (`main.titan`): omits `local Secret`, preserves payloads!
+        local ext_at = OTHER_SRC:find("u.LogEvent", 1, true) + 3
+        local h_ext = service:hover(project, { path = "main.titan", offset = ext_at })
+        assert.is_table(h_ext)
+        local ext_by_head = {}
+        for _, sec in ipairs(h_ext.sections or {}) do ext_by_head[sec.heading] = sec.lines end
+        assert.same({
+            "Idle()",
+            "Code(value: integer)",
+            "Write(text: string, count: integer)",
+        }, ext_by_head.Variants)
+    end)
+
+    it("surfaces accurate hover docs for imported/inferred/explicit roots and documented options fields (PG-8)", function()
+        local opened, why = open(); if not opened then pending(why); return end
+        local DTS_SRC = [[
+import * as THREE from "three";
+/** @titan-options */
+interface Cfg {
+    /**
+     * Enable shadows.
+     * Uses soft PCF filtering.
+     */
+    shadows?: boolean;
+}
+interface Stage {
+    ping(): void;
+}
+/** @titan-root globalThis.appStage */
+declare const explicitRoot: Stage;
+/** @titan-root THREE.Scene */
+declare const importRoot: Stage;
+declare const inferredRoot: Stage;
+]]
+        local MAIN_SRC = [[
+local api = import "api"
+function main(_args: {string}): integer
+    const c: api.Cfg = { shadows = true }
+    const _s = c.shadows
+    const a = api.explicit_root()
+    defer a:close()
+    const b = api.import_root()
+    defer b:close()
+    const d = api.inferred_root()
+    defer d:close()
+    return 0
+end
+]]
+        local project = { ["api.d.ts"] = DTS_SRC, ["main.titan"] = MAIN_SRC }
+        assert.same({}, service:check(project))
+
+        local h_exp = service:hover(project, { path = "main.titan", offset = MAIN_SRC:find("explicit_root(", 1, true) + 1 })
+        assert.is_table(h_exp)
+        assert.truthy(h_exp.summary:find("reads root `globalThis.appStage` via `@titan-root`", 1, true))
+
+        local h_imp = service:hover(project, { path = "main.titan", offset = MAIN_SRC:find("import_root(", 1, true) + 1 })
+        assert.is_table(h_imp)
+        assert.truthy(h_imp.summary:find("reads root `three#Scene` via `@titan-root`", 1, true))
+
+        local h_inf = service:hover(project, { path = "main.titan", offset = MAIN_SRC:find("inferred_root(", 1, true) + 1 })
+        assert.is_table(h_inf)
+        assert.truthy(h_inf.summary:find("reads root `roots.inferredRoot`.", 1, true))
+        assert.is_nil(h_inf.summary:find("@titan-root", 1, true))
+
+        local h_field = service:hover(project, { path = "main.titan", offset = MAIN_SRC:find("c.shadows", 1, true) + 3 })
+        assert.is_table(h_field)
+        assert.equal("Enable shadows.", h_field.summary)
+        assert.truthy(h_field.description:find("Uses soft PCF filtering.", 1, true))
+        assert.truthy(h_field.description:find("Corresponds to `Cfg#shadows?: boolean` from `api.d.ts:8`.", 1, true))
+        assert.same({ path = "api.d.ts", line = 8, col = 5, end_col = 12 }, h_field.origin)
+    end)
+
+    it("renders module members, generic types/functions, interfaces, variadics, and warm cached hovers", function()
+        local opened, why = open(); if not opened then pending(why); return end
+        local LIB_SRC = [[
+--- Reusable library module.
+-- Holds records, unions, interfaces, aliases, constants, and generic helpers.
+
+--- Generic box container.
+record Box<|T|>
+    item: T
+end
+
+function Box.make(item: T): Box<|T|>
+    return { item = item }
+end
+
+--- Printable interface.
+interface Printable
+    label: string
+    function format(prefix: string): string
+end
+
+--- Result union.
+union Outcome<|T|>
+    Ok(T)
+    Err(msg: string)
+end
+
+type Label = string
+
+const VERSION: integer = 7
+
+function pick<|T|>(first: T, ...: T): (T, ...: T)
+    return first
+end
+]]
+        local MAIN_SRC = [[
+local lib = import "lib"
+
+local function use_all(p: lib.Printable, b: lib.Box<|integer|>, o: lib.Outcome<|integer|>): string
+    local v = lib.pick<|integer|>(b.item, lib.VERSION)
+    local _ = o
+    return p:format(lib.Box<|string|>.make("x").item) .. tostring(v)
+end
+
+function main(_args: {string}): integer
+    local _ = use_all
+    return 0
+end
+]]
+        -- Use string.format instead of tostring so the module checks cleanly with 0 diagnostics.
+        MAIN_SRC = MAIN_SRC:gsub('local lib = import "lib"', 'local lib = import "lib"\nlocal strings = import "string"')
+            :gsub("tostring%(v%)", 'strings.format("%%%%d", v)')
+        local project = { ["lib.titan"] = LIB_SRC, ["main.titan"] = MAIN_SRC }
+        assert.same({}, service:check(project))
+
+        -- 1. Module identifier hover lists record, union, interface, alias, const, and generic function.
+        local h_mod = service:hover(project, { path = "main.titan", offset = MAIN_SRC:find("lib.pick", 1, true) + 1 })
+        assert.is_table(h_mod)
+        assert.equal("module lib", h_mod.signature)
+        assert.is_table(h_mod.sections)
+        assert.equal("Members", h_mod.sections[1].heading)
+        local mod_text = table.concat(h_mod.sections[1].lines, "\n")
+        assert.truthy(mod_text:find("record Box<|T|>", 1, true), mod_text)
+        assert.truthy(mod_text:find("union Outcome<|T|>", 1, true), mod_text)
+        assert.truthy(mod_text:find("interface Printable", 1, true), mod_text)
+        assert.truthy(mod_text:find("const VERSION: integer", 1, true), mod_text)
+        assert.truthy(mod_text:find("lib.pick<|T|>(", 1, true), mod_text)
+
+        -- 2. Interface hover lists Fields + Methods.
+        local h_iface = service:hover(project, { path = "main.titan", offset = MAIN_SRC:find("lib.Printable", 1, true) + 5 })
+        assert.is_table(h_iface)
+        assert.equal("interface lib.Printable", h_iface.signature)
+        local iface_heads = {}
+        for _, sec in ipairs(h_iface.sections or {}) do iface_heads[sec.heading] = sec.lines end
+        assert.is_table(iface_heads.Fields)
+        assert.is_table(iface_heads.Methods)
+
+        -- 3. Generic variadic / flexible-return function hover & local declaration hover.
+        local h_pick = service:hover(project, { path = "lib.titan", offset = LIB_SRC:find("function pick", 1, true) + 10 })
+        assert.is_table(h_pick)
+        assert.truthy(h_pick.signature:find("pick<|T|>(", 1, true), h_pick.signature)
+        assert.truthy(h_pick.signature:find("...: T", 1, true), h_pick.signature)
+
+        -- 4. Second hover on an unchanged module hits warm cache cleanly and exercises snapshot reuse.
+        local h_warm = service:hover(project, { path = "main.titan", offset = MAIN_SRC:find("p:format", 1, true) + 3 })
+        assert.is_table(h_warm)
+        assert.truthy(h_warm.signature:find("format(prefix: string): string", 1, true), h_warm.signature)
+    end)
+
 end)
 
 -- The titanc.wasm request handler over a stand-in service: framing, JSON
@@ -1201,7 +1850,7 @@ describe("playground wire protocol", function()
         end)
         local calls, results = {}, {}
         local service = {}
-        for _, name in ipairs({ "check", "hover", "complete", "emit_c" }) do
+        for _, name in ipairs({ "check", "hover", "complete", "emit_c", "generate_dts" }) do
             service[name] = function(_, ...)
                 calls[name] = table.pack(...)
                 local result = results[name]
@@ -1256,6 +1905,40 @@ describe("playground wire protocol", function()
         assert.same({ "ok", '{"diagnostics":[],"entry":"","files":{"main.c":"int x;"},"units":[]}' },
             reply("emit_c", string.rep("a", 64), "main.titan", "x"))
         assert.equal(string.rep("a", 64), calls.emit_c[2])
+
+        results.generate_dts = {
+            files = {},
+            bindings = {},
+            imports = {},
+            requested_roots = {},
+            requested_global_anchors = {},
+            diagnostics = {},
+        }
+        local empty_dts_reply = reply("generate_dts", "main.titan", "x")
+        assert.equal("ok", empty_dts_reply[1])
+        assert.matches('"bindings":{}', empty_dts_reply[2], 1, true)
+        assert.matches('"diagnostics":%[%]', empty_dts_reply[2])
+        assert.matches('"files":{}', empty_dts_reply[2], 1, true)
+        assert.matches('"imports":%[%]', empty_dts_reply[2])
+        assert.matches('"requested_global_anchors":%[%]', empty_dts_reply[2])
+        assert.matches('"requested_roots":%[%]', empty_dts_reply[2])
+        assert.same({ ["main.titan"] = "x" }, calls.generate_dts[1])
+
+        results.generate_dts = {
+            files = { ["dom.browser.titan"] = "-- gen" },
+            bindings = { ["dom.bindings.mjs"] = "// gen" },
+            combined_bindings = "// combined",
+            imports = { "three" },
+            requested_roots = { "globalThis.document" },
+            requested_global_anchors = { "Document" },
+            diagnostics = {},
+        }
+        assert.same({ "ok",
+            '{"bindings":{"dom.bindings.mjs":"// gen"},"combined_bindings":"// combined","diagnostics":[],' ..
+            '"files":{"dom.browser.titan":"-- gen"},"imports":["three"],' ..
+            '"requested_global_anchors":["Document"],"requested_roots":["globalThis.document"]}' },
+            reply("generate_dts", "dom.d.ts", "y"))
+        assert.same({ "error", "malformed project files" }, reply("generate_dts", "dom.d.ts"))
 
         assert.same({ "error", "not a linked image" }, reply("prepare_trace", "linked"))
         assert.same({ "linked", n = 1 }, calls.prepare_trace)

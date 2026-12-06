@@ -1,0 +1,2308 @@
+-- Wave 1 browser primitives test owner (Issue #468 §§3.1-3.6).
+-- Driven by spec/fixtures/browser_bridge/primitives.mjs across closed-by-default,
+-- manifested reflection, legacy unmanifested, dispose/poison, WebGL, and
+-- web-shaped Node vm instances.
+local async = import "async"
+local browser = import "browser"
+local coroutine = import "coroutine"
+local gc = import "gc"
+local string = import "string"
+local test = import "test"
+local timer = import "timer"
+local _ = import "browser.independent"
+foreign import "stdlib.h"
+foreign import "string.h"
+foreign import "titan/browser.h"
+foreign import "titan/ffi.h"
+foreign import "native.h"
+foreign import "heap.h"
+
+local type Value = browser.BrowserValue
+local type Callable = function (...: Value): Value
+local type Handle = browser.BrowserHandle
+local type Options = browser.BrowserOptions
+local type Scope = browser.HandleScope
+
+local function publish(name: string, callback: Callable)
+  const target = browser.binding("publish")
+  defer target:close()
+  target:call(Value.is_string(name), Value.is_callable(callback))
+end
+
+local function expect_boolean(item: Value): boolean
+  case item
+  when is_boolean(flag) then return flag
+  end
+  raise "expected BrowserValue.is_boolean"
+end
+
+local function expect_integer(item: Value): integer
+  case item
+  when is_integer(number) then return number
+  end
+  raise "expected BrowserValue.is_integer"
+end
+
+local function expect_float(item: Value): float
+  case item
+  when is_float(number) then return number
+  end
+  raise "expected BrowserValue.is_float"
+end
+
+local function expect_string(item: Value): string
+  case item
+  when is_string(text) then return text
+  end
+  raise "expected BrowserValue.is_string"
+end
+
+local function expect_handle(item: Value): Handle
+  case item
+  when is_handle(handle) then return handle
+  end
+  raise "expected BrowserValue.is_handle"
+end
+
+local function expect_browser_error(fn: function (): (), needle: string?, label: string)
+  local caught = false
+  do
+    fn()
+  catch
+    caught = true
+    test.assert(error is browser.BrowserError, label .. ": expected BrowserError")
+    const failure: browser.BrowserError = error
+    defer failure:close()
+    if needle ~= nil then
+      test.assert(string.find(failure.message, needle, 1, true) ~= nil,
+        label .. ": unexpected message: " .. failure.message)
+    end
+  end
+  test.assert(caught, label .. ": expected BrowserError but succeeded")
+end
+
+local function expect_any_error(fn: function (): (), needle: string?, label: string)
+  local caught = false
+  do
+    fn()
+  catch
+    caught = true
+    if error is browser.BrowserError then
+      const failure: browser.BrowserError = error
+      defer failure:close()
+      if needle ~= nil then
+        test.assert(string.find(failure.message, needle, 1, true) ~= nil,
+          label .. ": unexpected BrowserError: " .. failure.message)
+      end
+    elseif needle ~= nil then
+      const text = error is string and (error as string) or ""
+      test.assert(string.find(text, needle, 1, true) ~= nil,
+        label .. ": unexpected error: " .. text)
+    end
+  end
+  test.assert(caught, label .. ": expected error but succeeded")
+end
+
+local function force_memory_grow(min_mb: integer)
+  const before = ffi.titan_test_heap_size()
+  local p1: foreign *void = nil
+  local p2: foreign *void = nil
+  local p3: foreign *void = nil
+  local p4: foreign *void = nil
+  local p5: foreign *void = nil
+  defer do
+    if p5 ~= nil then ffi.free(p5) end
+    if p4 ~= nil then ffi.free(p4) end
+    if p3 ~= nil then ffi.free(p3) end
+    if p2 ~= nil then ffi.free(p2) end
+    if p1 ~= nil then ffi.free(p1) end
+  end
+  local chunk_mb = min_mb > 0 and min_mb or 1
+  local after = before
+  for step = 1, 5 do
+    const bytes: foreign size_t = (chunk_mb * 1024 * 1024) as foreign size_t
+    const ptr = ffi.malloc(bytes)
+    test.assert(ptr ~= nil, "failed to allocate memory.grow probe")
+    ffi.memset(ptr, 0x5a, bytes)
+    if step == 1 then p1 = ptr
+    elseif step == 2 then p2 = ptr
+    elseif step == 3 then p3 = ptr
+    elseif step == 4 then p4 = ptr
+    else p5 = ptr end
+    after = ffi.titan_test_heap_size()
+    if after > before then break end
+    chunk_mb = chunk_mb * 2
+  end
+  test.assert(after > before,
+    "expected strict wasm memory.grow (after=" .. (after as integer) .. " <= before=" .. (before as integer) .. ")")
+end
+
+local function dispose_raw_response(response: foreign *titan_browser_response)
+  if response.message ~= nil then
+    ffi.free(ffi.lmacro_unconst(response.message))
+    response.message = nil
+  end
+  if response.value.kind == ffi.TITAN_BROWSER_STRING or
+     response.value.kind == ffi.TITAN_BROWSER_BYTES then
+    if response.value.bytes ~= nil then
+      ffi.free(ffi.lmacro_unconst(response.value.bytes))
+      response.value.bytes = nil
+    end
+  elseif (response.value.kind == ffi.TITAN_BROWSER_HANDLE or
+          response.value.kind == ffi.TITAN_BROWSER_REQUEST) and
+         response.value.slot ~= 0 then
+    ffi.titan_browser_host_release(response.value.state, response.value.slot, response.value.generation)
+    response.value.slot = 0
+  end
+  if response.thrown_slot ~= 0 then
+    ffi.titan_browser_host_release(response.state, response.thrown_slot, response.thrown_generation)
+    response.thrown_slot = 0
+  end
+end
+
+-- ============================================================================
+-- Pure Titan unit cases (executed via titan.test during instance.run)
+-- ============================================================================
+
+function test_safe_int_roundtrip_and_bounds(_: test.Context)
+  const max_safe = 9007199254740991
+  const min_safe = -9007199254740991
+  test.assert(Value.safe_int(0):as_safe_int() == 0, "safe_int(0)")
+  test.assert(Value.safe_int(-1):as_safe_int() == -1, "safe_int(-1)")
+  test.assert(Value.safe_int(max_safe):as_safe_int() == max_safe, "safe_int(2^53-1)")
+  test.assert(Value.safe_int(min_safe):as_safe_int() == min_safe, "safe_int(-(2^53-1))")
+  test.assert(Value.is_integer(max_safe):as_safe_int() == max_safe, "is_integer(2^53-1)")
+  test.assert(Value.is_integer(min_safe):as_safe_int() == min_safe, "is_integer(-(2^53-1))")
+  test.assert(Value.is_float(-0.0):as_safe_int() == 0, "as_safe_int(-0.0)")
+  test.assert(Value.is_float(42.0):as_safe_int() == 42, "as_safe_int(42.0)")
+  -- Out-of-range and non-integral values
+  test.assert(Value.is_integer(max_safe + 1):as_safe_int() == nil, "2^53 integer rejected")
+  test.assert(Value.is_integer(min_safe - 1):as_safe_int() == nil, "-2^53 integer rejected")
+  test.assert(Value.is_float(9007199254740992.0):as_safe_int() == nil, "2^53 float rejected")
+  test.assert(Value.is_float(-9007199254740992.0):as_safe_int() == nil, "-2^53 float rejected")
+  test.assert(Value.is_float(0.0 / 0.0):as_safe_int() == nil, "NaN rejected")
+  test.assert(Value.is_float(1.0 / 0.0):as_safe_int() == nil, "+Inf rejected")
+  test.assert(Value.is_float(-1.0 / 0.0):as_safe_int() == nil, "-Inf rejected")
+  test.assert(Value.is_float(1.5):as_safe_int() == nil, "1.5 rejected")
+  test.assert(Value.is_float(-0.5):as_safe_int() == nil, "-0.5 rejected")
+  test.assert(Value.is_string("123"):as_safe_int() == nil, "string rejected")
+  test.assert(Value.is_boolean(true):as_safe_int() == nil, "boolean rejected")
+  test.assert(Value.is_nil():as_safe_int() == nil, "nil rejected")
+  expect_any_error(function () Value.safe_int(max_safe + 1) end, nil, "safe_int(2^53)")
+  expect_any_error(function () Value.safe_int(min_safe - 1) end, nil, "safe_int(-2^53)")
+  expect_any_error(function () Value.safe_int(0x7fffffffffffffff) end, nil, "safe_int(INT64_MAX)")
+  expect_any_error(function () Value.safe_int(0x8000000000000000) end, nil, "safe_int(INT64_MIN)")
+end
+
+function test_browser_options_builder_rules(_: test.Context)
+  const bag = Options()
+  test.assert(bag:len() == 0, "empty bag len")
+  bag:set_boolean("b", false)
+     :set_integer("i", 0)
+     :set_safe_int("s", 9007199254740991)
+     :set_float("f", 0.0)
+     :set_string("str", "")
+     :set_bytes("bin", "ab")
+     :set_null("n")
+     :set_opt_boolean("ob_nil", nil)
+     :set_opt_integer("oi_nil", nil)
+     :set_opt_safe_int("os_nil", nil)
+     :set_opt_float("of_nil", nil)
+     :set_opt_string("ostr_nil", nil)
+     :set_opt_bytes("obin_nil", nil)
+     :set_opt_handle("oh_nil", nil)
+     :set_opt_options("oopt_nil", nil)
+  test.assert(bag:len() == 7, "set_opt_*(nil) omitted cleanly")
+
+  -- Failed inserts must leave bag intact for subsequent valid inserts (W1-D9).
+  expect_any_error(function () bag:set_string("str", "dup") end, nil, "duplicate key")
+  expect_any_error(function () bag:set_string("__proto__", "bad") end, nil, "__proto__ key")
+  expect_any_error(function () bag:set_string("\255", "bad") end, nil, "invalid UTF-8 key")
+  -- 257-byte UTF-8 key (> 256 UTF-8 bytes)
+  const long_ascii = string.rep("k", 257)
+  expect_any_error(function () bag:set_string(long_ascii, "bad") end, nil, "257-byte ASCII key")
+  -- Multi-byte UTF-8: 86 * 3 = 258 UTF-8 bytes (<= 256 UTF-16 code units!)
+  const multibyte_over = string.rep("\226\130\172", 86)
+  expect_any_error(function () bag:set_string(multibyte_over, "bad") end, nil, "258-byte multi-byte UTF-8 key")
+  -- Callables disallowed in options bags
+  const cb: Callable = function (...: Value): Value return Value.is_nil() end
+  expect_any_error(function () bag:set("fn", Value.is_callable(cb)) end, nil, "callable in options")
+  const sync_cb = browser.sync_callback(cb)
+  defer sync_cb:close()
+  expect_any_error(function () bag:set("sfn", Value.is_sync_callable(sync_cb)) end, nil, "sync_callable in options")
+  -- Self-nesting rejected
+  expect_any_error(function () bag:set_options("self", bag) end, nil, "self-nesting options")
+  -- Depth-3 rejected
+  const leaf = Options():set_boolean("ok", true)
+  const mid = Options():set_options("leaf", leaf)
+  expect_any_error(function () bag:set_options("mid", mid) end, nil, "depth-3 options")
+  -- Bag still intact after all failures:
+  test.assert(bag:len() == 7, "bag len unchanged after failed inserts")
+  bag:set_string("after_err", "ok")
+  test.assert(bag:len() == 8, "bag reusable after failed inserts")
+
+  -- 64-pair total cap (including nested pairs)
+  const big = Options()
+  for idx = 1, 64 do
+    big:set_integer("k" .. idx, idx)
+  end
+  test.assert(big:len() == 64, "64 flat pairs ok")
+  expect_any_error(function () big:set_integer("k65", 65) end, nil, "65th flat pair rejected")
+  test.assert(big:len() == 64, "big bag intact after cap rejection")
+
+  -- Nested pairs count toward total 64 cap
+  const nested_child = Options()
+  for idx = 1, 10 do nested_child:set_integer("c" .. idx, idx) end
+  const parent = Options()
+  for idx = 1, 53 do parent:set_integer("p" .. idx, idx) end
+  -- 53 + 1 (child key) + 10 (child entries) = 64 -> succeeds
+  parent:set_options("child", nested_child)
+  test.assert(parent:len() == 54, "parent own entry count is 54")
+  expect_any_error(function () parent:set_integer("overflow", 1) end, nil, "65th total pair with nested rejected")
+end
+
+function test_handle_scope_pure_titan_basics(_: test.Context)
+  const log: {string} = {}
+  const scope = Scope(4)
+  test.assert(not scope:is_closed() and scope:len() == 0, "new scope open and empty")
+  scope:reserve(4)
+  scope:track_cleanup(function () log[#log + 1] = "first" end)
+  scope:track_cleanup(function ()
+    log[#log + 1] = "second"
+    -- Reentrant close/track/reserve during SCOPE_CLOSING must raise
+    expect_any_error(function () scope:close() end, nil, "reentrant close during SCOPE_CLOSING")
+    expect_any_error(function () scope:track_cleanup(function () end) end, nil, "track during SCOPE_CLOSING")
+    expect_any_error(function () scope:reserve(1) end, nil, "reserve during SCOPE_CLOSING")
+  end)
+  scope:track_cleanup(function () log[#log + 1] = "third" end)
+  test.assert(scope:len() == 3, "scope len == 3")
+  -- W1-C10: out-of-range reservation fails cleanly without touching existing tracked entries
+  expect_any_error(function () scope:reserve(0x7fffffffffffffff) end, "maximum limit",
+    "HandleScope:reserve(maxinteger) rejected")
+  expect_any_error(function () const bad_scope = Scope(0x7fffffffffffffff); bad_scope:close() end,
+    "maximum limit", "HandleScope(maxinteger) rejected")
+  test.assert(scope:len() == 3 and not scope:is_closed(), "scope preserved after overflow reserve")
+  scope:close()
+  test.assert(scope:is_closed() and scope:len() == 0, "closed scope state")
+  -- Idempotent post-close
+  scope:close()
+  test.assert(#log == 3 and log[1] == "third" and log[2] == "second" and log[3] == "first",
+    "LIFO order violated")
+end
+
+-- ============================================================================
+-- §3.1 Closed-by-default & legacy unmanifested verification
+-- ============================================================================
+
+local function run_closed_by_default(...: Value): Value
+  const obj = browser.binding("sample_obj")
+  defer obj:close()
+  const ctor = browser.binding("sample_ctor")
+  defer ctor:close()
+  expect_browser_error(function () obj:get("x") end, "not enabled", "closed get")
+  expect_browser_error(function () obj:set("x", Value.safe_int(1)) end, "not enabled", "closed set")
+  expect_browser_error(function () obj:invoke("add", Value.safe_int(1)) end, "not enabled", "closed invoke")
+  expect_browser_error(function () ctor:construct(Value.safe_int(1)) end, "not enabled", "closed construct")
+  expect_browser_error(function () obj:instance_of(ctor) end, "not enabled", "closed instance_of")
+  expect_browser_error(function () obj:get_path("child", "v") end, "not enabled", "closed get_path")
+  expect_browser_error(function () obj:set_path("child", "v", Value.safe_int(1)) end, "not enabled", "closed set_path")
+  expect_browser_error(function () obj:invoke_path("child", "bump", Value.safe_int(1)) end, "not enabled", "closed invoke_path")
+  const noop: Callable = function (...: Value): Value return Value.is_nil() end
+  expect_browser_error(function () obj:invoke_async("fetchValue", noop, noop) end, "not enabled", "closed invoke_async")
+  return Value.is_boolean(true)
+end
+
+local function run_legacy_unmanifested(...: Value): Value
+  -- 1. Thrown JS function handle remains callable & passable in unmanifested mode (W1-D1).
+  const thrower = browser.binding("throw_fn")
+  defer thrower:close()
+  local caught = false
+  do
+    thrower:call()
+  catch
+    caught = true
+    test.assert(error is browser.BrowserError, "legacy throw_fn must raise BrowserError")
+    const err: browser.BrowserError = error
+    defer err:close()
+    const got = expect_integer(err.thrown:call(Value.is_integer(7)))
+    test.assert(got == 14, "legacy thrown function must remain callable")
+    const echo = browser.binding("id_fn")
+    defer echo:close()
+    const passed = expect_handle(echo:call(Value.is_handle(err.thrown)))
+    defer passed:close()
+    test.assert(expect_integer(passed:call(Value.is_integer(5))) == 10,
+      "legacy thrown function must remain passable")
+  end
+  test.assert(caught, "throw_fn did not throw")
+
+  -- 2. Legacy await_promise works on binding-returned native Promise.
+  const make_p = browser.binding("make_legacy_promise")
+  defer make_p:close()
+  const p = expect_handle(make_p:call())
+  defer p:close()
+  local resolved_val = 0
+  local done = false
+  const task = async.run<|integer, value|>(function (): integer
+    const current = async.running()
+    const token = async.ResumeToken("legacy.await_promise")
+    const req = p:await_promise(function (...: Value): Value
+      resolved_val = expect_integer(...[1])
+      done = true
+      current:resume(token)
+      return Value.is_nil()
+    end, function (...: Value): Value
+      done = true
+      current:resume(token)
+      return Value.is_nil()
+    end)
+    defer req:close()
+    async.suspend(token, function () req:cancel() catch end)
+    return resolved_val
+  end)
+  async.loop()
+  const res = task:status()
+  case res
+  when succeeded(n) then test.assert(done and n == 123, "legacy await_promise value mismatch")
+  else raise "legacy await_promise task failed"
+  end
+
+  -- 3. Mode 1 & Mode 2 Blob work in unmanifested mode (with directBlobBorrow: false).
+  const blob = browser.blob_from_bytes("legacy-blob", "text/plain")
+  defer blob:close()
+  const verify = browser.binding("check_blob_sync")
+  defer verify:close()
+  verify:call(Value.is_handle(blob), Value.is_string("legacy-blob"), Value.is_string("text/plain"))
+  return Value.is_boolean(true)
+end
+
+-- ============================================================================
+-- §3.1 Manifested Reflection & Capability Provenance (W1-D1)
+-- ============================================================================
+
+local function run_reflection_suite(...: Value): Value
+  const derived = browser.binding("derived_inst")
+  defer derived:close()
+  const base_ctor = browser.binding("base_ctor")
+  defer base_ctor:close()
+  const derived_ctor = browser.binding("derived_ctor")
+  defer derived_ctor:close()
+  const singleton = browser.binding("singleton_root")
+  defer singleton:close()
+
+  -- 1. Positive inherited prototype method & accessor, static* on ctor, target singleton
+  test.assert(expect_string(derived:get("label")) == "base-init", "inherited getter")
+  derived:set("label", Value.is_string("updated"))
+  test.assert(expect_string(derived:get("label")) == "updated", "inherited setter+getter")
+  test.assert(expect_integer(derived:invoke("baseAdd", Value.is_integer(10))) == 15, "inherited method")
+  -- Unioned from custom.reflection manifest
+  test.assert(expect_integer(derived:invoke("customMul", Value.is_integer(3))) == 15, "unioned custom method")
+  -- Static get/set/invoke on ctor (target === rule.owner!)
+  test.assert(expect_integer(base_ctor:get("DEFAULT_STEP")) == 5, "staticGet on ctor")
+  base_ctor:set("DEFAULT_STEP", Value.is_integer(9))
+  test.assert(expect_integer(base_ctor:get("DEFAULT_STEP")) == 9, "staticSet on ctor")
+  test.assert(expect_integer(base_ctor:invoke("staticDouble", Value.is_integer(11))) == 22, "staticInvoke on ctor")
+  -- Target singleton (target === rule.owner!)
+  test.assert(expect_string(singleton:get("name")) == "root-singleton", "target singleton get")
+  singleton:set("count", Value.is_integer(7))
+  test.assert(expect_integer(singleton:get("count")) == 7, "target singleton set")
+  test.assert(expect_integer(singleton:invoke("ping", Value.is_integer(4))) == 11, "target singleton invoke")
+  -- Construct & instanceof
+  const constructed = derived_ctor:construct(Value.is_integer(20))
+  defer constructed:close()
+  test.assert(constructed:instance_of(derived_ctor), "instance_of derived true")
+  test.assert(constructed:instance_of(base_ctor), "instance_of base true")
+  test.assert(not singleton:instance_of(base_ctor), "instance_of unrelated false")
+  const prim_box = browser.binding("prim_number")
+  defer prim_box:close()
+  test.assert(not prim_box:instance_of(base_ctor), "instance_of primitive returns false")
+  -- Least-privilege ctor handle (ONLY CAP_CONSTRUCT, NO CAP_PASS_FN, NO CAP_CALL):
+  -- construct & instance_of MUST succeed, while direct call & passing as arg fail!
+  const box_ctor = expect_handle(derived:invoke("getBoxCtor"))
+  defer box_ctor:close()
+  expect_browser_error(function () box_ctor:call() end, "not authorized for direct call", "CAP_CONSTRUCT-only ctor not directly callable")
+  expect_browser_error(function () derived:invoke("acceptFn", Value.is_handle(box_ctor)) end,
+    "not authorized to be passed", "CAP_CONSTRUCT-only ctor lacks CAP_PASS_FN")
+  const box_inst = box_ctor:construct(Value.is_integer(12))
+  defer box_inst:close()
+  test.assert(box_inst:instance_of(box_ctor), "instance_of succeeds with CAP_CONSTRUCT-only ctor (no CAP_PASS_FN)")
+  test.assert(not singleton:instance_of(box_ctor), "instance_of false for non-Box with CAP_CONSTRUCT-only ctor")
+  -- Negative: ctor lacking CAP_CONSTRUCT (bindingCaps construct: false) denied by instance_of
+  const no_construct_ctor = browser.binding("no_construct_ctor")
+  defer no_construct_ctor:close()
+  expect_browser_error(function () box_inst:instance_of(no_construct_ctor) end,
+    "lacks construct capability", "instance_of denies ctor lacking CAP_CONSTRUCT")
+  -- Negative: ctor lacking instanceof: true in manifest denied by instance_of
+  const no_instanceof_ctor = browser.binding("mid_shadow_ctor")
+  defer no_instanceof_ctor:close()
+  expect_browser_error(function () derived:instance_of(no_instanceof_ctor) end,
+    "not authorized for instanceof", "instance_of denies ctor lacking manifest instanceof: true")
+  test.assert(expect_integer(derived:get_path("vec", "x")) == 1, "get_path")
+  derived:set_path("vec", "x", Value.is_integer(42))
+  test.assert(expect_integer(derived:get_path("vec", "x")) == 42, "set_path+get_path")
+  test.assert(expect_integer(derived:invoke_path("vec", "sum", Value.is_integer(8))) == 50, "invoke_path")
+  -- Nominal resultBrand on plain object (without opening Object.prototype)
+  const hit = expect_handle(derived:invoke("makeHit"))
+  defer hit:close()
+  test.assert(expect_integer(hit:get("distance")) == 77, "nominal resultBrand get")
+  expect_browser_error(function () hit:get("toString") end, "browser reflection denies", "nominal denies Object.prototype")
+  expect_browser_error(function () hit:get("secret") end, "browser reflection denies", "nominal denies unlisted prop")
+
+  -- 2. Negative shadowing (own getter/method/setter, intermediate subclass shadowing, own-data set)
+  const shadowed = browser.binding("shadowed_inst")
+  defer shadowed:close()
+  expect_browser_error(function () shadowed:get("label") end, "shadowed", "own shadowing getter denied")
+  expect_browser_error(function () shadowed:set("label", Value.is_string("x")) end, "shadowed", "own shadowing setter denied")
+  expect_browser_error(function () shadowed:invoke("baseAdd", Value.is_integer(1)) end, "shadowed", "own shadowing method denied")
+  const mid_shadow = browser.binding("mid_shadow_inst")
+  defer mid_shadow:close()
+  expect_browser_error(function () mid_shadow:get("label") end, "shadowed", "intermediate subclass shadowing getter denied")
+  expect_browser_error(function () mid_shadow:invoke("baseAdd", Value.is_integer(1)) end, "shadowed", "intermediate subclass shadowing method denied")
+  -- Own-data set must never invoke prototype setter
+  const own_data_obj = browser.binding("own_data_inst")
+  defer own_data_obj:close()
+  expect_browser_error(function () own_data_obj:set("trappedField", Value.is_integer(1)) end, "cannot create own property", "own-data set denies proto setter")
+
+  -- 3. Forbidden members & accessor/tear-off/path escapes
+  expect_browser_error(function () derived:get("__proto__") end, "forbidden", "__proto__ denied")
+  expect_browser_error(function () derived:get("constructor") end, "forbidden", "constructor denied")
+  expect_browser_error(function () derived:get("prototype") end, "forbidden", "prototype denied")
+  expect_browser_error(function () derived:get("__defineGetter__") end, "forbidden", "__defineGetter__ denied")
+  expect_browser_error(function () derived:get("baseAdd") end, "browser reflection denies", "get on invoke-only denied")
+  expect_browser_error(function () derived:set("readOnlyVal", Value.is_integer(2)) end, "browser reflection denies", "set on get-only denied")
+  expect_browser_error(function () derived:get("hiddenAccessor") end, "browser reflection denies", "unlisted accessor denied")
+  expect_browser_error(function () derived:get_path("hiddenVec", "x") end, "browser reflection denies", "path hop 1 denied")
+  expect_browser_error(function () derived:get_path("vec", "hidden") end, "browser reflection denies", "path hop 2 denied")
+  expect_browser_error(function () derived:get_path("opaqueVec", "x") end, "not reflectable", "path opaque hop 1 denied")
+
+  -- 4. Transitive capability provenance across crossings
+  const leaked_fn = expect_handle(derived:invoke("getUnmarkedFn"))
+  defer leaked_fn:close()
+  expect_browser_error(function () leaked_fn:call() end, "not authorized for direct call", "unmarked returned fn cannot be called")
+  expect_browser_error(function () derived:invoke("acceptFn", Value.is_handle(leaked_fn)) end,
+    "not authorized to be passed", "unmarked returned fn cannot be passed as arg")
+  const opt_with_fn = Options():set_handle("cb", leaked_fn)
+  expect_browser_error(function () derived:invoke("acceptOpts", Value.is_options(opt_with_fn)) end,
+    "not authorized inside options bag", "unmarked returned fn cannot be passed inside BrowserOptions")
+  const id_bind = browser.binding("id_fn")
+  defer id_bind:close()
+  expect_browser_error(function () id_bind:call(Value.is_handle(leaked_fn)) end,
+    "not authorized to be passed", "unmarked returned fn cannot be passed to bindings.id")
+  -- Binding returning a function without callableReturn must NOT mint CAP_CALL in manifested mode
+  const return_raw_fn = browser.binding("return_raw_fn")
+  defer return_raw_fn:close()
+  const raw_fn_ret = expect_handle(return_raw_fn:call())
+  defer raw_fn_ret:close()
+  expect_browser_error(function () raw_fn_ret:call() end, "not authorized for direct call", "bindings fn return attenuated in manifested mode")
+  -- Explicit callableReturn: true IS callable; passableFnReturn: true is passable but NOT callable
+  const callable_fn = expect_handle(derived:invoke("getCallableFn"))
+  defer callable_fn:close()
+  test.assert(expect_integer(callable_fn:call(Value.is_integer(3))) == 30, "callableReturn fn callable")
+  const passable_fn = expect_handle(derived:invoke("getPassableFn"))
+  defer passable_fn:close()
+  expect_browser_error(function () passable_fn:call() end, "not authorized for direct call", "passableFnReturn fn not directly callable")
+  test.assert(expect_integer(derived:invoke("acceptFn", Value.is_handle(passable_fn))) == 99,
+    "passableFnReturn fn passable as arg")
+
+  -- 5. Positional argBrands & argCaps reject ALL non-matching wire kinds & omitted positions
+  expect_browser_error(function () derived:invoke("needsHit") end, "requires nominal brand 'HitResult'", "argBrands rejects omitted")
+  expect_browser_error(function () derived:invoke("needsHit", Value.is_nil()) end, "requires nominal brand 'HitResult'", "argBrands rejects nil")
+  expect_browser_error(function () derived:invoke("needsHit", Value.is_integer(1)) end, "requires nominal brand 'HitResult'", "argBrands rejects integer")
+  expect_browser_error(function () derived:invoke("needsHit", Value.is_string("x")) end, "requires nominal brand 'HitResult'", "argBrands rejects string")
+  expect_browser_error(function () derived:invoke("needsHit", Value.is_bytes("x")) end, "requires nominal brand 'HitResult'", "argBrands rejects bytes")
+  expect_browser_error(function () derived:invoke("needsHit", Value.is_options(Options())) end,
+    "requires nominal brand 'HitResult'", "argBrands rejects BrowserOptions")
+  const dummy_cb: Callable = function (...: Value): Value return Value.is_nil() end
+  expect_browser_error(function () derived:invoke("needsHit", Value.is_callable(dummy_cb)) end,
+    "requires nominal brand 'HitResult'", "argBrands rejects callable")
+  const dummy_sync = browser.sync_callback(dummy_cb)
+  defer dummy_sync:close()
+  expect_browser_error(function () derived:invoke("needsHit", Value.is_sync_callable(dummy_sync)) end,
+    "requires nominal brand 'HitResult'", "argBrands rejects sync_callable")
+  expect_browser_error(function () derived:invoke("needsHit", Value.is_handle(singleton)) end,
+    "requires nominal brand 'HitResult'", "argBrands rejects wrong handle brand")
+  test.assert(expect_integer(derived:invoke("needsHit", Value.is_handle(hit))) == 77,
+    "argBrands accepts matching nominal handle")
+  -- argCaps rejects omitted, scalar, and handle without bufferRead
+  expect_browser_error(function () derived:invoke("needsReadableBuf") end, "lacks required capability", "argCaps rejects omitted")
+  expect_browser_error(function () derived:invoke("needsReadableBuf", Value.is_integer(0)) end,
+    "lacks required capability", "argCaps rejects integer")
+  expect_browser_error(function () derived:invoke("needsReadableBuf", Value.is_handle(singleton)) end,
+    "lacks required capability", "argCaps rejects handle without bufferRead")
+  const ro_buf = expect_handle(derived:invoke("getReadOnlyBuf"))
+  defer ro_buf:close()
+  test.assert(expect_integer(derived:invoke("needsReadableBuf", Value.is_handle(ro_buf))) == 4,
+    "argCaps accepts handle with bufferRead")
+
+  -- 6. Thrown JS values in manifested mode are strictly opaque (rights = 0)
+  local caught_opaque = false
+  do
+    derived:invoke("throwSecret")
+  catch
+    caught_opaque = true
+    test.assert(error is browser.BrowserError, "throwSecret must raise BrowserError")
+    const err: browser.BrowserError = error
+    defer err:close()
+    expect_browser_error(function () err.thrown:call() end, "not authorized for direct call", "opaque thrown not callable")
+    expect_browser_error(function () err.thrown:get("label") end, "lacks reflection capability", "opaque thrown not reflectable")
+    -- W1-C2: instance_of MUST also reject rights-0 opaque handles!
+    expect_browser_error(function () err.thrown:instance_of(base_ctor) end, "lacks reflection capability", "opaque thrown denied instance_of")
+    expect_browser_error(function () err.thrown:await_promise(dummy_cb, dummy_cb) end,
+      "lacks await capability", "opaque thrown not awaitable")
+    expect_browser_error(function () id_bind:call(Value.is_handle(err.thrown)) end,
+      "not authorized to be passed", "opaque thrown not passable to normal binding")
+    const diag = browser.binding("inspect_opaque_error")
+    defer diag:close()
+    test.assert(expect_boolean(diag:call(Value.is_handle(err.thrown))),
+      "opaque thrown accepted by acceptsOpaque binding")
+  end
+  test.assert(caught_opaque, "throwSecret did not throw")
+
+  -- 7. Least-privilege external TypedArray handles (read-only vs untagged)
+  test.assert(browser.typed_array_byte_length(ro_buf) == 4, "ro_buf byte_length")
+  test.assert(browser.typed_array_length(ro_buf) == 4, "ro_buf length")
+  test.assert(browser.typed_array_read_bytes(ro_buf) == "\1\2\3\4", "ro_buf read_bytes")
+  const ro_sub = browser.typed_array_subarray(ro_buf, 1, 3)
+  defer ro_sub:close()
+  test.assert(browser.typed_array_read_bytes(ro_sub) == "\2\3", "ro_sub read_bytes")
+  expect_browser_error(function () browser.typed_array_write_bytes(ro_buf, 0, "\9") end,
+    "lacks required buffer capability", "ro_buf write denied")
+  expect_browser_error(function () browser.typed_array_write_byte_range(ro_sub, 0, "\9") end,
+    "lacks required buffer capability", "ro_sub inherited read-only write denied")
+  const untagged_buf = expect_handle(derived:invoke("getUntaggedBuf"))
+  defer untagged_buf:close()
+  expect_browser_error(function () browser.typed_array_byte_length(untagged_buf) end,
+    "lacks required buffer capability", "untagged external TypedArray read denied")
+  expect_browser_error(function () browser.typed_array_write_bytes(untagged_buf, 0, "\9") end,
+    "lacks required buffer capability", "untagged external TypedArray write denied")
+
+  -- 8. Least-privilege DOM target (domObserve only denies preventDefault & ignoreSelector/extractAttr)
+  const obs_target = browser.binding("observe_only_target")
+  defer obs_target:close()
+  const obs_req = browser.listen_dom_events(obs_target,
+    { browser.DomEventSpec { type = "keydown" } }, dummy_cb, dummy_cb)
+  obs_req:close()
+  expect_browser_error(function ()
+    const r = browser.listen_dom_events(obs_target,
+      { browser.DomEventSpec { type = "keydown", prevent_default = true } }, dummy_cb, dummy_cb)
+    r:close()
+  end, "domPrevent", "observe-only target denies prevent_default")
+  expect_browser_error(function ()
+    const r = browser.listen_dom_events(obs_target,
+      { browser.DomEventSpec { type = "click", extract_attr = "data-id" } }, dummy_cb, dummy_cb)
+    r:close()
+  end, "domExtract", "observe-only target denies extract_attr")
+  expect_browser_error(function ()
+    const r = browser.listen_dom_events(obs_target,
+      { browser.DomEventSpec { type = "keydown", ignore_selector = "input" } }, dummy_cb, dummy_cb)
+    r:close()
+  end, "domExtract", "observe-only target denies ignore_selector")
+
+  -- 9. Reentry inside getter / setter / ctor / Proxy / Symbol.hasInstance (unpoisoned!)
+  const reentrant = browser.binding("reentrant_obj")
+  defer reentrant:close()
+  const reentrant_ctor = browser.binding("reentrant_ctor")
+  defer reentrant_ctor:close()
+  expect_browser_error(function () reentrant:get("trapGet") end, "reentry", "reentry inside getter")
+  expect_browser_error(function () reentrant:set("trapSet", Value.is_integer(1)) end, "reentry", "reentry inside setter")
+  expect_browser_error(function () reentrant_ctor:construct() end, "reentry", "reentry inside ctor")
+  expect_browser_error(function () reentrant:instance_of(reentrant_ctor) end, "reentry", "reentry inside Symbol.hasInstance")
+  const proxy_reentrant = browser.binding("proxy_reentrant_obj")
+  defer proxy_reentrant:close()
+  expect_browser_error(function () proxy_reentrant:get("x") end, "reentry", "reentry inside Proxy trap")
+  -- Instance remains completely unpoisoned after all reentry rejections!
+  test.assert(expect_integer(derived:invoke("baseAdd", Value.is_integer(1))) == 6,
+    "instance still healthy after reentry tests")
+  return Value.is_boolean(true)
+end
+
+-- Callback argument ingress attenuation check (called from JS with object + function + TypedArray)
+local function check_callback_arg_attenuation(...: Value): Value
+  const obj = expect_handle(...[1])
+  const fn_h = expect_handle(...[2])
+  const ta_h = expect_handle(...[3])
+  const prom_h = expect_handle(...[4])
+  const noop: Callable = function (...: Value): Value return Value.is_nil() end
+  -- Non-fn object has CAP_PASS_ARG | CAP_REFLECT
+  test.assert(expect_integer(obj:invoke("baseAdd", Value.is_integer(2))) == 7,
+    "callback arg object reflectable")
+  -- Function callback arg is opaque (rights = 0) in manifested mode
+  expect_browser_error(function () fn_h:call() end, "not authorized for direct call", "callback arg fn not callable")
+  expect_browser_error(function () obj:invoke("acceptFn", Value.is_handle(fn_h)) end,
+    "not authorized to be passed", "callback arg fn not passable")
+  -- TypedArray callback arg does NOT mint bufferRead/bufferWrite
+  expect_browser_error(function () browser.typed_array_byte_length(ta_h) end,
+    "lacks required buffer capability", "callback arg TypedArray no bufferRead")
+  -- Promise callback arg does NOT mint CAP_AWAIT
+  expect_browser_error(function () prom_h:await_promise(noop, noop) end,
+    "lacks await capability", "callback arg Promise no CAP_AWAIT")
+  return Value.is_boolean(true)
+end
+
+-- Cross-state handle & forged 'request' slot test via raw ABI calls (W1-D1)
+local function run_cross_state_and_forged(...: Value): Value
+  const parent_state = expect_integer(...[1]) as foreign uint32_t
+  const other_state = expect_integer(...[2]) as foreign uint32_t
+  const req_slot = expect_integer(...[3]) as foreign uint32_t
+  const req_gen = expect_integer(...[4]) as foreign uint32_t
+
+  -- Acquire genuine live 'value' handle slots owned by other_state and parent_state.
+  const bind_name = "derived_inst"
+  const other_resp: foreign *titan_browser_response = foreign titan_browser_response.new()
+  defer dispose_raw_response(other_resp)
+  ffi.titan_browser_host_binding(other_state, bind_name as foreign const *unsigned char,
+    #bind_name as foreign uint32_t, other_resp)
+  test.assert(other_resp.status == ffi.TITAN_BROWSER_OK and
+    other_resp.value.kind == ffi.TITAN_BROWSER_HANDLE and other_resp.value.slot ~= 0,
+    "failed to acquire live value slot on other_state")
+  const other_slot = other_resp.value.slot
+  const other_gen = other_resp.value.generation
+
+  const good_resp: foreign *titan_browser_response = foreign titan_browser_response.new()
+  defer dispose_raw_response(good_resp)
+  ffi.titan_browser_host_binding(parent_state, bind_name as foreign const *unsigned char,
+    #bind_name as foreign uint32_t, good_resp)
+  test.assert(good_resp.status == ffi.TITAN_BROWSER_OK and
+    good_resp.value.kind == ffi.TITAN_BROWSER_HANDLE and good_resp.value.slot ~= 0,
+    "failed to acquire live value slot on parent_state")
+  const good_slot = good_resp.value.slot
+  const good_gen = good_resp.value.generation
+
+  const response: foreign *titan_browser_response = foreign titan_browser_response.new()
+  const label_member = "label"
+  -- 0. Cross-state handle as receiver of host_op
+  ffi.titan_browser_host_op(parent_state, ffi.TITAN_BROWSER_OP_GET as foreign uint32_t, other_slot, other_gen,
+    label_member as foreign const *unsigned char, #label_member as foreign uint32_t, nil, 0, 0, nil, response)
+  const st_cross_recv: integer = response.status
+  dispose_raw_response(response)
+  test.assert(st_cross_recv ~= ffi.TITAN_BROWSER_OK, "cross-state handle receiver must be rejected")
+
+  -- 1. Cross-state handle as argument to host_op
+  const args: foreign *titan_browser_value = foreign titan_browser_value.new_array(1)
+  args[0].kind = ffi.TITAN_BROWSER_HANDLE as foreign uint32_t
+  args[0].state = other_state
+  args[0].slot = other_slot
+  args[0].generation = other_gen
+  const member = "acceptAny"
+  ffi.titan_browser_host_op(parent_state, ffi.TITAN_BROWSER_OP_INVOKE as foreign uint32_t, good_slot, good_gen,
+    member as foreign const *unsigned char, #member as foreign uint32_t, nil, 0, 1, args, response)
+  const st_cross_arg: integer = response.status
+  dispose_raw_response(response)
+  test.assert(st_cross_arg ~= ffi.TITAN_BROWSER_OK, "cross-state handle arg must be rejected")
+
+  -- 2. Cross-state handle inside options bag
+  const entry: foreign *titan_browser_option_entry = foreign titan_browser_option_entry.new_array(1)
+  const key = "h"
+  entry[0].key = key as foreign const *unsigned char
+  entry[0].key_length = #key as foreign uint32_t
+  entry[0].value.kind = ffi.TITAN_BROWSER_HANDLE as foreign uint32_t
+  entry[0].value.state = other_state
+  entry[0].value.slot = other_slot
+  entry[0].value.generation = other_gen
+  args[0].kind = ffi.TITAN_BROWSER_OPTIONS as foreign uint32_t
+  args[0].bytes = entry as foreign const *unsigned char
+  args[0].length = 1
+  const opt_member = "acceptOpts"
+  ffi.titan_browser_host_op(parent_state, ffi.TITAN_BROWSER_OP_INVOKE as foreign uint32_t, good_slot, good_gen,
+    opt_member as foreign const *unsigned char, #opt_member as foreign uint32_t, nil, 0, 1, args, response)
+  const st_cross_opt: integer = response.status
+  dispose_raw_response(response)
+  test.assert(st_cross_opt ~= ffi.TITAN_BROWSER_OK, "cross-state handle in options bag must be rejected")
+
+  -- 3. Forged 'request' slot used as HANDLE receiver on host_op and as HANDLE arg
+  ffi.titan_browser_host_op(parent_state, ffi.TITAN_BROWSER_OP_GET as foreign uint32_t, req_slot, req_gen,
+    label_member as foreign const *unsigned char, #label_member as foreign uint32_t, nil, 0, 0, nil, response)
+  const st_req_recv: integer = response.status
+  dispose_raw_response(response)
+  test.assert(st_req_recv ~= ffi.TITAN_BROWSER_OK, "forged request slot as receiver must be rejected")
+
+  args[0].kind = ffi.TITAN_BROWSER_HANDLE as foreign uint32_t
+  args[0].state = parent_state
+  args[0].slot = req_slot
+  args[0].generation = req_gen
+  ffi.titan_browser_host_op(parent_state, ffi.TITAN_BROWSER_OP_INVOKE as foreign uint32_t, good_slot, good_gen,
+    member as foreign const *unsigned char, #member as foreign uint32_t, nil, 0, 1, args, response)
+  const st_req_arg: integer = response.status
+  dispose_raw_response(response)
+  test.assert(st_req_arg ~= ffi.TITAN_BROWSER_OK, "forged request slot as arg must be rejected")
+
+  return Value.is_boolean(true)
+end
+
+-- Create / close an independent child state for cross-state testing
+local cross_child: value = nil
+local function create_cross_child(...: Value): Value
+  cross_child = ffi.titan_bridge_test_new_state(L, 1)
+  return Value.is_boolean(true)
+end
+local function close_cross_child(...: Value): Value
+  if cross_child ~= nil then
+    const c = cross_child
+    cross_child = nil
+    ffi.titan_bridge_test_close_state(L, c)
+  end
+  return Value.is_boolean(true)
+end
+
+-- ============================================================================
+-- §3.2 Options Bags, safe_int wire checks & Lazy Rollback
+-- ============================================================================
+
+local function run_options_and_rollback(...: Value): Value
+  const verify_safe = browser.binding("verify_safe_int")
+  defer verify_safe:close()
+  test.assert(expect_boolean(verify_safe:call(Value.safe_int(9007199254740991))),
+    "safe_int 2^53-1 arrives as JS number")
+  test.assert(expect_boolean(verify_safe:call(Value.safe_int(-9007199254740991))),
+    "safe_int -(2^53-1) arrives as JS number")
+
+  -- Lazy rollback: scalar call + partial failure after is_callable rolls back provisional pin
+  const recv_opts = browser.binding("verify_options_bag")
+  defer recv_opts:close()
+  const child = Options():set_string("tag", "v1"):set_safe_int("n", 42)
+  const bag = Options()
+    :set_boolean("flag", false)
+    :set_integer("big", 0)
+    :set_safe_int("safe", 0)
+    :set_float("flt", 1.25)
+    :set_string("empty", "")
+    :set_bytes("raw", "\1\2\3")
+    :set_null("explicitNull")
+    :set_opt_string("omittedOpt", nil)
+    :set_opt_boolean("presentOpt", true)
+    :set_options("nested", child)
+  -- Mutate child AFTER attaching to parent -> parent snapshot must NOT see "mutated"!
+  child:set_string("mutated", "should-not-appear")
+  test.assert(expect_boolean(recv_opts:call(Value.is_options(bag))),
+    "options bag verification failed on JS side")
+
+  -- Closed handle inside options bag after an earlier is_callable arg must roll back the pin!
+  const closed_h = browser.binding("sample_obj")
+  closed_h:close()
+  const bad_bag = Options():set_handle("dead", closed_h)
+  const temp_cb: Callable = function (...: Value): Value return Value.is_nil() end
+  expect_any_error(function ()
+    recv_opts:call(Value.is_callable(temp_cb), Value.is_options(bad_bag))
+  end, nil, "closed handle in options bag must roll back earlier is_callable")
+
+  -- OOM during BrowserOptions:set must actually trigger allocation failure AND leave bag intact (W1-D9 + W1-C9)
+  const oom_bag = Options():set_string("keep", "yes")
+  for idx = 1, 8 do
+    oom_bag:set_integer("seed_" .. idx, idx)
+  end
+  local saw_oom = false
+  local failed_key = ""
+  local before_oom_len = 0
+  for step = 0, 16 do
+    const k = "oom_key_" .. step
+    const v = "oom_val_" .. step
+    const len_before = oom_bag:len()
+    local caught_err = false
+    ffi.titan_bridge_test_arm_alloc_failure(L, step)
+    do
+      oom_bag:set_string(k, v)
+    catch
+      caught_err = true
+    end
+    const hits: integer = ffi.titan_bridge_test_finish_alloc_failure(L)
+    if caught_err and hits > 0 then
+      saw_oom = true
+      failed_key = k
+      before_oom_len = len_before
+      test.assert(oom_bag:len() == len_before, "failed BrowserOptions:set_string mutated len")
+      break
+    end
+  end
+  test.assert(saw_oom, "BrowserOptions OOM test never triggered an actual allocation failure")
+  -- Failed key must NOT remain in keys_seen, so re-inserting it succeeds cleanly!
+  oom_bag:set_string(failed_key, "recovered")
+  test.assert(oom_bag:len() == before_oom_len + 1, "bag len mismatch after post-OOM recovery insert")
+  const verify_oom = browser.binding("verify_oom_bag")
+  defer verify_oom:close()
+  test.assert(expect_boolean(verify_oom:call(Value.is_options(oom_bag), Value.is_string(failed_key), Value.is_integer(before_oom_len + 1))),
+    "BrowserOptions contents corrupted after OOM")
+  return Value.is_boolean(true)
+end
+
+-- ============================================================================
+-- §3.3 Bulk Byte Transfer (Mode 1 & Mode 2 + Source Bounds W1-D3 + W1-D2)
+-- ============================================================================
+
+local function run_bytes_mode1(...: Value): Value
+  const kinds = {
+    browser.TYPED_U8, browser.TYPED_U8_CLAMPED, browser.TYPED_I8,
+    browser.TYPED_I16, browser.TYPED_U16, browser.TYPED_I32,
+    browser.TYPED_U32, browser.TYPED_F32, browser.TYPED_F64,
+  }
+  const widths = { 1, 1, 1, 2, 2, 4, 4, 4, 8 }
+  for idx = 1, #kinds do
+    const k = kinds[idx]
+    const w = widths[idx]
+    const h = browser.typed_array_alloc(k, 4)
+    defer h:close()
+    test.assert(browser.typed_array_length(h) == 4, "alloc length kind " .. k)
+    test.assert(browser.typed_array_byte_length(h) == 4 * w, "alloc byte_length kind " .. k)
+  end
+
+  -- Uint8Array stays retained BrowserHandle and survives 20 MiB memory.grow + gc.collect
+  const u8 = browser.typed_array_from_bytes(browser.TYPED_U8, "\10\20\30\40\50\60")
+  defer u8:close()
+  force_memory_grow(20)
+  gc.collect()
+  gc.collect()
+  test.assert(browser.typed_array_length(u8) == 6, "u8 length after 20 MiB grow")
+  test.assert(browser.typed_array_byte_length(u8) == 6, "u8 byte_length after 20 MiB grow")
+  test.assert(browser.typed_array_read_bytes(u8) == "\10\20\30\40\50\60", "full read_bytes")
+  test.assert(browser.typed_array_read_bytes(u8, 2, 3) == "\30\40\50", "sliced read_bytes")
+  test.assert(browser.typed_array_read_bytes(u8, 4) == "\50\60", "omitted len read_bytes")
+  test.assert(browser.typed_array_read_bytes(u8, 2, 0) == "", "explicit 0 len read_bytes")
+  -- subarray: explicit finish=0 vs omitted finish vs subrange
+  const empty_sub = browser.typed_array_subarray(u8, 0, 0)
+  defer empty_sub:close()
+  test.assert(browser.typed_array_length(empty_sub) == 0, "subarray(0, 0) length == 0")
+  const tail_sub = browser.typed_array_subarray(u8, 2)
+  defer tail_sub:close()
+  test.assert(browser.typed_array_read_bytes(tail_sub) == "\30\40\50\60", "subarray(2, nil)")
+  const mid_sub = browser.typed_array_subarray(u8, 1, 4)
+  defer mid_sub:close()
+  test.assert(browser.typed_array_read_bytes(mid_sub) == "\20\30\40", "subarray(1, 4)")
+  -- Verify Uint8Array handle is really a Uint8Array in JS (not copied as is_bytes!)
+  const check_ta = browser.binding("is_typed_array")
+  defer check_ta:close()
+  test.assert(expect_boolean(check_ta:call(Value.is_handle(u8))), "u8 stayed retained BrowserHandle")
+  return Value.is_boolean(true)
+end
+
+local function run_bytes_mode2_and_owned(...: Value): Value
+  const check_blob = browser.binding("check_blob_async_queue")
+  defer check_blob:close()
+
+  -- 1. blob_from_bytes + blob_from_owned_u8 + post-call memory.grow & source overwrite
+  const b1 = browser.blob_from_bytes("hello-zero-copy", "application/octet-stream")
+  defer b1:close()
+  const raw_u8: owned unsigned char[] = foreign unsigned char.new_array(8)
+  for idx = 0, 7 do raw_u8[idx] = (65 + idx) as foreign unsigned char end -- "ABCDEFGH"
+  const b2 = browser.blob_from_owned_u8(raw_u8, 2, 4, "text/plain") -- "CDEF"
+  defer b2:close()
+  const b_empty = browser.blob_from_owned_u8(raw_u8, 8, 0, "text/plain") -- zero-len end slice
+  defer b_empty:close()
+  -- Overwrite source & grow memory AFTER creating blobs
+  for idx = 0, 7 do raw_u8[idx] = 0 end
+  force_memory_grow(4)
+  check_blob:call(Value.is_handle(b1), Value.is_string("hello-zero-copy"), Value.is_string("application/octet-stream"))
+  check_blob:call(Value.is_handle(b2), Value.is_string("CDEF"), Value.is_string("text/plain"))
+  check_blob:call(Value.is_handle(b_empty), Value.is_string(""), Value.is_string("text/plain"))
+
+  -- 2. Header-free owned T[] writes + exact IEEE-754 bit patterns + nonzero byteOffset subview
+  const f32_src: owned float[] = foreign float.new_array(4)
+  f32_src[0] = 1.5
+  f32_src[1] = -0.0
+  const nan_bits: foreign *uint32_t = foreign uint32_t.new()
+  nan_bits[0] = 0x7fc00000
+  ffi.memcpy((f32_src as foreign *float) + 2, nan_bits, 4)
+  f32_src[3] = -42.25
+  const f32_h = browser.typed_array_from_owned_f32(f32_src, 0, 4)
+  defer f32_h:close()
+  test.assert(browser.typed_array_length(f32_h) == 4 and browser.typed_array_byte_length(f32_h) == 16,
+    "typed_array_from_owned_f32 sizes")
+  const verify_f32_bits = browser.binding("verify_f32_bits")
+  defer verify_f32_bits:close()
+  test.assert(expect_boolean(verify_f32_bits:call(Value.is_handle(f32_h))),
+    "exact IEEE-754 f32 bit pattern (-0.0, NaN, -42.25) mismatch")
+
+  -- Subview write preserves neighbors and honors nonzero byteOffset
+  const big_f32 = browser.typed_array_alloc(browser.TYPED_F32, 6)
+  defer big_f32:close()
+  const init_f32: owned float[] = foreign float.new_array(6)
+  for idx = 0, 5 do init_f32[idx] = (idx + 1) as foreign float end
+  browser.typed_array_write_owned_f32(big_f32, 0, init_f32)
+  const sub_f32 = browser.typed_array_subarray(big_f32, 2, 5) -- elements 2, 3, 4 (byteOffset=8)
+  defer sub_f32:close()
+  const patch_f32: owned float[] = foreign float.new_array(3)
+  patch_f32[0] = 99.0; patch_f32[1] = 100.0; patch_f32[2] = 101.0
+  browser.typed_array_write_owned_f32(sub_f32, 1, patch_f32, 1, 2) -- writes indices 3,4 of big_f32
+  const check_neighbors = browser.binding("check_f32_neighbors")
+  defer check_neighbors:close()
+  test.assert(expect_boolean(check_neighbors:call(Value.is_handle(big_f32))),
+    "subview write corrupted neighbors or ignored byteOffset")
+
+  -- All remaining owned primitive write/from helpers
+  const u8_src: owned unsigned char[] = foreign unsigned char.new_array(4)
+  u8_src[0] = 1; u8_src[1] = 2; u8_src[2] = 3; u8_src[3] = 4
+  const u8_h = browser.typed_array_from_owned_u8(browser.TYPED_U8, u8_src, 1, 2)
+  defer u8_h:close()
+  test.assert(browser.typed_array_read_bytes(u8_h) == "\2\3", "from_owned_u8 slice")
+  browser.typed_array_write_owned_u8(u8_h, 0, u8_src, 2, 2)
+  test.assert(browser.typed_array_read_bytes(u8_h) == "\3\4", "write_owned_u8")
+
+  const i8_src: owned signed char[] = foreign signed char.new_array(2)
+  i8_src[0] = -5; i8_src[1] = 120
+  const i8_h = browser.typed_array_alloc(browser.TYPED_I8, 2)
+  defer i8_h:close()
+  browser.typed_array_write_owned_i8(i8_h, 0, i8_src)
+
+  const i16_src: owned short[] = foreign short.new_array(2)
+  i16_src[0] = -1000; i16_src[1] = 2000
+  const i16_h = browser.typed_array_alloc(browser.TYPED_I16, 2)
+  defer i16_h:close()
+  browser.typed_array_write_owned_i16(i16_h, 0, i16_src)
+
+  const u16_src: owned unsigned short[] = foreign unsigned short.new_array(2)
+  u16_src[0] = 10; u16_src[1] = 65000
+  const u16_h = browser.typed_array_alloc(browser.TYPED_U16, 2)
+  defer u16_h:close()
+  browser.typed_array_write_owned_u16(u16_h, 0, u16_src)
+
+  const i32_src: owned int[] = foreign int.new_array(2)
+  i32_src[0] = -70000; i32_src[1] = 70000
+  const i32_h = browser.typed_array_alloc(browser.TYPED_I32, 2)
+  defer i32_h:close()
+  browser.typed_array_write_owned_i32(i32_h, 0, i32_src)
+
+  const u32_src: owned unsigned int[] = foreign unsigned int.new_array(2)
+  u32_src[0] = 1; u32_src[1] = 3000000000
+  const u32_h = browser.typed_array_alloc(browser.TYPED_U32, 2)
+  defer u32_h:close()
+  browser.typed_array_write_owned_u32(u32_h, 0, u32_src)
+
+  const f64_src: owned double[] = foreign double.new_array(2)
+  f64_src[0] = 3.141592653589793; f64_src[1] = -0.0
+  const f64_h = browser.typed_array_alloc(browser.TYPED_F64, 2)
+  defer f64_h:close()
+  browser.typed_array_write_owned_f64(f64_h, 0, f64_src)
+
+  -- String write_bytes & write_byte_range
+  browser.typed_array_write_bytes(u8_h, 0, "\9\8")
+  test.assert(browser.typed_array_read_bytes(u8_h) == "\9\8", "write_bytes")
+  browser.typed_array_write_byte_range(u8_h, 1, "\7")
+  test.assert(browser.typed_array_read_bytes(u8_h) == "\9\7", "write_byte_range")
+
+  -- 3. Negative cases: kind mismatch, misaligned, OOB, Proxy TA, detached buffer (incl 0-byte!), Wasm-mem alias
+  expect_browser_error(function ()
+    browser.typed_array_write_owned_f32(u16_h, 0, f32_src, 0, 1)
+  end, nil, "kind mismatch f32 into u16")
+  expect_browser_error(function ()
+    browser.typed_array_write_bytes(u16_h, 0, "\1\2\3")
+  end, nil, "misaligned byte length for u16")
+  expect_browser_error(function ()
+    browser.typed_array_write_bytes(u8_h, 5, "\1")
+  end, nil, "out of bounds elem_offset")
+
+  const proxy_ta = browser.binding("proxy_ta")
+  defer proxy_ta:close()
+  expect_browser_error(function () browser.typed_array_write_bytes(proxy_ta, 0, "\1") end,
+    nil, "Proxy-wrapped TypedArray rejected")
+
+  const detached_ta = browser.binding("detached_ta")
+  defer detached_ta:close()
+  expect_browser_error(function () browser.typed_array_write_bytes(detached_ta, 0, "") end,
+    nil, "detached ArrayBuffer rejected even on 0-byte write")
+  expect_browser_error(function () browser.typed_array_write_owned_u8(detached_ta, 0, u8_src, 4, 0) end,
+    nil, "detached ArrayBuffer rejected on 0-len owned end slice")
+  expect_browser_error(function () browser.typed_array_read_bytes(detached_ta) end,
+    nil, "detached ArrayBuffer read rejected")
+
+  const wasm_ta = browser.binding("wasm_memory_ta")
+  defer wasm_ta:close()
+  expect_browser_error(function () browser.typed_array_byte_length(wasm_ta) end,
+    nil, "Wasm memory alias byte_length rejected")
+  expect_browser_error(function () browser.typed_array_length(wasm_ta) end,
+    nil, "Wasm memory alias length rejected")
+  expect_browser_error(function () browser.typed_array_read_bytes(wasm_ta) end,
+    nil, "Wasm memory alias read rejected")
+  expect_browser_error(function () browser.typed_array_write_bytes(wasm_ta, 0, "\1") end,
+    nil, "Wasm memory alias write rejected")
+  expect_browser_error(function ()
+    const s = browser.typed_array_subarray(wasm_ta, 0, 1)
+    s:close()
+  end, nil, "Wasm memory alias subarray rejected")
+
+  -- 4. Source-bounds negative tests (W1-D3) — rejected in Titan BEFORE host call, dst untouched!
+  const before_bytes = browser.typed_array_read_bytes(u8_h)
+  expect_any_error(function ()
+    browser.typed_array_write_owned_u8(u8_h, 0, u8_src, 2, 3) -- #src=4, off=2, count=3 > 2
+  end, nil, "short nonzero-offset owned source rejected")
+  test.assert(browser.typed_array_read_bytes(u8_h) == before_bytes,
+    "dst bytes must be untouched after short source rejection")
+  expect_any_error(function ()
+    browser.typed_array_write_owned_u8(u8_h, 0, u8_src, -1, 1)
+  end, nil, "negative src_offset rejected")
+  expect_any_error(function ()
+    browser.typed_array_write_owned_u8(u8_h, 0, u8_src, 0, -1)
+  end, nil, "negative count rejected")
+  expect_any_error(function ()
+    browser.typed_array_write_owned_u8(u8_h, 0, u8_src, 0, 0x7fffffffffffffff)
+  end, nil, "maxinteger count rejected")
+  -- Zero-length end slice succeeds on live buffer
+  browser.typed_array_write_owned_u8(u8_h, 0, u8_src, 4, 0)
+  test.assert(browser.typed_array_read_bytes(u8_h) == before_bytes, "0-len end slice leaves dst unchanged")
+
+  -- ImageData dimension overflow (W1-D3) + valid ImageData when present
+  expect_any_error(function ()
+    browser.image_data_from_rgba(0x40000000, 2, "abcd")
+  end, nil, "w*h*4 overflow rejected")
+  expect_any_error(function ()
+    browser.image_data_from_rgba(2, 2, "short")
+  end, nil, "w*h*4 ~= #rgba rejected")
+  const has_image_data = browser.binding("has_image_data")
+  defer has_image_data:close()
+  if expect_boolean(has_image_data:call()) then
+    const rgba = "\255\0\128\255\10\20\30\40"
+    const img1 = browser.image_data_from_rgba(2, 1, rgba)
+    defer img1:close()
+    const rgba_arr: owned unsigned char[] = foreign unsigned char.new_array(10)
+    rgba_arr[0] = 0; rgba_arr[1] = 0
+    for idx = 0, 7 do rgba_arr[idx + 2] = string.byte(rgba, idx + 1) as foreign unsigned char end
+    const img2 = browser.image_data_from_owned_rgba(2, 1, rgba_arr, 2)
+    defer img2:close()
+    const verify_img = browser.binding("verify_image_data")
+    defer verify_img:close()
+    test.assert(expect_boolean(verify_img:call(Value.is_handle(img1), Value.is_handle(img2))),
+      "ImageData pixel verification failed")
+  end
+  return Value.is_boolean(true)
+end
+
+-- Helper called under mutated prototypes/accessors in JS (W1-D2 negative test)
+local function run_bytes_under_mutated_accessors(...: Value): Value
+  -- Verify own-data set survives Object.prototype.get pollution (#39 fix #2)
+  -- AND DataView.prototype.{get*,set*} hooks fire 0 times across import/response/error/options/sync paths (W1-C5)!
+  const singleton = browser.binding("singleton_root")
+  defer singleton:close()
+  singleton:set("count", Value.is_integer(19))
+  test.assert(expect_integer(singleton:get("count")) == 19, "own-data set under Object.prototype.get pollution")
+  const derived = browser.binding("derived_inst")
+  defer derived:close()
+  -- Exercise decodeOptionsBag path under ALL prototype + DataView.prototype hooks
+  const mut_opts = Options():set_integer("k", 7):set_string("s", "ok")
+  const echoed_opts = expect_handle(derived:invoke("acceptOpts", Value.is_options(mut_opts)))
+  defer echoed_opts:close()
+  -- Exercise callSyncFromJS path (scalar + string + bytes return) under DataView.prototype hooks
+  const host_sync = browser.binding("sync_host")
+  defer host_sync:close()
+  const mut_sync = browser.sync_callback(function (...: Value): Value
+    return Value.is_string("sync-ok:" .. expect_integer(...[1]))
+  end)
+  defer mut_sync:close()
+  test.assert(expect_string(host_sync:invoke("callOnce", Value.is_sync_callable(mut_sync), Value.is_integer(11))) == "sync-ok:11",
+    "sync callback failed under DataView.prototype hooks")
+  -- Mode 1 & Mode 2 byte ops
+  const payload = "mutated-accessor-test-bytes!"
+  const blob = browser.blob_from_bytes(payload, "text/plain")
+  defer blob:close()
+  const raw: owned unsigned char[] = foreign unsigned char.new_array(4)
+  raw[0] = 65; raw[1] = 66; raw[2] = 67; raw[3] = 68
+  const blob2 = browser.blob_from_owned_u8(raw, 0, 4, "application/octet-stream")
+  defer blob2:close()
+  const ta = browser.typed_array_from_bytes(browser.TYPED_U8, "123456")
+  defer ta:close()
+  browser.typed_array_write_bytes(ta, 1, "XY")
+  const sub = browser.typed_array_subarray(ta, 1, 4)
+  defer sub:close()
+  const read_back = browser.typed_array_read_bytes(sub)
+  test.assert(read_back == "XY4", "read_back under mutated accessors: " .. read_back)
+  const out = browser.binding("record_mutated_blobs")
+  defer out:close()
+  out:call(Value.is_handle(blob), Value.is_handle(blob2))
+  return Value.is_boolean(true)
+end
+
+-- W1-C5: Exercise importResponse JS_ERROR + thrown-handle path under DataView.prototype.{get*,set*} hooks
+local function run_dataview_error_under_hooks(...: Value): Value
+  const derived = browser.binding("derived_inst")
+  defer derived:close()
+  local saw_throw = false
+  do
+    derived:invoke("throwSecret")
+  catch
+    saw_throw = true
+    test.assert(error is browser.BrowserError, "throwSecret must raise BrowserError")
+    const err: browser.BrowserError = error
+    defer err:close()
+    test.assert(#err.message > 0, "thrown BrowserError message empty")
+  end
+  test.assert(saw_throw, "throwSecret did not throw under DataView hooks")
+  return Value.is_boolean(true)
+end
+
+-- WebGL Mode 2 test (invoked by primitives.mjs when Chromium WebGL context exists)
+local function run_bytes_webgl(...: Value): Value
+  const gl = browser.binding("webgl_ctx")
+  defer gl:close()
+  const unauth_gl = browser.binding("unauth_webgl_ctx")
+  defer unauth_gl:close()
+  const GL_ARRAY_BUFFER = 0x8892
+  const GL_TEXTURE_2D = 0x0DE1
+  const GL_RGBA = 0x1908
+  const GL_UNSIGNED_BYTE = 0x1401
+  const GL_FLOAT = 0x1406
+
+  -- Authorized bufferSubData (string & owned float[])
+  browser.webgl_buffer_sub_data(gl, GL_ARRAY_BUFFER, 0, "\0\0\128\63\0\0\0\64")
+  const verts: owned float[] = foreign float.new_array(4)
+  verts[0] = 1.0; verts[1] = 2.0; verts[2] = 3.0; verts[3] = 4.0
+  browser.webgl_buffer_sub_data_f32(gl, GL_ARRAY_BUFFER, 0, verts, 0, 4)
+
+  -- Authorized texSubImage2D (UNSIGNED_BYTE string & owned u8)
+  const px = "\255\0\0\255\0\255\0\255\0\0\255\255\255\255\255\255"
+  browser.webgl_tex_sub_image_2d(gl, GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, px)
+  const px_u8: owned unsigned char[] = foreign unsigned char.new_array(16)
+  for idx = 0, 15 do px_u8[idx] = string.byte(px, idx + 1) as foreign unsigned char end
+  browser.webgl_tex_sub_image_2d_u8(gl, GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, px_u8, 0, 16)
+
+  -- WebGL2 RGBA32F float texture upload (W1-C9)
+  const has_f32_tex = browser.binding("has_webgl2_f32")
+  defer has_f32_tex:close()
+  if expect_boolean(has_f32_tex:call()) then
+    const bind_f32 = browser.binding("bind_f32_tex")
+    defer bind_f32:close()
+    bind_f32:call()
+    const px_f32: owned float[] = foreign float.new_array(16)
+    for idx = 0, 15 do px_f32[idx] = 0.5 end
+    browser.webgl_tex_sub_image_2d_f32(gl, GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_FLOAT, px_f32, 0, 16)
+    const mark_f32 = browser.binding("mark_f32_uploaded")
+    defer mark_f32:close()
+    mark_f32:call()
+  end
+
+  -- Negative: unsupported pixelType & misaligned byte length
+  expect_browser_error(function ()
+    browser.webgl_tex_sub_image_2d(gl, GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, 0x9999, px)
+  end, nil, "unsupported WebGL pixelType rejected")
+  expect_browser_error(function ()
+    browser.webgl_tex_sub_image_2d(gl, GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_FLOAT, "\1\2\3")
+  end, nil, "misaligned WebGL FLOAT byte length rejected")
+  -- Negative: unauthorized WebGL context denied
+  expect_browser_error(function ()
+    browser.webgl_buffer_sub_data(unauth_gl, GL_ARRAY_BUFFER, 0, "\1\2\3\4")
+  end, nil, "unauthorized WebGL bufferSubData denied")
+  expect_browser_error(function ()
+    browser.webgl_tex_sub_image_2d(unauth_gl, GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, px)
+  end, nil, "unauthorized WebGL texSubImage2D denied")
+  -- W1-C4: narrowed own WebGL wrapper MUST be denied on zero-copy leaf sink
+  const has_wrapped = browser.binding("has_wrapped_webgl")
+  defer has_wrapped:close()
+  if expect_boolean(has_wrapped:call()) then
+    const wrapped_gl = browser.binding("wrapped_webgl_ctx")
+    defer wrapped_gl:close()
+    expect_browser_error(function ()
+      browser.webgl_buffer_sub_data(wrapped_gl, GL_ARRAY_BUFFER, 0, "\1\2\3\4")
+    end, nil, "narrowed own WebGL wrapper bufferSubData denied")
+    expect_browser_error(function ()
+      browser.webgl_tex_sub_image_2d(wrapped_gl, GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, px)
+    end, nil, "narrowed own WebGL wrapper texSubImage2D denied")
+  end
+  return Value.is_boolean(true)
+end
+
+-- Dedicated minimal entrypoint for the W1-D2 web-shaped Node vm test
+local function run_vm_blob_probe(...: Value): Value
+  const b1 = browser.blob_from_bytes("vm-string-payload", "text/plain")
+  defer b1:close()
+  const raw: owned unsigned char[] = foreign unsigned char.new_array(12)
+  const src_text = "vm-owned-u8!"
+  for idx = 0, 11 do raw[idx] = string.byte(src_text, idx + 1) as foreign unsigned char end
+  const b2 = browser.blob_from_owned_u8(raw, 0, 12, "application/octet-stream")
+  defer b2:close()
+  -- Overwrite owned source and grow memory after Blob creation
+  for idx = 0, 11 do raw[idx] = 0 end
+  force_memory_grow(4)
+  const sink = browser.binding("vm_record_blobs")
+  defer sink:close()
+  sink:call(Value.is_handle(b1), Value.is_handle(b2))
+  return Value.is_boolean(true)
+end
+
+-- ============================================================================
+-- §3.4 Auto Promise<T> Async Wrappers (W1-D4)
+-- ============================================================================
+
+local function await_request_value(make_req: function (Callable, Callable): browser.BrowserRequest): (boolean, Value, string)
+  local ok_flag = false
+  local out_val: Value = Value.is_nil()
+  local taken = false
+  local err_msg = ""
+  defer do
+    if not taken then
+      case out_val
+      when is_handle(h) then h:close()
+      end
+    end
+  end
+  const task = async.running()
+  const token = async.ResumeToken("primitives.await_request_value")
+  const req = make_req(function (...: Value): Value
+    ok_flag = true
+    if #... >= 1 then out_val = ...[1] end
+    task:resume(token)
+    return Value.is_nil()
+  end, function (...: Value): Value
+    ok_flag = false
+    if #... >= 1 then err_msg = expect_string(...[1]) end
+    task:resume(token)
+    return Value.is_nil()
+  end)
+  defer req:close()
+  async.suspend(token, function () req:cancel() catch end)
+  taken = true
+  return ok_flag, out_val, err_msg
+end
+
+local function run_promise_suite(...: Value): Value
+  const api = browser.binding("async_api")
+  defer api:close()
+
+  -- 1. invoke_async: native Promise resolve & reject
+  local ok1, v1, _ = await_request_value(function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return api:invoke_async("resolveVal", ok, fail, Value.is_integer(21))
+  end)
+  test.assert(ok1 and expect_integer(v1) == 42, "invoke_async resolveVal")
+
+  local ok2, _, e2 = await_request_value(function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return api:invoke_async("rejectVal", ok, fail)
+  end)
+  test.assert(not ok2 and string.find(e2, "async boom", 1, true) ~= nil, "invoke_async rejectVal")
+
+  -- 2. invoke_async: custom JS thenable, immediate non-Promise value, throwing .then getter
+  local ok3, v3, _ = await_request_value(function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return api:invoke_async("returnThenable", ok, fail)
+  end)
+  test.assert(ok3 and expect_integer(v3) == 99, "invoke_async thenable assimilation")
+
+  local ok4, v4, _ = await_request_value(function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return api:invoke_async("returnImmediate", ok, fail)
+  end)
+  test.assert(ok4 and expect_string(v4) == "plain-immediate", "invoke_async immediate value")
+
+  local ok5, _, e5 = await_request_value(function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return api:invoke_async("returnThrowingThen", ok, fail)
+  end)
+  test.assert(not ok5 and string.find(e5, "then-getter-boom", 1, true) ~= nil,
+    "invoke_async throwing .then getter routed to failure")
+
+  -- 3. call_async: default detachable fallback when bindingName has no bindingsAsync entry
+  const unconfigured_async = browser.binding("unconfigured_async_fn")
+  defer unconfigured_async:close()
+  local ok6, v6, _ = await_request_value(function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return unconfigured_async:call_async(ok, fail, Value.is_integer(9))
+  end)
+  test.assert(ok6 and expect_integer(v6) == 18, "call_async default detachable fallback")
+
+  -- 4. await_promise: CAP_AWAIT + non-minting fulfillment + fake/prototype rejection (zero unhandled rejections)
+  const awaitable_p = expect_handle(api:invoke("makeAwaitablePromise"))
+  defer awaitable_p:close()
+  local ok7, v7, _ = await_request_value(function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return awaitable_p:await_promise(ok, fail)
+  end)
+  test.assert(ok7, "await_promise succeeded")
+  const settled_obj = expect_handle(v7)
+  defer settled_obj:close()
+  -- Non-minting egress: CAP_PASS_ARG only, NOT reflectable!
+  expect_browser_error(function () settled_obj:get("label") end, nil,
+    "await_promise fulfillment must not mint CAP_REFLECT")
+  const check_settled = browser.binding("verify_settled_obj")
+  defer check_settled:close()
+  test.assert(expect_boolean(check_settled:call(Value.is_handle(settled_obj))),
+    "await_promise fulfillment still passable via CAP_PASS_ARG")
+
+  -- Fake thenable & Object.create(Promise.prototype) rejected synchronously with zero unhandled rejections
+  const fake_then = expect_handle(api:invoke("makeFakeThenable"))
+  defer fake_then:close()
+  const proto_fake = expect_handle(api:invoke("makeProtoPromise"))
+  defer proto_fake:close()
+  const species_reentrant = expect_handle(api:invoke("makeSpeciesReentrantPromise"))
+  defer species_reentrant:close()
+  const noop: Callable = function (...: Value): Value return Value.is_nil() end
+  expect_browser_error(function () fake_then:await_promise(noop, noop) end, nil,
+    "await_promise rejects fake { then() {} }")
+  expect_browser_error(function () proto_fake:await_promise(noop, noop) end, nil,
+    "await_promise rejects Object.create(Promise.prototype)")
+  expect_browser_error(function () species_reentrant:await_promise(noop, noop) end, nil,
+    "await_promise rejects subclass @@species reentry")
+
+  -- 5. AbortController injection at signalArg (omitted, nil, fresh bag, caller signal preserved, live handle rejected)
+  local ok8, v8, _ = await_request_value(function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return api:invoke_async("withSignal", ok, fail, Value.is_string("omitted"))
+  end)
+  test.assert(ok8 and expect_boolean(v8), "signalArg omitted injected null-proto { signal }")
+
+  local ok9, v9, _ = await_request_value(function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return api:invoke_async("withSignal", ok, fail, Value.is_string("nil"), Value.is_nil())
+  end)
+  test.assert(ok9 and expect_boolean(v9), "signalArg nil injected null-proto { signal }")
+
+  const bag_no_sig = Options():set_string("mode", "fast")
+  local ok10, v10, _ = await_request_value(function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return api:invoke_async("withSignal", ok, fail, Value.is_string("bag"), Value.is_options(bag_no_sig))
+  end)
+  test.assert(ok10 and expect_boolean(v10), "signalArg fresh options bag injected signal")
+
+  const user_sig = browser.binding("user_abort_signal")
+  defer user_sig:close()
+  const bag_with_sig = Options():set_handle("signal", user_sig)
+  local ok11, v11, _ = await_request_value(function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return api:invoke_async("withSignal", ok, fail, Value.is_string("preserved"), Value.is_options(bag_with_sig))
+  end)
+  test.assert(ok11 and expect_boolean(v11), "signalArg preserved caller-supplied signal")
+
+  const non_bag = browser.binding("sample_obj")
+  defer non_bag:close()
+  expect_browser_error(function ()
+    api:invoke_async("withSignal", noop, noop, Value.is_string("bad"), Value.is_handle(non_bag))
+  end, nil, "signalArg rejects non-bag live handle")
+
+  -- 6. Task:cancel triggers controller.abort() & drops RequestHolds (with cancel-vs-settle handle safety)
+  const cancelled_task = async.run<|integer, value|>(function (): integer
+    local _, val, _ = await_request_value(function (ok: Callable, fail: Callable): browser.BrowserRequest
+      return api:invoke_async("hangAbortable", ok, fail, Value.is_string("cancel-me"))
+    end)
+    case val
+    when is_handle(h) then h:close()
+    end
+    return 0
+  end)
+  timer.sleep(5)
+  cancelled_task:cancel()
+  const join_res = async.join(cancelled_task)
+  case join_res
+  when cancelled() then -- expected
+  else raise "cancelled_task did not report cancelled"
+  end
+
+  -- 7. Sync throw in target method aborts created controller & rolls back provisional pins
+  const prov_cb: Callable = function (...: Value): Value return Value.is_nil() end
+  expect_browser_error(function ()
+    api:invoke_async("syncThrowWithSignal", noop, noop, Value.is_callable(prov_cb))
+  end, nil, "sync throw in invoke_async aborts controller and rolls back")
+
+  -- 8. Raising completion callback still drops one-shot RequestHolds!
+  local raise_done = false
+  const raise_req = api:invoke_async("resolveVal", function (...: Value): Value
+    raise_done = true
+    raise "deliberate one-shot completion raise"
+  end, noop, Value.is_integer(1))
+  timer.sleep(10)
+  raise_req:close()
+  test.assert(raise_done, "raising one-shot completion ran")
+  return Value.is_boolean(true)
+end
+
+-- Helper for separate dispose() instances (detachable, retained, starting-state reentrant dispose)
+local function start_pending_async(...: Value): Value
+  const mode = expect_string(...[1])
+  const api = browser.binding("async_api")
+  defer api:close()
+  const noop: Callable = function (...: Value): Value return Value.is_nil() end
+  const req = api:invoke_async(mode, noop, noop)
+  -- Intentionally leave open for JS dispose() observation; close if mode == "startingDispose"
+  if mode == "startingDispose" then
+    req:close()
+  end
+  return Value.is_boolean(true)
+end
+
+-- Starts one detachable async request so JS can inject UNDELIVERED and check RequestHolds drop.
+local function start_undelivered_async(...: Value): Value
+  const api = browser.binding("async_api")
+  defer api:close()
+  const noop: Callable = function (...: Value): Value return Value.is_nil() end
+  local _: browser.BrowserRequest = api:invoke_async("resolveVal", noop, noop, Value.is_integer(5))
+  return Value.is_boolean(true)
+end
+
+-- ============================================================================
+-- §3.5A Restricted Non-Yielding Sync Callbacks (W1-D5)
+-- ============================================================================
+
+local sync_probes: {browser.BrowserSyncCallback} = {}
+
+-- W1-C9 helpers: allocate a distinct capturing closure inside a helper frame so no outer
+-- stack slot holds a strong reference; track it in a weak-value map to observe real
+-- Titan-side PIN_SYNC retention in pins_by_slot.
+local function weak_has(weak_map: {value: value}, key: value): boolean
+  return weak_map[key] ~= nil
+end
+local function make_fresh_sync_cb(weak_map: {value: value}, key: value, tag: integer): Callable
+  const cell = { tag }
+  const cb: Callable = function (...: Value): Value
+    return Value.is_integer(cell[1])
+  end
+  weak_map[key] = cb
+  return cb
+end
+
+local function run_sync_pin_control(weak_map: {value: value}): browser.BrowserSyncCallback
+  const cb = make_fresh_sync_cb(weak_map, "ctrl", -1)
+  return browser.sync_callback(cb)
+end
+
+local function try_sync_pin_oom_step(weak_map: {value: value}, step: integer): (boolean, integer)
+  const cb = make_fresh_sync_cb(weak_map, step, step)
+  local caught = false
+  local created: browser.BrowserSyncCallback? = nil
+  ffi.titan_bridge_test_arm_alloc_failure(L, step)
+  do
+    created = browser.sync_callback(cb)
+  catch
+    caught = true
+  end
+  const hits: integer = ffi.titan_bridge_test_finish_alloc_failure(L)
+  const pin? = created
+  if pin ~= nil then pin:close() end
+  return caught, hits
+end
+
+local function run_sync_callback_suite(...: Value): Value
+  const host_sync = browser.binding("sync_host")
+  defer host_sync:close()
+
+  -- 1. Basic lifecycle, sort(), traverse()
+  const cb_sort = browser.sync_callback(function (...: Value): Value
+    const a = expect_integer(...[1])
+    const b = expect_integer(...[2])
+    return Value.safe_int(a - b)
+  end)
+  test.assert(cb_sort:is_open(), "sync_callback starts open")
+  test.assert(expect_boolean(host_sync:invoke("testSort", Value.is_sync_callable(cb_sort))),
+    "Array.prototype.sort with sync callback")
+
+  -- 2. Same BrowserSyncCallback -> === JS function identity; two handles on same closure close independently
+  const shared_fn: Callable = function (...: Value): Value
+    return Value.is_integer(expect_integer(...[1]) + 10)
+  end
+  const sc1 = browser.sync_callback(shared_fn)
+  const sc2 = browser.sync_callback(shared_fn)
+  defer sc2:close()
+  test.assert(expect_boolean(host_sync:invoke("checkSameIdentity",
+    Value.is_sync_callable(sc1), Value.is_sync_callable(sc1))),
+    "same BrowserSyncCallback produces === JS fn")
+  test.assert(not expect_boolean(host_sync:invoke("checkSameIdentity",
+    Value.is_sync_callable(sc1), Value.is_sync_callable(sc2))),
+    "distinct BrowserSyncCallback handles produce distinct JS fns")
+
+  -- Hold same closure simultaneously as is_callable AND BrowserSyncCallback -> close sc1 leaves is_callable alive!
+  host_sync:invoke("registerBoth", Value.is_callable(shared_fn), Value.is_sync_callable(sc1))
+  sc1:close()
+  test.assert(not sc1:is_open(), "sc1 closed")
+  sc1:close() -- idempotent
+  -- sc2 still works!
+  test.assert(expect_integer(host_sync:invoke("callOnce", Value.is_sync_callable(sc2), Value.is_integer(5))) == 15,
+    "sc2 unaffected by closing sc1")
+  -- JS verifies is_callable wrapper still works while sc1 JS wrapper throws HANDLE with 0 Wasm entry!
+  cb_sort:close()
+  test.assert(not cb_sort:is_open(), "cb_sort closed")
+
+  -- 3. W1-C9: Titan-side weak-value map oracle observing actual PIN_SYNC retention in pins_by_slot.
+  -- Note: browser.sync_callback performs zero allocations after allocate_pin publishes the PIN_SYNC
+  -- entry at titan/browser/browser.browser.titan:1255-1260.
+  const weak_pins: {value: value} = {}
+  gc.weak(weak_pins)
+  -- Positive sensitivity control: live PIN_SYNC keeps closure alive across GC; closing releases it.
+  do
+    const ctrl_pin = run_sync_pin_control(weak_pins)
+    for _ = 1, 3 do gc.collect() end
+    test.assert(weak_has(weak_pins, "ctrl"),
+      "W1-C9 sensitivity control failed: live PIN_SYNC did not retain closure in pins_by_slot")
+    ctrl_pin:close()
+  end
+  for _ = 1, 3 do gc.collect() end
+  test.assert(not weak_has(weak_pins, "ctrl"),
+    "W1-C9 sensitivity control failed: closed PIN_SYNC failed to release closure")
+  -- Bounded OOM sweep walking every allocator fault position through first full success.
+  local oom_faults = 0
+  local last_step = -1
+  local reached_success = false
+  for step = 0, 32 do
+    last_step = step
+    const caught, hits = try_sync_pin_oom_step(weak_pins, step)
+    if caught and hits > 0 then
+      oom_faults = oom_faults + 1
+    elseif not caught then
+      test.assert(hits == 0, "unexpected allocator fault hit on succeeding sync_callback step")
+      reached_success = true
+      break
+    else
+      raise "sync_callback raised without allocator fault at step " .. step
+    end
+  end
+  test.assert(oom_faults > 0 and reached_success,
+    "sync_callback OOM sweep did not exercise fault+success (faults=" .. oom_faults .. ")")
+  for _ = 1, 3 do gc.collect() end
+  for step = 0, last_step do
+    test.assert(not weak_has(weak_pins, step),
+      "W1-C9 PIN_SYNC leaked closure at OOM step " .. step)
+  end
+  test.assert(expect_integer(host_sync:invoke("callOnce", Value.is_sync_callable(sc2), Value.is_integer(5))) == 15,
+    "sc2 corrupted after sync_callback OOM")
+  -- 4. Wrong-mode (PIN_SHARED identity invoked with TITAN_BROWSER_SYNC_REQUIRE_SYNC_PIN) rejected!
+  const shared_pin = browser.pin(shared_fn)
+  defer shared_pin:close()
+  const bad_id: foreign *titan_browser_identity = foreign titan_browser_identity.new()
+  const st, sl, gn = shared_pin:identity()
+  bad_id.state = st
+  bad_id.slot = sl
+  bad_id.generation = gn
+  const sync_res: foreign *titan_browser_sync_result = foreign titan_browser_sync_result.new()
+  sync_res.reserved = ffi.TITAN_BROWSER_SYNC_REQUIRE_SYNC_PIN
+  const wrong_status: integer = browser.call_sync(bad_id, 0, nil, sync_res)
+  if sync_res.message ~= nil then ffi.free(ffi.lmacro_unconst(sync_res.message)) end
+  if sync_res.trace ~= nil then ffi.free(ffi.lmacro_unconst(sync_res.trace)) end
+  test.assert(wrong_status ~= ffi.TITAN_BROWSER_OK,
+    "PIN_SHARED must be rejected when TITAN_BROWSER_SYNC_REQUIRE_SYNC_PIN is set")
+
+  -- 5. titan_no_switch inside sync callback refuses coroutine.*, async.*, browser.drive_*/relinquish/deliver
+  const no_switch_cb = browser.sync_callback(function (...: Value): Value
+    expect_any_error(function () coroutine.yield(nil, "sync-test") end, "synchronous callback", "coroutine.yield")
+    const co = coroutine.create(function (_: value): value return nil end, "sync-test")
+    expect_any_error(function () co:resume(nil) end, "synchronous callback", "coroutine.resume")
+    expect_any_error(function () async.yield() end, nil, "async.yield")
+    expect_any_error(function () browser.drive_begin() end, nil, "browser.drive_begin")
+    expect_any_error(function () browser.relinquish(0) end, nil, "browser.relinquish")
+    expect_any_error(function () browser.deliver() end, nil, "browser.deliver")
+    return Value.is_boolean(true)
+  end)
+  defer no_switch_cb:close()
+  test.assert(expect_boolean(host_sync:invoke("callOnce", Value.is_sync_callable(no_switch_cb))),
+    "titan_no_switch checks inside sync callback")
+
+  -- 6. Returning is_options from sync callback must fail cleanly
+  const bad_ret_cb = browser.sync_callback(function (...: Value): Value
+    return Value.is_options(Options():set_integer("a", 1))
+  end)
+  defer bad_ret_cb:close()
+  expect_browser_error(function ()
+    host_sync:invoke("callOnce", Value.is_sync_callable(bad_ret_cb))
+  end, nil, "returning BrowserOptions from sync callback rejected")
+
+  -- 7. Universal depth 16 succeeds; depth 17 rejects REENTRY without poisoning
+  local depth_cb: browser.BrowserSyncCallback? = nil
+  local depth17_msg = ""
+  depth_cb = browser.sync_callback(function (...: Value): Value
+    const rem = expect_integer(...[1])
+    if rem <= 1 then return Value.is_integer(1) end
+    const d? = depth_cb
+    if d == nil then raise "missing depth_cb" end
+    do
+      return Value.is_integer(1 + expect_integer(
+        host_sync:invoke("callOnce", Value.is_sync_callable(d), Value.is_integer(rem - 1))))
+    catch
+      if error is browser.BrowserError and #depth17_msg == 0 then
+        const berr: browser.BrowserError = error
+        depth17_msg = berr.message
+      end
+      raise error, traceback
+    end
+  end)
+  defer do
+    const d? = depth_cb
+    if d ~= nil then d:close() end
+  end
+  const d16? = depth_cb
+  if d16 ~= nil then
+    test.assert(expect_integer(host_sync:invoke("callOnce", Value.is_sync_callable(d16), Value.is_integer(16))) == 16,
+      "depth 16 sync callback must succeed")
+    expect_browser_error(function ()
+      host_sync:invoke("callOnce", Value.is_sync_callable(d16), Value.is_integer(17))
+    end, nil, "depth 17 sync callback must fail with REENTRY")
+    test.assert(string.find(depth17_msg, "nesting", 1, true) ~= nil,
+      "depth 17 leaf error must report nesting limit: " .. depth17_msg)
+    test.assert(expect_integer(host_sync:invoke("callOnce", Value.is_sync_callable(d16), Value.is_integer(2))) == 2,
+      "instance healthy after depth 17 refusal")
+  end
+
+  -- 8. Nested non-suspending hostOp + memory.grow() inside sync callback
+  const derived = browser.binding("derived_inst")
+  defer derived:close()
+  const grow_cb = browser.sync_callback(function (...: Value): Value
+    force_memory_grow(4)
+    return derived:invoke("baseAdd", ...[1])
+  end)
+  defer grow_cb:close()
+  test.assert(expect_integer(host_sync:invoke("callOnce", Value.is_sync_callable(grow_cb), Value.is_integer(33))) == 38,
+    "nested hostOp + memory.grow inside sync callback")
+
+  -- 9. Reentrant self-close inside sync callback completes current call & blocks next call
+  local self_close: browser.BrowserSyncCallback? = nil
+  self_close = browser.sync_callback(function (...: Value): Value
+    const me? = self_close
+    if me ~= nil then me:close() end
+    return Value.is_integer(777)
+  end)
+  const sc_ref? = self_close
+  if sc_ref ~= nil then
+    test.assert(expect_boolean(host_sync:invoke("testSelfClose", Value.is_sync_callable(sc_ref))),
+      "reentrant self-close contract")
+  end
+
+  -- 10. Export sync callbacks for JS-side callbackDepth > 0 reentry, failed return decode, and post-dispose/poison tests
+  const reentry_probe = browser.sync_callback(function (...: Value): Value
+    const sh = browser.binding("sync_host")
+    defer sh:close()
+    return sh:invoke("probeReentryDuringCallback")
+  end)
+  host_sync:invoke("storeSyncProbe", Value.is_string("reentry"), Value.is_sync_callable(reentry_probe))
+  const ret_fresh_callable = browser.sync_callback(function (...: Value): Value
+    return Value.is_callable(function (...: Value): Value return Value.is_integer(55) end)
+  end)
+  host_sync:invoke("storeSyncProbe", Value.is_string("fresh_callable_ret"), Value.is_sync_callable(ret_fresh_callable))
+  const ret_exposed_callable = browser.sync_callback(function (...: Value): Value
+    return Value.is_callable(shared_fn)
+  end)
+  host_sync:invoke("storeSyncProbe", Value.is_string("exposed_callable_ret"), Value.is_sync_callable(ret_exposed_callable))
+
+  -- Keep probes open until explicitly closed via close_sync_probes
+  sync_probes[1] = reentry_probe
+  sync_probes[2] = ret_fresh_callable
+  sync_probes[3] = ret_exposed_callable
+  return Value.is_boolean(true)
+end
+
+local function close_sync_probes(...: Value): Value
+  for idx = #sync_probes, 1, -1 do
+    sync_probes[idx]:close()
+    sync_probes[idx] = nil
+  end
+  return Value.is_boolean(true)
+end
+
+-- ============================================================================
+-- §3.5B Non-DOM EventTarget Coalescing, Barriers, Overflow & Abort (Node + Chromium)
+-- ============================================================================
+
+local active_ev_req: browser.BrowserRequest? = nil
+local ev_log: {string} = {}
+local ev_err_log: {string} = {}
+
+local function setup_non_dom_events(...: Value): Value
+  const mode = expect_string(...[1])
+  const target = browser.binding("event_target")
+  defer target:close()
+  ev_log = {}
+  ev_err_log = {}
+
+  if mode == "pre_aborted" then
+    const sig = browser.binding("aborted_signal")
+    defer sig:close()
+    const req = browser.listen_dom_events(
+      target,
+      { browser.DomEventSpec { type = "keydown" } },
+      function (...: Value): Value
+        ev_log[#ev_log + 1] = "unexpected"
+        return Value.is_nil()
+      end,
+      function (...: Value): Value
+        ev_err_log[#ev_err_log + 1] = "unexpected_err"
+        return Value.is_nil()
+      end,
+      browser.DomEventConfig { signal = sig })
+    -- Already retired: close is idempotent no-op
+    req:close()
+    return Value.is_boolean(true)
+  end
+
+  local live_sig: Handle? = nil
+  defer do
+    const s? = live_sig
+    if s ~= nil then s:close() end
+  end
+  local cfg: browser.DomEventConfig? = nil
+  if mode == "overflow" then
+    cfg = browser.DomEventConfig { max_queue = 4 }
+  elseif mode == "in_flight_abort" then
+    const sig = browser.binding("live_signal")
+    live_sig = sig
+    cfg = browser.DomEventConfig { max_queue = 16, signal = sig }
+  end
+
+  const specs: {browser.DomEventSpec} = {
+    browser.DomEventSpec { type = "pointermove", coalesce = "replace" },
+    browser.DomEventSpec { type = "keydown", coalesce = "none" },
+    browser.DomEventSpec { type = "wheel", coalesce = "accumulate" },
+  }
+  active_ev_req = browser.listen_dom_events(target, specs,
+    function (...: Value): Value
+      const ev_type = expect_string(...[1])
+      if ev_type == "pointermove" then
+        const cx = expect_float(...[4])
+        ev_log[#ev_log + 1] = "move:" .. (cx as integer)
+      elseif ev_type == "keydown" then
+        const code = expect_string(...[4])
+        ev_log[#ev_log + 1] = "key:" .. code
+      elseif ev_type == "wheel" then
+        const dx = expect_float(...[4])
+        const dy = expect_float(...[5])
+        const dm = (...[7]):as_safe_int() or -1
+        const cnt = (...[14]):as_safe_int() or 0
+        ev_log[#ev_log + 1] = "wheel:" .. (dx as integer) .. "," .. (dy as integer) .. ",m=" .. dm .. ",c=" .. cnt
+      end
+      return Value.is_nil()
+    end,
+    function (...: Value): Value
+      const msg = expect_string(...[1])
+      local is_term = false
+      if #... >= 3 then is_term = expect_boolean(...[3]) end
+      ev_err_log[#ev_err_log + 1] = (is_term and "TERM:" or "ERR:") .. msg
+      return Value.is_nil()
+    end,
+    cfg)
+  return Value.is_boolean(true)
+end
+
+local function read_non_dom_events(...: Value): Value
+  local out = ""
+  for idx = 1, #ev_log do
+    if idx > 1 then out = out .. "|" end
+    out = out .. ev_log[idx]
+  end
+  local errs = ""
+  for idx = 1, #ev_err_log do
+    if idx > 1 then errs = errs .. "|" end
+    errs = errs .. ev_err_log[idx]
+  end
+  return Value.is_string(out .. "##" .. errs)
+end
+
+local function close_non_dom_events(...: Value): Value
+  const req? = active_ev_req
+  active_ev_req = nil
+  if req ~= nil then
+    req:close()
+    req:close()
+  end
+  return Value.is_boolean(true)
+end
+
+-- Custom Proxy-backed user listener must receive ONLY ordinary subscribe(emit) (W1-D6)
+local function test_custom_proxy_listener(...: Value): Value
+  const src = browser.binding("custom_proxy_listener")
+  defer src:close()
+  local got = 0
+  const req = src:listen(function (...: Value): Value
+    got = expect_integer(...[1])
+    return Value.is_nil()
+  end, function (...: Value): Value
+    return Value.is_nil()
+  end)
+  defer req:close()
+  timer.sleep(5)
+  test.assert(got == 555, "custom proxy listener did not emit")
+  return Value.is_boolean(true)
+end
+
+-- ============================================================================
+-- §3.6 HandleScope Full Integration (W1-D7)
+-- ============================================================================
+local function abandon_scope_raising(log: {string})
+  const co = coroutine.create(function (_: value): value
+    const ab_scope = Scope(3)
+    defer ab_scope:close()
+    ab_scope:track_cleanup(function () log[#log + 1] = "first" end)
+    ab_scope:acquire_handle(function (): Handle return browser.binding("sample_obj") end)
+    ab_scope:track_cleanup(function ()
+      log[#log + 1] = "raising"
+      raise "abandon-cleanup-err"
+    end)
+    coroutine.yield(nil, "scope-abandon")
+    return nil
+  end, "scope-abandon")
+  co:resume(nil)
+end
+
+local function abandon_scope_yielding(): Scope
+  const s = Scope(1)
+  const co = coroutine.create(function (_: value): value
+    s:track_cleanup(function ()
+      coroutine.yield(nil, "scope-abandon")
+    end)
+    s:close()
+    return nil
+  end, "scope-abandon")
+  co:resume(nil)
+  test.assert(not s:is_closed(), "scope still SCOPE_CLOSING while yielding cleanup suspended")
+  expect_any_error(function () s:close() end, nil, "reentrant close while yielding cleanup suspended")
+  return s
+end
+
+local function run_handle_scope_suite(...: Value): Value
+  const api = browser.binding("async_api")
+  defer api:close()
+  const noop: Callable = function (...: Value): Value return Value.is_nil() end
+
+  -- 1. Heterogeneous tracking (handle, request full close, sync callback, domain cleanup) + strict LIFO
+  const order: {string} = {}
+  do
+    const scope = Scope(4)
+    defer scope:close()
+    const h = scope:acquire_handle(function (): Handle return browser.binding("derived_inst") end)
+    const r = scope:acquire_request(function (): browser.BrowserRequest
+      return api:invoke_async("hangAbortable", noop, noop, Value.is_string("scope-req"))
+    end)
+    const sc = scope:acquire_sync_callback(function (...: Value): Value return Value.is_nil() end)
+    -- Domain cleanup registered AFTER handle: runs BEFORE handle closes!
+    scope:track_cleanup(function ()
+      order[#order + 1] = "domain:" .. expect_string(h:get("label"))
+      test.assert(sc:is_open(), "sync callback still open when domain cleanup runs")
+    end)
+    test.assert(scope:len() == 4, "4 tracked items")
+    -- r is tracked; leaving scope calls r:close() (dropping both slot and RequestHolds)
+    local _ = r
+  end
+  test.assert(#order == 1 and string.find(order[1], "domain:", 1, true) == 1, "LIFO domain cleanup ran")
+
+  -- 2. Closed scope: acquire_request NEVER calls factory; track_request closes req before re-raising
+  const closed_scope = Scope(1)
+  closed_scope:close()
+  local factory_called = false
+  expect_any_error(function ()
+    closed_scope:acquire_request(function (): browser.BrowserRequest
+      factory_called = true
+      return api:invoke_async("hangAbortable", noop, noop, Value.is_string("never"))
+    end)
+  end, nil, "acquire_request on closed scope")
+  test.assert(not factory_called, "acquire_request on closed scope must NOT call factory")
+
+  const raw_req = api:invoke_async("hangAbortable", noop, noop, Value.is_string("track-closed"))
+  expect_any_error(function () closed_scope:track_request(raw_req) end, nil,
+    "track_request on closed scope raises and closes req")
+
+  -- 3. factory() closing scope before returning a live BrowserRequest closes that request immediately & raises!
+  const self_closing_scope = Scope(1)
+  expect_any_error(function ()
+    self_closing_scope:acquire_request(function (): browser.BrowserRequest
+      const live_r = api:invoke_async("hangAbortable", noop, noop, Value.is_string("factory-closed-scope"))
+      self_closing_scope:close()
+      return live_r
+    end)
+  end, "closed", "factory closing scope must close returned request and raise")
+
+  -- 4. Nested / concurrent acquire_* + track_* + move_*_to preserve capacity >= count + pending_acquires!
+  const outer = Scope(1)
+  defer outer:close()
+  const donor = Scope(2)
+  defer donor:close()
+  const moved_h = donor:acquire_handle(function (): Handle return browser.binding("sample_obj") end)
+  const acquired_outer = outer:acquire_handle(function (): Handle
+    -- While outer has pending_acquires == 1, nested track_handle and move_handle_to must grow outer
+    -- without consuming outer's reserved headroom!
+    const inner_h = browser.binding("sample_obj")
+    outer:track_handle(inner_h)
+    test.assert(donor:move_handle_to(moved_h, outer), "move_handle_to during pending acquire")
+    return browser.binding("derived_inst")
+  end)
+  test.assert(outer:len() == 3 and donor:len() == 0, "nested acquire + track + move all stored without collision")
+  test.assert(expect_string(acquired_outer:get("label")) ~= "", "outer acquired handle valid")
+  -- W1-C10: HandleScope:reserve(maxinteger) fails cleanly and preserves live tracked resources
+  expect_any_error(function () outer:reserve(0x7fffffffffffffff) end, "maximum limit",
+    "live HandleScope:reserve(maxinteger) rejected")
+  test.assert(outer:len() == 3 and not outer:is_closed(), "live scope count preserved after overflow reserve")
+  test.assert(expect_string(acquired_outer:get("label")) ~= "", "tracked handle intact after overflow reserve")
+  const src_s = Scope(2)
+  defer src_s:close()
+  const dst_s = Scope(1)
+  defer dst_s:close()
+  const h_a = src_s:acquire_handle(function (): Handle return browser.binding("sample_obj") end)
+  const h_b = src_s:acquire_handle(function (): Handle return browser.binding("sample_obj") end)
+  expect_any_error(function () src_s:move_to(closed_scope) end, nil, "move_to closed target raises")
+  test.assert(src_s:len() == 2, "failed move_to leaves source untouched")
+  test.assert(src_s:detach_handle(h_a), "detach_handle found")
+  test.assert(not src_s:detach_handle(h_a), "second detach_handle returns false")
+  h_a:close()
+  src_s:move_to(dst_s)
+  test.assert(src_s:len() == 0 and dst_s:len() == 1, "move_to transferred remaining entry")
+  test.assert(dst_s:detach_handle(h_b), "moved handle present in dst")
+  h_b:close()
+
+  -- 6. Raising cleanup continues closing remaining entries on normal exit, preserving first error + traceback
+  local ran_after_err = false
+  local caught_first = false
+  do
+    const err_scope = Scope(3)
+    defer err_scope:close()
+    err_scope:track_cleanup(function () ran_after_err = true end)
+    err_scope:track_cleanup(function () raise "second-cleanup-err" end)
+    err_scope:track_cleanup(function () raise "first-cleanup-err" end)
+  catch
+    caught_first = true
+    test.assert(error is string and string.find(error as string, "first-cleanup-err", 1, true) ~= nil,
+      "first LIFO error must win")
+    test.assert(#traceback > 0, "original traceback preserved")
+  end
+  test.assert(caught_first and ran_after_err, "all cleanups ran past raising entries")
+
+  -- 7. Raising cleanup + suspension safety across Task cancellation
+  local cancel_cleaned = 0
+  const cancel_task = async.run<|integer, value|>(function (): integer
+    const t_scope = Scope(3)
+    defer t_scope:close()
+    t_scope:track_cleanup(function () cancel_cleaned = cancel_cleaned + 1 end)
+    t_scope:acquire_request(function (): browser.BrowserRequest
+      return api:invoke_async("hangAbortable", noop, noop, Value.is_string("task-cancel-scope"))
+    end)
+    t_scope:track_cleanup(function ()
+      cancel_cleaned = cancel_cleaned + 1
+      raise "cleanup-error-during-cancel"
+    end)
+    timer.sleep(500)
+    return 0
+  end)
+  timer.sleep(5)
+  cancel_task:cancel()
+  async.join(cancel_task)
+  test.assert(cancel_cleaned == 2, "all cleanups ran on Task cancellation even when one raised")
+
+  -- 8. Abandoned coroutine unwind: both raising cleanup AND yielding misuse on last entry (count == 0)
+  const abandon_log: {string} = {}
+  abandon_scope_raising(abandon_log)
+  for _ = 1, 4 do gc.collect() end
+  test.assert(#abandon_log == 2 and abandon_log[1] == "raising" and abandon_log[2] == "first",
+    "abandoned coroutine unwind drained all cleanups past raising entry (count=" .. #abandon_log .. ")")
+
+  -- Yielding cleanup misuse on LAST entry (count == 0 when cleanup yields!) ->
+  -- reentrant check raises SCOPE_CLOSING while suspended, then abandoned unwind finalizes SCOPE_CLOSED!
+  const final_s = abandon_scope_yielding()
+  for _ = 1, 4 do gc.collect() end
+  test.assert(final_s:is_closed(), "abandoned unwind unconditionally finalized SCOPE_CLOSED even when count == 0")
+  final_s:close() -- idempotent
+
+  return Value.is_boolean(true)
+end
+-- ============================================================================
+-- Focused R1 Review Regressions (W1-C1, W1-C2, W1-C3, W1-C4, W1-C6)
+-- ============================================================================
+
+local w1_c2_temps: {Handle} = {}
+
+local function close_w1_c2_temps(...: Value): Value
+  for idx = #w1_c2_temps, 1, -1 do
+    w1_c2_temps[idx]:close()
+    w1_c2_temps[idx] = nil
+  end
+  return Value.is_boolean(true)
+end
+
+local function return_nonpassable_fn_handle(...: Value): Value
+  const derived = browser.binding("derived_inst")
+  defer derived:close()
+  const h = expect_handle(derived:invoke("getUnmarkedFn"))
+  w1_c2_temps[#w1_c2_temps + 1] = h
+  return Value.is_handle(h)
+end
+
+local function return_opaque_handle(...: Value): Value
+  const derived = browser.binding("derived_inst")
+  defer derived:close()
+  const h = expect_handle(derived:invoke("getOpaqueBytes"))
+  w1_c2_temps[#w1_c2_temps + 1] = h
+  return Value.is_handle(h)
+end
+
+local function noop_cb(...: Value): Value
+  return Value.is_boolean(true)
+end
+
+local function run_w1_c1_c2_c4_regressions(...: Value): Value
+  const derived = browser.binding("derived_inst")
+  defer derived:close()
+  const singleton = browser.binding("singleton_root")
+  defer singleton:close()
+  const id_bind = browser.binding("id_fn")
+  defer id_bind:close()
+  const hit = expect_handle(derived:invoke("makeHit"))
+  defer hit:close()
+  const noop: Callable = function (...: Value): Value return Value.is_nil() end
+
+  -- W1-C1: bindingPolicies enforced identically on call & call_async, bindingsAsync enforced on sync call,
+  -- AND empty-string binding name "" enforces policy across both modes!
+  const branded_async = browser.binding("branded_async_target")
+  defer branded_async:close()
+  expect_browser_error(function () branded_async:call(Value.is_handle(singleton)) end,
+    "requires nominal brand 'HitResult'", "W1-C1 bindingPolicies denied on sync call")
+  expect_browser_error(function ()
+    const r = branded_async:call_async(noop, noop, Value.is_handle(singleton))
+    r:close()
+  end, "requires nominal brand 'HitResult'", "W1-C1 bindingPolicies denied on call_async")
+  const ok_ba, val_ba, _ = await_request_value(function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return branded_async:call_async(ok, fail, Value.is_handle(hit))
+  end)
+  test.assert(ok_ba and expect_integer(val_ba) == 77, "W1-C1 branded_async_target valid call_async failed")
+
+  const async_only_pol = browser.binding("async_only_policy_target")
+  defer async_only_pol:close()
+  expect_browser_error(function () async_only_pol:call(Value.is_handle(singleton)) end,
+    "requires nominal brand 'HitResult'", "W1-C1 bindingsAsync argBrands denied on sync call")
+
+  const empty_bind = browser.binding("")
+  defer empty_bind:close()
+  expect_browser_error(function () empty_bind:call(Value.is_handle(singleton)) end,
+    "requires nominal brand 'HitResult'", "W1-C1 empty-string binding denied on sync call")
+  expect_browser_error(function ()
+    const r = empty_bind:call_async(noop, noop, Value.is_handle(singleton))
+    r:close()
+  end, "requires nominal brand 'HitResult'", "W1-C1 empty-string binding denied on call_async")
+  test.assert(expect_integer(empty_bind:call(Value.is_handle(hit))) == 77,
+    "W1-C1 empty-string binding valid sync call failed")
+
+  -- W1-C2: opaqueReturn keeps Uint8Array and CallableView opaque (rights = 0 Handle, never auto-copied/unwrapped)
+  const opq_bytes = expect_handle(derived:invoke("getOpaqueBytes"))
+  defer opq_bytes:close()
+  expect_browser_error(function () browser.typed_array_byte_length(opq_bytes) end,
+    "lacks required buffer capability", "W1-C2 opaque Uint8Array denies bufferRead")
+  expect_browser_error(function () browser.typed_array_read_bytes(opq_bytes) end,
+    "lacks required buffer capability", "W1-C2 opaque Uint8Array denies read_bytes")
+  expect_browser_error(function () id_bind:call(Value.is_handle(opq_bytes)) end,
+    "not authorized to be passed", "W1-C2 opaque Uint8Array not passable")
+  const inspect_opq_bytes = browser.binding("inspect_opaque_bytes")
+  defer inspect_opq_bytes:close()
+  test.assert(expect_boolean(inspect_opq_bytes:call(Value.is_handle(opq_bytes))),
+    "W1-C2 opaque Uint8Array accepted by acceptsOpaque binding")
+
+  const opq_cb = expect_handle(derived:invoke("echoOpaque", Value.is_callable(noop)))
+  defer opq_cb:close()
+  expect_browser_error(function () opq_cb:call() end,
+    "not authorized for direct call", "W1-C2 opaque CallableView not directly callable")
+  expect_browser_error(function () id_bind:call(Value.is_handle(opq_cb)) end,
+    "not authorized to be passed", "W1-C2 opaque CallableView not passable")
+
+  -- W1-C2: Sync callback return passability (returning unmarked fn or opaque handle denied!)
+  const host_sync = browser.binding("sync_host")
+  defer host_sync:close()
+  const leaked_fn = expect_handle(derived:invoke("getUnmarkedFn"))
+  defer leaked_fn:close()
+  const ret_unmarked_sync = browser.sync_callback(function (...: Value): Value
+    return Value.is_handle(leaked_fn)
+  end)
+  defer ret_unmarked_sync:close()
+  expect_browser_error(function ()
+    host_sync:invoke("callOnce", Value.is_sync_callable(ret_unmarked_sync))
+  end, "not authorized", "W1-C2 sync callback returning non-passable fn handle denied")
+  const ret_opaque_sync = browser.sync_callback(function (...: Value): Value
+    return Value.is_handle(opq_bytes)
+  end)
+  defer ret_opaque_sync:close()
+  expect_browser_error(function ()
+    host_sync:invoke("callOnce", Value.is_sync_callable(ret_opaque_sync))
+  end, "not authorized", "W1-C2 sync callback returning opaque handle denied")
+
+  -- W1-C4: Foreign JS objects rejected by titan:fetch and titan:websocket SDK bindings
+  const fetch_b = browser.binding("titan:fetch")
+  defer fetch_b:close()
+  const ws_b = browser.binding("titan:websocket")
+  defer ws_b:close()
+  const fake_fetch = browser.binding("fake_fetch_session")
+  defer fake_fetch:close()
+  const fake_ws = browser.binding("fake_ws_socket")
+  defer fake_ws:close()
+  const fake_ws_frame = browser.binding("fake_ws_frame")
+  defer fake_ws_frame:close()
+  expect_browser_error(function ()
+    fetch_b:call(Value.is_string("close"), Value.is_handle(fake_fetch))
+  end, nil, "W1-C4 titan:fetch close rejects foreign session")
+  expect_browser_error(function ()
+    const r = fetch_b:start(noop, noop, Value.is_string("read"), Value.is_handle(fake_fetch))
+    r:close()
+  end, nil, "W1-C4 titan:fetch read rejects foreign session")
+  expect_browser_error(function ()
+    ws_b:call(Value.is_string("take"), Value.is_handle(fake_ws_frame))
+  end, nil, "W1-C4 titan:websocket take rejects foreign frame")
+  expect_browser_error(function ()
+    ws_b:call(Value.is_string("buffered"), Value.is_handle(fake_ws))
+  end, nil, "W1-C4 titan:websocket buffered rejects foreign socket")
+  expect_browser_error(function ()
+    ws_b:call(Value.is_string("send"), Value.is_handle(fake_ws), Value.is_bytes("hi"))
+  end, nil, "W1-C4 titan:websocket send rejects foreign socket")
+  expect_browser_error(function ()
+    ws_b:call(Value.is_string("close"), Value.is_handle(fake_ws), Value.is_integer(1000), Value.is_string(""))
+  end, nil, "W1-C4 titan:websocket close rejects foreign socket")
+
+  return Value.is_boolean(true)
+end
+
+local function check_sync_throw_diag(diag: Handle, inspect: Handle, method: string, tag: string)
+  local caught = false
+  do
+    diag:invoke(method)
+  catch
+    caught = true
+    test.assert(error is browser.BrowserError, "W1-C3 sync " .. method .. " must raise BrowserError")
+    const err: browser.BrowserError = error
+    defer err:close()
+    test.assert(expect_boolean(inspect:call(Value.is_string(tag), Value.is_handle(err.thrown))),
+      "W1-C3 sync " .. method .. " diagnostic inspection failed")
+  end
+  test.assert(caught, "W1-C3 sync " .. method .. " did not throw")
+end
+
+local function check_async_reject_diag(
+    inspect: Handle,
+    start_fn: function (Callable, Callable): browser.BrowserRequest,
+    tag: string)
+  local ok_count = 0
+  local fail_count = 0
+  local inspected = false
+  local inspect_err = ""
+  const task = async.running()
+  const token = async.ResumeToken("w1_c3.diag." .. tag)
+  const req = start_fn(function (...: Value): Value
+    ok_count = ok_count + 1
+    task:resume(token)
+    return Value.is_nil()
+  end, function (...: Value): Value
+    defer task:resume(token)
+    fail_count = fail_count + 1
+    do
+      const thrown_h = expect_handle(...[2])
+      defer thrown_h:close()
+      test.assert(expect_boolean(inspect:call(Value.is_string(tag), Value.is_handle(thrown_h))),
+        "W1-C3 async " .. tag .. " diagnostic inspection failed")
+      inspected = true
+    catch
+      if error is string then
+        inspect_err = error
+      elseif error is browser.BrowserError then
+        const berr: browser.BrowserError = error
+        inspect_err = berr.message
+        berr:close()
+      else
+        inspect_err = "unexpected error object"
+      end
+    end
+    return Value.is_nil()
+  end)
+  defer req:close()
+  async.suspend(token, function () req:cancel() catch end)
+  test.assert(#inspect_err == 0, "W1-C3 async " .. tag .. " callback error: " .. inspect_err)
+  test.assert(ok_count == 0 and fail_count == 1 and inspected,
+    "W1-C3 async " .. tag .. " expected exactly 1 failure (ok=" .. ok_count .. ", fail=" .. fail_count .. ")")
+end
+
+local function run_w1_c3_sync_ingress(...: Value): Value
+  const ret_foreign = browser.binding("return_foreign_sync")
+  defer ret_foreign:close()
+  expect_browser_error(function ()
+    const v = ret_foreign:call()
+    case v
+    when is_handle(h) then h:close()
+    end
+  end, nil, "W1-C3 foreign-instance sync wrapper rejected on binding return ingress")
+  const ret_closed = browser.binding("return_closed_sync")
+  defer ret_closed:close()
+  expect_browser_error(function ()
+    const v = ret_closed:call()
+    case v
+    when is_handle(h) then h:close()
+    end
+  end, nil, "W1-C3 closed sync wrapper rejected on binding return ingress")
+
+  -- W1-C3 diagnostic failure routes: sync throw + invoke_async rejection + await_promise rejection
+  -- with foreign sync wrapper, closed sync wrapper, foreign/released async wrapper, and ordinary Error.
+  const diag = browser.binding("diag_host")
+  defer diag:close()
+  const inspect = browser.binding("inspect_diag_cause")
+  defer inspect:close()
+
+  check_sync_throw_diag(diag, inspect, "throwForeignSync", "foreign_sync")
+  check_sync_throw_diag(diag, inspect, "throwClosedSync", "closed_sync")
+  check_sync_throw_diag(diag, inspect, "throwForeignAsync", "foreign_async")
+  check_sync_throw_diag(diag, inspect, "throwOrdinaryError", "ordinary")
+
+  check_async_reject_diag(inspect, function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return diag:invoke_async("rejectForeignSync", ok, fail)
+  end, "foreign_sync")
+  check_async_reject_diag(inspect, function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return diag:invoke_async("rejectClosedSync", ok, fail)
+  end, "closed_sync")
+  check_async_reject_diag(inspect, function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return diag:invoke_async("rejectForeignAsync", ok, fail)
+  end, "foreign_async")
+  check_async_reject_diag(inspect, function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return diag:invoke_async("rejectOrdinaryError", ok, fail)
+  end, "ordinary")
+
+  const p_foreign = expect_handle(diag:invoke("makeRejectForeignSyncPromise"))
+  defer p_foreign:close()
+  check_async_reject_diag(inspect, function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return p_foreign:await_promise(ok, fail)
+  end, "foreign_sync")
+  const p_closed = expect_handle(diag:invoke("makeRejectClosedSyncPromise"))
+  defer p_closed:close()
+  check_async_reject_diag(inspect, function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return p_closed:await_promise(ok, fail)
+  end, "closed_sync")
+  const p_async = expect_handle(diag:invoke("makeRejectForeignAsyncPromise"))
+  defer p_async:close()
+  check_async_reject_diag(inspect, function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return p_async:await_promise(ok, fail)
+  end, "foreign_async")
+  const p_ord = expect_handle(diag:invoke("makeRejectOrdinaryPromise"))
+  defer p_ord:close()
+  check_async_reject_diag(inspect, function (ok: Callable, fail: Callable): browser.BrowserRequest
+    return p_ord:await_promise(ok, fail)
+  end, "ordinary")
+
+  return Value.is_boolean(true)
+end
+local function run_w1_c6_shadowed_callable_rollback(...: Value): Value
+  const shadowed = browser.binding("shadowed_inst")
+  defer shadowed:close()
+  const derived = browser.binding("derived_inst")
+  defer derived:close()
+  const kept_fn: Callable = function (...: Value): Value return Value.is_integer(99) end
+  const save_kept = browser.binding("save_w1_c6_kept")
+  defer save_kept:close()
+  -- Expose kept_fn first so we verify denied shadowed ops do NOT invalidate already-exposed wrappers
+  save_kept:call(Value.is_callable(kept_fn))
+  expect_browser_error(function ()
+    shadowed:invoke("baseAdd", Value.is_callable(function (...: Value): Value return Value.is_nil() end))
+  end, "shadowed", "W1-C6 shadowed direct invoke with fresh callable")
+  expect_browser_error(function ()
+    shadowed:set("label", Value.is_callable(function (...: Value): Value return Value.is_nil() end))
+  end, "shadowed", "W1-C6 shadowed direct set with fresh callable")
+  expect_browser_error(function ()
+    derived:invoke_path("shadowedVec", "sum", Value.is_callable(function (...: Value): Value return Value.is_nil() end))
+  end, "shadowed", "W1-C6 shadowed path invoke with fresh callable")
+  expect_browser_error(function ()
+    derived:invoke_path("vec", "nonexistent", Value.is_callable(function (...: Value): Value return Value.is_nil() end))
+  end, "browser reflection denies", "W1-C6 denied path invoke with fresh callable")
+  expect_browser_error(function ()
+    shadowed:invoke("baseAdd", Value.is_callable(kept_fn))
+  end, "shadowed", "W1-C6 shadowed direct invoke with already-exposed callable")
+  return Value.is_boolean(true)
+end
+
+-- ============================================================================
+-- Module initialization & test runner entrypoint
+-- ============================================================================
+
+do
+  ffi.gate_test_publish()
+  publish("run_closed_by_default", run_closed_by_default)
+  publish("run_legacy_unmanifested", run_legacy_unmanifested)
+  publish("run_reflection_suite", run_reflection_suite)
+  publish("check_callback_arg_attenuation", check_callback_arg_attenuation)
+  publish("run_cross_state_and_forged", run_cross_state_and_forged)
+  publish("create_cross_child", create_cross_child)
+  publish("close_cross_child", close_cross_child)
+  publish("run_options_and_rollback", run_options_and_rollback)
+  publish("run_bytes_mode1", run_bytes_mode1)
+  publish("run_bytes_mode2_and_owned", run_bytes_mode2_and_owned)
+  publish("run_bytes_under_mutated_accessors", run_bytes_under_mutated_accessors)
+  publish("run_dataview_error_under_hooks", run_dataview_error_under_hooks)
+  publish("run_bytes_webgl", run_bytes_webgl)
+  publish("run_vm_blob_probe", run_vm_blob_probe)
+  publish("run_promise_suite", run_promise_suite)
+  publish("start_pending_async", start_pending_async)
+  publish("start_undelivered_async", start_undelivered_async)
+  publish("run_sync_callback_suite", run_sync_callback_suite)
+  publish("close_sync_probes", close_sync_probes)
+  publish("setup_non_dom_events", setup_non_dom_events)
+  publish("read_non_dom_events", read_non_dom_events)
+  publish("close_non_dom_events", close_non_dom_events)
+  publish("test_custom_proxy_listener", test_custom_proxy_listener)
+  publish("run_handle_scope_suite", run_handle_scope_suite)
+  publish("noop_cb", noop_cb)
+  publish("close_w1_c2_temps", close_w1_c2_temps)
+  publish("return_nonpassable_fn_handle", return_nonpassable_fn_handle)
+  publish("return_opaque_handle", return_opaque_handle)
+  publish("run_w1_c1_c2_c4_regressions", run_w1_c1_c2_c4_regressions)
+  publish("run_w1_c3_sync_ingress", run_w1_c3_sync_ingress)
+  publish("run_w1_c6_shadowed_callable_rollback", run_w1_c6_shadowed_callable_rollback)
+end

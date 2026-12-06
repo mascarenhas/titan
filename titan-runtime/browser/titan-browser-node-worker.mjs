@@ -1,4 +1,5 @@
 import { lstat, readFile, readlink, realpath } from "node:fs/promises";
+import { registerHooks } from "node:module";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { classify, execute, knownTrap, normalizeProcessesManifest, observeImage, reason, relativePath } from "./titan-browser-page.mjs";
@@ -99,5 +100,23 @@ async function run(config) {
             globalThis.gc();
         },
     };
-    await execute(config, host);
+    let importHooks;
+    if (config.importMap && typeof config.importMap === "object") {
+        const mappedImports = new Map();
+        for (const [spec, rel] of Object.entries(config.importMap)) {
+            mappedImports.set(spec, pathToFileURL(await asset(rel)).href);
+        }
+        importHooks = registerHooks({
+            resolve(specifier, context, nextResolve) {
+                const mapped = mappedImports.get(specifier);
+                if (mapped !== undefined) return { url: mapped, shortCircuit: true };
+                return nextResolve(specifier, context);
+            },
+        });
+    }
+    try {
+        await execute(config, host);
+    } finally {
+        importHooks?.deregister?.();
+    }
 }

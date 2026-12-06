@@ -1,0 +1,605 @@
+--- Pure-Titan scoped LIFO cleanup helper (`HandleScope`) for `titan.browser`.
+-- @module titan.browser
+-- @usage standard-library-browser.md
+
+local const SCOPE_OPEN = 0
+local const SCOPE_CLOSING = 1
+local const SCOPE_CLOSED = 2
+
+local const ENTRY_EMPTY = 0
+local const ENTRY_HANDLE = 1
+local const ENTRY_REQUEST = 2
+local const ENTRY_SYNC_CALLBACK = 3
+local const ENTRY_CLEANUP = 4
+
+local const MAX_SCOPE_CAPACITY = 1073741824
+
+-- Manual tagged multi-optional fields are deliberately used instead of a Titan
+-- union so pre-reserved ScopeEntry records can be filled in place with zero
+-- heap allocations (a union variant allocates a fresh userdata box on fill).
+local record ScopeEntry
+  kind: integer
+  handle: BrowserHandle?
+  request: BrowserRequest?
+  sync_cb: BrowserSyncCallback?
+  cleanup: (function (): ())?
+end
+
+--- Scoped LIFO cleanup owner for heterogeneous browser handles, requests, sync callbacks, and synchronous domain cleanups.
+-- Pair `const scope = browser.HandleScope()` with `defer scope:close()` and prefer
+-- `acquire_handle`, `acquire_request`, and `acquire_sync_callback` so slot headroom is
+-- reserved before host acquisition. All closures registered via `track_cleanup` must be
+-- synchronous (non-yielding).
+-- @usage standard-library-browser.md#handle-scopes
+record HandleScope
+  local const entries: {ScopeEntry}
+  local count: integer
+  local capacity: integer
+  local pending_acquires: integer
+  local state: integer
+end
+
+local function clear_entry(entry: ScopeEntry)
+  entry.kind = ENTRY_EMPTY
+  entry.handle = nil
+  entry.request = nil
+  entry.sync_cb = nil
+  entry.cleanup = nil
+end
+
+local function run_entry_cleanup(entry: ScopeEntry)
+  const kind = entry.kind
+  const handle? = entry.handle
+  const request? = entry.request
+  const sync_cb? = entry.sync_cb
+  const cleanup? = entry.cleanup
+  clear_entry(entry)
+  if kind == ENTRY_HANDLE and handle ~= nil then
+    handle:close()
+  elseif kind == ENTRY_REQUEST and request ~= nil then
+    request:close()
+  elseif kind == ENTRY_SYNC_CALLBACK and sync_cb ~= nil then
+    sync_cb:close()
+  elseif kind == ENTRY_CLEANUP and cleanup ~= nil then
+    cleanup()
+  end
+end
+
+local function HandleScope:require_open()
+  if self.state == SCOPE_CLOSING then
+    raise "browser handle scope is already closing"
+  elseif self.state ~= SCOPE_OPEN then
+    raise "browser handle scope is closed"
+  end
+end
+
+-- Enforce `self.capacity >= self.count + self.pending_acquires + needed` uniformly
+-- across every writer (`HandleScope.new`, `reserve`, `acquire_*`, `track_*`,
+-- `move_to`, `move_*_to`) so concurrent or nested writes never consume headroom
+-- reserved for in-flight acquires. Bounds checks use subtraction against
+-- `MAX_SCOPE_CAPACITY` so large values (such as `math.maxinteger`) never wrap.
+local function HandleScope:ensure_headroom(needed: integer, exact: boolean?)
+  if needed < 0 then
+    raise "browser handle scope reserve count cannot be negative"
+  end
+  self:require_open()
+  const used = self.count + self.pending_acquires
+  if needed > MAX_SCOPE_CAPACITY - used then
+    raise "browser handle scope capacity exceeds maximum limit"
+  end
+  const required = used + needed
+  if required <= self.capacity then
+    return
+  end
+  local target_cap = required
+  if exact ~= true then
+    target_cap = self.capacity
+    if target_cap < 4 then
+      target_cap = 4
+    end
+    while target_cap < required do
+      if target_cap > MAX_SCOPE_CAPACITY // 2 then
+        target_cap = MAX_SCOPE_CAPACITY
+      else
+        target_cap = target_cap * 2
+      end
+    end
+  end
+  for index = self.capacity + 1, target_cap do
+    self.entries[index] = ScopeEntry {
+      kind = ENTRY_EMPTY,
+      handle = nil,
+      request = nil,
+      sync_cb = nil,
+      cleanup = nil,
+    }
+    self.capacity = index
+  end
+end
+
+local function HandleScope:trim_empty()
+  while self.count > 0 and self.entries[self.count].kind == ENTRY_EMPTY do
+    self.count = self.count - 1
+  end
+end
+
+--- Create a new open `HandleScope`, optionally pre-allocating `initial_capacity` cleanup slots.
+-- @param initial_capacity Optional non-negative initial slot capacity (default `0`).
+-- @return A new open `HandleScope`.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope.new(initial_capacity: integer?): HandleScope
+  const cap = initial_capacity or 0
+  if cap < 0 then
+    raise "browser handle scope initial capacity cannot be negative"
+  end
+  const scope: HandleScope = {
+    entries = {},
+    count = 0,
+    capacity = 0,
+    pending_acquires = 0,
+    state = SCOPE_OPEN,
+  }
+  if cap > 0 then
+    scope:ensure_headroom(cap, true)
+  end
+  return scope
+end
+
+--- Pre-reserve capacity for at least `additional` more entries beyond currently tracked entries and in-flight acquisitions.
+-- @param additional Non-negative number of extra entries to reserve.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope:reserve(additional: integer)
+  self:ensure_headroom(additional)
+end
+
+--- Pre-reserve slot headroom, invoke `factory`, and adopt the returned `BrowserHandle` with zero post-acquisition allocations.
+-- If the scope is not open or reservation fails, `factory` is not invoked.
+-- If the scope closes while `factory` is executing, the returned handle is closed immediately before raising.
+-- @param factory Zero-argument function returning a `BrowserHandle`.
+-- @return The tracked `BrowserHandle`.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope:acquire_handle(factory: function (): BrowserHandle): BrowserHandle
+  self:ensure_headroom(1)
+  self.pending_acquires = self.pending_acquires + 1
+  defer do
+    self.pending_acquires = self.pending_acquires - 1
+  end
+  const handle = factory()
+  if self.state ~= SCOPE_OPEN then
+    do
+      handle:close()
+    catch
+    end
+    raise "browser handle scope was closed during acquisition"
+  end
+  const idx = self.count + 1
+  const entry = self.entries[idx]
+  entry.kind = ENTRY_HANDLE
+  entry.handle = handle
+  entry.request = nil
+  entry.sync_cb = nil
+  entry.cleanup = nil
+  self.count = idx
+  return handle
+end
+
+--- Pre-reserve slot headroom, invoke `factory`, and adopt the returned `BrowserRequest` with zero post-acquisition allocations.
+-- Recommended over `track_request` because `BrowserRequest` has no GC finalizer.
+-- If the scope closes while `factory` is executing, the returned request is closed immediately before raising.
+-- @param factory Zero-argument function returning a `BrowserRequest`.
+-- @return The tracked `BrowserRequest`.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope:acquire_request(factory: function (): BrowserRequest): BrowserRequest
+  self:ensure_headroom(1)
+  self.pending_acquires = self.pending_acquires + 1
+  defer do
+    self.pending_acquires = self.pending_acquires - 1
+  end
+  const req = factory()
+  if self.state ~= SCOPE_OPEN then
+    do
+      req:close()
+    catch
+    end
+    raise "browser handle scope was closed during acquisition"
+  end
+  const idx = self.count + 1
+  const entry = self.entries[idx]
+  entry.kind = ENTRY_REQUEST
+  entry.handle = nil
+  entry.request = req
+  entry.sync_cb = nil
+  entry.cleanup = nil
+  self.count = idx
+  return req
+end
+
+--- Pre-reserve slot headroom, create a `BrowserSyncCallback` for `callback`, and adopt it atomically.
+-- If the scope closes during acquisition, the created `BrowserSyncCallback` is closed immediately before raising.
+-- @param callback Restricted non-yielding synchronous callback function.
+-- @return The tracked `BrowserSyncCallback`.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope:acquire_sync_callback(
+    callback: function (...: BrowserValue): BrowserValue): BrowserSyncCallback
+  self:ensure_headroom(1)
+  self.pending_acquires = self.pending_acquires + 1
+  defer do
+    self.pending_acquires = self.pending_acquires - 1
+  end
+  const cb = sync_callback(callback)
+  if self.state ~= SCOPE_OPEN then
+    do
+      cb:close()
+    catch
+    end
+    raise "browser handle scope was closed during acquisition"
+  end
+  const idx = self.count + 1
+  const entry = self.entries[idx]
+  entry.kind = ENTRY_SYNC_CALLBACK
+  entry.handle = nil
+  entry.request = nil
+  entry.sync_cb = cb
+  entry.cleanup = nil
+  self.count = idx
+  return cb
+end
+
+--- Track an already-acquired `BrowserHandle` for LIFO `:close()` cleanup.
+-- If the scope is closed/closing or reserving headroom fails, closes `handle` before re-raising.
+-- @param handle `BrowserHandle` to adopt.
+-- @return `handle`.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope:track_handle(handle: BrowserHandle): BrowserHandle
+  do
+    self:ensure_headroom(1)
+  catch
+    do
+      handle:close()
+    catch
+    end
+    raise
+  end
+  const idx = self.count + 1
+  const entry = self.entries[idx]
+  entry.kind = ENTRY_HANDLE
+  entry.handle = handle
+  entry.request = nil
+  entry.sync_cb = nil
+  entry.cleanup = nil
+  self.count = idx
+  return handle
+end
+
+--- Track an already-acquired `BrowserRequest` for full LIFO `:close()` cleanup (slot + holds).
+-- If the scope is closed/closing or reserving headroom fails, closes `request` before re-raising.
+-- Prefer `acquire_request` to eliminate any failure window between acquisition and adoption.
+-- @param request `BrowserRequest` to adopt.
+-- @return `request`.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope:track_request(request: BrowserRequest): BrowserRequest
+  do
+    self:ensure_headroom(1)
+  catch
+    do
+      request:close()
+    catch
+    end
+    raise
+  end
+  const idx = self.count + 1
+  const entry = self.entries[idx]
+  entry.kind = ENTRY_REQUEST
+  entry.handle = nil
+  entry.request = request
+  entry.sync_cb = nil
+  entry.cleanup = nil
+  self.count = idx
+  return request
+end
+
+--- Track an already-acquired `BrowserSyncCallback` for LIFO `:close()` cleanup.
+-- If the scope is closed/closing or reserving headroom fails, closes `cb` before re-raising.
+-- @param cb `BrowserSyncCallback` to adopt.
+-- @return `cb`.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope:track_sync_callback(cb: BrowserSyncCallback): BrowserSyncCallback
+  do
+    self:ensure_headroom(1)
+  catch
+    do
+      cb:close()
+    catch
+    end
+    raise
+  end
+  const idx = self.count + 1
+  const entry = self.entries[idx]
+  entry.kind = ENTRY_SYNC_CALLBACK
+  entry.handle = nil
+  entry.request = nil
+  entry.sync_cb = cb
+  entry.cleanup = nil
+  self.count = idx
+  return cb
+end
+
+--- Register a synchronous (non-yielding) domain cleanup closure to run in LIFO order on `close()`.
+-- If the scope is closed/closing or reserving headroom fails, raises without invoking `cleanup`.
+-- @param cleanup Non-yielding cleanup callback.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope:track_cleanup(cleanup: function (): ())
+  self:ensure_headroom(1)
+  const idx = self.count + 1
+  const entry = self.entries[idx]
+  entry.kind = ENTRY_CLEANUP
+  entry.handle = nil
+  entry.request = nil
+  entry.sync_cb = nil
+  entry.cleanup = cleanup
+  self.count = idx
+end
+
+--- Detach the most recently tracked occurrence of `handle` from this scope without closing it.
+-- @param handle `BrowserHandle` to detach.
+-- @return `true` if `handle` was found and detached, `false` otherwise.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope:detach_handle(handle: BrowserHandle): boolean
+  self:require_open()
+  for index = self.count, 1, -1 do
+    const entry = self.entries[index]
+    if entry.kind == ENTRY_HANDLE and entry.handle == handle then
+      clear_entry(entry)
+      self:trim_empty()
+      return true
+    end
+  end
+  return false
+end
+
+--- Detach the most recently tracked occurrence of `request` from this scope without closing it.
+-- @param request `BrowserRequest` to detach.
+-- @return `true` if `request` was found and detached, `false` otherwise.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope:detach_request(request: BrowserRequest): boolean
+  self:require_open()
+  for index = self.count, 1, -1 do
+    const entry = self.entries[index]
+    if entry.kind == ENTRY_REQUEST and entry.request == request then
+      clear_entry(entry)
+      self:trim_empty()
+      return true
+    end
+  end
+  return false
+end
+
+--- Detach the most recently tracked occurrence of `cb` from this scope without closing it.
+-- @param cb `BrowserSyncCallback` to detach.
+-- @return `true` if `cb` was found and detached, `false` otherwise.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope:detach_sync_callback(cb: BrowserSyncCallback): boolean
+  self:require_open()
+  for index = self.count, 1, -1 do
+    const entry = self.entries[index]
+    if entry.kind == ENTRY_SYNC_CALLBACK and entry.sync_cb == cb then
+      clear_entry(entry)
+      self:trim_empty()
+      return true
+    end
+  end
+  return false
+end
+
+--- Detach all tracked entries from this scope without running their cleanups.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope:detach_all()
+  self:require_open()
+  for index = 1, self.count do
+    clear_entry(self.entries[index])
+  end
+  self.count = 0
+end
+
+--- Atomically transfer all tracked entries from this scope to `target` in original registration order.
+-- Pre-reserves headroom on `target` before mutating `self`; if reservation fails, `self` is unchanged.
+-- @param target Destination open `HandleScope`.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope:move_to(target: HandleScope)
+  self:require_open()
+  target:require_open()
+  if target == self then
+    return
+  end
+  local needed = 0
+  for index = 1, self.count do
+    if self.entries[index].kind ~= ENTRY_EMPTY then
+      needed = needed + 1
+    end
+  end
+  if needed == 0 then
+    self.count = 0
+    return
+  end
+  target:ensure_headroom(needed)
+  for index = 1, self.count do
+    const src = self.entries[index]
+    if src.kind ~= ENTRY_EMPTY then
+      const dst_idx = target.count + 1
+      const dst = target.entries[dst_idx]
+      dst.kind = src.kind
+      dst.handle = src.handle
+      dst.request = src.request
+      dst.sync_cb = src.sync_cb
+      dst.cleanup = src.cleanup
+      target.count = dst_idx
+      clear_entry(src)
+    end
+  end
+  self.count = 0
+end
+
+--- Atomically move the most recently tracked occurrence of `handle` from this scope to `target`.
+-- Pre-reserves headroom on `target` before mutating `self`.
+-- @param handle `BrowserHandle` to transfer.
+-- @param target Destination open `HandleScope`.
+-- @return `true` if `handle` was found and moved, `false` otherwise.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope:move_handle_to(handle: BrowserHandle, target: HandleScope): boolean
+  self:require_open()
+  target:require_open()
+  for index = self.count, 1, -1 do
+    const src = self.entries[index]
+    if src.kind == ENTRY_HANDLE and src.handle == handle then
+      if target == self then
+        return true
+      end
+      target:ensure_headroom(1)
+      const dst_idx = target.count + 1
+      const dst = target.entries[dst_idx]
+      dst.kind = ENTRY_HANDLE
+      dst.handle = handle
+      dst.request = nil
+      dst.sync_cb = nil
+      dst.cleanup = nil
+      target.count = dst_idx
+      clear_entry(src)
+      self:trim_empty()
+      return true
+    end
+  end
+  return false
+end
+
+--- Atomically move the most recently tracked occurrence of `request` from this scope to `target`.
+-- Pre-reserves headroom on `target` before mutating `self`.
+-- @param request `BrowserRequest` to transfer.
+-- @param target Destination open `HandleScope`.
+-- @return `true` if `request` was found and moved, `false` otherwise.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope:move_request_to(request: BrowserRequest, target: HandleScope): boolean
+  self:require_open()
+  target:require_open()
+  for index = self.count, 1, -1 do
+    const src = self.entries[index]
+    if src.kind == ENTRY_REQUEST and src.request == request then
+      if target == self then
+        return true
+      end
+      target:ensure_headroom(1)
+      const dst_idx = target.count + 1
+      const dst = target.entries[dst_idx]
+      dst.kind = ENTRY_REQUEST
+      dst.handle = nil
+      dst.request = request
+      dst.sync_cb = nil
+      dst.cleanup = nil
+      target.count = dst_idx
+      clear_entry(src)
+      self:trim_empty()
+      return true
+    end
+  end
+  return false
+end
+
+--- Atomically move the most recently tracked occurrence of `cb` from this scope to `target`.
+-- Pre-reserves headroom on `target` before mutating `self`.
+-- @param cb `BrowserSyncCallback` to transfer.
+-- @param target Destination open `HandleScope`.
+-- @return `true` if `cb` was found and moved, `false` otherwise.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope:move_sync_callback_to(
+    cb: BrowserSyncCallback,
+    target: HandleScope): boolean
+  self:require_open()
+  target:require_open()
+  for index = self.count, 1, -1 do
+    const src = self.entries[index]
+    if src.kind == ENTRY_SYNC_CALLBACK and src.sync_cb == cb then
+      if target == self then
+        return true
+      end
+      target:ensure_headroom(1)
+      const dst_idx = target.count + 1
+      const dst = target.entries[dst_idx]
+      dst.kind = ENTRY_SYNC_CALLBACK
+      dst.handle = nil
+      dst.request = nil
+      dst.sync_cb = cb
+      dst.cleanup = nil
+      target.count = dst_idx
+      clear_entry(src)
+      self:trim_empty()
+      return true
+    end
+  end
+  return false
+end
+
+--- Return the number of currently active tracked entries in this scope.
+-- @return Active tracked entry count.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope:len(): integer
+  local active = 0
+  for index = 1, self.count do
+    if self.entries[index].kind ~= ENTRY_EMPTY then
+      active = active + 1
+    end
+  end
+  return active
+end
+
+--- Report whether this scope has finished closing.
+-- @return `true` after `close()` completes, `false` while open or closing.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope:is_closed(): boolean
+  return self.state == SCOPE_CLOSED
+end
+
+--- Synchronously close all tracked entries in LIFO order, continuing past raising entries.
+-- Idempotent once closed; raises if called reentrantly while closing is already in progress.
+-- Re-raises the first cleanup error with its original traceback after all remaining entries close.
+-- @usage standard-library-browser.md#handle-scopes
+function HandleScope:close()
+  if self.state == SCOPE_CLOSED then
+    return
+  end
+  if self.state == SCOPE_CLOSING then
+    raise "browser handle scope is already closing"
+  end
+  self.state = SCOPE_CLOSING
+  defer do
+    while self.count > 0 do
+      const idx = self.count
+      self.count = idx - 1
+      const entry = self.entries[idx]
+      if entry.kind ~= ENTRY_EMPTY then
+        run_entry_cleanup(entry)
+      catch
+      end
+    end
+    self.state = SCOPE_CLOSED
+  end
+  local has_error = false
+  local first_error: value = nil
+  local first_trace = ""
+  while self.count > 0 do
+    const idx = self.count
+    self.count = idx - 1
+    const entry = self.entries[idx]
+    if entry.kind ~= ENTRY_EMPTY then
+      run_entry_cleanup(entry)
+    catch
+      if not has_error then
+        has_error = true
+        first_error = error
+        first_trace = traceback
+      end
+    end
+  end
+  self.state = SCOPE_CLOSED
+  if has_error then
+    raise first_error, first_trace
+  end
+end

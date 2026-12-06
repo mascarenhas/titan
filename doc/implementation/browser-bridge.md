@@ -3,10 +3,11 @@
 The core JavaScript bridge uses the browser JSPI backend and the single
 persistent image lifecycle. It adds no second coroutine driver and no native
 message format, and JavaScript has no general synchronous call into Titan:
-every application entry is a promised export. Two narrow entries are
+every application entry is a promised export. Three narrow entries are
 synchronous and run in no-switch mode on a callback thread: [synchronous C
-callbacks](#synchronous-c-callbacks) and [wrapper
-release](#synchronous-wrapper-release). The bridge supplies the [drive
+callbacks](#synchronous-c-callbacks), restricted synchronous JavaScript
+callbacks (`BrowserSyncCallback`, sharing `titan_browser_call_sync`), and
+[wrapper release](#synchronous-wrapper-release). The bridge supplies the [drive
 interface](#drive-interface-and-delivery) that a scheduler uses, not a
 scheduler. The public Titan API is [JavaScript
 bindings](../language/standard-library-browser.md); [the browser
@@ -18,7 +19,7 @@ runner, deployment, and fatal engine classifications.
 | Owner | Files |
 | --- | --- |
 | Installed C layout and JS import contract | `titan-runtime/titan/browser.h` |
-| Browser-only Titan API, pin table, foreign trampolines, and protected entries | `titan/browser.browser.titan` |
+| Browser-only Titan API, pin table, reflection/options/buffers/events/HandleScope contributors, foreign trampolines, and protected entries | `titan/browser/` folder module (`browser.browser.titan` main + `reflection`, `options`, `buffers`, `events`, `handle_scope`) |
 | Generated image launcher and weak C export forwards | `titan-compiler/browserentry.lua` and `driver.browser_entrypoint_contents` |
 | Wasm factory (JSPI owner, WASI imports, bridge imports, trace adapter), loader, storage runtime and worker, and standalone portable peer | the [JavaScript files](#javascript-files) under `titan-runtime/browser/` |
 | Browser runtime/provider staging | `Makefile` and `scripts/browser_sdk.lua` |
@@ -55,8 +56,10 @@ The loader's parts:
 | --- | --- | --- |
 | Public object, admission, `operate`, `entry`, `initialize`, `run`, `runThread`, `dispose` | One promise per operation (`operationKinds`: `initialize`, `initialize_thread`, `entry`, `thread_entry`, `invoke`, `close`, `gate_guarded`), the lifecycle state, the pending completion, which failure an operation reports, and the references that disposal must drop | The embedder-facing promise API; entering Wasm through a promising export |
 | `create` environment snapshot | The embedder's `NAME=value` strings (empty by default) or raw NUL-delimited `rawEnvEntries` byte arrays handed to spawned `titan.thread` Workers, served to `wasi-libc` via `wasi_snapshot_preview1.environ_sizes_get` / `environ_get` | Holding and validating the embedder's option data; byte-preserving WASI environ handoff |
-| Slot table and `CallableView` wrappers | JavaScript values with their state, generation, and units; one wrapper per pin with its logical-release flag | Holding JavaScript values and host objects |
-| Marshalling (`snapshotArguments`, `writeValue`, `valuesAt`, `completionAt`, `importResponse`) | Nothing between calls | Converting JavaScript values to and from the records of `titan/browser.h` |
+| Slot table, `CallableView`, and `syncCallables` wrappers | JavaScript values with their state, generation, rights bitmask, optional `nominalBrand`/`bindingName`/`awaitPolicy`, and units; one `CallableView` per `PIN_SHARED` pin and one frozen sync function per `PIN_SYNC` `BrowserSyncCallback` | Holding JavaScript values, capability metadata, and host objects |
+| Reflection manifest (`compileReflectionManifest`, `hostOp`) | Compiled `byPrototype`, `byCtor`, `byTarget`, `byNominal`, `bindingCaps`, `bindingPolicies`, and `bindingsAsync` tables | Descriptor-owner-authenticated reflection and egress capability enforcement |
+| Bulk byte transfer (`hostBytesSink`) | Nothing between calls (uses `options.directBlobBorrow` and live Wasm memory views) | Constructing retained `TypedArray`s and feeding zero-copy `Blob`, `ImageData`, and WebGL sinks |
+| Marshalling (`snapshotArguments`, `writeValue`, `valuesAt`, `completionAt`, `importResponse`) | Nothing between calls | Converting JavaScript values and outbound `BrowserOptions` bags to and from the records of `titan/browser.h` |
 | Queue (`queue`, `batch`) | Notifications, request events, and calls that wait for `drain()` or a drive, with each queued call's promise | JavaScript values that have no slot yet; items that wait for a point where Wasm can be entered |
 | Pending Task-form calls (`openTasks`) | Delivered Task-form calls whose Task has not reported its outcome, with each call's promise | The embedder-facing promise API; promises waiting for a Titan-reported outcome |
 | Requests | The detachable cell of each promise or listener continuation, the host cancel function, the ownership form, the completion and failure targets, and the terminal promise that disposal awaits; no callable hold accounting | Promise and listener continuations |
@@ -65,13 +68,16 @@ The loader's parts:
 | SDK sources (`titan:timeout`, `titan:interval`, `titan:driver`, `titan:stdout`, `titan:stderr`, `titan:stdin`, `titan:stdio`) | One bounded host timer per arm, the two driver callables, output-entry settlement promises, the optional input function (1-line delegation to `owner.processes?.stdinSource` when virtual processes are linked), and declared backings; long-wait chunking belongs to `timer.browser.titan` | Host timer APIs; the embedder's byte source, sinks, end hooks, declared backings and promises |
 | `titan:fetch` SDK source | Per session, one `AbortController`, the settled `Response`, and its `ReadableStreamDefaultReader`; nothing about headers, modes, or redirects | `fetch`, `AbortController`, and stream-reader promises; whether the host has an HTTP cache |
 | `titan:websocket` SDK source | Per connection, the `WebSocket` object, its three named listeners, and one holder object per received message until Titan takes or closes it | The host `WebSocket` object, its event listeners, and its `readyState` and `bufferedAmount` |
+| `titan:dom_events`, `titan:raf`, `titan:resize` SDK sources | Per listener, coalescing queue slots, discrete queue counters, DOM/rAF/ResizeObserver handles, and optional `AbortSignal` hooks | Dispatch-time `preventDefault`/`closest()`/`getAttribute()`, `requestAnimationFrame`, and `ResizeObserver` without per-event Wasm reentry |
 | `titan:vfs` and `titan:sqlite3` SDK sources | Delegated to `BrowserStorage` (`titan-browser-vfs.mjs`) and `titanBrowserSql` (`titan-browser-sql.mjs`) when linked; unlinked images resolve `titan:vfs` to an `ENOSYS` stub | Storage worker durability barriers (`FileSystemSyncAccessHandle.flush`) and off-thread SQLite frame dispatch |
 | `titan:process` SDK source | Delegated to `titanBrowserProcess` (`titan-browser-process.mjs`) when linked (`0 B` when unlinked); owns `create`, `attach`, `abort`, `write`, `in_eof`, `credit`, `rclose`, `is_running`, and `kill` | Dedicated Worker lifecycle, `MessageChannel` pipe transport, and strict CSP violation correlation |
 | `titan:thread` SDK source | Delegated to `owner.threads?.binding(state)` (`titan-browser-thread.mjs`) when linked (`0 B` when unlinked); `set_spawn_env` validates the per-instance 128-bit `capKey`, while `wait_send`, `wait_recv`, `wait_finish`, `wait_retire`, and `cancel` additionally enforce exact-u32 kind-typed realm leases | `Atomics.waitAsync` `WaitHub` subscription multiplexing and raw-byte spawn environment handoff |
 
-`titan-browser-run.mjs`, `titan-browser-page.mjs`, and
-`titan-browser-node-worker.mjs` are [the runner](browser-target.md#the-runner):
-host tooling outside the image.
+`titan-browser-run.mjs`, `titan-browser-page.mjs` (which also owns
+`normalizeBindingsModules` for `--bindings` module merging and defaults
+`directBlobBorrow: true` for Chromium runner runs in `startPage`, while Node
+runner runs keep `false`), and `titan-browser-node-worker.mjs` are
+[the runner](browser-target.md#the-runner): host tooling outside the image.
 
 ## Generated launcher and foreign-function trampolines
 
@@ -107,14 +113,17 @@ rules](standard-library-maintenance.md#keep-c-and-the-lua-c-api-to-what-titan-ca
    `titan_browser_\u2133_release_callable_titan` as `__attribute__((weak))`. When
    `titan.browser` is linked into the image, `titan_browser_invoke` and
    `titan_browser_release_callable` forward in one line to those public
-   `foreign function`s in `titan/browser.browser.titan`. In a C-only protocol
+   `foreign function`s in `titan/browser/browser.browser.titan`. In a C-only protocol
    or probe image without `titan.browser` the weak pointers are `NULL`: the
    promised invoke entry then reports an admitted failure through
    `titan_browser_invalid_entry`, and the synchronous release entry, which has
    no completion, returns `TITAN_BROWSER_STATE`. The C entries for
-   [synchronous callbacks](#synchronous-c-callbacks) forward the same way.
+   [synchronous callbacks](#synchronous-c-callbacks) forward the same way;
+   `titan_browser_call_sync` is also exported (`TITAN_WASM_EXPORT`, never
+   wrapped in `WebAssembly.promising`) so JavaScript `BrowserSyncCallback`
+   wrappers share the same non-suspending trampoline.
 3. **Foreign trampoline (`invoke`) and protected Titan entry (`invoke_entry`):**
-   The public foreign function in `titan/browser.browser.titan` uses
+   The public foreign function in `titan/browser/browser.browser.titan` uses
    header-free C primitive parameter types so consumers of `"browser"` need no
    `foreign import`. The trampoline checks `titan_browser_entry_allowed`,
    recovers the `titan_browser_state_record *` through
@@ -231,7 +240,7 @@ slots created during close, when Lua suppresses new reachability finalizers.
 `gc.finalizable<|value|>(owner, finalizer)` callback shape, initially with an
 inert slot, then adopts the live unit.
 
-Callable pinning lives entirely in `titan/browser.browser.titan` in per-state
+Callable pinning lives entirely in `titan/browser/browser.browser.titan` in per-state
 module variables (`pins_by_slot: {Pin}`, `pins_by_fn: {value: Pin}`,
 `free_slots: {integer}`, `slot_generations: {integer}`, and
 `next_slot: integer`), with no `luaL_ref`, registry tables, or uservalue tables:
@@ -434,13 +443,24 @@ learn about the callback only through `titan_no_switch`.
   and the next thread and ends the admission. The trampoline then follows
   the raw Lua C API rules of the [standard-library maintenance guard-rails](standard-library-maintenance.md#keep-c-and-the-lua-c-api-to-what-titan-cannot-do).
   It is not an application API.
-- **No-switch mode.** `titan/ffi.h` defines `titan_no_switch(L)` for wasm
-  builds as the import `titan_browser_in_callback()`, true while
-  `callbackDepth > 0`, and as the constant 0 natively. The flag is per
-  instance because the engine stack that cannot suspend is the instance's
-  one stack, whichever Lua state the callback entered. `coroutine` and
-  `async` consult it to refuse or defer switches
-  ([coroutines](coroutines.md#synchronous-callbacks)).
+- **No-switch mode, depth counters, and `BrowserSyncCallback`:** `titan/ffi.h`
+  defines `titan_no_switch(L)` for wasm builds as the import
+  `titan_browser_in_callback()`, true while `backend.callbackDepth > 0`, and as
+  the constant 0 natively. `backend.callbackDepth` (updated by
+  `titan_browser_host_callback(state, +1/-1)` in `titan-wasm-factory.mjs`)
+  tracks every synchronous callback level — authored C `call_sync`,
+  `callback_enter`, `release_callable`, and JavaScript `BrowserSyncCallback`
+  calls — enforcing `TITAN_BROWSER_MAX_SYNC_CALLBACK_DEPTH = 16` alongside
+  `state_record.callback_depth`. Separately, `BrowserOwner.callSyncFromJS`
+  brackets each JavaScript-initiated `BrowserSyncCallback` call with
+  `this.syncCallbackDepth++`/`--` so `admission()`, `callAdmission()`,
+  `drain()`, and disposal checks immediately reject reentrant async entries
+  with `TITAN_BROWSER_REENTRY` even when `inHost === 0`. `callSyncFromJS` sets
+  `TITAN_BROWSER_SYNC_EXPOSE_CALLABLE | TITAN_BROWSER_SYNC_REQUIRE_SYNC_PIN`
+  in `titan_browser_sync_result.reserved` so JS wrappers can invoke only
+  `PIN_SYNC` slots (never `PIN_SHARED` slots) and own exposing or rolling back
+  any returned `CallableView`. `coroutine` and `async` consult `titan_no_switch`
+  to refuse or defer switches ([coroutines](coroutines.md#synchronous-callbacks)).
 - **Switches that escape the check.** In the bridge library, `transfer`,
   the suspending path of `destroy` and `relinquish` refuse a switch when no
   promising entry holds the owner or a callback runs (`switchRefused`): they
@@ -559,10 +579,20 @@ through `owner.output` into that stream's queue before returning, never starts
 a sink, and retains no borrowed Wasm pointer.
 
 Kinds are `NIL = 0`, `BOOLEAN = 1`, `INTEGER = 2`, `FLOAT = 3`, `STRING = 4`,
-`BYTES = 5`, `HANDLE = 6`, `CALLABLE = 7`, and `REQUEST = 8`. `REQUEST` is the
-import result kind for `host_start`. Statuses are `OK = 0`, `TITAN_ERROR = 1`,
-`JS_ERROR = 2`, `STATE = 3`, and `MEMORY = 4`. All fields below use unsigned
-32-bit widths unless specified otherwise.
+`BYTES = 5`, `HANDLE = 6`, `CALLABLE = 7`, `REQUEST = 8`,
+`SYNC_CALLABLE = 9`, and `OPTIONS = 10`. `REQUEST` is the import result kind
+for `host_start`. Request modes (`enum titan_browser_request_mode`) are
+`START = 0`, `LISTEN = 1`, `START_INVOKE_ASYNC = 2`, `START_CALL_ASYNC = 3`,
+and `START_AWAIT_PROMISE = 4`. Statuses are `OK = 0`, `TITAN_ERROR = 1`,
+`JS_ERROR = 2`, `STATE = 3`, and `MEMORY = 4`. Shared structural limits in
+`titan/browser.h` are `TITAN_BROWSER_MAX_OPTIONS_DEPTH = 2`,
+`TITAN_BROWSER_MAX_OPTIONS_PAIRS = 64`,
+`TITAN_BROWSER_MAX_OPTIONS_KEY_BYTES = 256`, and
+`TITAN_BROWSER_MAX_SYNC_CALLBACK_DEPTH = 16`. Three reviewed `entry`-class
+imports in `scripts/browser_imports.lua` support reflection, bulk byte
+transfer, and synchronous JS callbacks: `titan_browser_host_op`,
+`titan_browser_host_bytes_sink`, and `titan_browser_host_sync_callable_close`.
+All fields below use unsigned 32-bit widths unless specified otherwise.
 
 ### `titan_browser_value` — 32 bytes, alignment 8
 
@@ -575,6 +605,17 @@ import result kind for `host_start`. Statuses are `OK = 0`, `TITAN_ERROR = 1`,
 | 20 | `length` | Exact byte count |
 | 24 | `slot` | State-local handle/callable slot |
 | 28 | `generation` | Exact live generation |
+
+### `titan_browser_option_entry` — 40 bytes, alignment 8
+
+Outbound `OPTIONS` values store `bytes = (const unsigned char *)entries` (8-byte
+aligned, or `NULL` when `length == 0`) and `length = entry_count` (`0..64`):
+
+| Offset | Field | Meaning |
+| --- | --- | --- |
+| 0 | `key` | wasm32 UTF-8 key pointer (at most 256 bytes, never `"__proto__"`) |
+| 4 | `key_length` | Exact UTF-8 byte count |
+| 8 | `value` | Embedded 32-byte `titan_browser_value` (at most depth 2; callables forbidden) |
 
 ### `titan_browser_delivery` — 32 bytes, alignment 8
 
@@ -608,7 +649,7 @@ and raises `browser.BrowserError` after return, retaining that exact value. A
 `MEMORY`/error response without a thrown unit instead raises an ordinary
 protected memory/diagnostic error before constructing an owner; zero
 slot/generation never reaches trusted adoption. Message and `STRING`/`BYTES`
-result buffers are freed by `response_dispose` in `titan/browser.browser.titan`
+result buffers are freed by `response_dispose` in `titan/browser/browser.browser.titan`
 on every path. Unadopted `HANDLE`, `REQUEST`, and thrown-value units are
 released there too; wrappers clear fields when their completed Titan owner
 adopts a unit. Thus allocation while building a Titan owner/error cannot leak
@@ -883,6 +924,94 @@ its state closes, because no Titan code runs for the event. One is the double
 fault in an idle `drain()`, which has no drive to hand the item back to. The
 other is a failure inside `invoke_work` before it calls the callback, such as
 a handle argument that is no longer live.
+
+## Capability-attenuated reflection and manifest enforcement
+
+Public contract: [capability-attenuated reflection](../language/standard-library-browser.md#capability-attenuated-reflection).
+`compileReflectionManifest` in `titan-browser.mjs` validates `options.reflection`
+(one version-1 manifest or a non-empty array of version-1 manifests) once in
+`create()` and builds seven immutable lookup tables: `byPrototype`, `byCtor`,
+`byTarget`, `byNominal`, `bindingCaps`, `bindingPolicies`, and `bindingsAsync`.
+Unknown properties, non-1 versions, forbidden constructors (`Object`,
+`Function`, `Proxy`, `Reflect`, `eval`, async/generator constructors),
+`Object.prototype`/`Function.prototype`, `globalThis` targets, forbidden member
+names (`__proto__`, `prototype`, `constructor`, `__define*`/`__lookup*`),
+undeclared nominal references, and conflicting rules throw `TypeError`
+synchronously. Shared security predicates (`acceptsOpaque`, `returnCaps`,
+`resultBrand`, `callableReturn`, `passableFnReturn`, `opaqueReturn`,
+`awaitPolicy`, `argBrands`, `argCaps`) are normalized across `bindingPolicies`
+and `bindingsAsync` so synchronous `call` and asynchronous `call_async` enforce
+identical authority.
+
+At runtime, `hostOp` dispatches the eight `enum titan_browser_op_kind`
+operations (`OP_GET = 1` through `OP_INVOKE_PATH = 8`):
+
+- **Resolution order (`resolveMemberRule`):** static rules on `byCtor` (when
+  the target is a function), then `byTarget`, then `byNominal` (via the slot's
+  `nominalBrand`), then prototype walk up to depth 32 against `byPrototype`
+  (stopping before `Object.prototype` and `Function.prototype`).
+- **Descriptor pinning and shadowing:** prototype-anchored rules capture the
+  method/getter/setter descriptor and its `owner` at compile time and call
+  `assertUnshadowedOwner` before invoking it. Own-data `get` rules with
+  `optional: true` return `undefined` when absent only after verifying no
+  prototype up to depth 32 defines that member.
+- **Pre-commit validation:** `prepareMemberAction` checks descriptors,
+  shadowing, writability, `createOwn`, and `checkArgPolicy` before
+  `commitDecoded` so denied operations roll back provisional callable pins
+  without exposing wrappers.
+
+## Bulk byte transfer and zero-copy leaf sinks
+
+Public contract: [bulk byte transfer](../language/standard-library-browser.md#bulk-byte-transfer).
+`hostBytesSink` handles the twelve `enum titan_browser_bytes_sink_op`
+operations (`SINK_BLOB = 1` through `SINK_WEBGL_TEX_SUB_2D = 12`) and nine
+`enum titan_browser_typed_kind` tags (`TYPED_U8 = 1` through `TYPED_F64 = 9`):
+
+- **Mode 1 (`TYPED_ALLOC`..`TYPED_SUBARRAY`):** allocates JS-owned `ArrayBuffer`
+  storage (surviving Wasm `memory.grow()`), grants `CAP_BUFFER_READ |
+  CAP_BUFFER_WRITE` on creation, rejects detached buffers or views backed by
+  Wasm linear memory, and preserves (never escalates) rights on `subarray`.
+- **Mode 2 (`SINK_BLOB`, `SINK_IMAGE_DATA_RGBA`, `SINK_WEBGL_*`):**
+  - `SINK_BLOB` gates direct transient Wasm-view borrowing on explicit positive
+    host opt-in `options.directBlobBorrow === true` **and** a non-shared
+    `ArrayBuffer` (`isArrayBuffer(memBuf0)`), wrapping the transient
+    `Uint8Array` in a `oneShotIterable` for `new NativeBlob(...)`. When
+    `directBlobBorrow` is `false` (the `create()` default) or memory is shared,
+    it copies into a fresh `ArrayBuffer` first via `copyFromMemory`.
+    `startPage` in `titan-browser-page.mjs` (the Chromium runner page) passes
+    `directBlobBorrow: true` unless explicitly overridden by the caller; the
+    Node runner worker (`titan-browser-node-worker.mjs`) keeps `create()`'s
+    `false` default.
+  - `SINK_IMAGE_DATA_RGBA` allocates `new NativeImageData(w, h)` and copies
+    directly from Wasm memory into its backing `data` buffer.
+  - `SINK_WEBGL_BUFFER_SUB` and `SINK_WEBGL_TEX_SUB_2D` authorize via
+    `authorizeWebGLSink` (requiring reflection `invoke` authorization for
+    `"bufferSubData"` / `"texSubImage2D"` with no `argBrands`/`argCaps`),
+    verify pixel-type byte alignment against `webglPixelTypeMap`, and pass a
+    transient view over current Wasm memory directly to the pinned WebGL method.
+
+## Coalescing DOM event sources and `HandleScope`
+
+Public contracts: [coalescing DOM event adapters](../language/standard-library-browser.md#coalescing-dom-event-adapters)
+and [handle scopes](../language/standard-library-browser.md#handle-scopes).
+
+- **Coalescing SDK sources (`titan:dom_events`, `titan:raf`, `titan:resize`):**
+  Listed in `sdkTrustedListenerFns` so they can only be started via `listen()`.
+  Each coalescing spec registers a `slotState` updated in place by
+  `emitCoalesced` (or accumulated via `mergeWheelTuples` for `wheel` while
+  `deltaMode` matches); discrete specs increment `limitState.pending` up to
+  `maxQueue` (`1..4096`, default `256`), coalescing overflow notifications into a
+  single `TITAN_BROWSER_OVERFLOW` failure entry. `AbortSignal` termination
+  invokes `terminateListenerFromHost`, dropping queued events and queueing one
+  terminal failure (`is_terminal == true`) that causes the Titan wrappers in
+  `titan/browser/events.browser.titan` to close the `BrowserRequest`.
+- **Pure-Titan `HandleScope` (`titan/browser/handle_scope.browser.titan`):**
+  Adds zero Wasm imports or JS state. Pre-allocated `ScopeEntry` records store
+  manual tagged optional fields instead of a Titan union so in-place fills
+  allocate nothing after reservation; `ensure_headroom` enforces
+  `capacity >= count + pending_acquires + needed` uniformly across `new`,
+  `reserve`, `acquire_*`, `track_*`, and `move_*_to` so nested acquisitions
+  never steal headroom reserved for an in-flight `acquire_*`.
 
 ## Test layers
 

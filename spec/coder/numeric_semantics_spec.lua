@@ -90,6 +90,51 @@ describe("numeric operator semantics (Lua 5.5 parity)", function()
                 assert(0 == test.f(0xdead, math.mininteger))
             ]])
         end)
+
+        it("unary (#) on strings and containers compares as signed lua_Integer against negative integers", function()
+            run_coder([[
+                function str_gt(s: string, n: integer): boolean return #s > n end
+                function str_ge(s: string, n: integer): boolean return #s >= n end
+                function str_lt(s: string, n: integer): boolean return #s < n end
+                function str_le(s: string, n: integer): boolean return #s <= n end
+                function str_eq(s: string, n: integer): boolean return #s == n end
+                function str_ne(s: string, n: integer): boolean return #s ~= n end
+                function empty_arr_gt(n: integer): boolean local a: { integer } = {} return #a > n end
+                function two_arr_gt(n: integer): boolean local a: { integer } = { 10, 20 } return #a > n end
+                function map_gt(m: { integer: integer }, n: integer): boolean return #m > n end
+                function vararg_gt(n: integer, ...: integer): boolean return #... > n end
+                function best_len_loop(...: string): integer
+                    local best = -1
+                    for i = 1, #... do
+                        local s = ...[i]
+                        if #s > best then
+                            best = #s
+                        end
+                    end
+                    return best
+                end
+            ]], [[
+                for _, s in ipairs({ "", "a", "hello" }) do
+                    for _, n in ipairs({ -1, -100, math.mininteger, 0, 1, 5, 6 }) do
+                        assert(test.str_gt(s, n) == (#s > n))
+                        assert(test.str_ge(s, n) == (#s >= n))
+                        assert(test.str_lt(s, n) == (#s < n))
+                        assert(test.str_le(s, n) == (#s <= n))
+                        assert(test.str_eq(s, n) == (#s == n))
+                        assert(test.str_ne(s, n) == (#s ~= n))
+                    end
+                end
+                assert(test.empty_arr_gt(-1) == true)
+                assert(test.two_arr_gt(-1) == true)
+                assert(test.map_gt({}, -1) == true)
+                assert(test.map_gt({ [1] = 10 }, -1) == true)
+                assert(test.vararg_gt(-1) == true)
+                assert(test.vararg_gt(-1, 1, 2) == true)
+                assert(test.best_len_loop() == -1)
+                assert(test.best_len_loop("") == 0)
+                assert(test.best_len_loop("", "hi", "titan") == 5)
+            ]])
+        end)
     end)
 
     -- ===== migrated: float modulo sign, exponentiation, float formatting,

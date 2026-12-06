@@ -1,0 +1,449 @@
+-- Real-DOM page fixture for Wave 1 §3.5A DOM sync callbacks, §3.5B coalescing
+-- DOM/rAF/ResizeObserver adapters, and W1-D2 native Chromium directBlobBorrow.
+-- Driven by spec/fixtures/browser_bridge/dom_events.mjs on Chromium & Playwright.
+local browser = import "browser"
+local string = import "string"
+
+local type Value = browser.BrowserValue
+local type Callable = function (...: Value): Value
+
+local function publish(name: string, cb: Callable)
+  const target = browser.binding("publish")
+  defer target:close()
+  target:call(Value.is_string(name), Value.is_callable(cb))
+end
+
+local function expect_boolean(item: Value): boolean
+  case item
+  when is_boolean(flag) then return flag
+  end
+  raise "expected BrowserValue.is_boolean"
+end
+
+local function expect_float(item: Value): float
+  case item
+  when is_float(number) then return number
+  end
+  raise "expected BrowserValue.is_float"
+end
+
+local function expect_string(item: Value): string
+  case item
+  when is_string(text) then return text
+  end
+  raise "expected BrowserValue.is_string"
+end
+
+local function opt_string(item: Value): string
+  case item
+  when is_string(text) then return text
+  when is_nil() then return "nil"
+  end
+  raise "expected BrowserValue.is_string or is_nil"
+end
+
+-- ============================================================================
+-- §3.5A Direct DOM addEventListener / removeEventListener with BrowserSyncCallback
+-- ============================================================================
+
+local sync_click_cb: browser.BrowserSyncCallback? = nil
+local sync_click_count = 0
+
+local function setup_sync_dom_click(...: Value): Value
+  sync_click_count = 0
+  const btn = browser.binding("sync_btn")
+  defer btn:close()
+  const cb = browser.sync_callback(function (...: Value): Value
+    sync_click_count = sync_click_count + 1
+    case ...[1]
+    when is_handle(ev) then
+      ev:invoke("preventDefault")
+    end
+    return Value.is_nil()
+  end)
+  sync_click_cb = cb
+  btn:invoke("addEventListener", Value.is_string("click"), Value.is_sync_callable(cb))
+  const store = browser.binding("store_sync_wrapper")
+  defer store:close()
+  store:call(Value.is_sync_callable(cb))
+  return Value.is_boolean(true)
+end
+
+local function remove_sync_dom_click(...: Value): Value
+  const btn = browser.binding("sync_btn")
+  defer btn:close()
+  const cb? = sync_click_cb
+  sync_click_cb = nil
+  if cb ~= nil then
+    btn:invoke("removeEventListener", Value.is_string("click"), Value.is_sync_callable(cb))
+    cb:close()
+  end
+  return Value.is_integer(sync_click_count)
+end
+
+-- ============================================================================
+-- §3.5B titan:dom_events on real DOM
+-- ============================================================================
+
+local dom_req: browser.BrowserRequest? = nil
+local dom_log: {string} = {}
+local dom_err_log: {string} = {}
+
+local function setup_dom_events(...: Value): Value
+  const mode = expect_string(...[1])
+  const container = browser.binding("container")
+  defer container:close()
+  dom_log = {}
+  dom_err_log = {}
+
+  local live_sig: browser.BrowserHandle? = nil
+  defer do
+    const s? = live_sig
+    if s ~= nil then s:close() end
+  end
+  local cfg: browser.DomEventConfig? = nil
+  if mode == "overflow" then
+    cfg = browser.DomEventConfig { max_queue = 4 }
+  elseif mode == "abortable" then
+    const sig = browser.binding("live_signal")
+    live_sig = sig
+    cfg = browser.DomEventConfig { max_queue = 32, signal = sig }
+  else
+    cfg = browser.DomEventConfig { max_queue = 32 }
+  end
+
+  const specs: {browser.DomEventSpec} = {
+    browser.DomEventSpec {
+      type = "keydown",
+      coalesce = "none",
+      prevent_codes = "Space,ArrowUp",
+      ignore_selector = "input, textarea",
+      ignore_skips_emit = true,
+    },
+    browser.DomEventSpec {
+      type = "wheel",
+      coalesce = "accumulate",
+      passive = false,
+      prevent_default = true,
+    },
+    browser.DomEventSpec {
+      type = "submit",
+      coalesce = "none",
+      prevent_default = true,
+      match_selector = "form",
+      extract_attr = "data-form",
+    },
+    browser.DomEventSpec {
+      type = "click",
+      coalesce = "none",
+      match_selector = "[data-action]",
+      extract_attr = "data-action",
+    },
+    browser.DomEventSpec {
+      type = "pointermove",
+      coalesce = "replace",
+    },
+    browser.DomEventSpec {
+      type = "pointerdown",
+      coalesce = "none",
+    },
+    browser.DomEventSpec {
+      type = "pointerleave",
+      coalesce = "none",
+    },
+  }
+
+  dom_req = browser.listen_dom_events(container, specs,
+    function (...: Value): Value
+      const ev_type = expect_string(...[1])
+      const prev = expect_boolean(...[3])
+      if ev_type == "keydown" then
+        const code = expect_string(...[4])
+        const key = expect_string(...[5])
+        dom_log[#dom_log + 1] = "key:" .. code .. ":" .. key .. ":" .. (prev and "P" or "N")
+      elseif ev_type == "wheel" then
+        const dx = expect_float(...[4])
+        const dy = expect_float(...[5])
+        const dm = (...[7]):as_safe_int() or -1
+        const cnt = (...[14]):as_safe_int() or 0
+        dom_log[#dom_log + 1] = "wheel:" .. (dx as integer) .. "," .. (dy as integer) ..
+          ",m=" .. dm .. ",c=" .. cnt .. ":" .. (prev and "P" or "N")
+      elseif ev_type == "submit" then
+        const attr = opt_string(...[4])
+        dom_log[#dom_log + 1] = "submit:" .. attr .. ":" .. (prev and "P" or "N")
+      elseif ev_type == "click" then
+        const attr = opt_string(...[14])
+        dom_log[#dom_log + 1] = "click:" .. attr
+      elseif ev_type == "pointermove" then
+        const cx = expect_float(...[4])
+        dom_log[#dom_log + 1] = "pmove:" .. (cx as integer)
+      elseif ev_type == "pointerdown" then
+        const cx = expect_float(...[4])
+        dom_log[#dom_log + 1] = "pdown:" .. (cx as integer)
+      elseif ev_type == "pointerleave" then
+        const cx = expect_float(...[4])
+        const pid = (...[8]):as_safe_int() or -1
+        const ptype = expect_string(...[9])
+        dom_log[#dom_log + 1] = "pleave:" .. (cx as integer) .. ":" .. pid .. ":" .. ptype
+      end
+      return Value.is_nil()
+    end,
+    function (...: Value): Value
+      const msg = expect_string(...[1])
+      local is_term = false
+      if #... >= 3 then is_term = expect_boolean(...[3]) end
+      dom_err_log[#dom_err_log + 1] = (is_term and "TERM:" or "ERR:") .. msg
+      return Value.is_nil()
+    end,
+    cfg)
+  return Value.is_boolean(true)
+end
+
+local function read_dom_events(...: Value): Value
+  local evs = ""
+  for idx = 1, #dom_log do
+    if idx > 1 then evs = evs .. "|" end
+    evs = evs .. dom_log[idx]
+  end
+  local errs = ""
+  for idx = 1, #dom_err_log do
+    if idx > 1 then errs = errs .. "|" end
+    errs = errs .. dom_err_log[idx]
+  end
+  return Value.is_string(evs .. "##" .. errs)
+end
+
+local function close_dom_events(...: Value): Value
+  const req? = dom_req
+  dom_req = nil
+  if req ~= nil then
+    req:close()
+    req:close()
+  end
+  return Value.is_boolean(true)
+end
+
+local function test_selector_and_rollback(...: Value): Value
+  const container = browser.binding("container")
+  defer container:close()
+  const get_adds = browser.binding("get_container_adds")
+  defer get_adds:close()
+  const aborted_sig = browser.binding("aborted_signal")
+  defer aborted_sig:close()
+  const noop: Callable = function (...: Value): Value return Value.is_nil() end
+
+  const container_adds = function (): integer
+    case get_adds:call()
+    when is_integer(n) then return n
+    end
+    raise "expected integer from get_container_adds"
+  end
+
+  const adds_before = container_adds()
+  -- 1. Invalid CSS selector fails before attaching any listener
+  local bad_sel_caught = false
+  do
+    const r = browser.listen_dom_events(container, {
+      browser.DomEventSpec { type = "click" },
+      browser.DomEventSpec { type = "keydown", ignore_selector = "div[=bad]" },
+    }, noop, noop)
+    r:close()
+  catch
+    bad_sel_caught = true
+    if error is browser.BrowserError then
+      const err: browser.BrowserError = error
+      defer err:close()
+      if #err.message == 0 then raise "invalid selector BrowserError had empty message" end
+    else
+      raise "invalid selector did not raise BrowserError"
+    end
+  end
+  if not bad_sel_caught then raise "invalid CSS selector was not rejected" end
+  if container_adds() ~= adds_before then raise "invalid CSS selector attached a listener before failing" end
+
+  -- 2. Pre-aborted signal MUST STILL validate selectors before returning!
+  local bad_pre_caught = false
+  do
+    const r = browser.listen_dom_events(container, {
+      browser.DomEventSpec { type = "click", match_selector = ">>>bad" },
+    }, noop, noop, browser.DomEventConfig { signal = aborted_sig })
+    r:close()
+  catch
+    bad_pre_caught = true
+    if error is browser.BrowserError then
+      const err: browser.BrowserError = error
+      defer err:close()
+      if #err.message == 0 then raise "pre-aborted invalid selector BrowserError had empty message" end
+    else
+      raise "pre-aborted invalid selector did not raise BrowserError"
+    end
+  end
+  if not bad_pre_caught then raise "pre-aborted signal skipped selector validation" end
+  if container_adds() ~= adds_before then raise "pre-aborted invalid selector attached a listener" end
+
+  -- 3. Pre-aborted signal with valid selectors attaches 0 listeners and returns inert request
+  const inert = browser.listen_dom_events(container, {
+    browser.DomEventSpec { type = "click", match_selector = "[data-action]" },
+  }, noop, noop, browser.DomEventConfig { signal = aborted_sig })
+  inert:close()
+  if container_adds() ~= adds_before then raise "pre-aborted valid listen attached a listener" end
+
+  -- 4. Second-spec attach failure rolls back first listener atomically
+  const fault_target = browser.binding("fault_target")
+  defer fault_target:close()
+  local fault_caught = false
+  do
+    const r = browser.listen_dom_events(fault_target, {
+      browser.DomEventSpec { type = "click" },
+      browser.DomEventSpec { type = "keydown" },
+    }, noop, noop)
+    r:close()
+  catch
+    fault_caught = true
+    if error is browser.BrowserError then
+      const err: browser.BrowserError = error
+      defer err:close()
+      if string.find(err.message, "second addEventListener boom", 1, true) == nil then
+        raise "unexpected fault_target error: " .. err.message
+      end
+    else
+      raise "fault_target did not raise BrowserError"
+    end
+  end
+  if not fault_caught then raise "fault_target 2nd addEventListener failure did not raise" end
+
+  return Value.is_boolean(true)
+end
+
+-- ============================================================================
+-- §3.5B titan:raf & titan:resize on real DOM
+-- ============================================================================
+
+local raf_req: browser.BrowserRequest? = nil
+local raf_frames = 0
+local raf_last_ts = 0.0
+local raf_total_skipped = 0
+local raf_terminated = false
+
+local function setup_raf(...: Value): Value
+  raf_frames = 0
+  raf_last_ts = 0.0
+  raf_total_skipped = 0
+  raf_terminated = false
+  const sig = browser.binding("raf_signal")
+  defer sig:close()
+  raf_req = browser.listen_raf(
+    function (ts: float, skipped: integer)
+      raf_frames = raf_frames + 1
+      raf_last_ts = ts
+      raf_total_skipped = raf_total_skipped + skipped
+    end,
+    function (_msg: string, _thrown: browser.BrowserHandle, is_term: boolean)
+      if is_term then raf_terminated = true end
+    end,
+    sig)
+  return Value.is_boolean(true)
+end
+
+local function read_raf(...: Value): Value
+  return Value.is_string(
+    "frames=" .. raf_frames ..
+    ",ts=" .. (raf_last_ts > 0.0 and "pos" or "zero") ..
+    ",skipped=" .. raf_total_skipped ..
+    ",term=" .. (raf_terminated and "1" or "0"))
+end
+
+local function close_raf(...: Value): Value
+  const req? = raf_req
+  raf_req = nil
+  if req ~= nil then
+    req:close()
+    req:close()
+  end
+  return Value.is_boolean(true)
+end
+
+local resize_req: browser.BrowserRequest? = nil
+local resize_log: {string} = {}
+local resize_terminated = false
+
+local function setup_resize(...: Value): Value
+  resize_log = {}
+  resize_terminated = false
+  const box_el = browser.binding("resize_box")
+  defer box_el:close()
+  const sig = browser.binding("resize_signal")
+  defer sig:close()
+  resize_req = browser.listen_resize(box_el,
+    function (cw: float, ch: float, _bw: float, _bh: float, dpr: float)
+      resize_log[#resize_log + 1] = (cw as integer) .. "x" .. (ch as integer) .. "@" .. (dpr > 0.0 and "ok" or "bad")
+    end,
+    function (_msg: string, _thrown: browser.BrowserHandle, is_term: boolean)
+      if is_term then resize_terminated = true end
+    end,
+    "content-box",
+    sig)
+  return Value.is_boolean(true)
+end
+
+local function read_resize(...: Value): Value
+  local out = ""
+  for idx = 1, #resize_log do
+    if idx > 1 then out = out .. "|" end
+    out = out .. resize_log[idx]
+  end
+  return Value.is_string(out .. "##term=" .. (resize_terminated and "1" or "0"))
+end
+
+local function close_resize(...: Value): Value
+  const req? = resize_req
+  resize_req = nil
+  if req ~= nil then
+    req:close()
+    req:close()
+  end
+  return Value.is_boolean(true)
+end
+
+-- ============================================================================
+-- W1-D2 Native Chromium directBlobBorrow: true & explicit false verification
+-- ============================================================================
+
+local function run_native_blob_and_image(...: Value): Value
+  const b1 = browser.blob_from_bytes("chromium-direct-blob", "text/plain")
+  defer b1:close()
+  const raw: owned unsigned char[] = foreign unsigned char.new_array(10)
+  const text = "0123456789"
+  for idx = 0, 9 do raw[idx] = string.byte(text, idx + 1) as foreign unsigned char end
+  const b2 = browser.blob_from_owned_u8(raw, 1, 8, "application/octet-stream") -- "12345678"
+  defer b2:close()
+  -- Overwrite owned source immediately after creation
+  for idx = 0, 9 do raw[idx] = 0 end
+  const rgba = "\255\10\20\255\30\40\50\255"
+  const img = browser.image_data_from_rgba(2, 1, rgba)
+  defer img:close()
+  const sink = browser.binding("record_native_sinks")
+  defer sink:close()
+  sink:call(Value.is_handle(b1), Value.is_handle(b2), Value.is_handle(img))
+  return Value.is_boolean(true)
+end
+
+function main(_args: {string}): integer
+  return 0
+end
+
+do
+  publish("setup_sync_dom_click", setup_sync_dom_click)
+  publish("remove_sync_dom_click", remove_sync_dom_click)
+  publish("setup_dom_events", setup_dom_events)
+  publish("read_dom_events", read_dom_events)
+  publish("close_dom_events", close_dom_events)
+  publish("test_selector_and_rollback", test_selector_and_rollback)
+  publish("setup_raf", setup_raf)
+  publish("read_raf", read_raf)
+  publish("close_raf", close_raf)
+  publish("setup_resize", setup_resize)
+  publish("read_resize", read_resize)
+  publish("close_resize", close_resize)
+  publish("run_native_blob_and_image", run_native_blob_and_image)
+end

@@ -162,4 +162,43 @@ describe("persistent core JavaScript bridge", function()
             assert.truthy(result.output:find('ENVIRONMENT {"verdict":"PASS"', 1, true), result.output)
         end
     end)
+
+    it("enforces Wave 1 browser primitives, capability reflection, zero-copy sinks, Promise wrappers, sync callbacks, coalescing DOM adapters and HandleScope", function()
+        local info, why = toolchain.require({ node = true, chrome = true, sdk = true })
+        if not info then pending(why) return end
+        fixture = files.new()
+        for _, name in ipairs({ "primitives.mjs", "dom_events.mjs" }) do
+            files.copy(repository .. "/spec/fixtures/browser_bridge/" .. name, fixture.source .. "/" .. name)
+        end
+        copy_imports()
+        local primitives = build(info, repository .. "/spec/stdlib/titan",
+            "browser.primitives_tests", "primitives", true,
+            repository .. "/spec/fixtures/browser_bridge/independent_states.c", true)
+        local dom_events = build(info, repository .. "/spec/fixtures/browser_bridge",
+            "dom_events", "dom-events", false)
+        for _, engine in ipairs({ "node", "chromium" }) do
+            local result = execute(info, engine, "primitives.mjs", { primitives })
+            io.stdout:write(string.format("\nPRIMITIVES engine=%s node=%s chrome=%s\n%s\n",
+                engine, info.node.version, info.chrome.version, result.output))
+            io.stdout:flush()
+            assert.is_true(result.ok, result.output)
+            assert.truthy(result.output:find('PRIMITIVES {"verdict":"PASS"', 1, true), result.output)
+            if engine == "node" then
+                assert.truthy(result.output:find('"vmFallbackVerified":true', 1, true), result.output)
+            else
+                assert.truthy(result.output:find('"webglChecked":true', 1, true), result.output)
+                assert.truthy(result.output:find('"webgl2":true', 1, true), result.output)
+                assert.truthy(result.output:find('"webgl2F32Tex":true', 1, true), result.output)
+                local dom = execute(info, engine, "dom_events.mjs", { dom_events })
+                io.stdout:write(string.format("\nDOM-EVENTS engine=%s\n%s\n", engine, dom.output))
+                io.stdout:flush()
+                assert.is_true(dom.ok, dom.output)
+                assert.truthy(dom.output:find('DOM-EVENTS {"verdict":"PASS"', 1, true), dom.output)
+                assert.truthy(dom.output:find('"directBlobBorrowTrue":true', 1, true), dom.output)
+                assert.truthy(dom.output:find('"directBlobBorrowTrueWasmBacked":true', 1, true), dom.output)
+                assert.truthy(dom.output:find('"directBlobBorrowFalse":true', 1, true), dom.output)
+                assert.truthy(dom.output:find('"directBlobBorrowFalseOwnedCopy":true', 1, true), dom.output)
+            end
+        end
+    end)
 end)

@@ -1404,50 +1404,66 @@ local declared_interface_source_edge = {
 }
 local declared_interface_cpp = require "c-parser.cpp"
 
-local function clone_declared_interface_graph(value, memo)
+local function clone_declared_interface_graph(value, memo, has_cpp_ann)
     if type(value) ~= "table" then return value end
     memo = memo or {}
-    if memo[value] then return memo[value] end
+    local existing = memo[value]
+    if existing then return existing end
     local copy = {}
     memo[value] = copy
     for key, child in pairs(value) do
         if not declared_interface_source_edge[key] then
-            copy[clone_declared_interface_graph(key, memo)] =
-                clone_declared_interface_graph(child, memo)
+            local k = type(key) == "table" and clone_declared_interface_graph(key, memo, has_cpp_ann) or key
+            local v = type(child) == "table" and clone_declared_interface_graph(child, memo, has_cpp_ann) or child
+            copy[k] = v
         end
     end
-    declared_interface_cpp.copy_graph_annotations(value, copy, function(child)
-        return clone_declared_interface_graph(child, memo)
-    end)
+    if has_cpp_ann then
+        declared_interface_cpp.copy_graph_annotations(value, copy, clone_declared_interface_graph, memo)
+    end
     return copy
 end
 
-function generic_freeze_declared_annotations(root, clone_memo)
+local freeze_decl_tags = {
+    ["Ast.Decl"] = true,
+    ["Ast.InterfaceMethod"] = true,
+    ["Ast.UnionVariant"] = true,
+    ["Ast.TopLevelMethod"] = true,
+    ["Ast.TopLevelStatic"] = true,
+    ["Ast.TopLevelFunc"] = true,
+    ["Ast.TopLevelForeignFunc"] = true,
+    ["Ast.TopLevelVar"] = true,
+    ["Ast.TopLevelTypeAlias"] = true,
+    ["Ast.TopLevelForeignTypeAlias"] = true,
+    ["Ast.TopLevelRecord"] = true,
+    ["Ast.TopLevelUnion"] = true,
+    ["Ast.TopLevelInterface"] = true,
+    ["Ast.TopLevelImport"] = true,
+    ["Ast.TopLevelForeignImport"] = true,
+}
+
+function generic_freeze_declared_annotations(root, clone_memo, has_cpp_ann)
+    if has_cpp_ann == nil then has_cpp_ann = declared_interface_cpp.has_any_graph_annotations() end
     local seen = {}
     local function visit(node)
         if type(node) ~= "table" or seen[node] then return end
         seen[node] = true
         local tag = node._tag
-        if type(tag) == "string" and tag:match("^Ast%.") then
-            if node._type and (tag:match("^Ast%.TopLevel")
-                    or tag == "Ast.Decl"
-                    or tag == "Ast.InterfaceMethod"
-                    or tag == "Ast.UnionVariant") then
-                node._declared_type = clone_memo[node._type]
-                    or clone_declared_interface_graph(
-                        node._type, clone_memo)
+        if type(tag) == "string" and tag:byte(1) == 65 and tag:sub(1, 4) == "Ast." then
+            local ntype = node._type
+            if ntype and freeze_decl_tags[tag] then
+                node._declared_type = clone_memo[ntype]
+                    or clone_declared_interface_graph(ntype, clone_memo, has_cpp_ann)
             end
             for key, child in pairs(node) do
-                if type(key) == "number" or (type(key) == "string"
-                        and (key:sub(1, 1) ~= "_"
+                if type(child) == "table" and (type(key) == "number" or (type(key) == "string"
+                        and (key:byte(1) ~= 95
                             or key == "_self"
-                            or key == "_result_decls")) then
-                    if type(child) == "table" then
-                        if child._tag then
-                            visit(child)
-                        else
-                            for _, item in ipairs(child) do visit(item) end
-                        end
+                            or key == "_result_decls"))) then
+                    if child._tag then
+                        visit(child)
+                    else
+                        for _, item in ipairs(child) do visit(item) end
                     end
                 end
             end
@@ -1462,10 +1478,11 @@ end
 -- Freezing that interface must not itself mutate the checked term graph.
 function generic_freeze_declared_core(tree)
     local clone_memo = {}
+    local has_cpp_ann = declared_interface_cpp.has_any_graph_annotations()
     local declared = clone_declared_interface_graph(assert(tree._type,
-        "declared snapshot requires the checked module graph"), clone_memo)
+        "declared snapshot requires the checked module graph"), clone_memo, has_cpp_ann)
     tree._declared_type = declared
-    generic_freeze_declared_annotations(tree, clone_memo)
+    generic_freeze_declared_annotations(tree, clone_memo, has_cpp_ann)
     return declared, clone_memo
 end
 
@@ -1473,7 +1490,8 @@ function generic_freeze_declared_registry(tree, registry, clone_memo)
     -- Tooling restores this declared owner graph when normalizing a checked
     -- project. Share the frozen interface nodes and strip source-navigation
     -- edges from external owners.
-    tree._declared_registry = clone_declared_interface_graph(registry, clone_memo)
+    local has_cpp_ann = declared_interface_cpp.has_any_graph_annotations()
+    tree._declared_registry = clone_declared_interface_graph(registry, clone_memo, has_cpp_ann)
 end
 
 -- Implementation notes: doc/implementation/generics.md#freezing-the-declared-graph

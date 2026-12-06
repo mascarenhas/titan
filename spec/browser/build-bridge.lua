@@ -56,6 +56,11 @@ for _, target in ipairs({
   -- synchronous callbacks and the async driver's responsiveness.
   {name="counter", owner="counter", tree=fixture, imports={"entry", "fixture:click"}},
   {name="responsive", owner="responsive", tree=fixture, imports={"entry"}},
+  -- Wave 1 browser primitives (#468 §§3.1-3.6): portable primitives suite + real-DOM events page suite.
+  {name="primitives", owner="browser.primitives_tests", testing=true,
+    tree=path.join(repository, "spec/stdlib/titan"),
+    source=path.join(fixture, "independent_states.c"), wrap=true, imports={"entry", "fixture:controls"}},
+  {name="dom-events", owner="dom_events", tree=fixture, imports={"entry"}},
   -- The real-browser durable storage gate (vfs-durable.test.mjs): its
   -- scenario program links the filesystem, SQLite, and process (via titan.lua)
   -- runtimes, and the stock-novfs control links none of them. Both run main in a Task.
@@ -103,7 +108,7 @@ for _, target in ipairs({
 end
 
 for _, name in ipairs({"bindings.mjs", "integration.mjs", "unhandled.mjs", "unhandled-result.mjs",
-    "poison-retirement.mjs", "counter.mjs", "responsive.mjs"}) do
+    "poison-retirement.mjs", "counter.mjs", "responsive.mjs", "primitives.mjs", "dom_events.mjs"}) do
   write(path.join(output, name), read(path.join(fixture, name)))
 end
 write(path.join(output, "spec/browser/os-process.test.mjs"),

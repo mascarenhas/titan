@@ -267,23 +267,37 @@ and a variant for another target, or a flat file a folder module or a
 selected variant shadows, belongs to none and is never checked on its own. A
 misspelled target label is a diagnostic on its file.
 
+Before running `check`, `hover`, `complete`, or `emit_c`, `expand_dts_files`
+scans `files` for `.d.ts` entries (classifying all non-`.d.ts` paths as `"user"`
+so generated virtual modules cannot silently overwrite user `.titan` files) and
+compiles them in memory through `dts.compile_project`
+([offline `.d.ts` binding generator](browser-target.md#offline-dts-binding-generator)).
+Only successfully compiled virtual `.browser.titan` outputs are injected into a
+shallow copy of
+`files` (never mutating the caller's table). `check` merges any `.d.ts`
+diagnostics ahead of Titan diagnostics, and `emit_c` returns `.d.ts`
+diagnostics with no units whenever any `.d.ts` error occurs.
+
 | Operation | Behavior |
 | --- | --- |
-| `check(files)` | Each project module as a root of an analysis context; diagnostics are `{ message, severity, path, line, col }` (1-based lines, byte columns). |
-| `hover(files, cursor)` | In the module owning the cursor's file, the innermost checked node whose written name covers the byte offset: `{ at, signature, summary?, declaration? }`. |
-| `complete(files, cursor)` | `completion.prepare`, then, in the module owning the cursor's file, a private analysis context over the transformed snapshot: `{ replace, items }`. Inside an import string the host answers instead, as the [completion contract](completion.md) asks: every import spelling the parser maps to a loadable module, namely the other project modules as `name` and `name.titan`, and each SDK module by its canonical name and its standard shorthand (`driver.browser_analysis_modules`). A spelling `parser.normalize_import` maps to a different module is not offered, and modules absent from the target are not in the catalog. |
-| `emit_c(files, identity)` | An emit-only context rooted at `main`: `{ files, units, entry, diagnostics }`; language errors return diagnostics and no units. |
+| `check(files)` | Expands `.d.ts` files in memory, then checks each project module as a root of an analysis context; diagnostics are `{ message, severity, path, line, col }` (1-based lines, byte columns), merging `.d.ts` and Titan diagnostics. |
+| `hover(files, cursor)` | Expands `.d.ts` files in memory, then finds the innermost checked node whose written name covers the byte offset in the module owning the cursor's file: `{ at, signature, summary?, declaration? }`. |
+| `complete(files, cursor)` | Expands `.d.ts` files in memory, runs `completion.prepare`, then analyzes the transformed snapshot in the owning module: `{ replace, items }`. Inside an import string the host answers instead, as the [completion contract](completion.md) asks: every import spelling the parser maps to a loadable module, namely the other project modules (including virtual `.d.ts`-generated modules) as `name` and `name.titan`, and each SDK module by its canonical name and its standard shorthand (`driver.browser_analysis_modules`). A spelling `parser.normalize_import` maps to a different module is not offered, and modules absent from the target are not in the catalog. |
+| `emit_c(files, identity)` | Expands `.d.ts` files in memory (aborting with diagnostics and no units if `.d.ts` compilation fails), then runs an emit-only context rooted at `main`: `{ files, units, entry, diagnostics }`; language errors return diagnostics and no units. |
+| `generate_dts(files)` | Compiles any `.d.ts` files in `files` via `expand_dts_files` and returns `{ files, bindings, combined_bindings, imports, requested_roots, requested_global_anchors, diagnostics }` (`combined_bindings` is `null` on the wire when absent). |
 | `prepare_trace(linked)` | Runs `browsertrace.dwarf_map` (stripping `.debug_*` and any prior `sourceMappingURL`, appending `sourceMappingURL` for `app.wasm.map`, and extracting the pre-opt source map) and `staticmetadata.browser_trace_image` on a freshly linked image, returning `{ wasm, map, capabilities }` where `capabilities` uses the authoritative `browserlink.storage`, `browserlink.process`, and `browserlink.threads` import classifiers (with absent `storage` serialized as explicit JSON `null` on the wire). |
 | `build_trace(linked, identity, factory, loader, storage?, threads?, precomputed_map?)` | When `precomputed_map` is supplied (from `prepare_trace` rewritten through `wasm-opt -ism/-osm/-osu`), requires a string (`"precomputed source map must be a string"`), verifies via `browsertrace.check_stripped` that no `.debug_*` custom sections remain (refusing any with `"unstripped DWARF section in pre-mapped image: <name>"`), and skips `browsertrace.dwarf_map`; otherwise runs `browsertrace.dwarf_map` as before. Runs `browserlink.image_inventory` (preserving the `MAX_BODY_BYTES = 7,654,321` defined-function-body guard and attributing oversized bodies via `browsertrace.function_source` from either `precomputed_map` or `dwarf_map`), `browsertrace.rewrite`, `browserlink.storage`, `browserlink.process`, `browserlink.threads`, and `browserlink.embed` on `app.wasm`, returning `{ mjs, wasm, trace, map, companions, capabilities }` where `companions` holds `app.worker.mjs` (and `app.sqlite3.wasm` for SQLite) when linked. |
 
 The private wire format is a little-endian `u32` count of `u32`-length-prefixed
 byte strings in both directions: the operation and its arguments (file maps as
 path and contents pairs, offsets in decimal), then `ok` and a JSON result or
-`error` and a message. `prepare_trace` expects two strings (`"prepare_trace"`
-and `linked`, else `"malformed prepare_trace request"`) and replies `ok`, JSON
-`capabilities` (`{ storage: null | "vfs" | "sql", process: boolean, threads:
-boolean }`), `wasm`, and `map`. For `build_trace`, optional runtime sources and
-a precomputed source map follow `loader` as explicitly tagged sections, each
+`error` and a message. `generate_dts` sends `"generate_dts"` followed by the
+project file map and replies `ok` with the JSON object documented above.
+`prepare_trace` expects two strings (`"prepare_trace"` and `linked`, else
+`"malformed prepare_trace request"`) and replies `ok`, JSON `capabilities`
+(`{ storage: null | "vfs" | "sql", process: boolean, threads: boolean }`),
+`wasm`, and `map`. For `build_trace`, optional runtime sources and a
+precomputed source map follow `loader` as explicitly tagged sections, each
 permitted at most once in any order:
 
 - `"storage"` followed by all four storage payloads (`vfs`, `sql`, `worker`,
@@ -310,16 +324,20 @@ files and processes fail), and exposes `openCompiler({ wasm, catalog,
 analysisTarget, absentModules })`. It converts the page's 0-based UTF-16
 offsets to UTF-8 byte offsets on the way in and byte offsets and line/column
 positions back on the way out, so its results use the editor's coordinates;
-each file is encoded once per request. Its trace methods are
-`prepare_trace(linked)` (requiring a `Uint8Array` and returning `{ wasm, map,
-capabilities }`) and `build_trace({ linked, map, identity, factory, loader,
-vfs, sql, worker, sqlite, process, threads })` (validating optional `map` as a
-string or `Uint8Array`, forwarding it under the `"map"` tag, and returning
-`{ mjs, wasm, trace, map, companions, capabilities }`). A refused request (an
-`error` reply) leaves the compiler usable. A trap leaves the reactor undefined,
-so the adapter then drops the instance, as `dispose()` (idempotent) does, and
-every later call is refused before it allocates; a failed open drops it too.
-`titanc.c` copies a request into the Lua state inside the protected call, so
+each file is encoded once per request. `generate_dts(files)` forwards the
+operation, maps each diagnostic to `{ message, severity, at? }` (with
+`at = { path, from, to }` in UTF-16 code-unit offsets, omitted when
+unmappable), and normalizes an absent `combined_bindings` to `null`. Its trace
+methods are `prepare_trace(linked)` (requiring a `Uint8Array` and returning
+`{ wasm, map, capabilities }`) and `build_trace({ linked, map, identity,
+factory, loader, vfs, sql, worker, sqlite, process, threads })` (validating
+optional `map` as a string or `Uint8Array`, forwarding it under the `"map"`
+tag, and returning `{ mjs, wasm, trace, map, companions, capabilities }`). A
+refused request (an `error` reply) leaves the compiler usable. A trap leaves
+the reactor undefined, so the adapter then drops the instance, as `dispose()`
+(idempotent) does, and every later call is refused before it allocates; a
+failed open drops it too. `titanc.c` copies a request into the Lua state inside
+the protected call, so
 no Lua allocation happens unprotected.
 
 ### Bounded Wasm framing and trace fast paths

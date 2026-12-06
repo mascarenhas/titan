@@ -17,7 +17,7 @@ local STDLIB_MODULES = {
     "test", "reflect", "sqlite3", "json", "protobuf", "transfer", "thread",
 }
 local COMPILER_SLICE_PATHS = {}
-for _, owner in ipairs({ "checker", "coder" }) do
+for _, owner in ipairs({ "checker", "coder", "dts" }) do
     for _, path in ipairs(source_inventory.lua_files(
             "titan-compiler/" .. owner)) do
         COMPILER_SLICE_PATHS[#COMPILER_SLICE_PATHS + 1] = assert(
@@ -380,7 +380,7 @@ describe("standalone-prefix source installation", function()
             "csemantics.lua", "io.lua", "sha256.lua", "test_runner.lua",
             "version.lua", "build.lua", "build_worker.lua", "incremental.lua",
             "depfile.lua", "linkcertificate.lua", "nativeinputs.lua", "progress.lua",
-            "testroots.lua", "linter.lua",
+            "testroots.lua", "linter.lua", "dts.lua",
         }) do
             assert_file(PREFIX ..
                 "/share/lua/5.5/titan-compiler/" .. module)
@@ -538,7 +538,7 @@ int titan_sdk_headers(void) { return LUA_VERSION_NUM + SQLITE_VERSION_NUMBER; }
         assert.truthy(headers_ok, headers_output)
 
         local manifest_path = PREFIX ..
-            "/lib/luarocks/rocks-5.5/titan/0.6.3-1/rock_manifest"
+            "/lib/luarocks/rocks-5.5/titan/0.6.4-1/rock_manifest"
         local manifest = read_file(manifest_path)
         local manifest_table = load_rock_manifest(manifest_path)
         local retained_native = manifest_table["titan-sdk"].lib.titan["0.6"]
@@ -549,7 +549,9 @@ int titan_sdk_headers(void) { return LUA_VERSION_NUM + SQLITE_VERSION_NUMBER; }
         assert.truthy(manifest_table.installer["titan_install.lua"], manifest)
         assert.truthy(manifest_table.bin["titan-install"], manifest)
         assert.truthy(manifest_table.bin["titan-uninstall"], manifest)
+        assert.truthy(manifest_table.bin["titan-dts-gen"], manifest)
         assert_file(PREFIX .. "/bin/titan-install" .. (platform.windows and ".bat" or ""))
+        assert_file(PREFIX .. "/bin/titan-dts-gen" .. (platform.windows and ".bat" or ""))
         if platform.windows then
             local launch = 'type NUL && "' .. PREFIX .. '/bin/titan-install.bat"'
             assert.truthy(os.execute(launch .. " --help"))
@@ -576,10 +578,17 @@ int titan_sdk_headers(void) { return LUA_VERSION_NUM + SQLITE_VERSION_NUMBER; }
             "cdeclarator.lua", "cpreamble.lua", "cprobe.lua",
             "cprobe_cache.lua", "ffiheaders.lua", "objectmetadata.lua",
             "csemantics.lua", "io.lua", "sha256.lua", "test_runner.lua",
-            "version.lua",
+            "version.lua", "dts.lua",
         }) do
             assert.truthy(manifest:find(
                 '["' .. module .. '"]', 1, true), manifest)
+        end
+        assert.truthy(manifest_table.lua["titan-compiler"].dts, manifest)
+        for _, path in ipairs(COMPILER_SLICE_PATHS) do
+            local owner, file = path:match("^([^/]+)/(.+)$")
+            if owner == "dts" then
+                assert.truthy(manifest_table.lua["titan-compiler"].dts[file], manifest)
+            end
         end
         -- LuaRocks owns the deployed support module and no Lua shims.
         local deployed_native = manifest_table.lib or {}
@@ -619,14 +628,14 @@ int titan_sdk_headers(void) { return LUA_VERSION_NUM + SQLITE_VERSION_NUMBER; }
                 end
             end
         end
-        audit_tree(PREFIX .. "/lib/luarocks/rocks-5.5/titan/0.6.3-1", "")
+        audit_tree(PREFIX .. "/lib/luarocks/rocks-5.5/titan/0.6.4-1", "")
 
         -- The installer recorded every approved SDK native link input,
         -- including the selected Lua archive; titanc admits and reuses each
         -- digest without reading the bytes.
         local incremental = require "titan-compiler.incremental"
         local location = assert(loadfile(PREFIX ..
-            "/lib/luarocks/rocks-5.5/titan/0.6.3-1/installer/location.lua", "t", {}))()
+            "/lib/luarocks/rocks-5.5/titan/0.6.4-1/installer/location.lua", "t", {}))()
         assert.equal("lib/titan/0.6/" .. incremental.SDK_DIGESTS, location.digests)
         local support = require "titan"
         local certified = { io = compiler_io.new_sync(),
@@ -704,7 +713,7 @@ int titan_sdk_headers(void) { return LUA_VERSION_NUM + SQLITE_VERSION_NUMBER; }
                 tostring(code) .. ")")
         end
 
-        local rockspec = read_file("titan-0.6.3-1.rockspec")
+        local rockspec = read_file("titan-0.6.4-1.rockspec")
         local replacement_count
         local rockspec_environment = {}
         assert(load(rockspec, "=packed rockspec", "t", rockspec_environment))()
@@ -719,7 +728,7 @@ int titan_sdk_headers(void) { return LUA_VERSION_NUM + SQLITE_VERSION_NUMBER; }
                     source_repository:gsub("\\", "/") .. '"'
             end)
         assert.equal(1, replacement_count)
-        local packed_rockspec = workspace .. "/titan-0.6.3-1.rockspec"
+        local packed_rockspec = workspace .. "/titan-0.6.4-1.rockspec"
         write_file(packed_rockspec, rockspec)
 
         ok, output, why, code = run(clean_environment({
@@ -727,7 +736,7 @@ int titan_sdk_headers(void) { return LUA_VERSION_NUM + SQLITE_VERSION_NUMBER; }
         }), workspace)
         assert.truthy(ok, output .. "\n(" .. tostring(why) .. ", " ..
             tostring(code) .. ")")
-        local source_rock = workspace .. "/titan-0.6.3-1.src.rock"
+        local source_rock = workspace .. "/titan-0.6.4-1.src.rock"
         assert_file(source_rock)
 
         ok, output, why, code = run(clean_environment({
@@ -1874,7 +1883,7 @@ install:
 	install -m 0755 %s "$(INST_LIBDIR)/%s"
 ]], support_name, support_name))
         local specification = {}
-        assert(load(read_file("titan-0.6.3-1.rockspec"), "=production rockspec", "t", specification))()
+        assert(load(read_file("titan-0.6.4-1.rockspec"), "=production rockspec", "t", specification))()
         local hook = assert(specification.hooks.post_install)
         if platform.windows then hook = assert(specification.hooks.platforms.windows.post_install) end
         local copy_directories = {}
@@ -1883,11 +1892,11 @@ install:
             write_file(source .. "/" .. directory .. "/fixture.txt", directory .. "\n")
             copy_directories[#copy_directories + 1] = string.format("%q", directory)
         end
-        local rockspec = source .. "/titan-0.6.3-1.rockspec"
+        local rockspec = source .. "/titan-0.6.4-1.rockspec"
         write_file(rockspec, string.format([[
 rockspec_format = "3.0"
 package = "titan"
-version = "0.6.3-1"
+version = "0.6.4-1"
 source = { url = %q }
 description = { summary = "Tiny Titan installation fixture", license = "MIT" }
 dependencies = { "lua ~> 5.5" }
@@ -1917,7 +1926,7 @@ build = {
             return output
         end
         local function private(tree)
-            return tree .. "/lib/luarocks/rocks-5.5/titan/0.6.3-1"
+            return tree .. "/lib/luarocks/rocks-5.5/titan/0.6.4-1"
         end
         local function assert_installed(tree)
             local retained = private(tree)
@@ -1946,7 +1955,7 @@ build = {
         assert_installed(trees[1])
         local packed, pack_output = run(environment({ LUAROCKS, "pack", rockspec }), outside)
         assert.truthy(packed, pack_output)
-        local source_rock = outside .. "/titan-0.6.3-1.src.rock"
+        local source_rock = outside .. "/titan-0.6.4-1.src.rock"
         assert_file(source_rock)
         luarocks(trees[2], "install", source_rock, "--deps-mode=none")
         assert_installed(trees[2])
@@ -1956,7 +1965,7 @@ build = {
             "PREFIX=" .. PREFIX, "ROCKS_TREE=" .. trees[1], "TITAN_LUAROCKS=" .. LUAROCKS,
             "binary-rock" }), outside)
         assert.truthy(ok, output)
-        local binary_rock = outside .. "/titan-0.6.3-1." .. arch .. ".rock"
+        local binary_rock = outside .. "/titan-0.6.4-1." .. arch .. ".rock"
         assert_file(binary_rock)
         luarocks(trees[3], "install", binary_rock, "--deps-mode=none",
             "MAKE=" .. workspace .. "/unavailable make")
@@ -1977,7 +1986,7 @@ build = { type = "builtin", modules = { [%q] = %q } }
             luarocks(trees[3], "make", path, "--deps-mode=none")
         end
         install_dependency("titan-install-test-keep", "fixture_dependency", '"lua ~> 5.5"')
-        install_dependency("titan-install-test-dependent", "fixture_dependent", '"titan == 0.6.3-1"')
+        install_dependency("titan-install-test-dependent", "fixture_dependent", '"titan == 0.6.4-1"')
 
         -- Exercise the real deployed wrapper and LuaRocks' own exact-version
         -- removal, including rollback of a refused post_install hook.
@@ -2002,7 +2011,7 @@ build = { type = "builtin", modules = { [%q] = %q } }
         ok, output = module_tool("uninstall", "titan-install-test-keep")
         assert.falsy(ok, output)
         assert.truthy(output:find("no active Titan module publication", 1, true), output)
-        assert.falsy(module_tool("uninstall", "titan", "0.6.3-1"))
+        assert.falsy(module_tool("uninstall", "titan", "0.6.4-1"))
         local function module_rock(name, version, payload, expected_error)
             local base = workspace .. "/" .. name .. "-" .. version
             make_directory(base)
@@ -2013,7 +2022,7 @@ package = %q
 version = %q
 source = { url = "file:///unused" }
 description = { license = "MIT" }
-dependencies = { "titan == 0.6.3-1" }
+dependencies = { "titan == 0.6.4-1" }
 hooks = { post_install = '"$(SCRIPTS_DIR)/titan-install" --path "$(PREFIX)"' }
 build = { type = "builtin", modules = {}, copy_directories = { "dist" } }
 ]], name, version))
@@ -2883,7 +2892,7 @@ done
             return path
         end
         for _, path in ipairs({ "Makefile.win", "scripts/install_compiler.mk", "scripts/browser.mk",
-                "scripts/titan_install.lua", "scripts/titan-install", "scripts/titan-uninstall",
+                "scripts/titan_install.lua", "scripts/titan-install", "scripts/titan-uninstall", "scripts/titan-dts-gen",
                 "scripts/windows_openssl.sh", "spec/support/stdlib_test_modules.mk" }) do
             fixture(source, path, read_file(path))
         end
@@ -2978,6 +2987,7 @@ done
             { "titanc", "lua/titan-compiler/titanc.lua" },
             { "scripts/titan-install", "bin/titan-install" },
             { "scripts/titan-uninstall", "bin/titan-uninstall" },
+            { "scripts/titan-dts-gen", "bin/titan-dts-gen" },
             { "scripts/titan_install.lua", "installer/titan_install.lua" },
             { "titan-compiler/driver.lua", "lua/titan-compiler/driver.lua" },
             { "THIRD_PARTY_NOTICES.md", "conf/THIRD_PARTY_NOTICES.md" },

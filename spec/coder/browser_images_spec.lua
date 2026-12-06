@@ -396,7 +396,7 @@ assert.throws(() => opaque(), TypeError);
         end
         -- Each entry names its own export; the link exports nothing else by name.
         for _, name in ipairs({ "titan_browser_initialize", "titan_browser_entry", "titan_browser_invoke",
-                "titan_browser_release_callable", "titan_browser_close" }) do
+                "titan_browser_release_callable", "titan_browser_call_sync", "titan_browser_close" }) do
             assert.truthy(source:find('TITAN_WASM_EXPORT("' .. name .. '")\nint ' .. name .. "(", 1, true), name)
         end
         -- The factory's allocator exports call the program's malloc and free,
@@ -1632,7 +1632,8 @@ describe("real browser test image", function()
             for _, item in ipairs(inventory.exports) do exports[item.name] = true end
             -- The entries name themselves; the link exports what the factory needs.
             for _, name in ipairs({ "titan_browser_initialize", "titan_browser_entry", "titan_browser_invoke",
-                    "titan_browser_release_callable", "titan_browser_close", "titan_browser_trace_identity",
+                    "titan_browser_release_callable", "titan_browser_call_sync", "titan_browser_close",
+                    "titan_browser_trace_identity",
                     "malloc", "free", "memory", "__indirect_function_table", "_initialize", "__stack_pointer",
                     "__stack_low", "__stack_high", "__set_stack_limits" }) do
                 assert.is_true(exports[name], "missing browser gateway " .. name)
@@ -2131,7 +2132,7 @@ end
         assert.truthy(map:find('"x_titan_function_names":[', 1, true))
         image_identity(info, workspace .. "/out/image_case.mjs", "image_case.titan")
         for _, name in ipairs({ "titan_browser_initialize", "titan_browser_invoke", "titan_browser_release_callable",
-                "titan_browser_close", "malloc", "free" }) do
+                "titan_browser_call_sync", "titan_browser_close", "malloc", "free" }) do
             assert.is_true(exports[name], "missing browser gateway " .. name)
         end
         assert.is_nil(exports.titan_browser_gate_guarded)

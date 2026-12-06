@@ -58,9 +58,10 @@ export async function normalizeProcessesManifest(raw, resolveEntry) {
 
 // Observation wraps the public image creator, never its private Wasm factory.
 // The loader poisons first and contains observer exceptions.
-export function observeImage(create, control, allowDegradedTrace = false) {
+export function observeImage(create, control, allowDegradedTrace = false, defaultDirectBlobBorrow = false) {
     return (options = {}) => create({
         ...options,
+        ...(defaultDirectBlobBorrow && options?.directBlobBorrow === undefined ? { directBlobBorrow: true } : {}),
         requireTrace: !allowDegradedTrace,
         onEngineFailure(event) {
             try { options.onEngineFailure?.(event); }
@@ -81,6 +82,104 @@ function byteSink(sink) {
     };
 }
 
+const BINDINGS_ENVELOPE = Symbol.for("titan.browser.bindingsEnvelope");
+
+// Unified normalization and validation across sole generated modules, custom-only
+// modules (without generated composeBindings), and mixed generated + custom
+// composition (including legacy default-only bindings.js without named reflection).
+export function normalizeBindingsModules(modules, bindingsHost, options = { allowAmbient: true }) {
+    const isMap = value => value !== null && typeof value === "object" && !Array.isArray(value);
+    const mergedBindings = Object.create(null);
+    const customBindingsMap = Object.create(null);
+    const manifests = [];
+    const required = [];
+    const addBindings = (source, label, isCustom) => {
+        if (source === undefined || source === null) return;
+        if (!isMap(source)) throw new TypeError(`${label} bindings must be a plain object`);
+        for (const [key, value] of Object.entries(source)) {
+            if (key.startsWith("titan:")) throw new TypeError(`${label} binding '${key}' uses reserved 'titan:' prefix`);
+            if (Object.hasOwn(mergedBindings, key)) throw new TypeError(`duplicate browser binding key '${key}'`);
+            Object.defineProperty(mergedBindings, key, { value, enumerable: true, writable: true, configurable: true });
+            if (isCustom) {
+                Object.defineProperty(customBindingsMap, key, { value, enumerable: true, writable: true, configurable: true });
+            }
+        }
+    };
+    const addReflection = value => {
+        if (value === undefined || value === null) return;
+        if (Array.isArray(value)) manifests.push(...value);
+        else manifests.push(value);
+    };
+    for (const mod of modules) {
+        if (mod === null || (typeof mod !== "object" && typeof mod !== "function")) {
+            throw new TypeError("--bindings module must export createGenerated() or a default bindings factory/object");
+        }
+        if (typeof mod.createGenerated === "function") {
+            const generated = mod.createGenerated(bindingsHost, options);
+            if (!isMap(generated) || !Object.hasOwn(generated, "bindings")) {
+                throw new TypeError("generated bindings module createGenerated() must return { bindings, reflection, requiredCustomBindings }");
+            }
+            addBindings(generated.bindings, "generated", false);
+            addReflection(generated.reflection);
+            if (Array.isArray(generated.requiredCustomBindings)) {
+                for (const name of generated.requiredCustomBindings) {
+                    if (typeof name !== "string") {
+                        throw new TypeError("generated requiredCustomBindings entries must be strings");
+                    }
+                    required.push(name);
+                }
+            }
+        } else if (typeof mod.default === "function" || isMap(mod.default)) {
+            const raw = typeof mod.default === "function" ? mod.default(bindingsHost) : mod.default;
+            const namedReflection = typeof mod.createReflection === "function"
+                ? mod.createReflection(bindingsHost)
+                : mod.reflection;
+            let customBindings = raw;
+            let customReflection = namedReflection;
+            if (isMap(raw) && raw[BINDINGS_ENVELOPE] === true) {
+                if (namedReflection !== undefined) {
+                    throw new TypeError("custom bindings module must pass reflection either inside bindingsEnvelope() or as a named export, not both");
+                }
+                customBindings = raw.bindings;
+                customReflection = raw.reflection;
+            }
+            addBindings(customBindings, "custom", true);
+            addReflection(customReflection);
+        } else {
+            throw new TypeError("--bindings module must export createGenerated() or a default bindings factory/object");
+        }
+    }
+    for (const name of required) {
+        if (!Object.hasOwn(customBindingsMap, name) || typeof customBindingsMap[name] !== "function") {
+            throw new TypeError(`missing or non-function custom binding '${name}' declared in .d.ts`);
+        }
+    }
+    return {
+        bindings: modules.length > 0 ? mergedBindings : undefined,
+        reflection: manifests.length === 0 ? undefined : (manifests.length === 1 ? manifests[0] : manifests),
+    };
+}
+
+function createBindingsHost() {
+    const controller = new AbortController();
+    let root = null;
+    let canvas = null;
+    if (typeof document !== "undefined" && document?.body) {
+        root = document.createElement("div");
+        root.id = "titan-runner-root";
+        canvas = document.createElement("canvas");
+        canvas.width = 320;
+        canvas.height = 200;
+        root.appendChild(canvas);
+        document.body.appendChild(root);
+    }
+    const cleanup = () => {
+        if (!controller.signal.aborted) controller.abort();
+        if (root && typeof root.remove === "function") root.remove();
+    };
+    return { host: { root, canvas, signal: controller.signal }, cleanup };
+}
+
 export async function execute(config, host) {
     const stdout = byteSink(host.stdout);
     const stderr = byteSink(host.stderr);
@@ -89,56 +188,85 @@ export async function execute(config, host) {
     const importsModule = config.imports === undefined ? undefined : await host.url?.(config.imports);
     if (config.imports !== undefined && imports === undefined) throw new Error("--imports module must have a default export");
     const processes = config.processes === undefined ? undefined : await host.processes(config.processes);
-    const context = Object.freeze({
-        engine: config.engine,
-        args: Object.freeze([...config.args]),
-        imports,
-        processes,
-        image: async path => Object.freeze(await host.image(relativePath(path))),
-        bytes: async path => new Uint8Array(await host.bytes(relativePath(path))),
-        stdout, stderr,
-        assert(condition, message = "assertion failed") {
-            if (!condition) throw new Error(message);
-        },
-        equalBytes(actual, expected, message = "byte mismatch") {
-            if (!(actual instanceof Uint8Array) || !(expected instanceof Uint8Array) ||
-                actual.length !== expected.length || actual.some((byte, index) => byte !== expected[index])) {
-                throw new Error(message);
+    let bindings;
+    let reflection;
+    let cleanupBindings;
+    if (Array.isArray(config.bindings) && config.bindings.length > 0) {
+        const loaded = [];
+        for (const path of config.bindings) loaded.push(await host.module(path));
+        const env = createBindingsHost();
+        cleanupBindings = env.cleanup;
+        try {
+            const normalized = normalizeBindingsModules(loaded, env.host, { allowAmbient: true });
+            bindings = normalized.bindings;
+            reflection = normalized.reflection;
+        } catch (error) {
+            cleanupBindings();
+            throw error;
+        }
+    }
+    try {
+        const context = Object.freeze({
+            engine: config.engine,
+            args: Object.freeze([...config.args]),
+            imports,
+            processes,
+            bindings,
+            reflection,
+            image: async path => Object.freeze(await host.image(relativePath(path))),
+            bytes: async path => new Uint8Array(await host.bytes(relativePath(path))),
+            stdout, stderr,
+            assert(condition, message = "assertion failed") {
+                if (!condition) throw new Error(message);
+            },
+            equalBytes(actual, expected, message = "byte mismatch") {
+                if (!(actual instanceof Uint8Array) || !(expected instanceof Uint8Array) ||
+                    actual.length !== expected.length || actual.some((byte, index) => byte !== expected[index])) {
+                    throw new Error(message);
+                }
+            },
+            tick: () => new Promise(resolve => setTimeout(resolve, 0)),
+            gc: host.gc,
+        });
+        if (config.jsTest) {
+            const module = await host.module(config.file);
+            if (typeof module.run !== "function") throw new Error("JS test module must export run(context)");
+            let result;
+            try { result = await module.run(context); }
+            catch (error) {
+                const category = classify(error);
+                if (category !== "harness" || error?.code?.startsWith("TITAN_BROWSER_")) throw error;
+                host.control({ type: "complete", kind: "host-test", status: 1, reason: reason(error) });
+                return;
             }
-        },
-        tick: () => new Promise(resolve => setTimeout(resolve, 0)),
-        gc: host.gc,
-    });
-    if (config.jsTest) {
-        const module = await host.module(config.file);
-        if (typeof module.run !== "function") throw new Error("JS test module must export run(context)");
-        let result;
-        try { result = await module.run(context); }
-        catch (error) {
-            const category = classify(error);
-            if (category !== "harness" || error?.code?.startsWith("TITAN_BROWSER_")) throw error;
-            host.control({ type: "complete", kind: "host-test", status: 1, reason: reason(error) });
+            if (result !== undefined) throw new Error("JS test run(context) must return undefined");
+            host.control({ type: "complete", kind: "host-test", status: 0 });
             return;
         }
-        if (result !== undefined) throw new Error("JS test run(context) must return undefined");
-        host.control({ type: "complete", kind: "host-test", status: 0 });
-        return;
-    }
-    const { create, locateFile } = await context.image(config.file);
-    const instance = create({ stdout, stderr, locateFile, imports, importsModule, processes, stdoutKind: config.stdoutKind, stderrKind: config.stderrKind });
-    try {
-        try { await instance.initialize(); }
-        catch (error) {
-            if (error?.code !== "TITAN_BROWSER_TITAN") throw error;
+        const { create, locateFile } = await context.image(config.file);
+        const createOptions = {
+            stdout, stderr, locateFile, imports, importsModule, processes,
+            stdoutKind: config.stdoutKind, stderrKind: config.stderrKind,
+        };
+        if (bindings !== undefined) createOptions.bindings = bindings;
+        if (reflection !== undefined) createOptions.reflection = reflection;
+        const instance = create(createOptions);
+        try {
+            try { await instance.initialize(); }
+            catch (error) {
+                if (error?.code !== "TITAN_BROWSER_TITAN") throw error;
+            }
+            const result = await instance.run(config.args);
+            // Disposal is part of quiescence, never a cancellation mechanism.
+            await instance.dispose();
+            host.control({ type: "complete", kind: result.kind, status: result.status });
+        } catch (error) {
+            // Fatal disposal may drop broken Wasm without waiting for its promised entry.
+            try { await instance.dispose(); } catch { /* The original failure wins. */ }
+            throw error;
         }
-        const result = await instance.run(config.args);
-        // Disposal is part of quiescence, never a cancellation mechanism.
-        await instance.dispose();
-        host.control({ type: "complete", kind: result.kind, status: result.status });
-    } catch (error) {
-        // Fatal disposal may drop broken Wasm without waiting for its promised entry.
-        try { await instance.dispose(); } catch { /* The original failure wins. */ }
-        throw error;
+    } finally {
+        cleanupBindings?.();
     }
 }
 
@@ -196,7 +324,7 @@ export async function startPage(config) {
             if (!images.has(path)) images.set(path, import(url(path)).then(module => {
                 if (typeof module.default !== "function") throw new Error("image must export a default create function");
                 if (!wrappers.has(module.default)) wrappers.set(module.default,
-                    observeImage(module.default, send, config.allowDegradedTrace));
+                    observeImage(module.default, send, config.allowDegradedTrace, true));
                 return Object.freeze({
                     create: wrappers.get(module.default),
                     locateFile: name => new URL(name.split("/").map(encodeURIComponent).join("/"), url(path)).href,

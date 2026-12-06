@@ -51,6 +51,9 @@
 # The nominal layout row's local weight is #450's 22-case validation run
 # (13.817 s); its older covered and Windows durations predate those cases
 # and are dropped, so both fall back to the local weight.
+# Issue 468 Wave 2 .d.ts bindgen rows use the same unmeasured 1.000 planning
+# weight; real-toolchain lint and browser-runner cases pend outside the browser
+# CI gates.
 compiler spec/abi_spec.lua 0.201 2.926 0.907
 retained spec/asan_generated_c_context_spec.lua 0.587 - 0.250
 compiler spec/binary_compatibility_spec.lua 0.017 0.107 0.047
@@ -238,6 +241,8 @@ compiler spec/depfile_spec.lua 1.000 - 0.000
 compiler spec/doc_check_spec.lua 1.000 - 0.015
 compiler spec/documentation_spec.lua 0.232 0.787 0.687
 compiler spec/driver_spec.lua 9.998 89.022 71.079
+compiler spec/dts_bindgen_spec.lua 1.000
+compiler spec/dts_parser_spec.lua 1.000
 compiler spec/foreign_alias_headers_spec.lua 2.974 46.664 5.516
 compiler spec/foreigncache_spec.lua 26.974 413.885 89.171
 compiler spec/foreigntypes_spec.lua 0.043 0.181 0.203

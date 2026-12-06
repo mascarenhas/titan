@@ -50,6 +50,15 @@ end
 `;
 const files = {'main.titan': main, 'moons.titan': 'function count(): integer\n  return 146\nend\n'};
 assert.deepEqual(compiler.check(files), []);
+assert.deepEqual(compiler.generate_dts(files), {
+  files: {},
+  bindings: {},
+  combined_bindings: null,
+  imports: [],
+  requested_roots: [],
+  requested_global_anchors: [],
+  diagnostics: [],
+});
 
 const broken = compiler.check({...files, 'moons.titan': 'function count(): integer\n  return "many"\nend\n'});
 assert.equal(broken.length, 1);
@@ -66,7 +75,7 @@ assert.match(unassigned[0].message, /may be uninitialized when used/);
 
 const count = main.indexOf('count()');
 const hover = compiler.hover(files, {path: 'main.titan', offset: count + 1});
-assert.equal(hover.signature, 'count: function (): integer');
+assert.equal(hover.signature, 'moons.count(): integer');
 assert.deepEqual(hover.at, {path: 'main.titan', from: count, to: count + 5});
 
 const partial = main.replace('io.print(', 'io.pr(');
@@ -88,6 +97,81 @@ assert.deepEqual(emitted.units, ['main.c', 'moons.c']);
 assert.equal(emitted.entry, '.titan-links/main/synthetic/main__entrypoint.c');
 assert.ok(emitted.files[emitted.entry].includes('0123456789abcdef'));
 assert.ok(!emitted.files['main.c'].includes('titan_source'));
+
+// Exercise Tier-1 virtual .d.ts compilation through generate_dts, check,
+// hover, complete, and emit_c (including cursor inside .d.ts returning null
+// and broken .d.ts diagnostics mapped to UTF-16 editor offsets).
+const dtsDom = `/** A browser widget handle. */
+interface Widget {
+  readonly title: string;
+  /** Compute a greeting for the given name. */
+  greet(name: string): string;
+}
+/** @titan-root roots.widget */
+declare const widget: Widget;
+`;
+const dtsScene = `import * as THREE from "three";
+declare namespace THREE {
+  class Scene {
+    constructor();
+  }
+}
+`;
+const dtsMain = `local dom = import "dom"
+
+function main(_args: {string}): integer
+  const w = dom.widget()
+  defer w:close()
+  const msg = w:greet("Titan")
+  if #msg == 0 then return 1 end
+  return 0
+end
+`;
+const dtsFiles = {'dom.d.ts': dtsDom, 'scene.d.ts': dtsScene, 'main.titan': dtsMain};
+const dtsGen = compiler.generate_dts(dtsFiles);
+assert.deepEqual(dtsGen.diagnostics, []);
+assert.ok(typeof dtsGen.files['dom.browser.titan'] === 'string' && dtsGen.files['dom.browser.titan'].includes('record Widget'));
+assert.ok(typeof dtsGen.bindings['dom.bindings.mjs'] === 'string' && dtsGen.bindings['dom.bindings.mjs'].includes('createGenerated'));
+assert.ok(typeof dtsGen.combined_bindings === 'string' && dtsGen.combined_bindings.includes('composeBindings'));
+assert.deepEqual(dtsGen.imports, ['three']);
+assert.ok(Array.isArray(dtsGen.requested_roots) && dtsGen.requested_roots.some(r => r === 'widget' || r === 'roots.widget'));
+assert.ok(dtsGen.requested_global_anchors.includes('Widget'));
+assert.deepEqual(compiler.check(dtsFiles), []);
+
+const greetAt = dtsMain.indexOf('greet("Titan")');
+const dtsHover = compiler.hover(dtsFiles, {path: 'main.titan', offset: greetAt + 1});
+assert.equal(dtsHover && dtsHover.signature, 'dom.Widget:greet(name: string): string');
+assert.ok(dtsHover.summary && dtsHover.summary.includes('Compute a greeting'));
+assert.ok(dtsHover.description && dtsHover.description.includes('Widget#greet(name: string): string') && dtsHover.description.includes('dom.d.ts:5'));
+assert.deepEqual(dtsHover.origin, {path: 'dom.d.ts', line: 5, col: 3, endCol: 8});
+assert.equal(dtsHover.declaration, undefined);
+assert.equal(compiler.hover(dtsFiles, {path: 'dom.d.ts', offset: 10}), null);
+
+const dtsPartial = dtsMain.replace('w:greet("Titan")', 'w:gr("Titan")');
+const dtsComp = compiler.complete({...dtsFiles, 'main.titan': dtsPartial},
+  {path: 'main.titan', offset: dtsPartial.indexOf('w:gr(') + 4});
+assert.ok(dtsComp && dtsComp.items.some(item => item.label === 'greet' && item.kind === 'method'));
+const dtsImp = dtsMain.replace('import "dom"', 'import ""');
+const dtsImpCaret = dtsImp.indexOf('""') + 1;
+const dtsImpComp = compiler.complete({...dtsFiles, 'main.titan': dtsImp},
+  {path: 'main.titan', offset: dtsImpCaret});
+assert.ok(dtsImpComp && dtsImpComp.items.some(item => item.label === 'dom'));
+assert.equal(compiler.complete(dtsFiles, {path: 'dom.d.ts', offset: 10}), null);
+
+const dtsEmitted = compiler.emit_c(dtsFiles, '0123456789abcdef'.repeat(4));
+assert.deepEqual(dtsEmitted.diagnostics, []);
+assert.ok(dtsEmitted.units.includes('main.c') && dtsEmitted.units.includes('dom.c'));
+assert.equal(dtsEmitted.entry, '.titan-links/main/synthetic/main__entrypoint.c');
+assert.ok(typeof dtsEmitted.files['dom.c'] === 'string' && dtsEmitted.files['dom.c'].length > 0);
+
+const brokenDtsDom = dtsDom + 'interface Bad { onClick(cb: (x: number) => void): void; }\n';
+const brokenDtsFiles = {'dom.d.ts': brokenDtsDom, 'main.titan': dtsMain};
+const brokenDtsCheck = compiler.check(brokenDtsFiles);
+assert.ok(brokenDtsCheck.some(d => d.at?.path === 'dom.d.ts' && d.severity === 'error'));
+const brokenDtsEmit = compiler.emit_c(brokenDtsFiles, '0123456789abcdef'.repeat(4));
+assert.deepEqual(brokenDtsEmit.units, []);
+assert.equal(brokenDtsEmit.entry, '');
+assert.ok(brokenDtsEmit.diagnostics.some(d => d.at?.path === 'dom.d.ts' && d.severity === 'error'));
 
 // A unit importing titan.lua retains the filesystem runtime's marker; a pure
 // program does not. The bundle carries the storage runtime build_trace embeds.
@@ -260,6 +344,7 @@ assert.ok(!allWithStorageArgs.mjs.includes('titanBrowserStorage'));
 assert.throws(() => compiler.check({'../main.titan': ''}), /invalid project path/);
 assert.throws(() => compiler.hover(files, {path: 'absent.titan', offset: 0}), TypeError);
 assert.throws(() => compiler.check({'main.titan': 7}), TypeError);
+assert.throws(() => compiler.generate_dts({'dom.d.ts': 7}), TypeError);
 // A partial storage tuple is refused before it reaches the compiler, even without vfs.
 assert.throws(() => compiler.build_trace({linked: new Uint8Array(), identity: '0'.repeat(64), factory: '',
   loader: '', sql: '', worker: '', sqlite: new Uint8Array()}), TypeError);
@@ -279,5 +364,6 @@ const second = await openCompiler(assets);
 compiler.dispose();
 compiler.dispose();
 assert.throws(() => compiler.check(files), /disposed/);
+assert.throws(() => compiler.generate_dts(files), /disposed/);
 assert.deepEqual(second.check(files), []);
 second.dispose();
