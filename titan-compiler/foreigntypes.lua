@@ -1301,12 +1301,14 @@ end
 -- expression carrier. Preserve this narrow proof for completion without doing
 -- a native per-name query; extended/wide/unknown enums remain unproven. The
 -- ordinary checker still performs its existing compiler validation on use.
+-- The second result maps each proven enumerator to its exact decimal value.
 local function completion_enum_values(st, ftype)
     st._completion_enum_values = st._completion_enum_values or {}
-    if st._completion_enum_values[ftype] then return st._completion_enum_values[ftype] end
-    local known = {}
-    st._completion_enum_values[ftype] = known
-    if not st.c_profile then return known end
+    local memo = st._completion_enum_values[ftype]
+    if memo then return memo.literals, memo.values end
+    local known, values = {}, {}
+    st._completion_enum_values[ftype] = { literals = known, values = values }
+    if not st.c_profile then return known, values end
     local literals = require('c-parser.cdefines').integer_literal_metadata
     local function expression(node)
         if type(node) == 'string' then
@@ -1352,10 +1354,11 @@ local function completion_enum_values(st, ftype)
                     { integer_token = '1' }, op = '-' }
             end
             known[item.name] = literal
+            values[item.name] = value
             previous = { literal, { integer_token = '1' }, op = '+' }
         else previous = nil end
     end
-    return known
+    return known, values
 end
 
 local function convert_declaration(st, ftype, member_name)
@@ -1378,6 +1381,10 @@ local function convert_declaration(st, ftype, member_name)
         }
     end
     local converted, err, declaration_qualifiers
+    -- Exact target value of an enumeration constant. It is recorded only
+    -- when the value is derived from the header and fits target `int`, the
+    -- type C gives such a constant; any other enumerator has no proof here.
+    local enumerator_constant
     if ftype.type == "function" then
         converted, err = convert_function(st, ftype)
     elseif ftype.type == "typedef" then
@@ -1405,7 +1412,9 @@ local function convert_declaration(st, ftype, member_name)
                 "__typeof__((" .. tostring(member_name) .. "))"
             view._c_enum_probe_spelling = view._c_declaration_spelling
             view._c_enum_enumerator = tostring(member_name)
-            view._c_completion_int_enum = completion_enum_values(st, ftype)[member_name] ~= nil
+            local proven, values = completion_enum_values(st, ftype)
+            view._c_completion_int_enum = proven[member_name] ~= nil
+            enumerator_constant = values[member_name]
             view._c_enum_owner = converted
             view._c_enum_unspellable = nil
             converted = view
@@ -1468,6 +1477,7 @@ local function convert_declaration(st, ftype, member_name)
         qualifiers = copy_list(declaration_qualifiers or {}),
         provenance = ftype._declaration_provenance,
         origin_header = st._c_origin_header,
+        integer_constant = enumerator_constant,
     }
     return converted, nil, declaration
 end
@@ -1485,6 +1495,41 @@ function foreigntypes.convert(st, ftype, member_name, origin_header)
         types.mark_c_ffi_include(converted, origin_header)
     end
     return converted, err, declaration
+end
+
+-- Target facts about C enum types for value-checked constant conversion.
+--
+-- Conversion gives every enum the target `int` trait as a placeholder; the
+-- checker's enum probe later replaces it with the carrier the configured
+-- compiler selected and marks the type validated. The placeholder is wrong
+-- for a packed, `-fshort-enums`, unsigned or wide enum, so it is never
+-- reported as a range: without a probed carrier this returns nil and the
+-- caller has no range to check a constant against.
+function foreigntypes.probed_enum_carrier(typ)
+    local resolved = types.resolve_c_typedef(typ)
+    if not resolved or resolved._tag ~= "Type.CInteger"
+       or not resolved._c_enum_identity or resolved._c_enum_enumerator
+       or resolved._c_enum_validated ~= true then
+        return nil
+    end
+    return resolved._c_numeric
+end
+
+-- True when `source` is the type of an enumerator declared by the enum type
+-- `target`. C makes every enumerator of an enum representable in that enum,
+-- whatever carrier the compiler selects for it.
+function foreigntypes.is_enumerator_of(source, target)
+    local enumerator = types.resolve_c_typedef(source)
+    local enum = types.resolve_c_typedef(target)
+    if not enumerator or not enum
+       or enumerator._tag ~= "Type.CInteger" or enum._tag ~= "Type.CInteger"
+       or not enumerator._c_enum_enumerator or enum._c_enum_enumerator
+       or not enum._c_enum_identity then
+        return false
+    end
+    -- One module converts each enum to one type object, which a cache hit
+    -- restores with its sharing intact.
+    return enumerator._c_enum_owner == enum
 end
 
 return foreigntypes

@@ -7,6 +7,8 @@ local cdriver = require "c-parser.cdriver"
 local cpp = require "c-parser.cpp"
 local platform = require "titan-compiler.platform"
 local compiler_io = require "titan-compiler.io"
+local CONVERSION_KIND = require("titan-compiler.foreigncache").KIND
+local CONVERSION_PREFIX = CONVERSION_KIND .. "\0"
 
 describe("module foreign conversion payloads", function()
     local imported, registry, original_convert, conversions
@@ -166,7 +168,7 @@ describe("module foreign conversion payloads", function()
         assert.equal(count, conversions)
         assert.equal(1, warm.conversion.hits)
         for key in pairs(payloads) do
-            if key:find("ffi-conversion-v8\0", 1, true) == 1 then payloads[key] = nil end
+            if key:find(CONVERSION_PREFIX, 1, true) == 1 then payloads[key] = nil end
         end
         local raw, raw_warm = check(source .. "\n-- raw replay")
         assert_ranks(raw)
@@ -217,7 +219,7 @@ describe("module foreign conversion payloads", function()
         assert_scopes(restored)
         assert.is_true(warm.conversion.hits > 0)
         for key in pairs(payloads) do
-            if key:find("ffi-conversion-v8\0", 1, true) == 1 then payloads[key] = nil end
+            if key:find(CONVERSION_PREFIX, 1, true) == 1 then payloads[key] = nil end
         end
         local raw_restored, raw_warm = check(consumer .. "\n-- raw header replay", adapter, provider)
         assert_scopes(raw_restored)
@@ -263,7 +265,7 @@ describe("module foreign conversion payloads", function()
         -- Reading the physical member during the first body check must not
         -- have inserted a checked-miss macro memo into that shared header graph.
         for key in pairs(payloads) do
-            if key:find("ffi-conversion-v8\0", 1, true) == 1 then
+            if key:find(CONVERSION_PREFIX, 1, true) == 1 then
                 payloads[key] = nil
             end
         end
@@ -360,7 +362,7 @@ describe("module foreign conversion payloads", function()
         local external = {}
         for name, value in pairs(refs) do external[value] = name end
         for key, payload in pairs(payloads) do
-            if key:find("ffi-conversion-v8\0", 1, true) == 1 then
+            if key:find(CONVERSION_PREFIX, 1, true) == 1 then
                 local snapshot = assert(cpp.decode_graph(payload, { references = refs }))
                 snapshot.converted_enums = {}
                 payloads[key] = assert(cpp.encode_graph(snapshot, { external = external }))
@@ -397,7 +399,7 @@ describe("module foreign conversion payloads", function()
         assert.equal(1, stats.conversion.hits)
         local first = restored.ast._ffi_namespace._type
         for key, payload in pairs(payloads) do
-            if key:sub(1, #"ffi-conversion-v8\0") == "ffi-conversion-v8\0" then
+            if key:sub(1, #CONVERSION_PREFIX) == CONVERSION_PREFIX then
                 local snapshot = assert(cpp.decode_graph(payload, { references = graph_references(restored) }))
                 assert.equal("just", snapshot.field_macros.TEXT.tag)
                 assert.equal('"a + b"', snapshot.field_macros.TEXT.value.replacement)
@@ -415,7 +417,7 @@ describe("module foreign conversion payloads", function()
         local definitions = require "titan-compiler.cdefinitioncache"
         local snapshots = 0
         for key, payload in pairs(payloads) do
-            if key:sub(1, #"ffi-conversion-v8\0") == "ffi-conversion-v8\0" then
+            if key:sub(1, #CONVERSION_PREFIX) == CONVERSION_PREFIX then
                 snapshots = snapshots + 1
                 local snapshot = assert(cpp.decode_graph(payload, { references = graph_references(mod) }))
                 local options = {
@@ -454,7 +456,7 @@ describe("module foreign conversion payloads", function()
         check(source)
         local count = conversions
         for key in pairs(payloads) do
-            if key:sub(1, #"ffi-conversion-v8\0") == "ffi-conversion-v8\0" then payloads[key] = "corrupt" end
+            if key:sub(1, #CONVERSION_PREFIX) == CONVERSION_PREFIX then payloads[key] = "corrupt" end
         end
         local _, corrupt = check(source)
         assert.is_true(conversions > count)
@@ -474,7 +476,7 @@ describe("module foreign conversion payloads", function()
         check(source)
         local count, get = conversions, adapter.get
         adapter.get = function(kind, key)
-            if kind == "ffi-conversion-v8" then
+            if kind == CONVERSION_KIND then
                 local malformed = {}
                 setmetatable(malformed, { __index = malformed })
                 return get(kind, key), { malformed }
@@ -493,7 +495,7 @@ describe("module foreign conversion payloads", function()
         check(source)
         local get, cancellation = adapter.get, {}
         adapter.get = function(kind, key)
-            if kind == "ffi-conversion-v8" then
+            if kind == CONVERSION_KIND then
                 local malformed = setmetatable({}, { __index = function() error(cancellation, 0) end })
                 return get(kind, key), { malformed }
             end
@@ -543,23 +545,23 @@ describe("module foreign conversion payloads", function()
         local header_kind = "c-header-v" .. cdriver.HEADER_CACHE_VERSION
         if observation and observation.device ~= nil and observation.inode ~= nil then
             assert.is_true((refreshes[header_kind] or 0) > 0)
-            assert.equal(1, refreshes["ffi-conversion-v8"])
+            assert.equal(1, refreshes[CONVERSION_KIND])
         else
             assert.equal(0, refreshes[header_kind] or 0)
-            assert.equal(0, refreshes["ffi-conversion-v8"] or 0)
+            assert.equal(0, refreshes[CONVERSION_KIND] or 0)
         end
         local _, warm = check(source)
         assert.equal(count, conversions)
         if precise then
             assert.equal(0, warm.headers.file_reads)
             assert.equal(0, warm.headers.file_hashes)
-            assert.equal(1, refreshes["ffi-conversion-v8"])
+            assert.equal(1, refreshes[CONVERSION_KIND])
         else
             assert.is_true(warm.headers.file_reads > 0)
             assert.is_true(warm.headers.file_hashes > 0)
             assert.equal(observation and observation.device ~= nil
                 and observation.inode ~= nil and 1 or 0,
-                refreshes["ffi-conversion-v8"] or 0)
+                refreshes[CONVERSION_KIND] or 0)
         end
     end)
 
@@ -642,7 +644,7 @@ describe("module foreign conversion payloads", function()
         ]]
         local hashes = 0
         adapter.sha256_binary = function(bytes)
-            if bytes:find("ffi-conversion-v8", 1, true) then hashes = hashes + 1 end
+            if bytes:find(CONVERSION_KIND, 1, true) then hashes = hashes + 1 end
             return require("titan-compiler.sha256").binary(bytes)
         end
         check(source)
@@ -653,7 +655,7 @@ describe("module foreign conversion payloads", function()
         assert.equal(count, conversions)
         local cancelled = {}
         adapter.sha256_binary = function(bytes)
-            if bytes:find("ffi-conversion-v8", 1, true) then error(cancelled, 0) end
+            if bytes:find(CONVERSION_KIND, 1, true) then error(cancelled, 0) end
             return require("titan-compiler.sha256").binary(bytes)
         end
         local ok, err = pcall(check, source)

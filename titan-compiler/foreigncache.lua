@@ -7,7 +7,7 @@ local version = require "titan-compiler.version"
 local definitions = require "titan-compiler.cdefinitioncache"
 local graphcodec = require "titan-compiler.graphcodec"
 
-local foreigncache = { VERSION = 8, KIND = "ffi-conversion-v8" }
+local foreigncache = { VERSION = 9, KIND = "ffi-conversion-v9" }
 local statistics = setmetatable({}, { __mode = "k" })
 
 local function counters(st)

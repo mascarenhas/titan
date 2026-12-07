@@ -3,8 +3,14 @@ local symtab = require "titan-compiler.symtab"
 local types = require "titan-compiler.types"
 local cdefines = require "c-parser.cdefines"
 local csemantics = require "titan-compiler.csemantics"
+local cdriver = require "c-parser.cdriver"
+local cpp = require "c-parser.cpp"
+local driver = require "titan-compiler.driver"
+local foreigncache = require "titan-compiler.foreigncache"
+local lfs = require "lfs"
+local temporary = require "spec.support.temporary"
 
-local function target_profile(with_int128)
+local function target_profile(with_int128, overrides)
     local macros = {
         __CHAR_BIT__ = "8",
         __CHAR_UNSIGNED__ = "1",
@@ -23,19 +29,26 @@ local function target_profile(with_int128)
         __LONG_LONG_MAX__ = "9223372036854775807LL",
     }
     if with_int128 then macros.__SIZEOF_INT128__ = "16" end
+    local minima = {
+        ["signed char"] = "-128",
+        short = "-32768",
+        int = "-2147483648",
+        long = "-9223372036854775808",
+        ["long long"] = "-9223372036854775808",
+    }
+    for name, value in pairs(overrides and overrides.macros or {}) do
+        macros[name] = value
+    end
+    for name, value in pairs(overrides and overrides.signed_minima or {}) do
+        minima[name] = value
+    end
     return assert(csemantics.build_profile({
         macros = macros,
         lua_integer = "long long",
         lua_number = "double",
         size_t = "unsigned long",
         ptrdiff_t = "long",
-        signed_minima = {
-            ["signed char"] = "-128",
-            short = "-32768",
-            int = "-2147483648",
-            long = "-9223372036854775808",
-            ["long long"] = "-9223372036854775808",
-        },
+        signed_minima = minima,
     }))
 end
 
@@ -694,5 +707,233 @@ describe("foreign C type conversion", function()
         local converted, err = foreigntypes.convert(st, { type = "unknown_type" })
         assert.is_nil(converted)
         assert.matches("unsupported C declaration", err, 1, true)
+    end)
+end)
+
+-- One module header checked through each state of the two header caches: the
+-- raw extracted definitions and the converted `ffi` namespace.
+local function cache_states()
+    local self = { payloads = {}, files = {}, loaders = {}, contexts = {} }
+    self.directory = temporary.name()
+    assert(os.remove(self.directory))
+    assert(lfs.mkdir(self.directory))
+    self.imported, self.registry = driver.imported, types.registry
+    self.adapter = {
+        get = function(kind, key) return self.payloads[kind .. "\0" .. key] end,
+        put = function(kind, key, payload)
+            self.payloads[kind .. "\0" .. key] = payload
+            return true
+        end,
+    }
+
+    function self:header(name, contents)
+        local path = self.directory .. "/" .. name
+        local file = assert(io.open(path, "wb"))
+        assert(file:write(contents))
+        assert(file:close())
+        self.files[#self.files + 1] = path
+        return path
+    end
+
+    -- Checks `source` as module `cached`, beside an optional source-imported
+    -- `provider`, and returns the checked entry and the cache statistics.
+    function self:check(source, provider_source)
+        driver.imported, types.registry = {}, {}
+        cdriver.clear_process_cache()
+        cpp.clear_probe_cache()
+        local filename = self.directory .. "/cached.titan"
+        local context = driver.new_resolver_context({
+            cache_adapter = self.adapter,
+            extra_ffi_include_dirs = { self.directory },
+        })
+        self.contexts[#self.contexts + 1] = context
+        local overrides = { cached = {
+            kind = "generated", main = filename, files = { filename },
+            contents = { [filename] = source },
+        } }
+        if provider_source then
+            local provider = self.directory .. "/provider.titan"
+            overrides.provider = {
+                kind = "generated", main = provider, files = { provider },
+                contents = { [provider] = provider_source },
+            }
+        end
+        local loader = driver.defaultloader({}, {
+            context = context,
+            source_roots = { cached = true, provider = provider_source ~= nil },
+            source_overrides = overrides,
+        })
+        self.loaders[#self.loaders + 1] = loader
+        local ok, result, errors = loader("cached")
+        assert.is_true(ok, result)
+        assert.equal(0, #errors, table.concat(errors, "\n"))
+        return driver.imported.cached,
+            driver.compiler_cache_stats({ context = context })
+    end
+
+    -- Drops every converted namespace so the next check converts again from
+    -- the raw definitions it restores.
+    function self:forget_conversions()
+        local prefix = foreigncache.KIND .. "\0"
+        local dropped = 0
+        for key in pairs(self.payloads) do
+            if key:sub(1, #prefix) == prefix then
+                self.payloads[key] = nil
+                dropped = dropped + 1
+            end
+        end
+        assert.is_true(dropped > 0)
+    end
+
+    function self:close()
+        for _, loader in ipairs(self.loaders) do driver.close_loader(loader) end
+        for _, context in ipairs(self.contexts) do
+            driver.close_resolver_context(context)
+        end
+        driver.imported, types.registry = self.imported, self.registry
+        cdriver.clear_process_cache()
+        for _, file in ipairs(self.files) do os.remove(file) end
+        assert(lfs.rmdir(self.directory))
+    end
+
+    return self
+end
+
+describe("C enumerator integer constants", function()
+    local ENUMS = [[
+        enum color {
+            RED, GREEN = 5, BLUE, MASK = RED | GREEN | 0x10, NEGATIVE = -1,
+            LOWEST = -2147483647 - 1, HIGHEST = 2147483647, SHIFTED = 1u << 4,
+            SIZED = sizeof(int), AFTER_SIZED, CAST = (int) 3, CHARACTER = 'a'
+        };
+        enum wide { WIDE = 0x80000000u, AFTER_WIDE };
+        typedef enum __attribute__((packed)) { SMALL_A, SMALL_B = 200 } small_t;
+        typedef enum { PLAIN_A = -1, PLAIN_B } plain_t;
+        static inline small_t small_identity(small_t value) { return value; }
+        static inline int color_code(enum color value) { return value; }
+    ]]
+    -- An enumerator absent from this table has no proven value.
+    local EXPECTED = {
+        RED = "0", GREEN = "5", BLUE = "6", MASK = "21", NEGATIVE = "-1",
+        LOWEST = "-2147483648", HIGHEST = "2147483647", SHIFTED = "16",
+        SMALL_A = "0", SMALL_B = "200", PLAIN_A = "-1", PLAIN_B = "0",
+    }
+    local UNPROVEN = { "SIZED", "AFTER_SIZED", "CAST", "CHARACTER", "WIDE", "AFTER_WIDE" }
+    local SOURCE = [[
+        foreign import "enums.h"
+        function small(): integer
+            local value: foreign small_t = ffi.SMALL_B
+            return ffi.small_identity(value)
+        end
+    ]]
+
+    local states
+    before_each(function() states = cache_states() end)
+    after_each(function() states:close() end)
+
+    local function assert_constants(entry)
+        local members = entry.ast._ffi_namespace._type.members
+        for name, value in pairs(EXPECTED) do
+            assert.equal(value, members[name]._c_integer_constant, name)
+        end
+        for _, name in ipairs(UNPROVEN) do
+            assert.is_table(members[name], name)
+            assert.is_nil(members[name]._c_integer_constant, name)
+        end
+    end
+
+    it("records the exact value of each enumerator proven to fit int", function()
+        states:header("enums.h", ENUMS)
+        assert_constants(states:check(SOURCE))
+    end)
+
+    it("keeps the values on raw and converted cache hits and through a source import",
+    function()
+        states:header("enums.h", ENUMS)
+        local _, cold = states:check(SOURCE)
+        assert.equal(1, cold.conversion.stores)
+
+        local converted, converted_stats = states:check(SOURCE .. "\n-- converted replay")
+        assert.equal(1, converted_stats.conversion.hits)
+        assert_constants(converted)
+
+        states:forget_conversions()
+        local raw, raw_stats = states:check(SOURCE .. "\n-- raw replay")
+        assert.is_true(raw_stats.headers.hits > 0)
+        assert.is_true(raw_stats.conversion.misses > 0)
+        assert_constants(raw)
+
+        local importer = states:check([[
+            local provider = import "provider.titan"
+            function green(): integer return ffi.GREEN end
+        ]], SOURCE)
+        assert_constants(importer)
+    end)
+
+    it("derives no value without a target profile and none that overflows target int",
+    function()
+        local raw = { type = "enum", name = "limits", values = {
+            { name = "SMALL", implicit = true },
+            { name = "LARGE", expression = { "40000" } },
+            { name = "NEXT", implicit = true },
+        } }
+        local function constants(profile)
+            local st = symtab.new()
+            st.c_profile = profile
+            local result = {}
+            for _, item in ipairs(raw.values) do
+                local converted, err, declaration =
+                    foreigntypes.convert(st, raw, item.name)
+                assert(converted, err)
+                assert.equal(item.name, converted._c_enum_enumerator)
+                result[item.name] = declaration.integer_constant
+            end
+            return result
+        end
+
+        assert.same({}, constants(nil))
+        assert.same({ SMALL = "0", LARGE = "40000", NEXT = "40001" },
+            constants(target_profile(true)))
+        -- A 16-bit int cannot hold 40000: that enumerator is not an int
+        -- constant on the target, and the implicit chain after it is unknown.
+        assert.same({ SMALL = "0" }, constants(target_profile(false, {
+            macros = { __SIZEOF_INT__ = "2", __INT_MAX__ = "32767" },
+            signed_minima = { int = "-32768" },
+        })))
+    end)
+
+    it("reports an enum carrier only after the compiler probe selected it", function()
+        states:header("enums.h", ENUMS)
+        states:check(SOURCE)
+        -- The facts below hold for a restored namespace as for a converted one.
+        local entry, stats = states:check(SOURCE .. "\n-- converted replay")
+        assert.equal(1, stats.conversion.hits)
+        local namespace = entry.ast._ffi_namespace._type
+        local small, plain = namespace.type_members.small_t, namespace.type_members.plain_t
+
+        -- The checker probed `small_t` for the typed local: a packed enum
+        -- whose largest value is 200 has an unsigned char carrier, not the
+        -- `int` that conversion assumed for it.
+        local carrier = assert(foreigntypes.probed_enum_carrier(small))
+        assert.equal("0", tostring(carrier.minimum))
+        assert.equal("255", tostring(carrier.maximum))
+        -- Nothing asked the compiler about `plain_t`, and an enumerator is
+        -- not an enum type.
+        assert.is_nil(foreigntypes.probed_enum_carrier(plain))
+        assert.is_nil(foreigntypes.probed_enum_carrier(namespace.members.SMALL_A.type))
+        assert.is_nil(foreigntypes.probed_enum_carrier(types.CInteger("int", true, 3, 32)))
+
+        assert.is_true(foreigntypes.is_enumerator_of(namespace.members.SMALL_B.type, small))
+        assert.is_true(foreigntypes.is_enumerator_of(namespace.members.PLAIN_A.type, plain))
+        assert.is_false(foreigntypes.is_enumerator_of(namespace.members.RED.type, small))
+        assert.is_false(foreigntypes.is_enumerator_of(namespace.members.SMALL_A.type, plain))
+        assert.is_false(foreigntypes.is_enumerator_of(small, small))
+        local color = namespace.members.color_code.type.params[1]
+        assert.equal("enum color", color._c_declaration_spelling)
+        assert.is_true(foreigntypes.is_enumerator_of(namespace.members.MASK.type, color))
+        assert.is_false(foreigntypes.is_enumerator_of(namespace.members.WIDE.type, color))
+        assert.is_false(foreigntypes.is_enumerator_of(namespace.members.SMALL_A.type, color))
+        assert.is_false(foreigntypes.is_enumerator_of(
+            namespace.members.SMALL_A.type, namespace.members.SMALL_B.type))
     end)
 end)
