@@ -22,8 +22,35 @@ local function qualified_base(base, quals)
     return base
 end
 
+-- Type specifiers that are C keywords (or compiler-reserved builtin
+-- spellings) and therefore can never be the name of a function-like macro
+-- that a conforming header defines.
+local keyword_type_specifiers = {}
+for word in ([[
+    void char short int long float double signed unsigned _Bool _Complex
+    __int128 __int128_t __uint128_t __float128 __float80
+    _Float16 _Float32 _Float32x _Float64 _Float64x _Float128 _Float128x
+    const volatile restrict
+]]):gmatch("%S+") do
+    keyword_type_specifiers[word] = true
+end
+
+-- Implementation notes: doc/implementation/c-ffi-expressions.md#exact-c-declarators
+-- The preprocessor invokes a function-like macro only when its name is
+-- directly followed by `(`. A header may define such a macro with the same
+-- spelling as a typedef or tag, so a named base specifier must never be the
+-- token before a parenthesized declarator. `__typeof__(T)` denotes exactly
+-- `T` and leaves the name followed by `)`. The decision reads only the two
+-- rendered pieces: it needs no knowledge of which names a header shadows.
+local function shield_named_base(base, declarator)
+    if declarator:sub(1, 1) ~= "(" then return base end
+    local last = base:match("([%a_][%w_]*)$")
+    if not last or keyword_type_specifiers[last] then return base end
+    return "__typeof__(" .. base .. ")"
+end
+
 local function finish_base(base, name, quals)
-    base = qualified_base(base, quals)
+    base = qualified_base(shield_named_base(base, name), quals)
     if name == "" then
         return base
     end
@@ -264,6 +291,7 @@ render_extent_type_name = function(parts, declarator)
     if rendered_declarator == "" then
         return table.concat(base, " ")
     end
+    base[#base] = shield_named_base(base[#base], rendered_declarator)
     return table.concat(base, " ") .. " " .. rendered_declarator
 end
 

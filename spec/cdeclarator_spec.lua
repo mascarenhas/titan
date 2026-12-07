@@ -1,5 +1,7 @@
 local cdeclarator = require "titan-compiler.cdeclarator"
 local types = require "titan-compiler.types"
+local cdriver = require "c-parser.cdriver"
+local temporary = require "spec.support.temporary"
 
 describe("C declarator rendering", function()
     local function assert_error_matches(pattern, fn)
@@ -467,5 +469,241 @@ describe("C declarator rendering", function()
                     {}, cint(), false, "cdecl"))
             end)
         end)
+    end)
+
+    -- A header may define a function-like macro with the spelling of a typedef
+    -- or tag. The preprocessor invokes it only where `(` follows the name.
+    describe("named bases before a parenthesized declarator", function()
+        local function box()
+            return types.CTypedef("cui_box", types.CStruct(
+                nil, "cui_box", "cui_box", {}, true, false))
+        end
+
+        local function callback(ret, params)
+            return types.CPointer(
+                types.CFunction(params or {}, ret, false, "cdecl"), {})
+        end
+
+        it("wraps a typedef base of a function pointer", function()
+            local maker = callback(box(), { cint(), cint() })
+            assert.equal("__typeof__(cui_box) (*maker)(int, int)",
+                cdeclarator.render_declaration(maker, "maker"))
+            assert.equal("__typeof__(cui_box) (*)(int, int)",
+                cdeclarator.render_type_name(maker))
+            assert.equal("__typeof__(cui_box) (* const maker)(int, int)",
+                cdeclarator.render_declaration(
+                    types.CPointer(maker.pointee, { "const" }), "maker"))
+            assert.equal("__typeof__(cui_box) (*makers[4])(int, int)",
+                cdeclarator.render_declaration(
+                    types.CArray(maker, 4), "makers"))
+            assert.equal("__typeof__(cui_box) (*pick(int doubled))(int, int)",
+                cdeclarator.render_declaration(maker, "pick(int doubled)"))
+        end)
+
+        it("wraps struct, union, and enum tag bases", function()
+            local struct = types.CStruct(nil, "stat", nil, {}, true, false)
+            local union = types.CUnion(nil, "cell", nil, {}, true)
+            local enum = types.CInteger("int", true, 3, 32)
+            enum._c_declaration_spelling = "enum color"
+
+            assert.equal("__typeof__(struct stat) (*read)(void)",
+                cdeclarator.render_declaration(callback(struct), "read"))
+            assert.equal("__typeof__(union cell) (*read)(void)",
+                cdeclarator.render_declaration(callback(union), "read"))
+            assert.equal("__typeof__(enum color) (*read)(void)",
+                cdeclarator.render_declaration(callback(enum), "read"))
+            assert.equal("__typeof__(struct stat) (*rows)[2]",
+                cdeclarator.render_declaration(
+                    types.CPointer(types.CArray(struct, 2), {}), "rows"))
+        end)
+
+        it("keeps qualifiers outside the wrapped name", function()
+            local qualified = types.CFunction({}, box(), false, "cdecl")
+            qualified._return_declaration_qualifiers = { "const" }
+            assert.equal("const __typeof__(cui_box) (*read)(void)",
+                cdeclarator.render_declaration(
+                    types.CPointer(qualified, {}), "read"))
+            assert.equal("const volatile __typeof__(cui_box) (*rows)[2]",
+                cdeclarator.render_declaration(
+                    types.CPointer(types.CArray(box(), 2),
+                        { "const", "volatile" }), "rows"))
+        end)
+
+        it("wraps pointer-to-array bases and abstract type names", function()
+            local rows = types.CPointer(types.CArray(box(), 2), {})
+            assert.equal("__typeof__(cui_box) (*rows)[2]",
+                cdeclarator.render_declaration(rows, "rows"))
+            assert.equal("__typeof__(cui_box) (*)[2]",
+                cdeclarator.render_type_name(rows))
+            assert.equal("__typeof__(cui_box) (*grid[3])[2]",
+                cdeclarator.render_declaration(
+                    types.CArray(rows, 3), "grid"))
+        end)
+
+        it("wraps each level of a callback returning a callback", function()
+            local inner = callback(box(), { cint() })
+            local outer = callback(inner)
+            assert.equal("__typeof__(cui_box) (*(*factory)(void))(int)",
+                cdeclarator.render_declaration(outer, "factory"))
+            assert.equal("__typeof__(cui_box) (*(*)(void))(int)",
+                cdeclarator.render_type_name(outer))
+
+            -- A parameter that is itself such a callback is a separate
+            -- declarator with its own base.
+            local consumer = types.CFunction(
+                { inner, box() }, types.CVoid(), false, "cdecl")
+            assert.equal(
+                "void consume(__typeof__(cui_box) (*)(int), cui_box)",
+                cdeclarator.render_declaration(consumer, "consume"))
+            assert.equal(
+                "__typeof__(cui_box) (*relay)(__typeof__(cui_box) (*)(int))",
+                cdeclarator.render_declaration(
+                    callback(box(), { inner }), "relay"))
+        end)
+
+        it("wraps a named base of an unnamed function declarator", function()
+            assert.equal("__typeof__(cui_box) (int)",
+                cdeclarator.render_declaration(
+                    types.CFunction({ cint() }, box(), false, "cdecl"), ""))
+        end)
+
+        it("leaves keyword and builtin bases unchanged", function()
+            for _, spelling in ipairs({
+                "int", "unsigned long", "long long", "_Bool", "signed char",
+                "unsigned __int128", "__int128_t",
+            }) do
+                assert.equal(spelling .. " (*read)(void)",
+                    cdeclarator.render_declaration(callback(
+                        types.CInteger(spelling, true, 3, 32)), "read"))
+            end
+            assert.equal("double (*read)(void)",
+                cdeclarator.render_declaration(
+                    callback(types.CFloat("double")), "read"))
+            assert.equal("long double (*read)(void)",
+                cdeclarator.render_declaration(
+                    callback(types.CFloat("long double")), "read"))
+            assert.equal("void (*read)(void)",
+                cdeclarator.render_declaration(
+                    callback(types.CVoid()), "read"))
+            assert.equal("void *(*read)(void)",
+                cdeclarator.render_declaration(
+                    callback(types.CPointer(types.CVoid(), {})), "read"))
+        end)
+
+        it("does not wrap a spelling that already ends its operand", function()
+            local enumerator = types.CInteger("int", true, 3, 32)
+            enumerator._c_declaration_spelling = "__typeof__((COLOR_RED))"
+            assert.equal("__typeof__((COLOR_RED)) (*read)(void)",
+                cdeclarator.render_declaration(callback(enumerator), "read"))
+        end)
+
+        it("leaves declarators that do not begin with a parenthesis unchanged",
+            function()
+                local struct = types.CStruct(nil, "stat", nil, {}, true, false)
+                assert.equal("cui_box value",
+                    cdeclarator.render_declaration(box(), "value"))
+                assert.equal("cui_box", cdeclarator.render_type_name(box()))
+                assert.equal("cui_box *pointer",
+                    cdeclarator.render_declaration(
+                        types.CPointer(box(), {}), "pointer"))
+                assert.equal("const cui_box *",
+                    cdeclarator.render_type_name(
+                        types.CPointer(box(), { "const" })))
+                assert.equal("cui_box values[2]",
+                    cdeclarator.render_declaration(
+                        types.CArray(box(), 2), "values"))
+                assert.equal("cui_box make(int, int)",
+                    cdeclarator.render_declaration(types.CFunction(
+                        { cint(), cint() }, box(), false, "cdecl"), "make"))
+                assert.equal("cui_box *(*find)(struct stat *, cui_box)",
+                    cdeclarator.render_declaration(callback(
+                        types.CPointer(box(), {}),
+                        { types.CPointer(struct, {}), box() }), "find"))
+                assert.equal("struct stat status",
+                    cdeclarator.render_declaration(struct, "status"))
+            end)
+
+        it("wraps a named base inside a symbolic array extent", function()
+            local function operand(base)
+                return {
+                    {
+                        base,
+                        { declarator = { "*" }, params = {},
+                            paramstyle = "prototype" },
+                    },
+                    op = "sizeof",
+                }
+            end
+            assert.equal(
+                "int values[(sizeof(__typeof__(cui_box) (*)(void)))]",
+                cdeclarator.render_declaration(
+                    types.CArray(cint(), operand("cui_box")), "values"))
+            assert.equal(
+                "int values[(sizeof(__typeof__(struct stat) (*)(void)))]",
+                cdeclarator.render_declaration(types.CArray(cint(),
+                    operand({ type = "struct", id = "stat" })), "values"))
+            assert.equal("int values[(sizeof(int (*)(void)))]",
+                cdeclarator.render_declaration(
+                    types.CArray(cint(), operand("int")), "values"))
+        end)
+
+        it("reparses its own declarations beside the shadowing macros",
+            function()
+                local struct = types.CStruct(
+                    nil, "shadow_stat", nil, {}, true, false)
+                local maker = callback(box(), { cint(), cint() })
+                local qualified = types.CFunction({}, box(), false, "cdecl")
+                qualified._return_declaration_qualifiers = { "const" }
+                local lines = {
+                    "typedef struct cui_box { int width; } cui_box;",
+                    "struct shadow_stat { int size; };",
+                    "#define cui_box(...) shadowed_box_macro(__VA_ARGS__)",
+                    "#define shadow_stat(path, out) shadowed_stat_macro(out)",
+                    -- Neither operand is a specifier list. Both declarations
+                    -- are skipped; the ones after them are still read.
+                    "typedef __typeof__(int *) SkippedDeclarator;",
+                    "typedef __typeof__((1 + 1)) SkippedExpression;",
+                    "typedef __typeof__(const unsigned long) PlainWord;",
+                }
+                for name, typ in pairs({
+                    BoxCallback = maker,
+                    BoxRows = types.CPointer(types.CArray(box(), 2), {}),
+                    ConstBoxCallback = types.CPointer(qualified, {}),
+                    StatCallback = callback(struct, { cint() }),
+                }) do
+                    lines[#lines + 1] = "typedef "
+                        .. cdeclarator.render_declaration(typ, name) .. ";"
+                end
+                local header = temporary.name(".h")
+                local file = assert(io.open(header, "wb"))
+                assert(file:write(table.concat(lines, "\n") .. "\n"))
+                assert(file:close())
+                local ftypes, err = cdriver.process_file(header)
+                os.remove(header)
+                assert(ftypes, err)
+
+                local function definition(name)
+                    local item = assert(ftypes[name], name)
+                    assert.equal("typedef", item.type, name)
+                    return item.def
+                end
+                for _, name in ipairs({ "BoxCallback", "ConstBoxCallback" }) do
+                    local def = definition(name)
+                    assert.equal("functionptr", def.type, name)
+                    assert.equal("cui_box", def.ret.type[#def.ret.type], name)
+                end
+                assert.same({ "const", "cui_box" },
+                    definition("ConstBoxCallback").ret.type)
+                assert.equal(2, #definition("BoxCallback").params)
+                assert.same({ "cui_box", "*" }, definition("BoxRows"))
+                assert.is_nil(ftypes.SkippedDeclarator)
+                assert.is_nil(ftypes.SkippedExpression)
+                assert.same({ "const", "unsigned", "long" },
+                    definition("PlainWord"))
+                local status = definition("StatCallback")
+                assert.equal("functionptr", status.type)
+                assert.equal("struct", status.ret.type[1].type)
+                assert.equal("shadow_stat", status.ret.type[1].name)
+            end)
     end)
 end)

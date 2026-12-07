@@ -528,6 +528,15 @@ typeSpecifier <- typedefName
                / { "__float80"   } _
                / structOrUnionSpecifier
                / enumSpecifier
+               / typeofSpecifier
+
+-- GNU `__typeof__(type-name)` over a plain specifier-qualifier list denotes
+-- exactly that type, so its operand's captures stand in the enclosing
+-- specifier list unchanged. Titan's generated declarations use this form to
+-- keep a named type from being followed by `(` (see cdeclarator.lua), and
+-- those declarations are read back through this grammar. An operand with a
+-- declarator or an expression is not a specifier list and does not match.
+typeofSpecifier <- "__typeof__" _ "(" _ specifierQualifier+ ")" _
 
 typeQualifier <- { "const"    } _
                / { "restrict" } _
