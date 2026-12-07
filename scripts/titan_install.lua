@@ -254,6 +254,7 @@ local function titan_owned(relative)
         relative == "include/titan.h" or relative == "include/minicoro.h" or
         relative == "include/transfer.h" or
         relative == "include/titan/ffi.h" or relative == "include/titan/browser.h" or
+        relative == "include/titan/scope.h" or
         relative:match("^share/titan/") or relative == "etc/titan/build-profile"
 end
 
