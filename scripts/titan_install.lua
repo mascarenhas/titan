@@ -522,9 +522,58 @@ local reserved = {
     ["lib/titan"] = true, ["lib/titan-browser"] = true,
 }
 
-local function module_path(relative)
+-- A module rock's files below lib/titan-browser/<release>/, staged under
+-- dist/browser/. These are pure path rules: they apply identically to a
+-- staged file, to a path read back from a stored inventory and at uninstall,
+-- and never look at the filesystem. `rest` is the case-folded path below the
+-- release directory.
+local browser_asset_extensions = { ".mjs", ".js", ".json", ".d.ts", ".map", ".txt", ".md", ".wasm" }
+local native_binary_extensions = {
+    so = true, dll = true, dylib = true, lib = true, exp = true, pdb = true,
+    o = true, obj = true, exe = true, a = true, titan = true,
+}
+
+local function browser_module_path(relative, browser_release, rest, release)
+    assert(browser_release == release,
+        "browser module path names Titan release " .. browser_release ..
+        ", not the installed " .. tostring(release) .. ": " .. relative)
+    local first = rest:match("^[^/]+")
+    local sdk_owned = first:match("^titan") or first:match("^libtitan") or first:match("^_titan")
+    for _, name in ipairs(installer.browser_sdk_owned) do
+        sdk_owned = sdk_owned or first == fold(name)
+    end
+    assert(not sdk_owned, "reserved SDK path: " .. relative)
+    local base = rest:match("[^/]+$")
+    if base:match("[.]a$") then
+        -- A provider archive at any depth: the resolver's candidates for
+        -- module `pkg.sub` are `pkg.a` and `pkg/sub.a`.
+        local stem = relative:sub(#relative - #rest + 1, -3)
+        assert(not stem:find(".", 1, true) and
+            require("titan-compiler.staticmetadata").valid_module_name((stem:gsub("/", "."))),
+            "browser provider archive does not name a Titan module: " .. relative)
+        return
+    end
+    assert(base ~= rest, "browser package asset must be inside a package directory: " .. relative)
+    local legal = base:match("^license$") or base:match("^notice$")
+    local extension = not legal and (base:match("^license[.]([a-z0-9_-]+)$") or
+        base:match("^notice[.]([a-z0-9_-]+)$"))
+    legal = legal or (extension and not native_binary_extensions[extension])
+    for _, suffix in ipairs(browser_asset_extensions) do
+        legal = legal or (#base > #suffix and base:sub(-#suffix) == suffix)
+    end
+    assert(legal, "unsupported browser package asset type: " .. relative)
+end
+
+local function module_path(relative, release)
     for part in (relative .. "/"):gmatch("([^/]*)/") do
         assert(portable_component(part), "invalid module payload path: " .. relative)
+    end
+    local browser_release, browser_rest =
+        fold(relative):match("^lib/titan%-browser/(%d+[.]%d+)/(.+)$")
+    if browser_release then
+        -- Return before the reserved-path walk, which names lib/titan-browser.
+        browser_module_path(relative, browser_release, browser_rest, release)
+        return
     end
     local key = fold(relative)
     local modules = key:match("^lib/titan/%d+[.]%d+/(.+)$")
@@ -630,9 +679,9 @@ local function write_record(uv, path, active, pending, paths)
         table.concat(paths, "\n") .. "\n")
 end
 
-local function index_files(index, rock, paths)
+local function index_files(index, rock, paths, release)
     for _, relative in ipairs(paths) do
-        module_path(relative)
+        module_path(relative, release)
         local path, owner = relative, rock
         while path do
             local key = fold(path)
@@ -673,7 +722,7 @@ local function inventory(ctx)
                 assert(rock_name(rock) .. ".paths" == name, "invalid module inventory name: " .. name)
                 assert(ctx.inspect(module_inventory .. "/" .. name, "file"))
                 local record = read_record(ctx.inventory .. "/" .. name)
-                index_files(index, rock, record.paths)
+                index_files(index, rock, record.paths, ctx.release)
                 records[rock] = record
             end
         end
@@ -698,7 +747,8 @@ local function staged_files(uv, root, release)
             end
         end
     end
-    local roots = { include = "include", lib = "lib", modules = "lib/titan/" .. release }
+    local roots = { include = "include", lib = "lib", modules = "lib/titan/" .. release,
+        browser = "lib/titan-browser/" .. release }
     for name in scan(uv, root) do
         local source, destination = root .. "/" .. name, roots[name]
         assert(destination, "unexpected module staging directory: " .. source)
@@ -708,6 +758,47 @@ local function staged_files(uv, root, release)
     assert(#paths > 0, "no files to publish under " .. root)
     table.sort(paths)
     return paths, sources
+end
+
+-- Publication-time content checks on the staged sources only; a stored
+-- inventory is never re-validated by content. Archives are classified by the
+-- compiler's archive reader. This is not target validation: the compiler
+-- still verifies fingerprints when an archive is used.
+local function check_staged_content(ctx, paths, sources)
+    local browser = "lib/titan-browser/" .. ctx.release .. "/"
+    local modules = "lib/titan/" .. ctx.release .. "/"
+    local staticmetadata
+    local function member_kinds(path)
+        staticmetadata = staticmetadata or require "titan-compiler.staticmetadata"
+        local input <close> = assert(io.open(sources[path], "rb"))
+        return staticmetadata.archive_member_kinds(assert(input:read("a")), sources[path])
+    end
+    local publishes_browser = false
+    for _, path in ipairs(paths) do
+        local archive = path:match("[.][aA]$")
+        if path:sub(1, #browser) == browser then
+            publishes_browser = true
+            if archive then
+                local members, err = member_kinds(path)
+                assert(members, "invalid browser provider archive: " .. tostring(err))
+                assert(#members > 0, "browser provider archive has no object members: " .. sources[path])
+                for _, member in ipairs(members) do
+                    assert(member.kind == "wasm", "browser provider archive member " .. member.name ..
+                        " is not a WebAssembly object: " .. sources[path])
+                end
+            end
+        elseif archive and path:sub(1, #modules) == modules then
+            -- A Wasm archive here would shadow the native provider name.
+            for _, member in ipairs(member_kinds(path) or {}) do
+                assert(member.kind ~= "wasm", "native module archive member " .. member.name ..
+                    " is a WebAssembly object; stage browser providers under dist/browser: " ..
+                    sources[path])
+            end
+        end
+    end
+    assert(not publishes_browser or ctx.inspect(browser .. "analysis-target", "file"),
+        "dist/browser requires the installed Titan " .. ctx.release .. " browser SDK in " ..
+        ctx.destination)
 end
 
 local function preflight(ctx, rock, index, paths)
@@ -748,10 +839,12 @@ function installer.publish_module(package_dir, private_rock)
     assert(ctx.inspect(relative .. "/dist", "directory"), "missing module staging directory: " .. private_rock .. "/dist")
     local private = ctx.destination .. "/" .. relative
     local paths, sources = staged_files(ctx.uv, private .. "/dist", ctx.release)
+    for _, path in ipairs(paths) do module_path(path, ctx.release) end
+    check_staged_content(ctx, paths, sources)
     local records, index = inventory(ctx)
     local previous = records[rock]
     preflight(ctx, rock, index, paths)
-    index_files(index, rock, paths)
+    index_files(index, rock, paths, ctx.release)
     local combined, stale = {}, {}
     for _, path in ipairs(paths) do combined[#combined + 1] = path end
     if previous then

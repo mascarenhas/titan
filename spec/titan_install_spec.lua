@@ -527,12 +527,41 @@ end)
 describe("Titan module publication preflight", function()
     local workspace, prefix, rocks, sdk, installer
 
-    local function stage(rock, path)
-        directory(rocks .. "/" .. rock .. "/1.0-1")
-        local private = rocks .. "/" .. rock .. "/1.0-1"
+    local function stage(rock, path, value, version)
+        local private = rocks .. "/" .. rock .. "/" .. (version or "1.0-1")
+        directory(private)
         write(private .. "/rock_manifest", "rock_manifest = {}\n")
-        write(private .. "/dist/" .. path, "payload")
+        write(private .. "/dist/" .. path, value or "payload")
         return private
+    end
+
+    -- A regular GNU archive; the installer classifies members by magic only.
+    local function archive(members)
+        local parts = { "!<arch>\n" }
+        for _, member in ipairs(members) do
+            parts[#parts + 1] = string.format("%-16s%-12s%-6s%-6s%-8s%-10d`\n",
+                member[1] .. "/", "0", "0", "0", "644", #member[2])
+            parts[#parts + 1] = member[2]
+            if #member[2] % 2 == 1 then parts[#parts + 1] = "\n" end
+        end
+        return table.concat(parts)
+    end
+    local wasm_object = "\0asm\1\0\0\0"
+    local wasm_archive = archive({ { "cui.o", wasm_object }, { "payload.o", wasm_object .. "\0" } })
+    local native_archive = archive({ { "cui.o", "\127ELF\2\1\1\0" } })
+    local browser = "lib/titan-browser/0.6"
+
+    local function browser_sdk()
+        write(prefix .. "/" .. browser .. "/analysis-target", "analysis target")
+    end
+
+    local function listing(path)
+        local names = {}
+        for name in lfs.dir(path) do
+            if name ~= "." and name ~= ".." then names[#names + 1] = name end
+        end
+        table.sort(names)
+        return names
     end
 
     local function reject(private, diagnostic)
@@ -682,5 +711,143 @@ describe("Titan module publication preflight", function()
         assert.equal("Cleaned published files for first 1.0-1.", message)
         assert.is_nil(lfs.symlinkattributes(prefix .. "/include/a.h"))
         assert.is_nil(lfs.symlinkattributes(prefix .. "/lib/titan/.module-rocks"))
+    end)
+
+    it("publishes, upgrades and removes browser providers and package assets", function()
+        browser_sdk()
+        local private = stage("first", "browser/cui.a", wasm_archive)
+        stage("first", "browser/pkg/sub.a", wasm_archive)
+        stage("first", "browser/cui/host.mjs", "export {}\n")
+        stage("first", "browser/cui/types/host.d.ts")
+        stage("first", "browser/cui/LICENSE")
+        stage("first", "browser/cui/NOTICE.txt")
+        stage("first", "modules/cui.a", native_archive)
+        assert(installer.publish_module(sdk, private))
+        assert.equal(wasm_archive, read(prefix .. "/" .. browser .. "/cui.a"))
+        assert.equal(wasm_archive, read(prefix .. "/" .. browser .. "/pkg/sub.a"))
+        assert.equal("export {}\n", read(prefix .. "/" .. browser .. "/cui/host.mjs"))
+        assert.equal(native_archive, read(prefix .. "/lib/titan/0.6/cui.a"))
+        assert.equal(table.concat({ "1.0-1", "", "lib/titan-browser/0.6/cui.a",
+            "lib/titan-browser/0.6/cui/LICENSE", "lib/titan-browser/0.6/cui/NOTICE.txt",
+            "lib/titan-browser/0.6/cui/host.mjs", "lib/titan-browser/0.6/cui/types/host.d.ts",
+            "lib/titan-browser/0.6/pkg/sub.a", "lib/titan/0.6/cui.a", "" }, "\n"),
+            read(prefix .. "/lib/titan/.module-rocks/first.paths"))
+
+        local replaced = archive({ { "next.o", wasm_object } })
+        local upgrade = stage("first", "browser/cui.a", replaced, "1.1-1")
+        stage("first", "browser/cui/host.mjs", "export const next = true\n", "1.1-1")
+        assert(installer.publish_module(sdk, upgrade))
+        assert.equal(replaced, read(prefix .. "/" .. browser .. "/cui.a"))
+        assert.equal("export const next = true\n", read(prefix .. "/" .. browser .. "/cui/host.mjs"))
+        assert.same({ "analysis-target", "cui", "cui.a" }, listing(prefix .. "/" .. browser))
+        assert.same({ "host.mjs" }, listing(prefix .. "/" .. browser .. "/cui"))
+        assert.is_nil(lfs.symlinkattributes(prefix .. "/lib/titan/0.6/cui.a"))
+
+        remove_tree(rocks .. "/first")
+        local removed, message = installer.uninstall_module(sdk, "first")
+        assert.is_true(removed, message)
+        assert.same({ "analysis-target" }, listing(prefix .. "/" .. browser))
+        assert.is_nil(lfs.symlinkattributes(prefix .. "/lib/titan/.module-rocks"))
+    end)
+
+    it("keeps nested browser providers of unrelated rocks apart", function()
+        browser_sdk()
+        assert(installer.publish_module(sdk, stage("first", "browser/pkg/sub.a", wasm_archive)))
+        assert(installer.publish_module(sdk, stage("second", "browser/other/sub.a", wasm_archive)))
+        local intruder = stage("third", "browser/pkg/sub.a", wasm_archive)
+        stage("third", "include/valid.h")
+        reject(intruder, "module destination already exists")
+        remove_tree(intruder .. "/dist/browser")
+        stage("third", "browser/PKG/other.a", wasm_archive)
+        reject(intruder, "path alias")
+        remove_tree(intruder .. "/dist/browser")
+        stage("third", "browser/other/SUB.a", wasm_archive)
+        reject(intruder, "path alias")
+        remove_tree(rocks .. "/first")
+        assert.is_true(installer.uninstall_module(sdk, "first"))
+        assert.same({ "analysis-target", "other" }, listing(prefix .. "/" .. browser))
+        assert.equal(wasm_archive, read(prefix .. "/" .. browser .. "/other/sub.a"))
+    end)
+
+    it("rejects browser SDK names and reserved prefixes for browser payloads", function()
+        browser_sdk()
+        local names = { "Titan.a", "titanium.a", "titan-extra/host.mjs", "libtitan-extra.a",
+            "_titan_private/host.mjs", "TITAN-BROWSER.mjs/host.mjs" }
+        for _, name in ipairs(installer.browser_sdk_owned) do
+            names[#names + 1] = name
+            names[#names + 1] = name .. "/host.mjs"
+        end
+        for _, name in ipairs(names) do
+            local private = stage("first", "browser/" .. name, wasm_archive)
+            stage("first", "include/valid.h")
+            reject(private, "reserved SDK path")
+            assert.same({ "analysis-target" }, listing(prefix .. "/" .. browser))
+            assert.is_nil(lfs.symlinkattributes(prefix .. "/lib/titan/.module-rocks"))
+            remove_tree(private)
+        end
+    end)
+
+    it("rejects browser payloads that are not providers or package assets", function()
+        browser_sdk()
+        local truncated = archive({ { "cui.o", wasm_object } }):sub(1, -5)
+        for _, case in ipairs({
+            { "browser/x.so", "payload", "browser package asset must be inside a package directory" },
+            { "browser/host.mjs", "payload", "browser package asset must be inside a package directory" },
+            { "browser/pkg/x.dll", "payload", "unsupported browser package asset type" },
+            { "browser/pkg/source.titan", "payload", "unsupported browser package asset type" },
+            { "browser/pkg/LICENSE.exe", "payload", "unsupported browser package asset type" },
+            { "browser/pkg/mjs", "payload", "unsupported browser package asset type" },
+            { "browser/pkg.sub.a", wasm_archive, "does not name a Titan module" },
+            { "browser/pkg/titan.a", wasm_archive, "does not name a Titan module" },
+            { "browser/9pkg/sub.a", wasm_archive, "does not name a Titan module" },
+            { "browser/cui.a", native_archive, "is not a WebAssembly object" },
+            { "browser/cui.a", archive({ { "a.o", wasm_object }, { "b.o", "\127ELF\2\1\1\0" } }),
+                "is not a WebAssembly object" },
+            { "browser/cui.a", "!<thin>\n", "thin archives are not supported" },
+            { "browser/cui.a", "!<arch>\n", "has no object members" },
+            { "browser/cui.a", truncated, "invalid browser provider archive" },
+            { "browser/cui.a", "payload", "invalid browser provider archive" },
+            { "modules/cui.a", wasm_archive, "is a WebAssembly object" },
+        }) do
+            local private = stage("first", case[1], case[2])
+            stage("first", "include/valid.h")
+            reject(private, case[3])
+            assert.same({ "analysis-target" }, listing(prefix .. "/" .. browser))
+            assert.is_nil(lfs.symlinkattributes(prefix .. "/lib/titan/.module-rocks"))
+            assert.is_nil(lfs.symlinkattributes(prefix .. "/lib/titan/0.6"))
+            remove_tree(private)
+        end
+    end)
+
+    it("requires the installed browser SDK only when publishing browser payloads", function()
+        local private = stage("first", "browser/cui.a", wasm_archive)
+        stage("first", "include/valid.h")
+        reject(private, "requires the installed Titan 0.6 browser SDK")
+        assert.is_nil(lfs.symlinkattributes(prefix .. "/lib/titan-browser"))
+        assert.is_nil(lfs.symlinkattributes(prefix .. "/lib/titan/.module-rocks"))
+        browser_sdk()
+        assert(installer.publish_module(sdk, private))
+        -- SDK-first removal: the inventory is path-checked, never re-read by content.
+        assert.is_true(installer.uninstall_browser_sdk(prefix, "0.6"))
+        assert.same({ "cui.a" }, listing(prefix .. "/" .. browser))
+        write(prefix .. "/" .. browser .. "/cui.a", "no longer an archive")
+        remove_tree(rocks .. "/first")
+        local removed, message = installer.uninstall_module(sdk, "first")
+        assert.is_true(removed, message)
+        assert.is_nil(lfs.symlinkattributes(prefix .. "/lib/titan-browser"))
+        assert.is_nil(lfs.symlinkattributes(prefix .. "/include/valid.h"))
+        assert.is_nil(lfs.symlinkattributes(prefix .. "/lib/titan/.module-rocks"))
+    end)
+
+    it("rejects a stored inventory that names another browser release", function()
+        browser_sdk()
+        write(prefix .. "/lib/titan/.module-rocks/old.paths",
+            "1.0-1\n\nlib/titan-browser/0.5/cui.a\n")
+        local private = stage("first", "browser/cui.a", wasm_archive)
+        stage("first", "include/valid.h")
+        reject(private, "browser module path names Titan release 0.5, not the installed 0.6")
+        local ok, message = pcall(installer.uninstall_module, sdk, "old")
+        assert.is_false(ok)
+        assert.matches("names Titan release 0.5", message, 1, true)
     end)
 end)

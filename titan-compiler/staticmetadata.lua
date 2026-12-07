@@ -2372,8 +2372,9 @@ local function archive_member_origin(origin, record)
         format("%q", record.display_name)
 end
 
-local function parse_archive(bytes, origin, options, context)
-    context = context or {}
+-- Read a regular archive's member records and resolve their GNU, BSD and
+-- short names. Members are not classified here.
+local function read_archive_records(bytes, origin, context)
     local reader = Reader.new(bytes, origin)
     if reader:slice(0, math.min(8, reader.length), "archive magic") ==
        THIN_ARCHIVE_MAGIC then
@@ -2444,8 +2445,6 @@ local function parse_archive(bytes, origin, options, context)
         end
     end
 
-    local members = {}
-    local entries = {}
     for _, record in ipairs(records) do
         local raw_name = record.raw_name
         local display_name
@@ -2497,7 +2496,16 @@ local function parse_archive(bytes, origin, options, context)
         record.bytes =
             reader:slice(object_offset, object_size, "archive object member")
         record.index_kind = index_kind(raw_name, display_name)
+    end
+    return records
+end
 
+local function parse_archive(bytes, origin, options, context)
+    context = context or {}
+    local records = read_archive_records(bytes, origin, context)
+    local members = {}
+    local entries = {}
+    for _, record in ipairs(records) do
         if not record.index_kind then
             local member_origin = archive_member_origin(origin, record)
             local member_target = options.target or
@@ -2544,6 +2552,27 @@ local function parse_archive(bytes, origin, options, context)
         entries = entries,
         key_order = sorted_keys(entries),
     }
+end
+
+-- List the object members of a regular archive as `{ name, kind }` records in
+-- archive order, where `kind` is the member's object format by magic ("wasm",
+-- "elf", "macho", "coff", ...) or nil when unrecognized. Symbol indexes and
+-- name tables are not listed. Thin, truncated and otherwise malformed
+-- archives fail as they do in scan_bytes; the members are not parsed.
+function staticmetadata.archive_member_kinds(bytes, origin)
+    origin = public_origin(origin)
+    return guarded(function()
+        local members = {}
+        for _, record in ipairs(read_archive_records(bytes, origin, {})) do
+            if not record.index_kind then
+                members[#members + 1] = {
+                    name = record.display_name,
+                    kind = object_magic_kind(record.bytes),
+                }
+            end
+        end
+        return members
+    end)
 end
 
 local function fat_slice_origin(origin, slice)
