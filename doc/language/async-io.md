@@ -471,7 +471,7 @@ end
 
 Call `fatal` only outside a running Task after the operation's native completion has been consumed. If the wait is still pending, `fatal` injects the exception into that Task immediately; if already settled, it records Runtime failure without disturbing a newer wait. After Task cleanup and native drain, `async.loop()` rethrows the first Runtime error with its original traceback.
 
-For native libuv bindings where the event loop itself consumes a completion whose callback could not finish delivery (for example, an uncaught fault after native consumption; refusal before consumption retries), `Completion:native_undelivered(number, error, trace)` settles the bound wait—whether still registering or pending—and otherwise records Runtime failure without raising. Native adapters whose physical `uv` submission happens outside the initial wait registration (such as queued or partial writes) bind each submission explicitly with `uv.swap_accepting` / `uv.set_accepting` ([Low-level libuv](standard-library-uv.md)).
+For native libuv bindings where the event loop itself consumes a completion whose callback could not finish delivery (for example, an uncaught fault after native consumption; refusal before consumption retries), `Completion:native_undelivered(number, error, trace)` settles the bound wait—whether still registering or pending. For a stale or mismatched wait, it records Runtime failure rather than raising a stale-wait error. Native adapters whose physical `uv` submission happens outside the initial wait registration (such as queued or partial writes) bind each submission explicitly with `uv.swap_accepting` / `uv.set_accepting` ([Low-level libuv](standard-library-uv.md)).
 
 ### A public-only File adapter
 

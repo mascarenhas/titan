@@ -367,10 +367,11 @@ raw-C, allocation-free, Lua-state-free intrusive fault queue
   `titan_uv_outcome(committed, delivered)` into one of three outcomes:
   - `TITAN_UV_RETRY` (0): nothing consumed (including scope-adoption refusal
     before consumption). On initial dispatch, `titan_uv_deliver` appends the
-    node to the queue (coalescing or superseding operational payloads via
-    `merge` when that slot is already queued); during a sweep,
-    `titan_uv_redeliver` retains an already-queued retry at the front to
-    deliver again on the next `settle_faults`. When a caller stops a source
+    node to the queue (if the slot is already queued, a different registration
+    replaces its payload; the same registration coalesces, OR-ing `extra` only
+    when `merge` is set); during a sweep, `titan_uv_redeliver` retains an
+    already-queued retry at the front to deliver again on the next
+    `settle_faults`. When a caller stops a source
     whose callback data was borrowed only for that invocation,
     `titan_uv_cancel_payload` rewrites the queued node into a payload-free
     `UV_ECANCELED` report.
