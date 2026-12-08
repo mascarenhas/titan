@@ -1,5 +1,6 @@
 local core = require "titan-compiler.checker.core"
 require "titan-compiler.checker.c_types"
+require "titan-compiler.checker.c_literals"
 require "titan-compiler.checker.common"
 require "titan-compiler.checker.definite_assignment"
 require "titan-compiler.checker.binary_usage"
