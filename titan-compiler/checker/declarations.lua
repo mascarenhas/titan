@@ -1888,7 +1888,9 @@ function check_imported_c_declarations(module_ast, st, errors)
                     visit(types.registry[typ.fqtn])
                 elseif tag == "Type.CTypedef" or tag == "Type.CStruct"
                        or tag == "Type.CUnion" then
-                    if types.is_c_lua_state(typ) then return end
+                    -- lua_State and the state-scope builtins are provided by
+                    -- the compiler and resolved by name in every module.
+                    if types.is_c_lua_state(typ) or typ.opaque_builtin then return end
                     local visible
                     if tag == "Type.CTypedef" then
                         visible = st.ffi_namespace._type.type_members[typ.name]
