@@ -9,6 +9,9 @@ local driver = require "titan-compiler.driver"
 local foreigncache = require "titan-compiler.foreigncache"
 local lfs = require "lfs"
 local temporary = require "spec.support.temporary"
+local cdeclarator = require "titan-compiler.cdeclarator"
+local compiler_io = require "titan-compiler.io"
+local ffiheaders = require "titan-compiler.ffiheaders"
 
 local function target_profile(with_int128, overrides)
     local macros = {
@@ -1094,5 +1097,152 @@ describe("C compound-literal object macro conversion", function()
         foreigntypes.convert, foreigncache.restore = convert, restore
         foreigncache.encode = encode
         assert(ok, err)
+    end)
+end)
+
+describe("state-scope builtin C types", function()
+    local SCOPE_KINDS = { titan_scope = "storage", titan_scope_token = "value" }
+
+    local function assert_builtin(typ, name)
+        local resolved = types.resolve_c_typedef(typ)
+        assert.equal("Type.CStruct", resolved._tag, name)
+        assert.equal(name, resolved.tagname, name)
+        assert.is_true(resolved.complete, name)
+        assert.same({}, resolved.fields, name)
+        assert.equal(SCOPE_KINDS[name], resolved.opaque_builtin, name)
+    end
+
+    -- Compiles C that includes `header_text` first, as authored C would.
+    local function assert_compiles(header_text, use)
+        local header = temporary.name(".h")
+        local caller = temporary.name(".c")
+        assert(compiler_io.new_sync():write_file(header, header_text))
+        assert(compiler_io.new_sync():write_file(caller,
+            '#include "' .. header .. '"\n' .. use .. "\n"))
+        local argv = {}
+        for word in driver.CC:gmatch("%S+") do argv[#argv + 1] = word end
+        for _, word in ipairs({ "-fsyntax-only", "-Werror", caller }) do
+            argv[#argv + 1] = word
+        end
+        local result = compiler_io.new_sync():run(argv)
+        os.remove(header)
+        os.remove(caller)
+        assert.is_true(result.ok, result.output)
+    end
+
+    it("are surface names whose C spelling is their tag", function()
+        for name in pairs(SCOPE_KINDS) do
+            assert.is_true(foreigntypes.is_surface_primitive_name(name))
+            local typ = foreigntypes.surface_primitive(nil, name)
+            assert_builtin(typ, name)
+            assert.not_equal(typ, foreigntypes.surface_primitive(nil, name))
+            assert.is_true(types.equals(typ, foreigntypes.surface_primitive(nil, name)))
+            assert.equal("struct " .. name .. " value",
+                cdeclarator.render_declaration(typ, "value"))
+        end
+        local names = foreigntypes.surface_primitive_names()
+        assert.truthy(table.concat(names, " "):find("titan_scope titan_scope_token", 1, true))
+        assert.is_false(types.equals(foreigntypes.surface_primitive(nil, "titan_scope"),
+            foreigntypes.surface_primitive(nil, "titan_scope_token")))
+    end)
+
+    it("convert every header declaration of either name to the builtin", function()
+        local header = temporary.name(".h")
+        assert(compiler_io.new_sync():write_file(header, ffiheaders.SCOPE_HEADER .. [[
+            titan_scope_token scope_token_of(const titan_scope *scope);
+            struct titan_scope_token scope_tag_token(struct titan_scope *scope);
+            typedef titan_scope_token scope_alias;
+        ]]))
+        local ftypes, err = cdriver.process_file(header)
+        os.remove(header)
+        assert(ftypes, err)
+        local st = symtab.new()
+        st.c_profile = target_profile(true)
+        local converted = {}
+        for _, item in ipairs(ftypes) do
+            local typ = foreigntypes.convert(st, item.type, item.name)
+            if typ and item.type.type == "typedef" then st:add_foreign_type(item.name, typ) end
+            converted[item.name] = typ
+        end
+        local surface_token = foreigntypes.surface_primitive(nil, "titan_scope_token")
+        local surface_scope = foreigntypes.surface_primitive(nil, "titan_scope")
+        assert_builtin(converted.titan_scope_token, "titan_scope_token")
+        assert_builtin(converted.titan_scope, "titan_scope")
+        assert_builtin(converted.scope_alias, "titan_scope_token")
+        for _, name in ipairs({ "scope_token_of", "scope_tag_token" }) do
+            local fn = converted[name]
+            assert.is_true(types.equals(surface_token, fn.ret), name)
+            assert.is_true(types.equals(surface_scope, fn.params[1].pointee), name)
+        end
+    end)
+
+    it("bring the scope.h text into generated headers that name them", function()
+        local states = cache_states()
+        local ok, err = pcall(function()
+            local SOURCE = [[
+                foreign type Token = titan_scope_token
+                foreign type ScopeRef = *titan_scope
+                foreign type Relay = function (Token): titan_scope_token
+            ]]
+            local first = states:check(SOURCE)
+            local plan = first.ast._ffi_header
+            local prelude = assert(plan.contents:find(ffiheaders.SCOPE_HEADER, 1, true))
+            local alias = assert(plan.contents:find(
+                "typedef struct titan_scope_token Token;", 1, true))
+            assert.is_true(prelude < alias)
+            local _, count = plan.contents:gsub("#define TITAN_SCOPE_H", "")
+            assert.equal(1, count)
+            assert.equal(3, #plan.typedef_declarations)
+            assert.truthy(ffiheaders.validate_plan(plan))
+
+            -- Authored C reads the header on its own, and the guard keeps one
+            -- definition beside a second copy of the text.
+            assert_compiles(plan.contents .. ffiheaders.SCOPE_HEADER, [[
+                _Static_assert(sizeof(Token) == 2 * sizeof(void *) + 16, "token layout");
+                static Token copy(ScopeRef scope) { return scope->token; }
+                Token call(Relay relay, ScopeRef scope) { return relay(copy(scope)); }
+            ]])
+
+            -- The aliases resolve to the builtins on a converted-cache hit
+            -- and for a source importer that reparses the generated header.
+            local function assert_aliases(entry)
+                local members = entry.ast._ffi_namespace._type.type_members
+                assert_builtin(members.Token, "titan_scope_token")
+                assert_builtin(members.ScopeRef.target.pointee, "titan_scope")
+                local relay = types.resolve_c_typedef(members.Relay).pointee
+                assert_builtin(relay.ret, "titan_scope_token")
+                assert_builtin(relay.params[1], "titan_scope_token")
+            end
+            assert_aliases(first)
+            -- Both the alias-resolution pass and the final pass hit.
+            local warm, stats = states:check(SOURCE .. "-- converted replay\n")
+            assert.equal(2, stats.conversion.hits)
+            assert.equal(0, stats.conversion.misses)
+            assert_aliases(warm)
+            local importer = states:check([[
+                local provider = import "provider.titan"
+            ]], SOURCE)
+            assert_aliases(importer)
+            local importer_members = importer.ast._ffi_namespace._type.type_members
+            assert_builtin(importer_members.titan_scope_token, "titan_scope_token")
+        end)
+        states:close()
+        assert(ok, err)
+    end)
+
+    it("bring the scope.h text into foreign function headers that name them", function()
+        local function contents(body)
+            return ffiheaders.foreign_contents({
+                prefix = "#ifndef GUARD\n#define GUARD\n", source_headers = {},
+                body = body .. "\n#endif\n",
+            }, "/generated/module.ffi.h")
+        end
+        local with = contents("extern struct titan_scope_token relay(struct titan_scope_token);")
+        local include = assert(with:find('#include "/generated/module.ffi.h"', 1, true))
+        local prelude = assert(with:find(ffiheaders.SCOPE_HEADER, 1, true))
+        assert.is_true(include < prelude)
+        assert.is_true(prelude < assert(with:find("extern struct titan_scope_token", 1, true)))
+        local without = contents("extern int titan_scope_validate(void);")
+        assert.falsy(without:find("TITAN_SCOPE_H", 1, true))
     end)
 end)

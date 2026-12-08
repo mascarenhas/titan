@@ -110,7 +110,7 @@ local schemas = {
         cname = "c_name?", tagname = "c_name?", typedef = "c_name?",
         origin = "string?",
         fields = "members", complete = "boolean", has_fam = "boolean",
-        has_const_member = "boolean?",
+        has_const_member = "boolean?", opaque_builtin = "string?",
         _c_tag_scope = "string?", _definition_order = "integer?",
     },
     ["Type.CUnion"] = {

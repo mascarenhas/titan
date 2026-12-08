@@ -744,7 +744,24 @@ local surface_primitive_spellings = {
     double = "double",
     ["long double"] = "long double",
     lua_State = "lua_State",
+    titan_scope = "titan_scope",
+    titan_scope_token = "titan_scope_token",
 }
+
+-- The two state-scope types of `titan/scope.h`. Each is complete and opaque:
+-- generated C sees the definition, while Titan source names no member.
+-- `opaque_builtin` tells the checker how the type may be used: a scope is
+-- storage for one publication at a time, a token is a copyable value.
+local scope_builtin_kinds = {
+    titan_scope = "storage",
+    titan_scope_token = "value",
+}
+
+local function scope_builtin(name)
+    local typ = types.CStruct(nil, name, nil, {}, true, false)
+    typ.opaque_builtin = scope_builtin_kinds[name]
+    return typ
+end
 
 local surface_primitive_components = {
     void = true,
@@ -766,6 +783,7 @@ function foreigntypes.surface_primitive(profile, surface)
     if spelling == "lua_State" then
         return types.CStruct(nil, "lua_State", nil, {}, false, false)
     end
+    if scope_builtin_kinds[spelling] then return scope_builtin(spelling) end
     local entry = profile and profile.integers
         and profile.integers[spelling]
     if not entry then
@@ -941,6 +959,11 @@ local function new_struct_or_union(ftype)
 end
 
 local function convert_struct_or_union(st, ftype)
+    -- `titan/scope.h` declares the two state-scope tags. Every declaration
+    -- of either name is the one builtin type, so header prototypes and
+    -- Titan's surface spelling agree.
+    local tag = ftype.type == "struct" and c_name(ftype.name)
+    if tag and scope_builtin_kinds[tag] then return scope_builtin(tag) end
     local record, binding_err = bind_tag_record(st, ftype)
     if binding_err then return nil, binding_err end
     if record then
@@ -1193,6 +1216,7 @@ local function convert_function(st, ftype)
 end
 
 local function convert_typedef(st, ftype)
+    if scope_builtin_kinds[ftype.name] then return scope_builtin(ftype.name) end
     local target, err, quals
     if type(ftype.def) == "table" and ftype.def.type == "functionptr" then
         target, err, quals =

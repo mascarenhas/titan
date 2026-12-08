@@ -98,7 +98,11 @@ function ffiheaders.foreign_contents(recipe, ffi_header, source_header)
     for _, modname in ipairs(recipe.source_headers) do
         includes[#includes + 1] = "#include " .. quote_header(source_header(modname))
     end
-    local contents = recipe.prefix .. "\n" .. table.concat(includes, "\n") .. "\n" .. recipe.body
+    local body = recipe.body
+    if ffiheaders.names_scope_type(body) then
+        body = "\n" .. ffiheaders.SCOPE_HEADER .. body
+    end
+    local contents = recipe.prefix .. "\n" .. table.concat(includes, "\n") .. "\n" .. body
     return util.normalize_line_directives(contents)
 end
 
@@ -113,11 +117,40 @@ function ffiheaders.names_state_tag(rendered)
     return rendered:find("struct lua_State", 1, true) ~= nil
 end
 
+-- The text of the installed `titan/scope.h`, guard included. A generated
+-- header whose declarations name a state-scope type carries it, so authored
+-- C and Titan's own C parser read the header without the Titan runtime
+-- headers; with them, the shared guard keeps one definition. Like the state
+-- tag, it is derived from the rendered text and never stored in a plan.
+ffiheaders.SCOPE_HEADER = [[
+#ifndef TITAN_SCOPE_H
+#define TITAN_SCOPE_H
+#include <stdint.h>
+typedef struct titan_scope_token {
+    uintptr_t scope;
+    const void *owner;
+    uint64_t domain_id;
+    uint64_t publication_id;
+} titan_scope_token;
+typedef struct titan_scope {
+    titan_scope_token token;
+} titan_scope;
+#endif
+]]
+
+function ffiheaders.names_scope_type(rendered)
+    return rendered:find("%f[%w_]titan_scope%f[^%w_]") ~= nil
+        or rendered:find("%f[%w_]titan_scope_token%f[^%w_]") ~= nil
+end
+
 local function render_includes(modname, includes, typedefs)
     assert(staticmetadata.valid_module_name(modname))
     -- Case and punctuation are significant in a logical module identity.
     local guard = "TITAN_GENERATED_FFI_" .. sha256.hex(modname):upper() .. "_H"
     local declarations = table.concat(typedefs or {}, "\n")
+    if ffiheaders.names_scope_type(declarations) then
+        declarations = ffiheaders.SCOPE_HEADER .. declarations
+    end
     if ffiheaders.names_state_tag(declarations) then
         declarations = ffiheaders.STATE_TAG_DECLARATION .. "\n" .. declarations
     end
