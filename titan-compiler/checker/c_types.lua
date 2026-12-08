@@ -1205,14 +1205,19 @@ function check_c_assignment_storage(var, errors)
         return
     end
 
+    -- A macro constant spells like a C object, but each use is a fresh
+    -- temporary: no write can reach it.
+    local origin = checker._c_rvalue_origin(base)
+    if origin and origin.kind == "macro" then
+        checker.typeerror(errors, var.loc,
+            "cannot assign to C macro constant '%s'", origin.name)
+        return
+    end
+
     local ok, culprit = c_assignment_base_has_storage(base)
     if not ok then
         culprit = culprit or base
-        local origin = checker._c_rvalue_origin(base)
-        if origin and origin.kind == "macro" then
-            checker.typeerror(errors, var.loc,
-                "cannot assign to C macro constant '%s'", origin.name)
-        elseif origin and origin.kind == "literal" then
+        if origin and origin.kind == "literal" then
             checker.typeerror(errors, var.loc,
                 "a C struct literal is a temporary; bind it to a local to "
                 .. "assign its members")

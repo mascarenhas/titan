@@ -1010,6 +1010,11 @@ function codecfunctionptrcall(ctx, node)
 end
 
 function codeforeignvar(_, node)
+    if node._c_rvalue and node._c_rvalue.kind == "macro" then
+        -- A compound-literal macro expands in the consumer's own header
+        -- context; the parentheses keep a member access on the literal.
+        return "", "(" .. node.name .. ")"
+    end
     return "", node.name
 end
 

@@ -184,6 +184,11 @@ checkvar = util.make_visitor({
             if module_member then
                 node._decl = module_member
                 node._type = node._decl.type
+                if module_member._c_macro_aggregate then
+                    -- A compound-literal macro is a read-only C rvalue,
+                    -- evaluated afresh at each use.
+                    node._c_rvalue = { kind = "macro", name = node.name }
+                end
                 if ltype._tag == "Type.Module"
                    and (node._type._tag == "Type.Record"
                         or node._type._tag == "Type.Union") then
@@ -217,9 +222,17 @@ checkvar = util.make_visitor({
                         node.name, mod.name)
                 end
             elseif not module_member then
-                node._type = invalid(errors, node.loc,
-                    "member '%s' not found inside module '%s'",
-                    node.name, mod.name)
+                local rejection = ltype._tag == "Type.CModule"
+                    and foreigntypes.aggregate_macro_rejection(st, node.name)
+                if rejection then
+                    node._type = invalid(errors, node.loc,
+                        "C macro '%s' is a compound literal that Titan does "
+                        .. "not import: %s", node.name, rejection)
+                else
+                    node._type = invalid(errors, node.loc,
+                        "member '%s' not found inside module '%s'",
+                        node.name, mod.name)
+                end
             end
         elseif ltype._tag == "Type.Record"
            or ltype._tag == "Type.Union" then
