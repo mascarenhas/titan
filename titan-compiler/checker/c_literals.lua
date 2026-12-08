@@ -207,7 +207,7 @@ checker._c_rvalue_subject = origin_subject
 -- or equality operand), where a temporary lives until the call returns, and
 -- even there only through a const pointee. Option-wrapped pointers and
 -- explicit address casts are subject to the same rule.
-function checker._reject_c_rvalue_address(source, target, errors, use, call_scoped)
+function checker._reject_c_rvalue_address(source, target, errors, use, call_scoped, probe_backed)
     local origin = checker._c_rvalue_origin(source)
     if not origin then return false end
     local unwrapped_target = target
@@ -222,8 +222,10 @@ function checker._reject_c_rvalue_address(source, target, errors, use, call_scop
     if not types.is_c_aggregate(source_type) then return false end
     -- Only a sink that would otherwise admit the address (or the decay of an
     -- array member) concerns a temporary; any other pair keeps its ordinary
-    -- type mismatch.
-    if not (types.c_address_coerceable(source._type, unwrapped_target)
+    -- type mismatch. When `probe_backed` is true, the implicit unsafe pointer
+    -- probe already admitted the reinterpreted decay/address.
+    if not probe_backed
+       and not (types.c_address_coerceable(source._type, unwrapped_target)
             or types.c_mutable_address_coerceable(source._type, unwrapped_target)
             or types.is_c_pointer_coercion(source._type, unwrapped_target)
             or types.is_c_object_to_void_pointer_conversion(source._type, unwrapped_target)) then

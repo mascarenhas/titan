@@ -5189,6 +5189,7 @@ local function probe_compiled_interface(modname, binf, options, read_link_inputs
     elseif stage ~= nil and stage ~= "init" then
         return "error", "cannot inspect '" .. symbol .. "' in '" .. binf .. "': " .. tostring(load_error)
     end
+    local link_provider
     symbol = prefix .. "_link_inputs"
     fn, load_error, stage = nil, nil, nil
     if read_link_inputs then fn, load_error, stage = loadlib(binf, symbol) end
@@ -5197,6 +5198,15 @@ local function probe_compiled_interface(modname, binf, options, read_link_inputs
         if not bytes then return "error", err end
         link_inputs, err = staticmetadata.decode_link_inputs(bytes)
         if not link_inputs then return "error", binf .. ":" .. symbol .. ": " .. err end
+        local p_symbol = prefix .. "_link_provider"
+        local p_fn, p_err, p_stage = loadlib(binf, p_symbol)
+        if p_fn then
+            local p_bytes, p_res_err = one_metadata_result(p_fn, "compiled module '" .. p_symbol .. "'")
+            if not p_bytes then return "error", p_res_err end
+            link_provider = p_bytes
+        elseif p_stage ~= nil and p_stage ~= "init" then
+            return "error", "cannot inspect '" .. p_symbol .. "' in '" .. binf .. "': " .. tostring(p_err)
+        end
     elseif stage ~= nil and stage ~= "init" then
         return "error", "cannot inspect '" .. symbol .. "' in '" .. binf .. "': " .. tostring(load_error)
     end
@@ -5213,6 +5223,7 @@ local function probe_compiled_interface(modname, binf, options, read_link_inputs
         source_requirements = source_requirements,
         dynamic_providers = dynamic_providers,
         link_inputs = link_inputs,
+        link_provider = link_provider,
         type = module_view,
         origin = binf,
     }
@@ -5450,36 +5461,60 @@ local function inspect_static_provider(context, filename, relative)
     -- and concatenate each distinct consecutive non-empty stream verbatim.
     -- A framework entry can only ever become a Darwin linker argument.
     local names = not browser and provider.key_order or {}
-    local index_of, edges = {}, {}
-    for index, name in ipairs(names) do
-        index_of[name], edges[index] = index, {}
+    local any_exports = false
+    for _, name in ipairs(names) do
         local stream = provider.entries[name].link_inputs
-        for _, input in ipairs(not driver.IS_DARWIN and stream or {}) do
-            if input:sub(1, 2) == "f:" then
-                local err = "static provider '" .. filename .. "' exports framework '" ..
-                    input:sub(3) .. "' (--export-framework), which only a macOS link can use"
-                context.provider_cache[filename] = { error = err }
-                return nil, err
+        if stream and #stream > 0 then
+            any_exports = true
+            for _, input in ipairs(not driver.IS_DARWIN and stream or {}) do
+                if input:sub(1, 2) == "f:" then
+                    local err = "static provider '" .. filename .. "' exports framework '" ..
+                        input:sub(3) .. "' (--export-framework), which only a macOS link can use"
+                    context.provider_cache[filename] = { error = err }
+                    return nil, err
+                end
             end
         end
     end
-    for index, name in ipairs(names) do
-        local entry = provider.entries[name]
-        for _, imported in ipairs(entry.imports or {}) do
-            local target = index_of[imported]
-            if target and target ~= index then edges[index][target] = true end
-        end
-    end
-    if #names > 0 then
-        local combined, last_encoded = {}, nil
-        for _, index in ipairs(perf.dependency_order(#names, edges)) do
-            local stream = provider.entries[names[index]].link_inputs
-            if stream and #stream > 0 then
-                local encoded = table.concat(stream, "\n")
-                if encoded ~= last_encoded then
-                    for _, input in ipairs(stream) do combined[#combined + 1] = input end
-                    last_encoded = encoded
+    if any_exports then
+        -- Deduplicate modules that share one physical producer (`link_provider`)
+        -- while preserving boundaries between distinct producers whose streams
+        -- happen to spell the same flags (archive rescan semantics).
+        local groups, group_id, module_group, edges = {}, {}, {}, {}
+        for _, name in ipairs(names) do
+            local entry = provider.entries[name]
+            local key = entry.link_provider and ("p:" .. entry.link_provider) or ("m:" .. name)
+            local id = group_id[key]
+            if not id then
+                id = #groups + 1
+                group_id[key] = id
+                groups[id] = { key = key, stream = entry.link_inputs,
+                    encoded = entry.link_inputs and table.concat(entry.link_inputs, "\n") or nil }
+                edges[id] = {}
+            elseif entry.link_provider then
+                local encoded = entry.link_inputs and table.concat(entry.link_inputs, "\n") or nil
+                if encoded ~= groups[id].encoded then
+                    local err = "static provider '" .. filename ..
+                        "' has conflicting exported link inputs for producer '" ..
+                        entry.link_provider .. "'"
+                    context.provider_cache[filename] = { error = err }
+                    return nil, err
                 end
+            end
+            module_group[name] = id
+        end
+        for _, name in ipairs(names) do
+            local from = module_group[name]
+            for _, imported in ipairs(provider.entries[name].imports or {}) do
+                local to = module_group[imported]
+                if to and to ~= from then edges[from][to] = true end
+            end
+        end
+        local combined = {}
+        for _, id in ipairs(perf.dependency_order(#groups, edges)) do
+            local stream = groups[id].stream
+            if stream and #stream > 0 then
+                for _, input in ipairs(stream) do combined[#combined + 1] = input end
             end
         end
         if #combined > 0 then provider.link_inputs = combined end
@@ -5888,6 +5923,7 @@ end
 local function expected_codegen_options(policy, modname, native)
     native = native or {}
     local link_inputs = not native.has_main and policy.link_inputs or nil
+    local link_provider = link_inputs and #link_inputs > 0 and policy.link_provider or nil
     local coverage
     if policy.coverage then
         coverage = {
@@ -5905,6 +5941,7 @@ local function expected_codegen_options(policy, modname, native)
         coverage = coverage,
         seal_locals = policy.seal_locals == true,
         link_inputs = link_inputs and #link_inputs > 0 and link_inputs or nil,
+        link_provider = link_provider,
     }
 end
 
@@ -6125,6 +6162,7 @@ function driver.defaultloader(static_deps, options)
         -- The provider's exported link stream (--export-lib/--export-framework),
         -- carried by every module this invocation compiles.
         link_inputs = options.link_inputs,
+        link_provider = options.link_provider,
     }
     -- Planning mode (the build coordinator): each source module is certified
     -- and its imports are followed without parsing or checking it, while
@@ -8757,6 +8795,7 @@ function driver.worker_configuration(context)
             coverage = policy.coverage,
             source_records = policy.source_records ~= false,
             link_inputs = policy.link_inputs and copy_strings(policy.link_inputs) or nil,
+            link_provider = policy.link_provider,
         },
         compiler = compiler,
         uncertified = status == "uncertified" and configuration_error or nil,
@@ -8840,6 +8879,7 @@ function driver.new_worker_context(configuration, io_strategy)
         coverage = policy.coverage,
         source_records = policy.source_records ~= false,
         link_inputs = policy.link_inputs,
+        link_provider = policy.link_provider,
     }
     local options, options_error = incremental_options(context)
     if not options then return fail(options_error) end
@@ -8974,6 +9014,7 @@ function driver.compile_planned_module(context, modname, options)
         c_parts = c_parts,
         split_threshold = policy.split_threshold,
         link_inputs = policy.link_inputs,
+        link_provider = policy.link_provider,
         on_phase = on_phase and function(phase, name)
             if name == modname then on_phase(phase) end
         end or nil,
@@ -10755,27 +10796,36 @@ function driver.provider_link_plan(context)
     if context.target == "browser" or platform.windows then return plan end
     -- `providers` is sorted bytewise by archive path, so index order is the
     -- deterministic tie-break.
-    local index_of, edges = {}, {}
-    for index, provider in ipairs(providers) do
-        index_of[provider.archive], edges[index] = index, {}
-    end
-    local modules = context.selected_static_modules or {}
-    for name, mod in pairs(modules) do
-        local from = index_of[mod.static_archive]
-        local entry = from and providers[from].entries[name]
-        for _, imported in ipairs(entry and entry.imports or {}) do
-            local dependency = modules[imported]
-            local to = dependency and index_of[dependency.static_archive]
-            if to and to ~= from then edges[from][to] = true end
+    local any_exports = false
+    for _, provider in ipairs(providers) do
+        if provider.link_inputs and #provider.link_inputs > 0 then
+            any_exports = true
+            break
         end
     end
-    for _, index in ipairs(perf.dependency_order(#providers, edges)) do
-        local provider = providers[index]
-        if provider.link_inputs then
-            append_argv(plan.flags, staticmetadata.link_input_arguments(provider.link_inputs))
-            plan.exports[#plan.exports + 1] = {
-                archive = provider.archive, link_inputs = provider.link_inputs,
-            }
+    if any_exports then
+        local index_of, edges = {}, {}
+        for index, provider in ipairs(providers) do
+            index_of[provider.archive], edges[index] = index, {}
+        end
+        local modules = context.selected_static_modules or {}
+        for name, mod in pairs(modules) do
+            local from = index_of[mod.static_archive]
+            local entry = from and providers[from].entries[name]
+            for _, imported in ipairs(entry and entry.imports or {}) do
+                local dependency = modules[imported]
+                local to = dependency and index_of[dependency.static_archive]
+                if to and to ~= from then edges[from][to] = true end
+            end
+        end
+        for _, index in ipairs(perf.dependency_order(#providers, edges)) do
+            local provider = providers[index]
+            if provider.link_inputs then
+                append_argv(plan.flags, staticmetadata.link_input_arguments(provider.link_inputs))
+                plan.exports[#plan.exports + 1] = {
+                    archive = provider.archive, link_inputs = provider.link_inputs,
+                }
+            end
         end
     end
     return plan
@@ -11331,11 +11381,13 @@ function perf.generate_module_code(context, modname, ast, static_deps, options, 
     end
     -- Every non-main native module of the invocation carries the provider's
     -- exported link stream.
-    local link_inputs
+    local link_inputs, link_provider
     if context and not context.analysis_only and context.target ~= "browser" and
             not checker.has_main(ast) then
-        link_inputs = (context.codegen_policy or {}).link_inputs
+        local policy = context.codegen_policy or {}
+        link_inputs = policy.link_inputs
         if link_inputs and #link_inputs == 0 then link_inputs = nil end
+        link_provider = link_inputs and policy.link_provider or nil
     end
     local generated = coder.generate(
         modname, ast, static_deps, driver.TITAN_ABI_VERSION,
@@ -11346,6 +11398,7 @@ function perf.generate_module_code(context, modname, ast, static_deps, options, 
             source_requirements = requirements,
             dynamic_providers = dynamic_providers,
             link_inputs = link_inputs,
+            link_provider = link_provider,
             nominal_layouts = imported_layouts,
             application_nominal_layouts = context and context.application_nominal_layouts,
             coverage = options.coverage == true,
@@ -11357,7 +11410,7 @@ function perf.generate_module_code(context, modname, ast, static_deps, options, 
             foreign_header_plan = options.foreign_header_plan,
             seal_locals = options.seal_locals == true,
         })
-    return generated, requirements, dynamic_providers, link_inputs
+    return generated, requirements, dynamic_providers, link_inputs, link_provider
 end
 
 local function prepare_compile(
@@ -11421,7 +11474,7 @@ local function prepare_compile(
             if not valid then return nil, err end
         end
     end
-    local generated, requirements, dynamic_providers, link_inputs = perf.generate_module_code(
+    local generated, requirements, dynamic_providers, link_inputs, link_provider = perf.generate_module_code(
         context, modname, ast, static_deps, {
             nominal_layouts = options and options.nominal_layouts,
             coverage = options and options.coverage == true,
@@ -11545,6 +11598,7 @@ local function prepare_compile(
                             backend = options.coverage_backend,
                         } or nil,
                         link_inputs = link_inputs,
+                        link_provider = link_provider,
                     },
                     plan = resolver_plan(context, static_deps),
                     binary_usage = ast._binary_usage,
@@ -13904,7 +13958,8 @@ function driver.compare_archive_entries(actual, expected, subject)
             return nil, subject .. " dynamic providers for module '" .. name .. "' differ"
         end
         if table.concat(found.link_inputs or {}, "\n") ~=
-           table.concat(wanted.link_inputs or {}, "\n") then
+           table.concat(wanted.link_inputs or {}, "\n")
+           or found.link_provider ~= wanted.link_provider then
             return nil, subject .. " exported link inputs for module '" .. name .. "' differ"
         end
         if found.payload and wanted.payload and
@@ -13985,7 +14040,7 @@ function driver.validate_browser_provider(archive, expected_entries, generated_o
                 primary and primary.origin or archive.origin, name)
         end
         -- A browser image has no system libraries or frameworks to link.
-        if archive.entries[name].link_inputs ~= nil then
+        if archive.entries[name].link_inputs ~= nil or archive.entries[name].link_provider ~= nil then
             return nil, string.format(
                 "%s: browser provider module %q records native link inputs",
                 primary and primary.origin or archive.origin, name)
@@ -14584,8 +14639,8 @@ local function prepare_library_link(soname, libnames, link, verbose,
             table.insert(args, "-l" .. lib)
         end
     end
-    append_argv(args, provider_flags or {})
     append_argv(args, driver.link_extra_flags())
+    append_argv(args, provider_flags or {})
     return {
         argv = args,
         soname = soname,
@@ -15032,12 +15087,13 @@ function driver.validate_library_image_fresh(
             local entry = assert(expected_entries[modname])
             expected[#expected + 1] = string.format(
                 "[%q] = { abi = %q, types = %q, layouts = %q, source_requirements = %q, " ..
-                    "dynamic_providers = %q, link_inputs = %q }",
+                    "dynamic_providers = %q, link_inputs = %q, link_provider = %q }",
                 modname, entry.abi, entry.types, entry.layouts,
                 entry.source_requirements and table.concat(entry.source_requirements, "\n"),
                 entry.dynamic_providers and assert(
                     staticmetadata.encode_dynamic_providers(modname, entry.dynamic_providers)),
-                entry.link_inputs and assert(staticmetadata.encode_link_inputs(entry.link_inputs)))
+                entry.link_inputs and assert(staticmetadata.encode_link_inputs(entry.link_inputs)),
+                entry.link_provider)
         end
     end
     -- A source-rock build can select its private native support bootstrap.
@@ -15082,7 +15138,7 @@ for name, entry in pairs(expected) do
         end
     end
     for _, field in ipairs({ "abi", "types", "layouts", "source_requirements", "dynamic_providers",
-            "link_inputs" }) do
+            "link_inputs", "link_provider" }) do
         local symbol = prefix .. "_" .. field
         local fn, load_error, stage = support._loadlib(image, symbol)
         if fn then
@@ -15094,7 +15150,7 @@ for name, entry in pairs(expected) do
                 finish(false, symbol .. " does not match embedded metadata")
             end
         elseif (field ~= "source_requirements" and field ~= "dynamic_providers" and
-                field ~= "link_inputs") or
+                field ~= "link_inputs" and field ~= "link_provider") or
                 entry[field] ~= nil or stage ~= "init" then
             finish(false, "cannot resolve " .. symbol .. ": " .. tostring(load_error))
         end

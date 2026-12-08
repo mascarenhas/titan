@@ -1235,6 +1235,19 @@ return {
                 assert.not_equal(payload, variant)
                 assert.is_nil(staticmetadata.validate(variant, "archive"))
             end
+            -- Optional link_provider records the owning producer alongside link_inputs.
+            local with_prov = assert(staticmetadata.render("pkg.mod", ABI, TYPES, nil, nil, nil, nil,
+                { "l:A" }, "pkg"))
+            local parsed_prov = assert(staticmetadata.validate(with_prov, "archive"))
+            assert.equal("pkg", parsed_prov.link_provider)
+            local bad_prov, bad_prov_err = staticmetadata.render("pkg.mod", ABI, TYPES, nil, nil, nil, nil,
+                nil, "pkg")
+            assert.is_nil(bad_prov)
+            assert.matches("link_provider requires link_inputs", bad_prov_err, 1, true)
+            bad_prov, bad_prov_err = staticmetadata.render("pkg.mod", ABI, TYPES, nil, nil, nil, nil,
+                { "l:A" }, "bad/name")
+            assert.is_nil(bad_prov)
+            assert.matches("invalid metadata link_provider", bad_prov_err, 1, true)
         end)
 
         it("classifies regular archive members structurally without a target fingerprint", function()
@@ -2833,6 +2846,19 @@ return {
             local result = assert(scan(fat_container(
                 universal_slices(PAYLOAD))))
             assert.equal(2, #result.slices)
+            local kinds = assert(staticmetadata.archive_member_kinds(
+                fat_container(universal_slices(PAYLOAD)), "universal.a"))
+            assert.same({
+                { name = "module.o", kind = "macho" },
+                { name = "module.o", kind = "macho" },
+            }, kinds)
+            local fat_obj = fat_container({
+                { cputype = 0x01000007, cpusubtype = 3,
+                  bytes = macho_object(PAYLOAD, { cputype = 0x01000007, cpusubtype = 3 }) },
+            })
+            local bad_kinds, bad_err = staticmetadata.archive_member_kinds(fat_obj, "not-an-archive.a")
+            assert.is_nil(bad_kinds)
+            assert.matches("not a universal archive", bad_err, 1, true)
             assert.equal(1, #result.slices[1].members)
             assert.equal(result.slices[2].offset +
                 result.slices[2].members[1].header_offset,

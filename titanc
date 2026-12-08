@@ -610,6 +610,7 @@ local loader_options = {
     c_parts = c_parts,
     source_records = not args.no_source_records,
     link_inputs = exports.any and normalized_native.link_inputs or nil,
+    link_provider = exports.any and (driver.common_module_provider(requested_modules) or nil) or nil,
 }
 
 -- One exclusive lock per output domain, held from certification through
@@ -1035,11 +1036,16 @@ if not args.compile_only and not args.print_ast then
             linked_modules = resolver_context.linked_modules,
         },
         no_uv_bootstrap = args.no_uv_bootstrap == true,
-        -- Exactly the flags the final link appends (for both programs and
-        -- no-main providers): exported provider streams, then the user's own.
+        -- Exactly the flags the final link appends: standalone/test links
+        -- append dependency provider streams then user flags; no-main provider
+        -- links append their own flags (--export-lib) then dependency streams.
         argv = (function()
-            local argv = { table.unpack(driver.provider_link_flags(resolver_context)) }
-            for _, flag in ipairs(driver.link_extra_flags()) do argv[#argv + 1] = flag end
+            local first = kind == "library" and driver.link_extra_flags()
+                or driver.provider_link_flags(resolver_context)
+            local second = kind == "library" and driver.provider_link_flags(resolver_context)
+                or driver.link_extra_flags()
+            local argv = { table.unpack(first) }
+            for _, flag in ipairs(second) do argv[#argv + 1] = flag end
             return argv
         end)(),
         toolchain = {

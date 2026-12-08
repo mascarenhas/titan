@@ -208,6 +208,18 @@ describe("state scope builtin types", function()
             types.assignment_adjustment(c_int_ptr, c_const_void_ptr))))
         assert.is_false((check_escape(local_p, types.Option(c_const_int_ptr),
             types.assignment_adjustment(c_int_ptr, types.Option(c_const_int_ptr)))))
+        -- Probe-backed reinterpretations of local array/address are rejected;
+        -- probe-backed reinterpretation of a copied external pointer stays allowed.
+        local c_uchar_ptr = types.CPointer(types.CInteger("unsigned char", false, 1, 8), {})
+        assert.is_true((check_escape(local_a, c_uchar_ptr, {
+            kind = "unsafe_object_pointer", source = c_int_ptr, target = c_uchar_ptr,
+        })))
+        assert.is_true((check_escape(local_n, c_uchar_ptr, {
+            kind = "address_then_unsafe_object_pointer", source = c_int_ptr, target = c_uchar_ptr,
+        })))
+        assert.is_false((check_escape(local_p, c_uchar_ptr, {
+            kind = "unsafe_object_pointer", source = c_int_ptr, target = c_uchar_ptr,
+        })))
         -- Outer foreign-frame local address stays allowed.
         assert.is_false((check_escape(outer_n, c_const_int_ptr,
             types.assignment_adjustment(c_int, c_const_int_ptr))))

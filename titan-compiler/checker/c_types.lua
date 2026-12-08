@@ -1143,7 +1143,9 @@ function checker._adopt_escape(source, target, adjustment, errors, use, sink)
     if not borrowed then
         local takes_local_address = op == "c_address"
             or op == "mutable_c_address"
-            or ((op == "c_pointer" or op == "c_object_to_void_pointer")
+            or adjustment.kind == "address_then_unsafe_object_pointer"
+            or ((op == "c_pointer" or op == "c_object_to_void_pointer"
+                 or adjustment.kind == "unsafe_object_pointer")
                 and types.is_c_array(source._type))
         if takes_local_address then
             local decl = place_root_decl(source, false)
@@ -1643,6 +1645,14 @@ function checker._c_constant_sink(source, target, errors, use, sink, st)
     end
     local proof = checker._c_integer_constant_proof(source, st)
     if not proof then return nil end
+    if bit_field and math.type(field.bitfield) ~= "integer" then
+        checker.typeerror(errors, source.loc,
+            "cannot prove C constant '%s' (= %s) fits '%s' bit-field '%s' "
+            .. "of unproved width%s; write 'as %s' if intentional",
+            proof.name, proof.value, types.tostring(target), field.name,
+            use and (" in " .. use) or "", types.tostring(target))
+        return failed_c_adjustment(source, target), nil, true
+    end
     local range = checker._c_integer_sink_range(target, proof, bit_field and field or nil, st)
     if not range then return nil end
     if range ~= "enumerator" then

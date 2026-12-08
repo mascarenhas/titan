@@ -1087,7 +1087,7 @@ function generic_finish_positional_constructor(node, st, errors, container_tag,
                 source, etype, positional_initializer_term(container_tag))
         elseif source._tag ~= "Type.Invalid"
            and not open_adjustment then
-            if report_interface_conversion_failure(
+            if report_interface_failure(
                     errors, adjusted.open_source.loc,
                     open_interface_failure) then
                 -- The matcher emitted the source-level Interface failure.

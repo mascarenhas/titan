@@ -385,7 +385,7 @@ end
 
 -- Implementation notes: doc/implementation/static-compiled-modules.md#canonical-payload
 function staticmetadata.render(modname, abi, serialized_types, serialized_layouts, imports, requirements,
-                               dynamic_providers, link_inputs)
+                               dynamic_providers, link_inputs, link_provider)
     if not valid_module_name(modname) then
         return nil, "invalid logical Titan module name " ..
             diagnostic_value(modname)
@@ -423,6 +423,16 @@ function staticmetadata.render(modname, abi, serialized_types, serialized_layout
         serialized_link_inputs, err = render_link_inputs(link_inputs)
         if not serialized_link_inputs then return nil, err end
     end
+    local serialized_link_provider = ""
+    if link_provider ~= nil then
+        if link_inputs == nil then
+            return nil, "metadata link_provider requires link_inputs"
+        end
+        if not valid_module_name(link_provider) then
+            return nil, "invalid metadata link_provider " .. diagnostic_value(link_provider)
+        end
+        serialized_link_provider = "        link_provider = " .. format("%q", link_provider) .. ",\n"
+    end
     return staticmetadata.BANNER ..
         "return {\n" ..
         "    [" .. format("%q", modname) .. "] = {\n" ..
@@ -434,6 +444,7 @@ function staticmetadata.render(modname, abi, serialized_types, serialized_layout
         serialized_requirements ..
         serialized_dynamic_providers ..
         serialized_link_inputs ..
+        serialized_link_provider ..
         "    },\n" ..
         "}\n"
 end
@@ -569,7 +580,7 @@ function staticmetadata.validate(payload, origin, options)
     for key in next, entry do
         if key ~= "abi" and key ~= "types" and key ~= "layouts" and key ~= "imports"
            and key ~= "source_requirements" and key ~= "dynamic_providers"
-           and key ~= "link_inputs" then
+           and key ~= "link_inputs" and key ~= "link_provider" then
             return payload_error(origin, "metadata entry for " ..
                 format("%q", module_name) .. " has unknown field " ..
                 diagnostic_value(key))
@@ -582,6 +593,7 @@ function staticmetadata.validate(payload, origin, options)
     local requirements = rawget(entry, "source_requirements")
     local dynamic_providers = rawget(entry, "dynamic_providers")
     local link_inputs = rawget(entry, "link_inputs")
+    local link_provider = rawget(entry, "link_provider")
     if type(abi) ~= "string" or type(serialized_types) ~= "string" or
        (serialized_layouts ~= nil and type(serialized_layouts) ~= "string") then
         return payload_error(origin, "metadata entry for " ..
@@ -600,7 +612,7 @@ function staticmetadata.validate(payload, origin, options)
 
     local canonical, render_error =
         staticmetadata.render(module_name, abi, serialized_types, serialized_layouts, imports, requirements,
-            dynamic_providers, link_inputs)
+            dynamic_providers, link_inputs, link_provider)
     if not canonical then
         return payload_error(origin, render_error)
     end
@@ -655,6 +667,7 @@ function staticmetadata.validate(payload, origin, options)
         source_requirements = requirements,
         dynamic_providers = dynamic_providers,
         link_inputs = link_inputs,
+        link_provider = link_provider,
         payload = payload,
         origin = origin,
     }
@@ -2879,19 +2892,15 @@ function staticmetadata.archive_member_kinds(bytes, origin)
     return guarded(function()
         if object_magic_kind(bytes) == "fat" then
             local fat = parse_fat(bytes, origin, {})
+            if fat.kind ~= "fat_archive" then
+                fail(origin, "fat Mach-O container is not a universal archive")
+            end
             local members = {}
             for _, slice in ipairs(fat.slices or {}) do
-                if slice.kind == "archive" then
-                    for _, record in ipairs(slice.members or {}) do
-                        members[#members + 1] = {
-                            name = record.display_name,
-                            kind = record.object.format,
-                        }
-                    end
-                elseif slice.kind == "object" then
+                for _, record in ipairs((slice.archive and slice.archive.members) or {}) do
                     members[#members + 1] = {
-                        name = "slice#" .. tostring(slice.ordinal),
-                        kind = slice.format,
+                        name = record.display_name,
+                        kind = record.object.format,
                     }
                 end
             end

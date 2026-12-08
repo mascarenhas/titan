@@ -223,4 +223,20 @@ describe("temporary owned C values", function()
             end
         ]])
     end)
+
+    it("reports ordinary diagnostics on incompatible open elements in generic positional constructors", function()
+        local ok, err = h.run_checker([[
+            local function make_ints(): (...: integer)
+                return 1, 2
+            end
+            local function wrap<|T|>(x: T): {T}
+                return { x, make_ints() }
+            end
+            function f(): {string}
+                return wrap("hi")
+            end
+        ]])
+        assert.is_false(ok)
+        assert.truthy(err:find("open result element type integer is not coerceable to array element type T", 1, true), err)
+    end)
 end)

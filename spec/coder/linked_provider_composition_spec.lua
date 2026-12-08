@@ -1268,20 +1268,22 @@ end
     it("combines composed archive streams in dependency order and rejects foreign frameworks", function()
         if platform.windows then pending("Titan archive providers are not available on Windows"); return end
         local scan_archive, types = staticmetadata.scan_archive, require "titan-compiler.types"
-        local streams, imports_map
+        local streams, imports_map, providers_map
         staticmetadata.scan_archive = function(filename)
             local entries = {}
             for name, stream in pairs(streams) do
                 entries[name] = { module = name, abi = driver.TITAN_ABI_VERSION, types = "",
                     decoded_types = types.Module(name, {}, {}),
                     imports = imports_map and imports_map[name] or {},
-                    link_inputs = stream or nil, origin = filename }
+                    link_inputs = stream or nil,
+                    link_provider = providers_map and providers_map[name] or nil,
+                    origin = filename }
             end
             return { kind = "archive", origin = filename, entries = entries,
                 key_order = { "pkg.a", "pkg.b" }, members = {} }
         end
-        local function inspect(case, imp)
-            streams, imports_map = case, imp
+        local function inspect(case, imp, prov)
+            streams, imports_map, providers_map = case, imp, prov
             file("providers/pkg.a", "!<arch>\n")
             local context = driver.new_resolver_context()
             local found, err, _, provider =
@@ -1289,23 +1291,37 @@ end
             assert(driver.close_resolver_context(context))
             return found, err, provider
         end
-        local ok, found, err, provider = pcall(inspect, { ["pkg.a"] = { "l:z" }, ["pkg.b"] = { "l:z" } })
+        -- Same physical producer (`link_provider = "pkg"`): deduplicated once.
+        local ok, found, err, provider = pcall(inspect,
+            { ["pkg.a"] = { "l:z" }, ["pkg.b"] = { "l:z" } }, nil,
+            { ["pkg.a"] = "pkg", ["pkg.b"] = "pkg" })
         if ok then
             assert.truthy(found, err)
             assert.same({ "l:z" }, provider.link_inputs)
+            -- Distinct physical producers exporting the same [A, B] stream keep
+            -- both copies verbatim in dependency order (archive rescan semantics).
+            ok, found, err, provider = pcall(inspect,
+                { ["pkg.a"] = { "l:a", "l:b" }, ["pkg.b"] = { "l:a", "l:b" } },
+                { ["pkg.b"] = { "pkg.a" } },
+                { ["pkg.a"] = "dep", ["pkg.b"] = "mid" })
+        end
+        if ok then
+            assert.truthy(found, err)
+            assert.same({ "l:a", "l:b", "l:a", "l:b" }, provider.link_inputs)
             ok, found, err, provider = pcall(inspect, { ["pkg.a"] = { "l:x1" }, ["pkg.b"] = { "l:x2" } },
-                { ["pkg.b"] = { "pkg.a" } })
+                { ["pkg.b"] = { "pkg.a" } }, { ["pkg.a"] = "dep", ["pkg.b"] = "mid" })
         end
         if ok then
             assert.truthy(found, err)
             assert.same({ "l:x2", "l:x1" }, provider.link_inputs)
             ok, found, err, provider = pcall(inspect, { ["pkg.a"] = { "l:x1" }, ["pkg.b"] = false },
-                { ["pkg.b"] = { "pkg.a" } })
+                { ["pkg.b"] = { "pkg.a" } }, { ["pkg.a"] = "dep" })
         end
         if ok then
             assert.truthy(found, err)
             assert.same({ "l:x1" }, provider.link_inputs)
-            ok, found, err, provider = pcall(inspect, { ["pkg.a"] = { "f:Cocoa" }, ["pkg.b"] = { "f:Cocoa" } })
+            ok, found, err, provider = pcall(inspect, { ["pkg.a"] = { "f:Cocoa" }, ["pkg.b"] = { "f:Cocoa" } },
+                nil, { ["pkg.a"] = "pkg", ["pkg.b"] = "pkg" })
         end
         staticmetadata.scan_archive = scan_archive
         assert(ok, found)
@@ -1320,8 +1336,13 @@ end
 
     it("propagates archive-only dependency streams through a composed provider pair to a consumer", function()
         if platform.windows then pending("exported link streams describe Unix providers"); return end
-        c_library("dep1", { "int dep1_fn(void) { return 19; }\n" })
-        c_library("mid2", { "int mid2_fn(void) { return 23; }\n" })
+        -- libmid2.a references a second archive member of libdep1.a that dep.o
+        -- itself does not reference, so no-main links must place -lmid2 BEFORE -ldep1.
+        c_library("dep1", {
+            "int dep1_fn(void) { return 19; }\n",
+            "int dep1_extra(void) { return 4; }\n",
+        })
+        c_library("mid2", { "int dep1_extra(void);\nint mid2_fn(void) { return 19 + dep1_extra(); }\n" })
         file("clib/deps.h", "int dep1_fn(void);\nint mid2_fn(void);\n")
         file("author/dep.titan",
             'foreign import "deps.h"\nfunction base(): integer return ffi.dep1_fn() as integer end\n')
@@ -1411,6 +1432,15 @@ function main(args: {string}): integer return mid.total() - 42 end
         res = run_deployed("linked_both/use_both")
         assert.is_true(res.ok, res.output)
 
+        -- No-main link composing mid_dep2 (own -lmid2) over archive-only dep.a (-ldep1):
+        -- succeeds only when producer's -lmid2 precedes dependency's -ldep1.
+        file("author/mid_dep2.titan",
+            'foreign import "deps.h"\nlocal dep = import "dep"\n' ..
+            "function total(): integer return dep.base() + (ffi.mid2_fn() as integer) end\n")
+        local pair2, pair2_err = compose_pair("mid_dep2", "mid_pkg_order",
+            { "-I", fixture.root .. "/clib" }, { "-lmid2" })
+        assert.truthy(pair2, tostring(pair2_err))
+        assert(os.remove(pair2.dso)); assert(os.remove(pair2.archive))
         -- Removing libdep1.a makes driver.link_provider_pair report the exporting provider note.
         assert(os.remove(fixture.root .. "/clib/libdep1.a"))
         local fail_pair, fail_err = compose_pair("mid_plain", "mid_pkg_fail", nil, nil)

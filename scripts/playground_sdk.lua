@@ -35,10 +35,19 @@ local function parse_printed_c_objects(printed, expected_count, provider_name, p
     end
     return objects
 end
-if select("#", ...) == 0 then
-    return { parse_printed_c_objects = parse_printed_c_objects }
+local function within(candidate, directory, is_windows)
+    if is_windows == nil then is_windows = package.config:sub(1, 1) == "\\" end
+    if is_windows then
+        local a = candidate:gsub("\\", "/"):gsub("/+$", ""):lower()
+        local b = directory:gsub("\\", "/"):gsub("/+$", ""):lower()
+        return a == b or a:sub(1, #b + 1) == b .. "/"
+    end
+    if directory == "/" then return candidate:sub(1, 1) == "/" end
+    return candidate == directory or candidate:sub(1, #directory + 1) == directory .. "/"
 end
-
+if select("#", ...) == 0 then
+    return { parse_printed_c_objects = parse_printed_c_objects, within = within }
+end
 local build_dir, out_dir, repository = ...
 assert(build_dir and out_dir and repository, "usage: playground_sdk.lua BUILD_DIR OUT_DIR REPOSITORY " ..
     "[--runtime-source FILE]... [--lpeglabel-source FILE]... ROOT...\n" ..
@@ -271,28 +280,36 @@ for name in lfs.dir(paths.join(repository, "LICENSES")) do
 end
 table.sort(NOTICES, util.bytewise_less)
 
--- The physical spelling of `path`: its deepest existing ancestor resolved,
--- then the missing remainder.
+-- The physical spelling of `path`: resolve existing paths via OS `realpath`
+-- BEFORE any lexical `..` folding (so ancestor symlinks followed by `..`
+-- resolve to their true physical parent). For not-yet-existing outputs, peel
+-- only plain trailing segments (rejecting `.`/`..` across missing segments)
+-- until an existing ancestor resolves physically.
 local function physical(path)
-    if not paths.is_absolute(path) then path = paths.join(assert(lfs.currentdir()), path) end
-    path = paths.normalize(path)
-    local missing = {}
-    while not lfs.symlinkattributes(path, "mode") do
-        local parent = paths.dirname(path)
-        if not parent or parent == path then break end
-        table.insert(missing, 1, paths.basename(path))
-        path = parent
+    local raw = path
+    if not paths.is_absolute(raw) then
+        local sep = package.config:sub(1, 1)
+        local cwd = assert(lfs.currentdir())
+        raw = cwd:sub(-1) == sep and (cwd .. raw) or (cwd .. sep .. raw)
     end
-    local real, err = strategy:realpath(path)
+    local direct = strategy:realpath(raw)
+    if direct then return direct end
+    local missing = {}
+    local cursor = raw:gsub("[/\\]+$", "")
+    while cursor ~= "" and not lfs.symlinkattributes(cursor, "mode") do
+        local parent, leaf = cursor:match("^(.*)[/\\]([^/\\]+)$")
+        if not leaf then break end
+        if leaf == "." or leaf == ".." then
+            fail("ambiguous non-existent path traversal in '" .. path .. "'")
+        end
+        table.insert(missing, 1, leaf)
+        cursor = parent == "" and "/" or parent
+    end
+    local real, err = strategy:realpath(cursor)
     if not real then fail("cannot resolve '" .. path .. "': " .. tostring(err)) end
     for _, name in ipairs(missing) do real = paths.join(real, name) end
     return real
 end
-
-local function within(path, directory)
-    return path == directory or path:sub(1, #directory + 1) == directory .. "/"
-end
-
 local physical_build, physical_out = physical(build_dir), physical(out_dir)
 local function refuse_overlaps(protected)
     for _, owned in ipairs({ { "the build directory", physical_build }, { "the output directory", physical_out } }) do

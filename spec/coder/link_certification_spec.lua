@@ -1345,6 +1345,27 @@ describe("native library coverage policy", function()
             assert.is_false(declined.cacheable)
             assert.equal(case[2], declined.reason)
         end
+        -- If configured compiler_argv itself supplies -F, decline framework certification.
+        local compiler_f = certificate.native_library_policy(ctx, {
+            compiler_argv = { "selected-cc", "-F" .. sdk }, argv = { "-F", private, "-framework", "Stub" },
+        })
+        assert.is_false(compiler_f.cacheable)
+        assert.equal("configured compiler defines framework search paths: Stub", compiler_f.reason)
+        -- Symlinked -F directory followed by `..` must traverse physically, not collapse lexically.
+        local real_parent = root .. "/real_parent"
+        local real_deep = real_parent .. "/deep"
+        assert(lfs.mkdir(real_parent)); assert(lfs.mkdir(real_deep))
+        assert(lfs.mkdir(real_parent .. "/Phys.framework"))
+        write(real_parent .. "/Phys.framework/Phys.tbd", "--- !tapi-tbd\n")
+        local link_dir = root .. "/link_deep"
+        if lfs.link(real_deep, link_dir, true) then
+            local sym_policy = certificate.native_library_policy(ctx, {
+                compiler_argv = { "selected-cc" },
+                argv = { "-F", link_dir .. "/..", "-framework", "Phys" },
+            })
+            assert.is_true(sym_policy.cacheable, sym_policy.reason)
+            assert.same({ link_dir .. "/../Phys.framework/Phys.tbd" }, sym_policy.files)
+        end
         assert.same({}, commands)
     end)
 end)

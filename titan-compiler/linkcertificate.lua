@@ -598,18 +598,18 @@ local function link_arguments(arguments)
 end
 
 -- The file a `-framework NAME` link reads under the compiler fallback:
--- searched strictly through explicit `-F` linker directories (never the
--- preprocessor's `-v -E` header search list, which includes header-only
--- `-iframework` paths). If both a binary and a `.tbd` stub exist in the same
--- framework bundle, or no explicit `-F` directory resolves the framework, the
--- fallback declines so the link stays uncached (real Darwin links use the
--- linker's own `-dependency_info` report).
+-- searched strictly through explicit `-F` linker directories (preserving POSIX
+-- symlink/.. traversal as the linker does, never folding `..` lexically and
+-- never reading `-v -E` header search paths). If both a binary and a `.tbd`
+-- stub exist in the same framework bundle, or no explicit `-F` directory
+-- resolves the framework, the fallback declines so the link stays uncached.
 local function resolve_framework(context, _, directories, name)
+    local join = platform.windows and paths.join or platform.join
     for _, directory in ipairs(directories) do
         local found = {}
+        local bundle = join(directory, name .. ".framework")
         for _, candidate in ipairs({ name, name .. ".tbd" }) do
-            local filename = absolute(context,
-                paths.join(directory, name .. ".framework", candidate))
+            local filename = join(bundle, candidate)
             local stat, err = context.io:stat(filename)
             if err then error(err, 0) end
             if stat and stat.kind == "file" and context.io:readable(filename) then
@@ -625,12 +625,22 @@ local function resolve_framework(context, _, directories, name)
     return nil, "cannot resolve native framework: " .. name
 end
 
+local function compiler_defines_framework_dirs(compiler_argv)
+    local args = link_arguments(compiler_argv)
+    for index = 2, #args do
+        local flag = args[index]
+        if flag == "-F" or flag:sub(1, 2) == "-F" then return true end
+    end
+    return false
+end
+
 compiler_libraries = function(context, request)
     if type(request.compiler_argv) ~= "table" or #request.compiler_argv == 0 then
         return nil, "native library fallback requires compiler argv"
     end
     local directories, inputs, static = {}, {}, request.static or false
     local framework_directories = {}
+    local compiler_has_framework_dirs = compiler_defines_framework_dirs(request.compiler_argv)
     local argv, forwarded = link_arguments(request.argv)
     local index = 1
     while index <= #argv do
@@ -683,7 +693,11 @@ compiler_libraries = function(context, request)
     local files = {}
     for _, item in ipairs(inputs) do
         if item.framework then
-            -- A framework flag is never certified without the file it reads.
+            -- A framework flag is never certified without the file it reads,
+            -- nor when the configured compiler argv itself sets -F paths.
+            if compiler_has_framework_dirs then
+                return nil, "configured compiler defines framework search paths: " .. item.framework
+            end
             local selected, err = resolve_framework(context, request, framework_directories,
                 item.framework)
             if not selected then return nil, err end

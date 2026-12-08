@@ -18,6 +18,7 @@ local HEADER = [[
     #define FD_NEG4 (-4)
     #define FD_NEG5 (-5)
     #define FD_HIGH 0x80000000
+    #define FD_TWO_U 2u
     #define FD_ZERO 0
     #define FD_ONE 1
     #define FD_TWO 2
@@ -189,12 +190,16 @@ describe("C integer constant conversion", function()
             "bit-field 'u_div3' of width 3 (0..7)")
         rejects("function f(bits: foreign *fd_bits) bits.u_div2 = ffi.FD_FOUR end",
             "bit-field 'u_div2' of width 2 (0..3)")
-        -- Symbolic bit-field widths decline the proof rather than falling back
-        -- to the full carrier range.
+        -- Symbolic bit-field widths reject both cross-type and same-base-type
+        -- proven constants, while explicit casts and runtime values stay legal.
         rejects("function f(bits: foreign *fd_bits) bits.u_sym = ffi.FD_ONE end",
-            "write 'as foreign unsigned int'")
+            "of unproved width")
+        rejects("function f(bits: foreign *fd_bits) bits.u_sym = ffi.FD_TWO_U end",
+            "of unproved width")
         rejects("function f(bits: foreign *fd_bits) bits.u_enum = ffi.FD_ONE end",
-            "write 'as foreign unsigned int'")
+            "of unproved width")
+        accepts("function f(bits: foreign *fd_bits) bits.u_sym = ffi.FD_TWO_U as foreign unsigned int end")
+        accepts("function f(bits: foreign *fd_bits, n: foreign unsigned int) bits.u_sym = n end")
         -- A runtime value keeps the ordinary same-type bit-field store.
         accepts("function f(bits: foreign *fd_bits, n: foreign unsigned int) bits.u3 = n end")
     end)

@@ -2598,7 +2598,7 @@ describe("make playground-sdk directory ownership", function()
     it("refuses overlapping or symlinked --provider inputs and parses platform --print-c-objects", function()
         local helpers = assert(loadfile(path.join(ROOT, "scripts/playground_sdk.lua")))()
         -- Drive-letter, UNC, and POSIX absolute paths parse in order; wrong
-        -- counts or non-object lines fail closed.
+        -- counts or non-object lines fail closed; within() handles both POSIX and Windows.
         assert.same({ "C:/work/.native/a.o", "D:\\work\\.native\\b.o", "/tmp/c.o" },
             assert(helpers.parse_printed_c_objects(
                 "C:/work/.native/a.o\r\nD:\\work\\.native\\b.o\n/tmp/c.o\n", 3, "demo.a")))
@@ -2608,7 +2608,10 @@ describe("make playground-sdk directory ownership", function()
         parsed, err = helpers.parse_printed_c_objects("relative/a.o\n", 1, "demo.a")
         assert.is_nil(parsed)
         assert.matches("unexpected --print-c-objects output", err, 1, true)
-
+        assert.is_true(helpers.within("C:\\Work\\Out\\a", "c:/work/out", true))
+        assert.is_false(helpers.within("C:\\Work\\Out2\\a", "c:/work/out", true))
+        assert.is_true(helpers.within("/tmp/a/b", "/tmp/a", false))
+        assert.is_false(helpers.within("/tmp/ab", "/tmp/a", false))
         if platform.windows then return end
         local workspace = temporary.name(); assert(os.remove(workspace)); files.mkdir(workspace)
         local function run_provider(build_root, out_root, bundle_root, tree_root, extra)
@@ -2656,6 +2659,17 @@ describe("make playground-sdk directory ownership", function()
         assert.matches("contains symbolic link", output, 1, true)
         assert.equal("function f(): integer return 1 end\n", read(path.join(cyc_tree, "demo.titan")))
         assert.is_nil((strategy:stat(fresh_out)))
+        -- Ancestor symlink followed by `..` resolves physically before overlap checks.
+        local real_root = path.join(workspace, "real_root")
+        local real_sub = path.join(real_root, "sub")
+        files.write(path.join(real_root, "demo.titan"), "function f(): integer return 1 end\n")
+        files.mkdir(real_sub)
+        local link_sub = path.join(workspace, "link_sub")
+        assert(lfs.link(real_sub, link_sub, true))
+        ok, output = run_provider(path.join(real_root, "build"), fresh_out, bundle, link_sub .. "/..")
+        assert.is_false(ok)
+        assert.matches("overlaps the provider source tree", output, 1, true)
+        assert.equal("function f(): integer return 1 end\n", read(path.join(real_root, "demo.titan")))
         files.remove(workspace)
     end)
 end)

@@ -1078,6 +1078,17 @@ function trycoerce(source, target, errors, use,
         local adjusted =
             adjust_unsafe_c_pointer(source, target, errors, use)
         if adjusted._c_conversion then
+            if errors and prepared.tag == "unknown" then
+                if checker._reject_c_rvalue_address(
+                        source, target, errors, use,
+                        allow_temporary_c_owner == true, true) then
+                    return failed_c_adjustment(source, target), nil, true
+                end
+                if checker._adopt_escape(
+                        source, target, adjusted._c_conversion, errors, use, sink) then
+                    return failed_c_adjustment(source, target), nil, true
+                end
+            end
             return adjusted, adjusted._c_conversion, false
         elseif adjusted._c_conversion_failed then
             return adjusted, nil, true

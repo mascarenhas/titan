@@ -349,6 +349,26 @@ describe("C struct literal checking", function()
         ]], "a by-value call result is a temporary; bind it to a local to pass it as a mutable 'foreign *sl_point'")
     end)
 
+    it("rejects probe-backed pointer reinterpretation of a temporary's inline array", function()
+        rejects([[
+            function f(): foreign const *unsigned char
+                return foreign sl_named {}.arr
+            end
+        ]], "points into a temporary")
+        rejects([[
+            function f()
+                local p: foreign const *unsigned char = foreign sl_named {}.arr
+            end
+        ]], "points into a temporary")
+        -- A call-scoped const pointer reinterpretation of a temporary array stays legal.
+        accepts([[
+            local function take_bytes(p: foreign const *unsigned char): integer return 0 end
+            function f(): integer
+                return take_bytes(foreign sl_named {}.arr)
+            end
+        ]])
+    end)
+
     it("allows a literal inside a foreign function body", function()
         accepts([[
             foreign function make(x: int): sl_point
