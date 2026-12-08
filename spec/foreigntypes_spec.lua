@@ -942,7 +942,7 @@ describe("C enumerator integer constants", function()
 end)
 
 describe("C compound-literal object macro conversion", function()
-    local FIXTURE = lfs.currentdir() .. "/spec/fixtures/ffi_065/macro_aggregates.h"
+    local FIXTURE = lfs.currentdir():gsub("\\", "/") .. "/spec/fixtures/ffi_065/macro_aggregates.h"
     local PUBLISHED = {
         AGG_PLAIN = "agg_size", AGG_PARENTHESIZED = "agg_size",
         AGG_DESIGNATED = "agg_size", AGG_ENUMERATOR_DESIGNATOR = "agg_size",

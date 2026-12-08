@@ -52,7 +52,7 @@ record udp_t
   local close_callback: (function (handle_t): ())?
   local recv_buffer: buf_t?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local userdata: value
 end
 
@@ -67,7 +67,7 @@ record udp_send_t
   local native_buffers: (owned uv_buf_t[])?
   local callback: (function (udp_send_t, integer): ())?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local userdata: value
 end
 

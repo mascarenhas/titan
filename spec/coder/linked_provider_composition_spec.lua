@@ -1070,11 +1070,13 @@ end
     local function linked_streams(log, _, stream)
         local commands = 0
         for line in log:gmatch("[^\n]+") do
-            local libraries = {}
-            for library in line:gmatch("%-lx%w+") do libraries[#libraries + 1] = library end
-            if #libraries > 0 then
-                commands = commands + 1
-                assert.equal(stream, " " .. table.concat(libraries, " "), line)
+            if not line:find("warning:", 1, true) then
+                local libraries = {}
+                for library in line:gmatch("%-lx%w+") do libraries[#libraries + 1] = library end
+                if #libraries > 0 then
+                    commands = commands + 1
+                    assert.equal(stream, " " .. table.concat(libraries, " "), line)
+                end
             end
         end
         assert.is_true(commands > 0, log)

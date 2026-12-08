@@ -99,6 +99,7 @@ return {
             { "Completion", "type-only" },
             { "Completion:context", "type-only" },
             { "Completion:fatal", "type-only" },
+            { "Completion:native_undelivered", "type-only" },
             { "Completion:reject", "type-only" },
             { "Completion:resolve", "type-only" },
             { "Error", "implemented", "async.tests.test_join_arities_and_complete_status_payloads" },

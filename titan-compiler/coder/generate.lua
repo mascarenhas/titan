@@ -1585,7 +1585,7 @@ $ENTRIES
             or require("titan-compiler.cpreamble").fixed_prefix,
         AFTERFOREIGNIMPORTS =
             require("titan-compiler.cpreamble").after_foreign_imports
-            .. "\n" .. coder._native_option_declarations(),
+            .. "\n" .. coder._native_option_declarations(definition_stamps()),
         MODULEPRIVATE = module_private_def,
         INCLUDES = table.concat(includes, "\n"),
         SIGS = sig_text,

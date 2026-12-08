@@ -44,7 +44,7 @@ record tcp_t
   local read_buffer: buf_t?
   local close_callback: (function (handle_t): ())?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local userdata: value
 end
 
@@ -280,7 +280,7 @@ record pipe_t
   local read_buffer: buf_t?
   local close_callback: (function (handle_t): ())?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local userdata: value
 end
 
@@ -515,7 +515,7 @@ record tty_t
   local read_buffer: buf_t?
   local close_callback: (function (handle_t): ())?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local userdata: value
 end
 
@@ -752,7 +752,7 @@ record connect_t
   local stream: stream_t?
   local callback: connect_cb?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local userdata: value
 end
 
@@ -852,7 +852,7 @@ record write_t
   local send_stream: handle_t?
   local callback: write_cb?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local userdata: value
 end
 
@@ -962,7 +962,7 @@ record shutdown_t
   local stream: stream_t?
   local callback: shutdown_cb?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local userdata: value
 end
 

@@ -54,7 +54,7 @@ end
 record timer_t
   local native: foreign uv_timer_t
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local phase: integer
   local loop: loop_t?
   local callback: (function (timer_t): ())?
@@ -526,7 +526,7 @@ end
 local function sweep_released_roots(loop: loop_t)
   local key: value = nil
   while true do
-    const k: value, _ = iteration.next(loop.handles, key)
+    const k: value, _? = iteration.next(loop.handles, key)
     if k == nil then break end
     key = k
     const nodes? = nodes_of(k)
@@ -545,7 +545,7 @@ local function sweep_released_roots(loop: loop_t)
   end
   key = nil
   while true do
-    const k: value, _ = iteration.next(loop.requests, key)
+    const k: value, _? = iteration.next(loop.requests, key)
     if k == nil then break end
     key = k
     const nodes? = nodes_of(k)
@@ -1174,7 +1174,7 @@ record fs_t
   local native_buffers: (owned uv_buf_t[])?
   local callback: (function (fs_t): ())?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local abandoned: boolean
   local rollback_had_root: boolean
   local rollback_released: integer
@@ -1635,7 +1635,7 @@ record work_t
   local argument_owner: value
   local callback: (function (work_t, integer): ())?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local userdata: value
 end
 
@@ -2575,7 +2575,7 @@ record idle_t
   local callback: (function (idle_t): ())?
   local close_callback: (function (handle_t): ())?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local userdata: value
 end
 
@@ -2747,7 +2747,7 @@ record prepare_t
   local callback: (function (prepare_t): ())?
   local close_callback: (function (handle_t): ())?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local userdata: value
 end
 
@@ -2919,7 +2919,7 @@ record check_t
   local callback: (function (check_t): ())?
   local close_callback: (function (handle_t): ())?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local userdata: value
 end
 
@@ -3091,7 +3091,7 @@ record async_t
   local callback: (function (async_t): ())?
   local close_callback: (function (handle_t): ())?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local close_cleanup: (function (async_t): ())?
   local userdata: value
 end
@@ -3272,7 +3272,7 @@ record signal_t
   local callback: (function (signal_t, integer): ())?
   local close_callback: (function (handle_t): ())?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local userdata: value
 end
 
@@ -3476,7 +3476,7 @@ record poll_t
   local callback: (function (poll_t, integer, integer): ())?
   local close_callback: (function (handle_t): ())?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local userdata: value
 end
 
@@ -3964,7 +3964,7 @@ record random_t
   local buffer: buf_t?
   local callback: (function (random_t, integer, buf_t, integer): ())?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local userdata: value
 end
 
@@ -4103,7 +4103,7 @@ record fs_event_t
   local callback: (function (fs_event_t, string?, integer, integer): ())?
   local close_callback: (function (handle_t): ())?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local path: string?
   local userdata: value
 end
@@ -4310,7 +4310,7 @@ record fs_poll_t
   local callback: (function (fs_poll_t, integer, stat_t?, stat_t?): ())?
   local close_callback: (function (handle_t): ())?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local path: string?
   local userdata: value
 end

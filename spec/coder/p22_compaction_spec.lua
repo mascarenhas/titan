@@ -751,11 +751,10 @@ describe("P2-2 native body and stack-root compaction", function()
                     second.tag = 2
                     -- Borrowed C string from temporary concatenation.
                     const cstr: foreign p22_cstr_t = "p22_" .. tag
-                    -- Borrowed raw C pointer from temporary owned allocation.
-                    const owned_ptr: foreign *P22BorrowBox = make_owned_box(333)
+                    -- Borrowed raw C pointer from temporary owned allocation (explicit cast per Decision 26).
+                    const owned_ptr: foreign *P22BorrowBox = make_owned_box(333) as foreign *P22BorrowBox
                     -- Borrowed decayed C array pointer from temporary owned struct field.
-                    const arr_ptr: foreign *int = make_owned_box(400).arr
-                    -- Borrowed void* from temporary GC object (gc_identity_to_void_pointer).
+                    const arr_ptr: foreign *int = make_owned_box(400).arr as foreign *int
                     const obj_ptr: foreign *void = make_box() as foreign *void
                     local acc: integer = 0
                     for i = 1, 32 do

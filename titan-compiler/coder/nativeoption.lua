@@ -31,7 +31,7 @@ function coder._native_option_ctype(typ)
     return (assert(names[base.spelling], "unsupported native Option scalar"))
 end
 
-function coder._native_option_declarations()
+function coder._native_option_declarations(stamped)
     local result = { "#ifndef TITAN_NATIVE_NUMERIC_OPTIONS",
         "#define TITAN_NATIVE_NUMERIC_OPTIONS" }
     for _, spelling in ipairs(spellings) do
@@ -44,6 +44,9 @@ function coder._native_option_declarations()
     result[#result + 1] = "#endif"
     result[#result + 1] = "#ifndef TITAN_NATIVE_BOOL_OPTION_TRUTH"
     result[#result + 1] = "#define TITAN_NATIVE_BOOL_OPTION_TRUTH"
+    if stamped then
+        result[#result + 1] = "#line 1 TITAN_GENERATED_C_FILE"
+    end
     result[#result + 1] = "static inline int " .. BOOL_OPTION_TRUTH .. "("
         .. names["_Bool"] .. " option) { return option.present && option.value; }"
     result[#result + 1] = "#endif"

@@ -98,6 +98,7 @@ local function run_titanc(arguments, environment_jobs, customize, expect)
     function driver.generated_compile_prefix() return { "cc" } end
     function driver.authored_c_compile_prefix() return { "cc" } end
     function driver.link_extra_flags() return {} end
+    function driver.provider_link_flags() return {} end
     function driver.native_link_backend() return "none" end
     function driver.output_tool_descriptors(context, kind)
         assert.equal(resolver, context)
@@ -547,7 +548,7 @@ describe("titanc command-line orchestration", function()
 
     it("rejects contradictory command-line modes before creating a resolver", function()
         local compile_only_conflict = "--compile-only cannot be combined with -l, -L, " ..
-            "--ldflag, -X, or --no-uv-bootstrap"
+            "--ldflag, --export-lib, --export-framework, -X, or --no-uv-bootstrap"
         local no_records_conflict = "--no-source-records cannot be combined with --incremental, " ..
             "--compile-only or --print-ast"
         for _, case in ipairs({

@@ -163,7 +163,7 @@ record getaddrinfo_t
   local result_status: integer
   local callback: (function (getaddrinfo_t, integer, addrinfo_result_t?): ())?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local abandoned: boolean
   local userdata: value
 end
@@ -365,7 +365,7 @@ record getnameinfo_t
   local completed: boolean
   local callback: (function (getnameinfo_t, integer, string?, string?): ())?
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local abandoned: boolean
   local userdata: value
 end

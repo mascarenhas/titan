@@ -586,7 +586,9 @@ function check_explicit_cast_relation(node, st, errors)
         node._written_cast = maybe3.none()
         return target
     end
-    if checker._reject_c_rvalue_address(
+    if not (types.c_mutable_address_coerceable(source, target)
+            and not types.c_address_coerceable(source, target))
+       and checker._reject_c_rvalue_address(
             node.exp, target, errors, "explicit C cast", false) then
         node._written_cast_failed = true
         node._written_cast = maybe3.none()
@@ -748,6 +750,12 @@ function check_explicit_cast_relation(node, st, errors)
         local conversion, rejected = checker._unsafe_c_pointer_conversion(
             node.exp, target, errors, "explicit C cast")
         if conversion then
+            if checker._reject_c_rvalue_address(
+                    node.exp, target, errors, "explicit C cast", false, true) then
+                node._written_cast_failed = true
+                node._written_cast = maybe3.none()
+                return target
+            end
             node._c_conversion = conversion
             cast_plan = {
                 kind = "written_cast",

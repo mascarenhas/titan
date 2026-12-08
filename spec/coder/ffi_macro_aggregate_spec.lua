@@ -8,7 +8,7 @@ local support = require "spec.fixtures.browser_runtime.support"
 -- spelling. Values are compared member by member with the same macro
 -- evaluated by C.
 
-local FIXTURE = lfs.currentdir() .. "/spec/fixtures/ffi_065/macro_aggregates.h"
+local FIXTURE = lfs.currentdir():gsub("\\", "/") .. "/spec/fixtures/ffi_065/macro_aggregates.h"
 local REFERENCE = [[
     #include "]] .. FIXTURE .. [["
     static inline agg_size agg_ref_plain(void) { return AGG_PLAIN; }
@@ -25,7 +25,7 @@ local REFERENCE = [[
 local header
 
 local function source(body)
-    return 'foreign import "' .. header .. '"\n' .. body
+    return 'foreign import "' .. header:gsub("\\", "/") .. '"\n' .. body
 end
 
 describe("compound-literal macro value code generation", function()

@@ -11,7 +11,7 @@ local toolchain = require "spec.support.browser_toolchain"
 local _, close_contexts, resolver_options =
     require("spec.support.resolver_contexts")(driver)
 
-local HEADER = lfs.currentdir() .. "/spec/fixtures/ffi_065/macro_shadowed.h"
+local HEADER = lfs.currentdir():gsub("\\", "/") .. "/spec/fixtures/ffi_065/macro_shadowed.h"
 local IMPORT = 'foreign import "' .. HEADER .. '"\n'
 
 local function read_file(path)
@@ -26,7 +26,7 @@ end
 local function assert_compiles_alone(header, use)
     local caller = temporary.name(".c")
     local file = assert(io.open(caller, "wb"))
-    assert(file:write('#include "' .. lfs.currentdir() .. "/" .. header .. '"\n'
+    assert(file:write('#include "' .. lfs.currentdir():gsub("\\", "/") .. "/" .. header:gsub("\\", "/") .. '"\n'
         .. use .. "\n"))
     assert(file:close())
     local argv = {}

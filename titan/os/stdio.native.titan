@@ -619,22 +619,20 @@ local function FileStdio:pump_writes(stream: Stdio)
         -- before retiring WAIT_PENDING): keep it at retired_head for retry.
         completion:fatal(number, entry.failure_error, trace)
       else
-        do
-          if entry.result < 0 then
-            completion:reject(number, make_error(entry.result, "stdio.write"))
-          else
-            completion:resolve(number, nil)
-          end
-        catch
-          entry.failure_error = error
-          entry.failure_trace = traceback
-          if failure_trace == nil then
-            failure_error = error
-            failure_trace = traceback
-          end
-          -- Propagate if fatal itself fails so `entry` stays retryable.
-          completion:fatal(number, error, traceback)
+        if entry.result < 0 then
+          completion:reject(number, make_error(entry.result, "stdio.write"))
+        else
+          completion:resolve(number, nil)
         end
+      catch
+        entry.failure_error = error
+        entry.failure_trace = traceback
+        if failure_trace == nil then
+          failure_error = error
+          failure_trace = traceback
+        end
+        -- Propagate if fatal itself fails so `entry` stays retryable.
+        completion:fatal(number, error, traceback)
       end
       entry.completion = nil
     end

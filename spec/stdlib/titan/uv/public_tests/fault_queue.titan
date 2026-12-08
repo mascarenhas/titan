@@ -146,7 +146,7 @@ end
 -- P0B-C6 + P0B-C5: per-slot consumed bindings let a process exit fault and a
 -- handle close fault on the same owner settle BOTH distinct waits cleanly.
 local record RecordingSettlement
-  seen: {string}
+  const seen: {string}
 end
 
 function RecordingSettlement:native_undelivered(number: integer, _err: value, _trace: string)

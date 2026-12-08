@@ -251,6 +251,7 @@ describe("browser traceback entry generation", function()
             local generated_names = {
                 titan_errfunc_is_errorhandler = true, titan_registry_get_string = true,
                 titan_registry_set_string = true, titan_ensure_stack = true,
+                titan_native_bool_option_truth = true,
                 entries_module_identity = true, entries_types = true, entries_layouts = true,
                 entries_abi = true, entries_abi_value = true, entries_compatibility = true,
                 entries_init = true, luaopen_entries = true,

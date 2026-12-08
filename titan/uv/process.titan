@@ -8,7 +8,7 @@ record process_t
   local close_callback: (function (handle_t): ())?
   -- Exit (terminal slot) and close (close slot) may both be queued.
   local nodes: foreign titan_uv_owner_nodes
-  local binding: binding_t
+  local const binding: binding_t
   local userdata: value
 end
 

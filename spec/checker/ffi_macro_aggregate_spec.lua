@@ -10,7 +10,7 @@ local types = require "titan-compiler.types"
 -- F-B: a pointer-free compound-literal object macro is a read-only C rvalue
 -- `ffi.NAME`; any other one is explained where it is used.
 
-local FIXTURE = lfs.currentdir() .. "/spec/fixtures/ffi_065/macro_aggregates.h"
+local FIXTURE = lfs.currentdir():gsub("\\", "/") .. "/spec/fixtures/ffi_065/macro_aggregates.h"
 local HEADER = 'foreign import "' .. FIXTURE .. '"\n'
 
 local function check(body)

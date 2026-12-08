@@ -7,6 +7,7 @@ local driver = require "titan-compiler.driver"
 local ffiheaders = require "titan-compiler.ffiheaders"
 local installed_prefix = require "spec.support.installed_prefix"
 local temporary = require "spec.support.temporary"
+local platform = require "titan-compiler.platform"
 local lfs = require "lfs"
 
 local REPOSITORY = assert(lfs.currentdir())
@@ -304,6 +305,10 @@ describe("state scopes", function()
     end)
 
     it("passes the runtime fixtures for allocation, hooks and threads", function()
+        if platform.windows then
+            pending("POSIX pthread runtime_harness fixture")
+            return
+        end
         local root = installed_prefix.active()
         local exe = temporary.name("")
         local argv = {}
@@ -384,11 +389,11 @@ describe("state scopes", function()
     end)
 
     it("shares one ABI-stable titan_scope_domain across -O0 and -O2 runtime images in both orders (C13)", function()
-        if driver.HOST_OS == "windows" then
+        if platform.windows then
             pending("POSIX dlopen mixed-optimization shared runtime test")
             return
         end
-        local is_macos = driver.HOST_OS == "macos"
+        local is_macos = driver.IS_DARWIN == true
         local root = installed_prefix.active()
         local dir = temporary.name("")
         assert(os.execute("mkdir -p '" .. dir .. "'"))
