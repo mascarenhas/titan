@@ -9545,6 +9545,7 @@ function perf.demand_archive_modules(context, plan, requirements)
         end
     end
 
+    local archive_closure = context.strict_static or context.target == "browser"
     local colors, chain = {}, {}
     local missing
     local function visit(name, importer)
@@ -9556,19 +9557,20 @@ function perf.demand_archive_modules(context, plan, requirements)
         local selected = driver.imported[name]
         local owner = owners[name]
         local provider = selected and selected.static_provider or
-            (context.strict_static or owner == importer) and owner
+            (archive_closure or owner == importer) and owner
         if selected and selected.kind ~= "static" then
             if owner then
                 return nil, "static provider '" .. owner.archive ..
                     "' physically contains module '" .. name ..
                     "', which also resolved independently as " .. selected.kind
             end
-            if not context.strict_static or selected.kind ~= "source" then return true end
-        elseif not provider and context.strict_static then
+            if not archive_closure or selected.kind ~= "source" then return true end
+        elseif not provider and archive_closure then
             local _, filename, _, found = driver.find_static_interface(
                 driver.TITAN_BIN_PATH, name, context)
             if not found then
-                missing = missing or ("--static requires an archive (.a) for '" .. name ..
+                local mode = context.target == "browser" and "browser target" or "--static"
+                missing = missing or (mode .. " requires an archive (.a) for '" .. name ..
                     "' imported by " .. table.concat(chain, " -> ") ..
                     (filename and (": " .. filename) or "; shared providers are not used"))
                 return true
@@ -9946,6 +9948,7 @@ function driver.finalize_resolver_context(context)
         end
         local external_owner
         local dynamic_provider
+        local browser_static_provider
         for _, constraint in pairs(keyed) do
             if constraint.binding == "direct-carried" then
                 if direct_provider and
@@ -9956,6 +9959,20 @@ function driver.finalize_resolver_context(context)
                         tostring(constraint.provider) .. "'"
                 end
                 direct_provider = constraint.provider
+            elseif context.target == "browser" and
+                   constraint.binding == "dynamic-global" and
+                   constraint.resolved_kind == "static" and
+                   constraint.resolved_provider ~= nil then
+                local expected = direct_provider or browser_static_provider
+                if expected and expected ~= constraint.resolved_provider then
+                    errors[#errors + 1] = "logical owner '" .. owner ..
+                        "' is carried directly by conflicting static providers '" ..
+                        expected .. "' and '" ..
+                        tostring(constraint.resolved_provider) .. "'"
+                else
+                    browser_static_provider = constraint.resolved_provider
+                    external_owner = true
+                end
             elseif constraint.binding == "dynamic-global" and
                    (linked_owner or shared_dynamic_owner or analysis_same_dynamic or
                     shares_carried_dynamic(constraint) or
@@ -10004,9 +10021,11 @@ function driver.finalize_resolver_context(context)
             end
         end
         if (dynamic_provider or external_owner) and not direct_provider and
-                not source_names[owner] and not (check_only_sources and check_only_sources[owner]) then
+                not browser_static_provider and not source_names[owner] and
+                not (check_only_sources and check_only_sources[owner]) then
             native_bindings[owner] = "global"
-        elseif direct_provider then
+        elseif direct_provider or browser_static_provider then
+            native_static_names[owner] = true
             native_bindings[owner] = "direct"
         end
     end
@@ -15837,7 +15856,7 @@ function perf.plan_source_obligations(context, plan, link_kind, native)
                 end
             end
         end
-        if link_kind and native then
+        if link_kind and (native or context.target == "browser") then
             local ok, err
             ok, err, missing = perf.demand_archive_modules(context, plan, requirements)
             if not ok then return nil, err end
@@ -15902,7 +15921,7 @@ function perf.plan_source_obligations(context, plan, link_kind, native)
             local ok, err = visit(import.name)
             if not ok then return nil, err end
         end
-        if context.strict_static and module.kind == "static" then
+        if (context.strict_static or context.target == "browser") and module.kind == "static" then
             local provider = driver.imported[name].static_provider
             for _, dependency in ipairs(provider.entries[name].imports or {}) do
                 local ok, err = visit(dependency)
@@ -16431,8 +16450,76 @@ function driver.publish_provider_bundle(
             if not parsed then return nil, parse_error end
             valid, err = driver.validate_browser_provider(parsed.archive)
             if not valid then return nil, err end
+            local probe_archives = { staged_archive }
+            local seen_archives = { [absolute_filename(staged_archive)] = true }
+            local known_entries = {}
+            for name, entry in pairs(parsed.archive.entries) do known_entries[name] = entry end
+            local initial_archives = options.static_archives
+            if not initial_archives and options.context.selected_static_providers then
+                initial_archives = {}
+                for _, provider in ipairs(options.context.selected_static_providers) do
+                    initial_archives[#initial_archives + 1] = provider.archive
+                end
+            end
+            for _, archive in ipairs(initial_archives or {}) do
+                local key = absolute_filename(archive)
+                if not seen_archives[key] then
+                    local dep_parsed, dep_err = parsed_archive_input(archive, descriptor.fingerprint)
+                    if not dep_parsed then return nil, dep_err end
+                    valid, err = driver.validate_browser_provider(dep_parsed.archive)
+                    if not valid then return nil, err end
+                    seen_archives[key] = true
+                    probe_archives[#probe_archives + 1] = archive
+                    for name, entry in pairs(dep_parsed.archive.entries) do
+                        if not known_entries[name] then known_entries[name] = entry end
+                    end
+                end
+            end
+            local visited, queue, head = {}, {}, 1
+            for _, name in ipairs(parsed.archive.key_order) do
+                visited[name] = true
+                queue[#queue + 1] = { name = name, entry = parsed.archive.entries[name] }
+            end
+            while head <= #queue do
+                local item = queue[head]
+                head = head + 1
+                local entry = item.entry
+                if entry then
+                    local req_set
+                    if entry.source_requirements then
+                        req_set = {}
+                        for _, req in ipairs(entry.source_requirements) do req_set[req] = true end
+                    end
+                    for _, dep in ipairs(entry.imports or {}) do
+                        if not visited[dep] and not (req_set and req_set[dep]) then
+                            visited[dep] = true
+                            local dep_entry = known_entries[dep]
+                            if not dep_entry then
+                                local _, filename, _, found = driver.find_static_interface(
+                                    driver.TITAN_BIN_PATH, dep, options.context)
+                                if found then
+                                    local key = absolute_filename(found.archive)
+                                    if not seen_archives[key] then
+                                        seen_archives[key] = true
+                                        probe_archives[#probe_archives + 1] = found.archive
+                                        for k, v in pairs(found.entries) do
+                                            if not known_entries[k] then known_entries[k] = v end
+                                        end
+                                    end
+                                    dep_entry = found.entries[dep]
+                                elseif filename then
+                                    return nil, filename
+                                end
+                            end
+                            if dep_entry then
+                                queue[#queue + 1] = { name = dep, entry = dep_entry }
+                            end
+                        end
+                    end
+                end
+            end
             valid, err = driver.run_standalone_archive_probe(parsed.archive.entries,
-                parsed.archive.key_order, {}, { staged_archive }, nil, options.verbose, nil,
+                parsed.archive.key_order, {}, probe_archives, nil, options.verbose, nil,
                 { context = options.context })
             if not valid then return nil, err end
         end

@@ -2,7 +2,6 @@ require "titan-compiler.coder.core"
 local h = require "spec.support.helpers"
 local compiler_io = require "titan-compiler.io"
 local driver = require "titan-compiler.driver"
-local platform = require "titan-compiler.platform"
 local lfs = require "lfs"
 local temporary = require "spec.support.temporary"
 local ffiheaders = require "titan-compiler.ffiheaders"
@@ -311,13 +310,12 @@ describe("shadowed C type names through titanc", function()
     it("builds split native parts and reuses the provider's declaration plan", function()
         fixture = fixtures.new()
         write_sources(1)
-        local program = fixture.root .. "/shadowed_app" .. (platform.windows and ".exe" or "")
         local arguments = { "--incremental", "--c-parts", "4", "--no-uv-bootstrap", "-v",
-            "--exe", program, "shadowed.main" }
+            "shadowed.main" }
         local built = fixture:compiled(arguments)
         assert.matches("Titan object miss shadowed.provider", built, 1, true)
         -- 1*2*4 + 1*2 + 2 + 1
-        local ran = fixture:run({ program })
+        local ran = fixture:program("shadowed.main")
         assert.equal(13, exit_status(ran), ran.output)
 
         -- Only the importer changes: its module C environment is rebuilt
@@ -327,7 +325,7 @@ describe("shadowed C type names through titanc", function()
         assert.matches("Titan object miss shadowed.main", rebuilt, 1, true)
         assert.matches("1 compiled, 1 up to date", rebuilt, 1, true)
         -- 3*2*4 + 3*2 + 2 + 1
-        local ran2 = fixture:run({ program })
+        local ran2 = fixture:program("shadowed.main")
         assert.equal(33, exit_status(ran2), ran2.output)
     end)
 

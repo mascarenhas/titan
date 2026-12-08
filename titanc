@@ -1195,10 +1195,11 @@ for name in pairs(resolver_context.source_names) do
     table.insert(linked_names, name)
     output_name_set[name] = true
 end
+local compose_static = not builds_program and target ~= "browser"
 for _, static_provider in ipairs(
         resolver_context.selected_static_providers) do
     for name in pairs(static_provider.entries) do
-        output_name_set[name] = true
+        if builds_program or compose_static then output_name_set[name] = true end
         physical_entries[name] = static_provider.entries[name]
     end
 end
@@ -1593,12 +1594,14 @@ else
                 }
             end
         end
-        for _, static_provider in ipairs(
-                resolver_context.selected_static_providers) do
-            ordered_archive_inputs[#ordered_archive_inputs + 1] = {
-                kind = "archive",
-                input = static_provider,
-            }
+        if driver.context_target(resolver_context) ~= "browser" then
+            for _, static_provider in ipairs(
+                    resolver_context.selected_static_providers) do
+                ordered_archive_inputs[#ordered_archive_inputs + 1] = {
+                    kind = "archive",
+                    input = static_provider,
+                }
+            end
         end
         for _, input in ipairs(native_payload.inputs) do
             ordered_archive_inputs[#ordered_archive_inputs + 1] = {
@@ -1610,7 +1613,6 @@ else
         local expected_entries
         if driver.context_target(resolver_context) == "browser" then
             expected_entries = {}
-            for name, entry in pairs(physical_entries) do expected_entries[name] = entry end
             for _, name in ipairs(linked_names) do
                 local mod = driver.imported[name]
                 local native = assert(mod.object_metadata,
@@ -1658,6 +1660,7 @@ else
                         archive_only = driver.context_target(resolver_context) == "browser",
                         context = resolver_context,
                         native_inputs = native_inputs,
+                        static_archives = selected_static_archives,
                     })
             driver.remove_path(pair.directory)
             if not published then

@@ -474,18 +474,18 @@ independently as <kind>`). Materialized source requirements enter the build as
 ordinary application-owned source dependencies whose current imports feed the
 same fixed point, while compiled requirements feed their own recorded
 `source_requirements` (and under `--static`, archive `imports`) back into it.
-On native executables, `perf.demand_archive_modules` traverses written imports
-of reached archive members: it first honors the application's sources and
-already chosen archives; strict `--static` resolves other reached names through
-the archive pass and rejects missing inventories, missing owners, and `cyclic
-archive import` cycles. A default executable follows an ordinary private archive
-edge only when its dependency is already selected or belongs to the importing
-member's archive, keeping the recorded DSO fallback otherwise. Requirement
-cycle detection (`cyclic source requirement: ...`) checks written source
-imports and reached `source_requirements` on all targets (also traversing
-reached archive `imports` when Unix `--static` is active, separate from
-`perf.demand_archive_modules`'s strict-static `cyclic archive import` check).
-Reached names and archive observations feed worker selection,
+On native and browser executables, `perf.demand_archive_modules` traverses
+written imports of reached archive members: it first honors the application's
+sources and already chosen archives; strict `--static` and browser builds
+resolve other reached names through the archive pass and reject missing owners
+and `cyclic archive import` cycles (strict `--static` also rejects archives
+lacking an `imports` inventory). A default native executable follows an ordinary
+private archive edge only when its dependency is already selected or belongs to
+the importing member's archive, keeping the recorded DSO fallback otherwise.
+Requirement cycle detection (`cyclic source requirement: ...`) checks written
+source imports and reached `source_requirements` on all targets (also traversing
+reached archive `imports` when Unix `--static` or browser is active, separate
+from `perf.demand_archive_modules`'s `cyclic archive import` check).
 the standalone protocol check, and final-link certification. Dormant siblings
 supply physical collision information only: their `imports`,
 `source_requirements`, and nominal interfaces impose no additional logical
@@ -901,8 +901,8 @@ with the same split-part diagnostic. This check replaces the host
 `_loadlib` inspection that native publication performs; it is not a disabled
 check, and publication then runs the [executing protocol
 check](browser-target.md#the-executing-protocol-runner), which links a probe
-image against the staged archive and runs it under Node.
-
+image against the staged archive (plus any external compiled browser archive
+dependencies it reaches transitively) and runs it under Node.
 ### Archive-only publication and native companions
 
 `driver.publish_provider_bundle(nil, staged_archive, public_archive, {
