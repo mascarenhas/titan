@@ -217,6 +217,7 @@ local foreign function getaddrinfo_dispatch(control: *titan_uv_loop_control,
       if callback ~= nil then callback(owner, status as integer, output) end
     end
     delivered = 1
+    finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_TERMINAL, registration)
     finish_request(loop, holder, owner.nodes, owner.loop == loop)
   catch
     const failed: value = loop_raw
@@ -230,10 +231,10 @@ end
 local foreign function getaddrinfo_callback(native: *uv_getaddrinfo_t,
                                             status: int, result: *addrinfo)
   local raw = ffi.uv_req_get_data(native as *uv_req_t)
-  ffi.titan_uv_deliver(native.loop,
+  ffi.titan_uv_deliver_tagged(native.loop,
       ffi.titan_record_field(raw as *Udata, "getaddrinfo_t", "nodes"), raw,
-      ffi.TITAN_UV_SLOT_TERMINAL, getaddrinfo_dispatch, 0, status, 0, 0,
-      result as *void)
+      ffi.TITAN_UV_SLOT_TERMINAL, getaddrinfo_dispatch, 0,
+      ffi.TITAN_UV_CLEANUP_ADDRINFO, status, 0, 0, result as *void)
 end
 
 --- Allocate a fresh request owner without submitting work.
@@ -315,8 +316,11 @@ function getaddrinfo(loop: loop_t, request: getaddrinfo_t,
   end
   const result = addrinfo_result_t(nil, nil, false)
   local native_callback: foreign uv_getaddrinfo_cb = nil
+  local had_root = false
+  const prev_released = request.nodes.released
   if callback ~= nil then
     native_callback = getaddrinfo_callback
+    had_root = loop.requests[request] ~= nil
     loop.requests[request] = true
   end
   request.result = result
@@ -341,7 +345,8 @@ function getaddrinfo(loop: loop_t, request: getaddrinfo_t,
     if request.native.loop ~= loop.native then request.loop = previous_loop end
     if status == 0 then result.native = request.native.addrinfo end
   elseif status < 0 then
-    loop.requests[request] = nil
+    if not had_root then loop.requests[request] = nil end
+    request.nodes.released = prev_released
     request.pending = false
     request.loop = previous_loop
     request.callback = nil
@@ -412,6 +417,7 @@ local foreign function getnameinfo_dispatch(control: *titan_uv_loop_control,
       end
     end
     delivered = 1
+    finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_TERMINAL, registration)
     finish_request(loop, holder, owner.nodes, owner.loop == loop)
   catch
     const failed: value = loop_raw
@@ -486,8 +492,11 @@ function getnameinfo(loop: loop_t, request: getnameinfo_t,
   const native_flags = flags as foreign int
   const native_address = address:pointer()
   local native_callback: foreign uv_getnameinfo_cb = nil
+  local had_root = false
+  const prev_released = request.nodes.released
   if callback ~= nil then
     native_callback = getnameinfo_callback
+    had_root = loop.requests[request] ~= nil
     loop.requests[request] = true
   end
   const previous_loop? = request.loop
@@ -508,7 +517,8 @@ function getnameinfo(loop: loop_t, request: getnameinfo_t,
     request.completed = true
     if request.native.loop ~= loop.native then request.loop = previous_loop end
   elseif status < 0 then
-    loop.requests[request] = nil
+    if not had_root then loop.requests[request] = nil end
+    request.nodes.released = prev_released
     request.pending = false
     request.loop = previous_loop
     request.callback = nil

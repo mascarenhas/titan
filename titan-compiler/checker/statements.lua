@@ -1707,30 +1707,43 @@ checkstat_visitor = util.make_visitor({
         checkexp(node.scope, st, errors)
         node.scope = tryforce(node.scope)
         local typ = node.scope._type
-        -- The operand names the storage: a mutable `titan_scope` local or
-        -- field (by address), or an owned or borrowed pointer to one. The
-        -- coder receives it as a borrowed `*titan_scope`.
+        -- The operand names live, mutable storage: a mutable `titan_scope`
+        -- local (`Type.CStruct`), an `owned *titan_scope` local/field
+        -- (`Type.COwned`), or an embedded record field (`fixed_aggregate`).
+        -- Raw unmanaged `foreign *titan_scope` pointers (nullable / manually
+        -- freed) and `const` storage are rejected.
         local rtyp = typ and types.resolve_c_typedef(typ)
+        local is_place = node.scope._tag == "Ast.ExpVar"
         local storage
-        if checker._scope_kind(typ) == "storage" then
-            storage = typ
-        elseif rtyp and (rtyp._tag == "Type.CPointer"
-                         or rtyp._tag == "Type.COwned")
+        if is_place and checker._scope_kind(typ) == "storage" then
+            if not types.has_const_c_qualifier(typ) then
+                storage = typ
+            end
+        elseif is_place and rtyp and rtyp._tag == "Type.COwned"
                and checker._scope_kind(rtyp.pointee) == "storage" then
-            storage = rtyp.pointee
+            if not types.has_const_c_qualifier(rtyp.pointee) then
+                storage = rtyp.pointee
+            end
+        elseif is_place and rtyp and rtyp._tag == "Type.CPointer"
+               and checker._scope_kind(rtyp.pointee) == "storage"
+               and node.scope.var._nominal_storage
+               and node.scope.var._nominal_storage.kind == "fixed_aggregate" then
+            if not types.has_const_c_qualifier(rtyp.pointee) then
+                storage = rtyp.pointee
+            end
         end
         if storage then
             local target = types.CPointer(storage, {})
             local coerced = trycoerce(node.scope, target, errors, "state scope")
             if coerced._type == target then
                 node.scope = coerced
-            elseif rtyp._tag ~= "Type.CPointer" then
+            else
                 checker.typeerror(errors, node.loc,
                     "'in' needs a mutable 'titan_scope' local or record field")
             end
         elseif typ and typ._tag ~= "Type.Invalid" then
             checker.typeerror(errors, node.loc,
-                "'in' needs a 'titan_scope' local or record field, found %s",
+                "'in' needs a mutable 'titan_scope' local or record field, found %s",
                 types.tostring(typ))
         end
         -- The retracting finally is real checked syntax, so every analysis

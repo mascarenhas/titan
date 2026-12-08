@@ -219,12 +219,26 @@ function genluaentry(tlcontext, titan_name, titan_entry, typ, loc,
         table.insert(pnames, "_varargs")
         table.insert(pnames, "_start")
     end
+    local outparam_exprs = {}
     for i = 2, #typ.rettypes do
         local ptype = typ.rettypes[i]
         local pname = "_outparam_" .. i
-        table.insert(pnames, "&" .. pname)
-        table.insert(stats, cvardecl(tlcontext, ptype, pname)
-            .. " = " .. initval(ptype) .. ";")
+        if types.is_unassignable_c_aggregate(ptype) then
+            local box = "_outparam_box_" .. i
+            table.insert(stats, render(
+                "union { $FIELD; unsigned char raw[sizeof($CTYPE)]; } $BOX;", {
+                    FIELD = cvardecl(tlcontext, ptype, "val"),
+                    CTYPE = ctype(ptype),
+                    BOX = box,
+                }))
+            outparam_exprs[i] = box .. ".val"
+            table.insert(pnames, "&" .. box .. ".val")
+        else
+            outparam_exprs[i] = pname
+            table.insert(pnames, "&" .. pname)
+            table.insert(stats, cvardecl(tlcontext, ptype, pname)
+                .. " = " .. initval(ptype) .. ";")
+        end
     end
     local flexrettype = typ.flexrettype
     if flexrettype then
@@ -284,7 +298,7 @@ function genluaentry(tlcontext, titan_name, titan_entry, typ, loc,
             ]], {
                 SETSLOT = coder._box_erased(tlcontext, typ.rettypes[i],
                     "s2v(_firstret + " .. c_integer_literal(i - 1) .. ")",
-                    "_outparam_" .. i),
+                    outparam_exprs[i]),
             }))
         end
         table.insert(stats, render([[
@@ -345,7 +359,7 @@ function genluaentry(tlcontext, titan_name, titan_entry, typ, loc,
                 _firstret++;
             ]], {
                 SETSLOT = coder._box_erased(tlcontext, typ.rettypes[i],
-                    "s2v(_firstret)", "_outparam_" .. i)
+                    "s2v(_firstret)", outparam_exprs[i])
             }))
         end
     end

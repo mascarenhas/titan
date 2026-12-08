@@ -322,8 +322,10 @@ static inline void *lmacro_unconst(const void *p) { return (void *)p; }
 TITAN_RUNTIME_FUNC void titan_scope_publish(lua_State *L, Udata *mod,
     titan_scope *place, const void *owner, ptrdiff_t slot);
 /* Retract the publication named by `token`, which the publishing statement
-** read right after publishing. Idempotent; never raises. */
-TITAN_RUNTIME_FUNC void titan_scope_retract(lua_State *L, titan_scope_token token);
+** read right after publishing, and clear `place->token` when `place` still
+** names that publication. Idempotent; never raises. */
+TITAN_RUNTIME_FUNC void titan_scope_retract(lua_State *L, titan_scope *place,
+    titan_scope_token token);
 /* Called once per Lua state by its stack switcher (titan.coroutine 0.6.5 and
 ** newer) with its `struct mco_runtime`: opens the state's scope domain,
 ** records where the running coroutine is found, and declares the switcher's
@@ -340,15 +342,24 @@ TITAN_RUNTIME_FUNC int titan_scope_yield_pinned(lua_State *L, const void *tag);
 ** callback thread of an active adoption, then (transitively) the publishing
 ** thread. Never raises. */
 TITAN_RUNTIME_FUNC lua_State *titan_adopt_root(lua_State *L);
-/* Fault injection for tests: the next `count` adoptions of a live token of
-** L's state are refused. Raises like a publication if the state's domain
-** cannot be opened. */
+/* Fault injection for validation builds: production builds (-O3 / __OPTIMIZE__)
+** fold the hot-path check to 0 and do not ship test fault injection. */
+#if !defined(__OPTIMIZE__)
 TITAN_RUNTIME_FUNC void titan_scope_test_refuse(lua_State *L, int count);
-/* Fault injection for tests: the next `count` deliveries of a native
-** completion that consult titan_scope_test_take_fault fault right after
-** consuming it. Never raises once the domain exists. */
 TITAN_RUNTIME_FUNC void titan_scope_test_fault(lua_State *L, int count);
 TITAN_RUNTIME_FUNC int titan_scope_test_take_fault(lua_State *L);
+#else
+static inline void titan_scope_test_refuse(lua_State *L, int count) {
+  (void)L; (void)count;
+}
+static inline void titan_scope_test_fault(lua_State *L, int count) {
+  (void)L; (void)count;
+}
+static inline int titan_scope_test_take_fault(lua_State *L) {
+  (void)L;
+  return 0;
+}
+#endif
 
 /* A synchronous C callback on the browser target runs below a JavaScript frame
 ** that cannot suspend, so coroutine and async code must not switch stacks

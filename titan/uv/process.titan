@@ -83,6 +83,7 @@ local foreign function process_dispatch(control: *titan_uv_loop_control,
     committed = 1
     if callback ~= nil then callback(owner, exit_status as integer, term_signal as integer) end
     delivered = 1
+    finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_TERMINAL, registration)
   catch
     const failed: value = loop_raw
     dispatch_failed(failed, error, traceback)
@@ -117,7 +118,8 @@ local foreign function process_close_dispatch(control: *titan_uv_loop_control,
     committed = 1
     if callback ~= nil then callback(view as handle_t) end
     delivered = 1
-    if owner.nodes.released ~= 0 and owner.nodes.queued == 0 then loop.handles[owner] = nil end
+    finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_CLOSE, registration)
+    finish_root(loop, holder, owner.nodes)
   catch
     const failed: value = loop_raw
     dispatch_failed(failed, error, traceback)

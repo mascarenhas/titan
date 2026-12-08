@@ -71,3 +71,35 @@ function test_refused_completion_resolves_its_wait_with_the_real_result(
   test.assert(delivered == 1, "a refused completion was delivered " .. delivered .. " times")
   test.assert(outcome == "success 0", "the wait did not get the real result: " .. outcome)
 end
+
+-- P0B-C5: TCP handle close failure inside an async cleanup wait settles the
+-- wait via native_undelivered instead of stranding the Task.
+function test_tcp_close_fault_settles_async_wait(context: test.Context)
+  context:log("BEGIN expected TCP close fault diagnostics")
+  const task = async.run<|value, value|>(function (): value
+    const tcp = settlement_uv.tcp_t()
+    const status = settlement_uv.tcp_init(async.current_loop(), tcp)
+    if status < 0 then raise "tcp_init failed" end
+    case async.await_with<|nil, nil, value|>(nil,
+        function (completion: async.Completion<|nil, nil, value|>,
+                  number: integer): settlement_uv.req_t?
+      settlement_uv.close(tcp:as_handle_t(), function (_: settlement_uv.handle_t)
+        raise "tcp close callback failed"
+      end)
+      return nil
+    end)
+    when success() then return "resolved"
+    when error() then return "rejected"
+    end
+  end)
+  local loop_error: value = nil
+  do async.loop()
+  catch
+    loop_error = error
+  end
+  context:log("END expected TCP close fault diagnostics")
+  local failed, failure? = task:status():has_failed()
+  test.assert(failed and failure ~= nil,
+              "a TCP close callback failure did not settle its waiting Task")
+  test.assert(loop_error ~= nil, "the Runtime did not report the TCP close failure")
+end

@@ -2020,8 +2020,8 @@ function coder._inline_cleanup_return(ctx, node)
     ctx.used_entry_restore = true
     table.insert(cstats, restore_entry_errorjmp())
     for i = 2, #ctx.rettypes do
-        table.insert(cstats,
-            "*_outparam_" .. i .. " = " .. assert(fixednames[i]) .. ";")
+        table.insert(cstats, coder._write_outparam(
+            ctx.rettypes[i], "_outparam_" .. i, assert(fixednames[i])))
     end
     table.insert(cstats, "L->top.p = _base;")
     table.insert(cstats, "return " .. assert(fixednames[1]) .. ";")
@@ -2078,8 +2078,8 @@ function coder._codereturn(ctx, node)
     -- results only after every lexical expression has executed, but before the
     -- final native return; no allocation occurs during this handoff.
     for i = 2, #ctx.rettypes do
-        table.insert(cstats,
-            "*_outparam_" .. i .. " = " .. assert(fixednames[i]) .. ";")
+        table.insert(cstats, coder._write_outparam(
+            ctx.rettypes[i], "_outparam_" .. i, assert(fixednames[i])))
     end
     table.insert(cstats, restore)
     table.insert(cstats, "L->top.p = _base;")
@@ -3619,7 +3619,8 @@ function codestat_dispatch(ctx, node)
         return coder._codepublish(ctx, node)
     elseif tag == "Ast.StatScopeOp" then
         assert(node.op == "retract", "unknown state scope operation")
-        return "titan_scope_retract(L, " .. node.publish._scope_token_cvar .. ");"
+        return "titan_scope_retract(L, " .. node.publish._scope_place_cvar ..
+            ", " .. node.publish._scope_token_cvar .. ");"
     else
         error("invalid node tag " .. tag)
     end
@@ -3657,6 +3658,7 @@ function coder._codepublish(ctx, node)
     ctx.scope_id = (ctx.scope_id or 0) + 1
     local id = ctx.scope_id
     local sstats, sexp = codeexp(ctx, node.scope)
+    node._scope_place_cvar = "_scope_" .. id
     node._scope_token_cvar = "_scope_tok_" .. id
     local trycode = codestat(ctx, node._try)
     assert(ctx.depth >= g + 2, "state scope slots were released early")
@@ -3664,7 +3666,7 @@ function coder._codepublish(ctx, node)
     return render([[
         {
             $SSTATS
-            titan_scope *_scope_$ID = (titan_scope *)($SEXP);
+            titan_scope * const _scope_$ID = (titan_scope *)($SEXP);
             titan_scope_publish(L, _mod, _scope_$ID, $ANCHOR,
                 savestack(L, $SLOT));
             _base = restorestack(L, _base_off);

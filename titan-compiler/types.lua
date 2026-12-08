@@ -871,6 +871,51 @@ function types.c_type_qualifiers(t)
     return out
 end
 
+function types.has_const_c_qualifier(t)
+    for _, qual in ipairs(types.c_type_qualifiers(t)) do
+        if qual == "const" then return true end
+    end
+    return false
+end
+
+local function c_type_unassignable_member(t, seen)
+    if not t then return false end
+    if types.has_const_c_qualifier(t) then return true end
+    local rtyp = types.resolve_c_typedef(t)
+    if not rtyp then return false end
+    if rtyp._tag == "Type.CStruct" or rtyp._tag == "Type.CUnion" then
+        return types.is_unassignable_c_aggregate(t, seen)
+    elseif rtyp._tag == "Type.CArray" then
+        return c_type_unassignable_member(rtyp.elem, seen)
+    end
+    return false
+end
+
+-- A complete C struct or union cannot be assigned after declaration in C99 if
+-- it has a flexible array member, is itself const-qualified through a typedef,
+-- or recursively contains a const-qualified field or array element.
+function types.is_unassignable_c_aggregate(t, seen)
+    if not t then return false end
+    local rtyp = types.resolve_c_typedef(t)
+    if not rtyp or (rtyp._tag ~= "Type.CStruct" and rtyp._tag ~= "Type.CUnion") then
+        return false
+    end
+    if types.has_const_c_qualifier(t) then return true end
+    seen = seen or {}
+    if seen[rtyp] then return false end
+    seen[rtyp] = true
+    if (rtyp._tag == "Type.CStruct" and rtyp.has_fam)
+       or rtyp.has_const_member then
+        return true
+    end
+    for _, field in ipairs(rtyp.fields or {}) do
+        if c_type_unassignable_member(field.type, seen) then
+            return true
+        end
+    end
+    return false
+end
+
 function types.c_pointer_pointee_qualifiers(t)
     t = types.resolve_c_typedef(t)
     if not t or t._tag ~= "Type.CPointer" then return {} end

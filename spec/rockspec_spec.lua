@@ -2474,7 +2474,7 @@ inspect-lua-sdk:
         local incomplete = workspace .. "/prefix"
         copy_tree(PREFIX .. "/src/lua-5.5.1",
             incomplete .. "/src/lua-5.5.1")
-        for _, source in ipairs({ "titan.c", "titan.h", "transfer.h", "titan/ffi.h" }) do
+        for _, source in ipairs({ "titan.c", "titan.h", "transfer.h", "titan/ffi.h", "titan/scope.h" }) do
             copy_tree("titan-runtime/" .. source,
                 workspace .. "/titan-runtime/" .. source)
         end

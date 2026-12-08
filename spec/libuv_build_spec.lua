@@ -99,7 +99,7 @@ local STDLIB_STATIC_ARCHIVE = "titan.a"
 -- callbacks and walk visits adopt it directly.
 local UV_FOREIGN_CALLBACKS = {
     { name = "getaddrinfo_callback", source = "titan/uv/dns.titan", record = "getaddrinfo_t",
-      slot = "TITAN_UV_SLOT_TERMINAL", dispatch = "getaddrinfo_dispatch" },
+      slot = "TITAN_UV_SLOT_TERMINAL", dispatch = "getaddrinfo_dispatch", tagged = true },
     { name = "getnameinfo_callback", source = "titan/uv/dns.titan", record = "getnameinfo_t",
       slot = "TITAN_UV_SLOT_TERMINAL", dispatch = "getnameinfo_dispatch" },
     { name = "process_callback", source = "titan/uv/process.titan", record = "process_t",
@@ -143,7 +143,7 @@ local UV_FOREIGN_CALLBACKS = {
     { name = "timer_close_callback", source = "titan/uv/uv.native.titan", record = "timer_t",
       slot = "TITAN_UV_SLOT_CLOSE", dispatch = "timer_close_dispatch" },
     { name = "fs_callback", source = "titan/uv/uv.native.titan", record = "fs_t",
-      slot = "TITAN_UV_SLOT_TERMINAL", dispatch = "fs_dispatch" },
+      slot = "TITAN_UV_SLOT_TERMINAL", dispatch = "fs_dispatch", tagged = true },
     { name = "work_after_callback", source = "titan/uv/uv.native.titan", record = "work_t",
       slot = "TITAN_UV_SLOT_TERMINAL", dispatch = "work_dispatch" },
     { name = "walk_callback", source = "titan/uv/uv.native.titan", walk = true },
@@ -2660,7 +2660,9 @@ int main(void) {
                     expected[#expected + 1] = callback.dispatch
                     assert.truthy(body:find('ffi.titan_record_field(raw as *Udata, "' ..
                         callback.record .. '", "nodes")', 1, true), body)
-                    assert_ordered(body, "ffi.titan_uv_deliver(", "ffi." .. callback.slot,
+                    local deliver_call = callback.tagged and "ffi.titan_uv_deliver_tagged("
+                        or "ffi.titan_uv_deliver("
+                    assert_ordered(body, deliver_call, "ffi." .. callback.slot,
                         callback.dispatch)
                     local dispatch = foreign_body(source, callback.dispatch)
                     assert_ordered(dispatch, "in control.active_token do", "started = 1",

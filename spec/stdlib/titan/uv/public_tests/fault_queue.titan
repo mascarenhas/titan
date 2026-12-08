@@ -94,3 +94,151 @@ function test_queued_exit_and_close_of_one_process_are_both_delivered(_context: 
   test.assert(order == "check;exit 7;close;", "process deliveries were: " .. order)
   finish_loop(loop)
 end
+
+-- P0B-C10: cross-loop handle reinitialization inside close callback drops the
+-- old loop's root cleanly once the close delivery completes.
+function test_handle_reinit_on_other_loop_drops_old_loop_root(_context: test.Context)
+  const first = new_loop()
+  const second = new_loop()
+  const handle = uv.tcp_t()
+  success(uv.tcp_init(first, handle))
+  local moved = false
+  uv.close(handle:as_handle_t(), function (_: uv.handle_t)
+    success(uv.tcp_init(second, handle))
+    moved = true
+  end)
+  success(uv.run(first))
+  test.assert(moved, "close callback did not reinitialize handle on second loop")
+  -- First loop must now close cleanly (no leaked handle root -> no EBUSY).
+  finish_loop(first)
+  uv.close(handle:as_handle_t())
+  success(uv.run(second))
+  finish_loop(second)
+end
+
+-- P0B-C8: uv.run(ONCE) and uv.loop_alive see queued fault-queue deliveries
+-- before entering native uv_run (never blocking indefinitely when no native
+-- handles remain active).
+function test_once_run_and_loop_alive_sweep_queued_deliveries(_context: test.Context)
+  const loop = new_loop()
+  const timer = uv.timer_t()
+  success(uv.timer_init(loop, timer))
+  local ticks = 0
+  success(uv.timer_start(timer, function (owner: uv.timer_t)
+    ticks = ticks + 1
+    uv.close(owner:as_handle_t())
+  end, 0, 0))
+  -- Refuse the tick during native uv_run AND the immediate sweep inside the
+  -- first NOWAIT call so the node stays queued when run returns.
+  refuse_adoptions(2)
+  expect_error(function () uv.run(loop, uv.run_mode.nowait()) end, "uv callback could not enter its Lua state")
+  refuse_adoptions(0)
+  test.assert(ticks == 0, "tick ran despite double refusal")
+  test.assert(uv.loop_alive(loop), "loop_alive must report true while fault queue is nonempty")
+  -- ONCE sweeps the queued tick first without blocking in native uv_run.
+  uv.run(loop, uv.run_mode.once())
+  test.assert(ticks == 1, "ONCE did not sweep queued tick: " .. ticks)
+  -- Drive the close callback scheduled by the swept tick.
+  success(uv.run(loop))
+  finish_loop(loop)
+end
+
+-- P0B-C6 + P0B-C5: per-slot consumed bindings let a process exit fault and a
+-- handle close fault on the same owner settle BOTH distinct waits cleanly.
+local record RecordingSettlement
+  seen: {string}
+end
+
+function RecordingSettlement:native_undelivered(number: integer, _err: value, _trace: string)
+  self.seen[#self.seen + 1] = "slot-" .. number
+end
+
+function test_process_exit_and_close_faults_settle_both_bindings(_context: test.Context)
+  if common.is_windows() then test.skip("capability: POSIX shell child") end
+  const loop = new_loop()
+  const process = uv.process_t()
+  const watcher = uv.check_t()
+  success(uv.check_init(loop, watcher))
+  const rec = RecordingSettlement({})
+  const settlement = rec as uv.Settlement
+  const options = uv.process_options_t("/bin/sh", {"sh", "-c", "exit 3"})
+  options.exit_cb = function (_: uv.process_t, _status: integer, _signal: integer)
+    raise "exit fault"
+  end
+  const s1?, n1 = uv.swap_accepting(settlement, 101)
+  const spawned = uv.spawn(loop, process, options)
+  uv.set_accepting(s1, n1)
+  success(spawned)
+  success(uv.check_start(watcher, function (handle: uv.check_t)
+    const child = process:as_handle_t()
+    if not uv.is_active(child) and not uv.is_closing(child) then
+      const s2?, n2 = uv.swap_accepting(settlement, 202)
+      uv.close(child, function (_: uv.handle_t)
+        raise "close fault"
+      end)
+      uv.set_accepting(s2, n2)
+      uv.close(handle:as_handle_t())
+    end
+  end))
+  -- First run latches exit fault and settles exit binding (101).
+  expect_error(function () uv.run(loop) end, "exit fault")
+  -- Second run drives check -> close -> close fault and settles close binding (202).
+  if uv.loop_alive(loop) then
+    expect_error(function () uv.run(loop) end, "close fault")
+  end
+  while uv.loop_alive(loop) do uv.run(loop) end
+  local saw_exit = false
+  local saw_close = false
+  for i = 1, #rec.seen do
+    if rec.seen[i] == "slot-101" then saw_exit = true end
+    if rec.seen[i] == "slot-202" then saw_close = true end
+  end
+  test.assert(saw_exit and saw_close,
+              "expected both exit (101) and close (202) settlements, got " .. #rec.seen)
+  finish_loop(loop)
+end
+
+-- P0B-C5: TCP handle close binds accepting settlement and settles on close fault.
+function test_tcp_close_fault_settles_bound_wait(_context: test.Context)
+  const loop = new_loop()
+  const tcp = uv.tcp_t()
+  success(uv.tcp_init(loop, tcp))
+  const rec = RecordingSettlement({})
+  const s?, n = uv.swap_accepting(rec as uv.Settlement, 303)
+  uv.close(tcp:as_handle_t(), function (_: uv.handle_t)
+    raise "tcp close boom"
+  end)
+  uv.set_accepting(s, n)
+  expect_error(function () uv.run(loop) end, "tcp close boom")
+  test.assert(#rec.seen == 1 and rec.seen[1] == "slot-303",
+              "TCP close fault did not settle bound wait")
+  finish_loop(loop)
+end
+
+-- P0B-C11: successful delivery clears consumed binding so retired settlements
+-- are not retained on reusable owners.
+local function start_bound_timer(timer: uv.timer_t, weak_ref: {value: value})
+  const rec = RecordingSettlement({})
+  weak_ref["s"] = rec
+  const s?, n = uv.swap_accepting(rec as uv.Settlement, 404)
+  success(uv.timer_start(timer, function (owner: uv.timer_t)
+    uv.timer_stop(owner)
+  end, 0, 0))
+  uv.set_accepting(s, n)
+end
+
+function test_successful_delivery_does_not_retain_settlement(_context: test.Context)
+  const loop = new_loop()
+  const timer = uv.timer_t()
+  success(uv.timer_init(loop, timer))
+  const weak_ref: {value: value} = {}
+  gc.weak(weak_ref)
+  start_bound_timer(timer, weak_ref)
+  success(uv.run(loop))
+  collect()
+  test.assert(weak_ref["s"] == nil,
+              "retired settlement remained retained on timer_t after successful delivery")
+  uv.close(timer:as_handle_t())
+  success(uv.run(loop))
+  finish_loop(loop)
+end

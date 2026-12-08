@@ -168,6 +168,55 @@ function run(): string
 end
 ]]
 
+-- Immediate lambdas, first-class function values (codevaluecall), and plural
+-- fixed results (out-parameters) returning unassignable C aggregates.
+local CALLABLES_AND_PLURAL = [[
+foreign import "%s"
+
+local trace = ""
+
+local function note(s: string)
+  trace = trace .. s
+end
+
+local function single_pair(a: integer): foreign cpair
+  defer note("s")
+  return ffi.cpair_make(a as foreign int, 5)
+end
+
+local function plural_pairs(a: integer, b: integer): (integer, foreign cpair, foreign cpair)
+  defer note("p")
+  return a + b, ffi.cpair_make(a as foreign int, 1), ffi.cpair_make(b as foreign int, 2)
+end
+
+local function plural_direct(a: integer): (foreign cpair, foreign cpair)
+  return ffi.cpair_make(a as foreign int, 3), ffi.cpair_make((a + 1) as foreign int, 4)
+end
+
+function run(): string
+  trace = ""
+  -- 1. Immediate lambda returning an unassignable C struct (declines inlining).
+  const imm = (function (k: integer): foreign cpair
+    defer note("i")
+    return ffi.cpair_make(k as foreign int, 9)
+  end)(2)
+  -- 2. First-class function value call (codevaluecall).
+  const fn: function (integer): foreign cpair = single_pair
+  const vc = fn(3)
+  -- 3. Plural fixed results with and without defer, static and via value call.
+  const sum, p1, p2 = plural_pairs(4, 6)
+  const d1, d2 = plural_direct(7)
+  const pfn: function (integer, integer): (integer, foreign cpair, foreign cpair) = plural_pairs
+  const sum2, vp1, vp2 = pfn(1, 2)
+  return trace .. "|" ..
+    (ffi.cpair_value(imm) as integer) .. "," ..
+    (ffi.cpair_value(vc) as integer) .. "," ..
+    sum .. "," .. (ffi.cpair_value(p1) as integer) .. "," .. (ffi.cpair_value(p2) as integer) .. "," ..
+    (ffi.cpair_value(d1) as integer) .. "," .. (ffi.cpair_value(d2) as integer) .. "," ..
+    sum2 .. "," .. (ffi.cpair_value(vp1) as integer) .. "," .. (ffi.cpair_value(vp2) as integer)
+end
+]]
+
 describe("unassignable C results through pending cleanup", function()
     after_each(cleanup)
 
@@ -201,6 +250,17 @@ describe("unassignable C results through pending cleanup", function()
                     h.run_coder(ADOPTED:format(header), [[
                         local got = test.run()
                         assert(got == "bd|12,34,56,88", got)
+                    ]])
+                end)
+            end)
+        end)
+
+        it("supports immediate lambdas, value calls, and plural unassignable results at " .. optimization, function()
+            with_header(function(header)
+                h.with_extra_cflags({ optimization }, function()
+                    h.run_coder(CALLABLES_AND_PLURAL:format(header), [[
+                        local got = test.run()
+                        assert(got == "ispp|29,35,10,41,62,73,84,3,11,22", got)
                     ]])
                 end)
             end)

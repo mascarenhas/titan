@@ -896,6 +896,9 @@ local function fatal(wait: Wait, error: value, trace: string)
     cancel_shutdown_tasks(runtime, task)
     return
   end
+  -- Fail the runtime first (may allocate async.Error) while the wait is still
+  -- WAIT_PENDING so a failure here leaves native_undelivered retryable.
+  fail_runtime(runtime, error, trace)
   -- Its native completion has already been consumed. Retire the exact old
   -- capability before cancellation or lexical cleanup can create a new wait.
   wait.phase = WAIT_RETIRED
@@ -903,8 +906,7 @@ local function fatal(wait: Wait, error: value, trace: string)
   task.wait = nil
   clear_suspension(task)
   release_completion(wait)
-  fail_runtime(runtime, error, trace)
-  cancel_shutdown_tasks(runtime, task)
+  do cancel_shutdown_tasks(runtime, task) catch end
   do advance_task(task, true, error)
   catch
     -- The original callback failure remains authoritative. If advancement
@@ -999,11 +1001,10 @@ local function advance_task(task: Task, failed: boolean, payload: value)
           local registration_failed = false
           do
             const start = wait.register
-            begin_registration(wait)
+            const saved_settlement?, saved_number = begin_registration(wait)
+            defer end_registration(saved_settlement, saved_number)
             request = start(wait, wait.epoch)
-            end_registration()
           catch
-            end_registration()
             wait.phase = WAIT_RETIRED
             task.phase = TASK_RUNNING
             task.state = nil

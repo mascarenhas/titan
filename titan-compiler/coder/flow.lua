@@ -52,6 +52,9 @@ end
 function coder._immediate_function(node)
     if node and node._tag == "Ast.ExpCall"
        and node.exp._tag == "Ast.ExpFunction" then
+        -- Unassignable C aggregate results (const members / FAM) cannot use
+        -- inline destination assignment; route through ordinary value call.
+        if node.exp._unassignable_result then return nil end
         return node.exp
     end
 end
@@ -1103,6 +1106,41 @@ function newtmp(ctx --[[:table]], typ --[[:table]], isgc --[[:boolean]],
             INIT = initializer or initval(typ)
         }), tmpname
     end
+end
+
+-- Uninitialized C99 raw-storage union for an unassignable C struct/union
+-- temporary (e.g., const members). Writing through `.raw` via memcpy or passing
+-- `&.val` as an out-parameter avoids C99 assignment errors and const-member UB.
+function coder._new_unassignable_tmp(ctx, typ)
+    local tmp = ctx.tmp or 1
+    ctx.tmp = tmp + 1
+    local box = "_utmp_" .. tmp
+    local tmptype = (types.is_direct_c(typ) and
+        cdeclarator.adjust_parameter_type(typ)) or typ
+    local decl = render("union { $FIELD; unsigned char raw[sizeof($CTYPE)]; } $BOX;", {
+        FIELD = cvardecl(ctx, tmptype, "val"),
+        CTYPE = ctype(tmptype),
+        BOX = box,
+    })
+    return decl, box .. ".val", box .. ".raw"
+end
+
+function coder._copy_unassignable(ctx, typ, dst_raw, src_expr)
+    local tmptype = (types.is_direct_c(typ) and
+        cdeclarator.adjust_parameter_type(typ)) or typ
+    return render("{ const $DECL = ($SRC); memcpy($RAW, &_ua_src, sizeof(_ua_src)); }", {
+        DECL = cvardecl(ctx, tmptype, "_ua_src"),
+        SRC = src_expr,
+        RAW = dst_raw,
+    })
+end
+
+function coder._write_outparam(typ, outparam, value_expr)
+    if types.is_unassignable_c_aggregate(typ) then
+        return "memcpy((void *)(uintptr_t)" .. outparam .. ", (const void *)&(" ..
+            value_expr .. "), sizeof(*" .. outparam .. "));"
+    end
+    return "*" .. outparam .. " = " .. value_expr .. ";"
 end
 
 -- Evaluate already-generated expression code now, exactly once, and keep its

@@ -42,10 +42,11 @@ local function cancel_request(request: Request)
 end
 
 -- Browser registrations settle through their own host requests.
-local function begin_registration(_: Wait)
+local function begin_registration(_: Wait): (integer?, integer)
+  return nil, 0
 end
 
-local function end_registration()
+local function end_registration(_saved: integer?, _number: integer)
 end
 
 local function new_native_hook(_: Wait): value

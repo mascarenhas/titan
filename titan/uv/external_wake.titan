@@ -382,16 +382,8 @@ function external_wake_t.new(): external_wake_t
     const callback? = owner.callback
     if callback ~= nil then callback(owner) end
   end
-  handle.close_handler = function (closed: async_t, loop: loop_t)
+  handle.close_cleanup = function (_: async_t)
     external_wake_finalize(owner)
-    async_closed(closed, loop)
-  catch
-    if loop.failure_count == 0 then
-      loop.failure_error = error
-      loop.failure_trace = traceback
-    end
-    loop.failure_count = loop.failure_count + 1
-    ffi.uv_stop(loop.native)
   end
   -- Register before native acquisition, including the rooted-owner lua_close
   -- case. Finalization only detaches native data; it never drives a loop.

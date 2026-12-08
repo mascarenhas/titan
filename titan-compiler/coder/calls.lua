@@ -2137,12 +2137,18 @@ function codevaluecall(ctx, node)
     -- 3. The fast native branch must satisfy the complete fixed ABI, while the
     -- generic VM branch produces only this consumer's visible projection. Keep
     -- those storage domains separate and converge into visible holders.
-    local abinames = {}
+    local abinames, abiraws = {}, {}
     for i = 1, abi_nresults do
         local rtype = node._types[i]
-        local rdecl, rname = newtmp(ctx, rtype)
-        table.insert(stats, rdecl)
-        abinames[i] = rname
+        if types.is_unassignable_c_aggregate(rtype) then
+            local rdecl, rname, rraw = coder._new_unassignable_tmp(ctx, rtype)
+            table.insert(stats, rdecl)
+            abinames[i], abiraws[i] = rname, rraw
+        else
+            local rdecl, rname = newtmp(ctx, rtype)
+            table.insert(stats, rdecl)
+            abinames[i] = rname
+        end
     end
     local sources = node._result_sources or {}
     local abi_refcount = {}
@@ -2153,7 +2159,7 @@ function codevaluecall(ctx, node)
         end
     end
     local abi_reused = {}
-    local visnames, visslots = {}, {}
+    local visnames, visraws, visslots = {}, {}, {}
     for i, rtype in ipairs(visible_types) do
         local source = sources[i] or { kind = "fixed", index = i }
         if source.kind == "fixed"
@@ -2161,7 +2167,12 @@ function codevaluecall(ctx, node)
            and abinames[source.index]
            and types.equals(rtype, node._types[source.index]) then
             visnames[i] = abinames[source.index]
+            visraws[i] = abiraws[source.index]
             abi_reused[source.index] = true
+        elseif types.is_unassignable_c_aggregate(rtype) then
+            local rdecl, rname, rraw = coder._new_unassignable_tmp(ctx, rtype)
+            table.insert(stats, rdecl)
+            visnames[i], visraws[i] = rname, rraw
         else
             local rdecl, rname = newtmp(ctx, rtype)
             table.insert(stats, rdecl)
@@ -2210,9 +2221,14 @@ function codevaluecall(ctx, node)
         table.insert(fastargs, "&" .. abinames[i])
     end
     local flexrun = coder._flex_call_buffer(ctx, node, ftype, stats, fastargs)
-    local fastcall = "_vc_fp(" .. table.concat(fastargs, ", ") .. ");"
+    local fastcall_expr = "_vc_fp(" .. table.concat(fastargs, ", ") .. ")"
+    local fastcall = fastcall_expr .. ";"
     if abi_nresults > 0 then
-        fastcall = abinames[1] .. " = " .. fastcall
+        if abiraws[1] then
+            fastcall = coder._copy_unassignable(ctx, node._types[1], abiraws[1], fastcall_expr)
+        else
+            fastcall = abinames[1] .. " = " .. fastcall
+        end
     end
 
     local fastprojections = {}
@@ -2221,7 +2237,12 @@ function codevaluecall(ctx, node)
         if source.kind == "fixed" then
             local abiname = assert(abinames[source.index])
             if name ~= abiname then
-                table.insert(fastprojections, name .. " = " .. abiname .. ";")
+                if visraws[i] then
+                    table.insert(fastprojections,
+                        "memcpy(" .. visraws[i] .. ", (const void *)&(" .. abiname .. "), sizeof(" .. abiname .. "));")
+                else
+                    table.insert(fastprojections, name .. " = " .. abiname .. ";")
+                end
             end
         else
             assert(source.kind == "flex" and flexrun)
@@ -2268,7 +2289,8 @@ function codevaluecall(ctx, node)
                 "generic call lacks checker dynamic result plans") or {}
         local ok_plans = true
         for i = 1, nresults do
-            if strict_plans[i] == nil or lua_plans[i] == nil then
+            if strict_plans[i] == nil or lua_plans[i] == nil
+               or types.is_unassignable_c_aggregate(visible_types[i]) then
                 ok_plans = false
                 break
             end
@@ -3001,15 +3023,24 @@ local function lower_call(ctx, node)
     local abinames = {}
     -- A C struct or union first result is declared with the call as its
     -- initializer: its members may be const, which rules out an assignment.
+    -- Unassignable plural results (i >= 2) use an uninitialized C99 union box.
     local first_result_decl
     for i, typ in ipairs(node._types) do
-        local decl, name = newtmp(ctx, typ)
         local resolved = types.resolve_c_typedef(typ)
+        local name
         if i == 1 and resolved and (resolved._tag == "Type.CStruct"
                                     or resolved._tag == "Type.CUnion") then
+            local _, tmpname = newtmp(ctx, typ)
+            name = tmpname
             first_result_decl = cvardecl(ctx, typ, name)
-        else
+        elseif i >= 2 and types.is_unassignable_c_aggregate(typ) then
+            local decl, tmpname = coder._new_unassignable_tmp(ctx, typ)
             table.insert(castats, decl)
+            name = tmpname
+        else
+            local decl, tmpname = newtmp(ctx, typ)
+            table.insert(castats, decl)
+            name = tmpname
         end
         abinames[i] = name
         if i >= 2 then table.insert(caexps, "&" .. name) end
@@ -3026,28 +3057,37 @@ local function lower_call(ctx, node)
             abi_refcount[source.index] = (abi_refcount[source.index] or 0) + 1
         end
     end
-    local visnames, visslots, projections = {}, {}, {}
+    local visnames, visraws, visslots, projections = {}, {}, {}, {}
     for i, typ in ipairs(visible) do
         local source = sources[i] or { kind = "fixed", index = i }
-        local name
+        local name, raw
         if source.kind == "fixed"
            and abi_refcount[source.index] == 1
            and abinames[source.index]
            and types.equals(typ, node._types[source.index]) then
             name = abinames[source.index]
+        elseif types.is_unassignable_c_aggregate(typ) then
+            local decl
+            decl, name, raw = coder._new_unassignable_tmp(ctx, typ)
+            table.insert(castats, decl)
         else
             local decl
             decl, name = newtmp(ctx, typ)
             table.insert(castats, decl)
         end
-        visnames[i] = name
+        visnames[i], visraws[i] = name, raw
         if types.is_gc(typ) then
             visslots[i] = slotat(reserveslot(ctx))
         end
         if source.kind == "fixed" then
             local abiname = assert(abinames[source.index])
             if name ~= abiname then
-                table.insert(projections, name .. " = " .. abiname .. ";")
+                if raw then
+                    table.insert(projections,
+                        "memcpy(" .. raw .. ", (const void *)&(" .. abiname .. "), sizeof(" .. abiname .. "));")
+                else
+                    table.insert(projections, name .. " = " .. abiname .. ";")
+                end
             end
         else
             assert(source.kind == "flex" and flexrun)

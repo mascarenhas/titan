@@ -320,7 +320,9 @@ describe("state scopes", function()
         local out = run({ exe })
         os.remove(exe)
         for _, name in ipairs({ "first-callback", "extendci-refusal",
-                "close-hook", "popped-entry", "foreign-thread" }) do
+                "close-hook", "popped-entry", "foreign-thread",
+                "reentrant-domain-open", "nested-same-token", "null-scope",
+                "self-close", "hook-isolation" }) do
             assert.match("ok " .. name .. "\n", out, 1, true)
         end
     end)
@@ -352,9 +354,33 @@ describe("state scopes", function()
         end)
 
         it("rejects a non-scope operand of a publishing block", function()
-            assert.match("needs a 'titan_scope' local or record field", check_errors([[
+            assert.match("needs a mutable 'titan_scope' local or record field", check_errors([[
                 function g(): integer
                   in 3 do
+                  end
+                  return 0
+                end
+            ]]), 1, true)
+        end)
+
+        it("rejects raw pointer, const pointer, and temporary operands of a publishing block", function()
+            assert.match("needs a mutable 'titan_scope' local or record field", check_errors([[
+                local function g(p: foreign *titan_scope): integer
+                  in p do
+                  end
+                  return 0
+                end
+            ]]), 1, true)
+            assert.match("needs a mutable 'titan_scope' local or record field", check_errors([[
+                local function g(p: foreign const *titan_scope): integer
+                  in p do
+                  end
+                  return 0
+                end
+            ]]), 1, true)
+            assert.match("needs a mutable 'titan_scope' local or record field", check_errors([[
+                function g(): integer
+                  in foreign titan_scope.new() do
                   end
                   return 0
                 end
@@ -373,16 +399,38 @@ describe("state scopes with a pinned 0.6.4 titan.coroutine", function()
         error("TITAN_REQUIRE_PINNED_SDK=1 but TITAN_PINNED_064_ROOT is not set", 0)
     end
     local test = skip and pending or it
-    test("refuses to publish after the old coroutine module loaded", function()
+    test("refuses to publish or adopt when the old coroutine module loads in either order", function()
         local directory = temporary.name("")
         assert(lfs.mkdir(directory))
         write(directory .. "/scope_mixed.titan", [[
+            local foreign function probe(tok: titan_scope_token): int
+              in tok do
+                return 1
+              catch
+                return -2
+              else
+                return 0
+              end
+              return -1
+            end
+
             function publish(): integer
               local s = foreign titan_scope.new()
               in s do
-                return 1
+                return probe(s.token) as integer
               end
               return 0
+            end
+
+            function publish_then_load(load_old: function (): ()): integer
+              local s = foreign titan_scope.new()
+              in s do
+                local before = probe(s.token) as integer
+                load_old()
+                local after = probe(s.token) as integer
+                return before * 10 + after
+              end
+              return -1
             end
         ]])
         local env = { "env", "-u", "ROCKS_TREE", "-u", "TITANC", "-u", "TITAN_PATH",
@@ -405,16 +453,31 @@ describe("state scopes with a pinned 0.6.4 titan.coroutine", function()
         write(script, [[
             require "titan"
             local which = ...
-            if which == "old" then require "titan.coroutine" end
             local m = require "scope_mixed"
-            print(pcall(m.publish))
+            if which == "old-before" then
+                require "titan.coroutine"
+                print(pcall(m.publish))
+            elseif which == "old-during" then
+                print(pcall(m.publish_then_load, function()
+                    require "titan.coroutine"
+                end))
+            else
+                require "titan.coroutine"
+                print(pcall(m.publish))
+            end
         ]])
-        -- The pinned interpreter loads the pinned support module and stdlib.
-        local old = run(with_env({ "TITAN_ROOT=" .. root,
+        -- Order 1: old 0.6.4 titan.coroutine loaded before publish -> publish raises.
+        local old_before = run(with_env({ "TITAN_ROOT=" .. root,
                 "TITAN_PATH_0_6=" .. directory .. ";;" },
-            { root .. "/bin/lua", script, "old" }))
-        assert.match("false", old, 1, true)
-        assert.match("need titan.coroutine 0.6.5 or newer", old, 1, true)
+            { root .. "/bin/lua", script, "old-before" }))
+        assert.match("false", old_before, 1, true)
+        assert.match("need titan.coroutine 0.6.5 or newer", old_before, 1, true)
+        -- Order 2: publish first, load old 0.6.4 titan.coroutine mid-publication -> adopt refuses.
+        local old_during = run(with_env({ "TITAN_ROOT=" .. root,
+                "TITAN_PATH_0_6=" .. directory .. ";;" },
+            { root .. "/bin/lua", script, "old-during" }))
+        assert.match("true\t10", old_during, 1, true)
+        -- Modern 0.6.5 titan.coroutine -> both publish and adopt succeed.
         local new = run(with_env({ "TITAN_ROOT=" .. tree,
                 "TITAN_PATH_0_6=" .. directory .. ";;" },
             { tree .. "/bin/lua", script, "new" }))

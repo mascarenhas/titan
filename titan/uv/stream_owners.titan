@@ -44,6 +44,7 @@ record tcp_t
   local read_buffer: buf_t?
   local close_callback: (function (handle_t): ())?
   local nodes: foreign titan_uv_owner_nodes
+  local binding: binding_t
   local userdata: value
 end
 
@@ -56,7 +57,7 @@ function tcp_t.new(): tcp_t
   return {native = native, phase = HANDLE_FRESH, loop = nil,
     connection_callback = nil, alloc_callback = nil, read_callback = nil,
     read_buffer = nil, close_callback = nil, userdata = nil,
-    nodes = nodes}
+    nodes = nodes, binding = new_binding()}
 end
 
 --- Return a tagged view of the same concrete owner.
@@ -77,20 +78,7 @@ local function tcp_t:valid(): boolean
   return self.phase == HANDLE_LIVE and ffi.uv_is_closing(self.native as foreign *uv_handle_t) == 0
 end
 
-local function tcp_connection_deliver(owner: tcp_t, loop: loop_t, status: integer)
-  const callback? = owner.connection_callback
-  if callback ~= nil then callback(stream_t.tcp(owner), status) end
-catch
-  if loop.failure_count == 0 then
-    loop.failure_error = error
-    loop.failure_trace = traceback
-  end
-  loop.failure_count = loop.failure_count + 1
-  ffi.uv_stop(loop.native)
-end
-
-local function tcp_alloc_deliver(owner: tcp_t, loop: loop_t,
-                                    suggested_size: integer, output: foreign *uv_buf_t)
+local function tcp_alloc_deliver(owner: tcp_t, suggested_size: integer, output: foreign *uv_buf_t)
   output.base = nil
   output.len = 0
   const callback? = owner.alloc_callback
@@ -99,50 +87,6 @@ local function tcp_alloc_deliver(owner: tcp_t, loop: loop_t,
   if not buffer.writable then raise "read allocation must be writable" end
   owner.read_buffer = buffer
   output[0] = buffer.native[0]
-catch
-  if loop.failure_count == 0 then
-    loop.failure_error = error
-    loop.failure_trace = traceback
-  end
-  loop.failure_count = loop.failure_count + 1
-  ffi.uv_stop(loop.native)
-end
-
-local function tcp_read_deliver(owner: tcp_t, loop: loop_t,
-                                   nread: integer, has_data: boolean)
-  -- Detach the allocation before user code can stop and restart reading.
-  local buffer? = owner.read_buffer
-  owner.read_buffer = nil
-  const callback? = owner.read_callback
-  if not has_data then buffer = nil end
-  if callback ~= nil then callback(stream_t.tcp(owner), nread, buffer) end
-catch
-  if loop.failure_count == 0 then
-    loop.failure_error = error
-    loop.failure_trace = traceback
-  end
-  loop.failure_count = loop.failure_count + 1
-  ffi.uv_stop(loop.native)
-end
-
-local function tcp_closed(owner: tcp_t, loop: loop_t)
-  owner.nodes.released = 1
-  owner.phase = HANDLE_RETIRED
-  -- Keep the original loop observable through close; init replaces it.
-  const callback? = owner.close_callback
-  owner.connection_callback = nil
-  owner.alloc_callback = nil
-  owner.read_callback = nil
-  owner.read_buffer = nil
-  owner.close_callback = nil
-  if callback ~= nil then callback(handle_t.tcp(owner)) end
-catch
-  if loop.failure_count == 0 then
-    loop.failure_error = error
-    loop.failure_trace = traceback
-  end
-  loop.failure_count = loop.failure_count + 1
-  ffi.uv_stop(loop.native)
 end
 
 local foreign function tcp_connection_dispatch(control: *titan_uv_loop_control,
@@ -157,14 +101,19 @@ local foreign function tcp_connection_dispatch(control: *titan_uv_loop_control,
   in control.active_token do
     started = 1
     const holder: value = raw
-    const loop_holder: value = loop_raw
     const owner = holder as tcp_t
-    const loop = loop_holder as loop_t
-    committed = 1
     -- A stopped, restarted or closing handle no longer wants a queued event.
     if registration == owner.nodes.registration[ffi.TITAN_UV_SLOT_EVENT]
         and ffi.uv_is_closing(owner.native as foreign *uv_handle_t) == 0 then
-      tcp_connection_deliver(owner, loop, status as integer)
+      const callback? = owner.connection_callback
+      local view: stream_t? = nil
+      if callback ~= nil then view = stream_t.tcp(owner) end
+      consume(owner.binding, ffi.TITAN_UV_SLOT_EVENT, registration)
+      committed = 1
+      if callback ~= nil then callback(view as stream_t, status as integer) end
+      finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_EVENT, registration)
+    else
+      committed = 1
     end
     delivered = 1
   catch
@@ -198,8 +147,7 @@ local foreign function tcp_alloc_callback(native: *uv_handle_t, suggested_size: 
   in control.active_token do
     started = 1
     const holder: value = raw
-    const loop_holder: value = loop_raw
-    tcp_alloc_deliver(holder as tcp_t, loop_holder as loop_t, suggested_size as integer, output)
+    tcp_alloc_deliver(holder as tcp_t, suggested_size as integer, output)
   catch
     const failed: value = loop_raw
     dispatch_failed(failed, error, traceback)
@@ -225,14 +173,23 @@ local foreign function tcp_read_dispatch(control: *titan_uv_loop_control,
   in control.active_token do
     started = 1
     const holder: value = raw
-    const loop_holder: value = loop_raw
     const owner = holder as tcp_t
-    const loop = loop_holder as loop_t
-    committed = 1
     -- A stopped, restarted or closing handle no longer wants a queued event.
     if registration == owner.nodes.registration[ffi.TITAN_UV_SLOT_EVENT2]
         and ffi.uv_is_closing(owner.native as foreign *uv_handle_t) == 0 then
-      tcp_read_deliver(owner, loop, nread as integer, data ~= nil)
+      const callback? = owner.read_callback
+      local view: stream_t? = nil
+      if callback ~= nil then view = stream_t.tcp(owner) end
+      -- Detach the allocation at commit before user code can stop and restart reading.
+      consume(owner.binding, ffi.TITAN_UV_SLOT_EVENT2, registration)
+      local buffer? = owner.read_buffer
+      owner.read_buffer = nil
+      if data == nil then buffer = nil end
+      committed = 1
+      if callback ~= nil then callback(view as stream_t, nread as integer, buffer) end
+      finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_EVENT2, registration)
+    else
+      committed = 1
     end
     delivered = 1
   catch
@@ -277,9 +234,21 @@ local foreign function tcp_close_dispatch(control: *titan_uv_loop_control,
     const loop_holder: value = loop_raw
     const owner = holder as tcp_t
     const loop = loop_holder as loop_t
+    const callback? = owner.close_callback
+    local view: handle_t? = nil
+    if callback ~= nil then view = handle_t.tcp(owner) end
+    consume(owner.binding, ffi.TITAN_UV_SLOT_CLOSE, registration)
+    owner.nodes.released = 1
+    owner.phase = HANDLE_RETIRED
+    owner.connection_callback = nil
+    owner.alloc_callback = nil
+    owner.read_callback = nil
+    owner.read_buffer = nil
+    owner.close_callback = nil
     committed = 1
-    tcp_closed(owner, loop)
+    if callback ~= nil then callback(view as handle_t) end
     delivered = 1
+    finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_CLOSE, registration)
     finish_root(loop, holder, owner.nodes)
   catch
     const failed: value = loop_raw
@@ -311,6 +280,7 @@ record pipe_t
   local read_buffer: buf_t?
   local close_callback: (function (handle_t): ())?
   local nodes: foreign titan_uv_owner_nodes
+  local binding: binding_t
   local userdata: value
 end
 
@@ -324,7 +294,7 @@ function pipe_t.new(): pipe_t
   return {native = native, phase = HANDLE_FRESH, eligibility = eligibility, loop = nil,
     connection_callback = nil, alloc_callback = nil, read_callback = nil,
     read_buffer = nil, close_callback = nil, userdata = nil,
-    nodes = nodes}
+    nodes = nodes, binding = new_binding()}
 end
 
 --- Return a tagged view of the same concrete owner.
@@ -345,20 +315,7 @@ local function pipe_t:valid(): boolean
   return self.phase == HANDLE_LIVE and ffi.uv_is_closing(self.native as foreign *uv_handle_t) == 0
 end
 
-local function pipe_connection_deliver(owner: pipe_t, loop: loop_t, status: integer)
-  const callback? = owner.connection_callback
-  if callback ~= nil then callback(stream_t.pipe(owner), status) end
-catch
-  if loop.failure_count == 0 then
-    loop.failure_error = error
-    loop.failure_trace = traceback
-  end
-  loop.failure_count = loop.failure_count + 1
-  ffi.uv_stop(loop.native)
-end
-
-local function pipe_alloc_deliver(owner: pipe_t, loop: loop_t,
-                                    suggested_size: integer, output: foreign *uv_buf_t)
+local function pipe_alloc_deliver(owner: pipe_t, suggested_size: integer, output: foreign *uv_buf_t)
   output.base = nil
   output.len = 0
   const callback? = owner.alloc_callback
@@ -367,51 +324,6 @@ local function pipe_alloc_deliver(owner: pipe_t, loop: loop_t,
   if not buffer.writable then raise "read allocation must be writable" end
   owner.read_buffer = buffer
   output[0] = buffer.native[0]
-catch
-  if loop.failure_count == 0 then
-    loop.failure_error = error
-    loop.failure_trace = traceback
-  end
-  loop.failure_count = loop.failure_count + 1
-  ffi.uv_stop(loop.native)
-end
-
-local function pipe_read_deliver(owner: pipe_t, loop: loop_t,
-                                   nread: integer, has_data: boolean)
-  -- Detach the allocation before user code can stop and restart reading.
-  local buffer? = owner.read_buffer
-  owner.read_buffer = nil
-  const callback? = owner.read_callback
-  if not has_data then buffer = nil end
-  if callback ~= nil then callback(stream_t.pipe(owner), nread, buffer) end
-catch
-  if loop.failure_count == 0 then
-    loop.failure_error = error
-    loop.failure_trace = traceback
-  end
-  loop.failure_count = loop.failure_count + 1
-  ffi.uv_stop(loop.native)
-end
-
-local function pipe_closed(owner: pipe_t, loop: loop_t)
-  owner.nodes.released = 1
-  owner.phase = HANDLE_RETIRED
-  owner.eligibility.available = 0
-  -- Keep the original loop observable through close; init replaces it.
-  const callback? = owner.close_callback
-  owner.connection_callback = nil
-  owner.alloc_callback = nil
-  owner.read_callback = nil
-  owner.read_buffer = nil
-  owner.close_callback = nil
-  if callback ~= nil then callback(handle_t.pipe(owner)) end
-catch
-  if loop.failure_count == 0 then
-    loop.failure_error = error
-    loop.failure_trace = traceback
-  end
-  loop.failure_count = loop.failure_count + 1
-  ffi.uv_stop(loop.native)
 end
 
 local foreign function pipe_connection_dispatch(control: *titan_uv_loop_control,
@@ -426,14 +338,19 @@ local foreign function pipe_connection_dispatch(control: *titan_uv_loop_control,
   in control.active_token do
     started = 1
     const holder: value = raw
-    const loop_holder: value = loop_raw
     const owner = holder as pipe_t
-    const loop = loop_holder as loop_t
-    committed = 1
     -- A stopped, restarted or closing handle no longer wants a queued event.
     if registration == owner.nodes.registration[ffi.TITAN_UV_SLOT_EVENT]
         and ffi.uv_is_closing(owner.native as foreign *uv_handle_t) == 0 then
-      pipe_connection_deliver(owner, loop, status as integer)
+      const callback? = owner.connection_callback
+      local view: stream_t? = nil
+      if callback ~= nil then view = stream_t.pipe(owner) end
+      consume(owner.binding, ffi.TITAN_UV_SLOT_EVENT, registration)
+      committed = 1
+      if callback ~= nil then callback(view as stream_t, status as integer) end
+      finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_EVENT, registration)
+    else
+      committed = 1
     end
     delivered = 1
   catch
@@ -467,8 +384,7 @@ local foreign function pipe_alloc_callback(native: *uv_handle_t, suggested_size:
   in control.active_token do
     started = 1
     const holder: value = raw
-    const loop_holder: value = loop_raw
-    pipe_alloc_deliver(holder as pipe_t, loop_holder as loop_t, suggested_size as integer, output)
+    pipe_alloc_deliver(holder as pipe_t, suggested_size as integer, output)
   catch
     const failed: value = loop_raw
     dispatch_failed(failed, error, traceback)
@@ -494,14 +410,22 @@ local foreign function pipe_read_dispatch(control: *titan_uv_loop_control,
   in control.active_token do
     started = 1
     const holder: value = raw
-    const loop_holder: value = loop_raw
     const owner = holder as pipe_t
-    const loop = loop_holder as loop_t
-    committed = 1
     -- A stopped, restarted or closing handle no longer wants a queued event.
     if registration == owner.nodes.registration[ffi.TITAN_UV_SLOT_EVENT2]
         and ffi.uv_is_closing(owner.native as foreign *uv_handle_t) == 0 then
-      pipe_read_deliver(owner, loop, nread as integer, data ~= nil)
+      const callback? = owner.read_callback
+      local view: stream_t? = nil
+      if callback ~= nil then view = stream_t.pipe(owner) end
+      consume(owner.binding, ffi.TITAN_UV_SLOT_EVENT2, registration)
+      local buffer? = owner.read_buffer
+      owner.read_buffer = nil
+      if data == nil then buffer = nil end
+      committed = 1
+      if callback ~= nil then callback(view as stream_t, nread as integer, buffer) end
+      finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_EVENT2, registration)
+    else
+      committed = 1
     end
     delivered = 1
   catch
@@ -546,9 +470,22 @@ local foreign function pipe_close_dispatch(control: *titan_uv_loop_control,
     const loop_holder: value = loop_raw
     const owner = holder as pipe_t
     const loop = loop_holder as loop_t
+    const callback? = owner.close_callback
+    local view: handle_t? = nil
+    if callback ~= nil then view = handle_t.pipe(owner) end
+    consume(owner.binding, ffi.TITAN_UV_SLOT_CLOSE, registration)
+    owner.nodes.released = 1
+    owner.phase = HANDLE_RETIRED
+    owner.eligibility.available = 0
+    owner.connection_callback = nil
+    owner.alloc_callback = nil
+    owner.read_callback = nil
+    owner.read_buffer = nil
+    owner.close_callback = nil
     committed = 1
-    pipe_closed(owner, loop)
+    if callback ~= nil then callback(view as handle_t) end
     delivered = 1
+    finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_CLOSE, registration)
     finish_root(loop, holder, owner.nodes)
   catch
     const failed: value = loop_raw
@@ -578,6 +515,7 @@ record tty_t
   local read_buffer: buf_t?
   local close_callback: (function (handle_t): ())?
   local nodes: foreign titan_uv_owner_nodes
+  local binding: binding_t
   local userdata: value
 end
 
@@ -590,7 +528,7 @@ function tty_t.new(): tty_t
   return {native = native, phase = HANDLE_FRESH, loop = nil,
     alloc_callback = nil, read_callback = nil,
     read_buffer = nil, close_callback = nil, userdata = nil,
-    nodes = nodes}
+    nodes = nodes, binding = new_binding()}
 end
 
 --- Return a tagged view of the same concrete owner.
@@ -611,8 +549,7 @@ local function tty_t:valid(): boolean
   return self.phase == HANDLE_LIVE and ffi.uv_is_closing(self.native as foreign *uv_handle_t) == 0
 end
 
-local function tty_alloc_deliver(owner: tty_t, loop: loop_t,
-                                    suggested_size: integer, output: foreign *uv_buf_t)
+local function tty_alloc_deliver(owner: tty_t, suggested_size: integer, output: foreign *uv_buf_t)
   output.base = nil
   output.len = 0
   const callback? = owner.alloc_callback
@@ -621,49 +558,6 @@ local function tty_alloc_deliver(owner: tty_t, loop: loop_t,
   if not buffer.writable then raise "read allocation must be writable" end
   owner.read_buffer = buffer
   output[0] = buffer.native[0]
-catch
-  if loop.failure_count == 0 then
-    loop.failure_error = error
-    loop.failure_trace = traceback
-  end
-  loop.failure_count = loop.failure_count + 1
-  ffi.uv_stop(loop.native)
-end
-
-local function tty_read_deliver(owner: tty_t, loop: loop_t,
-                                   nread: integer, has_data: boolean)
-  -- Detach the allocation before user code can stop and restart reading.
-  local buffer? = owner.read_buffer
-  owner.read_buffer = nil
-  const callback? = owner.read_callback
-  if not has_data then buffer = nil end
-  if callback ~= nil then callback(stream_t.tty(owner), nread, buffer) end
-catch
-  if loop.failure_count == 0 then
-    loop.failure_error = error
-    loop.failure_trace = traceback
-  end
-  loop.failure_count = loop.failure_count + 1
-  ffi.uv_stop(loop.native)
-end
-
-local function tty_closed(owner: tty_t, loop: loop_t)
-  owner.nodes.released = 1
-  owner.phase = HANDLE_RETIRED
-  -- Keep the original loop observable through close; init replaces it.
-  const callback? = owner.close_callback
-  owner.alloc_callback = nil
-  owner.read_callback = nil
-  owner.read_buffer = nil
-  owner.close_callback = nil
-  if callback ~= nil then callback(handle_t.tty(owner)) end
-catch
-  if loop.failure_count == 0 then
-    loop.failure_error = error
-    loop.failure_trace = traceback
-  end
-  loop.failure_count = loop.failure_count + 1
-  ffi.uv_stop(loop.native)
 end
 
 local foreign function tty_alloc_callback(native: *uv_handle_t, suggested_size: size_t, output: *uv_buf_t)
@@ -680,8 +574,7 @@ local foreign function tty_alloc_callback(native: *uv_handle_t, suggested_size: 
   in control.active_token do
     started = 1
     const holder: value = raw
-    const loop_holder: value = loop_raw
-    tty_alloc_deliver(holder as tty_t, loop_holder as loop_t, suggested_size as integer, output)
+    tty_alloc_deliver(holder as tty_t, suggested_size as integer, output)
   catch
     const failed: value = loop_raw
     dispatch_failed(failed, error, traceback)
@@ -707,14 +600,22 @@ local foreign function tty_read_dispatch(control: *titan_uv_loop_control,
   in control.active_token do
     started = 1
     const holder: value = raw
-    const loop_holder: value = loop_raw
     const owner = holder as tty_t
-    const loop = loop_holder as loop_t
-    committed = 1
     -- A stopped, restarted or closing handle no longer wants a queued event.
     if registration == owner.nodes.registration[ffi.TITAN_UV_SLOT_EVENT2]
         and ffi.uv_is_closing(owner.native as foreign *uv_handle_t) == 0 then
-      tty_read_deliver(owner, loop, nread as integer, data ~= nil)
+      const callback? = owner.read_callback
+      local view: stream_t? = nil
+      if callback ~= nil then view = stream_t.tty(owner) end
+      consume(owner.binding, ffi.TITAN_UV_SLOT_EVENT2, registration)
+      local buffer? = owner.read_buffer
+      owner.read_buffer = nil
+      if data == nil then buffer = nil end
+      committed = 1
+      if callback ~= nil then callback(view as stream_t, nread as integer, buffer) end
+      finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_EVENT2, registration)
+    else
+      committed = 1
     end
     delivered = 1
   catch
@@ -759,9 +660,20 @@ local foreign function tty_close_dispatch(control: *titan_uv_loop_control,
     const loop_holder: value = loop_raw
     const owner = holder as tty_t
     const loop = loop_holder as loop_t
+    const callback? = owner.close_callback
+    local view: handle_t? = nil
+    if callback ~= nil then view = handle_t.tty(owner) end
+    consume(owner.binding, ffi.TITAN_UV_SLOT_CLOSE, registration)
+    owner.nodes.released = 1
+    owner.phase = HANDLE_RETIRED
+    owner.alloc_callback = nil
+    owner.read_callback = nil
+    owner.read_buffer = nil
+    owner.close_callback = nil
     committed = 1
-    tty_closed(owner, loop)
+    if callback ~= nil then callback(view as handle_t) end
     delivered = 1
+    finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_CLOSE, registration)
     finish_root(loop, holder, owner.nodes)
   catch
     const failed: value = loop_raw
@@ -908,6 +820,7 @@ local foreign function connect_dispatch(control: *titan_uv_loop_control,
     committed = 1
     if callback ~= nil then callback(owner, status as integer) end
     delivered = 1
+    finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_TERMINAL, registration)
     finish_request(loop, holder, owner.nodes, owner.loop == loop)
   catch
     const failed: value = loop_raw
@@ -1022,6 +935,7 @@ local foreign function write_dispatch(control: *titan_uv_loop_control,
     gc.keep_alive(native_buffers)
     gc.keep_alive(string_data)
     delivered = 1
+    finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_TERMINAL, registration)
     finish_request(loop, holder, owner.nodes, owner.loop == loop)
   catch
     const failed: value = loop_raw
@@ -1116,6 +1030,7 @@ local foreign function shutdown_dispatch(control: *titan_uv_loop_control,
     committed = 1
     if callback ~= nil then callback(owner, status as integer) end
     delivered = 1
+    finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_TERMINAL, registration)
     finish_request(loop, holder, owner.nodes, owner.loop == loop)
   catch
     const failed: value = loop_raw

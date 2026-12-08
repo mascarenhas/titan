@@ -16,11 +16,19 @@ const TCP_REUSEPORT: integer?
 function tcp_init_ex(loop: loop_t, handle: tcp_t, flags: integer): integer
   const native_flags = flags as foreign unsigned int
   if not loop.initialized or handle.phase == HANDLE_LIVE then return ffi.UV_EINVAL end
+  const had_root = loop.handles[handle] ~= nil
+  const prev_released = handle.nodes.released
+  const prev_loop? = handle.loop
   loop.handles[handle] = true
   handle.nodes.released = 0
   handle.loop = loop
   const status = ffi.uv_tcp_init_ex(loop.native, handle.native, native_flags) as integer
-  if status < 0 then loop.handles[handle] = nil; handle.loop = nil; return status end
+  if status < 0 then
+    if not had_root then loop.handles[handle] = nil end
+    handle.nodes.released = prev_released
+    handle.loop = prev_loop
+    return status
+  end
   handle.phase = HANDLE_LIVE
   ffi.uv_handle_set_data(handle.native as foreign *uv_handle_t, handle as foreign *void)
   return status
@@ -173,6 +181,9 @@ function tcp_connect(req: connect_t, handle: tcp_t, addr: sockaddr_t,
   const native_addr = addr:pointer()
   const stream = handle:as_stream_t()
   const loop = handle.loop
+  const had_root = loop.requests[req] ~= nil
+  const prev_released = req.nodes.released
+  const prev_loop? = req.loop
   loop.requests[req] = true
   req.loop = loop
   req.pending = true
@@ -183,9 +194,10 @@ function tcp_connect(req: connect_t, handle: tcp_t, addr: sockaddr_t,
   const status = ffi.uv_tcp_connect(req.native, handle.native, native_addr,
                                      network_connect_callback) as integer
   if status < 0 then
-    loop.requests[req] = nil
+    if not had_root then loop.requests[req] = nil end
+    req.nodes.released = prev_released
     req.pending = false
-    req.loop = nil
+    req.loop = prev_loop
     req.stream = nil
     req.callback = nil
   end
@@ -210,6 +222,9 @@ function pipe_connect2(req: connect_t, handle: pipe_t, name: string,
   const native_flags = flags as foreign unsigned int
   const stream = handle:as_stream_t()
   const loop = handle.loop
+  const had_root = loop.requests[req] ~= nil
+  const prev_released = req.nodes.released
+  const prev_loop? = req.loop
   loop.requests[req] = true
   req.loop = loop
   req.pending = true
@@ -221,9 +236,10 @@ function pipe_connect2(req: connect_t, handle: pipe_t, name: string,
   const status = ffi.uv_pipe_connect2(req.native, handle.native, name,
       native_length, native_flags, network_connect_callback) as integer
   if status < 0 then
-    loop.requests[req] = nil
+    if not had_root then loop.requests[req] = nil end
+    req.nodes.released = prev_released
     req.pending = false
-    req.loop = nil
+    req.loop = prev_loop
     req.stream = nil
     req.callback = nil
   end

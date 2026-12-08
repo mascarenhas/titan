@@ -52,6 +52,7 @@ record udp_t
   local close_callback: (function (handle_t): ())?
   local recv_buffer: buf_t?
   local nodes: foreign titan_uv_owner_nodes
+  local binding: binding_t
   local userdata: value
 end
 
@@ -70,7 +71,7 @@ record udp_send_t
   local userdata: value
 end
 
-local function udp_allocate(owner: udp_t, loop: loop_t, suggested: foreign size_t,
+local function udp_allocate(owner: udp_t, suggested: foreign size_t,
                             output: foreign *uv_buf_t)
   -- Native output starts empty, including every allocation/conversion failure.
   output.base = nil
@@ -81,58 +82,6 @@ local function udp_allocate(owner: udp_t, loop: loop_t, suggested: foreign size_
   if not buffer.writable then raise "UDP receive buffer must be writable" end
   owner.recv_buffer = buffer
   output[0] = buffer.native[0]
-catch
-  if loop.failure_count == 0 then
-    loop.failure_error = error
-    loop.failure_trace = traceback
-  end
-  loop.failure_count = loop.failure_count + 1
-  ffi.uv_stop(loop.native)
-end
-
-local function udp_receive(owner: udp_t, loop: loop_t, nread: foreign ssize_t,
-                           native: foreign const *uv_buf_t,
-                           address: foreign const *sockaddr,
-                           flags: foreign unsigned int)
-  const retained? = owner.recv_buffer
-  -- CHUNK borrows part of the original allocation; the terminal FREE/error
-  -- retires that borrow before user delivery. A stopped recvmmsg batch may omit
-  -- FREE; recv_stop retains the allocation until the next alloc or close.
-  if (flags as integer & UDP_MMSG_CHUNK) == 0 then owner.recv_buffer = nil end
-  local buffer: buf_t? = nil
-  if native ~= nil and native.base ~= nil and retained ~= nil then
-    const offset = (native.base - retained.native.base) as integer
-    buffer = retained:slice(offset + 1, native.len as integer)
-  end
-  const copied? = sockaddr_copy(address)
-  const callback? = owner.recv_callback
-  if callback ~= nil then callback(owner, nread as integer, buffer, copied, flags as integer) end
-catch
-  if loop.failure_count == 0 then
-    loop.failure_error = error
-    loop.failure_trace = traceback
-  end
-  loop.failure_count = loop.failure_count + 1
-  ffi.uv_stop(loop.native)
-end
-
-local function udp_closed(owner: udp_t, loop: loop_t)
-  owner.nodes.released = 1
-  owner.phase = HANDLE_RETIRED
-  -- Keep the original loop observable through close; init replaces it.
-  const callback? = owner.close_callback
-  owner.alloc_callback = nil
-  owner.recv_callback = nil
-  owner.close_callback = nil
-  owner.recv_buffer = nil
-  if callback ~= nil then callback(handle_t.udp(owner)) end
-catch
-  if loop.failure_count == 0 then
-    loop.failure_error = error
-    loop.failure_trace = traceback
-  end
-  loop.failure_count = loop.failure_count + 1
-  ffi.uv_stop(loop.native)
 end
 
 
@@ -150,8 +99,7 @@ local foreign function udp_alloc_callback(native: *uv_handle_t, suggested: size_
   in control.active_token do
     started = 1
     const holder: value = raw
-    const loop_holder: value = loop_raw
-    udp_allocate(holder as udp_t, loop_holder as loop_t, suggested, output)
+    udp_allocate(holder as udp_t, suggested, output)
   catch
     const failed: value = loop_raw
     dispatch_failed(failed, error, traceback)
@@ -183,14 +131,27 @@ local foreign function udp_recv_dispatch(control: *titan_uv_loop_control,
   in control.active_token do
     started = 1
     const holder: value = raw
-    const loop_holder: value = loop_raw
     const owner = holder as udp_t
-    const loop = loop_holder as loop_t
-    committed = 1
     -- A stopped, restarted or closing handle no longer wants a queued event.
     if registration == owner.nodes.registration[ffi.TITAN_UV_SLOT_EVENT]
         and ffi.uv_is_closing(owner.native as foreign *uv_handle_t) == 0 then
-      udp_receive(owner, loop, nread as foreign ssize_t, buffer, address, flags as foreign unsigned int)
+      const retained? = owner.recv_buffer
+      local slice_buf: buf_t? = nil
+      if buffer ~= nil and buffer.base ~= nil and retained ~= nil then
+        const offset = (buffer.base - retained.native.base) as integer
+        slice_buf = retained:slice(offset + 1, buffer.len as integer)
+      end
+      const copied? = sockaddr_copy(address)
+      const callback? = owner.recv_callback
+      -- CHUNK borrows part of the original allocation; the terminal FREE/error
+      -- retires that borrow at commit before user delivery.
+      consume(owner.binding, ffi.TITAN_UV_SLOT_EVENT, registration)
+      if (flags as integer & UDP_MMSG_CHUNK) == 0 then owner.recv_buffer = nil end
+      committed = 1
+      if callback ~= nil then callback(owner, nread as integer, slice_buf, copied, flags as integer) end
+      finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_EVENT, registration)
+    else
+      committed = 1
     end
     delivered = 1
   catch
@@ -231,9 +192,20 @@ local foreign function udp_close_dispatch(control: *titan_uv_loop_control,
     const loop_holder: value = loop_raw
     const owner = holder as udp_t
     const loop = loop_holder as loop_t
+    const callback? = owner.close_callback
+    local view: handle_t? = nil
+    if callback ~= nil then view = handle_t.udp(owner) end
+    consume(owner.binding, ffi.TITAN_UV_SLOT_CLOSE, registration)
+    owner.nodes.released = 1
+    owner.phase = HANDLE_RETIRED
+    owner.alloc_callback = nil
+    owner.recv_callback = nil
+    owner.close_callback = nil
+    owner.recv_buffer = nil
     committed = 1
-    udp_closed(owner, loop)
+    if callback ~= nil then callback(view as handle_t) end
     delivered = 1
+    finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_CLOSE, registration)
     finish_root(loop, holder, owner.nodes)
   catch
     const failed: value = loop_raw
@@ -284,6 +256,7 @@ local foreign function udp_send_dispatch(control: *titan_uv_loop_control,
     gc.keep_alive(retained)
     gc.keep_alive(native)
     delivered = 1
+    finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_TERMINAL, registration)
     finish_request(loop, holder, owner.nodes, owner.loop == loop)
   catch
     const failed: value = loop_raw
@@ -309,7 +282,7 @@ function udp_t.new(): udp_t
   local nodes = foreign titan_uv_owner_nodes.new()
   return {native = native, phase = HANDLE_FRESH, loop = nil,
           alloc_callback = nil, recv_callback = nil, close_callback = nil,
-          recv_buffer = nil, nodes = nodes,
+          recv_buffer = nil, nodes = nodes, binding = new_binding(),
           userdata = nil}
 end
 
@@ -333,11 +306,19 @@ end
 function udp_init_ex(loop: loop_t, handle: udp_t, flags: integer): integer
   if not loop.initialized or handle.phase == HANDLE_LIVE then return ffi.UV_EINVAL end
   const native_flags = flags as foreign unsigned int
+  const had_root = loop.handles[handle] ~= nil
+  const prev_released = handle.nodes.released
+  const prev_loop? = handle.loop
   loop.handles[handle] = true
   handle.nodes.released = 0
   handle.loop = loop
   const status = ffi.uv_udp_init_ex(loop.native, handle.native, native_flags) as integer
-  if status < 0 then loop.handles[handle] = nil; handle.loop = nil; return status end
+  if status < 0 then
+    if not had_root then loop.handles[handle] = nil end
+    handle.nodes.released = prev_released
+    handle.loop = prev_loop
+    return status
+  end
   handle.phase = HANDLE_LIVE
   ffi.uv_handle_set_data(handle.native as foreign *uv_handle_t, handle as foreign *void)
   return status
@@ -571,6 +552,9 @@ function udp_send(request: udp_send_t, handle: udp_t, buffers: {buf_t},
   local native_address: foreign *sockaddr = nil
   if address ~= nil then native_address = address:pointer() end
   const loop = handle.loop
+  const had_root = loop.requests[request] ~= nil
+  const prev_released = request.nodes.released
+  const prev_loop? = request.loop
   loop.requests[request] = true
   request.pending = true
   request.loop = loop
@@ -583,9 +567,10 @@ function udp_send(request: udp_send_t, handle: udp_t, buffers: {buf_t},
   const result = ffi.uv_udp_send(request.native, handle.native, native_data,
       native_count, native_address, udp_send_callback) as integer
   if result < 0 then
-    loop.requests[request] = nil
+    if not had_root then loop.requests[request] = nil end
+    request.nodes.released = prev_released
     request.pending = false
-    request.loop = nil
+    request.loop = prev_loop
     request.handle = nil
     request.buffers = nil
     request.native_buffers = nil
@@ -656,10 +641,16 @@ end
 function udp_recv_start(handle: udp_t, alloc_callback: function (handle_t, integer): (buf_t),
                         recv_callback: function (udp_t, integer, buf_t?, sockaddr_t?, integer): ()): integer
   if not handle:usable() then return ffi.UV_EINVAL end
+  const old_alloc? = handle.alloc_callback
+  const old_recv? = handle.recv_callback
+  handle.alloc_callback = alloc_callback
+  handle.recv_callback = recv_callback
+  register(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
   const status = ffi.uv_udp_recv_start(handle.native, udp_alloc_callback, udp_recv_callback) as integer
-  if status == 0 then
-    handle.alloc_callback = alloc_callback
-    handle.recv_callback = recv_callback
+  if status < 0 then
+    handle.alloc_callback = old_alloc
+    handle.recv_callback = old_recv
+    renew_clear(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
   end
   return status
 end
@@ -671,7 +662,11 @@ end
 function udp_recv_stop(handle: udp_t): integer
   if not handle:usable() then return ffi.UV_EINVAL end
   const status = ffi.uv_udp_recv_stop(handle.native) as integer
-  if status == 0 then handle.alloc_callback = nil; handle.recv_callback = nil end
+  if status == 0 then
+    handle.alloc_callback = nil
+    handle.recv_callback = nil
+    renew_clear(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+  end
   return status
 end
 
