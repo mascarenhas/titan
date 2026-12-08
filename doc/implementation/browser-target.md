@@ -61,8 +61,8 @@ The implementation is spread over:
   SDK before linking;
 * the runtime sources `titan.c`, `titan_path.c`, and `ltitanlib.c`, whose
   host-only paths compile out under `TITAN_TARGET_BROWSER`, and the runtime
-  headers `titan.h`, `titan/ffi.h`, and `transfer.h`, which carry a `__wasm__`
-  include branch;
+  headers `titan.h`, `titan/ffi.h`, `titan/scope.h`, and `transfer.h` (with
+  `titan.h`, `titan/ffi.h`, and `transfer.h` carrying a `__wasm__` include branch);
 * the installed bridge contract `titan/browser.h` and the browser-only folder
   module `titan/browser/` (`browser.browser.titan` and its contributors;
   [browser bridge runtime](browser-bridge.md));

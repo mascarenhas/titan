@@ -181,7 +181,7 @@ chunk (`-- Titan object source metadata`) returning the envelope:
 ```lua
 {
     abi = version.TITAN_ABI_VERSION,        -- "2"
-    schema = version.OBJECT_RECORD_SCHEMA,  -- "2"
+    schema = version.OBJECT_RECORD_SCHEMA,  -- "3"
     digest = version.CERTIFICATE_DIGEST,    -- "sha256"
     canonicalization = version.CERTIFICATE_CANONICALIZATION,
                                             -- "titan-certificate-v1"
@@ -195,7 +195,7 @@ All version constants live in `titan-compiler/version.lua`:
 | Constant | Value | Role |
 | --- | --- | --- |
 | `version.TITAN_ABI_VERSION` | `"2"` | Generated-code and provider binary ABI. Never used as a cache-invalidation knob. |
-| `version.OBJECT_RECORD_SCHEMA` | `"2"` | `.titan.source` envelope and `object_metadata.certificate` layout version. |
+| `version.OBJECT_RECORD_SCHEMA` | `"3"` | `.titan.source` envelope and `object_metadata.certificate` layout version. |
 | `version.TITAN_LINK_RECORD_SCHEMA` | `"1"` | Final-link record schema (`titan-compiler/linkcertificate.lua`). |
 | `version.TITAN_NATIVE_RECORD_SCHEMA` | `"1"` | `--c-source` native-object record schema (`titan-compiler/nativeinputs.lua`). |
 | `version.CERTIFICATE_DIGEST` | `"sha256"` | Digest algorithm for object, native-C, and final-link certificates. |
@@ -204,7 +204,7 @@ All version constants live in `titan-compiler/version.lua`:
 | `version.C_HEADER_FILE_PROTOCOL` | `"c-header-file-v3"` | Content-only C header file identity prefix. |
 | `version.C_HEADER_SEARCH_PROTOCOL` | `"c-header-search-v2"` | C include search-candidate identity prefix. |
 | `version.C_HEADER_ORIGIN_PROTOCOL` | `"c-header-origin-v1"` | Declaring-header realpath origin identity prefix. |
-| `version.C_HEADER_CACHE_VERSION` | `8` | Persistent `c-header-v8` extracted declaration cache version. |
+| `version.C_HEADER_CACHE_VERSION` | `9` | Persistent `c-header-v9` extracted declaration cache version. |
 | `version.PROJECT_CACHE_VERSION` | `6` | Persistent language-server project-manifest version. |
 | `version.SOURCE_INTERFACE_FORMAT` | `"titan-source-interface-v2"` | Source-private declaration manifest format (`titan-compiler/sourceinterface.lua`). |
 | `driver.LANGUAGE_SERVER_API_VERSION` | `1` | Long-lived semantic-client API handshake (`titan-compiler/driver.lua`). |

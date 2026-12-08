@@ -28,13 +28,19 @@ Inside a `foreign function`, whose signature and body write C types without
 that prefix, it also follows the `:` of an annotation and the `as` of a cast:
 `local x = p as const *unsigned lo|ng long` replaces the same leaf, and the
 context is `foreign`. `prepare` finds the enclosing foreign function from the
-tokens before the caret: a `foreign function Name` opens one, and the block
-keywords (`if`, `do`, `repeat`, `until`, `end`) close it. A reserved word
-written as a name does not count. It is a name before `=`, where it names an
-argument (`end = 5`), and after a token that a name or a type follows: `.`,
-`:`, `,`, `(`, `{`, `*`, `as`, `const`, `foreign` or `function`. That covers a
-member, a function or a C type called `end` or `repeat`, and `foreign` as a
-member or before a C type in ordinary code. Import-string completion
+tokens before the caret (`inside_foreign_function`): a `foreign function Name`
+opens one, and the block keywords (`if`, `do`, `repeat`, `until`, `end`) track
+nesting until it closes. Inside a `foreign function`, a state-adopting
+`in <token> do ... catch ... [else ...] end` switches back to ordinary Titan
+syntax across its `do` and `catch` bodies and returns to raw C inside its
+`else` block. A reserved word written as a name does not count. It is a name
+before `=`, where it names an argument (`end = 5`), and after a token that a
+name or a type follows: `.`, `:`, `,`, `(`, `{`, `*`, `as`, `const`, `foreign`
+or `function`. That covers a member, a function or a C type called `end` or
+`repeat`, and `foreign` as a member or before a C type in ordinary code. For a
+field-name hole inside a C struct literal `foreign Name { ... }`
+(`c_literal_field_position`), `prepare` inserts `= nil` after the synthetic
+name when `=` does not already follow so the literal parses cleanly. Import-string completion
 returns `kind = "import"`, the literal's contents as its replacement span, and
 unchanged source; the host uses its captured eligible module catalog.
 
@@ -92,8 +98,11 @@ node._completion_statement_head`), while still offering them at write targets
 and unfinished statement heads. Member facts use the resolved and specialized
 receiver, direct source-import visibility, interface view, and dot/colon split.
 C field candidates reuse the real aggregate/typedef/pointer/owned and final
-macro-projection lookup. Foreign names use the distinct C type environment,
-independent of a lexical `ffi` shadow.
+macro-projection lookup; inside a C struct literal, `checker/completion.lua`
+filters candidates through `checker._c_literal_conflict` so already-initialized
+members, overlapping nested paths, and conflicting members of the same C union
+are excluded. Foreign names use the distinct C type environment, independent of
+a lexical `ffi` shadow.
 
 ## Detached saved descriptors and private preparation
 

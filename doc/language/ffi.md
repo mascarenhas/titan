@@ -67,7 +67,7 @@ long          unsigned long                long long         unsigned long long
 float         double        long double
 ```
 
-Here `bool` is C99 `_Bool` (not Titan `boolean`), and sizes, ranks, and signedness come from the configured C compiler's target profile. These words remain ordinary identifiers outside foreign type syntax, so a Titan record or local named `int` is still valid.
+Here `bool` is C99 `_Bool`, and sizes, ranks, and signedness come from the configured C compiler's target profile. `foreign bool` bridges directly to and from Titan `boolean` (see [Casts and coercions](#casts-and-coercions)). These words remain ordinary identifiers outside foreign type syntax, so a Titan record or local named `int` is still valid.
 
 | C family | Titan spelling | Notes |
 | --- | --- | --- |
@@ -167,8 +167,10 @@ At typed sinks (annotated locals, assignments, arguments, returns), Titan insert
 
 | Conversion | Form | Behavior |
 | --- | --- | --- |
+| `foreign bool` ↔ `boolean` | Direct or `as` | `0` is `false`, nonzero is `true`; `false`/`true` become `0`/`1`; boxes to Lua `boolean` |
 | C integer ↔ Titan `integer` | Direct or `as` | Range-checked against target profile / `lua_Integer`; `_Bool` accepts only `0` or `1` |
 | C float ↔ Titan `float` | Direct or `as` | Range-checked when narrowing; preserves finite values, NaNs, and infinities on widening |
+| Proven C integer constant → C integer | Direct | Implicit when value fits the target range, enum carrier, or bit-field width (see below) |
 | C integer ↔ C integer | Written `as` | Preserves C signed/unsigned conversion semantics |
 | C pointer (object or fn) → `boolean` | Direct or `as` | `NULL` is `false`, non-`NULL` is `true` |
 | `nil` → C pointer | Direct or `as` | Typed `NULL` pointer |
@@ -179,15 +181,19 @@ At typed sinks (annotated locals, assignments, arguments, returns), Titan insert
 | Mutable C local/formal `T` → `foreign *T` | Direct call arg | Passes address of local storage for C out-parameters (`const`/temporaries rejected) |
 | Mutable C pointer local `*T` → `foreign *(*T)` | Direct call arg | Passes address of pointer local preserving qualifiers |
 | By-value C expression `T` → `foreign const *T` | Direct call arg | Materializes read-only address for the duration of the call |
-| Titan `string` → `foreign const *char` / `*void` | Direct call arg | Zero-copy borrowed byte pointer valid only during the call |
+| Titan `string` → `foreign const *char` / `const *unsigned char` / `const *void` | Direct or `as` | Zero-copy borrowed read-only byte pointer (rejects mutable pointee) |
 | `foreign *char` / `*void` → `string` | Written `as string` | NULL-checked copy through first `\0` |
 | Byte/void pointer → `string` | Written `as string(n)` | Binary copy of exact `n` bytes |
 | `owned char[]` (signed/unsigned/plain) → `string` | Written `as string` | Binary copy of exact allocated length |
-| C scalar, pointer, or `owned` → `value` | Direct or `as` | Scalars range-checked; raw pointers box as lightuserdata; `owned` stays full userdata |
+| C scalar, pointer, or `owned` → `value` | Direct or `as` | `_Bool` boxes to Lua `boolean`; other scalars range-checked; raw pointers box as lightuserdata; `owned` stays full userdata |
 | `value` → raw `foreign *T` / fn pointer | Written `as` / `is` only | Unsafe lightuserdata/nil assertion (cannot verify pointee or signature; implicit rejected) |
 | Array, Map, record, union, Interface, function → `foreign *void` | Written `as` only | Exposes borrowed internal runtime GC object address (do not dereference or free) |
 
 C scalars stay in their exact C types until a typed boundary converts them. Every partial written cast has an `is` predicate twin (`e is T`) that evaluates `e` once and tests whether `e as T` would succeed without raising or narrowing the static type.
+
+**`foreign bool` truthiness and Lua boundaries:** `foreign bool` (C99 `_Bool`) converts implicitly in both directions with Titan `boolean` and tests truthy on nonzero / falsy on `0` in `if`, `while`, `repeat ... until`, `not`, `and`, and `or`. In `Option(foreign bool) or rhs` (and `and`), Titan preserves the exact inferred result type as well as truthiness. Every other C numeric type remains a number (always truthy in conditions; `titanc --lint` flags testing one with `c-number-condition`). At erased Lua boundaries (`value`, Lua call results, callable adapters), `foreign bool` boxes to a Lua `boolean` (`true`/`false`) and unboxes from Lua `boolean` (or `0`/`1` when unboxed through older `0.6.4` providers, since `TITAN_ABI_VERSION` stays `2`). Because a Titan `Map` aliases an ordinary Lua table, a Lua write of `true`/`false` into a `{K: foreign bool}` Map is validated on typed Titan read rather than rewritten in place; pre-`0.6.5` providers reading such a Lua-written Map entry see the Lua boolean rather than an integer slot.
+
+**Value-checked C integer constants:** A proven C integer constant—an imported `ffi.<NAME>` integer macro or enumerator whose exact target value the header pipeline proved, or a `|`, `&`, or `~` bitwise combination of non-negative proven constants—converts implicitly to any C integer sink when its value fits the target's exact range (or matches an enum's own enumerator or probed carrier type). For C bit-field stores in ordinary Titan code, this width check runs *before* same-base-type identity matching, so an out-of-range constant is rejected even when its base type matches the bit-field's declared type. Plain `int` bit-fields whose signedness is implementation-defined use the conservative signed/unsigned intersection, rejecting ambiguous sign-bit values unless cast; bit-fields with symbolic or unproved widths also require an explicit `as`.
 
 **Contextual object-pointer conversions:** C APIs often pass related struct pointers through a common base pointer (such as `Widget *` to `Object *`). Where a typed sink supplies the destination pointer type, Titan accepts the directional object-pointer conversion and asks the C compiler to validate it (qualifiers may be added, never discarded).
 
@@ -216,7 +222,7 @@ When at least one operand of an arithmetic, bitwise, or comparison operator is a
 | `<`, `<=`, `>`, `>=` | Numeric pair or compatible object pointers | Titan `boolean` |
 | `==`, `~=` | Numeric pair; object/`void` pointers; pointer and `nil`; matching fn pointers | Titan `boolean` |
 
-`//`, `^`, `and`, `or`, `not`, `..`, and `#` remain Titan operations and never enter C mode.
+`//`, `^`, `and`, `or`, `not`, `..`, and `#` remain Titan operations and never enter C mode (`foreign bool` still participates in Titan truthiness for `and`, `or`, and `not`).
 
 C-mode operators emit direct C operations with C promotions, C signed/unsigned rules, truncating integer division, and C undefined behavior on signed overflow or invalid shifts:
 
@@ -241,9 +247,23 @@ end
 
 ### Macros and projected fields
 
-Supported object-like macros include integer and floating constant expressions, standard `<math.h>` constants (`INFINITY`, `NAN`, `HUGE_VAL`), typed dereferenced accessors (such as `errno`), outer casts to C scalars or pointers (such as `SIG_IGN`), single declared-identifier aliases (such as POSIX `stdout`), and pure dotted field projections (`#define st_mtime st_mtim.tv_sec`). Generated C preserves the public macro name so the native C compiler expands it under the same headers.
+Supported object-like macros include integer and floating constant expressions, standard `<math.h>` constants (`INFINITY`, `NAN`, `HUGE_VAL`), typed dereferenced accessors (such as `errno`), outer casts to C scalars or pointers (such as `SIG_IGN`), single declared-identifier aliases (such as POSIX `stdout`), pure dotted field projections (`#define st_mtime st_mtim.tv_sec`), and side-effect-free, object-free C99 compound-literal macros such as `#define RED ((Color){ 230, 41, 55, 255 })`. Compound-literal macros appear as read-only C aggregate rvalues on `ffi.<name>`. Generated C preserves the public macro name so the native C compiler expands it under the same headers.
 
 Function-like macros are not imported; when a real C function shares the name, `ffi.<name>` calls the function directly.
+
+### C struct and union literals
+
+Construct a by-value C struct or union directly with `foreign T { field = expr, ... }` (available in both ordinary Titan code and `foreign function` bodies):
+
+```text
+local color = foreign Color { r = 230, g = 41, b = 55, a = 255 }
+local zeroed = foreign Color {}
+```
+
+- **Zero initialization and `const` members:** Omitted fields are zero-initialized. Because the literal lowers to a C99 designated initializer, it can initialize structs with `const` members.
+- **Evaluation order:** Field expressions are evaluated once each, strictly in written order, before assembling the aggregate.
+- **Conflict checking:** Field names resolve through the same lookup as `o.f`, including active dotted field-macro projections and flattened anonymous structs/unions. Duplicate fields, overlapping nested paths, and initializing more than one member of the same C union are compile errors.
+- **C rvalue lifetime rules:** A struct/union literal, a compound-literal macro constant, or a by-value C call result is a **C rvalue** (a temporary aggregate). You cannot assign to its fields directly—bind it to a local first. You also cannot retain the address of the temporary or of its interior storage (such as taking a pointer to an embedded field or array, including through an explicit cast or `Option` pointer), except as a `foreign const *T` argument to a non-storing call or equality operand, where the temporary lives until the call returns. By contrast, a pointer value *loaded out of* a field of a temporary points to unrelated, independently lived storage and remains freely usable.
 
 ### C assignment receivers and order
 
@@ -259,7 +279,7 @@ ffi.div(17, 5).quot = 4         -- compile error: temporary by-value C aggregate
 
 ## Strings, pointers, and counted byte copies
 
-Passing a Titan `string` to a C `char *` or `void *` parameter passes a pointer to its internal immutable bytes with zero copying. Titan keeps the string rooted for the duration of the call; C must not store, mutate, free, or reallocate that pointer.
+Implicitly coercing a Titan `string` to a C pointer requires a **`const` pointee** (`foreign const *char`, `foreign const *unsigned char`, or `foreign const *void`, including `typedef` aliases to those types); passing a `string` where a mutable `foreign *char` is expected is a compile error. The conversion passes a pointer to the string's internal immutable bytes with zero copying. Titan keeps the string rooted for the duration of the call; C must not store, mutate, free, or reallocate that pointer.
 
 Converting a C `char *` or `void *` to a Titan `string` with `ptr as string` checks non-NULL and copies through the first `\0` byte. Raw C pointers are nullable, test truthy when non-NULL, and are never owned by Titan—pair C-allocated handles with `defer` immediately after acquisition:
 
@@ -350,6 +370,8 @@ Key ownership and lifetime rules:
 - `owned *T` and `owned T[]` are full Lua userdata freed by GC when unreachable, with **no automatic resource finalizer** (attach `gc.finalizable` or use `defer` if a C handle needs explicit teardown).
 - Outer `const` on an owned type (`owned const *int`, `owned const int[]`) is rejected.
 - Automatic storage has C block lifetime; never return or store a pointer to it past its block. A pointer borrowed from an `owned` local stays valid only while the owner remains reachable—if a pointer outlives an `if` block that allocated an `owned` buffer, declare an optional `(owned T[])?` slot in the outer block to keep it rooted.
+- **No escaping temporary owners:** An unrooted temporary `owned` C value (a `foreign T.new()`/`new_array()` expression, a call returning `owned`, or an `and`/`or` expression containing one) cannot implicitly decay to a borrowed `foreign *T` or `(foreign *T)?` in a persistent or escaping sink: record/union/array/map literals, non-fused nominal constructor calls, assignments, declarations without a hidden frame owner, `return` statements, or open tails. Decay remains allowed in non-escaping call arguments (`ffi.fn(foreign T.new())`), comparisons, direct `local p: foreign *T = foreign T.new()` declarations (which keep a hidden frame-rooted owner), and fused nominal constructors. Bind the owner to a local first when the pointer must outlive the expression.
+- **Unassignable C aggregate returns:** Returning a C struct or union that C cannot assign after declaration (for example, one with `const` members) works through `defer` and state-adopting blocks as well as plain returns; the return value is bound by initialization and pending cleanups execute inline.
 - Mutable C pointer locals may omit their initializer and default to `NULL` (`local p: foreign *int`). In ordinary Titan functions, mutable C scalars and assignable complete C structs or unions may also omit their initializer under [definite-assignment rules](statements.md#definite-assignment); fixed C arrays, incomplete aggregates, non-assignable aggregates (structs with flexible array members or `const` members), `void`, raw C function types, and all `const` locals require an initializer. Inside source `foreign function` bodies, only nullable C pointers may omit an initializer.
 - A `const` local holding an inline C struct, union, or fixed array cannot have its inline fields/elements mutated or its mutable address taken. Across a pointer or `owned` binding, Titan `const` is shallow: it prevents reassigning the binding, while C `foreign const *T` controls pointee mutability.
 

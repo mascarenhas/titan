@@ -75,8 +75,8 @@ print(m.sum_list(m.sample())) --> 10
 | 13 | [Modules and Program Structure](modules.md) | Flat and folder modules, visibility, module initializers and same-module `const` derivation, standard short imports, target variants, `.titan` source imports, LDoc comments, and [LuaRocks module packaging](modules.md#packaging-and-distributing-modules-with-luarocks). |
 | 14 | [Concurrency: Tasks, Channels, and Threads](concurrency.md) | Cooperative `async` Tasks, combinators, cancellation, same-state channels, multi-core OS threads, bounded MPMC channels, and stackful coroutines. |
 | 15 | [Interoperating with Lua](lua-interop.md) | Requiring Titan modules from Lua, cross-boundary representations, dynamic conversions versus strict guards, calling Lua via `lua`, and multiple states. |
-| 16 | [Calling C: The Foreign Function Interface](ffi.md) | Unsafe boundary rules, `foreign import`, C types, pointers, operators, casts, strings, automatic and `owned` storage, embedded C fields, and linking. |
-| 17 | [Foreign Functions and C Callbacks](foreign-functions.md) | Exporting C-ABI functions (`foreign function`, `.titan.h`), writing `local foreign function` callbacks, the GC-free raw-C subset, and safe wrappers. |
+| 16 | [Calling C: The Foreign Function Interface](ffi.md) | Unsafe boundary rules, `foreign import`, C types (`foreign bool` ↔ `boolean`), struct/union literals (`foreign T { ... }`), compound-literal macros, value-checked C integer constants, `const`-only string pointers, automatic and `owned` storage (no escaping temporary owners), embedded C fields, and linking. |
+| 17 | [Foreign Functions and C Callbacks](foreign-functions.md) | Exporting C-ABI functions (`foreign function`, `.titan.h`), writing `local foreign function` callbacks, the GC-free raw-C subset, [state scopes and synchronous callbacks](foreign-functions.md#state-scopes-and-synchronous-callbacks) (`titan_scope`, `in <token> do ... end`), and safe wrappers. |
 | 18 | [WebAssembly and the Browser Target](browser-target.md) | First web page and Vite deployment, complete browser application, Browser SDK setup, `--target browser` outputs, `.d.ts` binding generation (`titan-dts-gen`), loader API, `titan-browser-run`, and browser limits. |
 
 ### Part III — Standard Library Reference
@@ -140,8 +140,8 @@ imports each module by its short name; Lua loads the same module via `titan.<nam
 | [test](standard-library-test.md) | `"test"` | `"titan.test"` | Native & Browser | Native `test_*` discovery, assertions, subtests, scoped cleanup, skips, and filtering. |
 | [gc](standard-library-gc.md) | `"gc"` | `"titan.gc"` | Native & Browser | Weak Maps, ephemerons, reachability finalizers, `gc.keep_alive`, collector modes, and Lua 5.5 tuning. |
 | [lua](standard-library-lua.md) | `"lua"` | `"titan.lua"` | Native & Browser (subset) | Loading Lua chunks, `dofile`, `require`, and isolated `lua.Lua` states; native adds `run_async`. |
-| [browser](standard-library-browser.md) | `"browser"` | `"titan.browser"` | Browser only | Typed JavaScript handles, `BrowserValue` marshalling, capability-attenuated reflection, `BrowserOptions`, bulk `TypedArray`/zero-copy sinks, `Promise` wrappers, sync/async callbacks, coalescing DOM events, and `HandleScope`. |
-| [uv](standard-library-uv.md) | `"uv"` | `"titan.uv"` | Native only | Low-level public libuv binding for event loops, handles, requests, threads, and locks. |
+| [browser](standard-library-browser.md) | `"browser"` | `"titan.browser"` | Browser only | Typed JavaScript handles, `BrowserValue` marshalling, capability-attenuated reflection, `BrowserOptions`, bulk `TypedArray`/zero-copy WebGL and Canvas 2D sinks (counted and pointer-source), `Promise` wrappers, sync/async callbacks, coalescing DOM and IME events, and `HandleScope`. |
+| [uv](standard-library-uv.md) | `"uv"` | `"titan.uv"` | Native only | Low-level public libuv binding for event loops, handles, requests, threads, locks, and accepted-wait `Settlement` hooks. |
 
 ### Part IV — Reference Appendices
 
@@ -149,6 +149,6 @@ imports each module by its short name; Lua loads the same module via `titan.<nam
 | --- | --- | --- |
 | A.1 | [Installing Titan on Linux and macOS](installation.md) | Default prefix setup, patch-release compatibility, checkout and browser SDK builds, OpenSSL/Readline options, installed layout, and uninstalling. |
 | A.2 | [Installing and Using Titan on Windows](windows-build.md) | Experimental MSYS2 CLANG64 build, system/bundled OpenSSL DLL discovery and distribution, Lua DLL and C helpers, browser builds, and Windows notes. |
-| B | [The `titanc` Toolchain, Linking, and Coverage](toolchain.md) | CLI flags, [`--lint` style diagnostics and in-source exceptions](toolchain.md#linting-with---lint), environment variables, `-o` layout and POSIX backslash limits, `TITAN_PATH_0_6`, [shared and static provider composition](toolchain.md#paired-so--a-outputs-and---static), DSO replacement, `--incremental`, build profiles, and `--coverage`. |
+| B | [The `titanc` Toolchain, Linking, and Coverage](toolchain.md) | CLI flags (`--export-lib`, `--export-framework`), [`--lint` style diagnostics and in-source exceptions](toolchain.md#linting-with---lint), environment variables, `-o` layout and POSIX backslash limits, `TITAN_PATH_0_6`, [shared and static provider composition](toolchain.md#paired-so--a-outputs-and---static), DSO replacement, `--incremental`, build profiles, and `--coverage`. |
 | C | [Lexical, Conversion, and Grammar Reference](grammar.md) | Reserved and contextual words, member-name rules, operator precedence, conversion boundary matrix, and complete EBNF grammar. |
 | D | [Design Principles and Lineage](philosophy.md) | The Lua performance bargain, Titan's five core design commitments, and the LabLua/Typed Lua/Pallene lineage. |

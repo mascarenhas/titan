@@ -516,6 +516,20 @@ output stores one InputStream in both Process fields, so excess, EOF, and close
 are shared. Replacing a configuration slot disposes an old owned capture or
 merged endpoint only when no retained slot still refers to it.
 
+## Undelivered stdio writes
+
+`FileStdio:pump_writes` (`titan/os/stdio.native.titan`) submits queued and
+partial `uv.fs_write` requests after `start_file_write`'s initial registration
+window (`uv.set_accepting`) has already returned. Each physical submission in
+`pump_writes` therefore binds its exact waiter via
+`uv.swap_accepting(entry.completion, entry.number)` and restores the previous
+accepting pair in `defer`. If a `complete_write` callback is consumed without
+finishing delivery (entering `titan.uv`'s
+[fault queue](libuv-runtime.md#consumed-completions-and-the-fault-queue)), the
+binding settles `entry` via `Completion:native_undelivered` while clearing
+`self.writing` so the FIFO write queue does not stall permanently behind a
+faulted write.
+
 ## Spawn transaction and exit delivery
 
 Process configuration applies options in order and owns every unpublished

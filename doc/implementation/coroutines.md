@@ -563,12 +563,16 @@ refuses to create a Runtime; see
 
 ### Synchronous callbacks
 
-`titan_no_switch` (`titan/ffi.h`) is true while a browser synchronous C
-callback runs: the bridge's callback depth is nonzero
-([synchronous C callbacks](browser-bridge.md)). Natively it is the constant 0,
-so these checks fold away. Each check is an inline `if` whose branch alone
-builds the error, so no helper call or string work remains natively. Inside a
-callback:
+`titan_no_switch` (`titan/ffi.h`) is true whenever a synchronous C callback
+runs: either a native or browser [state-scope adoption](foreign-functions.md#state-scopes)
+(`titan_scope_domain` active adoption depth nonzero) or a browser bridge
+synchronous callback ([synchronous C callbacks](browser-bridge.md)).
+`titan/coroutine.titan` also registers the `TITAN_SWITCH_CAP_NO_YIELD_V1`
+capability marker in the Lua registry so `titan_scope_switch_ok` can confirm
+the loaded coroutine module enforces this guard (refusing adoption if a
+pre-`0.6.5` `titan.coroutine` is present). Each check is an inline `if` whose
+branch alone builds the error, so no helper call or string work runs on the
+fast path. Inside a callback:
 
 - `Coroutine:resume`, `Coroutine:error`, `Coroutine:transfer` and
   `coroutine.yield` raise `"coroutine.<operation> is unavailable in a

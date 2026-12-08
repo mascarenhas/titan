@@ -676,8 +676,9 @@ function typed_array_write_owned_f64(dst: BrowserHandle, elem_offset: integer,
 
 ### Mode 2: Zero-copy leaf browser sinks
 
-Mode 2 feeds Titan `string` or counted `owned` C-array slices directly to
-browser leaf sinks without creating an intermediate JS `TypedArray` handle:
+Mode 2 feeds Titan `string`, counted `owned` C-array slices, or raw C pointers
+directly to browser leaf sinks without creating an intermediate JS `TypedArray`
+handle:
 
 ```text
 function blob_from_bytes(src: string, mime_type: string?): BrowserHandle
@@ -702,6 +703,32 @@ function webgl_tex_sub_image_2d_f32(gl: BrowserHandle, target: integer, level: i
     xoffset: integer, yoffset: integer, width: integer, height: integer,
     format: integer, pixel_type: integer, src: owned float[],
     src_offset: integer?, count: integer?)
+function webgl_read_pixels_u8(gl: BrowserHandle, x: integer, y: integer,
+    width: integer, height: integer, format: integer, pixel_type: integer,
+    dst: owned unsigned char[], byte_offset: integer?, byte_length: integer?)
+function canvas_put_image_data_u8(ctx2d: BrowserHandle,
+    src: owned unsigned char[], width: integer, height: integer,
+    dx: integer, dy: integer, dirty_x: integer?, dirty_y: integer?,
+    dirty_width: integer?, dirty_height: integer?)
+function webgl_buffer_sub_data_ptr(gl: BrowserHandle, target: integer,
+    dst_byte_offset: integer, src: foreign const *void, byte_length: integer)
+function webgl_tex_sub_image_2d_ptr(gl: BrowserHandle, target: integer,
+    level: integer, xoffset: integer, yoffset: integer, width: integer,
+    height: integer, format: integer, pixel_type: integer,
+    src: foreign const *void, byte_length: integer)
+function webgl_buffer_data_ptr(gl: BrowserHandle, target: integer,
+    src: foreign const *void, byte_length: integer, usage: integer)
+function webgl_tex_image_2d_ptr(gl: BrowserHandle, target: integer,
+    level: integer, internal_format: integer, width: integer, height: integer,
+    format: integer, pixel_type: integer, src: foreign const *void,
+    byte_length: integer)
+function webgl_read_pixels_ptr(gl: BrowserHandle, x: integer, y: integer,
+    width: integer, height: integer, format: integer, pixel_type: integer,
+    dst: foreign *void, byte_length: integer)
+function canvas_put_image_data_ptr(ctx2d: BrowserHandle,
+    src: foreign const *void, byte_length: integer, width: integer,
+    height: integer, dx: integer, dy: integer, dirty_x: integer?,
+    dirty_y: integer?, dirty_width: integer?, dirty_height: integer?)
 ```
 
 - **`Blob` sinks and `directBlobBorrow`:** By default (`create({ directBlobBorrow: false })`),
@@ -716,10 +743,28 @@ function webgl_tex_sub_image_2d_f32(gl: BrowserHandle, target: integer, level: i
   exact RGBA byte length `width * height * 4` (for `image_data_from_rgba`) or
   at least `width * height * 4` bytes from `byte_offset` (for
   `image_data_from_owned_rgba`).
-- **WebGL sinks:** Require reflection manifest authorization for
-  `invoke: "bufferSubData"` or `invoke: "texSubImage2D"` on `gl` (without
-  `argBrands` or `argCaps` on that rule) and validate pixel-type alignment for
-  `webgl_tex_sub_image_2d*` before creating a transient view over Wasm memory.
+- **WebGL sinks:** Each operation requires an operation-specific reflection
+  manifest `invoke` grant on `gl` (`"bufferSubData"`, `"bufferData"`,
+  `"texSubImage2D"`, `"texImage2D"`, or `"readPixels"`, with no `argBrands` or
+  `argCaps` on that rule—drawing grants do not authorize readback). Pixel
+  uploads and readback (`texSubImage2D`, `texImage2D`, `readPixels`) validate
+  pixel-type alignment before creating a transient view over Wasm memory. For a
+  `width` × `height` rectangle with row stride `s` and `bpp` bytes per pixel,
+  supply `(height - 1) * s + width * bpp` bytes; that span is exact only while
+  `UNPACK_SKIP_ROWS`, `UNPACK_SKIP_PIXELS`, `PACK_SKIP_ROWS`, and
+  `PACK_SKIP_PIXELS` are `0` and no `PIXEL_UNPACK_BUFFER` / `PIXEL_PACK_BUFFER`
+  is bound (the sink neither sets nor inspects pixel-store state). Passing a
+  `nil` pointer with `byte_length == 0` to `webgl_tex_image_2d_ptr` allocates
+  texture storage without initial pixel data. For `_ptr` sinks, the caller
+  guarantees `[ptr, ptr + byte_length)` lies inside one live (and writable, for
+  readback) allocation; `nil` requires `byte_length == 0`.
+- **Canvas 2D `putImageData` sinks:** `canvas_put_image_data_u8` and
+  `canvas_put_image_data_ptr` require a reflection manifest grant for
+  `invoke: "putImageData"` on a `CanvasRenderingContext2D` or
+  `OffscreenCanvasRenderingContext2D` handle, exact RGBA byte length
+  `4 * width * height`, and either all four dirty-rectangle parameters or none.
+  They raise when Wasm linear memory is shared (`SharedArrayBuffer`), because
+  `ImageData` cannot wrap shared memory.
 
 ## Promise async wrappers
 
@@ -882,12 +927,16 @@ Per-family scalar tuples delivered to `listen_dom_events`'s `on_event`:
 
 | Family | Event types | Tuple arguments |
 | --- | --- | --- |
-| Keyboard | `keydown`, `keyup` | `(type, timeStamp, defaultPrevented, code, key, repeat, shiftKey, ctrlKey, altKey, metaKey)` |
+| Keyboard | `keydown`, `keyup` | `(type, timeStamp, defaultPrevented, code, key, repeat, shiftKey, ctrlKey, altKey, metaKey, isComposing)` |
 | Pointer / Mouse | `pointerdown`, `pointermove`, `pointerup`, `pointercancel`, `pointerenter`, `pointerleave`, `pointerover`, `pointerout`, `gotpointercapture`, `lostpointercapture`, `mousemove`, `mousedown`, `mouseup`, `click`, `dblclick`, `contextmenu` | `(type, timeStamp, defaultPrevented, clientX, clientY, button, buttons, pointerId, pointerType, shiftKey, ctrlKey, altKey, metaKey, matchedAttr)` |
 | Wheel | `wheel` | `(type, timeStamp, defaultPrevented, deltaX, deltaY, deltaZ, deltaMode, clientX, clientY, shiftKey, ctrlKey, altKey, metaKey, count)` |
-| Input | `input`, `change` | `(type, timeStamp, defaultPrevented, value, checked, inputType, matchedAttr)` |
+| Input | `input`, `change` | `(type, timeStamp, defaultPrevented, value, checked, inputType, matchedAttr, data, isComposing)` |
+| Before input (IME) | `beforeinput` | `(type, timeStamp, defaultPrevented, matchedAttr, data, inputType, isComposing)` |
+| Composition (IME) | `compositionstart`, `compositionupdate`, `compositionend` | `(type, timeStamp, defaultPrevented, matchedAttr, data)` |
 | Visibility | `visibilitychange` | `(type, timeStamp, defaultPrevented, hidden, visibilityState)` |
 | Other | Any other DOM event | `(type, timeStamp, defaultPrevented, matchedAttr)` |
+
+IME fields are strictly append-only: `isComposing` is appended to keyboard and `input`/`change` tuples, `data` (`string?`, `nil` when `ev.data` is not a string) is appended to `input`/`change`, `beforeinput`, and composition events, and `beforeinput` and `composition*` keep `matchedAttr` in position 4.
 
 ```titan
 local browser = import "browser"

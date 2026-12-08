@@ -185,11 +185,13 @@ accept any type using Lua truthiness (only `nil` and `false` are falsy).
 | `S?` or `S` (with `S -> T`) | `T?` or `T` (non-Interface) | Preserves `nil` for `T?` targets; unwraps and converts for `T` targets (raises if `nil` or narrowing fails). |
 | Satisfying `R` (or `R?`) | Interface `I` (or `I?`) | Only when unwrapping `R? -> I`; constructs a fresh `I` wrapper when present. |
 | `integer` or `float` | `string` | No; **only** as an operand of `..` (`3 as string` is a compile error). |
+| `foreign bool` ↔ `boolean` | `boolean` ↔ `foreign bool` | No (`0` ↔ `false`, nonzero ↔ `true`). |
 | C integer or C float | `integer` or `float` (and vice versa) | Yes when narrowing outside the target range or non-finite float. |
-| `nil` / C array / non-function pointer | Compatible C pointer / `void *` | No (`nil` -> `NULL`). |
+| Proven C integer constant | C integer (including bit-field) | No: compile-time range/width check; misfits and unproved bit-field widths are compile errors. |
+| `nil` / C array / non-function pointer | Compatible C pointer / `void *` | No (`nil` -> `NULL`); escaping temporary `owned` decay is a compile error. |
 | C pointer / `owned` C userdata | `boolean` | No (`NULL` -> `false`, non-null / owned -> `true`). |
-| `string` | C `char *` / `void *` | No (FFI call boundary only; borrowed pointer). |
-| Boxable C value | `value` | Yes for C numbers outside `lua_Integer`/`lua_Number`; no for pointers (lightuserdata), `owned` (full userdata), `Udata *`, or `TValue`. |
+| `string` | `foreign const *char` / `const *unsigned char` / `const *void` | No (requires `const` pointee; borrowed read-only pointer). |
+| Boxable C value | `value` | Yes for C numbers outside `lua_Integer`/`lua_Number`; no for `_Bool` (Lua `boolean`), pointers (lightuserdata), `owned` (full userdata), `Udata *`, or `TValue`. |
 
 ### Dynamic conversion rules (`value as/is T` and Lua boundaries)
 
@@ -335,6 +337,7 @@ statement   ::= ';' | do block end
               | for decl {',' decl} in explist do block end
               | [local] const decllist '=' explist
               | local decllist ['=' explist]
+              | in exp do block end
               | varlist '=' explist | break | raise [exp [',' exp]]
               | defer statement | callstmt
 returnstat  ::= return [explist] [';']
@@ -381,6 +384,7 @@ baseexp       ::= nil | false | true | Numeral | LiteralString
                 | Name [typeargs] | constructor | lambda | '(' exp ')'
                 | '...' [exp] | '#' '...'
                 | foreign foreigntype '.' foreignop
+                | foreign foreigntype '{' [namedarglist] '}'
 foreignop     ::= new '(' [exp] ')' | new_array '(' exp ')'
                 | sizeof | alignof
 suffixexp     ::= '.' AnyName [typeargs] | ':' AnyName [typeargs]
@@ -445,6 +449,7 @@ fstatement    ::= ';' | do fblock end
                 | for fdecl '=' fexp ',' fexp [',' fexp] do fblock end
                 | [local] const fdecllist '=' fexplist
                 | local fdecllist ['=' fexplist]
+                | in fexp do block [else fblock] end
                 | fvarlist '=' fexplist | break | fcallstmt
 freturn       ::= return [fexp] [';']
 fdecl         ::= Name [':' foreigntype]

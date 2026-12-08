@@ -39,6 +39,8 @@ least one module name is required unless you pass `--print-root`,
 | `-L`, `--library-dir DIR` | Add a native library search directory for final links. Repeatable, order preserved. |
 | `-l`, `--link LIB` | Link a native library (comma-separated lists allowed). Repeatable, order preserved without deduplication. |
 | `--ldflag ARG` | Pass one native link argument (for example `--ldflag=-Wl,--as-needed`). Repeatable, order preserved. |
+| `--export-lib NAME` | Link system library `-lNAME` into a Linux/macOS provider and record it in provider metadata so static consumers link it automatically. Repeatable; order and repetition preserved. |
+| `--export-framework NAME` | Link macOS framework `-framework NAME` into a macOS provider and record it for static consumers. Repeatable; order preserved. |
 | `--c-source FILE` | Compile and certify an authored or generated C file under `<output>/.native/`, linked before `-X` payloads. Repeatable, order preserved. |
 | `--print-c-objects` | With `-c` and at least one `--c-source`, print each certified object's absolute path on stdout in argument order. |
 | `-X`, `--extra-object FILE...` | Carry native `.o` or `.a` payloads into linked library providers or final executables. |
@@ -84,13 +86,14 @@ least one module name is required unless you pass `--print-root`,
 ### Incompatible option combinations
 
 - `-q` and `-v` cannot be combined.
-- `-c` rejects link-only options: `--exe`, `-l`, `-L`, `--ldflag`, `-X`, and `--no-uv-bootstrap`.
+- `-c` rejects link-only options: `--exe`, `-l`, `-L`, `--ldflag`, `--export-lib`, `--export-framework`, `-X`, and `--no-uv-bootstrap`.
 - `--exe` and `--no-uv-bootstrap` are valid only for standalone or `--test` executables.
 - `--print-root` cannot be combined with module names or `--print-c-objects`.
 - `--print-ast` cannot be combined with `--incremental` or `--print-c-objects`.
 - `--print-c-objects` requires `-c` and at least one `--c-source`.
 - `--test-dir` requires `--test`; `--test-exclude` requires both `--test` and `--test-dir`.
 - `--test` reserves `titan.test` and rejects it as an explicit root.
+- `--export-lib` and `--export-framework` describe native Unix providers only: they are rejected on Windows, on `--target browser`, and with `--exe`, `--test`, `-c`, or `--lint`. `--export-framework` is supported only on macOS.
 - `--lint` accepts only `-t`, `-T`, `-I`, `-D`, `-u`, `-q`, `-v`, `--test`, `--test-dir`, `--test-exclude`, and the `--lint-*` options; every other build, link, output, or `--print-*` option is rejected. The `--lint-*` options require `--lint`.
 
 ### Selecting the target (`-T` / `--target` and `TITAN_TARGET`)
@@ -158,6 +161,7 @@ status 0 otherwise, warnings included.
 | `unused-local-binding` | warning | A local or loop variable that is never read or written; rename it to `_` (if it has a written initializer, the initializer still runs). |
 | `unused-lambda-param` | warning | The only named parameter of a lambda when it is never used; rename it to `_`. |
 | `prefer-record-call-shorthand` | warning | `Record.new(...)` where deleting `.new` gives the same call ([calling a record](records.md#calling-a-record)); keep any owner type arguments. |
+| `c-number-condition` | warning | Testing a non-`_Bool` C numeric value as a condition (`if`, `while`, `repeat`, `not`, `and`, `or`), which is always truthy in Titan; compare explicitly with `~= 0`. |
 | `unmatched-public-test-signature` | hint | A public `test_*` function in a module importing `test` that `--test` does not discover (it does not take exactly one `test.Context`). |
 | `union-identity-equality` | hint | `==`/`~=` against a freshly constructed variant of an `async`, `uv`, HTTP mode, `reflect.Type`, or `websocket.MessageType` union: union equality is identity, so the result never changes. |
 | `stdlib-import-spelling` | hint | `import "titan.<name>"` where the short standard-library spelling `"<name>"` exists. |
@@ -567,10 +571,15 @@ Native payloads passed with `-X` are carried into both `.so` and `.a`
 providers in command-line order (child archives are flattened into the
 generated `.a`, and metadata-bearing Titan objects are rejected on `-X`).
 Common final-link inputs—Titan's runtime and backtrace archives, `liblua.a`,
-`-l` libraries, and `TITAN_EXTRA_LDFLAGS`—are not copied into package archives
-and are supplied once at final link. In particular, when Titan is installed in
-system-OpenSSL mode, a `--static` executable using `titan.ssl` supplies the
-OpenSSL link flags at final link.
+plain `-l` libraries, and `TITAN_EXTRA_LDFLAGS`—are not copied into package
+archives and are supplied once at final link. When a Linux or macOS provider
+depends on system libraries or macOS frameworks that static consumers must also
+link, pass `--export-lib NAME` (or `--export-framework NAME` on macOS) when
+building the provider: `titanc` links them into the provider and records them
+in its metadata so `--static` executables (and archive-consuming links) replay
+those flags automatically in producer-grouped dependency order. In particular,
+when Titan is installed in system-OpenSSL mode, a `--static` executable using
+`titan.ssl` supplies the OpenSSL link flags at final link.
 
 ### Standalone executables
 

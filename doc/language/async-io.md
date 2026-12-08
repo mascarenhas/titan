@@ -471,6 +471,8 @@ end
 
 Call `fatal` only outside a running Task after the operation's native completion has been consumed. If the wait is still pending, `fatal` injects the exception into that Task immediately; if already settled, it records Runtime failure without disturbing a newer wait. After Task cleanup and native drain, `async.loop()` rethrows the first Runtime error with its original traceback.
 
+For native libuv bindings where the event loop itself consumes a completion whose callback could not finish delivery (for example, an uncaught fault or refused state-scope adoption), `Completion:native_undelivered(number, error, trace)` settles the bound wait—whether still registering or pending—without raising on a stale or finished wait, and records Runtime failure otherwise. Native adapters whose physical `uv` submission happens after the wait's initial registration returns (such as queued or partial writes) bind each submission explicitly with `uv.swap_accepting` / `uv.set_accepting` ([Low-level libuv](standard-library-uv.md)).
+
 ### A public-only File adapter
 
 This minimal read-only adapter (extended with `read` in [async-file-example.titan](async-file-example.titan)) illustrates ownership across cancellation: `open` stores the acquired descriptor on its lexical `File` before cleanup and closes it in `catch` if cancellation replaces the await result; `close` uses `await_cleanup` and restores the descriptor only if submission failed before native acceptance.

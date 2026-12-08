@@ -333,6 +333,62 @@ identify a consumed request's Task early. That is why custom one-shot adapters
 must implement the explicit fatal protocol. It is not universal recovery from
 every foreign-callback mistake or memory failure.
 
+## Consumed completions and the fault queue
+
+All 44 `titan.uv` native callbacks adopt the publishing loop's
+[state scope](foreign-functions.md#state-scopes) (`in <token> do ... catch ... else ... end`)
+instead of `lmacro_clCvalue`/`upvalue[2]` trampolines. Because libuv does not
+tolerate unwinding across C frames and may deliver callbacks when a scope
+adoption is refused or faults, `titan/uv/callback.h` maintains a raw-C,
+allocation-free, Lua-state-free intrusive fault queue (`titan_uv_loop_control`)
+attached to `uv_loop_get_data(loop)`:
+
+* **Five fixed per-owner node slots (`titan_uv_owner_nodes`):** Each native
+  owner embeds `TITAN_UV_SLOTS = 5` non-displacing slots:
+  `TITAN_UV_SLOT_EVENT` (0, coalesced ticks/per-callback data),
+  `TITAN_UV_SLOT_EVENT2` (1, second event source such as stream reads),
+  `TITAN_UV_SLOT_TERMINAL` (2, request completion or `uv_process_t` exit),
+  `TITAN_UV_SLOT_CLOSE` (3, handle close), and `TITAN_UV_SLOT_UNDELIVERED` (4).
+  Giving `uv_process_t` distinct `TERMINAL` (exit) and `CLOSE` slots ensures a
+  queued exit and a subsequent close in the same `uv_run` iteration never
+  overwrite each other. Handles with independent concurrent registrations
+  (streams, processes) track per-kind registration generations.
+* **Two-commit-point retirement:** Each callback dispatch tracks two C-local
+  flags—`committed` (whether the native registration/callback was consumed) and
+  `delivered` (whether the Titan callback completed)—and converts them via
+  `titan_uv_outcome(committed, delivered)` into one of three outcomes:
+  - `TITAN_UV_RETRY` (0): nothing consumed; the event stays at the front of the
+    queue (`titan_uv_deliver` / `titan_uv_redeliver`) to deliver the same
+    arguments on the next sweep (`settle_faults`). When a caller stops a source
+    whose callback data was borrowed only for that invocation,
+    `titan_uv_cancel_payload` rewrites the queued node into a payload-free
+    `UV_ECANCELED` report.
+  - `TITAN_UV_UNDELIVERED` (1): the native completion was consumed, but user
+    delivery did not finish (e.g., an uncaught fault or refused adoption).
+    `titan_uv_undelivered` links `TITAN_UV_SLOT_UNDELIVERED` (with
+    `dispatch = NULL`) carrying the exact registration generation.
+  - `TITAN_UV_DELIVERED` (2): normal completion.
+* **Accepted-wait settlement (`uv.Settlement`, `Completion:native_undelivered`):**
+  `titan/async/runtime.native.titan` calls `uv.set_accepting(wait.native_hook,
+  wait.epoch)` around each wait's registration (`begin_registration` /
+  `end_registration`, with `native_hook` created once per wait so binding
+  allocates nothing). Adapters that submit delayed or partial requests after
+  registration returns (see [Undelivered stdio writes](os-library.md#undelivered-stdio-writes))
+  use `uv.swap_accepting` and restore the previous binding in `defer`. When
+  `settle_faults` pops an undelivered node, it invokes
+  `Completion:native_undelivered(number, error, trace)` (in `titan/async/async.titan`),
+  which settles the exact wait in **both** `WAIT_REGISTERING` and `WAIT_PENDING`
+  phases (preventing a later `REGISTERING -> PENDING` transition on an already
+  consumed result) and otherwise latches Runtime failure without raising.
+* **GC root retention through disposition:** `titan/uv/uv.native.titan` keeps
+  every active traced owner rooted in `loop.active_owners` (keyed by
+  `dispatch_depth` and `queued_nodes`) before clearing its registration
+  callback and through the entire callback disposition. `finish_root` removes
+  the owner only once `dispatch_depth == 0`, `queued_nodes == 0`, and no active
+  registration remains, so a faulting or self-closing callback's owner survives
+  a forced GC while its undelivered node waits for the sweep. `loop_finalize`
+  retires remaining loop state cleanly during teardown.
+
 ## Explicit suspend, Task status, listeners, and combinators
 
 `SuspendCancelAction` is `function (): ()`. `suspend` uses its `ResumeToken`

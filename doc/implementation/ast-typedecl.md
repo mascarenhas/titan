@@ -229,6 +229,9 @@ const module variables alike.
 | `StatBreak` | — | `break`; the checker tracks it per loop frame for non-fallthrough analysis |
 | `StatRaise` | `exp`, `trace` | `raise <exp>[, <trace>]`; nil `exp` is a bare re-raise, nil `trace` lets the handler capture one ([Error handling](error-handling.md#frontend-representation)) |
 | `StatTry` | `block`, `catchblock`, `finallyblock` | built by the parser's `do ... catch` and `defer` lowering; see [Error handling](error-handling.md#frontend-representation) |
+| `StatPublish` | `scope`, `block` | `in <scope> do ... end` state-scope publication in ordinary Titan code ([State scopes](foreign-functions.md#state-scopes)) |
+| `StatAdopt` | `scope`, `body`, `elseblock` | `in <token> do ... [catch ...] [else ...] end` state-scope adoption in a `foreign function`; `body` is the protected `StatTry` of the `do`/`catch` bodies |
+| `StatScopeOp` | `op`, `publish` | checker-created retract step (`op = "retract"`) emitted in the `finallyblock` of `StatPublish` |
 
 ### Variables (lvalues)
 
@@ -246,6 +249,7 @@ to use it as an expression.
 | `ExpCall` | `exp`, `args`, `typeargs` | parser output may carry any of the four `Args*` forms below; successful named calls are normalized before codegen |
 | `ExpVar` | `var` | |
 | `ExpForeignType` | `type` | foreign type operand of `.new`, `.new_array`, `.sizeof`, or `.alignof`; never an ordinary first-class value |
+| `ExpForeignLiteral` | `type`, `fields` | `foreign T { f = e, ... }` by-value C struct or union literal ([C struct literals](c-ffi-expressions.md#c-struct-literals)) |
 | `ExpUnop` | `op`, `exp` | `op` ∈ `"not"`, `"#"`, `"-"`, `"~"` |
 | `ExpBinop` | `lhs`, `op`, `rhs` | `op` is the literal operator string (`"+"`, `"=="`, `"and"`, ...) |
 | `ExpConcat` | `exps` | `..` is flattened to one n-ary node at parse time; all-literal operands are constant-folded into an `ExpString` |

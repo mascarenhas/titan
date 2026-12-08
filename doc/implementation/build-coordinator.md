@@ -1263,7 +1263,8 @@ are never part of `spec.outputs`. Each target owns
   * **`compiler` fallback (`backend == "none"`, including Windows).** Parses
     `argv` with a finite grammar (expanding `-Wl,` comma tokens): ordered and
     repeated `-L`, `-l<name>`/`-l:<file>` with `-static` and forwarded
-    `-Bstatic`/`-Bdynamic` selection, raw archive/object/import-library
+    `-Bstatic`/`-Bdynamic` selection, `-F`/`-framework <name>` framework
+    options, raw archive/object/import-library
     operands (each must be a regular file whose `incremental.native_input_kind`
     is an archive, object, or shared library), and the file-taking
     `--just-symbols` and `--retain-symbols-file` operands. Value-taking options
@@ -1282,11 +1283,17 @@ are never part of `spec.outputs`. Each target owns
     through `<compiler_argv> -print-file-name=<candidate>`; because separate
     queries do not reveal the compiler's directory order, candidates found in
     different implicit directories fail with `ambiguous compiler library search
-    order: <name>`. Any other option, a text linker script, a
-    thin archive, an unknown format, or an unresolvable library or file makes
-    the link uncacheable (for example `unsupported native linker input
-    mechanism: <flag>` or `cannot resolve native file: <path>`) instead of
-    certifying an incomplete input set.
+    order: <name>`. Each `-framework <name>` is resolved strictly through
+    explicit `-F` directories on `argv` (`resolve_framework`, preserving POSIX
+    symlink/`..` traversal and never consulting `-v -E` header search paths);
+    if the configured `compiler_argv` itself defines `-F` paths, if both a
+    binary and a `.tbd` stub exist in the same `.framework` bundle, or if no
+    explicit `-F` directory resolves the framework, the fallback declines so
+    the link stays uncached. Any other option, a text linker script, a thin
+    archive, an unknown format, or an unresolvable library or file makes the
+    link uncacheable (for example `unsupported native linker input mechanism:
+    <flag>` or `cannot resolve native file: <path>`) instead of certifying an
+    incomplete input set.
 
 The hashed copy of `input` replaces path operands in `argv`, the output paths,
 and the paths in `FILE_FIELDS` and `native_policy.files` with their
