@@ -579,6 +579,38 @@ function setboxed(ctx, typ --[[:table]], dst --[[:string]], src --[[:string]])
     end
 end
 
+-- `setboxed` above publishes a typed carrier: a `foreign bool` stays the
+-- integer 0/1 that every reader of a typed slot, Array element or Map entry
+-- expects (the ABI 2 contract with modules built by 0.6.4). A scalar erasure
+-- is different: the value becomes a dynamically typed TValue whose reader
+-- checks its tag (`value`, an erased generic `T`, a C `TValue`, an argument or
+-- result crossing a Lua-stack call). There a C `_Bool` is a Lua boolean, and
+-- an absent `(foreign bool)?` is nil.
+function coder._box_erased(ctx, typ --[[:table]], dst --[[:string]], src --[[:string]])
+    if types.is_c_bool(typ) then
+        return render("titan_setbvalue($DST, (($SRC) != 0));", {
+            DST = dst,
+            SRC = src,
+        })
+    elseif coder._is_native_option(typ) and types.is_c_bool(typ.base) then
+        return render([[
+            do {
+                $TYPE _titan_option = $SRC;
+                if (_titan_option.present) {
+                    titan_setbvalue($DST, (_titan_option.value != 0));
+                } else {
+                    setnilvalue($DST);
+                }
+            } while (0);
+        ]], {
+            TYPE = coder._native_option_ctype(typ),
+            DST = dst,
+            SRC = src,
+        })
+    end
+    return setboxed(ctx, typ, dst, src)
+end
+
 -- Publish a compiler-internal TValue slot through a Lua accessor.  This is
 -- type-aware for Array and Option(Array); every other internal slot already
 -- has its Lua-visible representation.
@@ -1028,6 +1060,12 @@ function coder._checked_coercion_plan_impl(
         assert(source._tag == "Type.COwned"
                and target._tag == "Type.Boolean",
             use .. " has a mismatched C-owner truthiness operation")
+    elseif op == "c_bool_to_boolean" then
+        assert(types.is_c_bool(source) and target._tag == "Type.Boolean",
+            use .. " has a mismatched C-bool-to-boolean operation")
+    elseif op == "boolean_to_c_bool" then
+        assert(source._tag == "Type.Boolean" and types.is_c_bool(target),
+            use .. " has a mismatched boolean-to-C-bool operation")
     elseif op == "c_pointer_truthiness" then
         assert(coder._is_c_pointer_plan_type(source)
                and target._tag == "Type.Boolean",
@@ -1054,7 +1092,9 @@ function coder._checked_coercion_plan_impl(
                 source, target),
             use .. " has a mismatched C void-to-object-pointer operation")
     elseif op == "string_to_c_pointer" then
-        assert(types.is_string_to_c_pointer_coercion(source, target),
+        -- The coder cannot tell a written cast from an implicit sink here and
+        -- need not: the checker's plan already made that decision.
+        assert(types.is_string_to_c_pointer_coercion(source, target, true),
             use .. " has a mismatched string-to-C-pointer operation")
     elseif op == "c_value_to_value" then
         assert(coder._is_boxable_c_value_plan_type(source)

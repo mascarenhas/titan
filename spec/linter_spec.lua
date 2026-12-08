@@ -487,6 +487,28 @@ function truthiness(flags: {boolean}, i: integer): boolean
 end
 ]==])
 
+fixture("cnumbers", { "c-number-condition" }, [==[
+function conditions(n: foreign int, d: foreign double, b: foreign bool,
+                    ob: (foreign bool)?, p: foreign *int, flag: boolean): integer
+  if n then return 1 end --! c-number-condition
+  if d then return 2 end --! c-number-condition
+  while n do n = n - 1 end --! c-number-condition
+  repeat n = n + 1 until n --! c-number-condition
+  if not d then return 3 end --! c-number-condition
+  local x = n and flag --! c-number-condition
+  local y = d or flag --! c-number-condition
+  if b then return 4 end
+  if not b then return 5 end
+  if ob then return 6 end
+  if p then return 7 end
+  if n ~= 0 then return 8 end
+  if b and flag then return 9 end
+  if flag and n ~= 0 then return 10 end
+  if x and y then return 11 end
+  return 0
+end
+]==])
+
 fixture("iface", { "ephemeral-interface-map-key" }, [==[
 interface Keyed
   function id(): integer
@@ -1017,19 +1039,20 @@ describe("titanc --lint rule configuration", function()
 
     it("keeps the documented rule inventory and default severities", function()
         local rules = linter.rules()
-        assert.equal(19, #rules)
+        assert.equal(20, #rules)
         local candidates = 0
         for _, rule in ipairs(rules) do
             if rule.candidate then candidates = candidates + 1 end
             assert.equal(rule.severity == "warning" and "emit" or "off", modes({})[rule.id])
         end
-        assert.equal(4, candidates)
+        assert.equal(5, candidates)
         -- Adjudicated promotions (doc/implementation/driver.md#lint-rules).
         local defaults = {}
         for _, rule in ipairs(rules) do
             if rule.severity == "warning" then defaults[#defaults + 1] = rule.id end
         end
-        assert.same({ "unused-local-binding", "unused-lambda-param", "prefer-record-call-shorthand" }, defaults)
+        assert.same({ "unused-local-binding", "unused-lambda-param", "prefer-record-call-shorthand",
+            "c-number-condition" }, defaults)
     end)
 
     it("applies enable, allow and deny strictly left to right", function()

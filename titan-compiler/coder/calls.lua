@@ -667,7 +667,7 @@ function nativetoforeignexp(ctx, exp, cexp, target, projection)
             $ANCHOR
         ]], {
             CTMP = ctmp,
-            SETTMP = setboxed(ctx, exp._type, "&" .. tmpname, cexp),
+            SETTMP = coder._box_erased(ctx, exp._type, "&" .. tmpname, cexp),
             ANCHOR = setslot(types.Value(), tmpslot, tmpname),
         }), tmpname
     end
@@ -1914,7 +1914,7 @@ function coder._emit_vcslow_helpers(tlcontext, sigs, emit_item)
             local aname = "_arg_" .. i
             table.insert(cparams, cvardecl(helper_ctx, adj, aname))
             table.insert(argpushes,
-                setboxed(helper_ctx, atype, "s2v(L->top.p)", aname)
+                coder._box_erased(helper_ctx, atype, "s2v(L->top.p)", aname)
                 .. " L->top.p++;")
         end
         local nresults = #entry.visible_types
@@ -2351,7 +2351,7 @@ function codevaluecall(ctx, node)
     for i = 1, pushfixed do
         if argnames[i] then
             table.insert(argpushes,
-                setboxed(ctx, argtypes[i], "s2v(L->top.p)", argnames[i])
+                coder._box_erased(ctx, argtypes[i], "s2v(L->top.p)", argnames[i])
                 .. " L->top.p++;")
         end
     end
@@ -2376,7 +2376,7 @@ function codevaluecall(ctx, node)
         }))
         for _, name in ipairs(inputtail) do
             table.insert(argpushes,
-                setboxed(ctx, callee_vararg, "s2v(L->top.p)", name)
+                coder._box_erased(ctx, callee_vararg, "s2v(L->top.p)", name)
                 .. " L->top.p++;")
         end
         local pushstats, pushexp
@@ -2406,7 +2406,7 @@ function codevaluecall(ctx, node)
         ]], {
             COUNT = checked_input_count,
             PUSHSTATS = pushstats,
-            SETSLOT = setboxed(ctx,
+            SETSLOT = coder._box_erased(ctx,
                 node._arg_adjustment.open_source._tag == "Ast.ExpDots"
                 and inputrun.elem or callee_vararg,
                 "s2v(L->top.p)", pushexp),
@@ -2414,7 +2414,7 @@ function codevaluecall(ctx, node)
     else
         for _, vexp in ipairs(vargexps) do
             table.insert(argpushes,
-                setboxed(ctx, callee_vararg, "s2v(L->top.p)", vexp)
+                coder._box_erased(ctx, callee_vararg, "s2v(L->top.p)", vexp)
                 .. " L->top.p++;")
         end
     end
@@ -2439,7 +2439,7 @@ function codevaluecall(ctx, node)
         ]], {
             SRC = va.cname,
             START = source_start,
-            SETSLOT = setboxed(ctx, va.elem, "s2v(L->top.p)",
+            SETSLOT = coder._box_erased(ctx, va.elem, "s2v(L->top.p)",
                 render("$SRC->args[$START + _vpj]",
                     { SRC = va.cname, START = source_start })),
         }))

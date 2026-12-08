@@ -2820,11 +2820,16 @@ describe("Titan types", function()
                     void_pointer, function_pointer)).conversion.op)
             assert.falsy(types.coercion(
                 void_pointer, function_pointer))
-            -- String keeps its established implicit byte-buffer conversion,
-            -- rather than participating in the GC-identity conversion.
+            -- String keeps its implicit byte-buffer conversion to a const
+            -- pointee (a mutable one needs a written cast), rather than
+            -- participating in the GC-identity conversion.
+            local const_void_pointer = types.CPointer(types.CVoid(), {"const"})
             assert.equal("string_to_c_pointer",
                 assert(types.coercion(
-                    types.String(), void_pointer)).op)
+                    types.String(), const_void_pointer)).op)
+            assert.falsy(types.coercion(types.String(), void_pointer))
+            assert.equal("string_to_c_pointer", assert(types.written_cast(
+                types.String(), void_pointer)).coercion.op)
             assert.falsy(types.is_gc_identity_void_pointer_cast(
                 types.String(), void_pointer))
 

@@ -1512,6 +1512,14 @@ local function is_c_integer(t)
     return t and t._tag == "Type.CInteger"
 end
 
+-- C99 `_Bool`, directly or through typedefs (`bool`, `typedef bool QB`). No
+-- other C integer is a truth value: `BOOL`, enums and `int` stay numbers.
+local function is_c_bool(t)
+    t = resolved_c(t)
+    return t ~= nil and t._tag == "Type.CInteger" and t.spelling == "_Bool"
+end
+types.is_c_bool = is_c_bool
+
 function types.is_c_enum_integer_conversion(source, target)
     source, target = resolved_c(source), resolved_c(target)
     return source and target
@@ -1824,10 +1832,16 @@ function types.is_pointer_to_string_cast(source, target)
         and target._tag == "Type.String"
 end
 
-function types.is_string_to_c_pointer_coercion(source, target)
+-- A Titan string is immutable and may be interned and shared, so only a
+-- pointer to a `const` pointee may borrow its bytes implicitly. A written
+-- cast (`written`) is the programmer's assertion that the callee does not
+-- write through a mutable pointer type.
+function types.is_string_to_c_pointer_coercion(source, target, written)
     return source._tag == "Type.String"
         and (is_c_char_pointer(target)
              or is_c_void_pointer(target))
+        and (written == true
+             or types.c_pointer_has_qual(target, "const"))
 end
 
 -- A written cast of one of these statically GC-backed Titan values to C
@@ -1911,6 +1925,7 @@ function types.is_truthy(typ)
     return tag ~= "Type.Nil" and tag ~= "Type.Value" and tag ~= "Type.Option"
         and tag ~= "Type.Boolean"
         and tag ~= "Type.CPointer"
+        and not is_c_bool(typ)
 end
 
 -- Returns true if type always holds falsy values
@@ -4566,7 +4581,14 @@ local function coercion_impl(source, target, policy, seen)
     matches[target] = false
 
     local result
-    if is_c_integer(source) and target._tag == "Type.Integer" then
+    if is_c_bool(source) and target._tag == "Type.Boolean" then
+        -- `_Bool` is C's truth value, so it converts both ways at a typed
+        -- sink. The two arms precede the generic C-integer ones, which keep
+        -- serving `_Bool` <-> `integer`.
+        result = coercion_plan("c_bool_to_boolean", source, target)
+    elseif source._tag == "Type.Boolean" and is_c_bool(target) then
+        result = coercion_plan("boolean_to_c_bool", source, target)
+    elseif is_c_integer(source) and target._tag == "Type.Integer" then
         result = coercion_plan("c_integer_to_integer", source, target)
     elseif source._tag == "Type.Integer" and is_c_integer(target) then
         result = coercion_plan("integer_to_c_integer", source, target)
@@ -4608,7 +4630,8 @@ local function coercion_impl(source, target, policy, seen)
     elseif types.is_c_void_to_object_pointer_coercion(source, target) then
         result = coercion_plan(
             "c_void_to_object_pointer", source, target)
-    elseif types.is_string_to_c_pointer_coercion(source, target) then
+    elseif types.is_string_to_c_pointer_coercion(
+            source, target, policy ~= nil and policy.written_cast == true) then
         result = coercion_plan("string_to_c_pointer", source, target)
     elseif c_value_compatible(source)
        and target._tag == "Type.Value" then
@@ -4940,7 +4963,14 @@ function types.written_cast(source, target, policy)
         end
     end
 
-    local direct = coercion_impl(source, target, policy or {}, {})
+    -- A written cast admits the same direct coercions as an implicit sink,
+    -- plus the ones that are sound only as an assertion by the programmer
+    -- (`string` to a mutable C pointer). The flag follows the policy into the
+    -- recursive Option plans.
+    local written_policy = {}
+    for key, value in pairs(policy or {}) do written_policy[key] = value end
+    written_policy.written_cast = true
+    local direct = coercion_impl(source, target, written_policy, {})
     if direct then
         return plan("written_cast", {
             op = "coercion",

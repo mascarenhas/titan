@@ -244,9 +244,16 @@ function toboolean(typ --[[:table]], src --[[:string]])
     if types.is_truthy(typ) then return "1"
     elseif types.is_falsy(typ) then return "0"
     elseif typ._tag == "Type.Boolean" then return src
+    elseif types.is_c_bool(typ) then
+        -- C truth of a `_Bool` (other C numbers are Titan numbers: truthy).
+        tmpl = "(($SRC) != 0)"
     elseif typ._tag == "Type.Value" then
         tmpl = "!l_isfalse(&$SRC)"
     elseif coder._is_native_option(typ) then
+        if types.is_c_bool(typ.base) then
+            -- Present and true, exactly as `boolean?` below.
+            return coder._native_bool_option_truth(src)
+        end
         return coder._option_present(typ, src)
     elseif typ._tag == "Type.Option" and typ.base._tag == "Type.Boolean" then
         tmpl = "!l_isfalse(&$SRC)"

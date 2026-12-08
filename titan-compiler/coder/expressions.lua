@@ -1703,8 +1703,8 @@ function codebinaryop(ctx, node, _)
             local ldecl, lboxed = newtmp(ctx, types.Value())
             local rdecl, rboxed = newtmp(ctx, types.Value())
             stats = stats .. ldecl .. rdecl
-                .. setboxed(ctx, node.lhs._type, "&" .. lboxed, left)
-                .. setboxed(ctx, node.rhs._type, "&" .. rboxed, right)
+                .. coder._box_erased(ctx, node.lhs._type, "&" .. lboxed, left)
+                .. coder._box_erased(ctx, node.rhs._type, "&" .. rboxed, right)
             equal = "luaV_rawequalobj(&" .. lboxed .. ", &" .. rboxed .. ")"
         end
         return stats, op == "!=" and "!(" .. equal .. ")" or equal
@@ -3139,7 +3139,7 @@ function codeexp_dispatch(ctx, node, iscondition, target)
         ]], {
             EXPSTATS = cstats,
             TMPTARGET = ctmp,
-            SETSLOT = setboxed(ctx, node.exp._type, "&" .. tmpname, cexp)
+            SETSLOT = coder._box_erased(ctx, node.exp._type, "&" .. tmpname, cexp)
         }), tmpname
     elseif tag == "Ast.ExpCast" and node.exp._type._tag == "Type.Integer" and node._type._tag == "Type.Float" then
         -- cast from integer to float

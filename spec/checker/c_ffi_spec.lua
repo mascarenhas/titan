@@ -1158,7 +1158,7 @@ describe("C FFI type checking", function()
         with_header([[
             typedef int ffi_int;
             extern int sum4(int xs[4]);
-            extern int slen(char s[]);
+            extern int slen(const char s[]);
         ]], function(header)
             local ok, err = run_checker([[
                 foreign import "]] .. header .. [["

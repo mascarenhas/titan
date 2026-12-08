@@ -14,6 +14,11 @@ for i, spelling in ipairs(spellings) do
     names[spelling] = "titan_native_option_" .. tostring(i)
 end
 
+-- `(foreign bool)?` is truthy when present and true, as `boolean?` is. The
+-- helper evaluates its operand once, whatever expression supplies it. It has
+-- its own guard: a translation unit may already hold the carrier typedefs.
+local BOOL_OPTION_TRUTH = "titan_native_bool_option_truth"
+
 function coder._is_native_option(typ)
     if typ._tag ~= "Type.Option" then return false end
     local base = types.resolve_c_typedef(typ.base)
@@ -37,6 +42,11 @@ function coder._native_option_declarations()
             .. name .. " *args; } " .. name .. "_varg;"
     end
     result[#result + 1] = "#endif"
+    result[#result + 1] = "#ifndef TITAN_NATIVE_BOOL_OPTION_TRUTH"
+    result[#result + 1] = "#define TITAN_NATIVE_BOOL_OPTION_TRUTH"
+    result[#result + 1] = "static inline int " .. BOOL_OPTION_TRUTH .. "("
+        .. names["_Bool"] .. " option) { return option.present && option.value; }"
+    result[#result + 1] = "#endif"
     return table.concat(result, "\n")
 end
 
@@ -45,6 +55,10 @@ function coder._option_present(typ, source)
         return "(" .. source .. ").present"
     end
     return "!ttisnil(&(" .. source .. "))"
+end
+
+function coder._native_bool_option_truth(source)
+    return BOOL_OPTION_TRUTH .. "(" .. source .. ")"
 end
 
 function coder._option_nil(typ, destination)
