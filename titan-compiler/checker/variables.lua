@@ -711,6 +711,9 @@ function checkargs(callable, args, loc, fname, st, errors,
             slot_term = function(i)
                 return "argument " .. i .. " of call to " .. fname
             end,
+            -- A call argument lives as long as the call; a constructor's
+            -- argument is stored.
+            allow_temporary_c_owner = not nominal_constructor,
             check_expression = nominal_constructor and function(
                     exp, est, eerrors, context, demand, index)
                 checker._nominal_argument_demand(

@@ -103,7 +103,8 @@ function check_named_args(
             local term =
                 "named argument '" .. field.name .. "' of " .. fname
             local exp = coerce_and_check(
-                field.exp, ptype, term, errors, field.loc)
+                field.exp, ptype, term, errors, field.loc, nil, nil,
+                not nominal_constructor)
             if supplied[index] then
                 checker.typeerror(errors, field.loc,
                     "named argument '%s' is supplied more than once", field.name)
@@ -2356,7 +2357,7 @@ function generic_close_generic_adjusted_arguments(
             local source = exp
             local replacement = coerce_and_check(exp, target,
                 "argument " .. index .. " of " .. term,
-                errors, exp.loc)
+                errors, exp.loc, nil, nil, not node._nominal_constructor)
             replace_adjusted_value(adjusted, source, replacement)
             for position, argument in ipairs(args) do
                 if argument == source then args[position] = replacement end
@@ -2368,7 +2369,8 @@ function generic_close_generic_adjusted_arguments(
             if signature.varargtype._tag ~= "Type.Invalid"
                and exp._type._tag ~= "Type.Invalid" then
                 local replacement = coerce_and_check(exp, signature.varargtype,
-                    "variadic argument of " .. term, errors, exp.loc)
+                    "variadic argument of " .. term, errors, exp.loc, nil, nil,
+                    not node._nominal_constructor)
                 replace_adjusted_value(adjusted, exp, replacement)
             end
         end
@@ -2650,6 +2652,7 @@ function generic_infer_named_call(context, signature, fields,
         deferred = deferred,
         supplied = supplied,
         checked = checked,
+        nominal_constructor = nominal_constructor,
     }
 end
 
@@ -2681,7 +2684,7 @@ function generic_close_named_inference_plan(
             local replacement = coerce_and_check(field.exp,
                 closed.params[index],
                 "named argument '" .. field.name .. "' of " .. term,
-                errors, field.loc)
+                errors, field.loc, nil, nil, not plan.nominal_constructor)
             if plan.supplied[index] == field then
                 dense[index] = replacement
                 order[#order + 1] = index

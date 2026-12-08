@@ -523,7 +523,8 @@ checkexp = util.make_visitor({
                     if not adjustment then return exp end
                     local adjusted, consumed = trycoerce(
                         exp, adjustment.target, errors,
-                        "equality operand", maybe3.from_optional(adjustment))
+                        "equality operand", maybe3.from_optional(adjustment),
+                        nil, true)
                     assert(consumed == adjustment,
                         "equality operand lost its ComparisonPlan adjustment")
                     return adjusted

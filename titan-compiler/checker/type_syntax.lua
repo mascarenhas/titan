@@ -899,10 +899,56 @@ function adjust_unsafe_c_pointer(source, target, errors, use)
     return n
 end
 
+-- Whether `coercion` decays an owned C value (or an Option of one) to a
+-- borrowed C pointer, directly or as the inner step of an Option plan.
+function decays_c_owner(coercion)
+    if type(coercion) ~= "table" then return false end
+    if coercion.kind == "direct_coercion" then
+        return decays_c_owner(coercion.coercion)
+    elseif coercion.kind ~= "coercion" then
+        return false
+    end
+    local op = coercion.op
+    if op == "option_map" or op == "option_wrap" or op == "option_force" then
+        return decays_c_owner(coercion.inner)
+    end
+    local source = types.resolve_c_typedef(coercion.source)
+    return (op == "c_pointer" or op == "c_object_to_void_pointer")
+        and source ~= nil and source._tag == "Type.COwned"
+end
+
+-- An owned C value that nothing retains: the result of a call (an
+-- allocation pseudo-call or a function returning `owned`), or an `and`/`or`
+-- that may select one. A variable, field or element is a retained owner.
+function is_temporary_c_owner(exp)
+    while exp and (exp._tag == "Ast.ExpAdjust"
+                   or (exp._tag == "Ast.ExpCast" and exp._implicit_coercion)) do
+        exp = exp.exp
+    end
+    if not exp then return false end
+    local tag = exp._tag
+    if tag == "Ast.ExpCall" then
+        return true
+    elseif tag == "Ast.ExpBinop" and (exp.op == "and" or exp.op == "or") then
+        local function owned_temporary(side)
+            local typ = side and side._type
+            if typ and typ._tag == "Type.Option" then typ = typ.base end
+            typ = typ and types.resolve_c_typedef(typ)
+            return typ ~= nil and typ._tag == "Type.COwned"
+                and is_temporary_c_owner(side)
+        end
+        return owned_temporary(exp.lhs) or owned_temporary(exp.rhs)
+    end
+    return false
+end
+
 -- Implementation notes: doc/implementation/checker.md#trycoerce-tryforce-trytostr
 -- `sink` is the C field of a member store, when the sink is one.
+-- `allow_temporary_c_owner` marks a sink that does not outlive the
+-- expression (a call argument, an equality operand): only there may a
+-- temporary owned C value decay to a borrowed pointer.
 function trycoerce(source, target, errors, use,
-                         precomputed_adjustment, sink)
+                         precomputed_adjustment, sink, allow_temporary_c_owner)
     if reject_const_c_mutable_address(
             source, target, errors, use) then
         return failed_c_adjustment(source, target), nil, true
@@ -965,6 +1011,17 @@ function trycoerce(source, target, errors, use,
     else
         adjustment = maybe3.get_checked(prepared, "precomputed adjustment")
         interface_conversion = adjustment and adjustment.interface_conversion
+    end
+    if errors and adjustment and prepared.tag == "unknown" and not allow_temporary_c_owner
+       and decays_c_owner(adjustment) and is_temporary_c_owner(source) then
+        checker.typeerror(errors, source.loc,
+            "temporary owned C value of type '%s' cannot implicitly decay to "
+            .. "borrowed pointer '%s'%s because no variable or owner retains it; "
+            .. "store it in an 'owned' field or local, or use a synthesized "
+            .. "record constructor for fused storage",
+            types.tostring(source._type), types.tostring(target),
+            use and (" in " .. use) or "")
+        return failed_c_adjustment(source, target), nil, true
     end
     if not adjustment then
         if report_interface_failure(
@@ -1040,9 +1097,11 @@ function trycoerce(source, target, errors, use,
 end
 
 function coerce_and_check(source, target, term, errors, loc,
-                                precomputed_adjustment, sink)
+                                precomputed_adjustment, sink,
+                                allow_temporary_c_owner)
     local exp, adjustment, precise_error = trycoerce(
-        source, target, errors, term, precomputed_adjustment, sink)
+        source, target, errors, term, precomputed_adjustment, sink,
+        allow_temporary_c_owner)
     if adjustment and adjustment.kind ~= "identity" then
         local stored = exp._adjustment
             or exp._assignment_adjustment

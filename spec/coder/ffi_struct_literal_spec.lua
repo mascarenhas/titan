@@ -226,9 +226,12 @@ describe("C struct literal code generation", function()
                 }) as integer
             end
 
+            -- A temporary owner cannot decay into a field (nothing would
+            -- retain it); a local owner can, and stays rooted.
             function owned_lengths(collect: function()): integer
+                local bytes = owned_text(7)
                 return ffi.sl_text_length(foreign sl_text {
-                    a = owned_text(7),
+                    a = bytes,
                     b = (function(): string collect(); return fresh(2) end)(),
                 }) as integer
             end

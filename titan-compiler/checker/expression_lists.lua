@@ -32,6 +32,9 @@ function result_demand(fixed, tail, opts)
         slot_term = opts.slot_term,
         -- The C field a fixed slot stores into, for a member assignment.
         slot_sink = opts.slot_sink,
+        -- The slots do not outlive the expression (call arguments): a
+        -- temporary owned C value may decay to a borrowed pointer there.
+        allow_temporary_c_owner = opts.allow_temporary_c_owner,
         loc = opts.loc,
         open_term = opts.open_term,
         return_arity = opts.return_arity,
@@ -103,11 +106,13 @@ function mark_discarded(exp)
     end
 end
 
-function coerce_demanded_value(exp, target, term, errors, sink)
+function coerce_demanded_value(exp, target, term, errors, sink,
+                               allow_temporary_c_owner)
     target = expected_type(target)
     if not target then return exp end
     local source = exp
-    exp = coerce_and_check(exp, target, term, errors, exp.loc, nil, sink)
+    exp = coerce_and_check(exp, target, term, errors, exp.loc, nil, sink,
+        allow_temporary_c_owner)
     if source._missing_value then exp._missing_value = true end
     return exp
 end
@@ -129,6 +134,7 @@ function remaining_demand(demand, first)
         slot_sink = demand.slot_sink and function(i)
             return demand.slot_sink(first + i - 1)
         end or nil,
+        allow_temporary_c_owner = demand.allow_temporary_c_owner,
         loc = demand.loc,
         open_term = demand.open_term,
         return_arity = demand.return_arity,
@@ -369,7 +375,8 @@ function adjust_explist(exps, demand, st, errors)
         local index = next_fixed
         local term = intail and demand.term or demand_term(demand, index)
         exp = coerce_demanded_value(exp, target, term, errors,
-            not intail and demand.slot_sink and demand.slot_sink(index) or nil)
+            not intail and demand.slot_sink and demand.slot_sink(index) or nil,
+            demand.allow_temporary_c_owner)
         if intail then
             exp._demand_tail = true
             table.insert(adjusted.tail_scalars, exp)
