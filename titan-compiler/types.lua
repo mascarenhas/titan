@@ -129,10 +129,12 @@ end
 
 local raw_CStruct = types.CStruct
 function types.CStruct(cname, tagname, typedef, fields, complete, has_fam,
-                       origin, has_const_member)
+                       origin, has_const_member, opaque_builtin)
     local result = raw_CStruct(cname, tagname, typedef, fields, complete, has_fam)
     result.origin = origin
     if has_const_member then result.has_const_member = true end
+    -- "storage" or "value" for the state-scope builtins of titan/scope.h.
+    result.opaque_builtin = opaque_builtin
     return result
 end
 
@@ -5857,7 +5859,11 @@ function types.serialize(t, seen_ctypes)
         end
         local origin = types.c_declaration_origin(t)
         local tail = ""
-        if t.has_const_member then
+        if t.opaque_builtin then
+            tail = "," .. serialize_literal(origin) .. ","
+                .. tostring(t.has_const_member == true) .. ","
+                .. serialize_literal(t.opaque_builtin)
+        elseif t.has_const_member then
             tail = "," .. serialize_literal(origin) .. ",true"
         elseif origin then
             tail = "," .. serialize_literal(origin)

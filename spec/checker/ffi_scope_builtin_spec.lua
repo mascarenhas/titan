@@ -113,4 +113,28 @@ describe("state scope builtin types", function()
             end
         ]])
     end)
+
+    it("imports token and scope signatures from a compiled provider", function()
+        local ok, err = pcall(function()
+            local errs = h.check_against_so({ { name = "scope_builtin_provider", src = [[
+                foreign function echo(token: titan_scope_token): titan_scope_token
+                    return token
+                end
+                foreign function scoped(scope: *titan_scope): int
+                    return 0
+                end
+            ]] } }, "scope_builtin_consumer", [[
+                local p = import "scope_builtin_provider"
+                foreign function relay(token: titan_scope_token, scope: *titan_scope): titan_scope_token
+                    local n = p.scoped(scope)
+                    return p.echo(token)
+                end
+            ]])
+            assert.equal(0, #errs, table.concat(errs, "\n"))
+        end)
+        for _, suffix in ipairs({ ".c", ".o", ".so", ".a", ".ffi.h", ".titan.h" }) do
+            os.remove("scope_builtin_provider" .. suffix)
+        end
+        assert(ok, err)
+    end)
 end)

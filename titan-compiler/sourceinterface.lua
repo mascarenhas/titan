@@ -189,7 +189,7 @@ local SCHEMAS = {
     ["Type.CStruct"] = {
         { "cname", "name" }, { "tagname", "name" },
         { "typedef", "name" }, { "origin", "atom" },
-        { "has_const_member", "flag" },
+        { "has_const_member", "flag" }, { "opaque_builtin", "atom" },
         { "_c_tag_scope", "atom" }, { "_ffi_scope", "atom" },
         { "_c_origin_header", "header" },
     },
