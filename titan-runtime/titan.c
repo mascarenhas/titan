@@ -2741,6 +2741,17 @@ typedef struct titan_scope_domain {
   titan_scope_record record[TITAN_SCOPE_RECORDS];
 } titan_scope_domain;
 
+/* Real hardware stack address of the current frame, even when ASan
+** detect_stack_use_after_return relocates address-taken locals to a fake stack. */
+static uintptr_t titan_c_stack_key(void) {
+#if defined(__GNUC__) || defined(__clang__)
+  return (uintptr_t)__builtin_frame_address(0);
+#else
+  volatile int probe = 0;
+  return (uintptr_t)&probe;
+#endif
+}
+
 /* 64 bits from the operating system's random source; 0 on failure. */
 static int titan_entropy64(uint64_t *out) {
 #if defined(_WIN32)
@@ -3072,7 +3083,8 @@ void titan_scope_publish(lua_State *L, Udata *mod, titan_scope *place,
   r->mod = mod;
   r->owner = owner;
   r->slot_rel = slot;
-  r->stack_key = (uintptr_t)&probe;
+  r->stack_key = titan_c_stack_key();
+  (void)probe;
   titan_scope_set_uvalue(L, d, TITAN_SCOPE_UV_RECORD + (int)(r - d->record), L);
   setuvalue(L, s2v(g), d->guard);
   setivalue(s2v(g + 1), id);
@@ -3320,7 +3332,7 @@ lua_State *titan_adopt_enter(titan_scope_token token, const void *owner,
     cb->hookcount = 0;
     cb->allowhook = 1;
   }
-  d->callback[frame->depth].key = (uintptr_t)frame;
+  d->callback[frame->depth].key = titan_c_stack_key();
   d->callback[frame->depth].publisher = r->L;
   d->adopt_depth++;
   return cb;

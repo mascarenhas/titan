@@ -312,10 +312,14 @@ describe("state scopes", function()
                 "-I" .. root .. "/include", "-I" .. root .. "/src/lua-5.5.1",
                 REPOSITORY .. "/spec/fixtures/state_scopes/runtime_harness.c",
                 root .. "/lib/titan/0.6/libtitan.a", root .. "/lib/liblua.a",
-                root .. "/lib/libbacktrace.a", "-lm", "-ldl", "-lpthread",
-                "-o", exe }) do
+                root .. "/lib/libbacktrace.a", "-lm", "-ldl", "-lpthread" }) do
             argv[#argv + 1] = word
         end
+        local extra_ld = os.getenv("TITAN_EXTRA_LDFLAGS")
+        if extra_ld then
+            for word in extra_ld:gmatch("%S+") do argv[#argv + 1] = word end
+        end
+        argv[#argv + 1] = "-o"; argv[#argv + 1] = exe
         run(argv)
         local out = run({ exe })
         os.remove(exe)
@@ -431,6 +435,10 @@ describe("state scopes", function()
             root .. "/lib/liblua.a",
             "-lm", "-lpthread",
         }
+        local extra_ld = os.getenv("TITAN_EXTRA_LDFLAGS")
+        if extra_ld then
+            for word in extra_ld:gmatch("%S+") do common_inc[#common_inc + 1] = word end
+        end
         if is_macos then
             common_inc[#common_inc + 1] = "-undefined"
             common_inc[#common_inc + 1] = "dynamic_lookup"
@@ -538,6 +546,9 @@ describe("state scopes", function()
             link_argv[#link_argv + 1] = "-lm"
             link_argv[#link_argv + 1] = "-ldl"
             link_argv[#link_argv + 1] = "-lpthread"
+        end
+        if extra_ld then
+            for word in extra_ld:gmatch("%S+") do link_argv[#link_argv + 1] = word end
         end
         link_argv[#link_argv + 1] = "-o"
         link_argv[#link_argv + 1] = exe
