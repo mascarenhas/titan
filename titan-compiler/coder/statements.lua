@@ -3190,9 +3190,9 @@ function coder._codeinitializeddecl(ctx, decl, cstats, cexp)
             -- A C struct or union local is declared with its initializer:
             -- its members may be const, which rules out an assignment.
             return render([[
-                $CSPILLDECL
                 $CSTATS
                 $CDECL = $CEXP;
+                $CSPILLDECL
                 $CSPILLSET
             ]], {
                 CSPILLDECL = cspilldecl,
