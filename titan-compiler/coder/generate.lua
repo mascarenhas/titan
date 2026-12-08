@@ -1092,7 +1092,7 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
     local metadata, metadata_err =
         staticmetadata.render(modname, abi, serialized_type, encoded_layouts,
             coder._sorted_keys(mprefixes),
-            options.source_requirements, options.dynamic_providers)
+            options.source_requirements, options.dynamic_providers, options.link_inputs)
     assert(metadata, metadata_err)
     local initializer, initializer_err =
         staticmetadata.c_initializer(metadata)
@@ -1132,6 +1132,13 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
             TYPESNAME = tlcontext.prefix .. "dynamic_providers",
             TYPES = c_string_literal(assert(staticmetadata.encode_dynamic_providers(
                 modname, options.dynamic_providers))),
+        }))
+    end
+    if options.link_inputs then
+        emit_item("pinned", render(modtypes, {
+            DEFLINE = definitionline(),
+            TYPESNAME = tlcontext.prefix .. "link_inputs",
+            TYPES = c_string_literal(assert(staticmetadata.encode_link_inputs(options.link_inputs))),
         }))
     end
 
