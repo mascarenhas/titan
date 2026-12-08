@@ -54,11 +54,13 @@ local function copy_imports()
         fixture.source .. "/fixture-imports.mjs")
 end
 
-local function execute(info, engine, script, images)
+local function execute(info, engine, script, images, isolated)
     local argv = toolchain.runner(info, "--engine", engine,
         "--timeout", "120000", "--grace", "1500", "--root", fixture.root,
         "--imports", fixture.source .. "/fixture-imports.mjs",
-        "--js-test", fixture.source .. "/" .. script, "--")
+        "--js-test", fixture.source .. "/" .. script)
+    if isolated then argv[#argv + 1] = "--cross-origin-isolated" end
+    argv[#argv + 1] = "--"
     for _, image in ipairs(images) do argv[#argv + 1] = image end
     return fixture:run(argv, { TITAN_NODE = info.node.path, TITAN_CHROME = info.chrome.path,
         TITAN_EXTRA_CFLAGS = "", TITAN_EXTRA_LDFLAGS = "" })
@@ -189,6 +191,7 @@ describe("persistent core JavaScript bridge", function()
                 assert.truthy(result.output:find('"webglChecked":true', 1, true), result.output)
                 assert.truthy(result.output:find('"webgl2":true', 1, true), result.output)
                 assert.truthy(result.output:find('"webgl2F32Tex":true', 1, true), result.output)
+                assert.truthy(result.output:find('"sinksChecked":true', 1, true), result.output)
                 local dom = execute(info, engine, "dom_events.mjs", { dom_events })
                 io.stdout:write(string.format("\nDOM-EVENTS engine=%s\n%s\n", engine, dom.output))
                 io.stdout:flush()
@@ -198,6 +201,15 @@ describe("persistent core JavaScript bridge", function()
                 assert.truthy(dom.output:find('"directBlobBorrowTrueWasmBacked":true', 1, true), dom.output)
                 assert.truthy(dom.output:find('"directBlobBorrowFalse":true', 1, true), dom.output)
                 assert.truthy(dom.output:find('"directBlobBorrowFalseOwnedCopy":true', 1, true), dom.output)
+                -- The putImageData sink refuses a shared Wasm memory (isolated harness).
+                files.copy(info.sdk_root .. "/titan-browser.mjs", fixture.source .. "/titan-browser.mjs")
+                files.copy(repository .. "/spec/fixtures/browser_bridge/shared_heap.mjs",
+                    fixture.source .. "/shared_heap.mjs")
+                local shared = execute(info, engine, "shared_heap.mjs", {}, true)
+                io.stdout:write(string.format("\nSHARED-HEAP engine=%s\n%s\n", engine, shared.output))
+                io.stdout:flush()
+                assert.is_true(shared.ok, shared.output)
+                assert.truthy(shared.output:find('SHARED-HEAP {"verdict":"PASS"', 1, true), shared.output)
             end
         end
     end)

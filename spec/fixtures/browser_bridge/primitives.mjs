@@ -3,6 +3,36 @@
 const encode = text => new TextEncoder().encode(text);
 const decode = bytes => new TextDecoder().decode(bytes);
 
+// §4.3 zero-copy oracle: recording wrappers on the native leaves, installed
+// at module evaluation, before any image (and its embedded loader) is
+// imported, so the bridge captures them as its natives. While `sinkRecorder`
+// names a Wasm memory, every leaf call with pixel or byte data records whether
+// that data aliases the memory's current buffer.
+const sinkRecords = [];
+let sinkRecorder = null;
+function recordSink(name, args) {
+  if (!sinkRecorder) return;
+  const data = name === 'putImageData' ? args[0]?.data : args.findLast(arg => ArrayBuffer.isView(arg));
+  if (!data) return;
+  const buffer = sinkRecorder.memory.buffer;
+  sinkRecords.push({ name, aliased: data.buffer === buffer, byteOffset: data.byteOffset,
+    byteLength: data.byteLength, memoryLength: buffer.byteLength,
+    bytes: data.buffer === buffer ? new Uint8Array(buffer, data.byteOffset, data.byteLength).slice() : null });
+}
+for (const [proto, names] of [
+  [globalThis.WebGLRenderingContext?.prototype, ['bufferSubData', 'texSubImage2D', 'bufferData', 'texImage2D', 'readPixels']],
+  [globalThis.WebGL2RenderingContext?.prototype, ['bufferSubData', 'texSubImage2D', 'bufferData', 'texImage2D', 'readPixels']],
+  [globalThis.CanvasRenderingContext2D?.prototype, ['putImageData']],
+]) {
+  for (const name of proto ? names : []) {
+    const native = proto[name];
+    proto[name] = function (...args) {
+      recordSink(name, args);
+      return native.apply(this, args);
+    };
+  }
+}
+
 function join(chunks) {
   const bytes = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
   let offset = 0;
@@ -1530,7 +1560,157 @@ async function runWebGLSuite(context, image) {
     gl.deleteBuffer(buf);
     await posInst.dispose();
   }
-  return { webglChecked: true, webgl2: isGL2, webgl2F32Tex: hasF32Tex && f32Uploaded };
+  const sinks = await runPointerSinks(context, image, glCtor, isGL2);
+  return { webglChecked: true, webgl2: isGL2, webgl2F32Tex: hasF32Tex && f32Uploaded, sinksChecked: sinks };
+}
+
+// §4.3 pointer and counted sinks: zero-copy oracle, pixel-store shapes,
+// GL errors versus host failures, and operation-specific grants.
+async function runPointerSinks(context, image, glCtor, isGL2) {
+  const glCanvas = document.createElement('canvas');
+  glCanvas.width = glCanvas.height = 2;
+  const gl = glCanvas.getContext(isGL2 ? 'webgl2' : 'webgl');
+  const surface = document.createElement('canvas');
+  surface.width = surface.height = 2;
+  const ctx2d = surface.getContext('2d');
+  const buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  const textures = [];
+  let framebuffer = null;
+  let ctx;
+  const observer = c => { ctx = c; return context.imports(c); };
+  const allSinks = [
+    { ctor: glCtor, invoke: ['bufferSubData', 'texSubImage2D', 'bufferData', 'texImage2D', 'readPixels'] },
+    { ctor: CanvasRenderingContext2D, invoke: ['putImageData'] },
+  ];
+  const callbacks = new Map();
+  const bindings = extra => ({
+    __titanTest() {},
+    publish(name, cb) { callbacks.set(name, cb); },
+    webgl_ctx: gl,
+    canvas_ctx: ctx2d,
+    ...extra,
+  });
+  const instance = image.create({
+    locateFile: image.locateFile,
+    imports: observer,
+    reflection: { version: 1, brands: allSinks },
+    bindings: bindings({
+      gl_clean() { return gl.getError() === gl.NO_ERROR; },
+      gl_error() { return BigInt(gl.getError()); },
+      bind_rgba_texture() {
+        const texture = gl.createTexture();
+        textures.push(texture);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      },
+      pack_rows(rows) {
+        if (!framebuffer) {
+          framebuffer = gl.createFramebuffer();
+          gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, textures[0], 0);
+          context.assert(gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE,
+            'readback framebuffer is incomplete');
+        }
+        gl.pixelStorei(gl.PACK_ALIGNMENT, rows ? 1 : 4);
+        if (isGL2) gl.pixelStorei(gl.PACK_ROW_LENGTH, Number(rows));
+      },
+      bind_r8_atlas() {
+        if (!isGL2) return false;
+        const texture = gl.createTexture();
+        textures.push(texture);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 4, 3, 0, gl.RED, gl.UNSIGNED_BYTE, null);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 4);
+        return true;
+      },
+      unpack_rows(rows) { if (isGL2) gl.pixelStorei(gl.UNPACK_ROW_LENGTH, Number(rows)); },
+      canvas_matches() {
+        // The plain frame, then the dirty put at (-1, -1) moved only image
+        // pixel (1, 1) onto canvas pixel (0, 0).
+        const expected = Array.from({ length: 16 }, (_, index) => index % 4 === 3 ? 255 : index);
+        expected.splice(0, 3, 12, 13, 14);
+        const actual = Array.from(ctx2d.getImageData(0, 0, 2, 2).data);
+        return expected.every((value, index) => actual[index] === value);
+      },
+    }),
+  });
+  try {
+    await instance.initialize();
+    sinkRecords.length = 0;
+    sinkRecorder = { memory: ctx.exports.memory };
+    try {
+      context.assert((await instance.call(callbacks.get('run_bytes_sinks'))) === true, 'run_bytes_sinks failed');
+    } finally {
+      sinkRecorder = null;
+    }
+  } finally {
+    await instance.dispose();
+    for (const texture of textures) gl.deleteTexture(texture);
+    if (framebuffer) gl.deleteFramebuffer(framebuffer);
+    gl.deleteBuffer(buffer);
+  }
+  // Every leaf call that carried data aliased Wasm memory at its exact length.
+  context.assert(sinkRecords.length > 0, 'no pointer sink reached a native leaf');
+  for (const record of sinkRecords) {
+    context.assert(record.aliased, `${record.name} received a copy, not a view of Wasm memory`);
+  }
+  const seen = new Set(sinkRecords.map(record => record.name));
+  for (const name of ['bufferData', 'bufferSubData', 'texImage2D', 'readPixels', 'putImageData', 'texSubImage2D']) {
+    context.assert(seen.has(name), `no zero-copy ${name} call was recorded`);
+  }
+  const first = sinkRecords.find(record => record.name === 'bufferData');
+  context.assert(first.byteLength === 16 && first.bytes.every((value, index) => value === index + 1),
+    'bufferData view does not start at the source pointer');
+  const reads = sinkRecords.filter(record => record.name === 'readPixels');
+  context.assert(reads.some(record => record.byteLength === 20) && reads.some(record => record.byteLength === 19),
+    'readPixels views do not have the exact requested lengths');
+  if (isGL2) {
+    const atlas = sinkRecords.filter(record => record.name === 'texSubImage2D' && record.byteLength === 7);
+    context.assert(atlas.length === 1 && atlas[0].bytes[0] === 105 && atlas[0].bytes[6] === 111,
+      'R8 atlas view does not cover the dirty rectangle ending at the allocation');
+  }
+  // After memory.grow each view aliases the new, larger buffer.
+  const grown = sinkRecords.slice(-2);
+  context.assert(grown.every(record => record.memoryLength > sinkRecords[0].memoryLength),
+    'sinks after memory growth did not alias the grown memory');
+
+  // Operation-specific grants: each leaf needs a grant for its exact method.
+  async function deniedSink(reflection, name, extra = {}) {
+    const local = new Map();
+    const probe = image.create({
+      locateFile: image.locateFile,
+      imports: context.imports,
+      reflection,
+      bindings: { ...bindings(extra), publish(entry, cb) { local.set(entry, cb); } },
+    });
+    try {
+      await probe.initialize();
+      let denied = false;
+      try { await probe.call(local.get(name)); }
+      catch (err) { denied = err?.code === 'TITAN_BROWSER_TITAN'; }
+      return denied;
+    } finally {
+      await probe.dispose();
+    }
+  }
+  const onlySub = { version: 1, brands: [{ ctor: glCtor, invoke: ['bufferSubData'] }] };
+  context.assert(!(await deniedSink(onlySub, 'sink_buffer_sub')), 'granted bufferSubData was denied');
+  context.assert(await deniedSink(onlySub, 'sink_buffer_data'), 'a bufferSubData grant authorized bufferData');
+  context.assert(await deniedSink(onlySub, 'sink_tex_image'), 'a bufferSubData grant authorized texImage2D');
+  const drawing = { version: 1, brands: [{ ctor: glCtor, invoke: ['bufferSubData', 'texSubImage2D', 'bufferData', 'texImage2D'] }] };
+  context.assert(await deniedSink(drawing, 'sink_read_pixels'), 'drawing grants authorized readPixels');
+  context.assert(await deniedSink(drawing, 'sink_put_image'), 'WebGL grants authorized putImageData');
+  context.assert(await deniedSink(undefined, 'sink_buffer_data'), 'an unmanifested instance reached bufferData');
+  // A wrapper whose own method is not the native, and a shadowed prototype.
+  const wrappedSurface = document.createElement('canvas').getContext('2d');
+  wrappedSurface.putImageData = function (...args) { return CanvasRenderingContext2D.prototype.putImageData.apply(this, args); };
+  context.assert(await deniedSink({ version: 1, brands: [{ target: wrappedSurface, invoke: ['putImageData'] }] },
+    'sink_put_image', { canvas_ctx: wrappedSurface }), 'a non-native own putImageData wrapper was authorized');
+  context.assert(await deniedSink({ version: 1, brands: [{ ctor: CanvasRenderingContext2D, invoke: ['putImageData'] }] },
+    'sink_put_image', { canvas_ctx: wrappedSurface }), 'a shadowed putImageData prototype method was authorized');
+  return true;
 }
 
 // ============================================================================
@@ -1683,6 +1863,7 @@ export async function run(context) {
     webglChecked: webgl.webglChecked,
     webgl2: webgl.webgl2,
     webgl2F32Tex: webgl.webgl2F32Tex,
+    sinksChecked: webgl.sinksChecked === true,
     vmFallbackVerified,
   })}\n`));
 }
