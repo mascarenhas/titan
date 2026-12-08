@@ -74,18 +74,11 @@ function poll_init_socket(loop: loop_t, handle: poll_t, socket: os_sock_t): inte
   if not loop.initialized or handle.phase == HANDLE_LIVE then return ffi.UV_EINVAL end
   ffi.memset(handle.native, 0, foreign uv_poll_t.sizeof)
   handle.ready = false
-  const had_root = loop.handles[handle] ~= nil
-  const prev_released = handle.nodes.released
-  const prev_loop? = handle.loop
   loop.handles[handle] = true
-  handle.nodes.released = 0
   handle.loop = loop
   const status: integer = ffi.uv_poll_init_socket(loop.native, handle.native, socket.native)
   if ffi.uv_handle_get_type(handle.native as foreign *uv_handle_t) ~= ffi.UV_POLL then
-    if not had_root then loop.handles[handle] = nil end
-    handle.nodes.released = prev_released
-    handle.loop = prev_loop
-    return status
+    loop.handles[handle] = nil; handle.loop = nil; return status
   end
   -- Windows can fail after native registration. Such owners remain closeable
   -- and rooted, but starting their incompletely initialized requests is invalid.

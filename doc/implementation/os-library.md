@@ -516,24 +516,6 @@ output stores one InputStream in both Process fields, so excess, EOF, and close
 are shared. Replacing a configuration slot disposes an old owned capture or
 merged endpoint only when no retained slot still refers to it.
 
-## Undelivered stdio writes
-
-While `titan.async` brackets each wait's registration with `begin_registration`
-/ `end_registration`, `FileStdio` (`titan/os/stdio.native.titan`) locally
-swaps in its file-level `self.settlement` hook via `uv.swap_accepting` (and
-restores the previous pair with `uv.set_accepting` in `defer`) at **both**
-initial submission (`start_file_write`) and queued/partial follow-up
-submissions (`pump_writes`). Each submission advances the monotonic
-`self.submissions` counter and records the accepted ID in
-`self.active_submission` (reset to `0` when idle). Existing `FileWriteOperation`
-entries retired from the active FIFO before their Task settlement finishes are
-linked through their intrusive `next` pointer into `self.retired_head` /
-`self.retired_tail` (`push_retired`), so `FileStdio:native_undelivered` and
-`pump_writes` remain idempotent across mid-disposition faults while clearing
-`self.writing` and preventing the FIFO write queue from stalling behind an
-undelivered write (see
-[Consumed completions and the fault queue](libuv-runtime.md#consumed-completions-and-the-fault-queue)).
-
 ## Spawn transaction and exit delivery
 
 Process configuration applies options in order and owns every unpublished

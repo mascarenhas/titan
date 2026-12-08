@@ -94,93 +94,54 @@ local STDLIB_CONTAINER = "titan.so"
 local INSTALLED_STDLIB_CONTAINER = platform.windows and "titan.dll" or STDLIB_CONTAINER
 local STDLIB_STATIC_ARCHIVE = "titan.a"
 -- Reviewed loop callback inventory. New entries require review. Each libuv
--- callback hands its node to the loop's fault queue (titan_uv_deliver), whose
--- dispatch adopts the publication of the call driving the loop; allocation
--- callbacks and walk visits adopt it directly.
+-- callback adopts the publishing loop's state scope directly
+-- (`in control.active_token do ... catch ... else ... end`) and invokes its
+-- ordinary Titan delivery helper with no raw Lua C API trampolines.
 local UV_FOREIGN_CALLBACKS = {
-    { name = "getaddrinfo_callback", source = "titan/uv/dns.titan", record = "getaddrinfo_t",
-      slot = "TITAN_UV_SLOT_TERMINAL", dispatch = "getaddrinfo_dispatch", tagged = true },
-    { name = "getnameinfo_callback", source = "titan/uv/dns.titan", record = "getnameinfo_t",
-      slot = "TITAN_UV_SLOT_TERMINAL", dispatch = "getnameinfo_dispatch" },
-    { name = "process_callback", source = "titan/uv/process.titan", record = "process_t",
-      slot = "TITAN_UV_SLOT_TERMINAL", dispatch = "process_dispatch" },
-    { name = "process_close_callback", source = "titan/uv/process.titan", record = "process_t",
-      slot = "TITAN_UV_SLOT_CLOSE", dispatch = "process_close_dispatch" },
-    { name = "tcp_connection_callback", source = "titan/uv/stream_owners.titan", record = "tcp_t",
-      slot = "TITAN_UV_SLOT_EVENT", dispatch = "tcp_connection_dispatch" },
-    { name = "tcp_alloc_callback", source = "titan/uv/stream_owners.titan", record = "tcp_t", alloc = true },
-    { name = "tcp_read_callback", source = "titan/uv/stream_owners.titan", record = "tcp_t",
-      slot = "TITAN_UV_SLOT_EVENT2", dispatch = "tcp_read_dispatch" },
-    { name = "tcp_close_callback", source = "titan/uv/stream_owners.titan", record = "tcp_t",
-      slot = "TITAN_UV_SLOT_CLOSE", dispatch = "tcp_close_dispatch" },
-    { name = "pipe_connection_callback", source = "titan/uv/stream_owners.titan", record = "pipe_t",
-      slot = "TITAN_UV_SLOT_EVENT", dispatch = "pipe_connection_dispatch" },
-    { name = "pipe_alloc_callback", source = "titan/uv/stream_owners.titan", record = "pipe_t", alloc = true },
-    { name = "pipe_read_callback", source = "titan/uv/stream_owners.titan", record = "pipe_t",
-      slot = "TITAN_UV_SLOT_EVENT2", dispatch = "pipe_read_dispatch" },
-    { name = "pipe_close_callback", source = "titan/uv/stream_owners.titan", record = "pipe_t",
-      slot = "TITAN_UV_SLOT_CLOSE", dispatch = "pipe_close_dispatch" },
-    { name = "tty_alloc_callback", source = "titan/uv/stream_owners.titan", record = "tty_t", alloc = true },
-    { name = "tty_read_callback", source = "titan/uv/stream_owners.titan", record = "tty_t",
-      slot = "TITAN_UV_SLOT_EVENT2", dispatch = "tty_read_dispatch" },
-    { name = "tty_close_callback", source = "titan/uv/stream_owners.titan", record = "tty_t",
-      slot = "TITAN_UV_SLOT_CLOSE", dispatch = "tty_close_dispatch" },
-    { name = "network_connect_callback", source = "titan/uv/stream_owners.titan", record = "connect_t",
-      slot = "TITAN_UV_SLOT_TERMINAL", dispatch = "connect_dispatch" },
-    { name = "network_write_callback", source = "titan/uv/stream_owners.titan", record = "write_t",
-      slot = "TITAN_UV_SLOT_TERMINAL", dispatch = "write_dispatch" },
-    { name = "network_shutdown_callback", source = "titan/uv/stream_owners.titan", record = "shutdown_t",
-      slot = "TITAN_UV_SLOT_TERMINAL", dispatch = "shutdown_dispatch" },
-    { name = "udp_alloc_callback", source = "titan/uv/udp.titan", record = "udp_t", alloc = true },
-    { name = "udp_recv_callback", source = "titan/uv/udp.titan", record = "udp_t",
-      slot = "TITAN_UV_SLOT_EVENT", dispatch = "udp_recv_dispatch" },
-    { name = "udp_close_callback", source = "titan/uv/udp.titan", record = "udp_t",
-      slot = "TITAN_UV_SLOT_CLOSE", dispatch = "udp_close_dispatch" },
-    { name = "udp_send_callback", source = "titan/uv/udp.titan", record = "udp_send_t",
-      slot = "TITAN_UV_SLOT_TERMINAL", dispatch = "udp_send_dispatch" },
-    { name = "timer_callback", source = "titan/uv/uv.native.titan", record = "timer_t",
-      slot = "TITAN_UV_SLOT_EVENT", dispatch = "timer_dispatch" },
-    { name = "timer_close_callback", source = "titan/uv/uv.native.titan", record = "timer_t",
-      slot = "TITAN_UV_SLOT_CLOSE", dispatch = "timer_close_dispatch" },
-    { name = "fs_callback", source = "titan/uv/uv.native.titan", record = "fs_t",
-      slot = "TITAN_UV_SLOT_TERMINAL", dispatch = "fs_dispatch", tagged = true },
-    { name = "work_after_callback", source = "titan/uv/uv.native.titan", record = "work_t",
-      slot = "TITAN_UV_SLOT_TERMINAL", dispatch = "work_dispatch" },
-    { name = "walk_callback", source = "titan/uv/uv.native.titan", walk = true },
-    { name = "idle_callback", source = "titan/uv/uv.native.titan", record = "idle_t",
-      slot = "TITAN_UV_SLOT_EVENT", dispatch = "idle_dispatch" },
-    { name = "idle_close_callback", source = "titan/uv/uv.native.titan", record = "idle_t",
-      slot = "TITAN_UV_SLOT_CLOSE", dispatch = "idle_close_dispatch" },
-    { name = "prepare_callback", source = "titan/uv/uv.native.titan", record = "prepare_t",
-      slot = "TITAN_UV_SLOT_EVENT", dispatch = "prepare_dispatch" },
-    { name = "prepare_close_callback", source = "titan/uv/uv.native.titan", record = "prepare_t",
-      slot = "TITAN_UV_SLOT_CLOSE", dispatch = "prepare_close_dispatch" },
-    { name = "check_callback", source = "titan/uv/uv.native.titan", record = "check_t",
-      slot = "TITAN_UV_SLOT_EVENT", dispatch = "check_dispatch" },
-    { name = "check_close_callback", source = "titan/uv/uv.native.titan", record = "check_t",
-      slot = "TITAN_UV_SLOT_CLOSE", dispatch = "check_close_dispatch" },
-    { name = "async_callback", source = "titan/uv/uv.native.titan", record = "async_t",
-      slot = "TITAN_UV_SLOT_EVENT", dispatch = "async_dispatch" },
-    { name = "async_close_callback", source = "titan/uv/uv.native.titan", record = "async_t",
-      slot = "TITAN_UV_SLOT_CLOSE", dispatch = "async_close_dispatch" },
-    { name = "signal_callback", source = "titan/uv/uv.native.titan", record = "signal_t",
-      slot = "TITAN_UV_SLOT_EVENT", dispatch = "signal_dispatch" },
-    { name = "signal_close_callback", source = "titan/uv/uv.native.titan", record = "signal_t",
-      slot = "TITAN_UV_SLOT_CLOSE", dispatch = "signal_close_dispatch" },
-    { name = "poll_callback", source = "titan/uv/uv.native.titan", record = "poll_t",
-      slot = "TITAN_UV_SLOT_EVENT", dispatch = "poll_dispatch" },
-    { name = "poll_close_callback", source = "titan/uv/uv.native.titan", record = "poll_t",
-      slot = "TITAN_UV_SLOT_CLOSE", dispatch = "poll_close_dispatch" },
-    { name = "fs_event_callback", source = "titan/uv/uv.native.titan", record = "fs_event_t",
-      slot = "TITAN_UV_SLOT_EVENT", dispatch = "fs_event_dispatch" },
-    { name = "fs_event_close_callback", source = "titan/uv/uv.native.titan", record = "fs_event_t",
-      slot = "TITAN_UV_SLOT_CLOSE", dispatch = "fs_event_close_dispatch" },
-    { name = "fs_poll_callback", source = "titan/uv/uv.native.titan", record = "fs_poll_t",
-      slot = "TITAN_UV_SLOT_EVENT", dispatch = "fs_poll_dispatch" },
-    { name = "fs_poll_close_callback", source = "titan/uv/uv.native.titan", record = "fs_poll_t",
-      slot = "TITAN_UV_SLOT_CLOSE", dispatch = "fs_poll_close_dispatch" },
-    { name = "random_callback", source = "titan/uv/uv.native.titan", record = "random_t",
-      slot = "TITAN_UV_SLOT_TERMINAL", dispatch = "random_dispatch" },
+    { name = "getaddrinfo_callback", source = "titan/uv/dns.titan", handler = "getaddrinfo_deliver" },
+    { name = "getnameinfo_callback", source = "titan/uv/dns.titan", handler = "getnameinfo_deliver" },
+    { name = "process_callback", source = "titan/uv/process.titan", handler = "process_deliver" },
+    { name = "process_close_callback", source = "titan/uv/process.titan", handler = "process_closed" },
+    { name = "tcp_connection_callback", source = "titan/uv/stream_owners.titan", handler = "tcp_connection_deliver" },
+    { name = "tcp_alloc_callback", source = "titan/uv/stream_owners.titan", handler = "tcp_alloc_deliver", alloc = true },
+    { name = "tcp_read_callback", source = "titan/uv/stream_owners.titan", handler = "tcp_read_deliver" },
+    { name = "tcp_close_callback", source = "titan/uv/stream_owners.titan", handler = "tcp_closed" },
+    { name = "pipe_connection_callback", source = "titan/uv/stream_owners.titan", handler = "pipe_connection_deliver" },
+    { name = "pipe_alloc_callback", source = "titan/uv/stream_owners.titan", handler = "pipe_alloc_deliver", alloc = true },
+    { name = "pipe_read_callback", source = "titan/uv/stream_owners.titan", handler = "pipe_read_deliver" },
+    { name = "pipe_close_callback", source = "titan/uv/stream_owners.titan", handler = "pipe_closed" },
+    { name = "tty_alloc_callback", source = "titan/uv/stream_owners.titan", handler = "tty_alloc_deliver", alloc = true },
+    { name = "tty_read_callback", source = "titan/uv/stream_owners.titan", handler = "tty_read_deliver" },
+    { name = "tty_close_callback", source = "titan/uv/stream_owners.titan", handler = "tty_closed" },
+    { name = "network_connect_callback", source = "titan/uv/stream_owners.titan", handler = "connect_deliver" },
+    { name = "network_write_callback", source = "titan/uv/stream_owners.titan", handler = "write_deliver" },
+    { name = "network_shutdown_callback", source = "titan/uv/stream_owners.titan", handler = "shutdown_deliver" },
+    { name = "udp_alloc_callback", source = "titan/uv/udp.titan", handler = "udp_allocate", alloc = true },
+    { name = "udp_recv_callback", source = "titan/uv/udp.titan", handler = "udp_receive" },
+    { name = "udp_close_callback", source = "titan/uv/udp.titan", handler = "udp_closed" },
+    { name = "udp_send_callback", source = "titan/uv/udp.titan", handler = "udp_sent" },
+    { name = "timer_callback", source = "titan/uv/uv.native.titan", handler = "timer_deliver" },
+    { name = "timer_close_callback", source = "titan/uv/uv.native.titan", handler = "timer_closed" },
+    { name = "fs_callback", source = "titan/uv/uv.native.titan", handler = "fs_deliver" },
+    { name = "work_after_callback", source = "titan/uv/uv.native.titan", handler = "work_deliver" },
+    { name = "walk_callback", source = "titan/uv/uv.native.titan", handler = "walk_deliver" },
+    { name = "idle_callback", source = "titan/uv/uv.native.titan", handler = "idle_deliver" },
+    { name = "idle_close_callback", source = "titan/uv/uv.native.titan", handler = "idle_closed" },
+    { name = "prepare_callback", source = "titan/uv/uv.native.titan", handler = "prepare_deliver" },
+    { name = "prepare_close_callback", source = "titan/uv/uv.native.titan", handler = "prepare_closed" },
+    { name = "check_callback", source = "titan/uv/uv.native.titan", handler = "check_deliver" },
+    { name = "check_close_callback", source = "titan/uv/uv.native.titan", handler = "check_closed" },
+    { name = "async_callback", source = "titan/uv/uv.native.titan", handler = "async_deliver" },
+    { name = "async_close_callback", source = "titan/uv/uv.native.titan", handler = "async_closed" },
+    { name = "signal_callback", source = "titan/uv/uv.native.titan", handler = "signal_deliver" },
+    { name = "signal_close_callback", source = "titan/uv/uv.native.titan", handler = "signal_closed" },
+    { name = "poll_callback", source = "titan/uv/uv.native.titan", handler = "poll_deliver" },
+    { name = "poll_close_callback", source = "titan/uv/uv.native.titan", handler = "poll_closed" },
+    { name = "fs_event_callback", source = "titan/uv/uv.native.titan", handler = "fs_event_deliver" },
+    { name = "fs_event_close_callback", source = "titan/uv/uv.native.titan", handler = "fs_event_closed" },
+    { name = "fs_poll_callback", source = "titan/uv/uv.native.titan", handler = "fs_poll_deliver" },
+    { name = "fs_poll_close_callback", source = "titan/uv/uv.native.titan", handler = "fs_poll_closed" },
+    { name = "random_callback", source = "titan/uv/uv.native.titan", handler = "random_deliver" },
 }
 -- Direct-call helpers may be inline, but each callback retains one canonical
 -- out-of-line address in the module's complete native object set.
@@ -2656,35 +2617,17 @@ int main(void) {
                 expected[#expected + 1] = callback.name
                 local source = read_file(callback.source)
                 local body = foreign_body(source, callback.name)
-                if callback.dispatch then
-                    expected[#expected + 1] = callback.dispatch
-                    assert.truthy(body:find('ffi.titan_record_field(raw as *Udata, "' ..
-                        callback.record .. '", "nodes")', 1, true), body)
-                    local deliver_call = callback.tagged and "ffi.titan_uv_deliver_tagged("
-                        or "ffi.titan_uv_deliver("
-                    assert_ordered(body, deliver_call, "ffi." .. callback.slot,
-                        callback.dispatch)
-                    local dispatch = foreign_body(source, callback.dispatch)
-                    assert_ordered(dispatch, "in control.active_token do", "started = 1",
-                        "committed = 1", "delivered = 1", "catch",
-                        "dispatch_failed(failed, error, traceback)", "else",
-                        "control.aborts = control.aborts + 1",
-                        "return ffi.titan_uv_outcome(committed, delivered)")
-                    assert.truthy(dispatch:find("const owner = holder as " .. callback.record, 1, true),
-                        dispatch)
-                elseif callback.alloc then
-                    assert_ordered(body, "output.base = nil", "output.len = 0",
-                        '"' .. callback.record .. '", "nodes").queued ~= 0 then return end',
-                        "in control.active_token do")
-                else
-                    assert.truthy(callback.walk)
-                    assert_ordered(body, "in control.active_token do", "walk_deliver(",
-                        "dispatch_failed(failed, error, traceback)",
+                assert_ordered(body, "in control.active_token do",
+                    callback.handler .. "(", "catch",
+                    "callback_failed(loop as loop_t, error, traceback)", "else",
+                    "control.aborts = control.aborts + 1", "ffi.uv_stop(")
+                if callback.alloc then
+                    assert_ordered(body, "else", "output.base = nil", "output.len = 0",
                         "control.aborts = control.aborts + 1")
                 end
                 -- Nothing reaches Lua through a closure's entry or the stack.
                 for _, forbidden in ipairs({"upvalue[", "lmacro_", "entry(L",
-                        "titan_uv_push_owner", "ffi.lua_", "owner.uv[",
+                        "titan_uv_push_owner", "titan_record_field", "ffi.lua_", "owner.uv[",
                         "titan_ffi_pushudata", "async.", "Task"}) do
                     assert.falsy(body:find(forbidden, 1, true), body)
                 end
@@ -2695,7 +2638,7 @@ int main(void) {
                 local first = assert(source:find("foreign function " .. entry.name .. "(", 1, true))
                 local last = assert(source:find("\nend", first, true))
                 local body = source:sub(first, last)
-                for _, forbidden in ipairs({"ffi.lua_", "ffi.titan_ffi_", "titan_uv_deliver",
+                for _, forbidden in ipairs({"ffi.lua_", "ffi.titan_ffi_",
                         "upvalue[", "entry(L", "async.", "Task"}) do
                     assert.falsy(body:find(forbidden, 1, true), body)
                 end

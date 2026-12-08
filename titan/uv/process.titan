@@ -6,9 +6,6 @@ record process_t
   local loop: loop_t?
   local exit_callback: (function (process_t, integer, integer): ())?
   local close_callback: (function (handle_t): ())?
-  -- Exit (terminal slot) and close (close slot) may both be queued.
-  local nodes: foreign titan_uv_owner_nodes
-  local const binding: binding_t
   local userdata: value
 end
 
@@ -63,85 +60,72 @@ function process_options_t.new(file: string, args: {string}): process_options_t
           flags = 0, stdio = {}, uid = 0, gid = 0}
 end
 
-local foreign function process_dispatch(control: *titan_uv_loop_control,
-                                        node: *titan_uv_node): int
-  local raw = node.home.owner as *Udata
-  local loop_raw = control.owner as *Udata
-  local registration = node.registration
-  local exit_status = node.wide
-  local term_signal = node.extra
-  local committed: int = 0
-  local delivered: int = 0
-  local started: int = 0
-  in control.active_token do
-    started = 1
-    const holder: value = raw
-    const owner = holder as process_t
-    const callback? = owner.exit_callback
-    consume(owner.binding, ffi.TITAN_UV_SLOT_TERMINAL, registration)
-    owner.exit_callback = nil
-    committed = 1
-    if callback ~= nil then callback(owner, exit_status as integer, term_signal as integer) end
-    delivered = 1
-    finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_TERMINAL, registration)
-  catch
-    const failed: value = loop_raw
-    dispatch_failed(failed, error, traceback)
-  else
-    if started ~= 0 then control.aborts = control.aborts + 1 end
+local function process_deliver(owner: process_t, loop: loop_t,
+                              exit_status: integer, term_signal: integer)
+  const callback? = owner.exit_callback
+  owner.exit_callback = nil
+  if callback ~= nil then callback(owner, exit_status, term_signal) end
+catch
+  if loop.failure_count == 0 then
+    loop.failure_error = error
+    loop.failure_trace = traceback
   end
-  return ffi.titan_uv_outcome(committed, delivered)
+  loop.failure_count = loop.failure_count + 1
+  ffi.uv_stop(loop.native)
 end
 
-local foreign function process_close_dispatch(control: *titan_uv_loop_control,
-                                              node: *titan_uv_node): int
-  local raw = node.home.owner as *Udata
-  local loop_raw = control.owner as *Udata
-  local registration = node.registration
-  local committed: int = 0
-  local delivered: int = 0
-  local started: int = 0
-  in control.active_token do
-    started = 1
-    const holder: value = raw
-    const loop_holder: value = loop_raw
-    const owner = holder as process_t
-    const loop = loop_holder as loop_t
-    const callback? = owner.close_callback
-    local view: handle_t? = nil
-    if callback ~= nil then view = handle_t.process(owner) end
-    consume(owner.binding, ffi.TITAN_UV_SLOT_CLOSE, registration)
-    owner.nodes.released = 1
-    owner.phase = HANDLE_RETIRED
-    owner.exit_callback = nil
-    owner.close_callback = nil
-    committed = 1
-    if callback ~= nil then callback(view as handle_t) end
-    delivered = 1
-    finish_consumed(owner.binding, ffi.TITAN_UV_SLOT_CLOSE, registration)
-    finish_root(loop, holder, owner.nodes)
-  catch
-    const failed: value = loop_raw
-    dispatch_failed(failed, error, traceback)
-  else
-    if started ~= 0 then control.aborts = control.aborts + 1 end
+local function process_closed(owner: process_t, loop: loop_t)
+  loop.handles[owner] = nil
+  owner.phase = HANDLE_RETIRED
+  const callback? = owner.close_callback
+  owner.exit_callback = nil
+  owner.close_callback = nil
+  if callback ~= nil then callback(handle_t.process(owner)) end
+catch
+  if loop.failure_count == 0 then
+    loop.failure_error = error
+    loop.failure_trace = traceback
   end
-  return ffi.titan_uv_outcome(committed, delivered)
+  loop.failure_count = loop.failure_count + 1
+  ffi.uv_stop(loop.native)
 end
 
 local foreign function process_callback(native: *uv_process_t, exit_status: int64_t, term_signal: int)
   local base = native as *uv_handle_t
-  local raw = ffi.uv_handle_get_data(base)
-  ffi.titan_uv_deliver(ffi.uv_handle_get_loop(base),
-      ffi.titan_record_field(raw as *Udata, "process_t", "nodes"), raw,
-      ffi.TITAN_UV_SLOT_TERMINAL, process_dispatch, 0, 0, term_signal, exit_status, nil)
+  local owner_raw = ffi.uv_handle_get_data(base) as *Udata
+  local uv_loop = ffi.uv_handle_get_loop(base)
+  local control = ffi.titan_uv_control(uv_loop)
+  local loop_raw = control.owner as *Udata
+  in control.active_token do
+    const owner: value = owner_raw
+    const loop: value = loop_raw
+    process_deliver(owner as process_t, loop as loop_t,
+                    exit_status as integer, term_signal as integer)
+  catch
+    const loop: value = loop_raw
+    callback_failed(loop as loop_t, error, traceback)
+  else
+    control.aborts = control.aborts + 1
+    ffi.uv_stop(uv_loop)
+  end
 end
 
 local foreign function process_close_callback(base: *uv_handle_t)
-  local raw = ffi.uv_handle_get_data(base)
-  ffi.titan_uv_deliver(ffi.uv_handle_get_loop(base),
-      ffi.titan_record_field(raw as *Udata, "process_t", "nodes"), raw,
-      ffi.TITAN_UV_SLOT_CLOSE, process_close_dispatch, 0, 0, 0, 0, nil)
+  local owner_raw = ffi.uv_handle_get_data(base) as *Udata
+  local uv_loop = ffi.uv_handle_get_loop(base)
+  local control = ffi.titan_uv_control(uv_loop)
+  local loop_raw = control.owner as *Udata
+  in control.active_token do
+    const owner: value = owner_raw
+    const loop: value = loop_raw
+    process_closed(owner as process_t, loop as loop_t)
+  catch
+    const loop: value = loop_raw
+    callback_failed(loop as loop_t, error, traceback)
+  else
+    control.aborts = control.aborts + 1
+    ffi.uv_stop(uv_loop)
+  end
 end
 
 --- Allocate a concrete handle owner without initializing its native lifetime.
@@ -149,10 +133,8 @@ end
 -- @usage uv/supplemental.md#process_tnew
 function process_t.new(): process_t
   local native = foreign uv_process_t.new()
-  local nodes = foreign titan_uv_owner_nodes.new()
   return {native = native, phase = HANDLE_FRESH, loop = nil,
-          exit_callback = nil, close_callback = nil,
-          nodes = nodes, binding = new_binding(), userdata = nil}
+          exit_callback = nil, close_callback = nil, userdata = nil}
 end
 
 --- Return a tagged view of the same concrete owner.
@@ -260,7 +242,6 @@ function spawn(loop: loop_t, process: process_t, options: process_options_t): in
   loop.handles[process] = true
   process.loop = loop
   process.exit_callback = options.exit_cb
-  register(process.binding, process.nodes, ffi.TITAN_UV_SLOT_TERMINAL)
   ffi.uv_handle_set_data(process.native as foreign *uv_handle_t, process as foreign *void)
   -- Validation, snapshots and fallible setup are complete. Native attempts can
   -- consume a pipe even on failure; never restore eligibility from status.

@@ -314,8 +314,6 @@ record Completion<|C, T, E|>
   local kind: integer
   local payload: value
   local request: Request?
-  -- The target's settlement hook for this wait, made with the wait.
-  local native_hook: value
 end
 
 local type Wait = Completion<|value, value, value|>
@@ -896,9 +894,6 @@ local function fatal(wait: Wait, error: value, trace: string)
     cancel_shutdown_tasks(runtime, task)
     return
   end
-  -- Fail the runtime first (may allocate async.Error) while the wait is still
-  -- WAIT_PENDING so a failure here leaves native_undelivered retryable.
-  fail_runtime(runtime, error, trace)
   -- Its native completion has already been consumed. Retire the exact old
   -- capability before cancellation or lexical cleanup can create a new wait.
   wait.phase = WAIT_RETIRED
@@ -906,7 +901,8 @@ local function fatal(wait: Wait, error: value, trace: string)
   task.wait = nil
   clear_suspension(task)
   release_completion(wait)
-  do cancel_shutdown_tasks(runtime, task) catch end
+  fail_runtime(runtime, error, trace)
+  cancel_shutdown_tasks(runtime, task)
   do advance_task(task, true, error)
   catch
     -- The original callback failure remains authoritative. If advancement
@@ -1001,8 +997,6 @@ local function advance_task(task: Task, failed: boolean, payload: value)
           local registration_failed = false
           do
             const start = wait.register
-            const saved_settlement?, saved_number = begin_registration(wait)
-            defer end_registration(saved_settlement, saved_number)
             request = start(wait, wait.epoch)
           catch
             wait.phase = WAIT_RETIRED
@@ -1214,33 +1208,13 @@ function Completion:fatal(number: integer, error: value, trace: string)
   fatal(self as Wait, error, trace)
 end
 
---- Settle a wait whose native completion its loop consumed without completing the delivery: the native counterpart of `fatal` for the libuv binding, never raising for a stale or finished wait.
--- @param number Operation number bound when the native registration was accepted.
--- @param error The loop's latched callback error, or a description of the abandoned delivery.
--- @param trace Traceback of `error`.
--- @usage async-io.md
-function Completion:native_undelivered(number: integer, error: value, trace: string)
-  const wait = self as Wait
-  const runtime = wait.task.runtime
-  -- Exactly once per registration: only the exact wait, still registering
-  -- or pending, is settled; anything else only fails the Runtime.
-  if wait.epoch ~= number or number == 0 or runtime.current_task ~= nil or
-      (wait.phase ~= WAIT_REGISTERING and wait.phase ~= WAIT_PENDING) or
-      wait.task.wait ~= wait or wait.task.epoch ~= wait.epoch then
-    fail_runtime(runtime, error, trace)
-    return
-  end
-  fatal(wait, error, trace)
-end
-
 local function completion<|C, T, E|>(context: C, start: function (Completion<|C, T, E|>, integer): (Request?), policy: integer): Completion<|C, T, E|>
   const task = running()
   const saved? = task.completion
   if saved == nil then
     const created = Completion<|C, T, E|> {stored_context = context, register = start,
       task = task, epoch = 0, policy = policy, phase = WAIT_REGISTERING,
-      kind = OUTCOME_SUCCESS, payload = nil, request = nil, native_hook = nil}
-    created.native_hook = new_native_hook(created as Wait)
+      kind = OUTCOME_SUCCESS, payload = nil, request = nil}
     task.completion = created as Wait
     return created
   end
@@ -1422,13 +1396,11 @@ function run_with_cleanup<|A, B|>(
   const erased = task as Task<|value, value|>
   -- Ownership-retiring cleanup must not need its first Completion allocation
   -- after the Task has already accepted cancellation.
-  const cleanup_completion = Completion<|value, value, value|> {
+  task.completion = Completion<|value, value, value|> {
     stored_context = nil, register = nil, task = erased, epoch = 0,
     policy = WAIT_CLEANUP, phase = WAIT_RETIRED, kind = OUTCOME_SUCCESS,
-    payload = nil, request = nil, native_hook = nil
+    payload = nil, request = nil
   }
-  cleanup_completion.native_hook = new_native_hook(cleanup_completion)
-  task.completion = cleanup_completion
   -- Allocations above may have run finalizers. Revalidate immediately before
   -- exclusive binding; no user code can consume or close the capability now.
   if final_wait ~= nil then final_wait:bind_cleanup(runtime, erased) end

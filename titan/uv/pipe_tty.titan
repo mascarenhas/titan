@@ -48,20 +48,11 @@ function pipe_init(loop: loop_t, handle: pipe_t, ipc: integer): integer
   if not loop.initialized or handle.phase == HANDLE_LIVE then return ffi.UV_EINVAL end
   const native_ipc = ipc as foreign int
   const native_owner = handle as foreign *void
-  const had_root = loop.handles[handle] ~= nil
-  const prev_released = handle.nodes.released
-  const prev_loop? = handle.loop
   loop.handles[handle] = true
-  handle.nodes.released = 0
   handle.loop = loop
   -- 1.53.0 Unix and Windows pipe_init have no rejection path.
   const status: integer = ffi.uv_pipe_init(loop.native, handle.native, native_ipc)
-  if status < 0 then
-    if not had_root then loop.handles[handle] = nil end
-    handle.nodes.released = prev_released
-    handle.loop = prev_loop
-    return status
-  end
+  if status < 0 then loop.handles[handle] = nil; handle.loop = nil; return status end
   handle.phase = HANDLE_LIVE
   handle.eligibility.available = 1
   ffi.uv_handle_set_data(handle.native, native_owner)
@@ -237,21 +228,12 @@ function tty_init(loop: loop_t, handle: tty_t, fd: integer, unused: integer): in
   const native_fd = fd as foreign uv_file
   const native_unused = unused as foreign int
   const native_owner = handle as foreign *void
-  const had_root = loop.handles[handle] ~= nil
-  const prev_released = handle.nodes.released
-  const prev_loop? = handle.loop
   loop.handles[handle] = true
-  handle.nodes.released = 0
   handle.loop = loop
   -- Unix late macOS select failure removes handle_queue before returning;
   -- Windows rejects only before uv__stream_init. Neither owes a close on error.
   const status: integer = ffi.uv_tty_init(loop.native, handle.native, native_fd, native_unused)
-  if status < 0 then
-    if not had_root then loop.handles[handle] = nil end
-    handle.nodes.released = prev_released
-    handle.loop = prev_loop
-    return status
-  end
+  if status < 0 then loop.handles[handle] = nil; handle.loop = nil; return status end
   handle.phase = HANDLE_LIVE
   ffi.uv_handle_set_data(handle.native, native_owner)
   return status
@@ -275,21 +257,26 @@ function tty_set_mode(handle: tty_t, mode: tty_mode_t): integer
     return ffi.uv_tty_set_mode(handle.native, native_mode)
   end
   const loop = handle.loop as loop_t
-  if ffi.titan_adopt_root(L) ~= main_thread then raise "TTY set_mode requires the owning main Lua thread" end
+  if ffi.titan_adopt_root(L) ~= main_thread then
+    raise "TTY set_mode requires the owning main Lua thread"
+  end
   if ffi.lua_checkstack(L, ffi.LUA_MINSTACK) == 0 then raise "cannot reserve native callback stack" end
   const saved_count = loop.failure_count
   const saved_error = loop.failure_error
   const saved_trace = loop.failure_trace
+  const saved_aborts = loop.control.aborts
   defer do
     inline_dispatch_depth = inline_dispatch_depth - 1
     loop.inline_depth = loop.inline_depth - 1
     loop.failure_count = saved_count
     loop.failure_error = saved_error
     loop.failure_trace = saved_trace
+    loop.control.aborts = saved_aborts
   end
   loop.failure_count = 0
   loop.failure_error = nil
   loop.failure_trace = ""
+  loop.control.aborts = 0
   inline_dispatch_depth = inline_dispatch_depth + 1
   loop.inline_depth = loop.inline_depth + 1
   local status = 0
@@ -299,8 +286,8 @@ function tty_set_mode(handle: tty_t, mode: tty_mode_t): integer
     loop.control.active_token = scope.token
     defer do loop.control.active_token = saved_token end
     status = ffi.uv_tty_set_mode(handle.native, native_mode) as integer
-    settle_faults(loop)
   end
+  latch_aborts(loop)
   rethrow(loop)
   return status
 end

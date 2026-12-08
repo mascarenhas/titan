@@ -141,7 +141,7 @@ imports each module by its short name; Lua loads the same module via `titan.<nam
 | [gc](standard-library-gc.md) | `"gc"` | `"titan.gc"` | Native & Browser | Weak Maps, ephemerons, reachability finalizers, `gc.keep_alive`, collector modes, and Lua 5.5 tuning. |
 | [lua](standard-library-lua.md) | `"lua"` | `"titan.lua"` | Native & Browser (subset) | Loading Lua chunks, `dofile`, `require`, and isolated `lua.Lua` states; native adds `run_async`. |
 | [browser](standard-library-browser.md) | `"browser"` | `"titan.browser"` | Browser only | Typed JavaScript handles, `BrowserValue` marshalling, capability-attenuated reflection, `BrowserOptions`, bulk `TypedArray`/zero-copy WebGL and Canvas 2D sinks (counted and pointer-source), `Promise` wrappers, sync/async callbacks, coalescing DOM and IME events, and `HandleScope`. |
-| [uv](standard-library-uv.md) | `"uv"` | `"titan.uv"` | Native only | Low-level public libuv binding for event loops, handles, requests, threads, locks, and accepted-wait `Settlement` hooks. |
+| [uv](standard-library-uv.md) | `"uv"` | `"titan.uv"` | Native only | Low-level public libuv binding for event loops, handles, requests, threads, and locks. |
 
 ### Part IV — Reference Appendices
 

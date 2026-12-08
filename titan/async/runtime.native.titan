@@ -59,21 +59,6 @@ local function cancel_request(request: Request)
   uv.cancel(request)
 end
 
--- Native registrations made while `wait` registers are bound to it, so the
--- loop can settle it when their completion is consumed but not delivered.
-local function begin_registration(wait: Wait): (uv.Settlement?, integer)
-  return uv.swap_accepting(wait.native_hook as uv.Settlement, wait.epoch)
-end
-
--- Made once per wait, with it: binding a registration allocates nothing.
-local function new_native_hook(wait: Wait): value
-  return wait as uv.Settlement
-end
-
-local function end_registration(saved: uv.Settlement?, saved_number: integer)
-  uv.set_accepting(saved, saved_number)
-end
-
 -- lua_close runs every finalizer, latest registration first, before freeing
 -- any object. This Runtime registers before its Receivers, external wake owner
 -- and Task coroutines exist, so those are already finalized here. A Runtime

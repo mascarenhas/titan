@@ -1,0 +1,94 @@
+-- State-scope callback adoption tests for titan.uv: callbacks run inside an
+-- adopted scope published by uv.run / uv.walk, forbid yielding across C frames,
+-- root closing owners across user callback failure, and latch unrecoverable
+-- scope-adoption refusal cleanly via uv_stop without crashing libuv.
+local coroutine = import "coroutine"
+foreign import "titan/ffi.h"
+
+local foreign function refuse_native(state: *lua_State, count: int)
+  ffi.titan_scope_test_refuse(state, count)
+end
+
+local foreign function adopt_root(state: *lua_State): *lua_State
+  return ffi.titan_adopt_root(state)
+end
+
+local function refuse_adoptions(count: integer)
+  refuse_native(L, count as foreign int)
+end
+
+local function close_raising(loop: uv.loop_t, tracker: {value: value})
+  const owner = uv.timer_t()
+  success(uv.timer_init(loop, owner))
+  tracker["owner"] = owner
+  uv.close(owner:as_handle_t(), function (_: uv.handle_t)
+    collect()
+    test.assert(tracker["owner"] ~= nil,
+                "closing owner was collected during its own close callback")
+    raise "close callback failed"
+  end)
+end
+
+function test_close_callback_roots_owner_across_collection_and_raise(_context: test.Context)
+  const loop = new_loop()
+  const tracker: {value: value} = {}
+  gc.weak(tracker)
+  close_raising(loop, tracker)
+  expect_error(function () uv.run(loop) end, "close callback failed")
+  collect()
+  test.assert(tracker["owner"] == nil, "closed owner stayed rooted after run")
+  finish_loop(loop)
+end
+
+function test_refused_adoption_latches_abort_and_stops_loop(_context: test.Context)
+  const loop = new_loop()
+  const timer = uv.timer_t()
+  success(uv.timer_init(loop, timer))
+  local ticks = 0
+  success(uv.timer_start(timer, function (_: uv.timer_t)
+    ticks = ticks + 1
+  end, 0, 0))
+  refuse_adoptions(1)
+  expect_error(function () uv.run(loop) end, "uv callback could not enter its Lua state")
+  refuse_adoptions(0)
+  test.assert(ticks == 0, "refused callback must not invoke user handler")
+  uv.close(timer:as_handle_t())
+  success(uv.run(loop))
+  finish_loop(loop)
+end
+
+function test_handle_reinit_on_other_loop_drops_old_loop_root(_context: test.Context)
+  const first = new_loop()
+  const second = new_loop()
+  const handle = uv.tcp_t()
+  success(uv.tcp_init(first, handle))
+  local moved = false
+  uv.close(handle:as_handle_t(), function (_: uv.handle_t)
+    success(uv.tcp_init(second, handle))
+    moved = true
+  end)
+  success(uv.run(first))
+  test.assert(moved, "close callback did not reinitialize handle on second loop")
+  finish_loop(first)
+  uv.close(handle:as_handle_t())
+  success(uv.run(second))
+  finish_loop(second)
+end
+
+function test_yield_inside_uv_callback_is_refused(_context: test.Context)
+  const loop = new_loop()
+  const timer = uv.timer_t()
+  success(uv.timer_init(loop, timer))
+  local refused = false
+  success(uv.timer_start(timer, function (owner: uv.timer_t)
+    uv.close(owner:as_handle_t())
+    do
+      coroutine.yield(1)
+    catch
+      refused = true
+    end
+  end, 0, 0))
+  success(uv.run(loop))
+  test.assert(refused, "coroutine.yield inside uv callback was not refused")
+  finish_loop(loop)
+end

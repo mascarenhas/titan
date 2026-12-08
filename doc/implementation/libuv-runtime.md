@@ -333,90 +333,25 @@ identify a consumed request's Task early. That is why custom one-shot adapters
 must implement the explicit fatal protocol. It is not universal recovery from
 every foreign-callback mistake or memory failure.
 
-## Consumed completions and the fault queue
+## State-scope callback adoption in `titan.uv`
 
 All 44 `titan.uv` native callbacks across all 14 handle types and 9 request
 types adopt the publishing loop's
-[state scope](foreign-functions.md#state-scopes) (`in <token> do ... catch ... else ... end`)
-instead of `lmacro_clCvalue`/`upvalue[2]` trampolines (inline producers such as
-Windows TTY `tty_set_mode` and `read_start` also publish a state scope). Because
-libuv does not tolerate unwinding across C frames and may deliver callbacks
-when a scope adoption is refused or faults, `titan/uv/callback.h` maintains a
-raw-C, allocation-free, Lua-state-free intrusive fault queue
-(`titan_uv_loop_control`) attached to `uv_loop_get_data(loop)`:
-
-* **Eight fixed per-owner node slots (`titan_uv_owner_nodes`):** Each native
-  owner embeds `TITAN_UV_SLOTS = 8` non-displacing slots: four operational
-  delivery slots `0..3` (`TITAN_UV_SLOT_EVENT = 0` for coalesced ticks/per-callback
-  data, `TITAN_UV_SLOT_EVENT2 = 1` for a second event source such as stream
-  reads, `TITAN_UV_SLOT_TERMINAL = 2` for request completion or `uv_process_t`
-  exit, and `TITAN_UV_SLOT_CLOSE = 3` for handle close) paired with four
-  per-slot undelivered slots `4..7` (`TITAN_UV_UNDELIVERED_BASE = 4`). Pairing
-  undelivered slots one-to-one with operational slots guarantees that distinct
-  operations on the same owner (such as `uv_process_t` exit plus close, or
-  stream read/write/close) never displace each other or collide on their
-  per-slot registration counters (`registration[4]`).
-* **Two-commit-point retirement and front-linked settlement:** Every queueable
-  handle and request callback carries `binding_t`, wires `close` registrations,
-  and enforces the two-commit-point discipline without inner `catch` swallowing
-  errors (allocator callbacks such as `stream_owners.titan`'s alloc callback
-  adopt directly and use a separate nil-buffer/fault path rather than the queue
-  disposition pair). Each queueable dispatch tracks two C-local flags—`committed`
-  (whether the native registration/callback was consumed) and `delivered`
-  (whether the Titan callback completed)—and converts them via
-  `titan_uv_outcome(committed, delivered)` into one of three outcomes:
-  - `TITAN_UV_RETRY` (0): nothing consumed (including scope-adoption refusal
-    before consumption). On initial dispatch, `titan_uv_deliver` appends the
-    node to the queue (if the slot is already queued, a different registration
-    replaces its payload; the same registration coalesces, OR-ing `extra` only
-    when `merge` is set); during a sweep, `titan_uv_redeliver` retains an
-    already-queued retry at the front to deliver again on the next
-    `settle_faults`. When a caller stops a source
-    whose callback data was borrowed only for that invocation,
-    `titan_uv_cancel_payload` rewrites the queued node into a payload-free
-    `UV_ECANCELED` report.
-  - `TITAN_UV_UNDELIVERED` (1): the native registration/completion was
-    **consumed** (`committed == 1`), but user delivery did not finish (e.g., an
-    uncaught fault after consumption). `titan_uv_undelivered` links slot
-    `TITAN_UV_UNDELIVERED_BASE + slot` (with `dispatch = NULL`,
-    `slot_kind = slot`, and the exact registration counter); during redelivery,
-    `titan_uv_redeliver` links undelivered nodes at the **front**
-    (`titan_uv_link_front`) so settlement runs before any later queued events
-    on the same owner.
-  - `TITAN_UV_DELIVERED` (2): normal completion.
-* **Accepted-wait settlement (`uv.Settlement`, `binding_t`, `Completion:native_undelivered`):**
-  `titan/async/runtime.native.titan` brackets each wait's registration with
-  `begin_registration` / `end_registration`, calling `uv.swap_accepting` on
-  entry and restoring the saved pair via `uv.set_accepting` in `defer` (with
-  `native_hook` created once per wait so binding allocates nothing).
-  `binding_t` holds four per-slot consumed triples (`c_event`, `c_event2`,
-  `c_terminal`, `c_close`, each storing `Settlement?`, wait number, and
-  registration) cleared immediately on successful delivery (`finish_consumed`)
-  and on settlement so retired waits are never retained. During `settle_faults`,
-  an undelivered node invokes and clears its matching settlement *before*
-  calling `titan_uv_pop`, so a failure during settlement leaves the node at the
-  front. `Completion:native_undelivered(number, error, trace)` (in
-  `titan/async/async.titan`) handles both `WAIT_REGISTERING` (committing the
-  wait as settled before calling `fail_runtime`) and `WAIT_PENDING` (calling
-  `fail_runtime` *before* retiring the wait so an allocation failure leaves
-  `native_undelivered` retryable), and sends stale or mismatched waits directly
-  to `fail_runtime` without raising a stale-wait diagnostic.
-* **Loop liveness, GC root retention, and abandoned teardown:** `uv.run` sweeps
-  queued nodes (`titan_uv_has_queued`) *before* calling `uv_run` so `ONCE` and
-  `NOWAIT` return progress cleanly without blocking when queued work is ready;
-  `uv.loop_alive` and `uv.loop_close` likewise check `titan_uv_has_queued`.
-  Active traced owners stay rooted in `loop.handles` / `loop.requests` while
-  `nodes.queued > 0` or `nodes.dispatching > 0` (`titan_uv_owner_busy`) or
-  `nodes.released == 0`. `finish_root` drops an owner's root only once
-  `nodes.queued == 0`, checking both `nodes.released` and
-  `handle_loop_of` / `request_loop_of` so cross-loop handle/request
-  reinitialization inside a callback retires only the old loop's root; rejected
-  submission rollbacks preserve `had_root` and `prev_released` so an existing
-  active root is never cleared prematurely. On Lua-state close, `loop_finalize`
-  calls allocation-free raw-C `titan_uv_drain_abandoned`, releasing any queued
-  independently owned native completion resources (`TITAN_UV_CLEANUP_FS`
-  including `transient_dir` and `TITAN_UV_CLEANUP_ADDRINFO`) without invoking
-  Titan callbacks.
+[state scope](foreign-functions.md#state-scopes) (`in control.active_token do ... catch ... else ... end`)
+instead of `lmacro_clCvalue`/`upvalue[2]` trampolines. `loop_t` embeds an
+inline `titan_uv_loop_control` block (`titan/uv/callback.h`) attached to
+`uv_loop_get_data(loop)` carrying the publishing `active_token`, the `loop_t`
+owner pointer, and an `aborts` counter. `uv.run`, `uv.walk`, and inline Windows
+TTY calls (`tty_set_mode`, `read_start`) publish a `titan_scope`, install
+`scope.token` in `loop.control.active_token` with a `defer` restore, and check
+`ffi.titan_adopt_root(L) == main_thread` for main-thread ownership. Inside each
+callback, binding `const owner: value = owner_raw` keeps the concrete handle or
+request userdata rooted across retirement and user delivery; uncaught Titan
+errors are latched via `callback_failed` and stop the loop (`ffi.uv_stop`), and
+a refused adoption (`else`, reachable only on an unrecoverable OOM or
+stack-exhaustion fault) increments `control.aborts`, releases any newly opened
+`uv_fs_t` descriptor or `addrinfo` list in pure C, and stops libuv so `uv.run`
+raises `"uv callback could not enter its Lua state"`.
 
 ## Explicit suspend, Task status, listeners, and combinators
 

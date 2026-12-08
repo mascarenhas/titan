@@ -14,23 +14,15 @@ function listen(stream: stream_t, backlog: integer, callback: connection_cb): in
   when tcp(owner) then
     const old? = owner.connection_callback
     owner.connection_callback = callback
-    const prev_s?, prev_n, prev_reg = register_save(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT)
     const status = ffi.uv_listen(native, native_backlog, tcp_connection_callback) as integer
-    if status < 0 then
-      owner.connection_callback = old
-      register_restore(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT, prev_s, prev_n, prev_reg)
-    end
+    if status < 0 then owner.connection_callback = old end
     return status
   when pipe(owner) then
     const old? = owner.connection_callback
     owner.connection_callback = callback
     owner.eligibility.available = 0
-    const prev_s?, prev_n, prev_reg = register_save(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT)
     const status = ffi.uv_listen(native, native_backlog, pipe_connection_callback) as integer
-    if status < 0 then
-      owner.connection_callback = old
-      register_restore(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT, prev_s, prev_n, prev_reg)
-    end
+    if status < 0 then owner.connection_callback = old end
     return status
   when tty(owner) then
     -- Windows native dispatch asserts for TTY instead of returning status.
@@ -77,13 +69,8 @@ function read_start(stream: stream_t, alloc_callback: alloc_cb, read_callback: r
     const old_read? = owner.read_callback
     owner.alloc_callback = alloc_callback
     owner.read_callback = read_callback
-    const prev_s?, prev_n, prev_reg = register_save(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2)
     const status = ffi.uv_read_start(native, tcp_alloc_callback, tcp_read_callback) as integer
-    if status < 0 then
-      owner.alloc_callback = old_alloc
-      owner.read_callback = old_read
-      register_restore(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2, prev_s, prev_n, prev_reg)
-    end
+    if status < 0 then owner.alloc_callback = old_alloc; owner.read_callback = old_read end
     return status
   when pipe(owner) then
     const old_alloc? = owner.alloc_callback
@@ -91,27 +78,17 @@ function read_start(stream: stream_t, alloc_callback: alloc_cb, read_callback: r
     owner.alloc_callback = alloc_callback
     owner.read_callback = read_callback
     owner.eligibility.available = 0
-    const prev_s?, prev_n, prev_reg = register_save(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2)
     const status = ffi.uv_read_start(native, pipe_alloc_callback, pipe_read_callback) as integer
-    if status < 0 then
-      owner.alloc_callback = old_alloc
-      owner.read_callback = old_read
-      register_restore(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2, prev_s, prev_n, prev_reg)
-    end
+    if status < 0 then owner.alloc_callback = old_alloc; owner.read_callback = old_read end
     return status
   when tty(owner) then
     const old_alloc? = owner.alloc_callback
     const old_read? = owner.read_callback
     owner.alloc_callback = alloc_callback
     owner.read_callback = read_callback
-    const prev_s?, prev_n, prev_reg = register_save(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2)
     if ffi.TITAN_UV_NETWORK_WINDOWS == 0 then
       const status = ffi.uv_read_start(native, tty_alloc_callback, tty_read_callback) as integer
-      if status < 0 then
-        owner.alloc_callback = old_alloc
-        owner.read_callback = old_read
-        register_restore(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2, prev_s, prev_n, prev_reg)
-      end
+      if status < 0 then owner.alloc_callback = old_alloc; owner.read_callback = old_read end
       return status
     end
     -- Native Windows TTY reads can allocate and deliver ENOBUFS inline.
@@ -119,27 +96,28 @@ function read_start(stream: stream_t, alloc_callback: alloc_cb, read_callback: r
     const loop = owner.loop as loop_t
     if ffi.titan_adopt_root(L) ~= main_thread then
       owner.alloc_callback = old_alloc; owner.read_callback = old_read
-      register_restore(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2, prev_s, prev_n, prev_reg)
       raise "TTY read_start requires the owning main Lua thread"
     end
     if ffi.lua_checkstack(L, ffi.LUA_MINSTACK) == 0 then
       owner.alloc_callback = old_alloc; owner.read_callback = old_read
-      register_restore(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2, prev_s, prev_n, prev_reg)
       raise "cannot reserve native callback stack"
     end
     const saved_count = loop.failure_count
     const saved_error = loop.failure_error
     const saved_trace = loop.failure_trace
+    const saved_aborts = loop.control.aborts
     defer do
       inline_dispatch_depth = inline_dispatch_depth - 1
       loop.inline_depth = loop.inline_depth - 1
       loop.failure_count = saved_count
       loop.failure_error = saved_error
       loop.failure_trace = saved_trace
+      loop.control.aborts = saved_aborts
     end
     loop.failure_count = 0
     loop.failure_error = nil
     loop.failure_trace = ""
+    loop.control.aborts = 0
     inline_dispatch_depth = inline_dispatch_depth + 1
     loop.inline_depth = loop.inline_depth + 1
     local status = 0
@@ -149,14 +127,10 @@ function read_start(stream: stream_t, alloc_callback: alloc_cb, read_callback: r
       loop.control.active_token = scope.token
       defer do loop.control.active_token = saved_token end
       status = ffi.uv_read_start(native, tty_alloc_callback, tty_read_callback) as integer
-      if status < 0 then
-        owner.alloc_callback = old_alloc
-        owner.read_callback = old_read
-        register_restore(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2, prev_s, prev_n, prev_reg)
-      end
-      settle_faults(loop)
     end
+    if status < 0 then owner.alloc_callback = old_alloc; owner.read_callback = old_read end
     -- Accepted ownership survives an inline callback error.
+    latch_aborts(loop)
     rethrow(loop)
     return status
   end
@@ -177,15 +151,9 @@ function read_stop(stream: stream_t): integer
   -- Preserve native status, including Windows TTY cancellation errors. Keep
   -- the allocation until native paired delivery or close.
   case stream
-  when tcp(owner) then
-    owner.alloc_callback = nil; owner.read_callback = nil
-    renew_clear(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2)
-  when pipe(owner) then
-    owner.alloc_callback = nil; owner.read_callback = nil
-    renew_clear(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2)
-  when tty(owner) then
-    owner.alloc_callback = nil; owner.read_callback = nil
-    renew_clear(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2)
+  when tcp(owner) then owner.alloc_callback = nil; owner.read_callback = nil
+  when pipe(owner) then owner.alloc_callback = nil; owner.read_callback = nil
+  when tty(owner) then owner.alloc_callback = nil; owner.read_callback = nil
   end
   return status
 end
@@ -269,9 +237,6 @@ function write2(req: write_t, stream: stream_t, buffers: {buf_t},
   if prepared < 0 then return prepared end
   const native_buffers = (native as owned uv_buf_t[]) as foreign *uv_buf_t
   const count = #(retained as {buf_t}) as foreign unsigned int
-  const had_root = loop.requests[req] ~= nil
-  const prev_released = req.nodes.released
-  const prev_loop? = req.loop
   loop.requests[req] = true
   req.loop = loop
   req.pending = true
@@ -281,7 +246,6 @@ function write2(req: write_t, stream: stream_t, buffers: {buf_t},
   req.native_buffers = native
   req.callback = callback
   ffi.uv_req_set_data(req.native as foreign *uv_req_t, req as foreign *void)
-  register(req.binding, req.nodes, ffi.TITAN_UV_SLOT_TERMINAL)
   case stream
   when pipe(owner) then owner.eligibility.available = 0
   else
@@ -289,10 +253,9 @@ function write2(req: write_t, stream: stream_t, buffers: {buf_t},
   const status = ffi.uv_write2(req.native, native_stream, native_buffers, count,
                                native_send, network_write_callback) as integer
   if status < 0 then
-    if not had_root then loop.requests[req] = nil end
-    req.nodes.released = prev_released
+    loop.requests[req] = nil
     req.pending = false
-    req.loop = prev_loop
+    req.loop = nil
     req.stream = nil
     req.send_stream = nil
     req.buffers = nil
@@ -329,9 +292,6 @@ function write_string(req: write_t, stream: stream_t, data: string,
   buf_check_length(data, #data)
   req.string_buffer = ffi.uv_buf_init(data as foreign *char,
                                      #data as foreign unsigned int)
-  const had_root = loop.requests[req] ~= nil
-  const prev_released = req.nodes.released
-  const prev_loop? = req.loop
   loop.requests[req] = true
   req.loop = loop
   req.pending = true
@@ -340,7 +300,6 @@ function write_string(req: write_t, stream: stream_t, data: string,
   req.string_data = data
   req.callback = callback
   ffi.uv_req_set_data(req.native as foreign *uv_req_t, req as foreign *void)
-  register(req.binding, req.nodes, ffi.TITAN_UV_SLOT_TERMINAL)
   case stream
   when pipe(owner) then owner.eligibility.available = 0
   else
@@ -348,10 +307,9 @@ function write_string(req: write_t, stream: stream_t, data: string,
   const status = ffi.uv_write(req.native, native_stream, req.string_buffer, 1,
                               network_write_callback) as integer
   if status < 0 then
-    if not had_root then loop.requests[req] = nil end
-    req.nodes.released = prev_released
+    loop.requests[req] = nil
     req.pending = false
-    req.loop = prev_loop
+    req.loop = nil
     req.stream = nil
     req.string_data = nil
     req.callback = nil
@@ -404,26 +362,21 @@ function shutdown(req: shutdown_t, stream: stream_t, callback: shutdown_cb?): in
   const native_stream = stream:pointer()
   const loop? = stream:owner_loop()
   if native_stream == nil or loop == nil then return ffi.UV_EINVAL end
-  const had_root = loop.requests[req] ~= nil
-  const prev_released = req.nodes.released
-  const prev_loop? = req.loop
   loop.requests[req] = true
   req.loop = loop
   req.pending = true
   req.stream = stream
   req.callback = callback
   ffi.uv_req_set_data(req.native as foreign *uv_req_t, req as foreign *void)
-  register(req.binding, req.nodes, ffi.TITAN_UV_SLOT_TERMINAL)
   case stream
   when pipe(owner) then owner.eligibility.available = 0
   else
   end
   const status = ffi.uv_shutdown(req.native, native_stream, network_shutdown_callback) as integer
   if status < 0 then
-    if not had_root then loop.requests[req] = nil end
-    req.nodes.released = prev_released
+    loop.requests[req] = nil
     req.pending = false
-    req.loop = prev_loop
+    req.loop = nil
     req.stream = nil
     req.callback = nil
   end

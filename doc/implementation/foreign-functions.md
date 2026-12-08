@@ -755,15 +755,14 @@ Both `titan.uv` (all 44 callbacks) and `titan.http` (all 8 llhttp callbacks)
 use [state scopes](#state-scopes) (`in <token> do ... end`) rather than raw
 `lmacro_clCvalue`/`upvalue[2]` trampolines. Each callback adopts the publishing
 state token, calls ordinary Titan handlers directly with standard `catch`, and
-reports refusal or uncaught faults through its owner's raw-C error path
-([Consumed completions and the fault queue](libuv-runtime.md#consumed-completions-and-the-fault-queue)
+reports uncaught faults or refused entry through its owner's raw-C error path
+([State-scope callback adoption in `titan.uv`](libuv-runtime.md#state-scope-callback-adoption-in-titanuv)
 for `titan.uv`; [Synchronous llhttp callback bridge](http-library.md#synchronous-llhttp-callback-bridge)
 for `titan.http`). High-level fs/net/os/timer modules continue to use ordinary
 Titan callbacks through the compiled UV interface and public async registration
 APIs. State scopes are the model for rules 1 and 3 of the
 [standard-library native-binding rules](standard-library-maintenance.md#keep-c-and-the-lua-c-api-to-what-titan-cannot-do),
 which every new standard-library or runtime C callback into Titan follows.
-
 ## Native names and ABI
 
 A foreign declaration owns only the `<module>_\u2133_<name>_titan` spelling of
