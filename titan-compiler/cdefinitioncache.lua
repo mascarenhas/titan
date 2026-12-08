@@ -22,7 +22,7 @@ schemas["Type.CModule"] = { name = "string", members = "type_map", type_members 
 schemas["Type.ModuleMember"] = {
     modname = "string", name = "string", type = "type", paramnames = "names?",
     _foreign_namespace = "boolean?", _c_origin_header = "include?",
-    _c_integer_constant = "string?",
+    _c_integer_constant = "string?", _c_macro_aggregate = "boolean?",
 }
 schemas.header_types = {
     file_scope_tags = "raw_tags", typedef_names = "set",
@@ -40,6 +40,7 @@ schemas.ctype = {
     _ffi_scope = "string?",
     _prototype_scope_id = "integer?", _allow_outer_binding = "boolean?",
     macro_expression = "extent?", has_integer_literals = "boolean?", _macro_cast = "boolean?",
+    _macro_aggregate = "boolean?", _macro_aggregate_rejection = "string?",
 }
 schemas.declaration = { name = "string", type = "ctype" }
 schemas.enumerator = { name = "string", value = "extent?", expression = "extent?", implicit = "boolean?" }
@@ -65,12 +66,13 @@ schemas.profile_float = {
 schemas.foreign = {
     version = "integer", abi = "atom", key = "string", namespace_type = "type",
     foreign_types = "type_map", field_macros = "cached_macros", file_tags = "file_tags", profile = "profile",
+    macro_aggregate_rejections = "reasons",
 }
 
 local maps = {
     type_map = "type", raw_tags = "raw_tag", macros = "macro", cached_macros = "maybe3_macro", file_tags = "file_tag",
     profile_integers = "profile_integer", profile_floats = "profile_float", set = "true",
-    profile_macros = "profile_macro",
+    profile_macros = "profile_macro", reasons = "string",
 }
 local lists = {
     names = "string", types = "type", members = "type", ctypes = "ctype", parts = "part",

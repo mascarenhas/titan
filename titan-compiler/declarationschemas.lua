@@ -21,7 +21,7 @@ local schemas = {
         source_type_members = "type_map",
     },
     ["Type.ModuleMember"] = {
-        _c_integer_constant = "string?",
+        _c_integer_constant = "string?", _c_macro_aggregate = "boolean?",
         modname = "string", name = "string", type = "type", paramnames = "names?",
         islocal = "boolean?", _foreign_source = "boolean?",
     },

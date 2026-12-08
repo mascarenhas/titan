@@ -1361,6 +1361,54 @@ local function completion_enum_values(st, ftype)
     return known, values
 end
 
+-- Why a compound-literal object macro is not imported, by macro name. Intake
+-- reasons travel with the raw declaration and the type reasons below are
+-- derived from the final converted header, so a cold check and a raw-cache
+-- hit agree; the converted-namespace cache stores this map.
+local function record_aggregate_macro(st, name, reason)
+    if not name then return end
+    local reasons = st.c_macro_aggregate_rejections
+    if not reasons then
+        reasons = {}
+        st.c_macro_aggregate_rejections = reasons
+    end
+    reasons[name] = reason
+end
+
+local function aggregate_member_rejection(typ, seen)
+    local resolved = types.resolve_c_typedef(typ)
+    local tag = resolved and resolved._tag
+    if tag == "Type.CPointer" or tag == "Type.COwned" then
+        return "contains a pointer"
+    elseif tag == "Type.CArray" then
+        return aggregate_member_rejection(resolved.elem, seen)
+    elseif tag == "Type.CStruct" or tag == "Type.CUnion" then
+        if seen[resolved] then return nil end
+        seen[resolved] = true
+        if not resolved.complete then return "incomplete type" end
+        if resolved.has_fam then return "flexible array member" end
+        for _, field in ipairs(resolved.fields or {}) do
+            if field.flexible_array then return "flexible array member" end
+            local reason = aggregate_member_rejection(field.type, seen)
+            if reason then return reason end
+        end
+    end
+    return nil
+end
+
+-- A macro value is a copy of a complete aggregate that holds no address:
+-- generated C may evaluate it at each use, and no use can reach storage
+-- through it.
+local function aggregate_type_rejection(typ)
+    local resolved = types.resolve_c_typedef(typ)
+    local tag = resolved and resolved._tag
+    if tag == "Type.CArray" then return "array compound literal" end
+    if tag ~= "Type.CStruct" and tag ~= "Type.CUnion" then
+        return "scalar compound literal"
+    end
+    return aggregate_member_rejection(resolved, {})
+end
+
 local function convert_declaration(st, ftype, member_name)
     if ftype.macro_expression
        and (ftype.has_integer_literals
@@ -1379,6 +1427,10 @@ local function convert_declaration(st, ftype, member_name)
             origin_header = st._c_origin_header,
             integer_constant = evaluated.value,
         }
+    end
+    if ftype._macro_aggregate and ftype._macro_aggregate_rejection then
+        record_aggregate_macro(st, member_name, ftype._macro_aggregate_rejection)
+        return nil
     end
     local converted, err, declaration_qualifiers
     -- Exact target value of an enumeration constant. It is recorded only
@@ -1450,7 +1502,12 @@ local function convert_declaration(st, ftype, member_name)
     else
         return nil, "unsupported C declaration: " .. inspect(ftype)
     end
-    if not converted then return nil, err end
+    if not converted then
+        if ftype._macro_aggregate then
+            record_aggregate_macro(st, member_name, "unsupported C type")
+        end
+        return nil, err
+    end
     if ftype.type == "function"
        or ftype.type == "functionptr"
        or type(ftype.type) == "table" then
@@ -1469,6 +1526,13 @@ local function convert_declaration(st, ftype, member_name)
             return nil
         end
     end
+    local aggregate
+    if ftype._macro_aggregate then
+        local reason = aggregate_type_rejection(converted)
+        record_aggregate_macro(st, member_name, reason)
+        if reason then return nil end
+        aggregate = true
+    end
     -- Direct scalar/pointer qualification is declaration metadata, not value
     -- type identity. Keep it beside the converted type: profile primitives and
     -- canonical tags are shared objects and must never be mutated per
@@ -1478,6 +1542,7 @@ local function convert_declaration(st, ftype, member_name)
         provenance = ftype._declaration_provenance,
         origin_header = st._c_origin_header,
         integer_constant = enumerator_constant,
+        macro_aggregate = aggregate,
     }
     return converted, nil, declaration
 end
@@ -1495,6 +1560,13 @@ function foreigntypes.convert(st, ftype, member_name, origin_header)
         types.mark_c_ffi_include(converted, origin_header)
     end
     return converted, err, declaration
+end
+
+-- The reason the compound-literal object macro `name` of the current module
+-- header was not imported, or nil when no such macro was rejected.
+function foreigntypes.aggregate_macro_rejection(st, name)
+    local reasons = st.c_macro_aggregate_rejections
+    return reasons and reasons[name]
 end
 
 -- Target facts about C enum types for value-checked constant conversion.

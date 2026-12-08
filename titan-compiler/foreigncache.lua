@@ -94,6 +94,7 @@ function foreigncache.encode(st, namespace, key)
         field_macros = st.foreign_field_macro_cache,
         file_tags = st.c_file_tags,
         profile = st.c_profile,
+        macro_aggregate_rejections = st.c_macro_aggregate_rejections or {},
     }
     local external = references(namespace)
     local options = {
@@ -169,6 +170,7 @@ function foreigncache.restore(st, namespace, key)
     st.foreign_field_macro_cache = snapshot.field_macros
     st.c_file_tags = snapshot.file_tags
     st.c_profile = snapshot.profile
+    st.c_macro_aggregate_rejections = snapshot.macro_aggregate_rejections
     namespace._type = snapshot.namespace_type
     if not st:find_symbol("ffi") then st:add_symbol("ffi", namespace) end
     if observations_changed then

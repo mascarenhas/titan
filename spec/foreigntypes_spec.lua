@@ -937,3 +937,162 @@ describe("C enumerator integer constants", function()
             namespace.members.SMALL_A.type, namespace.members.SMALL_B.type))
     end)
 end)
+
+describe("C compound-literal object macro conversion", function()
+    local FIXTURE = lfs.currentdir() .. "/spec/fixtures/ffi_065/macro_aggregates.h"
+    local PUBLISHED = {
+        AGG_PLAIN = "agg_size", AGG_PARENTHESIZED = "agg_size",
+        AGG_DESIGNATED = "agg_size", AGG_ENUMERATOR_DESIGNATOR = "agg_size",
+        AGG_RED = "agg_color", AGG_UNION = "agg_number", AGG_HOLDER = "agg_holder",
+        AGG_OPERATORS = "agg_size", AGG_SIZES = "agg_size", AGG_CAST = "agg_color",
+        AGG_TAG = "agg_color", AGG_REDEFINED = "agg_size",
+    }
+    local REJECTED = {
+        AGG_CALL = "calls a function",
+        AGG_NESTED_CALL = "calls a function",
+        AGG_ADDRESS = "takes an address",
+        AGG_STRING = "contains a string",
+        AGG_STRING_VALUE = "contains a string",
+        AGG_OBJECT = "names 'agg_global', which is not a C enumerator",
+        AGG_INCREMENT = "has a side effect",
+        AGG_ASSIGNMENT = "has a side effect",
+        AGG_COMMA = "uses the comma operator",
+        AGG_SIZEOF_EXPRESSION = "takes the size of an expression",
+        AGG_SIZEOF_VARIABLE = "takes the size of a type whose size is not constant",
+        AGG_POINTER_CAST = "casts to a non-arithmetic type",
+        AGG_SCALAR = "scalar compound literal",
+        AGG_ARRAY = "array compound literal",
+        AGG_ARRAY_TYPEDEF = "array compound literal",
+        AGG_INCOMPLETE = "incomplete type",
+        AGG_FLEXIBLE = "flexible array member",
+        AGG_POINTER = "contains a pointer",
+        AGG_NESTED_POINTER = "contains a pointer",
+        AGG_FUNCTION_POINTER = "contains a pointer",
+    }
+    local SOURCE = 'foreign import "' .. FIXTURE .. '"\n'
+        .. "function kind(): integer return ffi.AGG_GROW end\n"
+
+    local states
+    before_each(function() states = cache_states() end)
+    after_each(function() states:close() end)
+
+    local function assert_published(entry, st)
+        local members = entry.ast._ffi_namespace._type.members
+        for name, typedef in pairs(PUBLISHED) do
+            local member = assert(members[name], name)
+            local resolved = types.resolve_c_typedef(member.type)
+            assert.truthy(resolved._tag == "Type.CStruct"
+                or resolved._tag == "Type.CUnion", name)
+            if name ~= "AGG_TAG" then
+                assert.equal(typedef, member.type.name, name)
+            end
+            assert.is_nil(foreigntypes.aggregate_macro_rejection(st, name), name)
+        end
+        for name, reason in pairs(REJECTED) do
+            assert.is_nil(members[name], name)
+            assert.equal(reason, foreigntypes.aggregate_macro_rejection(st, name), name)
+        end
+        assert.is_nil(members.AGG_MEMBER)
+        assert.is_nil(foreigntypes.aggregate_macro_rejection(st, "AGG_MEMBER"))
+        assert.is_nil(foreigntypes.aggregate_macro_rejection(st, "AGG_GROW"))
+    end
+
+    it("marks accepted declarations and records each rejection reason", function()
+        local st = symtab.new()
+        st.c_profile = target_profile(true)
+        local ftypes = assert(cdriver.process_file(FIXTURE))
+        for _, item in ipairs(ftypes) do
+            local converted, err, declaration =
+                foreigntypes.convert(st, item.type, item.name)
+            -- As the checker does, make each typedef visible to later
+            -- declarations.
+            if converted and item.type.type == "typedef" then
+                st:add_foreign_type(item.name, converted)
+            end
+            if PUBLISHED[item.name] then
+                assert(converted, item.name .. ": " .. tostring(err))
+                assert.is_true(declaration.macro_aggregate, item.name)
+            elseif REJECTED[item.name] then
+                assert.is_nil(converted, item.name)
+            elseif converted then
+                assert.is_nil(declaration.macro_aggregate, item.name)
+            end
+        end
+        for name, reason in pairs(REJECTED) do
+            assert.equal(reason, foreigntypes.aggregate_macro_rejection(st, name), name)
+        end
+        for name in pairs(PUBLISHED) do
+            assert.is_nil(foreigntypes.aggregate_macro_rejection(st, name), name)
+        end
+    end)
+
+    it("gives the same members and reasons cold, from both caches, and to a source importer",
+    function()
+        -- The checker's symbol table of module `cached`, from whichever of
+        -- conversion and cache restoration produced its namespace.
+        local checker_state, conversions
+        local convert, restore = foreigntypes.convert, foreigncache.restore
+        local encode = foreigncache.encode
+        -- The checker marks each accepted member from its declaration record
+        -- (`macro_aggregate`); mark the stored namespace the same way so the
+        -- restored one can be compared.
+        foreigncache.encode = function(st, namespace, ...)
+            for name in pairs(PUBLISHED) do
+                local member = namespace._type.members[name]
+                if member then member._c_macro_aggregate = true end
+            end
+            return encode(st, namespace, ...)
+        end
+        foreigntypes.convert = function(st, ...)
+            if st.modname == "cached" then
+                checker_state, conversions = st, conversions + 1
+            end
+            return convert(st, ...)
+        end
+        foreigncache.restore = function(st, ...)
+            if st.modname == "cached" then checker_state = st end
+            return restore(st, ...)
+        end
+        local function check(source, provider)
+            checker_state, conversions = nil, 0
+            local entry, stats = states:check(source, provider)
+            return entry, stats, assert(checker_state)
+        end
+        local ok, err = pcall(function()
+            local cold, cold_stats, cold_st = check(SOURCE)
+            assert.equal(1, cold_stats.conversion.stores)
+            assert_published(cold, cold_st)
+
+            -- The namespace and the reasons are restored; nothing converts.
+            local warm, warm_stats, warm_st = check(SOURCE .. "-- converted replay\n")
+            assert.equal(1, warm_stats.conversion.hits)
+            assert.equal(0, conversions)
+            assert_published(warm, warm_st)
+            local members = warm.ast._ffi_namespace._type.members
+            for name in pairs(PUBLISHED) do
+                assert.is_true(members[name]._c_macro_aggregate, name)
+            end
+            assert.is_nil(members.agg_helper._c_macro_aggregate)
+
+            -- The raw definitions come from the header cache and convert
+            -- again.
+            states:forget_conversions()
+            local raw, raw_stats, raw_st = check(SOURCE .. "-- raw replay\n")
+            assert.is_true(raw_stats.headers.hits > 0)
+            assert.is_true(raw_stats.conversion.misses > 0)
+            assert.is_true(conversions > 0)
+            assert_published(raw, raw_st)
+
+            -- A source importer reads the header through the provider's
+            -- generated declaration environment.
+            local importer, _, importer_st = check([[
+                local provider = import "provider.titan"
+                function grow(): integer return ffi.AGG_GROW end
+            ]], SOURCE)
+            assert_published(importer, importer_st)
+        end)
+        foreigntypes.convert, foreigncache.restore = convert, restore
+        foreigncache.encode = encode
+        assert(ok, err)
+    end)
+end)

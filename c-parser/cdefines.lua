@@ -494,6 +494,241 @@ local function identifier_alias_declaration(lst, name, exp)
     return alias
 end
 
+-- Compound-literal object macros: `#define RED ((Color){ 230, 41, 55, 255 })`.
+--
+-- The typed grammar captures a compound literal as `op = "litstruct"`, its
+-- type-name in `struct` and its brace-enclosed initializer list in `vals`.
+-- In that list a bare string is a `.member` designator; every table is an
+-- expression (a value or an `[index]` designator) or a nested brace list.
+-- Titan imports the macro only when every initializer has no effect and
+-- names no object, so each use may evaluate it again. The first construct
+-- outside that subset, in source order, is the macro's rejection reason.
+-- The reason is recorded with the declaration so that a header-cache hit
+-- reports the same reason without the macro environment.
+
+local constant_unary_operators = { ["+"] = true, ["-"] = true, ["~"] = true, ["!"] = true }
+local constant_binary_operators = {}
+for operator in ([[* / % + - << >> < > <= >= == != & ^ | && ||]]):gmatch("%S+") do
+    constant_binary_operators[operator] = true
+end
+local side_effect_operators = {}
+for operator in ([[= *= /= %= += -= <<= >>= &= ^= |= ++ --]]):gmatch("%S+") do
+    side_effect_operators[operator] = true
+end
+local arithmetic_specifiers = {}
+for word in ([[
+    char short int long float double signed unsigned _Bool
+    __int128 __int128_t __uint128_t const volatile
+]]):gmatch("%S+") do
+    arithmetic_specifiers[word] = true
+end
+
+local type_specifier_words = {}
+for word in ([[
+    void char short int long float double signed unsigned _Bool _Complex
+    __int128 __int128_t __uint128_t __float128 __float80
+    _Float16 _Float32 _Float32x _Float64 _Float64x _Float128 _Float128x
+    const restrict volatile
+]]):gmatch("%S+") do
+    type_specifier_words[word] = true
+end
+
+local function is_typedef_name(lst, word)
+    if lst.typedef_names then return lst.typedef_names[word] == true end
+    local declaration = lst[word]
+    return type(declaration) == "table" and declaration.type == "typedef"
+end
+
+-- `sizeof(T)` and `sizeof x` capture their operands in the same position. A
+-- type-name holds only specifier words, typedef names, tag specifiers and
+-- one final abstract declarator; an expression never consists of those.
+local function is_type_name(node, lst)
+    if type(node) ~= "table" or #node == 0 or node.op ~= nil
+       or node.cast_type ~= nil or node.postfix ~= nil then
+        return false
+    end
+    for index, part in ipairs(node) do
+        if type(part) == "string" then
+            if not type_specifier_words[part] and not is_typedef_name(lst, part) then
+                return false
+            end
+        elseif type(part) ~= "table" then
+            return false
+        elseif part.type == nil then
+            if index ~= #node or index == 1 then return false end
+        elseif part.type ~= "struct" and part.type ~= "union" and part.type ~= "enum" then
+            return false
+        end
+    end
+    return true
+end
+
+-- The abstract declarator of a type-name is its final untyped table.
+local function split_type_name(type_name)
+    local last = type_name[#type_name]
+    if type(last) == "table" and last.type == nil then
+        return #type_name - 1, last
+    end
+    return #type_name, nil
+end
+
+-- A cast to an arithmetic type converts a constant to a constant. Typedef
+-- names are followed through the header's own declarations.
+local function arithmetic_specifier_list(parts, count, lst, seen)
+    if count == 0 then return false end
+    for index = 1, count do
+        local part = parts[index]
+        if type(part) == "table" then
+            if part.type ~= "enum" then return false end
+        elseif not arithmetic_specifiers[part] then
+            local typedef = lst[part]
+            if seen[part] or type(typedef) ~= "table" or typedef.type ~= "typedef"
+               or type(typedef.def) ~= "table" or typedef.def.type ~= nil
+               or typedef.idxs then
+                return false
+            end
+            seen[part] = true
+            local definition = typedef.def
+            for _, item in ipairs(definition) do
+                if item == "*" then return false end
+            end
+            if not arithmetic_specifier_list(definition, #definition, lst, seen) then
+                return false
+            end
+        end
+    end
+    return true
+end
+
+local function is_integer_literal_expression(node)
+    return type(node) == "table" and #node == 1 and type(node[1]) == "string"
+        and node.op == nil and node.postfix == nil
+        and integer_literal_metadata(node[1]) ~= nil
+end
+
+-- C evaluates a variably modified `sizeof` operand. Require every array
+-- declarator in it to have an integer-literal extent.
+local function constant_size_type(node)
+    if type(node) ~= "table" then return true end
+    if node.idx ~= nil and not is_integer_literal_expression(node.idx) then
+        return false
+    end
+    for key, value in pairs(node) do
+        if key ~= "idx" and type(value) == "table" and not constant_size_type(value) then
+            return false
+        end
+    end
+    return true
+end
+
+local initializer_list_rejection
+
+local function constant_expression_rejection(node, lst)
+    local token = node.op == nil and node.cast_type == nil and node[1]
+    if type(token) == "string" and (token:sub(1, 1) == '"' or token:sub(1, 2) == 'L"') then
+        return "contains a string"
+    end
+    -- A call, member access, subscript or `x++`/`x--` applied to an
+    -- expression. A compound literal carries the suffix written directly
+    -- after its brace list positionally.
+    local postfix = node.postfix
+    if postfix == nil and node.op == "litstruct" then postfix = node[1] end
+    if postfix ~= nil then
+        if type(postfix) == "table" and postfix.args ~= nil then
+            return "calls a function"
+        end
+        if type(postfix) == "table" and next(postfix) == nil then
+            return "has a side effect"
+        end
+        return "reads an object"
+    end
+    if node.op == "litstruct" then
+        return initializer_list_rejection(node.vals, lst)
+    end
+    if node.cast_type ~= nil then
+        local count, declarator = split_type_name(node.cast_type)
+        if declarator or not arithmetic_specifier_list(node.cast_type, count, lst, {}) then
+            return "casts to a non-arithmetic type"
+        end
+        return constant_expression_rejection(node.cast_operand, lst)
+    end
+    local op = node.op
+    if op == nil then
+        if type(token) ~= "string" then return "has an unsupported initializer" end
+        if token:sub(1, 1) == "'" or token:sub(1, 2) == "L'" or token:match("^%.?%d") then
+            return nil
+        end
+        local declaration = lst[token]
+        if type(declaration) == "table" and declaration.type == "enum" then return nil end
+        return "names '" .. token .. "', which is not a C enumerator"
+    elseif op == "sizeof" then
+        if not is_type_name(node[1], lst) then return "takes the size of an expression" end
+        if not constant_size_type(node[1]) then
+            return "takes the size of a type whose size is not constant"
+        end
+        return nil
+    elseif op == "&" and node[2] == nil then
+        return "takes an address"
+    elseif op == "*" and node[2] == nil then
+        return "reads an object"
+    elseif side_effect_operators[op] then
+        return "has a side effect"
+    elseif op == "," then
+        return "uses the comma operator"
+    elseif not (op == "?" and #node == 3
+                or node[2] == nil and constant_unary_operators[op]
+                or node[2] ~= nil and node[3] == nil and constant_binary_operators[op]) then
+        return "has an unsupported initializer"
+    end
+    for _, child in ipairs(node) do
+        local reason = constant_expression_rejection(child, lst)
+        if reason then return reason end
+    end
+    return nil
+end
+
+-- A primary expression holds only token strings, and every other expression
+-- has an operator or a cast; a nested brace list holds at least one
+-- initializer table.
+local function is_brace_list(node)
+    if node.op ~= nil or node.cast_type ~= nil then return false end
+    for _, item in ipairs(node) do
+        if type(item) == "table" then return true end
+    end
+    return false
+end
+
+initializer_list_rejection = function(list, lst)
+    for _, item in ipairs(list) do
+        if type(item) == "table" then
+            local reason
+            if is_brace_list(item) then
+                reason = initializer_list_rejection(item, lst)
+            else
+                reason = constant_expression_rejection(item, lst)
+            end
+            if reason then return reason end
+        end
+    end
+    return nil
+end
+
+-- The publishable form is the compound literal itself, possibly inside
+-- parentheses, with nothing applied to it: `((T){ 1, 2 }).x` reads a member
+-- of a temporary instead, and the grammar attaches that member access to
+-- the literal as a positional or `postfix` suffix.
+local function compound_literal_declaration(lst, name, literal)
+    if literal.op ~= "litstruct" or literal[1] ~= nil or literal.postfix ~= nil then
+        return nil
+    end
+    local declaration = ctypes.declaration_from_type_name(lst, name, literal.struct)
+    if not declaration then return nil end
+    declaration._macro_aggregate = true
+    declaration._macro_aggregate_rejection =
+        initializer_list_rejection(literal.vals, lst)
+    return declaration
+end
+
 function cdefines.register_define(lst, name, text, _)
     -- Parse with the header's explicit typedef scope first. Besides recognizing
     -- ordinary `(T) value` spelling, this disambiguates `(T)(value)` from a
@@ -515,6 +750,12 @@ function cdefines.register_define(lst, name, text, _)
             }
             add_type(lst, name, declaration)
         end
+        return
+    end
+
+    local literal = cast and compound_literal_declaration(lst, name, cast)
+    if literal then
+        add_type(lst, name, literal)
         return
     end
 
