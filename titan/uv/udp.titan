@@ -645,12 +645,12 @@ function udp_recv_start(handle: udp_t, alloc_callback: function (handle_t, integ
   const old_recv? = handle.recv_callback
   handle.alloc_callback = alloc_callback
   handle.recv_callback = recv_callback
-  register(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+  const prev_s?, prev_n, prev_reg = register_save(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
   const status = ffi.uv_udp_recv_start(handle.native, udp_alloc_callback, udp_recv_callback) as integer
   if status < 0 then
     handle.alloc_callback = old_alloc
     handle.recv_callback = old_recv
-    renew_clear(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+    register_restore(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT, prev_s, prev_n, prev_reg)
   end
   return status
 end

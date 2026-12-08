@@ -2730,12 +2730,10 @@ typedef struct titan_scope_domain {
   int live;                          /* records with publication != 0 */
   int adopt_depth;                   /* active adoptions */
   int cb_prepared;                   /* prepared prefix of callback[0..MAX_DEPTH) */
-#if !defined(__OPTIMIZE__)
-  int refusals;                      /* validation fault injection: adoptions to refuse */
-  int faults;                        /* validation fault injection: deliveries to fault */
-#endif
+  int refusals;                      /* validation fault injection (unused when __OPTIMIZE__) */
+  int faults;                        /* validation fault injection (unused when __OPTIMIZE__) */
   Udata *self;
-  Udata *guard;                      /* the one to-be-closed guard object */
+  Udata *guard;
   TString *coroutine_key;            /* interned "Titan module titan.coroutine" */
   TString *hook_key;                 /* interned "_HOOKKEY" (ldblib.c) */
   struct mco_runtime *switch_runtime; /* titan.coroutine's runtime, when enabled */
@@ -3195,24 +3193,37 @@ static void titan_clear_thread_lua_hook(lua_State *cb,
   luaH_pset(hvalue(&ht), &k, &nilv);
 }
 
-#if !defined(__OPTIMIZE__)
-/* Fault injection for validation builds only. Every module image shares the
-** domain. Production builds fold titan_scope_test_take_fault to 0 in ffi.h. */
+/* Fault injection for validation builds. The shared domain layout and the
+** exported entry points stay identical across optimization profiles so
+** separately compiled images never disagree on offsets or link symbols;
+** optimized builds make the hooks no-ops and return 0. */
 void titan_scope_test_refuse(lua_State *L, int count) {
+#if !defined(__OPTIMIZE__)
   titan_scope_domain_open(L)->refusals = count;
+#else
+  (void)L; (void)count;
+#endif
 }
 
 void titan_scope_test_fault(lua_State *L, int count) {
+#if !defined(__OPTIMIZE__)
   titan_scope_domain_open(L)->faults = count;
+#else
+  (void)L; (void)count;
+#endif
 }
 
 int titan_scope_test_take_fault(lua_State *L) {
+#if !defined(__OPTIMIZE__)
   titan_scope_domain *d = titan_scope_domain_peek(L);
   if (d == NULL || d->faults <= 0) return 0;
   d->faults--;
   return 1;
-}
+#else
+  (void)L;
+  return 0;
 #endif
+}
 
 lua_State *titan_adopt_enter(titan_scope_token token, const void *owner,
                              int reserve, titan_adopt_frame *frame) {

@@ -327,6 +327,226 @@ describe("state scopes", function()
         end
     end)
 
+    it("keeps a reassigned embedded or owned scope owner rooted through retraction (C3)", function()
+        build_and_call([[
+            local gc = import "gc"
+            local record Holder
+              tag: integer
+              scope: foreign titan_scope
+            end
+            local record Box
+              holder: Holder
+            end
+            local foreign function probe(tok: titan_scope_token): int
+              local out: int = 0
+              in tok do
+                out = 7
+              catch
+                out = -1
+              else
+                out = -2
+              end
+              return out
+            end
+            local function make_holder(tag: integer): Holder
+              return Holder { tag = tag, scope = foreign titan_scope.new() }
+            end
+            function run(): integer
+              local h = make_holder(1)
+              local r1 = 0
+              local r2 = 0
+              in h.scope do
+                const tok = h.scope.token
+                -- Rebind sole local root and collect before ordinary retraction.
+                h = make_holder(2)
+                gc.collect()
+                gc.collect()
+                r1 = probe(tok) as integer
+              end
+              local b = Box { holder = make_holder(3) }
+              in b.holder.scope do
+                const tok2 = b.holder.scope.token
+                -- Rebind intermediate record field and collect before retraction.
+                b.holder = make_holder(4)
+                gc.collect()
+                gc.collect()
+                r2 = probe(tok2) as integer
+              end
+              return r1 * 10 + r2
+            end
+        ]], [[
+            assert(test.run() == 77)
+        ]])
+    end)
+
+    it("shares one ABI-stable titan_scope_domain across -O0 and -O2 runtime images in both orders (C13)", function()
+        if driver.HOST_OS == "windows" then
+            pending("POSIX dlopen mixed-optimization shared runtime test")
+            return
+        end
+        local is_macos = driver.HOST_OS == "macos"
+        local root = installed_prefix.active()
+        local dir = temporary.name("")
+        assert(os.execute("mkdir -p '" .. dir .. "'"))
+        local rt0 = dir .. "/rt_o0.so"
+        local rt2 = dir .. "/rt_o2.so"
+        local driver_c = dir .. "/mixed_opt.c"
+        local exe = dir .. "/mixed_opt"
+        local function cc_argv(extra)
+            local argv = {}
+            for word in driver.CC:gmatch("%S+") do argv[#argv + 1] = word end
+            for _, w in ipairs(extra) do argv[#argv + 1] = w end
+            return argv
+        end
+        local wrap_c = dir .. "/rt_wrap.c"
+        write(wrap_c, [[
+            #include "lua.h"
+            #include "lstate.h"
+            #include "titan.h"
+            #include "titan/ffi.h"
+            #define EXP __attribute__((visibility("default")))
+            EXP void wrap_pub(lua_State *L, Udata *m, titan_scope *s, const void *o, ptrdiff_t sl) {
+              titan_scope_publish(L, m, s, o, sl);
+            }
+            EXP void wrap_ret(lua_State *L, titan_scope *s, titan_scope_token t) {
+              titan_scope_retract(L, s, t);
+            }
+            EXP lua_State *wrap_ent(titan_scope_token t, const void *o, int r, titan_adopt_frame *f) {
+              return titan_adopt_enter(t, o, r, f);
+            }
+            EXP void wrap_lev(titan_adopt_frame *f) { titan_adopt_leave(f); }
+            EXP int wrap_take(lua_State *L) { return titan_scope_test_take_fault(L); }
+        ]])
+        local common_inc = {
+            "-std=c99", "-fPIC", "-shared",
+            "-I" .. root .. "/include",
+            "-I" .. root .. "/src/lua-5.5.1",
+            "-I" .. REPOSITORY .. "/titan-runtime",
+            "-I" .. REPOSITORY .. "/libbacktrace",
+            wrap_c,
+            REPOSITORY .. "/titan-runtime/titan.c",
+            REPOSITORY .. "/titan-runtime/ltitanlib.c",
+            REPOSITORY .. "/titan-runtime/titan_path.c",
+            root .. "/lib/libbacktrace.a",
+            root .. "/lib/liblua.a",
+            "-lm", "-lpthread",
+        }
+        if is_macos then
+            common_inc[#common_inc + 1] = "-undefined"
+            common_inc[#common_inc + 1] = "dynamic_lookup"
+        end
+        local a0 = { "-O0" }
+        for _, w in ipairs(common_inc) do a0[#a0 + 1] = w end
+        a0[#a0 + 1] = "-o"; a0[#a0 + 1] = rt0
+        run(cc_argv(a0))
+        local a2 = { "-O2" }
+        for _, w in ipairs(common_inc) do a2[#a2 + 1] = w end
+        a2[#a2 + 1] = "-o"; a2[#a2 + 1] = rt2
+        run(cc_argv(a2))
+        write(driver_c, [[
+            #include <dlfcn.h>
+            #include <stdio.h>
+            #include <stdlib.h>
+            #include <string.h>
+            #include "lua.h"
+            #include "lauxlib.h"
+            #include "lualib.h"
+            #include "lstate.h"
+            #include "titan.h"
+            #include "titan/ffi.h"
+            typedef void (*pub_fn)(lua_State *, Udata *, titan_scope *, const void *, ptrdiff_t);
+            typedef void (*ret_fn)(lua_State *, titan_scope *, titan_scope_token);
+            typedef lua_State *(*ent_fn)(titan_scope_token, const void *, int, titan_adopt_frame *);
+            typedef void (*lev_fn)(titan_adopt_frame *);
+            typedef int (*take_fn)(lua_State *);
+            typedef struct {
+              void *h;
+              pub_fn pub; ret_fn ret; ent_fn ent; lev_fn lev; take_fn take;
+            } rt_api;
+            static rt_api load_rt(const char *path) {
+              rt_api api;
+              api.h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+              if (!api.h) { fprintf(stderr, "dlopen %s: %s\n", path, dlerror()); exit(1); }
+              api.pub = (pub_fn)dlsym(api.h, "wrap_pub");
+              api.ret = (ret_fn)dlsym(api.h, "wrap_ret");
+              api.ent = (ent_fn)dlsym(api.h, "wrap_ent");
+              api.lev = (lev_fn)dlsym(api.h, "wrap_lev");
+              api.take = (take_fn)dlsym(api.h, "wrap_take");
+              if (!api.pub || !api.ret || !api.ent || !api.lev || !api.take) {
+                fprintf(stderr, "missing symbol in %s\n", path); exit(2);
+              }
+              return api;
+            }
+            static int check_order(rt_api first, rt_api second) {
+              lua_State *L = luaL_newstate();
+              static const char anchor_a = 1, anchor_b = 2;
+              titan_scope s1, s2;
+              memset(&s1, 0, sizeof(s1));
+              memset(&s2, 0, sizeof(s2));
+              lua_newuserdatauv(L, 1, 0);
+              Udata *mod = uvalue(s2v(L->top.p - 1));
+              lua_pushnil(L); lua_pushnil(L);
+              ptrdiff_t slot1 = savestack(L, L->top.p - 2);
+              first.pub(L, mod, &s1, &anchor_a, slot1);
+              titan_scope_token t1 = s1.token;
+              lua_pushnil(L); lua_pushnil(L);
+              ptrdiff_t slot2 = savestack(L, L->top.p - 2);
+              second.pub(L, mod, &s2, &anchor_b, slot2);
+              titan_scope_token t2 = s2.token;
+              titan_adopt_frame f1, f2;
+              lua_State *cb1 = second.ent(t1, &anchor_a, 8, &f1);
+              if (cb1 == NULL) { fprintf(stderr, "cross-image adopt 1 failed\n"); return 1; }
+              lua_State *cb2 = first.ent(t2, &anchor_b, 8, &f2);
+              if (cb2 == NULL) { fprintf(stderr, "cross-image adopt 2 failed\n"); return 2; }
+              first.lev(&f2);
+              second.lev(&f1);
+              second.ret(L, &s2, t2);
+              first.ret(L, &s1, t1);
+              (void)first.take(L);
+              (void)second.take(L);
+              lua_close(L);
+              return 0;
+            }
+            int main(int argc, char **argv) {
+              rt_api o0 = load_rt(argv[1]);
+              rt_api o2 = load_rt(argv[2]);
+              if (check_order(o0, o2) != 0) return 10;
+              if (check_order(o2, o0) != 0) return 20;
+              puts("ok mixed-opt-both-orders");
+              return 0;
+            }
+        ]])
+        local link_argv = {
+            "-std=c99", "-O0",
+            "-I" .. root .. "/include",
+            "-I" .. REPOSITORY .. "/titan-runtime",
+            "-I" .. root .. "/src/lua-5.5.1",
+            driver_c,
+        }
+        if is_macos then
+            link_argv[#link_argv + 1] = "-Wl,-force_load," .. root .. "/lib/liblua.a"
+            link_argv[#link_argv + 1] = root .. "/lib/libbacktrace.a"
+            link_argv[#link_argv + 1] = "-lm"
+            link_argv[#link_argv + 1] = "-ldl"
+            link_argv[#link_argv + 1] = "-lpthread"
+        else
+            link_argv[#link_argv + 1] = "-rdynamic"
+            link_argv[#link_argv + 1] = "-Wl,--whole-archive"
+            link_argv[#link_argv + 1] = root .. "/lib/liblua.a"
+            link_argv[#link_argv + 1] = "-Wl,--no-whole-archive"
+            link_argv[#link_argv + 1] = root .. "/lib/libbacktrace.a"
+            link_argv[#link_argv + 1] = "-lm"
+            link_argv[#link_argv + 1] = "-ldl"
+            link_argv[#link_argv + 1] = "-lpthread"
+        end
+        link_argv[#link_argv + 1] = "-o"
+        link_argv[#link_argv + 1] = exe
+        run(cc_argv(link_argv))
+        local out = run({ exe, rt0, rt2 })
+        os.execute("rm -rf '" .. dir .. "'")
+        assert.match("ok mixed-opt-both-orders", out, 1, true)
+    end)
+
     describe("checking", function()
         it("rejects a closure that captures a C local of the foreign function", function()
             assert.match("a closure cannot capture 'n'", check_errors([[

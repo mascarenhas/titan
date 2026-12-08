@@ -44,6 +44,7 @@ record loop_t
   local failure_trace: string
   local secondary_errors: integer
   local stop_requested: boolean
+  local sweeping: boolean
   local userdata: value
   local control: foreign titan_uv_loop_control
 end
@@ -118,7 +119,7 @@ function loop_t.new(): loop_t
     initialized = false,
     handles = {}, requests = {},
     failure_count = 0, failure_error = nil, failure_trace = "", secondary_errors = 0,
-    stop_requested = false, userdata = nil,
+    stop_requested = false, sweeping = false, userdata = nil,
   }
   gc.finalizable(owner, loop_finalize)
   return owner
@@ -156,6 +157,9 @@ function loop_close(loop: loop_t): integer
   if not loop.initialized then return ffi.UV_EINVAL end
   if driving == loop or loop.walk_depth > 0 or loop.inline_depth > 0 then return ffi.UV_EBUSY end
   if ffi.titan_uv_has_queued(loop.control) ~= 0 then return ffi.UV_EBUSY end
+  if iteration.next(loop.handles, nil) ~= nil or iteration.next(loop.requests, nil) ~= nil then
+    sweep_released_roots(loop)
+  end
   if iteration.next(loop.handles, nil) ~= nil or iteration.next(loop.requests, nil) ~= nil then
     return ffi.UV_EBUSY
   end
@@ -278,9 +282,43 @@ local function register(binding: binding_t, nodes: foreign *titan_uv_owner_nodes
     binding.close_number = accepting_number
   end
 end
+-- Save the active slot's prior binding and generation before calling register(),
+-- so a rejected native start/listen restores the active registration intact.
+local function register_save(binding: binding_t, nodes: foreign *titan_uv_owner_nodes,
+                             slot: integer): (Settlement?, integer, integer)
+  const prev_reg = nodes.registration[slot] as integer
+  local prev_s: Settlement? = nil
+  local prev_n = 0
+  if slot == ffi.TITAN_UV_SLOT_EVENT then
+    prev_s, prev_n = binding.event, binding.event_number
+  elseif slot == ffi.TITAN_UV_SLOT_EVENT2 then
+    prev_s, prev_n = binding.event2, binding.event2_number
+  elseif slot == ffi.TITAN_UV_SLOT_TERMINAL then
+    prev_s, prev_n = binding.terminal, binding.terminal_number
+  else
+    prev_s, prev_n = binding.close, binding.close_number
+  end
+  register(binding, nodes, slot)
+  return prev_s, prev_n, prev_reg
+end
+
+local function register_restore(binding: binding_t, nodes: foreign *titan_uv_owner_nodes,
+                                slot: integer, prev_s: Settlement?,
+                                prev_n: integer, prev_reg: integer)
+  nodes.registration[slot] = prev_reg as foreign long long
+  if slot == ffi.TITAN_UV_SLOT_EVENT then
+    binding.event, binding.event_number = prev_s, prev_n
+  elseif slot == ffi.TITAN_UV_SLOT_EVENT2 then
+    binding.event2, binding.event2_number = prev_s, prev_n
+  elseif slot == ffi.TITAN_UV_SLOT_TERMINAL then
+    binding.terminal, binding.terminal_number = prev_s, prev_n
+  else
+    binding.close, binding.close_number = prev_s, prev_n
+  end
+end
 
 -- Invalidate older queued events of `slot` and clear its active binding
--- without capturing a new `accepting` wait (used on stop and start rollback).
+-- without capturing a new `accepting` wait (used on stop).
 local function renew_clear(binding: binding_t, nodes: foreign *titan_uv_owner_nodes,
                            slot: integer)
   nodes.registration[slot] = nodes.registration[slot] + 1
@@ -454,6 +492,75 @@ local function finish_root(loop: loop_t, owner: value, nodes: foreign *titan_uv_
   end
 end
 
+local function nodes_of(owner: value): (foreign *titan_uv_owner_nodes)?
+  if owner is timer_t then return (owner as timer_t).nodes
+  elseif owner is fs_t then return (owner as fs_t).nodes
+  elseif owner is process_t then return (owner as process_t).nodes
+  elseif owner is random_t then return (owner as random_t).nodes
+  elseif owner is work_t then return (owner as work_t).nodes
+  elseif owner is getaddrinfo_t then return (owner as getaddrinfo_t).nodes
+  elseif owner is getnameinfo_t then return (owner as getnameinfo_t).nodes
+  elseif owner is connect_t then return (owner as connect_t).nodes
+  elseif owner is write_t then return (owner as write_t).nodes
+  elseif owner is shutdown_t then return (owner as shutdown_t).nodes
+  elseif owner is udp_send_t then return (owner as udp_send_t).nodes
+  elseif owner is tcp_t then return (owner as tcp_t).nodes
+  elseif owner is pipe_t then return (owner as pipe_t).nodes
+  elseif owner is tty_t then return (owner as tty_t).nodes
+  elseif owner is udp_t then return (owner as udp_t).nodes
+  elseif owner is idle_t then return (owner as idle_t).nodes
+  elseif owner is prepare_t then return (owner as prepare_t).nodes
+  elseif owner is check_t then return (owner as check_t).nodes
+  elseif owner is async_t then return (owner as async_t).nodes
+  elseif owner is signal_t then return (owner as signal_t).nodes
+  elseif owner is poll_t then return (owner as poll_t).nodes
+  elseif owner is fs_event_t then return (owner as fs_event_t).nodes
+  elseif owner is fs_poll_t then return (owner as fs_poll_t).nodes
+  end
+  return nil
+end
+
+-- Non-allocating post-fault / pre-close sweep of retired owners whose
+-- delivery succeeded (`nodes.released ~= 0`) even if post-delivery cleanup
+-- faulted, plus clearing idle consumed bindings.
+local function sweep_released_roots(loop: loop_t)
+  local key: value = nil
+  while true do
+    const k: value, _ = iteration.next(loop.handles, key)
+    if k == nil then break end
+    key = k
+    const nodes? = nodes_of(k)
+    if nodes ~= nil and ffi.titan_uv_owner_busy(nodes) == 0 then
+      if nodes.released ~= 0 or handle_loop_of(k) ~= loop then
+        loop.handles[k] = nil
+      end
+      const b? = binding_of(k)
+      if b ~= nil then
+        b.c_event = nil; b.c_event_number = 0; b.c_event_reg = 0
+        b.c_event2 = nil; b.c_event2_number = 0; b.c_event2_reg = 0
+        b.c_terminal = nil; b.c_terminal_number = 0; b.c_terminal_reg = 0
+        b.c_close = nil; b.c_close_number = 0; b.c_close_reg = 0
+      end
+    end
+  end
+  key = nil
+  while true do
+    const k: value, _ = iteration.next(loop.requests, key)
+    if k == nil then break end
+    key = k
+    const nodes? = nodes_of(k)
+    if nodes ~= nil and ffi.titan_uv_owner_busy(nodes) == 0 then
+      if nodes.released ~= 0 or request_loop_of(k) ~= loop then
+        loop.requests[k] = nil
+      end
+      const b? = binding_of(k)
+      if b ~= nil then
+        b.c_terminal = nil; b.c_terminal_number = 0; b.c_terminal_reg = 0
+      end
+    end
+  end
+end
+
 -- After a request's terminal delivery: drop this loop's root unless the
 -- owner was submitted here again or a queued node still names it.
 local function finish_request(loop: loop_t, owner: value,
@@ -462,7 +569,6 @@ local function finish_request(loop: loop_t, owner: value,
     loop.requests[owner] = nil
   end
 end
-
 -- The catch of every dispatch: latch the failure on the loop record named by
 -- `holder`. libuv already stopped (titan_uv_deliver).
 local function dispatch_failed(holder: value, error: value, trace: string)
@@ -488,6 +594,9 @@ end
 -- to. A node leaves the queue only after it was handled.
 -- Implementation notes: doc/implementation/libuv-runtime.md#consumed-completions-and-the-fault-queue
 local function settle_faults(loop: loop_t)
+  if loop.sweeping then return end
+  loop.sweeping = true
+  defer do loop.sweeping = false end
   const control = loop.control
   while ffi.titan_uv_front(control) ~= nil do
     const holder: value = ffi.titan_uv_front_owner(control)
@@ -560,20 +669,22 @@ function run(loop: loop_t, mode: run_mode?): integer
       settle_faults(loop)
       progressed = true
     end
-    local pre_requested = loop.stop_requested
-    loop.stop_requested = false
     if loop.failure_count > 0
-        or (progressed and (native_mode ~= ffi.UV_RUN_DEFAULT or pre_requested)) then
+        or (progressed and (native_mode ~= ffi.UV_RUN_DEFAULT or loop.stop_requested)) then
+      if progressed and loop.stop_requested then loop.stop_requested = false end
       result = loop_alive(loop) and 1 or 0
     else
       -- A queued delivery stops libuv so the sweep below runs promptly. That
       -- stop belongs to the queue, not to the caller: DEFAULT resumes until a
-      -- callback failed, stop was requested, or the loop has nothing left.
+      -- callback failed, stop was requested (including before uv.run entered),
+      -- or the loop has nothing left.
       while true do
+        const pre_stop = loop.stop_requested
+        loop.stop_requested = false
         result = ffi.uv_run(loop.native, native_mode) as integer
         settle_faults(loop)
         if ffi.titan_uv_has_queued(loop.control) ~= 0 then result = 1 end
-        const requested = loop.stop_requested
+        const requested = pre_stop or loop.stop_requested
         loop.stop_requested = false
         if native_mode ~= ffi.UV_RUN_DEFAULT or result == 0 or requested
             or loop.failure_count > 0 then
@@ -582,41 +693,12 @@ function run(loop: loop_t, mode: run_mode?): integer
       end
     end
   end
+  if loop.failure_count > 0 or loop.control.aborts ~= 0 then
+    sweep_released_roots(loop)
+  end
   rethrow(loop)
   return result
 end
-
--- These handlers replace only abandoned requests' terminal handlers. They do
--- not call domain code or inspect resources stored in public userdata.
--- Uses raw-C titan_uv_release_abandoned_fs so abandoning allocates nothing.
-local function fs_abandoned(owner: fs_t, loop: loop_t)
-  const kind = ffi.uv_fs_get_type(owner.native)
-  const result = ffi.uv_fs_get_result(owner.native)
-  const directory? = owner.directory
-  ffi.titan_uv_release_abandoned_fs(owner.native, owner.nodes.transient_dir)
-  owner.nodes.transient_dir = nil
-  if directory ~= nil then
-    if kind == ffi.UV_FS_CLOSEDIR then
-      if result >= 0 then directory.native = nil end
-      directory.busy = false
-    elseif kind == ffi.UV_FS_READDIR then
-      directory.native.dirents = nil
-      directory.native.nentries = 0
-      directory.busy = false
-    end
-  end
-  owner.directory = nil
-  owner.native_dirents = nil
-  owner.new_path = nil
-  owner.dirty = false
-  owner.path = nil
-  owner.buffers = nil
-  owner.native_buffers = nil
-  owner.pending = false
-  owner.callback = nil
-  owner.nodes.released = 1
-end
-
 
 
 local function abandon_handle(handle: handle_t, _: value)
@@ -1184,9 +1266,36 @@ local foreign function fs_dispatch(control: *titan_uv_loop_control,
     const owner = holder as fs_t
     const loop = loop_holder as loop_t
     if owner.abandoned then
+      -- Durable raw-C retirement BEFORE committed = 1 so no failure window
+      -- can drop OPEN/OPENDIR/MKSTEMP resources behind an UNDELIVERED node.
+      const kind = ffi.uv_fs_get_type(owner.native)
+      const res = ffi.uv_fs_get_result(owner.native)
+      const directory? = owner.directory
+      ffi.titan_uv_release_abandoned_fs(owner.native, owner.nodes.transient_dir)
+      owner.nodes.transient_dir = nil
+      if directory ~= nil then
+        if kind == ffi.UV_FS_CLOSEDIR then
+          if res >= 0 then directory.native = nil end
+          directory.busy = false
+        elseif kind == ffi.UV_FS_READDIR then
+          directory.native.dirents = nil
+          directory.native.nentries = 0
+          directory.busy = false
+        end
+      end
+      owner.directory = nil
+      owner.native_dirents = nil
+      owner.new_path = nil
+      owner.dirty = false
+      owner.path = nil
+      owner.buffers = nil
+      owner.native_buffers = nil
+      owner.pending = false
+      owner.callback = nil
+      owner.abandoned = false
+      owner.nodes.released = 1
       consume(owner.binding, ffi.TITAN_UV_SLOT_TERMINAL, registration)
       committed = 1
-      fs_abandoned(owner, loop)
     else
       consume(owner.binding, ffi.TITAN_UV_SLOT_TERMINAL, registration)
       const directory? = owner.directory
@@ -1369,6 +1478,13 @@ local function fs_rollback(request: fs_t)
   request.callback = nil
 end
 
+local function fs_finish_submit(request: fs_t, result: integer)
+  if result < 0 and request.pending then
+    fs_rollback(request)
+  else
+    request.rollback_loop = nil
+  end
+end
 --- Read metadata following the final symbolic link; copy the completed stat value before cleanup.
 -- @param loop Input initialized owning loop; accepted handles/requests retain it through retirement.
 -- @param request Mutable allocated nonpending request owner; FS submissions also require prior cleanup; accepted submission retains owner until its terminal callback returns; rejection owes no async callback.
@@ -1382,9 +1498,7 @@ function fs_stat(loop: loop_t?, request: fs_t, path: string,
   if status < 0 then return status end
   const result = ffi.uv_fs_stat(
       native_loop, request.native, path, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -1407,9 +1521,7 @@ function fs_open(loop: loop_t?, request: fs_t, path: string,
   const result = ffi.uv_fs_open(
       native_loop, request.native, path, native_flags,
       native_mode, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -1428,9 +1540,7 @@ function fs_close(loop: loop_t?, request: fs_t, file: integer,
   const result = ffi.uv_fs_close(
       native_loop, request.native, native_file,
       native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -1872,9 +1982,7 @@ function fs_read(loop: loop_t?, request: fs_t, file: integer,
       native_file, native_data,
       native_count, native_offset,
       native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -1906,9 +2014,7 @@ function fs_write(loop: loop_t?, request: fs_t, file: integer,
       native_file, native_data,
       native_count, native_offset,
       native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -2612,11 +2718,11 @@ function idle_start(handle: idle_t, callback: function (idle_t): ()): integer
   if ffi.uv_is_active(handle.native as foreign *uv_handle_t) ~= 0 then return 0 end
   const old_callback? = handle.callback
   handle.callback = callback
-  register(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+  const prev_s?, prev_n, prev_reg = register_save(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
   const status: integer = ffi.uv_idle_start(handle.native, idle_callback)
   if status < 0 then
     handle.callback = old_callback
-    renew_clear(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+    register_restore(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT, prev_s, prev_n, prev_reg)
   end
   return status
 end
@@ -2784,11 +2890,11 @@ function prepare_start(handle: prepare_t, callback: function (prepare_t): ()): i
   if ffi.uv_is_active(handle.native as foreign *uv_handle_t) ~= 0 then return 0 end
   const old_callback? = handle.callback
   handle.callback = callback
-  register(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+  const prev_s?, prev_n, prev_reg = register_save(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
   const status: integer = ffi.uv_prepare_start(handle.native, prepare_callback)
   if status < 0 then
     handle.callback = old_callback
-    renew_clear(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+    register_restore(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT, prev_s, prev_n, prev_reg)
   end
   return status
 end
@@ -2956,11 +3062,11 @@ function check_start(handle: check_t, callback: function (check_t): ()): integer
   if ffi.uv_is_active(handle.native as foreign *uv_handle_t) ~= 0 then return 0 end
   const old_callback? = handle.callback
   handle.callback = callback
-  register(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+  const prev_s?, prev_n, prev_reg = register_save(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
   const status: integer = ffi.uv_check_start(handle.native, check_callback)
   if status < 0 then
     handle.callback = old_callback
-    renew_clear(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+    register_restore(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT, prev_s, prev_n, prev_reg)
   end
   return status
 end
@@ -3107,14 +3213,14 @@ function async_init(loop: loop_t, handle: async_t, callback: (function (async_t)
   const prev_released = handle.nodes.released
   const prev_loop? = handle.loop
   loop.handles[handle] = true
-  register(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+  const prev_s?, prev_n, prev_reg = register_save(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
   handle.loop = loop
   const status: integer = ffi.uv_async_init(loop.native, handle.native, async_callback)
   if status < 0 then
     if not had_root then loop.handles[handle] = nil end
     handle.nodes.released = prev_released
     handle.loop = prev_loop
-    renew_clear(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+    register_restore(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT, prev_s, prev_n, prev_reg)
     return status
   end
   handle.phase = HANDLE_LIVE
@@ -3319,11 +3425,11 @@ function signal_start(handle: signal_t, callback: function (signal_t, integer): 
   const native_signum = signum as foreign int
   const old_callback? = handle.callback
   handle.callback = callback
-  register(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+  const prev_s?, prev_n, prev_reg = register_save(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
   const status: integer = ffi.uv_signal_start(handle.native, signal_callback, native_signum)
   if status < 0 then
     handle.callback = old_callback
-    renew_clear(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+    register_restore(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT, prev_s, prev_n, prev_reg)
   end
   return status
 end
@@ -3340,11 +3446,11 @@ function signal_start_oneshot(handle: signal_t, callback: function (signal_t, in
   const native_signum = signum as foreign int
   const old_callback? = handle.callback
   handle.callback = callback
-  register(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+  const prev_s?, prev_n, prev_reg = register_save(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
   const status: integer = ffi.uv_signal_start_oneshot(handle.native, signal_callback, native_signum)
   if status < 0 then
     handle.callback = old_callback
-    renew_clear(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+    register_restore(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT, prev_s, prev_n, prev_reg)
   end
   return status
 end
@@ -3526,11 +3632,11 @@ function poll_start(handle: poll_t, callback: function (poll_t, integer, integer
   const native_events = events as foreign int
   const old_callback? = handle.callback
   handle.callback = callback
-  register(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+  const prev_s?, prev_n, prev_reg = register_save(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
   const status: integer = ffi.uv_poll_start(handle.native, native_events, poll_callback)
   if status < 0 then
     handle.callback = old_callback
-    renew_clear(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+    register_restore(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT, prev_s, prev_n, prev_reg)
   end
   return status
 end
@@ -4158,12 +4264,12 @@ function fs_event_start(handle: fs_event_t, callback: function (fs_event_t, stri
   const old_path? = handle.path
   handle.callback = callback
   handle.path = path
-  register(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+  const prev_s?, prev_n, prev_reg = register_save(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
   const status: integer = ffi.uv_fs_event_start(handle.native, fs_event_callback, path, native_option)
   if status < 0 then
     handle.callback = old_callback
     handle.path = old_path
-    renew_clear(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+    register_restore(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT, prev_s, prev_n, prev_reg)
   end
   return status
 end
@@ -4371,12 +4477,12 @@ function fs_poll_start(handle: fs_poll_t, callback: function (fs_poll_t, integer
   const old_path? = handle.path
   handle.callback = callback
   handle.path = path
-  register(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+  const prev_s?, prev_n, prev_reg = register_save(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
   const status: integer = ffi.uv_fs_poll_start(handle.native, fs_poll_callback, path, native_option)
   if status < 0 then
     handle.callback = old_callback
     handle.path = old_path
-    renew_clear(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT)
+    register_restore(handle.binding, handle.nodes, ffi.TITAN_UV_SLOT_EVENT, prev_s, prev_n, prev_reg)
   end
   return status
 end
@@ -4771,9 +4877,7 @@ function fs_unlink(loop: loop_t?, request: fs_t, path: string,
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, path)
   if status < 0 then return status end
   const result = ffi.uv_fs_unlink(native_loop, request.native, path, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -4789,9 +4893,7 @@ function fs_mkdtemp(loop: loop_t?, request: fs_t, path: string,
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, path)
   if status < 0 then return status end
   const result = ffi.uv_fs_mkdtemp(native_loop, request.native, path, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -4807,9 +4909,7 @@ function fs_mkstemp(loop: loop_t?, request: fs_t, path: string,
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, path)
   if status < 0 then return status end
   const result = ffi.uv_fs_mkstemp(native_loop, request.native, path, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -4825,9 +4925,7 @@ function fs_rmdir(loop: loop_t?, request: fs_t, path: string,
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, path)
   if status < 0 then return status end
   const result = ffi.uv_fs_rmdir(native_loop, request.native, path, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -4843,9 +4941,7 @@ function fs_lstat(loop: loop_t?, request: fs_t, path: string,
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, path)
   if status < 0 then return status end
   const result = ffi.uv_fs_lstat(native_loop, request.native, path, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -4861,9 +4957,7 @@ function fs_readlink(loop: loop_t?, request: fs_t, path: string,
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, path)
   if status < 0 then return status end
   const result = ffi.uv_fs_readlink(native_loop, request.native, path, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -4879,9 +4973,7 @@ function fs_realpath(loop: loop_t?, request: fs_t, path: string,
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, path)
   if status < 0 then return status end
   const result = ffi.uv_fs_realpath(native_loop, request.native, path, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -4897,9 +4989,7 @@ function fs_statfs(loop: loop_t?, request: fs_t, path: string,
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, path)
   if status < 0 then return status end
   const result = ffi.uv_fs_statfs(native_loop, request.native, path, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -4917,9 +5007,7 @@ function fs_mkdir(loop: loop_t?, request: fs_t, path: string, mode: integer,
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, path)
   if status < 0 then return status end
   const result = ffi.uv_fs_mkdir(native_loop, request.native, path, native_mode, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -4937,9 +5025,7 @@ function fs_access(loop: loop_t?, request: fs_t, path: string, mode: integer,
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, path)
   if status < 0 then return status end
   const result = ffi.uv_fs_access(native_loop, request.native, path, native_mode, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -4957,9 +5043,7 @@ function fs_chmod(loop: loop_t?, request: fs_t, path: string, mode: integer,
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, path)
   if status < 0 then return status end
   const result = ffi.uv_fs_chmod(native_loop, request.native, path, native_mode, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -4977,9 +5061,7 @@ function fs_scandir(loop: loop_t?, request: fs_t, path: string, flags: integer,
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, path)
   if status < 0 then return status end
   const result = ffi.uv_fs_scandir(native_loop, request.native, path, native_flags, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -4996,9 +5078,7 @@ function fs_fstat(loop: loop_t?, request: fs_t, file: integer,
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, nil)
   if status < 0 then return status end
   const result = ffi.uv_fs_fstat(native_loop, request.native, native_file, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -5015,9 +5095,7 @@ function fs_fsync(loop: loop_t?, request: fs_t, file: integer,
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, nil)
   if status < 0 then return status end
   const result = ffi.uv_fs_fsync(native_loop, request.native, native_file, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -5034,9 +5112,7 @@ function fs_fdatasync(loop: loop_t?, request: fs_t, file: integer,
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, nil)
   if status < 0 then return status end
   const result = ffi.uv_fs_fdatasync(native_loop, request.native, native_file, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -5054,9 +5130,7 @@ function fs_rename(loop: loop_t?, request: fs_t, path: string, new_path: string,
   if status < 0 then return status end
   request.new_path = new_path
   const result = ffi.uv_fs_rename(native_loop, request.native, path, new_path, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -5074,9 +5148,7 @@ function fs_link(loop: loop_t?, request: fs_t, path: string, new_path: string,
   if status < 0 then return status end
   request.new_path = new_path
   const result = ffi.uv_fs_link(native_loop, request.native, path, new_path, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -5096,9 +5168,7 @@ function fs_copyfile(loop: loop_t?, request: fs_t, path: string, new_path: strin
   if status < 0 then return status end
   request.new_path = new_path
   const result = ffi.uv_fs_copyfile(native_loop, request.native, path, new_path, native_flags, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -5118,9 +5188,7 @@ function fs_symlink(loop: loop_t?, request: fs_t, path: string, new_path: string
   if status < 0 then return status end
   request.new_path = new_path
   const result = ffi.uv_fs_symlink(native_loop, request.native, path, new_path, native_flags, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -5139,9 +5207,7 @@ function fs_ftruncate(loop: loop_t?, request: fs_t, file: integer, offset: integ
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, nil)
   if status < 0 then return status end
   const result = ffi.uv_fs_ftruncate(native_loop, request.native, native_file, native_offset, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -5164,9 +5230,7 @@ function fs_sendfile(loop: loop_t?, request: fs_t, out_fd: integer, in_fd: integ
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, nil)
   if status < 0 then return status end
   const result = ffi.uv_fs_sendfile(native_loop, request.native, native_out_fd, native_in_fd, native_in_offset, native_length, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -5186,9 +5250,7 @@ function fs_utime(loop: loop_t?, request: fs_t, path: string, atime: float, mtim
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, path)
   if status < 0 then return status end
   const result = ffi.uv_fs_utime(native_loop, request.native, path, native_atime, native_mtime, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -5208,9 +5270,7 @@ function fs_lutime(loop: loop_t?, request: fs_t, path: string, atime: float, mti
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, path)
   if status < 0 then return status end
   const result = ffi.uv_fs_lutime(native_loop, request.native, path, native_atime, native_mtime, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -5231,9 +5291,7 @@ function fs_futime(loop: loop_t?, request: fs_t, file: integer, atime: float, mt
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, nil)
   if status < 0 then return status end
   const result = ffi.uv_fs_futime(native_loop, request.native, native_file, native_atime, native_mtime, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -5252,9 +5310,7 @@ function fs_fchmod(loop: loop_t?, request: fs_t, file: integer, mode: integer,
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, nil)
   if status < 0 then return status end
   const result = ffi.uv_fs_fchmod(native_loop, request.native, native_file, native_mode, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -5278,9 +5334,7 @@ function fs_chown(loop: loop_t?, request: fs_t, path: string, uid: integer, gid:
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, path)
   if status < 0 then return status end
   const result = ffi.uv_fs_chown(native_loop, request.native, path, native_uid, native_gid, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -5304,9 +5358,7 @@ function fs_lchown(loop: loop_t?, request: fs_t, path: string, uid: integer, gid
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, path)
   if status < 0 then return status end
   const result = ffi.uv_fs_lchown(native_loop, request.native, path, native_uid, native_gid, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -5331,9 +5383,7 @@ function fs_fchown(loop: loop_t?, request: fs_t, file: integer, uid: integer, gi
   local status, native_loop, native_callback = fs_prepare(loop, request, callback, nil)
   if status < 0 then return status end
   const result = ffi.uv_fs_fchown(native_loop, request.native, native_file, native_uid, native_gid, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -5356,9 +5406,7 @@ function fs_opendir(loop: loop_t?, request: fs_t, path: string,
   if callback == nil and result >= 0 then
     directory.native = ffi.uv_fs_get_ptr(request.native) as foreign *uv_dir_t
   end
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 
@@ -5388,9 +5436,7 @@ function fs_readdir(loop: loop_t?, request: fs_t, directory: dir_t, capacity: in
   directory.native.nentries = native_capacity
   directory.busy = true
   const result = ffi.uv_fs_readdir(native_loop, request.native, directory.native, native_callback) as integer
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   -- READDIR owns its entry allocation through cleanup even after completion
   -- or immediate rejection. Another read or close must wait for that cleanup.
   return result
@@ -5416,9 +5462,7 @@ function fs_closedir(loop: loop_t?, request: fs_t, directory: dir_t,
     if result >= 0 then directory.native = nil end
     directory.busy = false
   end
-  if result < 0 and request.pending then
-    fs_rollback(request)
-  end
+  fs_finish_submit(request, result)
   return result
 end
 

@@ -342,24 +342,11 @@ TITAN_RUNTIME_FUNC int titan_scope_yield_pinned(lua_State *L, const void *tag);
 ** callback thread of an active adoption, then (transitively) the publishing
 ** thread. Never raises. */
 TITAN_RUNTIME_FUNC lua_State *titan_adopt_root(lua_State *L);
-/* Fault injection for validation builds: production builds (-O3 / __OPTIMIZE__)
-** fold the hot-path check to 0 and do not ship test fault injection. */
-#if !defined(__OPTIMIZE__)
+/* Fault injection hooks: always exported with an ABI-invariant shared domain
+** layout; optimized runtime builds turn them into no-ops / return 0. */
 TITAN_RUNTIME_FUNC void titan_scope_test_refuse(lua_State *L, int count);
 TITAN_RUNTIME_FUNC void titan_scope_test_fault(lua_State *L, int count);
 TITAN_RUNTIME_FUNC int titan_scope_test_take_fault(lua_State *L);
-#else
-static inline void titan_scope_test_refuse(lua_State *L, int count) {
-  (void)L; (void)count;
-}
-static inline void titan_scope_test_fault(lua_State *L, int count) {
-  (void)L; (void)count;
-}
-static inline int titan_scope_test_take_fault(lua_State *L) {
-  (void)L;
-  return 0;
-}
-#endif
 
 /* A synchronous C callback on the browser target runs below a JavaScript frame
 ** that cannot suspend, so coroutine and async code must not switch stacks

@@ -1363,13 +1363,40 @@ function coder._interface_adapter_nil_fill(typ, destination)
         .. types.tostring(typ))
 end
 
+local function adapter_result_var(typ, prefix, index)
+    if types.is_unassignable_c_aggregate(typ) then
+        return prefix .. tostring(index) .. "_box.val"
+    end
+    return prefix .. tostring(index)
+end
+
+local function adapter_result_decl(ctx, typ, prefix, index)
+    if types.is_unassignable_c_aggregate(typ) then
+        local name = prefix .. tostring(index) .. "_box"
+        return render("union { unsigned char raw[sizeof($CT)]; $VAL; } $NAME;", {
+            CT = ctype(typ),
+            VAL = cvardecl(ctx, typ, "val"),
+            NAME = name,
+        })
+    end
+    return render("$DECL = $INIT;", {
+        DECL = cvardecl(ctx, typ, prefix .. tostring(index)),
+        INIT = initval(typ),
+    })
+end
+
 function coder._emit_interface_adapter_operation(
-        ctx, operation, source, destination, loc, use, result_root)
+        ctx, operation, source, destination, loc, use, result_root, dst_raw)
     local code
     if operation.kind == "identity"
        or (operation.kind == "gradual_guard"
            and operation.timing == "delayed_observation") then
-        code = destination .. " = " .. source .. ";"
+        local otype = operation.target or operation.source
+        if dst_raw and otype and types.is_unassignable_c_aggregate(otype) then
+            code = coder._copy_unassignable(ctx, otype, dst_raw, source)
+        else
+            code = destination .. " = " .. source .. ";"
+        end
     elseif operation.kind == "callable_view" then
         local wrapper_stats, wrapper_value =
             coder._emit_callable_adapter_value(
@@ -1584,12 +1611,8 @@ function coder._emit_interface_adapter_call(
     local concrete = coder._adapter_source_signature(adapter)
     local interface = coder._adapter_target_signature(adapter)
     for index, typ in ipairs(concrete.rettypes) do
-        code[#code + 1] = render("$DECL = $INIT;", {
-            DECL = cvardecl(
-                ctx, typ,
-                "_ia_concrete_result_" .. tostring(index)),
-            INIT = initval(typ),
-        })
+        code[#code + 1] = adapter_result_decl(
+            ctx, typ, "_ia_concrete_result_", index)
     end
     if concrete.flexrettype then
         local demand = adapter.kind == "callable_adapter_plan"
@@ -1677,7 +1700,8 @@ function coder._emit_interface_adapter_call(
     end
     for index = 2, #concrete.rettypes do
         args[#args + 1] =
-            "&_ia_concrete_result_" .. tostring(index)
+            "&" .. adapter_result_var(
+                concrete.rettypes[index], "_ia_concrete_result_", index)
     end
     if concrete.flexrettype then
         args[#args + 1] = "&_ia_concrete_fdesc"
@@ -1686,8 +1710,24 @@ function coder._emit_interface_adapter_call(
     local invocation = invocation_name
         .. "(" .. table.concat(args, ", ") .. ")"
     if #concrete.rettypes > 0 then
-        invocation = "_ia_concrete_result_1 = "
-            .. invocation .. ";"
+        if types.is_unassignable_c_aggregate(concrete.rettypes[1]) then
+            invocation = render([[
+                {
+                    const $DECL = $CALL;
+                    $COPY
+                }
+            ]], {
+                DECL = cvardecl(ctx, concrete.rettypes[1],
+                    "_ia_concrete_result_1_init"),
+                CALL = invocation,
+                COPY = coder._copy_unassignable(
+                    ctx, concrete.rettypes[1], "_ia_concrete_result_1_box.raw",
+                    "_ia_concrete_result_1_init"),
+            })
+        else
+            invocation = "_ia_concrete_result_1 = "
+                .. invocation .. ";"
+        end
     else
         invocation = invocation .. ";"
     end
@@ -1702,7 +1742,8 @@ function coder._emit_interface_adapter_call(
         "_base = restorestack(L, _base_off);"
     for index = 1, #concrete.rettypes do
         code[#code + 1] =
-            "(void)_ia_concrete_result_" .. tostring(index) .. ";"
+            "(void)" .. adapter_result_var(
+                concrete.rettypes[index], "_ia_concrete_result_", index) .. ";"
     end
 
     if concrete.flexrettype then
@@ -1749,14 +1790,11 @@ end
 function coder._emit_interface_adapter_results(
         ctx, adapter, roots, loc)
     local code = {}
+    local concrete = coder._adapter_source_signature(adapter)
     local interface = coder._adapter_target_signature(adapter)
     for index, typ in ipairs(interface.rettypes) do
-        code[#code + 1] = render("$DECL = $INIT;", {
-            DECL = cvardecl(
-                ctx, typ,
-                "_ia_interface_result_" .. tostring(index)),
-            INIT = initval(typ),
-        })
+        code[#code + 1] = adapter_result_decl(
+            ctx, typ, "_ia_interface_result_", index)
     end
     if interface.flexrettype then
         code[#code + 1] = [[
@@ -1795,14 +1833,19 @@ function coder._emit_interface_adapter_results(
         local use = adapter.trace_name
             .. " " .. action.id
         if action.kind == "result" then
+            local src_type = concrete.rettypes[action.actual_index]
+            local dst_type = interface.rettypes[action.expected_index]
+            local dst_raw = types.is_unassignable_c_aggregate(dst_type)
+                and ("_ia_interface_result_"
+                    .. tostring(action.expected_index) .. "_box.raw") or nil
             code[#code + 1] =
                 coder._emit_interface_adapter_operation(
                     ctx, action.operation,
-                    "_ia_concrete_result_"
-                        .. tostring(action.actual_index),
-                    "_ia_interface_result_"
-                        .. tostring(action.expected_index),
-                    loc, use, root_fixed(action))
+                    adapter_result_var(
+                        src_type, "_ia_concrete_result_", action.actual_index),
+                    adapter_result_var(
+                        dst_type, "_ia_interface_result_", action.expected_index),
+                    loc, use, root_fixed(action), dst_raw)
         elseif action.kind == "nil_fill_result" then
             code[#code + 1] =
                 coder._interface_adapter_nil_fill(
@@ -1979,20 +2022,18 @@ function coder._emit_interface_adapter(
     local interface = coder._adapter_target_signature(adapter)
     local handoff = {}
     for index = 2, #interface.rettypes do
-        handoff[#handoff + 1] = render([[
-            *_ia_out_$INDEX = _ia_interface_result_$INDEX;
-        ]], {
-            INDEX = c_integer_literal(index),
-        })
+        local rtype = interface.rettypes[index]
+        handoff[#handoff + 1] = coder._write_outparam(
+            rtype, "_ia_out_" .. tostring(index),
+            adapter_result_var(rtype, "_ia_interface_result_", index))
     end
     local finish
     if #interface.rettypes == 0 then
         finish = "L->top.p = _base;\nreturn;"
     else
-        finish = [[
-            L->top.p = _base;
-            return _ia_interface_result_1;
-        ]]
+        finish = "L->top.p = _base;\nreturn "
+            .. adapter_result_var(
+                interface.rettypes[1], "_ia_interface_result_", 1) .. ";"
     end
     coder._record_private_symbol(tlcontext, name,
         "interface adapter '" .. pair.concrete.name .. "' -> '"

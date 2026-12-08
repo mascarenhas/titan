@@ -507,20 +507,21 @@ function coder._emit_callable_adapter(tlcontext, site)
         ctx, adapter, roots, loc)
     local handoff = {}
     for index = 2, #adapter.target.rettypes do
-        handoff[#handoff + 1] = render([[
-            *_ia_out_$INDEX = _ia_interface_result_$INDEX;
-        ]], {
-            INDEX = c_integer_literal(index),
-        })
+        local rtype = adapter.target.rettypes[index]
+        local val_expr = types.is_unassignable_c_aggregate(rtype)
+            and ("_ia_interface_result_" .. tostring(index) .. "_box.val")
+            or ("_ia_interface_result_" .. tostring(index))
+        handoff[#handoff + 1] = coder._write_outparam(
+            rtype, "_ia_out_" .. tostring(index), val_expr)
     end
     local finish
     if #adapter.target.rettypes == 0 then
         finish = "L->top.p = _base;\nreturn;"
     else
-        finish = [[
-            L->top.p = _base;
-            return _ia_interface_result_1;
-        ]]
+        local ret1 = types.is_unassignable_c_aggregate(adapter.target.rettypes[1])
+            and "_ia_interface_result_1_box.val"
+            or "_ia_interface_result_1"
+        finish = "L->top.p = _base;\nreturn " .. ret1 .. ";"
     end
     local root_preamble
     if ctx.nslots > 0 then

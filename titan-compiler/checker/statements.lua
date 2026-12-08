@@ -1735,7 +1735,7 @@ checkstat_visitor = util.make_visitor({
         if storage then
             local target = types.CPointer(storage, {})
             local coerced = trycoerce(node.scope, target, errors, "state scope")
-            if coerced._type == target then
+            if types.equals(coerced._type, target) then
                 node.scope = coerced
             else
                 checker.typeerror(errors, node.loc,

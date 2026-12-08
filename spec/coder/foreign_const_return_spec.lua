@@ -208,12 +208,16 @@ function run(): string
   const d1, d2 = plural_direct(7)
   const pfn: function (integer, integer): (integer, foreign cpair, foreign cpair) = plural_pairs
   const sum2, vp1, vp2 = pfn(1, 2)
+  -- 4. Adjusted callable adapter carrying non-first const-member structs (C12).
+  const adj: function (integer, integer): (value, foreign cpair, foreign cpair) = plural_pairs
+  const sum3, ap1, ap2 = adj(3, 5)
   return trace .. "|" ..
     (ffi.cpair_value(imm) as integer) .. "," ..
     (ffi.cpair_value(vc) as integer) .. "," ..
     sum .. "," .. (ffi.cpair_value(p1) as integer) .. "," .. (ffi.cpair_value(p2) as integer) .. "," ..
     (ffi.cpair_value(d1) as integer) .. "," .. (ffi.cpair_value(d2) as integer) .. "," ..
-    sum2 .. "," .. (ffi.cpair_value(vp1) as integer) .. "," .. (ffi.cpair_value(vp2) as integer)
+    sum2 .. "," .. (ffi.cpair_value(vp1) as integer) .. "," .. (ffi.cpair_value(vp2) as integer) .. "," ..
+    (sum3 as integer) .. "," .. (ffi.cpair_value(ap1) as integer) .. "," .. (ffi.cpair_value(ap2) as integer)
 end
 ]]
 
@@ -260,7 +264,7 @@ describe("unassignable C results through pending cleanup", function()
                 h.with_extra_cflags({ optimization }, function()
                     h.run_coder(CALLABLES_AND_PLURAL:format(header), [[
                         local got = test.run()
-                        assert(got == "ispp|29,35,10,41,62,73,84,3,11,22", got)
+                        assert(got == "isppp|29,35,10,41,62,73,84,3,11,22,8,31,52", got)
                     ]])
                 end)
             end)

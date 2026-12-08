@@ -242,3 +242,57 @@ function test_successful_delivery_does_not_retain_settlement(_context: test.Cont
   success(uv.run(loop))
   finish_loop(loop)
 end
+
+-- P0B-C8: uv.stop(loop) called BEFORE uv.run(loop) in DEFAULT mode stops the
+-- very next run cleanly without running a second native uv_run iteration.
+function test_pre_requested_stop_breaks_default_run(_context: test.Context)
+  const loop = new_loop()
+  const timer = uv.timer_t()
+  success(uv.timer_init(loop, timer))
+  local fired = false
+  success(uv.timer_start(timer, function (_: uv.timer_t)
+    fired = true
+  end, 10000, 0))
+  uv.stop(loop)
+  const alive = uv.run(loop)
+  test.assert(alive == 1, "pre-stopped DEFAULT run should report active work")
+  test.assert(not fired, "pre-stopped DEFAULT run blocked until long timer fired")
+  uv.close(timer:as_handle_t())
+  success(uv.run(loop))
+  finish_loop(loop)
+end
+
+-- P0B-C7: a rejected read_start (UV_EALREADY) on an already-reading stream
+-- must preserve the active reader's registration generation and bound wait.
+function test_rejected_read_start_preserves_active_binding(_context: test.Context)
+  const loop = new_loop()
+  const reader, writer = open_pipe_pair(loop)
+  const rec = RecordingSettlement({})
+  const s?, n = uv.swap_accepting(rec as uv.Settlement, 707)
+  success(uv.read_start(reader:as_stream_t(),
+    function (_: uv.handle_t, size: integer): uv.buf_t
+      return uv.buf_t.allocate(size > 0 and size or 64)
+    end,
+    function (stream: uv.stream_t, _nread: integer, _buf: uv.buf_t?)
+      uv.read_stop(stream)
+      raise "reader fault after EALREADY"
+    end))
+  uv.set_accepting(s, n)
+  -- Second read_start fails with EALREADY and must NOT clear binding 707!
+  const dup = uv.read_start(reader:as_stream_t(),
+    function (_: uv.handle_t, _size: integer): uv.buf_t
+      return uv.buf_t.allocate(16)
+    end,
+    function (_: uv.stream_t, _nread: integer, _buf: uv.buf_t?) end)
+  test.assert(dup == uv.EALREADY, "duplicate read_start did not return UV_EALREADY")
+  const write_req = uv.write_t()
+  success(uv.write_string(write_req, writer:as_stream_t(), "ping",
+    function (_: uv.write_t, ws: integer) success(ws) end))
+  expect_error(function () uv.run(loop) end, "reader fault after EALREADY")
+  test.assert(#rec.seen == 1 and rec.seen[1] == "slot-707",
+              "rejected read_start clobbered active reader binding")
+  uv.close(reader:as_handle_t())
+  uv.close(writer:as_handle_t())
+  success(uv.run(loop))
+  finish_loop(loop)
+end

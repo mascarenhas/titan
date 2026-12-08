@@ -542,16 +542,14 @@ local function start_stream_shutdown(
   return nil
 end
 
-local function FileStdio:pop_write(stream: Stdio, entry: FileWriteOperation)
+-- Unlink `entry` from the active FIFO and link it onto `retired_tail` in one
+-- non-allocating store sequence with no helper call boundary between them.
+local function FileStdio:retire_write(stream: Stdio, entry: FileWriteOperation)
   const next_entry? = entry.next
-  entry.next = nil
   self.write_head = next_entry
   if next_entry == nil then self.write_tail = nil end
   stream.pending_writes = stream.pending_writes - 1
   entry.buffer = nil
-end
-
-local function FileStdio:push_retired(entry: FileWriteOperation)
   entry.next = nil
   const tail? = self.retired_tail
   if tail == nil then
@@ -606,9 +604,8 @@ local function FileStdio:pump_writes(stream: Stdio)
       do uv.fs_req_cleanup(self.write_request) catch end
     end
     if self.writing then break end
-    self:pop_write(stream, entry)
     entry.result = status
-    self:push_retired(entry)
+    self:retire_write(stream, entry)
   end
 
   while self.retired_head ~= nil do
@@ -618,10 +615,9 @@ local function FileStdio:pump_writes(stream: Stdio)
     if completion ~= nil then
       const trace? = entry.failure_trace
       if trace ~= nil then
-        do
-          completion:fatal(number, entry.failure_error, trace)
-        catch
-        end
+        -- Do not discard `entry` if `fatal` throws (e.g., OOM in fail_runtime
+        -- before retiring WAIT_PENDING): keep it at retired_head for retry.
+        completion:fatal(number, entry.failure_error, trace)
       else
         do
           if entry.result < 0 then
@@ -630,11 +626,14 @@ local function FileStdio:pump_writes(stream: Stdio)
             completion:resolve(number, nil)
           end
         catch
+          entry.failure_error = error
+          entry.failure_trace = traceback
           if failure_trace == nil then
             failure_error = error
             failure_trace = traceback
           end
-          do completion:fatal(number, error, traceback) catch end
+          -- Propagate if fatal itself fails so `entry` stays retryable.
+          completion:fatal(number, error, traceback)
         end
       end
       entry.completion = nil
@@ -664,11 +663,10 @@ function FileStdio:native_undelivered(submission: integer, error: value, trace: 
       do uv.fs_req_cleanup(self.write_request) catch end
       self.writing = false
     end
-    self:pop_write(stream as Stdio, head)
     head.failure_error = error
     head.failure_trace = trace
     head.result = uv.EIO
-    self:push_retired(head)
+    self:retire_write(stream as Stdio, head)
   elseif self.active_submission == submission then
     local cursor? = self.retired_head
     while cursor ~= nil do
@@ -684,10 +682,15 @@ function FileStdio:native_undelivered(submission: integer, error: value, trace: 
     return
   end
   if stream == nil then return end
-  -- The loop already holds this failure; do not raise it a second time.
-  do self:pump_writes(stream as Stdio) catch end
+  -- Suppress re-raising the already-latched failure only when every retired
+  -- entry finished settling. If settlement itself threw and left retired_head
+  -- non-nil, propagate so settle_faults keeps the UV node queued for retry.
+  do
+    self:pump_writes(stream as Stdio)
+  catch
+    if self.retired_head ~= nil then raise end
+  end
 end
-
 local function FileStdio:complete_write(stream: Stdio, request: uv.fs_t)
   const entry = self.write_head
   local result = 0
@@ -710,9 +713,8 @@ local function FileStdio:complete_write(stream: Stdio, request: uv.fs_t)
   elseif result == 0 then
     result = uv.EIO
   end
-  self:pop_write(stream, entry)
   entry.result = result
-  self:push_retired(entry)
+  self:retire_write(stream, entry)
   self.writing = false
   self:pump_writes(stream)
 end

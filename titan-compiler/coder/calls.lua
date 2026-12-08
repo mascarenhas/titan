@@ -191,6 +191,13 @@ function coder._anchor_gc_borrow(ctx, exp, cexp, pin_block)
     if not types.is_gc(exp._type) then
         return "", cexp
     end
+    if ctx.force_pin_gc_borrow then
+        if pin_block ~= false then
+            ctx.pin_stmt_slots = true
+        end
+        local frozen, name = coder._freeze_code(ctx, exp._type, "", cexp, exp)
+        return frozen .. "\n" .. setslot(exp._type, newborrowedslot(ctx), name), name
+    end
     if not has_stable_root(ctx, exp) then
         if pin_block ~= false then
             ctx.pin_stmt_slots = true

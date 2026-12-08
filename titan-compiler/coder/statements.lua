@@ -3657,7 +3657,10 @@ function coder._codepublish(ctx, node)
     assert(marker == g + 1, "state scope slots are not adjacent")
     ctx.scope_id = (ctx.scope_id or 0) + 1
     local id = ctx.scope_id
+    local saved_force = ctx.force_pin_gc_borrow
+    ctx.force_pin_gc_borrow = true
     local sstats, sexp = codeexp(ctx, node.scope)
+    ctx.force_pin_gc_borrow = saved_force
     node._scope_place_cvar = "_scope_" .. id
     node._scope_token_cvar = "_scope_tok_" .. id
     local trycode = codestat(ctx, node._try)

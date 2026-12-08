@@ -14,22 +14,22 @@ function listen(stream: stream_t, backlog: integer, callback: connection_cb): in
   when tcp(owner) then
     const old? = owner.connection_callback
     owner.connection_callback = callback
-    register(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT)
+    const prev_s?, prev_n, prev_reg = register_save(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT)
     const status = ffi.uv_listen(native, native_backlog, tcp_connection_callback) as integer
     if status < 0 then
       owner.connection_callback = old
-      renew_clear(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT)
+      register_restore(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT, prev_s, prev_n, prev_reg)
     end
     return status
   when pipe(owner) then
     const old? = owner.connection_callback
     owner.connection_callback = callback
     owner.eligibility.available = 0
-    register(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT)
+    const prev_s?, prev_n, prev_reg = register_save(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT)
     const status = ffi.uv_listen(native, native_backlog, pipe_connection_callback) as integer
     if status < 0 then
       owner.connection_callback = old
-      renew_clear(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT)
+      register_restore(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT, prev_s, prev_n, prev_reg)
     end
     return status
   when tty(owner) then
@@ -77,12 +77,12 @@ function read_start(stream: stream_t, alloc_callback: alloc_cb, read_callback: r
     const old_read? = owner.read_callback
     owner.alloc_callback = alloc_callback
     owner.read_callback = read_callback
-    register(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2)
+    const prev_s?, prev_n, prev_reg = register_save(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2)
     const status = ffi.uv_read_start(native, tcp_alloc_callback, tcp_read_callback) as integer
     if status < 0 then
       owner.alloc_callback = old_alloc
       owner.read_callback = old_read
-      renew_clear(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2)
+      register_restore(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2, prev_s, prev_n, prev_reg)
     end
     return status
   when pipe(owner) then
@@ -91,12 +91,12 @@ function read_start(stream: stream_t, alloc_callback: alloc_cb, read_callback: r
     owner.alloc_callback = alloc_callback
     owner.read_callback = read_callback
     owner.eligibility.available = 0
-    register(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2)
+    const prev_s?, prev_n, prev_reg = register_save(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2)
     const status = ffi.uv_read_start(native, pipe_alloc_callback, pipe_read_callback) as integer
     if status < 0 then
       owner.alloc_callback = old_alloc
       owner.read_callback = old_read
-      renew_clear(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2)
+      register_restore(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2, prev_s, prev_n, prev_reg)
     end
     return status
   when tty(owner) then
@@ -104,13 +104,13 @@ function read_start(stream: stream_t, alloc_callback: alloc_cb, read_callback: r
     const old_read? = owner.read_callback
     owner.alloc_callback = alloc_callback
     owner.read_callback = read_callback
-    register(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2)
+    const prev_s?, prev_n, prev_reg = register_save(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2)
     if ffi.TITAN_UV_NETWORK_WINDOWS == 0 then
       const status = ffi.uv_read_start(native, tty_alloc_callback, tty_read_callback) as integer
       if status < 0 then
         owner.alloc_callback = old_alloc
         owner.read_callback = old_read
-        renew_clear(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2)
+        register_restore(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2, prev_s, prev_n, prev_reg)
       end
       return status
     end
@@ -119,12 +119,12 @@ function read_start(stream: stream_t, alloc_callback: alloc_cb, read_callback: r
     const loop = owner.loop as loop_t
     if ffi.titan_adopt_root(L) ~= main_thread then
       owner.alloc_callback = old_alloc; owner.read_callback = old_read
-      renew_clear(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2)
+      register_restore(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2, prev_s, prev_n, prev_reg)
       raise "TTY read_start requires the owning main Lua thread"
     end
     if ffi.lua_checkstack(L, ffi.LUA_MINSTACK) == 0 then
       owner.alloc_callback = old_alloc; owner.read_callback = old_read
-      renew_clear(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2)
+      register_restore(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2, prev_s, prev_n, prev_reg)
       raise "cannot reserve native callback stack"
     end
     const saved_count = loop.failure_count
@@ -152,7 +152,7 @@ function read_start(stream: stream_t, alloc_callback: alloc_cb, read_callback: r
       if status < 0 then
         owner.alloc_callback = old_alloc
         owner.read_callback = old_read
-        renew_clear(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2)
+        register_restore(owner.binding, owner.nodes, ffi.TITAN_UV_SLOT_EVENT2, prev_s, prev_n, prev_reg)
       end
       settle_faults(loop)
     end
