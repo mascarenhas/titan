@@ -3,6 +3,7 @@ local driver = require "titan-compiler.driver"
 local lfs = require "lfs"
 local platform = require "titan-compiler.platform"
 local support = require "spec.fixtures.target_selection.support"
+local staticmetadata = require "titan-compiler.staticmetadata"
 
 local cui = [[
 local strings = import "string"
@@ -1022,5 +1023,350 @@ end
         local moved = "dep.owner\tdep" .. suffix
         assert.equal(moved .. "\nother.api\tother/api" .. suffix, carriers("sib_facade"))
         assert.equal(moved .. "\nsib_facade\tsib_facade" .. suffix, carriers("reexposer"))
+    end)
+
+    -- Exported link streams (--export-lib): tiny static C libraries found
+    -- through LIBRARY_PATH, so consumers pass no native option at all.
+    local function native_tool(command)
+        local argv = assert(require("c-parser.cdriver").split_shell_words(command))
+        if argv[1] == "exec" then table.remove(argv, 1) end
+        return argv
+    end
+
+    local function c_library(name, sources)
+        local directory = fixture.root .. "/clib"
+        local archive = { table.unpack(native_tool(driver.AR)) }
+        archive[#archive + 1], archive[#archive + 2] = "rcs", directory .. "/lib" .. name .. ".a"
+        for index, code in ipairs(sources) do
+            local source = directory .. "/" .. name .. index .. ".c"
+            support.write(source, code)
+            local compile = { table.unpack(native_tool(driver.CC)) }
+            for _, word in ipairs({ "-fPIC", "-O0", "-c", source, "-o", source .. ".o" }) do
+                compile[#compile + 1] = word
+            end
+            local result = fixture:run(compile)
+            assert.is_true(result.ok, result.output)
+            archive[#archive + 1] = source .. ".o"
+        end
+        local result = fixture:run(archive)
+        assert.is_true(result.ok, result.output)
+    end
+
+    local function export_compile(tree, output, providers, ...)
+        fixture.source = fixture.root .. "/" .. tree
+        fixture.output = fixture.root .. "/" .. output
+        local search = providers and fixture.root .. "/" .. providers .. ";" or ""
+        return fixture:compile({ ... }, { TITAN_PATH_0_6 = search .. stdlib,
+            LIBRARY_PATH = fixture.root .. "/clib" })
+    end
+
+    local function export_built(...)
+        local result = export_compile(...)
+        assert.is_true(result.ok, result.output)
+        return result.output
+    end
+
+    -- Every echoed link command with a fixture library carries exactly `stream`.
+    local function linked_streams(log, _, stream)
+        local commands = 0
+        for line in log:gmatch("[^\n]+") do
+            local libraries = {}
+            for library in line:gmatch("%-lx%w+") do libraries[#libraries + 1] = library end
+            if #libraries > 0 then
+                commands = commands + 1
+                assert.equal(stream, " " .. table.concat(libraries, " "), line)
+            end
+        end
+        assert.is_true(commands > 0, log)
+    end
+
+    it("carries an ordered, repeated --export-lib stream to dynamic and static consumers", function()
+        if platform.windows then pending("exported link streams describe Unix providers"); return end
+        -- libxa and libxb depend on each other: a single-pass linker needs A, B, A.
+        c_library("xa", { "int xb_mid(void);\nint xa_top(void) { return xb_mid() + 1; }\n",
+            "int xa_leaf(void) { return 40; }\n" })
+        c_library("xb", { "int xa_leaf(void);\nint xb_mid(void) { return xa_leaf() + 1; }\n" })
+        file("clib/x.h", "int xa_top(void);\n")
+        file("author/cui.titan",
+            'foreign import "x.h"\nfunction answer(): integer return ffi.xa_top() as integer end\n')
+        local stream = { "--export-lib", "xa", "--export-lib", "xb", "--export-lib", "xa" }
+        local function provider(...)
+            return export_built("author", "package", nil, "--incremental", "-v",
+                "-I", fixture.root .. "/clib", ...)
+        end
+        local log = provider("cui", table.unpack(stream))
+        -- The provider links each written option once, at its position.
+        linked_streams(log, "-lxa", " -lxa -lxb -lxa")
+        local archive = assert(staticmetadata.scan_archive(fixture.root .. "/package/cui.a",
+            { expected_abi = driver.TITAN_ABI_VERSION }))
+        assert.same({ "l:xa", "l:xb", "l:xa" }, archive.entries.cui.link_inputs)
+        log = provider("cui", table.unpack(stream))
+        assert.truthy(log:find("Titan object hit cui:", 1, true), log)
+
+        file("app/demo.titan", [[
+local cui = import "cui"
+
+function main(args: {string}): integer
+  return cui.answer() - 42
+end
+]])
+        built("app", "dynamic", "package", "demo")
+        local result = run_with_providers("demo")
+        assert.is_true(result.ok, result.output)
+
+        local function link()
+            return export_built("app", "linked", "package", "--static", "--incremental", "-v", "demo")
+        end
+        log = link()
+        -- The archive probe and the final link both receive the stream verbatim.
+        linked_streams(log, "-lxa", " -lxa -lxb -lxa")
+        assert.truthy(link():find("Titan link hit", 1, true))
+        result = run_deployed("linked/demo")
+        assert.is_true(result.ok, result.output)
+
+        -- A changed stream is new object metadata and a new final-link recipe.
+        stream[#stream + 1], stream[#stream + 2] = "--export-lib", "xb"
+        log = provider("cui", table.unpack(stream))
+        assert.truthy(log:find("Titan object miss cui:", 1, true), log)
+        archive = assert(staticmetadata.scan_archive(fixture.root .. "/package/cui.a",
+            { expected_abi = driver.TITAN_ABI_VERSION }))
+        assert.same({ "l:xa", "l:xb", "l:xa", "l:xb" }, archive.entries.cui.link_inputs)
+        log = link()
+        assert.truthy(log:find("Titan link miss", 1, true), log)
+        linked_streams(log, "-lxa", " -lxa -lxb -lxa -lxb")
+        assert.truthy(link():find("Titan link hit", 1, true))
+
+        -- Without the options the provider keeps the 0.6.4 metadata key set.
+        log = provider("-l", "xa", "-l", "xb", "-l", "xa", "cui")
+        assert.truthy(log:find("Titan object miss cui:", 1, true), log)
+        archive = assert(staticmetadata.scan_archive(fixture.root .. "/package/cui.a",
+            { expected_abi = driver.TITAN_ABI_VERSION }))
+        assert.is_nil(archive.entries.cui.link_inputs)
+        result = export_compile("app", "linked", "package", "--static", "--incremental", "demo")
+        assert.is_false(result.ok, result.output)
+    end)
+
+    it("links provider streams in dependency order and names the exporting provider", function()
+        if platform.windows then pending("exported link streams describe Unix providers"); return end
+        for _, name in ipairs({ "x1", "x2", "x3" }) do
+            c_library(name, { "int " .. name .. "(void) { return 14; }\n" })
+        end
+        file("clib/x.h", "int x1(void);\nint x2(void);\nint x3(void);\n")
+        -- Each bytewise-later provider depends on the earlier one, so the
+        -- dependency order is the reverse of the sorted archive paths.
+        file("author/za.titan",
+            'foreign import "x.h"\nfunction value(): integer return ffi.x1() as integer end\n')
+        file("author/zb.titan", 'foreign import "x.h"\nlocal za = import "za"\n' ..
+            "function value(): integer return za.value() + (ffi.x2() as integer) end\n")
+        file("author/zc.titan", 'foreign import "x.h"\nlocal zb = import "zb"\n' ..
+            "function value(): integer return zb.value() + (ffi.x3() as integer) end\n")
+        for index, name in ipairs({ "za", "zb", "zc" }) do
+            export_built("author", "package", "package", "-I", fixture.root .. "/clib",
+                "--export-lib", "x" .. index, name)
+        end
+        file("app/chain.titan", [[
+local zc = import "zc"
+
+function main(args: {string}): integer
+  return zc.value() - 42
+end
+]])
+        local log = export_built("app", "linked", "package", "--static", "-v", "chain")
+        linked_streams(log, "-lx1", " -lx3 -lx2 -lx1")
+        local result = run_deployed("linked/chain")
+        assert.is_true(result.ok, result.output)
+
+        assert(os.remove(fixture.root .. "/clib/libx2.a"))
+        result = export_compile("app", "relinked", "package", "--static", "chain")
+        assert.is_false(result.ok, result.output)
+        assert.truthy(result.output:find("note: -lx2 is required by provider '" ..
+            fixture.root .. "/package/zb.a' (--export-lib x2)", 1, true), result.output)
+    end)
+
+    it("orders exported streams by provider dependency, cycles included", function()
+        local function provider(name, stream, entries)
+            return { archive = "/providers/" .. name .. ".a", link_inputs = stream, entries = entries }
+        end
+        local function context(target)
+            -- pa and pb are multi-module providers that depend on each other
+            -- through acyclic module imports; pc depends on pa; aa on nothing.
+            local providers = {
+                provider("aa", { "l:m", "l:aa" }, { ["aa"] = { imports = {} } }),
+                provider("pa", { "l:a", "f:Cocoa", "l:a" }, {
+                    ["pa.one"] = { imports = { "pb.one" } }, ["pa.two"] = { imports = {} },
+                    ["pa.unused"] = { imports = { "pc" } } }),
+                provider("pb", { "l:b" }, { ["pb.one"] = { imports = { "pa.two" } } }),
+                provider("pc", { "l:m" }, { ["pc"] = { imports = { "pa.one", "source.module" } } }),
+                provider("silent", nil, { ["silent"] = { imports = { "pc" } } }),
+            }
+            local modules = {}
+            for _, item in ipairs(providers) do
+                for name in pairs(item.entries) do
+                    if name ~= "pa.unused" then modules[name] = { static_archive = item.archive } end
+                end
+            end
+            return { target = target, selected_static_providers = providers,
+                selected_static_modules = modules }
+        end
+        local selected = context("linux")
+        local plan = driver.provider_link_plan(selected)
+        if platform.windows then
+            assert.same({}, plan.flags)
+            return
+        end
+        -- Units with no remaining dependents go first, bytewise; the pa/pb
+        -- cycle is one unit in bytewise order; nothing is deduplicated.
+        assert.same({ "-lm", "-laa", "-lm", "-la", "-framework", "Cocoa", "-la", "-lb" }, plan.flags)
+        assert.equal(plan.flags, driver.provider_link_flags(selected))
+        assert.equal(plan, driver.provider_link_plan(selected))
+        assert.equal(table.concat({
+            "note: -lm is required by provider '/providers/aa.a' (--export-lib m)",
+            "note: -laa is required by provider '/providers/aa.a' (--export-lib aa)",
+            "note: -lm is required by provider '/providers/pc.a' (--export-lib m)",
+            "note: -la is required by provider '/providers/pa.a' (--export-lib a)",
+            "note: -framework Cocoa is required by provider '/providers/pa.a' (--export-framework Cocoa)",
+            "note: -la is required by provider '/providers/pa.a' (--export-lib a)",
+            "note: -lb is required by provider '/providers/pb.a' (--export-lib b)",
+        }, "\n"), driver.provider_link_note(selected))
+        assert.same({}, driver.provider_link_flags(context("browser")))
+        assert.is_nil(driver.provider_link_note(context("browser")))
+        assert.same({}, driver.provider_link_flags(nil))
+    end)
+
+    it("compares exported streams between provider forms and rejects them for browser providers", function()
+        local function entry(stream)
+            return { abi = driver.TITAN_ABI_VERSION, types = "types", layouts = "layouts",
+                link_inputs = stream }
+        end
+        -- Neither side retains payload bytes: the enumerated fields decide.
+        assert(driver.compare_archive_entries({ m = entry({ "l:a", "l:b", "l:a" }) },
+            { m = entry({ "l:a", "l:b", "l:a" }) }, "pair"))
+        for _, other in ipairs({ { "l:b", "l:a", "l:a" }, { "l:a", "l:b" }, { "l:a", "l:b", "l:a", "l:a" },
+                { "f:a", "l:b", "l:a" }, false }) do
+            local ok, err = driver.compare_archive_entries({ m = entry({ "l:a", "l:b", "l:a" }) },
+                { m = entry(other or nil) }, "pair")
+            assert.is_nil(ok)
+            assert.equal("pair exported link inputs for module 'm' differ", err)
+        end
+
+        local symbols = {}
+        for _, name in ipairs({ "pkg_mod_abi", "pkg_mod_types", "pkg_mod_layouts", "pkg_mod_init",
+                "luaopen_pkg_mod" }) do
+            symbols[#symbols + 1] = { name = name, defined = true, kind = "function", binding = "global" }
+        end
+        local archive = { origin = "pkg/mod.a", key_order = { "pkg.mod" },
+            entries = { ["pkg.mod"] = entry(nil) },
+            members = { { origin = "member", object = { format = "wasm", bytes = "",
+                metadata = { module = "pkg.mod" }, symbols = symbols, imports = {} } } } }
+        assert.is_true(driver.validate_browser_provider(archive))
+        archive.entries["pkg.mod"].link_inputs = { "l:z" }
+        local ok, err = driver.validate_browser_provider(archive)
+        assert.is_nil(ok)
+        assert.matches('browser provider module "pkg.mod" records native link inputs', err, 1, true)
+    end)
+
+    it("rejects providers whose modules disagree on a stream or export a foreign framework", function()
+        if platform.windows then pending("Titan archive providers are not available on Windows"); return end
+        local scan_archive, types = staticmetadata.scan_archive, require "titan-compiler.types"
+        local streams
+        staticmetadata.scan_archive = function(filename)
+            local entries = {}
+            for name, stream in pairs(streams) do
+                entries[name] = { module = name, abi = driver.TITAN_ABI_VERSION, types = "",
+                    decoded_types = types.Module(name, {}, {}), link_inputs = stream or nil,
+                    origin = filename }
+            end
+            return { kind = "archive", origin = filename, entries = entries,
+                key_order = { "pkg.a", "pkg.b" }, members = {} }
+        end
+        local function inspect(case)
+            streams = case
+            file("providers/pkg.a", "!<arch>\n")
+            local context = driver.new_resolver_context()
+            local found, err = driver.find_static_interface(fixture.root .. "/providers", "pkg.a", context)
+            assert(driver.close_resolver_context(context))
+            return found, err
+        end
+        local ok, found, err = pcall(inspect, { ["pkg.a"] = { "l:z" }, ["pkg.b"] = { "l:z" } })
+        if ok then
+            assert.truthy(found, err)
+            ok, found, err = pcall(inspect, { ["pkg.a"] = { "l:z", "l:m" }, ["pkg.b"] = { "l:m", "l:z" } })
+        end
+        if ok then
+            assert.is_nil(found)
+            assert.matches("has modules that disagree on their exported link inputs (module 'pkg.b')",
+                err, 1, true)
+            ok, found, err = pcall(inspect, { ["pkg.a"] = { "l:z" }, ["pkg.b"] = false })
+        end
+        if ok then
+            assert.is_nil(found)
+            assert.matches("disagree on their exported link inputs", err, 1, true)
+            ok, found, err = pcall(inspect, { ["pkg.a"] = { "f:Cocoa" }, ["pkg.b"] = { "f:Cocoa" } })
+        end
+        staticmetadata.scan_archive = scan_archive
+        assert(ok, found)
+        if driver.IS_DARWIN then
+            assert.truthy(found, err)
+        else
+            assert.is_nil(found)
+            assert.matches("exports framework 'Cocoa' (--export-framework), which only a macOS link can use",
+                err, 1, true)
+        end
+    end)
+
+    it("accepts --export-lib and --export-framework only for native provider builds", function()
+        file("author/lib.titan", "function answer(): integer return 42 end\n")
+        file("author/app.titan", "function main(args: {string}): integer return 0 end\n")
+        file("author/checks.titan",
+            'local test = import "test"\nfunction test_one(context: test.Context) test.assert(true) end\n')
+        local function rejected(diagnostic, ...)
+            local result = export_compile("author", "rejected", nil, ...)
+            assert.is_false(result.ok, result.output)
+            assert.truthy(result.output:find(diagnostic, 1, true), result.output)
+            for _, name in ipairs({ "lib.so", "lib.a", "lib.o", "app", "app.o" }) do
+                assert.is_nil(lfs.attributes(fixture.output .. "/" .. name, "mode"), name)
+            end
+        end
+        if platform.windows then
+            rejected("--export-lib and --export-framework are not supported on Windows",
+                "--export-lib", "z", "lib")
+            return
+        end
+        rejected("cannot be combined with --exe", "--export-lib", "z", "--exe", fixture.root .. "/program", "app")
+        rejected("cannot be combined with --test", "--export-lib", "z", "--test", "checks")
+        rejected("--compile-only cannot be combined with -l, -L, --ldflag, --export-lib",
+            "-c", "--export-lib", "z", "lib")
+        -- Linting takes no --output, so this command names none.
+        local linted = fixture:compile({ "--lint", "--export-lib", "z", "lib" }, nil, true)
+        assert.is_false(linted.ok, linted.output)
+        assert.truthy(linted.output:find("--lint cannot be combined with --export-lib", 1, true),
+            linted.output)
+        for _, name in ipairs({ "a/b", "a,b", "a:b", "a=b", "a b", ".a", ("n"):rep(65) }) do
+            rejected('invalid --export-lib name: "' .. name .. '"', "--export-lib=" .. name, "lib")
+        end
+        rejected('invalid --export-framework name: "Co+coa"', "--export-framework=Co+coa", "lib")
+        local many = {}
+        for _ = 1, 65 do many[#many + 1] = "--export-lib=m" end
+        many[#many + 1] = "lib"
+        rejected("more than 64 --export-lib and --export-framework options", table.unpack(many))
+        if not driver.IS_DARWIN then
+            rejected("--export-framework is only supported on macOS", "--export-framework", "Cocoa", "lib")
+        end
+        local result = export_compile("author", "rejected", nil, "--export-lib", "m", "app")
+        assert.is_false(result.ok, result.output)
+        assert.truthy(result.output:find("describe a provider; module 'app' defines main", 1, true),
+            result.output)
+        assert.is_nil(lfs.attributes(fixture.output .. "/app", "mode"))
+        -- A browser invocation owns its output directory: give it a fresh one.
+        if lfs.attributes(fixture.prefix .. "/lib/titan-browser/" .. driver.TITAN_LIBRARY_VERSION ..
+                "/analysis-target", "mode") then
+            result = export_compile("author", "rejected-browser", nil,
+                "--target", "browser", "--export-lib", "z", "lib")
+            assert.is_false(result.ok, result.output)
+            assert.truthy(result.output:find(
+                "--export-lib and --export-framework are not supported for --target browser", 1, true),
+                result.output)
+            assert.is_nil(lfs.attributes(fixture.output .. "/lib.a", "mode"))
+        end
     end)
 end)

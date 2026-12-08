@@ -8,6 +8,7 @@ local paths = require "titan-compiler.path"
 local platform = require "titan-compiler.platform"
 local version = require "titan-compiler.version"
 local relocation = require "titan-compiler.relocation"
+local staticmetadata = require "titan-compiler.staticmetadata"
 local native = {}
 
 local function append(out, items)
@@ -26,7 +27,7 @@ function native.normalize(options)
     local defaults, environment, cli = options.defaults or {}, options.env or {}, options.cli or {}
     local tokenize = options.tokenize or cdriver.split_shell_words
     local result = { cppflags = {}, cflags = {}, ldflags = {}, libraries = {},
-        compile_argv = {}, link_argv = {}, c_sources = {}, exe = cli.exe }
+        compile_argv = {}, link_argv = {}, link_inputs = {}, c_sources = {}, exe = cli.exe }
     local ambient_flags = {}
     for _, phase in ipairs({ "cppflags", "cflags", "ldflags" }) do
         local name = "TITAN_EXTRA_" .. phase:upper()
@@ -75,6 +76,22 @@ function native.normalize(options)
                 result.libraries[#result.libraries + 1] = library
                 result.link_argv[#result.link_argv + 1] = "-l" .. library
             end
+        elseif kind == "export_library" or kind == "export_framework" then
+            -- One ordered stream: each option links this provider once, at
+            -- this position, and appends one exported entry. Nothing is
+            -- deduplicated, sorted or split by kind.
+            local option_name = kind == "export_library" and "--export-lib" or "--export-framework"
+            local entry = (kind == "export_library" and "l:" or "f:") .. value
+            if not staticmetadata.valid_link_input(entry) then
+                return nil, "invalid " .. option_name .. " name: " .. string.format("%q", value)
+            end
+            if #result.link_inputs == staticmetadata.MAX_LINK_INPUTS then
+                return nil, "more than " .. tostring(staticmetadata.MAX_LINK_INPUTS) ..
+                    " --export-lib and --export-framework options"
+            end
+            result.link_inputs[#result.link_inputs + 1] = entry
+            if kind == "export_library" then result.libraries[#result.libraries + 1] = value end
+            append(result.link_argv, staticmetadata.link_input_arguments({ entry }))
         else
             return nil, "unknown native argument kind: " .. tostring(kind)
         end

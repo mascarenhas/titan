@@ -225,6 +225,22 @@ function staticmetadata.valid_relative_provider(value)
     return portable_dotted_components((stem:gsub("/", "."))) ~= false
 end
 
+-- An extra browser provider's archive name, as the resolver looks for it: a
+-- relative `/`-spelled module prefix plus `.a` (`cui.a`, `pkg/sub.a`) whose
+-- dotted stem is a valid module name outside the SDK's `titan` namespace.
+-- Returns the dotted logical prefix. Dynamic carriers keep their own
+-- predicate, `valid_relative_provider`.
+function staticmetadata.valid_relative_archive(value)
+    if type(value) ~= "string" then return false end
+    local stem = value:match("^(.+)%.a$")
+    if not stem or stem:find(".", 1, true) then return false end
+    local prefix = stem:gsub("/", ".")
+    if not valid_module_name(prefix) or prefix == "titan" or prefix:sub(1, 6) == "titan." then
+        return false
+    end
+    return prefix
+end
+
 local function validate_dynamic_providers(modname, providers)
     if type(providers) ~= "table" or getmetatable(providers) ~= nil then
         return nil, "metadata dynamic_providers must be a plain table"
@@ -284,9 +300,92 @@ local function render_dynamic_providers(modname, providers)
     return table.concat(lines)
 end
 
+-- A provider's exported link stream: the system libraries (`l:NAME`) and
+-- Darwin frameworks (`f:NAME`) a static consumer must link after it. Order
+-- and repetition are meaningful to a linker and are kept exactly. A name can
+-- only ever become `-lNAME` or `-framework NAME`.
+staticmetadata.MAX_LINK_INPUTS = 64
+staticmetadata.MAX_LINK_INPUT_NAME = 64
+
+function staticmetadata.valid_link_input(entry)
+    if type(entry) ~= "string" then return false end
+    local kind, name = entry:match("^([lf]):(.+)$")
+    if not kind or #name > staticmetadata.MAX_LINK_INPUT_NAME then return false end
+    return name:match(kind == "l" and "^[A-Za-z0-9_][A-Za-z0-9_.+-]*$"
+        or "^[A-Za-z0-9_][A-Za-z0-9_.-]*$") ~= nil
+end
+
+local function validate_link_inputs(inputs)
+    if type(inputs) ~= "table" or getmetatable(inputs) ~= nil then
+        return nil, "metadata link_inputs must be a plain array"
+    end
+    local count, last = 0, 0
+    for key in next, inputs do
+        if math.type(key) ~= "integer" or key < 1 then
+            return nil, "metadata link_inputs must be a dense array"
+        end
+        count, last = count + 1, math.max(last, key)
+    end
+    if last ~= count then return nil, "metadata link_inputs must be a dense array" end
+    if count == 0 then return nil, "metadata link_inputs must be omitted when empty" end
+    if count > staticmetadata.MAX_LINK_INPUTS then
+        return nil, "metadata link_inputs has more than " ..
+            tostring(staticmetadata.MAX_LINK_INPUTS) .. " entries"
+    end
+    for _, entry in ipairs(inputs) do
+        if not staticmetadata.valid_link_input(entry) then
+            return nil, "invalid link input in link_inputs: " .. diagnostic_value(entry)
+        end
+    end
+    return true
+end
+
+-- One entry per line, in stream order.
+function staticmetadata.encode_link_inputs(inputs)
+    local valid, err = validate_link_inputs(inputs)
+    if not valid then return nil, err end
+    return table.concat(inputs, "\n")
+end
+
+function staticmetadata.decode_link_inputs(bytes)
+    local malformed = "link_inputs metadata must be a nonempty canonical link input list"
+    if type(bytes) ~= "string" then return nil, malformed end
+    local inputs = {}
+    for entry in bytes:gmatch("[^\n]+") do inputs[#inputs + 1] = entry end
+    local encoded, err = staticmetadata.encode_link_inputs(inputs)
+    if not encoded then return nil, #inputs == 0 and malformed or err end
+    if encoded ~= bytes then return nil, malformed end
+    return inputs
+end
+
+-- The linker arguments of a validated stream, in order.
+function staticmetadata.link_input_arguments(inputs)
+    local argv = {}
+    for _, entry in ipairs(inputs) do
+        if entry:sub(1, 2) == "l:" then
+            argv[#argv + 1] = "-l" .. entry:sub(3)
+        else
+            argv[#argv + 1] = "-framework"
+            argv[#argv + 1] = entry:sub(3)
+        end
+    end
+    return argv
+end
+
+local function render_link_inputs(inputs)
+    local valid, err = validate_link_inputs(inputs)
+    if not valid then return nil, err end
+    local lines = { "        link_inputs = {\n" }
+    for _, entry in ipairs(inputs) do
+        lines[#lines + 1] = "            " .. format("%q", entry) .. ",\n"
+    end
+    lines[#lines + 1] = "        },\n"
+    return table.concat(lines)
+end
+
 -- Implementation notes: doc/implementation/static-compiled-modules.md#canonical-payload
 function staticmetadata.render(modname, abi, serialized_types, serialized_layouts, imports, requirements,
-                               dynamic_providers)
+                               dynamic_providers, link_inputs)
     if not valid_module_name(modname) then
         return nil, "invalid logical Titan module name " ..
             diagnostic_value(modname)
@@ -318,6 +417,12 @@ function staticmetadata.render(modname, abi, serialized_types, serialized_layout
         serialized_dynamic_providers, err = render_dynamic_providers(modname, dynamic_providers)
         if not serialized_dynamic_providers then return nil, err end
     end
+    local serialized_link_inputs = ""
+    if link_inputs ~= nil then
+        local err
+        serialized_link_inputs, err = render_link_inputs(link_inputs)
+        if not serialized_link_inputs then return nil, err end
+    end
     return staticmetadata.BANNER ..
         "return {\n" ..
         "    [" .. format("%q", modname) .. "] = {\n" ..
@@ -328,6 +433,7 @@ function staticmetadata.render(modname, abi, serialized_types, serialized_layout
         serialized_imports ..
         serialized_requirements ..
         serialized_dynamic_providers ..
+        serialized_link_inputs ..
         "    },\n" ..
         "}\n"
 end
@@ -462,7 +568,8 @@ function staticmetadata.validate(payload, origin, options)
 
     for key in next, entry do
         if key ~= "abi" and key ~= "types" and key ~= "layouts" and key ~= "imports"
-           and key ~= "source_requirements" and key ~= "dynamic_providers" then
+           and key ~= "source_requirements" and key ~= "dynamic_providers"
+           and key ~= "link_inputs" then
             return payload_error(origin, "metadata entry for " ..
                 format("%q", module_name) .. " has unknown field " ..
                 diagnostic_value(key))
@@ -474,6 +581,7 @@ function staticmetadata.validate(payload, origin, options)
     local imports = rawget(entry, "imports")
     local requirements = rawget(entry, "source_requirements")
     local dynamic_providers = rawget(entry, "dynamic_providers")
+    local link_inputs = rawget(entry, "link_inputs")
     if type(abi) ~= "string" or type(serialized_types) ~= "string" or
        (serialized_layouts ~= nil and type(serialized_layouts) ~= "string") then
         return payload_error(origin, "metadata entry for " ..
@@ -492,7 +600,7 @@ function staticmetadata.validate(payload, origin, options)
 
     local canonical, render_error =
         staticmetadata.render(module_name, abi, serialized_types, serialized_layouts, imports, requirements,
-            dynamic_providers)
+            dynamic_providers, link_inputs)
     if not canonical then
         return payload_error(origin, render_error)
     end
@@ -546,6 +654,7 @@ function staticmetadata.validate(payload, origin, options)
         imports = imports,
         source_requirements = requirements,
         dynamic_providers = dynamic_providers,
+        link_inputs = link_inputs,
         payload = payload,
         origin = origin,
     }

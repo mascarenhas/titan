@@ -4783,7 +4783,10 @@ end
 -- Probe one existing container for a logical module. A missing dlsym entry is
 -- a membership absence; an open failure is terminal. Callers decide whether a
 -- clean nonclaim is skippable (ancestor) or an error (exact candidate).
-local function probe_compiled_interface(modname, binf, options)
+-- `read_link_inputs` also reads the exported link stream, which only a
+-- provider's own `.so`/`.a` validation compares: a dynamic consumer gets
+-- the provider's system libraries from the DSO itself.
+local function probe_compiled_interface(modname, binf, options, read_link_inputs)
     if options and options.target == "browser" then
         return "error", "browser providers require static archives"
     end
@@ -4863,7 +4866,7 @@ local function probe_compiled_interface(modname, binf, options)
             "' has invalid metadata for module '" .. modname .. "': " ..
             validation_err
     end
-    local serialized_layouts, layout_inventory, source_requirements, dynamic_providers
+    local serialized_layouts, layout_inventory, source_requirements, dynamic_providers, link_inputs
     if not (options and options.analysis_only) then
         local layoutsname = prefix .. "_layouts"
         local layoutsf, layoutserr = loadlib(binf, layoutsname)
@@ -4906,6 +4909,17 @@ local function probe_compiled_interface(modname, binf, options)
     elseif stage ~= nil and stage ~= "init" then
         return "error", "cannot inspect '" .. symbol .. "' in '" .. binf .. "': " .. tostring(load_error)
     end
+    symbol = prefix .. "_link_inputs"
+    fn, load_error, stage = nil, nil, nil
+    if read_link_inputs then fn, load_error, stage = loadlib(binf, symbol) end
+    if fn then
+        local bytes, err = one_metadata_result(fn, "compiled module '" .. symbol .. "'")
+        if not bytes then return "error", err end
+        link_inputs, err = staticmetadata.decode_link_inputs(bytes)
+        if not link_inputs then return "error", binf .. ":" .. symbol .. ": " .. err end
+    elseif stage ~= nil and stage ~= "init" then
+        return "error", "cannot inspect '" .. symbol .. "' in '" .. binf .. "': " .. tostring(load_error)
+    end
     -- Provider-relative binding lives on the module view. Keep it separate
     -- from the shared decoded graph, including when two paths name one inode.
     local module_view = {}
@@ -4918,6 +4932,7 @@ local function probe_compiled_interface(modname, binf, options)
         layout_inventory = layout_inventory,
         source_requirements = source_requirements,
         dynamic_providers = dynamic_providers,
+        link_inputs = link_inputs,
         type = module_view,
         origin = binf,
     }
@@ -5146,6 +5161,32 @@ local function inspect_static_provider(context, filename, relative)
         end
         entry.type = modtype
         entry.layout_inventory = entry.decoded_layouts
+    end
+    -- One physical provider exports one link stream: every module of an
+    -- invocation carries the same one. A framework entry can only ever become
+    -- a Darwin linker argument.
+    local exported
+    for index, name in ipairs(not browser and provider.key_order or {}) do
+        local stream = provider.entries[name].link_inputs
+        local encoded = stream and table.concat(stream, "\n") or ""
+        local err
+        if index == 1 then
+            exported, provider.link_inputs = encoded, stream
+        elseif encoded ~= exported then
+            err = "static provider '" .. filename .. "' has modules that disagree on " ..
+                "their exported link inputs (module '" .. name .. "')"
+        end
+        for _, input in ipairs(not err and not driver.IS_DARWIN and stream or {}) do
+            if input:sub(1, 2) == "f:" then
+                err = "static provider '" .. filename .. "' exports framework '" ..
+                    input:sub(3) .. "' (--export-framework), which only a macOS link can use"
+                break
+            end
+        end
+        if err then
+            context.provider_cache[filename] = { error = err }
+            return nil, err
+        end
     end
     context.provider_cache[filename] = provider
     return provider
@@ -5549,6 +5590,7 @@ end
 -- `native` is a record's object metadata or a fresh module's equivalent.
 local function expected_codegen_options(policy, modname, native)
     native = native or {}
+    local link_inputs = not native.has_main and policy.link_inputs or nil
     local coverage
     if policy.coverage then
         coverage = {
@@ -5565,6 +5607,7 @@ local function expected_codegen_options(policy, modname, native)
             policy.test, native.test_functions) > 0,
         coverage = coverage,
         seal_locals = policy.seal_locals == true,
+        link_inputs = link_inputs and #link_inputs > 0 and link_inputs or nil,
     }
 end
 
@@ -5782,6 +5825,9 @@ function driver.defaultloader(static_deps, options)
         -- Objects without source records link and archive normally, but
         -- only this invocation can restore their modules (from memory).
         source_records = options.source_records ~= false,
+        -- The provider's exported link stream (--export-lib/--export-framework),
+        -- carried by every module this invocation compiles.
+        link_inputs = options.link_inputs,
     }
     -- Planning mode (the build coordinator): each source module is certified
     -- and its imports are followed without parsing or checking it, while
@@ -8413,6 +8459,7 @@ function driver.worker_configuration(context)
             test = policy.test == true,
             coverage = policy.coverage,
             source_records = policy.source_records ~= false,
+            link_inputs = policy.link_inputs and copy_strings(policy.link_inputs) or nil,
         },
         compiler = compiler,
         uncertified = status == "uncertified" and configuration_error or nil,
@@ -8495,6 +8542,7 @@ function driver.new_worker_context(configuration, io_strategy)
         test = policy.test == true,
         coverage = policy.coverage,
         source_records = policy.source_records ~= false,
+        link_inputs = policy.link_inputs,
     }
     local options, options_error = incremental_options(context)
     if not options then return fail(options_error) end
@@ -8628,6 +8676,7 @@ function driver.compile_planned_module(context, modname, options)
         output_root = context.output_root,
         c_parts = c_parts,
         split_threshold = policy.split_threshold,
+        link_inputs = policy.link_inputs,
         on_phase = on_phase and function(phase, name)
             if name == modname then on_phase(phase) end
         end or nil,
@@ -10324,6 +10373,130 @@ function driver.standalone_native_link_inputs(
     return args
 end
 
+-- The exported link streams (`link_inputs`) of the physical static providers
+-- selected for one program or test link, as linker arguments. Each
+-- provider's stream is emitted once and verbatim, dependents before their
+-- dependencies, with no cross-provider deduplication.
+--
+-- Acyclic module imports can still make two multi-module providers depend on
+-- each other. The archives themselves are grouped (or continually searched
+-- on Darwin) by `standalone_native_link_inputs`; here the providers of one
+-- such cycle form a single unit of the dependency order and keep their
+-- bytewise archive order inside it. Ties between independent units are
+-- broken by their bytewise-least archive path.
+-- Implementation notes: doc/implementation/static-compiled-modules.md#native-composition
+function driver.provider_link_plan(context)
+    local providers = context and context.selected_static_providers or {}
+    local plan = context and context.provider_link_plan
+    if plan and plan.providers == providers then return plan end
+    plan = { providers = providers, flags = {}, exports = {} }
+    if not context then return plan end
+    context.provider_link_plan = plan
+    if context.target == "browser" or platform.windows then return plan end
+    -- `providers` is sorted bytewise by archive path, so index order is the
+    -- deterministic tie-break.
+    local index_of, edges = {}, {}
+    for index, provider in ipairs(providers) do
+        index_of[provider.archive], edges[index] = index, {}
+    end
+    local modules = context.selected_static_modules or {}
+    for name, mod in pairs(modules) do
+        local from = index_of[mod.static_archive]
+        local entry = from and providers[from].entries[name]
+        for _, imported in ipairs(entry and entry.imports or {}) do
+            local dependency = modules[imported]
+            local to = dependency and index_of[dependency.static_archive]
+            if to and to ~= from then edges[from][to] = true end
+        end
+    end
+    -- Tarjan's strongly connected components over the provider graph.
+    local counter, stack, on_stack = 0, {}, {}
+    local discovered, lowest, component, components = {}, {}, {}, {}
+    local function visit(node)
+        counter = counter + 1
+        discovered[node], lowest[node] = counter, counter
+        stack[#stack + 1], on_stack[node] = node, true
+        for target = 1, #providers do
+            if edges[node][target] then
+                if not discovered[target] then
+                    visit(target)
+                    lowest[node] = math.min(lowest[node], lowest[target])
+                elseif on_stack[target] then
+                    lowest[node] = math.min(lowest[node], discovered[target])
+                end
+            end
+        end
+        if lowest[node] == discovered[node] then
+            local members = {}
+            repeat
+                local member = table.remove(stack)
+                on_stack[member] = nil
+                component[member] = #components + 1
+                members[#members + 1] = member
+            until member == node
+            table.sort(members)
+            components[#components + 1] = members
+        end
+    end
+    for node = 1, #providers do
+        if not discovered[node] then visit(node) end
+    end
+    local dependents, dependencies = {}, {}
+    for id = 1, #components do dependents[id], dependencies[id] = 0, {} end
+    for from = 1, #providers do
+        for to in pairs(edges[from]) do
+            local source, target = component[from], component[to]
+            if source ~= target and not dependencies[source][target] then
+                dependencies[source][target] = true
+                dependents[target] = dependents[target] + 1
+            end
+        end
+    end
+    local emitted = {}
+    for _ = 1, #components do
+        local selected
+        for id, members in ipairs(components) do
+            if not emitted[id] and dependents[id] == 0 and
+               (not selected or members[1] < components[selected][1]) then
+                selected = id
+            end
+        end
+        emitted[selected] = true
+        for target in pairs(dependencies[selected]) do
+            dependents[target] = dependents[target] - 1
+        end
+        for _, index in ipairs(components[selected]) do
+            local provider = providers[index]
+            if provider.link_inputs then
+                append_argv(plan.flags, staticmetadata.link_input_arguments(provider.link_inputs))
+                plan.exports[#plan.exports + 1] = {
+                    archive = provider.archive, link_inputs = provider.link_inputs,
+                }
+            end
+        end
+    end
+    return plan
+end
+
+function driver.provider_link_flags(context)
+    return driver.provider_link_plan(context).flags
+end
+
+-- A failed link cannot say which input a provider asked for: name every
+-- provider-exported library and framework that was on the command line.
+function driver.provider_link_note(context)
+    local lines = {}
+    for _, export in ipairs(driver.provider_link_plan(context).exports) do
+        for _, input in ipairs(export.link_inputs) do
+            local framework = input:sub(1, 2) == "f:"
+            lines[#lines + 1] = string.format("note: %s%s is required by provider '%s' (%s %s)",
+                framework and "-framework " or "-l", input:sub(3), export.archive,
+                framework and "--export-framework" or "--export-lib", input:sub(3))
+        end
+    end
+    return #lines > 0 and table.concat(lines, "\n") or nil
+end
+
 local function archive_input_path(archive)
     if type(archive) == "table" then
         return archive.path or archive.archive or archive.filename
@@ -10853,6 +11026,14 @@ function perf.generate_module_code(context, modname, ast, static_deps, options, 
             end
         end
     end
+    -- Every non-main native module of the invocation carries the provider's
+    -- exported link stream.
+    local link_inputs
+    if context and not context.analysis_only and context.target ~= "browser" and
+            not checker.has_main(ast) then
+        link_inputs = (context.codegen_policy or {}).link_inputs
+        if link_inputs and #link_inputs == 0 then link_inputs = nil end
+    end
     local generated = coder.generate(
         modname, ast, static_deps, driver.TITAN_ABI_VERSION,
         driver.EMIT_LINE_DIRECTIVES, {
@@ -10861,6 +11042,7 @@ function perf.generate_module_code(context, modname, ast, static_deps, options, 
             check_only_binaries = context and context.check_only_binaries,
             source_requirements = requirements,
             dynamic_providers = dynamic_providers,
+            link_inputs = link_inputs,
             nominal_layouts = imported_layouts,
             application_nominal_layouts = context and context.application_nominal_layouts,
             coverage = options.coverage == true,
@@ -10872,7 +11054,7 @@ function perf.generate_module_code(context, modname, ast, static_deps, options, 
             foreign_header_plan = options.foreign_header_plan,
             seal_locals = options.seal_locals == true,
         })
-    return generated, requirements, dynamic_providers
+    return generated, requirements, dynamic_providers, link_inputs
 end
 
 local function prepare_compile(
@@ -10936,7 +11118,7 @@ local function prepare_compile(
             if not valid then return nil, err end
         end
     end
-    local generated, requirements, dynamic_providers = perf.generate_module_code(
+    local generated, requirements, dynamic_providers, link_inputs = perf.generate_module_code(
         context, modname, ast, static_deps, {
             nominal_layouts = options and options.nominal_layouts,
             coverage = options and options.coverage == true,
@@ -11059,6 +11241,7 @@ local function prepare_compile(
                             enabled = options.coverage == true,
                             backend = options.coverage_backend,
                         } or nil,
+                        link_inputs = link_inputs,
                     },
                     plan = resolver_plan(context, static_deps),
                     binary_usage = ast._binary_usage,
@@ -13417,6 +13600,10 @@ function driver.compare_archive_entries(actual, expected, subject)
         if carriers[1] ~= carriers[2] then
             return nil, subject .. " dynamic providers for module '" .. name .. "' differ"
         end
+        if table.concat(found.link_inputs or {}, "\n") ~=
+           table.concat(wanted.link_inputs or {}, "\n") then
+            return nil, subject .. " exported link inputs for module '" .. name .. "' differ"
+        end
         if found.payload and wanted.payload and
            found.payload ~= wanted.payload then
             return nil, subject .. " canonical payload for module '" ..
@@ -13492,6 +13679,12 @@ function driver.validate_browser_provider(archive, expected_entries, generated_o
         if archive.entries[name].dynamic_providers ~= nil then
             return nil, string.format(
                 "%s: browser provider module %q records native dynamic providers",
+                primary and primary.origin or archive.origin, name)
+        end
+        -- A browser image has no system libraries or frameworks to link.
+        if archive.entries[name].link_inputs ~= nil then
+            return nil, string.format(
+                "%s: browser provider module %q records native link inputs",
                 primary and primary.origin or archive.origin, name)
         end
     end
@@ -14451,7 +14644,7 @@ function driver.library_interface_entries(filename, module_names)
     local entries = {}
     for _, modname in ipairs(module_names) do
         local status, value, metadata =
-            probe_compiled_interface(modname, filename)
+            probe_compiled_interface(modname, filename, nil, true)
         if status ~= "valid" then
             if status == "nonclaim" then
                 return nil, "linked container '" .. filename ..
@@ -14526,11 +14719,12 @@ function driver.validate_library_image_fresh(
             local entry = assert(expected_entries[modname])
             expected[#expected + 1] = string.format(
                 "[%q] = { abi = %q, types = %q, layouts = %q, source_requirements = %q, " ..
-                    "dynamic_providers = %q }",
+                    "dynamic_providers = %q, link_inputs = %q }",
                 modname, entry.abi, entry.types, entry.layouts,
                 entry.source_requirements and table.concat(entry.source_requirements, "\n"),
                 entry.dynamic_providers and assert(
-                    staticmetadata.encode_dynamic_providers(modname, entry.dynamic_providers)))
+                    staticmetadata.encode_dynamic_providers(modname, entry.dynamic_providers)),
+                entry.link_inputs and assert(staticmetadata.encode_link_inputs(entry.link_inputs)))
         end
     end
     -- A source-rock build can select its private native support bootstrap.
@@ -14574,7 +14768,8 @@ for name, entry in pairs(expected) do
                 tostring(value or value_error))
         end
     end
-    for _, field in ipairs({ "abi", "types", "layouts", "source_requirements", "dynamic_providers" }) do
+    for _, field in ipairs({ "abi", "types", "layouts", "source_requirements", "dynamic_providers",
+            "link_inputs" }) do
         local symbol = prefix .. "_" .. field
         local fn, load_error, stage = support._loadlib(image, symbol)
         if fn then
@@ -14585,7 +14780,8 @@ for name, entry in pairs(expected) do
             if values.n ~= 2 or values[2] ~= entry[field] then
                 finish(false, symbol .. " does not match embedded metadata")
             end
-        elseif (field ~= "source_requirements" and field ~= "dynamic_providers") or
+        elseif (field ~= "source_requirements" and field ~= "dynamic_providers" and
+                field ~= "link_inputs") or
                 entry[field] ~= nil or stage ~= "init" then
             finish(false, "cannot resolve " .. symbol .. ": " .. tostring(load_error))
         end
@@ -16082,6 +16278,19 @@ static const unsigned char expected_carriers_%d[] = %s;
     if (length != %d || memcmp(value, expected_carriers_%d, length) != 0) return 30;
 ]], prefix, #bytes, index)
         end
+        if entry.link_inputs then
+            local bytes = assert(staticmetadata.encode_link_inputs(entry.link_inputs))
+            declarations[#declarations + 1] = string.format([[
+extern int %s_link_inputs(lua_State *L);
+static const unsigned char expected_link_inputs_%d[] = %s;
+]], prefix, index, assert(staticmetadata.c_initializer(bytes)))
+            checks[#checks + 1] = string.format([[
+    lua_settop(L, 0);
+    if (%s_link_inputs(L) != 1 || lua_type(L, -1) != LUA_TSTRING) return 31;
+    value = lua_tolstring(L, -1, &length);
+    if (length != %d || memcmp(value, expected_link_inputs_%d, length) != 0) return 32;
+]], prefix, #bytes, index)
+        end
     end
     if browser then
         local worker = [[
@@ -16248,6 +16457,7 @@ function driver.run_standalone_archive_probe(
             table.insert(args, "-l" .. lib)
         end
     end
+    append_argv(args, driver.provider_link_flags(options.context))
     append_argv(args, driver.link_extra_flags())
     local linked, link_term, link_code = driver.run_link_command(args, verbose, executable)
     if not linked then
@@ -16783,6 +16993,9 @@ function driver.compile_program(modname, libnames, link, verbose, extra_objects,
             table.insert(args, "-l" .. lib)
         end
     end
+    -- Exported provider streams follow the archives and the runtime and
+    -- precede the user's own flags.
+    append_argv(args, driver.provider_link_flags(options.context))
     append_argv(args, driver.link_extra_flags())
     -- The final-link certificate's linker dependency report, final image only.
     append_argv(args, options.final_link_flags)

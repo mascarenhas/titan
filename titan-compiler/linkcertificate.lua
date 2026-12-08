@@ -597,11 +597,49 @@ local function link_arguments(arguments)
     return argv, forwarded
 end
 
+-- The file a `-framework NAME` link reads: the framework's binary or its
+-- text stub, searched through the `-F` operands and then the framework
+-- directories the configured compiler reports. An unresolved framework makes
+-- the fallback decline, so the link stays uncached.
+local function resolve_framework(context, request, directories, name)
+    local function search(roots)
+        for _, directory in ipairs(roots) do
+            for _, candidate in ipairs({ name, name .. ".tbd" }) do
+                local filename = absolute(context,
+                    paths.join(directory, name .. ".framework", candidate))
+                local stat, err = context.io:stat(filename)
+                if err then error(err, 0) end
+                if stat and stat.kind == "file" and context.io:readable(filename) then
+                    return filename
+                end
+            end
+        end
+    end
+    local selected = search(directories)
+    if selected then return selected end
+    local command = { table.unpack(request.compiler_argv) }
+    for _, flag in ipairs({ "-v", "-E", "-x", "c", platform.windows and "NUL" or "/dev/null" }) do
+        command[#command + 1] = flag
+    end
+    local result = context.io:run(command, { stderr_to_stdout = true })
+    local reported = {}
+    if type(result) == "table" and result.started and result.ok then
+        for line in ((result.output or "") .. "\n"):gmatch("([^\r\n]*)[\r\n]+") do
+            local directory = line:match("^%s*(.-) %(framework directory%)$")
+            if directory and directory ~= "" then reported[#reported + 1] = directory end
+        end
+    end
+    selected = search(reported)
+    if selected then return selected end
+    return nil, "cannot resolve native framework: " .. name
+end
+
 compiler_libraries = function(context, request)
     if type(request.compiler_argv) ~= "table" or #request.compiler_argv == 0 then
         return nil, "native library fallback requires compiler argv"
     end
     local directories, inputs, static = {}, {}, request.static or false
+    local framework_directories = {}
     local argv, forwarded = link_arguments(request.argv)
     local index = 1
     while index <= #argv do
@@ -615,6 +653,14 @@ compiler_libraries = function(context, request)
             else inputs[#inputs + 1] = { name = value, static = static } end
         elseif flag:sub(1, 2) == "-L" then directories[#directories + 1] = flag:sub(3)
         elseif flag:sub(1, 2) == "-l" then inputs[#inputs + 1] = { name = flag:sub(3), static = static }
+        elseif flag == "-F" or flag == "-framework" then
+            index = index + 1
+            local value = argv[index]
+            if not value or value == "" then return nil, "incomplete native framework option" end
+            if flag == "-F" then framework_directories[#framework_directories + 1] = value
+            else inputs[#inputs + 1] = { framework = value } end
+        elseif flag:sub(1, 2) == "-F" then
+            framework_directories[#framework_directories + 1] = flag:sub(3)
         elseif flag == "-static" then static = true
         elseif forwarded[index] and flag == "-Bstatic" then static = true
         elseif forwarded[index] and flag == "-Bdynamic" then static = false
@@ -645,7 +691,13 @@ compiler_libraries = function(context, request)
     end
     local files = {}
     for _, item in ipairs(inputs) do
-        if item.path then
+        if item.framework then
+            -- A framework flag is never certified without the file it reads.
+            local selected, err = resolve_framework(context, request, framework_directories,
+                item.framework)
+            if not selected then return nil, err end
+            files[#files + 1] = selected
+        elseif item.path then
             local filename = absolute(context, item.path)
             local stat, err = context.io:stat(filename)
             if err ~= nil then error(err, 0) end

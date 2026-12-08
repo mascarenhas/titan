@@ -1295,6 +1295,60 @@ describe("native library coverage policy", function()
             assert.matches("opaque linker input mechanism", policy.reason, 1, true)
         end
     end)
+
+    it("certifies a framework flag only together with the file it resolves to", function()
+        if platform.windows then pending("frameworks are a Darwin linker input"); return end
+        local private, sdk = root .. "/Private Frameworks", root .. "/SDK/Frameworks"
+        for _, directory in ipairs({ private, private .. "/Stub.framework", private .. "/Both.framework",
+                root .. "/SDK", sdk, sdk .. "/System.framework" }) do
+            assert(lfs.mkdir(directory))
+        end
+        write(private .. "/Stub.framework/Stub.tbd", "--- !tapi-tbd\n")
+        write(private .. "/Both.framework/Both", "framework binary")
+        write(private .. "/Both.framework/Both.tbd", "shadowed stub")
+        write(sdk .. "/System.framework/System.tbd", "SDK stub")
+        local ctx, commands = context(), {}
+        ctx.io.run = function(_, argv)
+            commands[#commands + 1] = table.concat(argv, " ")
+            return { started = true, ok = true, output = "#include <...> search starts here:\n" ..
+                " /usr/include\n " .. sdk .. " (framework directory)\nEnd of search list.\n" }
+        end
+        -- -F operands first, in order; then the compiler's own framework directories.
+        local policy = certificate.native_library_policy(ctx, {
+            compiler_argv = { "selected-cc", "--sysroot=sdk" }, argv = { "-F", private,
+                "-framework", "Stub", "-L" .. root, "-lfirst", "-framework", "Both",
+                "-framework", "System" },
+        })
+        assert.is_true(policy.cacheable, policy.reason)
+        assert.equal("compiler", policy.backend)
+        assert.same({ private .. "/Stub.framework/Stub.tbd", root .. "/libfirst.a",
+            private .. "/Both.framework/Both", sdk .. "/System.framework/System.tbd" }, policy.files)
+        assert.same({ "selected-cc --sysroot=sdk -v -E -x c /dev/null" }, commands)
+        policy = certificate.native_library_policy(ctx, {
+            compiler_argv = { "selected-cc" }, argv = { "-F" .. private, "-framework", "Stub" },
+        })
+        assert.same({ private .. "/Stub.framework/Stub.tbd" }, policy.files)
+
+        -- An unresolved framework is never certified: the link stays uncached.
+        for _, case in ipairs({
+            { { "-F", private, "-framework", "Missing" }, "cannot resolve native framework: Missing" },
+            { { "-framework", "Stub" }, "cannot resolve native framework: Stub" },
+            { { "-F", private, "-framework" }, "incomplete native framework option" },
+            { { "-F" }, "incomplete native framework option" },
+        }) do
+            local declined = certificate.native_library_policy(ctx, {
+                compiler_argv = { "selected-cc" }, argv = case[1],
+            })
+            assert.is_false(declined.cacheable)
+            assert.equal(case[2], declined.reason)
+        end
+        ctx.io.run = function() return { started = true, ok = false, output = "" } end
+        local declined = certificate.native_library_policy(ctx, {
+            compiler_argv = { "selected-cc" }, argv = { "-framework", "System" },
+        })
+        assert.is_false(declined.cacheable)
+        assert.equal("cannot resolve native framework: System", declined.reason)
+    end)
 end)
 
 describe("persistent precise file certification", function()
