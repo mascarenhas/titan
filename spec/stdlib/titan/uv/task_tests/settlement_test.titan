@@ -1,0 +1,73 @@
+-- Accepted-wait settlement: a wait whose native completion its loop consumed
+-- without completing the delivery is settled through Completion's
+-- native_undelivered exactly once, including while it still registers.
+local settlement_uv = import "uv"
+foreign import "titan/ffi.h"
+
+local foreign function settlement_refuse(state: *lua_State, count: int)
+  ffi.titan_scope_test_refuse(state, count)
+end
+
+function test_native_undelivered_settles_a_registering_wait_once(
+    context: test.Context)
+  context:log("BEGIN expected undelivered native completion diagnostics")
+  const task = async.run<|value, value|>(function (): value
+    case async.await_with<|nil, nil, value|>(nil,
+        function (completion: async.Completion<|nil, nil, value|>,
+                  number: integer): settlement_uv.req_t?
+      completion:native_undelivered(number, "undelivered-boom", "native trace")
+      -- Settled already: a second report changes nothing about the wait.
+      completion:native_undelivered(number, "undelivered-again", "native trace")
+      return nil
+    end)
+    when success() then return "resolved"
+    when error() then return "rejected"
+    end
+  end)
+  local loop_error: value = nil
+  do async.loop()
+  catch
+    loop_error = error
+  end
+  context:log("END expected undelivered native completion diagnostics")
+  local failed, failure? = task:status():has_failed()
+  test.assert(failed and failure ~= nil,
+              "a registering wait settled by native_undelivered did not fail its Task")
+  test.assert((failure as async.Error).error == "undelivered-boom",
+              "the first native_undelivered report was not the Task's outcome")
+  test.assert(loop_error ~= nil, "the Runtime did not report the undelivered completion")
+end
+
+-- A completion refused before anything was consumed is redelivered exactly,
+-- so its wait gets the real result once, while an unrelated referenced
+-- handle keeps the loop alive.
+function test_refused_completion_resolves_its_wait_with_the_real_result(
+    _context: test.Context)
+  local delivered = 0
+  local outcome = ""
+  runtime_test.run(function ()
+    const keeper = timer.ticker(60000)
+    defer keeper:close()
+    const request = settlement_uv.fs_t()
+    case async.await_with<|nil, integer, integer|>(nil,
+        function (completion: async.Completion<|nil, integer, integer|>,
+                  number: integer): settlement_uv.req_t?
+      const status = settlement_uv.fs_stat(async.current_loop(), request, ".",
+          function (owner: settlement_uv.fs_t)
+        delivered = delivered + 1
+        const result = settlement_uv.fs_get_result(owner)
+        settlement_uv.fs_req_cleanup(owner)
+        completion:resolve(number, result)
+      end)
+      if status < 0 then completion:reject(number, status) end
+      -- The next adoption is this request's completion.
+      settlement_refuse(L, 1)
+      return request:as_req_t()
+    end)
+    when success(result) then outcome = "success " .. result
+    when error(status) then outcome = "error " .. status
+    end
+  end)
+  test.assert(delivered == 1, "a refused completion was delivered " .. delivered .. " times")
+  test.assert(outcome == "success 0", "the wait did not get the real result: " .. outcome)
+end

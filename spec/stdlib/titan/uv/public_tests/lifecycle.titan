@@ -324,7 +324,9 @@ end
 function test_owner_created_on_disposable_lua_thread_uses_main(_context: test.Context)
   local loop: uv.loop_t? = nil
   defer if loop ~= nil then finish_loop(loop) end
-  const is_main = lua.load("local _, main = coroutine.running(); return main")
+  -- Callbacks run on a callback thread adopting the publication of the
+  -- main thread's uv.run, never on the thread that created the owner.
+  const main_state = L
   local calls = 0
   const create_on_thread = lua.load([[local create, drive = ...
     local thread = coroutine.create(function()
@@ -343,8 +345,7 @@ function test_owner_created_on_disposable_lua_thread_uses_main(_context: test.Co
     const timer = uv.timer_t()
     success(uv.timer_init(loop, timer))
     success(uv.timer_start(timer, function (owner: uv.timer_t)
-      const main: boolean = is_main()
-      test.assert(main, "callback used its creator's Lua thread")
+      test.assert(adopt_root(L) == main_state, "callback used its creator's Lua thread")
       calls = calls + 1
       uv.close(owner:as_handle_t())
     end, 0, 0))

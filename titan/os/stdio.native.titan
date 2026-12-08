@@ -172,6 +172,11 @@ local record FileStdio
   deliver_write: (function (uv.fs_t): ())?
   write_head: FileWriteOperation?
   write_tail: FileWriteOperation?
+  -- This file's settlement hook, made once: binding a submission allocates
+  -- nothing. Each submission is bound under its own number: Tasks number
+  -- their waits independently, so entry numbers can repeat.
+  settlement: uv.Settlement?
+  submissions: integer
 end
 
 local union StdioBacking
@@ -219,6 +224,7 @@ local record FileWriteOperation
   result: integer
   failure_error: value
   failure_trace: string?
+  submission: integer
 end
 
 local parent_loop: uv.loop_t? = nil
@@ -560,6 +566,12 @@ local function FileStdio:pump_writes(stream: Stdio, retired: FileWriteOperation?
       if entry.offset > 0 then
         slice = buffer:slice(entry.offset + 1, #entry.data - entry.offset)
       end
+      -- A queued or partial write is submitted after its wait registered:
+      -- bind the submission to it explicitly.
+      self.submissions = self.submissions + 1
+      entry.submission = self.submissions
+      const saved?, saved_number = uv.swap_accepting(self.settlement, self.submissions)
+      defer uv.set_accepting(saved, saved_number)
       status = uv.fs_write(
         stream.loop, self.write_request, self.descriptor,
         {slice}, -1, self.deliver_write)
@@ -613,6 +625,25 @@ local function FileStdio:pump_writes(stream: Stdio, retired: FileWriteOperation?
   if failure_trace ~= nil then async.Error(failure_error, failure_trace):raise() end
 end
 
+-- The settlement of the in-flight write (the FIFO head, submitted as
+-- `submission`) when its completion was consumed but complete_write did not
+-- run: settle that write fatally and submit the rest of the FIFO. A
+-- complete_write that ran and raised already moved the FIFO on.
+-- Implementation notes: doc/implementation/os-library.md#undelivered-stdio-writes
+function FileStdio:native_undelivered(submission: integer, error: value, trace: string)
+  const entry? = self.write_head
+  if not self.writing or entry == nil or entry.submission ~= submission then return end
+  self.writing = false
+  do uv.fs_req_cleanup(self.write_request) catch end
+  const stream = entry.stream
+  self:pop_write(stream, entry)
+  entry.failure_error = error
+  entry.failure_trace = trace
+  entry.result = uv.EIO
+  -- The loop already holds this failure; do not raise it a second time.
+  do self:pump_writes(stream, entry) catch end
+end
+
 local function FileStdio:complete_write(stream: Stdio, request: uv.fs_t)
   self.writing = false
   const entry = self.write_head
@@ -652,9 +683,16 @@ local function start_file_write(
   const file = context.file
   const stream = context.stream
   if file.write_head == nil then
-    const status = uv.fs_write(
-      stream.loop, file.write_request, file.descriptor,
-      {buffer}, -1, file.deliver_write)
+    local status = 0
+    file.submissions = file.submissions + 1
+    context.submission = file.submissions
+    do
+      const saved?, saved_number = uv.swap_accepting(file.settlement, file.submissions)
+      defer uv.set_accepting(saved, saved_number)
+      status = uv.fs_write(
+        stream.loop, file.write_request, file.descriptor,
+        {buffer}, -1, file.deliver_write)
+    end
     if status < 0 then
       uv.fs_req_cleanup(file.write_request)
       completion:reject(number, make_error(status, "stdio.write"))
@@ -693,7 +731,7 @@ local function os_stdio_write(stream: Stdio, data: string)
     end
   when file(backing) then
     case async.await_with<|FileWriteOperation, nil, async.OperationError|>(
-      FileWriteOperation(stream, backing, data, nil, 0, nil, 0, nil, 0, nil, nil), start_file_write)
+      FileWriteOperation(stream, backing, data, nil, 0, nil, 0, nil, 0, nil, nil, 0), start_file_write)
     when success() then
     when error(failure) then raise failure
     end
@@ -754,7 +792,8 @@ local function new_file_stdio(loop: uv.loop_t, descriptor: integer): Stdio
   const file = FileStdio(
     descriptor,
     uv.fs_t(), nil, false, nil, nil, nil, nil,
-    uv.fs_t(), false, nil, nil, nil)
+    uv.fs_t(), false, nil, nil, nil, nil, 0)
+  file.settlement = file as uv.Settlement
   const stream = Stdio(StdioBacking.file(file), loop, nil, 0)
   file.deliver_write = function (request: uv.fs_t)
     file:complete_write(stream, request)

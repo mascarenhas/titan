@@ -314,6 +314,8 @@ record Completion<|C, T, E|>
   local kind: integer
   local payload: value
   local request: Request?
+  -- The target's settlement hook for this wait, made with the wait.
+  local native_hook: value
 end
 
 local type Wait = Completion<|value, value, value|>
@@ -997,8 +999,11 @@ local function advance_task(task: Task, failed: boolean, payload: value)
           local registration_failed = false
           do
             const start = wait.register
+            begin_registration(wait)
             request = start(wait, wait.epoch)
+            end_registration()
           catch
+            end_registration()
             wait.phase = WAIT_RETIRED
             task.phase = TASK_RUNNING
             task.state = nil
@@ -1208,13 +1213,33 @@ function Completion:fatal(number: integer, error: value, trace: string)
   fatal(self as Wait, error, trace)
 end
 
+--- Settle a wait whose native completion its loop consumed without completing the delivery: the native counterpart of `fatal` for the libuv binding, never raising for a stale or finished wait.
+-- @param number Operation number bound when the native registration was accepted.
+-- @param error The loop's latched callback error, or a description of the abandoned delivery.
+-- @param trace Traceback of `error`.
+-- @usage async-io.md
+function Completion:native_undelivered(number: integer, error: value, trace: string)
+  const wait = self as Wait
+  const runtime = wait.task.runtime
+  -- Exactly once per registration: only the exact wait, still registering
+  -- or pending, is settled; anything else only fails the Runtime.
+  if wait.epoch ~= number or number == 0 or runtime.current_task ~= nil or
+      (wait.phase ~= WAIT_REGISTERING and wait.phase ~= WAIT_PENDING) or
+      wait.task.wait ~= wait or wait.task.epoch ~= wait.epoch then
+    fail_runtime(runtime, error, trace)
+    return
+  end
+  fatal(wait, error, trace)
+end
+
 local function completion<|C, T, E|>(context: C, start: function (Completion<|C, T, E|>, integer): (Request?), policy: integer): Completion<|C, T, E|>
   const task = running()
   const saved? = task.completion
   if saved == nil then
     const created = Completion<|C, T, E|> {stored_context = context, register = start,
       task = task, epoch = 0, policy = policy, phase = WAIT_REGISTERING,
-      kind = OUTCOME_SUCCESS, payload = nil, request = nil}
+      kind = OUTCOME_SUCCESS, payload = nil, request = nil, native_hook = nil}
+    created.native_hook = new_native_hook(created as Wait)
     task.completion = created as Wait
     return created
   end
@@ -1396,11 +1421,13 @@ function run_with_cleanup<|A, B|>(
   const erased = task as Task<|value, value|>
   -- Ownership-retiring cleanup must not need its first Completion allocation
   -- after the Task has already accepted cancellation.
-  task.completion = Completion<|value, value, value|> {
+  const cleanup_completion = Completion<|value, value, value|> {
     stored_context = nil, register = nil, task = erased, epoch = 0,
     policy = WAIT_CLEANUP, phase = WAIT_RETIRED, kind = OUTCOME_SUCCESS,
-    payload = nil, request = nil
+    payload = nil, request = nil, native_hook = nil
   }
+  cleanup_completion.native_hook = new_native_hook(cleanup_completion)
+  task.completion = cleanup_completion
   -- Allocations above may have run finalizers. Revalidate immediately before
   -- exclusive binding; no user code can consume or close the capability now.
   if final_wait ~= nil then final_wait:bind_cleanup(runtime, erased) end

@@ -200,7 +200,7 @@ end
 local foreign function getaddrinfo_callback(native: *uv_getaddrinfo_t,
                                        status: int, result: *addrinfo)
   local owner = ffi.uv_req_get_data(native as *uv_req_t) as *Udata
-  local loop = ffi.uv_loop_get_data(native.loop) as *Udata
+  local loop = ffi.titan_uv_control(native.loop).owner as *Udata
   local L = ffi.titan_record_field(loop, "loop_t", "state")
   local handler = ffi.lmacro_clCvalue(
       ffi.titan_record_field(owner, "getaddrinfo_t", "handler"))
@@ -360,7 +360,7 @@ end
 local foreign function getnameinfo_callback(native: *uv_getnameinfo_t, status: int,
     hostname: const *char, service: const *char)
   local owner = ffi.uv_req_get_data(native as *uv_req_t) as *Udata
-  local loop = ffi.uv_loop_get_data(native.loop) as *Udata
+  local loop = ffi.titan_uv_control(native.loop).owner as *Udata
   local L = ffi.titan_record_field(loop, "loop_t", "state")
   local handler = ffi.lmacro_clCvalue(
       ffi.titan_record_field(owner, "getnameinfo_t", "handler"))

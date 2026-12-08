@@ -636,8 +636,10 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
                             coder._code_foreign_inline(tlcontext, node)
                     end
                 end
-                for _, chunk in ipairs(
-                        coder._code_adopt_functions(tlcontext, node)) do
+                local adopt_chunks, adopt_sigs =
+                    coder._code_adopt_functions(tlcontext, node)
+                for _, sig in ipairs(adopt_sigs) do table.insert(sigs, sig) end
+                for _, chunk in ipairs(adopt_chunks) do
                     emit_item("callable", chunk)
                 end
                 emit_item("callable",

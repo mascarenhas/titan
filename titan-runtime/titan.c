@@ -2718,6 +2718,7 @@ typedef struct titan_scope_record {
 typedef struct titan_adopt_slot {
   lua_State *thread;
   uintptr_t key;                     /* the active invoker frame; 0 when idle */
+  lua_State *publisher;              /* the adopted record's thread while active */
 } titan_adopt_slot;
 
 typedef struct titan_scope_domain {
@@ -2726,6 +2727,7 @@ typedef struct titan_scope_domain {
   uint32_t capabilities;             /* TITAN_SWITCH_CAP_NO_YIELD_V1 */
   int live;                          /* records with publication != 0 */
   int adopt_depth;                   /* active adoptions */
+  int refusals;                      /* fault injection: adoptions to refuse */
   Udata *self;
   Udata *guard;                      /* the one to-be-closed guard object */
   TString *coroutine_key;            /* interned "Titan module titan.coroutine" */
@@ -2771,68 +2773,62 @@ static int titan_entropy64(uint64_t *out) {
 }
 
 #if !defined(__OPTIMIZE__)
-/* Validation builds (unoptimized) keep the address ranges of every live
-** domain of the process and check that a presented token names one before
-** reading through it. A token used after its Lua state closed is outside the
-** contract; this turns such a binding bug into an abort in tests instead of
-** a read of freed memory. */
+/* Validation builds (unoptimized) remember the address ranges of the domains
+** this image saw collected, and check that a presented token names none of
+** them before reading through it. A token used after its Lua state closed is
+** outside the contract; this turns such a binding bug into an abort in tests
+** instead of a read of freed memory. Each module image linking the runtime
+** has its own copy of this list, so it is a list of known-dead ranges (a
+** domain seen alive again clears its entry), never of live ones: another
+** image may have created the domain a token names. */
 #define TITAN_SCOPE_CHECK_DOMAINS 1
-#define TITAN_SCOPE_CHECKED_DOMAINS 256
-static struct { uintptr_t low, high; } titan_scope_domains[TITAN_SCOPE_CHECKED_DOMAINS];
-static int titan_scope_domains_overflowed;
-static char titan_scope_domains_lock;
+#define TITAN_SCOPE_DEAD_DOMAINS 64
+static struct { uintptr_t low, high; } titan_scope_dead[TITAN_SCOPE_DEAD_DOMAINS];
+static unsigned titan_scope_dead_next;
+static char titan_scope_dead_lock;
 
-static void titan_scope_domains_acquire(void) {
-  while (__atomic_test_and_set(&titan_scope_domains_lock, __ATOMIC_ACQUIRE)) {}
+static void titan_scope_dead_acquire(void) {
+  while (__atomic_test_and_set(&titan_scope_dead_lock, __ATOMIC_ACQUIRE)) {}
 }
 
-static void titan_scope_domains_release(void) {
-  __atomic_clear(&titan_scope_domains_lock, __ATOMIC_RELEASE);
+static void titan_scope_dead_release(void) {
+  __atomic_clear(&titan_scope_dead_lock, __ATOMIC_RELEASE);
 }
 
-static void titan_scope_domains_add(const titan_scope_domain *d) {
+static void titan_scope_domain_seen(const titan_scope_domain *d) {
   int i;
-  titan_scope_domains_acquire();
-  for (i = 0; i < TITAN_SCOPE_CHECKED_DOMAINS; i++) {
-    if (titan_scope_domains[i].low == 0) {
-      titan_scope_domains[i].low = (uintptr_t)d;
-      titan_scope_domains[i].high = (uintptr_t)(d + 1);
-      break;
+  titan_scope_dead_acquire();
+  for (i = 0; i < TITAN_SCOPE_DEAD_DOMAINS; i++) {
+    if (titan_scope_dead[i].low < (uintptr_t)(d + 1) &&
+        (uintptr_t)d < titan_scope_dead[i].high) {
+      titan_scope_dead[i].low = 0;
+      titan_scope_dead[i].high = 0;
     }
   }
-  if (i == TITAN_SCOPE_CHECKED_DOMAINS) titan_scope_domains_overflowed = 1;
-  titan_scope_domains_release();
-}
-
-static void titan_scope_domains_remove(const titan_scope_domain *d) {
-  int i;
-  titan_scope_domains_acquire();
-  for (i = 0; i < TITAN_SCOPE_CHECKED_DOMAINS; i++) {
-    if (titan_scope_domains[i].low == (uintptr_t)d) {
-      titan_scope_domains[i].low = 0;
-      titan_scope_domains[i].high = 0;
-      break;
-    }
-  }
-  titan_scope_domains_release();
+  titan_scope_dead_release();
 }
 
 static void titan_scope_domains_check(uintptr_t address) {
-  int i, found = 0;
-  titan_scope_domains_acquire();
-  for (i = 0; i < TITAN_SCOPE_CHECKED_DOMAINS && !found; i++)
-    found = titan_scope_domains[i].low <= address &&
-            address < titan_scope_domains[i].high;
-  found = found || titan_scope_domains_overflowed;
-  titan_scope_domains_release();
-  if (!found) {
+  int i, dead = 0;
+  titan_scope_dead_acquire();
+  for (i = 0; i < TITAN_SCOPE_DEAD_DOMAINS && !dead; i++)
+    dead = titan_scope_dead[i].low <= address &&
+           address < titan_scope_dead[i].high;
+  titan_scope_dead_release();
+  if (dead) {
     fprintf(stderr, "Titan: a state scope token outlived its Lua state\n");
     abort();
   }
 }
 
 static int titan_scope_domain_gc(lua_State *L) {
-  titan_scope_domains_remove((const titan_scope_domain *)lua_touserdata(L, 1));
+  const titan_scope_domain *d =
+      (const titan_scope_domain *)lua_touserdata(L, 1);
+  titan_scope_dead_acquire();
+  titan_scope_dead[titan_scope_dead_next].low = (uintptr_t)d;
+  titan_scope_dead[titan_scope_dead_next].high = (uintptr_t)(d + 1);
+  titan_scope_dead_next = (titan_scope_dead_next + 1) % TITAN_SCOPE_DEAD_DOMAINS;
+  titan_scope_dead_release();
   return 0;
 }
 #endif
@@ -2863,7 +2859,12 @@ static titan_scope_domain *titan_scope_domain_open(lua_State *L) {
   titan_scope_domain *d = titan_scope_domain_peek(L);
   uint64_t id = 0;
   int attempt;
-  if (d != NULL) return d;
+  if (d != NULL) {
+#if defined(TITAN_SCOPE_CHECK_DOMAINS)
+    titan_scope_domain_seen(d);
+#endif
+    return d;
+  }
   for (attempt = 0; attempt < 4 && id == 0; attempt++) {
     if (!titan_entropy64(&id)) id = 0;
   }
@@ -2892,7 +2893,7 @@ static titan_scope_domain *titan_scope_domain_open(lua_State *L) {
   lua_pushcfunction(L, titan_scope_domain_gc);
   lua_setfield(L, -2, "__gc");
   lua_setmetatable(L, -2);
-  titan_scope_domains_add(d);
+  titan_scope_domain_seen(d);
 #endif
   lua_rawsetp(L, LUA_REGISTRYINDEX, TITAN_SCOPE_DOMAIN_KEY);
   return d;
@@ -3109,13 +3110,15 @@ int titan_scope_yield_pinned(lua_State *L, const void *tag) {
   return 0;
 }
 
-int titan_adopt_thread(lua_State *L) {
+lua_State *titan_adopt_root(lua_State *L) {
   titan_scope_domain *d = titan_scope_domain_peek(L);
   int i;
-  if (d == NULL) return 0;
-  for (i = 0; i < d->adopt_depth; i++)
-    if (d->callback[i].thread == L) return 1;
-  return 0;
+  if (d == NULL) return L;
+  /* An active callback thread at depth i adopted a publication made at a
+  ** shallower depth or on a thread that is no callback thread. */
+  for (i = d->adopt_depth - 1; i >= 0; i--)
+    if (d->callback[i].thread == L) L = d->callback[i].publisher;
+  return L;
 }
 
 /* The function of the callback thread's C frame: never called. */
@@ -3138,6 +3141,11 @@ static void titan_adopt_new_thread(lua_State *L, void *ud) {
   L->top.p--;
 }
 
+/* Fault injection for tests. Every module image shares the domain. */
+void titan_scope_test_refuse(lua_State *L, int count) {
+  titan_scope_domain_open(L)->refusals = count;
+}
+
 lua_State *titan_adopt_enter(titan_scope_token token, const void *owner,
                              int reserve, titan_adopt_frame *frame) {
   titan_scope_record *r;
@@ -3155,6 +3163,10 @@ lua_State *titan_adopt_enter(titan_scope_token token, const void *owner,
   if ((uint64_t)r->publication != token.publication_id) return NULL;
   d = r->domain;
   if (d->id != token.domain_id) return NULL;
+  if (d->refusals > 0) {
+    d->refusals--;
+    return NULL;
+  }
   /* Checks, with no mutation: a refusal leaves nothing to undo. */
   if (!titan_scope_live(d, r)) {
     titan_scope_reap(d, r);
@@ -3214,7 +3226,15 @@ lua_State *titan_adopt_enter(titan_scope_token token, const void *owner,
   cb->errorJmp = &frame->lj;
   cb->nCcalls = frame->base_nccalls;
   incnny(cb);
+  /* The callback runs under the publishing thread's debug hook, as code
+  ** running on that thread would. */
+  cb->hook = r->L->hook;
+  cb->hookmask = r->L->hookmask;
+  cb->basehookcount = r->L->basehookcount;
+  cb->hookcount = cb->basehookcount;
+  cb->allowhook = r->L->allowhook;
   d->callback[frame->depth].key = (uintptr_t)frame;
+  d->callback[frame->depth].publisher = r->L;
   d->adopt_depth++;
   return cb;
 }
@@ -3228,6 +3248,7 @@ static void titan_adopt_finish(titan_adopt_frame *frame) {
   cb->nCcalls = frame->saved_nccalls;
   cb->allowhook = frame->saved_allowhook;
   frame->domain->callback[frame->depth].key = 0;
+  frame->domain->callback[frame->depth].publisher = NULL;
   frame->domain->adopt_depth--;
 }
 

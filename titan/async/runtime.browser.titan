@@ -41,6 +41,17 @@ local function cancel_request(request: Request)
   request:cancel()
 end
 
+-- Browser registrations settle through their own host requests.
+local function begin_registration(_: Wait)
+end
+
+local function end_registration()
+end
+
+local function new_native_hook(_: Wait): value
+  return nil
+end
+
 -- lua_close runs every finalizer, latest registration first: the Task
 -- coroutines were already unwound. A Runtime still active here (its Tasks
 -- never finished, or its driver raised) retires every Task without resuming

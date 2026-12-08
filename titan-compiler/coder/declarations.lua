@@ -1176,11 +1176,12 @@ end
 -- before its setjmp; after a jump it reads nothing but the frame, which
 -- titan_adopt_enter filled in before the setjmp.
 function coder._code_adopt_functions(tlcontext, fnode)
-    local chunks = {}
+    local chunks, sigs = {}, {}
     local modname = tlcontext.module
     for _, helper in ipairs(fnode._adopt_helpers or {}) do
         local adopt = helper._adopt
         codefuncdec(tlcontext, helper)
+        sigs[#sigs + 1] = helper._sig
         chunks[#chunks + 1] = helper._body
         local hname = coder._adopt_helper_name(modname, adopt)
         local iname = coder._adopt_invoker_name(modname, adopt)
@@ -1206,8 +1207,11 @@ function coder._code_adopt_functions(tlcontext, fnode)
             call = hname .. "(" .. table.concat(args, ", ") .. ");"
             done = "return;"
         end
+        local signature = cfunctiondecl(rettype, iname,
+            table.concat(params, ", "), false)
+        sigs[#sigs + 1] = "TITAN_SOURCE_LOCAL TITAN_NOINLINE " .. signature .. ";"
         chunks[#chunks + 1] = definitionline(fnode.loc) .. render([[
-            static TITAN_NOINLINE $SIGNATURE {
+            TITAN_SOURCE_LOCAL TITAN_NOINLINE $SIGNATURE {
                 titan_adopt_frame _frame;
                 lua_State *_cb = titan_adopt_enter(_tok, $ANCHOR,
                     $RESERVE, &_frame);
@@ -1225,8 +1229,7 @@ function coder._code_adopt_functions(tlcontext, fnode)
                 $NONE
             }
         ]], {
-            SIGNATURE = cfunctiondecl(rettype, iname,
-                table.concat(params, ", "), false),
+            SIGNATURE = signature,
             ANCHOR = coder._scope_anchor(tlcontext),
             RESERVE = "LUA_MINSTACK + " .. c_integer_literal(helper._nslots or 0),
             NONE = none,
@@ -1234,7 +1237,7 @@ function coder._code_adopt_functions(tlcontext, fnode)
             DONE = done,
         })
     end
-    return chunks
+    return chunks, sigs
 end
 
 function coder._foreign_raw_stat(ctx, node)

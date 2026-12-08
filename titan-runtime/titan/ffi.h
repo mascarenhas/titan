@@ -336,8 +336,14 @@ TITAN_RUNTIME_FUNC void titan_scope_enable_switch(lua_State *L,
 ** adoption: the running coroutine or any resumer up to the tag's handler.
 ** Never raises. */
 TITAN_RUNTIME_FUNC int titan_scope_yield_pinned(lua_State *L, const void *tag);
-/* True iff L is a callback thread of an active adoption. Never raises. */
-TITAN_RUNTIME_FUNC int titan_adopt_thread(lua_State *L);
+/* The thread whose publication L runs under: L itself unless L is the
+** callback thread of an active adoption, then (transitively) the publishing
+** thread. Never raises. */
+TITAN_RUNTIME_FUNC lua_State *titan_adopt_root(lua_State *L);
+/* Fault injection for tests: the next `count` adoptions of a live token of
+** L's state are refused. Raises like a publication if the state's domain
+** cannot be opened. */
+TITAN_RUNTIME_FUNC void titan_scope_test_refuse(lua_State *L, int count);
 
 /* A synchronous C callback on the browser target runs below a JavaScript frame
 ** that cannot suspend, so coroutine and async code must not switch stacks

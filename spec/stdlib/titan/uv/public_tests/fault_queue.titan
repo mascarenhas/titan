@@ -1,0 +1,96 @@
+-- The fault queue: a libuv completion or event whose delivery did not
+-- complete waits in raw C for the sweep of the call driving the loop. Its
+-- owner stays rooted until its last node leaves the queue, and an owner's
+-- nodes keep libuv's order without displacing each other.
+foreign import "titan/ffi.h"
+
+local foreign function refuse_native(state: *lua_State, count: int)
+  ffi.titan_scope_test_refuse(state, count)
+end
+
+local foreign function adopt_root(state: *lua_State): *lua_State
+  return ffi.titan_adopt_root(state)
+end
+
+local function refuse_adoptions(count: integer)
+  refuse_native(L, count as foreign int)
+end
+
+local function close_raising(loop: uv.loop_t, tracker: {value: value})
+  const owner = uv.timer_t()
+  success(uv.timer_init(loop, owner))
+  tracker["owner"] = owner
+  uv.close(owner:as_handle_t(), function (_: uv.handle_t)
+    raise "close callback failed"
+  end)
+end
+
+function test_undelivered_close_keeps_its_owner_until_the_sweep(_context: test.Context)
+  const loop = new_loop()
+  const tracker: {value: value} = {}
+  gc.weak(tracker)
+  local retained_at_collection = false
+  -- libuv runs closing handles last-closed first: the raising close runs
+  -- first, then this one collects before the sweep.
+  const collector = uv.timer_t()
+  success(uv.timer_init(loop, collector))
+  uv.close(collector:as_handle_t(), function (_: uv.handle_t)
+    collect()
+    retained_at_collection = tracker["owner"] ~= nil
+  end)
+  close_raising(loop, tracker)
+  expect_error(function () uv.run(loop) end, "close callback failed")
+  test.assert(retained_at_collection,
+              "an owner whose close callback failed was collected before the sweep")
+  collect()
+  test.assert(tracker["owner"] == nil, "a swept owner stayed rooted")
+  finish_loop(loop)
+end
+
+function test_refused_tick_is_redelivered_once(_context: test.Context)
+  const loop = new_loop()
+  const timer = uv.timer_t()
+  success(uv.timer_init(loop, timer))
+  local ticks = 0
+  success(uv.timer_start(timer, function (owner: uv.timer_t)
+    ticks = ticks + 1
+    uv.close(owner:as_handle_t())
+  end, 0, 0))
+  refuse_adoptions(1)
+  success(uv.run(loop))
+  test.assert(ticks == 1, "a refused tick was delivered " .. ticks .. " times")
+  finish_loop(loop)
+end
+
+function test_queued_exit_and_close_of_one_process_are_both_delivered(_context: test.Context)
+  if common.is_windows() then test.skip("capability: POSIX shell child") end
+  const loop = new_loop()
+  const process = uv.process_t()
+  const watcher = uv.check_t()
+  success(uv.check_init(loop, watcher))
+  local order = ""
+  const options = uv.process_options_t("/bin/sh", {"sh", "-c", "exit 7"})
+  options.exit_cb = function (_: uv.process_t, status: integer, _signal: integer)
+    order = order .. "exit " .. status .. ";"
+  end
+  success(uv.spawn(loop, process, options))
+  -- The check phase follows the poll phase that reported the exit in the
+  -- same iteration, and the close callback runs in that iteration too.
+  -- While the child runs, each check arms one refusal for the next
+  -- adoption: the exit's, or the next check's, which is then redelivered.
+  success(uv.check_start(watcher, function (handle: uv.check_t)
+    const child = process:as_handle_t()
+    if uv.is_active(child) then
+      refuse_adoptions(1)
+    elseif not uv.is_closing(child) then
+      order = order .. "check;"
+      uv.close(child, function (_: uv.handle_t) order = order .. "close;" end)
+      uv.close(handle:as_handle_t())
+    end
+  end))
+  refuse_adoptions(1)
+  while uv.loop_alive(loop) do uv.run(loop) end
+  refuse_adoptions(0)
+  test.assert(order == "check;exit 7;close;", "process deliveries were: " .. order)
+  finish_loop(loop)
+end
