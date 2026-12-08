@@ -171,7 +171,9 @@ compiler spec/coder/flexible_returns_finally_spec.lua 2.879 8.924 9.657
 compiler spec/coder/flexible_returns_spec.lua 7.073 18.873 22.844
 compiler spec/coder/folder_modules_spec.lua 7.504 12.203 131.172
 compiler spec/coder/for_in_spec.lua 5.981 9.721 39.375
+compiler spec/coder/foreign_const_return_spec.lua 1.000
 compiler spec/coder/foreign_functions_spec.lua 7.726 42.897 56.547
+compiler spec/coder/foreign_scope_callback_spec.lua 1.000
 stdlib spec/coder/gc_keep_alive_spec.lua 1.000
 compiler spec/coder/generics_spec.lua 10.497 31.540 47.672
 compiler spec/coder/grammar_semantics_spec.lua 3.993 25.896 10.718

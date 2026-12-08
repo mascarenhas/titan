@@ -344,6 +344,11 @@ TITAN_RUNTIME_FUNC lua_State *titan_adopt_root(lua_State *L);
 ** L's state are refused. Raises like a publication if the state's domain
 ** cannot be opened. */
 TITAN_RUNTIME_FUNC void titan_scope_test_refuse(lua_State *L, int count);
+/* Fault injection for tests: the next `count` deliveries of a native
+** completion that consult titan_scope_test_take_fault fault right after
+** consuming it. Never raises once the domain exists. */
+TITAN_RUNTIME_FUNC void titan_scope_test_fault(lua_State *L, int count);
+TITAN_RUNTIME_FUNC int titan_scope_test_take_fault(lua_State *L);
 
 /* A synchronous C callback on the browser target runs below a JavaScript frame
 ** that cannot suspend, so coroutine and async code must not switch stacks

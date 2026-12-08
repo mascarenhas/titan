@@ -2728,6 +2728,7 @@ typedef struct titan_scope_domain {
   int live;                          /* records with publication != 0 */
   int adopt_depth;                   /* active adoptions */
   int refusals;                      /* fault injection: adoptions to refuse */
+  int faults;                        /* fault injection: deliveries to fault */
   Udata *self;
   Udata *guard;                      /* the one to-be-closed guard object */
   TString *coroutine_key;            /* interned "Titan module titan.coroutine" */
@@ -3144,6 +3145,17 @@ static void titan_adopt_new_thread(lua_State *L, void *ud) {
 /* Fault injection for tests. Every module image shares the domain. */
 void titan_scope_test_refuse(lua_State *L, int count) {
   titan_scope_domain_open(L)->refusals = count;
+}
+
+void titan_scope_test_fault(lua_State *L, int count) {
+  titan_scope_domain_open(L)->faults = count;
+}
+
+int titan_scope_test_take_fault(lua_State *L) {
+  titan_scope_domain *d = titan_scope_domain_peek(L);
+  if (d == NULL || d->faults <= 0) return 0;
+  d->faults--;
+  return 1;
 }
 
 lua_State *titan_adopt_enter(titan_scope_token token, const void *owner,

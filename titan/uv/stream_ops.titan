@@ -235,6 +235,7 @@ function write2(req: write_t, stream: stream_t, buffers: {buf_t},
   req.native_buffers = native
   req.callback = callback
   ffi.uv_req_set_data(req.native as foreign *uv_req_t, req as foreign *void)
+  register(req.binding, req.nodes, ffi.TITAN_UV_SLOT_TERMINAL)
   case stream
   when pipe(owner) then owner.eligibility.available = 0
   else
@@ -289,6 +290,7 @@ function write_string(req: write_t, stream: stream_t, data: string,
   req.string_data = data
   req.callback = callback
   ffi.uv_req_set_data(req.native as foreign *uv_req_t, req as foreign *void)
+  register(req.binding, req.nodes, ffi.TITAN_UV_SLOT_TERMINAL)
   case stream
   when pipe(owner) then owner.eligibility.available = 0
   else
@@ -357,6 +359,7 @@ function shutdown(req: shutdown_t, stream: stream_t, callback: shutdown_cb?): in
   req.stream = stream
   req.callback = callback
   ffi.uv_req_set_data(req.native as foreign *uv_req_t, req as foreign *void)
+  register(req.binding, req.nodes, ffi.TITAN_UV_SLOT_TERMINAL)
   case stream
   when pipe(owner) then owner.eligibility.available = 0
   else

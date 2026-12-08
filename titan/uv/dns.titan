@@ -1,8 +1,3 @@
-foreign type GetaddrinfoEntry = function (
-    *lua_State, *Udata, *CClosure, *Udata, *Udata, lua_Integer, *addrinfo): void
-foreign type GetnameinfoEntry = function (
-    *lua_State, *Udata, *CClosure, *Udata, *Udata, lua_Integer,
-    const *char, const *char): void
 
 -- These external socket domains are integer-valued system macros, not libuv
 -- enums. Flags remain combinable integers. Initializers merge into root do.
@@ -167,49 +162,78 @@ record getaddrinfo_t
   local result: addrinfo_result_t?
   local result_status: integer
   local callback: (function (getaddrinfo_t, integer, addrinfo_result_t?): ())?
-  local handler: function (getaddrinfo_t, loop_t, integer, foreign *addrinfo): ()
+  local nodes: foreign titan_uv_owner_nodes
+  local binding: binding_t
+  local abandoned: boolean
   local userdata: value
 end
 
-local function getaddrinfo_deliver(owner: getaddrinfo_t, loop: loop_t,
-                                   status: integer, native: foreign *addrinfo)
-  -- Commit the independently owned native allocation before anything can raise.
-  -- It remains reachable from request:addrinfo() even if copying fails.
-  const result = owner.result as addrinfo_result_t
-  result.native = native
-  owner.result_status = status
-  loop.requests[owner] = nil
-  owner.pending = false
-  const callback? = owner.callback
-  owner.callback = nil
-  local output: addrinfo_result_t? = nil
-  if status == 0 then
-    output = result
-    result:entries()
+
+local foreign function getaddrinfo_dispatch(control: *titan_uv_loop_control,
+    node: *titan_uv_node): int
+  local raw = node.home.owner as *Udata
+  local loop_raw = control.owner as *Udata
+  local registration = node.registration
+  local status = node.status
+  local native = node.payload as *addrinfo
+  local committed: int = 0
+  local delivered: int = 0
+  local started: int = 0
+  in control.active_token do
+    started = 1
+    const holder: value = raw
+    const loop_holder: value = loop_raw
+    const owner = holder as getaddrinfo_t
+    const loop = loop_holder as loop_t
+    const result = owner.result as addrinfo_result_t
+    if owner.abandoned then
+      consume(owner.binding, ffi.TITAN_UV_SLOT_TERMINAL, registration)
+      owner.nodes.released = 1
+      result.released = true
+      owner.result_status = status as integer
+      owner.pending = false
+      owner.callback = nil
+      committed = 1
+      ffi.uv_freeaddrinfo(native)
+    else
+      -- (1) The independently owned list is stored first, nonallocating and
+      -- idempotent, so request:addrinfo() reaches it even if copying fails;
+      -- then every allocation the user call needs.
+      result.native = native
+      local output: addrinfo_result_t? = nil
+      if status == 0 then
+        output = result
+        result:entries()
+      end
+      -- (2) Retirement: stores only.
+      consume(owner.binding, ffi.TITAN_UV_SLOT_TERMINAL, registration)
+      owner.nodes.released = 1
+      owner.result_status = status as integer
+      owner.pending = false
+      const callback? = owner.callback
+      owner.callback = nil
+      committed = 1
+      -- (3) The user call.
+      if callback ~= nil then callback(owner, status as integer, output) end
+    end
+    delivered = 1
+    finish_request(loop, holder, owner.nodes, owner.loop == loop)
+  catch
+    const failed: value = loop_raw
+    dispatch_failed(failed, error, traceback)
+  else
+    if started ~= 0 then control.aborts = control.aborts + 1 end
   end
-  if callback ~= nil then callback(owner, status, output) end
-catch
-  if loop.failure_count == 0 then
-    loop.failure_error = error
-    loop.failure_trace = traceback
-  end
-  loop.failure_count = loop.failure_count + 1
-  ffi.uv_stop(loop.native)
+  return ffi.titan_uv_outcome(committed, delivered)
 end
 
 local foreign function getaddrinfo_callback(native: *uv_getaddrinfo_t,
-                                       status: int, result: *addrinfo)
-  local owner = ffi.uv_req_get_data(native as *uv_req_t) as *Udata
-  local loop = ffi.titan_uv_control(native.loop).owner as *Udata
-  local L = ffi.titan_record_field(loop, "loop_t", "state")
-  local handler = ffi.lmacro_clCvalue(
-      ffi.titan_record_field(owner, "getaddrinfo_t", "handler"))
-  local module = ffi.lmacro_uvalue(handler.upvalue[0])
-  local entry = ffi.lmacro_pvalue(handler.upvalue[2]) as GetaddrinfoEntry
-  local top = ffi.lua_gettop(L)
-  ffi.titan_uv_push_owner(L, owner)
-  entry(L, module, handler, owner, loop, status as lua_Integer, result)
-  ffi.lua_settop(L, top)
+                                            status: int, result: *addrinfo)
+  local raw = ffi.uv_req_get_data(native as *uv_req_t)
+  ffi.titan_uv_deliver(native.loop,
+      ffi.titan_record_field(raw as *Udata, "getaddrinfo_t", "nodes"), raw,
+      ffi.TITAN_UV_SLOT_TERMINAL, getaddrinfo_dispatch, 0, status, 0, 0,
+      result as *void)
 end
 
 --- Allocate a fresh request owner without submitting work.
@@ -217,9 +241,11 @@ end
 -- @usage uv/supplemental.md#getaddrinfo_tnew
 function getaddrinfo_t.new(): getaddrinfo_t
   local native = foreign uv_getaddrinfo_t.new()
+  local nodes = foreign titan_uv_owner_nodes.new()
   return { native = native, loop = nil, pending = false, result = nil,
-           result_status = 0, callback = nil, handler = getaddrinfo_deliver,
-           userdata = nil }
+           result_status = 0, callback = nil,
+           nodes = nodes, binding = new_binding(),
+           abandoned = false, userdata = nil }
 end
 
 --- Return a tagged view of the same concrete owner.
@@ -295,6 +321,10 @@ function getaddrinfo(loop: loop_t, request: getaddrinfo_t,
   end
   request.result = result
   request.result_status = 0
+  request.abandoned = false
+  if callback ~= nil then
+    register(request.binding, request.nodes, ffi.TITAN_UV_SLOT_TERMINAL)
+  end
   const previous_loop? = request.loop
   request.loop = loop
   request.callback = callback
@@ -329,48 +359,75 @@ record getnameinfo_t
   local result_status: integer
   local completed: boolean
   local callback: (function (getnameinfo_t, integer, string?, string?): ())?
-  local handler: function (getnameinfo_t, loop_t, integer,
-                           foreign const *char, foreign const *char): ()
+  local nodes: foreign titan_uv_owner_nodes
+  local binding: binding_t
+  local abandoned: boolean
   local userdata: value
 end
 
-local function getnameinfo_deliver(owner: getnameinfo_t, loop: loop_t,
-    status: integer, hostname: foreign const *char, service: foreign const *char)
-  loop.requests[owner] = nil
-  owner.pending = false
-  owner.completed = true
-  owner.result_status = status
-  const callback? = owner.callback
-  owner.callback = nil
-  -- Copy both request-borrowed strings before user code may reuse request.
-  local copied_host: string? = nil
-  local copied_service: string? = nil
-  if hostname ~= nil then copied_host = hostname as string end
-  if service ~= nil then copied_service = service as string end
-  if callback ~= nil then callback(owner, status, copied_host, copied_service) end
-catch
-  if loop.failure_count == 0 then
-    loop.failure_error = error
-    loop.failure_trace = traceback
+
+local foreign function getnameinfo_dispatch(control: *titan_uv_loop_control,
+    node: *titan_uv_node): int
+  local raw = node.home.owner as *Udata
+  local loop_raw = control.owner as *Udata
+  local registration = node.registration
+  local status = node.status
+  local committed: int = 0
+  local delivered: int = 0
+  local started: int = 0
+  in control.active_token do
+    started = 1
+    const holder: value = raw
+    const loop_holder: value = loop_raw
+    const owner = holder as getnameinfo_t
+    const loop = loop_holder as loop_t
+    if owner.abandoned then
+      consume(owner.binding, ffi.TITAN_UV_SLOT_TERMINAL, registration)
+      owner.nodes.released = 1
+      owner.result_status = status as integer
+      owner.pending = false
+      owner.callback = nil
+      committed = 1
+    else
+      -- (1) Copy both request-owned strings before user code may reuse the
+      -- request: libuv reports them only on success.
+      local copied_host: string? = nil
+      local copied_service: string? = nil
+      if status == 0 then
+        copied_host = (owner.native.host as foreign *char) as string
+        copied_service = (owner.native.service as foreign *char) as string
+      end
+      -- (2) Retirement: stores only.
+      consume(owner.binding, ffi.TITAN_UV_SLOT_TERMINAL, registration)
+      owner.nodes.released = 1
+      owner.pending = false
+      owner.completed = true
+      owner.result_status = status as integer
+      const callback? = owner.callback
+      owner.callback = nil
+      committed = 1
+      -- (3) The user call.
+      if callback ~= nil then
+        callback(owner, status as integer, copied_host, copied_service)
+      end
+    end
+    delivered = 1
+    finish_request(loop, holder, owner.nodes, owner.loop == loop)
+  catch
+    const failed: value = loop_raw
+    dispatch_failed(failed, error, traceback)
+  else
+    if started ~= 0 then control.aborts = control.aborts + 1 end
   end
-  loop.failure_count = loop.failure_count + 1
-  ffi.uv_stop(loop.native)
+  return ffi.titan_uv_outcome(committed, delivered)
 end
 
 local foreign function getnameinfo_callback(native: *uv_getnameinfo_t, status: int,
     hostname: const *char, service: const *char)
-  local owner = ffi.uv_req_get_data(native as *uv_req_t) as *Udata
-  local loop = ffi.titan_uv_control(native.loop).owner as *Udata
-  local L = ffi.titan_record_field(loop, "loop_t", "state")
-  local handler = ffi.lmacro_clCvalue(
-      ffi.titan_record_field(owner, "getnameinfo_t", "handler"))
-  local module = ffi.lmacro_uvalue(handler.upvalue[0])
-  local entry = ffi.lmacro_pvalue(handler.upvalue[2]) as GetnameinfoEntry
-  local top = ffi.lua_gettop(L)
-  ffi.titan_uv_push_owner(L, owner)
-  entry(L, module, handler, owner, loop, status as lua_Integer,
-        hostname, service)
-  ffi.lua_settop(L, top)
+  local raw = ffi.uv_req_get_data(native as *uv_req_t)
+  ffi.titan_uv_deliver(native.loop,
+      ffi.titan_record_field(raw as *Udata, "getnameinfo_t", "nodes"), raw,
+      ffi.TITAN_UV_SLOT_TERMINAL, getnameinfo_dispatch, 0, status, 0, 0, nil)
 end
 
 --- Allocate a fresh request owner without submitting work.
@@ -378,9 +435,11 @@ end
 -- @usage uv/supplemental.md#getnameinfo_tnew
 function getnameinfo_t.new(): getnameinfo_t
   local native = foreign uv_getnameinfo_t.new()
+  local nodes = foreign titan_uv_owner_nodes.new()
   return { native = native, loop = nil, pending = false, result_status = 0,
-           completed = false, callback = nil, handler = getnameinfo_deliver,
-           userdata = nil }
+           completed = false, callback = nil,
+           nodes = nodes, binding = new_binding(),
+           abandoned = false, userdata = nil }
 end
 
 --- Return a tagged view of the same concrete owner.
@@ -436,6 +495,10 @@ function getnameinfo(loop: loop_t, request: getnameinfo_t,
   request.callback = callback
   request.pending = callback ~= nil
   request.completed = false
+  request.abandoned = false
+  if callback ~= nil then
+    register(request.binding, request.nodes, ffi.TITAN_UV_SLOT_TERMINAL)
+  end
   ffi.uv_req_set_data(request.native as foreign *uv_req_t,
                       request as foreign *void)
   const status = ffi.uv_getnameinfo(loop.native, request.native,

@@ -1,7 +1,4 @@
 -- UDP contributor. Shared foundation changes are in integration.patch only.
-foreign type UDPAllocEntry = function (*lua_State, *Udata, *CClosure, *Udata, *Udata, size_t, *uv_buf_t): void
-foreign type UDPRecvEntry = function (*lua_State, *Udata, *CClosure, *Udata, *Udata, ssize_t, const *uv_buf_t, const *sockaddr, unsigned int): void
-foreign type UDPSendEntry = function (*lua_State, *Udata, *CClosure, *Udata, *Udata, int): void
 
 --- Tagged membership values for native operations.
 -- @field LEAVE_GROUP Leave group variant.
@@ -54,9 +51,7 @@ record udp_t
   local recv_callback: (function (udp_t, integer, buf_t?, sockaddr_t?, integer): ())?
   local close_callback: (function (handle_t): ())?
   local recv_buffer: buf_t?
-  local const alloc_handler: function (udp_t, loop_t, foreign size_t, foreign *uv_buf_t): ()
-  local const recv_handler: function (udp_t, loop_t, foreign ssize_t, foreign const *uv_buf_t, foreign const *sockaddr, foreign unsigned int): ()
-  local const close_handler: function (udp_t, loop_t): ()
+  local nodes: foreign titan_uv_owner_nodes
   local userdata: value
 end
 
@@ -70,7 +65,8 @@ record udp_send_t
   local buffers: {buf_t}?
   local native_buffers: (owned uv_buf_t[])?
   local callback: (function (udp_send_t, integer): ())?
-  local const handler: function (udp_send_t, loop_t, foreign int): ()
+  local nodes: foreign titan_uv_owner_nodes
+  local binding: binding_t
   local userdata: value
 end
 
@@ -121,7 +117,7 @@ catch
 end
 
 local function udp_closed(owner: udp_t, loop: loop_t)
-  loop.handles[owner] = nil
+  owner.nodes.released = 1
   owner.phase = HANDLE_RETIRED
   -- Keep the original loop observable through close; init replaces it.
   const callback? = owner.close_callback
@@ -139,80 +135,170 @@ catch
   ffi.uv_stop(loop.native)
 end
 
-local function udp_sent(owner: udp_send_t, loop: loop_t, status: foreign int)
-  loop.requests[owner] = nil
-  owner.pending = false
-  owner.loop = nil
-  -- Keep the old buffer closure through actual callback return, independent
-  -- of the new fields installed if user code resubmits this same request.
-  const retained? = owner.buffers
-  const native? = owner.native_buffers
-  const callback? = owner.callback
-  owner.buffers = nil
-  owner.native_buffers = nil
-  owner.callback = nil
-  if callback ~= nil then callback(owner, status as integer) end
-  gc.keep_alive(retained)
-  gc.keep_alive(native)
-catch
-  if loop.failure_count == 0 then
-    loop.failure_error = error
-    loop.failure_trace = traceback
+
+local foreign function udp_alloc_callback(native: *uv_handle_t, suggested: size_t, output: *uv_buf_t)
+  output.base = nil
+  output.len = 0
+  local base = native
+  local raw = ffi.uv_handle_get_data(base) as *Udata
+  -- An owner with queued deliveries reads nothing more until they are
+  -- delivered: libuv then reports UV_ENOBUFS, which queues behind them.
+  if ffi.titan_record_field(raw, "udp_t", "nodes").queued ~= 0 then return end
+  local control = ffi.titan_uv_control(ffi.uv_handle_get_loop(base))
+  local loop_raw = control.owner as *Udata
+  local started: int = 0
+  in control.active_token do
+    started = 1
+    const holder: value = raw
+    const loop_holder: value = loop_raw
+    udp_allocate(holder as udp_t, loop_holder as loop_t, suggested, output)
+  catch
+    const failed: value = loop_raw
+    dispatch_failed(failed, error, traceback)
+    ffi.uv_stop(ffi.uv_handle_get_loop(base))
+  else
+    if started ~= 0 then
+      control.aborts = control.aborts + 1
+      ffi.uv_stop(ffi.uv_handle_get_loop(base))
+    end
   end
-  loop.failure_count = loop.failure_count + 1
-  ffi.uv_stop(loop.native)
 end
 
-local foreign function udp_alloc_callback(base: *uv_handle_t, suggested: size_t, output: *uv_buf_t)
-  local owner = ffi.uv_handle_get_data(base) as *Udata
-  local loop = ffi.titan_uv_control(ffi.uv_handle_get_loop(base)).owner as *Udata
-  local L = ffi.titan_record_field(loop, "loop_t", "state")
-  local handler = ffi.lmacro_clCvalue(ffi.titan_record_field(owner, "udp_t", "alloc_handler"))
-  local module = ffi.lmacro_uvalue(handler.upvalue[0])
-  local entry = ffi.lmacro_pvalue(handler.upvalue[2]) as UDPAllocEntry
-  local top = ffi.lua_gettop(L)
-  ffi.titan_uv_push_owner(L, owner)
-  entry(L, module, handler, owner, loop, suggested, output)
-  ffi.lua_settop(L, top)
+local foreign function udp_recv_dispatch(control: *titan_uv_loop_control,
+    node: *titan_uv_node): int
+  local raw = node.home.owner as *Udata
+  local loop_raw = control.owner as *Udata
+  local registration = node.registration
+  local nread = node.wide
+  local flags = node.extra
+  local buffer: const *uv_buf_t = nil
+  local address: const *sockaddr = nil
+  if node.payload ~= nil then
+    buffer = node.home.transient_a as const *uv_buf_t
+    address = node.home.transient_b as const *sockaddr
+  end
+  local committed: int = 0
+  local delivered: int = 0
+  local started: int = 0
+  in control.active_token do
+    started = 1
+    const holder: value = raw
+    const loop_holder: value = loop_raw
+    const owner = holder as udp_t
+    const loop = loop_holder as loop_t
+    committed = 1
+    -- A stopped, restarted or closing handle no longer wants a queued event.
+    if registration == owner.nodes.registration[ffi.TITAN_UV_SLOT_EVENT]
+        and ffi.uv_is_closing(owner.native as foreign *uv_handle_t) == 0 then
+      udp_receive(owner, loop, nread as foreign ssize_t, buffer, address, flags as foreign unsigned int)
+    end
+    delivered = 1
+  catch
+    const failed: value = loop_raw
+    dispatch_failed(failed, error, traceback)
+  else
+    if started ~= 0 then control.aborts = control.aborts + 1 end
+  end
+  return ffi.titan_uv_outcome(committed, delivered)
 end
 
-local foreign function udp_recv_callback(native: *uv_udp_t, nread: ssize_t, buffer: const *uv_buf_t, address: const *sockaddr, flags: unsigned int)
-  local owner = ffi.uv_handle_get_data(native as *uv_handle_t) as *Udata
-  local loop = ffi.titan_uv_control(ffi.uv_handle_get_loop(native as *uv_handle_t)).owner as *Udata
-  local L = ffi.titan_record_field(loop, "loop_t", "state")
-  local handler = ffi.lmacro_clCvalue(ffi.titan_record_field(owner, "udp_t", "recv_handler"))
-  local module = ffi.lmacro_uvalue(handler.upvalue[0])
-  local entry = ffi.lmacro_pvalue(handler.upvalue[2]) as UDPRecvEntry
-  local top = ffi.lua_gettop(L)
-  ffi.titan_uv_push_owner(L, owner)
-  entry(L, module, handler, owner, loop, nread, buffer, address, flags)
-  ffi.lua_settop(L, top)
+local foreign function udp_recv_callback(native: *uv_udp_t, nread: ssize_t,
+    buffer: const *uv_buf_t, address: const *sockaddr, flags: unsigned int)
+  local base = native as *uv_handle_t
+  local raw = ffi.uv_handle_get_data(base)
+  local nodes = ffi.titan_record_field(raw as *Udata, "udp_t", "nodes")
+  nodes.transient_a = buffer as const *void
+  nodes.transient_b = address as const *void
+  if ffi.titan_uv_deliver(ffi.uv_handle_get_loop(base), nodes, raw,
+      ffi.TITAN_UV_SLOT_EVENT, udp_recv_dispatch, 0, 0, flags as int,
+      nread as int64_t, raw) == ffi.TITAN_UV_RETRY then
+    ffi.uv_udp_recv_stop(native)
+    ffi.titan_uv_cancel_payload(nodes, ffi.TITAN_UV_SLOT_EVENT)
+  end
 end
 
-local foreign function udp_close_callback(base: *uv_handle_t)
-  local owner = ffi.uv_handle_get_data(base) as *Udata
-  local loop = ffi.titan_uv_control(ffi.uv_handle_get_loop(base)).owner as *Udata
-  local L = ffi.titan_record_field(loop, "loop_t", "state")
-  local handler = ffi.lmacro_clCvalue(ffi.titan_record_field(owner, "udp_t", "close_handler"))
-  local module = ffi.lmacro_uvalue(handler.upvalue[0])
-  local entry = ffi.lmacro_pvalue(handler.upvalue[2]) as CallbackEntry
-  local top = ffi.lua_gettop(L)
-  ffi.titan_uv_push_owner(L, owner)
-  entry(L, module, handler, owner, loop)
-  ffi.lua_settop(L, top)
+local foreign function udp_close_dispatch(control: *titan_uv_loop_control,
+    node: *titan_uv_node): int
+  local raw = node.home.owner as *Udata
+  local loop_raw = control.owner as *Udata
+  local registration = node.registration
+  local committed: int = 0
+  local delivered: int = 0
+  local started: int = 0
+  in control.active_token do
+    started = 1
+    const holder: value = raw
+    const loop_holder: value = loop_raw
+    const owner = holder as udp_t
+    const loop = loop_holder as loop_t
+    committed = 1
+    udp_closed(owner, loop)
+    delivered = 1
+    finish_root(loop, holder, owner.nodes)
+  catch
+    const failed: value = loop_raw
+    dispatch_failed(failed, error, traceback)
+  else
+    if started ~= 0 then control.aborts = control.aborts + 1 end
+  end
+  return ffi.titan_uv_outcome(committed, delivered)
+end
+
+local foreign function udp_close_callback(native: *uv_handle_t)
+  local base = native
+  local raw = ffi.uv_handle_get_data(base)
+  ffi.titan_uv_deliver(ffi.uv_handle_get_loop(base),
+      ffi.titan_record_field(raw as *Udata, "udp_t", "nodes"), raw,
+      ffi.TITAN_UV_SLOT_CLOSE, udp_close_dispatch, 0, 0, 0, 0, nil)
+end
+
+local foreign function udp_send_dispatch(control: *titan_uv_loop_control,
+    node: *titan_uv_node): int
+  local raw = node.home.owner as *Udata
+  local loop_raw = control.owner as *Udata
+  local registration = node.registration
+  local status = node.status
+  local committed: int = 0
+  local delivered: int = 0
+  local started: int = 0
+  in control.active_token do
+    started = 1
+    const holder: value = raw
+    const loop_holder: value = loop_raw
+    const owner = holder as udp_send_t
+    const loop = loop_holder as loop_t
+    consume(owner.binding, ffi.TITAN_UV_SLOT_TERMINAL, registration)
+    owner.nodes.released = 1
+    owner.pending = false
+    owner.loop = nil
+    -- Keep the old buffer closure through actual callback return, independent
+    -- of the new fields installed if user code resubmits this same request.
+    const retained? = owner.buffers
+    const native? = owner.native_buffers
+    const callback? = owner.callback
+    owner.buffers = nil
+    owner.native_buffers = nil
+    owner.callback = nil
+    committed = 1
+    if callback ~= nil then callback(owner, status as integer) end
+    gc.keep_alive(retained)
+    gc.keep_alive(native)
+    delivered = 1
+    finish_request(loop, holder, owner.nodes, owner.loop == loop)
+  catch
+    const failed: value = loop_raw
+    dispatch_failed(failed, error, traceback)
+  else
+    if started ~= 0 then control.aborts = control.aborts + 1 end
+  end
+  return ffi.titan_uv_outcome(committed, delivered)
 end
 
 local foreign function udp_send_callback(native: *uv_udp_send_t, status: int)
-  local owner = ffi.uv_req_get_data(native as *uv_req_t) as *Udata
-  local loop = ffi.titan_uv_control(ffi.uv_handle_get_loop(native.handle as *uv_handle_t)).owner as *Udata
-  local L = ffi.titan_record_field(loop, "loop_t", "state")
-  local handler = ffi.lmacro_clCvalue(ffi.titan_record_field(owner, "udp_send_t", "handler"))
-  local module = ffi.lmacro_uvalue(handler.upvalue[0])
-  local entry = ffi.lmacro_pvalue(handler.upvalue[2]) as UDPSendEntry
-  local top = ffi.lua_gettop(L)
-  ffi.titan_uv_push_owner(L, owner)
-  entry(L, module, handler, owner, loop, status)
-  ffi.lua_settop(L, top)
+  local raw = ffi.uv_req_get_data(native as *uv_req_t)
+  ffi.titan_uv_deliver(ffi.uv_handle_get_loop(native.handle as *uv_handle_t),
+      ffi.titan_record_field(raw as *Udata, "udp_send_t", "nodes"), raw,
+      ffi.TITAN_UV_SLOT_TERMINAL, udp_send_dispatch, 0, status, 0, 0, nil)
 end
 
 --- Allocate a concrete handle owner without initializing its native lifetime.
@@ -220,10 +306,11 @@ end
 -- @usage uv/supplemental.md#udp_tnew
 function udp_t.new(): udp_t
   local native = foreign uv_udp_t.new()
+  local nodes = foreign titan_uv_owner_nodes.new()
   return {native = native, phase = HANDLE_FRESH, loop = nil,
           alloc_callback = nil, recv_callback = nil, close_callback = nil,
-          recv_buffer = nil, alloc_handler = udp_allocate,
-          recv_handler = udp_receive, close_handler = udp_closed, userdata = nil}
+          recv_buffer = nil, nodes = nodes,
+          userdata = nil}
 end
 
 --- Return a tagged view of the same concrete owner.
@@ -247,6 +334,7 @@ function udp_init_ex(loop: loop_t, handle: udp_t, flags: integer): integer
   if not loop.initialized or handle.phase == HANDLE_LIVE then return ffi.UV_EINVAL end
   const native_flags = flags as foreign unsigned int
   loop.handles[handle] = true
+  handle.nodes.released = 0
   handle.loop = loop
   const status = ffi.uv_udp_init_ex(loop.native, handle.native, native_flags) as integer
   if status < 0 then loop.handles[handle] = nil; handle.loop = nil; return status end
@@ -440,9 +528,11 @@ end
 -- @usage uv/supplemental.md#udp_send_tnew
 function udp_send_t.new(): udp_send_t
   local native = foreign uv_udp_send_t.new()
+  local nodes = foreign titan_uv_owner_nodes.new()
   return {native = native, loop = nil, pending = false, handle = nil,
           buffers = nil, native_buffers = nil, callback = nil,
-          handler = udp_sent, userdata = nil}
+          nodes = nodes, binding = new_binding(),
+          userdata = nil}
 end
 
 --- Return a tagged view of the same concrete owner.
@@ -489,6 +579,7 @@ function udp_send(request: udp_send_t, handle: udp_t, buffers: {buf_t},
   request.native_buffers = native
   request.callback = callback
   ffi.uv_req_set_data(request.native as foreign *uv_req_t, request as foreign *void)
+  register(request.binding, request.nodes, ffi.TITAN_UV_SLOT_TERMINAL)
   const result = ffi.uv_udp_send(request.native, handle.native, native_data,
       native_count, native_address, udp_send_callback) as integer
   if result < 0 then

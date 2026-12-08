@@ -49,6 +49,7 @@ function pipe_init(loop: loop_t, handle: pipe_t, ipc: integer): integer
   const native_ipc = ipc as foreign int
   const native_owner = handle as foreign *void
   loop.handles[handle] = true
+  handle.nodes.released = 0
   handle.loop = loop
   -- 1.53.0 Unix and Windows pipe_init have no rejection path.
   const status: integer = ffi.uv_pipe_init(loop.native, handle.native, native_ipc)
@@ -229,6 +230,7 @@ function tty_init(loop: loop_t, handle: tty_t, fd: integer, unused: integer): in
   const native_unused = unused as foreign int
   const native_owner = handle as foreign *void
   loop.handles[handle] = true
+  handle.nodes.released = 0
   handle.loop = loop
   -- Unix late macOS select failure removes handle_queue before returning;
   -- Windows rejects only before uv__stream_init. Neither owes a close on error.

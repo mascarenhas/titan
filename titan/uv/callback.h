@@ -48,6 +48,9 @@ struct titan_uv_owner_nodes {
   lua_Integer registration[TITAN_UV_SLOTS];
   int queued;                    /* nodes of this owner in the queue */
   int released;                  /* the owner's root waits for its last node */
+  /* Callback-lent const pointers (filename, prev/curr stat, udp buf/addr). */
+  const void *transient_a;
+  const void *transient_b;
 };
 
 struct titan_uv_loop_control {
@@ -56,14 +59,6 @@ struct titan_uv_loop_control {
   titan_uv_node *first, *last;
   int aborts;                     /* deliveries abandoned by a fault */
 };
-
-/* Callbacks not yet delivered through the fault queue root their owner on
-** the loop's state: the caller reserved one scratch slot. */
-static inline void titan_uv_push_owner(lua_State *L, Udata *owner) {
-  TValue value;
-  setuvalue(L, &value, owner);
-  lua_pushtvalue(L, value);
-}
 
 static inline titan_uv_loop_control *titan_uv_control(uv_loop_t *loop) {
   return (titan_uv_loop_control *)uv_loop_get_data(loop);
@@ -187,6 +182,20 @@ static inline int titan_uv_deliver(uv_loop_t *loop, titan_uv_owner_nodes *nodes,
   }
   uv_stop(loop);
   return outcome;
+}
+
+/* A queued event whose data libuv lends only for the callback: the caller
+** stopped its source, and the queued delivery becomes one UV_ECANCELED
+** report without data. */
+static inline void titan_uv_cancel_payload(titan_uv_owner_nodes *nodes,
+                                           int slot) {
+  titan_uv_node *node = &nodes->node[slot];
+  node->status = UV_ECANCELED;
+  node->extra = 0;
+  node->wide = UV_ECANCELED;
+  node->payload = NULL;
+  nodes->transient_a = NULL;
+  nodes->transient_b = NULL;
 }
 
 /* Redeliver the front node from a sweep. On TITAN_UV_RETRY it stays at the

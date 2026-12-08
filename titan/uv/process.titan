@@ -85,12 +85,7 @@ local foreign function process_dispatch(control: *titan_uv_loop_control,
     delivered = 1
   catch
     const failed: value = loop_raw
-    const loop = failed as loop_t
-    if loop.failure_count == 0 then
-      loop.failure_error = error
-      loop.failure_trace = traceback
-    end
-    loop.failure_count = loop.failure_count + 1
+    dispatch_failed(failed, error, traceback)
   else
     if started ~= 0 then control.aborts = control.aborts + 1 end
   end
@@ -125,12 +120,7 @@ local foreign function process_close_dispatch(control: *titan_uv_loop_control,
     if owner.nodes.released ~= 0 and owner.nodes.queued == 0 then loop.handles[owner] = nil end
   catch
     const failed: value = loop_raw
-    const loop = failed as loop_t
-    if loop.failure_count == 0 then
-      loop.failure_error = error
-      loop.failure_trace = traceback
-    end
-    loop.failure_count = loop.failure_count + 1
+    dispatch_failed(failed, error, traceback)
   else
     if started ~= 0 then control.aborts = control.aborts + 1 end
   end

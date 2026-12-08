@@ -380,6 +380,101 @@ function exercise_pump_fatal_drains_tail(out_path: value, recovery: value)
               "post-fatal verification task failed")
 end
 
+-- A write completion its loop consumed whose delivery faulted before the
+-- write was retired: the FileStdio settles that write fatally through its
+-- native binding and the queued tail still drains.
+function exercise_undelivered_write_drains_tail(out_path: value)
+  local path = out_path as string
+  local saved_stdout = ffi.titan_test_dup_fd(1)
+  test.assert(saved_stdout >= 0, "could not save stdout for undelivered write test")
+  defer ffi.titan_test_restore_fd(saved_stdout, 1)
+  test.assert(ffi.titan_test_open_file_onto_fd(path, 1, 1) == 0,
+              "could not open undelivered write output file onto stdout")
+
+  local first_error = ""
+  local second_done = false
+  local third_done = false
+  local main_task = async.run<|nil, value|>(function (): nil
+    local cells, _workers = hold_workers()
+    defer ffi.titan_test_worker_gate_release(cells as foreign *void)
+    local g1: (function (nil): ())? = nil
+    local g2: (function (nil): ())? = nil
+    local g3: (function (nil): ())? = nil
+    local w1 = async.run<|nil, value|>(function (): nil
+      async.await<|nil, nil|>(function (resolve, _reject, _fatal) g1 = resolve end)
+      do
+        system.stdout:write(strings.rep("A", 10000))
+      catch
+        first_error = strings.tostring(error)
+      end
+      return nil
+    end)
+    local w2 = async.run<|nil, value|>(function (): nil
+      async.await<|nil, nil|>(function (resolve, _reject, _fatal) g2 = resolve end)
+      do system.stdout:write("MIDDLE_AFTER_UNDELIVERED") catch end
+      second_done = true
+      return nil
+    end)
+    local w3 = async.run<|nil, value|>(function (): nil
+      async.await<|nil, nil|>(function (resolve, _reject, _fatal) g3 = resolve end)
+      do system.stdout:write("TAIL_AFTER_UNDELIVERED") catch end
+      third_done = true
+      return nil
+    end)
+    while g1 == nil or g2 == nil or g3 == nil do async.yield() end
+    async.await<|nil, nil|>(function (resolve, _reject, _fatal)
+      local r1, r2, r3 = g1, g2, g3
+      g1, g2, g3 = nil, nil, nil
+      r1(nil)
+      r2(nil)
+      r3(nil)
+      test.assert(w1:status():as_string() == "waiting" and
+                  w2:status():as_string() == "waiting" and
+                  w3:status():as_string() == "waiting",
+                  "undelivered-write writers did not park")
+      resolve(nil)
+    end)
+    -- The next fs completion is consumed, then its delivery faults before
+    -- the head write is retired.
+    ffi.titan_scope_test_fault(L, 1)
+    ffi.titan_test_worker_gate_release(cells as foreign *void)
+    return nil
+  end)
+
+  local outer_error = ""
+  do
+    async.loop()
+  catch
+    outer_error = strings.tostring(error)
+  end
+  ffi.titan_scope_test_fault(L, 0)
+  test.assert(strings.find(first_error, "injected uv delivery fault") ~= nil,
+              "head write did not settle with the undelivered fault: " .. first_error)
+  test.assert(strings.find(outer_error, "injected uv delivery fault") ~= nil,
+              "async.loop did not report the undelivered fault: " .. outer_error)
+  test.assert(second_done and third_done and main_task:status():has_succeeded(),
+              "queued tail write was abandoned after an undelivered head write")
+
+  local check_done = false
+  local check_task = async.run<|nil, value|>(function (): nil
+    -- The head write's bytes reached the file: only its delivery failed.
+    local expected = strings.rep("A", 10000) .. "MIDDLE_AFTER_UNDELIVERED" ..
+                     "TAIL_AFTER_UNDELIVERED"
+    test.assert(fs.read_file(path) == expected,
+                "undelivered write lost or reordered queued tail bytes")
+    system.stdout:write(":AFTER_RECOVERY")
+    test.assert(fs.read_file(path) == expected .. ":AFTER_RECOVERY",
+                "subsequent Runtime write failed after an undelivered write")
+    check_done = true
+    return nil
+  end)
+  async.loop()
+  local failed, err? = check_task:status():has_failed()
+  if failed and err ~= nil then err:raise() end
+  test.assert(check_done and check_task:status():has_succeeded(),
+              "post-undelivered verification task failed")
+end
+
 function exercise_delimiter_across_chunks(file_path: value)
   local path = file_path as string
   local part1 = strings.rep("P\0\r\n", 18000)
@@ -996,6 +1091,15 @@ local function run_short_write_and_errors(workspace: string, result_path: string
         "=pump-fatal-tail",
         async.TransferValue.is_string(workspace .. "/pump_fatal_" .. mode .. ".out"),
         async.TransferValue.is_boolean(mode == 2))
+    end
+    -- 2e. A consumed but undelivered head write completion settles that write
+    -- fatally and still drains the queued FIFO tail.
+    do
+      local state = tlua.new()
+      defer state:close()
+      state:run([[require("os_descriptor_limit_app").exercise_undelivered_write_drains_tail(...)]],
+        "=undelivered-write-tail",
+        async.TransferValue.is_string(workspace .. "/undelivered_write.out"))
     end
   end
 
