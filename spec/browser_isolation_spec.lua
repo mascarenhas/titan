@@ -79,6 +79,59 @@ describe("published browser analysis target", function()
         return prefix, directory
     end
 
+    it("isolates semantic caches of handles that differ only in one provider's catalog", function()
+        local prefix = semantic_pack("provider SDK")
+        local toolchain = checker_support.require({ sdk = true })
+        if not prefix or not toolchain then pending("requires the browser toolchain and SDK"); return end
+        local sdk = assert(subject.browser_analysis_target(prefix))
+        local context = new_context({ target = "browser" })
+        local descriptor_data = assert(subject.context_target_descriptor(context))
+        -- One provider name, two builds whose interfaces differ.
+        local function provider(label, body)
+            local tree = path.join(root, label)
+            files.write(path.join(tree, "zi.titan"), body)
+            local result = strategy:run({ "env", "-u", "MAKEFLAGS", "TITAN_ROOT=" .. installed,
+                "TITAN_EXTRA_CPPFLAGS=", "TITAN_EXTRA_CFLAGS=", "TITAN_EXTRA_LDFLAGS=", "TITAN_PATH_0_6=.",
+                "TITAN_PATH=", path.join(installed, "bin/titanc"), "-q", "-c", "--target", "browser",
+                "--output", path.join(tree, "out"), "--tree", tree, "zi" }, { stderr_to_stdout = true })
+            assert.is_true(result.ok, result.output)
+            local object = path.join(tree, "out/zi.o")
+            local archive = path.join(tree, "zi.a")
+            assert(subject.build_static_archive(archive, { { path = "zi.o",
+                object = assert(require("titan-compiler.staticmetadata").classify_object(
+                    files.read(object), object, descriptor_data.fingerprint)) } },
+                nil, descriptor_data.fingerprint, false, nil, context))
+            local catalog = assert(subject.browser_provider_catalog(sdk, "zi.a", files.read(archive),
+                { members = { sha256.hex(files.read(object)) } }))
+            return { lock = assert(subject.browser_provider_lock(sdk, catalog)), catalog = catalog }
+        end
+        local numeric = provider("numeric", "function value(): integer\n  return 1\nend\n")
+        local textual = provider("textual", 'function value(): string\n  return "one"\nend\n')
+        assert.not_equal(numeric.lock.archive_sha256, textual.lock.archive_sha256)
+        local first = assert(subject.browser_analysis_target(prefix, { providers = { numeric } }))
+        local second = assert(subject.browser_analysis_target(prefix, { providers = { textual } }))
+        assert.not_equal(first.identity, second.identity)
+        assert.not_equal(sdk.identity, first.identity)
+        local app = path.join(root, "app.titan")
+        files.write(app, 'local zi = import "zi"\nfunction answer(): integer\n  return zi.value()\nend\n')
+        local function check(handle)
+            subject.imported, types.registry = {}, {}
+            local analysis = new_context({ target = "browser", analysis_only = true,
+                browser_analysis_target = handle })
+            local loader = subject.defaultloader({}, { context = analysis, source_roots = { app = true } })
+            local ok, errors = require("titan-compiler.checker").checkimport("app", loader)
+            assert.truthy(ok, tostring(errors))
+            return errors
+        end
+        -- The cached interface of one provider set never answers for the other.
+        for _ = 1, 2 do
+            assert.equal(0, #check(first))
+            local errors = check(second)
+            assert.equal(1, #errors)
+            assert.truthy(errors[1]:find("expected integer but found string", 1, true), errors[1])
+        end
+    end)
+
     it("completes browser modules and members before the first saved browser import", function()
         local prefix = semantic_pack("completion SDK")
         if not prefix then pending("requires published browser SDK semantic assets"); return end

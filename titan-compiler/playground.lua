@@ -32,7 +32,9 @@ local ENTRY = ".titan-links/main/synthetic/main__entrypoint.c"
 local Service = {}
 Service.__index = Service
 
--- Open the compiler over the semantic assets of one browser SDK publication.
+-- Open the compiler over the semantic assets of one browser SDK publication
+-- and the extra providers in `assets.providers`, each `{ lock = <table>,
+-- catalog = <bytes> }` with a lock from the host's own trusted configuration.
 function playground.open(assets)
     if type(assets) ~= "table" then error("playground assets are required", 2) end
     local directory = driver.installed_paths(SDK_ROOT, "browser").titan_bin
@@ -42,15 +44,23 @@ function playground.open(assets)
         sdk[directory .. "/" .. name] = assets[field]
     end
     local handle, err = driver.browser_analysis_target(SDK_ROOT, {
-        io = compiler_io.new_memory({ files = sdk }), catalog = assets.catalog,
+        io = compiler_io.new_memory({ files = sdk }), catalog = assets.catalog, providers = assets.providers,
     })
     if not handle then return nil, err end
+    -- A project module may not take the first component of a provider's
+    -- package: the resolver would prefer the project source.
+    local packages = {}
+    for _, item in ipairs(assets.providers or {}) do
+        local package = staticmetadata.valid_relative_archive(item.lock.name):match("^[^.]+")
+        packages[package] = true
+    end
     local sdk_modules = driver.browser_analysis_modules(handle)
     local sdk_modules_set = {}
     for _, modname in ipairs(sdk_modules) do sdk_modules_set[modname] = true end
     return setmetatable({
         handle = handle,
         sdk = sdk,
+        packages = packages,
         sdk_modules = sdk_modules,
         sdk_modules_set = sdk_modules_set,
         dts_cache = nil,
@@ -85,11 +95,20 @@ local function validate_project_files(files)
     end
 end
 
+-- A project path whose first module component is a provider package's.
+local function validate_package_path(self, name)
+    local first = name:match("^[^/.]+")
+    if first and self.packages[first] then
+        error("project path " .. string.format("%q", name) .. " shadows package '" .. first .. "'", 0)
+    end
+end
+
 local function project_io(self, files)
     local tree = {}
     for name, contents in pairs(self.sdk) do tree[name] = contents end
     for name, contents in pairs(files) do
         validate_project_path(name, contents)
+        validate_package_path(self, name)
         if name:match("%.titan$") then tree["/" .. name] = contents end
     end
     return compiler_io.new_memory({ files = tree })
@@ -154,6 +173,7 @@ local function expand_dts_files(self, files)
     local dts_map = {}
     for name, contents in pairs(files) do
         validate_project_path(name, contents)
+        validate_package_path(self, name)
         if name:match("%.d%.ts$") then
             dts_paths[#dts_paths + 1] = name
             dts_map[name] = contents
@@ -1188,12 +1208,13 @@ function Service:emit_c(files, identity)
     end
     local effective, dts_result = expand_dts_files(self, files)
     if #dts_result.diagnostics > 0 then
-        return { files = {}, units = {}, entry = "", diagnostics = copy_dts_diagnostics(dts_result.diagnostics) }
+        return { files = {}, units = {}, entry = "", providers = {},
+            diagnostics = copy_dts_diagnostics(dts_result.diagnostics) }
     end
     return with_context(self, effective, { emit_c_only = true }, function(context)
         context.link_kind = "program"
         local loader = driver.defaultloader({}, { context = context, source_roots = { main = true } })
-        local result = { files = {}, units = {}, entry = "", diagnostics = {} }
+        local result = { files = {}, units = {}, entry = "", providers = {}, diagnostics = {} }
         local seen = {}
         local _, errors = checker.checkimport("main", loader)
         add_diagnostics(result.diagnostics, seen, errors)
@@ -1236,6 +1257,9 @@ function Service:emit_c(files, identity)
             end
         end
         result.entry = ENTRY
+        -- The archives this program links, in link order. Whoever links must
+        -- check each fetched archive against its `archive_sha256` first.
+        result.providers = driver.browser_link_providers(context)
         result.files[ENTRY] = driver.browser_entrypoint_contents("main", nil, { context = context }) ..
             browsertrace.declaration(identity)
         return result
@@ -1421,6 +1445,23 @@ local function encode_json(value, out)
     return out
 end
 
+-- A provider lock on the wire: a canonical JSON object of string fields.
+local function decode_lock(bytes)
+    local lock, position = {}, 2
+    if bytes:sub(1, 1) ~= "{" then error("malformed provider lock", 0) end
+    while bytes ~= "{}" do
+        local key, value, after = bytes:match('^"([^"\\%c]*)":"([^"\\%c]*)"()', position)
+        if not key or lock[key] ~= nil then error("malformed provider lock", 0) end
+        lock[key] = value
+        local separator = bytes:sub(after, after)
+        position = after + 1
+        if separator == "}" then break end
+        if separator ~= "," then error("malformed provider lock", 0) end
+    end
+    if table.concat(encode_json(lock, {})) ~= bytes then error("provider lock is not canonical JSON", 0) end
+    return lock
+end
+
 local function decode_message(bytes)
     local count, position = string.unpack("<I4", bytes)
     local strings = {}
@@ -1481,6 +1522,7 @@ function operations.emit_c(service, strings)
     local result = service:emit_c(file_map(strings, 3), strings[2])
     array(result.units)
     array(result.diagnostics)
+    array(result.providers)
     return ok(result)
 end
 
@@ -1594,8 +1636,15 @@ function playground.host()
             local strings = decode_message(request)
             local operation = strings[1]
             if operation == "open" then
+                -- After the three fixed parts: `(lock, catalog)` pairs, each
+                -- lock as canonical JSON bytes.
+                if #strings < 4 or #strings % 2 ~= 0 then error("malformed open request", 0) end
+                local providers = {}
+                for index = 5, #strings, 2 do
+                    providers[#providers + 1] = { lock = decode_lock(strings[index]), catalog = strings[index + 1] }
+                end
                 local opened, err = playground.open({ catalog = strings[2], analysis_target = strings[3],
-                    absent_modules = strings[4] })
+                    absent_modules = strings[4], providers = providers })
                 if not opened then error(err, 0) end
                 service = opened
                 return ok(true)

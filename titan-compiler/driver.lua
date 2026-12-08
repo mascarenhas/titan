@@ -1223,25 +1223,33 @@ end
 do
     local accepted = setmetatable({}, { __mode = "k" })
     local CATALOG_FORMAT = "titan-browser-catalog-1"
+    -- An extra provider's catalog. It describes itself, so a handle accepts
+    -- it only through a lock the host took from its own trusted configuration.
+    local PROVIDER_CATALOG_FORMAT = "titan-browser-catalog-2"
+    local MAX_PROVIDER_MODULES = 4096
+    local MAX_PROVIDER_CATALOG_BYTES = 8 * 1024 * 1024
+    local LOCK_FIELDS = { "abi", "archive_sha256", "build_profile", "catalog_sha256", "name", "release",
+        "series", "target_fingerprint_sha256" }
+    local LOCK_DIGESTS = { archive_sha256 = true, catalog_sha256 = true, target_fingerprint_sha256 = true }
 
     function perf.browser_semantics(handle)
         return accepted[handle]
     end
 
-    -- Rehydrate the provider a browser catalog captured from this exact
-    -- archive: every member's canonical metadata validated again here, as an
-    -- archive scan validates it, without reading or digesting the archive.
-    local function catalog_provider(bytes, provider_file, data, validate_types)
-        if type(bytes) ~= "string" then error("browser catalog must be a byte string", 0) end
+    local function decode_catalog(bytes, format, label)
+        if type(bytes) ~= "string" then error(label .. " must be a byte string", 0) end
         local catalog, err = graphcodec.decode(bytes)
-        if not catalog then error("browser catalog: " .. tostring(err), 0) end
-        if type(catalog) ~= "table" or catalog.format ~= CATALOG_FORMAT or
-            type(catalog.modules) ~= "table" then
-            error("browser catalog: unsupported format", 0)
+        if not catalog then error(label .. ": " .. tostring(err), 0) end
+        if type(catalog) ~= "table" or catalog.format ~= format or type(catalog.modules) ~= "table" then
+            error(label .. ": unsupported format", 0)
         end
-        if catalog.abi ~= driver.TITAN_ABI_VERSION or catalog.provider_sha256 ~= data.provider_sha256 then
-            error("browser catalog does not describe the provider analysis-target names", 0)
-        end
+        return catalog
+    end
+
+    -- Rehydrate the provider a catalog captured from this exact archive:
+    -- every member's canonical metadata validated again here, as an archive
+    -- scan validates it, without reading or digesting the archive.
+    local function catalog_view(catalog, provider_file, validate_types)
         local origin = string.format("%q", provider_file)
         local modules = {}
         for name, member in pairs(catalog.modules) do
@@ -1250,13 +1258,181 @@ do
             end
             modules[name] = { payload = member.payload, origin = origin .. member.member }
         end
-        local provider
-        provider, err = staticmetadata.metadata_view(provider_file, modules, {
+        local provider, err = staticmetadata.metadata_view(provider_file, modules, {
             expected_abi = driver.TITAN_ABI_VERSION, require_layouts = true,
             validate_types = validate_types,
         })
         if not provider then error(err, 0) end
         return provider
+    end
+
+    local function catalog_provider(bytes, provider_file, data, validate_types)
+        local catalog = decode_catalog(bytes, CATALOG_FORMAT, "browser catalog")
+        if catalog.abi ~= driver.TITAN_ABI_VERSION or catalog.provider_sha256 ~= data.provider_sha256 then
+            error("browser catalog does not describe the provider analysis-target names", 0)
+        end
+        return catalog_view(catalog, provider_file, validate_types)
+    end
+
+    -- An extra provider owns its archive's logical prefix and nothing else:
+    -- no SDK module (the prefix is never `titan`), no module the SDK lists
+    -- as absent, and a bounded nonempty inventory.
+    local function check_provider_modules(name, prefix, provider, absent)
+        if #provider.key_order == 0 or #provider.key_order > MAX_PROVIDER_MODULES then
+            error("provider '" .. name .. "' must contain between 1 and " .. MAX_PROVIDER_MODULES ..
+                " modules", 0)
+        end
+        for _, module in ipairs(provider.key_order) do
+            if module ~= prefix and module:sub(1, #prefix + 1) ~= prefix .. "." then
+                error("provider '" .. name .. "' contains module '" .. module .. "' outside its package '" ..
+                    prefix .. "'", 0)
+            end
+            if absent[module] then
+                error("provider '" .. name .. "' contains module '" .. module ..
+                    "', which the SDK lists as absent", 0)
+            end
+        end
+    end
+
+    local function duplicate_module(module, left, right)
+        if util.bytewise_less(right, left) then left, right = right, left end
+        return "providers '" .. left .. "' and '" .. right .. "' both contain module '" .. module .. "'"
+    end
+
+    -- Verify an extra provider before any handle exists, in this order: the
+    -- catalog bytes are the ones the lock names; the catalog describes the
+    -- lock; the lock describes this SDK. Each mismatch names the provider and
+    -- the field.
+    local function verify_lock(lock, catalog_bytes, sdk)
+        if type(lock) ~= "table" or getmetatable(lock) ~= nil then
+            error("browser provider lock must be a plain table", 0)
+        end
+        if not staticmetadata.valid_relative_archive(lock.name) then
+            error("browser provider lock names an invalid archive " .. string.format("%q", tostring(lock.name)), 0)
+        end
+        local label = "provider '" .. lock.name .. "'"
+        local known = {}
+        for _, field in ipairs(LOCK_FIELDS) do
+            known[field] = true
+            local value = lock[field]
+            if type(value) ~= "string" or (LOCK_DIGESTS[field] and not value:match("^" .. ("%x"):rep(64) .. "$")) or
+               (LOCK_DIGESTS[field] and value:find("%u")) then
+                error(label .. ": invalid lock field '" .. field .. "'", 0)
+            end
+        end
+        for field in pairs(lock) do
+            if not known[field] then error(label .. ": unknown lock field " .. string.format("%q", tostring(field)), 0) end
+        end
+        if type(catalog_bytes) ~= "string" then error(label .. ": catalog must be bytes", 0) end
+        if sha256.hex_via(sdk.sha256_binary, catalog_bytes) ~= lock.catalog_sha256 then
+            error(label .. ": catalog digest does not match its lock (catalog_sha256)", 0)
+        end
+        local catalog = decode_catalog(catalog_bytes, PROVIDER_CATALOG_FORMAT, label .. " catalog")
+        local target = type(catalog.target) == "table" and catalog.target or {}
+        for _, field in ipairs({
+            { "name", catalog.name, lock.name }, { "archive_sha256", catalog.provider_sha256, lock.archive_sha256 },
+            { "abi", catalog.abi, lock.abi }, { "release", target.release, lock.release },
+            { "target_fingerprint_sha256", target.fingerprint_sha256, lock.target_fingerprint_sha256 },
+            { "build_profile", target.build_profile, lock.build_profile },
+        }) do
+            if field[2] ~= field[3] then error(label .. ": catalog does not match its lock (" .. field[1] .. ")", 0) end
+        end
+        for _, field in ipairs({
+            { "abi", lock.abi, driver.TITAN_ABI_VERSION }, { "series", lock.series, driver.TITAN_LIBRARY_VERSION },
+            { "release", lock.release, sdk.target.release },
+            { "target_fingerprint_sha256", lock.target_fingerprint_sha256, sdk.provider_target.fingerprint_sha256 },
+            { "build_profile", lock.build_profile, sdk.target.build_profile },
+        }) do
+            if field[2] ~= field[3] then
+                error(label .. ": lock does not match the SDK analysis-target (" .. field[1] .. ")", 0)
+            end
+        end
+        return catalog
+    end
+
+    -- Implementation notes: doc/implementation/playground-bundle.md#the-semantic-catalog
+    -- The detached metadata of one extra browser provider archive, for the
+    -- packaging step that publishes it with its lock. Structural scanning
+    -- proves Wasm shape, not which profile compiled an object, so the caller
+    -- states provenance: `provenance.members` lists the SHA-256 of every object
+    -- its own trusted build of this archive compiled against this validation
+    -- SDK, and the archive's object members must be exactly those. `name` is
+    -- the archive's relative name (`cui.a`, `pkg/sub.a`).
+    function driver.browser_provider_catalog(handle, name, archive_bytes, provenance)
+        local semantic = accepted[handle]
+        if not semantic then return nil, "a browser analysis handle is required" end
+        local ok, result = pcall(function()
+            local prefix = staticmetadata.valid_relative_archive(name)
+            if not prefix then
+                error("invalid browser provider archive name " .. string.format("%q", tostring(name)), 0)
+            end
+            if type(archive_bytes) ~= "string" then error("browser provider archive must be bytes", 0) end
+            if semantic.target.build_profile ~= "validation" then
+                error("browser provider catalogs need a validation browser SDK; this one is " ..
+                    tostring(semantic.target.build_profile), 0)
+            end
+            local origin = path.join(semantic.directory, name)
+            local provider, err = staticmetadata.scan_bytes(archive_bytes, origin, {
+                target = semantic.target.fingerprint, expected_abi = driver.TITAN_ABI_VERSION,
+                validate_types = semantic.validate_types, require_layouts = true,
+            })
+            if not provider then error(err, 0) end
+            if provider.kind ~= "archive" then error(origin .. ": expected a Wasm provider archive", 0) end
+            local valid, invalid = driver.validate_browser_provider(provider)
+            if not valid then error(invalid, 0) end
+            check_provider_modules(name, prefix, provider, semantic.absent)
+            for _, module in ipairs(provider.key_order) do
+                local owner = semantic.owner[module]
+                if owner then error(duplicate_module(module, name, owner), 0) end
+            end
+            if type(provenance) ~= "table" or type(provenance.members) ~= "table" then
+                error(origin .. ": the object members this build compiled are required", 0)
+            end
+            local expected = {}
+            for _, digest in ipairs(provenance.members) do expected[digest] = (expected[digest] or 0) + 1 end
+            for _, member in ipairs(provider.members) do
+                local digest = sha256.hex_via(semantic.sha256_binary, member.bytes)
+                if (expected[digest] or 0) == 0 then
+                    error(member.origin .. ": not an object this build compiled with the SDK's " ..
+                        semantic.target.build_profile .. " profile", 0)
+                end
+                expected[digest] = expected[digest] - 1
+            end
+            for _, digest in ipairs(provenance.members) do
+                if expected[digest] > 0 then
+                    error(origin .. ": lacks compiled object " .. digest, 0)
+                end
+            end
+            local modules, member_prefix = {}, string.format("%q", origin)
+            for module, entry in pairs(provider.entries) do
+                modules[module] = { payload = entry.payload, member = entry.origin:sub(#member_prefix + 1) }
+            end
+            local bytes = graphcodec.encode({ format = PROVIDER_CATALOG_FORMAT, abi = driver.TITAN_ABI_VERSION,
+                name = name, provider_sha256 = sha256.hex_via(semantic.sha256_binary, archive_bytes),
+                target = semantic.provider_target, modules = modules }, { canonical_string_keys = true })
+            if #bytes > MAX_PROVIDER_CATALOG_BYTES then
+                error("provider '" .. name .. "' catalog exceeds " .. MAX_PROVIDER_CATALOG_BYTES .. " bytes", 0)
+            end
+            return bytes
+        end)
+        if ok then return result end
+        if type(result) ~= "string" then error(result, 0) end
+        return nil, result
+    end
+
+    -- The lock of a catalog `browser_provider_catalog` produced over this
+    -- handle: the fields a host pins in its trusted configuration.
+    function driver.browser_provider_lock(handle, catalog_bytes)
+        local semantic = accepted[handle]
+        if not semantic then return nil, "a browser analysis handle is required" end
+        local catalog, err = graphcodec.decode(catalog_bytes)
+        if not catalog or type(catalog) ~= "table" or catalog.format ~= PROVIDER_CATALOG_FORMAT then
+            return nil, "browser provider catalog: " .. tostring(err or "unsupported format")
+        end
+        return { name = catalog.name, catalog_sha256 = sha256.hex_via(semantic.sha256_binary, catalog_bytes),
+            archive_sha256 = catalog.provider_sha256, abi = catalog.abi, series = driver.TITAN_LIBRARY_VERSION,
+            release = semantic.target.release, target_fingerprint_sha256 = semantic.provider_target.fingerprint_sha256,
+            build_profile = semantic.target.build_profile }
     end
 
     -- The detached metadata of a scanned SDK provider, for hosts that have
@@ -1280,19 +1456,67 @@ do
             { canonical_string_keys = true })
     end
 
-    -- The logical modules of a handle's provider, bytewise sorted: the
+    -- The logical modules of a handle's providers, bytewise sorted: the
     -- compiled modules an analysis over that handle can import.
     function driver.browser_analysis_modules(handle)
         local semantic = accepted[handle]
         if not semantic then error("a browser analysis handle is required", 2) end
-        local names = { table.unpack(semantic.key_order) }
+        local names = {}
+        for _, record in ipairs(semantic.providers) do
+            for _, name in ipairs(record.key_order) do names[#names + 1] = name end
+        end
         table.sort(names, util.bytewise_less)
         return names
+    end
+
+    -- The archives a finalized emit-only context's program links, as
+    -- `{ name, archive_sha256 }` in link order: the providers it selected, the
+    -- providers their modules import (transitively) and the SDK provider,
+    -- dependents before their dependencies (`perf.dependency_order`, ties
+    -- bytewise by name). This is not the handle's sorted identity list.
+    function driver.browser_link_providers(context)
+        local semantic = context.browser_semantics
+        assert(semantic and context.emit_c_only, "browser_link_providers requires an emit-only browser context")
+        local reached, pending = { [semantic.providers[1]] = true }, { semantic.providers[1] }
+        for _, provider in ipairs(context.selected_static_providers or {}) do
+            local record = assert(semantic.by_file[provider.archive], "selected provider is not the handle's")
+            if not reached[record] then reached[record], pending[#pending + 1] = true, record end
+        end
+        local imports = {}
+        while #pending > 0 do
+            local record = table.remove(pending)
+            imports[record] = {}
+            for _, entry in pairs(record.entries) do
+                for _, name in ipairs(entry.imports or {}) do
+                    local owner = semantic.by_relative[semantic.owner[name]]
+                    if owner and owner ~= record then
+                        imports[record][owner] = true
+                        if not reached[owner] then reached[owner], pending[#pending + 1] = true, owner end
+                    end
+                end
+            end
+        end
+        local records = {}
+        for record in pairs(reached) do records[#records + 1] = record end
+        table.sort(records, function(left, right) return util.bytewise_less(left.name, right.name) end)
+        local index_of, edges = {}, {}
+        for index, record in ipairs(records) do index_of[record], edges[index] = index, {} end
+        for index, record in ipairs(records) do
+            for owner in pairs(imports[record]) do edges[index][index_of[owner]] = true end
+        end
+        local result = {}
+        for _, index in ipairs(perf.dependency_order(#records, edges)) do
+            result[#result + 1] = { name = records[index].name, archive_sha256 = records[index].archive_sha256 }
+        end
+        return result
     end
 
     -- `options.catalog` (bytes from driver.browser_analysis_catalog) stands in
     -- for the archive of a published semantic pack that ships only
     -- analysis-target and absent-modules; the archive is then never read.
+    -- `options.providers` lists extra providers as `{ lock = <table>,
+    -- catalog = <bytes> }`; each is verified against its lock before the
+    -- handle exists, and the resolver finds it at `lock.name`.
     function driver.browser_analysis_target(prefix, options)
         options = options or {}
         local strategy = options.io or compiler_io.new_sync()
@@ -1309,6 +1533,9 @@ do
             return nil, "browser analysis requires a nonempty SDK prefix"
         end
         if not root then return nil, root_error end
+        if options.providers ~= nil and (type(options.providers) ~= "table" or getmetatable(options.providers) ~= nil) then
+            return nil, "browser analysis providers must be a list"
+        end
         local paths = driver.installed_paths(root, "browser")
         local directory = paths.titan_bin
         local function read_asset(name, max_bytes)
@@ -1378,19 +1605,69 @@ do
             for name in pairs(reasons) do
                 if provider.entries[name] then error(absent_file .. ": lists provider module " .. name, 0) end
             end
-            local identity = "browser-analysis:sha256:" .. incremental.digest(context, "browser-analysis-target", data)
+            local sdk = {
+                name = "titan.a", provider_file = provider_file, archive_sha256 = data.provider_sha256,
+                entries = provider.entries, key_order = provider.key_order,
+                decoded_layouts = { layouts = {} }, from_catalog = options.catalog ~= nil,
+            }
+            local semantic = {
+                paths = paths, directory = directory, target = data, absent = reasons,
+                validate_types = validate_types,
+                sha256_binary = context.cache_adapter and context.cache_adapter.sha256_binary,
+                provider_target = {
+                    fingerprint_sha256 = incremental.digest(context, "browser-provider-target", data.fingerprint),
+                    release = data.release, build_profile = data.build_profile,
+                },
+                providers = { sdk }, by_file = { [provider_file] = sdk }, by_relative = { ["titan.a"] = sdk },
+                owner = {},
+                -- The SDK provider's fields, for SDK-only callers.
+                provider_file = provider_file, entries = sdk.entries, key_order = sdk.key_order,
+                decoded_layouts = sdk.decoded_layouts, from_catalog = sdk.from_catalog,
+            }
+            for _, name in ipairs(provider.key_order) do semantic.owner[name] = sdk.name end
+            local identities = {}
+            for index, item in ipairs(options.providers or {}) do
+                if type(item) ~= "table" then error("browser provider #" .. index .. " must be a { lock, catalog } table", 0) end
+                local catalog = verify_lock(item.lock, item.catalog, semantic)
+                local name = item.lock.name
+                if semantic.by_relative[name] then error("browser providers name '" .. name .. "' twice", 0) end
+                local file = path.join(directory, name)
+                local extra = catalog_view(catalog, file, validate_types)
+                check_provider_modules(name, staticmetadata.valid_relative_archive(name), extra, reasons)
+                for _, module in ipairs(extra.key_order) do
+                    local owner = semantic.owner[module]
+                    if owner then error(duplicate_module(module, name, owner), 0) end
+                    semantic.owner[module] = name
+                end
+                local record = {
+                    name = name, provider_file = file, catalog_sha256 = item.lock.catalog_sha256,
+                    archive_sha256 = item.lock.archive_sha256, entries = extra.entries, key_order = extra.key_order,
+                    decoded_layouts = { layouts = {} }, from_catalog = true,
+                }
+                semantic.providers[#semantic.providers + 1] = record
+                semantic.by_file[file], semantic.by_relative[name] = record, record
+                identities[#identities + 1] = { name = name, catalog_sha256 = record.catalog_sha256,
+                    archive_sha256 = record.archive_sha256 }
+            end
+            -- The identity of an SDK-only handle is unchanged; extra providers
+            -- join it as a set, sorted by name.
+            local identity
+            if #identities == 0 then
+                identity = "browser-analysis:sha256:" .. incremental.digest(context, "browser-analysis-target", data)
+            else
+                table.sort(identities, function(left, right) return util.bytewise_less(left.name, right.name) end)
+                identity = "browser-analysis:sha256:" .. incremental.digest(context, "browser-analysis-target",
+                    { sdk = data, providers = identities })
+            end
+            semantic.identity = identity
+            semantic.cache_owner = identity .. ":" .. root .. ":" .. provider_file
             local view = { identity = identity, directory = directory, provider_file = provider_file }
             local handle = setmetatable({}, {
                 __index = view,
                 __newindex = function() error("browser analysis target is immutable", 2) end,
                 __metatable = false,
             })
-            accepted[handle] = {
-                identity = identity, provider_file = provider_file, paths = paths, target = data,
-                cache_owner = identity .. ":" .. root .. ":" .. provider_file,
-                entries = provider.entries, key_order = provider.key_order, absent = reasons,
-                from_catalog = options.catalog ~= nil, decoded_layouts = { layouts = {} },
-            }
+            accepted[handle] = semantic
             return handle
         end)
         if ok then return result end
@@ -2265,11 +2542,13 @@ function driver.completion_binary_catalog(context)
     driver.assert_target_context(context)
     local result = {}
     local semantic = context.browser_semantics
-    if semantic and not perf.source_overlap(context, semantic) then
-        for name, entry in pairs(semantic.entries) do
-            local docs = entry.decoded_types._documentation
-            result[name] = { serialized = entry.types, kind = "static",
-                filename = semantic.provider_file, documentation = docs and documentation.copy(docs) }
+    for _, record in ipairs(semantic and semantic.providers or {}) do
+        if not perf.source_overlap(context, record) then
+            for name, entry in pairs(record.entries) do
+                local docs = entry.decoded_types._documentation
+                result[name] = { serialized = entry.types, kind = "static",
+                    filename = record.provider_file, documentation = docs and documentation.copy(docs) }
+            end
         end
     end
     -- Finalization selects whole archives, including siblings that ordinary
@@ -5057,8 +5336,9 @@ function driver.find_relative_carrier(paths, owner, relative, context)
 end
 
 local function inspect_static_provider(context, filename, relative)
-    local semantic = context.browser_semantics
-    if semantic and filename == semantic.provider_file then
+    -- A handle's providers are rehydrated from their catalogs, never read.
+    local semantic = context.browser_semantics and context.browser_semantics.by_file[filename]
+    if semantic then
         local provider = context.provider_cache[filename]
         if provider then return provider end
         provider = { archive = filename, relative_archive = relative, kind = "metadata",
@@ -5099,8 +5379,8 @@ local function inspect_static_provider(context, filename, relative)
     end
 
     local browser, descriptor_error
-    if semantic then
-        browser = semantic.target
+    if context.browser_semantics then
+        browser = context.browser_semantics.target
     else
         browser, descriptor_error = driver.context_target_descriptor(context)
         if descriptor_error then return nil, descriptor_error end
@@ -5221,7 +5501,8 @@ function driver.find_static_interface(paths, modname, context)
         for index, relative in ipairs(candidates) do
             if not occupied[relative] then
                 local filename = join_path(absolute_root, relative)
-                local semantic = root_index == 1 and relative == "titan.a" and context.browser_semantics
+                local semantic = root_index == 1 and context.browser_semantics and
+                    context.browser_semantics.by_relative[relative]
                 local attributes, attribute_error
                 if semantic then
                     filename = semantic.provider_file
@@ -10373,17 +10654,80 @@ function driver.standalone_native_link_inputs(
     return args
 end
 
+-- The link order of `count` providers numbered in their tie-break order, given
+-- `edges[from][to]` for "provider `from` imports a module of `to`":
+-- dependents before their dependencies. Acyclic module imports can still
+-- make two multi-module providers depend on each other; the providers of one
+-- such cycle form a single unit and keep their numbered order inside it.
+-- Ties between independent units are broken by their least number.
+function perf.dependency_order(count, edges)
+    -- Tarjan's strongly connected components over the provider graph.
+    local counter, stack, on_stack = 0, {}, {}
+    local discovered, lowest, component, components = {}, {}, {}, {}
+    local function visit(node)
+        counter = counter + 1
+        discovered[node], lowest[node] = counter, counter
+        stack[#stack + 1], on_stack[node] = node, true
+        for target = 1, count do
+            if edges[node][target] then
+                if not discovered[target] then
+                    visit(target)
+                    lowest[node] = math.min(lowest[node], lowest[target])
+                elseif on_stack[target] then
+                    lowest[node] = math.min(lowest[node], discovered[target])
+                end
+            end
+        end
+        if lowest[node] == discovered[node] then
+            local members = {}
+            repeat
+                local member = table.remove(stack)
+                on_stack[member] = nil
+                component[member] = #components + 1
+                members[#members + 1] = member
+            until member == node
+            table.sort(members)
+            components[#components + 1] = members
+        end
+    end
+    for node = 1, count do
+        if not discovered[node] then visit(node) end
+    end
+    local dependents, dependencies = {}, {}
+    for id = 1, #components do dependents[id], dependencies[id] = 0, {} end
+    for from = 1, count do
+        for to in pairs(edges[from]) do
+            local source, target = component[from], component[to]
+            if source ~= target and not dependencies[source][target] then
+                dependencies[source][target] = true
+                dependents[target] = dependents[target] + 1
+            end
+        end
+    end
+    local order, emitted = {}, {}
+    for _ = 1, #components do
+        local selected
+        for id, members in ipairs(components) do
+            if not emitted[id] and dependents[id] == 0 and
+               (not selected or members[1] < components[selected][1]) then
+                selected = id
+            end
+        end
+        emitted[selected] = true
+        for target in pairs(dependencies[selected]) do
+            dependents[target] = dependents[target] - 1
+        end
+        for _, index in ipairs(components[selected]) do order[#order + 1] = index end
+    end
+    return order
+end
+
 -- The exported link streams (`link_inputs`) of the physical static providers
 -- selected for one program or test link, as linker arguments. Each
--- provider's stream is emitted once and verbatim, dependents before their
--- dependencies, with no cross-provider deduplication.
---
--- Acyclic module imports can still make two multi-module providers depend on
--- each other. The archives themselves are grouped (or continually searched
--- on Darwin) by `standalone_native_link_inputs`; here the providers of one
--- such cycle form a single unit of the dependency order and keep their
--- bytewise archive order inside it. Ties between independent units are
--- broken by their bytewise-least archive path.
+-- provider's stream is emitted once and verbatim, in `perf.dependency_order`
+-- (ties bytewise by archive path), with no cross-provider deduplication. The
+-- archives of a physical-provider cycle are themselves grouped (or
+-- continually searched on Darwin) by `standalone_native_link_inputs`.
 -- Implementation notes: doc/implementation/static-compiled-modules.md#native-composition
 function driver.provider_link_plan(context)
     local providers = context and context.selected_static_providers or {}
@@ -10409,70 +10753,13 @@ function driver.provider_link_plan(context)
             if to and to ~= from then edges[from][to] = true end
         end
     end
-    -- Tarjan's strongly connected components over the provider graph.
-    local counter, stack, on_stack = 0, {}, {}
-    local discovered, lowest, component, components = {}, {}, {}, {}
-    local function visit(node)
-        counter = counter + 1
-        discovered[node], lowest[node] = counter, counter
-        stack[#stack + 1], on_stack[node] = node, true
-        for target = 1, #providers do
-            if edges[node][target] then
-                if not discovered[target] then
-                    visit(target)
-                    lowest[node] = math.min(lowest[node], lowest[target])
-                elseif on_stack[target] then
-                    lowest[node] = math.min(lowest[node], discovered[target])
-                end
-            end
-        end
-        if lowest[node] == discovered[node] then
-            local members = {}
-            repeat
-                local member = table.remove(stack)
-                on_stack[member] = nil
-                component[member] = #components + 1
-                members[#members + 1] = member
-            until member == node
-            table.sort(members)
-            components[#components + 1] = members
-        end
-    end
-    for node = 1, #providers do
-        if not discovered[node] then visit(node) end
-    end
-    local dependents, dependencies = {}, {}
-    for id = 1, #components do dependents[id], dependencies[id] = 0, {} end
-    for from = 1, #providers do
-        for to in pairs(edges[from]) do
-            local source, target = component[from], component[to]
-            if source ~= target and not dependencies[source][target] then
-                dependencies[source][target] = true
-                dependents[target] = dependents[target] + 1
-            end
-        end
-    end
-    local emitted = {}
-    for _ = 1, #components do
-        local selected
-        for id, members in ipairs(components) do
-            if not emitted[id] and dependents[id] == 0 and
-               (not selected or members[1] < components[selected][1]) then
-                selected = id
-            end
-        end
-        emitted[selected] = true
-        for target in pairs(dependencies[selected]) do
-            dependents[target] = dependents[target] - 1
-        end
-        for _, index in ipairs(components[selected]) do
-            local provider = providers[index]
-            if provider.link_inputs then
-                append_argv(plan.flags, staticmetadata.link_input_arguments(provider.link_inputs))
-                plan.exports[#plan.exports + 1] = {
-                    archive = provider.archive, link_inputs = provider.link_inputs,
-                }
-            end
+    for _, index in ipairs(perf.dependency_order(#providers, edges)) do
+        local provider = providers[index]
+        if provider.link_inputs then
+            append_argv(plan.flags, staticmetadata.link_input_arguments(provider.link_inputs))
+            plan.exports[#plan.exports + 1] = {
+                archive = provider.archive, link_inputs = provider.link_inputs,
+            }
         end
     end
     return plan

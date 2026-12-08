@@ -117,7 +117,22 @@ function fileArguments(texts) {
   return parts;
 }
 
-export async function openCompiler({wasm, catalog, analysisTarget, absentModules}) {
+// A provider lock as the canonical JSON the compiler accepts: string fields
+// in sorted key order, no whitespace.
+function canonicalLock(lock) {
+  if (lock === null || typeof lock !== 'object' || Array.isArray(lock)) {
+    throw new TypeError('a provider lock must be an object');
+  }
+  const fields = Object.keys(lock).sort().map(key => {
+    if (typeof lock[key] !== 'string') throw new TypeError(`provider lock field ${key} must be a string`);
+    return `${JSON.stringify(key)}:${JSON.stringify(lock[key])}`;
+  });
+  return `{${fields.join(',')}}`;
+}
+
+// `providers`: extra providers, each `{lock, catalog}` with the lock taken
+// from the host's own trusted configuration and the catalog bytes it names.
+export async function openCompiler({wasm, catalog, analysisTarget, absentModules, providers = []}) {
   let memory;
   // Diagnostic prints from the compiler, one decoder and partial line per stream.
   const streams = {1: {decoder: new TextDecoder(), line: ''}, 2: {decoder: new TextDecoder(), line: ''}};
@@ -175,7 +190,9 @@ export async function openCompiler({wasm, catalog, analysisTarget, absentModules
     cells = exports.titanc_alloc(8);
     if (!cells) throw new Error('titanc.wasm is out of memory');
     reply(exports.titanc_open(cells, cells + 4));
-    call(['open', catalog, analysisTarget, absentModules]);
+    const extra = [];
+    for (const provider of providers) extra.push(canonicalLock(provider.lock), provider.catalog);
+    call(['open', catalog, analysisTarget, absentModules, ...extra]);
   } catch (error) {
     retire();
     throw error;
@@ -244,7 +261,10 @@ export async function openCompiler({wasm, catalog, analysisTarget, absentModules
     emit_c(files, identity) {
       const known = texts(files);
       const value = call(['emit_c', identity, ...fileArguments(known)]).value;
+      // `providers`: the archives to link, in link order; check each against
+      // its digest before handing it to the linker.
       return {files: value.files, units: value.units, entry: value.entry,
+        providers: value.providers.map(item => ({name: item.name, archiveSha256: item.archive_sha256})),
         diagnostics: value.diagnostics.map(item => diagnostic(known, item))};
     },
     generate_dts(files) {
