@@ -578,8 +578,12 @@ import of `titan.coroutine`:
   `TITAN_SCOPE_UV_RECORD`). During domain creation, `titan_scope_domain_open`
   marks the canonical registry instance with `claimed = 1` and re-checks
   `titan_scope_domain_peek(L)` after callful setup so a reentrant finalizer
-  that already opened the domain is never overwritten. Neither the domain nor
-  per-thread storage ever retains dereferenceable pointers into C-stack memory;
+  that already opened the domain is never overwritten. The struct layout stays
+  identical across unoptimized and optimized builds (validation counters
+  `refusals`/`faults` remain unconditionally present and `titan_scope_test_*`
+  hooks compile to no-op exports under `__OPTIMIZE__`) so mixed-optimization
+  provider images share one domain safely. Neither the domain nor per-thread
+  storage ever retains dereferenceable pointers into C-stack memory;
   `record[i].stack_key` and `callback[i].key` store encoded `uintptr_t` stack
   addresses solely for integer range comparison against coroutine stack bounds.
 * **CSPRNG `domain_id` and by-value `owner` check:** `titan_entropy64` seeds a
