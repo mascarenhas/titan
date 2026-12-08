@@ -1390,6 +1390,12 @@ checkstat_visitor = util.make_visitor({
                 missing = "error",
                 explicit_surplus = "discard",
                 slot_term = function() return "assignment" end,
+                -- A C member store passes its field: a bit-field checks a
+                -- proven constant against its width.
+                slot_sink = function(i)
+                    local decl = node.vars[i] and node.vars[i]._decl
+                    return decl and decl._tag == "Type.CField" and decl or nil
+                end,
             }), st, errors)
         node.exps = adjusted.exps
         node._result_adjustment = adjusted
