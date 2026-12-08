@@ -1455,14 +1455,21 @@ function codebinaryop(ctx, node, _)
         mapcomparison = map_comparison_kind(comparison)
     end
     if op == "and" then
-        if node._type._tag == "Type.Boolean" then
+        if types.is_truthy(node.lhs._type) then
+            local lstats, lcode = materialize(ctx, node.lhs)
+            local rstats, rcode = codeexp(ctx, node.rhs)
+            return lstats .. "\n((void)" .. lcode .. ");\n" .. rstats, rcode
+        elseif types.is_falsy(node.lhs._type) then
+            local lstats, lcode = codeexp(ctx, node.lhs)
+            return lstats, lcode
+        elseif node._type._tag == "Type.Boolean" then
             local lstats, lcode = materialize(ctx, node.lhs)
             local rstats, rcode = materialize(ctx, node.rhs)
             local rdecl, rname = newtmp(ctx, types.Boolean())
             return render([[
                 $LSTATS
                 $RDECL
-                if (!$LCODE) {
+                if (!($COND)) {
                     $RNAME = 0;
                 } else {
                     $RSTATS
@@ -1470,19 +1477,12 @@ function codebinaryop(ctx, node, _)
                 }
             ]], {
                 LSTATS = lstats,
-                LCODE = lcode,
+                COND = toboolean(node.lhs._type, lcode),
                 RSTATS = rstats,
                 RCODE = rcode,
                 RDECL = rdecl,
                 RNAME = rname,
             }), rname
-        elseif types.is_truthy(node.lhs._type) then
-            local lstats, lcode = materialize(ctx, node.lhs)
-            local rstats, rcode = codeexp(ctx, node.rhs)
-            return lstats .. "\n((void)" .. lcode .. ");\n" .. rstats, rcode
-        elseif types.is_falsy(node.lhs._type) then
-            local lstats, lcode = codeexp(ctx, node.lhs)
-            return lstats, lcode
         else
             local lstats, lcode = materialize(ctx, node.lhs)
             local rstats, rcode = materialize(ctx, node.rhs)
@@ -1518,7 +1518,7 @@ function codebinaryop(ctx, node, _)
             return render([[
                 $LSTATS
                 $RDECL
-                if ($LCODE) {
+                if ($COND) {
                     $RNAME = 1;
                 } else {
                     $RSTATS
@@ -1526,7 +1526,7 @@ function codebinaryop(ctx, node, _)
                 }
             ]], {
                 LSTATS = lstats,
-                LCODE = lcode,
+                COND = toboolean(node.lhs._type, lcode),
                 RSTATS = rstats,
                 RCODE = rcode,
                 RDECL = rdecl,
@@ -1703,8 +1703,8 @@ function codebinaryop(ctx, node, _)
             local ldecl, lboxed = newtmp(ctx, types.Value())
             local rdecl, rboxed = newtmp(ctx, types.Value())
             stats = stats .. ldecl .. rdecl
-                .. setboxed(ctx, node.lhs._type, "&" .. lboxed, left)
-                .. setboxed(ctx, node.rhs._type, "&" .. rboxed, right)
+                .. coder._box_erased(ctx, node.lhs._type, "&" .. lboxed, left)
+                .. coder._box_erased(ctx, node.rhs._type, "&" .. rboxed, right)
             equal = "luaV_rawequalobj(&" .. lboxed .. ", &" .. rboxed .. ")"
         end
         return stats, op == "!=" and "!(" .. equal .. ")" or equal
@@ -2886,6 +2886,8 @@ function codeexp_dispatch(ctx, node, iscondition, target)
             return codearray(ctx, node, target)
         end
         error("impossible init list")
+    elseif tag == "Ast.ExpForeignLiteral" then
+        return coder._code_c_literal(ctx, node)
     elseif tag == "Ast.ExpUnionInit" then
         return coder._codeunioninit(ctx, node, target)
     elseif tag == "Ast.ExpVar" then
@@ -3139,7 +3141,7 @@ function codeexp_dispatch(ctx, node, iscondition, target)
         ]], {
             EXPSTATS = cstats,
             TMPTARGET = ctmp,
-            SETSLOT = setboxed(ctx, node.exp._type, "&" .. tmpname, cexp)
+            SETSLOT = coder._box_erased(ctx, node.exp._type, "&" .. tmpname, cexp)
         }), tmpname
     elseif tag == "Ast.ExpCast" and node.exp._type._tag == "Type.Integer" and node._type._tag == "Type.Float" then
         -- cast from integer to float

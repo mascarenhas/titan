@@ -121,11 +121,13 @@ Validation compiles the chunk as text with an empty `_ENV`, protected-calls it
 while counting results, and accepts exactly one plain table containing one
 valid dotted module key. Its value must be a plain table with string
 fields `abi` and `types`, plus optional `layouts` string, optional `imports`
-and `source_requirements` lists, and optional `dynamic_providers` map. Native
+and `source_requirements` lists, optional `dynamic_providers` map, and optional
+`link_inputs` list and `link_provider` string. Native
 compilation requires `layouts` and validates its closed module-specific graph
 separately; semantic archive readers may accept absent `layouts` while still
-retaining per-member `source_requirements` and `dynamic_providers` when present
-(narrow metadata-only clients may inspect only ABI and types).
+retaining per-member `source_requirements`, `dynamic_providers`, `link_inputs`,
+and `link_provider` when present (narrow metadata-only clients may inspect only
+ABI and types).
 Traversal uses `next` and `rawget` only after the
 metatable checks. The validator then re-renders the entry and requires exact
 payload equality.
@@ -169,6 +171,18 @@ Modules with no external dynamic carriers—including `titan.so`/`titan.a`,
 browser archives, `main` modules, and self-contained libraries—omit the field
 and symbol completely.
 
+A Unix native library built with `--export-lib NAME` or `--export-framework NAME`
+records its exported system link inputs in `.titan.meta` as optional
+`link_inputs` (a non-empty list of canonical `"l:NAME"` / `"f:NAME"` entries in
+written order, preserving repetition; encoded/decoded by
+`staticmetadata.encode_link_inputs` / `decode_link_inputs` and mapped to
+`-lNAME` / `-framework NAME` by `staticmetadata.link_input_arguments`) together
+with optional `link_provider` (identifying the physical producing provider so
+all modules from one provider invocation group cleanly). The matching callable
+DSO symbols are `<mangled>_link_inputs` and `<mangled>_link_provider`.
+`OBJECT_RECORD_SCHEMA` is `"3"` so incremental `.titan.source` records carry
+these fields alongside the existing metadata.
+
 The driver checks the ABI before evaluating the serialized type expression,
 evaluates that expression with `types` as the constructor environment, and
 applies the same closed `Type.Module` schema validation used for DSO metadata;
@@ -207,6 +221,14 @@ the ordered object-member list. Every other member must be a supported
 relocatable object. Nested archives, raw members, malformed long-name
 references, and unsupported object formats are terminal. Duplicate member
 leaf names are legal; duplicate logical metadata keys are not.
+
+`staticmetadata.archive_member_kinds(bytes, origin)` structurally classifies
+every non-index object member of a regular archive (or universal Mach-O fat
+archive) as `{ name, kind }` in archive order without requiring a target
+fingerprint, rejecting thin, truncated, malformed, or final non-relocatable
+images (such as Wasm modules without a linking section). `scripts/titan_install.lua`
+uses it to structurally validate staged `dist/browser/` archives before
+publication.
 
 ### ELF
 
@@ -452,18 +474,18 @@ independently as <kind>`). Materialized source requirements enter the build as
 ordinary application-owned source dependencies whose current imports feed the
 same fixed point, while compiled requirements feed their own recorded
 `source_requirements` (and under `--static`, archive `imports`) back into it.
-On native executables, `perf.demand_archive_modules` traverses written imports
-of reached archive members: it first honors the application's sources and
-already chosen archives; strict `--static` resolves other reached names through
-the archive pass and rejects missing inventories, missing owners, and `cyclic
-archive import` cycles. A default executable follows an ordinary private archive
-edge only when its dependency is already selected or belongs to the importing
-member's archive, keeping the recorded DSO fallback otherwise. Requirement
-cycle detection (`cyclic source requirement: ...`) checks written source
-imports and reached `source_requirements` on all targets (also traversing
-reached archive `imports` when Unix `--static` is active, separate from
-`perf.demand_archive_modules`'s strict-static `cyclic archive import` check).
-Reached names and archive observations feed worker selection,
+On native and browser executables, `perf.demand_archive_modules` traverses
+written imports of reached archive members: it first honors the application's
+sources and already chosen archives; strict `--static` and browser builds
+resolve other reached names through the archive pass and reject missing owners
+and `cyclic archive import` cycles (strict `--static` also rejects archives
+lacking an `imports` inventory). A default native executable follows an ordinary
+private archive edge only when its dependency is already selected or belongs to
+the importing member's archive, keeping the recorded DSO fallback otherwise.
+Requirement cycle detection (`cyclic source requirement: ...`) checks written
+source imports and reached `source_requirements` on all targets (also traversing
+reached archive `imports` when Unix `--static` or browser is active, separate
+from `perf.demand_archive_modules`'s `cyclic archive import` check).
 the standalone protocol check, and final-link certification. Dormant siblings
 supply physical collision information only: their `imports`,
 `source_requirements`, and nominal interfaces impose no additional logical
@@ -607,6 +629,19 @@ or force-loaded. Backtrace, Lua, platform, `-l`, and final-flag inputs remain
 outside both groups. Darwin uses its continual archive search. `--static` never
 becomes a system `-static` linker option.
 
+When selected Unix providers carry exported `link_inputs`, the driver orders
+them in **producer-grouped dependency order** before emitting their `-l` /
+`-framework` flags: modules sharing one `link_provider` deduplicate into a
+single group, while distinct producers that happen to spell the same flags
+retain their boundaries for archive rescan semantics. Dependent producers come
+before their dependencies; when acyclic logical module imports induce a mutual
+dependency cycle between two multi-module physical providers, the grouped
+emission preserves rescan behavior matching the archive groups above. A
+non-Darwin host rejects any static provider exporting an `"f:"` framework entry.
+No-main links place producer archives before their dependencies, and final-link
+failure diagnostics include a note naming the exported provider link inputs that
+participated in the link.
+
 The generated launcher anchors reached native members (and, when source
 requirements activate the catalog on browser, app-owned source objects
 excluding the synthetic test runner) through their hidden resolvers; it does
@@ -653,10 +688,10 @@ Before publication of a native provider pair, the driver:
 
 1. validates every logical protocol in the staged DSO;
 2. scans the staged archive and checks its exact intended key set;
-3. compares embedded ABI/types/layouts, optional `source_requirements`, and
-   optional `dynamic_providers` (including clean absence when empty) with the
-   DSO callables (`driver.compare_archive_entries` and
-   `driver.validate_library_image_fresh`);
+3. compares embedded ABI/types/layouts, optional `source_requirements`,
+   optional `dynamic_providers`, and optional `link_inputs`/`link_provider`
+   (including clean absence when empty) with the DSO callables
+   (`driver.compare_archive_entries` and `driver.validate_library_image_fresh`);
 4. force-loads only the staged archive into a private validation DSO, with the
    same final native policy; and
 5. validates that image's ABI/types/init/Lua-open entries in a fresh process.
@@ -866,8 +901,8 @@ with the same split-part diagnostic. This check replaces the host
 `_loadlib` inspection that native publication performs; it is not a disabled
 check, and publication then runs the [executing protocol
 check](browser-target.md#the-executing-protocol-runner), which links a probe
-image against the staged archive and runs it under Node.
-
+image against the staged archive (plus any external compiled browser archive
+dependencies it reaches transitively) and runs it under Node.
 ### Archive-only publication and native companions
 
 `driver.publish_provider_bundle(nil, staged_archive, public_archive, {

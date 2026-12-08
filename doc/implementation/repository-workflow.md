@@ -20,8 +20,8 @@ export PATH="$PREFIX/bin:$PATH"
 export TITAN_BUILD_PROFILE=validation
 make lua
 make luarocks
-luarocks make titan-0.6.4-1.rockspec
-luarocks test --prepare titan-0.6.4-1.rockspec
+luarocks make titan-0.6.5-1.rockspec
+luarocks test --prepare titan-0.6.5-1.rockspec
 ```
 
 Use a distinct prefix and source copy for each concurrent repository build. A
@@ -119,9 +119,9 @@ runtime code that writes the stack through Lua internals is not checked.
 
 | Command, from the repository root | Purpose |
 | --- | --- |
-| `make test` | Prepare the selected SDK, reinstall the current compiler/provider with `luarocks make --force titan-0.6.4-1.rockspec`, and run the complete mixed suite through `luarocks test titan-0.6.4-1.rockspec`. |
+| `make test` | Prepare the selected SDK, reinstall the current compiler/provider with `luarocks make --force titan-0.6.5-1.rockspec`, and run the complete mixed suite through `luarocks test titan-0.6.5-1.rockspec`. |
 | `TITAN_JOBS=8 TITAN_ROCK_TEST_JOBS=7 make -j8 test` | Wider variant: one eight-slot Make pool for preparation and both test domains, each `titanc` capped at eight, with seven Busted workers beside the overlapped native build. Without these settings every phase uses one four-slot pool with GNU Make 4.2 or later. |
-| `luarocks test titan-0.6.4-1.rockspec` | Run against an already current install; its active `bin` on `PATH` is sufficient. It does not build the rock. |
+| `luarocks test titan-0.6.5-1.rockspec` | Run against an already current install; its active `bin` on `PATH` is sufficient. It does not build the rock. |
 | `make rock-test` | Both test domains: per-file Busted workers (default three) with the native aggregate build in their pool, then the parallel native run. A failure in one domain does not skip the other. In validation with no `PREFIX/bin/titanc`, it runs `make test` instead. |
 | `make busted-test` | Busted only: every classified spec file once, across `TITAN_ROCK_TEST_JOBS` (default four) isolated workers in a `TITAN_JOBS` pool. |
 | `make busted-test BUSTED_FILTER='for loop'` | Busted only, as one focused process. |
@@ -181,7 +181,7 @@ certification still run and are not object compilations):
 
 ```sh
 make titan-stdlib-test-build
-luarocks make --force titan-0.6.4-1.rockspec
+luarocks make --force titan-0.6.5-1.rockspec
 make titan-stdlib-test-build TITAN_VERBOSE=1 2>&1 | tee /tmp/native-identical-reinstall.log
 grep -Eq '^Titan object hit ' /tmp/native-identical-reinstall.log
 grep -Eq '^Titan native hit ' /tmp/native-identical-reinstall.log

@@ -529,6 +529,7 @@ console.log(`portable peer: ${await peerTests(pathToFileURL(process.argv[2]))} a
             paths.join(browser_paths.include, "titan.h"),
             paths.join(browser_paths.include, "transfer.h"),
             paths.join(browser_paths.include, "titan/ffi.h"),
+            paths.join(browser_paths.include, "titan/scope.h"),
             paths.join(browser_paths.include, "titan/browser.h"),
             assets.runtime,
             assets.factory,
@@ -1109,7 +1110,7 @@ end
             assert(strategy:read_file(browser_paths.lua_record)))
 
         -- Common Titan headers were staged without copying native Lua headers into include/.
-        for _, rel in ipairs({ "minicoro.h", "titan.h", "transfer.h", "titan/ffi.h", "titan/browser.h" }) do
+        for _, rel in ipairs({ "minicoro.h", "titan.h", "transfer.h", "titan/ffi.h", "titan/scope.h", "titan/browser.h" }) do
             assert.equal("file", strategy:stat(paths.join(browser_paths.include, rel)).kind, rel)
         end
         assert.is_nil(strategy:stat(paths.join(browser_paths.include, "lua.h")))
@@ -1266,7 +1267,7 @@ end
         for _, name in ipairs(staged_lua_headers) do
             expected_digest_files[#expected_digest_files + 1] = paths.join(browser_paths.lua_source, name)
         end
-        for _, rel in ipairs({ "minicoro.h", "titan.h", "transfer.h", "titan/ffi.h", "titan/browser.h" }) do
+        for _, rel in ipairs({ "minicoro.h", "titan.h", "transfer.h", "titan/ffi.h", "titan/scope.h", "titan/browser.h" }) do
             expected_digest_files[#expected_digest_files + 1] = paths.join(browser_paths.include, rel)
         end
         for _, key in ipairs({

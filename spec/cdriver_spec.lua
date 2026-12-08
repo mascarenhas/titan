@@ -931,9 +931,9 @@ describe("completed C header payload transport", function()
         local strategy = compiler_io.new_sync()
         local options = { io = strategy, cache_adapter = adapter, compiler_include_dirs = {} }
         local first, include = assert_process_file(path, options)
-        assert.equal(8, cdriver.HEADER_CACHE_VERSION)
+        assert.equal(9, cdriver.HEADER_CACHE_VERSION)
         local key, payload = next(payloads)
-        assert.matches("^c%-header%-v8", key)
+        assert.matches("^c%-header%-v9", key)
         local saved = assert(cpp.decode_graph(payload))
         assert.equal(version.C_HEADER_CACHE_VERSION, saved.version)
         local origin
@@ -948,7 +948,7 @@ describe("completed C header payload transport", function()
         assert.not_equal(first, restored)
         assert.same(semantic_inputs(include.c_header_dependencies),
             semantic_inputs(restored_include.c_header_dependencies))
-        saved.version = 7
+        saved.version = 8
         payloads[key] = assert(cpp.encode_graph(saved))
         cdriver.clear_process_cache(strategy)
         assert_process_file(path, options)

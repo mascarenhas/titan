@@ -922,7 +922,7 @@ release**; prerelease compiler and language-server changes move together without
 bumping this marker. It is independent from `driver.TITAN_ABI_VERSION` (`"2"`)
 and persisted cache/record schema versions owned in `titan-compiler/version.lua`
 (`OBJECT_RECORD_SCHEMA`, `TITAN_LINK_RECORD_SCHEMA`, `TITAN_NATIVE_RECORD_SCHEMA`,
-`C_HEADER_CACHE_VERSION = 8`, `PROJECT_CACHE_VERSION = 6`,
+`C_HEADER_CACHE_VERSION = 9`, `PROJECT_CACHE_VERSION = 6`,
 `SOURCE_INTERFACE_FORMAT = "titan-source-interface-v2"`). A client must reject
 an absent, noninteger, or different marker before invoking these options.
 
@@ -1224,8 +1224,8 @@ result and baseline keys (`cprobe.Service:_digest`). Those keys keep the
 lowercase hexadecimal spelling of the pure-Lua digest, so probe-cache entries
 are shared between native and pure-Lua compilations.
 
-The `c-header-v8` payload (`c-parser/cdriver.lua` `HEADER_CACHE_VERSION`, set
-from `version.C_HEADER_CACHE_VERSION = 8`) stores the closed
+The `c-header-v9` payload (`c-parser/cdriver.lua` `HEADER_CACHE_VERSION`, set
+from `version.C_HEADER_CACHE_VERSION = 9`) stores the closed
 extracted-declaration graph described in [FFI
 internals](ffi-internals.md#checker-rules); it excludes CPP macro environments,
 token/spacing sidecars, body definitions, and parser records. Fresh processing
@@ -1265,7 +1265,7 @@ the complete file/search closure and clones its mutable context. Changes to
 ordered flags, macros, selection or physical inputs rebuild that context;
 failed scans or probes publish none.
 
-The `ffi-conversion-v8` payload (`titan-compiler/foreigncache.lua` `KIND`)
+The `ffi-conversion-v9` payload (`titan-compiler/foreigncache.lua` `KIND`)
 stores one module-wide namespace's final converted C module; its contents and
 replay are described in [FFI internals](ffi-internals.md#checker-rules). Its
 key includes module/source identity, the combined header graph key, complete
@@ -2595,6 +2595,7 @@ path with `.mjs` appended. The details are in the browser-target chapter:
   [-t|--tree <srcroot>] [-T|--target <label>] [-o|--output <dir>] \
   [-I|--include-dir <dir>]... [-D|--define <def>]... [--cflag <arg>]... \
   [-L|--library-dir <dir>]... [-l|--link <libs>]... [--ldflag <arg>]... \
+  [--export-lib <name>]... [--export-framework <name>]... \
   [--c-source <file>]... [--print-c-objects] \
   [-X|--extra-object <payload>...] [<module>...]
 ```
@@ -2644,8 +2645,13 @@ Repeatable `-I`/`--include-dir`, `-D`/`--define`, and `--cflag` options append
 to the normalized compile flags after `TITAN_EXTRA_CPPFLAGS`/`CFLAGS` and
 before the SDK include roots. Repeatable `-L`/`--library-dir`, `-l`/`--link`
 (comma-separated or repeated), and `--ldflag` options append to the normalized
-link flags after `TITAN_EXTRA_LDFLAGS` in exact command-line order. Repeatable
-`--c-source` options compile and certify C files into `<output>/.native/` with
+link flags after `TITAN_EXTRA_LDFLAGS` in exact command-line order. On Linux
+and macOS providers, repeatable `--export-lib` and (on macOS) `--export-framework`
+link those system libraries/frameworks into the provider and record them in
+`link_inputs` / `link_provider` metadata so static consumers replay them in
+producer-grouped dependency order (rejected on Windows, `--target browser`,
+`--exe`, `--test`, `-c`, and `--lint`). Repeatable `--c-source` options compile
+and certify C files into `<output>/.native/` with
 the invocation's generated-C compile prefix and link their objects before
 `-X`/`--extra-object` payloads. With `-c`, `--print-c-objects` writes the
 absolute path of each certified object, one line per `--c-source` argument in
@@ -2672,8 +2678,8 @@ Before creating a resolver, `titanc` rejects:
 * `--incremental` with `--print-ast`;
 * any `--coverage-*` option without `--coverage`;
 * `--static` on Windows;
-* `-c`/`--compile-only` with `--exe`, `-l`, `-L`, `--ldflag`, `-X`, or
-  `--no-uv-bootstrap`;
+* `-c`/`--compile-only` with `--exe`, `-l`, `-L`, `--ldflag`, `--export-lib`,
+  `--export-framework`, `-X`, or `--no-uv-bootstrap`;
 * `--test-dir` or `--test-exclude` without `--test`, or `--test-exclude`
   without `--test-dir`;
 * `--print-c-objects` without `-c` and at least one `--c-source`, or with
@@ -2739,7 +2745,7 @@ or `--lint-format` without `--lint`; then, with `--lint`, every build, link,
 output, and `--print-*` switch (`-o`, `--exe`, `-c`, `--static`,
 `--source-first`, `--incremental`, `--no-source-records`, the `--coverage`
 family, `--c-source`, `--print-c-objects`, `-X`, `-l`, `-L`, `--cflag`,
-`--ldflag`, `--c-parts`, `-j`, `--pretty-print`, `--no-line-directives`,
+`--ldflag`, `--export-lib`, `--export-framework`, `--c-parts`, `-j`, `--pretty-print`, `--no-line-directives`,
 `--no-uv-bootstrap`, `--print-ast`, `--print-root`), the `--test-dir` and
 `--test-exclude` dependencies, a format other than `human` or `json`, and
 `--lua` in an installed compiler. The three rule options share one ordered
@@ -3104,6 +3110,10 @@ matchers rely on resolved declarations and types, never on spellings:
   `_shorthand_record_call` mark that the checker sets when it rewrites
   `Record(...)`. The advice is to delete only `.new`, so written owner type
   arguments stay.
+* `c-number-condition` (`check_c_number_condition`, promoted default warning)
+  flags testing a non-`_Bool` `Type.CInteger` or `Type.CFloat` expression as a
+  condition in `if`, `while`, `repeat ... until`, `not`, or the left operand of
+  `and`/`or`, where C numbers are always truthy in Titan.
 * `unmatched-public-test-signature` uses `test_runner.is_test_function` for
   public monomorphic top-level `test_*` functions of a module importing
   `titan.test` and only describes the missed discovery.
@@ -3173,7 +3183,7 @@ error-expectation helpers live in another module. An opt-in rule with no
 corpus diagnostic passes that gate vacuously; its evidence is the curated
 positives and near misses in `spec/linter_spec.lua`.
 
-Three of the four default candidates are promoted. Their adjudication ran
+Four of the five default candidates are promoted (`unused-local-binding`, `unused-lambda-param`, `prefer-record-call-shorthand`, and `c-number-condition`). The initial adjudication ran
 `titanc --lint --lint-enable=all` over the standard library (`titan.*` from a
 checkout) and the native suites (`spec/stdlib/titan` with `--test
 --test-dir`), applied every advertised fix to a copy of both corpora, and

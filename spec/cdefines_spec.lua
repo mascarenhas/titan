@@ -1,5 +1,6 @@
 local cdefines = require "c-parser.cdefines"
 local c99 = require "c-parser.c99"
+local cdriver = require "c-parser.cdriver"
 
 local function register(text)
     local types = {}
@@ -797,5 +798,115 @@ describe("C object-like macro metadata", function()
         local negated = register("! 0")
         assert.equal("!", negated.macro_expression.op)
         assert.same({ "int" }, negated.type)
+    end)
+end)
+
+describe("C compound-literal object macros", function()
+    local AGGREGATES = "spec/fixtures/ffi_065/macro_aggregates.h"
+    -- Accepted by intake. The checker's conversion decides on the type.
+    local INTAKE_ACCEPTED = {
+        "AGG_PLAIN", "AGG_PARENTHESIZED", "AGG_DESIGNATED",
+        "AGG_ENUMERATOR_DESIGNATOR", "AGG_RED", "AGG_UNION", "AGG_HOLDER",
+        "AGG_OPERATORS", "AGG_SIZES", "AGG_CAST", "AGG_TAG", "AGG_REDEFINED",
+        "AGG_SCALAR", "AGG_ARRAY", "AGG_ARRAY_TYPEDEF", "AGG_INCOMPLETE",
+        "AGG_FLEXIBLE", "AGG_POINTER", "AGG_NESTED_POINTER",
+        "AGG_FUNCTION_POINTER",
+    }
+    local INTAKE_REJECTED = {
+        AGG_CALL = "calls a function",
+        AGG_NESTED_CALL = "calls a function",
+        AGG_ADDRESS = "takes an address",
+        AGG_STRING = "contains a string",
+        AGG_STRING_VALUE = "contains a string",
+        AGG_OBJECT = "names 'agg_global', which is not a C enumerator",
+        AGG_INCREMENT = "has a side effect",
+        AGG_ASSIGNMENT = "has a side effect",
+        AGG_COMMA = "uses the comma operator",
+        AGG_SIZEOF_EXPRESSION = "takes the size of an expression",
+        AGG_SIZEOF_VARIABLE = "takes the size of a type whose size is not constant",
+        AGG_POINTER_CAST = "casts to a non-arithmetic type",
+    }
+
+    local function process()
+        local ftypes, err = cdriver.process_file(AGGREGATES)
+        assert(ftypes, err)
+        return ftypes
+    end
+
+    it("publishes each compound literal with its declared type and intake verdict",
+    function()
+        local ftypes = process()
+        for _, name in ipairs(INTAKE_ACCEPTED) do
+            local declaration = assert(ftypes[name], name)
+            assert.is_true(declaration._macro_aggregate, name)
+            assert.is_nil(declaration._macro_aggregate_rejection, name)
+            assert.is_nil(declaration._macro_cast, name)
+        end
+        for name, reason in pairs(INTAKE_REJECTED) do
+            local declaration = assert(ftypes[name], name)
+            assert.is_true(declaration._macro_aggregate, name)
+            assert.equal(reason, declaration._macro_aggregate_rejection, name)
+        end
+
+        assert.same({ "agg_size" }, ftypes.AGG_PLAIN.type)
+        assert.same({ "agg_color" }, ftypes.AGG_RED.type)
+        assert.equal("struct", ftypes.AGG_TAG.type[1].type)
+        assert.equal("agg_color", ftypes.AGG_TAG.type[1].name)
+        assert.same({ "int" }, ftypes.AGG_ARRAY.type)
+        assert.same({ "" }, ftypes.AGG_ARRAY.idxs)
+        -- Member reads of a temporary are not values of the literal's type.
+        assert.is_nil(ftypes.AGG_MEMBER)
+        assert.is_nil(ftypes.AGG_MEMBER_UNPARENTHESIZED)
+    end)
+
+    it("keeps outer casts on the cast path", function()
+        local types = cast_type_list()
+        cdefines.register_define(types, "FFI_CAST",
+            "( ffi_handler ) ( ( ffi_handler ) 0 )", {})
+        assert.truthy(types.FFI_CAST._macro_cast)
+        assert.is_nil(types.FFI_CAST._macro_aggregate)
+    end)
+
+    it("judges initializers against the header's enumerators and typedefs", function()
+        local function verdict(text)
+            local types = {
+                typedef_names = { pair = true, byte = true, pointer = true },
+                pair = { type = "typedef", name = "pair",
+                    def = { { type = "struct", name = "pair" } } },
+                byte = { type = "typedef", name = "byte", def = { "unsigned", "char" } },
+                pointer = { type = "typedef", name = "pointer", def = { "char", "*" } },
+                FIRST = { type = "enum", values = { { name = "FIRST" } } },
+            }
+            cdefines.register_define(types, "FFI_LITERAL", text, {})
+            local declaration = assert(types.FFI_LITERAL, text)
+            assert.is_true(declaration._macro_aggregate, text)
+            return declaration._macro_aggregate_rejection
+        end
+
+        assert.is_nil(verdict("( pair ) { FIRST , - FIRST }"))
+        assert.is_nil(verdict("( pair ) { . FIRST = FIRST , [ FIRST ] = 1 }"))
+        assert.is_nil(verdict("( pair ) { ( byte ) 1 , ( unsigned long ) FIRST }"))
+        assert.is_nil(verdict("( pair ) { sizeof ( pair ) , sizeof ( byte [ 4 ] ) }"))
+        assert.is_nil(verdict("( pair ) { 1.5e3f , 'a' , L'b' , 0x10 , .5 }"))
+        assert.is_nil(verdict("( pair ) { { { 1 } } , ( pair ) { 2 } }"))
+        assert.equal("names 'SECOND', which is not a C enumerator",
+            verdict("( pair ) { SECOND }"))
+        assert.equal("casts to a non-arithmetic type",
+            verdict("( pair ) { ( pointer ) 0 }"))
+        assert.equal("casts to a non-arithmetic type",
+            verdict("( pair ) { ( char * ) 0 }"))
+        assert.equal("casts to a non-arithmetic type",
+            verdict("( pair ) { ( pair ) 0 }"))
+        assert.equal("reads an object", verdict("( pair ) { * ( byte * ) 0 }"))
+        assert.equal("reads an object",
+            verdict("( pair ) { ( ( pair ) { 1 } ) . FIRST }"))
+        assert.equal("has a side effect", verdict("( pair ) { -- FIRST }"))
+        assert.equal("calls a function", verdict("( pair ) { ( ( byte ) 1 ) ( ) }"))
+        assert.equal("reads an object", verdict("( pair ) { ( pair ) { 1 } . FIRST }"))
+        assert.equal("takes the size of a type whose size is not constant",
+            verdict("( pair ) { sizeof ( char [ FIRST ] ) }"))
+        -- The first reason in source order is reported.
+        assert.equal("takes an address",
+            verdict("( pair ) { 1 , { & FIRST } , f ( ) }"))
     end)
 end)

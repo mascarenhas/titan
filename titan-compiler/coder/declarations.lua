@@ -219,12 +219,26 @@ function genluaentry(tlcontext, titan_name, titan_entry, typ, loc,
         table.insert(pnames, "_varargs")
         table.insert(pnames, "_start")
     end
+    local outparam_exprs = {}
     for i = 2, #typ.rettypes do
         local ptype = typ.rettypes[i]
         local pname = "_outparam_" .. i
-        table.insert(pnames, "&" .. pname)
-        table.insert(stats, cvardecl(tlcontext, ptype, pname)
-            .. " = " .. initval(ptype) .. ";")
+        if types.is_unassignable_c_aggregate(ptype) then
+            local box = "_outparam_box_" .. i
+            table.insert(stats, render(
+                "union { $FIELD; unsigned char raw[sizeof($CTYPE)]; } $BOX;", {
+                    FIELD = cvardecl(tlcontext, ptype, "val"),
+                    CTYPE = ctype(ptype),
+                    BOX = box,
+                }))
+            outparam_exprs[i] = box .. ".val"
+            table.insert(pnames, "&" .. box .. ".val")
+        else
+            outparam_exprs[i] = pname
+            table.insert(pnames, "&" .. pname)
+            table.insert(stats, cvardecl(tlcontext, ptype, pname)
+                .. " = " .. initval(ptype) .. ";")
+        end
     end
     local flexrettype = typ.flexrettype
     if flexrettype then
@@ -276,15 +290,15 @@ function genluaentry(tlcontext, titan_name, titan_entry, typ, loc,
         local fixedsets = {}
         if rettype then
             table.insert(fixedsets,
-                setboxed(tlcontext, rettype, "s2v(_firstret)", "res") .. ";")
+                coder._box_erased(tlcontext, rettype, "s2v(_firstret)", "res") .. ";")
         end
         for i = 2, #typ.rettypes do
             table.insert(fixedsets, render([[
                 $SETSLOT;
             ]], {
-                SETSLOT = setboxed(tlcontext, typ.rettypes[i],
+                SETSLOT = coder._box_erased(tlcontext, typ.rettypes[i],
                     "s2v(_firstret + " .. c_integer_literal(i - 1) .. ")",
-                    "_outparam_" .. i),
+                    outparam_exprs[i]),
             }))
         end
         table.insert(stats, render([[
@@ -307,7 +321,7 @@ function genluaentry(tlcontext, titan_name, titan_entry, typ, loc,
             NFIXED = c_integer_literal(#typ.rettypes),
             CALL = call,
             FIXEDSETS = table.concat(fixedsets, "\n"),
-            SETFLEX = setboxed(tlcontext, flexrettype,
+            SETFLEX = coder._box_erased(tlcontext, flexrettype,
                 "s2v(_firstret + " .. c_integer_literal(#typ.rettypes)
                 .. " + _fri)", "_flexdesc.args[_fri]"),
         }))
@@ -336,7 +350,7 @@ function genluaentry(tlcontext, titan_name, titan_entry, typ, loc,
             DECL = cvardecl(tlcontext, rettype, "res"),
             NAME = call_entry,
             PARAMS = table.concat(pnames, ", "),
-            SETSLOT = setboxed(tlcontext, rettype, "s2v(_firstret)", "res"),
+            SETSLOT = coder._box_erased(tlcontext, rettype, "s2v(_firstret)", "res"),
             NRET = #typ.rettypes
         }))
         for i = 2, #typ.rettypes do
@@ -344,8 +358,8 @@ function genluaentry(tlcontext, titan_name, titan_entry, typ, loc,
                 $SETSLOT;
                 _firstret++;
             ]], {
-                SETSLOT = setboxed(tlcontext, typ.rettypes[i],
-                    "s2v(_firstret)", "_outparam_" .. i)
+                SETSLOT = coder._box_erased(tlcontext, typ.rettypes[i],
+                    "s2v(_firstret)", outparam_exprs[i])
             }))
         end
     end
@@ -493,20 +507,21 @@ function coder._emit_callable_adapter(tlcontext, site)
         ctx, adapter, roots, loc)
     local handoff = {}
     for index = 2, #adapter.target.rettypes do
-        handoff[#handoff + 1] = render([[
-            *_ia_out_$INDEX = _ia_interface_result_$INDEX;
-        ]], {
-            INDEX = c_integer_literal(index),
-        })
+        local rtype = adapter.target.rettypes[index]
+        local val_expr = types.is_unassignable_c_aggregate(rtype)
+            and ("_ia_interface_result_" .. tostring(index) .. "_box.val")
+            or ("_ia_interface_result_" .. tostring(index))
+        handoff[#handoff + 1] = coder._write_outparam(
+            rtype, "_ia_out_" .. tostring(index), val_expr)
     end
     local finish
     if #adapter.target.rettypes == 0 then
         finish = "L->top.p = _base;\nreturn;"
     else
-        finish = [[
-            L->top.p = _base;
-            return _ia_interface_result_1;
-        ]]
+        local ret1 = types.is_unassignable_c_aggregate(adapter.target.rettypes[1])
+            and "_ia_interface_result_1_box.val"
+            or "_ia_interface_result_1"
+        finish = "L->top.p = _base;\nreturn " .. ret1 .. ";"
     end
     local root_preamble
     if ctx.nslots > 0 then
@@ -631,6 +646,8 @@ local function needs_producer_unit(node, seen)
     if type(node) ~= "table" or seen[node] then return false end
     seen[node] = true
     if node._tag == "Ast.Decl" and node._c_allocation_plan then return true end
+    -- An adopting statement calls the module-private helper and invoker.
+    if node._tag == "Ast.StatAdopt" then return true end
     if node._tag == "Ast.ExpCast"
        and casts_function_pointer(foreign_cast_operation(node)) then
         return true
@@ -701,6 +718,14 @@ function coder._foreign_temp(ctx, typ, prefix)
     return coder._render_c_declaration(coder._c_value_type(typ), name) .. ";", name
 end
 
+-- A C struct or union temporary is declared with its initializer: its
+-- members may be const, which rules out a later assignment.
+local function is_c_struct_or_union(typ)
+    local resolved = types.resolve_c_typedef(typ)
+    return resolved ~= nil
+        and (resolved._tag == "Type.CStruct" or resolved._tag == "Type.CUnion")
+end
+
 -- Implementation notes: doc/implementation/foreign-functions.md#exact-raw-c-lowering-and-sequencing
 function coder._foreign_freeze(ctx, node, target, prefix)
     local literal = foreign_string_literal(node)
@@ -713,8 +738,15 @@ function coder._foreign_freeze(ctx, node, target, prefix)
     if resolved and resolved._tag == "Type.CArray" then
         typ = cdeclarator.adjust_parameter_type(typ)
     end
+    local value = exp
+    if is_c_struct_or_union(typ) then
+        -- C has no cast to an aggregate type, and the checker already
+        -- required the exact type.
+        local decl, name = coder._foreign_temp(ctx, typ, prefix)
+        return table.concat({ stats, decl:sub(1, -2) .. " = " .. value .. ";" }, "\n"), name
+    end
     local decl, name = coder._foreign_temp(ctx, typ, prefix)
-    local value = target and foreigncast(exp, target) or exp
+    value = target and foreigncast(exp, target) or exp
     return table.concat({ stats, decl, name .. " = " .. value .. ";" }, "\n"), name
 end
 
@@ -828,8 +860,12 @@ function coder._foreign_raw_call(ctx, node)
         return table.concat(stats, "\n"), "((void)0)"
     end
     local decl, result = coder._foreign_temp(ctx, signature.ret, "result")
-    stats[#stats + 1] = decl
-    stats[#stats + 1] = result .. " = " .. call .. ";"
+    if is_c_struct_or_union(signature.ret) then
+        stats[#stats + 1] = decl:sub(1, -2) .. " = " .. call .. ";"
+    else
+        stats[#stats + 1] = decl
+        stats[#stats + 1] = result .. " = " .. call .. ";"
+    end
     return table.concat(stats, "\n"), result
 end
 
@@ -875,6 +911,10 @@ function coder._foreign_raw_exp(ctx, node)
         return stats, foreigncast(exp, node._type)
     elseif tag == "Ast.ExpAdjust" then
         return coder._foreign_raw_exp(ctx, node.exp)
+    elseif tag == "Ast.ExpForeignLiteral" then
+        return coder._foreign_raw_c_literal(ctx, node, function(exp)
+            return coder._foreign_freeze(ctx, exp, nil, "field")
+        end)
     elseif tag == "Ast.ExpUnop" then
         local stats, exp = coder._foreign_freeze(
             ctx, node.exp,
@@ -963,6 +1003,9 @@ local function foreign_raw_stat_dispatch(ctx, node)
                         coder._c_value_type(decl._type), decl._foreign_cname)
                 end
                 out[#out + 1] = coder._automatic_allocation_storage(plan, home)
+            elseif is_c_struct_or_union(decl._type) then
+                -- Declared with its initializer below.
+                decl._foreign_cname = "_foreign_local_" .. suffix
             else
                 decl._foreign_cname = "_foreign_local_" .. suffix
                 out[#out + 1] = coder._render_c_declaration(
@@ -981,9 +1024,15 @@ local function foreign_raw_stat_dispatch(ctx, node)
         end
         for index, decl in ipairs(node.decls) do
             if not decl._c_allocation_plan then
-                out[#out + 1] = decl._foreign_cname .. " = "
-                    .. assert(values[index],
-                        "foreign local declaration has no initializer") .. ";"
+                local value = assert(values[index],
+                    "foreign local declaration has no initializer")
+                if is_c_struct_or_union(decl._type) then
+                    out[#out + 1] = coder._render_c_declaration(
+                        coder._c_value_type(decl._type), decl._foreign_cname)
+                        .. " = " .. value .. ";"
+                else
+                    out[#out + 1] = decl._foreign_cname .. " = " .. value .. ";"
+                end
             end
         end
         return table.concat(out, "\n")
@@ -1067,8 +1116,143 @@ local function foreign_raw_stat_dispatch(ctx, node)
             .. coder._foreign_raw_block(ctx, node.block),
             "}",
         }, "\n")
+    elseif tag == "Ast.StatAdopt" then
+        return coder._foreign_adopt_stat(ctx, node)
     end
     error("unsupported statement in foreign function: " .. tostring(tag))
+end
+
+-- Implementation notes: doc/implementation/foreign-functions.md#state-scopes
+-- Names of the two module-private functions of one adopting statement: the
+-- helper holding its do/catch bodies as an ordinary Titan function, and the
+-- never-inlined invoker that owns the adoption's only setjmp.
+function coder._adopt_helper_name(modname, adopt)
+    return coder._private_symbol(modname, "adopt",
+        adopt.foreign.name .. "_" .. adopt.index)
+end
+
+function coder._adopt_invoker_name(modname, adopt)
+    return coder._private_symbol(modname, "adopt_invoke",
+        adopt.foreign.name .. "_" .. adopt.index)
+end
+
+local function adopt_result_type(fnode)
+    local ret = types.resolve_c_typedef(fnode._type.ret)
+    return ret._tag ~= "Type.CVoid" and fnode._type.ret or nil
+end
+
+-- The statement inside the foreign function. Its outcome `_adopt_disp_N` and
+-- every C variable the bodies use stay in this frame, which calls no setjmp:
+-- the helper writes them through pointers, so their values are determinate
+-- after a fault of the bodies. A refusal or fault runs `else`; a return of
+-- the bodies returns its value from here; completion continues after `end`.
+function coder._foreign_adopt_stat(ctx, node)
+    local helper = node._helper
+    local adopt = helper._adopt
+    local modname = ctx.tlcontext.module
+    ctx.local_count = ctx.local_count + 1
+    local id = tostring(ctx.local_count)
+    local stats, token = coder._foreign_raw_exp(ctx, node.scope)
+    local args = { token, "&_adopt_disp_" .. id }
+    for _, decl in ipairs(helper._adopt_captures or {}) do
+        args[#args + 1] = "&" .. assert(decl._foreign_cname,
+            "adopted C variable has no foreign name")
+    end
+    local rettype = adopt_result_type(adopt.foreign)
+    local call = coder._adopt_invoker_name(modname, adopt)
+        .. "(" .. table.concat(args, ", ") .. ")"
+    local out = { "{", stats, "int _adopt_disp_" .. id .. " = TITAN_ADOPT_DONE;" }
+    if rettype then
+        out[#out + 1] = coder._render_c_declaration(
+            coder._c_value_type(rettype), "_adopt_ret_" .. id)
+            .. " = " .. call .. ";"
+        out[#out + 1] = "if (_adopt_disp_" .. id
+            .. " == TITAN_ADOPT_RETURN) return _adopt_ret_" .. id .. ";"
+    else
+        out[#out + 1] = call .. ";"
+        out[#out + 1] = "if (_adopt_disp_" .. id
+            .. " == TITAN_ADOPT_RETURN) return;"
+    end
+    if node.elseblock then
+        out[#out + 1] = "if (_adopt_disp_" .. id .. " != TITAN_ADOPT_DONE) "
+            .. coder._foreign_raw_block(ctx, node.elseblock)
+    end
+    if rettype and node._no_fallthrough then
+        -- The bodies never complete and `else` never falls through, so the
+        -- outcome is never DONE here; C cannot see that.
+        out[#out + 1] = "return _adopt_ret_" .. id .. ";"
+    end
+    out[#out + 1] = "}"
+    return table.concat(out, "\n")
+end
+
+-- The helper and invoker definitions of each adopting statement of `fnode`,
+-- emitted before the foreign function. The invoker's locals are written only
+-- before its setjmp; after a jump it reads nothing but the frame, which
+-- titan_adopt_enter filled in before the setjmp.
+function coder._code_adopt_functions(tlcontext, fnode)
+    local chunks, sigs = {}, {}
+    local modname = tlcontext.module
+    for _, helper in ipairs(fnode._adopt_helpers or {}) do
+        local adopt = helper._adopt
+        codefuncdec(tlcontext, helper)
+        sigs[#sigs + 1] = helper._sig
+        chunks[#chunks + 1] = helper._body
+        local hname = coder._adopt_helper_name(modname, adopt)
+        local iname = coder._adopt_invoker_name(modname, adopt)
+        register_trace_name(tlcontext, iname, modname .. "." .. fnode.name)
+        local params = { "titan_scope_token _tok", "int *_disp" }
+        local args = { "_cb", "_frame.mod", "NULL", "_disp" }
+        for index, decl in ipairs(helper._adopt_captures or {}) do
+            local pname = "_cap_" .. index
+            params[#params + 1] = coder._render_c_declaration(
+                types.CPointer(decl._type, {}), pname)
+            args[#args + 1] = pname
+        end
+        local rettype = adopt_result_type(fnode)
+        local none, call, done
+        if rettype then
+            none = "{\n" .. cvardecl(nil, rettype, "_none") .. " = "
+                .. initval(rettype) .. ";\nreturn _none;\n}"
+            call = cvardecl(nil, rettype, "_result") .. " = " .. hname
+                .. "(" .. table.concat(args, ", ") .. ");"
+            done = "return _result;"
+        else
+            none = "return;"
+            call = hname .. "(" .. table.concat(args, ", ") .. ");"
+            done = "return;"
+        end
+        local signature = cfunctiondecl(rettype, iname,
+            table.concat(params, ", "), false)
+        sigs[#sigs + 1] = "TITAN_SOURCE_LOCAL TITAN_NOINLINE " .. signature .. ";"
+        chunks[#chunks + 1] = definitionline(fnode.loc) .. render([[
+            TITAN_SOURCE_LOCAL TITAN_NOINLINE $SIGNATURE {
+                titan_adopt_frame _frame;
+                lua_State *_cb = titan_adopt_enter(_tok, $ANCHOR,
+                    $RESERVE, &_frame);
+                if (_cb == NULL) {
+                    *_disp = TITAN_ADOPT_REFUSED;
+                    $NONE
+                }
+                if (TITAN_SETJMP(_frame.lj.b) == 0) {
+                    $CALL
+                    titan_adopt_leave(&_frame);
+                    $DONE
+                }
+                titan_adopt_abort(&_frame);
+                *_disp = TITAN_ADOPT_FAULT;
+                $NONE
+            }
+        ]], {
+            SIGNATURE = signature,
+            ANCHOR = coder._scope_anchor(tlcontext),
+            RESERVE = "LUA_MINSTACK + " .. c_integer_literal(helper._nslots or 0),
+            NONE = none,
+            CALL = call,
+            DONE = done,
+        })
+    end
+    return chunks, sigs
 end
 
 function coder._foreign_raw_stat(ctx, node)
@@ -1207,7 +1391,10 @@ function codefuncdec(tlcontext, node)
     local stats = {}
     local rettype = node._type.rettypes[1]
     local fname, tracename
-    if node._tag == "Ast.TopLevelFunc" then
+    if node._adopt then
+        fname = coder._adopt_helper_name(tlcontext.module, node._adopt)
+        tracename = tlcontext.module .. "." .. node.name
+    elseif node._tag == "Ast.TopLevelFunc" then
         fname = func_name(tlcontext.module, node.name, node.islocal)
         tracename = tlcontext.module .. "." .. node.name
     elseif node._tag == "Ast.TopLevelStatic" then
@@ -1231,7 +1418,20 @@ function codefuncdec(tlcontext, node)
     -- (codetry/codereturn) can size + fill the per-try saved-return temps.
     ctx.rettypes = node._type.rettypes
     ctx.flexrettype = node._type.flexrettype or nil
+    ctx.unassignable_result = node._unassignable_result
     local cparams = { "lua_State *L", "Udata *_mod", "CClosure *_fn" }
+    if node._adopt then
+        -- The bodies of an adopting statement: the disposition and each C
+        -- variable of the foreign function they use, by address.
+        ctx.adopt_disp = "(*_adopt_disp)"
+        table.insert(cparams, "int *_adopt_disp")
+        for index, decl in ipairs(node._adopt_captures or {}) do
+            local pname = "_param_adopt_cap_" .. index
+            decl._cvar = "(*" .. pname .. ")"
+            table.insert(cparams, coder._render_c_declaration(
+                types.CPointer(decl._type, {}), pname))
+        end
+    end
     if node._tag == "Ast.TopLevelMethod" then
         -- `self` is a real Decl that capture analysis can mark captured/assigned,
         -- so it is treated exactly like a parameter: anchored when a gc-typed and
@@ -1302,6 +1502,7 @@ function codefuncdec(tlcontext, node)
     -- generated .c.
     local body = emitline(node) .. codestat(ctx, node.block)
     local nslots = ctx.nslots
+    node._nslots = nslots
     -- Patch the try-recovery's reserved-top restore (codetry emits the symbolic
     -- TITAN_RESERVED_NSLOTS so a catch's own slots are GC-scanned) now that the
     -- function-wide high-water mark is final.
@@ -1346,7 +1547,25 @@ function codefuncdec(tlcontext, node)
     -- `nil`-returning function returns the int 0 (the native nil encoding).
     local flexempty = node._type.flexrettype
         and "            _flexout->n_args = 0;\n" or ""
-    if not rettype then
+    if node._adopt then
+        -- Completion: the adopting statement continues after its `end`; the
+        -- returned value is ignored.
+        table.insert(stats, "(*_adopt_disp) = TITAN_ADOPT_DONE;")
+        if rettype then
+            table.insert(stats, render([[
+            {
+                $DECL = $INIT;
+                L->top.p = _base;
+                return _adopt_none;
+            }]], {
+                DECL = cvardecl(nil, rettype, "_adopt_none"),
+                INIT = initval(rettype),
+            }))
+        end
+    end
+    if node._adopt and rettype then
+        -- The completion return above ends the body.
+    elseif not rettype then
         table.insert(stats, flexempty .. [[
             L->top.p = _base;
             return;]])
@@ -1836,6 +2055,7 @@ function codelambdadec(tlcontext, node)
     -- The lambda's own return types (sizes finally saved-return temps).
     ctx.rettypes = node._type.rettypes
     ctx.flexrettype = node._type.flexrettype or nil
+    ctx.unassignable_result = node._unassignable_result
 
     -- Build the capture map and bind each boxed capture's box pointer once at
     -- body entry. By-value captures are read directly from _fn (immutable).

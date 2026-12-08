@@ -858,3 +858,339 @@ function webgl_tex_sub_image_2d_f32(
       gl, target, level, xoffset, yoffset, width, height,
       format, pixel_type, ptr, len as foreign uint32_t)
 end
+
+-- The pixel-span contract every pixel sink below shares, stated once in each
+-- public LDoc: for a `width` x `height` rectangle with row stride `s` and
+-- `bpp` bytes per pixel under the caller's pixel-store state, the bytes read
+-- or written are `(height - 1) * s + width * bpp`.
+
+local const MIN_I32 = -0x80000000
+local const MAX_I32 = 0x7fffffff
+
+-- A signed 32-bit coordinate as the two's-complement word the host decodes.
+local function checked_s32(val: integer, label: string): foreign uint32_t
+  if val < MIN_I32 or val > MAX_I32 then
+    raise "browser " .. label .. " is out of signed 32-bit range"
+  end
+  return (val & MAX_U32) as foreign uint32_t
+end
+
+-- A caller-supplied pointer range: a nil pointer only with no bytes.
+local function checked_pointer_bytes(ptr: foreign const *void, byte_length: integer): (foreign const *unsigned char, foreign uint32_t)
+  const len = checked_u32(byte_length, "byte_length")
+  if ptr == nil then
+    if byte_length ~= 0 then
+      raise "browser source pointer is nil but byte_length is nonzero"
+    end
+    return nil, len
+  end
+  return ptr as foreign const *unsigned char, len
+end
+
+local function sink_pixels_call(
+    handle: BrowserHandle,
+    op: foreign uint32_t,
+    params: foreign *uint32_t,
+    argc: integer,
+    ptr: foreign const *unsigned char,
+    len: foreign uint32_t)
+  const state = handle:checked_state()
+  local response = foreign titan_browser_response.new()
+  defer response_dispose(response)
+  ffi.titan_browser_host_bytes_sink(
+      state, op, handle.slot, handle.generation, ptr, len, nil, 0, argc as foreign uint32_t, params, response)
+  check_response(response)
+end
+
+local function sink_read_pixels_raw(
+    gl: BrowserHandle, x: integer, y: integer, width: integer, height: integer,
+    format: integer, pixel_type: integer, ptr: foreign const *unsigned char, len: foreign uint32_t)
+  local params = foreign uint32_t.new_array(6)
+  params[0] = checked_s32(x, "x")
+  params[1] = checked_s32(y, "y")
+  params[2] = checked_i31(width, "width")
+  params[3] = checked_i31(height, "height")
+  params[4] = checked_u32(format, "format")
+  params[5] = checked_u32(pixel_type, "pixel_type")
+  sink_pixels_call(gl, ffi.TITAN_BROWSER_SINK_WEBGL_READ_PIXELS as foreign uint32_t, params, 6, ptr, len)
+end
+
+local function sink_put_image_data_raw(
+    ctx2d: BrowserHandle, ptr: foreign const *unsigned char, len: foreign uint32_t,
+    width: integer, height: integer, dx: integer, dy: integer,
+    dirty_x: integer?, dirty_y: integer?, dirty_width: integer?, dirty_height: integer?)
+  checked_rgba_dimensions(width, height)
+  local params = foreign uint32_t.new_array(9)
+  params[0] = width as foreign uint32_t
+  params[1] = height as foreign uint32_t
+  params[2] = checked_s32(dx, "dx")
+  params[3] = checked_s32(dy, "dy")
+  if dirty_x ~= nil and dirty_y ~= nil and dirty_width ~= nil and dirty_height ~= nil then
+    params[4] = 1
+    params[5] = checked_s32(dirty_x, "dirty_x")
+    params[6] = checked_s32(dirty_y, "dirty_y")
+    params[7] = checked_i31(dirty_width, "dirty_width")
+    params[8] = checked_i31(dirty_height, "dirty_height")
+  elseif dirty_x ~= nil or dirty_y ~= nil or dirty_width ~= nil or dirty_height ~= nil then
+    raise "browser putImageData dirty rectangle needs all four of dirty_x, dirty_y, dirty_width and dirty_height"
+  end
+  sink_pixels_call(ctx2d, ffi.TITAN_BROWSER_SINK_CANVAS_PUT_IMAGE_DATA as foreign uint32_t, params, 9, ptr, len)
+end
+
+--- Read a rectangle of the current WebGL framebuffer into a counted owned byte array through `gl.readPixels`.
+-- Requires a reflection manifest grant for `invoke: "readPixels"` on `gl`; a grant for the drawing sinks does not
+-- cover readback. The destination range is bounds-checked against `dst`. Size it exactly to
+-- `(height - 1) * stride + width * bpp` bytes for the caller's pack state, which is exact only while
+-- `PACK_SKIP_ROWS` and `PACK_SKIP_PIXELS` are `0` and no `PIXEL_PACK_BUFFER` is bound; the sink neither sets nor
+-- inspects pixel-store state. WebGL's own validation does not raise: a destination that is too small, a bad enum or
+-- a bad offset is a GL error that `gl.getError()` reports, and nothing is written.
+-- @param gl WebGL1/WebGL2 rendering context handle.
+-- @param x Signed 32-bit X origin.
+-- @param y Signed 32-bit Y origin.
+-- @param width Rectangle width.
+-- @param height Rectangle height.
+-- @param format WebGL pixel format enum.
+-- @param pixel_type WebGL pixel component type enum.
+-- @param dst Counted owned destination byte array.
+-- @param byte_offset Optional byte offset in `dst` (default `0`); must suit `pixel_type`'s alignment.
+-- @param byte_length Optional byte count (defaults to `#dst - byte_offset`).
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function webgl_read_pixels_u8(
+    gl: BrowserHandle,
+    x: integer,
+    y: integer,
+    width: integer,
+    height: integer,
+    format: integer,
+    pixel_type: integer,
+    dst: owned unsigned char[],
+    byte_offset: integer?,
+    byte_length: integer?)
+  const off, len = checked_slice_elements(#dst, byte_offset, byte_length, 1)
+  local ptr: foreign const *unsigned char = nil
+  if len > 0 then
+    const base: foreign *unsigned char = dst
+    ptr = base + off
+  end
+  sink_read_pixels_raw(gl, x, y, width, height, format, pixel_type, ptr, len as foreign uint32_t)
+end
+
+--- Draw straight-alpha RGBA bytes from a counted owned array onto a 2D canvas through `putImageData`, without a copy.
+-- Requires a reflection manifest grant for `invoke: "putImageData"` on `ctx2d`. `#src` must equal
+-- `4 * width * height`. Raises when the Wasm memory is shared: `ImageData` cannot wrap it. Intended for opaque
+-- frames; `putImageData` replaces pixels without blending.
+-- @param ctx2d `CanvasRenderingContext2D` or `OffscreenCanvasRenderingContext2D` handle.
+-- @param src Counted owned RGBA byte array.
+-- @param width Image width.
+-- @param height Image height.
+-- @param dx Signed 32-bit destination X.
+-- @param dy Signed 32-bit destination Y.
+-- @param dirty_x Optional signed dirty-rectangle X (all four dirty values or none).
+-- @param dirty_y Optional signed dirty-rectangle Y.
+-- @param dirty_width Optional dirty-rectangle width.
+-- @param dirty_height Optional dirty-rectangle height.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function canvas_put_image_data_u8(
+    ctx2d: BrowserHandle,
+    src: owned unsigned char[],
+    width: integer,
+    height: integer,
+    dx: integer,
+    dy: integer,
+    dirty_x: integer?,
+    dirty_y: integer?,
+    dirty_width: integer?,
+    dirty_height: integer?)
+  const _, len = checked_slice_elements(#src, nil, nil, 1)
+  local ptr: foreign const *unsigned char = nil
+  if len > 0 then
+    ptr = src
+  end
+  sink_put_image_data_raw(ctx2d, ptr, len as foreign uint32_t, width, height, dx, dy,
+      dirty_x, dirty_y, dirty_width, dirty_height)
+end
+
+--- Upload `byte_length` bytes at a C pointer to a WebGL buffer through `gl.bufferSubData`, without a copy.
+-- Requires a reflection manifest grant for `invoke: "bufferSubData"` on `gl`. The caller guarantees that
+-- `[src, src + byte_length)` lies inside one live allocation for the call; the host checks only that it lies inside
+-- linear memory. A nil `src` requires `byte_length == 0`.
+-- @param gl WebGL1/WebGL2 rendering context handle.
+-- @param target WebGL buffer binding target enum.
+-- @param dst_byte_offset Non-negative destination byte offset in the WebGL buffer.
+-- @param src Source pointer.
+-- @param byte_length Source byte count.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function webgl_buffer_sub_data_ptr(
+    gl: BrowserHandle,
+    target: integer,
+    dst_byte_offset: integer,
+    src: foreign const *void,
+    byte_length: integer)
+  const ptr, len = checked_pointer_bytes(src, byte_length)
+  sink_webgl_buffer_sub_raw(gl, target, dst_byte_offset, ptr, len)
+end
+
+--- Upload pixels at a C pointer to a rectangle of a WebGL 2D texture through `gl.texSubImage2D`, without a copy.
+-- Requires a reflection manifest grant for `invoke: "texSubImage2D"` on `gl`. Pass exactly
+-- `(height - 1) * stride + width * bpp` bytes for the caller's unpack state (`UNPACK_ALIGNMENT`,
+-- `UNPACK_ROW_LENGTH`), which is exact only while `UNPACK_SKIP_ROWS` and `UNPACK_SKIP_PIXELS` are `0` and no
+-- `PIXEL_UNPACK_BUFFER` is bound; the sink neither sets nor inspects pixel-store state. The caller guarantees
+-- that the range lies inside one live allocation; `src` must suit `pixel_type`'s alignment. A nil `src` requires
+-- `byte_length == 0`. A short source is a GL error (`gl.getError()`), not a raise.
+-- @param gl WebGL1/WebGL2 rendering context handle.
+-- @param target WebGL texture target enum.
+-- @param level Mipmap level.
+-- @param xoffset Texture X offset.
+-- @param yoffset Texture Y offset.
+-- @param width Sub-image width.
+-- @param height Sub-image height.
+-- @param format WebGL pixel format enum.
+-- @param pixel_type WebGL pixel component type enum.
+-- @param src Source pointer.
+-- @param byte_length Source byte count.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function webgl_tex_sub_image_2d_ptr(
+    gl: BrowserHandle,
+    target: integer,
+    level: integer,
+    xoffset: integer,
+    yoffset: integer,
+    width: integer,
+    height: integer,
+    format: integer,
+    pixel_type: integer,
+    src: foreign const *void,
+    byte_length: integer)
+  const ptr, len = checked_pointer_bytes(src, byte_length)
+  sink_webgl_tex_sub_2d_raw(
+      gl, target, level, xoffset, yoffset, width, height, format, pixel_type, ptr, len)
+end
+
+--- Create a WebGL buffer's data store from `byte_length` bytes at a C pointer through `gl.bufferData`, without a copy.
+-- Requires a reflection manifest grant for `invoke: "bufferData"` on `gl`. With `byte_length == 0` (pointer nil or
+-- not) the size overload `bufferData(target, 0, usage)` runs. The caller guarantees that the range lies inside one
+-- live allocation.
+-- @param gl WebGL1/WebGL2 rendering context handle.
+-- @param target WebGL buffer binding target enum.
+-- @param src Source pointer.
+-- @param byte_length Source byte count.
+-- @param usage WebGL usage hint enum.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function webgl_buffer_data_ptr(
+    gl: BrowserHandle,
+    target: integer,
+    src: foreign const *void,
+    byte_length: integer,
+    usage: integer)
+  local ptr, len = checked_pointer_bytes(src, byte_length)
+  if byte_length == 0 then
+    ptr = nil
+  end
+  local params = foreign uint32_t.new_array(2)
+  params[0] = checked_u32(target, "target")
+  params[1] = checked_u32(usage, "usage")
+  sink_pixels_call(gl, ffi.TITAN_BROWSER_SINK_WEBGL_BUFFER_DATA as foreign uint32_t, params, 2, ptr, len)
+end
+
+--- Specify a WebGL 2D texture image from pixels at a C pointer through `gl.texImage2D`, without a copy.
+-- Requires a reflection manifest grant for `invoke: "texImage2D"` on `gl`. A nil `src` with `byte_length == 0`
+-- allocates storage without data (`null` pixels). Otherwise pass exactly `(height - 1) * stride + width * bpp`
+-- bytes for the caller's unpack state, which is exact only while `UNPACK_SKIP_ROWS` and `UNPACK_SKIP_PIXELS` are
+-- `0` and no `PIXEL_UNPACK_BUFFER` is bound; `src` must suit `pixel_type`'s alignment. The caller guarantees
+-- that the range lies inside one live allocation.
+-- @param gl WebGL1/WebGL2 rendering context handle.
+-- @param target WebGL texture target enum.
+-- @param level Mipmap level.
+-- @param internal_format WebGL internal format enum.
+-- @param width Image width.
+-- @param height Image height.
+-- @param format WebGL pixel format enum.
+-- @param pixel_type WebGL pixel component type enum.
+-- @param src Source pointer, or nil to allocate without data.
+-- @param byte_length Source byte count.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function webgl_tex_image_2d_ptr(
+    gl: BrowserHandle,
+    target: integer,
+    level: integer,
+    internal_format: integer,
+    width: integer,
+    height: integer,
+    format: integer,
+    pixel_type: integer,
+    src: foreign const *void,
+    byte_length: integer)
+  const ptr, len = checked_pointer_bytes(src, byte_length)
+  local params = foreign uint32_t.new_array(7)
+  params[0] = checked_u32(target, "target")
+  params[1] = checked_i31(level, "level")
+  params[2] = checked_u32(internal_format, "internal_format")
+  params[3] = checked_i31(width, "width")
+  params[4] = checked_i31(height, "height")
+  params[5] = checked_u32(format, "format")
+  params[6] = checked_u32(pixel_type, "pixel_type")
+  sink_pixels_call(gl, ffi.TITAN_BROWSER_SINK_WEBGL_TEX_IMAGE_2D as foreign uint32_t, params, 7, ptr, len)
+end
+
+--- Read a rectangle of the current WebGL framebuffer into writable memory at a C pointer through `gl.readPixels`.
+-- Requires a reflection manifest grant for `invoke: "readPixels"` on `gl`; drawing grants do not cover readback.
+-- The caller guarantees that `[dst, dst + byte_length)` is writable storage it owns for the call. Pass exactly
+-- `(height - 1) * stride + width * bpp` bytes for the caller's pack state, which is exact only while
+-- `PACK_SKIP_ROWS` and `PACK_SKIP_PIXELS` are `0` and no `PIXEL_PACK_BUFFER` is bound. A nil `dst` requires
+-- `byte_length == 0`. A short destination is a GL error (`gl.getError()`) and nothing is written.
+-- @param gl WebGL1/WebGL2 rendering context handle.
+-- @param x Signed 32-bit X origin.
+-- @param y Signed 32-bit Y origin.
+-- @param width Rectangle width.
+-- @param height Rectangle height.
+-- @param format WebGL pixel format enum.
+-- @param pixel_type WebGL pixel component type enum.
+-- @param dst Writable destination pointer.
+-- @param byte_length Destination byte count.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function webgl_read_pixels_ptr(
+    gl: BrowserHandle,
+    x: integer,
+    y: integer,
+    width: integer,
+    height: integer,
+    format: integer,
+    pixel_type: integer,
+    dst: foreign *void,
+    byte_length: integer)
+  const ptr, len = checked_pointer_bytes(dst, byte_length)
+  sink_read_pixels_raw(gl, x, y, width, height, format, pixel_type, ptr, len)
+end
+
+--- Draw straight-alpha RGBA bytes at a C pointer onto a 2D canvas through `putImageData`, without a copy.
+-- Requires a reflection manifest grant for `invoke: "putImageData"` on `ctx2d`. `byte_length` must equal
+-- `4 * width * height`, and the caller guarantees that the range lies inside one live allocation. Raises when the
+-- Wasm memory is shared: `ImageData` cannot wrap it. Intended for opaque frames.
+-- @param ctx2d `CanvasRenderingContext2D` or `OffscreenCanvasRenderingContext2D` handle.
+-- @param src Source pointer.
+-- @param byte_length Source byte count.
+-- @param width Image width.
+-- @param height Image height.
+-- @param dx Signed 32-bit destination X.
+-- @param dy Signed 32-bit destination Y.
+-- @param dirty_x Optional signed dirty-rectangle X (all four dirty values or none).
+-- @param dirty_y Optional signed dirty-rectangle Y.
+-- @param dirty_width Optional dirty-rectangle width.
+-- @param dirty_height Optional dirty-rectangle height.
+-- @usage standard-library-browser.md#bulk-byte-transfer
+function canvas_put_image_data_ptr(
+    ctx2d: BrowserHandle,
+    src: foreign const *void,
+    byte_length: integer,
+    width: integer,
+    height: integer,
+    dx: integer,
+    dy: integer,
+    dirty_x: integer?,
+    dirty_y: integer?,
+    dirty_width: integer?,
+    dirty_height: integer?)
+  const ptr, len = checked_pointer_bytes(src, byte_length)
+  sink_put_image_data_raw(ctx2d, ptr, len, width, height, dx, dy,
+      dirty_x, dirty_y, dirty_width, dirty_height)
+end

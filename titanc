@@ -46,6 +46,16 @@ local function native_switch(kind)
         native_cli[#native_cli + 1] = { kind = kind, value = value }
     end
 end
+-- The provider-export switches (--export-lib, --export-framework) seen.
+local function exported_kinds()
+    local kinds = {}
+    for _, switch in ipairs(native_cli) do
+        if switch.kind == "export_library" or switch.kind == "export_framework" then
+            kinds[switch.kind], kinds.any = true, true
+        end
+    end
+    return kinds
+end
 
 -- `--lint-enable`/`--lint-allow`/`--lint-deny` apply strictly left to right.
 local lint_directives = {}
@@ -94,6 +104,8 @@ p:option('-T --target', 'Compilation target (default: TITAN_TARGET or the host O
 p:option('-o --output', 'Folder for generated files, preserving the source hierarchy (created if needed).')
 p:option('-l --link', 'Library linked into the final executable or provider; repeatable, comma lists allowed, order kept.'):count('*'):action(native_switch('library'))
 p:option('-L --library-dir', 'Native library search directory for final links; repeatable, order kept.'):count('*'):action(native_switch('libdir'))
+p:option('--export-lib', 'System library NAME this provider needs: linked here with -lNAME and recorded so static consumers link it too; repeatable, order and repetition kept (Linux/macOS providers only).'):count('*'):action(native_switch('export_library'))
+p:option('--export-framework', 'macOS framework NAME this provider needs: linked here with -framework NAME and recorded for static consumers; repeatable, order kept.'):count('*'):action(native_switch('export_framework'))
 p:option('-I --include-dir', 'Native include directory for C headers, probes and generated C; repeatable, order kept, searched before the SDK.'):count('*'):action(native_switch('include'))
 p:option('-D --define', 'Native preprocessor definition NAME[=VALUE]; repeatable, order kept.'):count('*'):action(native_switch('define'))
 p:option('--cflag', 'One native compile argument, written --cflag=-pthread; repeatable, order kept.'):count('*'):action(native_switch('cflag'))
@@ -208,6 +220,8 @@ if args.lint then
         { args.extra_object ~= nil, "-X/--extra-object" }, { native_kinds.library, "-l/--link" },
         { native_kinds.libdir, "-L/--library-dir" }, { native_kinds.cflag, "--cflag" },
         { native_kinds.ldflag, "--ldflag" }, { args.c_parts, "--c-parts" },
+        { native_kinds.export_library, "--export-lib" },
+        { native_kinds.export_framework, "--export-framework" },
         { args.jobs, "-j/--jobs" }, { args.pretty_print, "--pretty-print" },
         { args.no_line_directives, "--no-line-directives" },
         { args.no_uv_bootstrap, "--no-uv-bootstrap" }, { args.print_ast, "--print-ast" },
@@ -338,9 +352,9 @@ if args.compile_only then
         exit("--exe cannot be combined with --compile-only")
     end
     if #args.link > 0 or #args.library_dir > 0 or #args.ldflag > 0 or
-       args.extra_object ~= nil or args.no_uv_bootstrap then
-        exit("--compile-only cannot be combined with -l, -L, --ldflag, -X, " ..
-            "or --no-uv-bootstrap")
+       exported_kinds().any or args.extra_object ~= nil or args.no_uv_bootstrap then
+        exit("--compile-only cannot be combined with -l, -L, --ldflag, --export-lib, " ..
+            "--export-framework, -X, or --no-uv-bootstrap")
     end
 end
 if (#args.test_dir > 0 or #args.test_exclude > 0) and not args.test then
@@ -500,6 +514,21 @@ local normalized_native, native_error = nativeinputs.normalize({
     cli = { ordered = native_cli, c_sources = args.c_source, exe = args.exe },
 })
 if not normalized_native then exit(native_error) end
+local exports = exported_kinds()
+if exports.any then
+    -- An exported stream describes a native provider's own system inputs.
+    if platform.windows then
+        exit("--export-lib and --export-framework are not supported on Windows; " ..
+            "Titan modules use DLL providers")
+    elseif target == "browser" then
+        exit("--export-lib and --export-framework are not supported for --target browser")
+    elseif args.exe or args.test then
+        exit("--export-lib and --export-framework describe a provider; they cannot be " ..
+            "combined with " .. (args.exe and "--exe" or "--test"))
+    elseif exports.export_framework and not driver.IS_DARWIN then
+        exit("--export-framework is only supported on macOS")
+    end
+end
 if target == "browser" then
     for _, item in ipairs({ { normalized_native.compile_argv, "compile" },
                             { normalized_native.link_argv, "link" } }) do
@@ -580,6 +609,8 @@ local loader_options = {
     output_root = args.output,
     c_parts = c_parts,
     source_records = not args.no_source_records,
+    link_inputs = exports.any and normalized_native.link_inputs or nil,
+    link_provider = exports.any and (driver.common_module_provider(requested_modules) or nil) or nil,
 }
 
 -- One exclusive lock per output domain, held from certification through
@@ -746,6 +777,10 @@ local builds_program = main_module ~= nil or
     (args.test and not args.compile_only)
 if args.exe and not builds_program then
     exit("--exe is only valid when compiling a standalone or test executable")
+end
+if builds_program and exports.any then
+    exit("--export-lib and --export-framework describe a provider; module '" ..
+        main_module .. "' defines main")
 end
 if args.no_uv_bootstrap and not builds_program then
     exit("--no-uv-bootstrap is only valid when compiling a standalone executable")
@@ -1001,7 +1036,18 @@ if not args.compile_only and not args.print_ast then
             linked_modules = resolver_context.linked_modules,
         },
         no_uv_bootstrap = args.no_uv_bootstrap == true,
-        argv = driver.link_extra_flags(),
+        -- Exactly the flags the final link appends: standalone/test links
+        -- append dependency provider streams then user flags; no-main provider
+        -- links append their own flags (--export-lib) then dependency streams.
+        argv = (function()
+            local first = kind == "library" and driver.link_extra_flags()
+                or driver.provider_link_flags(resolver_context)
+            local second = kind == "library" and driver.provider_link_flags(resolver_context)
+                or driver.link_extra_flags()
+            local argv = { table.unpack(first) }
+            for _, flag in ipairs(second) do argv[#argv + 1] = flag end
+            return argv
+        end)(),
         toolchain = {
             compiler = output_request.toolchain,
             output_tools = output_tools,
@@ -1149,10 +1195,11 @@ for name in pairs(resolver_context.source_names) do
     table.insert(linked_names, name)
     output_name_set[name] = true
 end
+local compose_static = not builds_program and target ~= "browser"
 for _, static_provider in ipairs(
         resolver_context.selected_static_providers) do
     for name in pairs(static_provider.entries) do
-        output_name_set[name] = true
+        if builds_program or compose_static then output_name_set[name] = true end
         physical_entries[name] = static_provider.entries[name]
     end
 end
@@ -1442,6 +1489,7 @@ if main_module then
     end
     if not probe_ok then
         table.insert(errors, probe_err)
+        table.insert(errors, driver.provider_link_note(resolver_context))
         if reporter and link_name then reporter:link_failed(link_name) end
     else
         local ok, term, code = driver.compile_program(main_module, ofiles,
@@ -1475,6 +1523,7 @@ if main_module then
             })
         if not ok then
             table.insert(errors, link_failed("program", main_module, term, code))
+            table.insert(errors, driver.provider_link_note(resolver_context))
             if reporter and link_name then reporter:link_failed(link_name) end
         elseif reporter and link_name then
             reporter:link_done(link_name)
@@ -1545,12 +1594,14 @@ else
                 }
             end
         end
-        for _, static_provider in ipairs(
-                resolver_context.selected_static_providers) do
-            ordered_archive_inputs[#ordered_archive_inputs + 1] = {
-                kind = "archive",
-                input = static_provider,
-            }
+        if driver.context_target(resolver_context) ~= "browser" then
+            for _, static_provider in ipairs(
+                    resolver_context.selected_static_providers) do
+                ordered_archive_inputs[#ordered_archive_inputs + 1] = {
+                    kind = "archive",
+                    input = static_provider,
+                }
+            end
         end
         for _, input in ipairs(native_payload.inputs) do
             ordered_archive_inputs[#ordered_archive_inputs + 1] = {
@@ -1562,7 +1613,6 @@ else
         local expected_entries
         if driver.context_target(resolver_context) == "browser" then
             expected_entries = {}
-            for name, entry in pairs(physical_entries) do expected_entries[name] = entry end
             for _, name in ipairs(linked_names) do
                 local mod = driver.imported[name]
                 local native = assert(mod.object_metadata,
@@ -1610,6 +1660,7 @@ else
                         archive_only = driver.context_target(resolver_context) == "browser",
                         context = resolver_context,
                         native_inputs = native_inputs,
+                        static_archives = selected_static_archives,
                     })
             driver.remove_path(pair.directory)
             if not published then

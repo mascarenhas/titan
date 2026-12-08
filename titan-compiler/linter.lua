@@ -15,7 +15,7 @@ local linter = {}
 linter.FORMAT_VERSION = 1
 
 -- Every rule has a fixed base severity. A default rule is a `warning` that
--- starts enabled; an opt-in rule is a `hint` that starts off. The four
+-- starts enabled; an opt-in rule is a `hint` that starts off. The five
 -- `candidate` rules may become defaults only with adjudicated corpus
 -- evidence (doc/implementation/driver.md#lint-rules); an unpromoted
 -- candidate ships opt-in like every other rule. Rules that failed the opt-in
@@ -26,6 +26,7 @@ local RULES = {
     { id = "unused-local-binding", candidate = true, promoted = true },
     { id = "unused-lambda-param", candidate = true, promoted = true },
     { id = "prefer-record-call-shorthand", candidate = true, promoted = true },
+    { id = "c-number-condition", candidate = true, promoted = true },
     -- No adjudicated corpus diagnostics: unpromoted, so it ships opt-in.
     { id = "unmatched-public-test-signature", candidate = true, promoted = false },
     { id = "union-identity-equality" },
@@ -394,7 +395,45 @@ local function fresh_identity_variant(exp)
     return nil
 end
 
+-- A short source spelling of a name, member or call, for a diagnostic.
+local function expression_text(exp)
+    exp = unwrap(exp)
+    if type(exp) ~= "table" then return nil end
+    local tag = exp._tag
+    if tag == "Ast.ExpVar" then
+        return expression_text(exp.var)
+    elseif tag == "Ast.VarName" then
+        return exp.name
+    elseif tag == "Ast.VarDot" then
+        local owner = expression_text(exp.exp)
+        return owner and owner .. "." .. exp.name
+    elseif tag == "Ast.ExpCall" then
+        local callee = expression_text(exp.exp)
+        local method = type(exp.args) == "table" and exp.args.method
+        if callee and method then callee = callee .. ":" .. method end
+        return callee and callee .. "(...)"
+    end
+    return nil
+end
+
+-- Only C `_Bool` has C truth in Titan. Every other C number is a Titan
+-- number, which is truthy, so testing one is a constant-true condition.
+local function check_c_number_condition(w, exp)
+    local tested = unwrap(exp)
+    local resolved = type(tested) == "table" and tested._type and
+        types.resolve_c_typedef(tested._type)
+    if not resolved or types.is_c_bool(resolved) or
+       (resolved._tag ~= "Type.CInteger" and resolved._tag ~= "Type.CFloat") then
+        return
+    end
+    local text = expression_text(tested)
+    emit(w, "c-number-condition", tested,
+        (text and "'" .. text .. "'" or "this expression") ..
+        " is a C number, which is always true in a condition; compare it with '~= 0'")
+end
+
 local function check_binop(w, node)
+    if node.op == "and" or node.op == "or" then check_c_number_condition(w, node.lhs) end
     if node.op ~= "==" and node.op ~= "~=" then return end
     local lhs, rhs = unwrap(node.lhs), unwrap(node.rhs)
     if type(lhs) ~= "table" or type(rhs) ~= "table" then return end
@@ -642,11 +681,13 @@ local HANDLERS = {
     end,
 
     ["Ast.StatWhile"] = function(w, node)
+        check_c_number_condition(w, node.condition)
         visit(w, node.condition)
         visit_loop_body(w, node.block)
     end,
 
     ["Ast.StatRepeat"] = function(w, node)
+        check_c_number_condition(w, node.condition)
         local block = node.block
         if block._tag == "Ast.StatBlock" then
             -- The `until` condition shares the body's scope.
@@ -700,6 +741,7 @@ local HANDLERS = {
             if not w.seen[branch] then
                 w.seen[branch] = true
                 tick(w)
+                check_c_number_condition(w, branch.condition)
                 visit(w, branch.condition)
                 check_owner_block(w, branch.block)
                 visit(w, branch.block)
@@ -765,6 +807,26 @@ local HANDLERS = {
         end
     end,
 
+    ["Ast.StatPublish"] = function(w, node)
+        visit(w, node.scope)
+        check_owner_block(w, node.block)
+        visit(w, node.block)
+    end,
+
+    -- The `do` and `catch` bodies of an adopting statement are a function
+    -- frame of their own: an enclosing handler's `error` does not reach them.
+    ["Ast.StatAdopt"] = function(w, node)
+        visit(w, node.scope)
+        local saved = w.catch_error
+        w.catch_error = nil
+        visit(w, node.body)
+        w.catch_error = saved
+        if node.elseblock then
+            check_owner_block(w, node.elseblock)
+            visit(w, node.elseblock)
+        end
+    end,
+
     ["Ast.StatRaise"] = function(w, node)
         visit(w, node.exp)
         visit(w, node.trace)
@@ -780,6 +842,11 @@ local HANDLERS = {
 
     ["Ast.ExpFunction"] = function(w, node)
         visit_function(w, node, true)
+    end,
+
+    ["Ast.ExpUnop"] = function(w, node)
+        if node.op == "not" then check_c_number_condition(w, node.exp) end
+        visit_children(w, node)
     end,
 
     ["Ast.ExpBinop"] = function(w, node)

@@ -338,13 +338,24 @@ local function mark_flexible_array_member(field)
 end
 
 -- Interpret field data from `field_src` and add it to `fields`.
-local function add_to_fields(lst, field_src, fields)
+local function add_to_fields(lst, field_src, fields, entry_index)
 
     if type(field_src) == "table" and not field_src.ids then
         assert(field_src.type.type == "union" or field_src.type.type == "struct")
         local subfields, err = get_fields(lst, field_src.type.fields)
         if not subfields then return nil, err end
+        -- Record each anonymous aggregate hop (`#uN` / `#sN`) so flattening
+        -- fields onto the enclosing owner preserves physical union boundaries.
+        local tag = (field_src.type.type == "union" and "#u" or "#s")
+            .. tostring(entry_index or (#fields + 1))
         for _, subfield in ipairs(subfields) do
+            local path = { tag }
+            if subfield._anon_path then
+                for _, step in ipairs(subfield._anon_path) do
+                    path[#path + 1] = step
+                end
+            end
+            subfield._anon_path = path
             table.insert(fields, subfield)
         end
         return true
@@ -399,8 +410,8 @@ end
 
 get_fields = function(lst, fields_src)
     local fields = {}
-    for _, field_src in ipairs(fields_src) do
-        local ok, err = add_to_fields(lst, field_src, fields)
+    for index, field_src in ipairs(fields_src) do
+        local ok, err = add_to_fields(lst, field_src, fields, index)
         if not ok then
             return false, err
         end
@@ -577,10 +588,10 @@ local calculate
 local function binop(val, env, fn)
     local e1, e2 = calculate(val[1], env), calculate(val[2], env)
     if type(e1) == "number" and type(e2) == "number" then
-        return fn(e1, e2)
-    else
-        return { e1, e2, op = val.op }
+        local result = fn(e1, e2)
+        if result ~= nil then return result end
     end
+    return { e1, e2, op = val.op }
 end
 
 calculate = function(val, env)
@@ -612,7 +623,15 @@ calculate = function(val, env)
     elseif val.op == "*" then
         return binop(val, env, function(a, b) return a * b end)
     elseif val.op == "/" then
-        return binop(val, env, function(a, b) return a / b end)
+        return binop(val, env, function(a, b)
+            if math.type(a) ~= "integer" or math.type(b) ~= "integer"
+               or b == 0 or (a == math.mininteger and b == -1) then
+                return nil
+            end
+            local q = a // b
+            if q * b ~= a and (a < 0) ~= (b < 0) then q = q + 1 end
+            return q
+        end)
     else
         return val
     end

@@ -899,20 +899,116 @@ function adjust_unsafe_c_pointer(source, target, errors, use)
     return n
 end
 
+-- Whether `coercion` decays an owned C value (or an Option of one) to a
+-- borrowed C pointer, directly or as the inner step of an Option plan.
+function decays_c_owner(coercion)
+    if type(coercion) ~= "table" then return false end
+    if coercion.kind == "direct_coercion" then
+        return decays_c_owner(coercion.coercion)
+    elseif coercion.kind ~= "coercion" then
+        return false
+    end
+    local op = coercion.op
+    if op == "option_map" or op == "option_wrap" or op == "option_force" then
+        return decays_c_owner(coercion.inner)
+    end
+    local source = types.resolve_c_typedef(coercion.source)
+    return (op == "c_pointer" or op == "c_object_to_void_pointer")
+        and source ~= nil and source._tag == "Type.COwned"
+end
+
+-- An owned C value (or an enclosing container whose field/element is being
+-- read) that nothing retains: a call result (first or non-first fixed result,
+-- or an open result), a freshly constructed literal, a spread of an
+-- unretained container, a projection out of an unretained container, or an
+-- `and`/`or` that can select one. A variable, module global, or projection
+-- out of a rooted container is a retained owner.
+function is_temporary_c_owner(exp)
+    while exp and (exp._tag == "Ast.ExpAdjust"
+                   or exp._tag == "Ast.ExpCast"
+                   or exp._tag == "Ast.ExpVar") do
+        exp = exp.exp or exp.var
+    end
+    if not exp then return false end
+    local tag = exp._tag
+    if tag == "Ast.ExpCall"
+       or tag == "Ast.ExpExtra"
+       or tag == "Ast.ExpInitList"
+       or tag == "Ast.ExpForeignLiteral"
+       or tag == "Ast.ExpUnionInit" then
+        return true
+    elseif tag == "Ast.ExpSpread" then
+        return is_temporary_c_owner(exp.exp)
+    elseif tag == "Ast.ExpSpreadIndex" then
+        return exp.spread ~= nil and is_temporary_c_owner(exp.spread.exp)
+    elseif tag == "Ast.VarDot" then
+        return is_temporary_c_owner(exp.exp)
+    elseif tag == "Ast.VarBracket" then
+        return is_temporary_c_owner(exp.exp1)
+    elseif tag == "Ast.ExpBinop" and (exp.op == "and" or exp.op == "or") then
+        local tlhs = exp.lhs and exp.lhs._type
+        if exp.op == "and" then
+            -- A falsy left operand of `and` is nil or false, never a live
+            -- owned C value or container; only the right operand can produce
+            -- one (whenever the left operand is not statically falsy).
+            return (not tlhs or not types.is_falsy(tlhs))
+                and is_temporary_c_owner(exp.rhs)
+        else
+            local lhs_wins = (not tlhs or not types.is_falsy(tlhs))
+                and is_temporary_c_owner(exp.lhs)
+            local rhs_wins = (not tlhs or not types.is_truthy(tlhs))
+                and is_temporary_c_owner(exp.rhs)
+            return lhs_wins or rhs_wins
+        end
+    end
+    return false
+end
+
+function reject_temporary_c_owner(errors, loc, source_type, target_type, use)
+    checker.typeerror(errors, loc,
+        "temporary owned C value of type '%s' cannot implicitly decay to "
+        .. "borrowed pointer '%s'%s because no variable or owner retains it; "
+        .. "store it in an 'owned' field or local, or use a synthesized "
+        .. "record constructor for fused storage",
+        types.tostring(source_type), types.tostring(target_type),
+        use and (" in " .. use) or "")
+end
+
 -- Implementation notes: doc/implementation/checker.md#trycoerce-tryforce-trytostr
+-- `sink` is the stored C field of a struct literal, or the target variable
+-- of an assignment.
+-- `allow_temporary_c_owner` marks a sink that does not outlive the
+-- expression (a call argument, an equality operand): only there may a
+-- temporary owned C value decay to a borrowed pointer or a C aggregate
+-- temporary borrow a const pointer.
 function trycoerce(source, target, errors, use,
-                         precomputed_adjustment)
+                         precomputed_adjustment, sink, allow_temporary_c_owner)
     if reject_const_c_mutable_address(
             source, target, errors, use) then
         return failed_c_adjustment(source, target), nil, true
     end
+    -- A recheck with a precomputed decision (erased-generic lowering) keeps
+    -- the sink's first verdict.
+    local first_decision = precomputed_adjustment == nil
+        or precomputed_adjustment.tag == "unknown"
+    if errors and first_decision
+       and checker._reject_c_rvalue_address(
+           source, target, errors, use, allow_temporary_c_owner == true) then
+        return failed_c_adjustment(source, target), nil, true
+    end
+    if errors and first_decision
+       and checker._reject_scope_copy(source, target, errors, use) then
+        return failed_c_adjustment(source, target), nil, true
+    end
+    if errors and first_decision then
+        local adjusted, decision, failed = checker._c_constant_sink(
+            source, target, errors, use, sink, active_check_state)
+        if adjusted then return adjusted, decision, failed end
+    end
     if is_mutable_c_address_source(source)
        and types.c_mutable_address_coerceable(source._type, target)
        and not types.c_address_coerceable(source._type, target) then
-        mark_mutable_c_address_source(source)
-        local n = ast.ExpCast(source.loc, source, target, nil)
-        n._implicit_coercion = true
-        n._adjustment = {
+        local adjustment = {
             kind = "direct_coercion",
             source = source._type,
             target = target,
@@ -923,6 +1019,14 @@ function trycoerce(source, target, errors, use,
                 target = target,
             },
         }
+        if errors and first_decision and checker._adopt_escape(
+                source, target, adjustment, errors, use, sink) then
+            return failed_c_adjustment(source, target), nil, true
+        end
+        mark_mutable_c_address_source(source)
+        local n = ast.ExpCast(source.loc, source, target, nil)
+        n._implicit_coercion = true
+        n._adjustment = adjustment
         n._type = target
         return n, n._adjustment
     end
@@ -952,6 +1056,15 @@ function trycoerce(source, target, errors, use,
         adjustment = maybe3.get_checked(prepared, "precomputed adjustment")
         interface_conversion = adjustment and adjustment.interface_conversion
     end
+    if errors and adjustment and prepared.tag == "unknown"
+       and checker._adopt_escape(source, target, adjustment, errors, use, sink) then
+        return failed_c_adjustment(source, target), nil, true
+    end
+    if errors and adjustment and prepared.tag == "unknown" and not allow_temporary_c_owner
+       and decays_c_owner(adjustment) and is_temporary_c_owner(source) then
+        reject_temporary_c_owner(errors, source.loc, source._type, target, use)
+        return failed_c_adjustment(source, target), nil, true
+    end
     if not adjustment then
         if report_interface_failure(
                 errors, source.loc, interface_failure) then
@@ -965,6 +1078,17 @@ function trycoerce(source, target, errors, use,
         local adjusted =
             adjust_unsafe_c_pointer(source, target, errors, use)
         if adjusted._c_conversion then
+            if errors and prepared.tag == "unknown" then
+                if checker._reject_c_rvalue_address(
+                        source, target, errors, use,
+                        allow_temporary_c_owner == true, true) then
+                    return failed_c_adjustment(source, target), nil, true
+                end
+                if checker._adopt_escape(
+                        source, target, adjusted._c_conversion, errors, use, sink) then
+                    return failed_c_adjustment(source, target), nil, true
+                end
+            end
             return adjusted, adjusted._c_conversion, false
         elseif adjusted._c_conversion_failed then
             return adjusted, nil, true
@@ -1026,9 +1150,11 @@ function trycoerce(source, target, errors, use,
 end
 
 function coerce_and_check(source, target, term, errors, loc,
-                                precomputed_adjustment)
+                                precomputed_adjustment, sink,
+                                allow_temporary_c_owner)
     local exp, adjustment, precise_error = trycoerce(
-        source, target, errors, term, precomputed_adjustment)
+        source, target, errors, term, precomputed_adjustment, sink,
+        allow_temporary_c_owner)
     if adjustment and adjustment.kind ~= "identity" then
         local stored = exp._adjustment
             or exp._assignment_adjustment

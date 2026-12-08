@@ -79,14 +79,33 @@ const webgl1Ctor = globalThis.WebGLRenderingContext;
 const webgl2Ctor = globalThis.WebGL2RenderingContext;
 const webgl1Proto = webgl1Ctor?.prototype;
 const webgl2Proto = webgl2Ctor?.prototype;
-const webgl1BufferSubDataRaw = typeof webgl1Proto?.bufferSubData === 'function' ? webgl1Proto.bufferSubData : undefined;
-const webgl2BufferSubDataRaw = typeof webgl2Proto?.bufferSubData === 'function' ? webgl2Proto.bufferSubData : undefined;
-const webgl1TexSubImage2DRaw = typeof webgl1Proto?.texSubImage2D === 'function' ? webgl1Proto.texSubImage2D : undefined;
-const webgl2TexSubImage2DRaw = typeof webgl2Proto?.texSubImage2D === 'function' ? webgl2Proto.texSubImage2D : undefined;
-const webgl1BufferSubData = webgl1BufferSubDataRaw ? uncurryThis(webgl1BufferSubDataRaw) : undefined;
-const webgl2BufferSubData = webgl2BufferSubDataRaw ? uncurryThis(webgl2BufferSubDataRaw) : undefined;
-const webgl1TexSubImage2D = webgl1TexSubImage2DRaw ? uncurryThis(webgl1TexSubImage2DRaw) : undefined;
-const webgl2TexSubImage2D = webgl2TexSubImage2DRaw ? uncurryThis(webgl2TexSubImage2DRaw) : undefined;
+// The native leaves every WebGL sink calls, captured at module evaluation.
+// Each entry holds the raw function a reflection rule must pin and its
+// uncurried callable, for WebGL1 and WebGL2; a name outside this table is
+// never authorized (operation-specific grants).
+function webglNative(proto, name) {
+  const raw = typeof proto?.[name] === 'function' ? proto[name] : undefined;
+  return {raw, fn: raw ? uncurryThis(raw) : undefined};
+}
+const webglSinkMethods = Object.freeze(Object.assign(objectCreate(null), Object.fromEntries(
+  ['bufferSubData', 'texSubImage2D', 'bufferData', 'texImage2D', 'readPixels'].map(name => [name,
+    Object.freeze({webgl1: Object.freeze(webglNative(webgl1Proto, name)),
+      webgl2: Object.freeze(webglNative(webgl2Proto, name))})]))));
+const canvas2dProto = globalThis.CanvasRenderingContext2D?.prototype;
+const offscreen2dProto = globalThis.OffscreenCanvasRenderingContext2D?.prototype;
+const canvas2dPutImageData = Object.freeze(webglNative(canvas2dProto, 'putImageData'));
+const offscreen2dPutImageData = Object.freeze(webglNative(offscreen2dProto, 'putImageData'));
+const canvas2dCanvasGet = canvas2dProto ? findProtoGetter(canvas2dProto, 'canvas') : undefined;
+const offscreen2dCanvasGet = offscreen2dProto ? findProtoGetter(offscreen2dProto, 'canvas') : undefined;
+// The 2D context brand a sink accepts: a native getter that throws on anything else.
+function nativeCanvas2D(ctx) {
+  for (const [get, native] of [[canvas2dCanvasGet, canvas2dPutImageData],
+    [offscreen2dCanvasGet, offscreen2dPutImageData]]) {
+    if (!get) continue;
+    try { reflectApply(get, ctx, []); return native; } catch {}
+  }
+  return undefined;
+}
 const webgl1CanvasGet = webgl1Proto ? findProtoGetter(webgl1Proto, 'canvas') : undefined;
 const webgl2CanvasGet = webgl2Proto ? findProtoGetter(webgl2Proto, 'canvas') : undefined;
 function isNativeWebGL1(ctx) {
@@ -120,7 +139,8 @@ const opKind = Object.freeze({get: 1, set: 2, invoke: 3, construct: 4, instanceo
   getPath: 6, setPath: 7, invokePath: 8});
 const sinkOp = Object.freeze({blob: 1, imageDataRgba: 2, typedAlloc: 3, typedFromBytes: 4,
   typedWrite: 5, typedWriteBytes: 6, typedRead: 7, typedByteLength: 8, typedLength: 9,
-  typedSubarray: 10, webglBufferSub: 11, webglTexSub2d: 12});
+  typedSubarray: 10, webglBufferSub: 11, webglTexSub2d: 12, webglBufferData: 13, webglTexImage2d: 14,
+  webglReadPixels: 15, canvasPutImageData: 16});
 const responseStatus = Object.freeze({ok: 0, titanError: 1, jsError: 2, state: 3, memory: 4});
 const operationKinds = Object.freeze({initialize: 1, initialize_thread: 1, entry: 2,
   thread_entry: 2, invoke: 3, close: 5, gate_guarded: 3});
@@ -1137,6 +1157,9 @@ const POINTER_EVENTS = new Set([
   'mousemove', 'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu',
 ]);
 const INPUT_EVENTS = new Set(['input', 'change']);
+const COMPOSITION_EVENTS = new Set(['compositionstart', 'compositionupdate', 'compositionend']);
+// `InputEvent.data` / `CompositionEvent.data`: the DOM string, or null (Titan nil).
+const eventData = ev => typeof ev?.data === 'string' ? ev.data : null;
 
 function mergeWheelTuples(prev, next) {
   if (prev[6] !== next[6]) return null;
@@ -1149,7 +1172,8 @@ function snapshotDomEvent(type, ev, target, matchedAttr) {
   const ts = Number(ev?.timeStamp ?? 0), prevented = Boolean(ev?.defaultPrevented);
   if (KEYBOARD_EVENTS.has(type)) {
     return [type, ts, prevented, String(ev?.code ?? ''), String(ev?.key ?? ''), Boolean(ev?.repeat),
-      Boolean(ev?.shiftKey), Boolean(ev?.ctrlKey), Boolean(ev?.altKey), Boolean(ev?.metaKey)];
+      Boolean(ev?.shiftKey), Boolean(ev?.ctrlKey), Boolean(ev?.altKey), Boolean(ev?.metaKey),
+      Boolean(ev?.isComposing)];
   }
   if (POINTER_EVENTS.has(type)) {
     return [type, ts, prevented, Number(ev?.clientX ?? 0), Number(ev?.clientY ?? 0),
@@ -1164,7 +1188,15 @@ function snapshotDomEvent(type, ev, target, matchedAttr) {
   if (INPUT_EVENTS.has(type)) {
     const t = ev?.target;
     return [type, ts, prevented, typeof t?.value === 'string' ? t.value : '', Boolean(t?.checked),
-      typeof ev?.inputType === 'string' ? ev.inputType : '', matchedAttr];
+      typeof ev?.inputType === 'string' ? ev.inputType : '', matchedAttr, eventData(ev), Boolean(ev?.isComposing)];
+  }
+  // IME fields are appended after the generic shape: matchedAttr stays fourth.
+  if (type === 'beforeinput') {
+    return [type, ts, prevented, matchedAttr, eventData(ev),
+      typeof ev?.inputType === 'string' ? ev.inputType : '', Boolean(ev?.isComposing)];
+  }
+  if (COMPOSITION_EVENTS.has(type)) {
+    return [type, ts, prevented, matchedAttr, eventData(ev)];
   }
   if (type === 'visibilitychange') {
     const visDoc = target?.ownerDocument ?? (typeof target?.visibilityState === 'string' ? target : globalThis.document);
@@ -3582,39 +3614,60 @@ class BrowserOwner {
     };
   }
 
-  authorizeWebGLSink(state, slot, generation, methodName) {
-    if (!this.reflection) throw this.capabilityError('browser WebGL sink requires reflection manifest authorization');
+  // A sink's native leaf on a handle: reflection enabled, CAP_REFLECT, the
+  // native brand, and a manifest `invoke` rule for exactly this method that
+  // pins the captured native, with no shadowing owner and no argument
+  // constraints to bypass.
+  authorizeNativeSink(state, slot, generation, methodName, label, brand) {
+    if (!this.reflection) throw this.capabilityError(`browser ${label} sink requires reflection manifest authorization`);
     const entry = this.getSlot(state, slot, generation, 'value');
     if ((entry.rights & CAP_REFLECT) === 0) {
-      throw this.capabilityError('browser WebGL handle lacks reflection capability');
+      throw this.capabilityError(`browser ${label} handle lacks reflection capability`);
     }
     const ctx = entry.value;
-    if (ctx === null || typeof ctx !== 'object') {
-      throw new TypeError('browser handle is not a WebGLRenderingContext');
-    }
-    let fn;
+    if (ctx === null || typeof ctx !== 'object') throw new TypeError(`browser handle is not a ${label} context`);
+    let native;
     this.inHost++;
     try {
-      const isWebGL2 = isNativeWebGL2(ctx);
-      const isWebGL1 = !isWebGL2 && isNativeWebGL1(ctx);
-      if (!isWebGL2 && !isWebGL1) throw new TypeError('browser handle is not a WebGLRenderingContext');
-      const expectedRaw = methodName === 'bufferSubData'
-        ? (isWebGL2 ? webgl2BufferSubDataRaw : webgl1BufferSubDataRaw)
-        : (isWebGL2 ? webgl2TexSubImage2DRaw : webgl1TexSubImage2DRaw);
-      fn = methodName === 'bufferSubData'
-        ? (isWebGL2 ? webgl2BufferSubData : webgl1BufferSubData)
-        : (isWebGL2 ? webgl2TexSubImage2D : webgl1TexSubImage2D);
-      if (!expectedRaw || !fn) throw new RangeError(`browser WebGL ${methodName} is unavailable`);
+      native = brand(ctx);
+      if (native === null) throw new TypeError(`browser handle is not a ${label} context`);
+      if (!native.raw || !native.fn) throw new RangeError(`browser ${label} ${methodName} is unavailable`);
       const rule = this.resolveMemberRule(ctx, entry.nominalBrand, 'invoke', methodName);
-      if (rule.dispatch !== 'pinned-method' || rule.fn !== expectedRaw) {
-        throw this.capabilityError(`browser WebGL sink '${methodName}' requires the native prototype method`);
+      if (rule.dispatch !== 'pinned-method' || rule.fn !== native.raw) {
+        throw this.capabilityError(`browser ${label} sink '${methodName}' requires the native prototype method`);
       }
       assertUnshadowedOwner(ctx, rule.owner, methodName);
       if (rule.argBrands || rule.argCaps) {
-        throw this.capabilityError(`browser WebGL sink '${methodName}' cannot bypass rule argument constraints`);
+        throw this.capabilityError(`browser ${label} sink '${methodName}' cannot bypass rule argument constraints`);
       }
     } finally { this.inHost--; }
-    return {ctx, fn};
+    return {ctx, fn: native.fn};
+  }
+
+  authorizeWebGLSink(state, slot, generation, methodName) {
+    const methods = webglSinkMethods[methodName];
+    if (!methods) throw failure('PROTOCOL', `unknown browser WebGL sink method '${methodName}'`);
+    return this.authorizeNativeSink(state, slot, generation, methodName, 'WebGL', ctx => {
+      if (isNativeWebGL2(ctx)) return methods.webgl2;
+      return isNativeWebGL1(ctx) ? methods.webgl1 : null;
+    });
+  }
+
+  authorizeCanvas2DSink(state, slot, generation) {
+    return this.authorizeNativeSink(state, slot, generation, 'putImageData', 'Canvas2D',
+      ctx => nativeCanvas2D(ctx) ?? null);
+  }
+
+  // A pixel view over Wasm memory for a typed WebGL pixel op: the element
+  // type `pixelType` names, aligned, inside linear memory. A nil pointer with
+  // no bytes is an empty view.
+  webglPixelView(memBuf, pixelType, ptr, len, label) {
+    const px = webglPixelTypeMap[pixelType];
+    if (!px) throw new RangeError(`unsupported WebGL pixel_type for zero-copy ${label}`);
+    const [ViewCtor, W] = px;
+    if (len % W !== 0 || ptr % W !== 0) throw new RangeError('browser WebGL pixel buffer alignment mismatch');
+    this.checkMemoryRange(memBuf, ptr, len);
+    return new ViewCtor(memBuf, ptr, len / W);
   }
 
   hostBytesSink(state, op, slot, generation, srcPtr, srcLen, textPtr, textLen, argc, paramsPtr) {
@@ -3735,6 +3788,64 @@ class BrowserOwner {
         this.inHost++;
         try { gl.fn(gl.ctx, target, level, xoffset, yoffset, width, height, format, pixelType, transient); }
         finally { this.inHost--; }
+        return {kind: kind.nil, value: undefined, state};
+      }
+      case sinkOp.webglBufferData: {
+        if (argc !== 2) throw failure('PROTOCOL', 'webglBufferData expects 2 params');
+        const [target, usage] = this.readU32Params(paramsPtr, 2);
+        const gl = this.authorizeWebGLSink(state, slot, generation, 'bufferData');
+        const memBuf = this.getMemoryBuffer();
+        this.checkMemoryRange(memBuf, srcPtr, srcLen);
+        // No bytes: the size overload allocates an empty store.
+        const data = srcLen === 0 ? 0 : new NativeUint8Array(memBuf, srcPtr, srcLen);
+        this.inHost++;
+        try { gl.fn(gl.ctx, target, data, usage); }
+        finally { this.inHost--; }
+        return {kind: kind.nil, value: undefined, state};
+      }
+      case sinkOp.webglTexImage2d: {
+        if (argc !== 7) throw failure('PROTOCOL', 'webglTexImage2d expects 7 params');
+        const [target, level, internalFormat, width, height, format, pixelType] = this.readU32Params(paramsPtr, 7);
+        const gl = this.authorizeWebGLSink(state, slot, generation, 'texImage2D');
+        // A nil source allocates the texture's storage without data.
+        const pixels = srcPtr === 0 && srcLen === 0 ? null
+          : this.webglPixelView(this.getMemoryBuffer(), pixelType, srcPtr, srcLen, 'texImage2D');
+        this.inHost++;
+        try { gl.fn(gl.ctx, target, level, internalFormat, width, height, 0, format, pixelType, pixels); }
+        finally { this.inHost--; }
+        return {kind: kind.nil, value: undefined, state};
+      }
+      case sinkOp.webglReadPixels: {
+        if (argc !== 6) throw failure('PROTOCOL', 'webglReadPixels expects 6 params');
+        const [x, y, width, height, format, pixelType] = this.readU32Params(paramsPtr, 6);
+        const gl = this.authorizeWebGLSink(state, slot, generation, 'readPixels');
+        const view = this.webglPixelView(this.getMemoryBuffer(), pixelType, srcPtr, srcLen, 'readPixels');
+        this.inHost++;
+        try { gl.fn(gl.ctx, x | 0, y | 0, width, height, format, pixelType, view); }
+        finally { this.inHost--; }
+        return {kind: kind.nil, value: undefined, state};
+      }
+      case sinkOp.canvasPutImageData: {
+        if (argc !== 9) throw failure('PROTOCOL', 'canvasPutImageData expects 9 params');
+        const [width, height, dx, dy, hasDirty, dirtyX, dirtyY, dirtyWidth, dirtyHeight] =
+          this.readU32Params(paramsPtr, 9);
+        const canvas = this.authorizeCanvas2DSink(state, slot, generation);
+        if (typeof NativeImageData !== 'function') throw new RangeError('browser ImageData is unavailable');
+        if (width < 1 || width > 0x7fffffff || height < 1 || height > 0x7fffffff ||
+            width > Math.floor(0xffffffff / 4 / height) || width * height * 4 !== srcLen) {
+          throw new RangeError('browser ImageData dimensions do not match RGBA byte length');
+        }
+        const memBuf = this.getMemoryBuffer();
+        // ImageData cannot wrap shared memory, and a copy would only snapshot
+        // bytes another agent may be changing.
+        if (!isArrayBuffer(memBuf)) throw new TypeError('browser canvas sink needs a non-shared Wasm memory');
+        this.checkMemoryRange(memBuf, srcPtr, srcLen);
+        const image = new NativeImageData(new NativeUint8ClampedArray(memBuf, srcPtr, srcLen), width, height);
+        this.inHost++;
+        try {
+          if (hasDirty) canvas.fn(canvas.ctx, image, dx | 0, dy | 0, dirtyX | 0, dirtyY | 0, dirtyWidth, dirtyHeight);
+          else canvas.fn(canvas.ctx, image, dx | 0, dy | 0);
+        } finally { this.inHost--; }
         return {kind: kind.nil, value: undefined, state};
       }
       default:

@@ -311,6 +311,10 @@ function yield(arg: value, tag: value): value
   if ffi.titan_no_switch(L) ~= 0 then -- see Coroutine:resume
     raise "coroutine.yield is unavailable in a synchronous callback"
   end
+  local ctag: foreign TValue = tag
+  if ffi.titan_scope_yield_pinned(L, ctag) ~= 0 then
+    raise "coroutine.yield would suspend a stack inside a state scope 'in' block"
+  end
   const co = runtime.current_co
   push_transfer(co, TRANSFER_VALUE, arg)
   return yield_result_or_raise(co, tag)
@@ -329,6 +333,7 @@ function is_yieldable(tag: value): boolean
   end
   local ctag: foreign TValue = tag
   return ffi.mco_is_yieldable(runtime.current_co, ctag) ~= 0
+    and ffi.titan_scope_yield_pinned(L, ctag) == 0
 end
 
 -- The coroutine floor stays linked on the coroutine's own Lua thread from the
@@ -455,4 +460,11 @@ function running(): Coroutine?
   -- Outside a coroutine the user data is null, which boxes as nil.
   const owner: value = ffi.mco_get_user_data(runtime.current_co) as foreign *Udata
   return owner as Coroutine?
+end
+
+-- Open this state's state scope domain with the running-coroutine lookup, so
+-- a module that publishes or adopts sees a switcher that never suspends a
+-- stack holding a publication or an adoption (TITAN_SWITCH_CAP_NO_YIELD_V1).
+do
+  ffi.titan_scope_enable_switch(L, runtime)
 end

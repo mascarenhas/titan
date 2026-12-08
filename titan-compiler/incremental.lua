@@ -1565,6 +1565,12 @@ local function valid_certificate(value, modname)
         or math.type(policy.split_threshold) ~= "integer" or policy.split_threshold < 0
         or type(policy.test_flags) ~= "boolean"
         or type(policy.seal_locals) ~= "boolean" then return false end
+    if policy.link_inputs ~= nil and not staticmetadata.encode_link_inputs(policy.link_inputs) then
+        return false
+    end
+    if policy.link_provider ~= nil and (policy.link_inputs == nil or type(policy.link_provider) ~= "string") then
+        return false
+    end
     if policy.coverage ~= nil and (type(policy.coverage) ~= "table"
         or type(policy.coverage.enabled) ~= "boolean"
         or type(policy.coverage.backend) ~= "string") then return false end
@@ -1979,7 +1985,8 @@ function incremental.certify_local(context, modname, source)
         if sources.status ~= "hit" then return sources end
         if cert.stem ~= relocation.path(context, stem) then return miss("output-moved") end
         local codegen = opts.codegen_options(modname, record)
-        for _, key in ipairs({ "c_parts", "split_threshold", "test_flags", "coverage" }) do
+        for _, key in ipairs({ "c_parts", "split_threshold", "test_flags", "coverage",
+                "link_inputs", "link_provider" }) do
             if canonical(cert.codegen[key], {}) ~= canonical(codegen[key], {}) then
                 return miss("codegen-options", key)
             end

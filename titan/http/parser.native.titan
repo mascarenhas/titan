@@ -1,9 +1,7 @@
 foreign import "string.h"
 foreign import "llhttp.h"
 foreign import "lua.h"
-
-foreign type LlhttpDataCallbackEntry = function (*lua_State, *Udata, *CClosure, *Udata, const *char, size_t): int
-foreign type LlhttpCallbackEntry = function (*lua_State, *Udata, *CClosure, *Udata): int
+foreign import "titan/ffi.h"
 
 local EVENT_URL = 1
 local EVENT_STATUS = 2
@@ -25,20 +23,12 @@ local record Event
   local const upgrade: boolean
 end
 
--- The Parser owns stable inline llhttp storage and the exact traced closures
--- used by its synchronous native callbacks.
+-- The Parser owns stable inline llhttp storage and the token of the call
+-- driving llhttp, which its synchronous native callbacks adopt.
 local record Parser
   local native: foreign llhttp_t
   local settings: foreign llhttp_settings_t
-  local callback_state: foreign *lua_State
-  local const url_callback: function (Parser, foreign const *char, foreign size_t): (foreign int)
-  local const status_callback: function (Parser, foreign const *char, foreign size_t): (foreign int)
-  local const header_field_callback: function (Parser, foreign const *char, foreign size_t): (foreign int)
-  local const header_value_callback: function (Parser, foreign const *char, foreign size_t): (foreign int)
-  local const header_value_complete_callback: function (Parser): (foreign int)
-  local const headers_complete_callback: function (Parser): (foreign int)
-  local const body_callback: function (Parser, foreign const *char, foreign size_t): (foreign int)
-  local const message_complete_callback: function (Parser): (foreign int)
+  local active_token: foreign titan_scope_token
   local const connection: io.ReaderWriterCloser
   local response_to_head: boolean
   local allow_upgrade: boolean
@@ -71,135 +61,6 @@ local record Parser
   local input_received: boolean
   local paused: boolean
   local closed: boolean
-end
-
--- The compiler resolves field names to each native or traced storage location.
--- The Parser owner remains traced throughout each synchronous Titan entry call;
--- each callback restores the pre-callback Lua stack before returning its exact
--- C result.
-local foreign function llhttp_url_cb(
-    parser: *llhttp_t, data: const *char,
-    length: size_t): int
-  local owner = parser.data as *Udata
-  local callback = ffi.lmacro_clCvalue(
-      ffi.titan_record_field(owner, "Parser", "url_callback"))
-  local L = ffi.titan_record_field(owner, "Parser", "callback_state")
-  local module = ffi.lmacro_uvalue(callback.upvalue[0])
-  local entry =
-    ffi.lmacro_pvalue(callback.upvalue[2]) as LlhttpDataCallbackEntry
-  local top = ffi.lua_gettop(L)
-  local result = entry(L, module, callback, owner, data, length)
-  ffi.lua_settop(L, top)
-  return result
-end
-
-local foreign function llhttp_status_cb(
-    parser: *llhttp_t, data: const *char,
-    length: size_t): int
-  local owner = parser.data as *Udata
-  local callback = ffi.lmacro_clCvalue(
-      ffi.titan_record_field(owner, "Parser", "status_callback"))
-  local L = ffi.titan_record_field(owner, "Parser", "callback_state")
-  local module = ffi.lmacro_uvalue(callback.upvalue[0])
-  local entry =
-    ffi.lmacro_pvalue(callback.upvalue[2]) as LlhttpDataCallbackEntry
-  local top = ffi.lua_gettop(L)
-  local result = entry(L, module, callback, owner, data, length)
-  ffi.lua_settop(L, top)
-  return result
-end
-
-local foreign function llhttp_header_field_cb(
-    parser: *llhttp_t, data: const *char,
-    length: size_t): int
-  local owner = parser.data as *Udata
-  local callback = ffi.lmacro_clCvalue(
-      ffi.titan_record_field(owner, "Parser", "header_field_callback"))
-  local L = ffi.titan_record_field(owner, "Parser", "callback_state")
-  local module = ffi.lmacro_uvalue(callback.upvalue[0])
-  local entry =
-    ffi.lmacro_pvalue(callback.upvalue[2]) as LlhttpDataCallbackEntry
-  local top = ffi.lua_gettop(L)
-  local result = entry(L, module, callback, owner, data, length)
-  ffi.lua_settop(L, top)
-  return result
-end
-
-local foreign function llhttp_header_value_cb(
-    parser: *llhttp_t, data: const *char,
-    length: size_t): int
-  local owner = parser.data as *Udata
-  local callback = ffi.lmacro_clCvalue(
-      ffi.titan_record_field(owner, "Parser", "header_value_callback"))
-  local L = ffi.titan_record_field(owner, "Parser", "callback_state")
-  local module = ffi.lmacro_uvalue(callback.upvalue[0])
-  local entry =
-    ffi.lmacro_pvalue(callback.upvalue[2]) as LlhttpDataCallbackEntry
-  local top = ffi.lua_gettop(L)
-  local result = entry(L, module, callback, owner, data, length)
-  ffi.lua_settop(L, top)
-  return result
-end
-
-local foreign function llhttp_header_value_complete_cb(
-    parser: *llhttp_t): int
-  local owner = parser.data as *Udata
-  local callback = ffi.lmacro_clCvalue(
-      ffi.titan_record_field(owner, "Parser", "header_value_complete_callback"))
-  local L = ffi.titan_record_field(owner, "Parser", "callback_state")
-  local module = ffi.lmacro_uvalue(callback.upvalue[0])
-  local entry =
-    ffi.lmacro_pvalue(callback.upvalue[2]) as LlhttpCallbackEntry
-  local top = ffi.lua_gettop(L)
-  local result = entry(L, module, callback, owner)
-  ffi.lua_settop(L, top)
-  return result
-end
-
-local foreign function llhttp_headers_complete_cb(
-    parser: *llhttp_t): int
-  local owner = parser.data as *Udata
-  local callback = ffi.lmacro_clCvalue(
-      ffi.titan_record_field(owner, "Parser", "headers_complete_callback"))
-  local L = ffi.titan_record_field(owner, "Parser", "callback_state")
-  local module = ffi.lmacro_uvalue(callback.upvalue[0])
-  local entry =
-    ffi.lmacro_pvalue(callback.upvalue[2]) as LlhttpCallbackEntry
-  local top = ffi.lua_gettop(L)
-  local result = entry(L, module, callback, owner)
-  ffi.lua_settop(L, top)
-  return result
-end
-
-local foreign function llhttp_body_cb(
-    parser: *llhttp_t, data: const *char,
-    length: size_t): int
-  local owner = parser.data as *Udata
-  local callback = ffi.lmacro_clCvalue(
-      ffi.titan_record_field(owner, "Parser", "body_callback"))
-  local L = ffi.titan_record_field(owner, "Parser", "callback_state")
-  local module = ffi.lmacro_uvalue(callback.upvalue[0])
-  local entry =
-    ffi.lmacro_pvalue(callback.upvalue[2]) as LlhttpDataCallbackEntry
-  local top = ffi.lua_gettop(L)
-  local result = entry(L, module, callback, owner, data, length)
-  ffi.lua_settop(L, top)
-  return result
-end
-
-local foreign function llhttp_message_complete_cb(
-    parser: *llhttp_t): int
-  local owner = parser.data as *Udata
-  local callback = ffi.lmacro_clCvalue(
-      ffi.titan_record_field(owner, "Parser", "message_complete_callback"))
-  local L = ffi.titan_record_field(owner, "Parser", "callback_state")
-  local module = ffi.lmacro_uvalue(callback.upvalue[0])
-  local entry =
-    ffi.lmacro_pvalue(callback.upvalue[2]) as LlhttpCallbackEntry
-  local top = ffi.lua_gettop(L)
-  local result = entry(L, module, callback, owner)
-  ffi.lua_settop(L, top)
-  return result
 end
 
 local function native_bytes(pointer: foreign const *char,
@@ -322,21 +183,134 @@ catch
   return callback_failure(parser, error)
 end
 
+-- Each llhttp callback adopts the publication of the execute_input or
+-- finish_input call driving llhttp. A refused adoption (no live publication)
+-- reports HPE_USER without a callback error: llhttp's own error is raised.
+-- Implementation notes: doc/implementation/http-library.md#synchronous-llhttp-callback-bridge
+local foreign function llhttp_url_cb(
+    parser: *llhttp_t, data: const *char,
+    length: size_t): int
+  local raw = parser.data as *Udata
+  local result: int = ffi.HPE_USER as int
+  in ffi.titan_record_field(raw, "Parser", "active_token")[0] do
+    const holder: value = raw
+    result = url_callback(holder as Parser, data, length)
+  catch
+    const holder: value = raw
+    result = callback_failure(holder as Parser, error)
+  end
+  return result
+end
+
+local foreign function llhttp_status_cb(
+    parser: *llhttp_t, data: const *char,
+    length: size_t): int
+  local raw = parser.data as *Udata
+  local result: int = ffi.HPE_USER as int
+  in ffi.titan_record_field(raw, "Parser", "active_token")[0] do
+    const holder: value = raw
+    result = status_callback(holder as Parser, data, length)
+  catch
+    const holder: value = raw
+    result = callback_failure(holder as Parser, error)
+  end
+  return result
+end
+
+local foreign function llhttp_header_field_cb(
+    parser: *llhttp_t, data: const *char,
+    length: size_t): int
+  local raw = parser.data as *Udata
+  local result: int = ffi.HPE_USER as int
+  in ffi.titan_record_field(raw, "Parser", "active_token")[0] do
+    const holder: value = raw
+    result = header_field_callback(holder as Parser, data, length)
+  catch
+    const holder: value = raw
+    result = callback_failure(holder as Parser, error)
+  end
+  return result
+end
+
+local foreign function llhttp_header_value_cb(
+    parser: *llhttp_t, data: const *char,
+    length: size_t): int
+  local raw = parser.data as *Udata
+  local result: int = ffi.HPE_USER as int
+  in ffi.titan_record_field(raw, "Parser", "active_token")[0] do
+    const holder: value = raw
+    result = header_value_callback(holder as Parser, data, length)
+  catch
+    const holder: value = raw
+    result = callback_failure(holder as Parser, error)
+  end
+  return result
+end
+
+local foreign function llhttp_header_value_complete_cb(
+    parser: *llhttp_t): int
+  local raw = parser.data as *Udata
+  local result: int = ffi.HPE_USER as int
+  in ffi.titan_record_field(raw, "Parser", "active_token")[0] do
+    const holder: value = raw
+    result = header_value_complete_callback(holder as Parser)
+  catch
+    const holder: value = raw
+    result = callback_failure(holder as Parser, error)
+  end
+  return result
+end
+
+local foreign function llhttp_headers_complete_cb(
+    parser: *llhttp_t): int
+  local raw = parser.data as *Udata
+  local result: int = ffi.HPE_USER as int
+  in ffi.titan_record_field(raw, "Parser", "active_token")[0] do
+    const holder: value = raw
+    result = headers_complete_callback(holder as Parser)
+  catch
+    const holder: value = raw
+    result = callback_failure(holder as Parser, error)
+  end
+  return result
+end
+
+local foreign function llhttp_body_cb(
+    parser: *llhttp_t, data: const *char,
+    length: size_t): int
+  local raw = parser.data as *Udata
+  local result: int = ffi.HPE_USER as int
+  in ffi.titan_record_field(raw, "Parser", "active_token")[0] do
+    const holder: value = raw
+    result = body_callback(holder as Parser, data, length)
+  catch
+    const holder: value = raw
+    result = callback_failure(holder as Parser, error)
+  end
+  return result
+end
+
+local foreign function llhttp_message_complete_cb(
+    parser: *llhttp_t): int
+  local raw = parser.data as *Udata
+  local result: int = ffi.HPE_USER as int
+  in ffi.titan_record_field(raw, "Parser", "active_token")[0] do
+    const holder: value = raw
+    result = message_complete_callback(holder as Parser)
+  catch
+    const holder: value = raw
+    result = callback_failure(holder as Parser, error)
+  end
+  return result
+end
+
 local function new_parser(connection: io.ReaderWriterCloser,
                           parser_type: foreign llhttp_type_t,
                           response_to_head: boolean): Parser
   const parser = Parser {
     native = foreign llhttp_t.new(),
     settings = foreign llhttp_settings_t.new(),
-    callback_state = L,
-    url_callback = url_callback,
-    status_callback = status_callback,
-    header_field_callback = header_field_callback,
-    header_value_callback = header_value_callback,
-    header_value_complete_callback = header_value_complete_callback,
-    headers_complete_callback = headers_complete_callback,
-    body_callback = body_callback,
-    message_complete_callback = message_complete_callback,
+    active_token = foreign titan_scope_token.new(),
     connection = connection,
     response_to_head = response_to_head,
     allow_upgrade = false,
@@ -468,12 +442,8 @@ local function execute_input(parser: Parser, input: string)
     parser.input_seen = true
     parser.input_received = true
   end
-  parser.callback_state = L
   parser.callback_failed = false
   parser.callback_error = nil
-  if ffi.lua_checkstack(L, ffi.LUA_MINSTACK) == 0 then
-    raise "cannot reserve stack for HTTP parser callbacks"
-  end
   -- llhttp borrows the input bytes while callbacks may allocate. The caller
   -- keeps this parameter reachable for the whole call.
   const bytes = input as foreign const *char
@@ -485,8 +455,12 @@ local function execute_input(parser: Parser, input: string)
   if opening and span > parser.header_limit - parser.header_bytes then
     span = parser.header_limit - parser.header_bytes
   end
-  const status = ffi.llhttp_execute(
-    parser.native, bytes, span as foreign size_t)
+  local status = ffi.HPE_OK as foreign llhttp_errno_t
+  local scope = foreign titan_scope.new()
+  in scope do
+    parser.active_token = scope.token
+    status = ffi.llhttp_execute(parser.native, bytes, span as foreign size_t)
+  end
   parser.last_error = status as integer
   const consumed = (function (
       parser: Parser, input: string, bytes: foreign const *char,
@@ -522,13 +496,14 @@ local function execute_input(parser: Parser, input: string)
 end
 
 local function finish_input(parser: Parser)
-  parser.callback_state = L
   parser.callback_failed = false
   parser.callback_error = nil
-  if ffi.lua_checkstack(L, ffi.LUA_MINSTACK) == 0 then
-    raise "cannot reserve stack for HTTP parser callbacks"
+  local status = ffi.HPE_OK as foreign llhttp_errno_t
+  local scope = foreign titan_scope.new()
+  in scope do
+    parser.active_token = scope.token
+    status = ffi.llhttp_finish(parser.native)
   end
-  const status = ffi.llhttp_finish(parser.native)
   parser.last_error = status as integer
   parser.transport_eof = true
   raise_callback_failure(parser)

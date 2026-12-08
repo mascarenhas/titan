@@ -2176,13 +2176,13 @@ describe("Titan type checker", function()
     it("can convert void pointer to string with a cast", function()
         with_header([[
             extern void *ffi_allocate(void);
-            extern char *ffi_copy(char *target, const char *source);
+            extern int ffi_compare(const char *left, const char *right);
         ]], function(header)
             local ok, err = run_checker([[
                 foreign import "]] .. header .. [["
                 function f()
                     local mem = ffi.ffi_allocate()
-                    local s = ffi.ffi_copy(mem as string, "Hello")
+                    local s = ffi.ffi_compare(mem as string, "Hello")
                 end
             ]])
             assert.truthy(ok, err)

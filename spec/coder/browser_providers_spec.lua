@@ -1004,9 +1004,9 @@ end
         local archive = assert(staticmetadata.scan_bytes(wrapped, "wrap", {
             target = fixtures.fingerprint(),
         }))
-        -- Browser archives retain compiled dependencies, but not the
-        -- installed sources behind the checked requirement.
-        assert.same({ "left", "wrap" }, archive.key_order)
+        -- Browser archives keep both compiled archive dependencies and
+        -- installed sources external instead of duplicating them.
+        assert.same({ "wrap" }, archive.key_order)
         assert.same({ "measures.counter" }, archive.entries.wrap.source_requirements)
         for _, name in ipairs({ "measures/counter", "units" }) do
             assert.is_nil(lfs.attributes(root .. "/built-wrap/" .. name .. ".o"))
@@ -1016,6 +1016,7 @@ end
         assert.matches("Titan object hit wrap:", wrapper.output, 1, true)
         assert.matches("Titan link hit", wrapper.output, 1, true)
         write(root .. "/providers/wrap.a", wrapped)
+        local saved_left = read(root .. "/providers/left.a")
         assert(os.remove(root .. "/providers/left.a"))
         write(root .. "/app/demo.titan", [[
 local wrap = import "wrap"
@@ -1043,6 +1044,11 @@ end
             assert.is_true(result.ok, result.output)
             return run_image("application", ...), result.output
         end
+        local missing = run_at("app", "missing-left", nil, "demo")
+        assert.is_false(missing.ok, missing.output)
+        assert.matches("browser target requires an archive (.a) for 'left' imported by wrap",
+            missing.output, 1, true)
+        write(root .. "/providers/left.a", saved_left)
         local result = build_and_run()
         assert.is_true(result.ok, result.output)
         assert.equal("file", lfs.attributes(root .. "/application/measures/counter.o", "mode"))
@@ -1096,6 +1102,112 @@ end
         result, warm = build_and_run("binary")
         assert.is_true(result.ok, result.output)
         assert.matches("Titan link hit", warm, 1, true)
+    end)
+    it("keeps SDK titan.a and compiled browser archive dependencies external across multi-tier libraries and consumers", function()
+        local real_info, why = toolchain.require({ node = true, sdk = true })
+        if not real_info then pending(why); return end
+        prepare(real_info)
+        stage_sdk()
+        local published = fixtures.paths(real_info.prefix)
+        for _, filename in ipairs({ "analysis-target", "titan.a", "absent-modules" }) do
+            local src = published.titan_bin .. "/" .. filename
+            local dst = sdk .. "/" .. filename
+            if platform.windows then files.copy(src, dst) else assert(lfs.link(src, dst, true)) end
+        end
+        write(root .. "/libm/m.titan", [[
+local strings = import "string"
+local math = import "math"
+local async = import "async"
+
+function format_sqrt(x: float): string
+  return strings.format("%d", math.floor(math.sqrt(x)))
+end
+
+function make_token(): async.ResumeToken
+  return async.ResumeToken { source = "m-token" }
+end
+]])
+        local built_m = run_at("libm", "out-m", nil, "-q", "m")
+        assert.is_true(built_m.ok, built_m.output)
+        local m_bytes = read(root .. "/out-m/m.a")
+        local m_parsed = assert(staticmetadata.scan_bytes(m_bytes, "m.a", {
+            target = fixtures.fingerprint(),
+        }))
+        assert.same({ "m" }, m_parsed.key_order)
+        assert.equal(1, #m_parsed.members)
+        write(root .. "/providers/m.a", m_bytes)
+
+        write(root .. "/libtop/top.titan", [[
+local m = import "m"
+local math = import "math"
+
+function combined(): string
+  local tok = m.make_token()
+  return m.format_sqrt(math.abs(-9.0)) .. ":" .. tok.source
+end
+]])
+        local built_top = run_at("libtop", "out-top", nil, "-q", "top")
+        assert.is_true(built_top.ok, built_top.output)
+        local top_bytes = read(root .. "/out-top/top.a")
+        local top_parsed = assert(staticmetadata.scan_bytes(top_bytes, "top.a", {
+            target = fixtures.fingerprint(),
+        }))
+        assert.same({ "top" }, top_parsed.key_order)
+        assert.equal(1, #top_parsed.members)
+        write(root .. "/providers/top.a", top_bytes)
+
+        -- Consumer 1: imports library m AND stdlib (string, io), uses m's exposed async.ResumeToken.
+        write(root .. "/app1/main.titan", [[
+local m = import "m"
+local strings = import "string"
+local io = import "io"
+
+function main(_args: {string}): integer
+  local tok = m.make_token()
+  io.print(m.format_sqrt(16.0) .. ":" .. tok.source .. ":" .. strings.format("%d", 7))
+  return 0
+end
+]])
+        local app1 = run_at("app1", "out-app1", nil, "-q", "--exe", root .. "/out-app1/app1.mjs", "main")
+        assert.is_true(app1.ok, app1.output)
+        local ran1 = compiler_io.new_sync():run(toolchain.runner(real_info, "--engine", "node",
+            "--grace", "0", root .. "/out-app1/app1.mjs"), { stderr_to_stdout = true })
+        assert.is_true(ran1.ok, ran1.output)
+        assert.matches("4:m-token:7", ran1.output, 1, true)
+
+        -- Consumer 2: imports ONLY top (no direct m or stdlib imports) — transitive closure pulls m.a + titan.a.
+        write(root .. "/app2/main.titan", [[
+local top = import "top"
+
+function main(_args: {string}): integer
+  return top.combined() == "3:m-token" and 0 or 1
+end
+]])
+        local app2 = run_at("app2", "out-app2", nil, "-q", "--exe", root .. "/out-app2/app2.mjs", "main")
+        assert.is_true(app2.ok, app2.output)
+        local ran2 = compiler_io.new_sync():run(toolchain.runner(real_info, "--engine", "node",
+            "--grace", "0", root .. "/out-app2/app2.mjs"), { stderr_to_stdout = true })
+        assert.is_true(ran2.ok, ran2.output)
+
+        -- Consumer 3: imports top, m, io, AND async together — zero duplicate-provider conflicts.
+        write(root .. "/app3/main.titan", [[
+local top = import "top"
+local m = import "m"
+local io = import "io"
+local async = import "async"
+
+function main(_args: {string}): integer
+  local direct = async.ResumeToken { source = "direct" }
+  io.print(top.combined() .. "|" .. m.format_sqrt(25.0) .. "|" .. direct.source)
+  return 0
+end
+]])
+        local app3 = run_at("app3", "out-app3", nil, "-q", "--exe", root .. "/out-app3/app3.mjs", "main")
+        assert.is_true(app3.ok, app3.output)
+        local ran3 = compiler_io.new_sync():run(toolchain.runner(real_info, "--engine", "node",
+            "--grace", "0", root .. "/out-app3/app3.mjs"), { stderr_to_stdout = true })
+        assert.is_true(ran3.ok, ran3.output)
+        assert.matches("3:m-token|5|direct", ran3.output, 1, true)
     end)
     it("ignores a native profile in the real browser constructor and probe service", function()
         local info, why = toolchain.require(); if not info then pending(why) return end

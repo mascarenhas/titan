@@ -93,140 +93,55 @@ local HTTP_FOREIGN_CALLBACKS = {
 local STDLIB_CONTAINER = "titan.so"
 local INSTALLED_STDLIB_CONTAINER = platform.windows and "titan.dll" or STDLIB_CONTAINER
 local STDLIB_STATIC_ARCHIVE = "titan.a"
--- Reviewed loop callback ABI and native-only entry inventory. New entries require review.
+-- Reviewed loop callback inventory. New entries require review. Each libuv
+-- callback adopts the publishing loop's state scope directly
+-- (`in control.active_token do ... catch ... else ... end`) and invokes its
+-- ordinary Titan delivery helper with no raw Lua C API trampolines.
 local UV_FOREIGN_CALLBACKS = {
-    { name = "getaddrinfo_callback", source = "titan/uv/dns.titan",
-      record = "getaddrinfo_t", field = "handler", handler = "getaddrinfo_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, status as lua_Integer, result)" },
-    { name = "getnameinfo_callback", source = "titan/uv/dns.titan",
-      record = "getnameinfo_t", field = "handler", handler = "getnameinfo_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, status as lua_Integer, hostname, service)" },
-    { name = "process_callback", source = "titan/uv/process.titan",
-      record = "process_t", field = "handler", handler = "process_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, exit_status as lua_Integer, term_signal as lua_Integer)" },
-    { name = "process_close_callback", source = "titan/uv/process.titan",
-      record = "process_t", field = "close_handler", handler = "process_closed", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
-    { name = "tcp_connection_callback", source = "titan/uv/stream_owners.titan",
-      record = "tcp_t", field = "connection_handler", handler = "tcp_connection_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, status as lua_Integer)" },
-    { name = "tcp_alloc_callback", source = "titan/uv/stream_owners.titan",
-      record = "tcp_t", field = "alloc_handler", handler = "tcp_alloc_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, suggested_size as lua_Integer, output)" },
-    { name = "tcp_read_callback", source = "titan/uv/stream_owners.titan",
-      record = "tcp_t", field = "read_handler", handler = "tcp_read_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, nread as lua_Integer, buffer)" },
-    { name = "tcp_close_callback", source = "titan/uv/stream_owners.titan",
-      record = "tcp_t", field = "close_handler", handler = "tcp_closed", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
-    { name = "pipe_connection_callback", source = "titan/uv/stream_owners.titan",
-      record = "pipe_t", field = "connection_handler", handler = "pipe_connection_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, status as lua_Integer)" },
-    { name = "pipe_alloc_callback", source = "titan/uv/stream_owners.titan",
-      record = "pipe_t", field = "alloc_handler", handler = "pipe_alloc_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, suggested_size as lua_Integer, output)" },
-    { name = "pipe_read_callback", source = "titan/uv/stream_owners.titan",
-      record = "pipe_t", field = "read_handler", handler = "pipe_read_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, nread as lua_Integer, buffer)" },
-    { name = "pipe_close_callback", source = "titan/uv/stream_owners.titan",
-      record = "pipe_t", field = "close_handler", handler = "pipe_closed", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
-    { name = "tty_alloc_callback", source = "titan/uv/stream_owners.titan",
-      record = "tty_t", field = "alloc_handler", handler = "tty_alloc_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, suggested_size as lua_Integer, output)" },
-    { name = "tty_read_callback", source = "titan/uv/stream_owners.titan",
-      record = "tty_t", field = "read_handler", handler = "tty_read_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, nread as lua_Integer, buffer)" },
-    { name = "tty_close_callback", source = "titan/uv/stream_owners.titan",
-      record = "tty_t", field = "close_handler", handler = "tty_closed", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
-    { name = "network_connect_callback", source = "titan/uv/stream_owners.titan",
-      record = "connect_t", field = "handler", handler = "connect_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, status as lua_Integer)" },
-    { name = "network_write_callback", source = "titan/uv/stream_owners.titan",
-      record = "write_t", field = "handler", handler = "write_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, status as lua_Integer)" },
-    { name = "network_shutdown_callback", source = "titan/uv/stream_owners.titan",
-      record = "shutdown_t", field = "handler", handler = "shutdown_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, status as lua_Integer)" },
-    { name = "udp_alloc_callback", source = "titan/uv/udp.titan",
-      record = "udp_t", field = "alloc_handler", handler = "udp_allocate", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, suggested, output)" },
-    { name = "udp_recv_callback", source = "titan/uv/udp.titan",
-      record = "udp_t", field = "recv_handler", handler = "udp_receive", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, nread, buffer, address, flags)" },
-    { name = "udp_close_callback", source = "titan/uv/udp.titan",
-      record = "udp_t", field = "close_handler", handler = "udp_closed", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
-    { name = "udp_send_callback", source = "titan/uv/udp.titan",
-      record = "udp_send_t", field = "handler", handler = "udp_sent", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, status)" },
-    { name = "timer_callback", source = "titan/uv/uv.native.titan",
-      record = "timer_t", field = "handler", handler = "timer_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
-    { name = "timer_close_callback", source = "titan/uv/uv.native.titan",
-      record = "timer_t", field = "close_handler", handler = "timer_closed", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
-    { name = "fs_callback", source = "titan/uv/uv.native.titan",
-      record = "fs_t", field = "handler", handler = "fs_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
-    { name = "work_after_callback", source = "titan/uv/uv.native.titan",
-      record = "work_t", field = "handler", handler = "work_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, status as lua_Integer)" },
-    { name = "walk_callback", source = "titan/uv/uv.native.titan",
-      record = "loop_t", field = "walk_handler", handler = "walk_deliver", owner = "loop",
-      call = "entry(L, module, handler, loop, native)" },
-    { name = "idle_callback", source = "titan/uv/uv.native.titan",
-      record = "idle_t", field = "handler", handler = "idle_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
-    { name = "idle_close_callback", source = "titan/uv/uv.native.titan",
-      record = "idle_t", field = "close_handler", handler = "idle_closed", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
-    { name = "prepare_callback", source = "titan/uv/uv.native.titan",
-      record = "prepare_t", field = "handler", handler = "prepare_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
-    { name = "prepare_close_callback", source = "titan/uv/uv.native.titan",
-      record = "prepare_t", field = "close_handler", handler = "prepare_closed", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
-    { name = "check_callback", source = "titan/uv/uv.native.titan",
-      record = "check_t", field = "handler", handler = "check_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
-    { name = "check_close_callback", source = "titan/uv/uv.native.titan",
-      record = "check_t", field = "close_handler", handler = "check_closed", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
-    { name = "async_callback", source = "titan/uv/uv.native.titan",
-      record = "async_t", field = "handler", handler = "async_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
-    { name = "async_close_callback", source = "titan/uv/uv.native.titan",
-      record = "async_t", field = "close_handler", handler = "async_closed", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
-    { name = "signal_callback", source = "titan/uv/uv.native.titan",
-      record = "signal_t", field = "handler", handler = "signal_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, signum as lua_Integer)" },
-    { name = "signal_close_callback", source = "titan/uv/uv.native.titan",
-      record = "signal_t", field = "close_handler", handler = "signal_closed", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
-    { name = "poll_callback", source = "titan/uv/uv.native.titan",
-      record = "poll_t", field = "handler", handler = "poll_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, status as lua_Integer, events as lua_Integer)" },
-    { name = "poll_close_callback", source = "titan/uv/uv.native.titan",
-      record = "poll_t", field = "close_handler", handler = "poll_closed", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
-    { name = "random_callback", source = "titan/uv/uv.native.titan",
-      record = "random_t", field = "handler", handler = "random_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, status as lua_Integer, buflen as lua_Integer)" },
-    { name = "fs_event_callback", source = "titan/uv/uv.native.titan",
-      record = "fs_event_t", field = "handler", handler = "fs_event_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, filename, events as lua_Integer, status as lua_Integer)" },
-    { name = "fs_event_close_callback", source = "titan/uv/uv.native.titan",
-      record = "fs_event_t", field = "close_handler", handler = "fs_event_closed", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
-    { name = "fs_poll_callback", source = "titan/uv/uv.native.titan",
-      record = "fs_poll_t", field = "handler", handler = "fs_poll_deliver", owner = "owner",
-      call = "entry(L, module, handler, owner, loop, status as lua_Integer, prev, curr)" },
-    { name = "fs_poll_close_callback", source = "titan/uv/uv.native.titan",
-      record = "fs_poll_t", field = "close_handler", handler = "fs_poll_closed", owner = "owner",
-      call = "entry(L, module, handler, owner, loop)" },
+    { name = "getaddrinfo_callback", source = "titan/uv/dns.titan", handler = "getaddrinfo_deliver" },
+    { name = "getnameinfo_callback", source = "titan/uv/dns.titan", handler = "getnameinfo_deliver" },
+    { name = "process_callback", source = "titan/uv/process.titan", handler = "process_deliver" },
+    { name = "process_close_callback", source = "titan/uv/process.titan", handler = "process_closed" },
+    { name = "tcp_connection_callback", source = "titan/uv/stream_owners.titan", handler = "tcp_connection_deliver" },
+    { name = "tcp_alloc_callback", source = "titan/uv/stream_owners.titan", handler = "tcp_alloc_deliver", alloc = true },
+    { name = "tcp_read_callback", source = "titan/uv/stream_owners.titan", handler = "tcp_read_deliver" },
+    { name = "tcp_close_callback", source = "titan/uv/stream_owners.titan", handler = "tcp_closed" },
+    { name = "pipe_connection_callback", source = "titan/uv/stream_owners.titan", handler = "pipe_connection_deliver" },
+    { name = "pipe_alloc_callback", source = "titan/uv/stream_owners.titan", handler = "pipe_alloc_deliver", alloc = true },
+    { name = "pipe_read_callback", source = "titan/uv/stream_owners.titan", handler = "pipe_read_deliver" },
+    { name = "pipe_close_callback", source = "titan/uv/stream_owners.titan", handler = "pipe_closed" },
+    { name = "tty_alloc_callback", source = "titan/uv/stream_owners.titan", handler = "tty_alloc_deliver", alloc = true },
+    { name = "tty_read_callback", source = "titan/uv/stream_owners.titan", handler = "tty_read_deliver" },
+    { name = "tty_close_callback", source = "titan/uv/stream_owners.titan", handler = "tty_closed" },
+    { name = "network_connect_callback", source = "titan/uv/stream_owners.titan", handler = "connect_deliver" },
+    { name = "network_write_callback", source = "titan/uv/stream_owners.titan", handler = "write_deliver" },
+    { name = "network_shutdown_callback", source = "titan/uv/stream_owners.titan", handler = "shutdown_deliver" },
+    { name = "udp_alloc_callback", source = "titan/uv/udp.titan", handler = "udp_allocate", alloc = true },
+    { name = "udp_recv_callback", source = "titan/uv/udp.titan", handler = "udp_receive" },
+    { name = "udp_close_callback", source = "titan/uv/udp.titan", handler = "udp_closed" },
+    { name = "udp_send_callback", source = "titan/uv/udp.titan", handler = "udp_sent" },
+    { name = "timer_callback", source = "titan/uv/uv.native.titan", handler = "timer_deliver" },
+    { name = "timer_close_callback", source = "titan/uv/uv.native.titan", handler = "timer_closed" },
+    { name = "fs_callback", source = "titan/uv/uv.native.titan", handler = "fs_deliver" },
+    { name = "work_after_callback", source = "titan/uv/uv.native.titan", handler = "work_deliver" },
+    { name = "walk_callback", source = "titan/uv/uv.native.titan", handler = "walk_deliver" },
+    { name = "idle_callback", source = "titan/uv/uv.native.titan", handler = "idle_deliver" },
+    { name = "idle_close_callback", source = "titan/uv/uv.native.titan", handler = "idle_closed" },
+    { name = "prepare_callback", source = "titan/uv/uv.native.titan", handler = "prepare_deliver" },
+    { name = "prepare_close_callback", source = "titan/uv/uv.native.titan", handler = "prepare_closed" },
+    { name = "check_callback", source = "titan/uv/uv.native.titan", handler = "check_deliver" },
+    { name = "check_close_callback", source = "titan/uv/uv.native.titan", handler = "check_closed" },
+    { name = "async_callback", source = "titan/uv/uv.native.titan", handler = "async_deliver" },
+    { name = "async_close_callback", source = "titan/uv/uv.native.titan", handler = "async_closed" },
+    { name = "signal_callback", source = "titan/uv/uv.native.titan", handler = "signal_deliver" },
+    { name = "signal_close_callback", source = "titan/uv/uv.native.titan", handler = "signal_closed" },
+    { name = "poll_callback", source = "titan/uv/uv.native.titan", handler = "poll_deliver" },
+    { name = "poll_close_callback", source = "titan/uv/uv.native.titan", handler = "poll_closed" },
+    { name = "fs_event_callback", source = "titan/uv/uv.native.titan", handler = "fs_event_deliver" },
+    { name = "fs_event_close_callback", source = "titan/uv/uv.native.titan", handler = "fs_event_closed" },
+    { name = "fs_poll_callback", source = "titan/uv/uv.native.titan", handler = "fs_poll_deliver" },
+    { name = "fs_poll_close_callback", source = "titan/uv/uv.native.titan", handler = "fs_poll_closed" },
+    { name = "random_callback", source = "titan/uv/uv.native.titan", handler = "random_deliver" },
 }
 -- Direct-call helpers may be inline, but each callback retains one canonical
 -- out-of-line address in the module's complete native object set.
@@ -498,8 +413,16 @@ local function predicted_foreign_headers(sources, root)
 end
 
 local function public_declarations(path)
+    local nodes = parsed_source(path)
+    local local_types = {}
+    for _, node in ipairs(nodes) do
+        if node.islocal and (node._tag == "Ast.TopLevelRecord" or
+            node._tag == "Ast.TopLevelUnion") then
+            local_types[node.name] = true
+        end
+    end
     local declarations = {}
-    for _, node in ipairs(parsed_source(path)) do
+    for _, node in ipairs(nodes) do
         if not node.islocal then
             local tag = node._tag
             local name
@@ -512,9 +435,13 @@ local function public_declarations(path)
             elseif tag == "Ast.TopLevelTypeAlias" then
                 name = node.name
             elseif tag == "Ast.TopLevelMethod" then
-                name = node.class .. ":" .. node.name
+                if not local_types[node.class] then
+                    name = node.class .. ":" .. node.name
+                end
             elseif tag == "Ast.TopLevelStatic" then
-                name = node.class .. "." .. node.name
+                if not local_types[node.class] then
+                    name = node.class .. "." .. node.name
+                end
             end
             if name then declarations[#declarations + 1] = name end
         end
@@ -1195,7 +1122,7 @@ end
                     argv[#argv + 1] = prefix .. "/bin/titanc" .. executable_suffix
                 else
                     argv[#argv + 1] = prefix .. "/bin/lua"
-                    argv[#argv + 1] = prefix .. "/lib/luarocks/rocks-5.5/titan/0.6.4-1/bin/titanc"
+                    argv[#argv + 1] = prefix .. "/lib/luarocks/rocks-5.5/titan/0.6.5-1/bin/titanc"
                 end
                 for _, argument in ipairs({ "--tree", root, "--output", root .. "/out",
                         "--source-first" }) do
@@ -1411,7 +1338,7 @@ printf 'target=[%s]\n' "${TITAN_TARGET-<unset>}" >> environment
                 "titan-compiler/linkcertificate.lua", "titan-compiler/nativeinputs.lua",
                 "titan-compiler/testroots.lua",
                 "titan/math.titan", "prefix/bin/lua", "prefix/bin/titanc",
-                "prefix/lib/luarocks/rocks-5.5/titan/0.6.4-1/bin/titanc",
+                "prefix/lib/luarocks/rocks-5.5/titan/0.6.5-1/bin/titanc",
                 "prefix/share/lua/5.5/titan-compiler/driver.lua",
                 "prefix/include/minicoro.h", "prefix/include/titan.h",
                 "prefix/include/transfer.h",
@@ -1602,7 +1529,7 @@ done
             -- objects; the compiler, not Make, decides whether bytes changed.
             for _, changed in ipairs({
                 "prefix/bin/titanc",
-                "prefix/lib/luarocks/rocks-5.5/titan/0.6.4-1/bin/titanc",
+                "prefix/lib/luarocks/rocks-5.5/titan/0.6.5-1/bin/titanc",
                 "prefix/share/lua/5.5/titan-compiler/driver.lua",
                 "prefix/include/titan.h", "prefix/include/transfer.h",
                 "prefix/lib/titan/0.6/libtitan.a",
@@ -2636,22 +2563,18 @@ int main(void) {
             local last = assert(native:find("\nend", first, true), marker)
             local body = native:sub(first, last)
             assert.truthy(body:find(
-                'ffi.titan_record_field(owner, "Parser", "' ..
-                callback.field .. '")', 1, true), body)
-            assert.truthy(body:find(
-                'ffi.titan_record_field(owner, "Parser", "callback_state")',
+                'in ffi.titan_record_field(raw, "Parser", "active_token")[0] do',
                 1, true), body)
-            assert.falsy(body:find("owner.uv[", 1, true), body)
-            assert.truthy(body:find("callback.upvalue[0]", 1, true), body)
-            assert.truthy(body:find("callback.upvalue[2]", 1, true), body)
-            assert.falsy(body:find(
-                "titan_ffi_pushudata", 1, true), body)
-            assert.truthy(body:find("ffi.lua_settop(L, top)", 1, true), body)
             local call = callback.no_data and
-                "entry(L, module, callback, owner)" or
-                "entry(L, module, callback, owner, data, length)"
-            assert.truthy(body:find("local result = " .. call, 1, true), body)
-            assert.truthy(body:find("return result", 1, true), body)
+                "result = " .. callback.field .. "(holder as Parser)" or
+                "result = " .. callback.field .. "(holder as Parser, data, length)"
+            assert_ordered(body, call,
+                "result = callback_failure(holder as Parser, error)",
+                "return result")
+            for _, forbidden in ipairs({"upvalue[", "lmacro_", "ffi.lua_",
+                    "titan_ffi_pushudata", "owner.uv["}) do
+                assert.falsy(body:find(forbidden, 1, true), body)
+            end
             assert.truthy(native:find(
                 "settings." .. callback.setting .. " = " .. callback.name,
                 1, true), callback.name)
@@ -2661,8 +2584,11 @@ int main(void) {
         assert.truthy(native:find("local events: {Event}", 1, true), native)
         -- The caller's argument roots `input`; nothing is pushed to root it.
         assert.falsy(native:find("ffi.lua_pushtvalue(", 1, true), native)
+        -- execute and finish publish the state scope llhttp callbacks adopt.
         assert.truthy(native:find(
-            "ffi.lua_checkstack(L, ffi.LUA_MINSTACK)", 1, true), native)
+            "local scope = foreign titan_scope.new()", 1, true), native)
+        assert.truthy(native:find(
+            "parser.active_token = scope.token", 1, true), native)
         assert.truthy(native:find(
             "ffi.llhttp_execute(", 1, true), native)
         assert.truthy(native:find(
@@ -2682,30 +2608,27 @@ int main(void) {
                     end
                 end
             end
+            local function foreign_body(source, name)
+                local first = assert(source:find("foreign function " .. name .. "(", 1, true), name)
+                local last = assert(source:find("\nend\n", first, true), name)
+                return source:sub(first, last):gsub("%s+", " ")
+            end
             for _, callback in ipairs(UV_FOREIGN_CALLBACKS) do
                 expected[#expected + 1] = callback.name
                 local source = read_file(callback.source)
-                local first = assert(source:find("foreign function " .. callback.name .. "(", 1, true))
-                local last = assert(source:find("\nend", first, true))
-                local body = source:sub(first, last):gsub("%s+", " ")
-                assert.truthy(body:find('ffi.titan_record_field(' .. callback.owner .. ', "' ..
-                    callback.record .. '", "' .. callback.field .. '")', 1, true), body)
-                assert.truthy(body:find("handler.upvalue[0]", 1, true), body)
-                assert.truthy(body:find("handler.upvalue[2]", 1, true), body)
-                assert.truthy(body:find('ffi.titan_record_field(loop, "loop_t", "state")', 1, true), body)
-                assert_ordered(body, "local top = ffi.lua_gettop(L)",
-                    "ffi.titan_uv_push_owner(L, owner)", callback.call, "ffi.lua_settop(L, top)")
-                local handler_first = assert(source:find("local function " .. callback.handler .. "(", 1, true))
-                local handler_last = assert(source:find("\nend", handler_first, true))
-                local handler = source:sub(handler_first, handler_last)
-                assert_ordered(handler, "\ncatch", "if loop.failure_count == 0 then",
-                    "loop.failure_error = error", "loop.failure_trace = traceback",
-                    "loop.failure_count = loop.failure_count + 1", "ffi.uv_stop(loop.native)")
-                assert.truthy(source:find(callback.field .. " = " .. callback.handler, 1, true), callback.name)
-                -- A handler local roots what the handler clears; the
-                -- trampoline pushes only the owner.
-                for _, forbidden in ipairs({"owner.uv[", "titan_ffi_pushudata",
-                        "ffi.lua_pushtvalue(", "async.", "Task"}) do
+                local body = foreign_body(source, callback.name)
+                assert_ordered(body, "in control.active_token do",
+                    callback.handler .. "(", "catch",
+                    "callback_failed(loop as loop_t, error, traceback)", "else",
+                    "control.aborts = control.aborts + 1", "ffi.uv_stop(")
+                if callback.alloc then
+                    assert_ordered(body, "else", "output.base = nil", "output.len = 0",
+                        "control.aborts = control.aborts + 1")
+                end
+                -- Nothing reaches Lua through a closure's entry or the stack.
+                for _, forbidden in ipairs({"upvalue[", "lmacro_", "entry(L",
+                        "titan_uv_push_owner", "titan_record_field", "ffi.lua_", "owner.uv[",
+                        "titan_ffi_pushudata", "async.", "Task"}) do
                     assert.falsy(body:find(forbidden, 1, true), body)
                 end
             end
@@ -2715,7 +2638,7 @@ int main(void) {
                 local first = assert(source:find("foreign function " .. entry.name .. "(", 1, true))
                 local last = assert(source:find("\nend", first, true))
                 local body = source:sub(first, last)
-                for _, forbidden in ipairs({"ffi.lua_", "ffi.titan_ffi_", "ffi.titan_uv_push_owner",
+                for _, forbidden in ipairs({"ffi.lua_", "ffi.titan_ffi_",
                         "upvalue[", "entry(L", "async.", "Task"}) do
                     assert.falsy(body:find(forbidden, 1, true), body)
                 end
@@ -2753,7 +2676,10 @@ int main(void) {
             local symbols = module_symbols.collect(logical_object, run_argv)
             local output = symbols.defined_text
             local entries = {}
-            for _, entry in ipairs(UV_FOREIGN_CALLBACKS) do entries[#entries + 1] = entry end
+            for _, entry in ipairs(UV_FOREIGN_CALLBACKS) do
+                entries[#entries + 1] = entry
+                if entry.dispatch then entries[#entries + 1] = {name = entry.dispatch} end
+            end
             for _, entry in ipairs(UV_NATIVE_ENTRIES) do entries[#entries + 1] = entry end
             local foreign_header = read_file(stdlib_artifact("titan/uv/uv.titan.h"))
             for _, callback in ipairs(entries) do
@@ -3692,7 +3618,7 @@ int main(void) {
                 assert.truthy(makefile:find(contract, 1, true), contract)
             end
 
-            file = assert(io.open("titan-0.6.4-1.rockspec", "rb"))
+            file = assert(io.open("titan-0.6.5-1.rockspec", "rb"))
             local rockspec = file:read("*a")
             file:close()
             for _, contract in ipairs({
@@ -6407,12 +6333,12 @@ printf '%s\n' "${schedule[@]}"
                     "spec/browser_isolation_spec.lua",
                     "spec/coder/browser_stdlib_closure_spec.lua",
                     "spec/coder/browser_protocol_spec.lua",
+                    "spec/coder/browser_thread_spec.lua",
                 } },
                 { array = assert(stdlib_shards.playground), specs = {
                     "spec/browser_sdk_spec.lua",
                     "spec/playground_spec.lua",
                     "spec/dts_bindgen_spec.lua",
-                    "spec/coder/browser_thread_spec.lua",
                 } },
             }) do
                 local actual = {}
@@ -6930,7 +6856,7 @@ printf '%s\n' "${schedule[@]}"
                 end
                 assert.equal(platform_id == "macos" and 6 or 2, dependency_key_count, suite)
                 local rocks_cache = named_step(suite, "Restore standalone-prefix LuaRocks dependencies")
-                assert_ordered(rocks_cache, "-rocks-layout-", "hashFiles(", "'titan-0.6.4-1.rockspec'")
+                assert_ordered(rocks_cache, "-rocks-layout-", "hashFiles(", "'titan-0.6.5-1.rockspec'")
                 if platform_id == "macos" then
                     local core_cache = named_step(suite, "Restore the Lua SDK and libbacktrace build")
                     assert_ordered(core_cache, ".lua/bin/lua\n", ".lua/bin/luac\n",

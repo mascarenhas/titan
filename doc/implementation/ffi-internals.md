@@ -199,8 +199,9 @@ Titan metadata. The project manifest (`projectcache.VERSION`, set from
 source-interface manifest (`version.SOURCE_INTERFACE_FORMAT =
 "titan-source-interface-v2"`) include this schema and its `file`, `search`, and
 `origin` header dependencies. The foreign conversion cache (`foreigncache.lua`,
-`VERSION = 8`, kind `ffi-conversion-v8`) retains exact integer macro constants
-used in allocation selection and C declaration origins; payloads of another
+`VERSION = 9`, kind `ffi-conversion-v9`) retains exact integer macro constants
+used in allocation selection, C declaration origins, and compact compound-literal
+macro rejection reasons (`macro_aggregate_rejections`); payloads of another
 version are misses.
 
 The C driver maps parsed declaration positions through the preprocessor's
@@ -910,8 +911,8 @@ type and a scalar-cast marker, not the parsed operand. Parser bodies, ordinary
 source-location maps, raw macro environments, CPP spelling/spacing sidecars,
 and registrar bookkeeping do not survive this boundary.
 
-The `c-header-v8` byte payload (`cdriver.HEADER_CACHE_VERSION =
-version.C_HEADER_CACHE_VERSION = 8`) uses this same read-only extracted graph,
+The `c-header-v9` byte payload (`cdriver.HEADER_CACHE_VERSION =
+version.C_HEADER_CACHE_VERSION = 9`) uses this same read-only extracted graph,
 including declaration origins for typedefs and tags. A live hit shares it,
 while a disk restore reconstructs the closed schema once after codec/checksum
 and envelope validation. Real `file`, `search`, and `origin` dependencies still
@@ -921,11 +922,12 @@ its mutable macro/output context. A fresh provider rescans those forced inputs
 before reusing the extracted header payload; no complete forced preprocessor
 context is written to disk.
 
-The `ffi-conversion-v8` payload (`foreigncache.lua`, `VERSION = 8`) retains
+The `ffi-conversion-v9` payload (`foreigncache.lua`, `VERSION = 9`) retains
 final `Type.CModule` members and type members, callable parameter spellings,
 reachable C types/layouts/enum carriers, the final C type lookup and file-tag
-canonical map, numeric profile, and final field-macro classifications. Its
-cache key hashes `kind`, `path`, and `identity` across the module's complete
+canonical map, numeric profile, final field-macro classifications, and
+`macro_aggregate_rejections` so warm caches preserve compound-literal rejection
+diagnostics without retaining the macro environment. Its
 `file`, `search`, and `origin` input closure, and saved observations pass
 through `cpp.copy_header_observation`, which drops legacy observation shapes.
 It excludes raw-CType conversion memos, old declaration histories, unused
@@ -957,6 +959,15 @@ header-dependent owners share keys when they refer to the same C declaration.
 The general `ctype` function routes C values through `cdeclarator`, applying C
 parameter adjustment where appropriate. `COwned` remains a Lua full-userdata
 pointer.
+
+`ffiheaders.lua` checks rendered declarations with
+`ffiheaders.names_scope_type` and prepends the guarded `ffiheaders.SCOPE_HEADER`
+text (matching installed `titan/scope.h`) whenever a generated header names
+`titan_scope` or `titan_scope_token`, so authored C and Titan's own C99 parser
+read the header without needing the full runtime headers.
+`c-parser/c99.lua` accepts GNU `__typeof__(specifierQualifier+)` in
+`typeSpecifier` so declarators shielded by `cdeclarator.lua` round-trip cleanly
+through `.ffi.h` source imports.
 
 ### Calls And Variables
 

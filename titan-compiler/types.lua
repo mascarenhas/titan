@@ -129,10 +129,12 @@ end
 
 local raw_CStruct = types.CStruct
 function types.CStruct(cname, tagname, typedef, fields, complete, has_fam,
-                       origin, has_const_member)
+                       origin, has_const_member, opaque_builtin)
     local result = raw_CStruct(cname, tagname, typedef, fields, complete, has_fam)
     result.origin = origin
     if has_const_member then result.has_const_member = true end
+    -- "storage" or "value" for the state-scope builtins of titan/scope.h.
+    result.opaque_builtin = opaque_builtin
     return result
 end
 
@@ -142,6 +144,15 @@ function types.CUnion(cname, tagname, typedef, fields, complete, origin,
     local result = raw_CUnion(cname, tagname, typedef, fields, complete)
     result.origin = origin
     if has_const_member then result.has_const_member = true end
+    return result
+end
+
+local raw_CField = types.CField
+function types.CField(owner, name, typ, bitfield, flexible_array,
+                      anon_path, explicit_signed)
+    local result = raw_CField(owner, name, typ, bitfield, flexible_array)
+    if anon_path and #anon_path > 0 then result.anon_path = anon_path end
+    if explicit_signed then result.explicit_signed = true end
     return result
 end
 
@@ -735,6 +746,18 @@ function types.is_exportable_c_type_graph(root)
         elseif tag == "Type.CStruct" or tag == "Type.CUnion" then
             if types.is_c_lua_state(typ) then
                 ok = position == "pointee"
+            elseif typ.opaque_builtin then
+                -- The state-scope builtins are compiler-provided like
+                -- lua_State; every importer resolves them by name. A token
+                -- is a by-value type, a scope only ever sits behind a
+                -- pointer.
+                ok = tag == "Type.CStruct" and typ.complete == true
+                    and type(typ.fields) == "table" and #typ.fields == 0
+                    and ((typ.opaque_builtin == "value"
+                          and typ.tagname == "titan_scope_token")
+                         or (typ.opaque_builtin == "storage"
+                             and typ.tagname == "titan_scope"
+                             and position == "pointee"))
             else
                 local origin = types.c_declaration_origin(typ)
                 ok = type(origin) == "string" and origin ~= ""
@@ -752,9 +775,24 @@ function types.is_exportable_c_type_graph(root)
                     and type(typ.fields) == "table"
                 if ok then
                     for _, field in ipairs(typ.fields) do
+                        local valid_anon = field.anon_path == nil
+                        if not valid_anon and type(field.anon_path) == "table" then
+                            local alen = dense_plain_list_length(field.anon_path)
+                            valid_anon = alen ~= nil and alen > 0
+                            for i = 1, alen or 0 do
+                                local step = field.anon_path[i]
+                                if type(step) ~= "string"
+                                   or not step:match("^#[su][1-9][0-9]*$") then
+                                    valid_anon = false
+                                    break
+                                end
+                            end
+                        end
                         if field._tag ~= "Type.CField" or not c_identifier(field.name)
                            or field.flexible_array ~= false
                            or field.bitfield ~= nil and not types.valid_c_extent(field.bitfield)
+                           or not valid_anon
+                           or (field.explicit_signed ~= nil and field.explicit_signed ~= true)
                            or not visit(field.type, "field")
                            or field.type._tag == "Type.CFunction"
                            or field.type._tag == "Type.COwned" then
@@ -831,6 +869,51 @@ function types.c_type_qualifiers(t)
         end
     end
     return out
+end
+
+function types.has_const_c_qualifier(t)
+    for _, qual in ipairs(types.c_type_qualifiers(t)) do
+        if qual == "const" then return true end
+    end
+    return false
+end
+
+local function c_type_unassignable_member(t, seen)
+    if not t then return false end
+    if types.has_const_c_qualifier(t) then return true end
+    local rtyp = types.resolve_c_typedef(t)
+    if not rtyp then return false end
+    if rtyp._tag == "Type.CStruct" or rtyp._tag == "Type.CUnion" then
+        return types.is_unassignable_c_aggregate(t, seen)
+    elseif rtyp._tag == "Type.CArray" then
+        return c_type_unassignable_member(rtyp.elem, seen)
+    end
+    return false
+end
+
+-- A complete C struct or union cannot be assigned after declaration in C99 if
+-- it has a flexible array member, is itself const-qualified through a typedef,
+-- or recursively contains a const-qualified field or array element.
+function types.is_unassignable_c_aggregate(t, seen)
+    if not t then return false end
+    local rtyp = types.resolve_c_typedef(t)
+    if not rtyp or (rtyp._tag ~= "Type.CStruct" and rtyp._tag ~= "Type.CUnion") then
+        return false
+    end
+    if types.has_const_c_qualifier(t) then return true end
+    seen = seen or {}
+    if seen[rtyp] then return false end
+    seen[rtyp] = true
+    if (rtyp._tag == "Type.CStruct" and rtyp.has_fam)
+       or rtyp.has_const_member then
+        return true
+    end
+    for _, field in ipairs(rtyp.fields or {}) do
+        if c_type_unassignable_member(field.type, seen) then
+            return true
+        end
+    end
+    return false
 end
 
 function types.c_pointer_pointee_qualifiers(t)
@@ -1512,6 +1595,14 @@ local function is_c_integer(t)
     return t and t._tag == "Type.CInteger"
 end
 
+-- C99 `_Bool`, directly or through typedefs (`bool`, `typedef bool QB`). No
+-- other C integer is a truth value: `BOOL`, enums and `int` stay numbers.
+local function is_c_bool(t)
+    t = resolved_c(t)
+    return t ~= nil and t._tag == "Type.CInteger" and t.spelling == "_Bool"
+end
+types.is_c_bool = is_c_bool
+
 function types.is_c_enum_integer_conversion(source, target)
     source, target = resolved_c(source), resolved_c(target)
     return source and target
@@ -1824,10 +1915,16 @@ function types.is_pointer_to_string_cast(source, target)
         and target._tag == "Type.String"
 end
 
-function types.is_string_to_c_pointer_coercion(source, target)
+-- A Titan string is immutable and may be interned and shared, so only a
+-- pointer to a `const` pointee may borrow its bytes implicitly. A written
+-- cast (`written`) is the programmer's assertion that the callee does not
+-- write through a mutable pointer type.
+function types.is_string_to_c_pointer_coercion(source, target, written)
     return source._tag == "Type.String"
         and (is_c_char_pointer(target)
              or is_c_void_pointer(target))
+        and (written == true
+             or types.c_pointer_has_qual(target, "const"))
 end
 
 -- A written cast of one of these statically GC-backed Titan values to C
@@ -1911,6 +2008,7 @@ function types.is_truthy(typ)
     return tag ~= "Type.Nil" and tag ~= "Type.Value" and tag ~= "Type.Option"
         and tag ~= "Type.Boolean"
         and tag ~= "Type.CPointer"
+        and not is_c_bool(typ)
 end
 
 -- Returns true if type always holds falsy values
@@ -2364,6 +2462,8 @@ type_equals = function(t1, t2, seen)
         return t1.name == t2.name and
                same_value(t1.bitfield, t2.bitfield, seen) and
                t1.flexible_array == t2.flexible_array and
+               same_value(t1.anon_path, t2.anon_path, seen) and
+               (t1.explicit_signed == true) == (t2.explicit_signed == true) and
                type_equals(t1.owner, t2.owner, seen) and
                type_equals(t1.type, t2.type, seen)
     elseif tag1 == "Type.CTypedef" then
@@ -4566,7 +4666,14 @@ local function coercion_impl(source, target, policy, seen)
     matches[target] = false
 
     local result
-    if is_c_integer(source) and target._tag == "Type.Integer" then
+    if is_c_bool(source) and target._tag == "Type.Boolean" then
+        -- `_Bool` is C's truth value, so it converts both ways at a typed
+        -- sink. The two arms precede the generic C-integer ones, which keep
+        -- serving `_Bool` <-> `integer`.
+        result = coercion_plan("c_bool_to_boolean", source, target)
+    elseif source._tag == "Type.Boolean" and is_c_bool(target) then
+        result = coercion_plan("boolean_to_c_bool", source, target)
+    elseif is_c_integer(source) and target._tag == "Type.Integer" then
         result = coercion_plan("c_integer_to_integer", source, target)
     elseif source._tag == "Type.Integer" and is_c_integer(target) then
         result = coercion_plan("integer_to_c_integer", source, target)
@@ -4608,7 +4715,8 @@ local function coercion_impl(source, target, policy, seen)
     elseif types.is_c_void_to_object_pointer_coercion(source, target) then
         result = coercion_plan(
             "c_void_to_object_pointer", source, target)
-    elseif types.is_string_to_c_pointer_coercion(source, target) then
+    elseif types.is_string_to_c_pointer_coercion(
+            source, target, policy ~= nil and policy.written_cast == true) then
         result = coercion_plan("string_to_c_pointer", source, target)
     elseif c_value_compatible(source)
        and target._tag == "Type.Value" then
@@ -4940,7 +5048,14 @@ function types.written_cast(source, target, policy)
         end
     end
 
-    local direct = coercion_impl(source, target, policy or {}, {})
+    -- A written cast admits the same direct coercions as an implicit sink,
+    -- plus the ones that are sound only as an assertion by the programmer
+    -- (`string` to a mutable C pointer). The flag follows the policy into the
+    -- recursive Option plans.
+    local written_policy = {}
+    for key, value in pairs(policy or {}) do written_policy[key] = value end
+    written_policy.written_cast = true
+    local direct = coercion_impl(source, target, written_policy, {})
     if direct then
         return plan("written_cast", {
             op = "coercion",
@@ -5815,7 +5930,11 @@ function types.serialize(t, seen_ctypes)
         end
         local origin = types.c_declaration_origin(t)
         local tail = ""
-        if t.has_const_member then
+        if t.opaque_builtin then
+            tail = "," .. serialize_literal(origin) .. ","
+                .. tostring(t.has_const_member == true) .. ","
+                .. serialize_literal(t.opaque_builtin)
+        elseif t.has_const_member then
             tail = "," .. serialize_literal(origin) .. ",true"
         elseif origin then
             tail = "," .. serialize_literal(origin)
@@ -5851,11 +5970,18 @@ function types.serialize(t, seen_ctypes)
             table.concat(fields, ",") .. "}," ..
             tostring(t.complete or false) .. tail .. ")"
     elseif tag == "Type.CField" then
+        local tail = ""
+        if t.explicit_signed then
+            tail = "," .. (t.anon_path and serialize_names(t.anon_path) or "nil")
+                .. ",true"
+        elseif t.anon_path then
+            tail = "," .. serialize_names(t.anon_path)
+        end
         return "CField(nil," ..
             string.format("%q", t.name) .. "," ..
             types.serialize(t.type, seen_ctypes) .. "," ..
             util.tostring(t.bitfield) .. "," ..
-            tostring(t.flexible_array or false) .. ")"
+            tostring(t.flexible_array or false) .. tail .. ")"
     elseif tag == "Type.CTypedef" then
         local name = types.c_reference_key(t)
         if seen_ctypes[name] then

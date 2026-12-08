@@ -223,6 +223,73 @@ local function close_dom_events(...: Value): Value
   return Value.is_boolean(true)
 end
 
+-- §4.4 IME fields, appended after every existing tuple position: matchedAttr
+-- stays fourth for `beforeinput` and `composition*`.
+local function opt_flag(item: Value): string
+  case item
+  when is_boolean(flag) then return flag and "T" or "F"
+  end
+  raise "expected BrowserValue.is_boolean"
+end
+
+local function setup_ime_events(...: Value): Value
+  const container = browser.binding("container")
+  defer container:close()
+  dom_log = {}
+  dom_err_log = {}
+  const field = function (kind: string): browser.DomEventSpec
+    return browser.DomEventSpec { type = kind, match_selector = "[data-field]", extract_attr = "data-field" }
+  end
+  const specs: {browser.DomEventSpec} = {
+    browser.DomEventSpec { type = "keydown", coalesce = "none" },
+    browser.DomEventSpec { type = "input" },
+    browser.DomEventSpec { type = "beforeinput", prevent_default = true, match_selector = "[data-field]",
+      extract_attr = "data-field" },
+    field("compositionstart"),
+    field("compositionupdate"),
+    field("compositionend"),
+  }
+  dom_req = browser.listen_dom_events(container, specs,
+    function (...: Value): Value
+      const ev_type = expect_string(...[1])
+      const prev = expect_boolean(...[3]) and "P" or "N"
+      if ev_type == "keydown" then
+        dom_log[#dom_log + 1] = "key:" .. expect_string(...[4]) .. ":" .. opt_flag(...[11])
+      elseif ev_type == "input" then
+        dom_log[#dom_log + 1] = "input:" .. expect_string(...[6]) .. ":" .. opt_string(...[8]) .. ":" ..
+          opt_flag(...[9]) .. ":" .. opt_string(...[7])
+      elseif ev_type == "beforeinput" then
+        dom_log[#dom_log + 1] = "before:" .. opt_string(...[4]) .. ":" .. opt_string(...[5]) .. ":" ..
+          expect_string(...[6]) .. ":" .. opt_flag(...[7]) .. ":" .. prev
+      else
+        dom_log[#dom_log + 1] = ev_type .. ":" .. opt_string(...[4]) .. ":" .. opt_string(...[5])
+      end
+      return Value.is_nil()
+    end,
+    function (...: Value): Value
+      dom_err_log[#dom_err_log + 1] = "ERR:" .. expect_string(...[1])
+      return Value.is_nil()
+    end,
+    browser.DomEventConfig { max_queue = 32 })
+  -- `beforeinput` prevention needs domPrevent like every other prevention.
+  const observe_only = browser.binding("fault_target")
+  defer observe_only:close()
+  local refused = false
+  do
+    const r = browser.listen_dom_events(observe_only, {
+      browser.DomEventSpec { type = "beforeinput", prevent_default = true },
+    }, function (...: Value): Value return Value.is_nil() end, function (...: Value): Value return Value.is_nil() end)
+    r:close()
+  catch
+    refused = true
+    if error is browser.BrowserError then
+      const err: browser.BrowserError = error
+      err:close()
+    end
+  end
+  return Value.is_boolean(refused)
+end
+
 local function test_selector_and_rollback(...: Value): Value
   const container = browser.binding("container")
   defer container:close()
@@ -446,4 +513,5 @@ do
   publish("read_resize", read_resize)
   publish("close_resize", close_resize)
   publish("run_native_blob_and_image", run_native_blob_and_image)
+  publish("setup_ime_events", setup_ime_events)
 end

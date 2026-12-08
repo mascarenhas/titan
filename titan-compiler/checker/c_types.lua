@@ -761,49 +761,8 @@ function report_incomplete_c_object(typ, st, subject, loc, errors)
     return true
 end
 
-local function has_const_c_qualifier(typ)
-    for _, qual in ipairs(types.c_type_qualifiers(typ)) do
-        if qual == "const" then return true end
-    end
-    return false
-end
-
-local function c_type_unassignable_member(typ, seen)
-    if not typ then return false end
-    if has_const_c_qualifier(typ) then return true end
-    local rtyp = c_resolve(typ)
-    if not rtyp then return false end
-    if rtyp._tag == "Type.CStruct" or rtyp._tag == "Type.CUnion" then
-        return c_unassignable_aggregate(typ, seen)
-    elseif rtyp._tag == "Type.CArray" then
-        return c_type_unassignable_member(rtyp.elem, seen)
-    end
-    return false
-end
-
--- A complete C struct or union cannot be assigned after declaration in C99 if
--- it has a flexible array member, is itself const-qualified through a typedef,
--- or recursively contains a const-qualified field or array element.
 function c_unassignable_aggregate(typ, seen)
-    if not typ then return false end
-    local rtyp = c_resolve(typ)
-    if not rtyp or (rtyp._tag ~= "Type.CStruct" and rtyp._tag ~= "Type.CUnion") then
-        return false
-    end
-    if has_const_c_qualifier(typ) then return true end
-    seen = seen or {}
-    if seen[rtyp] then return false end
-    seen[rtyp] = true
-    if (rtyp._tag == "Type.CStruct" and rtyp.has_fam)
-       or rtyp.has_const_member then
-        return true
-    end
-    for _, field in ipairs(rtyp.fields or {}) do
-        if c_type_unassignable_member(field.type, seen) then
-            return true
-        end
-    end
-    return false
+    return types.is_unassignable_c_aggregate(typ, seen)
 end
 
 -- A nominal member owns fixed C bytes, but observing those bytes borrows an
@@ -1005,7 +964,8 @@ function projected_c_field(root, name, projection, st)
         if index == #path then
             local projected = types.CField(
                 root, name, field.type,
-                field.bitfield, field.flexible_array)
+                field.bitfield, field.flexible_array,
+                field.anon_path, field.explicit_signed)
             projected._macro_projection = projection
             return projected
         end
@@ -1031,6 +991,135 @@ function active_field_macro(name, st)
     return macro
 end
 
+---------------------------------------------------------------------------
+-- State scope builtins (work order W2 for slice S)
+---------------------------------------------------------------------------
+
+-- `titan_scope` is storage for one publication at a time: it exists as an
+-- automatic local or a record's native field, initialized from
+-- `foreign titan_scope.new()`, and is never copied. `titan_scope_token` is
+-- an ordinary copyable value.
+local function scope_kind(typ)
+    local resolved = typ and c_resolve(typ)
+    return resolved and resolved._tag == "Type.CStruct"
+        and resolved.opaque_builtin or nil
+end
+
+local function is_scope_allocation(exp)
+    while exp and (exp._tag == "Ast.ExpAdjust"
+                   or (exp._tag == "Ast.ExpCast" and exp._implicit_coercion)) do
+        exp = exp.exp
+    end
+    return exp ~= nil and exp._tag == "Ast.ExpCall"
+        and exp.exp and exp.exp.var and exp.exp.var._decl
+        and exp.exp.var._decl._tag == "Checker.CPseudoNew"
+end
+
+-- Reject a by-value copy of a `titan_scope` into a sink of that type: a
+-- declaration, an assignment, an argument, a return or a field store.
+-- Only a fresh `foreign titan_scope.new()` initializes one.
+function checker._reject_scope_copy(source, target, errors, use)
+    if scope_kind(target) ~= "storage" or is_scope_allocation(source)
+       or not source._type or source._type._tag == "Type.Invalid" then
+        return false
+    end
+    -- A synthesized record constructor stores its parameters into its
+    -- fields; its callers' arguments are the checked sinks.
+    local frame = func_stack[#func_stack]
+    if frame and frame.node and frame.node._record_constructor then
+        return false
+    end
+    checker.typeerror(errors, source.loc,
+        "a 'titan_scope' is storage for one publication and cannot be copied%s; "
+        .. "use it in place, or pass its '.token'",
+        use and (" in " .. use) or "")
+    return true
+end
+
+-- The declaration at the root of a place: through member, element and
+-- (with `through_pointers`) pointer dereference steps.
+local function place_root_decl(exp, through_pointers)
+    while exp do
+        local tag = exp._tag
+        if tag == "Ast.ExpVar" or tag == "Ast.ExpAdjust" then
+            exp = exp.var or exp.exp
+        elseif tag == "Ast.ExpCast" and exp._implicit_coercion then
+            exp = exp.exp
+        elseif tag == "Ast.VarName" then
+            return exp._decl
+        elseif tag == "Ast.VarDot" then
+            if not through_pointers and not types.is_c_aggregate(exp.exp._type) then
+                return nil
+            end
+            exp = exp.exp
+        elseif tag == "Ast.VarBracket" then
+            if not through_pointers and not types.is_c_array(exp.exp1._type) then
+                return nil
+            end
+            exp = exp.exp1
+        else
+            return nil
+        end
+    end
+end
+
+local function foreign_frame_decl(decl)
+    return decl and decl._tag == "Ast.Decl" and decl._funcdepth
+        and decl._funcdepth < #func_stack
+        and func_stack[decl._funcdepth].foreign and true or false
+end
+
+local function inner_coercion_op(plan)
+    if type(plan) ~= "table" then return nil end
+    if plan.kind == "direct_coercion" then
+        return inner_coercion_op(plan.coercion)
+    elseif plan.kind ~= "coercion" then
+        return nil
+    end
+    local op = plan.op
+    if op == "option_map" or op == "option_wrap" or op == "option_force" then
+        return inner_coercion_op(plan.inner)
+    end
+    return op
+end
+
+-- Rule A6 of a state-adopting block (work order W2): storage that only the
+-- block's frame keeps alive (a Titan string, an owned C value, or the address
+-- of any block-local C variable — scalar, pointer out-parameter, aggregate,
+-- or array) cannot leave it implicitly through a `return` of the block or a
+-- store into a C place of the enclosing foreign function. Copying an
+-- externally owned pointer value stays allowed; a written cast remains the
+-- explicit escape.
+function checker._adopt_escape(source, target, adjustment, errors, use, sink)
+    local frame = func_stack[#func_stack]
+    if not (frame and frame.adopt) or not adjustment then return false end
+    local escapes = use == "return"
+        or (sink and sink._tag ~= "Type.CField"
+            and foreign_frame_decl(place_root_decl(sink, true)))
+    if not escapes then return false end
+    local op = inner_coercion_op(adjustment)
+    local borrowed = op == "string_to_c_pointer" or decays_c_owner(adjustment)
+    if not borrowed then
+        local takes_local_address = op == "c_address"
+            or op == "mutable_c_address"
+            or adjustment.kind == "address_then_unsafe_object_pointer"
+            or ((op == "c_pointer" or op == "c_object_to_void_pointer"
+                 or adjustment.kind == "unsafe_object_pointer")
+                and types.is_c_array(source._type))
+        if takes_local_address then
+            local decl = place_root_decl(source, false)
+            borrowed = decl ~= nil and decl._tag == "Ast.Decl"
+                and decl._funcdepth == #func_stack
+        end
+    end
+    if not borrowed then return false end
+    checker.typeerror(errors, source.loc,
+        "'%s' is kept alive only inside the 'in' block and cannot be stored in "
+        .. "or returned to the foreign function; write a cast if the storage "
+        .. "outlives the block", checker._c_rvalue_spelling(source))
+    return true
+end
+
 function c_field_decl(typ, name, st)
     typ = c_resolve(typ)
     if typ._tag == "Type.CPointer" then
@@ -1039,6 +1128,18 @@ function c_field_decl(typ, name, st)
         typ = c_resolve(typ.pointee)
     end
     if typ._tag == "Type.CStruct" or typ._tag == "Type.CUnion" then
+        -- A state scope names exactly one read-only member, its current
+        -- token; a token names none.
+        if typ.opaque_builtin then
+            if typ.opaque_builtin == "storage" and name == "token" then
+                return types.CField(typ, "token",
+                    foreigntypes.surface_primitive(nil, "titan_scope_token"),
+                    nil, false)
+            end
+            return nil, string.format(
+                "C type '%s' has no member '%s' visible to Titan",
+                types.tostring(typ), name)
+        end
         -- A source-imported C type keeps its producer-owned descriptor, while
         -- this translation unit may complete the same file-scope tag in a
         -- later direct header. C has one file-scope tag namespace, so field
@@ -1186,6 +1287,13 @@ function const_inline_c_storage_decl(exp)
 end
 
 function check_c_assignment_storage(var, errors)
+    if var._tag == "Ast.VarDot" and var._decl and var._decl._tag == "Type.CField"
+       and scope_kind(var._decl.owner) == "storage" then
+        checker.typeerror(errors, var.loc,
+            "the 'token' of a 'titan_scope' is read-only; publish the scope "
+            .. "with 'in <scope> do ... end'")
+        return
+    end
     local base
     if var._tag == "Ast.VarDot" and var._decl
        and var._decl._tag == "Type.CField" then
@@ -1205,13 +1313,28 @@ function check_c_assignment_storage(var, errors)
         return
     end
 
+    -- A macro constant spells like a C object, but each use is a fresh
+    -- temporary: no write can reach it.
+    local origin = checker._c_rvalue_origin(base)
+    if origin and origin.kind == "macro" then
+        checker.typeerror(errors, var.loc,
+            "cannot assign to C macro constant '%s'", origin.name)
+        return
+    end
+
     local ok, culprit = c_assignment_base_has_storage(base)
     if not ok then
         culprit = culprit or base
-        checker.typeerror(errors, culprit.loc or var.loc,
-            "C assignment receiver must have persistent storage; "
-            .. "expression of type '%s' is a by-value C aggregate",
-            types.tostring(culprit._type or base._type))
+        if origin and origin.kind == "literal" then
+            checker.typeerror(errors, var.loc,
+                "a C struct literal is a temporary; bind it to a local to "
+                .. "assign its members")
+        else
+            checker.typeerror(errors, culprit.loc or var.loc,
+                "C assignment receiver must have persistent storage; "
+                .. "expression of type '%s' is a by-value C aggregate",
+                types.tostring(culprit._type or base._type))
+        end
     end
 end
 
@@ -1368,6 +1491,158 @@ function checker._numeric_literal_is_zero(exp)
     end
     return (tag == "Ast.ExpInteger" or tag == "Ast.ExpFloat")
         and exp.value == 0
+end
+
+---------------------------------------------------------------------------
+-- Value-checked conversion of C integer constants (F-D)
+---------------------------------------------------------------------------
+
+-- The C type in which a proven constant takes part in the usual arithmetic
+-- conversions. An enumeration constant has type `int` in C.
+local function constant_arithmetic_type(typ, profile)
+    local resolved = c_resolve(typ)
+    if resolved._c_enum_identity or resolved._c_enum_enumerator then
+        return profile.integers[profile.int].type
+    end
+    return resolved
+end
+
+-- A proven C integer constant: `{ type, value, name }` with the exact
+-- decimal value on the target, or nil. Proofs are `ffi.NAME` whose header
+-- pipeline evaluated the macro or enumerator exactly, a parenthesized proof,
+-- and `|`, `&`, `~` of two non-negative proofs. A cast is never peeled: it
+-- may already have changed the value.
+function checker._c_integer_constant_proof(exp, st)
+    while exp and exp._tag == "Ast.ExpAdjust" do exp = exp.exp end
+    if not exp then return nil end
+    if exp._tag == "Ast.ExpVar" and exp.var._tag == "Ast.VarDot" then
+        local var = exp.var
+        local decl = var._decl
+        local receiver = var.exp and var.exp._type
+        if decl and decl._tag == "Type.ModuleMember"
+           and type(decl._c_integer_constant) == "string"
+           and receiver and receiver._tag == "Type.CModule"
+           and c_resolve(decl.type)._tag == "Type.CInteger" then
+            return { type = decl.type, value = decl._c_integer_constant,
+                name = var.name }
+        end
+        return nil
+    end
+    if exp._tag == "Ast.ExpBinop"
+       and (exp.op == "|" or exp.op == "&" or exp.op == "~") then
+        local left = checker._c_integer_constant_proof(exp.lhs, st)
+        local right = left and checker._c_integer_constant_proof(exp.rhs, st)
+        local profile = right and ensure_c_profile(st)
+        if not profile then return nil end
+        local folded = csemantics.evaluate_constant_binary(profile,
+            exp.op == "~" and "^" or exp.op,
+            { type = constant_arithmetic_type(left.type, profile), value = left.value },
+            { type = constant_arithmetic_type(right.type, profile), value = right.value })
+        if not folded then return nil end
+        return { type = folded.type, value = folded.value,
+            name = left.name .. " " .. exp.op .. " " .. right.name }
+    end
+    return nil
+end
+
+-- The values a C integer sink can hold, or nil when they cannot be
+-- established (the proof is then declined). `field` is the CField of a
+-- member store, which matters for a bit-field.
+function checker._c_integer_sink_range(target, proof, field, st)
+    local profile = ensure_c_profile(st)
+    if not profile then return nil end
+    if field and field.bitfield ~= nil then
+        if math.type(field.bitfield) ~= "integer" then
+            return nil
+        end
+        local trait = csemantics.numeric_trait(profile, field.type)
+        return trait and csemantics.bit_field_range(
+            trait, field.bitfield, field.explicit_signed)
+    end
+    local resolved = c_resolve(target)
+    if resolved._c_enum_identity and not resolved._c_enum_enumerator then
+        if foreigntypes.is_enumerator_of(proof.type, target) then
+            return "enumerator"
+        end
+        -- Conversion gives an enum a provisional `int` trait; only the
+        -- carrier the configured compiler selected is a real range.
+        return foreigntypes.probed_enum_carrier(target)
+    end
+    return csemantics.numeric_trait(profile, target)
+end
+
+local function range_text(range)
+    return range.minimum .. ".." .. range.maximum
+end
+
+-- The first step of every typed sink whose expected type is a C integer.
+-- Returns nil to leave the sink to the ordinary rules, or the adjusted
+-- expression, its decision and whether a precise error was reported.
+--
+-- A bit-field member checks a proven constant against its width even when
+-- the types are equal; elsewhere a proof matters only where the ordinary
+-- rules would reject the pair. A fitting proof converts with the explicit C
+-- numeric conversion, which needs no run-time check; a misfit is an error.
+function checker._c_constant_sink(source, target, errors, use, sink, st)
+    -- `sink` is the stored C field itself (a struct literal field) or the
+    -- assignment's target variable.
+    local field = sink
+    if sink and sink._tag ~= "Type.CField" then
+        field = sink._decl and sink._decl._tag == "Type.CField" and sink._decl or nil
+    end
+    local resolved = c_resolve(target)
+    if not resolved or resolved._tag ~= "Type.CInteger"
+       or not source._type or c_resolve(source._type)._tag ~= "Type.CInteger" then
+        return nil
+    end
+    local bit_field = field and field.bitfield ~= nil
+        and checker._foreign_function_depth == 0
+    if not bit_field then
+        if checker_assignment_adjustment(source._type, target, st) then
+            return nil
+        end
+    end
+    local proof = checker._c_integer_constant_proof(source, st)
+    if not proof then return nil end
+    if bit_field and math.type(field.bitfield) ~= "integer" then
+        checker.typeerror(errors, source.loc,
+            "cannot prove C constant '%s' (= %s) fits '%s' bit-field '%s' "
+            .. "of unproved width%s; write 'as %s' if intentional",
+            proof.name, proof.value, types.tostring(target), field.name,
+            use and (" in " .. use) or "", types.tostring(target))
+        return failed_c_adjustment(source, target), nil, true
+    end
+    local range = checker._c_integer_sink_range(target, proof, bit_field and field or nil, st)
+    if not range then return nil end
+    if range ~= "enumerator" then
+        local fits = csemantics.integer_value_fits(range, proof.value)
+        if fits == nil then return nil end
+        if not fits then
+            checker.typeerror(errors, source.loc,
+                "C constant '%s' (= %s) does not fit '%s'%s (%s)%s",
+                proof.name, proof.value, types.tostring(target),
+                bit_field and (" bit-field '" .. field.name .. "' of width "
+                    .. field.bitfield) or "",
+                range_text(range), use and (" in " .. use) or "")
+            return failed_c_adjustment(source, target), nil, true
+        end
+    end
+    if types.equals(source._type, target) then
+        -- A bit-field store of its own base type: the identity stays.
+        return nil
+    end
+    local conversion = {
+        kind = "explicit_conversion",
+        op = "c_numeric",
+        source = assert(types.normalize(source._type)),
+        target = assert(types.normalize(target)),
+        proven_constant = proof.value,
+    }
+    local n = ast.ExpCast(source.loc, source, target, nil)
+    n._implicit_coercion = true
+    n._c_conversion = conversion
+    n._type = target
+    return n, conversion, false
 end
 
 function checker._automatic_allocation_error(typ, st, allow_fam)

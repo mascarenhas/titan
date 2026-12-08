@@ -524,6 +524,201 @@ automatic-to-owned copies and aggregate spills in ordinary Titan functions
 are documented in
 [target-directed automatic aggregates and fixed arrays](c-ffi-expressions.md#target-directed-automatic-aggregates-and-fixed-arrays).
 
+## State scopes
+
+State scopes provide target-neutral, synchronous C-to-Titan callbacks without
+manual `lua_pcall`, Lua stack juggling, or `lmacro_clCvalue` closure-upvalue
+trampolines. The design spans the frontend builtins, checker/coder lowering,
+and a runtime-lifted per-state domain in `titan-runtime/titan.c`.
+
+### Builtin types and SDK header
+
+`titan-runtime/titan/scope.h` defines two plain C structs:
+
+```c
+typedef struct titan_scope_token {
+    uintptr_t scope;          /* address of domain pool slot &domain->record[idx] */
+    const void *owner;        /* &<M>_scope_anchor at publication time (OS thread + module) */
+    uint64_t domain_id;       /* CSPRNG 64-bit domain id */
+    uint64_t publication_id;  /* monotonic non-zero publication id */
+} titan_scope_token;
+typedef struct titan_scope {
+    titan_scope_token token;
+} titan_scope;
+```
+
+`titan/scope.h` is installed in every SDK header inventory (`Makefile`,
+`Makefile.win`, `browsertarget.lua` `SDK_HEADERS`, and `scripts/titan_install.lua`
+`titan_owned`). `ffiheaders.lua` detects references to either type via
+`ffiheaders.names_scope_type` and prepends the guarded `ffiheaders.SCOPE_HEADER`
+text to generated `.ffi.h`/`.titan.h` files so authored C and Titan's C99 parser
+read them standalone.
+
+`foreigntypes.lua` registers both as built-in `Type.CStruct` types marked with
+`opaque_builtin` (`"storage"` for `titan_scope`, `"value"` for
+`titan_scope_token`); `opaque_builtin` is carried through compiled and source
+interface metadata without requiring a header-origin check. `titan_scope`
+exposes exactly one read-only member (`token: titan_scope_token`) and rejects
+by-value copies (`checker._reject_scope_copy`), permitting initialization only
+from `foreign titan_scope.new()`. `titan_scope_token` exposes no members and is
+freely copyable.
+
+### Runtime domain (`titan-runtime/titan.c`)
+
+One `titan_scope_domain` full userdata lives in the Lua registry under constant
+light-userdata key `TITAN_SCOPE_DOMAIN_KEY` (`0x5d2f8c1b93e4a7d6`), so every
+provider image in the same `lua_State` shares one domain with zero implicit
+import of `titan.coroutine`:
+
+* **Fixed pools and reentrant-safe domain claiming:** Each domain owns
+  `TITAN_SCOPE_RECORDS = 64` publication slots and a pool of
+  `TITAN_SCOPE_MAX_DEPTH = 16` callback threads (`cb`), all rooted in the
+  domain's user values (`TITAN_SCOPE_UV_GUARD`, `TITAN_SCOPE_UV_KEY`,
+  `TITAN_SCOPE_UV_HOOKKEY` caching `"_HOOKKEY"`, `TITAN_SCOPE_UV_CALLBACK`, and
+  `TITAN_SCOPE_UV_RECORD`). During domain creation, `titan_scope_domain_open`
+  marks the canonical registry instance with `claimed = 1` and re-checks
+  `titan_scope_domain_peek(L)` after callful setup so a reentrant finalizer
+  that already opened the domain is never overwritten. The struct layout stays
+  identical across unoptimized and optimized builds (validation counters
+  `refusals`/`faults` remain unconditionally present and `titan_scope_test_*`
+  hooks compile to no-op exports under `__OPTIMIZE__`) so mixed-optimization
+  provider images share one domain safely. Neither the domain nor per-thread
+  storage ever retains dereferenceable pointers into C-stack memory;
+  `record[i].stack_key` and `callback[i].key` store encoded `uintptr_t` stack
+  addresses solely for integer range comparison against coroutine stack bounds.
+* **CSPRNG `domain_id` and by-value `owner` check:** `titan_entropy64` seeds a
+  64-bit `domain_id` from platform OS entropy (`rand_s` on Windows,
+  `arc4random_buf` on macOS/BSD, `getentropy` on Wasm, and `getrandom` with
+  `/dev/urandom` fallback on Linux/other POSIX). Every module using scopes
+  defines a target-specific `TITAN_THREAD_LOCAL` 1-byte anchor (`_scope_anchor`,
+  which uses platform thread-local storage on native targets and a plain anchor
+  on non-shared Wasm), binding each token to both its publishing OS thread and
+  its publishing module image. `titan_adopt_enter` checks
+  `tok.scope != 0 && tok.owner == &<M>_scope_anchor && tok.publication_id != 0`
+  **by value before** dereferencing `tok.scope` or reading any shared field, so
+  cross-thread or cross-module-image delivery fails closed with zero data race.
+  Validation builds additionally maintain a spin-locked 64-entry per-image ring
+  (`titan_scope_dead`, `TITAN_SCOPE_CHECK_DOMAINS`) of known-collected domain
+  address ranges as a best-effort validation diagnostic for post-`lua_close`
+  token misuse (it is per-image and bounded to 64 entries, not a global
+  stale-state detector across images or after >64 evictions).
+* **TBC + marker liveness via `savestack`/`restorestack`:** Publishing reserves
+  two adjacent stack slots `g` and `g + 1` in the publishing frame, storing
+  `savestack(L, g)` (a byte offset) in `r->slot_rel`, placing the domain's
+  to-be-closed guard in `g` and `publication_id` in `g + 1`. `titan_scope_live`
+  reconstructs `StkId g = restorestack(L, r->slot_rel)` and checks integer
+  bounds, the thread's to-be-closed list, the guard object, and the marker id
+  without allocating or raising. Every exit of the publishing block—ordinary
+  retract, Lua TBC close (which pops before calling `__close`, so even a failed
+  `__close` marks the record dead), or thread reset—retires the publication.
+  Nested same-module publications each hold their own slot and remain
+  independently adoptable while live.
+* **Pre-allocated pooled callback threads (`cb`), C-call budget, and hook
+  isolation:** Each `cb` is constructed directly with plain `lua_newthread(L)`
+  (not `titan_newthread`, which pushes an error handler and would violate the
+  idle invariant `cb->top.p == cb->stack.p + 1`, `cb->errfunc == 0`,
+  `cb->ci == &cb->base_ci`, `cb->errorJmp == NULL`). During Phase 1 of
+  `titan_scope_publish`, the domain pre-allocates the full `cb` pool up through
+  `TITAN_SCOPE_MAX_DEPTH` (`cb_prepared`) and reserves each thread's `CallInfo`
+  via non-raising `luaE_extendCI(cb, 0)` (raising OOM on the publishing `L`),
+  then reserves `TITAN_SCOPE_RESERVE = 4 * LUA_MINSTACK` free slots on the
+  active `cb` in Phase 2. Consequently, `titan_adopt_enter` **never** allocates
+  or triggers GC on the blocked publishing thread `r->L`. `titan_adopt_enter`
+  checks the C-call budget (`LUAI_MAXCCALLS`) against the maximum of
+  `getCcalls(r->L)` and any active outer `cb` thread (`d->callback[d->adopt_depth - 1].thread`)
+  so nested adoptions across intervening Lua/C frames cannot bypass the limit.
+  The `cb` C-call reset state is saved in the invoker-owned
+  `titan_adopt_frame.saved_nccalls` before the invoker's `setjmp` (never on the
+  runtime record), so reaping a record cannot corrupt abort recovery. For hooks,
+  C-only hooks on `r->L` may be inherited while Lua `debug.sethook` closures
+  stay isolated: `titan_thread_has_lua_hook` inspects `_HOOKKEY`
+  (`TITAN_SCOPE_UV_HOOKKEY`) without allocating, and
+  `titan_clear_thread_lua_hook` clears any residual Lua hook entry on `cb` with
+  `luaH_pset(..., nil)` (overwriting only an existing slot, never allocating).
+* **Pinned-stack yield guard (`TITAN_SWITCH_CAP_NO_YIELD_V1`):**
+  `titan/coroutine.titan` calls `titan_scope_enable_switch(L, runtime)` at
+  module init, storing `d->switch_runtime = runtime` and setting
+  `TITAN_SWITCH_CAP_NO_YIELD_V1` in `d->capabilities`. Both
+  `titan_scope_publish` and `titan_adopt_enter` call `titan_scope_switch_ok`
+  (an allocation-free raw registry probe) to refuse if an older pre-`0.6.5`
+  `titan.coroutine` lacking `TITAN_SWITCH_CAP_NO_YIELD_V1` has initialized in
+  the same state. On every tagged yield and `is_yieldable`,
+  `titan_scope_yield_pinned(L, tag)` walks the minicoro resumer chain up to and
+  including the matching tag handler and refuses if any traversed coroutine
+  stack contains a live publication (`record[i].stack_key`) or active adoption
+  (`callback[i].key`). Separately, the pooled Lua callback thread `cb` is marked
+  non-yieldable (`cb->nCcalls`) independently of Titan's stackful yield policy.
+  Native state scopes do **not** activate the browser bridge's blanket
+  `titan_no_switch` guard (which remains constant `0` natively).
+
+### Checker and coder lowering
+
+* **Publication (`StatPublish`):** `checker/statements.lua` restricts
+  `in <scope>` to a live, mutable `Ast.ExpVar` naming either a mutable
+  `titan_scope` local (`Type.CStruct`), an `owned *titan_scope` local/field
+  (`Type.COwned`), or an embedded record field (`_nominal_storage.kind == "fixed_aggregate"`),
+  rejecting raw `foreign *titan_scope` pointers, `const` storage, and
+  temporaries. It wraps the published block in a synthesized `StatTry` whose
+  `finallyblock` holds `Ast.StatScopeOp("retract", publish)`.
+  `coder._codepublish` (`coder/statements.lua`) reserves slots `g` and `g + 1`
+  before lowering the block, calls `titan_scope_publish`, snapshots
+  `const titan_scope_token _scope_tok_<id>` immediately after publish (keeping
+  it determinate across any `longjmp`), and retracts with
+  `titan_scope_retract(L, _scope_<id>, _scope_tok_<id>)` in the `finally`,
+  which also zeroes `place->token` when `place` still holds that publication.
+* **Adoption (`StatAdopt`):** `checker/declarations.lua` checks the `do` and
+  `catch` bodies as a nested ordinary Titan function (`node._helper`) whose
+  return type matches the enclosing `foreign function`, records outer C locals
+  referenced by the bodies in `_adopt_captures` (passed by pointer), enforces
+  Rule A6 (`checker._adopt_escape` in `checker/c_types.lua`) forbidding implicit
+  escape of frame-local Titan strings, `owned` values, or addresses of
+  block-local C variables through returns or stores into outer C places, and
+  checks the optional `else` block in raw-C mode.
+* **`TITAN_NOINLINE` setjmp-isolated invoker:** `coder/declarations.lua` emits
+  two module-private C functions per adopting statement (marking the foreign
+  function `needs_producer_unit` so it stays in the producer TU): the Titan
+  helper (`_adopt_helper_name`) and a `TITAN_NOINLINE` invoker
+  (`_adopt_invoker_name`) that owns the adoption's sole `setjmp` boundary.
+  Because the enclosing foreign function calls no `setjmp`, its outcome word
+  (`_adopt_disp_<id>`: `TITAN_ADOPT_DONE`, `TITAN_ADOPT_RETURN`, or refusal/fault)
+  and every captured outer C variable remain determinate under `-O2` across any
+  fault in the adopted bodies.
+
+## Unassignable results
+
+A C struct or union containing `const` members (or nested unassignable
+aggregates) can be initialized in C (`T r = expr;`) but cannot be assigned
+after declaration (`r = expr;`). To support returning such values through
+pending `defer` cleanups, `in <scope>` retractions, and adopted blocks (as well
+as initializing aggregate temporaries and locals cleanly), the coder enforces
+four rules:
+
+* Aggregate locals (`coder._codeinitializeddecl`), struct-literal temporaries
+  (`coder/c_literals.lua`), and raw-C frozen temporaries (`coder._foreign_freeze`,
+  `coder._foreign_raw_call`) are always declared with their C initializer rather
+  than default-declared and later assigned.
+* When a `return` crosses pending `finally` frames and carries an unassignable
+  result type, `coder._inline_cleanup_return` (`coder/statements.lua`) binds
+  the return value by direct initialization (`{ kind = "direct" }`) at the
+  return site and emits each pending cleanup inline, innermost first. Before
+  running each cleanup, it restores the protected boundary stack to that
+  frame's `boundary_floor` so the cleanup never re-enters its own protected
+  region: if a cleanup raises, it overrides the pending return and lands in the
+  next outer installed boundary, whose own `finally` then runs once through
+  ordinary recovery.
+* Immediate anonymous functions whose result is an unassignable C aggregate
+  (`node.exp._unassignable_result`) decline inlining in
+  `coder._immediate_function` (`coder/flow.lua`) and route through an ordinary
+  value call, because inlined returns write into a pending destination by
+  assignment.
+* Plural fixed out-parameters (`i >= 2` in `lower_call`) and `codevaluecall`
+  (`coder/calls.lua`, taking the inline path and skipping `vcslow` whenever a
+  visible result is unassignable) allocate uninitialized C99 raw-storage union
+  boxes (`union { T val; unsigned char raw[sizeof(T)]; }` via
+  `coder._new_unassignable_tmp`) and transfer values with `memcpy`
+  (`coder._copy_unassignable`, `coder._write_outparam`), avoiding both C99
+  assignment errors and `const`-member undefined behavior.
+
 ## Standard-library foreign callbacks
 
 The standard library implements its native callback boundaries as source
@@ -556,21 +751,18 @@ callbacks use (`lmacro_*`, `lua_totvalue`, `lua_pushtvalue`) are typed inline
 functions in `titan/ffi.h`; see
 [header support files](ffi-internals.md#header-support-files).
 
-A UV or HTTP callback recovers the exact owner, callback closure, owning main
-Lua state and module, and the closure's native entry through an exact
-`foreign function(...): ...` type, then invokes that entry with the original
-closure as `_fn` and preserves the Lua stack top. Callback exceptions latch the
-original error and trace, complete mandatory native bookkeeping, and are
-rethrown only after returning across the native boundary. Pinning, request and
-terminal-callback ownership are in the
-[extension guide](libuv-extension-guide.md); the synchronous HTTP parser keeps
-its own parser-owner protocol. High-level fs/net/os/timer modules use ordinary
-Titan callbacks through the compiled UV interface and public async
-registration APIs, never this raw bridge. This trampoline is the model for
-rules 1 and 3 of the
+Both `titan.uv` (all 44 callbacks) and `titan.http` (all 8 llhttp callbacks)
+use [state scopes](#state-scopes) (`in <token> do ... end`) rather than raw
+`lmacro_clCvalue`/`upvalue[2]` trampolines. Each callback adopts the publishing
+state token, calls ordinary Titan handlers directly with standard `catch`, and
+reports uncaught faults or refused entry through its owner's raw-C error path
+([State-scope callback adoption in `titan.uv`](libuv-runtime.md#state-scope-callback-adoption-in-titanuv)
+for `titan.uv`; [Synchronous llhttp callback bridge](http-library.md#synchronous-llhttp-callback-bridge)
+for `titan.http`). High-level fs/net/os/timer modules continue to use ordinary
+Titan callbacks through the compiled UV interface and public async registration
+APIs. State scopes are the model for rules 1 and 3 of the
 [standard-library native-binding rules](standard-library-maintenance.md#keep-c-and-the-lua-c-api-to-what-titan-cannot-do),
 which every new standard-library or runtime C callback into Titan follows.
-
 ## Native names and ABI
 
 A foreign declaration owns only the `<module>_\u2133_<name>_titan` spelling of

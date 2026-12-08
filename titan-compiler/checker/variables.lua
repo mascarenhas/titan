@@ -80,6 +80,13 @@ checkvar = util.make_visitor({
             -- captured by every intervening lambda, INCLUSIVE of the current
             -- (innermost) one.
             if decl._tag == "Ast.Decl" and decl._funcdepth
+               and decl._funcdepth < #func_stack
+               and func_stack[decl._funcdepth].foreign then
+                -- A C parameter or local of a foreign function is visible
+                -- only to the bodies of its state-adopting statements, which
+                -- reach it through a pointer, never to a closure (slice S).
+                checker._adopt_capture(decl, node, errors)
+            elseif decl._tag == "Ast.Decl" and decl._funcdepth
                and decl._funcdepth < #func_stack then
                 if types.is_c_aggregate(decl._type) then
                     checker.typeerror(errors, node.loc,
@@ -184,6 +191,11 @@ checkvar = util.make_visitor({
             if module_member then
                 node._decl = module_member
                 node._type = node._decl.type
+                if module_member._c_macro_aggregate then
+                    -- A compound-literal macro is a read-only C rvalue,
+                    -- evaluated afresh at each use.
+                    node._c_rvalue = { kind = "macro", name = node.name }
+                end
                 if ltype._tag == "Type.Module"
                    and (node._type._tag == "Type.Record"
                         or node._type._tag == "Type.Union") then
@@ -217,9 +229,17 @@ checkvar = util.make_visitor({
                         node.name, mod.name)
                 end
             elseif not module_member then
-                node._type = invalid(errors, node.loc,
-                    "member '%s' not found inside module '%s'",
-                    node.name, mod.name)
+                local rejection = ltype._tag == "Type.CModule"
+                    and foreigntypes.aggregate_macro_rejection(st, node.name)
+                if rejection then
+                    node._type = invalid(errors, node.loc,
+                        "C macro '%s' is a compound literal that Titan does "
+                        .. "not import: %s", node.name, rejection)
+                else
+                    node._type = invalid(errors, node.loc,
+                        "member '%s' not found inside module '%s'",
+                        node.name, mod.name)
+                end
             end
         elseif ltype._tag == "Type.Record"
            or ltype._tag == "Type.Union" then
@@ -698,6 +718,9 @@ function checkargs(callable, args, loc, fname, st, errors,
             slot_term = function(i)
                 return "argument " .. i .. " of call to " .. fname
             end,
+            -- A call argument lives as long as the call; a constructor's
+            -- argument is stored.
+            allow_temporary_c_owner = not nominal_constructor,
             check_expression = nominal_constructor and function(
                     exp, est, eerrors, context, demand, index)
                 checker._nominal_argument_demand(

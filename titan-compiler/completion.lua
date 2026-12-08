@@ -78,9 +78,13 @@ end
 
 -- Whether the significant tokens before the caret end inside a `foreign
 -- function`, whose signature and body write C types without `foreign`. A
--- `foreign function Name` opens one and the block keywords close it.
+-- `foreign function Name` opens one and the block keywords close it. The
+-- `do` and `catch` bodies of a state-adopting `in <token> do ... catch ...
+-- [else ...] end` are ordinary Titan code; its `else` block is raw C again.
 local function inside_foreign_function(significant)
     local depth
+    local adopts = {}             -- open adopting statements: { depth, raw }
+    local pending_for, pending_in = false, false
     for index, token in ipairs(significant) do
         if not written_as_name(significant, index) then
             local text = token.text
@@ -90,14 +94,55 @@ local function inside_foreign_function(significant)
                    and name and name.kind=='ANYNAME' then
                     depth = 1
                 end
+            elseif text=='for' then
+                pending_for = true
+            elseif text=='in' then
+                -- `for x in` is a loop; any other `in` starts a statement.
+                pending_in = not pending_for
             elseif text=='if' or text=='do' or text=='repeat' then
                 depth = depth + 1
+                if text=='do' then
+                    if pending_in then adopts[#adopts+1] = { depth = depth, raw = false } end
+                    pending_for, pending_in = false, false
+                end
+            elseif text=='else' and adopts[#adopts] and adopts[#adopts].depth==depth then
+                adopts[#adopts].raw = true
             elseif text=='end' or text=='until' then
+                if adopts[#adopts] and adopts[#adopts].depth==depth then
+                    adopts[#adopts] = nil
+                end
                 depth = depth > 1 and depth - 1 or nil
+                if not depth then adopts = {} end
             end
         end
     end
-    return depth ~= nil
+    return depth ~= nil and (adopts[#adopts] == nil or adopts[#adopts].raw)
+end
+
+-- Whether a name hole after `significant` starts a field of a C struct
+-- literal `foreign Name { ... }`: the previous token is the literal's `{`, or
+-- a field separator at the literal's own nesting level.
+local function c_literal_field_position(significant)
+    local previous = significant[#significant]
+    if not previous or (previous.text ~= '{' and previous.text ~= ','
+                        and previous.text ~= ';') then
+        return false
+    end
+    local depth = 0
+    for index = #significant, 1, -1 do
+        local text = significant[index].text
+        if text == '}' or text == ')' or text == ']' then
+            depth = depth + 1
+        elseif text == '{' or text == '(' or text == '[' then
+            if depth == 0 then
+                local name, keyword = significant[index-1], significant[index-2]
+                return text == '{' and name ~= nil and name.kind == 'ANYNAME'
+                    and keyword ~= nil and keyword.text == 'foreign'
+            end
+            depth = depth - 1
+        end
+    end
+    return false
 end
 
 -- All offsets are zero-based UTF-8 byte boundaries; the host owns UTF-16 conversion.
@@ -189,6 +234,18 @@ function completion.prepare(filename, text, caret)
     -- A structural keyword starting at the caret belongs to the surrounding
     -- syntax. Keep it, with one analysis-only delimiter after the inserted name.
     local inserted=dummy_name..(keyword_boundary and ' ' or '')
+    if kind=='lexical' and c_literal_field_position(significant) then
+        -- A field-name hole: give it a value so the literal parses. Only the
+        -- name is a candidate position.
+        local following
+        for _,token in ipairs(all) do
+            if token.first>=last and token.kind~='SPACE' and token.kind~='COMMENT' then
+                following=token
+                break
+            end
+        end
+        if not following or following.text~='=' then inserted=inserted..' = nil' end
+    end
     local transformed=text:sub(1,first)..inserted..text:sub(last+1)
     local line,col=location.get_line_number(transformed,first+1)
     local prefix=text:sub(first+1,caret)

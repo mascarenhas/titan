@@ -148,6 +148,18 @@ embedded qualifiers.
 Code generation and `cprobe` use this same module. A probe cannot validate one
 approximate declaration while the coder emits another.
 
+Headers occasionally define a function-like macro with the same spelling as a
+typedef or struct/union tag (for example `#define Foo(x) ...` alongside
+`typedef struct Foo Foo;`). Because the C preprocessor invokes a function-like
+macro only when its name is immediately followed by `(`, `shield_named_base` in
+`cdeclarator.lua` wraps any named non-keyword base specifier preceding a
+parenthesized declarator in `__typeof__(T)` (leaving the name followed by `)`).
+C keywords and compiler-reserved builtin spellings (`keyword_type_specifiers`)
+are left unshielded. Because generated `.ffi.h` headers are parsed back by
+Titan's own C99 parser on explicit source imports, `c-parser/c99.lua` accepts
+`typeofSpecifier <- "__typeof__" _ "(" _ specifierQualifier+ ")" _` directly in
+`typeSpecifier`.
+
 ## Target arithmetic profile
 
 `titan-compiler/csemantics.lua` is pure target-C reasoning. It never asks the
@@ -534,6 +546,69 @@ Mutable-address call analysis unwraps the recorded cast while retaining whether
 it formed an address or array decay. The direct source declaration is added to
 the call's `_c_mutated_decls`, marks address-taken/assigned state, and feeds the
 try-spill analysis below.
+
+## `foreign bool`, `string` pointers, integer constants, and temporary owners
+
+Four checker/coder rules tighten C-boundary ergonomics and memory safety while
+keeping `TITAN_ABI_VERSION = "2"` unchanged:
+
+* **`foreign bool` ↔ `boolean` bridging.** `types.lua`, `checker/common.lua`,
+  `checker/expressions.lua`, and `coder/{values,numerics,calls,declarations,interfaces,nativeoption}.lua`
+  bridge C99 `_Bool` directly with Titan `boolean` in both directions and give
+  `_Bool` C truthiness in `if`, `while`, `repeat`, `not`, `and`, and `or`
+  (in `and`/`or`, bare `foreign bool` normalizes to Titan `boolean` except as
+  the matching RHS of an `(foreign bool)?` left operand—so `opt or raw` has
+  type `foreign bool` and `opt and raw` has type `(foreign bool)?`—while
+  boolean context forces `boolean`; `nativeoption.lua` tests present-and-true).
+  All other C integers and floats stay Titan numbers (always truthy; diagnosed
+  by the promoted `c-number-condition` lint rule in `linter.lua`). At erased
+  Lua boundaries (`value`, Lua call results, callable adapters),
+  `coder._box_erased` boxes `_Bool` as a Lua `boolean`, while typed container
+  carriers (`{foreign bool}` Arrays and `{K: foreign bool}` Maps) store integer
+  `0`/`1` slots (`coder/values.lua`: the `0.6.5` Array writer normalizes Lua
+  `boolean` writes into integer `0`/`1`, which Lua reads back as integers;
+  `{K: foreign bool}` Maps alias ordinary Lua tables, so Lua writes of
+  `true`/`false` are validated on typed Titan read rather than rewritten).
+  `coder/numerics.lua` unboxers accept both Lua `boolean` and legacy integer
+  `0`/`1` (with ordinary non-strict exact-float handling) regardless of
+  provenance. Because `0.6.4` providers expect integer `0`/`1`, crossing an
+  erased boundary to `0.6.4` fails observably: `0.6.4` raises when unboxing a
+  `0.6.5` scalar `boolean` or reading a Lua-written `boolean` from a typed
+  Map, and `0.6.4`'s Array writer rejects `boolean` writes into `{foreign bool}`.
+* **Const-only implicit `string` → C pointer coercion.** Implicitly coercing a
+  Titan `string` to a C pointer (`types.lua`, `checker/common.lua`) requires a
+  `const`-qualified `char`, `signed char`, `unsigned char`, or `void` pointee
+  (including typedefs). An explicit written `as` cast (`written == true`)
+  permits a mutable pointee as an explicit non-mutating assertion without
+  making the string's bytes writable or transferring ownership.
+* **Value-checked C integer constant conversions.** `checker._c_integer_constant_proof`
+  (`checker/c_types.lua`) recognizes imported `ffi.NAME` integer macros and
+  enumerators with a target-proven decimal value (`_c_integer_constant`;
+  `foreigntypes.lua` marks an enumerator only when its exact value fits both
+  target C `int` and `lua_Integer`), parenthesized proofs, and `|`/`&`/`~`
+  folds of non-negative proofs via `csemantics.evaluate_constant_binary`
+  (casts are never peeled). `checker._c_constant_sink` acts as a fallback only
+  when ordinary assignment adjustment does not already accept the pair—except
+  for C bit-field stores in ordinary Titan code, where it runs *before* the
+  identity fast path whenever the source is a proven constant. If a proven
+  value fits `checker._c_integer_sink_range` (target numeric trait, matching
+  enum enumerator or probed enum carrier, or `csemantics.bit_field_range` using
+  `field.bitfield` and `field.explicit_signed`), it inserts an implicit
+  `c_numeric` conversion requiring no runtime range check; a misfit is a
+  compile error. Plain `int` bit-fields use the conservative signed/unsigned
+  intersection (rejecting ambiguous sign-bit values unless cast); storing a
+  proven C constant into a bit-field of symbolic or unproved width requires an
+  explicit `as`, while ordinary non-constant typed stores keep their existing
+  rules.
+* **Escaping temporary `Type.COwned` rejection.** Persistent/escaping sinks
+  (record, union, array, and map literals; non-fused nominal constructor calls;
+  assignments; declarations without hidden frame-owner `owned_borrow` lowering;
+  returns; and open tails) reject implicit decay of an unrooted temporary
+  `Type.COwned` rvalue (`foreign T.new()`, `new_array()`, calls returning
+  `owned`, or `and`/`or` containing one) to a borrowed `Type.CPointer` or
+  `Option(Type.CPointer)`. Non-escaping call arguments (`allow_temporary_c_owner`),
+  comparisons, `owned_borrow` locals, and fused nominal constructors remain
+  accepted.
 
 ## Counted pointer-to-string conversion
 
@@ -983,6 +1058,22 @@ typer and publishes nothing. The declared accessor functions remain ordinary
 callable foreign members; direct calls do not pass through macro constant
 evaluation.
 
+A separate macro path in `c-parser/cdefines.lua` and `titan-compiler/foreigntypes.lua`
+recognizes C99 compound-literal object macros (`#define RED ((Color){ 230, 41, 55, 255 })`,
+parsed as `op = "litstruct"`). Both the initializer and the converted type must
+qualify: `cdefines.lua` requires side-effect-free, object-free constant
+initializers (excluding string literals, non-arithmetic casts, and unsupported
+`sizeof` forms), and `foreigntypes.lua` requires a complete, recursively
+pointer-free C struct or union with no flexible array member (rejecting root
+scalars/arrays and incomplete, pointer-containing, or FAM shapes). Accepted
+macros become read-only aggregate rvalues (`_macro_aggregate = true`).
+Initializer-intake rejection reasons are stored in the raw extracted header
+graph (`_macro_aggregate_rejection`), and `foreigncache.lua` persists both
+intake and converted-type rejection reasons in `macro_aggregate_rejections`
+(`C_HEADER_CACHE_VERSION = 9` / `ffi-conversion-v9`), so warm restored caches
+emit identical diagnostics to cold runs without retaining
+`foreign_macro_definitions`.
+
 A separate object-macro form contains only a dotted identifier replacement,
 such as `implementation.member`. `cdefines.classify_expanded_field_macro`
 classifies every final object macro after the combined module header has been
@@ -1015,6 +1106,49 @@ classification uses the same final macro environment as combined declaration
 extraction. A header may establish macro state used by a later directive, and a
 later definition, redefinition, or undefinition controls the final supported
 macro binding throughout the module.
+
+
+## C struct literals
+
+`foreign T { field = expr, ... }` (`Ast.ExpForeignLiteral`) constructs a
+by-value C struct or union in both ordinary Titan code and restricted
+`foreign function` bodies (named `field = expr` entries separated by `,` or `;`
+with an optional trailing separator; no written dotted designators).
+`titan-compiler/checker/c_literals.lua` and
+`titan-compiler/coder/c_literals.lua` own checking, C rvalue lifetime rules,
+and lowering:
+
+* **Eligibility, field resolution, and conflict checking.** `T` must be a
+  visible, complete C struct or union with no flexible array member, and
+  initializing an array-typed field directly is rejected. Each written field
+  resolves through the same lookup as `o.f` (including active dotted
+  field-macro projections and flattened anonymous structs/unions).
+  `checker._c_literal_slot_path` builds the physical slot path from `T` to the
+  member, retaining both named hops (`_macro_projection`) and anonymous hops
+  (`field.anon_path`) tagged with `owner_union`. `checker._c_literal_conflict`
+  (shared with `checker/completion.lua`) rejects duplicate members, overlapping
+  prefix paths, and multiple initializers selecting members of the same C union.
+* **Evaluation order and `const` members.** `coder._code_c_literal` (and
+  `coder._foreign_raw_c_literal` in `foreign function` bodies) evaluates each
+  field expression once in written order into a typed temporary before building
+  the aggregate with one C99 designated initializer (`{0}` when empty).
+  Designators emit the public member spelling (`"." .. cfield.name`) rather
+  than the pre-expanded physical path so self-ending field macros expand once
+  during C preprocessing. Because every aggregate temporary and local is
+  declared with its initializer, structs with `const` members initialize cleanly.
+* **The C rvalue category.** `checker._c_rvalue_origin` tracks temporary C
+  aggregates—struct literals (`kind = "literal"`), compound-literal macro
+  constants (`kind = "macro"`), and by-value C call results—through member,
+  element, and identity-cast projections. A pointer value *loaded out of* a
+  field of a temporary stops the walk because it points to independently lived
+  storage, whereas an interior address (embedded field or fixed-array element)
+  keeps the temporary origin. `check_c_assignment_storage` rejects direct
+  mutation of a literal or compound-literal macro, and
+  `checker._reject_c_rvalue_address` rejects retaining the address of a
+  temporary (including through `Option` pointers, explicit casts, and
+  probe-backed pointer reinterpretations) everywhere except a `const`-pointee
+  non-storing call argument or equality operand (`call_scoped = true`), where
+  the temporary remains live until the call returns.
 
 ## Enum carrier selection
 
@@ -1059,8 +1193,8 @@ range validation remains unchanged; `__int128` is not a candidate.
 | `titan-compiler/cpreamble.lua` | fixed generated/probe prefix around the module C environment |
 | `titan-compiler/csemantics.lua` | target profile interpretation, C categories/promotions/result types |
 | `titan-compiler/cprobe.lua` | session/workspace/header contexts, baselines, candidate probes and caches |
-| `titan-compiler/checker/` (`c_types.lua`, `type_syntax.lua`, `variables.lua`, `expressions.lua`) | source eligibility, contextual adjustments, allocation plans, lazy macro-field projection, traits, completeness and mutation analysis |
-| `titan-compiler/coder/` (`calls.lua`, `expressions.lua`, `statements.lua`, `flow.lua`, `numerics.lua`) | ordered lowering, public macro spelling, automatic storage, and volatile aggregate spills |
+| `titan-compiler/checker/` (`c_types.lua`, `c_literals.lua`, `type_syntax.lua`, `variables.lua`, `expressions.lua`) | source eligibility, contextual adjustments, C struct literals and rvalue lifetimes, value-checked C integer constants, allocation plans, lazy macro-field projection, traits, completeness and mutation analysis |
+| `titan-compiler/coder/` (`calls.lua`, `c_literals.lua`, `expressions.lua`, `statements.lua`, `flow.lua`, `numerics.lua`) | ordered lowering, C99 designated initializers, public macro spelling, automatic storage, and volatile aggregate spills |
 
 ## Tests
 

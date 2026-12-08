@@ -333,6 +333,26 @@ identify a consumed request's Task early. That is why custom one-shot adapters
 must implement the explicit fatal protocol. It is not universal recovery from
 every foreign-callback mistake or memory failure.
 
+## State-scope callback adoption in `titan.uv`
+
+All 44 `titan.uv` native callbacks across all 14 handle types and 9 request
+types adopt the publishing loop's
+[state scope](foreign-functions.md#state-scopes) (`in control.active_token do ... catch ... else ... end`)
+instead of `lmacro_clCvalue`/`upvalue[2]` trampolines. `loop_t` embeds an
+inline `titan_uv_loop_control` block (`titan/uv/callback.h`) attached to
+`uv_loop_get_data(loop)` carrying the publishing `active_token`, the `loop_t`
+owner pointer, and an `aborts` counter. `uv.run`, `uv.walk`, and inline Windows
+TTY calls (`tty_set_mode`, `read_start`) publish a `titan_scope`, install
+`scope.token` in `loop.control.active_token` with a `defer` restore, and check
+`ffi.titan_adopt_root(L) == main_thread` for main-thread ownership. Inside each
+callback, binding `const owner: value = owner_raw` keeps the concrete handle or
+request userdata rooted across retirement and user delivery; uncaught Titan
+errors are latched via `callback_failed` and stop the loop (`ffi.uv_stop`), and
+a refused adoption (`else`, reachable only on an unrecoverable OOM or
+stack-exhaustion fault) increments `control.aborts`, releases any newly opened
+`uv_fs_t` descriptor or `addrinfo` list in pure C, and stops libuv so `uv.run`
+raises `"uv callback could not enter its Lua state"`.
+
 ## Explicit suspend, Task status, listeners, and combinators
 
 `SuspendCancelAction` is `function (): ()`. `suspend` uses its `ResumeToken`

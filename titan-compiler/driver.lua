@@ -1223,25 +1223,33 @@ end
 do
     local accepted = setmetatable({}, { __mode = "k" })
     local CATALOG_FORMAT = "titan-browser-catalog-1"
+    -- An extra provider's catalog. It describes itself, so a handle accepts
+    -- it only through a lock the host took from its own trusted configuration.
+    local PROVIDER_CATALOG_FORMAT = "titan-browser-catalog-2"
+    local MAX_PROVIDER_MODULES = 4096
+    local MAX_PROVIDER_CATALOG_BYTES = 8 * 1024 * 1024
+    local LOCK_FIELDS = { "abi", "archive_sha256", "build_profile", "catalog_sha256", "name", "release",
+        "series", "target_fingerprint_sha256" }
+    local LOCK_DIGESTS = { archive_sha256 = true, catalog_sha256 = true, target_fingerprint_sha256 = true }
 
     function perf.browser_semantics(handle)
         return accepted[handle]
     end
 
-    -- Rehydrate the provider a browser catalog captured from this exact
-    -- archive: every member's canonical metadata validated again here, as an
-    -- archive scan validates it, without reading or digesting the archive.
-    local function catalog_provider(bytes, provider_file, data, validate_types)
-        if type(bytes) ~= "string" then error("browser catalog must be a byte string", 0) end
+    local function decode_catalog(bytes, format, label)
+        if type(bytes) ~= "string" then error(label .. " must be a byte string", 0) end
         local catalog, err = graphcodec.decode(bytes)
-        if not catalog then error("browser catalog: " .. tostring(err), 0) end
-        if type(catalog) ~= "table" or catalog.format ~= CATALOG_FORMAT or
-            type(catalog.modules) ~= "table" then
-            error("browser catalog: unsupported format", 0)
+        if not catalog then error(label .. ": " .. tostring(err), 0) end
+        if type(catalog) ~= "table" or catalog.format ~= format or type(catalog.modules) ~= "table" then
+            error(label .. ": unsupported format", 0)
         end
-        if catalog.abi ~= driver.TITAN_ABI_VERSION or catalog.provider_sha256 ~= data.provider_sha256 then
-            error("browser catalog does not describe the provider analysis-target names", 0)
-        end
+        return catalog
+    end
+
+    -- Rehydrate the provider a catalog captured from this exact archive:
+    -- every member's canonical metadata validated again here, as an archive
+    -- scan validates it, without reading or digesting the archive.
+    local function catalog_view(catalog, provider_file, validate_types)
         local origin = string.format("%q", provider_file)
         local modules = {}
         for name, member in pairs(catalog.modules) do
@@ -1250,13 +1258,181 @@ do
             end
             modules[name] = { payload = member.payload, origin = origin .. member.member }
         end
-        local provider
-        provider, err = staticmetadata.metadata_view(provider_file, modules, {
+        local provider, err = staticmetadata.metadata_view(provider_file, modules, {
             expected_abi = driver.TITAN_ABI_VERSION, require_layouts = true,
             validate_types = validate_types,
         })
         if not provider then error(err, 0) end
         return provider
+    end
+
+    local function catalog_provider(bytes, provider_file, data, validate_types)
+        local catalog = decode_catalog(bytes, CATALOG_FORMAT, "browser catalog")
+        if catalog.abi ~= driver.TITAN_ABI_VERSION or catalog.provider_sha256 ~= data.provider_sha256 then
+            error("browser catalog does not describe the provider analysis-target names", 0)
+        end
+        return catalog_view(catalog, provider_file, validate_types)
+    end
+
+    -- An extra provider owns its archive's logical prefix and nothing else:
+    -- no SDK module (the prefix is never `titan`), no module the SDK lists
+    -- as absent, and a bounded nonempty inventory.
+    local function check_provider_modules(name, prefix, provider, absent)
+        if #provider.key_order == 0 or #provider.key_order > MAX_PROVIDER_MODULES then
+            error("provider '" .. name .. "' must contain between 1 and " .. MAX_PROVIDER_MODULES ..
+                " modules", 0)
+        end
+        for _, module in ipairs(provider.key_order) do
+            if module ~= prefix and module:sub(1, #prefix + 1) ~= prefix .. "." then
+                error("provider '" .. name .. "' contains module '" .. module .. "' outside its package '" ..
+                    prefix .. "'", 0)
+            end
+            if absent[module] then
+                error("provider '" .. name .. "' contains module '" .. module ..
+                    "', which the SDK lists as absent", 0)
+            end
+        end
+    end
+
+    local function duplicate_module(module, left, right)
+        if util.bytewise_less(right, left) then left, right = right, left end
+        return "providers '" .. left .. "' and '" .. right .. "' both contain module '" .. module .. "'"
+    end
+
+    -- Verify an extra provider before any handle exists, in this order: the
+    -- catalog bytes are the ones the lock names; the catalog describes the
+    -- lock; the lock describes this SDK. Each mismatch names the provider and
+    -- the field.
+    local function verify_lock(lock, catalog_bytes, sdk)
+        if type(lock) ~= "table" or getmetatable(lock) ~= nil then
+            error("browser provider lock must be a plain table", 0)
+        end
+        if not staticmetadata.valid_relative_archive(lock.name) then
+            error("browser provider lock names an invalid archive " .. string.format("%q", tostring(lock.name)), 0)
+        end
+        local label = "provider '" .. lock.name .. "'"
+        local known = {}
+        for _, field in ipairs(LOCK_FIELDS) do
+            known[field] = true
+            local value = lock[field]
+            if type(value) ~= "string" or (LOCK_DIGESTS[field] and not value:match("^" .. ("%x"):rep(64) .. "$")) or
+               (LOCK_DIGESTS[field] and value:find("%u")) then
+                error(label .. ": invalid lock field '" .. field .. "'", 0)
+            end
+        end
+        for field in pairs(lock) do
+            if not known[field] then error(label .. ": unknown lock field " .. string.format("%q", tostring(field)), 0) end
+        end
+        if type(catalog_bytes) ~= "string" then error(label .. ": catalog must be bytes", 0) end
+        if sha256.hex_via(sdk.sha256_binary, catalog_bytes) ~= lock.catalog_sha256 then
+            error(label .. ": catalog digest does not match its lock (catalog_sha256)", 0)
+        end
+        local catalog = decode_catalog(catalog_bytes, PROVIDER_CATALOG_FORMAT, label .. " catalog")
+        local target = type(catalog.target) == "table" and catalog.target or {}
+        for _, field in ipairs({
+            { "name", catalog.name, lock.name }, { "archive_sha256", catalog.provider_sha256, lock.archive_sha256 },
+            { "abi", catalog.abi, lock.abi }, { "release", target.release, lock.release },
+            { "target_fingerprint_sha256", target.fingerprint_sha256, lock.target_fingerprint_sha256 },
+            { "build_profile", target.build_profile, lock.build_profile },
+        }) do
+            if field[2] ~= field[3] then error(label .. ": catalog does not match its lock (" .. field[1] .. ")", 0) end
+        end
+        for _, field in ipairs({
+            { "abi", lock.abi, driver.TITAN_ABI_VERSION }, { "series", lock.series, driver.TITAN_LIBRARY_VERSION },
+            { "release", lock.release, sdk.target.release },
+            { "target_fingerprint_sha256", lock.target_fingerprint_sha256, sdk.provider_target.fingerprint_sha256 },
+            { "build_profile", lock.build_profile, sdk.target.build_profile },
+        }) do
+            if field[2] ~= field[3] then
+                error(label .. ": lock does not match the SDK analysis-target (" .. field[1] .. ")", 0)
+            end
+        end
+        return catalog
+    end
+
+    -- Implementation notes: doc/implementation/playground-bundle.md#the-semantic-catalog
+    -- The detached metadata of one extra browser provider archive, for the
+    -- packaging step that publishes it with its lock. Structural scanning
+    -- proves Wasm shape, not which profile compiled an object, so the caller
+    -- states provenance: `provenance.members` lists the SHA-256 of every object
+    -- its own trusted build of this archive compiled against this validation
+    -- SDK, and the archive's object members must be exactly those. `name` is
+    -- the archive's relative name (`cui.a`, `pkg/sub.a`).
+    function driver.browser_provider_catalog(handle, name, archive_bytes, provenance)
+        local semantic = accepted[handle]
+        if not semantic then return nil, "a browser analysis handle is required" end
+        local ok, result = pcall(function()
+            local prefix = staticmetadata.valid_relative_archive(name)
+            if not prefix then
+                error("invalid browser provider archive name " .. string.format("%q", tostring(name)), 0)
+            end
+            if type(archive_bytes) ~= "string" then error("browser provider archive must be bytes", 0) end
+            if semantic.target.build_profile ~= "validation" then
+                error("browser provider catalogs need a validation browser SDK; this one is " ..
+                    tostring(semantic.target.build_profile), 0)
+            end
+            local origin = path.join(semantic.directory, name)
+            local provider, err = staticmetadata.scan_bytes(archive_bytes, origin, {
+                target = semantic.target.fingerprint, expected_abi = driver.TITAN_ABI_VERSION,
+                validate_types = semantic.validate_types, require_layouts = true,
+            })
+            if not provider then error(err, 0) end
+            if provider.kind ~= "archive" then error(origin .. ": expected a Wasm provider archive", 0) end
+            local valid, invalid = driver.validate_browser_provider(provider)
+            if not valid then error(invalid, 0) end
+            check_provider_modules(name, prefix, provider, semantic.absent)
+            for _, module in ipairs(provider.key_order) do
+                local owner = semantic.owner[module]
+                if owner then error(duplicate_module(module, name, owner), 0) end
+            end
+            if type(provenance) ~= "table" or type(provenance.members) ~= "table" then
+                error(origin .. ": the object members this build compiled are required", 0)
+            end
+            local expected = {}
+            for _, digest in ipairs(provenance.members) do expected[digest] = (expected[digest] or 0) + 1 end
+            for _, member in ipairs(provider.members) do
+                local digest = sha256.hex_via(semantic.sha256_binary, member.bytes)
+                if (expected[digest] or 0) == 0 then
+                    error(member.origin .. ": not an object this build compiled with the SDK's " ..
+                        semantic.target.build_profile .. " profile", 0)
+                end
+                expected[digest] = expected[digest] - 1
+            end
+            for _, digest in ipairs(provenance.members) do
+                if expected[digest] > 0 then
+                    error(origin .. ": lacks compiled object " .. digest, 0)
+                end
+            end
+            local modules, member_prefix = {}, string.format("%q", origin)
+            for module, entry in pairs(provider.entries) do
+                modules[module] = { payload = entry.payload, member = entry.origin:sub(#member_prefix + 1) }
+            end
+            local bytes = graphcodec.encode({ format = PROVIDER_CATALOG_FORMAT, abi = driver.TITAN_ABI_VERSION,
+                name = name, provider_sha256 = sha256.hex_via(semantic.sha256_binary, archive_bytes),
+                target = semantic.provider_target, modules = modules }, { canonical_string_keys = true })
+            if #bytes > MAX_PROVIDER_CATALOG_BYTES then
+                error("provider '" .. name .. "' catalog exceeds " .. MAX_PROVIDER_CATALOG_BYTES .. " bytes", 0)
+            end
+            return bytes
+        end)
+        if ok then return result end
+        if type(result) ~= "string" then error(result, 0) end
+        return nil, result
+    end
+
+    -- The lock of a catalog `browser_provider_catalog` produced over this
+    -- handle: the fields a host pins in its trusted configuration.
+    function driver.browser_provider_lock(handle, catalog_bytes)
+        local semantic = accepted[handle]
+        if not semantic then return nil, "a browser analysis handle is required" end
+        local catalog, err = graphcodec.decode(catalog_bytes)
+        if not catalog or type(catalog) ~= "table" or catalog.format ~= PROVIDER_CATALOG_FORMAT then
+            return nil, "browser provider catalog: " .. tostring(err or "unsupported format")
+        end
+        return { name = catalog.name, catalog_sha256 = sha256.hex_via(semantic.sha256_binary, catalog_bytes),
+            archive_sha256 = catalog.provider_sha256, abi = catalog.abi, series = driver.TITAN_LIBRARY_VERSION,
+            release = semantic.target.release, target_fingerprint_sha256 = semantic.provider_target.fingerprint_sha256,
+            build_profile = semantic.target.build_profile }
     end
 
     -- The detached metadata of a scanned SDK provider, for hosts that have
@@ -1280,19 +1456,67 @@ do
             { canonical_string_keys = true })
     end
 
-    -- The logical modules of a handle's provider, bytewise sorted: the
+    -- The logical modules of a handle's providers, bytewise sorted: the
     -- compiled modules an analysis over that handle can import.
     function driver.browser_analysis_modules(handle)
         local semantic = accepted[handle]
         if not semantic then error("a browser analysis handle is required", 2) end
-        local names = { table.unpack(semantic.key_order) }
+        local names = {}
+        for _, record in ipairs(semantic.providers) do
+            for _, name in ipairs(record.key_order) do names[#names + 1] = name end
+        end
         table.sort(names, util.bytewise_less)
         return names
+    end
+
+    -- The archives a finalized emit-only context's program links, as
+    -- `{ name, archive_sha256 }` in link order: the providers it selected, the
+    -- providers their modules import (transitively) and the SDK provider,
+    -- dependents before their dependencies (`perf.dependency_order`, ties
+    -- bytewise by name). This is not the handle's sorted identity list.
+    function driver.browser_link_providers(context)
+        local semantic = context.browser_semantics
+        assert(semantic and context.emit_c_only, "browser_link_providers requires an emit-only browser context")
+        local reached, pending = { [semantic.providers[1]] = true }, { semantic.providers[1] }
+        for _, provider in ipairs(context.selected_static_providers or {}) do
+            local record = assert(semantic.by_file[provider.archive], "selected provider is not the handle's")
+            if not reached[record] then reached[record], pending[#pending + 1] = true, record end
+        end
+        local imports = {}
+        while #pending > 0 do
+            local record = table.remove(pending)
+            imports[record] = {}
+            for _, entry in pairs(record.entries) do
+                for _, name in ipairs(entry.imports or {}) do
+                    local owner = semantic.by_relative[semantic.owner[name]]
+                    if owner and owner ~= record then
+                        imports[record][owner] = true
+                        if not reached[owner] then reached[owner], pending[#pending + 1] = true, owner end
+                    end
+                end
+            end
+        end
+        local records = {}
+        for record in pairs(reached) do records[#records + 1] = record end
+        table.sort(records, function(left, right) return util.bytewise_less(left.name, right.name) end)
+        local index_of, edges = {}, {}
+        for index, record in ipairs(records) do index_of[record], edges[index] = index, {} end
+        for index, record in ipairs(records) do
+            for owner in pairs(imports[record]) do edges[index][index_of[owner]] = true end
+        end
+        local result = {}
+        for _, index in ipairs(perf.dependency_order(#records, edges)) do
+            result[#result + 1] = { name = records[index].name, archive_sha256 = records[index].archive_sha256 }
+        end
+        return result
     end
 
     -- `options.catalog` (bytes from driver.browser_analysis_catalog) stands in
     -- for the archive of a published semantic pack that ships only
     -- analysis-target and absent-modules; the archive is then never read.
+    -- `options.providers` lists extra providers as `{ lock = <table>,
+    -- catalog = <bytes> }`; each is verified against its lock before the
+    -- handle exists, and the resolver finds it at `lock.name`.
     function driver.browser_analysis_target(prefix, options)
         options = options or {}
         local strategy = options.io or compiler_io.new_sync()
@@ -1309,6 +1533,9 @@ do
             return nil, "browser analysis requires a nonempty SDK prefix"
         end
         if not root then return nil, root_error end
+        if options.providers ~= nil and (type(options.providers) ~= "table" or getmetatable(options.providers) ~= nil) then
+            return nil, "browser analysis providers must be a list"
+        end
         local paths = driver.installed_paths(root, "browser")
         local directory = paths.titan_bin
         local function read_asset(name, max_bytes)
@@ -1378,19 +1605,69 @@ do
             for name in pairs(reasons) do
                 if provider.entries[name] then error(absent_file .. ": lists provider module " .. name, 0) end
             end
-            local identity = "browser-analysis:sha256:" .. incremental.digest(context, "browser-analysis-target", data)
+            local sdk = {
+                name = "titan.a", provider_file = provider_file, archive_sha256 = data.provider_sha256,
+                entries = provider.entries, key_order = provider.key_order,
+                decoded_layouts = { layouts = {} }, from_catalog = options.catalog ~= nil,
+            }
+            local semantic = {
+                paths = paths, directory = directory, target = data, absent = reasons,
+                validate_types = validate_types,
+                sha256_binary = context.cache_adapter and context.cache_adapter.sha256_binary,
+                provider_target = {
+                    fingerprint_sha256 = incremental.digest(context, "browser-provider-target", data.fingerprint),
+                    release = data.release, build_profile = data.build_profile,
+                },
+                providers = { sdk }, by_file = { [provider_file] = sdk }, by_relative = { ["titan.a"] = sdk },
+                owner = {},
+                -- The SDK provider's fields, for SDK-only callers.
+                provider_file = provider_file, entries = sdk.entries, key_order = sdk.key_order,
+                decoded_layouts = sdk.decoded_layouts, from_catalog = sdk.from_catalog,
+            }
+            for _, name in ipairs(provider.key_order) do semantic.owner[name] = sdk.name end
+            local identities = {}
+            for index, item in ipairs(options.providers or {}) do
+                if type(item) ~= "table" then error("browser provider #" .. index .. " must be a { lock, catalog } table", 0) end
+                local catalog = verify_lock(item.lock, item.catalog, semantic)
+                local name = item.lock.name
+                if semantic.by_relative[name] then error("browser providers name '" .. name .. "' twice", 0) end
+                local file = path.join(directory, name)
+                local extra = catalog_view(catalog, file, validate_types)
+                check_provider_modules(name, staticmetadata.valid_relative_archive(name), extra, reasons)
+                for _, module in ipairs(extra.key_order) do
+                    local owner = semantic.owner[module]
+                    if owner then error(duplicate_module(module, name, owner), 0) end
+                    semantic.owner[module] = name
+                end
+                local record = {
+                    name = name, provider_file = file, catalog_sha256 = item.lock.catalog_sha256,
+                    archive_sha256 = item.lock.archive_sha256, entries = extra.entries, key_order = extra.key_order,
+                    decoded_layouts = { layouts = {} }, from_catalog = true,
+                }
+                semantic.providers[#semantic.providers + 1] = record
+                semantic.by_file[file], semantic.by_relative[name] = record, record
+                identities[#identities + 1] = { name = name, catalog_sha256 = record.catalog_sha256,
+                    archive_sha256 = record.archive_sha256 }
+            end
+            -- The identity of an SDK-only handle is unchanged; extra providers
+            -- join it as a set, sorted by name.
+            local identity
+            if #identities == 0 then
+                identity = "browser-analysis:sha256:" .. incremental.digest(context, "browser-analysis-target", data)
+            else
+                table.sort(identities, function(left, right) return util.bytewise_less(left.name, right.name) end)
+                identity = "browser-analysis:sha256:" .. incremental.digest(context, "browser-analysis-target",
+                    { sdk = data, providers = identities })
+            end
+            semantic.identity = identity
+            semantic.cache_owner = identity .. ":" .. root .. ":" .. provider_file
             local view = { identity = identity, directory = directory, provider_file = provider_file }
             local handle = setmetatable({}, {
                 __index = view,
                 __newindex = function() error("browser analysis target is immutable", 2) end,
                 __metatable = false,
             })
-            accepted[handle] = {
-                identity = identity, provider_file = provider_file, paths = paths, target = data,
-                cache_owner = identity .. ":" .. root .. ":" .. provider_file,
-                entries = provider.entries, key_order = provider.key_order, absent = reasons,
-                from_catalog = options.catalog ~= nil, decoded_layouts = { layouts = {} },
-            }
+            accepted[handle] = semantic
             return handle
         end)
         if ok then return result end
@@ -2265,11 +2542,13 @@ function driver.completion_binary_catalog(context)
     driver.assert_target_context(context)
     local result = {}
     local semantic = context.browser_semantics
-    if semantic and not perf.source_overlap(context, semantic) then
-        for name, entry in pairs(semantic.entries) do
-            local docs = entry.decoded_types._documentation
-            result[name] = { serialized = entry.types, kind = "static",
-                filename = semantic.provider_file, documentation = docs and documentation.copy(docs) }
+    for _, record in ipairs(semantic and semantic.providers or {}) do
+        if not perf.source_overlap(context, record) then
+            for name, entry in pairs(record.entries) do
+                local docs = entry.decoded_types._documentation
+                result[name] = { serialized = entry.types, kind = "static",
+                    filename = record.provider_file, documentation = docs and documentation.copy(docs) }
+            end
         end
     end
     -- Finalization selects whole archives, including siblings that ordinary
@@ -3338,6 +3617,7 @@ local portable_c_descriptor_fields = {
         has_fam = true,
         has_const_member = true,
         origin = true,
+        opaque_builtin = true,
     },
     ["Type.CUnion"] = {
         _tag = true, cname = true, tagname = true, typedef = true,
@@ -3352,6 +3632,7 @@ local portable_c_descriptor_fields = {
     ["Type.CField"] = {
         _tag = true, owner = true, name = true, type = true,
         bitfield = true, flexible_array = true,
+        anon_path = true, explicit_signed = true,
     },
 }
 
@@ -4310,6 +4591,14 @@ validate_interface_type = function(typ, context, seen)
         end
         local graph = context and context.kind == "c-pointee"
             and types.CPointer(typ, {}) or typ
+        if typ.opaque_builtin then
+            -- The state-scope builtins are compiler-provided and resolved
+            -- by name, like lua_State: no header origin, no fields.
+            if not types.is_exportable_c_type_graph(graph) then
+                return nil, "state-scope builtin is not valid in this position"
+            end
+            return true
+        end
         if not types.is_exportable_c_type_graph(graph)
            or type(typ.origin) ~= "string" or typ.origin == ""
            or (typ.cname ~= nil and typ.cname ~= typ.tagname
@@ -4774,7 +5063,10 @@ end
 -- Probe one existing container for a logical module. A missing dlsym entry is
 -- a membership absence; an open failure is terminal. Callers decide whether a
 -- clean nonclaim is skippable (ancestor) or an error (exact candidate).
-local function probe_compiled_interface(modname, binf, options)
+-- `read_link_inputs` also reads the exported link stream, which only a
+-- provider's own `.so`/`.a` validation compares: a dynamic consumer gets
+-- the provider's system libraries from the DSO itself.
+local function probe_compiled_interface(modname, binf, options, read_link_inputs)
     if options and options.target == "browser" then
         return "error", "browser providers require static archives"
     end
@@ -4854,7 +5146,7 @@ local function probe_compiled_interface(modname, binf, options)
             "' has invalid metadata for module '" .. modname .. "': " ..
             validation_err
     end
-    local serialized_layouts, layout_inventory, source_requirements, dynamic_providers
+    local serialized_layouts, layout_inventory, source_requirements, dynamic_providers, link_inputs
     if not (options and options.analysis_only) then
         local layoutsname = prefix .. "_layouts"
         local layoutsf, layoutserr = loadlib(binf, layoutsname)
@@ -4897,6 +5189,27 @@ local function probe_compiled_interface(modname, binf, options)
     elseif stage ~= nil and stage ~= "init" then
         return "error", "cannot inspect '" .. symbol .. "' in '" .. binf .. "': " .. tostring(load_error)
     end
+    local link_provider
+    symbol = prefix .. "_link_inputs"
+    fn, load_error, stage = nil, nil, nil
+    if read_link_inputs then fn, load_error, stage = loadlib(binf, symbol) end
+    if fn then
+        local bytes, err = one_metadata_result(fn, "compiled module '" .. symbol .. "'")
+        if not bytes then return "error", err end
+        link_inputs, err = staticmetadata.decode_link_inputs(bytes)
+        if not link_inputs then return "error", binf .. ":" .. symbol .. ": " .. err end
+        local p_symbol = prefix .. "_link_provider"
+        local p_fn, p_err, p_stage = loadlib(binf, p_symbol)
+        if p_fn then
+            local p_bytes, p_res_err = one_metadata_result(p_fn, "compiled module '" .. p_symbol .. "'")
+            if not p_bytes then return "error", p_res_err end
+            link_provider = p_bytes
+        elseif p_stage ~= nil and p_stage ~= "init" then
+            return "error", "cannot inspect '" .. p_symbol .. "' in '" .. binf .. "': " .. tostring(p_err)
+        end
+    elseif stage ~= nil and stage ~= "init" then
+        return "error", "cannot inspect '" .. symbol .. "' in '" .. binf .. "': " .. tostring(load_error)
+    end
     -- Provider-relative binding lives on the module view. Keep it separate
     -- from the shared decoded graph, including when two paths name one inode.
     local module_view = {}
@@ -4909,6 +5222,8 @@ local function probe_compiled_interface(modname, binf, options)
         layout_inventory = layout_inventory,
         source_requirements = source_requirements,
         dynamic_providers = dynamic_providers,
+        link_inputs = link_inputs,
+        link_provider = link_provider,
         type = module_view,
         origin = binf,
     }
@@ -5033,8 +5348,9 @@ function driver.find_relative_carrier(paths, owner, relative, context)
 end
 
 local function inspect_static_provider(context, filename, relative)
-    local semantic = context.browser_semantics
-    if semantic and filename == semantic.provider_file then
+    -- A handle's providers are rehydrated from their catalogs, never read.
+    local semantic = context.browser_semantics and context.browser_semantics.by_file[filename]
+    if semantic then
         local provider = context.provider_cache[filename]
         if provider then return provider end
         provider = { archive = filename, relative_archive = relative, kind = "metadata",
@@ -5075,8 +5391,8 @@ local function inspect_static_provider(context, filename, relative)
     end
 
     local browser, descriptor_error
-    if semantic then
-        browser = semantic.target
+    if context.browser_semantics then
+        browser = context.browser_semantics.target
     else
         browser, descriptor_error = driver.context_target_descriptor(context)
         if descriptor_error then return nil, descriptor_error end
@@ -5138,6 +5454,71 @@ local function inspect_static_provider(context, filename, relative)
         entry.type = modtype
         entry.layout_inventory = entry.decoded_layouts
     end
+    -- A physical provider may come from one invocation (every module shares
+    -- the same exported link stream) or from composing archive-only
+    -- dependencies into a provider pair (whose modules retain their own
+    -- streams). Order modules by dependency (dependents before dependencies)
+    -- and concatenate each distinct consecutive non-empty stream verbatim.
+    -- A framework entry can only ever become a Darwin linker argument.
+    local names = not browser and provider.key_order or {}
+    local any_exports = false
+    for _, name in ipairs(names) do
+        local stream = provider.entries[name].link_inputs
+        if stream and #stream > 0 then
+            any_exports = true
+            for _, input in ipairs(not driver.IS_DARWIN and stream or {}) do
+                if input:sub(1, 2) == "f:" then
+                    local err = "static provider '" .. filename .. "' exports framework '" ..
+                        input:sub(3) .. "' (--export-framework), which only a macOS link can use"
+                    context.provider_cache[filename] = { error = err }
+                    return nil, err
+                end
+            end
+        end
+    end
+    if any_exports then
+        -- Deduplicate modules that share one physical producer (`link_provider`)
+        -- while preserving boundaries between distinct producers whose streams
+        -- happen to spell the same flags (archive rescan semantics).
+        local groups, group_id, module_group, edges = {}, {}, {}, {}
+        for _, name in ipairs(names) do
+            local entry = provider.entries[name]
+            local key = entry.link_provider and ("p:" .. entry.link_provider) or ("m:" .. name)
+            local id = group_id[key]
+            if not id then
+                id = #groups + 1
+                group_id[key] = id
+                groups[id] = { key = key, stream = entry.link_inputs,
+                    encoded = entry.link_inputs and table.concat(entry.link_inputs, "\n") or nil }
+                edges[id] = {}
+            elseif entry.link_provider then
+                local encoded = entry.link_inputs and table.concat(entry.link_inputs, "\n") or nil
+                if encoded ~= groups[id].encoded then
+                    local err = "static provider '" .. filename ..
+                        "' has conflicting exported link inputs for producer '" ..
+                        entry.link_provider .. "'"
+                    context.provider_cache[filename] = { error = err }
+                    return nil, err
+                end
+            end
+            module_group[name] = id
+        end
+        for _, name in ipairs(names) do
+            local from = module_group[name]
+            for _, imported in ipairs(provider.entries[name].imports or {}) do
+                local to = module_group[imported]
+                if to and to ~= from then edges[from][to] = true end
+            end
+        end
+        local combined = {}
+        for _, id in ipairs(perf.dependency_order(#groups, edges)) do
+            local stream = groups[id].stream
+            if stream and #stream > 0 then
+                for _, input in ipairs(stream) do combined[#combined + 1] = input end
+            end
+        end
+        if #combined > 0 then provider.link_inputs = combined end
+    end
     context.provider_cache[filename] = provider
     return provider
 end
@@ -5171,7 +5552,8 @@ function driver.find_static_interface(paths, modname, context)
         for index, relative in ipairs(candidates) do
             if not occupied[relative] then
                 local filename = join_path(absolute_root, relative)
-                local semantic = root_index == 1 and relative == "titan.a" and context.browser_semantics
+                local semantic = root_index == 1 and context.browser_semantics and
+                    context.browser_semantics.by_relative[relative]
                 local attributes, attribute_error
                 if semantic then
                     filename = semantic.provider_file
@@ -5540,6 +5922,8 @@ end
 -- `native` is a record's object metadata or a fresh module's equivalent.
 local function expected_codegen_options(policy, modname, native)
     native = native or {}
+    local link_inputs = not native.has_main and policy.link_inputs or nil
+    local link_provider = link_inputs and #link_inputs > 0 and policy.link_provider or nil
     local coverage
     if policy.coverage then
         coverage = {
@@ -5556,6 +5940,8 @@ local function expected_codegen_options(policy, modname, native)
             policy.test, native.test_functions) > 0,
         coverage = coverage,
         seal_locals = policy.seal_locals == true,
+        link_inputs = link_inputs and #link_inputs > 0 and link_inputs or nil,
+        link_provider = link_provider,
     }
 end
 
@@ -5773,6 +6159,10 @@ function driver.defaultloader(static_deps, options)
         -- Objects without source records link and archive normally, but
         -- only this invocation can restore their modules (from memory).
         source_records = options.source_records ~= false,
+        -- The provider's exported link stream (--export-lib/--export-framework),
+        -- carried by every module this invocation compiles.
+        link_inputs = options.link_inputs,
+        link_provider = options.link_provider,
     }
     -- Planning mode (the build coordinator): each source module is certified
     -- and its imports are followed without parsing or checking it, while
@@ -8404,6 +8794,8 @@ function driver.worker_configuration(context)
             test = policy.test == true,
             coverage = policy.coverage,
             source_records = policy.source_records ~= false,
+            link_inputs = policy.link_inputs and copy_strings(policy.link_inputs) or nil,
+            link_provider = policy.link_provider,
         },
         compiler = compiler,
         uncertified = status == "uncertified" and configuration_error or nil,
@@ -8486,6 +8878,8 @@ function driver.new_worker_context(configuration, io_strategy)
         test = policy.test == true,
         coverage = policy.coverage,
         source_records = policy.source_records ~= false,
+        link_inputs = policy.link_inputs,
+        link_provider = policy.link_provider,
     }
     local options, options_error = incremental_options(context)
     if not options then return fail(options_error) end
@@ -8619,6 +9013,8 @@ function driver.compile_planned_module(context, modname, options)
         output_root = context.output_root,
         c_parts = c_parts,
         split_threshold = policy.split_threshold,
+        link_inputs = policy.link_inputs,
+        link_provider = policy.link_provider,
         on_phase = on_phase and function(phase, name)
             if name == modname then on_phase(phase) end
         end or nil,
@@ -9149,6 +9545,7 @@ function perf.demand_archive_modules(context, plan, requirements)
         end
     end
 
+    local archive_closure = context.strict_static or context.target == "browser"
     local colors, chain = {}, {}
     local missing
     local function visit(name, importer)
@@ -9160,19 +9557,20 @@ function perf.demand_archive_modules(context, plan, requirements)
         local selected = driver.imported[name]
         local owner = owners[name]
         local provider = selected and selected.static_provider or
-            (context.strict_static or owner == importer) and owner
+            (archive_closure or owner == importer) and owner
         if selected and selected.kind ~= "static" then
             if owner then
                 return nil, "static provider '" .. owner.archive ..
                     "' physically contains module '" .. name ..
                     "', which also resolved independently as " .. selected.kind
             end
-            if not context.strict_static or selected.kind ~= "source" then return true end
-        elseif not provider and context.strict_static then
+            if not archive_closure or selected.kind ~= "source" then return true end
+        elseif not provider and archive_closure then
             local _, filename, _, found = driver.find_static_interface(
                 driver.TITAN_BIN_PATH, name, context)
             if not found then
-                missing = missing or ("--static requires an archive (.a) for '" .. name ..
+                local mode = context.target == "browser" and "browser target" or "--static"
+                missing = missing or (mode .. " requires an archive (.a) for '" .. name ..
                     "' imported by " .. table.concat(chain, " -> ") ..
                     (filename and (": " .. filename) or "; shared providers are not used"))
                 return true
@@ -9550,6 +9948,7 @@ function driver.finalize_resolver_context(context)
         end
         local external_owner
         local dynamic_provider
+        local browser_static_provider
         for _, constraint in pairs(keyed) do
             if constraint.binding == "direct-carried" then
                 if direct_provider and
@@ -9560,6 +9959,20 @@ function driver.finalize_resolver_context(context)
                         tostring(constraint.provider) .. "'"
                 end
                 direct_provider = constraint.provider
+            elseif context.target == "browser" and
+                   constraint.binding == "dynamic-global" and
+                   constraint.resolved_kind == "static" and
+                   constraint.resolved_provider ~= nil then
+                local expected = direct_provider or browser_static_provider
+                if expected and expected ~= constraint.resolved_provider then
+                    errors[#errors + 1] = "logical owner '" .. owner ..
+                        "' is carried directly by conflicting static providers '" ..
+                        expected .. "' and '" ..
+                        tostring(constraint.resolved_provider) .. "'"
+                else
+                    browser_static_provider = constraint.resolved_provider
+                    external_owner = true
+                end
             elseif constraint.binding == "dynamic-global" and
                    (linked_owner or shared_dynamic_owner or analysis_same_dynamic or
                     shares_carried_dynamic(constraint) or
@@ -9608,9 +10021,11 @@ function driver.finalize_resolver_context(context)
             end
         end
         if (dynamic_provider or external_owner) and not direct_provider and
-                not source_names[owner] and not (check_only_sources and check_only_sources[owner]) then
+                not browser_static_provider and not source_names[owner] and
+                not (check_only_sources and check_only_sources[owner]) then
             native_bindings[owner] = "global"
-        elseif direct_provider then
+        elseif direct_provider or browser_static_provider then
+            native_static_names[owner] = true
             native_bindings[owner] = "direct"
         end
     end
@@ -10315,6 +10730,145 @@ function driver.standalone_native_link_inputs(
     return args
 end
 
+-- The link order of `count` providers numbered in their tie-break order, given
+-- `edges[from][to]` for "provider `from` imports a module of `to`":
+-- dependents before their dependencies. Acyclic module imports can still
+-- make two multi-module providers depend on each other; the providers of one
+-- such cycle form a single unit and keep their numbered order inside it.
+-- Ties between independent units are broken by their least number.
+function perf.dependency_order(count, edges)
+    -- Tarjan's strongly connected components over the provider graph.
+    local counter, stack, on_stack = 0, {}, {}
+    local discovered, lowest, component, components = {}, {}, {}, {}
+    local function visit(node)
+        counter = counter + 1
+        discovered[node], lowest[node] = counter, counter
+        stack[#stack + 1], on_stack[node] = node, true
+        for target = 1, count do
+            if edges[node][target] then
+                if not discovered[target] then
+                    visit(target)
+                    lowest[node] = math.min(lowest[node], lowest[target])
+                elseif on_stack[target] then
+                    lowest[node] = math.min(lowest[node], discovered[target])
+                end
+            end
+        end
+        if lowest[node] == discovered[node] then
+            local members = {}
+            repeat
+                local member = table.remove(stack)
+                on_stack[member] = nil
+                component[member] = #components + 1
+                members[#members + 1] = member
+            until member == node
+            table.sort(members)
+            components[#components + 1] = members
+        end
+    end
+    for node = 1, count do
+        if not discovered[node] then visit(node) end
+    end
+    local dependents, dependencies = {}, {}
+    for id = 1, #components do dependents[id], dependencies[id] = 0, {} end
+    for from = 1, count do
+        for to in pairs(edges[from]) do
+            local source, target = component[from], component[to]
+            if source ~= target and not dependencies[source][target] then
+                dependencies[source][target] = true
+                dependents[target] = dependents[target] + 1
+            end
+        end
+    end
+    local order, emitted = {}, {}
+    for _ = 1, #components do
+        local selected
+        for id, members in ipairs(components) do
+            if not emitted[id] and dependents[id] == 0 and
+               (not selected or members[1] < components[selected][1]) then
+                selected = id
+            end
+        end
+        emitted[selected] = true
+        for target in pairs(dependencies[selected]) do
+            dependents[target] = dependents[target] - 1
+        end
+        for _, index in ipairs(components[selected]) do order[#order + 1] = index end
+    end
+    return order
+end
+
+-- The exported link streams (`link_inputs`) of the physical static providers
+-- selected for one program or test link, as linker arguments. Each
+-- provider's stream is emitted once and verbatim, in `perf.dependency_order`
+-- (ties bytewise by archive path), with no cross-provider deduplication. The
+-- archives of a physical-provider cycle are themselves grouped (or
+-- continually searched on Darwin) by `standalone_native_link_inputs`.
+-- Implementation notes: doc/implementation/static-compiled-modules.md#native-composition
+function driver.provider_link_plan(context)
+    local providers = context and context.selected_static_providers or {}
+    local plan = context and context.provider_link_plan
+    if plan and plan.providers == providers then return plan end
+    plan = { providers = providers, flags = {}, exports = {} }
+    if not context then return plan end
+    context.provider_link_plan = plan
+    if context.target == "browser" or platform.windows then return plan end
+    -- `providers` is sorted bytewise by archive path, so index order is the
+    -- deterministic tie-break.
+    local any_exports = false
+    for _, provider in ipairs(providers) do
+        if provider.link_inputs and #provider.link_inputs > 0 then
+            any_exports = true
+            break
+        end
+    end
+    if any_exports then
+        local index_of, edges = {}, {}
+        for index, provider in ipairs(providers) do
+            index_of[provider.archive], edges[index] = index, {}
+        end
+        local modules = context.selected_static_modules or {}
+        for name, mod in pairs(modules) do
+            local from = index_of[mod.static_archive]
+            local entry = from and providers[from].entries[name]
+            for _, imported in ipairs(entry and entry.imports or {}) do
+                local dependency = modules[imported]
+                local to = dependency and index_of[dependency.static_archive]
+                if to and to ~= from then edges[from][to] = true end
+            end
+        end
+        for _, index in ipairs(perf.dependency_order(#providers, edges)) do
+            local provider = providers[index]
+            if provider.link_inputs then
+                append_argv(plan.flags, staticmetadata.link_input_arguments(provider.link_inputs))
+                plan.exports[#plan.exports + 1] = {
+                    archive = provider.archive, link_inputs = provider.link_inputs,
+                }
+            end
+        end
+    end
+    return plan
+end
+
+function driver.provider_link_flags(context)
+    return driver.provider_link_plan(context).flags
+end
+
+-- A failed link cannot say which input a provider asked for: name every
+-- provider-exported library and framework that was on the command line.
+function driver.provider_link_note(context)
+    local lines = {}
+    for _, export in ipairs(driver.provider_link_plan(context).exports) do
+        for _, input in ipairs(export.link_inputs) do
+            local framework = input:sub(1, 2) == "f:"
+            lines[#lines + 1] = string.format("note: %s%s is required by provider '%s' (%s %s)",
+                framework and "-framework " or "-l", input:sub(3), export.archive,
+                framework and "--export-framework" or "--export-lib", input:sub(3))
+        end
+    end
+    return #lines > 0 and table.concat(lines, "\n") or nil
+end
+
 local function archive_input_path(archive)
     if type(archive) == "table" then
         return archive.path or archive.archive or archive.filename
@@ -10844,6 +11398,16 @@ function perf.generate_module_code(context, modname, ast, static_deps, options, 
             end
         end
     end
+    -- Every non-main native module of the invocation carries the provider's
+    -- exported link stream.
+    local link_inputs, link_provider
+    if context and not context.analysis_only and context.target ~= "browser" and
+            not checker.has_main(ast) then
+        local policy = context.codegen_policy or {}
+        link_inputs = policy.link_inputs
+        if link_inputs and #link_inputs == 0 then link_inputs = nil end
+        link_provider = link_inputs and policy.link_provider or nil
+    end
     local generated = coder.generate(
         modname, ast, static_deps, driver.TITAN_ABI_VERSION,
         driver.EMIT_LINE_DIRECTIVES, {
@@ -10852,6 +11416,8 @@ function perf.generate_module_code(context, modname, ast, static_deps, options, 
             check_only_binaries = context and context.check_only_binaries,
             source_requirements = requirements,
             dynamic_providers = dynamic_providers,
+            link_inputs = link_inputs,
+            link_provider = link_provider,
             nominal_layouts = imported_layouts,
             application_nominal_layouts = context and context.application_nominal_layouts,
             coverage = options.coverage == true,
@@ -10863,7 +11429,7 @@ function perf.generate_module_code(context, modname, ast, static_deps, options, 
             foreign_header_plan = options.foreign_header_plan,
             seal_locals = options.seal_locals == true,
         })
-    return generated, requirements, dynamic_providers
+    return generated, requirements, dynamic_providers, link_inputs, link_provider
 end
 
 local function prepare_compile(
@@ -10927,7 +11493,7 @@ local function prepare_compile(
             if not valid then return nil, err end
         end
     end
-    local generated, requirements, dynamic_providers = perf.generate_module_code(
+    local generated, requirements, dynamic_providers, link_inputs, link_provider = perf.generate_module_code(
         context, modname, ast, static_deps, {
             nominal_layouts = options and options.nominal_layouts,
             coverage = options and options.coverage == true,
@@ -11050,6 +11616,8 @@ local function prepare_compile(
                             enabled = options.coverage == true,
                             backend = options.coverage_backend,
                         } or nil,
+                        link_inputs = link_inputs,
+                        link_provider = link_provider,
                     },
                     plan = resolver_plan(context, static_deps),
                     binary_usage = ast._binary_usage,
@@ -12069,7 +12637,7 @@ end
 function driver.windows_launcher_manifest()
     return [[<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity name="Titan.Launcher" version="0.6.4.0" processorArchitecture="amd64" type="win32"/>
+  <assemblyIdentity name="Titan.Launcher" version="0.6.5.0" processorArchitecture="amd64" type="win32"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security><requestedPrivileges>
       <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
@@ -13408,6 +13976,11 @@ function driver.compare_archive_entries(actual, expected, subject)
         if carriers[1] ~= carriers[2] then
             return nil, subject .. " dynamic providers for module '" .. name .. "' differ"
         end
+        if table.concat(found.link_inputs or {}, "\n") ~=
+           table.concat(wanted.link_inputs or {}, "\n")
+           or found.link_provider ~= wanted.link_provider then
+            return nil, subject .. " exported link inputs for module '" .. name .. "' differ"
+        end
         if found.payload and wanted.payload and
            found.payload ~= wanted.payload then
             return nil, subject .. " canonical payload for module '" ..
@@ -13483,6 +14056,12 @@ function driver.validate_browser_provider(archive, expected_entries, generated_o
         if archive.entries[name].dynamic_providers ~= nil then
             return nil, string.format(
                 "%s: browser provider module %q records native dynamic providers",
+                primary and primary.origin or archive.origin, name)
+        end
+        -- A browser image has no system libraries or frameworks to link.
+        if archive.entries[name].link_inputs ~= nil or archive.entries[name].link_provider ~= nil then
+            return nil, string.format(
+                "%s: browser provider module %q records native link inputs",
                 primary and primary.origin or archive.origin, name)
         end
     end
@@ -13960,10 +14539,11 @@ end
 -- policy. Callers validate its complete protocol set with
 -- validate_library_image and remove it after use.
 function driver.compile_archive_validation_image(
-        output, archive, link, verbose, extra_objects, module_names)
+        output, archive, link, verbose, extra_objects, module_names,
+        provider_flags)
     return driver.compile_library_output(
         output, {}, link, verbose, extra_objects, { archive }, nil, nil,
-        module_names)
+        module_names, provider_flags)
 end
 
 -- PE exports need the public raw declarations even when a fresh publication
@@ -14005,7 +14585,7 @@ do
 local function prepare_library_link(soname, libnames, link, verbose,
                                     extra_objects, static_archives,
                                     ordered_payload, install_name,
-                                    module_names, dsymutil)
+                                    module_names, dsymutil, provider_flags)
     if platform.windows and (not module_names or #module_names == 0) then
         return nil, "Windows DLL linking requires its logical module inventory"
     end
@@ -14079,6 +14659,7 @@ local function prepare_library_link(soname, libnames, link, verbose,
         end
     end
     append_argv(args, driver.link_extra_flags())
+    append_argv(args, provider_flags or {})
     return {
         argv = args,
         soname = soname,
@@ -14106,10 +14687,10 @@ end
 function driver.compile_library_output(soname, libnames, link, verbose,
                                        extra_objects, static_archives,
                                        ordered_payload, install_name,
-                                       module_names)
+                                       module_names, provider_flags)
     local prepared, err = prepare_library_link(soname, libnames, link,
         verbose, extra_objects, static_archives, ordered_payload,
-        install_name, module_names)
+        install_name, module_names, nil, provider_flags)
     if not prepared then return nil, err end
     return finish_library_link(prepared, verbose,
         driver.run_link_command(prepared.argv, verbose, prepared.soname))
@@ -14243,15 +14824,23 @@ function driver.link_provider_pair(request)
         -- One native slot keeps the historical fully serial order.
         local overlap = slots.limit > 1
 
+        local provider_flags = driver.provider_link_flags(request.context)
+        local provider_note = driver.provider_link_note(request.context)
+        local function provider_link_failure(kind, term, code)
+            local message = link_failure(kind, provider, term, code)
+            return provider_note and (message .. "\n" .. provider_note) or message
+        end
+
         local dso_link, dso_err = prepare_library_link(dso, request.libnames,
             request.link, verbose, nil, request.static_archives,
-            request.ordered_payload, request.public_dso, module_names, request.dsymutil)
+            request.ordered_payload, request.public_dso, module_names,
+            request.dsymutil, provider_flags)
         -- The final-link certificate's linker dependency report belongs to
         -- the public DSO link only, never to the archive validation image.
         if dso_link then append_argv(dso_link.argv, request.final_link_flags) end
         local launched = dso_link
         if dso_link then launched, dso_err = launch_now(1, dso_link, verbose) end
-        if not launched then return link_failure("library", provider, dso_err) end
+        if not launched then return provider_link_failure("library", dso_err) end
 
         local archive_err
         local function build_archive()
@@ -14267,10 +14856,10 @@ function driver.link_provider_pair(request)
         local function prepare_image()
             image_link, image_err = prepare_library_link(
                 image, {}, request.link, verbose, nil, { archive },
-                nil, nil, module_names, request.dsymutil)
+                nil, nil, module_names, request.dsymutil, provider_flags)
             if not image_link then
-                image_err = link_failure(
-                    "archive validation image", provider, image_err)
+                image_err = provider_link_failure(
+                    "archive validation image", image_err)
             end
             return image_link
         end
@@ -14309,7 +14898,7 @@ function driver.link_provider_pair(request)
         if not waited then return wait_err end
         local linked, term, code = finish(1)
         check_interrupt()
-        if not linked then return link_failure("library", provider, term, code) end
+        if not linked then return provider_link_failure("library", term, code) end
         if not overlap then build_archive() end
         if not archive_result then
             return "failed to build static provider '" .. provider .. "': " ..
@@ -14346,7 +14935,7 @@ function driver.link_provider_pair(request)
         linked, term, code = finish(2)
         check_interrupt()
         if not linked then
-            return link_failure("archive validation image", provider, term, code)
+            return provider_link_failure("archive validation image", term, code)
         end
         valid, validation_err = validate_image(
             image, "archive-backed provider for '" .. provider .. "'")
@@ -14442,7 +15031,7 @@ function driver.library_interface_entries(filename, module_names)
     local entries = {}
     for _, modname in ipairs(module_names) do
         local status, value, metadata =
-            probe_compiled_interface(modname, filename)
+            probe_compiled_interface(modname, filename, nil, true)
         if status ~= "valid" then
             if status == "nonclaim" then
                 return nil, "linked container '" .. filename ..
@@ -14517,11 +15106,13 @@ function driver.validate_library_image_fresh(
             local entry = assert(expected_entries[modname])
             expected[#expected + 1] = string.format(
                 "[%q] = { abi = %q, types = %q, layouts = %q, source_requirements = %q, " ..
-                    "dynamic_providers = %q }",
+                    "dynamic_providers = %q, link_inputs = %q, link_provider = %q }",
                 modname, entry.abi, entry.types, entry.layouts,
                 entry.source_requirements and table.concat(entry.source_requirements, "\n"),
                 entry.dynamic_providers and assert(
-                    staticmetadata.encode_dynamic_providers(modname, entry.dynamic_providers)))
+                    staticmetadata.encode_dynamic_providers(modname, entry.dynamic_providers)),
+                entry.link_inputs and assert(staticmetadata.encode_link_inputs(entry.link_inputs)),
+                entry.link_provider)
         end
     end
     -- A source-rock build can select its private native support bootstrap.
@@ -14565,7 +15156,8 @@ for name, entry in pairs(expected) do
                 tostring(value or value_error))
         end
     end
-    for _, field in ipairs({ "abi", "types", "layouts", "source_requirements", "dynamic_providers" }) do
+    for _, field in ipairs({ "abi", "types", "layouts", "source_requirements", "dynamic_providers",
+            "link_inputs", "link_provider" }) do
         local symbol = prefix .. "_" .. field
         local fn, load_error, stage = support._loadlib(image, symbol)
         if fn then
@@ -14576,7 +15168,8 @@ for name, entry in pairs(expected) do
             if values.n ~= 2 or values[2] ~= entry[field] then
                 finish(false, symbol .. " does not match embedded metadata")
             end
-        elseif (field ~= "source_requirements" and field ~= "dynamic_providers") or
+        elseif (field ~= "source_requirements" and field ~= "dynamic_providers" and
+                field ~= "link_inputs" and field ~= "link_provider") or
                 entry[field] ~= nil or stage ~= "init" then
             finish(false, "cannot resolve " .. symbol .. ": " .. tostring(load_error))
         end
@@ -15263,7 +15856,7 @@ function perf.plan_source_obligations(context, plan, link_kind, native)
                 end
             end
         end
-        if link_kind and native then
+        if link_kind and (native or context.target == "browser") then
             local ok, err
             ok, err, missing = perf.demand_archive_modules(context, plan, requirements)
             if not ok then return nil, err end
@@ -15328,7 +15921,7 @@ function perf.plan_source_obligations(context, plan, link_kind, native)
             local ok, err = visit(import.name)
             if not ok then return nil, err end
         end
-        if context.strict_static and module.kind == "static" then
+        if (context.strict_static or context.target == "browser") and module.kind == "static" then
             local provider = driver.imported[name].static_provider
             for _, dependency in ipairs(provider.entries[name].imports or {}) do
                 local ok, err = visit(dependency)
@@ -15857,8 +16450,76 @@ function driver.publish_provider_bundle(
             if not parsed then return nil, parse_error end
             valid, err = driver.validate_browser_provider(parsed.archive)
             if not valid then return nil, err end
+            local probe_archives = { staged_archive }
+            local seen_archives = { [absolute_filename(staged_archive)] = true }
+            local known_entries = {}
+            for name, entry in pairs(parsed.archive.entries) do known_entries[name] = entry end
+            local initial_archives = options.static_archives
+            if not initial_archives and options.context.selected_static_providers then
+                initial_archives = {}
+                for _, provider in ipairs(options.context.selected_static_providers) do
+                    initial_archives[#initial_archives + 1] = provider.archive
+                end
+            end
+            for _, archive in ipairs(initial_archives or {}) do
+                local key = absolute_filename(archive)
+                if not seen_archives[key] then
+                    local dep_parsed, dep_err = parsed_archive_input(archive, descriptor.fingerprint)
+                    if not dep_parsed then return nil, dep_err end
+                    valid, err = driver.validate_browser_provider(dep_parsed.archive)
+                    if not valid then return nil, err end
+                    seen_archives[key] = true
+                    probe_archives[#probe_archives + 1] = archive
+                    for name, entry in pairs(dep_parsed.archive.entries) do
+                        if not known_entries[name] then known_entries[name] = entry end
+                    end
+                end
+            end
+            local visited, queue, head = {}, {}, 1
+            for _, name in ipairs(parsed.archive.key_order) do
+                visited[name] = true
+                queue[#queue + 1] = { name = name, entry = parsed.archive.entries[name] }
+            end
+            while head <= #queue do
+                local item = queue[head]
+                head = head + 1
+                local entry = item.entry
+                if entry then
+                    local req_set
+                    if entry.source_requirements then
+                        req_set = {}
+                        for _, req in ipairs(entry.source_requirements) do req_set[req] = true end
+                    end
+                    for _, dep in ipairs(entry.imports or {}) do
+                        if not visited[dep] and not (req_set and req_set[dep]) then
+                            visited[dep] = true
+                            local dep_entry = known_entries[dep]
+                            if not dep_entry then
+                                local _, filename, _, found = driver.find_static_interface(
+                                    driver.TITAN_BIN_PATH, dep, options.context)
+                                if found then
+                                    local key = absolute_filename(found.archive)
+                                    if not seen_archives[key] then
+                                        seen_archives[key] = true
+                                        probe_archives[#probe_archives + 1] = found.archive
+                                        for k, v in pairs(found.entries) do
+                                            if not known_entries[k] then known_entries[k] = v end
+                                        end
+                                    end
+                                    dep_entry = found.entries[dep]
+                                elseif filename then
+                                    return nil, filename
+                                end
+                            end
+                            if dep_entry then
+                                queue[#queue + 1] = { name = dep, entry = dep_entry }
+                            end
+                        end
+                    end
+                end
+            end
             valid, err = driver.run_standalone_archive_probe(parsed.archive.entries,
-                parsed.archive.key_order, {}, { staged_archive }, nil, options.verbose, nil,
+                parsed.archive.key_order, {}, probe_archives, nil, options.verbose, nil,
                 { context = options.context })
             if not valid then return nil, err end
         end
@@ -16073,6 +16734,19 @@ static const unsigned char expected_carriers_%d[] = %s;
     if (length != %d || memcmp(value, expected_carriers_%d, length) != 0) return 30;
 ]], prefix, #bytes, index)
         end
+        if entry.link_inputs then
+            local bytes = assert(staticmetadata.encode_link_inputs(entry.link_inputs))
+            declarations[#declarations + 1] = string.format([[
+extern int %s_link_inputs(lua_State *L);
+static const unsigned char expected_link_inputs_%d[] = %s;
+]], prefix, index, assert(staticmetadata.c_initializer(bytes)))
+            checks[#checks + 1] = string.format([[
+    lua_settop(L, 0);
+    if (%s_link_inputs(L) != 1 || lua_type(L, -1) != LUA_TSTRING) return 31;
+    value = lua_tolstring(L, -1, &length);
+    if (length != %d || memcmp(value, expected_link_inputs_%d, length) != 0) return 32;
+]], prefix, #bytes, index)
+        end
     end
     if browser then
         local worker = [[
@@ -16239,6 +16913,7 @@ function driver.run_standalone_archive_probe(
             table.insert(args, "-l" .. lib)
         end
     end
+    append_argv(args, driver.provider_link_flags(options.context))
     append_argv(args, driver.link_extra_flags())
     local linked, link_term, link_code = driver.run_link_command(args, verbose, executable)
     if not linked then
@@ -16774,6 +17449,9 @@ function driver.compile_program(modname, libnames, link, verbose, extra_objects,
             table.insert(args, "-l" .. lib)
         end
     end
+    -- Exported provider streams follow the archives and the runtime and
+    -- precede the user's own flags.
+    append_argv(args, driver.provider_link_flags(options.context))
     append_argv(args, driver.link_extra_flags())
     -- The final-link certificate's linker dependency report, final image only.
     append_argv(args, options.final_link_flags)

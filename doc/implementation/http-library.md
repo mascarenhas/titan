@@ -103,19 +103,20 @@ llhttp invokes callbacks synchronously inside `llhttp_execute` and
 `parser.native.titan` defines the exact restricted source foreign entries and follows
 the same callback-owner protocol without introducing an asynchronous boundary.
 
-The Titan `Parser` record embeds its `llhttp_t` and `llhttp_settings_t` in
-its own native payload (`new_parser`). Construction precedes settings/llhttp initialization,
-so native self-pointers target the final stored objects. Its fields also hold the Lua state active for
-the current synchronous parse and one exact Titan closure for each registered
-llhttp callback: URL, status, header field, header value, header-value complete,
-headers complete, body, and message complete. `llhttp_t.data` points back to
-that Parser owner. Each correspondingly named source callback recovers the
-owner and uses `ffi.titan_record_field` to read its active Lua state and
-callback without assuming UV indices. It extracts the closure's module and native
-entry, invokes that exact generated Titan signature, and restores the previous
-stack top. The synchronous caller and ordinary callback keep the Parser traced
-through the invocation.
-
+The Titan `Parser` record embeds its `llhttp_t` and `llhttp_settings_t` in its
+own native payload (`new_parser`). Construction precedes settings/llhttp
+initialization, so native self-pointers target the final stored objects. Its
+native fields hold `active_token: foreign titan_scope_token`, populated from a
+published `titan_scope` (`in scope do ... end`) for the duration of each
+synchronous `llhttp_execute` or `llhttp_finish` call. `llhttp_t.data` points
+back to that `Parser` owner. Each of the eight restricted `foreign function`
+callbacks (URL, status, header field, header value, header-value complete,
+headers complete, body, and message complete) reads `active_token` from the
+`Parser` owner and adopts the publishing state with
+`in token do ... catch ... else ... end`
+([State scopes](foreign-functions.md#state-scopes))—replacing the former
+`lmacro_clCvalue`/`upvalue[2]` trampolines—then calls the ordinary Titan
+callback logic directly while the synchronous caller keeps the `Parser` traced.
 The foreign-function boundary allocates no parser, event descriptor, arena, or
 copied byte storage. It has no execute, finish, reset, getter, event-accessor, pause-policy,
 or error-policy wrapper. There are no non-callback trampolines; Titan calls the
@@ -136,9 +137,8 @@ collect. The immutable input string is `execute_input`'s parameter, so its
 caller's argument roots it for the entire execute, callback, consumed-suffix,
 and event-drain interval, and the function pushes nothing to root it. The
 span pointers remain valid only during their individual synchronous callbacks,
-and no callback retains one. Both execute and finish first reserve Lua stack
-space for the source foreign entry's temporary owner root and the generated
-callback frame.
+and no callback retains one. State-scope adoption manages the pooled callback
+thread and stack reserve automatically for both execute and finish.
 
 ## Pausing and streaming ownership
 

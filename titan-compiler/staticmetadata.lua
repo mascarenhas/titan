@@ -225,6 +225,22 @@ function staticmetadata.valid_relative_provider(value)
     return portable_dotted_components((stem:gsub("/", "."))) ~= false
 end
 
+-- An extra browser provider's archive name, as the resolver looks for it: a
+-- relative `/`-spelled module prefix plus `.a` (`cui.a`, `pkg/sub.a`) whose
+-- dotted stem is a valid module name outside the SDK's `titan` namespace.
+-- Returns the dotted logical prefix. Dynamic carriers keep their own
+-- predicate, `valid_relative_provider`.
+function staticmetadata.valid_relative_archive(value)
+    if type(value) ~= "string" then return false end
+    local stem = value:match("^(.+)%.a$")
+    if not stem or stem:find(".", 1, true) then return false end
+    local prefix = stem:gsub("/", ".")
+    if not valid_module_name(prefix) or prefix == "titan" or prefix:sub(1, 6) == "titan." then
+        return false
+    end
+    return prefix
+end
+
 local function validate_dynamic_providers(modname, providers)
     if type(providers) ~= "table" or getmetatable(providers) ~= nil then
         return nil, "metadata dynamic_providers must be a plain table"
@@ -284,9 +300,92 @@ local function render_dynamic_providers(modname, providers)
     return table.concat(lines)
 end
 
+-- A provider's exported link stream: the system libraries (`l:NAME`) and
+-- Darwin frameworks (`f:NAME`) a static consumer must link after it. Order
+-- and repetition are meaningful to a linker and are kept exactly. A name can
+-- only ever become `-lNAME` or `-framework NAME`.
+staticmetadata.MAX_LINK_INPUTS = 64
+staticmetadata.MAX_LINK_INPUT_NAME = 64
+
+function staticmetadata.valid_link_input(entry)
+    if type(entry) ~= "string" then return false end
+    local kind, name = entry:match("^([lf]):(.+)$")
+    if not kind or #name > staticmetadata.MAX_LINK_INPUT_NAME then return false end
+    return name:match(kind == "l" and "^[A-Za-z0-9_][A-Za-z0-9_.+-]*$"
+        or "^[A-Za-z0-9_][A-Za-z0-9_.-]*$") ~= nil
+end
+
+local function validate_link_inputs(inputs)
+    if type(inputs) ~= "table" or getmetatable(inputs) ~= nil then
+        return nil, "metadata link_inputs must be a plain array"
+    end
+    local count, last = 0, 0
+    for key in next, inputs do
+        if math.type(key) ~= "integer" or key < 1 then
+            return nil, "metadata link_inputs must be a dense array"
+        end
+        count, last = count + 1, math.max(last, key)
+    end
+    if last ~= count then return nil, "metadata link_inputs must be a dense array" end
+    if count == 0 then return nil, "metadata link_inputs must be omitted when empty" end
+    if count > staticmetadata.MAX_LINK_INPUTS then
+        return nil, "metadata link_inputs has more than " ..
+            tostring(staticmetadata.MAX_LINK_INPUTS) .. " entries"
+    end
+    for _, entry in ipairs(inputs) do
+        if not staticmetadata.valid_link_input(entry) then
+            return nil, "invalid link input in link_inputs: " .. diagnostic_value(entry)
+        end
+    end
+    return true
+end
+
+-- One entry per line, in stream order.
+function staticmetadata.encode_link_inputs(inputs)
+    local valid, err = validate_link_inputs(inputs)
+    if not valid then return nil, err end
+    return table.concat(inputs, "\n")
+end
+
+function staticmetadata.decode_link_inputs(bytes)
+    local malformed = "link_inputs metadata must be a nonempty canonical link input list"
+    if type(bytes) ~= "string" then return nil, malformed end
+    local inputs = {}
+    for entry in bytes:gmatch("[^\n]+") do inputs[#inputs + 1] = entry end
+    local encoded, err = staticmetadata.encode_link_inputs(inputs)
+    if not encoded then return nil, #inputs == 0 and malformed or err end
+    if encoded ~= bytes then return nil, malformed end
+    return inputs
+end
+
+-- The linker arguments of a validated stream, in order.
+function staticmetadata.link_input_arguments(inputs)
+    local argv = {}
+    for _, entry in ipairs(inputs) do
+        if entry:sub(1, 2) == "l:" then
+            argv[#argv + 1] = "-l" .. entry:sub(3)
+        else
+            argv[#argv + 1] = "-framework"
+            argv[#argv + 1] = entry:sub(3)
+        end
+    end
+    return argv
+end
+
+local function render_link_inputs(inputs)
+    local valid, err = validate_link_inputs(inputs)
+    if not valid then return nil, err end
+    local lines = { "        link_inputs = {\n" }
+    for _, entry in ipairs(inputs) do
+        lines[#lines + 1] = "            " .. format("%q", entry) .. ",\n"
+    end
+    lines[#lines + 1] = "        },\n"
+    return table.concat(lines)
+end
+
 -- Implementation notes: doc/implementation/static-compiled-modules.md#canonical-payload
 function staticmetadata.render(modname, abi, serialized_types, serialized_layouts, imports, requirements,
-                               dynamic_providers)
+                               dynamic_providers, link_inputs, link_provider)
     if not valid_module_name(modname) then
         return nil, "invalid logical Titan module name " ..
             diagnostic_value(modname)
@@ -318,6 +417,22 @@ function staticmetadata.render(modname, abi, serialized_types, serialized_layout
         serialized_dynamic_providers, err = render_dynamic_providers(modname, dynamic_providers)
         if not serialized_dynamic_providers then return nil, err end
     end
+    local serialized_link_inputs = ""
+    if link_inputs ~= nil then
+        local err
+        serialized_link_inputs, err = render_link_inputs(link_inputs)
+        if not serialized_link_inputs then return nil, err end
+    end
+    local serialized_link_provider = ""
+    if link_provider ~= nil then
+        if link_inputs == nil then
+            return nil, "metadata link_provider requires link_inputs"
+        end
+        if not valid_module_name(link_provider) then
+            return nil, "invalid metadata link_provider " .. diagnostic_value(link_provider)
+        end
+        serialized_link_provider = "        link_provider = " .. format("%q", link_provider) .. ",\n"
+    end
     return staticmetadata.BANNER ..
         "return {\n" ..
         "    [" .. format("%q", modname) .. "] = {\n" ..
@@ -328,6 +443,8 @@ function staticmetadata.render(modname, abi, serialized_types, serialized_layout
         serialized_imports ..
         serialized_requirements ..
         serialized_dynamic_providers ..
+        serialized_link_inputs ..
+        serialized_link_provider ..
         "    },\n" ..
         "}\n"
 end
@@ -462,7 +579,8 @@ function staticmetadata.validate(payload, origin, options)
 
     for key in next, entry do
         if key ~= "abi" and key ~= "types" and key ~= "layouts" and key ~= "imports"
-           and key ~= "source_requirements" and key ~= "dynamic_providers" then
+           and key ~= "source_requirements" and key ~= "dynamic_providers"
+           and key ~= "link_inputs" and key ~= "link_provider" then
             return payload_error(origin, "metadata entry for " ..
                 format("%q", module_name) .. " has unknown field " ..
                 diagnostic_value(key))
@@ -474,6 +592,8 @@ function staticmetadata.validate(payload, origin, options)
     local imports = rawget(entry, "imports")
     local requirements = rawget(entry, "source_requirements")
     local dynamic_providers = rawget(entry, "dynamic_providers")
+    local link_inputs = rawget(entry, "link_inputs")
+    local link_provider = rawget(entry, "link_provider")
     if type(abi) ~= "string" or type(serialized_types) ~= "string" or
        (serialized_layouts ~= nil and type(serialized_layouts) ~= "string") then
         return payload_error(origin, "metadata entry for " ..
@@ -492,7 +612,7 @@ function staticmetadata.validate(payload, origin, options)
 
     local canonical, render_error =
         staticmetadata.render(module_name, abi, serialized_types, serialized_layouts, imports, requirements,
-            dynamic_providers)
+            dynamic_providers, link_inputs, link_provider)
     if not canonical then
         return payload_error(origin, render_error)
     end
@@ -546,6 +666,8 @@ function staticmetadata.validate(payload, origin, options)
         imports = imports,
         source_requirements = requirements,
         dynamic_providers = dynamic_providers,
+        link_inputs = link_inputs,
+        link_provider = link_provider,
         payload = payload,
         origin = origin,
     }
@@ -2372,8 +2494,9 @@ local function archive_member_origin(origin, record)
         format("%q", record.display_name)
 end
 
-local function parse_archive(bytes, origin, options, context)
-    context = context or {}
+-- Read a regular archive's member records and resolve their GNU, BSD and
+-- short names. Members are not classified here.
+local function read_archive_records(bytes, origin, context)
     local reader = Reader.new(bytes, origin)
     if reader:slice(0, math.min(8, reader.length), "archive magic") ==
        THIN_ARCHIVE_MAGIC then
@@ -2444,8 +2567,6 @@ local function parse_archive(bytes, origin, options, context)
         end
     end
 
-    local members = {}
-    local entries = {}
     for _, record in ipairs(records) do
         local raw_name = record.raw_name
         local display_name
@@ -2497,7 +2618,16 @@ local function parse_archive(bytes, origin, options, context)
         record.bytes =
             reader:slice(object_offset, object_size, "archive object member")
         record.index_kind = index_kind(raw_name, display_name)
+    end
+    return records
+end
 
+local function parse_archive(bytes, origin, options, context)
+    context = context or {}
+    local records = read_archive_records(bytes, origin, context)
+    local members = {}
+    local entries = {}
+    for _, record in ipairs(records) do
         if not record.index_kind then
             local member_origin = archive_member_origin(origin, record)
             local member_target = options.target or
@@ -2545,6 +2675,7 @@ local function parse_archive(bytes, origin, options, context)
         key_order = sorted_keys(entries),
     }
 end
+
 
 local function fat_slice_origin(origin, slice)
     return origin .. ": fat slice #" .. tostring(slice.ordinal) ..
@@ -2748,6 +2879,47 @@ local function parse_fat(bytes, origin, options)
         result.selected_slice = selected
     end
     return result
+end
+
+-- Structurally classify every object member of a regular archive (or universal
+-- Mach-O fat archive) as `{ name, kind }` records in archive order without
+-- requiring a target fingerprint. Symbol indexes and name tables are not
+-- listed. Thin, truncated, and otherwise malformed archives, final non-relocatable
+-- images (such as Wasm modules without a linking section), and truncated object
+-- members fail as they do in scan_bytes.
+function staticmetadata.archive_member_kinds(bytes, origin)
+    origin = public_origin(origin)
+    return guarded(function()
+        if object_magic_kind(bytes) == "fat" then
+            local fat = parse_fat(bytes, origin, {})
+            if fat.kind ~= "fat_archive" then
+                fail(origin, "fat Mach-O container is not a universal archive")
+            end
+            local members = {}
+            for _, slice in ipairs(fat.slices or {}) do
+                for _, record in ipairs((slice.archive and slice.archive.members) or {}) do
+                    members[#members + 1] = {
+                        name = record.display_name,
+                        kind = record.object.format,
+                    }
+                end
+            end
+            return members
+        end
+        local members = {}
+        for _, record in ipairs(read_archive_records(bytes, origin, {})) do
+            if not record.index_kind then
+                local member_origin = archive_member_origin(origin, record)
+                local object = classify_object_internal(
+                    record.bytes, member_origin, nil, {})
+                members[#members + 1] = {
+                    name = record.display_name,
+                    kind = object.format,
+                }
+            end
+        end
+        return members
+    end)
 end
 
 function staticmetadata.select_fat_slice(container, target)

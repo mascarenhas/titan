@@ -2,20 +2,79 @@
 -- its adapter, the semantic catalog, and the link-only SDK the page compiles
 -- user C against. Inputs are this checkout and the installed validation
 -- browser SDK; nothing installed is modified.
+--
+-- With `--provider`, `make playground-provider` instead packages one extra
+-- provider for an existing bundle: it builds the archive itself from the
+-- given sources against the same validation SDK (a trusted isolated build of
+-- every input), and writes the compressed archive, its catalog and its lock.
 -- Implementation notes: doc/implementation/playground-bundle.md
+-- Parse the exact stdout inventory emitted by `titanc --print-c-objects`,
+-- accepting both POSIX (`/…`) and Windows (`C:/…`, `C:\…`, `\\…`) absolute
+-- paths and failing unless the count matches `expected_count` in order.
+local function parse_printed_c_objects(printed, expected_count, provider_name, path_mod)
+    if expected_count == 0 then return {} end
+    local objects = {}
+    for raw in (tostring(printed or "") .. "\n"):gmatch("([^\r\n]*)[\r\n]+") do
+        local line = raw:match("^%s*(.-)%s*$")
+        if line ~= "" then
+            local absolute = (path_mod and path_mod.is_absolute(line))
+                or line:sub(1, 1) == "/"
+                or line:match("^[A-Za-z]:[/\\]") ~= nil
+                or line:sub(1, 2) == "\\\\"
+            if not absolute or not line:match("%.o$") then
+                return nil, "unexpected --print-c-objects output for provider "
+                    .. tostring(provider_name) .. ": '" .. line .. "'"
+            end
+            objects[#objects + 1] = line
+        end
+    end
+    if #objects ~= expected_count then
+        return nil, string.format(
+            "provider %s expected %d --print-c-objects path(s), got %d",
+            tostring(provider_name), expected_count, #objects)
+    end
+    return objects
+end
+local function within(candidate, directory, is_windows)
+    if is_windows == nil then is_windows = package.config:sub(1, 1) == "\\" end
+    if is_windows then
+        local a = candidate:gsub("\\", "/"):gsub("/+$", ""):lower()
+        local b = directory:gsub("\\", "/"):gsub("/+$", ""):lower()
+        return a == b or a:sub(1, #b + 1) == b .. "/"
+    end
+    if directory == "/" then return candidate:sub(1, 1) == "/" end
+    return candidate == directory or candidate:sub(1, #directory + 1) == directory .. "/"
+end
+if select("#", ...) == 0 then
+    return { parse_printed_c_objects = parse_printed_c_objects, within = within }
+end
 local build_dir, out_dir, repository = ...
 assert(build_dir and out_dir and repository, "usage: playground_sdk.lua BUILD_DIR OUT_DIR REPOSITORY " ..
-    "[--runtime-source FILE]... [--lpeglabel-source FILE]... ROOT...")
--- The SDK's runtime and LPegLabel C sources (Make's lists), then the browser
--- standard library roots.
+    "[--runtime-source FILE]... [--lpeglabel-source FILE]... ROOT...\n" ..
+    "       playground_sdk.lua BUILD_DIR OUT_DIR REPOSITORY --provider BUNDLE NAME TREE " ..
+    "[--provider-path DIR]... [--c-source FILE]... ROOT...")
+-- then the browser standard library roots. Provider mode: the bundle, the
+-- archive name, the source tree, dependency provider directories, C sources
+-- and the provider's roots.
 local runtime_sources, lpeglabel_sources, roots = {}, {}, {}
+local provider_request
 do
     local arguments = { select(4, ...) }
     local index = 1
+    if arguments[1] == "--provider" then
+        provider_request = { bundle = arguments[2], name = arguments[3], tree = arguments[4],
+            paths = {}, c_sources = {} }
+        assert(provider_request.bundle and provider_request.name and provider_request.tree,
+            "--provider needs BUNDLE NAME TREE")
+        index = 5
+    end
     while index <= #arguments do
         local argument = arguments[index]
-        if argument == "--runtime-source" or argument == "--lpeglabel-source" then
-            local list = argument == "--runtime-source" and runtime_sources or lpeglabel_sources
+        local list = argument == "--runtime-source" and not provider_request and runtime_sources or
+            argument == "--lpeglabel-source" and not provider_request and lpeglabel_sources or
+            argument == "--c-source" and provider_request and provider_request.c_sources or
+            argument == "--provider-path" and provider_request and provider_request.paths
+        if list then
             list[#list + 1] = assert(arguments[index + 1], argument .. " needs a file")
             index = index + 2
         else
@@ -23,7 +82,8 @@ do
             index = index + 1
         end
     end
-    assert(#runtime_sources > 0 and #lpeglabel_sources > 0 and #roots > 0, "runtime sources and roots are required")
+    assert(#roots > 0 and (provider_request or (#runtime_sources > 0 and #lpeglabel_sources > 0)),
+        "runtime sources and roots are required")
 end
 
 local function getenv(name)
@@ -92,8 +152,8 @@ local function write(filename, bytes)
     if not written then fail("cannot write '" .. filename .. "': " .. tostring(err)) end
 end
 
-local function run(argv, what)
-    local result = strategy:run(argv, { stderr_to_stdout = true })
+local function run(argv, what, options)
+    local result = strategy:run(argv, options or { stderr_to_stdout = true })
     if not result.ok then
         fail(what .. " failed: " .. tostring(result.output or result.diagnostic))
     end
@@ -191,6 +251,10 @@ end
 -- replaces; only the build directory's own contents are ever removed.
 local BUILD_MARKER = ".playground-build"
 local OUT_MARKER = ".playground-bundle"
+-- A `--provider` output holds only provider packages: `<stem>.a.gz`,
+-- `<stem>_catalog.bin` and `<stem>.lock.json` per provider, and their
+-- reserved staging names while one is published.
+local PROVIDER_MARKER = ".playground-provider"
 -- Single reserved non-published staging filename for atomic `titan.a.gz`
 -- publication; recognized only as a regular file inside a marked output so an
 -- interrupted run can be retried cleanly without accepting arbitrary `*.tmp`.
@@ -216,28 +280,36 @@ for name in lfs.dir(paths.join(repository, "LICENSES")) do
 end
 table.sort(NOTICES, util.bytewise_less)
 
--- The physical spelling of `path`: its deepest existing ancestor resolved,
--- then the missing remainder.
+-- The physical spelling of `path`: resolve existing paths via OS `realpath`
+-- BEFORE any lexical `..` folding (so ancestor symlinks followed by `..`
+-- resolve to their true physical parent). For not-yet-existing outputs, peel
+-- only plain trailing segments (rejecting `.`/`..` across missing segments)
+-- until an existing ancestor resolves physically.
 local function physical(path)
-    if not paths.is_absolute(path) then path = paths.join(assert(lfs.currentdir()), path) end
-    path = paths.normalize(path)
-    local missing = {}
-    while not lfs.symlinkattributes(path, "mode") do
-        local parent = paths.dirname(path)
-        if not parent or parent == path then break end
-        table.insert(missing, 1, paths.basename(path))
-        path = parent
+    local raw = path
+    if not paths.is_absolute(raw) then
+        local sep = package.config:sub(1, 1)
+        local cwd = assert(lfs.currentdir())
+        raw = cwd:sub(-1) == sep and (cwd .. raw) or (cwd .. sep .. raw)
     end
-    local real, err = strategy:realpath(path)
+    local direct = strategy:realpath(raw)
+    if direct then return direct end
+    local missing = {}
+    local cursor = raw:gsub("[/\\]+$", "")
+    while cursor ~= "" and not lfs.symlinkattributes(cursor, "mode") do
+        local parent, leaf = cursor:match("^(.*)[/\\]([^/\\]+)$")
+        if not leaf then break end
+        if leaf == "." or leaf == ".." then
+            fail("ambiguous non-existent path traversal in '" .. path .. "'")
+        end
+        table.insert(missing, 1, leaf)
+        cursor = parent == "" and "/" or parent
+    end
+    local real, err = strategy:realpath(cursor)
     if not real then fail("cannot resolve '" .. path .. "': " .. tostring(err)) end
     for _, name in ipairs(missing) do real = paths.join(real, name) end
     return real
 end
-
-local function within(path, directory)
-    return path == directory or path:sub(1, #directory + 1) == directory .. "/"
-end
-
 local physical_build, physical_out = physical(build_dir), physical(out_dir)
 local function refuse_overlaps(protected)
     for _, owned in ipairs({ { "the build directory", physical_build }, { "the output directory", physical_out } }) do
@@ -252,6 +324,24 @@ refuse_overlaps({ { "the library sources", physical(paths.join(repository, "tita
     { "the installation", physical(install_tree) }, { "the prefix", physical(prefix) } })
 if within(physical_build, physical_out) or within(physical_out, physical_build) then
     fail("the build directory '" .. physical_build .. "' and the output directory '" .. physical_out .. "' overlap")
+end
+if provider_request then
+    local provider_inputs = {
+        { "the input playground bundle", physical(provider_request.bundle) },
+        { "the provider source tree", physical(provider_request.tree) },
+    }
+    for _, directory in ipairs(provider_request.paths) do
+        provider_inputs[#provider_inputs + 1] = {
+            "a dependency provider directory", physical(directory),
+        }
+    end
+    refuse_overlaps(provider_inputs)
+    local tree_mode = lfs.symlinkattributes(provider_request.tree, "mode")
+    if tree_mode == "link" then
+        fail("the provider source tree '" .. provider_request.tree .. "' is a symbolic link; name the directory itself")
+    elseif tree_mode ~= "directory" then
+        fail("the provider source tree '" .. provider_request.tree .. "' is not a directory")
+    end
 end
 
 local function entries(directory)
@@ -279,27 +369,45 @@ if unowned(build_dir, BUILD_MARKER) then
     fail("the build directory '" .. build_dir .. "' holds files playground-sdk did not create; " ..
         "choose another TITAN_PLAYGROUND_BUILD_DIR")
 end
-if unowned(out_dir, OUT_MARKER) then
-    fail("the output directory '" .. out_dir .. "' is not empty and is not an earlier playground bundle; " ..
-        "choose an empty or missing PLAYGROUND_OUT")
+local output_marker = provider_request and PROVIDER_MARKER or OUT_MARKER
+if unowned(out_dir, output_marker) then
+    fail("the output directory '" .. out_dir .. "' is not empty and is not an earlier " ..
+        (provider_request and "provider package" or "playground bundle") ..
+        "; choose an empty or missing " .. (provider_request and "PROVIDER_OUT" or "PLAYGROUND_OUT"))
 end
 -- A reused build directory never legitimately holds symlinks; refuse any before
 -- touching either directory so no intermediate write can escape the build tree.
-local function refuse_symlinks(directory)
+local function refuse_symlinks(directory, label)
+    label = label or ("the build directory '" .. build_dir .. "'")
     for _, name in ipairs(entries(directory)) do
         local full = paths.join(directory, name)
         local mode = lfs.symlinkattributes(full, "mode")
         if mode == "link" then
-            fail("the build directory '" .. build_dir .. "' contains symbolic link '" .. full .. "'")
+            fail(label .. " contains symbolic link '" .. full .. "'")
         elseif mode == "directory" then
-            refuse_symlinks(full)
+            refuse_symlinks(full, label)
         end
     end
 end
 if lfs.symlinkattributes(build_dir, "mode") == "directory" then
     refuse_symlinks(build_dir)
 end
-if lfs.attributes(out_dir, "mode") then
+if provider_request then
+    refuse_symlinks(provider_request.tree, "the provider source tree '" .. provider_request.tree .. "'")
+end
+-- Whether `name` is a file a `--provider` output may hold.
+local function provider_package_file(name)
+    return name == PROVIDER_MARKER or name:match("^[%w_-][%w_.-]*%.a%.gz$") or
+        name:match("^[%w_-][%w_.-]*_catalog%.bin$") or name:match("^[%w_-][%w_.-]*%.lock%.json$") or
+        name:match("^%.[%w_-][%w_.-]*%.a%.gz%.stage$")
+end
+if lfs.attributes(out_dir, "mode") and provider_request then
+    for _, name in ipairs(entries(out_dir)) do
+        if not provider_package_file(name) or lfs.symlinkattributes(paths.join(out_dir, name), "mode") ~= "file" then
+            fail("the output directory '" .. out_dir .. "' holds '" .. name .. "', which is not a provider package file")
+        end
+    end
+elseif lfs.attributes(out_dir, "mode") then
     local notices = {}
     for _, name in ipairs(NOTICES) do notices[name] = "file" end
     local expected = { [OUT_MARKER] = "file", [PROVIDER_STAGE] = "file" }
@@ -348,9 +456,9 @@ refuse_overlaps({ { "wasi-sdk", physical(wasi_sdk) } })
 ensure_dir(build_dir)
 write(paths.join(build_dir, BUILD_MARKER), "")
 ensure_dir(out_dir)
-write(paths.join(out_dir, OUT_MARKER), "")
+write(paths.join(out_dir, output_marker), "")
 local stage_path = paths.join(out_dir, PROVIDER_STAGE)
-if lfs.symlinkattributes(stage_path, "mode") == "file" then
+if not provider_request and lfs.symlinkattributes(stage_path, "mode") == "file" then
     local removed, remove_err = os.remove(stage_path)
     if not removed then fail("cannot reclaim interrupted staging file '" .. stage_path .. "': " .. tostring(remove_err)) end
 end
@@ -364,27 +472,33 @@ end
 -- (longest) prefix comes last.
 local lean_dir = paths.join(build_dir, "provider")
 local provider_sources = paths.join(lean_dir, "src")
-local titanc_environment
-do
+-- The browser titanc command for a provider built in `output` from the
+-- sources copied to `sources`, searching `search` (dependency provider
+-- directories) before the current directory.
+local function titanc_environment(output, sources, search)
     local maps = { { repository, "." }, { install_tree, "titan-sdk" }, { wasi_sdk, "wasi-sdk" },
-        { lean_dir, "." }, { provider_sources, "." } }
+        { output, "." }, { sources, "." } }
     table.sort(maps, function(left, right) return #left[1] < #right[1] end)
     local flags = {}
     for index, map in ipairs(maps) do
         flags[index] = cdriver.shell_quote("-ffile-prefix-map=" .. map[1] .. "=" .. map[2])
     end
-    titanc_environment = { "env", "TITAN_ROOT=" .. install_tree, "TITAN_PATH_0_6=.", "TITAN_PATH=",
+    local path_list = {}
+    for _, directory in ipairs(search or {}) do path_list[#path_list + 1] = directory end
+    path_list[#path_list + 1] = "."
+    return { "env", "TITAN_ROOT=" .. install_tree, "TITAN_PATH_0_6=" .. table.concat(path_list, ";"), "TITAN_PATH=",
         "CPPFLAGS=", "TITAN_EXTRA_CPPFLAGS=" .. cdriver.shell_quote("-I" .. paths.join(repository, "vendor/lpeglabel")),
         "TITAN_EXTRA_CFLAGS=" .. table.concat(flags, " "), "TITAN_EXTRA_LDFLAGS=",
         paths.join(install_tree, "bin/titanc"), "--target", "browser" }
 end
 
--- Run titanc in `directory` (default: the checkout).
-local function titanc(arguments, what, directory)
-    local argv = { table.unpack(titanc_environment) }
+-- Run titanc in `directory` (default: the checkout), with the environment
+-- `environment` (default: the standard library provider's).
+local function titanc(arguments, what, directory, environment, run_options)
+    local argv = { table.unpack(environment or titanc_environment(lean_dir, provider_sources)) }
     for _, argument in ipairs(arguments) do argv[#argv + 1] = argument end
     if directory then assert(lfs.chdir(directory)) end
-    local output = run(argv, what)
+    local output = run(argv, what, run_options)
     if directory then assert(lfs.chdir(repository)) end
     return output
 end
@@ -393,10 +507,15 @@ local function copy_tree(source, destination)
     for name in lfs.dir(source) do
         if name ~= "." and name ~= ".." then
             local from, to = paths.join(source, name), paths.join(destination, name)
-            if lfs.attributes(from, "mode") == "directory" then
+            local mode = lfs.symlinkattributes(from, "mode")
+            if mode == "link" then
+                fail("the provider source tree contains symbolic link '" .. from .. "'")
+            elseif mode == "directory" then
                 copy_tree(from, to)
-            else
+            elseif mode == "file" then
                 write(to, read(from))
+            else
+                fail("unsupported entry '" .. tostring(mode) .. "' in '" .. from .. "'")
             end
         end
     end
@@ -412,6 +531,182 @@ local function remove_tree(path)
     elseif mode then
         assert(os.remove(path))
     end
+end
+
+local node = getenv("TITAN_NODE") or "node"
+-- Publish the deterministic gzip of `source` (< 25 MiB) at `destination`
+-- through the reserved staging name `stage` and an atomic rename, after
+-- checking the raw bytes against `expected_sha256` and a byte-exact round trip.
+local gzip_script = [[
+const fs = require('node:fs');
+const zlib = require('node:zlib');
+const crypto = require('node:crypto');
+const [src, stage, dst, expectedSha] = process.argv.slice(1);
+const raw = fs.readFileSync(src);
+const rawSha = crypto.createHash('sha256').update(raw).digest('hex');
+if (rawSha !== expectedSha) throw new Error(`provider sha256 mismatch: ${rawSha} !== ${expectedSha}`);
+const gz = zlib.gzipSync(raw, { level: 9 });
+if (gz.length < 10 || gz[0] !== 0x1f || gz[1] !== 0x8b || gz[2] !== 8 || gz[3] !== 0) {
+  throw new Error('unexpected gzip header');
+}
+gz[4] = 0; gz[5] = 0; gz[6] = 0; gz[7] = 0; gz[9] = 0xff;
+const decoded = zlib.gunzipSync(gz);
+if (!decoded.equals(raw)) throw new Error('gzip round-trip byte mismatch');
+const decodedSha = crypto.createHash('sha256').update(decoded).digest('hex');
+if (decodedSha !== expectedSha) throw new Error(`round-trip sha256 mismatch: ${decodedSha} !== ${expectedSha}`);
+let fd, created = false;
+try {
+  fd = fs.openSync(stage, 'wx', 0o644);
+  created = true;
+  fs.writeFileSync(fd, gz);
+  fs.closeSync(fd);
+  fd = undefined;
+  fs.renameSync(stage, dst);
+} catch (err) {
+  if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+  if (created) { try { fs.unlinkSync(stage); } catch {} }
+  throw err;
+}
+]]
+local function publish_gzip(source, stage, destination, expected_sha256, what)
+    if lfs.symlinkattributes(stage, "mode") == "file" then
+        local removed, remove_err = os.remove(stage)
+        if not removed then fail("cannot reclaim interrupted staging file '" .. stage .. "': " .. tostring(remove_err)) end
+    end
+    run({ node, "-e", gzip_script, "--", source, stage, destination, expected_sha256 }, what)
+end
+
+local function check_size(filename)
+    local size = lfs.symlinkattributes(filename, "mode") == "file" and lfs.attributes(filename, "size")
+    if not size then fail("the file '" .. filename .. "' was not written") end
+    if size >= MAX_ASSET_BYTES then
+        fail("the file '" .. filename .. "' is " .. size .. " bytes; the limit is " .. MAX_ASSET_BYTES)
+    end
+end
+
+-- Build one extra provider from its sources in a fresh output root inside the
+-- build directory, with the SDK's own recipe, and package it into
+-- `destination`: `<stem>.a.gz`, `<stem>_catalog.bin`, `<stem>.lock.json`.
+-- The archive holds exactly the objects this build compiled: its source
+-- modules and C sources, never the members of the providers it imports (a
+-- browser library build would compose those in). The catalog binds the
+-- archive's members to those objects, so no prebuilt or differently
+-- configured object can be packaged. `request`: `name`, `tree`, `roots`,
+-- `c_sources` (relative to `tree`), `paths` (dependency provider
+-- directories, such as an earlier package's output root).
+local function package_provider(handle, request, destination)
+    local prefix = staticmetadata.valid_relative_archive(request.name)
+    if not prefix then fail("invalid provider archive name '" .. tostring(request.name) .. "'") end
+    local root = paths.join(build_dir, "providers", prefix)
+    local sources = paths.join(root, "src")
+    assert(within(physical(root), physical_build))
+    remove_tree(root)
+    ensure_dir(root)
+    -- A fresh build context: an analysis context opened since (the semantic
+    -- handle's) owns the compiler caches now.
+    local context = driver.new_resolver_context({ io = strategy, target = "browser" })
+    local claimed, claim_error = driver.validate_output_target(context, root, true)
+    if not claimed then fail(claim_error) end
+    copy_tree(request.tree, sources)
+    local arguments = { "--output", root, "-c", "-j" .. jobs, "-q", "-I", sources }
+    for _, source in ipairs(request.c_sources) do
+        if paths.is_absolute(source) then fail("provider C source '" .. source .. "' must be relative to its tree") end
+        arguments[#arguments + 1] = "--c-source"
+        arguments[#arguments + 1] = paths.join(sources, source)
+    end
+    if #request.c_sources > 0 then arguments[#arguments + 1] = "--print-c-objects" end
+    for _, name in ipairs(request.roots) do arguments[#arguments + 1] = name end
+    local search = {}
+    for _, directory in ipairs(request.paths) do search[#search + 1] = physical(directory) end
+    local printed = titanc(arguments, "building provider " .. request.name, sources,
+        titanc_environment(root, sources, search),
+        #request.c_sources > 0 and { stderr_to_stdout = false } or nil)
+    -- Module objects (primaries before their parts, bytewise), then the C
+    -- objects in exact --c-source order.
+    local objects, seen = {}, {}
+    local function collect(directory)
+        for _, name in ipairs(entries(directory)) do
+            local full = paths.join(directory, name)
+            local mode = lfs.symlinkattributes(full, "mode")
+            if mode == "directory" and full ~= sources and name:sub(1, 1) ~= "." then
+                collect(full)
+            elseif mode == "file" and name:match("%.o$") then
+                objects[#objects + 1], seen[full] = full, true
+            end
+        end
+    end
+    collect(root)
+    local c_objects, c_err = parse_printed_c_objects(
+        printed, #request.c_sources, request.name, paths)
+    if not c_objects then fail(c_err) end
+    for _, line in ipairs(c_objects) do
+        if not seen[line] then objects[#objects + 1], seen[line] = line, true end
+    end
+    local inputs, members = {}, {}
+    for index, object in ipairs(objects) do
+        local bytes = read(object)
+        local classified, err = staticmetadata.classify_object(bytes, object, descriptor.fingerprint)
+        if not classified then fail(err) end
+        inputs[index] = { path = paths.basename(object), object = classified }
+        members[index] = sha256.hex_via(support._sha256_binary, bytes)
+    end
+    local archive_path = paths.join(root, request.name)
+    local built, archive_error = driver.build_static_archive(archive_path, inputs, nil, descriptor.fingerprint,
+        false, nil, context)
+    if not built then fail(archive_error) end
+    assert(driver.close_resolver_context(context))
+    local archive = read(archive_path)
+    local catalog, catalog_error = driver.browser_provider_catalog(handle, request.name, archive, { members = members })
+    if not catalog then fail(catalog_error) end
+    local lock = assert(driver.browser_provider_lock(handle, catalog))
+    local stem = prefix
+    local archive_file, catalog_file, lock_file = stem .. ".a.gz", stem .. "_catalog.bin", stem .. ".lock.json"
+    ensure_dir(destination)
+    publish_gzip(archive_path, paths.join(destination, "." .. archive_file .. ".stage"),
+        paths.join(destination, archive_file), lock.archive_sha256, "compressing " .. request.name)
+    write(paths.join(destination, catalog_file), catalog)
+    write_json(paths.join(destination, lock_file), {
+        lock = lock,
+        archive = { path = archive_file, encoding = "gzip", bytes = #archive },
+        catalog = { path = catalog_file, bytes = #catalog },
+    })
+    for _, name in ipairs({ archive_file, catalog_file, lock_file }) do check_size(paths.join(destination, name)) end
+    return lock
+end
+
+-- `make playground-provider`: package one provider against an existing
+-- bundle, which must have been built from the installed browser SDK.
+if provider_request then
+    local bundle = provider_request.bundle
+    if lfs.symlinkattributes(paths.join(bundle, OUT_MARKER), "mode") ~= "file" then
+        fail("'" .. bundle .. "' is not a playground bundle (no " .. OUT_MARKER .. ")")
+    end
+    local digest_context = { cache_adapter = { sha256_binary = support._sha256_binary } }
+    local packaged_bytes = read(paths.join(bundle, "analysis-target"))
+    local installed = assert(browser_target.decode_analysis(digest_context,
+        read(paths.join(sdk.titan_bin, "analysis-target"))))
+    local packaged, packaged_error = browser_target.decode_analysis(digest_context, packaged_bytes)
+    if not packaged then fail("bundle analysis-target: " .. tostring(packaged_error)) end
+    installed.provider_sha256, packaged.provider_sha256 = nil, nil
+    if browser_target.encode_analysis_data(digest_context, installed) ~=
+        browser_target.encode_analysis_data(digest_context, packaged) then
+        fail("the bundle '" .. bundle .. "' was not built from the installed browser SDK " .. sdk.titan_bin)
+    end
+    local memory_root = "/bundle"
+    local directory = driver.installed_paths(memory_root, "browser").titan_bin
+    local handle, handle_error = driver.browser_analysis_target(memory_root, {
+        io = compiler_io.new_memory({ files = {
+            [directory .. "/analysis-target"] = packaged_bytes,
+            [directory .. "/absent-modules"] = read(paths.join(bundle, "absent-modules")),
+        } }),
+        catalog = read(paths.join(bundle, "stdlib_catalog.bin")),
+        cache_adapter = digest_context.cache_adapter,
+    })
+    if not handle then fail(handle_error) end
+    provider_request.roots = roots
+    package_provider(handle, provider_request, out_dir)
+    print("playground-provider: wrote " .. out_dir)
+    os.exit(0)
 end
 
 -- 1. The runtime and LPegLabel archives, from the SDK's own sources.
@@ -473,49 +768,16 @@ do
     for _, root in ipairs(roots) do arguments[#arguments + 1] = root end
     titanc(arguments, "building the link-only provider", provider_sources)
 end
-local node = getenv("TITAN_NODE") or "node"
 local provider_path = paths.join(lean_dir, "titan.a")
 local provider = read(provider_path)
 local digest_context = { cache_adapter = { sha256_binary = support._sha256_binary } }
 local provider_sha256 = sha256.hex_via(support._sha256_binary, provider)
--- Publish deterministic `titan.a.gz` (< 25 MiB) directly into `out_dir` via the
--- reserved staging name and atomic rename (no named intermediate in `build_dir`),
--- keeping raw `titan.a` inside `build_dir` for canonical semantic binding and
--- catalog scanning. Legacy `titan.a` is removed only after `titan.a.gz` is in
--- place so an interruption before rename never leaves a bundle without a provider.
-local gzip_script = [[
-const fs = require('node:fs');
-const zlib = require('node:zlib');
-const crypto = require('node:crypto');
-const [src, stage, dst, expectedSha] = process.argv.slice(1);
-const raw = fs.readFileSync(src);
-const rawSha = crypto.createHash('sha256').update(raw).digest('hex');
-if (rawSha !== expectedSha) throw new Error(`provider sha256 mismatch: ${rawSha} !== ${expectedSha}`);
-const gz = zlib.gzipSync(raw, { level: 9 });
-if (gz.length < 10 || gz[0] !== 0x1f || gz[1] !== 0x8b || gz[2] !== 8 || gz[3] !== 0) {
-  throw new Error('unexpected gzip header');
-}
-gz[4] = 0; gz[5] = 0; gz[6] = 0; gz[7] = 0; gz[9] = 0xff;
-const decoded = zlib.gunzipSync(gz);
-if (!decoded.equals(raw)) throw new Error('gzip round-trip byte mismatch');
-const decodedSha = crypto.createHash('sha256').update(decoded).digest('hex');
-if (decodedSha !== expectedSha) throw new Error(`round-trip sha256 mismatch: ${decodedSha} !== ${expectedSha}`);
-let fd, created = false;
-try {
-  fd = fs.openSync(stage, 'wx', 0o644);
-  created = true;
-  fs.writeFileSync(fd, gz);
-  fs.closeSync(fd);
-  fd = undefined;
-  fs.renameSync(stage, dst);
-} catch (err) {
-  if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
-  if (created) { try { fs.unlinkSync(stage); } catch {} }
-  throw err;
-}
-]]
-run({ node, "-e", gzip_script, "--", provider_path, stage_path, output("titan.a.gz"), provider_sha256 },
-    "compressing titan.a")
+-- Publish deterministic `titan.a.gz` directly into `out_dir` (no named
+-- intermediate in `build_dir`), keeping raw `titan.a` inside `build_dir` for
+-- canonical semantic binding and catalog scanning. Legacy `titan.a` is
+-- removed only after `titan.a.gz` is in place so an interruption before
+-- rename never leaves a bundle without a provider.
+publish_gzip(provider_path, stage_path, output("titan.a.gz"), provider_sha256, "compressing titan.a")
 for name in pairs(LEGACY_BUNDLE) do
     local stale = paths.join(out_dir, name)
     if lfs.symlinkattributes(stale, "mode") == "file" then
@@ -576,6 +838,10 @@ do
             bytes = #provider,
             sha256 = analysis.provider_sha256,
         },
+        -- Every provider of the bundle; extra providers come with their own
+        -- locks (`make playground-provider`).
+        providers = { { name = "titan.a", path = "titan.a.gz", encoding = "gzip", bytes = #provider,
+            sha256 = analysis.provider_sha256 } },
     })
 end
 
@@ -695,7 +961,53 @@ if lfs.symlinkattributes(stage_path, "mode") ~= nil then
     fail("the staging file '" .. PROVIDER_STAGE .. "' remained in '" .. out_dir .. "'")
 end
 
--- 9. The compiler must open over its own catalog and emit a program.
-run({ node, paths.join(repository, "scripts/playground_smoke.mjs"), out_dir },
+-- 9. The compiler must open over its own catalog and emit a program, and
+-- over two mock packages, packaged as `make playground-provider` packages
+-- them: `zb` imports `za`, so their link order is the reverse of their names,
+-- and `za` carries a C payload.
+local smoke_providers = paths.join(build_dir, "smoke-providers")
+do
+    local sources = paths.join(build_dir, "smoke-sources")
+    assert(within(physical(sources), physical_build) and within(physical(smoke_providers), physical_build))
+    remove_tree(sources)
+    remove_tree(smoke_providers)
+    write(paths.join(sources, "za/za_native.h"), "int za_native_base(void);\n")
+    write(paths.join(sources, "za/za_native.c"), "#include \"za_native.h\"\nint za_native_base(void) { return 40; }\n")
+    write(paths.join(sources, "za/za.titan"), table.concat({
+        'local math = import "math"',
+        'foreign import "za_native.h"',
+        "",
+        "-- The base of the mock package chain.",
+        "function base(): integer",
+        "    return math.abs(ffi.za_native_base() as integer)",
+        "end",
+        "",
+    }, "\n"))
+    write(paths.join(sources, "zb/zb.titan"), table.concat({
+        'local za = import "za"',
+        "",
+        "-- Two parts of the mock answer.",
+        "record Pair",
+        "    left: integer",
+        "    right: integer",
+        "end",
+        "",
+        "-- The parts, the first from the package `za`.",
+        "function pair(): Pair",
+        "    return Pair(za.base(), 2)",
+        "end",
+        "",
+        "-- The sum of both parts.",
+        "function total(parts: Pair): integer",
+        "    return parts.left + parts.right",
+        "end",
+        "",
+    }, "\n"))
+    package_provider(handle, { name = "za.a", tree = paths.join(sources, "za"), roots = { "za" },
+        c_sources = { "za_native.c" }, paths = {} }, smoke_providers)
+    package_provider(handle, { name = "zb.a", tree = paths.join(sources, "zb"), roots = { "zb" },
+        c_sources = {}, paths = { paths.join(build_dir, "providers/za") } }, smoke_providers)
+end
+run({ node, paths.join(repository, "scripts/playground_smoke.mjs"), out_dir, smoke_providers },
     "checking titanc.wasm")
 print("playground-sdk: wrote " .. out_dir)

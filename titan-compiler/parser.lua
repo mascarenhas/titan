@@ -376,6 +376,18 @@ function defs.doblock(pos, block, end_loc)
     return with_end_loc(block, end_loc)
 end
 
+function defs.publishstat(pos, scope, block, end_loc)
+    return with_end_loc(ast.StatPublish(pos, scope, block), end_loc)
+end
+
+-- The `catch` belongs to the adopting statement, so its body is a protected
+-- block built here rather than by the generic `trywrap`.
+function defs.adoptstat(pos, scope, body, catchblock, elseblock, end_loc)
+    local protected = ast.StatTry(body.loc, body, catchblock, nil)
+    protected._catch_loc = catchblock.loc
+    return with_end_loc(ast.StatAdopt(pos, scope, protected, elseblock), end_loc)
+end
+
 function defs.forstat(pos, decl, rest)
     return rest(pos, decl)
 end
@@ -586,6 +598,15 @@ function defs.makefield(pos, name, exp)
     local node = ast.Field(pos, name, exp)
     if type(name) == "string" then node._name_loc = pos end
     return node
+end
+
+-- `foreign T` is either the operand of an allocation or layout operation
+-- (`fields == false`) or a C struct literal with its named fields.
+function defs.foreign_type_exp(pos, typ, fields)
+    if fields == false then
+        return ast.ExpForeignType(pos, typ)
+    end
+    return ast.ExpForeignLiteral(pos, typ, fields)
 end
 
 function defs.interfacedecl(pos, name_loc, name, typeparams, members, end_loc)
@@ -1259,7 +1280,7 @@ local grammar_source = [[
     simpleblock <- (P ((fresh (&statementstart statement^Statement)*
                       (&RETURN returnstat^ExpReturn)?) ~> append)) -> simpleblock
     statementstart <- SEMICOLON / DO / BREAK / RAISE / DEFER / WHILE / REPEAT
-                    / IF / CASE / FOR / LOCAL / CONST / expstart
+                    / IF / CASE / FOR / IN / LOCAL / CONST / expstart
     statement <- SEMICOLON / &DO doblock^EndBlock
                 / (P BREAK) -> StatBreak
                 / (P RAISE ((&expstart exp^ExpSimpleExp
@@ -1272,6 +1293,7 @@ local grammar_source = [[
                 / (P IF exp^ExpIf THEN^ThenIf block^Statement elseifstats^ExpElseIf
                    ((ELSE block^Statement)? -> opt) P END^EndIf) -> ifstat
                 / &CASE casestat^ExpCase / &FOR forstat^DeclFor
+                / &IN publishstat^ExpScope
                 / (P LOCAL? CONST decllist^DeclLocal ASSIGN^AssignLocal
                    explist^ExpLocal) -> constlocalvardecl
                 / (P LOCAL decllist^DeclLocal
@@ -1283,6 +1305,9 @@ local grammar_source = [[
                              ASSIGN^AssignAssign explist^ExpAssign) -> assignment_tail)
                           / ('' -> tofalse))) -> statement_candidate
     doblock <- (P DO block^Statement P END^EndBlock) -> doblock
+    -- `in <scope> do ... end` publishes the current Lua state (Wave 0B).
+    publishstat <- (P IN exp^ExpScope DO^DoScope block^Statement
+                    (&ELSE %{PublishElse})? P END^EndScope) -> publishstat
     elseifstats <- (fresh (&ELSEIF elseifstat^ExpElseIf)*) ~> append
     elseifstat <- (P ELSEIF exp^ExpElseIf THEN^ThenElseIf block^Statement) -> Then
     casestat <- (P CASE exp^ExpCase ((fresh (&WHEN casearm^NameCaseVariant)*) ~> append)
@@ -1338,7 +1363,9 @@ local grammar_source = [[
               / (P STRINGLIT) -> ExpString / &LCURLY constructor^RCurlyInitList
               / &FUNCTION lambda^LParPList
               / (P LPAREN exp^ExpSimpleExp RPAREN^RParSimpleExp) -> adjust_exp
-              / (P FOREIGN foreigntype^TypeDecl (&DOT)^ForeignTypeMember) -> ExpForeignType
+              / (P FOREIGN foreigntype^TypeDecl
+                 (&LCURLY cliteral^RCurlyCLiteral
+                  / (&DOT)^ForeignTypeMember ('' -> tofalse))) -> foreign_type_exp
               / (P NAME typeargsopt^TypeArgument) -> name_with_types
               / (P LEN DOTS !LBRACKET) -> dots_len_exp
               / (P DOTS ((!LBRACKET &expstart exp^ExpSimpleExp)? -> opt)) -> dots_or_spread
@@ -1374,6 +1401,12 @@ local grammar_source = [[
              / (P LBRACKET exp^ExpExpSuf RBRACKET^RBracketExpSuf
                 ASSIGN^AssignField exp^ExpFieldList) -> makefield
              / &expstart (P ('' -> tonil) exp^ExpFieldList) -> makefield
+    -- A C struct literal `foreign T { f = e, ... }`: named fields only.
+    cliteral <- LCURLY ((fresh (!RCURLY cfield^NameCLiteralField
+                 (fieldsep !RCURLY cfield^NameCLiteralField)* fieldsep?)?) ~> append)
+                RCURLY^RCurlyCLiteral
+    cfield <- (P ANYNAME^NameCLiteralField ASSIGN^AssignCLiteralField
+               exp^ExpCLiteralField) -> makefield
     fieldsep <- COMMA / SEMICOLON
 
     -- Foreign function bodies ------------------------------------------------
@@ -1386,7 +1419,7 @@ local grammar_source = [[
                   (&RETURN freturnstat^ExpReturn)?) ~> append)
                (&CATCH %{ForeignCatch})?) -> simpleblock
     fstatementstart <- SEMICOLON / DO / BREAK / RAISE / DEFER / WHILE / REPEAT
-                     / IF / CASE / FOR / LOCAL / CONST / expstart
+                     / IF / CASE / FOR / IN / LOCAL / CONST / expstart
     fstatement <- SEMICOLON / &DO fdoblock^EndBlock
                 / (P BREAK) -> StatBreak
                 / &RAISE %{ForeignRaise} / &DEFER %{ForeignDefer}
@@ -1396,6 +1429,7 @@ local grammar_source = [[
                 / (P IF fexp^ExpIf THEN^ThenIf fblock^Statement felseifstats^ExpElseIf
                    ((ELSE fblock^Statement)? -> opt) P END^EndIf) -> ifstat
                 / &(FOR NAME (COMMA / IN)) %{ForeignForIn} / &FOR fforstat^DeclFor
+                / &IN adoptstat^ExpScope
                 / (P LOCAL? CONST fdecllist^DeclLocal ASSIGN^AssignLocal
                    fexplist^ExpLocal) -> constlocalvardecl
                 / (P LOCAL fdecllist^DeclLocal
@@ -1407,6 +1441,11 @@ local grammar_source = [[
                               ASSIGN^AssignAssign fexplist^ExpAssign) -> assignment_tail)
                            / ('' -> tofalse))) -> statement_candidate
     fdoblock <- (P DO fblock^Statement P END^EndBlock) -> doblock
+    -- `in <token> do ... catch ... [else ...] end` adopts a published state:
+    -- the `do` and `catch` bodies are ordinary Titan code, `else` is raw C.
+    adoptstat <- (P IN fexp^ExpScope DO^DoScope simpleblock^Statement
+                  (CATCH / %{AdoptCatch}) simpleblock^CatchBlock
+                  ((ELSE fblock^Statement)? -> opt) P END^EndScope) -> adoptstat
     felseifstats <- (fresh (&ELSEIF felseifstat^ExpElseIf)*) ~> append
     felseifstat <- (P ELSEIF fexp^ExpElseIf THEN^ThenElseIf fblock^Statement) -> Then
     fforstat <- (P FOR fdecl^DeclFor (&(COMMA / IN) %{ForeignForIn})?
@@ -1444,7 +1483,9 @@ local grammar_source = [[
               / (P STRINGLIT) -> ExpString
               / &LCURLY %{ForeignConstructor} / &FUNCTION %{ForeignLambda}
               / (P LPAREN fexp^ExpSimpleExp RPAREN^RParSimpleExp) -> adjust_exp
-              / (P FOREIGN foreigntype^TypeDecl (&DOT)^ForeignTypeMember) -> ExpForeignType
+              / (P FOREIGN foreigntype^TypeDecl
+                 (&LCURLY fcliteral^RCurlyCLiteral
+                  / (&DOT)^ForeignTypeMember ('' -> tofalse))) -> foreign_type_exp
               / (P NAME (&TYPEOPEN %{ForeignTypeArguments})?) -> name_exp
               / &DOTS %{ForeignDots}
     fsuffixexp <- (P DOT P ANYNAME^NameDotExpSuf
@@ -1465,6 +1506,11 @@ local grammar_source = [[
     fnamedargs <- (fresh (!RCURLY fnamedarg^NameNamedArg
                    (fieldsep !RCURLY &. fnamedarg^NameNamedArg)* fieldsep?)?) ~> append
     fnamedarg <- (P ANYNAME^NameNamedArg ASSIGN^AssignNamedArg fexp^ExpNamedArg) -> makefield
+    fcliteral <- LCURLY ((fresh (!RCURLY fcfield^NameCLiteralField
+                  (fieldsep !RCURLY fcfield^NameCLiteralField)* fieldsep?)?) ~> append)
+                 RCURLY^RCurlyCLiteral
+    fcfield <- (P ANYNAME^NameCLiteralField ASSIGN^AssignCLiteralField
+                fexp^ExpCLiteralField) -> makefield
 
     P <- {} -> get_loc
     SKIP <- %SPACE / %COMMENT

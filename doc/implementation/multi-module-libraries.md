@@ -194,11 +194,12 @@ which are checked for their public interface and public nominal layouts without
 entering the library's link union) and links each owned source module's objects
 exactly once, in bytewise logical-name and part order. In a native build, a
 compiled external dependency must supply a shared provider, which contributes
-no object. Native library mode does not flatten another Titan archive into the
-pair. Browser providers retain their preexisting separate archive composition
-for compiled browser archive dependencies while leaving external installed
-sources and their private dependencies outside the library archive. Native `-X`
-objects and archives keep command-line order; see [Native
+no object. Neither native nor browser library mode flattens another Titan
+archive into the published provider: compiled browser archive dependencies
+(including the SDK's `titan.a` and other installed browser providers) and
+external installed sources stay external and are resolved once by downstream
+programs, `--test` images, and browser protocol probes. Native `-X` objects and
+archives keep command-line order; see [Native
 composition](static-compiled-modules.md#native-composition).
 
 Before code generation, `titanc` preflights every logical module in the link

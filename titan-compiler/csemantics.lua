@@ -2219,6 +2219,68 @@ csemantics.evaluate_integer_expression =
 csemantics.evaluate_integer_macro =
     csemantics.evaluate_macro_expression
 
+-- Value-checked conversion of proven C integer constants (F-D).
+--
+-- A proven constant is a C integer type and an exact decimal value on the
+-- target. These helpers decide whether the value lies in the range of a
+-- sink, and fold `|`, `&` and `^` of two non-negative constants after the
+-- usual arithmetic conversions, exactly as the macro evaluator does.
+
+-- Whether `value` lies in `range` (`minimum`/`maximum` decimal bounds).
+function csemantics.integer_value_fits(range, value)
+    local low, low_err = compare_bounds(value, range.minimum)
+    if low == nil then return nil, low_err end
+    local high, high_err = compare_bounds(value, range.maximum)
+    if high == nil then return nil, high_err end
+    return low >= 0 and high <= 0
+end
+
+-- The values a bit-field of `width` bits and declared integer `trait` can
+-- hold. A plain `int` (or `char`, `short`, `long`) bit-field has
+-- implementation-defined signedness in C99, so it gets the intersection of
+-- both readings: 0 .. 2^(width-1)-1. An explicitly `signed` bit-field
+-- (`signed char`, or `signed int`/`signed short`/`signed long` carrying
+-- `explicit_signed = true`) keeps its full two's-complement signed range.
+function csemantics.bit_field_range(trait, width, explicit_signed)
+    if trait.kind ~= "integer" or math.type(width) ~= "integer" or width < 1 then
+        return nil, "a bit-field range needs an integer trait and a positive width"
+    end
+    local explicitly_signed = explicit_signed == true
+        or (trait.signed and trait.spelling:match("^signed") ~= nil)
+    if trait.signed and explicitly_signed then
+        local half = power_of_two(width - 1)
+        return { kind = "integer", minimum = negate_decimal(half),
+            maximum = subtract_decimals(half, "1") }
+    elseif trait.signed then
+        return { kind = "integer", minimum = "0",
+            maximum = subtract_decimals(power_of_two(width - 1), "1") }
+    end
+    return { kind = "integer", minimum = "0",
+        maximum = subtract_decimals(power_of_two(width), "1") }
+end
+
+-- `left op right` for two proven constants `{ type, value }`, with `op` one
+-- of the C operators `|`, `&` and `^`. Only non-negative operands fold.
+function csemantics.evaluate_constant_binary(profile, op, left, right)
+    if op ~= "|" and op ~= "&" and op ~= "^" then
+        return nil, "only '|', '&' and '^' fold C integer constants"
+    end
+    if decimal_order(left.value, "0") < 0 or decimal_order(right.value, "0") < 0 then
+        return nil, "a negative C integer constant does not fold"
+    end
+    local l, err = integer_result(profile, left.type, left.value, "constant")
+    if not l then return nil, err end
+    local r
+    r, err = integer_result(profile, right.type, right.value, "constant")
+    if not r then return nil, err end
+    local converted_left, converted_right, typ
+    converted_left, converted_right, typ, err = common_results(profile, l, r)
+    if not converted_left then return nil, err end
+    local entry = assert(converted_left.entry)
+    return { type = typ, value = bitwise_value(entry,
+        converted_left.value, converted_right.value, op) }
+end
+
 function csemantics.shift_result(profile, lhs, rhs)
     local left, left_err = csemantics.classify(profile, lhs)
     if not left then return nil, left_err end

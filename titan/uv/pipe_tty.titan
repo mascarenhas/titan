@@ -257,24 +257,37 @@ function tty_set_mode(handle: tty_t, mode: tty_mode_t): integer
     return ffi.uv_tty_set_mode(handle.native, native_mode)
   end
   const loop = handle.loop as loop_t
-  if L ~= main_thread then raise "TTY set_mode requires the owning main Lua thread" end
+  if ffi.titan_adopt_root(L) ~= main_thread then
+    raise "TTY set_mode requires the owning main Lua thread"
+  end
   if ffi.lua_checkstack(L, ffi.LUA_MINSTACK) == 0 then raise "cannot reserve native callback stack" end
   const saved_count = loop.failure_count
   const saved_error = loop.failure_error
   const saved_trace = loop.failure_trace
+  const saved_aborts = loop.control.aborts
   defer do
     inline_dispatch_depth = inline_dispatch_depth - 1
-      loop.inline_depth = loop.inline_depth - 1
+    loop.inline_depth = loop.inline_depth - 1
     loop.failure_count = saved_count
     loop.failure_error = saved_error
     loop.failure_trace = saved_trace
+    loop.control.aborts = saved_aborts
   end
   loop.failure_count = 0
   loop.failure_error = nil
   loop.failure_trace = ""
+  loop.control.aborts = 0
   inline_dispatch_depth = inline_dispatch_depth + 1
-    loop.inline_depth = loop.inline_depth + 1
-  const status = ffi.uv_tty_set_mode(handle.native, native_mode) as integer
+  loop.inline_depth = loop.inline_depth + 1
+  local status = 0
+  local scope = foreign titan_scope.new()
+  const saved_token = loop.control.active_token
+  in scope do
+    loop.control.active_token = scope.token
+    defer do loop.control.active_token = saved_token end
+    status = ffi.uv_tty_set_mode(handle.native, native_mode) as integer
+  end
+  latch_aborts(loop)
   rethrow(loop)
   return status
 end

@@ -21,7 +21,7 @@ local schemas = {
         source_type_members = "type_map",
     },
     ["Type.ModuleMember"] = {
-        _c_integer_constant = "string?",
+        _c_integer_constant = "string?", _c_macro_aggregate = "boolean?",
         modname = "string", name = "string", type = "type", paramnames = "names?",
         islocal = "boolean?", _foreign_source = "boolean?",
     },
@@ -110,7 +110,7 @@ local schemas = {
         cname = "c_name?", tagname = "c_name?", typedef = "c_name?",
         origin = "string?",
         fields = "members", complete = "boolean", has_fam = "boolean",
-        has_const_member = "boolean?",
+        has_const_member = "boolean?", opaque_builtin = "string?",
         _c_tag_scope = "string?", _definition_order = "integer?",
     },
     ["Type.CUnion"] = {
@@ -120,7 +120,8 @@ local schemas = {
         _c_tag_scope = "string?", _definition_order = "integer?",
     },
     ["Type.CField"] = {
-        owner = "type?", name = "string", type = "type", bitfield = "extent?", flexible_array = "boolean",
+        owner = "type?", name = "string", type = "type", bitfield = "extent?",
+        flexible_array = "boolean", anon_path = "names?", explicit_signed = "boolean?",
     },
     ["Type.CTypedef"] = { name = "c_name", target = "type", quals = "names", origin = "string?" },
     ["Type.COwned"] = { pointee = "type", count = "boolean" },

@@ -1158,7 +1158,7 @@ describe("C FFI type checking", function()
         with_header([[
             typedef int ffi_int;
             extern int sum4(int xs[4]);
-            extern int slen(char s[]);
+            extern int slen(const char s[]);
         ]], function(header)
             local ok, err = run_checker([[
                 foreign import "]] .. header .. [["
@@ -2035,20 +2035,38 @@ describe("C FFI type checking", function()
             assert.truthy(callback_err:find(
                 "has no usable declaration spelling", 1, true), callback_err)
 
+            -- An enumerator of another enum is a proven constant, which
+            -- converts when it fits; a value of that enum type does not.
+            local constant_ok, constant_err = run_checker([[
+                foreign import "]] .. header .. [["
+                local function f(): integer
+                    return ffi.ffi_take_b(ffi.FFI_OWNER_A) as integer
+                end
+            ]])
+            assert.truthy(constant_ok, constant_err)
             local owner_ok, owner_err = run_checker([[
                 foreign import "]] .. header .. [["
                 function f(): integer
-                    return ffi.ffi_take_b(ffi.FFI_OWNER_A) as integer
+                    local a: foreign ffi_owner_a = ffi.FFI_OWNER_A
+                    return ffi.ffi_take_b(a) as integer
                 end
             ]])
             assert.falsy(owner_ok)
             assert.truthy(owner_err:find(
                 "types in argument 1", 1, true), owner_err)
 
+            local integer_constant_ok, integer_constant_err = run_checker([[
+                foreign import "]] .. header .. [["
+                local function f(): integer
+                    return ffi.ffi_take_int(ffi.FFI_OWNER_A) as integer
+                end
+            ]])
+            assert.truthy(integer_constant_ok, integer_constant_err)
             local integer_ok, integer_err = run_checker([[
                 foreign import "]] .. header .. [["
                 function f(): integer
-                    return ffi.ffi_take_int(ffi.FFI_OWNER_A) as integer
+                    local a: foreign ffi_owner_a = ffi.FFI_OWNER_A
+                    return ffi.ffi_take_int(a) as integer
                 end
             ]])
             assert.falsy(integer_ok)

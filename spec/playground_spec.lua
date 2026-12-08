@@ -269,6 +269,276 @@ describe("browser semantic catalog", function()
     end)
 end)
 
+describe("browser provider catalogs", function()
+    local saved_imported, saved_registry
+    before_each(function() saved_imported, saved_registry = driver.imported, types.registry end)
+    after_each(function() driver.imported, types.registry = saved_imported, saved_registry end)
+
+    it("accepts only package archive names outside the SDK namespace", function()
+        for name, prefix in pairs({ ["cui.a"] = "cui", ["pkg/sub.a"] = "pkg.sub", ["a_b-c/d.a"] = "a_b-c.d",
+                ["pkg/titan/x.a"] = "pkg.titan.x" }) do
+            assert.equal(prefix, staticmetadata.valid_relative_archive(name), name)
+        end
+        for _, name in ipairs({ "titan.a", "titan/json.a", "TITAN.a", "pkg/titan.a", "cui.so", "cui", ".a",
+                "a.b.a", "/cui.a", "../cui.a", "a//b.a", "a\\b.a", "9cui.a", "cui.A", false, 1 }) do
+            local expected = name == "TITAN.a" and "TITAN" or false
+            assert.equal(expected, staticmetadata.valid_relative_archive(name), tostring(name))
+        end
+        -- The dynamic carrier predicate is a separate rule.
+        assert.is_false(staticmetadata.valid_relative_provider("cui.a"))
+        assert.is_true(staticmetadata.valid_relative_provider("cui.so"))
+    end)
+
+    -- Real Wasm providers, packaged as `make playground-provider` packages
+    -- them: the installed browser titanc compiles each tree (`-c`) and the
+    -- archive holds exactly those objects. `za` has a C payload, `zb` imports
+    -- `za`, `za2` is `za` with another answer, `zq` and `zqsub` overlap, and
+    -- `zp` carries a C object compiled outside the build with production flags.
+    local workspace, built
+    local function providers()
+        local assets, why = semantic_assets()
+        if not assets then return nil, why end
+        if built then return built, assets end
+        workspace = temporary.name(); assert(os.remove(workspace)); files.mkdir(workspace)
+        local sha256 = require "titan-compiler.sha256"
+        local context = driver.new_resolver_context({ target = "browser" })
+        local descriptor = assert(driver.context_target_descriptor(context))
+        -- The installed compiler: a checkout frontend would select the
+        -- checkout's standard library sources.
+        local function titanc(output, arguments, search)
+            local argv = { "env", "-u", "MAKEFLAGS", "TITAN_ROOT=" .. PREFIX, "TITAN_EXTRA_CPPFLAGS=",
+                "TITAN_EXTRA_CFLAGS=", "TITAN_EXTRA_LDFLAGS=", "TITAN_PATH_0_6=" .. (search or "."), "TITAN_PATH=",
+                path.join(PREFIX, "bin/titanc"), "-q", "-c", "--target", "browser", "--output", output }
+            for _, argument in ipairs(arguments) do argv[#argv + 1] = argument end
+            local ok, output_text = run(argv, workspace)
+            assert.is_true(ok, output_text)
+            return output_text
+        end
+        -- Archive `objects` as `<output>/<name>`; `compiled` are the objects
+        -- the build itself produced (its provenance).
+        local function package(output, name, objects, compiled)
+            local inputs, members = {}, {}
+            for index, object in ipairs(objects) do
+                inputs[index] = { path = path.basename(object),
+                    object = assert(staticmetadata.classify_object(read(object), object, descriptor.fingerprint)) }
+            end
+            for index, object in ipairs(compiled or objects) do members[index] = sha256.hex(read(object)) end
+            local archive = path.join(workspace, output, name)
+            assert(driver.build_static_archive(archive, inputs, nil, descriptor.fingerprint, false, nil, context))
+            return { archive = read(archive), members = members, directory = path.join(workspace, output) }
+        end
+        local function objects(output, ...)
+            local list = {}
+            for _, relative in ipairs({ ... }) do list[#list + 1] = path.join(workspace, output, relative) end
+            return list
+        end
+        files.write(path.join(workspace, "src/za_native.h"), "int za_native_base(void);\n")
+        files.write(path.join(workspace, "src/za_native.c"), "int za_native_base(void) { return 40; }\n")
+        files.write(path.join(workspace, "src/za.titan"), 'local math = import "math"\nforeign import "za_native.h"\n' ..
+            "function base(): integer\n  return math.abs(ffi.za_native_base() as integer)\nend\n")
+        files.write(path.join(workspace, "src/zb.titan"), 'local za = import "za"\nrecord Pair\n  left: integer\n' ..
+            "  right: integer\nend\nfunction pair(): Pair\n  return Pair(za.base(), 2)\nend\n" ..
+            "function total(parts: Pair): integer\n  return parts.left + parts.right\nend\n")
+        files.write(path.join(workspace, "other/za.titan"), "function base(): integer\n  return 41\nend\n")
+        files.write(path.join(workspace, "nested/zq.titan"), "function one(): integer\n  return 1\nend\n")
+        files.write(path.join(workspace, "nested/zq/sub.titan"), "function two(): integer\n  return 2\nend\n")
+        files.write(path.join(workspace, "prod/zp.titan"), "function value(): integer\n  return 7\nend\n")
+        files.write(path.join(workspace, "prod/zp_native.c"), "int zp_native(void) { return 7; }\n")
+        local src = path.join(workspace, "src")
+        local c_object = titanc("za", { "--tree", src, "-I", src, "--c-source", path.join(src, "za_native.c"),
+            "--print-c-objects", "za" }):match("(/[^\n]+%.o)")
+        local za_objects = objects("za", "za.o")
+        za_objects[#za_objects + 1] = assert(c_object)
+        local za = package("za", "za.a", za_objects)
+        titanc("zb", { "--tree", src, "zb" }, za.directory .. ";.")
+        titanc("za2", { "--tree", path.join(workspace, "other"), "za" })
+        titanc("zq", { "--tree", path.join(workspace, "nested"), "zq", "zq.sub" })
+        titanc("zp", { "--tree", path.join(workspace, "prod"), "zp" })
+        -- A production-profile C payload: the SDK's recipe at -O2, outside the build.
+        local compile = require("titan-compiler.browsertarget").compiler_argv(descriptor.tools)
+        for _, flag in ipairs(descriptor.compile_flags) do compile[#compile + 1] = flag end
+        for _, argument in ipairs({ "-O2", "-DNDEBUG", "-c", path.join(workspace, "prod/zp_native.c"), "-o",
+                path.join(workspace, "zp_native.o") }) do
+            compile[#compile + 1] = argument
+        end
+        local ok, output_text = run(compile)
+        assert.is_true(ok, output_text)
+        local zp_objects = objects("zp", "zp.o")
+        built = { za = za, zb = package("zb", "zb.a", objects("zb", "zb.o")),
+            za2 = package("za2", "za.a", objects("za2", "za.o")),
+            zq = package("zq", "zq.a", objects("zq", "zq.o", "zq/sub.o")),
+            zqsub = package("zq", "zq/sub.a", objects("zq", "zq/sub.o")),
+            zp = package("zp", "zp.a", { zp_objects[1], path.join(workspace, "zp_native.o") }, zp_objects) }
+        assert(driver.close_resolver_context(context))
+        return built, assets
+    end
+    teardown(function() if workspace then files.remove(workspace) end end)
+
+    local function catalog(handle, name, item)
+        local bytes, err = driver.browser_provider_catalog(handle, name, item.archive, { members = item.members })
+        assert(bytes, err)
+        return { lock = assert(driver.browser_provider_lock(handle, bytes)), catalog = bytes }
+    end
+
+    local function open(assets, extra)
+        return driver.browser_analysis_target("/sdk", { io = memory_pack(assets, "/sdk"), catalog = assets.catalog,
+            providers = extra })
+    end
+
+    it("binds a format-2 catalog to its archive, members and SDK", function()
+        local items, assets = providers()
+        if not items then pending(assets); return end
+        local za = catalog(assets.native, "za.a", items.za)
+        local decoded = assert(graphcodec.decode(za.catalog))
+        assert.equal("titan-browser-catalog-2", decoded.format)
+        assert.equal("za.a", decoded.name)
+        assert.equal(require("titan-compiler.sha256").hex(items.za.archive), decoded.provider_sha256)
+        local target = assert(graphcodec.decode(read(path.join(SDK, "analysis-target"))))
+        assert.same({ release = target.release, build_profile = "validation",
+            fingerprint_sha256 = za.lock.target_fingerprint_sha256 }, decoded.target)
+        assert.same({ "za" }, (function()
+            local names = {}
+            for name in pairs(decoded.modules) do names[#names + 1] = name end
+            return names
+        end)())
+        -- Deterministic, and the same over the catalog-backed handle.
+        local handle = assert(open(assets))
+        assert.equal(za.catalog, catalog(handle, "za.a", items.za).catalog)
+        assert.same({ name = "za.a", catalog_sha256 = require("titan-compiler.sha256").hex(za.catalog),
+            archive_sha256 = decoded.provider_sha256, abi = driver.TITAN_ABI_VERSION,
+            series = driver.TITAN_LIBRARY_VERSION, release = target.release,
+            target_fingerprint_sha256 = za.lock.target_fingerprint_sha256, build_profile = "validation" }, za.lock)
+
+        local function refused(name, item, members, pattern)
+            local bytes, err = driver.browser_provider_catalog(assets.native, name, item.archive,
+                members and { members = members } or nil)
+            assert.is_nil(bytes)
+            assert.truthy(err:find(pattern, 1, true), err)
+        end
+        -- An archive member this build did not compile: a production C payload.
+        refused("zp.a", items.zp, items.zp.members, "not an object this build compiled with the SDK's " ..
+            "validation profile")
+        refused("za.a", items.za, nil, "the object members this build compiled are required")
+        local missing = { table.unpack(items.za.members) }
+        table.remove(missing)
+        refused("za.a", items.za, missing, "not an object this build compiled")
+        local extra = { table.unpack(items.za.members) }
+        extra[#extra + 1] = string.rep("0", 64)
+        refused("za.a", items.za, extra, "lacks compiled object " .. string.rep("0", 64))
+        refused("other.a", items.za, items.za.members, "provider 'other.a' contains module 'za' outside its package 'other'")
+        refused("titan.a", items.za, items.za.members, 'invalid browser provider archive name "titan.a"')
+        refused("za.a", { archive = "!<arch>\n" }, {}, "must contain between 1 and 4096 modules")
+        refused("za.a", { archive = "not an archive" }, {}, "unsupported native container format")
+    end)
+
+    it("verifies each lock before a handle exists and names the mismatched field", function()
+        local items, assets = providers()
+        if not items then pending(assets); return end
+        local za = catalog(assets.native, "za.a", items.za)
+        local zb = catalog(assets.native, "zb.a", items.zb)
+        local function with(lock, change)
+            local copy = {}
+            for key, value in pairs(lock) do copy[key] = value end
+            for key, value in pairs(change) do copy[key] = value end
+            return copy
+        end
+        local flipped = za.catalog:sub(1, -2) .. string.char(za.catalog:byte(-1) ~ 0xff)
+        for _, case in ipairs({
+            { { lock = za.lock, catalog = flipped }, "provider 'za.a': catalog digest does not match its lock (catalog_sha256)" },
+            { { lock = za.lock, catalog = zb.catalog }, "provider 'za.a': catalog digest does not match its lock" },
+            { { lock = with(zb.lock, { name = "zc.a" }), catalog = zb.catalog }, "provider 'zc.a': catalog does not match its lock (name)" },
+            { { lock = with(za.lock, { archive_sha256 = string.rep("a", 64) }), catalog = za.catalog },
+                "catalog does not match its lock (archive_sha256)" },
+            { { lock = with(za.lock, { abi = "1" }), catalog = za.catalog }, "catalog does not match its lock (abi)" },
+            { { lock = with(za.lock, { release = "0.6.0" }), catalog = za.catalog }, "catalog does not match its lock (release)" },
+            { { lock = with(za.lock, { target_fingerprint_sha256 = string.rep("b", 64) }), catalog = za.catalog },
+                "catalog does not match its lock (target_fingerprint_sha256)" },
+            { { lock = with(za.lock, { build_profile = "production" }), catalog = za.catalog },
+                "catalog does not match its lock (build_profile)" },
+            { { lock = with(za.lock, { series = "0.5" }), catalog = za.catalog },
+                "provider 'za.a': lock does not match the SDK analysis-target (series)" },
+            { { lock = with(za.lock, { extra = "x" }), catalog = za.catalog }, 'provider \'za.a\': unknown lock field "extra"' },
+            { { lock = with(za.lock, { catalog_sha256 = za.lock.catalog_sha256:upper() }), catalog = za.catalog },
+                "invalid lock field 'catalog_sha256'" },
+            { { lock = with(za.lock, { name = "titan.a" }), catalog = za.catalog }, 'invalid archive "titan.a"' },
+            { { lock = za.lock }, "provider 'za.a': catalog must be bytes" },
+            { "za", "browser provider #1 must be a { lock, catalog } table" },
+        }) do
+            local handle, err = open(assets, { case[1] })
+            assert.is_nil(handle)
+            assert.truthy(err:find(case[2], 1, true), err)
+        end
+        -- A valid catalog of a different build of the same name fails at its digest.
+        local other = catalog(assets.native, "za.a", items.za2)
+        local handle, err = open(assets, { { lock = za.lock, catalog = other.catalog } })
+        assert.is_nil(handle)
+        assert.truthy(err:find("catalog digest does not match its lock", 1, true), err)
+        handle, err = open(assets, { za, za })
+        assert.is_nil(handle)
+        assert.truthy(err:find("browser providers name 'za.a' twice", 1, true), err)
+        local zq = catalog(assets.native, "zq.a", items.zq)
+        local zqsub = catalog(assets.native, "zq/sub.a", items.zqsub)
+        handle, err = open(assets, { zqsub, zq })
+        assert.is_nil(handle)
+        assert.truthy(err:find("providers 'zq.a' and 'zq/sub.a' both contain module 'zq.sub'", 1, true), err)
+    end)
+
+    it("identifies a handle by its authenticated provider set", function()
+        local items, assets = providers()
+        if not items then pending(assets); return end
+        local za = catalog(assets.native, "za.a", items.za)
+        local zb = catalog(assets.native, "zb.a", items.zb)
+        local za2 = catalog(assets.native, "za.a", items.za2)
+        local sdk_only = assert(open(assets))
+        assert.equal(assets.native.identity, sdk_only.identity)
+        local both = assert(open(assets, { za, zb }))
+        assert.equal(both.identity, assert(open(assets, { zb, za })).identity)
+        local identities = { [sdk_only.identity] = true }
+        for _, set in ipairs({ { za }, { za2 }, { za, zb } }) do
+            local identity = assert(open(assets, set)).identity
+            assert.is_nil(identities[identity])
+            identities[identity] = true
+        end
+        assert.equal(both.identity, assert(open(assets, { za, zb })).identity)
+        local modules = driver.browser_analysis_modules(both)
+        local seen = {}
+        for _, name in ipairs(modules) do seen[name] = true end
+        assert.is_true(seen.za and seen.zb and seen["titan.json"])
+        assert.equal(driver.installed_paths("/sdk", "browser").titan_bin .. "/titan.a", both.provider_file)
+    end)
+
+    it("checks across providers and emits their link order", function()
+        local items, assets = providers()
+        if not items then pending(assets); return end
+        local za = catalog(assets.native, "za.a", items.za)
+        local zb = catalog(assets.native, "zb.a", items.zb)
+        local service = assert(playground.open({ catalog = assets.catalog, analysis_target = assets.analysis_target,
+            absent_modules = assets.absent_modules, providers = { za, zb } }))
+        local main = 'local io = import "io"\nlocal zb = import "zb"\n\nfunction main(args: {string}): integer\n' ..
+            "  local parts = zb.pair()\n  io.print(zb.total(parts))\n  return 0\nend\n"
+        assert.same({}, service:check({ ["main.titan"] = main }))
+        local result = service:emit_c({ ["main.titan"] = main }, string.rep("0", 64))
+        assert.same({}, result.diagnostics)
+        assert.same({ { name = "zb.a", archive_sha256 = zb.lock.archive_sha256 },
+            { name = "za.a", archive_sha256 = za.lock.archive_sha256 },
+            { name = "titan.a", archive_sha256 = assert(graphcodec.decode(assets.analysis_target)).provider_sha256 } },
+            result.providers)
+        -- The emitted unit lowers zb's record against zb's own nominal layouts.
+        assert.truthy(result.files["main.c"]:find("zb", 1, true))
+        local only = 'function main(args: {string}): integer\n  return 0\nend\n'
+        result = service:emit_c({ ["main.titan"] = only }, string.rep("0", 64))
+        assert.same({ { name = "titan.a",
+            archive_sha256 = assert(graphcodec.decode(assets.analysis_target)).provider_sha256 } }, result.providers)
+        local zaonly = 'local za = import "za"\nfunction main(args: {string}): integer\n  return za.base() - 40\nend\n'
+        result = service:emit_c({ ["main.titan"] = zaonly }, string.rep("0", 64))
+        assert.same({ "za.a", "titan.a" }, { result.providers[1].name, result.providers[2].name })
+        assert.has_error(function() service:check({ ["main.titan"] = main, ["zb/extra.titan"] = "" }) end,
+            'project path "zb/extra.titan" shadows package \'zb\'')
+        assert.has_error(function() service:check({ ["main.titan"] = main, ["za.browser.titan"] = "" }) end,
+            'project path "za.browser.titan" shadows package \'za\'')
+    end)
+end)
+
 describe("playground compiler", function()
     local MAIN = 'local io = import "io"\nlocal moons = import "moons"\n\n' ..
         '--- How many moons Saturn has.\nfunction main(args: {string}): integer\n' ..
@@ -1878,8 +2148,28 @@ describe("playground wire protocol", function()
 
         assert.same({ "error", "the playground compiler is not open" }, reply("check"))
         assert.same({ "error", "the catalog is damaged" }, reply("open", "c", "a", "m"))
-        assert.same({ catalog = "c", analysis_target = "a", absent_modules = "m" }, calls.open)
+        assert.same({ catalog = "c", analysis_target = "a", absent_modules = "m", providers = {} }, calls.open)
         opened = service
+        assert.same({ "ok", "true" }, reply("open", "c", "a", "m"))
+        -- Extra providers follow as (canonical JSON lock, catalog) pairs.
+        assert.same({ "ok", "true" }, reply("open", "c", "a", "m",
+            '{"name":"zb.a","release":"0.6.5"}', "zb catalog", '{"name":"za.a"}', "za catalog"))
+        assert.same({ { lock = { name = "zb.a", release = "0.6.5" }, catalog = "zb catalog" },
+            { lock = { name = "za.a" }, catalog = "za catalog" } }, calls.open.providers)
+        calls.open = nil
+        for _, case in ipairs({
+            { { "open", "c", "a" }, "malformed open request" },
+            { { "open", "c", "a", "m", '{"name":"za.a"}' }, "malformed open request" },
+            { { "open", "c", "a", "m", '{ "name":"za.a"}', "catalog" }, "malformed provider lock" },
+            { { "open", "c", "a", "m", '{"release":"x","name":"za.a"}', "catalog" },
+                "provider lock is not canonical JSON" },
+            { { "open", "c", "a", "m", '{"name":"za.a","name":"zb.a"}', "catalog" }, "malformed provider lock" },
+            { { "open", "c", "a", "m", '{"name":1}', "catalog" }, "malformed provider lock" },
+            { { "open", "c", "a", "m", '{"name":"za.a"} ', "catalog" }, "provider lock is not canonical JSON" },
+        }) do
+            assert.same({ "error", case[2] }, reply(table.unpack(case[1])))
+            assert.is_nil(calls.open)
+        end
         assert.same({ "ok", "true" }, reply("open", "c", "a", "m"))
 
         results.check = {}
@@ -2302,6 +2592,84 @@ describe("make playground-sdk directory ownership", function()
         end
         assert.is_nil((strategy:stat(path.join(workspace, "build"))))
         assert.is_nil((strategy:stat(fresh_out)))
+        files.remove(workspace)
+    end)
+
+    it("refuses overlapping or symlinked --provider inputs and parses platform --print-c-objects", function()
+        local helpers = assert(loadfile(path.join(ROOT, "scripts/playground_sdk.lua")))()
+        -- Drive-letter, UNC, and POSIX absolute paths parse in order; wrong
+        -- counts or non-object lines fail closed; within() handles both POSIX and Windows.
+        assert.same({ "C:/work/.native/a.o", "D:\\work\\.native\\b.o", "/tmp/c.o" },
+            assert(helpers.parse_printed_c_objects(
+                "C:/work/.native/a.o\r\nD:\\work\\.native\\b.o\n/tmp/c.o\n", 3, "demo.a")))
+        local parsed, err = helpers.parse_printed_c_objects("C:/work/.native/a.o\n", 2, "demo.a")
+        assert.is_nil(parsed)
+        assert.matches("expected 2 --print-c-objects path(s), got 1", err, 1, true)
+        parsed, err = helpers.parse_printed_c_objects("relative/a.o\n", 1, "demo.a")
+        assert.is_nil(parsed)
+        assert.matches("unexpected --print-c-objects output", err, 1, true)
+        assert.is_true(helpers.within("C:\\Work\\Out\\a", "c:/work/out", true))
+        assert.is_false(helpers.within("C:\\Work\\Out2\\a", "c:/work/out", true))
+        assert.is_true(helpers.within("/tmp/a/b", "/tmp/a", false))
+        assert.is_false(helpers.within("/tmp/ab", "/tmp/a", false))
+        if platform.windows then return end
+        local workspace = temporary.name(); assert(os.remove(workspace)); files.mkdir(workspace)
+        local function run_provider(build_root, out_root, bundle_root, tree_root, extra)
+            local argv = { "env", "PREFIX=" .. PREFIX, "TITAN_INSTALL_TREE=" .. PREFIX,
+                path.join(PREFIX, "bin/lua"), path.join(ROOT, "scripts/playground_sdk.lua"),
+                build_root, out_root, ROOT, "--provider", bundle_root, "demo.a", tree_root }
+            for _, arg in ipairs(extra or {}) do argv[#argv + 1] = arg end
+            argv[#argv + 1] = "demo"
+            return run(argv, ROOT)
+        end
+        local bundle = path.join(workspace, "bundle")
+        files.write(path.join(bundle, ".playground-bundle"), "")
+        local tree = path.join(workspace, "project")
+        files.write(path.join(tree, "demo.titan"), "function answer(): integer return 42 end\n")
+        local fresh_out = path.join(workspace, "out")
+        -- Build dir inside PROVIDER_TREE must fail before copying or mutating.
+        local ok, output = run_provider(path.join(tree, "build"), fresh_out, bundle, tree)
+        assert.is_false(ok)
+        assert.matches("overlaps the provider source tree", output, 1, true)
+        assert.equal("function answer(): integer return 42 end\n", read(path.join(tree, "demo.titan")))
+        -- PROVIDER_TREE inside a previously marked build dir must fail before removal.
+        local marked_build = path.join(workspace, "marked-build")
+        files.write(path.join(marked_build, ".playground-build"), "")
+        local nested_tree = path.join(marked_build, "providers/demo")
+        files.write(path.join(nested_tree, "demo.titan"), "keep me\n")
+        ok, output = run_provider(marked_build, fresh_out, bundle, nested_tree)
+        assert.is_false(ok)
+        assert.matches("overlaps the provider source tree", output, 1, true)
+        assert.equal("keep me\n", read(path.join(nested_tree, "demo.titan")))
+        -- Output overlapping the input bundle or dependency path fails closed.
+        ok, output = run_provider(path.join(workspace, "b1"), bundle, bundle, tree)
+        assert.is_false(ok)
+        assert.matches("overlaps the input playground bundle", output, 1, true)
+        local dep_dir = path.join(workspace, "dep")
+        files.mkdir(dep_dir)
+        ok, output = run_provider(path.join(workspace, "b2"), dep_dir, bundle, tree, { "--provider-path", dep_dir })
+        assert.is_false(ok)
+        assert.matches("overlaps a dependency provider directory", output, 1, true)
+        -- Symlink cycle inside PROVIDER_TREE is refused before any write.
+        local cyc_tree = path.join(workspace, "cyc")
+        files.write(path.join(cyc_tree, "demo.titan"), "function f(): integer return 1 end\n")
+        assert(lfs.link(cyc_tree, path.join(cyc_tree, "loop"), true))
+        ok, output = run_provider(path.join(workspace, "b3"), fresh_out, bundle, cyc_tree)
+        assert.is_false(ok)
+        assert.matches("contains symbolic link", output, 1, true)
+        assert.equal("function f(): integer return 1 end\n", read(path.join(cyc_tree, "demo.titan")))
+        assert.is_nil((strategy:stat(fresh_out)))
+        -- Ancestor symlink followed by `..` resolves physically before overlap checks.
+        local real_root = path.join(workspace, "real_root")
+        local real_sub = path.join(real_root, "sub")
+        files.write(path.join(real_root, "demo.titan"), "function f(): integer return 1 end\n")
+        files.mkdir(real_sub)
+        local link_sub = path.join(workspace, "link_sub")
+        assert(lfs.link(real_sub, link_sub, true))
+        ok, output = run_provider(path.join(real_root, "build"), fresh_out, bundle, link_sub .. "/..")
+        assert.is_false(ok)
+        assert.matches("overlaps the provider source tree", output, 1, true)
+        assert.equal("function f(): integer return 1 end\n", read(path.join(real_root, "demo.titan")))
         files.remove(workspace)
     end)
 end)

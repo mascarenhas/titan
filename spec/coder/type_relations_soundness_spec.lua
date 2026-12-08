@@ -1984,7 +1984,8 @@ describe("type-relation soundness (end-to-end)", function()
             {int_pointer, const_int_pointer, "c_pointer"},
             {int_pointer, void_pointer, "c_object_to_void_pointer"},
             {void_pointer, int_pointer, "c_void_to_object_pointer"},
-            {types.String(), char_pointer, "string_to_c_pointer"},
+            {types.String(), types.CPointer(c_char, {"const"}),
+                "string_to_c_pointer"},
         }) do
             validates_coercion(table.unpack(case))
         end

@@ -597,11 +597,50 @@ local function link_arguments(arguments)
     return argv, forwarded
 end
 
+-- The file a `-framework NAME` link reads under the compiler fallback:
+-- searched strictly through explicit `-F` linker directories (preserving POSIX
+-- symlink/.. traversal as the linker does, never folding `..` lexically and
+-- never reading `-v -E` header search paths). If both a binary and a `.tbd`
+-- stub exist in the same framework bundle, or no explicit `-F` directory
+-- resolves the framework, the fallback declines so the link stays uncached.
+local function resolve_framework(context, _, directories, name)
+    local join = platform.windows and paths.join or platform.join
+    for _, directory in ipairs(directories) do
+        local found = {}
+        local bundle = join(directory, name .. ".framework")
+        for _, candidate in ipairs({ name, name .. ".tbd" }) do
+            local filename = join(bundle, candidate)
+            local stat, err = context.io:stat(filename)
+            if err then error(err, 0) end
+            if stat and stat.kind == "file" and context.io:readable(filename) then
+                found[#found + 1] = filename
+            end
+        end
+        if #found > 1 then
+            return nil, "ambiguous native framework binary and stub: " .. name
+        elseif #found == 1 then
+            return found[1]
+        end
+    end
+    return nil, "cannot resolve native framework: " .. name
+end
+
+local function compiler_defines_framework_dirs(compiler_argv)
+    local args = link_arguments(compiler_argv)
+    for index = 2, #args do
+        local flag = args[index]
+        if flag == "-F" or flag:sub(1, 2) == "-F" then return true end
+    end
+    return false
+end
+
 compiler_libraries = function(context, request)
     if type(request.compiler_argv) ~= "table" or #request.compiler_argv == 0 then
         return nil, "native library fallback requires compiler argv"
     end
     local directories, inputs, static = {}, {}, request.static or false
+    local framework_directories = {}
+    local compiler_has_framework_dirs = compiler_defines_framework_dirs(request.compiler_argv)
     local argv, forwarded = link_arguments(request.argv)
     local index = 1
     while index <= #argv do
@@ -615,6 +654,14 @@ compiler_libraries = function(context, request)
             else inputs[#inputs + 1] = { name = value, static = static } end
         elseif flag:sub(1, 2) == "-L" then directories[#directories + 1] = flag:sub(3)
         elseif flag:sub(1, 2) == "-l" then inputs[#inputs + 1] = { name = flag:sub(3), static = static }
+        elseif flag == "-F" or flag == "-framework" then
+            index = index + 1
+            local value = argv[index]
+            if not value or value == "" then return nil, "incomplete native framework option" end
+            if flag == "-F" then framework_directories[#framework_directories + 1] = value
+            else inputs[#inputs + 1] = { framework = value } end
+        elseif flag:sub(1, 2) == "-F" then
+            framework_directories[#framework_directories + 1] = flag:sub(3)
         elseif flag == "-static" then static = true
         elseif forwarded[index] and flag == "-Bstatic" then static = true
         elseif forwarded[index] and flag == "-Bdynamic" then static = false
@@ -645,7 +692,17 @@ compiler_libraries = function(context, request)
     end
     local files = {}
     for _, item in ipairs(inputs) do
-        if item.path then
+        if item.framework then
+            -- A framework flag is never certified without the file it reads,
+            -- nor when the configured compiler argv itself sets -F paths.
+            if compiler_has_framework_dirs then
+                return nil, "configured compiler defines framework search paths: " .. item.framework
+            end
+            local selected, err = resolve_framework(context, request, framework_directories,
+                item.framework)
+            if not selected then return nil, err end
+            files[#files + 1] = selected
+        elseif item.path then
             local filename = absolute(context, item.path)
             local stat, err = context.io:stat(filename)
             if err ~= nil then error(err, 0) end

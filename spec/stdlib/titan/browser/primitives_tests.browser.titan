@@ -896,7 +896,9 @@ local function run_bytes_mode2_and_owned(...: Value): Value
   const f32_src: owned float[] = foreign float.new_array(4)
   f32_src[0] = 1.5
   f32_src[1] = -0.0
-  const nan_bits: foreign *uint32_t = foreign uint32_t.new()
+  -- An owned buffer the local roots; a scalar allocation decayed straight to
+  -- a raw pointer would have no owner (Decision 26).
+  const nan_bits: owned uint32_t[] = foreign uint32_t.new_array(1)
   nan_bits[0] = 0x7fc00000
   ffi.memcpy((f32_src as foreign *float) + 2, nan_bits, 4)
   f32_src[3] = -42.25
@@ -1191,6 +1193,187 @@ local function run_bytes_webgl(...: Value): Value
       browser.webgl_tex_sub_image_2d(wrapped_gl, GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, px)
     end, nil, "narrowed own WebGL wrapper texSubImage2D denied")
   end
+  return Value.is_boolean(true)
+end
+
+-- §4.3 pointer and counted leaf sinks (P0D-11). The page records every native
+-- leaf call (`sink_records`) and checks that its view aliases Wasm memory.
+local function byte_pointer(bytes: owned unsigned char[], offset: integer): foreign const *void
+  const base: foreign const *unsigned char = bytes
+  const raw: foreign const *void = base + offset
+  return raw
+end
+
+local function writable_pointer(bytes: owned unsigned char[], offset: integer): foreign *void
+  const base: foreign *unsigned char = bytes
+  const raw: foreign *void = base + offset
+  return raw
+end
+
+local function filled(count: integer, first: integer): owned unsigned char[]
+  const bytes: owned unsigned char[] = foreign unsigned char.new_array(count)
+  for index = 0, count - 1 do bytes[index] = ((first + index) % 256) as foreign unsigned char end
+  return bytes
+end
+
+local function page(name: string, ...: Value): Value
+  const fn = browser.binding(name)
+  defer fn:close()
+  return fn:call(...)
+end
+
+local function run_bytes_sinks(...: Value): Value
+  const gl = browser.binding("webgl_ctx")
+  defer gl:close()
+  const ctx2d = browser.binding("canvas_ctx")
+  defer ctx2d:close()
+  const GL_ARRAY_BUFFER = 0x8892
+  const GL_STATIC_DRAW = 0x88E4
+  const GL_TEXTURE_2D = 0x0DE1
+  const GL_RGBA = 0x1908
+  const GL_RED = 0x1903
+  const GL_UNSIGNED_BYTE = 0x1401
+  const GL_FLOAT = 0x1406
+  const GL_INVALID_OPERATION = 0x0502
+
+  -- bufferData: a pointer source, then the size overload for no bytes.
+  const vertices = filled(16, 1)
+  browser.webgl_buffer_data_ptr(gl, GL_ARRAY_BUFFER, byte_pointer(vertices, 0), 16, GL_STATIC_DRAW)
+  browser.webgl_buffer_data_ptr(gl, GL_ARRAY_BUFFER, nil, 0, GL_STATIC_DRAW)
+  browser.webgl_buffer_data_ptr(gl, GL_ARRAY_BUFFER, byte_pointer(vertices, 0), 0, GL_STATIC_DRAW)
+  browser.webgl_buffer_data_ptr(gl, GL_ARRAY_BUFFER, byte_pointer(vertices, 0), 16, GL_STATIC_DRAW)
+  browser.webgl_buffer_sub_data_ptr(gl, GL_ARRAY_BUFFER, 4, byte_pointer(vertices, 8), 8)
+  browser.webgl_buffer_sub_data_ptr(gl, GL_ARRAY_BUFFER, 0, nil, 0)
+
+  -- texImage2D: storage without data, then a 2x2 RGBA image from a pointer.
+  page("bind_rgba_texture")
+  browser.webgl_tex_image_2d_ptr(gl, GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, nil, 0)
+  const rgba = filled(16, 10)
+  browser.webgl_tex_image_2d_ptr(gl, GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE,
+      byte_pointer(rgba, 0), 16)
+  test.assert(expect_boolean(page("gl_clean")), "texImage2D raised a GL error")
+
+  -- readPixels under PACK_ALIGNMENT 1 and PACK_ROW_LENGTH 3: (h - 1) * 12 + w * 4
+  -- bytes into an exactly sized destination between guard bytes.
+  page("pack_rows", Value.is_integer(3))
+  const readback: owned unsigned char[] = foreign unsigned char.new_array(28)
+  for index = 0, 27 do readback[index] = 0xAA end
+  browser.webgl_read_pixels_u8(gl, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, readback, 4, 20)
+  test.assert(expect_boolean(page("gl_clean")), "readPixels raised a GL error")
+  for index = 0, 3 do
+    test.assert(readback[index] == 0xAA and readback[24 + index] == 0xAA, "readPixels wrote a guard byte")
+  end
+  for index = 0, 7 do
+    test.assert(readback[4 + index] == rgba[index], "readPixels row 0 differs")
+    test.assert(readback[16 + index] == rgba[8 + index], "readPixels row 1 differs")
+  end
+  for index = 12, 15 do test.assert(readback[index] == 0xAA, "readPixels wrote row padding") end
+  -- One byte short: a GL error, nothing written, and no raise.
+  const too_short: owned unsigned char[] = foreign unsigned char.new_array(19)
+  for index = 0, 18 do too_short[index] = 0x55 end
+  browser.webgl_read_pixels_ptr(gl, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, writable_pointer(too_short, 0), 19)
+  test.assert(expect_integer(page("gl_error")) == GL_INVALID_OPERATION, "short readPixels is not INVALID_OPERATION")
+  for index = 0, 18 do test.assert(too_short[index] == 0x55, "short readPixels wrote its destination") end
+  -- Signed origins read outside the framebuffer without a host failure.
+  browser.webgl_read_pixels_ptr(gl, -1, -1, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, writable_pointer(readback, 4), 20)
+  test.assert(expect_boolean(page("gl_clean")), "negative readPixels origin raised a GL error")
+  browser.webgl_read_pixels_ptr(gl, 0, 0, 0, 0, GL_RGBA, GL_UNSIGNED_BYTE, nil, 0)
+  page("pack_rows", Value.is_integer(0))
+
+  -- texSubImage2D into an R8 atlas of stride 4: the dirty 3x2 rectangle at
+  -- (1, 1) ends at the allocation's last byte, (2 - 1) * 4 + 3 bytes.
+  if expect_boolean(page("bind_r8_atlas")) then
+    const atlas = filled(12, 100)
+    browser.webgl_tex_sub_image_2d_ptr(gl, GL_TEXTURE_2D, 0, 1, 1, 3, 2, GL_RED, GL_UNSIGNED_BYTE,
+        byte_pointer(atlas, 5), 7)
+    test.assert(expect_boolean(page("gl_clean")), "R8 atlas upload raised a GL error")
+    browser.webgl_tex_sub_image_2d_ptr(gl, GL_TEXTURE_2D, 0, 1, 1, 3, 2, GL_RED, GL_UNSIGNED_BYTE,
+        byte_pointer(atlas, 5), 6)
+    test.assert(expect_integer(page("gl_error")) == GL_INVALID_OPERATION, "short atlas source is not INVALID_OPERATION")
+    page("unpack_rows", Value.is_integer(0))
+  end
+  browser.webgl_tex_sub_image_2d_ptr(gl, GL_TEXTURE_2D, 0, 0, 0, 0, 0, GL_RGBA, GL_UNSIGNED_BYTE, nil, 0)
+
+  -- putImageData of an opaque 2x2 frame: plain, then through a dirty rectangle
+  -- with a negative origin.
+  const frame = filled(16, 0)
+  for index = 3, 15, 4 do frame[index] = 255 end
+  browser.canvas_put_image_data_ptr(ctx2d, byte_pointer(frame, 0), 16, 2, 2, 0, 0)
+  browser.canvas_put_image_data_u8(ctx2d, frame, 2, 2, -1, -1, -1, -1, 3, 3)
+  test.assert(expect_boolean(page("canvas_matches", Value.is_integer(0))), "putImageData pixels differ")
+
+  -- Memory growth replaces the buffer each later view must alias.
+  const ballast: owned unsigned char[] = foreign unsigned char.new_array(48 * 1024 * 1024)
+  ballast[0] = 1
+  browser.webgl_buffer_sub_data_ptr(gl, GL_ARRAY_BUFFER, 0, byte_pointer(vertices, 0), 16)
+  browser.canvas_put_image_data_ptr(ctx2d, byte_pointer(frame, 0), 16, 2, 2, 0, 0)
+
+  -- Host failures raise; Titan-side contract violations raise before the host.
+  expect_browser_error(function ()
+    browser.webgl_buffer_sub_data_ptr(gl, GL_ARRAY_BUFFER, 0, byte_pointer(vertices, 0), 0x7fffffff)
+  end, "memory range", "range past linear memory")
+  const floats = filled(20, 0)
+  expect_browser_error(function ()
+    browser.webgl_tex_sub_image_2d_ptr(gl, GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_FLOAT,
+        byte_pointer(floats, 1), 16)
+  end, "alignment", "misaligned float source")
+  expect_browser_error(function ()
+    browser.webgl_read_pixels_ptr(gl, 0, 0, 1, 1, GL_RGBA, 0x9999, writable_pointer(readback, 4), 4)
+  end, "pixel_type", "unsupported readPixels pixel type")
+  expect_browser_error(function ()
+    browser.canvas_put_image_data_ptr(ctx2d, byte_pointer(frame, 0), 15, 2, 2, 0, 0)
+  end, "RGBA byte length", "putImageData length mismatch")
+  expect_any_error(function ()
+    browser.webgl_buffer_sub_data_ptr(gl, GL_ARRAY_BUFFER, 0, nil, 4)
+  end, "nil but byte_length is nonzero", "nil source with bytes")
+  expect_any_error(function ()
+    browser.webgl_read_pixels_u8(gl, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, readback, 25, 4)
+  end, "count is out of bounds", "counted readback past its array")
+  expect_any_error(function ()
+    browser.webgl_read_pixels_u8(gl, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, readback, 29)
+  end, "offset is out of bounds", "counted readback offset past its array")
+  expect_any_error(function ()
+    browser.canvas_put_image_data_u8(ctx2d, frame, 2, 2, 0, 0, 1)
+  end, "needs all four", "partial dirty rectangle")
+  expect_any_error(function ()
+    browser.webgl_read_pixels_ptr(gl, 0x80000000, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, nil, 0)
+  end, "signed 32-bit range", "coordinate outside signed 32-bit range")
+  return Value.is_boolean(true)
+end
+
+-- One operation each, for the page's operation-specific grant checks.
+local function sink_buffer_sub(...: Value): Value
+  const gl = browser.binding("webgl_ctx")
+  defer gl:close()
+  browser.webgl_buffer_sub_data_ptr(gl, 0x8892, 0, byte_pointer(filled(4, 0), 0), 4)
+  return Value.is_boolean(true)
+end
+
+local function sink_buffer_data(...: Value): Value
+  const gl = browser.binding("webgl_ctx")
+  defer gl:close()
+  browser.webgl_buffer_data_ptr(gl, 0x8892, byte_pointer(filled(4, 0), 0), 4, 0x88E4)
+  return Value.is_boolean(true)
+end
+
+local function sink_tex_image(...: Value): Value
+  const gl = browser.binding("webgl_ctx")
+  defer gl:close()
+  browser.webgl_tex_image_2d_ptr(gl, 0x0DE1, 0, 0x1908, 1, 1, 0x1908, 0x1401, byte_pointer(filled(4, 0), 0), 4)
+  return Value.is_boolean(true)
+end
+
+local function sink_read_pixels(...: Value): Value
+  const gl = browser.binding("webgl_ctx")
+  defer gl:close()
+  browser.webgl_read_pixels_u8(gl, 0, 0, 1, 1, 0x1908, 0x1401, filled(4, 0))
+  return Value.is_boolean(true)
+end
+
+local function sink_put_image(...: Value): Value
+  const ctx2d = browser.binding("canvas_ctx")
+  defer ctx2d:close()
+  browser.canvas_put_image_data_u8(ctx2d, filled(4, 0), 1, 1, 0, 0)
   return Value.is_boolean(true)
 end
 
@@ -2287,6 +2470,12 @@ do
   publish("run_bytes_under_mutated_accessors", run_bytes_under_mutated_accessors)
   publish("run_dataview_error_under_hooks", run_dataview_error_under_hooks)
   publish("run_bytes_webgl", run_bytes_webgl)
+  publish("run_bytes_sinks", run_bytes_sinks)
+  publish("sink_buffer_sub", sink_buffer_sub)
+  publish("sink_buffer_data", sink_buffer_data)
+  publish("sink_tex_image", sink_tex_image)
+  publish("sink_read_pixels", sink_read_pixels)
+  publish("sink_put_image", sink_put_image)
   publish("run_vm_blob_probe", run_vm_blob_probe)
   publish("run_promise_suite", run_promise_suite)
   publish("start_pending_async", start_pending_async)

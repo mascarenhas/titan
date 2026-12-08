@@ -108,6 +108,32 @@ playground-sdk: ## Build the browser playground compiler and its link-only SDK b
 	  $(foreach source,$(BROWSER_LPEGLABEL_SOURCES),--lpeglabel-source $(call make_shell_quote,$(source))) \
 	  $(BROWSER_STDLIB_ROOTS)
 
+# Implementation notes: doc/implementation/playground-bundle.md
+# Builds PROVIDER_ROOTS from PROVIDER_TREE (plus PROVIDER_C_SOURCES, relative
+# to the tree, and dependency providers from PROVIDER_PATH) against the SDK the
+# bundle PLAYGROUND_OUT was built from, then writes PROVIDER_OUT/<stem>.a.gz,
+# <stem>_catalog.bin and <stem>.lock.json for PROVIDER_NAME (e.g. cui.a).
+PROVIDER_PATH ?=
+PROVIDER_C_SOURCES ?=
+.PHONY: playground-provider
+playground-provider: ## Package one extra playground provider (PROVIDER_NAME, PROVIDER_TREE, PROVIDER_ROOTS) for PLAYGROUND_OUT into PROVIDER_OUT
+	@test -n $(call make_shell_quote,$(strip $(PROVIDER_NAME))) || { echo 'playground-provider: PROVIDER_NAME is required' >&2; exit 2; }
+	@test -n $(call make_shell_quote,$(strip $(PROVIDER_TREE))) || { echo 'playground-provider: PROVIDER_TREE is required' >&2; exit 2; }
+	@test -n $(call make_shell_quote,$(strip $(PROVIDER_ROOTS))) || { echo 'playground-provider: PROVIDER_ROOTS is required' >&2; exit 2; }
+	@test -n $(call make_shell_quote,$(strip $(PROVIDER_OUT))) || { echo 'playground-provider: PROVIDER_OUT is required' >&2; exit 2; }
+	+@$(RECURSIVE_WRAPPER_GUARD) $(TITAN_JOBS_CHECK) \
+	unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 TITAN_TARGET; \
+	$(BROWSER_SDK_ENV) TITAN_JOBS=$(call make_shell_quote,$(TITAN_JOBS)) \
+	$(call make_shell_quote,$(TITAN_LUA)) -E scripts/playground_sdk.lua \
+	  $(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(TITAN_PLAYGROUND_BUILD_DIR))) \
+	  $(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(PROVIDER_OUT))) \
+	  $(call make_shell_quote,$(call BROWSER_NATIVE_PATH,.)) \
+	  --provider $(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(PLAYGROUND_OUT))) \
+	  $(call make_shell_quote,$(PROVIDER_NAME)) $(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(PROVIDER_TREE))) \
+	  $(foreach directory,$(PROVIDER_PATH),--provider-path $(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(directory)))) \
+	  $(foreach source,$(PROVIDER_C_SOURCES),--c-source $(call make_shell_quote,$(source))) \
+	  $(PROVIDER_ROOTS)
+
 # Implementation notes: doc/implementation/build-script-audit.md#installation-and-publication
 uninstall-browser-sdk: ## Remove the files browser-sdk installed, keeping other files in their directory
 	$(call make_shell_quote,$(TITAN_LUA)) -E scripts/titan_install.lua uninstall-browser-sdk \

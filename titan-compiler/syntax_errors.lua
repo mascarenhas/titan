@@ -120,7 +120,25 @@ local errors = {
 
    ForeignReturnColon = "Expected ':' before the foreign function result type.",
 
-   ForeignTypeMember = "Expected an allocation or layout operation after the foreign type.",
+   ForeignTypeMember = "Expected '{' or an allocation or layout operation after the foreign type.",
+
+   RCurlyCLiteral = "Expected '}' to close the C struct literal.",
+
+   NameCLiteralField = "Expected a field name in the C struct literal.",
+
+   AssignCLiteralField = "Expected '=' after the C struct literal field name.",
+
+   ExpCLiteralField = "Expected an expression after '=' in the C struct literal.",
+
+   ExpScope = "Expected a state scope after 'in'.",
+
+   DoScope = "Expected 'do' after the state scope.",
+
+   EndScope = "Expected 'end' to close the 'in' block.",
+
+   AdoptCatch = "A state-adopting 'in' block needs a 'catch' clause: an error must not unwind into the C caller.",
+
+   PublishElse = "An 'else' clause belongs to a state-adopting 'in' block inside a foreign function.",
 
    AssignField = "Expected '=' after the constructor field key.",
 

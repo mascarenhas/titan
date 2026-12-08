@@ -372,8 +372,19 @@ function coder._code_boxed_numeric_predicate(
     end
 
     if resolved._tag == "Type.CInteger" then
+        local first = "if"
+        if types.is_c_bool(resolved) then
+            -- An erased `_Bool` is a Lua boolean. The integer arm below keeps
+            -- accepting 0/1, which is what a producer built by 0.6.4 boxes.
+            lines[#lines + 1] = render([[
+                if (ttisboolean($SOURCE)) {
+                    $RESULT = 1;
+                }
+            ]], { SOURCE = source, RESULT = result })
+            first = "else if"
+        end
         branch("ttisinteger(" .. source .. ")", types.Integer(),
-            "ivalue(" .. source .. ")", "if")
+            "ivalue(" .. source .. ")", first)
         if not strict then
             local value_decl, value = newtmp(ctx, types.Float())
             local integer_decl, integer = newtmp(ctx, types.Integer())
@@ -423,11 +434,24 @@ function coder._code_checked_boxed_numeric(
     local resolved = coder._resolve_cast_type(target)
     local tag_name = resolved._tag == "Type.CInteger"
         and "C-integer" or "C-float"
+    local boolean_arm = ""
+    if types.is_c_bool(resolved) then
+        boolean_arm = render([[
+            if (ttisboolean($SOURCE)) {
+                $CVAR = (($CT)!l_isfalse($SOURCE));
+            } else
+        ]], {
+            SOURCE = source,
+            CVAR = cvar,
+            CT = coder._render_c_type_name(target),
+        })
+    end
     return render([[
         $PREDICATE_STATS
         if (TITAN_UNLIKELY(!($PREDICATE))) {
             $THROW
         }
+        $BOOLEAN_ARM
         if (ttisinteger($SOURCE)) {
             $CVAR = (($CT)ivalue($SOURCE));
         } else {
@@ -435,6 +459,7 @@ function coder._code_checked_boxed_numeric(
         }
     ]], {
         PREDICATE_STATS = predicate_stats,
+        BOOLEAN_ARM = boolean_arm,
         PREDICATE = predicate,
         SOURCE = source,
         CVAR = cvar,

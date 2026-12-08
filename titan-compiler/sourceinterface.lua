@@ -189,7 +189,7 @@ local SCHEMAS = {
     ["Type.CStruct"] = {
         { "cname", "name" }, { "tagname", "name" },
         { "typedef", "name" }, { "origin", "atom" },
-        { "has_const_member", "flag" },
+        { "has_const_member", "flag" }, { "opaque_builtin", "atom" },
         { "_c_tag_scope", "atom" }, { "_ffi_scope", "atom" },
         { "_c_origin_header", "header" },
     },
@@ -203,6 +203,7 @@ local SCHEMAS = {
     ["Type.CField"] = {
         { "owner", "maybe_type" }, { "name", "atom" }, { "type", "type" },
         { "bitfield", "extent" }, { "flexible_array", "atom" },
+        { "anon_path", "optional_string_list" }, { "explicit_signed", "flag" },
         { "_ffi_scope", "atom" }, { "_c_origin_header", "header" },
     },
     ["Type.CTypedef"] = {
@@ -413,7 +414,9 @@ function Encoder:descriptor(value, label)
        and not value._c_declaration_spelling then
         fail("unspellable anonymous C enum reached a source interface")
     elseif tag == "Type.CStruct" or tag == "Type.CUnion" then
-        if not types.is_c_lua_state(value) then
+        -- lua_State and the state scope builtins have no header layout:
+        -- their names alone identify them.
+        if not types.is_c_lua_state(value) and not value.opaque_builtin then
             self:require_aggregate_origin(value, tag)
         end
     end

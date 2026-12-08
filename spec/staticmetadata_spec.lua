@@ -1162,6 +1162,132 @@ describe("static compiled-module metadata", function()
             assert.matches("invalid relative provider in dynamic_providers", err, 1, true)
         end)
 
+        it("keeps an exported link stream ordered, repeated and optional", function()
+            local stream = { "l:A", "l:B", "l:A", "f:Cocoa", "l:stdc++", "l:X11.6" }
+            local encoded = "l:A\nl:B\nl:A\nf:Cocoa\nl:stdc++\nl:X11.6"
+            assert.equal(encoded, staticmetadata.encode_link_inputs(stream))
+            assert.same(stream, staticmetadata.decode_link_inputs(encoded))
+            assert.same({ "-lA", "-lB", "-lA", "-framework", "Cocoa", "-lstdc++", "-lX11.6" },
+                staticmetadata.link_input_arguments(stream))
+            local payload = assert(staticmetadata.render("pkg.mod", ABI, TYPES, nil,
+                { "a.dep" }, nil, { ["dep.owner"] = "dep.so" }, stream))
+            assert.equal([[
+-- Titan archive module metadata v1
+return {
+    ["pkg.mod"] = {
+        abi = "2",
+        types = "Module(\"pkg.mod\",{}, {})",
+        imports = {
+            "a.dep",
+        },
+        dynamic_providers = {
+            ["dep.owner"] = "dep.so",
+        },
+        link_inputs = {
+            "l:A",
+            "l:B",
+            "l:A",
+            "f:Cocoa",
+            "l:stdc++",
+            "l:X11.6",
+        },
+    },
+}
+]], payload)
+            local entry = assert(staticmetadata.validate(payload, "archive"))
+            assert.same(stream, entry.link_inputs)
+            -- A provider built without the options keeps the 0.6.4 key set.
+            assert.is_nil(assert(staticmetadata.validate(PAYLOAD, "legacy")).link_inputs)
+            assert.equal(PAYLOAD, staticmetadata.render("pkg.mod", ABI, TYPES, nil, nil, nil, nil, nil))
+
+            local long = ("n"):rep(staticmetadata.MAX_LINK_INPUT_NAME)
+            assert.is_true(staticmetadata.valid_link_input("l:" .. long))
+            for _, entry in ipairs({ "", "l:", "f:", "A", "x:A", "L:A", "l:-A", "l:.A", "l:+A",
+                    "l::A", "l:a/b", "l:a\\b", "l:a=b", "l:a,b", "l:a b", "l:a\nb", "l:a:b",
+                    "f:Cocoa+", "f:-Cocoa", "f:a/b", " l:A", "l:A ", "l:" .. long .. "n",
+                    false, 1, {} }) do
+                assert.is_false(staticmetadata.valid_link_input(entry), tostring(entry))
+                assert.is_nil(staticmetadata.encode_link_inputs({ "l:A", entry }))
+            end
+            local full = {}
+            for index = 1, staticmetadata.MAX_LINK_INPUTS do full[index] = "l:A" end
+            assert(staticmetadata.encode_link_inputs(full))
+            full[#full + 1] = "l:A"
+            for _, invalid in ipairs({ {}, full, setmetatable({ "l:A" }, {}), { [2] = "l:A" },
+                    { "l:A", extra = "l:B" }, "l:A" }) do
+                local rendered, err = staticmetadata.render("pkg.mod", ABI, TYPES, nil, nil, nil,
+                    nil, invalid)
+                assert.is_nil(rendered)
+                assert.matches("link_inputs", err, 1, true)
+            end
+            for _, malformed in ipairs({ "", "\n", "l:A\n", "\nl:A", "l:A\n\nl:B", "l:A\r\nl:B",
+                    "l:A\nx:B", "l:-A" }) do
+                assert.is_nil(staticmetadata.decode_link_inputs(malformed), malformed)
+            end
+            for _, variant in ipairs({
+                (payload:gsub('"l:B"', '"l:b/c"')),
+                (payload:gsub('            "l:B",\n', "")):gsub('"l:A",\n            "f:Cocoa"',
+                    '"l:A", "f:Cocoa"'),
+                (payload:gsub("        link_inputs = {.-        },\n", "        link_inputs = {\n        },\n")),
+                (payload:gsub("(        dynamic_providers = {.-        },\n)(        link_inputs = {.-        },\n)",
+                    "%2%1")),
+            }) do
+                assert.not_equal(payload, variant)
+                assert.is_nil(staticmetadata.validate(variant, "archive"))
+            end
+            -- Optional link_provider records the owning producer alongside link_inputs.
+            local with_prov = assert(staticmetadata.render("pkg.mod", ABI, TYPES, nil, nil, nil, nil,
+                { "l:A" }, "pkg"))
+            local parsed_prov = assert(staticmetadata.validate(with_prov, "archive"))
+            assert.equal("pkg", parsed_prov.link_provider)
+            local bad_prov, bad_prov_err = staticmetadata.render("pkg.mod", ABI, TYPES, nil, nil, nil, nil,
+                nil, "pkg")
+            assert.is_nil(bad_prov)
+            assert.matches("link_provider requires link_inputs", bad_prov_err, 1, true)
+            bad_prov, bad_prov_err = staticmetadata.render("pkg.mod", ABI, TYPES, nil, nil, nil, nil,
+                { "l:A" }, "bad/name")
+            assert.is_nil(bad_prov)
+            assert.matches("invalid metadata link_provider", bad_prov_err, 1, true)
+        end)
+
+        it("classifies regular archive members structurally without a target fingerprint", function()
+            local function member(name, data)
+                return string.format("%-16s%-12s%-6s%-6s%-8s%-10d`\n", name, "0", "0", "0", "644",
+                    #data) .. data .. (#data % 2 == 1 and "\n" or "")
+            end
+            local valid_wasm = "\0asm\1\0\0\0\0\9\7linking\2"
+            local valid_elf = elf_object("", { section_name = ".text" })
+            local long = "a-rather-long-member-name.o"
+            local gnu = "!<arch>\n" .. member("/", "\0\0\0\0") .. member("//", long .. "/\n") ..
+                member("/0", valid_wasm) .. member("elf.o/", valid_elf)
+            assert.same({ { name = long, kind = "wasm" }, { name = "elf.o", kind = "elf" } },
+                assert(staticmetadata.archive_member_kinds(gnu, "gnu.a")))
+            local bsd = "!<arch>\n" .. member("#1/20", "__.SYMDEF SORTED\0\0\0\0") ..
+                member("#1/8", "wasm.o\0\0" .. valid_wasm)
+            assert.same({ { name = "wasm.o", kind = "wasm" } },
+                assert(staticmetadata.archive_member_kinds(bsd, "bsd.a")))
+            assert.same({}, assert(staticmetadata.archive_member_kinds("!<arch>\n", "empty.a")))
+            -- A final linked Wasm image (valid module, no linking section), an
+            -- empty 8-byte core module, a truncated Wasm object, and plain text
+            -- are all rejected structurally.
+            local final_wasm = "\0asm\1\0\0\0\1\4\1\96\0\0\3\2\1\0\7\5\1\1f\0\0\10\4\1\2\0\11"
+            local truncated_wasm = "\0asm\1\0\0\0\0\9\7link"
+            for _, case in ipairs({
+                { "!<thin>\n", "thin archives are not supported" },
+                { "not an archive", "invalid regular archive magic" },
+                { gnu:sub(1, -4), "outside the input" },
+                { "!<arch>\n" .. member("/7", valid_wasm), "no long-name table" },
+                { "!<arch>\n" .. member("img.wasm/", final_wasm), "Wasm object has no linking section" },
+                { "!<arch>\n" .. member("empty.o/", "\0asm\1\0\0\0"), "Wasm object has no linking section" },
+                { "!<arch>\n" .. member("trunc.o/", truncated_wasm), "outside the input" },
+                { "!<arch>\n" .. member("text.o/", "plain"), "unsupported native object format" },
+            }) do
+                local members, err = staticmetadata.archive_member_kinds(case[1], "bad.a")
+                assert.is_nil(members)
+                assert.matches(case[2], err, 1, true)
+            end
+        end)
+
         it("keeps physical layouts independent from semantic-only readers", function()
             local payload = assert(staticmetadata.render("pkg.mod", ABI, TYPES, "layout-bytes"))
             local semantic = assert(staticmetadata.validate(payload, "analysis", {
@@ -2720,6 +2846,19 @@ return {
             local result = assert(scan(fat_container(
                 universal_slices(PAYLOAD))))
             assert.equal(2, #result.slices)
+            local kinds = assert(staticmetadata.archive_member_kinds(
+                fat_container(universal_slices(PAYLOAD)), "universal.a"))
+            assert.same({
+                { name = "module.o", kind = "macho" },
+                { name = "module.o", kind = "macho" },
+            }, kinds)
+            local fat_obj = fat_container({
+                { cputype = 0x01000007, cpusubtype = 3,
+                  bytes = macho_object(PAYLOAD, { cputype = 0x01000007, cpusubtype = 3 }) },
+            })
+            local bad_kinds, bad_err = staticmetadata.archive_member_kinds(fat_obj, "not-an-archive.a")
+            assert.is_nil(bad_kinds)
+            assert.matches("not a universal archive", bad_err, 1, true)
             assert.equal(1, #result.slices[1].members)
             assert.equal(result.slices[2].offset +
                 result.slices[2].members[1].header_offset,

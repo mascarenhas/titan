@@ -32,6 +32,9 @@ const linkPlan = JSON.parse(new TextDecoder().decode(await asset('link-plan.json
 assert.deepEqual(linkPlan.provider_archive, {
   path: 'titan.a.gz', encoding: 'gzip', bytes: providerRaw.length, sha256: providerSha,
 });
+assert.deepEqual(linkPlan.providers, [
+  {name: 'titan.a', path: 'titan.a.gz', encoding: 'gzip', bytes: providerRaw.length, sha256: providerSha},
+]);
 assert.ok(Buffer.from(assets.analysisTarget).includes(Buffer.from(providerSha, 'utf8')));
 // A damaged catalog fails the open itself.
 const damaged = assets.catalog.slice();
@@ -97,6 +100,7 @@ assert.deepEqual(emitted.units, ['main.c', 'moons.c']);
 assert.equal(emitted.entry, '.titan-links/main/synthetic/main__entrypoint.c');
 assert.ok(emitted.files[emitted.entry].includes('0123456789abcdef'));
 assert.ok(!emitted.files['main.c'].includes('titan_source'));
+assert.deepEqual(emitted.providers, [{name: 'titan.a', archiveSha256: providerSha}]);
 
 // Exercise Tier-1 virtual .d.ts compilation through generate_dts, check,
 // hover, complete, and emit_c (including cursor inside .d.ts returning null
@@ -358,6 +362,81 @@ assert.throws(() => compiler.build_trace({linked: new Uint8Array(), map: 7, iden
 assert.throws(() => compiler.prepare_trace('not bytes'), TypeError);
 assert.throws(() => compiler.prepare_trace(new Uint8Array([1, 2, 3])), /invalid Wasm header/);
 assert.deepEqual(compiler.check(files), []);
+
+// Extra providers packaged by `make playground-provider`: `zb` imports `za`,
+// so the link order [zb.a, za.a, titan.a] is the reverse of the sorted names.
+const packages = process.argv[3];
+if (packages) {
+  const packaged = async stem => {
+    const manifest = JSON.parse(new TextDecoder().decode(await readFile(join(packages, `${stem}.lock.json`))));
+    const archive = gunzipSync(await readFile(join(packages, manifest.archive.path)));
+    assert.equal(archive.length, manifest.archive.bytes);
+    return {lock: manifest.lock, archive,
+      catalog: new Uint8Array(await readFile(join(packages, manifest.catalog.path)))};
+  };
+  const za = await packaged('za');
+  const zb = await packaged('zb');
+  assert.deepEqual(Object.keys(za.lock).sort(), ['abi', 'archive_sha256', 'build_profile', 'catalog_sha256',
+    'name', 'release', 'series', 'target_fingerprint_sha256']);
+  assert.equal(za.lock.build_profile, 'validation');
+  assert.match(za.lock.release, /^0\.6\.\d+$/);
+  assert.equal(za.lock.series, '0.6');
+  const withProviders = await openCompiler({...assets,
+    providers: [{lock: zb.lock, catalog: zb.catalog}, {lock: za.lock, catalog: za.catalog}]});
+  const app = {'main.titan': `local io = import "io"
+local zb = import "zb"
+
+function main(args: {string}): integer
+  local parts = zb.pair()
+  io.print(zb.total(parts))
+  return 0
+end
+`};
+  assert.deepEqual(withProviders.check(app), []);
+  const pairAt = app['main.titan'].indexOf('pair()');
+  assert.equal(withProviders.hover(app, {path: 'main.titan', offset: pairAt + 1}).signature, 'zb.pair(): zb.Pair');
+  const memberSource = app['main.titan'].replace('zb.total(parts)', 'zb.to(parts)');
+  const members = withProviders.complete({'main.titan': memberSource},
+    {path: 'main.titan', offset: memberSource.indexOf('zb.to(') + 5});
+  assert.ok(members.items.some(item => item.label === 'total' && item.kind === 'function'));
+  const importSource = app['main.titan'].replace('import "zb"', 'import ""');
+  const importCaret = importSource.indexOf('""') + 1;
+  const importable = new Set(withProviders.complete({'main.titan': importSource},
+    {path: 'main.titan', offset: importCaret}).items.map(item => item.label));
+  for (const label of ['za', 'zb', 'io']) assert.ok(importable.has(label), label);
+  const linked = withProviders.emit_c(app, '0123456789abcdef'.repeat(4));
+  assert.deepEqual(linked.diagnostics, []);
+  assert.deepEqual(linked.units, ['main.c']);
+  assert.deepEqual(linked.providers, [
+    {name: 'zb.a', archiveSha256: zb.lock.archive_sha256},
+    {name: 'za.a', archiveSha256: za.lock.archive_sha256},
+    {name: 'titan.a', archiveSha256: providerSha},
+  ]);
+  // The linker's duty: every fetched archive matches the digest emit_c names.
+  const fetched = {'zb.a': zb.archive, 'za.a': za.archive, 'titan.a': providerRaw};
+  for (const {name, archiveSha256} of linked.providers) {
+    assert.equal(createHash('sha256').update(fetched[name]).digest('hex'), archiveSha256, name);
+  }
+  // A project module may not take a package's name.
+  assert.throws(() => withProviders.check({...app, 'za.titan': 'function base(): integer return 1 end\n'}),
+    /shadows package 'za'/);
+  withProviders.dispose();
+
+  const refused = async (providers, pattern) =>
+    assert.rejects(openCompiler({...assets, providers}), pattern);
+  const flipped = zb.catalog.slice();
+  flipped[flipped.length - 1] ^= 0xff;
+  await refused([{lock: zb.lock, catalog: flipped}], /provider 'zb\.a': catalog digest does not match its lock/);
+  await refused([{lock: zb.lock, catalog: za.catalog}], /provider 'zb\.a': catalog digest does not match its lock/);
+  await refused([{lock: {...zb.lock, build_profile: 'production'}, catalog: zb.catalog}],
+    /provider 'zb\.a': catalog does not match its lock \(build_profile\)/);
+  await refused([{lock: {...zb.lock, release: '0.6.0'}, catalog: zb.catalog}],
+    /provider 'zb\.a': catalog does not match its lock \(release\)/);
+  await refused([{lock: {...zb.lock, series: '0.5'}, catalog: zb.catalog}],
+    /provider 'zb\.a': lock does not match the SDK analysis-target \(series\)/);
+  await refused([{lock: za.lock, catalog: za.catalog}, {lock: za.lock, catalog: za.catalog}],
+    /browser providers name 'za\.a' twice/);
+}
 
 // A second compiler is independent; disposal is idempotent and final.
 const second = await openCompiler(assets);

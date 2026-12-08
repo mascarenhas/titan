@@ -636,6 +636,12 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
                             coder._code_foreign_inline(tlcontext, node)
                     end
                 end
+                local adopt_chunks, adopt_sigs =
+                    coder._code_adopt_functions(tlcontext, node)
+                for _, sig in ipairs(adopt_sigs) do table.insert(sigs, sig) end
+                for _, chunk in ipairs(adopt_chunks) do
+                    emit_item("callable", chunk)
+                end
                 emit_item("callable",
                     coder._code_foreign_function(tlcontext, node, false))
             elseif tag == "Ast.TopLevelFunc" or tag == "Ast.TopLevelMethod" or tag == "Ast.TopLevelStatic" then
@@ -725,7 +731,6 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
         end
     end
     for _, body in ipairs(foreign_inline_bodies) do table.insert(sigs, body) end
-
     -- Drain pending lambdas to file scope. A lambda nested inside another lambda
     -- is registered only while the outer one's body is emitted, so re-read the
     -- length each iteration rather than snapshotting. Forward declarations go in
@@ -1092,7 +1097,8 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
     local metadata, metadata_err =
         staticmetadata.render(modname, abi, serialized_type, encoded_layouts,
             coder._sorted_keys(mprefixes),
-            options.source_requirements, options.dynamic_providers)
+            options.source_requirements, options.dynamic_providers,
+            options.link_inputs, options.link_provider)
     assert(metadata, metadata_err)
     local initializer, initializer_err =
         staticmetadata.c_initializer(metadata)
@@ -1133,6 +1139,20 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
             TYPES = c_string_literal(assert(staticmetadata.encode_dynamic_providers(
                 modname, options.dynamic_providers))),
         }))
+    end
+    if options.link_inputs then
+        emit_item("pinned", render(modtypes, {
+            DEFLINE = definitionline(),
+            TYPESNAME = tlcontext.prefix .. "link_inputs",
+            TYPES = c_string_literal(assert(staticmetadata.encode_link_inputs(options.link_inputs))),
+        }))
+        if options.link_provider then
+            emit_item("pinned", render(modtypes, {
+                DEFLINE = definitionline(),
+                TYPESNAME = tlcontext.prefix .. "link_provider",
+                TYPES = c_string_literal(options.link_provider),
+            }))
+        end
     end
 
     emit_item("pinned", render(modabi, {
@@ -1508,6 +1528,21 @@ $ENTRIES
                 "#include " .. c_header_name(header)
         end
     end
+    if tlcontext.scope_anchor then
+        -- The module's per-thread state scope anchor: its address names this
+        -- OS thread and this module image in every token the module
+        -- publishes, so it has one definition per image, however many C
+        -- parts the module is split into (Implementation notes:
+        -- doc/implementation/foreign-functions.md#state-scopes).
+        local anchor = coder._scope_anchor_name(modname)
+        table.insert(sigs, "TITAN_SOURCE_LOCAL const void *" .. anchor .. "(void);")
+        emit_item("pinned", definitionline() .. render([[
+            TITAN_SOURCE_LOCAL const void *$ANCHOR(void) {
+                static TITAN_THREAD_LOCAL char anchor;
+                return &anchor;
+            }
+        ]], { ANCHOR = anchor }))
+    end
     local total_code_bytes = 0
     local pinned_code_bytes = 0
     local movable = {}
@@ -1550,7 +1585,7 @@ $ENTRIES
             or require("titan-compiler.cpreamble").fixed_prefix,
         AFTERFOREIGNIMPORTS =
             require("titan-compiler.cpreamble").after_foreign_imports
-            .. "\n" .. coder._native_option_declarations(),
+            .. "\n" .. coder._native_option_declarations(definition_stamps()),
         MODULEPRIVATE = module_private_def,
         INCLUDES = table.concat(includes, "\n"),
         SIGS = sig_text,

@@ -52,6 +52,9 @@ end
 function coder._immediate_function(node)
     if node and node._tag == "Ast.ExpCall"
        and node.exp._tag == "Ast.ExpFunction" then
+        -- Unassignable C aggregate results (const members / FAM) cannot use
+        -- inline destination assignment; route through ordinary value call.
+        if node.exp._unassignable_result then return nil end
         return node.exp
     end
 end
@@ -83,6 +86,10 @@ local function expression_children(node, visit)
             if type(field.name) == "table" and visit(field.name) then
                 return true
             end
+            if visit(field.exp) then return true end
+        end
+    elseif tag == "Ast.ExpForeignLiteral" then
+        for _, field in ipairs(node.fields) do
             if visit(field.exp) then return true end
         end
     elseif tag == "Ast.ExpUnionInit" then
@@ -138,6 +145,8 @@ local function statement_expressions(node, visit)
         for _, arm in ipairs(node.thens) do
             if visit(arm.condition) then return true end
         end
+    elseif tag == "Ast.StatPublish" then
+        return visit(node.scope)
     end
 end
 
@@ -154,7 +163,7 @@ end
 function stat_contains_try(node)
     if not node then return false end
     local tag = node._tag
-    if tag == "Ast.StatTry" then return true end
+    if tag == "Ast.StatTry" or tag == "Ast.StatPublish" then return true end
     if statement_expressions(node, expression_contains_try) then return true end
     if tag == "Ast.StatBlock" then
         for _, stat in ipairs(node.stats) do
@@ -423,6 +432,9 @@ collect_reads_stat = function(node, out)
         collect_reads_stat(node.block, out)
         collect_reads_stat(node.catchblock, out)
         collect_reads_stat(node.finallyblock, out)
+    elseif tag == "Ast.StatPublish" then
+        collect_reads_exp(node.scope, out)
+        collect_reads_stat(node.block, out)
     else
         -- StatBreak has no reads.
     end
@@ -495,13 +507,21 @@ collect_writes_stat = function(node, out)
         collect_writes_stat(node.block, out)
         collect_writes_stat(node.catchblock, out)
         collect_writes_stat(node.finallyblock, out)
+    elseif tag == "Ast.StatPublish" then
+        coder._collect_writes_exp(node.scope, out)
+        collect_writes_stat(node.block, out)
     end
     return out
 end
 
+-- A C variable of a foreign function used by an adopting block lives in the
+-- foreign function's frame, which calls no setjmp; the block reaches it
+-- through an unmodified pointer parameter, so it never needs a spill home.
 function mark_spills(assigned, reads)
     for decl in pairs(assigned) do
-        if reads[decl] then decl._needs_spill = true end
+        if reads[decl] and not decl._adopt_captured then
+            decl._needs_spill = true
+        end
     end
 end
 
@@ -559,6 +579,12 @@ function coder._analyze_try_spills_stat(stat, after, return_reads)
         local branch_after = set_copy(after)
         collect_reads_stat(stat, branch_after)
         analyze_try_spills_exp(stat.exp, branch_after)
+    elseif tag == "Ast.StatPublish" then
+        -- The publish runs before the synthesized retracting try.
+        coder._analyze_try_spills_stat(stat._try, after, return_reads)
+        local remaining = set_copy(after)
+        collect_reads_stat(stat.block, remaining)
+        analyze_try_spills_exp(stat.scope, remaining)
     elseif tag == "Ast.StatTry" then
         local catch_reads = collect_reads_stat(stat.catchblock)
         local finally_reads = collect_reads_stat(stat.finallyblock)
@@ -1080,6 +1106,41 @@ function newtmp(ctx --[[:table]], typ --[[:table]], isgc --[[:boolean]],
             INIT = initializer or initval(typ)
         }), tmpname
     end
+end
+
+-- Uninitialized C99 raw-storage union for an unassignable C struct/union
+-- temporary (e.g., const members). Writing through `.raw` via memcpy or passing
+-- `&.val` as an out-parameter avoids C99 assignment errors and const-member UB.
+function coder._new_unassignable_tmp(ctx, typ)
+    local tmp = ctx.tmp or 1
+    ctx.tmp = tmp + 1
+    local box = "_utmp_" .. tmp
+    local tmptype = (types.is_direct_c(typ) and
+        cdeclarator.adjust_parameter_type(typ)) or typ
+    local decl = render("union { $FIELD; unsigned char raw[sizeof($CTYPE)]; } $BOX;", {
+        FIELD = cvardecl(ctx, tmptype, "val"),
+        CTYPE = ctype(tmptype),
+        BOX = box,
+    })
+    return decl, box .. ".val", box .. ".raw"
+end
+
+function coder._copy_unassignable(ctx, typ, dst_raw, src_expr)
+    local tmptype = (types.is_direct_c(typ) and
+        cdeclarator.adjust_parameter_type(typ)) or typ
+    return render("{ const $DECL = ($SRC); memcpy($RAW, &_ua_src, sizeof(_ua_src)); }", {
+        DECL = cvardecl(ctx, tmptype, "_ua_src"),
+        SRC = src_expr,
+        RAW = dst_raw,
+    })
+end
+
+function coder._write_outparam(typ, outparam, value_expr)
+    if types.is_unassignable_c_aggregate(typ) then
+        return "memcpy((void *)(uintptr_t)" .. outparam .. ", (const void *)&(" ..
+            value_expr .. "), sizeof(*" .. outparam .. "));"
+    end
+    return "*" .. outparam .. " = " .. value_expr .. ";"
 end
 
 -- Evaluate already-generated expression code now, exactly once, and keep its

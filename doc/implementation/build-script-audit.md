@@ -487,11 +487,21 @@ The author-facing packaging guide and complete rockspec example live in
   flags: the installed Titan wrapper and its private location own the
   destination tree.
 * **Retained payload layout:** `titan-install` reads regular files recursively
-  as plain data (never executing payload code for inventory) from up to three
+  as plain data (never executing payload code for inventory) from up to four
   namespaces under `<rock-version-dir>/dist/`: `dist/modules/` maps to
-  `<tree>/lib/titan/<Titan major.minor>/`, optional `dist/include/` maps to
-  `<tree>/include/`, and optional `dist/lib/` maps to `<tree>/lib/`. There is
-  no `dist/bin/`. Normal native module packages and canonical multi-root bundles build their own
+  `<tree>/lib/titan/<Titan major.minor>/`, optional `dist/browser/` maps to
+  `<tree>/lib/titan-browser/<Titan major.minor>/`, optional `dist/include/`
+  maps to `<tree>/include/`, and optional `dist/lib/` maps to `<tree>/lib/`.
+  There is no `dist/bin/`. Staging any file under `dist/browser/` requires the
+  matching series' installed browser SDK (`lib/titan-browser/<release>/analysis-target`).
+  `check_staged_content` uses `staticmetadata.archive_member_kinds` to
+  structurally validate archives without checking target fingerprints: every
+  `.a` under `dist/browser/` must contain at least one object member and every
+  member must classify as `"wasm"` (relocatable WebAssembly), while non-archive
+  files under `dist/browser/` publish as regular companion files; under native
+  `dist/modules/`, malformed archives and WebAssembly archive members are
+  rejected to keep native and browser namespaces strictly separated.
+  Normal native module packages and canonical multi-root bundles build their own
   provider pair in ordinary library mode with explicit logical roots (`.so`/`.a`
   on Unix, `.dll` only on Windows) and declare package dependencies rather than
   incorporating the standard library or other external Titan dependencies. A
@@ -519,9 +529,10 @@ The author-facing packaging guide and complete rockspec example live in
 * **Preflight and protected destinations:** Before writing or removing any
   published file, `titan-install` validates every destination path and rejects
   collisions with foreign files, Titan SDK-owned paths (including the reserved
-  `include/titan/` SDK header subtree), protected `lib/` subtrees
-  (`lib/luarocks`, `lua`, `titan`, `titan-browser`, and similar namespaces that
-  would bypass the three staging roots), file/directory conflicts, and
+  `include/titan/` SDK header subtree, which owns `titan/ffi.h`, `titan/scope.h`,
+  and `titan/browser.h`), protected `lib/` subtrees (`lib/luarocks`, `lua`,
+  `titan`, `titan-browser`, and similar namespaces that would bypass the four
+  staging roots), file/directory conflicts, and
   symlinks—even when a previously owned file is missing on disk. Unrelated
   existing files are never overwritten, even if their bytes match. Ownership
   and collision checks operate strictly per physical destination file without

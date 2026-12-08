@@ -963,15 +963,18 @@ operations (`OP_GET = 1` through `OP_INVOKE_PATH = 8`):
 ## Bulk byte transfer and zero-copy leaf sinks
 
 Public contract: [bulk byte transfer](../language/standard-library-browser.md#bulk-byte-transfer).
-`hostBytesSink` handles the twelve `enum titan_browser_bytes_sink_op`
-operations (`SINK_BLOB = 1` through `SINK_WEBGL_TEX_SUB_2D = 12`) and nine
-`enum titan_browser_typed_kind` tags (`TYPED_U8 = 1` through `TYPED_F64 = 9`):
+`hostBytesSink` handles the sixteen `enum titan_browser_bytes_sink_op`
+operations (`SINK_BLOB = 1` through `SINK_CANVAS_PUT_IMAGE_DATA = 16`, adding
+`SINK_WEBGL_BUFFER_DATA = 13`, `SINK_WEBGL_TEX_IMAGE_2D = 14`,
+`SINK_WEBGL_READ_PIXELS = 15`, and `SINK_CANVAS_PUT_IMAGE_DATA = 16` in
+`titan/browser.h`) and nine `enum titan_browser_typed_kind` tags
+(`TYPED_U8 = 1` through `TYPED_F64 = 9`):
 
 - **Mode 1 (`TYPED_ALLOC`..`TYPED_SUBARRAY`):** allocates JS-owned `ArrayBuffer`
   storage (surviving Wasm `memory.grow()`), grants `CAP_BUFFER_READ |
   CAP_BUFFER_WRITE` on creation, rejects detached buffers or views backed by
   Wasm linear memory, and preserves (never escalates) rights on `subarray`.
-- **Mode 2 (`SINK_BLOB`, `SINK_IMAGE_DATA_RGBA`, `SINK_WEBGL_*`):**
+- **Mode 2 (`SINK_BLOB`, `SINK_IMAGE_DATA_RGBA`, `SINK_WEBGL_*`, `SINK_CANVAS_PUT_IMAGE_DATA`):**
   - `SINK_BLOB` gates direct transient Wasm-view borrowing on explicit positive
     host opt-in `options.directBlobBorrow === true` **and** a non-shared
     `ArrayBuffer` (`isArrayBuffer(memBuf0)`), wrapping the transient
@@ -984,11 +987,30 @@ operations (`SINK_BLOB = 1` through `SINK_WEBGL_TEX_SUB_2D = 12`) and nine
     `false` default.
   - `SINK_IMAGE_DATA_RGBA` allocates `new NativeImageData(w, h)` and copies
     directly from Wasm memory into its backing `data` buffer.
-  - `SINK_WEBGL_BUFFER_SUB` and `SINK_WEBGL_TEX_SUB_2D` authorize via
-    `authorizeWebGLSink` (requiring reflection `invoke` authorization for
-    `"bufferSubData"` / `"texSubImage2D"` with no `argBrands`/`argCaps`),
-    verify pixel-type byte alignment against `webglPixelTypeMap`, and pass a
-    transient view over current Wasm memory directly to the pinned WebGL method.
+  - `SINK_WEBGL_BUFFER_SUB`, `SINK_WEBGL_TEX_SUB_2D`, `SINK_WEBGL_BUFFER_DATA`,
+    `SINK_WEBGL_TEX_IMAGE_2D`, and `SINK_WEBGL_READ_PIXELS` authorize via
+    `authorizeWebGLSink` against `webglSinkMethods` (requiring an
+    operation-specific reflection `invoke` grant for that exact method with no
+    `argBrands`/`argCaps` and pinning the captured WebGL1/WebGL2 native leaf),
+    verify pixel-type byte alignment against `webglPixelTypeMap` for pixel
+    sinks, pass `bufferData(target, 0, usage)` for any zero length in
+    `SINK_WEBGL_BUFFER_DATA`, pass `null` pixels only for nil/zero-length
+    `SINK_WEBGL_TEX_IMAGE_2D`, and pass a transient view over current Wasm
+    memory directly to the pinned method. `buffers.browser.titan` provides
+    counted/string and `_ptr` wrappers for `bufferSubData` and `texSubImage2D`,
+    counted `owned unsigned char[]` and `_ptr` wrappers for `readPixels`, and
+    `_ptr`-only wrappers for `bufferData` and `texImage2D`.
+  - `SINK_CANVAS_PUT_IMAGE_DATA` authorizes via `authorizeCanvas2DSink` and
+    `nativeCanvas2D` (`CanvasRenderingContext2D` /
+    `OffscreenCanvasRenderingContext2D` brand getter + pinned unshadowed
+    `putImageData` with no `argBrands`/`argCaps`), validates
+    `width * height * 4 === srcLen`, signed 32-bit `dx`/`dy`/`dirty_x`/`dirty_y`
+    (`checked_s32`) and non-negative 31-bit `dirty_width`/`dirty_height`
+    (`checked_i31`) optional dirty-rect arguments, refuses shared Wasm memory
+    (`!isArrayBuffer(memBuf)` throws `TypeError` because `ImageData` cannot
+    wrap shared memory), and invokes `putImageData` over a transient
+    `Uint8ClampedArray` view (`canvas_put_image_data_u8` and
+    `canvas_put_image_data_ptr`).
 
 ## Coalescing DOM event sources and `HandleScope`
 
@@ -1005,6 +1027,13 @@ and [handle scopes](../language/standard-library-browser.md#handle-scopes).
   invokes `terminateListenerFromHost`, dropping queued events and queueing one
   terminal failure (`is_terminal == true`) that causes the Titan wrappers in
   `titan/browser/events.browser.titan` to close the `BrowserRequest`.
+  `snapshotDomEvent` in `titan-browser.mjs` appends IME fields without shifting
+  existing tuple positions: keyboard (`keydown`/`keyup`) appends `isComposing`,
+  `input`/`change` append `data` (`eventData`: DOM string or `null`) and
+  `isComposing`, `beforeinput` emits `(type, ts, prevented, matchedAttr, data,
+  inputType, isComposing)`, and `COMPOSITION_EVENTS` (`compositionstart`,
+  `compositionupdate`, `compositionend`) emit `(type, ts, prevented,
+  matchedAttr, data)`.
 - **Pure-Titan `HandleScope` (`titan/browser/handle_scope.browser.titan`):**
   Adds zero Wasm imports or JS state. Pre-allocated `ScopeEntry` records store
   manual tagged optional fields instead of a Titan union so in-place fills

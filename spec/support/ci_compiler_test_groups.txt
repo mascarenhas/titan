@@ -89,6 +89,12 @@ compiler spec/checker/defer_spec.lua 0.498 7.763 0.812
 compiler spec/checker/definite_assignment_spec.lua 0.971 - 0.971
 compiler spec/checker/dense_arrays_spec.lua 0.684 7.052 1.500
 compiler spec/checker/error_handling_spec.lua 0.417 4.134 1.000
+compiler spec/checker/ffi_constant_conversion_spec.lua 1.000
+compiler spec/checker/ffi_macro_aggregate_spec.lua 1.000
+compiler spec/checker/ffi_owner_decay_spec.lua 1.000
+compiler spec/checker/ffi_scope_builtin_spec.lua 1.000
+compiler spec/checker/ffi_string_pointer_spec.lua 1.000
+compiler spec/checker/ffi_struct_literal_spec.lua 1.000
 compiler spec/checker/first_class_functions_spec.lua 0.479 6.155 1.281
 compiler spec/checker/flexible_returns_schema_spec.lua 0.729 6.544 2.031
 compiler spec/checker/flexible_returns_spec.lua 0.748 7.395 2.062
@@ -165,13 +171,21 @@ stdlib spec/coder/documentation_spec.lua 0.749 1.215 3.531
 compiler spec/coder/driver_flags_spec.lua 10.232 14.360 48.344
 compiler spec/coder/erased_boundary_spec.lua 0.394 5.370 0.844
 compiler spec/coder/error_handling_spec.lua 15.987 14.716 66.407
+compiler spec/coder/ffi_bool_mixed_version_spec.lua 1.000
+compiler spec/coder/ffi_bool_spec.lua 1.000
+compiler spec/coder/ffi_constant_conversion_spec.lua 1.000
+compiler spec/coder/ffi_macro_aggregate_spec.lua 1.000
+compiler spec/coder/ffi_macro_shadowed_type_spec.lua 1.000
+compiler spec/coder/ffi_struct_literal_spec.lua 1.000
 compiler spec/coder/first_class_functions_spec.lua 6.585 11.877 29.422
 compiler spec/coder/flexible_returns_acceptance_spec.lua 2.310 7.752 6.203
 compiler spec/coder/flexible_returns_finally_spec.lua 2.879 8.924 9.657
 compiler spec/coder/flexible_returns_spec.lua 7.073 18.873 22.844
 compiler spec/coder/folder_modules_spec.lua 7.504 12.203 131.172
 compiler spec/coder/for_in_spec.lua 5.981 9.721 39.375
+compiler spec/coder/foreign_const_return_spec.lua 1.000
 compiler spec/coder/foreign_functions_spec.lua 7.726 42.897 56.547
+stdlib spec/coder/foreign_scope_callback_spec.lua 1.000
 stdlib spec/coder/gc_keep_alive_spec.lua 1.000
 compiler spec/coder/generics_spec.lua 10.497 31.540 47.672
 compiler spec/coder/grammar_semantics_spec.lua 3.993 25.896 10.718

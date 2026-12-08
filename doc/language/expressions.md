@@ -268,8 +268,8 @@ end
 
 ## `and`, `or`, and `not`
 
-`not` accepts any type, applies Lua truthiness (only `nil`, `false`, and a C
-`NULL` pointer are falsy), and returns `boolean`.
+`not` accepts any type, applies Lua truthiness (only `nil`, `false`, a C
+`NULL` pointer, and C `_Bool` `0` are falsy), and returns `boolean`.
 
 `and` and `or` short-circuit left-to-right: `and` skips its right operand when
 the left is falsy, and `or` skips its right operand when the left is truthy.

@@ -155,6 +155,9 @@ local function anonymous_aggregates_compatible(
            or lfield.name ~= rfield.name
            or not same_declaration_value(
                 lfield.bitfield, rfield.bitfield)
+           or not same_declaration_value(
+                lfield.anon_path, rfield.anon_path)
+           or (lfield.explicit_signed == true) ~= (rfield.explicit_signed == true)
            or lfield.flexible_array ~= rfield.flexible_array
            or not declaration_types_compatible(
                 lfield.type, rfield.type, seen, false, true,
@@ -204,6 +207,9 @@ local function prototype_tag_reextractions_compatible(
            or lfield.name ~= rfield.name
            or not same_declaration_value(
                 lfield.bitfield, rfield.bitfield)
+           or not same_declaration_value(
+                lfield.anon_path, rfield.anon_path)
+           or (lfield.explicit_signed == true) ~= (rfield.explicit_signed == true)
            or lfield.flexible_array ~= rfield.flexible_array
            or not declaration_types_compatible(
                 lfield.type, rfield.type, seen, false,
@@ -744,7 +750,24 @@ local surface_primitive_spellings = {
     double = "double",
     ["long double"] = "long double",
     lua_State = "lua_State",
+    titan_scope = "titan_scope",
+    titan_scope_token = "titan_scope_token",
 }
+
+-- The two state-scope types of `titan/scope.h`. Each is complete and opaque:
+-- generated C sees the definition, while Titan source names no member.
+-- `opaque_builtin` tells the checker how the type may be used: a scope is
+-- storage for one publication at a time, a token is a copyable value.
+local scope_builtin_kinds = {
+    titan_scope = "storage",
+    titan_scope_token = "value",
+}
+
+local function scope_builtin(name)
+    local typ = types.CStruct(nil, name, nil, {}, true, false)
+    typ.opaque_builtin = scope_builtin_kinds[name]
+    return typ
+end
 
 local surface_primitive_components = {
     void = true,
@@ -766,6 +789,7 @@ function foreigntypes.surface_primitive(profile, surface)
     if spelling == "lua_State" then
         return types.CStruct(nil, "lua_State", nil, {}, false, false)
     end
+    if scope_builtin_kinds[spelling] then return scope_builtin(spelling) end
     local entry = profile and profile.integers
         and profile.integers[spelling]
     if not entry then
@@ -853,6 +877,14 @@ local function has_const_qualifier(quals)
     return false
 end
 
+local function has_explicit_signed_token(raw)
+    if type(raw) ~= "table" then return false end
+    for _, token in ipairs(raw) do
+        if token == "signed" then return true end
+    end
+    return false
+end
+
 local function c_member_nonassignable(typ, seen)
     if not typ then return false end
     if has_const_qualifier(types.c_type_qualifiers(typ)) then return true end
@@ -887,9 +919,14 @@ local function populate_struct_or_union(st, owner, ftype)
         if not field.anonymous and field.name then
             local ftyp, err, fquals = convert_type(st, field)
             if not ftyp then return nil, err end
+            local explicit_signed = field.bitfield
+                and has_explicit_signed_token(field._declarator_base or field.type)
+                or nil
             local cfield = types.CField(owner, field.name, ftyp,
                 field.bitfield and field.width or nil,
-                field.flexible_array and true or false)
+                field.flexible_array and true or false,
+                field._anon_path and copy_list(field._anon_path) or nil,
+                explicit_signed)
             table.insert(fields, cfield)
             fields[field.name] = cfield
             has_fam = has_fam or (field.flexible_array and true or false)
@@ -941,6 +978,11 @@ local function new_struct_or_union(ftype)
 end
 
 local function convert_struct_or_union(st, ftype)
+    -- `titan/scope.h` declares the two state-scope tags. Every declaration
+    -- of either name is the one builtin type, so header prototypes and
+    -- Titan's surface spelling agree.
+    local tag = ftype.type == "struct" and c_name(ftype.name)
+    if tag and scope_builtin_kinds[tag] then return scope_builtin(tag) end
     local record, binding_err = bind_tag_record(st, ftype)
     if binding_err then return nil, binding_err end
     if record then
@@ -1193,6 +1235,7 @@ local function convert_function(st, ftype)
 end
 
 local function convert_typedef(st, ftype)
+    if scope_builtin_kinds[ftype.name] then return scope_builtin(ftype.name) end
     local target, err, quals
     if type(ftype.def) == "table" and ftype.def.type == "functionptr" then
         target, err, quals =
@@ -1301,12 +1344,14 @@ end
 -- expression carrier. Preserve this narrow proof for completion without doing
 -- a native per-name query; extended/wide/unknown enums remain unproven. The
 -- ordinary checker still performs its existing compiler validation on use.
+-- The second result maps each proven enumerator to its exact decimal value.
 local function completion_enum_values(st, ftype)
     st._completion_enum_values = st._completion_enum_values or {}
-    if st._completion_enum_values[ftype] then return st._completion_enum_values[ftype] end
-    local known = {}
-    st._completion_enum_values[ftype] = known
-    if not st.c_profile then return known end
+    local memo = st._completion_enum_values[ftype]
+    if memo then return memo.literals, memo.values end
+    local known, values = {}, {}
+    st._completion_enum_values[ftype] = { literals = known, values = values }
+    if not st.c_profile then return known, values end
     local literals = require('c-parser.cdefines').integer_literal_metadata
     local function expression(node)
         if type(node) == 'string' then
@@ -1352,10 +1397,59 @@ local function completion_enum_values(st, ftype)
                     { integer_token = '1' }, op = '-' }
             end
             known[item.name] = literal
+            values[item.name] = value
             previous = { literal, { integer_token = '1' }, op = '+' }
         else previous = nil end
     end
-    return known
+    return known, values
+end
+
+-- Why a compound-literal object macro is not imported, by macro name. Intake
+-- reasons travel with the raw declaration and the type reasons below are
+-- derived from the final converted header, so a cold check and a raw-cache
+-- hit agree; the converted-namespace cache stores this map.
+local function record_aggregate_macro(st, name, reason)
+    if not name then return end
+    local reasons = st.c_macro_aggregate_rejections
+    if not reasons then
+        reasons = {}
+        st.c_macro_aggregate_rejections = reasons
+    end
+    reasons[name] = reason
+end
+
+local function aggregate_member_rejection(typ, seen)
+    local resolved = types.resolve_c_typedef(typ)
+    local tag = resolved and resolved._tag
+    if tag == "Type.CPointer" or tag == "Type.COwned" then
+        return "contains a pointer"
+    elseif tag == "Type.CArray" then
+        return aggregate_member_rejection(resolved.elem, seen)
+    elseif tag == "Type.CStruct" or tag == "Type.CUnion" then
+        if seen[resolved] then return nil end
+        seen[resolved] = true
+        if not resolved.complete then return "incomplete type" end
+        if resolved.has_fam then return "flexible array member" end
+        for _, field in ipairs(resolved.fields or {}) do
+            if field.flexible_array then return "flexible array member" end
+            local reason = aggregate_member_rejection(field.type, seen)
+            if reason then return reason end
+        end
+    end
+    return nil
+end
+
+-- A macro value is a copy of a complete aggregate that holds no address:
+-- generated C may evaluate it at each use, and no use can reach storage
+-- through it.
+local function aggregate_type_rejection(typ)
+    local resolved = types.resolve_c_typedef(typ)
+    local tag = resolved and resolved._tag
+    if tag == "Type.CArray" then return "array compound literal" end
+    if tag ~= "Type.CStruct" and tag ~= "Type.CUnion" then
+        return "scalar compound literal"
+    end
+    return aggregate_member_rejection(resolved, {})
 end
 
 local function convert_declaration(st, ftype, member_name)
@@ -1377,7 +1471,15 @@ local function convert_declaration(st, ftype, member_name)
             integer_constant = evaluated.value,
         }
     end
+    if ftype._macro_aggregate and ftype._macro_aggregate_rejection then
+        record_aggregate_macro(st, member_name, ftype._macro_aggregate_rejection)
+        return nil
+    end
     local converted, err, declaration_qualifiers
+    -- Exact target value of an enumeration constant. It is recorded only
+    -- when the value is derived from the header and fits target `int`, the
+    -- type C gives such a constant; any other enumerator has no proof here.
+    local enumerator_constant
     if ftype.type == "function" then
         converted, err = convert_function(st, ftype)
     elseif ftype.type == "typedef" then
@@ -1405,7 +1507,9 @@ local function convert_declaration(st, ftype, member_name)
                 "__typeof__((" .. tostring(member_name) .. "))"
             view._c_enum_probe_spelling = view._c_declaration_spelling
             view._c_enum_enumerator = tostring(member_name)
-            view._c_completion_int_enum = completion_enum_values(st, ftype)[member_name] ~= nil
+            local proven, values = completion_enum_values(st, ftype)
+            view._c_completion_int_enum = proven[member_name] ~= nil
+            enumerator_constant = values[member_name]
             view._c_enum_owner = converted
             view._c_enum_unspellable = nil
             converted = view
@@ -1441,7 +1545,12 @@ local function convert_declaration(st, ftype, member_name)
     else
         return nil, "unsupported C declaration: " .. inspect(ftype)
     end
-    if not converted then return nil, err end
+    if not converted then
+        if ftype._macro_aggregate then
+            record_aggregate_macro(st, member_name, "unsupported C type")
+        end
+        return nil, err
+    end
     if ftype.type == "function"
        or ftype.type == "functionptr"
        or type(ftype.type) == "table" then
@@ -1460,6 +1569,13 @@ local function convert_declaration(st, ftype, member_name)
             return nil
         end
     end
+    local aggregate
+    if ftype._macro_aggregate then
+        local reason = aggregate_type_rejection(converted)
+        record_aggregate_macro(st, member_name, reason)
+        if reason then return nil end
+        aggregate = true
+    end
     -- Direct scalar/pointer qualification is declaration metadata, not value
     -- type identity. Keep it beside the converted type: profile primitives and
     -- canonical tags are shared objects and must never be mutated per
@@ -1468,6 +1584,8 @@ local function convert_declaration(st, ftype, member_name)
         qualifiers = copy_list(declaration_qualifiers or {}),
         provenance = ftype._declaration_provenance,
         origin_header = st._c_origin_header,
+        integer_constant = enumerator_constant,
+        macro_aggregate = aggregate,
     }
     return converted, nil, declaration
 end
@@ -1485,6 +1603,48 @@ function foreigntypes.convert(st, ftype, member_name, origin_header)
         types.mark_c_ffi_include(converted, origin_header)
     end
     return converted, err, declaration
+end
+
+-- The reason the compound-literal object macro `name` of the current module
+-- header was not imported, or nil when no such macro was rejected.
+function foreigntypes.aggregate_macro_rejection(st, name)
+    local reasons = st.c_macro_aggregate_rejections
+    return reasons and reasons[name]
+end
+
+-- Target facts about C enum types for value-checked constant conversion.
+--
+-- Conversion gives every enum the target `int` trait as a placeholder; the
+-- checker's enum probe later replaces it with the carrier the configured
+-- compiler selected and marks the type validated. The placeholder is wrong
+-- for a packed, `-fshort-enums`, unsigned or wide enum, so it is never
+-- reported as a range: without a probed carrier this returns nil and the
+-- caller has no range to check a constant against.
+function foreigntypes.probed_enum_carrier(typ)
+    local resolved = types.resolve_c_typedef(typ)
+    if not resolved or resolved._tag ~= "Type.CInteger"
+       or not resolved._c_enum_identity or resolved._c_enum_enumerator
+       or resolved._c_enum_validated ~= true then
+        return nil
+    end
+    return resolved._c_numeric
+end
+
+-- True when `source` is the type of an enumerator declared by the enum type
+-- `target`. C makes every enumerator of an enum representable in that enum,
+-- whatever carrier the compiler selects for it.
+function foreigntypes.is_enumerator_of(source, target)
+    local enumerator = types.resolve_c_typedef(source)
+    local enum = types.resolve_c_typedef(target)
+    if not enumerator or not enum
+       or enumerator._tag ~= "Type.CInteger" or enum._tag ~= "Type.CInteger"
+       or not enumerator._c_enum_enumerator or enum._c_enum_enumerator
+       or not enum._c_enum_identity then
+        return false
+    end
+    -- One module converts each enum to one type object, which a cache hit
+    -- restores with its sharing intact.
+    return enumerator._c_enum_owner == enum
 end
 
 return foreigntypes

@@ -1,7 +1,4 @@
 -- UDP contributor. Shared foundation changes are in integration.patch only.
-foreign type UDPAllocEntry = function (*lua_State, *Udata, *CClosure, *Udata, *Udata, size_t, *uv_buf_t): void
-foreign type UDPRecvEntry = function (*lua_State, *Udata, *CClosure, *Udata, *Udata, ssize_t, const *uv_buf_t, const *sockaddr, unsigned int): void
-foreign type UDPSendEntry = function (*lua_State, *Udata, *CClosure, *Udata, *Udata, int): void
 
 --- Tagged membership values for native operations.
 -- @field LEAVE_GROUP Leave group variant.
@@ -54,9 +51,6 @@ record udp_t
   local recv_callback: (function (udp_t, integer, buf_t?, sockaddr_t?, integer): ())?
   local close_callback: (function (handle_t): ())?
   local recv_buffer: buf_t?
-  local const alloc_handler: function (udp_t, loop_t, foreign size_t, foreign *uv_buf_t): ()
-  local const recv_handler: function (udp_t, loop_t, foreign ssize_t, foreign const *uv_buf_t, foreign const *sockaddr, foreign unsigned int): ()
-  local const close_handler: function (udp_t, loop_t): ()
   local userdata: value
 end
 
@@ -70,7 +64,6 @@ record udp_send_t
   local buffers: {buf_t}?
   local native_buffers: (owned uv_buf_t[])?
   local callback: (function (udp_send_t, integer): ())?
-  local const handler: function (udp_send_t, loop_t, foreign int): ()
   local userdata: value
 end
 
@@ -164,55 +157,80 @@ catch
 end
 
 local foreign function udp_alloc_callback(base: *uv_handle_t, suggested: size_t, output: *uv_buf_t)
-  local owner = ffi.uv_handle_get_data(base) as *Udata
-  local loop = ffi.uv_loop_get_data(ffi.uv_handle_get_loop(base)) as *Udata
-  local L = ffi.titan_record_field(loop, "loop_t", "state")
-  local handler = ffi.lmacro_clCvalue(ffi.titan_record_field(owner, "udp_t", "alloc_handler"))
-  local module = ffi.lmacro_uvalue(handler.upvalue[0])
-  local entry = ffi.lmacro_pvalue(handler.upvalue[2]) as UDPAllocEntry
-  local top = ffi.lua_gettop(L)
-  ffi.titan_uv_push_owner(L, owner)
-  entry(L, module, handler, owner, loop, suggested, output)
-  ffi.lua_settop(L, top)
+  local owner_raw = ffi.uv_handle_get_data(base) as *Udata
+  local uv_loop = ffi.uv_handle_get_loop(base)
+  local control = ffi.titan_uv_control(uv_loop)
+  local loop_raw = control.owner as *Udata
+  in control.active_token do
+    const owner: value = owner_raw
+    const loop: value = loop_raw
+    udp_allocate(owner as udp_t, loop as loop_t, suggested, output)
+  catch
+    output.base = nil
+    output.len = 0
+    const loop: value = loop_raw
+    callback_failed(loop as loop_t, error, traceback)
+  else
+    output.base = nil
+    output.len = 0
+    control.aborts = control.aborts + 1
+    ffi.uv_stop(uv_loop)
+  end
 end
 
 local foreign function udp_recv_callback(native: *uv_udp_t, nread: ssize_t, buffer: const *uv_buf_t, address: const *sockaddr, flags: unsigned int)
-  local owner = ffi.uv_handle_get_data(native as *uv_handle_t) as *Udata
-  local loop = ffi.uv_loop_get_data(ffi.uv_handle_get_loop(native as *uv_handle_t)) as *Udata
-  local L = ffi.titan_record_field(loop, "loop_t", "state")
-  local handler = ffi.lmacro_clCvalue(ffi.titan_record_field(owner, "udp_t", "recv_handler"))
-  local module = ffi.lmacro_uvalue(handler.upvalue[0])
-  local entry = ffi.lmacro_pvalue(handler.upvalue[2]) as UDPRecvEntry
-  local top = ffi.lua_gettop(L)
-  ffi.titan_uv_push_owner(L, owner)
-  entry(L, module, handler, owner, loop, nread, buffer, address, flags)
-  ffi.lua_settop(L, top)
+  local base = native as *uv_handle_t
+  local owner_raw = ffi.uv_handle_get_data(base) as *Udata
+  local uv_loop = ffi.uv_handle_get_loop(base)
+  local control = ffi.titan_uv_control(uv_loop)
+  local loop_raw = control.owner as *Udata
+  in control.active_token do
+    const owner: value = owner_raw
+    const loop: value = loop_raw
+    udp_receive(owner as udp_t, loop as loop_t, nread, buffer, address, flags)
+  catch
+    const loop: value = loop_raw
+    callback_failed(loop as loop_t, error, traceback)
+  else
+    control.aborts = control.aborts + 1
+    ffi.uv_stop(uv_loop)
+  end
 end
 
 local foreign function udp_close_callback(base: *uv_handle_t)
-  local owner = ffi.uv_handle_get_data(base) as *Udata
-  local loop = ffi.uv_loop_get_data(ffi.uv_handle_get_loop(base)) as *Udata
-  local L = ffi.titan_record_field(loop, "loop_t", "state")
-  local handler = ffi.lmacro_clCvalue(ffi.titan_record_field(owner, "udp_t", "close_handler"))
-  local module = ffi.lmacro_uvalue(handler.upvalue[0])
-  local entry = ffi.lmacro_pvalue(handler.upvalue[2]) as CallbackEntry
-  local top = ffi.lua_gettop(L)
-  ffi.titan_uv_push_owner(L, owner)
-  entry(L, module, handler, owner, loop)
-  ffi.lua_settop(L, top)
+  local owner_raw = ffi.uv_handle_get_data(base) as *Udata
+  local uv_loop = ffi.uv_handle_get_loop(base)
+  local control = ffi.titan_uv_control(uv_loop)
+  local loop_raw = control.owner as *Udata
+  in control.active_token do
+    const owner: value = owner_raw
+    const loop: value = loop_raw
+    udp_closed(owner as udp_t, loop as loop_t)
+  catch
+    const loop: value = loop_raw
+    callback_failed(loop as loop_t, error, traceback)
+  else
+    control.aborts = control.aborts + 1
+    ffi.uv_stop(uv_loop)
+  end
 end
 
 local foreign function udp_send_callback(native: *uv_udp_send_t, status: int)
-  local owner = ffi.uv_req_get_data(native as *uv_req_t) as *Udata
-  local loop = ffi.uv_loop_get_data(ffi.uv_handle_get_loop(native.handle as *uv_handle_t)) as *Udata
-  local L = ffi.titan_record_field(loop, "loop_t", "state")
-  local handler = ffi.lmacro_clCvalue(ffi.titan_record_field(owner, "udp_send_t", "handler"))
-  local module = ffi.lmacro_uvalue(handler.upvalue[0])
-  local entry = ffi.lmacro_pvalue(handler.upvalue[2]) as UDPSendEntry
-  local top = ffi.lua_gettop(L)
-  ffi.titan_uv_push_owner(L, owner)
-  entry(L, module, handler, owner, loop, status)
-  ffi.lua_settop(L, top)
+  local owner_raw = ffi.uv_req_get_data(native as *uv_req_t) as *Udata
+  local uv_loop = ffi.uv_handle_get_loop(native.handle as *uv_handle_t)
+  local control = ffi.titan_uv_control(uv_loop)
+  local loop_raw = control.owner as *Udata
+  in control.active_token do
+    const owner: value = owner_raw
+    const loop: value = loop_raw
+    udp_sent(owner as udp_send_t, loop as loop_t, status)
+  catch
+    const loop: value = loop_raw
+    callback_failed(loop as loop_t, error, traceback)
+  else
+    control.aborts = control.aborts + 1
+    ffi.uv_stop(uv_loop)
+  end
 end
 
 --- Allocate a concrete handle owner without initializing its native lifetime.
@@ -222,8 +240,7 @@ function udp_t.new(): udp_t
   local native = foreign uv_udp_t.new()
   return {native = native, phase = HANDLE_FRESH, loop = nil,
           alloc_callback = nil, recv_callback = nil, close_callback = nil,
-          recv_buffer = nil, alloc_handler = udp_allocate,
-          recv_handler = udp_receive, close_handler = udp_closed, userdata = nil}
+          recv_buffer = nil, userdata = nil}
 end
 
 --- Return a tagged view of the same concrete owner.
@@ -441,8 +458,7 @@ end
 function udp_send_t.new(): udp_send_t
   local native = foreign uv_udp_send_t.new()
   return {native = native, loop = nil, pending = false, handle = nil,
-          buffers = nil, native_buffers = nil, callback = nil,
-          handler = udp_sent, userdata = nil}
+          buffers = nil, native_buffers = nil, callback = nil, userdata = nil}
 end
 
 --- Return a tagged view of the same concrete owner.

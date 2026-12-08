@@ -1,9 +1,3 @@
-foreign type GetaddrinfoEntry = function (
-    *lua_State, *Udata, *CClosure, *Udata, *Udata, lua_Integer, *addrinfo): void
-foreign type GetnameinfoEntry = function (
-    *lua_State, *Udata, *CClosure, *Udata, *Udata, lua_Integer,
-    const *char, const *char): void
-
 -- These external socket domains are integer-valued system macros, not libuv
 -- enums. Flags remain combinable integers. Initializers merge into root do.
 --- Immutable native libuv AF_UNSPEC flag or numeric constant.
@@ -167,7 +161,7 @@ record getaddrinfo_t
   local result: addrinfo_result_t?
   local result_status: integer
   local callback: (function (getaddrinfo_t, integer, addrinfo_result_t?): ())?
-  local handler: function (getaddrinfo_t, loop_t, integer, foreign *addrinfo): ()
+  local abandoned: boolean
   local userdata: value
 end
 
@@ -198,18 +192,29 @@ catch
 end
 
 local foreign function getaddrinfo_callback(native: *uv_getaddrinfo_t,
-                                       status: int, result: *addrinfo)
-  local owner = ffi.uv_req_get_data(native as *uv_req_t) as *Udata
-  local loop = ffi.uv_loop_get_data(native.loop) as *Udata
-  local L = ffi.titan_record_field(loop, "loop_t", "state")
-  local handler = ffi.lmacro_clCvalue(
-      ffi.titan_record_field(owner, "getaddrinfo_t", "handler"))
-  local module = ffi.lmacro_uvalue(handler.upvalue[0])
-  local entry = ffi.lmacro_pvalue(handler.upvalue[2]) as GetaddrinfoEntry
-  local top = ffi.lua_gettop(L)
-  ffi.titan_uv_push_owner(L, owner)
-  entry(L, module, handler, owner, loop, status as lua_Integer, result)
-  ffi.lua_settop(L, top)
+                                            status: int, result: *addrinfo)
+  local owner_raw = ffi.uv_req_get_data(native as *uv_req_t) as *Udata
+  local uv_loop = native.loop
+  local control = ffi.titan_uv_control(uv_loop)
+  local loop_raw = control.owner as *Udata
+  in control.active_token do
+    const owner: value = owner_raw
+    const loop: value = loop_raw
+    const req = owner as getaddrinfo_t
+    if req.abandoned then
+      req.abandoned = false
+      getaddrinfo_abandoned(req, loop as loop_t, status as integer, result)
+    else
+      getaddrinfo_deliver(req, loop as loop_t, status as integer, result)
+    end
+  catch
+    const loop: value = loop_raw
+    callback_failed(loop as loop_t, error, traceback)
+  else
+    if result ~= nil then ffi.uv_freeaddrinfo(result) end
+    control.aborts = control.aborts + 1
+    ffi.uv_stop(uv_loop)
+  end
 end
 
 --- Allocate a fresh request owner without submitting work.
@@ -218,7 +223,7 @@ end
 function getaddrinfo_t.new(): getaddrinfo_t
   local native = foreign uv_getaddrinfo_t.new()
   return { native = native, loop = nil, pending = false, result = nil,
-           result_status = 0, callback = nil, handler = getaddrinfo_deliver,
+           result_status = 0, callback = nil, abandoned = false,
            userdata = nil }
 end
 
@@ -329,8 +334,7 @@ record getnameinfo_t
   local result_status: integer
   local completed: boolean
   local callback: (function (getnameinfo_t, integer, string?, string?): ())?
-  local handler: function (getnameinfo_t, loop_t, integer,
-                           foreign const *char, foreign const *char): ()
+  local abandoned: boolean
   local userdata: value
 end
 
@@ -359,18 +363,27 @@ end
 
 local foreign function getnameinfo_callback(native: *uv_getnameinfo_t, status: int,
     hostname: const *char, service: const *char)
-  local owner = ffi.uv_req_get_data(native as *uv_req_t) as *Udata
-  local loop = ffi.uv_loop_get_data(native.loop) as *Udata
-  local L = ffi.titan_record_field(loop, "loop_t", "state")
-  local handler = ffi.lmacro_clCvalue(
-      ffi.titan_record_field(owner, "getnameinfo_t", "handler"))
-  local module = ffi.lmacro_uvalue(handler.upvalue[0])
-  local entry = ffi.lmacro_pvalue(handler.upvalue[2]) as GetnameinfoEntry
-  local top = ffi.lua_gettop(L)
-  ffi.titan_uv_push_owner(L, owner)
-  entry(L, module, handler, owner, loop, status as lua_Integer,
-        hostname, service)
-  ffi.lua_settop(L, top)
+  local owner_raw = ffi.uv_req_get_data(native as *uv_req_t) as *Udata
+  local uv_loop = native.loop
+  local control = ffi.titan_uv_control(uv_loop)
+  local loop_raw = control.owner as *Udata
+  in control.active_token do
+    const owner: value = owner_raw
+    const loop: value = loop_raw
+    const req = owner as getnameinfo_t
+    if req.abandoned then
+      req.abandoned = false
+      getnameinfo_abandoned(req, loop as loop_t, status as integer, hostname, service)
+    else
+      getnameinfo_deliver(req, loop as loop_t, status as integer, hostname, service)
+    end
+  catch
+    const loop: value = loop_raw
+    callback_failed(loop as loop_t, error, traceback)
+  else
+    control.aborts = control.aborts + 1
+    ffi.uv_stop(uv_loop)
+  end
 end
 
 --- Allocate a fresh request owner without submitting work.
@@ -379,7 +392,7 @@ end
 function getnameinfo_t.new(): getnameinfo_t
   local native = foreign uv_getnameinfo_t.new()
   return { native = native, loop = nil, pending = false, result_status = 0,
-           completed = false, callback = nil, handler = getnameinfo_deliver,
+           completed = false, callback = nil, abandoned = false,
            userdata = nil }
 end
 

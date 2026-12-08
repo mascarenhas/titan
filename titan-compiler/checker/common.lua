@@ -369,6 +369,31 @@ function resolve_foreign_type_alias(node, st, errors)
     return node._type
 end
 
+-- Targeted advice for a rejected typed sink whose fix is a different spelling
+-- rather than a different value.
+local function sink_mismatch_hint(expected, found)
+    local source = types.resolve_c_typedef(found)
+    local target = types.resolve_c_typedef(expected)
+    if not source or not target then return "" end
+    if source._tag == "Type.String"
+       and types.is_string_to_c_pointer_coercion(source, expected, true) then
+        -- Only the missing `const` separates this sink from the implicit
+        -- conversion.
+        return ": a Titan string is immutable and converts only to a const "
+            .. "pointer ('const *char', 'const *void'); copy it into an "
+            .. "'owned char[]' for a writable buffer, or write 'as "
+            .. types.tostring(expected)
+            .. "' if the callee does not write"
+    elseif target._tag == "Type.Boolean" and source._tag == "Type.CInteger"
+       and not types.is_c_bool(source) then
+        return " (a C integer is not a boolean; compare with '~= 0')"
+    elseif target._tag == "Type.CInteger" and source._tag == "Type.CInteger" then
+        return " (only compile-time C constants convert implicitly; write 'as "
+            .. types.tostring(expected) .. "')"
+    end
+    return ""
+end
+
 -- Checks if two types are the same, and logs an error message otherwise
 --   term: string describing what is being compared
 --   expected: type that is expected
@@ -393,8 +418,9 @@ function checkmatch(term, expected, exp, errors, loc, prepared,
                 and adjustment.op == "structural"))
     if adjustment == nil then
         if precise_error then return end
-        local msg = "types in %s do not match, expected %s but found %s"
-        msg = string.format(msg, term, types.tostring(expected), types.tostring(found))
+        local msg = "types in %s do not match, expected %s but found %s%s"
+        msg = string.format(msg, term, types.tostring(expected),
+            types.tostring(found), sink_mismatch_hint(expected, found))
         checker.typeerror(errors, loc, msg)
     elseif not types.equals(found, expected) and not same_representation then
         error("checker adjustment was not elaborated to its target type")

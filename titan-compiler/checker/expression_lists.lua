@@ -30,6 +30,11 @@ function result_demand(fixed, tail, opts)
         explicit_surplus = opts.explicit_surplus or "discard",
         term = opts.term or "expression list",
         slot_term = opts.slot_term,
+        -- The C field a fixed slot stores into, for a member assignment.
+        slot_sink = opts.slot_sink,
+        -- The slots do not outlive the expression (call arguments): a
+        -- temporary owned C value may decay to a borrowed pointer there.
+        allow_temporary_c_owner = opts.allow_temporary_c_owner,
         loc = opts.loc,
         open_term = opts.open_term,
         return_arity = opts.return_arity,
@@ -101,11 +106,19 @@ function mark_discarded(exp)
     end
 end
 
-function coerce_demanded_value(exp, target, term, errors)
+function coerce_demanded_value(exp, target, term, errors, sink,
+                               allow_temporary_c_owner)
     target = expected_type(target)
-    if not target then return exp end
+    if not target then
+        -- An inferred slot (an unannotated local, say) still takes a copy.
+        if errors and exp._type then
+            checker._reject_scope_copy(exp, exp._type, errors, term)
+        end
+        return exp
+    end
     local source = exp
-    exp = coerce_and_check(exp, target, term, errors, exp.loc)
+    exp = coerce_and_check(exp, target, term, errors, exp.loc, nil, sink,
+        allow_temporary_c_owner)
     if source._missing_value then exp._missing_value = true end
     return exp
 end
@@ -124,6 +137,10 @@ function remaining_demand(demand, first)
         slot_term = demand.slot_term and function(i)
             return demand.slot_term(first + i - 1)
         end or nil,
+        slot_sink = demand.slot_sink and function(i)
+            return demand.slot_sink(first + i - 1)
+        end or nil,
+        allow_temporary_c_owner = demand.allow_temporary_c_owner,
         loc = demand.loc,
         open_term = demand.open_term,
         return_arity = demand.return_arity,
@@ -363,7 +380,9 @@ function adjust_explist(exps, demand, st, errors)
     local function accept(exp, target, intail)
         local index = next_fixed
         local term = intail and demand.term or demand_term(demand, index)
-        exp = coerce_demanded_value(exp, target, term, errors)
+        exp = coerce_demanded_value(exp, target, term, errors,
+            not intail and demand.slot_sink and demand.slot_sink(index) or nil,
+            demand.allow_temporary_c_owner)
         if intail then
             exp._demand_tail = true
             table.insert(adjusted.tail_scalars, exp)
@@ -616,6 +635,15 @@ function adjust_explist(exps, demand, st, errors)
         end
     end
     if adjusted.open_source and not demand.defer_open_check
+       and adjusted.open_type._tag ~= "Type.Invalid"
+       and adjusted.open_target._tag ~= "Type.Invalid"
+       and open_adjustment
+       and not demand.allow_temporary_c_owner
+       and decays_c_owner(open_adjustment)
+       and is_temporary_c_owner(adjusted.open_source) then
+        reject_temporary_c_owner(errors, adjusted.open_source.loc,
+            adjusted.open_type, adjusted.open_target, demand.term)
+    elseif adjusted.open_source and not demand.defer_open_check
        and adjusted.open_type._tag ~= "Type.Invalid"
        and adjusted.open_target._tag ~= "Type.Invalid"
        and not open_adjustment then
@@ -1052,6 +1080,12 @@ function generic_finish_positional_constructor(node, st, errors, container_tag,
             open_interface_failure =
             checker_assignment_adjustment(source, etype, st)
         if source._tag ~= "Type.Invalid"
+           and open_adjustment
+           and decays_c_owner(open_adjustment)
+           and is_temporary_c_owner(adjusted.open_source) then
+            reject_temporary_c_owner(errors, adjusted.open_source.loc,
+                source, etype, positional_initializer_term(container_tag))
+        elseif source._tag ~= "Type.Invalid"
            and not open_adjustment then
             if report_interface_failure(
                     errors, adjusted.open_source.loc,

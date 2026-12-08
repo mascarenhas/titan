@@ -94,7 +94,7 @@ function read_start(stream: stream_t, alloc_callback: alloc_cb, read_callback: r
     -- Native Windows TTY reads can allocate and deliver ENOBUFS inline.
     -- Capture the originating loop before any callback can mutate the handle.
     const loop = owner.loop as loop_t
-    if L ~= main_thread then
+    if ffi.titan_adopt_root(L) ~= main_thread then
       owner.alloc_callback = old_alloc; owner.read_callback = old_read
       raise "TTY read_start requires the owning main Lua thread"
     end
@@ -105,21 +105,32 @@ function read_start(stream: stream_t, alloc_callback: alloc_cb, read_callback: r
     const saved_count = loop.failure_count
     const saved_error = loop.failure_error
     const saved_trace = loop.failure_trace
+    const saved_aborts = loop.control.aborts
     defer do
       inline_dispatch_depth = inline_dispatch_depth - 1
       loop.inline_depth = loop.inline_depth - 1
       loop.failure_count = saved_count
       loop.failure_error = saved_error
       loop.failure_trace = saved_trace
+      loop.control.aborts = saved_aborts
     end
     loop.failure_count = 0
     loop.failure_error = nil
     loop.failure_trace = ""
+    loop.control.aborts = 0
     inline_dispatch_depth = inline_dispatch_depth + 1
     loop.inline_depth = loop.inline_depth + 1
-    const status = ffi.uv_read_start(native, tty_alloc_callback, tty_read_callback) as integer
+    local status = 0
+    local scope = foreign titan_scope.new()
+    const saved_token = loop.control.active_token
+    in scope do
+      loop.control.active_token = scope.token
+      defer do loop.control.active_token = saved_token end
+      status = ffi.uv_read_start(native, tty_alloc_callback, tty_read_callback) as integer
+    end
     if status < 0 then owner.alloc_callback = old_alloc; owner.read_callback = old_read end
     -- Accepted ownership survives an inline callback error.
+    latch_aborts(loop)
     rethrow(loop)
     return status
   end

@@ -109,14 +109,14 @@ class BundledDepsTests(unittest.TestCase):
     def test_read_rockspec_ignores_companion_titan_rockspecs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            main_rockspec = root / "titan-0.6.4-1.rockspec"
+            main_rockspec = root / "titan-0.6.5-1.rockspec"
             main_rockspec.write_text(
                 'dependencies = {\n   "lua ~> 5.5",\n   "luv >= 1.52.1"\n}\n'
                 'test_dependencies = {\n   "busted >= 2.0"\n}\n',
                 encoding="utf-8",
             )
-            (root / "titan-browser-0.6.4-1.rockspec").write_text(
-                'dependencies = {\n   "lua ~> 5.5",\n   "titan == 0.6.4"\n}\n',
+            (root / "titan-browser-0.6.5-1.rockspec").write_text(
+                'dependencies = {\n   "lua ~> 5.5",\n   "titan == 0.6.5"\n}\n',
                 encoding="utf-8",
             )
             (root / "titan-extra-1.0.0-1.rockspec").write_text(
@@ -128,7 +128,7 @@ class BundledDepsTests(unittest.TestCase):
             self.assertEqual(deps, [("lua", "~> 5.5"), ("luv", ">= 1.52.1")])
             self.assertEqual(test_deps, [("busted", ">= 2.0")])
 
-            (root / "titan-0.6.5-1.rockspec").write_text(
+            (root / "titan-0.6.6-1.rockspec").write_text(
                 'dependencies = {\n   "lua ~> 5.5"\n}\n',
                 encoding="utf-8",
             )
@@ -136,7 +136,7 @@ class BundledDepsTests(unittest.TestCase):
                 MOD.read_rockspec(root)
 
             main_rockspec.unlink()
-            (root / "titan-0.6.5-1.rockspec").unlink()
+            (root / "titan-0.6.6-1.rockspec").unlink()
             with self.assertRaisesRegex(ValueError, "found 0"):
                 MOD.read_rockspec(root)
 

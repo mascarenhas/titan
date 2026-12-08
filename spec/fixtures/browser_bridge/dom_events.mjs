@@ -375,6 +375,44 @@ export async function run(context) {
     await inst.call(callbacks.get('close_dom_events'));
     context.assert(containerAdds > 0 && containerAdds === containerRemoves,
       `normal dom_events close leaked listeners: adds=${containerAdds} rems=${containerRemoves}`);
+    // 3h. §4.4 IME: data, inputType and isComposing are appended to every
+    // tuple; matchedAttr stays fourth for beforeinput and composition events.
+    context.assert((await inst.call(callbacks.get('setup_ime_events'))) === true,
+      'beforeinput prevention without domPrevent was not refused');
+    const imeField = document.createElement('div');
+    imeField.dataset.field = 'name';
+    const imeChild = document.createElement('span');
+    imeField.append(imeChild);
+    container.append(imeField);
+    imeChild.dispatchEvent(new CompositionEvent('compositionstart', { data: '', bubbles: true }));
+    imeChild.dispatchEvent(new CompositionEvent('compositionupdate', { data: 'ね', bubbles: true }));
+    imeChild.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyN', key: 'Process', isComposing: true, bubbles: true }));
+    imeChild.dispatchEvent(new InputEvent('input', { data: 'ね', isComposing: true,
+      inputType: 'insertCompositionText', bubbles: true }));
+    imeChild.dispatchEvent(new CompositionEvent('compositionend', { data: 'ねこ', bubbles: true }));
+    const beforeEv = new InputEvent('beforeinput', { data: null, inputType: 'deleteContentBackward',
+      bubbles: true, cancelable: true });
+    imeChild.dispatchEvent(beforeEv);
+    context.assert(beforeEv.defaultPrevented === true, 'delegated beforeinput not prevented synchronously');
+    const outsideEv = new InputEvent('beforeinput', { data: 'x', inputType: 'insertText', bubbles: true, cancelable: true });
+    plainDiv.dispatchEvent(outsideEv);
+    context.assert(outsideEv.defaultPrevented === false, 'beforeinput outside [data-field] was prevented');
+    plainDiv.dispatchEvent(new InputEvent('input', { data: '', inputType: 'insertText', bubbles: true }));
+    await inst.drain();
+    const imeOut = await inst.call(callbacks.get('read_dom_events'));
+    const expectedIme = [
+      'compositionstart:name:',
+      'compositionupdate:name:ね',
+      'key:KeyN:T',
+      'input:insertCompositionText:ね:T:nil',
+      'compositionend:name:ねこ',
+      'before:name:nil:deleteContentBackward:F:P',
+      'input:insertText::F:nil',
+    ].join('|') + '##';
+    context.assert(imeOut === expectedIme, `IME events mismatch:\n  got: ${imeOut}\n  exp: ${expectedIme}`);
+    await inst.call(callbacks.get('close_dom_events'));
+    imeField.remove();
+
     // 4. Discrete ceiling (maxQueue = 4, 6 keydowns -> 4 delivered + ONE overflow limit=4, dropped=2)
     await inst.call(callbacks.get('setup_dom_events'), 'overflow');
     for (let i = 1; i <= 6; i++) {

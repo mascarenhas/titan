@@ -21,6 +21,25 @@ local function strip_linear_from_type(t)
     return t
 end
 
+-- A C `_Bool` operand of `and`/`or` is a truth value, so it joins the
+-- operator as a Titan `boolean`; the ordinary boolean rules then select the
+-- result. The one operand kept as it is: the right operand that an Option
+-- left operand defaults to or guards (`opt or raw`, `opt and raw` with
+-- `opt: (foreign bool)?`), where the result type stays based on `foreign
+-- bool` and only the left operand's truth (present and true) is consulted.
+local function normalize_c_bool_operands(node, errors)
+    if types.is_c_bool(node.lhs._type) then
+        node.lhs = trycoerce(node.lhs, types.Boolean(), errors)
+    end
+    local tlhs = node.lhs._type
+    if types.is_c_bool(node.rhs._type)
+       and not (tlhs._tag == "Type.Option"
+                and types.equals(tlhs.base, node.rhs._type)) then
+        node.rhs = trycoerce(node.rhs, types.Boolean(), errors)
+    end
+    return tlhs, node.rhs._type
+end
+
 -- Typechecks an expression
 --   node: Exp_* AST node
 --   st: symbol table
@@ -34,6 +53,10 @@ checkexp = util.make_visitor({
             node._type = invalid(errors, node.loc,
                 "a foreign type expression requires a new, new_array, sizeof, or alignof operation")
         end
+    end,
+
+    ["Ast.ExpForeignLiteral"] = function(node, st, errors)
+        checker._check_c_literal(node, st, errors)
     end,
 
     ["Ast.ExpNil"] = function(node)
@@ -500,7 +523,8 @@ checkexp = util.make_visitor({
                     if not adjustment then return exp end
                     local adjusted, consumed = trycoerce(
                         exp, adjustment.target, errors,
-                        "equality operand", maybe3.from_optional(adjustment))
+                        "equality operand", maybe3.from_optional(adjustment),
+                        nil, true)
                     assert(consumed == adjustment,
                         "equality operand lost its ComparisonPlan adjustment")
                     return adjusted
@@ -594,6 +618,9 @@ checkexp = util.make_visitor({
             end
             node._type = types.Float()
         elseif op == "and" then
+            if not (context and context._tag == "Type.Boolean") then
+                tlhs, trhs = normalize_c_bool_operands(node, errors)
+            end
             if context and context._tag == "Type.Boolean" then
                 -- convert everything to boolean if used in boolean context
                 node.lhs = truthiness(node.lhs)
@@ -616,6 +643,9 @@ checkexp = util.make_visitor({
                 node._type = trhs
             end
         elseif op == "or" then
+            if not (context and context._tag == "Type.Boolean") then
+                tlhs, trhs = normalize_c_bool_operands(node, errors)
+            end
             if context and context._tag == "Type.Boolean" then
                 -- convert everything to boolean if used in boolean context
                 node.lhs = truthiness(node.lhs)

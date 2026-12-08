@@ -1500,6 +1500,12 @@ PA_UNWIND = "4"
 -- the pending frame owns its backing until dispatch copies it to the caller.
 -- Implementation notes: doc/implementation/flexible-returns.md#finally-and-flexible-pending-returns
 function make_return_frame(ctx, id)
+    if ctx.unassignable_result and not ctx.inline_return then
+        -- C cannot assign the result after its declaration, so no return is
+        -- ever pending here: each one initializes its value and runs the
+        -- cleanups inline (coder._inline_cleanup_return).
+        return { id = id, fixed = {}, flex = nil, unassignable = true }, ""
+    end
     local rettypes = ctx.rettypes or {}
     local saves = {}
     local decls = {}
@@ -1971,11 +1977,65 @@ function coder._lower_return_to_destination(ctx, node, destination)
 end
 
 function codereturn(ctx, node)
+    local code = coder._codereturn(ctx, node)
+    if ctx.adopt_disp and not ctx.inline_return then
+        -- A return of an adopting block's helper returns from the foreign
+        -- function. Later completion of the block overwrites the outcome.
+        return ctx.adopt_disp .. " = TITAN_ADOPT_RETURN;\n" .. code
+    end
+    return code
+end
+
+-- Implementation notes: doc/implementation/foreign-functions.md#unassignable-results
+-- A return whose result C cannot assign (a struct with a const member, say)
+-- through pending cleanup. The value is bound by initialization at the return
+-- site, and each pending cleanup runs inline, innermost first, after leaving
+-- its own protected boundary: a cleanup that raises overrides the return and
+-- lands in the next outer installed boundary, whose own finally then runs
+-- once through its ordinary recovery. No cleanup ever re-enters the boundary
+-- it belongs to, so none runs twice.
+function coder._inline_cleanup_return(ctx, node)
+    local cstats, fixednames = coder._lower_return_to_destination(ctx, node,
+        { kind = "direct" })
+    local frames = ctx.finally_stack
+    for index = #frames, 1, -1 do
+        local frame = frames[index]
+        table.insert(cstats, restore_boundaries_to(ctx, frame.boundary_floor))
+        local saved_frames = ctx.finally_stack
+        local saved_boundaries = ctx.protected_boundary_stack
+        local saved_depth = ctx.try_depth
+        local outer_frames, outer_boundaries = {}, {}
+        for i = 1, index - 1 do outer_frames[i] = saved_frames[i] end
+        for i = 1, frame.boundary_floor do
+            outer_boundaries[i] = saved_boundaries[i]
+        end
+        ctx.finally_stack = outer_frames
+        ctx.protected_boundary_stack = outer_boundaries
+        ctx.try_depth = frame.outer_try_depth
+        table.insert(cstats, "{\n" .. codestat(ctx, frame.finallyblock) .. "\n}")
+        ctx.finally_stack = saved_frames
+        ctx.protected_boundary_stack = saved_boundaries
+        ctx.try_depth = saved_depth
+    end
+    ctx.used_entry_restore = true
+    table.insert(cstats, restore_entry_errorjmp())
+    for i = 2, #ctx.rettypes do
+        table.insert(cstats, coder._write_outparam(
+            ctx.rettypes[i], "_outparam_" .. i, assert(fixednames[i])))
+    end
+    table.insert(cstats, "L->top.p = _base;")
+    table.insert(cstats, "return " .. assert(fixednames[1]) .. ";")
+    return table.concat(cstats, "\n")
+end
+
+function coder._codereturn(ctx, node)
     -- Route through an enclosing finally: evaluate into the innermost frame,
     -- publish RETURN only after every conversion and root write succeeded, then
     -- tear down the crossed boundaries and enter the finally.
     local fin = innermost_finally(ctx)
-    if fin then
+    if fin and fin.unassignable then
+        return coder._inline_cleanup_return(ctx, node)
+    elseif fin then
         fin.label_used = true
         local cstats = coder._lower_return_to_destination(ctx, node, {
             kind = "pending",
@@ -1988,6 +2048,7 @@ function codereturn(ctx, node)
         table.insert(cstats, "goto " .. fin.label .. ";")
         return table.concat(cstats, "\n")
     end
+
 
     if ctx.inline_return then
         local stats = coder._lower_return_to_destination(
@@ -2017,8 +2078,8 @@ function codereturn(ctx, node)
     -- results only after every lexical expression has executed, but before the
     -- final native return; no allocation occurs during this handoff.
     for i = 2, #ctx.rettypes do
-        table.insert(cstats,
-            "*_outparam_" .. i .. " = " .. assert(fixednames[i]) .. ";")
+        table.insert(cstats, coder._write_outparam(
+            ctx.rettypes[i], "_outparam_" .. i, assert(fixednames[i])))
     end
     table.insert(cstats, restore)
     table.insert(cstats, "L->top.p = _base;")
@@ -2235,7 +2296,9 @@ function dispatch_after_finally(ctx, pa_var, frame, d_pa_err, d_pa_tb)
     -- the real return epilogue with the saved values.
     local outer_fin = innermost_finally(ctx)
     local return_arm
-    if outer_fin then
+    if frame.unassignable then
+        return_arm = "/* unreachable: an unassignable result returns inline */ ;"
+    elseif outer_fin then
         outer_fin.label_used = true
         -- Copy this try's complete pending return into the outer frame. Inner
         -- roots stay live until every outer backing/root write and the final
@@ -2562,6 +2625,10 @@ function codetry(ctx, node)
         ret_frame.boundary_floor = ctx.protected_boundary_stack
             and #ctx.protected_boundary_stack or 0
         ret_frame.label_used = false -- set when return/break gotos it
+        -- An unassignable-result return runs this cleanup inline at its site
+        -- (coder._inline_cleanup_return), outside this try's boundaries.
+        ret_frame.finallyblock = node.finallyblock
+        ret_frame.outer_try_depth = ctx.try_depth or 0
         table.insert(ctx.finally_stack, ret_frame)
         fin_frame = ret_frame
     end
@@ -3184,6 +3251,24 @@ function coder._codeinitializeddecl(ctx, decl, cstats, cexp)
                 SETSLOT = setslot(typ, decl._slot, decl._cvar),
             })
         end
+        local resolved = types.resolve_c_typedef(typ)
+        if cdecl ~= "" and init == ""
+           and (resolved._tag == "Type.CStruct" or resolved._tag == "Type.CUnion") then
+            -- A C struct or union local is declared with its initializer:
+            -- its members may be const, which rules out an assignment.
+            return render([[
+                $CSTATS
+                $CDECL = $CEXP;
+                $CSPILLDECL
+                $CSPILLSET
+            ]], {
+                CSPILLDECL = cspilldecl,
+                CSTATS = cstats,
+                CDECL = coder._local_cvardecl(ctx, decl),
+                CEXP = cexp,
+                CSPILLSET = cspillset,
+            })
+        end
         return render([[
             $CDECL
             $CSPILLDECL
@@ -3530,9 +3615,75 @@ function codestat_dispatch(ctx, node)
         local trycode = codetry(ctx, node)
         if predecls == "" then return trycode end
         return predecls .. "\n" .. trycode
+    elseif tag == "Ast.StatPublish" then
+        return coder._codepublish(ctx, node)
+    elseif tag == "Ast.StatScopeOp" then
+        assert(node.op == "retract", "unknown state scope operation")
+        return "titan_scope_retract(L, " .. node.publish._scope_place_cvar ..
+            ", " .. node.publish._scope_token_cvar .. ");"
     else
         error("invalid node tag " .. tag)
     end
+end
+
+-- The module's per-thread anchor: its address names (OS thread, module image)
+-- in every token this module publishes and is compared, by value, before an
+-- adopting statement of this module reads anything a token points at.
+function coder._scope_anchor(ctx)
+    local tlcontext = ctx.tlcontext or ctx
+    tlcontext.scope_anchor = true
+    return coder._scope_anchor_name(tlcontext.module) .. "()"
+end
+
+function coder._scope_anchor_name(modname)
+    return coder._private_symbol(modname, "scope_anchor")
+end
+
+-- Implementation notes: doc/implementation/foreign-functions.md#state-scopes
+-- `in <scope> do <block> end`. Two frame slots, g and g+1, are reserved for
+-- the whole statement before anything inside it is generated, so no inner
+-- statement can reuse them: the publish stores the guard object in g (a
+-- to-be-closed entry of L) and the publication id in g+1. The block runs under
+-- a finally that retracts the publication by its token, which is read once
+-- right after publishing and never changes, so it is determinate after any
+-- longjmp. Every exit of the block runs that finally; an exit that skips it
+-- (a self-close of the thread) pops the guard entry, which retires the
+-- publication without dereferencing this frame.
+function coder._codepublish(ctx, node)
+    ctx.uses_base_off = true
+    pushd(ctx)
+    local g = reserveslot(ctx)
+    local marker = reserveslot(ctx)
+    assert(marker == g + 1, "state scope slots are not adjacent")
+    ctx.scope_id = (ctx.scope_id or 0) + 1
+    local id = ctx.scope_id
+    local saved_force = ctx.force_pin_gc_borrow
+    ctx.force_pin_gc_borrow = true
+    local sstats, sexp = codeexp(ctx, node.scope)
+    ctx.force_pin_gc_borrow = saved_force
+    node._scope_place_cvar = "_scope_" .. id
+    node._scope_token_cvar = "_scope_tok_" .. id
+    local trycode = codestat(ctx, node._try)
+    assert(ctx.depth >= g + 2, "state scope slots were released early")
+    popd(ctx)
+    return render([[
+        {
+            $SSTATS
+            titan_scope * const _scope_$ID = (titan_scope *)($SEXP);
+            titan_scope_publish(L, _mod, _scope_$ID, $ANCHOR,
+                savestack(L, $SLOT));
+            _base = restorestack(L, _base_off);
+            const titan_scope_token _scope_tok_$ID = _scope_$ID->token;
+            $TRY
+        }
+    ]], {
+        SSTATS = sstats,
+        ID = c_integer_literal(id),
+        SEXP = sexp,
+        ANCHOR = coder._scope_anchor(ctx),
+        SLOT = stackslotat(g),
+        TRY = trycode,
+    })
 end
 
 -- Prepend a `#line` directive so each statement's generated C attributes back
@@ -3546,7 +3697,7 @@ function codestat(ctx, node)
         -- Blocks/try machinery own no executable Titan decision. Their real
         -- body/catch/finally statements carry their own nested regions.
         if node._tag == "Ast.StatBlock" then return code end
-        if node._tag == "Ast.StatTry" then
+        if node._tag == "Ast.StatTry" or node._tag == "Ast.StatScopeOp" then
             return require("titan-compiler.coverage_lines").region(code, "generated")
         end
         return coverage_region(node, code, ctx)

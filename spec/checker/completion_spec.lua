@@ -262,6 +262,21 @@ describe('completion analysis',function()
         assert.equal('foreign',p.kind)
         p=assert(prepare('foreign function f() repeat until 1 end function g(r:value) local x=r:@ end'))
         assert.equal('colon',p.kind)
+        -- The do and catch bodies of a state-adopting `in` are ordinary
+        -- code; its else block is raw C again, as is the code after it.
+        local adopt='local foreign function cb(t:titan_scope_token) for k in pairs(m) do end in t do '
+        for _,source in ipairs({adopt..'local x:unsigned in@ catch end end',
+            adopt..'f() catch local y:unsigned in@ end end'}) do
+            p=assert(prepare(source))
+            assert.equal('lexical',p.kind,source)
+        end
+        for _,source in ipairs({adopt..'f() catch g() else local x:unsigned in@ end end',
+            adopt..'f() catch g() end local x:unsigned in@ end',
+            adopt..'in inner do if a then b() else c() end local x:unsigned in@ catch end end'}) do
+            p=assert(prepare(source))
+            local expected=source:find('in inner',1,true) and 'lexical' or 'foreign'
+            assert.equal(expected,p.kind,source)
+        end
         -- A reserved word written as a name is not a keyword: a named
         -- argument, the declared function, a C type.
         for _,source in ipairs({
@@ -316,6 +331,35 @@ describe('completion analysis',function()
         for _,row in ipairs(facts.candidates) do found[row.name]=true end
         assert.truthy(found.hidden);assert.truthy(found.field);assert.truthy(found.new)
     end)
+    it('offers the unset members of a C struct literal at a field-name hole',function()
+        local filename=temporary.name('.h')
+        local file=assert(io.open(filename,'w'))
+        file:write([[
+            typedef struct Inner { int leaf; } Inner;
+            typedef struct Outer { Inner inner; int plain; unsigned bits:3; int items[4]; } Outer;
+            #define PROJECTED inner.leaf
+        ]]);file:close()
+        local ok,err=pcall(function()
+            local prefix='foreign import '..string.format('%q',filename)..' '
+            local names,result=analyze(prefix..'function f() local x=foreign Outer { @ } end')
+            assert.equal('dot',result.kind)
+            assert.truthy(names.inner);assert.truthy(names.plain);assert.truthy(names.bits)
+            assert.truthy(names.PROJECTED);absent(names,'items','leaf')
+            names=analyze(prefix..'function f() local x=foreign Outer { plain = 1, @ } end')
+            assert.truthy(names.inner);assert.truthy(names.bits);absent(names,'plain')
+            names=analyze(prefix..'function f() local x=foreign Outer { pl@ = 1, bits = 2 } end')
+            assert.truthy(names.plain);assert.truthy(names.inner);absent(names,'bits')
+            names=analyze(prefix..'function f() local x=foreign Outer { inner = foreign Inner { @ } } end')
+            assert.truthy(names.leaf);absent(names,'plain','inner')
+            local p=assert(prepare(prefix..'function f() local x=foreign Outer { plain = 1; @ } end'))
+            assert.matches('__titan_completion_hole = nil }',p.text,1,true)
+            -- The value position completes lexically, as any expression does.
+            local value=analyze(prefix..'function f(limit:integer) local x=foreign Outer { plain = li@ } end')
+            assert.truthy(value.limit)
+        end)
+        os.remove(filename)
+        assert(ok,err)
+    end)
     it('uses the final C namespace and resolves aggregate pointer, owned and macro fields',function()
         local filename=temporary.name('.h')
         local file=assert(io.open(filename,'w'))
@@ -361,6 +405,41 @@ describe('completion analysis',function()
             assert.truthy(names.plain)
             names=analyze(prefix..'local function f(x:foreign *Incomplete) x.@ end')
             assert.same({},names)
+        end)
+        os.remove(filename)
+        if not ok then error(err,0) end
+    end)
+    it('hides union siblings and prefix conflicts in C struct literal completion',function()
+        local filename=temporary.name('.h')
+        local handle=assert(io.open(filename,'wb'))
+        handle:write([[
+            typedef struct CompPt { int x; int y; } CompPt;
+            typedef struct CompAnon {
+                int tag;
+                union {
+                    int first;
+                    int second;
+                    struct { int a; int b; };
+                };
+                CompPt p;
+            } CompAnon;
+            #define cpx p.x
+        ]])
+        handle:close()
+        local ok,err=pcall(function()
+            local prefix='foreign import '..string.format('%q',filename)..' '
+            local names=analyze(prefix..'function f() local _ = foreign CompAnon { first = 1, @ } end')
+            assert.truthy(names.tag);assert.truthy(names.p);assert.truthy(names.cpx)
+            absent(names,'first','second','a','b')
+            names=analyze(prefix..'function f() local _ = foreign CompAnon { a = 1, @ } end')
+            assert.truthy(names.b);assert.truthy(names.tag)
+            absent(names,'a','first','second')
+            names=analyze(prefix..'function f() local _ = foreign CompAnon { p = foreign CompPt {}, @ } end')
+            assert.truthy(names.tag);assert.truthy(names.first)
+            absent(names,'p','cpx')
+            names=analyze(prefix..'function f() local _ = foreign CompAnon { cpx = 1, @ } end')
+            assert.truthy(names.tag);assert.truthy(names.first)
+            absent(names,'p','cpx')
         end)
         os.remove(filename)
         if not ok then error(err,0) end
