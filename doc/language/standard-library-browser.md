@@ -745,26 +745,36 @@ function canvas_put_image_data_ptr(ctx2d: BrowserHandle,
   `image_data_from_owned_rgba`).
 - **WebGL sinks:** Each operation requires an operation-specific reflection
   manifest `invoke` grant on `gl` (`"bufferSubData"`, `"bufferData"`,
-  `"texSubImage2D"`, `"texImage2D"`, or `"readPixels"`, with no `argBrands` or
-  `argCaps` on that rule—drawing grants do not authorize readback). Pixel
-  uploads and readback (`texSubImage2D`, `texImage2D`, `readPixels`) validate
+  `"texSubImage2D"`, `"texImage2D"`, or `"readPixels"`, pinning the native
+  WebGL1/WebGL2 method unshadowed and with no `argBrands` or `argCaps` on that
+  rule—drawing grants do not authorize readback). Counted/raw wrapper
+  availability differs by sink: `bufferSubData` provides `string`, `owned float[]`,
+  and `_ptr`; `texSubImage2D` provides `string`, `owned unsigned char[]`,
+  `owned float[]`, and `_ptr`; `readPixels` provides `owned unsigned char[]`
+  and `_ptr`; and `bufferData` and `texImage2D` are `_ptr`-only. Pixel uploads
+  and readback (`texSubImage2D`, `texImage2D`, `readPixels`) validate
   pixel-type alignment before creating a transient view over Wasm memory. For a
   `width` × `height` rectangle with row stride `s` and `bpp` bytes per pixel,
   supply `(height - 1) * s + width * bpp` bytes; that span is exact only while
   `UNPACK_SKIP_ROWS`, `UNPACK_SKIP_PIXELS`, `PACK_SKIP_ROWS`, and
   `PACK_SKIP_PIXELS` are `0` and no `PIXEL_UNPACK_BUFFER` / `PIXEL_PACK_BUFFER`
-  is bound (the sink neither sets nor inspects pixel-store state). Passing a
-  `nil` pointer with `byte_length == 0` to `webgl_tex_image_2d_ptr` allocates
-  texture storage without initial pixel data. For `_ptr` sinks, the caller
-  guarantees `[ptr, ptr + byte_length)` lies inside one live (and writable, for
-  readback) allocation; `nil` requires `byte_length == 0`.
-- **Canvas 2D `putImageData` sinks:** `canvas_put_image_data_u8` and
-  `canvas_put_image_data_ptr` require a reflection manifest grant for
-  `invoke: "putImageData"` on a `CanvasRenderingContext2D` or
-  `OffscreenCanvasRenderingContext2D` handle, exact RGBA byte length
-  `4 * width * height`, and either all four dirty-rectangle parameters or none.
-  They raise when Wasm linear memory is shared (`SharedArrayBuffer`), because
-  `ImageData` cannot wrap shared memory.
+  is bound (the sink neither sets nor inspects pixel-store state). In
+  `webgl_buffer_data_ptr`, any `byte_length == 0` invokes
+  `gl.bufferData(target, 0, usage)` (zero-byte buffer allocation); in
+  `webgl_tex_image_2d_ptr`, passing `src == nil` with `byte_length == 0` passes
+  `null` pixels to allocate texture storage without initial data. For `_ptr`
+  sinks, the caller guarantees `[ptr, ptr + byte_length)` lies inside one live
+  (and writable, for readback) allocation; `nil` requires `byte_length == 0`.
+- **Canvas 2D `putImageData` sinks:** `canvas_put_image_data_u8` (counted
+  `owned unsigned char[]`) and `canvas_put_image_data_ptr` (raw pointer)
+  require the same strict reflection manifest `invoke: "putImageData"` grant on
+  a `CanvasRenderingContext2D` or `OffscreenCanvasRenderingContext2D` handle
+  (pinned unshadowed native method, no `argBrands`/`argCaps`), exact RGBA byte
+  length `4 * width * height`, signed 32-bit `dx`/`dy`/`dirty_x`/`dirty_y`
+  coordinates, and non-negative 31-bit `dirty_width`/`dirty_height` dimensions
+  (either all four dirty-rectangle parameters or none). They raise when Wasm
+  linear memory is shared (`SharedArrayBuffer`), because `ImageData` cannot
+  wrap shared memory.
 
 ## Promise async wrappers
 
@@ -923,9 +933,11 @@ function listen_resize(
   `box`, when supplied, must be `"content-box"`, `"border-box"`, or
   `"device-pixel-content-box"`.
 
-Per-family scalar tuples delivered to `listen_dom_events`'s `on_event`:
+Per-family ordered `BrowserValue` tuple payloads delivered to `listen_dom_events`'s
+`on_event: function (...: BrowserValue): BrowserValue` (each slot is a
+`BrowserValue` variant—there is no separate `detail` record):
 
-| Family | Event types | Tuple arguments |
+| Family | Event types | Tuple payloads (`BrowserValue` order) |
 | --- | --- | --- |
 | Keyboard | `keydown`, `keyup` | `(type, timeStamp, defaultPrevented, code, key, repeat, shiftKey, ctrlKey, altKey, metaKey, isComposing)` |
 | Pointer / Mouse | `pointerdown`, `pointermove`, `pointerup`, `pointercancel`, `pointerenter`, `pointerleave`, `pointerover`, `pointerout`, `gotpointercapture`, `lostpointercapture`, `mousemove`, `mousedown`, `mouseup`, `click`, `dblclick`, `contextmenu` | `(type, timeStamp, defaultPrevented, clientX, clientY, button, buttons, pointerId, pointerType, shiftKey, ctrlKey, altKey, metaKey, matchedAttr)` |
@@ -936,7 +948,7 @@ Per-family scalar tuples delivered to `listen_dom_events`'s `on_event`:
 | Visibility | `visibilitychange` | `(type, timeStamp, defaultPrevented, hidden, visibilityState)` |
 | Other | Any other DOM event | `(type, timeStamp, defaultPrevented, matchedAttr)` |
 
-IME fields are strictly append-only: `isComposing` is appended to keyboard and `input`/`change` tuples, `data` (`string?`, `nil` when `ev.data` is not a string) is appended to `input`/`change`, `beforeinput`, and composition events, and `beforeinput` and `composition*` keep `matchedAttr` in position 4.
+IME payloads are strictly append-only (`beforeinput` and `composition*` keep `matchedAttr` in slot 4): `isComposing` arrives as `BrowserValue.is_boolean` (defaulting to `false` when absent; slot 11 on keyboard, slot 9 on `input`/`change`, slot 7 on `beforeinput`), `inputType` arrives as `BrowserValue.is_string` (defaulting to `""` when absent; slot 6 on `beforeinput`), and `data` arrives as `BrowserValue.is_string` when `ev.data` is a string or `BrowserValue.is_nil` otherwise (slot 8 on `input`/`change`, slot 5 on `beforeinput` and `composition*`).
 
 ```titan
 local browser = import "browser"

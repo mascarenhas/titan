@@ -41,7 +41,7 @@ end
 
 Omit `: CResult` for a C `void` function. Add `local` to keep the function private to its defining module (and direct `.titan` source collaborators); omit `local` to export it to importing Titan modules and C code via the generated `.titan.h` header. Foreign declarations cannot be nested, cannot be record or union methods, and cannot have variadic `...` parameters or multiple return values.
 
-Inside a foreign function's signature and body, write C types **without** the `foreign` prefix (`left: const *void`, `local count: size_t = 0`, `raw as *int`). Writing `foreign` on a parameter, local, or cast inside a foreign function is a syntax error; only the expression-level layout and allocation forms keep the prefix (`foreign T.new()`, `foreign T.new_array(N)`, `foreign T.sizeof`, `foreign T.alignof`).
+Inside a foreign function's signature and body, write C types **without** the `foreign` prefix (`left: const *void`, `local count: size_t = 0`, `raw as *int`). Writing `foreign` on a parameter, local, or cast inside a foreign function is a syntax error; only the expression-level layout, allocation, and struct/union literal forms keep the prefix (`foreign T.new()`, `foreign T.new_array(N)`, `foreign T.sizeof`, `foreign T.alignof`, `foreign T { ... }`).
 
 Every parameter and optional result must be a direct C FFI type: built-in C primitives (`int`, `double`, `size_t`, `void`, …), pointers, function pointers, or complete by-value C structs and unions. Titan types (`integer`, `string`, `boolean`, `value`, Arrays, Maps, `owned`) are not allowed in foreign signatures.
 
@@ -103,7 +103,7 @@ Because a foreign function runs without a Lua state or GC frame, its body uses a
 - calls to imported `ffi.*` functions, current-module foreign functions, imported public foreign functions, and `.titan`-imported local foreign functions;
 - C field access, pointer/array indexing, C casts, `foreign T.sizeof`, `foreign T.alignof`, and C-mode operators;
 - assignment statements, call statements, and C struct/union literals (`foreign T { ... }`);
-- `do`, `if`/`elseif`/`else`, `while`, `repeat`, numeric `for` (with C numeric bounds and a nonzero step), `break`, `return`, and state-adopting `in <token> do ... [catch ...] [else ...] end` blocks (see [State scopes and synchronous callbacks](#state-scopes-and-synchronous-callbacks)).
+- `do`, `if`/`elseif`/`else`, `while`, `repeat`, numeric `for` (with C numeric bounds and a nonzero step), `break`, `return`, and state-adopting `in <token> do ... catch ... [else ...] end` blocks (where `catch` is mandatory; only the raw-C `else` branch is optional—see [State scopes and synchronous callbacks](#state-scopes-and-synchronous-callbacks)).
 
 **Rejected:**
 
@@ -151,12 +151,12 @@ Literals and operators inside a foreign body follow C99 rules directly:
 
 ## State scopes and synchronous callbacks
 
-When a C library calls back synchronously on the same OS thread—for example an event-loop pump, parser callback, or immediate-mode GUI hook—a `foreign function` can re-enter ordinary Titan code safely without `lua_pcall` or manual Lua stack manipulation by using a **state scope**.
+When a C library calls back synchronously on the same OS thread into a `foreign function` belonging to the **same module image** that published the scope—for example an event-loop pump, parser callback, or immediate-mode GUI hook—that `foreign function` can re-enter ordinary Titan code safely without `lua_pcall` or manual Lua stack manipulation by using a **state scope**.
 
 Two built-in opaque C types (requiring no `foreign import` in Titan, and also declared in `<titan/scope.h>` for authored C) govern publication and adoption:
 
-- **`foreign titan_scope`:** Storage for one active publication at a time. Allocate it with `foreign titan_scope.new()` as an automatic local or a record's native field. A `titan_scope` cannot be copied; read its current 32-byte token through its read-only `.token` field while published.
-- **`foreign titan_scope_token`:** An ordinary copyable 32-byte opaque value passed to C (for example inside a callback's `void *userdata` struct) so a `foreign function` can adopt the publishing Lua state.
+- **`foreign titan_scope`:** Storage for one active publication at a time. Allocate it with `foreign titan_scope.new()` as an automatic local or a record's native field. A `titan_scope` cannot be copied; read its current token through its read-only `.token` field while published.
+- **`foreign titan_scope_token`:** An ordinary copyable opaque value (target-sized: `uintptr_t`, `const void *`, and two `uint64_t` fields—32 bytes on 64-bit native targets, 24 bytes on `wasm32`) passed to C (for example inside a callback's `void *userdata` struct) so a `foreign function` in the publishing module image can adopt the publishing Lua state.
 
 ### Publishing a state scope (`in <scope> do ... end`)
 
@@ -172,11 +172,11 @@ end
 
 - Nested publications in the same module are allowed: each `in` binds its own publication slot, and an adopting callback may target either an inner or still-live outer publication's token.
 - Publishing fails if the scope is already published or if the per-state publication pool is exhausted.
-- A token's lifetime must never exceed the `lua_State` that published it (`lua_close`). Delivering a retracted token or a token from another OS thread is refused safely without touching foreign thread state.
+- A token's lifetime must never exceed the `lua_State` that published it (`lua_close`). Delivering a retracted token, a token from another OS thread, or a token to a `foreign function` in a different module image is refused safely without touching foreign thread state.
 
 ### Adopting a scope in a `foreign function`
 
-Inside a `foreign function`, `in <token> do ... [catch ...] [else ...] end` adopts the Lua state named by `token` (a `titan_scope_token` value):
+Inside a `foreign function` in the publishing module image, `in <token> do ... catch ... [else ...] end` adopts the Lua state named by `token` (a `titan_scope_token` value). Both the `do` body and the `catch` handler are mandatory; only the raw-C `else` branch is optional:
 
 ```text
 local foreign function on_event(ud: *void, code: int): int
@@ -198,7 +198,7 @@ end
 - **Full Titan in `do` and `catch`, raw C in `else`:** Inside the `do` and `catch` bodies, ordinary Titan syntax, closures, module functions, records, allocations, `defer`, `raise`, and `catch` are available; the optional `else` block returns to restricted raw-C syntax and runs when adoption is refused (retracted, stale, foreign-thread, or resource-exhausted) or when the adopted bodies fault (uncaught error).
 - **Outer C locals and typed returns:** Adopted bodies can read and assign outer C locals from the enclosing `foreign function` (and observe any modifications in `else` even if the body faults). A `return` inside `do` or `catch` returns directly from the enclosing `foreign function` when its expression matches the C return type—including C aggregates with `const` members. Falling off the end continues after `end`.
 - **Anti-escape safety (Rule A6):** Storage kept alive only by the adopted frame—Titan `string`s, `owned` C values, and addresses of block-local C variables (scalars, pointer out-parameters, aggregates, or arrays)—cannot implicitly escape through a `return` or a store into a C place of the enclosing `foreign function`. Copying an externally owned pointer remains allowed; an explicit cast is required if you intentionally assert external lifetime.
-- **No coroutine yielding:** Adopted callbacks execute on a non-yieldable pooled callback thread; `coroutine.yield`, `Coroutine:resume`, `Coroutine:error`, and `Coroutine:transfer` raise inside a synchronous callback.
+- **Pinned-stack coroutine yield restriction:** Adopted callbacks run on a non-yieldable pooled Lua callback thread, and Titan's stackful `coroutine.yield` raises (and `coroutine.is_yieldable` returns `false`) whenever yielding to a tag would suspend a coroutine stack holding a live `in <scope>` publication or an active `in <token>` adoption. A yield targeting an inner handler established entirely *inside* the adopted block remains valid; native state scopes do not impose the browser bridge's blanket `coroutine.resume`/`error`/`transfer` ban.
 
 ## Wrapping callbacks safely from Titan
 
@@ -241,4 +241,4 @@ end
 
 Here `compare_desc` stays `local` and purely C, while `sort_descending` owns the GC-managed `owned int[]` scratch buffer, validates integer conversions at the Titan/C boundary, and returns an ordinary Titan `{integer}` Array.
 
-When a C callback must invoke Titan code synchronously on the same thread, use a [state scope](#state-scopes-and-synchronous-callbacks) (`titan_scope` / `in <token> do ... end`), which is the same mechanism used by Titan's own native `titan.uv` (including inline Windows TTY producers such as `tty_set_mode` and `read_start`) and `titan.http` callback bindings. On the browser target, host-driven JS callbacks also support `browser.pin` and `titan_browser_call_sync` ([Chapter 18](browser-target.md#synchronous-c-callbacks)). Do not call arbitrary Lua API functions from an unmanaged C thread.
+When a C callback must invoke Titan code synchronously on the same OS thread within the publishing module image, use a [state scope](#state-scopes-and-synchronous-callbacks) (`titan_scope` / `in <token> do ... catch ... [else ...] end`), which is the same mechanism used by Titan's own native `titan.uv` (including inline Windows TTY producers such as `tty_set_mode` and `read_start`) and `titan.http` callback bindings. On the browser target, host-driven JS callbacks also support `browser.pin` and `titan_browser_call_sync` ([Chapter 18](browser-target.md#synchronous-c-callbacks)). Do not call arbitrary Lua API functions from an unmanaged C thread.

@@ -156,7 +156,8 @@ The compiler applies implicit adjustments in exactly eight contexts:
 Numeric `for` bounds (`for i: T = start, stop, step do`) are **not**
 conversion contexts: they unwrap Options (`T?` -> `T`) but require exact
 numeric types (`integer` or `float`). Conditions (`if`, `while`, `repeat`)
-accept any type using Lua truthiness (only `nil` and `false` are falsy).
+accept any type: ordinary Titan values use Lua truthiness (only `nil` and
+`false` are falsy), while FFI adds C `NULL` pointers and C `_Bool` `0` as falsy.
 
 ### Boundary policy by context
 
@@ -187,10 +188,10 @@ accept any type using Lua truthiness (only `nil` and `false` are falsy).
 | `integer` or `float` | `string` | No; **only** as an operand of `..` (`3 as string` is a compile error). |
 | `foreign bool` ↔ `boolean` | `boolean` ↔ `foreign bool` | No (`0` ↔ `false`, nonzero ↔ `true`). |
 | C integer or C float | `integer` or `float` (and vice versa) | Yes when narrowing outside the target range or non-finite float. |
-| Proven C integer constant | C integer (including bit-field) | No: compile-time range/width check; misfits and unproved bit-field widths are compile errors. |
+| Proven C integer constant | C integer (including bit-field) | No: fallback when ordinary rules do not apply; compile-time range/width check (misfits, and proven-constant stores into unproved-width bit-fields in ordinary Titan, are compile errors). |
 | `nil` / C array / non-function pointer | Compatible C pointer / `void *` | No (`nil` -> `NULL`); escaping temporary `owned` decay is a compile error. |
 | C pointer / `owned` C userdata | `boolean` | No (`NULL` -> `false`, non-null / owned -> `true`). |
-| `string` | `foreign const *char` / `const *unsigned char` / `const *void` | No (requires `const` pointee; borrowed read-only pointer). |
+| `string` | `foreign const *char` / `const *signed char` / `const *unsigned char` / `const *void` | No (implicit requires `const` pointee, including typedefs; explicit `as` also permits mutable pointee as a non-mutating assertion). |
 | Boxable C value | `value` | Yes for C numbers outside `lua_Integer`/`lua_Number`; no for `_Bool` (Lua `boolean`), pointers (lightuserdata), `owned` (full userdata), `Udata *`, or `TValue`. |
 
 ### Dynamic conversion rules (`value as/is T` and Lua boundaries)
@@ -449,7 +450,7 @@ fstatement    ::= ';' | do fblock end
                 | for fdecl '=' fexp ',' fexp [',' fexp] do fblock end
                 | [local] const fdecllist '=' fexplist
                 | local fdecllist ['=' fexplist]
-                | in fexp do block [else fblock] end
+                | in fexp do simpleblock catch simpleblock [else fblock] end
                 | fvarlist '=' fexplist | break | fcallstmt
 freturn       ::= return [fexp] [';']
 fdecl         ::= Name [':' foreigntype]
@@ -473,6 +474,7 @@ fprefixexp    ::= fbaseexp {fsuffixexp}
 fbaseexp      ::= nil | false | true | Numeral | LiteralString
                 | Name | '(' fexp ')'
                 | foreign foreigntype '.' foreignop
+                | foreign foreigntype '{' [fnamedarglist] '}'
 fsuffixexp    ::= '.' AnyName | '[' fexp ']'
                 | '(' [fexplist] ')' | '{' [fnamedarglist] '}'
                 | LiteralString

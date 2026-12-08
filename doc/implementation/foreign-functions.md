@@ -537,7 +537,7 @@ and a runtime-lifted per-state domain in `titan-runtime/titan.c`.
 
 ```c
 typedef struct titan_scope_token {
-    uintptr_t scope;          /* address of domain pool slot &domain->records[idx] */
+    uintptr_t scope;          /* address of domain pool slot &domain->record[idx] */
     const void *owner;        /* &<M>_scope_anchor at publication time (OS thread + module) */
     uint64_t domain_id;       /* CSPRNG 64-bit domain id */
     uint64_t publication_id;  /* monotonic non-zero publication id */
@@ -555,7 +555,7 @@ text to generated `.ffi.h`/`.titan.h` files so authored C and Titan's C99 parser
 read them standalone.
 
 `foreigntypes.lua` registers both as built-in `Type.CStruct` types marked with
-`opaque_builtin` (`"storage"` for `titan_scope`, `"token"` for
+`opaque_builtin` (`"storage"` for `titan_scope`, `"value"` for
 `titan_scope_token`); `opaque_builtin` is carried through compiled and source
 interface metadata without requiring a header-origin check. `titan_scope`
 exposes exactly one read-only member (`token: titan_scope_token`) and rejects
@@ -578,16 +578,22 @@ import of `titan.coroutine`:
   `TITAN_SCOPE_UV_RECORD`). During domain creation, `titan_scope_domain_open`
   marks the canonical registry instance with `claimed = 1` and re-checks
   `titan_scope_domain_peek(L)` after callful setup so a reentrant finalizer
-  that already opened the domain is never overwritten. Nothing in the domain or
-  TLS ever points into C-stack memory.
+  that already opened the domain is never overwritten. Neither the domain nor
+  per-thread storage ever retains dereferenceable pointers into C-stack memory;
+  `record[i].stack_key` and `callback[i].key` store encoded `uintptr_t` stack
+  addresses solely for integer range comparison against coroutine stack bounds.
 * **CSPRNG `domain_id` and by-value `owner` check:** `titan_entropy64` seeds a
-  64-bit `domain_id` from OS entropy (`getentropy` / `rand_s`). Every module
-  using scopes defines a 1-byte `_Thread_local` anchor (`_scope_anchor`), and
-  its address is stamped into `tok.owner` on publish. `titan_adopt_enter` checks
+  64-bit `domain_id` from platform OS entropy (`rand_s` on Windows,
+  `arc4random_buf` on macOS/BSD, `getentropy` on Wasm, and `getrandom` with
+  `/dev/urandom` fallback on Linux/other POSIX). Every module using scopes
+  defines a target-specific `TITAN_THREAD_LOCAL` 1-byte anchor (`_scope_anchor`,
+  which uses platform thread-local storage on native targets and a plain anchor
+  on non-shared Wasm), binding each token to both its publishing OS thread and
+  its publishing module image. `titan_adopt_enter` checks
   `tok.scope != 0 && tok.owner == &<M>_scope_anchor && tok.publication_id != 0`
   **by value before** dereferencing `tok.scope` or reading any shared field, so
-  cross-thread delivery fails closed with zero data race. Validation builds
-  additionally maintain a spin-locked 64-entry per-image ring
+  cross-thread or cross-module-image delivery fails closed with zero data race.
+  Validation builds additionally maintain a spin-locked 64-entry per-image ring
   (`titan_scope_dead`, `TITAN_SCOPE_CHECK_DOMAINS`) of known-collected domain
   address ranges as a best-effort validation diagnostic for post-`lua_close`
   token misuse (it is per-image and bounded to 64 entries, not a global
@@ -617,20 +623,29 @@ import of `titan.coroutine`:
   checks the C-call budget (`LUAI_MAXCCALLS`) against the maximum of
   `getCcalls(r->L)` and any active outer `cb` thread (`d->callback[d->adopt_depth - 1].thread`)
   so nested adoptions across intervening Lua/C frames cannot bypass the limit.
-  The `cb` C-call reset state is saved in a local outside `setjmp` so reaping a
-  record cannot corrupt abort recovery. For hooks, C-only hooks on `r->L` may
-  be inherited while Lua `debug.sethook` closures stay isolated:
-  `titan_thread_has_lua_hook` inspects `_HOOKKEY` (`TITAN_SCOPE_UV_HOOKKEY`)
-  without allocating, and `titan_clear_thread_lua_hook` clears any residual Lua
-  hook entry on `cb` with `luaH_pset(..., nil)` (overwriting only an existing
-  slot, never allocating).
-* **No-yield guard (`TITAN_SWITCH_CAP_NO_YIELD_V1`):** `titan_adopt_enter`
-  increments the domain's active adoption depth (making `titan_no_switch`
-  nonzero so `titan.coroutine` refuses `yield`/`resume`/`error`/`transfer` and
-  defers unwinding in `__gc`). `titan_scope_switch_ok` probes the registry
-  without allocating to refuse adoption if an older pre-`0.6.5`
-  `titan.coroutine` lacking `TITAN_SWITCH_CAP_NO_YIELD_V1` is loaded in the
-  same Lua state.
+  The `cb` C-call reset state is saved in the invoker-owned
+  `titan_adopt_frame.saved_nccalls` before the invoker's `setjmp` (never on the
+  runtime record), so reaping a record cannot corrupt abort recovery. For hooks,
+  C-only hooks on `r->L` may be inherited while Lua `debug.sethook` closures
+  stay isolated: `titan_thread_has_lua_hook` inspects `_HOOKKEY`
+  (`TITAN_SCOPE_UV_HOOKKEY`) without allocating, and
+  `titan_clear_thread_lua_hook` clears any residual Lua hook entry on `cb` with
+  `luaH_pset(..., nil)` (overwriting only an existing slot, never allocating).
+* **Pinned-stack yield guard (`TITAN_SWITCH_CAP_NO_YIELD_V1`):**
+  `titan/coroutine.titan` calls `titan_scope_enable_switch(L, runtime)` at
+  module init, storing `d->switch_runtime = runtime` and setting
+  `TITAN_SWITCH_CAP_NO_YIELD_V1` in `d->capabilities`. Both
+  `titan_scope_publish` and `titan_adopt_enter` call `titan_scope_switch_ok`
+  (an allocation-free raw registry probe) to refuse if an older pre-`0.6.5`
+  `titan.coroutine` lacking `TITAN_SWITCH_CAP_NO_YIELD_V1` has initialized in
+  the same state. On every tagged yield and `is_yieldable`,
+  `titan_scope_yield_pinned(L, tag)` walks the minicoro resumer chain up to and
+  including the matching tag handler and refuses if any traversed coroutine
+  stack contains a live publication (`record[i].stack_key`) or active adoption
+  (`callback[i].key`). Separately, the pooled Lua callback thread `cb` is marked
+  non-yieldable (`cb->nCcalls`) independently of Titan's stackful yield policy.
+  Native state scopes do **not** activate the browser bridge's blanket
+  `titan_no_switch` guard (which remains constant `0` natively).
 
 ### Checker and coder lowering
 

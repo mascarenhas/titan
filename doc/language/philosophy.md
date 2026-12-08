@@ -47,7 +47,8 @@ without fallback paths.
    not belong in the language. Arithmetic reproduces Lua bit for bit—including
    floor division (`//`), modulo (`%`), shifts, overflow, and exact mixed
    `integer`/`float` comparisons—even where C's operators disagree. Truthiness
-   follows Lua everywhere: only `nil` and `false` are falsy.
+   for ordinary Titan values follows Lua everywhere (only `nil` and `false` are
+   falsy), with FFI adding C `NULL` pointers and C `_Bool` `0` as falsy.
 
 2. **Safety at the boundary is non-negotiable.**
    Where Lua absorbs an unexpected type by coercing, consulting a metamethod,

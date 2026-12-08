@@ -126,7 +126,7 @@ the terminal callback; wrap persistent sources in `CoalescingSubscription` or
 `BufferedSubscription` (see the complete
 [async file adapter example](async-file-example.titan)).
 
-`titan.uv` also exports the `Settlement` interface (`native_undelivered(number: integer, error: value, trace: string)`) along with `set_accepting(settlement: Settlement?, number: integer)` and `swap_accepting(settlement: Settlement?, number: integer): (Settlement?, integer)`. The async runtime calls `set_accepting` around every wait's registration so the loop can settle a wait whose native completion was consumed without completing delivery; adapters that submit delayed or partial requests after registration returns use `swap_accepting` and restore the previous binding in `defer` without allocating.
+`titan.uv` also exports the `Settlement` interface (`native_undelivered(number: integer, error: value, trace: string)`) along with `set_accepting(settlement: Settlement?, number: integer)` and `swap_accepting(settlement: Settlement?, number: integer): (Settlement?, integer)`. The async runtime calls `swap_accepting` on registrar entry and restores the saved pair with `set_accepting` in `defer` so the loop can settle a wait whose native completion was consumed without completing delivery; adapters that bind a custom file-level or delayed-submission hook likewise use `swap_accepting` and restore via `set_accepting` in `defer` without allocating.
 
 ## Reference directory
 

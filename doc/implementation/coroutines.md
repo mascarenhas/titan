@@ -563,16 +563,12 @@ refuses to create a Runtime; see
 
 ### Synchronous callbacks
 
-`titan_no_switch` (`titan/ffi.h`) is true whenever a synchronous C callback
-runs: either a native or browser [state-scope adoption](foreign-functions.md#state-scopes)
-(`titan_scope_domain` active adoption depth nonzero) or a browser bridge
-synchronous callback ([synchronous C callbacks](browser-bridge.md)).
-`titan/coroutine.titan` also registers the `TITAN_SWITCH_CAP_NO_YIELD_V1`
-capability marker in the Lua registry so `titan_scope_switch_ok` can confirm
-the loaded coroutine module enforces this guard (refusing adoption if a
-pre-`0.6.5` `titan.coroutine` is present). Each check is an inline `if` whose
-branch alone builds the error, so no helper call or string work runs on the
-fast path. Inside a callback:
+`titan_no_switch` (`titan/ffi.h`) is true while a browser synchronous C
+callback runs: the bridge's callback depth is nonzero
+([synchronous C callbacks](browser-bridge.md)). Natively it is the constant 0,
+so these checks fold away. Each check is an inline `if` whose branch alone
+builds the error, so no helper call or string work remains natively. Inside a
+browser synchronous callback:
 
 - `Coroutine:resume`, `Coroutine:error`, `Coroutine:transfer` and
   `coroutine.yield` raise `"coroutine.<operation> is unavailable in a
@@ -600,6 +596,28 @@ finalizer exactly once. The browser scheduler gate (`async.browser_tests`,
 the refused switches and the masking, inside a coroutine as well, and a
 coroutine collected inside a callback whose defers run in order at the next
 collection.
+
+### State-scope pinned-stack yields
+
+Native and browser [state scopes](foreign-functions.md#state-scopes) use a
+separate, targeted guard rather than the browser bridge's blanket
+`titan_no_switch`. At module initialization, `titan/coroutine.titan` calls
+`titan_scope_enable_switch(L, runtime)`, recording the minicoro `runtime` and
+setting `TITAN_SWITCH_CAP_NO_YIELD_V1` in `domain->capabilities` so
+`titan_scope_switch_ok` can confirm the loaded coroutine module enforces
+pinned-stack checks (refusing both publication and adoption if an older
+pre-`0.6.5` `titan.coroutine` is loaded in the same state).
+
+On `coroutine.yield(arg, tag)` and `coroutine.is_yieldable(tag)`,
+`titan_scope_yield_pinned(L, tag)` walks the active minicoro resumer chain from
+`current_co` up to and including the first coroutine whose `active_tag` matches
+`tag`. If any coroutine stack along that chain holds a live `in <scope>`
+publication (`record[i].stack_key`) or active `in <token>` adoption
+(`callback[i].key`), `yield` raises
+`"coroutine.yield would suspend a stack inside a state scope 'in' block"` and
+`is_yieldable` returns `false`. Native state scopes do not set
+`titan_no_switch`, do not hide `running()`, and do not blanket-reject
+`resume`/`error`/`transfer` or finalizer unwinding.
 
 ## Tests
 

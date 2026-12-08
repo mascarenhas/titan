@@ -490,10 +490,17 @@ The author-facing packaging guide and complete rockspec example live in
   as plain data (never executing payload code for inventory) from up to four
   namespaces under `<rock-version-dir>/dist/`: `dist/modules/` maps to
   `<tree>/lib/titan/<Titan major.minor>/`, optional `dist/browser/` maps to
-  `<tree>/lib/titan-browser/<Titan major.minor>/` (with every staged `.a`
-  archive structurally validated via `staticmetadata.archive_member_kinds`
-  before publication), optional `dist/include/` maps to `<tree>/include/`, and
-  optional `dist/lib/` maps to `<tree>/lib/`. There is no `dist/bin/`.
+  `<tree>/lib/titan-browser/<Titan major.minor>/`, optional `dist/include/`
+  maps to `<tree>/include/`, and optional `dist/lib/` maps to `<tree>/lib/`.
+  There is no `dist/bin/`. Staging any file under `dist/browser/` requires the
+  matching series' installed browser SDK (`lib/titan-browser/<release>/analysis-target`).
+  `check_staged_content` uses `staticmetadata.archive_member_kinds` to
+  structurally validate archives without checking target fingerprints: every
+  `.a` under `dist/browser/` must contain at least one object member and every
+  member must classify as `"wasm"` (relocatable WebAssembly), while non-archive
+  files under `dist/browser/` publish as regular companion files; under native
+  `dist/modules/`, malformed archives and WebAssembly archive members are
+  rejected to keep native and browser namespaces strictly separated.
   Normal native module packages and canonical multi-root bundles build their own
   provider pair in ordinary library mode with explicit logical roots (`.so`/`.a`
   on Unix, `.dll` only on Windows) and declare package dependencies rather than

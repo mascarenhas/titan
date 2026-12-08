@@ -356,41 +356,50 @@ raw-C, allocation-free, Lua-state-free intrusive fault queue
   operations on the same owner (such as `uv_process_t` exit plus close, or
   stream read/write/close) never displace each other or collide on their
   per-slot registration counters (`registration[4]`).
-* **Two-commit-point retirement and front-linked settlement:** Every handle and
-  request callback carries `binding_t`, wires `close` registrations, and
-  enforces the two-commit-point discipline without inner `catch` swallowing
-  errors. Each dispatch tracks two C-local flags—`committed` (whether the
-  native registration/callback was consumed) and `delivered` (whether the Titan
-  callback completed)—and converts them via `titan_uv_outcome(committed,
-  delivered)` into one of three outcomes:
-  - `TITAN_UV_RETRY` (0): nothing consumed; the event stays at the front of the
-    queue (`titan_uv_deliver` / `titan_uv_redeliver`) to deliver the same
-    arguments on the next sweep (`settle_faults`). When a caller stops a source
+* **Two-commit-point retirement and front-linked settlement:** Every queueable
+  handle and request callback carries `binding_t`, wires `close` registrations,
+  and enforces the two-commit-point discipline without inner `catch` swallowing
+  errors (allocator callbacks such as `stream_owners.titan`'s alloc callback
+  adopt directly and use a separate nil-buffer/fault path rather than the queue
+  disposition pair). Each queueable dispatch tracks two C-local flags—`committed`
+  (whether the native registration/callback was consumed) and `delivered`
+  (whether the Titan callback completed)—and converts them via
+  `titan_uv_outcome(committed, delivered)` into one of three outcomes:
+  - `TITAN_UV_RETRY` (0): nothing consumed (including scope-adoption refusal
+    before consumption). On initial dispatch, `titan_uv_deliver` appends the
+    node to the queue (coalescing or superseding operational payloads via
+    `merge` when that slot is already queued); during a sweep,
+    `titan_uv_redeliver` retains an already-queued retry at the front to
+    deliver again on the next `settle_faults`. When a caller stops a source
     whose callback data was borrowed only for that invocation,
     `titan_uv_cancel_payload` rewrites the queued node into a payload-free
     `UV_ECANCELED` report.
-  - `TITAN_UV_UNDELIVERED` (1): the native completion was consumed, but user
-    delivery did not finish (e.g., an uncaught fault or refused adoption).
-    `titan_uv_undelivered` links slot `TITAN_UV_UNDELIVERED_BASE + slot` (with
-    `dispatch = NULL`, `slot_kind = slot`, and the exact registration counter).
-    During redelivery, `titan_uv_redeliver` links undelivered nodes at the
-    **front** (`titan_uv_link_front`) so settlement runs before any later
-    queued events on the same owner.
+  - `TITAN_UV_UNDELIVERED` (1): the native registration/completion was
+    **consumed** (`committed == 1`), but user delivery did not finish (e.g., an
+    uncaught fault after consumption). `titan_uv_undelivered` links slot
+    `TITAN_UV_UNDELIVERED_BASE + slot` (with `dispatch = NULL`,
+    `slot_kind = slot`, and the exact registration counter); during redelivery,
+    `titan_uv_redeliver` links undelivered nodes at the **front**
+    (`titan_uv_link_front`) so settlement runs before any later queued events
+    on the same owner.
   - `TITAN_UV_DELIVERED` (2): normal completion.
 * **Accepted-wait settlement (`uv.Settlement`, `binding_t`, `Completion:native_undelivered`):**
   `titan/async/runtime.native.titan` brackets each wait's registration with
-  `begin_registration` / `end_registration` using `uv.swap_accepting` and
-  `uv.set_accepting` (saving and restoring any outer registration in `defer`,
-  with `native_hook` created once per wait so binding allocates nothing).
+  `begin_registration` / `end_registration`, calling `uv.swap_accepting` on
+  entry and restoring the saved pair via `uv.set_accepting` in `defer` (with
+  `native_hook` created once per wait so binding allocates nothing).
   `binding_t` holds four per-slot consumed triples (`c_event`, `c_event2`,
   `c_terminal`, `c_close`, each storing `Settlement?`, wait number, and
   registration) cleared immediately on successful delivery (`finish_consumed`)
-  and on settlement so retired waits are never retained. When `settle_faults`
-  pops an undelivered node, it invokes
-  `Completion:native_undelivered(number, error, trace)` (in `titan/async/async.titan`),
-  which handles **both** `WAIT_REGISTERING` and `WAIT_PENDING` phases and calls
-  `fail_runtime` *before* retiring the wait so an allocation failure while
-  recording the Runtime error leaves `native_undelivered` retryable.
+  and on settlement so retired waits are never retained. During `settle_faults`,
+  an undelivered node invokes and clears its matching settlement *before*
+  calling `titan_uv_pop`, so a failure during settlement leaves the node at the
+  front. `Completion:native_undelivered(number, error, trace)` (in
+  `titan/async/async.titan`) handles both `WAIT_REGISTERING` (committing the
+  wait as settled before calling `fail_runtime`) and `WAIT_PENDING` (calling
+  `fail_runtime` *before* retiring the wait so an allocation failure leaves
+  `native_undelivered` retryable), and sends stale or mismatched waits directly
+  to `fail_runtime` without raising a stale-wait diagnostic.
 * **Loop liveness, GC root retention, and abandoned teardown:** `uv.run` sweeps
   queued nodes (`titan_uv_has_queued`) *before* calling `uv_run` so `ONCE` and
   `NOWAIT` return progress cleanly without blocking when queued work is ready;

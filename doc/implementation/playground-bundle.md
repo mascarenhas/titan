@@ -192,39 +192,44 @@ that produced the catalog.
 ### Extra provider packages (`--provider` and format-2 catalogs)
 
 `make playground-provider` (in `scripts/browser.mk`, invoking
-`scripts/playground_sdk.lua --provider BUNDLE NAME TREE [--provider-path DIR]... [--c-source FILE]... ROOT...`)
-packages one third-party browser provider for an existing validation playground
-bundle:
+`scripts/playground_sdk.lua BUILD_DIR OUT_DIR REPOSITORY --provider BUNDLE NAME TREE [--provider-path DIR]... [--c-source FILE]... ROOT...`,
+where each `--c-source` path is relative to `TREE`) packages one third-party
+browser provider for an existing validation playground bundle:
 
 * **Trusted isolated build & whole-archive provenance:** Rather than accepting
   an arbitrary prebuilt `.a` (whose metadata-free C objects or split companion
   objects lack `.titan.source` records), `playground_sdk.lua --provider` builds
   the archive itself from `TREE`, `ROOT...`, and any `--c-source` files against
   the bundle's validation browser SDK, hashes every compiled object member
-  (parsing `titanc --print-c-objects` for C sources), and passes `provenance =
-  { members = ... }` into `driver.browser_provider_catalog(handle, name,
-  archive_bytes, provenance)`. The driver verifies that every archive member
-  matches an object compiled by that validation build and rejects any foreign
-  or production-profile payload.
-* **Format-2 provider catalog & lock:** `driver.browser_provider_catalog`
-  encodes a format-2 (`PROVIDER_CATALOG_FORMAT = 2`) catalog, and
-  `driver.browser_provider_lock(handle, catalog_bytes)` derives its lock table:
-  `{ name, catalog_sha256, archive_sha256, abi, series, release,
+  (parsing `titanc --print-c-objects` for C sources), and passes that trusted
+  digest list as `provenance = { members = ... }` into
+  `driver.browser_provider_catalog(handle, name, archive_bytes, provenance)`.
+  The driver requires the validation browser SDK and checks that the archive's
+  member digest multiset matches that passed-in provenance (rejecting any
+  unmatched or foreign object); the script's trusted isolated validation build
+  is what supplies the build-profile provenance.
+* **Format-2 provider catalog & lock package:** `driver.browser_provider_catalog`
+  encodes a `"titan-browser-catalog-2"` (`PROVIDER_CATALOG_FORMAT`) catalog,
+  and `driver.browser_provider_lock(handle, catalog_bytes)` derives its lock
+  table: `{ name, catalog_sha256, archive_sha256, abi, series, release,
   target_fingerprint_sha256, build_profile }`—explicitly distinguishing
   `series` (`TITAN_LIBRARY_VERSION`, `"0.6"`) from `release` (`TITAN_VERSION`,
   e.g. `"0.6.5"`). Output files are `<stem>.a.gz` (published atomically via
-  staging), `<stem>_catalog.bin`, and `<stem>.lock.json` (each subject to the
-  size cap, with symlinks refused).
+  staging), `<stem>_catalog.bin`, and the wrapper `<stem>.lock.json`
+  (`{ lock, archive, catalog }`, each output file subject to the `< 25 MiB`
+  cap, with symlinks refused).
 * **Opening and emitting with extra providers:** `playground.open({ ...,
   providers = { { lock = ..., catalog = ... }, ... } })` and the JS adapter
   `openCompiler({ ..., providers })` (`titan-runtime/playground/titanc.mjs`,
   serializing each lock as sorted-key canonical JSON with no whitespace) pass
-  extra providers into `driver.browser_analysis_target`. The host supplies each
-  lock from its own trusted configuration, and `playground.lua` rejects any
-  user project path whose first module component shadows an extra provider's
-  package name (`validate_package_path`). `Service:emit_c` returns an ordered
-  `providers` array (`{ name, archive_sha256 }` in Lua, `{ name, archiveSha256 }`
-  in `titanc.mjs`) in dependency link order (dependents before dependencies) so
+  extra providers into `driver.browser_analysis_target`. The host passes the
+  nested `lock` object from its trusted configuration (not the outer
+  `{ lock, archive, catalog }` `.lock.json` wrapper) together with the raw
+  catalog bytes, and `playground.lua` rejects any user project path whose first
+  module component shadows an extra provider's package name
+  (`validate_package_path`). `Service:emit_c` returns an ordered `providers`
+  array (`{ name, archive_sha256 }` in Lua, `{ name, archiveSha256 }` in
+  `titanc.mjs`) in dependency link order (dependents before dependencies) so
   the host can verify each archive digest before handing it to the linker.
 
 ## Emitting C without a toolchain

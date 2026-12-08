@@ -993,18 +993,24 @@ operations (`SINK_BLOB = 1` through `SINK_CANVAS_PUT_IMAGE_DATA = 16`, adding
     operation-specific reflection `invoke` grant for that exact method with no
     `argBrands`/`argCaps` and pinning the captured WebGL1/WebGL2 native leaf),
     verify pixel-type byte alignment against `webglPixelTypeMap` for pixel
-    sinks, accept a nil/zero-length source in `SINK_WEBGL_TEX_IMAGE_2D` to
-    allocate texture storage without data, and pass a transient view over
-    current Wasm memory directly to the pinned method. `buffers.browser.titan`
-    exposes both counted `owned` and raw-pointer (`_ptr`) wrappers for these
-    sinks.
+    sinks, pass `bufferData(target, 0, usage)` for any zero length in
+    `SINK_WEBGL_BUFFER_DATA`, pass `null` pixels only for nil/zero-length
+    `SINK_WEBGL_TEX_IMAGE_2D`, and pass a transient view over current Wasm
+    memory directly to the pinned method. `buffers.browser.titan` provides
+    counted/string and `_ptr` wrappers for `bufferSubData` and `texSubImage2D`,
+    counted `owned unsigned char[]` and `_ptr` wrappers for `readPixels`, and
+    `_ptr`-only wrappers for `bufferData` and `texImage2D`.
   - `SINK_CANVAS_PUT_IMAGE_DATA` authorizes via `authorizeCanvas2DSink` and
     `nativeCanvas2D` (`CanvasRenderingContext2D` /
-    `OffscreenCanvasRenderingContext2D` brand getter + pinned `putImageData`),
-    validates `width * height * 4 === srcLen` and optional signed dirty-rect
-    arguments, refuses shared Wasm memory (`!isArrayBuffer(memBuf)` throws
-    `TypeError` because `ImageData` cannot wrap shared memory), and invokes
-    `putImageData` over a transient `Uint8ClampedArray` view.
+    `OffscreenCanvasRenderingContext2D` brand getter + pinned unshadowed
+    `putImageData` with no `argBrands`/`argCaps`), validates
+    `width * height * 4 === srcLen`, signed 32-bit `dx`/`dy`/`dirty_x`/`dirty_y`
+    (`checked_s32`) and non-negative 31-bit `dirty_width`/`dirty_height`
+    (`checked_i31`) optional dirty-rect arguments, refuses shared Wasm memory
+    (`!isArrayBuffer(memBuf)` throws `TypeError` because `ImageData` cannot
+    wrap shared memory), and invokes `putImageData` over a transient
+    `Uint8ClampedArray` view (`canvas_put_image_data_u8` and
+    `canvas_put_image_data_ptr`).
 
 ## Coalescing DOM event sources and `HandleScope`
 

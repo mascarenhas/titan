@@ -230,7 +230,7 @@ const module variables alike.
 | `StatRaise` | `exp`, `trace` | `raise <exp>[, <trace>]`; nil `exp` is a bare re-raise, nil `trace` lets the handler capture one ([Error handling](error-handling.md#frontend-representation)) |
 | `StatTry` | `block`, `catchblock`, `finallyblock` | built by the parser's `do ... catch` and `defer` lowering; see [Error handling](error-handling.md#frontend-representation) |
 | `StatPublish` | `scope`, `block` | `in <scope> do ... end` state-scope publication in ordinary Titan code ([State scopes](foreign-functions.md#state-scopes)) |
-| `StatAdopt` | `scope`, `body`, `elseblock` | `in <token> do ... [catch ...] [else ...] end` state-scope adoption in a `foreign function`; `body` is the protected `StatTry` of the `do`/`catch` bodies |
+| `StatAdopt` | `scope`, `body`, `elseblock` | `in <token> do ... catch ... [else ...] end` state-scope adoption in a `foreign function`; `catch` is mandatory and `body` is the protected `StatTry` of the `do` and `catch` `simpleblock`s |
 | `StatScopeOp` | `op`, `publish` | checker-created retract step (`op = "retract"`) emitted in the `finallyblock` of `StatPublish` |
 
 ### Variables (lvalues)
