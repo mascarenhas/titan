@@ -896,7 +896,9 @@ local function run_bytes_mode2_and_owned(...: Value): Value
   const f32_src: owned float[] = foreign float.new_array(4)
   f32_src[0] = 1.5
   f32_src[1] = -0.0
-  const nan_bits: foreign *uint32_t = foreign uint32_t.new()
+  -- An owned buffer the local roots; a scalar allocation decayed straight to
+  -- a raw pointer would have no owner (Decision 26).
+  const nan_bits: owned uint32_t[] = foreign uint32_t.new_array(1)
   nan_bits[0] = 0x7fc00000
   ffi.memcpy((f32_src as foreign *float) + 2, nan_bits, 4)
   f32_src[3] = -42.25
