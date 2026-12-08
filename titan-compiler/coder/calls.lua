@@ -2999,9 +2999,18 @@ local function lower_call(ctx, node)
     -- holders below; this is what lets a flex-only primary be an option TValue
     -- while the native entry itself still returns C void.
     local abinames = {}
+    -- A C struct or union first result is declared with the call as its
+    -- initializer: its members may be const, which rules out an assignment.
+    local first_result_decl
     for i, typ in ipairs(node._types) do
         local decl, name = newtmp(ctx, typ)
-        table.insert(castats, decl)
+        local resolved = types.resolve_c_typedef(typ)
+        if i == 1 and resolved and (resolved._tag == "Type.CStruct"
+                                    or resolved._tag == "Type.CUnion") then
+            first_result_decl = cvardecl(ctx, typ, name)
+        else
+            table.insert(castats, decl)
+        end
         abinames[i] = name
         if i >= 2 then table.insert(caexps, "&" .. name) end
     end
@@ -3072,7 +3081,7 @@ local function lower_call(ctx, node)
         CAEXPS = table.concat(caexps, ", "),
     })
     local callstat = #node._types > 0
-        and (abinames[1] .. " = " .. ccall .. ";")
+        and ((first_result_decl or abinames[1]) .. " = " .. ccall .. ";")
         or (ccall .. ";")
     table.insert(castats, emitline(node) .. callstat)
     -- The callee may relocate the Lua stack; restore `_base` before addressing

@@ -2037,6 +2037,7 @@ function codelambdadec(tlcontext, node)
     -- The lambda's own return types (sizes finally saved-return temps).
     ctx.rettypes = node._type.rettypes
     ctx.flexrettype = node._type.flexrettype or nil
+    ctx.unassignable_result = node._unassignable_result
 
     -- Build the capture map and bind each boxed capture's box pointer once at
     -- body entry. By-value captures are read directly from _fn (immutable).

@@ -409,9 +409,10 @@ describe("state scopes with a pinned 0.6.4 titan.coroutine", function()
             local m = require "scope_mixed"
             print(pcall(m.publish))
         ]])
+        -- The pinned interpreter loads the pinned support module and stdlib.
         local old = run(with_env({ "TITAN_ROOT=" .. root,
                 "TITAN_PATH_0_6=" .. directory .. ";;" },
-            { tree .. "/bin/lua", script, "old" }))
+            { root .. "/bin/lua", script, "old" }))
         assert.match("false", old, 1, true)
         assert.match("need titan.coroutine 0.6.5 or newer", old, 1, true)
         local new = run(with_env({ "TITAN_ROOT=" .. tree,

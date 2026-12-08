@@ -49,13 +49,9 @@ end
 -- Only a directly called literal shares the caller's physical C frame.
 -- Parentheses around a literal preserve this shape; callable casts and stored
 -- function values retain their ordinary closure/call boundary.
---
--- A literal whose result C cannot assign after its declaration keeps its own
--- frame: an inlined return stores into a pending destination by assignment.
 function coder._immediate_function(node)
     if node and node._tag == "Ast.ExpCall"
-       and node.exp._tag == "Ast.ExpFunction"
-       and not node.exp._unassignable_result then
+       and node.exp._tag == "Ast.ExpFunction" then
         return node.exp
     end
 end
