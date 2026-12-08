@@ -387,6 +387,9 @@ local function sink_mismatch_hint(expected, found)
     elseif target._tag == "Type.Boolean" and source._tag == "Type.CInteger"
        and not types.is_c_bool(source) then
         return " (a C integer is not a boolean; compare with '~= 0')"
+    elseif target._tag == "Type.CInteger" and source._tag == "Type.CInteger" then
+        return " (only compile-time C constants convert implicitly; write 'as "
+            .. types.tostring(expected) .. "')"
     end
     return ""
 end

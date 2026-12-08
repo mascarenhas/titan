@@ -30,6 +30,8 @@ function result_demand(fixed, tail, opts)
         explicit_surplus = opts.explicit_surplus or "discard",
         term = opts.term or "expression list",
         slot_term = opts.slot_term,
+        -- The C field a fixed slot stores into, for a member assignment.
+        slot_sink = opts.slot_sink,
         loc = opts.loc,
         open_term = opts.open_term,
         return_arity = opts.return_arity,
@@ -101,11 +103,11 @@ function mark_discarded(exp)
     end
 end
 
-function coerce_demanded_value(exp, target, term, errors)
+function coerce_demanded_value(exp, target, term, errors, sink)
     target = expected_type(target)
     if not target then return exp end
     local source = exp
-    exp = coerce_and_check(exp, target, term, errors, exp.loc)
+    exp = coerce_and_check(exp, target, term, errors, exp.loc, nil, sink)
     if source._missing_value then exp._missing_value = true end
     return exp
 end
@@ -123,6 +125,9 @@ function remaining_demand(demand, first)
         term = demand.term,
         slot_term = demand.slot_term and function(i)
             return demand.slot_term(first + i - 1)
+        end or nil,
+        slot_sink = demand.slot_sink and function(i)
+            return demand.slot_sink(first + i - 1)
         end or nil,
         loc = demand.loc,
         open_term = demand.open_term,
@@ -363,7 +368,8 @@ function adjust_explist(exps, demand, st, errors)
     local function accept(exp, target, intail)
         local index = next_fixed
         local term = intail and demand.term or demand_term(demand, index)
-        exp = coerce_demanded_value(exp, target, term, errors)
+        exp = coerce_demanded_value(exp, target, term, errors,
+            not intail and demand.slot_sink and demand.slot_sink(index) or nil)
         if intail then
             exp._demand_tail = true
             table.insert(adjusted.tail_scalars, exp)

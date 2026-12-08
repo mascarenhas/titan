@@ -900,8 +900,9 @@ function adjust_unsafe_c_pointer(source, target, errors, use)
 end
 
 -- Implementation notes: doc/implementation/checker.md#trycoerce-tryforce-trytostr
+-- `sink` is the C field of a member store, when the sink is one.
 function trycoerce(source, target, errors, use,
-                         precomputed_adjustment)
+                         precomputed_adjustment, sink)
     if reject_const_c_mutable_address(
             source, target, errors, use) then
         return failed_c_adjustment(source, target), nil, true
@@ -913,6 +914,11 @@ function trycoerce(source, target, errors, use,
     if errors and first_decision
        and checker._reject_c_rvalue_address(source, target, errors, use) then
         return failed_c_adjustment(source, target), nil, true
+    end
+    if errors and first_decision then
+        local adjusted, decision, failed = checker._c_constant_sink(
+            source, target, errors, use, sink, active_check_state)
+        if adjusted then return adjusted, decision, failed end
     end
     if is_mutable_c_address_source(source)
        and types.c_mutable_address_coerceable(source._type, target)
@@ -1034,9 +1040,9 @@ function trycoerce(source, target, errors, use,
 end
 
 function coerce_and_check(source, target, term, errors, loc,
-                                precomputed_adjustment)
+                                precomputed_adjustment, sink)
     local exp, adjustment, precise_error = trycoerce(
-        source, target, errors, term, precomputed_adjustment)
+        source, target, errors, term, precomputed_adjustment, sink)
     if adjustment and adjustment.kind ~= "identity" then
         local stored = exp._adjustment
             or exp._assignment_adjustment

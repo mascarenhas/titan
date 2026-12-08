@@ -1380,6 +1380,140 @@ function checker._numeric_literal_is_zero(exp)
         and exp.value == 0
 end
 
+---------------------------------------------------------------------------
+-- Value-checked conversion of C integer constants (F-D)
+---------------------------------------------------------------------------
+
+-- The C type in which a proven constant takes part in the usual arithmetic
+-- conversions. An enumeration constant has type `int` in C.
+local function constant_arithmetic_type(typ, profile)
+    local resolved = c_resolve(typ)
+    if resolved._c_enum_identity or resolved._c_enum_enumerator then
+        return profile.integers[profile.int].type
+    end
+    return resolved
+end
+
+-- A proven C integer constant: `{ type, value, name }` with the exact
+-- decimal value on the target, or nil. Proofs are `ffi.NAME` whose header
+-- pipeline evaluated the macro or enumerator exactly, a parenthesized proof,
+-- and `|`, `&`, `~` of two non-negative proofs. A cast is never peeled: it
+-- may already have changed the value.
+function checker._c_integer_constant_proof(exp, st)
+    while exp and exp._tag == "Ast.ExpAdjust" do exp = exp.exp end
+    if not exp then return nil end
+    if exp._tag == "Ast.ExpVar" and exp.var._tag == "Ast.VarDot" then
+        local var = exp.var
+        local decl = var._decl
+        local receiver = var.exp and var.exp._type
+        if decl and decl._tag == "Type.ModuleMember"
+           and type(decl._c_integer_constant) == "string"
+           and receiver and receiver._tag == "Type.CModule"
+           and c_resolve(decl.type)._tag == "Type.CInteger" then
+            return { type = decl.type, value = decl._c_integer_constant,
+                name = var.name }
+        end
+        return nil
+    end
+    if exp._tag == "Ast.ExpBinop"
+       and (exp.op == "|" or exp.op == "&" or exp.op == "~") then
+        local left = checker._c_integer_constant_proof(exp.lhs, st)
+        local right = left and checker._c_integer_constant_proof(exp.rhs, st)
+        local profile = right and ensure_c_profile(st)
+        if not profile then return nil end
+        local folded = csemantics.evaluate_constant_binary(profile,
+            exp.op == "~" and "^" or exp.op,
+            { type = constant_arithmetic_type(left.type, profile), value = left.value },
+            { type = constant_arithmetic_type(right.type, profile), value = right.value })
+        if not folded then return nil end
+        return { type = folded.type, value = folded.value,
+            name = left.name .. " " .. exp.op .. " " .. right.name }
+    end
+    return nil
+end
+
+-- The values a C integer sink can hold, or nil when they cannot be
+-- established (the proof is then declined). `field` is the CField of a
+-- member store, which matters for a bit-field.
+function checker._c_integer_sink_range(target, proof, field, st)
+    local profile = ensure_c_profile(st)
+    if not profile then return nil end
+    if field and math.type(field.bitfield) == "integer" then
+        local trait = csemantics.numeric_trait(profile, field.type)
+        return trait and csemantics.bit_field_range(trait, field.bitfield)
+    end
+    local resolved = c_resolve(target)
+    if resolved._c_enum_identity and not resolved._c_enum_enumerator then
+        if foreigntypes.is_enumerator_of(proof.type, target) then
+            return "enumerator"
+        end
+        -- Conversion gives an enum a provisional `int` trait; only the
+        -- carrier the configured compiler selected is a real range.
+        return foreigntypes.probed_enum_carrier(target)
+    end
+    return csemantics.numeric_trait(profile, target)
+end
+
+local function range_text(range)
+    return range.minimum .. ".." .. range.maximum
+end
+
+-- The first step of every typed sink whose expected type is a C integer.
+-- Returns nil to leave the sink to the ordinary rules, or the adjusted
+-- expression, its decision and whether a precise error was reported.
+--
+-- A bit-field member checks a proven constant against its width even when
+-- the types are equal; elsewhere a proof matters only where the ordinary
+-- rules would reject the pair. A fitting proof converts with the explicit C
+-- numeric conversion, which needs no run-time check; a misfit is an error.
+function checker._c_constant_sink(source, target, errors, use, field, st)
+    local resolved = c_resolve(target)
+    if not resolved or resolved._tag ~= "Type.CInteger"
+       or not source._type or c_resolve(source._type)._tag ~= "Type.CInteger" then
+        return nil
+    end
+    local bit_field = field and math.type(field.bitfield) == "integer"
+        and checker._foreign_function_depth == 0
+    if not bit_field then
+        if checker_assignment_adjustment(source._type, target, st) then
+            return nil
+        end
+    end
+    local proof = checker._c_integer_constant_proof(source, st)
+    if not proof then return nil end
+    local range = checker._c_integer_sink_range(target, proof, bit_field and field or nil, st)
+    if not range then return nil end
+    if range ~= "enumerator" then
+        local fits = csemantics.integer_value_fits(range, proof.value)
+        if fits == nil then return nil end
+        if not fits then
+            checker.typeerror(errors, source.loc,
+                "C constant '%s' (= %s) does not fit '%s'%s (%s)%s",
+                proof.name, proof.value, types.tostring(target),
+                bit_field and (" bit-field '" .. field.name .. "' of width "
+                    .. field.bitfield) or "",
+                range_text(range), use and (" in " .. use) or "")
+            return failed_c_adjustment(source, target), nil, true
+        end
+    end
+    if types.equals(source._type, target) then
+        -- A bit-field store of its own base type: the identity stays.
+        return nil
+    end
+    local conversion = {
+        kind = "explicit_conversion",
+        op = "c_numeric",
+        source = assert(types.normalize(source._type)),
+        target = assert(types.normalize(target)),
+        proven_constant = proof.value,
+    }
+    local n = ast.ExpCast(source.loc, source, target, nil)
+    n._implicit_coercion = true
+    n._c_conversion = conversion
+    n._type = target
+    return n, conversion, false
+end
+
 function checker._automatic_allocation_error(typ, st, allow_fam)
     local resolved = c_resolve(typ)
     if not resolved or resolved._tag == "Type.Invalid" then return nil end

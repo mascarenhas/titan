@@ -124,7 +124,7 @@ function checker._check_c_literal(node, st, errors)
         if ftype and field.exp._type._tag ~= "Type.Invalid" then
             field.exp = coerce_and_check(field.exp, ftype,
                 "field '" .. field.name .. "' of C struct literal",
-                errors, field.exp.loc)
+                errors, field.exp.loc, nil, cfield)
         end
     end
     node._type = typ
