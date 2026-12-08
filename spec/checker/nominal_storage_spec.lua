@@ -460,8 +460,6 @@ describe("nominal native storage checking", function()
             local function create(count: integer)
                 local constructor = Buffer.new
                 local aliased = constructor(foreign int.new_array(count))
-                local mutable = Mutable.new(foreign int.new_array(count))
-                local indirect = Buffer.new(allocate(count))
                 local owner: owned int[] = foreign int.new_array(count)
                 local borrowed = Buffer.new(owner)
             end
@@ -471,12 +469,27 @@ describe("nominal native storage checking", function()
         local aliased = uncast(stats[2].exps[1])
         assert.is_nil(aliased._nominal_constructor)
         assert.equal("owned", uncast(aliased._arg_adjustment.fixed[1])._c_allocation_plan.storage)
-        for _, index in ipairs({ 3, 4, 6 }) do
-            local call = uncast(stats[index].exps[1])
-            assert.is_nil(next(call._nominal_constructor.allocation_plans))
+        local borrowed = uncast(stats[4].exps[1])
+        assert.is_nil(next(borrowed._nominal_constructor.allocation_plans))
+        -- Without fused storage, a constructor would keep a pointer into an
+        -- owner that nothing retains (Decision 26).
+        for _, call in ipairs({ "Mutable.new(foreign int.new_array(count))",
+                "Buffer.new(allocate(count))" }) do
+            local rejected, message = h.run_checker([[
+                local record Buffer const data: foreign int[] end
+                local record Mutable data: foreign int[] end
+                local function allocate(count: integer): owned int[]
+                    return foreign int.new_array(count)
+                end
+                local function create(count: integer)
+                    local value = ]] .. call .. [[
+
+                end
+            ]], probe_session)
+            assert.falsy(rejected, call)
+            assert.truthy(message:find("cannot implicitly decay to borrowed pointer", 1, true),
+                message)
         end
-        local mutable = uncast(stats[3].exps[1])
-        assert.equal("owned", uncast(mutable._arg_adjustment.fixed[1])._c_allocation_plan.storage)
     end)
 
     it("rejects unproven fixed allocation extents and GC-bearing fused tails",
