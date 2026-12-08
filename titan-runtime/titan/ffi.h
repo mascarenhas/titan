@@ -16,6 +16,8 @@
 #include "lgc.h"
 #include "lua.h"
 #endif
+#include "titan/scope.h"
+struct mco_runtime;
 
 /* One stock-Lua profile for the browser launcher and independent states.
 ** It captures error, the package tables and require when installed, so later
@@ -302,6 +304,40 @@ static inline void *lmacro_unconst(const void *p) { return (void *)p; }
 #define TITAN_WASM_IMPORT(name)
 #define TITAN_WASM_EXPORT(name)
 #endif
+
+/* State scopes. A publishing `in s do ... end` statement links one
+** publication of its Lua state; an adopting `in token do ... catch ... end`
+** statement of a foreign function runs its block on a pooled callback thread
+** of that state, or refuses. Implementation notes:
+** doc/implementation/foreign-functions.md#state-scopes */
+#define TITAN_SWITCH_CAP_NO_YIELD_V1 0x1u
+#define TITAN_ADOPT_DONE 0
+#define TITAN_ADOPT_RETURN 1
+#define TITAN_ADOPT_REFUSED 2
+#define TITAN_ADOPT_FAULT 3
+
+/* Publish `place` for the statement whose frame owns the two stack slots at
+** byte offset `slot` (savestack) and above. May allocate and raise; nothing is
+** published unless it returns. */
+TITAN_RUNTIME_FUNC void titan_scope_publish(lua_State *L, Udata *mod,
+    titan_scope *place, const void *owner, ptrdiff_t slot);
+/* Retract the publication named by `token`, which the publishing statement
+** read right after publishing. Idempotent; never raises. */
+TITAN_RUNTIME_FUNC void titan_scope_retract(lua_State *L, titan_scope_token token);
+/* Called once per Lua state by its stack switcher (titan.coroutine 0.6.5 and
+** newer) with its `struct mco_runtime`: opens the state's scope domain,
+** records where the running coroutine is found, and declares the switcher's
+** capabilities (TITAN_SWITCH_CAP_NO_YIELD_V1: it never suspends a stack that
+** holds a live publication or an active adoption). May allocate and raise. */
+TITAN_RUNTIME_FUNC void titan_scope_enable_switch(lua_State *L,
+    struct mco_runtime *runtime);
+/* True iff a tagged yield with `tag` (a `const TValue *`) from the running
+** coroutine would suspend a stack that holds a live publication or an active
+** adoption: the running coroutine or any resumer up to the tag's handler.
+** Never raises. */
+TITAN_RUNTIME_FUNC int titan_scope_yield_pinned(lua_State *L, const void *tag);
+/* True iff L is a callback thread of an active adoption. Never raises. */
+TITAN_RUNTIME_FUNC int titan_adopt_thread(lua_State *L);
 
 /* A synchronous C callback on the browser target runs below a JavaScript frame
 ** that cannot suspend, so coroutine and async code must not switch stacks

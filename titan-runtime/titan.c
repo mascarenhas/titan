@@ -1,3 +1,8 @@
+/* rand_s seeds the state scope domain id (see titan_entropy64). The CRT
+** declares it only when this is defined before <stdlib.h>. */
+#if defined(_WIN32) && !defined(_CRT_RAND_S)
+#define _CRT_RAND_S
+#endif
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
@@ -2659,4 +2664,588 @@ Udata *titan_new_nominal_udata(lua_State *L, size_t size, unsigned short nuv,
     memcpy(getudatamem(u), &tag, sizeof(tag));
   }
   return u;
+}
+
+/* ======================================================================== */
+/* State scopes                                                              */
+/* ======================================================================== */
+
+/* Implementation notes: doc/implementation/foreign-functions.md#state-scopes
+**
+** One domain per Lua state, a full userdata in the registry under a constant
+** light-userdata key, so every provider image of the state finds the same
+** record through L. It owns a fixed pool of publication records and a pool of
+** callback threads. Nothing in the domain, and nothing in thread-local
+** storage, ever points into C-stack storage: a publication whose frame dies
+** without its cleanup leaves at worst a record that the liveness test below
+** reports dead, and a dead record never authorizes an adoption. */
+
+#include "minicoro.h"
+#if defined(__linux__) && !defined(TITAN_TARGET_BROWSER)
+#include <sys/random.h>
+#endif
+#if defined(__wasm__)
+int getentropy(void *buffer, size_t length);
+#endif
+
+#define TITAN_SCOPE_DOMAIN_KEY ((void *)(uintptr_t)UINT64_C(0x5d2f8c1b93e4a7d6))
+#define TITAN_SCOPE_RECORDS 64
+#define TITAN_SCOPE_MAX_DEPTH 16
+/* Free slots kept on the next callback thread by every publish, so an
+** ordinary adoption never grows it. Correctness never depends on it: an
+** adoption that cannot reserve its exact frame is refused. */
+#define TITAN_SCOPE_RESERVE (4 * LUA_MINSTACK)
+/* lfunc.c MAXDELTA: the largest delta between to-be-closed entries. */
+#define TITAN_SCOPE_TBC_MAXDELTA USHRT_MAX
+/* Domain user values: the guard, the probe key, the callback threads, and the
+** publishing thread of each live record. */
+#define TITAN_SCOPE_UV_GUARD 0
+#define TITAN_SCOPE_UV_KEY 1
+#define TITAN_SCOPE_UV_CALLBACK 2
+#define TITAN_SCOPE_UV_RECORD (TITAN_SCOPE_UV_CALLBACK + TITAN_SCOPE_MAX_DEPTH)
+#define TITAN_SCOPE_NUV (TITAN_SCOPE_UV_RECORD + TITAN_SCOPE_RECORDS)
+
+typedef struct titan_scope_record {
+  lua_Integer publication;           /* 0 = free; else the id in marker slot g+1 */
+  struct titan_scope_domain *domain;
+  lua_State *L;                      /* publishing thread, anchored while live */
+  Udata *mod;                        /* publishing module instance */
+  const void *owner;                 /* the publishing module's thread anchor */
+  ptrdiff_t slot_rel;                /* savestack offset of slot g */
+  uintptr_t stack_key;               /* an address on the publishing C stack */
+} titan_scope_record;
+
+typedef struct titan_adopt_slot {
+  lua_State *thread;
+  uintptr_t key;                     /* the active invoker frame; 0 when idle */
+} titan_adopt_slot;
+
+typedef struct titan_scope_domain {
+  uint64_t id;                       /* OS entropy, never 0 */
+  lua_Integer next_publication;      /* shared by every image; never wraps */
+  uint32_t capabilities;             /* TITAN_SWITCH_CAP_NO_YIELD_V1 */
+  int live;                          /* records with publication != 0 */
+  int adopt_depth;                   /* active adoptions */
+  Udata *self;
+  Udata *guard;                      /* the one to-be-closed guard object */
+  TString *coroutine_key;            /* interned "Titan module titan.coroutine" */
+  struct mco_runtime *switch_runtime; /* titan.coroutine's runtime, when enabled */
+  titan_adopt_slot callback[TITAN_SCOPE_MAX_DEPTH];
+  titan_scope_record record[TITAN_SCOPE_RECORDS];
+} titan_scope_domain;
+
+/* 64 bits from the operating system's random source; 0 on failure. */
+static int titan_entropy64(uint64_t *out) {
+#if defined(_WIN32)
+  unsigned int high, low;
+  if (rand_s(&high) != 0 || rand_s(&low) != 0) return 0;
+  *out = ((uint64_t)high << 32) | (uint64_t)low;
+  return 1;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
+      defined(__NetBSD__)
+  arc4random_buf(out, sizeof(*out));
+  return 1;
+#elif defined(__wasm__)
+  return getentropy(out, sizeof(*out)) == 0;
+#else
+  size_t got = 0;
+  FILE *source;
+#if defined(__linux__)
+  while (got < sizeof(*out)) {
+    ssize_t n = getrandom((char *)out + got, sizeof(*out) - got, 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    got += (size_t)n;
+  }
+  if (got == sizeof(*out)) return 1;
+  got = 0;
+#endif
+  source = fopen("/dev/urandom", "rb");
+  if (source == NULL) return 0;
+  got = fread(out, 1, sizeof(*out), source);
+  fclose(source);
+  return got == sizeof(*out);
+#endif
+}
+
+#if !defined(__OPTIMIZE__)
+/* Validation builds (unoptimized) keep the address ranges of every live
+** domain of the process and check that a presented token names one before
+** reading through it. A token used after its Lua state closed is outside the
+** contract; this turns such a binding bug into an abort in tests instead of
+** a read of freed memory. */
+#define TITAN_SCOPE_CHECK_DOMAINS 1
+#define TITAN_SCOPE_CHECKED_DOMAINS 256
+static struct { uintptr_t low, high; } titan_scope_domains[TITAN_SCOPE_CHECKED_DOMAINS];
+static int titan_scope_domains_overflowed;
+static char titan_scope_domains_lock;
+
+static void titan_scope_domains_acquire(void) {
+  while (__atomic_test_and_set(&titan_scope_domains_lock, __ATOMIC_ACQUIRE)) {}
+}
+
+static void titan_scope_domains_release(void) {
+  __atomic_clear(&titan_scope_domains_lock, __ATOMIC_RELEASE);
+}
+
+static void titan_scope_domains_add(const titan_scope_domain *d) {
+  int i;
+  titan_scope_domains_acquire();
+  for (i = 0; i < TITAN_SCOPE_CHECKED_DOMAINS; i++) {
+    if (titan_scope_domains[i].low == 0) {
+      titan_scope_domains[i].low = (uintptr_t)d;
+      titan_scope_domains[i].high = (uintptr_t)(d + 1);
+      break;
+    }
+  }
+  if (i == TITAN_SCOPE_CHECKED_DOMAINS) titan_scope_domains_overflowed = 1;
+  titan_scope_domains_release();
+}
+
+static void titan_scope_domains_remove(const titan_scope_domain *d) {
+  int i;
+  titan_scope_domains_acquire();
+  for (i = 0; i < TITAN_SCOPE_CHECKED_DOMAINS; i++) {
+    if (titan_scope_domains[i].low == (uintptr_t)d) {
+      titan_scope_domains[i].low = 0;
+      titan_scope_domains[i].high = 0;
+      break;
+    }
+  }
+  titan_scope_domains_release();
+}
+
+static void titan_scope_domains_check(uintptr_t address) {
+  int i, found = 0;
+  titan_scope_domains_acquire();
+  for (i = 0; i < TITAN_SCOPE_CHECKED_DOMAINS && !found; i++)
+    found = titan_scope_domains[i].low <= address &&
+            address < titan_scope_domains[i].high;
+  found = found || titan_scope_domains_overflowed;
+  titan_scope_domains_release();
+  if (!found) {
+    fprintf(stderr, "Titan: a state scope token outlived its Lua state\n");
+    abort();
+  }
+}
+
+static int titan_scope_domain_gc(lua_State *L) {
+  titan_scope_domains_remove((const titan_scope_domain *)lua_touserdata(L, 1));
+  return 0;
+}
+#endif
+
+static titan_scope_domain *titan_scope_domain_peek(lua_State *L) {
+  TValue key, value;
+  lu_byte tag;
+  setpvalue(&key, TITAN_SCOPE_DOMAIN_KEY);
+  tag = luaH_get(hvalue(&G(L)->l_registry), &key, &value);
+  if (tagisempty(tag) || !ttisfulluserdata(&value)) return NULL;
+  return (titan_scope_domain *)getudatamem(uvalue(&value));
+}
+
+static void titan_scope_set_uvalue(lua_State *L, titan_scope_domain *d,
+                                   int index, lua_State *thread) {
+  TValue *slot = &d->self->uv[index].uv;
+  if (thread == NULL) {
+    setnilvalue(slot);
+  } else {
+    setthvalue(L, slot, thread);
+    luaC_barrierback(L, obj2gco(d->self), slot);
+  }
+}
+
+static int titan_scope_guard_close(lua_State *L);
+
+static titan_scope_domain *titan_scope_domain_open(lua_State *L) {
+  titan_scope_domain *d = titan_scope_domain_peek(L);
+  uint64_t id = 0;
+  int attempt;
+  if (d != NULL) return d;
+  for (attempt = 0; attempt < 4 && id == 0; attempt++) {
+    if (!titan_entropy64(&id)) id = 0;
+  }
+  if (id == 0) luaL_error(L, "cannot obtain entropy for this Lua state's state scopes");
+  luaL_checkstack(L, 4, "opening the state scope domain");
+  d = (titan_scope_domain *)lua_newuserdatauv(L, sizeof(*d), TITAN_SCOPE_NUV);
+  memset(d, 0, sizeof(*d));
+  d->id = id;
+  d->self = uvalue(s2v(L->top.p - 1));
+  lua_newuserdatauv(L, 1, 0);
+  lua_createtable(L, 0, 2);
+  lua_pushcfunction(L, titan_scope_guard_close);
+  lua_setfield(L, -2, "__close");
+  lua_pushliteral(L, "titan state scope guard");
+  lua_setfield(L, -2, "__metatable");
+  lua_setmetatable(L, -2);
+  d->guard = uvalue(s2v(L->top.p - 1));
+  lua_setiuservalue(L, -2, TITAN_SCOPE_UV_GUARD + 1);
+  /* A complete short string is interned: this TString is the key every module
+  ** initializer stores titan.coroutine under, and the user value keeps it. */
+  lua_pushliteral(L, "Titan module titan.coroutine");
+  d->coroutine_key = tsvalue(s2v(L->top.p - 1));
+  lua_setiuservalue(L, -2, TITAN_SCOPE_UV_KEY + 1);
+#if defined(TITAN_SCOPE_CHECK_DOMAINS)
+  lua_createtable(L, 0, 1);
+  lua_pushcfunction(L, titan_scope_domain_gc);
+  lua_setfield(L, -2, "__gc");
+  lua_setmetatable(L, -2);
+  titan_scope_domains_add(d);
+#endif
+  lua_rawsetp(L, LUA_REGISTRYINDEX, TITAN_SCOPE_DOMAIN_KEY);
+  return d;
+}
+
+/* An old titan.coroutine (before 0.6.5) does not keep the running-stack
+** bounds, so it could suspend a stack that holds a publication or an
+** adoption. Such a stack exists only after that module initialized in this
+** state; the raw registry probe below neither allocates nor uses the stack. */
+static int titan_scope_switch_ok(lua_State *L, titan_scope_domain *d) {
+  TValue value;
+  if (d->capabilities & TITAN_SWITCH_CAP_NO_YIELD_V1) return 1;
+  return tagisempty(luaH_getshortstr(hvalue(&G(L)->l_registry),
+                                     d->coroutine_key, &value));
+}
+
+/* A record is live iff its slot g is still an entry of its thread's
+** to-be-closed list, holds the guard, and its marker slot holds this
+** publication's id. Every exit of the publishing frame pops the entry: the
+** statement's retract, Lua's own close of the entry (which pops before it
+** dispatches the guard, so a failed dispatch still pops), or a reset of the
+** thread. Offsets are compared as integers, so a shrunk stack is never read
+** past the entry. Never raises or allocates. */
+static int titan_scope_live(const titan_scope_domain *d,
+                            const titan_scope_record *r) {
+  lua_State *L = r->L;
+  StkId tbc = L->tbclist.p;
+  ptrdiff_t at = savestack(L, tbc);
+  while (at > r->slot_rel) {
+    tbc -= tbc->tbclist.delta;
+    while (tbc > L->stack.p && tbc->tbclist.delta == 0)
+      tbc -= TITAN_SCOPE_TBC_MAXDELTA;
+    at = savestack(L, tbc);
+  }
+  if (at != r->slot_rel || tbc + 1 >= L->top.p) return 0;
+  return ttisfulluserdata(s2v(tbc)) && uvalue(s2v(tbc)) == d->guard &&
+         ttisinteger(s2v(tbc + 1)) && ivalue(s2v(tbc + 1)) == r->publication;
+}
+
+static void titan_scope_reap(titan_scope_domain *d, titan_scope_record *r) {
+  r->publication = 0;
+  r->L = NULL;
+  r->mod = NULL;
+  r->owner = NULL;
+  titan_scope_set_uvalue(NULL, d, TITAN_SCOPE_UV_RECORD + (int)(r - d->record),
+                         NULL);
+  d->live--;
+}
+
+/* Reap the records of `L` (every record when NULL) that are no longer live. */
+static void titan_scope_reap_dead(titan_scope_domain *d, lua_State *L) {
+  int i;
+  for (i = 0; i < TITAN_SCOPE_RECORDS; i++) {
+    titan_scope_record *r = &d->record[i];
+    if (r->publication != 0 && (L == NULL || r->L == L) &&
+        !titan_scope_live(d, r))
+      titan_scope_reap(d, r);
+  }
+}
+
+/* The guard's __close runs only when Lua itself closes a guard entry (a
+** thread reset or an abandoned-coroutine unwind); the entry was popped before
+** the call. Reaps only records the liveness test reports dead, so calling it
+** again, or early, is harmless. */
+static int titan_scope_guard_close(lua_State *L) {
+  titan_scope_domain *d = titan_scope_domain_peek(L);
+  if (d != NULL) titan_scope_reap_dead(d, L);
+  return 0;
+}
+
+/* lfunc.c poptbclist (static there). */
+static void titan_scope_poptbc(lua_State *L) {
+  StkId tbc = L->tbclist.p;
+  tbc -= tbc->tbclist.delta;
+  while (tbc > L->stack.p && tbc->tbclist.delta == 0)
+    tbc -= TITAN_SCOPE_TBC_MAXDELTA;
+  L->tbclist.p = tbc;
+}
+
+void titan_scope_publish(lua_State *L, Udata *mod, titan_scope *place,
+                         const void *owner, ptrdiff_t slot) {
+  titan_scope_domain *d;
+  titan_scope_record *r = NULL;
+  titan_adopt_slot *pool;
+  titan_scope_token previous;
+  lua_Integer id;
+  StkId g;
+  int i, index;
+  volatile char probe = 0;
+  /* Preflight: every step that can raise or allocate, before linking. */
+  d = titan_scope_domain_open(L);
+  if (!titan_scope_switch_ok(L, d))
+    luaL_error(L, "state scopes need titan.coroutine 0.6.5 or newer; this "
+                  "Lua state loaded an older one");
+  previous = place->token;
+  if (previous.domain_id == d->id && previous.publication_id != 0 &&
+      previous.scope >= (uintptr_t)d->record &&
+      previous.scope < (uintptr_t)(d->record + TITAN_SCOPE_RECORDS) &&
+      (previous.scope - (uintptr_t)d->record) % sizeof(titan_scope_record) == 0) {
+    titan_scope_record *old = (titan_scope_record *)previous.scope;
+    if ((uint64_t)old->publication == previous.publication_id &&
+        titan_scope_live(d, old))
+      luaL_error(L, "state scope is already published");
+  }
+  for (index = 0; index < 2 && r == NULL; index++) {
+    if (index == 1) titan_scope_reap_dead(d, NULL);
+    for (i = 0; i < TITAN_SCOPE_RECORDS; i++) {
+      if (d->record[i].publication == 0) {
+        r = &d->record[i];
+        break;
+      }
+    }
+  }
+  if (r == NULL || d->adopt_depth >= TITAN_SCOPE_MAX_DEPTH)
+    luaL_error(L, "state scope nesting is too deep");
+  pool = &d->callback[d->adopt_depth];
+  if (pool->thread == NULL) {
+    /* A plain thread: empty stack, base CallInfo, no error handler and no
+    ** boundary is exactly the idle state titan_adopt_enter requires. */
+    lua_State *cb;
+    if (!lua_checkstack(L, 1))
+      luaL_error(L, "cannot reserve the Lua stack for a callback thread");
+    cb = lua_newthread(L);
+    titan_scope_set_uvalue(L, d, TITAN_SCOPE_UV_CALLBACK + d->adopt_depth, cb);
+    L->top.p--;
+    pool->thread = cb;
+  }
+  if (!lua_checkstack(pool->thread, TITAN_SCOPE_RESERVE))
+    luaL_error(L, "cannot reserve the native callback stack");
+  /* Never raise on the idle callback thread: it has no boundary. */
+  if (pool->thread->ci->next == NULL && luaE_extendCI(pool->thread, 0) == NULL)
+    luaD_throw(L, LUA_ERRMEM);
+  if (d->next_publication >= LUA_MAXINTEGER - 1)
+    luaL_error(L, "state scope publication ids are exhausted");
+  g = restorestack(L, slot);
+  if (!(g > L->tbclist.p && g + 1 < L->top.p))
+    luaL_error(L, "state scope slot is out of order");
+  /* Link: nothing below raises or allocates. */
+  id = ++d->next_publication;
+  r->publication = id;
+  r->domain = d;
+  r->L = L;
+  r->mod = mod;
+  r->owner = owner;
+  r->slot_rel = slot;
+  r->stack_key = (uintptr_t)&probe;
+  titan_scope_set_uvalue(L, d, TITAN_SCOPE_UV_RECORD + (int)(r - d->record), L);
+  setuvalue(L, s2v(g), d->guard);
+  setivalue(s2v(g + 1), id);
+  luaF_newtbcupval(L, g);
+  d->live++;
+  place->token.scope = (uintptr_t)r;
+  place->token.owner = owner;
+  place->token.domain_id = d->id;
+  place->token.publication_id = (uint64_t)id;
+}
+
+void titan_scope_retract(lua_State *L, titan_scope_token token) {
+  titan_scope_record *r = (titan_scope_record *)token.scope;
+  if (r == NULL || (uint64_t)r->publication != token.publication_id) return;
+  L = r->L;
+  /* Inner to-be-closed variables were closed by the boundaries they crossed;
+  ** an entry Lua already popped (a reset by another thread) stays popped. */
+  if (savestack(L, L->tbclist.p) == r->slot_rel) {
+    StkId g = restorestack(L, r->slot_rel);
+    titan_scope_poptbc(L);
+    setnilvalue(s2v(g));
+    setnilvalue(s2v(g + 1));
+  }
+  titan_scope_reap(r->domain, r);
+}
+
+void titan_scope_enable_switch(lua_State *L, struct mco_runtime *runtime) {
+  titan_scope_domain *d = titan_scope_domain_open(L);
+  d->switch_runtime = runtime;
+  d->capabilities |= TITAN_SWITCH_CAP_NO_YIELD_V1;
+}
+
+/* Whether the stack of `co` holds a live publication or an active adoption.
+** Reaps the dead records it meets. */
+static int titan_scope_coro_pinned(titan_scope_domain *d, mco_coro *co) {
+  uintptr_t low = (uintptr_t)co->stack_base;
+  uintptr_t high = low + co->stack_size;
+  int i;
+  for (i = 0; i < d->adopt_depth; i++) {
+    uintptr_t key = d->callback[i].key;
+    if (low <= key && key < high) return 1;
+  }
+  for (i = 0; i < TITAN_SCOPE_RECORDS; i++) {
+    titan_scope_record *r = &d->record[i];
+    if (r->publication == 0 || r->stack_key < low || r->stack_key >= high)
+      continue;
+    if (titan_scope_live(d, r)) return 1;
+    titan_scope_reap(d, r);
+  }
+  return 0;
+}
+
+int titan_scope_yield_pinned(lua_State *L, const void *tag) {
+  titan_scope_domain *d = titan_scope_domain_peek(L);
+  mco_coro *co;
+  if (d == NULL || d->switch_runtime == NULL ||
+      (d->live == 0 && d->adopt_depth == 0))
+    return 0;
+  /* The coroutines a tagged yield suspends: the running one and each
+  ** resumer up to and including the first whose active tag matches
+  ** (minicoro's _mco_find_tag_handler, with minicoro.c's comparator). */
+  for (co = d->switch_runtime->current_co; co != NULL; co = co->prev_co) {
+    if (titan_scope_coro_pinned(d, co)) return 1;
+    if (co->active_tag != NULL &&
+        luaV_equalobj(NULL, (const TValue *)co->active_tag, (const TValue *)tag))
+      break;
+  }
+  return 0;
+}
+
+int titan_adopt_thread(lua_State *L) {
+  titan_scope_domain *d = titan_scope_domain_peek(L);
+  int i;
+  if (d == NULL) return 0;
+  for (i = 0; i < d->adopt_depth; i++)
+    if (d->callback[i].thread == L) return 1;
+  return 0;
+}
+
+/* The function of the callback thread's C frame: never called. */
+static int titan_adopt_marker(lua_State *L) {
+  (void)L;
+  return 0;
+}
+
+/* Create the callback thread of the next adoption depth, on the publishing
+** thread's stack, under titan_adopt_enter's protection. A collection it runs
+** may adopt re-entrantly and create the same depth's thread first. */
+static void titan_adopt_new_thread(lua_State *L, void *ud) {
+  titan_scope_domain *d = (titan_scope_domain *)ud;
+  int depth = d->adopt_depth;
+  lua_State *cb = lua_newthread(L);
+  if (d->callback[depth].thread == NULL) {
+    titan_scope_set_uvalue(L, d, TITAN_SCOPE_UV_CALLBACK + depth, cb);
+    d->callback[depth].thread = cb;
+  }
+  L->top.p--;
+}
+
+lua_State *titan_adopt_enter(titan_scope_token token, const void *owner,
+                             int reserve, titan_adopt_frame *frame) {
+  titan_scope_record *r;
+  titan_scope_domain *d;
+  lua_State *cb;
+  CallInfo *ci;
+  /* By-value checks first: a token of another OS thread or module image is
+  ** refused before any shared state is read. */
+  if (token.scope == 0 || token.owner != owner || token.publication_id == 0)
+    return NULL;
+#if defined(TITAN_SCOPE_CHECK_DOMAINS)
+  titan_scope_domains_check(token.scope);
+#endif
+  r = (titan_scope_record *)token.scope;
+  if ((uint64_t)r->publication != token.publication_id) return NULL;
+  d = r->domain;
+  if (d->id != token.domain_id) return NULL;
+  /* Checks, with no mutation: a refusal leaves nothing to undo. */
+  if (!titan_scope_live(d, r)) {
+    titan_scope_reap(d, r);
+    return NULL;
+  }
+  if (!titan_scope_switch_ok(r->L, d) ||
+      d->adopt_depth >= TITAN_SCOPE_MAX_DEPTH)
+    return NULL;
+  cb = d->callback[d->adopt_depth].thread;
+  if (cb == NULL) {
+    /* A nested adoption deeper than any publish prepared. The publishing
+    ** thread runs on this OS thread (the owner check), below this callback;
+    ** a failure is a refusal that leaves its stack as it was. */
+    lua_State *L = r->L;
+    ptrdiff_t top = savestack(L, L->top.p);
+    TStatus status;
+    if (!lua_checkstack(L, 1)) return NULL;
+    status = luaD_rawrunprotected(L, titan_adopt_new_thread, d);
+    L->top.p = restorestack(L, top);
+    if (status != LUA_OK || (uint64_t)r->publication != token.publication_id)
+      return NULL;
+    cb = d->callback[d->adopt_depth].thread;
+  }
+  if (cb->ci != &cb->base_ci || cb->top.p != cb->stack.p + 1 ||
+      cb->errorJmp != NULL || cb->status != LUA_OK)
+    return NULL;
+  if (getCcalls(r->L) + 1 >= LUAI_MAXCCALLS) return NULL;
+  if (!lua_checkstack(cb, reserve + 2)) return NULL;
+  if (cb->ci->next == NULL && luaE_extendCI(cb, 0) == NULL) return NULL;
+  /* Save: these, and nothing else of the frame, change before the invoker's
+  ** setjmp. */
+  frame->thread = cb;
+  frame->mod = r->mod;
+  frame->domain = d;
+  frame->depth = d->adopt_depth;
+  frame->saved_nccalls = cb->nCcalls;
+  frame->saved_errfunc = cb->errfunc;
+  frame->saved_allowhook = cb->allowhook;
+  frame->base_nccalls = getCcalls(r->L) + 1;
+  frame->lj.status = LUA_OK;
+  frame->lj.previous = NULL;
+  /* Commit: cannot fail. The callback thread gets Titan's error handler and a
+  ** C frame above its base CallInfo, so another thread sees it as "normal"
+  ** (it can neither resume nor close it), and the frame's boundary as its
+  ** outermost one. */
+  setfvalue(s2v(cb->top.p), errorhandler);
+  cb->top.p++;
+  setfvalue(s2v(cb->top.p), titan_adopt_marker);
+  cb->top.p++;
+  cb->errfunc = savestack(cb, cb->top.p - 2);
+  ci = cb->ci->next;
+  ci->func.p = cb->top.p - 1;
+  ci->top.p = cb->top.p + LUA_MINSTACK;
+  ci->u.c.k = NULL;
+  ci->callstatus = CIST_C;
+  cb->ci = ci;
+  cb->errorJmp = &frame->lj;
+  cb->nCcalls = frame->base_nccalls;
+  incnny(cb);
+  d->callback[frame->depth].key = (uintptr_t)frame;
+  d->adopt_depth++;
+  return cb;
+}
+
+static void titan_adopt_finish(titan_adopt_frame *frame) {
+  lua_State *cb = frame->thread;
+  cb->errorJmp = NULL;
+  cb->ci = &cb->base_ci;
+  cb->top.p = cb->stack.p + 1;
+  cb->errfunc = frame->saved_errfunc;
+  cb->nCcalls = frame->saved_nccalls;
+  cb->allowhook = frame->saved_allowhook;
+  frame->domain->callback[frame->depth].key = 0;
+  frame->domain->adopt_depth--;
+}
+
+void titan_adopt_leave(titan_adopt_frame *frame) {
+  titan_adopt_finish(frame);
+}
+
+void titan_adopt_abort(titan_adopt_frame *frame) {
+  lua_State *cb = frame->thread;
+  TStatus status;
+  /* Closers run with the publisher's C-call budget and hooks allowed, under
+  ** no boundary of the dead frames. A self-close already reset the thread:
+  ** a second reset closes nothing. */
+  cb->errorJmp = NULL;
+  cb->nCcalls = frame->base_nccalls;
+  cb->allowhook = frame->saved_allowhook;
+  status = luaE_resetthread(cb, LUA_OK);
+  if (status != LUA_OK) titan_unwind_report(cb, status);
+  titan_unwind_clear_trace(cb);
+  titan_adopt_finish(frame);
 }

@@ -81,6 +81,11 @@ function checkfuncbody(node, st, errors, opts)
         capture_set = {},
         node = node,
         module_initializer = opts.module_initializer and st.modname or nil,
+        -- A foreign function's C declarations are reachable only from the
+        -- bodies of its adopting statements (frames with `adopt`).
+        foreign = opts.foreign or nil,
+        adopt = opts.adopt,
+        adopt_captures = opts.adopt and {} or nil,
     }
     da_init_frame(frame)
     table.insert(func_stack, frame)
@@ -201,7 +206,9 @@ function checkfuncbody(node, st, errors, opts)
     -- A zero-return `() -> ()` function may fall off the end. Otherwise only
     -- the one-fixed-nil shape may synthesize its missing result; a flexible tail
     -- on either shape is independently empty.
-    if not ret and #signature.rettypes > 0
+    -- The bodies of an adopting statement may complete: the statement then
+    -- continues after its `end` in the foreign function.
+    if not ret and #signature.rettypes > 0 and not opts.adopt
        and not checker._accepts_implicit_nil_result(signature) then
         if #signature.rettypes == 1 then
             checker.typeerror(errors, node.loc,
@@ -210,6 +217,13 @@ function checkfuncbody(node, st, errors, opts)
             checker.typeerror(errors, node.loc,
                 "function can fall through but return type requires %d fixed values",
                 #signature.rettypes)
+        end
+    end
+    -- C cannot assign such a result after its declaration: a return through
+    -- pending cleanup initializes it and runs the cleanup inline (coder).
+    for _, rettype in ipairs(signature.rettypes) do
+        if c_unassignable_aggregate(rettype) then
+            node._unassignable_result = true
         end
     end
     if #errors == 0 and (node._tag == "Ast.TopLevelFunc" or node._tag == "Ast.TopLevelMethod" or node._tag == "Ast.TopLevelStatic") then
@@ -345,6 +359,12 @@ function checker._validate_foreign_body_node(node, errors, seen)
                 foreign_allocation_error(plan))
         end
         return
+    elseif tag == "Ast.StatAdopt" then
+        -- The do/catch bodies are ordinary Titan code (the helper); only the
+        -- operand and the `else` block are raw C of this foreign function.
+        checker._validate_foreign_body_node(node.scope, errors, seen)
+        checker._validate_foreign_body_node(node.elseblock, errors, seen)
+        return
     end
     for key, value in pairs(node) do
         if type(key) ~= "string" or key:sub(1, 1) ~= "_" then
@@ -362,8 +382,60 @@ function checker._validate_foreign_body_node(node, errors, seen)
 end
 
 function checker._checkforeignfunc(node, st, errors)
+    node._adopt_helpers = nil
     checkfuncbody(node, st, errors, { foreign = true })
     checker._validate_foreign_body_node(node.block, errors, {})
+end
+
+-- Implementation notes: doc/implementation/foreign-functions.md#state-scopes
+-- A C parameter or local of a foreign function referenced from the bodies of
+-- one of its adopting statements (rule C8). The bodies reach the variable
+-- through a pointer to the foreign function's own object, so it is neither
+-- boxed nor spilled; a closure at any depth inside the bodies cannot capture
+-- it, because the object dies when the foreign function returns.
+function checker._adopt_capture(decl, node, errors)
+    local frame = func_stack[decl._funcdepth + 1]
+    if not (frame and frame.adopt) or #func_stack ~= decl._funcdepth + 1 then
+        checker.typeerror(errors, node.loc,
+            "a closure cannot capture '%s', a C local of the enclosing "
+            .. "foreign function; copy it to a local of the 'in' block first",
+            node.name)
+        return
+    end
+    decl._adopt_captured = true
+    if not frame.capture_set[decl] then
+        frame.capture_set[decl] = true
+        table.insert(frame.adopt_captures, decl)
+    end
+end
+
+-- Check the do/catch bodies of an adopting statement as the body of a
+-- synthesized module-private helper function: ordinary Titan code in a new
+-- function frame with its own `L` and `M`, whose `return` returns from the
+-- foreign function (rule C7) and which may complete. Returns whether the
+-- bodies cannot fall through.
+function checker._check_adopt_body(node, st, errors)
+    local fframe = func_stack[#func_stack]
+    local fnode = fframe.node
+    local ret = types.resolve_c_typedef(fnode._type.ret)
+    local rettypes = {}
+    if ret and ret._tag ~= "Type.CVoid" then rettypes[1] = fnode._type.ret end
+    fnode._adopt_helpers = fnode._adopt_helpers or {}
+    local index = #fnode._adopt_helpers + 1
+    local helper = ast.TopLevelFunc(node.loc, true, fnode.name, {}, nil, nil,
+        node.body, nil)
+    helper._type = types.Function({}, rettypes, false, nil, nil)
+    helper._adopt = { stat = node, foreign = fnode, index = index }
+    node._helper = helper
+    fnode._adopt_helpers[index] = helper
+    local saved_depth = checker._foreign_function_depth
+    checker._foreign_function_depth = 0
+    st:open_block(node.body)
+    local bret, frame = checkfuncbody(helper, st, errors, { adopt = node })
+    st:close_block()
+    checker._foreign_function_depth = saved_depth
+    helper._adopt_captures = frame.adopt_captures
+    return bret
 end
 
 -- Checks function bodies

@@ -23,7 +23,7 @@ local SJLJ_FLAGS = { "-mexception-handling", "-mllvm", "-wasm-enable-sjlj",
     "-mllvm", "-wasm-use-legacy-eh=false" }
 local FINGERPRINT = { format = "wasm", word_size = 32, linking_version = 2, features = FEATURES }
 local ANALYSIS_LIMIT = 64 * 1024
-M.SDK_HEADERS = { "minicoro.h", "titan.h", "transfer.h", "titan/ffi.h", "titan/browser.h" }
+M.SDK_HEADERS = { "minicoro.h", "titan.h", "transfer.h", "titan/ffi.h", "titan/scope.h", "titan/browser.h" }
 local BANNER = "# Lua 5.5.1 browser build record v2\n"
 local RECORD_KEYS = { "fork_revision", "archive_sha256", "headers_sha256",
     "wasi_sdk_version", "target", "wasm_features", "sjlj", "lua_defines", "numeric", "cflags" }

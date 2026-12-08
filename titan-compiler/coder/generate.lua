@@ -636,6 +636,10 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
                             coder._code_foreign_inline(tlcontext, node)
                     end
                 end
+                for _, chunk in ipairs(
+                        coder._code_adopt_functions(tlcontext, node)) do
+                    emit_item("callable", chunk)
+                end
                 emit_item("callable",
                     coder._code_foreign_function(tlcontext, node, false))
             elseif tag == "Ast.TopLevelFunc" or tag == "Ast.TopLevelMethod" or tag == "Ast.TopLevelStatic" then
@@ -725,7 +729,6 @@ function coder.generate(modname, ast, static_deps, abi, emit_line_directives, op
         end
     end
     for _, body in ipairs(foreign_inline_bodies) do table.insert(sigs, body) end
-
     -- Drain pending lambdas to file scope. A lambda nested inside another lambda
     -- is registered only while the outer one's body is emitted, so re-read the
     -- length each iteration rather than snapshotting. Forward declarations go in
@@ -1522,6 +1525,21 @@ $ENTRIES
             foreignimports[#foreignimports + 1] =
                 "#include " .. c_header_name(header)
         end
+    end
+    if tlcontext.scope_anchor then
+        -- The module's per-thread state scope anchor: its address names this
+        -- OS thread and this module image in every token the module
+        -- publishes, so it has one definition per image, however many C
+        -- parts the module is split into (Implementation notes:
+        -- doc/implementation/foreign-functions.md#state-scopes).
+        local anchor = coder._scope_anchor_name(modname)
+        table.insert(sigs, "TITAN_SOURCE_LOCAL const void *" .. anchor .. "(void);")
+        emit_item("pinned", definitionline() .. render([[
+            TITAN_SOURCE_LOCAL const void *$ANCHOR(void) {
+                static TITAN_THREAD_LOCAL char anchor;
+                return &anchor;
+            }
+        ]], { ANCHOR = anchor }))
     end
     local total_code_bytes = 0
     local pinned_code_bytes = 0

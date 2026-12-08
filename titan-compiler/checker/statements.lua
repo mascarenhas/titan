@@ -1694,7 +1694,100 @@ checkstat_visitor = util.make_visitor({
         da_set_state(exit)
         return ret
     end,
+
+    -- Implementation notes: doc/implementation/foreign-functions.md#state-scopes
+    -- `in <scope> do <block> end`: publish the scope for the block. The coder
+    -- emits the block under a synthesized finally that retracts it, so every
+    -- exit (return, break, raise, abandoned-coroutine unwind) retracts first.
+    ["Ast.StatPublish"] = function(node, st, errors)
+        if checker._foreign_function_depth > 0 then
+            checker.typeerror(errors, node.loc,
+                "a publishing 'in' block cannot appear in raw C code")
+        end
+        checkexp(node.scope, st, errors)
+        node.scope = tryforce(node.scope)
+        local typ = node.scope._type
+        -- The operand names the storage: a mutable `titan_scope` local or
+        -- field (by address), or an owned or borrowed pointer to one. The
+        -- coder receives it as a borrowed `*titan_scope`.
+        local rtyp = typ and types.resolve_c_typedef(typ)
+        local storage
+        if checker._scope_kind(typ) == "storage" then
+            storage = typ
+        elseif rtyp and (rtyp._tag == "Type.CPointer"
+                         or rtyp._tag == "Type.COwned")
+               and checker._scope_kind(rtyp.pointee) == "storage" then
+            storage = rtyp.pointee
+        end
+        if storage then
+            local target = types.CPointer(storage, {})
+            local coerced = trycoerce(node.scope, target, errors, "state scope")
+            if coerced._type == target then
+                node.scope = coerced
+            elseif rtyp._tag ~= "Type.CPointer" then
+                checker.typeerror(errors, node.loc,
+                    "'in' needs a mutable 'titan_scope' local or record field")
+            end
+        elseif typ and typ._tag ~= "Type.Invalid" then
+            checker.typeerror(errors, node.loc,
+                "'in' needs a 'titan_scope' local or record field, found %s",
+                types.tostring(typ))
+        end
+        -- The retracting finally is real checked syntax, so every analysis
+        -- the coder reads off a try (reachability, pending breaks, spills)
+        -- describes this statement exactly.
+        local retract = ast.StatScopeOp(node.loc, "retract", node)
+        node._try = ast.StatTry(node.loc, node.block, nil,
+            ast.StatBlock(node.loc, { retract }))
+        return checkstat(node._try, st, errors)
+    end,
+
+    -- The synthesized retraction of a publishing statement: no operands.
+    ["Ast.StatScopeOp"] = function()
+        return false
+    end,
+
+    -- `in <token> do <body> catch <catch> [else <else>] end` inside a foreign
+    -- function. The operand and `else` are raw C; the bodies are ordinary
+    -- Titan code checked as a helper function (checker._check_adopt_body).
+    ["Ast.StatAdopt"] = function(node, st, errors)
+        if checker._foreign_function_depth == 0 then
+            checker.typeerror(errors, node.loc,
+                "a state-adopting 'in' block belongs to a foreign function")
+            return false
+        end
+        checkexp(node.scope, st, errors)
+        local typ = node.scope._type
+        if checker._scope_kind(typ) ~= "value"
+           and typ and typ._tag ~= "Type.Invalid" then
+            checker.typeerror(errors, node.scope.loc,
+                "'in' inside a foreign function needs a 'titan_scope_token', found %s",
+                types.tostring(typ))
+        end
+        local entry = da_state()
+        local bret = checker._check_adopt_body(node, st, errors)
+        da_set_state(entry)
+        local eret = false
+        if node.elseblock then
+            eret = st:with_block(checkstat, node.elseblock, st, errors)
+            da_set_state(entry)
+        end
+        -- Refusal and fault run `else`; completion continues after `end`.
+        local ret = (node.elseblock and bret and eret) and true or false
+        if ret then da_set_state(DA_DEAD) end
+        return ret
+    end,
 })
+
+-- The role of a state-scope builtin C type (`titan_scope` is "storage",
+-- `titan_scope_token` is "value"), through typedefs; nil for any other type.
+function checker._scope_kind(typ)
+    local resolved = typ and types.resolve_c_typedef(typ)
+    if resolved and resolved._tag == "Type.CStruct" then
+        return resolved.opaque_builtin
+    end
+    return nil
+end
 
 -- Preserve the existing reachability result on every checked statement.
 -- Compound coders need the same fact even when checkblock short-circuits after

@@ -77,6 +77,17 @@ typedef struct lua_longjmp {
 #define TITAN_SETJMP(buf) setjmp(buf)
 #endif
 
+/* Thread-local storage under C99: the per-thread state scope anchor of each
+** generated module that publishes or adopts (see titan/scope.h). A Wasm
+** module without shared memory has one thread per instance. */
+#if defined(_MSC_VER)
+#define TITAN_THREAD_LOCAL __declspec(thread)
+#elif defined(__wasm__) && !defined(__wasm_atomics__)
+#define TITAN_THREAD_LOCAL
+#else
+#define TITAN_THREAD_LOCAL __thread
+#endif
+
 /*
 ** Abandoned-coroutine unwinding. Generated code initializes the status of a
 ** finally-bearing boundary to TITAN_STATUS_FINALLY instead of LUA_OK; Lua only
@@ -137,6 +148,42 @@ TITAN_RUNTIME_FUNC TITAN_COLD void titan_unwind_clear_trace(lua_State *L);
 TITAN_RUNTIME_FUNC TITAN_COLD l_noret titan_unwind_guard_failed(lua_State *L,
     lua_longjmp *guard, l_uint32 oldnC, CallInfo *oldci, lu_byte oldah,
     ptrdiff_t olderrfunc, ptrdiff_t level);
+
+/* The boundary of one adoption. A generated, never-inlined invoker owns it
+** and is the only function that calls setjmp for the adoption: the foreign
+** function's own locals (the block's C captures and its outcome) live in a
+** frame without setjmp. titan_adopt_enter writes every field before the
+** invoker's setjmp and nothing but `lj.status` changes until the matching
+** longjmp, so titan_adopt_abort reads only determinate values. `lj` is the
+** outermost boundary of the callback thread: its `previous` is NULL, so a
+** self-close of the callback thread (luaD_throwbaselevel) lands here too.
+** Implementation notes: doc/implementation/foreign-functions.md#state-scopes */
+typedef struct titan_adopt_frame {
+  lua_longjmp lj;
+  lua_State *thread;                 /* the callback thread running the block */
+  Udata *mod;                        /* the publishing module instance */
+  struct titan_scope_domain *domain;
+  int depth;                         /* index of `thread` in the domain's pool */
+  l_uint32 saved_nccalls;            /* the idle thread's values, put back on exit */
+  ptrdiff_t saved_errfunc;
+  lu_byte saved_allowhook;
+  l_uint32 base_nccalls;             /* C-call budget the closers of an abort run with */
+} titan_adopt_frame;
+
+/* Validate a token against this module's per-thread anchor and enter the
+** adoption: return the callback thread to run the block on, or NULL for a
+** refusal, after which nothing observable has changed. Never raises: its
+** only allocations (a non-raising reservation of the callback thread, and a
+** callback thread for a nesting depth no publish prepared) run protected,
+** and their failure is a refusal. */
+TITAN_RUNTIME_FUNC lua_State *titan_adopt_enter(titan_scope_token token,
+    const void *owner, int reserve, titan_adopt_frame *frame);
+/* Leave an adoption whose block completed or returned. */
+TITAN_RUNTIME_FUNC void titan_adopt_leave(titan_adopt_frame *frame);
+/* Leave an adoption that ended in a jump to its boundary: an error past the
+** block's catch, or a self-close of the callback thread. Closes what is still
+** open on the thread, drops any error, and leaves the thread idle. */
+TITAN_RUNTIME_FUNC void titan_adopt_abort(titan_adopt_frame *frame);
 
 /* TITAN_ABI_VERSION is the monotonic compiled-module compatibility integer,
    encoded as a canonical decimal string in module metadata. TITAN_VERSION is

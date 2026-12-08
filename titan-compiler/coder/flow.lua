@@ -49,9 +49,13 @@ end
 -- Only a directly called literal shares the caller's physical C frame.
 -- Parentheses around a literal preserve this shape; callable casts and stored
 -- function values retain their ordinary closure/call boundary.
+--
+-- A literal whose result C cannot assign after its declaration keeps its own
+-- frame: an inlined return stores into a pending destination by assignment.
 function coder._immediate_function(node)
     if node and node._tag == "Ast.ExpCall"
-       and node.exp._tag == "Ast.ExpFunction" then
+       and node.exp._tag == "Ast.ExpFunction"
+       and not node.exp._unassignable_result then
         return node.exp
     end
 end
@@ -142,6 +146,8 @@ local function statement_expressions(node, visit)
         for _, arm in ipairs(node.thens) do
             if visit(arm.condition) then return true end
         end
+    elseif tag == "Ast.StatPublish" then
+        return visit(node.scope)
     end
 end
 
@@ -158,7 +164,7 @@ end
 function stat_contains_try(node)
     if not node then return false end
     local tag = node._tag
-    if tag == "Ast.StatTry" then return true end
+    if tag == "Ast.StatTry" or tag == "Ast.StatPublish" then return true end
     if statement_expressions(node, expression_contains_try) then return true end
     if tag == "Ast.StatBlock" then
         for _, stat in ipairs(node.stats) do
@@ -427,6 +433,9 @@ collect_reads_stat = function(node, out)
         collect_reads_stat(node.block, out)
         collect_reads_stat(node.catchblock, out)
         collect_reads_stat(node.finallyblock, out)
+    elseif tag == "Ast.StatPublish" then
+        collect_reads_exp(node.scope, out)
+        collect_reads_stat(node.block, out)
     else
         -- StatBreak has no reads.
     end
@@ -499,13 +508,21 @@ collect_writes_stat = function(node, out)
         collect_writes_stat(node.block, out)
         collect_writes_stat(node.catchblock, out)
         collect_writes_stat(node.finallyblock, out)
+    elseif tag == "Ast.StatPublish" then
+        coder._collect_writes_exp(node.scope, out)
+        collect_writes_stat(node.block, out)
     end
     return out
 end
 
+-- A C variable of a foreign function used by an adopting block lives in the
+-- foreign function's frame, which calls no setjmp; the block reaches it
+-- through an unmodified pointer parameter, so it never needs a spill home.
 function mark_spills(assigned, reads)
     for decl in pairs(assigned) do
-        if reads[decl] then decl._needs_spill = true end
+        if reads[decl] and not decl._adopt_captured then
+            decl._needs_spill = true
+        end
     end
 end
 
@@ -563,6 +580,12 @@ function coder._analyze_try_spills_stat(stat, after, return_reads)
         local branch_after = set_copy(after)
         collect_reads_stat(stat, branch_after)
         analyze_try_spills_exp(stat.exp, branch_after)
+    elseif tag == "Ast.StatPublish" then
+        -- The publish runs before the synthesized retracting try.
+        coder._analyze_try_spills_stat(stat._try, after, return_reads)
+        local remaining = set_copy(after)
+        collect_reads_stat(stat.block, remaining)
+        analyze_try_spills_exp(stat.scope, remaining)
     elseif tag == "Ast.StatTry" then
         local catch_reads = collect_reads_stat(stat.catchblock)
         local finally_reads = collect_reads_stat(stat.finallyblock)

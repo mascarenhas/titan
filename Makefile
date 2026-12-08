@@ -291,7 +291,7 @@ TITAN_RUNTIME_LIB := titan-runtime/libtitan.a
 TITAN_RUNTIME_SOURCES := titan-runtime/titan.c titan-runtime/minicoro.c \
 	titan-runtime/titan_path.c titan-runtime/ltitanlib.c
 TITAN_SDK_ROOT_HEADERS := titan-runtime/minicoro.h titan-runtime/titan.h titan-runtime/transfer.h
-TITAN_SDK_NAMESPACED_HEADERS := titan-runtime/titan/ffi.h titan-runtime/titan/browser.h
+TITAN_SDK_NAMESPACED_HEADERS := titan-runtime/titan/ffi.h titan-runtime/titan/scope.h titan-runtime/titan/browser.h
 
 # Titan's public PEG module embeds one audited LPegLabel engine instead of
 # depending on the compiler-owned lpeglabel.so at run time. Keep this native
@@ -1060,7 +1060,7 @@ runtime: $(TITAN_RUNTIME_LIB) ## Build the Titan C runtime archive used by every
 $(LIBBT_DIR)/backtrace.h: | $(LIBBT_CLONE_STAMP)
 
 $(RUNTIME_O): titan-runtime/titan.c titan-runtime/titan.h titan-runtime/transfer.h \
-		titan-runtime/titan/ffi.h $(LIBBT_DIR)/backtrace.h \
+		titan-runtime/titan/ffi.h titan-runtime/titan/scope.h $(LIBBT_DIR)/backtrace.h \
 		$(TITAN_RUNTIME_LUA_HEADERS) | $(TITAN_RUNTIME_LUA_LIB) $(LIBBT_LIB)
 	$(CC) $(TITAN_EXTRA_CPPFLAGS) $(CFLAGS) $(TITAN_EXTRA_CFLAGS) \
 		-c titan-runtime/titan.c -I titan-runtime -I $(TITAN_RUNTIME_LUA_SOURCE_PATH) \
@@ -1068,7 +1068,7 @@ $(RUNTIME_O): titan-runtime/titan.c titan-runtime/titan.h titan-runtime/transfer
 
 $(MINICORO_O): titan-runtime/minicoro.c \
 		titan-runtime/minicoro.h titan-runtime/titan.h titan-runtime/transfer.h \
-		titan-runtime/titan/ffi.h \
+		titan-runtime/titan/ffi.h titan-runtime/titan/scope.h \
 		$(TITAN_RUNTIME_LUA_HEADERS) | $(TITAN_RUNTIME_LUA_LIB) $(LIBBT_LIB)
 	$(CC) $(TITAN_EXTRA_CPPFLAGS) $(CFLAGS) $(TITAN_EXTRA_CFLAGS) \
 		-c titan-runtime/minicoro.c -I titan-runtime -I $(TITAN_RUNTIME_LUA_SOURCE_PATH) \
@@ -1079,7 +1079,7 @@ $(MINICORO_O): titan-runtime/minicoro.c \
 # the runtime archive and libbacktrace would make a direct `make
 # install-compiler` rebuild unrelated native dependencies.
 $(TITAN_PATH_O): titan-runtime/titan_path.c titan-runtime/titan.h \
-		titan-runtime/transfer.h titan-runtime/titan/ffi.h \
+		titan-runtime/transfer.h titan-runtime/titan/ffi.h titan-runtime/titan/scope.h \
 		$(TITAN_RUNTIME_LUA_HEADERS)
 	$(CC) $(TITAN_EXTRA_CPPFLAGS) $(CFLAGS) $(TITAN_EXTRA_CFLAGS) \
 		-c titan-runtime/titan_path.c -I titan-runtime -I $(TITAN_RUNTIME_LUA_SOURCE_PATH) \

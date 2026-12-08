@@ -414,7 +414,9 @@ function Encoder:descriptor(value, label)
        and not value._c_declaration_spelling then
         fail("unspellable anonymous C enum reached a source interface")
     elseif tag == "Type.CStruct" or tag == "Type.CUnion" then
-        if not types.is_c_lua_state(value) then
+        -- lua_State and the state scope builtins have no header layout:
+        -- their names alone identify them.
+        if not types.is_c_lua_state(value) and not value.opaque_builtin then
             self:require_aggregate_origin(value, tag)
         end
     end
