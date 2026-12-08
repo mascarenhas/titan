@@ -78,9 +78,13 @@ end
 
 -- Whether the significant tokens before the caret end inside a `foreign
 -- function`, whose signature and body write C types without `foreign`. A
--- `foreign function Name` opens one and the block keywords close it.
+-- `foreign function Name` opens one and the block keywords close it. The
+-- `do` and `catch` bodies of a state-adopting `in <token> do ... catch ...
+-- [else ...] end` are ordinary Titan code; its `else` block is raw C again.
 local function inside_foreign_function(significant)
     local depth
+    local adopts = {}             -- open adopting statements: { depth, raw }
+    local pending_for, pending_in = false, false
     for index, token in ipairs(significant) do
         if not written_as_name(significant, index) then
             local text = token.text
@@ -90,14 +94,29 @@ local function inside_foreign_function(significant)
                    and name and name.kind=='ANYNAME' then
                     depth = 1
                 end
+            elseif text=='for' then
+                pending_for = true
+            elseif text=='in' then
+                -- `for x in` is a loop; any other `in` starts a statement.
+                pending_in = not pending_for
             elseif text=='if' or text=='do' or text=='repeat' then
                 depth = depth + 1
+                if text=='do' then
+                    if pending_in then adopts[#adopts+1] = { depth = depth, raw = false } end
+                    pending_for, pending_in = false, false
+                end
+            elseif text=='else' and adopts[#adopts] and adopts[#adopts].depth==depth then
+                adopts[#adopts].raw = true
             elseif text=='end' or text=='until' then
+                if adopts[#adopts] and adopts[#adopts].depth==depth then
+                    adopts[#adopts] = nil
+                end
                 depth = depth > 1 and depth - 1 or nil
+                if not depth then adopts = {} end
             end
         end
     end
-    return depth ~= nil
+    return depth ~= nil and (adopts[#adopts] == nil or adopts[#adopts].raw)
 end
 
 -- Whether a name hole after `significant` starts a field of a C struct

@@ -69,6 +69,13 @@ local ast = typedecl("Ast", {
         -- `raise <exp>[, <trace>]`; nil `exp` means bare re-raise
         StatRaise       = {"loc", "exp", "trace"},
         StatTry         = {"loc", "block", "catchblock", "finallyblock"},
+        -- `in <scope> do ... end`: publishes the current state (Wave 0B)
+        StatPublish     = {"loc", "scope", "block"},
+        -- `in <token> do ... catch ... [else ...] end` in a foreign function;
+        -- `body` is the protected `StatTry` of the `do` and `catch` blocks
+        StatAdopt       = {"loc", "scope", "body", "elseblock"},
+        -- checker-created publish/retract step of a `StatPublish`
+        StatScopeOp     = {"loc", "op", "publish"},
     },
 
     Then = {

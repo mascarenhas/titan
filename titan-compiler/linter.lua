@@ -807,6 +807,26 @@ local HANDLERS = {
         end
     end,
 
+    ["Ast.StatPublish"] = function(w, node)
+        visit(w, node.scope)
+        check_owner_block(w, node.block)
+        visit(w, node.block)
+    end,
+
+    -- The `do` and `catch` bodies of an adopting statement are a function
+    -- frame of their own: an enclosing handler's `error` does not reach them.
+    ["Ast.StatAdopt"] = function(w, node)
+        visit(w, node.scope)
+        local saved = w.catch_error
+        w.catch_error = nil
+        visit(w, node.body)
+        w.catch_error = saved
+        if node.elseblock then
+            check_owner_block(w, node.elseblock)
+            visit(w, node.elseblock)
+        end
+    end,
+
     ["Ast.StatRaise"] = function(w, node)
         visit(w, node.exp)
         visit(w, node.trace)

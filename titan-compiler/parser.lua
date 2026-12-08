@@ -376,6 +376,17 @@ function defs.doblock(pos, block, end_loc)
     return with_end_loc(block, end_loc)
 end
 
+function defs.publishstat(pos, scope, block, end_loc)
+    return with_end_loc(ast.StatPublish(pos, scope, block), end_loc)
+end
+
+-- The `catch` belongs to the adopting statement, so its body is a protected
+-- block built here rather than by the generic `trywrap`.
+function defs.adoptstat(pos, scope, body, catchblock, elseblock, end_loc)
+    local protected = ast.StatTry(body.loc, body, catchblock, nil)
+    return with_end_loc(ast.StatAdopt(pos, scope, protected, elseblock), end_loc)
+end
+
 function defs.forstat(pos, decl, rest)
     return rest(pos, decl)
 end
@@ -1268,7 +1279,7 @@ local grammar_source = [[
     simpleblock <- (P ((fresh (&statementstart statement^Statement)*
                       (&RETURN returnstat^ExpReturn)?) ~> append)) -> simpleblock
     statementstart <- SEMICOLON / DO / BREAK / RAISE / DEFER / WHILE / REPEAT
-                    / IF / CASE / FOR / LOCAL / CONST / expstart
+                    / IF / CASE / FOR / IN / LOCAL / CONST / expstart
     statement <- SEMICOLON / &DO doblock^EndBlock
                 / (P BREAK) -> StatBreak
                 / (P RAISE ((&expstart exp^ExpSimpleExp
@@ -1281,6 +1292,7 @@ local grammar_source = [[
                 / (P IF exp^ExpIf THEN^ThenIf block^Statement elseifstats^ExpElseIf
                    ((ELSE block^Statement)? -> opt) P END^EndIf) -> ifstat
                 / &CASE casestat^ExpCase / &FOR forstat^DeclFor
+                / &IN publishstat^ExpScope
                 / (P LOCAL? CONST decllist^DeclLocal ASSIGN^AssignLocal
                    explist^ExpLocal) -> constlocalvardecl
                 / (P LOCAL decllist^DeclLocal
@@ -1292,6 +1304,9 @@ local grammar_source = [[
                              ASSIGN^AssignAssign explist^ExpAssign) -> assignment_tail)
                           / ('' -> tofalse))) -> statement_candidate
     doblock <- (P DO block^Statement P END^EndBlock) -> doblock
+    -- `in <scope> do ... end` publishes the current Lua state (Wave 0B).
+    publishstat <- (P IN exp^ExpScope DO^DoScope block^Statement
+                    (&ELSE %{PublishElse})? P END^EndScope) -> publishstat
     elseifstats <- (fresh (&ELSEIF elseifstat^ExpElseIf)*) ~> append
     elseifstat <- (P ELSEIF exp^ExpElseIf THEN^ThenElseIf block^Statement) -> Then
     casestat <- (P CASE exp^ExpCase ((fresh (&WHEN casearm^NameCaseVariant)*) ~> append)
@@ -1403,7 +1418,7 @@ local grammar_source = [[
                   (&RETURN freturnstat^ExpReturn)?) ~> append)
                (&CATCH %{ForeignCatch})?) -> simpleblock
     fstatementstart <- SEMICOLON / DO / BREAK / RAISE / DEFER / WHILE / REPEAT
-                     / IF / CASE / FOR / LOCAL / CONST / expstart
+                     / IF / CASE / FOR / IN / LOCAL / CONST / expstart
     fstatement <- SEMICOLON / &DO fdoblock^EndBlock
                 / (P BREAK) -> StatBreak
                 / &RAISE %{ForeignRaise} / &DEFER %{ForeignDefer}
@@ -1413,6 +1428,7 @@ local grammar_source = [[
                 / (P IF fexp^ExpIf THEN^ThenIf fblock^Statement felseifstats^ExpElseIf
                    ((ELSE fblock^Statement)? -> opt) P END^EndIf) -> ifstat
                 / &(FOR NAME (COMMA / IN)) %{ForeignForIn} / &FOR fforstat^DeclFor
+                / &IN adoptstat^ExpScope
                 / (P LOCAL? CONST fdecllist^DeclLocal ASSIGN^AssignLocal
                    fexplist^ExpLocal) -> constlocalvardecl
                 / (P LOCAL fdecllist^DeclLocal
@@ -1424,6 +1440,11 @@ local grammar_source = [[
                               ASSIGN^AssignAssign fexplist^ExpAssign) -> assignment_tail)
                            / ('' -> tofalse))) -> statement_candidate
     fdoblock <- (P DO fblock^Statement P END^EndBlock) -> doblock
+    -- `in <token> do ... catch ... [else ...] end` adopts a published state:
+    -- the `do` and `catch` bodies are ordinary Titan code, `else` is raw C.
+    adoptstat <- (P IN fexp^ExpScope DO^DoScope simpleblock^Statement
+                  (CATCH / %{AdoptCatch}) simpleblock^CatchBlock
+                  ((ELSE fblock^Statement)? -> opt) P END^EndScope) -> adoptstat
     felseifstats <- (fresh (&ELSEIF felseifstat^ExpElseIf)*) ~> append
     felseifstat <- (P ELSEIF fexp^ExpElseIf THEN^ThenElseIf fblock^Statement) -> Then
     fforstat <- (P FOR fdecl^DeclFor (&(COMMA / IN) %{ForeignForIn})?

@@ -1067,6 +1067,73 @@ end
         assert_expression_syntax_error("foreign int", "ForeignTypeMember")
     end)
 
+    it("parses publishing and adopting state scope statements", function()
+        assert_statements_ast([[
+            in scope do
+                f()
+            end
+            in self.scope do g() catch h(error) end
+        ]], {
+            { _tag = "Ast.StatPublish",
+              scope = { _tag = "Ast.ExpVar", var = { name = "scope" } },
+              block = { _tag = "Ast.StatBlock",
+                        stats = { { _tag = "Ast.StatCall" } } } },
+            { _tag = "Ast.StatPublish",
+              scope = { _tag = "Ast.ExpVar", var = { _tag = "Ast.VarDot", name = "scope" } },
+              block = { _tag = "Ast.StatTry" } },
+        })
+        local program = assert_parses_successfuly([[
+            local foreign function callback(user: *void)
+                local cookie = user as *cookie_t
+                local seen: int = 0
+                in cookie.owner_token[0] do
+                    local x = run(1)
+                    in inner do nested() end
+                    seen = 1
+                    defer done()
+                catch
+                    report(error, traceback)
+                else
+                    seen = -1
+                    return
+                end
+                in cookie.token do work() catch end
+                note(seen)
+            end
+        ]])
+        local stats = program[1].block.stats
+        local adopt = stats[3]
+        assert.equal("Ast.StatAdopt", adopt._tag)
+        assert.equal("Ast.ExpVar", adopt.scope._tag)
+        assert.equal("Ast.StatTry", adopt.body._tag)
+        assert.equal("Ast.StatBlock", adopt.body.block._tag)
+        assert.equal("Ast.StatPublish", adopt.body.block.stats[2]._tag)
+        assert.equal("Ast.StatBlock", adopt.body.catchblock._tag)
+        assert.equal("Ast.StatReturn", adopt.elseblock.stats[2]._tag)
+        assert.truthy(adopt._end_loc)
+        assert.equal("Ast.StatAdopt", stats[4]._tag)
+        assert.is_nil(stats[4].elseblock)
+        -- `for ... in` still reads as a loop, and `in` names a member.
+        assert_statements_ast("for k in pairs(t) do end local y = t.x", {
+            { _tag = "Ast.StatForIn" }, { _tag = "Ast.StatDecl" },
+        })
+
+        assert_statements_syntax_error("in do end", "ExpScope")
+        assert_statements_syntax_error("in scope f() end", "DoScope")
+        assert_statements_syntax_error("in scope do f() until x", "EndScope")
+        assert_statements_syntax_error("in scope do f() else g() end", "PublishElse")
+        assert_program_syntax_error([[
+            local foreign function cb(token: titan_scope_token)
+                in token do work() end
+            end
+        ]], "AdoptCatch")
+        assert_program_syntax_error([[
+            local foreign function cb(token: titan_scope_token)
+                in token do work() catch report() else ok() catch again() end
+            end
+        ]], "ForeignCatch")
+    end)
+
     it("parses C struct literals with named fields", function()
         assert_expression_ast("foreign Point { x = 1, y = f(2); }", {
             _tag = "Ast.ExpForeignLiteral",

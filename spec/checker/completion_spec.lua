@@ -262,6 +262,21 @@ describe('completion analysis',function()
         assert.equal('foreign',p.kind)
         p=assert(prepare('foreign function f() repeat until 1 end function g(r:value) local x=r:@ end'))
         assert.equal('colon',p.kind)
+        -- The do and catch bodies of a state-adopting `in` are ordinary
+        -- code; its else block is raw C again, as is the code after it.
+        local adopt='local foreign function cb(t:titan_scope_token) for k in pairs(m) do end in t do '
+        for _,source in ipairs({adopt..'local x:unsigned in@ catch end end',
+            adopt..'f() catch local y:unsigned in@ end end'}) do
+            p=assert(prepare(source))
+            assert.equal('lexical',p.kind,source)
+        end
+        for _,source in ipairs({adopt..'f() catch g() else local x:unsigned in@ end end',
+            adopt..'f() catch g() end local x:unsigned in@ end',
+            adopt..'in inner do if a then b() else c() end local x:unsigned in@ catch end end'}) do
+            p=assert(prepare(source))
+            local expected=source:find('in inner',1,true) and 'lexical' or 'foreign'
+            assert.equal(expected,p.kind,source)
+        end
         -- A reserved word written as a name is not a keyword: a named
         -- argument, the declared function, a C type.
         for _,source in ipairs({
