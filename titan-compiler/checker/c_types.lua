@@ -1031,6 +1031,120 @@ function active_field_macro(name, st)
     return macro
 end
 
+---------------------------------------------------------------------------
+-- State scope builtins (work order W2 for slice S)
+---------------------------------------------------------------------------
+
+-- `titan_scope` is storage for one publication at a time: it exists as an
+-- automatic local or a record's native field, initialized from
+-- `foreign titan_scope.new()`, and is never copied. `titan_scope_token` is
+-- an ordinary copyable value.
+local function scope_kind(typ)
+    local resolved = typ and c_resolve(typ)
+    return resolved and resolved._tag == "Type.CStruct"
+        and resolved.opaque_builtin or nil
+end
+
+local function is_scope_allocation(exp)
+    while exp and (exp._tag == "Ast.ExpAdjust"
+                   or (exp._tag == "Ast.ExpCast" and exp._implicit_coercion)) do
+        exp = exp.exp
+    end
+    return exp ~= nil and exp._tag == "Ast.ExpCall"
+        and exp.exp and exp.exp.var and exp.exp.var._decl
+        and exp.exp.var._decl._tag == "Checker.CPseudoNew"
+end
+
+-- Reject a by-value copy of a `titan_scope` into a sink of that type: a
+-- declaration, an assignment, an argument, a return or a field store.
+-- Only a fresh `foreign titan_scope.new()` initializes one.
+function checker._reject_scope_copy(source, target, errors, use)
+    if scope_kind(target) ~= "storage" or is_scope_allocation(source)
+       or not source._type or source._type._tag == "Type.Invalid" then
+        return false
+    end
+    -- A synthesized record constructor stores its parameters into its
+    -- fields; its callers' arguments are the checked sinks.
+    local frame = func_stack[#func_stack]
+    if frame and frame.node and frame.node._record_constructor then
+        return false
+    end
+    checker.typeerror(errors, source.loc,
+        "a 'titan_scope' is storage for one publication and cannot be copied%s; "
+        .. "use it in place, or pass its '.token'",
+        use and (" in " .. use) or "")
+    return true
+end
+
+-- The declaration at the root of a place: through member, element and
+-- (with `through_pointers`) pointer dereference steps.
+local function place_root_decl(exp, through_pointers)
+    while exp do
+        local tag = exp._tag
+        if tag == "Ast.ExpVar" or tag == "Ast.ExpAdjust" then
+            exp = exp.var or exp.exp
+        elseif tag == "Ast.ExpCast" and exp._implicit_coercion then
+            exp = exp.exp
+        elseif tag == "Ast.VarName" then
+            return exp._decl
+        elseif tag == "Ast.VarDot" then
+            if not through_pointers and not types.is_c_aggregate(exp.exp._type) then
+                return nil
+            end
+            exp = exp.exp
+        elseif tag == "Ast.VarBracket" then
+            if not through_pointers and not types.is_c_array(exp.exp1._type) then
+                return nil
+            end
+            exp = exp.exp1
+        else
+            return nil
+        end
+    end
+end
+
+local function foreign_frame_decl(decl)
+    return decl and decl._tag == "Ast.Decl" and decl._funcdepth
+        and decl._funcdepth < #func_stack
+        and func_stack[decl._funcdepth].foreign and true or false
+end
+
+local function coercion_op(adjustment)
+    if not adjustment then return nil end
+    local coercion = adjustment.kind == "direct_coercion"
+        and adjustment.coercion or adjustment
+    return coercion.kind == "coercion" and coercion.op or nil
+end
+
+-- Rule A6 of a state-adopting block (work order W2): storage that only the
+-- block's frame keeps alive (a Titan string, an owned C value, the address
+-- of an automatic C object of the block) cannot leave it implicitly through
+-- a `return` of the block or a store into a C place of the enclosing foreign
+-- function. A written cast remains the explicit escape.
+function checker._adopt_escape(source, target, adjustment, errors, use, sink)
+    local frame = func_stack[#func_stack]
+    if not (frame and frame.adopt) or not adjustment then return false end
+    local escapes = use == "return"
+        or (sink and sink._tag ~= "Type.CField"
+            and foreign_frame_decl(place_root_decl(sink, true)))
+    if not escapes then return false end
+    local op = coercion_op(adjustment)
+    local borrowed = op == "string_to_c_pointer" or decays_c_owner(adjustment)
+    if not borrowed and (op == "c_address" or op == "mutable_c_address"
+                         or op == "c_pointer" or op == "c_object_to_void_pointer") then
+        local decl = place_root_decl(source, false)
+        borrowed = decl and decl._tag == "Ast.Decl"
+            and decl._funcdepth == #func_stack
+            and types.is_c_aggregate(decl._type)
+    end
+    if not borrowed then return false end
+    checker.typeerror(errors, source.loc,
+        "'%s' is kept alive only inside the 'in' block and cannot be stored in "
+        .. "or returned to the foreign function; write a cast if the storage "
+        .. "outlives the block", checker._c_rvalue_spelling(source))
+    return true
+end
+
 function c_field_decl(typ, name, st)
     typ = c_resolve(typ)
     if typ._tag == "Type.CPointer" then
@@ -1039,6 +1153,18 @@ function c_field_decl(typ, name, st)
         typ = c_resolve(typ.pointee)
     end
     if typ._tag == "Type.CStruct" or typ._tag == "Type.CUnion" then
+        -- A state scope names exactly one read-only member, its current
+        -- token; a token names none.
+        if typ.opaque_builtin then
+            if typ.opaque_builtin == "storage" and name == "token" then
+                return types.CField(typ, "token",
+                    foreigntypes.surface_primitive(nil, "titan_scope_token"),
+                    nil, false)
+            end
+            return nil, string.format(
+                "C type '%s' has no member '%s' visible to Titan",
+                types.tostring(typ), name)
+        end
         -- A source-imported C type keeps its producer-owned descriptor, while
         -- this translation unit may complete the same file-scope tag in a
         -- later direct header. C has one file-scope tag namespace, so field
@@ -1186,6 +1312,13 @@ function const_inline_c_storage_decl(exp)
 end
 
 function check_c_assignment_storage(var, errors)
+    if var._tag == "Ast.VarDot" and var._decl and var._decl._tag == "Type.CField"
+       and scope_kind(var._decl.owner) == "storage" then
+        checker.typeerror(errors, var.loc,
+            "the 'token' of a 'titan_scope' is read-only; publish the scope "
+            .. "with 'in <scope> do ... end'")
+        return
+    end
     local base
     if var._tag == "Ast.VarDot" and var._decl
        and var._decl._tag == "Type.CField" then
@@ -1471,7 +1604,13 @@ end
 -- the types are equal; elsewhere a proof matters only where the ordinary
 -- rules would reject the pair. A fitting proof converts with the explicit C
 -- numeric conversion, which needs no run-time check; a misfit is an error.
-function checker._c_constant_sink(source, target, errors, use, field, st)
+function checker._c_constant_sink(source, target, errors, use, sink, st)
+    -- `sink` is the stored C field itself (a struct literal field) or the
+    -- assignment's target variable.
+    local field = sink
+    if sink and sink._tag ~= "Type.CField" then
+        field = sink._decl and sink._decl._tag == "Type.CField" and sink._decl or nil
+    end
     local resolved = c_resolve(target)
     if not resolved or resolved._tag ~= "Type.CInteger"
        or not source._type or c_resolve(source._type)._tag ~= "Type.CInteger" then

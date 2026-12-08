@@ -943,7 +943,8 @@ function is_temporary_c_owner(exp)
 end
 
 -- Implementation notes: doc/implementation/checker.md#trycoerce-tryforce-trytostr
--- `sink` is the C field of a member store, when the sink is one.
+-- `sink` is the stored C field of a struct literal, or the target variable
+-- of an assignment.
 -- `allow_temporary_c_owner` marks a sink that does not outlive the
 -- expression (a call argument, an equality operand): only there may a
 -- temporary owned C value decay to a borrowed pointer.
@@ -961,6 +962,10 @@ function trycoerce(source, target, errors, use,
        and checker._reject_c_rvalue_address(source, target, errors, use) then
         return failed_c_adjustment(source, target), nil, true
     end
+    if errors and first_decision
+       and checker._reject_scope_copy(source, target, errors, use) then
+        return failed_c_adjustment(source, target), nil, true
+    end
     if errors and first_decision then
         local adjusted, decision, failed = checker._c_constant_sink(
             source, target, errors, use, sink, active_check_state)
@@ -969,10 +974,7 @@ function trycoerce(source, target, errors, use,
     if is_mutable_c_address_source(source)
        and types.c_mutable_address_coerceable(source._type, target)
        and not types.c_address_coerceable(source._type, target) then
-        mark_mutable_c_address_source(source)
-        local n = ast.ExpCast(source.loc, source, target, nil)
-        n._implicit_coercion = true
-        n._adjustment = {
+        local adjustment = {
             kind = "direct_coercion",
             source = source._type,
             target = target,
@@ -983,6 +985,14 @@ function trycoerce(source, target, errors, use,
                 target = target,
             },
         }
+        if errors and first_decision and checker._adopt_escape(
+                source, target, adjustment, errors, use, sink) then
+            return failed_c_adjustment(source, target), nil, true
+        end
+        mark_mutable_c_address_source(source)
+        local n = ast.ExpCast(source.loc, source, target, nil)
+        n._implicit_coercion = true
+        n._adjustment = adjustment
         n._type = target
         return n, n._adjustment
     end
@@ -1011,6 +1021,10 @@ function trycoerce(source, target, errors, use,
     else
         adjustment = maybe3.get_checked(prepared, "precomputed adjustment")
         interface_conversion = adjustment and adjustment.interface_conversion
+    end
+    if errors and adjustment and prepared.tag == "unknown"
+       and checker._adopt_escape(source, target, adjustment, errors, use, sink) then
+        return failed_c_adjustment(source, target), nil, true
     end
     if errors and adjustment and prepared.tag == "unknown" and not allow_temporary_c_owner
        and decays_c_owner(adjustment) and is_temporary_c_owner(source) then

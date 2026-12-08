@@ -735,6 +735,18 @@ function types.is_exportable_c_type_graph(root)
         elseif tag == "Type.CStruct" or tag == "Type.CUnion" then
             if types.is_c_lua_state(typ) then
                 ok = position == "pointee"
+            elseif typ.opaque_builtin then
+                -- The state-scope builtins are compiler-provided like
+                -- lua_State; every importer resolves them by name. A token
+                -- is a by-value type, a scope only ever sits behind a
+                -- pointer.
+                ok = tag == "Type.CStruct" and typ.complete == true
+                    and type(typ.fields) == "table" and #typ.fields == 0
+                    and ((typ.opaque_builtin == "value"
+                          and typ.tagname == "titan_scope_token")
+                         or (typ.opaque_builtin == "storage"
+                             and typ.tagname == "titan_scope"
+                             and position == "pointee"))
             else
                 local origin = types.c_declaration_origin(typ)
                 ok = type(origin) == "string" and origin ~= ""

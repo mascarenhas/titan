@@ -80,6 +80,13 @@ checkvar = util.make_visitor({
             -- captured by every intervening lambda, INCLUSIVE of the current
             -- (innermost) one.
             if decl._tag == "Ast.Decl" and decl._funcdepth
+               and decl._funcdepth < #func_stack
+               and func_stack[decl._funcdepth].foreign then
+                -- A C parameter or local of a foreign function is visible
+                -- only to the bodies of its state-adopting statements, which
+                -- reach it through a pointer, never to a closure (slice S).
+                checker._adopt_capture(decl, node, errors)
+            elseif decl._tag == "Ast.Decl" and decl._funcdepth
                and decl._funcdepth < #func_stack then
                 if types.is_c_aggregate(decl._type) then
                     checker.typeerror(errors, node.loc,

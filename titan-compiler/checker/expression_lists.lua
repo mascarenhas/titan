@@ -109,7 +109,13 @@ end
 function coerce_demanded_value(exp, target, term, errors, sink,
                                allow_temporary_c_owner)
     target = expected_type(target)
-    if not target then return exp end
+    if not target then
+        -- An inferred slot (an unannotated local, say) still takes a copy.
+        if errors and exp._type then
+            checker._reject_scope_copy(exp, exp._type, errors, term)
+        end
+        return exp
+    end
     local source = exp
     exp = coerce_and_check(exp, target, term, errors, exp.loc, nil, sink,
         allow_temporary_c_owner)
