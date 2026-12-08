@@ -137,6 +137,43 @@ TITAN
     titan-uninstall titan-source-addon 0.1.0-1
     [[ ! -e $lib/addon && ! -e $sdk/lib/titan/.module-rocks ]]
 )
+
+# A browser module rock (dist/browser/) publishes into lib/titan-browser/0.6,
+# is imported under --target browser with no flags, and uninstalls cleanly.
+# It needs the browser SDK in the isolated tree (`make browser-sdk` there).
+browser=$sdk/lib/titan-browser/0.6
+if [[ -f $browser/analysis-target ]]; then
+    mkdir -p "$workspace/browser-author/src" "$workspace/browser-consumer"
+    printf 'function answer(): integer\n    return 42\nend\n' > "$workspace/browser-author/src/webcui.titan"
+    printf 'export const host = 1;\n' > "$workspace/browser-author/host.mjs"
+    cat > "$workspace/browser-author/titan-webcui-0.1.0-1.rockspec" <<'ROCKSPEC'
+rockspec_format = "3.0"
+package = "titan-webcui"
+version = "0.1.0-1"
+source = { url = "file:///unused-by-make" }
+description = { license = "MIT" }
+dependencies = { "titan == 0.6.4-1" }
+hooks = { post_install = '"$(SCRIPTS_DIR)/titan-install" --path "$(PREFIX)"' }
+build = {
+    type = "command",
+    build_command = 'titanc -q --target browser --tree src --output build webcui',
+    install_command = 'mkdir -p dist/browser/webcui && cp build/webcui.a dist/browser/ && cp host.mjs dist/browser/webcui/',
+    copy_directories = { "dist" },
+}
+ROCKSPEC
+    (cd "$workspace/browser-author" && lr make --deps-mode=none)
+    [[ -f $browser/webcui.a && -f $browser/webcui/host.mjs ]]
+    grep -Fx 'lib/titan-browser/0.6/webcui.a' "$sdk/lib/titan/.module-rocks/titan-webcui.paths"
+    (
+        cd "$workspace/browser-consumer"
+        printf 'local webcui = import "webcui"\nfunction main(args: {string}): integer\n    return webcui.answer() - 42\nend\n' > app.titan
+        titanc -q --target browser --output web app
+        "${TITAN_NODE:-node}" "$browser/titan-browser-run.mjs" --engine node web/app.mjs
+        titan-uninstall titan-webcui
+    )
+    [[ ! -e $browser/webcui.a && ! -e $browser/webcui && ! -e $sdk/lib/titan/.module-rocks && -f $browser/titan.a ]]
+    printf '%s\n' 'PASS: browser module rock'
+fi
 "${hash[@]}" "$sdk/include/titan.h" "$sdk/include/test-unrelated.h" "$lib/titan.so" \
     "$lib/titan.a" "$lib/libtitan.a" "$lib/test-unrelated.txt" > "$workspace/sdk.after"
 cmp "$workspace/sdk.before" "$workspace/sdk.after"
