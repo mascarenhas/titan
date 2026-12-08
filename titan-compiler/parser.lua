@@ -384,6 +384,7 @@ end
 -- block built here rather than by the generic `trywrap`.
 function defs.adoptstat(pos, scope, body, catchblock, elseblock, end_loc)
     local protected = ast.StatTry(body.loc, body, catchblock, nil)
+    protected._catch_loc = catchblock.loc
     return with_end_loc(ast.StatAdopt(pos, scope, protected, elseblock), end_loc)
 end
 
