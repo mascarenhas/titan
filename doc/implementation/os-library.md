@@ -521,14 +521,15 @@ merged endpoint only when no retained slot still refers to it.
 `FileStdio:pump_writes` (`titan/os/stdio.native.titan`) submits queued and
 partial `uv.fs_write` requests after `start_file_write`'s initial registration
 window (`uv.set_accepting`) has already returned. Each physical submission in
-`pump_writes` therefore binds its exact waiter via
-`uv.swap_accepting(entry.completion, entry.number)` and restores the previous
-accepting pair in `defer`. If a `complete_write` callback is consumed without
-finishing delivery (entering `titan.uv`'s
-[fault queue](libuv-runtime.md#consumed-completions-and-the-fault-queue)), the
-binding settles `entry` via `Completion:native_undelivered` while clearing
-`self.writing` so the FIFO write queue does not stall permanently behind a
-faulted write.
+`pump_writes` therefore binds `self.settlement` under a monotonic
+`active_submission` id via `uv.swap_accepting` and restores the previous
+accepting pair in `defer`. Entries retired from the active FIFO whose Task
+settlement has not finished remain rooted in `FileStdio`'s preallocated
+`retired_head` / `retired_tail` list (`push_retired`), so `FileStdio:native_undelivered`
+and `pump_writes` remain idempotent across mid-disposition faults while
+clearing `self.writing` and preventing the FIFO write queue from stalling
+behind an undelivered write (see
+[Consumed completions and the fault queue](libuv-runtime.md#consumed-completions-and-the-fault-queue)).
 
 ## Spawn transaction and exit delivery
 

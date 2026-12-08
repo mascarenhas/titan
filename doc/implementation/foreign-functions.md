@@ -570,21 +570,28 @@ light-userdata key `TITAN_SCOPE_DOMAIN_KEY` (`0x5d2f8c1b93e4a7d6`), so every
 provider image in the same `lua_State` shares one domain with zero implicit
 import of `titan.coroutine`:
 
-* **Fixed pools:** Each domain owns `TITAN_SCOPE_RECORDS = 64` publication
-  slots and a pool of `TITAN_SCOPE_MAX_DEPTH = 16` callback threads (`cb`), all
-  rooted in the domain's user values (`TITAN_SCOPE_UV_GUARD`,
-  `TITAN_SCOPE_UV_KEY`, `TITAN_SCOPE_UV_CALLBACK`, `TITAN_SCOPE_UV_RECORD`).
-  Nothing in the domain or TLS ever points into C-stack memory.
+* **Fixed pools and reentrant-safe domain claiming:** Each domain owns
+  `TITAN_SCOPE_RECORDS = 64` publication slots and a pool of
+  `TITAN_SCOPE_MAX_DEPTH = 16` callback threads (`cb`), all rooted in the
+  domain's user values (`TITAN_SCOPE_UV_GUARD`, `TITAN_SCOPE_UV_KEY`,
+  `TITAN_SCOPE_UV_HOOKKEY` caching `"_HOOKKEY"`, `TITAN_SCOPE_UV_CALLBACK`, and
+  `TITAN_SCOPE_UV_RECORD`). During domain creation, `titan_scope_domain_open`
+  marks the canonical registry instance with `claimed = 1` and re-checks
+  `titan_scope_domain_peek(L)` after callful setup so a reentrant finalizer
+  that already opened the domain is never overwritten. Nothing in the domain or
+  TLS ever points into C-stack memory.
 * **CSPRNG `domain_id` and by-value `owner` check:** `titan_entropy64` seeds a
   64-bit `domain_id` from OS entropy (`getentropy` / `rand_s`). Every module
   using scopes defines a 1-byte `_Thread_local` anchor (`_scope_anchor`), and
   its address is stamped into `tok.owner` on publish. `titan_adopt_enter` checks
-  `tok.scope != 0 && tok.owner == &<M>_scope_anchor` **by value before**
-  dereferencing `tok.scope` or reading any shared field, so cross-thread
-  delivery fails closed with zero data race. Validation builds additionally
-  maintain a spin-locked ring (`titan_scope_dead`, 64 entries) of known-collected
-  domain address ranges (`TITAN_SCOPE_CHECK_DOMAINS`) to catch post-`lua_close`
-  token misuse.
+  `tok.scope != 0 && tok.owner == &<M>_scope_anchor && tok.publication_id != 0`
+  **by value before** dereferencing `tok.scope` or reading any shared field, so
+  cross-thread delivery fails closed with zero data race. Validation builds
+  additionally maintain a spin-locked 64-entry per-image ring
+  (`titan_scope_dead`, `TITAN_SCOPE_CHECK_DOMAINS`) of known-collected domain
+  address ranges as a best-effort validation diagnostic for post-`lua_close`
+  token misuse (it is per-image and bounded to 64 entries, not a global
+  stale-state detector across images or after >64 evictions).
 * **TBC + marker liveness via `savestack`/`restorestack`:** Publishing reserves
   two adjacent stack slots `g` and `g + 1` in the publishing frame, storing
   `savestack(L, g)` (a byte offset) in `r->slot_rel`, placing the domain's
@@ -596,15 +603,27 @@ import of `titan.coroutine`:
   `__close` marks the record dead), or thread reset—retires the publication.
   Nested same-module publications each hold their own slot and remain
   independently adoptable while live.
-* **Pooled non-yieldable callback threads (`cb`):** Each `cb` is constructed
-  directly with plain `lua_newthread(L)` (not `titan_newthread`, which pushes
-  an error handler and would violate the idle invariant `cb->top.p == cb->stack.p + 1`,
-  `cb->errfunc == 0`, `cb->ci == &cb->base_ci`, `cb->errorJmp == NULL`). Publish
-  keeps `TITAN_SCOPE_RESERVE = 4 * LUA_MINSTACK` free slots ready on the next
-  `cb`. Preflight reserves a `CallInfo` with non-raising `luaE_extendCI(cb, 0)`
-  so OOM raises cleanly on the publishing `L` rather than panicking on an idle
-  `cb`. The `cb` C-call reset state is saved in a local outside `setjmp` so
-  reaping a record cannot corrupt abort recovery.
+* **Pre-allocated pooled callback threads (`cb`), C-call budget, and hook
+  isolation:** Each `cb` is constructed directly with plain `lua_newthread(L)`
+  (not `titan_newthread`, which pushes an error handler and would violate the
+  idle invariant `cb->top.p == cb->stack.p + 1`, `cb->errfunc == 0`,
+  `cb->ci == &cb->base_ci`, `cb->errorJmp == NULL`). During Phase 1 of
+  `titan_scope_publish`, the domain pre-allocates the full `cb` pool up through
+  `TITAN_SCOPE_MAX_DEPTH` (`cb_prepared`) and reserves each thread's `CallInfo`
+  via non-raising `luaE_extendCI(cb, 0)` (raising OOM on the publishing `L`),
+  then reserves `TITAN_SCOPE_RESERVE = 4 * LUA_MINSTACK` free slots on the
+  active `cb` in Phase 2. Consequently, `titan_adopt_enter` **never** allocates
+  or triggers GC on the blocked publishing thread `r->L`. `titan_adopt_enter`
+  checks the C-call budget (`LUAI_MAXCCALLS`) against the maximum of
+  `getCcalls(r->L)` and any active outer `cb` thread (`d->callback[d->adopt_depth - 1].thread`)
+  so nested adoptions across intervening Lua/C frames cannot bypass the limit.
+  The `cb` C-call reset state is saved in a local outside `setjmp` so reaping a
+  record cannot corrupt abort recovery. For hooks, C-only hooks on `r->L` may
+  be inherited while Lua `debug.sethook` closures stay isolated:
+  `titan_thread_has_lua_hook` inspects `_HOOKKEY` (`TITAN_SCOPE_UV_HOOKKEY`)
+  without allocating, and `titan_clear_thread_lua_hook` clears any residual Lua
+  hook entry on `cb` with `luaH_pset(..., nil)` (overwriting only an existing
+  slot, never allocating).
 * **No-yield guard (`TITAN_SWITCH_CAP_NO_YIELD_V1`):** `titan_adopt_enter`
   increments the domain's active adoption depth (making `titan_no_switch`
   nonzero so `titan.coroutine` refuses `yield`/`resume`/`error`/`transfer` and
@@ -615,13 +634,19 @@ import of `titan.coroutine`:
 
 ### Checker and coder lowering
 
-* **Publication (`StatPublish`):** `checker/statements.lua` wraps the published
-  block in a synthesized `StatTry` whose `finallyblock` holds
-  `Ast.StatScopeOp("retract", publish)`. `coder._codepublish`
-  (`coder/statements.lua`) reserves slots `g` and `g + 1` before lowering the
-  block, calls `titan_scope_publish`, snapshots `const titan_scope_token _scope_tok_<id>`
-  immediately after publish (keeping it determinate across any `longjmp`), and
-  retracts with `titan_scope_retract(L, _scope_tok_<id>)` in the `finally`.
+* **Publication (`StatPublish`):** `checker/statements.lua` restricts
+  `in <scope>` to a live, mutable `Ast.ExpVar` naming either a mutable
+  `titan_scope` local (`Type.CStruct`), an `owned *titan_scope` local/field
+  (`Type.COwned`), or an embedded record field (`_nominal_storage.kind == "fixed_aggregate"`),
+  rejecting raw `foreign *titan_scope` pointers, `const` storage, and
+  temporaries. It wraps the published block in a synthesized `StatTry` whose
+  `finallyblock` holds `Ast.StatScopeOp("retract", publish)`.
+  `coder._codepublish` (`coder/statements.lua`) reserves slots `g` and `g + 1`
+  before lowering the block, calls `titan_scope_publish`, snapshots
+  `const titan_scope_token _scope_tok_<id>` immediately after publish (keeping
+  it determinate across any `longjmp`), and retracts with
+  `titan_scope_retract(L, _scope_<id>, _scope_tok_<id>)` in the `finally`,
+  which also zeroes `place->token` when `place` still holds that publication.
 * **Adoption (`StatAdopt`):** `checker/declarations.lua` checks the `do` and
   `catch` bodies as a nested ordinary Titan function (`node._helper`) whose
   return type matches the enclosing `foreign function`, records outer C locals
@@ -647,7 +672,7 @@ aggregates) can be initialized in C (`T r = expr;`) but cannot be assigned
 after declaration (`r = expr;`). To support returning such values through
 pending `defer` cleanups, `in <scope>` retractions, and adopted blocks (as well
 as initializing aggregate temporaries and locals cleanly), the coder enforces
-two rules:
+four rules:
 
 * Aggregate locals (`coder._codeinitializeddecl`), struct-literal temporaries
   (`coder/c_literals.lua`), and raw-C frozen temporaries (`coder._foreign_freeze`,
@@ -662,6 +687,18 @@ two rules:
   region: if a cleanup raises, it overrides the pending return and lands in the
   next outer installed boundary, whose own `finally` then runs once through
   ordinary recovery.
+* Immediate anonymous functions whose result is an unassignable C aggregate
+  (`node.exp._unassignable_result`) decline inlining in
+  `coder._immediate_function` (`coder/flow.lua`) and route through an ordinary
+  value call, because inlined returns write into a pending destination by
+  assignment.
+* Plural fixed out-parameters (`i >= 2` in `lower_call`) and `codevaluecall`
+  (`coder/calls.lua`, taking the inline path and skipping `vcslow` whenever a
+  visible result is unassignable) allocate uninitialized C99 raw-storage union
+  boxes (`union { T val; unsigned char raw[sizeof(T)]; }` via
+  `coder._new_unassignable_tmp`) and transfer values with `memcpy`
+  (`coder._copy_unassignable`, `coder._write_outparam`), avoiding both C99
+  assignment errors and `const`-member undefined behavior.
 
 ## Standard-library foreign callbacks
 

@@ -160,7 +160,7 @@ Two built-in opaque C types (requiring no `foreign import` in Titan, and also de
 
 ### Publishing a state scope (`in <scope> do ... end`)
 
-In ordinary Titan code, `in <scope> do ... end` publishes the current Lua state through `scope` (a `foreign titan_scope` lvalue, `foreign *titan_scope`, or `owned *titan_scope`) for the dynamic extent of the block, and retracts it on every exit—including `return`, `break`, and `raise`:
+In ordinary Titan code, `in <scope> do ... end` publishes the current Lua state through `scope`—which must name a mutable `titan_scope` local, an `owned *titan_scope` variable/field, or an embedded record field (raw `foreign *titan_scope` pointers, `const` storage, and temporaries are rejected)—for the dynamic extent of the block, and retracts it (clearing `scope.token` if it still holds that publication) on every exit, including `return`, `break`, and `raise`:
 
 ```text
 local scope = foreign titan_scope.new()
@@ -241,4 +241,4 @@ end
 
 Here `compare_desc` stays `local` and purely C, while `sort_descending` owns the GC-managed `owned int[]` scratch buffer, validates integer conversions at the Titan/C boundary, and returns an ordinary Titan `{integer}` Array.
 
-When a C callback must invoke Titan code synchronously on the same thread, use a [state scope](#state-scopes-and-synchronous-callbacks) (`titan_scope` / `in <token> do ... end`), which is the same mechanism used by Titan's own native `titan.uv` and `titan.http` callback bindings. On the browser target, host-driven JS callbacks also support `browser.pin` and `titan_browser_call_sync` ([Chapter 18](browser-target.md#synchronous-c-callbacks)). Do not call arbitrary Lua API functions from an unmanaged C thread.
+When a C callback must invoke Titan code synchronously on the same thread, use a [state scope](#state-scopes-and-synchronous-callbacks) (`titan_scope` / `in <token> do ... end`), which is the same mechanism used by Titan's own native `titan.uv` (including inline Windows TTY producers such as `tty_set_mode` and `read_start`) and `titan.http` callback bindings. On the browser target, host-driven JS callbacks also support `browser.pin` and `titan_browser_call_sync` ([Chapter 18](browser-target.md#synchronous-c-callbacks)). Do not call arbitrary Lua API functions from an unmanaged C thread.
