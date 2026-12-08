@@ -3338,6 +3338,7 @@ local portable_c_descriptor_fields = {
         has_fam = true,
         has_const_member = true,
         origin = true,
+        opaque_builtin = true,
     },
     ["Type.CUnion"] = {
         _tag = true, cname = true, tagname = true, typedef = true,
@@ -4310,6 +4311,14 @@ validate_interface_type = function(typ, context, seen)
         end
         local graph = context and context.kind == "c-pointee"
             and types.CPointer(typ, {}) or typ
+        if typ.opaque_builtin then
+            -- The state-scope builtins are compiler-provided and resolved
+            -- by name, like lua_State: no header origin, no fields.
+            if not types.is_exportable_c_type_graph(graph) then
+                return nil, "state-scope builtin is not valid in this position"
+            end
+            return true
+        end
         if not types.is_exportable_c_type_graph(graph)
            or type(typ.origin) ~= "string" or typ.origin == ""
            or (typ.cname ~= nil and typ.cname ~= typ.tagname
