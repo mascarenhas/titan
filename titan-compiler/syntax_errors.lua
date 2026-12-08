@@ -120,7 +120,15 @@ local errors = {
 
    ForeignReturnColon = "Expected ':' before the foreign function result type.",
 
-   ForeignTypeMember = "Expected an allocation or layout operation after the foreign type.",
+   ForeignTypeMember = "Expected '{' or an allocation or layout operation after the foreign type.",
+
+   RCurlyCLiteral = "Expected '}' to close the C struct literal.",
+
+   NameCLiteralField = "Expected a field name in the C struct literal.",
+
+   AssignCLiteralField = "Expected '=' after the C struct literal field name.",
+
+   ExpCLiteralField = "Expected an expression after '=' in the C struct literal.",
 
    AssignField = "Expected '=' after the constructor field key.",
 

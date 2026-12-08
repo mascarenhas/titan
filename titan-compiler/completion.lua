@@ -100,6 +100,32 @@ local function inside_foreign_function(significant)
     return depth ~= nil
 end
 
+-- Whether a name hole after `significant` starts a field of a C struct
+-- literal `foreign Name { ... }`: the previous token is the literal's `{`, or
+-- a field separator at the literal's own nesting level.
+local function c_literal_field_position(significant)
+    local previous = significant[#significant]
+    if not previous or (previous.text ~= '{' and previous.text ~= ','
+                        and previous.text ~= ';') then
+        return false
+    end
+    local depth = 0
+    for index = #significant, 1, -1 do
+        local text = significant[index].text
+        if text == '}' or text == ')' or text == ']' then
+            depth = depth + 1
+        elseif text == '{' or text == '(' or text == '[' then
+            if depth == 0 then
+                local name, keyword = significant[index-1], significant[index-2]
+                return text == '{' and name ~= nil and name.kind == 'ANYNAME'
+                    and keyword ~= nil and keyword.text == 'foreign'
+            end
+            depth = depth - 1
+        end
+    end
+    return false
+end
+
 -- All offsets are zero-based UTF-8 byte boundaries; the host owns UTF-16 conversion.
 -- Multiword C primitive replacement covers the complete written primitive leaf.
 -- Implementation notes: doc/implementation/completion.md#disposable-source-and-coordinates
@@ -189,6 +215,18 @@ function completion.prepare(filename, text, caret)
     -- A structural keyword starting at the caret belongs to the surrounding
     -- syntax. Keep it, with one analysis-only delimiter after the inserted name.
     local inserted=dummy_name..(keyword_boundary and ' ' or '')
+    if kind=='lexical' and c_literal_field_position(significant) then
+        -- A field-name hole: give it a value so the literal parses. Only the
+        -- name is a candidate position.
+        local following
+        for _,token in ipairs(all) do
+            if token.first>=last and token.kind~='SPACE' and token.kind~='COMMENT' then
+                following=token
+                break
+            end
+        end
+        if not following or following.text~='=' then inserted=inserted..' = nil' end
+    end
     local transformed=text:sub(1,first)..inserted..text:sub(last+1)
     local line,col=location.get_line_number(transformed,first+1)
     local prefix=text:sub(first+1,caret)

@@ -1067,6 +1067,57 @@ end
         assert_expression_syntax_error("foreign int", "ForeignTypeMember")
     end)
 
+    it("parses C struct literals with named fields", function()
+        assert_expression_ast("foreign Point { x = 1, y = f(2); }", {
+            _tag = "Ast.ExpForeignLiteral",
+            type = { _tag = "Ast.TypeForeignName", name = "Point" },
+            fields = {
+                { _tag = "Ast.Field", name = "x", exp = { _tag = "Ast.ExpInteger", value = 1 } },
+                { _tag = "Ast.Field", name = "y", exp = { _tag = "Ast.ExpCall" } },
+            },
+        })
+        local empty = assert_expression_ast("foreign Point {}", {
+            _tag = "Ast.ExpForeignLiteral",
+        })
+        assert.same({}, empty.fields)
+        -- Keyword field names, nested literals and a member read of the result.
+        assert_expression_ast("foreign Box { end = foreign Point { x = ...[1] } }.end", {
+            _tag = "Ast.ExpVar",
+            var = {
+                _tag = "Ast.VarDot",
+                name = "end",
+                exp = {
+                    _tag = "Ast.ExpForeignLiteral",
+                    fields = { { name = "end", exp = {
+                        _tag = "Ast.ExpForeignLiteral",
+                        fields = { { name = "x", exp = { _tag = "Ast.ExpDotsIndex" } } },
+                    } } },
+                },
+            },
+        })
+        -- Inside a foreign function the field values are raw-C expressions.
+        local program = assert_parses_successfuly([[
+            foreign function f(n: int): Point
+                return foreign Point { x = n + 1, y = foreign Inner { z = n } }
+            end
+        ]])
+        local literal = program[1].block.stats[1].exps[1]
+        assert.equal("Ast.ExpForeignLiteral", literal._tag)
+        assert.equal("Ast.ExpForeignLiteral", literal.fields[2].exp._tag)
+
+        assert_expression_syntax_error("foreign Point { 1 }", "NameCLiteralField")
+        assert_expression_syntax_error("foreign Point { [1] = 2 }", "NameCLiteralField")
+        assert_expression_syntax_error("foreign Point { x }", "AssignCLiteralField")
+        assert_expression_syntax_error("foreign Point { x = }", "ExpCLiteralField")
+        assert_expression_syntax_error("foreign Point { x = 1", "RCurlyCLiteral")
+        assert_expression_syntax_error("foreign Point { x = 1 y = 2 }", "RCurlyCLiteral")
+        assert_program_syntax_error([[
+            foreign function f(): Point
+                return foreign Point { x = 1 and 2 }
+            end
+        ]], "ForeignAnd")
+    end)
+
     it("composes contextual primitives with pointers and owners", function()
         assert_type_ast("foreign const *unsigned long long", {
             _tag = "Ast.TypeCPointer",

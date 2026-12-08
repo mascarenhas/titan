@@ -2886,6 +2886,8 @@ function codeexp_dispatch(ctx, node, iscondition, target)
             return codearray(ctx, node, target)
         end
         error("impossible init list")
+    elseif tag == "Ast.ExpForeignLiteral" then
+        return coder._code_c_literal(ctx, node)
     elseif tag == "Ast.ExpUnionInit" then
         return coder._codeunioninit(ctx, node, target)
     elseif tag == "Ast.ExpVar" then

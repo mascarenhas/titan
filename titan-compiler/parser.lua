@@ -588,6 +588,15 @@ function defs.makefield(pos, name, exp)
     return node
 end
 
+-- `foreign T` is either the operand of an allocation or layout operation
+-- (`fields == false`) or a C struct literal with its named fields.
+function defs.foreign_type_exp(pos, typ, fields)
+    if fields == false then
+        return ast.ExpForeignType(pos, typ)
+    end
+    return ast.ExpForeignLiteral(pos, typ, fields)
+end
+
 function defs.interfacedecl(pos, name_loc, name, typeparams, members, end_loc)
     local fields, methods = {}, {}
     for _, member in ipairs(members) do
@@ -1338,7 +1347,9 @@ local grammar_source = [[
               / (P STRINGLIT) -> ExpString / &LCURLY constructor^RCurlyInitList
               / &FUNCTION lambda^LParPList
               / (P LPAREN exp^ExpSimpleExp RPAREN^RParSimpleExp) -> adjust_exp
-              / (P FOREIGN foreigntype^TypeDecl (&DOT)^ForeignTypeMember) -> ExpForeignType
+              / (P FOREIGN foreigntype^TypeDecl
+                 (&LCURLY cliteral^RCurlyCLiteral
+                  / (&DOT)^ForeignTypeMember ('' -> tofalse))) -> foreign_type_exp
               / (P NAME typeargsopt^TypeArgument) -> name_with_types
               / (P LEN DOTS !LBRACKET) -> dots_len_exp
               / (P DOTS ((!LBRACKET &expstart exp^ExpSimpleExp)? -> opt)) -> dots_or_spread
@@ -1374,6 +1385,12 @@ local grammar_source = [[
              / (P LBRACKET exp^ExpExpSuf RBRACKET^RBracketExpSuf
                 ASSIGN^AssignField exp^ExpFieldList) -> makefield
              / &expstart (P ('' -> tonil) exp^ExpFieldList) -> makefield
+    -- A C struct literal `foreign T { f = e, ... }`: named fields only.
+    cliteral <- LCURLY ((fresh (!RCURLY cfield^NameCLiteralField
+                 (fieldsep !RCURLY cfield^NameCLiteralField)* fieldsep?)?) ~> append)
+                RCURLY^RCurlyCLiteral
+    cfield <- (P ANYNAME^NameCLiteralField ASSIGN^AssignCLiteralField
+               exp^ExpCLiteralField) -> makefield
     fieldsep <- COMMA / SEMICOLON
 
     -- Foreign function bodies ------------------------------------------------
@@ -1444,7 +1461,9 @@ local grammar_source = [[
               / (P STRINGLIT) -> ExpString
               / &LCURLY %{ForeignConstructor} / &FUNCTION %{ForeignLambda}
               / (P LPAREN fexp^ExpSimpleExp RPAREN^RParSimpleExp) -> adjust_exp
-              / (P FOREIGN foreigntype^TypeDecl (&DOT)^ForeignTypeMember) -> ExpForeignType
+              / (P FOREIGN foreigntype^TypeDecl
+                 (&LCURLY fcliteral^RCurlyCLiteral
+                  / (&DOT)^ForeignTypeMember ('' -> tofalse))) -> foreign_type_exp
               / (P NAME (&TYPEOPEN %{ForeignTypeArguments})?) -> name_exp
               / &DOTS %{ForeignDots}
     fsuffixexp <- (P DOT P ANYNAME^NameDotExpSuf
@@ -1465,6 +1484,11 @@ local grammar_source = [[
     fnamedargs <- (fresh (!RCURLY fnamedarg^NameNamedArg
                    (fieldsep !RCURLY &. fnamedarg^NameNamedArg)* fieldsep?)?) ~> append
     fnamedarg <- (P ANYNAME^NameNamedArg ASSIGN^AssignNamedArg fexp^ExpNamedArg) -> makefield
+    fcliteral <- LCURLY ((fresh (!RCURLY fcfield^NameCLiteralField
+                  (fieldsep !RCURLY fcfield^NameCLiteralField)* fieldsep?)?) ~> append)
+                 RCURLY^RCurlyCLiteral
+    fcfield <- (P ANYNAME^NameCLiteralField ASSIGN^AssignCLiteralField
+                fexp^ExpCLiteralField) -> makefield
 
     P <- {} -> get_loc
     SKIP <- %SPACE / %COMMENT

@@ -238,6 +238,38 @@ function completion_members(node,receiver,typ,st,errors,mode)
     return true
 end
 
+-- A field-name hole in `foreign T { ..., | }`: the members of `T` that the
+-- literal can still set, by the lookup `o.f` uses (field macros included).
+-- `written` holds the names already given, in source order.
+function completion_c_literal_fields(field,typ,written,st)
+    if not completion_matches(field,st) then return false end
+    local result=begin(st,'dot')
+    local aggregate=c_resolve(typ)
+    if not aggregate or (aggregate._tag~='Type.CStruct' and aggregate._tag~='Type.CUnion') then
+        result.quality='unresolved'
+        return true
+    end
+    local taken={}
+    for _,name in ipairs(written) do
+        local decl=c_field_decl(typ,name,st)
+        if decl then taken[decl._macro_projection and table.concat(decl._macro_projection.path,'.') or decl.name]=true end
+    end
+    local names={}
+    for _,member in ipairs(aggregate.fields or {}) do names[member.name]=true end
+    for name in pairs(st.foreign_field_macro_cache or {}) do names[name]=true end
+    for name in pairs(st.foreign_macro_definitions or {}) do names[name]=true end
+    for name in pairs(names) do
+        local decl=c_field_decl(typ,name,st)
+        if decl and not types.is_c_array(decl.type) then
+            local path=decl._macro_projection and table.concat(decl._macro_projection.path,'.') or decl.name
+            if not taken[path] then
+                add(result,name,decl.type,decl,'foreign-value','c:'..types.tostring(aggregate),'dot',0,true)
+            end
+        end
+    end
+    return true
+end
+
 function completion_foreign(node,st,errors,spelling_only)
     if not completion_matches(node,st) then return false end
     local result=begin(st,'foreign')

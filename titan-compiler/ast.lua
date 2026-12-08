@@ -88,6 +88,7 @@ local ast = typedecl("Ast", {
     Exp = {
         ExpNil          = {"loc"},
         ExpForeignType  = {"loc", "type"},
+        ExpForeignLiteral = {"loc", "type", "fields"}, -- `foreign T { f = e, ... }`
         ExpBool         = {"loc", "value"},
         ExpInteger      = {"loc", "value"},
         ExpFloat        = {"loc", "value"},

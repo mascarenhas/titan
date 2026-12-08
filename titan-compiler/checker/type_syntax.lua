@@ -906,6 +906,14 @@ function trycoerce(source, target, errors, use,
             source, target, errors, use) then
         return failed_c_adjustment(source, target), nil, true
     end
+    -- A recheck with a precomputed decision (erased-generic lowering) keeps
+    -- the sink's first verdict.
+    local first_decision = precomputed_adjustment == nil
+        or precomputed_adjustment.tag == "unknown"
+    if errors and first_decision
+       and checker._reject_c_rvalue_address(source, target, errors, use) then
+        return failed_c_adjustment(source, target), nil, true
+    end
     if is_mutable_c_address_source(source)
        and types.c_mutable_address_coerceable(source._type, target)
        and not types.c_address_coerceable(source._type, target) then

@@ -316,6 +316,35 @@ describe('completion analysis',function()
         for _,row in ipairs(facts.candidates) do found[row.name]=true end
         assert.truthy(found.hidden);assert.truthy(found.field);assert.truthy(found.new)
     end)
+    it('offers the unset members of a C struct literal at a field-name hole',function()
+        local filename=temporary.name('.h')
+        local file=assert(io.open(filename,'w'))
+        file:write([[
+            typedef struct Inner { int leaf; } Inner;
+            typedef struct Outer { Inner inner; int plain; unsigned bits:3; int items[4]; } Outer;
+            #define PROJECTED inner.leaf
+        ]]);file:close()
+        local ok,err=pcall(function()
+            local prefix='foreign import '..string.format('%q',filename)..' '
+            local names,result=analyze(prefix..'function f() local x=foreign Outer { @ } end')
+            assert.equal('dot',result.kind)
+            assert.truthy(names.inner);assert.truthy(names.plain);assert.truthy(names.bits)
+            assert.truthy(names.PROJECTED);absent(names,'items','leaf')
+            names=analyze(prefix..'function f() local x=foreign Outer { plain = 1, @ } end')
+            assert.truthy(names.inner);assert.truthy(names.bits);absent(names,'plain')
+            names=analyze(prefix..'function f() local x=foreign Outer { pl@ = 1, bits = 2 } end')
+            assert.truthy(names.plain);assert.truthy(names.inner);absent(names,'bits')
+            names=analyze(prefix..'function f() local x=foreign Outer { inner = foreign Inner { @ } } end')
+            assert.truthy(names.leaf);absent(names,'plain','inner')
+            local p=assert(prepare(prefix..'function f() local x=foreign Outer { plain = 1; @ } end'))
+            assert.matches('__titan_completion_hole = nil }',p.text,1,true)
+            -- The value position completes lexically, as any expression does.
+            local value=analyze(prefix..'function f(limit:integer) local x=foreign Outer { plain = li@ } end')
+            assert.truthy(value.limit)
+        end)
+        os.remove(filename)
+        assert(ok,err)
+    end)
     it('uses the final C namespace and resolves aggregate pointer, owned and macro fields',function()
         local filename=temporary.name('.h')
         local file=assert(io.open(filename,'w'))

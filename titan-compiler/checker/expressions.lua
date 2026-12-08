@@ -55,6 +55,10 @@ checkexp = util.make_visitor({
         end
     end,
 
+    ["Ast.ExpForeignLiteral"] = function(node, st, errors)
+        checker._check_c_literal(node, st, errors)
+    end,
+
     ["Ast.ExpNil"] = function(node)
         node._type = types.Nil()
     end,

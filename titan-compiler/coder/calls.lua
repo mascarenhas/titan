@@ -375,13 +375,12 @@ function materialize_address_tmp(ctx, exp, cexp)
     if slot then
         ctx.pin_stmt_slots = true
     end
+    -- Declared with its initializer: a C aggregate may have const members.
     return render([[
-        $CDECL;
-        $TMPNAME = $CEXP;
+        $CDECL = $CEXP;
         $ANCHOR
     ]], {
         CDECL = cvardecl(ctx, exp._type, tmpname),
-        TMPNAME = tmpname,
         CEXP = cexp,
         ANCHOR = slot and setslot(exp._type, slot, tmpname) or "",
     }), render("(&$TMPNAME)", { TMPNAME = tmpname })
