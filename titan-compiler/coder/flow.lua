@@ -85,6 +85,10 @@ local function expression_children(node, visit)
             end
             if visit(field.exp) then return true end
         end
+    elseif tag == "Ast.ExpForeignLiteral" then
+        for _, field in ipairs(node.fields) do
+            if visit(field.exp) then return true end
+        end
     elseif tag == "Ast.ExpUnionInit" then
         for _, value in ipairs(node.values) do
             if visit(value) then return true end

@@ -3184,6 +3184,24 @@ function coder._codeinitializeddecl(ctx, decl, cstats, cexp)
                 SETSLOT = setslot(typ, decl._slot, decl._cvar),
             })
         end
+        local resolved = types.resolve_c_typedef(typ)
+        if cdecl ~= "" and init == ""
+           and (resolved._tag == "Type.CStruct" or resolved._tag == "Type.CUnion") then
+            -- A C struct or union local is declared with its initializer:
+            -- its members may be const, which rules out an assignment.
+            return render([[
+                $CSPILLDECL
+                $CSTATS
+                $CDECL = $CEXP;
+                $CSPILLSET
+            ]], {
+                CSPILLDECL = cspilldecl,
+                CSTATS = cstats,
+                CDECL = coder._local_cvardecl(ctx, decl),
+                CEXP = cexp,
+                CSPILLSET = cspillset,
+            })
+        end
         return render([[
             $CDECL
             $CSPILLDECL

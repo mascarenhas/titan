@@ -797,6 +797,13 @@ function initializer_error(root, modname, consumer_is_const)
             err, child_callable = visit_list(node.values, call_exposed)
             callable_err = callable_err or child_callable
 
+        elseif tag == "Ast.ExpForeignLiteral" then
+            for _, field in ipairs(node.fields) do
+                err, child_callable = visit(field.exp, call_exposed)
+                if err then return err end
+                callable_err = callable_err or child_callable
+            end
+
         elseif tag ~= "Ast.ExpDots" and tag ~= "Ast.ExpDotsLen" then
             error("invalid module initializer expression " .. tostring(tag))
         end

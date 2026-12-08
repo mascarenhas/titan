@@ -701,6 +701,14 @@ function coder._foreign_temp(ctx, typ, prefix)
     return coder._render_c_declaration(coder._c_value_type(typ), name) .. ";", name
 end
 
+-- A C struct or union temporary is declared with its initializer: its
+-- members may be const, which rules out a later assignment.
+local function is_c_struct_or_union(typ)
+    local resolved = types.resolve_c_typedef(typ)
+    return resolved ~= nil
+        and (resolved._tag == "Type.CStruct" or resolved._tag == "Type.CUnion")
+end
+
 -- Implementation notes: doc/implementation/foreign-functions.md#exact-raw-c-lowering-and-sequencing
 function coder._foreign_freeze(ctx, node, target, prefix)
     local literal = foreign_string_literal(node)
@@ -713,8 +721,15 @@ function coder._foreign_freeze(ctx, node, target, prefix)
     if resolved and resolved._tag == "Type.CArray" then
         typ = cdeclarator.adjust_parameter_type(typ)
     end
+    local value = exp
+    if is_c_struct_or_union(typ) then
+        -- C has no cast to an aggregate type, and the checker already
+        -- required the exact type.
+        local decl, name = coder._foreign_temp(ctx, typ, prefix)
+        return table.concat({ stats, decl:sub(1, -2) .. " = " .. value .. ";" }, "\n"), name
+    end
     local decl, name = coder._foreign_temp(ctx, typ, prefix)
-    local value = target and foreigncast(exp, target) or exp
+    value = target and foreigncast(exp, target) or exp
     return table.concat({ stats, decl, name .. " = " .. value .. ";" }, "\n"), name
 end
 
@@ -828,8 +843,12 @@ function coder._foreign_raw_call(ctx, node)
         return table.concat(stats, "\n"), "((void)0)"
     end
     local decl, result = coder._foreign_temp(ctx, signature.ret, "result")
-    stats[#stats + 1] = decl
-    stats[#stats + 1] = result .. " = " .. call .. ";"
+    if is_c_struct_or_union(signature.ret) then
+        stats[#stats + 1] = decl:sub(1, -2) .. " = " .. call .. ";"
+    else
+        stats[#stats + 1] = decl
+        stats[#stats + 1] = result .. " = " .. call .. ";"
+    end
     return table.concat(stats, "\n"), result
 end
 
@@ -875,6 +894,10 @@ function coder._foreign_raw_exp(ctx, node)
         return stats, foreigncast(exp, node._type)
     elseif tag == "Ast.ExpAdjust" then
         return coder._foreign_raw_exp(ctx, node.exp)
+    elseif tag == "Ast.ExpForeignLiteral" then
+        return coder._foreign_raw_c_literal(ctx, node, function(exp)
+            return coder._foreign_freeze(ctx, exp, nil, "field")
+        end)
     elseif tag == "Ast.ExpUnop" then
         local stats, exp = coder._foreign_freeze(
             ctx, node.exp,
@@ -963,6 +986,9 @@ local function foreign_raw_stat_dispatch(ctx, node)
                         coder._c_value_type(decl._type), decl._foreign_cname)
                 end
                 out[#out + 1] = coder._automatic_allocation_storage(plan, home)
+            elseif is_c_struct_or_union(decl._type) then
+                -- Declared with its initializer below.
+                decl._foreign_cname = "_foreign_local_" .. suffix
             else
                 decl._foreign_cname = "_foreign_local_" .. suffix
                 out[#out + 1] = coder._render_c_declaration(
@@ -981,9 +1007,15 @@ local function foreign_raw_stat_dispatch(ctx, node)
         end
         for index, decl in ipairs(node.decls) do
             if not decl._c_allocation_plan then
-                out[#out + 1] = decl._foreign_cname .. " = "
-                    .. assert(values[index],
-                        "foreign local declaration has no initializer") .. ";"
+                local value = assert(values[index],
+                    "foreign local declaration has no initializer")
+                if is_c_struct_or_union(decl._type) then
+                    out[#out + 1] = coder._render_c_declaration(
+                        coder._c_value_type(decl._type), decl._foreign_cname)
+                        .. " = " .. value .. ";"
+                else
+                    out[#out + 1] = decl._foreign_cname .. " = " .. value .. ";"
+                end
             end
         end
         return table.concat(out, "\n")
