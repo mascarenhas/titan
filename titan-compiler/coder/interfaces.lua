@@ -1379,7 +1379,7 @@ function coder._emit_interface_adapter_operation(
         code = wrapper_stats .. "\n"
             .. destination .. " = " .. wrapper_value .. ";"
     elseif operation.kind == "gradual_inject" then
-        code = setboxed(
+        code = coder._box_erased(
             ctx, operation.source, "&" .. destination, source)
     elseif operation.kind == "gradual_guard" then
         code = coder._strictcheckandget(

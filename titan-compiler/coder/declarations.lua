@@ -276,13 +276,13 @@ function genluaentry(tlcontext, titan_name, titan_entry, typ, loc,
         local fixedsets = {}
         if rettype then
             table.insert(fixedsets,
-                setboxed(tlcontext, rettype, "s2v(_firstret)", "res") .. ";")
+                coder._box_erased(tlcontext, rettype, "s2v(_firstret)", "res") .. ";")
         end
         for i = 2, #typ.rettypes do
             table.insert(fixedsets, render([[
                 $SETSLOT;
             ]], {
-                SETSLOT = setboxed(tlcontext, typ.rettypes[i],
+                SETSLOT = coder._box_erased(tlcontext, typ.rettypes[i],
                     "s2v(_firstret + " .. c_integer_literal(i - 1) .. ")",
                     "_outparam_" .. i),
             }))
@@ -307,7 +307,7 @@ function genluaentry(tlcontext, titan_name, titan_entry, typ, loc,
             NFIXED = c_integer_literal(#typ.rettypes),
             CALL = call,
             FIXEDSETS = table.concat(fixedsets, "\n"),
-            SETFLEX = setboxed(tlcontext, flexrettype,
+            SETFLEX = coder._box_erased(tlcontext, flexrettype,
                 "s2v(_firstret + " .. c_integer_literal(#typ.rettypes)
                 .. " + _fri)", "_flexdesc.args[_fri]"),
         }))
@@ -336,7 +336,7 @@ function genluaentry(tlcontext, titan_name, titan_entry, typ, loc,
             DECL = cvardecl(tlcontext, rettype, "res"),
             NAME = call_entry,
             PARAMS = table.concat(pnames, ", "),
-            SETSLOT = setboxed(tlcontext, rettype, "s2v(_firstret)", "res"),
+            SETSLOT = coder._box_erased(tlcontext, rettype, "s2v(_firstret)", "res"),
             NRET = #typ.rettypes
         }))
         for i = 2, #typ.rettypes do
@@ -344,7 +344,7 @@ function genluaentry(tlcontext, titan_name, titan_entry, typ, loc,
                 $SETSLOT;
                 _firstret++;
             ]], {
-                SETSLOT = setboxed(tlcontext, typ.rettypes[i],
+                SETSLOT = coder._box_erased(tlcontext, typ.rettypes[i],
                     "s2v(_firstret)", "_outparam_" .. i)
             }))
         end
