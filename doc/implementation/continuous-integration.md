@@ -455,8 +455,8 @@ installed browser SDK and a Git checkout containing the pinned objects.
    | Shard | Spec files (`spec/`-relative) |
    | --- | --- |
    | `sdk` | `coder/browser_bridge_spec.lua`, `coder/browser_stdlib_gate_spec.lua`, `coder/browser_entry_gate_spec.lua`, `coder/browser_images_spec.lua`, `coder/browser_net_spec.lua`, `minicoro_spec.lua`, `coder/browser_fixtures_spec.lua`, `coder/browser_providers_spec.lua` |
-   | `scheduler` | `coder/browser_scheduler_spec.lua`, `coder/browser_incremental_spec.lua`, `browser_isolation_spec.lua`, `coder/browser_stdlib_closure_spec.lua`, `coder/browser_protocol_spec.lua` |
-   | `playground` | `browser_sdk_spec.lua`, `playground_spec.lua`, `coder/browser_thread_spec.lua` |
+   | `scheduler` | `coder/browser_scheduler_spec.lua`, `coder/browser_incremental_spec.lua`, `browser_isolation_spec.lua`, `coder/browser_stdlib_closure_spec.lua`, `coder/browser_protocol_spec.lua`, `coder/browser_thread_spec.lua` |
+   | `playground` | `browser_sdk_spec.lua`, `playground_spec.lua`, `dts_bindgen_spec.lua` |
 
    The CI-contract spec requires these lists to cover the full gate exactly
    once, without overlap, and the core suite to run only in `sdk`. A missing

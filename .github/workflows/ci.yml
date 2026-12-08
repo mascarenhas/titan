@@ -814,8 +814,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Measured hosted run times (including ~10 min setup/SDK): sdk ~46m
-          # (with core suite), scheduler ~41m, playground ~36m (with bundle).
+          # Measured hosted run times (including ~10 min setup/SDK): sdk ~39m
+          # (with core suite), scheduler ~35m (with thread suite), playground ~45m (with bundle).
           - shard: sdk
             stdlib-suite: true
             gate-specs: >-
@@ -835,13 +835,13 @@ jobs:
               spec/browser_isolation_spec.lua
               spec/coder/browser_stdlib_closure_spec.lua
               spec/coder/browser_protocol_spec.lua
+              spec/coder/browser_thread_spec.lua
           - shard: playground
             stdlib-suite: false
             gate-specs: >-
               spec/browser_sdk_spec.lua
               spec/playground_spec.lua
               spec/dts_bindgen_spec.lua
-              spec/coder/browser_thread_spec.lua
     permissions:
       contents: read
       # The browser gate uploads its own compiler coverage report.

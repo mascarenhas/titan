@@ -6390,12 +6390,12 @@ printf '%s\n' "${schedule[@]}"
                     "spec/browser_isolation_spec.lua",
                     "spec/coder/browser_stdlib_closure_spec.lua",
                     "spec/coder/browser_protocol_spec.lua",
+                    "spec/coder/browser_thread_spec.lua",
                 } },
                 { array = assert(stdlib_shards.playground), specs = {
                     "spec/browser_sdk_spec.lua",
                     "spec/playground_spec.lua",
                     "spec/dts_bindgen_spec.lua",
-                    "spec/coder/browser_thread_spec.lua",
                 } },
             }) do
                 local actual = {}
