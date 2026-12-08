@@ -8,12 +8,42 @@
 -- given sources against the same validation SDK (a trusted isolated build of
 -- every input), and writes the compressed archive, its catalog and its lock.
 -- Implementation notes: doc/implementation/playground-bundle.md
+-- Parse the exact stdout inventory emitted by `titanc --print-c-objects`,
+-- accepting both POSIX (`/…`) and Windows (`C:/…`, `C:\…`, `\\…`) absolute
+-- paths and failing unless the count matches `expected_count` in order.
+local function parse_printed_c_objects(printed, expected_count, provider_name, path_mod)
+    if expected_count == 0 then return {} end
+    local objects = {}
+    for raw in (tostring(printed or "") .. "\n"):gmatch("([^\r\n]*)[\r\n]+") do
+        local line = raw:match("^%s*(.-)%s*$")
+        if line ~= "" then
+            local absolute = (path_mod and path_mod.is_absolute(line))
+                or line:sub(1, 1) == "/"
+                or line:match("^[A-Za-z]:[/\\]") ~= nil
+                or line:sub(1, 2) == "\\\\"
+            if not absolute or not line:match("%.o$") then
+                return nil, "unexpected --print-c-objects output for provider "
+                    .. tostring(provider_name) .. ": '" .. line .. "'"
+            end
+            objects[#objects + 1] = line
+        end
+    end
+    if #objects ~= expected_count then
+        return nil, string.format(
+            "provider %s expected %d --print-c-objects path(s), got %d",
+            tostring(provider_name), expected_count, #objects)
+    end
+    return objects
+end
+if select("#", ...) == 0 then
+    return { parse_printed_c_objects = parse_printed_c_objects }
+end
+
 local build_dir, out_dir, repository = ...
 assert(build_dir and out_dir and repository, "usage: playground_sdk.lua BUILD_DIR OUT_DIR REPOSITORY " ..
     "[--runtime-source FILE]... [--lpeglabel-source FILE]... ROOT...\n" ..
     "       playground_sdk.lua BUILD_DIR OUT_DIR REPOSITORY --provider BUNDLE NAME TREE " ..
     "[--provider-path DIR]... [--c-source FILE]... ROOT...")
--- Bundle mode: the SDK's runtime and LPegLabel C sources (Make's lists),
 -- then the browser standard library roots. Provider mode: the bundle, the
 -- archive name, the source tree, dependency provider directories, C sources
 -- and the provider's roots.
@@ -113,8 +143,8 @@ local function write(filename, bytes)
     if not written then fail("cannot write '" .. filename .. "': " .. tostring(err)) end
 end
 
-local function run(argv, what)
-    local result = strategy:run(argv, { stderr_to_stdout = true })
+local function run(argv, what, options)
+    local result = strategy:run(argv, options or { stderr_to_stdout = true })
     if not result.ok then
         fail(what .. " failed: " .. tostring(result.output or result.diagnostic))
     end
@@ -278,6 +308,24 @@ refuse_overlaps({ { "the library sources", physical(paths.join(repository, "tita
 if within(physical_build, physical_out) or within(physical_out, physical_build) then
     fail("the build directory '" .. physical_build .. "' and the output directory '" .. physical_out .. "' overlap")
 end
+if provider_request then
+    local provider_inputs = {
+        { "the input playground bundle", physical(provider_request.bundle) },
+        { "the provider source tree", physical(provider_request.tree) },
+    }
+    for _, directory in ipairs(provider_request.paths) do
+        provider_inputs[#provider_inputs + 1] = {
+            "a dependency provider directory", physical(directory),
+        }
+    end
+    refuse_overlaps(provider_inputs)
+    local tree_mode = lfs.symlinkattributes(provider_request.tree, "mode")
+    if tree_mode == "link" then
+        fail("the provider source tree '" .. provider_request.tree .. "' is a symbolic link; name the directory itself")
+    elseif tree_mode ~= "directory" then
+        fail("the provider source tree '" .. provider_request.tree .. "' is not a directory")
+    end
+end
 
 local function entries(directory)
     local names = {}
@@ -312,19 +360,23 @@ if unowned(out_dir, output_marker) then
 end
 -- A reused build directory never legitimately holds symlinks; refuse any before
 -- touching either directory so no intermediate write can escape the build tree.
-local function refuse_symlinks(directory)
+local function refuse_symlinks(directory, label)
+    label = label or ("the build directory '" .. build_dir .. "'")
     for _, name in ipairs(entries(directory)) do
         local full = paths.join(directory, name)
         local mode = lfs.symlinkattributes(full, "mode")
         if mode == "link" then
-            fail("the build directory '" .. build_dir .. "' contains symbolic link '" .. full .. "'")
+            fail(label .. " contains symbolic link '" .. full .. "'")
         elseif mode == "directory" then
-            refuse_symlinks(full)
+            refuse_symlinks(full, label)
         end
     end
 end
 if lfs.symlinkattributes(build_dir, "mode") == "directory" then
     refuse_symlinks(build_dir)
+end
+if provider_request then
+    refuse_symlinks(provider_request.tree, "the provider source tree '" .. provider_request.tree .. "'")
 end
 -- Whether `name` is a file a `--provider` output may hold.
 local function provider_package_file(name)
@@ -425,11 +477,11 @@ end
 
 -- Run titanc in `directory` (default: the checkout), with the environment
 -- `environment` (default: the standard library provider's).
-local function titanc(arguments, what, directory, environment)
+local function titanc(arguments, what, directory, environment, run_options)
     local argv = { table.unpack(environment or titanc_environment(lean_dir, provider_sources)) }
     for _, argument in ipairs(arguments) do argv[#argv + 1] = argument end
     if directory then assert(lfs.chdir(directory)) end
-    local output = run(argv, what)
+    local output = run(argv, what, run_options)
     if directory then assert(lfs.chdir(repository)) end
     return output
 end
@@ -438,10 +490,15 @@ local function copy_tree(source, destination)
     for name in lfs.dir(source) do
         if name ~= "." and name ~= ".." then
             local from, to = paths.join(source, name), paths.join(destination, name)
-            if lfs.attributes(from, "mode") == "directory" then
+            local mode = lfs.symlinkattributes(from, "mode")
+            if mode == "link" then
+                fail("the provider source tree contains symbolic link '" .. from .. "'")
+            elseif mode == "directory" then
                 copy_tree(from, to)
-            else
+            elseif mode == "file" then
                 write(to, read(from))
+            else
+                fail("unsupported entry '" .. tostring(mode) .. "' in '" .. from .. "'")
             end
         end
     end
@@ -545,9 +602,10 @@ local function package_provider(handle, request, destination)
     local search = {}
     for _, directory in ipairs(request.paths) do search[#search + 1] = physical(directory) end
     local printed = titanc(arguments, "building provider " .. request.name, sources,
-        titanc_environment(root, sources, search))
+        titanc_environment(root, sources, search),
+        #request.c_sources > 0 and { stderr_to_stdout = false } or nil)
     -- Module objects (primaries before their parts, bytewise), then the C
-    -- objects in argument order.
+    -- objects in exact --c-source order.
     local objects, seen = {}, {}
     local function collect(directory)
         for _, name in ipairs(entries(directory)) do
@@ -561,8 +619,11 @@ local function package_provider(handle, request, destination)
         end
     end
     collect(root)
-    for line in printed:gmatch("[^\n]+") do
-        if line:match("^/.*%.o$") and not seen[line] then objects[#objects + 1], seen[line] = line, true end
+    local c_objects, c_err = parse_printed_c_objects(
+        printed, #request.c_sources, request.name, paths)
+    if not c_objects then fail(c_err) end
+    for _, line in ipairs(c_objects) do
+        if not seen[line] then objects[#objects + 1], seen[line] = line, true end
     end
     local inputs, members = {}, {}
     for index, object in ipairs(objects) do

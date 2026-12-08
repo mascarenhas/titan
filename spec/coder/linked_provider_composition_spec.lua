@@ -1265,43 +1265,47 @@ end
         assert.matches('browser provider module "pkg.mod" records native link inputs', err, 1, true)
     end)
 
-    it("rejects providers whose modules disagree on a stream or export a foreign framework", function()
+    it("combines composed archive streams in dependency order and rejects foreign frameworks", function()
         if platform.windows then pending("Titan archive providers are not available on Windows"); return end
         local scan_archive, types = staticmetadata.scan_archive, require "titan-compiler.types"
-        local streams
+        local streams, imports_map
         staticmetadata.scan_archive = function(filename)
             local entries = {}
             for name, stream in pairs(streams) do
                 entries[name] = { module = name, abi = driver.TITAN_ABI_VERSION, types = "",
-                    decoded_types = types.Module(name, {}, {}), link_inputs = stream or nil,
-                    origin = filename }
+                    decoded_types = types.Module(name, {}, {}),
+                    imports = imports_map and imports_map[name] or {},
+                    link_inputs = stream or nil, origin = filename }
             end
             return { kind = "archive", origin = filename, entries = entries,
                 key_order = { "pkg.a", "pkg.b" }, members = {} }
         end
-        local function inspect(case)
-            streams = case
+        local function inspect(case, imp)
+            streams, imports_map = case, imp
             file("providers/pkg.a", "!<arch>\n")
             local context = driver.new_resolver_context()
-            local found, err = driver.find_static_interface(fixture.root .. "/providers", "pkg.a", context)
+            local found, err, _, provider =
+                driver.find_static_interface(fixture.root .. "/providers", "pkg.a", context)
             assert(driver.close_resolver_context(context))
-            return found, err
+            return found, err, provider
         end
-        local ok, found, err = pcall(inspect, { ["pkg.a"] = { "l:z" }, ["pkg.b"] = { "l:z" } })
+        local ok, found, err, provider = pcall(inspect, { ["pkg.a"] = { "l:z" }, ["pkg.b"] = { "l:z" } })
         if ok then
             assert.truthy(found, err)
-            ok, found, err = pcall(inspect, { ["pkg.a"] = { "l:z", "l:m" }, ["pkg.b"] = { "l:m", "l:z" } })
+            assert.same({ "l:z" }, provider.link_inputs)
+            ok, found, err, provider = pcall(inspect, { ["pkg.a"] = { "l:x1" }, ["pkg.b"] = { "l:x2" } },
+                { ["pkg.b"] = { "pkg.a" } })
         end
         if ok then
-            assert.is_nil(found)
-            assert.matches("has modules that disagree on their exported link inputs (module 'pkg.b')",
-                err, 1, true)
-            ok, found, err = pcall(inspect, { ["pkg.a"] = { "l:z" }, ["pkg.b"] = false })
+            assert.truthy(found, err)
+            assert.same({ "l:x2", "l:x1" }, provider.link_inputs)
+            ok, found, err, provider = pcall(inspect, { ["pkg.a"] = { "l:x1" }, ["pkg.b"] = false },
+                { ["pkg.b"] = { "pkg.a" } })
         end
         if ok then
-            assert.is_nil(found)
-            assert.matches("disagree on their exported link inputs", err, 1, true)
-            ok, found, err = pcall(inspect, { ["pkg.a"] = { "f:Cocoa" }, ["pkg.b"] = { "f:Cocoa" } })
+            assert.truthy(found, err)
+            assert.same({ "l:x1" }, provider.link_inputs)
+            ok, found, err, provider = pcall(inspect, { ["pkg.a"] = { "f:Cocoa" }, ["pkg.b"] = { "f:Cocoa" } })
         end
         staticmetadata.scan_archive = scan_archive
         assert(ok, found)
@@ -1312,6 +1316,107 @@ end
             assert.matches("exports framework 'Cocoa' (--export-framework), which only a macOS link can use",
                 err, 1, true)
         end
+    end)
+
+    it("propagates archive-only dependency streams through a composed provider pair to a consumer", function()
+        if platform.windows then pending("exported link streams describe Unix providers"); return end
+        c_library("dep1", { "int dep1_fn(void) { return 19; }\n" })
+        c_library("mid2", { "int mid2_fn(void) { return 23; }\n" })
+        file("clib/deps.h", "int dep1_fn(void);\nint mid2_fn(void);\n")
+        file("author/dep.titan",
+            'foreign import "deps.h"\nfunction base(): integer return ffi.dep1_fn() as integer end\n')
+        export_built("author", "dep_pkg", nil, "-I", fixture.root .. "/clib",
+            "--export-lib", "dep1", "dep")
+        -- Case 2 (CLI paired provider + incremental link certificate): mid_both
+        -- exports --export-lib mid2 on top of paired dep (--export-lib dep1).
+        file("author/mid_both.titan",
+            'foreign import "deps.h"\nlocal dep = import "dep"\n' ..
+            "function total(): integer return dep.base() + (ffi.mid2_fn() as integer) end\n")
+        local mid_log = export_built("author", "mid_pkg2", "dep_pkg",
+            "-I", fixture.root .. "/clib", "--export-lib", "mid2", "--incremental", "-v", "mid_both")
+        assert.truthy(mid_log:find("Titan link miss", 1, true), mid_log)
+        local mid_hit = export_built("author", "mid_pkg2", "dep_pkg",
+            "-I", fixture.root .. "/clib", "--export-lib", "mid2", "--incremental", "-v", "mid_both")
+        assert.truthy(mid_hit:find("Titan link hit", 1, true), mid_hit)
+
+        -- Remove dep.so so dep.a is an archive-only provider carrying -ldep1.
+        assert(os.remove(fixture.root .. "/dep_pkg/dep.so"))
+        local dep_archive = fixture.root .. "/dep_pkg/dep.a"
+
+        local function compose_pair(modname, out_dir, extra_c_flags, extra_link_flags)
+            local compile_args = { "-c", "--static" }
+            for _, flag in ipairs(extra_c_flags or {}) do compile_args[#compile_args + 1] = flag end
+            compile_args[#compile_args + 1] = modname
+            export_built("author", out_dir .. "_obj", "dep_pkg", table.unpack(compile_args))
+            local mod_obj = fixture.root .. "/" .. out_dir .. "_obj/" .. modname .. ".o"
+            local context = driver.new_resolver_context({ strict_static = true })
+            local _, _, _, dep_provider =
+                assert(driver.find_static_interface(fixture.root .. "/dep_pkg", "dep", context))
+            context.selected_static_providers = { dep_provider }
+            context.selected_static_modules = { dep = { static_archive = dep_archive } }
+            local scanned_mod = assert(staticmetadata.classify_object(
+                assert(io.open(mod_obj, "rb")):read("a"), mod_obj))
+            local pub_dir = fixture.root .. "/" .. out_dir
+            assert(lfs.mkdir(pub_dir))
+            local prev_ldflags = driver.NATIVE_LINK_FLAGS
+            local link_flags = { "-L" .. fixture.root .. "/clib" }
+            for _, flag in ipairs(extra_link_flags or {}) do link_flags[#link_flags + 1] = flag end
+            driver.NATIVE_LINK_FLAGS = link_flags
+            local ok_call, pair, pair_err = pcall(driver.link_provider_pair, {
+                context = context,
+                provider = modname,
+                public_dso = pub_dir .. "/" .. modname .. ".so",
+                libnames = { mod_obj },
+                static_archives = { dep_archive },
+                ordered_payload = {},
+                archive_inputs = {
+                    { kind = "object", input = { path = mod_obj, object = scanned_mod } },
+                    { kind = "archive", input = dep_provider },
+                },
+                target = scanned_mod.fingerprint,
+                module_names = { "dep", modname },
+                parallelism = 1,
+            })
+            driver.NATIVE_LINK_FLAGS = prev_ldflags
+            assert(driver.close_resolver_context(context))
+            assert.is_true(ok_call, tostring(pair))
+            return pair, pair_err, pub_dir
+        end
+
+        -- Case 1: mid_plain has no own exports and composes archive-only dep.a (--export-lib dep1)
+        -- via driver.link_provider_pair (both DSO and archive validation image link with -ldep1).
+        file("author/mid_plain.titan",
+            'local dep = import "dep"\nfunction total(): integer return dep.base() + 1 end\n')
+        local pair, pair_err, pub_dir = compose_pair("mid_plain", "mid_pkg", nil, nil)
+        assert.truthy(pair, tostring(pair_err))
+        assert(os.rename(pair.dso, pub_dir .. "/mid_plain.so"))
+        assert(os.rename(pair.archive, pub_dir .. "/mid_plain.a"))
+        assert(os.remove(pub_dir .. "/mid_plain.so"))
+        file("app/use_plain.titan", [[
+local mid = import "mid_plain"
+function main(args: {string}): integer return mid.total() - 20 end
+]])
+        -- Consumer sees ONLY mid_pkg (not dep_pkg) and passes zero -l flags.
+        export_built("app", "linked_plain", "mid_pkg", "--static", "use_plain")
+        local res = run_deployed("linked_plain/use_plain")
+        assert.is_true(res.ok, res.output)
+
+        -- Static consumer of mid_both + dep_pkg links with both -lmid2 and -ldep1.
+        assert(os.remove(fixture.root .. "/mid_pkg2/mid_both.so"))
+        file("app/use_both.titan", [[
+local mid = import "mid_both"
+function main(args: {string}): integer return mid.total() - 42 end
+]])
+        export_built("app", "linked_both", "mid_pkg2;" .. fixture.root .. "/dep_pkg", "--static", "use_both")
+        res = run_deployed("linked_both/use_both")
+        assert.is_true(res.ok, res.output)
+
+        -- Removing libdep1.a makes driver.link_provider_pair report the exporting provider note.
+        assert(os.remove(fixture.root .. "/clib/libdep1.a"))
+        local fail_pair, fail_err = compose_pair("mid_plain", "mid_pkg_fail", nil, nil)
+        assert.is_nil(fail_pair)
+        assert.truthy(tostring(fail_err):find("note: -ldep1 is required by provider '" ..
+            dep_archive .. "' (--export-lib dep1)", 1, true), tostring(fail_err))
     end)
 
     it("accepts --export-lib and --export-framework only for native provider builds", function()

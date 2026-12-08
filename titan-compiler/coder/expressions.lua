@@ -1455,14 +1455,21 @@ function codebinaryop(ctx, node, _)
         mapcomparison = map_comparison_kind(comparison)
     end
     if op == "and" then
-        if node._type._tag == "Type.Boolean" then
+        if types.is_truthy(node.lhs._type) then
+            local lstats, lcode = materialize(ctx, node.lhs)
+            local rstats, rcode = codeexp(ctx, node.rhs)
+            return lstats .. "\n((void)" .. lcode .. ");\n" .. rstats, rcode
+        elseif types.is_falsy(node.lhs._type) then
+            local lstats, lcode = codeexp(ctx, node.lhs)
+            return lstats, lcode
+        elseif node._type._tag == "Type.Boolean" then
             local lstats, lcode = materialize(ctx, node.lhs)
             local rstats, rcode = materialize(ctx, node.rhs)
             local rdecl, rname = newtmp(ctx, types.Boolean())
             return render([[
                 $LSTATS
                 $RDECL
-                if (!$LCODE) {
+                if (!($COND)) {
                     $RNAME = 0;
                 } else {
                     $RSTATS
@@ -1470,19 +1477,12 @@ function codebinaryop(ctx, node, _)
                 }
             ]], {
                 LSTATS = lstats,
-                LCODE = lcode,
+                COND = toboolean(node.lhs._type, lcode),
                 RSTATS = rstats,
                 RCODE = rcode,
                 RDECL = rdecl,
                 RNAME = rname,
             }), rname
-        elseif types.is_truthy(node.lhs._type) then
-            local lstats, lcode = materialize(ctx, node.lhs)
-            local rstats, rcode = codeexp(ctx, node.rhs)
-            return lstats .. "\n((void)" .. lcode .. ");\n" .. rstats, rcode
-        elseif types.is_falsy(node.lhs._type) then
-            local lstats, lcode = codeexp(ctx, node.lhs)
-            return lstats, lcode
         else
             local lstats, lcode = materialize(ctx, node.lhs)
             local rstats, rcode = materialize(ctx, node.rhs)
@@ -1518,7 +1518,7 @@ function codebinaryop(ctx, node, _)
             return render([[
                 $LSTATS
                 $RDECL
-                if ($LCODE) {
+                if ($COND) {
                     $RNAME = 1;
                 } else {
                     $RSTATS
@@ -1526,7 +1526,7 @@ function codebinaryop(ctx, node, _)
                 }
             ]], {
                 LSTATS = lstats,
-                LCODE = lcode,
+                COND = toboolean(node.lhs._type, lcode),
                 RSTATS = rstats,
                 RCODE = rcode,
                 RDECL = rdecl,

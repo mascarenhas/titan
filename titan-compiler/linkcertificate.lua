@@ -597,40 +597,31 @@ local function link_arguments(arguments)
     return argv, forwarded
 end
 
--- The file a `-framework NAME` link reads: the framework's binary or its
--- text stub, searched through the `-F` operands and then the framework
--- directories the configured compiler reports. An unresolved framework makes
--- the fallback decline, so the link stays uncached.
-local function resolve_framework(context, request, directories, name)
-    local function search(roots)
-        for _, directory in ipairs(roots) do
-            for _, candidate in ipairs({ name, name .. ".tbd" }) do
-                local filename = absolute(context,
-                    paths.join(directory, name .. ".framework", candidate))
-                local stat, err = context.io:stat(filename)
-                if err then error(err, 0) end
-                if stat and stat.kind == "file" and context.io:readable(filename) then
-                    return filename
-                end
+-- The file a `-framework NAME` link reads under the compiler fallback:
+-- searched strictly through explicit `-F` linker directories (never the
+-- preprocessor's `-v -E` header search list, which includes header-only
+-- `-iframework` paths). If both a binary and a `.tbd` stub exist in the same
+-- framework bundle, or no explicit `-F` directory resolves the framework, the
+-- fallback declines so the link stays uncached (real Darwin links use the
+-- linker's own `-dependency_info` report).
+local function resolve_framework(context, _, directories, name)
+    for _, directory in ipairs(directories) do
+        local found = {}
+        for _, candidate in ipairs({ name, name .. ".tbd" }) do
+            local filename = absolute(context,
+                paths.join(directory, name .. ".framework", candidate))
+            local stat, err = context.io:stat(filename)
+            if err then error(err, 0) end
+            if stat and stat.kind == "file" and context.io:readable(filename) then
+                found[#found + 1] = filename
             end
         end
-    end
-    local selected = search(directories)
-    if selected then return selected end
-    local command = { table.unpack(request.compiler_argv) }
-    for _, flag in ipairs({ "-v", "-E", "-x", "c", platform.windows and "NUL" or "/dev/null" }) do
-        command[#command + 1] = flag
-    end
-    local result = context.io:run(command, { stderr_to_stdout = true })
-    local reported = {}
-    if type(result) == "table" and result.started and result.ok then
-        for line in ((result.output or "") .. "\n"):gmatch("([^\r\n]*)[\r\n]+") do
-            local directory = line:match("^%s*(.-) %(framework directory%)$")
-            if directory and directory ~= "" then reported[#reported + 1] = directory end
+        if #found > 1 then
+            return nil, "ambiguous native framework binary and stub: " .. name
+        elseif #found == 1 then
+            return found[1]
         end
     end
-    selected = search(reported)
-    if selected then return selected end
     return nil, "cannot resolve native framework: " .. name
 end
 

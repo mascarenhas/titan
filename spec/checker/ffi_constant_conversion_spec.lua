@@ -16,6 +16,7 @@ local HEADER = [[
     #define FD_BIG 3553
     #define FD_NEG (-1)
     #define FD_NEG4 (-4)
+    #define FD_NEG5 (-5)
     #define FD_HIGH 0x80000000
     #define FD_ZERO 0
     #define FD_ONE 1
@@ -36,6 +37,11 @@ local HEADER = [[
         int i3 : 3;
         signed int s3 : 3;
         bool b : 1;
+        unsigned u_div3 : 6 / 2;
+        unsigned u_div2 : 5 / 2;
+        unsigned u_sym : sizeof(char);
+        unsigned u_enum : FD_BLUE;
+        int i_sym : sizeof(char);
         int whole;
     } fd_bits;
     extern void fd_take_short(short s);
@@ -165,13 +171,31 @@ describe("C integer constant conversion", function()
             "bit-field 'u3' of width 3 (0..7)")
         rejects("function f() local b = foreign fd_bits { u3 = ffi.FD_EIGHT } end",
             "bit-field 'u3' of width 3 (0..7)")
-        -- After canonicalization `signed int` is spelled `int`, so every
-        -- signed bit-field but `signed char` gets the conservative range of
-        -- a plain one; a negative value needs a written cast.
-        rejects("function f(bits: foreign *fd_bits) bits.s3 = ffi.FD_NEG4 end",
-            "bit-field 's3' of width 3 (0..3)")
-        accepts("function f(bits: foreign *fd_bits) bits.s3 = ffi.FD_NEG4 as foreign int end")
-        -- A runtime value keeps the run-time range check of a bit-field store.
+        -- Explicitly `signed int` bit-fields keep their full signed range
+        -- (-4..3), while plain `int` bit-fields keep the conservative (0..3).
+        accepts("function f(bits: foreign *fd_bits) bits.s3 = ffi.FD_NEG4 end")
+        rejects("function f(bits: foreign *fd_bits) bits.s3 = ffi.FD_NEG5 end",
+            "C constant 'FD_NEG5' (= -5) does not fit 'foreign int' bit-field 's3' of width 3 (-4..3)")
+        rejects("function f(bits: foreign *fd_bits) bits.s3 = ffi.FD_FOUR end",
+            "bit-field 's3' of width 3 (-4..3)")
+        -- Division bit-field widths evaluate by C truncating integer division.
+        accepts([[
+            function f(bits: foreign *fd_bits)
+                bits.u_div3 = ffi.FD_SMALL
+                bits.u_div2 = ffi.FD_THREE
+            end
+        ]])
+        rejects("function f(bits: foreign *fd_bits) bits.u_div3 = ffi.FD_EIGHT end",
+            "bit-field 'u_div3' of width 3 (0..7)")
+        rejects("function f(bits: foreign *fd_bits) bits.u_div2 = ffi.FD_FOUR end",
+            "bit-field 'u_div2' of width 2 (0..3)")
+        -- Symbolic bit-field widths decline the proof rather than falling back
+        -- to the full carrier range.
+        rejects("function f(bits: foreign *fd_bits) bits.u_sym = ffi.FD_ONE end",
+            "write 'as foreign unsigned int'")
+        rejects("function f(bits: foreign *fd_bits) bits.u_enum = ffi.FD_ONE end",
+            "write 'as foreign unsigned int'")
+        -- A runtime value keeps the ordinary same-type bit-field store.
         accepts("function f(bits: foreign *fd_bits, n: foreign unsigned int) bits.u3 = n end")
     end)
 

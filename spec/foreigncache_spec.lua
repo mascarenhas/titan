@@ -710,4 +710,43 @@ describe("module foreign conversion payloads", function()
         assert.is_nil(ok)
         assert.truthy(err:find("sha256_binary alone", 1, true), err)
     end)
+
+    it("preserves anonymous union boundaries and explicit signed bit-fields across cache restores", function()
+        header("anon_bits.h", [[
+            #define AB_NEG4 (-4)
+            #define AB_NEG5 (-5)
+            typedef struct ab_box {
+                union { int left; int right; };
+                signed int s3 : 3;
+                int i3 : 3;
+            } ab_box;
+        ]])
+        local good = [[
+            foreign import "anon_bits.h"
+            function ok(b: foreign *ab_box): integer
+                local v = foreign ab_box { left = 1, s3 = ffi.AB_NEG4 }
+                b.s3 = ffi.AB_NEG4
+                return v.left as integer
+            end
+        ]]
+        -- Cold check + warm cache hit.
+        check(good)
+        local count = conversions
+        check(good)
+        assert.equal(count, conversions)
+        -- Warm cache hit still rejects anonymous-union siblings and out-of-range signed bit-fields.
+        check([[
+            foreign import "anon_bits.h"
+            function bad() local _ = foreign ab_box { left = 1, right = 2 } end
+        ]], nil, nil, "'left' and 'right' are members of the same C union")
+        check([[
+            foreign import "anon_bits.h"
+            function bad(b: foreign *ab_box) b.s3 = ffi.AB_NEG5 end
+        ]], nil, nil, "bit-field 's3' of width 3 (-4..3)")
+        check([[
+            foreign import "anon_bits.h"
+            function bad(b: foreign *ab_box) b.i3 = ffi.AB_NEG4 end
+        ]], nil, nil, "bit-field 'i3' of width 3 (0..3)")
+        assert.equal(count, conversions)
+    end)
 end)

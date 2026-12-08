@@ -1035,13 +1035,13 @@ if not args.compile_only and not args.print_ast then
             linked_modules = resolver_context.linked_modules,
         },
         no_uv_bootstrap = args.no_uv_bootstrap == true,
-        -- Exactly the flags the final link appends: exported provider
-        -- streams, then the user's own.
-        argv = builds_program and (function()
+        -- Exactly the flags the final link appends (for both programs and
+        -- no-main providers): exported provider streams, then the user's own.
+        argv = (function()
             local argv = { table.unpack(driver.provider_link_flags(resolver_context)) }
             for _, flag in ipairs(driver.link_extra_flags()) do argv[#argv + 1] = flag end
             return argv
-        end)() or driver.link_extra_flags(),
+        end)(),
         toolchain = {
             compiler = output_request.toolchain,
             output_tools = output_tools,

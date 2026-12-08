@@ -2594,4 +2594,68 @@ describe("make playground-sdk directory ownership", function()
         assert.is_nil((strategy:stat(fresh_out)))
         files.remove(workspace)
     end)
+
+    it("refuses overlapping or symlinked --provider inputs and parses platform --print-c-objects", function()
+        local helpers = assert(loadfile(path.join(ROOT, "scripts/playground_sdk.lua")))()
+        -- Drive-letter, UNC, and POSIX absolute paths parse in order; wrong
+        -- counts or non-object lines fail closed.
+        assert.same({ "C:/work/.native/a.o", "D:\\work\\.native\\b.o", "/tmp/c.o" },
+            assert(helpers.parse_printed_c_objects(
+                "C:/work/.native/a.o\r\nD:\\work\\.native\\b.o\n/tmp/c.o\n", 3, "demo.a")))
+        local parsed, err = helpers.parse_printed_c_objects("C:/work/.native/a.o\n", 2, "demo.a")
+        assert.is_nil(parsed)
+        assert.matches("expected 2 --print-c-objects path(s), got 1", err, 1, true)
+        parsed, err = helpers.parse_printed_c_objects("relative/a.o\n", 1, "demo.a")
+        assert.is_nil(parsed)
+        assert.matches("unexpected --print-c-objects output", err, 1, true)
+
+        if platform.windows then return end
+        local workspace = temporary.name(); assert(os.remove(workspace)); files.mkdir(workspace)
+        local function run_provider(build_root, out_root, bundle_root, tree_root, extra)
+            local argv = { "env", "PREFIX=" .. PREFIX, "TITAN_INSTALL_TREE=" .. PREFIX,
+                path.join(PREFIX, "bin/lua"), path.join(ROOT, "scripts/playground_sdk.lua"),
+                build_root, out_root, ROOT, "--provider", bundle_root, "demo.a", tree_root }
+            for _, arg in ipairs(extra or {}) do argv[#argv + 1] = arg end
+            argv[#argv + 1] = "demo"
+            return run(argv, ROOT)
+        end
+        local bundle = path.join(workspace, "bundle")
+        files.write(path.join(bundle, ".playground-bundle"), "")
+        local tree = path.join(workspace, "project")
+        files.write(path.join(tree, "demo.titan"), "function answer(): integer return 42 end\n")
+        local fresh_out = path.join(workspace, "out")
+        -- Build dir inside PROVIDER_TREE must fail before copying or mutating.
+        local ok, output = run_provider(path.join(tree, "build"), fresh_out, bundle, tree)
+        assert.is_false(ok)
+        assert.matches("overlaps the provider source tree", output, 1, true)
+        assert.equal("function answer(): integer return 42 end\n", read(path.join(tree, "demo.titan")))
+        -- PROVIDER_TREE inside a previously marked build dir must fail before removal.
+        local marked_build = path.join(workspace, "marked-build")
+        files.write(path.join(marked_build, ".playground-build"), "")
+        local nested_tree = path.join(marked_build, "providers/demo")
+        files.write(path.join(nested_tree, "demo.titan"), "keep me\n")
+        ok, output = run_provider(marked_build, fresh_out, bundle, nested_tree)
+        assert.is_false(ok)
+        assert.matches("overlaps the provider source tree", output, 1, true)
+        assert.equal("keep me\n", read(path.join(nested_tree, "demo.titan")))
+        -- Output overlapping the input bundle or dependency path fails closed.
+        ok, output = run_provider(path.join(workspace, "b1"), bundle, bundle, tree)
+        assert.is_false(ok)
+        assert.matches("overlaps the input playground bundle", output, 1, true)
+        local dep_dir = path.join(workspace, "dep")
+        files.mkdir(dep_dir)
+        ok, output = run_provider(path.join(workspace, "b2"), dep_dir, bundle, tree, { "--provider-path", dep_dir })
+        assert.is_false(ok)
+        assert.matches("overlaps a dependency provider directory", output, 1, true)
+        -- Symlink cycle inside PROVIDER_TREE is refused before any write.
+        local cyc_tree = path.join(workspace, "cyc")
+        files.write(path.join(cyc_tree, "demo.titan"), "function f(): integer return 1 end\n")
+        assert(lfs.link(cyc_tree, path.join(cyc_tree, "loop"), true))
+        ok, output = run_provider(path.join(workspace, "b3"), fresh_out, bundle, cyc_tree)
+        assert.is_false(ok)
+        assert.matches("contains symbolic link", output, 1, true)
+        assert.equal("function f(): integer return 1 end\n", read(path.join(cyc_tree, "demo.titan")))
+        assert.is_nil((strategy:stat(fresh_out)))
+        files.remove(workspace)
+    end)
 end)

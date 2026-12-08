@@ -637,6 +637,15 @@ function adjust_explist(exps, demand, st, errors)
     if adjusted.open_source and not demand.defer_open_check
        and adjusted.open_type._tag ~= "Type.Invalid"
        and adjusted.open_target._tag ~= "Type.Invalid"
+       and open_adjustment
+       and not demand.allow_temporary_c_owner
+       and decays_c_owner(open_adjustment)
+       and is_temporary_c_owner(adjusted.open_source) then
+        reject_temporary_c_owner(errors, adjusted.open_source.loc,
+            adjusted.open_type, adjusted.open_target, demand.term)
+    elseif adjusted.open_source and not demand.defer_open_check
+       and adjusted.open_type._tag ~= "Type.Invalid"
+       and adjusted.open_target._tag ~= "Type.Invalid"
        and not open_adjustment then
         if report_interface_failure(
                 errors, adjusted.open_source.loc,
@@ -1071,8 +1080,14 @@ function generic_finish_positional_constructor(node, st, errors, container_tag,
             open_interface_failure =
             checker_assignment_adjustment(source, etype, st)
         if source._tag ~= "Type.Invalid"
+           and open_adjustment
+           and decays_c_owner(open_adjustment)
+           and is_temporary_c_owner(adjusted.open_source) then
+            reject_temporary_c_owner(errors, adjusted.open_source.loc,
+                source, etype, positional_initializer_term(container_tag))
+        elseif source._tag ~= "Type.Invalid"
            and not open_adjustment then
-            if report_interface_failure(
+            if report_interface_conversion_failure(
                     errors, adjusted.open_source.loc,
                     open_interface_failure) then
                 -- The matcher emitted the source-level Interface failure.

@@ -1005,7 +1005,8 @@ function projected_c_field(root, name, projection, st)
         if index == #path then
             local projected = types.CField(
                 root, name, field.type,
-                field.bitfield, field.flexible_array)
+                field.bitfield, field.flexible_array,
+                field.anon_path, field.explicit_signed)
             projected._macro_projection = projection
             return projected
         end
@@ -1109,18 +1110,27 @@ local function foreign_frame_decl(decl)
         and func_stack[decl._funcdepth].foreign and true or false
 end
 
-local function coercion_op(adjustment)
-    if not adjustment then return nil end
-    local coercion = adjustment.kind == "direct_coercion"
-        and adjustment.coercion or adjustment
-    return coercion.kind == "coercion" and coercion.op or nil
+local function inner_coercion_op(plan)
+    if type(plan) ~= "table" then return nil end
+    if plan.kind == "direct_coercion" then
+        return inner_coercion_op(plan.coercion)
+    elseif plan.kind ~= "coercion" then
+        return nil
+    end
+    local op = plan.op
+    if op == "option_map" or op == "option_wrap" or op == "option_force" then
+        return inner_coercion_op(plan.inner)
+    end
+    return op
 end
 
 -- Rule A6 of a state-adopting block (work order W2): storage that only the
--- block's frame keeps alive (a Titan string, an owned C value, the address
--- of an automatic C object of the block) cannot leave it implicitly through
--- a `return` of the block or a store into a C place of the enclosing foreign
--- function. A written cast remains the explicit escape.
+-- block's frame keeps alive (a Titan string, an owned C value, or the address
+-- of any block-local C variable — scalar, pointer out-parameter, aggregate,
+-- or array) cannot leave it implicitly through a `return` of the block or a
+-- store into a C place of the enclosing foreign function. Copying an
+-- externally owned pointer value stays allowed; a written cast remains the
+-- explicit escape.
 function checker._adopt_escape(source, target, adjustment, errors, use, sink)
     local frame = func_stack[#func_stack]
     if not (frame and frame.adopt) or not adjustment then return false end
@@ -1128,14 +1138,18 @@ function checker._adopt_escape(source, target, adjustment, errors, use, sink)
         or (sink and sink._tag ~= "Type.CField"
             and foreign_frame_decl(place_root_decl(sink, true)))
     if not escapes then return false end
-    local op = coercion_op(adjustment)
+    local op = inner_coercion_op(adjustment)
     local borrowed = op == "string_to_c_pointer" or decays_c_owner(adjustment)
-    if not borrowed and (op == "c_address" or op == "mutable_c_address"
-                         or op == "c_pointer" or op == "c_object_to_void_pointer") then
-        local decl = place_root_decl(source, false)
-        borrowed = decl and decl._tag == "Ast.Decl"
-            and decl._funcdepth == #func_stack
-            and types.is_c_aggregate(decl._type)
+    if not borrowed then
+        local takes_local_address = op == "c_address"
+            or op == "mutable_c_address"
+            or ((op == "c_pointer" or op == "c_object_to_void_pointer")
+                and types.is_c_array(source._type))
+        if takes_local_address then
+            local decl = place_root_decl(source, false)
+            borrowed = decl ~= nil and decl._tag == "Ast.Decl"
+                and decl._funcdepth == #func_stack
+        end
     end
     if not borrowed then return false end
     checker.typeerror(errors, source.loc,
@@ -1576,9 +1590,13 @@ end
 function checker._c_integer_sink_range(target, proof, field, st)
     local profile = ensure_c_profile(st)
     if not profile then return nil end
-    if field and math.type(field.bitfield) == "integer" then
+    if field and field.bitfield ~= nil then
+        if math.type(field.bitfield) ~= "integer" then
+            return nil
+        end
         local trait = csemantics.numeric_trait(profile, field.type)
-        return trait and csemantics.bit_field_range(trait, field.bitfield)
+        return trait and csemantics.bit_field_range(
+            trait, field.bitfield, field.explicit_signed)
     end
     local resolved = c_resolve(target)
     if resolved._c_enum_identity and not resolved._c_enum_enumerator then
@@ -1616,7 +1634,7 @@ function checker._c_constant_sink(source, target, errors, use, sink, st)
        or not source._type or c_resolve(source._type)._tag ~= "Type.CInteger" then
         return nil
     end
-    local bit_field = field and math.type(field.bitfield) == "integer"
+    local bit_field = field and field.bitfield ~= nil
         and checker._foreign_function_depth == 0
     if not bit_field then
         if checker_assignment_adjustment(source._type, target, st) then

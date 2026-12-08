@@ -30,6 +30,22 @@ local HEADER = [[
     #define px p.x
     #define px_again p.x
     #define deep min.x
+    typedef struct sl_anon_outer {
+        int tag;
+        union {
+            int first;
+            int second;
+            struct { int a; int b; };
+        };
+        union {
+            int u2_x;
+            int u2_y;
+        };
+    } sl_anon_outer;
+    typedef union sl_union_anon_struct {
+        struct { int sa; int sb; };
+        double d;
+    } sl_union_anon_struct;
 
     extern int sl_by_value(sl_point p);
     extern int sl_by_const(const sl_point *p);
@@ -147,6 +163,24 @@ describe("C struct literal checking", function()
             "'i' and 'd' are members of the same C union")
         rejects("function f() local _ = foreign sl_named { arr = nil } end",
             "array field 'arr' cannot be set in a C struct literal")
+        -- Anonymous unions preserve physical union boundaries; anonymous
+        -- structs inside unions allow sibling members together.
+        rejects("function f() local _ = foreign sl_anon_outer { first = 1, second = 2 } end",
+            "'first' and 'second' are members of the same C union")
+        rejects("function f() local _ = foreign sl_anon_outer { first = 1, a = 2 } end",
+            "'first' and 'a' are members of the same C union")
+        rejects("function f() local _ = foreign sl_anon_outer { u2_x = 1, u2_y = 2 } end",
+            "'u2_x' and 'u2_y' are members of the same C union")
+        rejects("function f() local _ = foreign sl_union_anon_struct { sa = 1, d = 2.0 } end",
+            "'sa' and 'd' are members of the same C union")
+        accepts([[
+            function f(): integer
+                local o = foreign sl_anon_outer { tag = 1, a = 2, b = 3, u2_x = 4 }
+                local u = foreign sl_union_anon_struct { sa = 5, sb = 6 }
+                return o.a as integer + o.b as integer + o.u2_x as integer
+                    + u.sa as integer + u.sb as integer
+            end
+        ]])
     end)
 
     it("checks each value with the ordinary store coercion", function()
@@ -225,6 +259,64 @@ describe("C struct literal checking", function()
                     + ffi.sl_mutable_ints(p) as integer
             end
         ]])
+        -- Named call arguments to const pointers keep the temporary alive
+        -- until the call returns; synthesized constructors, Option pointers,
+        -- explicit address casts, and cast-wrapped rvalues do not.
+        accepts([[
+            local function take_const(p: foreign const *sl_point): integer
+                return p.x as integer
+            end
+            local function take_const_opt(p: (foreign const *sl_point)?): integer
+                if p then return p.x as integer end
+                return 0
+            end
+            function f(): integer
+                return take_const { p = foreign sl_point { x = 4 } }
+                    + take_const_opt(foreign sl_point { x = 5 })
+                    + take_const_opt { p = foreign sl_point { x = 6 } }
+            end
+        ]])
+        rejects([[
+            record StorePtr
+                ptr: foreign const *sl_point
+            end
+            function f(): StorePtr
+                return StorePtr(foreign sl_point { x = 1 })
+            end
+        ]], "points into a temporary")
+        rejects([[
+            record StoreArr
+                ptr: foreign const *int
+            end
+            function f(): StoreArr
+                return StoreArr { ptr = foreign sl_named {}.arr }
+            end
+        ]], "points into a temporary")
+        rejects([[
+            function f(): (foreign const *int)?
+                return foreign sl_named {}.arr
+            end
+        ]], "points into a temporary")
+        rejects([[
+            function f()
+                local p = foreign sl_point { x = 1 } as foreign const *sl_point
+            end
+        ]], "points into a temporary")
+        rejects([[
+            function f()
+                local p = foreign sl_named {}.arr as (foreign const *int)?
+            end
+        ]], "points into a temporary")
+        rejects([[
+            function f()
+                (foreign sl_point { x = 1 } as foreign sl_point).x = 2
+            end
+        ]], "a C struct literal is a temporary")
+        rejects([[
+            function f(): integer
+                return ffi.sl_by_mutable(foreign sl_point { x = 1 } as foreign sl_point) as integer
+            end
+        ]], "a C struct literal is a temporary; bind it to a local to pass it as a mutable 'foreign *sl_point'")
     end)
 
     it("treats a by-value call result as a temporary but not the storage its pointers name", function()

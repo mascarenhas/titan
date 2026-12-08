@@ -145,5 +145,82 @@ describe("temporary owned C values", function()
                 local p: foreign *int = existing or foreign int.new_array(1)
             end
         ]])
+        -- Non-first fixed results (`Ast.ExpExtra`), open results, and
+        -- projections out of temporary containers have no retained owner.
+        rejects(RECORDS .. [[
+            local function make_pair(): (integer, owned int[])
+                return 1, foreign int.new_array(1)
+            end
+            function f(): (integer, foreign *int)
+                return make_pair()
+            end
+        ]])
+        rejects(RECORDS .. [[
+            local function make_pair(): (integer, owned int[])
+                return 1, foreign int.new_array(1)
+            end
+            function f()
+                local a: integer, p: foreign *int = make_pair()
+            end
+        ]])
+        rejects(RECORDS .. [[
+            local function make_holder(): Holder
+                return Holder { ptr = nil, buf = foreign char.new_array(4) }
+            end
+            function f()
+                local text: foreign *char = make_holder().buf
+            end
+        ]])
+        rejects(RECORDS .. [[
+            local function make_array(): {owned int[]}
+                return { foreign int.new_array(1) }
+            end
+            function f(fallback: owned int[])
+                local p: foreign *int = make_array()[1] or fallback
+            end
+        ]])
+        rejects(RECORDS .. [[
+            local function make_flex(): (...: owned int[])
+                return foreign int.new_array(1)
+            end
+            function f(): {foreign *int}
+                return { make_flex() }
+            end
+        ]])
+        rejects(RECORDS .. [[
+            local function make_flex(): (...: owned int[])
+                return foreign int.new_array(1)
+            end
+            function f(): {integer: foreign *int}
+                return { make_flex() }
+            end
+        ]])
+        rejects(RECORDS .. [[
+            local function make_array(): {owned int[]}
+                return { foreign int.new_array(1) }
+            end
+            function f(): {foreign *int}
+                return { ...make_array()[1, 1] }
+            end
+        ]])
+        -- Projections through rooted containers and call-scoped borrows stay legal.
+        accepts(RECORDS .. [[
+            local function make_flag(): boolean return true end
+            local function make_holder(): Holder
+                return Holder { ptr = nil, buf = foreign char.new_array(4) }
+            end
+            local function make_pair(): (integer, owned int[])
+                return 1, foreign int.new_array(1)
+            end
+            local function take_two(n: integer, p: foreign *int): integer
+                return n
+            end
+            function f(holders: {Holder}, maybe_existing: (owned int[])?, existing: owned int[]): integer
+                local from_rooted: foreign *char = holders[1].buf
+                local guarded: foreign *int = maybe_existing or existing
+                local count = ffi.dc_count(make_holder().buf)
+                return take_two(make_pair()) + count
+            end
+        ]])
     end)
 end)

@@ -249,10 +249,14 @@ function completion_c_literal_fields(field,typ,written,st)
         result.quality='unresolved'
         return true
     end
+    if aggregate._c_tag_scope=='file' and aggregate.tagname then
+        local record=st:find_c_file_tag(aggregate.tagname,aggregate._tag=='Type.CStruct' and 'struct' or 'union')
+        if record and record.canonical and record.canonical.complete then aggregate=record.canonical end
+    end
     local taken={}
     for _,name in ipairs(written) do
         local decl=c_field_decl(typ,name,st)
-        if decl then taken[decl._macro_projection and table.concat(decl._macro_projection.path,'.') or decl.name]=true end
+        if decl then taken[#taken+1]=checker._c_literal_slot_path(aggregate,decl) end
     end
     local names={}
     for _,member in ipairs(aggregate.fields or {}) do names[member.name]=true end
@@ -261,8 +265,12 @@ function completion_c_literal_fields(field,typ,written,st)
     for name in pairs(names) do
         local decl=c_field_decl(typ,name,st)
         if decl and not types.is_c_array(decl.type) then
-            local path=decl._macro_projection and table.concat(decl._macro_projection.path,'.') or decl.name
-            if not taken[path] then
+            local slot=checker._c_literal_slot_path(aggregate,decl)
+            local blocked=false
+            for _,earlier in ipairs(taken) do
+                if checker._c_literal_conflict(earlier,slot) then blocked=true;break end
+            end
+            if not blocked then
                 add(result,name,decl.type,decl,'foreign-value','c:'..types.tostring(aggregate),'dot',0,true)
             end
         end

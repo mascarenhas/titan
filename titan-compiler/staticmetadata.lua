@@ -2663,26 +2663,6 @@ local function parse_archive(bytes, origin, options, context)
     }
 end
 
--- List the object members of a regular archive as `{ name, kind }` records in
--- archive order, where `kind` is the member's object format by magic ("wasm",
--- "elf", "macho", "coff", ...) or nil when unrecognized. Symbol indexes and
--- name tables are not listed. Thin, truncated and otherwise malformed
--- archives fail as they do in scan_bytes; the members are not parsed.
-function staticmetadata.archive_member_kinds(bytes, origin)
-    origin = public_origin(origin)
-    return guarded(function()
-        local members = {}
-        for _, record in ipairs(read_archive_records(bytes, origin, {})) do
-            if not record.index_kind then
-                members[#members + 1] = {
-                    name = record.display_name,
-                    kind = object_magic_kind(record.bytes),
-                }
-            end
-        end
-        return members
-    end)
-end
 
 local function fat_slice_origin(origin, slice)
     return origin .. ": fat slice #" .. tostring(slice.ordinal) ..
@@ -2886,6 +2866,51 @@ local function parse_fat(bytes, origin, options)
         result.selected_slice = selected
     end
     return result
+end
+
+-- Structurally classify every object member of a regular archive (or universal
+-- Mach-O fat archive) as `{ name, kind }` records in archive order without
+-- requiring a target fingerprint. Symbol indexes and name tables are not
+-- listed. Thin, truncated, and otherwise malformed archives, final non-relocatable
+-- images (such as Wasm modules without a linking section), and truncated object
+-- members fail as they do in scan_bytes.
+function staticmetadata.archive_member_kinds(bytes, origin)
+    origin = public_origin(origin)
+    return guarded(function()
+        if object_magic_kind(bytes) == "fat" then
+            local fat = parse_fat(bytes, origin, {})
+            local members = {}
+            for _, slice in ipairs(fat.slices or {}) do
+                if slice.kind == "archive" then
+                    for _, record in ipairs(slice.members or {}) do
+                        members[#members + 1] = {
+                            name = record.display_name,
+                            kind = record.object.format,
+                        }
+                    end
+                elseif slice.kind == "object" then
+                    members[#members + 1] = {
+                        name = "slice#" .. tostring(slice.ordinal),
+                        kind = slice.format,
+                    }
+                end
+            end
+            return members
+        end
+        local members = {}
+        for _, record in ipairs(read_archive_records(bytes, origin, {})) do
+            if not record.index_kind then
+                local member_origin = archive_member_origin(origin, record)
+                local object = classify_object_internal(
+                    record.bytes, member_origin, nil, {})
+                members[#members + 1] = {
+                    name = record.display_name,
+                    kind = object.format,
+                }
+            end
+        end
+        return members
+    end)
 end
 
 function staticmetadata.select_fat_slice(container, target)

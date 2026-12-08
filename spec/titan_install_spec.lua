@@ -535,7 +535,7 @@ describe("Titan module publication preflight", function()
         return private
     end
 
-    -- A regular GNU archive; the installer classifies members by magic only.
+    -- Structurally valid minimal relocatable Wasm and ELF64 objects.
     local function archive(members)
         local parts = { "!<arch>\n" }
         for _, member in ipairs(members) do
@@ -546,9 +546,18 @@ describe("Titan module publication preflight", function()
         end
         return table.concat(parts)
     end
-    local wasm_object = "\0asm\1\0\0\0"
-    local wasm_archive = archive({ { "cui.o", wasm_object }, { "payload.o", wasm_object .. "\0" } })
-    local native_archive = archive({ { "cui.o", "\127ELF\2\1\1\0" } })
+    local wasm_object = "\0asm\1\0\0\0\0\9\7linking\2"
+    local wasm_final_image = "\0asm\1\0\0\0\1\4\1\96\0\0\3\2\1\0\7\5\1\1f\0\0\10\4\1\2\0\11"
+    local wasm_truncated = "\0asm\1\0\0\0\0\9\7link"
+    local elf_object = "\127ELF\2\1\1" .. string.rep("\0", 9) ..
+        "\1\0\62\0\1\0\0\0" .. string.rep("\0", 16) ..
+        "\72\0\0\0\0\0\0\0" .. "\0\0\0\0" .. "\64\0\0\0\0\0\64\0\2\0\1\0" ..
+        string.rep("\0", 8) .. string.rep("\0", 64) ..
+        "\0\0\0\0\3\0\0\0" .. string.rep("\0", 16) ..
+        "\64\0\0\0\0\0\0\0\1\0\0\0\0\0\0\0" .. string.rep("\0", 8) ..
+        "\1\0\0\0\0\0\0\0" .. string.rep("\0", 8)
+    local wasm_archive = archive({ { "cui.o", wasm_object }, { "payload.o", wasm_object } })
+    local native_archive = archive({ { "cui.o", elf_object } })
     local browser = "lib/titan-browser/0.6"
 
     local function browser_sdk()
@@ -801,13 +810,20 @@ describe("Titan module publication preflight", function()
             { "browser/pkg/titan.a", wasm_archive, "does not name a Titan module" },
             { "browser/9pkg/sub.a", wasm_archive, "does not name a Titan module" },
             { "browser/cui.a", native_archive, "is not a WebAssembly object" },
-            { "browser/cui.a", archive({ { "a.o", wasm_object }, { "b.o", "\127ELF\2\1\1\0" } }),
+            { "browser/cui.a", archive({ { "a.o", wasm_object }, { "b.o", elf_object } }),
                 "is not a WebAssembly object" },
+            { "browser/cui.a", archive({ { "img.o", wasm_final_image } }),
+                "Wasm object has no linking section" },
+            { "browser/cui.a", archive({ { "bare.o", "\0asm\1\0\0\0" } }),
+                "Wasm object has no linking section" },
+            { "browser/cui.a", archive({ { "trunc.o", wasm_truncated } }),
+                "invalid browser provider archive" },
             { "browser/cui.a", "!<thin>\n", "thin archives are not supported" },
             { "browser/cui.a", "!<arch>\n", "has no object members" },
             { "browser/cui.a", truncated, "invalid browser provider archive" },
             { "browser/cui.a", "payload", "invalid browser provider archive" },
             { "modules/cui.a", wasm_archive, "is a WebAssembly object" },
+            { "modules/cui.a", "not an archive", "invalid native module archive" },
         }) do
             local private = stage("first", case[1], case[2])
             stage("first", "include/valid.h")

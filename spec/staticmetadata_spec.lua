@@ -1237,27 +1237,37 @@ return {
             end
         end)
 
-        it("classifies regular archive members by object magic", function()
+        it("classifies regular archive members structurally without a target fingerprint", function()
             local function member(name, data)
                 return string.format("%-16s%-12s%-6s%-6s%-8s%-10d`\n", name, "0", "0", "0", "644",
                     #data) .. data .. (#data % 2 == 1 and "\n" or "")
             end
+            local valid_wasm = "\0asm\1\0\0\0\0\9\7linking\2"
+            local valid_elf = elf_object("", { section_name = ".text" })
             local long = "a-rather-long-member-name.o"
             local gnu = "!<arch>\n" .. member("/", "\0\0\0\0") .. member("//", long .. "/\n") ..
-                member("/0", "\0asm\1\0\0\0") .. member("elf.o/", "\127ELF\2\1\1\0\0") ..
-                member("text.o/", "plain")
-            assert.same({ { name = long, kind = "wasm" }, { name = "elf.o", kind = "elf" },
-                { name = "text.o" } }, assert(staticmetadata.archive_member_kinds(gnu, "gnu.a")))
+                member("/0", valid_wasm) .. member("elf.o/", valid_elf)
+            assert.same({ { name = long, kind = "wasm" }, { name = "elf.o", kind = "elf" } },
+                assert(staticmetadata.archive_member_kinds(gnu, "gnu.a")))
             local bsd = "!<arch>\n" .. member("#1/20", "__.SYMDEF SORTED\0\0\0\0") ..
-                member("#1/8", "wasm.o\0\0\0asm\1\0\0\0")
+                member("#1/8", "wasm.o\0\0" .. valid_wasm)
             assert.same({ { name = "wasm.o", kind = "wasm" } },
                 assert(staticmetadata.archive_member_kinds(bsd, "bsd.a")))
             assert.same({}, assert(staticmetadata.archive_member_kinds("!<arch>\n", "empty.a")))
+            -- A final linked Wasm image (valid module, no linking section), an
+            -- empty 8-byte core module, a truncated Wasm object, and plain text
+            -- are all rejected structurally.
+            local final_wasm = "\0asm\1\0\0\0\1\4\1\96\0\0\3\2\1\0\7\5\1\1f\0\0\10\4\1\2\0\11"
+            local truncated_wasm = "\0asm\1\0\0\0\0\9\7link"
             for _, case in ipairs({
                 { "!<thin>\n", "thin archives are not supported" },
                 { "not an archive", "invalid regular archive magic" },
                 { gnu:sub(1, -4), "outside the input" },
-                { "!<arch>\n" .. member("/7", "\0asm\1\0\0\0"), "no long-name table" },
+                { "!<arch>\n" .. member("/7", valid_wasm), "no long-name table" },
+                { "!<arch>\n" .. member("img.wasm/", final_wasm), "Wasm object has no linking section" },
+                { "!<arch>\n" .. member("empty.o/", "\0asm\1\0\0\0"), "Wasm object has no linking section" },
+                { "!<arch>\n" .. member("trunc.o/", truncated_wasm), "outside the input" },
+                { "!<arch>\n" .. member("text.o/", "plain"), "unsupported native object format" },
             }) do
                 local members, err = staticmetadata.archive_member_kinds(case[1], "bad.a")
                 assert.is_nil(members)

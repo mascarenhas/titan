@@ -147,6 +147,15 @@ function types.CUnion(cname, tagname, typedef, fields, complete, origin,
     return result
 end
 
+local raw_CField = types.CField
+function types.CField(owner, name, typ, bitfield, flexible_array,
+                      anon_path, explicit_signed)
+    local result = raw_CField(owner, name, typ, bitfield, flexible_array)
+    if anon_path and #anon_path > 0 then result.anon_path = anon_path end
+    if explicit_signed then result.explicit_signed = true end
+    return result
+end
+
 -- Keep the pre-generics constructors source-compatible while making the
 -- generic surface metadata explicit. An absent scope means that the
 -- descriptor is ordinary and its binder list is therefore empty.
@@ -766,9 +775,24 @@ function types.is_exportable_c_type_graph(root)
                     and type(typ.fields) == "table"
                 if ok then
                     for _, field in ipairs(typ.fields) do
+                        local valid_anon = field.anon_path == nil
+                        if not valid_anon and type(field.anon_path) == "table" then
+                            local alen = dense_plain_list_length(field.anon_path)
+                            valid_anon = alen ~= nil and alen > 0
+                            for i = 1, alen or 0 do
+                                local step = field.anon_path[i]
+                                if type(step) ~= "string"
+                                   or not step:match("^#[su][1-9][0-9]*$") then
+                                    valid_anon = false
+                                    break
+                                end
+                            end
+                        end
                         if field._tag ~= "Type.CField" or not c_identifier(field.name)
                            or field.flexible_array ~= false
                            or field.bitfield ~= nil and not types.valid_c_extent(field.bitfield)
+                           or not valid_anon
+                           or (field.explicit_signed ~= nil and field.explicit_signed ~= true)
                            or not visit(field.type, "field")
                            or field.type._tag == "Type.CFunction"
                            or field.type._tag == "Type.COwned" then
@@ -2393,6 +2417,8 @@ type_equals = function(t1, t2, seen)
         return t1.name == t2.name and
                same_value(t1.bitfield, t2.bitfield, seen) and
                t1.flexible_array == t2.flexible_array and
+               same_value(t1.anon_path, t2.anon_path, seen) and
+               (t1.explicit_signed == true) == (t2.explicit_signed == true) and
                type_equals(t1.owner, t2.owner, seen) and
                type_equals(t1.type, t2.type, seen)
     elseif tag1 == "Type.CTypedef" then
@@ -5899,11 +5925,18 @@ function types.serialize(t, seen_ctypes)
             table.concat(fields, ",") .. "}," ..
             tostring(t.complete or false) .. tail .. ")"
     elseif tag == "Type.CField" then
+        local tail = ""
+        if t.explicit_signed then
+            tail = "," .. (t.anon_path and serialize_names(t.anon_path) or "nil")
+                .. ",true"
+        elseif t.anon_path then
+            tail = "," .. serialize_names(t.anon_path)
+        end
         return "CField(nil," ..
             string.format("%q", t.name) .. "," ..
             types.serialize(t.type, seen_ctypes) .. "," ..
             util.tostring(t.bitfield) .. "," ..
-            tostring(t.flexible_array or false) .. ")"
+            tostring(t.flexible_array or false) .. tail .. ")"
     elseif tag == "Type.CTypedef" then
         local name = types.c_reference_key(t)
         if seen_ctypes[name] then

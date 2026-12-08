@@ -3632,6 +3632,7 @@ local portable_c_descriptor_fields = {
     ["Type.CField"] = {
         _tag = true, owner = true, name = true, type = true,
         bitfield = true, flexible_array = true,
+        anon_path = true, explicit_signed = true,
     },
 }
 
@@ -5442,31 +5443,46 @@ local function inspect_static_provider(context, filename, relative)
         entry.type = modtype
         entry.layout_inventory = entry.decoded_layouts
     end
-    -- One physical provider exports one link stream: every module of an
-    -- invocation carries the same one. A framework entry can only ever become
-    -- a Darwin linker argument.
-    local exported
-    for index, name in ipairs(not browser and provider.key_order or {}) do
+    -- A physical provider may come from one invocation (every module shares
+    -- the same exported link stream) or from composing archive-only
+    -- dependencies into a provider pair (whose modules retain their own
+    -- streams). Order modules by dependency (dependents before dependencies)
+    -- and concatenate each distinct consecutive non-empty stream verbatim.
+    -- A framework entry can only ever become a Darwin linker argument.
+    local names = not browser and provider.key_order or {}
+    local index_of, edges = {}, {}
+    for index, name in ipairs(names) do
+        index_of[name], edges[index] = index, {}
         local stream = provider.entries[name].link_inputs
-        local encoded = stream and table.concat(stream, "\n") or ""
-        local err
-        if index == 1 then
-            exported, provider.link_inputs = encoded, stream
-        elseif encoded ~= exported then
-            err = "static provider '" .. filename .. "' has modules that disagree on " ..
-                "their exported link inputs (module '" .. name .. "')"
-        end
-        for _, input in ipairs(not err and not driver.IS_DARWIN and stream or {}) do
+        for _, input in ipairs(not driver.IS_DARWIN and stream or {}) do
             if input:sub(1, 2) == "f:" then
-                err = "static provider '" .. filename .. "' exports framework '" ..
+                local err = "static provider '" .. filename .. "' exports framework '" ..
                     input:sub(3) .. "' (--export-framework), which only a macOS link can use"
-                break
+                context.provider_cache[filename] = { error = err }
+                return nil, err
             end
         end
-        if err then
-            context.provider_cache[filename] = { error = err }
-            return nil, err
+    end
+    for index, name in ipairs(names) do
+        local entry = provider.entries[name]
+        for _, imported in ipairs(entry.imports or {}) do
+            local target = index_of[imported]
+            if target and target ~= index then edges[index][target] = true end
         end
+    end
+    if #names > 0 then
+        local combined, last_encoded = {}, nil
+        for _, index in ipairs(perf.dependency_order(#names, edges)) do
+            local stream = provider.entries[names[index]].link_inputs
+            if stream and #stream > 0 then
+                local encoded = table.concat(stream, "\n")
+                if encoded ~= last_encoded then
+                    for _, input in ipairs(stream) do combined[#combined + 1] = input end
+                    last_encoded = encoded
+                end
+            end
+        end
+        if #combined > 0 then provider.link_inputs = combined end
     end
     context.provider_cache[filename] = provider
     return provider
@@ -14449,10 +14465,11 @@ end
 -- policy. Callers validate its complete protocol set with
 -- validate_library_image and remove it after use.
 function driver.compile_archive_validation_image(
-        output, archive, link, verbose, extra_objects, module_names)
+        output, archive, link, verbose, extra_objects, module_names,
+        provider_flags)
     return driver.compile_library_output(
         output, {}, link, verbose, extra_objects, { archive }, nil, nil,
-        module_names)
+        module_names, provider_flags)
 end
 
 -- PE exports need the public raw declarations even when a fresh publication
@@ -14494,7 +14511,7 @@ do
 local function prepare_library_link(soname, libnames, link, verbose,
                                     extra_objects, static_archives,
                                     ordered_payload, install_name,
-                                    module_names, dsymutil)
+                                    module_names, dsymutil, provider_flags)
     if platform.windows and (not module_names or #module_names == 0) then
         return nil, "Windows DLL linking requires its logical module inventory"
     end
@@ -14567,6 +14584,7 @@ local function prepare_library_link(soname, libnames, link, verbose,
             table.insert(args, "-l" .. lib)
         end
     end
+    append_argv(args, provider_flags or {})
     append_argv(args, driver.link_extra_flags())
     return {
         argv = args,
@@ -14595,10 +14613,10 @@ end
 function driver.compile_library_output(soname, libnames, link, verbose,
                                        extra_objects, static_archives,
                                        ordered_payload, install_name,
-                                       module_names)
+                                       module_names, provider_flags)
     local prepared, err = prepare_library_link(soname, libnames, link,
         verbose, extra_objects, static_archives, ordered_payload,
-        install_name, module_names)
+        install_name, module_names, nil, provider_flags)
     if not prepared then return nil, err end
     return finish_library_link(prepared, verbose,
         driver.run_link_command(prepared.argv, verbose, prepared.soname))
@@ -14732,15 +14750,23 @@ function driver.link_provider_pair(request)
         -- One native slot keeps the historical fully serial order.
         local overlap = slots.limit > 1
 
+        local provider_flags = driver.provider_link_flags(request.context)
+        local provider_note = driver.provider_link_note(request.context)
+        local function provider_link_failure(kind, term, code)
+            local message = link_failure(kind, provider, term, code)
+            return provider_note and (message .. "\n" .. provider_note) or message
+        end
+
         local dso_link, dso_err = prepare_library_link(dso, request.libnames,
             request.link, verbose, nil, request.static_archives,
-            request.ordered_payload, request.public_dso, module_names, request.dsymutil)
+            request.ordered_payload, request.public_dso, module_names,
+            request.dsymutil, provider_flags)
         -- The final-link certificate's linker dependency report belongs to
         -- the public DSO link only, never to the archive validation image.
         if dso_link then append_argv(dso_link.argv, request.final_link_flags) end
         local launched = dso_link
         if dso_link then launched, dso_err = launch_now(1, dso_link, verbose) end
-        if not launched then return link_failure("library", provider, dso_err) end
+        if not launched then return provider_link_failure("library", dso_err) end
 
         local archive_err
         local function build_archive()
@@ -14756,10 +14782,10 @@ function driver.link_provider_pair(request)
         local function prepare_image()
             image_link, image_err = prepare_library_link(
                 image, {}, request.link, verbose, nil, { archive },
-                nil, nil, module_names, request.dsymutil)
+                nil, nil, module_names, request.dsymutil, provider_flags)
             if not image_link then
-                image_err = link_failure(
-                    "archive validation image", provider, image_err)
+                image_err = provider_link_failure(
+                    "archive validation image", image_err)
             end
             return image_link
         end
@@ -14798,7 +14824,7 @@ function driver.link_provider_pair(request)
         if not waited then return wait_err end
         local linked, term, code = finish(1)
         check_interrupt()
-        if not linked then return link_failure("library", provider, term, code) end
+        if not linked then return provider_link_failure("library", term, code) end
         if not overlap then build_archive() end
         if not archive_result then
             return "failed to build static provider '" .. provider .. "': " ..
@@ -14835,7 +14861,7 @@ function driver.link_provider_pair(request)
         linked, term, code = finish(2)
         check_interrupt()
         if not linked then
-            return link_failure("archive validation image", provider, term, code)
+            return provider_link_failure("archive validation image", term, code)
         end
         valid, validation_err = validate_image(
             image, "archive-backed provider for '" .. provider .. "'")

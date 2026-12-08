@@ -155,6 +155,9 @@ local function anonymous_aggregates_compatible(
            or lfield.name ~= rfield.name
            or not same_declaration_value(
                 lfield.bitfield, rfield.bitfield)
+           or not same_declaration_value(
+                lfield.anon_path, rfield.anon_path)
+           or (lfield.explicit_signed == true) ~= (rfield.explicit_signed == true)
            or lfield.flexible_array ~= rfield.flexible_array
            or not declaration_types_compatible(
                 lfield.type, rfield.type, seen, false, true,
@@ -204,6 +207,9 @@ local function prototype_tag_reextractions_compatible(
            or lfield.name ~= rfield.name
            or not same_declaration_value(
                 lfield.bitfield, rfield.bitfield)
+           or not same_declaration_value(
+                lfield.anon_path, rfield.anon_path)
+           or (lfield.explicit_signed == true) ~= (rfield.explicit_signed == true)
            or lfield.flexible_array ~= rfield.flexible_array
            or not declaration_types_compatible(
                 lfield.type, rfield.type, seen, false,
@@ -871,6 +877,14 @@ local function has_const_qualifier(quals)
     return false
 end
 
+local function has_explicit_signed_token(raw)
+    if type(raw) ~= "table" then return false end
+    for _, token in ipairs(raw) do
+        if token == "signed" then return true end
+    end
+    return false
+end
+
 local function c_member_nonassignable(typ, seen)
     if not typ then return false end
     if has_const_qualifier(types.c_type_qualifiers(typ)) then return true end
@@ -905,9 +919,14 @@ local function populate_struct_or_union(st, owner, ftype)
         if not field.anonymous and field.name then
             local ftyp, err, fquals = convert_type(st, field)
             if not ftyp then return nil, err end
+            local explicit_signed = field.bitfield
+                and has_explicit_signed_token(field._declarator_base or field.type)
+                or nil
             local cfield = types.CField(owner, field.name, ftyp,
                 field.bitfield and field.width or nil,
-                field.flexible_array and true or false)
+                field.flexible_array and true or false,
+                field._anon_path and copy_list(field._anon_path) or nil,
+                explicit_signed)
             table.insert(fields, cfield)
             fields[field.name] = cfield
             has_fam = has_fam or (field.flexible_array and true or false)

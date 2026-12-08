@@ -676,6 +676,17 @@ describe("C bool and Titan boolean", function()
                 return ffi.fb_ticks as integer - before
             end
 
+            function truthy_int_and_raw(i: integer, v: integer): (boolean, integer)
+                local before = ffi.fb_ticks as integer
+                local chosen = i and ffi.fb_tick(v)
+                return chosen, ffi.fb_ticks as integer - before
+            end
+
+            function truthy_int_and_true(i: integer): boolean
+                local chosen = i and true
+                return chosen
+            end
+
             function in_condition(a: boolean, b: boolean, kind: integer): integer
                 local n = 0
                 if raw(a) and alias(b) then n = n + 1 end
@@ -721,6 +732,11 @@ describe("C bool and Titan boolean", function()
             assert(test.value_or_optional("v", 2) == "v")
             assert(test.short_circuits(true) == 1)
             assert(test.short_circuits(false) == 1)
+            local c0, t0 = test.truthy_int_and_raw(0, 1)
+            assert(c0 == true and t0 == 1)
+            local c1, t1 = test.truthy_int_and_raw(0, 0)
+            assert(c1 == false and t1 == 1)
+            assert(test.truthy_int_and_true(0) == true)
             assert(test.in_condition(true, true, 2) == 1111)
             assert(test.in_condition(true, false, 1) == 10)
             assert(test.in_condition(false, true, 2) == 1010)

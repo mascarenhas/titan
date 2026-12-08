@@ -11,9 +11,14 @@ local _ENV = core
 --
 -- Implementation notes: doc/implementation/c-ffi-expressions.md#c-struct-literals
 
+-- Emit the original public member token (matching `codecfield`), never the
+-- pre-expanded physical path: a self-ending field macro (`#define value
+-- branch.value`, glibc's `sa_handler`) then expands exactly once during C
+-- preprocessing instead of twice.
 local function designator(field)
-    return "." .. table.concat(assert(field._c_path,
-        "C struct literal field lacks its checker-resolved member path"), ".")
+    local cfield = assert(field._c_field,
+        "C struct literal field lacks its checker-resolved member")
+    return "." .. cfield.name
 end
 
 local function initializer(designators)

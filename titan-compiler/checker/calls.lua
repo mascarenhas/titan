@@ -586,6 +586,12 @@ function check_explicit_cast_relation(node, st, errors)
         node._written_cast = maybe3.none()
         return target
     end
+    if checker._reject_c_rvalue_address(
+            node.exp, target, errors, "explicit C cast", false) then
+        node._written_cast_failed = true
+        node._written_cast = maybe3.none()
+        return target
+    end
     local cast_plan
     local applied_application, application_plan =
         generic_applied_nominal_adjustment(source, target, st)

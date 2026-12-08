@@ -203,6 +203,7 @@ local SCHEMAS = {
     ["Type.CField"] = {
         { "owner", "maybe_type" }, { "name", "atom" }, { "type", "type" },
         { "bitfield", "extent" }, { "flexible_array", "atom" },
+        { "anon_path", "optional_string_list" }, { "explicit_signed", "flag" },
         { "_ffi_scope", "atom" }, { "_c_origin_header", "header" },
     },
     ["Type.CTypedef"] = {

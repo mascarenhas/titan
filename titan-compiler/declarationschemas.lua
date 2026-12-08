@@ -120,7 +120,8 @@ local schemas = {
         _c_tag_scope = "string?", _definition_order = "integer?",
     },
     ["Type.CField"] = {
-        owner = "type?", name = "string", type = "type", bitfield = "extent?", flexible_array = "boolean",
+        owner = "type?", name = "string", type = "type", bitfield = "extent?",
+        flexible_array = "boolean", anon_path = "names?", explicit_signed = "boolean?",
     },
     ["Type.CTypedef"] = { name = "c_name", target = "type", quals = "names", origin = "string?" },
     ["Type.COwned"] = { pointee = "type", count = "boolean" },

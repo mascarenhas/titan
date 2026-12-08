@@ -917,29 +917,61 @@ function decays_c_owner(coercion)
         and source ~= nil and source._tag == "Type.COwned"
 end
 
--- An owned C value that nothing retains: the result of a call (an
--- allocation pseudo-call or a function returning `owned`), or an `and`/`or`
--- that may select one. A variable, field or element is a retained owner.
+-- An owned C value (or an enclosing container whose field/element is being
+-- read) that nothing retains: a call result (first or non-first fixed result,
+-- or an open result), a freshly constructed literal, a spread of an
+-- unretained container, a projection out of an unretained container, or an
+-- `and`/`or` that can select one. A variable, module global, or projection
+-- out of a rooted container is a retained owner.
 function is_temporary_c_owner(exp)
     while exp and (exp._tag == "Ast.ExpAdjust"
-                   or (exp._tag == "Ast.ExpCast" and exp._implicit_coercion)) do
-        exp = exp.exp
+                   or exp._tag == "Ast.ExpCast"
+                   or exp._tag == "Ast.ExpVar") do
+        exp = exp.exp or exp.var
     end
     if not exp then return false end
     local tag = exp._tag
-    if tag == "Ast.ExpCall" then
+    if tag == "Ast.ExpCall"
+       or tag == "Ast.ExpExtra"
+       or tag == "Ast.ExpInitList"
+       or tag == "Ast.ExpForeignLiteral"
+       or tag == "Ast.ExpUnionInit" then
         return true
+    elseif tag == "Ast.ExpSpread" then
+        return is_temporary_c_owner(exp.exp)
+    elseif tag == "Ast.ExpSpreadIndex" then
+        return exp.spread ~= nil and is_temporary_c_owner(exp.spread.exp)
+    elseif tag == "Ast.VarDot" then
+        return is_temporary_c_owner(exp.exp)
+    elseif tag == "Ast.VarBracket" then
+        return is_temporary_c_owner(exp.exp1)
     elseif tag == "Ast.ExpBinop" and (exp.op == "and" or exp.op == "or") then
-        local function owned_temporary(side)
-            local typ = side and side._type
-            if typ and typ._tag == "Type.Option" then typ = typ.base end
-            typ = typ and types.resolve_c_typedef(typ)
-            return typ ~= nil and typ._tag == "Type.COwned"
-                and is_temporary_c_owner(side)
+        local tlhs = exp.lhs and exp.lhs._type
+        if exp.op == "and" then
+            -- A falsy left operand of `and` is nil or false, never a live
+            -- owned C value or container; only the right operand can produce
+            -- one (whenever the left operand is not statically falsy).
+            return (not tlhs or not types.is_falsy(tlhs))
+                and is_temporary_c_owner(exp.rhs)
+        else
+            local lhs_wins = (not tlhs or not types.is_falsy(tlhs))
+                and is_temporary_c_owner(exp.lhs)
+            local rhs_wins = (not tlhs or not types.is_truthy(tlhs))
+                and is_temporary_c_owner(exp.rhs)
+            return lhs_wins or rhs_wins
         end
-        return owned_temporary(exp.lhs) or owned_temporary(exp.rhs)
     end
     return false
+end
+
+function reject_temporary_c_owner(errors, loc, source_type, target_type, use)
+    checker.typeerror(errors, loc,
+        "temporary owned C value of type '%s' cannot implicitly decay to "
+        .. "borrowed pointer '%s'%s because no variable or owner retains it; "
+        .. "store it in an 'owned' field or local, or use a synthesized "
+        .. "record constructor for fused storage",
+        types.tostring(source_type), types.tostring(target_type),
+        use and (" in " .. use) or "")
 end
 
 -- Implementation notes: doc/implementation/checker.md#trycoerce-tryforce-trytostr
@@ -947,7 +979,8 @@ end
 -- of an assignment.
 -- `allow_temporary_c_owner` marks a sink that does not outlive the
 -- expression (a call argument, an equality operand): only there may a
--- temporary owned C value decay to a borrowed pointer.
+-- temporary owned C value decay to a borrowed pointer or a C aggregate
+-- temporary borrow a const pointer.
 function trycoerce(source, target, errors, use,
                          precomputed_adjustment, sink, allow_temporary_c_owner)
     if reject_const_c_mutable_address(
@@ -959,7 +992,8 @@ function trycoerce(source, target, errors, use,
     local first_decision = precomputed_adjustment == nil
         or precomputed_adjustment.tag == "unknown"
     if errors and first_decision
-       and checker._reject_c_rvalue_address(source, target, errors, use) then
+       and checker._reject_c_rvalue_address(
+           source, target, errors, use, allow_temporary_c_owner == true) then
         return failed_c_adjustment(source, target), nil, true
     end
     if errors and first_decision
@@ -1028,13 +1062,7 @@ function trycoerce(source, target, errors, use,
     end
     if errors and adjustment and prepared.tag == "unknown" and not allow_temporary_c_owner
        and decays_c_owner(adjustment) and is_temporary_c_owner(source) then
-        checker.typeerror(errors, source.loc,
-            "temporary owned C value of type '%s' cannot implicitly decay to "
-            .. "borrowed pointer '%s'%s because no variable or owner retains it; "
-            .. "store it in an 'owned' field or local, or use a synthesized "
-            .. "record constructor for fused storage",
-            types.tostring(source._type), types.tostring(target),
-            use and (" in " .. use) or "")
+        reject_temporary_c_owner(errors, source.loc, source._type, target, use)
         return failed_c_adjustment(source, target), nil, true
     end
     if not adjustment then

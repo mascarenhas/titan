@@ -789,8 +789,11 @@ local function check_staged_content(ctx, paths, sources)
                 end
             end
         elseif archive and path:sub(1, #modules) == modules then
-            -- A Wasm archive here would shadow the native provider name.
-            for _, member in ipairs(member_kinds(path) or {}) do
+            -- A Wasm archive or malformed archive here would shadow or break
+            -- the native provider namespace.
+            local members, err = member_kinds(path)
+            assert(members, "invalid native module archive: " .. tostring(err))
+            for _, member in ipairs(members) do
                 assert(member.kind ~= "wasm", "native module archive member " .. member.name ..
                     " is a WebAssembly object; stage browser providers under dist/browser: " ..
                     sources[path])

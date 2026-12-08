@@ -34,6 +34,7 @@ schemas.ctype = {
     vararg = "boolean?", pointer = "names?", idxs = "extents?",
     fields = "ctypes?", values = "enumerators?", bitfield = "boolean?",
     width = "extent?", anonymous = "boolean?", flexible_array = "boolean?",
+    _anon_path = "names?",
     _declarator_base = "parts?", _declarator_ops = "parts?", _paramstyle = "string?",
     _file_scope_tag = "boolean?", _file_scope_tag_metadata = "raw_tag?",
     _canonical_tag = "ctype?", _tag_provenance = "tag_provenance?",

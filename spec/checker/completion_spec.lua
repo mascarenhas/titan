@@ -409,6 +409,41 @@ describe('completion analysis',function()
         os.remove(filename)
         if not ok then error(err,0) end
     end)
+    it('hides union siblings and prefix conflicts in C struct literal completion',function()
+        local filename=temporary.name('.h')
+        local handle=assert(io.open(filename,'wb'))
+        handle:write([[
+            typedef struct CompPt { int x; int y; } CompPt;
+            typedef struct CompAnon {
+                int tag;
+                union {
+                    int first;
+                    int second;
+                    struct { int a; int b; };
+                };
+                CompPt p;
+            } CompAnon;
+            #define cpx p.x
+        ]])
+        handle:close()
+        local ok,err=pcall(function()
+            local prefix='foreign import '..string.format('%q',filename)..' '
+            local names=analyze(prefix..'function f() local _ = foreign CompAnon { first = 1, @ } end')
+            assert.truthy(names.tag);assert.truthy(names.p);assert.truthy(names.cpx)
+            absent(names,'first','second','a','b')
+            names=analyze(prefix..'function f() local _ = foreign CompAnon { a = 1, @ } end')
+            assert.truthy(names.b);assert.truthy(names.tag)
+            absent(names,'a','first','second')
+            names=analyze(prefix..'function f() local _ = foreign CompAnon { p = foreign CompPt {}, @ } end')
+            assert.truthy(names.tag);assert.truthy(names.first)
+            absent(names,'p','cpx')
+            names=analyze(prefix..'function f() local _ = foreign CompAnon { cpx = 1, @ } end')
+            assert.truthy(names.tag);assert.truthy(names.first)
+            absent(names,'p','cpx')
+        end)
+        os.remove(filename)
+        if not ok then error(err,0) end
+    end)
     it('does not consult saved graph state or disk dependencies when using detached descriptors',function()
         local filename='/tmp/titan-completion-provider.titan'
         local loader=driver.defaultloader({}, resolver_options({ analysis_only = true, source_roots={provider=true},

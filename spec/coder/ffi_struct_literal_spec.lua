@@ -24,6 +24,10 @@ local HEADER = [[
     typedef struct sl_text { const char *a; const char *b; } sl_text;
     typedef struct sl_holder { sl_point p; int z; } sl_holder;
     #define px p.x
+    typedef struct sl_self_branch { int sl_self_val; int extra; } sl_self_branch;
+    typedef struct sl_self_macro { sl_self_branch branch; int tail; } sl_self_macro;
+    static inline int sl_read_self_macro(sl_self_macro m) { return m.branch.sl_self_val; }
+    #define sl_self_val branch.sl_self_val
 
     static int sl_log[8];
     static int sl_log_count = 0;
@@ -120,6 +124,11 @@ describe("C struct literal code generation", function()
                     + h.p.y as integer
             end
 
+            function self_ending_macro(): integer
+                local m = foreign sl_self_macro { sl_self_val = 42, tail = 7 }
+                return ffi.sl_read_self_macro(m) as integer * 10 + m.tail as integer
+            end
+
             function member_read(): integer
                 return foreign sl_rect { max = foreign sl_point { y = 9 } }.max.y as integer
             end
@@ -141,6 +150,7 @@ describe("C struct literal code generation", function()
             assert(test.omitted() == 7)
             assert(test.nested() == 15)
             assert(test.alias_and_union() == 10)
+            assert(test.self_ending_macro() == 427)
             assert(test.member_read() == 9)
             assert(test.mutable_copy() == 82)
             assert(test.const_pointer() == 34)
@@ -314,6 +324,11 @@ describe("C struct literal code generation", function()
                 return ffi.sl_sum_const(foreign sl_point { x = 5, y = 6 })
             end
 
+            foreign function raw_self_ending_macro(n: int): int
+                local m = foreign sl_self_macro { sl_self_val = n, tail = 3 }
+                return ffi.sl_read_self_macro(m) * 10 + m.tail
+            end
+
             function call(): integer
                 return make(4).y as integer * 1000000
                     + nested(1) as integer * 10000
@@ -322,11 +337,16 @@ describe("C struct literal code generation", function()
                     + pass_const() as integer * 0
             end
 
+            function call_raw_self_ending_macro(): integer
+                return raw_self_ending_macro(9) as integer
+            end
+
             function constant(): integer
                 return pass_const() as integer
             end
         ]]), [[
             assert(test.call() == 5000000 + 60000 + 900 + 12, tostring(test.call()))
+            assert(test.call_raw_self_ending_macro() == 93)
             assert(test.constant() == 56)
         ]])
     end)

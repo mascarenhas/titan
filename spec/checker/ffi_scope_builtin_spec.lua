@@ -137,4 +137,79 @@ describe("state scope builtin types", function()
         end
         assert(ok, err)
     end)
+
+    it("rejects addresses of scalar, pointer, and array locals in adopting blocks (A6)", function()
+        local ast = require "titan-compiler.ast"
+        local checker_core = require "titan-compiler.checker.core"
+        local types = require "titan-compiler.types"
+        local loc = { filename = "a6.titan", line = 1, col = 1 }
+        local c_int = types.CInteger("int", true, 3, 32)
+        local c_const_int_ptr = types.CPointer(c_int, { "const" })
+        local c_int_ptr = types.CPointer(c_int, {})
+        local c_int_pp = types.CPointer(c_int_ptr, {})
+        local c_const_void_ptr = types.CPointer(types.CVoid(), { "const" })
+        local c_const_char_ptr = types.CPointer(types.CInteger("char", true, 1, 8), { "const" })
+        local c_int_arr = types.CArray(c_int, 4, {})
+
+        local function local_exp(name, typ, depth)
+            local decl = ast.Decl(loc, name, nil, false, false)
+            decl._type = typ
+            decl._funcdepth = depth
+            local var = ast.VarName(loc, name)
+            var._decl = decl
+            var._type = typ
+            local exp = ast.ExpVar(loc, var)
+            exp._type = typ
+            return exp
+        end
+
+        local function check_escape(source, target, plan, use)
+            local errors = {}
+            local saved_depth = #checker_core.func_stack
+            checker_core.func_stack[saved_depth + 1] = { foreign = true }
+            checker_core.func_stack[saved_depth + 2] = { adopt = true }
+            local escaped = checker_core.checker._adopt_escape(
+                source, target, plan, errors, use or "return", nil)
+            checker_core.func_stack[saved_depth + 2] = nil
+            checker_core.func_stack[saved_depth + 1] = nil
+            return escaped, errors
+        end
+
+        local depth = #checker_core.func_stack + 2
+        local local_n = local_exp("n", c_int, depth)
+        local outer_n = local_exp("outer_n", c_int, depth - 1)
+        local local_p = local_exp("p", c_int_ptr, depth)
+        local local_a = local_exp("a", c_int_arr, depth)
+        local local_s = local_exp("s", types.String(), depth)
+
+        -- Scalar local address (`&n` -> `const int *` and `(const int *)?`) is rejected.
+        assert.is_true((check_escape(local_n, c_const_int_ptr,
+            types.assignment_adjustment(c_int, c_const_int_ptr))))
+        assert.is_true((check_escape(local_n, types.Option(c_const_int_ptr),
+            types.assignment_adjustment(c_int, types.Option(c_const_int_ptr)))))
+        -- Pointer-to-pointer (`&p` -> `int **`) is rejected.
+        assert.is_true((check_escape(local_p, c_int_pp, {
+            kind = "direct_coercion", source = c_int_ptr, target = c_int_pp,
+            coercion = { kind = "coercion", op = "mutable_c_address",
+                source = c_int_ptr, target = c_int_pp },
+        })))
+        -- Array decay of local array (`a` -> `const int *`, `(const int *)?`) is rejected.
+        assert.is_true((check_escape(local_a, c_const_int_ptr,
+            types.assignment_adjustment(c_int_arr, c_const_int_ptr))))
+        assert.is_true((check_escape(local_a, types.Option(c_const_int_ptr),
+            types.assignment_adjustment(c_int_arr, types.Option(c_const_int_ptr)))))
+        -- Option-wrapped string borrow is rejected.
+        assert.is_true((check_escape(local_s, types.Option(c_const_char_ptr),
+            types.assignment_adjustment(types.String(), types.Option(c_const_char_ptr)))))
+        -- Copying an externally-owned pointer value (`p` -> `const int *`, `const void *`, `(const int *)?`) stays allowed.
+        assert.is_false((check_escape(local_p, c_const_int_ptr,
+            types.assignment_adjustment(c_int_ptr, c_const_int_ptr))))
+        assert.is_false((check_escape(local_p, c_const_void_ptr,
+            types.assignment_adjustment(c_int_ptr, c_const_void_ptr))))
+        assert.is_false((check_escape(local_p, types.Option(c_const_int_ptr),
+            types.assignment_adjustment(c_int_ptr, types.Option(c_const_int_ptr)))))
+        -- Outer foreign-frame local address stays allowed.
+        assert.is_false((check_escape(outer_n, c_const_int_ptr,
+            types.assignment_adjustment(c_int, c_const_int_ptr))))
+    end)
 end)

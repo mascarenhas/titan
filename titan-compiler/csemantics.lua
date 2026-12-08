@@ -2237,20 +2237,21 @@ end
 
 -- The values a bit-field of `width` bits and declared integer `trait` can
 -- hold. A plain `int` (or `char`, `short`, `long`) bit-field has
--- implementation-defined signedness, so it gets the intersection of both
--- readings: 0 .. 2^(width-1)-1. Traits carry canonical spellings, in which
--- `signed int` is `int`: every signed bit-field but `signed char` therefore
--- gets this conservative subset, and a negative value needs a written cast.
-function csemantics.bit_field_range(trait, width)
+-- implementation-defined signedness in C99, so it gets the intersection of
+-- both readings: 0 .. 2^(width-1)-1. An explicitly `signed` bit-field
+-- (`signed char`, or `signed int`/`signed short`/`signed long` carrying
+-- `explicit_signed = true`) keeps its full two's-complement signed range.
+function csemantics.bit_field_range(trait, width, explicit_signed)
     if trait.kind ~= "integer" or math.type(width) ~= "integer" or width < 1 then
         return nil, "a bit-field range needs an integer trait and a positive width"
     end
-    local plain = trait.signed and not trait.spelling:match("^signed")
-    if trait.signed and not plain then
+    local explicitly_signed = explicit_signed == true
+        or (trait.signed and trait.spelling:match("^signed") ~= nil)
+    if trait.signed and explicitly_signed then
         local half = power_of_two(width - 1)
         return { kind = "integer", minimum = negate_decimal(half),
             maximum = subtract_decimals(half, "1") }
-    elseif plain then
+    elseif trait.signed then
         return { kind = "integer", minimum = "0",
             maximum = subtract_decimals(power_of_two(width - 1), "1") }
     end

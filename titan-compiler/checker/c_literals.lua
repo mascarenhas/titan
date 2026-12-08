@@ -19,24 +19,41 @@ local function physical_path(cfield)
     return { cfield.name }
 end
 
--- The aggregate reached after the first `depth` steps of `path` below `root`.
-local function owner_at(root, path, depth)
+-- Physical slot steps from `root` to `cfield`, retaining both named aggregate
+-- hops (for field macros) and flattened anonymous struct/union hops
+-- (`field.anon_path`). Each step carries `{ key = string, owner_union = boolean }`
+-- where `owner_union` records whether the directly enclosing aggregate is a
+-- C union.
+function checker._c_literal_slot_path(root, cfield)
+    local names = physical_path(cfield)
+    local slots = {}
     local owner = c_resolve(root)
-    for index = 1, depth do
-        local field = owner and owner.fields and owner.fields[path[index]]
-        if not field then return nil end
-        owner = c_resolve(field.type)
+    for _, name in ipairs(names) do
+        local field = owner and owner.fields and owner.fields[name]
+        local in_union = owner ~= nil and owner._tag == "Type.CUnion"
+        if field and field.anon_path then
+            for _, tag in ipairs(field.anon_path) do
+                slots[#slots + 1] = { key = tag, owner_union = in_union }
+                in_union = tag:sub(1, 2) == "#u"
+            end
+        end
+        slots[#slots + 1] = { key = name, owner_union = in_union }
+        owner = field and c_resolve(field.type) or nil
     end
-    return owner
+    return slots
 end
 
--- The first step where two paths differ; nil when one is a prefix of the
--- other (the same member, or a member and its enclosing aggregate).
-local function first_difference(left, right)
+-- Returns "duplicate" | "union" | nil for two physical slot paths in one C
+-- struct/union literal. Shared with completion so offered candidates obey the
+-- exact legality rules of the checker.
+function checker._c_literal_conflict(left, right)
     for index = 1, math.min(#left, #right) do
-        if left[index] ~= right[index] then return index end
+        if left[index].key ~= right[index].key then
+            if left[index].owner_union then return "union" end
+            return nil
+        end
     end
-    return nil
+    return "duplicate"
 end
 
 local function literal_type_error(typ, st)
@@ -91,10 +108,11 @@ function checker._check_c_literal(node, st, errors)
                 .. "the value to a local and assign its elements", field.name)
         else
             local path = physical_path(cfield)
+            local slot_path = checker._c_literal_slot_path(typ, cfield)
             local conflict = false
             for _, earlier in ipairs(seen) do
-                local index = first_difference(earlier.path, path)
-                if not index then
+                local kind = checker._c_literal_conflict(earlier.slot_path, slot_path)
+                if kind == "duplicate" then
                     checker.typeerror(errors, field.loc,
                         "field '%s' is set more than once in this C struct "
                         .. "literal%s", field.name,
@@ -102,9 +120,7 @@ function checker._check_c_literal(node, st, errors)
                             and " (as '" .. earlier.name .. "')" or "")
                     conflict = true
                     break
-                end
-                local owner = owner_at(typ, path, index - 1)
-                if owner and owner._tag == "Type.CUnion" then
+                elseif kind == "union" then
                     checker.typeerror(errors, field.loc,
                         "'%s' and '%s' are members of the same C union",
                         earlier.name, field.name)
@@ -113,7 +129,7 @@ function checker._check_c_literal(node, st, errors)
                 end
             end
             if not conflict then
-                seen[#seen + 1] = { name = field.name, path = path }
+                seen[#seen + 1] = { name = field.name, path = path, slot_path = slot_path }
             end
             field._decl = cfield
             field._c_field = cfield
@@ -148,15 +164,15 @@ function checker._c_rvalue_origin(exp)
             exp = exp.var
         elseif tag == "Ast.ExpAdjust" then
             exp = exp.exp
-        elseif tag == "Ast.ExpCall" then
+        elseif tag == "Ast.ExpCall" or tag == "Ast.ExpExtra" then
             local result = c_resolve(exp._type)
             if result and (result._tag == "Type.CStruct"
                            or result._tag == "Type.CUnion") then
                 return { kind = "call" }
             end
             return nil
-        elseif tag == "Ast.ExpCast" and exp._implicit_coercion
-               and exp.exp and types.equals(exp.exp._type, exp._type) then
+        elseif tag == "Ast.ExpCast" and exp.exp
+               and types.is_c_aggregate(exp._type) then
             exp = exp.exp
         elseif tag == "Ast.VarDot" and exp._decl
                and exp._decl._tag == "Type.CField"
@@ -186,13 +202,19 @@ local function origin_subject(origin)
 end
 checker._c_rvalue_subject = origin_subject
 
--- Reject a sink that would retain the address of a temporary. `use` names
--- the sink; only a call argument keeps the temporary alive long enough to
--- borrow it (until the call returns), and only through a const pointee.
-function checker._reject_c_rvalue_address(source, target, errors, use)
+-- Reject a sink that would retain the address of a temporary. `call_scoped`
+-- is true only for a non-storing call argument (positional, named, variadic,
+-- or equality operand), where a temporary lives until the call returns, and
+-- even there only through a const pointee. Option-wrapped pointers and
+-- explicit address casts are subject to the same rule.
+function checker._reject_c_rvalue_address(source, target, errors, use, call_scoped)
     local origin = checker._c_rvalue_origin(source)
     if not origin then return false end
-    local resolved_target = c_resolve(target)
+    local unwrapped_target = target
+    while unwrapped_target and unwrapped_target._tag == "Type.Option" do
+        unwrapped_target = unwrapped_target.base
+    end
+    local resolved_target = c_resolve(unwrapped_target)
     if not resolved_target or resolved_target._tag ~= "Type.CPointer" then
         return false
     end
@@ -201,12 +223,12 @@ function checker._reject_c_rvalue_address(source, target, errors, use)
     -- Only a sink that would otherwise admit the address (or the decay of an
     -- array member) concerns a temporary; any other pair keeps its ordinary
     -- type mismatch.
-    if not (types.c_address_coerceable(source._type, target)
-            or types.c_mutable_address_coerceable(source._type, target)
-            or types.is_c_pointer_coercion(source._type, target)) then
+    if not (types.c_address_coerceable(source._type, unwrapped_target)
+            or types.c_mutable_address_coerceable(source._type, unwrapped_target)
+            or types.is_c_pointer_coercion(source._type, unwrapped_target)
+            or types.is_c_object_to_void_pointer_conversion(source._type, unwrapped_target)) then
         return false
     end
-    local call_scoped = type(use) == "string" and use:match("^argument %d") ~= nil
     local const_pointee = types.c_pointer_has_qual(resolved_target, "const")
     if call_scoped and const_pointee then return false end
     if call_scoped and not types.is_c_array(source_type) then
