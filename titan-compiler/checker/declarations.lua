@@ -991,6 +991,7 @@ function check_foreign_environment(module_ast, st, errors)
                     member._foreign_namespace = true
                     member._c_origin_header = declaration and declaration.origin_header or include
                     member._c_integer_constant = declaration and declaration.integer_constant
+                    member._c_macro_aggregate = declaration and declaration.macro_aggregate
                     members[name] = member
                 end
                 if is_foreign_ordinary_identifier(name, ftype) then

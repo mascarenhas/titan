@@ -1419,7 +1419,12 @@ checkstat_visitor = util.make_visitor({
                     checker.typeerror(errors, var.loc, "trying to assign to a function")
                 elseif var._tag == "Ast.VarDot" and var._decl
                        and var._decl._tag == "Type.ModuleMember" then
-                    checker.typeerror(errors, var.loc, "cannot assign to foreign variable '%s'", var.name)
+                    if var._decl._c_macro_aggregate then
+                        checker.typeerror(errors, var.loc,
+                            "cannot assign to C macro constant '%s'", var.name)
+                    else
+                        checker.typeerror(errors, var.loc, "cannot assign to foreign variable '%s'", var.name)
+                    end
                 else
                     -- mark this declared variable as assigned to
                     if var._tag == "Ast.VarName" and var._decl then
