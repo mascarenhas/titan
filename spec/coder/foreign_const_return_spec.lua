@@ -108,6 +108,66 @@ function run(which: string): string
 end
 ]]
 
+-- An adopting statement's bodies return the unassignable result: the helper
+-- returns it by value and the foreign function binds it by initialization.
+local ADOPTED = [[
+foreign import "%s"
+
+local trace = ""
+
+local function note(s: string)
+  trace = trace .. s
+end
+
+local foreign function from_do(tok: titan_scope_token): cpair
+  in tok do
+    return ffi.cpair_make(1, 2)
+  catch
+    return ffi.cpair_make(9, 9)
+  else
+    return ffi.cpair_make(8, 8)
+  end
+end
+
+local foreign function from_catch(tok: titan_scope_token): cpair
+  in tok do
+    raise "body"
+  catch
+    return ffi.cpair_make(3, 4)
+  else
+    return ffi.cpair_make(8, 8)
+  end
+end
+
+local foreign function across_defer(tok: titan_scope_token): cpair
+  in tok do
+    defer note("d")
+    note("b")
+    return ffi.cpair_make(5, 6)
+  catch
+    return ffi.cpair_make(9, 9)
+  else
+    return ffi.cpair_make(8, 8)
+  end
+end
+
+local stale = foreign titan_scope.new()
+
+function run(): string
+  trace = ""
+  local scope = foreign titan_scope.new()
+  local a: integer, b: integer, c: integer = 0, 0, 0
+  in scope do
+    a = ffi.cpair_value(from_do(scope.token)) as integer
+    b = ffi.cpair_value(from_catch(scope.token)) as integer
+    c = ffi.cpair_value(across_defer(scope.token)) as integer
+  end
+  in stale do end
+  local refused = ffi.cpair_value(from_do(stale.token)) as integer
+  return trace .. "|" .. a .. "," .. b .. "," .. c .. "," .. refused
+end
+]]
+
 describe("unassignable C results through pending cleanup", function()
     after_each(cleanup)
 
@@ -130,6 +190,17 @@ describe("unassignable C results through pending cleanup", function()
                           assert(trace == want_trace and rest:find(want, 1, true),
                             which .. ": " .. got)
                         end
+                    ]])
+                end)
+            end)
+        end)
+
+        it("returns an unassignable result from adopted bodies at " .. optimization, function()
+            with_header(function(header)
+                h.with_extra_cflags({ optimization }, function()
+                    h.run_coder(ADOPTED:format(header), [[
+                        local got = test.run()
+                        assert(got == "bd|12,34,56,88", got)
                     ]])
                 end)
             end)
