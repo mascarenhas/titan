@@ -528,7 +528,10 @@ local function package_provider(handle, request, destination)
     assert(within(physical(root), physical_build))
     remove_tree(root)
     ensure_dir(root)
-    local claimed, claim_error = driver.validate_output_target(build_context, root, true)
+    -- A fresh build context: an analysis context opened since (the semantic
+    -- handle's) owns the compiler caches now.
+    local context = driver.new_resolver_context({ io = strategy, target = "browser" })
+    local claimed, claim_error = driver.validate_output_target(context, root, true)
     if not claimed then fail(claim_error) end
     copy_tree(request.tree, sources)
     local arguments = { "--output", root, "-c", "-j" .. jobs, "-q", "-I", sources }
@@ -571,8 +574,9 @@ local function package_provider(handle, request, destination)
     end
     local archive_path = paths.join(root, request.name)
     local built, archive_error = driver.build_static_archive(archive_path, inputs, nil, descriptor.fingerprint,
-        false, nil, build_context)
+        false, nil, context)
     if not built then fail(archive_error) end
+    assert(driver.close_resolver_context(context))
     local archive = read(archive_path)
     local catalog, catalog_error = driver.browser_provider_catalog(handle, request.name, archive, { members = members })
     if not catalog then fail(catalog_error) end
