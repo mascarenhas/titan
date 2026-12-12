@@ -42,7 +42,8 @@ Key declaration rules:
   annotation. Parameter names must be unique within the declaration, except
   that the discard name `_` may be repeated for unused positional parameters
   (in top-level functions, methods, static functions, anonymous functions,
-  Interface methods, and foreign functions).
+  Interface methods, and foreign functions); if the body reads or captures `_`,
+  it refers to the final `_` parameter, shadowing any earlier `_` parameters.
 - **Module scope only:** Named `local function` declarations are valid only at
   module top level. Inside a function or block body, bind an anonymous function
   instead (`const helper = function (...): R ... end` or
