@@ -859,10 +859,12 @@ async function traceBytes(locate) {
   return source instanceof Response ? new Uint8Array(await source.arrayBuffer()) : source;
 }
 
-function copyTraceBytes(bytes) {
-  const view = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const copy = new Uint8Array(view.byteLength);
-  copy.set(view);
+function normalizeTraceBytes(bytes) {
+  if (bytes.constructor === Uint8Array && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+    return bytes;
+  }
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
   return copy;
 }
 
@@ -882,7 +884,7 @@ export function compileBundle(options = {}, image) {
   const includeTrace = options.trace !== false;
   return (async () => {
     const tracePromise = includeTrace
-      ? traceBytes(() => locateFile(`${wasm}.trace`, directory)).then(copyTraceBytes, () => null)
+      ? traceBytes(() => locateFile(`${wasm}.trace`, directory)).then(normalizeTraceBytes, () => null)
       : Promise.resolve(null);
     tracePromise.catch(() => {});
     const wasmModule = await compileModule(locateFile(wasm, directory));

@@ -1193,16 +1193,19 @@ describe("titanc --lint rule configuration", function()
         assert.equal("", linter.format_human({ diagnostics = {} }))
     end)
 
-    it("preserves const vs local wording in boolean-option-silent-truthiness-local and suggests strict boolean tests", function()
+    it("preserves const vs local wording in boolean-option-silent-truthiness-local and suggests valid boolean tests", function()
         local root = make_tree({
             ["wording.titan"] = [[
-function f(flags: {boolean}, i: integer, v: value, opt: boolean?): boolean
+function f(flags: {boolean}, i: integer, v: value, opt: boolean?, s: string, oi: integer?): boolean
   const c = flags[i]
   local l = flags[i]
   const t1 = v is boolean
   const t2 = v is boolean?
   const t3 = opt is boolean
-  return c and l and t1 and t2 and t3
+  const t4 = i is boolean
+  const t5 = s is boolean?
+  const t6 = oi is boolean
+  return c and l and t1 and t2 and t3 and t4 and t5 and t6
 end
 ]],
         })
@@ -1219,6 +1222,20 @@ end
             assert.matches("v == true or v == false", messages["tautological-boolean-test:4"], 1, true)
             assert.matches("v == nil or v == true or v == false", messages["tautological-boolean-test:5"], 1, true)
             assert.matches("opt ~= nil", messages["tautological-boolean-test:6"], 1, true)
+            -- Statically non-boolean types must not suggest uncompilable `== true or == false` comparisons.
+            for _, case in ipairs({
+                { line = 7, src = "'integer'", target = "'boolean'" },
+                { line = 8, src = "'string'", target = "'boolean?'" },
+                { line = 9, src = "'integer?'", target = "'boolean'" },
+            }) do
+                local msg = messages["tautological-boolean-test:" .. case.line]
+                assert.is_string(msg)
+                assert.matches(case.src, msg, 1, true)
+                assert.matches(case.target, msg, 1, true)
+                assert.matches("cannot check a boolean tag", msg, 1, true)
+                assert.is_nil(msg:find("== true", 1, true), msg)
+                assert.is_nil(msg:find("== false", 1, true), msg)
+            end
         end)
         remove_tree(root)
         assert.is_true(ok, err)

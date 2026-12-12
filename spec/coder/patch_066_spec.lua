@@ -515,6 +515,10 @@ end
         make_dir(root)
         local ok, err = pcall(function()
             write_file(root .. "/bad_sig.titan", "function main(): integer return 0 end\n")
+            write_file(root .. "/opt_sig.titan", "function main(args: {string}?): integer return 0 end\n")
+            write_file(root .. "/var_main.titan", "const main: integer = 1\n")
+            write_file(root .. "/local_main.titan", "local function main(args: {string}): integer return #args end\n")
+            write_file(root .. "/method_only.titan", "record R x: integer end\nfunction R:main() end\n")
             write_file(root .. "/no_main.titan", "function helper(): integer return 1 end\n")
             write_file(root .. "/good_main.titan", "function main(_: {string}): integer return 0 end\n")
             local base = titanc_argv()
@@ -529,7 +533,34 @@ end
             assert.is_false(r.ok)
             assert.truthy(r.output:find("defines 'main' with signature '(): integer', expected '({string}): integer'", 1, true), r.output)
 
-            -- Cached incremental object (no AST nodes on second run): still explains exact mismatch.
+            -- Fresh optional parameter signature (`Ast.TypeOption.basetype`).
+            local opt_argv = { table.unpack(base) }
+            for _, a in ipairs({ "-t", root, "-o", root .. "/o_opt", "--exe", exe, "opt_sig" }) do
+                opt_argv[#opt_argv + 1] = a
+            end
+            local ropt = run_cmd(opt_argv, root)
+            assert.is_false(ropt.ok)
+            assert.truthy(ropt.output:find("defines 'main' with signature '({string}?): integer', expected '({string}): integer'", 1, true), ropt.output)
+
+            -- Local `main` with exact signature is not exported and must be rejected.
+            local loc_argv = { table.unpack(base) }
+            for _, a in ipairs({ "-t", root, "-o", root .. "/o_loc", "--exe", exe, "local_main" }) do
+                loc_argv[#loc_argv + 1] = a
+            end
+            local rloc = run_cmd(loc_argv, root)
+            assert.is_false(rloc.ok)
+            assert.truthy(rloc.output:find("defines 'main' as a local function with signature '({string}): integer'", 1, true), rloc.output)
+
+            -- Method-only `R:main` must not masquerade as a module-level `main`.
+            local meth_argv = { table.unpack(base) }
+            for _, a in ipairs({ "-t", root, "-o", root .. "/o_meth", "--exe", exe, "method_only" }) do
+                meth_argv[#meth_argv + 1] = a
+            end
+            local rmeth = run_cmd(meth_argv, root)
+            assert.is_false(rmeth.ok)
+            assert.truthy(rmeth.output:find("module 'method_only' does not define 'main'", 1, true), rmeth.output)
+
+            -- Cached incremental objects (no AST nodes on second run): function mismatch and variable `const main`.
             local c_argv = { table.unpack(base) }
             for _, a in ipairs({ "-t", root, "-o", root .. "/o2", "-c", "--incremental", "bad_sig" }) do
                 c_argv[#c_argv + 1] = a
@@ -544,6 +575,21 @@ end
             local r2 = run_cmd(r2_argv, root)
             assert.is_false(r2.ok)
             assert.truthy(r2.output:find("defines 'main' with signature '(): integer', expected '({string}): integer'", 1, true), r2.output)
+
+            local cv_argv = { table.unpack(base) }
+            for _, a in ipairs({ "-t", root, "-o", root .. "/o2v", "-c", "--incremental", "var_main" }) do
+                cv_argv[#cv_argv + 1] = a
+            end
+            local cvr = run_cmd(cv_argv, root)
+            assert.is_true(cvr.ok, cvr.output)
+
+            local rv_argv = { table.unpack(base) }
+            for _, a in ipairs({ "-t", root, "-o", root .. "/o2v", "--incremental", "--exe", exe, "var_main" }) do
+                rv_argv[#rv_argv + 1] = a
+            end
+            local rv = run_cmd(rv_argv, root)
+            assert.is_false(rv.ok)
+            assert.truthy(rv.output:find("defines 'main' as a variable of type 'integer'", 1, true), rv.output)
 
             -- Multi-root with exactly one valid main succeeds with --exe.
             local m_argv = { table.unpack(base) }

@@ -167,6 +167,8 @@ export async function run(context) {
     try {
       await abInstance.initialize();
       context.assert(abInstance.trace.state === 'ready', 'ArrayBuffer traceBytes must be snapshotted');
+      const result = await abInstance.run(['bytes', '', new Uint8Array([65, 0, 255, 195, 40]), '🌍']);
+      context.assert(result.kind === 'returned' && result.status === 23, 'ArrayBuffer traceBytes run failed');
       precompiledRuns++;
     } finally {
       await abInstance.dispose();
@@ -192,15 +194,18 @@ export async function run(context) {
     }
 
     // compile({ trace: false }) skips trace fetch and returns traceBytes: null.
+    const noTraceCalls = [];
     const noTraceBundle = await compile({
       trace: false,
       locateFile: (name, dir) => {
-        if (name.endsWith('.wasm.trace')) throw new Error('compile(trace:false) must not locate trace');
+        noTraceCalls.push(name);
         return locateFile(name, dir);
       },
     });
     context.assert(noTraceBundle.wasmModule instanceof WebAssembly.Module && noTraceBundle.traceBytes === null,
       'compile({ trace: false }) must return { wasmModule, traceBytes: null }');
+    context.assert(noTraceCalls.length === 1 && noTraceCalls[0].endsWith('.wasm'),
+      `compile({ trace: false }) must locate only .wasm, saw: ${noTraceCalls.join(',')}`);
 
     // Missing trace table in compile() resolves to reusable traceBytes: null without failing.
     const missingTraceBundle = await compile({

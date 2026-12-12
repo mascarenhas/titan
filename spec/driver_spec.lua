@@ -5135,6 +5135,38 @@ end
         assert.is_nil(ok)
         assert.equal("--exe is only valid when compiling a standalone or test executable: " ..
             "module 'vararg' defines 'main' with signature '(...: string): integer', expected '({string}): integer'", err)
+        ok, err = preflight(source_plan({ { "opt", "function main(args: {string}?): integer return 0 end\n" } }),
+            { roots = { "opt" }, exe = root .. "/bin/opt" })
+        assert.is_nil(ok)
+        assert.equal("--exe is only valid when compiling a standalone or test executable: " ..
+            "module 'opt' defines 'main' with signature '({string}?): integer', expected '({string}): integer'", err)
+        ok, err = preflight(source_plan({ { "cptr", "function main(p: foreign *int): integer return 0 end\n" } }),
+            { roots = { "cptr" }, exe = root .. "/bin/cptr" })
+        assert.is_nil(ok)
+        assert.equal("--exe is only valid when compiling a standalone or test executable: " ..
+            "module 'cptr' defines 'main' with signature '(foreign *int): integer', expected '({string}): integer'", err)
+        ok, err = preflight(source_plan({ { "meth", "record R x: integer end\nfunction R:main() end\nfunction R.main() end\n" } }),
+            { roots = { "meth" }, exe = root .. "/bin/meth" })
+        assert.is_nil(ok)
+        assert.equal("--exe is only valid when compiling a standalone or test executable: " ..
+            "module 'meth' does not define 'main' and --test was not passed", err)
+        ok, err = preflight(source_plan({ { "meth_and_main",
+            "record R x: integer end\nfunction R:main() end\nfunction main(): integer return 0 end\n" } }),
+            { roots = { "meth_and_main" }, exe = root .. "/bin/meth_and_main" })
+        assert.is_nil(ok)
+        assert.equal("--exe is only valid when compiling a standalone or test executable: " ..
+            "module 'meth_and_main' defines 'main' with signature '(): integer', expected '({string}): integer'", err)
+        ok, err = preflight(source_plan({ { "locmain", "local function main(args: {string}): integer return 0 end\n" } }),
+            { roots = { "locmain" }, exe = root .. "/bin/locmain" })
+        assert.is_nil(ok)
+        assert.equal("--exe is only valid when compiling a standalone or test executable: " ..
+            "module 'locmain' defines 'main' as a local function with signature '({string}): integer', " ..
+            "expected an exported function with signature '({string}): integer'", err)
+        ok, err = preflight(source_plan({ { "varmain", "const main: integer = 1\n" } }),
+            { roots = { "varmain" }, exe = root .. "/bin/varmain" })
+        assert.is_nil(ok)
+        assert.equal("--exe is only valid when compiling a standalone or test executable: " ..
+            "module 'varmain' defines 'main' as a variable, expected a function with signature '({string}): integer'", err)
         ok, err = preflight(source_plan({ { "a", library }, { "b", library } }),
             { roots = { "a", "b" }, exe = root .. "/bin/ab" })
         assert.is_nil(ok)

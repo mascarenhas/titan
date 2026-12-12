@@ -1665,6 +1665,58 @@ describe("real browser test image", function()
                 "image_main.mjs", "explicit-program.mjs"))
             assert.is_true(result.ok, result.output or result.diagnostic)
         end
+        -- Public default (without runner-forced requireTrace) degrades cleanly when
+        -- compile({ trace: false }) returns traceBytes: null and never invokes locateFile.
+        local degraded_fixture = workspace .. "/out/degraded-default.mjs"
+        files.write(degraded_fixture, [[
+export async function run(context) {
+  const { create, compile, locateFile } = await context.image(context.args[0]);
+  const calls = [];
+  const bundle = await compile({
+    trace: false,
+    locateFile: (name, dir) => { calls.push(name); return locateFile(name, dir); },
+  });
+  context.assert(calls.length === 1 && calls[0].endsWith('.wasm'), 'compile(trace:false) calls: ' + calls.join(','));
+  context.assert(bundle.traceBytes === null, 'expected traceBytes: null');
+  let located = 0;
+  const instance = create({
+    ...bundle,
+    locateFile: () => { located++; throw new Error('must not locate'); },
+  });
+  try {
+    const res = await instance.run([]);
+    context.assert(res.kind === 'returned' && res.status === 0, `unexpected result: ${res.kind}/${res.status}`);
+    context.assert(instance.trace.state === 'degraded', `expected degraded trace, got ${instance.trace.state}`);
+    context.assert(located === 0, `locateFile was called ${located} times`);
+  } finally {
+    await instance.dispose();
+  }
+}
+]])
+        for _, engine in ipairs({ "node", "chromium" }) do
+            result = run(toolchain.runner(info, "--engine", engine, "--allow-degraded-trace",
+                "--chrome", info.chrome.path, "--grace", "0", "--js-test", degraded_fixture, "--",
+                "image_main.mjs"))
+            assert.is_true(result.ok, result.output or result.diagnostic)
+        end
+        -- Direct unwrapped import (no runner wrapper at all) confirms default requireTrace is false.
+        local direct = run({ info.node.path, "--input-type=module", "-e", [[
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+const bundle = await mod.compile({ trace: false });
+if (!(bundle.wasmModule instanceof WebAssembly.Module) || bundle.traceBytes !== null) throw new Error("bad bundle");
+let located = 0;
+const inst = mod.default({ ...bundle, locateFile: () => { located++; throw new Error("forbid"); } });
+try {
+  const res = await inst.run([]);
+  if (res.kind !== "returned" || res.status !== 0) throw new Error("bad run: " + JSON.stringify(res));
+  if (inst.trace.state !== "degraded") throw new Error("bad trace: " + JSON.stringify(inst.trace));
+  if (located !== 0) throw new Error("located=" + located);
+} finally {
+  await inst.dispose();
+}
+]], workspace .. "/out/image_main.mjs" })
+        assert.is_true(direct.ok, direct.output or direct.diagnostic)
     end)
 
     -- The payloads are external on Wasm. Their private names meet neither the

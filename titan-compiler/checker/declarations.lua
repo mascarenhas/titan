@@ -2127,6 +2127,7 @@ function checker.has_main(ast)
         local name = toplevel_name(node)
         if name == "main"
            and node._tag == "Ast.TopLevelFunc"
+           and not node.islocal
            and node._type._tag == "Type.Function"
            and not node._type.varargtype
            and #node.params == 1

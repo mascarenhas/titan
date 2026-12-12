@@ -498,6 +498,7 @@ local function check_is(w, node)
     local target_label = is_bool_target and "boolean" or "boolean?"
     local subject = text and ("'" .. text .. " is " .. target_label .. "'") or
         ("this 'is " .. target_label .. "' test")
+    local is_dynamic = type(source) == "table" and source._tag == "Type.Value"
     if is_bool_target and type(source) == "table" and source._tag == "Type.Option" and
        source.base and source.base._tag == "Type.Boolean" then
         local replacement = text and ("'" .. text .. " ~= nil'") or "compare it with '~= nil'"
@@ -505,20 +506,26 @@ local function check_is(w, node)
             subject .. " is always true because 'boolean?' converts to 'boolean' by Lua " ..
             "truthiness (nil becomes false); use " .. replacement ..
             " to test for a non-nil boolean")
-    elseif is_bool_target then
+    elseif is_dynamic and is_bool_target then
         local replacement = text and
             ("write '" .. text .. " == true or " .. text .. " == false'") or
             "bind the expression to a local and compare it with '== true or ... == false'"
         emit(w, "tautological-boolean-test", node,
             subject .. " is always true because conversion to 'boolean' uses Lua truthiness " ..
             "(every value converts); " .. replacement .. " to test for a boolean value")
-    else
+    elseif is_dynamic then
         local replacement = text and
             ("write '" .. text .. " == nil or " .. text .. " == true or " .. text .. " == false'") or
             "bind the expression to a local and compare it with '== nil or ... == true or ... == false'"
         emit(w, "tautological-boolean-test", node,
             subject .. " is always true because conversion to 'boolean?' uses Lua truthiness " ..
             "(every value converts); " .. replacement .. " to test for an optional boolean value")
+    else
+        local src_label = type(source) == "table" and types.tostring(source) or "this value"
+        emit(w, "tautological-boolean-test", node,
+            subject .. " is always true because '" .. src_label .. "' converts to '" ..
+            target_label .. "' by Lua truthiness (every value converts) and cannot check a " ..
+            "boolean tag; remove the tautological test")
     end
 end
 
@@ -526,9 +533,9 @@ end
 -- `repeat ... until`, `not`), stopping before calls, indexing, constructors
 -- or lambdas so value-level ternaries nested inside a condition are still seen.
 local function mark_boolean_spine(w, exp)
-    if type(exp) ~= "table" then return end
+    if w.mode["falsy-ternary-branch"] == "off" or type(exp) ~= "table" then return end
     local inner = unwrap(exp)
-    if type(inner) ~= "table" then return end
+    if type(inner) ~= "table" or w.boolean_spine[inner] then return end
     w.boolean_spine[inner] = true
     if inner._tag == "Ast.ExpUnop" and inner.op == "not" then
         mark_boolean_spine(w, inner.exp)

@@ -267,7 +267,7 @@ end
 -- @param f Synchronous callback over the exact value type returning its string form.
 -- @usage standard-library-string.md#value-conversion
 function convertible<|T|>(v: T, f: function (T): string): ()
-  -- Implementation notes: doc/implementation/string-library.md#string-conversion-metamethod
+  -- Implementation notes: doc/implementation/string-library.md#string-conversion-registration-convertible
   const top = ffi.lua_gettop(L)
   defer ffi.lua_settop(L, top)
   if ffi.lua_checkstack(L, 4) == 0 then

@@ -28,6 +28,7 @@ export async function runScenario(url, args = [], opts = {}) {
   let statsBeforeDispose = null;
   let stressResult = null;
   let disposal = null;
+  let precompiledLocated = [];
   let boundaryChan = 0;
   let dynamicNotifies = 0;
   let leasesBeforeRecv = 0;
@@ -61,7 +62,22 @@ export async function runScenario(url, args = [], opts = {}) {
       const traceUrl = await fetchBlob(`${base}.wasm.trace`, 'application/octet-stream');
       locateFile = name => (name.endsWith('.wasm.trace') ? traceUrl : wasmUrl);
     }
-    const {default: create} = await import(moduleUrl);
+    const {default: create, compile} = await import(moduleUrl);
+    let precompiled = null;
+    if (opts.precompiled) {
+      precompiled = await compile(locateFile ? {locateFile} : {});
+      if (!(precompiled.wasmModule instanceof WebAssembly.Module) || !(precompiled.traceBytes instanceof Uint8Array)) {
+        throw new Error('compile() did not return { wasmModule, traceBytes } for thread image');
+      }
+      const prevLocate = locateFile;
+      locateFile = (name, dir) => {
+        precompiledLocated.push(name);
+        if (name.endsWith('.wasm.trace') || (name.endsWith('.wasm') && !name.endsWith('.sqlite3.wasm'))) {
+          throw new Error(`precompiled thread image must not locate ${name}`);
+        }
+        return prevLocate ? prevLocate(name, dir) : new URL(name, dir).href;
+      };
+    }
     let imports;
     if (opts.loadImportsFrom) {
       imports = (await import(opts.loadImportsFrom)).default;
@@ -185,6 +201,7 @@ export async function runScenario(url, args = [], opts = {}) {
       stdout: bytes => { stdout += outDec.decode(bytes, {stream: true}); },
       stderr: bytes => { stderr += errDec.decode(bytes, {stream: true}); },
       bindings,
+      ...(precompiled ? {wasmModule: precompiled.wasmModule, traceBytes: precompiled.traceBytes} : {}),
       ...(locateFile ? {locateFile} : {}),
       ...(imports ? {imports} : {}),
       ...(opts.importsModule ? {importsModule: opts.importsModule} : {}),
@@ -223,6 +240,7 @@ export async function runScenario(url, args = [], opts = {}) {
     disposal,
     stats: statsBeforeDispose,
     stress: stressResult,
+    precompiledLocated,
     crossOriginIsolated: Boolean(globalThis.crossOriginIsolated),
   };
 }

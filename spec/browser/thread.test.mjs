@@ -261,6 +261,20 @@ async function runCoreScenarios(t, client, urls, {isBrowser}) {
     assert.equal(cleanup.stats?.poisoned, false, cctx);
     assert.equal(cleanup.stats?.workers, 0, cctx);
   });
+
+  await t.test('19b. Precompiled compile() { wasmModule, traceBytes } starts real child Workers without locating main wasm/trace', async () => {
+    const report = await client.call('runScenario', urls.scenarios, ['basic'], {precompiled: true});
+    const ctx = JSON.stringify(report);
+    assert.equal(report.error, null, ctx);
+    assert.equal(report.disposal, null, ctx);
+    assert.equal(report.kind, 'returned', ctx);
+    assert.equal(report.status, 0, ctx);
+    assert.equal(report.stdout, 'basic-ok\n', ctx);
+    assert.match(report.stderr, /group-boom/, ctx);
+    assert.ok(
+      !report.precompiledLocated.some(name => name.endsWith('.wasm.trace') || (name.endsWith('.wasm') && !name.endsWith('.sqlite3.wasm'))),
+      ctx);
+  });
 }
 if (!engines.length) {
   test('Node 26: browser titan.thread scenarios and thread.tests suite', images, async t => {
