@@ -39,7 +39,17 @@ Key declaration rules:
   importing Titan modules and to Lua through `require`. Prefixing `local`
   keeps a function private to its module.
 - **Parameters:** Every parameter requires an explicit `name: type`
-  annotation, and parameter names must be unique within the declaration.
+  annotation. Parameter names must be unique within the declaration, except
+  that the discard name `_` may be repeated for unused positional parameters
+  (in top-level functions, methods, static functions, anonymous functions,
+  Interface methods, and foreign functions).
+- **Module scope only:** Named `local function` declarations are valid only at
+  module top level. Inside a function or block body, bind an anonymous function
+  instead (`const helper = function (...): R ... end` or
+  `local helper = function (...): R ... end`), or hoist a recursive helper to a
+  top-level `local function` (see [First-Class Functions and Closures](closures.md#capturing-enclosing-locals)).
+  Inside a `foreign function` body, declare a module-scope `local foreign
+  function` instead.
 - **Return annotations:** Omitting `: Ret` means **zero** return values
   (`: ()`), matching Lua—not a single `nil`. Write `: integer` for one result,
   `: (integer, string)` for several, `: nil` for one explicit `nil`, or a
@@ -194,9 +204,13 @@ fn { enabled = true }
 ### Matching, omission, and evaluation order
 
 Labels may appear in any order; unknown or duplicate labels are compile-time
-errors. Omitted parameters receive `nil` and must accept it (so omitted
-`boolean` becomes `false`, and an omitted C pointer in a named C call becomes
-`NULL`). `f {}` requests named matching and fills every parameter with `nil`.
+errors. Discard parameters named `_` cannot be supplied by name (they are
+excluded from named-call matching, while their positional slots still obey
+omission rules—so a required non-nil `_` parameter prevents omitting that slot
+in a named call). Omitted parameters receive `nil` and must accept it (so
+omitted `boolean` becomes `false`, and an omitted C pointer in a named C call
+becomes `NULL`). `f {}` requests named matching and fills every parameter with
+`nil`.
 
 Evaluation order is strictly lexical: for a method, the receiver evaluates
 once first; then explicit named expressions evaluate once each, left to right

@@ -164,9 +164,42 @@ ordinary checked Titan casts: `as integer`, `as float`, or `as string`. This
 deliberately rejects Lua's numeric-string and number-to-string coercions; the
 integer cast still admits an exactly integral representable float.
 
-The `tostring` helper is a trusted standard-library-internal use of the raw
-Lua C API, not a general promise that arbitrary Titan FFI code can manipulate
-`L` safely. The complete discipline and scope are recorded in
+### String-conversion registration (`convertible`)
+
+`convertible<|T|>(v: T, f: function (T): string): ()` is the matching audited
+boundary for installing a Lua `__tostring` metamethod on an existing table or
+full userdata. Its erased body mirrors `gc.finalizable`'s four-slot stack
+ledger ([finalizer stack ledger](gc-library.md#finalizer-stack-ledger)) with
+one critical difference: it never calls `lua_setmetatable` when a metatable
+already exists.
+
+| Operation | Stack effect and obligation |
+| --- | --- |
+| `lua_gettop` | Save the exact entry height. |
+| deferred `lua_settop` | Restore the exact entry height on every exit (installed immediately after `lua_gettop`). |
+| `lua_checkstack(L, 4)` | Reserve the value, metatable, key, and callback temporaries. |
+| `ffi.lua_pushtvalue(v)` | Push and root the erased candidate via whole-slot `value` adjustment. |
+| `lua_type` | Accept only `LUA_TTABLE` or `LUA_TUSERDATA`; reject scalars, `nil`, functions, threads, and light userdata with `"string.convertible expects a table or full userdata"`. |
+| `lua_getmetatable` | Push the exact existing metatable when present. |
+| existing-metatable branch | Push `"__tostring"` and the erased Lua-callable `f`, then call `lua_rawset(L, -3)` in place. Do **not** call `lua_setmetatable`: reinstalling an existing metatable invokes Lua's finalizer-marking path and could unexpectedly mark a peer that shares the metatable with a `__gc` field. |
+| no-metatable branch | Construct a traced Titan Map `{ ["__tostring"] = f }`, push it, and install it with `lua_setmetatable(L, -2)`. |
+
+Each standard-library error module (`async`, `json`, `sqlite3`, `ssl`,
+`thread`, `url`, and `websocket`) registers `__tostring` on its error records
+(`async.Error`, `async.OperationError`, `json.Error`, `sqlite3.Error`,
+`ssl.Error`, `thread.Error`, `url.Error`, `websocket.Error`, and
+`websocket.HandshakeError`) in its canonical main's `do ... end` initializer
+(including both native and browser mains where split). `async.Error` and
+`thread.Error` reuse their protected error-text renderers with a direct
+self-cycle guard so arbitrary or throwing nested `value` payloads cannot escape
+`__tostring` without duplicating tracebacks, and the native standalone entry
+formatter in `driver.lua` invokes `titan_entry_error_message` inside a
+protected `lua_pcall` (`titan_main_error_worker`, mirroring `browserentry.lua`),
+falling back to `"error while reporting failure"` if a user `__tostring` raises.
+
+Both `tostring` and `convertible` are trusted standard-library-internal uses of
+the raw Lua C API, not a general promise that arbitrary Titan FFI code can
+manipulate `L` safely. The complete discipline and scope are recorded in
 [Lua C API FFI follow-up](ffi-lua-api-followup.md).
 
 ## Format translation

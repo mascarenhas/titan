@@ -124,6 +124,7 @@ function find(subject: string, needle: string, init: integer?): (integer?, integ
 
 ```text
 function tostring(candidate: value): string
+function convertible<|T|>(v: T, f: function(T): string)
 ```
 
 `tostring` invokes Lua 5.5's value-to-string conversion directly, honoring a
@@ -138,6 +139,54 @@ strings.tostring()                -- "nil"
 strings.tostring(nil)             -- "nil"
 strings.tostring(42, "ignored")   -- "42"
 ```
+
+`convertible` installs `f` as the Lua `__tostring` metamethod on `v`'s
+metatable so `string.tostring`, `string.format("%s", ...)`, Lua `tostring`,
+and uncaught-error formatting render `v` cleanly. Type parameter `T` checks
+`f`'s parameter statically against `v`, so record and Map formatters read
+their fields or entries directly without casting from `value`.
+
+At run time, `v` must be a Lua table (Map) or full userdata (record, union,
+Interface, Array, or owned foreign storage); passing `nil`, a scalar, function,
+thread, or light userdata raises `"string.convertible expects a table or full userdata"`. If `v` has no metatable,
+`convertible` creates one; if `v` already has a metatable, it updates raw
+`__tostring` in place (preserving the metatable identity, every other field,
+and finalizer state without reinstalling the metatable).
+
+Because Titan records share one per-Lua-state metatable per record type,
+registering `convertible` once on an exemplar instance (typically in a
+module's `do ... end` initializer) applies to every instance of that record
+type in the current Lua state, including earlier instances. Calling
+`convertible` again on any peer replaces `__tostring` for all peers sharing
+that metatable; registrations are state-local and do not transfer across
+isolated `lua.new()` states or worker threads.
+
+Unless `f` already has type `function(value): string`, Titan's callable
+adjustment allocates a wrapper closure on each call. Register once per record
+type at module initialization, or use `convertible<|value|>` with a reusable
+`function(value): string` callback when registering on individual Maps:
+
+```titan
+local strings = import "string"
+
+record AppError
+  const code: integer
+  const message: string
+end
+
+local function format_app_error(err: AppError): string
+  return strings.format("AppError(%d): %s", err.code, err.message)
+end
+
+do
+  strings.convertible(AppError(0, ""), format_app_error)
+end
+```
+
+The standard-library error records (`async.Error`, `async.OperationError`,
+`json.Error`, `sqlite3.Error`, `ssl.Error`, `thread.Error`, `url.Error`,
+`websocket.Error`, and `websocket.HandshakeError`) register `__tostring` via
+`string.convertible` during module initialization.
 
 ## Formatting
 

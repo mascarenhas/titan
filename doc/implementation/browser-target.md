@@ -6,7 +6,7 @@ providers as self-describing Wasm archives, and links programs and tests into
 a self-contained ES module (`.mjs`), its WebAssembly binary (`.wasm`), its
 trace table (`.wasm.trace`), and its extended source map (`.wasm.map`). The
 module embeds Titan's loader and
-exports one default `create(options)` function, which web pages and
+exports a default `create(options)` function and a named `compile(options)` helper, which web pages and
 applications import directly. Tests and command-line workflows run the same
 images under Node 26+, headless Chromium (`titan-browser-run`), and
 Playwright Chromium, Firefox, and WebKit. The user contract is in the
@@ -76,7 +76,7 @@ The implementation is spread over:
   `titan-browser-node-worker.mjs`, and `titan-browser-page.mjs`; and
 * the Make targets `lua-browser` (`scripts/lua_browser.sh`), `browser-sdk`
   (`scripts/browser_sdk.lua`), and `titan-stdlib-browser-test`, packaged for
-  LuaRocks installations by `titan-browser-0.6.5-1.rockspec`, with the
+  LuaRocks installations by `titan-browser-0.6.6-1.rockspec`, with the
   build-owned [standard-library checks](#the-browser-standard-library) in
   `scripts/browser_stdlib.lua`, its command-line front end
   `scripts/check_browser_stdlib.lua`, and the suite's stream-separating runner
@@ -135,14 +135,14 @@ LPegLabel object comes from `titanc --target browser -c --incremental
 --print-c-objects --c-source ...`, so Make never duplicates the descriptor's
 flags, and the archives go through the descriptor's `llvm-ar`/`llvm-ranlib` and the
 staged member-verification path. The main `titan` rock (`luarocks make
-titan-0.6.5-1.rockspec` / `luarocks install titan`) stays independent of
+titan-0.6.6-1.rockspec` / `luarocks install titan`) stays independent of
 `wasi-sdk` and Binaryen, and `make browser-sdk` works into an empty
 destination. A missing standard provider is an ordinary provider miss with
 source fallback.
 
 For installed prefixes outside a checkout, the companion source rock
-`titan-browser` (`titan-browser-0.6.5-1.rockspec`, depending on `lua ~> 5.5`
-and `titan == 0.6.5`) packages steps (1) and (4)–(6) through LuaRocks' `make`
+`titan-browser` (`titan-browser-0.6.6-1.rockspec`, depending on `lua ~> 5.5`
+and `titan == 0.6.6`) packages steps (1) and (4)–(6) through LuaRocks' `make`
 backend: its build pass runs `lua-browser` and its install pass runs
 `browser-sdk` (selecting `Makefile.win` and `OPENSSL_MODE=system` on Windows so
 `native-source` fetches SQLite without OpenSSL), passing `PREFIX=$(LUA_DIR)`,
@@ -266,7 +266,7 @@ the fork's `install-browser` with the selected tools and flags (the fork's
 configuration stamp rebuilds stale objects in its separate browser object
 directory), and verifies the installed archive again. Corrupt installed files
 are rebuilt from verified build outputs, never blessed by rewriting the record.
-The main `titan` rock (`luarocks make titan-0.6.5-1.rockspec`) and `make browser-sdk` never invoke it; `luarocks install titan-browser` invokes `lua-browser` in its build pass before `browser-sdk` in its install pass.
+The main `titan` rock (`luarocks make titan-0.6.6-1.rockspec`) and `make browser-sdk` never invoke it; `luarocks install titan-browser` invokes `lua-browser` in its build pass before `browser-sdk` in its install pass.
 
 ## Installed paths
 
@@ -383,8 +383,8 @@ byte-identical checkout, and the finished `make browser-sdk` installation:
 
 ```sh
 make browser-semantic-pack PREFIX="$P" ROCKS_TREE="$P" \
-    SOURCE_ROCK="$R/titan-0.6.5-1.src.rock" TITAN_COMMIT="$C" \
-    PACK_OUTPUT="$O/titan-0.6.5-1-browser-semantics.tar.gz"
+    SOURCE_ROCK="$R/titan-0.6.6-1.src.rock" TITAN_COMMIT="$C" \
+    PACK_OUTPUT="$O/titan-0.6.6-1-browser-semantics.tar.gz"
 ```
 
 Use the full 40-hex Titan commit and an existing output directory outside
@@ -2594,18 +2594,19 @@ plus optional `profile`, `link_extra_flags`, `before_commit`, `after_publish`,
    top-level `export function NAME(` seams in the factory and any embedded
    storage or process sources to plain `function NAME(`, removes the factory's
    trailing `export default IDENT;`, encloses the loader, and installs the
-   single `export default function create(options)` wrapper binding `{identity,
-   wasm, directory}` (plus `storage`, `worker`, and, for `"sql"`, `sql` and
-   `sqlite: {wasm, sha256}`; and, when `process_source` is present,
-   `process: titanBrowserProcess, moduleUrl: import.meta.url`, with no separate
-   companion file published) with bundler-visible literal
-   `new URL("<basename>.*", import.meta.url)` expressions (honoring caller
-   `locateFile(name, directory)`). `directory` is
+   `export default function create(options)` and `export function compile(options)`
+   wrappers binding `{identity, wasm, directory}` (plus `storage`, `worker`,
+   and, for `"sql"`, `sql` and `sqlite: {wasm, sha256}`; and, when
+   `process_source` is present, `process: titanBrowserProcess, moduleUrl:
+   import.meta.url`, with no separate companion file published) with
+   bundler-visible literal `new URL("<basename>.*", import.meta.url)`
+   expressions (honoring caller `locateFile(name, directory)`). `directory` is
    `new URL('.', import.meta.url).href`, except that a module evaluated from an
    opaque URL (`URL.canParse('.', import.meta.url)` is false: `blob:` and
    `data:` modules, which the playground builds from verified bytes) binds `''`
-   when the caller supplies `locateFile`; without one, such a module still
-   fails in `create`, since neither default URL can resolve. Factory, loader,
+   when the caller supplies `locateFile` or when `create` receives both
+   `wasmModule` and `traceBytes`; without either, an opaque module still fails
+   synchronously, since neither default URL can resolve. Factory, loader,
    storage, and process asset digests participate in image and certificate
    identity.
    Then run `before_commit` (which invalidates the link record);
@@ -2703,7 +2704,8 @@ seams to plain `function NAME(` and stripping its trailing `export default`),
 any linked storage or process modules (`titan-browser-vfs.mjs`,
 `titan-browser-sql.mjs` for `titan.sqlite3`, and `titan-browser-process.mjs`
 for `os.spawn`/`titan.lua`, rewritten the same way), and `titan-browser.mjs`,
-then emits a single `export default function create(options)` wrapper. Node
+then emits the `export default function create(options)` and
+`export function compile(options)` wrappers. Node
 local
 file and `file:` URL reads inside `titan-wasm-factory.mjs` use
 `process.getBuiltinModule('node:fs')` directly, with no `import` declarations,
@@ -3150,8 +3152,14 @@ to `<stem>.wasm.map` and `<stem>.wasm.trace`:
 
 `create(factory, options, image)` first requires `image` to be the generated
 module's binding, `{identity, wasm, directory}` with a 64-digit lowercase
-hexadecimal identity, a `.wasm` name, and a base directory URL, and throws a
-`TypeError` otherwise. `BrowserOwner.instantiate` reads the instantiated
+hexadecimal identity, a `.wasm` name, and a base directory URL, and validates
+optional `options.wasmModule` (`WebAssembly.Module`) and `options.traceBytes`
+(`undefined`, `null`, `Uint8Array`, or `ArrayBuffer`, snapshotting the exact
+byte range synchronously without detaching or aliasing) before allocating an
+owner, throwing `TypeError` otherwise. `compile(options)` shares the same
+locator and image-URL helpers without allocating an owner, Lua state, or VFS,
+returning a frozen `{ wasmModule, traceBytes }` bundle (`traceBytes` is a plain
+`Uint8Array` or `null`). `BrowserOwner.instantiate` reads the instantiated
 Wasm's `titan_browser_trace_identity()` string right after the factory resolves
 and checks for Titan channels; a module without that export fails the channel
 check (`browser image does not provide Titan channels`). It compares the
@@ -3241,9 +3249,12 @@ about 0.14 s and 0.6 s.
 
 ### Eager trace loader and trace metadata
 
-During instantiation, `titan-wasm-factory.mjs` fetches `<stem>.wasm` and
-`<stem>.wasm.trace` concurrently through `owner.options.locateFile(name,
-owner.image.directory)` (`fetch(path, {credentials: 'same-origin'})` in
+During instantiation, `titan-wasm-factory.mjs` reuses a supplied
+`wasmModule` (never calling `locateFile` for `<stem>.wasm`) and `traceBytes`
+(distinguishing `undefined`—fetch `<stem>.wasm.trace`—from explicit `null`,
+which marks the trace unavailable without calling `locateFile`), or fetches
+`<stem>.wasm` and `<stem>.wasm.trace` concurrently through
+`owner.options.locateFile(name, owner.image.directory)` (`fetch(path, {credentials: 'same-origin'})` in
 browsers, failing with `trace table request failed (<status>)`, and
 `fs.promises.readFile` via `process.getBuiltinModule('node:fs')` for local
 paths and `file:` URLs in Node; if `locateFile` throws while resolving the
@@ -4052,7 +4063,7 @@ module script; on Node, `titan-browser-node-worker.mjs` installs a scoped
 `titan-browser-run: harness failure: <detail>` (without usage). CLI
 option-parsing misuse prints `titan-browser-run: <detail>` and the usage to
 stderr and exits 2; `--help` prints the usage and `--version` prints
-`titan-browser-run: Titan 0.6.5 browser runner (Node 26+)`, both to stderr with
+`titan-browser-run: Titan 0.6.6 browser runner (Node 26+)`, both to stderr with
 exit 0. `FILE` must be a
 regular `.mjs` file beneath the root, which defaults to its directory. Stdout
 carries only program bytes; every runner diagnostic goes to stderr. The module

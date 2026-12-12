@@ -65,9 +65,10 @@ end
 ```
 
 Omit unused `case` payload bindings unless deliberately forcing a checked
-projection. In private callables with one unused positional parameter, `_` with
-its type (`function ignore(_: value)`) is idiomatic; keep distinct names on
-public parameters because they form the named-call surface.
+projection. In private callables with unused positional parameters, `_` with
+its type (`function ignore(_: value, _: integer)`) is idiomatic—repeated `_`
+parameters are allowed; keep distinct names on public parameters because they
+form the named-call surface.
 
 ## Make absence visible where it is expected
 

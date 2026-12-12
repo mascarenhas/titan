@@ -50,7 +50,10 @@ Type.StaticMethod(fqtn, name, params, rettypes, varargtype, flexrettype, paramna
 fixed-parameter name list in `_paramnames`, produced by `param_types`
 (`checker/common.lua`). Methods and record/union statics store the list in
 their descriptor. The implicit method receiver and the trailing variadic marker
-are excluded.
+are excluded. Repeated `_` discard parameters are permitted in parameter lists
+across all callable forms (as well as in `driver.lua`'s `validate_name_list`
+when rehydrating serialized provider metadata), while ordinary duplicate names
+remain rejected.
 
 `Type.Function` and `Type.CFunction` carry no names. Boxed `Type.Function`
 equality, adjustment and tags stay structural, while `Type.CFunction` keeps
@@ -140,8 +143,12 @@ ambiguous. A direct foreign declaration with `paramnames = nil` gets the
 specific unavailable-prototype diagnostic rather than a series of unknown-name
 errors.
 
-`check_named_args` (`checker/calls.lua`) builds a name-to-formal-index map,
-then visits explicit fields in lexical order. Each expression is checked with
+`check_named_args` (and `generic_infer_named_call` in `checker/calls.lua`)
+builds a name-to-formal-index map—skipping discard parameters named `_` on
+non-constructor callables so they never match a label or appear in
+available-name diagnostics, while preserving dense formal arity and
+omitted-slot nil checking (within a function body, the last `_` parameter
+shadows earlier `_` parameters)—then visits explicit fields in lexical order. Each expression is checked with
 its matched formal as context, passed through `coerce_and_check`, and consumed
 under a finite one-result demand. If that slot reaches a flexible tail, the
 projection is `T?` (then follows the ordinary coercion/unwrap rules); a
@@ -201,7 +208,11 @@ nonliteral-freezing scheme through `_foreign_raw_call`
 (`coder/declarations.lua`).
 
 Neither path emits a name table, changes the native signature, or enters
-`codevaluecall`/`luaD_callnoyield` for an eligible direct call.
+`codevaluecall`/`luaD_callnoyield` for an eligible direct call. In C code generation (`coder/declarations.lua`), repeated `_` parameters
+receive distinct index-based C names in a separate namespace
+(`_titan_discard_param_<idx>` and `_titan_discard_box_<idx>`) so capture
+boxes, foreign forwarders, and regular signatures never collide with each other
+or with user-named parameters such as `_1`.
 
 ## Record missing-field synthesis
 
