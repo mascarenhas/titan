@@ -42,10 +42,7 @@ responsibilities](build-script-audit.md#lua-and-native-dependencies). Native
 dependency preparation and the `luv` compiler rock dependency need CMake, Perl,
 tar, curl or wget, and sha256sum or shasum. `CC`, `AR`, and `RANLIB` may be
 command strings; pass the same selected tools through Make, LuaRocks,
-installation checks, and consumer builds. `clang-format` is needed only for
-`titanc --pretty-print`.
-The compiler test suite also needs Python 3.9 or newer (`python3` on `PATH`)
-for the offline browser-pack transport regressions.
+installation checks, and consumer builds. `clang-format` is needed only for `titanc --pretty-print`.
 
 `PREFIX` owns Lua and LuaRocks; `ROCKS_TREE` owns the Titan rock, SDK, and
 standard provider and defaults to `PREFIX`. The supported developer layout sets
@@ -286,8 +283,8 @@ Before cutting a release or during routine maintenance, check bundled/vendored
 standard-library dependencies and LuaRocks rockspec pins against upstream:
 
 ```sh
-python3 scripts/check_bundled_deps.py
-python3 scripts/check_bundled_deps.py --offline   # local cross-file pin parity only
+lua scripts/check_bundled_deps.lua
+lua scripts/check_bundled_deps.lua --offline   # local cross-file pin parity only
 ```
 
 The script reads pins directly from `Makefile`,

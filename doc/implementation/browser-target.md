@@ -377,7 +377,7 @@ nor the native Lua headers are ever written; the common Titan headers
 ### Publishing the browser semantic pack
 
 The release companion for editor distribution is produced offline with
-Python 3.9 or newer, Git (including the pinned submodule objects), and the
+Git (including the pinned submodule objects), `gzip`, and the
 installed Titan Lua. Start from the unpacked, verified source rock or its
 byte-identical checkout, and the finished `make browser-sdk` installation:
 
@@ -389,16 +389,16 @@ make browser-semantic-pack PREFIX="$P" ROCKS_TREE="$P" \
 
 Use the full 40-hex Titan commit and an existing output directory outside
 the SDK. With unpacked rock sources, set `PACK_GIT_ROOT` to a local checkout
-that has the named commit and its gitlinks. `PACK_PYTHON` selects the Python
-executable. The producer compares the rock and live source files with the
-commit and recursive gitlinks, and checks the deployed compiler sources,
-notices, full browser provider inventory and semantic bytes in the selected
-SDK. Unlike consumer-side `browsertarget.decode_analysis`, producer-side
-packaging keeps exact release provenance checks: `scripts/browser_semantic_pack.lua`
-requires `analysis-target`'s recorded `release` to equal the SDK compiler's
-`TITAN_VERSION`, and `scripts/browser_semantic_pack.py` requires matching
+that has the named commit and its gitlinks. `BROWSER_PACK_LUA` selects the Lua
+executable (defaulting to `TITAN_LUA`). The producer compares the rock and live
+source files with the commit and recursive gitlinks, and checks the deployed
+compiler sources, notices, full browser provider inventory and semantic bytes in
+the selected SDK. Unlike consumer-side `browsertarget.decode_analysis`,
+producer-side packaging keeps exact release provenance checks:
+`scripts/browser_semantic_pack.lua` requires `analysis-target`'s recorded
+`release` to equal the SDK compiler's `TITAN_VERSION`, requires matching
 `titan-<release>-1.src.rock` and `titan-<release>-1-browser-semantics.tar.gz`
-basenames and records exact `release` and `tag` provenance in `manifest.json`.
+basenames, and records exact `release` and `tag` provenance in `manifest.json`.
 It checks the semantic-file digests against the final `sdk-digests`
 record. The SDK's recorded build profile must match `TITAN_BUILD_PROFILE`;
 the public release uses `production`, and `validation` is for local
@@ -1312,11 +1312,11 @@ JavaScript drivers next to the images.
 REPO [--persistent-webkit]` owns one run. It starts the native server and
 `wire_peer.mjs`, each in its own process group, waits for each `READY` line,
 runs the driver with the peers' URLs, checks the final report, and kills and
-joins every peer in `finally`. For Linux Chromium, `nss_trust.mjs` first
-imports the repository test CA into an NSS database under a private `HOME`
-inside `OUTPUT`, through Python `ctypes` over `libnss3`, so verified
-`https://` and `wss://` run with no certificate-ignore flag; Node trusts the
-CA through `NODE_EXTRA_CA_CERTS`. `--persistent-webkit`, which only the CI step
+joins every peer in `finally`. For Linux Chromium, `nss_trust.mjs` compiles and runs the small C helper
+`nss_trust.c` (`dlopen("libnss3.so")`) to import the repository test CA into an
+NSS database under a private `HOME` inside `OUTPUT`, so verified `https://` and
+`wss://` run with no certificate-ignore flag and no Python or `certutil`
+dependency; Node trusts the CA through `NODE_EXTRA_CA_CERTS`. `--persistent-webkit`, which only the CI step
 passes, runs WebKit in a persistent Playwright context inside that private
 home, because WebKit's default ephemeral context has no HTTP cache.
 

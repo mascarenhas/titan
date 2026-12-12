@@ -6168,7 +6168,7 @@ printf '%s\n' "${schedule[@]}"
                     'TITAN_CHROME_VERSION: "156.0.8078.80"',
                     "547dcd374e02961bf998f6046a267644f8502225c36bb78ca307dab32a0b3eb4",
                     "chrome-headless-shell-${{ env.TITAN_CHROME_VERSION }}-${{ env.TITAN_CHROME_SHA256 }}-v1",
-                    "python3 scripts/browser_extract_zip.py",
+                    '"$PREFIX/bin/lua" -E scripts/browser_extract_zip.lua',
                     "browser-chrome-sandbox.log", "df -h /dev/shm",
                     'sudo sysctl -w "$key=0"',
                     'rm -f "$PREFIX/bin/titanc"',
@@ -6196,7 +6196,7 @@ printf '%s\n' "${schedule[@]}"
                     'tar -xzf "$RUNNER_TEMP/titan-linux-prepared.tar.gz"',
                     job == browser_job and "- &install-browser-toolchain" or "- *install-browser-toolchain",
                     'node_bin=$(command -v node)',
-                    "python3 scripts/browser_extract_zip.py",
+                    '"$PREFIX/bin/lua" -E scripts/browser_extract_zip.lua',
                     "grep -q 'id=\"sandbox\"' \"$log\"",
                     'make lua-browser PREFIX="$PREFIX"',
                     '"$PREFIX/bin/luarocks" make',
@@ -6234,11 +6234,11 @@ printf '%s\n' "${schedule[@]}"
                 -- Extract only the verified pinned ZIP, in the step that
                 -- installs Chrome for either job.
                 local chrome_install = step_containing(job,
-                    "python3 scripts/browser_extract_zip.py")
+                    '"$PREFIX/bin/lua" -E scripts/browser_extract_zip.lua')
                 local verified = assert(chrome_install:find(
                     "sha256sum -c --strict -", 1, true), chrome_install)
                 assert.truthy(chrome_install:find(
-                    "python3 scripts/browser_extract_zip.py", verified, true),
+                    '"$PREFIX/bin/lua" -E scripts/browser_extract_zip.lua', verified, true),
                     chrome_install)
                 -- Keep Chrome sandboxed in both jobs; qualify the host
                 -- restriction and record the launch proof in its own step.
@@ -6283,8 +6283,8 @@ printf '%s\n' "${schedule[@]}"
                 'test -z "${WASI_SDK_PATH:-}"',
                 'test -z "${BINARYEN_ROOT:-}"',
                 'test -z "${WASM_OPT:-}"',
-                'TITAN_PACK_TEST_PREFIX="$PREFIX" python3 -B -m unittest discover',
-                "browser_semantic_pack_test.py -v",
+                'TITAN_PACK_TEST_PREFIX="$PREFIX" "$PREFIX/bin/busted" -o gtest -v',
+                "spec/browser_semantic_pack_spec.lua",
             }) do
                 assert.equal(1, count_literal(pack_gate, contract), contract)
             end
@@ -6570,10 +6570,6 @@ printf '%s\n' "${schedule[@]}"
             assert.falsy(net_build:find("if:", 1, true), net_build)
             assert.truthy(net_build:find(
                 'lua -E spec/browser/build-net.lua "$TITAN_NET_OUTPUT"', 1, true))
-            local net_python = named_step(playwright_job,
-                "Verify Python for Chromium HTTPS trust")
-            assert.truthy(net_python:find("if: matrix.engine == 'chromium'", 1, true))
-            assert.truthy(net_python:find("run: python3 --version", 1, true))
             local net_gate = named_step(playwright_job,
                 "Run live HTTP, HTTPS, and WebSocket clients on each managed engine")
             assert.falsy(net_gate:find("if:", 1, true), net_gate)

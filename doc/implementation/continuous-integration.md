@@ -248,7 +248,7 @@ disk-space step:
    (the ZIP digest is part of the cache key so re-pinning cannot restore an
    old binary). A miss downloads the pinned linux64 `chrome-headless-shell`
    ZIP, verifies its SHA-256 (Chrome for Testing publishes no digest file),
-   and extracts it with `scripts/browser_extract_zip.py` so recorded Unix file
+   and extracts it with `scripts/browser_extract_zip.lua` so recorded Unix file
    modes (including `+x`) are preserved regardless of umask. The step installs
    the Ubuntu runtime libraries only when `ldd` reports a missing one, fails
    if any is still missing, and exports `TITAN_CHROME`. Local `act` runs have
@@ -421,10 +421,10 @@ exercises pack reproducibility, relocation, and rejection of invalid pairs. Run
 the same gate locally from the matching checkout:
 
 ```sh
-TITAN_PACK_TEST_PREFIX="$PREFIX" python3 -B -m unittest discover \
-  -s spec -p browser_semantic_pack_test.py -v
+TITAN_PACK_TEST_PREFIX="$PREFIX" "$PREFIX/bin/busted" -o gtest -v \
+  spec/browser_semantic_pack_spec.lua
 ```
-Ordinary compiler shards also invoke the Python pack suite through Busted.
+Ordinary compiler shards also run `spec/browser_semantic_pack_spec.lua` through Busted.
 The SDK-free transport cases always run; the full cases need both an
 installed browser SDK and a Git checkout containing the pinned objects.
 8. **Complete browser core stdlib suite (`sdk` only).** With `WASI_SDK_PATH`
@@ -602,8 +602,7 @@ cell has four vCPUs and a 75-minute timeout and runs after `build-compiler`:
    "$TITAN_NET_OUTPUT"` (`out/browser-net`, logged to
    `$RUNNER_TEMP/browser-playwright-net-build.log`) builds the native network
    peers and the `http.browser_tests` and `websocket.browser_tests` images with
-   the cell's installed `titanc`. Chromium cells then check `python3
-   --version`, because the NSS trust setup needs it. `"$TITAN_NODE"
+   the cell's installed `titanc`. `"$TITAN_NODE"
    spec/fixtures/browser_net/run.mjs --root "$TITAN_NET_OUTPUT" --engine
    "$engine" --sdk "$PREFIX/lib/titan-browser/0.6" --runner
    "$PWD/spec/browser/playwright-run.mjs" --repository "$PWD"
@@ -1030,7 +1029,7 @@ VM to establish platform behavior that the hosted workflow does not cover.
 `.github/workflows/bundled-deps.yml` runs on a weekly schedule (Mondays at
 13:00 UTC) and on manual `workflow_dispatch`; it never triggers on pushes or
 pull requests. The job runs the offline regressions in
-`spec/check_bundled_deps_test.py`, executes `scripts/check_bundled_deps.py`
+`spec/check_bundled_deps_spec.lua`, executes `scripts/check_bundled_deps.lua`
 against GitHub and the LuaRocks 5.5 manifest, writes the Markdown table to the
 job summary, and maintains a single rolling tracking issue (tagged with the
 hidden marker `<!-- titan-bundled-deps-tracker -->` and label `dependencies`)

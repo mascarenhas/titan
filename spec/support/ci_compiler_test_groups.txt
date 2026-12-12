@@ -119,6 +119,7 @@ compiler spec/checker/type_aliases_spec.lua 0.631 9.271 1.938
 compiler spec/checker/type_relations_soundness_spec.lua 1.009 5.964 2.921
 compiler spec/checker/type_tests_spec.lua 0.773 5.536 2.172
 compiler spec/checker/unions_spec.lua 0.526 6.427 1.234
+compiler spec/check_bundled_deps_spec.lua 1.000 - 0.100
 compiler spec/checker/variadic_spec.lua 0.503 3.706 1.266
 compiler spec/checker_recovery_index_spec.lua 1.000 - 0.157
 compiler spec/codecov_report_spec.lua 0.002 0.017 0.015

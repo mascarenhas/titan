@@ -40,7 +40,7 @@ ifeq ($(origin PREFIX),undefined)
   _TITAN_PATH_PREFIX := $(shell sh $(call make_shell_quote,$(dir $(lastword $(MAKEFILE_LIST)))scripts/detect_lua_prefix.sh) 2>/dev/null)
   PREFIX := $(if $(filter validation,$(TITAN_BUILD_PROFILE)),$(CURDIR)/.lua-validation,$(if $(strip $(_TITAN_PATH_PREFIX)),$(_TITAN_PATH_PREFIX),/usr/local))
 endif
-# The offline pack delegates path normalization to Python, including spaces.
+# The offline pack delegates path normalization to Lua, including spaces.
 BROWSER_PACK_PREFIX := $(PREFIX)
 override PREFIX := $(abspath $(PREFIX))
 

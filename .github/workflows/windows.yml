@@ -67,7 +67,6 @@ jobs:
             mingw-w64-clang-x86_64-cmake
             mingw-w64-clang-x86_64-ninja
             mingw-w64-clang-x86_64-openssl
-            mingw-w64-clang-x86_64-python
 
       # The native suite requires a fixed NTFS volume. Do not use D:, which
       # runner images may format as ReFS. A short physical path also leaves
@@ -90,7 +89,6 @@ jobs:
           export PATH="/clang64/bin:$PATH"
           unset LD
           mingw32-make -f Makefile.win toolchain-check
-          python3 -c 'import os; assert os.name == "nt"'
           gitlink=$(git rev-parse HEAD:lua-5.5.1)
           digest=$({
             cygpath -m "$PWD"

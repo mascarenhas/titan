@@ -409,9 +409,9 @@ jobs:
             echo "$TITAN_CHROME_SHA256  $archive" | sha256sum -c --strict -
             rm -rf "$TITAN_CHROME_ROOT"
             mkdir -p "$TITAN_CHROME_ROOT"
-            # Python's zipfile writes members with the process umask; the helper
-            # restores each recorded Unix mode, including the shell's +x bit.
-            python3 scripts/browser_extract_zip.py "$archive" "$TITAN_CHROME_ROOT"
+            # The Lua ZIP extractor refuses zip-slip paths and restores each
+            # recorded Unix mode, including the headless shell's +x bit.
+            "$PREFIX/bin/lua" -E scripts/browser_extract_zip.lua "$archive" "$TITAN_CHROME_ROOT"
             rm -f "$archive"
           fi
           test -x "$chrome"
@@ -922,9 +922,9 @@ jobs:
             echo "$TITAN_CHROME_SHA256  $archive" | sha256sum -c --strict -
             rm -rf "$TITAN_CHROME_ROOT"
             mkdir -p "$TITAN_CHROME_ROOT"
-            # Python's zipfile writes members with the process umask; the helper
-            # restores each recorded Unix mode, including the shell's +x bit.
-            python3 scripts/browser_extract_zip.py "$archive" "$TITAN_CHROME_ROOT"
+            # The Lua ZIP extractor refuses zip-slip paths and restores each
+            # recorded Unix mode, including the headless shell's +x bit.
+            "$PREFIX/bin/lua" -E scripts/browser_extract_zip.lua "$archive" "$TITAN_CHROME_ROOT"
             rm -f "$archive"
           fi
           test -x "$chrome"
@@ -1038,8 +1038,8 @@ jobs:
           test -z "${WASI_SDK_PATH:-}"
           test -z "${BINARYEN_ROOT:-}"
           test -z "${WASM_OPT:-}"
-          TITAN_PACK_TEST_PREFIX="$PREFIX" python3 -B -m unittest discover \
-            -s spec -p browser_semantic_pack_test.py -v
+          TITAN_PACK_TEST_PREFIX="$PREFIX" "$PREFIX/bin/busted" -o gtest -v \
+            spec/browser_semantic_pack_spec.lua
 
       - name: Run complete browser core stdlib suite under Node and Chromium
         if: matrix.stdlib-suite
@@ -1340,10 +1340,6 @@ jobs:
           export WASI_SDK_PATH="$TITAN_WASI_SDK_ROOT" BINARYEN_ROOT="$TITAN_BINARYEN_ROOT"
           lua -E spec/browser/build-thread.lua "$TITAN_THREAD_OUTPUT" \
             2>&1 | tee "$RUNNER_TEMP/browser-playwright-thread-build.log"
-
-      - name: Verify Python for Chromium HTTPS trust
-        if: matrix.engine == 'chromium'
-        run: python3 --version
 
       - name: Run live HTTP, HTTPS, and WebSocket clients on each managed engine
         run: |
