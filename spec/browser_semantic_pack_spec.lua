@@ -192,6 +192,18 @@ describe("browser semantic pack transport", function()
 
         verify(files)
 
+        -- Also verify an independently deflated (method=8) ZIP archive (CR-3).
+        local deflated_files = {}
+        for i, rec in ipairs(files) do
+            deflated_files[i] = {
+                name = rec.name,
+                data = rec.data,
+                method = 8,
+                comp_data = archive_util.deflate_via_gzip(rec.data, root, process),
+            }
+        end
+        verify(deflated_files)
+
         local ok, err = pcall(verify, {
             files[1], files[2],
             { name = files[3].name, data = "different source" },
@@ -213,16 +225,91 @@ describe("browser semantic pack transport", function()
         assert.truthy(tostring(err):find("disagrees with the pinned Git tree", 1, true), tostring(err))
     end)
 
+    it("preserves prior destinations on atomic replacement failure and rejects failed writes and 0-arg CLI", function()
+        local root = track(new_tempdir())
+        local payloads = { ["manifest.json"] = "{}\n" }
+
+        -- CR-1: Replacement onto an existing directory must fail without unlinking it
+        -- and without leaving staged temp files behind.
+        local dir_dest = root .. "/existing-dir"
+        mkdir_p(dir_dest)
+        local ok_dir, err_dir = pcall(pack.write_pack, dir_dest, payloads, process)
+        assert.is_false(ok_dir)
+        assert.truthy(tostring(err_dir):find("cannot publish pack output", 1, true), tostring(err_dir))
+        assert.equal("directory", lfs.attributes(dir_dest, "mode"))
+        for entry in lfs.dir(root) do
+            assert.falsy(entry:match("^%.browser%-semantics%-"), "stale temp file left: " .. entry)
+        end
+
+        -- CR-1: Failing write/close (e.g., /dev/full on Linux) must error cleanly.
+        if not platform.windows and lfs.attributes("/dev/full", "mode") == "char device" then
+            local ok_full, err_full = pcall(archive_util.write_file_checked, "/dev/full", "payload")
+            assert.is_false(ok_full)
+            assert.truthy(tostring(err_full):find("cannot ", 1, true), tostring(err_full))
+        end
+
+        -- CR-1: Existing valid destination file survives when staging in a non-writable dir fails.
+        if not platform.windows then
+            local ro_dir = root .. "/readonly"
+            mkdir_p(ro_dir)
+            local existing = ro_dir .. "/existing.tar.gz"
+            write_bytes(existing, "ORIGINAL-RELEASE-BYTES")
+            os.execute("chmod 0555 '" .. ro_dir:gsub("'", "'\\''") .. "'")
+            local ok_ro = pcall(pack.write_pack, existing, payloads, process)
+            os.execute("chmod 0755 '" .. ro_dir:gsub("'", "'\\''") .. "'")
+            assert.is_false(ok_ro)
+            assert.equal("ORIGINAL-RELEASE-BYTES", read_bytes(existing))
+        end
+
+        -- CR-4: Invoking browser_semantic_pack.lua with 0 arguments must exit 2 (not silently exit 0).
+        local lua_exe = paths.join(installed_prefix.active(),
+            platform.windows and "bin/lua.exe" or "bin/lua")
+        local zero = process.capture({ lua_exe, "-E", "scripts/browser_semantic_pack.lua" },
+            { stderr_to_stdout = true })
+        assert.is_true(zero.started)
+        assert.is_false(zero.ok)
+        assert.equal(2, zero.status)
+        assert.truthy((zero.output or ""):find("missing required argument", 1, true), zero.output)
+
+        -- CR-3: An explicit bad TITAN_PACK_TEST_PREFIX must fail closed, never silently pend.
+        local busted_exe = paths.join(installed_prefix.active(),
+            platform.windows and "bin/busted.bat" or "bin/busted")
+        if lfs.attributes(busted_exe, "mode") == "file" then
+            local bad_prefix = root .. "/empty-prefix"
+            mkdir_p(bad_prefix)
+            local res = process.capture({
+                busted_exe, "--filter=produces reproducible, relocatable packs",
+                "spec/browser_semantic_pack_spec.lua",
+            }, {
+                env = make_env_overrides({}, { TITAN_PACK_TEST_PREFIX = bad_prefix }),
+                stderr_to_stdout = true,
+            })
+            assert.is_true(res.started)
+            assert.is_false(res.ok, "expected explicit bad TITAN_PACK_TEST_PREFIX to fail:\n" .. tostring(res.output))
+            assert.truthy((res.output or ""):find("TITAN_PACK_TEST_PREFIX", 1, true), res.output)
+        end
+    end)
+
     describe("full SDK browser semantic pack producer", function()
         local strategy = compiler_io.new_sync()
         local env_prefix = os.getenv("TITAN_PACK_TEST_PREFIX")
-        local active_prefix = (env_prefix and env_prefix ~= "") and env_prefix or installed_prefix.active()
+        local explicit_prefix = env_prefix ~= nil and env_prefix ~= ""
+        local active_prefix = explicit_prefix and env_prefix or installed_prefix.active()
         local browser_bin = driver.installed_paths(active_prefix, "browser").titan_bin
         local semantic_stat = strategy:stat(paths.join(browser_bin, "analysis-target"))
         local git_stat = strategy:stat(".git")
         local full_sdk = semantic_stat ~= nil and semantic_stat.kind == "file" and git_stat ~= nil
         local skip_reason = (semantic_stat and semantic_stat.kind == "file")
             and "requires a Git root" or "requires a finished browser SDK"
+
+        local function require_full_sdk()
+            if full_sdk then return true end
+            if explicit_prefix then
+                error("TITAN_PACK_TEST_PREFIX=" .. active_prefix .. " failed prerequisite: " .. skip_reason, 0)
+            end
+            pending(skip_reason)
+            return false
+        end
 
         local fixture_root, prefix, relative, assets, lua_bin, profile, commit, rock_path
 
@@ -371,7 +458,7 @@ assert(incremental.write_sdk_digests(digest, copied .. "/sdk-digests", files))
         end
 
         it("produces reproducible, relocatable packs from a full SDK", function()
-            if not full_sdk then pending(skip_reason) return end
+            if not require_full_sdk() then return end
             setup_fixture()
 
             local first, second = output_path("one"), output_path("two")
@@ -389,7 +476,7 @@ assert(incremental.write_sdk_digests(digest, copied .. "/sdk-digests", files))
             for _, name in ipairs(pack.NOTICES) do expected[#expected + 1] = "share/titan/" .. name end
             table.sort(expected)
 
-            local entries = archive_util.read_ustar_tar(archive_util.gunzip(bytes_first))
+            local entries = archive_util.read_ustar_tar(archive_util.gunzip(bytes_first, fixture_root, process))
             local by_name, actual_names = {}, {}
             for _, member in ipairs(entries) do
                 by_name[member.name] = member
@@ -453,7 +540,7 @@ assert(drv.close_resolver_context(ctx))
         end)
 
         it("rejects invalid SDK/rock pairs without leaving pack output", function()
-            if not full_sdk then pending(skip_reason) return end
+            if not require_full_sdk() then return end
             setup_fixture()
 
             local output = output_path("negative")
@@ -481,6 +568,8 @@ assert(drv.close_resolver_context(ctx))
                 { assets .. "/titan.a", "titan.a: digest disagrees", "!<arch>\n" },
                 { prefix .. "/share/titan/LICENSES/lua-LICENSE", "notice disagrees", "changed notice" },
                 { prefix .. "/share/lua/5.5/titan-compiler/version.lua", "compiler source disagrees", "return {}" },
+                { prefix .. "/share/lua/5.5/titan-compiler/process.lua", "compiler source disagrees", "return {}" },
+                { prefix .. "/share/lua/5.5/titan-compiler/sha256.lua", "compiler source disagrees", "return {}" },
                 { rock_path, "not a zip file", "wrong source rock" },
             }
             for _, mut in ipairs(mutations) do
@@ -496,6 +585,16 @@ assert(drv.close_resolver_context(ctx))
                 end)
                 write_bytes(file, real)
                 assert(ok, err)
+            end
+
+            -- CR-2: Non-regular *.lua entry (symlink) inside candidate compiler must be rejected.
+            if not platform.windows then
+                local sym = prefix .. "/share/lua/5.5/titan-compiler/extra_symlink.lua"
+                assert(os.execute("ln -s '" .. (prefix .. "/share/lua/5.5/titan-compiler/version.lua"):gsub("'", "'\\''") ..
+                    "' '" .. sym:gsub("'", "'\\''") .. "'"))
+                local ok_s, err_s = pcall(reject, "expected a regular file", nil, nil)
+                os.remove(sym)
+                assert(ok_s, err_s)
             end
 
             local manifest_file = assets .. "/sdk-digests"

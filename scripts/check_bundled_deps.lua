@@ -40,9 +40,17 @@ end
 
 local function write_file(path, text)
     local f, err = io.open(path, "wb")
-    if not f then error("cannot write " .. path .. ": " .. tostring(err), 0) end
-    f:write(text)
-    f:close()
+    if not f then error("cannot open " .. path .. ": " .. tostring(err), 0) end
+    local ok_w, werr = f:write(text)
+    local ok_c, cerr = f:close()
+    if not ok_w then
+        os.remove(path)
+        error("cannot write " .. path .. ": " .. tostring(werr), 0)
+    end
+    if not ok_c then
+        os.remove(path)
+        error("cannot close " .. path .. ": " .. tostring(cerr), 0)
+    end
 end
 
 local function trim(s)
@@ -468,7 +476,11 @@ function M.load_repo_pins(root)
     return pins, parity_errors
 end
 
--- LuaRocks manifest parser (native sandboxed Lua evaluation!) ----------------
+-- LuaRocks manifest parser (pure data lexer; never executes downloaded code) -
+
+local function unescape_lua_str(body)
+    return (body:gsub("\\(.)", "%1"))
+end
 
 function M.parse_luarocks_manifest(text, target_rocks)
     local targets = {}
@@ -478,19 +490,84 @@ function M.parse_luarocks_manifest(text, target_rocks)
         targets[lower] = true
         found[lower] = {}
     end
-    local env = eval_lua_data(text, "manifest-5.5")
-    if type(env.repository) ~= "table" then
+
+    local _, repo_end = text:find("repository%s*=%s*{")
+    if not repo_end then
         error("LuaRocks manifest missing top-level `repository = {` table", 0)
     end
-    for rock_name, versions in pairs(env.repository) do
-        local lower = tostring(rock_name):lower()
-        if targets[lower] and type(versions) == "table" then
-            for ver in pairs(versions) do
-                found[lower][#found[lower] + 1] = tostring(ver)
+
+    local pos = repo_end + 1
+    local len = #text
+    local depth = 1
+    local current_rock = nil
+    local in_bracket = false
+    local pending_key = nil
+    local after_eq = false
+
+    while pos <= len and depth > 0 do
+        local b = text:byte(pos)
+        if b == 32 or b == 9 or b == 10 or b == 13 or b == 44 or b == 59 then -- whitespace / , / ;
+            pos = pos + 1
+        elseif b == 45 and text:byte(pos + 1) == 45 then -- '--' comment
+            local nl = text:find("\n", pos + 2, true)
+            pos = nl and (nl + 1) or (len + 1)
+        elseif b == 34 or b == 39 then -- quoted string
+            local q = b
+            local i = pos + 1
+            while i <= len do
+                local c = text:byte(i)
+                if c == 92 then
+                    i = i + 2
+                elseif c == q then
+                    break
+                else
+                    i = i + 1
+                end
             end
-            table.sort(found[lower])
+            if (depth == 1 or depth == 2) and in_bracket then
+                pending_key = unescape_lua_str(text:sub(pos + 1, i - 1))
+                after_eq = false
+            end
+            pos = i + 1
+        elseif b == 123 then -- '{'
+            if depth == 1 then
+                current_rock = (after_eq and pending_key) and pending_key:lower() or nil
+            elseif depth == 2 and current_rock and targets[current_rock] and after_eq and pending_key then
+                found[current_rock][#found[current_rock] + 1] = pending_key
+            end
+            depth = depth + 1
+            pending_key = nil
+            after_eq = false
+            in_bracket = false
+            pos = pos + 1
+        elseif b == 125 then -- '}'
+            depth = depth - 1
+            if depth == 1 then current_rock = nil end
+            pending_key = nil
+            after_eq = false
+            in_bracket = false
+            pos = pos + 1
+        elseif b == 91 then -- '['
+            if depth == 1 or depth == 2 then in_bracket = true end
+            pos = pos + 1
+        elseif b == 93 then -- ']'
+            if depth == 1 or depth == 2 then in_bracket = false end
+            pos = pos + 1
+        elseif b == 61 then -- '='
+            if depth == 1 or depth == 2 then after_eq = true end
+            pos = pos + 1
+        elseif (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 then
+            local _, id_end = text:find("^[A-Za-z_][A-Za-z0-9_]*", pos)
+            if (depth == 1 or depth == 2) and not in_bracket and not after_eq then
+                pending_key = text:sub(pos, id_end)
+            end
+            pos = id_end + 1
+        else
+            pos = pos + 1
         end
     end
+
+    for _, list in pairs(found) do table.sort(list) end
     return found
 end
 
@@ -944,6 +1021,11 @@ function M.render_text(pins, bundled, rockspec, parity_errors)
     return table.concat(lines, "\n") .. "\n"
 end
 
+local USAGE = [[usage: check_bundled_deps.lua [--root PATH] [--offline] [--format text|markdown|json]
+                              [--output PATH] [--fail-on-outdated]
+                              [--luarocks-manifest PATH] [--help]
+]]
+
 function M.main(argv)
     local default_root = normalize_slashes(script_dir):gsub("/scripts$", "")
     if default_root == "" or default_root == "scripts" then default_root = "." end
@@ -955,18 +1037,32 @@ function M.main(argv)
         fail_on_outdated = false,
         luarocks_manifest = nil,
     }
+    local function next_value(flag, idx)
+        local v = argv[idx + 1]
+        if not v or v == "" then
+            io.stderr:write("check_bundled_deps.lua: " .. flag .. " requires a value\n" .. USAGE)
+            return nil
+        end
+        return v
+    end
     local i = 1
     while i <= #argv do
         local a = argv[i]
-        if a == "--offline" then opts.offline = true; i = i + 1
+        if a == "-h" or a == "--help" then
+            io.stdout:write(USAGE)
+            return 0
+        elseif a == "--offline" then opts.offline = true; i = i + 1
         elseif a == "--fail-on-outdated" then opts.fail_on_outdated = true; i = i + 1
-        elseif a == "--root" then opts.root = assert(argv[i + 1], "--root requires a path"); i = i + 2
-        elseif a == "--format" then opts.format = assert(argv[i + 1], "--format requires a value"); i = i + 2
-        elseif a == "--output" then opts.output = assert(argv[i + 1], "--output requires a path"); i = i + 2
+        elseif a == "--root" then
+            opts.root = next_value(a, i); if not opts.root then return 2 end; i = i + 2
+        elseif a == "--format" then
+            opts.format = next_value(a, i); if not opts.format then return 2 end; i = i + 2
+        elseif a == "--output" then
+            opts.output = next_value(a, i); if not opts.output then return 2 end; i = i + 2
         elseif a == "--luarocks-manifest" then
-            opts.luarocks_manifest = assert(argv[i + 1], "--luarocks-manifest requires a path"); i = i + 2
+            opts.luarocks_manifest = next_value(a, i); if not opts.luarocks_manifest then return 2 end; i = i + 2
         else
-            io.stderr:write("check_bundled_deps.lua: unknown argument: " .. tostring(a) .. "\n")
+            io.stderr:write("check_bundled_deps.lua: unknown argument: " .. tostring(a) .. "\n" .. USAGE)
             return 2
         end
     end
@@ -1033,7 +1129,8 @@ local function script_basename(p)
     return normalize_slashes(p):match("([^/]+)$") or p
 end
 
-if type(arg) == "table" and arg[0] and script_basename(arg[0]) == "check_bundled_deps.lua" then
+if debug.getinfo(3, "S") == nil and type(arg) == "table" and arg[0]
+        and script_basename(arg[0]) == "check_bundled_deps.lua" then
     os.exit(M.main(arg))
 end
 

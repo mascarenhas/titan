@@ -372,6 +372,28 @@ describe("check_bundled_deps.lua", function()
         assert.truthy(bundled.libbacktrace.notes:find("4 commit(s) behind master", 1, true))
         assert.truthy(bundled.libbacktrace.url:find(cur_sha:sub(1, 12) .. "..." .. new_sha:sub(1, 12), 1, true))
     end)
+
+    it("supports --help, rejects missing option values cleanly, never executes manifests, and enforces strict JSON numbers", function()
+        -- CR-4: --help returns 0; missing flag value returns 2 without throwing.
+        assert.equal(0, mod.main({ "--help" }))
+        assert.equal(2, mod.main({ "--format" }))
+        assert.equal(2, mod.main({ "--root" }))
+
+        -- CR-10: parse_luarocks_manifest must be purely lexical and never execute embedded Lua.
+        local hostile = "error('must not execute')\n" .. SAMPLE_MANIFEST
+        local parsed = mod.parse_luarocks_manifest(hostile, { "luv" })
+        assert.equal("1.53.1-0", mod.latest_stable_rock_version(parsed.luv))
+
+        -- CR-10: json_codec rejects non-RFC-8259 numbers.
+        for _, bad in ipairs({ "01", "-01", "1.", ".5", "1e", "1e+", "+1" }) do
+            local ok = pcall(json.decode, bad)
+            assert.is_false(ok, "expected json.decode to reject " .. bad)
+        end
+        for _, good in ipairs({ "0", "-0", "42", "0.25", "-3.5e-2", "1E+3" }) do
+            local ok = pcall(json.decode, good)
+            assert.is_true(ok, "expected json.decode to accept " .. good)
+        end
+    end)
 end)
 
 if standalone then

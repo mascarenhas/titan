@@ -900,15 +900,21 @@ print("source-fallback-ok")
         prefixes = prefixes or {}
         prefixes[#prefixes + 1] = root
         local archive = root .. "/artifact.zip"
+        local shell_body = "#!/bin/sh\nexit 0\n"
+        local readme_body = string.rep("readme compressed line\n", 128)
         local zip_bytes = archive_util.write_stored_zip({
             {
                 name = "chrome-headless-shell-linux64/chrome-headless-shell",
-                data = "#!/bin/sh\nexit 0\n",
+                data = shell_body,
+                method = 8,
+                comp_data = archive_util.deflate_via_gzip(shell_body, root),
                 external_attr = (tonumber("100755", 8) << 16),
             },
             {
                 name = "chrome-headless-shell-linux64/README",
-                data = "readme\n",
+                data = readme_body,
+                method = 8,
+                comp_data = archive_util.deflate_via_gzip(readme_body, root),
                 external_attr = (tonumber("100644", 8) << 16),
             },
         })
@@ -920,7 +926,8 @@ print("source-fallback-ok")
         local binary = destination .. "/chrome-headless-shell-linux64/chrome-headless-shell"
         local executable = compiler_io.new_sync():run({ "test", "-x", binary })
         assert.is_true(executable.ok, "the extracted shell must be executable")
-        assert.equal("readme\n", read(destination .. "/chrome-headless-shell-linux64/README"))
+        assert.equal(shell_body, read(binary))
+        assert.equal(readme_body, read(destination .. "/chrome-headless-shell-linux64/README"))
 
         local bad_archive = root .. "/escape.zip"
         files.write(bad_archive, archive_util.write_stored_zip({

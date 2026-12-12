@@ -92,13 +92,11 @@ for i = 1, #entries do
             ensure_dir(dest .. "/" .. table.concat(parts, "/", 1, #parts - 1))
         end
         local content = entry:read()
-        local out, werr = io.open(full, "wb")
-        if not out then
-            io.stderr:write("browser_extract_zip: cannot write " .. full .. ": " .. tostring(werr) .. "\n")
+        local ok_w, werr = pcall(archive_util.write_file_checked, full, content)
+        if not ok_w then
+            io.stderr:write("browser_extract_zip: " .. tostring(werr) .. "\n")
             os.exit(1)
         end
-        out:write(content)
-        out:close()
         record_chmod(mode ~= 0 and mode or tonumber("644", 8), full)
     end
 end

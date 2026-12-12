@@ -127,33 +127,48 @@ local function join_path(a, b)
     return na .. "/" .. b
 end
 
-local function load_sdk_tools(prefix)
-    local share = normalize_slashes(prefix) .. "/share/lua/5.5"
+-- Keep producer tooling strictly separate from candidate SDK compiler sources:
+-- load titan-compiler helpers only from the verified producer checkout (`.`),
+-- using the SDK prefix solely for external native dependencies (`lfs`, `luv`).
+local function load_producer_tools(prefix)
     local lib = normalize_slashes(prefix) .. "/lib/lua/5.5"
     local ext = is_windows and "dll" or "so"
     local saved_path, saved_cpath = package.path, package.cpath
-    package.path = share .. "/?.lua;" .. share .. "/?/init.lua;" .. saved_path
+    package.path = "./?.lua;./?/init.lua"
     package.cpath = lib .. "/?." .. ext .. ";" .. saved_cpath
     local ok, tools_or_err = pcall(function()
         local lfs = require "lfs"
         local compiler_io = require "titan-compiler.io"
         local proc = require "titan-compiler.process"
         local sha256 = require "titan-compiler.sha256"
-        local ok_sup, support = pcall(require, "titan")
-        local sha256_hex = (ok_sup and support._sha256_binary)
-            and function(data) return sha256.hex_via(support._sha256_binary, data) end
-            or sha256.hex
         return {
             lfs = lfs,
             io = compiler_io.new_sync(),
             process = proc,
             uv = proc.library(),
-            sha256_hex = sha256_hex,
+            sha256 = sha256,
         }
     end)
     package.path, package.cpath = saved_path, saved_cpath
-    if not ok then error("cannot load SDK Lua helpers from " .. prefix .. ": " .. tostring(tools_or_err), 0) end
+    if not ok then
+        error("cannot load producer Lua helpers: " .. tostring(tools_or_err), 0)
+    end
     return tools_or_err
+end
+
+-- Load native SHA-256 accelerator from the verified SDK only AFTER compiler
+-- sources have passed byte-for-byte provenance verification.
+local function load_verified_sha256(tools, prefix)
+    local lib = normalize_slashes(prefix) .. "/lib/lua/5.5"
+    local ext = is_windows and "dll" or "so"
+    local saved_cpath = package.cpath
+    package.cpath = lib .. "/?." .. ext .. ";" .. saved_cpath
+    local ok_sup, support = pcall(require, "titan")
+    package.cpath = saved_cpath
+    if ok_sup and type(support) == "table" and support._sha256_binary then
+        return function(data) return tools.sha256.hex_via(support._sha256_binary, data) end
+    end
+    return tools.sha256.hex
 end
 
 local function build_env_overrides(uv, strip_prefixes, extras)
@@ -351,7 +366,8 @@ local function list_lua_files(root_dir, lfs, rel_prefix, out)
             local attr = lfs.symlinkattributes(full)
             if attr and attr.mode == "directory" then
                 list_lua_files(full, lfs, rel, out)
-            elseif attr and attr.mode == "file" and entry:sub(-4) == ".lua" then
+            elseif entry:sub(-4) == ".lua" then
+                require_cond(attr ~= nil and attr.mode == "file", full .. ": expected a regular file")
                 out[rel] = full
             end
         end
@@ -387,29 +403,82 @@ local function compiler_receipt(tools, args, prefix, pins)
     return release, library, abi, tonumber(api), wasi_sdk, profile, verified
 end
 
+local stage_seq = 0
 function M.write_pack(output_path, payloads, proc)
     local out_dir = parent_dir(output_path)
+    local uv = (proc and proc.library and proc.library()) or nil
+    if not uv then
+        local ok_uv, loaded = pcall(require, "luv")
+        if ok_uv then uv = loaded end
+    end
     local tar_bytes = archive_util.write_ustar_tar(payloads)
     local gz_bytes = archive_util.gzip_deterministic(tar_bytes, out_dir, proc)
-    local staged = out_dir .. "/.browser-semantics-" .. tostring(math.random(100000000, 999999999))
-    local f, err = io.open(staged, "wb")
-    if not f then error("cannot stage pack output: " .. tostring(err), 0) end
-    f:write(gz_bytes)
-    f:close()
-    if not is_windows then
-        os.execute("chmod 0644 '" .. staged:gsub("'", "'\\''") .. "'")
-    end
-    os.remove(output_path)
-    local ok, rerr = os.rename(staged, output_path)
-    if not ok then
-        os.remove(staged)
-        error("cannot publish pack output: " .. tostring(rerr), 0)
+
+    stage_seq = stage_seq + 1
+    local staged
+    if uv and uv.fs_open then
+        local flags = "wx"
+        local mode = tonumber("644", 8)
+        local fd, oerr
+        for _ = 1, 32 do
+            local candidate = string.format("%s/.browser-semantics-%d-%d-%d",
+                out_dir, os.time(), stage_seq, math.random(100000000, 999999999))
+            fd, oerr = uv.fs_open(candidate, flags, mode)
+            if fd then
+                staged = candidate
+                break
+            end
+        end
+        if not fd then
+            error("cannot stage pack output: " .. tostring(oerr), 0)
+        end
+        local ok_stage, serr = pcall(function()
+            local offset = 1
+            local len = #gz_bytes
+            while offset <= len do
+                local chunk = gz_bytes:sub(offset, offset + 1048575)
+                local written, werr = uv.fs_write(fd, chunk, -1)
+                if not written then error("cannot write staged pack: " .. tostring(werr), 0) end
+                offset = offset + written
+            end
+            local ok_c, cerr = uv.fs_close(fd)
+            fd = nil
+            if not ok_c then error("cannot close staged pack: " .. tostring(cerr), 0) end
+            if not is_windows then
+                local ok_m, merr = uv.fs_chmod(staged, mode)
+                if not ok_m then error("cannot chmod staged pack: " .. tostring(merr), 0) end
+            end
+            -- Atomic single-step replacement; never unlink output_path beforehand.
+            local ok_r, rerr = uv.fs_rename(staged, output_path)
+            if not ok_r then error("cannot publish pack output: " .. tostring(rerr), 0) end
+        end)
+        if not ok_stage then
+            if fd then pcall(uv.fs_close, fd) end
+            os.remove(staged)
+            error(serr, 0)
+        end
+    else
+        staged = string.format("%s/.browser-semantics-%d-%d-%d",
+            out_dir, os.time(), stage_seq, math.random(100000000, 999999999))
+        local ok_stage, serr = pcall(function()
+            archive_util.write_file_checked(staged, gz_bytes)
+            if not is_windows then
+                local ok_m = os.execute("chmod 0644 '" .. staged:gsub("'", "'\\''") .. "'")
+                if not ok_m then error("cannot chmod staged pack", 0) end
+            end
+            local ok_r, rerr = os.rename(staged, output_path)
+            if not ok_r then error("cannot publish pack output: " .. tostring(rerr), 0) end
+        end)
+        if not ok_stage then
+            os.remove(staged)
+            error(serr, 0)
+        end
     end
 end
 
 function M.produce(args)
     local source = "."
-    local tools = load_sdk_tools(args.prefix)
+    local tools = load_producer_tools(args.prefix)
     local prefix = realpath_strict(tools, args.prefix)
     local rocks_tree = realpath_strict(tools, args.rocks_tree)
     require_cond(prefix == rocks_tree, "browser-semantic-pack requires the same PREFIX and ROCKS_TREE")
@@ -427,7 +496,6 @@ function M.produce(args)
     require_cond(obj_type == "commit", "TITAN_COMMIT is not a commit")
 
     local lfs = tools.lfs
-    local sha256_hex = tools.sha256_hex
 
     local entries, pins = git_inventory(tools, git_root, args.commit)
     require_cond(entries[rockspec] ~= nil, "TITAN_COMMIT lacks " .. rockspec)
@@ -471,6 +539,7 @@ function M.produce(args)
     end
 
     local release, library, abi, api, wasi_sdk, profile, verified = compiler_receipt(tools, args, prefix, pins)
+    local sha256_hex = load_verified_sha256(tools, prefix)
     require_cond(rock_name == ("titan-" .. release .. "-1.src.rock"),
         "SOURCE_ROCK release disagrees with the SDK compiler")
     require_cond(basename(output) == ("titan-" .. release .. "-1-browser-semantics.tar.gz"),
@@ -578,8 +647,10 @@ function M.main(argv)
     return 0
 end
 
--- Execute CLI only when invoked as main script (not via `dofile` / `require`).
-if type(arg) == "table" and arg[0] and basename(arg[0]) == "browser_semantic_pack.lua" and #arg > 0 then
+-- Execute CLI whenever invoked directly as main chunk (including 0 arguments),
+-- while still returning module M when loaded via `dofile` or `require`.
+if debug.getinfo(3, "S") == nil and type(arg) == "table" and arg[0]
+        and basename(arg[0]) == "browser_semantic_pack.lua" then
     os.exit(M.main(arg))
 end
 

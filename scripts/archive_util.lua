@@ -5,6 +5,21 @@ local M = {}
 
 local MASK32 = 0xffffffff
 
+function M.write_file_checked(path, data)
+    local f, err = io.open(path, "wb")
+    if not f then error("cannot open " .. path .. ": " .. tostring(err), 0) end
+    local ok_w, werr = f:write(data)
+    local ok_c, cerr = f:close()
+    if not ok_w then
+        os.remove(path)
+        error("cannot write " .. path .. ": " .. tostring(werr), 0)
+    end
+    if not ok_c then
+        os.remove(path)
+        error("cannot close " .. path .. ": " .. tostring(cerr), 0)
+    end
+end
+
 -- CRC32 (IEEE 802.3, polynomial 0xedb88320) ----------------------------------
 
 local CRC32_TABLE = {}
@@ -214,15 +229,31 @@ function M.inflate_raw(src, start_pos, comp_size)
         return entry >> 5
     end
 
-    local out = {}
-    local out_n = 0
-    local bfinal = 0
+    -- Bounded 32 KiB sliding window + 4 KiB string chunk flusher so pure-Lua
+    -- inflate never allocates one numeric table element per output byte.
+    local WIN_MASK = 32767
+    local win = {}
+    local total_out = 0
+    local chunk_buf = {}
+    local chunk_n = 0
+    local chunks = {}
 
+    local function emit_byte(b)
+        total_out = total_out + 1
+        win[total_out & WIN_MASK] = b
+        chunk_n = chunk_n + 1
+        chunk_buf[chunk_n] = b
+        if chunk_n == 4096 then
+            chunks[#chunks + 1] = char(table.unpack(chunk_buf, 1, 4096))
+            chunk_n = 0
+        end
+    end
+
+    local bfinal = 0
     while bfinal == 0 do
         bfinal = read_bits(1)
         local btype = read_bits(2)
         if btype == 0 then
-            -- Stored block: discard remaining bits in current byte.
             local drop = bitcnt & 7
             bitbuf = bitbuf >> drop
             bitcnt = bitcnt - drop
@@ -238,8 +269,7 @@ function M.inflate_raw(src, start_pos, comp_size)
             end
             if pos + len - 1 > limit then error("deflate: truncated stored block", 0) end
             for i = pos, pos + len - 1 do
-                out_n = out_n + 1
-                out[out_n] = byte(src, i)
+                emit_byte(byte(src, i))
             end
             pos = pos + len
         elseif btype == 1 or btype == 2 then
@@ -299,8 +329,7 @@ function M.inflate_raw(src, start_pos, comp_size)
             while true do
                 local sym = decode_sym(lit_tree)
                 if sym < 256 then
-                    out_n = out_n + 1
-                    out[out_n] = sym
+                    emit_byte(sym)
                 elseif sym == 256 then
                     break
                 elseif sym <= 285 then
@@ -309,12 +338,11 @@ function M.inflate_raw(src, start_pos, comp_size)
                     local dsym = decode_sym(dist_tree)
                     if dsym > 29 then error("deflate: invalid distance symbol", 0) end
                     local dist = DIST_BASE[dsym + 1] + read_bits(DIST_EXTRA[dsym + 1])
-                    if dist > out_n then error("deflate: distance beyond output start", 0) end
-                    local src_i = out_n - dist + 1
+                    if dist > total_out or dist > 32768 then
+                        error("deflate: distance beyond output start", 0)
+                    end
                     for _ = 1, length do
-                        out_n = out_n + 1
-                        out[out_n] = out[src_i]
-                        src_i = src_i + 1
+                        emit_byte(win[(total_out - dist + 1) & WIN_MASK])
                     end
                 else
                     error("deflate: invalid literal/length symbol", 0)
@@ -325,13 +353,8 @@ function M.inflate_raw(src, start_pos, comp_size)
         end
     end
 
-    -- Convert byte array to string in chunks to respect Lua's stack limit on char().
-    local chunks = {}
-    local chunk_size = 4096
-    for i = 1, out_n, chunk_size do
-        local j = i + chunk_size - 1
-        if j > out_n then j = out_n end
-        chunks[#chunks + 1] = char(table.unpack(out, i, j))
+    if chunk_n > 0 then
+        chunks[#chunks + 1] = char(table.unpack(chunk_buf, 1, chunk_n))
     end
     return table.concat(chunks)
 end
@@ -358,11 +381,9 @@ end
 local function inflate_via_gzip(comp_bytes, crc, uncomp_size, gzip_cmd, tmp_prefix)
     local gz_path = tmp_prefix .. ".gz"
     local out_path = tmp_prefix .. ".out"
-    local f = assert(io.open(gz_path, "wb"))
-    f:write("\31\139\8\0\0\0\0\0\0\255")
-    f:write(comp_bytes)
-    f:write(string.pack("<I4I4", crc, uncomp_size & MASK32))
-    f:close()
+    local payload = "\31\139\8\0\0\0\0\0\0\255" .. comp_bytes ..
+        string.pack("<I4I4", crc, uncomp_size & MASK32)
+    M.write_file_checked(gz_path, payload)
     local ok = os.execute(string.format("%s -dc '%s' > '%s'",
         gzip_cmd or "gzip", gz_path:gsub("'", "'\\''"), out_path:gsub("'", "'\\''")))
     os.remove(gz_path)
@@ -370,10 +391,17 @@ local function inflate_via_gzip(comp_bytes, crc, uncomp_size, gzip_cmd, tmp_pref
         os.remove(out_path)
         error("gzip -dc failed on deflated ZIP entry", 0)
     end
-    local of = assert(io.open(out_path, "rb"))
+    local of, oerr = io.open(out_path, "rb")
+    if not of then
+        os.remove(out_path)
+        error("cannot read inflated ZIP entry: " .. tostring(oerr), 0)
+    end
     local result = of:read("a")
-    of:close()
+    local ok_c = of:close()
     os.remove(out_path)
+    if result == nil or not ok_c then
+        error("failed reading inflated ZIP entry", 0)
+    end
     return result
 end
 
@@ -454,7 +482,8 @@ function M.read_zip(data, opts)
     return entries
 end
 
--- Stored-method ZIP writer (used by tests to construct deterministic ZIP fixtures).
+-- Deterministic ZIP writer supporting stored (method 0) and pre-deflated (method 8,
+-- with `rec.comp_data` and `rec.method = 8`) entries.
 function M.write_stored_zip(records)
     local chunks = {}
     local cd = {}
@@ -463,19 +492,22 @@ function M.write_stored_zip(records)
         local rec = records[i]
         local name = rec.name
         local data = rec.data or ""
+        local method = rec.method or 0
+        local body = (method == 8 and rec.comp_data) or data
         local ext_attr = rec.external_attr
         if ext_attr == nil then
             ext_attr = (name:sub(-1) == "/" and 0x41ed or 0x81a4) << 16
         end
         local crc = M.crc32(data)
-        local size = #data
+        local uncomp_size = #data
+        local comp_size = #body
         local local_hdr = "PK\3\4" .. string.pack("<I2I2I2I2I2I4I4I4I2I2",
-            20, 0, 0, 0, 0, crc, size, size, #name, 0) .. name
+            20, 0, method, 0, 0, crc, comp_size, uncomp_size, #name, 0) .. name
         chunks[#chunks + 1] = local_hdr
-        chunks[#chunks + 1] = data
+        chunks[#chunks + 1] = body
         cd[#cd + 1] = "PK\1\2" .. string.pack("<I2I2I2I2I2I2I4I4I4I2I2I2I2I2I4I4",
-            (3 << 8) | 20, 20, 0, 0, 0, 0, crc, size, size, #name, 0, 0, 0, 0, ext_attr, offset) .. name
-        offset = offset + #local_hdr + size
+            (3 << 8) | 20, 20, 0, method, 0, 0, crc, comp_size, uncomp_size, #name, 0, 0, 0, 0, ext_attr, offset) .. name
+        offset = offset + #local_hdr + comp_size
     end
     local cd_bytes = table.concat(cd)
     local eocd = "PK\5\6" .. string.pack("<I2I2I2I2I4I4I2",
@@ -483,6 +515,13 @@ function M.write_stored_zip(records)
     chunks[#chunks + 1] = cd_bytes
     chunks[#chunks + 1] = eocd
     return table.concat(chunks)
+end
+
+-- Extract raw RFC 1951 DEFLATE bytes from system `gzip -n -9` (for independent
+-- compressed ZIP fixtures without depending on Python or `zip`).
+function M.deflate_via_gzip(raw_bytes, tmp_dir, proc)
+    local gz = M.gzip_deterministic(raw_bytes, tmp_dir, proc)
+    return gz:sub(11, #gz - 8)
 end
 
 -- Deterministic USTAR tar writer & reader ------------------------------------
@@ -623,9 +662,20 @@ end
 
 -- Deterministic gzip-9 compression & decompression via system `gzip` ---------
 
-function M.gunzip(gz_bytes)
+function M.gunzip(gz_bytes, tmp_dir, proc)
     if #gz_bytes < 18 or gz_bytes:byte(1) ~= 0x1f or gz_bytes:byte(2) ~= 0x8b or gz_bytes:byte(3) ~= 8 then
         error("not a gzip stream", 0)
+    end
+    if proc and proc.capture and tmp_dir then
+        local base = tmp_dir .. "/.titan-gunzip-" .. tostring(math.random(100000000, 999999999))
+        local in_path = base .. ".gz"
+        M.write_file_checked(in_path, gz_bytes)
+        local res = proc.capture({ "gzip", "-dc", in_path }, { stderr_to_stdout = false })
+        os.remove(in_path)
+        if not res.started or not res.ok then
+            error("gzip -dc failed: " .. tostring(res.diagnostic or res.status), 0)
+        end
+        return res.output or ""
     end
     local flg = gz_bytes:byte(4)
     local pos = 11
@@ -659,10 +709,7 @@ function M.gzip_deterministic(raw_bytes, tmp_dir, proc)
     local base = (tmp_dir or ".") .. "/.titan-gz-" .. tostring(math.random(100000000, 999999999))
     local in_path = base .. ".in"
     local out_path = base .. ".gz"
-    local f, err = io.open(in_path, "wb")
-    if not f then error("cannot open temp file: " .. tostring(err), 0) end
-    f:write(raw_bytes)
-    f:close()
+    M.write_file_checked(in_path, raw_bytes)
 
     local gz
     if proc and proc.capture then
@@ -684,10 +731,17 @@ function M.gzip_deterministic(raw_bytes, tmp_dir, proc)
             os.remove(out_path)
             error("gzip -n -9 failed", 0)
         end
-        local gf = assert(io.open(out_path, "rb"))
+        local gf, gerr = io.open(out_path, "rb")
+        if not gf then
+            os.remove(out_path)
+            error("cannot read gzip output: " .. tostring(gerr), 0)
+        end
         gz = gf:read("a")
-        gf:close()
+        local ok_c = gf:close()
         os.remove(out_path)
+        if gz == nil or not ok_c then
+            error("failed reading gzip output", 0)
+        end
     end
     if #gz < 18 or gz:sub(1, 3) ~= "\31\139\8" then
         error("unexpected gzip output header", 0)

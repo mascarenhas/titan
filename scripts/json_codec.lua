@@ -204,11 +204,38 @@ decode_value = function(s, i)
     elseif b == 102 and s:sub(i, i + 4) == "false" then return false, i + 5
     elseif b == 110 and s:sub(i, i + 3) == "null" then return M.null, i + 4
     elseif b == 45 or (b >= 48 and b <= 57) then
-        local num = s:match("^-?%d+%.?%d*[eE]?[+-]?%d*", i)
-        if not num or not num:match("^-?%d+%.?%d*") then decode_error(i, "invalid number") end
+        local p = i
+        if s:byte(p) == 45 then p = p + 1 end -- '-'
+        local d = s:byte(p)
+        if not d or d < 48 or d > 57 then decode_error(i, "invalid number") end
+        if d == 48 then
+            p = p + 1
+            local nxt = s:byte(p)
+            if nxt and nxt >= 48 and nxt <= 57 then
+                decode_error(i, "leading zero in number")
+            end
+        else
+            local _, e = s:find("^%d+", p)
+            p = e + 1
+        end
+        if s:byte(p) == 46 then -- '.'
+            local _, e = s:find("^%d+", p + 1)
+            if not e then decode_error(i, "fractional part missing digits") end
+            p = e + 1
+        end
+        local eb = s:byte(p)
+        if eb == 69 or eb == 101 then -- 'E' or 'e'
+            p = p + 1
+            local sb = s:byte(p)
+            if sb == 43 or sb == 45 then p = p + 1 end -- '+' or '-'
+            local _, e = s:find("^%d+", p)
+            if not e then decode_error(i, "exponent missing digits") end
+            p = e + 1
+        end
+        local num = s:sub(i, p - 1)
         local value = tonumber(num)
         if value == nil then decode_error(i, "invalid number " .. num) end
-        return value, i + #num
+        return value, p
     end
     decode_error(i, "unexpected character " .. string.format("%q", s:sub(i, i)))
 end
