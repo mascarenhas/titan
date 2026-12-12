@@ -562,3 +562,7 @@ function Cursor:close()
   self.statement.connection:run_cleanup(sqlite_reset_worker, packet)
   check_result(packet, "cursor.close")
 end
+
+do
+  register_error_tostring()
+end

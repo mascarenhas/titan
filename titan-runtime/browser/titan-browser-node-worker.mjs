@@ -89,6 +89,7 @@ async function run(config) {
                     observeImage(module.default, control, config.allowDegradedTrace));
                 return Object.freeze({
                     create: wrappers.get(module.default),
+                    compile: typeof module.compile === "function" ? module.compile : undefined,
                     locateFile: name => resolve(dirname(file), name),
                 });
             })());

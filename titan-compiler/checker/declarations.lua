@@ -177,7 +177,7 @@ function checkfuncbody(node, st, errors, opts)
                 "parameter '" .. tostring(param.name) .. "' of function '"
                 .. tostring(node.name or "<anonymous>") .. "'",
                 param.loc, errors)
-            if pnames[param.name] then
+            if param.name ~= "_" and pnames[param.name] then
                 checker.typeerror(errors, node.loc,
                     "duplicate parameter '%s' in %s", param.name, fdesc)
             else
@@ -1282,7 +1282,7 @@ toplevel_visitor = util.make_visitor({
                                 else
                                     param._type = ptypes[fixed_index]
                                     fixed_index = fixed_index + 1
-                                    if param_names[param.name] then
+                                    if param.name ~= "_" and param_names[param.name] then
                                         checker.typeerror(errors, param.loc,
                                             "duplicate parameter '%s' in interface method '%s:%s'",
                                             param.name, node.name, member.name)

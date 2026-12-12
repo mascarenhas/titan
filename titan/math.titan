@@ -274,6 +274,38 @@ function log10(number: float): float
   return ffi.log10(number) as float
 end
 
+--- Return the largest of one or more integer operands.
+-- @param first Required first operand.
+-- @param ... Remaining operands.
+-- @return Selected integer operand.
+-- @usage standard-library-math.md
+function imax(first: integer, ...: integer): integer
+  local result = first
+  local index = 1
+  while index <= #... do
+    const candidate = ...[index]
+    if result < candidate then result = candidate end
+    index = index + 1
+  end
+  return result
+end
+
+--- Return the smallest of one or more integer operands.
+-- @param first Required first operand.
+-- @param ... Remaining operands.
+-- @return Selected integer operand.
+-- @usage standard-library-math.md
+function imin(first: integer, ...: integer): integer
+  local result = first
+  local index = 1
+  while index <= #... do
+    const candidate = ...[index]
+    if candidate < result then result = candidate end
+    index = index + 1
+  end
+  return result
+end
+
 --- Return the largest of one or more float operands.
 -- @param first Required first operand.
 -- @param ... Remaining operands.

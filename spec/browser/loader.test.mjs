@@ -89,9 +89,190 @@ export async function run(context) {
     }
     context.stdout(encode('loader identity: a Wasm from another link was refused before entry\n'));
   }
+  // Precompiled WebAssembly.Module and traceBytes reuse (#476).
+  let precompiledRuns = 0;
+  {
+    const {create, compile, locateFile} = await context.image(images[0]);
+    context.assert(typeof compile === 'function', 'generated image must export compile()');
+    // Synchronous validation before owner allocation.
+    for (const bad of [null, 123, 'bad', {}]) {
+      let threw = false;
+      try { create({wasmModule: bad, locateFile}); } catch (e) { threw = e instanceof TypeError; }
+      context.assert(threw, 'bad wasmModule must throw TypeError synchronously');
+    }
+    for (const bad of [123, 'bad', {}, new Int32Array(4)]) {
+      let threw = false;
+      try { create({traceBytes: bad, locateFile}); } catch (e) { threw = e instanceof TypeError; }
+      context.assert(threw, 'bad traceBytes must throw TypeError synchronously');
+    }
+    const bundle = await compile({locateFile});
+    context.assert(Object.isFrozen(bundle), 'compile() bundle must be frozen');
+    context.assert(bundle.wasmModule instanceof WebAssembly.Module, 'compile() must return a WebAssembly.Module');
+    context.assert(bundle.traceBytes instanceof Uint8Array && bundle.traceBytes.byteLength > 0,
+      'compile() must return non-empty traceBytes when trace table exists');
+
+    // Instantiate twice from the compiled bundle with throwing locateFile (zero fetch/locate!).
+    const forbidLocate = name => { throw new Error(`unexpected locateFile(${name})`); };
+    for (let round = 0; round < 2; ++round) {
+      const stdout = [];
+      const instance = create({
+        ...bundle,
+        locateFile: forbidLocate,
+        imports: context.imports,
+        stdout: chunk => { stdout.push(chunk); },
+      });
+      try {
+        const result = await instance.run(['bytes', '', new Uint8Array([65, 0, 255, 195, 40]), '🌍']);
+        context.assert(result.kind === 'returned' && result.status === 23,
+          `precompiled run ${round} failed: ${result.kind}`);
+        context.assert(instance.trace.state === 'ready', 'precompiled trace should be ready');
+        precompiledRuns++;
+      } finally {
+        await instance.dispose();
+      }
+    }
+
+    // Subarray traceBytes snapshot isolation: mutating caller buffer after create() must not corrupt trace.
+    const padded = new Uint8Array(bundle.traceBytes.byteLength + 16);
+    padded.set(bundle.traceBytes, 8);
+    const sub = padded.subarray(8, 8 + bundle.traceBytes.byteLength);
+    const subInstance = create({
+      wasmModule: bundle.wasmModule,
+      traceBytes: sub,
+      locateFile: forbidLocate,
+      imports: context.imports,
+    });
+    padded.fill(0);
+    try {
+      await subInstance.initialize();
+      context.assert(subInstance.trace.state === 'ready', 'subarray traceBytes must be snapshotted synchronously');
+      const result = await subInstance.run(['bytes', '', new Uint8Array([65, 0, 255, 195, 40]), '🌍']);
+      context.assert(result.kind === 'returned' && result.status === 23, 'subarray run failed');
+      precompiledRuns++;
+    } finally {
+      await subInstance.dispose();
+    }
+
+    // ArrayBuffer traceBytes snapshot (non-detached, isolated from post-call mutation).
+    const ab = bundle.traceBytes.buffer.slice(bundle.traceBytes.byteOffset,
+      bundle.traceBytes.byteOffset + bundle.traceBytes.byteLength);
+    const abInstance = create({
+      wasmModule: bundle.wasmModule,
+      traceBytes: ab,
+      locateFile: forbidLocate,
+      imports: context.imports,
+    });
+    new Uint8Array(ab).fill(0);
+    context.assert(ab.byteLength === bundle.traceBytes.byteLength, 'caller ArrayBuffer must not be detached');
+    try {
+      await abInstance.initialize();
+      context.assert(abInstance.trace.state === 'ready', 'ArrayBuffer traceBytes must be snapshotted');
+      precompiledRuns++;
+    } finally {
+      await abInstance.dispose();
+    }
+
+    // Explicit traceBytes: null must NOT invoke locateFile, degrades trace, and fails requireTrace: true.
+    let located = 0;
+    const nullTraceInstance = create({
+      wasmModule: bundle.wasmModule,
+      traceBytes: null,
+      requireTrace: true,
+      locateFile: () => { located++; throw new Error('must not locate'); },
+      imports: context.imports,
+    });
+    try {
+      await rejection(context, nullTraceInstance.initialize(), {
+        code: 'TITAN_BROWSER_TITAN',
+        message: 'degraded browser trace: trace table is unavailable',
+      });
+      context.assert(located === 0, 'explicit traceBytes: null must not call locateFile');
+    } finally {
+      await nullTraceInstance.dispose();
+    }
+
+    // compile({ trace: false }) skips trace fetch and returns traceBytes: null.
+    const noTraceBundle = await compile({
+      trace: false,
+      locateFile: (name, dir) => {
+        if (name.endsWith('.wasm.trace')) throw new Error('compile(trace:false) must not locate trace');
+        return locateFile(name, dir);
+      },
+    });
+    context.assert(noTraceBundle.wasmModule instanceof WebAssembly.Module && noTraceBundle.traceBytes === null,
+      'compile({ trace: false }) must return { wasmModule, traceBytes: null }');
+
+    // Missing trace table in compile() resolves to reusable traceBytes: null without failing.
+    const missingTraceBundle = await compile({
+      locateFile: (name, dir) => name.endsWith('.wasm.trace') ? locateFile('missing-table-476.wasm.trace', dir) : locateFile(name, dir),
+    });
+    context.assert(missingTraceBundle.wasmModule instanceof WebAssembly.Module && missingTraceBundle.traceBytes === null,
+      'compile() with missing trace must resolve to traceBytes: null');
+    // Reusing missingTraceBundle (traceBytes: null) invokes zero locators and reports degraded trace.
+    let missingLocated = 0;
+    const missingInst = create({
+      ...missingTraceBundle,
+      locateFile: () => { missingLocated++; throw new Error('must not locate'); },
+      imports: context.imports,
+    });
+    try {
+      await rejection(context, missingInst.initialize(), {
+        code: 'TITAN_BROWSER_TITAN',
+        message: 'degraded browser trace: trace table is unavailable',
+      });
+      context.assert(missingLocated === 0, 'reused missing trace bundle must not call locateFile');
+    } finally {
+      await missingInst.dispose();
+    }
+
+    // wasmModule alone locates only trace; traceBytes alone locates only wasm.
+    const seenWasmOnly = [];
+    const wasmOnly = create({
+      wasmModule: bundle.wasmModule,
+      locateFile: (name, dir) => { seenWasmOnly.push(name); return locateFile(name, dir); },
+      imports: context.imports,
+    });
+    try {
+      await wasmOnly.initialize();
+      context.assert(seenWasmOnly.length === 1 && seenWasmOnly[0].endsWith('.wasm.trace'),
+        `wasmModule alone should only locate trace, saw: ${seenWasmOnly.join(',')}`);
+    } finally {
+      await wasmOnly.dispose();
+    }
+    const seenTraceOnly = [];
+    const traceOnly = create({
+      traceBytes: bundle.traceBytes,
+      locateFile: (name, dir) => { seenTraceOnly.push(name); return locateFile(name, dir); },
+      imports: context.imports,
+    });
+    try {
+      await traceOnly.initialize();
+      context.assert(seenTraceOnly.length === 1 && seenTraceOnly[0].endsWith('.wasm'),
+        `traceBytes alone should only locate wasm, saw: ${seenTraceOnly.join(',')}`);
+    } finally {
+      await traceOnly.dispose();
+    }
+
+    // Wrong-image precompiled wasmModule is refused by identity check before _initialize.
+    if (images.length > 1) {
+      const other = await context.image(images[1]);
+      const wrong = other.create({
+        wasmModule: bundle.wasmModule,
+        traceBytes: bundle.traceBytes,
+        locateFile: forbidLocate,
+        imports: context.imports,
+      });
+      try {
+        await rejection(context, wrong.initialize(), {code: 'TITAN_BROWSER_PROTOCOL'});
+      } finally {
+        await wrong.dispose();
+      }
+    }
+    context.stdout(encode('loader precompiled: compile() + wasmModule + traceBytes checks passed\n'));
+  }
   const fidelityRuns = await fidelity(context, fidelityImages);
   const nameRuns = await names(context, nameImages);
   const lifecycleRuns = await lifecycle(context, fidelityImages);
   const importRuns = await imports(context, nameImages);
-  context.stdout(encode(`loader suite: ${images.length * 5 + fidelityRuns + nameRuns + lifecycleRuns + importRuns} completed Titan runs passed\n`));
+  context.stdout(encode(`loader suite: ${images.length * 5 + precompiledRuns + fidelityRuns + nameRuns + lifecycleRuns + importRuns} completed Titan runs passed\n`));
 }

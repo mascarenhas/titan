@@ -195,6 +195,23 @@ function decode(source: string, target: reflect.Type?, ...: DecodeOption): value
   return decode_node(node, target, settings, source, root_path())
 end
 
+local function format_json_error(failure: Error): string
+  local loc = ""
+  const line? = failure.line
+  const col? = failure.column
+  const pos? = failure.position
+  if line ~= nil and col ~= nil then
+    loc = " at " .. line .. ":" .. col
+  elseif pos ~= nil then
+    loc = " at byte " .. pos
+  end
+  const path_part = #failure.path > 0 and (" (" .. failure.path .. ")") or ""
+  return "json.Error [" .. failure.code .. "]" .. path_part .. loc .. ": " .. failure.message
+end
+
 do
   JSON_PATTERN = build_json_pattern()
+  string.convertible(
+    Error { code = "", message = "", position = nil, line = nil, column = nil, path = "" },
+    format_json_error)
 end

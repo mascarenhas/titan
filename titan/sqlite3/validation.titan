@@ -154,3 +154,21 @@ local function argument_cell(candidate: value, index: integer,
   when is_raw_pointer() then raise unsupported_argument(index, "raw pointer", operation)
   end
 end
+
+local function format_sqlite_error(failure: Error): string
+  const code? = failure.code
+  const ext? = failure.extended_code
+  local suffix = ""
+  if code ~= nil and ext ~= nil and ext ~= code then
+    suffix = " (code " .. code .. ", extended " .. ext .. ")"
+  elseif code ~= nil then
+    suffix = " (code " .. code .. ")"
+  end
+  return "sqlite3.Error [" .. failure.operation .. "]" .. suffix .. ": " .. failure.message
+end
+
+local function register_error_tostring()
+  string.convertible(
+    Error { message = "", code = nil, extended_code = nil, operation = "" },
+    format_sqlite_error)
+end

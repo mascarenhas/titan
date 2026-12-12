@@ -61,6 +61,7 @@ local function run_titanc(arguments, environment_jobs, customize, expect)
     end
 
     function driver.deduplicate_module_names(names) return names end
+    driver.describe_exe_mismatch = require("titan-compiler.driver").describe_exe_mismatch
     function driver.apply_native_inputs(normalized)
         observed.native_inputs = normalized
     end
@@ -638,7 +639,8 @@ describe("titanc command-line orchestration", function()
 
     it("locks an explicit executable directory and rejects --exe for a library", function()
         local diagnostics, observed = run_titanc(arguments_with({ exe = "bin/app" }))
-        assert.equal("--exe is only valid when compiling a standalone or test executable\n",
+        assert.equal("--exe is only valid when compiling a standalone or test executable: " ..
+            "none of the root modules ('pkg.three', 'pkg.two', 'pkg.one') define 'main' and --test was not passed\n",
             diagnostics)
         assert.equal("bin", observed.locked[#observed.locked])
         assert.is_true(observed.lock_released)

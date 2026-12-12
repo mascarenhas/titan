@@ -271,3 +271,11 @@ function test_websocket_url_schemes(_context: test.Context)
   expect_rejected("ws://host/line\r\n")
   expect_rejected("wss://host/zero\0")
 end
+
+function test_url_error_tostring(_context: test.Context)
+  const parsed?, failure? = url.parse("://bad")
+  test.assert(parsed == nil and failure ~= nil)
+  const formatted = string.tostring(failure)
+  test.assert(formatted == "URL parse error [scheme] at byte 1: expected an HTTP, HTTPS, WS or WSS scheme",
+              "unexpected url.Error tostring: " .. formatted)
+end

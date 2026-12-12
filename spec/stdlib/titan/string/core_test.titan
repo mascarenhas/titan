@@ -1,6 +1,20 @@
 local test = import "test"
+local gc = import "gc"
 local string = import "string"
 local support = import "string.test_support.titan"
+
+local record TagRecord
+  const label: string
+  const code: integer
+end
+
+local function TagRecord:format_tag(): string
+  return self.label .. "#" .. self.code
+end
+
+local record SharedPeer
+  const name: string
+end
 
 interface ReaderCloserShape
   function read(): string?
@@ -257,4 +271,68 @@ function test_tostring_fixed_adjustment_and_state(context: test.Context)
     test.assert(string.tostring(index) == support.lua_tostring(index))
     index = index + 1
   end
+end
+
+function test_convertible_record_map_and_finalizer_isolation(context: test.Context)
+  -- Record with existing metatable: shared peer sees __tostring and methods stay intact.
+  const first = TagRecord("alpha", 1)
+  const second = TagRecord("beta", 2)
+  string.convertible(first, function(r: TagRecord): string
+    return "tag:" .. r:format_tag()
+  end)
+  test.assert(string.tostring(first) == "tag:alpha#1")
+  test.assert(string.tostring(second) == "tag:beta#2")
+  test.assert(first:format_tag() == "alpha#1")
+
+  -- Replacement on the shared record metatable updates all instances.
+  string.convertible(second, function(r: TagRecord): string
+    return "v2:" .. r.label
+  end)
+  test.assert(string.tostring(first) == "v2:alpha")
+  test.assert(string.tostring(second) == "v2:beta")
+
+  -- Map with no prior metatable creates one and preserves map access.
+  const box: {string: integer} = { ["n"] = 7 }
+  string.convertible(box, function(m: {string: integer}): string
+    const n? = m["n"]
+    return "box=" .. (n or 0)
+  end)
+  test.assert(string.tostring(box) == "box=7")
+  box["n"] = 9
+  test.assert(string.tostring(box) == "box=9")
+
+  -- Existing __gc on a shared record metatable: calling string.convertible on an
+  -- unmarked peer MUST NOT mark that peer for finalization.
+  local finalized = ""
+  const setup_peers = function()
+    const marked = SharedPeer("marked")
+    gc.finalizable(marked, function(p: SharedPeer)
+      finalized = finalized .. p.name .. ";"
+    end)
+    const unmarked = SharedPeer("unmarked")
+    string.convertible(unmarked, function(p: SharedPeer): string
+      return "peer:" .. p.name
+    end)
+    test.assert(string.tostring(marked) == "peer:marked")
+    test.assert(string.tostring(unmarked) == "peer:unmarked")
+  end
+  setup_peers()
+  gc.collect()
+  gc.collect()
+  test.assert(finalized == "marked;",
+              "string.convertible must not mark unmarked peers for __gc: " .. finalized)
+
+  -- Non-collectable scalars are rejected with balanced Lua stack.
+  support.expect_error(function()
+    string.convertible(42, function(_: integer): string return "x" end)
+  end, "string.convertible expects a table or full userdata")
+  support.expect_error(function()
+    string.convertible("hi", function(_: string): string return "x" end)
+  end, "string.convertible expects a table or full userdata")
+  support.expect_error(function()
+    string.convertible(true, function(_: boolean): string return "x" end)
+  end, "string.convertible expects a table or full userdata")
+  support.expect_error(function()
+    string.convertible(nil as value, function(_: value): string return "x" end)
+  end, "string.convertible expects a table or full userdata")
 end

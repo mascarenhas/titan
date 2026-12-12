@@ -451,7 +451,17 @@ checkexp = util.make_visitor({
         local op = node.op
         checkexp(node.lhs, st, errors)
         local tlhs = node.lhs._type
-        checkexp(node.rhs, st, errors)
+        local rhs_context = nil
+        local empty_or_fallback = false
+        if op == "or" and checker._foreign_function_depth == 0
+           and not (context and context._tag == "Type.Boolean")
+           and node.rhs._tag == "Ast.ExpInitList" and #node.rhs.fields == 0
+           and tlhs._tag == "Type.Option"
+           and (tlhs.base._tag == "Type.Array" or tlhs.base._tag == "Type.Map") then
+            rhs_context = tlhs.base
+            empty_or_fallback = true
+        end
+        checkexp(node.rhs, st, errors, rhs_context)
         local trhs = node.rhs._type
         if check_c_binary_operator(node, st, errors) then
             return
@@ -677,6 +687,11 @@ checkexp = util.make_visitor({
                 node._type = trhs
             elseif tlhs._tag == "Type.Option" and types.equals(tlhs.base, trhs) then
                 node._type = trhs
+            elseif empty_or_fallback and tlhs._tag == "Type.Option"
+                   and types.is_array_view_widening(trhs, tlhs.base) then
+                node.rhs = coerce_and_check(node.rhs, tlhs.base,
+                    "right hand side of 'or'", errors, node.rhs.loc)
+                node._type = tlhs.base
             elseif tlhs._tag == "Type.Option" and types.equals(tlhs, trhs) then
                 -- Both sides share an option type: a truthy left operand is the
                 -- result, otherwise the right operand, so the result keeps that

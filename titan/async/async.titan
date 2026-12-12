@@ -706,15 +706,25 @@ local function finish_task(task: Task, state: TaskStatus)
   end
 end
 
+local function format_operation_error(failure: OperationError): string
+  return failure.operation .. ": " .. failure.name ..
+         " (" .. failure.code .. "): " .. failure.message
+end
+
 local function error_text(err: value): string
   if err is OperationError then
-    const failure = err as OperationError
-    return failure.operation .. ": " .. failure.name ..
-           " (" .. failure.code .. "): " .. failure.message
+    return format_operation_error(err as OperationError)
   end
   return string.tostring(err)
 catch
   return "<error while rendering Task failure>"
+end
+
+local function format_async_error(failure: Error): string
+  if failure.error == failure then
+    return "async.Error: <cyclic error>"
+  end
+  return "async.Error: " .. error_text(failure.error)
 end
 
 local function report_task_error(err: value, trace: string)
@@ -4071,6 +4081,10 @@ function BufferedSubscription:wake_batch()
 end
 
 do
+  string.convertible(Error { error = nil, traceback = "" }, format_async_error)
+  string.convertible(
+    OperationError { code = 0, name = "", message = "", operation = "" },
+    format_operation_error)
   SUCCESS_NIL = Result<|value, value|>.success(nil)
   CANCELLABLE_SUCCESS_NIL = CancellableResult<|value, value|>.success(nil)
   initialize_backend()

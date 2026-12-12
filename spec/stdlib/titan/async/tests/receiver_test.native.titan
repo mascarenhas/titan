@@ -84,15 +84,15 @@ function test_receiver_preserves_all_transfer_variants_and_copied_bytes(
     test.assert(receiver:wait() == nil, "Receiver changed direct nil")
     async.send(handle, async.TransferValue.is_boolean(false))
     const false_val = receiver:wait()
-    test.assert(false_val is boolean and false_val == false,
+    test.assert(false_val == false,
                 "Receiver changed false's variant")
     async.send(handle, false)
     const direct_false = receiver:wait()
-    test.assert(direct_false is boolean and direct_false == false,
+    test.assert(direct_false == false,
                 "Receiver changed direct false")
     async.send(handle, async.TransferValue.is_boolean(true))
     const true_val = receiver:wait()
-    test.assert(true_val is boolean and true_val == true,
+    test.assert(true_val == true,
                 "Receiver changed true's variant")
     async.send(handle, async.TransferValue.is_integer(-73))
     test.assert(receiver_integer(receiver:wait()) == -73)

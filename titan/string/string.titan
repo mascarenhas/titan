@@ -262,6 +262,41 @@ function tostring(candidate: value): string
   return ffi.lua_totvalue(L, -1) as value
 end
 
+--- Attach a Lua __tostring metamethod to a table or full userdata.
+-- @param v Value whose metatable receives __tostring; existing metatable fields are preserved.
+-- @param f Synchronous callback over the exact value type returning its string form.
+-- @usage standard-library-string.md#value-conversion
+function convertible<|T|>(v: T, f: function (T): string): ()
+  -- Implementation notes: doc/implementation/string-library.md#string-conversion-metamethod
+  const top = ffi.lua_gettop(L)
+  defer ffi.lua_settop(L, top)
+  if ffi.lua_checkstack(L, 4) == 0 then
+    raise "cannot reserve Lua stack for string conversion configuration"
+  end
+
+  ffi.lua_pushtvalue(L, v)
+  const value_type = ffi.lua_type(L, -1)
+  if value_type ~= ffi.LUA_TTABLE and
+     value_type ~= ffi.LUA_TUSERDATA then
+    raise "string.convertible expects a table or full userdata"
+  end
+
+  if ffi.lua_getmetatable(L, -1) == 0 then
+    const metatable: {string: value} = {
+      ["__tostring"] = f,
+    }
+    ffi.lua_pushtvalue(L, metatable)
+    ffi.lua_setmetatable(L, -2)
+  else
+    -- Preserve the exact existing metatable and update only its raw __tostring
+    -- field in place. Reinstalling an existing metatable via lua_setmetatable
+    -- would trigger Lua's finalizer check on a shared peer.
+    ffi.lua_pushtvalue(L, "__tostring")
+    ffi.lua_pushtvalue(L, f)
+    ffi.lua_rawset(L, -3)
+  end
+end
+
 --- Create a reader over the supplied binary string.
 -- @param contents String bytes supplied to this operation.
 -- @return New in-memory reader.

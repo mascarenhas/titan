@@ -2025,7 +2025,7 @@ describe("compiler installation discovery", function()
     it("exports the language-server compiler API independently of the ABI",
        function()
         assert.equal("2", driver.TITAN_ABI_VERSION)
-        assert.equal("0.6.5", driver.TITAN_VERSION)
+        assert.equal("0.6.6", driver.TITAN_VERSION)
         assert.equal("0.6", driver.TITAN_LIBRARY_VERSION)
         assert.equal("_0_6", driver.TITAN_LIBRARY_VERSION_SUFFIX)
         assert.equal(1, driver.LANGUAGE_SERVER_API_VERSION)
@@ -5118,7 +5118,28 @@ end
         ok, err = preflight(source_plan({ { "lib", library } }),
             { roots = { "lib" }, exe = root .. "/bin/lib" })
         assert.is_nil(ok)
-        assert.equal("--exe is only valid when compiling a standalone or test executable", err)
+        assert.equal("--exe is only valid when compiling a standalone or test executable: " ..
+            "module 'lib' does not define 'main' and --test was not passed", err)
+        ok, err = preflight(source_plan({ { "bad", "function main() end\n" } }),
+            { roots = { "bad" }, exe = root .. "/bin/bad" })
+        assert.is_nil(ok)
+        assert.equal("--exe is only valid when compiling a standalone or test executable: " ..
+            "module 'bad' defines 'main' with signature '(): ()', expected '({string}): integer'", err)
+        ok, err = preflight(source_plan({ { "gen", "function main<|T|>(args: {string}): integer return 0 end\n" } }),
+            { roots = { "gen" }, exe = root .. "/bin/gen" })
+        assert.is_nil(ok)
+        assert.equal("--exe is only valid when compiling a standalone or test executable: " ..
+            "module 'gen' defines 'main' with signature '<|T|>({string}): integer', expected '({string}): integer'", err)
+        ok, err = preflight(source_plan({ { "vararg", "function main(...: string): integer return 0 end\n" } }),
+            { roots = { "vararg" }, exe = root .. "/bin/vararg" })
+        assert.is_nil(ok)
+        assert.equal("--exe is only valid when compiling a standalone or test executable: " ..
+            "module 'vararg' defines 'main' with signature '(...: string): integer', expected '({string}): integer'", err)
+        ok, err = preflight(source_plan({ { "a", library }, { "b", library } }),
+            { roots = { "a", "b" }, exe = root .. "/bin/ab" })
+        assert.is_nil(ok)
+        assert.equal("--exe is only valid when compiling a standalone or test executable: " ..
+            "none of the root modules ('a', 'b') define 'main' and --test was not passed", err)
         ok, err = preflight(source_plan({ { "lib", library } }),
             { roots = { "lib" }, no_uv_bootstrap = true })
         assert.is_nil(ok)

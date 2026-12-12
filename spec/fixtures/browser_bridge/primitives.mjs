@@ -1727,6 +1727,7 @@ async function runWebShapedNodeVmFallback(context, imagePath) {
   const traceBytes = await context.bytes(tracePath);
 
   const mjsSource = decode(mjsBytes)
+    .replace(/\bexport\s+function\s+compile\s*\(/, 'function compile(')
     .replace(/\bexport\s+default\s+function\s+create\s*\(/, 'function create(')
     .replaceAll('import.meta.url', '"https://vm-embed.invalid/images/primitives.mjs"');
 

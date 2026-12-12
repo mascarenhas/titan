@@ -1,6 +1,6 @@
 rockspec_format = "3.0"
 package = "titan"
-version = "0.6.5-1"
+version = "0.6.6-1"
 source = {
    url = "git+https://github.com/mascarenhas/titan"
 }

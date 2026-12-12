@@ -736,3 +736,7 @@ function Cursor:close()
     empty_reply(reply, "cursor.close")
   end
 end
+
+do
+  register_error_tostring()
+end

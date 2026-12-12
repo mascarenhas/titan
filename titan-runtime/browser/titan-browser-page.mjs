@@ -327,6 +327,7 @@ export async function startPage(config) {
                     observeImage(module.default, send, config.allowDegradedTrace, true));
                 return Object.freeze({
                     create: wrappers.get(module.default),
+                    compile: typeof module.compile === "function" ? module.compile : undefined,
                     locateFile: name => new URL(name.split("/").map(encodeURIComponent).join("/"), url(path)).href,
                 });
             }));

@@ -138,3 +138,20 @@ local function copy_dial_headers(supplied: http.Headers?): http.Headers
   end
   return result
 end
+
+local function format_ws_error(failure: Error): string
+  const code? = failure.close_code
+  const suffix = code ~= nil and (" (close " .. code .. ")") or ""
+  return "websocket.Error [" .. failure.kind .. "/" .. failure.operation .. "]" .. suffix .. ": " .. failure.message
+end
+
+local function format_ws_handshake_error(failure: HandshakeError): string
+  const status? = failure.status
+  const suffix = status ~= nil and (" (HTTP " .. status .. ")") or ""
+  return "websocket.HandshakeError" .. suffix .. ": " .. failure.message
+end
+
+local function register_error_tostring()
+  string.convertible(Error("state", "", "", nil), format_ws_error)
+  string.convertible(HandshakeError("", nil, nil), format_ws_handshake_error)
+end

@@ -301,6 +301,12 @@ local errors = {
 
     DeclLocal = "Expected variable declaration after 'local'.",
 
+    LocalFunctionInBlock =
+        "'local function' is only allowed at module scope; write 'const name = function(...)' (or 'local name = function(...)') for a nested function, or hoist it to module scope.",
+
+    ForeignLocalFunctionInBlock =
+        "'local function' is not allowed inside a foreign function body; declare a module-scope 'local foreign function' instead.",
+
     AssignLocal = "Expected '=' after variable declaration.",
 
     ExpLocal = "Expected an expression after '='.",

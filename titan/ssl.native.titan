@@ -1949,7 +1949,18 @@ local function finalize_server(candidate: value)
   server:close()
 end
 
+local function format_ssl_error(failure: Error): string
+  if #failure.name > 0 then
+    return "ssl.Error [" .. failure.operation .. "]: " .. failure.name ..
+           " (" .. failure.code .. "): " .. failure.message
+  end
+  return "ssl.Error [" .. failure.operation .. "] (" .. failure.code .. "): " .. failure.message
+end
+
 do
+  string.convertible(
+    Error { code = 0, name = "", message = "", operation = "" },
+    format_ssl_error)
   -- This is the only eager filesystem-backed OpenSSL trust operation. It runs
   -- once per loaded ssl module, honors SSL_CERT_FILE/SSL_CERT_DIR, and leaves
   -- one shared, GC-finalized context reference for all default-trust
