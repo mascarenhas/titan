@@ -241,29 +241,44 @@ describe("browser semantic pack transport", function()
             assert.falsy(entry:match("^%.browser%-semantics%-"), "stale temp file left: " .. entry)
         end
 
-        -- CR-1: Failing write/close (e.g., /dev/full on Linux) must error cleanly.
+        -- CR-1: Failing write/close must error cleanly without unlinking the destination
+        -- (exercised through a fixture-owned symlink to /dev/full, never /dev/full directly).
         if not platform.windows and lfs.attributes("/dev/full", "mode") == "char device" then
-            local ok_full, err_full = pcall(archive_util.write_file_checked, "/dev/full", "payload")
+            local full_link = root .. "/dev-full-link"
+            assert(os.execute("ln -s /dev/full '" .. full_link:gsub("'", "'\\''") .. "'"))
+            local ok_full, err_full = pcall(archive_util.write_file_checked, full_link, "payload")
+            local link_still_exists = lfs.symlinkattributes(full_link) ~= nil
+            os.remove(full_link)
             assert.is_false(ok_full)
             assert.truthy(tostring(err_full):find("cannot ", 1, true), tostring(err_full))
+            assert.is_true(link_still_exists, "write_file_checked must not unlink destination on failure")
         end
 
-        -- CR-1: Existing valid destination file survives when staging in a non-writable dir fails.
+        -- CR-1: Existing valid destination file survives when staging in a non-writable dir fails
+        -- (guarded on actual non-writability so privileged/root test runs do not spuriously fail).
         if not platform.windows then
             local ro_dir = root .. "/readonly"
             mkdir_p(ro_dir)
             local existing = ro_dir .. "/existing.tar.gz"
             write_bytes(existing, "ORIGINAL-RELEASE-BYTES")
             os.execute("chmod 0555 '" .. ro_dir:gsub("'", "'\\''") .. "'")
-            local ok_ro = pcall(pack.write_pack, existing, payloads, process)
+            local probe_path = ro_dir .. "/.writable-probe"
+            local probe = io.open(probe_path, "wb")
+            if probe then
+                probe:close()
+                os.remove(probe_path)
+            else
+                local ok_ro = pcall(pack.write_pack, existing, payloads, process)
+                os.execute("chmod 0755 '" .. ro_dir:gsub("'", "'\\''") .. "'")
+                assert.is_false(ok_ro)
+                assert.equal("ORIGINAL-RELEASE-BYTES", read_bytes(existing))
+            end
             os.execute("chmod 0755 '" .. ro_dir:gsub("'", "'\\''") .. "'")
-            assert.is_false(ok_ro)
-            assert.equal("ORIGINAL-RELEASE-BYTES", read_bytes(existing))
         end
 
         -- CR-4: Invoking browser_semantic_pack.lua with 0 arguments must exit 2 (not silently exit 0).
-        local lua_exe = paths.join(installed_prefix.active(),
-            platform.windows and "bin/lua.exe" or "bin/lua")
+        local active = installed_prefix.active()
+        local lua_exe = paths.join(active, platform.windows and "bin/lua.exe" or "bin/lua")
         local zero = process.capture({ lua_exe, "-E", "scripts/browser_semantic_pack.lua" },
             { stderr_to_stdout = true })
         assert.is_true(zero.started)
@@ -272,13 +287,22 @@ describe("browser semantic pack transport", function()
         assert.truthy((zero.output or ""):find("missing required argument", 1, true), zero.output)
 
         -- CR-3: An explicit bad TITAN_PACK_TEST_PREFIX must fail closed, never silently pend.
-        local busted_exe = paths.join(installed_prefix.active(),
-            platform.windows and "bin/busted.bat" or "bin/busted")
-        if lfs.attributes(busted_exe, "mode") == "file" then
+        -- Invoke busted.runner directly via the installed Lua binary so Windows never spawns .bat.
+        local share = active:gsub("\\", "/") .. "/share/lua/5.5"
+        local lib = active:gsub("\\", "/") .. "/lib/lua/5.5"
+        local ext = platform.windows and "dll" or "so"
+        if lfs.attributes(share .. "/busted/runner.lua", "mode") == "file" then
             local bad_prefix = root .. "/empty-prefix"
             mkdir_p(bad_prefix)
+            local runner = root .. "/run_busted.lua"
+            write_bytes(runner, string.format(
+                'package.path = %q\npackage.cpath = %q\nrequire("busted.runner")({ standalone = false })\n',
+                share .. "/?.lua;" .. share .. "/?/init.lua;./?.lua;./?/init.lua",
+                lib .. "/?." .. ext
+            ))
             local res = process.capture({
-                busted_exe, "--filter=produces reproducible, relocatable packs",
+                lua_exe, "-E", runner,
+                "--filter=produces reproducible, relocatable packs",
                 "spec/browser_semantic_pack_spec.lua",
             }, {
                 env = make_env_overrides({}, { TITAN_PACK_TEST_PREFIX = bad_prefix }),

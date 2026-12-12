@@ -44,11 +44,9 @@ local function write_file(path, text)
     local ok_w, werr = f:write(text)
     local ok_c, cerr = f:close()
     if not ok_w then
-        os.remove(path)
         error("cannot write " .. path .. ": " .. tostring(werr), 0)
     end
     if not ok_c then
-        os.remove(path)
         error("cannot close " .. path .. ": " .. tostring(cerr), 0)
     end
 end

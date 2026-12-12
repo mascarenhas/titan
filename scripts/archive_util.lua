@@ -5,17 +5,18 @@ local M = {}
 
 local MASK32 = 0xffffffff
 
+-- Write `data` to `path` checking open, write, and close errors.
+-- Never unlinks `path` on failure; callers that own a newly created temp file
+-- are responsible for removing it on error.
 function M.write_file_checked(path, data)
     local f, err = io.open(path, "wb")
     if not f then error("cannot open " .. path .. ": " .. tostring(err), 0) end
     local ok_w, werr = f:write(data)
     local ok_c, cerr = f:close()
     if not ok_w then
-        os.remove(path)
         error("cannot write " .. path .. ": " .. tostring(werr), 0)
     end
     if not ok_c then
-        os.remove(path)
         error("cannot close " .. path .. ": " .. tostring(cerr), 0)
     end
 end
@@ -383,7 +384,11 @@ local function inflate_via_gzip(comp_bytes, crc, uncomp_size, gzip_cmd, tmp_pref
     local out_path = tmp_prefix .. ".out"
     local payload = "\31\139\8\0\0\0\0\0\0\255" .. comp_bytes ..
         string.pack("<I4I4", crc, uncomp_size & MASK32)
-    M.write_file_checked(gz_path, payload)
+    local ok_w, werr = pcall(M.write_file_checked, gz_path, payload)
+    if not ok_w then
+        os.remove(gz_path)
+        error(werr, 0)
+    end
     local ok = os.execute(string.format("%s -dc '%s' > '%s'",
         gzip_cmd or "gzip", gz_path:gsub("'", "'\\''"), out_path:gsub("'", "'\\''")))
     os.remove(gz_path)
@@ -669,7 +674,11 @@ function M.gunzip(gz_bytes, tmp_dir, proc)
     if proc and proc.capture and tmp_dir then
         local base = tmp_dir .. "/.titan-gunzip-" .. tostring(math.random(100000000, 999999999))
         local in_path = base .. ".gz"
-        M.write_file_checked(in_path, gz_bytes)
+        local ok_w, werr = pcall(M.write_file_checked, in_path, gz_bytes)
+        if not ok_w then
+            os.remove(in_path)
+            error(werr, 0)
+        end
         local res = proc.capture({ "gzip", "-dc", in_path }, { stderr_to_stdout = false })
         os.remove(in_path)
         if not res.started or not res.ok then
@@ -709,7 +718,11 @@ function M.gzip_deterministic(raw_bytes, tmp_dir, proc)
     local base = (tmp_dir or ".") .. "/.titan-gz-" .. tostring(math.random(100000000, 999999999))
     local in_path = base .. ".in"
     local out_path = base .. ".gz"
-    M.write_file_checked(in_path, raw_bytes)
+    local ok_w, werr = pcall(M.write_file_checked, in_path, raw_bytes)
+    if not ok_w then
+        os.remove(in_path)
+        error(werr, 0)
+    end
 
     local gz
     if proc and proc.capture then
