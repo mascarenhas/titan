@@ -106,10 +106,13 @@ if not is_win then
         local oct = string.format("%03o", mode)
         -- Batch chmod calls to avoid spawning per file.
         for start = 1, #paths, 128 do
-            local args = { "chmod", oct, "--" }
+            -- POSIX / BSD chmod places `--` before the mode operand, not after.
+            local args = { "chmod", "--", oct }
             local stop = math.min(#paths, start + 127)
             for j = start, stop do
-                args[#args + 1] = shell_quote(paths[j])
+                local p = paths[j]
+                if p:sub(1, 1) == "-" then p = "./" .. p end
+                args[#args + 1] = shell_quote(p)
             end
             assert(os.execute(table.concat(args, " ")))
         end

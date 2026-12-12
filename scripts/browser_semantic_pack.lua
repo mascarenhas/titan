@@ -204,8 +204,7 @@ end
 
 local function is_regular_file(path, lfs)
     if lfs then
-        local attr = lfs.symlinkattributes(path)
-        return attr ~= nil and attr.mode == "file"
+        return lfs.symlinkattributes(path, "mode") == "file"
     end
     local f = io.open(path, "rb")
     if not f then return false end
@@ -363,11 +362,11 @@ local function list_lua_files(root_dir, lfs, rel_prefix, out)
         if entry ~= "." and entry ~= ".." then
             local full = join_path(root_dir, entry)
             local rel = rel_prefix == "" and entry or (rel_prefix .. "/" .. entry)
-            local attr = lfs.symlinkattributes(full)
-            if attr and attr.mode == "directory" then
+            local mode = lfs.symlinkattributes(full, "mode")
+            if mode == "directory" then
                 list_lua_files(full, lfs, rel, out)
             elseif entry:sub(-4) == ".lua" then
-                require_cond(attr ~= nil and attr.mode == "file", full .. ": expected a regular file")
+                require_cond(mode == "file", full .. ": expected a regular file")
                 out[rel] = full
             end
         end

@@ -15084,3 +15084,79 @@ console.log(JSON.stringify([Object.getPrototypeOf(imports) === Object.prototype,
         assert.equal('[true,"function","bigint",[0,0,null],null]', (result.output:gsub("%s+$", "")))
     end)
 end)
+
+describe("driver.describe_exe_mismatch formatting", function()
+    local ast = require "titan-compiler.ast"
+    local types = require "titan-compiler.types"
+
+    it("formats fresh AST, foreign, generic, cached, non-function, and multi-root mismatches", function()
+        local loc = { filename = "m.titan", line = 1, column = 1 }
+        local int_t = ast.TypeInteger(loc)
+        local foreign_int = ast.TypeForeignName(loc, "int")
+        local ptr_ptr = ast.TypeCPointer(loc, ast.TypeCPointer(loc, foreign_int, false), true)
+        local c_arr = ast.TypeCArray(loc, foreign_int, 4)
+        local owned_ptr = ast.TypeOwned(loc, ast.TypeCPointer(loc, foreign_int, false))
+        local fn_t = ast.TypeFunction(loc, { ast.TypeFloat(loc), ast.TypeBoolean(loc) }, { ast.TypeNil(loc) },
+            ast.TypeValue(loc), ast.TypeString(loc))
+        local ffn_t = ast.TypeForeignFunction(loc, { foreign_int }, {}, nil, nil)
+        local gen_local = ast.TypeName(loc, "Box", { int_t })
+        local gen_qual = ast.TypeQualName(loc, "pkg", "Pair", { int_t, ast.TypeString(loc) })
+        local plain_qual = ast.TypeQualName(loc, "pkg", "Flag", {})
+        local map_t = ast.TypeMap(loc, ast.TypeString(loc), int_t)
+        local const_arr = ast.TypeArray(loc, ast.TypeString(loc), { tag = "yes" })
+        local maybe_arr = ast.TypeArray(loc, int_t, { tag = "maybe" })
+
+        local rich_fn = {
+            _tag = "Ast.TopLevelFunc",
+            name = "main",
+            islocal = false,
+            typeparams = { { name = "T" } },
+            params = {
+                { name = "a", type = ast.TypeOption(loc, const_arr) },
+                { name = "b", type = maybe_arr },
+                { name = "c", type = map_t },
+                { name = "d", type = gen_local },
+                { name = "e", type = gen_qual },
+                { name = "f", type = plain_qual },
+                { name = "g", type = ast.TypeOption(loc, foreign_int) },
+                { name = "h", type = ptr_ptr },
+                { name = "i", type = c_arr },
+                { name = "j", type = owned_ptr },
+                { name = "k", type = ast.TypeOption(loc, fn_t) },
+                { name = "l", type = ffn_t },
+                { name = nil, type = ast.TypeValue(loc) },
+            },
+            rettypes = { ast.TypeInteger(loc) },
+            flexrettype = ast.TypeString(loc),
+        }
+        local msg_rich = driver.describe_exe_mismatch({ "rich" }, { rich = { nodes = { rich_fn } } })
+        assert.truthy(msg_rich:find("<|T|>%(%(const {string}%)%?, const%? {integer}, {string: integer}, Box<|integer|>, pkg%.Pair<|integer, string|>, pkg%.Flag, %(foreign int%)%?, foreign const %*%(%*int%), foreign int%[4%], owned %*int, %(function %(float, boolean, %.%.%.: value%): %(nil, %.%.%.: string%)%)%?, foreign function %(foreign int%): %(%), %.%.%.: value%): %(integer, %.%.%.: string%)"), msg_rich)
+
+        -- Checked FunctionScheme (with vararg + flexret) and non-function ModuleMember/ModuleVariable/type_members.
+        local scheme = types.FunctionScheme(nil, { types.TypeParameter("U", nil) },
+            types.Function({ types.Integer() }, { types.String() }, true, types.Float(), types.Boolean()))
+        local msg_cached = driver.describe_exe_mismatch({ "s", "m", "v", "t" }, {
+            s = { type = { members = { main = { _tag = "Type.ModuleMember", type = scheme } } } },
+            m = { type = { members = { main = { _tag = "Type.ModuleMember", type = types.Integer() } } } },
+            v = { type = { members = { main = { _tag = "Type.ModuleVariable", type = types.String() } } } },
+            t = { type = { members = {}, type_members = { main = types.Integer() } } },
+        })
+        assert.truthy(msg_cached:find("defines 'main' with signature '<|U|>%(integer, %.%.%.: float%): %(string, %.%.%.: boolean%)'"), msg_cached)
+        assert.truthy(msg_cached:find("defines 'main' with type 'integer'"), msg_cached)
+        assert.truthy(msg_cached:find("defines 'main' as a variable of type 'string'"), msg_cached)
+        assert.truthy(msg_cached:find("defines 'main' as a type alias"), msg_cached)
+
+        -- Non-function AST declarations (record, import) and empty/multi-root fallbacks.
+        local msg_nonfn = driver.describe_exe_mismatch({ "r", "i" }, {
+            r = { nodes = { { _tag = "Ast.TopLevelRecord", name = "main" } } },
+            i = { nodes = { { _tag = "Ast.TopLevelImport", localname = "main" } } },
+        })
+        assert.truthy(msg_nonfn:find("defines 'main' as a record"), msg_nonfn)
+        assert.truthy(msg_nonfn:find("defines 'main' as a import"), msg_nonfn)
+
+        local msg_multi = driver.describe_exe_mismatch({ "a", "b" }, {})
+        assert.truthy(msg_multi:find("none of the root modules %('a', 'b'%) define 'main'"), msg_multi)
+        assert.equal("--exe is only valid when compiling a standalone or test executable",
+            driver.describe_exe_mismatch({}, {}))
+    end)
+end)

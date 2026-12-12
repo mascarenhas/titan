@@ -45,9 +45,9 @@ local function mkdir_p(dir)
 end
 
 local function rm_rf(dir)
-    local attr = lfs.symlinkattributes(dir)
-    if not attr then return end
-    if attr.mode == "directory" then
+    local mode = lfs.symlinkattributes(dir, "mode")
+    if not mode then return end
+    if mode == "directory" then
         for entry in lfs.dir(dir) do
             if entry ~= "." and entry ~= ".." then
                 rm_rf(dir .. "/" .. entry)
@@ -76,10 +76,10 @@ local function copy_tree(src, dst)
         if entry ~= "." and entry ~= ".." then
             local s = src .. "/" .. entry
             local d = dst .. "/" .. entry
-            local attr = lfs.symlinkattributes(s)
-            if attr and attr.mode == "directory" then
+            local mode = lfs.symlinkattributes(s, "mode")
+            if mode == "directory" then
                 copy_tree(s, d)
-            elseif attr and attr.mode == "file" then
+            elseif mode == "file" then
                 copy_file(s, d)
             end
         end
@@ -247,7 +247,7 @@ describe("browser semantic pack transport", function()
             local full_link = root .. "/dev-full-link"
             assert(os.execute("ln -s /dev/full '" .. full_link:gsub("'", "'\\''") .. "'"))
             local ok_full, err_full = pcall(archive_util.write_file_checked, full_link, "payload")
-            local link_still_exists = lfs.symlinkattributes(full_link) ~= nil
+            local link_still_exists = lfs.symlinkattributes(full_link, "mode") ~= nil
             os.remove(full_link)
             assert.is_false(ok_full)
             assert.truthy(tostring(err_full):find("cannot ", 1, true), tostring(err_full))
@@ -577,7 +577,7 @@ assert(drv.close_resolver_context(ctx))
                 assert.is_false(res.ok, "expected failure containing '" .. reason .. "', got: " .. tostring(res.output))
                 assert.truthy((res.output or ""):find(reason, 1, true),
                     "expected '" .. reason .. "' in:\n" .. tostring(res.output))
-                assert.is_nil(lfs.symlinkattributes(target_out), "pack output should not exist after rejection")
+                assert.is_nil(lfs.symlinkattributes(target_out, "mode"), "pack output should not exist after rejection")
             end
 
             reject("SOURCE_ROCK is required", output, { SOURCE_ROCK = "" })
