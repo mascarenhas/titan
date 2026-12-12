@@ -3152,7 +3152,12 @@ matchers rely on resolved declarations and types, never on spellings:
   boolean condition spines (`if`/`elseif`/`while`/`repeat ... until`/`not`)
   after unwrapping the checker-injected Option on `and`'s RHS, firing whenever
   `b` can statically be falsy (excluding definitely-truthy values, including
-  `x as value` for truthy `x`, and parenthesized `(a and b) or c`);
+  `x as value` for truthy `x`, parenthesized `(a and b) or c`, and
+  non-`nil`-literal `T?` for definitely-truthy `T` when the enclosing `or`
+  produces a non-optional definitely-truthy result, while still flagging
+  optional results, `boolean?`, literal `nil`/`nil as T?`, `boolean`,
+  `foreign bool`, `false`, `value`, C pointers, and unconstrained type
+  parameters);
   `ephemeral-interface-map-key` matches an implicit `interface_wrapper` key
   cast on a Map keyed by an Interface.
 * `catch-reraise-resets-trace` matches `raise` without a trace of the
