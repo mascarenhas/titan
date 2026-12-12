@@ -1545,7 +1545,8 @@ function codebinaryop(ctx, node, _)
             -- base type (defaulting, which unwraps the left operand).
             local copies_left = types.equals(node._type, node.lhs._type)
             if not copies_left then
-                assert(types.equals(node.lhs._type.base, node.rhs._type))
+                assert(types.equals(node.lhs._type.base, node.rhs._type)
+                    or types.is_array_view_widening(node.rhs._type, node.lhs._type.base))
             end
             local lstats, lcode = materialize(ctx, node.lhs)
             local rstats, rcode = materialize(ctx, node.rhs)

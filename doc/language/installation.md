@@ -108,7 +108,7 @@ layout.
   for module lookup, but LuaRocks's Unix `bin/titanc` wrapper embeds the
   original interpreter path. After copying or moving a Unix prefix, reinstall
   Titan in the copy or set `TITAN_ROOT` to the new directory.
-- **Versions:** Titan `0.6.5` uses library version `0.6` in paths such as
+- **Versions:** Titan `0.6.6` uses library version `0.6` in paths such as
   `lib/titan/0.6` and `TITAN_PATH_0_6`. Patch releases in the same series share
   that namespace and stay compatible when the ABI, artifact format versions,
   and (for browser companions) the pinned `wasi-sdk` and Binaryen versions do
@@ -134,7 +134,7 @@ export PREFIX="$HOME/.local/titan/my-project"
 make lua PREFIX="$PREFIX"
 export PATH="$PREFIX/bin:$PATH"
 make luarocks
-luarocks make titan-0.6.5-1.rockspec
+luarocks make titan-0.6.6-1.rockspec
 ```
 
 - If you cloned without `--recurse-submodules`, initialize the pinned
@@ -229,7 +229,7 @@ Windows requires `PREFIX` and `ROCKS_TREE` to be identical.
 After installing Titan into a prefix, pack a binary rock from a checkout with
 `make binary-rock` (do not use `luarocks pack --pack-binary-rock`, and note
 that plain `luarocks pack titan` mislabels native files as `.all.rock`).
-Install the resulting `titan-0.6.5-1.<arch>.rock` with `luarocks install` to
+Install the resulting `titan-0.6.6-1.<arch>.rock` with `luarocks install` to
 deploy without compiling.
 
 ### A debug (validation) installation
@@ -239,7 +239,7 @@ payloads with `-O0 -fno-lto -g`. Always give it its own prefix:
 
 ```sh
 TITAN_BUILD_PROFILE=validation make lua luarocks PREFIX="$PWD/.lua-validation"
-TITAN_BUILD_PROFILE=validation .lua-validation/bin/luarocks make --force titan-0.6.5-1.rockspec
+TITAN_BUILD_PROFILE=validation .lua-validation/bin/luarocks make --force titan-0.6.6-1.rockspec
 ```
 
 An installation records its profile in `etc/titan/build-profile`. See
@@ -269,7 +269,7 @@ Targeting WebAssembly (`titanc --target browser`) requires **`wasi-sdk` 34**
 (LLVM 23.1), **Binaryen `version_133`** (`wasm-opt`), Node 26+ with JSPI, the
 browser Lua archive, and the browser SDK in the same prefix as Titan (plus
 headless Chrome/Chromium for browser-engine runs with `titan-browser-run`).
-Plain `luarocks install titan` and `luarocks make titan-0.6.5-1.rockspec` never
+Plain `luarocks install titan` and `luarocks make titan-0.6.6-1.rockspec` never
 require `wasi-sdk` or Binaryen.
 
 After installing Titan and making `wasi-sdk` 34, Binaryen `version_133`, and
@@ -283,7 +283,7 @@ export BINARYEN_ROOT=/path/to/binaryen-version_133
 luarocks install titan-browser
 ```
 
-`titan-browser` depends on the matching `titan` release (`titan == 0.6.5`),
+`titan-browser` depends on the matching `titan` release (`titan == 0.6.6`),
 inherits `TITAN_BUILD_PROFILE` (`production` by default; set
 `TITAN_BUILD_PROFILE=validation` for a validation prefix, or reinstall with
 `luarocks install --force titan-browser`), and installs into the active rocks

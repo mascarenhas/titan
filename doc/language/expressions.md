@@ -289,9 +289,15 @@ Their result type follows the operands and surrounding context:
 4. **Option defaulting with `or`.** With `x: T?` and `d: T`, `x or d` has type
    `T` (returning `x` if truthy, else `d`). With both operands of type `T?`,
    `x or y` has type `T?`, and chains such as `x or y or 0` yield `integer`.
-   Because a present `false` in `boolean?` is falsy, `flag or true` returns
-   `true` for both `nil` and `false`; use `flag == nil` when `false` must be
-   preserved.
+   When the left operand has an optional Array or Map type (`{T}?`,
+   `(const { T })?`, `(const? { T })?`, or `{K: V}?`) and the right operand is
+   a bare empty `{}` outside a `boolean` context, the empty constructor adopts
+   the unwrapped container type from the left operand without requiring an
+   annotation on the receiving binding (for example,
+   `const items = by_cell[c] or {}` infers `{Item}` when `by_cell[c]` has type
+   `{Item}?`). Because a present `false` in `boolean?` is falsy, `flag or true`
+   returns `true` for both `nil` and `false`; use `flag == nil` when `false`
+   must be preserved.
 5. **`value` in `or`.** When either operand is `value` (and the left is not
    statically truthy), the result is `value`; with `b: boolean` and
    `v: value`, `b or v` returns `true` when `b` is `true` and `v` when `b` is

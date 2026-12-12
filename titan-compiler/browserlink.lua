@@ -449,12 +449,31 @@ function M.embed(factory, loader, wasm_name, identity, storage, process_source, 
     end
     return table.concat(runtime, "\n") .. "\nconst titanCreate = (() => {\n" .. loader ..
         "\nreturn create;\n})();\n" ..
-        "export default function create(options = {}) {\n" ..
+        "function resolveLocation(options, skipDirectory) {\n" ..
+        "  if (options.locateFile !== undefined && typeof options.locateFile !== 'function') {\n" ..
+        "    throw new TypeError('browser locateFile must be a function');\n" ..
+        "  }\n" ..
         "  const locateFile = options.locateFile ?? (name => name.endsWith('.wasm.trace') ?\n" ..
         "    new URL(" .. trace .. ", import.meta.url).href : " .. located ..
         "new URL(" .. wasm .. ", import.meta.url).href);\n" ..
-        "  const directory = options.locateFile != null && !URL.canParse('.', import.meta.url) ? '' :\n" ..
+        "  const directory = (options.locateFile != null || skipDirectory) && !URL.canParse('.', import.meta.url) ? '' :\n" ..
         "    new URL('.', import.meta.url).href;\n" ..
+        "  return {locateFile, directory};\n" ..
+        "}\n" ..
+        "export function compile(options = {}) {\n" ..
+        "  if (options === null || typeof options !== 'object') {\n" ..
+        "    throw new TypeError('browser compile options must be an object');\n" ..
+        "  }\n" ..
+        "  const {locateFile, directory} = resolveLocation(options, false);\n" ..
+        "  return compileBundle({...options, locateFile}, {identity: \"" .. identity ..
+        "\", wasm: " .. wasm .. ", directory});\n" ..
+        "}\n" ..
+        "export default function create(options = {}) {\n" ..
+        "  if (options === null || typeof options !== 'object') {\n" ..
+        "    throw new TypeError('browser options must be an object');\n" ..
+        "  }\n" ..
+        "  const cachedMain = options.wasmModule !== undefined && options.traceBytes !== undefined;\n" ..
+        "  const {locateFile, directory} = resolveLocation(options, cachedMain);\n" ..
         "  return titanCreate(" .. instantiate .. ", {...options, locateFile}, {identity: \"" .. identity ..
         "\", wasm: " .. wasm .. ", directory" .. binding .. "});\n}\n" .. thread_boot
 end

@@ -4816,6 +4816,7 @@ function importTable(imports) {
 /** Create one persistent instance; the image supplies its private factory. */
 export function create(factory, options = {}, image) {
   if (typeof factory !== 'function') throw new TypeError('browser factory must be a function');
+  if (options === null || typeof options !== 'object') throw new TypeError('browser options must be an object');
   if (typeof image?.identity !== 'string' || !/^[0-9a-f]{64}$/.test(image.identity) ||
       typeof image.wasm !== 'string' || !image.wasm.endsWith('.wasm')) {
     throw new TypeError('browser image binding must name a 64-digit identity and its .wasm');
@@ -4826,6 +4827,33 @@ export function create(factory, options = {}, image) {
       'onNotificationError', 'requestDrain', 'onEngineFailure']) {
     if (options[name] !== undefined && typeof options[name] !== 'function') {
       throw new TypeError(`browser ${name} must be a function`);
+    }
+  }
+  if (options.wasmModule !== undefined && !(options.wasmModule instanceof WebAssembly.Module)) {
+    throw new TypeError('browser wasmModule must be a WebAssembly.Module');
+  }
+  let traceBytes;
+  if (options.traceBytes !== undefined) {
+    if (options.traceBytes === null) {
+      traceBytes = null;
+    } else if (isArrayBuffer(options.traceBytes)) {
+      if (isBufferDetached(options.traceBytes)) {
+        throw new TypeError('browser traceBytes buffer is detached');
+      }
+      const len = getArrayBufferByteLength(options.traceBytes);
+      traceBytes = new NativeUint8Array(len);
+      taSet(traceBytes, new NativeUint8Array(options.traceBytes));
+    } else if (isUint8Array(options.traceBytes)) {
+      const buf = getTypedArrayBuffer(options.traceBytes);
+      if (isBufferDetached(buf)) {
+        throw new TypeError('browser traceBytes buffer is detached');
+      }
+      const off = getTypedArrayByteOffset(options.traceBytes);
+      const len = getTypedArrayByteLength(options.traceBytes);
+      traceBytes = new NativeUint8Array(len);
+      taSet(traceBytes, new NativeUint8Array(buf, off, len));
+    } else {
+      throw new TypeError('browser traceBytes must be a Uint8Array, ArrayBuffer, or null');
     }
   }
   if (options.requireTrace !== undefined && typeof options.requireTrace !== 'boolean') {
@@ -4851,7 +4879,7 @@ export function create(factory, options = {}, image) {
   // A function form runs at instantiation, with the instance context.
   const imports = options.imports === undefined || typeof options.imports === 'function' ?
     options.imports : importTable(options.imports);
-  const owner = new BrowserOwner(factory, {...options, directBlobBorrow: options.directBlobBorrow === true, reflection, env, imports}, image);
+  const owner = new BrowserOwner(factory, {...options, traceBytes, directBlobBorrow: options.directBlobBorrow === true, reflection, env, imports}, image);
   return Object.freeze({
     initialize: () => owner.initialize(),
     run: (args = []) => owner.run(args),

@@ -242,8 +242,10 @@ are checker rules; see [spread expressions](spread-expressions.md).
 
 ### Raising a label
 
-`nonterminal^Label` commits that parse; `%{Label}` raises a label directly. Every
-referenced name must appear in `syntax_errors.errors`. The public label/location
+`nonterminal^Label` commits that parse; `%{Label}` raises a label directly (for
+example, `LocalFunctionInBlock` and `ForeignLocalFunctionInBlock` intercept
+nested `local function` before `decllist^DeclLocal` in ordinary and foreign
+blocks). Every referenced name must appear in `syntax_errors.errors`. The public label/location
 contract also covers ordinary-capture validation failures, such as an overlong
 list or an optional annotation applied to a multiple-result shape; these raise
 through the private `syntax_failure` helper.

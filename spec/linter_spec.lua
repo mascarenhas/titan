@@ -481,9 +481,86 @@ end
 
 function truthiness(flags: {boolean}, i: integer): boolean
   local active = flags[i] --! boolean-option-silent-truthiness-local
+  const fixed = flags[i] --! boolean-option-silent-truthiness-local
   local kept? = flags[i]
+  const kept_const? = flags[i]
   local typed: boolean = flags[i]
-  return active and (kept or typed)
+  return active and fixed and (kept or kept_const or typed)
+end
+]==])
+
+fixture("tautological_bool", { "tautological-boolean-test" }, [==[
+local function supply(): value
+  return 1
+end
+
+local function generic_check<|T|>(x: T): boolean
+  return x is boolean --! tautological-boolean-test
+end
+
+function checks(v: value, opt: boolean?, n: integer, b: boolean, fb: foreign bool): boolean
+  const a = v is boolean --! tautological-boolean-test
+  const c = v is boolean? --! tautological-boolean-test
+  const d = opt is boolean --! tautological-boolean-test
+  const e = n is boolean --! tautological-boolean-test
+  const f = supply() is boolean --! tautological-boolean-test
+  const g = generic_check<|integer|>(n)
+  -- Near misses that must stay silent:
+  const ok1 = b is boolean
+  const ok2 = opt is boolean?
+  const ok3 = fb is boolean
+  const ok4 = v is integer
+  const ok5 = v is string
+  const ok6 = v is nil
+  const ok7 = (v == true or v == false)
+  return a and c and d and e and f and g and ok1 and ok2 and ok3 and ok4 and ok5 and ok6 and ok7
+end
+]==])
+
+fixture("falsy_ternary", { "falsy-ternary-branch" }, [==[
+record Item
+  value: integer
+end
+
+local function check_flag(b: boolean): boolean
+  return b
+end
+
+local function opt_item(flag: boolean): Item?
+  if flag then return Item { value = 1 } end
+  return nil
+end
+
+function cases(cond: boolean, flag: boolean, other: boolean, dyn: value,
+               fallback: Item, rec: Item, items: {Item}, opt_flag: boolean?): integer
+  const a = cond and flag or other --! falsy-ternary-branch
+  const b? = cond and opt_item(flag) or opt_item(other) --! falsy-ternary-branch
+  const b_bool = cond and opt_flag or true --! falsy-ternary-branch
+  const c = cond and (nil as Item?) or fallback --! falsy-ternary-branch
+  const c_nil = cond and nil or nil --! falsy-ternary-branch
+  const d = cond and dyn or (fallback as value) --! falsy-ternary-branch
+  const e = cond and false or true --! falsy-ternary-branch
+  if check_flag(cond and flag or other) then --! falsy-ternary-branch
+    return 1
+  end
+  -- Near misses: boolean-algebra condition spines, parenthesized boolean algebra,
+  -- idiomatic non-optional defaults from truthy T? (such as `k <= #xs and xs[k] or def`),
+  -- and definitely-truthy true-branch expressions (including boxed records).
+  if cond and flag or other then return 2 end
+  while cond and flag or other do break end
+  repeat break until cond and flag or other
+  if not (cond and flag or other) then return 3 end
+  const grouped = (cond and flag) or other
+  const idx_def = (1 <= #items) and items[1] or fallback
+  const num = cond and 1 or 0
+  const zero = cond and 0 or 1
+  const text = cond and "" or "fallback"
+  const lit_true = cond and true or false
+  const boxed: value = cond and (rec as value) or (fallback as value)
+  if a and b_bool and e and grouped and lit_true and boxed ~= nil and c_nil == nil then
+    return (b ~= nil and b.value or 0) + idx_def.value + c.value + num + zero + #text + (d ~= nil and 1 or 0)
+  end
+  return 0
 end
 ]==])
 
@@ -1039,7 +1116,7 @@ describe("titanc --lint rule configuration", function()
 
     it("keeps the documented rule inventory and default severities", function()
         local rules = linter.rules()
-        assert.equal(20, #rules)
+        assert.equal(22, #rules)
         local candidates = 0
         for _, rule in ipairs(rules) do
             if rule.candidate then candidates = candidates + 1 end
@@ -1114,6 +1191,54 @@ describe("titanc --lint rule configuration", function()
             linter.format_json(result))
         assert.equal('{"version":1,"diagnostics":[]}\n', linter.format_json({ diagnostics = {} }))
         assert.equal("", linter.format_human({ diagnostics = {} }))
+    end)
+
+    it("preserves const vs local wording in boolean-option-silent-truthiness-local and suggests valid boolean tests", function()
+        local root = make_tree({
+            ["wording.titan"] = [[
+function f(flags: {boolean}, i: integer, v: value, opt: boolean?, s: string, oi: integer?): boolean
+  const c = flags[i]
+  local l = flags[i]
+  const t1 = v is boolean
+  const t2 = v is boolean?
+  const t3 = opt is boolean
+  const t4 = i is boolean
+  const t5 = s is boolean?
+  const t6 = oi is boolean
+  return c and l and t1 and t2 and t3 and t4 and t5 and t6
+end
+]],
+        })
+        local ok, err = pcall(function()
+            local result = assert(lint(root, { "wording" }))
+            local messages = {}
+            for _, d in ipairs(result.diagnostics) do
+                messages[d.rule .. ":" .. d.line] = d.message
+            end
+            assert.matches("unannotated const 'c'", messages["boolean-option-silent-truthiness-local:2"], 1, true)
+            assert.matches("write 'const c? = ...'", messages["boolean-option-silent-truthiness-local:2"], 1, true)
+            assert.matches("unannotated local 'l'", messages["boolean-option-silent-truthiness-local:3"], 1, true)
+            assert.matches("write 'local l? = ...'", messages["boolean-option-silent-truthiness-local:3"], 1, true)
+            assert.matches("v == true or v == false", messages["tautological-boolean-test:4"], 1, true)
+            assert.matches("v == nil or v == true or v == false", messages["tautological-boolean-test:5"], 1, true)
+            assert.matches("opt ~= nil", messages["tautological-boolean-test:6"], 1, true)
+            -- Statically non-boolean types must not suggest uncompilable `== true or == false` comparisons.
+            for _, case in ipairs({
+                { line = 7, src = "'integer'", target = "'boolean'" },
+                { line = 8, src = "'string'", target = "'boolean?'" },
+                { line = 9, src = "'integer?'", target = "'boolean'" },
+            }) do
+                local msg = messages["tautological-boolean-test:" .. case.line]
+                assert.is_string(msg)
+                assert.matches(case.src, msg, 1, true)
+                assert.matches(case.target, msg, 1, true)
+                assert.matches("cannot check a boolean tag", msg, 1, true)
+                assert.is_nil(msg:find("== true", 1, true), msg)
+                assert.is_nil(msg:find("== false", 1, true), msg)
+            end
+        end)
+        remove_tree(root)
+        assert.is_true(ok, err)
     end)
 end)
 

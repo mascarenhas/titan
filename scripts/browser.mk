@@ -68,11 +68,9 @@ browser-sdk: $(BROWSER_SQLITE3_PREREQS) ## Build and install the browser target 
 	  $(call make_shell_quote,$(BROWSER_COMPILER_REMEDY)) \
 	  $(foreach source,$(TITAN_RUNTIME_SOURCES) $(BROWSER_LPEGLABEL_SOURCES),--c-source $(call make_shell_quote,$(call BROWSER_NATIVE_PATH,$(source))))
 
-PACK_PYTHON ?= python3
 PACK_GIT_ROOT ?= .
 BROWSER_PACK_PREFIX ?= $(PREFIX)
 BROWSER_PACK_LUA ?= $(TITAN_LUA)
-# Python resolves POSIX paths itself without Make splitting on spaces.
 BROWSER_PACK_PATH ?= $(1)
 .PHONY: browser-semantic-pack
 browser-semantic-pack: ## Package an installed browser SDK's semantic assets and source-rock provenance
@@ -82,7 +80,7 @@ browser-semantic-pack: ## Package an installed browser SDK's semantic assets and
 	@test -n $(call make_shell_quote,$(strip $(BROWSER_PACK_PREFIX))) || { echo 'browser-semantic-pack: PREFIX is required' >&2; exit 2; }
 	@test -n $(call make_shell_quote,$(strip $(BROWSER_PACK_LUA))) || { echo 'browser-semantic-pack: TITAN_LUA is required' >&2; exit 2; }
 	@test -n $(call make_shell_quote,$(strip $(PACK_GIT_ROOT))) || { echo 'browser-semantic-pack: PACK_GIT_ROOT is required' >&2; exit 2; }
-	$(call make_shell_quote,$(PACK_PYTHON)) scripts/browser_semantic_pack.py \
+	$(call make_shell_quote,$(BROWSER_PACK_LUA)) -E scripts/browser_semantic_pack.lua \
 	  --lua $(call make_shell_quote,$(call BROWSER_PACK_PATH,$(BROWSER_PACK_LUA))) \
 	  --prefix $(call make_shell_quote,$(call BROWSER_PACK_PATH,$(BROWSER_PACK_PREFIX))) \
 	  --rocks-tree $(call make_shell_quote,$(call BROWSER_PACK_PATH,$(if $(strip $(ROCKS_TREE)),$(ROCKS_TREE),$(BROWSER_PACK_PREFIX)))) \

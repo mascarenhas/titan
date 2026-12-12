@@ -194,7 +194,9 @@ Each call to `make_counter` creates an independent closure over its own
   end
   ```
 
-  Write a named top-level `local function` for recursion.
+  Write a named top-level `local function` for recursion; `local function`
+  statements are module-scope only, so non-recursive block-local helpers use
+  `const name = function (...) ... end` or `local name = function (...) ... end`.
 
 A lambda may also appear in a module-variable initializer to store a function
 value without executing its body during module startup, provided the

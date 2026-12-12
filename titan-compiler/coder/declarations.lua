@@ -602,9 +602,18 @@ end
 -- A captured-and-mutated parameter is boxed: its incoming value is anchored in
 -- its reserved slot for gc types, then copied into a fresh box cell so a nested
 -- lambda capturing it shares the same mutable storage. Sets `param._box`.
+local function param_c_name(param, index)
+    if param.name == "_" then
+        return "_titan_discard_param_" .. tostring(index)
+    end
+    return "_param_" .. param.name
+end
+
 function codeboxparam(ctx, param)
     local typ = param._type
-    param._box = "_box_" .. param.name
+    local discard_idx = param._cvar and param._cvar:match("^_titan_discard_param_(%d+)$")
+    param._box = discard_idx and ("_titan_discard_box_" .. discard_idx)
+        or ("_box_" .. param.name)
     local boxslot = newslot(ctx)
     return render([[
         $NEWBOX
@@ -1272,7 +1281,7 @@ function coder._foreign_function_signature(node, name)
     local fixed_index = 1
     for _, param in ipairs(node.params) do
         if param.name ~= nil then
-            param._foreign_cname = "_param_" .. param.name
+            param._foreign_cname = param_c_name(param, fixed_index)
             local typ = cdeclarator.adjust_parameter_type(
                 node._type.params[fixed_index])
             params[#params + 1] = coder._render_c_declaration(
@@ -1457,8 +1466,8 @@ function codefuncdec(tlcontext, node)
         table.insert(stats, spill_decl_init(ctx, self))
         table.insert(cparams, cvardecl(ctx, self._type, self._cvar))
     end
-    for _, param in ipairs(fixed_params(node.params)) do
-        param._cvar = "_param_" .. param.name
+    for i, param in ipairs(fixed_params(node.params)) do
+        param._cvar = param_c_name(param, i)
         param._borrows_root = true
         param._slot = nil
         param._box = nil
@@ -2075,8 +2084,8 @@ function codelambdadec(tlcontext, node)
     end
 
     local cparams = { "lua_State *L", "Udata *_mod", "CClosure *_fn" }
-    for _, param in ipairs(fixed_params(node.params)) do
-        param._cvar = "_param_" .. param.name
+    for i, param in ipairs(fixed_params(node.params)) do
+        param._cvar = param_c_name(param, i)
         param._borrows_root = true
         param._slot = nil
         param._box = nil

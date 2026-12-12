@@ -5807,4 +5807,19 @@ describe("simplified grammar boundaries", function()
         tree = assert(parser.parse("recovered.titan", "local x = 1"))
         assert.equal("recovered.titan", tree[1].loc.filename)
     end)
+
+    it("reports targeted diagnostics for nested local function in ordinary and foreign blocks", function()
+        assert_program_syntax_error(
+            "function outer(): integer local function inner(): integer return 1 end return inner() end",
+            "LocalFunctionInBlock")
+        assert_program_syntax_error(
+            'foreign import "stdint.h"\nforeign function f(): int32_t local function helper(): int32_t return 1 end return 0 end',
+            "ForeignLocalFunctionInBlock")
+        local tree, err = parser.parse("nested.titan",
+            "function outer() local function helper() end end")
+        assert.is_false(tree)
+        local text = parser.error_to_string(err, "nested.titan")
+        assert.matches("only allowed at module scope", text, 1, true)
+        assert.matches("const name = function", text, 1, true)
+    end)
 end)

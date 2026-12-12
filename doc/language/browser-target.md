@@ -151,7 +151,7 @@ cp out/hello.wasm out/hello.wasm.trace site-assets/assets/
 </html>
 ```
 
-`directory` is the URL of the folder holding the `.mjs`. A module evaluated from an opaque URL, such as a `blob:` or `data:` URL that a page builds from fetched bytes, has no folder: there `create` requires a `locateFile`, which then receives an empty `directory`.
+`directory` is the URL of the folder holding the `.mjs`. A module evaluated from an opaque URL, such as a `blob:` or `data:` URL that a page builds from fetched bytes, has no folder: there `create` (and `compile`) requires a `locateFile`, which then receives an empty `directory`, except that supplying both `wasmModule` and `traceBytes` to `create` avoids default URL resolution for the main `<stem>.wasm` and `<stem>.wasm.trace` assets (images that also link storage or SQLite companions still require `locateFile` to resolve those companions).
 
 ### Using a bundler
 
@@ -270,7 +270,7 @@ export BINARYEN_ROOT=/path/to/binaryen-version_133
 luarocks install titan-browser
 ```
 
-  `titan-browser` depends on the matching `titan` release (`titan == 0.6.5`) and inherits `TITAN_BUILD_PROFILE` (`production` by default; pass `TITAN_BUILD_PROFILE=validation` for a validation prefix). From a Titan source checkout, you can run `make lua-browser PREFIX="$PREFIX"` and `make browser-sdk PREFIX="$PREFIX"` directly (or `make -f Makefile.win lua-browser` and `make -f Makefile.win browser-sdk` on MSYS2 CLANG64). See [Appendix A.1](installation.md#the-browser-lua-and-sdk) for separate `ROCKS_TREE` and uninstall commands.
+  `titan-browser` depends on the matching `titan` release (`titan == 0.6.6`) and inherits `TITAN_BUILD_PROFILE` (`production` by default; pass `TITAN_BUILD_PROFILE=validation` for a validation prefix). From a Titan source checkout, you can run `make lua-browser PREFIX="$PREFIX"` and `make browser-sdk PREFIX="$PREFIX"` directly (or `make -f Makefile.win lua-browser` and `make -f Makefile.win browser-sdk` on MSYS2 CLANG64). See [Appendix A.1](installation.md#the-browser-lua-and-sdk) for separate `ROCKS_TREE` and uninstall commands.
 
 ### Wasm-EH longjmp contract
 
@@ -339,7 +339,7 @@ Generated `.mjs` modules are strictly **self-contained** and embed zero external
 
 ## The loader API
 
-Every compiled `.mjs` image exports one default `create(options = {})` function that works in browsers, bundlers, and Node 26+:
+Every compiled `.mjs` image exports a default `create(options = {})` function and a named `compile(options = {})` helper that work in browsers, bundlers, and Node 26+:
 
 ```javascript
 import create from "./out/app.mjs";
@@ -371,6 +371,20 @@ All async methods (`initialize`, `run`, `call`, `callTask`, `drain`, `dispose`) 
 - **`callable.release()`** — Synchronously and idempotently invalidates a callable wrapper and drops Titan's pin immediately without running user Titan code or finalizers.
 - **`instance.trace`** — Fresh frozen `{ state, reason }` snapshot of the trace table's status.
 
+### Precompiling an image (`compile`)
+
+When an application creates multiple instances of the same image (for example, isolated sessions or test runs), call the named `compile(options = {})` export once to fetch and compile `<stem>.wasm` (using streaming compilation for `application/wasm`) and optionally load `<stem>.wasm.trace` concurrently without allocating an owner, Lua state, or VFS:
+
+```javascript
+import create, { compile } from "./out/app.mjs";
+
+const bundle = await compile();
+const first = create({ ...bundle, stdout: showA });
+const second = create({ ...bundle, stdout: showB });
+```
+
+`compile` accepts `{ locateFile?, trace?: boolean }` (`trace` defaults to `true`) and returns a `Promise` resolving to a frozen `{ wasmModule, traceBytes }` bundle (`wasmModule` is a `WebAssembly.Module`; `traceBytes` is a plain `Uint8Array` when loaded or `null` when `trace: false` or unavailable). Spreading `{ ...bundle }` into `create(...)` reuses the compiled module and trace bytes directly without refetching or recompiling.
+
 ### Loader options
 
 | Option | Purpose |
@@ -379,7 +393,9 @@ All async methods (`initialize`, `run`, `call`, `callTask`, `drain`, `dispose`) 
 | `stdin` | Function called per `os.stdin` read, returning a `Uint8Array`, `null`/`undefined`, or a Promise of one. |
 | `stdinKind`, `stdoutKind`, `stderrKind` | Optional declared stream kind strings reported by `os.InputStream:kind()` / `OutputStream:kind()`. |
 | `stdoutEnd`, `stderrEnd` | Optional hooks called when Titan finishes (`shutdown()`) `os.stdout` or `os.stderr`. |
-| `locateFile(name, directory)` | Custom URL resolver for `<stem>.wasm`, `<stem>.wasm.trace`, `<stem>.worker.mjs`, and `<stem>.sqlite3.wasm`; `directory` is the module's folder URL, or `""` for a module evaluated from an opaque (`blob:` or `data:`) URL. |
+| `locateFile(name, directory)` | Custom URL resolver for `<stem>.wasm`, `<stem>.wasm.trace`, `<stem>.worker.mjs`, and `<stem>.sqlite3.wasm`; `directory` is the module's folder URL, or `""` for a module evaluated from an opaque (`blob:` or `data:`) URL (omittable on opaque URLs for the main `.wasm`/`.wasm.trace` assets when both `wasmModule` and `traceBytes` are provided; linked storage/SQLite companions still need resolution). |
+| `wasmModule` | Optional precompiled `WebAssembly.Module` (for example from `compile()`). Validated synchronously; skips fetching and compiling `<stem>.wasm` and never invokes `locateFile` for it. |
+| `traceBytes` | Optional preloaded trace bytes (`Uint8Array`, `ArrayBuffer`, or `null`). `undefined` fetches `<stem>.wasm.trace` as usual; `null` marks the trace unavailable without invoking `locateFile`; a `Uint8Array` or `ArrayBuffer` snapshots its exact byte range synchronously without detaching or aliasing caller memory. |
 | `requireTrace` | If `true` (default `false`), fail initialization if `<stem>.wasm.trace` cannot be loaded or mismatches. |
 | `bindings` | Object of explicit per-instance JS functions/values for `browser.binding(name)` (names starting with `titan:` are reserved). |
 | `reflection` | Optional version-1 [reflection manifest](standard-library-browser.md#reflection-manifest-schema) object or non-empty array of version-1 manifests authorizing `BrowserHandle` reflection, argument/return policies, and async Promise wrappers (closed by default; manifest-only). |

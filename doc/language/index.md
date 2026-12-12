@@ -77,7 +77,7 @@ print(m.sum_list(m.sample())) --> 10
 | 15 | [Interoperating with Lua](lua-interop.md) | Requiring Titan modules from Lua, cross-boundary representations, dynamic conversions versus strict guards, calling Lua via `lua`, and multiple states. |
 | 16 | [Calling C: The Foreign Function Interface](ffi.md) | Unsafe boundary rules, `foreign import`, C types (`foreign bool` ↔ `boolean`), struct/union literals (`foreign T { ... }`), compound-literal macros, value-checked C integer constants, `const`-only string pointers, automatic and `owned` storage (no escaping temporary owners), embedded C fields, and linking. |
 | 17 | [Foreign Functions and C Callbacks](foreign-functions.md) | Exporting C-ABI functions (`foreign function`, `.titan.h`), writing `local foreign function` callbacks, the GC-free raw-C subset, [state scopes and synchronous callbacks](foreign-functions.md#state-scopes-and-synchronous-callbacks) (`titan_scope`, `in <token> do ... catch ... [else ...] end`), and safe wrappers. |
-| 18 | [WebAssembly and the Browser Target](browser-target.md) | First web page and Vite deployment, complete browser application, Browser SDK setup, `--target browser` outputs, `.d.ts` binding generation (`titan-dts-gen`), loader API, `titan-browser-run`, and browser limits. |
+| 18 | [WebAssembly and the Browser Target](browser-target.md) | First web page and Vite deployment, complete browser application, Browser SDK setup, `--target browser` outputs, `.d.ts` binding generation (`titan-dts-gen`), loader API (`create`, `compile`), `titan-browser-run`, and browser limits. |
 
 ### Part III — Standard Library Reference
 
@@ -90,7 +90,7 @@ imports each module by its short name; Lua loads the same module via `titan.<nam
 
 | Module | Titan `import` | Lua `require` | Targets | Purpose |
 | --- | --- | --- | --- | --- |
-| [string](standard-library-string.md) | `"string"` | `"titan.string"` | Native & Browser | Byte operations, formatting, binary packing, in-memory streams, and compiled byte regexes. |
+| [string](standard-library-string.md) | `"string"` | `"titan.string"` | Native & Browser | Byte operations, `tostring`/`convertible` (`__tostring` registration), formatting, binary packing, in-memory streams, and compiled byte regexes. |
 | [peg](standard-library-peg.md) | `"peg"` | `"titan.peg"` | Native & Browser | Typed parsing expression grammars, Relabel source notation, captures, and labeled recovery. |
 | [math](standard-library-math.md) | `"math"` | `"titan.math"` | Native & Browser | C99 math operations, Lua 5.5 xoshiro256** random numbers, and bounded numeric parsing. |
 | [iteration](standard-library-iteration.md) | `"iteration"` | `"titan.iteration"` | Native & Browser | `pairs`, `next`, and hole-preserving `ipairs` iterators for Maps and Arrays. |

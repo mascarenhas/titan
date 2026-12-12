@@ -17,6 +17,8 @@ module:
 
 - `titan.gc`: [weak-mode](gc-library.md#weak-mode-stack-ledger) and
   [finalizer](gc-library.md#finalizer-stack-ledger) ledgers.
+- `titan.string`: [raw `tostring`](string-library.md#raw-lua-conversions-and-fixed-call-adjustment)
+  and [`convertible` `__tostring` registration](string-library.md#string-conversion-registration-convertible) ledgers.
 - `titan.lua`: [independent-state ownership](lua-library.md#independent-state-ownership),
   [protected execution and stack cleanup](lua-library.md#protected-execution-and-stack-cleanup),
   and [worker ownership](lua-library.md#worker-ownership-and-cancellation).

@@ -18,7 +18,7 @@ least one module name is required unless you pass `--print-root`,
 | `<module>...` | Dotted logical module names to compile as build roots (resolved only from authored `--tree` roots, never the implicit SDK source fallback). |
 | `-o`, `--output DIR` | Root directory for all generated files, created if missing. Required for `--target browser` and whenever a build selects an installed `.titan` source through the SDK fallback. |
 | `--exe PATH` | Exact destination for a standalone or `--test` executable, relative to the current directory. |
-| `-t`, `--tree PATH` | Semicolon-separated authored source root directories (default: `.`). Positional roots and `--test-dir` use only these authored roots; ordinary imports search authored roots before the read-only implicit SDK root `<root>/lib/titan/0.6`. |
+| `-t`, `--tree PATH` | Authored source root directory or semicolon-separated list of roots (default: `.`). Repeatable; multiple occurrences concatenate in command-line order (preserving `;`-splitting inside each occurrence) for both builds and `--lint`. Positional roots and `--test-dir` use only these authored roots; ordinary imports search authored roots before the read-only implicit SDK root `<root>/lib/titan/0.6`. |
 | `-T`, `--target TGT` | Compilation target: host OS (`linux`, `darwin`, `windows`) or `browser` (default: `TITAN_TARGET` or host OS). |
 | `--static` | Require archives for compiled dependencies of a Linux/macOS executable or test. Also valid with `-c`, even for roots without `main`. |
 | `--source-first` | Prefer available `.titan` source dependencies over compiled providers, with compiled fallback on miss. |
@@ -167,7 +167,9 @@ status 0 otherwise, warnings included.
 | `stdlib-import-spelling` | hint | `import "titan.<name>"` where the short standard-library spelling `"<name>"` exists. |
 | `prefer-const-local-field` | hint | A non-const `local` field of any record, or any non-const field of a `local record` (other than inline C storage), that this module never assigns. |
 | `prefer-const-local` | hint | A single-name local with a written initializer (excluding uninitialized and nil-defaulted declarations and inline C storage) that is read but never reassigned. |
-| `boolean-option-silent-truthiness-local` | hint | An unannotated local initialized from a `boolean?`, which turns nil into false. |
+| `boolean-option-silent-truthiness-local` | hint | An unannotated `local` or `const` initialized from a `boolean?`, which turns nil into false (preserving `const` vs `local` in the diagnostic and fix advice). |
+| `tautological-boolean-test` | hint | `v is boolean` or `v is boolean?` where the written cast converts by Lua truthiness (so the test is unconditionally true); for `value`, suggests `v == true or v == false` (or `v == nil or v == true or v == false` for `boolean?`, binding complex expressions to a local first), for `boolean? is boolean` suggests `v ~= nil`, and for statically non-boolean types explains that the test always succeeds without suggesting an invalid comparison. |
+| `falsy-ternary-branch` | hint | Unparenthesized `a and b or c` outside boolean conditions when `b` can statically be falsy (`false`, `nil`, `boolean`, `foreign bool`, `T?`, `value`, C pointer, or unconstrained type parameter), exempting non-`nil`-literal `T?` (for definitely-truthy `T`) when the `or` expression produces a non-optional definitely-truthy result (such as `(k <= #xs) and xs[k] or 0.0`); suggests `if ... then ... else ... end` (or `(a and b) or c` for boolean algebra). |
 | `ephemeral-interface-map-key` | hint | Indexing a Map keyed by an Interface with a concrete value, which builds a new wrapper key each time. |
 | `catch-reraise-resets-trace` | hint | `raise error` inside `catch`, which starts a new traceback (bare `raise` keeps it). |
 | `extra-do-block-around-try` | hint | A `do ... catch ... end` that is a block's only statement, where the block could carry the `catch`. |
@@ -358,7 +360,11 @@ backslash-containing link paths run uncertified (without link-cache reuse).
 
 `--exe PATH` sets the exact destination for a standalone or `--test`
 executable, resolved relative to the current working directory (not relative
-to `-o`):
+to `-o`). Passing `--exe` without a valid standalone or `--test` target
+reports `--exe is only valid when compiling a standalone or test executable`
+followed by the exact reason (a `main` with the wrong signature instead of
+`({string}): integer`, a non-function `main`, or no root defining `main` when
+`--test` was not passed):
 
 ```sh
 titanc --incremental -o out --exe out/my-app app.main

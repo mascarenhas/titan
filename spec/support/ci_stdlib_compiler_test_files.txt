@@ -14,6 +14,7 @@ spec/coder/multi_module_grouping_spec.lua
 spec/coder/multi_module_libraries_spec.lua
 spec/coder/multi_module_path_stdlib_spec.lua
 spec/coder/native_coverage_spec.lua
+spec/coder/patch_066_spec.lua
 spec/coder/so_trace_names_stdlib_spec.lua
 spec/coder/split_units_spec.lua
 spec/coder/test_root_discovery_spec.lua

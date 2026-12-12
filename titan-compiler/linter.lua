@@ -34,6 +34,8 @@ local RULES = {
     { id = "prefer-const-local-field" },
     { id = "prefer-const-local" },
     { id = "boolean-option-silent-truthiness-local" },
+    { id = "tautological-boolean-test" },
+    { id = "falsy-ternary-branch" },
     { id = "ephemeral-interface-map-key" },
     { id = "catch-reraise-resets-trace" },
     { id = "extra-do-block-around-try" },
@@ -372,9 +374,10 @@ local function check_decl_rules(w, node)
             if source and source._tag == "Type.Option" and source.base and
                source.base._tag == "Type.Boolean" and init._type and
                init._type._tag == "Type.Boolean" then
+                local keyword = decl.isconst and "const" or "local"
                 emit(w, "boolean-option-silent-truthiness-local", decl,
-                    "unannotated local '" .. decl.name .. "' turns 'boolean?' into 'boolean' by " ..
-                    "truthiness, so nil silently becomes false; write 'local " .. decl.name ..
+                    "unannotated " .. keyword .. " '" .. decl.name .. "' turns 'boolean?' into 'boolean' by " ..
+                    "truthiness, so nil silently becomes false; write '" .. keyword .. " " .. decl.name ..
                     "? = ...' to keep nil, or annotate ': boolean' if that is intended")
             end
         end
@@ -432,8 +435,184 @@ local function check_c_number_condition(w, exp)
         " is a C number, which is always true in a condition; compare it with '~= 0'")
 end
 
+local function is_simple_reference(exp)
+    exp = unwrap(exp)
+    if type(exp) ~= "table" or exp._tag ~= "Ast.ExpVar" then return false end
+    local var = exp.var
+    while type(var) == "table" do
+        if var._tag == "Ast.VarName" then return true end
+        if var._tag == "Ast.VarDot" then
+            local inner = unwrap(var.exp)
+            if type(inner) ~= "table" or inner._tag ~= "Ast.ExpVar" then return false end
+            var = inner.var
+        else
+            return false
+        end
+    end
+    return false
+end
+
+local function truthiness_coercion(coercion)
+    if type(coercion) ~= "table" then return false end
+    local op = coercion.op
+    if op == "truthiness" or op == "c_pointer_truthiness" or op == "c_owner_truthiness" then
+        return true
+    end
+    if (op == "option_wrap" or op == "option_map") and coercion.inner then
+        return truthiness_coercion(coercion.inner)
+    end
+    return false
+end
+
+-- An `is boolean` / `is boolean?` test whose written cast plan converts by
+-- Lua truthiness is unconditionally true at run time.
+local function check_is(w, node)
+    local written = node._written_cast
+    local cast = type(written) == "table" and written.tag == "just" and written.value
+    if type(cast) ~= "table" then return end
+    if cast.op == "rigid_carrier" and type(cast.carrier) == "table" then
+        cast = cast.carrier
+    end
+    local target = node.target
+    if type(target) ~= "table" then return end
+    local is_bool_target = target._tag == "Type.Boolean"
+    local is_opt_bool_target = target._tag == "Type.Option" and target.base and
+        target.base._tag == "Type.Boolean"
+    if not is_bool_target and not is_opt_bool_target then return end
+    local tautological = false
+    if cast.op == "dynamic" and type(cast.dynamic) == "table" then
+        local dyn = cast.dynamic
+        if dyn.op == "truthiness" then
+            tautological = true
+        elseif dyn.op == "option" and type(dyn.inner) == "table" and
+               dyn.inner.op == "truthiness" then
+            tautological = true
+        end
+    elseif cast.op == "coercion" and truthiness_coercion(cast.coercion) then
+        tautological = true
+    end
+    if not tautological then return end
+    local source = node.exp and node.exp._type
+    local simple = is_simple_reference(node.exp)
+    local text = simple and expression_text(node.exp) or nil
+    local target_label = is_bool_target and "boolean" or "boolean?"
+    local subject = text and ("'" .. text .. " is " .. target_label .. "'") or
+        ("this 'is " .. target_label .. "' test")
+    local is_dynamic = type(source) == "table" and source._tag == "Type.Value"
+    if is_bool_target and type(source) == "table" and source._tag == "Type.Option" and
+       source.base and source.base._tag == "Type.Boolean" then
+        local replacement = text and ("'" .. text .. " ~= nil'") or "compare it with '~= nil'"
+        emit(w, "tautological-boolean-test", node,
+            subject .. " is always true because 'boolean?' converts to 'boolean' by Lua " ..
+            "truthiness (nil becomes false); use " .. replacement ..
+            " to test for a non-nil boolean")
+    elseif is_dynamic and is_bool_target then
+        local replacement = text and
+            ("write '" .. text .. " == true or " .. text .. " == false'") or
+            "bind the expression to a local and compare it with '== true or ... == false'"
+        emit(w, "tautological-boolean-test", node,
+            subject .. " is always true because conversion to 'boolean' uses Lua truthiness " ..
+            "(every value converts); " .. replacement .. " to test for a boolean value")
+    elseif is_dynamic then
+        local replacement = text and
+            ("write '" .. text .. " == nil or " .. text .. " == true or " .. text .. " == false'") or
+            "bind the expression to a local and compare it with '== nil or ... == true or ... == false'"
+        emit(w, "tautological-boolean-test", node,
+            subject .. " is always true because conversion to 'boolean?' uses Lua truthiness " ..
+            "(every value converts); " .. replacement .. " to test for an optional boolean value")
+    else
+        local src_label = type(source) == "table" and types.tostring(source) or "this value"
+        emit(w, "tautological-boolean-test", node,
+            subject .. " is always true because '" .. src_label .. "' converts to '" ..
+            target_label .. "' by Lua truthiness (every value converts) and cannot check a " ..
+            "boolean tag; remove the tautological test")
+    end
+end
+
+-- Mark the direct boolean-algebra spine of a condition (`if`, `while`,
+-- `repeat ... until`, `not`), stopping before calls, indexing, constructors
+-- or lambdas so value-level ternaries nested inside a condition are still seen.
+local function mark_boolean_spine(w, exp)
+    if w.mode["falsy-ternary-branch"] == "off" or type(exp) ~= "table" then return end
+    local inner = unwrap(exp)
+    if type(inner) ~= "table" or w.boolean_spine[inner] then return end
+    w.boolean_spine[inner] = true
+    if inner._tag == "Ast.ExpUnop" and inner.op == "not" then
+        mark_boolean_spine(w, inner.exp)
+    elseif inner._tag == "Ast.ExpBinop" and (inner.op == "and" or inner.op == "or") then
+        mark_boolean_spine(w, inner.lhs)
+        mark_boolean_spine(w, inner.rhs)
+    end
+end
+
+-- Whether an expression is unconditionally `nil` (possibly cast to `T?` or `value`).
+local function is_nil_literal(exp)
+    exp = unwrap(exp)
+    if type(exp) ~= "table" then return false end
+    if exp._tag == "Ast.ExpNil" then return true end
+    if exp._tag == "Ast.ExpCast" and type(exp._type) == "table" and
+       (exp._type._tag == "Type.Value" or exp._type._tag == "Type.Option") then
+        return is_nil_literal(exp.exp)
+    end
+    return false
+end
+
+-- Whether an expression written as the true-branch `b` of `a and b or c` can
+-- evaluate to a falsy value (`false`, `nil`, or a NULL C pointer) at run time,
+-- causing `or c` to run even when `a` was truthy.
+local function branch_can_be_falsy(exp, result_type)
+    exp = unwrap(exp)
+    if type(exp) ~= "table" then return false end
+    local tag = exp._tag
+    if tag == "Ast.ExpBool" then return exp.value == false end
+    if tag == "Ast.ExpNil" then return true end
+    if tag == "Ast.ExpInteger" or tag == "Ast.ExpFloat" or tag == "Ast.ExpString" or
+       tag == "Ast.ExpInitList" or tag == "Ast.ExpFunction" or tag == "Ast.ExpUnionInit" then
+        return false
+    end
+    -- A written boxing cast `x as value` or `x as T?` inherits the runtime
+    -- truthiness of its operand `x` (for example, boxing a known record).
+    if tag == "Ast.ExpCast" and type(exp._type) == "table" and
+       (exp._type._tag == "Type.Value" or exp._type._tag == "Type.Option") then
+        return branch_can_be_falsy(exp.exp, result_type)
+    end
+    local t = exp._type
+    if type(t) ~= "table" or t._tag == "Type.Invalid" then return false end
+    -- When `b` has type `T?` for a definitely-truthy `T` (such as `arr[k]`
+    -- of type `float?`) and `or c` unwraps to non-optional `T` (such as
+    -- `(k <= #xs) and xs[k] or 0.0`), the expression cannot statically return
+    -- `nil` and defaulting nil to `c` is the idiom's exact purpose.
+    if t._tag == "Type.Option" and type(t.base) == "table" and types.is_truthy(t.base) and
+       type(result_type) == "table" and types.is_truthy(result_type) and
+       not is_nil_literal(exp) then
+        return false
+    end
+    return not types.is_truthy(t)
+end
+
+local function check_falsy_ternary(w, node)
+    if w.boolean_spine[node] then return end
+    local lhs = unwrap(node.lhs)
+    if type(lhs) ~= "table" or lhs._tag ~= "Ast.ExpBinop" or lhs.op ~= "and" or
+       lhs._parenthesized then
+        return
+    end
+    local branch = unwrap(lhs.rhs)
+    if not branch_can_be_falsy(branch, node._type) then return end
+    local branch_type = type(branch) == "table" and branch._type
+    local type_desc = type(branch_type) == "table" and types.tostring(branch_type) or "falsy"
+    local text = expression_text(branch)
+    local subject = text and ("'" .. text .. "' (type '" .. type_desc .. "')") or
+        ("its true-branch expression of type '" .. type_desc .. "'")
+    emit(w, "falsy-ternary-branch", node,
+        "'a and b or c' falls through to the 'or' branch whenever " .. subject ..
+        " evaluates to false or nil; use 'if ... then ... else ... end' (or parenthesize " ..
+        "'(a and b) or c' if boolean algebra is intended)")
+end
+
 local function check_binop(w, node)
     if node.op == "and" or node.op == "or" then check_c_number_condition(w, node.lhs) end
+    if node.op == "or" then check_falsy_ternary(w, node) end
     if node.op ~= "==" and node.op ~= "~=" then return end
     local lhs, rhs = unwrap(node.lhs), unwrap(node.rhs)
     if type(lhs) ~= "table" or type(rhs) ~= "table" then return end
@@ -682,12 +861,14 @@ local HANDLERS = {
 
     ["Ast.StatWhile"] = function(w, node)
         check_c_number_condition(w, node.condition)
+        mark_boolean_spine(w, node.condition)
         visit(w, node.condition)
         visit_loop_body(w, node.block)
     end,
 
     ["Ast.StatRepeat"] = function(w, node)
         check_c_number_condition(w, node.condition)
+        mark_boolean_spine(w, node.condition)
         local block = node.block
         if block._tag == "Ast.StatBlock" then
             -- The `until` condition shares the body's scope.
@@ -742,6 +923,7 @@ local HANDLERS = {
                 w.seen[branch] = true
                 tick(w)
                 check_c_number_condition(w, branch.condition)
+                mark_boolean_spine(w, branch.condition)
                 visit(w, branch.condition)
                 check_owner_block(w, branch.block)
                 visit(w, branch.block)
@@ -845,7 +1027,10 @@ local HANDLERS = {
     end,
 
     ["Ast.ExpUnop"] = function(w, node)
-        if node.op == "not" then check_c_number_condition(w, node.exp) end
+        if node.op == "not" then
+            check_c_number_condition(w, node.exp)
+            mark_boolean_spine(w, node.exp)
+        end
         visit_children(w, node)
     end,
 
@@ -874,6 +1059,7 @@ local HANDLERS = {
     ["Ast.ExpIs"] = function(w, node)
         visit_children(w, node)
         visit_type(w, node.target)
+        check_is(w, node)
     end,
 
     ["Ast.ExpCast"] = function(w, node)
@@ -1140,6 +1326,7 @@ local function lint_module(unit, mode, sink, allowed)
     local w = {
         modname = unit.modname, mode = mode, sink = sink, allowed = allowed, emitted = {}, seen = {},
         seq = 0, hazards = 0, prefix = { [0] = 0 }, scopes = {},
+        boolean_spine = {},
         catch_error = nil, unchecked = 0,
         source_imports = {}, field_writes = {}, local_fields = {},
         provider_kind = unit.provider_kind or function() return nil end,

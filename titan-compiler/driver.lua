@@ -3669,7 +3669,7 @@ local function validate_name_list(names, expected_length)
     local seen = {}
     for index = 1, length do
         local name = names[index]
-        if not valid_source_identifier(name) or seen[name] then
+        if not valid_source_identifier(name) or (name ~= "_" and seen[name]) then
             return nil
         end
         seen[name] = true
@@ -12637,7 +12637,7 @@ end
 function driver.windows_launcher_manifest()
     return [[<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity name="Titan.Launcher" version="0.6.5.0" processorArchitecture="amd64" type="win32"/>
+  <assemblyIdentity name="Titan.Launcher" version="0.6.6.0" processorArchitecture="amd64" type="win32"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security><requestedPrivileges>
       <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
@@ -12720,6 +12720,12 @@ static void fatal(const char* message) {
 }
 
 $ERROR_HELPERS
+
+static int titan_main_error_worker(lua_State *L) {
+    TValue message = titan_entry_error_message(L, 1);
+    lua_pushtvalue(L, message);
+    return 1;
+}
 
 static int line_ends_with(const char *line, size_t len, const char *suffix) {
     const size_t suffix_len = strlen(suffix);
@@ -12873,15 +12879,28 @@ int main(int argc, char** argv) {
      * Lua-style presentation: "<progname>: <message>", "stack traceback:", and
      * the raw trace with a tab prepended to each frame line. */
     if (lua_pcall(L, 2, 1, -4) != 0) {
-        TValue message;
+        int error_index = lua_gettop(L);
+        int trace_index = 0;
+        const char *trace = NULL;
+        const char *msg = "error while reporting failure";
         if (lua_getfield(L, LUA_REGISTRYINDEX, TITAN_BACKTRACE_KEY) == LUA_TSTRING) {
-            const char *trace = lua_tostring(L, -1);
-            message = titan_entry_error_message(L, -2);
-            report_titan_error(getstr(tsvalue(&message)), trace);
+            trace_index = lua_gettop(L);
+        } else {
+            lua_pop(L, 1);
         }
-        lua_pop(L, 1);                     /* nil/non-string trace slot */
-        message = titan_entry_error_message(L, -1);
-        fatal(getstr(tsvalue(&message)));
+        lua_pushcfunction(L, titan_main_error_worker);
+        lua_pushvalue(L, error_index);
+        if (lua_pcall(L, 1, 1, 0) == LUA_OK) {
+            const char *formatted = lua_tostring(L, -1);
+            if (formatted != NULL) msg = formatted;
+        }
+        if (trace_index != 0) {
+            trace = lua_tostring(L, trace_index);
+        }
+        if (trace != NULL) {
+            report_titan_error(msg, trace);
+        }
+        fatal(msg);
     }
     ret = lua_tointeger(L, -1);
     $COVERAGE_FINISH
@@ -15784,6 +15803,223 @@ function perf.planned_source_declarations(context, selected)
     return { source = source, nodes = nodes, aliases = aliases, imports = imports }
 end
 
+function driver.describe_exe_mismatch(roots, entries)
+    local format_ast_type
+    local function format_foreign_inner(t)
+        if type(t) ~= "table" then return "?" end
+        local tag = t._tag
+        if tag == "Ast.TypeForeignName" then return t.name
+        elseif tag == "Ast.TypeCPointer" then
+            local inner = format_foreign_inner(t.subtype)
+            if t.subtype and (t.subtype._tag == "Ast.TypeCPointer" or t.subtype._tag == "Ast.TypeCArray" or
+                t.subtype._tag == "Ast.TypeOwned" or t.subtype._tag == "Ast.TypeForeignFunction") then
+                inner = "(" .. inner .. ")"
+            end
+            return (t.const and "const " or "") .. "*" .. inner
+        elseif tag == "Ast.TypeCArray" then
+            local len = t.length ~= nil and tostring(t.length) or ""
+            return format_foreign_inner(t.base) .. "[" .. len .. "]"
+        elseif tag == "Ast.TypeOwned" then
+            return "owned " .. format_foreign_inner(t.subtype)
+        end
+        return format_ast_type(t)
+    end
+    local function format_ast_fn(t, prefix_kw)
+        local ps, rs = {}, {}
+        for _, p in ipairs(t.argtypes or {}) do ps[#ps + 1] = format_ast_type(p) end
+        if t.varargtype then ps[#ps + 1] = "...: " .. format_ast_type(t.varargtype) end
+        for _, r in ipairs(t.rettypes or {}) do rs[#rs + 1] = format_ast_type(r) end
+        if t.flexrettype then rs[#rs + 1] = "...: " .. format_ast_type(t.flexrettype) end
+        local ret = #rs == 0 and "()" or (#rs == 1 and not t.flexrettype and rs[1] or "(" .. table.concat(rs, ", ") .. ")")
+        return prefix_kw .. " (" .. table.concat(ps, ", ") .. "): " .. ret
+    end
+    format_ast_type = function(t)
+        if type(t) ~= "table" then return "?" end
+        local tag = t._tag
+        if tag == "Ast.TypeNil" then return "nil"
+        elseif tag == "Ast.TypeBoolean" then return "boolean"
+        elseif tag == "Ast.TypeInteger" then return "integer"
+        elseif tag == "Ast.TypeFloat" then return "float"
+        elseif tag == "Ast.TypeString" then return "string"
+        elseif tag == "Ast.TypeValue" then return "value"
+        elseif tag == "Ast.TypeOption" then
+            local base = t.basetype
+            local rendered = format_ast_type(base)
+            if type(base) == "table" and (base._tag == "Ast.TypeFunction" or
+                base._tag == "Ast.TypeForeignFunction" or base._tag == "Ast.TypeForeignName" or
+                base._tag == "Ast.TypeCPointer" or base._tag == "Ast.TypeCArray" or
+                base._tag == "Ast.TypeOwned" or
+                (base._tag == "Ast.TypeArray" and base.isconst and base.isconst.tag ~= "no")) then
+                return "(" .. rendered .. ")?"
+            end
+            return rendered .. "?"
+        elseif tag == "Ast.TypeArray" then
+            local p = t.isconst and t.isconst.tag == "yes" and "const "
+                or t.isconst and t.isconst.tag == "maybe" and "const? " or ""
+            return p .. "{" .. format_ast_type(t.subtype) .. "}"
+        elseif tag == "Ast.TypeMap" then
+            return "{" .. format_ast_type(t.keystype) .. ": " .. format_ast_type(t.valuestype) .. "}"
+        elseif tag == "Ast.TypeName" then
+            if #(t.typeargs or {}) > 0 then
+                local args = {}
+                for i, a in ipairs(t.typeargs) do args[i] = format_ast_type(a) end
+                return t.name .. "<|" .. table.concat(args, ", ") .. "|>"
+            end
+            return t.name
+        elseif tag == "Ast.TypeQualName" then
+            local base = t.module .. "." .. t.name
+            if #(t.typeargs or {}) > 0 then
+                local args = {}
+                for i, a in ipairs(t.typeargs) do args[i] = format_ast_type(a) end
+                return base .. "<|" .. table.concat(args, ", ") .. "|>"
+            end
+            return base
+        elseif tag == "Ast.TypeForeignName" then return "foreign " .. t.name
+        elseif tag == "Ast.TypeCPointer" or tag == "Ast.TypeCArray" then
+            return "foreign " .. format_foreign_inner(t)
+        elseif tag == "Ast.TypeOwned" then
+            return "owned " .. format_foreign_inner(t.subtype)
+        elseif tag == "Ast.TypeFunction" then return format_ast_fn(t, "function")
+        elseif tag == "Ast.TypeForeignFunction" then return format_ast_fn(t, "foreign function")
+        end
+        return tostring(tag)
+    end
+    local function format_ast_func_signature(node)
+        local tparams = ""
+        if #(node.typeparams or {}) > 0 then
+            local names = {}
+            for i, tp in ipairs(node.typeparams) do names[i] = tp.name end
+            tparams = "<|" .. table.concat(names, ", ") .. "|>"
+        end
+        local ps = {}
+        for _, p in ipairs(node.params or {}) do
+            ps[#ps + 1] = (p.name == nil and "...: " or "") .. format_ast_type(p.type)
+        end
+        local rs = {}
+        for _, r in ipairs(node.rettypes or {}) do rs[#rs + 1] = format_ast_type(r) end
+        if node.flexrettype then rs[#rs + 1] = "...: " .. format_ast_type(node.flexrettype) end
+        local ret = #rs == 0 and "()" or (#rs == 1 and not node.flexrettype and rs[1] or "(" .. table.concat(rs, ", ") .. ")")
+        return tparams .. "(" .. table.concat(ps, ", ") .. "): " .. ret
+    end
+    local function format_checked_func_signature(typ)
+        if type(typ) ~= "table" then return "?" end
+        local tparams, sig = "", typ
+        if typ._tag == "Type.FunctionScheme" then
+            local names = {}
+            for i, tp in ipairs(typ.typeparams or {}) do names[i] = tp.name end
+            tparams = "<|" .. table.concat(names, ", ") .. "|>"
+            sig = typ.signature
+        end
+        if type(sig) ~= "table" or sig._tag ~= "Type.Function" then
+            return types.tostring(typ)
+        end
+        local ps = {}
+        for _, p in ipairs(sig.params or {}) do ps[#ps + 1] = types.tostring(p) end
+        if sig.varargtype then ps[#ps + 1] = "...: " .. types.tostring(sig.varargtype) end
+        local rs = {}
+        for _, r in ipairs(sig.rettypes or {}) do rs[#rs + 1] = types.tostring(r) end
+        if sig.flexrettype then rs[#rs + 1] = "...: " .. types.tostring(sig.flexrettype) end
+        local ret = #rs == 0 and "()" or (#rs == 1 and not sig.flexrettype and rs[1] or "(" .. table.concat(rs, ", ") .. ")")
+        return tparams .. "(" .. table.concat(ps, ", ") .. "): " .. ret
+    end
+    local NON_FUNC_TOPLEVEL_KINDS = {
+        ["Ast.TopLevelVar"] = "variable",
+        ["Ast.TopLevelForeignFunc"] = "foreign function",
+        ["Ast.TopLevelRecord"] = "record",
+        ["Ast.TopLevelUnion"] = "union",
+        ["Ast.TopLevelInterface"] = "interface",
+        ["Ast.TopLevelTypeAlias"] = "type alias",
+        ["Ast.TopLevelForeignTypeAlias"] = "foreign type alias",
+        ["Ast.TopLevelImport"] = "import",
+    }
+    local function module_binding_name(node)
+        local tag = type(node) == "table" and node._tag
+        if tag == "Ast.TopLevelFunc" or tag == "Ast.TopLevelForeignFunc" or
+           tag == "Ast.TopLevelRecord" or tag == "Ast.TopLevelUnion" or
+           tag == "Ast.TopLevelInterface" or tag == "Ast.TopLevelTypeAlias" or
+           tag == "Ast.TopLevelForeignTypeAlias" then
+            return node.name
+        elseif tag == "Ast.TopLevelVar" then
+            return node.decl and node.decl.name
+        elseif tag == "Ast.TopLevelImport" then
+            return node.localname
+        end
+        return nil
+    end
+    local prefix = "--exe is only valid when compiling a standalone or test executable"
+    local list = roots or {}
+    local details = {}
+    for _, name in ipairs(list) do
+        local info = entries and entries[name]
+        if type(info) == "table" then
+            local nodes = info.nodes or info.ast
+            local best, best_rank = nil, 0
+            if type(nodes) == "table" then
+                for _, node in ipairs(nodes) do
+                    if module_binding_name(node) == "main" then
+                        local rank = node._tag == "Ast.TopLevelFunc"
+                            and (node.islocal and 2 or 3) or 1
+                        if rank > best_rank then
+                            best, best_rank = node, rank
+                            if rank == 3 then break end
+                        end
+                    end
+                end
+            end
+            if best then
+                if best._tag == "Ast.TopLevelFunc" then
+                    local sig = best._type and format_checked_func_signature(best._type)
+                        or format_ast_func_signature(best)
+                    if best.islocal then
+                        details[#details + 1] = "module '" .. name ..
+                            "' defines 'main' as a local function with signature '" ..
+                            sig .. "', expected an exported function with signature '({string}): integer'"
+                    else
+                        details[#details + 1] = "module '" .. name .. "' defines 'main' with signature '" ..
+                            sig .. "', expected '({string}): integer'"
+                    end
+                else
+                    local kind = NON_FUNC_TOPLEVEL_KINDS[best._tag] or "non-function"
+                    details[#details + 1] = "module '" .. name .. "' defines 'main' as a " ..
+                        kind .. ", expected a function with signature '({string}): integer'"
+                end
+            elseif type(info.type) == "table" then
+                local member = type(info.type.members) == "table" and info.type.members["main"]
+                if type(member) == "table" and member._tag == "Type.ModuleMember" then
+                    if member.type and (member.type._tag == "Type.Function" or
+                       member.type._tag == "Type.FunctionScheme") then
+                        details[#details + 1] = "module '" .. name .. "' defines 'main' with signature '" ..
+                            format_checked_func_signature(member.type) ..
+                            "', expected '({string}): integer'"
+                    else
+                        details[#details + 1] = "module '" .. name .. "' defines 'main' with type '" ..
+                            types.tostring(member.type) ..
+                            "', expected a function with signature '({string}): integer'"
+                    end
+                elseif type(member) == "table" and member._tag == "Type.ModuleVariable" then
+                    details[#details + 1] = "module '" .. name .. "' defines 'main' as a variable of type '" ..
+                        types.tostring(member.type) ..
+                        "', expected a function with signature '({string}): integer'"
+                elseif type(info.type.type_members) == "table" and info.type.type_members["main"] ~= nil then
+                    details[#details + 1] = "module '" .. name ..
+                        "' defines 'main' as a type alias, expected a function with signature '({string}): integer'"
+                end
+            end
+        end
+    end
+    if #details > 0 then
+        return prefix .. ": " .. table.concat(details, "; ")
+    elseif #list == 1 then
+        return prefix .. ": module '" .. list[1] .. "' does not define 'main' and --test was not passed"
+    elseif #list > 1 then
+        local quoted = {}
+        for i, name in ipairs(list) do quoted[i] = "'" .. name .. "'" end
+        return prefix .. ": none of the root modules (" .. table.concat(quoted, ", ") ..
+            ") define 'main' and --test was not passed"
+    end
+    return prefix
+end
+
 function perf.planned_main(modules, options)
     -- Resolve just the transparent signature shapes needed for main selection,
     -- including local/imported aliases; the ordinary checker remains authority
@@ -15820,8 +16056,9 @@ function perf.planned_main(modules, options)
         local info = modules[name]
         if info and not info.saved then
             for _, node in ipairs(info.nodes) do
-                if node._tag == "Ast.TopLevelFunc" and node.name == "main"
-                   and #node.params == 1 and node.params[1].name ~= "..."
+                if node._tag == "Ast.TopLevelFunc" and not node.islocal and node.name == "main"
+                   and #(node.typeparams or {}) == 0
+                   and #node.params == 1 and node.params[1].name ~= nil
                    and not node.flexrettype and #node.rettypes == 1
                    and shape(name, node.params[1].type) == "{string}"
                    and shape(name, node.rettypes[1]) == "integer" then
@@ -16163,7 +16400,7 @@ function driver.preflight_build_outputs(context, plan, options)
 
     local builds_program = not options.compile_only and link_kind ~= nil
     if options.exe and not builds_program then
-        return nil, "--exe is only valid when compiling a standalone or test executable"
+        return nil, driver.describe_exe_mismatch(options.roots, modules)
     elseif options.no_uv_bootstrap and not builds_program then
         return nil, "--no-uv-bootstrap is only valid when compiling a standalone executable"
     elseif options.coverage and not options.compile_only and not builds_program then

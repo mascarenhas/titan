@@ -60,23 +60,31 @@ function check_named_args(
         "declaration parameter-name metadata does not match its fixed arity")
 
     local byname = {}
+    local available = {}
+    local allow_discard = not nominal_constructor
     for i, name in ipairs(paramnames) do
         assert(type(name) == "string")
-        if byname[name] then
-            -- Duplicate parameter declarations are diagnosed while checking
-            -- the callee body, but all signatures are published first. A later
-            -- body may therefore try a named call before the invalid program is
-            -- rejected. Keep that recovery path diagnostic-only: the spelling
-            -- cannot identify one unambiguous formal position.
-            checker.typeerror(errors, loc,
-                "%s has duplicate parameter name '%s'; named arguments are unavailable",
-                fname, name)
-            for _, field in ipairs(fields) do
-                checkexp(field.exp, st, errors)
+        if allow_discard and name == "_" then
+            -- Discard parameters cannot be targeted by name, though omitted
+            -- positions still undergo nil-acceptability checks below.
+        else
+            if byname[name] then
+                -- Duplicate parameter declarations are diagnosed while checking
+                -- the callee body, but all signatures are published first. A later
+                -- body may therefore try a named call before the invalid program is
+                -- rejected. Keep that recovery path diagnostic-only: the spelling
+                -- cannot identify one unambiguous formal position.
+                checker.typeerror(errors, loc,
+                    "%s has duplicate parameter name '%s'; named arguments are unavailable",
+                    fname, name)
+                for _, field in ipairs(fields) do
+                    checkexp(field.exp, st, errors)
+                end
+                return nil
             end
-            return nil
+            byname[name] = i
+            available[#available + 1] = name
         end
-        byname[name] = i
     end
 
     local dense = {}
@@ -88,8 +96,8 @@ function check_named_args(
             checker.typeerror(errors, field.loc,
                 "%s has no parameter named '%s'%s",
                 fname, field.name,
-                #paramnames > 0 and
-                    ("; available parameters are " .. table.concat(paramnames, ", "))
+                #available > 0 and
+                    ("; available parameters are " .. table.concat(available, ", "))
                     or "")
             checkexp(field.exp, st, errors)
         else
@@ -2598,7 +2606,25 @@ function generic_infer_named_call(context, signature, fields,
         return { unavailable = true, fields = fields }
     end
     local byname = {}
-    for index, name in ipairs(paramnames) do byname[name] = index end
+    local available = {}
+    local allow_discard = not nominal_constructor
+    for index, name in ipairs(paramnames) do
+        if allow_discard and name == "_" then
+            -- Discard parameters are positional-only in named calls.
+        else
+            if byname[name] then
+                checker.typeerror(errors, context.loc,
+                    "%s has duplicate parameter name '%s'; named arguments are unavailable",
+                    term, name)
+                for _, field in ipairs(fields) do
+                    checkexp(field.exp, st, errors)
+                end
+                return { unavailable = true, fields = fields }
+            end
+            byname[name] = index
+            available[#available + 1] = name
+        end
+    end
     local deferred, supplied, checked = {}, {}, {}
 
     for _, field in ipairs(fields) do
@@ -2606,8 +2632,8 @@ function generic_infer_named_call(context, signature, fields,
         if not index then
             checker.typeerror(errors, field.loc,
                 "%s has no parameter named '%s'%s", term, field.name,
-                #paramnames > 0 and
-                    ("; available parameters are " .. table.concat(paramnames, ", "))
+                #available > 0 and
+                    ("; available parameters are " .. table.concat(available, ", "))
                     or "")
             checkexp(field.exp, st, errors)
         else

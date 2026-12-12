@@ -832,6 +832,15 @@ async function resource(url, what) {
   return response;
 }
 
+async function compileModule(url) {
+  const source = await resource(url, 'browser image');
+  if (!(source instanceof Response)) return await WebAssembly.compile(source);
+  if (source.headers.get('Content-Type')?.startsWith('application/wasm')) {
+    return await WebAssembly.compileStreaming(source);
+  }
+  return await WebAssembly.compile(await source.arrayBuffer());
+}
+
 async function compileImage(url, imports, precompiled) {
   if (precompiled) return {module: precompiled, instance: await WebAssembly.instantiate(precompiled, imports)};
   const source = await resource(url, 'browser image');
@@ -850,6 +859,40 @@ async function traceBytes(locate) {
   return source instanceof Response ? new Uint8Array(await source.arrayBuffer()) : source;
 }
 
+function normalizeTraceBytes(bytes) {
+  if (bytes.constructor === Uint8Array && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+    return bytes;
+  }
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+  return copy;
+}
+
+// Compile the .wasm image and optionally fetch its .wasm.trace table once,
+// without allocating a loader owner, VFS worker, or WebAssembly instance.
+export function compileBundle(options = {}, image) {
+  if (options === null || typeof options !== 'object') {
+    throw new TypeError('browser compile options must be an object');
+  }
+  if (options.locateFile !== undefined && typeof options.locateFile !== 'function') {
+    throw new TypeError('browser locateFile must be a function');
+  }
+  if (options.trace !== undefined && typeof options.trace !== 'boolean') {
+    throw new TypeError('browser trace must be a boolean');
+  }
+  const {locateFile} = options, {wasm, directory} = image;
+  const includeTrace = options.trace !== false;
+  return (async () => {
+    const tracePromise = includeTrace
+      ? traceBytes(() => locateFile(`${wasm}.trace`, directory)).then(normalizeTraceBytes, () => null)
+      : Promise.resolve(null);
+    tracePromise.catch(() => {});
+    const wasmModule = await compileModule(locateFile(wasm, directory));
+    const traceResult = await tracePromise;
+    return Object.freeze({wasmModule, traceBytes: traceResult});
+  })();
+}
+
 /**
  * Instantiate the image of `bridge` (the loader's owner): its options name
  * `locateFile` and the embedder's `imports`, and its image binding names the
@@ -863,9 +906,11 @@ async function instantiate(bridge) {
   const backend = bridge.backend = new Continuations(bridge, context);
   const trace = createTrace(context);
   const started = performance.now();
-  const preTrace = bridge.threads?.preloadedTrace;
+  const preTrace = bridge.threads && bridge.threads.preloadedTrace !== undefined
+    ? bridge.threads.preloadedTrace
+    : bridge.options.traceBytes;
   const table = preTrace !== undefined ?
-    (preTrace ? Promise.resolve(preTrace) : Promise.reject(new Error('trace table is unavailable'))) :
+    (preTrace !== null ? Promise.resolve(preTrace) : Promise.reject(new Error('trace table is unavailable'))) :
     traceBytes(() => locateFile(`${wasm}.trace`, directory));
   table.catch(() => { /* trace.load reports it after instantiation. */ });
   const imports = bridge.userImports(context);
@@ -886,9 +931,12 @@ async function instantiate(bridge) {
       titan_browser_trace_symbolize: (record, base, baseBytes, symbol, symbolBytes, line) =>
         trace.symbolize(record, base, baseBytes, symbol, symbolBytes, line),
     });
+  const preModule = bridge.threads?.precompiledModule ?? bridge.options.wasmModule;
   let compiled;
   try {
-    compiled = await compileImage(locateFile(wasm, directory), imports, bridge.threads?.precompiledModule);
+    compiled = preModule
+      ? await compileImage(undefined, imports, preModule)
+      : await compileImage(locateFile(wasm, directory), imports, undefined);
   } catch (cause) {
     // A missing, unreadable or unlinkable image aborts the instance.
     bridge.abortEngine(cause);

@@ -15,7 +15,7 @@ numeric tag dynamically. The implementation resolves that mismatch at the
 public interface:
 
 * ordinary mixed numeric operations take and return `float`;
-* `frexp` returns `(float, integer)` and `ult` is integer-only;
+* `frexp` returns `(float, integer)`, and `imin`, `imax`, and `ult` are integer-only;
 * `tointeger` returns `integer?`;
 * `random` alone returns `value`, because its documented call forms genuinely
   select between a float and an integer;
@@ -32,7 +32,9 @@ direct wrappers when that optimization matters. The `frexp` exponent and
 `modf` integral part are mutable C scalar locals, so the FFI materializes their
 addresses for the call. No native helper object or Lua stack slot is involved.
 
-`max` and `min` are short Titan loops over a typed variadic tail. `deg` and
+`max`, `min`, `imax`, and `imin` are short Titan loops over a typed variadic
+tail (`imax` and `imin` compare signed 64-bit integers directly with `<`,
+avoiding float conversion or subtraction overflow on `mininteger`). `deg` and
 `rad` use the exported pi constant. Unsigned comparison flips each operand's
 sign bit and then uses signed comparison; this is the ordinary order-preserving
 mapping between unsigned and two's-complement signed 64-bit integers.

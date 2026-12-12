@@ -214,7 +214,7 @@ browser provider for an existing validation playground bundle:
   table: `{ name, catalog_sha256, archive_sha256, abi, series, release,
   target_fingerprint_sha256, build_profile }`—explicitly distinguishing
   `series` (`TITAN_LIBRARY_VERSION`, `"0.6"`) from `release` (`TITAN_VERSION`,
-  e.g. `"0.6.5"`). Output files are `<stem>.a.gz` (published atomically via
+  e.g. `"0.6.6"`). Output files are `<stem>.a.gz` (published atomically via
   staging), `<stem>_catalog.bin`, and the wrapper `<stem>.lock.json`
   (`{ lock, archive, catalog }`, each output file subject to the `< 25 MiB`
   cap, with symlinks refused).

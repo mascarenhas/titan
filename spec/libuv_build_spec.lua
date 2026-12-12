@@ -1122,7 +1122,7 @@ end
                     argv[#argv + 1] = prefix .. "/bin/titanc" .. executable_suffix
                 else
                     argv[#argv + 1] = prefix .. "/bin/lua"
-                    argv[#argv + 1] = prefix .. "/lib/luarocks/rocks-5.5/titan/0.6.5-1/bin/titanc"
+                    argv[#argv + 1] = prefix .. "/lib/luarocks/rocks-5.5/titan/0.6.6-1/bin/titanc"
                 end
                 for _, argument in ipairs({ "--tree", root, "--output", root .. "/out",
                         "--source-first" }) do
@@ -1338,7 +1338,7 @@ printf 'target=[%s]\n' "${TITAN_TARGET-<unset>}" >> environment
                 "titan-compiler/linkcertificate.lua", "titan-compiler/nativeinputs.lua",
                 "titan-compiler/testroots.lua",
                 "titan/math.titan", "prefix/bin/lua", "prefix/bin/titanc",
-                "prefix/lib/luarocks/rocks-5.5/titan/0.6.5-1/bin/titanc",
+                "prefix/lib/luarocks/rocks-5.5/titan/0.6.6-1/bin/titanc",
                 "prefix/share/lua/5.5/titan-compiler/driver.lua",
                 "prefix/include/minicoro.h", "prefix/include/titan.h",
                 "prefix/include/transfer.h",
@@ -1529,7 +1529,7 @@ done
             -- objects; the compiler, not Make, decides whether bytes changed.
             for _, changed in ipairs({
                 "prefix/bin/titanc",
-                "prefix/lib/luarocks/rocks-5.5/titan/0.6.5-1/bin/titanc",
+                "prefix/lib/luarocks/rocks-5.5/titan/0.6.6-1/bin/titanc",
                 "prefix/share/lua/5.5/titan-compiler/driver.lua",
                 "prefix/include/titan.h", "prefix/include/transfer.h",
                 "prefix/lib/titan/0.6/libtitan.a",
@@ -3007,7 +3007,7 @@ int main(void) {
             }, stdlib_source_files())
         end)
 
-    it("keeps titan.gc as the sole stdlib lua_setmetatable owner",
+    it("keeps titan.gc and titan.string as the sole stdlib lua_setmetatable owners",
         function()
             local callers = {}
             for _, source in ipairs(audited_stdlib_sources()) do
@@ -3016,7 +3016,7 @@ int main(void) {
                     callers[#callers + 1] = source
                 end
             end
-            assert.same({ "titan/gc.titan" }, callers)
+            assert.same({ "titan/string/string.titan", "titan/gc.titan" }, callers)
         end)
 
     it("uses ordinary public module imports for async domains", function()
@@ -3566,7 +3566,7 @@ int main(void) {
                 "Span", "Span.new", "RegexMatch", "Regex",
                 "StringReader", "StringWriter", "len", "sub",
                 "reverse", "lower", "upper", "rep", "byte", "char",
-                "tostring", "reader", "StringReader:read",
+                "tostring", "convertible", "reader", "StringReader:read",
                 "StringReader:read_until", "StringReader:close", "writer",
                 "StringWriter:write", "StringWriter:drain",
                 "StringWriter:close", "find", "format", "pack", "packsize",
@@ -3618,7 +3618,7 @@ int main(void) {
                 assert.truthy(makefile:find(contract, 1, true), contract)
             end
 
-            file = assert(io.open("titan-0.6.5-1.rockspec", "rb"))
+            file = assert(io.open("titan-0.6.6-1.rockspec", "rb"))
             local rockspec = file:read("*a")
             file:close()
             for _, contract in ipairs({
@@ -6168,7 +6168,7 @@ printf '%s\n' "${schedule[@]}"
                     'TITAN_CHROME_VERSION: "156.0.8078.80"',
                     "547dcd374e02961bf998f6046a267644f8502225c36bb78ca307dab32a0b3eb4",
                     "chrome-headless-shell-${{ env.TITAN_CHROME_VERSION }}-${{ env.TITAN_CHROME_SHA256 }}-v1",
-                    "python3 scripts/browser_extract_zip.py",
+                    '"$PREFIX/bin/lua" -E scripts/browser_extract_zip.lua',
                     "browser-chrome-sandbox.log", "df -h /dev/shm",
                     'sudo sysctl -w "$key=0"',
                     'rm -f "$PREFIX/bin/titanc"',
@@ -6196,7 +6196,7 @@ printf '%s\n' "${schedule[@]}"
                     'tar -xzf "$RUNNER_TEMP/titan-linux-prepared.tar.gz"',
                     job == browser_job and "- &install-browser-toolchain" or "- *install-browser-toolchain",
                     'node_bin=$(command -v node)',
-                    "python3 scripts/browser_extract_zip.py",
+                    '"$PREFIX/bin/lua" -E scripts/browser_extract_zip.lua',
                     "grep -q 'id=\"sandbox\"' \"$log\"",
                     'make lua-browser PREFIX="$PREFIX"',
                     '"$PREFIX/bin/luarocks" make',
@@ -6234,11 +6234,11 @@ printf '%s\n' "${schedule[@]}"
                 -- Extract only the verified pinned ZIP, in the step that
                 -- installs Chrome for either job.
                 local chrome_install = step_containing(job,
-                    "python3 scripts/browser_extract_zip.py")
+                    '"$PREFIX/bin/lua" -E scripts/browser_extract_zip.lua')
                 local verified = assert(chrome_install:find(
                     "sha256sum -c --strict -", 1, true), chrome_install)
                 assert.truthy(chrome_install:find(
-                    "python3 scripts/browser_extract_zip.py", verified, true),
+                    '"$PREFIX/bin/lua" -E scripts/browser_extract_zip.lua', verified, true),
                     chrome_install)
                 -- Keep Chrome sandboxed in both jobs; qualify the host
                 -- restriction and record the launch proof in its own step.
@@ -6283,8 +6283,8 @@ printf '%s\n' "${schedule[@]}"
                 'test -z "${WASI_SDK_PATH:-}"',
                 'test -z "${BINARYEN_ROOT:-}"',
                 'test -z "${WASM_OPT:-}"',
-                'TITAN_PACK_TEST_PREFIX="$PREFIX" python3 -B -m unittest discover',
-                "browser_semantic_pack_test.py -v",
+                'TITAN_PACK_TEST_PREFIX="$PREFIX" "$PREFIX/bin/busted" -o gtest -v',
+                "spec/browser_semantic_pack_spec.lua",
             }) do
                 assert.equal(1, count_literal(pack_gate, contract), contract)
             end
@@ -6570,10 +6570,6 @@ printf '%s\n' "${schedule[@]}"
             assert.falsy(net_build:find("if:", 1, true), net_build)
             assert.truthy(net_build:find(
                 'lua -E spec/browser/build-net.lua "$TITAN_NET_OUTPUT"', 1, true))
-            local net_python = named_step(playwright_job,
-                "Verify Python for Chromium HTTPS trust")
-            assert.truthy(net_python:find("if: matrix.engine == 'chromium'", 1, true))
-            assert.truthy(net_python:find("run: python3 --version", 1, true))
             local net_gate = named_step(playwright_job,
                 "Run live HTTP, HTTPS, and WebSocket clients on each managed engine")
             assert.falsy(net_gate:find("if:", 1, true), net_gate)
@@ -6856,7 +6852,7 @@ printf '%s\n' "${schedule[@]}"
                 end
                 assert.equal(platform_id == "macos" and 6 or 2, dependency_key_count, suite)
                 local rocks_cache = named_step(suite, "Restore standalone-prefix LuaRocks dependencies")
-                assert_ordered(rocks_cache, "-rocks-layout-", "hashFiles(", "'titan-0.6.5-1.rockspec'")
+                assert_ordered(rocks_cache, "-rocks-layout-", "hashFiles(", "'titan-0.6.6-1.rockspec'")
                 if platform_id == "macos" then
                     local core_cache = named_step(suite, "Restore the Lua SDK and libbacktrace build")
                     assert_ordered(core_cache, ".lua/bin/lua\n", ".lua/bin/luac\n",

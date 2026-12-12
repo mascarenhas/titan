@@ -81,8 +81,10 @@ const mininteger: integer
 Titan keeps `integer` and `float` statically distinct. Integer arguments coerce
 implicitly to `float` parameters, and functions such as `abs`, `ceil`, `floor`,
 `fmod`, `max`, `min`, and `modf` always return `float` rather than switching
-dynamically between integer and float. To test or convert a dynamic `value`,
-use Titan's `is integer` / `as integer` operators (there is no `math.type`).
+dynamically between integer and float; `imin` and `imax` provide the exact
+64-bit `integer` counterparts to `min` and `max`. To test or convert a dynamic
+`value`, use Titan's `is integer` / `as integer` operators (there is no
+`math.type`).
 
 ## Trigonometry and exponentials
 
@@ -124,6 +126,8 @@ function frexp(number: float): (float, integer)
 function ldexp(mantissa: float, exponent: integer): float
 function min(first: float, ...: float): float
 function max(first: float, ...: float): float
+function imin(first: integer, ...: integer): integer
+function imax(first: integer, ...: integer): integer
 ```
 
 - `abs`, `ceil`, and `floor` return floats and therefore stay total even for
@@ -140,6 +144,10 @@ function max(first: float, ...: float): float
 - `min` and `max` accept one or more float operands (without invoking `<`
   metamethods). `max` replaces its result only when `current < candidate`, and
   `min` replaces its result only when `candidate < current`.
+- `imin` and `imax` accept one or more 64-bit signed `integer` operands and
+  return the exact `integer` minimum or maximum using signed `<` without float
+  conversion (preserving precision beyond `2^53` and handling `mininteger` /
+  `maxinteger` cleanly).
 
 ## Unsigned integer comparison
 

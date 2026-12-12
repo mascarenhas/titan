@@ -440,7 +440,15 @@ function Url:host_header(): string
   return self.authority
 end
 
+local function format_url_error(failure: Error): string
+  if string.find(failure.message, "URL parse error", 1, true) == 1 then
+    return failure.message
+  end
+  return "url.Error [" .. failure.kind .. "] at byte " .. failure.position .. ": " .. failure.message
+end
+
 do
+  string.convertible(Error { position = 0, kind = "", message = "" }, format_url_error)
   http_url_pattern = url_pattern()
   request_scheme_pattern = scheme_pattern()
   request_authority_pattern = authority_pattern()

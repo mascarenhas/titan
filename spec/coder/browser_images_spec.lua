@@ -192,6 +192,7 @@ describe("browser image profile and SDK readiness", function()
     -- default export naming the instantiate function the loader receives.
     local FACTORY = "export function createTrace(views) { return views; }\n" ..
         "export function createWasiImports(bridge) { return bridge; }\n" ..
+        "export function compileBundle(options, image) { return {options, image}; }\n" ..
         "const here = import.meta.url;\n" ..
         "async function instantiate(owner) { return owner; }\n" ..
         "export default instantiate;\n"
@@ -237,36 +238,34 @@ describe("browser image profile and SDK readiness", function()
         return found
     end
 
-    it("embeds the SDK factory and loader and exposes only the persistent image creator", function()
+    it("embeds the SDK factory and loader and exposes only create and compile", function()
         local embedded = assert(browserlink.embed(FACTORY, LOADER, "app.wasm", IDENTITY))
-        -- The named seams stay private declarations; only `create` is exported.
+        -- The named seams stay private declarations; only `compile` and default `create` are exported.
         assert.truthy(embedded:find("^function createTrace%(views%)"), embedded)
         assert.truthy(embedded:find("\nfunction createWasiImports(bridge)", 1, true), embedded)
+        assert.truthy(embedded:find("\nfunction compileBundle(options, image)", 1, true), embedded)
         assert.truthy(embedded:find("\nconst here = import.meta.url;\n", 1, true), embedded)
         assert.truthy(embedded:find("\nasync function instantiate(owner)", 1, true), embedded)
-        assert.is_nil(embedded:find("export function", 1, true))
+        assert.is_nil(embedded:find("export function createTrace", 1, true))
+        assert.is_nil(embedded:find("export function compileBundle", 1, true))
         assert.is_nil(embedded:find("export default instantiate", 1, true))
         assert.truthy(embedded:find("\nconst titanCreate = (() => {\nfunction create(factory, options, image)",
             1, true), embedded)
         assert.truthy(embedded:find("\nreturn create;\n})();\n", 1, true), embedded)
+        assert.truthy(embedded:find("\nexport function compile(options = {}) {\n", 1, true), embedded)
         assert.truthy(embedded:find("\nexport default function create(options = {}) {\n", 1, true), embedded)
         assert.truthy(embedded:find("options.locateFile ?? (name => name.endsWith('.wasm.trace') ?", 1, true),
             embedded)
         -- Both resources stay visible to bundlers as `new URL` literals.
         assert.truthy(embedded:find('new URL("app.wasm.trace", import.meta.url).href', 1, true), embedded)
         assert.truthy(embedded:find('new URL("app.wasm", import.meta.url).href', 1, true), embedded)
-        -- A hierarchical module URL keeps its directory; an opaque one with a
-        -- caller locateFile binds an empty directory instead of throwing.
-        assert.truthy(embedded:find("  const directory = options.locateFile != null && " ..
-            "!URL.canParse('.', import.meta.url) ? '' :\n    new URL('.', import.meta.url).href;\n", 1, true),
-            embedded)
         assert.truthy(embedded:find('return titanCreate(instantiate, {...options, locateFile}, {identity: "' ..
             IDENTITY .. '", wasm: "app.wasm", directory});', 1, true), embedded)
         local _, exports = embedded:gsub("export ", "")
-        assert.equal(1, exports)
+        assert.equal(2, exports)
     end)
 
-    it("binds an empty directory only for an opaque module URL with a caller locateFile", function()
+    it("binds an empty directory for an opaque module URL with a caller locateFile or cached pair", function()
         local info, why = toolchain.require({ node = true }); if not info then pending(why) return end
         local module = assert(browserlink.embed(FACTORY, LOADER, "app.wasm", IDENTITY))
         local directory = temporary.name(); assert(os.remove(directory)); files.mkdir(directory)
@@ -278,15 +277,19 @@ import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 const file = pathToFileURL(process.argv[1]);
 const locateFile = (name, directory) => `memory:${directory}${name}`;
-const hierarchical = (await import(file.href)).default;
-assert.equal(hierarchical().image.directory, new URL('.', file).href);
-assert.equal(hierarchical({locateFile}).image.directory, new URL('.', file).href);
+const mod = await import(file.href);
+assert.equal(mod.default().image.directory, new URL('.', file).href);
+assert.equal(mod.default({locateFile}).image.directory, new URL('.', file).href);
+assert.equal(mod.compile({locateFile}).image.directory, new URL('.', file).href);
 const source = await readFile(file, 'utf8');
-const opaque = (await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'))).default;
-const located = opaque({locateFile});
+const opaqueMod = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+const located = opaqueMod.default({locateFile});
 assert.equal(located.image.directory, '');
 assert.equal(located.options.locateFile('app.wasm', located.image.directory), 'memory:app.wasm');
-assert.throws(() => opaque(), TypeError);
+const cached = opaqueMod.default({wasmModule: 'fake', traceBytes: null});
+assert.equal(cached.image.directory, '');
+assert.throws(() => opaqueMod.default(), TypeError);
+assert.throws(() => opaqueMod.compile(), TypeError);
 ]], filename })
         files.remove(directory)
         assert.is_true(result.ok, result.output or result.diagnostic)
@@ -1577,15 +1580,16 @@ describe("real browser test image", function()
             if item.module == "env" and item.name == "page_value" then imported = true end
         end
         assert.is_true(imported, "the declared host import is missing from the image")
-        -- The module is the SDK's static factory, the loader and `create`: it
-        -- loads no other module and exports only the creator.
+        -- The module is the SDK's static factory, the loader, `compile` and `create`:
+        -- it loads no other module and exports only `compile` and default `create`.
         local module = read(workspace .. "/out/checked.mjs")
         assert.is_nil(module:find("import(", 1, true))
         assert.is_nil(module:find("require(", 1, true))
         assert.is_nil(module:find("\n%s*import%s"))
         assert.is_nil(module:find("^%s*import%s"))
         local _, exports = module:gsub("\n%s*export%s", "")
-        assert.equal(1, exports)
+        assert.equal(2, exports)
+        assert.truthy(module:find("\nexport function compile(options = {}) {\n", 1, true))
         assert.truthy(module:find("\nexport default function create(options = {}) {\n", 1, true))
     end)
 
@@ -1661,6 +1665,58 @@ describe("real browser test image", function()
                 "image_main.mjs", "explicit-program.mjs"))
             assert.is_true(result.ok, result.output or result.diagnostic)
         end
+        -- Public default (without runner-forced requireTrace) degrades cleanly when
+        -- compile({ trace: false }) returns traceBytes: null and never invokes locateFile.
+        local degraded_fixture = workspace .. "/out/degraded-default.mjs"
+        files.write(degraded_fixture, [[
+export async function run(context) {
+  const { create, compile, locateFile } = await context.image(context.args[0]);
+  const calls = [];
+  const bundle = await compile({
+    trace: false,
+    locateFile: (name, dir) => { calls.push(name); return locateFile(name, dir); },
+  });
+  context.assert(calls.length === 1 && calls[0].endsWith('.wasm'), 'compile(trace:false) calls: ' + calls.join(','));
+  context.assert(bundle.traceBytes === null, 'expected traceBytes: null');
+  let located = 0;
+  const instance = create({
+    ...bundle,
+    locateFile: () => { located++; throw new Error('must not locate'); },
+  });
+  try {
+    const res = await instance.run([]);
+    context.assert(res.kind === 'returned' && res.status === 0, `unexpected result: ${res.kind}/${res.status}`);
+    context.assert(instance.trace.state === 'degraded', `expected degraded trace, got ${instance.trace.state}`);
+    context.assert(located === 0, `locateFile was called ${located} times`);
+  } finally {
+    await instance.dispose();
+  }
+}
+]])
+        for _, engine in ipairs({ "node", "chromium" }) do
+            result = run(toolchain.runner(info, "--engine", engine, "--allow-degraded-trace",
+                "--chrome", info.chrome.path, "--grace", "0", "--js-test", degraded_fixture, "--",
+                "image_main.mjs"))
+            assert.is_true(result.ok, result.output or result.diagnostic)
+        end
+        -- Direct unwrapped import (no runner wrapper at all) confirms default requireTrace is false.
+        local direct = run({ info.node.path, "--input-type=module", "-e", [[
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+const bundle = await mod.compile({ trace: false });
+if (!(bundle.wasmModule instanceof WebAssembly.Module) || bundle.traceBytes !== null) throw new Error("bad bundle");
+let located = 0;
+const inst = mod.default({ ...bundle, locateFile: () => { located++; throw new Error("forbid"); } });
+try {
+  const res = await inst.run([]);
+  if (res.kind !== "returned" || res.status !== 0) throw new Error("bad run: " + JSON.stringify(res));
+  if (inst.trace.state !== "degraded") throw new Error("bad trace: " + JSON.stringify(inst.trace));
+  if (located !== 0) throw new Error("located=" + located);
+} finally {
+  await inst.dispose();
+}
+]], workspace .. "/out/image_main.mjs" })
+        assert.is_true(direct.ok, direct.output or direct.diagnostic)
     end)
 
     -- The payloads are external on Wasm. Their private names meet neither the

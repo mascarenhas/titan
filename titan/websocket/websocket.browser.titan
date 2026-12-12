@@ -6,3 +6,7 @@ local async = import "async"
 local browser = import "browser"
 local timer = import "timer"
 local url = import "url"
+
+do
+  register_error_tostring()
+end

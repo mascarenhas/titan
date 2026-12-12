@@ -84,7 +84,7 @@ function build_arrays(): ({integer}, {float}, {integer})
 end
 ```
 
-Without a target type, Titan infers a mutable Array from its elements; an empty `{}` with no context defaults to `{integer}`. Expressions evaluate left-to-right, once each. Only the final position is an open consumer—expanding multiple returns, flexible returns, `...`, and spread expressions ([Functions, Arguments, and Results](functions.md)).
+Without a target type, Titan infers a mutable Array from its elements; an empty `{}` with no context defaults to `{integer}`, except as the right operand of `or` beside an optional Array or Map (`x or {}` where `x` has type `{T}?`, `(const { T })?`, `(const? { T })?`, or `{K: V}?` outside a `boolean` context), where `{}` adopts the unwrapped container type from the left operand. Expressions evaluate left-to-right, once each. Only the final position is an open consumer—expanding multiple returns, flexible returns, `...`, and spread expressions ([Functions, Arguments, and Results](functions.md)).
 
 Every value produced in a positional constructor advances the index by one, including `nil` when the element type accepts it (such as `{value}`):
 

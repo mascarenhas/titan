@@ -99,7 +99,7 @@ p:flag('--no-uv-bootstrap',
 p:flag('--no-line-directives',
     'Omit source #line directives from generated C.')
 p:option('-u --lua', 'Path to Lua source tree (source checkouts only; installed compilers use their matching Lua SDK).')
-p:option('-t --tree', 'Semicolon-separated authored source roots (default: current directory), searched before installed sources.')
+p:option('-t --tree', 'Authored source root(s), repeatable and/or semicolon-separated (default: current directory), searched before installed sources.'):count('*')
 p:option('-T --target', 'Compilation target (default: TITAN_TARGET or the host OS).')
 p:option('-o --output', 'Folder for generated files, preserving the source hierarchy (created if needed).')
 p:option('-l --link', 'Library linked into the final executable or provider; repeatable, comma lists allowed, order kept.'):count('*'):action(native_switch('library'))
@@ -122,6 +122,9 @@ p:option('--lint-allow', 'With --lint, turn a rule off; repeatable, applied left
 p:option('--lint-deny', 'With --lint, turn on a rule and make its diagnostics fail the run; --lint-deny=warnings or =hints fails every enabled rule of that severity; repeatable, applied left to right.'):count('*'):action(lint_directive('deny'))
 p:option('--lint-format', 'With --lint, diagnostic output: human (default) or json.')
 local args = p:parse()
+if type(args.tree) == "table" then
+    args.tree = #args.tree > 0 and table.concat(args.tree, ";") or nil
+end
 
 local resolver_context
 -- The CLI's progress reporter (issue #322); nil in quiet mode and for every
@@ -776,7 +779,7 @@ end
 local builds_program = main_module ~= nil or
     (args.test and not args.compile_only)
 if args.exe and not builds_program then
-    exit("--exe is only valid when compiling a standalone or test executable")
+    exit(driver.describe_exe_mismatch(requested_modules, driver.imported))
 end
 if builds_program and exports.any then
     exit("--export-lib and --export-framework describe a provider; module '" ..

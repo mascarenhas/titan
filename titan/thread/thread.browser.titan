@@ -175,7 +175,15 @@ local function format_thread_stderr(err: value, trace: string): string
   return text
 end
 
+local function format_thread_error(failure: Error): string
+  if failure.error == failure then
+    return "thread.Error: <cyclic error>"
+  end
+  return "thread.Error: " .. render_error_text(failure.error)
+end
+
 do
+  string.convertible(Error { error = nil, traceback = "" }, format_thread_error)
   init_wire_image_tag()
   init_thread_cap_key()
   register_thread_bootstrap()

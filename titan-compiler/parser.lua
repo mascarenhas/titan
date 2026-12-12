@@ -1294,6 +1294,7 @@ local grammar_source = [[
                    ((ELSE block^Statement)? -> opt) P END^EndIf) -> ifstat
                 / &CASE casestat^ExpCase / &FOR forstat^DeclFor
                 / &IN publishstat^ExpScope
+                / &(LOCAL FUNCTION) %{LocalFunctionInBlock}
                 / (P LOCAL? CONST decllist^DeclLocal ASSIGN^AssignLocal
                    explist^ExpLocal) -> constlocalvardecl
                 / (P LOCAL decllist^DeclLocal
@@ -1430,6 +1431,7 @@ local grammar_source = [[
                    ((ELSE fblock^Statement)? -> opt) P END^EndIf) -> ifstat
                 / &(FOR NAME (COMMA / IN)) %{ForeignForIn} / &FOR fforstat^DeclFor
                 / &IN adoptstat^ExpScope
+                / &(LOCAL FUNCTION) %{ForeignLocalFunctionInBlock}
                 / (P LOCAL? CONST fdecllist^DeclLocal ASSIGN^AssignLocal
                    fexplist^ExpLocal) -> constlocalvardecl
                 / (P LOCAL fdecllist^DeclLocal

@@ -2592,7 +2592,7 @@ path with `.mjs` appended. The details are in the browser-target chapter:
     [--coverage-format <format>]... [--coverage-output <dir>] \
     [--coverage-gcovr <cmd>]] \
   [--no-uv-bootstrap] [--no-line-directives] [-u|--lua <luasrc>] \
-  [-t|--tree <srcroot>] [-T|--target <label>] [-o|--output <dir>] \
+  [-t|--tree <srcroot>]... [-T|--target <label>] [-o|--output <dir>] \
   [-I|--include-dir <dir>]... [-D|--define <def>]... [--cflag <arg>]... \
   [-L|--library-dir <dir>]... [-l|--link <libs>]... [--ldflag <arg>]... \
   [--export-lib <name>]... [--export-framework <name>]... \
@@ -2605,7 +2605,9 @@ module names, `--test-dir` discovery directories, or `-c --c-source` files; see
 [Command-line options](../language/toolchain.md#command-line-options) and
 [`titanc` flags](#titanc-flags) for every option and constraint. `--print-root`
 prints the installation root and exits ([above](#module-names-and-the-search-paths)).
-`--tree` overrides `driver.TITAN_SOURCE_PATH`. `-T`/`--target` (also
+Repeatable `-t`/`--tree` overrides `driver.TITAN_SOURCE_PATH` (all occurrences
+are joined with `;` in command-line order, leaving `nil` when absent, and shared
+by both compilation and `--lint`). `-T`/`--target` (also
 `--target=<label>`), or `TITAN_TARGET` when the option is absent, selects the
 [source-selection target](target-source-selection.md#the-titanc-option); `-t`
 remains `--tree`. In source-checkout mode, `--lua`
@@ -2721,7 +2723,9 @@ and its sibling `.wasm` ([Program and test
 images](browser-target.md#program-and-test-images)).
 It runs `build.run`, whose coordinator-side pre-dispatch
 [output preflight](build-coordinator.md#pre-dispatch-output-preflight)
-rejects output collisions and graph-dependent option errors (`--exe` or
+rejects output collisions and graph-dependent option errors (`--exe`—reporting
+the specific `main` signature mismatch, non-function `main`, or missing `main`
+without `--test` across both fresh ASTs and cached metadata—or
 `--no-uv-bootstrap` without a standalone or test executable, `--coverage` on
 library-only builds unless `-c` is given, multiple `main` roots, and library
 roots without a common prefix) before any worker starts; each worker checks
@@ -3139,8 +3143,23 @@ matchers rely on resolved declarations and types, never on spellings:
   field, and a `.titan` source importer or Lua code may assign an unmarked
   field of a `local record`.
 * `boolean-option-silent-truthiness-local` reads the implicit `truthiness`
-  cast in `_result_adjustment`; `ephemeral-interface-map-key` matches an
-  implicit `interface_wrapper` key cast on a Map keyed by an Interface.
+  cast in `_result_adjustment` and preserves `decl.isconst` (`const` vs
+  `local`) in both the message and suggested binding;
+  `tautological-boolean-test` inspects `Ast.ExpIs` targeting `boolean` or
+  `boolean?` whose written cast converts by Lua truthiness (excluding identity
+  `boolean is boolean` and `foreign bool is boolean`);
+  `falsy-ternary-branch` inspects unparenthesized `a and b or c` outside
+  boolean condition spines (`if`/`elseif`/`while`/`repeat ... until`/`not`)
+  after unwrapping the checker-injected Option on `and`'s RHS, firing whenever
+  `b` can statically be falsy (excluding definitely-truthy values, including
+  `x as value` for truthy `x`, parenthesized `(a and b) or c`, and
+  non-`nil`-literal `T?` for definitely-truthy `T` when the enclosing `or`
+  produces a non-optional definitely-truthy result, while still flagging
+  optional results, `boolean?`, literal `nil`/`nil as T?`, `boolean`,
+  `foreign bool`, `false`, `value`, C pointers, and unconstrained type
+  parameters);
+  `ephemeral-interface-map-key` matches an implicit `interface_wrapper` key
+  cast on a Map keyed by an Interface.
 * `catch-reraise-resets-trace` matches `raise` without a trace of the
   innermost active `StatTry._error_decl`; `extra-do-block-around-try` matches
   an owner block whose only statement is a non-defer `StatTry` with a `catch`

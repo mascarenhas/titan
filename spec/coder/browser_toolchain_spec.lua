@@ -892,38 +892,50 @@ print("source-fallback-ok")
 
     it("restores executable modes from a pinned ZIP", function()
         if posix_only() then return end
-        local python = compiler_io.new_sync():run({ "python3", "--version" })
-        if not python or not python.started or not python.ok then
-            pending("python3 is required for the archive fixture")
-            return
-        end
+        local archive_util = dofile(repository .. "/scripts/archive_util.lua")
+        local lua_bin = paths.join(require("spec.support.installed_prefix").active(), "bin/lua")
         local root = temporary.name()
         assert(os.remove(root))
         files.mkdir(root)
         prefixes = prefixes or {}
         prefixes[#prefixes + 1] = root
         local archive = root .. "/artifact.zip"
-        local builder = root .. "/build.py"
-        files.write(builder, [[
-import zipfile
-archive = zipfile.ZipFile(sys.argv[1], "w")
-info = zipfile.ZipInfo("chrome-headless-shell-linux64/chrome-headless-shell")
-info.external_attr = (0o755 << 16)
-archive.writestr(info, "#!/bin/sh\nexit 0\n")
-readme = zipfile.ZipInfo("chrome-headless-shell-linux64/README")
-readme.external_attr = (0o644 << 16)
-archive.writestr(readme, "readme\n")
-archive.close()
-]])
-        assert.is_true(compiler_io.new_sync():run({ "python3", "-c",
-            "import sys; sys.argv = ['build', " .. string.format("%q", archive) .. "]; " ..
-            "exec(open(" .. string.format("%q", builder) .. ").read())" }).ok)
+        local shell_body = "#!/bin/sh\nexit 0\n"
+        local readme_body = string.rep("readme compressed line\n", 128)
+        local zip_bytes = archive_util.write_stored_zip({
+            {
+                name = "chrome-headless-shell-linux64/chrome-headless-shell",
+                data = shell_body,
+                method = 8,
+                comp_data = archive_util.deflate_via_gzip(shell_body, root),
+                external_attr = (tonumber("100755", 8) << 16),
+            },
+            {
+                name = "chrome-headless-shell-linux64/README",
+                data = readme_body,
+                method = 8,
+                comp_data = archive_util.deflate_via_gzip(readme_body, root),
+                external_attr = (tonumber("100644", 8) << 16),
+            },
+        })
+        files.write(archive, zip_bytes)
         local destination = root .. "/extracted"
-        local result = compiler_io.new_sync():run({ "python3",
-            repository .. "/scripts/browser_extract_zip.py", archive, destination })
+        local result = compiler_io.new_sync():run({ lua_bin, "-E",
+            repository .. "/scripts/browser_extract_zip.lua", archive, destination })
         assert.is_true(result.started and result.ok, result.output or result.diagnostic)
         local binary = destination .. "/chrome-headless-shell-linux64/chrome-headless-shell"
         local executable = compiler_io.new_sync():run({ "test", "-x", binary })
         assert.is_true(executable.ok, "the extracted shell must be executable")
+        assert.equal(shell_body, read(binary))
+        assert.equal(readme_body, read(destination .. "/chrome-headless-shell-linux64/README"))
+
+        local bad_archive = root .. "/escape.zip"
+        files.write(bad_archive, archive_util.write_stored_zip({
+            { name = "../outside.txt", data = "escape\n" },
+        }))
+        local bad = compiler_io.new_sync():run({ lua_bin, "-E",
+            repository .. "/scripts/browser_extract_zip.lua", bad_archive, destination })
+        assert.is_false(bad.ok)
+        assert.truthy((bad.output or ""):find("escapes destination", 1, true), bad.output)
     end)
 end)

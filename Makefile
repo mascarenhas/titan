@@ -40,7 +40,7 @@ ifeq ($(origin PREFIX),undefined)
   _TITAN_PATH_PREFIX := $(shell sh $(call make_shell_quote,$(dir $(lastword $(MAKEFILE_LIST)))scripts/detect_lua_prefix.sh) 2>/dev/null)
   PREFIX := $(if $(filter validation,$(TITAN_BUILD_PROFILE)),$(CURDIR)/.lua-validation,$(if $(strip $(_TITAN_PATH_PREFIX)),$(_TITAN_PATH_PREFIX),/usr/local))
 endif
-# The offline pack delegates path normalization to Python, including spaces.
+# The offline pack delegates path normalization to Lua, including spaces.
 BROWSER_PACK_PREFIX := $(PREFIX)
 override PREFIX := $(abspath $(PREFIX))
 
@@ -516,7 +516,7 @@ TITAN_STDLIB_DIAGNOSTIC_SNAPSHOT ?=
 # Installed library paths use the release's derived major/minor component so
 # patch releases share one provider namespace.
 TITAN_ABI_VERSION          := 2
-TITAN_VERSION              := 0.6.5
+TITAN_VERSION              := 0.6.6
 TITAN_VERSION_COMPONENTS   := $(subst ., ,$(TITAN_VERSION))
 TITAN_LIBRARY_VERSION      := $(word 1,$(TITAN_VERSION_COMPONENTS)).$(word 2,$(TITAN_VERSION_COMPONENTS))
 TITAN_LIBRARY_VERSION_SUFFIX := _$(subst .,_,$(TITAN_LIBRARY_VERSION))

@@ -50,5 +50,6 @@ function AcceptOptions.new(subprotocols: ({string})?,
 end
 
 do
+  register_error_tostring()
   gc.ephemeron(openings as {value: value})
 end
