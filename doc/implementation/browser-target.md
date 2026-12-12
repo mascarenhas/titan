@@ -2605,8 +2605,10 @@ plus optional `profile`, `link_extra_flags`, `before_commit`, `after_publish`,
    opaque URL (`URL.canParse('.', import.meta.url)` is false: `blob:` and
    `data:` modules, which the playground builds from verified bytes) binds `''`
    when the caller supplies `locateFile` or when `create` receives both
-   `wasmModule` and `traceBytes`; without either, an opaque module still fails
-   synchronously, since neither default URL can resolve. Factory, loader,
+   `wasmModule` and `traceBytes` for the main `.wasm`/`.wasm.trace` assets
+   (linked storage/SQLite companions still require `locateFile`); without
+   either, an opaque module still fails synchronously, since neither default
+   URL can resolve. Factory, loader,
    storage, and process asset digests participate in image and certificate
    identity.
    Then run `before_commit` (which invalidates the link record);

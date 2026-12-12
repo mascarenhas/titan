@@ -151,7 +151,7 @@ cp out/hello.wasm out/hello.wasm.trace site-assets/assets/
 </html>
 ```
 
-`directory` is the URL of the folder holding the `.mjs`. A module evaluated from an opaque URL, such as a `blob:` or `data:` URL that a page builds from fetched bytes, has no folder: there `create` (and `compile`) requires a `locateFile`, which then receives an empty `directory`, unless both `wasmModule` and `traceBytes` are already supplied to `create`.
+`directory` is the URL of the folder holding the `.mjs`. A module evaluated from an opaque URL, such as a `blob:` or `data:` URL that a page builds from fetched bytes, has no folder: there `create` (and `compile`) requires a `locateFile`, which then receives an empty `directory`, except that supplying both `wasmModule` and `traceBytes` to `create` avoids default URL resolution for the main `<stem>.wasm` and `<stem>.wasm.trace` assets (images that also link storage or SQLite companions still require `locateFile` to resolve those companions).
 
 ### Using a bundler
 
@@ -393,7 +393,7 @@ const second = create({ ...bundle, stdout: showB });
 | `stdin` | Function called per `os.stdin` read, returning a `Uint8Array`, `null`/`undefined`, or a Promise of one. |
 | `stdinKind`, `stdoutKind`, `stderrKind` | Optional declared stream kind strings reported by `os.InputStream:kind()` / `OutputStream:kind()`. |
 | `stdoutEnd`, `stderrEnd` | Optional hooks called when Titan finishes (`shutdown()`) `os.stdout` or `os.stderr`. |
-| `locateFile(name, directory)` | Custom URL resolver for `<stem>.wasm`, `<stem>.wasm.trace`, `<stem>.worker.mjs`, and `<stem>.sqlite3.wasm`; `directory` is the module's folder URL, or `""` for a module evaluated from an opaque (`blob:` or `data:`) URL (omittable on opaque URLs when both `wasmModule` and `traceBytes` are provided). |
+| `locateFile(name, directory)` | Custom URL resolver for `<stem>.wasm`, `<stem>.wasm.trace`, `<stem>.worker.mjs`, and `<stem>.sqlite3.wasm`; `directory` is the module's folder URL, or `""` for a module evaluated from an opaque (`blob:` or `data:`) URL (omittable on opaque URLs for the main `.wasm`/`.wasm.trace` assets when both `wasmModule` and `traceBytes` are provided; linked storage/SQLite companions still need resolution). |
 | `wasmModule` | Optional precompiled `WebAssembly.Module` (for example from `compile()`). Validated synchronously; skips fetching and compiling `<stem>.wasm` and never invokes `locateFile` for it. |
 | `traceBytes` | Optional preloaded trace bytes (`Uint8Array`, `ArrayBuffer`, or `null`). `undefined` fetches `<stem>.wasm.trace` as usual; `null` marks the trace unavailable without invoking `locateFile`; a `Uint8Array` or `ArrayBuffer` snapshots its exact byte range synchronously without detaching or aliasing caller memory. |
 | `requireTrace` | If `true` (default `false`), fail initialization if `<stem>.wasm.trace` cannot be loaded or mismatches. |
