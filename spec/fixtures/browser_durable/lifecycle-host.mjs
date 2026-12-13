@@ -7,14 +7,14 @@ export function failure(cause) {
 export async function start(url, mode = 'timer', options = {}, record = () => {}, created = () => {}) {
   const {default: create} = await import(url);
   const notes = [], failures = [];
-  let resolveReady, echo, trap, resolveRetained;
+  let resolveReady, echo, callback, resolveRetained;
   const ready = new Promise(resolve => { resolveReady = resolve; });
   const note = value => { notes.push(value); record(value); };
   const instance = create({traceBytes: null, ...options, stdout() {}, stderr() {},
     onEngineFailure(event) { failures.push(failure(event.cause)); note(`engine:${event.cause?.code}`); },
     bindings: {
       report(value) { note(value); if (value === 'ready') resolveReady(); },
-      publish(value) { if (typeof value === 'function') trap = value; else echo = value; },
+      publish(value) { if (typeof value === 'function') callback = value; else echo = value; },
       retained() {
         return {kind: 'retained', promise: new Promise(resolve => { resolveRetained = resolve; }),
           cancel() { note('retained-cancel'); }};
@@ -36,7 +36,7 @@ export async function start(url, mode = 'timer', options = {}, record = () => {}
     instance, notes, failures, running, beforeTrace,
     get echo() { return echo; },
     get outcome() { return outcome; },
-    trap() { if (!trap) throw new Error('fixture did not publish a sync callback'); return trap(); },
+    invokeSync() { if (!callback) throw new Error('fixture did not publish a sync callback'); return callback(); },
     settleRetained() { resolveRetained?.(null); },
     async afterLoss() {
       const check = async action => {
@@ -44,7 +44,8 @@ export async function start(url, mode = 'timer', options = {}, record = () => {}
       };
       const codes = [];
       for (const action of [() => instance.call(echo, 1n), () => instance.callTask(echo, [1n]),
-        () => instance.notify(echo, 1n), () => instance.drain()]) codes.push(await check(action));
+        () => instance.drain()]) codes.push(await check(action));
+      instance.notify(echo, 1n); // Fire-and-forget stays a silent drop during and after teardown.
       const disposal = instance.dispose();
       const stable = disposal === instance.dispose({force: true});
       const disposed = await check(() => disposal);

@@ -479,7 +479,7 @@ still allows cooperative cleanup and waits for retained host requests.
 
 After nonpersisted page unload, the instance is disposed. Its `trace` still
 reports the last trace-table status. `call`, `callTask`, and `drain` reject with
-`TITAN_BROWSER_DISPOSED`; `notify` throws it synchronously. Repeated `dispose()`
+`TITAN_BROWSER_DISPOSED`; `notify` silently drops notifications. Repeated `dispose()`
 calls return the same promise. It rejects with `TITAN_BROWSER_DISPOSED` if
 unload cut cleanup short or `TITAN_BROWSER_DISPOSED_DIRTY` if forced storage
 shutdown risked data loss. Intentional abandonment does not call

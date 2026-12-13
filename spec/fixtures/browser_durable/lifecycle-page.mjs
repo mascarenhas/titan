@@ -8,7 +8,8 @@ const cycleKey = `titan-lifecycle:${trial}`;
 const cycle = Number(sessionStorage.getItem(cycleKey) ?? 0);
 const nonce = Math.random();
 const errors = [], shown = [];
-let scenario, instance;
+let scenario, instance, refusal, callbackError;
+let notified = false;
 const observer = instrumentWindow();
 function record(value) {
   navigator.sendBeacon('/lifecycle-event', JSON.stringify({trial, cycle, value}));
@@ -17,6 +18,7 @@ addEventListener('unhandledrejection', event => {
   errors.push(failure(event.reason)); record(`unhandled:${event.reason?.code}`);
 });
 addEventListener('pageshow', event => shown.push(event.persisted));
+addEventListener('error', event => errors.push(failure(event.error ?? event.message)));
 // The negative control is a real host that suppresses later capture listeners.
 // It is intentionally not an option or a switch in the shipped loader.
 if (hook === 'suppressed') addEventListener('pagehide', event => {
@@ -62,10 +64,32 @@ if (mode === 'write') globalThis.Worker = class extends NativeWorker {
 const url = new URL(mode === 'coroutine' ? '../images/lifecycle-coroutine.mjs' : '../images/lifecycle.mjs', location.href).href;
 const options = mode === 'write' ? {vfs: {mounts: {'/data': {backend: 'opfs',
   directory: `titan-loss-${trial}-${cycle}`}}}} : {};
+function invokeSync() {
+  try { scenario.invokeSync(); }
+  catch (cause) { callbackError = cause.code ?? cause.message; }
+}
 const loaded = start(url, mode === 'coroutine' ? 'idle' : mode, options, value => {
   record(value);
   if (value === 'ready' && mode === 'write') pendingSync = true;
-}, value => { instance = value; }).then(value => { scenario = value; return true; });
+  if (value === 'invoke-callback') invokeSync();
+  if (value === 'remove') {
+    // Public disposal must still refuse synchronous callback reentry even
+    // though the immediately following browser-generated pagehide cannot.
+    if (mode !== 'in-drive') refusal = instance.dispose({force: true}).then(() => null, cause => cause.code);
+    frameElement.remove();
+  }
+}, value => { instance = value; }).then(value => {
+  scenario = value;
+  // Register after the loader hook: on a poisoned instance, notify before
+  // the hook runs must still report the original engine failure.
+  addEventListener('pagehide', event => {
+    if (event.isTrusted && !event.persisted) {
+      instance.notify(scenario.echo, 1n);
+      notified = true;
+    }
+  });
+  return true;
+});
 loaded.catch(cause => { errors.push(failure(cause)); record(`start:${cause.code ?? cause.message}`); });
 
 globalThis.titanLifecycle = {
@@ -89,11 +113,22 @@ globalThis.titanLifecycle = {
   },
   async trap() {
     await loaded;
-    try { scenario.trap(); } catch (cause) { record(`trap:${cause.code}`); }
+    try { scenario.invokeSync(); } catch (cause) { record(`trap:${cause.code}`); }
     await scenario.running;
     return {outcome: scenario.outcome, failures: scenario.failures, errors: [...errors]};
   },
-  async afterLoss() { await loaded; return {...await scenario.afterLoss(), errors: [...errors]}; },
+  async removeFromStack() {
+    if (mode === 'parked-callback') invokeSync();
+    else {
+      try { await this.ping(); }
+      catch (cause) { if (cause.code !== 'TITAN_BROWSER_DISPOSED') throw cause; }
+    }
+    return {refusal: await refusal, callbackError};
+  },
+  async afterLoss() {
+    await loaded;
+    return {...await scenario.afterLoss(), notified, errors: [...errors], instrumentation: observer.snapshot()};
+  },
   async beginDispose() {
     await loaded;
     // Retain a scheduled wake without delivering it: the unload hook must not

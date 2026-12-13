@@ -409,7 +409,8 @@ async function lifecycleControls(t, browser) {
       await t.test(`removed iframe: ${mode} has defined post-loss admission and trace`, async () => {
         const {before, synthetic, after, errors} = await lifecycleCall(page, 'frame', mode);
         assert.equal(synthetic, 42, 'an untrusted pagehide affected the instance');
-        assert.deepEqual(after.codes, Array(4).fill('TITAN_BROWSER_DISPOSED'));
+        assert.deepEqual(after.codes, Array(3).fill('TITAN_BROWSER_DISPOSED'));
+        assert.equal(after.notified, true, 'a pagehide notify interrupted its host handler');
         assert.equal(after.stable, true);
         assert.deepEqual(after.trace, before.trace, 'abandonment changed the last trace metadata');
         assert.deepEqual(after.failures, [], 'page loss reported an engine failure');
@@ -424,9 +425,38 @@ async function lifecycleControls(t, browser) {
         }
       });
     }
+    for (const mode of ['in-drive', 'parked-callback', 'nested-callback']) {
+      await t.test(`iframe removed with Wasm on the stack: ${mode}`, async () => {
+        const {before, stack, after, errors} = await lifecycleCall(page, 'frame', mode);
+        const parked = mode === 'parked-callback';
+        if (mode !== 'in-drive') assert.equal(stack.refusal, 'TITAN_BROWSER_REENTRY');
+        assert.equal(stack.callbackError, mode === 'nested-callback' ? 'TITAN_BROWSER_DISPOSED' : undefined);
+        assert.equal(after.notes.includes('cleanup'), parked, 'only a parked drive gets a cooperative turn');
+        assert.equal(after.disposal, parked ? null : 'TITAN_BROWSER_DISPOSED');
+        assert.equal(after.outcome.code, 'TITAN_BROWSER_DISPOSED');
+        assert.equal(after.stable, true);
+        assert.equal(after.notified, true);
+        assert.deepEqual(after.codes, Array(3).fill('TITAN_BROWSER_DISPOSED'));
+        assert.deepEqual(after.trace, before.trace);
+        assert.equal(after.instrumentation.closed, after.instrumentation.created * 2);
+        assert.deepEqual(after.failures, []);
+        assert.deepEqual(after.errors, []);
+        assert.deepEqual(errors, []);
+      });
+    }
+    await t.test('pagehide after poison cancels a retained source before host disposal', async () => {
+      const {removed, after, errors} = await lifecycleCall(page, 'frame', 'retained', true);
+      assert.equal(removed.notes.filter(value => value === 'retained-cancel').length, 1);
+      assert.equal(after.outcome.code, 'TITAN_BROWSER_TRAP');
+      assert.equal(after.failures.length, 1);
+      assert.equal(after.notified, true);
+      assert.deepEqual(after.errors, []);
+      assert.deepEqual(errors, []);
+    });
     await t.test('three live iframe owners retire independently', async () => {
       for (const {after, errors} of await lifecycleCall(page, 'multiple')) {
-        assert.deepEqual(after.codes, Array(4).fill('TITAN_BROWSER_DISPOSED'));
+        assert.deepEqual(after.codes, Array(3).fill('TITAN_BROWSER_DISPOSED'));
+        assert.equal(after.notified, true, 'a pagehide notify interrupted its host handler');
         assert.equal(after.disposal, 'TITAN_BROWSER_DISPOSED');
         assert.equal(after.stable, true);
         assert.deepEqual(after.failures, []);

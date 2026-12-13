@@ -2380,8 +2380,7 @@ class BrowserOwner {
   }
 
   notify(value, args) {
-    if (this.unloading) throw this.abandoned || failure('DISPOSED', 'browser instance is disposed');
-    if (this.closing) return;
+    if (this.unloading || this.closing) return;
     if (this.terminal) throw this.terminal;
     if (this.exited) throw this.exitedError();
     if (this.state === 'created' || this.state === 'failed') throw failure('STATE', stateMessage);
@@ -4743,12 +4742,16 @@ class BrowserOwner {
     return Object.freeze({state: trace?.state ?? 'created', reason: trace?.reason ?? null});
   }
 
+  detachPageHide() {
+    if (!this.pageHide) return;
+    removePageHide(this.pageHide);
+    pageHideListeners.unregister(this.pageHide);
+    this.pageHide = undefined;
+  }
+
+  // Poison stops scheduling, but the Window must still be able to cancel
+  // external host sources if the embedder never calls dispose.
   detachTurns() {
-    if (this.pageHide) {
-      removePageHide(this.pageHide);
-      pageHideListeners.unregister(this.pageHide);
-      this.pageHide = undefined;
-    }
     this.turnCell.target = undefined;
     this.turnScheduled = false;
     if (this.turnChannel) {
@@ -4761,11 +4764,14 @@ class BrowserOwner {
 
   unload() {
     this.unloading = true;
+    this.detachPageHide();
     this.detachTurns();
     const pending = this.disposed;
     // Also escalates an earlier graceful dispose. Its queued macrotask can
     // no longer fire, so signal the gate independently of the promise latch.
-    observe(this.dispose({force: true}));
+    // Removing an iframe can dispatch pagehide inside its own synchronous
+    // callback. This is mandatory teardown, not public application reentry.
+    observe(this.beginDisposal(true));
     const drive = this.drive;
     if (drive?.gate) {
       drive.disposalSignalled = true;
@@ -4786,7 +4792,7 @@ class BrowserOwner {
     this.retainOwnerWork = false;
     this.cancelRequests();
     for (const request of this.requests) this.retireRequest(request, true);
-    this.rejectDisposal(this.storage?.lost ?
+    this.rejectDisposal?.(this.storage?.lost ?
       failure('DISPOSED_DIRTY', 'browser storage worker stopped before it persisted every change') : error);
     this.out.takeDrain();
     this.err.takeDrain();
@@ -4803,9 +4809,13 @@ class BrowserOwner {
     if (this.syncCallbackDepth > 0) {
       return Promise.reject(failure('REENTRY', 'cannot dispose browser instance inside a synchronous callback'));
     }
+    return this.beginDisposal(options.force);
+  }
+
+  beginDisposal(force) {
     // A forced disposal stops the storage worker now, even under a running
     // statement or an earlier disposal waiting for one.
-    if (options.force) {
+    if (force) {
       this.storage?.terminate();
       this.processes?.terminateAll();
       this.threads?.terminateAll();
@@ -4962,6 +4972,7 @@ function releaseOwner(owner) {
   owner.batch = [];
   owner.openTasks.clear();
   owner.drive = owner.driver = owner.delivering = undefined;
+  owner.detachPageHide();
   owner.detachTurns();
   owner.slots.clear();
   owner.states.clear();

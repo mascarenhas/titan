@@ -4021,8 +4021,9 @@ Only the Window that created the instance can trigger this path. The capture
 listener requires a trusted `pagehide` with `persisted === false` and the
 creating Window as `currentTarget`. The target can be its document rather
 than the Window itself. The listener holds the owner weakly, survives
-persisted events, and is removed on retirement, abandonment, or poison. Node
-and Workers install no such listener. A `beforeunload` handler would also
+persisted events, and is removed on unload or owner retirement. Poison stops
+turn delivery but keeps this listener so unload can still cancel host sources
+on external targets. Node and Workers install no such listener. A `beforeunload` handler would also
 destroy instances on cancelled navigations and before back/forward cache
 restoration.
 
@@ -4038,6 +4039,9 @@ drive takes precedence over an existing disposal promise.
 | Initializing, no usable module | Stop startup work and abandon; do not wait for a fetch or worker reply. |
 | Ready or idle, nothing parked | Tear down host work and run `close` on the intact state without starting a shutdown drive. |
 | Active, parked on a drive gate | Clear the gate and resolve it once with `DISPOSING`. Abandon on any further park. |
+| Wasm on the stack: the drive calls a host function that removes its iframe | No gate is parked. Abandon without starting another guest entry. |
+| Wasm on the stack: a synchronous callback removes its iframe while the drive is parked | Start forced teardown internally. Signal `DISPOSING` once; the drive resumes only after the callback returns. |
+| Wasm on the stack: a synchronous callback nested in the drive's host call removes its iframe | No gate is parked. Start forced teardown internally and abandon; the interrupted callback and drive see `DISPOSED`. |
 | Active, no parked drive and unable to finish without another host event | Abandon rather than wait for delivery or start a new drive. |
 | Idle, parked coroutine contexts and a registered driver | Abandon immediately; do not enter the driver's shutdown callable. |
 | Idle, parked coroutine contexts without a driver | Abandon immediately; reject the coroutine gates even though there is no drive gate. |
@@ -4045,8 +4049,14 @@ drive takes precedence over an existing disposal promise.
 | Disposing, awaiting retained requests | Abandon and detach local request records without waiting for host settlement. |
 | Disposing, awaiting `close` or thread, storage, or process retirement | Abandon if the hook is still installed; do not issue a second `close`. |
 | Exited | Close an intact state with nothing parked; otherwise abandon. |
-| Poisoned | Keep the original failure. Reject all runtime gates; never enter `close`. |
+| Poisoned | Keep the original failure. Cancel host work and release the owner without entering `close`; poison already rejected the runtime gates. |
 | Disposed, including final JavaScript-only output drains | The listener is already removed. No further action; a drain can outlive the owner. |
+
+The Window listener initiates teardown even if it runs inside a synchronous
+callback. An application call to `dispose()` inside that same callback still
+rejects with `TITAN_BROWSER_REENTRY`. Once unloading starts, `notify` silently
+drops notifications just as it does during ordinary disposal. This allows a
+later page handler to finish saving state.
 
 Resolving a parked gate schedules a Promise continuation, not a synchronous
 Wasm call from the listener. During this resume, coroutine transfers also use

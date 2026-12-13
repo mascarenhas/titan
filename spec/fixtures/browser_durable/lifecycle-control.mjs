@@ -28,7 +28,7 @@ globalThis.titanLifecycle = {
     await pause();
     return {before, rounds, errors: [...errors]};
   },
-  async frame(mode) {
+  async frame(mode, poison = false) {
     const frame = document.createElement('iframe');
     frame.src = `lifecycle.html?mode=${mode}&trial=iframe-${mode}`;
     await new Promise((resolve, reject) => {
@@ -37,11 +37,19 @@ globalThis.titanLifecycle = {
     const child = frame.contentWindow.titanLifecycle;
     await bounded(child.ready(), () => `${mode} ready`);
     const before = child.snapshot();
-    const synthetic = await bounded(child.synthetic(), () => `${mode} synthetic ${JSON.stringify(child.snapshot())}`);
-    frame.remove();
+    let synthetic, stack;
+    if (['in-drive', 'parked-callback', 'nested-callback'].includes(mode)) {
+      stack = await bounded(child.removeFromStack(), () => `${mode} removal`);
+      if (frame.isConnected) throw new Error(`${mode} did not remove its iframe`);
+    } else {
+      synthetic = await bounded(child.synthetic(), () => `${mode} synthetic ${JSON.stringify(child.snapshot())}`);
+      if (poison) await bounded(child.trap());
+      frame.remove();
+    }
+    const removed = child.snapshot();
     const after = await bounded(child.afterLoss(), () => `${mode} afterLoss ${JSON.stringify(child.snapshot())}`);
     await pause();
-    return {before, synthetic, after, errors: [...errors]};
+    return {before, synthetic, stack, removed, after, errors: [...errors]};
   },
   async multiple() {
     return Promise.all(Array.from({length: 3}, () => this.frame('retained')));
