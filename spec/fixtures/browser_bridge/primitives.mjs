@@ -461,6 +461,31 @@ async function runManifestedSuite(context, image) {
     },
   };
 
+  // The descriptor check reenters Titan *before* Reflect.apply has copied
+  // the arguments. Sharing the outer array with a nested invoke changes
+  // what outer() actually receives, even when both calls succeed.
+  class FrameReceiver {
+    outer(a, b) {
+      if (a === -1n && b === 17n) throw new Error('outer failed');
+      return a * 100n + b;
+    }
+    inner(a, b = 1n) {
+      if (a === -1n) throw new Error('inner failed');
+      return a + b;
+    }
+    consume(value) { return value.sentinel === 42; }
+    special() { return typeof document === 'object' ? document.all : Symbol.for('reflection-result'); }
+    isSpecial(value) { return value === this.special(); }
+  }
+  const frameReceiver = new Proxy(new FrameReceiver(), {
+    getOwnPropertyDescriptor(target, key) {
+      if (key === 'outer') {
+        context.assert(syncProbes.get('beforeOuter')() === true, 'nested invocation failed');
+      }
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    },
+  });
+
   let reentryCheckPromises = [];
   const syncHost = {
     testSort(cmp) {
@@ -500,6 +525,7 @@ async function runManifestedSuite(context, image) {
     brands: [
       { nominal: 'HitResult', get: ['distance'] },
       { ctor: Vec, get: ['x'], set: ['x'], invoke: ['sum'] },
+      { ctor: FrameReceiver, invoke: ['outer', 'inner', 'consume', 'special', 'isSpecial'] },
       {
         ctor: Base,
         construct: true,
@@ -616,6 +642,7 @@ async function runManifestedSuite(context, image) {
       publish(name, cb) { callbacks.set(name, cb); },
       sample_obj: singletonRoot,
       derived_inst: derivedInst,
+      frame_receiver: frameReceiver,
       base_ctor: Base,
       derived_ctor: Derived,
       no_construct_ctor: Box,
@@ -778,6 +805,30 @@ async function runManifestedSuite(context, image) {
     context.assert(needsHitCalls === 1 && needsBufCalls === 1,
       `rejected argPolicy calls reached JS (needsHit=${needsHitCalls}, needsBuf=${needsBufCalls})`);
     context.assert(reentryErrorSeen >= 5, `expected >= 5 TITAN_BROWSER_REENTRY observations, got ${reentryErrorSeen}`);
+    context.assert(await instance.call(callbacks.get('run_nested_invokes')) === true,
+      'nested synchronous reflection failed');
+    syncProbes.delete('beforeOuter');
+    if (context.engine === 'node') {
+      // The Node runner uses --expose-gc. Keep this instance live and don't
+      // make another invoke of the same arity before observing collection.
+      let collected = false;
+      const registry = new FinalizationRegistry(() => { collected = true; });
+      const token = {};
+      async function submit() {
+        const object = {sentinel: 42};
+        registry.register(object, 0, token);
+        context.assert(await instance.call(callbacks.get('consume_argument'), object) === true,
+          'the argument did not reach the reflected method');
+      }
+      await submit();
+      for (let i = 0; i < 30 && !collected; ++i) {
+        await context.tick();
+        await context.gc();
+        await context.tick();
+      }
+      registry.unregister(token);
+      context.assert(collected, 'a completed reflected invoke retained its handle argument');
+    }
     // Callback argument ingress attenuation
     context.assert((await instance.call(
       callbacks.get('check_callback_arg_attenuation'),

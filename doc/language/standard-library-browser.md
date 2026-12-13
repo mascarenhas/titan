@@ -409,7 +409,8 @@ On an idle instance, `instance.drain()` delivers one FIFO batch; during an
 active drive, the driver delivers queued events between turns. After
 `instance.dispose()` begins, in-flight events keep delivering while Runtime
 cleanup runs, while new `start`/`listen` calls raise `BrowserError` with
-`"browser state is closing"`.
+`"browser state is closing"`. [Page unload](browser-target.md#page-unload)
+can cut cleanup short without waiting for retained work to settle.
 
 ## Safe integers
 
@@ -1118,6 +1119,8 @@ function main_failed(message: string, trace: string)
   exists (no queued item, open request/listener, open `BrowserPin`, open
   `BrowserSyncCallback`, or pending wake); otherwise it sleeps until woken.
   Once `dispose()` starts, resumed relinquishes return `RELINQUISH_DISPOSING`.
+  During [page unload](browser-target.md#page-unload), the loader can wake a
+  parked drive once without a macrotask and then abandon it if it parks again.
 - `drive_end(exit_code)` ends the drive; a non-nil `exit_code` latches exit
   status on the instance ([loader exit](browser-target.md#exit)).
 - `wake()` wakes a waiting drive safely from any state or handler.

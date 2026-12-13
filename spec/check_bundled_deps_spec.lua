@@ -184,28 +184,28 @@ describe("check_bundled_deps.lua", function()
     it("ignores companion titan-* rockspecs when selecting the main rockspec", function()
         local root = new_tempdir()
         local ok, err = pcall(function()
-            local main_rockspec = root .. "/titan-0.6.6-1.rockspec"
+            local main_rockspec = root .. "/titan-1.0.0-1.rockspec"
             write_text(main_rockspec,
                 'dependencies = {\n   "lua ~> 5.5",\n   "luv >= 1.52.1"\n}\n' ..
                 'test_dependencies = {\n   "busted >= 2.0"\n}\n')
-            write_text(root .. "/titan-browser-0.6.6-1.rockspec",
-                'dependencies = {\n   "lua ~> 5.5",\n   "titan == 0.6.6"\n}\n')
+            write_text(root .. "/titan-browser-1.0.0-1.rockspec",
+                'dependencies = {\n   "lua ~> 5.5",\n   "titan == 1.0.0"\n}\n')
             write_text(root .. "/titan-extra-1.0.0-1.rockspec",
                 'dependencies = {\n   "lua ~> 5.5"\n}\n')
 
             local full_path, filename, deps, test_deps = mod.read_rockspec(root)
             assert.equal(main_rockspec:gsub("\\", "/"), full_path:gsub("\\", "/"))
-            assert.equal("titan-0.6.6-1.rockspec", filename)
+            assert.equal("titan-1.0.0-1.rockspec", filename)
             assert.same({ { "lua", "~> 5.5" }, { "luv", ">= 1.52.1" } }, deps)
             assert.same({ { "busted", ">= 2.0" } }, test_deps)
 
-            write_text(root .. "/titan-0.6.7-1.rockspec", 'dependencies = { "lua ~> 5.5" }\n')
+            write_text(root .. "/titan-1.0.1-1.rockspec", 'dependencies = { "lua ~> 5.5" }\n')
             local ok2, err2 = pcall(mod.read_rockspec, root)
             assert.is_false(ok2)
             assert.truthy(tostring(err2):find("found 2", 1, true), tostring(err2))
 
             os.remove(main_rockspec)
-            os.remove(root .. "/titan-0.6.7-1.rockspec")
+            os.remove(root .. "/titan-1.0.1-1.rockspec")
             local ok0, err0 = pcall(mod.read_rockspec, root)
             assert.is_false(ok0)
             assert.truthy(tostring(err0):find("found 0", 1, true), tostring(err0))

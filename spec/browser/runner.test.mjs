@@ -1404,6 +1404,173 @@ function entryOutcomeFactory(entry) {
     };
 }
 
+// Drive the same host_op transaction as the linked primitives suite with
+// caller-owned memory. This also covers shared/resizable memories and malformed
+// wire bytes that a typed Titan call cannot produce.
+async function reflectionHost(t, target, brand, memory = new WebAssembly.Memory({initial: 1})) {
+    let bridge;
+    const instance = create(owner => {
+        bridge = owner;
+        return entryOutcomeFactory()(owner);
+    }, {reflection: {version: 1, brands: [brand]}}, LINKED);
+    t.after(() => instance.dispose());
+    await instance.initialize();
+    bridge.module.memory = memory;
+    const state = bridge.openState();
+    const {slot, generation} = bridge.newSlot(state, target, "value", false, {rights: 1 << 9}); // CAP_REFLECT
+    const member = 64, args = 256;
+    function call(name, argc = 0, response = 128, op = 3) {
+        const bytes = typeof name === "string" ? new TextEncoder().encode(name) : name;
+        const heap = new Uint8Array(memory.buffer);
+        heap.set(bytes, member);
+        heap.fill(0xff, response, response + 56);
+        bridge.importResponse(response, state, undefined, op, slot, generation,
+            member, bytes.length, 0, 0, argc, args);
+        const result = new DataView(memory.buffer, response, 56);
+        assert.equal(result.getUint32(4, true), state);
+        if (result.getUint32(0, true) === 2) {
+            const thrown = result.getUint32(48, true), gen = result.getUint32(52, true);
+            const error = bridge.getSlot(state, thrown, gen, "value").value;
+            bridge.releaseSlot(thrown, gen);
+            throw error;
+        }
+        assert.equal(result.getUint32(0, true), 0);
+        assert.equal(result.getUint32(12, true), state);
+        return result;
+    }
+    // Reserve space for one diagnostic at a time, outside the argument records.
+    bridge.module.exports.malloc = length => length <= 1024 ? 2048 : 0;
+    return {bridge, memory, state, args, call};
+}
+
+test("reflection verifies complete member bytes and checks live descriptor owners", async t => {
+    class Target {
+        abXde() { return 11; }
+        acXde() { return 12; }
+        ["é"]() { return 13; }
+        ["\ufeffé"]() { return 14; }
+        ["a\0b"]() { return 15; }
+    }
+    const target = new Target();
+    const {call} = await reflectionHost(t, target, {
+        ctor: Target, invoke: ["abXde", "acXde", "é", "\ufeffé", "a\0b"],
+    });
+    // One reused address. The first two names collide on length and all
+    // three fingerprint bytes (first, middle, last); adXde is not granted.
+    for (const [name, expected] of [["abXde", 11], ["acXde", 12], ["abXde", 11],
+            ["é", 13], ["\ufeffé", 14], ["a\0b", 15]]) {
+        assert.equal(call(name).getFloat64(16, true), expected);
+    }
+    for (const name of ["adXde", "", "__proto__", "constructor", "toString", "hasOwnProperty"]) {
+        assert.throws(() => call(name), {code: "TITAN_BROWSER_CAPABILITY"});
+    }
+    for (const bytes of [[0xe9], [0xc0, 0xaf], [0xed, 0xa0, 0x80]]) {
+        assert.throws(() => call(Uint8Array.from(bytes)), TypeError);
+    }
+    assert.equal(call("abXde").getFloat64(16, true), 11);
+    target.abXde = () => 999;
+    assert.throws(() => call("abXde"), {code: "TITAN_BROWSER_CAPABILITY", message: /shadowed/});
+});
+
+test("reflection clears entries after partial decode and rejects stale handles", async t => {
+    let seen = 0;
+    const target = {accept(value, flag) { seen++; return flag && value.valid; }};
+    const {bridge, memory, state, args, call} = await reflectionHost(t, target, {
+        target, invoke: [{name: "accept", argCaps: {0: ["bufferRead"]}}],
+    });
+    const value = bridge.newSlot(state, {valid: true}, "value", false, {rights: 2 | 8});
+    const wire = new DataView(memory.buffer, args, 64);
+    wire.setUint32(0, 6, true); // HANDLE
+    wire.setUint32(4, state, true);
+    wire.setUint32(24, value.slot, true);
+    wire.setUint32(28, value.generation, true);
+    wire.setUint32(32, 1, true); // BOOLEAN
+    wire.setBigInt64(40, 2n, true);
+    assert.throws(() => call("accept", 2), /invalid representation/);
+    wire.setBigInt64(40, 1n, true);
+    wire.setUint32(0, 3, true); // FLOAT must not inherit the previous handle's rights
+    assert.throws(() => call("accept", 2), {code: "TITAN_BROWSER_CAPABILITY"});
+    wire.setUint32(0, 6, true);
+    assert.equal(call("accept", 2).getBigInt64(16, true), 1n);
+    bridge.releaseSlot(value.slot, value.generation);
+    bridge.newSlot(state, {valid: true}, "value", false, {rights: 2 | 8});
+    assert.throws(() => call("accept", 2), {code: "TITAN_BROWSER_HANDLE"});
+    assert.equal(seen, 1);
+});
+
+test("reflection writes exact scalar responses and rejects oversized integers", async t => {
+    let result;
+    const target = {read() { return result; }};
+    const {call, state} = await reflectionHost(t, target, {target, invoke: ["read"]});
+    for (const [type, value] of [[0, null], [0, undefined], [1, false], [1, true],
+            [2, -(1n << 63n)], [2, (1n << 63n) - 1n], [3, -0], [3, NaN], [3, 42]]) {
+        result = value;
+        const actual = call("read");
+        const expected = new DataView(new ArrayBuffer(56));
+        expected.setUint32(4, state, true);
+        expected.setUint32(8, type, true);
+        expected.setUint32(12, state, true);
+        if (type === 1) expected.setBigInt64(16, value ? 1n : 0n, true);
+        if (type === 2) expected.setBigInt64(16, value, true);
+        if (type === 3) expected.setFloat64(16, value, true);
+        assert.deepEqual(new Uint8Array(actual.buffer, actual.byteOffset, 56), new Uint8Array(expected.buffer));
+    }
+    for (result of [1n << 63n, -(1n << 63n) - 1n]) {
+        assert.throws(() => call("read"), /signed i64/);
+    }
+});
+
+for (const mode of ["fixed", "shared", "resizable"]) {
+    test(`reflection refreshes ${mode} memory after getters and diagnostic conversion`, async t => {
+        const memory = new WebAssembly.Memory({initial: 1, maximum: 5, shared: mode === "shared"});
+        if (mode === "resizable") {
+            if (!memory.toResizableBuffer) return t.skip("resizable Wasm memory unavailable");
+            memory.toResizableBuffer();
+        }
+        const target = {
+            get grow() { memory.grow(1); return -0; },
+            fail() { throw {get message() { memory.grow(1); return "diagnostic"; }}; },
+        };
+        const {call, bridge} = await reflectionHost(t, target, {
+            target, get: [{name: "grow", accessor: true}], invoke: ["fail"],
+        }, memory);
+        const initial = memory.buffer;
+        assert.equal(call("grow", 0, 128, 1).getFloat64(16, true), -0);
+        if (mode === "resizable") assert.equal(initial, memory.buffer);
+        if (mode === "shared") assert.equal(initial.byteLength, 65536);
+        if (mode === "fixed") assert.equal(initial.byteLength, 0);
+        // Use the grown range for both the next response and its diagnostic.
+        bridge.module.exports.malloc = () => memory.grow(1) * 65536;
+        assert.throws(() => call("fail", 0, 65536), error => typeof error === "object" && "message" in error);
+        const view = new DataView(memory.buffer, 65536, 56);
+        const pointer = view.getUint32(40, true), length = view.getUint32(44, true);
+        assert.ok(pointer >= 2 * 65536);
+        assert.equal(new TextDecoder().decode(new Uint8Array(memory.buffer, pointer, length)), "diagnostic");
+    });
+}
+
+test("reflection respects a replacement HEAPU8 base, length and detachment", async t => {
+    const target = {read() { return 1; }};
+    const {bridge} = await reflectionHost(t, target, {target, invoke: ["read"]});
+    const buf = new ArrayBuffer(512);
+    const bytes = new Uint8Array(buf).fill(0xff);
+    bridge.module.memory = undefined;
+    bridge.module.HEAPU8 = new Uint8Array(buf, 16, 64);
+    bridge.writeMemory(0, new TextEncoder().encode("read"));
+    assert.equal(bridge.memberName(0, 4), "read");
+    bridge.module.HEAPU8 = new Uint8Array(buf, 32, 64);
+    bridge.zeroMemory(0, 4);
+    assert.deepEqual([...bytes.subarray(32, 36)], [0, 0, 0, 0]);
+    assert.equal(new TextDecoder().decode(bytes.subarray(16, 20)), "read");
+    bridge.module.HEAPU8 = new Uint8Array(buf, 32, 3);
+    assert.throws(() => bridge.memberName(0, 4), {code: "TITAN_BROWSER_PROTOCOL"});
+    assert.throws(() => bridge.writeMemory(3, Uint8Array.of(1)), {code: "TITAN_BROWSER_PROTOCOL"});
+    assert.throws(() => bridge.zeroMemory(-1, 1), {code: "TITAN_BROWSER_PROTOCOL"});
+    assert.throws(() => bridge.heapView(0, Number.MAX_SAFE_INTEGER + 1), {code: "TITAN_BROWSER_PROTOCOL"});
+    structuredClone(buf, {transfer: [buf]});
+    assert.throws(() => bridge.bytesAt(0, 1), {code: "TITAN_BROWSER_PROTOCOL"});
+});
+
 test("a Wasm from another link is a protocol failure before Lua", {timeout: 1000}, async () => {
     let entered = false;
     const other = "f".repeat(64);

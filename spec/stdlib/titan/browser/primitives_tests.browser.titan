@@ -615,6 +615,55 @@ local function run_reflection_suite(...: Value): Value
   return Value.is_boolean(true)
 end
 
+-- The host's outer descriptor trap invokes beforeOuter while its arguments
+-- are decoded but not yet consumed. Exercise both arities and both throw orders.
+local function run_nested_invokes(...: Value): Value
+  const receiver = browser.binding("frame_receiver")
+  defer receiver:close()
+  const host = browser.binding("sync_host")
+  defer host:close()
+  local mode = 0
+  local calls = 0
+  const before = browser.sync_callback(function (...: Value): Value
+    calls = calls + 1
+    if mode == 1 then
+      test.assert(expect_integer(receiver:invoke("inner", Value.is_integer(8))) == 9, "nested arity one")
+    elseif mode == 2 then
+      expect_browser_error(function ()
+        receiver:invoke("inner", Value.is_integer(-1), Value.is_integer(5))
+      end, "inner failed", "nested throw")
+    else
+      test.assert(expect_integer(receiver:invoke("inner", Value.is_integer(8), Value.is_integer(5))) == 13,
+        "nested arity two")
+    end
+    return Value.is_boolean(true)
+  end)
+  defer before:close()
+  host:invoke("storeSyncProbe", Value.is_string("beforeOuter"), Value.is_sync_callable(before))
+  for i = 0, 2 do
+    mode = i
+    test.assert(expect_integer(receiver:invoke("outer", Value.is_integer(41), Value.is_integer(17))) == 4117,
+      "outer arguments changed during reentry")
+  end
+  mode = 0
+  expect_browser_error(function ()
+    receiver:invoke("outer", Value.is_integer(-1), Value.is_integer(17))
+  end, "outer failed", "outer throw after inner success")
+  test.assert(calls == 4, "outer descriptor checks did not reenter exactly once each")
+  -- Both document.all in a page and a Symbol in Node must remain handles.
+  const special = expect_handle(receiver:invoke("special"))
+  defer special:close()
+  return receiver:invoke("isSpecial", Value.is_handle(special))
+end
+
+local function consume_argument(...: Value): Value
+  const receiver = browser.binding("frame_receiver")
+  defer receiver:close()
+  const argument = expect_handle(...[1])
+  defer argument:close()
+  return receiver:invoke("consume", Value.is_handle(argument))
+end
+
 -- Callback argument ingress attenuation check (called from JS with object + function + TypedArray)
 local function check_callback_arg_attenuation(...: Value): Value
   const obj = expect_handle(...[1])
@@ -2460,6 +2509,8 @@ do
   publish("run_closed_by_default", run_closed_by_default)
   publish("run_legacy_unmanifested", run_legacy_unmanifested)
   publish("run_reflection_suite", run_reflection_suite)
+  publish("run_nested_invokes", run_nested_invokes)
+  publish("consume_argument", consume_argument)
   publish("check_callback_arg_attenuation", check_callback_arg_attenuation)
   publish("run_cross_state_and_forged", run_cross_state_and_forged)
   publish("create_cross_child", create_cross_child)

@@ -1,0 +1,112 @@
+-- Real JSPI states for the page-loss regression: no mocked Wasm or scheduler.
+local async = import "async"
+local browser = import "browser"
+local coroutine = import "coroutine"
+local fs = import "fs"
+local strings = import "string"
+local timer = import "timer"
+local type Value = browser.BrowserValue
+foreign import "lifecycle.h"
+
+local parked: coroutine.Coroutine?
+local callback: browser.BrowserSyncCallback?
+local mode = ""
+
+local function mark(name: string)
+  const target = browser.binding("report")
+  defer target:close()
+  target:call(Value.is_string(name))
+end
+
+local function echo(...: Value): Value
+  if mode == "in-drive" then mark("remove") end
+  if mode == "nested-callback" then mark("invoke-callback") end
+  return ...[1]
+end
+
+local function ignore(...: Value): Value
+  return Value.is_nil()
+end
+
+local function publish()
+  const target = browser.binding("publish")
+  defer target:close()
+  target:call(Value.is_callable(echo))
+  callback = browser.sync_callback(function (...: Value): Value
+    if mode == "parked-callback" or mode == "nested-callback" then
+      mark("remove")
+    else
+      ffi.lifecycle_trap()
+    end
+    return Value.is_nil()
+  end)
+  const current? = callback
+  if current ~= nil then target:call(Value.is_sync_callable(current)) end
+end
+
+local function wait_retained()
+  const target = browser.binding("retained")
+  defer target:close()
+  local request: browser.BrowserRequest? = nil
+  defer do
+    const current? = request
+    if current ~= nil then current:close() end
+  end
+  async.await<|nil, string|>(function (resolve, reject, _fatal)
+    request = target:start(function (...: Value): Value
+      resolve(nil)
+      return Value.is_nil()
+    end, function (...: Value): Value
+      reject("retained source failed")
+      return Value.is_nil()
+    end)
+  end)
+end
+
+function main(args: {string}): integer
+  mode = args[1] or "timer"
+  publish()
+  if mode == "clean" then
+    mark("ready")
+    return 0
+  end
+  if mode == "idle" then
+    parked = coroutine.create(function (_: value): value
+      defer mark("cleanup")
+      return coroutine.yield(nil, "page-loss")
+    end, "page-loss")
+    const current? = parked
+    if current ~= nil then current:resume(nil) end
+    mark("ready")
+    return 0
+  end
+  if mode == "crowd" then
+    local count = 0
+    for _ = 1, 70 do
+      async.run(function (): nil
+        defer mark("cleanup")
+        count = count + 1
+        if count == 70 then mark("ready") end
+        timer.sleep(3600000)
+        return nil
+      end)
+    end
+  else
+    async.run(function (): nil
+      defer mark("cleanup")
+      -- Force the MessageChannel path before the eventual wait.
+      timer.sleep(0)
+      mark("ready")
+      if mode == "write" then
+        fs.write_file("/data/pending.bin", strings.rep("abcdefgh", 1048576))
+        mark("written")
+      elseif mode == "retained" then
+        wait_retained()
+      end
+      timer.sleep(3600000)
+      return nil
+    end)
+  end
+  async.loop()
+  return 0
+end

@@ -107,6 +107,11 @@ class Continuations {
     return !this.owner;
   }
 
+  hasParkedContexts() {
+    for (const context of this.contexts.values()) if (context.gate) return true;
+    return false;
+  }
+
   schedule() {
     if (this.queued) return;
     this.queued = true;
@@ -258,13 +263,14 @@ class Continuations {
   park(context) {
     if (context.gate) throw new Error('Titan coroutine context is already parked');
     const promise = new Promise((resolve, reject) => { context.gate = {resolve, reject}; });
-    // Both successful wakes and retirement exceptions restore the linear
-    // stack/bounds before the engine resumes the suspended Wasm activation.
+    // Ordinary wakes and retirement restore the linear stack and bounds.
+    // Terminal rejection only unwinds: never call back into poisoned Wasm.
     return promise.then(value => {
+      if (this.poisoned) throw this.terminalFailure;
       this.restore(context);
       return value;
     }, cause => {
-      this.restore(context);
+      if (!this.poisoned) this.restore(context);
       throw cause;
     });
   }
@@ -300,6 +306,7 @@ class Continuations {
   }
 
   transfer(from, fromBack, to, toBack, terminal) {
+    if (this.poisoned) throw this.terminalFailure;
     if (this.switchRefused()) this.refuseSwitch();
     const source = this.context(this.current);
     const fromContext = this.context(from);
@@ -338,8 +345,8 @@ class Continuations {
     context.gate = null;
     gate.reject(this.retired);
     return context.lifetime.then(() => {
-      this.restore(caller);
       if (this.poisoned) throw this.terminalFailure;
+      this.restore(caller);
       this.contexts.delete(id);
     });
   }
@@ -347,19 +354,20 @@ class Continuations {
   // The driver's suspending import. It is legal only on the main context of
   // the promised entry that holds the owner; the loader then decides
   // whether the drive suspends (a promise) or reports IDLE (a number).
-  // A poisoned drive never resumes: disposal drops its suspended stack.
+  // A poisoned drive must unwind, never park an unreachable engine stack.
   relinquish(state, mode) {
+    if (this.poisoned) throw this.terminalFailure;
     if (this.switchRefused()) this.refuseSwitch();
     if (this.current !== 0) {
       this.poison(browserError('PROTOCOL',
         'Titan stack switch outside a promising entry or inside a synchronous callback'));
-      return new Promise(() => {});
+      throw this.terminalFailure;
     }
     try {
       return this.bridge.relinquish(state >>> 0, mode >>> 0);
     } catch (cause) {
       this.poison(cause);
-      return new Promise(() => {});
+      throw this.terminalFailure;
     }
   }
 }
@@ -410,10 +418,10 @@ function bridgeImports(bridge) {
       respond(response, state, () => bridge.hostCancel(state >>> 0, slot >>> 0, generation >>> 0)),
     titan_browser_host_op: (state, op, slot, generation, member, memberLength, sub, subLength,
         argc, args, response) =>
-      respond(response, state, () => bridge.hostOp(
-        state >>> 0, op >>> 0, slot >>> 0, generation >>> 0,
+      bridge.importResponse(response >>> 0, state >>> 0, undefined,
+        op >>> 0, slot >>> 0, generation >>> 0,
         member >>> 0, memberLength >>> 0, sub >>> 0, subLength >>> 0,
-        argc >>> 0, args >>> 0)),
+        argc >>> 0, args >>> 0),
     titan_browser_host_bytes_sink: (state, op, slot, generation, src, srcLength, text, textLength,
         argc, params, response) =>
       respond(response, state, () => bridge.hostBytesSink(

@@ -835,3 +835,7 @@ A [synchronous C callback](standard-library-browser.md#synchronous-c-callbacks) 
 `request_exit(code)` latches the first exit status, cancels all Tasks with `"program exit"`, runs cleanup awaits, and marks the browser instance exited once the drive completes (subsequent entries reject with `TITAN_BROWSER_EXITED` without closing the page or Node process).
 
 `dispose()` with an active Runtime cancels every unfinished Task with `"instance disposed"` and drives their cleanup before closing the state. Cleanup may await already-started host work, while starting new host requests or listeners raises `browser.BrowserError` with `"browser state is closing"` ([disposal with a running Runtime](browser-target.md#disposal-with-a-running-runtime)).
+
+Await `dispose()` before navigation if cleanup must finish. On a nonpersisted
+[`pagehide`](browser-target.md#page-unload), the loader stops workers and
+abandons the instance synchronously without running cooperative cleanup.

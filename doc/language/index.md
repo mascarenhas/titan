@@ -77,7 +77,7 @@ print(m.sum_list(m.sample())) --> 10
 | 15 | [Interoperating with Lua](lua-interop.md) | Requiring Titan modules from Lua, cross-boundary representations, dynamic conversions versus strict guards, calling Lua via `lua`, and multiple states. |
 | 16 | [Calling C: The Foreign Function Interface](ffi.md) | Unsafe boundary rules, `foreign import`, C types (`foreign bool` ↔ `boolean`), struct/union literals (`foreign T { ... }`), compound-literal macros, value-checked C integer constants, `const`-only string pointers, automatic and `owned` storage (no escaping temporary owners), embedded C fields, and linking. |
 | 17 | [Foreign Functions and C Callbacks](foreign-functions.md) | Exporting C-ABI functions (`foreign function`, `.titan.h`), writing `local foreign function` callbacks, the GC-free raw-C subset, [state scopes and synchronous callbacks](foreign-functions.md#state-scopes-and-synchronous-callbacks) (`titan_scope`, `in <token> do ... catch ... [else ...] end`), and safe wrappers. |
-| 18 | [WebAssembly and the Browser Target](browser-target.md) | First web page and Vite deployment, complete browser application, Browser SDK setup, `--target browser` outputs, `.d.ts` binding generation (`titan-dts-gen`), loader API (`create`, `compile`), `titan-browser-run`, and browser limits. |
+| 18 | [WebAssembly and the Browser Target](browser-target.md) | First web page and Vite deployment, complete browser application, Browser SDK setup, `--target browser` outputs, `.d.ts` binding generation (`titan-dts-gen`), loader API (`create`, `compile`, [page unload](browser-target.md#page-unload)), `titan-browser-run`, and browser limits. |
 
 ### Part III — Standard Library Reference
 
