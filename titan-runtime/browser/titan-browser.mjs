@@ -393,6 +393,24 @@ function turnFired(cell) {
   if (owner) owner.turnFired();
 }
 
+// A Window must not keep an otherwise unreachable idle instance alive. Explicit
+// retirement removes the listener; the registry only prunes dead weak handles.
+function removePageHide(listener) {
+  globalThis.removeEventListener('pagehide', listener, true);
+}
+
+const pageHideListeners = typeof window === 'object' && window === globalThis &&
+  typeof globalThis.addEventListener === 'function' ?
+  new FinalizationRegistry(removePageHide) : undefined;
+
+function pageHidden(ref, event) {
+  // Window page transitions can be retargeted to the document. A persisted
+  // transition freezes the still-live owner, including this listener.
+  if (!event.isTrusted || event.persisted !== false || event.currentTarget !== globalThis ||
+      event.target !== globalThis && event.target !== globalThis.document) return;
+  ref.deref()?.unload();
+}
+
 // A Task-form call's AbortSignal listener; settlement or disposal detaches it.
 function taskAborted(cell) {
   const target = cell.target;
@@ -1641,7 +1659,11 @@ class BrowserOwner {
     this.initializationFailure = undefined;
     this.initializationSucceeded = false;
     this.disposed = undefined;
+    this.rejectDisposal = undefined;
     this.closing = false;
+    this.pageHide = undefined;
+    this.unloading = false;
+    this.abandoned = undefined;
     this.mainStarted = false;
     this.terminal = undefined;
     this.abortSeen = false;
@@ -1707,13 +1729,18 @@ class BrowserOwner {
     this.backend?.poison(error);
     this.out.interrupt(error);
     this.err.interrupt(error);
-    // Queued calls share the saved failure; a suspended drive never resumes.
-    this.failQueuedCalls(error);
+    // Dropping the promise leaves the suspended JSPI stack rooted in the
+    // engine. Reject it, as the backend does for parked coroutine contexts.
+    this.drive?.gate?.reject(error);
     this.drive = undefined;
+    this.detachTurns();
+    this.failQueuedCalls(error);
     this.threads?.onPoison();
-    // Poison is visible to every application method before observing failure.
-    try { this.options?.onEngineFailure?.(Object.freeze({kind, cause: error})); }
-    catch { /* An observer cannot replace the engine's original failure. */ }
+    if (error !== this.abandoned) {
+      // Poison is visible to every application method before observing failure.
+      try { this.options?.onEngineFailure?.(Object.freeze({kind, cause: error})); }
+      catch { /* An observer cannot replace the engine's original failure. */ }
+    }
     this.active?.fatal.reject(error);
     return error;
   }
@@ -1838,6 +1865,11 @@ class BrowserOwner {
       throw failure('CAPABILITY', 'Titan browser images require WebAssembly JSPI (Node 26 or a JSPI-capable browser)');
     }
     this.threads?.checkCapability();
+    if (pageHideListeners) {
+      this.pageHide = pageHidden.bind(undefined, new WeakRef(this));
+      globalThis.addEventListener('pagehide', this.pageHide, true);
+      pageHideListeners.register(this, this.pageHide, this.pageHide);
+    }
     // A filesystem that cannot start fails initialization without poisoning.
     await this.storage?.start();
     try {
@@ -2281,6 +2313,7 @@ class BrowserOwner {
   }
 
   notify(value, args) {
+    if (this.abandoned) throw this.abandoned;
     if (this.closing) return;
     if (this.terminal) throw this.terminal;
     if (this.exited) throw this.exitedError();
@@ -2952,7 +2985,7 @@ class BrowserOwner {
   // One macrotask per relinquish point or coalesced wake: setImmediate where
   // the host has it (Node), otherwise one MessageChannel per instance.
   scheduleTurn() {
-    if (this.turnScheduled || this.terminal) return;
+    if (this.turnScheduled || this.terminal || this.unloading) return;
     this.turnScheduled = true;
     if (typeof setImmediate === 'function') {
       setImmediate(turnFired, this.turnCell);
@@ -2975,7 +3008,7 @@ class BrowserOwner {
 
   relinquish(state, mode) {
     const drive = this.drive;
-    if (this.terminal) return new Promise(() => {});
+    if (this.terminal) return Promise.reject(this.terminal);
     // Output waits for a parked gate.
     // Disposal is signalled once, after one macrotask, before idle detection.
     if (this.closing && !drive.disposalSignalled) {
@@ -2994,6 +3027,9 @@ class BrowserOwner {
   // only while that gate is still parked. A numeric IDLE parks nothing and
   // starts no sink, even if the drive then switches coroutines.
   parkDrive(drive, turn) {
+    // Unload already gave the parked drive its one cancellation turn.
+    // Neither a later macrotask nor a retained host reply can be required.
+    if (this.unloading) return Promise.reject(this.abandon());
     const gate = deferred();
     drive.gate = gate;
     if (turn) this.scheduleTurn();
@@ -4612,6 +4648,58 @@ class BrowserOwner {
     return Object.freeze({state: trace?.state ?? 'created', reason: trace?.reason ?? null});
   }
 
+  detachTurns() {
+    if (this.pageHide) {
+      removePageHide(this.pageHide);
+      pageHideListeners.unregister(this.pageHide);
+      this.pageHide = undefined;
+    }
+    this.turnCell.target = undefined;
+    this.turnScheduled = false;
+    if (this.turnChannel) {
+      this.turnChannel.port1.onmessage = null;
+      this.turnChannel.port1.close();
+      this.turnChannel.port2.close();
+      this.turnChannel = undefined;
+    }
+  }
+
+  unload() {
+    this.unloading = true;
+    this.detachTurns();
+    const pending = this.disposed;
+    // Also escalates an earlier graceful dispose. Its queued macrotask can
+    // no longer fire, so signal the gate independently of the promise latch.
+    observe(this.dispose({force: true}));
+    const drive = this.drive;
+    if (drive?.gate) {
+      drive.disposalSignalled = true;
+      this.turnFired();
+    } else if (pending || this.active || !this.module || this.backend?.hasParkedContexts()) {
+      // No fresh shutdown drive on page loss. A yielded coroutine, even
+      // without an async driver, holds a JSPI stack just like a running Task.
+      this.abandon();
+    }
+  }
+
+  abandon() {
+    if (this.abandoned) return this.abandoned;
+    const error = this.abandoned = failure('DISPOSED', 'page unloaded before browser cleanup completed');
+    this.poison(error);
+    // No host-owned promise may hold a dead document's resources. Cancellation
+    // signals retained operations but never claims they completed successfully.
+    this.retainOwnerWork = false;
+    this.cancelRequests();
+    for (const request of this.requests) this.retireRequest(request, true);
+    this.rejectDisposal(this.storage?.lost ?
+      failure('DISPOSED_DIRTY', 'browser storage worker stopped before it persisted every change') : error);
+    this.out.takeDrain();
+    this.err.takeDrain();
+    this.storage = this.threads = this.processes = undefined;
+    releaseOwner(this);
+    return error;
+  }
+
   dispose(options = {}) {
     if (options === null || typeof options !== 'object' ||
         options.force !== undefined && typeof options.force !== 'boolean') {
@@ -4632,6 +4720,7 @@ class BrowserOwner {
     // promise before signalling any host owner.
     const disposal = deferred();
     this.disposed = disposal.promise;
+    this.rejectDisposal = disposal.reject;
     this.closing = true;
     this.state = this.terminal ? 'poisoned' : 'disposing';
     const error = failure('DISPOSED', 'browser instance is disposed');
@@ -4656,7 +4745,7 @@ class BrowserOwner {
       this.scheduleTurn();
     }
     // The final drain's continuation is module-scoped, not an instance method.
-    disposal.resolve(retireOwner(this).then(finishDisposal));
+    retireOwner(this).then(finishDisposal).then(disposal.resolve, disposal.reject);
     return this.disposed;
   }
 
@@ -4686,6 +4775,7 @@ async function retireOwner(owner) {
     const token = owner.active;
     try { await token.promise; }
     catch { /* The interrupted operation reports its own failure. */ }
+    if (owner.abandoned) throw owner.abandoned;
     if (token.failed && token.primaryFault && token.primaryFault !== token.interrupted) {
       interruptedFailure = token.primaryFault;
     }
@@ -4695,19 +4785,24 @@ async function retireOwner(owner) {
   // instance has no Runtime left to clean up.
   let cleanupError;
   const shutdown = owner.driver?.shutdown;
-  if (shutdown && owner.module && !owner.terminal && !owner.exited && !owner.disposalDriven) {
+  if (shutdown && owner.module && !owner.terminal && !owner.exited && !owner.disposalDriven && !owner.unloading) {
     try {
       await owner.operate('dispose', async () => {
         await owner.invokeTarget(shutdown.state, shutdown.slot, shutdown.generation, []);
       }, true);
     } catch (cause) { cleanupError = cause; }
+    if (owner.abandoned) throw owner.abandoned;
   }
   // Final disposal: the deferred request cancellation, then retirement.
   owner.retainOwnerWork = false;
   owner.queue = owner.dropNotifications(owner.queue);
   owner.batch = owner.dropNotifications(owner.batch);
   owner.cancelRequests();
+  if (owner.unloading && (owner.requests.size || owner.backend?.hasParkedContexts())) {
+    throw owner.abandon();
+  }
   await Promise.all([...owner.requests].map(request => request.terminal.promise));
+  if (owner.abandoned) throw owner.abandoned;
   let error = owner.retirementFailure;
   if (cleanupError && !owner.terminal) {
     if (error) owner.reportNotification('cleanup', 'dispose', error);
@@ -4724,6 +4819,7 @@ async function retireOwner(owner) {
       error = cause;
     }
   }
+  if (owner.abandoned) throw owner.abandoned;
   if (owner.backend) owner.backend.blocked = true;
   for (const state of owner.states.keys()) owner.closeState(state);
   try {
@@ -4734,6 +4830,7 @@ async function retireOwner(owner) {
   } finally {
     owner.threads = undefined;
   }
+  if (owner.abandoned) throw owner.abandoned;
   // The storage worker applies and persists every change, the connection
   // closes of the closed states included, then stops; the instance keeps
   // nothing of it.
@@ -4747,29 +4844,36 @@ async function retireOwner(owner) {
   } finally {
     owner.storage = undefined;
   }
+  if (owner.abandoned) throw owner.abandoned;
   try { await owner.processes?.terminateAll(); }
   finally { owner.processes = undefined; }
+  if (owner.abandoned) throw owner.abandoned;
   const drains = [owner.out.takeDrain(), owner.err.takeDrain()];
   const disposal = {drains, failure: error ? {error} : interruptedFailure,
     observer: owner.options?.onNotificationError};
+  releaseOwner(owner);
+  return disposal;
+}
+
+function releaseOwner(owner) {
   owner.lastTrace = owner.trace();
   owner.module = owner.backend = owner.factory = owner.options = undefined;
+  owner.rejectDisposal = undefined;
   owner.pending = undefined;
   for (const entry of owner.queue) owner.detachQueueEntry(entry);
+  for (const entry of owner.batch) owner.detachQueueEntry(entry);
   owner.queue = owner.freeSlots = [];
   owner.batch = [];
   owner.openTasks.clear();
   owner.drive = owner.driver = owner.delivering = undefined;
-  // Pending turn macrotasks keep only the detached cell.
-  owner.turnCell.target = undefined;
-  if (owner.turnChannel) {
-    owner.turnChannel.port1.onmessage = null;
-    owner.turnChannel.port1.close();
-    owner.turnChannel.port2.close();
-    owner.turnChannel = undefined;
-  }
+  owner.detachTurns();
   owner.slots.clear();
+  owner.states.clear();
   owner.stateRecords.clear();
+  for (const record of owner.callables.values()) {
+    record.released = true;
+    record.owner = undefined;
+  }
   owner.callables.clear();
   for (const record of owner.syncCallables.values()) {
     record.closed = true;
@@ -4779,7 +4883,6 @@ async function retireOwner(owner) {
   owner.requests.clear();
   owner.reflection = undefined;
   owner.state = 'disposed';
-  return disposal;
 }
 
 // A plain object from any realm (a same-origin frame's included), ordinary or
