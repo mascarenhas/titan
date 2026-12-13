@@ -1,0 +1,29 @@
+-- A yielded coroutine with no async Runtime or registered shutdown driver.
+local browser = import "browser"
+local coroutine = import "coroutine"
+local type Value = browser.BrowserValue
+local parked: coroutine.Coroutine?
+
+local function mark(name: string)
+  const target = browser.binding("report")
+  defer target:close()
+  target:call(Value.is_string(name))
+end
+
+local function echo(...: Value): Value
+  return ...[1]
+end
+
+function main(_args: {string}): integer
+  const target = browser.binding("publish")
+  defer target:close()
+  target:call(Value.is_callable(echo))
+  parked = coroutine.create(function (_: value): value
+    defer mark("cleanup")
+    return coroutine.yield(nil, "page-loss")
+  end, "page-loss")
+  const current? = parked
+  if current ~= nil then current:resume(nil) end
+  mark("ready")
+  return 0
+end

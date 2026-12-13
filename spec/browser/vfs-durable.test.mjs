@@ -1,8 +1,8 @@
 // Real-browser durable storage gate of the browser filesystem and SQLite
-// runtime. spec/browser/build-bridge.lua builds its two Titan images with the
+// runtime. spec/browser/build-bridge.lua builds its Titan images with the
 // installed `titanc --target browser`: images/durable, the scenario program
-// of spec/fixtures/browser_durable/durable.titan, and images/stock-novfs, a
-// control program that links no filesystem runtime.
+// of spec/fixtures/browser_durable/durable.titan, images/stock-novfs, a
+// filesystem-free control, and the two real JSPI lifecycle regression images.
 //
 //   TITAN_BRIDGE_OUTPUT=OUTPUT node --test spec/browser/vfs-durable.test.mjs
 //
@@ -28,6 +28,7 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
 import {promisify} from 'node:util';
 import {assetPath} from './playwright-run.mjs';
 import * as host from '../fixtures/browser_durable/host.mjs';
+import {start as startLifecycle} from '../fixtures/browser_durable/lifecycle-host.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const fixture = join(root, 'spec/fixtures/browser_durable');
@@ -220,18 +221,28 @@ if (!engines.length) {
 // request is recorded.
 async function serve() {
   const mounts = {durable: await realpath(fixture), images: await realpath(join(output, 'images'))};
-  const requests = [];
+  const requests = [], lifecycleEvents = [];
   const types = {'.html': 'text/html; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
     '.wasm': 'application/wasm'};
   const server = createServer((request, response) => {
     const path = (request.url ?? '').split('?')[0], csp = path.startsWith('/csp/');
+    if (request.method === 'POST' && path === '/lifecycle-event') {
+      let body = '';
+      request.setEncoding('utf8');
+      request.on('data', chunk => { body += chunk; });
+      request.on('end', () => {
+        try { lifecycleEvents.push(JSON.parse(body)); } catch {}
+        response.writeHead(204).end();
+      });
+      return;
+    }
     (async () => {
       const [, mount, ...parts] = (csp ? path.slice(4) : path).split('/');
       if (request.method !== 'GET' || !Object.hasOwn(mounts, mount)) throw new Error('unknown asset');
       const file = await assetPath(mounts[mount], parts.join('/'));
       const bytes = await readFile(file);
       const headers = {'Content-Type': types[/\.[a-z]+$/.exec(file)?.[0]] ?? 'application/octet-stream',
-        'Content-Length': bytes.length, 'Cache-Control': 'no-store'};
+        'Content-Length': bytes.length, 'Cache-Control': path.includes('lifecycle') ? 'private, max-age=0' : 'no-store'};
       if (csp) headers['Content-Security-Policy'] = policy;
       response.writeHead(200, headers);
       response.end(bytes);
@@ -246,7 +257,7 @@ async function serve() {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);
   });
-  return {origin: `http://127.0.0.1:${server.address().port}`, requests, async close() {
+  return {origin: `http://127.0.0.1:${server.address().port}`, requests, lifecycleEvents, async close() {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
   }};
@@ -337,6 +348,245 @@ async function pageScenarios(t, browser) {
   } finally {
     await server.close();
   }
+}
+
+const lifecycleCall = (page, name, ...args) => page.evaluate(
+  `globalThis.titanLifecycle.${name}(...${JSON.stringify(args)})`);
+
+async function lifecycleReady(page, predicate = () => true) {
+  let last;
+  for (let attempt = 0; attempt < 300; ++attempt) {
+    try {
+      last = await page.evaluate('globalThis.titanLifecycle?.snapshot?.() ?? null');
+      if (last && predicate(last)) {
+        await lifecycleCall(page, 'ready');
+        return await lifecycleCall(page, 'snapshot');
+      }
+    } catch (cause) {
+      // A pending-write trial intentionally reloads before ready can return.
+      last = cause.message;
+    }
+    await delay(10);
+  }
+  assert.fail(`lifecycle page did not become ready: ${JSON.stringify(last)}`);
+}
+
+function assertFlat(samples, label) {
+  const first = samples[0], last = samples.at(-1);
+  diagnostic(`${label}: ${JSON.stringify(samples)}`);
+  assert.ok(last.documents <= first.documents, `${label}: retained documents ${first.documents} -> ${last.documents}`);
+  assert.ok(last.nodes <= first.nodes + 64, `${label}: retained DOM nodes ${first.nodes} -> ${last.nodes}`);
+  // Documents are the primary oracle. The bounded sentinels also make a
+  // whole-page leak visible without pinning exact engine byte accounting.
+  assert.ok(last.usedSize <= first.usedSize + 2 * 1024 * 1024, `${label}: retained JS heap`);
+  assert.ok(last.backingStorageSize <= first.backingStorageSize + 1024 * 1024, `${label}: retained Wasm storage`);
+}
+
+async function lifecycleControls(t, browser) {
+  const server = await serve();
+  const page = await browser.page();
+  try {
+    await page.goto(`${server.origin}/durable/lifecycle-control.html`);
+    for (let attempt = 0; !await page.evaluate('Boolean(globalThis.titanLifecycle)'); ++attempt) {
+      assert.ok(attempt < 300, 'lifecycle control module did not load');
+      await delay(10);
+    }
+    await t.test('ordinary SPA disposal removes the Window hook and both turn ports', async () => {
+      const report = await lifecycleCall(page, 'spa');
+      for (const round of report.rounds) {
+        assert.equal(round.stable, true);
+        assert.equal(round.cleanups, 1);
+        assert.equal(round.outcome.code, 'TITAN_BROWSER_DISPOSED');
+        assert.deepEqual(round.failures, []);
+        assert.equal(round.running.listeners, report.before.listeners + 1);
+        assert.equal(round.after.listeners, report.before.listeners);
+        assert.ok(round.running.created > report.before.created, 'the fixture never created a turn channel');
+        assert.equal(round.after.closed, round.after.created * 2, 'a turn port remained open');
+      }
+      assert.deepEqual(report.errors, []);
+    });
+    for (const mode of ['timer', 'crowd', 'retained', 'idle', 'coroutine', 'clean']) {
+      await t.test(`removed iframe: ${mode} has defined post-loss admission and trace`, async () => {
+        const {before, synthetic, after, errors} = await lifecycleCall(page, 'frame', mode);
+        assert.equal(synthetic, 42, 'an untrusted pagehide affected the instance');
+        assert.deepEqual(after.codes, Array(4).fill('TITAN_BROWSER_DISPOSED'));
+        assert.equal(after.stable, true);
+        assert.deepEqual(after.trace, before.trace, 'abandonment changed the last trace metadata');
+        assert.deepEqual(after.failures, [], 'page loss reported an engine failure');
+        assert.deepEqual(after.errors, [], 'gate rejection escaped observation');
+        assert.deepEqual(errors, []);
+        if (['crowd', 'retained', 'idle', 'coroutine'].includes(mode)) {
+          assert.equal(after.disposal, 'TITAN_BROWSER_DISPOSED');
+        }
+        if (mode === 'clean') assert.equal(after.disposal, null);
+        if (!['idle', 'coroutine', 'clean'].includes(mode)) {
+          assert.equal(after.outcome.code, 'TITAN_BROWSER_DISPOSED');
+        }
+      });
+    }
+    await t.test('three live iframe owners retire independently', async () => {
+      for (const {after, errors} of await lifecycleCall(page, 'multiple')) {
+        assert.deepEqual(after.codes, Array(4).fill('TITAN_BROWSER_DISPOSED'));
+        assert.equal(after.disposal, 'TITAN_BROWSER_DISPOSED');
+        assert.equal(after.stable, true);
+        assert.deepEqual(after.failures, []);
+        assert.deepEqual(after.errors, []);
+        assert.deepEqual(errors, []);
+      }
+    });
+    await t.test('module Worker disposal registers no Window hook', async () => {
+      const report = await lifecycleCall(page, 'worker');
+      assert.equal(report.windowType, 'undefined');
+      assert.equal(report.before.listeners, 0);
+      assert.equal(report.after.listeners, 0);
+      assert.equal(report.after.closed, report.after.created * 2);
+      assert.equal(report.stable, true);
+      assert.equal(report.cleanups, 1);
+      assert.equal(report.outcome.code, 'TITAN_BROWSER_DISPOSED');
+      assert.deepEqual(report.failures, []);
+      assert.deepEqual(report.errors, []);
+    });
+  } finally {
+    await page.close();
+    await server.close();
+  }
+}
+
+async function lifecycleReloads(t, launch) {
+  const server = await serve();
+  try {
+    // A fresh renderer for each arm is important: the deliberately suppressed
+    // negative control roots its old pages until the browser process exits.
+    for (const [mode, hook] of [['timer', 'suppressed'], ['timer', 'auto'], ['timer', 'normal'],
+      ['timer', 'force'], ['timer', 'early'], ['crowd', 'auto'], ['retained', 'auto'],
+      ['idle', 'auto'], ['coroutine', 'auto']]) {
+      await t.test(`same-tab reloads: ${mode}/${hook}`, async () => {
+        const browser = await launch(), page = await browser.page();
+        try {
+          const trial = `${mode}-${hook}`;
+          await page.goto(`${server.origin}/durable/lifecycle.html?mode=${mode}&hook=${hook}&trial=${trial}`);
+          await lifecycleReady(page);
+          const samples = [await page.memory()];
+          for (let cycle = 0; cycle < 3; ++cycle) {
+            if (hook === 'early') await lifecycleCall(page, 'beginDispose');
+            await page.reload();
+            await lifecycleReady(page);
+            samples.push(await page.memory());
+          }
+          if (hook === 'suppressed') {
+            assert.ok(samples.at(-1).documents >= samples[0].documents + 3,
+              `negative control did not retain three pages: ${JSON.stringify(samples)}`);
+            assert.ok(samples.at(-1).nodes >= samples[0].nodes + 1800, 'negative-control DOM sentinels did not survive');
+          } else {
+            assertFlat(samples, trial);
+            assert.deepEqual((await lifecycleCall(page, 'snapshot')).errors, []);
+            assert.ok(!server.lifecycleEvents.some(event =>
+              event.trial === trial && /^(unhandled|engine):/.test(event.value)));
+          }
+        } finally {
+          await page.close();
+          await browser.close();
+        }
+      });
+    }
+    await t.test('pending OPFS writes are force-terminated on actual reload', async () => {
+      const browser = await launch(), page = await browser.page();
+      try {
+        await page.goto(`${server.origin}/durable/lifecycle.html?mode=write&hook=normal&trial=write-pending`);
+        const snapshot = await lifecycleReady(page, value => value.cycle === 3);
+        const sample = await page.memory();
+        diagnostic(`pending write after three reloads: ${JSON.stringify(sample)}`);
+        assert.equal(sample.documents, 1, 'pending storage retained an earlier document');
+        assert.equal(snapshot.workers, 1, 'the storage worker did not run');
+        assert.deepEqual(snapshot.errors, []);
+        const events = server.lifecycleEvents.filter(event => event.trial === 'write-pending');
+        assert.equal(events.filter(event => event.value === 'pending-sync').length, 3);
+        assert.equal(events.filter(event => event.value === 'explicit:TITAN_BROWSER_DISPOSED_DIRTY').length, 3,
+          `interrupted writes did not report lost durability: ${JSON.stringify(events)}`);
+        assert.ok(!events.some(event => /^(unhandled|engine):/.test(event.value)));
+      } finally {
+        await page.close();
+        await browser.close();
+      }
+    });
+    await t.test('a synchronous callback trap retires a previously parked drive', async () => {
+      const browser = await launch(), page = await browser.page();
+      try {
+        await page.goto(`${server.origin}/durable/lifecycle.html?trial=poisoned`);
+        await lifecycleReady(page);
+        const before = await page.memory();
+        const report = await lifecycleCall(page, 'trap');
+        assert.equal(report.failures.length, 1, 'the real trap did not poison the instance');
+        assert.equal(report.outcome.code, report.failures[0].code, 'the first engine fault was replaced');
+        assert.deepEqual(report.errors, []);
+        await page.reload(); await lifecycleReady(page);
+        assertFlat([before, await page.memory()], 'poisoned drive');
+      } finally {
+        await page.close();
+        await browser.close();
+      }
+    });
+    await t.test('a real BFCache restore preserves a live instance when the browser admits it', async child => {
+      const browser = await launch(), page = await browser.page();
+      try {
+        await page.goto(`${server.origin}/durable/lifecycle.html?trial=bfcache`);
+        const before = await lifecycleReady(page);
+        await page.goto(`${server.origin.replace('127.0.0.1', 'localhost')}/durable/lifecycle-control.html`);
+        await page.back();
+        const after = await lifecycleReady(page);
+        if (!after.shown.includes(true)) {
+          child.skip('capability: this Chromium navigation did not enter the back/forward cache');
+          return;
+        }
+        assert.equal(after.nonce, before.nonce, 'a new page was mistaken for a BFCache restore');
+        assert.equal(await lifecycleCall(page, 'ping'), 42);
+        assert.deepEqual(after.errors, []);
+        assert.ok(!server.lifecycleEvents.some(event =>
+          event.trial === 'bfcache' && /^(dispose|engine|unhandled):/.test(event.value)));
+        await lifecycleCall(page, 'dispose');
+      } finally {
+        await page.close();
+        await browser.close();
+      }
+    });
+  } finally { await server.close(); }
+}
+
+if (!engines.length) {
+  test('Node 26: ordinary JSPI disposal is unchanged without a Window', images, async () => {
+    let registrations = 0;
+    const add = globalThis.addEventListener;
+    globalThis.addEventListener = () => { registrations++; };
+    try {
+      for (const force of [false, true]) {
+        const scenario = await startLifecycle(pathToFileURL(image('lifecycle', '.mjs')).href);
+        const promise = scenario.instance.dispose(force ? {force: true} : undefined);
+        assert.equal(promise, scenario.instance.dispose());
+        await promise; await scenario.running;
+        assert.equal(scenario.outcome.code, 'TITAN_BROWSER_DISPOSED');
+        assert.equal(scenario.notes.filter(note => note === 'cleanup').length, 1);
+        assert.deepEqual(scenario.failures, []);
+      }
+      assert.equal(registrations, 0);
+    } finally {
+      if (add === undefined) delete globalThis.addEventListener;
+      else globalThis.addEventListener = add;
+    }
+  });
+  test('Chromium: page-loss JSPI stack retirement and lifecycle controls', images, async t => {
+    const chrome = await chromium(t);
+    if (!chrome) return;
+    await lifecycleReloads(t, () => launchChromium(chrome));
+    const browser = await launchChromium(chrome);
+    try { await lifecycleControls(t, browser); } finally { await browser.close(); }
+  });
+}
+
+for (const engine of engines) {
+  test(`Playwright ${engine}: lifecycle admission, iframe loss and Worker cleanup`, images, async t => {
+    const browser = await launchPlaywright(engine);
+    try { await lifecycleControls(t, browser); } finally { await browser.close(); }
+  });
 }
 
 // A DevTools protocol connection over Chromium's --remote-debugging-pipe.
@@ -435,6 +685,12 @@ async function launchChromium(chrome) {
       const {sessionId: session} = await devtools.request('Target.attachToTarget', {targetId, flatten: true});
       await devtools.request('Page.enable', {}, session);
       await devtools.request('Runtime.enable', {}, session);
+      const evaluate = async expression => {
+        const {result, exceptionDetails} = await devtools.request('Runtime.evaluate', {
+          expression, awaitPromise: true, returnByValue: true}, session);
+        if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+        return result.value;
+      };
       const load = async navigate => {
         const loaded = devtools.event('Page.loadEventFired', session);
         // Awaited below, or abandoned when the navigation itself fails.
@@ -446,13 +702,20 @@ async function launchChromium(chrome) {
       return {
         goto: url => bounded(load(() => devtools.request('Page.navigate', {url}, session)), `goto ${url}`),
         reload: () => bounded(load(() => devtools.request('Page.reload', {ignoreCache: true}, session)), 'reload'),
-        call: (name, ...args) => bounded((async () => {
-          const {result, exceptionDetails} = await devtools.request('Runtime.evaluate', {
-            expression: `globalThis.titanDurable.${name}(...${JSON.stringify(args)})`,
-            awaitPromise: true, returnByValue: true}, session);
-          if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
-          return result.value;
-        })(), `${name} ${JSON.stringify(args)}`),
+        call: (name, ...args) => bounded(evaluate(
+          `globalThis.titanDurable.${name}(...${JSON.stringify(args)})`), `${name} ${JSON.stringify(args)}`),
+        evaluate: expression => bounded(evaluate(expression), 'evaluate page'),
+        memory: () => bounded((async () => {
+          await devtools.request('HeapProfiler.collectGarbage', {}, session);
+          return {...await devtools.request('Memory.getDOMCounters', {}, session),
+            ...await devtools.request('Runtime.getHeapUsage', {}, session)};
+        })(), 'collect and measure page'),
+        back: () => bounded((async () => {
+          const history = await devtools.request('Page.getNavigationHistory', {}, session);
+          assert.ok(history.currentIndex > 0, 'no preceding history entry');
+          await devtools.request('Page.navigateToHistoryEntry',
+            {entryId: history.entries[history.currentIndex - 1].id}, session);
+        })(), 'back navigation'),
         close: () => bounded(devtools.request('Target.closeTarget', {targetId}), 'close page'),
       };
     })(), 'open page'),
@@ -494,6 +757,8 @@ async function launchPlaywright(engine) {
         reload: () => bounded(page.reload({waitUntil: 'load'}).then(() => {}), 'reload'),
         call: (name, ...args) => bounded(page.evaluate(([name, args]) => globalThis.titanDurable[name](...args),
           [name, args]), `${name} ${JSON.stringify(args)}`),
+        evaluate: expression => bounded(page.evaluate(expression), 'evaluate page'),
+        back: () => bounded(page.goBack({waitUntil: 'commit'}).then(() => {}), 'back navigation'),
         close: () => bounded(page.close(), 'close page'),
       };
     })(), 'open page'),

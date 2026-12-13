@@ -66,6 +66,10 @@ for _, target in ipairs({
   -- runtimes, and the stock-novfs control links none of them. Both run main in a Task.
   {name="durable", owner="durable", tree=durable, bootstrap=true, imports={"entry", "vfs", "sqlite3", "process"}},
   {name="stock-novfs", owner="stock_novfs", tree=durable, bootstrap=true, imports={"entry"}},
+  -- Page-loss cases keep genuine JSPI stacks parked, with and without an
+  -- async shutdown driver. lifecycle starts its Runtime explicitly.
+  {name="lifecycle", owner="lifecycle", tree=durable, imports={"entry", "vfs"}},
+  {name="lifecycle-coroutine", owner="lifecycle_coroutine", tree=durable, imports={"entry"}},
   -- The cross-engine Web Worker titan.os virtual-process gate (os-process.test.mjs).
   {name="os-process", owner="os.browser_tests", tree=path.join(repository, "spec/stdlib/titan"),
     imports={"entry", "vfs", "process"}},
