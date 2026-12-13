@@ -418,10 +418,10 @@ function bridgeImports(bridge) {
       respond(response, state, () => bridge.hostCancel(state >>> 0, slot >>> 0, generation >>> 0)),
     titan_browser_host_op: (state, op, slot, generation, member, memberLength, sub, subLength,
         argc, args, response) =>
-      respond(response, state, () => bridge.hostOp(
-        state >>> 0, op >>> 0, slot >>> 0, generation >>> 0,
+      bridge.importResponse(response >>> 0, state >>> 0, undefined,
+        op >>> 0, slot >>> 0, generation >>> 0,
         member >>> 0, memberLength >>> 0, sub >>> 0, subLength >>> 0,
-        argc >>> 0, args >>> 0)),
+        argc >>> 0, args >>> 0),
     titan_browser_host_bytes_sink: (state, op, slot, generation, src, srcLength, text, textLength,
         argc, params, response) =>
       respond(response, state, () => bridge.hostBytesSink(

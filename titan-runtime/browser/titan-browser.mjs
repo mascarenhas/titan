@@ -19,6 +19,9 @@ const weakSetHas = uncurryThis(WeakSet.prototype.has);
 const weakMapGet = uncurryThis(WeakMap.prototype.get);
 const weakMapSet = uncurryThis(WeakMap.prototype.set);
 const stringIsWellFormed = uncurryThis(String.prototype.isWellFormed);
+const stringCharCodeAt = uncurryThis(String.prototype.charCodeAt);
+const mapGet = uncurryThis(Map.prototype.get);
+const arrayFrom = Array.from;
 const utf8Decoder = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
 const textDecode = uncurryThis(TextDecoder.prototype.decode);
 const utf8Encoder = new TextEncoder();
@@ -123,6 +126,9 @@ const EMPTY_DECODED = Object.freeze({
   values: EMPTY_VALUES, firstKind: 0, entries: null,
   callables: null, newSyncCallables: null, optionArgIndices: null,
 });
+const CHECK_ARGUMENTS = Object.freeze({__proto__: null, checkCaps: true});
+const INSTANCEOF_ARGUMENTS = Object.freeze({__proto__: null, checkCaps: false});
+const maxInvokeArity = 8;
 // titan/browser.h's asserted wasm32 layout and discriminants.
 const valueSize = 32;
 const optionEntrySize = 40;
@@ -134,6 +140,7 @@ const syncExposeCallable = 1;
 const syncRequireSyncPin = 2;
 const kind = Object.freeze({nil: 0, boolean: 1, integer: 2, float: 3,
   string: 4, bytes: 5, handle: 6, callable: 7, request: 8, syncCallable: 9, options: 10});
+const NIL_RESPONSE = Object.freeze({__proto__: null, kind: kind.nil, value: undefined});
 const startMode = Object.freeze({start: 0, listen: 1, invokeAsync: 2, callAsync: 3, awaitPromise: 4});
 const opKind = Object.freeze({get: 1, set: 2, invoke: 3, construct: 4, instanceof: 5,
   getPath: 6, setPath: 7, invokePath: 8});
@@ -1032,6 +1039,62 @@ function compileReflectionManifest(raw) {
   return {byPrototype, byCtor, byTarget, byNominal, bindingCaps, bindingPolicies, bindingsAsync};
 }
 
+// Only manifest strings enter this index. It supplies text, never a rule or a
+// target: every call still checks capabilities, owners and shadowing afresh.
+const maxIndexedName = 64;
+function memberFingerprint(length, first, middle, last) {
+  return (length << 24) | (first << 16) | (middle << 8) | last;
+}
+
+function indexMemberNames(reflection) {
+  const names = new Map();
+  function add(rules) {
+    for (const name of rules.keys()) {
+      const n = name.length;
+      if (n > maxIndexedName || /[^\x00-\x7f]/.test(name)) continue;
+      const key = memberFingerprint(n, stringCharCodeAt(name, 0),
+        stringCharCodeAt(name, n >> 1), stringCharCodeAt(name, n - 1));
+      const bucket = names.get(key);
+      if (bucket === undefined) names.set(key, [name]);
+      else if (bucket && !bucket.includes(name)) {
+        // Don't turn a large set of collisions into a linear scan per call.
+        if (bucket.length === 8) names.set(key, null);
+        else bucket.push(name);
+      }
+    }
+  }
+  for (const table of [reflection.byPrototype, reflection.byTarget, reflection.byNominal]) {
+    for (const brand of table.values()) {
+      add(brand.get);
+      add(brand.set);
+      add(brand.invoke);
+    }
+  }
+  for (const ctor of reflection.byCtor.values()) {
+    add(ctor.staticGet);
+    add(ctor.staticSet);
+    add(ctor.staticInvoke);
+  }
+  return names;
+}
+
+// Array.from defines own dense slots, even in the presence of inherited
+// numeric setters. No host operation ever receives either array by reference.
+function invokeFrame(length) {
+  const shape = {__proto__: null, length};
+  return {
+    values: arrayFrom(shape), entries: arrayFrom(shape), firstKind: 0,
+    callables: null, newSyncCallables: null, optionArgIndices: null,
+  };
+}
+
+function checkedInteger(value) {
+  if (value < -(1n << 63n) || value >= 1n << 63n) {
+    throw new TypeError('browser integer argument must be a signed i64 BigInt');
+  }
+  return value;
+}
+
 function prepareAsyncSignal(callArgs, optionArgIndices, argOffset, policy) {
   if (policy.signalArg === null || policy.signalArg === undefined) return {controller: undefined, cancelFn: undefined};
   const k = policy.signalArg, prop = policy.signalProp || 'signal';
@@ -1674,6 +1737,10 @@ class BrowserOwner {
     this.callables = new Map();
     this.syncCallables = new Map();
     this.reflection = options.reflection;
+    this.memberNames = this.reflection && indexMemberNames(this.reflection);
+    this.memoryViews = undefined;
+    this.invokeFrames = undefined;
+    this.hostOpDepth = 0;
     this.slots = new Map();
     this.freeSlots = [];
     this.nextSlot = 1;
@@ -2039,7 +2106,7 @@ class BrowserOwner {
     });
     const argv = this.allocate(encoded.length * 4, allocations);
     const lengths = this.allocate(encoded.length * 4, allocations);
-    const view = this.heapView();
+    const view = this.memorySlice(0, 0).view;
     for (let index = 0; index < encoded.length; ++index) {
       dvSetUint32(view, argv + index * 4, pointers[index], true);
       dvSetUint32(view, lengths + index * 4, getTypedArrayByteLength(encoded[index]), true);
@@ -2483,53 +2550,72 @@ class BrowserOwner {
     this.freeSlots.push({slot, generation});
   }
 
-  memorySlice() {
-    if (this.module.memory) {
-      const buf = getWasmMemoryBuffer(this.module.memory);
-      return {buf, base: 0, total: bufferByteLength(buf)};
-    }
-    const heap = this.module.HEAPU8;
-    return {buf: getTypedArrayBuffer(heap), base: getTypedArrayByteOffset(heap), total: getTypedArrayByteLength(heap)};
+  clearBridgeCaches() {
+    this.memoryViews = this.memberNames = this.invokeFrames = undefined;
   }
 
-  heapView(pointer = 0, length = undefined) {
-    const {buf, base, total} = this.memorySlice();
-    const effLen = length === undefined ? total : length;
-    if (!Number.isSafeInteger(pointer) || !Number.isSafeInteger(effLen) ||
-        pointer < 0 || effLen < 0 || pointer + effLen > total) {
-      throw failure('PROTOCOL', 'browser bridge memory range is invalid');
-    }
-    return new NativeDataView(buf, base + pointer, effLen);
-  }
-
-  zeroMemory(pointer, length) {
-    const {buf, base, total} = this.memorySlice();
+  // Revalidate on every access. A resizable memory can grow without changing
+  // identity; a replacement HEAPU8 can move within the same backing store.
+  // No caller may keep these views across host code or a Wasm allocation.
+  memorySlice(pointer, length) {
+    const memory = this.module.memory;
+    const heap = memory ? undefined : this.module.HEAPU8;
+    const buf = memory ? getWasmMemoryBuffer(memory) : getTypedArrayBuffer(heap);
+    const base = memory ? 0 : getTypedArrayByteOffset(heap);
+    const total = memory ? bufferByteLength(buf) : getTypedArrayByteLength(heap);
     if (!Number.isSafeInteger(pointer) || !Number.isSafeInteger(length) ||
         pointer < 0 || length < 0 || pointer + length > total) {
       throw failure('PROTOCOL', 'browser bridge memory range is invalid');
     }
-    if (length) taFill(new NativeUint8Array(buf, base + pointer, length), 0);
+    let slice = this.memoryViews;
+    if (!slice || slice.buf !== buf || slice.base !== base || slice.total !== total) {
+      slice = this.memoryViews = {buf, base, total, shared: !isArrayBuffer(buf),
+        view: new NativeDataView(buf, base, total), bytes: new NativeUint8Array(buf, base, total)};
+    }
+    return slice;
+  }
+
+  heapView(pointer, length) {
+    const {buf, base} = this.memorySlice(pointer, length);
+    return new NativeDataView(buf, base + pointer, length);
+  }
+
+  zeroMemory(pointer, length) {
+    const {bytes} = this.memorySlice(pointer, length);
+    if (length) taFill(bytes, 0, pointer, pointer + length);
   }
 
   writeMemory(pointer, bytes) {
     const length = getTypedArrayByteLength(bytes);
-    const {buf, base, total} = this.memorySlice();
-    if (!Number.isSafeInteger(pointer) || !Number.isSafeInteger(length) ||
-        pointer < 0 || length < 0 || pointer + length > total) {
-      throw failure('PROTOCOL', 'browser bridge memory range is invalid');
-    }
-    if (length) taSet(new NativeUint8Array(buf, base + pointer, length), bytes);
+    const slice = this.memorySlice(pointer, length);
+    if (length) taSet(slice.bytes, bytes, pointer);
   }
 
   bytesAt(pointer, length) {
-    const {buf, base, total} = this.memorySlice();
-    if (!Number.isSafeInteger(pointer) || !Number.isSafeInteger(length) ||
-        pointer < 0 || length < 0 || pointer + length > total) {
-      throw failure('PROTOCOL', 'browser bridge memory range is invalid');
-    }
+    const {buf, base} = this.memorySlice(pointer, length);
     const copy = new NativeUint8Array(length);
     if (length) taSet(copy, new NativeUint8Array(buf, base + pointer, length));
     return copy;
+  }
+
+  memberName(pointer, length) {
+    const {bytes, shared} = this.memorySlice(pointer, length);
+    // A Lua string address is recyclable. Verify every byte, and never make
+    // multiple passes over mutable shared memory: decode an isolated copy.
+    if (!shared && length > 0 && length <= maxIndexedName) {
+      const key = memberFingerprint(length, bytes[pointer],
+        bytes[pointer + (length >> 1)], bytes[pointer + length - 1]);
+      const bucket = mapGet(this.memberNames, key);
+      if (bucket) {
+        for (let i = 0; i < bucket.length; ++i) {
+          const name = bucket[i];
+          let j = 0;
+          while (j < length && bytes[pointer + j] === stringCharCodeAt(name, j)) ++j;
+          if (j === length) return name;
+        }
+      }
+    }
+    return textDecode(utf8Decoder, this.bytesAt(pointer, length));
   }
 
   registerCallable(state, slot, generation) {
@@ -2681,12 +2767,7 @@ class BrowserOwner {
     return args.map(value => {
       if (value === null || value === undefined) return {kind: kind.nil};
       if (typeof value === 'boolean') return {kind: kind.boolean, value};
-      if (typeof value === 'bigint') {
-        if (value < -(1n << 63n) || value >= 1n << 63n) {
-          throw new TypeError('browser integer argument must be a signed i64 BigInt');
-        }
-        return {kind: kind.integer, value};
-      }
+      if (typeof value === 'bigint') return {kind: kind.integer, value: checkedInteger(value)};
       if (typeof value === 'number') return {kind: kind.float, value};
       if (typeof value === 'string') return {kind: kind.string, bytes: encodeString(value)};
       if (isUint8Array(value) && !keepUint8Handle) return {kind: kind.bytes, bytes: copiedBytes(value)};
@@ -2807,17 +2888,17 @@ class BrowserOwner {
     return obj;
   }
 
-  decodeValues(expectedState, pointer, count, opts = {checkCaps: true}) {
+  decodeValues(expectedState, pointer, count, opts = CHECK_ARGUMENTS, frame = undefined) {
     if (count === 0) return EMPTY_DECODED;
-    const view = this.heapView(pointer, count * valueSize);
-    const values = new Array(count);
-    const decoded = {
-      values, firstKind: 0, entries: null,
+    const {view} = this.memorySlice(pointer, count * valueSize);
+    const decoded = frame ?? {
+      values: new Array(count), firstKind: 0, entries: null,
       callables: null, newSyncCallables: null, optionArgIndices: null,
     };
+    const values = decoded.values;
     try {
       for (let index = 0; index < count; ++index) {
-        const address = index * valueSize, type = dvGetUint32(view, address, true);
+        const address = pointer + index * valueSize, type = dvGetUint32(view, address, true);
         if (index === 0) decoded.firstKind = type;
         if (type <= kind.bytes) {
           values[index] = this.decodeScalarOrBytes(view, address, type);
@@ -3424,9 +3505,7 @@ class BrowserOwner {
   // W1-C6: Validate descriptor, owner chain, shadowing, writability and createOwn
   // BEFORE commitDecoded so denied ops leave fresh callables unexposed and rolled back.
   prepareMemberAction(target, opName, member, rule) {
-    if (opName === 'invoke') {
-      return {kind: 'invoke', fn: this.prepareMemberMethod(target, member, rule)};
-    }
+    if (opName === 'invoke') return this.prepareMemberMethod(target, member, rule);
     if (rule.dispatch === 'pinned-setter') {
       assertUnshadowedOwner(target, rule.owner, member);
       return {kind: 'setter', fn: rule.set};
@@ -3463,7 +3542,7 @@ class BrowserOwner {
   }
 
   execPreparedAction(target, member, action, args) {
-    if (action.kind === 'invoke') return reflectApply(action.fn, target, args);
+    if (typeof action === 'function') return reflectApply(action, target, args);
     if (action.kind === 'setter') { reflectApply(action.fn, target, [args[0]]); return undefined; }
     if (!reflectDefineProperty(target, member, dataDesc(args[0], action.kind === 'define-new'))) {
       throw new TypeError(`browser reflection failed to ${action.kind === 'define-new' ? 'define' : 'set'} '${member}'`);
@@ -3474,8 +3553,18 @@ class BrowserOwner {
   hostOp(state, op, slot, generation, memberPtr, memberLen, subPtr, subLen, argc, argsPtr) {
     if (!this.reflection) throw this.capabilityError('browser reflection is not enabled');
     const entry = this.getSlot(state, slot, generation, 'value');
-    const decoded = this.decodeValues(state, argsPtr, argc, {checkCaps: op !== opKind.instanceof});
+    // Only a top-level synchronous invoke may lease scratch. A host method
+    // (or a descriptor trap) can reenter here at any arity. hostStart and
+    // completions may retain their decoded arrays, so always own theirs.
+    let frame, decoded;
+    this.hostOpDepth++;
     try {
+      if (this.hostOpDepth === 1 && op === opKind.invoke && argc > 0 && argc <= maxInvokeArity) {
+        const frames = this.invokeFrames ??= objectCreate(null);
+        frame = frames[argc] ??= invokeFrame(argc);
+      }
+      decoded = this.decodeValues(state, argsPtr, argc,
+        op === opKind.instanceof ? INSTANCEOF_ARGUMENTS : CHECK_ARGUMENTS, frame);
       if (op === opKind.construct) {
         if ((entry.rights & CAP_CONSTRUCT) === 0) {
           throw this.capabilityError('browser handle lacks construct capability');
@@ -3513,7 +3602,7 @@ class BrowserOwner {
       if ((entry.rights & CAP_REFLECT) === 0) {
         throw this.capabilityError('browser handle lacks reflection capability');
       }
-      const member = textDecode(utf8Decoder, this.bytesAt(memberPtr, memberLen));
+      const member = this.memberName(memberPtr, memberLen);
       if (!member || FORBIDDEN_MEMBERS.has(member)) {
         throw this.capabilityError(`browser reflection member '${member}' is forbidden`);
       }
@@ -3542,11 +3631,11 @@ class BrowserOwner {
         this.inHost++;
         try { out = this.execPreparedAction(entry.value, member, action, decoded.values); }
         finally { this.inHost--; }
-        if (op === opKind.set) return {kind: kind.nil, value: undefined, state};
+        if (op === opKind.set || out === undefined || out === null) return NIL_RESPONSE;
         return {value: out, state, meta: this.computePolicyEgressMeta(rule, out)};
       }
       if (op === opKind.getPath || op === opKind.setPath || op === opKind.invokePath) {
-        const sub = textDecode(utf8Decoder, this.bytesAt(subPtr, subLen));
+        const sub = this.memberName(subPtr, subLen);
         if (!sub || FORBIDDEN_MEMBERS.has(sub)) {
           throw this.capabilityError(`browser reflection path member '${sub}' is forbidden`);
         }
@@ -3575,44 +3664,40 @@ class BrowserOwner {
         this.inHost++;
         try { out = this.execPreparedAction(mid, sub, action2, decoded.values); }
         finally { this.inHost--; }
-        if (op === opKind.setPath) return {kind: kind.nil, value: undefined, state};
+        if (op === opKind.setPath || out === undefined || out === null) return NIL_RESPONSE;
         return {value: out, state, meta: this.computePolicyEgressMeta(rule2, out)};
       }
       throw failure('PROTOCOL', 'unknown browser host_op kind');
     } catch (cause) {
-      this.rollbackDecoded(decoded);
+      // A partial decode already rolled back its provisional pins.
+      if (decoded) this.rollbackDecoded(decoded);
       throw cause;
+    } finally {
+      if (frame) {
+        for (let i = 0; i < argc; ++i) frame.values[i] = frame.entries[i] = undefined;
+        frame.callables = frame.newSyncCallables = frame.optionArgIndices = null;
+        frame.firstKind = 0;
+      }
+      this.hostOpDepth--;
     }
   }
 
   // --- §3.3 Mode 1 Retained TypedArray + Mode 2 Zero-Copy Leaf Sinks ---
-  getMemoryBuffer() {
-    return getWasmMemoryBuffer(this.module.memory);
-  }
-
-  checkMemoryRange(memBuf, pointer, length) {
-    const total = bufferByteLength(memBuf);
-    if (!Number.isSafeInteger(pointer) || !Number.isSafeInteger(length) ||
-        pointer < 0 || length < 0 || pointer + length > total) {
-      throw failure('PROTOCOL', 'browser bridge memory range is invalid');
-    }
-  }
-
   readU32Params(paramsPtr, argc) {
     const out = new Array(argc);
     if (argc === 0) return out;
-    const memBuf = this.getMemoryBuffer();
-    const byteLen = argc * 4;
-    this.checkMemoryRange(memBuf, paramsPtr, byteLen);
-    const dv = new NativeDataView(memBuf, paramsPtr, byteLen);
-    for (let i = 0; i < argc; ++i) out[i] = dvGetUint32(dv, i * 4, true);
+    const {view} = this.memorySlice(paramsPtr, argc * 4);
+    for (let i = 0; i < argc; ++i) out[i] = dvGetUint32(view, paramsPtr + i * 4, true);
     return out;
   }
 
+  memoryBytes(pointer, length) {
+    const {buf, base} = this.memorySlice(pointer, length);
+    return new NativeUint8Array(buf, base + pointer, length);
+  }
+
   copyFromMemory(dstView, srcPtr, srcLen) {
-    const memBuf = this.getMemoryBuffer();
-    this.checkMemoryRange(memBuf, srcPtr, srcLen);
-    taSet(dstView, new NativeUint8Array(memBuf, srcPtr, srcLen));
+    taSet(dstView, this.memoryBytes(srcPtr, srcLen));
   }
 
   decodeIsolatedUtf8(textPtr, textLen) {
@@ -3634,7 +3719,7 @@ class BrowserOwner {
     const taKind = tag ? tagToKind[tag] : undefined;
     if (!taKind) throw new TypeError('browser handle is not a supported TypedArray');
     const dstBuf = getTypedArrayBuffer(dst);
-    if (dstBuf === this.getMemoryBuffer()) {
+    if (dstBuf === this.memorySlice(0, 0).buf) {
       throw failure('HANDLE', 'browser TypedArray backed by WebAssembly memory is not allowed');
     }
     if (isBufferDetached(dstBuf)) {
@@ -3697,13 +3782,13 @@ class BrowserOwner {
   // A pixel view over Wasm memory for a typed WebGL pixel op: the element
   // type `pixelType` names, aligned, inside linear memory. A nil pointer with
   // no bytes is an empty view.
-  webglPixelView(memBuf, pixelType, ptr, len, label) {
+  webglPixelView(pixelType, ptr, len, label) {
     const px = webglPixelTypeMap[pixelType];
     if (!px) throw new RangeError(`unsupported WebGL pixel_type for zero-copy ${label}`);
     const [ViewCtor, W] = px;
     if (len % W !== 0 || ptr % W !== 0) throw new RangeError('browser WebGL pixel buffer alignment mismatch');
-    this.checkMemoryRange(memBuf, ptr, len);
-    return new ViewCtor(memBuf, ptr, len / W);
+    const {buf, base} = this.memorySlice(ptr, len);
+    return new ViewCtor(buf, base + ptr, len / W);
   }
 
   hostBytesSink(state, op, slot, generation, srcPtr, srcLen, textPtr, textLen, argc, paramsPtr) {
@@ -3713,13 +3798,10 @@ class BrowserOwner {
         if (argc !== 0) throw failure('PROTOCOL', 'blob sink expects 0 params');
         if (typeof NativeBlob !== 'function') throw new RangeError('browser Blob is unavailable');
         const blobOpts = makeBlobOpts(this.decodeIsolatedUtf8(textPtr, textLen));
-        const memBuf0 = this.getMemoryBuffer();
-        this.checkMemoryRange(memBuf0, srcPtr, srcLen);
+        const {shared} = this.memorySlice(srcPtr, srcLen);
         // Direct WebIDL transient borrow ONLY on positive opt-in + non-shared ArrayBuffer.
-        if (this.options.directBlobBorrow === true && isArrayBuffer(memBuf0)) {
-          const memBuf = this.getMemoryBuffer();
-          this.checkMemoryRange(memBuf, srcPtr, srcLen);
-          const blob = new NativeBlob(oneShotIterable(new NativeUint8Array(memBuf, srcPtr, srcLen)), blobOpts);
+        if (this.options.directBlobBorrow === true && !shared) {
+          const blob = new NativeBlob(oneShotIterable(this.memoryBytes(srcPtr, srcLen)), blobOpts);
           return {kind: kind.handle, value: blob, state, meta: {rights: baseOwnedRights}};
         }
         const copyBuf = new NativeArrayBuffer(srcLen);
@@ -3802,9 +3884,7 @@ class BrowserOwner {
         if (argc !== 2) throw failure('PROTOCOL', 'webglBufferSub expects 2 params');
         const [target, dstByteOffset] = this.readU32Params(paramsPtr, 2);
         const gl = this.authorizeWebGLSink(state, slot, generation, 'bufferSubData');
-        const memBuf = this.getMemoryBuffer();
-        this.checkMemoryRange(memBuf, srcPtr, srcLen);
-        const transient = new NativeUint8Array(memBuf, srcPtr, srcLen);
+        const transient = this.memoryBytes(srcPtr, srcLen);
         this.inHost++;
         try { gl.fn(gl.ctx, target, dstByteOffset, transient); }
         finally { this.inHost--; }
@@ -3814,13 +3894,7 @@ class BrowserOwner {
         if (argc !== 8) throw failure('PROTOCOL', 'webglTexSub2d expects 8 params');
         const [target, level, xoffset, yoffset, width, height, format, pixelType] = this.readU32Params(paramsPtr, 8);
         const gl = this.authorizeWebGLSink(state, slot, generation, 'texSubImage2D');
-        const px = webglPixelTypeMap[pixelType];
-        if (!px) throw new RangeError('unsupported WebGL pixel_type for zero-copy texSubImage2D');
-        const [ViewCtor, W] = px;
-        if (srcLen % W !== 0 || srcPtr % W !== 0) throw new RangeError('browser WebGL pixel buffer alignment mismatch');
-        const memBuf = this.getMemoryBuffer();
-        this.checkMemoryRange(memBuf, srcPtr, srcLen);
-        const transient = new ViewCtor(memBuf, srcPtr, srcLen / W);
+        const transient = this.webglPixelView(pixelType, srcPtr, srcLen, 'texSubImage2D');
         this.inHost++;
         try { gl.fn(gl.ctx, target, level, xoffset, yoffset, width, height, format, pixelType, transient); }
         finally { this.inHost--; }
@@ -3830,10 +3904,9 @@ class BrowserOwner {
         if (argc !== 2) throw failure('PROTOCOL', 'webglBufferData expects 2 params');
         const [target, usage] = this.readU32Params(paramsPtr, 2);
         const gl = this.authorizeWebGLSink(state, slot, generation, 'bufferData');
-        const memBuf = this.getMemoryBuffer();
-        this.checkMemoryRange(memBuf, srcPtr, srcLen);
+        const {buf, base} = this.memorySlice(srcPtr, srcLen);
         // No bytes: the size overload allocates an empty store.
-        const data = srcLen === 0 ? 0 : new NativeUint8Array(memBuf, srcPtr, srcLen);
+        const data = srcLen === 0 ? 0 : new NativeUint8Array(buf, base + srcPtr, srcLen);
         this.inHost++;
         try { gl.fn(gl.ctx, target, data, usage); }
         finally { this.inHost--; }
@@ -3845,7 +3918,7 @@ class BrowserOwner {
         const gl = this.authorizeWebGLSink(state, slot, generation, 'texImage2D');
         // A nil source allocates the texture's storage without data.
         const pixels = srcPtr === 0 && srcLen === 0 ? null
-          : this.webglPixelView(this.getMemoryBuffer(), pixelType, srcPtr, srcLen, 'texImage2D');
+          : this.webglPixelView(pixelType, srcPtr, srcLen, 'texImage2D');
         this.inHost++;
         try { gl.fn(gl.ctx, target, level, internalFormat, width, height, 0, format, pixelType, pixels); }
         finally { this.inHost--; }
@@ -3855,7 +3928,7 @@ class BrowserOwner {
         if (argc !== 6) throw failure('PROTOCOL', 'webglReadPixels expects 6 params');
         const [x, y, width, height, format, pixelType] = this.readU32Params(paramsPtr, 6);
         const gl = this.authorizeWebGLSink(state, slot, generation, 'readPixels');
-        const view = this.webglPixelView(this.getMemoryBuffer(), pixelType, srcPtr, srcLen, 'readPixels');
+        const view = this.webglPixelView(pixelType, srcPtr, srcLen, 'readPixels');
         this.inHost++;
         try { gl.fn(gl.ctx, x | 0, y | 0, width, height, format, pixelType, view); }
         finally { this.inHost--; }
@@ -3871,12 +3944,11 @@ class BrowserOwner {
             width > Math.floor(0xffffffff / 4 / height) || width * height * 4 !== srcLen) {
           throw new RangeError('browser ImageData dimensions do not match RGBA byte length');
         }
-        const memBuf = this.getMemoryBuffer();
         // ImageData cannot wrap shared memory, and a copy would only snapshot
         // bytes another agent may be changing.
-        if (!isArrayBuffer(memBuf)) throw new TypeError('browser canvas sink needs a non-shared Wasm memory');
-        this.checkMemoryRange(memBuf, srcPtr, srcLen);
-        const image = new NativeImageData(new NativeUint8ClampedArray(memBuf, srcPtr, srcLen), width, height);
+        if (this.memorySlice(0, 0).shared) throw new TypeError('browser canvas sink needs a non-shared Wasm memory');
+        const {buf, base} = this.memorySlice(srcPtr, srcLen);
+        const image = new NativeImageData(new NativeUint8ClampedArray(buf, base + srcPtr, srcLen), width, height);
         this.inHost++;
         try {
           if (hasDirty) canvas.fn(canvas.ctx, image, dx | 0, dy | 0, dirtyX | 0, dirtyY | 0, dirtyWidth, dirtyHeight);
@@ -4520,20 +4592,28 @@ class BrowserOwner {
     return {kind: kind.nil, value: undefined};
   }
 
-  importResponse(pointer, state, action) {
-    const allocations = [], handles = [];
+  // The high-frequency reflection import passes its operands directly rather
+  // than allocating an action closure. Both forms share the same transaction.
+  importResponse(pointer, state, action, op, slot, generation, member, memberLen, sub, subLen, argc, args) {
+    let allocations, handles;
     try {
       if (this.terminal) throw this.terminal;
       this.zeroMemory(pointer, 56);
-      const result = action();
+      const result = action === undefined
+        ? this.hostOp(state, op, slot, generation, member, memberLen, sub, subLen, argc, args)
+        : action();
       if (this.terminal) throw this.terminal;
-      this.writeResponseValue(pointer + 8, state, result.kind, result.value, allocations, handles, result.meta);
+      if (!this.writeScalarResponse(pointer + 8, state, result.kind, result.value)) {
+        allocations = [];
+        handles = [];
+        this.writeResponseValue(pointer + 8, state, result.kind, result.value, allocations, handles, result.meta);
+      }
       if (this.terminal) throw this.terminal;
     } catch (cause) {
       if (this.terminal) throw this.terminal;
-      this.free(allocations);
+      if (allocations) this.free(allocations);
       if (this.terminal) throw this.terminal;
-      for (const handle of handles) {
+      for (const handle of handles ?? EMPTY_VALUES) {
         this.releaseSlot(handle.slot, handle.generation);
         if (this.terminal) throw this.terminal;
       }
@@ -4562,8 +4642,29 @@ class BrowserOwner {
         }
       }
     } finally {
-      if (!this.terminal) dvSetUint32(this.heapView(pointer, 56), 4, state, true);
+      if (!this.terminal) dvSetUint32(this.memorySlice(pointer, 56).view, pointer + 4, state, true);
     }
+  }
+
+  // Scalar responses require neither a snapshot nor a rollback ledger.
+  // Test null/undefined strictly: document.all is a handle, not a nil.
+  writeScalarResponse(pointer, state, type, value) {
+    if (type === undefined) {
+      if (value === undefined || value === null) type = kind.nil;
+      else if (typeof value === 'number') type = kind.float;
+      else if (typeof value === 'boolean') type = kind.boolean;
+      else if (typeof value === 'bigint') {
+        checkedInteger(value);
+        type = kind.integer;
+      } else return false;
+    } else if (type !== kind.nil) return false;
+    const {view} = this.memorySlice(pointer, valueSize);
+    dvSetUint32(view, pointer, type, true);
+    dvSetUint32(view, pointer + 4, state, true);
+    if (type === kind.boolean) dvSetBigInt64(view, pointer + 8, value ? 1n : 0n, true);
+    else if (type === kind.integer) dvSetBigInt64(view, pointer + 8, value, true);
+    else if (type === kind.float) dvSetFloat64(view, pointer + 8, value, true);
+    return true;
   }
 
   writeResponseValue(pointer, state, explicitKind, value, allocations, handles, meta = undefined) {
@@ -4593,11 +4694,7 @@ class BrowserOwner {
       const {buffer, byteOffset, byteLength} = value;
       if (byteLength > 0xffffffff) throw new TypeError('browser byte result has an invalid length');
       const address = this.allocate(byteLength, allocations);
-      if (byteLength) {
-        const memBuf = this.getMemoryBuffer();
-        this.checkMemoryRange(memBuf, address, byteLength);
-        taSet(new NativeUint8Array(memBuf, address, byteLength), new NativeUint8Array(buffer, byteOffset, byteLength));
-      }
+      if (byteLength) this.writeMemory(address, new NativeUint8Array(buffer, byteOffset, byteLength));
       const view = this.heapView(pointer, valueSize);
       dvSetUint32(view, 0, kind.bytes, true);
       dvSetUint32(view, 4, state, true);
@@ -4631,9 +4728,7 @@ class BrowserOwner {
       handle = value.identity;
       this.getSlot(state, handle.slot, handle.generation, 'request');
       handles.push(handle);
-    } else if (explicitKind !== kind.nil) {
-      throw new TypeError('unsupported browser binding result kind');
-    }
+    } else throw new TypeError('unsupported browser binding result kind');
     const view = this.heapView(pointer, valueSize);
     dvSetUint32(view, 0, explicitKind, true);
     dvSetUint32(view, 4, state, true);
@@ -4859,6 +4954,7 @@ function releaseOwner(owner) {
   owner.lastTrace = owner.trace();
   owner.module = owner.backend = owner.factory = owner.options = undefined;
   owner.rejectDisposal = undefined;
+  owner.clearBridgeCaches();
   owner.pending = undefined;
   for (const entry of owner.queue) owner.detachQueueEntry(entry);
   for (const entry of owner.batch) owner.detachQueueEntry(entry);
