@@ -369,7 +369,9 @@ All async methods (`initialize`, `run`, `call`, `callTask`, `drain`, `dispose`) 
 - **`drain(): Promise<void>`** — Delivers one detached FIFO batch of queued notifications. Handler failures report through `onNotificationError` without skipping remaining notifications.
 - **`dispose(options = {}): Promise<void>`** — Closes admission immediately, cancels active Tasks (if an `async` Runtime is active), retires host requests, runs Lua finalizers, flushes output and durable mounts, stops any storage worker, virtual-process Workers, and thread Workers, and releases the instance permanently. Pass `{ force: true }` to terminate the storage worker, virtual-process Workers, and thread Workers immediately (abandoning any active `titan.thread` shared-memory domain) without waiting for in-flight durable writes or SQLite work (see [Filesystem and durable storage](#filesystem-and-durable-storage)).
 - **`callable.release()`** — Synchronously and idempotently invalidates a callable wrapper and drops Titan's pin immediately without running user Titan code or finalizers.
-- **`instance.trace`** — Fresh frozen `{ state, reason }` snapshot of the trace table's status.
+- **`instance.trace`** — Fresh frozen `{ state, reason }` snapshot of the trace table's status, including the last available status after disposal.
+
+For cleanup and write durability, await `instance.dispose()` **before** navigating away. [Page unload](#page-unload) can interrupt even a disposal already in progress.
 
 ### Precompiling an image (`compile`)
 
@@ -418,8 +420,8 @@ const second = create({ ...bundle, stdout: showB });
 | `TITAN_BROWSER_STATE` | Wrong lifecycle state (`call`/`drain`/`notify` before init, second `run`, `callTask` without `async` Runtime). |
 | `TITAN_BROWSER_CANCELLED` | `callTask` cancelled by `AbortSignal` or Titan cancellation (`reason` holds signal reason or text). |
 | `TITAN_BROWSER_EXITED` | Operation rejected because the instance latched an exit status (`status`). |
-| `TITAN_BROWSER_DISPOSED` | Operation rejected or interrupted by `dispose()`. |
-| `TITAN_BROWSER_DISPOSED_DIRTY` | `dispose({ force: true })` terminated the storage worker while unapplied guest changes, in-flight requests, unflushed durable writes, a prior writeback failure, or an open SQLite write transaction may have been lost. |
+| `TITAN_BROWSER_DISPOSED` | Operation refused or interrupted by disposal. From `dispose()` itself, cleanup was cut short by [page unload](#page-unload) or buffered output could not be delivered. |
+| `TITAN_BROWSER_DISPOSED_DIRTY` | Forced storage shutdown (`dispose({ force: true })` or [page unload](#page-unload)) risked losing unapplied guest changes, in-flight requests, unflushed durable writes, a prior failed writeback, or an open SQLite write transaction. |
 | `TITAN_BROWSER_HANDLE` | Released or foreign callable wrapper, or handle of a closed Lua state. |
 | `TITAN_BROWSER_SINK` | Output sink threw, rejected, or returned an invalid value (`stream` names the stream). |
 | `TITAN_BROWSER_HOST` | Host cleanup hook (`cancel`, `unregister`, `onNotificationError`) threw. |
@@ -456,6 +458,43 @@ Calling `os.exit(code)` / `async.request_exit(code)` inside a browser Task latch
 ### Disposal with a running Runtime
 
 Calling `dispose()` closes application admission immediately, rejects unsettled queued calls with `TITAN_BROWSER_DISPOSED`, drops queued application notifications, and wakes the `async` Runtime to cancel all running Tasks with `"instance disposed"`. Host requests already started before `dispose()` continue delivering settlements so `defer` cleanup can finish; new host requests fail with `"browser state is closing"`. Once cleanup completes, remaining requests are cancelled, Lua closes, and any storage worker finishes pending work and persists durable mounts before stopping. For forced termination with `dispose({ force: true })`, see [Filesystem and durable storage](#filesystem-and-durable-storage).
+
+### Page unload
+
+On a reload or navigation, the browser can stop delivering timers and messages
+as soon as it dispatches `pagehide`. A suspended Wasm stack can then keep the
+old document alive. In a Window, the loader listens for a browser-generated
+`pagehide` on its own page. When `event.persisted === false`, it closes
+admission and stops storage, virtual-process, and thread workers immediately,
+even if a graceful `dispose()` has already started. There is no `beforeunload`
+hook. Node and Worker instances still require explicit disposal.
+
+The loader gives a parked drive at most one chance to handle cancellation.
+If cleanup would park the drive again, or the instance is idle with suspended
+coroutines, the loader abandons the instance. **Do not rely on `defer`, Lua
+finalizers, output, or durable writes finishing during unload.** Stop the
+application and await graceful disposal while the page can still run. Calling
+`dispose({ force: true })` outside unload stops workers immediately but
+still allows cooperative cleanup and waits for retained host requests.
+
+After abandonment, the instance is disposed. Its `trace` still reports the
+last trace-table status. `call`, `callTask`, and `drain` reject with
+`TITAN_BROWSER_DISPOSED`; `notify` throws it synchronously. Repeated `dispose()`
+calls return the same promise. It rejects with `TITAN_BROWSER_DISPOSED` if
+unload cut cleanup short or `TITAN_BROWSER_DISPOSED_DIRTY` if forced storage
+shutdown risked data loss. Intentional abandonment does not call
+`onEngineFailure`. The rejected internal gates do not generate
+`unhandledrejection` events. The host must still handle rejections from
+operations it started. C or C++ objects linked into the image can run
+their own exception cleanup handlers during unwinding.
+
+When `event.persisted === true`, the browser may restore the page from its
+back/forward cache. The loader leaves the instance alive. An explicit
+`dispose()` still takes effect, so skip it on persisted events if you want
+to resume the same instance on `pageshow`. If you always dispose instead,
+recreate the instance on restoration. A cache eviction need not send another
+event. An earlier listener calling `stopImmediatePropagation()` can also
+prevent the loader from seeing `pagehide`.
 
 ### Filesystem and durable storage
 

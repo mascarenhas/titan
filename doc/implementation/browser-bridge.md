@@ -59,11 +59,11 @@ The loader's parts:
 | Slot table, `CallableView`, and `syncCallables` wrappers | JavaScript values with their state, generation, rights bitmask, optional `nominalBrand`/`bindingName`/`awaitPolicy`, and units; one `CallableView` per `PIN_SHARED` pin and one frozen sync function per `PIN_SYNC` `BrowserSyncCallback` | Holding JavaScript values, capability metadata, and host objects |
 | Reflection manifest (`compileReflectionManifest`, `hostOp`) | Compiled `byPrototype`, `byCtor`, `byTarget`, `byNominal`, `bindingCaps`, `bindingPolicies`, and `bindingsAsync` tables | Descriptor-owner-authenticated reflection and egress capability enforcement |
 | Bulk byte transfer (`hostBytesSink`) | Nothing between calls (uses `options.directBlobBorrow` and live Wasm memory views) | Constructing retained `TypedArray`s and feeding zero-copy `Blob`, `ImageData`, and WebGL sinks |
-| Marshalling (`snapshotArguments`, `writeValue`, `valuesAt`, `completionAt`, `importResponse`) | Nothing between calls | Converting JavaScript values and outbound `BrowserOptions` bags to and from the records of `titan/browser.h` |
+| Marshalling (`snapshotArguments`, `writeValue`, `decodeValues`, `completionAt`, `importResponse`) | Validated views over the owner's current memory and cleared [reflection scratch space](#reflection-caches-and-scratch-space) | Converting JavaScript values and outbound `BrowserOptions` bags to and from the records of `titan/browser.h` |
 | Queue (`queue`, `batch`) | Notifications, request events, and calls that wait for `drain()` or a drive, with each queued call's promise | JavaScript values that have no slot yet; items that wait for a point where Wasm can be entered |
 | Pending Task-form calls (`openTasks`) | Delivered Task-form calls whose Task has not reported its outcome, with each call's promise | The embedder-facing promise API; promises waiting for a Titan-reported outcome |
 | Requests | The detachable cell of each promise or listener continuation, the host cancel function, the ownership form, the completion and failure targets, and the terminal promise that disposal awaits; no callable hold accounting | Promise and listener continuations |
-| Drive | The gate promise of the suspending import, the turn source, the owner token, and the exit latch | JSPI resumption; macrotask scheduling |
+| Drive | The gate promise of the suspending import, turn source, owner token, exit latch, and [Window shutdown](browser-target.md#window-shutdown) hook | JSPI resumption, macrotask scheduling, and page lifecycle events |
 | `OutputChannel`, `output`, and `drainOutput` | One FIFO of copied C iovec batches and Titan write/end entries per stream, each Titan entry's settlement promise, one latched C sink error, at most one sink or end hook in flight, and C-only drains after image release; no per-byte buffer | Copying bytes out of the Wasm heap; the embedder's sinks/end hooks and their promise continuations |
 | SDK sources (`titan:timeout`, `titan:interval`, `titan:driver`, `titan:stdout`, `titan:stderr`, `titan:stdin`, `titan:stdio`) | One bounded host timer per arm, the two driver callables, output-entry settlement promises, the optional input function (1-line delegation to `owner.processes?.stdinSource` when virtual processes are linked), and declared backings; long-wait chunking belongs to `timer.browser.titan` | Host timer APIs; the embedder's byte source, sinks, end hooks, declared backings and promises |
 | `titan:fetch` SDK source | Per session, one `AbortController`, the settled `Response`, and its `ReadableStreamDefaultReader`; nothing about headers, modes, or redirects | `fetch`, `AbortController`, and stream-reader promises; whether the host has an HTTP cache |
@@ -959,6 +959,43 @@ operations (`OP_GET = 1` through `OP_INVOKE_PATH = 8`):
   shadowing, writability, `createOwn`, and `checkArgPolicy` before
   `commitDecoded` so denied operations roll back provisional callable pins
   without exposing wrappers.
+
+### Reflection caches and scratch space
+
+The bridge reuses memory views, not guest addresses or permissions. Every
+memory helper goes through one accessor that rechecks the current buffer,
+base offset, and byte length. A Wasm `grow` can detach the old buffer, leave
+an older shared buffer live, or change a resizable buffer's length without
+changing its identity. The `HEAPU8` fallback may span only part of its
+buffer. Validate each range within that span and use little-endian `DataView`
+operations for wire fields. Never keep a local view across a host invocation,
+getter, callback, allocation, or free. Bytes that the host can retain still
+cross as copies.
+
+Only short ASCII names from the compiled manifest qualify for reuse. A
+fingerprint selects candidates in a `Map`; the bridge checks the length and
+every current byte before using a name. Lua can reuse the same address for
+another string. A miss, a non-ASCII name, or shared backing storage takes
+the copied, fatal UTF-8 path. The resulting string serves for the forbidden
+name check, rule lookup, and operation. Neither dynamic input nor a hash
+collision adds a grant. Each operation checks the live target and descriptor
+chain again, even when the member name matches.
+
+Small, synchronous `invoke` calls can borrow a cleared argument frame of
+the exact arity. Nested calls use private storage. `hostStart` cannot borrow
+the frame: an SDK listener can retain the decoded entries. The borrower
+keeps a local reference through any nested call, rolls back unexposed
+callbacks on failure, and clears argument values, entries, and bookkeeping
+in `finally`. Neither normal retirement nor abandonment keeps views, names,
+or scratch space alive.
+
+The factory forwards `titan_browser_host_op` arguments without a per-call
+closure. `importResponse` still zeroes the full response before dispatch,
+executes the operation inside the protected transaction, and writes the
+outer state in `finally`. A direct nil or scalar result also writes the
+inner state. Only strict `null` and `undefined` count as nil, not a falsy
+number or `document.all`. Results requiring host slots or guest allocations
+retain the same egress checks and per-call rollback as other imports.
 
 ## Bulk byte transfer and zero-copy leaf sinks
 

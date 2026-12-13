@@ -3546,8 +3546,9 @@ handler's BACK directly; intermediate stacked contexts remain parked. Before
 every continuation runs, the factory checks the outgoing context's stack cookie
 and saves SP and bounds (skipping cookie reads and writes when `low === 0`, the
 main stack), then programs the destination bounds via `__set_stack_limits`
-before restoring `__stack_pointer`, and restores parked contexts on both
-resolve and reject. Engine stacks are separate from those linear allocations.
+before restoring `__stack_pointer`. A normal retirement rejection restores
+the context for unwinding; a terminal rejection must not re-enter the
+compromised image. Engine stacks are separate from those linear allocations.
 Inside a [synchronous C callback](browser-bridge.md#synchronous-c-callbacks),
 or with no promising entry holding the owner, `titan_mco_transfer` and the
 suspending path of `titan_mco_destroy` poison instead of switching; destroying
@@ -3592,11 +3593,14 @@ reentry. C-only state-neutral exports (`malloc`, `free`, the trace identity,
 and the gate observer) remain synchronous, as does the no-switch
 wrapper-release export.
 
-`poison(cause)` permanently blocks admission, rejects known parked engine
-gates, and poisons the loader owner after a fatal error. It never calls C to
-free or reuse compromised allocations. An external import can remain
-unresolved after abort; disposal drops the unusable instance instead of
-claiming normal cleanup.
+`poison(cause)` permanently blocks admission and preserves the first fatal
+error. Both halves of the bridge reject their parked gates: the factory owns
+the coroutine gates and the loader owns the drive gate. A terminal transfer
+or relinquish cannot park another stack. Merely dropping a pending promise
+does not retire its JSPI stack, which can keep the entire realm alive.
+Rejection unwinds the engine activation without calling C to free or reuse
+compromised allocations. A custom suspending import can remain unresolved:
+the runtime cannot settle a promise controlled by the embedder.
 
 ### The relinquish import
 
@@ -3612,7 +3616,8 @@ the loader owner. `titan.browser` has already required the owner's main
 thread, an active drive and no delivery in progress, and the loader does not
 test those again.
 
-The loader owner decides in this order:
+Outside [Window shutdown](#window-shutdown), the loader owner decides in
+this order:
 
 1. **Disposal.** Disposal is signalled once: the first relinquish after
    `dispose()` began (or a gate parked when it began) resolves `DISPOSING`
@@ -3627,9 +3632,8 @@ The loader owner decides in this order:
    open `BrowserPin`, a wake source that only Titan knows about.
 
 A gate is created synchronously inside the import, so a wake can never fire
-before it exists. Every resumption resolves the gate from the turn source,
-never directly from a microtask, with `DISPOSING` once disposal began and
-`RESUMED` otherwise.
+before it exists. Ordinary resumptions come from the turn source with
+`DISPOSING` once disposal began and `RESUMED` otherwise.
 
 Outside disposal, every branch that parks a gate also schedules both output
 pumps on a microtask, so sinks run once the drive has suspended, never
@@ -3642,8 +3646,7 @@ otherwise one `MessageChannel` per instance, created on first use; neither
 clamps nested delays the way `setTimeout` does. Its handler is a module-scope
 function bound to the owner's detachable turn cell, which disposal clears
 before closing the channel. Wakes coalesce into the one scheduled macrotask.
-A poisoned owner never resolves a gate: the suspended Wasm stack is dropped
-with the image.
+A poisoned owner rejects the parked gate with the saved failure.
 
 ## The loader
 
@@ -3683,7 +3686,7 @@ with a poisoned terminal state. Initialization creates and initializes Lua
 without main and is memoized. Ordinary initializer errors retain their copied
 completion for one later failed/status1 run result and never print twice.
 Main alone is one-shot. Its defers run at return, but the state and callbacks
-remain available until explicit disposal.
+remain available until disposal or [Window shutdown](#window-shutdown).
 
 `requireTrace` defaults to false. Its pre-Lua readiness check belongs to the
 same memoized initialization and automatic `run` path. A refusal writes
@@ -3812,10 +3815,10 @@ checks.
   queued item, an open request or listener, an open `BrowserPin`, or an
   already scheduled wake; a JS call that might come later does not count. The
   loader knows all of these except the pins, which `titan.browser` counts and
-  reports with the wait itself, as `WAIT_HELD`. Every enqueue of an owner
-  item, `dispose()`, and `titan_browser_host_wake` schedule the one coalesced
-  turn-source macrotask that resolves the parked gate ([relinquish
-  import](#the-relinquish-import)). `titan.browser` calls `wake` when the
+  reports with the wait itself, as `WAIT_HELD`. In ordinary operation,
+  enqueuing an owner item, `dispose()`, and `titan_browser_host_wake`
+  schedule the coalesced macrotask that resolves the parked gate
+  ([relinquish import](#the-relinquish-import)). `titan.browser` calls `wake` when the
   owner's last pin closes, so the gate resumes with `RESUMED` and the drive's
   next wait finds out whether a wake source remains.
 - **Synchronous C callbacks.** A C callback that enters Titan through
@@ -3875,8 +3878,8 @@ checks.
   drain. Then it cancels every remaining request, awaits their terminal
   settlement, and runs the close entry as before.
 - **Abort.** Poison rejects every unsettled call, including `openTasks`, the
-  current batch and the item in delivery, with the saved failure and drops
-  the drive; its gate is never resolved.
+  current batch and the item in delivery, with the saved failure. It rejects
+  the drive gate before dropping the drive.
 
 ### Host owners and detachable continuations
 
@@ -3889,9 +3892,11 @@ bridge does not handle its rejection on the application's behalf.
 
 Requests declare detachable or guaranteed-terminal retained ownership.
 Listeners declare subscription/unregistration and enqueue synchronous events.
-Cancellation closes application delivery, but retained ownership persists
-until actual terminal settlement. Promise/listener continuations are
-module-scope functions capturing only a narrow mailbox cell; detachment clears
+Cancellation closes application delivery, but ordinary disposal retains
+ownership until actual terminal settlement. [Window shutdown](#window-shutdown)
+can detach the local endpoint without settling the underlying host work.
+Promise and listener continuations are module-scope functions capturing
+only a narrow mailbox cell; detachment clears
 the cell's sole link to the live owner. Late and duplicate settlements cannot
 enter Lua. Disposal permits retirement, never application callbacks into a
 released or closed state.
@@ -4003,6 +4008,74 @@ the broken Module. `trace` exposes only a fresh frozen `{state, reason}`, not
 mutable trace internals. Before dropping Module, retirement saves that pure
 data snapshot; post-disposal reads retain the last map state and reason,
 including after poison.
+
+### Window shutdown
+
+A suspended JSPI activation can root its entire document. After a real
+nonpersisted `pagehide`, another macrotask may never run. The loader therefore
+settles its own gates during the event and the resulting microtasks, without
+posting a turn. This shutdown path is separate from both ordinary disposal
+and engine failure. See the [host contract](../language/browser-target.md#page-unload).
+
+Only the Window that created the instance can trigger this path. The capture
+listener requires a trusted `pagehide` with `persisted === false` and the
+creating Window as `currentTarget`. The target can be its document rather
+than the Window itself. The listener holds the owner weakly, survives
+persisted events, and is removed on retirement, abandonment, or poison. Node
+and Workers install no such listener. A `beforeunload` handler would also
+destroy instances on cancelled navigations and before back/forward cache
+restoration.
+
+First close admission, stop the workers, detach the turn cell, close both
+channel ports, and clear the scheduled-turn flag. A pending macrotask or an
+earlier `dispose()` must not prevent escalation. The following table covers
+the state at the event, including the waits in `retireOwner`. A parked
+drive takes precedence over an existing disposal promise.
+
+| Owner at `pagehide` | Action |
+| --- | --- |
+| Created, not started | No instance resources or listener yet. |
+| Initializing, no usable module | Stop startup work and abandon; do not wait for a fetch or worker reply. |
+| Ready or idle, nothing parked | Tear down host work and run `close` on the intact state without starting a shutdown drive. |
+| Active, parked on a drive gate | Clear the gate and resolve it once with `DISPOSING`. Abandon on any further park. |
+| Active, no parked drive and unable to finish without another host event | Abandon rather than wait for delivery or start a new drive. |
+| Idle, parked coroutine contexts and a registered driver | Abandon immediately; do not enter the driver's shutdown callable. |
+| Idle, parked coroutine contexts without a driver | Abandon immediately; reject the coroutine gates even though there is no drive gate. |
+| Disposing, awaiting the active operation or shutdown callable | Give an already parked drive the same single resume. With no gate, abandon. |
+| Disposing, awaiting retained requests | Abandon and detach local request records without waiting for host settlement. |
+| Disposing, awaiting `close` or thread, storage, or process retirement | Abandon if the hook is still installed; do not issue a second `close`. |
+| Exited | Close an intact state with nothing parked; otherwise abandon. |
+| Poisoned | Keep the original failure. Reject all runtime gates; never enter `close`. |
+| Disposed, including final JavaScript-only output drains | The listener is already removed. No further action; a drain can outlive the owner. |
+
+Resolving a parked gate schedules a Promise continuation, not a synchronous
+Wasm call from the listener. The one allowed resume lets a driver handle
+cancellation. A second park could depend on a timer or a retained request
+that never settles, and repeated microtask turns could prevent navigation
+altogether. Only an intact completion with nothing still parked permits
+`close`. No new application entry is admitted.
+
+Abandonment blocks the backend and rejects all remaining runtime-owned gates.
+It cancels sources, detaches mailboxes, invalidates handles and callable
+owners, and drops queues, memory views, and reflection state without awaiting
+retained requests. Releasing a local record does not assert that the host
+work succeeded. Already running retirement must not close or release the same
+resources again. A JavaScript-only drain after owner retirement is neither
+force-settled nor guaranteed to finish.
+
+The owner ends in `disposed` with its last frozen trace metadata available.
+The loader observes internal rejections and distinguishes intentional
+abandonment from a real fault, so it neither emits `unhandledrejection` for
+rejected gates nor calls `onEngineFailure` for abandonment. The shared
+disposal promise reports interrupted cleanup or possible storage loss
+through the [loader error codes](../language/browser-target.md#error-codes-titanbrowsererror).
+
+The browser toolchain implements `longjmp` with a typed Wasm exception.
+In the inspected Titan runtime and standard-library image, the
+`catch_all_ref` branches rethrow other exceptions with `throw_ref` rather
+than running cleanup. Rejecting a gate does not run Titan cleanup as a normal
+return would. User-supplied C or C++ objects can have their own cleanup
+handlers that run during exception unwinding.
 
 ## The runner
 
