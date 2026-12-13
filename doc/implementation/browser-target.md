@@ -4027,29 +4027,26 @@ on external targets. Node and Workers install no such listener. A `beforeunload`
 destroy instances on cancelled navigations and before back/forward cache
 restoration.
 
-First close admission, stop the workers, detach the turn cell, close both
-channel ports, and clear the scheduled-turn flag. A pending macrotask or an
-earlier `dispose()` must not prevent escalation. The following table covers
-the state at the event, including the waits in `retireOwner`. A parked
-drive takes precedence over an existing disposal promise.
+First close admission, stop the workers, detach the pagehide listener and turn
+cell, close both channel ports, and clear the scheduled-turn flag. A pending
+macrotask or an earlier `dispose()` must not prevent escalation. The following
+table covers the state at the event, including the waits in `retireOwner`:
 
 | Owner at `pagehide` | Action |
 | --- | --- |
 | Created, not started | No instance resources or listener yet. |
-| Initializing, no usable module | Stop startup work and abandon; do not wait for a fetch or worker reply. |
-| Ready or idle, nothing parked | Tear down host work and run `close` on the intact state without starting a shutdown drive. |
-| Active, parked on a drive gate | Clear the gate and resolve it once with `DISPOSING`. Abandon on any further park. |
-| Wasm on the stack: the drive calls a host function that removes its iframe | No gate is parked. Abandon without starting another guest entry. |
-| Wasm on the stack: a synchronous callback removes its iframe while the drive is parked | Start forced teardown internally. Signal `DISPOSING` once; the drive resumes only after the callback returns. |
-| Wasm on the stack: a synchronous callback nested in the drive's host call removes its iframe | No gate is parked. Start forced teardown internally and abandon; the interrupted callback and drive see `DISPOSED`. |
-| Active, no parked drive and unable to finish without another host event | Abandon rather than wait for delivery or start a new drive. |
-| Idle, parked coroutine contexts and a registered driver | Abandon immediately; do not enter the driver's shutdown callable. |
-| Idle, parked coroutine contexts without a driver | Abandon immediately; reject the coroutine gates even though there is no drive gate. |
-| Disposing, awaiting the active operation or shutdown callable | Give an already parked drive the same single resume. With no gate, abandon. |
-| Disposing, awaiting retained requests | Abandon and detach local request records without waiting for host settlement. |
-| Disposing, awaiting `close` or thread, storage, or process retirement | Abandon if the hook is still installed; do not issue a second `close`. |
-| Exited | Close an intact state with nothing parked; otherwise abandon. |
-| Poisoned | Keep the original failure. Cancel host work and release the owner without entering `close`; poison already rejected the runtime gates. |
+| Initializing, no usable module | Stop startup work and abandon synchronously; do not wait for a fetch or worker reply. |
+| Ready or idle, nothing parked | Abandon synchronously: terminate any workers, cancel host work, and release the owner without scheduling async `close`. |
+| Active, parked on a drive gate | Abandon synchronously: reject the drive and coroutine gates immediately so all stacks unwind in the single microtask turn without running cooperative cleanup. |
+| Wasm on the stack: the drive calls a host function that removes its iframe | Start forced teardown internally and abandon synchronously; the interrupted drive sees `DISPOSED`. |
+| Wasm on the stack: a synchronous callback removes its iframe while the drive is parked | Start forced teardown internally and abandon synchronously; the interrupted callback and parked drive both see `DISPOSED`. |
+| Wasm on the stack: a synchronous callback nested in the drive's host call removes its iframe | Start forced teardown internally and abandon synchronously; the interrupted callback and drive see `DISPOSED`. |
+| Active, no parked drive | Abandon synchronously rather than wait for delivery or start a new drive. |
+| Idle, parked coroutine contexts and a registered driver | Abandon synchronously; reject all coroutine gates without entering the driver's shutdown callable. |
+| Idle, parked coroutine contexts without a driver | Abandon synchronously; reject all coroutine gates even though there is no drive gate. |
+| Disposing, awaiting an active operation, shutdown callable, retained requests, `close`, or worker retirement | Escalate worker termination and abandon synchronously if the hook is still installed; detach local request records and do not issue a second `close`. |
+| Exited | Abandon synchronously to terminate any workers, cancel host work, and release the owner without scheduling async `close`. |
+| Poisoned | Keep the original failure. Cancel host work, terminate workers, and release the owner without entering `close`; poison already rejected the runtime gates. |
 | Disposed, including final JavaScript-only output drains | The listener is already removed. No further action; a drain can outlive the owner. |
 
 The Window listener initiates teardown even if it runs inside a synchronous
@@ -4058,14 +4055,13 @@ rejects with `TITAN_BROWSER_REENTRY`. Once unloading starts, `notify` silently
 drops notifications just as it does during ordinary disposal. This allows a
 later page handler to finish saving state.
 
-Resolving a parked gate schedules a Promise continuation, not a synchronous
-Wasm call from the listener. During this resume, coroutine transfers also use
-Promise reactions: when a parent removes an iframe, the browser can drop
-the detached Window's `queueMicrotask` callbacks. The one allowed resume lets
-a driver handle cancellation. A second park could depend on a timer or a retained request
-that never settles, and repeated microtask turns could prevent navigation
-altogether. Only an intact completion with nothing still parked permits
-`close`. No new application entry is admitted.
+Abandoning synchronously inside `pagehide` avoids relying on follow-up
+microtask turns or multi-step async `retireOwner` chains after the event:
+WebKit stops scheduling new microtasks for a detached iframe's document as
+soon as `frame.remove()` returns, so either a cooperative coroutine transfer
+or an async `close` would stall in a removed iframe. Rejecting all runtime
+gates during `pagehide` lets every suspended JSPI stack unwind in the first
+microtask turn without entering new guest work.
 
 Abandonment blocks the backend and rejects all remaining runtime-owned gates.
 It cancels sources, detaches mailboxes, invalidates handles and callable

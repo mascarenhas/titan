@@ -278,9 +278,7 @@ class Continuations {
   activate(context) {
     // Defer first entry too: do not recursively nest JS import frames or
     // execute a destination before the source import has actually suspended.
-    // Promise reactions still run after an iframe is detached by its parent;
-    // Window.queueMicrotask callbacks can be dropped along with the document.
-    const resume = () => {
+    queueMicrotask(() => {
       if (this.poisoned) return;
       try {
         if (context.started) {
@@ -304,9 +302,7 @@ class Continuations {
       } catch (cause) {
         this.poison(cause);
       }
-    };
-    if (this.bridge.unloading) Promise.resolve().then(resume);
-    else queueMicrotask(resume);
+    });
   }
 
   transfer(from, fromBack, to, toBack, terminal) {

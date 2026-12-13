@@ -3107,8 +3107,7 @@ class BrowserOwner {
   // only while that gate is still parked. A numeric IDLE parks nothing and
   // starts no sink, even if the drive then switches coroutines.
   parkDrive(drive, turn) {
-    // Unload already gave the parked drive its one cancellation turn.
-    // Neither a later macrotask nor a retained host reply can be required.
+    // Page unload abandons synchronously; never park a new drive gate.
     if (this.unloading) return Promise.reject(this.abandon());
     const gate = deferred();
     drive.gate = gate;
@@ -4766,21 +4765,13 @@ class BrowserOwner {
     this.unloading = true;
     this.detachPageHide();
     this.detachTurns();
-    const pending = this.disposed;
-    // Also escalates an earlier graceful dispose. Its queued macrotask can
-    // no longer fire, so signal the gate independently of the promise latch.
     // Removing an iframe can dispatch pagehide inside its own synchronous
     // callback. This is mandatory teardown, not public application reentry.
+    // Abandon synchronously: WebKit stops child-realm microtask scheduling as
+    // soon as frame.remove() returns, so any follow-up cooperative turn or
+    // async retirement can stall and leave JSPI stacks suspended.
     observe(this.beginDisposal(true));
-    const drive = this.drive;
-    if (drive?.gate) {
-      drive.disposalSignalled = true;
-      this.turnFired();
-    } else if (pending || this.active || !this.module || this.backend?.hasParkedContexts()) {
-      // No fresh shutdown drive on page loss. A yielded coroutine, even
-      // without an async driver, holds a JSPI stack just like a running Task.
-      this.abandon();
-    }
+    this.abandon();
   }
 
   abandon() {
@@ -4844,13 +4835,17 @@ class BrowserOwner {
     this.queue = this.dropNotifications(this.queue);
     this.batch = this.dropNotifications(this.batch);
     if (!this.retainOwnerWork) this.cancelRequests();
-    // A parked drive resumes with the one-shot disposal signal.
-    if (this.drive?.gate) {
-      this.drive.disposalSignalled = true;
-      this.scheduleTurn();
+    // On page unload, unload() calls abandon() synchronously next; skip
+    // scheduling a cooperative wake or a redundant async retirement chain.
+    if (!this.unloading) {
+      // A parked drive resumes with the one-shot disposal signal.
+      if (this.drive?.gate) {
+        this.drive.disposalSignalled = true;
+        this.scheduleTurn();
+      }
+      // The final drain's continuation is module-scoped, not an instance method.
+      retireOwner(this).then(finishDisposal).then(disposal.resolve, disposal.reject);
     }
-    // The final drain's continuation is module-scoped, not an instance method.
-    retireOwner(this).then(finishDisposal).then(disposal.resolve, disposal.reject);
     return this.disposed;
   }
 

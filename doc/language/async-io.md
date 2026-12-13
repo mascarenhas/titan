@@ -838,5 +838,4 @@ A [synchronous C callback](standard-library-browser.md#synchronous-c-callbacks) 
 
 Await `dispose()` before navigation if cleanup must finish. On a nonpersisted
 [`pagehide`](browser-target.md#page-unload), the loader stops workers and
-allows at most one resume of a parked drive, even if cleanup still needs a
-host response.
+abandons the instance synchronously without running cooperative cleanup.

@@ -416,10 +416,8 @@ async function lifecycleControls(t, browser) {
         assert.deepEqual(after.failures, [], 'page loss reported an engine failure');
         assert.deepEqual(after.errors, [], 'gate rejection escaped observation');
         assert.deepEqual(errors, []);
-        if (['crowd', 'retained', 'idle', 'coroutine'].includes(mode)) {
-          assert.equal(after.disposal, 'TITAN_BROWSER_DISPOSED');
-        }
-        if (mode === 'clean') assert.equal(after.disposal, null);
+        assert.equal(after.disposal, 'TITAN_BROWSER_DISPOSED');
+        assert.equal(after.notes.includes('cleanup'), false, 'unload abandons synchronously without cooperative cleanup');
         if (!['idle', 'coroutine', 'clean'].includes(mode)) {
           assert.equal(after.outcome.code, 'TITAN_BROWSER_DISPOSED');
         }
@@ -428,11 +426,10 @@ async function lifecycleControls(t, browser) {
     for (const mode of ['in-drive', 'parked-callback', 'nested-callback']) {
       await t.test(`iframe removed with Wasm on the stack: ${mode}`, async () => {
         const {before, stack, after, errors} = await lifecycleCall(page, 'frame', mode);
-        const parked = mode === 'parked-callback';
         if (mode !== 'in-drive') assert.equal(stack.refusal, 'TITAN_BROWSER_REENTRY');
-        assert.equal(stack.callbackError, mode === 'nested-callback' ? 'TITAN_BROWSER_DISPOSED' : undefined);
-        assert.equal(after.notes.includes('cleanup'), parked, 'only a parked drive gets a cooperative turn');
-        assert.equal(after.disposal, parked ? null : 'TITAN_BROWSER_DISPOSED');
+        assert.equal(stack.callbackError, mode === 'in-drive' ? undefined : 'TITAN_BROWSER_DISPOSED');
+        assert.equal(after.notes.includes('cleanup'), false, 'unload abandons synchronously without cooperative cleanup');
+        assert.equal(after.disposal, 'TITAN_BROWSER_DISPOSED');
         assert.equal(after.outcome.code, 'TITAN_BROWSER_DISPOSED');
         assert.equal(after.stable, true);
         assert.equal(after.notified, true);

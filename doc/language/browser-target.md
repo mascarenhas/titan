@@ -469,13 +469,14 @@ admission and stops storage, virtual-process, and thread workers immediately,
 even if a graceful `dispose()` has already started. There is no `beforeunload`
 hook. Node and Worker instances still require explicit disposal.
 
-The loader gives a parked drive at most one chance to handle cancellation.
-If cleanup would park the drive again, or the instance is idle with suspended
-coroutines, the loader abandons the instance. **Do not rely on `defer`, Lua
-finalizers, output, or durable writes finishing during unload.** Stop the
-application and await graceful disposal while the page can still run. Calling
-`dispose({ force: true })` outside unload stops workers immediately but
-still allows cooperative cleanup and waits for retained host requests.
+The loader abandons the instance synchronously during `pagehide`, rejecting
+every suspended drive and coroutine gate so no JSPI stack remains rooted after
+the event, cancelling host sources, and releasing owner state immediately. **Do
+not rely on `defer`, Lua finalizers, output, or durable writes finishing during
+unload.** Stop the application and await graceful disposal while the page can
+still run. Calling `dispose({ force: true })` outside unload stops workers
+immediately but still allows cooperative cleanup and waits for retained host
+requests.
 
 After nonpersisted page unload, the instance is disposed. Its `trace` still
 reports the last trace-table status. `call`, `callTask`, and `drain` reject with

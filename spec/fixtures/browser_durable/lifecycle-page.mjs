@@ -12,7 +12,8 @@ let scenario, instance, refusal, callbackError;
 let notified = false;
 const observer = instrumentWindow();
 function record(value) {
-  navigator.sendBeacon('/lifecycle-event', JSON.stringify({trial, cycle, value}));
+  try { navigator.sendBeacon('/lifecycle-event', JSON.stringify({trial, cycle, value})); }
+  catch { /* Firefox throws NS_ERROR_CONTENT_BLOCKED on sendBeacon from a detached iframe. */ }
 }
 addEventListener('unhandledrejection', event => {
   errors.push(failure(event.reason)); record(`unhandled:${event.reason?.code}`);
@@ -75,7 +76,10 @@ const loaded = start(url, mode === 'coroutine' ? 'idle' : mode, options, value =
   if (value === 'remove') {
     // Public disposal must still refuse synchronous callback reentry even
     // though the immediately following browser-generated pagehide cannot.
-    if (mode !== 'in-drive') refusal = instance.dispose({force: true}).then(() => null, cause => cause.code);
+    if (mode !== 'in-drive') {
+      refusal = instance.dispose({force: true});
+      refusal.catch(() => {});
+    }
     frameElement.remove();
   }
 }, value => { instance = value; }).then(value => {
@@ -117,17 +121,22 @@ globalThis.titanLifecycle = {
     await scenario.running;
     return {outcome: scenario.outcome, failures: scenario.failures, errors: [...errors]};
   },
-  async removeFromStack() {
-    if (mode === 'parked-callback') invokeSync();
-    else {
-      try { await this.ping(); }
-      catch (cause) { if (cause.code !== 'TITAN_BROWSER_DISPOSED') throw cause; }
+  // Synchronous hooks so a parent page can observe post-removal settlement
+  // from its own live realm even in engines (WebKit) that stop child-realm
+  // microtask scheduling immediately after frame.remove().
+  triggerStackRemoval() {
+    if (mode === 'parked-callback') {
+      invokeSync();
+      return {pending: null, refusal, callbackError};
     }
-    return {refusal: await refusal, callbackError};
+    return {pending: scenario.instance.call(scenario.echo, 42n), getRefusal: () => refusal,
+      getCallbackError: () => callbackError};
   },
-  async afterLoss() {
-    await loaded;
-    return {...await scenario.afterLoss(), notified, errors: [...errors], instrumentation: observer.snapshot()};
+  handles() {
+    return {instance: scenario.instance, echo: scenario.echo, running: scenario.running,
+      notes: scenario.notes, failures: scenario.failures,
+      getOutcome: () => scenario.outcome, getNotified: () => notified,
+      getErrors: () => [...errors], snapshot: () => observer.snapshot()};
   },
   async beginDispose() {
     await loaded;

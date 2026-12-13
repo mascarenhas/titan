@@ -38,22 +38,6 @@ export async function start(url, mode = 'timer', options = {}, record = () => {}
     get outcome() { return outcome; },
     invokeSync() { if (!callback) throw new Error('fixture did not publish a sync callback'); return callback(); },
     settleRetained() { resolveRetained?.(null); },
-    async afterLoss() {
-      const check = async action => {
-        try { await action(); return null; } catch (cause) { return failure(cause).code; }
-      };
-      const codes = [];
-      for (const action of [() => instance.call(echo, 1n), () => instance.callTask(echo, [1n]),
-        () => instance.drain()]) codes.push(await check(action));
-      instance.notify(echo, 1n); // Fire-and-forget stays a silent drop during and after teardown.
-      const disposal = instance.dispose();
-      const stable = disposal === instance.dispose({force: true});
-      const disposed = await check(() => disposal);
-      // Abandonment may reject disposal before the active JSPI entry unwinds.
-      await running;
-      return {codes, disposal: disposed, stable, trace: instance.trace,
-        failures: [...failures], notes: [...notes], outcome};
-    },
   };
 }
 

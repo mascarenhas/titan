@@ -37,17 +37,52 @@ globalThis.titanLifecycle = {
     const child = frame.contentWindow.titanLifecycle;
     await bounded(child.ready(), () => `${mode} ready`);
     const before = child.snapshot();
+    const handles = child.handles();
     let synthetic, stack;
     if (['in-drive', 'parked-callback', 'nested-callback'].includes(mode)) {
-      stack = await bounded(child.removeFromStack(), () => `${mode} removal`);
+      const triggered = child.triggerStackRemoval();
+      if (triggered.pending) {
+        await bounded(triggered.pending.then(() => {
+          throw new Error(`${mode} ping unexpectedly fulfilled`);
+        }, cause => {
+          if (cause?.code !== 'TITAN_BROWSER_DISPOSED') throw cause;
+        }), () => `${mode} removal`);
+      }
       if (frame.isConnected) throw new Error(`${mode} did not remove its iframe`);
+      const refusalPromise = triggered.getRefusal ? triggered.getRefusal() : triggered.refusal;
+      const refusal = refusalPromise
+        ? await bounded(refusalPromise.then(() => null, cause => cause?.code ?? null), () => `${mode} refusal`)
+        : undefined;
+      const callbackError = triggered.getCallbackError ? triggered.getCallbackError() : triggered.callbackError;
+      stack = {refusal, callbackError};
     } else {
       synthetic = await bounded(child.synthetic(), () => `${mode} synthetic ${JSON.stringify(child.snapshot())}`);
       if (poison) await bounded(child.trap());
       frame.remove();
     }
     const removed = child.snapshot();
-    const after = await bounded(child.afterLoss(), () => `${mode} afterLoss ${JSON.stringify(child.snapshot())}`);
+    // Observe the detached child instance from the live parent realm so
+    // engines (WebKit) that halt child-realm microtask scheduling after
+    // frame.remove() still deliver the settled Promise outcomes to the host.
+    const check = async action => {
+      try { await action(); return null; } catch (cause) { return failure(cause).code; }
+    };
+    const after = await bounded((async () => {
+      const codes = [];
+      for (const action of [
+        () => handles.instance.call(handles.echo, 1n),
+        () => handles.instance.callTask(handles.echo, [1n]),
+        () => handles.instance.drain(),
+      ]) codes.push(await check(action));
+      handles.instance.notify(handles.echo, 1n); // Fire-and-forget stays a silent drop during and after teardown.
+      const disposal = handles.instance.dispose();
+      const stable = disposal === handles.instance.dispose({force: true});
+      const disposed = await check(() => disposal);
+      await handles.running;
+      return {codes, disposal: disposed, stable, trace: handles.instance.trace,
+        failures: [...handles.failures], notes: [...handles.notes], outcome: handles.getOutcome(),
+        notified: handles.getNotified(), errors: handles.getErrors(), instrumentation: handles.snapshot()};
+    })(), () => `${mode} afterLoss ${JSON.stringify(child.snapshot())}`);
     await pause();
     return {before, synthetic, stack, removed, after, errors: [...errors]};
   },
