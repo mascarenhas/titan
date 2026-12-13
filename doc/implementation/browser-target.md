@@ -4049,8 +4049,10 @@ drive takes precedence over an existing disposal promise.
 | Disposed, including final JavaScript-only output drains | The listener is already removed. No further action; a drain can outlive the owner. |
 
 Resolving a parked gate schedules a Promise continuation, not a synchronous
-Wasm call from the listener. The one allowed resume lets a driver handle
-cancellation. A second park could depend on a timer or a retained request
+Wasm call from the listener. During this resume, coroutine transfers also use
+Promise reactions: when a parent removes an iframe, the browser can drop
+the detached Window's `queueMicrotask` callbacks. The one allowed resume lets
+a driver handle cancellation. A second park could depend on a timer or a retained request
 that never settles, and repeated microtask turns could prevent navigation
 altogether. Only an intact completion with nothing still parked permits
 `close`. No new application entry is admitted.

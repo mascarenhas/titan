@@ -477,8 +477,8 @@ application and await graceful disposal while the page can still run. Calling
 `dispose({ force: true })` outside unload stops workers immediately but
 still allows cooperative cleanup and waits for retained host requests.
 
-After abandonment, the instance is disposed. Its `trace` still reports the
-last trace-table status. `call`, `callTask`, and `drain` reject with
+After nonpersisted page unload, the instance is disposed. Its `trace` still
+reports the last trace-table status. `call`, `callTask`, and `drain` reject with
 `TITAN_BROWSER_DISPOSED`; `notify` throws it synchronously. Repeated `dispose()`
 calls return the same promise. It rejects with `TITAN_BROWSER_DISPOSED` if
 unload cut cleanup short or `TITAN_BROWSER_DISPOSED_DIRTY` if forced storage
