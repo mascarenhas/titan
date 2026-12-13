@@ -406,8 +406,8 @@ function removePageHide(listener) {
   globalThis.removeEventListener('pagehide', listener, true);
 }
 
-const pageHideListeners = typeof window === 'object' && window === globalThis &&
-  typeof globalThis.addEventListener === 'function' ?
+const pageHideListeners = typeof Window === 'function' && globalThis instanceof Window &&
+  typeof window === 'object' && window === globalThis ?
   new FinalizationRegistry(removePageHide) : undefined;
 
 function pageHidden(ref, event) {
@@ -2380,7 +2380,7 @@ class BrowserOwner {
   }
 
   notify(value, args) {
-    if (this.abandoned) throw this.abandoned;
+    if (this.unloading) throw this.abandoned || failure('DISPOSED', 'browser instance is disposed');
     if (this.closing) return;
     if (this.terminal) throw this.terminal;
     if (this.exited) throw this.exitedError();

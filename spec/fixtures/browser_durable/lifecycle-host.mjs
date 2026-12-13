@@ -47,7 +47,10 @@ export async function start(url, mode = 'timer', options = {}, record = () => {}
         () => instance.notify(echo, 1n), () => instance.drain()]) codes.push(await check(action));
       const disposal = instance.dispose();
       const stable = disposal === instance.dispose({force: true});
-      return {codes, disposal: await check(() => disposal), stable, trace: instance.trace,
+      const disposed = await check(() => disposal);
+      // Abandonment may reject disposal before the active JSPI entry unwinds.
+      await running;
+      return {codes, disposal: disposed, stable, trace: instance.trace,
         failures: [...failures], notes: [...notes], outcome};
     },
   };
