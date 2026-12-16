@@ -152,6 +152,18 @@ local function Plan:next_slot(field: types.Field): types.Storage
   return types.Storage.native(start, extent.size, align)
 end
 
+--- Physical storage erases parameters under the declaring owner, never
+-- under the importing caller's application of it.
+function storage_fields(fields: const {types.Field}, scheme: types.Scheme?): const {types.Field}
+  if not scheme then return fields end
+  const result: {types.Field} = {}
+  for i = 1, #fields do
+    const field = fields[i]
+    result[i] = types.Field(field.name, types.erase(field.ty, scheme, nil), field.is_const, field.logical_index)
+  end
+  return result as const {types.Field}
+end
+
 --- A union instance has the exact extent of the active variant. Its unsigned
 -- header is a native subobject at byte zero, not part of the logical fields.
 -- Anonymous parts are positional and must not be keyed by their spelling.

@@ -55,6 +55,20 @@ function test_option_and_destination_pointers(_: test.Context)
   else raise "pointer lost its native representation" end
 end
 
+function test_declaring_scheme_selects_storage(_: test.Context)
+  const binder = types.Binder(owner.module, owner, types.BinderKind.nominal(), owner.name, 1)
+  const variable = types.Type.parameter(binder, 0, "T")
+  const declaration: const {types.Field} = {types.Field("item", variable, true, 2)}
+  const erased = abi.storage_fields(declaration, types.Scheme(binder, {types.Parameter("T", nil)}))
+  test.assert(erased[1].ty:same(types.Type.value()) and declaration[1].ty == variable)
+  test.assert(erased[1].logical_index == 2 and erased[1].is_const and erased[1].name == "item")
+  const reader = types.Owner("mod", "Reader", types.OwnerKind.interface_type())
+  const iface = types.Type.nominal(reader, {types.Type.integer()})
+  const constrained = abi.storage_fields(declaration, types.Scheme(binder, {types.Parameter("T", iface)}))
+  test.assert(constrained[1].ty:same(types.Type.nominal(reader, {})))
+  test.assert(abi.storage_fields(constrained, nil) == constrained)
+end
+
 function test_active_variant_header_and_parts(_: test.Context)
   const choice = types.Owner("mod", "Term", types.OwnerKind.union_type())
   const ty = types.Type.nominal(choice, {})
