@@ -440,7 +440,7 @@ local function inputs(config: Options, pack: target.TargetPack, files: resolver.
   const linker = browser and sdk and path.join(sdk, "bin", "wasm-ld") or variable("TITAN_LLD") or "ld.lld"
   const system? = system_roots(pack, files)
   local resources = variable("TITAN_CLANG_RESOURCES") or ""
-  if #resources == 0 and not browser then resources = installation.clang_resources(cc) end
+  if #resources == 0 then resources = installation.clang_resources(cc) end
   const chain = target.Toolchain(cc, variable("TITAN_CLANG_WORKER") or path.join(tool, "query"), linker,
       variable("TITAN_AR") or "llvm-ar", "llvm-ranlib", resources, pack.build_key, system)
   const browser_root = variable("TITAN_BROWSER_SDK") or path.join(root, "lib", "titan-browser", "0.7")

@@ -14,6 +14,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { openCompiler } from './compiler_seed.mjs';
 
 const [outRoot, executable, linuxPack, browserPack, llvmWorker, queryWorker, bundle, manifest, lock] =
@@ -459,4 +460,58 @@ writeFileSync(webWsPath, webWs.get('/out/pick'));
 chmodSync(webWsPath, 0o755);
 assert.equal(spawnSync(webWsPath, []).status, 17, 'browser host weak.o strong.a');
 
-console.log('PASS: Linux default includes/resource probe, certified --c-source + --print-c-objects, -X support validation, --ldflag ordering, B1-B4 regressions, and browser-host ordering/refusals');
+// ---------------------------------------------------------------------------
+// 5. Native compiler host -T browser --c-source (with unset TITAN_CLANG_RESOURCES)
+// ---------------------------------------------------------------------------
+write('csrc/browser_helper.h', 'int browser_c_answer(int delta);\n');
+write('csrc/browser_helper.c', '#include <stdarg.h>\n#include "browser_helper.h"\nstatic int sum2(int n, ...) { va_list ap; va_start(ap, n); int a = va_arg(ap, int); int b = va_arg(ap, int); va_end(ap); return a + b + n; }\nint browser_c_answer(int delta) { return sum2(delta, 19, 17); }\n');
+write('src/web_c.titan', 'foreign import "browser_helper.h"\nfunction main(_: {string}): integer return ffi.browser_c_answer(1) as integer end\n');
+
+const webNativeEnv = {
+  ...process.env,
+  TITAN_CLANG_WORKER: resolve(queryWorker),
+  TITAN_LLVM_WORKER: resolve(llvmWorker),
+  TITAN_BROWSER_SDK: join(process.env.TITAN_ROOT, 'lib/titan-browser/0.6'),
+};
+delete webNativeEnv.TITAN_CLANG;
+delete webNativeEnv.TITAN_CLANG_RESOURCES;
+
+// Standalone -T browser -c --c-source --print-c-objects with unset TITAN_CLANG_RESOURCES.
+const webCOnly = spawnSync(cli, [
+  '--target-pack', resolve(browserPack), '-T', 'browser', '-c', '--incremental',
+  '-o', 'out-web-c', '--c-source', 'csrc/browser_helper.c', '--print-c-objects',
+], { cwd: root, env: webNativeEnv, encoding: 'utf8' });
+assert.equal(webCOnly.status, 0, `browser -c --c-source failed: ${webCOnly.stderr}`);
+const webCObj = webCOnly.stdout.trim();
+assert(existsSync(webCObj), `expected browser .native object: ${webCObj}`);
+
+// Full -T browser --incremental --c-source link and live Node 26 JSPI execution.
+const webLink = spawnSync(cli, [
+  '--target-pack', resolve(browserPack), '-T', 'browser', '-v', '--incremental',
+  '-t', 'src', '-I', 'csrc', '-o', 'out-web-c', '--exe', 'out-web-c/web_c.mjs',
+  '--c-source', 'csrc/browser_helper.c', 'web_c',
+], { cwd: root, env: webNativeEnv, encoding: 'utf8' });
+assert.equal(webLink.status, 0, `browser --c-source link failed: ${webLink.stderr}`);
+{
+  const { default: create } = await import(`${pathToFileURL(join(root, 'out-web-c/web_c.mjs')).href}?t=${Date.now()}`);
+  const app = create({ requireTrace: true });
+  try {
+    const res = await app.run([]);
+    assert.equal(res.kind, 'returned', JSON.stringify(res));
+    assert.equal(res.status, 37);
+    assert.equal(app.trace.state, 'ready');
+  } finally {
+    await app.dispose();
+  }
+}
+
+// Warm -T browser --incremental --c-source reuses both Titan and C objects.
+const webWarm = spawnSync(cli, [
+  '--target-pack', resolve(browserPack), '-T', 'browser', '-v', '--incremental',
+  '-t', 'src', '-I', 'csrc', '-o', 'out-web-c', '--exe', 'out-web-c/web_c.mjs',
+  '--c-source', 'csrc/browser_helper.c', 'web_c',
+], { cwd: root, env: webNativeEnv, encoding: 'utf8' });
+assert.equal(webWarm.status, 0, `browser --c-source warm failed: ${webWarm.stderr}`);
+assert.match(webWarm.stderr, /reused web_c/);
+
+console.log('PASS: Linux default includes/resource probe, certified --c-source + --print-c-objects (native & -T browser), -X support validation, --ldflag ordering, B1-B4 regressions, and browser-host ordering/refusals');
