@@ -46,6 +46,30 @@ function test_destination_order(_: test.Context)
   end
 end
 
+function test_direct_probes_match_sweep(_: test.Context)
+  const labels = {target.SourceLabel.linux(), target.SourceLabel.darwin(),
+                  target.SourceLabel.windows(), target.SourceLabel.browser()}
+  for i = 1, #labels do
+    const label = labels[i]
+    const active = label:suffixes(false)
+    for j = 2, #active do
+      test.assert(priority(label, "p" .. active[j - 1] .. ".titan", "p.titan") >
+                  priority(label, "p" .. active[j] .. ".titan", "p.titan"))
+    end
+    const all = label:suffixes(true)
+    test.assert(#all == 6 and all[1] == ".windows" and all[6] == "")
+    local found = 0
+    for j = 1, #all do
+      case select(label, "p" .. all[j] .. ".titan")
+      when candidate() then found = found + 1
+      when inactive(name) then test.assert(name == "p.titan")
+      else raise "parent marker discarded"
+      end
+    end
+    test.assert(found == #active)
+  end
+end
+
 function test_inactive_parent_marker(_: test.Context)
   const linux = target.SourceLabel.linux()
   case select(linux, "pkg.browser.titan")

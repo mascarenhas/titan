@@ -17,12 +17,21 @@ union Selection
   candidate(logical: string, priority: integer)
 end
 
-local function SourceLabel:suffix(): string
+local const linux: const {string} = {".linux", ".native", ""}
+local const darwin: const {string} = {".darwin", ".native", ""}
+local const windows: const {string} = {".windows", ".native", ""}
+local const browser: const {string} = {".browser", ""}
+local const every: const {string} = {".windows", ".darwin", ".linux", ".browser", ".native", ""}
+
+--- Direct lookup walks selected suffixes in precedence order. Parent privacy
+-- checks all variants, including those inactive for the current destination.
+function SourceLabel:suffixes(all: boolean): const {string}
+  if all then return every end
   case self
-  when linux() then return ".linux"
-  when darwin() then return ".darwin"
-  when windows() then return ".windows"
-  when browser() then return ".browser"
+  when linux() then return linux
+  when darwin() then return darwin
+  when windows() then return windows
+  when browser() then return browser
   end
 end
 
@@ -59,7 +68,7 @@ function SourceLabel:select(basename: string): diagnostic.Result<|Selection|>
     return invalid(basename, "StackedTargets", "stacked target labels")
   end
   const logical = base .. ".titan"
-  const destination = self:suffix()
+  const destination = self:suffixes(false)[1]
   if suffix == destination then return diagnostic.Result.ok(Selection.candidate(logical, 3)) end
   if suffix == ".native" and destination ~= ".browser" then
     return diagnostic.Result.ok(Selection.candidate(logical, 2))
