@@ -1,0 +1,533 @@
+-- Portable dual-host migration regressions for spec/browser_isolation_spec.lua (Batch 4A):
+--   1. Isolated browser driver.Session handles, unsaved browser completion, zero-subprocess
+--      Wasm archive checking, AnalysisOnly build refusal, and invalid/wrong-target pack/archive errors
+--   2. Target switching (Linux -> Browser -> Linux) without manual cache clearing, browser.*
+--      native namespace safety, and profile/abi_key isolation
+--   3. Browser object recipe identity & cross-target / opaque-ldflag archive policy checks
+local iteration = import "iteration"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local analysis = import "titan-compiler.analysis"
+local backend = import "titan-compiler.backend"
+local build = import "titan-compiler.build"
+local checker = import "titan-compiler.checker"
+local cmodel = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local driver = import "titan-compiler.driver"
+local metadata = import "titan-compiler.metadata"
+local resolver = import "titan-compiler.resolver"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+local verifier = import "titan-compiler.verifier"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+local const active = Active()
+
+local function issue_label(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem.label
+  when external(_, code) then return code
+  end
+end
+
+local function issue_path(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return path.to_slash(problem.span.file.canonical_path)
+  when external(p) then return p and path.to_slash(p) or ""
+  end
+end
+
+local function expect_ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(data) then return data
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem.label .. ": " .. problem.message
+    when external(_, code, text) then raise code .. ": " .. text
+    end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function expect_failed<|T|>(result: diagnostic.Result<|T|>, code: string)
+  case result
+  when failed(issues) then test.assert(#issues > 0 and issue_label(issues[1]) == code, issue_label(issues[1]))
+  else raise "expected " .. code end
+end
+
+local function browser_spec(prod: boolean, key_char: string): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "wasi", "", "c", "exnref", "static",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true),
+       target.Scalar("lua_Number", 64, 8, 0, true)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  const profile = prod and target.Profile.production() or target.Profile.validation()
+  return target.TargetSpec(target.SourceLabel.browser(), "wasm32-unknown-wasip1", "generic", {"+bulk-memory"},
+      "e-p:32:32", target.ObjectFormat.wasm(), 32, 32, true, 3, profile, runtime, strings.rep(key_char, 32))
+end
+
+local function linux_spec(key_char: string): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "posix", "", "c", "setjmp", "static",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true),
+       target.Scalar("lua_Number", 64, 8, 0, true)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-m:e-p270:32:32-i64:64-f80:128-n8:16:32:64-S128", target.ObjectFormat.elf(), 64, 64, true, 3,
+      target.Profile.validation(), runtime, strings.rep(key_char, 32))
+end
+
+local function module_slash(name: string): string
+  const out = strings.gsub(name, "\\.", function(_: string): string return "/" end)
+  return out
+end
+
+local function mangle(name: string): string
+  const out = strings.gsub(name, "\\.", function(_: string): string return "_" end)
+  return out
+end
+
+local function full_symbols(names: const {string}): const {string}
+  const syms: {string} = {}
+  for i = 1, #names do
+    const s = mangle(names[i])
+    syms[#syms + 1] = "luaopen_" .. s
+    syms[#syms + 1] = s .. "_abi"
+    syms[#syms + 1] = s .. "_abi_value"
+    syms[#syms + 1] = s .. "_types"
+    syms[#syms + 1] = s .. "_layouts"
+    syms[#syms + 1] = s .. "_runtime"
+    syms[#syms + 1] = s .. "_init"
+    syms[#syms + 1] = s .. "_symbols"
+  end
+  return syms as const {string}
+end
+
+-- Minimal relocatable Wasm object builder carrying .titan.meta, target_features, and protocol symbols.
+local function uleb(n: integer): string
+  const w = strings.writer()
+  defer w:close()
+  local v = n
+  while true do
+    local b = v & 0x7f
+    v = v >> 7
+    if v ~= 0 then b = b | 0x80 end
+    w:write(strings.char(b))
+    if v == 0 then break end
+  end
+  return w:drain()
+end
+
+local function wasm_str(s: string): string return uleb(#s) .. s end
+local function wasm_sec(id: integer, body: string): string return strings.char(id) .. uleb(#body) .. body end
+
+local function build_wasm(meta: string, syms: const {string}): string
+  const w = strings.writer()
+  defer w:close()
+  w:write("\0asm\1\0\0\0")
+  -- Type section: 1 void->void function signature.
+  w:write(wasm_sec(1, "\1\x60\0\0"))
+  -- Function section: #syms functions of type 0.
+  const fn_w = strings.writer()
+  defer fn_w:close()
+  fn_w:write(uleb(#syms))
+  for _ = 1, #syms do fn_w:write("\0") end
+  w:write(wasm_sec(3, fn_w:drain()))
+  -- Memory section: 1 memory, min 1 page.
+  w:write(wasm_sec(5, "\1\0\1"))
+  -- Code section: empty body for each function.
+  const code_w = strings.writer()
+  defer code_w:close()
+  code_w:write(uleb(#syms))
+  for _ = 1, #syms do code_w:write("\2\0\x0b") end
+  w:write(wasm_sec(10, code_w:drain()))
+  -- Data section: 1 active segment at i32.const 0 carrying meta.
+  const data_w = strings.writer()
+  defer data_w:close()
+  data_w:write("\1\0\65\0\11" .. uleb(#meta) .. meta)
+  w:write(wasm_sec(11, data_w:drain()))
+  -- Custom linking section (v2): segment info + symbol table.
+  const seg_payload = "\1" .. wasm_str(".titan.meta") .. "\0\0"
+  const sym_w = strings.writer()
+  defer sym_w:close()
+  sym_w:write(uleb(#syms))
+  for i = 1, #syms do
+    sym_w:write("\0\0" .. uleb(i - 1) .. wasm_str(syms[i]))
+  end
+  const sym_payload = sym_w:drain()
+  const link_body = wasm_str("linking") .. uleb(2) ..
+      "\5" .. uleb(#seg_payload) .. seg_payload ..
+      "\8" .. uleb(#sym_payload) .. sym_payload
+  w:write(wasm_sec(0, link_body))
+  -- Custom target_features section: +bulk-memory matching browser_spec.
+  const tf_body = wasm_str("target_features") .. "\1+" .. wasm_str("bulk-memory")
+  w:write(wasm_sec(0, tf_body))
+  return w:drain()
+end
+
+-- Minimal relocatable ELF64 object builder for cross-target negative / Linux provider tests.
+local function build_elf(meta: string, syms: const {string}): string
+  const str_w = strings.writer()
+  defer str_w:close()
+  str_w:write("\0")
+  local str_len = 1
+  const offsets: {integer} = {}
+  for i = 1, #syms do
+    offsets[i] = str_len
+    str_w:write(syms[i] .. "\0")
+    str_len = str_len + #syms[i] + 1
+  end
+  const strtab = str_w:drain()
+  const shstrtab = "\0.text\0.titan.meta\0.symtab\0.strtab\0.shstrtab\0"
+  const sym_w = strings.writer()
+  defer sym_w:close()
+  sym_w:write(strings.rep("\0", 24))
+  for i = 1, #syms do
+    sym_w:write(strings.pack("<I4BBI2I8I8", offsets[i], 0x12, 0, 1, 0, 0))
+  end
+  const symtab = sym_w:drain()
+  const text_sec = "\0"
+  const o_text = 64
+  const o_meta = o_text + #text_sec
+  const o_sym = o_meta + #meta
+  const o_str = o_sym + #symtab
+  const o_shstr = o_str + #strtab
+  const o_shdr = o_shstr + #shstrtab
+  const hdr = "\127ELF\2\1\1" .. strings.rep("\0", 9) ..
+      strings.pack("<I2I2I4I8I8I8I4I2I2I2I2I2I2", 1, 62, 1, 0, 0, o_shdr, 0, 64, 0, 0, 64, 6, 5)
+  const sh0 = strings.rep("\0", 64)
+  const sh1 = strings.pack("<I4I4I8I8I8I8I4I4I8I8", 1, 1, 6, 0, o_text, #text_sec, 0, 0, 1, 0)
+  const sh2 = strings.pack("<I4I4I8I8I8I8I4I4I8I8", 7, 1, 2, 0, o_meta, #meta, 0, 0, 1, 0)
+  const sh3 = strings.pack("<I4I4I8I8I8I8I4I4I8I8", 19, 2, 0, 0, o_sym, #symtab, 4, 1, 8, 24)
+  const sh4 = strings.pack("<I4I4I8I8I8I8I4I4I8I8", 27, 3, 0, 0, o_str, #strtab, 0, 0, 1, 0)
+  const sh5 = strings.pack("<I4I4I8I8I8I8I4I4I8I8", 35, 3, 0, 0, o_shstr, #shstrtab, 0, 0, 1, 0)
+  return hdr .. text_sec .. meta .. symtab .. strtab .. shstrtab .. sh0 .. sh1 .. sh2 .. sh3 .. sh4 .. sh5
+end
+
+local function make_ar(members: const {backend.ObjectFile}): string
+  const w = strings.writer()
+  defer w:close()
+  w:write("!<arch>\n")
+  for i = 1, #members do
+    const m = members[i]
+    const n = m.name .. "/"
+    const h = n .. strings.rep(" ", 16 - #n) ..
+        "0           0     0     100644  " ..
+        "" .. #m.bytes .. strings.rep(" ", 10 - #("" .. #m.bytes)) .. "`\n"
+    w:write(h .. m.bytes)
+    if (#m.bytes & 1) == 1 then w:write("\n") end
+  end
+  return w:drain()
+end
+
+local function compile_public(spec: target.TargetSpec, sources: {string: string}, name: string): string
+  const mem = resolver.memory(sources)
+  const graph = expect_ok(resolver.resolve(mem, {"src"}, spec, analysis.Request({name}, {}), nil, active))
+  test.assert(#graph:diagnostics() == 0, "fixture compile failed for " .. name)
+  for i = 1, #graph.ordered do
+    if graph.ordered[i].checked.name == name then
+      return expect_ok(metadata.encode_public(graph.ordered[i].checked:declared_interface(), spec))
+    end
+  end
+  raise "missing checked module " .. name
+end
+
+local function wasm_ar(spec: target.TargetSpec, entries: const {{string}}): string
+  const sources: {string: string} = {}
+  for i = 1, #entries do
+    sources["src/" .. module_slash(entries[i][1]) .. ".titan"] = entries[i][2]
+  end
+  const members: {backend.ObjectFile} = {}
+  for i = 1, #entries do
+    const name = entries[i][1]
+    const meta = compile_public(spec, sources, name)
+    const obj = build_wasm(meta, full_symbols({name}))
+    members[i] = backend.ObjectFile(mangle(name) .. ".o", obj)
+  end
+  return make_ar(members as const {backend.ObjectFile})
+end
+
+local function elf_ar(spec: target.TargetSpec, entries: const {{string}}): string
+  const sources: {string: string} = {}
+  for i = 1, #entries do
+    sources["src/" .. module_slash(entries[i][1]) .. ".titan"] = entries[i][2]
+  end
+  const members: {backend.ObjectFile} = {}
+  for i = 1, #entries do
+    const name = entries[i][1]
+    const meta = compile_public(spec, sources, name)
+    const obj = build_elf(meta, full_symbols({name}))
+    members[i] = backend.ObjectFile(mangle(name) .. ".o", obj)
+  end
+  return make_ar(members as const {backend.ObjectFile})
+end
+
+local function has_completion(comp: analysis.Completion, label: string): boolean
+  for i = 1, #comp.candidates do
+    if comp.candidates[i].name == label then return true end
+  end
+  return false
+end
+
+local record LockedFiles
+  const inner: resolver.Files
+  locked: boolean
+end
+
+function LockedFiles:inspect(filename: string): diagnostic.Result<|resolver.Entry|>
+  if self.locked then raise "unexpected backing inspect during completion: " .. filename end
+  return self.inner:inspect(filename)
+end
+
+function LockedFiles:list(directory: string): diagnostic.Result<|const {string}|>
+  if self.locked then raise "unexpected backing list during completion: " .. directory end
+  return self.inner:list(directory)
+end
+
+function LockedFiles:read(filename: string, limit: integer): diagnostic.Result<|string|>
+  if self.locked then raise "unexpected backing read during completion: " .. filename end
+  return self.inner:read(filename, limit)
+end
+
+local record DummyQueries
+  const spec: target.TargetSpec
+end
+function DummyQueries:destination(): target.TargetSpec return self.spec end
+function DummyQueries:close() end
+function DummyQueries:resolve(_: target.TargetSpec, _: cmodel.Environment, _: const {cmodel.Query},
+                              _: diagnostic.Cancel): diagnostic.Result<|cmodel.Answer|>
+  return diagnostic.Result.ok(cmodel.Answer({}, {}))
+end
+
+-- L82, L135, L190, L299, L355:
+-- Isolated browser driver.Session handles, completion before first saved browser import,
+-- zero-subprocess Wasm archive checking, AnalysisOnly build refusal, and invalid/wrong-target assets.
+function test_browser_sessions_isolate_catalogs_completion_and_refuse_build(_: test.Context)
+  const spec = browser_spec(false, "a")
+  const lin = linux_spec("b")
+
+  -- 1. L82: two browser sessions differing only in provider zi.a catalog stay completely isolated.
+  const zi_a = wasm_ar(spec, {{"zi", "function from_a(): integer return 1 end\n"}})
+  const zi_b = wasm_ar(spec, {{"zi", "function from_b(): string return 'b' end\n"}})
+  const files = resolver.memory({
+    ["bin_a/zi.a"] = zi_a,
+    ["bin_b/zi.a"] = zi_b,
+    ["src/use_a.titan"] = 'local z = import "zi"\nfunction f(): integer return z.from_a() end\n',
+    ["src/use_b.titan"] = 'local z = import "zi"\nfunction f(): string return z.from_b() end\n',
+  })
+  const sess_a = expect_ok(driver.open(driver.Config({"src"}, {"bin_a"}, nil, nil), files, spec))
+  const sess_b = expect_ok(driver.open(driver.Config({"src"}, {"bin_b"}, nil, nil), files, spec))
+  test.assert(#expect_ok(sess_a:analyze(analysis.Request({"use_a"}, {}), active)).issues == 0, "sess_a resolves from_a")
+  test.assert(#expect_ok(sess_b:analyze(analysis.Request({"use_b"}, {}), active)).issues == 0, "sess_b resolves from_b")
+  test.assert(#expect_ok(sess_a:analyze(analysis.Request({"use_b"}, {}), active)).issues > 0, "sess_a must not see bin_b")
+  test.assert(#expect_ok(sess_b:analyze(analysis.Request({"use_a"}, {}), active)).issues > 0, "sess_b must not see bin_a")
+
+  -- 2. L299: analysis-only session (services == nil) refuses build publication with AnalysisOnly.
+  const req = build.Request({"use_a"}, "out", build.Product.objects(), false)
+  expect_failed(sess_a:build(req, active), "AnalysisOnly")
+  sess_a:close()
+  sess_b:close()
+
+  -- 3. L135 + L190: complete titan.browser members from a real Wasm titan.a BEFORE the first saved
+  -- browser import on disk, with queries == nil and services == nil (zero subprocesses possible).
+  const br_ar = wasm_ar(spec, {
+    {"titan.browser", "record BrowserHandle const id: integer end\nfunction open(): BrowserHandle return BrowserHandle(1) end\n"},
+  })
+  const f_comp = LockedFiles(resolver.memory({
+    ["reloc/titan.a"] = br_ar,
+    ["src/app.browser.titan"] = "function init(): integer return 0 end\n",
+  }), false)
+  const sess_c = expect_ok(driver.open(driver.Config({"src"}, {"reloc"}, nil, nil), f_comp, spec))
+  const unsaved_src = 'local b = import "titan.browser"\nfunction use(): integer\n  const x = b.open()\n  return x.id\nend\n'
+  const unsaved_file = source.SourceFile("src/app.browser.titan", path.normalize("src/app.browser.titan"), unsaved_src, 2)
+  const snap = expect_ok(sess_c:analyze(analysis.Request({"app"}, {analysis.Overlay.replace(unsaved_file)}), active))
+  test.assert(#snap.issues == 0, "unsaved browser overlay against Wasm titan.a must succeed")
+  f_comp.locked = true
+  const open_pos? = strings.find(unsaved_src, "open()")
+  test.assert(open_pos ~= nil)
+  const comp = expect_ok(sess_c:complete(analysis.CompletionRequest(snap, {},
+      analysis.Point(unsaved_file.canonical_path, 2, open_pos as integer)), active))
+  test.assert(has_completion(comp, "open") and has_completion(comp, "BrowserHandle"),
+              "expected titan.browser member completions from Wasm titan.a")
+  sess_c:close()
+
+  -- 4. L355: rejects truncated/malformed target.tpk AND wrong-target ELF archive at Wasm titan.a with exact filename.
+  expect_failed(target.load("truncated", "badpack"), "InvalidTargetPack")
+  const native_elf_ar = elf_ar(lin, {{"titan.browser", "function open(): integer return 1 end\n"}})
+  const f_wrong = resolver.memory({
+    ["reloc/titan.a"] = native_elf_ar,
+    ["src/app.titan"] = 'local b = import "titan.browser"\nfunction f(): integer return b.open() end\n',
+  })
+  const g_wrong = expect_ok(resolver.resolve(f_wrong, {"src"}, spec, analysis.Request({"app"}, {}), nil, active,
+      resolver.Providers(f_wrong, {"reloc"}, spec, true, metadata.reader())))
+  test.assert(#g_wrong:diagnostics() > 0, "wrong-target ELF archive must fail under Wasm target")
+  test.assert(issue_path(g_wrong:diagnostics()[1]) == "reloc/titan.a", issue_path(g_wrong:diagnostics()[1]))
+end
+
+-- L862, L938, L954:
+-- Alternating Linux -> Browser -> Linux without manual cache clearing, browser.member namespace
+-- isolation, and browser profile/abi_key identity rejection.
+function test_target_switching_namespace_and_profile_isolation(_: test.Context)
+  const lin = linux_spec("b")
+  const br_val = browser_spec(false, "a")
+  const br_prod = browser_spec(true, "c")
+  const warm_elf = elf_ar(lin, {{"warm.provider", "function tag(): integer return 10 end\n"}})
+  const br_prod_ar = wasm_ar(br_prod, {{"only_prod", "function v(): integer return 7 end\n"}})
+  const files = resolver.memory({
+    ["linbin/warm/provider.a"] = warm_elf,
+    ["brbin/only_prod.a"] = br_prod_ar,
+    ["src/choice.native.titan"] = 'local w = import "warm.provider"\nfunction pick(): integer return w.tag() end\n',
+    ["src/choice.browser.titan"] = 'local w = import "warm.provider"\nfunction pick(): string return w.tag() end\n',
+    ["src/warm/provider.browser.titan"] = "function tag(): string return 'browser' end\n",
+    ["src/browser/member.native.titan"] = "function answer(): integer return 42 end\n",
+    ["src/browser/member.browser.titan"] = "function answer(): string return 'browser' end\n",
+    ["src/use_prod.titan"] = 'local p = import "only_prod"\nfunction f(): integer return p.v() end\n',
+  })
+
+  -- 1. L862: native -> browser -> native alternation in one process with zero manual cache clearing.
+  const g1 = expect_ok(resolver.resolve(files, {"src"}, lin, analysis.Request({"choice"}, {}), nil, active,
+      resolver.Providers(files, {"linbin"}, lin, true, metadata.reader())))
+  test.assert(#g1:diagnostics() == 0 and path.basename(g1.ordered[1].unit.files[1].canonical_path) == "choice.native.titan")
+  const g2 = expect_ok(resolver.resolve(files, {"src"}, br_val, analysis.Request({"choice"}, {}), nil, active))
+  test.assert(#g2:diagnostics() == 0 and path.basename(g2.ordered[#g2.ordered].unit.files[1].canonical_path) == "choice.browser.titan")
+  const g3 = expect_ok(resolver.resolve(files, {"src"}, lin, analysis.Request({"choice"}, {}), nil, active,
+      resolver.Providers(files, {"linbin"}, lin, true, metadata.reader())))
+  test.assert(#g3:diagnostics() == 0 and path.basename(g3.ordered[1].unit.files[1].canonical_path) == "choice.native.titan")
+
+  -- 2. L954: module named browser.member selects .native.titan on Linux and .browser.titan on Browser.
+  const gn = expect_ok(resolver.resolve(files, {"src"}, lin, analysis.Request({"browser.member"}, {}), nil, active))
+  test.assert(#gn:diagnostics() == 0 and path.basename(gn.ordered[1].unit.files[1].canonical_path) == "member.native.titan")
+  const gb = expect_ok(resolver.resolve(files, {"src"}, br_val, analysis.Request({"browser.member"}, {}), nil, active))
+  test.assert(#gb:diagnostics() == 0 and path.basename(gb.ordered[1].unit.files[1].canonical_path) == "member.browser.titan")
+
+  -- 3. L938: changing browser descriptor profile/abi_key rejects cross-profile providers and QueryTarget mismatch!
+  const g_ok = expect_ok(resolver.resolve(files, {"src"}, br_prod, analysis.Request({"use_prod"}, {}), nil, active,
+      resolver.Providers(files, {"brbin"}, br_prod, true, metadata.reader())))
+  test.assert(#g_ok:diagnostics() == 0, "matching production browser archive must succeed")
+  const g_bad = expect_ok(resolver.resolve(files, {"src"}, br_val, analysis.Request({"use_prod"}, {}), nil, active,
+      resolver.Providers(files, {"brbin"}, br_val, true, metadata.reader())))
+  test.assert(#g_bad:diagnostics() > 0 and issue_label(g_bad:diagnostics()[1]) == "InvalidMetadata",
+              "validation browser target must reject production archive metadata")
+  expect_failed(driver.open(driver.Config({"src"}, {}, DummyQueries(br_prod), nil), files, br_val), "QueryTarget")
+end
+
+-- Helper emitter + stage to inspect real build.run object recipes across target profiles (L1129, L1150).
+local record RecipeEmitter
+  const spec: target.TargetSpec
+  emits: integer
+end
+
+function RecipeEmitter:emit(module: verifier.VerifiedModule,
+                            _: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  self.emits = self.emits + 1
+  const meta = expect_ok(metadata.encode_public(module.ir.declared, self.spec))
+  local raw = ""
+  case self.spec.object_format
+  when wasm() then raw = build_wasm(meta, full_symbols({module.ir.name}))
+  else raw = build_elf(meta, full_symbols({module.ir.name}))
+  end
+  return diagnostic.Result.ok(backend.ObjectSet(backend.ObjectFile(mangle(module.ir.name) .. ".o", raw), {}, nil))
+end
+
+function RecipeEmitter:launcher(_: string, _: const {backend.Module}, _: diagnostic.Cancel,
+                                _: string?, _: boolean?): diagnostic.Result<|backend.ObjectFile|>
+  return diagnostic.Result.ok(backend.ObjectFile("launcher.o", ""))
+end
+function RecipeEmitter:close() end
+
+local record MemStage
+  const files: {string: string}
+  const staged: {string: string}
+  last_link_key: string?
+end
+
+function MemStage:protect(_: string): diagnostic.Result<|boolean|>
+  return diagnostic.Result.ok(true)
+end
+
+function MemStage:object(view: types.InterfaceSnapshot, set: backend.ObjectSet,
+                         _: backend.ObjectSet?, _: boolean): diagnostic.Result<|string|>
+  const final_path = "out/" .. module_slash(view.name) .. ".o"
+  self.staged[final_path] = set.primary.bytes
+  return diagnostic.Result.ok(final_path)
+end
+
+function MemStage:launcher(_: backend.ObjectFile): diagnostic.Result<|string|>
+  return diagnostic.Result.ok("out/launcher.o")
+end
+
+function MemStage:compile_c(_: const {string}, _: checker.ForeignConfig?, _: boolean, _: boolean,
+                            _: diagnostic.Cancel): diagnostic.Result<|const {build.CompiledC}|>
+  return diagnostic.Result.ok({})
+end
+
+function MemStage:link_reuse(_: build.Product, _: const {string}, key: string, _: boolean,
+                             _: diagnostic.Cancel, _: (const {string})?): diagnostic.Result<|(const {string})?|>
+  self.last_link_key = key
+  return diagnostic.Result.ok(nil)
+end
+
+function MemStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
+                       _: string?, _: const {types.LinkInput}, _: (const {backend.ObjectFile})?,
+                       _: (const {build.LinkArg})?, _: boolean?,
+                       _: (const {string})?): diagnostic.Result<|const {string}|>
+  return diagnostic.Result.ok({"out/mod.a"})
+end
+
+function MemStage:publish(_: diagnostic.Cancel): diagnostic.Result<|const {string}|>
+  for k, v in iteration.pairs(self.staged) do self.files[k] = v end
+  return diagnostic.Result.ok({"out/mod.a"})
+end
+
+function MemStage:close() end
+
+local record MemTools
+  const store: {string: string}
+  const stage_ref: {MemStage}
+end
+
+function MemTools:lock(_: string, _: build.Product, _: diagnostic.Cancel): diagnostic.Result<|build.Stage|>
+  const s = MemStage(self.store, {}, nil)
+  self.stage_ref[1] = s
+  return diagnostic.Result.ok(s)
+end
+function MemTools:close() end
+
+local function make_pack(spec: target.TargetSpec, bkey: string): target.TargetPack
+  return target.TargetPack(spec, "pack", "", {}, {}, {}, {}, {}, {}, strings.rep(bkey, 32))
+end
+
+-- L1129 + L1150: browser object recipe & link key hash browser target identity (profile + abi_key)
+-- without affecting native identity, and reject cross-target reuse cleanly.
+function test_browser_recipe_and_archive_policy_identity(_: test.Context)
+  const br_val = browser_spec(false, "a")
+  const br_prod = browser_spec(true, "c")
+  const lin = linux_spec("b")
+  const store: {string: string} = {["src/mod.titan"] = "function answer(): integer return 42 end\n"}
+
+  const run_build = function(spec: target.TargetSpec, bkey: string, prod_kind: build.Product): (integer, string)
+    const pk = make_pack(spec, bkey)
+    const em = RecipeEmitter(spec, 0)
+    const st: {MemStage} = {}
+    const tl = MemTools(store, st)
+    const svc = build.Services(pk, em, tl)
+    const req = build.Request({"mod"}, "out", prod_kind, true)
+    expect_ok(build.run(resolver.memory(store), {"src"}, {}, nil, svc, req, active))
+    return em.emits, st[1].last_link_key or ""
+  end
+
+  -- Cold browser validation -> emits 1; warm browser validation -> emits 0 (reused!).
+  const e1, k_val = run_build(br_val, "1", build.Product.library())
+  test.assert(e1 == 1 and #k_val == 32, "cold browser validation must emit")
+  const e2, k_val2 = run_build(br_val, "1", build.Product.library())
+  test.assert(e2 == 0 and k_val2 == k_val, "warm browser validation must reuse")
+
+  -- Switching to browser production invalidates object AND changes link_key!
+  const e3, k_prod = run_build(br_prod, "2", build.Product.library())
+  test.assert(e3 == 1 and k_prod ~= k_val, "browser production profile must invalidate validation object & link key")
+
+  -- Native Linux target has distinct link key and refuses to reuse browser object!
+  const e4, k_lin = run_build(lin, "3", build.Product.library())
+  test.assert(e4 == 1 and k_lin ~= k_val and k_lin ~= k_prod, "native target must not reuse browser object or link key")
+end
