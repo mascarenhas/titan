@@ -40,7 +40,7 @@ end
 
 local function test_function(symbol: types.Callable): boolean
   const sig = symbol.declared
-  if symbol.owner ~= nil or symbol.scheme ~= nil or symbol.receiver ~= nil or
+  if symbol.owner ~= nil or symbol.receiver ~= nil or
      strings.sub(symbol.name, 1, 5) ~= "test_" or #sig.inputs ~= 1 or sig.vararg ~= nil then return false end
   case sig.inputs[1]
   when nominal(owner, arguments) then

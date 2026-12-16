@@ -109,17 +109,29 @@ end
 
 local function sample(pack: targets.TargetSpec): types.InterfaceSnapshot
   const context = types.Type.nominal(types.Owner("titan.test", "Context", types.OwnerKind.record_type()), {})
-  const entry = function(name: string, input: types.Type, tail: types.Type?, scheme: types.Scheme?): types.Export
+  const lookalike = types.Type.nominal(types.Owner("other.test", "Context", types.OwnerKind.record_type()), {})
+  const host = types.Owner("m", "Host", types.OwnerKind.record_type())
+  const host_ty = types.Type.nominal(host, {})
+  const entry = function(name: string, input: types.Type, tail: types.Type?, scheme: types.Scheme?,
+                         owner: types.Owner?, receiver: types.Type?, erased_input: types.Type?): types.Export
     const sig = types.Signature({input}, tail, {types.Type.integer()}, types.Type.string())
-    return types.Export.func(types.Callable("m", nil, name, {"ctx"}, nil, sig, sig, scheme))
+    const erased = erased_input and types.Signature({erased_input}, tail, {types.Type.integer()}, types.Type.string()) or sig
+    return types.Export.func(types.Callable("m", owner, name, {"ctx"}, receiver, sig, erased, scheme))
   end
   const binder = types.Binder("m", nil, types.BinderKind.func(), "test_generic", 1)
   const scheme = types.Scheme(binder, {types.Parameter("T", nil)})
+  const param_binder = types.Binder("m", nil, types.BinderKind.func(), "test_param", 1)
+  const param_scheme = types.Scheme(param_binder, {types.Parameter("T", nil)})
   return types.InterfaceSnapshot("m", pack.abi_key, {
+    types.Export.record_type(host, {}, false, nil, nil),
     entry("test_z", context), entry("test_a", context), entry("run_test", context),
     entry("test_invalid", types.Type.integer()), entry("test_generic", context, nil, scheme),
+    entry("test_param", types.Type.parameter(param_binder, 0, "T"), nil, param_scheme, nil, nil, types.Type.value()),
+    entry("test_lookalike", lookalike),
+    entry("test_method", context, nil, nil, host, host_ty),
+    entry("test_static", context, nil, nil, host, nil),
     entry("test_many", context, types.Type.string()),
-  }, {types.Import("titan.test", false)}, {}, {}, {})
+  }, {types.Import("titan.test", false), types.Import("other.test", false)}, {}, {}, {})
 end
 
 local function receipt(tests: (const {string})?, docs: (const {types.NamedDoc})?): metadata.SourceRecord
@@ -132,7 +144,7 @@ function test_certified_test_names_and_private_documents(_: test.Context)
   const pub = ok(metadata.encode_public(view, pack))
   const hash, obj = strings.sub(pub, 17, 48), strings.rep("o", 32)
   const names = metadata.test_functions(view)
-  test.assert(#names == 2 and names[1] == "test_a" and names[2] == "test_z")
+  test.assert(#names == 3 and names[1] == "test_a" and names[2] == "test_generic" and names[3] == "test_z")
   const keys: const {string} = {"\0module", "Item", "Item\0type", "Entry.get", "Entry.some\0constructor"}
   const docs: {types.NamedDoc} = {}
   for i = 1, #keys do docs[i] = types.NamedDoc(keys[i], types.Document("internal", "private evidence", {})) end
@@ -140,12 +152,15 @@ function test_certified_test_names_and_private_documents(_: test.Context)
   const bytes = ok(metadata.encode_source(source, pack, hash, obj, view))
   test.assert(strings.find(pub, "private evidence") == nil and strings.find(bytes, "private evidence") ~= nil)
   const restored = ok(metadata.read_source(bytes, "m", pack, hash, obj, metadata.reader(), Running(), view))
-  test.assert(restored.test_functions[1] == "test_a" and #restored.private_docs == #keys)
+  test.assert(#restored.test_functions == 3 and restored.test_functions[1] == "test_a" and
+              restored.test_functions[2] == "test_generic" and restored.test_functions[3] == "test_z" and
+              #restored.private_docs == #keys)
   for i = 1, #keys do test.assert(restored.private_docs[i].key == keys[i]) end
   rejected(metadata.encode_source(receipt(nil), pack, hash, obj, view), "test declarations")
-  rejected(metadata.encode_source(receipt({"test_a", "test_many"}), pack, hash, obj, view), "test declaration")
-  rejected(metadata.encode_source(receipt({"test_z", "test_a"}), pack, hash, obj, view), "test declaration")
-  rejected(metadata.encode_source(receipt({"test_a", "test_a"}), pack, hash, obj, view), "test declaration")
+  rejected(metadata.encode_source(receipt({"test_a", "test_z"}), pack, hash, obj, view), "test declarations")
+  rejected(metadata.encode_source(receipt({"test_a", "test_generic", "test_many"}), pack, hash, obj, view), "test declaration")
+  rejected(metadata.encode_source(receipt({"test_z", "test_generic", "test_a"}), pack, hash, obj, view), "test declaration")
+  rejected(metadata.encode_source(receipt({"test_a", "test_a", "test_z"}), pack, hash, obj, view), "test declaration")
   rejected(metadata.encode_source(receipt(names, {docs[1], docs[1]}), pack, hash, obj, view), "documentation key")
   rejected(metadata.read_source(bytes, "m", pack, hash, obj, metadata.reader(), Running()), "paired public")
   -- A self-consistent private frame with no declarations must not turn a
