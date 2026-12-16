@@ -1,0 +1,513 @@
+-- Native & Browser JSPI regressions migrating spec/minicoro_spec.lua (26/27 rows;
+-- real Valgrind L698 stays honestly pending when valgrind is unavailable):
+--   L510 (x11): all 11 native tagged coroutine backend/allocator/valgrind-stub variants
+--   L520, L549, L580, L668: standard, ASan, ASan caller-stack refresh, and TSan public layouts
+--   L720: native unwind floor against ABI 3 titan-runtime.a + liblua.a + libbacktrace.a
+--   L781 (x8), L806, L821: all 10 Browser JSPI images (8 variants, unwind floor, retirement)
+--     compiled via wasi-sdk 34 + wasm-opt --stack-check, audited against scripts/browser_imports.lua
+--     (entry class), and executed on Node 26 JSPI via titan-wasm-factory.mjs.
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local proc = import "compiler_tests.process_support"
+
+local function run_checked(program: string, args: {string},
+                           env: {string: string}?, cwd: string?): proc.RunResult
+  const res = proc.spawn_capture(program, args, env, cwd)
+  if res.code ~= 0 or res.signal_number ~= 0 then
+    raise program .. " failed (" .. res.code .. "): " .. res.stdout .. res.stderr
+  end
+  return res
+end
+
+local function wasi_sdk(): string
+  const explicit? = os.getenv("WASI_SDK_PATH")
+  if explicit and #explicit > 0 then return fs.realpath(explicit) end
+  raise "set WASI_SDK_PATH to wasi-sdk 34"
+end
+
+local function wasm_opt(): string
+  const explicit? = os.getenv("WASM_OPT")
+  if explicit and #explicit > 0 then return explicit end
+  return "wasm-opt"
+end
+
+local function run_c_probe(dir: string, name: string, source: string,
+                           extra_flags: const {string}?, extra_inc: string?): string
+  const cfile = path.join(dir, name .. ".c")
+  const exe = path.join(dir, name)
+  fs.write_file(cfile, source)
+  const args: {string} = {"-std=c99", "-Wall", "-Wextra", "-I."}
+  if extra_inc then args[#args + 1] = "-I" .. extra_inc end
+  if extra_flags then
+    for i = 1, #extra_flags do args[#args + 1] = extra_flags[i] end
+  end
+  args[#args + 1] = "-o"
+  args[#args + 1] = exe
+  args[#args + 1] = cfile
+  run_checked(proc.clang_bin(), args, proc.clean_env({["CCACHE_DISABLE"] = "1"}))
+  const res = run_checked(exe, {}, proc.clean_env())
+  return res.stdout
+end
+
+local record NativeVariant
+  const label: string
+  const defines: string
+  const xopen: boolean
+  const valgrind_stub: boolean
+end
+
+-- L510 (x11): all 11 native tagged coroutine variants on titan-runtime/minicoro.h.
+function test_minicoro_native_all_eleven_variants(_: test.Context)
+  const suite = fs.read_file("spec/compiler/runtime/minicoro_suite.c")
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const vg_root = path.join(dir, "vg")
+  proc.mkdir_p(path.join(vg_root, "valgrind"))
+  fs.write_file(path.join(vg_root, "valgrind", "valgrind.h"), [[
+#ifndef TEST_VALGRIND_H
+#define TEST_VALGRIND_H
+#define VALGRIND_STACK_REGISTER(start, end) (1U)
+#define VALGRIND_STACK_DEREGISTER(id) ((void)(id))
+#endif
+]])
+
+  const variants: const {NativeVariant} = {
+    NativeVariant("default", "", false, false),
+    NativeVariant("fixed_cmp",
+      "static int tagcmp(void *, void *);\n#define MCO_TAG_COMPARATOR tagcmp\n#define TEST_FIXED_TAG_COMPARATOR\n",
+      false, false),
+    NativeVariant("asm", "#define MCO_USE_ASM\n", false, false),
+    NativeVariant("ucontext", "#define MCO_USE_UCONTEXT\n", true, false),
+    NativeVariant("asm_vmem", "#define MCO_USE_ASM\n#define MCO_USE_VMEM_ALLOCATOR\n", false, false),
+    NativeVariant("asm_titan", "#define MCO_NO_DEBUG\n#define MCO_USE_ASM\n#define MCO_USE_VMEM_ALLOCATOR\n", false, false),
+    NativeVariant("ucontext_vmem", "#define MCO_USE_UCONTEXT\n#define MCO_USE_VMEM_ALLOCATOR\n", true, false),
+    NativeVariant("ucontext_titan", "#define MCO_NO_DEBUG\n#define MCO_USE_UCONTEXT\n#define MCO_USE_VMEM_ALLOCATOR\n", true, false),
+    NativeVariant("asm_vg", "#define MCO_USE_ASM\n#define MCO_USE_VALGRIND\n", false, true),
+    NativeVariant("ucontext_vg", "#define MCO_USE_UCONTEXT\n#define MCO_USE_VALGRIND\n", true, true),
+    NativeVariant("ucontext_vmem_vg", "#define MCO_USE_UCONTEXT\n#define MCO_USE_VMEM_ALLOCATOR\n#define MCO_USE_VALGRIND\n", true, true),
+  }
+  const xopen_flags: const {string} = {"-D_XOPEN_SOURCE=700"}
+  for i = 1, #variants do
+    const v = variants[i]
+    local xflags: (const {string})? = nil
+    if v.xopen then xflags = xopen_flags end
+    local vinc: string? = nil
+    if v.valgrind_stub then vinc = vg_root end
+    const out = run_c_probe(dir, "mco_" .. v.label, v.defines .. suite, xflags, vinc)
+    test.assert(strings.find(out, "ok") ~= nil, v.label .. ": " .. out)
+  end
+end
+
+-- L520, L549, L580, L668, L720: standard/ASan/TSan layouts, ASan caller-stack refresh, and native unwind floor.
+function test_minicoro_sanitizer_layouts_and_native_unwind_floor(_: test.Context)
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  -- L520: standard layout omits sanitizer bookkeeping.
+  const out_std = run_c_probe(dir, "layout_std", [[
+#include <assert.h>
+#include <stddef.h>
+#include <stdio.h>
+#include "titan-runtime/minicoro.h"
+#ifdef _MCO_USE_ASAN
+#error unexpected ASan layout in standard build
+#endif
+#ifdef _MCO_USE_TSAN
+#error unexpected TSan layout in standard build
+#endif
+int main(void) {
+  mco_runtime runtime = {0};
+  mco_desc desc = {0};
+  desc.runtime = &runtime;
+  assert(desc.runtime->current_co == NULL);
+  assert(sizeof(mco_runtime) == sizeof(mco_coro *));
+  assert(offsetof(mco_coro, magic_number) ==
+         offsetof(mco_coro, storage_size) + sizeof(size_t));
+  puts("ok");
+  return 0;
+}
+]], nil, nil)
+  test.assert(strings.find(out_std, "ok") ~= nil, out_std)
+
+  -- L549: ASan-only layout includes only ASan bookkeeping.
+  const out_asan = run_c_probe(dir, "layout_asan", [[
+#include <assert.h>
+#include <stddef.h>
+#include <stdio.h>
+#define __SANITIZE_ADDRESS__ 1
+#include "titan-runtime/minicoro.h"
+#ifndef _MCO_USE_ASAN
+#error missing ASan layout in ASan build
+#endif
+#ifdef _MCO_USE_TSAN
+#error unexpected TSan layout in ASan-only build
+#endif
+int main(void) {
+  mco_runtime runtime = {0};
+  mco_coro co = {0};
+  runtime.asan_main_fake_stack = NULL;
+  runtime.asan_main_stack_bottom = NULL;
+  runtime.asan_main_stack_size = 0;
+  co.asan_prev_stack = NULL;
+  assert(offsetof(mco_coro, magic_number) ==
+         offsetof(mco_coro, asan_prev_stack) + sizeof(void *));
+  puts("ok");
+  return 0;
+}
+]], nil, nil)
+  test.assert(strings.find(out_asan, "ok") ~= nil, out_asan)
+
+  -- L580: ASan refreshes main-stack bounds when a runtime moves between caller stacks.
+  const out_refresh = run_c_probe(dir, "asan_refresh", [[
+#include <assert.h>
+#include <stddef.h>
+#include <stdio.h>
+#define __SANITIZE_ADDRESS__ 1
+#define MINICORO_IMPL
+#include "titan-runtime/minicoro.h"
+static mco_runtime shared_runtime;
+static int main_tag_value = 1;
+static int nested_tag_value = 2;
+static void *main_tag = &main_tag_value;
+static void *nested_tag = &nested_tag_value;
+static const void *next_caller_bottom;
+static size_t next_caller_size;
+static const void *last_switch_bottom;
+static size_t last_switch_size;
+static mco_coro *inner_co;
+void __sanitizer_start_switch_fiber(void **fake_stack_save, const void *bottom, size_t size) {
+  if (fake_stack_save) *fake_stack_save = (void *)0x1111;
+  last_switch_bottom = bottom;
+  last_switch_size = size;
+}
+void __sanitizer_finish_switch_fiber(void *fake_stack_save, const void **bottom_old, size_t *size_old) {
+  (void)fake_stack_save;
+  if (bottom_old) *bottom_old = next_caller_bottom;
+  if (size_old) *size_old = next_caller_size;
+}
+static int tagcmp(void *a, void *b) { return a == b; }
+static void inner_entry(mco_coro *co) { assert(mco_yield(co, nested_tag) == MCO_SUCCESS); }
+static void outer_entry(mco_coro *co) {
+  mco_desc desc = mco_desc_init(inner_entry, 65536);
+  desc.runtime = &shared_runtime;
+  assert(mco_create(&inner_co, &desc) == MCO_SUCCESS);
+  next_caller_bottom = co->stack_base;
+  next_caller_size = co->stack_size;
+  assert(mco_resume(inner_co, nested_tag) == MCO_SUCCESS);
+  assert(mco_yield(co, main_tag) == MCO_SUCCESS);
+  next_caller_bottom = co->stack_base;
+  next_caller_size = co->stack_size;
+  assert(mco_resume(inner_co, nested_tag) == MCO_SUCCESS);
+  assert(mco_destroy(inner_co) == MCO_SUCCESS);
+}
+int main(void) {
+  mco_coro *co = NULL;
+  mco_desc desc = mco_desc_init(outer_entry, 65536);
+  mco_set_tag_comparator(tagcmp);
+  desc.runtime = &shared_runtime;
+  assert(mco_create(&co, &desc) == MCO_SUCCESS);
+  next_caller_bottom = (const void *)0x100000;
+  next_caller_size = 0x20000;
+  assert(mco_resume(co, main_tag) == MCO_SUCCESS);
+  assert(shared_runtime.asan_main_stack_bottom == (const void *)0x100000);
+  assert(shared_runtime.asan_main_stack_size == 0x20000);
+  assert(last_switch_bottom == (const void *)0x100000);
+  assert(last_switch_size == 0x20000);
+  next_caller_bottom = (const void *)0x400000;
+  next_caller_size = 0x80000;
+  assert(mco_resume(co, main_tag) == MCO_SUCCESS);
+  assert(shared_runtime.asan_main_stack_bottom == (const void *)0x400000);
+  assert(shared_runtime.asan_main_stack_size == 0x80000);
+  assert(last_switch_bottom == (const void *)0x400000);
+  assert(last_switch_size == 0x80000);
+  assert(mco_destroy(co) == MCO_SUCCESS);
+  puts("ok");
+  return 0;
+}
+]], nil, nil)
+  test.assert(strings.find(out_refresh, "ok") ~= nil, out_refresh)
+
+  -- L668: TSan-only layout includes only TSan bookkeeping.
+  const out_tsan = run_c_probe(dir, "layout_tsan", [[
+#include <assert.h>
+#include <stddef.h>
+#include <stdio.h>
+#define __SANITIZE_THREAD__ 1
+#include "titan-runtime/minicoro.h"
+#ifdef _MCO_USE_ASAN
+#error unexpected ASan layout in TSan-only build
+#endif
+#ifndef _MCO_USE_TSAN
+#error missing TSan layout in TSan build
+#endif
+int main(void) {
+  mco_runtime runtime = {0};
+  mco_coro co = {0};
+  co.tsan_prev_fiber = NULL;
+  co.tsan_fiber = NULL;
+  assert(sizeof(runtime) == sizeof(mco_coro *));
+  assert(offsetof(mco_coro, magic_number) ==
+         offsetof(mco_coro, tsan_fiber) + sizeof(void *));
+  puts("ok");
+  return 0;
+}
+]], nil, nil)
+  test.assert(strings.find(out_tsan, "ok") ~= nil, out_tsan)
+
+  -- L720: native unwind floor linked against ABI 3 titan-runtime.a + liblua.a + libbacktrace.a.
+  const ap = proc.abi3_prefix()
+  const sdk = path.join(ap, "lib", "titan", "0.7")
+  const floor_exe = path.join(dir, "minicoro_floor")
+  run_checked(proc.clang_bin(), {
+    "-std=c99", "-O0", "-g", "-Wall", "-Wextra",
+    "-Ititan-runtime",
+    "-I" .. path.join(sdk, "include", "lua"),
+    "-I" .. path.join(sdk, "include", "deps"),
+    "spec/fixtures/browser_runtime/minicoro_floor.c",
+    path.join(sdk, "lib", "titan-runtime.a"),
+    path.join(sdk, "lib", "libbacktrace.a"),
+    path.join(sdk, "lib", "liblua.a"),
+    "-lm", "-ldl", "-pthread", "-o", floor_exe,
+  }, proc.clean_env({["CCACHE_DISABLE"] = "1"}))
+  const out_floor = run_checked(floor_exe, {}, proc.clean_env())
+  test.assert(strings.find(out_floor.stdout, "ok") ~= nil, out_floor.stdout .. out_floor.stderr)
+end
+
+-- L781 (x8), L806, L821: all 10 Browser JSPI minicoro images compiled with wasi-sdk 34 +
+-- wasm-opt --stack-check, audited against scripts/browser_imports.lua (entry class), and
+-- executed on Node 26 JSPI via titan-runtime/browser/titan-wasm-factory.mjs.
+function test_minicoro_browser_jspi_variants_floor_and_retirement(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const wasi = wasi_sdk()
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  -- Extract allowed (module, name, signature) set for the 'entry' class from scripts/browser_imports.lua.
+  const lua_bin = path.join(proc.lua_prefix(), "bin", "lua")
+  const allow_json_file = path.join(dir, "entry_allowlist.json")
+  const dump_lua = path.join(dir, "dump_allow.lua")
+  fs.write_file(dump_lua, [==[
+local json = dofile("scripts/json_codec.lua")
+local spec = dofile("scripts/browser_imports.lua")
+local out = {}
+for _, row in ipairs(spec.imports) do
+  if row[1] == "entry" then
+    out[row[2] .. "." .. row[3]] = row[4]
+  end
+end
+local f = assert(io.open(arg[1], "wb"))
+f:write(json.encode(out))
+f:close()
+]==])
+  run_checked(lua_bin, {"-E", dump_lua, allow_json_file}, proc.clean_env())
+
+  const runner_mjs = path.join(dir, "run_jspi_minicoro.mjs")
+  fs.write_file(runner_mjs, [==[
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {copyFileSync, readFileSync, writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+
+const [repo, bsdk, wasi, wasmOpt, workDir, allowFile] = process.argv.slice(2);
+const allow = JSON.parse(readFileSync(allowFile, 'utf8'));
+const cc = join(wasi, 'bin/clang');
+const liblua = join(bsdk, 'lib/liblua.a');
+const librt = join(bsdk, 'lib/titan-runtime.a');
+const luaInc = join(bsdk, 'include/lua');
+const rtInc = join(repo, 'titan-runtime');
+const cflags = [
+  '-std=c99', '-O2', '-gdwarf-4', '-gline-tables-only',
+  '-DLUAI_MAXCCALLS=100', '-DLUA_USE_BROWSER', '-DLUA_USE_OFF_T',
+  '-D_WASI_EMULATED_PROCESS_CLOCKS', '-Dl_signalT=int',
+  '-DTITAN_TARGET_BROWSER=1', '-DTITAN_COROUTINE_STACK_SIZE=262144',
+  '-DTITAN_BUILD_ABI3',
+  '-mexception-handling', '-mllvm', '-wasm-enable-sjlj', '-mllvm', '-wasm-use-legacy-eh=false',
+  `-I${repo}`, `-I${rtInc}`, `-I${luaInc}`,
+];
+
+function checkEntryImports(wasmBytes, label) {
+  const mod = new WebAssembly.Module(wasmBytes);
+  const imps = WebAssembly.Module.imports(mod);
+  assert.ok(imps.length > 0, `${label}: expected imports`);
+  for (const imp of imps) {
+    const key = `${imp.module}.${imp.name}`;
+    const expected = allow[key];
+    assert.ok(expected !== undefined, `${label}: unlisted import ${key}`);
+    if (imp.kind === 'function') {
+      const t = imp.type;
+      assert.ok(t, `${label}: missing type reflection for ${key}`);
+      const sig = `(${(t.parameters || []).join(',')})->(${(t.results || []).join(',')})`;
+      assert.equal(sig, expected, `${label}: signature mismatch for ${key}`);
+    } else {
+      assert.equal(imp.kind, expected, `${label}: kind mismatch for ${key}`);
+    }
+  }
+}
+
+const cases = [];
+function buildAndAudit(name, cSource, linkRuntime, expectText) {
+  const cfile = join(workDir, `${name}.c`);
+  const ofile = join(workDir, `${name}.o`);
+  const rawWasm = join(workDir, `${name}.in.wasm`);
+  const wasm = join(workDir, `${name}.wasm`);
+  const wrapper = `
+#define main minicoro_fixture_main
+${cSource}
+#undef main
+#include <stdint.h>
+#include <stdio.h>
+__attribute__((export_name("titan_browser_trace_identity")))
+const char *titan_browser_trace_identity(void) {
+  return "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+}
+__attribute__((export_name("titan_browser_entry")))
+int titan_browser_entry(uint64_t id) {
+  (void)id;
+  int rc = minicoro_fixture_main();
+  fflush(stdout);
+  fflush(stderr);
+  return rc;
+}
+`;
+  writeFileSync(cfile, wrapper);
+  execFileSync(cc, [...cflags, '-c', cfile, '-o', ofile], {stdio: 'pipe'});
+  const linkInputs = [ofile];
+  if (linkRuntime) linkInputs.push(librt);
+  linkInputs.push(liblua);
+  execFileSync(cc, [
+    ...linkInputs, '-mexec-model=reactor',
+    '-Wl,--gc-sections,--stack-first,-z,stack-size=262144,--export-table',
+    '-Wl,--export=__stack_pointer,--export=__stack_low,--export=__stack_high,--export=malloc,--export=free',
+    '-lc-printscan-long-double', '-lsetjmp', '-lwasi-emulated-process-clocks',
+    '-o', rawWasm,
+  ], {stdio: 'pipe'});
+  execFileSync(wasmOpt, [
+    rawWasm, '-o', wasm, '-O2', '--debuginfo', '--stack-check',
+    '--enable-exception-handling', '--enable-multivalue', '--enable-bulk-memory',
+    '--enable-mutable-globals', '--enable-sign-ext', '--enable-nontrapping-float-to-int',
+    '--enable-reference-types',
+  ], {stdio: 'pipe'});
+  checkEntryImports(readFileSync(wasm), name);
+  cases.push(`${name}.wasm`, expectText);
+}
+
+const suite = readFileSync(join(repo, 'spec/compiler/runtime/minicoro_suite.c'), 'utf8');
+for (const debugOff of [0, 1]) {
+  for (const vmem of [0, 1]) {
+    for (const cmp of [0, 1]) {
+      const defs = [];
+      if (debugOff) defs.push('#define MCO_NO_DEBUG');
+      if (vmem) defs.push('#define MCO_USE_VMEM_ALLOCATOR');
+      if (cmp) {
+        defs.push('static int tagcmp(void *, void *);');
+        defs.push('#define MCO_TAG_COMPARATOR tagcmp');
+        defs.push('#define TEST_FIXED_TAG_COMPARATOR');
+      }
+      buildAndAudit(`debug${debugOff}-vmem${vmem}-comparator${cmp}`,
+                    defs.join('\n') + '\n' + suite, false, 'ok');
+    }
+  }
+}
+
+const floorSrc = readFileSync(join(repo, 'spec/fixtures/browser_runtime/minicoro_floor.c'), 'utf8');
+buildAndAudit('unwind-floor', floorSrc, true, 'ok');
+
+const retireSrc = `
+#include <assert.h>
+#include <stdio.h>
+#define MINICORO_IMPL
+#include "titan-runtime/minicoro.h"
+static int ran, continued;
+static mco_coro *inner;
+static void *tag = (void *)1;
+static int same(void *a, void *b) { return a == b; }
+static void parked(mco_coro *co) { ++ran; assert(mco_yield(co, tag) == MCO_SUCCESS); ++continued; }
+static void outer(mco_coro *co) { (void)co; assert(mco_resume(inner, (void *)2) == MCO_SUCCESS); ++continued; }
+static mco_coro *make(void (*entry)(mco_coro *)) {
+  mco_coro *co = NULL;
+  mco_desc desc = mco_desc_init(entry, 262144);
+  assert(mco_create(&co, &desc) == MCO_SUCCESS);
+  return co;
+}
+int main(void) {
+  mco_set_tag_comparator(same);
+  mco_coro failed;
+  mco_desc invalid = mco_desc_init(NULL, 262144);
+  assert(mco_init(&failed, &invalid) == MCO_INVALID_ARGUMENTS);
+  assert(mco_uninit(&failed) == MCO_SUCCESS);
+  mco_coro *idle = make(parked);
+  assert(mco_uninit(idle) == MCO_SUCCESS);
+  assert(mco_uninit(idle) == MCO_SUCCESS);
+  assert(mco_destroy(idle) == MCO_SUCCESS && ran == 0);
+  mco_coro *single = make(parked);
+  assert(mco_resume(single, tag) == MCO_SUCCESS && ran == 1);
+  assert(mco_uninit(single) == MCO_SUCCESS);
+  assert(mco_destroy(single) == MCO_SUCCESS && continued == 0);
+  inner = make(parked);
+  mco_coro *handler = make(outer);
+  assert(mco_resume(handler, tag) == MCO_SUCCESS);
+  assert(mco_status(inner) == MCO_STACKED && ran == 2);
+  assert(mco_uninit(handler) == MCO_SUCCESS);
+  assert(mco_destroy(handler) == MCO_SUCCESS);
+  assert(mco_destroy(inner) == MCO_SUCCESS && continued == 0);
+  puts("minicoro JSPI retirement: unstarted=1 suspended=1 stacked=2 continued=0 repeated_uninit=3 failed_init=1");
+  return 0;
+}
+`;
+buildAndAudit('retirement', retireSrc, false, 'unstarted=1 suspended=1 stacked=2 continued=0');
+
+copyFileSync(join(repo, 'titan-runtime/browser/titan-wasm-factory.mjs'), join(workDir, 'titan-wasm-factory.mjs'));
+const hostMjs = join(workDir, 'minicoro_host.mjs');
+writeFileSync(hostMjs, `
+import instantiate from './titan-wasm-factory.mjs';
+const decoder = new TextDecoder();
+export async function run(context) {
+  for (let i = 0; i < context.args.length; i += 2) {
+    const wasmName = context.args[i];
+    const expectText = context.args[i + 1];
+    const wasmModule = await WebAssembly.compile(await context.bytes(wasmName));
+    let out = '';
+    let ctx;
+    const bridge = {
+      image: {wasm: wasmName},
+      options: {env: [], locateFile: n => n, traceBytes: null, requireTrace: false, wasmModule},
+      userImports() { return Object.create(null); },
+      output(fd, ptr, size) { if (fd === 1) out += decoder.decode(ctx.readBytes(ptr, size)); },
+      scheduleSafePoint() { context.assert(this.backend.safe(), wasmName + ': unsafe safepoint'); },
+      poison(cause) { throw cause; },
+      abortEngine(cause) { throw cause; },
+    };
+    ctx = await instantiate(bridge);
+    ctx.exports._initialize();
+    const rc = await ctx.exports.titan_browser_entry(1n);
+    context.assert(rc === 0, wasmName + ': exit ' + rc);
+    context.assert(bridge.backend.hasParkedContexts() === false, wasmName + ': parked JSPI contexts');
+    context.assert(out.includes(expectText), wasmName + ': missing ' + expectText + ' in ' + out);
+  }
+}
+`);
+
+const runnerScript = join(repo, 'titan-runtime/browser/titan-browser-run.mjs');
+for (const engine of ['node', 'chromium']) {
+  const extra = engine === 'chromium' && process.env.TITAN_CHROME ? ['--chrome', process.env.TITAN_CHROME] : [];
+  execFileSync(process.execPath, [
+    runnerScript, '--engine', engine, ...extra,
+    '--timeout', '60000', '--grace', '0', '--root', workDir, '--js-test', hostMjs, '--', ...cases,
+  ], {stdio: 'pipe'});
+}
+console.log('MINICORO_JSPI_10_BOTH_ENGINES_OK');
+]==])
+
+  const jspi_env = proc.clean_env({["PATH"] = path.join(wasi, "bin") .. ":/usr/bin:/bin"})
+  const chrome? = os.getenv("TITAN_CHROME")
+  if chrome and #chrome > 0 then jspi_env["TITAN_CHROME"] = chrome end
+  const res = run_checked(proc.node_bin(), {
+    "--experimental-wasm-type-reflection",
+    runner_mjs, fs.realpath("."), bsdk, wasi, wasm_opt(), dir, allow_json_file,
+  }, jspi_env)
+  test.assert(strings.find(res.stdout, "MINICORO_JSPI_10_BOTH_ENGINES_OK") ~= nil, res.stdout .. res.stderr)
+end
