@@ -2200,7 +2200,9 @@ const TitanRuntimeSchema *titan_runtime_schema(const TitanRuntimeModule *module,
 typedef struct TitanActivation {
     TitanModuleSymbols resolver;
     const TitanTransferModule *manifest;
+    const TitanReflectionModule *reflection;
     ptrdiff_t level;
+    int reflection_checked;
 } TitanActivation;
 
 static int titan_activation_close(lua_State *L) {
@@ -2236,11 +2238,13 @@ static void titan_push_callable_owners(lua_State *L) {
 ** passed to indirect dispatch. Guard UV0 owns the long registry key; UV1
 ** keeps the initializing thread alive only until its close boundary. */
 static void titan_activate(lua_State *L, const TitanTransferModule *manifest,
-                           TitanModuleSymbols resolver) {
+                           TitanModuleSymbols resolver, const TitanReflectionModule *reflection) {
     luaL_checkstack(L, LUA_MINSTACK + 8, "registering Titan callables");
     TitanActivation *activation = lua_newuserdatauv(L, sizeof(*activation), 2);
     activation->resolver = resolver;
     activation->manifest = manifest;
+    activation->reflection = reflection;
+    activation->reflection_checked = 0;
     lua_pushfstring(L, "Titan module %s", manifest->name);
     lua_setiuservalue(L, -2, 1);
     lua_pushthread(L);
@@ -2321,7 +2325,11 @@ Udata *titan_runtime_begin(lua_State *L, const TitanRuntimeModule *view,
         (manifest->entry_count && manifest->entries == NULL) ||
         resolver(TITAN_TRANSFER_MANIFEST_SYMBOL) != manifest)
         luaL_error(L, "invalid Titan transfer manifest for '%s'", view->name);
-    if (manifest->entry_count) titan_activate(L, manifest, resolver);
+    const TitanReflectionModule *reflection = resolver(TITAN_REFLECTION_SYMBOL);
+    if (reflection && reflection->transfer != manifest)
+        luaL_error(L, "invalid Titan reflection owner for '%s'", view->name);
+    if (manifest->entry_count || reflection)
+        titan_activate(L, manifest, resolver, reflection);
     *fresh = 1;
     return uvalue(s2v(L->top.p - 1));
 }
@@ -3251,7 +3259,7 @@ void titan_interface_witness(lua_State *L, Udata *emitter, Table *concrete_mt,
         const TitanTransferModule *manifest = data->symbols(TITAN_TRANSFER_MANIFEST_SYMBOL);
         if (!manifest || manifest->entry_count)
             luaL_error(L, "invalid Titan Interface emitter");
-        titan_activate(L, manifest, data->symbols);
+        titan_activate(L, manifest, data->symbols, NULL);
     }
     (void)titan_callable_owner(L, emitter, 1);
     luaL_checkstack(L, 6, "registering a Titan Interface");
@@ -3431,6 +3439,540 @@ CClosure *titan_checked_callable(lua_State *L, const TValue *boxed,
     if (!titan_callable_matches(L, fn, key))
         luaL_error(L, "wrong Titan callable signature");
     return fn;
+}
+
+/* ABI 3 reflection. A descriptor is compiler-generated image data, not a
+** serial format. Authenticate the image at activation, then check its local
+** graph once, on demand. No lookup here loads a module or runs a decoder. */
+static int titan_reflect_span(TitanReflectSpan span, size_t size) {
+    return span.first <= size && span.count <= size - span.first;
+}
+
+static int titan_reflect_optional(uint32_t id, size_t size) {
+    return id == TITAN_REFLECT_NONE || id < size;
+}
+
+static int titan_reflect_refs(const TitanReflectionModule *a, TitanReflectSpan span, size_t size) {
+    if (!titan_reflect_span(span, a->ref_count)) return 0;
+    for (uint32_t i = 0; i < span.count; ++i)
+        if (a->refs[span.first + i] >= size) return 0;
+    return 1;
+}
+
+static int titan_reflect_compare(const TitanStringConst *name, const char *bytes, size_t length) {
+    size_t count = name->len < length ? name->len : length;
+    int order = count ? memcmp(name->data, bytes, count) : 0;
+    if (order) return order;
+    return (name->len > length) - (name->len < length);
+}
+
+static int titan_reflect_before(const TitanReflectionModule *a, uint32_t left, uint32_t right) {
+    const TitanStringConst *name = &a->strings[right];
+    return titan_reflect_compare(&a->strings[left], name->data, name->len) < 0;
+}
+
+static int titan_reflect_signature(const TitanReflectionModule *a,
+                                    const TitanReflectSignature *sig, size_t limit) {
+    if (!titan_reflect_optional(sig->receiver, limit) ||
+        !titan_reflect_optional(sig->vararg, limit) ||
+        !titan_reflect_optional(sig->flex, limit) ||
+        !titan_reflect_span(sig->inputs, a->formal_count) ||
+        !titan_reflect_refs(a, sig->results, limit) || (sig->flags & ~TITAN_SIGNATURE_C_VARARG))
+        return 0;
+    for (uint32_t i = 0; i < sig->inputs.count; ++i) {
+        const TitanReflectFormal *formal = &a->formals[sig->inputs.first + i];
+        if (formal->type_id >= limit || !titan_reflect_optional(formal->name, a->string_count) ||
+            (formal->flags != 0 && formal->flags != TITAN_FORMAL_NIL &&
+             formal->flags != TITAN_FORMAL_FALSE && formal->flags != TITAN_FORMAL_NULL))
+            return 0;
+    }
+    return 1;
+}
+
+static int titan_reflect_foreign(const TitanReflectionModule *a,
+                                  const TitanReflectType *type, size_t limit) {
+    if (type->detail >= a->foreign_count) return 0;
+    const TitanReflectForeign *f = &a->foreign_types[type->detail];
+    if (!titan_reflect_optional(f->spelling, a->string_count) ||
+        !titan_reflect_optional(f->tag, a->string_count) ||
+        !titan_reflect_optional(f->alias, a->string_count) ||
+        !titan_reflect_optional(f->origin, a->string_count) ||
+        !titan_reflect_refs(a, f->qualifiers, a->string_count) ||
+        !titan_reflect_span(f->fields, a->c_field_count) || f->extent < -1 ||
+        (f->flags & ~(TITAN_FOREIGN_SIGNED | TITAN_FOREIGN_COMPLETE | TITAN_FOREIGN_FAM)))
+        return 0;
+    if (type->kind == TITAN_TYPE_C_NAMED) {
+        if (f->reference >= a->type_count || f->spelling == TITAN_REFLECT_NONE) return 0;
+        const TitanReflectType *decl = &a->types[f->reference];
+        if ((decl->kind != TITAN_TYPE_C_STRUCT && decl->kind != TITAN_TYPE_C_UNION &&
+             decl->kind != TITAN_TYPE_C_TYPEDEF) || decl->detail >= a->foreign_count)
+            return 0;
+        const TitanReflectForeign *target = &a->foreign_types[decl->detail];
+        if (f->origin != target->origin ||
+            (f->spelling != target->spelling && f->spelling != target->tag &&
+             f->spelling != target->alias)) return 0;
+    } else if (f->reference != TITAN_REFLECT_NONE) return 0;
+    if (type->kind == TITAN_TYPE_C_INTEGER && (!f->bits || f->spelling == TITAN_REFLECT_NONE))
+        return 0;
+    if (type->kind == TITAN_TYPE_C_FLOAT && f->spelling == TITAN_REFLECT_NONE) return 0;
+    if (type->kind != TITAN_TYPE_C_STRUCT && type->kind != TITAN_TYPE_C_UNION)
+        return !f->fields.count && !(f->flags & TITAN_FOREIGN_FAM);
+    if (!(f->flags & TITAN_FOREIGN_COMPLETE) && f->fields.count) return 0;
+    int flexible = 0;
+    for (uint32_t i = 0; i < f->fields.count; ++i) {
+        const TitanReflectCField *field = &a->c_fields[f->fields.first + i];
+        if (field->name >= a->string_count || field->type_id >= limit ||
+            (field->flags & ~TITAN_CFIELD_FLEXIBLE)) return 0;
+        if (field->flags & TITAN_CFIELD_FLEXIBLE) {
+            const TitanReflectType *tail = &a->types[field->type_id];
+            if (i + 1 != f->fields.count || type->kind != TITAN_TYPE_C_STRUCT ||
+                tail->kind != TITAN_TYPE_C_ARRAY || a->foreign_types[tail->detail].extent != -1 ||
+                field->bit_width != TITAN_REFLECT_NONE) return 0;
+            flexible = 1;
+        }
+    }
+    return flexible == !!(f->flags & TITAN_FOREIGN_FAM);
+}
+
+static uint32_t titan_reflect_erased(const TitanReflectionModule *a, uint32_t id) {
+    if (id == TITAN_REFLECT_NONE) return id;
+    uint32_t erased = a->types[id].erased;
+    return erased == TITAN_REFLECT_NONE ? id : erased;
+}
+
+static int titan_reflect_carriers(const TitanReflectionModule *a,
+                                   const TitanReflectSignature *decl,
+                                   const TitanReflectSignature *erased) {
+    if (decl->flags != erased->flags || decl->inputs.count != erased->inputs.count ||
+        decl->results.count != erased->results.count ||
+        titan_reflect_erased(a, decl->receiver) != erased->receiver ||
+        titan_reflect_erased(a, decl->vararg) != erased->vararg ||
+        titan_reflect_erased(a, decl->flex) != erased->flex) return 0;
+    for (uint32_t i = 0; i < decl->inputs.count; ++i)
+        if (titan_reflect_erased(a, a->formals[decl->inputs.first + i].type_id) !=
+            a->formals[erased->inputs.first + i].type_id) return 0;
+    for (uint32_t i = 0; i < decl->results.count; ++i)
+        if (titan_reflect_erased(a, a->refs[decl->results.first + i]) !=
+            a->refs[erased->results.first + i]) return 0;
+    return 1;
+}
+
+static int titan_reflect_type(const TitanReflectionModule *a, size_t id) {
+    const TitanReflectType *type = &a->types[id];
+    if (!titan_reflect_refs(a, type->arguments, id) ||
+        !titan_reflect_optional(type->name, a->string_count) ||
+        (type->qualifier && (type->kind != TITAN_TYPE_ARRAY || type->qualifier > TITAN_REFLECT_VIEW)))
+        return 0;
+    if (type->erased != TITAN_REFLECT_NONE &&
+        (type->erased >= id || a->types[type->erased].erased != TITAN_REFLECT_NONE))
+        return 0;
+    uint32_t n = type->arguments.count;
+    const TitanReflectType *carrier = type->erased == TITAN_REFLECT_NONE ? type : &a->types[type->erased];
+    switch (type->kind) {
+      case TITAN_TYPE_NIL: case TITAN_TYPE_BOOLEAN: case TITAN_TYPE_INTEGER:
+      case TITAN_TYPE_FLOAT: case TITAN_TYPE_STRING: case TITAN_TYPE_VALUE:
+        return n == 0 && type->detail == TITAN_REFLECT_NONE && type->erased == TITAN_REFLECT_NONE;
+      case TITAN_TYPE_OPTION: case TITAN_TYPE_ARRAY: case TITAN_TYPE_MAP: {
+        if (n != (type->kind == TITAN_TYPE_MAP ? 2u : 1u) || type->detail != TITAN_REFLECT_NONE)
+            return 0;
+        uint32_t first = titan_reflect_erased(a, a->refs[type->arguments.first]);
+        if (type->kind == TITAN_TYPE_OPTION &&
+            (a->types[first].kind == TITAN_TYPE_VALUE || a->types[first].kind == TITAN_TYPE_OPTION))
+            return type->erased == first;
+        if (carrier->kind != type->kind || carrier->qualifier != type->qualifier ||
+            a->refs[carrier->arguments.first] != first) return 0;
+        return n == 1 || a->refs[carrier->arguments.first + 1] ==
+                         titan_reflect_erased(a, a->refs[type->arguments.first + 1]);
+      }
+      case TITAN_TYPE_OWNED_POINTER: case TITAN_TYPE_OWNED_ARRAY:
+        return n == 1 && type->detail == TITAN_REFLECT_NONE && carrier == type;
+      case TITAN_TYPE_NOMINAL:
+        if (type->name == TITAN_REFLECT_NONE || type->detail != TITAN_REFLECT_NONE) return 0;
+        if (!n) return type->erased == TITAN_REFLECT_NONE;
+        return type->erased != TITAN_REFLECT_NONE &&
+               a->types[type->erased].kind == TITAN_TYPE_NOMINAL &&
+               a->types[type->erased].name == type->name;
+      case TITAN_TYPE_PARAMETER: {
+        if (n || type->detail >= a->parameter_count || type->erased == TITAN_REFLECT_NONE) return 0;
+        uint32_t constraint = a->parameters[type->detail].constraint;
+        if (constraint == TITAN_REFLECT_NONE) return a->types[type->erased].kind == TITAN_TYPE_VALUE;
+        if (constraint >= a->type_count || a->types[constraint].kind != TITAN_TYPE_NOMINAL)
+            return 0;
+        const TitanReflectType *bound = &a->types[constraint];
+        return type->erased == (bound->erased == TITAN_REFLECT_NONE ? constraint : bound->erased);
+      }
+      case TITAN_TYPE_FUNCTION: case TITAN_TYPE_C_FUNCTION: {
+        if (n || type->detail >= a->signature_count) return 0;
+        const TitanReflectSignature *sig = &a->signatures[type->detail];
+        if (!titan_reflect_signature(a, sig, id)) return 0;
+        if (type->kind == TITAN_TYPE_FUNCTION)
+            return !sig->flags && carrier->kind == type->kind &&
+                   titan_reflect_carriers(a, sig, &a->signatures[carrier->detail]);
+        return carrier == type && sig->receiver == TITAN_REFLECT_NONE && sig->results.count == 1 &&
+               sig->vararg == TITAN_REFLECT_NONE && sig->flex == TITAN_REFLECT_NONE;
+      }
+      case TITAN_TYPE_C_POINTER: case TITAN_TYPE_C_ARRAY: case TITAN_TYPE_C_TYPEDEF:
+        return n == 1 && carrier == type && titan_reflect_foreign(a, type, id);
+      case TITAN_TYPE_C_VOID: case TITAN_TYPE_C_NAMED: case TITAN_TYPE_C_INTEGER:
+      case TITAN_TYPE_C_FLOAT: case TITAN_TYPE_C_STRUCT: case TITAN_TYPE_C_UNION:
+        return !n && carrier == type && titan_reflect_foreign(a, type, id);
+      default: return 0;
+    }
+}
+
+/* Named C edges can close a pointer cycle, never a cycle composed solely of
+** typedef aliases. All other structural edges point strictly backwards. */
+static int titan_reflect_aliases(const TitanReflectionModule *a, size_t id) {
+    for (size_t hops = 0; hops <= a->type_count; ++hops) {
+        const TitanReflectType *type = &a->types[id];
+        if (type->kind == TITAN_TYPE_C_TYPEDEF)
+            id = a->refs[type->arguments.first];
+        else if (type->kind == TITAN_TYPE_C_NAMED)
+            id = a->foreign_types[type->detail].reference;
+        else return 1;
+    }
+    return 0;
+}
+
+static int titan_reflect_members(const TitanReflectionModule *a, TitanReflectSpan span,
+                                 int ordered, uint32_t receiver) {
+    if (!titan_reflect_refs(a, span, a->callable_count)) return 0;
+    uint32_t prior = TITAN_REFLECT_NONE;
+    for (uint32_t i = 0; i < span.count; ++i) {
+        const TitanReflectCallable *fn = &a->callables[a->refs[span.first + i]];
+        uint32_t actual = a->signatures[fn->declared].receiver;
+        if (fn->name == TITAN_REFLECT_NONE || fn->slot == TITAN_REFLECT_NONE ||
+            (receiver == TITAN_REFLECT_NONE) != (actual == TITAN_REFLECT_NONE) ||
+            (actual != TITAN_REFLECT_NONE && (a->types[actual].kind != TITAN_TYPE_NOMINAL ||
+                                           a->types[actual].name != receiver)) ||
+            (ordered && i && !titan_reflect_before(a, prior, fn->name))) return 0;
+        prior = fn->name;
+    }
+    return 1;
+}
+
+static int titan_reflect_nominal(const TitanReflectionModule *a, const TitanReflectNominal *decl,
+                                 const Udata *module) {
+    if (decl->name >= a->string_count || decl->mt_slot >= module->nuvalue ||
+        (decl->flags & ~TITAN_REFLECT_PUBLIC) || !titan_reflect_optional(decl->binder, a->binder_count) ||
+        !titan_reflect_span(decl->fields, a->field_count) ||
+        !titan_reflect_span(decl->variants, a->variant_count) ||
+        !titan_reflect_members(a, decl->methods, decl->brand != TITAN_INTERFACE, decl->name) ||
+        !titan_reflect_members(a, decl->statics, 1, TITAN_REFLECT_NONE)) return 0;
+    if (decl->binder != TITAN_REFLECT_NONE && a->binders[decl->binder].kind != TITAN_BIND_NOMINAL)
+        return 0;
+    if (decl->brand == TITAN_UNION) {
+        if (decl->fields.count || decl->variants.count > decl->declared_count || !decl->payload ||
+            !decl->project || !decl->construct) return 0;
+        for (uint32_t i = 0; i < decl->variants.count; ++i) {
+            const TitanReflectVariant *arm = &a->variants[decl->variants.first + i];
+            if (arm->tag != i || arm->name >= a->string_count ||
+                !titan_reflect_span(arm->parts, a->field_count) || arm->constructor >= a->callable_count)
+                return 0;
+            const TitanReflectCallable *ctor = &a->callables[arm->constructor];
+            const TitanReflectSignature *sig = &a->signatures[ctor->declared];
+            if (ctor->name != arm->name || ctor->slot == TITAN_REFLECT_NONE ||
+                sig->inputs.count != arm->parts.count || sig->results.count != 1 ||
+                sig->receiver != TITAN_REFLECT_NONE || sig->vararg != TITAN_REFLECT_NONE ||
+                sig->flex != TITAN_REFLECT_NONE) return 0;
+            const TitanReflectType *result = &a->types[a->refs[sig->results.first]];
+            if (result->kind != TITAN_TYPE_NOMINAL || result->name != decl->name) return 0;
+            for (uint32_t j = 0; j < arm->parts.count; ++j) {
+                const TitanReflectField *part = &a->fields[arm->parts.first + j];
+                const TitanReflectFormal *arg = &a->formals[sig->inputs.first + j];
+                if (part->access || part->logical_index != j ||
+                    part->name != arg->name || part->type_id != arg->type_id) return 0;
+            }
+        }
+    } else {
+        if (decl->brand != TITAN_RECORD && decl->brand != TITAN_INTERFACE) return 0;
+        if (decl->variants.count || decl->fields.count > decl->declared_count) return 0;
+        if (decl->brand == TITAN_INTERFACE &&
+            (decl->fields.count != decl->declared_count || decl->statics.count)) return 0;
+        uint32_t prior = 0;
+        for (uint32_t i = 0; i < decl->fields.count; ++i) {
+            const TitanReflectField *f = &a->fields[decl->fields.first + i];
+            if (!f->access || f->logical_index >= decl->declared_count ||
+                (i && f->logical_index <= prior) ||
+                (decl->brand == TITAN_INTERFACE && !(f->flags & TITAN_REFLECT_FIELD_CONST))) return 0;
+            prior = f->logical_index;
+        }
+    }
+    return 1;
+}
+
+static int titan_reflect_arena(const TitanReflectionModule *a, const Udata *module) {
+#define TABLE(n, rows) ((n) <= UINT32_MAX && (n) <= SIZE_MAX / sizeof(*(rows)) && (!(n) || (rows)))
+    if (!TABLE(a->string_count, a->strings) || !TABLE(a->ref_count, a->refs) ||
+        !TABLE(a->type_count, a->types) || !TABLE(a->binder_count, a->binders) ||
+        !TABLE(a->parameter_count, a->parameters) || !TABLE(a->signature_count, a->signatures) ||
+        !TABLE(a->formal_count, a->formals) || !TABLE(a->field_count, a->fields) ||
+        !TABLE(a->variant_count, a->variants) || !TABLE(a->callable_count, a->callables) ||
+        !TABLE(a->nominal_count, a->nominals) || !TABLE(a->foreign_count, a->foreign_types) ||
+        !TABLE(a->c_field_count, a->c_fields) || !TABLE(a->owned_count, a->owned) ||
+        a->callable_count != a->transfer->entry_count) return 0;
+#undef TABLE
+    for (size_t i = 0; i < a->string_count; ++i)
+        if (a->strings[i].len && !a->strings[i].data) return 0;
+    for (size_t i = 0; i < a->parameter_count; ++i) {
+        const TitanReflectParameter *param = &a->parameters[i];
+        if (param->name >= a->string_count ||
+            !titan_reflect_optional(param->constraint, a->type_count) ||
+            (param->constraint != TITAN_REFLECT_NONE &&
+             a->types[param->constraint].kind != TITAN_TYPE_NOMINAL)) return 0;
+    }
+    size_t next = 0;
+    for (size_t i = 0; i < a->binder_count; ++i) {
+        const TitanReflectBinder *binder = &a->binders[i];
+        if (binder->name >= a->string_count || binder->module >= a->string_count ||
+            !titan_reflect_optional(binder->owner, a->string_count) ||
+            binder->kind < TITAN_BIND_NOMINAL || binder->kind > TITAN_BIND_STATIC ||
+            (binder->kind == TITAN_BIND_FUNC) != (binder->owner == TITAN_REFLECT_NONE) ||
+            binder->parameters.first != next || !binder->parameters.count ||
+            binder->parameters.count > 100 || !titan_reflect_span(binder->parameters, a->parameter_count))
+            return 0;
+        next += binder->parameters.count;
+    }
+    if (next != a->parameter_count) return 0;
+    for (size_t i = 0; i < a->type_count; ++i)
+        if (!titan_reflect_type(a, i)) return 0;
+    for (size_t i = 0; i < a->type_count; ++i)
+        if (a->types[i].kind == TITAN_TYPE_C_NAMED && !titan_reflect_aliases(a, i)) return 0;
+    for (size_t i = 0; i < a->signature_count; ++i)
+        if (!titan_reflect_signature(a, &a->signatures[i], a->type_count)) return 0;
+    for (size_t i = 0; i < a->field_count; ++i) {
+        const TitanReflectField *field = &a->fields[i];
+        if (field->name >= a->string_count || field->type_id >= a->type_count ||
+            (field->flags & ~TITAN_REFLECT_FIELD_CONST)) return 0;
+    }
+    for (size_t i = 0; i < a->callable_count; ++i) {
+        const TitanReflectCallable *fn = &a->callables[i];
+        if (!titan_reflect_optional(fn->name, a->string_count) ||
+            !titan_reflect_optional(fn->binder, a->binder_count) ||
+            (fn->binder != TITAN_REFLECT_NONE && a->binders[fn->binder].kind == TITAN_BIND_NOMINAL) ||
+            !titan_reflect_optional(fn->slot, module->nuvalue) ||
+            fn->declared >= a->signature_count || fn->erased >= a->signature_count ||
+            a->signatures[fn->declared].flags ||
+            !titan_reflect_carriers(a, &a->signatures[fn->declared], &a->signatures[fn->erased])) return 0;
+    }
+    for (size_t i = 0; i < a->nominal_count; ++i)
+        if (!titan_reflect_nominal(a, &a->nominals[i], module) ||
+            (i && !titan_reflect_before(a, a->nominals[i-1].name, a->nominals[i].name))) return 0;
+    for (size_t i = 0; i < a->owned_count; ++i) {
+        const TitanReflectOwned *owned = &a->owned[i];
+        if (owned->mt_slot >= module->nuvalue || owned->surface >= a->string_count ||
+            owned->type_id >= a->type_count || !owned->element_size) return 0;
+        uint32_t kind = a->types[owned->type_id].kind;
+        if (kind != TITAN_TYPE_OWNED_ARRAY && kind != TITAN_TYPE_OWNED_POINTER) return 0;
+    }
+    return 1;
+}
+
+/* A value can be inspected by its own initializer. Name lookup still has to
+** start from the published state; neither path admits a failed initializer. */
+static const TitanReflectionModule *titan_reflection(lua_State *L, Udata *module) {
+    Udata *guard = titan_active_owner(L, module, 1);
+    if (!guard) return NULL;
+    TitanActivation *activation = (TitanActivation *)getudatamem(guard);
+    const TitanReflectionModule *a = activation->reflection;
+    if (a && !activation->reflection_checked) {
+        if (!titan_reflect_arena(a, module))
+            luaL_error(L, "invalid Titan reflection arena for '%s'", activation->manifest->name);
+        activation->reflection_checked = 1;
+    }
+    return a;
+}
+
+static Table *titan_reflect_mt(lua_State *L, Udata *module, uint32_t slot, uint32_t brand) {
+    const TValue *field = &module->uv[slot].uv;
+    if (ttistable(field)) {
+        Table *mt = hvalue(field);
+        if (titan_metatable_brand(mt) == brand && titan_codec_module(mt) == module) return mt;
+    }
+    luaL_error(L, "invalid Titan reflection metatable");
+    return NULL;
+}
+
+int titan_reflect_named(lua_State *L, const char *name, size_t length, TitanReflectView *out) {
+    size_t dot = length;
+    while (dot && name[dot - 1] != '.') --dot;
+    if (dot < 2 || dot == length || !titan_path_push_canonical_module(L, name, dot - 1)) return 0;
+    Udata *module = uvalue(s2v(L->top.p - 1));
+    lua_pop(L, 1);
+    const TitanReflectionModule *a = titan_reflection(L, module);
+    if (!a) return 0;
+    size_t lo = 0, hi = a->nominal_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const TitanReflectNominal *entry = &a->nominals[mid];
+        int order = titan_reflect_compare(&a->strings[entry->name], name, length);
+        if (!order) {
+            titan_reflect_mt(L, module, entry->mt_slot, entry->brand);
+            *out = (TitanReflectView){module, a, (uint32_t)mid, NULL};
+            return 1;
+        }
+        if (order < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return 0;
+}
+
+int titan_reflect_metatable(lua_State *L, Table *mt, TitanReflectView *out) {
+    Udata *module = titan_codec_module(mt);
+    const TitanReflectionModule *a = titan_reflection(L, module);
+    if (!a) return 0;
+    for (size_t i = 0; i < a->nominal_count; ++i) {
+        const TitanReflectNominal *entry = &a->nominals[i];
+        const TValue *slot = &module->uv[entry->mt_slot].uv;
+        if (ttistable(slot) && hvalue(slot) == mt) {
+            titan_reflect_mt(L, module, entry->mt_slot, entry->brand);
+            *out = (TitanReflectView){module, a, (uint32_t)i, NULL};
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int titan_reflect_callable(lua_State *L, CClosure *fn, TitanReflectView *out) {
+    if (!fn || fn->nupvalues < 4 || !ttislightuserdata(&fn->upvalue[3]) ||
+        pvalue(&fn->upvalue[3]) != TITAN_BRAND) return 0;
+    const TitanTransferEntry *entry = titan_callable_entry(L, fn, 1);
+    Udata *module = uvalue(&fn->upvalue[0]);
+    const TitanReflectionModule *a = titan_reflection(L, module);
+    if (!a) return 0;
+    size_t id = (size_t)(entry - a->transfer->entries);
+    *out = (TitanReflectView){module, a, (uint32_t)id, NULL};
+    return 1;
+}
+
+int titan_reflect_owned(lua_State *L, Table *mt, TitanReflectView *out) {
+    if (titan_metatable_brand(mt) != TITAN_OWNED) return 0;
+    Udata *module = titan_codec_module(mt);
+    if (!module) {
+        TValue key, value;
+        setpvalue(&key, TITAN_MT_TYPE);
+        if (tagisempty(luaH_get(mt, &key, &value)) || !ttisstring(&value)) return 0;
+        TString *surface = tsvalue(&value);
+        const TitanOwnedBuiltin *b = titan_owned_find_builtin(getstr(surface), tsslen(surface));
+        if (!b || titan_owned_builtin_metatable(L, b, 0) != mt) return 0;
+        *out = (TitanReflectView){NULL, NULL, TITAN_REFLECT_NONE, b};
+        return 1;
+    }
+    const TitanReflectionModule *a = titan_reflection(L, module);
+    if (!a) return 0;
+    for (size_t i = 0; i < a->owned_count; ++i) {
+        const TitanReflectOwned *entry = &a->owned[i];
+        const TValue *slot = &module->uv[entry->mt_slot].uv;
+        if (!ttistable(slot) || hvalue(slot) != mt) continue;
+        if (a->types[entry->type_id].kind == TITAN_TYPE_OWNED_ARRAY &&
+            (lua_Unsigned)titan_owned_mt_elem_size(mt) != entry->element_size)
+            luaL_error(L, "invalid reflected owned Array extent");
+        *out = (TitanReflectView){module, a, (uint32_t)i, NULL};
+        return 1;
+    }
+    return 0;
+}
+
+static const TitanReflectNominal *titan_reflect_decl(lua_State *L, const TitanReflectView *view) {
+    const TitanReflectionModule *a = titan_reflection(L, view->module);
+    if (!a || a != view->arena || view->index >= a->nominal_count)
+        luaL_error(L, "invalid Titan reflection view");
+    const TitanReflectNominal *decl = &a->nominals[view->index];
+    titan_reflect_mt(L, view->module, decl->mt_slot, decl->brand);
+    return decl;
+}
+
+void titan_reflect_member(lua_State *L, const TitanReflectView *view,
+                          uint32_t group, lua_Integer ordinal, TValue *out) {
+    const TitanReflectNominal *decl = titan_reflect_decl(L, view);
+    const TitanReflectionModule *a = view->arena;
+    TitanReflectSpan span;
+    switch (group) {
+      case TITAN_REFLECT_METHOD: span = decl->methods; break;
+      case TITAN_REFLECT_STATIC: span = decl->statics; break;
+      case TITAN_REFLECT_VARIANT: span = decl->variants; break;
+      default: luaL_error(L, "unknown reflected member kind"); return;
+    }
+    if (ordinal < 1 || (lua_Unsigned)ordinal > span.count)
+        luaL_error(L, "unknown reflected member");
+    uint32_t index = span.first + (uint32_t)(ordinal - 1);
+    uint32_t callable = group == TITAN_REFLECT_VARIANT ? a->variants[index].constructor : a->refs[index];
+    const TitanReflectCallable *fn = &a->callables[callable];
+    const TValue *slot = &view->module->uv[fn->slot].uv;
+    if (!ttisCclosure(slot) ||
+        titan_callable_entry(L, clCvalue(slot), 1) != &a->transfer->entries[callable] ||
+        uvalue(&clCvalue(slot)->upvalue[0]) != view->module)
+        luaL_error(L, "invalid reflected member closure");
+    setobj(L, out, slot);
+}
+
+static const TitanReflectNominal *titan_reflect_object(lua_State *L, Udata *object,
+                                                       TitanReflectView *view) {
+    if (!object || !titan_reflect_metatable(L, object->metatable, view))
+        luaL_error(L, "unknown reflected receiver");
+    return &view->arena->nominals[view->index];
+}
+
+void titan_reflect_union(lua_State *L, Udata *object, lua_Integer *tag, lua_Integer *count) {
+    TitanReflectView view;
+    const TitanReflectNominal *decl = titan_reflect_object(L, object, &view);
+    if (decl->brand != TITAN_UNION) luaL_error(L, "expected a reflected union");
+    TValue t = {0}, n = {0};
+    decl->payload(L, object, 0, &t);
+    decl->payload(L, object, -1, &n);
+    if (!ttisinteger(&t) || !ttisinteger(&n) || ivalue(&t) < 0 ||
+        (lua_Unsigned)ivalue(&t) >= decl->declared_count || ivalue(&n) < 0 ||
+        ivalue(&n) > USHRT_MAX - 1 ||
+        ((lua_Unsigned)ivalue(&t) < decl->variants.count &&
+         (lua_Unsigned)ivalue(&n) != view.arena->variants[decl->variants.first + ivalue(&t)].parts.count))
+        luaL_error(L, "invalid reflected union payload");
+    *tag = ivalue(&t);
+    *count = ivalue(&n);
+}
+
+static const TitanReflectField *titan_reflect_ordinal(lua_State *L, Udata *object,
+        const TitanReflectView *view, const TitanReflectNominal *decl, lua_Integer ordinal) {
+    if (ordinal > 0) {
+        if (decl->brand == TITAN_UNION) {
+            lua_Integer tag, count;
+            titan_reflect_union(L, object, &tag, &count);
+            if (ordinal <= count) return NULL;
+        } else if ((lua_Unsigned)ordinal <= decl->fields.count) {
+            return &view->arena->fields[decl->fields.first + ordinal - 1];
+        }
+    }
+    luaL_error(L, "reflected field index out of bounds");
+    return NULL;
+}
+
+void titan_reflect_field(lua_State *L, Udata *object, lua_Integer ordinal,
+                         TValue *value, int write) {
+    TitanReflectView view;
+    const TitanReflectNominal *decl = titan_reflect_object(L, object, &view);
+    const TitanReflectField *field = titan_reflect_ordinal(L, object, &view, decl, ordinal);
+    if (write && (!field || (field->flags & TITAN_REFLECT_FIELD_CONST)))
+        luaL_error(L, "read-only reflected field");
+    if (field) field->access(L, view.module, object, value, write);
+    else decl->payload(L, object, ordinal, value);
+}
+
+void titan_reflect_project(lua_State *L, Udata *object, lua_Integer ordinal, TValue *out) {
+    TitanReflectView view;
+    const TitanReflectNominal *decl = titan_reflect_object(L, object, &view);
+    const TitanReflectField *field = titan_reflect_ordinal(L, object, &view, decl, ordinal);
+    if (!decl->project) luaL_error(L, "no native projection for this type");
+    decl->project(L, object, field ? (lua_Integer)field->logical_index + 1 : ordinal, out);
+}
+
+void titan_reflect_construct(lua_State *L, const TitanReflectView *view, lua_Integer tag,
+                             TValue *fields, TValue *out) {
+    const TitanReflectNominal *decl = titan_reflect_decl(L, view);
+    if (!decl->construct ||
+        (decl->brand == TITAN_RECORD && (tag != 0 || decl->fields.count != decl->declared_count)) ||
+        (decl->brand == TITAN_UNION && (tag < 0 || (lua_Unsigned)tag >= decl->variants.count)) ||
+        decl->brand == TITAN_INTERFACE)
+        luaL_error(L, "invalid reflected construction");
+    decl->construct(L, view->module, tag, fields, out);
 }
 
 static TValue titan_capture_value(lua_State *L, int capture_base) {

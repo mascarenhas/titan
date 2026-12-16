@@ -14,6 +14,114 @@ shared by `NominalType`, callable/owned descriptors reused in `Value`, resolver
 owners, and retained recursive C aggregates remain records. The retained
 object or callable is named `value`; a corresponding descriptor is `type`.
 
+## ABI 3 reflection arenas
+
+The ABI 3 target runtime reads immutable `TitanReflectionModule` records from
+the active provider. The declarations are in the installed `titan/ffi.h`;
+`titan.c` owns the checked accessors. This is a native image interface, **not**
+a compiler file format. None of the records refer to `.titan.meta`,
+`.titan.source`, a Lua expression, an AST, or the protobuf decoder. The
+generated-C hydration protocol described below belongs to the ABI 2 library;
+it is not a fallback reader for ABI 3.
+
+### Ownership and lookup
+
+The provider's runtime resolver may return a pointer for `__titan_reflection`.
+Activation checks that the arena names the very same transfer manifest as
+the module, even for a module with no callables. It records the arena on
+the [activation guard](transfer-library.md#abi-3-closure-authority), not in
+a new module slot. The first lookup validates the local spans, ordinal and
+type references, erased carriers, nominal and method ordering and C
+backreferences. Only a successful validation is cached, in that Lua state.
+The provider is native code: its actual arrays and code addresses must have
+image lifetime and match the declared extents. These checks do not make
+untrusted machine code safe to execute.
+
+`titan_reflect_named` takes a counted qualified name. It consults the
+already published module and searches its nominal table without importing
+anything or caching a miss. `titan_reflect_metatable`, `titan_reflect_owned`
+and `titan_reflect_callable` instead start from a live object. They also admit
+a value while its owning initializer has the exact active guard. An escaped
+closure or descriptor does not retain authority after an initializer fails.
+The lookup and callback paths check ownership again; an arbitrary
+`TITAN_MT_TYPE` value cannot authorize a cast. The nominal metatable must
+match both its expected brand and its defining module's actual metatable
+slot. A callable must match the authenticated entry, including its original
+UV1 key pointer. Its reflection row has the same zero-based ordinal as the
+entry, **not** the ordinal of a similarly named method or public export.
+
+The returned `TitanReflectView` is borrowed. Retain the original value or
+module while using the view. Keep inputs and results of native callbacks in
+`TValue` snapshots outside the movable Lua stack; publish results into
+traced storage before collection. Projectors and constructors may leave
+temporary roots on the stack. Save the top and restore it after copying the
+result, as for the generated-C callbacks.
+
+### Descriptor evidence
+
+Every string has a byte length. IDs and span starts are zero-based within
+the arena; `TITAN_REFLECT_NONE` is distinct from an empty span or string.
+The emitter interns identical names and canonical erased rows. Ordinary
+type arguments refer to earlier rows through the reference table. An
+application retains its arguments and its argument-free nominal carrier.
+A parameter points to its binder's parameter row, including the original
+name and optional Interface constraint. Phantom parameters remain present.
+Erasing an unconstrained parameter yields `value`; erasing a constrained
+one yields the constraint's erased Interface. An option over `value`
+collapses to `value`. Mutable, const and view Arrays remain distinct.
+
+A callable records its declaration and erased signatures independently of
+its structural ABI key. Signatures keep the receiver separate, fixed inputs
+and their names and omission policies in order, optional variadic input,
+ordered fixed results and optional flexible output. A C variadic signature
+uses a flag, not a Titan input type. Anonymous and adjusted callables need
+no declaration name. Reflection of an adapter selects the target row, not
+the signature of the source closure captured inside it.
+
+Public member and field **ordinals** passed to the reader are one-based.
+A record field retains its zero-based logical index, including private
+gaps; the runtime calls the storage projector at `logical_index + 1`.
+Record and union callables are sorted by name. Interface methods and field
+snapshots keep declaration order. Variant tags form a dense public prefix
+from zero. An active private variant still supplies its runtime tag, part
+count and individual payloads (including nil), without exposing a private
+constructor or variant descriptor. The payload callback uses selectors
+`0` for tag, `-1` for arity, and positive ordinals for parts. Default record
+construction requires all fields to be visible; union construction requires
+a public tag. Both call the typed storage constructor, never a user-defined
+`new`. A public static `new` is a separate callable whose signature is
+checked by the library.
+
+C records keep their logical origin, optional tag and typedef names,
+qualifier lists, signedness and scalar facts, completeness, ordered fields,
+bit widths and flexible-array evidence. An array extent is the destination
+compiler's evaluated count, or `-1` for unsized. A named C backreference
+resolves one step to the matching declaration; a pointer may close a
+recursive struct, but a cycle of typedef aliases is invalid. Module-owned
+storage records preserve the element type, surface and destination
+`sizeof`. Builtin counted arrays use the canonical builtin registry
+metatable and its checked `TitanOwnedBuiltin` row; they have no duplicative
+per-provider metatable or owner slot.
+
+### Link boundaries and verification
+
+A discoverable provider retains its independent arena even for a late
+reflection lookup. In a closed image with no reflection users, omit the
+resolver branch. Give the reflection-only bytes a separate, non-mergeable
+pool so the linker can discard them along with the tables and reader.
+Ordinary resolver string literals can otherwise retain the whole merged
+ELF string section. Compiler metadata must disappear in **both** links.
+
+`scripts/check_runtime_reflect.mjs` builds separate providers and consumers
+on native Linux and wasm32, checks the marker bytes before and after
+section GC and native ThinLTO, and runs the live reader under Node JSPI
+and the native sanitizers. The clients open no Lua libraries and the link
+wraps `luaL_loadbufferx` with a failing sentinel. The cases include a
+zero-callable owner, failed activation, two independent Lua states,
+callback-triggered stack growth and collection, malformed local graphs,
+generic erasure, a hidden union payload, a gapful record, recursive C
+declarations, an adjusted closure and distinct user and storage constructors.
+
 ## Metadata ownership
 
 The complete inventory of metatable keys, and which nominal kinds carry each,

@@ -1102,18 +1102,6 @@ TITAN_RUNTIME_FUNC Udata *titan_new_nominal_udata(
 #define TITAN_RUNTIME_LITERAL  2u
 #define TITAN_RUNTIME_NO_SLOT  UINT32_MAX
 
-#define TITAN_TYPE_NIL       1u
-#define TITAN_TYPE_BOOLEAN   2u
-#define TITAN_TYPE_INTEGER   3u
-#define TITAN_TYPE_FLOAT     4u
-#define TITAN_TYPE_STRING    5u
-#define TITAN_TYPE_VALUE     6u
-#define TITAN_TYPE_OPTION    7u
-#define TITAN_TYPE_ARRAY     8u
-#define TITAN_TYPE_MAP       9u
-#define TITAN_TYPE_NOMINAL  10u
-#define TITAN_TYPE_PARAMETER 11u
-
 typedef struct TitanRuntimeType TitanRuntimeType;
 
 typedef struct TitanRuntimeBinder {
@@ -1197,7 +1185,7 @@ TITAN_RUNTIME_FUNC int titan_runtime_open(lua_State *L,
     const TitanRuntimeModule *module, lua_CFunction opener);
 /* A hit returns the canonical state with no stack change. A miss leaves a
 ** private module root at -1, with a runtime-owned close guard immediately
-** below it for a callable roster or installed witness. Keep both slots undisturbed;
+** below it for callables, reflection or a witness. Keep both slots undisturbed;
 ** publish consumes the roots. payload_size includes the header. */
 TITAN_RUNTIME_FUNC Udata *titan_runtime_begin(lua_State *L,
     const TitanRuntimeModule *view, TitanModuleSymbols resolver,

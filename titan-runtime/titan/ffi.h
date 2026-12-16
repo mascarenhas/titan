@@ -45,8 +45,235 @@ typedef struct TitanStringConst {
 } TitanStringConst;
 
 #ifdef TITAN_BUILD_ABI3
+#include <stdint.h>
 TITAN_RUNTIME_FUNC int titan_runtime_key_equal(const TitanStringConst *a,
     const TitanStringConst *b);
+
+/* Immutable target data reached only through the active image's resolver.
+** All references and span starts are zero-based and local to this arena.
+** No structure here contains a Lua reference, wire offset or compiler key. */
+#define TITAN_REFLECTION_SYMBOL "__titan_reflection"
+#define TITAN_REFLECT_NONE UINT32_MAX
+
+#define TITAN_TYPE_NIL           1u
+#define TITAN_TYPE_BOOLEAN       2u
+#define TITAN_TYPE_INTEGER       3u
+#define TITAN_TYPE_FLOAT         4u
+#define TITAN_TYPE_STRING        5u
+#define TITAN_TYPE_VALUE         6u
+#define TITAN_TYPE_OPTION        7u
+#define TITAN_TYPE_ARRAY         8u
+#define TITAN_TYPE_MAP           9u
+#define TITAN_TYPE_NOMINAL      10u
+#define TITAN_TYPE_PARAMETER    11u
+#define TITAN_TYPE_FUNCTION     12u
+#define TITAN_TYPE_OWNED_POINTER 13u
+#define TITAN_TYPE_OWNED_ARRAY  14u
+#define TITAN_TYPE_C_VOID       15u
+#define TITAN_TYPE_C_NAMED      16u
+#define TITAN_TYPE_C_INTEGER    17u
+#define TITAN_TYPE_C_FLOAT      18u
+#define TITAN_TYPE_C_POINTER    19u
+#define TITAN_TYPE_C_ARRAY      20u
+#define TITAN_TYPE_C_STRUCT     21u
+#define TITAN_TYPE_C_UNION      22u
+#define TITAN_TYPE_C_TYPEDEF    23u
+#define TITAN_TYPE_C_FUNCTION   24u
+
+#define TITAN_REFLECT_MUTABLE 0u
+#define TITAN_REFLECT_CONST   1u
+#define TITAN_REFLECT_VIEW    2u
+
+#define TITAN_BIND_NOMINAL 1u
+#define TITAN_BIND_FUNC    2u
+#define TITAN_BIND_METHOD  3u
+#define TITAN_BIND_STATIC  4u
+
+#define TITAN_FORMAL_NIL   1u
+#define TITAN_FORMAL_FALSE 2u
+#define TITAN_FORMAL_NULL  4u
+#define TITAN_SIGNATURE_C_VARARG 1u
+
+#define TITAN_REFLECT_FIELD_CONST 1u
+#define TITAN_REFLECT_PUBLIC      1u
+#define TITAN_REFLECT_METHOD      1u
+#define TITAN_REFLECT_STATIC      2u
+#define TITAN_REFLECT_VARIANT     3u
+#define TITAN_FOREIGN_SIGNED      1u
+#define TITAN_FOREIGN_COMPLETE    2u
+#define TITAN_FOREIGN_FAM         4u
+#define TITAN_CFIELD_FLEXIBLE     1u
+
+typedef struct TitanReflectSpan {
+  uint32_t first;
+  uint32_t count;
+} TitanReflectSpan;
+
+typedef struct TitanReflectType {
+  uint32_t kind;
+  uint32_t qualifier;
+  uint32_t name;             /* qualified nominal name or NONE */
+  TitanReflectSpan arguments; /* refs to earlier types */
+  uint32_t detail;           /* signature, parameter or foreign row; else NONE */
+  uint32_t erased;           /* earlier fully erased type; NONE for identity */
+} TitanReflectType;
+
+typedef struct TitanReflectBinder {
+  uint32_t module;
+  uint32_t owner;            /* declaring nominal name or NONE */
+  uint32_t kind;
+  uint32_t name;
+  TitanReflectSpan parameters;
+} TitanReflectBinder;
+
+typedef struct TitanReflectParameter {
+  uint32_t name;
+  uint32_t constraint;       /* declared Interface application or NONE */
+} TitanReflectParameter;
+
+typedef struct TitanReflectSignature {
+  uint32_t receiver;         /* separate from visible fixed parameters */
+  TitanReflectSpan inputs;   /* formals */
+  uint32_t vararg;
+  TitanReflectSpan results;  /* refs to types */
+  uint32_t flex;
+  uint32_t flags;
+} TitanReflectSignature;
+
+typedef struct TitanReflectFormal {
+  uint32_t name;             /* NONE for unnamed type positions */
+  uint32_t type_id;
+  uint32_t flags;            /* omission policy, never a default expression */
+} TitanReflectFormal;
+
+typedef struct TitanReflectField {
+  uint32_t name;
+  uint32_t type_id;
+  uint32_t logical_index;
+  uint32_t flags;
+  void (*access)(lua_State *, Udata *, Udata *, TValue *, int);
+} TitanReflectField;
+
+typedef struct TitanReflectVariant {
+  uint32_t name;
+  uint32_t tag;
+  TitanReflectSpan parts;    /* fields, without accessors */
+  uint32_t constructor;      /* callable */
+} TitanReflectVariant;
+
+typedef struct TitanReflectCallable {
+  uint32_t name;             /* NONE for anonymous, adjusted or bound values */
+  uint32_t binder;
+  uint32_t declared;         /* signature */
+  uint32_t erased;           /* signature */
+  uint32_t slot;             /* declaring module UV or NONE */
+} TitanReflectCallable;
+
+typedef struct TitanReflectNominal {
+  uint32_t name;             /* qualified name */
+  uint32_t brand;
+  uint32_t flags;
+  uint32_t mt_slot;
+  uint32_t binder;
+  uint32_t declared_count;   /* includes hidden fields or variants */
+  TitanReflectSpan fields;
+  TitanReflectSpan variants;
+  TitanReflectSpan methods;  /* refs to callables */
+  TitanReflectSpan statics;  /* refs to callables */
+  void (*payload)(lua_State *, Udata *, lua_Integer, TValue *);
+  void (*project)(lua_State *, Udata *, lua_Integer, TValue *);
+  void (*construct)(lua_State *, Udata *, lua_Integer, TValue *, TValue *);
+} TitanReflectNominal;
+
+typedef struct TitanReflectForeign {
+  uint32_t spelling;
+  uint32_t tag;
+  uint32_t alias;
+  uint32_t origin;           /* logical declaration scope, not a build path */
+  uint32_t flags;
+  uint32_t rank;
+  uint32_t bits;
+  TitanReflectSpan qualifiers; /* refs to strings */
+  TitanReflectSpan fields;     /* c_fields */
+  int64_t extent;              /* evaluated C array size, -1 for unsized */
+  uint32_t reference;          /* named C backreference to declaration type */
+} TitanReflectForeign;
+
+typedef struct TitanReflectCField {
+  uint32_t name;
+  uint32_t type_id;
+  uint32_t flags;
+  uint32_t bit_width;        /* NONE for an ordinary field */
+} TitanReflectCField;
+
+typedef struct TitanReflectOwned {
+  uint32_t mt_slot;
+  uint32_t type_id;
+  uint32_t surface;
+  size_t element_size;
+} TitanReflectOwned;
+
+struct TitanTransferModule;
+struct TitanOwnedBuiltin;
+typedef struct TitanReflectionModule {
+  const struct TitanTransferModule *transfer;
+  size_t string_count;
+  const TitanStringConst *strings;
+  size_t ref_count;
+  const uint32_t *refs;
+  size_t type_count;
+  const TitanReflectType *types;
+  size_t binder_count;
+  const TitanReflectBinder *binders;
+  size_t parameter_count;
+  const TitanReflectParameter *parameters;
+  size_t signature_count;
+  const TitanReflectSignature *signatures;
+  size_t formal_count;
+  const TitanReflectFormal *formals;
+  size_t field_count;
+  const TitanReflectField *fields;
+  size_t variant_count;
+  const TitanReflectVariant *variants;
+  size_t callable_count;
+  const TitanReflectCallable *callables; /* parallel to transfer->entries */
+  size_t nominal_count;
+  const TitanReflectNominal *nominals;   /* byte-sorted by qualified name */
+  size_t foreign_count;
+  const TitanReflectForeign *foreign_types;
+  size_t c_field_count;
+  const TitanReflectCField *c_fields;
+  size_t owned_count;
+  const TitanReflectOwned *owned;
+} TitanReflectionModule;
+
+/* Borrowed, not a root. Keep the source object, closure or module reachable
+** through every consuming operation. For a builtin owned Array only the
+** builtin field is present. A zero return denotes an ordinary miss. */
+typedef struct TitanReflectView {
+  Udata *module;
+  const TitanReflectionModule *arena;
+  uint32_t index;
+  const struct TitanOwnedBuiltin *builtin;
+} TitanReflectView;
+
+TITAN_RUNTIME_FUNC int titan_reflect_named(lua_State *L, const char *name,
+    size_t length, TitanReflectView *out);
+TITAN_RUNTIME_FUNC int titan_reflect_metatable(lua_State *L, Table *mt, TitanReflectView *out);
+TITAN_RUNTIME_FUNC int titan_reflect_callable(lua_State *L, CClosure *fn, TitanReflectView *out);
+TITAN_RUNTIME_FUNC int titan_reflect_owned(lua_State *L, Table *mt, TitanReflectView *out);
+/* Member and field ordinals here are one-based public positions, distinct
+** from a zero-based logical field index or a union's runtime tag. */
+TITAN_RUNTIME_FUNC void titan_reflect_member(lua_State *L,
+    const TitanReflectView *view, uint32_t group, lua_Integer ordinal, TValue *out);
+TITAN_RUNTIME_FUNC void titan_reflect_union(lua_State *L, Udata *object,
+    lua_Integer *tag, lua_Integer *count);
+TITAN_RUNTIME_FUNC void titan_reflect_field(lua_State *L, Udata *object,
+    lua_Integer ordinal, TValue *value, int write);
+TITAN_RUNTIME_FUNC void titan_reflect_project(lua_State *L, Udata *object,
+    lua_Integer ordinal, TValue *out);
+TITAN_RUNTIME_FUNC void titan_reflect_construct(lua_State *L,
+    const TitanReflectView *view, lua_Integer tag, TValue *fields, TValue *out);
 #endif
 
 /* Immutable native symbol capability; no Lua/Titan value belongs to it. */
