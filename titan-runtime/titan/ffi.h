@@ -520,6 +520,10 @@ static inline void lmacro_sethvalue(lua_State *L, TValue *o, Table *t) {
   sethvalue(L, o, t);
 }
 
+static inline void lmacro_setuvalue(lua_State *L, TValue *o, Udata *u) {
+  setuvalue(L, o, u);
+}
+
 TITAN_RUNTIME_FUNC void titan_unwind_clear_trace(lua_State *L);
 
 static inline lua_State *lmacro_mainthread(lua_State *L) { return mainthread(G(L)); }

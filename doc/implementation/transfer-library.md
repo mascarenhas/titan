@@ -267,19 +267,17 @@ custom-hook policy; local nominal types are ineligible. Unsupported
 reconstruction conversions fail during projection, before the packet exists.
 
 **Projection.** `project_closure_captures` serves both `from_value` and
-`encode_packet`. `transfer_closure_entry` is an ordinary function: it reads
-the closure's header, brand and module userdata from a `foreign TValue` copy
-with the `lmacro_*` bridges, matches `entry.native`/`entry.strict` against the
-module's manifest (all without `reflect.inspect`), and returns the manifest
-entry and the module's name as values. The source-defined foreign helper
+`encode_packet`. `transfer_closure_entry` asks `titan_transfer_entry` for
+the authenticated entry and `titan_transfer_manifest` for its published
+module name. Neither requires `reflect.inspect` or an untrusted resolver
+call. The source-defined foreign helper
 `transfer_project` then calls the generated callback, which pushes **all**
 immediate captures onto the Lua stack before any hook runs. That rooted range
 freezes the capture frontier while Titan converts each capture once, in
 declaration order, with `TransferValue.from_value`, so a hook in an earlier
 capture cannot mutate a shared box before a later capture is read. A nested
 closure or custom record is already opaque bytes inside its parent. Neither
-root nor nested closure transfer hydrates reflection's `FunctionType` signature
-text.
+root nor nested closure transfer materializes a `FunctionType`.
 
 **Roots.** Validation holds only C pointers: into the closure, into its module
 userdata and into that module's immutable manifest. The closure is the
@@ -304,8 +302,8 @@ protobuf policy and carries its declaring module from `TITAN_MT_MOD`.
 1. Load the packet's module through `transfer_load_module`. No initializer
    pointer travels with the packet.
 2. Resolve the token by pointer equality against that provider's manifest
-   entries (`transfer_resolve`, an ordinary function over the module userdata
-   that `transfer_module_value` validated in its stack slot) before
+   entries (`titan_transfer_resolve`, using the module userdata that
+   `transfer_module_value` validated in its stack slot) before
    dereferencing it. An invalid token or a different physical provider is
    rejected before any capture is decoded.
 3. Check both array lengths against the entry's capture count and every policy
@@ -372,8 +370,10 @@ closure inherits the immediate source's Lua entry. Each link adds one
 upvalue and snapshots only its immediate source, never all the copied
 prefix slots again.
 
-`titan_transfer_entry` and `titan_transfer_resolve` require a published
-owner. Resolution compares an incoming token with the elected manifest's
+`titan_transfer_manifest`, `titan_transfer_entry` and
+`titan_transfer_resolve` require a published owner. The first returns the
+manifest retained by the activation guard, never a function pointer fetched
+from a userdata payload. Resolution compares an incoming token with the elected manifest's
 row addresses **before** reading it. That token is local to the image;
 browser workers still use the ordinal protocol below. The independent
 `scripts/check_runtime_closures.mjs` gate transfers projected captures

@@ -1043,17 +1043,6 @@ static l_inline ptrdiff_t titan_lua_entry_pad_args(lua_State *L,
 ** subsequent call. No function or key pointer in it is trusted on input. */
 TITAN_RUNTIME_FUNC CClosure *titan_checked_callable(
     lua_State *L, const TValue *boxed, const TitanStringConst *key);
-/* A well-formed nonmatch selects the strict entry. An untrusted claimed
-** Titan closure is an error, never licence to try the Lua fallback. */
-TITAN_RUNTIME_FUNC int titan_callable_matches(
-    lua_State *L, CClosure *fn, const TitanStringConst *expected);
-
-/* Snapshot and reconstruction require published module state. Incoming
-** tokens are compared with the elected entry addresses, never read first. */
-TITAN_RUNTIME_FUNC const TitanTransferEntry *titan_transfer_entry(
-    lua_State *L, CClosure *fn);
-TITAN_RUNTIME_FUNC const TitanTransferEntry *titan_transfer_resolve(
-    lua_State *L, Udata *module, const void *token);
 
 /* `expected_mt_slot` is a zero-based metatable UV in the defining module.
 ** Project pushes just the receiver. Restore takes a Lua stack index and

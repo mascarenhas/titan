@@ -54,7 +54,21 @@ record ResourceCodec
 end
 
 local resource_codecs: {value: ResourceCodec} = {}
-local resource_nominals: {string: {value: value}} = {}
+-- Only successfully published owners enter this cache. Misses can become
+-- hits after a packet's demand loader has initialized another module.
+local nominal_tables: {string: {value: value}} = {}
+
+local function nominal_table(name: string): {value: value}?
+  const cached? = nominal_tables[name]
+  if cached then return cached end
+  local view = foreign TitanReflectView {}
+  if ffi.titan_reflect_named(L, name, #name as foreign size_t, view) == 0 then return nil end
+  const mt = view.arena.nominals[view.index].mt_slot
+  const slots = view.module.uv as foreign *UValue
+  const identity: {value: value} = slots[mt].uv as value
+  nominal_tables[name] = identity
+  return identity
+end
 local packet_context_provider: (function (boolean): (value))? = nil
 local nominal_loader: (function (string, string): ())? = nil
 
@@ -197,7 +211,7 @@ end
 -- Resolve names through the traced canonical nominal registry, never by
 -- interpreting a spelling as permission to attach or claim native resources.
 function find_resource_codec_by_name(name: string): ResourceCodec?
-  const identity? = resource_nominals[name]
+  const identity? = nominal_table(name)
   if identity == nil then return nil end
   return resource_codecs[identity]
 end
@@ -639,7 +653,7 @@ local function encode_owned_c_type_info_to_buf(
     write_bytes(buf, 1, "")
     write_bytes(buf, 2, meta.builtin)
   else
-    const mod_ptr = ffi.titan_owned_mt_module_name(mt)
+    const mod_ptr = ffi.titan_owned_mt_module_name(L, mt)
     if mod_ptr == nil then raise "protobuf: owned foreign array has no declaring module" end
     write_bytes(buf, 1, mod_ptr as string)
     for i = 1, #meta.typedefs do
@@ -776,7 +790,7 @@ end
 local function find_named_codec(name: string,
     kind: integer): (foreign const *TitanTransferCodec, value)
   if generated_codecs_bypassed() then return nil, nil end
-  const identity? = resource_nominals[name]
+  const identity? = nominal_table(name)
   if identity == nil then return nil, nil end
   local metatable: foreign TValue = identity as value
   local resources: foreign TValue = resource_codecs as value
@@ -802,11 +816,11 @@ end
 -- The codec entry is the nominal's identity tag, bound to exactly one
 -- canonical metatable per state: the candidate must carry the expected
 -- nominal's canonical metatable, which also selects that nominal's entry.
--- No stack effects or allocation, and one codec lookup.
+-- A warm canonical name requires only the metatable comparison and lookup.
 local function find_field_codec(candidate: value, name: string,
     is_union: boolean): foreign const *TitanTransferCodec
   if generated_codecs_bypassed() then return nil end
-  const identity? = resource_nominals[name]
+  const identity? = nominal_table(name)
   if identity == nil then return nil end
   local raw: foreign TValue = candidate
   if ffi.lmacro_ttype(raw) ~= ffi.LUA_TUSERDATA then return nil end
@@ -1583,24 +1597,11 @@ function validate_owned_foreign_array_transfer_wire(
 end
 
 do
-  -- Stack ledger: reserve one slot, read the canonical nominal table, copy it
-  -- into traced module storage, then restore the exact entry top. The table is
-  -- the state's live registry, so later nominal registrations stay visible and
-  -- a failed module initialization can be retried.
-  const top = ffi.lua_gettop(L)
-  defer ffi.lua_settop(L, top)
-  if ffi.lua_checkstack(L, 1) == 0 then raise "protobuf: cannot reserve nominal registry stack" end
-  const registry = ffi.lua_getfield(L, ffi.LUA_REGISTRYINDEX, ffi.TITAN_METATABLES_KEY)
-  if registry ~= ffi.LUA_TTABLE then
-    raise "protobuf: Titan nominal registry is not a table"
-  end
-  resource_nominals = ffi.lua_totvalue(L, -1) as value
   gc.ephemeron(active_record_payloads as {value: value})
-  -- Every TitanCodecState.handoff is this entry, so its exact function type
-  -- is checked once here rather than on each generated-codec handoff.
+  -- Fail initialization immediately if the generated-call ABI disagrees.
   const handoff: value = codec_handoff
   local raw_handoff: foreign TValue = handoff
-  if ffi.titan_codec_handoff_valid(raw_handoff) == 0 then
+  if ffi.titan_codec_handoff_valid(L, raw_handoff) == 0 then
     raise "protobuf: invalid codec handoff"
   end
   codec_handoff_entry = handoff

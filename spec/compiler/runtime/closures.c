@@ -203,6 +203,14 @@ static int projection(lua_State *L) {
   project_bound(L, clCvalue(s2v(L->ci->func.p + 1)));
   return 0;
 }
+static int handoff(lua_State *L) {
+  titan_codec_handoff_valid(L, lua_totvalue(L, 1));
+  return 0;
+}
+static int manifest_owner(lua_State *L) {
+  titan_transfer_manifest(L, uvalue(s2v(L->ci->func.p + 1)));
+  return 0;
+}
 static int token(lua_State *L) {
   titan_transfer_resolve(L, uvalue(s2v(L->ci->func.p + 1)), lua_touserdata(L, 2));
   return 0;
@@ -258,7 +266,15 @@ static void reject_forgery(lua_State *L, Udata *mod) {
   lua_pushlightuserdata(L, (void *)(uintptr_t)1);
   reject_field(L, 1, invoke, "manifest entry");
   lua_pushlightuserdata(L, (void *)(uintptr_t)1);
-  reject_field(L, 2, validate, "missing from owner manifest");
+  reject_field(L, 1, handoff, "manifest entry");
+  lua_pushinteger(L, 42);
+  reject_field(L, 0, validate, "invalid Titan closure module");
+  lua_pushinteger(L, 42);
+  reject_field(L, 2, validate, "invalid Titan closure native entry");
+  lua_pushinteger(L, 42);
+  reject_field(L, 5, validate, "invalid Titan closure strict entry");
+  lua_pushlightuserdata(L, (void *)(uintptr_t)1);
+  reject_field(L, 2, validate, "absent from its module manifest");
   lua_pushlightuserdata(L, NATIVE(plain));
   reject_field(L, 2, validate, "capture shape");
   lua_pushnil(L);
@@ -269,6 +285,8 @@ static void reject_forgery(lua_State *L, Udata *mod) {
   reject_field(L, 4, projection, "bound receiver");
   TitanModuleData *fake = lua_newuserdatauv(L, sizeof(*fake), 2);
   fake->symbols = symbols;
+  lua_pushvalue(L, -1);
+  expect(L, manifest_owner, 1, "noncanonical");
   reject_field(L, 0, validate, "noncanonical");
   ((TitanModuleData *)getudatamem(mod))->symbols = foreign_symbols;
   lua_pushvalue(L, -1);
@@ -410,6 +428,8 @@ static void snapshot(lua_State *L, lua_State *T, Udata *owner, Udata *destinatio
   CClosure *plain_fn = clCvalue(s2v(L->top.p - 1));
   int top = lua_gettop(L);
   const TitanTransferEntry *entry = titan_transfer_entry(L, plain_fn);
+  CHECK(titan_transfer_manifest(L, owner)->entries == entries);
+  CHECK(titan_transfer_manifest(T, destination)->entries == entries);
   entry->project(L, plain_fn);
   CHECK(lua_gettop(L) == top && entry->capture_count == 0);
   titan_transfer_resolve(T, destination, entry)->restore(T, destination, 0);

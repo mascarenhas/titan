@@ -510,7 +510,7 @@ local function Encoder:begin_dynamic_nominal(
     (self.context as PortableCodec):nominal(name)
   end
   local raw: foreign TValue = candidate
-  const module = ffi.titan_codec_nominal_module(raw)
+  const module = ffi.titan_codec_nominal_module(L, raw)
   if module == nil then raise "protobuf: unsupported dynamic value" end
   const mark = begin_nested(buf, 5)
   write_bytes(buf, 1, module as string)

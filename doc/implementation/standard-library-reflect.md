@@ -3,8 +3,8 @@
 The public API is documented in the
 [reflection standard-library chapter](../language/standard-library-reflect.md).
 `titan.reflect` is a flat Titan standard module using the pinned Lua 5.5
-runtime. The compiler emits its discoverable metadata in ordinary nominal
-metatables and callable closures.
+runtime. Ordinary nominal metatables and closures identify the declaring
+module. Its authenticated reflection arena describes their types.
 
 `Value` stores pure container, callable, thread, and owned-storage metadata as
 named union parts. `RecordValue`, `InterfaceValue`, and `UnionValue` remain
@@ -21,8 +21,7 @@ the active provider. The declarations are in the installed `titan/ffi.h`;
 `titan.c` owns the checked accessors. This is a native image interface, **not**
 a compiler file format. None of the records refer to `.titan.meta`,
 `.titan.source`, a Lua expression, an AST, or the protobuf decoder. The
-generated-C hydration protocol described below belongs to the ABI 2 library;
-it is not a fallback reader for ABI 3.
+older ABI 2 string protocol is not a fallback reader for ABI 3.
 
 ### Ownership and lookup
 
@@ -133,154 +132,66 @@ declarations, an adjusted closure and distinct user and storage constructors.
 
 ## Metadata ownership
 
-The complete inventory of metatable keys, and which nominal kinds carry each,
-is in [discoverable runtime type information](lua-interop-internals.md#discoverable-runtime-type-information).
-Reflection reads the per-state `TITAN_METATABLES_KEY` table (FQTN to canonical
-metatable) once during module initialization (`init_metatable_by_name`); lookup
-does not load additional modules. For the active metatable, the hydration
-context (`titan/reflect.titan` `hydrate_type`) reads:
+The Titan module imports `gc` for ephemerons and the SDK headers for typed
+descriptor access. `Arena` retains the actual module as a traced `value`.
+Only that owner grants the lifetime of the borrowed `TitanReflectionModule`
+pointer. `lmacro_setuvalue` boxes the validated module with Lua's `setuvalue`
+macro; no extra Lua stack slot or private registry root is needed.
 
-| Key | Reflection use |
-| --- | --- |
-| `TITAN_BRAND` | `inspect` dispatch for userdata; `is_titan_closure` compares closure upvalue 3 with it |
-| `TITAN_MT_TYPE` | serialized schema (`types.serialize_semantic`) evaluated by `hydrate_type` |
-| `TITAN_MT_MEMBERMAP` | field accessors cached in `FieldType`; method closures for `Method` descriptors |
-| `TITAN_MT_STATICS` | constructor and static-function closures for `StaticMethod` and `Variant` descriptors |
-| `TITAN_MT_MOD` | declaring module owner for accessor calls and construction |
-| `TITAN_MT_PAYLOAD` | union payload reader cached in `UnionType` ([union payloads](#union-payloads)); element `sizeof(T)` integer on counted primitive `owned T[]` metatables |
-| `TITAN_MT_PROJECT`, `TITAN_MT_CONSTRUCT` | storage projector and default constructor ([native projections](#native-projections-and-default-construction)) |
-| `TITAN_MT_PUBLIC` | `is_public` of record and union descriptors |
-
-Reflection does not read `TITAN_MT_CODEC`.
-
-Record and Interface field entries in the member map are lightuserdata
-addresses of generated native accessors. Method entries remain Lua-callable C
-closures. Union member maps contain methods only. The module owner is read
-directly from `TITAN_MT_MOD`, independently of the `__index` closure's upvalue
-layout.
-
-Nominal `TITAN_MT_TYPE` tags (`types.serialize_semantic`, a wrapper over
-`types.serialize`) serialize the declared type, preserving generic
-binders and parameters for reflection hydration. Generated accessors still
-use the erased runtime type, and callable identity tags and compiled-provider
-export metadata retain their existing representations. Every specialization
-continues to share its declaration's runtime nominal identity.
-
-`types.serialize` omits local members. Public record fields retain their
-original logical indices, including gaps left by private fields. Public union
-variants retain their runtime tags, which form a dense zero-based public range;
-private variants follow that range regardless of interleaved source declarations.
-Hydration preserves a dense Array of visible descriptors. Record field ordinals
-are distinct from logical field indices, and private active union tags have no
-public descriptor.
+The module-to-arena and metatable-to-descriptor Maps have weak keys with
+ephemeron semantics. An unpublished initializer can inspect a value without
+the cache holding that module alive if initialization fails. A live lookup
+checks the actual metatable or callable **before** consulting those Maps.
+The callback path rechecks the declaring owner, so even a retained descriptor
+cannot resurrect a failed activation.
 
 ## Descriptor hydration
 
-Compiler descriptor constructors represent ordinary absence with Lua `nil`.
-Hydration callbacks therefore accept typed optional tails, names, owners, and
-constraints directly; they do not translate `false` into absence. Dense fixed
-parameter/result lists remain required lists, including empty ones. Array
-constness arrives as `{tag="no"}`, `{tag="yes"}`, or `{tag="maybe"}` and maps
-to the public `ArrayTypeConstness` union. Heterogeneous C extent expressions
-retain `value` because their payloads can be numbers, strings, or expression
-tables.
+`Arena:descriptor` follows the checked erased ID, if present, and memoizes
+each materialized type by its local index. Type construction uses explicit
+counted strings and spans; embedded NULs are data. A nominal application
+becomes a `NamedType` rather than recursively opening the nominal. The
+reader does not evaluate a source expression or call a serializer. There
+is no ambient “current” declaration, metatable or C declaration context.
 
-`hydrate_type` evaluates the compiler-produced descriptor expression through
-an audited `luaL_loadbufferx` transaction with an explicit constructor
-environment and text-only mode. The saved stack top is restored on every
-path, and the loaded callable is copied into traced Titan storage before
-invocation. The only Titan module reflection imports is `iteration`, so
-`titan.lua` and other state-transfer clients can use reflection without an
-import cycle.
-This is an internal decoder for trusted compiler metadata, not a public
-source-evaluation API.
-Its constructors match serializer spellings such as `Record`, `Field`,
-`Function`, `Nominal`, and `COwned`.
+`find_nominal` queries the published owner, then caches only successful
+lookups by qualified name. `NamedType:resolve()` reuses the corresponding
+`Type` wrapper and returns `Type.is_value()` for a miss without caching it.
+A later module initialization can therefore turn a miss into a hit.
+This is not a public identity guarantee for `Type` values.
 
-The active nominal metatable supplies its member map, statics, and module
-owner. For a record or Interface, a `Field` constructor caches the typed
-native accessor and a traced module value in private const fields of
-`FieldType`. Union parts use serialized `Field` metadata too, but have no
-field accessor; hydration must not treat a same-named union method as one.
-The `Variant` constructor projects the ordered fields into `VariantPartType`
-records containing only name and type, then publishes `VariantType.parts`. A `Method`,
-`StaticMethod`, or `Variant` constructor resolves its callable from the owning
-member/static table. Fields and variants retain declaration order; record and
-union method/static maps become sorted Arrays. Interface methods arrive as a
-positional list and retain that order.
-
-The hydration context is saved and restored around each operation, including
-failure, so nested work cannot replace its caller's active owner tables.
-Completed descriptors are cached by metatable. Successful nominal lookups are
-also cached by qualified name, and `NamedType:resolve()` keeps a third
-state-local `resolved_named_types` Map from that name to the `Type.is_record`,
-`is_union`, or `is_interface` wrapper it built. The name is the erased base
-name every generic application shares. Only successful lookups are stored;
-an unknown name returns a fresh `Type.is_value()` and consults the registry
-again next time, matching `find_nominal`'s retryable misses. The cache saves
-one userdata allocation per resolved named field in protobuf and transfer's
-reflective paths. It is not an identity contract: no library code compares or
-keys `Type` values by identity, and native tests assert resolution kinds and
-names, never wrapper identity.
-
-`find_owned_foreign_array(registry_key: string): OwnedForeignArrayType?`
-performs a direct `LUA_REGISTRYINDEX` lookup for `registry_key` (`lua_rawget`
-with `lua_checkstack(L, 2)` and a deferred `lua_settop`), verifies that the
-entry is a table with `mt[TITAN_BRAND] == TITAN_OWNED`, and delegates to
-`get_or_hydrate_from_metatable(mt)` (reusing `mt_cache`), returning the
-descriptor only when hydration yields `Type.is_owned_foreign_array`. It queries
-existing registry entries only: it never imports modules, inserts registry
-entries, or hydrates descriptors from wire data.
-
-Record and union hydration retain the generated projector, constructor, and
-declaring module owner. Existing serialized total field/variant counts are
-compared with the visible descriptor count to compute `all_public`;
-`TITAN_MT_PUBLIC` independently supplies `is_public`.
+`find_owned_foreign_array` uses the non-inserting registry lookup in
+`transfer.h` and the same checked owned descriptor reader as `inspect`.
+Unknown, unbranded and non-Array metatables yield nil. The builtin row
+supplies the target's element spelling and size. Module-owned storage
+uses its own arena's element type, preserving typedefs and qualifications.
 
 ### Generic erasure and named boundaries
 
-Generic binder/scope metadata does not introduce another public descriptor
-family. `Parameter` yields `Type.is_value()` when unconstrained and the
-serialized erased constraint when constrained. That constraint is the outer
-nominal Interface reference, represented by `Type.is_named`; it is not
-resolved while hydrating the parameter. `FunctionScheme` yields its erased
-function signature. Nominal application arguments do not create separate
-runtime descriptor identities.
-
-This retains structural Array, Map, and callable shapes while erasing their
-parameter leaves. Option hydration collapses a `value` base to `is_value` and
-nested Options to one Option, matching the runtime carrier; other Option bases
-retain their descriptor. `NamedType:resolve()` performs a later nominal
-registry lookup. It does not recursively expand the descriptor graph.
+The erased carrier of a constrained parameter is its outer Interface
+nominal. An unconstrained parameter is `value`. Options collapse over
+`value` or another Option; structural Array, Map and callable shapes keep
+their individual erased children. These are emitter facts validated by
+the runtime, not substitutions recomputed from user-facing type names.
 
 ### Recursive C declarations
 
-The serializer uses `CNamed` to refer back to a C struct, union, or typedef
-already encountered in the current declaration graph. `CTypedef` metadata also
-carries an optional `origin: string?` (populated from
-`types.c_declaration_origin`) exposed as the fourth part of
-`Type.is_foreign_typedef` (`init_hydration_env`). Hydration represents
-`CNamed` references as `Type.is_foreign_named(ForeignNamedType)` and records
-each completed C declaration in a per-hydration table. A `ForeignNamedType`
-retains that table privately alongside its public qualified `name`, so later
-inspection or collection cannot replace the reference's resolution context.
-
-`ForeignNamedType:resolve()` looks up one retained declaration and raises
-`unknown foreign type <name>` if absent. It does not recursively follow the
-result's pointer, aggregate, or typedef members. `Type:resolve()` delegates
-for `is_named` and `is_foreign_named` receivers and otherwise returns its
-receiver. C backreferences are a separate serializer mechanism from generic
-erasure: they do not eagerly resolve generic constraints or restore erased
-type arguments.
+`ForeignNamedType` retains its originating `Arena` and the target's
+checked type ID. `:resolve()` follows that one edge. A pointer to the
+current aggregate can therefore be represented without trying to finish
+the same declaration recursively. An unrelated inspection or a collection
+cannot replace the reference's target. The public name remains descriptive;
+it is never used as a global lookup key. The existing `is_foreign_integer`
+descriptor exposes a C enum's spelling and compatible scalar facts without
+adding an alternative to the public `Type` union.
 
 ## Generated field accessors
 
-Each public record or Interface field has one native accessor, emitted by
-`coderecorddec` (records) and `coder._codeinterfacedec` (Interfaces) in
-`coder/module.lua`. Its common protocol returns void and accepts the current Lua state, declaring module
-userdata, receiver userdata, a pointer to one `TValue` input/output slot, and
-a read/write flag. The pointer is stored in the member map as lightuserdata
-and recovered as the exact foreign function-pointer type during hydration.
+Each public record or Interface field has one typed accessor in the arena.
+`titan_reflect_field` resolves the actual receiver, checks its one-based
+ordinal and the write policy, then calls the accessor with the Lua state,
+declaring module userdata, receiver userdata, a `TValue` input/output
+snapshot and a read/write flag.
 
 The generated body knows the field's type and physical slot:
 
@@ -292,8 +203,8 @@ The generated body knows the field's type and physical slot:
 - A const record field or Interface field rejects the write mode.
 
 Ordinary Lua member access and reflection use the same generated field
-conversion behavior. Reflection selects a cached `FieldType` by public
-descriptor ordinal and calls its accessor directly; it does not repeat a
+conversion behavior. Reflection selects the field by public descriptor
+ordinal and calls its accessor directly; it does not repeat a
 name lookup, invoke `__index`/`__newindex`, or write raw payload bits as if
 every field were a `TValue`.
 
@@ -302,7 +213,7 @@ accessor enforces constness on writes. `InterfaceValue:get` applies the
 same ordinal/bounds rules to captured fields. The corresponding `.value` keeps
 the receiver reachable; the private module value in `FieldType` keeps the
 declaring owner reachable. A local `TValue` supplies the accessor's input or
-output and the module value is unboxed only for the native call.
+output, never a pointer to an unrooted Lua stack slot.
 
 Conversion may allocate, particularly when constructing an Interface wrapper.
 Keep source and destination roots valid across those conversions, publish
@@ -311,14 +222,13 @@ an allocating call. A failed conversion must leave the old field intact.
 
 ## Native projections and default construction
 
-`coder/reflection.lua` generates storage projectors and constructors using the
-same `_nominal_plan`, `_nominal_member`, and `_nominal_store` operations
-(`coder/nominal.lua`) as ordinary nominal construction. Their metatable protocol
+The emitter generates storage projectors and constructors from the same
+physical field layout as ordinary nominal construction. Their arena protocol
 is part of the runtime ABI ([binary compatibility](binary-compatibility.md));
 compiler, runtime, and providers must be rebuilt together.
 
-Each projector receives the rooted nominal owner and a public field ordinal
-or active part ordinal. Ordinary fields use normal boxing. Direct C integers
+Each projector receives the rooted nominal owner and a one-based logical
+field position or active part ordinal. Ordinary fields use normal boxing. Direct C integers
 copy their complete uint64 bit pattern into a Lua integer; C float/double use
 Lua numbers. Long doubles use bounded `%La` text and full-consumption `strtold`
 on construction, rejecting overflow and underflow to zero. The runtime helpers
@@ -381,8 +291,8 @@ retain both their traced value and raw state address.
 
 ### Union payloads
 
-Each generated union publishes a typed reader at `TITAN_MT_PAYLOAD`, cached
-in a private const field of `UnionType`. Its void-returning protocol accepts
+Each generated union publishes a typed payload reader in its nominal row.
+Its void-returning protocol accepts
 the Lua state, union userdata, a `lua_Integer` selector, and a `TValue` output
 pointer. Selector 0 returns the native tag; -1 returns the active variant's
 logical arity; positive selectors read 1-based parts. The generated tag/part
@@ -399,20 +309,21 @@ traced slot. Reflection never derives tag or arity from UV count. See
 
 ### Interface receivers
 
-An Interface wrapper (`coder/interfaces.lua`) keeps the concrete owner module in
-C user value `uv[0]` and its concrete receiver in `uv[1]`; captured field `i`
+An Interface wrapper keeps the casting module in C user value `uv[0]`
+and its concrete receiver in `uv[1]`; captured field `i`
 is at `uv[2 + i]`. Field access uses generated accessors
 to box those snapshots correctly; `.wrapped` exposes the concrete receiver
 as a value, while `.value` remains the Interface method receiver.
 
 ## Function inspection
 
-A Titan function is a branded C closure with five upvalues
-(`coder/generate.lua`): the module (index 0), a lightuserdata pointing at the
-serialized function-type descriptor string (1), the native entry address (2),
-`TITAN_BRAND` (3), and the strict entry (4). `is_titan_closure` requires at
-least five upvalues and the brand in slot 3. `cl->f` is the Lua C entry. Hydration produces a `FunctionType`; a generic
-function's descriptor is interpreted through the same erasure rules.
+`titan_reflect_callable` authenticates the [closure
+header](transfer-library.md#abi-3-closure-authority) and selects the
+parallel callable row. The function type comes from its erased signature,
+not the bytes at UV1. Inspecting an unbound method callable includes its
+leading receiver. A `MethodType` instead lists just the declared parameters
+and takes the receiver as the first argument of `.callable`. The native
+entry comes from the authenticated transfer row; `cl->f` is the Lua entry.
 
 Lua bytecode closures are inspected with `lua_getinfo(L, ">Su", ...)` for
 source, line, and parameter information. Keep the temporary stack transaction

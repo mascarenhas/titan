@@ -459,26 +459,8 @@ local function transfer_module_value(candidate: value): foreign *Udata
   return module
 end
 
-local function transfer_manifest(
-    owner: foreign *Udata): foreign const *TitanTransferModule
-  if owner.len < foreign TitanModuleData.sizeof then
-    raise "transfer owner has no native module descriptor"
-  end
-  const data = ffi.lmacro_getudatamem(owner) as foreign const *TitanModuleData
-  if data.symbols == nil then
-    raise "transfer owner has no native module descriptor"
-  end
-  const module = data.symbols(ffi.TITAN_TRANSFER_MANIFEST_SYMBOL)
-    as foreign const *TitanTransferModule
-  if module == nil then raise "transfer owner has no module manifest" end
-  if module.name == nil then raise "transfer owner has no module name" end
-  if module.entry_count ~= 0 and module.entries == nil then
-    raise "transfer owner has no closure entries"
-  end
-  return module
-end
-
--- The immutable source entry of a Titan closure and its real owner's name.
+-- Authenticate the whole closure, including adjusted sources, against the
+-- published owner's roster before reading its module or projecting captures.
 local function transfer_closure_entry(
     candidate: value): (foreign const *TitanTransferEntry, string)
   local boxed: foreign TValue = candidate
@@ -486,31 +468,9 @@ local function transfer_closure_entry(
     raise "cannot transfer a value that is not a Titan closure"
   end
   const closure = ffi.lmacro_clCvalue(boxed)
-  if closure.nupvalues < 5 then raise "invalid Titan closure header" end
-  const upvalues = closure.upvalue as foreign *TValue
-  const last = (closure.nupvalues as integer) - 1
-  if ffi.lmacro_ttisfulluserdata(upvalues[0]) == 0 then
-    raise "invalid Titan closure module"
-  end
-  if ffi.lmacro_ttislightuserdata(upvalues[2]) == 0 then
-    raise "invalid Titan closure native entry"
-  end
-  if ffi.lmacro_ttislightuserdata(upvalues[3]) == 0
-      or ffi.lmacro_pvalue(upvalues[3]) ~= ffi.TITAN_BRAND then
-    raise "invalid Titan closure brand"
-  end
-  if ffi.lmacro_ttislcf(upvalues[last]) == 0 then
-    raise "invalid Titan closure strict entry"
-  end
-  const module = transfer_manifest(ffi.lmacro_uvalue(upvalues[0]))
-  for ordinal = 0, (module.entry_count as integer) - 1 do
-    const entry = module.entries + ordinal
-    if entry.native == ffi.lmacro_pvalue(upvalues[2])
-        and entry.strict == ffi.lmacro_fvalue(upvalues[last]) then
-      return entry, module.name as string
-    end
-  end
-  raise "Titan closure entry is absent from its module manifest"
+  const entry = ffi.titan_transfer_entry(L, closure)
+  const module = ffi.titan_transfer_manifest(L, ffi.lmacro_uvalue(closure.upvalue[0]))
+  return entry, module.name as string
 end
 
 -- These private C-ABI functions wrap the generated capture callbacks, whose
@@ -574,17 +534,6 @@ foreign function transfer_load_module(state: *lua_State,
   ffi.lua_settop(state, top + 1)
 end
 
-local function transfer_resolve(owner: foreign *Udata,
-    token: foreign const *void): foreign const *TitanTransferEntry
-  const module = transfer_manifest(owner)
-  for ordinal = 0, (module.entry_count as integer) - 1 do
-    const entry = module.entries + ordinal
-    -- Compare addresses before reading any part of the incoming token.
-    if (entry as foreign const *void) == token then return entry end
-  end
-  raise "closure transfer entry belongs to a different provider or is invalid"
-end
-
 local foreign function transfer_restore(state: *lua_State,
                                   entry: const *TitanTransferEntry,
                                   module: *Udata, capture_base: int)
@@ -634,7 +583,7 @@ local closure_fields: const {reflect.Type} = {}
 -- The name of the module that declares a nominal value.
 local function nominal_module(candidate: value): string
   local raw: foreign TValue = candidate
-  const module = ffi.titan_codec_nominal_module(raw)
+  const module = ffi.titan_codec_nominal_module(L, raw)
   if module == nil then raise "transfer nominal has no declaring module" end
   return module as string
 end
@@ -745,7 +694,7 @@ local function scalar_message_kind(candidate: value): foreign int
       if closure.nupvalues == 0 then
         entry = closure.f
       else
-        if closure.nupvalues >= 5 then
+        if closure.nupvalues >= 4 then
           const upvalues = closure.upvalue as foreign *TValue
           if ffi.lmacro_ttislightuserdata(upvalues[3]) ~= 0 then
             if ffi.lmacro_pvalue(upvalues[3]) == ffi.TITAN_BRAND then return -1 as foreign int end
@@ -886,7 +835,7 @@ local function restore_closure_from_buffer(
   const owner = transfer_module_value(ffi.lua_totvalue(L, module_index))
   -- Resolve the token by equality against the destination module's manifest
   -- before dereferencing it or reconstructing resource-bearing captures.
-  const entry = transfer_resolve(owner, token)
+  const entry = ffi.titan_transfer_resolve(L, owner, token)
   const count: integer = entry.capture_count
   local policies: {TransferValue}, was_policy: {value} =
     protobuf.deserialize_fields_buffer_with_context(data, data_len, closure_fields, context)
@@ -1562,7 +1511,7 @@ local function lookup_closure_entry(
   defer ffi.lua_settop(L, top)
   transfer_load_module(L, module_name, #module_name as foreign unsigned long long)
   const owner = transfer_module_value(ffi.lua_totvalue(L, -1))
-  const manifest = transfer_manifest(owner)
+  const manifest = ffi.titan_transfer_manifest(L, owner)
   if to_wire then
     const ptr = ffi.titan_protobuf_bits_pointer(entry_bits)
     const recovered: integer = ffi.titan_protobuf_pointer_bits(ptr)

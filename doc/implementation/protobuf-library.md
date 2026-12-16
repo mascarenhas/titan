@@ -192,13 +192,12 @@ provider call and one integer test rather than an execution lookup.
 (`TITAN_BRAND == TITAN_RECORD`) without Lua stack or heap allocation; all
 erased applications of a generic record (`Sender<|integer|>`,
 `Sender<|string|>`, `Sender<|value|>`) share one canonical metatable identity.
-At module initialization, `protobuf` validates the state's live
-`TITAN_METATABLES_KEY` registry table (`LUA_TTABLE`) and caches that table
-reference in traced `resource_nominals`. `find_resource_codec_by_name(name)`
-resolves `name` through `resource_nominals[name]` to the live metatable and
-then looks up `resource_codecs[identity]`, so modules loaded after `protobuf`
-and retried module initializations remain visible and a type name spelling
-alone grants no capability. `write_resource_index_bytes` is the single C-only
+`nominal_table` uses `titan_reflect_named` to obtain the published owner's
+checked metatable slot and caches only hits in traced `nominal_tables`.
+`find_resource_codec_by_name(name)` uses that identity to read
+`resource_codecs[identity]`. Modules loaded after `protobuf` and retried
+initializations remain visible; a type name spelling alone grants no
+capability. `write_resource_index_bytes` is the single C-only
 four-byte little-endian index writer shared by `write_resource_index` (which
 reserves and appends four bytes into an owned `titan_protobuf_buffer`) and
 `transfer.attach_resource` (which builds the four-byte index string for opaque
@@ -379,10 +378,11 @@ C array helpers take a stack-allocated `TitanCodecCProfile` (`wire_family`,
 `value` holding a nominal, Array, or `owned T[]`, or a scalar Array containing
 holes or mixed elements—is handed to the reflective field codec through one
 fixed Titan entry (`codec_handoff`), called through its native entry like any
-first-class Titan call. Each call checks only the closure's shape and
-`TITAN_BRAND` by pointer, with no string comparison. `titan.protobuf`'s
-initializer, the sole producer of `TitanCodecState.handoff`, checks once per
-Lua state that `codec_handoff`'s function-type tag spells
+first-class Titan call. `titan.protobuf`'s initializer, the sole producer
+of `TitanCodecState.handoff`, authenticates the entry at initialization.
+ABI 3 checks the actual binding again before each indirect call. Only after
+the declaring owner's roster authorizes the key pointer does it compare
+the counted key to
 `TITAN_CODEC_HANDOFF_TYPE`, the exact type
 `function (value, value, value, value): (value)`, and raises
 `protobuf: invalid codec handoff` otherwise, so a changed handoff signature
@@ -981,14 +981,11 @@ references name entries in the closed table rather than recursively expanding
 them. Name emission escapes JSON quotes, backslashes and control bytes without
 adding a `json` import.
 
-`portable_module` obtains the module name from `resource_nominals`, the traced
-canonical-metatable registry already used for resource exclusion. A borrowed
-`Table *` enters the existing `titan_codec_module` inline; the module's
-`TitanModuleData.symbols` resolver supplies the immutable transfer manifest.
-Its name is the same one `titan_codec_nominal_module` uses for a dynamic
-nominal's wire arm. The registry retains the metatable and declaring module
-through the borrow, and the name is copied immediately to a Titan string.
-No Lua stack transaction or new C helper is involved.
+`portable_module` obtains the published nominal's checked reflection view
+and copies the immutable transfer manifest's name into a Titan string.
+The same manifest names a dynamic nominal's wire arm. The lookup neither
+imports a module nor dereferences a resolver obtained from an arbitrary
+userdata payload.
 
 When `text` is nonempty, a temporary path Map records requested and resolved
 positions. Description construction visits each canonical root, public field

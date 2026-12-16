@@ -3375,7 +3375,7 @@ static const TitanTransferEntry *titan_callable_row(lua_State *L, Udata *guard,
     setpvalue(&key, native);
     if (!native || tagisempty(luaH_get(guard->metatable, &key, &value)) ||
         !ttislightuserdata(&value))
-        luaL_error(L, "Titan callable missing from owner manifest");
+        luaL_error(L, "Titan closure entry is absent from its module manifest");
     return (const TitanTransferEntry *)pvalue(&value);
 }
 
@@ -3386,11 +3386,15 @@ static const TitanTransferEntry *titan_callable_entry(lua_State *L, CClosure *fn
                                                       int initializing) {
     const TitanTransferEntry *outer = NULL;
     for (;;) {
-        if (!fn || fn->nupvalues < 5 || !ttisfulluserdata(&fn->upvalue[0]) ||
-            !ttislightuserdata(&fn->upvalue[1]) || !ttislightuserdata(&fn->upvalue[2]) ||
-            !ttislightuserdata(&fn->upvalue[3]) || pvalue(&fn->upvalue[3]) != TITAN_BRAND ||
-            !ttislcf(&fn->upvalue[fn->nupvalues - 1]))
+        if (!fn || fn->nupvalues < 5 || !ttislightuserdata(&fn->upvalue[1]) ||
+            !ttislightuserdata(&fn->upvalue[3]) || pvalue(&fn->upvalue[3]) != TITAN_BRAND)
             luaL_error(L, "invalid Titan callable header");
+        if (!ttisfulluserdata(&fn->upvalue[0]))
+            luaL_error(L, "invalid Titan closure module");
+        if (!ttislightuserdata(&fn->upvalue[2]))
+            luaL_error(L, "invalid Titan closure native entry");
+        if (!ttislcf(&fn->upvalue[fn->nupvalues - 1]))
+            luaL_error(L, "invalid Titan closure strict entry");
         Udata *guard = titan_callable_owner(L, uvalue(&fn->upvalue[0]), initializing);
         const TitanTransferEntry *entry = titan_callable_row(L, guard, pvalue(&fn->upvalue[2]));
         if (pvalue(&fn->upvalue[1]) != entry->callable_key ||
@@ -3415,11 +3419,15 @@ const TitanTransferEntry *titan_transfer_entry(lua_State *L, CClosure *fn) {
     return titan_callable_entry(L, fn, 0);
 }
 
-const TitanTransferEntry *titan_transfer_resolve(lua_State *L, Udata *module,
-                                                  const void *token) {
+const TitanTransferModule *titan_transfer_manifest(lua_State *L, Udata *module) {
     Udata *guard = titan_callable_owner(L, module, 0);
     const TitanActivation *activation = (const TitanActivation *)getudatamem(guard);
-    const TitanTransferModule *manifest = activation->manifest;
+    return activation->manifest;
+}
+
+const TitanTransferEntry *titan_transfer_resolve(lua_State *L, Udata *module,
+                                                  const void *token) {
+    const TitanTransferModule *manifest = titan_transfer_manifest(L, module);
     for (unsigned i = 0; i < manifest->entry_count; ++i) {
         if (token == &manifest->entries[i]) return &manifest->entries[i];
     }

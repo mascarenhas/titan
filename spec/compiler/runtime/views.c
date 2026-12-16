@@ -258,7 +258,7 @@ static void exercise_record(lua_State *L, Udata *state) {
   lua_gc(L, LUA_GCCOLLECT);
   Udata *row = uvalue(&output);
   CHECK(titan_codec_module(row->metatable) == state);
-  CHECK(!strcmp(titan_codec_nominal_module(output), MODULE));
+  CHECK(!strcmp(titan_codec_nominal_module(L, output), MODULE));
   schema->project(L, row, 1, &value);
   CHECK(ttisstring(&value) && tsslen(tsvalue(&value)) == 12);
   CHECK(!memcmp(getstr(tsvalue(&value)), "sample\0label", 12));
@@ -308,8 +308,8 @@ static void exercise_handoff(lua_State *L, Udata *module) {
   entry->restore(L, module, 0);
   CHECK(titan_transfer_entry(L, clCvalue(s2v(L->top.p - 1))) == entry);
   state.handoff = lua_totvalue(L, -1);
-  CHECK(titan_codec_handoff_valid(state.handoff));
-  CHECK(!titan_codec_handoff_valid(module->uv[4].uv));
+  CHECK(titan_codec_handoff_valid(L, state.handoff));
+  CHECK(!titan_codec_handoff_valid(L, module->uv[4].uv));
   setivalue(&state.context, 35);
   lua_pushinteger(L, 7);
   TValue result = titan_codec_call(L, &state, &request, s2v(L->top.p - 1));

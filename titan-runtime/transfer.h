@@ -47,6 +47,22 @@ typedef struct TitanTransferModule {
     const TitanTransferEntry *entries;
 } TitanTransferModule;
 
+#ifdef TITAN_BUILD_ABI3
+/* An authenticated nonmatch selects a strict relay. Malformed Titan claims
+ * raise before dereferencing any closure-supplied key or entry pointer. */
+TITAN_RUNTIME_FUNC int titan_callable_matches(
+    lua_State *L, CClosure *fn, const TitanStringConst *expected);
+
+/* Snapshot and reconstruction require published module state. Incoming
+ * tokens are compared with elected entry addresses, never read first. */
+TITAN_RUNTIME_FUNC const TitanTransferModule *titan_transfer_manifest(
+    lua_State *L, Udata *module);
+TITAN_RUNTIME_FUNC const TitanTransferEntry *titan_transfer_entry(
+    lua_State *L, CClosure *fn);
+TITAN_RUNTIME_FUNC const TitanTransferEntry *titan_transfer_resolve(
+    lua_State *L, Udata *module, const void *token);
+#endif
+
 /* ------------------------------------------------------------------------
  * Protocol Buffers wire buffer. titan.protobuf owns the wire format; this SDK
  * header carries the writer primitives because compiler-generated nominal
@@ -629,7 +645,7 @@ static inline void titan_codec_end(lua_State *L, TitanCodecState *state,
  * spells TITAN_CODEC_HANDOFF_TYPE (titan_codec_handoff_valid), so a handoff
  * whose Titan signature no longer matches TitanCodecHandoffEntry fails
  * module initialization instead of calling through a mismatched pointer.
- * Each call rechecks only the closure shape and brand, by pointer.
+ * ABI 3 also authenticates the owner and binding before each indirect call.
  * spec/coder/nominal_codec_spec.lua pins both spellings to the compiler's own
  * function-type identity and native-entry signature. */
 #ifndef TITAN_BUILD_ABI3
@@ -648,6 +664,7 @@ typedef void (*TitanCodecHandoffEntry)(lua_State *L, Udata *_mod, CClosure *_fn,
     const TValue *, const TValue *, const TValue *, const TValue *, TValue *);
 #endif
 
+#ifndef TITAN_BUILD_ABI3
 /* The closure of a branded first-class Titan function value, or NULL. */
 static inline CClosure *titan_codec_handoff_closure(const TValue *handoff) {
   CClosure *closure = ttisCclosure(handoff) ? clCvalue(handoff) : NULL;
@@ -664,18 +681,17 @@ static inline CClosure *titan_codec_handoff_closure(const TValue *handoff) {
 
 static inline int titan_codec_handoff_valid(TValue handoff) {
   CClosure *closure = titan_codec_handoff_closure(&handoff);
-  if (closure == NULL) return 0;
-#ifndef TITAN_BUILD_ABI3
-  return strcmp((const char *)pvalue(&closure->upvalue[1]),
-                TITAN_CODEC_HANDOFF_TYPE) == 0;
+  return closure != NULL && strcmp((const char *)pvalue(&closure->upvalue[1]),
+                                   TITAN_CODEC_HANDOFF_TYPE) == 0;
+}
 #else
+static inline int titan_codec_handoff_valid(lua_State *L, TValue handoff) {
   static const TitanStringConst expected = {
     sizeof(TITAN_CODEC_HANDOFF_TYPE) - 1, TITAN_CODEC_HANDOFF_TYPE
   };
-  const TitanStringConst *key = pvalue(&closure->upvalue[1]);
-  return key != NULL && titan_runtime_key_equal(key, &expected);
-#endif
+  return ttisCclosure(&handoff) && titan_callable_matches(L, clCvalue(&handoff), &expected);
 }
+#endif
 
 /* The reusable object of a request, or nil. */
 static inline TValue titan_codec_kept(lua_State *L,
@@ -699,10 +715,14 @@ static inline void titan_codec_keep(lua_State *L, TitanCodecHandoff *request,
 static inline TValue titan_codec_call(lua_State *L, TitanCodecState *state,
     TitanCodecHandoff *request, const TValue *item) {
   TValue handle;
-  CClosure *closure = titan_codec_handoff_closure(&state->handoff);
-  if (closure == NULL) {
+#ifdef TITAN_BUILD_ABI3
+  if (!titan_codec_handoff_valid(L, state->handoff))
     titan_codec_raise(L, "protobuf: invalid codec handoff");
-  }
+  CClosure *closure = clCvalue(&state->handoff);
+#else
+  CClosure *closure = titan_codec_handoff_closure(&state->handoff);
+  if (closure == NULL) titan_codec_raise(L, "protobuf: invalid codec handoff");
+#endif
   request->lazy_context = state->lazy_context;
   setpvalue(&handle, request);
   TitanCodecHandoffEntry entry = titan_cast_func(
@@ -1116,6 +1136,13 @@ static inline void titan_codec_get_nominal(lua_State *L, TitanCodecState *state,
 
 /* The module name of a nominal value's declaring module, from its canonical
  * metatable and the module's manifest; NULL for anything else. Raw reads. */
+#ifdef TITAN_BUILD_ABI3
+static inline const char *titan_codec_nominal_module(lua_State *L, TValue candidate) {
+  if (!ttisfulluserdata(&candidate)) return NULL;
+  Udata *module = titan_codec_module(uvalue(&candidate)->metatable);
+  return module ? titan_transfer_manifest(L, module)->name : NULL;
+}
+#else
 static inline const char *titan_codec_nominal_module(TValue candidate) {
   if (!ttisfulluserdata(&candidate)) {
     return NULL;
@@ -1133,6 +1160,7 @@ static inline const char *titan_codec_nominal_module(TValue candidate) {
   return manifest != NULL ? manifest->name : NULL;
 }
 
+#endif
 /* Encoder:field for a `value` field: nil is absent; booleans, integers,
  * floats, and strings are the arms 1-4 of one nested TitanValue message.
  * Every other dynamic value uses the reflective field encoder. */
@@ -1997,6 +2025,13 @@ static inline Table *titan_owned_udata_metatable(TValue candidate) {
   return mt;
 }
 
+#ifdef TITAN_BUILD_ABI3
+static inline const char *titan_owned_mt_module_name(lua_State *L, Table *mt) {
+  TitanReflectView view;
+  return titan_reflect_owned(L, mt, &view) && view.module ?
+    titan_transfer_manifest(L, view.module)->name : NULL;
+}
+#else
 static inline const char *titan_owned_mt_module_name(Table *mt) {
   Udata *module = titan_codec_module(mt);
   if (module == NULL || module->len < sizeof(TitanModuleData)) {
@@ -2011,6 +2046,7 @@ static inline const char *titan_owned_mt_module_name(Table *mt) {
   return manifest != NULL ? manifest->name : NULL;
 }
 
+#endif
 static inline lua_Integer titan_owned_mt_elem_size(Table *mt) {
   if (mt == NULL) return 0;
   TValue k, v;
