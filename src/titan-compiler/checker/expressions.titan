@@ -265,9 +265,13 @@ local function Frame:expression(expr: syntax.Expr, demand: integer, expected: ty
   when method_ref(receiver, name) then
     const base?, method? = self:method(receiver, name)
     if not base or not method then return nil end
-    return Expression(types.Type.callable(method.declared), span, ExpressionKind.bound_method(base, method))
-  when call(callee, args) then return self:call(span, callee, args, nil, nil, demand)
-  when named_call(callee, args, opener) then return self:call(span, callee, {}, args, opener, demand)
+    const value = Expression(types.Type.callable(method.declared), span, ExpressionKind.bound_method(base, method))
+    return self:function_value(value, method, base, expected)
+  when type_apply() then
+    self.state:problem(span, "TypeArgumentPlacement", "explicit type arguments are only supported in a direct call")
+    return nil
+  when call(callee, args) then return self:call(span, callee, args, nil, nil, demand, expected)
+  when named_call(callee, args, opener) then return self:call(span, callee, {}, args, opener, demand, expected)
   else
     const entry? = self:raw_designator(expr, false)
     if entry then
@@ -276,6 +280,8 @@ local function Frame:expression(expr: syntax.Expr, demand: integer, expected: ty
     end
     const access? = self:access(expr, false)
     if access == nil then return nil end
-    return Expression(access.ty, span, ExpressionKind.read(access.place))
+    const value = Expression(access.ty, span, ExpressionKind.read(access.place))
+    if access.direct then return self:function_value(value, access.direct, nil, expected) end
+    return value
   end
 end

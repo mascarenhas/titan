@@ -112,7 +112,11 @@ local function Frame:constructor(span: source.Span, fields: const {syntax.Initia
             return nil
           end
           self.state:require_entry(owner.module, item, true)
-          return self:record_literal(span, fields, ty, declared, members)
+          const ctx? = applied_context(ty, item)
+          if not ctx then return self:record_literal(span, fields, ty, declared, members) end
+          const updated: {types.Field} = {}
+          for i = 1, #members do updated[i] = applied_field(members[i], ctx) end
+          return self:record_literal(span, fields, ty, declared, updated as const {types.Field})
         end
       end
     when map(key, item) then return self:map_literal(span, fields, key, item)

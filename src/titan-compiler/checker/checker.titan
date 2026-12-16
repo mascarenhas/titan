@@ -130,6 +130,7 @@ union ExpressionKind
   construct(owner: types.Owner, fields: const {Expression})
   construct_variant(owner: types.Owner, variant: types.Variant, parts: const {Expression})
   bound_method(receiver: Expression, method: types.Callable)
+  instantiate(input: Expression, application: types.Application)
   record_literal(owner: types.Owner, actuals: const {Actual}, slots: const {Slot})
   map(entries: const {MapEntry})
   c_literal(layout: cmodel.CRecordLayout, fields: const {CInit})

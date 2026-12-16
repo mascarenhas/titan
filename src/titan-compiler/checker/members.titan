@@ -23,6 +23,7 @@ end
 local function Frame:nominal_namespace(expr: syntax.Expr): Symbol?
   local symbol: Symbol?
   case expr.kind
+  when type_apply(input) then return self:nominal_namespace(input)
   when name(name) then
     symbol = self:lookup(name.text)
     if not symbol then

@@ -16,6 +16,13 @@ local record TypeScope
   scheme: types.Scheme?
 end
 
+local record OwnerUse
+  const owner: types.Owner
+  const args: const {types.Type}
+  const span: source.Span
+  const scope: TypeScope?
+end
+
 local record Definitions
   const type_decls: {string: syntax.Decl}
   const aliases: {string: Alias}
@@ -27,12 +34,16 @@ local record Definitions
   const members: {string: types.Callable}
   const private_members: {string: types.Callable}
   current: TypeScope?
+  const pending: {OwnerUse}
+  ready: boolean
+  forwarding: boolean
 end
 
 local function definitions(): Definitions
   return {
     type_decls = {}, aliases = {}, parameters = {}, scopes = {}, symbols = {}, origins = {},
     overrides = {}, members = {}, private_members = {}, current = nil,
+    pending = {}, ready = false, forwarding = false,
   }
 end
 
@@ -58,13 +69,14 @@ local function State:type_alias(alias: Alias): types.Type?
   alias.resolving = true
   const saved? = self.defs.current
   self.defs.current = nil
-  local target? = self:resolve(alias.target)
-  if target then
-    case alias.target.kind
-    when named() then target = self:forward_alias(target)
-    when qualified() then target = self:forward_alias(target)
-    end
+  const saved_forwarding = self.defs.forwarding
+  case alias.target.kind
+  when named() then self.defs.forwarding = true
+  when qualified() then self.defs.forwarding = true
+  else self.defs.forwarding = false
   end
+  const target? = self:resolve(alias.target)
+  self.defs.forwarding = saved_forwarding
   self.defs.current = saved
   alias.resolving, alias.complete = false, true
   if target then
@@ -77,15 +89,6 @@ local function State:type_alias(alias: Alias): types.Type?
     alias.resolved = target
     self:fact(alias.name.span, Symbol(alias.name.text, SymbolKind.declaration(self.module.name,
               types.Export.alias(alias.name.text, target)), alias.name.span, nil, 0), target)
-  end
-  return target
-end
-
-local function State:forward_alias(target: types.Type): types.Type
-  case target
-  when nominal(owner) then
-    const scheme? = self:owner_scheme(owner)
-    if scheme then return types.Type.nominal(owner, types.rigid_arguments(scheme)) end
   end
   return target
 end
@@ -219,6 +222,20 @@ local function State:owner_type(owner: types.Owner): types.Type
   return types.Type.nominal(owner, types.rigid_arguments(self:owner_scheme(owner)))
 end
 
+local function State:check_owner_use(use: OwnerUse)
+  const scheme? = self:owner_scheme(use.owner)
+  if not scheme then return end
+  const saved? = self.defs.current
+  self.defs.current = use.scope
+  self:validate_args(scheme, use.args, nil, use.span, "type '" .. use.owner.name .. "'")
+  self.defs.current = saved
+end
+
+local function State:finish_applications()
+  self.defs.ready = true
+  for i = 1, #self.defs.pending do self:check_owner_use(self.defs.pending[i]) end
+end
+
 local function State:annotation_application(id: syntax.Identifier, owner: types.Owner,
                                             args: syntax.TypeArguments?): types.Type?
   const scheme? = self:owner_scheme(owner)
@@ -235,17 +252,40 @@ local function State:annotation_application(id: syntax.Identifier, owner: types.
     const actuals? = self:resolve_list(args.items)
     if not actuals then return nil end
     items = actuals
+  elseif binder and self.defs.forwarding then
+    const rigid: {types.Type} = {}
+    for i = 1, arity do
+      const label? = scheme and scheme.parameters[i].name
+      rigid[i] = types.Type.parameter(binder, i - 1, label)
+    end
+    items = rigid as const {types.Type}
   elseif binder then
     const defaults: {types.Type} = {}
-    for i = 1, arity do
-      const constraint? = scheme and scheme.parameters[i].constraint
-      defaults[i] = constraint or value_type
-    end
+    for i = 1, arity do defaults[i] = value_type end
     items = defaults as const {types.Type}
+  end
+  if binder and not self.defs.forwarding then
+    const use = OwnerUse(owner, items, id.span, self.defs.current)
+    if self.defs.ready then self:check_owner_use(use)
+    else self.defs.pending[#self.defs.pending + 1] = use end
   end
   const ty = types.Type.nominal(owner, items)
   self:nominal_fact(id.span, owner, ty)
   return ty
+end
+
+local function State:alias_application(id: syntax.Identifier, target: types.Type,
+                                       args: syntax.TypeArguments?): types.Type?
+  case target
+  when nominal(owner, fixed) then
+    const scheme? = self:owner_scheme(owner)
+    if scheme and forwards_owner(scheme, fixed) then return self:annotation_application(id, owner, args) end
+  end
+  if args then
+    self:problem(id.span, "ClosedAlias", "a concrete type alias cannot receive type arguments")
+    return nil
+  end
+  return target
 end
 
 local function State:local_type(name: syntax.Identifier, args: syntax.TypeArguments?): types.Type?
@@ -256,14 +296,10 @@ local function State:local_type(name: syntax.Identifier, args: syntax.TypeArgume
   const alias? = self.defs.aliases[name.text]
   if alias then
     const ty? = self:type_alias(alias)
-    if ty and args then
-      case ty when nominal(target) then return self:annotation_application(name, target, args) end
-    end
-    if ty then
-      self:fact(name.span, Symbol(name.text, SymbolKind.declaration(self.module.name, types.Export.alias(name.text, ty)),
-                                alias.name.span, nil, 0), ty)
-    end
-    return ty
+    if not ty then return nil end
+    self:fact(name.span, Symbol(name.text, SymbolKind.declaration(self.module.name, types.Export.alias(name.text, ty)),
+                              alias.name.span, nil, 0), ty)
+    return self:alias_application(name, ty, args)
   end
   self:problem(name.span, "UnknownType", "invalid type '" .. self.module.name .. "." .. name.text .. "' in type declaration")
   return nil
@@ -283,9 +319,7 @@ local function State:qualified_type(module: syntax.Identifier, name: syntax.Iden
         when record_type(owner) then return self:annotation_application(name, owner, args)
         when union_type(owner) then return self:annotation_application(name, owner, args)
         when interface_type(owner) then return self:annotation_application(name, owner, args)
-        when alias(_, ty) then
-          if args then case ty when nominal(owner) then return self:annotation_application(name, owner, args) end end
-          return ty
+        when alias(_, ty) then return self:alias_application(name, ty, args)
         end
       end
     end

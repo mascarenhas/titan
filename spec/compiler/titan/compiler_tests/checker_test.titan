@@ -666,6 +666,125 @@ function test_erasure_shared_components(_: test.Context)
   test.assert(types.erase(local_id, outer, own):same(types.Type.nominal(iface, {})))
 end
 
+local function applied(plan: checker.CallPlan): types.Application
+  if not plan.application then raise "generic call has no application" end
+  case plan.callee
+  when direct(fn) then
+    test.assert(fn == plan.application.declaration and fn.erased == plan.application.erased)
+  else raise "expected a declared generic call" end
+  return plan.application
+end
+
+local const generic_owner = [[record Box<|T|> const item:T end
+function Box:get(): T return self.item end
+function Box:choose<|U|>(x:U):U return x end
+union Maybe<|T|> none() some(item:T) end
+function id<|X|>(x:X):X return x end
+type Crate = Box
+type IntBox = Box<|integer|>
+]]
+
+function test_closed_nominal_applications(_: test.Context)
+  const module = program(generic_owner .. [[function f():integer return id<|integer|>(Box<|integer|>(9):get()) end
+function string_value():string return Box("hello"):choose<|string|>("other") end
+function empty():Maybe<|integer|> return Maybe.none() end
+function some():Maybe<|string|> return Maybe<|string|>.some{item="x"} end
+function read(input:Maybe<|integer|>):integer
+  case input when some(x) then return x when none() then return 0 end
+end
+function by_alias():integer return IntBox(1):get() end
+function by_forward():string return Crate<|string|>("hello"):get() end]])
+  const id = call(returned(module.functions[7].body))
+  const use = applied(id)
+  test.assert(#use.owner_args == 0 and use.function_args[1]:same(types.Type.integer()))
+  test.assert(use.applied.results[1]:same(types.Type.integer()) and use.erased.results[1]:same(types.Type.value()))
+  const get = call(id.actuals[1].expr)
+  test.assert(applied(get).owner_args[1]:same(types.Type.integer()))
+  const box = applied(call(get.receiver))
+  test.assert(box.owner_args[1]:same(types.Type.integer()) and #box.function_args == 0)
+  test.assert(box.applied.results[1]:display() == "app.Box<|integer|>" and box.erased.results[1]:display() == "app.Box")
+  const pick = applied(call(returned(module.functions[8].body)))
+  test.assert(pick.owner_args[1]:same(types.Type.string()) and pick.function_args[1]:same(types.Type.string()))
+  test.assert(applied(call(returned(module.functions[9].body))).owner_args[1]:same(types.Type.integer()))
+  test.assert(applied(call(returned(module.functions[10].body))).owner_args[1]:same(types.Type.string()))
+  case module.functions[11].body.statements[1].kind
+  when case_of(_, arms) then
+    const evidence = arms[1].bindings[1]
+    test.assert(evidence.binding.ty:same(types.Type.integer()) and evidence.part.ty:display() == "T")
+  else raise "missing applied union case" end
+  test.assert(returned(module.functions[12].body).ty:same(types.Type.integer()))
+  test.assert(returned(module.functions[13].body).ty:same(types.Type.string()))
+  reject(generic_owner .. "function f(x:IntBox<|string|>) end", "ClosedAlias")
+  reject(generic_owner .. "function f() local x = id<|string|> end", "TypeArgumentPlacement")
+  reject(generic_owner .. "function f() local x = id<|integer,string|>(1) end", "TypeArity")
+  reject("function f() end function g() f<|integer|>() end", "NotGeneric")
+  reject("function f<|T,T|>() end", "DuplicateTypeParameter")
+  reject("function f<|T,U|>(a:T):U return a end", "TypeMismatch")
+end
+
+function test_inference_order_and_reference(_: test.Context)
+  const module = program([[function pick<|T|>(left:T,right:T):T return left end
+function id<|T|>(x:T):T return x end
+function f()
+  local a = pick(1, 2.5)
+  local b = pick(1.0, 2)
+  local c:float = pick(1, 2)
+  local d = pick{right=2.5,left=1}
+  local fn:function(integer):integer = id
+  local loose = id
+end]])
+  const body, selected = module.functions[3].body, {types.Type.integer(), types.Type.float(), types.Type.float(), types.Type.float()}
+  for i = 1, 4 do
+    case body.statements[i].kind
+    when bind(_, values) then
+      const plan = call(values[1])
+      const app = applied(plan)
+      test.assert(app.function_args[1]:same(selected[i]) and app.declaration == module.functions[1].symbol)
+      if i == 4 then assert_slot(plan.slots[1], 2, 1); assert_slot(plan.slots[2], 1, 1) end
+    else raise "missing inferred binding" end
+  end
+  for i = 5, 6 do
+    case body.statements[i].kind
+    when bind(_, values) then
+      case values[1].kind
+      when instantiate(_, app) then
+        test.assert(app.function_args[1]:same(i == 5 and types.Type.integer() or types.Type.value()))
+      else raise "first-class generic did not close" end
+    else raise "missing first-class binding" end
+  end
+  const provider = library(generic_owner)
+  const remote = checked(consumer([[local lib = import "utils"
+function read():string return lib.Crate<|string|>("yes"):get() end
+function item():integer return lib.IntBox(4).item end]], checker.Imported.public(provider:declared_interface())))
+  const get = applied(call(returned(remote.functions[1].body)))
+  test.assert(get.owner_args[1]:same(types.Type.string()) and get.declaration.module == "utils")
+  test.assert(returned(remote.functions[2].body).ty:same(types.Type.integer()))
+end
+
+function test_constrained_application(_: test.Context)
+  const api = [[interface Read<|T|> function get():T end
+record Box<|T|> const item:T end
+function Box:get():T return self.item end
+function unwrap<|T,C:Read<|T|>|>(input:C):T return input:get() end
+record Store<|S:Read<|integer|>|> source:S end
+]]
+  const module = program(api .. [[function use():integer return unwrap(Box(3)) end
+function infer() local text = unwrap(Box("hello")) end]])
+  const use = applied(call(returned(module.functions[5].body)))
+  test.assert(use.function_args[1]:same(types.Type.integer()) and use.function_args[2]:display() == "app.Box<|integer|>")
+  test.assert(use.erased.inputs[1]:display() == "app.Read" and use.applied.inputs[1]:display() == "app.Box<|integer|>")
+  case module.functions[6].body.statements[1].kind
+  when bind(bindings, values) then
+    test.assert(bindings[1].ty:same(types.Type.string()))
+    test.assert(applied(call(values[1])).function_args[1]:same(types.Type.string()))
+  else raise "constraint evidence did not reach the result" end
+  test.assert(#module.witnesses == 2)
+  reject(api .. "function f(x:Store<|integer|>) end", "Constraint")
+  reject(api .. "function f(x:Store) end", "Constraint")
+  reject(api .. "function f():integer return unwrap(1) end", "Constraint")
+  reject("function f<|T:integer|>(v:T) end", "InvalidConstraint")
+end
+
 function test_method_and_override_authority(_: test.Context)
   const lib = library([[type Alias = Box
 record Box local x: integer end

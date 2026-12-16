@@ -329,6 +329,7 @@ local function run(module: syntax.ModuleSyntax, imports: const {Imported}, desti
   if #state.issues > 0 and not probe then return state, nil end
   state:prepare_types()
   state:signatures()
+  state:finish_applications()
   if state:cancelled() then return state, nil end
   return state, state:program()
 end

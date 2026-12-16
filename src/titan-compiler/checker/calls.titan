@@ -96,9 +96,8 @@ local function State:actual(expr: Expression, target: types.Type, span: source.S
   return Actual(apply_plan(expr, target, plan), types.Conversion.identity())
 end
 
-local function Frame:named(callable: types.Callable, args: const {syntax.NamedArgument}, opener: source.Span,
-                           actuals: {Actual}, slots: {Slot})
-  const inputs = callable.declared.inputs
+local function Frame:named(callable: types.Callable, inputs: const {types.Type}, args: const {syntax.NamedArgument},
+                           opener: source.Span, actuals: {Actual}, slots: {Slot}, prepared: {Expression}?)
   const indices: {string: integer} = {}
   local available: string?
   for i = 1, #callable.names do
@@ -110,7 +109,7 @@ local function Frame:named(callable: types.Callable, args: const {syntax.NamedAr
     const field = args[i]
     const name = field.name.text
     const index? = indices[name]
-    const expr? = self:expression(field.expression, 1, index and inputs[index])
+    const expr? = (prepared and prepared[i]) or self:expression(field.expression, 1, index and inputs[index])
     if index == nil then
       available = available or available_parameters(callable.names)
       self.state:problem(field.name.span, "UnknownArgument", "function '" .. callable:qualified_name() ..
@@ -155,12 +154,12 @@ local function remaining(wanted: integer, index: integer): integer
 end
 
 local function Frame:positional(inputs: const {types.Type}, args: const {syntax.Expr}, name: string,
-                                opener: source.Span, actuals: {Actual}, slots: {Slot})
+                                opener: source.Span, actuals: {Actual}, slots: {Slot}, prepared: {Expression}?)
   const suffix = " of call to function '" .. name .. "'"
   local supplied = 0
   for i = 1, #args do
     const demand = i == #args and remaining(#inputs, i) or 1
-    const expr? = self:expression(args[i], demand, inputs[i])
+    const expr? = (prepared and prepared[i]) or self:expression(args[i], demand, inputs[i])
     if expr then
       if i <= #inputs then
         actuals[i] = self.state:actual(expr, inputs[i], expr.span, "argument " .. i .. suffix)
@@ -190,10 +189,16 @@ local function Frame:positional(inputs: const {types.Type}, args: const {syntax.
 end
 
 local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {syntax.Expr},
-                          named: (const {syntax.NamedArgument})?, opener: source.Span?, demand: integer): Expression?
-  const target?, sig?, direct?, receiver? = self:callee(callee)
+                          named: (const {syntax.NamedArgument})?, opener: source.Span?, demand: integer,
+                          expected: types.Type?): Expression?
+  const base, outer_args? = strip_application(callee)
+  const target?, declaration?, direct?, receiver? = self:callee(base)
   if target == nil then return nil end
   const start = opener or source.Span(span.file, callee.span.limit, callee.span.limit + 1)
+  if outer_args and not direct then
+    self.state:problem(start, "NotGeneric", "explicit type arguments require a direct generic call")
+    return nil
+  end
   case target
   when raw(entry) then return self:c_call(span, target, entry:prototype(), callee.span:text(), args, named, start, demand)
   when foreign(adapter) then
@@ -203,6 +208,21 @@ local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {s
     end
   end
   if self.raw then self.state:problem(span, "RawCall", "a foreign function cannot call a Titan function"); return nil end
+  local sig = declaration
+  local application: types.Application?, prepared: {Expression}?
+  if direct then
+    const use? = self.state:selection(direct, receiver)
+    if not self:explicit_arguments(use, base, outer_args, direct, start) then return nil end
+    if use then
+      if not use:complete() then
+        prepared = {}
+        if not self:select_arguments(use, args, named, expected, prepared) then return nil end
+      end
+      application = use:finish(self.state, start)
+      if not application then return nil end
+      sig = application.applied
+    end
+  end
   if sig.vararg or sig.flex then
     self.state:problem(start, "UnsupportedTail", "open call signatures are not supported by the scalar checker")
     return nil
@@ -213,15 +233,15 @@ local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {s
       self.state:problem(start, "NamedTarget", "named arguments require a direct Titan module function, record function, method, or fixed-arity FFI function")
       return nil
     end
-    self:named(direct, named, start, actuals, slots)
+    self:named(direct, sig.inputs, named, start, actuals, slots, prepared)
   else
-    self:positional(sig.inputs, args, direct and direct:qualified_name() or callee.span:text(), start, actuals, slots)
+    self:positional(sig.inputs, args, direct and direct:qualified_name() or callee.span:text(), start, actuals, slots, prepared)
   end
   if demand > 0 and #sig.results == 0 then
     self.state:problem(start, "NoResults", "a function returning no values cannot be used as a value")
     return nil
   end
   const results = ResultPlan(sig.results, sig.flex, Demand.finite(demand), demand)
-  const plan = CallPlan(target, receiver, actuals as const {Actual}, slots as const {Slot}, results)
+  const plan = CallPlan(target, receiver, actuals as const {Actual}, slots as const {Slot}, results, application)
   return Expression(sig.results[1] or nil_type, span, ExpressionKind.call(plan))
 end

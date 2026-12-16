@@ -1,0 +1,362 @@
+-- One selection per use, never shared with another invocation or stored in
+-- a declaration. Fixed receiver arguments and expected results precede
+-- argument evidence. The first binding wins; ordinary sink checking owns
+-- later conversions and errors, not the inference traversal.
+local record Inference
+  const scheme: types.Scheme
+  const args: {types.Type}
+  selected: integer
+end
+
+local function inference(scheme: types.Scheme?): Inference?
+  if not scheme then return nil end
+  return Inference(scheme, {}, 0)
+end
+
+local record Selection
+  const fn: types.Callable
+  const owner: Inference?
+  const callable: Inference?
+end
+
+local function Selection:cells(binder: types.Binder): Inference?
+  if self.callable and binder:same(self.callable.scheme.binder) then return self.callable end
+  if self.owner and binder:same(self.owner.scheme.binder) then return self.owner end
+  return nil
+end
+
+local function Inference:bind(index: integer, evidence: types.Type)
+  if self.args[index] then return end
+  self.args[index], self.selected = evidence, self.selected + 1
+end
+
+local function Inference:complete(): boolean
+  return self.selected == #self.scheme.parameters
+end
+
+local function Selection:complete(): boolean
+  return (not self.owner or self.owner:complete()) and (not self.callable or self.callable:complete())
+end
+
+local function Selection:select_list(patterns: const {types.Type}, evidence: const {types.Type})
+  for i = 1, #patterns do
+    if not evidence[i] or self:complete() then break end
+    self:select(patterns[i], evidence[i])
+  end
+end
+
+local function Selection:select_signature(pattern: types.Signature, evidence: types.Signature)
+  self:select_list(pattern.inputs, evidence.inputs)
+  self:select(pattern.vararg, evidence.vararg)
+  self:select_list(pattern.results, evidence.results)
+  self:select(pattern.flex, evidence.flex)
+end
+
+local function Selection:select(pattern: types.Type?, evidence: types.Type?)
+  if not pattern or not evidence or self:complete() then return end
+  case pattern
+  when parameter(binder, ordinal) then
+    const set? = self:cells(binder)
+    if set then set:bind(ordinal + 1, evidence) end
+  when option(base) then
+    if not evidence:same(nil_type) then self:select(base, evidence:required()) end
+  when array(_, item) then
+    case evidence:required() when array(_, actual) then self:select(item, actual) end
+  when map(key, item) then
+    case evidence:required() when map(k, v) then self:select(key, k); self:select(item, v) end
+  when callable(sig) then
+    case evidence:required() when callable(actual) then self:select_signature(sig, actual) end
+  when nominal(owner, args) then
+    case evidence:required() when nominal(other, params) then
+      if owner:same(other) then self:select_list(args, params) end
+    end
+  end
+end
+
+local function Selection:open_list(items: const {types.Type}): boolean
+  for i = 1, #items do if self:open(items[i]) then return true end end
+  return false
+end
+
+local function Selection:open(ty: types.Type?): boolean
+  if not ty or self:complete() then return false end
+  case ty
+  when parameter(binder, ordinal) then
+    const set? = self:cells(binder)
+    return set ~= nil and not set.args[ordinal + 1]
+  when option(inner) then return self:open(inner)
+  when array(_, item) then return self:open(item)
+  when map(key, item) then return self:open(key) or self:open(item)
+  when nominal(_, args) then return self:open_list(args)
+  when callable(sig) then
+    return self:open_list(sig.inputs) or self:open_list(sig.results) or self:open(sig.vararg) or self:open(sig.flex)
+  else return false
+  end
+end
+
+local function Selection:known(ty: types.Type): types.Type
+  local result = ty
+  if self.owner and self.owner.selected > 0 then result = types.instantiate(self.owner.scheme, self.owner.args):rewrite(result) end
+  if self.callable and self.callable.selected > 0 then result = types.instantiate(self.callable.scheme, self.callable.args):rewrite(result) end
+  return result
+end
+
+local function Inference:apply_args(args: const {types.Type}): boolean
+  if #args ~= #self.scheme.parameters then return false end
+  for i = 1, #args do self:bind(i, args[i]) end
+  return true
+end
+
+local function State:explicit_list(set: Inference?, args: syntax.TypeArguments?, at: source.Span, subject: string): boolean
+  if not args then return true end
+  if not set then
+    self:problem(at, "NotGeneric", subject .. " is not generic and cannot receive type arguments")
+    return false
+  end
+  const resolved? = self:resolve_list(args.items)
+  if not resolved then return false end
+  if not set:apply_args(resolved) then
+    self:problem(at, "TypeArity", subject .. " expected " .. #set.scheme.parameters ..
+                 " type arguments but found " .. #args.items)
+    return false
+  end
+  return true
+end
+
+local function admissible(ty: types.Type): boolean
+  case ty
+  when foreign(c) then return c_numeric(c)
+  when array(_, item) then return admissible(item)
+  when map(k, v) then return admissible(k) and admissible(v)
+  when option(base) then return admissible(base)
+  when nominal(_, args) then
+    for i = 1, #args do if not admissible(args[i]) then return false end end
+  when callable(sig) then
+    for i = 1, #sig.inputs do if not admissible(sig.inputs[i]) then return false end end
+    for i = 1, #sig.results do if not admissible(sig.results[i]) then return false end end
+    if sig.vararg and not admissible(sig.vararg) then return false end
+    if sig.flex and not admissible(sig.flex) then return false end
+  end
+  return true
+end
+
+local function State:validate_args(scheme: types.Scheme, arguments: const {types.Type},
+                                    owner_ctx: types.Substitution?, at: source.Span, subject: string): boolean
+  local valid = true
+  const context = types.instantiate(scheme, arguments)
+  for i = 1, #arguments do
+    const actual = arguments[i]
+    const bound? = scheme.parameters[i].constraint
+    if not admissible(actual) then
+      self:problem(at, "TypeArgument", "type argument " .. i .. " ('" .. actual:display() .. "') for " .. subject ..
+                   " is not representable at a generic boundary")
+      valid = false
+    elseif bound then
+      const constraint = context:rewrite(owner_ctx and owner_ctx:rewrite(bound) or bound)
+      const available = self:constraint(actual) or actual
+      if not available:same(constraint) and not self:wrapper(available, constraint, at, true) then
+        self:problem(at, "Constraint", "type argument " .. i .. " ('" .. actual:display() .. "') for " .. subject ..
+                     " does not satisfy constraint '" .. constraint:display() .. "'")
+        valid = false
+      end
+    end
+  end
+  return valid
+end
+
+-- An implementation can determine the remaining parameters of an applied
+-- constraint (e.g. C:Read<T> supplied by a record whose get returns string).
+local function Selection:from_constraint(state: State, bound: types.Type, actual: types.Type)
+  const iface?, concrete? = nominal_owner(bound), nominal_owner(actual)
+  if not iface or not concrete then return end
+  if iface:same(concrete) then self:select(bound, actual); return end
+  const view?, shape? = state:shape(iface), state:shape(concrete)
+  if not view or not shape then return end
+  const src?, dst? = applied_context(actual, shape), applied_context(bound, view)
+  case view
+  when interface_type(_, fields, methods) then
+    case shape when record_type(_, members) then
+      for i = 1, #fields do
+        const field? = find_field(members, fields[i].name)
+        if field then self:select(applied_field(fields[i], dst).ty, applied_field(field, src).ty) end
+      end
+    end
+    for i = 1, #methods do
+      const method? = state:member(concrete, methods[i].name)
+      if method and method.receiver then
+        self:select_signature(applied_method(methods[i], dst).declared, applied_method(method, src).declared)
+      end
+    end
+  end
+end
+
+local function Selection:propagate(state: State, set: Inference?)
+  if not set or self:complete() then return end
+  for i = 1, #set.scheme.parameters do
+    const actual?, bound? = set.args[i], set.scheme.parameters[i].constraint
+    if actual and bound then self:from_constraint(state, bound, state:constraint(actual) or actual) end
+  end
+end
+
+local function Selection:defaults(set: Inference?)
+  if not set or set:complete() then return end
+  for i = 1, #set.scheme.parameters do
+    if not set.args[i] then
+      const constraint? = set.scheme.parameters[i].constraint
+      if not constraint then set:bind(i, value_type) end
+    end
+  end
+  for i = 1, #set.scheme.parameters do
+    if not set.args[i] then set:bind(i, self:known(set.scheme.parameters[i].constraint)) end
+  end
+end
+
+local function Selection:finish(state: State, at: source.Span): types.Application?
+  self:propagate(state, self.owner)
+  self:propagate(state, self.callable)
+  self:defaults(self.owner)
+  self:defaults(self.callable)
+  const subject = "call to '" .. self.fn:qualified_name() .. "'"
+  local owner_args: const {types.Type} = {}
+  local fn_args: const {types.Type} = {}
+  local sig = self.fn.declared
+  local outer: types.Substitution?
+  if self.owner then
+    owner_args = self.owner.args as const {types.Type}
+    if not state:validate_args(self.owner.scheme, owner_args, nil, at, subject) then return nil end
+    outer = types.instantiate(self.owner.scheme, owner_args)
+    sig = outer:signature(sig)
+  end
+  if self.callable then
+    fn_args = self.callable.args as const {types.Type}
+    if not state:validate_args(self.callable.scheme, fn_args, outer, at, subject) then return nil end
+    sig = types.instantiate(self.callable.scheme, fn_args):signature(sig)
+  end
+  return types.Application(self.fn, owner_args, fn_args, sig, self.fn.erased)
+end
+
+local function State:selection(fn: types.Callable, receiver: Expression?): Selection?
+  const scheme? = fn.owner and self:owner_scheme(fn.owner)
+  if not scheme and not fn.scheme then return nil end
+  const selected = Selection(fn, inference(scheme), inference(fn.scheme))
+  if receiver then selected:select(fn.receiver, receiver.ty) end
+  return selected
+end
+
+local function strip_application(expr: syntax.Expr): (syntax.Expr, syntax.TypeArguments?)
+  case expr.kind when type_apply(input, args) then return input, args else return expr, nil end
+end
+
+local function Frame:applied_alias(expr: syntax.Expr): types.Type?
+  case expr.kind
+  when name(id) then
+    if not self:lookup(id.text) then
+      const alias? = self.state.defs.aliases[id.text]
+      if alias then return alias.resolved end
+    end
+  when member(receiver, id) then
+    const namespace? = self:namespace(receiver)
+    const item? = namespace and namespace:type_item(id.text)
+    if item then case item when alias(_, ty) then return ty end end
+  end
+  return nil
+end
+
+local function forwards_owner(scheme: types.Scheme, args: const {types.Type}): boolean
+  if #args ~= #scheme.parameters then return false end
+  for i = 1, #args do
+    case args[i]
+    when parameter(binder, ordinal) then if not binder:same(scheme.binder) or ordinal ~= i - 1 then return false end
+    else return false
+    end
+  end
+  return true
+end
+
+local function Frame:explicit_arguments(use: Selection?, expr: syntax.Expr, outer_args: syntax.TypeArguments?,
+                                        fn: types.Callable, at: source.Span): boolean
+  local owner_args: syntax.TypeArguments?, fn_args? = nil, outer_args
+  local namespace: syntax.Expr?
+  if fn.owner and not fn.receiver then
+    if self:record_namespace(expr) then
+      owner_args, fn_args, namespace = outer_args, nil, expr
+    else
+      case expr.kind when member(base) then namespace, owner_args = strip_application(base) end
+    end
+  end
+  const owner? = use and use.owner
+  const local_args? = use and use.callable
+  const subject = "call to '" .. fn:qualified_name() .. "'"
+  if namespace and owner then
+    const closed? = self:applied_alias(namespace)
+    if closed then case closed when nominal(_, args) then
+      if not forwards_owner(owner.scheme, args) then
+        if owner_args then
+          self.state:problem(at, "ClosedAlias", "a concrete type alias cannot receive type arguments")
+          return false
+        end
+        owner:apply_args(args)
+      end
+    end end
+  end
+  if owner and not fn.receiver and not owner:complete() and local_args and (owner_args ~= nil) ~= (fn_args ~= nil) then
+    self.state:problem(at, "PartialTypeArguments", subject .. " requires both owner and function type arguments")
+    return false
+  end
+  return self.state:explicit_list(owner, owner_args, at, subject) and self.state:explicit_list(local_args, fn_args, at, subject)
+end
+
+local function Frame:function_value(expr: Expression, fn: types.Callable, receiver: Expression?,
+                                     expected: types.Type?): Expression?
+  const use? = self.state:selection(fn, receiver)
+  if not use then return expr end
+  if expected then
+    case expected:required() when callable(sig) then use:select_signature(fn.declared, sig) end
+  end
+  const application? = use:finish(self.state, expr.span)
+  if not application then return nil end
+  return Expression(types.Type.callable(application.applied), expr.span, ExpressionKind.instantiate(expr, application))
+end
+
+local function needs_context(expr: syntax.Expr): boolean
+  case expr.kind
+  when constructor(fields) then
+    if #fields == 0 then return true end
+    case fields[1] when named() then return true end
+  when lambda(params) then
+    for i = 1, #params do if not params[i].annotation then return true end end
+  when group(inner) then return needs_context(inner)
+  end
+  return false
+end
+
+local function formal_index(fn: types.Callable, label: string): integer?
+  for i = 1, #fn.names do if fn.names[i] == label and label ~= "_" then return i end end
+  return nil
+end
+
+local function Frame:select_arguments(use: Selection, args: const {syntax.Expr}, named: (const {syntax.NamedArgument})?,
+                                      expected: types.Type?, prepared: {Expression}): boolean
+  const sig = use.fn.declared
+  use:select(sig.results[1], expected)
+  const n = named and #named or #args
+  for i = 1, n do
+    if use:complete() then break end
+    local index: integer? = i
+    if named then index = formal_index(use.fn, named[i].name.text) end
+    const pattern? = index and (sig.inputs[index] or sig.vararg)
+    const source_expr = named and named[i].expression or args[i]
+    if pattern and use:open(pattern) and not needs_context(source_expr) then
+      const demand = not named and i == n and remaining(#sig.inputs, i) or 1
+      const producer? = self:expression(source_expr, demand)
+      if not producer then return false end
+      prepared[i] = producer
+      use:select(pattern, producer.ty)
+      if demand > 1 then
+        const fixed? = fixed_results(source_expr, producer)
+        if fixed then for j = 2, #fixed do use:select(sig.inputs[i + j - 1] or sig.vararg, fixed[j]) end end
+      end
+    end
+  end
+  return true
+end
