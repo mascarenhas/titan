@@ -8,6 +8,23 @@
 extern "C" {
 #endif
 
+typedef enum titan_clang_direction {
+    TITAN_CLANG_FORWARD, TITAN_CLANG_INDIRECT, TITAN_CLANG_REVERSE
+} titan_clang_direction;
+
+/* For forward and reverse, declaration names a C prototype in this unit.
+ * For indirect, it names a function-pointer typedef instead. The pointer
+ * contract is void bridge([callee,] [result *,] const arg *, ...). Reverse
+ * defines the original C entry and calls bridge; forward defines bridge.
+ * Extra operand types refer to typedefs or tags before default promotions. */
+typedef struct titan_clang_adapter {
+    titan_clang_direction direction;
+    const char *declaration;
+    const char *bridge;
+    const char *const *extras;
+    size_t extra_count;
+} titan_clang_adapter;
+
 /* A logical C translation unit. The caller supplies the Clang executable path
  * for resource discovery and the pack's ordered flags, headers and defines.
  * The source may contain NULs; all other input strings are NUL-terminated. */
@@ -21,6 +38,12 @@ typedef struct titan_clang_request {
     size_t arg_count;
     const char *const *types; /* file-scope typedefs or record tags, in order */
     size_t type_count;
+    const titan_clang_adapter *adapters;
+    size_t adapter_count;
+    /* Native-only LLVMModuleRef, borrowed for the call. Required for adapters.
+     * Its context, triple and data layout are the emission job's. Discard the
+     * job on link failure. No LLVM handle enters the portable protocol. */
+    struct LLVMOpaqueModule *destination;
 } titan_clang_request;
 
 typedef enum titan_clang_sign {

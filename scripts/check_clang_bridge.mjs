@@ -1,7 +1,7 @@
 // From the repository root: node scripts/check_clang_bridge.mjs OUTPUT_DIRECTORY
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 for (const key of ['CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'OBJC_INCLUDE_PATH', 'LIBRARY_PATH']) {
@@ -29,6 +29,7 @@ function client(name) {
   return out;
 }
 const layout = client('clang_layout');
+const adapters = client('clang_adapters');
 const linux = 'x86_64-unknown-linux-gnu';
 const browser = 'wasm32-unknown-wasip1';
 const targets = [
@@ -56,4 +57,48 @@ for (const [triple, format, pointers, longs] of targets) {
   assert.equal(ir.match(/^target triple = "([^"]+)"/m)?.[1], selected);
   console.log(`${triple}: ${actualFormat}, pointer=${p}, long=${l}, ` +
     `${assertions.match(/^_Static_assert/gm).length} static assertions (${runtime ? 'Lua/Titan + model' : 'freestanding model'})`);
+  for (const level of ['O0', 'O2']) {
+    const path = join(root, `${triple}-${level}`);
+    const options = [`-${level}`, '-ffreestanding', '-nostdinc', '-Ispec/backend'];
+    if (triple === linux) options.push('-fPIC');
+    if (triple === browser) options.push('-mexception-handling');
+    run(adapters, [driver, triple, level, `${path}.ll`, `${path}.o`, ...options]);
+    if (level === 'O0') {
+      const reference = run(compiler, ['-target', triple, ...options, '-x', 'c',
+        '-S', '-emit-llvm', '-o', '-', '-'], `#include <adapter.h>
+          Pair reference(Pair p, Small n, _Bool b) { return combine(p, n, b); }
+          Packed reference_packed(Packed p, int *a, int *b) { return change(p, a, b); }
+          Large reference_large(Large p) { return rotate(p); }`).toString();
+      const emitted = readFileSync(`${path}.ll`, 'utf8');
+      for (const symbol of ['combine', 'change', 'rotate']) {
+        const signature = new RegExp(`^declare .*@${symbol}[(].*[)]`, 'm');
+        const expected = reference.match(signature)?.[0];
+        assert(expected, `independent declaration missing: ${symbol}`);
+        assert.equal(emitted.match(signature)?.[0], expected, `${triple}: ${symbol}`);
+      }
+    }
+    if (triple === linux) {
+      run(driver, [...cflags, `-${level}`, 'spec/backend/adapter_check.c', `${path}.o`, '-o', `${path}.check`]);
+      run(`${path}.check`, []);
+    } else if (triple === browser) {
+      run(wasiDriver, [...cflags, `-${level}`, '-mexception-handling', '-mllvm', '-wasm-enable-sjlj',
+        '-mllvm', '-wasm-use-legacy-eh=false', '-c', 'spec/backend/adapter_check.c', '-o', `${path}.check.o`]);
+      // Keep optimization flags off the link: the SDK's implicit wasm-opt
+      // would remove the stack-pointer name before the explicit stack check.
+      run(wasiDriver, ['-mexec-model=reactor', '-mexception-handling', '-Wl,--stack-first',
+        '-Wl,--export=check,--export=__stack_pointer,--export=__stack_low,--export=__stack_high',
+        `${path}.check.o`, `${path}.o`, '-lsetjmp', '-o', `${path}.linked.wasm`]);
+      run(process.env.WASM_OPT || 'wasm-opt', ['--enable-exception-handling', '--enable-multivalue',
+        '--enable-bulk-memory', '--enable-mutable-globals', '--enable-sign-ext',
+        '--enable-nontrapping-float-to-int', '--enable-reference-types', '--stack-check',
+        `${path}.linked.wasm`, '-o', `${path}.wasm`]);
+      const { instance } = await WebAssembly.instantiate(readFileSync(`${path}.wasm`));
+      const api = instance.exports;
+      api.__set_stack_limits(api.__stack_high.value, api.__stack_low.value);
+      api._initialize();
+      assert.equal(api.check(), 0, `${triple} ${level}: C adapter checks`);
+    }
+    console.log(`${triple} ${level}: 13 adapters, 4 rejected requests, verified IR` +
+      (level === 'O0' ? ', 3 independent signatures' : '') + (runtime ? ', executed' : ''));
+  }
 }

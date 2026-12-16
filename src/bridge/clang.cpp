@@ -5,8 +5,14 @@
 #include <clang/Basic/FileManager.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Basic/TargetInfo.h>
+#include <clang/CodeGen/ModuleBuilder.h>
 #include <clang/Frontend/CompilerInstance.h>
+#include <clang/Frontend/MultiplexConsumer.h>
+#include <clang/Sema/Sema.h>
 #include <clang/Tooling/Tooling.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/Linker/Linker.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/StringSaver.h>
 #include <llvm/Support/VirtualFileSystem.h>
@@ -95,12 +101,193 @@ void describe(ASTContext &ctx, QualType type, titan_clang_layout &out,
     }
 }
 
+// The AST is built from already typed operands. Clang performs the ordinary
+// argument conversions and owns both sides of the platform calling convention.
+class Adapter {
+    Sema &sema;
+    ASTContext &ctx;
+    TranslationUnitDecl *tu;
+    SourceLocation loc;
+    std::string &error;
+    FunctionDecl *copyBuiltin = nullptr;
+
+    Expr *ref(ValueDecl *d) {
+        return sema.BuildDeclRefExpr(d, d->getType(), VK_LValue, loc);
+    }
+
+    FunctionDecl *pointerFunction(IdentifierInfo *id, llvm::ArrayRef<QualType> types) {
+        auto sig = ctx.getFunctionType(ctx.VoidTy, types, FunctionProtoType::ExtProtoInfo());
+        auto *fn = FunctionDecl::Create(ctx, tu, loc, loc, id, sig, nullptr, SC_None);
+        llvm::SmallVector<ParmVarDecl *> params;
+        for (auto t : types) {
+            auto *p = ParmVarDecl::Create(ctx, fn, loc, loc, nullptr, t, nullptr, SC_None, nullptr);
+            p->setScopeInfo(0, params.size());
+            params.push_back(p);
+        }
+        fn->setParams(params);
+        tu->addDecl(fn);
+        return fn;
+    }
+
+    VarDecl *temporary(FunctionDecl *fn, QualType result, llvm::SmallVectorImpl<Stmt *> &body) {
+        auto *tmp = VarDecl::Create(ctx, fn, loc, loc, nullptr, result, nullptr, SC_None);
+        fn->addDecl(tmp);
+        body.push_back(new (ctx) DeclStmt(DeclGroupRef(tmp), loc, loc));
+        return tmp;
+    }
+
+    bool forward(FunctionDecl *bridge, FunctionDecl *callee, QualType result) {
+        Sema::ContextRAII enter(sema, bridge);
+        unsigned index = 0;
+        Expr *fn = callee ? ref(callee) : ref(bridge->getParamDecl(index++));
+        Expr *dest = result->isVoidType() ? nullptr : ref(bridge->getParamDecl(index++));
+        llvm::SmallVector<Expr *> args;
+        for (; index < bridge->getNumParams(); index++) {
+            auto arg = sema.BuildUnaryOp(nullptr, loc, UO_Deref, ref(bridge->getParamDecl(index)));
+            if (arg.isInvalid()) return false;
+            args.push_back(arg.get());
+        }
+        auto call = sema.BuildCallExpr(nullptr, fn, loc, args, loc);
+        if (call.isInvalid()) return false;
+        llvm::SmallVector<Stmt *> body;
+        if (!dest) body.push_back(call.get());
+        else {
+            // Initialization, not assignment: a record can contain const
+            // members. The result destination is fresh storage, never a home
+            // that must be copied back after a mutable pointer argument.
+            auto *tmp = temporary(bridge, result, body);
+            tmp->setInit(call.get());
+            auto addr = sema.BuildUnaryOp(nullptr, loc, UO_AddrOf, ref(tmp));
+            if (addr.isInvalid()) return false;
+            auto size = ctx.getSizeType();
+            llvm::APInt bytes(ctx.getIntWidth(size), ctx.getTypeSizeInChars(result).getQuantity());
+            // The parser has already popped its translation-unit scope.
+            // Build the builtin declaration directly, without a parser lookup.
+            if (!copyBuiltin) {
+                constexpr auto id = Builtin::BI__builtin_memcpy;
+                ASTContext::GetBuiltinTypeError status;
+                auto type = ctx.GetBuiltinType(id, status);
+                if (status != ASTContext::GE_None) return false;
+                copyBuiltin = sema.CreateBuiltin(&ctx.Idents.get("__builtin_memcpy"), type, id, loc);
+            }
+            Expr *args[] = {dest, addr.get(), IntegerLiteral::Create(ctx, bytes, size, loc)};
+            auto copy = sema.BuildCallExpr(nullptr, ref(copyBuiltin), loc, args, loc);
+            if (copy.isInvalid()) return false;
+            body.push_back(copy.get());
+        }
+        bridge->setBody(CompoundStmt::Create(ctx, body, {}, loc, loc));
+        return true;
+    }
+
+    bool reverse(FunctionDecl *entry, FunctionDecl *raw, QualType result) {
+        Sema::ContextRAII enter(sema, entry);
+        llvm::SmallVector<Stmt *> body;
+        llvm::SmallVector<Expr *> args;
+        VarDecl *tmp = nullptr;
+        if (!result->isVoidType()) {
+            tmp = temporary(entry, result, body);
+            auto dest = sema.BuildUnaryOp(nullptr, loc, UO_AddrOf, ref(tmp));
+            if (dest.isInvalid()) return false;
+            args.push_back(dest.get());
+        }
+        for (auto *p : entry->parameters()) {
+            auto addr = sema.BuildUnaryOp(nullptr, loc, UO_AddrOf, ref(p));
+            if (addr.isInvalid()) return false;
+            args.push_back(addr.get());
+        }
+        auto call = sema.BuildCallExpr(nullptr, ref(raw), loc, args, loc);
+        if (call.isInvalid()) return false;
+        body.push_back(call.get());
+        if (tmp) {
+            auto value = sema.DefaultLvalueConversion(ref(tmp));
+            if (value.isInvalid()) return false;
+            body.push_back(ReturnStmt::Create(ctx, loc, value.get(), nullptr));
+        }
+        entry->setBody(CompoundStmt::Create(ctx, body, {}, loc, loc));
+        return true;
+    }
+
+public:
+    Adapter(CompilerInstance &ci, std::string &error)
+        : sema(ci.getSema()), ctx(ci.getASTContext()), tu(ctx.getTranslationUnitDecl()),
+          loc(ci.getSourceManager().getLocForStartOfFile(ci.getSourceManager().getMainFileID())),
+          error(error) {}
+
+    FunctionDecl *build(const titan_clang_adapter &spec) {
+        FunctionDecl *callee = nullptr;
+        QualType signature;
+        llvm::SmallVector<QualType> types;
+        if (spec.direction == TITAN_CLANG_INDIRECT) {
+            loc = ctx.getSourceManager().getLocForStartOfFile(ctx.getSourceManager().getMainFileID());
+            auto pointer = namedType(ctx, spec.declaration);
+            if (!pointer.isNull() && pointer->isFunctionPointerType()) {
+                signature = pointer->getPointeeType();
+                types.push_back(pointer);
+            }
+        } else if (spec.direction == TITAN_CLANG_FORWARD || spec.direction == TITAN_CLANG_REVERSE) {
+            for (auto *decl : tu->lookup(&ctx.Idents.get(spec.declaration))) {
+                if ((callee = llvm::dyn_cast<FunctionDecl>(decl))) break;
+            }
+            if (callee) {
+                signature = callee->getType();
+                loc = callee->getLocation();
+            }
+        }
+        auto *proto = signature.isNull() ? nullptr : signature->getAs<FunctionProtoType>();
+        if (!proto) {
+            error = std::string("expected a C function prototype: ") + spec.declaration;
+            return nullptr;
+        }
+        bool inverse = spec.direction == TITAN_CLANG_REVERSE;
+        if (inverse && (proto->isVariadic() || callee->isDefined())) {
+            error = std::string("expected an undefined nonvariadic C entry: ") + spec.declaration;
+            return nullptr;
+        }
+        if (spec.extra_count && !proto->isVariadic()) {
+            error = std::string("extra arguments on a nonvariadic prototype: ") + spec.declaration;
+            return nullptr;
+        }
+        auto *id = &ctx.Idents.get(spec.bridge);
+        if (spec.bridge[0] == '\0' || !tu->lookup(id).empty()) {
+            error = std::string("invalid or occupied adapter name: ") + spec.bridge;
+            return nullptr;
+        }
+        auto result = proto->getReturnType().getUnqualifiedType();
+        if (!result->isVoidType()) {
+            if (result->isIncompleteType()) {
+                error = std::string("incomplete C result: ") + spec.declaration;
+                return nullptr;
+            }
+            types.push_back(ctx.getPointerType(result));
+        }
+        auto snapshot = [&](QualType type) {
+            if (type.isNull() || type->isIncompleteType() || !type->isObjectType() ||
+                type->isArrayType()) {
+                error = std::string("expected a complete snapshot type: ") + spec.declaration;
+                return false;
+            }
+            types.push_back(ctx.getPointerType(type.withConst()));
+            return true;
+        };
+        for (auto type : proto->getParamTypes()) if (!snapshot(type)) return nullptr;
+        for (size_t i = 0; i < spec.extra_count; i++)
+            if (!snapshot(namedType(ctx, spec.extras[i]))) return nullptr;
+        auto *bridge = pointerFunction(id, types);
+        bool ok = inverse ? reverse(callee, bridge, result) : forward(bridge, callee, result);
+        if (!ok) return nullptr;
+        return inverse ? callee : bridge;
+    }
+};
+
 class Consumer final : public ASTConsumer {
+    CompilerInstance &ci;
+    CodeGenerator *generator;
     const titan_clang_request &request;
     titan_clang_result &out;
 public:
-    Consumer(const titan_clang_request &request, titan_clang_result &out)
-        : request(request), out(out) {}
+    Consumer(CompilerInstance &ci, CodeGenerator *generator, const titan_clang_request &request,
+             titan_clang_result &out)
+        : ci(ci), generator(generator), request(request), out(out) {}
 
     void HandleTranslationUnit(ASTContext &ctx) override {
         if (ctx.getDiagnostics().hasErrorOccurred()) return;
@@ -126,22 +313,62 @@ public:
         }
         out.types = layouts;
         out.type_count = request.type_count;
+        if (!request.adapter_count) return;
+        Adapter adapter(ci, storage.error);
+        for (size_t i = 0; i < request.adapter_count; i++) {
+            auto *definition = adapter.build(request.adapters[i]);
+            if (!definition || !generator->HandleTopLevelDecl(DeclGroupRef(definition))) {
+                if (storage.error.empty()) storage.error = "failed to generate C adapter";
+                return;
+            }
+        }
     }
 };
 
 class Action final : public ASTFrontendAction {
     const titan_clang_request &request;
     titan_clang_result &out;
+    CodeGenerator *generator = nullptr;
 public:
     Action(const titan_clang_request &request, titan_clang_result &out)
         : request(request), out(out) {}
 
-    std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &, llvm::StringRef) override {
-        return std::make_unique<Consumer>(request, out);
+    std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &ci, llvm::StringRef file) override {
+        if (!request.adapter_count) return std::make_unique<Consumer>(ci, nullptr, request, out);
+        auto &dest = *llvm::unwrap(request.destination);
+        auto code = CreateLLVMCodeGen(ci, file, dest.getContext());
+        generator = code.get();
+        // CodeGen sees original header definitions and all added adapters in
+        // one TU, so references to header-local storage share one identity.
+        std::vector<std::unique_ptr<ASTConsumer>> consumers;
+        consumers.push_back(std::make_unique<Consumer>(ci, generator, request, out));
+        consumers.push_back(std::move(code));
+        return std::make_unique<MultiplexConsumer>(std::move(consumers));
+    }
+
+    void EndSourceFileAction() override {
+        auto &error = out.storage->error;
+        if (!generator || !error.empty()) return;
+        auto module = generator->ReleaseModule();
+        auto &dest = *llvm::unwrap(request.destination);
+        if (!module) error = "Clang did not produce an adapter module";
+        else if (module->getTargetTriple() != dest.getTargetTriple() ||
+                 module->getDataLayout() != dest.getDataLayout())
+            error = "adapter target does not match the destination module";
+        else {
+            llvm::raw_string_ostream diagnostics(error);
+            if (llvm::verifyModule(*module, &diagnostics)) return;
+            if (llvm::Linker::linkModules(dest, std::move(module)))
+                error = "could not link Clang adapters";
+        }
     }
 };
 
 bool run(const titan_clang_request &request, titan_clang_result &out) {
+    if (request.adapter_count && !request.destination) {
+        out.storage->error = "adapters require an LLVM destination";
+        return false;
+    }
     auto fs = llvm::makeIntrusiveRefCnt<llvm::vfs::OverlayFileSystem>(llvm::vfs::getRealFileSystem());
     auto input = llvm::makeIntrusiveRefCnt<llvm::vfs::InMemoryFileSystem>();
     fs->pushOverlay(input); // Set the overlay's working directory before mapping relative paths.
