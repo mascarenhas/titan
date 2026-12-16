@@ -5,6 +5,38 @@ local function absolute(filename: string): string
   return path.join(fs.pwd(), filename)
 end
 
+local function try_realpath(p: string): string?
+  return fs.realpath(p)
+catch
+  if not (error is async.OperationError) then raise end
+  return nil
+end
+
+local function canonical_output(filename: string): string
+  const full = absolute(filename)
+  const real? = try_realpath(full)
+  if real then return real end
+  const parts: {string} = {}
+  local current = full
+  while true do
+    const parent = path.dirname(current)
+    if parent == current then return full end
+    parts[#parts + 1] = path.basename(current)
+    current = parent
+    const base? = try_realpath(current)
+    if base then
+      local resolved = base
+      for i = #parts, 1, -1 do resolved = path.join(resolved, parts[i]) end
+      return resolved
+    end
+  end
+end
+
+local record DepDigest
+  const path: string
+  const digest: string
+end
+
 local function directory(name: string)
   const info? = fs.stat(name)
   if info then
@@ -70,6 +102,9 @@ local record Transaction
   const pending: {Pending}
   const outputs: {string}
   const taken: {string: boolean}
+  const protected: {string: boolean}
+  const c_deps: {DepDigest}
+  const c_dep_seen: {string: boolean}
   const parts: {string: const {string}}
   const providers: {types.InterfaceSnapshot}
   published: boolean
@@ -113,7 +148,7 @@ function Host:lock(output: string, product: Product, cancel: diagnostic.Cancel):
     defer do if not committed then release() end end
     for i = 1, #domains do target_marker(domains[i], self.pack.spec.source_label, i == 1) end
     checkpoint(cancel)
-    const tx = Transaction(self, root, cancel, release, {}, {}, {}, {}, {}, {}, false, false)
+    const tx = Transaction(self, root, cancel, release, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, false)
     committed = true
     return tx
   end)
@@ -131,8 +166,36 @@ local function Transaction:scratch(parent: string): string
   return dir
 end
 
+local function Transaction:protect_path(filename: string)
+  const canon = canonical_output(filename)
+  if self.protected[canon] then return end
+  for i = 1, #self.pending do
+    if canonical_output(self.pending[i].final) == canon then
+      fail("OutputCollision", "output path overlaps a protected input: " .. self.pending[i].final)
+    end
+  end
+  self.protected[canon] = true
+end
+
+function Transaction:protect(filename: string): diagnostic.Result<|boolean|>
+  return guarded<|boolean|>(diagnostic.Stage.resolve(), filename, function(): boolean
+    self:protect_path(filename)
+    return true
+  end)
+end
+
+local function Transaction:track_c_dep(dep: DepDigest)
+  if self.c_dep_seen[dep.path] then return end
+  self.c_dep_seen[dep.path] = true
+  self.c_deps[#self.c_deps + 1] = dep
+end
+
 local function Transaction:reserve(final: string): string
   const destination = absolute(final)
+  const canon = canonical_output(destination)
+  if self.protected[canon] then
+    fail("OutputCollision", "output path overlaps a protected input: " .. destination)
+  end
   if self.taken[destination] or path.basename(destination) == lock_name or path.basename(destination) == marker_name then
     fail("OutputCollision", "conflicting output path: " .. destination)
   end
@@ -176,6 +239,29 @@ end
 function Transaction:publish(cancel: diagnostic.Cancel): diagnostic.Result<|const {string}|>
   return guarded<|const {string}|>(diagnostic.Stage.publish(), self.root, function(): const {string}
     if self.closed or self.published then fail("BuildClosed", "stage is no longer open") end
+    if #self.c_deps > 0 then
+      const files = resolver.filesystem()
+      for i = 1, #self.c_deps do
+        checkpoint(cancel)
+        const entry = self.c_deps[i]
+        case files:inspect(entry.path)
+        when cancelled() then raise Stop.cancelled()
+        when ok(found) then
+          case found
+          when file(real) then
+            if sha256.digest(take(files:read(real, file_limit))) ~= entry.digest then
+              fail("ChangedInput", "C source input changed during build: " .. entry.path)
+            end
+          else fail("ChangedInput", "C source input changed during build: " .. entry.path) end
+        else fail("ChangedInput", "C source input changed during build: " .. entry.path) end
+      end
+    end
+    for i = 1, #self.pending do
+      const dest = self.pending[i].final
+      if self.protected[canonical_output(dest)] then
+        fail("OutputCollision", "output path overlaps a protected input: " .. dest)
+      end
+    end
     for i = 1, #self.pending do
       checkpoint(cancel)
       const item = self.pending[i]

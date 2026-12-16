@@ -11,7 +11,8 @@
 //     -c / --print-c-objects / browser target / browser compiler host refusals.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { openCompiler } from './compiler_seed.mjs';
 
@@ -198,10 +199,127 @@ write('src/pkg.titan', [
   'function sum(): integer return ffi.combined() as integer end',
   '',
 ].join('\n'));
-run(['-t', 'src', '-o', 'out-lib', '--c-source', 'csrc/bridge.c', '-X', 'ext/extra_obj.o', 'pkg']);
+run(['-t', 'src', '-o', 'out-lib', '--c-source', 'csrc/bridge.c', 'pkg', '-X', 'ext/extra_obj.o']);
 const members = execFileSync(ar, ['t', join(root, 'out-lib/pkg.a')], { encoding: 'utf8' }).trim().split('\n');
 assert(members.length === 3, `expected 3 archive members (pkg.o, c-source .o, extra_obj.o), got: ${members.join(', ')}`);
 assert(members[2] === 'extra_obj.o', `expected --c-source before -X extra_obj.o, got: ${members.join(', ')}`);
+
+// B3: Cold and warm library archives with two --c-source files have identical
+// final <sha256>.o member basenames and byte-identical .a archives.
+write('csrc/part_a.c', 'int part_a(void) { return 17; }\n');
+write('csrc/part_b.c', 'int part_b(void) { return 20; }\n');
+run(['-t', 'src', '--incremental', '-o', 'out-det', '--c-source', 'csrc/part_a.c', '--c-source', 'csrc/part_b.c', 'pkg']);
+const coldMembers = execFileSync(ar, ['t', join(root, 'out-det/pkg.a')], { encoding: 'utf8' }).trim().split('\n');
+const coldArchive = readFileSync(join(root, 'out-det/pkg.a'));
+assert.equal(coldMembers.length, 3);
+assert(!coldMembers.includes('out.o'), `cold archive leaked scratch out.o: ${coldMembers.join(', ')}`);
+assert.notEqual(coldMembers[1], coldMembers[2], `expected distinct C member names: ${coldMembers.join(', ')}`);
+run(['-t', 'src', '--incremental', '-o', 'out-det', '--c-source', 'csrc/part_a.c', '--c-source', 'csrc/part_b.c', 'pkg']);
+const warmMembers = execFileSync(ar, ['t', join(root, 'out-det/pkg.a')], { encoding: 'utf8' }).trim().split('\n');
+const warmArchive = readFileSync(join(root, 'out-det/pkg.a'));
+assert.deepEqual(warmMembers, coldMembers);
+assert(warmArchive.equals(coldArchive), 'cold and warm library archives with --c-source must be byte-identical');
+run(['--check-provider', 'out-det/pkg.a']);
+
+// B4: Multi-value -X, ordered -X strong.a vs weak.o (lld, ld.bfd, and browser
+// compiler host), POSIX backslash --c-source, and noisy stderr resource probe.
+write('src/pick_api.h', 'int pick_val(void);\n');
+write('src/pick.titan', [
+  'foreign import "pick_api.h"',
+  'function main(_: {string}): integer return ffi.pick_val() as integer end',
+  '',
+].join('\n'));
+write('ext/strong.c', 'int pick_val(void) { return 41; }\n');
+write('ext/weak.c', '__attribute__((weak)) int pick_val(void) { return 17; }\n');
+execFileSync(clang, ['-fPIC', '-c', join(root, 'ext/strong.c'), '-o', join(root, 'ext/strong.o')]);
+execFileSync(ar, ['rcsD', join(root, 'ext/strong.a'), join(root, 'ext/strong.o')]);
+execFileSync(clang, ['-fPIC', '-c', join(root, 'ext/weak.c'), '-o', join(root, 'ext/weak.o')]);
+
+for (const [linkerName, linkerPath] of [['lld', lld], ['bfd', '/usr/bin/ld.bfd']]) {
+  if (!existsSync(linkerPath)) continue;
+  run(['-t', 'src', '-o', `ord-sw-${linkerName}`, '--exe', `ord-sw-${linkerName}/pick`,
+    'pick', '-X', 'ext/strong.a', 'ext/weak.o'], 0, linuxPack, { ...baseEnv, TITAN_LLD: linkerPath });
+  assert.equal(spawnSync(join(root, `ord-sw-${linkerName}/pick`), []).status, 41, `${linkerName} strong.a weak.o`);
+  run(['-t', 'src', '-o', `ord-ws-${linkerName}`, '--exe', `ord-ws-${linkerName}/pick`,
+    'pick', '-X', 'ext/weak.o', 'ext/strong.a'], 0, linuxPack, { ...baseEnv, TITAN_LLD: linkerPath });
+  assert.equal(spawnSync(join(root, `ord-ws-${linkerName}/pick`), []).status, 17, `${linkerName} weak.o strong.a`);
+}
+
+// POSIX literal backslash in --c-source path (depfile -MP exact source spelling).
+mkdirSync(join(root, 'literal\\name'), { recursive: true });
+write('literal\\name/a.c', 'int bs_val(void) { return 23; }\n');
+const bs1 = run(['-c', '--incremental', '-o', 'out-bs', '--print-c-objects', '--c-source', 'literal\\name/a.c']);
+const bsObj = bs1.stdout.trim();
+assert(existsSync(bsObj) && existsSync(bsObj.slice(0, -2) + '.d'), 'backslash --c-source should produce .o and .d');
+assert(readFileSync(bsObj.slice(0, -2) + '.d', 'utf8').includes('literal\\\\name/a.c'));
+const bs2 = run(['-c', '--incremental', '-o', 'out-bs', '--print-c-objects', '--c-source', 'literal\\name/a.c']);
+assert.equal(bs2.stdout.trim(), bsObj);
+
+// B1: Protected inputs cannot be overwritten by staged outputs (direct or symlinked).
+mkdirSync(join(root, 'collide'), { recursive: true });
+copyFileSync(join(root, 'ext/extra_obj.o'), join(root, 'collide/pure.o'));
+const protectedBefore = createHash('sha256').update(readFileSync(join(root, 'collide/pure.o'))).digest('hex');
+const colDirect = run(['-t', 'src', '-o', 'collide', 'pure', '-X', 'collide/pure.o'], 1);
+assert.match(colDirect.stderr, /output path overlaps a protected input/);
+assert.equal(createHash('sha256').update(readFileSync(join(root, 'collide/pure.o'))).digest('hex'), protectedBefore);
+symlinkSync(join(root, 'collide'), join(root, 'collide-link'));
+const colLink = run(['-t', 'src', '-o', 'collide-link', 'pure', '-X', 'collide/pure.o'], 1);
+assert.match(colLink.stderr, /output path overlaps a protected input/);
+assert.equal(createHash('sha256').update(readFileSync(join(root, 'collide/pure.o'))).digest('hex'), protectedBefore);
+
+// B2: Corrupt .d is repaired, oversized .cert is treated as cache miss, tool
+// swap invalidates cache, and cross-file mid-build edit fails before publish.
+writeFileSync(depPath, 'broken');
+run(['-c', '--incremental', '-o', 'out-c', '-I', 'cinc', '-D', 'BONUS=7',
+  '--c-source', 'csrc/helper.c', '--print-c-objects']);
+assert.notEqual(readFileSync(depPath, 'utf8'), 'broken', 'corrupt .d must be replaced on warm build');
+writeFileSync(certPath, 'bad!'.repeat(200));
+run(['-c', '--incremental', '-o', 'out-c', '-I', 'cinc', '-D', 'BONUS=7',
+  '--c-source', 'csrc/helper.c', '--print-c-objects']);
+assert.equal(readFileSync(certPath).length, 72, 'oversized corrupt .cert must be treated as miss and rewritten');
+
+const altClang = join(root, 'altclang');
+writeFileSync(altClang, `#!/bin/sh\nexec '${clang}' -fno-omit-frame-pointer -fno-ident -fno-asynchronous-unwind-tables "$@"\n`);
+chmodSync(altClang, 0o755);
+const origToolObj = run(['-c', '--incremental', '-o', 'out-swap', '--c-source', 'csrc/part_a.c', '--print-c-objects']).stdout.trim();
+const origToolBytes = readFileSync(origToolObj);
+const swappedToolObj = run(['-c', '--incremental', '-o', 'out-swap', '--c-source', 'csrc/part_a.c', '--print-c-objects'],
+  0, linuxPack, { ...baseEnv, TITAN_CLANG: altClang }).stdout.trim();
+const cleanAltObj = run(['-c', '--incremental', '-o', 'out-alt-clean', '--c-source', 'csrc/part_a.c', '--print-c-objects'],
+  0, linuxPack, { ...baseEnv, TITAN_CLANG: altClang }).stdout.trim();
+assert(!readFileSync(swappedToolObj).equals(origToolBytes), 'TITAN_CLANG swap must invalidate .native/ cache');
+assert(readFileSync(swappedToolObj).equals(readFileSync(cleanAltObj)), 'swapped TITAN_CLANG object must match clean build');
+
+// Cross-file race: wrapper mutates race_a.c while compiling race_b.c (cold and warm).
+write('csrc/race_a.c', 'int race_a(void) { return 11; }\n');
+write('csrc/race_b.c', 'int race_b(void) { return 2; }\n');
+const raceClang = join(root, 'raceclang');
+writeFileSync(raceClang, [
+  '#!/bin/sh',
+  `for a in "$@"; do if [ "$a" = "-c" ]; then compiling=1; fi; done`,
+  `if [ "$compiling" = "1" ]; then for a in "$@"; do case "$a" in *race_b.c) printf 'int race_a(void) { return 22; }\\n' > '${join(root, 'csrc/race_a.c')}' ;; esac; done; fi`,
+  `exec '${clang}' "$@"`,
+  '',
+].join('\n'));
+chmodSync(raceClang, 0o755);
+const coldRace = run(['-c', '--incremental', '-o', 'out-race', '--c-source', 'csrc/race_a.c', '--c-source', 'csrc/race_b.c'],
+  1, linuxPack, { ...baseEnv, TITAN_CLANG: raceClang });
+assert.match(coldRace.stderr, /C source input changed during build/);
+// Warm hit on race_a.c followed by miss on race_b.c that mutates race_a.c:
+write('csrc/race_a.c', 'int race_a(void) { return 11; }\n');
+run(['-c', '--incremental', '-o', 'out-race-warm', '--c-source', 'csrc/race_a.c'],
+  0, linuxPack, { ...baseEnv, TITAN_CLANG: raceClang });
+const warmRace = run(['-c', '--incremental', '-o', 'out-race-warm', '--c-source', 'csrc/race_a.c', '--c-source', 'csrc/race_b.c'],
+  1, linuxPack, { ...baseEnv, TITAN_CLANG: raceClang });
+assert.match(warmRace.stderr, /C source input changed during build/);
+
+// Noisy stderr during -print-resource-dir probe must not deadlock.
+const noisyClang = join(root, 'noisyclang');
+writeFileSync(noisyClang, `#!/bin/sh\nif [ "$1" = "-print-resource-dir" ]; then head -c 1048576 /dev/zero >&2; fi\nexec '${clang}' "$@"\n`);
+chmodSync(noisyClang, 0o755);
+const noisyRes = spawnSync(cli, ['--target-pack', resolve(linuxPack), '-t', 'src', '--lint', 'pure'],
+  { cwd: root, env: { ...emptyPathEnv, TITAN_CLANG: noisyClang }, encoding: 'utf8', timeout: 5000 });
+assert.equal(noisyRes.status, 0, `noisy probe failed: ${noisyRes.stderr || noisyRes.signal}`);
 
 // ---------------------------------------------------------------------------
 // 4. Negative controls: -X metadata rejection, library -X .a, CLI & browser host
@@ -227,7 +345,7 @@ const badArc = run(['-t', 'src', '-o', 'neg-meta-a', '--exe', 'neg-meta-a/app',
   '-L', join(root, 'dyn'), '-l', 'dyn', 'app'], 1);
 assert.match(badArc.stderr, /Titan metadata in support-only carrier/);
 
-const badLibArc = run(['-t', 'src', '-o', 'neg-lib-a', '-X', 'ext/libextra.a', 'pkg'], 1);
+const badLibArc = run(['-t', 'src', '-o', 'neg-lib-a', 'pkg', '-X', 'ext/libextra.a'], 1);
 assert.match(badLibArc.stderr, /library builds accept only object files/);
 
 for (const [args, status, pattern, pack = linuxPack] of [
@@ -236,7 +354,7 @@ for (const [args, status, pattern, pack = linuxPack] of [
   [['-t', 'src', '--print-c-objects', '--c-source', 'csrc/helper.c', '-o', 'neg-3'], 2, /--print-c-objects requires --compile-only/],
   [['-t', 'src', '-c', '--print-c-objects', '-o', 'neg-4', 'pure'], 2, /--print-c-objects requires --c-source/],
   [['-t', 'src', '--ldflag=-s', '-o', 'neg-5', '--exe', 'neg-5/pure.mjs', 'pure'], 1, /--ldflag requires a native target/, browserPack],
-  [['--check-provider', '-X', 'ext/extra_obj.o', 'out-victim/victim.a'], 2, /--check-provider does not accept/],
+  [['--check-provider', 'out-victim/victim.a', '-X', 'ext/extra_obj.o'], 2, /--check-provider does not accept/],
   [['--check-provider', '--c-source', 'csrc/helper.c', 'out-victim/victim.a'], 2, /--check-provider does not accept/],
   [['--check-provider', '--print-c-objects', 'out-victim/victim.a'], 2, /--check-provider does not accept/],
 ]) {
@@ -259,4 +377,38 @@ await assert.rejects(
   { kind: 'returned', status: 1 },
 );
 
-console.log('PASS: Linux default includes/resource probe, certified --c-source + --print-c-objects, -X support validation, --ldflag ordering, and browser-host refusals');
+// Browser compiler host also preserves -X strong.a vs weak.o link order via TLK2!
+const pickInputs = new Map([
+  [join(root, 'src/pick_api.h'), readFileSync(join(root, 'src/pick_api.h'))],
+  [join(root, 'src/pick.titan'), readFileSync(join(root, 'src/pick.titan'))],
+  [join(root, 'ext/strong.a'), readFileSync(join(root, 'ext/strong.a'))],
+  [join(root, 'ext/weak.o'), readFileSync(join(root, 'ext/weak.o'))],
+]);
+const webCommon = {
+  pack: resolve(linuxPack),
+  cwd: root,
+  inputs: pickInputs,
+  query: resolve(queryWorker),
+  clang,
+  resources,
+  systemIncludes: ['/usr/include'],
+};
+const webSw = await ordinary({
+  ...webCommon,
+  args: ['-t', 'src', '--exe', '/out/pick', 'pick', '-X', 'ext/strong.a', 'ext/weak.o'],
+});
+const webSwPath = join(root, 'web-pick-sw');
+writeFileSync(webSwPath, webSw.get('/out/pick'));
+chmodSync(webSwPath, 0o755);
+assert.equal(spawnSync(webSwPath, []).status, 41, 'browser host strong.a weak.o');
+
+const webWs = await ordinary({
+  ...webCommon,
+  args: ['-t', 'src', '--exe', '/out/pick', 'pick', '-X', 'ext/weak.o', 'ext/strong.a'],
+});
+const webWsPath = join(root, 'web-pick-ws');
+writeFileSync(webWsPath, webWs.get('/out/pick'));
+chmodSync(webWsPath, 0o755);
+assert.equal(spawnSync(webWsPath, []).status, 17, 'browser host weak.o strong.a');
+
+console.log('PASS: Linux default includes/resource probe, certified --c-source + --print-c-objects, -X support validation, --ldflag ordering, B1-B4 regressions, and browser-host ordering/refusals');

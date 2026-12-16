@@ -1,68 +1,266 @@
 -- Compile and certify external --c-source files under <output>/.native/.
--- Every invocation preprocesses with -MD so header edits, shadowing headers,
--- and macro changes invalidate cached objects without scanning -I trees.
+-- Every invocation preprocesses with -MD (and -MP on POSIX paths containing
+-- literal backslashes) so header edits, shadowing headers, macro changes,
+-- and compiler swaps invalidate cached objects without scanning -I trees.
 
 local const native_cert_magic = "TNC\1"
 local const native_cert_bytes = 72
 
-local function parse_depfile(bytes: string, filename: string): const {string}
-  const n = #bytes
-  local i = 1
-  while i <= n do
-    const b = strings.byte(bytes, i)
-    if b == 32 or b == 9 or b == 10 or b == 13 then i = i + 1 else break end
+local function try_read(files: resolver.Files, filename: string, limit: integer): string?
+  case files:inspect(filename)
+  when cancelled() then raise Stop.cancelled()
+  when ok(entry) then
+    case entry
+    when file(real) then
+      case files:read(real, limit)
+      when cancelled() then raise Stop.cancelled()
+      when ok(data) then return data
+      end
+    end
   end
-  if strings.sub(bytes, i, i + 12) ~= "titan-native:" then
-    raise Stop.failed({issue(diagnostic.Stage.link(), filename, "Depfile", "malformed C dependency file")})
+  return nil
+end
+
+local function is_drive_letter(b: integer): boolean
+  return (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+end
+
+-- Native -MD/-MF output is data, not a Make program. Preserve prerequisite
+-- order while decoding GCC/Clang escaping. With exact_main (POSIX -MP),
+-- phony rules name included headers without trusting Clang's slash-folded TU.
+local function parse_depfile(text: string, filename: string, exact_main: string?): const {string}
+  const bad = function(message: string)
+    raise Stop.failed({issue(diagnostic.Stage.link(), filename, "Depfile", message)})
   end
-  i = i + 13
-  const deps: {string} = {}
+  if strings.find(text, "\0") ~= nil then bad("depfile must be a NUL-free string") end
+  const phony = exact_main ~= nil
+  const result: {string} = {}
+  if exact_main then result[1] = exact_main end
+  const seen: {string: boolean} = {}
+  const observed: {string: integer} = {}
   const token_buf = strings.writer()
   defer token_buf:close()
   local in_token = false
+  local token_len = 0
+  local token_first = 0
+  local prerequisites = false
+  local targets = 0
+  local rules = 0
+  local remaining = 0
+  local target_name = ""
+  local has_input = false
+  local duplicate: string?
+
+  const push_byte = function(s: string, b: integer)
+    if token_len == 0 then token_first = b end
+    token_buf:write(s)
+    token_len = token_len + 1
+    in_token = true
+  end
+
   const flush = function()
-    if in_token then
-      deps[#deps + 1] = token_buf:drain()
-      in_token = false
+    if not in_token then return end
+    const name = token_buf:drain()
+    in_token, token_len, token_first = false, 0, 0
+    if prerequisites then
+      if phony then
+        has_input = true
+        if rules == 0 then
+          observed[name] = (observed[name] or 0) + 1
+          remaining = remaining + 1
+        end
+      elseif not seen[name] then
+        seen[name] = true
+        result[#result + 1] = name
+      end
+    else
+      targets = targets + 1
+      target_name = name
     end
   end
+
+  const finish = function()
+    flush()
+    if targets ~= 0 and not prerequisites then bad("depfile rule has no target separator") end
+    if prerequisites then
+      if phony and rules > 0 then
+        if targets ~= 1 or has_input then bad("invalid phony dependency rule") end
+        const count = observed[target_name] or 0
+        if count == 0 then bad("phony dependency is absent from the primary rule: " .. target_name) end
+        observed[target_name] = count - 1
+        remaining = remaining - 1
+        if seen[target_name] then
+          if not duplicate then duplicate = target_name end
+        else
+          seen[target_name] = true
+          result[#result + 1] = target_name
+        end
+      end
+      rules = rules + 1
+    end
+    prerequisites, targets, has_input = false, 0, false
+  end
+
+  const n = #text
+  local i = 1
   while i <= n do
-    const b = strings.byte(bytes, i)
+    const b = strings.byte(text, i)
+    const nb = i < n and strings.byte(text, i + 1) or 0
     if b == 92 then
-      if i < n and strings.byte(bytes, i + 1) == 10 then
+      if nb == 10 then
         flush()
         i = i + 2
-      elseif i + 1 < n and strings.byte(bytes, i + 1) == 13 and strings.byte(bytes, i + 2) == 10 then
+      elseif nb == 13 and i + 2 <= n and strings.byte(text, i + 2) == 10 then
         flush()
         i = i + 3
-      elseif i < n and (strings.byte(bytes, i + 1) == 32 or strings.byte(bytes, i + 1) == 35 or
-                        strings.byte(bytes, i + 1) == 92) then
-        token_buf:write(strings.sub(bytes, i + 1, i + 1))
-        in_token = true
+      elseif nb == 32 or nb == 9 or nb == 35 or nb == 58 or nb == 92 then
+        push_byte(strings.sub(text, i + 1, i + 1), nb)
         i = i + 2
+      elseif i == n then
+        bad("depfile ends in an escape")
       else
-        token_buf:write("\\")
-        in_token = true
+        push_byte("\\", 92)
         i = i + 1
       end
-    elseif b == 32 or b == 9 or b == 10 or b == 13 then
+    elseif b == 36 then
+      if nb ~= 36 then bad("depfile contains a Make variable") end
+      push_byte("$", 36)
+      i = i + 2
+    elseif b == 35 then
+      while i <= n and strings.byte(text, i) ~= 10 do i = i + 1 end
+    elseif b == 10 or b == 13 then
+      finish()
+      if b == 13 and nb == 10 then i = i + 2 else i = i + 1 end
+    elseif b == 32 or b == 9 then
       flush()
       i = i + 1
-    elseif b == 36 and i < n and strings.byte(bytes, i + 1) == 36 then
-      token_buf:write("$")
-      in_token = true
-      i = i + 2
+    elseif b == 58 then
+      const drive = token_len == 1 and is_drive_letter(token_first) and (nb == 47 or nb == 92)
+      if drive then
+        push_byte(":", 58)
+      elseif not prerequisites then
+        flush()
+        if targets == 0 then bad("depfile rule has no target") end
+        prerequisites = true
+      else
+        bad("depfile contains an unescaped prerequisite colon")
+      end
+      i = i + 1
     else
-      token_buf:write(strings.sub(bytes, i, i))
-      in_token = true
+      push_byte(strings.sub(text, i, i), b)
       i = i + 1
     end
   end
-  flush()
-  if #deps == 0 then
-    raise Stop.failed({issue(diagnostic.Stage.link(), filename, "Depfile", "empty C dependency file")})
+  finish()
+  if rules == 0 then bad("depfile contains no rules") end
+  if phony and remaining ~= 1 then bad("incomplete phony dependency inventory") end
+  if duplicate then
+    if exact_main then
+      for spelling, left in iteration.pairs(observed) do
+        if left == 1 and strings.find(spelling, "\\") ~= nil then return result as const {string} end
+      end
+    end
+    bad("ambiguous dependency spelling: " .. duplicate)
   end
-  return deps as const {string}
+  if #result == 0 then bad("empty C dependency file") end
+  return result as const {string}
+end
+
+local function render_depfile(rule_target: string, inputs: const {string}): string
+  const out = strings.writer()
+  defer out:close()
+  out:write(rule_target .. ":")
+  for i = 1, #inputs do
+    const name = inputs[i]
+    if strings.find(name, "\r") ~= nil or strings.find(name, "\n") ~= nil or strings.find(name, "\0") ~= nil then
+      fail("Depfile", "dependency path cannot be written to a depfile")
+    end
+    out:write(" ")
+    for j = 1, #name do
+      const b = strings.byte(name, j)
+      if b == 36 then out:write("$$")
+      elseif b == 92 or b == 32 or b == 9 or b == 35 or b == 58 then out:write("\\" .. strings.sub(name, j, j))
+      else out:write(strings.sub(name, j, j)) end
+    end
+  end
+  out:write("\n")
+  return out:drain()
+end
+
+local function resolve_tool_path(files: resolver.Files, program: string): string?
+  if strings.find(program, "/") ~= nil or strings.find(program, "\\") ~= nil then
+    case files:inspect(program)
+    when cancelled() then raise Stop.cancelled()
+    when ok(entry) then
+      case entry when file(real) then return real end
+    end
+    return nil
+  end
+  const search? = os.getenv("PATH")
+  if not search or #search == 0 then return nil end
+  const sep = path.separator == "\\" and ";" or ":"
+  for dir in strings.split(search, sep) do
+    if #dir > 0 then
+      case files:inspect(path.join(dir, program))
+      when cancelled() then raise Stop.cancelled()
+      when ok(entry) then
+        case entry when file(real) then return real end
+      end
+    end
+  end
+  return nil
+end
+
+local function probe_tool_version(program: string, cancel: diagnostic.Cancel): string?
+  checkpoint(cancel)
+  const child = os.spawn(program, {"--version"})
+  defer do if child:is_running() then child:kill("kill"); child:wait() end end
+  child.stdin:close()
+  const stdout, stderr = child.stdout, child.stderr
+  defer stdout:close()
+  defer stderr:close()
+  const drain_err = async.run<|nil, nil|>(function(): nil
+    for _ in stderr:read do end
+    return nil
+  end)
+  defer do
+    drain_err:cancel()
+    drain_task(drain_err)
+  end
+  const out = strings.writer()
+  defer out:close()
+  local size = 0
+  for chunk in stdout:read do
+    if cancel:cancelled() then return nil end
+    size = size + #chunk
+    if size > 4096 then
+      if child:is_running() then child:kill("kill") end
+      return nil
+    end
+    out:write(chunk)
+  end
+  drain_task(drain_err)
+  const status = child:wait()
+  if status.code ~= 0 or status.signal_number ~= 0 then return nil end
+  return out:drain()
+catch
+  if not (error is async.OperationError) then raise end
+  return nil
+end
+
+local function tool_identity(files: resolver.Files, program: string, cancel: diagnostic.Cancel): string?
+  const resolved? = resolve_tool_path(files, program)
+  if not resolved then return nil end
+  const bytes? = try_read(files, resolved, file_limit)
+  if not bytes then return nil end
+  const version? = probe_tool_version(program, cancel)
+  if not version then return nil end
+  const hash = sha256.Context()
+  token(hash, "titan.native.c.tool.1")
+  token(hash, resolved)
+  token(hash, sha256.digest(bytes))
+  token(hash, version)
+  return hash:finish()
 end
 
 local function c_compile_args(pack: target.TargetPack, chain: target.Toolchain,
@@ -128,14 +326,10 @@ local function c_compile_args(pack: target.TargetPack, chain: target.Toolchain,
   return args as const {string}
 end
 
-local record DepDigest
-  const path: string
-  const digest: string
-end
-
 local function Transaction:compile_c_one(files: resolver.Files, native_dir: string, source_arg: string,
-                                         canonical: string, prefix: const {string}, incremental: boolean,
-                                         omit_records: boolean, cancel: diagnostic.Cancel): CompiledC
+                                         canonical: string, prefix: const {string}, tool_id: string?,
+                                         incremental: boolean, omit_records: boolean,
+                                         cancel: diagnostic.Cancel): CompiledC
   checkpoint(cancel)
   const host, pack = self.host, self.host.pack
   const stem_hash = sha256.Context()
@@ -149,11 +343,15 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
   const authored = take(files:read(canonical, file_limit))
   const authored_digest = sha256.digest(authored)
 
+  local exact_main: string?
+  if path.separator == "/" and strings.find(source_arg, "\\") ~= nil then exact_main = source_arg end
+
   const pre_args: {string} = {}
   append_args(pre_args, prefix)
   pre_args[#pre_args + 1] = "-E"
   pre_args[#pre_args + 1] = "-P"
   pre_args[#pre_args + 1] = "-MD"
+  if exact_main then pre_args[#pre_args + 1] = "-MP" end
   pre_args[#pre_args + 1] = "-MF"
   pre_args[#pre_args + 1] = pre_d
   pre_args[#pre_args + 1] = "-MT"
@@ -165,7 +363,7 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
 
   const dep_bytes = take(files:read(pre_d, file_limit))
   const pre_bytes = take(files:read(pre_i, file_limit))
-  const raw_deps = parse_depfile(dep_bytes, source_arg)
+  const raw_deps = parse_depfile(dep_bytes, source_arg, exact_main)
   const seen_dep: {string: boolean} = {[canonical] = true}
   const deps: {DepDigest} = {DepDigest(canonical, authored_digest)}
   for i = 1, #raw_deps do
@@ -180,36 +378,50 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
     else raise Stop.failed({issue(diagnostic.Stage.link(), raw_deps[i], "Depfile", "missing C dependency: " .. raw_deps[i])}) end
   end
 
-  const input_hash = sha256.Context()
-  token(input_hash, "titan.native.c.input.1")
-  token(input_hash, pack.build_key)
-  strings_key(input_hash, prefix)
-  token(input_hash, canonical)
-  token(input_hash, authored_digest)
-  token(input_hash, sha256.digest(pre_bytes))
-  count(input_hash, #deps)
-  for i = 1, #deps do token(input_hash, deps[i].path); token(input_hash, deps[i].digest) end
-  const input_digest = input_hash:finish()
+  -- Protect every source and preprocessed header against all staged outputs
+  -- and register them for final pre-publish revalidation (hits and misses).
+  for i = 1, #deps do
+    self:protect_path(deps[i].path)
+    self:track_c_dep(deps[i])
+  end
 
-  if incremental then
-    case take(files:inspect(final_cert))
-    when file(cert_path) then
-      const cert_data = take(files:read(cert_path, native_cert_bytes + 1))
-      if #cert_data == native_cert_bytes and strings.sub(cert_data, 1, 4) == native_cert_magic and
-         strings.sub(cert_data, 5, 36) == input_digest then
-        const expected_obj = strings.sub(cert_data, 37, 68)
-        case take(files:inspect(final_obj))
-        when file(obj_path) then
-          const obj_data = take(files:read(obj_path, file_limit))
-          if sha256.digest(obj_data) == expected_obj then
-            return CompiledC(final_obj, final_obj, expected_obj, true)
-          end
+  const dep_output = exact_main and render_depfile("titan-native", raw_deps) or dep_bytes
+  const cacheable = tool_id ~= nil
+  local input_digest = ""
+  if tool_id then
+    const input_hash = sha256.Context()
+    token(input_hash, "titan.native.c.input.2")
+    token(input_hash, pack.build_key)
+    token(input_hash, tool_id)
+    strings_key(input_hash, prefix)
+    token(input_hash, canonical)
+    token(input_hash, authored_digest)
+    token(input_hash, sha256.digest(pre_bytes))
+    count(input_hash, #deps)
+    for i = 1, #deps do token(input_hash, deps[i].path); token(input_hash, deps[i].digest) end
+    input_digest = input_hash:finish()
+  end
+
+  if incremental and cacheable then
+    const cert_data? = try_read(files, final_cert, native_cert_bytes)
+    if cert_data and #cert_data == native_cert_bytes and strings.sub(cert_data, 1, 4) == native_cert_magic and
+       strings.sub(cert_data, 5, 36) == input_digest then
+      const expected_obj = strings.sub(cert_data, 37, 68)
+      const obj_data? = try_read(files, final_obj, file_limit)
+      const disk_dep? = try_read(files, final_dep, file_limit)
+      if obj_data and disk_dep and disk_dep == dep_output and sha256.digest(obj_data) == expected_obj then
+        const obj_check: {backend.ObjectFile} = {backend.ObjectFile(path.basename(final_obj), obj_data)}
+        case objects.check_provider(obj_check as const {backend.ObjectFile}, pack.spec,
+                                    metadata.reader(), cancel, objects.ProviderPolicy.support())
+        when cancelled() then raise Stop.cancelled()
+        when ok() then return CompiledC(final_obj, final_obj, expected_obj, true)
         end
       end
     end
   end
 
-  const staged = path.join(tmp, "out.o")
+  -- Stage with the final <sha256>.o basename so cold and warm archives match.
+  const staged = path.join(tmp, path.basename(final_obj))
   const cc_args: {string} = {}
   append_args(cc_args, prefix)
   cc_args[#cc_args + 1] = "-c"
@@ -218,7 +430,7 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
   cc_args[#cc_args + 1] = staged
   execute(host.tools.clang, cc_args, cancel)
 
-  -- Re-check source and every preprocessed header to reject mid-compile edits.
+  -- Re-check source and every preprocessed header immediately as well as at publish.
   for i = 1, #deps do
     checkpoint(cancel)
     const entry = deps[i]
@@ -234,10 +446,10 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
   const obj_digest = sha256.digest(obj_bytes)
 
   fs.write_file(self:reserve(final_obj), obj_bytes)
-  if not omit_records then
+  if cacheable and not omit_records then
     fs.write_file(self:reserve(final_cert), native_cert_magic .. input_digest .. obj_digest .. "\0\0\0\0")
   end
-  fs.write_file(self:reserve(final_dep), dep_bytes)
+  fs.write_file(self:reserve(final_dep), dep_output)
   return CompiledC(final_obj, staged, obj_digest, false)
 end
 
@@ -250,6 +462,7 @@ function Transaction:compile_c(sources: const {string}, config: checker.ForeignC
     const native_dir = path.join(self.root, ".native")
     directory(native_dir)
     const prefix = c_compile_args(self.host.pack, self.host.tools, config)
+    const tool_id? = tool_identity(files, self.host.tools.clang, cancel)
     const by_canonical: {string: CompiledC} = {}
     const results: {CompiledC} = {}
     for i = 1, #sources do
@@ -263,7 +476,8 @@ function Transaction:compile_c(sources: const {string}, config: checker.ForeignC
         const existing? = by_canonical[canonical]
         if existing then results[i] = existing
         else
-          const built = self:compile_c_one(files, native_dir, named, canonical, prefix, incremental, omit_records, cancel)
+          const built = self:compile_c_one(files, native_dir, named, canonical, prefix, tool_id,
+                                           incremental, omit_records, cancel)
           by_canonical[canonical] = built
           results[i] = built
         end

@@ -49,6 +49,8 @@ local function Job:read_support(filename: string): Support
   end
   const inputs = members as const {backend.ObjectFile}
   take(objects.check_provider(inputs, pack.spec, self.reader, self.cancel, objects.ProviderPolicy.support()))
+  take(self.stage:protect(filename))
+  for i = 1, #inputs do take(self.stage:protect(path.join(directory, inputs[i].name))) end
   return Support(filename, bytes, inputs)
 end
 
@@ -98,6 +100,7 @@ local function Job:read_extra_objects(paths: const {string}): ExtraObjects
         digest = sha256.digest(bytes)
         digests[canonical] = digest
         entries[#entries + 1] = backend.ObjectFile(canonical, bytes)
+        take(self.stage:protect(canonical))
       end
       ordered[i] = canonical
       if self.link and digest then

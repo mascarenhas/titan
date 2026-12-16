@@ -3,6 +3,7 @@
 -- output lock and staging area, even on cancellation or a rejected input.
 local async = import "async"
 local fs = import "fs"
+local iteration = import "iteration"
 local path = import "path"
 local strings = import "string"
 local abi = import "titan-compiler.abi"
@@ -87,6 +88,7 @@ interface Tools
 end
 
 interface Stage
+  function protect(filename: string): diagnostic.Result<|boolean|>
   function object(view: types.InterfaceSnapshot, files: backend.ObjectSet, link_files: backend.ObjectSet?, reused: boolean): diagnostic.Result<|string|>
   function launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
   function compile_c(sources: const {string}, config: checker.ForeignConfig?, incremental: boolean,
@@ -95,7 +97,8 @@ interface Stage
                 image_key: string?, exported: const {types.LinkInput},
                 support: (const {backend.ObjectFile})?,
                 native_links: (const {LinkArg})?,
-                test_image: boolean?): diagnostic.Result<|const {string}|>
+                test_image: boolean?,
+                providers: (const {string})?): diagnostic.Result<|const {string}|>
   function publish(cancel: diagnostic.Cancel): diagnostic.Result<|const {string}|>
   function close()
 end
@@ -390,7 +393,7 @@ local function Job:finish(): Report
     if extra then
       for i = 1, #extra.paths do self.inputs[#self.inputs + 1] = extra.paths[i] end
     end
-    self:external_inputs()
+    const provider_archives = self:external_inputs()
     local key: string?
     if self.entry then
       const modules = self.modules as const {backend.Module}
@@ -401,7 +404,7 @@ local function Job:finish(): Report
     end
     take(self.stage:link(self:product(), self.roots, self.inputs as const {string}, self.cancel, key,
                          self:exported_inputs(), support and support.members, self.request.native_links,
-                         self.request.test_build))
+                         self.request.test_build, provider_archives))
   end
   checkpoint(self.cancel)
   self:revalidate()

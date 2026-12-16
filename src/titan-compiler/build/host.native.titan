@@ -122,34 +122,26 @@ local function native_link_flags(args: {string}, items: const {LinkArg})
   end
 end
 
--- ELF requires archive extraction to revisit selected providers after the
--- runtime introduces new references. Darwin performs that rescan itself.
-local function split_archive_inputs(inputs: const {string}, args: {string}): const {string}
-  const archives: {string} = {}
-  for i = 1, #inputs do
-    if path.extension(inputs[i]) == ".a" then archives[#archives + 1] = inputs[i]
-    else args[#args + 1] = inputs[i] end
-  end
-  return archives as const {string}
-end
-
-local function Transaction:program_inputs(inputs: const {string}, args: {string})
+-- Keep ordered invocation inputs (modules, --c-source, -X payloads, launcher)
+-- in exact CLI order before provider archive rescans. ELF rescans only the
+-- selected Titan provider archives around pack.runtime[1].
+local function Transaction:program_inputs(inputs: const {string}, providers: const {string}, args: {string})
   const pack = self.host.pack
-  case pack.spec.object_format
-  when elf() then
-    const archives = split_archive_inputs(inputs, args)
-    if #archives > 0 then
+  append_args(args, inputs)
+  if #providers > 0 then
+    case pack.spec.object_format
+    when elf() then
       args[#args + 1] = "-Wl,--start-group"
-      append_args(args, archives)
+      append_args(args, providers)
       args[#args + 1] = "-Wl,--end-group"
       args[#args + 1] = "-Wl,--start-group"
       self:pack_assets(args, pack.runtime, 1, 1)
-      append_args(args, archives)
+      append_args(args, providers)
       args[#args + 1] = "-Wl,--end-group"
       self:pack_assets(args, pack.runtime, 2)
       return
-    end
-  else append_args(args, inputs) end
+    else append_args(args, providers) end
+  end
   self:pack_assets(args, pack.runtime)
 end
 
@@ -193,7 +185,7 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     const args = {inputs[1], "-o", output}
     append_args(args, optimizer_flags(pack.spec.profile, preserve_frames))
     execute(host.optimizer, args, cancel)
-  when program(exported, extra) then
+  when program(exported, extra, providers) then
     const args = {"-target", pack.spec.triple, "-o", output}
     if #pack.sysroot > 0 then args[#args + 1] = "--sysroot=" .. pack.sysroot end
     -- wasi-sdk's clang selects its matching wasm-ld; --ld-path is a native
@@ -203,7 +195,7 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     else if #host.tools.linker > 0 then args[#args + 1] = "--ld-path=" .. host.tools.linker end end
     append_args(args, program_flags(pack.spec.object_format))
     self:pack_assets(args, pack.startup)
-    self:program_inputs(inputs, args)
+    self:program_inputs(inputs, providers, args)
     link_flags(args, exported)
     native_link_flags(args, extra)
     append_args(args, pack.link_inputs)

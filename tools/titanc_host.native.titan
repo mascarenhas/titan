@@ -34,6 +34,16 @@ function default_system_includes(files: resolver.Files): (const {string})?
   return found as const {string}
 end
 
+local function drain_task(task: async.Task<|nil, nil|>)
+  if task:status():has_finished() then return end
+  local remove: (function (): ())?
+  defer do if remove then remove() end end
+  async.await_cleanup<|nil, nil|>(function (resolve, _, _)
+    remove = task:add_terminal_listener(function (_: async.TaskStatus<|nil, nil|>) resolve(nil) end)
+    if task:status():has_finished() then resolve(nil) end
+  end)
+end
+
 local function probe_resource_dir(program: string): string
   const child = os.spawn(program, {"-print-resource-dir"})
   defer do if child:is_running() then child:kill("kill"); child:wait() end end
@@ -41,15 +51,26 @@ local function probe_resource_dir(program: string): string
   const stdout, stderr = child.stdout, child.stderr
   defer stdout:close()
   defer stderr:close()
+  const drain_err = async.run<|nil, nil|>(function(): nil
+    for _ in stderr:read do end
+    return nil
+  end)
+  defer do
+    drain_err:cancel()
+    drain_task(drain_err)
+  end
   const out = strings.writer()
   defer out:close()
   local size = 0
   for chunk in stdout:read do
     size = size + #chunk
-    if size > 4096 then return "" end
+    if size > 4096 then
+      if child:is_running() then child:kill("kill") end
+      return ""
+    end
     out:write(chunk)
   end
-  for _ in stderr:read do end
+  drain_task(drain_err)
   const status = child:wait()
   if status.code ~= 0 or status.signal_number ~= 0 then return "" end
   local dir = out:drain()

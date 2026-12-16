@@ -49,6 +49,10 @@ end
 
 local record MockStage end
 
+function MockStage:protect(_: string): diagnostic.Result<|boolean|>
+  return diagnostic.Result.ok(true)
+end
+
 function MockStage:object(_: types.InterfaceSnapshot, files: backend.ObjectSet,
                           _: backend.ObjectSet?, _: boolean): diagnostic.Result<|string|>
   return diagnostic.Result.ok(files.primary.name)
@@ -70,7 +74,8 @@ end
 
 function MockStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
                         _: string?, _: const {types.LinkInput}, _: (const {backend.ObjectFile})?,
-                        _: (const {build.LinkArg})?, _: boolean?): diagnostic.Result<|const {string}|>
+                        _: (const {build.LinkArg})?, _: boolean?,
+                        _: (const {string})?): diagnostic.Result<|const {string}|>
   return diagnostic.Result.ok({})
 end
 
@@ -219,6 +224,10 @@ local record GuardedStage
   leaked_at_close: integer
 end
 
+function GuardedStage:protect(_: string): diagnostic.Result<|boolean|>
+  return diagnostic.Result.ok(true)
+end
+
 function GuardedStage:object(_: types.InterfaceSnapshot, files: backend.ObjectSet,
                              _: backend.ObjectSet?, _: boolean): diagnostic.Result<|string|>
   return diagnostic.Result.ok(files.primary.name)
@@ -235,7 +244,8 @@ end
 
 function GuardedStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
                            _: string?, _: const {types.LinkInput}, _: (const {backend.ObjectFile})?,
-                           _: (const {build.LinkArg})?, _: boolean?): diagnostic.Result<|const {string}|>
+                           _: (const {build.LinkArg})?, _: boolean?,
+                           _: (const {string})?): diagnostic.Result<|const {string}|>
   return diagnostic.Result.ok({})
 end
 

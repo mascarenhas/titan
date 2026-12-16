@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 const limit = 512 * 1024 * 1024;
 const sha = data => createHash('sha256').update(data).digest();
@@ -150,8 +150,9 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = proc
         const target = browser ? ['-target', 'wasm32-unknown-wasip1', `--sysroot=${pack.sysroot}`, ...wasmFlags]
           : ['-target', 'x86_64-unknown-linux-gnu', '-fuse-ld=lld', '-Wl,--gc-sections',
             '-Wl,--export-dynamic-symbol=lua_*', '-Wl,--export-dynamic-symbol=luaL_*'];
-        const archives = browser ? [] : inputs.filter(path => path.endsWith('.a'));
-        const payload = archives.length ? [...inputs.filter(path => !path.endsWith('.a')),
+        const isProvider = file => file.endsWith('.a') && !basename(file).startsWith('0-');
+        const archives = browser ? [] : inputs.filter(isProvider);
+        const payload = archives.length ? [...inputs.filter(file => !isProvider(file)),
           '-Wl,--start-group', ...archives, '-Wl,--end-group',
           '-Wl,--start-group', pack.runtime[0], ...archives, '-Wl,--end-group', ...pack.runtime.slice(1)]
           : [...inputs, ...pack.runtime];

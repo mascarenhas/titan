@@ -93,6 +93,10 @@ local function Job:plan()
     self.modules[i] = backend.Module(name, shared)
   end
   const paths: {string: string} = {}
+  for i = 1, #self.graph.bindings do
+    const provider? = self.graph.bindings[i].provider
+    if provider then take(self.stage:protect(provider.canonical_path)) end
+  end
   for i = 1, #self.graph.ordered do
     const item = self.graph.ordered[i]
     const stem, name = item.unit.output_stem, item.checked.name
@@ -101,6 +105,13 @@ local function Job:plan()
     end
     if paths[stem] then fail("OutputCollision", "modules '" .. paths[stem] .. "' and '" .. name .. "' have the same output") end
     paths[stem], self.by_name[name] = name, item
+    if not (self.request.test_build and name == test_runner_module) then
+      for j = 1, #item.tree.files do take(self.stage:protect(item.tree.files[j].file.canonical_path)) end
+      for j = 1, #item.checked.observations do
+        const resolved? = item.checked.observations[j].resolved
+        if resolved then take(self.stage:protect(resolved)) end
+      end
+    end
   end
   if self.request.test_build then
     case self.request.product
@@ -233,17 +244,19 @@ local function native_link_label(items: const {LinkArg}): string
   return "--ldflag"
 end
 
-local function Job:external_inputs()
+local function Job:external_inputs(): const {string}
   const included: {string: boolean} = {}
+  const archives: {string} = {}
   for i = 1, #self.graph.bindings do
     const provider? = self.graph.bindings[i].provider
     if provider and not included[provider.canonical_path] then
       included[provider.canonical_path] = true
       -- Dynamic rows are resolved at runtime. Libraries never republish an
       -- external provider's objects, even for archive-only browser builds.
-      if self.entry and not provider.shared then self.inputs[#self.inputs + 1] = provider.canonical_path end
+      if self.entry and not provider.shared then archives[#archives + 1] = provider.canonical_path end
       token(self.link_key, provider.relative_path)
       token(self.link_key, provider.digest)
     end
   end
+  return archives as const {string}
 end

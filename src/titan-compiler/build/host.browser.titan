@@ -51,23 +51,9 @@ function Transaction:compile_c(sources: const {string}, _: checker.ForeignConfig
 end
 
 local function Transaction:execute(command: Command, inputs: const {string}, output: string, cancel: diagnostic.Cancel)
-  const out = strings.writer()
-  defer out:close()
-  out:write(strings.pack("<c4Bc32I4", "TLK\2", code(command), self.host.pack.build_key, #inputs))
-  local remaining = file_limit
-  const files = resolver.filesystem()
-  const seen_names: {string: boolean} = {}
-  for i = 1, #inputs do
-    checkpoint(cancel)
-    const base = path.basename(inputs[i])
-    if seen_names[base] then fail("LinkProtocol", "duplicate link input basename in browser compiler host: " .. base) end
-    seen_names[base] = true
-    const bytes = take(files:read(inputs[i], remaining))
-    remaining = remaining - #bytes
-    out:write(strings.pack("<s4I4", base, #bytes))
-    out:write(bytes)
-  end
   local exports: const {types.LinkInput} = {}
+  local providers: const {string} = {}
+  local is_program = false
   case command
   when shared(items, extra) then
     if #extra > 0 then
@@ -76,19 +62,45 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
       fail("LinkInputs", names .. verb .. "not supported in the browser compiler host")
     end
     exports = items
-  when program(items, extra) then
+  when program(items, extra, external) then
     if #extra > 0 then
       const names = native_link_label(extra)
       const verb = names == "--ldflag" and " is " or " are "
       fail("LinkInputs", names .. verb .. "not supported in the browser compiler host")
     end
-    exports = items
+    exports, providers, is_program = items, external, true
   when optimize(preserve_frames) then
     if preserve_frames then
       case self.host.pack.spec.profile
       when production() then fail("LinkProtocol", "production browser test images require the native compiler host")
       end
     end
+  end
+  const out = strings.writer()
+  defer out:close()
+  out:write(strings.pack("<c4Bc32I4", "TLK\2", code(command), self.host.pack.build_key, #inputs + #providers))
+  local remaining = file_limit
+  const files = resolver.filesystem()
+  const seen_names: {string: boolean} = {}
+  const emit_input = function(filename: string, base: string)
+    if seen_names[base] then fail("LinkProtocol", "duplicate link input basename in browser compiler host: " .. base) end
+    seen_names[base] = true
+    const bytes = take(files:read(filename, remaining))
+    remaining = remaining - #bytes
+    out:write(strings.pack("<s4I4", base, #bytes))
+    out:write(bytes)
+  end
+  for i = 1, #inputs do
+    checkpoint(cancel)
+    local base = path.basename(inputs[i])
+    -- Prefix ordered invocation-local -X .a inputs with a digit so TLK2 keeps
+    -- them in exact order instead of moving them into provider archive rescans.
+    if is_program and path.extension(base) == ".a" then base = "0-" .. i .. "-" .. base end
+    emit_input(inputs[i], base)
+  end
+  for i = 1, #providers do
+    checkpoint(cancel)
+    emit_input(providers[i], path.basename(providers[i]))
   end
   out:write(strings.pack("<I4", #exports))
   for i = 1, #exports do
