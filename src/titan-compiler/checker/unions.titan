@@ -19,8 +19,9 @@ local function State:variant(owner: types.Owner, result: types.Type, variant: sy
     const ty? = self:resolve(part.annotation)
     if ty then
       if exported then self:public_type(part.annotation.span, ty) end
-      inputs[i], names[i] = ty, label
-      parts[i] = types.Field(label, ty, false, i - 1)
+      const pos = #parts + 1
+      inputs[pos], names[pos] = ty, label
+      parts[pos] = types.Field(label, ty, false, i - 1)
     end
   end
   if #self.issues ~= before or #parts ~= #variant.parts then return nil end
@@ -64,7 +65,8 @@ local function State:union_signature(decl: syntax.Decl, order: integer, name: sy
       else self:problem(at, "DuplicateMember", "redeclaration of union function '" .. key .. "'") end
     end
     seen[item.name.text] = true
-    members[i] = self:variant(owner, result, item, tag, scheme, not decl.is_local and not item.is_local)
+    const variant? = self:variant(owner, result, item, tag, scheme, not decl.is_local and not item.is_local)
+    if variant then members[#members + 1] = variant end
   end
   if #self.issues ~= before or #members ~= #variants then return end
   const item = types.Export.union_type(owner, members as const {types.Variant}, #members, scheme)
@@ -220,11 +222,11 @@ local function Frame:dispatch(subject: Expression, shape: types.Export, owner: t
   const complete = matched == total
   -- Always check and retain a written else. Demand the inventory only when
   -- relying on exhaustive coverage changes termination or definite assignment.
-  if complete then
-    if exits:stronger_than(unmatched) then self.state:closed_union(owner, total) end
-  else exits:add(unmatched) end
+  const closed = complete and exits:stronger_than(unmatched)
+  if closed then self.state:closed_union(owner, total) end
+  if not complete then exits:add(unmatched) end
   exits:apply(self)
-  return StatementKind.case_of(subject, arms as const {CaseArm}, alternate, complete)
+  return StatementKind.case_of(subject, arms as const {CaseArm}, alternate, complete, closed)
 end
 
 local function Frame:case_of(input: syntax.Expr, arms: const {syntax.CaseArm}, otherwise: syntax.Block?): StatementKind?

@@ -1,0 +1,173 @@
+-- Only a tag authenticated by the destination pack is a scope builtin.
+local function scope_builtin(ty: cmodel.CType): cmodel.Builtin?
+  case cmodel.normalized(ty) when tag(_, _, _, builtin) then return builtin end
+  return nil
+end
+
+local function scope_storage(ty: cmodel.CType): boolean
+  const role? = scope_builtin(ty)
+  if role then case role when scope_storage() then return true end end
+  return false
+end
+
+local function scope_token(ty: types.Type): boolean
+  case ty when foreign(raw) then
+    const role? = scope_builtin(raw)
+    if role then case role when scope_token() then return true end end
+  end
+  return false
+end
+
+local function State:copied_scope(expr: Expression, ty: types.Type, context: string): boolean
+  case ty when foreign(raw) then
+    if scope_storage(raw) then
+      case expr.kind when allocate_c() then return false end
+      self:problem(expr.span, "ScopeCopy", "a 'titan_scope' is storage for one publication and cannot be copied in " ..
+                   context .. "; use it in place, or pass its '.token'")
+      return true
+    end
+  end
+  return false
+end
+
+local function mutable_scope(ty: cmodel.CType): boolean
+  const base, immutable = cmodel.normalized(ty)
+  return not immutable and scope_storage(base)
+end
+
+local function published_storage(place: PlacePlan, ty: types.Type): boolean
+  case place
+  when binding(binding) then if binding.is_const then return false end
+  when field(_, field) then if field.is_const then return false end
+  else return false
+  end
+  case ty
+  when foreign(raw) then
+    if mutable_scope(raw) then return true end
+    case place when field(_, field) then
+      case field.ty when foreign(embedded) then return mutable_scope(embedded) end
+    end
+  when owned(storage) then
+    case cmodel.normalized(storage) when pointer(raw) then return mutable_scope(raw) end
+  end
+  return false
+end
+
+local function Frame:publish(span: source.Span, written: syntax.Expr, body: syntax.Block): StatementKind?
+  const storage? = self:expression(written, 1)
+  local place: PlacePlan?
+  if storage then
+    case storage.kind when read(target) then
+      if published_storage(target, storage.ty:required()) then place = target end
+    end
+    if not place then self.state:problem(span, "PublishStorage", "'in' needs a mutable 'titan_scope' local or record field, found " ..
+                                          storage.ty:display()) end
+  end
+  if place then
+    -- Retraction and refusal require the token layout even when no authored
+    -- expression reads storage.token (e.g. a field reached through a provider).
+    self.state:runtime_header("titan/scope.h", written.span)
+    self.state:runtime_type("titan_scope_token", written.span)
+  end
+  const inner = self:fork()
+  const checked = inner:block(body)
+  self:follow(inner)
+  if place then return StatementKind.publish(place, checked) end
+  return nil
+end
+
+-- Captures are the enclosing raw frame's objects, never boxes or copies.
+local record Adoption
+  const locals: {Binding:boolean}
+  const seen: {Binding:boolean}
+  const captures: {Binding}
+end
+
+local function Frame:adopt_capture(binding: Binding, span: source.Span)
+  if self.lambda then
+    self.state:problem(span, "AdoptCapture", "a closure cannot capture '" .. binding.name ..
+        "', a C local of the enclosing foreign function; copy it to a local of the 'in' block first")
+    return
+  end
+  const scope = self.adoption
+  if not scope.seen[binding] then
+    scope.seen[binding] = true
+    scope.captures[#scope.captures + 1] = binding
+  end
+end
+
+local function storage_root(place: PlacePlan): Binding?
+  local receiver: Expression?
+  case place
+  when binding(binding) then return binding
+  when c_index(base) then receiver = base
+  when c_field(base) then receiver = base
+  end
+  if receiver then case receiver.kind when read(target) then return storage_root(target) end end
+  return nil
+end
+
+-- An explicitly written cast is an assertion of lifetime, not an implicit
+-- escape. Only raw-frame sinks and returns can outlive this callback frame.
+local function Frame:adopt_escape(written: syntax.Expr, expr: Expression, target: types.Type, sink: PlacePlan?)
+  const scope? = self.adoption
+  if not scope or self.lambda then return end
+  if sink then
+    const root? = storage_root(sink)
+    if not root or not scope.locals[root] then return end
+  end
+  while true do
+    case written.kind
+    when group(inner) then written = inner
+    when cast() then return
+    else break end
+  end
+  const pointer? = borrow_target(target)
+  if not pointer then return end
+  local escapes = borrowable(expr.ty:required(), pointer, false)
+  local name = "expression"
+  case expr.kind
+  when read(place) then
+    const binding? = storage_root(place)
+    if binding then
+      name = binding.name
+      if not scope.locals[binding] and self.state:c_address(expr, pointer) then escapes = true end
+      case expr.ty when foreign(raw) then
+        case cmodel.normalized(raw) when array() then escapes = not scope.locals[binding] end
+      end
+    end
+  when address(binding) then escapes = not scope.locals[binding]; name = binding.name
+  end
+  if escapes then
+    self.state:problem(written.span, "AdoptEscape", "'" .. name .. "' is kept alive only inside the 'in' block and cannot be stored in " ..
+                       "or returned to the foreign function; write a cast if the storage outlives the block")
+  end
+end
+
+local function Frame:adopt(token: syntax.Expr, body: syntax.Block, keyword: source.Span, handler: syntax.Block,
+                           otherwise: syntax.Block?): StatementKind?
+  const raw = self.raw
+  raw.needs_owner = true
+  const value? = self:expression(token, 1)
+  if value and not scope_token(value.ty) then
+    self.state:problem(token.span, "AdoptToken", "'in' inside a foreign function needs a 'titan_scope_token', found " ..
+                       value.ty:display())
+  end
+  const env = Adoption(raw.locals, {}, {})
+  const frame = Frame {state = self.state, current = scope(self.current), pending = {}, dead = self.dead,
+      results = self.results, root = false, const_initializer = false, catching = false, in_cleanup = false, adoption = env}
+  const normal = frame:fork()
+  const checked = normal:block(body)
+  const rescue = frame:fork {enter_catch = true}
+  const error = rescue:recovery_binding(keyword, "error", value_type)
+  const trace = rescue:recovery_binding(keyword, "traceback", string_type)
+  const recover = Handler(error, trace, rescue:block(handler))
+  local refused: Block?
+  if otherwise then
+    const child = self:fork()
+    refused = child:block(otherwise)
+    if normal.dead and rescue.dead and child.dead then self.dead = true end
+  end
+  if not value then return nil end
+  return StatementKind.adopt(value, checked, recover, refused, env.captures as const {Binding})
+end

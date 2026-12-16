@@ -4,6 +4,7 @@ local diagnostic = import "titan-compiler.diagnostic"
 local syntax = import "titan-compiler.syntax"
 
 local const grammar: peg.Pattern?
+local const comment_scanner: peg.Pattern?
 
 --- Parse one revision. The worker reuses the grammar, never the source or lists.
 function parse(file: source.SourceFile): (syntax.FileSyntax?, diagnostic.Diagnostic?)
@@ -27,7 +28,8 @@ function parse_request(file: source.SourceFile, cancel: diagnostic.Cancel): diag
 end
 
 do
-  const defs = terminals()
+  const defs, scanner = terminals()
+  comment_scanner = scanner
   const actions = {
     peg.define("binary", binary_operators()), peg.define("unary", unary_operators()),
     peg.define("nil_literal", peg.constant(syntax.Literal.nil_value())),
@@ -39,6 +41,7 @@ do
     peg.define_value("top_variable", top_variable), peg.define_value("top_function", top_function),
     peg.define_value("import_decl", import_decl), peg.define_value("named", Suffix.named),
     peg.define_value("header_decl", header_decl), peg.define_value("raw_function", raw_function),
+    peg.define_value("c_alias", c_alias), peg.define_value("publish", publish), peg.define_value("adopt", adopt),
     peg.define_value("c_name", c_name), peg.define_value("c_pointer", c_pointer),
     peg.define_value("c_function", c_function), peg.define_value("c_type", c_type),
     peg.define_value("foreign_expr", foreign_expr), peg.define_value("owned_type", owned_type),
@@ -56,10 +59,11 @@ do
     peg.define_value("method", Suffix.method), peg.define_value("cast", Cast.new),
     peg.define_value("dots", dots), peg.define_value("dots_count", dots_count),
     peg.define_value("bracket", bracket), peg.define_value("expressions", expression_list),
+    peg.define_value("rawindex", Suffix.index),
     peg.define_value("union_decl", union_decl), peg.define_value("variant", variant),
     peg.define_value("variant_part", syntax.VariantPart.new), peg.define_value("payload", payload),
     peg.define_value("interface_decl", interface_decl), peg.define_value("interface_field", syntax.InterfaceMember.field),
-    peg.define_value("interface_method", syntax.InterfaceMember.method),
+    peg.define_value("interface_method", interface_method),
     peg.define_value("case_statement", case_statement), peg.define_value("case_arm", case_arm),
     peg.define_value("case_binding", syntax.CaseBinding.new), peg.define_value("break_statement", break_statement),
     peg.define_value("while_loop", while_loop), peg.define_value("repeat_loop", repeat_loop),
@@ -108,6 +112,7 @@ do
           / (%file {} localopt %TYPE S anyname^NameTypeAlias ('<|' S %{GenericTypeAlias})?
              %ASSIGN^AssignTypeAlias S type^TypeTypeAlias) -> alias_decl
           / (%file {} %FOREIGN S %IMPORT S importpath) -> header_decl S
+          / (%file {} %FOREIGN S %TYPE S anyname^NameTypeAlias %ASSIGN^AssignTypeAlias S ctype^TypeTypeAlias) -> c_alias
           / &((%LOCAL S)? %FOREIGN S %FUNCTION) rawfunc^NameFunc
     importdecl <- (%file {} %LOCAL S name %ASSIGN S %IMPORT S importpath) -> import_decl S
     importpath <- '(' S {} %STRING^StringLParImport {} S ')'^RParImport {}
@@ -137,7 +142,7 @@ do
                       (((fresh (&(%ANYNAME S ':' / %FUNCTION) imember^MemberInterface)*) ~> append) -> freeze)
                       %END^EndInterface {}) -> interface_decl S
     imember <- ((anyname ':' S type^TypeInterfaceField) -> interface_field
-              / (%FUNCTION S anyname^NameInterfaceMethod
+              / (%file {} %FUNCTION S anyname^NameInterfaceMethod
                  ((binders '('^LParInterfaceMethod S parameters ')'^RParInterfaceMethod S result_opt) -> signature))
                 -> interface_method) (';' S)?
 
@@ -200,31 +205,78 @@ do
     rawfunc <- (%file {} localopt %FOREIGN S %FUNCTION S anyname^NameFunc
                 ('<|' %{GenericForeignFunc})? '('^LParPList S rawparams^DeclParList ')'^RParPList S
                 (':' S ctype^TypeFunc / %absent) rawblock^Statement %END^EndFunc {}) -> raw_function S
-    rawparams <- (%file ((fresh (&%NAME rawparam^DeclParList (',' S rawparam^DeclParList)*)?) ~> append) {}) -> checked
+    rawparams <- (%file ((fresh (&%NAME rawparam^DeclParList (',' S !'...' rawparam^DeclParList)*)?) ~> append) {}) -> checked
+                 (',' S {} '...'^DeclParList S / {} '...' S / %absent)
     rawparam <- (name ':'^ParamSemicolon S ctype^TypeDecl) -> parameter
     rawblock <- (%file {} ((fresh (&stmtstart rawstmt^Statement)* (&%RETURN rawret^ExpReturn)?) ~> append)
                  (&%CATCH %{ForeignCatch})?) -> block
-    rawstmt <- ';' S / &%RAISE %{ForeignRaise} / &%DEFER %{ForeignDefer}
+    rawstmt <- ';' S / &%RAISE %{ForeignRaise} / &%DEFER %{ForeignDefer} / &%CASE %{ForeignCase}
+             / (%file {} %BREAK {}) -> break_statement S
              / ((%file {} %DO S rawblock^Statement %END^EndBlock {}) -> enclosed) -> scope S
-             / (%file {} %IF S ((fresh rawarm^ExpIf (%ELSEIF S rawarm^ExpElseIf)*) ~> append)
+             / (%file {} %WHILE S rawexp^ExpWhile %DO^DoWhile S rawblock^Statement %END^EndWhile {}) -> while_loop S
+             / (%file {} %REPEAT S rawblock^Statement %UNTIL^UntilRepeat S rawexp^ExpRepeat) -> repeat_loop
+             / &(%FOR S %NAME S (',' / %IN)) %{ForeignForIn}
+             / (%file {} %FOR S rawbinding^DeclFor S (&(',' / %IN) %{ForeignForIn})?
+                %ASSIGN^InFor S rawexp^Exp1For ','^CommaFor S rawexp^Exp2For
+                (',' S rawexp^Exp3For / %absent) %DO^DoFor S rawblock^Statement %END^EndFor {}) -> numeric_for S
+             / (%file {} %IF S ((fresh rawarm^ExpIf (%ELSEIF S rawnextarm^ExpElseIf)*) ~> append)
                 (%ELSE S rawblock^Statement / %absent) %END^EndIf {}) -> branch S
-             / (%file {} (%LOCAL S)? %CONST S %yes rawbindings^DeclLocal %ASSIGN^AssignLocal S exprs^ExpLocal) -> bind
-             / (%file {} %LOCAL S %no rawbindings^DeclLocal (%ASSIGN S exprs^ExpLocal / empty)) -> bind
-             / &start assignment_or_call^ExpStat
-    rawarm <- (exp %THEN^ThenIf S rawblock^Statement) -> arm
+             / (%file {} %IN S rawexp^ExpScope %DO^DoScope S simple^Statement {} (%CATCH / %{AdoptCatch}) S
+                simple^CatchBlock (%ELSE S rawblock^Statement / %absent) %END^EndScope {}) -> adopt S
+             / &(%LOCAL S %FUNCTION) %{ForeignLocalFunctionInBlock}
+             / (%file {} (%LOCAL S)? %CONST S %yes rawbindings^DeclLocal %ASSIGN^AssignLocal S rawexprs^ExpLocal) -> bind
+             / (%file {} %LOCAL S %no rawbindings^DeclLocal (%ASSIGN S rawexprs^ExpLocal / empty)) -> bind
+             / &start rawassignment^ExpStat
+    rawarm <- (rawexp %THEN^ThenIf S rawblock^Statement) -> arm
+    rawnextarm <- (rawexp %THEN^ThenElseIf S rawblock^Statement) -> arm
     rawbindings <- ((fresh rawbinding (S ',' S rawbinding^DeclParList)*) ~> append) -> freeze {} S
     rawbinding <- (raw_name (S &'?' %{ForeignOption})? %no (S ':' S rawtype^TypeDecl / %absent)) -> binding
     rawtype <- (&%FOREIGN %{ForeignBodyForeign} / &%OWNED %{ForeignBodyOwned}
-                / &'{' %{ForeignBodyTitanType} / ctype) (&'?' %{ForeignOption})?
-    rawret <- (%file {} %RETURN {} S ((fresh (&start exp^ExpReturn (&',' %{ForeignReturnList})?)?) ~> append) -> freeze
+                / &('{' / %CONST S ('?' S)? '{') %{ForeignBodyTitanType} / ctype) (&'?' %{ForeignOption})?
+    rawret <- (%file {} %RETURN {} S ((fresh (&start rawexp^ExpReturn (&',' %{ForeignReturnList})?)?) ~> append) -> freeze
                (';' {} S / %absent)) -> return_values
+    rawassignment <- (((fresh rawprefix (',' S rawprefix^ExpVarList)*) ~> append) {}
+                      (%ASSIGN S rawexprs^ExpAssign / %absent)) -> candidate
+    rawexprs <- &start (%file ((fresh rawexp^ExpExpList (',' S rawexp^ExpExpList)*) ~> append) {}) -> checked
+
+    -- Raw expressions share typed operator folds and suffix actions. Only
+    -- their admissible constructs and the grammar for cast targets differ.
+    rawexp <- &start (((rawoperand^ExpSimpleExp -> begin_expression)
+              {: rawbinary rawoperand^OpExp :}*) ~> step) -> finish_expression
+    rawbinary <- &%OR %{ForeignOr} / &%AND %{ForeignAnd} / &('..' !'.') %{ForeignConcat} / binary
+    rawoperand <- &start (((fresh (&%NOT %{ForeignNot} / unary)*) ~> append)
+                  rawprefix^ExpSimpleExp (rawcast / %absent)) -> operand
+    rawcast <- &%IS %{ForeignIs} / ({} %AS S %no rawtype^CastMissingType (&'(' %{ForeignCountedCast})?
+               %absent %absent) -> cast
+    rawprefix <- &base_start (rawbase^ExpSimpleExp (&suffixstart rawsuffix^ExpSuffix)*) ~> apply_suffix
+    rawbase <- (name -> name_expr) (&'<|' %{ForeignTypeArguments})?
+             / (%file {} scalar {}) -> literal_expr S / string_expr
+             / &%FUNCTION %{ForeignLambda} / &'{' %{ForeignConstructor} / &'...' %{ForeignDots}
+             / (%file {} '(' S rawexp^ExpSimpleExp ')'^RParSimpleExp {}) -> group_expr S
+             / (%file {} %FOREIGN S ctype^TypeDecl ('{' S
+                ((fresh (!'}' &. rawcfield^NameCLiteralField
+                  (separator !'}' &. rawcfield^NameCLiteralField)* separator?)?) ~> append) -> freeze
+                '}'^RCurlyCLiteral {} S / (&%DOT)^ForeignTypeMember %absent %absent)) -> foreign_expr
+    rawcfield <- (anyname %ASSIGN^AssignCLiteralField S rawexp^ExpCLiteralField) -> argument
+    rawsuffix <- (%DOT S anyname^NameDotExpSuf (&'<|' %{ForeignTypeArguments})?) -> member
+               / &':' %{ForeignMethod}
+               / ('(' S (&start rawexprs^ExpExpList / empty) ')'^RParFuncArgs {}) -> call S
+               / ({} '{' S ((fresh (!'}' rawarg^NameNamedArg
+                  (separator !'}' &. rawarg^NameNamedArg)* separator?)?) ~> append) -> freeze
+                  '}'^RCurlyNamedArgs {}) -> named S
+               / (%LBRACKET S (&',' %{ForeignRange})? rawexp^ExpExpSuf (&',' %{ForeignRange})?
+                  ']'^RBracketExpSuf {}) -> rawindex S
+               / string_expr -> string_call
+    rawarg <- (anyname %ASSIGN^AssignNamedArg S rawexp^ExpNamedArg) -> argument
 
     block <- (simple ({} %CATCH {} S simple^CatchBlock / %absent %absent %absent)) -> catch_block
     simple <- (%file {} statements) -> block
     statements <- (fresh (&stmtstart stmt^Statement)* (&%RETURN ret^ExpReturn)?) ~> append
-    stmtstart <- ';' / %DO / %RAISE / %DEFER / %LOCAL / %CONST / %IF / %CASE / %FOR
+    stmtstart <- ';' / %DO / %RAISE / %DEFER / %LOCAL / %CONST / %IF / %CASE / %FOR / %IN
                / %WHILE / %REPEAT / %BREAK / start
     stmt <- ';' S / initializer -> scope
+          / (%file {} %IN S exp^ExpScope %DO^DoScope S block^Statement (&%ELSE %{PublishElse})?
+             %END^EndScope {}) -> publish S
           / (%file {} %BREAK {}) -> break_statement S
           / (%file {} %WHILE S exp^ExpWhile %DO^DoWhile S block^Statement %END^EndWhile {}) -> while_loop S
           / (%file {} %REPEAT S block^Statement %UNTIL^UntilRepeat S exp^ExpRepeat) -> repeat_loop

@@ -6,6 +6,8 @@ end
 
 local function State:public_type(span: source.Span, ty: types.Type)
   case ty
+  when foreign(raw) then self:public_c(span, raw)
+  when owned(raw) then self:public_c(span, raw)
   when nominal(owner, args) then
     if owner.module == self.module.name and self.defs.type_decls[owner.name].is_local then
       self:problem(span, "PrivateType", "cannot export local " .. owner_kind(owner) .. " type '" .. ty:display() ..
@@ -24,9 +26,10 @@ local function State:public_type(span: source.Span, ty: types.Type)
 end
 
 local function State:nominal_fact(span: source.Span, owner: types.Owner, ty: types.Type)
+  const key = is_interface(owner) and types.DocKey.type_name(owner.name):pack() or owner.name
   self.facts[#self.facts + 1] = {
     span = span, definition = nil, ty = ty, detail = ty:display(),
-    documentation = nil, owner = owner.module, member = is_interface(owner) and owner.name .. "\0type" or owner.name,
+    documentation = self:document(owner.module, key), owner = owner.module, member = key,
   }
 end
 
@@ -43,7 +46,8 @@ local function State:field_fact(span: source.Span, owner: types.Owner, field: ty
   end
   self.facts[#self.facts + 1] = {
     span = span, definition = definition, ty = field.ty, detail = field.name .. ": " .. field.ty:display(),
-    documentation = nil, owner = owner.module, member = owner.name .. "." .. field.name,
+    documentation = self:document(owner.module, types.DocKey.member(owner.name, field.name):pack()),
+    owner = owner.module, member = owner.name .. "." .. field.name,
   }
 end
 
@@ -72,10 +76,12 @@ local function State:record_signature(decl: syntax.Decl, order: integer, name: s
     const ty? = self:resolve(field.annotation)
     if ty then
       if not decl.is_local and not field.is_local then self:public_type(field.span, ty) end
-      names[i], inputs[i] = key, ty
-      -- Logical indices, like reflection, count private fields from zero.
-      members[i] = types.Field(key, ty, field.is_const, i - 1)
-      self:field_fact(field.name.span, owner, members[i])
+      -- Provisional C questions can leave any earlier annotation unresolved.
+      -- Keep the collector dense so a missing field prevents publication.
+      const pos = #members + 1
+      names[pos], inputs[pos] = key, ty
+      members[pos] = types.Field(key, ty, field.is_const, i - 1)
+      self:field_fact(field.name.span, owner, members[pos])
     end
   end
   if #self.issues ~= before or #members ~= #fields then return end
@@ -163,7 +169,16 @@ local function Frame:constructor_access(symbol: Symbol, span: source.Span, write
       if item:scheme() then self.state:require_entry(module, item) end
       self.state:require_entry(module, types.Export.func(ctor))
       const ty = types.Type.callable(ctor.declared)
-      self.state:fact(span, symbol, ty)
+      const doc? = self.state:document(module, types.DocKey.member(owner.name, "new"):pack())
+      -- A shorthand call navigates to the record declaration, while a
+      -- written new goes to its own declaration when the owner overrides it.
+      if span:text() == "new" and not write then
+        const found? = self.state.defs.origins[ctor]
+        local site: source.Span?
+        if found then case found.kind when static(_, _, id) then site = id.span end end
+        self.state:fact(span, Symbol(ctor:qualified_name(), SymbolKind.declaration(module, types.Export.func(ctor)),
+                                     site, doc, symbol.order), ty)
+      else self.state:fact(span, Symbol(symbol.name, symbol.kind, symbol.definition, doc, symbol.order), ty) end
       return Access(PlacePlan.global(module, ctor:qualified_name()), ty, ctor)
     end
   end

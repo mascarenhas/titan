@@ -21,7 +21,8 @@ local function declaration(d: syntax.Decl): string
   case d.kind
   when import_module(name) then return row(span, "Import", name, 0, 0)
   when import_header() then return row(span, "ForeignImport", nil, 0, 0)
-  when raw_func(name, params) then return row(span, "ForeignFunc", name, #params, 0)
+  when raw_func(name, params, _, _, ellipsis) then return row(span, "ForeignFunc", name, #params + (ellipsis and 1 or 0), 0)
+  when c_alias(name) then return row(span, "ForeignTypeAlias", name, 0, 0)
   when alias(name) then return row(span, "TypeAlias", name, 0, 0)
   when record_type(name, fields, binders) then return row(span, "Record", name, #fields, #binders)
   when union_type(name, variants, binders) then return row(span, "Union", name, #variants, #binders)

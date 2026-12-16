@@ -62,10 +62,16 @@ local function header_decl(file: source.SourceFile, first: integer, start: integ
   return syntax.Decl(source.Span(file, first, limit or finish), false, kind)
 end
 
+local function c_alias(file: source.SourceFile, first: integer, name: syntax.Identifier,
+                        target: syntax.TypeSyntax): syntax.Decl
+  return syntax.Decl(source.Span(file, first, target.span.limit), false, syntax.DeclKind.c_alias(name, target))
+end
+
 local function raw_function(file: source.SourceFile, first: integer, is_local: boolean, name: syntax.Identifier,
-                            params: const {syntax.Parameter}, result: syntax.TypeSyntax?, body: syntax.Block,
-                            limit: integer): syntax.Decl
-  const kind = syntax.DeclKind.raw_func(name, params, result, body)
+                            params: const {syntax.Parameter}, ellipsis: integer?, result: syntax.TypeSyntax?,
+                            body: syntax.Block, limit: integer): syntax.Decl
+  const dots? = ellipsis and source.Span(file, ellipsis, ellipsis + 3)
+  const kind = syntax.DeclKind.raw_func(name, params, result, body, dots)
   return syntax.Decl(source.Span(file, first, limit), is_local, kind)
 end
 
@@ -170,6 +176,17 @@ local function catch_block(body: syntax.Block, first: integer?, limit: integer?,
   return syntax.Block(span, {syntax.Stmt(span, kind)})
 end
 
+local function publish(file: source.SourceFile, first: integer, storage: syntax.Expr, body: syntax.Block,
+                        limit: integer): syntax.Stmt
+  return syntax.Stmt(source.Span(file, first, limit), syntax.StmtKind.publish(storage, body))
+end
+
+local function adopt(file: source.SourceFile, first: integer, token: syntax.Expr, body: syntax.Block,
+                      keyword: integer, handler: syntax.Block, otherwise: syntax.Block?, limit: integer): syntax.Stmt
+  const kind = syntax.StmtKind.adopt(token, body, source.Span(file, keyword, keyword + 5), handler, otherwise)
+  return syntax.Stmt(source.Span(file, first, limit), kind)
+end
+
 local function deferred(file: source.SourceFile, first: integer, stmt: syntax.Stmt): syntax.Stmt
   const cleanup = syntax.Block(stmt.span, {stmt})
   return syntax.Stmt(source.Span(file, first, stmt.span.limit), syntax.StmtKind.deferred(cleanup))
@@ -217,5 +234,5 @@ local function branch(file: source.SourceFile, first: integer, arms: {syntax.Bra
 end
 
 local function program(file: source.SourceFile, decls: {syntax.Decl}, initializer: syntax.Block?): syntax.FileSyntax
-  return syntax.FileSyntax(file, decls as const {syntax.Decl}, initializer)
+  return syntax.FileSyntax(file, decls as const {syntax.Decl}, initializer, comments(file))
 end

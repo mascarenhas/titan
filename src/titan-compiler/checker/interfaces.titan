@@ -133,7 +133,7 @@ local function State:dispatch_slots(owner: types.Owner, required: const {types.C
     const direct = owner.module == self.module.name and sig ~= nil and sig:same(expected.declared)
     local plan: types.CallableAdapter?
     if not direct then
-      if sig then plan = adapter(sig, expected.declared) end
+      if sig then plan = self:adapter(sig, expected.declared) end
       if not plan then
         return nil, "method '" .. expected.name .. "' has incompatible type '" .. types.Type.callable(actual.declared):display() ..
                     "'; expected '" .. types.Type.callable(expected.declared):display() .. "'"

@@ -1,0 +1,112 @@
+-- A foreign alias belongs exclusively to the ordered C unit. Retain its
+-- typedef identity and actual C base, not a Titan alias or an implementation.
+local record ForeignAlias
+  const name: syntax.Identifier
+  const annotation: syntax.TypeSyntax
+  resolving: boolean
+  finished: boolean
+  result: cmodel.CType?
+end
+
+local function State:foreign_alias(alias: ForeignAlias): cmodel.CType?
+  if alias.finished then return alias.result end
+  if alias.resolving then
+    self:problem(alias.name.span, "CyclicCAlias", "cyclic foreign type alias involving '" .. alias.name.text .. "'")
+    return nil
+  end
+  alias.resolving = true
+  const base? = self:c_type(alias.annotation)
+  alias.resolving, alias.finished = false, true
+  if not base then return nil end
+  const name, module = alias.name.text, self.module.name
+  const origin = cmodel.Origin("module:" .. module, module .. ".ffi.h", cmodel.Namespace.ordinary(), "file", name)
+  alias.result = cmodel.CType.typedef(origin, base)
+  const unit = self.c
+  unit.headers[#unit.headers + 1] = cmodel.Header(alias.name.span.file.canonical_path, name, false,
+                                                   cmodel.TypeDef(name, base, module))
+  -- A newly resolved declaration must be checked in the same unit as all
+  -- headers and earlier aliases before any answer can be published.
+  self:question(cmodel.Query.type_name(name, alias.name.span))
+  return alias.result
+end
+
+local function State:runtime_header(path: string, at: source.Span)
+  const unit = self:foreign_unit()
+  if unit.builtins[path] or (unit.trusted and path == "titan/scope.h") then return end
+  unit.builtins[path] = true
+  for i = 1, #unit.headers do
+    if unit.headers[i].spelling == path and not unit.headers[i].quoted then return end
+  end
+  unit.headers[#unit.headers + 1] = cmodel.Header(at.file.canonical_path, path, false)
+end
+
+local function State:runtime_type(name: string, at: source.Span): cmodel.CType?
+  const decl? = self:question(cmodel.Query.type_name(name, at))
+  return decl and decl.ty
+end
+
+local function Frame:runtime_local(id: syntax.Identifier): Expression?
+  const state = id.text == "L"
+  const name = state and "lua_State" or "Udata"
+  self.state:runtime_header(state and "lua.h" or "lobject.h", id.span)
+  const ty? = self.state:runtime_type(name, id.span)
+  if not ty then return nil end
+  const kind = state and ExpressionKind.lua_state() or ExpressionKind.module_ref()
+  return Expression(types.Type.foreign(cmodel.CType.pointer(ty)), id.span, kind)
+end
+
+-- A user-declared tag with the same spelling is not a GC object. Only the
+-- real Lua header in the compiler-selected pack can supply this conversion.
+local function lua_tag(raw: cmodel.CType, name: string): boolean
+  case cmodel.normalized(raw)
+  when tag(origin, kind) then
+    case kind when c_struct() then
+      return origin.name == name and origin.relative_path == "lobject.h" and origin.scope == "file" and
+             strings.sub(origin.root, 33, 37) == "pack:"
+    end
+  end
+  return false
+end
+
+local function udata_pointer(ty: cmodel.CType): boolean
+  case cmodel.normalized(ty) when pointer(item) then return lua_tag(item, "Udata") end
+  return false
+end
+
+local function lua_compatible(ty: types.Type): boolean
+  case ty
+  when foreign(raw) then
+    if lua_tag(raw, "TValue") or c_numeric(raw) then return true end
+    case cmodel.normalized(raw) when pointer() then return true end
+    return false
+  when option(base) then return lua_compatible(base)
+  else return true end
+end
+
+local function userdata_type(ty: types.Type): boolean
+  case ty
+  when nominal() then return true
+  when array() then return true
+  when owned() then return true
+  else return false end
+end
+
+local function Frame:c_value(name: syntax.Identifier, write: boolean): Access?
+  const decl? = self.state:question(cmodel.Query.value_name(name.text, name.span))
+  if not decl then return nil end
+  if not decl.category then
+    self.state:problem(name.span, "MissingMember", "member '" .. name.text .. "' not found inside module 'ffi'")
+    return nil
+  end
+  local writable = false
+  case decl.category
+  when function_decl() then
+    if write then self.state:problem(name.span, "FunctionAssignment", "trying to assign to a function") end
+    return Access(PlacePlan.c_value(decl), types.Type.foreign(cmodel.CType.pointer(decl.ty)), nil)
+  when lvalue(readonly) then writable = not readonly
+  end
+  if write and not writable then
+    self.state:problem(name.span, "ReadonlyCValue", "cannot assign to foreign variable '" .. name.text .. "'")
+  end
+  return Access(PlacePlan.c_value(decl), types.Type.foreign(unqualified(decl.ty)), nil)
+end

@@ -216,7 +216,7 @@ local function Values:finish(state: State, target: types.Type?, forwarding: stri
   if expansion.dynamic then
     const source_type = expansion.dynamic
     const sink = target or source_type
-    if forwarding and expansion.bare and not consistent(source_type, sink) and not widening(source_type, sink) then
+    if forwarding and expansion.bare and not state:consistent(source_type, sink) and not state:widening(source_type, sink) then
       state:problem(input.span, "VarargForward", "'...' element type " .. source_type:display() ..
                     " is not compatible with the '...' element type " .. sink:display() .. " of function '" .. forwarding .. "'")
       return false

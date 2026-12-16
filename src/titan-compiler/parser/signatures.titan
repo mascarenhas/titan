@@ -90,6 +90,11 @@ local function union_decl(file: source.SourceFile, first: integer, is_local: boo
   return syntax.Decl(source.Span(file, first, limit), is_local, kind)
 end
 
+local function interface_method(file: source.SourceFile, first: integer, name: syntax.Identifier,
+                                sig: syntax.SignatureSyntax): syntax.InterfaceMember
+  return syntax.InterfaceMember.method(name, sig, source.Span(file, first, first + 8))
+end
+
 local function interface_decl(file: source.SourceFile, first: integer, name: syntax.Identifier,
                               binders: const {syntax.TypeParameter}, members: const {syntax.InterfaceMember},
                               limit: integer): syntax.Decl

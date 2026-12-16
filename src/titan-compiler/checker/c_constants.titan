@@ -1,0 +1,80 @@
+-- Keep the C expression's original type. An enumerator denotes an int (or
+-- another Clang-selected type), while its enclosing enum has its own carrier.
+local function enum_carrier(ty: cmodel.CType): cmodel.CInteger?
+  case cmodel.normalized(ty) when tag(_, _, _, _, carrier) then return carrier end
+  return nil
+end
+
+local function integral_traits(ty: cmodel.CType): cmodel.CInteger?
+  case cmodel.normalized(ty)
+  when tag(_, _, _, _, carrier) then return carrier
+  when integer(rank, bits, signed) then return cmodel.CInteger(rank, bits, signed)
+  when plain_char(signed) then return cmodel.CInteger(1, 8, signed)
+  when c_bool() then return cmodel.CInteger(0, 1, false)
+  end
+  return nil
+end
+
+local record Proof
+  const name: string
+  const bits: integer
+  const negative: boolean
+  const owner: cmodel.CType?
+end
+
+local function c_proof(expr: Expression): Proof?
+  case expr.kind
+  when read(place) then
+    case place when c_value(decl) then
+      const data? = decl.constant_bits
+      const integral? = integral_traits(decl.ty)
+      if not data or not integral or #data > 8 then return nil end
+      local bits = 0
+      for i = #data, 1, -1 do bits = (bits << 8) | strings.byte(data, i) end
+      const negative = integral.signed and #data > 0 and strings.byte(data, #data) >= 128
+      if negative and #data < 8 then bits = bits | (-1 << (#data * 8)) end
+      return Proof(decl.origin.name, bits, negative, decl.enum_owner)
+    end
+  when convert(input, plan) then
+    -- Only implicit promotions of the written operand preserve the proof.
+    if input.span == expr.span then case plan when foreign() then return c_proof(input) end end
+  when binary(op, left, right) then
+    local token: string?
+    case op when bit_and() then token = "&" when bit_or() then token = "|" when bit_xor() then token = "~" end
+    if not token then return nil end
+    const a?, b? = c_proof(left), c_proof(right)
+    if not a or not b or a.negative or b.negative then return nil end
+    local bits = a.bits ~ b.bits
+    if token == "&" then bits = a.bits & b.bits elseif token == "|" then bits = a.bits | b.bits end
+    return Proof(a.name .. " " .. token .. " " .. b.name, bits, false, nil)
+  end
+  return nil
+end
+
+local function proof_fits(proof: Proof, target: cmodel.CInteger, width: integer?): boolean
+  const bits = width or target.bits
+  if proof.negative then return target.signed and integer_fits(proof.bits, bits, true) end
+  if proof.bits < 0 then return bits > 64 or (bits == 64 and not target.signed) end
+  return integer_fits(proof.bits, bits, target.signed)
+end
+
+local function State:constant_sink(expr: Expression, to: types.Type, context: string,
+                                    field: cmodel.CField?): Expression?
+  const target? = as_foreign(to)
+  if not target then return nil end
+  const width? = field and field.bit_width
+  if not width and expr.ty:same(to) then return nil end
+  const traits? = integral_traits(target)
+  if not traits then return nil end
+  const proof? = c_proof(expr)
+  if not proof then return nil end
+  if not (not width and proof.owner and proof.owner:same(target)) and not proof_fits(proof, traits, width) then
+    const value = proof.negative and strings.format("%d", proof.bits) or strings.format("%u", proof.bits)
+    const detail = width and " bit-field '" .. field.name .. "' of width " .. width or ""
+    self:problem(expr.span, "CConstantRange", "C constant '" .. proof.name .. "' (= " .. value .. ") does not fit '" ..
+                 to:display() .. "'" .. detail .. " in " .. context)
+    return expr
+  end
+  if expr.ty:same(to) then return expr end
+  return Expression(to, expr.span, ExpressionKind.convert(expr, types.Conversion.foreign(target)))
+end

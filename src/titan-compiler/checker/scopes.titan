@@ -47,6 +47,11 @@ local record State
   const top: Scope
   const first: {string: syntax.Decl}
   const defs: Definitions
+  const docs: Documents
+  const member_order: {types.Callable}
+  const linear: Linearity
+  const local_methods: {string:boolean}
+  const callable_constants: {string:string}
   const witnesses: {types.Witness}
   const checking_pairs: {PendingPair}
   const capture: CaptureState
@@ -66,6 +71,7 @@ local record State
   const imported_shapes: {types.Export}
   const source_orders: {string: integer}
   const catalog: Catalog?
+  const foreign_config: ForeignConfig?
   const registered: {string: boolean}
   const retained: {types.Type: boolean}
   const probe: Probe?
@@ -100,9 +106,11 @@ local function State:fact(span: source.Span, symbol: Symbol, ty: types.Type)
   when declaration(module, item) then owner, member = module, declaration_key(item)
   when raw(entry) then owner, member = entry.module, entry.name
   end
+  local doc? = symbol.documentation
+  if not doc and owner and member then doc = self:document(owner, member) end
   self.facts[#self.facts + 1] = {
     span = span, definition = symbol.definition, ty = ty,
-    detail = symbol.name .. ": " .. ty:display(), documentation = symbol.documentation,
+    detail = symbol.name .. ": " .. ty:display(), documentation = doc,
     owner = owner, member = member,
   }
 end
@@ -117,6 +125,7 @@ local function State:projection(module: string, item: types.Export, literal: boo
   when interface_type(owner, fields, methods, scheme) then
     return types.Requirement.interface_shape(owner, fields, methods, scheme)
   when alias(name, ty) then return types.Requirement.alias(module, name, ty)
+  when raw(entry) then return types.Requirement.raw(entry)
   end
 end
 
@@ -184,6 +193,8 @@ local record Frame
   const vararg: types.Type?
   const flex: types.Type?
   const hidden_vararg: boolean?
+  const adoption: Adoption?
+  const return_sites: {const {Expression}}?
 end
 
 local function Frame:visible(symbol: Symbol): boolean
@@ -213,7 +224,7 @@ end
 
 local function Frame:declare(name: syntax.Identifier, ty: types.Type, is_const: boolean,
                             parameter: boolean, pending: boolean, control: boolean?, borrow: Binding?): Binding
-  if name.text == "L" or name.text == "M" then
+  if not self.raw and (name.text == "L" or name.text == "M") then
     self.state:problem(name.span, "BuiltinShadow", "cannot declare " .. (parameter and "parameter" or "local") ..
                        " '" .. name.text .. "' because it shadows a built-in local")
   end
@@ -226,6 +237,7 @@ local function Frame:declare(name: syntax.Identifier, ty: types.Type, is_const: 
   if control == true then storage = StorageClass.loop_control() end
   if borrow then self.current.retains_owner = true end
   const binding = Binding(name.text, ty, is_const, storage, name.span, borrow)
+  if self.raw then self.raw.locals[binding] = true end
   const symbol = Symbol(name.text, SymbolKind.binding(binding, parameter, self.lambda), name.span, nil, #self.current.ordered + 1)
   self.current:put(symbol)
   if pending then self.pending[binding] = true end
@@ -243,7 +255,7 @@ local function Frame:fork(enter_catch: boolean?, enter_cleanup: boolean?, loop: 
   elseif loop then barrier = false end
   return Frame(self.state, scope(self.current), pending, self.dead, self.results, self.root, self.frontier,
                self.const_initializer, catching, self.in_cleanup or enter_cleanup == true, self.raw, target, barrier,
-               self.lambda, self.vararg, self.flex, self.hidden_vararg)
+               self.lambda, self.vararg, self.flex, self.hidden_vararg, self.adoption, self.return_sites)
 end
 
 local function Frame:follow(child: Frame)

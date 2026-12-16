@@ -10,7 +10,7 @@ end
 
 local function Frame:values(expressions: const {syntax.Expr}, wanted: integer, expected: const? {types.Type},
                             direct_local: boolean?, tail: types.Type?, prepared: {Expression}?,
-                            infer: boolean?, iterator: boolean?): Values?
+                            infer: boolean?, iterator: boolean?, site: AllocationSite?): Values?
   const values: {Expression}, slots: {types.Type} = {}, {}
   local expansion: Expansion?
   local valid = true
@@ -33,7 +33,7 @@ local function Frame:values(expressions: const {syntax.Expr}, wanted: integer, e
     local item? = prepared and prepared[i]
     if not item then
       if last and is_run(written) then item = self:spread(written)
-      else item = self:expression(written, demand, expected[i] or tail, direct_local, list) end
+      else item = self:expression(written, demand, expected[i] or tail, direct_local, list, site, i) end
     end
     if item then
       values[i] = item
@@ -54,7 +54,7 @@ local function Frame:values(expressions: const {syntax.Expr}, wanted: integer, e
 end
 
 local function State:adjust_slot(values: Values, index: integer, ty: types.Type, context: string,
-                                 temporary_ok: boolean?)
+                                 temporary_ok: boolean?, field: cmodel.CField?)
   const items = values.expressions
   if values.expansion and index >= #items then
     const source_type = values.types[index]
@@ -67,7 +67,8 @@ local function State:adjust_slot(values: Values, index: integer, ty: types.Type,
       values.projections[pos] = step
     end
   else
-    const adjusted? = self:adjust(items[index], ty, context, temporary_ok)
+    if self:copied_scope(items[index], ty, context) then return end
+    const adjusted? = self:adjust(items[index], ty, context, temporary_ok, field)
     if adjusted then items[index] = adjusted end
   end
 end
@@ -98,13 +99,28 @@ local function Frame:bind(is_const: boolean, names: const {syntax.Binding},
     elseif empty then
       self.state:problem(binding.name.span, "MissingAnnotation", "local variable '" .. binding.name.text ..
                          "' without an initializer requires an explicit type")
-    else ty = binding.preserve_option and values.types[i]:optional() or values.types[i]:required() end
+    else
+      ty = values.types[i]:required()
+      const source_expr? = values.expressions[i]
+      if source_expr then case source_expr.kind when read(place) then
+        case place when c_value(decl) then
+          if decl.enum_owner then ty = types.Type.foreign(decl.enum_owner) end
+        end
+      end end
+    end
     if ty then
       if binding.preserve_option then ty = ty:optional() end
-      if self.raw and empty and not ty:accepts_nil() then
-        self.state:problem(binding.name.span, "RawInitializer", "a local declaration inside a foreign function requires an initializer")
+      if empty and not ty:accepts_nil() then
+        if self.raw then
+          self.state:problem(binding.name.span, "RawInitializer", "a local declaration inside a foreign function requires an initializer")
+        else self.state:check_uninitialized(binding.name, ty) end
       end
-      if not empty then self.state:adjust_slot(values, i, ty, "declaration of local variable " .. binding.name.text, true) end
+      if not empty then
+        if i <= #expressions and borrow_target(ty) then
+          self.state:check_temporary(values.expressions[i], borrow_target(ty), false)
+        end
+        self.state:adjust_slot(values, i, ty, "declaration of local variable " .. binding.name.text, true)
+      end
       local owner? = anchor(values.expressions[i])
       if values.projections and i >= #values.expressions then
         const projection? = values.projections[i - #values.expressions + 1]
@@ -116,6 +132,12 @@ local function Frame:bind(is_const: boolean, names: const {syntax.Binding},
     end
   end
   if not values:finish(self.state, nil, nil) then return nil end
+  if #expressions == 1 then
+    self:terminal(values.expressions)
+    if #names == 1 and bindings[1] and self.state.linear:fresh(values.expressions[1]) then
+      self.state.linear.builders[bindings[1]] = BuilderUse(self.current, 0, nil)
+    end
+  end
   return StatementKind.bind(bindings as const {Binding}, values.expressions as const {Expression})
 end
 
@@ -128,7 +150,14 @@ local function Frame:assign(targets: const {syntax.Expr}, expressions: const {sy
   end
   const values? = self:values(expressions, #targets, expected)
   if not valid or values == nil or not self.state:enough(values, #targets, expressions) then return nil end
-  for i = 1, #targets do self.state:adjust_slot(values, i, expected[i], "assignment") end
+  for i = 1, #targets do
+    if self.adoption and i <= #expressions then
+      self:adopt_escape(expressions[i], values.expressions[i], expected[i], places[i])
+    end
+    local field: cmodel.CField?
+    if not self.raw then case places[i] when c_field(_, target) then field = target end end
+    self.state:adjust_slot(values, i, expected[i], "assignment", false, field)
+  end
   if not values:finish(self.state, nil, nil) then return nil end
   for i = 1, #places do
     case places[i] when binding(binding) then self.pending[binding] = nil end
@@ -152,7 +181,12 @@ local function Frame:return_values(span: source.Span, expressions: const {syntax
       return nil
     end
   else
-    for i = 1, wanted do self.state:adjust_slot(values, i, self.results[i], "return") end
+    for i = 1, wanted do
+      if self.adoption and i <= #expressions then
+        self:adopt_escape(expressions[i], values.expressions[i], self.results[i], nil)
+      end
+      self.state:adjust_slot(values, i, self.results[i], "return")
+    end
     if self.flex then
       for i = wanted + 1, n do
         if values.expansion and i >= #values.expressions then
@@ -167,7 +201,10 @@ local function Frame:return_values(span: source.Span, expressions: const {syntax
     end
   end
   if not values:finish(self.state, self.flex, nil, self.flex ~= nil and n > wanted) then return nil end
-  return StatementKind.return_values(values.expressions as const {Expression})
+  self:terminal(values.expressions)
+  const result = values.expressions as const {Expression}
+  if self.return_sites then self.return_sites[#self.return_sites + 1] = result end
+  return StatementKind.return_values(result)
 end
 
 local function Frame:branch(arms: const {syntax.Branch}, index: integer, otherwise: syntax.Block?,
@@ -188,7 +225,7 @@ local function Frame:branch(arms: const {syntax.Branch}, index: integer, otherwi
   end
   self:meet(yes, no)
   if condition == nil then return nil end
-  const test? = self.state:condition(condition)
+  const test? = self:condition_test(condition)
   if test == nil then return nil end
   return StatementKind.branch(test, on_true, on_false)
 end
@@ -204,6 +241,8 @@ local function Frame:call_statement(expr: syntax.Expr): StatementKind?
       when name(name) then if probe:matches(name.span) then probe:lexical(self, true); return nil end
       when member(receiver, name) then
         if probe:matches(name.span) then self:member(receiver, name, false); return nil end
+      when method_ref(receiver, name) then
+        if probe:matches(name.span) then self:method(receiver, name); return nil end
       end
     end
     self.state:problem(expr.span, "ExpectedCall", "only a function call may be used as a statement")
@@ -228,11 +267,16 @@ local function Frame:statements(block: syntax.Block, items: {Statement}, until_e
   local current = self
   for i = 1, #block.statements do
     if self.state:cancelled() then return nil end
+    -- Retain unreachable syntax for editor and lint consumers, but do not
+    -- invent typed declarations, captures or effects on an impossible edge.
+    if current.dead and not self.state.probe then break end
     const stmt = block.statements[i]
     local kind: StatementKind?
     case stmt.kind
     when raise_error(payload, trace) then kind = current:raise_error(stmt.span, payload, trace)
     when catch_block(body, keyword, handler) then kind = current:guard(body, keyword, handler)
+    when publish(storage, body) then kind = current:publish(stmt.span, storage, body)
+    when adopt(token, body, keyword, handler, otherwise) then kind = current:adopt(token, body, keyword, handler, otherwise)
     when bind(is_const, names, expressions) then kind = current:bind(is_const, names, expressions)
     when assign(targets, expressions) then kind = current:assign(targets, expressions)
     when branch(arms, otherwise) then kind = current:branch(arms, 1, otherwise, stmt.span)

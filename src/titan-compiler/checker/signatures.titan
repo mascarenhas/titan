@@ -119,6 +119,8 @@ local function State:declare_member(decl: syntax.Decl, order: integer, class: sy
   if not fn then return end
   if context then self.defs.scopes[decl] = context end
   self.defs.origins[fn], self.defs.symbols[decl], self.defs.members[key] = decl, fn, fn
+  if self.probe then self.member_order[#self.member_order + 1] = fn end
+  if method then self.local_methods[owner.name] = true end
   self:nominal_fact(class.span, owner, self:owner_type(owner))
   const symbol = Symbol(fn:qualified_name(), SymbolKind.declaration(owner.module, types.Export.func(fn)), id.span, nil, order)
   self:fact(id.span, symbol, types.Type.callable(fn.declared))
@@ -145,8 +147,8 @@ local function State:signatures()
       if self.first[name.text] == decl then self:union_signature(decl, i, name, variants) end
     when interface_type(name, members) then
       if self.defs.type_decls[name.text] == decl then self:interface_signature(decl, name, members) end
-    when raw_func(name, params, result) then
-      if self.first[name.text] == decl then self:raw_signature(decl, i, name, params, result) end
+    when raw_func(name, params, result, _, dots) then
+      if self.first[name.text] == decl then self:raw_signature(decl, i, name, params, result, dots) end
     when func(name, params, results, _, binders, vararg, flex) then
       if self.first[name.text] == decl then self:declare_function(decl, i, name, binders, params, vararg, results, flex) end
     end

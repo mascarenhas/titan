@@ -1,0 +1,226 @@
+-- Checked arithmetic names both promoted operands and the exact result.
+-- There is no host-C integer width, signedness or rank in this code.
+local function integer_fits(n: integer, bits: integer, signed: boolean): boolean
+  if bits >= 64 then return signed or n >= 0 end
+  if not signed then return n >= 0 and n < 1 << bits end
+  const sign = 1 << (bits - 1)
+  return -sign <= n and n < sign
+end
+
+local const signed_ranks = {"int", "long", "long long"}
+local const unsigned_ranks = {"unsigned int", "unsigned long", "unsigned long long"}
+
+local function State:numeral_type(span: source.Span, n: integer, spelling: string, expected: types.Type?): cmodel.CType?
+  const target? = as_foreign(expected)
+  if target then
+    case cmodel.normalized(target)
+    when integer(_, bits, signed) then if integer_fits(n, bits, signed) then return target end
+    when plain_char(signed) then if integer_fits(n, 8, signed) then return target end
+    end
+  end
+  const hex = strings.sub(spelling, 1, 2)
+  const nondecimal = hex == "0x" or hex == "0X"
+  for i = 1, #signed_ranks do
+    const scalar = self.destination.runtime_layout:scalar(signed_ranks[i])
+    if n >= 0 and integer_fits(n, scalar.bits, true) then return self:c_builtin(signed_ranks[i], span) end
+    if nondecimal and (scalar.bits == 64 or integer_fits(n, scalar.bits, false)) then
+      return self:c_builtin(unsigned_ranks[i], span)
+    end
+  end
+  self:problem(span, "CNumeral", "integer literal out of range for the target C implementation")
+  return nil
+end
+
+local function zero_constant(expr: Expression): boolean
+  case expr.kind
+  when constant(item) then
+    case item when integer(n) then return n == 0 when float(n) then return n == 0.0 end
+  when unary(op, input) then case op when negate() then return zero_constant(input) end
+  end
+  return false
+end
+
+local function float_rank(ty: cmodel.CType): integer
+  case ty when floating(format) then
+    case format when f32() then return 1 when f64() then return 2 when long_double() then return 3 end
+  end
+  return 0
+end
+
+local function c_integral(ty: cmodel.CType): boolean
+  case ty
+  when integer() then return true
+  when plain_char() then return true
+  when c_bool() then return true
+  when tag(_, kind) then case kind when c_enum() then return true end
+  end
+  return false
+end
+
+local function State:promote(ty: cmodel.CType, span: source.Span): cmodel.CType
+  case ty
+  when tag(_, _, _, _, carrier) then if carrier then return self:promote(carrier:ty(), span) end
+  when integer(rank, bits, signed) then
+    if rank >= 3 then return ty end
+    const int = self.destination.runtime_layout:scalar("int")
+    if not signed and bits >= int.bits then return self:c_builtin("unsigned int", span) end
+  when floating() then return ty
+  end
+  return self:c_builtin("int", span)
+end
+
+local function arithmetic_result(left: cmodel.CType, right: cmodel.CType): cmodel.CType
+  const l, r = float_rank(left), float_rank(right)
+  if l > 0 or r > 0 then return l >= r and left or right end
+  case left when integer(a, width, signed) then
+    case right when integer(b, bits, signed_b) then
+      if a < b then return arithmetic_result(right, left) end
+      if signed == signed_b or not signed or width > bits then return left end
+      return cmodel.CType.integer(a, width, false)
+    end
+  end
+  raise "expected promoted C arithmetic operands"
+end
+
+local function as_c(expr: Expression, target: cmodel.CType): Expression
+  const ty = types.Type.foreign(target)
+  if ty:same(expr.ty) then return expr end
+  return Expression(ty, expr.span, ExpressionKind.convert(expr, types.Conversion.foreign(target)))
+end
+
+local function State:operand_type(expr: Expression, literal: syntax.Expr?): cmodel.CType?
+  case expr.ty
+  when foreign(raw) then
+    const ty = cmodel.normalized(raw)
+    case ty when array(element) then return cmodel.CType.pointer(element) end
+    return ty
+  when integer() then
+    if literal then
+      case literal.kind when literal(item) then
+        case item when integer(n, spelling) then return self:numeral_type(expr.span, n, spelling) end
+      end
+    end
+    return self:c_builtin("lua_Integer", expr.span)
+  when float() then return cmodel.CType.floating(cmodel.FloatKind.f64())
+  when boolean() then return cmodel.CType.c_bool()
+  end
+  return nil
+end
+
+local function comparison(op: syntax.BinaryOp): boolean
+  case op
+  when eq() then return true when ne() then return true
+  when lt() then return true when le() then return true
+  when gt() then return true when ge() then return true
+  else return false end
+end
+
+local function in_c_mode(op: syntax.BinaryOp, a: types.Type, b: types.Type): boolean
+  case op when logical_and() then return false when logical_or() then return false
+  when idiv() then return false when pow() then return false end
+  return as_foreign(a) ~= nil or as_foreign(b) ~= nil
+end
+
+local function function_pointer(raw: cmodel.CType): boolean
+  case cmodel.normalized(raw) when function_type() then return true end
+  return false
+end
+
+local function pointer_item(ty: cmodel.CType?): cmodel.CType?
+  if ty then case cmodel.normalized(ty) when pointer(item) then return item end end
+  return nil
+end
+
+local function pointer_conversion(from: cmodel.CType, to: cmodel.CType, written: boolean): boolean
+  const a?, b? = pointer_item(from), pointer_item(to)
+  if not a or not b then return false end
+  if function_pointer(a) or function_pointer(b) then
+    return a:same(b) or (written and (c_void(a) or c_void(b)))
+  end
+  const source_type, immutable, volatile = cmodel.normalized(a)
+  const target, readonly, target_volatile = cmodel.normalized(b)
+  if (immutable and not readonly) or (volatile and not target_volatile) then return false end
+  if written or c_void(target) then return true end
+  return not c_void(source_type) or not character_buffer(target)
+end
+
+local function Frame:c_pointer_op(span: source.Span, op: syntax.BinaryOp, a: Expression, b: Expression,
+                                 l: cmodel.CType?, r: cmodel.CType?, token: source.Span): Expression?
+  const p?, q? = pointer_item(l), pointer_item(r)
+  if comparison(op) then
+    local equality = false
+    case op when eq() then equality = true when ne() then equality = true end
+    local valid = false
+    if p and q then
+      if function_pointer(p) or function_pointer(q) then valid = equality and p:same(q)
+      else valid = cmodel.normalized(p):same(cmodel.normalized(q)) or (equality and (c_void(p) or c_void(q))) end
+    elseif equality then
+      if p and b.ty:same(nil_type) then r, valid = l, true
+      elseif q and a.ty:same(nil_type) then l, valid = r, true end
+    end
+    if valid then
+      const ty = self.raw and types.Type.foreign(self.state:c_builtin("int", token)) or boolean_type
+      return Expression(ty, span, ExpressionKind.compare(op, as_c(a, l), as_c(b, r), types.Comparison.foreign()), token)
+    end
+    self.state:problem(span, "Incomparable", "incompatible C pointer comparison")
+    return nil
+  end
+  local result: cmodel.CType?
+  local difference = false
+  case op
+  when add() then
+    if p and r and c_integral(r) then result = l
+    elseif q and l and c_integral(l) then result = r end
+  when sub() then
+    if p and r and c_integral(r) then result = l
+    elseif p and q and cmodel.normalized(p):same(cmodel.normalized(q)) then
+      result, difference = self.state:c_builtin("ptrdiff_t", token), true
+    end
+  end
+  const item = p or q
+  if not result or c_void(item) or function_pointer(item) then
+    self.state:problem(token, "COperator", "invalid C pointer operands for '" .. token:text() .. "'")
+    return nil
+  end
+  self.state:need_layout(item, token)
+  const expr = Expression(types.Type.foreign(result), span, ExpressionKind.binary(op, as_c(a, l), as_c(b, r)), token)
+  if difference and not self.raw then return Expression(integer_type, span, ExpressionKind.from_foreign(expr, integer_type), token) end
+  return expr
+end
+
+local function Frame:c_binary(span: source.Span, left: syntax.Expr, op: syntax.BinaryOp, right: syntax.Expr,
+                              a: Expression, b: Expression, token: source.Span): Expression?
+  const l? = self.state:operand_type(a, left)
+  const r? = self.state:operand_type(b, right)
+  if pointer_item(l) or pointer_item(r) then return self:c_pointer_op(span, op, a, b, l, r, token) end
+  if not l or not r or (not c_integral(l) and float_rank(l) == 0) or (not c_integral(r) and float_rank(r) == 0) then
+    const label = comparison(op) and "Incomparable" or "COperator"
+    self.state:problem(token, label, "C operator '" .. token:text() .. "' requires arithmetic or compatible pointer operands")
+    return nil
+  end
+  local ints = bitwise(op)
+  case op when mod() then ints = true end
+  if ints and not (c_integral(l) and c_integral(r)) then
+    self.state:problem(token, "CIntegerOperator", "C operator '" .. token:text() .. "' requires integer operands")
+    return nil
+  end
+  const x, y = self.state:promote(l, token), self.state:promote(r, token)
+  local lhs, rhs = x, y
+  local shift = false
+  case op when shl() then shift = true when shr() then shift = true end
+  if not shift then lhs = arithmetic_result(x, y); rhs = lhs end
+  const first, second = as_c(a, lhs), as_c(b, rhs)
+  if comparison(op) then
+    const ty = self.raw and types.Type.foreign(self.state:c_builtin("int", token)) or boolean_type
+    return Expression(ty, span, ExpressionKind.compare(op, first, second, types.Comparison.foreign()), token)
+  end
+  return Expression(types.Type.foreign(lhs), span, ExpressionKind.binary(op, first, second), token)
+end
+
+local function Frame:condition_test(input: Expression): Expression?
+  if not self.raw then return self.state:condition(input) end
+  const c? = as_foreign(input.ty)
+  if c and (c_numeric(c) or c_element(c)) then return Expression(boolean_type, input.span, ExpressionKind.c_truth(input)) end
+  self.state:problem(input.span, "RawCondition", "a foreign function condition must have a C scalar type, found " .. input.ty:display())
+  return nil
+end

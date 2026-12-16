@@ -1,0 +1,55 @@
+local function same_scalar(ty: cmodel.CType, row: target.Scalar): boolean
+  case ty
+  when c_bool() then return row.name == "_Bool"
+  when plain_char() then return row.name == "char"
+  when pointer() then return row.name == "size_t"
+  when integer(rank, bits, signed) then return rank == row.rank and bits == row.bits and signed == row.signed
+  when floating(kind) then
+    case kind
+    when f32() then return row.name == "float"
+    when f64() then return row.name == "double"
+    when long_double() then return row.name == "long double"
+    end
+  end
+  return false
+end
+
+local function State:c_extent(raw: cmodel.CType, span: source.Span): (integer?, integer?)
+  const base = cmodel.normalized(raw)
+  case base
+  when tag(_, _, _, _, carrier) then
+    if carrier then return self:c_extent(carrier:ty(), span) end
+    const layout? = self:c_layout(raw, span)
+    if layout then return layout.size, layout.alignment end
+  when array(element, count) then
+    if count then
+      const size?, alignment? = self:c_extent(element, span)
+      if size and size > 0 and count <= 0x7fffffffffffffff // size then return size*count, alignment end
+    end
+  else
+    const sizes = self.destination.runtime_layout.scalars
+    for i = 1, #sizes do
+      const row = sizes[i]
+      if same_scalar(base, row) then return row.bits // 8, row.alignment end
+    end
+  end
+  return nil, nil
+end
+
+local function Frame:c_measure(span: source.Span, annotation: syntax.TypeSyntax, id: syntax.Identifier): Expression?
+  const raw? = self.state:c_type(annotation)
+  if not raw then return nil end
+  if id.text ~= "sizeof" and id.text ~= "alignof" then
+    self.state:problem(id.span, "CTypeMember", "unknown C type operation '" .. id.text .. "'")
+    return nil
+  end
+  const size?, alignment? = self.state:c_extent(raw, id.span)
+  if not size then
+    self.state:problem(span, "IncompleteCType", id.text .. " requires a complete C object type")
+    return nil
+  end
+  local n = size
+  if id.text == "alignof" then n = alignment end
+  const ty = self.raw and types.Type.foreign(self.state:c_builtin("size_t", span)) or integer_type
+  return Expression(ty, span, ExpressionKind.constant(types.Constant.integer(n)))
+end

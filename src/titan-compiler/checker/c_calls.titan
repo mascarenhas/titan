@@ -11,7 +11,7 @@ local function Frame:ffi_target(name: syntax.Identifier): Callee?
     self:ffi_members(probe)
     return nil
   end
-  const question = cmodel.Query(name.text, cmodel.Namespace.ordinary(), name.span)
+  const question = cmodel.Query.value_name(name.text, name.span)
   const decl? = self.state:question(question)
   if not decl then return nil end
   if is_type(decl) then
@@ -43,34 +43,68 @@ local function Frame:ffi_members(probe: Probe)
   end
 end
 
--- Only a direct argument may expose a local's address. Both aliases refer to
--- the same stable binding; no value-result temporaries or copy-back stores.
+-- Both aliases name the same storage, even for a typed Titan sink. A by-value
+-- temporary is handled separately and can only lend a read-only call address.
 local function State:c_address(expr: Expression, target: cmodel.CType): Expression?
   case cmodel.normalized(target)
   when pointer(pointee) then
     case expr.kind
     when read(place) then
+      const raw? = as_foreign(expr.ty)
+      if not raw or c_prototype(raw) then return nil end
+      const target_base, target_const, target_volatile = cmodel.normalized(pointee)
+      const base = cmodel.normalized(raw)
+      if not target_base:same(base) and not (c_void(target_base) and not c_element(base)) then return nil end
+      if temporary_object(expr) then return nil end
+      local declared = raw
       case place
       when binding(binding) then
-        case binding.ty
-        when foreign(actual) then
-          const target_base, target_const, target_volatile = cmodel.normalized(pointee)
-          const actual_base, actual_const, actual_volatile = cmodel.normalized(actual)
-          if (not (binding.is_const or actual_const) or target_const) and
-             (not actual_volatile or target_volatile) and target_base:same(actual_base) then
-            if not target_const then self:take_address(binding, expr.span) end
-            return Expression(types.Type.foreign(target), expr.span, ExpressionKind.address(binding))
-          end
+        if binding.is_const and not target_const then return nil end
+        declared = as_foreign(binding.ty)
+      when c_field(receiver, field) then
+        if not target_const then
+          const pointed? = pointer_item(as_foreign(receiver.ty))
+          if pointed then
+            const _, immutable = cmodel.normalized(pointed)
+            if immutable then return nil end
+          else self:check_c_storage(receiver, expr.span) end
         end
+        declared = field.ty
+        if field.bit_width then return nil end
+      when c_index(_, _, element) then declared = element
+      when c_value(decl) then
+        case decl.category when lvalue(readonly) then if readonly and not target_const then return nil end
+        else return nil end
+        declared = decl.ty
+      else return nil end
+      const _, immutable, volatile = cmodel.normalized(declared)
+      if (immutable and not target_const) or (volatile and not target_volatile) then return nil end
+      case place when binding(binding) then
+        if not target_const then self:take_address(binding, expr.span) end
+        return Expression(types.Type.foreign(target), expr.span, ExpressionKind.address(binding))
       end
+      return Expression(types.Type.foreign(target), expr.span, ExpressionKind.c_address(place))
+    end
+  end
+  return nil
+end
+
+local function State:c_reference(expr: Expression, ty: cmodel.CType): Expression?
+  const item? = pointer_item(ty)
+  const raw? = as_foreign(expr.ty)
+  case expr.kind when read(place) then
+    case place when c_field(_, member) then if member.bit_width then return nil end end
+  end
+  if raw and item then
+    const base, immutable = cmodel.normalized(item)
+    if immutable and not c_element(raw) and (base:same(unqualified(raw)) or c_void(base)) then
+      return Expression(types.Type.foreign(ty), expr.span, ExpressionKind.c_reference(expr))
     end
   end
   return nil
 end
 
 local function State:c_actual(expr: Expression, ty: cmodel.CType, context: string): Actual?
-  const address? = self:c_address(expr, ty)
-  if address then return Actual(address, types.Conversion.identity()) end
   return self:actual(expr, types.Type.foreign(unqualified(ty)), expr.span, context, true)
 end
 
@@ -86,6 +120,10 @@ local function State:variadic_type(ty: types.Type, span: source.Span): cmodel.CT
   case ty
   when foreign(raw) then return raw
   when integer() then return self:c_builtin("lua_Integer", span)
+  when string() then
+    const char? = self:c_builtin("char", span)
+    if not char then return nil end
+    return cmodel.CType.pointer(cmodel.CType.qualified(char, true, false))
   when float() then return cmodel.CType.floating(cmodel.FloatKind.f64())
   when boolean() then return cmodel.CType.c_bool()
   else self:problem(span, "InvalidVararg", "invalid C variadic argument of type " .. ty:display())
@@ -141,9 +179,13 @@ end
 local function Frame:c_named(proto: cmodel.Prototype, name: string, args: const {syntax.NamedArgument},
                              opener: source.Span, actuals: {Actual}, slots: {Slot})
   const labels: {string: integer} = {}
-  for i = 1, #proto.names do
-    const label = proto.names[i]
-    if label ~= "" and label ~= "_" then labels[label] = i end
+  for i = 1, #proto.inputs do
+    const label? = proto.names[i]
+    if not label or label == "" or label == "_" or labels[label] then
+      self.state:problem(opener, "NamedTarget", "named arguments require a C prototype with unique parameter names")
+      return
+    end
+    labels[label] = i
   end
   const used: {integer: boolean} = {}
   for i = 1, #args do
@@ -180,7 +222,9 @@ local function Frame:c_call(span: source.Span, callee: Callee, proto: cmodel.Pro
   if named then
     case callee
     when foreign(_, pointer) then
-      if pointer or proto.variadic then
+      local declared = false
+      if pointer then case pointer.kind when function_address() then declared = true end end
+      if (pointer and not declared) or proto.variadic then
         self.state:problem(opener, "NamedTarget", "named arguments require a direct Titan module function, record function, method, or fixed-arity FFI function")
         return nil
       end

@@ -1,0 +1,96 @@
+-- A carrier is evidence for this compilation, not a public portable enum.
+-- The declared ABI graph includes every wrapper and callback signature.
+local function private_c_graph(raw: cmodel.CType): boolean
+  case raw
+  when tag(origin, kind) then
+    case kind when c_enum() then return true end
+    return origin.name == "" or strings.sub(origin.name, 1, 1) == "@"
+  when qualified(item) then return private_c_graph(item)
+  when pointer(item) then return private_c_graph(item)
+  when typedef(_, base) then return private_c_graph(base)
+  when array(item) then return private_c_graph(item)
+  when function_type(proto) then
+    if proto.variadic then return true end
+    for i = 1, #proto.inputs do if private_c_graph(proto.inputs[i]) then return true end end
+    return private_c_graph(proto.result)
+  end
+  return false
+end
+
+local function State:public_c(at: source.Span, raw: cmodel.CType)
+  if private_c_graph(raw) then
+    self:problem(at, "PrivateCType", "cannot export C FFI type '" .. types.Type.foreign(raw):display() ..
+                 "' from Titan module '" .. self.module.name ..
+                 "'; this non-portable header-defined type remains local to modules that import its header")
+  end
+end
+
+local function has_flexible_member(layout: cmodel.CRecordLayout): boolean
+  const n = layout:physical_count()
+  return n > 0 and layout.fields[n].is_flexible
+end
+
+-- C qualifiers on the pointee do not make a pointer field itself const.
+-- Arrays and nested records, in contrast, are part of the enclosing value.
+local function State:can_assign_object(ty: cmodel.CType, at: source.Span,
+                                     seen: {cmodel.CRecordLayout:boolean}): boolean
+  const base, immutable = cmodel.normalized(ty)
+  if immutable then return false end
+  case base
+  when array(item, count) then return count ~= nil and self:can_assign_object(item, at, seen)
+  when tag(_, kind) then
+    case kind when c_enum() then return true end
+    const layout? = self:c_layout(ty, at)
+    if not layout or has_flexible_member(layout) then return false end
+    if seen[layout] then return true end
+    seen[layout] = true
+    for i = 1, layout:physical_count() do
+      if not self:can_assign_object(layout.fields[i].ty, at, seen) then return false end
+    end
+  end
+  return true
+end
+
+local function State:check_uninitialized(id: syntax.Identifier, ty: types.Type)
+  const raw? = as_foreign(ty)
+  if not raw then return end
+  case cmodel.normalized(raw)
+  when array() then
+    self:problem(id.span, "CArrayInitializer", "local variable '" .. id.text .. "' of C array type '" .. ty:display() .. "' requires an initializer")
+  when tag() then
+    if not self:can_assign_object(raw, id.span, {}) then
+      self:problem(id.span, "CObjectInitializer", "local variable '" .. id.text .. "' of non-assignable C aggregate type '" ..
+                   ty:display() .. "' requires an initializer")
+    end
+  end
+end
+
+-- Only inline storage inherits a temporary origin. A pointer read out of a
+-- by-value result is itself a copy; following it accesses unrelated storage.
+local function temporary_object(input: Expression): boolean
+  const raw? = as_foreign(input.ty)
+  if not raw or pointer_item(raw) then return false end
+  case input.kind
+  when c_literal() then return true
+  when call() then return true
+  when read(place) then
+    case place
+    when c_value(decl) then
+      case decl.category when lvalue() then return false else return true end
+    when c_field(base) then return temporary_object(base)
+    when c_index(base) then return temporary_object(base)
+    end
+  when convert(inner) then return temporary_object(inner)
+  end
+  return false
+end
+
+local function State:check_temporary(expr: Expression, pointer: cmodel.CType, call: boolean): boolean
+  const item? = pointer_item(pointer)
+  if not item then return true end
+  const _, readonly = cmodel.normalized(item)
+  if call and readonly then return true end
+  if not temporary_object(expr) then return true end
+  self:problem(expr.span, "TemporaryCAddress", "'" .. expr.span:text() .. "' points into a temporary; bind the value to a local first")
+  return false
+end

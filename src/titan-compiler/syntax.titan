@@ -99,7 +99,7 @@ end
 
 union InterfaceMember
   field(name: Identifier, annotation: TypeSyntax)
-  method(name: Identifier, signature: SignatureSyntax)
+  method(name: Identifier, signature: SignatureSyntax, keyword: source.Span)
 end
 
 record Binding
@@ -217,6 +217,8 @@ end
 
 union StmtKind
   scope(Block)
+  publish(storage: Expr, body: Block)
+  adopt(token: Expr, body: Block, keyword: source.Span, handler: Block, otherwise: Block?)
   catch_block(body: Block, keyword: source.Span, handler: Block)
   deferred(cleanup: Block)
   raise_error(payload: Expr?, trace: Expr?)
@@ -242,7 +244,8 @@ end
 union DeclKind
   import_module(name: Identifier, path: string, literal: source.Span)
   import_header(path: string, literal: source.Span)
-  raw_func(name: Identifier, parameters: const {Parameter}, result: TypeSyntax?, body: Block)
+  raw_func(name: Identifier, parameters: const {Parameter}, result: TypeSyntax?, body: Block, ellipsis: source.Span?)
+  c_alias(name: Identifier, annotation: TypeSyntax)
   alias(name: Identifier, annotation: TypeSyntax)
   record_type(name: Identifier, fields: const {Field}, type_parameters: const {TypeParameter})
   union_type(name: Identifier, variants: const {Variant}, type_parameters: const {TypeParameter})
@@ -254,10 +257,22 @@ union DeclKind
   variable(is_const: boolean, binding: Binding, initializer: Expr?)
 end
 
+--- One lexical comment; span includes the line terminator for a short
+-- comment. The body excludes the prefix and delimiters of long comments.
+record Comment
+  const span: source.Span
+  const body: source.Span
+  const is_long: boolean
+  const starts_block: boolean
+  const follows_code: boolean
+  const next_token: integer
+end
+
 record FileSyntax
   const file: source.SourceFile
   const declarations: const {Decl}
   const initializer: Block?
+  const comments: const {Comment}
 end
 
 record ModuleSyntax

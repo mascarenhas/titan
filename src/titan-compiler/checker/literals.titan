@@ -2,8 +2,16 @@
 -- order even when a later write to the same record field supersedes it.
 local function Frame:record_literal(span: source.Span, written: const {syntax.Initializer}, ty: types.Type,
                                     owner: types.Owner, fields: const {types.Field}): Expression?
-  const indices: {string: integer} = {}
+  const indices: {string: integer}, final: {string: integer} = {}, {}
   for i = 1, #fields do indices[fields[i].name] = i end
+  for i = 1, #written do
+    case written[i] when named(name) then final[name.text] = i end
+  end
+  const shape = self.state:shape(owner)
+  local site: AllocationSite?
+  case shape when record_type(_, original) then
+    site = AllocationSite(shape, Construction.record_type(owner), original, false, false)
+  end
   const actuals: {Actual}, slots: {Slot} = {}, {}
   local valid = true
   for i = 1, #written do
@@ -16,7 +24,7 @@ local function Frame:record_literal(span: source.Span, written: const {syntax.In
       else
         const field = fields[index]
         self.state:field_fact(name.span, owner, field)
-        const expr? = self:expression(item, 1, field.ty)
+        const expr? = self:expression(item, 1, field.ty, final[name.text] ~= i, nil, final[name.text] == i and site, index)
         if expr then
           const actual? = self.state:actual(expr, field.ty, name.span, "field " .. name.text)
           if actual then actuals[i], slots[index] = actual, Slot.take(i, 1) else valid = false end
@@ -142,7 +150,7 @@ local function Frame:array_literal(span: source.Span, fields: const {syntax.Init
     end
   end
   local selected = qualifier
-  case qualifier when view() then selected = types.Qualifier.mutable() end
+  case qualifier when view() then selected = types.Qualifier.immutable() end
   const ty = types.Type.array(selected, expected or integer_type)
   return Expression(ty, span, ExpressionKind.array(values as const {Expression}))
 end

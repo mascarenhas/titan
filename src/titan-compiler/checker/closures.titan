@@ -64,7 +64,12 @@ local function Frame:capture_use(binding: Binding, owner: CaptureContext?, occur
                          binding.name .. "' in anonymous function")
     end
     if context.immediate then inventory.inlined[binding] = true
-    else inventory.captured[binding] = true end
+    elseif not inventory.captured[binding] then
+      -- Restoring a closure checks the captured value even if its inferred
+      -- type never appears in a written annotation or a member access.
+      self.state:require_nominal(binding.ty)
+      inventory.captured[binding] = true
+    end
     context = context.parent
   end
 end
@@ -84,8 +89,8 @@ local function Frame:lambda_type(span: source.Span, params: const {syntax.Lambda
   for i = 1, #params do
     const id = params[i].name
     const annotation? = params[i].annotation
-    if annotation then inputs[i] = self.state:resolve(annotation)
-    elseif context then inputs[i] = context.inputs[i]
+    if annotation then inputs[#inputs + 1] = self.state:resolve(annotation)
+    elseif context then inputs[#inputs + 1] = context.inputs[i]
     else self.state:problem(id.span, "LambdaParameter", "cannot infer type of parameter '" .. id.text ..
                             "'; annotate it or use the lambda where its type is known") end
     if names[id.text] and id.text ~= "_" then
@@ -125,7 +130,7 @@ local function Frame:closure(span: source.Span, params: const {syntax.LambdaPara
   -- immediate calls inside its body. Lexical visibility is still bounded.
   const child = Frame(self.state, scope(self.current), {}, false, sig.results, false, immediate and self.frontier, false,
                       false, false, nil, nil, false, context, sig.vararg, sig.flex,
-                      self.vararg ~= nil or self.hidden_vararg == true)
+                      self.vararg ~= nil or self.hidden_vararg == true, self.adoption)
   const bindings: {Binding} = {}
   for i = 1, #params do bindings[i] = child:declare(params[i].name, sig.inputs[i], false, true, false) end
   const block = child:block(body)

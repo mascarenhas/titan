@@ -28,6 +28,7 @@ local function identifier(decl: syntax.Decl): syntax.Identifier?
   when func(name) then return name
   when import_module(name) then return name
   when import_header() then return nil
+  when c_alias() then return nil
   when raw_func(name) then return name
   when record_type(name) then return name
   when union_type(name) then return name
@@ -97,6 +98,7 @@ local function State:import_entries(members: Scope?, module: string, entries: co
     const item = entries[i]
     if owners == self.private_owners then self:source_entry(item) end
     const name = item:name()
+    const label = declaration_key(item)
     local publish = true
     case item
     when record_type(owner) then owners[owner_key(owner)] = item; if members then members:add_type(item) end
@@ -106,15 +108,23 @@ local function State:import_entries(members: Scope?, module: string, entries: co
       if members then members:add_type(item); publish = members.names[name] == nil end
     when alias() then
       if members then members:add_type(item); publish = members.names[name] == nil end
+    when raw(entry) then
+      if members then
+        const raw = raw_symbol(entry.module, entry.name, false, entry.prototype)
+        members:put(Symbol(name, SymbolKind.raw(raw), nil, docs[name], #members.ordered + 1))
+        publish = false
+      end
     when func(fn) then
       if fn.owner then
         const index = owners == self.owners and self.defs.members or self.defs.private_members
-        index[member_key(fn.owner, fn.name)] = fn
+        const key = member_key(fn.owner, fn.name)
+        if self.probe and not index[key] then self.member_order[#self.member_order + 1] = fn end
+        index[key] = fn
         publish = false
       end
     end
     if publish and members then
-      members:put(Symbol(name, SymbolKind.declaration(module, item), nil, docs[name], #members.ordered + 1))
+      members:put(Symbol(name, SymbolKind.declaration(module, item), nil, docs[label], #members.ordered + 1))
     end
   end
 end
@@ -145,6 +155,9 @@ local function State:import_module(alias: syntax.Identifier, path: string, span:
   for i = 1, #view.docs do docs[view.docs[i].key] = view.docs[i].document end
   self:import_entries(members, name, view.exports, docs, self.owners)
   if private then
+    case imported when source(_, _, _, _, hidden) then
+      if hidden then for i = 1, #hidden do docs[hidden[i].key] = hidden[i].document end end
+    end
     const first = self.source_orders[name] == nil
     if first then
       self.source_orders[name] = order
@@ -165,7 +178,11 @@ local function State:import_module(alias: syntax.Identifier, path: string, span:
   self:include_layouts(view)
   self.registered[name] = true
   self.imports[#self.imports + 1] = types.Import(name, required)
-  self.top:put(Symbol(alias.text, SymbolKind.namespace(name, members), alias.span, nil, order))
+  if required or not self.docs.by_module[name] then self.docs.by_module[name] = docs end
+  const doc? = docs[types.DocKey.module_doc():pack()]
+  self.top:put(Symbol(alias.text, SymbolKind.namespace(name, members), alias.span, doc, order))
+  self.facts[#self.facts + 1] = {span = alias.span, definition = alias.span, ty = nil_type,
+    detail = "module " .. name, documentation = doc, owner = nil, member = nil}
 end
 
 local function State:include_layouts(view: types.InterfaceSnapshot)
@@ -187,6 +204,11 @@ local function State:recover_owner(module: string)
   const view? = self.catalog:public_view(module)
   if not view or view.name ~= module or view.abi_key ~= self.destination.abi_key then return end
   self:import_entries(nil, module, view.exports, nil, self.owners)
+  if #view.docs > 0 then
+    const docs: {string: types.Document} = {}
+    for i = 1, #view.docs do docs[view.docs[i].key] = view.docs[i].document end
+    self.docs.by_module[module] = docs
+  end
   self:include_layouts(view)
 end
 
@@ -227,6 +249,10 @@ local function State:variable(decl: syntax.Decl, order: integer, is_const: boole
     value_expr = self:adjust(literal(name.span, syntax.Literal.nil_value()), ty, "module initializer")
   end
   if ty == nil or value_expr == nil then return end
+  if init then
+    const stored? = Initializer(self, init.span, false):visit(value_expr, false)
+    if is_const and stored then self.callable_constants[name.text] = stored end
+  end
   self:require_nominal(ty)
   if not decl.is_local then self:public_type(decl.span, ty) end
   const item = types.Export.variable(name.text, ty, is_const)
@@ -241,8 +267,10 @@ local function State:body(decl: syntax.Decl, callable: types.Callable, params: c
                           body: syntax.Block): Function
   const sig = callable.declared
   self.defs.current = self.defs.scopes[decl]
+  local sites: {const {Expression}}?
+  for i = 1, #sig.results do if mutable_array(sig.results[i]) then sites = {}; break end end
   const frame = Frame(self, scope(self.top), {}, false, sig.results, false, nil, false, false, false,
-                      nil, nil, nil, nil, sig.vararg, sig.flex)
+                      nil, nil, nil, nil, sig.vararg, sig.flex, nil, nil, sites)
   local receiver: Binding?
   if callable.receiver then
     receiver = Binding("self", callable.receiver, false, StorageClass.local_value(), decl.span)
@@ -252,6 +280,7 @@ local function State:body(decl: syntax.Decl, callable: types.Callable, params: c
   for i = 1, #params do bindings[i] = frame:declare(params[i].name, sig.inputs[i], false, true, false) end
   const block = frame:block(body)
   frame:check_return_coverage(decl.span)
+  if sites then self.linear:function_results(callable, sites) end
   self.defs.current = nil
   return Function(callable, bindings as const {Binding}, block, decl.span, receiver)
 end
@@ -261,6 +290,7 @@ local function State:program(): CheckedModule?
   const decls = module.declarations
   const stores: {Statement}, functions: {Function} = {}, {}
   const exports: {types.Export}, private: {types.Export} = {}, {}
+  const surface: {types.Export} = {}
   for i = 1, #decls do
     if self:cancelled() then return nil end
     const decl = decls[i]
@@ -292,12 +322,14 @@ local function State:program(): CheckedModule?
     if symbol and self.first[id.text] == decl then
       case symbol.kind
       when raw(entry) then
+        if not entry.is_local then
+          exports[#exports + 1] = types.Export.raw(types.RawEntry(module.name, entry.name, entry:prototype()))
+        end
         case decl.kind
         when raw_func(_, params, _, body) then self:raw_body(entry, params, body, decl.span)
         end
       when declaration(_, item) then
-        const entries = decl.is_local and private or exports
-        local view = item
+        local projection: types.Export?
         case item
         when func(callable) then
           case decl.kind
@@ -307,19 +339,21 @@ local function State:program(): CheckedModule?
           case decl.kind
           when record_type(_, written) then
             if generated then functions[#functions + 1] = constructor_body(ctor, written, decl.span) end
-            if not decl.is_local then
-              view = self:public_record(owner, fields, written, item, ctor)
-              if view ~= item then private[#private + 1] = item end
-            end
+            projection = self:public_record(owner, fields, written, item, ctor)
           end
         when union_type(owner, variants) then
           case decl.kind
           when union_type(_, written) then
-            const public = publish_union(item, owner, variants, written, functions)
-            if not decl.is_local and public ~= item then private[#private + 1] = item; view = public end
+            projection = publish_union(item, owner, variants, written, functions)
           end
         end
-        entries[#entries + 1] = view
+        if decl.is_local then
+          private[#private + 1] = item
+          if projection then surface[#surface + 1] = projection end
+        else
+          exports[#exports + 1] = projection or item
+          if projection and projection ~= item then private[#private + 1] = item end
+        end
       end
     end
   end
@@ -340,7 +374,7 @@ local function State:program(): CheckedModule?
   self:retain_declarations(exports)
   self:retain_declarations(private)
   const snapshot = types.InterfaceSnapshot(module.name, self.destination.abi_key,
-      exports as const {types.Export}, self.imports as const {types.Import}, {}, {}, {})
+      exports as const {types.Export}, self.imports as const {types.Import}, {}, {}, self.docs.public as const {types.NamedDoc})
   return {
     name = module.name, target = self.destination, functions = functions as const {Function},
     initializer = init, requirements = self.requirements as const {types.Requirement},
@@ -350,30 +384,36 @@ local function State:program(): CheckedModule?
     c_declarations = unit and unit.answer and unit.answer.declarations or {},
     observations = unit and unit.answer and unit.answer.observations or {},
     declared = snapshot, private_entries = private as const {types.Export},
+    local_nominals = surface as const {types.Export},
+    private_docs = self.docs.private as const {types.NamedDoc},
     dependencies = self.layouts as const {types.Layout},
     imported_shapes = self.imported_shapes as const {types.Export},
     method_spans = self.defs.method_spans,
     cells = self:boxed_bindings(), inlined = self.capture.inlined,
+    consumes = self.linear.consume,
   }
 end
 
 local function run(module: syntax.ModuleSyntax, imports: const {Imported}, destination: target.TargetSpec,
                    probe: Probe?, cancel: diagnostic.Cancel, config: ForeignConfig?,
-                   catalog: cmodel.Answer?, public_catalog: Catalog?): (State, CheckedModule?)
+                   catalog: cmodel.Answer?, public_catalog: Catalog?,
+                   previous: (const {cmodel.Query})?): (State, CheckedModule?)
   const state: State = {
     module = module, destination = destination, cancel = cancel, top = scope(nil), first = {}, defs = definitions(),
+    docs = documents(), member_order = {}, local_methods = {}, callable_constants = {},
     issues = {}, facts = {}, imports = {}, layouts = {}, layout_owners = {},
-    witnesses = {}, checking_pairs = {}, frontier = nil, capture = CaptureState({}, {}, {}, {}),
+    witnesses = {}, checking_pairs = {}, frontier = nil, capture = CaptureState({}, {}, {}, {}), linear = Linearity({}, {}, {}),
     requirements = {}, required = {}, nominals = {}, owners = {},
     private_owners = {}, imported_shapes = {}, source_orders = {}, source_calls = {}, source_variables = {},
-    catalog = public_catalog, registered = {}, retained = {}, probe = probe, c = nil, stopped = false,
+    catalog = public_catalog, foreign_config = config, registered = {}, retained = {}, probe = probe, c = nil, stopped = false,
   }
   if state:cancelled() then return state, nil end
   state:reserve()
+  for i = 1, #module.files do state.docs:file(module.files[i], i == 1, state) end
   if state:cancelled() then return state, nil end
   state:load_imports(imports)
   if state:cancelled() then return state, nil end
-  state:headers(config, catalog)
+  state:headers(config, catalog, previous)
   if #state.issues > 0 and not probe then return state, nil end
   state:prepare_types()
   state:signatures()
@@ -387,9 +427,9 @@ end
 function check(module: syntax.ModuleSyntax, imports: const {Imported}, target: target.TargetSpec,
                queries: cmodel.Queries?, cancel: diagnostic.Cancel,
                foreign_config: ForeignConfig?, public_catalog: Catalog?): diagnostic.Result<|Check|>
-  local catalog: cmodel.Answer?
+  local catalog: cmodel.Answer?, previous: (const {cmodel.Query})?
   while true do
-    const state, checked? = run(module, imports, target, nil, cancel, foreign_config, catalog, public_catalog)
+    const state, checked? = run(module, imports, target, nil, cancel, foreign_config, catalog, public_catalog, previous)
     if state:cancelled() then return diagnostic.Result.cancelled() end
     if checked then return diagnostic.Result.ok(Check(checked, {}, state.facts as const {Fact})) end
     const unit? = state.c
@@ -402,7 +442,12 @@ function check(module: syntax.ModuleSyntax, imports: const {Imported}, target: t
     end
     -- Each batch supersedes the complete previous TU. No part of a provisional
     -- check (including its diagnostics and navigation facts) is published.
-    case queries:resolve(target, unit.environment, unit.questions as const {cmodel.Query}, cancel)
+    if previous and #previous == #unit.questions then
+      const issue = diagnostic.Reason.external(nil, "IncompleteCAnswer", "C service omitted a requested declaration")
+      return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.foreign(), diagnostic.Severity.error(), issue)})
+    end
+    previous = unit.questions as const {cmodel.Query}
+    case queries:resolve(target, unit.environment, previous, cancel)
     when ok(answer) then catalog = answer
     when cancelled() then return diagnostic.Result.cancelled()
     when failed(issues) then

@@ -25,6 +25,12 @@ end
 
 local function State:c_name(name: syntax.Identifier): cmodel.CType?
   const word = name.text
+  const alias? = self.c and self.c.aliases[word]
+  if alias then return self:foreign_alias(alias) end
+  if word == "signed" or word == "signed int" then return self:c_builtin("int", name.span) end
+  if word == "unsigned" then return self:c_builtin("unsigned int", name.span) end
+  if word == "titan_scope" or word == "titan_scope_token" then self:runtime_header("titan/scope.h", name.span)
+  elseif word == "lua_State" then self:runtime_header("lua.h", name.span) end
   if c_integrals[word] or word == "void" or word == "bool" or word == "float" or
      word == "double" or word == "long double" then return self:c_builtin(word, name.span) end
   const decl? = self:question(cmodel.Query.type_name(word, name.span))
@@ -88,6 +94,12 @@ local function State:c_annotation(written: syntax.TypeSyntax): types.Type?
   const ty? = self:c_type(written)
   if not ty then return nil end
   if c_void(ty) then self:problem(written.span, "VoidValue", "void is not a value type"); return nil end
+  case cmodel.normalized(ty) when tag(origin, _, complete) then
+    if not complete then
+      self:problem(written.span, "IncompleteType", "incomplete C type '" .. origin.name .. "'")
+      return nil
+    end
+  end
   return types.Type.foreign(ty)
 end
 
@@ -106,6 +118,7 @@ local function accepts_c(from: types.Type, to: cmodel.CType): boolean
   when floating() then return from:same(float_type) or from:same(integer_type)
   when c_bool() then return from:same(boolean_type) or from:same(integer_type)
   when pointer() then return from:same(nil_type)
+  when array(_, count) then return count == nil and from:same(nil_type)
   end
   return false
 end
@@ -116,6 +129,7 @@ local function from_c(from: cmodel.CType, to: types.Type): boolean
   when plain_char() then return to:same(integer_type)
   when floating() then return to:same(float_type)
   when c_bool() then return to:same(boolean_type) or to:same(integer_type)
+  when tag(_, _, _, _, carrier) then return carrier ~= nil and to:same(integer_type)
   when pointer() then return to:same(boolean_type)
   end
   return false
@@ -127,21 +141,14 @@ local function c_numeric(ty: cmodel.CType): boolean
   when plain_char() then return true
   when floating() then return true
   when c_bool() then return true
+  when tag(_, _, _, _, carrier) then return carrier ~= nil
   else return false
   end
 end
 
 local function Frame:cast_target(annotation: syntax.TypeSyntax): types.Type?
   local target: types.Type?
-  if self.raw then
-    -- An unprefixed name in a raw body belongs to the C namespace.
-    case annotation.kind
-    when named(name) then
-      const c_type? = self.state:c_name(name)
-      if c_type then target = types.Type.foreign(c_type) end
-    when float() then target = types.Type.foreign(cmodel.CType.floating(cmodel.FloatKind.f32()))
-    else self.state:problem(annotation.span, "ExpectedCType", "expected an unprefixed C type")
-    end
+  if self.raw then target = self.state:c_annotation(annotation)
   else target = self.state:resolve(annotation) end
   return target
 end

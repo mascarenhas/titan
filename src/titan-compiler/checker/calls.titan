@@ -14,7 +14,15 @@ local function Frame:callee(expr: syntax.Expr): (Callee?, types.Signature?, type
     if self:is_ffi(receiver) then return self:ffi_target(name), nil, nil, nil, nil end
   end
   const raw? = self:raw_designator(expr, true)
-  if raw then return Callee.raw(raw), nil, nil, nil, nil end
+  if raw then
+    if raw.module ~= self.state.module.name and (not raw.is_local or self.state.c:producer_only(raw)) then
+      const proto = raw:prototype()
+      const pointer = Expression(types.Type.foreign(c_pointer_type(proto)), expr.span, ExpressionKind.function_address(raw))
+      const bridge = cmodel.Adapter.forward(self.state:bridge_name(), nil, proto, {})
+      return Callee.foreign(bridge, pointer), nil, nil, nil, nil
+    end
+    return Callee.raw(raw), nil, nil, nil, nil
+  end
   local access: Access?, computed: Expression?
   const record_symbol? = self:record_namespace(expr)
   if record_symbol then
@@ -99,7 +107,19 @@ end
 
 local function State:actual(expr: Expression, target: types.Type, span: source.Span, context: string,
                             temporary_ok: boolean?): Actual?
-  if borrow_target(target) then
+  if self:copied_scope(expr, target, context) then return nil end
+  const proven? = self:constant_sink(expr, target, context)
+  if proven then return Actual(proven, types.Conversion.identity()) end
+  const freeze? = self:linear_freeze(expr, target)
+  if freeze then return Actual(freeze, types.Conversion.identity()) end
+  const pointer? = borrow_target(target)
+  if pointer then
+    const address? = self:c_address(expr, pointer)
+    if address then return Actual(address, types.Conversion.identity()) end
+    if temporary_ok == true then
+      const temporary? = self:c_reference(expr, pointer)
+      if temporary then return Actual(temporary, types.Conversion.identity()) end
+    end
     const before = #self.issues
     const borrowed? = self:borrow(expr, target, false, temporary_ok == true, context)
     if borrowed then return Actual(borrowed, types.Conversion.identity()) end
@@ -111,8 +131,35 @@ local function State:actual(expr: Expression, target: types.Type, span: source.S
   return Actual(apply_plan(expr, target, plan), types.Conversion.identity())
 end
 
+local record AllocationSite
+  const shape: types.Export
+  const construction: Construction
+  const fields: const {types.Field}
+  const variant: boolean
+  fused: boolean
+end
+
+local function State:allocation_site(fn: types.Callable?): AllocationSite?
+  if not fn or not fn.owner or fn.receiver then return nil end
+  const item? = self:shape(fn.owner)
+  if item then
+    case item
+    when record_type(owner, fields, generated, ctor) then
+      if generated and ctor == fn then return AllocationSite(item, Construction.record_type(owner), fields, false, false) end
+    when union_type(owner, variants) then
+      for i = 1, #variants do
+        const variant = variants[i]
+        if variant.constructor == fn then
+          return AllocationSite(item, Construction.variant(owner, variant), variant.parts, true, false)
+        end
+      end
+    end
+  end
+  return nil
+end
+
 local function Frame:named(callable: types.Callable, inputs: const {types.Type}, args: const {syntax.NamedArgument},
-                           opener: source.Span, actuals: {Actual}, slots: {Slot}, prepared: {Expression}?)
+                           opener: source.Span, actuals: {Actual}, slots: {Slot}, prepared: {Expression}?, site: AllocationSite?)
   const indices: {string: integer} = {}
   local available: string?
   for i = 1, #callable.names do
@@ -124,7 +171,8 @@ local function Frame:named(callable: types.Callable, inputs: const {types.Type},
     const field = args[i]
     const name = field.name.text
     const index? = indices[name]
-    const expr? = (prepared and prepared[i]) or self:expression(field.expression, 1, index and inputs[index])
+    const expr? = (prepared and prepared[i]) or self:expression(field.expression, 1, index and inputs[index], false, nil,
+                                                                 site, index)
     if index == nil then
       available = available or available_parameters(callable.names)
       self.state:problem(field.name.span, "UnknownArgument", "function '" .. callable:qualified_name() ..
@@ -221,6 +269,11 @@ end
 local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {syntax.Expr},
                           named: (const {syntax.NamedArgument})?, opener: source.Span?, demand: integer,
                           expected: types.Type?, list: ListDemand?): Expression?
+  case callee.kind when member(receiver, name) then
+    if name.text == "titan_record_field" and self:is_ffi(receiver) then
+      return self:record_field(span, args, named ~= nil)
+    end
+  end
   const base, outer_args? = strip_application(callee)
   local target?, declaration?, direct?, receiver?, dynamic? = self:callee(base)
   const start = opener or source.Span(span.file, callee.span.limit, callee.span.limit + 1)
@@ -261,6 +314,7 @@ local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {s
     end
   end
   const actuals: {Actual}, slots: {Slot} = {}, {}
+  const site? = self.state:allocation_site(direct)
   local varargs: Varargs?
   if named then
     if direct == nil then
@@ -272,9 +326,11 @@ local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {s
                          direct:qualified_name() .. "'")
       return nil
     end
-    self:named(direct, sig.inputs, named, start, actuals, slots, prepared)
+    self:named(direct, sig.inputs, named, start, actuals, slots, prepared, site)
   else
-    if not evaluated then evaluated = self:values(args, #sig.inputs, sig.inputs, false, sig.vararg, prepared) end
+    if not evaluated then
+      evaluated = self:values(args, #sig.inputs, sig.inputs, false, sig.vararg, prepared, nil, nil, site)
+    end
     if not evaluated then return nil end
     varargs = self:pass(evaluated, sig, direct and direct:qualified_name() or callee.span:text(), start, actuals, slots)
   end
@@ -288,7 +344,12 @@ local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {s
   end
   const results? = self.state:result_plan(sig, demand, list, start)
   if not results then return nil end
-  const plan = CallPlan(target, receiver, actuals as const {Actual}, slots as const {Slot}, results, application, varargs)
+  local construction: Construction?
+  if site and site.fused then
+    construction = site.construction
+    if not site.variant then self.state:require_entry(direct.module, site.shape, true) end
+  end
+  const plan = CallPlan(target, receiver, actuals as const {Actual}, slots as const {Slot}, results, application, varargs, construction)
   const visible = sig.results[1] or (sig.flex and sig.flex:optional()) or nil_type
   return Expression(visible, span, ExpressionKind.call(plan))
 end

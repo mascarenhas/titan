@@ -57,9 +57,20 @@ end
 
 local function conversion(from: types.Type, to: types.Type): types.Conversion?
   if from:same(to) then return types.Conversion.identity() end
+  case to
+  when foreign(raw) then
+    if lua_tag(raw, "TValue") and lua_compatible(from) then return types.Conversion.to_tvalue(raw) end
+    if udata_pointer(raw) and userdata_type(from) then return types.Conversion.to_udata(raw) end
+  end
   case from
-  when foreign() then
-    if to:same(value_type) and guardable(from) then return types.Conversion.wrap(to) end
+  when foreign(raw) then
+    if lua_tag(raw, "TValue") and lua_compatible(to) then return types.Conversion.from_tvalue(to) end
+    if udata_pointer(raw) and (to:same(value_type) or userdata_type(to)) then return types.Conversion.from_udata(to) end
+    case to
+    when foreign(target) then
+      if pointer_conversion(raw, target, false) then return types.Conversion.foreign(target) end
+    end
+    if to:same(value_type) and (guardable(from) or pointer_item(raw)) then return types.Conversion.wrap(to) end
     return nil
   end
   case to
@@ -80,12 +91,12 @@ local function conversion(from: types.Type, to: types.Type): types.Conversion?
   return nil
 end
 
-local function widening(from: types.Type, to: types.Type): boolean
+local function State:widening(from: types.Type, to: types.Type): boolean
   case from
   when array(_, a) then
     case to
     when array(qualifier, b) then
-      case qualifier when view() then return consistent(a, b) end
+      case qualifier when view() then return self:consistent(a, b) end
     end
   end
   return false
@@ -105,7 +116,7 @@ local function State:assignment(from: types.Type, to: types.Type, span: source.S
     end
     return types.Adjustment.scalar(step)
   end
-  if widening(from, to) then return types.Adjustment.view(to) end
+  if self:widening(from, to) then return types.Adjustment.view(to) end
   const a, b = from:required(), to:required()
   if a ~= from or b ~= to then
     const inner? = self:assignment(a, b, span, publish)
@@ -114,12 +125,18 @@ local function State:assignment(from: types.Type, to: types.Type, span: source.S
     return types.Adjustment.optional(absent, b ~= to, inner)
   end
   case a
-  when nominal() then return self:wrapper(a, b, span, publish)
+  when nominal(owner, args) then
+    case b when nominal(other, supplied) then
+      if owner:same(other) and self:same_application(owner, args, supplied) then
+        return types.Adjustment.view(b)
+      end
+    end
+    return self:wrapper(a, b, span, publish)
   when parameter() then
     const bound? = self:constraint(a)
     if bound and bound:same(b) then return types.Adjustment.view(b) end
   end
-  const plan? = component(a, b)
+  const plan? = self:component(a, b)
   if plan then
     case plan when callable() then self:require_nominal(a); self:require_nominal(b) end
   end
@@ -169,8 +186,16 @@ local function State:adjustment(span: source.Span, from: types.Type, to: types.T
   return plan
 end
 
-local function State:adjust(expr: Expression, to: types.Type, context: string, temporary_ok: boolean?): Expression?
-  if borrow_target(to) then
+local function State:adjust(expr: Expression, to: types.Type, context: string, temporary_ok: boolean?,
+                            field: cmodel.CField?): Expression?
+  const proven? = self:constant_sink(expr, to, context, field)
+  if proven then return proven end
+  const freeze? = self:linear_freeze(expr, to)
+  if freeze then return freeze end
+  const pointer? = borrow_target(to)
+  if pointer then
+    const address? = self:c_address(expr, pointer)
+    if address then return address end
     const before = #self.issues
     const borrowed? = self:borrow(expr, to, false, temporary_ok == true, context)
     if borrowed then return borrowed end
@@ -186,7 +211,11 @@ end
 local function State:condition(expr: Expression): Expression?
   case expr.ty
   when boolean() then return expr
-  when foreign() then return self:adjust(expr, boolean_type, "condition")
+  when foreign(raw) then
+    if c_numeric(raw) and not from_c(raw, boolean_type) then
+      return Expression(boolean_type, expr.span, ExpressionKind.convert(expr, types.Conversion.test(boolean_type)))
+    end
+    return self:adjust(expr, boolean_type, "condition")
   else return Expression(boolean_type, expr.span, ExpressionKind.convert(expr, types.Conversion.test(boolean_type)))
   end
 end

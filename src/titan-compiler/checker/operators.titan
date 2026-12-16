@@ -49,9 +49,9 @@ local function State:comparable(a: types.Type, b: types.Type): types.Comparison?
       if owner:same(other) and self:same_application(owner, args, params) then return types.Comparison.identity() end
     end
   when array(_, item) then
-    case y when array(_, element) then if consistent(item, element) then return types.Comparison.identity() end end
-  when map() then if consistent(x, y) then return types.Comparison.map() end
-  when callable() then if consistent(x, y) then return types.Comparison.identity() end
+    case y when array(_, element) then if self:consistent(item, element) then return types.Comparison.identity() end end
+  when map() then if self:consistent(x, y) then return types.Comparison.map() end
+  when callable() then if self:consistent(x, y) then return types.Comparison.identity() end
   when foreign(raw) then
     if x:same(y) then
       case cmodel.normalized(raw)
@@ -141,7 +141,7 @@ local function State:logical(span: source.Span, a: Expression, b: Expression, is
       b = adjusted
     end
   elseif lhs:required():same(rhs) or lhs:same(rhs) then result = rhs
-  elseif widening(rhs, lhs:required()) then
+  elseif self:widening(rhs, lhs:required()) then
     result = lhs:required()
     b = self:adjust(b, result, "right hand side of 'or'")
   elseif lhs:same(value_type) or rhs:same(value_type) then
@@ -209,6 +209,7 @@ local function Frame:binary(span: source.Span, left: syntax.Expr, op: syntax.Bin
   end
   const b? = self:expression(right, 1, context)
   if not a or not b then return nil end
+  if in_c_mode(op, a.ty, b.ty) then return self:c_binary(span, left, op, right, a, b, token) end
   case op
   when eq() then return self.state:compare(span, op, a, b, true, token)
   when ne() then return self.state:compare(span, op, a, b, true, token)
@@ -246,6 +247,15 @@ end
 local function State:unary(span: source.Span, op: syntax.UnaryOp, input: Expression, token: source.Span): Expression?
   if self:rigid_operator(input.ty, token) then return nil end
   const ty = input.ty:required()
+  const raw? = as_foreign(ty)
+  if raw then
+    local arithmetic = false
+    case op when negate() then arithmetic = c_numeric(raw) when bit_not() then arithmetic = c_integral(cmodel.normalized(raw)) end
+    if arithmetic then
+      const promoted = self:promote(cmodel.normalized(raw), token)
+      return Expression(types.Type.foreign(promoted), span, ExpressionKind.unary(op, as_c(input, promoted)), token)
+    end
+  end
   case op
   when logical_not() then
     const test? = self:condition(input)
@@ -276,6 +286,7 @@ local function State:unary(span: source.Span, op: syntax.UnaryOp, input: Express
       return Expression(integer_type, span, ExpressionKind.string_length(text), token)
     end
     if collection_length(ty) then
+      self.linear:allow_builder_read(input)
       const collection = self:adjust(input, ty, "length")
       return Expression(integer_type, span, ExpressionKind.length(collection), token)
     end

@@ -551,6 +551,29 @@ function test_scope_and_frontier(_: test.Context)
   end
 end
 
+function test_callback_initialization_boundaries(_: test.Context)
+  const anonymous = reject("const x=(function():integer return 3 end)()", "InitializerDependency")
+  test.assert(anonymous.message == "type error: module variable initializer cannot expose an anonymous function to a call")
+  reject("const a=function():integer return 1 end const b=a const c=b()", "InitializerDependency")
+  const own = "record Row x:integer end function Row:get():integer return self.x end const row=Row(1) "
+  reject(own .. "const field=row:get()", "InitializerDependency")
+  const stored = program(own .. "const later=row:get const scalar=row.x")
+  test.assert(#stored.initializer.statements == 3)
+  const provider = library([[function apply(f:function():integer):integer return f() end
+function ignore(n:integer):integer return n end]])
+  const start = "local p=import 'utils' "
+  const invalid = {"p.apply(function():integer return 1 end)", "p.ignore(1,function() end)",
+                   "p.ignore(1, {function() end})", "p.ignore(1, {['key']=function() end})"}
+  for i = 1, #invalid do
+    const text = start .. "const result=" .. invalid[i]
+    expect_error(consumer(text, provider:source_view()), "InitializerDependency")
+  end
+  const safe = checked(consumer(start .. "const result=p.ignore(2)", provider:source_view()))
+  test.assert(#safe.initializer.statements == 1)
+  const dead = program("function run() raise 'stop' local x=missing end")
+  test.assert(#dead.functions[1].body.statements == 1)
+end
+
 function test_const_module_initialization(_: test.Context)
   const initialized = reject("const x = 1; do x = 4 end", "ConstModuleVariable")
   test.assert(initialized:format() == "app.titan:1:17: type error: cannot assign to const module variable 'x'")
@@ -643,6 +666,57 @@ function test_result_demand(_: test.Context)
     end
   end
   reject("function side() end function run() local x = side() end", "NoResults")
+end
+
+local function frozen(module: checker.CheckedModule, expression: checker.Expression): boolean
+  case expression.kind when adjust(_, plan) then
+    case plan when array_freeze() then return module:consumes_array(plan) end
+  end
+  raise "missing Array freeze plan"
+end
+
+function test_linear_array_and_shared_views(_: test.Context)
+  const module = program([[function builder(n:integer):const {integer}
+  local a:{integer}={}
+  for i=1,n do a[#a+1]=i end
+  return a as const {integer}
+end
+function exposed():const {integer}
+  local a={1}
+  local b=a
+  return a as const {integer}
+end
+function later():integer
+  local a={2}
+  local b=a as const {integer}
+  a[1]=3
+  return b[1]
+end
+function escaped():const {integer}
+  local a={1}
+  local f=function():integer return #a end
+  return a as const {integer}
+end
+function fresh():{integer} local items={4} items[2]=5 return items end
+function consumer():const {integer} return fresh() end
+function readonly():const? {integer} return {7} end]])
+  test.assert(frozen(module, returned(module.functions[1].body)))
+  test.assert(not frozen(module, returned(module.functions[2].body)))
+  case module.functions[3].body.statements[2].kind
+  when bind(_, values) then test.assert(not frozen(module, values[1]))
+  else raise "missing defensive copy" end
+  test.assert(not frozen(module, returned(module.functions[4].body)))
+  test.assert(frozen(module, returned(module.functions[6].body)))
+  case returned(module.functions[7].body).kind
+  when adjust(input, _) then
+    case input.ty when array(q) then case q when immutable() then else raise "wrong concrete tag" end
+    else raise "not a readonly Array" end
+  else raise "missing transparent view" end
+  reject("function no(x:{integer}):const {integer} return x end", "TypeMismatch")
+  reject([[function build():{integer} local values={1} local alias=values return values end
+function use():const {integer} return build() end]], "TypeMismatch")
+  reject([[function build():{integer} return {1} end
+function use():const {integer} local f=build return f() end]], "TypeMismatch")
 end
 
 function test_array_constructor_and_mutation(_: test.Context)
@@ -1184,6 +1258,52 @@ function run(v:u.View):u.Miles return u.View + u.Miles() end]], 1)
   end
 end
 
+function test_inferred_capture_requirements(_: test.Context)
+  const owner = library([[record Row n:integer end
+union Token known(integer) local hidden() end]])
+  const facade = ok(checker.assemble("facade", {parse(file("facade", [[local base=import "utils"
+function row():base.Row return base.Row(1) end
+function token():base.Token return base.Token.known(2) end
+function consume(row:base.Row, token:base.Token) end]], 1))}))
+  const api = checker.Imported.public(checked(inspect(facade, {owner:source_view()})):declared_interface())
+  const catalog = CapturedOwners(owner:declared_interface(), 0)
+  const prefix = [[local f=import "facade"
+function use()
+  const row=f.row()
+  local token=f.token();
+]]
+  const immediate = assemble(file("immediate", prefix .. [[
+  (function() f.consume(row,token) end)()
+end]], 1))
+  const light = checked(ok(checker.check(immediate, {api}, destination(), nil, After(nil), nil, catalog)))
+  test.assert(catalog.reads == 0 and #light:declared_interface().imports == 1)
+  const nested = assemble(file("nested", prefix .. [[
+  const outer=function() returner(function() f.consume(row,token) end) end
+  token=f.token()
+  outer()
+end
+local function returner(cb:function()) cb() end]], 1))
+  const module = checked(ok(checker.check(nested, {api}, destination(), nil, After(nil), nil, catalog)))
+  const deps = module:declared_interface().imports
+  test.assert(catalog.reads == 1 and #deps == 2 and deps[2].name == "utils" and not deps[2].source_required)
+  local rows, unions = 0, 0
+  for i = 1, #module.requirements do
+    case module.requirements[i]
+    when record_shape(id, fields, literal) then
+      test.assert(id.module == "utils" and id.name == "Row" and #fields == 1 and not literal)
+      rows = rows + 1
+    when union_shape(id, variants, total) then
+      test.assert(id.module == "utils" and id.name == "Token" and #variants == 1 and not total)
+      unions = unions + 1
+    end
+  end
+  test.assert(rows == 1 and unions == 1)
+  const _, value = binding_value(module.functions[1].body.statements[3])
+  const closure = as_closure(value)
+  test.assert(#closure.captures == 2 and closure.captures[1].name == "row" and closure.captures[2].name == "token")
+  case module:storage(closure.captures[2]) when captured_cell() then else raise "lost captured cell" end
+end
+
 function test_transitive_public_owners(_: test.Context)
   const owner = library([[record Row local private_field:string n:integer end
 function Row:get():integer return self.n end
@@ -1687,6 +1807,23 @@ function Box.empty(): Alias return Alias(0) end]])
   test.assert(returned(separate.functions[1].body).ty:same(types.Type.integer()))
 end
 
+function test_module_value_diagnostics(_: test.Context)
+  const current = reject("function f() local m = M end", "ModuleAsValue")
+  test.assert(current:format() == "app.titan:1:24: type error: trying to access module 'M' as a first-class value")
+  const view = library("const n = 1"):source_view()
+  const imported = consumer("local alias = import 'utils' function f():value return alias end", view)
+  const problem = expect_error(imported, "ModuleAsValue")
+  test.assert(problem.message == "type error: trying to access module 'alias' as a first-class value")
+  const foreign_module = reject("function f() local m = ffi end", "ModuleAsValue")
+  test.assert(foreign_module.message == "type error: trying to access module 'ffi' as a first-class value")
+  reject("const bad = M", "UndeclaredVariable")
+  reject("function f() M = nil end", "ModuleAssignment")
+  reject("function f() L = nil end", "BuiltinAssignment")
+  expect_error(consumer("local u = import 'utils' function f() u = 2 end", view), "ModuleAssignment")
+  const shadow = program("function f(ffi:integer):integer return ffi end")
+  test.assert(read_binding(returned(shadow.functions[1].body)) == shadow.functions[1].parameters[1])
+end
+
 function test_import_authority_and_requirements(_: test.Context)
   const checked_provider = checked(provider().result)
   const rich = checked_provider:source_view()
@@ -1839,6 +1976,42 @@ function wrap(): Node return {label="outer", next={label="inner"}} end]])
   reject("record R x: integer x: integer end", "DuplicateField")
   reject("local record R end function f(): R return R() end", "PrivateType")
   reject("function f(): string return 's' .. false end", "ConcatType")
+end
+
+function test_local_nominal_surface(_: test.Context)
+  const lib = library([[local record Point const x:integer end
+local record Mixed local key:integer const label:string end
+local union Event local internal() item(Point) local hidden(integer) done() end
+record Public local key:integer end
+local const secret=3]])
+  const exports = lib:declared_interface().exports
+  test.assert(#exports == 1 and exports[1]:name() == "Public")
+  const surface = lib:local_surface()
+  test.assert(#surface == 3)
+  case surface[1]
+  when record_type(owner, fields) then
+    test.assert(owner.name == "Point" and #fields == 1 and fields[1].name == "x" and fields[1].is_const)
+  else raise "missing local all-public record" end
+  case surface[2]
+  when record_type(owner, fields, literal, ctor) then
+    test.assert(owner.name == "Mixed" and #fields == 1 and fields[1].name == "label")
+    test.assert(fields[1].logical_index == 1 and not literal and not ctor)
+  else raise "missing local mixed record" end
+  case surface[3]
+  when union_type(owner, variants, total) then
+    test.assert(owner.name == "Event" and total == 4 and #variants == 2)
+    test.assert(variants[1].tag == 0 and variants[1].name == "item" and variants[1].parts[1].ty:display() == "utils.Point")
+    test.assert(variants[2].tag == 1 and variants[2].name == "done")
+  else raise "missing local union" end
+  case lib:source_view()
+  when source(_, entries) then
+    case entries[2] when record_type(_, fields, _, ctor) then
+      test.assert(#fields == 2 and fields[1].name == "key" and ctor ~= nil)
+    else raise "lost full record" end
+    case entries[3] when union_type(_, variants) then
+      test.assert(#variants == 4 and variants[1].name == "internal" and variants[1].tag == 2)
+    else raise "lost full union" end
+  else raise "missing source view" end
 end
 
 function test_record_provider_authority(_: test.Context)
@@ -2195,6 +2368,85 @@ local function candidate(result: analysis.Completion, name: string): analysis.Ca
     if result.candidates[i].name == name then return result.candidates[i] end
   end
   return nil
+end
+
+local function doc_at(docs: const {types.NamedDoc}, key: string): types.Document
+  for i = 1, #docs do if docs[i].key == key then return docs[i].document end end
+  raise "missing document " .. key
+end
+
+function test_documentation_visibility_and_origin(_: test.Context)
+  const main = file("utils", [==[--- Module docs. More information.
+-- @module utils
+
+--- A counter.
+type Count = integer
+--- Only on a source edge.
+local type Private = integer
+--- A generic box.
+-- @field item The stored number. Read it.
+-- @usage guide.md#box
+record Box item:Count end
+--- Get it.
+function Box:get():integer return self.item end
+interface View
+  --- Read the view.
+  function get():integer
+end
+--- Choose a value.
+union Choice
+  --- Success!
+  ok(integer)
+  empty()
+end
+local code=[=[--- False doc.]=]
+function plain() end]==], 4)
+  const part = file("part", [==[--- Contributor.
+-- @module ignored
+--[=[-- A question? A second paragraph.
+@param[opt] n One.
+    continued
+@return first
+@return second
+@custom arbitrary
+]=]
+function answer(n:integer):integer return n end]==], 6)
+  const tree = ok(checker.assemble("utils", {parse(main), parse(part)}))
+  const provider = checked(inspect(tree, {}))
+  const public = provider:declared_interface()
+  const docs = public.docs
+  test.assert(doc_at(docs, "\0module").summary == "Module docs." and doc_at(docs, "\0module").description == "More information.")
+  test.assert(doc_at(docs, "Count\0type").summary == "A counter.")
+  test.assert(doc_at(docs, "Box.item").description == "Read it." and doc_at(docs, "Box.item").tags[1].value == "guide.md#box")
+  test.assert(doc_at(docs, "Box.new").tags[1].value == "item The stored number.")
+  test.assert(doc_at(docs, "View.get").summary == "Read the view.")
+  test.assert(doc_at(docs, "Choice.ok").summary == "Success!")
+  test.assert(doc_at(docs, "Choice.ok\0constructor").tags[2].name == "return")
+  const answer = doc_at(docs, "answer")
+  test.assert(answer.summary == "A question?" and answer.description == "A second paragraph.")
+  test.assert(#answer.tags == 4 and answer.tags[1].value == "[opt] n One.\n    continued")
+  test.assert(answer.tags[3].value == "second" and answer.tags[4].name == "custom")
+  for i = 1, #docs do
+    const key = docs[i].key
+    test.assert(types.DocKey.unpack(key):pack() == key)
+    test.assert(key ~= "Private\0type" and key ~= "plain")
+  end
+  case provider:source_view() when source(_, _, _, _, private) then
+    test.assert(doc_at(private, "Private\0type").summary == "Only on a source edge.")
+  else raise "missing source docs" end
+  const client = file("app", "local u=import 'utils' function f(b:u.Box):integer return b:get()+b.item end", 7)
+  const imports: const {checker.Imported} = {checker.Imported.public(public)}
+  const app = assemble(client)
+  const snapshot = analysis.snapshot(8, {analysis.Module(app, inspect(app, imports))}, {})
+  test.assert(snapshot:hover(point(client, "get()", 1)).documentation.summary == "Get it.")
+  test.assert(snapshot:hover(point(client, "b.item", 3)).documentation.summary == "The stored number.")
+  const request = file("app", "local u=import 'utils' function f(b:u.Box) b.it end", 8)
+  const result = complete(prepare(request, "b.it", 4), imports)
+  test.assert(candidate(result, "item").documentation.summary == "The stored number.")
+  const method = file("app", "local u=import 'utils' function f(b:u.Box) b:ge end", 9)
+  const methods = complete(prepare(method, "b:ge", 4), imports)
+  test.assert(candidate(methods, "get").documentation.summary == "Get it.")
+  case methods.context when colon() then else raise "method completion lost its authority" end
 end
 
 function test_completion_flow(_: test.Context)

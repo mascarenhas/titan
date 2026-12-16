@@ -46,7 +46,9 @@ local function borrowable(owner_type: types.Type, target: cmodel.CType, explicit
     const item? = c_element(storage)
     return item ~= nil and compatible_pointee(item, to)
   when foreign(storage) then
-    case cmodel.normalized(storage) when array(item) then return compatible_pointee(item, to) end
+    case cmodel.normalized(storage) when array(item) then
+      return compatible_pointee(item, to) or (explicit and pointer_conversion(cmodel.CType.pointer(item), target, true))
+    end
   end
   return false
 end
@@ -57,6 +59,8 @@ local function State:borrow(input: Expression, target: types.Type, explicit: boo
   const owner_type = input.ty:required()
   if not raw or owner_type:same(target:required()) or not borrowable(owner_type, raw, explicit) then return nil end
   case owner_type
+  when foreign() then
+    if not self:check_temporary(input, raw, temporary_ok and not explicit) then return nil end
   when owned() then
     if not temporary_ok and temporary_owner(input) then
       self:problem(input.span, "TemporaryOwner", "temporary owned C value of type '" .. input.ty:display() ..
@@ -80,12 +84,35 @@ local function borrowed_projection(step: types.Adjustment): boolean
   end
 end
 
+local function place_owner(place: PlacePlan): types.Type?
+  local receiver: Expression?
+  case place
+  when field(base, field) then
+    if embedded_type(field.ty) then return base.ty end
+  when c_index(base) then receiver = base
+  when c_field(base) then receiver = base
+  end
+  if receiver then
+    case receiver.ty when owned() then return receiver.ty end
+    case receiver.kind when read(parent) then return place_owner(parent) end
+  end
+  return nil
+end
+
 local function anchor(expr: Expression?): Binding?
   if not expr then return nil end
   case expr.kind
   when borrow(owner) then
     case owner.ty when foreign() then return nil end
     return Binding("", owner.ty, true, StorageClass.stable(), owner.span)
+  when c_address(place) then
+    const ty? = place_owner(place)
+    if ty then return Binding("", ty, true, StorageClass.stable(), expr.span) end
+  when read(place) then
+    case place when field() then
+      const ty? = place_owner(place)
+      if ty then return Binding("", ty, true, StorageClass.stable(), expr.span) end
+    end
   when convert(inner) then return anchor(inner)
   end
   return nil
@@ -161,7 +188,8 @@ local function as_foreign(ty: types.Type?): cmodel.CType?
 end
 
 local function Frame:allocate_c(span: source.Span, annotation: syntax.TypeSyntax, operation: syntax.Identifier,
-                                 args: const {syntax.Expr}, expected: types.Type?, direct: boolean): Expression?
+                                 args: const {syntax.Expr}, expected: types.Type?, direct: boolean,
+                                 site: AllocationSite?, slot: integer?): Expression?
   const payload? = self.state:c_type(annotation)
   if not payload then return nil end
   const array = operation.text == "new_array"
@@ -169,7 +197,7 @@ local function Frame:allocate_c(span: source.Span, annotation: syntax.TypeSyntax
     self.state:problem(operation.span, "CTypeMember", "unknown C type operation '" .. operation.text .. "'")
     return nil
   end
-  if self.raw or c_void(payload) then
+  if c_void(payload) then
     self.state:problem(operation.span, "CAllocation", "cannot allocate C storage here")
     return nil
   end
@@ -181,7 +209,7 @@ local function Frame:allocate_c(span: source.Span, annotation: syntax.TypeSyntax
   end
   const layout? = aggregate and self.state:c_layout(payload, annotation.span)
   if aggregate and not layout then return nil end
-  const flex = layout ~= nil and #layout.fields > 0 and layout.fields[#layout.fields].is_flexible
+  const flex = layout ~= nil and has_flexible_member(layout)
   if flex and array then
     self.state:problem(operation.span, "FlexibleCArray", "cannot allocate an array of records with a flexible array member")
     return nil
@@ -201,6 +229,34 @@ local function Frame:allocate_c(span: source.Span, annotation: syntax.TypeSyntax
     end
   end
   const raw? = as_foreign(expected)
+  if raw and site and slot and site.fields[slot] then
+    const field = site.fields[slot]
+    local storage: types.CStorage?
+    if not array and not flex and aggregate and raw:same(payload) then
+      storage = types.CStorage.inline_field(field)
+    else
+      case cmodel.normalized(raw)
+      when array(item, size) then
+        if array and item:same(payload) then
+          if size then
+            if literal_extent(args[1]) ~= size then
+              self.state:problem(span, "CArrayExtent", "fixed nominal C array initialization must match its declared extent")
+              return nil
+            end
+            storage = types.CStorage.inline_field(field)
+          elseif field.is_const or site.variant then storage = types.CStorage.inline_tail(field) end
+        end
+      when pointer(item) then
+        if (array or flex) and item:same(payload) and (field.is_const or site.variant) then
+          storage = types.CStorage.inline_tail(field)
+        end
+      end
+    end
+    if storage then
+      site.fused = true
+      return Expression(expected, span, ExpressionKind.allocate_c(payload, count, storage))
+    end
+  end
   if direct and array and (not expected or raw) then
     const extent? = literal_extent(args[1])
     if raw then
@@ -228,6 +284,11 @@ local function Frame:allocate_c(span: source.Span, annotation: syntax.TypeSyntax
     end
   elseif direct and not array and aggregate and not flex and (not expected or (raw and raw:same(payload))) then
     return Expression(types.Type.foreign(payload), span, ExpressionKind.allocate_c(payload, nil, types.CStorage.automatic_object()))
+  end
+  if self.raw then
+    self.state:problem(operation.span, "RawAllocation", "a foreign function cannot allocate or root a Lua-owned object; " ..
+                      "only automatic local C storage is available")
+    return nil
   end
   const storage = array and cmodel.CType.array(payload, nil) or cmodel.CType.pointer(payload)
   return Expression(types.Type.owned(storage), span, ExpressionKind.allocate_c(payload, count, types.CStorage.owned()))

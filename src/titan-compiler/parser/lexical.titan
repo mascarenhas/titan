@@ -57,7 +57,13 @@ local function keyword(word: string): peg.Pattern
   return peg.sequence(peg.literal(word), peg.negative(peg.compile("[a-zA-Z_0-9]")))
 end
 
-local function terminals(): {peg.Definition}
+-- Consume a long comment at match time. A delayed empty selector inside a
+-- suffix fold would otherwise be another reduction with no suffix value.
+local function discard_comment(_: string, after: integer, _: string): integer
+  return after
+end
+
+local function terminals(): ({peg.Definition}, peg.Pattern)
   const newline = peg.choice(peg.literal("\n\r"), peg.literal("\r\n"), peg.set("\r\n"))
   const space = peg.set(" \t\n\v\f\r")
   const long_string = peg.compile([==[
@@ -65,8 +71,8 @@ local function terminals(): {peg.Definition}
     ({(!(']' =level ']') .)*} ']' =level ']' / %{UnclosedLongString})
   ]==], { peg.define("newline", newline) })
   const skip = peg.compile([=[
-    (%space+ / '--' (%long -> 0 / (!%nl .)* %nl?))*
-  ]=], { peg.define("space", space), peg.define("long", long_string) })
+    (%space+ / '--' (%long => discard / (!%nl .)* %nl?))*
+  ]=], { peg.define("space", space), peg.define("long", long_string), peg.define_value("discard", discard_comment) })
   const quoted = peg.compile([==[
     quoted <- '"' ({~ (!'"' part)* ~} '"' / %{UnclosedShortString})
             / "'" ({~ (!"'" part)* ~} "'" / %{UnclosedShortString})
@@ -113,5 +119,5 @@ local function terminals(): {peg.Definition}
   const identifier = peg.compile("[a-zA-Z_] [a-zA-Z_0-9]*")
   defs[#defs + 1] = peg.define("ANYNAME", identifier)
   defs[#defs + 1] = peg.define("NAME", peg.difference(identifier, peg.choice(...reserved)))
-  return defs
+  return defs, compile_comments(quoted, long_string, space)
 end

@@ -61,6 +61,7 @@ record RawFunction
   const span: source.Span
   local const calls: const {RawSymbol}
   local const questions: const {cmodel.Query}
+  local const needs_owner: boolean
 end
 
 record Block
@@ -120,7 +121,7 @@ union StatementKind
   bind(bindings: const {Binding}, values: const {Expression})
   assign(places: const {PlacePlan}, values: const {Expression})
   branch(condition: Expression, yes: Block, no: Block?)
-  case_of(subject: Expression, arms: const {CaseArm}, otherwise: Block?, exhaustive: boolean)
+  case_of(subject: Expression, arms: const {CaseArm}, otherwise: Block?, exhaustive: boolean, uses_inventory: boolean?)
   while_loop(condition: Expression, body: Block)
   repeat_loop(body: Block, condition: Expression)
   numeric_for(index: Binding, first: Expression, last: Expression, step: Expression, body: Block, mode: types.Step)
@@ -131,12 +132,15 @@ union StatementKind
   return_values(values: const {Expression})
   raise_error(payload: Expression?, trace: Expression?)
   protected(body: Block, handler: Handler?, cleanup: Block?)
+  publish(place: PlacePlan, body: Block)
+  adopt(token: Expression, body: Block, handler: Handler, otherwise: Block?, captures: const {Binding})
 end
 
 union PlacePlan
   binding(Binding)
   field(receiver: Expression, field: types.Field)
   c_field(receiver: Expression, field: cmodel.CField)
+  c_value(declaration: cmodel.Declaration)
   c_index(receiver: Expression, key: Expression, element: cmodel.CType, bounds: types.IndexBounds)
   index(receiver: Expression, key: Expression)
   global(module: string, name: string)
@@ -208,7 +212,13 @@ union ExpressionKind
   allocate_c(payload: cmodel.CType, count: Expression?, storage: types.CStorage)
   from_foreign(input: Expression, target: types.Type)
   address(binding: Binding)
+  c_reference(input: Expression)
+  c_address(place: PlacePlan)
   function_address(symbol: RawSymbol)
+  lua_state()
+  module_ref()
+  record_field(object: Expression, owner: types.Owner, field: types.Field)
+  c_truth(input: Expression)
 end
 
 union Callee
@@ -248,6 +258,13 @@ record Varargs
   const open_actual: integer?
 end
 
+--- Only a generated constructor consuming one or more fresh inline slots can
+-- allocate at the call site. An ordinary callable with the same signature cannot.
+union Construction
+  record_type(owner: types.Owner)
+  variant(owner: types.Owner, variant: types.Variant)
+end
+
 record CallPlan
   const callee: Callee
   const receiver: Expression?
@@ -256,6 +273,7 @@ record CallPlan
   const results: ResultPlan
   const application: types.Application?
   const varargs: Varargs?
+  const construction: Construction?
 end
 
 --- A read-only projection of the selected module's transitive dependencies.
@@ -267,7 +285,7 @@ end
 union Imported
   public(types.InterfaceSnapshot)
   source(public_view: types.InterfaceSnapshot, private_entries: const {types.Export},
-         headers: const {cmodel.Header}, raw: const {RawFunction})
+         headers: const {cmodel.Header}, raw: const {RawFunction}, private_docs: (const {types.NamedDoc})?)
 end
 
 --- The logical root-map key excludes physical paths. Target-pack include
@@ -291,11 +309,14 @@ record CheckedModule
   const witnesses: const {types.Witness}
   local const declared: types.InterfaceSnapshot
   local const private_entries: const {types.Export}
+  local const local_nominals: const {types.Export}
+  local const private_docs: const {types.NamedDoc}
   local const dependencies: const {types.Layout}
   local const imported_shapes: const {types.Export}
   local const method_spans: {types.Callable: source.Span}
   local const cells: {Binding: boolean}
   local const inlined: {Binding: boolean}
+  local const consumes: {types.Adjustment: boolean}
 end
 
 --- A write anywhere in the declaring function or its descendants can
@@ -309,6 +330,11 @@ end
 -- closure. Lowering can plan a local home without forcing an escaping cell.
 function CheckedModule:immediate_capture(binding: Binding): boolean
   return self.inlined[binding] == true
+end
+
+--- The proof refers to an exact conversion occurrence, not a type pair.
+function CheckedModule:consumes_array(plan: types.Adjustment): boolean
+  return self.consumes[plan] == true
 end
 
 --- Only lexical declarations in this module have an origin. A recovered
@@ -332,13 +358,19 @@ function CheckedModule:source_shapes(): const {types.Export}
   return self.imported_shapes
 end
 
+--- Reflection sees public members even when the nominal itself is local.
+-- These projections confer no import authority and are not serialized.
+function CheckedModule:local_surface(): const {types.Export}
+  return self.local_nominals
+end
+
 --- Only a direct source import may request this view. The checker verifies the
 -- marker on the written edge again, even if a resolver supplied a richer view.
 function CheckedModule:source_view(): Imported
   if self.environment then
-    return Imported.source(self.declared, self.private_entries, self.environment.headers, self.raw_functions)
+    return Imported.source(self.declared, self.private_entries, self.environment.headers, self.raw_functions, self.private_docs)
   end
-  return Imported.source(self.declared, self.private_entries, {}, self.raw_functions)
+  return Imported.source(self.declared, self.private_entries, {}, self.raw_functions, self.private_docs)
 end
 
 record Fact

@@ -24,4 +24,40 @@ void take_bytes(const char *plain, const signed char *signed_bytes,
 typedef int (*ReadChar)(const char *bytes);
 int read_char(ReadChar action);
 
+typedef struct {
+    int before;
+    union {
+        struct { int left, right; };
+        float alternative;
+    };
+    unsigned char bytes[4];
+} Choice;
+Choice make_choice(void);
+void consume_bytes(const unsigned char *src);
+static int mutable_cell;
+#define CURRENT_CELL (mutable_cell)
+#define MASK ((unsigned int)0x80000000)
+#define FIELD_LIMIT 7u
+#define TOO_LARGE 8u
+typedef struct {
+    unsigned int low : 3;
+    unsigned int high : 4;
+} Bits;
+typedef struct {
+    int original;
+    struct {
+        union {
+            struct { int sec, fraction; };
+            unsigned word;
+        };
+    } stamp;
+} Dated;
+#define original stamp.sec
+#define secs stamp.sec
+#define fraction_view stamp.fraction
+#define scalar_view stamp.word
+typedef enum __attribute__((packed)) Flag { LOW_FLAG = 0, HIGH_FLAG = 255 } Flag;
+#define FLAG_ALIAS HIGH_FLAG
+typedef struct { int x; const int absent; } Partial;
+
 #endif

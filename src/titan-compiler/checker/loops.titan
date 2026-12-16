@@ -9,7 +9,7 @@ end
 local function Frame:check_condition(expr: syntax.Expr): Expression?
   const condition? = self:expression(expr, 1, boolean_type)
   if not condition then return nil end
-  return self.state:condition(condition)
+  return self:condition_test(condition)
 end
 
 local function Frame:break_loop(span: source.Span): StatementKind
@@ -44,9 +44,17 @@ local function Frame:repeat_loop(body: syntax.Block, test: syntax.Expr): Stateme
 end
 
 local function Frame:bound(expr: syntax.Expr, ty: types.Type?, bound: string): Expression?
-  const input? = self:expression(expr, 1)
+  const input? = self:expression(expr, 1, ty)
   if not input then return nil end
   const actual = input.ty:required()
+  if self.raw and ty and c_number(ty) then
+    case expr.kind when literal(item) then
+      case item
+      when integer() then return Expression(ty, input.span, input.kind)
+      when float() then return Expression(ty, input.span, input.kind)
+      end
+    end
+  end
   if ty and not ty:same(actual) then
     self.state:problem(expr.span, "ForBound", "types in 'for' " .. bound .. " expression do not match, expected " ..
                        ty:display() .. " but found " .. actual:display())
@@ -61,13 +69,17 @@ local function Frame:numeric_for(index: syntax.Binding, first: syntax.Expr, last
   const start? = self:bound(first, declared, "start")
   if not start then return nil end
   const ty = start.ty
-  if not numeric(ty) then
+  if not numeric(ty) and not (self.raw and c_number(ty)) then
     self.state:problem(index.name.span, "ForType", "type of for control variable " .. index.name.text .. " must be integer or float")
     return nil
   end
   const finish? = self:bound(last, ty, "finish")
-  const integer = ty:same(integer_type)
-  const mode = integer and types.Step.integer() or types.Step.floating()
+  local integer = ty:same(integer_type)
+  local mode = integer and types.Step.integer() or types.Step.floating()
+  if self.raw then
+    integer = integral_index(ty)
+    mode = integer and types.Step.c_integer() or types.Step.c_floating()
+  end
   local increment: Expression?
   if step then increment = self:bound(step, ty, "step")
   else
@@ -75,6 +87,9 @@ local function Frame:numeric_for(index: syntax.Binding, first: syntax.Expr, last
     increment = Expression(ty, last.span, ExpressionKind.constant(one))
   end
   if not finish or not increment then return nil end
+  if self.raw and step and zero_constant(increment) then
+    self.state:problem(step.span, "ZeroCStep", "a numeric for loop inside a foreign function requires a nonzero step")
+  end
   const child = self:fork {loop = ExitSet(self.pending, {}, false)}
   const visible = child:declare(index.name, ty, true, false, false, true)
   return StatementKind.numeric_for(visible, start, finish, increment, child:block(body), mode)

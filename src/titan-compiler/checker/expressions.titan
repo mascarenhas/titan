@@ -6,11 +6,18 @@ local record Access
   const direct: types.Callable?
 end
 
+local function State:module_access(span: source.Span, name: string, write: boolean)
+  if write then self:problem(span, "ModuleAssignment", "trying to assign to a module")
+  else self:problem(span, "ModuleAsValue", "trying to access module '" .. name .. "' as a first-class value") end
+end
+
 local function Frame:use(symbol: Symbol, occurrence: source.Span, write: boolean): Access?
   const state = self.state
   case symbol.kind
   when binding(binding, _, owner) then
-    self:capture_use(binding, owner, occurrence, write)
+    if mutable_array(binding.ty) then self:builder_use(binding, owner, write) end
+    if self.adoption and self.adoption.locals[binding] then self:adopt_capture(binding, occurrence)
+    else self:capture_use(binding, owner, occurrence, write) end
     if write and binding.is_const then
       case binding.storage
       when recovery() then state:problem(occurrence, "CatchAssignment", "cannot assign to catch local '" .. binding.name .. "'")
@@ -74,7 +81,7 @@ local function Frame:use(symbol: Symbol, occurrence: source.Span, write: boolean
     state:fact(occurrence, symbol, ty)
     return Access(PlacePlan.global(module, symbol.name), ty, direct)
   when namespace() then
-    state:problem(occurrence, "ModuleAsValue", "module '" .. symbol.name .. "' cannot be used as a value")
+    state:module_access(occurrence, symbol.name, write)
     return nil
   end
 end
@@ -84,7 +91,14 @@ local function Frame:name(name: syntax.Identifier, write: boolean): Access?
   if probe and probe:matches(name.span) then probe:lexical(self, write); return nil end
   const symbol? = self:lookup(name.text)
   if symbol then return self:use(symbol, name.span, write) end
-  self.state:problem(name.span, "UndeclaredVariable", "variable '" .. name.text .. "' not declared")
+  const builtin = not self.raw and not self.frontier
+  if write and (name.text == "ffi" or (builtin and name.text == "L")) then
+    self.state:problem(name.span, "BuiltinAssignment", "cannot assign to built-in local '" .. name.text .. "'")
+  elseif name.text == "ffi" or (builtin and name.text == "M") then
+    self.state:module_access(name.span, name.text, write)
+  else
+    self.state:problem(name.span, "UndeclaredVariable", "variable '" .. name.text .. "' not declared")
+  end
   return nil
 end
 
@@ -119,9 +133,8 @@ local function Frame:member(receiver: syntax.Expr, name: syntax.Identifier, writ
     return nil
   end
   if self:is_ffi(receiver) then
-    if probe and probe:matches(name.span) then self:ffi_members(probe)
-    else self.state:problem(name.span, "CDesignator", "expected a direct call to a C function") end
-    return nil
+    if probe and probe:matches(name.span) then self:ffi_members(probe); return nil end
+    return self:c_value(name, write)
   end
   const value? = self:expression(receiver, 1)
   if value == nil then return nil end
@@ -130,6 +143,7 @@ local function Frame:member(receiver: syntax.Expr, name: syntax.Identifier, writ
   if not base then return nil end
   case base.ty
   when foreign(ty) then return self:c_member(base, ty, name, write)
+  when owned(ty) then return self:c_member(base, ty, name, write)
   when nominal(owner, args) then
     const item? = self.state:shape(owner)
     if item then
@@ -146,7 +160,7 @@ end
 local function Frame:field_access(base: Expression, owner: types.Owner, args: const {types.Type}, item: types.Export,
                                   fields: const {types.Field}, name: syntax.Identifier, write: boolean): Access?
   const probe? = self.state.probe
-  if probe and probe:matches(name.span) then probe:fields(owner, fields); return nil end
+  if probe and probe:matches(name.span) then probe:fields(self.state, owner, fields); return nil end
   for i = 1, #fields do
     const field = fields[i]
     if field.name == name.text then
@@ -154,7 +168,9 @@ local function Frame:field_access(base: Expression, owner: types.Owner, args: co
       self.state:require_entry(owner.module, item)
       self.state:field_fact(name.span, owner, field)
       const scheme? = item:scheme()
-      const ty = scheme and types.instantiate(scheme, args):rewrite(field.ty) or field.ty
+      local ty = scheme and types.instantiate(scheme, args):rewrite(field.ty) or field.ty
+      const embedded? = embedded_type(ty)
+      if embedded and not write then ty = types.Type.foreign(cmodel.CType.pointer(embedded)) end
       return Access(PlacePlan.field(base, field), ty, nil)
     end
   end
@@ -172,6 +188,7 @@ local function Frame:index(receiver: syntax.Expr, key: syntax.Expr, write: boole
   local expected: types.Type, result: types.Type
   case base.ty
   when array(qualifier, element) then
+    self.state.linear:allow_builder_read(object)
     if write then
       case qualifier
       when mutable() then
@@ -204,11 +221,11 @@ local function Frame:access(expr: syntax.Expr, write: boolean): Access?
 end
 
 local function Frame:expression(expr: syntax.Expr, demand: integer, expected: types.Type?, direct_local: boolean?,
-                                list: ListDemand?): Expression?
+                                list: ListDemand?, site: AllocationSite?, slot: integer?): Expression?
   const span = expr.span
   case expr.kind
   when literal(item) then
-    if self.raw then return self:raw_literal(span, item) end
+    if self.raw then return self:raw_literal(span, item, expected) end
     return literal(span, item)
   when dots_count() then
     if not self:run_element(span) then return nil end
@@ -268,10 +285,16 @@ local function Frame:expression(expr: syntax.Expr, demand: integer, expected: ty
     return nil
   when call(callee, args) then
     const payload?, operation? = allocation_callee(callee)
-    if payload then return self:allocate_c(span, payload, operation, args, expected, direct_local == true) end
+    if payload then return self:allocate_c(span, payload, operation, args, expected, direct_local == true, site, slot) end
     return self:call(span, callee, args, nil, nil, demand, expected, list)
   when named_call(callee, args, opener) then return self:call(span, callee, {}, args, opener, demand, expected, list)
   else
+    case expr.kind
+    when name(id) then
+      if id.text == "L" and not self.raw and not self:lookup(id.text) then return self:runtime_local(id) end
+    when member(base, field) then
+      case base.kind when c_type(ty) then return self:c_measure(span, ty, field) end
+    end
     const entry? = self:raw_designator(expr, false)
     if entry then
       const ty = types.Type.foreign(c_pointer_type(entry:prototype()))

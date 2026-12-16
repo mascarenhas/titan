@@ -4,6 +4,10 @@
 local record ForeignUnit
   const headers: {cmodel.Header}
   const inherited: {cmodel.Header: boolean}
+  const aliases: {string: ForeignAlias}
+  const builtins: {string: boolean}
+  const owner_required: {string: boolean}
+  trusted: boolean
   environment: cmodel.Environment?
   answer: cmodel.Answer?
   const types: {string: cmodel.Declaration}
@@ -22,7 +26,8 @@ end
 local function State:foreign_unit(): ForeignUnit
   if self.c then return self.c end
   const unit: ForeignUnit = {
-    headers = {}, inherited = {}, environment = nil, answer = nil, types = {}, values = {},
+    headers = {}, inherited = {}, aliases = {}, builtins = {}, owner_required = {}, trusted = false,
+    environment = nil, answer = nil, types = {}, values = {},
     questions = {}, requested = {}, pending = false, raw = {}, recipes = {}, selected = {}, copies = {},
     collecting = nil, bridges = 0,
   }
@@ -50,57 +55,71 @@ local function ForeignUnit:inherit(module: string, members: Scope, first: boolea
   for i = 1, #raw do
     const fn = raw[i]
     const entry = fn.symbol
-    if first then self.recipes[raw_key(entry)] = fn end
-    if entry.module == module then
+    if first and entry.is_local then self.recipes[raw_key(entry)] = fn end
+    if entry.is_local and entry.module == module then
       members:put(Symbol(entry.name, SymbolKind.raw(entry), nil, nil, #members.ordered + 1))
     end
   end
 end
 
 local function is_type(decl: cmodel.Declaration): boolean
-  case decl.origin.namespace when tag() then return true end
-  case decl.ty when typedef(origin) then return origin.name == decl.origin.name end
-  return false
+  return not decl.category
 end
 
-local function State:headers(config: ForeignConfig?, catalog: cmodel.Answer?)
+local function State:headers(config: ForeignConfig?, catalog: cmodel.Answer?, previous: (const {cmodel.Query})?)
   const decls = self.module.declarations
   for i = 1, #decls do
     case decls[i].kind
+    when c_alias(name, annotation) then
+      const aliases = self:foreign_unit().aliases
+      if aliases[name.text] then self:problem(name.span, "DuplicateCAlias", "duplicate foreign type '" .. name.text .. "'")
+      else aliases[name.text] = ForeignAlias(name, annotation, false, false, nil) end
     when import_header(path, literal) then
-      const headers = self:foreign_unit().headers
+      const unit = self:foreign_unit()
+      if path == "titan/ffi.h" then unit.trusted = true end
+      const headers = unit.headers
       -- Quoted includes search beside the physical owner before the ordered
       -- include roots. An SDK header is a pack input, never a local override.
       headers[#headers + 1] = cmodel.Header(literal.file.canonical_path, path, path ~= "titan/ffi.h")
     end
   end
-  const unit? = self.c
-  if not unit or #unit.headers == 0 or #self.issues > 0 then return end
-  if not config then
+  local unit? = self.c
+  if not unit and catalog then unit = self:foreign_unit() end
+  if not unit or #self.issues > 0 then return end
+  if #unit.headers > 0 and not config then
     self:problem(decls[1].span, "MissingForeignConfig", "foreign imports require a C include environment")
     return
   end
-  unit.environment = cmodel.Environment(self.module.name, unit.headers as const {cmodel.Header},
-                                         config.defines, config.include_roots, config.key)
-  unit.answer = catalog
-  if not catalog then
-    unit.pending = self.probe == nil
-    return
-  end
-  for i = 1, #catalog.declarations do
-    const decl = catalog.declarations[i]
-    -- An ordinary lookup may select a typedef, in which case using it as
-    -- a function is a type error, not a request for another C translation.
-    case decl.origin.namespace
-    when ordinary() then unit.values[decl.origin.name] = decl
+  if previous then
+    -- Later facts may eliminate a query from a provisional path. Keep the
+    -- ordered union so a required layout cannot disappear and reappear.
+    for i = 1, #previous do
+      const q = previous[i]
+      unit.questions[i] = q
+      unit.requested[(q.type_only and "T" or "V") .. q.name] = true
     end
-    if is_type(decl) then unit.types[decl.origin.name] = decl end
+  end
+  if catalog then
+    unit.answer = catalog
+    for i = 1, #catalog.declarations do
+      const decl = catalog.declarations[i]
+      const name = decl.origin.name
+      if not decl.category then
+        if not unit.types[name] then unit.types[name] = decl end
+        case decl.origin.namespace when ordinary() then
+          if not unit.values[name] then unit.values[name] = decl end
+        end
+      else unit.values[name] = decl end
+    end
+  elseif #unit.headers > 0 then unit.pending = self.probe == nil end
+  for i = 1, #decls do
+    case decls[i].kind when c_alias(name) then self:c_name(name) end
   end
 end
 
 local function State:question(q: cmodel.Query): cmodel.Declaration?
   const unit? = self.c
-  if unit and unit.environment then
+  if unit and #unit.headers > 0 and self.foreign_config then
     const collection = q.type_only and unit.types or unit.values
     const answer? = collection[q.name]
     if not self.probe then
@@ -131,6 +150,27 @@ local function State:bridge_name(): string
   return cmodel.bridge_name(self.module.name, unit.bridges)
 end
 
+-- A private helper can require its defining image even without adopting
+-- directly. Traverse the reached recipe graph once per root, including SCCs.
+local function ForeignUnit:producer_only(entry: RawSymbol): boolean
+  const key = raw_key(entry)
+  const known? = self.owner_required[key]
+  if known ~= nil then return known end
+  const pending: {string}, seen: {string:boolean} = {key}, {}
+  while #pending > 0 do
+    const next_key = pending[#pending]
+    pending[#pending] = nil
+    if not seen[next_key] then
+      seen[next_key] = true
+      const fn = self.recipes[next_key]
+      if fn.needs_owner then self.owner_required[key] = true; return true end
+      for j = 1, #fn.calls do pending[#pending + 1] = raw_key(fn.calls[j]) end
+    end
+  end
+  self.owner_required[key] = false
+  return false
+end
+
 local function ForeignUnit:select(entry: RawSymbol, consumer: string)
   if entry.module == consumer then return end
   const key = raw_key(entry)
@@ -149,7 +189,9 @@ local function State:need_layout(ty: cmodel.CType, at: source.Span)
     case kind when c_enum() then return end
     if not complete then self:problem(at, "IncompleteType", "incomplete C type '" .. origin.name .. "'"); return end
     const name? = tag_name(ty)
-    if not name or name == "" then return end
+    -- Anonymous records can be reached through a named field chain, never
+    -- by a source-level type-name query. Their layout travels with the root.
+    if not name or name == "" or strings.sub(name, 1, 1) == "@" then return end
     const declaration? = self:question(cmodel.Query.type_name(name, at))
     if declaration and not declaration.layout then self:problem(at, "MissingLayout", "missing C record layout for '" .. name .. "'") end
   when function_type(proto) then self:prototype_layouts(proto, at)
@@ -170,6 +212,11 @@ local function State:prototype_layouts(proto: cmodel.Prototype, at: source.Span)
 end
 
 local function ForeignUnit:finish(state: State)
+  const config? = state.foreign_config
+  if config and #self.headers > 0 then
+    self.environment = cmodel.Environment(state.module.name, self.headers as const {cmodel.Header},
+                                           config.defines, config.include_roots, config.key)
+  end
   local i = 1
   while i <= #self.copies do
     const fn = self.copies[i]
@@ -185,11 +232,17 @@ local function ForeignUnit:finish(state: State)
     const q = self.questions[i]
     const index = q.type_only and self.types or self.values
     const decl? = index[q.name]
+    -- Clang appends by-value nested aggregate layouts. Never synthesize
+    -- source identifiers from anonymous tags or recursively expand pointers.
     if decl then
-      const layout? = decl.layout
-      if layout then
-        for j = 1, #layout.fields do state:need_layout(layout.fields[j].ty, q.span) end
-      else state:need_layout(decl.ty, q.span) end
+      if decl.layout then
+        -- TCQ stops at pointers. A callable typedef is still a declaration
+        -- witness when its field is invoked or supplied to another adapter.
+        for j = 1, decl.layout:physical_count() do
+          const field = decl.layout.fields[j]
+          if c_prototype(field.ty) then state:need_layout(field.ty, q.span) end
+        end
+      elseif not q.type_only or c_prototype(decl.ty) then state:need_layout(decl.ty, q.span) end
     end
     i = i + 1
   end

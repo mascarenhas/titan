@@ -58,7 +58,9 @@ local function State:callable_fact(name: syntax.Identifier, fn: types.Callable)
     when method(_, _, id) then definition = id.span
     end
   end
-  const symbol = Symbol(fn:qualified_name(), SymbolKind.declaration(fn.module, types.Export.func(fn)), definition, nil, 0)
+  local doc: types.Document?
+  if fn.owner and not fn.receiver then doc = self:document(fn.module, types.DocKey.constructor(fn.owner.name, fn.name):pack()) end
+  const symbol = Symbol(fn:qualified_name(), SymbolKind.declaration(fn.module, types.Export.func(fn)), definition, doc, 0)
   self:fact(name.span, symbol, types.Type.callable(fn.declared))
 end
 
@@ -113,6 +115,8 @@ local function Frame:method(receiver: syntax.Expr, name: syntax.Identifier): (Ex
   when nominal(owner) then
     const view? = self.state:shape(owner)
     if view then
+      const probe? = self.state.probe
+      if probe and probe:matches(name.span) then probe:methods(self.state, owner, view); return nil, nil end
       local fn: types.Callable?
       case view
       when interface_type(_, _, methods) then fn = interface_method(methods, name.text)

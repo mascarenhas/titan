@@ -1,0 +1,170 @@
+-- A module initializer may store a delayed closure but must not invoke it or
+-- expose it to another call before module initialization has completed.
+local const dependency = "module variable initializer cannot reference this module's variables, functions, or methods"
+local const exposure = "module variable initializer cannot expose an anonymous function to a call"
+
+local record Initializer
+  const state: State
+  const site: source.Span
+  reported: boolean
+end
+
+local function Initializer:reject(reason: string)
+  if not self.reported then
+    self.state:problem(self.site, "InitializerDependency", reason)
+    self.reported = true
+  end
+end
+
+local function primitive(ty: types.Type): boolean
+  case ty:required()
+  when nil_type() then return true when integer() then return true when float() then return true
+  when boolean() then return true when string() then return true
+  else return false end
+end
+
+local function State:own_methods(ty: types.Type): boolean
+  case ty when nominal(owner) then
+    return owner.module == self.module.name and self.local_methods[owner.name] == true
+  end
+  return false
+end
+
+local function fixed_origin(expr: Expression): boolean
+  if primitive(expr.ty) then return true end
+  case expr.kind
+  when map() then return true when array() then return true when record_literal() then return true
+  when lambda() then return true when bound_method() then return true
+  when adjust(inner) then return fixed_origin(inner)
+  when convert(inner) then return fixed_origin(inner)
+  when logical(a, b) then return fixed_origin(a) and fixed_origin(b)
+  end
+  return false
+end
+
+local function Initializer:list(items: const {Expression}, exposed: boolean): string?
+  local reason: string?
+  for i = 1, #items do
+    const item? = self:visit(items[i], exposed)
+    reason = reason or item
+  end
+  return reason
+end
+
+local function Initializer:call(plan: CallPlan, exposed: boolean): string?
+  local generated = false
+  case plan.callee
+  when direct(fn) then
+    generated = self.state:allocation_site(fn) ~= nil
+    if not generated and fn.module == self.state.module.name and not (fn.owner and is_interface(fn.owner)) then
+      self:reject(dependency)
+    end
+  when raw(fn) then if fn.module == self.state.module.name then self:reject(dependency) end
+  when immediate() then self:reject(exposure)
+  when indirect(fn) then self:visit(fn, true)
+  when foreign(_, pointer) then if pointer then self:visit(pointer, true) end
+  end
+  if plan.receiver then self:visit(plan.receiver, true) end
+  local stored: string?
+  for i = 1, #plan.actuals do
+    const cause? = self:visit(plan.actuals[i].expr, exposed or not generated)
+    if generated and cause then
+      for j = 1, #plan.slots do
+        case plan.slots[j] when take(actual) then if actual == i then stored = stored or cause; break end end
+      end
+    end
+  end
+  if stored then
+    case plan.callee when direct(fn) then
+      if fn.owner and fn.module ~= self.state.module.name then
+        case fn.owner.kind when record_type() then
+          const shape? = self.state:shape(fn.owner)
+          if shape then self.state:require_entry(fn.module, shape, true) end
+        end
+      end
+    end
+  end
+  return stored
+end
+
+local function Initializer:pair(a: Expression, b: Expression, exposed: boolean): string?
+  const first?, second? = self:visit(a, exposed), self:visit(b, exposed)
+  return first or second
+end
+
+local function Initializer:visit(expr: Expression, exposed: boolean): string?
+  if self.reported then return nil end
+  local reason: string?
+  case expr.kind
+  when lambda() then reason = exposure
+  when bound_method(base, method) then
+    reason = self:visit(base, exposed)
+    if method.module == self.state.module.name and not is_interface(method.owner) then reason = dependency end
+  when function_address(symbol) then if symbol.module == self.state.module.name then self:reject(dependency) end
+  when call(plan) then reason = self:call(plan, exposed)
+  when read(place) then
+    case place
+    when global(module, key) then
+      if module == self.state.module.name then
+        reason = self.state.callable_constants[key]
+        case expr.ty when callable() then
+          if not self.state.first[key] then self:reject(dependency) end
+        end
+      end
+    when field(base) then reason = self:visit(base, exposed)
+    when c_field(base) then reason = self:visit(base, exposed)
+    when c_index(base, key) then reason = self:pair(base, key, exposed)
+    when index(base, key) then reason = self:pair(base, key, exposed or (map_type(base.ty) and not fixed_origin(base)))
+    end
+  when adjust(input) then reason = self:visit(input, exposed)
+  when convert(input) then reason = self:visit(input, exposed)
+  when instantiate(input) then reason = self:visit(input, exposed)
+  when type_test(input) then self:visit(input, exposed)
+  when expand(input) then reason = self:visit(input, exposed)
+  when spread(origin, _, first, last) then
+    case origin
+    when array(base) then reason = self:visit(base, exposed)
+    when map(base) then reason = self:visit(base, exposed or not fixed_origin(base))
+    end
+    if first then self:visit(first, exposed) end
+    if last then self:visit(last, exposed) end
+  when array(items) then reason = self:list(items, exposed)
+  when map(entries) then
+    for i = 1, #entries do
+      const cause? = self:pair(entries[i].key, entries[i].item, exposed)
+      reason = reason or cause
+    end
+  when record_literal(_, actuals) then
+    for i = 1, #actuals do
+      const cause? = self:visit(actuals[i].expr, exposed)
+      reason = reason or cause
+    end
+  when c_literal(_, fields) then
+    for i = 1, #fields do self:visit(fields[i].item, exposed) end
+  when logical(a, b) then reason = self:pair(a, b, exposed)
+  when compare(_, a, b, mode) then
+    local invokes = exposed
+    case mode when map() then invokes = invokes or not (fixed_origin(a) and fixed_origin(b)) end
+    self:pair(a, b, invokes)
+  when unary(_, input) then self:visit(input, exposed)
+  when length(input) then self:visit(input, exposed or (map_type(input.ty) and not fixed_origin(input)))
+  when string_length(input) then self:visit(input, exposed)
+  when add(a,b) then self:pair(a,b,exposed)
+  when mul(a,b) then self:pair(a,b,exposed)
+  when sub(a,b) then self:pair(a,b,exposed)
+  when less(a,b) then self:pair(a,b,exposed)
+  when binary(_,a,b) then self:pair(a,b,exposed)
+  when concat(items) then self:list(items, exposed)
+  when allocate_c(_, count) then if count then self:visit(count, exposed) end
+  when c_bytes(input,count) then self:visit(input, exposed); if count then self:visit(count, exposed) end
+  when from_foreign(input) then self:visit(input, exposed)
+  when c_reference(input) then self:visit(input, exposed)
+  when borrow(input) then self:visit(input, exposed)
+  when nil_after(input) then self:visit(input, exposed)
+  when number_text(input) then self:visit(input, exposed)
+  end
+  if self.state:own_methods(expr.ty) then reason = dependency end
+  if reason and exposed then self:reject(reason) end
+  if primitive(expr.ty) then return nil end
+  return reason
+end

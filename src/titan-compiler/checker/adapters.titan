@@ -20,43 +20,45 @@ local function equal_qualifier(a: types.Qualifier, b: types.Qualifier): boolean
   return false
 end
 
-local function consistent(a: types.Type, b: types.Type): boolean
+local function State:consistent(a: types.Type, b: types.Type): boolean
   if a:same(b) then return true end
   if a:same(value_type) then return guardable(b) end
   if b:same(value_type) then return guardable(a) end
   case a
   when array(q, item) then
-    case b when array(r, other) then return equal_qualifier(q, r) and consistent(item, other) end
+    case b when array(r, other) then return equal_qualifier(q, r) and self:consistent(item, other) end
   when map(k, item) then
-    case b when map(l, other) then return consistent(k, l) and consistent(item, other) end
-  when option(t) then case b when option(u) then return consistent(t, u) end
+    case b when map(l, other) then return self:consistent(k, l) and self:consistent(item, other) end
+  when option(t) then case b when option(u) then return self:consistent(t, u) end
+  when nominal(owner, args) then
+    case b when nominal(target, other) then return owner:same(target) and self:same_application(owner, args, other) end
   when callable(sig) then
-    case b when callable(target) then return adapter(sig, target) ~= nil or adapter(target, sig) ~= nil end
+    case b when callable(target) then return self:adapter(sig, target) ~= nil or self:adapter(target, sig) ~= nil end
   end
   return false
 end
 
-local function component(from: types.Type, to: types.Type): types.Adjustment?
+local function State:component(from: types.Type, to: types.Type): types.Adjustment?
   if from:same(to) then return types.Adjustment.scalar(types.Conversion.identity()) end
   case from
   when callable(actual) then
     case to
     when callable(expected) then
-      const plan? = adapter(actual, expected)
+      const plan? = self:adapter(actual, expected)
       if plan then return types.Adjustment.callable(plan) end
       return nil
     end
   end
-  if not consistent(from, to) then return nil end
+  if not self:consistent(from, to) then return nil end
   if from:same(value_type) then return types.Adjustment.scalar(types.Conversion.strict(to)) end
   if to:same(value_type) then return types.Adjustment.scalar(types.Conversion.wrap(to)) end
   return types.Adjustment.view(to)
 end
 
-local function from_tail(index: integer, source: types.Type, target: types.Type): types.AdapterAction?
-  local plan? = component(source, target)
+local function State:from_tail(index: integer, source: types.Type, target: types.Type): types.AdapterAction?
+  local plan? = self:component(source, target)
   if not plan and target ~= target:required() then
-    const inner? = component(source, target:required())
+    const inner? = self:component(source, target:required())
     if inner then plan = types.Adjustment.optional(types.Absence.keep_nil(), true, inner) end
   end
   if not plan then return nil end
@@ -64,18 +66,18 @@ local function from_tail(index: integer, source: types.Type, target: types.Type)
   return types.AdapterAction.from_tail(index, plan, absent)
 end
 
-local function adapter_run(inputs: const {types.Type}, input_tail: types.Type?,
+local function State:adapter_run(inputs: const {types.Type}, input_tail: types.Type?,
                            outputs: const {types.Type}, output_tail: types.Type?,
                            results: boolean): (const {types.AdapterAction})?
   const actions: {types.AdapterAction} = {}
   for i = 1, #outputs do
     const src?, dst = inputs[i], outputs[i]
     if src then
-      const plan? = component(src, dst)
+      const plan? = self:component(src, dst)
       if not plan then return nil end
       actions[i] = types.AdapterAction.slot(i, plan)
     elseif results and input_tail then
-      const action? = from_tail(i, input_tail, dst)
+      const action? = self:from_tail(i, input_tail, dst)
       if not action then return nil end
       actions[i] = action
     elseif dst:accepts_nil() then actions[i] = types.AdapterAction.fill_nil(i, dst)
@@ -83,14 +85,14 @@ local function adapter_run(inputs: const {types.Type}, input_tail: types.Type?,
   end
   for i = #outputs + 1, #inputs do
     if output_tail then
-      const plan? = component(inputs[i], output_tail)
+      const plan? = self:component(inputs[i], output_tail)
       if not plan then return nil end
       actions[i] = types.AdapterAction.into_tail(i, plan)
     else actions[i] = types.AdapterAction.ignore(i) end
   end
   if input_tail then
     if output_tail then
-      const plan? = component(input_tail, output_tail)
+      const plan? = self:component(input_tail, output_tail)
       if not plan then return nil end
       actions[#actions + 1] = types.AdapterAction.tail(plan)
     else actions[#actions + 1] = types.AdapterAction.discard_tail() end
@@ -98,10 +100,10 @@ local function adapter_run(inputs: const {types.Type}, input_tail: types.Type?,
   return actions as const {types.AdapterAction}
 end
 
-local function adapter(source_sig: types.Signature, target_sig: types.Signature): types.CallableAdapter?
-  const inputs? = adapter_run(target_sig.inputs, target_sig.vararg, source_sig.inputs, source_sig.vararg, false)
+local function State:adapter(source_sig: types.Signature, target_sig: types.Signature): types.CallableAdapter?
+  const inputs? = self:adapter_run(target_sig.inputs, target_sig.vararg, source_sig.inputs, source_sig.vararg, false)
   if not inputs then return nil end
-  const outputs? = adapter_run(source_sig.results, source_sig.flex, target_sig.results, target_sig.flex, true)
+  const outputs? = self:adapter_run(source_sig.results, source_sig.flex, target_sig.results, target_sig.flex, true)
   if not outputs then return nil end
   return types.CallableAdapter(source_sig, target_sig, inputs, outputs)
 end

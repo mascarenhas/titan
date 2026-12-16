@@ -5,6 +5,7 @@ union Lookup
   lexical()
   type_name()
   dot()
+  colon()
 end
 
 union SuggestionKind
@@ -59,6 +60,7 @@ local function describe(item: types.Export): string
   when union_type(owner) then return owner.module .. "." .. owner.name
   when interface_type(owner) then return owner.module .. "." .. owner.name
   when alias(_, ty) then return ty:display()
+  when raw(entry) then return types.Type.foreign(c_pointer_type(entry.prototype)):display()
   end
 end
 
@@ -73,10 +75,17 @@ local function suggestion(kind: SymbolKind, module: string): (SuggestionKind, st
   end
 end
 
-local function Probe:suggest(symbol: Symbol, module: string, depth: integer)
-  const kind, detail, owner = suggestion(symbol.kind, module)
+local function Probe:suggest(symbol: Symbol, state: State, depth: integer)
+  const kind, detail, owner = suggestion(symbol.kind, state.module.name)
+  local doc? = symbol.documentation
+  if not doc then
+    case symbol.kind
+    when declaration(provider, item) then doc = state:document(provider, declaration_key(item))
+    when raw(entry) then doc = state:document(entry.module, entry.name)
+    end
+  end
   self.items[#self.items + 1] = Suggestion(symbol.name, kind, symbol.name .. ": " .. detail,
-                                          owner, depth, symbol.order, symbol.documentation)
+                                          owner, depth, symbol.order, doc)
 end
 
 local function Probe:lexical(frame: Frame, write: boolean)
@@ -92,7 +101,7 @@ local function Probe:lexical(frame: Frame, write: boolean)
         case symbol.kind
         when binding(binding) then available = write or not frame.pending[binding]
         end
-        if available then self:suggest(symbol, frame.state.module.name, block.depth) end
+        if available then self:suggest(symbol, frame.state, block.depth) end
       end
     end
     block = block.parent
@@ -104,17 +113,41 @@ local function Probe:members(frame: Frame, members: Scope)
   for i = 1, #members.ordered do
     const symbol = members.ordered[i]
     if members.names[symbol.name] == symbol and (members ~= frame.state.top or frame:visible(symbol)) then
-      self:suggest(symbol, frame.state.module.name, 0)
+      self:suggest(symbol, frame.state, 0)
     end
   end
 end
 
-local function Probe:fields(owner: types.Owner, fields: const {types.Field})
+local function Probe:methods(state: State, owner: types.Owner, shape: types.Export)
+  self.lookup = Lookup.colon()
+  case shape
+  when interface_type(_, _, methods) then
+    for i = 1, #methods do
+      const fn = methods[i]
+      self.items[#self.items + 1] = Suggestion(fn.name, SuggestionKind.declaration(types.Export.func(fn)),
+          fn.name .. ": " .. types.Type.callable(fn.declared):display(), owner.module, 0, i,
+          state:document(owner.module, fn:qualified_name()))
+    end
+  else
+    local order = 0
+    for i = 1, #state.member_order do
+      const fn = state.member_order[i]
+      if fn.receiver and fn.owner:same(owner) and state:member(owner, fn.name) == fn then
+        order = order + 1
+        self.items[order] = Suggestion(fn.name, SuggestionKind.declaration(types.Export.func(fn)),
+            fn.name .. ": " .. types.Type.callable(fn.declared):display(), owner.module, 0, order,
+            state:document(owner.module, fn:qualified_name()))
+      end
+    end
+  end
+end
+
+local function Probe:fields(state: State, owner: types.Owner, fields: const {types.Field})
   self.lookup = Lookup.dot()
   for i = 1, #fields do
     const field = fields[i]
     self.items[i] = Suggestion(field.name, SuggestionKind.field(), field.name .. ": " .. field.ty:display(),
-                               owner.module .. "." .. owner.name, 0, i, nil)
+                               owner.module .. "." .. owner.name, 0, i, state:document(owner.module, types.DocKey.member(owner.name, field.name):pack()))
   end
 end
 

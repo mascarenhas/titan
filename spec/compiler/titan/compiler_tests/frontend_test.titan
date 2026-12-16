@@ -378,6 +378,79 @@ local bytes = foreign unsigned char.new_array(16384)]])
   reject("x = foreign int[]", "ForeignTypeMember", 1, 18)
 end
 
+function test_raw_control_and_state_scopes(_: test.Context)
+  const tree = parse([[foreign type Token = titan_scope_token
+local foreign function callback(raw:*void, n:int):int
+  local token = (raw as *Token)[0]
+  while n > 0 do n=n-1 if n == 4 then break end end
+  for i:int=1,4 do n=n+i end
+  repeat n=n+1 until n>0
+  in token do
+    const f=function(x:integer):integer return x+1 end
+    n=f(n as integer) as foreign int
+  catch
+    raise error
+  else
+    return -1
+  end
+  return n
+end
+function run(scope:foreign titan_scope)
+  in scope do thunk() catch raise end
+end
+local foreign function count(n:int,...) end]])
+  case tree.declarations[1].kind
+  when c_alias(name, target) then test.assert(name.text == "Token" and target.span:text() == "titan_scope_token")
+  else raise "foreign type aliases must not enter the Titan type namespace" end
+  case tree.declarations[2].kind
+  when raw_func(_, _, _, block) then
+    case block.statements[1].kind when bind(_, _, values) then
+      case values[1].kind when index(receiver, key) then
+        test.assert(receiver.span:text() == "(raw as *Token)" and key.span:text() == "0")
+      else raise "lost cast and raw index" end
+    else raise "lost raw binding" end
+    case block.statements[2].kind when while_loop(_, body) then test.assert(#body.statements == 2)
+    else raise "missing raw while" end
+    case block.statements[3].kind when numeric_for(binding) then test.assert(binding.annotation.span:text() == "int")
+    else raise "missing raw for" end
+    case block.statements[4].kind when repeat_loop(_, stop) then test.assert(stop.span:text() == "n>0")
+    else raise "missing raw repeat" end
+    case block.statements[5].kind
+    when adopt(token, body, keyword, handler, refused) then
+      test.assert(token.span:text() == "token" and keyword:text() == "catch" and #body.statements == 2)
+      test.assert(handler.statements[1].span:text() == "raise error" and refused.statements[1].span:text() == "return -1")
+    else raise "lost adoption sibling scopes" end
+  else raise "raw definition became a Titan function" end
+  case tree.declarations[3].kind when func(_, _, _, body) then
+    case body.statements[1].kind when publish(storage, inner) then
+      test.assert(storage.span:text() == "scope")
+      case inner.statements[1].kind when catch_block(_, at) then test.assert(at:text() == "catch")
+      else raise "lost publication protection" end
+    else raise "missing publication" end
+  else raise "missing publishing function" end
+  case tree.declarations[4].kind when raw_func(_, parameters, _, _, dots) then
+    test.assert(#parameters == 1 and dots:text() == "...")
+  else raise "lost foreign variadic site" end
+end
+
+function test_raw_expression_restrictions(_: test.Context)
+  const prefix = "local foreign function f() "
+  const cases = {"a=k or n", "a=k and n", "a=k..n", "a=not k", "a=f:t", "a=f<|x|>", "a=function()end",
+                 "a={k=1}", "a=...", "a=p[,4]", "a=p[1,]", "a=p is int", "a=p as int(4)", "a=p as foreign int",
+                 "a=p as owned int[]", "a=p as {integer}", "a=p as const? {integer}", "a=p as int?",
+                 "local function x() end", "case 1 end", "for k in x do end", "in t do end", "in x do catch else defer f() end"}
+  const labels = {"ForeignOr", "ForeignAnd", "ForeignConcat", "ForeignNot", "ForeignMethod", "ForeignTypeArguments",
+                  "ForeignLambda", "ForeignConstructor", "ForeignDots", "ForeignRange", "ForeignRange", "ForeignIs",
+                  "ForeignCountedCast", "ForeignBodyForeign", "ForeignBodyOwned", "ForeignBodyTitanType",
+                  "ForeignBodyTitanType", "ForeignOption", "ForeignLocalFunctionInBlock", "ForeignCase",
+                  "ForeignForIn", "AdoptCatch", "ForeignDefer"}
+  const columns = {32, 32, 31, 30, 31, 31, 30, 30, 30, 32, 33, 32, 38, 35, 35, 35, 35, 38, 28, 28, 28, 36, 47}
+  for i = 1, #cases do reject(prefix .. cases[i] .. " end", labels[i], 1, columns[i]) end
+  reject("function f() in do end end", "ExpScope", 1, 17)
+  reject("function f() in s end end", "DoScope", 1, 19)
+  reject("function f() in s do else end end", "PublishElse", 1, 22)
+end
+
 function test_c_diagnostics(_: test.Context)
   reject('local bad = foreign import "x.h"', "BoundForeignImport", 1, 28)
   reject("foreign import (", "StringLParImport", 1, 17)
@@ -489,6 +562,10 @@ function test_committed_escape_diagnostics(_: test.Context)
 end
 
 function test_long_strings_comments_and_brackets(_: test.Context)
+  const continued = expression("f --[=[ section ]=] (2) --[[ kept ]] .item")
+  case continued.kind when member(base, id) then
+    test.assert(id.text == "item" and base.span:text() == "f --[=[ section ]=] (2)")
+  else raise "a comment added an empty suffix to the fold" end
   expect_string("[[\r\n\\no escapes\n]]", "\\no escapes\n")
   expect_string("[==[ Hi ]]]]=]==]", " Hi ]]]]=")
   expect_string("[=[\n\n]]abc]=]", "\n]]abc")

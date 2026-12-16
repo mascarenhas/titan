@@ -18,7 +18,10 @@ end
 local function byte_source(ty: types.Type): boolean
   case ty
   when foreign(raw) then
-    case cmodel.normalized(raw) when pointer(base) then return character_buffer(base) end
+    case cmodel.normalized(raw)
+    when pointer(base) then return character_buffer(base)
+    when array(base) then return character_buffer(base)
+    end
   when owned(raw) then
     case cmodel.normalized(raw) when array(base) then return character_buffer(base) end
   end
@@ -39,7 +42,7 @@ local function State:written(from: types.Type, to: types.Type, span: source.Span
   end
   case from
   when value() then
-    if guardable(to) then
+    if guardable(to) or pointer_item(as_foreign(to)) then
       self:require_nominal(to)
       return types.Adjustment.scalar(types.Conversion.dynamic(to))
     end
@@ -47,24 +50,52 @@ local function State:written(from: types.Type, to: types.Type, span: source.Span
     if from_c(c, to) then return types.Adjustment.from_foreign(to) end
     case to
     when foreign(dest) then
-      if c_numeric(c) and c_numeric(dest) then return types.Adjustment.scalar(types.Conversion.foreign(dest)) end
+      if (c_numeric(c) and c_numeric(dest)) or pointer_conversion(c, dest, true) then
+        return types.Adjustment.scalar(types.Conversion.foreign(dest))
+      end
     end
   when array(q, item) then
     case to
     when array(r, target) then
-      if not equal_qualifier(q, r) and item:same(target) then
+      if not equal_qualifier(q, r) and self:consistent(item, target) then
         const special? = array_cast(q, r)
         if special then return special end
       end
     end
   end
+  const target? = as_foreign(to)
+  if target and enum_carrier(target) and (from:same(integer_type) or from:same(float_type)) then
+    return types.Adjustment.scalar(types.Conversion.foreign(target))
+  end
+  const item? = pointer_item(target)
+  if item and c_void(item) then
+    case from
+    when nominal() then return types.Adjustment.scalar(types.Conversion.foreign(target))
+    when array() then return types.Adjustment.scalar(types.Conversion.foreign(target))
+    when map() then return types.Adjustment.scalar(types.Conversion.foreign(target))
+    when callable() then return types.Adjustment.scalar(types.Conversion.foreign(target))
+    end
+  end
   return self:assignment(from, to, span, not test_only)
+end
+
+-- Only a written cast of the current module marker can expose its userdata.
+-- The same pointer type in an argument or assignment grants no such access.
+local function Frame:cast_operand(written: syntax.Expr, target: types.Type?): Expression?
+  case written.kind
+  when name(id) then
+    if id.text == "M" and not self.raw and not self.frontier and not self:lookup(id.text) then
+      const raw? = as_foreign(target)
+      if raw and udata_pointer(raw) then return self:runtime_local(id) end
+    end
+  end
+  return self:expression(written, 1, target)
 end
 
 local function Frame:cast(span: source.Span, written: syntax.Expr, annotation: syntax.TypeSyntax,
                           test_only: boolean, count: syntax.Expr?): Expression?
   const target? = self:cast_target(annotation)
-  const expr? = self:expression(written, 1, target)
+  const expr? = self:cast_operand(written, target)
   if not expr or not target then return nil end
   if target:same(string_type) and byte_source(expr.ty) then
     local size: Expression?
@@ -80,7 +111,24 @@ local function Frame:cast(span: source.Span, written: syntax.Expr, annotation: s
     return nil
   end
   const before = #self.state.issues
-  if not self.raw and borrow_target(target) then
+  if borrow_target(target) then
+    const to = borrow_target(target)
+    const source? = as_foreign(expr.ty)
+    if source and not c_element(source) then
+      const pointee? = pointer_item(to)
+      if pointee and not function_pointer(pointee) then
+        const _, immutable, volatile = cmodel.normalized(pointee)
+        local base = source
+        if c_void(pointee) then base = pointee end
+        const snapshot = cmodel.CType.pointer(cmodel.CType.qualified(base, immutable, volatile))
+        const address? = self.state:c_address(expr, snapshot)
+        if address then
+          const conversion = types.Conversion.foreign(to)
+          if test_only then return Expression(boolean_type, span, ExpressionKind.type_test(address, target, types.Adjustment.scalar(conversion))) end
+          return Expression(target, span, ExpressionKind.convert(address, conversion))
+        end
+      end
+    end
     const borrowed? = self.state:borrow(expr, target, true, true, "cast")
     if borrowed then
       if test_only then
@@ -98,6 +146,9 @@ local function Frame:cast(span: source.Span, written: syntax.Expr, annotation: s
     return nil
   end
   if test_only then return Expression(boolean_type, span, ExpressionKind.type_test(expr, target, plan)) end
+  case plan when array_freeze() then
+    if self.state.linear:direct(expr) then self.state.linear.consume[plan] = true end
+  end
   const result = apply_plan(expr, target, plan)
   return Expression(target, span, result.kind)
 end

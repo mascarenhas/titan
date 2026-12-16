@@ -55,7 +55,10 @@ local function destination(): target.TargetPack
 end
 
 local function client(): c.Queries
-  const tools = target.Toolchain(setting("DRIVER"), setting("WORKER"), "", "", "", setting("RESOURCES"), setting("VERSION"))
+  const system: {string} = {}
+  if setting("DESTINATION") == "linux" then system[1] = "/usr/include" end
+  const tools = target.Toolchain(setting("DRIVER"), setting("WORKER"), "", "", "", setting("RESOURCES"),
+                                 setting("VERSION"), system as const {string})
   return clang.open(destination(), tools)
 end
 
@@ -206,7 +209,116 @@ function f(): integer return r.increment() as integer end]])
   rejection(inspect(denied, {relay:source_view()}), "MissingMember")
 end
 
+local function check_promoted_fields()
+  const header = 'foreign import "invoke.h"\n'
+  const entry = checked(inspect(parse("app", header .. [[function make()
+    local x = foreign Choice {right=3, before=1, left=2}
+    x.left = x.right
+    ffi.CURRENT_CELL = x.before
+    local mask = ffi.MASK
+  end]]), {}))
+  const body = entry.functions[1].body
+  case initializer(body.statements[1]).kind when c_literal(_, fields) then
+    const right, left = fields[1].field, fields[3].field
+    test.assert(right.name == "right" and left.name == "left" and right.bit_offset == left.bit_offset + 32)
+    test.assert(#right.path == 3 and right.path[2].owner_union and not right.path[3].owner_union)
+    test.assert(right.path[2].ordinal == left.path[2].ordinal and right.path[3].ordinal ~= left.path[3].ordinal)
+  else raise "lost promoted anonymous paths" end
+  case body.statements[3].kind when assign(places) then
+    case places[1] when c_value(decl) then
+      test.assert(decl.macro.origin.name == "CURRENT_CELL" and #decl.macro.digest == 32)
+      case decl.category when lvalue(readonly) then test.assert(not readonly) else raise "not an lvalue" end
+    else raise "lost macro lvalue" end
+  else raise "missing macro store" end
+  case initializer(body.statements[4]).kind when read(place) then
+    case place when c_value(decl) then test.assert(decl.origin.name == "MASK" and decl.constant_bits ~= nil)
+    else raise "missing constant" end
+  else raise "lost typed C constant" end
+  const errors = {"UnionFields", "DuplicateCField", "ArrayCField", "ReadonlyCValue", "TemporaryCField"}
+  const invalid = {"local x=foreign Choice{right=1,alternative=3.0}", "local x=foreign Choice{left=2,left=3}",
+                   "local x=foreign Choice{bytes=0}", "ffi.MASK=2", "ffi.make_choice().left=1"}
+  for i = 1, #errors do
+    rejection(inspect(parse("app", header .. "function f() " .. invalid[i] .. " end"), {}), errors[i])
+  end
+end
+
+local function check_dotted_fields_and_enums()
+  const header = 'foreign import "invoke.h"\n'
+  const module = checked(inspect(parse("app", header .. [[local foreign function identity(x:Flag):Flag return x end
+function run(): integer
+  local t = foreign Dated { original=1, fraction_view=2 }
+  local mask = foreign Bits {low=ffi.FIELD_LIMIT}
+  local flag=ffi.FLAG_ALIAS
+  flag=ffi.LOW_FLAG
+  local value=identity(flag)
+  return t.secs as integer
+end]]), {}))
+  rejection(inspect(parse("bad", header .. "function f(v:foreign Flag) end"), {}), "PrivateCType")
+  rejection(inspect(parse("bad", header .. "foreign function f(v:Flag):Flag return v end"), {}), "PrivateCType")
+  const date = declaration(module, "Dated").layout
+  test.assert(date:physical_count()==2 and not date.fields[1].alias)
+  const member = date:lookup("original")
+  test.assert(member.alias.origin.name=="original" and member.path[1].name=="stamp")
+  test.assert(member.bit_offset==date:lookup("secs").bit_offset and member.bit_offset > 0)
+  const flag = declaration(module, "FLAG_ALIAS")
+  test.assert(flag.enum_owner ~= nil and flag.ty:same(c.CType.integer(3,32,true)))
+  case flag.enum_owner when tag(_,_,_,_,carrier) then
+    test.assert(carrier.bits==8 and not carrier.signed)
+  else raise "lost genuine enum owner" end
+  const bad = {"local t=foreign Dated {original=1,secs=2}", "local t=foreign Dated {secs=3,stamp=0}",
+               "local t=foreign Dated {fraction_view=2,scalar_view=ffi.FIELD_LIMIT}",
+               "local t=foreign Bits {low=ffi.TOO_LARGE}", "local t=foreign Bits{} t.low=ffi.TOO_LARGE",
+               "local t:foreign Partial", "local t:foreign Four",
+               "local b:foreign const *unsigned char=ffi.make_choice().bytes"}
+  const labels = {"DuplicateCField", "DuplicateCField", "UnionFields", "CConstantRange", "CConstantRange",
+                  "CObjectInitializer", "CArrayInitializer", "TemporaryCAddress"}
+  for i = 1, #bad do rejection(inspect(parse("app", header .. "function f() " .. bad[i] .. " end"), {}), labels[i]) end
+end
+
+local function check_direct_construction()
+  const header = 'foreign import "invoke.h"\n'
+  const lib = checked(inspect(parse("lib", header .. [[record Packet
+  const object:foreign Element
+  const words:foreign *int
+  const tag:integer
+end
+union Piece bytes(data:foreign *int) end]]), {}))
+  const usage = header .. [[local lib=import "lib"
+function make(n:integer):lib.Packet
+  return lib.Packet{words=foreign int.new_array(n), tag=n, object=foreign Element.new()}
+end
+function piece():lib.Piece return lib.Piece.bytes(foreign int.new_array(0)) end]]
+  const module = checked(inspect(parse("app", usage), {checker.Imported.public(lib:declared_interface())}))
+  const packet = call(returned(module.functions[1].body))
+  const piece = call(returned(module.functions[2].body))
+  case packet.construction when record_type(owner) then test.assert(owner.name=="Packet")
+  else raise "fresh fields became an ordinary call" end
+  case packet.actuals[1].expr.kind when allocate_c(_, count, storage) then
+    test.assert(count.span:text()=="n")
+    case storage when inline_tail(field) then test.assert(field.name=="words" and field.logical_index==1)
+    else raise "missing fresh tail" end
+  else raise "fresh tail was copied" end
+  case packet.actuals[3].expr.kind when allocate_c(_, count, storage) then
+    test.assert(not count)
+    case storage when inline_field(field) then test.assert(field.name=="object" and field.logical_index==0)
+    else raise "missing final payload slot" end
+  else raise "fresh field was copied" end
+  case piece.construction when variant(owner, variant) then
+    test.assert(owner.name=="Piece" and variant.name=="bytes")
+    case piece.actuals[1].expr.kind when allocate_c(_, count, storage) then
+      case storage when inline_tail(field) then test.assert(field==variant.parts[1] and count.span:text()=="0")
+      else raise "missing fused variant tail" end
+    else raise "missing zero-count preflight" end
+  else raise "lost generated union constructor" end
+  local literal = false
+  for i=1,#module.requirements do case module.requirements[i] when record_shape(_,_,allowed) then literal=allowed end end
+  test.assert(literal)
+end
+
 function test_aggregate_plans(_: test.Context)
+  check_promoted_fields()
+  check_dotted_fields_and_enums()
+  check_direct_construction()
   const module = program([[function mix(): integer
   local p = foreign Pair { x=3, d=2.5 }
   p.x = 4
@@ -258,7 +370,126 @@ function make(): R return { x = ffi.next_count() } end]])
   else raise "expected a record literal" end
 end
 
+local function check_raw_aliases_and_loops()
+  const lib = checked(inspect(parse("lib", [[foreign type Callback = function (Number):Number
+foreign type Number = int
+foreign function walk(n:Number):Number
+  local total:Number=0
+  for i:Number=1,n do
+    if i == 3 then break end
+    total=total+i
+  end
+  while total>5 do total=total-1 end
+  repeat total=total+1 until total>1
+  return total
+end]]), {}))
+  test.assert(#lib.environment.headers == 2 and lib.environment.headers[1].typedef_decl.name == "Number")
+  test.assert(lib.environment.headers[2].typedef_decl.name == "Callback")
+  case lib:declared_interface().exports[1] when raw(entry) then
+    test.assert(entry.module == "lib" and entry.name == "walk" and entry.prototype.names[1] == "n")
+  else raise "public C entry was hidden" end
+  const block = lib.raw_functions[1].body
+  case block.statements[2].kind when numeric_for(index, first, last, step, _, mode) then
+    test.assert(index.is_const and first.ty:same(last.ty) and step.ty:same(index.ty))
+    case mode when c_integer() then else raise "raw loop used Titan arithmetic" end
+  else raise "lost numeric loop" end
+  case block.statements[3].kind when while_loop(condition) then
+    case condition.kind when c_truth(expr) then test.assert(expr.ty:display() == "foreign int")
+    else raise "raw zero was tested with Lua truthiness" end
+  else raise "missing C while" end
+  const consumer = checked(inspect(parse("app", [[local lib=import "lib.titan"
+function call():integer local fp:foreign Callback=lib.walk return fp(5) as integer end]]), {lib:source_view()}))
+  test.assert(#consumer.raw_functions == 0 and #consumer.requirements == 1)
+  case consumer.requirements[1] when raw(symbol) then test.assert(symbol.module == "lib")
+  else raise "indirect call lost its supplier requirement" end
+  const cb = declaration(consumer, "Callback")
+  test.assert(cb.origin.root == "module:lib" and cb.origin.relative_path == "lib.ffi.h")
+  rejection(inspect(parse("bad", "foreign type A=B foreign type B=A"), {}), "CyclicCAlias")
+  rejection(inspect(parse("bad", "local foreign function f(...) end"), {}), "ForeignVariadic")
+  rejection(inspect(parse("bad", "local foreign function f() for i=0,5,0 do end end"), {}), "ZeroCStep")
+end
+
+local function check_interior_anchors()
+  const module = checked(inspect(parse("app", [[foreign import "invoke.h"
+record Row native:foreign Element end
+function use(row:Row, items:owned int[], external:foreign *int):integer
+  local address:foreign *int=items[0]
+  local field:foreign *Element=row.native
+  local raw:foreign *int=external[1]
+  items=foreign int.new_array(4)
+  row=Row(foreign Element.new())
+  return (address[0] as integer)+(field.x as integer)+(raw[0] as integer)
+end
+function bare()
+  local s=foreign titan_scope.new()
+  in s do end
+end]]), {}))
+  const stats = module.functions[2].body.statements
+  case stats[1].kind when bind(bindings, exprs) then
+    test.assert(bindings[1].borrow.ty:display() == "owned int[]")
+    case exprs[1].kind when c_address(place) then
+      case place when c_index(receiver) then test.assert(receiver.span:text()=="items") else raise "lost owner" end
+    else raise "not an indexed address" end
+  else raise "missing interior borrow" end
+  case stats[2].kind when bind(bindings) then test.assert(bindings[1].borrow.ty:display() == "app.Row") end
+  case stats[3].kind when bind(bindings) then test.assert(not bindings[1].borrow) end
+  const token = declaration(module, "titan_scope_token")
+  case c.normalized(token.ty) when tag(_, _, complete, role) then
+    test.assert(complete)
+    case role when scope_token() then else raise "wrong builtin" end
+  else raise "missing token declaration" end
+end
+
+local function check_state_scopes()
+  const lib = checked(inspect(parse("lib", [[local foreign function use(token:titan_scope_token, input:int):int
+  local result:int=0
+  in token do
+    result=input
+    result=result+1
+  catch
+    return 0
+  else
+    return -1
+  end
+  return result
+end
+local foreign function relay(token:titan_scope_token):int return use(token,2) end
+function publish():integer
+  local s=foreign titan_scope.new()
+  in s do return relay(s.token) as integer end
+end]]), {}))
+  const raw = lib.raw_functions[1]
+  case raw.body.statements[2].kind
+  when adopt(token, body, handler, refused, captures) then
+    test.assert(token.span:text() == "token" and #body.statements == 2 and handler.error_binding.is_const)
+    test.assert(#captures == 2 and captures[1].name == "result" and captures[2] == raw.parameters[2])
+    test.assert(returned(refused).span:text() == "-1")
+  else raise "raw callback was checked without an adoption boundary" end
+  case lib.functions[1].body.statements[2].kind when publish(place, body) then
+    case place when binding(storage) then test.assert(storage.name == "s") else raise "missing original storage" end
+    test.assert(returned(body).span:text() == "relay(s.token) as integer")
+  else raise "publication lifetime was dropped" end
+  const importer = checked(inspect(parse("app", [[local f=import "lib.titan"
+function call(t:foreign titan_scope_token):integer return f.relay(t) as integer end]]), {lib:source_view()}))
+  test.assert(#importer.raw_functions == 0)
+  case call(returned(importer.functions[1].body)).callee when foreign(_, pointer) then
+    case pointer.kind when function_address(entry) then test.assert(entry == lib.raw_functions[2].symbol)
+    else raise "wrong owner for transitive adoption" end
+  else raise "adoption-bearing helper was copied" end
+  const invalid = {"function f() local s=foreign titan_scope.new() local t=s end",
+    "function f(p:foreign *titan_scope) in p do end end",
+    "local foreign function f(n:int) in n do catch end end",
+    "local foreign function f(t:titan_scope_token,n:int) in t do local fn=function() return n end catch end end",
+    "local foreign function f(t:titan_scope_token):const *char in t do return 'bytes' catch return nil else return nil end end",
+    "local foreign function f(t:titan_scope_token) local p:const *char=nil in t do p='bytes' catch end end"}
+  const labels = {"ScopeCopy", "PublishStorage", "AdoptToken", "AdoptCapture", "AdoptEscape", "AdoptEscape"}
+  for i = 1, #invalid do rejection(inspect(parse("bad", invalid[i]), {}), labels[i]) end
+end
+
 function test_callback_and_aliases(_: test.Context)
+  check_raw_aliases_and_loops()
+  check_state_scopes()
+  check_interior_anchors()
   const consumer = checked(inspect(parse("app", [[foreign import "invoke.h"
 local foreign function identity(x: int): int return x end
 function f(): integer return ffi.invoke_now(identity, 7) as integer end]]), {}))
@@ -596,6 +827,14 @@ local function reject(body: string, label: string): diagnostic.Diagnostic
 end
 
 function test_foreign_diagnostics(_: test.Context)
+  const header = 'foreign import "titan/ffi.h"\n'
+  const explicit = parse("app", header .. "local function f():foreign *Udata return M as foreign *Udata end")
+  case returned(checked(inspect(explicit, {})).functions[1].body).kind
+  when module_ref() then
+  else raise "lost explicit module pointer" end
+  const implicit = parse("app", header .. "local function f():foreign *Udata return M end")
+  const module_error = rejection(inspect(implicit, {}), "ModuleAsValue")
+  test.assert(module_error.span:text() == "M")
   const duplicate = reject("function f() local p = foreign Pair {x=2,x=3} end", "DuplicateCField")
   test.assert(duplicate:format() == "app.titan:2:42: type error: field 'x' is set more than once in this C struct literal")
   const missing = reject("function f() local p = foreign Pair {bad=2} end", "MissingCField")

@@ -19,6 +19,45 @@ record NamedDoc
   const document: Document
 end
 
+--- The serialized key is a counted byte string. A type-only declaration can
+-- have the same spelling as a value, and a variant and its constructor can
+-- carry different prose.
+union DocKey
+  module_doc()
+  named(name: string)
+  type_name(name: string)
+  member(owner: string, name: string)
+  constructor(owner: string, name: string)
+end
+
+function DocKey:pack(): string
+  case self
+  when module_doc() then return "\0module"
+  when named(name) then return name
+  when type_name(name) then return name .. "\0type"
+  when member(owner, name) then return owner .. "." .. name
+  when constructor(owner, name) then return owner .. "." .. name .. "\0constructor"
+  end
+end
+
+function DocKey.unpack(key: string): DocKey?
+  if key == "\0module" then return DocKey.module_doc() end
+  const split? = strings.find(key, "\0")
+  const text = split and strings.sub(key, 1, split - 1) or key
+  const suffix = split and strings.sub(key, split + 1) or ""
+  if text == "" or (split and suffix == "") then return nil end
+  const dot? = strings.find(text, ".")
+  if not dot then
+    if suffix == "type" then return DocKey.type_name(text) end
+    if suffix == "" then return DocKey.named(text) end
+  elseif dot > 1 and dot < #text and not strings.find(text, ".", dot + 1) then
+    const owner, name = strings.sub(text, 1, dot - 1), strings.sub(text, dot + 1)
+    if suffix == "constructor" then return DocKey.constructor(owner, name) end
+    if suffix == "" then return DocKey.member(owner, name) end
+  end
+  return nil
+end
+
 union OwnerKind
   record_type()
   union_type()
@@ -238,6 +277,10 @@ union Conversion
   int_to_float()
   wrap(Type)
   foreign(cmodel.CType)
+  to_tvalue(target: cmodel.CType)
+  from_tvalue(target: Type)
+  to_udata(target: cmodel.CType)
+  from_udata(target: Type)
 end
 
 --- Frozen use-site plans shared with lowering. These are not declarations
@@ -257,6 +300,8 @@ end
 union Step
   integer()
   floating()
+  c_integer()
+  c_floating()
 end
 
 --- One delivery from a producer, including the checker-selected adjustment.
@@ -289,6 +334,8 @@ union CStorage
   automatic_object()
   automatic_array(count: integer)
   automatic_view(count: integer)
+  inline_field(field: Field)
+  inline_tail(field: Field)
 end
 
 union Absence
@@ -306,7 +353,7 @@ union Adjustment
   wrapper(concrete: Type, interface_type: Type)
   unwrap(concrete: Type)
   optional(absent: Absence, wrap_target: boolean, inner: Adjustment)
-  array_freeze()
+  array_freeze(in_place: boolean?)
   array_check(qualifier: Qualifier)
 end
 

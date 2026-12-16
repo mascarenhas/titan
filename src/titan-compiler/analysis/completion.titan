@@ -223,6 +223,7 @@ local function candidate_kind(kind: checker.SuggestionKind): CandidateKind
     when union_type() then return CandidateKind.union_type()
     when interface_type() then return CandidateKind.interface_type()
     when alias() then return CandidateKind.type_alias()
+    when raw() then return CandidateKind.foreign_decl()
     end
   end
 end
@@ -232,6 +233,7 @@ local function context_for(lookup: checker.Lookup): Context
   when lexical() then return Context.lexical()
   when dot() then return Context.dot()
   when type_name() then return Context.type_name()
+  when colon() then return Context.colon()
   end
 end
 
