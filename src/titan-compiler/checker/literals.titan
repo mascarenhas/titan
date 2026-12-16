@@ -152,6 +152,8 @@ local function Frame:array_literal(span: source.Span, fields: const {syntax.Init
   local selected = qualifier
   case qualifier when view() then selected = types.Qualifier.immutable() end
   const ty = types.Type.array(selected, expected or integer_type)
+  -- Lua writes into a mutable Array run through its element guard.
+  case selected when mutable() then self.state:require_nominal(ty) end
   return Expression(ty, span, ExpressionKind.array(values as const {Expression}))
 end
 

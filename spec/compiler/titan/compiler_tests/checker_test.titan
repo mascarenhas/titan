@@ -1561,6 +1561,22 @@ local function secret():Box<|Printer|> raise "not constructed" end]])
   expect_error(inspect(inferred, {source_owner:source_view()}), "PrivateConstraint")
 end
 
+function test_array_writer_requirements(_: test.Context)
+  const owner = checker.Imported.public(library("record Row text:string end"):declared_interface())
+  const uses = {"const rows={u.Row('a')}", "const row=u.Row('a')"}
+  for i = 1, #uses do
+    const input = assemble(file("probe", "local u=import 'utils' function use() " .. uses[i] .. " end", 1))
+    const module = checked(inspect(input, {owner}))
+    local shape = false
+    for j = 1, #module.requirements do
+      case module.requirements[j]
+      when record_shape(id, _, literal) then shape = id.module == "utils" and id.name == "Row" and not literal
+      end
+    end
+    test.assert(shape == (i == 1), uses[i])
+  end
+end
+
 function test_constrained_projection_requirements(_: test.Context)
   const owner = library([[interface Show function render():string end
 record Printer text:string end
