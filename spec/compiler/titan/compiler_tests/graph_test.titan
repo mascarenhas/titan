@@ -88,6 +88,36 @@ function bad(): integer return a.private() end]]
   failed(snapshot:checked("b"), "MissingMember")
 end
 
+function test_transitive_owner_is_not_a_lexical_or_private_import(_: test.Context)
+  const rows = [[record Row local hidden:integer count:integer end
+    function Row:amount():integer return self.count end
+    local function Row:secret():integer return self.hidden end]]
+  const facade = [[local r=import "rows.titan"
+    function row():r.Row return r.Row(2,7) end]]
+  const prefix = [[local view=import "facade.titan" function read():integer return ]]
+  const result = graph({
+    ["src/rows.titan"] = rows,
+    ["src/facade.titan"] = facade,
+    ["src/client.titan"] = prefix .. "view.row():amount()+view.row().count end",
+    ["src/unneeded.titan"] = [[local view=import "facade" function run() view.row() end]],
+    ["src/private.titan"] = prefix .. "view.row().hidden end",
+    ["src/dispatch.titan"] = prefix .. "view.row():secret() end",
+    ["src/implicit.titan"] = prefix .. "rows.Row(1,2).count end",
+  }, {"client", "unneeded", "private", "dispatch", "implicit"})
+  const base = result:snapshot(1)
+  const client = ok(base:checked("client"))
+  const imports = client:declared_interface().imports
+  test.assert(#imports == 2 and imports[1].name == "facade" and imports[1].source_required)
+  test.assert(imports[2].name == "rows" and not imports[2].source_required and #client:source_shapes() == 0)
+  test.assert(#ok(base:checked("unneeded")):declared_interface().imports == 1)
+  failed(base:checked("private"), "MissingField")
+  failed(base:checked("dispatch"), "UnknownMethod")
+  failed(base:checked("implicit"), "UndeclaredVariable")
+  const input = base:syntax(path.normalize("src/client.titan")).file
+  const completion = ok(result:complete(analysis.CompletionRequest(base, {}, point(input, "count")), After(nil)))
+  test.assert(contains(completion, "count") and not contains(completion, "hidden"))
+end
+
 function test_partial_graph_and_circular_import(_: test.Context)
   const result = graph({
     ["src/a.titan"] = [[local b = import "b"]],

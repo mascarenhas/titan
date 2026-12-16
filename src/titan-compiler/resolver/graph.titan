@@ -150,10 +150,57 @@ local function Job:dependency(frame: Frame, edge: Import)
   frame.next_edge = frame.next_edge + 1
 end
 
+-- Owner recovery is lazy and scoped to this frame's dependency closure.
+-- Never expose a sibling root, lexical name, source overlay or live lookup.
+local record PublicOwners
+  const selected: {string: State}
+  const roots: const {Import}
+  const cancel: diagnostic.Cancel
+  index: {string: types.InterfaceSnapshot}?
+end
+
+local function PublicOwners:admit(name: string, index: {string: types.InterfaceSnapshot},
+                                    work: {types.InterfaceSnapshot})
+  if index[name] then return end
+  const selected? = self.selected[name]
+  if not selected then return end
+  local view: types.InterfaceSnapshot?
+  case selected
+  when checked(module) then view = module:declared_interface()
+  when compiled(provider) then view = provider.view
+  end
+  if view then
+    index[name] = view
+    work[#work + 1] = view
+  end
+end
+
+function PublicOwners:public_view(name: string): types.InterfaceSnapshot?
+  if not self.index then
+    const index: {string: types.InterfaceSnapshot}, queue: {types.InterfaceSnapshot} = {}, {}
+    for i = 1, #self.roots do self:admit(self.roots[i].name, index, queue) end
+    local at = 1
+    while at <= #queue do
+      checkpoint(self.cancel)
+      const edges = queue[at].imports
+      for i = 1, #edges do self:admit(edges[i].name, index, queue) end
+      at = at + 1
+    end
+    self.index = index
+  end
+  return self.index[name]
+end
+
+local function Job:owners(frame: Frame): checker.Catalog?
+  if #frame.edges == 0 then return nil end
+  return PublicOwners(self.selected, frame.edges, self.cancel, nil)
+end
+
 local function Job:check(frame: Frame, tree: syntax.ModuleSyntax): checker.Check
   if #frame.issues > 0 then return checker.Check(nil, frame.issues as const {diagnostic.Issue}, {}) end
   const imports = frame.imports as const {checker.Imported}
-  const attempted = checker.check(tree, imports, self.target, self.queries, self.cancel, self.catalog.options.foreign_config)
+  const attempted = checker.check(tree, imports, self.target, self.queries, self.cancel,
+                                  self.catalog.options.foreign_config, self:owners(frame))
   if self.probe then
     -- A changed dependency requiring a fresh TU is outside this generation.
     case attempted when failed(issues) then return checker.Check(nil, issues, {}) end
@@ -185,7 +232,7 @@ local function Job:finish(frame: Frame)
       if #frame.issues == 0 then
         const imports = frame.imports as const {checker.Imported}
         const observation = checker.observe(tree, imports, self.target, probe.hole, self.cancel,
-                                            self.catalog.options.foreign_config, probe:answer(tree, imports))
+                                            self.catalog.options.foreign_config, probe:answer(tree, imports), self:owners(frame))
         probe.result = take<|checker.Observation|>(observation, self.cancel)
       end
       return
