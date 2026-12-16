@@ -60,20 +60,21 @@ record Request
   const test_build: boolean
   const extra_objects: (const {string})?
   const c_sources: (const {string})?
+  const no_uv_bootstrap: boolean
 end
 
 function Request.new(roots: const {string}, output: string, product: Product, incremental: boolean,
                      source_adjacent: boolean?, exports: (const {types.LinkInput})?, support: string?,
                      omit_source_records: boolean?, native_links: (const {LinkArg})?,
                      jobs: integer?, test_build: boolean?, extra_objects: (const {string})?,
-                     c_sources: (const {string})?): Request
+                     c_sources: (const {string})?, no_uv_bootstrap: boolean?): Request
   local concurrency = 1
   if jobs ~= nil then concurrency = jobs end
   return {roots = roots, output = output, product = product, incremental = incremental,
           source_adjacent = source_adjacent == true, exports = exports, support = support,
           omit_source_records = omit_source_records == true, native_links = native_links,
           jobs = concurrency, test_build = test_build == true, extra_objects = extra_objects,
-          c_sources = c_sources}
+          c_sources = c_sources, no_uv_bootstrap = no_uv_bootstrap == true}
 end
 
 record Services
@@ -398,7 +399,8 @@ local function Job:finish(): Report
     if self.entry then
       const modules = self.modules as const {backend.Module}
       case self.services.pack.spec.object_format when wasm() then key = self.link_key:finish() end
-      const launcher = take(self.services.emitter:launcher(self.entry, modules, self.cancel, key))
+      const launcher = take(self.services.emitter:launcher(self.entry, modules, self.cancel, key,
+                                                           self.request.no_uv_bootstrap))
       checkpoint(self.cancel)
       self.inputs[#self.inputs + 1] = take<|string|>(self.stage:launcher(launcher))
     end
@@ -455,6 +457,9 @@ function run(files: resolver.Files, source_roots: const {string}, binary_roots: 
     end
     if request.extra_objects and #request.extra_objects > 0 then
       fail("LinkInputs", "-X/--extra-object cannot be combined with --compile-only")
+    end
+    if request.no_uv_bootstrap then
+      fail("LinkInputs", "--no-uv-bootstrap cannot be combined with --compile-only")
     end
   end
   const stage = take(services.tools:lock(request.output, request.product, cancel))

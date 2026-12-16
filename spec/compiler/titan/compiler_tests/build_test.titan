@@ -7,6 +7,7 @@ local backend = import "titan-compiler.backend"
 local build = import "titan-compiler.build"
 local checker = import "titan-compiler.checker"
 local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
 local resolver = import "titan-compiler.resolver"
 local source = import "titan-compiler.source"
 local target = import "titan-compiler.target"
@@ -386,4 +387,141 @@ function test_build_test_mode_enforces_reserved_modules_and_conflicts(_: test.Co
     const synthetic = source.SourceFile("<test-runner>", "<test-runner>", "local _ = import \"titan.test\"\n", 0)
     failed(graph:extend_synthetic(shadow, "titan.test.runner", synthetic, nil, active, nil), "ReservedTestModule")
   else raise "expected empty base graph" end
+end
+
+local function uleb(n: integer): string
+  local out, v = "", n
+  while v >= 128 do
+    out = out .. strings.char((v & 127) | 128)
+    v = v >> 7
+  end
+  return out .. strings.char(v)
+end
+
+local function wasm_section(id: integer, body: string): string
+  return strings.char(id) .. uleb(#body) .. body
+end
+
+local function wasm_custom(name: string, body: string): string
+  return wasm_section(0, uleb(#name) .. name .. body)
+end
+
+local const proto_suffixes: const {string} = {
+  "_abi", "_abi_value", "_types", "_layouts", "_runtime", "_init", "_symbols"
+}
+
+local function synthetic_wasm_object(name: string, public_meta: string): string
+  const stem = (strings.gsub(name, "[.-]", function (_: string): string return "_" end))
+  const syms: {string} = {"luaopen_" .. stem}
+  for i = 1, #proto_suffixes do syms[#syms + 1] = stem .. proto_suffixes[i] end
+  const n = #syms
+  const type_sec = wasm_section(1, "\1\96\0\0")
+  const func_sec = wasm_section(3, uleb(n) .. strings.rep("\0", n))
+  const code_sec = wasm_section(10, uleb(n) .. strings.rep("\2\0\11", n))
+  const data_sec = wasm_section(11, "\1\0\65\0\11" .. uleb(#public_meta) .. public_meta)
+  const seg_info = "\1" .. uleb(11) .. ".titan.meta\0\0"
+  const sym_buf = strings.writer()
+  defer sym_buf:close()
+  sym_buf:write(uleb(n))
+  for i = 1, n do
+    const sym = syms[i]
+    sym_buf:write("\0\0" .. uleb(i - 1) .. uleb(#sym) .. sym)
+  end
+  const sym_table = sym_buf:drain()
+  const linking = "\2" .. "\5" .. uleb(#seg_info) .. seg_info .. "\8" .. uleb(#sym_table) .. sym_table
+  return "\0asm\1\0\0\0" .. type_sec .. func_sec .. code_sec .. data_sec ..
+    wasm_custom("linking", linking) .. wasm_custom("target_features", "\1+\11bulk-memory")
+end
+
+local record CaptureEmitter
+  last_entry: string?
+  last_key: string?
+  last_skip: boolean?
+  launcher_calls: integer
+end
+
+function CaptureEmitter:emit(module: verifier.VerifiedModule, _: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  const name = module.ir.name
+  const rel = (strings.gsub(name, "\\.", function (_: string): string return "/" end)) .. ".o"
+  case metadata.encode_public(module.ir.declared, module.ir.target)
+  when ok(pub) then
+    return diagnostic.Result.ok(backend.ObjectSet(backend.ObjectFile(rel, synthetic_wasm_object(name, pub)), {}, nil))
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+end
+
+function CaptureEmitter:launcher(entry: string, _: const {backend.Module}, _: diagnostic.Cancel,
+                                 image_key: string?, no_uv_bootstrap: boolean?): diagnostic.Result<|backend.ObjectFile|>
+  self.launcher_calls = self.launcher_calls + 1
+  self.last_entry = entry
+  self.last_key = image_key
+  self.last_skip = no_uv_bootstrap
+  return diagnostic.Result.ok(backend.ObjectFile("launcher.o", ""))
+end
+
+function CaptureEmitter:close() end
+
+local function wasm_pack_full(): target.TargetPack
+  const runtime = target.RuntimeLayout("5.5.1", "wasi", "", "c", "exnref", "static",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true),
+       target.Scalar("lua_Number", 64, 8, 0, true)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  const full = target.TargetSpec(target.SourceLabel.browser(), "wasm32-unknown-wasip1", "generic", {"+bulk-memory"},
+      "e-p:32:32", target.ObjectFormat.wasm(), 32, 32, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+  return target.TargetPack(full, "", "", {}, {}, {}, {}, {}, {}, strings.rep("k", 32))
+end
+
+function test_no_uv_bootstrap_forwards_to_launcher_and_enforces_program_mode(_: test.Context)
+  const test_api = "record Context end\nrecord Case end\nfunction Case.new(_: string, _: string, _: function(Context)): Case return {} end\nfunction run(_: {string}, _: {Case}): integer return 0 end\n"
+  const files = resolver.memory({
+    ["src/app.titan"] = "function main(_: {string}): integer return 0 end\n",
+    ["src/lib.titan"] = "function helper(): integer return 1 end\n",
+    ["src/titan/test.titan"] = test_api,
+    ["src/suite_test.titan"] = "local t = import \"test\"\nfunction test_one(_: t.Context) end\n",
+  })
+  const emitter = CaptureEmitter(nil, nil, nil, 0)
+  const services = build.Services(wasm_pack_full(), emitter, MockTools())
+
+  -- Refusals for non-program modes.
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.objects(), false, false, nil, nil, false, nil, 1, false, nil, nil, true),
+         active), "LinkInputs")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"lib"}, "out", build.Product.library(), false, false, nil, nil, false, nil, 1, false, nil, nil, true),
+         active), "InvalidProduct")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"lib"}, "out", build.Product.infer(false), false, false, nil, nil, false, nil, 1, false, nil, nil, true),
+         active), "InvalidProduct")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"suite_test"}, "out", build.Product.objects(), false, false, nil, nil, false, nil, 1, true, nil, nil, true),
+         active), "LinkInputs")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({}, "out", build.Product.objects(), false, false, nil, nil, false, nil, 1, false, nil, {"a.c"}, true),
+         active), "LinkInputs")
+  test.assert(emitter.launcher_calls == 0)
+
+  -- Default standalone executable forwards false.
+  case build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.infer(false), false, false, nil, nil, false, nil, 1, false, nil, nil, false),
+         active)
+  when ok() then else raise "expected default app build to succeed" end
+  test.assert(emitter.launcher_calls == 1 and emitter.last_entry == "app" and emitter.last_skip == false)
+  const default_key? = emitter.last_key
+  test.assert(default_key ~= nil and #default_key == 32)
+
+  -- --no-uv-bootstrap forwards true and changes the browser image key.
+  case build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app"}, "out", build.Product.infer(false), false, false, nil, nil, false, nil, 1, false, nil, nil, true),
+         active)
+  when ok() then else raise "expected --no-uv-bootstrap app build to succeed" end
+  test.assert(emitter.launcher_calls == 2 and emitter.last_entry == "app" and emitter.last_skip == true)
+  test.assert(emitter.last_key ~= nil and emitter.last_key ~= default_key)
+
+  -- --test --no-uv-bootstrap forwards true to synthetic titan.test.runner launcher.
+  case build.run(files, {"src"}, {}, nil, services,
+         build.Request({"suite_test"}, "out", build.Product.infer(false), false, false, nil, nil, false, nil, 1, true, nil, nil, true),
+         active)
+  when ok() then else raise "expected --test --no-uv-bootstrap build to succeed" end
+  test.assert(emitter.launcher_calls == 3 and emitter.last_entry == "titan.test.runner" and emitter.last_skip == true)
 end

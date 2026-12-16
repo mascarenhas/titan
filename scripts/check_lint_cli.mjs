@@ -65,7 +65,7 @@ for (const [label, pack] of [['linux', linux], ['browser', browser]]) {
       for (const [flag, param, display = flag] of [
         ['-o', 'forbidden', '-o/--output'], ['--exe', 'app'], ['-c', null, '-c/--compile-only'],
         ['--static'], ['--source-first'], ['--incremental'], ['--no-source-records'],
-        ['--emit-llvm'], ['--export-lib', 'm'], ['--export-framework', 'CoreFoundation'],
+        ['--no-uv-bootstrap'], ['--emit-llvm'], ['--export-lib', 'm'], ['--export-framework', 'CoreFoundation'],
         ['-l', 'm', '-l/--link'], ['-L', 'lib', '-L/--library-dir'], ['--ldflag', '-s', '--ldflag'],
         ['-X', 'x.o', '-X/--extra-object'], ['--c-source', 'x.c', '--c-source'],
         ['--print-c-objects'], ['-j', '2', '-j/--jobs'],
@@ -79,7 +79,6 @@ for (const [label, pack] of [['linux', linux], ['browser', browser]]) {
       for (const args of [
         ['--cflag=-O2'], ['--c-parts', '2'],
         ['--pretty-print'], ['--no-line-directives'], ['--print-ast'], ['--coverage'], ['--coverage-module', 'x'],
-        ['--no-uv-bootstrap'],
       ]) {
         const result = run(pack, 1, ['report', ...args]);
         assert.equal(result.stdout, '');

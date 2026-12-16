@@ -63,6 +63,7 @@ local record Options
   static_link: boolean
   incremental: boolean
   omit_source_records: boolean
+  no_uv_bootstrap: boolean
   verbose: boolean
   quiet: boolean
   jobs_raw: string?
@@ -137,6 +138,7 @@ local function lint_conflict(config: Options): string?
   if config.source_first then return "--source-first" end
   if config.incremental then return "--incremental" end
   if config.omit_source_records then return "--no-source-records" end
+  if config.no_uv_bootstrap then return "--no-uv-bootstrap" end
   if config.emit_ir then return "--emit-llvm" end
   if config.support then return "--provider-support" end
   if config.check_provider then return "--check-provider" end
@@ -168,7 +170,7 @@ local function options(args: {string}): Options
     sources = {}, binaries = {}, roots = {}, includes = {}, defines = {}, source_first = false,
     output = nil, manifest = nil, destination = variable("TITAN_TARGET"), executable = nil,
     compile_only = false, static_link = false, incremental = false, omit_source_records = false,
-    verbose = false, quiet = false, jobs_raw = nil, jobs = 4, emit_ir = false,
+    no_uv_bootstrap = false, verbose = false, quiet = false, jobs_raw = nil, jobs = 4, emit_ir = false,
     check_provider = false, support_only = false, planned = {},
     exports = {}, native_links = {}, extra_objects = {}, c_sources = {}, print_c_objects = false,
     directives = {}, areas = {}, excluded = {}, linting = false, testing = false,
@@ -256,6 +258,7 @@ local function options(args: {string}): Options
     elseif arg == "--static" then config.static_link = true
     elseif arg == "--incremental" then config.incremental = true
     elseif arg == "--no-source-records" then config.omit_source_records = true
+    elseif arg == "--no-uv-bootstrap" then config.no_uv_bootstrap = true
     elseif arg == "--emit-llvm" then config.emit_ir = true
     elseif arg == "-v" or arg == "--verbose" then config.verbose = true
     elseif arg == "-q" or arg == "--quiet" then config.quiet = true
@@ -294,7 +297,7 @@ local function options(args: {string}): Options
        config.emit_ir or config.source_first or config.testing or #config.sources > 0 or #config.binaries > 0 or
        #config.defines > 0 or #config.includes > 0 or #config.exports > 0 or #config.native_links > 0 or
        #config.extra_objects > 0 or #config.c_sources > 0 or config.print_c_objects or
-       config.jobs_raw ~= nil or config.support or config.omit_source_records then
+       config.jobs_raw ~= nil or config.support or config.omit_source_records or config.no_uv_bootstrap then
       raise Usage("--check-provider does not accept build or search options")
     end
     return config
@@ -308,7 +311,7 @@ local function options(args: {string}): Options
   if config.testing and config.support then
     raise Usage("--provider-support cannot be combined with --test")
   end
-  if config.support and (config.compile_only or config.executable) then
+  if config.support and (config.compile_only or config.executable or config.no_uv_bootstrap) then
     raise Usage("--provider-support requires a library build")
   end
   if config.omit_source_records and (config.incremental or config.compile_only) then
@@ -332,7 +335,10 @@ local function options(args: {string}): Options
   if config.compile_only and #config.extra_objects > 0 then
     raise Usage("-X/--extra-object cannot be combined with --compile-only")
   end
-  if #config.exports > 0 and (config.compile_only or config.executable) then
+  if config.compile_only and config.no_uv_bootstrap then
+    raise Usage("--no-uv-bootstrap cannot be combined with --compile-only")
+  end
+  if #config.exports > 0 and (config.compile_only or config.executable or config.no_uv_bootstrap) then
     raise Usage("--export-lib and --export-framework require a library build")
   end
   if not config.linting then
@@ -578,7 +584,8 @@ function run(args: {string}, inspected: (function(string))?): integer
   if #config.c_sources > 0 then c_inputs = config.c_sources as const {string} end
   const request = build.Request(roots, config.output or ".", product(config),
                                 config.incremental and not config.emit_ir, config.output == nil, exports, config.support,
-                                config.omit_source_records, extra, config.jobs, config.testing, extra_objs, c_inputs)
+                                config.omit_source_records, extra, config.jobs, config.testing, extra_objs, c_inputs,
+                                config.no_uv_bootstrap)
   const result = take(compiler:build(request, Active()))
   if config.verbose then
     report("compiled", result.compiled); report("reused", result.reused)

@@ -41,6 +41,7 @@ local function Job:begin_link_key()
   token(hash, pack.build_key)
   token(hash, self.entry or "")
   if self.entry then
+    token(hash, self.request.no_uv_bootstrap and "1" or "0")
     strings_key(hash, program_flags(pack.spec.object_format))
     case pack.spec.object_format
     when wasm() then strings_key(hash, optimizer_flags(pack.spec.profile, self.request.test_build)) end

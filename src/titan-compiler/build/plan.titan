@@ -163,6 +163,16 @@ local function Job:plan()
     when objects() then fail("LinkInputs", "-X/--extra-object cannot be combined with --compile-only")
     end
   end
+  if self.request.no_uv_bootstrap then
+    case self.request.product
+    when objects() then fail("LinkInputs", "--no-uv-bootstrap cannot be combined with --compile-only")
+    when library() then fail("InvalidProduct", "--no-uv-bootstrap is only valid when compiling a standalone executable")
+    when infer() then
+      if not self.entry then
+        fail("InvalidProduct", "--no-uv-bootstrap is only valid when compiling a standalone executable")
+      end
+    end
+  end
   const library = not self.entry and not static_link(self.request.product)
   local obligation_roots = self.roots
   if self.request.test_build and self.entry then
