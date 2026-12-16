@@ -625,10 +625,21 @@ static inline void titan_codec_end(lua_State *L, TitanCodecState *state,
  * Each call rechecks only the closure shape and brand, by pointer.
  * spec/coder/nominal_codec_spec.lua pins both spellings to the compiler's own
  * function-type identity and native-entry signature. */
+#ifndef TITAN_BUILD_ABI3
 #define TITAN_CODEC_HANDOFF_TYPE \
     "Function({Value(),Value(),Value(),Value()},{Value()},false,nil,nil)"
 typedef TValue (*TitanCodecHandoffEntry)(lua_State *L, Udata *_mod,
     CClosure *_fn, TValue, TValue, TValue, TValue);
+#else
+/* abi.callable_key: one interned value row, no receiver, four value inputs,
+ * no variadic input, one value result and no flexible tail. */
+#define TITAN_CODEC_HANDOFF_TYPE \
+    "TAK\1F" "\1\0\0\0" "\1\0\0\0v" "\0\0\0\0" \
+    "\4\0\0\0" "\1\0\0\0" "\1\0\0\0" "\1\0\0\0" "\1\0\0\0" "\0\0\0\0" \
+    "\1\0\0\0" "\1\0\0\0" "\0\0\0\0"
+typedef void (*TitanCodecHandoffEntry)(lua_State *L, Udata *_mod, CClosure *_fn,
+    const TValue *, const TValue *, const TValue *, const TValue *, TValue *);
+#endif
 
 /* The closure of a branded first-class Titan function value, or NULL. */
 static inline CClosure *titan_codec_handoff_closure(const TValue *handoff) {
@@ -646,9 +657,17 @@ static inline CClosure *titan_codec_handoff_closure(const TValue *handoff) {
 
 static inline int titan_codec_handoff_valid(TValue handoff) {
   CClosure *closure = titan_codec_handoff_closure(&handoff);
-  return closure != NULL &&
-      strcmp((const char *)pvalue(&closure->upvalue[1]),
-          TITAN_CODEC_HANDOFF_TYPE) == 0;
+  if (closure == NULL) return 0;
+#ifndef TITAN_BUILD_ABI3
+  return strcmp((const char *)pvalue(&closure->upvalue[1]),
+                TITAN_CODEC_HANDOFF_TYPE) == 0;
+#else
+  static const TitanStringConst expected = {
+    sizeof(TITAN_CODEC_HANDOFF_TYPE) - 1, TITAN_CODEC_HANDOFF_TYPE
+  };
+  const TitanStringConst *key = pvalue(&closure->upvalue[1]);
+  return key != NULL && titan_runtime_key_equal(key, &expected);
+#endif
 }
 
 /* The reusable object of a request, or nil. */
@@ -681,8 +700,18 @@ static inline TValue titan_codec_call(lua_State *L, TitanCodecState *state,
   setpvalue(&handle, request);
   TitanCodecHandoffEntry entry = titan_cast_func(
       TitanCodecHandoffEntry, pvalue(&closure->upvalue[2]));
+#ifndef TITAN_BUILD_ABI3
   return entry(L, uvalue(&closure->upvalue[0]), closure, handle, *item,
       state->context, titan_codec_kept(L, request));
+#else
+  /* A borrowed item can be on the movable Lua stack. Snapshot all four
+   * inputs before the native call; their traced owners retain the values. */
+  TValue input = *item, context = state->context;
+  TValue kept = titan_codec_kept(L, request), result;
+  entry(L, uvalue(&closure->upvalue[0]), closure,
+        &handle, &input, &context, &kept, &result);
+  return result;
+#endif
 }
 
 /* `item` is the field value (rooted by its owner or on the stack). */

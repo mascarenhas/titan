@@ -1,0 +1,385 @@
+/* An ABI 3 consumer with no generated headers or compiler-side dependencies. */
+#include "lua.h"
+#include "lauxlib.h"
+#include "titan.h"
+
+#define CHECK(condition) do { if (!(condition)) { \
+  fprintf(stderr, "views:%d: %s\n", __LINE__, #condition); abort(); \
+} } while (0)
+#define SPAN(s) {sizeof(s) - 1, s}
+#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+#define MODULE "fixture.views"
+
+extern void *fixture_views_symbols(const char *);
+extern const TitanRuntimeModule *fixture_views_runtime(void);
+extern int luaopen_fixture_views(lua_State *);
+
+typedef lua_Integer (*Increment)(lua_State *, Udata *, CClosure *, lua_Integer);
+typedef int (*Raw)(int);
+static void *raw_cell;
+static const TitanRuntimeRequirement needs[] = {
+  {"raw", SPAN("c\0int"), TITAN_RUNTIME_RAW, 0, &raw_cell},
+  {"seed", SPAN("i64"), TITAN_RUNTIME_VARIABLE, TITAN_RUNTIME_CONST, NULL},
+  {"increment", SPAN("fn\0n:i64"), TITAN_RUNTIME_FUNCTION, 0, NULL},
+  {"Row", SPAN("label\0rank"), TITAN_RUNTIME_RECORD, TITAN_RUNTIME_LITERAL, NULL},
+};
+static const TitanRuntimeImport edge = {
+  MODULE, "", "fixture_views_abi", "fixture_views_runtime",
+  SPAN("0123456789abcdef\0fedcba987654321"), NULL, COUNT(needs), needs,
+};
+static const TitanLinkedModule linked[] = {{MODULE, fixture_views_symbols, NULL}};
+static const TitanLinkedModules catalog = {linked, linked + COUNT(linked)};
+
+static void install(lua_State *L) {
+  lua_pushconstlightuserdata(L, &catalog);
+  lua_setfield(L, LUA_REGISTRYINDEX, TITAN_LINKED_MODULES_KEY);
+}
+
+static void uninitialized(lua_State *L) {
+  CHECK(!titan_path_push_canonical_module(L, MODULE, sizeof(MODULE) - 1));
+  CHECK(!titan_path_push_canonical_module(L, "titan.protobuf", sizeof("titan.protobuf") - 1));
+  CHECK(lua_gettop(L) == 0);
+}
+
+typedef struct Request {
+  const TitanRuntimeImport *edge;
+  const TitanRuntimeMember *bindings[COUNT(needs)];
+} Request;
+
+static int attempt(lua_State *L) {
+  Request *request = lua_touserdata(L, 1);
+  titan_runtime_import(L, request->edge, request->bindings);
+  return 0;
+}
+
+static void reject(lua_State *L, const TitanRuntimeImport *request, const char *why) {
+  Request call = {request, {NULL}};
+  int top = lua_gettop(L);
+  lua_pushcfunction(L, attempt);
+  lua_pushlightuserdata(L, &call);
+  int status = lua_pcall(L, 1, 0, 0);
+  if (status != LUA_ERRRUN || !strstr(lua_tostring(L, -1), why)) {
+    fprintf(stderr, "expected '%s', got %d: %s\n", why, status,
+            status == LUA_OK ? "accepted" : lua_tostring(L, -1));
+    abort();
+  }
+  lua_pop(L, 1);
+  CHECK(lua_gettop(L) == top);
+  for (size_t i = 0; i < COUNT(needs); i++) CHECK(call.bindings[i] == NULL);
+}
+
+/* This preloaded view advertises a different slot. During init the linked
+** implementation wins the race; only its canonical state may supply slots. */
+static TitanRuntimeModule earlier;
+static unsigned queries;
+static const TitanRuntimeModule *earlier_query(void) { queries++; return &earlier; }
+static int bad_marker(lua_State *L) {
+  lua_pushlstring(L, "3\0stale", sizeof("3\0stale") - 1);
+  return 1;
+}
+static void *candidate(const char *symbol) {
+  if (!strcmp(symbol, "fixture_views_runtime")) return titan_cast_func(void *, earlier_query);
+  return fixture_views_symbols(symbol);
+}
+static void *bad_abi(const char *symbol) {
+  if (!strcmp(symbol, "fixture_views_abi")) return titan_cast_func(void *, bad_marker);
+  return candidate(symbol);
+}
+
+static Udata *lose_election(lua_State *L) {
+  int fresh;
+  Udata *unpublished = titan_runtime_begin(L, &earlier, candidate, sizeof(TitanModuleData), 5, &fresh);
+  CHECK(fresh);
+  Udata *winner = fixture_views_runtime()->init(L);
+  CHECK(unpublished != winner);
+  return titan_runtime_publish(L, &earlier, unpublished);
+}
+
+static Udata *failed_init(lua_State *L) {
+  int fresh;
+  titan_runtime_begin(L, &earlier, candidate, sizeof(TitanModuleData), 5, &fresh);
+  CHECK(fresh);
+  luaL_error(L, "rejected initializer");
+  return NULL;
+}
+
+static void verify_imports(lua_State *L) {
+  const TitanRuntimeModule *view = fixture_views_runtime();
+  const TitanRuntimeMember *bound[COUNT(needs)];
+  TitanRuntimeMember shifted[5];
+  CHECK(view->member_count == COUNT(shifted));
+  memcpy(shifted, view->members, sizeof(shifted));
+  earlier = *view;
+  earlier.members = shifted;
+  static const TitanTransferModule empty = {MODULE, 0, NULL};
+  earlier.transfer = &empty;
+  install(L);
+  lua_pushcfunction(L, luaopen_fixture_views);
+  lua_pushliteral(L, "fixture-views");
+  lua_pushliteral(L, "fixture.so");
+  CHECK(lua_pcall(L, 2, 1, 0) == LUA_ERRRUN);
+  CHECK(strstr(lua_tostring(L, -1), "module name mismatch"));
+  lua_pop(L, 1);
+  uninitialized(L);
+  titan_module_preload(L, MODULE, sizeof(MODULE) - 1, luaopen_fixture_views, bad_abi);
+  reject(L, &edge, "ABI mismatch");
+  CHECK(queries == 0);
+  titan_module_preload(L, MODULE, sizeof(MODULE) - 1, luaopen_fixture_views, candidate);
+  TitanRuntimeImport other = edge;
+  other.direct = view;
+  reject(L, &other, "different physical provider");
+  other = edge;
+  other.abi_key = (TitanStringConst)SPAN("0123456789abcdef\0fedcba987654320");
+  reject(L, &other, "incompatible runtime descriptor");
+  shifted[4] = shifted[3];
+  reject(L, &edge, "duplicate member");
+  shifted[4] = view->members[4];
+  shifted[4].slot = 1;
+  shifted[2].slot = 2;
+  shifted[0].flags = 0;
+  reject(L, &edge, "incompatible member 'Row'");
+  CHECK(raw_cell == NULL);
+  uninitialized(L);
+  shifted[0].flags = TITAN_RUNTIME_LITERAL;
+  earlier.transfer = NULL;
+  reject(L, &edge, "incompatible runtime descriptor");
+  earlier.transfer = &empty;
+  earlier.init = failed_init;
+  reject(L, &edge, "rejected initializer");
+  uninitialized(L);
+  earlier.init = lose_election;
+  Udata *state = titan_runtime_import(L, &edge, bound);
+  CHECK(lua_gettop(L) == 0 && bound[1]->slot == 3 && bound[2]->slot == 4);
+  CHECK(ivalue(&state->uv[bound[1]->slot].uv) == 35);
+  CHECK(titan_cast_func(Increment, bound[2]->native)(L, state, NULL, 7) == 42);
+  CHECK(titan_cast_func(Raw, raw_cell)(21) == 42);
+  CHECK(bound[3]->schema == titan_runtime_schema(view, MODULE ".Row"));
+  CHECK(titan_runtime_schema(view, MODULE ".Private") == NULL);
+  CHECK(fixture_views_symbols("fixture_views_types") == NULL);
+  CHECK(fixture_views_symbols("fixture_views_layouts") == NULL);
+  CHECK(!titan_path_push_canonical_module(L, "titan.protobuf", sizeof("titan.protobuf") - 1));
+
+  /* The cache never grants a different consumer unchecked access. */
+  TitanRuntimeRequirement changed[COUNT(needs)];
+  memcpy(changed, needs, sizeof(needs));
+  other = edge;
+  other.requirements = changed;
+  changed[2].key = (TitanStringConst)SPAN("fn\0n:f64");
+  reject(L, &other, "incompatible member 'increment'");
+  changed[2].key = (TitanStringConst)SPAN("fn");
+  reject(L, &other, "incompatible member 'increment'");
+  changed[2] = needs[2];
+  changed[1].flags = 0;
+  reject(L, &other, "incompatible member 'seed'");
+  changed[1] = needs[1];
+  changed[3].flags = 0;
+  other.direct = view;
+  CHECK(titan_runtime_import(L, &other, bound) == state);
+  CHECK(lua_gettop(L) == 0);
+  earlier.members = view->members;
+}
+
+static void exercise_record(lua_State *L, Udata *state) {
+  const TitanRuntimeModule *view = fixture_views_runtime();
+  const TitanRuntimeSchema *generic = titan_runtime_schema(view, MODULE ".Tagged");
+  CHECK(generic && generic->field_count == 2 && generic->declared_field_count == 3);
+  CHECK(generic->fields[1].logical_index == 2 && generic->construct == NULL);
+  CHECK(generic->binder_count == 1 && generic->fields[0].type->binder == generic->binders);
+  CHECK(generic->binders[0].constraint->kind == TITAN_TYPE_STRING);
+  const TitanRuntimeSchema *schema = titan_runtime_schema(view, MODULE ".Row");
+  Table *fields = titan_reflect_projection_array(L, 2);
+  lua_pushlstring(L, "sample\0label", 12);
+  titan_reflect_projection_put(L, fields, 1);
+  lua_pushinteger(L, 19);
+  titan_reflect_projection_put(L, fields, 2);
+  TValue input = lua_totvalue(L, -1), output, value;
+  schema->construct(L, state, 0, &input, &output);
+  lua_remove(L, -2);  /* Only the Row retains the label from now on. */
+  lua_gc(L, LUA_GCCOLLECT);
+  Udata *row = uvalue(&output);
+  CHECK(titan_codec_module(row->metatable) == state);
+  CHECK(!strcmp(titan_codec_nominal_module(output), MODULE));
+  schema->project(L, row, 1, &value);
+  CHECK(ttisstring(&value) && tsslen(tsvalue(&value)) == 12);
+  CHECK(!memcmp(getstr(tsvalue(&value)), "sample\0label", 12));
+  schema->fields[1].access(L, state, row, &value, 0);
+  CHECK(ttisinteger(&value) && ivalue(&value) == 19);
+  setivalue(&value, 42);
+  schema->fields[1].access(L, state, row, &value, 1);
+  schema->project(L, row, 2, &value);
+  CHECK(ivalue(&value) == 42);
+  lua_pop(L, 1);
+}
+
+static void transfer(lua_State *L, Udata *state, lua_State *T) {
+  const TitanModuleData *data = (const TitanModuleData *)getudatamem(state);
+  const TitanTransferModule *manifest = data->symbols(TITAN_TRANSFER_MANIFEST_SYMBOL);
+  CHECK(manifest && manifest->entry_count == 1);
+  const TitanTransferEntry *entry = manifest->entries;
+  CClosure *closure = clCvalue(&state->uv[4].uv);
+  CHECK(entry->strict == fvalue(&closure->upvalue[4]) && entry->native == pvalue(&closure->upvalue[2]));
+  CHECK(pvalue(&closure->upvalue[3]) == TITAN_BRAND);
+  const TitanStringConst expected = SPAN("\1\0i64\0i64");
+  const TitanStringConst wrong = SPAN("\1\0f64\0i64");
+  const TitanStringConst *tag = pvalue(&closure->upvalue[1]);
+  CHECK(titan_runtime_key_equal(tag, &expected) && !titan_runtime_key_equal(tag, &wrong));
+  entry->project(L, closure);
+  CHECK(lua_gettop(L) == 0 && entry->capture_count == 0);
+  install(T);
+  const TitanRuntimeMember *bindings[COUNT(needs)];
+  Udata *destination = titan_runtime_import(T, &edge, bindings);
+  CHECK(destination != state && bindings[2]->native == entry->native);
+  entry->restore(T, destination, 0);
+  CClosure *copy = clCvalue(s2v(T->top.p - 1));
+  CHECK(copy != closure && uvalue(&copy->upvalue[0]) == destination);
+  CHECK(&expected != tag);
+  titan_transfer_restore_adapter(T, destination, -1, &expected, tag, entry->native, entry->strict);
+  CClosure *adapter = clCvalue(s2v(T->top.p - 1));
+  CHECK(adapter->nupvalues == 6 && clCvalue(&adapter->upvalue[4]) == copy);
+  lua_pop(T, 1);
+  lua_pushinteger(T, 7);
+  lua_call(T, 1, 1);
+  CHECK(lua_tointeger(T, -1) == 42);
+  lua_pop(T, 1);
+}
+
+static void handoff(lua_State *L, Udata *module, CClosure *fn, const TValue *handle,
+                    const TValue *item, const TValue *context, const TValue *kept,
+                    TValue *result) {
+  CHECK(module == uvalue(&fn->upvalue[0]) && ttislightuserdata(handle));
+  luaL_checkstack(L, 4096, "moving stack during codec handoff");
+  CHECK(ttisnil(kept) && ttisinteger(item) && ttisinteger(context));
+  setivalue(result, ivalue(item) + ivalue(context));
+}
+
+static int internal_only(lua_State *L) {
+  return luaL_error(L, "codec handoff requires its native entry");
+}
+
+static void exercise_handoff(lua_State *L, Udata *module) {
+  static const char bytes[] = {
+    'T', 'A', 'K', 1, 'F', 1,0,0,0, 1,0,0,0, 'v', 0,0,0,0, 4,0,0,0,
+    1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0, 1,0,0,0, 0,0,0,0
+  };
+  static const TitanStringConst key = {sizeof(bytes), bytes};
+  TitanCodecHandoff request = {.keep = -1};
+  TitanCodecState state = {0};
+  titan_transfer_restore_empty(L, module, internal_only, &key,
+                               titan_cast_func(void *, handoff), internal_only);
+  state.handoff = lua_totvalue(L, -1);
+  CHECK(titan_codec_handoff_valid(state.handoff));
+  CHECK(!titan_codec_handoff_valid(module->uv[4].uv));
+  setivalue(&state.context, 35);
+  lua_pushinteger(L, 7);
+  TValue result = titan_codec_call(L, &state, &request, s2v(L->top.p - 1));
+  CHECK(ttisinteger(&result) && ivalue(&result) == 42);
+  lua_pop(L, 2);
+}
+
+static int fallback(lua_State *L) {
+  CHECK(lua_type(L, 1) == LUA_TTABLE && lua_tointeger(L, 2) == 27);
+  luaL_checkstack(L, 16384, "growing during __index");
+  lua_gc(L, LUA_GCCOLLECT);
+  lua_pushliteral(L, "moved");
+  return 1;
+}
+
+static void table_lookup(lua_State *L) {
+  lua_newtable(L);
+  Table *table = hvalue(s2v(L->top.p - 1));
+  lua_pushinteger(L, 42);
+  lua_rawseti(L, -2, 1);
+  lua_pushnumber(L, 1.0);
+  ptrdiff_t slot = savestack(L, L->top.p - 1);
+  titan_map_lookup(L, table, slot);
+  CHECK(lua_isinteger(L, -1) && lua_tointeger(L, -1) == 42);
+  lua_pop(L, 1);
+  lua_pushinteger(L, 27);
+  titan_map_lookup(L, table, slot);
+  CHECK(lua_isnil(L, -1));
+  lua_pop(L, 1);
+  lua_newtable(L);
+  lua_pushcfunction(L, fallback);
+  lua_setfield(L, -2, "__index");
+  lua_setmetatable(L, -2);
+  lua_pushinteger(L, 27);
+  titan_map_lookup(L, table, slot);
+  luaE_setdebt(G(L), 0);
+  titan_gc_poll(L);
+  CHECK(ttisstring(s2v(restorestack(L, slot))) && !strcmp(lua_tostring(L, -1), "moved"));
+  CHECK(G(L)->GCdebt > 0);
+  lua_pop(L, 2);
+}
+
+static void lua_client(lua_State *L, const char *loader) {
+  lua_pushcfunction(L, luaopen_fixture_views);
+  lua_pushliteral(L, "alias");
+  lua_pushstring(L, loader);
+  lua_call(L, 2, 1);
+  lua_setglobal(L, "m");
+  CHECK(luaL_dostring(L, "return m.increment(7), m.seed") == LUA_OK);
+  CHECK(lua_tointeger(L, -2) == 42 && lua_tointeger(L, -1) == 35);
+  lua_pop(L, 2);
+  CHECK(luaL_loadstring(L, "m.seed = 77") == LUA_OK);
+  CHECK(lua_pcall(L, 0, 0, 0) == LUA_ERRRUN);
+  CHECK(strstr(lua_tostring(L, -1), "cannot assign"));
+  lua_pop(L, 1);
+  CHECK(luaL_loadstring(L, "return m.raw") == LUA_OK);
+  CHECK(lua_pcall(L, 0, 0, 0) == LUA_ERRRUN);
+  CHECK(strstr(lua_tostring(L, -1), "does not exist"));
+  lua_pop(L, 1);
+}
+
+#ifndef __wasm__
+static void file_provider(const char *directory) {
+  lua_State *L = luaL_newstate();
+  lua_pushstring(L, directory);
+  lua_setfield(L, LUA_REGISTRYINDEX, TITAN_PATH_KEY);
+  TitanRuntimeImport file = edge;
+  file.file = "fixture.so";
+  void *original = raw_cell;
+  reject(L, &file, "different native binding");
+  CHECK(raw_cell == original);
+  const TitanRuntimeMember *bound[COUNT(needs)];
+  file.requirements++;
+  file.requirement_count--;
+  Udata *module = titan_runtime_import(L, &file, bound);
+  CHECK(titan_cast_func(Increment, bound[1]->native)(L, module, NULL, 7) == 42);
+  lua_close(L);
+}
+#endif
+
+static int run(void) {
+  lua_State *L = luaL_newstate(), *T = luaL_newstate();
+  CHECK(L && T && LUA_VERSION_RELEASE_NUM == 50501);
+  verify_imports(L);
+  Udata *state = fixture_views_runtime()->init(L);
+  exercise_record(L, state);
+  transfer(L, state, T);
+  exercise_handoff(L, state);
+  table_lookup(L);
+  lua_client(L, ":preload:");
+  CHECK(lua_gettop(L) == 0 && lua_gettop(T) == 0);
+  lua_close(T);
+  lua_close(L);
+  puts("ABI 3: election, slots, reflection, transfer, Map, GC, Lua client passed");
+  fflush(stdout);
+  return 0;
+}
+
+#ifdef __wasm__
+__attribute__((export_name("titan_browser_trace_identity")))
+const char *identity(void) {
+  return "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+}
+__attribute__((export_name("titan_browser_entry")))
+int entry(uint64_t id) { CHECK(id == 1); return run(); }
+#else
+int main(int argc, char **argv) {
+  CHECK(argc == 2);
+  run();
+  file_provider(argv[1]);
+  puts("ABI 3: distinct DSO owner cannot redirect an image-local raw binding");
+  return 0;
+}
+#endif

@@ -17,6 +17,7 @@
 
 #include <stdlib.h>
 #include <stdint.h>
+#include <limits.h>
 #include <string.h>
 #include <math.h>
 #if !defined(_WIN32)
@@ -2042,6 +2043,7 @@ void titan_check_module_abi(lua_State *L, TitanModuleProvider provider,
 #endif
 }
 
+#ifndef TITAN_BUILD_ABI3
 /* The generated verifier uses only these three primitives. Do not resolve
 ** them through mutable Lua globals: ordinary Lua code may replace error/next
 ** without changing the checks needed before entering native Titan code. */
@@ -2117,6 +2119,272 @@ void titan_check_module_compatibility(lua_State *L, TitanModuleProvider provider
     titan_check_compatibility_entry(L, raw, sym, file, verifier,
         verifier_size, error);
 }
+#else
+int titan_runtime_key_equal(const TitanStringConst *a, const TitanStringConst *b) {
+    return a->len == b->len &&
+        (a->len == 0 || memcmp(a->data, b->data, a->len) == 0);
+}
+
+const TitanRuntimeSchema *titan_runtime_schema(const TitanRuntimeModule *module,
+                                               const char *name) {
+    size_t first = 0, end = module->schema_count;
+    while (first < end) {
+        size_t middle = first + (end - first) / 2;
+        const TitanRuntimeSchema *schema = &module->schemas[middle];
+        int order = strcmp(name, schema->name);
+        if (order == 0) return schema;
+        if (order < 0) end = middle;
+        else first = middle + 1;
+    }
+    return NULL;
+}
+
+Udata *titan_runtime_begin(lua_State *L, const TitanRuntimeModule *view,
+        TitanModuleSymbols resolver, size_t payload_size, int nuv, int *fresh) {
+    if (titan_path_push_canonical_module(L, view->name, strlen(view->name))) {
+        Udata *state = uvalue(s2v(L->top.p - 1));
+        lua_pop(L, 1);
+        *fresh = 0;
+        return state;
+    }
+    lua_assert(payload_size >= sizeof(TitanModuleData) && resolver != NULL);
+    lua_assert(nuv >= 0 && nuv <= USHRT_MAX);
+    TitanModuleData *data = lua_newuserdatauv(L, payload_size, nuv);
+    memset(data, 0, payload_size);
+    data->symbols = resolver;
+    *fresh = 1;
+    return uvalue(s2v(L->top.p - 1));
+}
+
+/* One immutable member map serves both operations. A variable with a custom
+** boxing/write plan uses a generated lua_CFunction; raw slots are never
+** assigned directly from an unchecked Lua value. */
+static int titan_runtime_access(lua_State *L) {
+    const char *name = lua_tostring(L, lua_upvalueindex(1));
+    int write = lua_gettop(L) == 3;
+    lua_pushvalue(L, 2);
+    lua_rawget(L, lua_upvalueindex(2));
+    const TitanRuntimeMember *member = lua_touserdata(L, -1);
+    lua_pop(L, 1);
+    if (member == NULL)
+        return luaL_error(L, "member '%s' does not exist in Titan module '%s'",
+                          lua_tostring(L, 2), name);
+    if (write && (member->kind != TITAN_RUNTIME_VARIABLE ||
+                  (member->flags & TITAN_RUNTIME_CONST) || member->native == NULL))
+        return luaL_error(L, "cannot assign to '%s' in Titan module '%s'", member->name, name);
+    if (member->kind == TITAN_RUNTIME_VARIABLE && member->native != NULL)
+        return titan_cast_func(lua_CFunction, member->native)(L);
+    lua_getiuservalue(L, 1, (int)member->slot + 1);
+    return 1;
+}
+
+static void titan_runtime_metatable(lua_State *L, const TitanRuntimeModule *view,
+                                    Udata *module) {
+    int map = 0;
+    for (size_t i = 0; i < view->member_count; i++) {
+        const TitanRuntimeMember *member = &view->members[i];
+        if (member->slot == TITAN_RUNTIME_NO_SLOT || member->kind == TITAN_RUNTIME_RAW ||
+            strchr(member->name, '.') != NULL) continue;
+        if (member->slot >= module->nuvalue)
+            luaL_error(L, "Titan module '%s' has invalid slot for '%s'", view->name, member->name);
+        if (!map) {
+            luaL_checkstack(L, 5, "installing a Titan module metatable");
+            lua_newtable(L);
+            map = lua_gettop(L);
+        }
+        lua_pushconstlightuserdata(L, member);
+        lua_setfield(L, map, member->name);
+    }
+    if (!map) return;
+    lua_createtable(L, 0, 3);
+    lua_pushfstring(L, "Titan module %s", view->name);
+    lua_setfield(L, -2, "__metatable");
+    lua_pushstring(L, view->name);
+    lua_pushvalue(L, map);
+    lua_pushcclosure(L, titan_runtime_access, 2);
+    lua_pushvalue(L, -1);
+    lua_setfield(L, -3, "__index");
+    lua_setfield(L, -2, "__newindex");
+    lua_setmetatable(L, map - 1);
+    lua_pop(L, 1);
+}
+
+Udata *titan_runtime_publish(lua_State *L, const TitanRuntimeModule *view,
+                             Udata *module) {
+    lua_assert(ttisfulluserdata(s2v(L->top.p - 1)) &&
+               uvalue(s2v(L->top.p - 1)) == module);
+    titan_runtime_metatable(L, view, module);
+    /* A dependency may have initialized this logical module in the meantime.
+    ** Form the key before checking so publication cannot call another init. */
+    luaL_checkstack(L, 4, "publishing a Titan module");
+    lua_pushfstring(L, "Titan module %s metatable", view->name);
+    lua_pushfstring(L, "Titan module %s", view->name);
+    lua_pushvalue(L, -1);
+    int kind = lua_rawget(L, LUA_REGISTRYINDEX);
+    if (kind == LUA_TNIL) {
+        lua_pop(L, 1);
+        if (lua_getmetatable(L, -3)) {
+            lua_pushvalue(L, -3);
+            lua_insert(L, -2);
+            lua_rawset(L, LUA_REGISTRYINDEX);
+        }
+        lua_remove(L, -2);
+        lua_insert(L, -2);
+        lua_rawset(L, LUA_REGISTRYINDEX);
+        return module;
+    }
+    if (kind != LUA_TUSERDATA)
+        luaL_error(L, "Titan canonical module '%s' has invalid module state", view->name);
+    Udata *canonical = uvalue(s2v(L->top.p - 1));
+    lua_pop(L, 4);
+    return canonical;
+}
+
+/* A file search can find a different logical name with the same mangling.
+** Explicit package.preload aliases and internal calls are not file loads. */
+int titan_runtime_open(lua_State *L, const TitanRuntimeModule *module,
+                       lua_CFunction opener) {
+    if (lua_type(L, 2) == LUA_TSTRING && lua_type(L, 1) == LUA_TSTRING) {
+        size_t length;
+        const char *loader = lua_tolstring(L, 2, &length);
+        if (length != sizeof(":preload:") - 1 || memcmp(loader, ":preload:", length) != 0) {
+            const char *requested = lua_tolstring(L, 1, &length);
+            if (length != strlen(module->name) || memcmp(requested, module->name, length) != 0)
+                return luaL_error(L, "module name mismatch: requested '%s', provider defines '%s'",
+                                  requested, module->name);
+        }
+    }
+    titan_backtrace_on_open(L, titan_cast_func(const void *, opener));
+    Udata *state = module->init(L);
+    setuvalue(L, s2v(L->top.p), state);
+    L->top.p++;
+    return 1;
+}
+
+static int titan_member_order(const char *name, uint32_t kind,
+                              const TitanRuntimeMember *member) {
+    int order = strcmp(name, member->name);
+    if (order != 0) return order;
+    return (kind > member->kind) - (kind < member->kind);
+}
+
+static const TitanRuntimeMember *titan_runtime_find(
+        const TitanRuntimeModule *module, const TitanRuntimeRequirement *want) {
+    size_t first = 0, end = module->member_count;
+    while (first < end) {
+        size_t middle = first + (end - first) / 2;
+        const TitanRuntimeMember *member = &module->members[middle];
+        int order = titan_member_order(want->name, want->kind, member);
+        if (order == 0) return member;
+        if (order < 0) end = middle;
+        else first = middle + 1;
+    }
+    return NULL;
+}
+
+static const TitanRuntimeModule *titan_runtime_check(lua_State *L,
+        TitanModuleProvider provider, const TitanRuntimeImport *edge) {
+    typedef const TitanRuntimeModule *(*Query)(void);
+    const char *name = edge->name;
+    titan_check_module_abi(L, provider, edge->abi_symbol, name);
+    Query query = titan_cast_func(Query,
+        titan_module_symbol(L, provider, edge->runtime_symbol));
+    const TitanRuntimeModule *module = query();
+    if (module == NULL || strcmp(module->name, name) != 0 ||
+        module->abi_key.len != 32 || !titan_runtime_key_equal(&module->abi_key, &edge->abi_key) ||
+        module->init == NULL || module->transfer == NULL ||
+        strcmp(module->transfer->name, name) != 0)
+        luaL_error(L, "Titan module '%s' has an incompatible runtime descriptor", name);
+    if (edge->direct != NULL && edge->direct != module)
+        luaL_error(L, "Titan module '%s' has a different physical provider", name);
+    for (size_t i = 1; i < module->member_count; i++) {
+        const TitanRuntimeMember *member = &module->members[i];
+        if (titan_member_order(member->name, member->kind, member - 1) <= 0)
+            luaL_error(L, "Titan module '%s' has an unordered or duplicate member '%s'",
+                       name, member->name);
+    }
+    for (size_t i = 0; i < edge->requirement_count; i++) {
+        const TitanRuntimeRequirement *want = &edge->requirements[i];
+        const TitanRuntimeMember *have = titan_runtime_find(module, want);
+        if (have == NULL || !titan_runtime_key_equal(&have->key, &want->key) ||
+            ((have->flags ^ want->flags) & TITAN_RUNTIME_CONST) != 0 ||
+            (want->flags & TITAN_RUNTIME_LITERAL & ~have->flags) != 0 ||
+            (want->kind == TITAN_RUNTIME_FUNCTION && have->callable_key == NULL) ||
+            ((want->kind == TITAN_RUNTIME_FUNCTION || want->kind == TITAN_RUNTIME_RAW)
+             && have->native == NULL))
+            luaL_error(L, "Titan module '%s' has incompatible member '%s'", name, want->name);
+    }
+    return module;
+}
+
+/* The resolver is elected afresh for every edge, including after init: an
+** earlier dependency can install another canonical instance in this state. */
+Udata *titan_runtime_import(lua_State *L, const TitanRuntimeImport *edge,
+                            const TitanRuntimeMember **bindings) {
+    TitanModuleProvider provider = titan_module_provider(L, edge->name, edge->file);
+    const TitanRuntimeModule *module = titan_runtime_check(L, provider, edge);
+    Udata *result = module->init(L);
+    if (!titan_path_push_canonical_module(L, edge->name, strlen(edge->name)))
+        luaL_error(L, "Titan module '%s' did not publish its state", edge->name);
+    Udata *state = uvalue(s2v(L->top.p - 1));
+    if (state != result || state->len < sizeof(TitanModuleData))
+        luaL_error(L, "Titan module '%s' returned noncanonical state", edge->name);
+    const TitanModuleData *data = (const TitanModuleData *)getudatamem(state);
+    if (data->symbols == NULL)
+        luaL_error(L, "Titan module '%s' has no runtime resolver", edge->name);
+    if (data->symbols != provider.symbols) {
+        TitanModuleProvider selected = { NULL, data->symbols };
+        module = titan_runtime_check(L, selected, edge);
+    }
+    for (size_t i = 0; i < edge->requirement_count; i++) {
+        const TitanRuntimeRequirement *want = &edge->requirements[i];
+        const TitanRuntimeMember *have = titan_runtime_find(module, want);
+        if ((have->kind == TITAN_RUNTIME_VARIABLE || have->kind == TITAN_RUNTIME_FUNCTION)
+            && have->slot >= state->nuvalue)
+            luaL_error(L, "Titan module '%s' has invalid slot for '%s'", edge->name, want->name);
+        if (want->raw_binding != NULL) {
+            void *bound = __atomic_load_n(want->raw_binding, __ATOMIC_ACQUIRE);
+            if (bound != NULL && bound != have->native)
+                luaL_error(L, "foreign function '%s.%s' has a different native binding",
+                           edge->name, want->name);
+        }
+    }
+    for (size_t i = 0; i < edge->requirement_count; i++) {
+        const TitanRuntimeRequirement *want = &edge->requirements[i];
+        if (want->raw_binding != NULL) {
+            const TitanRuntimeMember *have = titan_runtime_find(module, want);
+            void *expected = NULL;
+            if (!__atomic_compare_exchange_n(want->raw_binding, &expected,
+                    have->native, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
+                expected != have->native)
+                luaL_error(L, "foreign function '%s.%s' has a different native binding",
+                           edge->name, want->name);
+        }
+    }
+    for (size_t i = 0; i < edge->requirement_count; i++)
+        bindings[i] = titan_runtime_find(module, &edge->requirements[i]);
+    lua_pop(L, 1);
+    return state;
+}
+
+void titan_map_lookup(lua_State *L, Table *table, ptrdiff_t key_slot) {
+    StkId slot = restorestack(L, key_slot);
+    TValue *key = s2v(slot);
+    lu_byte tag = luaH_get(table, key, key);
+    if (!tagisempty(tag)) return;
+    if (checknoTM(table->metatable, TM_INDEX)) {
+        setnilvalue(key);
+    } else {
+        TValue owner;
+        sethvalue(L, &owner, table);
+        luaV_finishget(L, &owner, key, slot, tag);
+    }
+}
+
+void titan_gc_poll(lua_State *L) {
+    luaC_checkGC(L);
+}
+#endif
 
 /* Returns nonzero (and clears the pin) if the trace slot is pinned, i.e. a
 ** pending re-raise asked errorhandler to KEEP the existing TITAN_BACKTRACE_KEY
@@ -2673,6 +2941,14 @@ void titan_transfer_project_adapter(lua_State *L, CClosure *fn) {
   lua_pushtvalue(L, fn->upvalue[fn->nupvalues - 2]);
 }
 
+static int titan_same_closure_tag(const void *actual, const void *expected) {
+#ifdef TITAN_BUILD_ABI3
+  return actual != NULL && expected != NULL && titan_runtime_key_equal(actual, expected);
+#else
+  return actual == expected;
+#endif
+}
+
 void titan_transfer_restore_adapter(lua_State *L, Udata *mod, int capture_base,
                                     const void *source_tag,
                                     const void *target_tag, void *native,
@@ -2684,9 +2960,9 @@ void titan_transfer_restore_adapter(lua_State *L, Udata *mod, int capture_base,
   if (source == NULL || source->nupvalues < 5 ||
       source->nupvalues >= MAXUPVAL ||
       !ttislightuserdata(&source->upvalue[1]) ||
-      pvalue(&source->upvalue[1]) != source_tag ||
       !ttislightuserdata(&source->upvalue[3]) ||
-      pvalue(&source->upvalue[3]) != TITAN_BRAND) {
+      pvalue(&source->upvalue[3]) != TITAN_BRAND ||
+      !titan_same_closure_tag(pvalue(&source->upvalue[1]), source_tag)) {
     luaL_error(L, "invalid source closure for transferred adjustment");
   }
   unsigned count = source->nupvalues;
@@ -2726,10 +3002,11 @@ UValue *titan_init_string_pool(lua_State *L, Udata *mod, int slot,
   return pool->uv;
 }
 
-Udata *titan_new_nominal_udata(lua_State *L, size_t size, unsigned short nuv,
+Udata *titan_new_nominal_udata(lua_State *L, size_t size, int nuv,
                                Table *metatable, ptrdiff_t base_off,
                                int slot_depth, int union_tag) {
-  Udata *u = luaS_newudata(L, size, nuv);
+  lua_assert(nuv >= 0 && nuv <= USHRT_MAX);
+  Udata *u = luaS_newudata(L, size, (unsigned short)nuv);
   setuvalue(L, s2v(restorestack(L, base_off) + slot_depth), u);
   u->metatable = metatable;
   if (size > 0)

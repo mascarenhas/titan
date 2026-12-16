@@ -139,7 +139,7 @@ Two invariants shape everything downstream of the checker:
 | [Multi-module libraries](multi-module-libraries.md) | Common-prefix `.so`/`.a` provider selection, shared candidate search with the package searcher, canonical imports, validated publication, and the stdlib image. |
 | [Static compiled modules](static-compiled-modules.md) | Archive metadata (`OBJECT_RECORD_SCHEMA = "3"`, `link_inputs`/`link_provider`) and import inventories, producer-proved dynamic carriers, producer-grouped dependency-ordered link streams, `archive_member_kinds` structural validation, native dependency closure, container readers, target fingerprints, and provider validation. |
 | [The linked provider set](codegen-overview.md#the-linked-provider-set) | Private per-state executable catalog (Unix, Windows, and browser Wasm on demand) that supplies reached archive members, app-owned source modules, and selected external required providers without initializing them early or publishing Lua loaders. |
-| [Selective binary dependency verification](binary-compatibility.md) | Consumer-used compatibility projections, construction and closed-union proofs, generated load-time verification exports, and provider-owned ABI slots. |
+| [Selective binary dependency verification](binary-compatibility.md) | [ABI 3 runtime views](binary-compatibility.md#abi-3-runtime-views), consumer-used compatibility projections, construction and closed-union proofs, generated load-time verification exports, and provider-owned slots. |
 
 ### Standard-Library Internals
 

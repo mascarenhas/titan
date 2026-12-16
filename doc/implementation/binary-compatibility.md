@@ -10,6 +10,62 @@ in [Experimental Windows build](windows-build.md#windows-loader-boundary)
 ([launchers](windows-build.md#windows-application-launchers),
 [DLL publication](windows-build.md#windows-dll-publication)).
 
+## ABI 3 runtime views
+
+`TITAN_BUILD_ABI3` selects the target runtime for the LLVM compiler. It
+selects ABI 3 and the 0.7 series together, at build time. The older C
+compiler builds a separate ABI 2 runtime using the protocol below. Neither
+runtime accepts both formats.
+
+The generated module exports `const TitanRuntimeModule *m_runtime(void)`.
+The view and everything it references are immutable target data, except for
+the code and binding cells to which typed entries lead. The runtime resolver
+in `TitanModuleData.symbols` supplies the ABI queries, runtime query, native
+entries, initializer, and `__titan_transfer_manifest`, including an empty
+manifest when there are no transferable closures. The file provider still
+exports `_types` and `_layouts` separately. Neither those accessors nor an
+interior pointer into compiler metadata may be reachable from the runtime
+resolver. A program link can then discard the entire compiler payload.
+
+`TitanRuntimeMember` rows are sorted by exposed name and then kind. ABI and
+declaration keys are counted `TitanStringConst` byte spans, not C strings or
+hash-only identities. Declaration keys include fixed parameter names. A
+function's separate `callable_key` excludes them and is the structural tag
+in closure upvalue 1. A slot is the provider's zero-based UV index, never
+part of a semantic key. The nominal schemas are ordered by qualified name.
+A field keeps its logical index, including any private gaps; its accessor
+and the nominal projector implement physical access. The declared and
+visible field counts remain distinct. Type parameters reference their
+binder, whose optional constraint supplies the erased type.
+
+For every `TitanRuntimeImport`, `titan_runtime_import` elects the provider
+using the canonical state, matching preload, linked catalog, or relative
+file, in that order. It checks the ABI marker before calling the runtime
+query. It then checks the logical module and target ABI key, any required
+physical owner, row ordering, and each selected declaration. Constness must
+match. Literal construction is a one-way requirement, so a read-only
+consumer does not lock a constructor it never uses. Initialization may
+elect a different canonical resolver. The runtime checks that resolver
+again, validates the final slots and stable raw bindings, and only then
+publishes raw addresses atomically and fills the importer's per-state
+member pointers. A later state cannot redirect an image's raw address.
+
+`titan_runtime_begin` returns an existing canonical module without changing
+the Lua top, or leaves one unpublished module rooted on top. The new native
+payload starts with `TitanModuleData`; its remaining bytes are zeroed.
+`titan_runtime_publish` consumes the private root and respects an earlier
+winner. The Lua metatable exposes public slots through a shared member map;
+only a generated variable accessor may convert and store a Lua write.
+`titan_runtime_open` checks the exact requested file name before initialization,
+except for a `:preload:` alias, and retains native backtrace invalidation.
+
+`scripts/check_runtime_views.mjs` builds the independent producer and
+consumer in `spec/compiler/runtime/views{,_provider}.c`. It checks Lua
+access, incompatible imports before and after initialization, moved slots,
+closure transfer into a second state, generic schema projection, and
+compiler-marker elimination in native and Wasm archive links. Its Linux DSO
+case also checks raw binding stability across physical providers.
+
 ## Separate metadata and canonical erasure
 
 `titan-compiler/binarycompat.lua` produces two projections:

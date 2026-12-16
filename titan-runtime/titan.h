@@ -213,10 +213,17 @@ TITAN_RUNTIME_FUNC void titan_adopt_abort(titan_adopt_frame *frame);
    TITAN_LIBRARY_VERSION is its major/minor component and owns installed
    library paths plus the versioned TITAN_PATH override. */
 /* Implementation notes: doc/implementation/codegen-overview.md#compiled-module-abi */
+#ifndef TITAN_BUILD_ABI3
 #define TITAN_ABI_VERSION "2"
 #define TITAN_VERSION "0.6.7"
 #define TITAN_LIBRARY_VERSION "0.6"
 #define TITAN_LIBRARY_VERSION_SUFFIX "_0_6"
+#else
+#define TITAN_ABI_VERSION "3"
+#define TITAN_VERSION "0.7.0"
+#define TITAN_LIBRARY_VERSION "0.7"
+#define TITAN_LIBRARY_VERSION_SUFFIX "_0_7"
+#endif
 #define TITAN_PATH_VAR "TITAN_PATH"
 #define TITAN_PATH_SEP "/"
 /* Registry string: this Lua state's effective Titan path, a `;`-separated
@@ -708,9 +715,13 @@ TITAN_RUNTIME_FUNC void *titan_module_symbol(lua_State *L,
     TitanModuleProvider provider, const char *sym);
 TITAN_RUNTIME_FUNC void titan_check_module_abi(lua_State *L,
     TitanModuleProvider provider, const char *sym, const char *file);
+TITAN_RUNTIME_FUNC int titan_path_push_canonical_module(lua_State *L,
+    const char *name, size_t length);
+#ifndef TITAN_BUILD_ABI3
 TITAN_RUNTIME_FUNC void titan_check_module_compatibility(lua_State *L,
     TitanModuleProvider provider, const char *sym, const char *file,
     const char *verifier, size_t verifier_size);
+#endif
 /* Check one resolved ABI marker (`<m>_abi` on Unix, the plain-C
 ** `<m>_abi_value` query on Windows); raises unless it reports
 ** TITAN_ABI_VERSION. Implemented in titan_path.c. */
@@ -994,17 +1005,139 @@ TITAN_RUNTIME_FUNC void titan_transfer_restore_adapter(lua_State *L,
 
 /* Single-owner per-module string-literal pool and compact direct nominal
 ** construction helpers used by generated native module C. */
-typedef struct TitanStringConst {
-  size_t len;
-  const char *data;
-} TitanStringConst;
-
 TITAN_RUNTIME_FUNC UValue *titan_init_string_pool(
     lua_State *L, Udata *mod, int slot,
     const TitanStringConst *consts, size_t count);
 
 TITAN_RUNTIME_FUNC Udata *titan_new_nominal_udata(
-    lua_State *L, size_t size, unsigned short nuv, Table *metatable,
+    lua_State *L, size_t size, int nuv, Table *metatable,
     ptrdiff_t base_off, int slot_depth, int union_tag);
+
+#ifdef TITAN_BUILD_ABI3
+
+/* These are target-native, image-lifetime data. Only identifiers and symbol
+** names are C strings. ABI and semantic keys may contain zero bytes; neither
+** keys nor any other field may point into a compiler metadata section. */
+#define TITAN_RUNTIME_FUNCTION 1u
+#define TITAN_RUNTIME_VARIABLE 2u
+#define TITAN_RUNTIME_RECORD   3u
+#define TITAN_RUNTIME_ALIAS    4u
+#define TITAN_RUNTIME_RAW      5u
+#define TITAN_RUNTIME_CONST    1u
+#define TITAN_RUNTIME_LITERAL  2u
+#define TITAN_RUNTIME_NO_SLOT  UINT32_MAX
+
+#define TITAN_TYPE_NIL       1u
+#define TITAN_TYPE_BOOLEAN   2u
+#define TITAN_TYPE_INTEGER   3u
+#define TITAN_TYPE_FLOAT     4u
+#define TITAN_TYPE_STRING    5u
+#define TITAN_TYPE_VALUE     6u
+#define TITAN_TYPE_OPTION    7u
+#define TITAN_TYPE_ARRAY     8u
+#define TITAN_TYPE_MAP       9u
+#define TITAN_TYPE_NOMINAL  10u
+#define TITAN_TYPE_PARAMETER 11u
+
+typedef struct TitanRuntimeType TitanRuntimeType;
+
+typedef struct TitanRuntimeBinder {
+  const char *name;
+  const TitanRuntimeType *constraint;  /* NULL erases to value */
+} TitanRuntimeBinder;
+
+struct TitanRuntimeType {
+  uint32_t kind;
+  uint32_t qualifier;  /* Array: mutable 0, immutable 1, view 2 */
+  const char *name;    /* qualified nominal name */
+  size_t argument_count;
+  const TitanRuntimeType *const *arguments;
+  const TitanRuntimeBinder *binder;  /* parameter identity, not its spelling */
+};
+
+typedef struct TitanRuntimeField {
+  const char *name;
+  const TitanRuntimeType *type;
+  uint32_t logical_index;  /* zero-based, including gaps for private fields */
+  uint32_t flags;
+  void (*access)(lua_State *, Udata *, Udata *, TValue *, int);
+} TitanRuntimeField;
+
+typedef struct TitanRuntimeSchema {
+  const char *name;
+  size_t binder_count;
+  const TitanRuntimeBinder *binders;
+  size_t declared_field_count;
+  size_t field_count;
+  const TitanRuntimeField *fields;
+  void (*project)(lua_State *, Udata *, lua_Integer, TValue *);
+  void (*construct)(lua_State *, Udata *, lua_Integer, TValue *, TValue *);
+  const TitanTransferCodec *codec;
+} TitanRuntimeSchema;
+
+typedef struct TitanRuntimeMember {
+  const char *name;
+  TitanStringConst key;
+  uint32_t kind;
+  uint32_t flags;
+  uint32_t slot;  /* changing a public UV slot does not change the key */
+  void *native;
+  const TitanRuntimeSchema *schema;
+  const TitanStringConst *callable_key;  /* structural, without parameter names */
+} TitanRuntimeMember;
+
+typedef struct TitanRuntimeModule {
+  const char *name;
+  TitanStringConst abi_key;
+  Udata *(*init)(lua_State *);
+  size_t member_count;
+  const TitanRuntimeMember *members;  /* sorted by name, then kind */
+  size_t schema_count;
+  const TitanRuntimeSchema *schemas;  /* sorted by qualified nominal name */
+  const TitanTransferModule *transfer;  /* required even without closures */
+} TitanRuntimeModule;
+
+typedef struct TitanRuntimeRequirement {
+  const char *name;
+  TitanStringConst key;
+  uint32_t kind;
+  uint32_t flags;
+  void **raw_binding;  /* image-local, initially NULL; raw functions only */
+} TitanRuntimeRequirement;
+
+typedef struct TitanRuntimeImport {
+  const char *name;
+  const char *file;
+  const char *abi_symbol;
+  const char *runtime_symbol;
+  TitanStringConst abi_key;
+  const TitanRuntimeModule *direct;  /* required physical owner, or NULL */
+  size_t requirement_count;
+  const TitanRuntimeRequirement *requirements;
+} TitanRuntimeImport;
+
+TITAN_RUNTIME_FUNC const TitanRuntimeSchema *titan_runtime_schema(
+    const TitanRuntimeModule *module, const char *name);
+TITAN_RUNTIME_FUNC int titan_runtime_open(lua_State *L,
+    const TitanRuntimeModule *module, lua_CFunction opener);
+/* A hit returns the canonical state with no stack change. A miss leaves
+** exactly one new, unpublished userdata on top; publish consumes that root
+** after the initializer has completed. payload_size includes the header. */
+TITAN_RUNTIME_FUNC Udata *titan_runtime_begin(lua_State *L,
+    const TitanRuntimeModule *view, TitanModuleSymbols resolver,
+    size_t payload_size, int nuv, int *fresh);
+TITAN_RUNTIME_FUNC Udata *titan_runtime_publish(lua_State *L,
+    const TitanRuntimeModule *view, Udata *module);
+/* The caller owns one per-state binding per requirement. No binding is
+** written until election, initialization and all checks have succeeded. */
+TITAN_RUNTIME_FUNC Udata *titan_runtime_import(lua_State *L,
+    const TitanRuntimeImport *edge, const TitanRuntimeMember **bindings);
+/* The caller roots table and a boxed key. The same slot holds the raw or
+** metamethod result; reload all stack-derived addresses after either call. */
+TITAN_RUNTIME_FUNC void titan_map_lookup(lua_State *L, Table *table,
+    ptrdiff_t key_slot);
+TITAN_RUNTIME_FUNC void titan_gc_poll(lua_State *L);
+
+#endif
 
 #endif

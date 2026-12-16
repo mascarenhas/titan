@@ -500,6 +500,17 @@ the diagnostic `use_generated_codecs(false)` disables ordinary generated
 lookup. Native differential tests use that diagnostic as the reflective
 oracle, comparing error messages up to the optional abbreviated suffix.
 
+### ABI 3 codec handoff
+
+The [ABI 3 runtime](binary-compatibility.md#abi-3-runtime-views) checks the
+handoff's counted `TAK` key for four `value` inputs and one `value` result.
+`titan_codec_call` snapshots the handle, item, packet context, and kept
+value before passing their addresses to the native entry. In particular,
+the item pointer can refer to a Lua stack that the call moves. The caller's
+traced owners keep each snapshot live; the first indirect result has a
+separate `TValue` destination. The generated-C runtime retains its own
+by-value convention and checks its own textual tag.
+
 ## Error positions
 
 Encoding and decoding locate failures only after the original traversal raises.

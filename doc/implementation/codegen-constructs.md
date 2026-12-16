@@ -314,6 +314,13 @@ they do not lower the whole operation to `lua_gettable` or `lua_settable`.
 
 ### Read (`codeindexmap` + `get_table_key`)
 
+The LLVM helper `titan_map_lookup` takes the table and the `savestack`
+byte offset of a rooted boxed key. `luaH_get` writes a raw hit in place.
+On a miss, the helper writes nil if `checknoTM` rules out `__index`;
+otherwise `luaV_finishget` receives that same stack slot as its destination.
+The caller rebases and applies the strict result guard on either path.
+The C generator specializes the raw lookup as described below.
+
 **String** keys test for the interned-short-string fast path; **integer** keys
 call `luaH_getint(t, ivalue(k), ...)`; **float** keys are first normalized with
 `luaV_tointeger(k, &ik, F2Ieq)` so `m[1.0]` and `m[1]` hit the same entry;

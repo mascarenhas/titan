@@ -1313,8 +1313,8 @@ void titan_module_preload(lua_State *L, const char *name, size_t length,
 
 /* Push this state's canonical module for a logical name and return 1, or
 ** return 0 with nothing pushed. Raises for a non-userdata registry entry. */
-static int titan_path_push_canonical_module(lua_State *L, const char *name,
-                                            size_t length) {
+int titan_path_push_canonical_module(lua_State *L, const char *name,
+                                     size_t length) {
     luaL_checkstack(L, 3, "looking up a canonical Titan module");
     lua_pushliteral(L, "Titan module ");
     lua_pushlstring(L, name, length);
@@ -1483,6 +1483,7 @@ void titan_check_abi_entry(lua_State *L, void *raw, const char *sym,
     int top = lua_gettop(L);
     int nresults;
     const char *actual;
+    size_t length;
     if (raw == NULL) {
         luaL_error(L,
             "Titan compiled module '%s' is missing ABI symbol '%s' "
@@ -1499,8 +1500,9 @@ void titan_check_abi_entry(lua_State *L, void *raw, const char *sym,
             "(expected ABI " TITAN_ABI_VERSION ")",
             file, sym);
     }
-    actual = lua_tostring(L, -1);
-    if (strcmp(actual, TITAN_ABI_VERSION) != 0) {
+    actual = lua_tolstring(L, -1, &length);
+    if (length != sizeof(TITAN_ABI_VERSION) - 1 ||
+        memcmp(actual, TITAN_ABI_VERSION, length) != 0) {
         luaL_error(L,
             "Titan compiled module '%s' ABI mismatch: expected "
             TITAN_ABI_VERSION

@@ -38,6 +38,17 @@ struct mco_runtime;
 #define TITAN_RUNTIME_FUNC extern
 #endif
 
+/* Counted image-lifetime strings: literal pools and ABI 3 binary keys. */
+typedef struct TitanStringConst {
+  size_t len;
+  const char *data;
+} TitanStringConst;
+
+#ifdef TITAN_BUILD_ABI3
+TITAN_RUNTIME_FUNC int titan_runtime_key_equal(const TitanStringConst *a,
+    const TitanStringConst *b);
+#endif
+
 /* Immutable native symbol capability; no Lua/Titan value belongs to it. */
 typedef void *(*TitanModuleSymbols)(const char *symbol);
 #define TITAN_MODULE_PRELOADS_KEY "Titan module preload providers"
