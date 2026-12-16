@@ -35,7 +35,6 @@ TITAN_RUNTIME_FUNC Udata *titan_checked_cell(lua_State *L, const TValue *value);
 TITAN_RUNTIME_FUNC void *titan_raw_cell_new(lua_State *L, ptrdiff_t root, const void *initial, size_t size);
 TITAN_RUNTIME_FUNC void *titan_raw_cell_push(lua_State *L, size_t size);
 TITAN_RUNTIME_FUNC void *titan_checked_raw_cell(lua_State *L, const TValue *value, size_t size);
-TITAN_RUNTIME_FUNC void *titan_raw_cell_data(const TValue *value);
 TITAN_RUNTIME_FUNC void titan_capture_pointer(TValue *out, void *pointer);
 TITAN_RUNTIME_FUNC void *titan_read_pointer(lua_State *L, const TValue *value);
 TITAN_RUNTIME_FUNC void *titan_checked_pointer(lua_State *L, const TValue *value);

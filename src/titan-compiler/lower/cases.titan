@@ -34,38 +34,36 @@ local function Builder:select_variant(expr: checker.Expression, arms: const {che
     -- Project exactly the named/positional subset, before any arm-local
     -- protection: a catch in that arm can observe its binders.
     const arm_anchors? = self.anchors
-    local anchored_subject = false
+    local anchored_subject: tir.Home?
     for j = 1, #arm.bindings do
       const pair = arm.bindings[j]
       const binding = pair.binding
-      local embedded_c = false
-      case binding.ty
-      when foreign(ct) then
-        case cmodel.normalized(ct)
-        when tag(_, _, _, _, carrier) then embedded_c = carrier == nil and not abi.traced(binding.ty)
-        when array(_, count) then embedded_c = count ~= nil
-        end
-      end
-      if embedded_c and not anchored_subject then
-        const hold = self:home(subject.ty, tir.HomeKind.root_slot(), arm.span)
-        self:store(hold, subject, arm.span)
-        self.anchors = Anchor(hold, self.anchors)
-        anchored_subject = true
-      end
       const op = tir.Op.case_part(subject, arm.variant, pair.part)
-      local borrow_in_place = false
-      if embedded_c and not self.locations[binding] then
-        case self.unit.checked:storage(binding)
-        when captured_cell() then
-        else borrow_in_place = true end
+      const ct? = embedded_c_type(binding.ty)
+      if ct then
+        if not anchored_subject then
+          const hold = self:home(subject.ty, tir.HomeKind.root_slot(), arm.span)
+          self:store(hold, subject, arm.span)
+          self.anchors = Anchor(hold, self.anchors)
+          anchored_subject = hold
+        end
+        const extracted = self:define(op, binding.ty, binding.span)
+        const ptr_ct = cmodel.CType.pointer(ct)
+        const ptr_ty = types.Type.foreign(ptr_ct)
+        const raw_ptr = self:define(tir.Op.borrow(extracted, ptr_ct), ptr_ty, binding.span)
+        const hold = anchored_subject as tir.Home
+        if self.carried_cases[binding] then
+          const ptr_home = self:home(ptr_ty, tir.HomeKind.recovery_field(), binding.span)
+          self:store(ptr_home, raw_ptr, binding.span)
+          self.borrowed_cases[binding] = BorrowedCase(ct, nil, ptr_home, hold)
+        else
+          self.borrowed_cases[binding] = BorrowedCase(ct, raw_ptr, nil, hold)
+        end
+      else
+        self:storage(binding)
+        const extracted = self:define(op, binding.ty, binding.span)
+        self:declare(binding, extracted)
       end
-      if not borrow_in_place then self:storage(binding) end
-      const extracted = self:define(op, binding.ty, binding.span)
-      if embedded_c then self:companion(extracted, subject) end
-      if borrow_in_place then
-        self.borrowed_cases[binding] = extracted
-        self.current.definitions[binding] = extracted
-      else self:declare(binding, extracted) end
     end
     self:statements(arm.body)
     if self.stopped then return end

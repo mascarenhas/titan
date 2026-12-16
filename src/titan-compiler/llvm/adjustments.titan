@@ -315,6 +315,7 @@ local function Flow:boxed_predicate(boxed: integer, target: types.Type, dynamic:
     return image:cast(zext,image:binary(ne,array,image:none()),i32)
   when callable() then return image:int(1)
   when foreign(ct) then
+    case abi.parameter(target) when boxed() then return image:int(1) end
     case cmodel.normalized(ct)
     when pointer() then
       const kind = image:external("titan_value_kind",i32,{ptr},{boxed})

@@ -57,7 +57,11 @@ local function Builder:storage_in(block: checker.Block, pending: {checker.Block}
       for j = 1, #arms do
         const arm = arms[j]
         if self:storage_in(arm.body, pending) then
-          for k = 1, #arm.bindings do self:carry(arm.bindings[k].binding) end
+          for k = 1, #arm.bindings do
+            const binding = arm.bindings[k].binding
+            if embedded_c_type(binding.ty) then self.carried_cases[binding] = true
+            else self:carry(binding) end
+          end
           crosses = true
         end
       end

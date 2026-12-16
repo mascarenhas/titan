@@ -268,7 +268,8 @@ local function Image:accessor(name: string, field: types.Field, storage: types.S
     self:helper(abi.Helper.value_error(), {state, self:c_string("cannot assign an embedded C object from Lua")})
     self:command(25, "")
   elseif unassignable_pointer(field.ty) then
-    self:helper(abi.Helper.value_error(), {state, self:c_string("cannot assign a raw C pointer field from Lua")})
+    self:helper(abi.Helper.value_error(),
+                {state, self:c_string("type error, dynamic coercion to " .. field.ty:display() .. " is unavailable")})
     self:command(25, "")
   else
     const item = self:dynamic(fn, state, module, field.ty, out)

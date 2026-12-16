@@ -307,11 +307,12 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
   when from_foreign(input, result) then
     return self:define(tir.Op.from_foreign(self:expression(input), result), ty, span), nil
   when address(binding) then
-    const borrowed? = self.borrowed_cases[binding]
-    if borrowed then
+    const direct? = self:borrowed_address(binding, span, false)
+    if direct then
+      if direct.ty:same(ty) then return direct, nil end
+      const checked = self:borrowed_address(binding, span, true) as tir.Def
       case ty
-      when foreign(ct) then return self:borrowed_value(borrowed, ct, nil, span), nil
-      end
+      when foreign(ct) then return self:define(tir.Op.c_field_address(checked, {}, ct), ty, span), nil end
     end
     local home = self.locations[binding]
     case home.kind

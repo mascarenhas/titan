@@ -190,8 +190,10 @@ end
 local function Image:custom_transfer(captures: (const {tir.Capture})?): boolean
   if not captures then return false end
   for i = 1, #captures do
-    const ty = captures[i].ty
-    if self:raw_capture_extent(ty) or is_managed_udata_pointer(ty:required()) then return true end
+    const cap = captures[i]
+    if (cap.boxed and self:raw_capture_extent(cap.ty) ~= nil) or is_managed_udata_pointer(cap.ty:required()) then
+      return true
+    end
   end
   return false
 end
@@ -246,7 +248,8 @@ local function Image:transfer_row(entry: Entry, resolver: Function, symbols: {Sy
         self:position(empty)
         self:external("titan_value_push", void, {ptr, ptr}, {state, item})
       else
-        const raw? = self:raw_capture_extent(ty)
+        local raw: CObject?
+        if cap.boxed then raw = self:raw_capture_extent(ty) end
         if raw then
           const payload = self:external("titan_checked_raw_cell", ptr, {ptr, ptr, self.size_type},
                                         {state, up, self:size(raw.size)})
@@ -295,7 +298,8 @@ local function Image:transfer_row(entry: Entry, resolver: Function, symbols: {Sy
         self:position(empty)
         self:external("titan_value_push", void, {ptr, ptr}, {dest, item})
       else
-        const raw? = self:raw_capture_extent(ty)
+        local raw: CObject?
+        if entry.captures[i].boxed then raw = self:raw_capture_extent(ty) end
         if raw then
           self:external("titan_lua_argument", void, {ptr, i32, i32, ptr}, {dest, index, self:int(0), item})
           const payload = self:helper(abi.Helper.raw_cell_push(), {dest, self:size(raw.size)})

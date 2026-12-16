@@ -39,4 +39,6 @@ static inline long double precise(void) { return 1.0L + 0x1p-62L; }
 static inline int next_signed(char byte) { return (int)byte + 1; }
 static inline int same_address(int *a, int *b) { *a = 9; *b += 7; return a == b; }
 static inline Identity no_callback(void) { return (Identity)0; }
+static inline void set_sample(Sample *s) { s->value = 37; }
+static inline void set_int(int *p) { *p = 37; }
 #endif

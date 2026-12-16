@@ -1,4 +1,5 @@
 foreign import "ffi_values.h"
+foreign import "lobject.h"
 foreign type FixtureSample = Sample
 
 local foreign function identity(x: int): int return x end
@@ -289,6 +290,86 @@ function capture_ullong_opt(): function (): boolean
     end
     return false
   end
+end
+
+function capture_copy_ullong(): function (): boolean
+  const wide: foreign unsigned long long = ffi.large_unsigned()
+  return function (): boolean return wide == ffi.large_unsigned() end
+end
+
+function capture_copy_opt_ullong(): function (): boolean
+  const opt: (foreign unsigned long long)? = ffi.large_unsigned()
+  return function (): boolean return opt ~= nil end
+end
+
+function mk_copy_int(): function (): integer
+  const n: foreign int = 5
+  return function (): integer return n as integer end
+end
+
+function mk_cell_int(): function (): integer
+  local n: foreign int = 5
+  return function (): integer n = n + 1; return n as integer end
+end
+
+record PtrFieldRec
+  p: foreign *int
+  o: (foreign *int)?
+end
+
+function make_ptr_rec(): PtrFieldRec
+  return PtrFieldRec(nil, nil)
+end
+
+function tvalue_option_test(v: value): boolean
+  return v is (foreign TValue)?
+end
+
+local union CaseStruct
+  data(foreign Sample)
+end
+
+local union CaseFixed
+  data(foreign Fixed)
+end
+
+function borrowed_case_all(): integer
+  local total = 0
+  -- (a) direct field write s.value = 37
+  const c1 = CaseStruct.data(foreign Sample.new())
+  case c1 when data(s) then s.value = 37 end
+  case c1 when data(s) then total = total + s.value as integer end
+  -- (b1) guarded do...catch out-pointer call
+  const c2 = CaseStruct.data(foreign Sample.new())
+  case c2 when data(s) then do ffi.set_sample(s) catch return -1 end end
+  case c2 when data(s) then total = total + s.value as integer end
+  -- (b2) mutation before guarded follow-up read
+  const c3 = CaseStruct.data(foreign Sample.new())
+  case c3 when data(s) then ffi.set_sample(s); do if s.value ~= 37 then return -2 end catch return -3 end end
+  case c3 when data(s) then total = total + s.value as integer end
+  -- (b3) deferred out-pointer call
+  const c4 = CaseStruct.data(foreign Sample.new())
+  case c4 when data(s) then defer ffi.set_sample(s) end
+  case c4 when data(s) then total = total + s.value as integer end
+  -- (c) field out-address ffi.set_int(s.value)
+  const c5 = CaseStruct.data(foreign Sample.new())
+  case c5 when data(s) then ffi.set_int(s.value) end
+  case c5 when data(s) then total = total + s.value as integer end
+  -- (d) nested fixed-array field write s.elements[1] = 37
+  const c6 = CaseStruct.data(foreign Sample.new())
+  case c6 when data(s) then s.elements[1] = 37 end
+  case c6 when data(s) then total = total + s.elements[1] as integer end
+  -- fixed array direct element write, direct decay, and guarded decay
+  const a1 = CaseFixed.data(foreign int.new_array(3))
+  case a1 when data(s) then s[0] = 37 end
+  case a1 when data(s) then total = total + s[0] as integer end
+  const a2 = CaseFixed.data(foreign int.new_array(3))
+  case a2 when data(s) then ffi.set_int(s) end
+  case a2 when data(s) then total = total + s[0] as integer end
+  const a3 = CaseFixed.data(foreign int.new_array(3))
+  case a3 when data(s) then do ffi.set_int(s) catch return -4 end end
+  case a3 when data(s) then total = total + s[0] as integer end
+  return total
 end
 
 function callback(n: integer): integer

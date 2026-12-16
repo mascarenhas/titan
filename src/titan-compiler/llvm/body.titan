@@ -333,7 +333,8 @@ local function Flow:operation(inst: tir.Inst): integer
   when cell_get(home) then
     const raw? = image:raw_capture_extent(home.ty)
     if raw then
-      const payload = image:external("titan_raw_cell_data", ptr, {ptr}, {self:slot(self.slots[home])})
+      const payload = image:external("titan_checked_raw_cell", ptr, {ptr,ptr,image.size_type},
+                                     {self.state, self:slot(self.slots[home]), image:size(raw.size)})
       return image:load_c(payload, raw, nil)
     end
     return self:capture_value(self:cell_item(home), home.ty, inst.span)
@@ -341,7 +342,8 @@ local function Flow:operation(inst: tir.Inst): integer
     const cell = self:slot(self.slots[home])
     const raw? = image:raw_capture_extent(home.ty)
     if raw then
-      const payload = image:external("titan_raw_cell_data", ptr, {ptr}, {cell})
+      const payload = image:external("titan_checked_raw_cell", ptr, {ptr,ptr,image.size_type},
+                                     {self.state, cell, image:size(raw.size)})
       image:store_c(payload, raw, values[input], nil)
       return 0
     end

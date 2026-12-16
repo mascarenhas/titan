@@ -69,10 +69,6 @@ void *titan_checked_raw_cell(lua_State *L, const TValue *value, size_t size) {
     return (char *)getudatamem(cell) + TITAN_RAW_CELL_OFFSET;
 }
 
-void *titan_raw_cell_data(const TValue *value) {
-    return (char *)getudatamem(uvalue(value)) + TITAN_RAW_CELL_OFFSET;
-}
-
 void titan_capture_pointer(TValue *out, void *pointer) { setpvalue(out, pointer); }
 void *titan_read_pointer(lua_State *L, const TValue *value) {
     if (!ttislightuserdata(value)) luaL_error(L, "invalid C pointer capture");
