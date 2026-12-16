@@ -18,7 +18,11 @@ end
 
 local function borrow_target(ty: types.Type): cmodel.CType?
   case ty:required()
-  when foreign(raw) then case cmodel.normalized(raw) when pointer() then return raw end
+  when foreign(raw) then
+    case cmodel.normalized(raw)
+    when pointer() then return raw
+    when array(_, size) then if not size then return raw end
+    end
   end
   return nil
 end
@@ -36,8 +40,11 @@ local function State:borrow(input: Expression, target: types.Type, explicit: boo
                              context: string): Expression?
   const raw? = borrow_target(target)
   if not raw then return nil end
-  const to = c_element(raw)
   const owner_type = input.ty:required()
+  -- An existing raw array view is not a new owner. Ordinary identity or
+  -- optional projection must not recursively decay that view into itself.
+  if owner_type:same(target:required()) then return nil end
+  const to = c_element(raw)
   case owner_type
   when string() then
     const _, immutable = cmodel.normalized(to)
@@ -119,11 +126,7 @@ local function Frame:c_index(base: Expression, key: Expression, storage: cmodel.
     if counted then bounds = types.IndexBounds.owned()
     elseif count then
       bounds = types.IndexBounds.fixed(count)
-      if write then
-        case base.kind
-        when read(place) then case place when c_field() then self.state:check_c_storage(base, base.span) end
-        end
-      end
+      if write then self.state:check_c_storage(base, base.span) end
     end
   end
   return Access(PlacePlan.c_index(base, index, item, bounds), types.Type.foreign(elem), nil)
@@ -192,11 +195,25 @@ local function Frame:allocate_c(span: source.Span, annotation: syntax.TypeSyntax
   const raw? = as_foreign(expected)
   if direct and array and (not expected or raw) then
     const extent? = literal_extent(args[1])
+    if raw then
+      -- A written typedef of an array isn't a direct fixed-array sink.
+      -- Never classify that typedef as a pointer view merely by peeling it.
+      case raw when array(item, size) then
+        if size then
+          if extent ~= size or not payload:same(item) then
+            self.state:problem(span, "CArrayExtent", "fixed C array allocation must match its element type and extent " .. size)
+            return nil
+          end
+          return Expression(expected, span, ExpressionKind.allocate_c(payload, count, types.CStorage.automatic_array(size)))
+        end
+      end
+    end
     if extent then
       const fixed = cmodel.CType.array(payload, extent)
       if not expected then return Expression(types.Type.foreign(fixed), span,
                         ExpressionKind.allocate_c(payload, count, types.CStorage.automatic_array(extent))) end
-      const item? = c_element(raw)
+      const target? = borrow_target(expected)
+      const item? = target and c_element(target)
       if item and compatible_pointee(payload, item) then
         return Expression(expected, span, ExpressionKind.allocate_c(payload, count, types.CStorage.automatic_view(extent)))
       end

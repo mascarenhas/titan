@@ -115,7 +115,9 @@ local function Frame:closure(span: source.Span, params: const {syntax.LambdaPara
   const sig? = self:lambda_type(span, params, vararg, results, expected)
   if not sig then return nil end
   const context = CaptureContext(self.lambda, span, self.pending, {}, {}, immediate)
-  const child = Frame(self.state, scope(self.current), {}, false, sig.results, false, self.frontier, false,
+  -- Entering a deferred lambda ends eager initialization, including for
+  -- immediate calls inside its body. Lexical visibility is still bounded.
+  const child = Frame(self.state, scope(self.current), {}, false, sig.results, false, immediate and self.frontier, false,
                       false, false, nil, nil, false, context, sig.vararg, sig.flex,
                       self.vararg ~= nil or self.hidden_vararg == true)
   const bindings: {Binding} = {}

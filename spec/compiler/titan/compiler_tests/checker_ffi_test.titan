@@ -428,6 +428,60 @@ end]]), {}))
 end
 
 function test_qualified_storage(_: test.Context)
+  const header = 'foreign import "invoke.h"\n'
+  const invalid = {
+    "function f() const a=foreign int.new_array(4) a[0]=3 end",
+    "function f() const a=foreign Element.new_array(4) a[0].x=3 end",
+    "function f() local xs:foreign Four=foreign int.new_array(8) end",
+    "function f() local xs:foreign Four=foreign int.new_array(4) end",
+    "function f(n:integer) local xs:foreign Four=foreign int.new_array(n) end",
+    "function f(a:foreign int[]):integer return #a end",
+    "function f(a:foreign Element):boolean return a==a end",
+    "function f() local x:foreign int=0 ffi.modify(x) local fn=function() x=3 end end",
+    "function f() local x:foreign int=0 local fn=function() x=3 end ffi.modify(x) end",
+    "local foreign function f(a:*int):int return #a end",
+  }
+  const errors = {"ConstCField", "ConstCField", "TypeMismatch", "TypeMismatch", "TypeMismatch", "LengthType",
+                  "Incomparable", "CapturedAddress", "CapturedAddress", "RawLength"}
+  for i = 1, #invalid do rejection(inspect(parse("app", header .. invalid[i]), {}), errors[i]) end
+  const arrays = checked(inspect(parse("app", header .. [[function extent():integer
+  local a=foreign int.new_array(4)
+  if a==a then a[0]=3 end
+  return #a
+end
+function view(n:integer):integer
+  local p:foreign int[]=foreign int.new_array(n)
+  return p[0] as integer
+end
+function logical(x:foreign bool,y:foreign bool):boolean return x and y end
+function captures()
+  local n:foreign int=0
+  ffi.inspect_int(n)
+  local fn=function() n=3 end
+  ffi.inspect_int(n)
+end]]), {}))
+  case initializer(arrays.functions[1].body.statements[1]).kind
+  when allocate_c(_, _, storage) then
+    case storage when automatic_array(n) then test.assert(n == 4) else raise "typed array lost its fixed extent" end
+  else raise "missing automatic array allocation" end
+  case arrays.functions[2].body.statements[1].kind
+  when bind(bindings) then test.assert(bindings[1].borrow.ty:display() == "owned int[]")
+  else raise "no hidden owner for dynamic raw array view" end
+  case returned(arrays.functions[3].body).kind
+  when logical(a, b, _, short_nil) then test.assert(not short_nil and a.ty:same(types.Type.boolean()) and b.ty:same(a.ty))
+  else raise "C booleans did not participate as Titan truth values" end
+  const captures = arrays.functions[4].body.statements
+  for i = 2, 4, 2 do
+    case captures[i].kind
+    when evaluate(invocation) then
+      const address = call(invocation).actuals[1].expr
+      test.assert(address.ty:display() == "foreign const *int")
+      case address.kind when address(binding) then
+        case arrays:storage(binding) when captured_cell() then test.assert(binding.name == "n")
+        else raise "captured const-address argument lost box classification" end
+      else raise "const read failed to select its scalar address" end
+    else raise "missing const inspection" end
+  end
   const prefix = 'foreign import "invoke.h"\n'
   const module = checked(inspect(parse("app", prefix .. [[function read(): integer
   local view = foreign View {}

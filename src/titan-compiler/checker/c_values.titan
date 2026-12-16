@@ -56,9 +56,10 @@ local function State:check_c_storage(expr: Expression, at: source.Span)
         end
         return
       end
-    when c_index(_, _, element) then
+    when c_index(base, _, element, bounds) then
       const _, immutable = cmodel.normalized(element)
-      if immutable then self:problem(at, "ConstCElement", "cannot assign to a const C element") end
+      if immutable then self:problem(at, "ConstCElement", "cannot assign to a const C element")
+      else case bounds when fixed() then self:check_c_storage(base, at) end end
       return
     when c_field(base, field) then
       const _, immutable = cmodel.normalized(field.ty)

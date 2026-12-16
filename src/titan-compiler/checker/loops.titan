@@ -108,6 +108,7 @@ end
 local function State:close_plan(close: types.Type, state: types.Type, at: source.Span): ClosePlan?
   if close:same(nil_type) then return nil end
   if close:same(value_type) then
+    if state:same(nil_type) then return ClosePlan(types.Signature({}, nil, {}, nil), nil, true) end
     const sig = types.Signature({state}, nil, {}, nil)
     return ClosePlan(sig, types.Adjustment.scalar(types.Conversion.identity()), true)
   end

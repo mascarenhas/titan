@@ -513,6 +513,84 @@ function compare(s:string,t:string):boolean return s<t end]])
   reject("function f<|T|>(x:T):T return x+1 end", "RigidOperator")
 end
 
+function test_operand_authority_and_escaping_initializer(_: test.Context)
+  const code = [[record Box<|T|> item:T end
+function eq(a:Box<|integer|>, b:Box<|value|>):boolean return a==b end
+function fallback(a:const? {integer}?):const? {integer} return a or {} end
+function close(it:function():integer?, closer:value)
+  for i in it,nil,nil,closer do break end
+end
+local earlier=7
+local delayed = function():integer return (function():integer return earlier end)() end]]
+  const module = program(code)
+  case returned(module.functions[2].body).kind
+  when compare(_, _, _, mode) then case mode when identity() then else raise "not identity" end
+  else raise "comparison missing" end
+  case returned(module.functions[3].body).kind
+  when logical(_, rhs) then
+    case rhs.kind when adjust(_, plan) then case plan when view() then else raise "expected widening" end
+    else raise "unadjusted fallback" end
+  else raise "lost defaulting or" end
+  case module.functions[4].body.statements[1].kind
+  when iterate(plan) then
+    test.assert(plan.close.optional and not plan.close.argument and #plan.close.signature.inputs == 0)
+  else raise "missing optional close plan" end
+  const final = module.initializer.statements[2]
+  case final.kind when assign(_, values) then
+    const body = as_closure(values[1]).body
+    case call(returned(body)).callee when immediate(inner) then
+      test.assert(returned(inner.body).span:text() == "earlier")
+    else raise "missing nested immediate" end
+  else raise "missing delayed initializer" end
+  reject("record Box<|T|> n:T end function f(a:Box<|integer|>,b:Box<|string|>):boolean return a==b end", "Incomparable")
+  reject("local x=2 local y=(function():integer return x end)()", "InitializerDependency")
+  reject("local f=function():integer return later end local later=7", "UndeclaredVariable")
+  const later = "local f=function() p.hidden() end local p=import 'utils.titan'"
+  expect_error(consumer(later, library("local function hidden() end"):source_view()), "UndeclaredVariable")
+end
+
+function test_cleanup_overrides_break(_: test.Context)
+  const module = program([[function run(flag:boolean):integer
+  local n:integer
+  while true do
+    if flag then n=1 break end
+    defer raise "never falls through"
+    break
+  end
+  return n
+end
+function nested():integer
+  repeat
+    defer do end
+    defer raise 1
+    while true do break end
+    break
+  until true
+end
+function replace_outer():integer
+  while true do defer raise "outer" defer do end break end
+end]])
+  const body = module.functions[1].body
+  case body.statements[1].kind
+  when bind(names) then test.assert(read_binding(returned(body)) == names[1])
+  else raise "lost loop exit binding" end
+  case module.functions[2].body.statements[1].kind
+  when repeat_loop(loop) then
+    case loop.statements[1].kind when protected(suffix) then
+      case suffix.statements[1].kind when protected(inner) then test.assert(#inner.statements == 2)
+      else raise "missing inner cleanup" end
+    else raise "missing outer cleanup" end
+  else raise "missing repeat" end
+  case module.functions[3].body.statements[1].kind
+  when while_loop(_, loop) then
+    case loop.statements[1].kind when protected(_, _, cleanup) then
+      test.assert(cleanup.statements[1].span:text() == 'raise "outer"')
+    else raise "lost replacing cleanup" end
+  else raise "lost while" end
+  reject("function f(x:boolean):integer while true do defer if x then raise 1 end break end end", "MissingReturn")
+  reject("function f():integer while true do if true then break else defer raise 1 break end end end", "MissingReturn")
+end
+
 function test_loop_exits_and_controls(_: test.Context)
   const module = program([[function loop(flag:boolean):integer
   local x:integer

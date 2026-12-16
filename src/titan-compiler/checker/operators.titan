@@ -10,7 +10,24 @@ local function map_type(ty: types.Type): boolean
   case ty when map() then return true else return false end
 end
 
-local function comparable(a: types.Type, b: types.Type): types.Comparison?
+-- Nominal parameters are invariant. The only gradual exceptions are the
+-- declaration's own erased argument carriers, not arbitrary consistent types.
+local function State:same_application(owner: types.Owner, a: const {types.Type}, b: const {types.Type}): boolean
+  if #a ~= #b then return false end
+  local scheme: types.Scheme?
+  for i = 1, #a do
+    if not a[i]:same(b[i]) then
+      scheme = scheme or self:owner_scheme(owner)
+      if not scheme then return false end
+      const bound? = scheme.parameters[i].constraint
+      const carrier = bound and types.erase(bound, scheme, nil) or value_type
+      if not a[i]:same(carrier) and not b[i]:same(carrier) then return false end
+    end
+  end
+  return true
+end
+
+local function State:comparable(a: types.Type, b: types.Type): types.Comparison?
   const x, y = a:required(), b:required()
   if (c_number(x) and (c_number(y) or numeric(y))) or (c_number(y) and numeric(x)) then return types.Comparison.foreign() end
   if numeric(x) and numeric(y) then return types.Comparison.numeric() end
@@ -27,13 +44,22 @@ local function comparable(a: types.Type, b: types.Type): types.Comparison?
     return types.Comparison.raw()
   end
   case x
-  when nominal(owner) then
-    case y when nominal(other) then if owner:same(other) then return types.Comparison.identity() end end
+  when nominal(owner, args) then
+    case y when nominal(other, params) then
+      if owner:same(other) and self:same_application(owner, args, params) then return types.Comparison.identity() end
+    end
   when array(_, item) then
     case y when array(_, element) then if consistent(item, element) then return types.Comparison.identity() end end
   when map() then if consistent(x, y) then return types.Comparison.map() end
   when callable() then if consistent(x, y) then return types.Comparison.identity() end
-  when foreign() then if x:same(y) then return types.Comparison.foreign() end
+  when foreign(raw) then
+    if x:same(y) then
+      case cmodel.normalized(raw)
+      when pointer() then return types.Comparison.foreign()
+      when array() then return types.Comparison.foreign()
+      when tag(_, kind) then case kind when c_enum() then return types.Comparison.foreign() end
+      end
+    end
   else if x:same(y) then return types.Comparison.raw() end
   end
   return nil
@@ -41,7 +67,7 @@ end
 
 local function State:compare(span: source.Span, op: syntax.BinaryOp, a: Expression, b: Expression,
                               equality: boolean, token: source.Span): Expression?
-  const mode? = comparable(a.ty, b.ty)
+  const mode? = self:comparable(a.ty, b.ty)
   if equality then
     if not mode then
       self:problem(span, "Incomparable", "trying to compare values of incomparable types: " .. a.ty:display() ..
@@ -81,8 +107,19 @@ local function truthy(ty: types.Type): boolean
   return true
 end
 
+local function logical_operand(input: Expression): Expression
+  case input.ty when foreign(raw) then
+    case cmodel.normalized(raw) when c_bool() then
+      return Expression(boolean_type, input.span, ExpressionKind.from_foreign(input, boolean_type))
+    end
+  end
+  return input
+end
+
 local function State:logical(span: source.Span, a: Expression, b: Expression, is_and: boolean,
                              expected: types.Type?, token: source.Span): Expression?
+  a = logical_operand(a)
+  if a.ty == a.ty:required() or not a.ty:required():same(b.ty) then b = logical_operand(b) end
   const lhs, rhs = a.ty, b.ty
   const left_bool, right_bool = lhs:same(boolean_type), rhs:same(boolean_type)
   local result: types.Type
@@ -104,6 +141,9 @@ local function State:logical(span: source.Span, a: Expression, b: Expression, is
       b = adjusted
     end
   elseif lhs:required():same(rhs) or lhs:same(rhs) then result = rhs
+  elseif widening(rhs, lhs:required()) then
+    result = lhs:required()
+    b = self:adjust(b, result, "right hand side of 'or'")
   elseif lhs:same(value_type) or rhs:same(value_type) then
     const left?, right? = self:adjust(a, value_type, "left hand side of 'or'"), self:adjust(b, value_type, "right hand side of 'or'")
     if not left or not right then return nil end
@@ -198,7 +238,7 @@ local function collection_length(ty: types.Type): boolean
   when array() then return true
   when map(key) then return key:same(integer_type)
   when owned(raw) then case cmodel.normalized(raw) when array() then return true end
-  when foreign(raw) then case cmodel.normalized(raw) when array() then return true end
+  when foreign(raw) then case cmodel.normalized(raw) when array(_, size) then return size ~= nil end
   end
   return false
 end

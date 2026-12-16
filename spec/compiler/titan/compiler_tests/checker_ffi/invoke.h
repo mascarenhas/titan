@@ -13,6 +13,8 @@ typedef struct { int x; } Element;
 typedef struct { const Element item; const Adjust callback; } View;
 typedef const Element Frozen;
 typedef const int ReadOnly;
+typedef int Four[4];
+void inspect_int(const int *a);
 typedef volatile int Watched;
 int observe(const int *read_only, volatile int *watched);
 void modify(int *value);

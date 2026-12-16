@@ -35,7 +35,7 @@ local function Frame:use(symbol: Symbol, occurrence: source.Span, write: boolean
     const own = module == state.module.name
     state:require_entry(module, item)
     local ty: types.Type, direct: types.Callable?
-    local forbidden = own and self.frontier ~= nil and (not self.lambda or self.lambda.immediate)
+    local forbidden = own and self.frontier ~= nil
     case item
     when func(callable) then
       if write then state:problem(occurrence, "FunctionAssignment", "trying to assign to a function") end
@@ -220,6 +220,11 @@ local function Frame:expression(expr: syntax.Expr, demand: integer, expected: ty
     if self.raw then self.state:problem(span, "RawConstructor", "a foreign function cannot construct Titan values"); return nil end
     return self:constructor(span, fields, expected)
   when unary(op, operand, token) then
+    if self.raw then case op when length() then
+      self.state:problem(token, "RawLength", "the length operator '#' is not available inside a foreign function, " ..
+                         "where indexing is raw C and no element count is kept")
+      return nil
+    end end
     const input? = self:expression(operand, 1)
     if not input then return nil end
     return self.state:unary(span, op, input, token)

@@ -187,7 +187,7 @@ local record Frame
 end
 
 local function Frame:visible(symbol: Symbol): boolean
-  if self.frontier == nil or symbol.order < self.frontier then return true end
+  if self.state.frontier == nil or symbol.order < self.state.frontier then return true end
   case symbol.kind
   when binding() then return true
   when raw() then return true

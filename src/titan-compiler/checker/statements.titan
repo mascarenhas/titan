@@ -192,7 +192,11 @@ local function Frame:statements(block: syntax.Block, items: {Statement}, until_e
     when deferred(cleanup) then
       if defers == nil then defers = {} end
       defers[#defers + 1] = Deferred(current, items, stmt.span, cleanup)
-      current, items = current:fork(), {}
+      -- Breaks issued after this defer reach the enclosing loop only if
+      -- cleanup completes. Keep earlier sibling exits in their original set.
+      local pending: ExitSet?
+      if current.loop then pending = ExitSet(current.loop.entry, {}, false) end
+      current, items = current:fork {loop = pending}, {}
     when scope(body) then
       const child = current:fork()
       const extent = #items
@@ -217,7 +221,11 @@ local function Frame:statements(block: syntax.Block, items: {Statement}, until_e
     const final = saved.parent:fork { enter_cleanup = true }
     const cleanup = final:block(saved.cleanup)
     saved.parent:follow(current)
-    if final.dead then saved.parent.dead = true end
+    if final.dead then saved.parent.dead = true
+    elseif saved.parent.loop and current.loop.live then
+      saved.parent.loop.live = true
+      for binding in iteration.pairs(current.loop.missing) do saved.parent.loop.missing[binding] = true end
+    end
     const tail = source.Span(saved.span.file, saved.span.limit, block.span.limit)
     const body = Block(items as const {Statement}, tail)
     current, items = saved.parent, saved.previous
