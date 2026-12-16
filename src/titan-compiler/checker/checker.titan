@@ -142,10 +142,16 @@ record CheckedModule
   const environment: cmodel.Environment?
   local const declared: types.InterfaceSnapshot
   local const private_entries: const {types.Export}
+  local const dependencies: const {types.Layout}
 end
 
 function CheckedModule:declared_interface(): types.InterfaceSnapshot
   return self.declared
+end
+
+--- Detached binary layout evidence, never re-exported as our own interface.
+function CheckedModule:imported_layouts(): const {types.Layout}
+  return self.dependencies
 end
 
 --- Only a direct source import may request this view. The checker verifies the

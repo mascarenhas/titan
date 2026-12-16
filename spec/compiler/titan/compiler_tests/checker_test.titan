@@ -408,6 +408,29 @@ function run(): integer return a.public_fn(1) + b.public_fn(2) end]], 1))
   expect_error(consumer("local lib = import 'utils'", checker.Imported.public(bad_view)), "ImportMismatch")
 end
 
+local function binary_cell(module: string): types.InterfaceSnapshot
+  const owner = types.Owner(module, "Cell", types.OwnerKind.record_type())
+  const fields: const {types.Field} = {types.Field("count", types.Type.integer(), false, 0)}
+  const layout = types.Layout(owner, 0, 8, 8, {types.Storage.native(0, 8, 8)})
+  return types.InterfaceSnapshot(module, destination().abi_key,
+      {types.Export.record_type(owner, fields, false, nil)}, {}, {layout}, {}, {})
+end
+
+function test_imported_layout_order(_: test.Context)
+  const first = binary_cell("z")
+  const other = binary_cell("a")
+  const repeated = binary_cell("z")
+  const tree = assemble(file("app", [[local z = import "z"
+local a = import "a"
+local again = import "z"
+function count(c: a.Cell): integer return c.count end]], 1))
+  const module = checked(inspect(tree, {checker.Imported.public(first), checker.Imported.public(other),
+                                       checker.Imported.public(repeated)}))
+  const layouts = module:imported_layouts()
+  test.assert(#layouts == 2 and layouts[1] == first.layouts[1] and layouts[2] == other.layouts[1])
+  test.assert(#module:declared_interface().layouts == 0 and #module:declared_interface().imports == 3)
+end
+
 local const cell = "record Cell text: string; count: integer end "
 
 function test_record_constructor_and_fields(_: test.Context)

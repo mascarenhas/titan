@@ -91,6 +91,14 @@ local function State:import_module(alias: syntax.Identifier, path: string, span:
     if not self.source_orders[name] then self.source_orders[name] = order end
     self:import_entries(members, name, private, docs, self.private_owners)
   end
+  for i = 1, #view.layouts do
+    const layout = view.layouts[i]
+    const key = owner_key(layout.owner)
+    if not self.layout_owners[key] then
+      self.layout_owners[key] = true
+      self.layouts[#self.layouts + 1] = layout
+    end
+  end
   self.imports[#self.imports + 1] = types.Import(name, required)
   self.top:put(Symbol(alias.text, SymbolKind.namespace(name, members), alias.span, nil, order))
 end
@@ -246,6 +254,7 @@ local function State:program(): CheckedModule?
     name = module.name, target = self.destination, functions = functions as const {Function},
     initializer = init, requirements = self.requirements as const {types.Requirement}, environment = nil,
     declared = snapshot, private_entries = private as const {types.Export},
+    dependencies = self.layouts as const {types.Layout},
   }
 end
 
@@ -253,7 +262,8 @@ local function run(module: syntax.ModuleSyntax, imports: const {Imported}, desti
                    probe: Probe?, cancel: diagnostic.Cancel): (State, CheckedModule?)
   const state: State = {
     module = module, destination = destination, cancel = cancel, top = scope(nil), first = {},
-    issues = {}, facts = {}, imports = {}, requirements = {}, required = {}, nominals = {}, owners = {},
+    issues = {}, facts = {}, imports = {}, layouts = {}, layout_owners = {},
+    requirements = {}, required = {}, nominals = {}, owners = {},
     private_owners = {}, source_orders = {}, probe = probe, stopped = false,
   }
   if state:cancelled() then return state, nil end

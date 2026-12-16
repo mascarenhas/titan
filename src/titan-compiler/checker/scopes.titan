@@ -37,6 +37,8 @@ local record State
   const issues: {diagnostic.Issue}
   const facts: {Fact}
   const imports: {types.Import}
+  const layouts: {types.Layout}
+  const layout_owners: {string: boolean}
   const requirements: {types.Requirement}
   const required: {string: integer}
   const nominals: {string: types.Owner}
