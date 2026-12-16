@@ -820,3 +820,66 @@ function test_foreign_origin_and_private_recipes(_: test.Context)
   test.assert(restored.companions[1].path == "m.part.o" and restored.dependencies[1].copies_digest == b)
   test.assert(ok(metadata.encode_source(restored, destination(), a, b)) == bytes)
 end
+
+function test_public_void_and_empty_qualifier_validation(_: test.Context)
+  const void_c = c.CType.void_type()
+  const int_c = c.CType.integer(3, 32, true)
+  const void_t = types.Type.foreign(void_c)
+  const vptr_t = types.Type.foreign(c.CType.pointer(void_c))
+
+  -- Allowed void positions: pointer(void), callback result, raw result, and direct type alias.
+  const ok_cb = c.CType.pointer(c.CType.function_type(c.Prototype({int_c}, {"x"}, void_c, false, c.CallConv.c(), {})))
+  const ok_raw = types.RawEntry("m", "noop", c.Prototype({int_c}, {"x"}, void_c, false, c.CallConv.c(), {}))
+  const v_origin = c.Origin(strings.rep("K", 32) .. "pack:1", "lib/v.h", c.Namespace.ordinary(), "file", "VoidAlias")
+  const ok_alias_void = types.Export.alias("Void", void_t)
+  const ok_alias_cvoid = types.Export.alias("CVoid", types.Type.foreign(c.CType.qualified(void_c, true, false)))
+  const ok_alias_td = types.Export.alias("TVoid", types.Type.foreign(c.CType.typedef(v_origin, void_c)))
+  const ok_var = types.Export.variable("vp", vptr_t, false)
+  const ok_cb_var = types.Export.variable("cb", types.Type.foreign(ok_cb), false)
+  const valid = read(encoded(snapshot({ok_alias_void, ok_alias_cvoid, ok_alias_td, ok_var, ok_cb_var,
+                                       types.Export.raw(ok_raw)})))
+  test.assert(#valid.exports == 6)
+
+  -- Rejected value-facing void positions.
+  reject(metadata.encode_public(snapshot({types.Export.variable("bad", void_t, false)}), destination()), "void public C type")
+  const bad_param = types.Signature({void_t}, nil, {}, nil)
+  reject(metadata.encode_public(snapshot({types.Export.func(types.Callable("m", nil, "f", {"x"}, nil, bad_param, bad_param))}),
+                                destination()), "void public C type")
+  const bad_ret = types.Signature({}, nil, {void_t}, nil)
+  reject(metadata.encode_public(snapshot({types.Export.func(types.Callable("m", nil, "g", {}, nil, bad_ret, bad_ret))}),
+                                destination()), "void public C type")
+  const bad_cb = c.CType.pointer(c.CType.function_type(c.Prototype({void_c}, {"x"}, int_c, false, c.CallConv.c(), {})))
+  reject(metadata.encode_public(snapshot({types.Export.variable("bad_cb", types.Type.foreign(bad_cb), false)}),
+                                destination()), "void public C type")
+  reject(metadata.encode_public(snapshot({types.Export.alias("BadArr", types.Type.array(types.Qualifier.mutable(), void_t))}),
+                                destination()), "void public C type")
+  reject(metadata.encode_public(snapshot({types.Export.alias("BadCArr", types.Type.foreign(c.CType.array(void_c, 2)))}),
+                                destination()), "void public C type")
+
+  -- Rejected noncanonical empty C qualifier (neither immutable nor volatile) on both encode and wire decode.
+  const empty_qual = c.CType.qualified(int_c, false, false)
+  reject(metadata.encode_public(snapshot({types.Export.variable("q", types.Type.foreign(empty_qual), false)}),
+                                destination()), "missing C qualifier")
+  reject(metadata.encode_public(snapshot({types.Export.alias("Q", types.Type.foreign(empty_qual))}),
+                                destination()), "missing C qualifier")
+  const strings_page = protobuf.serialize(metadata.StringPage({"q"}))
+  const types_page = protobuf.serialize(metadata.TypePage({
+    metadata.TypeRow.c(metadata.CTypeRow.integer(3, 32, true)),
+    metadata.TypeRow.c(metadata.CTypeRow.qualified(1, false, false)),
+    metadata.TypeRow.foreign(2),
+  }))
+  const decls_page = protobuf.serialize(metadata.DeclarationPage({metadata.Declaration.variable(1, 3, false)}))
+  refuse(packet({metadata.PageRef(2, 1, 1, #strings_page), metadata.PageRef(4, 1, 3, #types_page),
+                 metadata.PageRef(5, 1, 1, #decls_page)},
+                strings_page .. types_page .. decls_page),
+         "missing C qualifier")
+  const void_types = protobuf.serialize(metadata.TypePage({
+    metadata.TypeRow.c(metadata.CTypeRow.void_type()),
+    metadata.TypeRow.foreign(1),
+  }))
+  const void_decls = protobuf.serialize(metadata.DeclarationPage({metadata.Declaration.variable(1, 2, false)}))
+  refuse(packet({metadata.PageRef(2, 1, 1, #strings_page), metadata.PageRef(4, 1, 2, #void_types),
+                 metadata.PageRef(5, 1, 1, #void_decls)},
+                strings_page .. void_types .. void_decls),
+         "void public C type")
+end

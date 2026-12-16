@@ -99,27 +99,32 @@ end
 -- C identity is structural, but an exported tag or typedef must also have
 -- a reproducible name. A declaration may provide that name for an anonymous
 -- target, not for arbitrary anonymous nodes nested below it.
-local function Surface:c_public(ty: cmodel.CType, depth: integer, pointed: boolean, named: boolean)
+local function Surface:c_public(ty: cmodel.CType, depth: integer, pointed: boolean, named: boolean,
+                                allow_void: boolean)
   if depth > max_height then invalid("metadata type depth exceeded") end
-  const state = (pointed and 1 or 0) + (named and 2 or 0)
+  const state = (pointed and 1 or 0) + (named and 2 or 0) + (allow_void and 4 or 0)
   const mask = 1 << state
   const prior = self.c_seen[ty] or 0
   if prior & mask ~= 0 then return end
   self:charge(1, 64)
   self.c_seen[ty] = prior | mask
   case ty
-  when pointer(element) then self:c_public(element, depth + 1, true, false)
-  when qualified(base) then self:c_public(base, depth + 1, pointed, named)
+  when void_type() then
+    if not pointed and not allow_void then invalid("void public C type") end
+  when pointer(element) then self:c_public(element, depth + 1, true, false, false)
+  when qualified(base, immutable, volatile) then
+    if not immutable and not volatile then invalid("missing C qualifier") end
+    self:c_public(base, depth + 1, pointed, named, allow_void)
   when typedef(origin, base) then
     identifier(origin.name, false)
-    self:c_public(base, depth + 1, pointed, true)
+    self:c_public(base, depth + 1, pointed, true, allow_void)
   when array(element, count) then
     if not count or count < 1 then invalid("incomplete public C array") end
-    self:c_public(element, depth + 1, false, false)
+    self:c_public(element, depth + 1, false, false, false)
   when function_type(proto) then
     if not pointed then invalid("unboxed public C function") end
-    for i = 1, #proto.inputs do self:c_public(proto.inputs[i], depth + 1, false, false) end
-    self:c_public(proto.result, depth + 1, false, false)
+    for i = 1, #proto.inputs do self:c_public(proto.inputs[i], depth + 1, false, false, false) end
+    self:c_public(proto.result, depth + 1, false, false, true)
   when tag(origin, kind, complete) then
     case kind when c_enum() then invalid("private C enum in public type") end
     if not named then identifier(origin.name, false) end
@@ -140,7 +145,7 @@ local function Surface:raw_component(ty: cmodel.CType, result: boolean)
       case builtin when scope_storage() then invalid("state-scope storage cannot be copied") end
     end
   end
-  self:c_public(ty, 2, false, false)
+  self:c_public(ty, 2, false, false, result)
 end
 
 local function Surface:raw(proto: cmodel.Prototype)
@@ -188,10 +193,10 @@ local function Surface:visit(ty: types.Type, depth: integer, argument: boolean?)
   when callable(sig) then self:signature(sig, depth + 1, argument)
   when owned(storage) then
     const element = check_storage(storage)
-    if self.owners.public then self:c_public(element, depth + 1, false, false) end
+    if self.owners.public then self:c_public(element, depth + 1, false, false, false) end
   when foreign(ct) then
     if argument then check_argument(ty, ct) end
-    if self.owners.public then self:c_public(ct, depth + 1, false, false) end
+    if self.owners.public then self:c_public(ct, depth + 1, false, false, false) end
   end
 end
 
@@ -297,6 +302,9 @@ local function Owners:alias(ty: types.Type)
     if #args > 0 then
       case args[1] when parameter() then rigid(self, ty); return end
     end
+  when foreign(ct) then
+    if self.public then surface(self):c_public(ct, 2, false, false, true) end
+    return
   end
   surface(self):visit(ty, 1)
 end
