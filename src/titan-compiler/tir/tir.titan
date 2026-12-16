@@ -357,7 +357,7 @@ union Op
   direct(callee: types.Callable, receiver: Def?, arguments: const {Def}, application: types.Application?,
          input: Home?, output: Flex?)
   indirect(callee: Def, signature: types.Signature, arguments: const {Def}, lua_request: integer,
-           input: Home?, output: Flex?)
+           input: Home?, output: Flex?, raw_tail: Append?)
   dots_count(input: Home?)
   run_range(source: RunSource, element: types.Type, lower: Def?, upper: Def?)
   run_read(run: Run, index: Def, nil_fill: boolean)

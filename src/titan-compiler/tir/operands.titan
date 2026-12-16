@@ -64,7 +64,9 @@ function Op:each_input(visit: function(Def))
   when direct(_, receiver, args) then
     if receiver then visit(receiver) end
     visit_all(args, visit)
-  when indirect(callee, _, args) then visit(callee); visit_all(args, visit)
+  when indirect(callee, _, args, _, _, _, raw_tail) then
+    visit(callee); visit_all(args, visit)
+    if raw_tail then visit_run(raw_tail.run, visit) end
   when foreign(_, pointer, args) then
     if pointer then visit(pointer) end
     visit_all(args, visit)

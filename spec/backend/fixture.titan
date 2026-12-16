@@ -952,6 +952,65 @@ function ZRecMarker:fail_trace(): integer
   raise "method-boom"
 end
 
+interface ZAdapterIface
+  function adapt(input: value): integer
+end
+
+record ZAdapterBox
+  const item: integer
+end
+
+function ZAdapterBox:adapt(input: integer): integer
+  return self.item + input
+end
+
+function trace_adapters(): (string, string)
+  const actual = function(): value return {} end
+  local call_tb = ""
+  do
+    const adjusted: function(): integer = actual
+    const _ = adjusted()
+  catch
+    call_tb = traceback
+  end
+  local iface_tb = ""
+  do
+    const iface: ZAdapterIface = ZAdapterBox(1)
+    const _ = iface:adapt(1.5)
+  catch
+    iface_tb = traceback
+  end
+  return call_tb, iface_tb
+end
+
+function var_count(...: value): integer
+  return #...
+end
+
+function var_direct(...: value): integer
+  const g: function(...: value): integer = var_count
+  const gi: function(...: integer): integer = g
+  return gi(...)
+end
+
+function var_erased(...: value): integer
+  const g: function(...: value): integer = var_count
+  const v: value = g
+  const gi: function(...: integer): integer = v
+  return gi(...)
+end
+
+function var_consume(first: value, ...: value): integer
+  return 1 + #...
+end
+
+function open_suffix_gc_probe(make: function(string): value, check: function(): boolean): boolean
+  const count = var_consume((function(): (...: value)
+    return make("prefix"), make("middle"), make("last")
+  end)())
+  return count == 3 and check()
+end
+
 function main(args: {string}): integer
   return 63
 end

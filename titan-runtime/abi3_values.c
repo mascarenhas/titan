@@ -786,41 +786,35 @@ static int constructor_return(lua_State *L, int status, lua_KContext ctx) {
 
 static int construct_record(lua_State *L) {
     int n = lua_gettop(L);
-    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_getfield(L, 1, "new");
     lua_replace(L, 1);
     lua_callk(L, n - 1, LUA_MULTRET, 0, constructor_return);
     return lua_gettop(L);
 }
 
-static int readonly_namespace(lua_State *L) {
-    return luaL_error(L, "cannot assign a member of a Titan static namespace");
-}
-
-/* Store methods on the instance metatable and statics behind a read-only
- * namespace proxy. An existing static is as immutable as an absent one. */
+/* Store methods on the instance metatable and static members directly on the
+ * namespace table. Its protected metatable carries TITAN_MT_STATICS so
+ * titan_bind_record/union remain tamper-proof while Lua can replace public
+ * static members (such as `Rec.new`) matching 0.6.7 record-constructor rules. */
 static void finish_nominal(lua_State *L, Udata *module, int metatable, int statics, int constructor) {
+    (void)module;
     int mt = lua_gettop(L);
     int owner = mt - 1;
     lua_newtable(L);
     lua_rawsetp(L, mt, TITAN_MT_MEMBERMAP);
     lua_newtable(L);
-    int proxy = lua_gettop(L);
+    int ns = lua_gettop(L);
     lua_newtable(L);
     lua_pushliteral(L, "Titan static namespace");
     lua_setfield(L, -2, "__metatable");
     lua_pushvalue(L, mt);
     lua_rawsetp(L, -2, TITAN_MT_STATICS);
-    lua_newtable(L);
-    lua_setfield(L, -2, "__index");
-    lua_pushcfunction(L, readonly_namespace);
-    lua_setfield(L, -2, "__newindex");
     if (constructor >= 0) {
-        titan_value_push(L, &module->uv[constructor].uv);
-        lua_pushcclosure(L, construct_record, 1);
+        lua_pushcfunction(L, construct_record);
         lua_setfield(L, -2, "__call");
     }
-    lua_setmetatable(L, proxy);
-    lua_pushvalue(L, proxy);
+    lua_setmetatable(L, ns);
+    lua_pushvalue(L, ns);
     lua_rawsetp(L, mt, TITAN_MT_STATICS);
     lua_setiuservalue(L, owner, statics + 1);
     lua_setiuservalue(L, owner, metatable + 1);
@@ -888,7 +882,8 @@ int titan_callable_mode(lua_State *L, const TValue *value, const TitanStringCons
 void titan_adjust_callable(lua_State *L, Udata *module, const TValue *input,
                            const TitanStringConst *source_key,
                            void (*restore)(lua_State *, Udata *, int), TValue *out) {
-    if (titan_callable_mode(L, input, source_key) != 1) {
+    if (titan_callable_mode(L, input, source_key) != 1 ||
+        clCvalue(input)->nupvalues >= MAXUPVAL) {
         setobj(L, out, input);
         return;
     }
@@ -1051,14 +1046,9 @@ void titan_bind_method(lua_State *L, Udata *module, Udata *self, const char *sym
 void titan_value_member(lua_State *L, Udata *module, int metatable, const char *name,
                         int closure, int method) {
     int top = lua_gettop(L);
-    luaL_checkstack(L, 5, "installing a Titan member");
+    luaL_checkstack(L, 4, "installing a Titan member");
     titan_value_push(L, &module->uv[metatable].uv);
-    if (method) lua_rawgetp(L, -1, TITAN_MT_MEMBERMAP);
-    else {
-        lua_rawgetp(L, -1, TITAN_MT_STATICS);
-        lua_getmetatable(L, -1);
-        lua_getfield(L, -1, "__index");
-    }
+    lua_rawgetp(L, -1, method ? TITAN_MT_MEMBERMAP : TITAN_MT_STATICS);
     titan_value_push(L, &module->uv[closure].uv);
     lua_setfield(L, -2, name);
     lua_settop(L, top);

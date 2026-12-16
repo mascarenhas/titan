@@ -130,7 +130,9 @@ local function capacities(ir: tir.Func): {tir.Home: integer}
     when invoke(op) then
       case op
       when pack(home, fixed, rest) then grow(home, rest and 200 or #fixed)
-      when indirect(_, _, _, _, _, output) then prepare(output)
+      when indirect(_, _, _, _, input, output, raw_tail) then
+        prepare(output)
+        if input and raw_tail then grow(input, 200) end
       when native_call(symbol) then
         if symbol.erased.flex then
           const code = body.instructions

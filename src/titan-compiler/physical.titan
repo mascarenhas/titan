@@ -864,10 +864,10 @@ local function Graph:invoke(op: tir.Op, normal: tir.ExitEdge, segment: Segment, 
   when flex_push(home, input, plan) then
     return tir.Op.flex_push(self.storage[home], self:pass(input, instructions), self:projected(plan))
   when flex_append(home, rest) then return tir.Op.flex_append(self.storage[home], self:suffix(rest))
-  when indirect(callee, signature, inputs, request, input, output) then
+  when indirect(callee, signature, inputs, request, input, output, raw_tail) then
     const erased = types.erase_signature(signature, self.scheme, self.member_scheme)
     return tir.Op.indirect(self.defs[callee], erased, self:transfer(inputs, instructions), request,
-                           input and self.storage[input], self:budget(output))
+                           input and self.storage[input], self:budget(output), self:suffix(raw_tail))
   when direct(symbol, receiver, arguments, application, input, output) then
     const values: {tir.Def} = {}
     for i = 1, #arguments do
@@ -1226,12 +1226,13 @@ local function visit_op_homes(op: tir.Op, frame: tir.InlineFrame?,
   when tail_results(flex) then
     visit(flex.home, frame)
     if flex.inherit then visit(flex.inherit, frame) end
-  when indirect(_, _, _, _, input, output) then
+  when indirect(_, _, _, _, input, output, raw_tail) then
     if input then visit(input, frame) end
     if output then
       visit(output.home, frame)
       if output.inherit then visit(output.inherit, frame) end
     end
+    if raw_tail then visit_run_source(raw_tail.run.source, frame, visit) end
   when save_exit(_, action) then visit_action_homes(action, frame, visit)
   end
 end
@@ -1432,6 +1433,202 @@ local function seal_pending(pending: const {Pending}, homes: {tir.Home},
     end
   end
   for i = #homes, keep_n + 1, -1 do homes[i] = nil end
+  -- Phase 1b: Backward liveness over tail_backing homes with tail_roots so
+  -- consumed open flexible suffixes and variadic argument packs release GC
+  -- roots immediately instead of retaining them until function exit.
+  const tail_roots_of: {tir.Home: tir.Home} = {}
+  const tail_order: {tir.Home} = {}
+  for i = 1, #homes do
+    const home = homes[i]
+    case home.kind
+    when tail_backing(roots) then
+      if roots then
+        tail_roots_of[home] = roots
+        tail_order[#tail_order + 1] = home
+      end
+    end
+  end
+  if #tail_order > 0 then
+    const visit_tsrc = function(origin: tir.RunSource, mark: function(tir.Home))
+      case origin
+      when dots(h) then if h and tail_roots_of[h] then mark(h) end
+      when buffer(h) then if tail_roots_of[h] then mark(h) end
+      end
+    end
+    const t_live_in: {{tir.Home: boolean}}, t_live_out: {{tir.Home: boolean}} = {}, {}
+    const t_term_use: {{tir.Home: boolean}}, t_term_def: {{tir.Home: boolean}}, t_term_kill: {{tir.Home: boolean}} = {}, {}, {}
+    for i = 1, n do
+      t_live_in[i], t_live_out[i] = {}, {}
+      const tu: {tir.Home: boolean}, td: {tir.Home: boolean}, tk: {tir.Home: boolean} = {}, {}, {}
+      const add_u = function(h: tir.Home) tu[h] = true end
+      const code = per_block_code[i]
+      for k = 1, #code do
+        case code[k].op
+        when tail_params(h) then if tail_roots_of[h] then tu[h] = true end
+        when tail_results(flex) then
+          if tail_roots_of[flex.home] then td[flex.home], tk[flex.home] = true, true end
+        end
+      end
+      case pending[i].term
+      when invoke(op) then
+        case op
+        when pack(h, _, rest) then
+          if rest then visit_tsrc(rest.run.source, add_u) end
+          if tail_roots_of[h] then td[h], tk[h] = true, true end
+        when collect(_, _, rest) then
+          if rest then visit_tsrc(rest.run.source, add_u) end
+        when flex_push(h) then
+          if tail_roots_of[h] then tu[h], td[h] = true, true end
+        when flex_append(h, rest) then
+          if rest then visit_tsrc(rest.run.source, add_u) end
+          if tail_roots_of[h] then tu[h], td[h] = true, true end
+        when run_read(run) then visit_tsrc(run.source, add_u)
+        when indirect(_, _, _, _, input, output, raw_tail) then
+          if input and tail_roots_of[input] then tu[input] = true end
+          if raw_tail then visit_tsrc(raw_tail.run.source, add_u) end
+          if output then
+            if output.inherit and tail_roots_of[output.inherit] then tu[output.inherit] = true end
+            if tail_roots_of[output.home] then td[output.home], tk[output.home] = true, true end
+          end
+        end
+      when dispatch(_, arms) then
+        for j = 1, #arms do
+          case arms[j].action
+          when return_saved(_, flex) then if flex and tail_roots_of[flex] then tu[flex] = true end
+          end
+        end
+      when adopt(_, _, captures) then
+        for j = 1, #captures do if tail_roots_of[captures[j]] then tu[captures[j]] = true end end
+      end
+      t_term_use[i], t_term_def[i], t_term_kill[i] = tu, td, tk
+    end
+    const step_back_tail = function(op: tir.Op, cur: {tir.Home: boolean})
+      const add_u = function(h: tir.Home) cur[h] = true end
+      case op
+      when flex_begin(h) then cur[h] = nil
+      when tail_results(flex) then
+        cur[flex.home] = nil
+        if flex.inherit and tail_roots_of[flex.inherit] then cur[flex.inherit] = true end
+      when dots_count(h) then if h and tail_roots_of[h] then cur[h] = true end
+      when run_range(origin) then visit_tsrc(origin, add_u)
+      when run_read(run) then visit_tsrc(run.source, add_u)
+      when flex_finish(h) then if tail_roots_of[h] then cur[h] = true end
+      when tail_params(h) then if tail_roots_of[h] then cur[h] = true end
+      when save_exit(_, action) then
+        case action
+        when return_saved(_, flex) then if flex and tail_roots_of[flex] then cur[flex] = true end
+        end
+      when root_clear(roots) then
+        for j = 1, #tail_order do
+          if tail_roots_of[tail_order[j]] == roots then cur[tail_order[j]] = nil end
+        end
+      end
+    end
+    local t_changed = true
+    while t_changed do
+      t_changed = false
+      for i = n, 1, -1 do
+        const out_set, in_set = t_live_out[i], t_live_in[i]
+        const edges = succs[i]
+        for j = 1, #edges do
+          for h in iteration.pairs(t_live_in[edges[j]]) do out_set[h] = true end
+        end
+        const cur: {tir.Home: boolean} = {}
+        for h in iteration.pairs(out_set) do cur[h] = true end
+        for h in iteration.pairs(t_term_kill[i]) do cur[h] = nil end
+        for h in iteration.pairs(t_term_use[i]) do cur[h] = true end
+        const code = per_block_code[i]
+        for k = #code, 1, -1 do step_back_tail(code[k].op, cur) end
+        for h in iteration.pairs(cur) do
+          if not in_set[h] then in_set[h], t_changed = true, true end
+        end
+      end
+    end
+    for i = 1, n do
+      const p = pending[i]
+      const code = per_block_code[i]
+      const live: {tir.Home: boolean} = {}
+      for h in iteration.pairs(t_live_out[i]) do live[h] = true end
+      for h in iteration.pairs(t_term_kill[i]) do live[h] = nil end
+      for h in iteration.pairs(t_term_use[i]) do live[h] = true end
+      local is_ret = false
+      case p.term when ret() then is_ret = true end
+      const after: {integer: {tir.Home}} = {}
+      local has_after = false
+      for k = #code, 1, -1 do
+        const op = code[k].op
+        const dead: {tir.Home} = {}
+        const record_use = function(h: tir.Home)
+          if not live[h] then
+            live[h] = true
+            dead[#dead + 1] = tail_roots_of[h]
+          end
+        end
+        case op
+        when flex_begin(h) then live[h] = nil
+        when tail_results(flex) then
+          live[flex.home] = nil
+          if flex.inherit and tail_roots_of[flex.inherit] then record_use(flex.inherit) end
+        when dots_count(h) then if h and tail_roots_of[h] then record_use(h) end
+        when run_range(origin) then visit_tsrc(origin, record_use)
+        when run_read(run) then visit_tsrc(run.source, record_use)
+        when flex_finish(h) then
+          if tail_roots_of[h] then
+            if is_ret then live[h] = true else record_use(h) end
+          end
+        when tail_params(h) then if tail_roots_of[h] then live[h] = true end
+        when save_exit(_, action) then
+          case action
+          when return_saved(_, flex) then if flex and tail_roots_of[flex] then live[flex] = true end
+          end
+        when root_clear(roots) then
+          for j = 1, #tail_order do
+            if tail_roots_of[tail_order[j]] == roots then live[tail_order[j]] = nil end
+          end
+        end
+        if #dead > 0 then after[k], has_after = dead, true end
+      end
+      const entry_clears: {tir.Home} = {}
+      if not is_escape_sink(p.term) then
+        const p_preds = preds[i]
+        const in_set = t_live_in[i]
+        const need: {tir.Home: boolean} = {}
+        for j = 1, #p_preds do
+          const pr = p_preds[j]
+          for h in iteration.pairs(t_live_out[pr]) do if not in_set[h] then need[h] = true end end
+          for h in iteration.pairs(t_term_use[pr]) do if not in_set[h] then need[h] = true end end
+          for h in iteration.pairs(t_term_def[pr]) do if not in_set[h] then need[h] = true end end
+        end
+        for j = 1, #tail_order do
+          if need[tail_order[j]] then entry_clears[#entry_clears + 1] = tail_roots_of[tail_order[j]] end
+        end
+      end
+      if #entry_clears > 0 or has_after then
+        const cut = per_block_clear_after[i]
+        const merged: {tir.Inst} = {}
+        for k = 1, cut do
+          merged[#merged + 1] = code[k]
+          const clears? = after[k]
+          if clears then
+            for j = 1, #clears do merged[#merged + 1] = tir.Inst({}, tir.Op.root_clear(clears[j]), code[k].span) end
+          end
+        end
+        const new_cut = #merged
+        for j = 1, #entry_clears do
+          merged[#merged + 1] = tir.Inst({}, tir.Op.root_clear(entry_clears[j]), p.block.span)
+        end
+        for k = cut + 1, #code do
+          merged[#merged + 1] = code[k]
+          const clears? = after[k]
+          if clears then
+            for j = 1, #clears do merged[#merged + 1] = tir.Inst({}, tir.Op.root_clear(clears[j]), code[k].span) end
+          end
+        end
+        per_block_code[i] = merged
+        per_block_clear_after[i] = new_cut
+      end
+    end
+  end
   if not has_inlines then
     for i = 1, n do
       const p = pending[i]
@@ -1557,7 +1754,6 @@ local function seal_pending(pending: const {Pending}, homes: {tir.Home},
       case home.kind
       when root_slot() then clearable = true
       when cell() then clearable = true
-      when tail_roots() then clearable = true
       end
       if clearable then
         local list? = frame_roots[owner]

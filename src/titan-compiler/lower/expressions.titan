@@ -49,7 +49,8 @@ end
 local function Builder:project(actuals: const {checker.Actual}, slots: const {checker.Slot}, span: source.Span,
                                 varargs: checker.Varargs?, element: types.Type?,
                                 construction: checker.Construction?,
-                                preset: tir.Home?): (const {tir.Def}, tir.Home?)
+                                preset: tir.Home?,
+                                defer_dots: boolean?): (const {tir.Def}, tir.Home?, tir.Append?)
   const values: {tir.Def} = {}
   local projected: (const {tir.Def})?, rest: tir.Append?
   local cursor: tir.Def?
@@ -67,17 +68,25 @@ local function Builder:project(actuals: const {checker.Actual}, slots: const {ch
     end
   end
   const args = self:select_slots(slots, values, projected, span)
-  if not varargs then return args, nil end
+  if not varargs then return args, nil, nil end
   const scalars = self:select_slots(varargs.fixed, values, projected, span)
   const storage = preset or self:backing(element, rest and 200 or #scalars, span)
   self:touch_backing(storage)
+  if defer_dots and rest then
+    case rest.run.source
+    when dots() then
+      self:emit(tir.Op.pack(storage, scalars, nil), {}, span)
+      return args, storage, rest
+    end
+  end
   self:emit(tir.Op.pack(storage, scalars, rest), {}, span)
-  return args, storage
+  return args, storage, nil
 end
 
 local function Builder:arguments(plan: checker.CallPlan, span: source.Span,
-                                  element: types.Type?, preset: tir.Home?): (const {tir.Def}, tir.Home?)
-  return self:project(plan.actuals, plan.slots, span, plan.varargs, element, nil, preset)
+                                  element: types.Type?, preset: tir.Home?,
+                                  defer_dots: boolean?): (const {tir.Def}, tir.Home?, tir.Append?)
+  return self:project(plan.actuals, plan.slots, span, plan.varargs, element, nil, preset, defer_dots)
 end
 
 local function Builder:map_literal(ty: types.Type, entries: const {checker.MapEntry}, span: source.Span): tir.Def
@@ -112,8 +121,8 @@ local function Builder:call_operation(plan: checker.CallPlan, span: source.Span,
     return tir.Op.direct(symbol, receiver, args, plan.application, input, output)
   when indirect(expr, signature) then
     const callee = self:expression(expr)
-    const args, input? = self:arguments(plan, span, signature.vararg)
-    return tir.Op.indirect(callee, signature, args, plan.results.lua_request, input, output)
+    const args, input?, raw_tail? = self:arguments(plan, span, signature.vararg, nil, true)
+    return tir.Op.indirect(callee, signature, args, plan.results.lua_request, input, output, raw_tail)
   when foreign(adapter, expr) then
     local pointer: tir.Def?
     if expr then pointer = self:expression(expr) end

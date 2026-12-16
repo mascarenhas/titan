@@ -40,7 +40,7 @@ end
 
 local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: const {tir.Def}, outputs: const {tir.Def},
                               wanted: integer, input_tail: tir.Home?, output_tail: tir.Flex?,
-                              span: source.Span): integer
+                              raw_tail: tir.Append?, span: source.Span): integer
   const image, state, boxed = self.image, self.state, self.values[callee]
   const shape = image:call_type(sig)
   const mode = image:helper(abi.Helper.callable_mode(), {state, boxed, shape.key})
@@ -61,7 +61,19 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
   const native = image:pointer(closure, image:upvalue(2) + data)
   const args = {state, module, closure}
   for i = 1, #inputs do args[#args + 1] = self.values[inputs[i]] end
-  if input_tail then args[#args + 1], args[#args + 2] = self:local_address(input_tail), image:int(0) end
+  if input_tail then
+    const desc = self:local_address(input_tail)
+    if raw_tail then
+      const suffix = raw_tail
+      const used = image:tail_count(desc)
+      const n = self:extent(self.values[suffix.run.count], suffix.plan.first, used, image:int(-1), 0, span)
+      image:each_index(self.fn, n, function(i: integer)
+        self:write_tail(input_tail, image:binary(add, used, i), self:append_value(suffix, i, span))
+      end)
+      image:set_count(desc, image:binary(add, used, n))
+    end
+    args[#args + 1], args[#args + 2] = desc, image:int(0)
+  end
   const first = witness.result == void and 1 or 2
   for i = first, #slots do args[#args + 1] = slots[i] end
   if output_tail then args[#args + 1], args[#args + 2] = output, want end
@@ -89,6 +101,17 @@ local function Flow:indirect(callee: tir.Def, sig: types.Signature, inputs: cons
       image:box(state,image:index(start,i,tag.size),element,image:tail_load(desc,element,i))
     end)
     nargs = image:binary(add,nargs,image:cast(trunc,count,i32))
+    if raw_tail then
+      const suffix = raw_tail
+      const raw_n = self:extent(self.values[suffix.run.count], suffix.plan.first, count, image:int(-1), 0, span)
+      const raw_start = image:index(start, count, tag.size)
+      image:each_index(self.fn, raw_n, function(i: integer)
+        const pos = image:binary(add, i, image:integer(suffix.plan.first - 1))
+        const val = self:read_selected(suffix.run, pos, suffix.run.element, span)
+        image:box(state, image:index(raw_start, i, tag.size), suffix.run.element, val)
+      end)
+      nargs = image:binary(add, nargs, image:cast(trunc, raw_n, i32))
+    end
   end
   const base = image:helper(abi.Helper.lua_call(), {state, boxed, snapshots, nargs, image:int(wanted), mode})
   local count = 0

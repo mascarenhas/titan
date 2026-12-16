@@ -360,8 +360,8 @@ local function Flow:operation(inst: tir.Inst): integer
     image:helper(abi.Helper.bind_method(),
                  {self.state, module, values[receiver], image:c_string(bound_restore_name(method)), result})
     return result
-  when indirect(callee, signature, args, request, input, output) then
-    return self:indirect(callee, signature, args, inst.outputs, request, input, output, inst.span)
+  when indirect(callee, signature, args, request, input, output, raw_tail) then
+    return self:indirect(callee, signature, args, inst.outputs, request, input, output, raw_tail, inst.span)
   when dots_count(home) then return self:dots_count(home)
   when run_range(origin, _, first, last) then return self:run_range(origin,first,last,inst.outputs,inst.span)
   when run_read(run, index, fill) then return self:run_read(run,index,fill,inst.outputs[1].ty,inst.span)

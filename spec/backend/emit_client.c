@@ -398,7 +398,7 @@ static int consume(lua_State *L) {
         "f.ignore(function(n) assert(n==7) end); assert(f.first(function(n) return n+3, {} end)==10)\n"
         "local notes=f.Cell('',0); assert(f.keep(notes,'item')=='item' and notes.text=='erased')\n"
         "assert(f.Offset(3):add(9)==13 and f.Offset.new(10):add(1)==12 and f.Offset.fixed():add(0)==42)\n"
-        "assert(not pcall(function() f.Token.lit='bad' end) and not pcall(function() lit.score=false end))\n"
+        "assert(not pcall(function() f.Token='bad' end) and not pcall(function() lit.score=false end))\n"
         "assert(not pcall(function() return label.text end) and not pcall(function() return f.Offset(1).delta end))\n"
         "assert(not pcall(lit.score, f.Other.lit(21), 7) and not pcall(f.Offset(1).add, lit, 1))\n"
         "collectgarbage('collect'); assert(label:score(11)==48)\n"
@@ -447,6 +447,22 @@ static int consume(lua_State *L) {
         "assert(mtb:find('in fixture.ZRecMarker:fail_trace', 1, true), mtb)\n"
 #endif
         "assert(type(ltb) == 'string' and type(mtb) == 'string') end\n"
+        "do local ctb, itb = f.trace_adapters()\n"
+#ifndef TITAN_TARGET_BROWSER
+        "assert(ctb:find('[callable adapter ', 1, true) and ctb:find('at fixture.titan:', 1, true), ctb)\n"
+        "assert(itb:find('in fixture.ZAdapterIface:adapt [adapter for fixture.ZAdapterBox:adapt]', 1, true), itb)\n"
+#endif
+        "assert(type(ctb) == 'string' and type(itb) == 'string') end\n"
+        "do local saved = f.ZRecMarker.new\n"
+        "f.ZRecMarker.new = function(v) return saved(v + 5) end\n"
+        "assert(f.ZRecMarker(10).value == 15)\n"
+        "f.ZRecMarker.new = saved\n"
+        "assert(f.ZRecMarker(10).value == 10) end\n"
+        "assert(not pcall(f.var_direct, 1, 'x', 3.5) and f.var_erased(1, 'x', 3.5) == 3)\n"
+        "do local weak = setmetatable({}, {__mode='v'})\n"
+        "assert(f.open_suffix_gc_probe(function(k) local t = {k}; weak[k] = t; return t end,\n"
+        "    function() collectgarbage('collect'); collectgarbage('collect')\n"
+        "    return weak.middle == nil and weak.last == nil end)) end\n"
         "do local weak = setmetatable({}, {__mode='v'})\n"
         "local kept = f.immediate_gc_probe(function(c) weak.temp = c end,\n"
         "    function() collectgarbage('collect'); collectgarbage('collect'); assert(weak.temp == nil) end)\n"
@@ -471,16 +487,18 @@ static int consume(lua_State *L) {
     }
     lua_getfield(L, LUA_REGISTRYINDEX, TITAN_NAMES_KEY);
     CHECK(lua_istable(L, -1));
-    int saw_method = 0, saw_lambda = 0;
+    int saw_method = 0, saw_lambda = 0, saw_call_adapter = 0, saw_iface_adapter = 0;
     lua_pushnil(L);
     while (lua_next(L, -2) != 0) {
         const char *val = lua_tostring(L, -1);
         if (val && strcmp(val, "fixture.ZRecMarker:fail_trace") == 0) saw_method = 1;
         if (val && strncmp(val, "anonymous function at fixture.titan:", 36) == 0) saw_lambda = 1;
+        if (val && strncmp(val, "[callable adapter ", 18) == 0 && strstr(val, "at fixture.titan:")) saw_call_adapter = 1;
+        if (val && strcmp(val, "fixture.ZAdapterIface:adapt [adapter for fixture.ZAdapterBox:adapt]") == 0) saw_iface_adapter = 1;
         lua_pop(L, 1);
     }
     lua_pop(L, 1);
-    CHECK(saw_method && saw_lambda);
+    CHECK(saw_method && saw_lambda && saw_call_adapter && saw_iface_adapter);
     lua_getglobal(L, "require");
     lua_pushliteral(L, "fixture");
     lua_call(L, 1, 1);

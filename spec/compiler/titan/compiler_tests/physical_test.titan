@@ -675,3 +675,64 @@ function test_dispatch_soundness_rejects_duplicate_arm_union_and_post_save_clear
   expect_verify_error(run_b2(true, false), "UninitializedHome")
   expect_verify_error(run_b2(true, true), "UninitializedHome")
 end
+
+function test_indirect_raw_tail_and_dead_tail_roots(_: test.Context)
+  const source_text = [[
+function h(...: value): integer
+  return #...
+end
+function direct(...: value): integer
+  const g: function (...: value): integer = h
+  const gi: function (...: integer): integer = g
+  return gi(...)
+end
+function erased(...: value): integer
+  const g: function (...: value): integer = h
+  const v: value = g
+  const gi: function (...: integer): integer = v
+  return gi(...)
+end
+function consume(first: value, ...: value): integer
+  return 1 + #...
+end
+function release_open(make: function (string): value, check: function (): boolean): boolean
+  const count = consume((function (): (...: value)
+    return make("prefix"), make("middle"), make("last")
+  end)())
+  return count == 3 and check()
+end
+]]
+  const ir = ok(physical.lower(semantic(source_text), active)).ir
+  local saw_direct_raw, saw_erased_raw, cleared_tails = false, false, 0
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    const tail_cleared: {tir.Home: boolean} = {}
+    for j = 1, #fn.blocks do
+      const body = fn.blocks[j]:body()
+      case body.terminator
+      when invoke(op) then
+        case op
+        when indirect(_, _, _, _, _, _, raw_tail) then
+          if raw_tail then
+            if fn.symbol.name == "direct" then saw_direct_raw = true
+            elseif fn.symbol.name == "erased" then saw_erased_raw = true end
+          end
+        end
+      end
+      if fn.symbol.name == "release_open" then
+        for k = 1, #body.instructions do
+          case body.instructions[k].op
+          when root_clear(home) then
+            case home.kind when tail_roots() then tail_cleared[home] = true end
+          end
+        end
+      end
+    end
+    if fn.symbol.name == "release_open" then
+      for j = 1, #fn.homes do
+        if tail_cleared[fn.homes[j]] then cleared_tails = cleared_tails + 1 end
+      end
+    end
+  end
+  test.assert(saw_direct_raw and saw_erased_raw and cleared_tails >= 2)
+end

@@ -232,6 +232,25 @@ local function Image:initialize(init: Function, resolver: Function, view: intege
                 {state, self:c_string(item.symbol), self:c_string(item.display),
                  self:none(), self:none()})
   end
+  for i = 1, #self.relays do
+    const relay = self.relays[i]
+    self:helper(abi.Helper.trace_function(),
+                {state, self:c_string(relay.native.name), self:c_string(relay.display),
+                 self:none(), self:address(relay.strict)})
+  end
+  for i = 1, #self.pairs do
+    const pair = self.pairs[i]
+    for j = 1, #pair.witness.methods do
+      const fn? = pair.adapters[j]
+      if fn then
+        const mapping = pair.witness.methods[j]
+        const display = record_name(pair.target.owner) .. ":" .. mapping.target.name ..
+                        " [adapter for " .. record_name(pair.concrete) .. ":" .. mapping.source.name .. "]"
+        self:helper(abi.Helper.trace_function(),
+                    {state, self:c_string(fn.name), self:c_string(display), self:none(), self:none()})
+      end
+    end
+  end
   if #closures > 0 then
     self:external("luaL_checkstack", void, {ptr, i32, ptr}, {state, self:int(1), self:c_string("installing Titan closures")})
     for i = 1, #closures do
@@ -420,7 +439,9 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
     end
   end
   self:emit_interfaces(payload)
-  self:emit_witnesses()
+  local fallback: source.Span?
+  if #ir.functions > 0 then fallback = ir.functions[1].entry.span end
+  self:emit_witnesses(fallback)
   const table = self:array(members as const {integer}, prefix .. "members")
   const init = self:declare(prefix .. "init", public, ptr, {ptr}, uwtable)
   const resolver = self:declare(prefix .. "symbols", public, ptr, {ptr})

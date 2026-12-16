@@ -244,9 +244,10 @@ local function tail_use(slots: Slots, op: tir.Op, span: source.Span)
   when direct(_, _, _, _, input, output) then
     tail_ready(slots, input, span)
     if output then tail_ready(slots, output.inherit, span) end
-  when indirect(_, _, _, _, input, output) then
+  when indirect(_, _, _, _, input, output, raw_tail) then
     tail_ready(slots, input, span)
     if output then tail_ready(slots, output.inherit, span) end
+    if raw_tail then tail_run(slots, raw_tail.run, span) end
   when dots_count(input) then tail_ready(slots, input, span)
   when run_range(source) then tail_source(slots, source, span)
   when run_read(run) then tail_run(slots, run, span)

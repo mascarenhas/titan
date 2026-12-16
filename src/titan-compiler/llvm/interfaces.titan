@@ -155,7 +155,8 @@ local function Image:plan_witnesses(ir: tir.TirModule)
       if mapping.direct and mapping.source.erased:same(mapping.target.erased) then
         methods[j] = self:address(self.declarations[body_name(mapping.source)])
       else
-        const fn = self:native(stem .. ".method." .. j, abi.signature(mapping.target, self.spec), internal)
+        const sym = mangle(self.name) .. "_pair_" .. i .. "_method_" .. j
+        const fn = self:native(sym, abi.signature(mapping.target, self.spec), internal)
         methods[j], adapters[j] = self:address(fn), fn
       end
     end
@@ -266,15 +267,21 @@ local function Image:factory(pair: Pair)
   self:ret()
 end
 
-local function Image:emit_witnesses()
+local function Image:emit_witnesses(fallback: source.Span?)
   for i = 1, #self.pairs do
     const pair = self.pairs[i]
     self:factory(pair)
     for j = 1, #pair.witness.methods do
       const fn? = pair.adapters[j]
       if fn then
+        const mapping = pair.witness.methods[j]
         const entry? = pair.target.entries[j]
-        self:method_adapter(fn, pair.witness.methods[j], pair.site or (entry and entry.span))
+        const site? = pair.site or (entry and entry.span) or fallback
+        const display = record_name(pair.target.owner) .. ":" .. mapping.target.name ..
+                        " [adapter for " .. record_name(pair.concrete) .. ":" .. mapping.source.name .. "]"
+        local scope: integer?
+        if site then scope = self:subprogram(fn, site, display) end
+        self:method_adapter(fn, mapping, site, scope)
       end
     end
   end

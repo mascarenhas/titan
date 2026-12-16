@@ -4,6 +4,7 @@
 local record Relay
   const plan: types.CallableAdapter
   const span: source.Span
+  const display: string
   const native: Function
   const scope: integer
   const strict: Function
@@ -17,13 +18,17 @@ local function Image:adjust_callable(state: integer, module: integer, input: int
   if not relay then
     if not span then raise Failure("LLVMAdapter", "missing callable adjustment site") end
     const name = mangle(self.name) .. "_adjust_" .. (#self.relays + 1)
+    const line, col = span:line_column()
+    const display = "[callable adapter " .. types.Type.callable(plan.source):display() .. " -> " ..
+                    types.Type.callable(plan.target):display() .. " at " ..
+                    span.file.display_path .. ":" .. line .. ":" .. col .. "]"
     const shape = abi.callable_signature(plan.target, nil, self.spec)
     const native = self:native(name, shape, internal)
-    const scope = self:subprogram(native, span, name)
+    const scope = self:subprogram(native, span, display)
     const strict = self:declare(name .. "_titanentry_strict", internal, i32, {ptr}, uwtable | noinline | nomerge)
     const restore = self:declare(name .. "_restore", internal, void, {ptr, ptr, i32}, uwtable)
     const key = self:call_type(plan.target).key
-    relay = Relay(plan, span, native, scope, strict, restore, key)
+    relay = Relay(plan, span, display, native, scope, strict, restore, key)
     self.adjustments[plan], self.relays[#self.relays + 1] = relay, relay
   end
   const result = self:snapshot()
