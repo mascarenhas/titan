@@ -10,9 +10,12 @@ end
 local function Graph:backing(home: tir.Home, element: types.Type, capacity: integer, span: source.Span)
   self:home(home, false)
   if not home.ty:same(element) then raise problem(span, "TailElement", "descriptor element type mismatch") end
-  case element:required()
+  const base = element:required()
+  case base
   when nil_type() then raise problem(span, "TailElement", "nil is not a descriptor family")
-  when foreign() then raise problem(span, "TailElement", "no foreign descriptor family")
+  when foreign(ct) then
+    -- Only native numeric Options have presence/payload descriptor slots.
+    if element == base or not numeric(ct) then raise problem(span, "TailElement", "no foreign descriptor family") end
   end
   case home.kind
   when tail_backing(roots) then

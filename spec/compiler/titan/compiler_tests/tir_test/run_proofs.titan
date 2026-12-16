@@ -42,9 +42,9 @@ function test_return_capacity_is_not_a_gc_root(_: test.Context)
   else raise "flexible backing lost its independent root range" end
 end
 
-local function packed_native(bad: boolean): diagnostic.Result<|verifier.VerifiedModule|>
-  const span = location()
-  const spec, fn = destination(), counted_symbol(int, {value_type, int}, int)
+local function packed_native(bad: boolean, element: types.Type?): diagnostic.Result<|verifier.VerifiedModule|>
+  const span, tail = location(), element or int
+  const spec, fn = destination(), counted_symbol(tail, {value_type, int}, tail)
   const entry, prepared, done = tir.Block(span), tir.Block(span), tir.Block(span)
   const failure, abandon = tir.Block(span), tir.Block(span)
   const params = hidden(span)
@@ -52,9 +52,9 @@ local function packed_native(bad: boolean): diagnostic.Result<|verifier.Verified
   const p = function(): tir.Def return tir.Def(pointer, abi.Rep.pointer(), span) end
   const n = function(): tir.Def return tir.Def(int, abi.Rep.i32(), span) end
   params[4], params[5], params[6], params[7], params[8], params[9] = p(), n(), p(), p(), p(), n()
-  const input = tir.Home(int, tir.HomeKind.tail_backing(), span)
-  const output = tir.Home(int, tir.HomeKind.tail_backing(), span)
-  const previous = tir.Home(int, tir.HomeKind.tail_backing(), span)
+  const input = tir.Home(tail, tir.HomeKind.tail_backing(), span)
+  const output = tir.Home(tail, tir.HomeKind.tail_backing(), span)
+  const previous = tir.Home(tail, tir.HomeKind.tail_backing(), span)
   const flex = tir.Flex(output, 0)
   const err = function(): tir.ExitEdge
     return result_edge(failure, {tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)})
@@ -94,6 +94,21 @@ function test_physical_tail_descriptor_order(_: test.Context)
     test.assert(#args == 9 and sig.parameters[5]:same(abi.Rep.i32()) and sig.parameters[9]:same(abi.Rep.i32()))
     test.assert(#returned(continuation) == 2)
   else raise "missing ABI 3 typed native tail transfer" end
+end
+
+function test_native_option_descriptors_require_numeric_payloads(_: test.Context)
+  const wide = cmodel.CType.integer(5, 64, false)
+  const numeric = types.Type.foreign(wide)
+  const fn = ok(packed_native(false, numeric:optional())).ir.functions[1]
+  test.assert(fn.homes[1].ty:same(numeric:optional()) and fn.homes[2].ty:same(fn.homes[1].ty))
+  case fn.homes[3].kind
+  when tail_backing(roots) then test.assert(roots == nil)
+  else raise "native option results lost their untraced backing" end
+  rejected(packed_native(false, numeric), "TailElement")
+  rejected(packed_native(false, types.Type.foreign(cmodel.CType.pointer(wide)):optional()), "TailElement")
+  const tag = cmodel.Origin(destination().abi_key .. "include:1", "sample.h", cmodel.Namespace.tag(), "file", "Sample")
+  const sample = cmodel.CType.tag(tag, cmodel.TagKind.c_struct(), true)
+  rejected(packed_native(false, types.Type.foreign(sample):optional()), "TailElement")
 end
 
 function test_inline_tail_and_presence_are_lexically_isolated(_: test.Context)
