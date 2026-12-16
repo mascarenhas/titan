@@ -31,6 +31,7 @@ TITAN_RUNTIME_FUNC void titan_lambda_new(lua_State *L, Udata *module, lua_CFunct
     const TitanStringConst *key, void *native, lua_CFunction strict, int count, const TValue *captures, ptrdiff_t root);
 TITAN_RUNTIME_FUNC void titan_lambda_project(lua_State *L, CClosure *fn, void *native,
     int count, const unsigned char *cells);
+TITAN_RUNTIME_FUNC int titan_lambda_arguments(lua_State *L, int first, int count);
 TITAN_RUNTIME_FUNC void titan_lambda_restore(lua_State *L, Udata *module, int first,
     lua_CFunction lua, const TitanStringConst *key, void *native, lua_CFunction strict, int count,
     const unsigned char *cells);
@@ -42,6 +43,10 @@ TITAN_RUNTIME_FUNC void titan_bind_raw_checked(lua_State *L, Udata *owner, const
 TITAN_RUNTIME_FUNC void *titan_raw_address(void **cell);
 TITAN_RUNTIME_FUNC void titan_c_conversion_error(lua_State *L, const char *file, int line, int column,
     const char *message);
+TITAN_RUNTIME_FUNC lua_Integer titan_float_to_integer(lua_State *L, lua_Number number,
+    const char *file, int line, int column);
+TITAN_RUNTIME_FUNC int titan_float_is_integer(lua_Number number);
+TITAN_RUNTIME_FUNC int titan_c_fits_double(const void *input);
 TITAN_RUNTIME_FUNC int titan_c_fits_float(double number);
 TITAN_RUNTIME_FUNC int titan_c_fits_int(double number, int bits, int is_signed);
 TITAN_RUNTIME_FUNC int titan_c_bool(double number);
@@ -78,6 +83,7 @@ TITAN_RUNTIME_FUNC void titan_value_map(lua_State *L, TValue *out, Table *value)
 TITAN_RUNTIME_FUNC void titan_value_userdata(lua_State *L, TValue *out, Udata *value);
 TITAN_RUNTIME_FUNC void titan_value_array(lua_State *L, TValue *out, Table *value);
 TITAN_RUNTIME_FUNC int titan_value_kind(const TValue *value);
+TITAN_RUNTIME_FUNC int titan_dynamic_scalar(const TValue *input, int expected, TValue *out);
 TITAN_RUNTIME_FUNC int titan_value_truth(const TValue *value);
 TITAN_RUNTIME_FUNC void titan_value_barrier(lua_State *L, Udata *object, const TValue *value);
 TITAN_RUNTIME_FUNC void titan_value_failure(lua_State *L, const TValue *value, const char *expected,

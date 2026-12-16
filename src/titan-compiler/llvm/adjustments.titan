@@ -43,16 +43,19 @@ local function Image:component(fn: Function, state: integer, module: integer, fr
     when array_check(q) then
       return self:check_array(fn, state, self:boxed(state, from, input), q, span, nil)
     when view() then return input
+    when from_foreign(target) then
+      return Numeric(self, fn, state, nil, false):from_c(c_type_of(from), input, target, span)
     when scalar(step) then
       case step
       when int_to_float() then return self:cast(sitofp, input, f64)
       when wrap() then return self:boxed(state, from, input)
       when test() then return self:external("titan_value_truth", i32, {ptr}, {self:boxed(state, from, input)})
       when present() then return self:checked(fn, state, module, from:required(), input, span)
-      when strict(ty) then return self:checked(fn, state, module, ty, input, span)
-      when dynamic(ty) then return self:checked(fn, state, module, ty, input, span)
+      when strict(ty) then return self:strict(fn, state, module, from, ty, input, span)
+      when dynamic(ty) then return self:dynamic(fn, state, module, ty, input, span)
+      when foreign(ct) then return Numeric(self, fn, state, nil, false):to_c(from, input, ct, span)
       when identity() then
-      else raise Failure("LLVMAdjustment", "unsupported scalar boundary") end
+      end
     else raise Failure("LLVMAdjustment", "unsupported component adjustment") end
   end
   if from:same(to) then return input end
@@ -245,16 +248,14 @@ local function Image:unwrap(module: integer, value: integer, from: types.Type, t
   return self:external("titan_interface_receiver", ptr, {ptr, ptr, ptr}, {value, source_mt, target_mt})
 end
 
-local function Flow:predicate(input: tir.Def, target: types.Type, plan: types.Adjustment): integer
-  const image, value = self.image, self.values[input]
-  case plan when wrapper() then return image:int(1) end
-  case target when value() then return image:int(1) end
-  const boxed = image:boxed(self.state, input.ty, value)
-  case plan when unwrap(concrete) then
-    const receiver = image:unwrap(self.values[self.owner], boxed, input.ty, concrete)
-    return image:cast(zext, image:binary(ne, receiver, image:none()), i32)
-  end
+local function Flow:boxed_predicate(boxed: integer, target: types.Type, dynamic: boolean): integer
+  const image = self.image
   case target
+  when value() then return image:int(1)
+  when option(base) then
+    const kind = image:external("titan_value_kind", i32, {ptr}, {boxed})
+    const missing = image:cast(zext, image:binary(eq, kind, image:int(1)), i32)
+    return image:binary(55, missing, self:boxed_predicate(boxed, base, dynamic))
   when array(q) then
     const array = image:external("titan_vector_backing", ptr, {ptr,ptr,i32}, {self.state,boxed,image:int(qualifier(q))})
     return image:cast(zext,image:binary(ne,array,image:none()),i32)
@@ -270,6 +271,56 @@ local function Flow:predicate(input: tir.Def, target: types.Type, plan: types.Ad
     end
     return image:external("titan_matches_nominal", i32, {ptr, ptr}, {boxed, expected})
   end
+  const numeric = lua_result_kind(target)
+  if dynamic and numeric ~= 0 then
+    return image:external("titan_dynamic_scalar", i32, {ptr, i32, ptr}, {boxed, image:int(numeric), image:none()})
+  end
   const kind = image:external("titan_value_kind", i32, {ptr}, {boxed})
   return image:cast(zext, image:binary(eq, kind, image:int(type_id(target))), i32)
+end
+
+-- Test the checked adjustment, not the target's storage tag. The operand
+-- was already evaluated; total conversions need not allocate their result.
+local function Flow:test_plan(from: types.Type, value: integer, target: types.Type, plan: types.Adjustment,
+                              span: source.Span): integer
+  const image = self.image
+  case plan
+  when unwrap(concrete) then
+    const receiver = image:unwrap(self.values[self.owner], image:boxed(self.state, from, value), from, concrete)
+    return image:cast(zext, image:binary(ne, receiver, image:none()), i32)
+  when optional(absent, _, inner) then
+    const base = from:required()
+    if base == from then return self:test_plan(from, value, target:required(), inner, span) end
+    const kind = image:external("titan_value_kind", i32, {ptr}, {value})
+    const present, done = image:block(self.fn), image:block(self.fn)
+    const result = image:storage(4, 4)
+    local allowed = true
+    case absent when require_present() then allowed = false end
+    image:store(result, image:int(flag(allowed)), 4)
+    image:branch(image:binary(eq, kind, image:int(1)), done, present)
+    image:position(present)
+    const ok = self:test_plan(base, image:unbox(base, value), target:required(), inner, span)
+    image:store(result, ok, 4)
+    image:jump(done)
+    image:position(done)
+    return image:load(result, i32, 4)
+  when array_check() then return self:boxed_predicate(image:boxed(self.state, from, value), target, false)
+  when from_foreign(to) then return self:numeric():from_c(c_type_of(from), value, to, span, true)
+  when scalar(step) then
+    case step
+    when dynamic() then return self:boxed_predicate(value, target, true)
+    when strict() then
+      case from when float() then return image:external("titan_float_is_integer", i32, {f64}, {value}) end
+      return self:boxed_predicate(value, target, false)
+    when present() then
+      const kind = image:external("titan_value_kind", i32, {ptr}, {value})
+      return image:cast(zext, image:binary(ne, kind, image:int(1)), i32)
+    when foreign(ct) then return self:numeric():to_c(from, value, ct, span, true)
+    end
+  end
+  return image:int(1)
+end
+
+local function Flow:predicate(input: tir.Def, target: types.Type, plan: types.Adjustment): integer
+  return self:test_plan(input.ty, self.values[input], target, plan, input.span)
 end

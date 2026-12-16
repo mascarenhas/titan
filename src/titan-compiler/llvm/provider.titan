@@ -36,8 +36,16 @@ local function Image:entry(ir: tir.Func, prefix: string, name: string): Entry
   local native: Function
   local captures: (const {tir.Capture})?
   case ir.role
-  when lambda(ordinal, environment) then
+  when lambda(ordinal, environment, outer, member) then
     captures = environment
+    if outer or member then
+      const erased: {tir.Capture} = {}
+      for i = 1, #environment do
+        const capture = environment[i]
+        erased[i] = tir.Capture(types.erase(capture.ty, outer, member), capture.boxed)
+      end
+      captures = erased as const {tir.Capture}
+    end
     stem = prefix .. "lambda_" .. ordinal
     native = self:native(stem .. "_titan", ir.signature, internal, #ir.regions > 0)
   else native = self:native(body_name(ir.symbol), ir.signature, nil, #ir.regions > 0) end

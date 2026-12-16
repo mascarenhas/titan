@@ -71,7 +71,9 @@ union Helper
   open_results()
   lambda_new()
   lambda_project()
+  lambda_arguments()
   lambda_restore()
+  float_to_integer()
   cell_new()
   project_bound()
   restore_bound()
@@ -196,7 +198,9 @@ function Helper:effects(): Effects
   when open_results() then return poll
   when lambda_new() then return installation
   when lambda_project() then return poll
+  when lambda_arguments() then return poll
   when lambda_restore() then return installation
+  when float_to_integer() then return poll
   when cell_new() then return installation
   when project_bound() then return poll
   when restore_bound() then return installation
@@ -276,7 +280,9 @@ function Helper:symbol(): string
   when open_results() then return "titan_open_results"
   when lambda_new() then return "titan_lambda_new"
   when lambda_project() then return "titan_lambda_project"
+  when lambda_arguments() then return "titan_lambda_arguments"
   when lambda_restore() then return "titan_lambda_restore"
+  when float_to_integer() then return "titan_float_to_integer"
   when cell_new() then return "titan_cell_new"
   when project_bound() then return "titan_transfer_project_bound"
   when restore_bound() then return "titan_transfer_restore_bound"
@@ -356,6 +362,8 @@ local const flex_want = Signature({pointer, i32}, i32)
 local const open_results = Signature({pointer, offset, i32, i32}, i64)
 local const lambda_new = Signature({pointer, collectable, pointer, pointer, pointer, pointer, i32, pointer, offset}, nil)
 local const lambda_project = Signature({pointer, collectable, pointer, i32, pointer}, nil)
+local const lambda_arguments = Signature({pointer, i32, i32}, i32)
+local const float_to_integer = Signature({pointer, f64, pointer, i32, i32}, i64)
 local const lambda_restore = Signature({pointer, collectable, i32, pointer, pointer, pointer, pointer, i32, pointer}, nil)
 local const cell_new = Signature({pointer, offset, pointer}, nil)
 local const project_bound = Signature({pointer, collectable, pointer, pointer, pointer, pointer, i32, pointer}, nil)
@@ -436,7 +444,9 @@ local function Helper:signature(target: targets.TargetSpec): Signature
   when open_results() then return open_results
   when lambda_new() then return lambda_new
   when lambda_project() then return lambda_project
+  when lambda_arguments() then return lambda_arguments
   when lambda_restore() then return lambda_restore
+  when float_to_integer() then return float_to_integer
   when cell_new() then return cell_new
   when project_bound() then return project_bound
   when restore_bound() then return restore_bound

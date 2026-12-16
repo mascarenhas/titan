@@ -11,13 +11,15 @@ local record Owned
 end
 
 local function primitive_array(item: cmodel.CType): string?
-  case item
+  const base, immutable, volatile = cmodel.normalized(item)
+  if immutable or volatile then return nil end
+  case base
   when c_bool() then return "bool"
   when plain_char() then return "char"
   when integer(rank) then if rank > 5 then return nil end
   when floating(kind) then case kind when long_double() then return nil end
   else return nil end
-  return strings.sub(types.Type.foreign(item):display(), 9)
+  return strings.sub(types.Type.foreign(base):display(), 9)
 end
 
 -- prefix = -1 marks an object without a count UV. An Array has a zero

@@ -2,6 +2,7 @@
 #define TITAN_FFI_VALUES_H
 #include "adapter.h"
 
+typedef unsigned char Byte;
 typedef int (*Identity)(int);
 typedef int (*ReadChar)(const char *);
 typedef Packed (*Repack)(Packed);

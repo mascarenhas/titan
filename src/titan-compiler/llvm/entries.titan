@@ -127,6 +127,7 @@ local function Wrapper:input(ty: types.Type, index: integer, module: integer): i
         return item
       end
     end
+    if not self.strict then return image:dynamic(self.fn, state, module, ty, value, self.span, self.scope) end
     return image:checked(self.fn, state, module, ty, value, self.span, self.scope)
   when array(q) then
     const input = image:copy(state, self:argument(index))

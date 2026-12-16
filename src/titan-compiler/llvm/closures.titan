@@ -183,8 +183,19 @@ local function Image:transfer_row(entry: Entry, resolver: Function, symbols: {Sy
                                            native, strict, self:int(slot), self:address(resolver)})
     symbols[#symbols + 1] = Symbol(bound_restore_name(entry.symbol), self:address(restore))
   elseif count > 0 then
-    self:helper(abi.Helper.lambda_restore(), {dest, module, self:parameter(restore, 2), lua, entry.key,
-                                            native, strict, self:int(count), cells})
+    const first = self:helper(abi.Helper.lambda_arguments(), {dest, self:parameter(restore, 2), self:int(count)})
+    const base = self:binary(add, self:external("lua_gettop", i32, {ptr}, {dest}), self:int(1))
+    const numeric = Numeric(self, restore, dest, nil, false)
+    const slot = self:snapshot()
+    for i = 1, count do
+      const ty = entry.captures[i].ty
+      const index = self:binary(add, first, self:int(i - 1))
+      self:external("titan_lua_argument", void, {ptr, i32, i32, ptr}, {dest, index, self:int(lua_result_kind(ty)), slot})
+      const value = numeric:capture_value(module, slot, ty, entry.span)
+      if value ~= slot then self:box_capture(dest, slot, ty, value) end
+      self:external("titan_value_push", void, {ptr, ptr}, {dest, slot})
+    end
+    self:helper(abi.Helper.lambda_restore(), {dest, module, base, lua, entry.key, native, strict, self:int(count), cells})
   else self:helper(abi.Helper.restore_empty(), {dest, module, lua, entry.key, native, strict}) end
   self:ret()
   return self:structure({native, strict, self:int(count), self:address(project),

@@ -83,21 +83,25 @@ void titan_lambda_project(lua_State *L, CClosure *fn, void *native, int count, c
     }
 }
 
-void titan_lambda_restore(lua_State *L, Udata *module, int first, lua_CFunction lua,
-        const TitanStringConst *key, void *native, lua_CFunction strict, int count, const unsigned char *cells) {
+int titan_lambda_arguments(lua_State *L, int first, int count) {
     first = lua_absindex(L, first);
     if (count < 1 || count > MAXUPVAL - 5 || first < 1 || first > lua_gettop(L) - count + 1)
         luaL_error(L, "invalid Titan closure captures");
-    luaL_checkstack(L, count + 1, "restoring captures");
-    ptrdiff_t base = savestack(L, L->top.p);
+    luaL_checkstack(L, count, "restoring captures");
+    return first;
+}
+
+/* The generated restore entry pushed count checked, normalized captures.
+ * Replace only those temporary roots, never the caller's packet values. */
+void titan_lambda_restore(lua_State *L, Udata *module, int first, lua_CFunction lua,
+        const TitanStringConst *key, void *native, lua_CFunction strict, int count, const unsigned char *cells) {
+    ptrdiff_t base = savestack(L, L->ci->func.p + first);
     for (int i = 0; i < count; ++i) {
-        TValue item = lua_totvalue(L, first + i);
         if (cells[i]) {
-            ptrdiff_t root = savestack(L, L->top.p);
-            setnilvalue(s2v(L->top.p));
-            L->top.p++;
-            cell_at(L, root, &item);
-        } else lua_pushtvalue(L, item);
+            StkId slot = restorestack(L, base) + i;
+            TValue item = *s2v(slot);
+            cell_at(L, savestack(L, slot), &item);
+        }
     }
     CClosure *fn = lambda_header(L, module, lua, key, native, strict, count);
     StkId start = restorestack(L, base);
@@ -125,6 +129,18 @@ void *titan_raw_address(void **cell) { return __atomic_load_n(cell, __ATOMIC_ACQ
 
 void titan_c_conversion_error(lua_State *L, const char *file, int line, int column, const char *message) {
     luaL_error(L, "%s:%d:%d: %s", file, line, column, message);
+}
+
+lua_Integer titan_float_to_integer(lua_State *L, lua_Number number, const char *file, int line, int column) {
+    lua_Integer n;
+    if (!luaV_flttointeger(number, &n, F2Ieq))
+        luaL_error(L, "%s:%d:%d: type error, number '%f' has no integer representation", file, line, column, number);
+    return n;
+}
+
+int titan_float_is_integer(lua_Number number) {
+    lua_Integer n;
+    return luaV_flttointeger(number, &n, F2Ieq);
 }
 
 int titan_c_fits_float(double number) {
@@ -176,12 +192,16 @@ void titan_c_to_long_double(void *result, double number) {
     memcpy(result, &value, sizeof(value));
 }
 
-double titan_c_from_long_double(lua_State *L, const void *input, const char *file, int line, int column) {
+int titan_c_fits_double(const void *input) {
     long double value;
     memcpy(&value, input, sizeof(value));
-    if (!isfinite(value) || value < -DBL_MAX || value > DBL_MAX)
+    return isfinite(value) && value >= -DBL_MAX && value <= DBL_MAX;
+}
+
+double titan_c_from_long_double(lua_State *L, const void *input, const char *file, int line, int column) {
+    if (!titan_c_fits_double(input))
         titan_c_conversion_error(L, file, line, column, "type error, numeric value is outside the range of float");
-    return (double)value;
+    return titan_c_long_double_cast(input);
 }
 
 ptrdiff_t titan_values_open(lua_State *L, int count) {
@@ -472,6 +492,13 @@ Table *titan_vector_new(lua_State *L, Udata *owner, int slot, lua_Integer capaci
 }
 
 Table *titan_vector_backing(lua_State *L, const TValue *boxed, int qualifier) {
+    /* Before the first Array, even interning the private registry key can
+     * allocate. Only an Array brand warrants probing the canonical pair. */
+    if (!ttisfulluserdata(boxed) || !uvalue(boxed)->metatable) return NULL;
+    TValue key, brand;
+    setpvalue(&key, TITAN_BRAND);
+    if (tagisempty(luaH_get(uvalue(boxed)->metatable, &key, &brand)) || !ttisinteger(&brand) ||
+        (ivalue(&brand) != TITAN_ARRAY && ivalue(&brand) != TITAN_CONST_ARRAY)) return NULL;
     Table *mutable_mt, *const_mt;
     titan_array_cached_metatables(L, &mutable_mt, &const_mt);
     if (qualifier == 0) return titan_array_try_backing(boxed, mutable_mt);
@@ -824,24 +851,29 @@ ptrdiff_t titan_lua_call(lua_State *L, const TValue *value, const TValue *inputs
     return base;
 }
 
-static void convert_lua_argument(lua_State *L, const TValue *input, int expected, int mode, TValue *out) {
-    if (mode == 0) {
-        if (expected == TITAN_TYPE_BOOLEAN || (expected == -(int)TITAN_TYPE_BOOLEAN && !ttisnil(input))) {
-            titan_value_boolean(out, !l_isfalse(input));
-            return;
-        }
-        if (expected == TITAN_TYPE_FLOAT && ttisinteger(input)) {
-            setfltvalue(out, (lua_Number)ivalue(input));
-            return;
-        }
-        if (expected == TITAN_TYPE_INTEGER && ttisfloat(input)) {
-            lua_Integer n;
-            if (luaV_tointegerns(input, &n, F2Ieq)) {
-                setivalue(out, n);
-                return;
-            }
+/* The same operation implements dynamic scalar tests (out == NULL), casts
+ * and genuine Lua boundaries. A miss leaves the original tag for diagnostics. */
+int titan_dynamic_scalar(const TValue *input, int expected, TValue *out) {
+    if (expected == TITAN_TYPE_BOOLEAN || (expected == -(int)TITAN_TYPE_BOOLEAN && !ttisnil(input))) {
+        if (out) titan_value_boolean(out, !l_isfalse(input));
+        return 1;
+    }
+    if (expected == TITAN_TYPE_FLOAT && ttisnumber(input)) {
+        if (out) setfltvalue(out, nvalue(input));
+        return 1;
+    }
+    if (expected == TITAN_TYPE_INTEGER) {
+        lua_Integer n;
+        if (luaV_tointegerns(input, &n, F2Ieq)) {
+            if (out) setivalue(out, n);
+            return 1;
         }
     }
+    return 0;
+}
+
+static void convert_lua_argument(lua_State *L, const TValue *input, int expected, int mode, TValue *out) {
+    if (mode == 0 && titan_dynamic_scalar(input, expected, out)) return;
     setobj(L, out, input);
 }
 

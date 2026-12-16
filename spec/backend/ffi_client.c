@@ -6,6 +6,8 @@
 #include "ffi_values.h"
 
 static lua_State *active;
+extern int luaopen_byte_reader(lua_State *L);
+extern void *byte_reader_symbols(const char *name);
 extern int luaopen_ffi_fixture(lua_State *L);
 extern void *ffi_fixture_symbols(const char *name);
 extern Udata *ffi_fixture_init(lua_State *L);
@@ -76,6 +78,7 @@ int check(void) {
     active = L;
     luaL_openlibs(L);
     titan_module_preload(L, "ffi_fixture", 11, luaopen_ffi_fixture, ffi_fixture_symbols);
+    titan_module_preload(L, "byte_reader", 11, luaopen_byte_reader, byte_reader_symbols);
     void *cell = NULL;
     if (try_bind(L, 0, &cell) == LUA_OK || cell) return 81;
     if (try_bind(L, 1, &cell) != LUA_OK || !cell || try_bind(L, 1, &cell) != LUA_OK) return 82;
@@ -86,6 +89,7 @@ int check(void) {
     if (try_bind(L, 1, &other) == LUA_OK || other != previous) return 84;
     int status = luaL_dostring(L,
         "local m = require('ffi_fixture')\n"
+        "assert(require('byte_reader').accept(m.alias_bytes()) == 93)\n"
         "assert(m.callback(48) == 48 and m.character(13) == 31)\n"
         "assert(m.packed(52) == 61 and m.packed_output() == 830)\n"
         "assert(m.aggregate() == 35 and m.nested() == 3151)\n"

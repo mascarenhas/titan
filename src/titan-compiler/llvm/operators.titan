@@ -126,6 +126,10 @@ local function Flow:compare(op: tir.Predicate, a: tir.Def, b: tir.Def, mode: typ
   if swap then a, b = b, a end
   const x, y = self.values[a], self.values[b]
   local result: integer?
+  if relation == 0 then
+    case a.ty when nil_type() then result = self:is_nil(b) end
+    case b.ty when nil_type() then result = self:is_nil(a) end
+  end
   if not a.ty:accepts_nil() and not b.ty:accepts_nil() then
     case mode
     when numeric() then

@@ -420,6 +420,29 @@ end
 function echo_tail(...:value):(...:value)
   return ...
 end
+
+function echo<|T|>(...: T): (...: T) return ... end
+function instantiate_tail(): (integer?, integer?)
+  const f: function(...: integer): (...: integer) = echo
+  return f(7, 11)
+end
+local record TailBox<|T|>
+  const fn: function(...: T): (...: T)
+end
+local function apply_tail<|T|>(f: function(...: T): (...: T), x: T): T?
+  return (f(x))
+end
+function generic_tail(): integer?
+  const fn: function(...: integer): (...: integer) = echo
+  const box = TailBox<|integer|>(fn)
+  return apply_tail<|integer|>(box.fn, 29)
+end
+
+function plain_f2i(x: float): integer return x end
+function flex_float(x: float): (...: integer) return x end
+function flex_spread_float(xs: {float}): (...: integer) return ...xs end
+function flex_c(x: foreign int): (...: integer) return x end
+function floats(a: float, b: float): {float} return {a, b} end
 function typed_tail():function(...:integer):(...:integer)
   return echo_tail
 end
@@ -513,6 +536,24 @@ function null_bytes(n: integer): boolean
   local p: foreign *char = nil
   return p is string(n)
 end
+
+function pointer_tests(): boolean
+  local p: foreign *int = nil
+  if p ~= nil or not (p == nil) or not (nil == p) then return false end
+  local a = foreign int.new_array(1)
+  p = a
+  return p ~= nil and not (nil == p) and not (p == nil)
+end
+
+function borrow_tests(s: string, b: owned unsigned char[]): boolean
+  local p: foreign *char = nil
+  return s is foreign const *char and b is foreign *unsigned char and p is foreign *char
+end
+
+function fits_int(n: integer): boolean return n is foreign int end
+function fits_real(n: float): boolean return n is foreign float end
+function fits_c(n: foreign double): boolean return n is foreign int end
+function from_c(n: foreign int): boolean return n is integer end
 
 function read_null(): integer
   local p: foreign *char = nil
@@ -629,6 +670,18 @@ function frozen(a:{integer}):const {integer} return a as const {integer} end
 function view_size(a:const? {integer}):integer return #a end
 function is_mutable(a:const? {integer}):boolean return a is {integer} end
 function is_const(a:const? {integer}):boolean return a is const {integer} end
+function probe_mut(x: value): boolean return x is {integer} end
+function mut_is_const(x: {integer}): boolean return x is const {integer} end
+function int_is_float(x: integer): boolean return x is float end
+function opt_is_int(x: float?): boolean return x is integer? end
+function is_int(x: value): boolean return x is integer end
+function is_opt_int(x: value): boolean return x is integer? end
+function is_float(x: value): boolean return x is float end
+function is_bool(x: value): boolean return x is boolean end
+function as_int_opt(x: value): integer? return x as integer? end
+function as_float(x: value): float return x as float end
+function as_bool(x: value): boolean return x as boolean end
+function as_bool_opt(x: value): boolean? return x as boolean? end
 function array_as_value(a:{integer}):value return a end
 function contaminate(a:{value}) a[1] = "wrong" end
 function nested(a:{integer}):{{integer}} return {a} end

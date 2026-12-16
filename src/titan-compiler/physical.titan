@@ -370,17 +370,21 @@ local function relay_component(from: types.Type, to: types.Type): types.Adjustme
   return types.Adjustment.view(to)
 end
 
-local function relay_slots(source_types: const {types.Type}, target_types: const {types.Type}): const {types.AdapterAction}
+local function relay_slots(source_types: const {types.Type}, source_tail: types.Type?,
+                           target_types: const {types.Type}, target_tail: types.Type?): const {types.AdapterAction}
   const actions: {types.AdapterAction} = {}
   for i = 1, #source_types do
     actions[i] = types.AdapterAction.slot(i, relay_component(source_types[i], target_types[i]))
+  end
+  if source_tail and target_tail then
+    actions[#actions + 1] = types.AdapterAction.tail(relay_component(source_tail, target_tail))
   end
   return actions as const {types.AdapterAction}
 end
 
 local function relay_plan(source_sig: types.Signature, target_sig: types.Signature): types.CallableAdapter
-  const incoming = relay_slots(target_sig.inputs, source_sig.inputs)
-  const outgoing = relay_slots(source_sig.results, target_sig.results)
+  const incoming = relay_slots(target_sig.inputs, target_sig.vararg, source_sig.inputs, source_sig.vararg)
+  const outgoing = relay_slots(source_sig.results, source_sig.flex, target_sig.results, target_sig.flex)
   return types.CallableAdapter(source_sig, target_sig, incoming, outgoing)
 end
 
@@ -568,6 +572,10 @@ local function projection(input: tir.Def, output: tir.Def, span: source.Span): t
   end
   case input.ty
   when value() then return tir.Op.convert(input, types.Conversion.strict(output.ty))
+  when callable(actual) then
+    case output.ty
+    when callable(expected) then return tir.Op.adjust(input, output.ty, types.Adjustment.callable(relay_plan(actual, expected)))
+    end
   end
   raise unsupported(span, "erased projection " .. input.ty:display() .. " to " .. output.ty:display())
 end

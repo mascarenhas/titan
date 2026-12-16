@@ -31,7 +31,7 @@ static int consume(lua_State *L) {
     const TitanRuntimeModule *view = fixture_runtime();
     CHECK(!strcmp(view->name, "fixture") && view->abi_key.len == 32);
     const TitanRuntimeMember *adjust_member = NULL;
-    CHECK(view->schema_count == 12);
+    CHECK(view->schema_count > 6 && !strcmp(view->schemas[6].name, "fixture.TailBox"));
     CHECK(!strcmp(view->schemas[0].name, "fixture.Cell"));
     CHECK(!strcmp(view->schemas[1].name, "fixture.Crate"));
     CHECK(!strcmp(view->schemas[2].name, "fixture.Maybe"));
@@ -79,7 +79,23 @@ static int consume(lua_State *L) {
     CHECK(adjust(L, module, NULL, 0) == -7);
     static const char script[] =
         "local f = require('fixture')\n"
+        "assert(not f.probe_mut(42) and not f.probe_mut(f.Offset(1)) and not pcall(f.view_size,{}))\n"
         "assert(f.initial==13 and f.state()==15 and f.current==15 and f.message=='fresh')\n"
+        "assert(f.is_int(2.0) and not f.is_int(2.5) and not f.is_int('2') and not f.is_int(0x1p63))\n"
+        "assert(f.is_opt_int(42) and f.is_opt_int(nil) and not f.is_opt_int(false))\n"
+        "assert(f.int_is_float(42) and f.is_float(42) and not f.is_float('42'))\n"
+        "assert(f.is_bool(nil) and f.is_bool({}) and f.as_bool({}) and not f.as_bool(nil))\n"
+        "assert(f.as_bool_opt(nil)==nil and f.as_bool_opt(false)==false and f.as_bool_opt(0)==true)\n"
+        "assert(f.as_int_opt(nil)==nil and math.type(f.as_int_opt(2.0))=='integer' and not pcall(f.as_int_opt,2.5))\n"
+        "assert(math.type(f.as_float(42))=='float' and not pcall(f.typed_value,2.0))\n"
+        "assert(f.opt_is_int(nil) and f.opt_is_int(2.0) and not f.opt_is_int(2.5))\n"
+        "assert(f.pointer_tests() and f.fits_int(2147483647) and not f.fits_int(2147483648))\n"
+        "assert(f.fits_real(1.25) and not f.fits_real(math.huge) and not f.fits_real(1e80))\n"
+        "assert(f.from_c(7) and f.fits_c(-3.75) and not f.fits_c(1e80) and not f.fits_c(0/0))\n"
+        "assert(f.plain_f2i(3.0)==3 and not pcall(f.plain_f2i,3.5) and not pcall(f.plain_f2i,math.huge))\n"
+        "assert(f.flex_float(3.0)==3 and f.flex_c(7)==7 and not pcall(f.flex_float,0.5))\n"
+        "do local a,b=f.flex_spread_float(f.floats(7,11)); assert(a==7 and b==11) end\n"
+        "do local a,b=f.instantiate_tail(); assert(a==7 and b==11 and f.generic_tail()==29) end\n"
         "local function full() collectgarbage('collect') end\n"
         "local x,y,z=f.many(1,3,5); assert(x==2 and y==3 and z==5)\n"
         "local a,b,c=f.take3(7,13);assert(a==7 and b==13 and c==nil and not pcall(f.take3))\n"
@@ -111,6 +127,7 @@ static int consume(lua_State *L) {
         "assert(f.read_borrow(string.rep('B',16000),full)==66 and f.hidden_view(5,full)==38)\n"
         "assert(f.terminated('stop\\0here')=='stop')\n"
         "local bytes=f.owned_buffer(3); full(); assert(f.byte_count(bytes)==3 and f.contents(bytes)=='A\\0B')\n"
+        "assert(f.borrow_tests('borrow',bytes))\n"
         "assert(f.slice(bytes,2)=='A\\0' and f.checked_index(bytes,2)==66)\n"
         "assert(f.contents(f.owned_buffer(0))=='' and not pcall(f.owned_buffer,-1))\n"
         "assert(f.null_bytes(0) and not f.null_bytes(-1) and not f.null_bytes(1))\n"
@@ -142,6 +159,7 @@ static int consume(lua_State *L) {
         "assert(not f.dynamic_equal(m1,m2) and hits==1 and f.border(m1)==17)\n"
         "mt.__len=function() return 17.0 end;assert(not pcall(f.border,m1))\n"
         "local xs=f.make(5);assert(#xs==3 and xs[1]==5 and xs[3]==7 and f.read(xs,2)==6 and f.read(xs,-1)==0)\n"
+        "assert(f.probe_mut(xs) and f.mut_is_const(xs))\n"
         "xs[1]=71.0;assert(f.read(xs,1)==71 and not pcall(function()xs[1]='71'end) and xs[1]==71)\n"
         "assert(f.write(xs,30,48)==30 and xs[30]==48 and f.write(xs,30,nil)==3 and f.write(xs,0x7fffffff,nil)==3)\n"
         "assert(not pcall(f.write,xs,0,5) and #xs==3 and f.array_as_value(xs)==xs)\n"
@@ -312,6 +330,12 @@ static const TitanTransferEntry *project(lua_State *L, const char *expression, i
     return lua_type(L, -1) == expected ? entry : NULL;
 }
 
+static int restore_counter(lua_State *L) {
+    const TitanTransferEntry *entry = lua_touserdata(L, 1);
+    entry->restore(L, fixture_init(L), -1);
+    return 1;
+}
+
 static int restore(lua_State *L, const TitanTransferEntry *token, const char *capture, int wanted) {
     lua_settop(L, 0);
     Udata *module = fixture_init(L);
@@ -351,8 +375,14 @@ int check(void) {
     if (!status) status = restore(b, bound, "return require('fixture').Offset(70)", 76);
     if (!status) status = restore(b, adapted, "return require('fixture').identity", 5);
     if (!status) {
+        lua_settop(b, 0);
+        lua_pushcfunction(b, restore_counter);
+        lua_pushconstlightuserdata(b, counter);
+        lua_pushliteral(b, "bad_seed");
+        CHECK(lua_pcall(b, 2, 1, 0) != LUA_OK);
+        CHECK(strstr(lua_tostring(b, -1), "expected integer") != NULL);
         status = restore(b, counter, "return 15", 20);
-        if (!status) status = restore(b, counter, "return 15", 20);
+        if (!status) status = restore(b, counter, "return 15.0", 20);
     }
     lua_close(b);
     if (!status) check_protection();

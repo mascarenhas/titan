@@ -26,6 +26,9 @@ const exports = ['titan_browser_trace_identity', 'titan_browser_initialize', 'ti
 const checks = resolve('spec/compiler/titan/compiler_tests/checker_ffi');
 const cases = [
   ['ffi_fixture', resolve('spec/backend'), '', readFileSync('spec/backend/foreign_fixture.titan')],
+  ['byte_reader', checks, '', `function accept(bytes: owned unsigned char[]): integer
+    return bytes[1] as integer
+  end`],
   ['dep', checks, '', `foreign import "./counter.h"
     local foreign function increment(): int return ffi.next_val() end
     local record LocalBox item: integer end
@@ -124,7 +127,8 @@ function nativeLink(dir, jobs) {
     '-DLUA_USE_LINUX', '-D_GNU_SOURCE', '-DTITAN_BUILD_ABI3', `-I${dir}/include/lua`, `-I${dir}/include/runtime`];
   const libs = [`${dir}/lib/titan-runtime.a`, `${dir}/lib/liblua.a`, `${dir}/lib/libbacktrace.a`, '-lm', '-ldl', '-pthread'];
   const client = join(dir, 'client');
-  cmd(driver, [...flags, 'spec/backend/ffi_client.c', jobs.get('ffi_fixture').object, ...libs, '-o', client]);
+  cmd(driver, [...flags, 'spec/backend/ffi_client.c', jobs.get('ffi_fixture').object, jobs.get('byte_reader').object,
+    ...libs, '-o', client]);
   cmd(client, []);
   const dso = join(dir, 'copy.so'), authority = join(dir, 'election');
   cmd(driver, [...flags, '-shared', jobs.get('dep').object, ...libs, '-o', dso]);
@@ -143,7 +147,8 @@ async function browserLink(dir, jobs) {
   cmd(wasi.cc, [...wasi.flags, '-Wall', '-Wextra', '-Werror', '-DTITAN_BUILD_ABI3', '-c', 'spec/backend/ffi_client.c', '-o', client]);
   for (const [name, expected] of [['ffi_fixture',37], ['consumer',11], ['via_address',12], ['collaborator',43], ['headerless',39]]) {
     const current = jobs.get(name), wasm = join(dir, `${name}.wasm`);
-    const extra = name === 'ffi_fixture' ? [client, '-Wl,--export=check'] : name === 'headerless' ? [] : [jobs.get('dep').object];
+    const extra = name === 'ffi_fixture' ? [client, jobs.get('byte_reader').object, '-Wl,--export=check'] :
+      name === 'headerless' ? [] : [jobs.get('dep').object];
     cmd(wasi.cc, [current.launcher, current.object, ...extra, `${dir}/lib/titan-runtime.a`, `${dir}/lib/liblua.a`,
       '-mexec-model=reactor', '-mexception-handling', '-Wl,--gc-sections,--stack-first,-z,stack-size=1048576,--export-table',
       ...exports.map(name => `-Wl,--export=${name}`), '-lc-printscan-long-double', '-lsetjmp', '-lwasi-emulated-process-clocks', '-o', `${wasm}.in`]);

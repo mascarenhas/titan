@@ -41,8 +41,8 @@ local function Flow:cell_item(home: tir.Home): integer
   return self.image:offset(cell, self.image:uv(0))
 end
 
-local function Flow:capture_value(address: integer, ty: types.Type, span: source.Span): integer
-  const image, module = self.image, self.values[self.owner]
+local function Numeric:capture_value(module: integer, address: integer, ty: types.Type, span: source.Span): integer
+  const image = self.image
   case ty
   when foreign(ct) then
     case cmodel.normalized(ct)
@@ -50,13 +50,17 @@ local function Flow:capture_value(address: integer, ty: types.Type, span: source
     when c_bool() then return image:checked(self.fn, self.state, module, types.Type.boolean(), address, span, self.body_scope)
     when floating() then
       const value = image:checked(self.fn, self.state, module, types.Type.float(), address, span, self.body_scope)
-      return self:numeric():to_c(types.Type.float(), value, ct, span)
+      return self:to_c(types.Type.float(), value, ct, span)
     end
     const number = image:checked(self.fn, self.state, module, types.Type.integer(), address, span, self.body_scope)
-    return self:numeric():to_c(types.Type.integer(), number, ct, span)
+    return self:to_c(types.Type.integer(), number, ct, span)
   end
-  case abi.parameter(ty) when boxed() then address = image:copy(self.state, address) end
   return image:checked(self.fn, self.state, module, ty, address, span, self.body_scope)
+end
+
+local function Flow:capture_value(address: integer, ty: types.Type, span: source.Span): integer
+  case abi.parameter(ty) when boxed() then address = self.image:copy(self.state, address) end
+  return self:numeric():capture_value(self.values[self.owner], address, ty, span)
 end
 
 local function Flow:capture(ordinal: integer, ty: types.Type, span: source.Span): integer

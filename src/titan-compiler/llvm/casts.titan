@@ -10,7 +10,7 @@ local record Numeric
   const image: Image
   const fn: Function
   const state: integer
-  const body_scope: integer
+  const body_scope: integer?
   const raw: boolean
 end
 
@@ -27,35 +27,39 @@ local function Numeric:c_guard(valid: integer, span: source.Span, message: strin
   const pass, fail = image:block(self.fn), image:block(self.fn)
   image:branch(valid, pass, fail)
   image:position(fail)
-  image:location(self.body_scope, span)
+  if self.body_scope then image:location(self.body_scope, span) end
   const line, column = span:line_column()
   image:helper(abi.Helper.c_conversion_error(), {self.state, image:c_string(span.file.display_path),
                image:int(line), image:int(column), image:c_string(message)})
   image:command(25, "")
   image:position(pass)
-  image:location(self.body_scope, span)
+  if self.body_scope then image:location(self.body_scope, span) end
 end
 
 local function Numeric:range(valid: integer, target: types.Type, span: source.Span)
   self:c_guard(valid, span, "type error, numeric value is outside the range of " .. target:display())
 end
 
+local function Image:fits_unsigned_carrier(input: integer): integer
+  return self:binary(eq, self:binary(slt, input, self:integer(0)), self:constant(i1, "\0"))
+end
+
+-- A test returns the same condition that guards the conversion, without
+-- performing any partial cast (notably LLVM fptosi/fptoui).
 local function Numeric:to_integer(input: integer, dest: cmodel.CType, bits: integer, signed: boolean,
-                               checked: boolean, span: source.Span): integer
-  const image, ty = self.image, types.Type.foreign(dest)
-  if bits == 64 then
-    if checked and not signed then
-      const negative = image:binary(slt, input, image:constant(i64, strings.pack("<i8", 0)))
-      self:range(image:binary(eq, negative, image:constant(i1, "\0")), ty, span)
-    end
-    return input
+                                 checked: boolean, span: source.Span, test: boolean?): integer
+  const image = self.image
+  local narrowed = input
+  if bits < 64 then narrowed = image:cast(trunc, input, width(bits)) end
+  if checked and (bits < 64 or not signed) then
+    local valid: integer
+    if bits == 64 then valid = image:fits_unsigned_carrier(input)
+    else valid = image:binary(eq, input, image:cast(signed and sext or zext, narrowed, i64)) end
+    if test then return image:cast(zext, valid, i32) end
+    self:range(valid, types.Type.foreign(dest), span)
   end
-  const narrowed = image:cast(trunc, input, width(bits))
-  if checked then
-    const extended = image:cast(signed and sext or zext, narrowed, i64)
-    self:range(image:binary(eq, input, extended), ty, span)
-  end
-  if bits == 32 then return narrowed end
+  if test then return image:int(1) end
+  if bits >= 32 then return narrowed end
   return image:cast(signed and sext or zext, narrowed, i32)
 end
 
@@ -72,15 +76,23 @@ local function Numeric:as_double(input: integer, kind: cmodel.FloatKind, span: s
   end
 end
 
-local function Numeric:from_c(ct: cmodel.CType, value: integer, target: types.Type, span: source.Span): integer
+local function Numeric:from_c(ct: cmodel.CType, value: integer, target: types.Type, span: source.Span,
+                              test: boolean?): integer
   const image = self.image
-  case cmodel.normalized(ct)
+  const base = cmodel.normalized(ct)
+  if test then
+    case base
+    when integer(_, bits, signed) then
+      if bits == 64 and not signed then return image:cast(zext, image:fits_unsigned_carrier(value), i32) end
+    when floating(kind) then
+      case kind when long_double() then return image:external("titan_c_fits_double", i32, {ptr}, {value}) end
+    end
+    return image:int(1)
+  end
+  case base
   when integer(_, bits, signed) then
     if bits < 64 then return image:cast(signed and sext or zext, value, i64) end
-    if not signed then
-      const negative = image:binary(slt, value, image:constant(i64, strings.pack("<i8", 0)))
-      self:range(image:binary(eq, negative, image:constant(i1, "\0")), target, span)
-    end
+    if not signed then self:range(image:fits_unsigned_carrier(value), target, span) end
     return value
   when plain_char(signed) then return image:cast(signed and sext or zext, value, i64)
   when floating(kind) then return self:as_double(value, kind, span)
@@ -90,28 +102,45 @@ local function Numeric:from_c(ct: cmodel.CType, value: integer, target: types.Ty
   else raise located(span, "unsupported C scalar projection") end
 end
 
-local function Numeric:to_c(source_type: types.Type, value: integer, destination: cmodel.CType, span: source.Span): integer
+local function Numeric:to_c(source_type: types.Type, value: integer, destination: cmodel.CType, span: source.Span,
+                            test: boolean?): integer
   const image = self.image
+  const base = cmodel.normalized(destination)
+  if test then case base when pointer() then return image:int(1) end end
   local integral, signed, checked = true, true, not self.raw
   case source_type
   when nil_type() then return image:none()
-  when boolean() then return value
+  when boolean() then return test and image:int(1) or value
   when float() then integral = false
   when integer() then
   when foreign(ct) then
-    if cmodel.normalized(ct):same(cmodel.normalized(destination)) then return value end
+    if cmodel.normalized(ct):same(base) then return test and image:int(1) or value end
     case cmodel.normalized(ct)
     when integer(_, bits, sign) then
       signed, checked = sign, false
       if bits < 64 then value = image:cast(sign and sext or zext, value, i64) end
     when plain_char(sign) then signed, checked, value = sign, false, image:cast(sign and sext or zext, value, i64)
     when c_bool() then signed, checked, value = false, false, image:cast(zext, value, i64)
-    when floating(kind) then integral, value = false, self:as_double(value, kind, span)
+    when floating(kind) then
+      integral = false
+      case kind
+      when long_double() then
+        if test then
+          case base
+          when floating(k) then case k when f64() then return image:external("titan_c_fits_double", i32, {ptr}, {value}) end end
+          value = image:external("titan_c_long_double_cast", f64, {ptr}, {value})
+        else value = self:as_double(value, kind, span) end
+      else value = self:as_double(value, kind, span) end
     else raise located(span, "unsupported C cast input") end
   else raise located(span, "unsupported C conversion input") end
-  const base = cmodel.normalized(destination)
   case base
   when floating(kind) then
+    if test then
+      case kind
+      when f32() then if not integral then return image:external("titan_c_fits_float", i32, {f64}, {value}) end
+      end
+      return image:int(1)
+    end
     case kind
     when long_double() then
       const slot = image:c_object(destination)
@@ -136,25 +165,31 @@ local function Numeric:to_c(source_type: types.Type, value: integer, destination
     if not integral then
       if checked then
         const valid = image:external("titan_c_fits_int", i32, {f64, i32, i32}, {value, image:int(1), image:int(0)})
+        if test then return valid end
         self:range(image:binary(ne, valid, image:int(0)), types.Type.foreign(destination), span)
       end
       return image:external("titan_c_bool", i32, {f64}, {value})
     end
     const zero = image:constant(i64, strings.pack("<i8", 0))
     const truth = image:binary(ne, value, zero)
-    if checked then self:range(image:binary(eq, value, image:cast(zext, truth, i64)), types.Type.foreign(destination), span) end
-    return image:cast(zext, truth, i32)
+    if checked then
+      const valid = image:binary(eq, value, image:cast(zext, truth, i64))
+      if test then return image:cast(zext, valid, i32) end
+      self:range(valid, types.Type.foreign(destination), span)
+    end
+    return test and image:int(1) or image:cast(zext, truth, i32)
   end
   const slot = image:c_object(destination)
   if not integral then
     if checked then
       const valid = image:external("titan_c_fits_int", i32, {f64, i32, i32},
                                     {value, image:int(slot.size * 8), image:int(flag(slot.signed))})
+      if test then return valid end
       self:range(image:binary(ne, valid, image:int(0)), types.Type.foreign(destination), span)
     end
     value, checked = image:cast(slot.signed and 45 or 46, value, i64), false
   end
-  return self:to_integer(value, destination, slot.size * 8, slot.signed, checked, span)
+  return self:to_integer(value, destination, slot.size * 8, slot.signed, checked, span, test)
 end
 
 local function Numeric:c_constant(value: types.Constant, target: types.Type, span: source.Span): integer

@@ -20,6 +20,12 @@ function nested_buffers(index: integer, next: function(): integer): integer
   return cells[index].value as integer + cells[0].elements[1] as integer
 end
 
+function alias_bytes(): owned Byte[]
+  local bytes: owned Byte[] = foreign Byte.new_array(2)
+  bytes[1] = 93
+  return bytes
+end
+
 function heap_buffers(n: integer, collect: function()): integer
   local items: owned Sample[] = foreign Sample.new_array(n)
   items[0].elements[2] = 63

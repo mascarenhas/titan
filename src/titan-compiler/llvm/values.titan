@@ -86,6 +86,28 @@ local function Image:unbox(ty: types.Type, value: integer): integer
   return self:load(address, self:carrier(rep), self.spec.runtime_layout:structure("TValue").alignment)
 end
 
+local function Image:strict(fn: Function, state: integer, module: integer, from: types.Type, to: types.Type,
+                            value: integer, span: source.Span?, scope: integer?): integer
+  case from
+  when float() then
+    const line, column = span:line_column()
+    return self:helper(abi.Helper.float_to_integer(),
+                       {state, value, self:c_string(span.file.display_path), self:int(line), self:int(column)})
+  end
+  return self:checked(fn, state, module, to, value, span, scope)
+end
+
+local function Image:dynamic(fn: Function, state: integer, module: integer, ty: types.Type,
+                             value: integer, span: source.Span?, scope: integer?): integer
+  const kind = lua_result_kind(ty)
+  if kind ~= 0 then
+    const out = self:copy(state, value)
+    self:external("titan_dynamic_scalar", i32, {ptr, i32, ptr}, {value, self:int(kind), out})
+    value = out
+  end
+  return self:checked(fn, state, module, ty, value, span, scope)
+end
+
 local function Image:checked(fn: Function, state: integer, module: integer, ty: types.Type,
                              value: integer, span: source.Span?, scope: integer?): integer
   case ty
@@ -194,8 +216,8 @@ local function Flow:managed(inst: tir.Inst): integer
       const boxed = image:boxed(state, input.ty, values[input])
       return image:external("titan_value_truth", i32, {ptr}, {boxed})
     when present() then return image:checked(self.fn, state, module, inst.outputs[1].ty, values[input], inst.span, self.body_scope)
-    when strict() then return image:checked(self.fn, state, module, inst.outputs[1].ty, values[input], inst.span, self.body_scope)
-    when dynamic() then return image:checked(self.fn, state, module, inst.outputs[1].ty, values[input], inst.span, self.body_scope)
+    when strict(ty) then return image:strict(self.fn, state, module, input.ty, ty, values[input], inst.span, self.body_scope)
+    when dynamic(ty) then return image:dynamic(self.fn, state, module, ty, values[input], inst.span, self.body_scope)
     end
   when adjust(input, ty, plan) then
     return image:component(self.fn, state, module, input.ty, ty, values[input], plan, inst.span)
