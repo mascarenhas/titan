@@ -7,6 +7,7 @@
 #include "thread_retirement_fault_api.h"
 #include "uv.h"
 #include "titan.h"
+#include "abi3_values.h"
 #include "lstate.h"
 #include "lobject.h"
 #include "lstring.h"
@@ -23,9 +24,10 @@ int __real_uv_thread_join(uv_thread_t *);
 int __real_luaD_growstack(lua_State *, int, int);
 Udata *__real_luaS_newudata(lua_State *, size_t, unsigned short);
 Udata *__real_titan_new_nominal_udata(
-    lua_State *, size_t, unsigned short, Table *, ptrdiff_t, int, int);
-CClosure *__real_luaF_newCclosure(lua_State *, int);
-void __real_luaH_set(lua_State *, Table *, const TValue *, TValue *);
+    lua_State *, size_t, int, Table *, ptrdiff_t, int, int);
+void __real_titan_lambda_new(lua_State *, Udata *, lua_CFunction,
+    const TitanStringConst *, void *, lua_CFunction, int, const TValue *, ptrdiff_t);
+void __real_titan_map_store(lua_State *, Table *, const TValue *, const TValue *, int);
 void *__real_malloc(size_t);
 
 typedef struct thread_fault_domain {
@@ -325,7 +327,8 @@ int __wrap_luaD_growstack(lua_State *thread, int needed, int raise_error) {
   return __real_luaD_growstack(thread, needed, raise_error);
 }
 
-void __wrap_luaH_set(lua_State *thread, Table *map, const TValue *key, TValue *value) {
+void __wrap_titan_map_store(
+    lua_State *thread, Table *map, const TValue *key, const TValue *value, int raw) {
   thread_fault_domain *state = domain;
   int host = state && on_host(state) && G(thread) == state->host_global;
   int thread_key = host && ttisfulluserdata(key) && ttisfalse(value);
@@ -333,7 +336,7 @@ void __wrap_luaH_set(lua_State *thread, Table *map, const TValue *key, TValue *v
     state->map_thread_metatable = uvalue(key)->metatable;
   if (!thread_key || !state->map_admission_armed ||
       uvalue(key)->metatable != state->map_thread_metatable) {
-    __real_luaH_set(thread, map, key, value);
+    __real_titan_map_store(thread, map, key, value, raw);
     return;
   }
   state->map_admission_armed = 0;
@@ -345,29 +348,31 @@ void __wrap_luaH_set(lua_State *thread, Table *map, const TValue *key, TValue *v
   uv_mutex_unlock(&state->mutex);
   state->userdata_size = 0;
   install_allocator(state, thread, 2);
-  __real_luaH_set(thread, map, key, value);
+  __real_titan_map_store(thread, map, key, value, raw);
   restore_allocator(state);
   state->allocator_budget = 0;
 }
 
-CClosure *__wrap_luaF_newCclosure(lua_State *thread, int upvalues) {
+void __wrap_titan_lambda_new(
+    lua_State *thread, Udata *module, lua_CFunction lua, const TitanStringConst *key,
+    void *native, lua_CFunction strict, int count, const TValue *captures, ptrdiff_t root) {
   thread_fault_domain *state = domain;
-  CClosure *result;
-  void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
+  void *caller = titan_cast_func(void *, lua);
   int selected = state && on_host(state) && G(thread) == state->host_global;
   if (selected && state->listener_probe)
     state->listener_return_caller = caller;
   if (!selected || !state->listener_return_armed ||
-      caller != state->listener_return_caller)
-    return __real_luaF_newCclosure(thread, upvalues);
+      caller != state->listener_return_caller) {
+    __real_titan_lambda_new(thread, module, lua, key, native, strict, count, captures, root);
+    return;
+  }
   state->listener_return_armed = 0;
   state->listener_return_failures++;
   state->userdata_size = 0;
   install_allocator(state, thread, 2);
-  result = __real_luaF_newCclosure(thread, upvalues);
+  __real_titan_lambda_new(thread, module, lua, key, native, strict, count, captures, root);
   restore_allocator(state);
   state->allocator_budget = 0;
-  return result;
 }
 
 Udata *__wrap_luaS_newudata(lua_State *thread, size_t size, unsigned short values) {
@@ -389,7 +394,7 @@ Udata *__wrap_luaS_newudata(lua_State *thread, size_t size, unsigned short value
 }
 
 Udata *__wrap_titan_new_nominal_udata(
-    lua_State *thread, size_t size, unsigned short values,
+    lua_State *thread, size_t size, int values,
     Table *metatable, ptrdiff_t base_off, int slot_depth, int union_tag) {
   thread_fault_domain *state = domain;
   Udata *result;
@@ -422,15 +427,27 @@ int titan_thread_fault_init(lua_State *thread) {
   thread_fault_domain *state;
   int initialized = 0;
   {
-    Udata *(*check_decl)(lua_State *, size_t, unsigned short, Table *, ptrdiff_t, int, int) =
+    Udata *(*check_decl)(lua_State *, size_t, int, Table *, ptrdiff_t, int, int) =
         titan_new_nominal_udata;
-    Udata *(*check_real)(lua_State *, size_t, unsigned short, Table *, ptrdiff_t, int, int) =
+    Udata *(*check_real)(lua_State *, size_t, int, Table *, ptrdiff_t, int, int) =
         __real_titan_new_nominal_udata;
-    Udata *(*check_wrap)(lua_State *, size_t, unsigned short, Table *, ptrdiff_t, int, int) =
+    Udata *(*check_wrap)(lua_State *, size_t, int, Table *, ptrdiff_t, int, int) =
         __wrap_titan_new_nominal_udata;
+    void (*check_lambda_decl)(lua_State *, Udata *, lua_CFunction, const TitanStringConst *,
+        void *, lua_CFunction, int, const TValue *, ptrdiff_t) = titan_lambda_new;
+    void (*check_lambda_wrap)(lua_State *, Udata *, lua_CFunction, const TitanStringConst *,
+        void *, lua_CFunction, int, const TValue *, ptrdiff_t) = __wrap_titan_lambda_new;
+    void (*check_map_decl)(lua_State *, Table *, const TValue *, const TValue *, int) =
+        titan_map_store;
+    void (*check_map_wrap)(lua_State *, Table *, const TValue *, const TValue *, int) =
+        __wrap_titan_map_store;
     (void)check_decl;
     (void)check_real;
     (void)check_wrap;
+    (void)check_lambda_decl;
+    (void)check_lambda_wrap;
+    (void)check_map_decl;
+    (void)check_map_wrap;
   }
   if (domain) return 0;
   state = calloc(1, sizeof(*state));

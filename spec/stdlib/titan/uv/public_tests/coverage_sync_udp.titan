@@ -732,13 +732,15 @@ local function su_native_fault_workspace(context: test.Context): string
       su_fault_fs.read_file("spec/fixtures/stdlib/native/uv_sync_alloc_fault_api.h"))
     su_fault_fs.write_file(workspace .. "/uv_sync_alloc_fault_app.titan",
       su_fault_fs.read_file("spec/fixtures/stdlib/titan/uv_sync_alloc_fault_app.titan"))
-    local flags = su_fault_os.getenv("TITAN_EXTRA_LDFLAGS") or ""
-    flags = flags .. " -Wl,--wrap=malloc,--wrap=free,--wrap=uv_mutex_init" ..
-      ",--wrap=uv_thread_join,--wrap=uv_thread_detach,--wrap=uv_thread_create"
+    const extra: {string} = {"--no-uv-bootstrap"}
+    su_fault_command.append_link_flags(extra,
+      (su_fault_os.getenv("TITAN_EXTRA_LDFLAGS") or "") ..
+      " -Wl,--wrap=malloc,--wrap=free,--wrap=uv_mutex_init" ..
+      ",--wrap=uv_thread_join,--wrap=uv_thread_detach,--wrap=uv_thread_create")
+    extra[#extra + 1] = "-X"
+    extra[#extra + 1] = su_fault_command.fixture_object("uv_sync_alloc_fault")
     local output, compile_why, code = su_fault_command.compile(workspace,
-      "uv_sync_alloc_fault_app",
-      {"--no-uv-bootstrap", "-X", su_fault_command.fixture_object("uv_sync_alloc_fault")},
-      true, {["TITAN_EXTRA_LDFLAGS"] = flags})
+      "uv_sync_alloc_fault_app", extra, true)
     test.assert(compile_why == "exit" and code == 0,
                 "could not compile unchanged-provider UV allocation child: " .. output)
   end)

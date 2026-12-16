@@ -1,6 +1,7 @@
 -- Synchronous, test-private child boundary. Avoid requiring an active Titan
 -- async Runtime to test one, and avoid depending on legacy Lua compiler modules.
 local common = import "support.common.titan"
+local strings = import "string"
 
 local type Helpers = function (string): (value)
 local type Runner = function ({string}, string?, {string: string}?, {string}?,
@@ -164,8 +165,11 @@ local function helper_functions(): Helpers
             assert(input == nil, "captured test command does not accept stdin")
             local command = render(argv, true)
             local pipe = assert(io.popen(command, is_windows and "rb" or "r"))
-            local output = pipe:read("a") or ""
+            local output, read_err = pipe:read("a")
             local ok, why, code = pipe:close()
+            if output == nil then
+              return read_err or "", why or "read", ok and 1 or native_status(code)
+            end
             if not ok and not is_windows and why == "exit" and
                type(code) == "number" and code >= 129 and code <= 192 then
               why, code = "signal", code - 128
@@ -345,6 +349,42 @@ end
 local function remove_tree(path: string)
   const remove: Remover = helper_functions()("remove_tree")
   remove(path)
+end
+
+local function append_link_flags(arguments: {string}, raw: string)
+  local index = 1
+  const length = #raw
+  local expect_value = false
+  while index <= length do
+    while index <= length do
+      const b = strings.byte(raw, index)
+      if b ~= 32 and b ~= 9 and b ~= 10 and b ~= 11 and b ~= 12 and b ~= 13 then break end
+      index = index + 1
+    end
+    if index > length then break end
+    const start = index
+    while index <= length do
+      const b = strings.byte(raw, index)
+      if b == 32 or b == 9 or b == 10 or b == 11 or b == 12 or b == 13 then break end
+      index = index + 1
+    end
+    const word = strings.sub(raw, start, index - 1)
+    if expect_value then
+      arguments[#arguments + 1] = word
+      expect_value = false
+    elseif word == "-L" or word == "-l" or word == "--library-dir" or
+           word == "--link" or word == "--ldflag" then
+      arguments[#arguments + 1] = word
+      expect_value = true
+    elseif strings.sub(word, 1, 2) == "-L" or strings.sub(word, 1, 2) == "-l" or
+           strings.sub(word, 1, 14) == "--library-dir=" or
+           strings.sub(word, 1, 7) == "--link=" or
+           strings.sub(word, 1, 9) == "--ldflag=" then
+      arguments[#arguments + 1] = word
+    else
+      arguments[#arguments + 1] = "--ldflag=" .. word
+    end
+  end
 end
 
 local function lua(source: string): (string, string, integer)

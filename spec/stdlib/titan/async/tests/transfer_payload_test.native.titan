@@ -1903,12 +1903,14 @@ function test_transfer_native_allocation_failures_rollback_resources(
       transfer_fs.read_file("spec/fixtures/stdlib/native/transfer_alloc_fault_api.h"))
     transfer_fs.write_file(workspace .. "/transfer_alloc_fault_app.titan",
       transfer_fs.read_file("spec/fixtures/stdlib/titan/transfer_alloc_fault_app.titan"))
-    local flags = transfer_os.getenv("TITAN_EXTRA_LDFLAGS") or ""
-    flags = flags .. " -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=lua_setmetatable"
+    const extra: {string} = {"--no-uv-bootstrap"}
+    transfer_command.append_link_flags(extra,
+      (transfer_os.getenv("TITAN_EXTRA_LDFLAGS") or "") ..
+      " -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=lua_setmetatable")
+    extra[#extra + 1] = "-X"
+    extra[#extra + 1] = transfer_command.fixture_object("transfer_alloc_fault")
     local output, why, code = transfer_command.compile(workspace,
-      "transfer_alloc_fault_app",
-      {"--no-uv-bootstrap", "-X", transfer_command.fixture_object("transfer_alloc_fault")},
-      true, {["TITAN_EXTRA_LDFLAGS"] = flags})
+      "transfer_alloc_fault_app", extra, true)
     test.assert(why == "exit" and code == 0,
                 "could not compile unchanged-provider native allocation child: " .. output)
   end)

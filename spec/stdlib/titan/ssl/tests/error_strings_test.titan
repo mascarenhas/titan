@@ -16,12 +16,15 @@ function test_ssl_preserves_native_code_without_loaded_error_strings(
     fs.write_file(workspace .. "/bad.pem",
       "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n")
     fs.write_file(workspace .. "/bad-key.pem", "certificate parsing must fail first")
+    const extra: {string} = {}
     local flags = system.getenv("TITAN_EXTRA_LDFLAGS") or ""
     local libraries, library_why, library_code = command.capture({"pkg-config", "--libs", "openssl"})
     if library_why == "exit" and library_code == 0 then flags = flags .. " " .. libraries end
+    command.append_link_flags(extra, flags)
+    extra[#extra + 1] = "-X"
+    extra[#extra + 1] = command.fixture_object("ssl_error_strings")
     local output, why, compiled = command.compile(workspace, "ssl_error_strings_app",
-      {"-X", command.fixture_object("ssl_error_strings")}, true,
-      {["TITAN_EXTRA_LDFLAGS"] = flags})
+      extra, true)
     test.assert(why == "exit" and compiled == 0,
                 "could not compile no-error-strings child: " .. output)
   end)
