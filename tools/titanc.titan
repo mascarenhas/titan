@@ -62,7 +62,6 @@ local record Options
   omit_source_records: boolean
   verbose: boolean
   quiet: boolean
-  jobs_set: boolean
   jobs_raw: string?
   jobs: integer
   emit_ir: boolean
@@ -135,7 +134,7 @@ local function lint_conflict(config: Options): string?
     when library() then return "-l/--link"
     end
   end
-  if config.jobs_set then return "-j/--jobs" end
+  if config.jobs_raw ~= nil then return "-j/--jobs" end
   if #config.exports > 0 then
     case config.exports[1]
     when library() then return "--export-lib"
@@ -150,7 +149,7 @@ local function options(args: {string}): Options
     sources = {}, binaries = {}, roots = {}, includes = {}, defines = {}, source_first = false,
     output = nil, manifest = nil, destination = variable("TITAN_TARGET"), executable = nil,
     compile_only = false, static_link = false, incremental = false, omit_source_records = false,
-    verbose = false, quiet = false, jobs_set = false, jobs_raw = nil, jobs = 4, emit_ir = false,
+    verbose = false, quiet = false, jobs_raw = nil, jobs = 4, emit_ir = false,
     check_provider = false, support_only = false, planned = {},
     exports = {}, native_links = {}, directives = {}, areas = {}, excluded = {}, linting = false, testing = false,
   }
@@ -209,9 +208,9 @@ local function options(args: {string}): Options
     elseif arg == "-L" or arg == "--library-dir" then add_library_dir(config.native_links, argument(arg), arg)
     elseif strings.sub(arg, 1, 14) == "--library-dir=" then add_library_dir(config.native_links, strings.sub(arg, 15), "--library-dir")
     elseif strings.sub(arg, 1, 2) == "-L" then add_library_dir(config.native_links, strings.sub(arg, 3), "-L")
-    elseif arg == "-j" or arg == "--jobs" then config.jobs_set = true; config.jobs_raw = argument(arg)
-    elseif strings.sub(arg, 1, 7) == "--jobs=" then config.jobs_set = true; config.jobs_raw = strings.sub(arg, 8)
-    elseif strings.sub(arg, 1, 2) == "-j" then config.jobs_set = true; config.jobs_raw = strings.sub(arg, 3)
+    elseif arg == "-j" or arg == "--jobs" then config.jobs_raw = argument(arg)
+    elseif strings.sub(arg, 1, 7) == "--jobs=" then config.jobs_raw = strings.sub(arg, 8)
+    elseif strings.sub(arg, 1, 2) == "-j" then config.jobs_raw = strings.sub(arg, 3)
     elseif arg == "-I" or arg == "--include-dir" then config.includes[#config.includes + 1] = argument(arg)
     elseif arg == "-D" or arg == "--define" then config.defines[#config.defines + 1] = argument(arg)
     elseif strings.sub(arg, 1, 2) == "-I" then config.includes[#config.includes + 1] = strings.sub(arg, 3)
@@ -259,7 +258,7 @@ local function options(args: {string}): Options
     if config.executable or config.output or config.compile_only or config.static_link or config.incremental or
        config.emit_ir or config.source_first or #config.sources > 0 or #config.binaries > 0 or
        #config.defines > 0 or #config.includes > 0 or #config.exports > 0 or #config.native_links > 0 or
-       config.jobs_set or config.support or config.omit_source_records then
+       config.jobs_raw ~= nil or config.support or config.omit_source_records then
       raise Usage("--check-provider does not accept build or search options")
     end
     return config

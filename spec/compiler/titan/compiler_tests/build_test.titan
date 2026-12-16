@@ -1,3 +1,4 @@
+local async = import "async"
 local test = import "test"
 local strings = import "string"
 local timer = import "timer"
@@ -172,4 +173,104 @@ function test_build_request_rejects_invalid_jobs_and_native_link_args(_: test.Co
   failed(build.run(files, {"src"}, {}, nil, services,
          build.Request({"app"}, "out", build.Product.program("out/app", false), false, false, nil, nil, false,
                        {build.LinkArg.library_dir("bad\0dir")}, 1), active), "LinkInputs")
+end
+
+local record GuardedStage
+  const emitter: CancelEmitter
+  closed: boolean
+  leaked_at_close: integer
+end
+
+function GuardedStage:object(_: types.InterfaceSnapshot, files: backend.ObjectSet,
+                             _: backend.ObjectSet?, _: boolean): diagnostic.Result<|string|>
+  return diagnostic.Result.ok(files.primary.name)
+end
+
+function GuardedStage:launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
+  return diagnostic.Result.ok(file.name)
+end
+
+function GuardedStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
+                           _: string?, _: const {types.LinkInput}, _: (const {backend.ObjectFile})?,
+                           _: (const {build.LinkArg})?): diagnostic.Result<|const {string}|>
+  return diagnostic.Result.ok({})
+end
+
+function GuardedStage:publish(_: diagnostic.Cancel): diagnostic.Result<|const {string}|>
+  return diagnostic.Result.ok({})
+end
+
+function GuardedStage:close()
+  self.closed = true
+  self.leaked_at_close = self.emitter.in_flight
+end
+
+local record GuardedTools
+  const stage: GuardedStage
+end
+
+function GuardedTools:lock(_: string, _: build.Product, _: diagnostic.Cancel): diagnostic.Result<|build.Stage|>
+  return diagnostic.Result.ok(self.stage)
+end
+
+function GuardedTools:close() end
+
+local record CancelEmitter
+  in_flight: integer
+  max_active: integer
+  signalled: boolean
+  const notify: function(boolean)
+  const completed: {string}
+end
+
+function CancelEmitter:emit(module: verifier.VerifiedModule, _: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  self.in_flight = self.in_flight + 1
+  if self.in_flight > self.max_active then self.max_active = self.in_flight end
+  defer do self.in_flight = self.in_flight - 1 end
+  -- Yield once so every concurrent worker enters emit before signalling the parent.
+  async.yield()
+  if not self.signalled then
+    self.signalled = true
+    self.notify(true)
+  end
+  timer.sleep(100)
+  self.completed[#self.completed + 1] = module.ir.name
+  return emit_error("LateFailure")
+end
+
+function CancelEmitter:launcher(_: string, _: const {backend.Module}, _: diagnostic.Cancel,
+                                _: string?): diagnostic.Result<|backend.ObjectFile|>
+  return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.emit(), diagnostic.Severity.error(),
+      diagnostic.Reason.external(nil, "UnexpectedLauncher", "unexpected launcher"))})
+end
+
+function CancelEmitter:close() end
+
+function test_parent_task_cancellation_drains_workers_before_stage_close(ctx: test.Context)
+  const send, receive, close = async.channel<|boolean|>(1)
+  defer close()
+  const files = resolver.memory({
+    ["src/a.titan"] = "function f(): integer return 1 end",
+    ["src/b.titan"] = "function f(): integer return 2 end",
+    ["src/c.titan"] = "function f(): integer return 3 end",
+    ["src/d.titan"] = "function f(): integer return 4 end",
+  })
+  const emitter = CancelEmitter(0, 0, false, send, {})
+  const stage = GuardedStage(emitter, false, -1)
+  const request = build.Request({"a", "b", "c", "d"}, "out", build.Product.objects(),
+                                false, false, nil, nil, false, nil, 4)
+  const owner = async.run<|nil, nil|>(function (): nil
+    build.run(files, {"src"}, {}, nil, build.Services(pack_for(false), emitter, GuardedTools(stage)), request, active)
+    return nil
+  end)
+  receive()
+  const live_before_cancel = emitter.in_flight
+  owner:cancel()
+  const status = async.join(owner)
+  ctx:log("live=" .. live_before_cancel .. ", max_active=" .. emitter.max_active ..
+          ", leaked_at_close=" .. stage.leaked_at_close .. ", in_flight=" .. emitter.in_flight)
+  case status when cancelled() then else raise "expected cancelled owning task" end
+  test.assert(stage.closed and stage.leaked_at_close == 0 and emitter.in_flight == 0)
+  timer.sleep(150)
+  test.assert(#emitter.completed == 0)
 end

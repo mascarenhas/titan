@@ -214,10 +214,51 @@ catch
   end
 end
 
--- Cache probes and final staging stay in exact graph order. Only cache misses
--- fan out across bounded cooperative tasks, cancelling strictly-later indices
--- after a failure so the reported error matches sequential (-j 1) order.
+-- Wait for a worker Task to settle even when the owning Task is cancelled.
+local function drain_task(task: async.Task<|nil, nil|>)
+  if task:status():has_finished() then return end
+  local remove: (function (): ())?
+  defer do if remove then remove() end end
+  async.await_cleanup<|nil, nil|>(function (resolve, _, _)
+    remove = task:add_terminal_listener(function (_: async.TaskStatus<|nil, nil|>) resolve(nil) end)
+    if task:status():has_finished() then resolve(nil) end
+  end)
+end
+
+local function Job:commit_object(entry: Built)
+  if entry.reused then self.reused[#self.reused + 1] = entry.item.checked.name
+  else self.compiled[#self.compiled + 1] = entry.item.checked.name end
+  if entry.stripped then self:hash_object(entry.stripped) end
+  const input = take(self.stage:object(entry.item.checked:declared_interface(), entry.mapped, entry.stripped, entry.reused))
+  if self.link then self.inputs[#self.inputs + 1] = input end
+end
+
+-- Sequential builds stream one object at a time without buffering bytes.
+-- Parallel builds fan out only cache misses across bounded cooperative tasks,
+-- draining every worker with cancellation-immune cleanup before unwinding.
 local function Job:build_objects()
+  const limit = worker_limit(self.request.jobs)
+  if limit <= 1 then
+    for i = 1, #self.graph.ordered do
+      checkpoint(self.cancel)
+      const item = self.graph.ordered[i]
+      if self.obligations:check_only(item.unit.name) then
+        self.rechecked[#self.rechecked + 1] = item.unit.name
+      else
+        const filename = item.unit.output_stem .. ".o"
+        local files: backend.ObjectSet?, recipe: Recipe?
+        if not self.request.omit_source_records then
+          recipe = self:recipe(item)
+          if self.request.incremental then files = self:restore(item, filename, recipe) end
+        end
+        const reused = files ~= nil
+        if not files then files = self:compile(item, recipe, self.cancel) end
+        checkpoint(self.cancel)
+        self:commit_object(self:finish_object(item, filename, files, reused))
+      end
+    end
+    return
+  end
   const built: {Built}, misses: {Work} = {}, {}
   local total = 0
   for i = 1, #self.graph.ordered do
@@ -237,23 +278,19 @@ local function Job:build_objects()
       else misses[#misses + 1] = Work(total, item, filename, recipe) end
     end
   end
-  const limit = worker_limit(self.request.jobs)
   local workers = #misses
   if limit < workers then workers = limit end
-  if workers <= 1 then
-    for i = 1, #misses do
-      checkpoint(self.cancel)
-      const work = misses[i]
-      built[work.slot] = take<|Built|>(self:compile_work(work, self.cancel))
-    end
-  else
+  if workers == 1 then
+    const work = misses[1]
+    built[work.slot] = take<|Built|>(self:compile_work(work, self.cancel))
+  elseif workers > 1 then
     const pool = Pool(self.cancel, nil)
     const outcomes: {diagnostic.Result<|Built|>} = {}
     const tasks: {async.Task<|nil, nil|>} = {}
-    local next_index, joined = 1, 0
+    local next_index = 1
     defer do
-      for i = joined + 1, #tasks do tasks[i]:cancel() end
-      for i = joined + 1, #tasks do async.join(tasks[i]) end
+      for i = 1, #tasks do tasks[i]:cancel() end
+      for i = 1, #tasks do drain_task(tasks[i]) end
     end
     for i = 1, workers do
       tasks[i] = async.run<|nil, nil|>(function(): nil
@@ -274,7 +311,6 @@ local function Job:build_objects()
       end)
     end
     for i = 1, #tasks do
-      joined = i
       case async.join(tasks[i]) when failed(err) then err:raise() end
     end
     checkpoint(self.cancel)
@@ -286,12 +322,7 @@ local function Job:build_objects()
   end
   for i = 1, total do
     checkpoint(self.cancel)
-    const entry = built[i]
-    if entry.reused then self.reused[#self.reused + 1] = entry.item.checked.name
-    else self.compiled[#self.compiled + 1] = entry.item.checked.name end
-    if entry.stripped then self:hash_object(entry.stripped) end
-    const input = take(self.stage:object(entry.item.checked:declared_interface(), entry.mapped, entry.stripped, entry.reused))
-    if self.link then self.inputs[#self.inputs + 1] = input end
+    self:commit_object(built[i])
   end
 end
 
