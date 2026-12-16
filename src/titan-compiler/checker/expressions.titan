@@ -287,7 +287,9 @@ local function Frame:expression(expr: syntax.Expr, demand: integer, expected: ty
     const payload?, operation? = allocation_callee(callee)
     if payload then return self:allocate_c(span, payload, operation, args, expected, direct_local == true, site, slot) end
     return self:call(span, callee, args, nil, nil, demand, expected, list)
-  when named_call(callee, args, opener) then return self:call(span, callee, {}, args, opener, demand, expected, list)
+  when named_call(callee, args, opener) then
+    if allocation_callee(callee) then self:indirect_named(args, opener); return nil end
+    return self:call(span, callee, {}, args, opener, demand, expected, list)
   else
     case expr.kind
     when name(id) then

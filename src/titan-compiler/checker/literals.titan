@@ -163,10 +163,11 @@ local function Frame:constructor(span: source.Span, fields: const {syntax.Initia
       const item? = self.state:shape(owner)
       if item then
         case item
-        when record_type(declared, members, literal_allowed) then
+        when record_type(declared, members, literal_allowed, ctor) then
           if not literal_allowed and owner.module ~= self.state.module.name then
+            const reason = ctor and "a custom constructor" or "local fields"
             self.state:problem(span, "LiteralAuthority", "cannot construct record type '" .. ty:display() ..
-                               "' outside module '" .. owner.module .. "'")
+                               "' outside module '" .. owner.module .. "' because it has " .. reason)
             return nil
           end
           self.state:require_entry(owner.module, item, true)

@@ -91,12 +91,46 @@ local function State:label(name: syntax.Identifier, callable: types.Callable, in
   }
 end
 
-local function available_parameters(names: const {string}): string
+local function Frame:invalid_named(args: const {syntax.NamedArgument}, opener: source.Span, label: string, text: string)
+  self.state:problem(opener, label, text)
+  for i = 1, #args do self:expression(args[i].expression, 1) end
+end
+
+local function Frame:indirect_named(args: const {syntax.NamedArgument}, opener: source.Span)
+  self:invalid_named(args, opener, "NamedTarget", "named arguments require a direct Titan module function, " ..
+                     "record function, method, or fixed-arity FFI function")
+end
+
+local function named_subject(fn: types.Callable): string
+  if fn.receiver then return "method '" .. fn.module .. "." .. fn.owner.name .. ":" .. fn.name .. "'" end
+  return "function '" .. fn:qualified_name() .. "'"
+end
+
+-- Resolve once, before generic inference: ambiguous declaration names cannot
+-- select a type argument or authorize a positional slot during recovery.
+local function Frame:named_indices(fn: types.Callable, args: const {syntax.NamedArgument}, opener: source.Span,
+                                   constructor: boolean): {string: integer}?
+  const indices: {string: integer} = {}
+  for i = 1, #fn.names do
+    const name = fn.names[i]
+    if name ~= "_" or constructor then
+      if indices[name] then
+        self:invalid_named(args, opener, "DuplicateParameter", named_subject(fn) ..
+                           " has duplicate parameter name '" .. name .. "'; named arguments are unavailable")
+        return nil
+      end
+      indices[name] = i
+    end
+  end
+  return indices
+end
+
+local function available_parameters(names: const {string}, constructor: boolean?): string
   const out = strings.writer()
   defer out:close()
   local separator = "; available parameters are "
   for i = 1, #names do
-    if names[i] ~= "_" and names[i] ~= "" then
+    if (names[i] ~= "_" or constructor) and names[i] ~= "" then
       out:write(separator)
       out:write(names[i])
       separator = ", "
@@ -159,13 +193,10 @@ local function State:allocation_site(fn: types.Callable?): AllocationSite?
 end
 
 local function Frame:named(callable: types.Callable, inputs: const {types.Type}, args: const {syntax.NamedArgument},
-                           opener: source.Span, actuals: {Actual}, slots: {Slot}, prepared: {Expression}?, site: AllocationSite?)
-  const indices: {string: integer} = {}
+                           indices: {string: integer}, opener: source.Span, actuals: {Actual}, slots: {Slot},
+                           prepared: {Expression}?, site: AllocationSite?)
   local available: string?
-  for i = 1, #callable.names do
-    const name = callable.names[i]
-    if name ~= "_" then indices[name] = i end
-  end
+  const subject = named_subject(callable)
   const used: {integer: boolean} = {}
   for i = 1, #args do
     const field = args[i]
@@ -174,16 +205,15 @@ local function Frame:named(callable: types.Callable, inputs: const {types.Type},
     const expr? = (prepared and prepared[i]) or self:expression(field.expression, 1, index and inputs[index], false, nil,
                                                                  site, index)
     if index == nil then
-      available = available or available_parameters(callable.names)
-      self.state:problem(field.name.span, "UnknownArgument", "function '" .. callable:qualified_name() ..
-                         "' has no parameter named '" .. name .. "'" .. available)
+      available = available or available_parameters(callable.names, site ~= nil)
+      self.state:problem(field.name.span, "UnknownArgument", subject .. " has no parameter named '" .. name .. "'" .. available)
     elseif used[index] then
       self.state:problem(field.name.span, "DuplicateArgument", "named argument '" .. name .. "' is supplied more than once")
     else
       used[index] = true
       self.state:label(field.name, callable, index)
       if expr then
-        const context = "named argument '" .. name .. "' of function '" .. callable:qualified_name() .. "'"
+        const context = "named argument '" .. name .. "' of " .. subject
         const actual? = self.state:actual(expr, inputs[index], field.name.span, context, true)
         if actual then actuals[i], slots[index] = actual, Slot.take(i, 1) end
       end
@@ -298,6 +328,17 @@ local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {s
     end
   end
   if self.raw then self.state:problem(span, "RawCall", "a foreign function cannot call a Titan function"); return nil end
+  const site? = self.state:allocation_site(direct)
+  local indices: {string: integer}?
+  if named then
+    if not direct then self:indirect_named(named, start); return nil end
+    if declaration.vararg then
+      self:invalid_named(named, start, "NamedVariadic", "named arguments are not supported for variadic " .. named_subject(direct))
+      return nil
+    end
+    indices = self:named_indices(direct, named, start, site ~= nil)
+    if not indices then return nil end
+  end
   local sig = declaration
   local application: types.Application?, prepared: {Expression}?
   if direct then
@@ -306,7 +347,7 @@ local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {s
     if use then
       if not use:complete() then
         prepared = {}
-        if not self:select_arguments(use, args, named, expected, prepared) then return nil end
+        if not self:select_arguments(use, args, named, indices, expected, prepared) then return nil end
       end
       application = use:finish(self.state, start)
       if not application then return nil end
@@ -314,19 +355,9 @@ local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {s
     end
   end
   const actuals: {Actual}, slots: {Slot} = {}, {}
-  const site? = self.state:allocation_site(direct)
   local varargs: Varargs?
   if named then
-    if direct == nil then
-      self.state:problem(start, "NamedTarget", "named arguments require a direct Titan module function, record function, method, or fixed-arity FFI function")
-      return nil
-    end
-    if sig.vararg then
-      self.state:problem(start, "NamedVariadic", "named arguments are not supported for variadic function '" ..
-                         direct:qualified_name() .. "'")
-      return nil
-    end
-    self:named(direct, sig.inputs, named, start, actuals, slots, prepared, site)
+    self:named(direct, sig.inputs, named, indices, start, actuals, slots, prepared, site)
   else
     if not evaluated then
       evaluated = self:values(args, #sig.inputs, sig.inputs, false, sig.vararg, prepared, nil, nil, site)

@@ -859,6 +859,115 @@ function f(): integer return ffi.invoke_now(identity, 7) as integer end]]
   rejection(inspect(parse("app", source_code), {}), "TypeMismatch")
 end
 
+local function named(body: string): checker.Check
+  return inspect(parse("app", 'foreign import "named.h"\n' .. body), {})
+end
+
+local function named_error(result: checker.Check, text: string)
+  test.assert(not result.checked and #result.facts == 0)
+  for i = 1, #result.issues do
+    if strings.find(message(result.issues[i]), text, 1, true) then return end
+  end
+  raise "missing " .. text .. "; first error: " .. message(result.issues[1])
+end
+
+function test_named_available(_: test.Context)
+  const module = checked(named([[function run(): integer
+  local a: integer = ffi.ffi_reordered { right = 2, left = 1 }
+  local b: integer = ffi.ffi_keyword { repeat = 3 }
+  local w: integer = ffi.ffi_when { when = 5 }
+  local z: integer = ffi.ffi_zero {}
+  local n: integer = ffi.ffi_nullable { required = 4 }
+  return a + b + w + z + n
+end]]))
+  const body = module.functions[1].body.statements
+  const reordered = call(initializer(body[1]))
+  case reordered.slots[1] when take(index) then test.assert(index == 2) else raise "lost right-to-left permutation" end
+  case reordered.slots[2] when take(index) then test.assert(index == 1) else raise "lost left-to-right permutation" end
+  test.assert(#call(initializer(body[4])).slots == 0)
+  case call(initializer(body[5])).slots[1] when omitted(ty) then
+    case ty when foreign() then else raise "missing C null pointer conversion" end
+  else raise "nullable pointer not omitted" end
+end
+
+function test_named_bad_labels(_: test.Context)
+  const result = named([[function unknown(): integer return ffi.ffi_named { left = 1, unknown = 2 } end
+function duplicate(): integer return ffi.ffi_named { left = 1, left = 2, right = 3 } end
+function required(): integer return ffi.ffi_nullable { pointer = nil } end]])
+  named_error(result, "function 'ffi.ffi_named' has no parameter named 'unknown'")
+  named_error(result, "named argument 'left' is supplied more than once")
+  named_error(result, "parameter 'required' of type foreign int cannot be omitted because it does not accept nil")
+end
+
+function test_named_unavailable(_: test.Context)
+  const result = inspect(parse("app", [[foreign import "named_unavailable.h"
+local function run()
+  ffi.ffi_old {}
+  ffi.ffi_unnamed {}
+  ffi.ffi_partial {}
+  ffi.ffi_duplicate {}
+  ffi.ffi_conflict {}
+end]]), {})
+  const names = {"ffi_old", "ffi_unnamed", "ffi_partial", "ffi_duplicate", "ffi_conflict"}
+  for i = 1, #names do
+    named_error(result, "parameter names are unavailable for foreign function 'ffi." .. names[i] ..
+                        "' because its prototypes do not provide one complete unambiguous list")
+  end
+  test.assert(#result.issues == #names)
+end
+
+function test_named_indirect(_: test.Context)
+  const result = named([[local function callback(cb: foreign ffi_callback): integer
+  return cb { value = 1 } as integer
+end
+local function constructors()
+  local one = foreign ffi_int.new {}
+  local many = foreign ffi_int.new_array { count = 2 }
+end]])
+  rejection(result, "NamedTarget")
+  test.assert(#result.issues == 3)
+  for i = 1, #result.issues do
+    test.assert(strings.find(message(result.issues[i]), "named arguments require a direct Titan module function", 1, true) ~= nil)
+  end
+end
+
+function test_named_variadic(_: test.Context)
+  const result = named("function run():integer return ffi.ffi_variadic {fixed=1} end")
+  named_error(result, "named arguments are not supported for variadic function 'ffi.ffi_variadic'")
+end
+
+function test_named_positional_arity(_: test.Context)
+  const result = named("function run():integer return ffi.ffi_strict(1) end")
+  named_error(result, "function 'ffi.ffi_strict' called with 1 arguments but expects 2")
+end
+
+function test_named_record_omissions(_: test.Context)
+  const module = checked(named([[record Inner note: string? enabled: boolean end
+record Outer child: Inner? enabled: boolean payload: value end
+local record PointerBox pointer: foreign *ffi_node end
+local function construct(): Outer
+  local empty: Outer = {}
+  local partial: Outer = {enabled=true}
+  local nested: Outer = {child={}}
+  local duplicate: Inner = {note="first", note="last"}
+  local pointer: PointerBox = {}
+  return partial
+end]]))
+  const body = module.functions[4].body.statements
+  case initializer(body[4]).kind
+  when record_literal(_, actuals, slots) then
+    test.assert(#actuals == 2 and #slots == 2)
+    test.assert(actuals[1].expr.span:text() == '"first"' and actuals[2].expr.span:text() == '"last"')
+    case slots[1] when take(i) then test.assert(i == 2) else raise "missing final note" end
+    case slots[2] when omitted() then else raise "missing enabled omission" end
+  else raise "not an Inner literal" end
+  case initializer(body[5]).kind when record_literal(_, _, slots) then
+    case slots[1] when omitted(step) then
+      case step when foreign() then else raise "pointer omission was not a C null" end
+    else raise "pointer was not omitted" end
+  else raise "not a PointerBox literal" end
+end
+
 function test_query_recovery(_: test.Context)
   const service = client()
   defer service:close()

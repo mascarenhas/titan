@@ -1095,6 +1095,189 @@ local function library(text: string): checker.CheckedModule
   return checked(inspect(tree, {}))
 end
 
+local function named_issues(result: checker.Check, fragment: string, count: integer)
+  test.assert(not result.checked and #result.facts == 0)
+  local matches = 0
+  for i = 1, #result.issues do
+    if strings.find(located(result.issues[i]).message, fragment, 1, true) then matches = matches + 1 end
+  end
+  test.assert(matches == count, "expected " .. count .. " occurrences of " .. fragment .. ", found " .. matches)
+end
+
+function test_named_duplicate_formals(_: test.Context)
+  const result = inspect(assemble(file("app", [[function bad(x: integer, x: integer) end
+record WithMembers end
+function WithMembers.make(x: integer, x: integer) end
+function WithMembers:apply(x: integer, x: integer) end
+record DuplicateFields x: integer x: integer end
+function use()
+  local receiver = WithMembers.new {}
+  bad { x = 1 }
+  WithMembers.make { x = 1 }
+  receiver:apply { x = 1 }
+  DuplicateFields.new { x = 1 }
+end]], 1)), {})
+  named_issues(result, "duplicate parameter 'x' in declaration", 3)
+  named_issues(result, "has duplicate parameter name 'x'; named arguments are unavailable", 4)
+end
+
+function test_named_normalization(_: test.Context)
+  const module = program([[local function local_pick(as_float: float, as_value: value, maybe: integer?, enabled: boolean): float
+  return as_float
+end
+function public_pick(first: integer, second: float): float return second end
+function run(): float
+  local a: float = local_pick { as_value = "boxed", as_float = 1 }
+  local b: float = public_pick { second = 2, first = 1 }
+  return a + b
+end]])
+  const body = module.functions[3].body
+  const _, first = binding_value(body.statements[1])
+  const _, second = binding_value(body.statements[2])
+  const local_call, public_call = call(first), call(second)
+  test.assert(#local_call.actuals == 2 and #local_call.slots == 4)
+  assert_slot(local_call.slots[1], 2, 1)
+  assert_slot(local_call.slots[2], 1, 1)
+  case local_call.actuals[1].conversion when wrap(ty) then test.assert(ty:same(types.Type.value()))
+  else raise "lost the value conversion" end
+  case local_call.actuals[2].conversion when int_to_float() then
+  else raise "lost the integer-to-float conversion" end
+  case local_call.slots[3] when omitted(step) then
+    case step when wrap(ty) then test.assert(ty:same(types.Type.integer():optional()))
+    else raise "lost the optional nil" end
+  else raise "unexpected third actual" end
+  case local_call.slots[4] when omitted(step) then
+    case step when test(ty) then test.assert(ty:same(types.Type.boolean()))
+    else raise "missing nil-to-boolean conversion" end
+  else raise "unexpected fourth actual" end
+  test.assert(#public_call.actuals == 2 and #public_call.slots == 2)
+  assert_slot(public_call.slots[1], 2, 1)
+  assert_slot(public_call.slots[2], 1, 1)
+end
+
+function test_named_imports(_: test.Context)
+  const lib = library([[record Empty end
+record Box amount: float? end
+function Box.make(amount: float?): Box return Box.new { amount = amount } end
+function Box:sum(delta: float, spare: float?): float return delta end
+function mix(left: integer, right: float): float return right end
+function zero(): integer return 0 end]])
+  const client = checked(consumer([[local p = import "utils"
+function run(box: p.Box?): float
+  local empty: p.Empty = p.Empty.new {}
+  local empty_literal: p.Empty = {}
+  local direct: p.Box = p.Box.new {}
+  local made: p.Box = p.Box.make {}
+  return p.mix { right = 2, left = 1 } + box:sum { delta = 3 }
+      + p.Box.make { amount = 1 }:sum { delta = 4 } + p.zero {}
+end]], lib:source_view()))
+  const _, made = binding_value(client.functions[1].body.statements[4])
+  case call(made).callee when direct(fn) then test.assert(fn.module == "utils" and fn:qualified_name() == "Box.make")
+  else raise "lost imported static declaration" end
+  test.assert(returned(client.functions[1].body).ty:same(types.Type.float()))
+end
+
+function test_named_one_result(_: test.Context)
+  const module = program([[function pair(): (integer, string) return 7, "extra" end
+function take(first: integer, second: string?): integer return first end
+function run(): integer return take { first = pair() } end]])
+  const plan = call(returned(module.functions[3].body))
+  test.assert(#plan.actuals == 1 and #plan.slots == 2)
+  assert_slot(plan.slots[1], 1, 1)
+  assert_demand(call(plan.actuals[1].expr), 1)
+  case plan.slots[2] when omitted() then else raise "named argument leaked a second result" end
+end
+
+function test_named_diagnostics(_: test.Context)
+  const prefix = [[function target(required: integer, optional: string?): integer return required end
+function run(): integer return target ]]
+  const missing = reject(prefix .. "{} end", "MissingArgument")
+  test.assert(missing.message == "type error: parameter 'required' of type integer cannot be omitted because it does not accept nil")
+  const unknown = reject(prefix .. "{required=1,unknown=2} end", "UnknownArgument")
+  test.assert(unknown.message == "type error: function 'target' has no parameter named 'unknown'; available parameters are required, optional")
+  const duplicate = reject(prefix .. "{required=1,required=2} end", "DuplicateArgument")
+  test.assert(duplicate.message == "type error: named argument 'required' is supplied more than once")
+  const mismatch = reject(prefix .. "{required='wrong'} end", "TypeMismatch")
+  test.assert(mismatch.message == "type error: types in named argument 'required' of function 'target' do not match, expected integer but found string")
+end
+
+function test_named_indirect_values(_: test.Context)
+  const direct = "function direct(x:integer):integer return x end "
+  const cases = {
+    direct .. "function run():integer local f:function(integer):integer=direct return f{x=1} end",
+    "function run():integer return (function(x:integer):integer return x end){x=1} end",
+    "record Box end function Box:add(x:integer):integer return x end function run(box:Box):integer local f=box:add return f{x=1} end",
+    direct .. "function run():integer local fs:{function(integer):integer}={direct} return fs[1]{x=1} end",
+  }
+  for i = 1, #cases do
+    const bad = reject(cases[i], "NamedTarget")
+    test.assert(strings.find(bad.message, "named arguments require a direct Titan module function", 1, true) ~= nil)
+  end
+end
+
+function test_named_variadic_declarations(_: test.Context)
+  const result = inspect(assemble(file("app", [[record Box end
+function variadic(fixed: integer, ...: integer): integer return fixed end
+function Box:variadic(fixed: integer, ...: integer): integer return fixed end
+function bad_function(): integer return variadic { fixed = 1 } end
+function bad_method(box: Box): integer return box:variadic { fixed = 1 } end]], 1)), {})
+  named_issues(result, "named arguments are not supported for variadic function 'variadic'", 1)
+  named_issues(result, "named arguments are not supported for variadic method 'app.Box:variadic'", 1)
+end
+
+function test_named_missing_fields(_: test.Context)
+  const result = inspect(assemble(file("app", [[record Required first: integer second: string end
+function make(): Required return {} end]], 1)), {})
+  named_issues(result, "field 'first' of record 'app.Required' cannot be omitted", 1)
+  named_issues(result, "field 'second' of record 'app.Required' cannot be omitted", 1)
+end
+
+function test_named_local_fields(_: test.Context)
+  const module = program([[record Secret local hidden: string? shown: boolean end
+function make(): Secret
+  local empty: Secret = {}
+  local partial: Secret = { shown = true }
+  return partial
+end]])
+  for i = 1, 2 do
+    const _, value = binding_value(module.functions[2].body.statements[i])
+    case value.kind when record_literal(_, actuals, slots) then
+      test.assert(#actuals == i - 1 and #slots == 2)
+      case slots[1] when omitted() then else raise "lost hidden field omission" end
+    else raise "not a local literal" end
+  end
+end
+
+function test_named_private_fields(_: test.Context)
+  const lib = library([[record Box local hidden: string? shown: boolean end
+function make(): Box return {} end]])
+  const head = "local p = import 'utils' "
+  const bad = consumer(head .. [[function empty(): p.Box return {} end
+function partial(): p.Box return {shown=true} end]], lib:source_view())
+  named_issues(bad, "cannot construct record type 'utils.Box' outside module 'utils' because it has local fields", 2)
+  const ctor = consumer(head .. "function bad():p.Box return p.Box.new {} end", lib:source_view())
+  named_issues(ctor, "trying to access invalid record function 'new'", 1)
+  const custom = library("record Box item:integer end function Box.new(item:integer):Box return {item=item+1} end")
+  named_issues(consumer(head .. "function bad():p.Box return {item=1} end", custom:source_view()),
+               "outside module 'utils' because it has a custom constructor", 1)
+end
+
+function test_named_public_fields(_: test.Context)
+  const lib = library("record Public label: string? enabled: boolean payload: value end")
+  const client = checked(consumer([[local p = import "utils"
+function empty(): p.Public return {} end
+function partial(): p.Public return { label = "set" } end
+function via_new(): p.Public return p.Public.new {} end]], lib:source_view()))
+  for i = 1, 2 do
+    case returned(client.functions[i].body).kind when record_literal(_, actuals, slots) then
+      test.assert(#actuals == i - 1 and #slots == 3)
+    else raise "not an imported record literal" end
+  end
+  const plan = call(returned(client.functions[3].body))
+  test.assert(#plan.actuals == 0 and #plan.slots == 3)
+  for i = 1, #plan.slots do case plan.slots[i] when omitted() then else raise "expected omission" end end
+end
+
 local function union_requirement(module: checker.CheckedModule, public_count: integer): integer?
   for i = 1, #module.requirements do
     case module.requirements[i]

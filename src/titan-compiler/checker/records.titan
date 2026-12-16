@@ -58,7 +58,6 @@ local function State:record_signature(decl: syntax.Decl, order: integer, name: s
   const scheme? = self:owner_scheme(owner)
   const names: {string}, inputs: {types.Type}, members: {types.Field} = {}, {}, {}
   const seen: {string: boolean} = {}
-  const before = #self.issues
   for i = 1, #fields do
     const field = fields[i]
     const key = field.name.text
@@ -84,7 +83,9 @@ local function State:record_signature(decl: syntax.Decl, order: integer, name: s
       self:field_fact(field.name.span, owner, members[pos])
     end
   end
-  if #self.issues ~= before or #members ~= #fields then return end
+  -- A duplicate field still has a complete constructor signature. Keep it
+  -- for named-call recovery; the module's errors prevent publication.
+  if #members ~= #fields then return end
   const override? = self.defs.overrides[name.text]
   local ctor: types.Callable?
   if override then ctor = self.defs.symbols[override]
@@ -158,8 +159,7 @@ local function Frame:constructor_access(symbol: Symbol, span: source.Span, write
         if view then case view when record_type(_, _, _, visible) then ctor = visible end end
       end
       if not ctor then
-        self.state:problem(span, "PrivateConstructor", "member 'new' not found inside record '" ..
-                           module .. "." .. owner.name .. "'")
+        self.state:problem(span, "PrivateConstructor", "trying to access invalid record function 'new'")
         return nil
       end
       if write then self.state:problem(span, "FunctionAssignment", "trying to assign to a function") end

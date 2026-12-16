@@ -2,7 +2,7 @@
 // Each compiler host checks both destinations against the same target packs.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { buildQuery } from './llvm_worker.mjs';
@@ -30,7 +30,9 @@ const cases = mode
     'raw_automatic_extent_and_character_array', 'raw_numeric_loop', 'rvalue_field_const_address', 'scope_adoption',
     'stable_subobject_address', 'variadic_witness']
   : ['aggregate_plans', 'callback_and_aliases', 'character_identity', 'closed_completion', 'counter_calls',
-    'foreign_diagnostics', 'qualified_storage', 'query_recovery', 'transitive_copies', 'variadic_and_layout_closure'];
+    'foreign_diagnostics', 'named_available', 'named_bad_labels', 'named_indirect', 'named_positional_arity',
+    'named_record_omissions', 'named_unavailable', 'named_variadic', 'qualified_storage', 'query_recovery',
+    'transitive_copies', 'variadic_and_layout_closure'];
 const expected = cases.map(name => `${suite}.test_${name}`);
 
 function check(host, destination, status, output) {
@@ -38,6 +40,7 @@ function check(host, destination, status, output) {
   assert.equal(status, 0, `${host} -> ${destination}`);
   const observed = [...output.matchAll(/^\[ +OK \] (\S+)/gm)].map(hit => hit[1]);
   assert.deepEqual(observed.sort(), expected);
+  writeFileSync(join(root, host, `${destination}.log`), output);
   console.log(`${host} -> ${destination}: ${expected.length} FFI cases passed`);
 }
 

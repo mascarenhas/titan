@@ -339,20 +339,15 @@ local function needs_context(expr: syntax.Expr): boolean
   return false
 end
 
-local function formal_index(fn: types.Callable, label: string): integer?
-  for i = 1, #fn.names do if fn.names[i] == label and label ~= "_" then return i end end
-  return nil
-end
-
 local function Frame:select_arguments(use: Selection, args: const {syntax.Expr}, named: (const {syntax.NamedArgument})?,
-                                      expected: types.Type?, prepared: {Expression}): boolean
+                                      indices: {string: integer}?, expected: types.Type?, prepared: {Expression}): boolean
   const sig = use.fn.declared
   use:select(sig.results[1], expected)
   const n = named and #named or #args
   for i = 1, n do
     if use:complete() then break end
     local index: integer? = i
-    if named then index = formal_index(use.fn, named[i].name.text) end
+    if named then index = indices[named[i].name.text] end
     const pattern? = index and (sig.inputs[index] or sig.vararg)
     const source_expr = named and named[i].expression or args[i]
     if pattern and use:open(pattern) and not needs_context(source_expr) then

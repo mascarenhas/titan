@@ -179,13 +179,22 @@ end
 local function Frame:c_named(proto: cmodel.Prototype, name: string, args: const {syntax.NamedArgument},
                              opener: source.Span, actuals: {Actual}, slots: {Slot})
   const labels: {string: integer} = {}
+  -- An old-style C99 declaration has an open tail with no fixed parameters;
+  -- (void) is the distinct, known-empty prototype.
+  local unavailable = proto.variadic and #proto.inputs == 0
   for i = 1, #proto.inputs do
     const label? = proto.names[i]
-    if not label or label == "" or label == "_" or labels[label] then
-      self.state:problem(opener, "NamedTarget", "named arguments require a C prototype with unique parameter names")
-      return
-    end
-    labels[label] = i
+    if not label or label == "" or labels[label] then unavailable = true; break end
+    if label ~= "_" then labels[label] = i end
+  end
+  if unavailable then
+    self:invalid_named(args, opener, "NamedTarget", "parameter names are unavailable for foreign function '" .. name ..
+                       "' because its prototypes do not provide one complete unambiguous list")
+    return
+  end
+  if proto.variadic then
+    self:invalid_named(args, opener, "NamedVariadic", "named arguments are not supported for variadic function '" .. name .. "'")
+    return
   end
   const used: {integer: boolean} = {}
   for i = 1, #args do
@@ -224,10 +233,7 @@ local function Frame:c_call(span: source.Span, callee: Callee, proto: cmodel.Pro
     when foreign(_, pointer) then
       local declared = false
       if pointer then case pointer.kind when function_address() then declared = true end end
-      if (pointer and not declared) or proto.variadic then
-        self.state:problem(opener, "NamedTarget", "named arguments require a direct Titan module function, record function, method, or fixed-arity FFI function")
-        return nil
-      end
+      if pointer and not declared then self:indirect_named(named, opener); return nil end
     end
     self:c_named(proto, name, named, opener, actuals, slots)
   else
