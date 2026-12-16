@@ -1,0 +1,22 @@
+--- One budget spans every metadata directory and page read by this job.
+local protobuf = import "protobuf"
+local reflect = import "reflect"
+
+record Reader
+  local const budget: protobuf.DecodeBudget
+end
+
+function Reader.new(work: integer, elements: integer, allocation_bytes: integer,
+                    max_depth: integer): Reader
+  return { budget = protobuf.DecodeBudget(work, elements, allocation_bytes, max_depth) }
+end
+
+-- The caller has verified the envelope checksum. The ordinary reader can
+-- decode untrusted bytes and needs no extra source of authority.
+function Reader:admit(envelope_digest: string): boolean
+  return true
+end
+
+function Reader:decode(bytes: string, descriptor: reflect.Type): value
+  return protobuf.deserialize_metered(bytes, descriptor, self.budget)
+end

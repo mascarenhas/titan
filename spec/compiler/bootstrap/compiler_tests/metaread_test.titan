@@ -1,0 +1,43 @@
+local test = import "test"
+local strings = import "string"
+local reflect = import "reflect"
+local metaread = import "titan-compiler.metaread"
+
+record Page
+  const row: integer
+end
+
+local function rejected(action: function (), expected: string)
+  do
+    action()
+  catch
+    test.assert(error == expected)
+    return
+  end
+  raise "accepted an unauthorized S1 read: " .. expected
+end
+
+-- A runner installs one immutable digest set per state, before any read.
+function test_runner_owned_manifest(_: test.Context)
+  rejected(function () metaread.Reader(1000, 1, 4096, 2) end,
+           "metadata: S1 manifest not installed")
+  const trusted = strings.rep("\0", 31) .. "a"
+  const replaced = strings.rep("\0", 31) .. "b"
+  rejected(function () metaread.install_manifest({trusted, "bad"}) end,
+           "metadata: invalid S1 digest")
+  metaread.install_manifest({trusted})
+  rejected(function () metaread.install_manifest({replaced}) end,
+           "metadata: S1 manifest already installed")
+  const reader = metaread.Reader(1000, 1, 4096, 2)
+  const descriptor = reflect.Type.is_named(reflect.NamedType("compiler_tests.metaread_test.Page"))
+  const blocked = function () reader:decode("\8\128", descriptor) end
+  rejected(blocked, "metadata: unapproved S1 envelope")
+  test.assert(reader:admit(trusted))
+  const first: Page = reader:decode("\8\2", descriptor)
+  const second: Page = reader:decode("\8\4", descriptor)
+  test.assert(first.row == 1 and second.row == 2)
+  test.assert(not reader:admit(replaced))
+  rejected(blocked, "metadata: unapproved S1 envelope")
+  const other = metaread.Reader(1000, 1, 4096, 2)
+  rejected(function () other:decode("", descriptor) end, "metadata: unapproved S1 envelope")
+end

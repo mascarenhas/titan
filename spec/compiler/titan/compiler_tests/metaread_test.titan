@@ -1,0 +1,25 @@
+local test = import "test"
+local strings = import "string"
+local reflect = import "reflect"
+local metaread = import "titan-compiler.metaread"
+
+record Page
+  const rows: const {integer}
+end
+
+function test_pages_share_job_budget(_: test.Context)
+  const reader = metaread.Reader(1024, 1, 16384, 3)
+  const descriptor = reflect.Type.is_named(reflect.NamedType("compiler_tests.metaread_test.Page"))
+  const wire = "\10\3\26\1\2"
+  test.assert(reader:admit(strings.rep("a", 32)))
+  const page: Page = reader:decode(wire, descriptor)
+  test.assert(#page.rows == 1 and page.rows[1] == 1)
+  test.assert(reader:admit(strings.rep("b", 32)))
+  do
+    reader:decode(wire, descriptor)
+  catch
+    test.assert(error == "protobuf: decode element limit exceeded")
+    return
+  end
+  raise "a second envelope reset the reader's element budget"
+end

@@ -1,0 +1,42 @@
+--- S0 builds this module only into S1. Its codec predates bounded decoding.
+local protobuf = import "protobuf"
+local reflect = import "reflect"
+
+local approved: {string: boolean}? = nil
+
+--- Install the isolated runner's independently computed envelope digests.
+-- A subsequent job with new inputs needs a fresh state, not an append API.
+function install_manifest(digests: const {string})
+  if approved ~= nil then raise "metadata: S1 manifest already installed" end
+  const snapshot: {string: boolean} = {}
+  for index = 1, #digests do
+    const digest? = digests[index]
+    if digest == nil or #digest ~= 32 then raise "metadata: invalid S1 digest" end
+    snapshot[digest] = true
+  end
+  approved = snapshot
+end
+
+record Reader
+  local const manifest: {string: boolean}
+  local admitted: boolean
+end
+
+function Reader.new(work: integer, elements: integer, allocation_bytes: integer,
+                    max_depth: integer): Reader
+  if work < 0 or elements < 0 or allocation_bytes < 0 or max_depth < 0 then
+    raise "protobuf: negative decode budget"
+  end
+  if approved == nil then raise "metadata: S1 manifest not installed" end
+  return { manifest = approved, admitted = false }
+end
+
+function Reader:admit(envelope_digest: string): boolean
+  self.admitted = self.manifest[envelope_digest] == true
+  return self.admitted
+end
+
+function Reader:decode(bytes: string, descriptor: reflect.Type): value
+  if not self.admitted then raise "metadata: unapproved S1 envelope" end
+  return protobuf.deserialize(bytes, descriptor)
+end
