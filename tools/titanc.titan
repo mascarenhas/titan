@@ -58,6 +58,7 @@ local record Options
   compile_only: boolean
   static_link: boolean
   incremental: boolean
+  omit_source_records: boolean
   verbose: boolean
   emit_ir: boolean
   check_provider: boolean
@@ -86,6 +87,7 @@ local function lint_conflict(config: Options): string?
   if config.static_link then return "--static" end
   if config.source_first then return "--source-first" end
   if config.incremental then return "--incremental" end
+  if config.omit_source_records then return "--no-source-records" end
   if config.emit_ir then return "--emit-llvm" end
   if config.support then return "--provider-support" end
   if config.check_provider then return "--check-provider" end
@@ -102,7 +104,8 @@ local function options(args: {string}): Options
   const config: Options = {
     sources = {}, binaries = {}, roots = {}, includes = {}, defines = {}, source_first = false,
     output = nil, manifest = nil, destination = variable("TITAN_TARGET"), executable = nil,
-    compile_only = false, static_link = false, incremental = false, verbose = false, emit_ir = false,
+    compile_only = false, static_link = false, incremental = false, omit_source_records = false,
+    verbose = false, emit_ir = false,
     check_provider = false, support_only = false, planned = {},
     exports = {}, directives = {}, areas = {}, excluded = {}, linting = false, testing = false,
   }
@@ -160,6 +163,7 @@ local function options(args: {string}): Options
     elseif arg == "-c" or arg == "--compile-only" then config.compile_only = true
     elseif arg == "--static" then config.static_link = true
     elseif arg == "--incremental" then config.incremental = true
+    elseif arg == "--no-source-records" then config.omit_source_records = true
     elseif arg == "--emit-llvm" then config.emit_ir = true
     elseif arg == "-v" or arg == "--verbose" then config.verbose = true
     elseif arg == "-q" or arg == "--quiet" then config.verbose = false
@@ -187,7 +191,7 @@ local function options(args: {string}): Options
     if config.provider_root and config.support_only then raise Usage("--provider-root conflicts with --support-only") end
     if config.executable or config.output or config.compile_only or config.static_link or config.incremental or
        config.emit_ir or config.source_first or #config.sources > 0 or #config.binaries > 0 or
-       #config.defines > 0 or #config.includes > 0 or #config.exports > 0 or config.support then
+       #config.defines > 0 or #config.includes > 0 or #config.exports > 0 or config.support or config.omit_source_records then
       raise Usage("--check-provider does not accept build or search options")
     end
     return config
@@ -197,6 +201,9 @@ local function options(args: {string}): Options
   end
   if config.support and (config.compile_only or config.executable) then
     raise Usage("--provider-support requires a library build")
+  end
+  if config.omit_source_records and (config.incremental or config.compile_only) then
+    reject("--no-source-records cannot be combined with --incremental or --compile-only")
   end
   if config.compile_only and config.executable then raise Usage("--exe cannot be combined with --compile-only") end
   if #config.exports > 0 and (config.compile_only or config.executable) then
@@ -425,7 +432,8 @@ function run(args: {string}, inspected: (function(string))?): integer
   local exports: (const {types.LinkInput})?
   if #config.exports > 0 then exports = config.exports as const {types.LinkInput} end
   const request = build.Request(config.roots as const {string}, config.output or ".", product(config),
-                                config.incremental and not config.emit_ir, config.output == nil, exports, config.support)
+                                config.incremental and not config.emit_ir, config.output == nil, exports, config.support,
+                                config.omit_source_records)
   const result = take(compiler:build(request, Active()))
   if config.verbose then
     report("compiled", result.compiled); report("reused", result.reused)

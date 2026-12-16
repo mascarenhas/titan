@@ -36,12 +36,15 @@ record Request
   const source_adjacent: boolean
   const exports: (const {types.LinkInput})?
   const support: string?
+  const omit_source_records: boolean
 end
 
 function Request.new(roots: const {string}, output: string, product: Product, incremental: boolean,
-                     source_adjacent: boolean?, exports: (const {types.LinkInput})?, support: string?): Request
+                     source_adjacent: boolean?, exports: (const {types.LinkInput})?, support: string?,
+                     omit_source_records: boolean?): Request
   return {roots = roots, output = output, product = product, incremental = incremental,
-          source_adjacent = source_adjacent == true, exports = exports, support = support}
+          source_adjacent = source_adjacent == true, exports = exports, support = support,
+          omit_source_records = omit_source_records == true}
 end
 
 record Services
@@ -125,7 +128,7 @@ local record Job
   link: boolean
 end
 
-local function Job:compile(item: resolver.SourceModule, recipe: Recipe): backend.ObjectSet
+local function Job:compile(item: resolver.SourceModule, recipe: Recipe?): backend.ObjectSet
   const checked = item.checked
   const environment? = checked.environment
   if environment then
@@ -135,28 +138,33 @@ local function Job:compile(item: resolver.SourceModule, recipe: Recipe): backend
   const verified = take(physical.lower(ir, self.cancel))
   const emitted = take(self.services.emitter:emit(verified, self.cancel))
   checkpoint(self.cancel)
-  const source_record = recipe:certificate(item.checked, verified.ir.declared, emitted.companions)
-  const sealed = take(objects.seal(emitted, source_record, self.services.pack.spec, verified.ir.declared))
   self.compiled[#self.compiled + 1] = item.checked.name
-  return sealed
+  if not recipe then return emitted end
+  const source_record = recipe:certificate(item.checked, verified.ir.declared, emitted.companions)
+  return take(objects.seal(emitted, source_record, self.services.pack.spec, verified.ir.declared))
 end
 
 local function Job:object(item: resolver.SourceModule)
-  const recipe = self:recipe(item)
   const filename = item.unit.output_stem .. ".o"
-  local files: backend.ObjectSet?
-  if self.request.incremental then files = self:restore(item, filename, recipe) end
+  local files: backend.ObjectSet?, recipe: Recipe?
+  if not self.request.omit_source_records then
+    recipe = self:recipe(item)
+    if self.request.incremental then files = self:restore(item, filename, recipe) end
+  end
   const reused = files ~= nil
   if files then self.reused[#self.reused + 1] = item.checked.name
   else files = self:compile(item, recipe) end
   checkpoint(self.cancel)
   -- Physical producer filenames never select the cache path. Map the canonical
   -- logical stem identically for a fresh primary or a restored certificate.
-  const mapped = backend.ObjectSet(backend.ObjectFile(filename, files.primary.bytes), files.companions, files.ir_text)
+  local mapped = backend.ObjectSet(backend.ObjectFile(filename, files.primary.bytes), files.companions, files.ir_text)
   local stripped: backend.ObjectSet?
   if self.link then
-    stripped = take<|backend.ObjectSet|>(objects.for_link(mapped, self.services.pack.spec))
+    stripped = take<|backend.ObjectSet|>(objects.for_link(mapped, self.services.pack.spec, item.checked.name))
     self:hash_object(stripped)
+    -- Link-only publication uses the checked public bytes, not an
+    -- independently serialized (or accidentally reusable) loose object.
+    if self.request.omit_source_records then mapped = stripped end
   end
   const input = take(self.stage:object(item.checked:declared_interface(), mapped, stripped, reused))
   if self.link then self.inputs[#self.inputs + 1] = input end
@@ -200,6 +208,11 @@ function run(files: resolver.Files, source_roots: const {string}, binary_roots: 
   const roots = unique_roots(request.roots)
   if #roots == 0 then fail("MissingRoots", "at least one module name is required") end
   if request.output == "" then fail("OutputDirectory", "output directory cannot be empty") end
+  if request.omit_source_records then
+    local conflicts = request.incremental
+    case request.product when objects() then conflicts = true end
+    if conflicts then fail("SourceRecords", "--no-source-records cannot be combined with --incremental or --compile-only") end
+  end
   const stage = take(services.tools:lock(request.output, request.product, cancel))
   defer stage:close()
   checkpoint(cancel)

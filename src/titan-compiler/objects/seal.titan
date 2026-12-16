@@ -125,9 +125,10 @@ end
 
 --- Strip cache-only sections. Call on both fresh and restored sets before
 -- linking or archiving; a public-only input still receives structural checks.
-function for_link(files: backend.ObjectSet, target: targets.TargetSpec): diagnostic.Result<|backend.ObjectSet|>
+function for_link(files: backend.ObjectSet, target: targets.TargetSpec,
+                  module_name: string?): diagnostic.Result<|backend.ObjectSet|>
   return protect(files.primary.name, function (): backend.ObjectSet
-    const original = bind(files, target, nil, Budget(nil, nil, 0, 0))
+    const original = bind(files, target, module_name, Budget(nil, nil, 0, 0))
     if not original.image.private_bytes then return files end
     take(metadata.checksum(source_bytes(original.image), true))
     return transform(files, original, target, nil)
