@@ -153,3 +153,62 @@ function test_incompatible_operations_are_refused(_: test.Context)
   wrong_step:seal(tir.Body({a}, {tir.Inst({value}, op, span)}, tir.Term.ret({})))
   rejected(semantic(scalar_symbol({int}, {}), {wrong_step}), "ForControl")
 end
+
+local function compare_graph(left: types.Type, right: types.Type, mode: types.Comparison): diagnostic.Result<|tir.TirModule|>
+  const span = location()
+  const a, b = tir.Def(left, nil, span), tir.Def(right, nil, span)
+  const out = tir.Def(bool, nil, span)
+  const op = tir.Op.compare(tir.Predicate.eq(), a, b, mode)
+  const entry = tir.Block(span)
+  if tir.effects(op).raises then
+    const done, failed, dropped = tir.Block(span), tir.Block(span), tir.Block(span)
+    const err, trace = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+    const normal = result_edge(done, {out})
+    const failure = result_edge(failed, {tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)})
+    entry:seal(tir.Body({a, b}, {}, tir.Term.invoke(op, normal, failure, tir.Edge(dropped, {}), span)))
+    const res = tir.Def(bool, nil, span)
+    done:seal(tir.Body({res}, {}, tir.Term.ret({res})))
+    failed:seal(tir.Body({err, trace}, {}, tir.Term.propagate(err, trace)))
+    dropped:seal(tir.Body({}, {}, tir.Term.unwind()))
+    return semantic(scalar_symbol({left, right}, {bool}), {entry, done, failed, dropped})
+  end
+  entry:seal(tir.Body({a, b}, {tir.Inst({out}, op, span)}, tir.Term.ret({out})))
+  return semantic(scalar_symbol({left, right}, {bool}), {entry})
+end
+
+function test_option_map_equality_uses_raw_comparison(_: test.Context)
+  const map_si = types.Type.map(string_type, int)
+  const map_vv = types.Type.map(value_type, value_type)
+  const opt_map = map_si:optional()
+  const raw = types.Comparison.raw()
+  const map_eq = types.Comparison.map()
+  -- Option-of-Map comparisons must use raw equality (no __eq dispatch) and refuse map() mode.
+  const opt_pairs: const {{types.Type}} = {
+    {opt_map, map_si},
+    {map_si, opt_map},
+    {opt_map, opt_map},
+    {opt_map, value_type},
+    {value_type, opt_map},
+    {opt_map, map_vv},
+  }
+  for i = 1, #opt_pairs do
+    const pair = opt_pairs[i]
+    ok(compare_graph(pair[1], pair[2], raw))
+    rejected(compare_graph(pair[1], pair[2], map_eq), "Comparison")
+  end
+  -- Unrequired Map comparisons still require map() mode and refuse raw().
+  const direct_pairs: const {{types.Type}} = {
+    {map_si, map_si},
+    {map_si, value_type},
+    {value_type, map_si},
+  }
+  for i = 1, #direct_pairs do
+    const pair = direct_pairs[i]
+    ok(compare_graph(pair[1], pair[2], map_eq))
+    rejected(compare_graph(pair[1], pair[2], raw), "Comparison")
+  end
+  -- Incompatible Option-of-Map vs scalar stays rejected in both modes; nil equality stays raw.
+  rejected(compare_graph(opt_map, int, raw), "Comparison")
+  rejected(compare_graph(opt_map, int, map_eq), "Comparison")
+  ok(compare_graph(opt_map, types.Type.nil_type(), raw))
+end

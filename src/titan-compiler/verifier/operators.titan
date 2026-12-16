@@ -74,10 +74,13 @@ local function Module:valid_comparison(op: tir.Predicate, mode: types.Comparison
   if not equality(op) then return false end
   case mode
   when map() then
-    return (is_map(x) and (is_map(y) or y:same(value_type))) or (is_map(y) and x:same(value_type))
+    return (is_map(a) and (is_map(b) or b:same(value_type))) or (is_map(b) and a:same(value_type))
   when raw() then
     if x:same(nil_type) or y:same(nil_type) then return true end
-    return not is_map(x) and not is_map(y) and (x:same(y) or x:same(value_type) or y:same(value_type))
+    if is_map(x) or is_map(y) then
+      return (a ~= x or b ~= y) and (is_map(x) or x:same(value_type)) and (is_map(y) or y:same(value_type))
+    end
+    return x:same(y) or x:same(value_type) or y:same(value_type)
   when identity() then
     case x
     when nominal(id, args) then
