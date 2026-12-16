@@ -9,6 +9,7 @@ local const bool_rep = abi.Rep.i32()
 local const offset_rep = abi.Rep.stack_offset()
 local const address_rep = abi.Rep.stack_address()
 local const pointer_rep = abi.Rep.pointer()
+local const opaque_pointer = types.Type.foreign(cmodel.CType.pointer(cmodel.CType.void_type()))
 local const collectable_rep = abi.Rep.collectable()
 
 local function expect(def: tir.Def, ty: types.Type)
@@ -41,6 +42,25 @@ local function physical_result(values: const {tir.Def}, expected: abi.Rep?, span
   if expected then carrier(values[1], expected) end
 end
 
+-- Fixed tuples stay typed in the graph. The ABI returns the first value
+-- directly and immediately transfers the rest through fresh out pointers.
+local function fixed_results(shape: types.Signature, span: source.Span)
+  if shape.vararg or shape.flex then raise problem(span, "AbiTail", "unlowered variadic or flexible result boundary") end
+  for i = 1, #shape.results do
+    case abi.parameter(shape.results[i])
+    when i32() then
+    when i64() then
+    when f64() then
+    when collectable() then
+    else raise problem(span, "AbiResult", "result requires an indirect storage plan") end
+  end
+end
+
+local function result_tuple(values: const {tir.Def}, shape: types.Signature, span: source.Span)
+  arguments(values, shape.results, span)
+  for i = 1, #values do carrier(values[i], abi.parameter(shape.results[i])) end
+end
+
 local function Graph:entry()
   const fn = self.fn
   const span, symbol = fn.entry.span, fn.symbol
@@ -53,12 +73,13 @@ local function Graph:entry()
     when initializer() then
     else raise problem(span, "EntryRole", "no physical ABI for this entry role")
     end
-    if #fn.regions > 0 then raise problem(span, "UnloweredRegion", "physical entry retains a protected region") end
     const expected = abi.signature(symbol, self.module.ir.target)
     if not fn.signature or not fn.signature:same(expected) then
       raise problem(span, "AbiSignature", "entry does not implement the erased ABI")
     end
     carriers(params, expected.parameters, span)
+    fixed_results(sig, span)
+    for i = 2, #sig.results do expect(params[#params - #sig.results + i], opaque_pointer) end
     case params[1].ty
     when foreign(ct) then
       case ct
@@ -96,6 +117,17 @@ local function Graph:terminator(node: Node)
   const span = node.block.span
   case node.body.terminator
   when jump() then
+  when leave(region, edge) then
+    self:region(region, span)
+    if node.body.scope ~= region or self.nodes[edge.target].body.scope ~= region.parent or #edge.arguments ~= 0 then
+      raise problem(span, "OutlineExit", "normal outline exit must transfer to its parent without SSA values")
+    end
+  when dispatch(region, arms) then
+    self:region(region, span)
+    if not region.cleanup or region.parent ~= node.body.scope or #arms == 0 then
+      raise problem(span, "CleanupDispatch", "invalid cleanup dispatch")
+    end
+    dense(arms, span)
   when branch(condition) then
     expect(condition, boolean_type)
     if self.module.physical and (not condition.rep or not condition.rep:same(flag_rep)) then carrier(condition, bool_rep) end
@@ -105,6 +137,14 @@ local function Graph:terminator(node: Node)
     if effect.suspends ~= (abandon ~= nil) then raise problem(origin, "AbandonEdge", "abandonment exit disagrees with operation effects") end
     if not effect.raises and not effect.suspends then raise problem(origin, "PureInvoke", "operation has no nonlocal exit") end
     self:operation(op, normal.produced, origin)
+    case op
+    when protect(region, entry) then
+      if region.parent ~= node.body.scope or normal.continuation.target ~= entry or
+         self.nodes[entry].body.scope ~= region or #normal.continuation.arguments ~= 0 or
+         (region.handler and failure.continuation.target ~= region.handler) then
+        raise problem(origin, "OutlineEntry", "protected body, handler or enclosing activation differs from its region")
+      end
+    end
     if failure then self:error_exit(failure, origin) end
     if abandon then
       for i = 1, #self.fn.regions do
@@ -117,8 +157,7 @@ local function Graph:terminator(node: Node)
     dense(results, span)
     const shape = self.fn.symbol.erased
     if self.module.physical then
-      physical_result(results, self.fn.signature.result, span)
-      if #results == 1 then expect(results[1], shape.results[1]) end
+      result_tuple(results, shape, span)
     else arguments(results, shape.results, span) end
   when raise_error(_, mode, exit, origin) then
     case mode
@@ -126,7 +165,8 @@ local function Graph:terminator(node: Node)
     when rethrow(trace) then expect(trace, string_type)
     when pin(trace) then expect(trace, string_type)
     end
-    if exit then self:error_exit(exit, origin) end
+    if exit then self:error_exit(exit, origin)
+    elseif node.body.scope then raise problem(origin, "ErrorEdge", "raise bypasses an enclosing boundary") end
   when propagate(payload, trace) then expect(payload, value_type); expect(trace, string_type)
   when unwind() then
   when unreachable() then

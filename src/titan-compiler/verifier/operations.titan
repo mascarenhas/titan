@@ -149,6 +149,12 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
     if field.is_const then raise problem(span, "ConstField", "cannot replace a const field") end
     expect(input, field.ty); no_result(outputs, span)
   when keep_alive() then no_result(outputs, span)
+  when protect(region, entry) then
+    self:region(region, span)
+    if not self.nodes[entry] then raise problem(span, "ForeignBlock", "protected entry is outside the function") end
+    no_result(outputs, span)
+  when save_exit(region) then self:region(region, span); no_result(outputs, span)
+  when resume_exit(region) then self:region(region, span); no_result(outputs, span)
   when pin_begin(slot, input) then self:home(slot, true); expect(input, slot.ty); no_result(outputs, span)
   when pin_end(slot) then self:home(slot, true); no_result(outputs, span)
   else
@@ -236,13 +242,7 @@ local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: sou
   when map_set(owner, key, input) then expect(input, index_type(owner, key, false, true)); no_result(outputs, span)
   when global_read(module, name) then self.module:global(module, name, single(outputs, span).ty, span)
   when global_write(module, name, input) then self.module:global(module, name, input.ty, span); no_result(outputs, span)
-  when protect(region, entry) then
-    self:region(region, span)
-    if not self.nodes[entry] then raise problem(span, "ForeignBlock", "protected entry is outside the function") end
-    no_result(outputs, span)
   when close_protected(region) then self:region(region, span); no_result(outputs, span)
-  when save_exit(region) then self:region(region, span); no_result(outputs, span)
-  when resume_exit(region) then self:region(region, span); no_result(outputs, span)
   else raise problem(span, "PhysicalOperation", "physical operation in semantic TIR")
   end
 end
@@ -307,15 +307,29 @@ local function Graph:physical_op(op: tir.Op, outputs: const {tir.Def}, span: sou
   when null_closure() then
     const output = single(outputs, span)
     expect(output, value_type); carrier(output, collectable_rep)
+  when result_address(ordinal) then
+    if ordinal < 2 then raise problem(span, "ResultAddress", "expected a secondary result position") end
+    const output = single(outputs, span)
+    expect(output, opaque_pointer); carrier(output, pointer_rep)
   when native_call(symbol, signature, args) then
     self.module:check_callable(symbol, span)
     if not signature:same(abi.signature(symbol, target)) then raise problem(span, "AbiSignature", "call ABI mismatch") end
-    carriers(args, signature.parameters, span); physical_result(outputs, signature.result, span)
+    carriers(args, signature.parameters, span)
+    fixed_results(symbol.erased, span)
+    result_tuple(outputs, symbol.erased, span)
     self:hidden_arguments(symbol, args, span)
     local start = 4
     if symbol.receiver then expect(args[start], symbol.receiver); start = start + 1 end
     for i = 1, #symbol.erased.inputs do expect(args[start + i - 1], symbol.erased.inputs[i]) end
-    if #outputs > 0 then expect(outputs[1], symbol.erased.results[1]) end
+    for i = 2, #outputs do
+      const destination = args[#args - #outputs + i]
+      const address? = self:producer(destination)
+      local matches = false
+      if address then
+        case address when result_address(ordinal, ty) then matches = ordinal == i and ty:same(outputs[i].ty) end
+      end
+      if not matches then raise problem(span, "ResultAddress", "missing or mismatched native result destination") end
+    end
   when runtime(helper, args) then
     const signature = abi.contract(helper, target).signature
     carriers(args, signature.parameters, span); physical_result(outputs, signature.result, span)

@@ -25,7 +25,10 @@ end
 
 local function Builder:read(plan: checker.PlacePlan, ty: types.Type, span: source.Span): tir.Def
   case self:place(plan)
-  when binding(binding) then return self.current:read(binding)
+  when binding(binding) then
+    const home? = self.locations[binding]
+    if home then return self:load(home, span) end
+    return self.current:read(binding)
   when global(module, name) then return self:define(tir.Op.global_read(module, name), ty, span)
   when field(owner, field) then return self:define(tir.Op.field_read(owner, field), ty, span)
   when array(owner, key) then return self:define(tir.Op.array_get(owner, key), ty, span)
@@ -35,7 +38,7 @@ end
 
 local function Builder:write(place: Place, input: tir.Def, span: source.Span)
   case place
-  when binding(binding) then self.current.definitions[binding] = input
+  when binding(binding) then self:bind(binding, input)
   when global(module, name) then self:emit(tir.Op.global_write(module, name, input), {}, span)
   when field(owner, field) then self:emit(tir.Op.field_write(owner, field, input), {}, span)
   when array(owner, key) then self:emit(tir.Op.array_set(owner, key, input), {}, span)
@@ -70,13 +73,13 @@ local function Builder:statement(stmt: checker.Statement)
         const binding = bindings[i]
         if binding.ty:accepts_nil() then
           const empty = self:nil_value(binding.span)
-          if binding.ty:same(nil_type) then self.current.definitions[binding] = empty
-          else self.current.definitions[binding] = self:adjust(empty, types.Conversion.wrap(binding.ty), binding.span) end
+          if binding.ty:same(nil_type) then self:bind(binding, empty)
+          else self:bind(binding, self:adjust(empty, types.Conversion.wrap(binding.ty), binding.span)) end
         end
       end
     else
       const values = self:values(expressions, #bindings)
-      for i = 1, #bindings do self.current.definitions[bindings[i]] = values[i] end
+      for i = 1, #bindings do self:bind(bindings[i], values[i]) end
     end
   when assign(plans, expressions) then
     const places: {Place} = {}
@@ -87,23 +90,47 @@ local function Builder:statement(stmt: checker.Statement)
   when evaluate(expr) then self:expression(expr)
   when return_values(expressions) then
     const values = self:values(expressions, #self.results)
-    self.current.exit = tir.Term.ret(values)
+    self:return_values(values, span)
   when raise_error(payload, trace) then
-    if not payload then raise "bare rethrow outside a checked handler" end
-    const input = self:expression(payload)
-    local mode = tir.TraceMode.capture()
-    if trace then mode = tir.TraceMode.pin((self:expression(trace))) end
-    self.current.exit = tir.Term.raise_error(input, mode, nil, span)
-  when protected() then
-    const issue = diagnostic.Diagnostic(span, "ProtectedRegion", "protected statements require recovery lowering")
-    raise diagnostic.Issue(diagnostic.Stage.verify(), diagnostic.Severity.error(), diagnostic.Reason.located(issue))
+    if payload then
+      const input = self:expression(payload)
+      local mode = tir.TraceMode.capture()
+      if trace then mode = tir.TraceMode.pin((self:expression(trace))) end
+      self:raise_error(input, mode, span)
+    else self:rethrow(self.caught, span) end
   end
 end
 
+local record Pending
+  const boundary: Boundary
+  const cleanup: checker.Block
+  const parent: checker.Block
+  const next: integer
+end
+
 local function Builder:statements(block: checker.Block)
-  for i = 1, #block.statements do
-    if self.current.exit or self.stopped then return end
+  local pending: {Pending}?
+  local current, i = block, 1
+  while not self.stopped do
     if self.cancel:cancelled() then self.stopped = true; return end
-    self:statement(block.statements[i])
+    if i <= #current.statements and not self.current.exit then
+      const stmt = current.statements[i]
+      i = i + 1
+      case stmt.kind
+      when protected(body, handler, cleanup) then
+        if cleanup then
+          -- A defer owns its lexical suffix, not necessarily all remaining
+          -- statements: the checker flattens nested `do ... end` scopes.
+          if not pending then pending = {} end
+          pending[#pending + 1] = Pending(self:enter(body, nil, cleanup, stmt.span), cleanup, current, i)
+          current, i = body, 1
+        else self:guard(body, handler, stmt.span) end
+      else self:statement(stmt) end
+    elseif pending and #pending > 0 then
+      const item = pending[#pending]
+      pending[#pending] = nil
+      self:cleanup(item.boundary, item.cleanup)
+      current, i = item.parent, item.next
+    else return end
   end
 end

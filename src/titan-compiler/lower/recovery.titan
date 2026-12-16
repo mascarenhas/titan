@@ -1,0 +1,240 @@
+-- Boundary is build-time state, not a second CFG. The published region owns
+-- stable home identities; the parent and its outlines never exchange SSA
+-- registers. An error landing receives fresh values from the effectful edge.
+local record Caught
+  const payload: tir.Home
+  const trace: tir.Home
+end
+
+local record Boundary
+  const region: tir.Region
+  const outer: Boundary?
+  const failure: Draft
+  const abandon: tir.Edge
+  const cleanup: Draft?
+  const captured: Caught
+  const actions: {tir.Action}
+  const live: {tir.Home}
+  const seen: {tir.Home: boolean}
+  returning: tir.Action?
+end
+
+local function Builder:home(ty: types.Type, kind: tir.HomeKind, span: source.Span): tir.Home
+  const home = tir.Home(ty, kind, span)
+  self.homes[#self.homes + 1] = home
+  return home
+end
+
+local function Builder:carry(binding: checker.Binding)
+  if self.locations[binding] then return end
+  local kind = tir.HomeKind.recovery_field()
+  case binding.storage
+  when stable() then kind = tir.HomeKind.stable_local()
+  when foreign_auto() then kind = tir.HomeKind.foreign_auto()
+  end
+  self.locations[binding] = self:home(binding.ty, kind, binding.span)
+end
+
+-- Bindings preceding an outline need an address in the containing activation.
+-- Record that decision before lowering either arm of a branch. Descend into
+-- suffixes iteratively: a long list of defers is one nested suffix per defer.
+local function Builder:storage_in(block: checker.Block, pending: {checker.Block}): boolean
+  local crosses = false
+  for i = #block.statements, 1, -1 do
+    case block.statements[i].kind
+    when protected(body, handler, cleanup) then
+      pending[#pending + 1] = body
+      if handler then pending[#pending + 1] = handler.body end
+      if cleanup then pending[#pending + 1] = cleanup end
+      crosses = true
+    when branch(_, yes, no) then
+      if self:storage_in(yes, pending) then crosses = true end
+      if no and self:storage_in(no, pending) then crosses = true end
+    when bind(bindings) then
+      for j = 1, #bindings do
+        const binding = bindings[j]
+        if crosses then self:carry(binding)
+        else case binding.storage when stable() then self:carry(binding) when foreign_auto() then self:carry(binding) end end
+      end
+    end
+  end
+  return crosses
+end
+
+local function Builder:prepare_storage(fn: checker.Function)
+  const pending: {checker.Block} = {}
+  const crosses = self:storage_in(fn.body, pending)
+  for i = 1, #fn.parameters do
+    const binding = fn.parameters[i]
+    if crosses then self:carry(binding)
+    else case binding.storage when stable() then self:carry(binding) end end
+  end
+  while #pending > 0 do
+    const block = pending[#pending]
+    pending[#pending] = nil
+    self:storage_in(block, pending)
+  end
+end
+
+local function Builder:use_home(home: tir.Home)
+  local boundary? = self.scope
+  while boundary and not boundary.seen[home] do
+    boundary.seen[home] = true
+    boundary.live[#boundary.live + 1] = home
+    boundary = boundary.outer
+  end
+end
+
+local function Builder:load(home: tir.Home, span: source.Span): tir.Def
+  self:use_home(home)
+  return self:define(tir.Op.load(home), home.ty, span)
+end
+
+local function Builder:store(home: tir.Home, input: tir.Def, span: source.Span)
+  self:use_home(home)
+  self:emit(tir.Op.store(home, input), {}, span)
+end
+
+local function Builder:bind(binding: checker.Binding, input: tir.Def)
+  const home? = self.locations[binding]
+  if home then self:store(home, input, input.span)
+  else self.current.definitions[binding] = input end
+end
+
+local function Builder:raise_error(input: tir.Def, mode: tir.TraceMode, span: source.Span)
+  local exit: tir.ExitEdge?
+  if self.scope then exit = self:error_exit(span) end
+  self.current.exit = tir.Term.raise_error(input, mode, exit, span)
+end
+
+local function Builder:rethrow(caught: Caught, span: source.Span)
+  const payload, trace = self:load(caught.payload, span), self:load(caught.trace, span)
+  self:raise_error(payload, tir.TraceMode.rethrow(trace), span)
+end
+
+local function Boundary:action(action: tir.Action): tir.Action
+  self.actions[#self.actions + 1] = action
+  return action
+end
+
+local function Boundary:save(node: Draft, action: tir.Action, span: source.Span)
+  node.code[#node.code + 1] = tir.Inst({}, tir.Op.save_exit(self.region, action), span)
+  const edge = tir.Edge(self.cleanup.block, {})
+  if node.scope == self.region then node.exit = tir.Term.leave(self.region, edge)
+  else node.exit = tir.Term.jump(edge) end
+end
+
+local function Builder:return_values(values: const {tir.Def}, span: source.Span)
+  local boundary? = self.scope
+  while boundary and not boundary.cleanup do boundary = boundary.outer end
+  if not boundary then self.current.exit = tir.Term.ret(values); return end
+  if not boundary.returning then
+    const homes: {tir.Home} = {}
+    for i = 1, #values do homes[i] = self:home(values[i].ty, tir.HomeKind.recovery_field(), span) end
+    boundary.returning = boundary:action(tir.Action.return_saved(homes as const {tir.Home}))
+  end
+  case boundary.returning
+  when return_saved(homes) then for i = 1, #values do self:store(homes[i], values[i], span) end
+  end
+  -- Cross intervening catch-only frames without running their handlers.
+  local current = self.current
+  while current.scope ~= boundary.region do
+    const next = self:block(span, Incoming.entry())
+    next.scope = current.scope.parent
+    current.exit = tir.Term.leave(current.scope, tir.Edge(next.block, {}))
+    current = next
+  end
+  boundary:save(current, boundary.returning, span)
+end
+
+local function Builder:enter(body: checker.Block, handler: checker.Handler?, cleanup: checker.Block?, span: source.Span): Boundary
+  const parent = self.current
+  const outer? = self.scope
+  const failure = self:block(handler and handler.body.span or span, Incoming.entry())
+  const arg, trace = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  failure.parameters[1], failure.parameters[2] = arg, trace
+  const saved = Caught(self:home(value_type, tir.HomeKind.root_slot(), span), self:home(string_type, tir.HomeKind.root_slot(), span))
+  self.current = failure
+  self:store(saved.payload, arg, span); self:store(saved.trace, trace, span)
+  local start: Draft?, unwind: Draft?
+  if cleanup then
+    start = self:block(cleanup.span, Incoming.entry())
+    unwind = self:block(span, Incoming.entry())
+  end
+  const live: {tir.Home} = {}
+  const region = tir.Region(parent.scope, handler and failure.block, start and start.block, nil)
+  self.regions[#self.regions + 1] = region
+  const abandon = unwind and tir.Edge(unwind.block, {}) or self:abandon_exit(span)
+  const boundary = Boundary(region, outer, failure, abandon, start, saved, {}, live, {}, nil)
+  if unwind then
+    boundary:save(failure, boundary:action(tir.Action.propagate(saved.payload, saved.trace)), span)
+    boundary:save(unwind, boundary:action(tir.Action.unwind()), span)
+  end
+  self.scope = boundary
+  self:use_home(saved.payload); self:use_home(saved.trace)
+  const entry = self:block(body.span, Incoming.entry())
+  const normal = tir.ExitEdge({}, tir.Edge(entry.block, {}))
+  parent.exit = tir.Term.invoke(tir.Op.protect(region, entry.block), normal, self:error_exit(span), abandon, span)
+  self.current = entry
+  return boundary
+end
+
+local function Builder:guard(body: checker.Block, handler: checker.Handler, span: source.Span)
+  const boundary = self:enter(body, handler, nil, span)
+  self:statements(body)
+  boundary.region:seal_homes(boundary.live as const {tir.Home})
+  self.scope = boundary.outer
+  if self.stopped then return end
+  local normal: Draft?
+  if not self.current.exit then
+    normal = self:block(span, Incoming.entry())
+    self.current.exit = tir.Term.leave(boundary.region, tir.Edge(normal.block, {}))
+  end
+  self.current = boundary.failure
+  const old? = self.caught
+  self.caught = boundary.captured
+  self.locations[handler.error_binding], self.locations[handler.trace_binding] = self.caught.payload, self.caught.trace
+  self:statements(handler.body)
+  self.caught = old
+  if normal then
+    if self.current.exit then self.current = normal
+    else self.current = self:block(span, Incoming.join(normal, self.current, {}, {})) end
+  end
+end
+
+local function Builder:cleanup(boundary: Boundary, cleanup: checker.Block)
+  const span = cleanup.span
+  if not self.current.exit then boundary:save(self.current, boundary:action(tir.Action.fallthrough()), span) end
+  boundary.region:seal_homes(boundary.live as const {tir.Home})
+  self.scope = boundary.outer
+  self.current = boundary.cleanup
+  const old? = self.caught
+  self.caught = nil
+  self:statements(cleanup)
+  self.caught = old
+  -- A replacing raise may leave no normal dispatch path at all.
+  if self.current.exit or self.stopped then return end
+  const dispatch = self.current
+  self:emit(tir.Op.resume_exit(boundary.region), {}, span)
+  const arms: {tir.Resume} = {}
+  local continuation: Draft?
+  for i = 1, #boundary.actions do
+    const action = boundary.actions[i]
+    const arm = self:block(span, Incoming.entry())
+    self.current = arm
+    arms[i] = tir.Resume(action, tir.Edge(arm.block, {}))
+    case action
+    when fallthrough() then continuation = arm
+    when propagate() then self:rethrow(boundary.captured, span)
+    when unwind() then
+      if self.scope then arm.exit = tir.Term.jump(self.scope.abandon) else arm.exit = tir.Term.unwind() end
+    when return_saved(homes) then
+      const values: {tir.Def} = {}
+      for j = 1, #homes do values[j] = self:load(homes[j], span) end
+      self:return_values(values as const {tir.Def}, span)
+    when break_to(edge) then arm.exit = tir.Term.jump(edge)
+    end
+  end
+  dispatch.exit = tir.Term.dispatch(boundary.region, arms as const {tir.Resume})
+  self.current = continuation or dispatch
+end

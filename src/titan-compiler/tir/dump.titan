@@ -106,6 +106,7 @@ local function Printer:operation(op: Op): string
   when close_protected(region) then return "close.protected r" .. self.regions[region]
   when module_ref(module) then return "module.ref " .. module
   when null_closure() then return "closure.null"
+  when result_address(ordinal, ty) then return "result.address " .. ordinal .. " " .. ty:display()
   when native_call(symbol) then return "call.native " .. callable_name(symbol)
   when runtime(helper) then return "runtime " .. helper:symbol()
   when root_publish(slot) then return "root.publish h" .. self.homes[slot]
@@ -121,6 +122,16 @@ local function Printer:operation(op: Op): string
   end
 end
 
+local function action_name(action: Action): string
+  case action
+  when fallthrough() then return "continue"
+  when return_saved() then return "return"
+  when propagate() then return "error"
+  when unwind() then return "unwind"
+  when break_to() then return "break"
+  end
+end
+
 local function Printer:input(def: Def)
   self.out:write(" %" .. self.values[def])
 end
@@ -129,6 +140,12 @@ local function Printer:terminator(term: Term, use: function(Def))
   const out = self.out
   case term
   when jump(edge) then out:write("jump "); self:edge(edge)
+  when leave(region, edge) then out:write("leave r" .. self.regions[region] .. " "); self:edge(edge)
+  when dispatch(region, arms) then
+    out:write("dispatch r" .. self.regions[region])
+    for i = 1, #arms do
+      out:write(" " .. action_name(arms[i].action) .. " "); self:edge(arms[i].target)
+    end
   when branch(condition, yes, no) then
     out:write("branch"); self:input(condition); out:write(" "); self:edge(yes); out:write(" "); self:edge(no)
   when invoke(op, normal, failure, abandon) then
@@ -169,6 +186,7 @@ local function Printer:func(fn: Func)
   out:write("func " .. callable_name(fn.symbol) .. " entry b" .. self.blocks[fn.entry] .. "\n")
   for i = 1, #fn.blocks do
     const body = fn.blocks[i]:body()
+    if body.scope then out:write("r" .. self.regions[body.scope] .. " ") end
     out:write("b" .. i .. "("); self:uses(body.parameters, true); out:write("):\n")
     for j = 1, #body.instructions do
       const inst = body.instructions[j]

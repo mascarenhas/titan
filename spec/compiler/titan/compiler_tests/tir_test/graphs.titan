@@ -157,15 +157,42 @@ end
 local function cleanup_graph(save: boolean, dispatches: integer): diagnostic.Result<|tir.TirModule|>
   const span = location()
   const entry, cleanup, done = tir.Block(span), tir.Block(span), tir.Block(span)
-  const region = tir.Region(nil, nil, cleanup, {})
+  const body, failed, dropped, trapped = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const payload_slot = tir.Home(value_type, tir.HomeKind.root_slot(), span)
+  const trace_slot = tir.Home(string_type, tir.HomeKind.root_slot(), span)
+  const raised = tir.Action.propagate(payload_slot, trace_slot)
+  const region = tir.Region(nil, nil, cleanup, {payload_slot, trace_slot})
   const next_edge = tir.Edge(done, {})
+  const normal, unwind = tir.Action.fallthrough(), tir.Action.unwind()
   const before: {tir.Inst}, code: {tir.Inst} = {}, {}
-  if save then before[1] = tir.Inst({}, tir.Op.save_exit(region, tir.Action.continue_to(next_edge)), span) end
-  for i = 1, dispatches do code[i] = tir.Inst({}, tir.Op.resume_exit(region), span) end
-  entry:seal(tir.Body({}, before as const {tir.Inst}, tir.Term.jump(tir.Edge(cleanup, {}))))
-  cleanup:seal(tir.Body({}, code as const {tir.Inst}, tir.Term.jump(next_edge)))
+  if save then before[1] = tir.Inst({}, tir.Op.save_exit(region, normal), span) end
+  for _ = 1, dispatches do code[#code + 1] = tir.Inst({}, tir.Op.resume_exit(region), span) end
+  const failure = result_edge(failed, {tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)})
+  entry:seal(tir.Body({}, {}, tir.Term.invoke(tir.Op.protect(region, body), result_edge(body, {}), failure, tir.Edge(dropped, {}), span)))
+  body:seal(tir.Body({}, before as const {tir.Inst}, tir.Term.leave(region, tir.Edge(cleanup, {})), region))
+  const err, trace = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  failed:seal(tir.Body({err, trace}, {
+    tir.Inst({}, tir.Op.store(payload_slot, err), span), tir.Inst({}, tir.Op.store(trace_slot, trace), span),
+    tir.Inst({}, tir.Op.save_exit(region, raised), span),
+  }, tir.Term.jump(tir.Edge(cleanup, {}))))
+  dropped:seal(tir.Body({}, {tir.Inst({}, tir.Op.save_exit(region, unwind), span)}, tir.Term.jump(tir.Edge(cleanup, {}))))
+  const propagate = tir.Block(span)
+  const payload, text = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  propagate:seal(tir.Body({}, {
+    tir.Inst({payload}, tir.Op.load(payload_slot), span), tir.Inst({text}, tir.Op.load(trace_slot), span),
+  }, tir.Term.propagate(payload, text)))
+  local exit = tir.Term.jump(next_edge)
+  if dispatches > 0 then
+    exit = tir.Term.dispatch(region, {tir.Resume(normal, next_edge), tir.Resume(unwind, tir.Edge(trapped, {})),
+                                      tir.Resume(raised, tir.Edge(propagate, {}))})
+  end
+  cleanup:seal(tir.Body({}, code as const {tir.Inst}, exit))
   done:seal(tir.Body({}, {}, tir.Term.ret({})))
-  const fn = tir.Func(scalar_symbol({}, {}), tir.Role.body(), nil, entry, {entry, cleanup, done}, {}, {region})
+  trapped:seal(tir.Body({}, {}, tir.Term.unwind()))
+  const blocks = {entry, body, failed, dropped, cleanup, done}
+  if dispatches > 0 then blocks[#blocks + 1] = trapped; blocks[#blocks + 1] = propagate end
+  const fn = tir.Func(scalar_symbol({}, {}), tir.Role.body(), nil, entry, blocks as const {tir.Block},
+                      {payload_slot, trace_slot}, {region})
   return verifier.semantic(graph(fn, tir.Phase.semantic()), After(nil))
 end
 
@@ -174,7 +201,9 @@ function test_cleanup_dispatch_requires_a_saved_action(_: test.Context)
   rejected(cleanup_graph(true, 0), "MissingDispatch")
   rejected(cleanup_graph(true, 2), "DoubleCleanup")
   const fn = ok(cleanup_graph(true, 1)).functions[1]
-  test.assert(jump(fn.entry).target == fn.regions[1].cleanup)
+  case fn.blocks[2]:body().terminator
+  when leave(region, edge) then test.assert(region == fn.regions[1] and edge.target == region.cleanup)
+  else raise "missing outline exit" end
 end
 
 function test_consumer_requirement_needs_an_import(_: test.Context)

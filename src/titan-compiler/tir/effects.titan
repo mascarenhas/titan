@@ -27,7 +27,6 @@ local const construction = abi.Effects {
 }
 local const lookup = abi.Helper.map_lookup()
 local const poll = abi.Helper.gc_poll()
-local const protect = abi.Helper.protect()
 local const close = abi.Helper.protect_close()
 
 function effects(op: Op): abi.Effects
@@ -70,12 +69,15 @@ function effects(op: Op): abi.Effects
   when keep_alive() then return read
   when pin_begin() then return write
   when pin_end() then return write
-  when protect() then return protect:effects()
+  -- The semantic boundary includes the body. The runtime's status-returning
+  -- primitive is a separate operation with its own, narrower ABI contract.
+  when protect() then return call
   when save_exit() then return write
   when resume_exit() then return read
   when close_protected() then return close:effects()
   when module_ref() then return read
   when null_closure() then return pure
+  when result_address() then return pure
   when native_call() then return call
   when runtime(helper) then return helper:effects()
   when root_publish() then return write

@@ -55,6 +55,16 @@ end
 local function Graph:check_sequence(node: Node, inst: tir.Inst, index: integer)
   const code = node.body.instructions
   case inst.op
+  when result_address(ordinal) then
+    case node.body.terminator
+    when invoke(op) then
+      case op
+      when native_call(symbol, _, args) then
+        const count = #symbol.erased.results
+        if ordinal <= count and index == #code - count + ordinal and args[#args - count + ordinal] == inst.outputs[1] then return end
+      end
+    end
+    raise problem(inst.span, "ResultAddress", "secondary result slots must immediately precede their native call")
   when runtime(helper) then
     case helper
     when unwind() then
@@ -85,8 +95,7 @@ end
 
 local function Graph:action(action: tir.Action, span: source.Span)
   case action
-  when continue_to(edge) then
-    if not self.nodes[edge.target] then raise problem(span, "ForeignBlock", "unknown continuation") end
+  when fallthrough() then
   when break_to(edge) then
     if not self.nodes[edge.target] then raise problem(span, "ForeignBlock", "unknown break target") end
   when return_saved(values) then
@@ -107,21 +116,110 @@ local function Graph:action(action: tir.Action, span: source.Span)
   end
 end
 
--- Each cleanup has one dispatch. All of its incoming paths must have saved
--- an action, and the cleanup entry must dominate its resume instruction.
+local record Outline
+  const failure: tir.Block
+  const abandon: tir.Block
+end
+
+local function nested_in(child: tir.Region?, ancestor: tir.Region?): boolean
+  while child and child ~= ancestor do child = child.parent end
+  return child == ancestor
+end
+
+-- A cleanup may replace every saved action by raising. Only a normal path
+-- needs a dispatch. Inspect the normal successors, not an invoke's unwind.
+local function Graph:replaces_all(cleanup: tir.Block): boolean
+  const pending, seen = {cleanup}, {[cleanup] = true}
+  local i = 1
+  const add = function(edge: tir.Edge)
+    if not seen[edge.target] then pending[#pending + 1] = edge.target; seen[edge.target] = true end
+  end
+  local raised = false
+  while i <= #pending do
+    const current = self.nodes[pending[i]]
+    i = i + 1
+    case current.body.terminator
+    when jump(edge) then add(edge)
+    when branch(_, yes, no) then add(yes); add(no)
+    when invoke(op, normal, failure) then
+      add(normal.continuation)
+      case op when protect(region) then if region.handler then add(failure.continuation) end end
+    when leave(_, edge) then add(edge)
+    when raise_error() then raised = true
+    else return false end
+  end
+  return raised
+end
+
+local function Graph:check_outlines(outlines: {tir.Region: Outline})
+  for i = 1, #self.order do
+    const node = self.order[i]
+    const scope? = node.body.scope
+    local boundary: Outline?
+    if scope then boundary = outlines[scope] end
+    const ordinary = function(edge: tir.Edge)
+      if self.nodes[edge.target].body.scope ~= scope then
+        raise problem(node.block.span, "OutlineEdge", "ordinary edge leaves its activation")
+      end
+    end
+    case node.body.terminator
+    when jump(edge) then
+      if not boundary or edge.target ~= boundary.abandon then ordinary(edge) end
+    when branch(_, yes, no) then ordinary(yes); ordinary(no)
+    when invoke(op, normal, failure, abandon, span) then
+      case op
+      when protect() then
+      else
+        ordinary(normal.continuation)
+        if boundary and ((failure and failure.continuation.target ~= boundary.failure) or
+                         (abandon and abandon.target ~= boundary.abandon)) then
+          raise problem(span, "OutlineLanding", "nonlocal edge bypasses the current protection boundary")
+        end
+      end
+    when raise_error(_, _, exit, span) then
+      if boundary and exit.continuation.target ~= boundary.failure then
+        raise problem(span, "OutlineLanding", "raise bypasses the current protection boundary")
+      end
+    when ret() then
+      local region? = scope
+      while region do
+        if region.cleanup then raise problem(node.block.span, "MissingAction", "return bypasses a pending cleanup") end
+        region = region.parent
+      end
+    when dispatch(_, arms) then for j = 1, #arms do ordinary(arms[j].target) end
+    end
+  end
+end
+
 local function Graph:recovery()
-  const resumed: {tir.Region: boolean} = {}
-  const saved: {tir.Region: {Node: boolean}} = {}
+  const outlines: {tir.Region: Outline} = {}
+  const resumed: {tir.Region: Node} = {}
+  const saved: {tir.Region: {Node: tir.Action}} = {}
   for i = 1, #self.order do
     const node = self.order[i]
     const code = node.body.instructions
+    case node.body.terminator
+    when invoke(op, _, failure, abandon, span) then
+      case op
+      when protect(region) then
+        const landing, unwind = failure.continuation.target, abandon.target
+        if outlines[region] or self.nodes[landing].body.scope ~= region.parent or
+           not nested_in(region.parent, self.nodes[unwind].body.scope) then
+          raise problem(span, "OutlineEntry", "invalid protected body or landing scope")
+        end
+        outlines[region] = Outline(landing, unwind)
+      end
+    end
     for j = 1, #code do
       const inst = code[j]
       case inst.op
       when save_exit(region, action) then
         self:action(action, inst.span)
         if not saved[region] then saved[region] = {} end
-        saved[region][node] = true
+        if saved[region][node] or #node.outgoing ~= 1 or node.outgoing[1].dest.block ~= region.cleanup then
+          raise problem(inst.span, "SavedAction", "action must enter its own cleanup exactly once")
+        end
+        saved[region][node] = action
       when resume_exit(region) then
         if resumed[region] then raise problem(inst.span, "DoubleCleanup", "cleanup has a second dispatch") end
         if not region.cleanup then raise problem(inst.span, "MissingCleanup", "no enclosing cleanup to resume") end
@@ -129,21 +227,64 @@ local function Graph:recovery()
         local current = node
         while current.order > cleanup.order do current = current.parent end
         if current ~= cleanup then raise problem(inst.span, "CleanupScope", "dispatch bypasses its cleanup") end
-        resumed[region] = true
+        resumed[region] = node
       end
+    end
+    case node.body.terminator
+    when dispatch(region) then
+      if resumed[region] ~= node then raise problem(node.block.span, "MissingDispatch", "dispatch without a matching resume") end
     end
   end
   for i = 1, #self.fn.regions do
     const region = self.fn.regions[i]
+    const outline? = outlines[region]
     const cleanup? = region.cleanup
     if cleanup then
-      if not resumed[region] then raise problem(cleanup.span, "MissingDispatch", "cleanup has no dispatch") end
       const incoming = self.nodes[cleanup].incoming
+      const pending: {tir.Action: boolean} = {}
       for j = 1, #incoming do
-        if not saved[region] or not saved[region][incoming[j].origin] then
+        const origin = incoming[j].origin
+        if not saved[region] or not saved[region][origin] then
           raise problem(cleanup.span, "MissingAction", "cleanup reached without a saved action")
         end
+        const action = saved[region][origin]
+        pending[action] = true
+        if outline then
+          case action
+          when unwind() then
+            if origin.block ~= outline.abandon then raise problem(cleanup.span, "AbandonAction", "invalid unwind source") end
+          when propagate() then
+            if origin.block ~= outline.failure then raise problem(cleanup.span, "SavedError", "invalid error source") end
+          else
+            if origin.block == outline.abandon then raise problem(cleanup.span, "AbandonAction", "abandonment must save unwind") end
+          end
+        end
+      end
+      if outline then
+        const from_error? = saved[region][self.nodes[outline.failure]]
+        const from_unwind? = saved[region][self.nodes[outline.abandon]]
+        if not from_error or not from_unwind then
+          raise problem(cleanup.span, "MissingAction", "a nonlocal exit bypasses cleanup")
+        end
+        case from_error when propagate() then else raise problem(cleanup.span, "SavedError", "landing did not save the error") end
+      end
+      const dispatch? = resumed[region]
+      if dispatch then
+        case dispatch.body.terminator
+        when dispatch(owner, arms) then
+          if owner ~= region then raise problem(cleanup.span, "MissingDispatch", "dispatch for a different cleanup") end
+          for j = 1, #arms do
+            const action = arms[j].action
+            if not pending[action] then raise problem(cleanup.span, "UnexpectedAction", "unsaved or duplicate dispatch arm") end
+            pending[action] = nil
+          end
+          for _ in iteration.pairs(pending) do raise problem(cleanup.span, "MissingDispatch", "saved action has no dispatch arm") end
+        else raise problem(cleanup.span, "MissingDispatch", "resume does not dispatch the saved action") end
+      elseif not self:replaces_all(cleanup) then
+        raise problem(cleanup.span, "MissingDispatch", "cleanup has no dispatch")
       end
     end
+    if not outline then raise problem(self.fn.entry.span, "MissingProtection", "region has no protected entry") end
   end
+  self:check_outlines(outlines)
 end

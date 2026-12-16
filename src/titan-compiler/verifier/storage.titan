@@ -59,6 +59,15 @@ local function incoming_value(arc: Arc, def: tir.Def): tir.Def
   return def
 end
 
+-- Dispatch is a refinement of the pending action, not an arbitrary branch.
+-- The matching save establishes these homes on every path to this arm.
+local function saved_homes(action: tir.Action, visit: function(tir.Home))
+  case action
+  when return_saved(values) then for i = 1, #values do visit(values[i]) end
+  when propagate(payload, trace) then visit(payload); visit(trace)
+  end
+end
+
 local function before(node: Node, states: {Node: State}): Slots
   const slots = Slots({}, {}, {})
   local first = true
@@ -80,6 +89,17 @@ local function before(node: Node, states: {Node: State}): Slots
         for home, def in iteration.pairs(slots.contents) do
           const incoming? = previous.contents[home]
           if not incoming or incoming_value(arc, incoming) ~= def then slots.contents[home] = nil end
+        end
+      end
+    end
+  end
+  if #node.incoming == 1 then
+    const arc = node.incoming[1]
+    case arc.origin.body.terminator
+    when dispatch(_, arms) then
+      for i = 1, #arms do
+        if arms[i].target == arc.edge then
+          saved_homes(arms[i].action, function(home: tir.Home) slots.initialized[home] = true end)
         end
       end
     end
@@ -177,6 +197,10 @@ local function Graph:check_storage(node: Node, states: {Node: State})
     if i <= #code then
       operation, span = code[i].op, code[i].span
       case operation
+      when save_exit(_, action) then
+        saved_homes(action, function(home: tir.Home)
+          if not slots.initialized[home] then raise problem(span, "UninitializedHome", "saved action has no stored value") end
+        end)
       when load(home) then
         if not slots.initialized[home] then raise problem(span, "UninitializedHome", "load precedes storage initialization") end
       end

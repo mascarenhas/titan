@@ -1,0 +1,72 @@
+local function multi_call(ordinal: integer, result_type: types.Type, borrowed: boolean): diagnostic.Result<|verifier.VerifiedModule|>
+  const span = location()
+  const entry, done, failure, unwind = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const fn = scalar_symbol({}, {int, string_type})
+  const spec = destination()
+  const parameters = hidden(span)
+  const pointer = parameters[1].ty
+  parameters[4] = tir.Def(pointer, abi.Rep.pointer(), span)
+  const destination = tir.Def(pointer, abi.Rep.pointer(), span)
+  const closure = tir.Def(value_type, abi.Rep.collectable(), span)
+  const instructions = {tir.Inst({closure}, tir.Op.null_closure(), span)}
+  if not borrowed then instructions[2] = tir.Inst({destination}, tir.Op.result_address(ordinal, result_type), span) end
+  const args: const {tir.Def} = {parameters[1], parameters[2], closure, borrowed and parameters[4] or destination}
+  const op = tir.Op.native_call(fn, abi.signature(fn, spec), args)
+  const n, s = tir.Def(int, abi.Rep.i64(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+  const a, b = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+  const payload = tir.Def(value_type, abi.Rep.boxed(), span)
+  const text = tir.Def(string_type, abi.Rep.collectable(), span)
+  failure:seal(tir.Body({a, b}, {}, tir.Term.propagate(a, b)))
+  unwind:seal(tir.Body({}, {}, tir.Term.unwind()))
+  done:seal(tir.Body({n, s}, {}, tir.Term.ret({n, s})))
+  const produced = {tir.Def(int, abi.Rep.i64(), span), tir.Def(string_type, abi.Rep.collectable(), span)}
+  const term = tir.Term.invoke(op, result_edge(done, produced as const {tir.Def}), result_edge(failure, {payload, text}),
+                               tir.Edge(unwind, {}), span)
+  entry:seal(tir.Body(parameters as const {tir.Def}, instructions as const {tir.Inst}, term))
+  return physical(fn, {entry, done, unwind, failure}, {})
+end
+
+function test_result_destinations_are_fresh_and_ordinal(_: test.Context)
+  rejected(multi_call(1, string_type, false), "ResultAddress")
+  rejected(multi_call(2, int, false), "ResultAddress")
+  rejected(multi_call(2, string_type, true), "ResultAddress")
+  const proof = ok(multi_call(2, string_type, false))
+  const fn = proof.ir.functions[1]
+  const op, result = invoke(fn.entry)
+  case op
+  when native_call(_, _, args) then
+    test.assert(#args == 4 and args[4] ~= fn.entry:body().parameters[4] and #returned(result) == 2)
+  else raise "missing native output destination" end
+end
+
+local function protected_use(sealed: boolean, leaks: boolean): diagnostic.Result<|tir.TirModule|>
+  const span = location()
+  const owner, body, handler, missed = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const region = tir.Region(nil, handler, nil, nil)
+  if sealed then region:seal_homes({}) end
+  const input, local_zero = tir.Def(int, nil, span), tir.Def(int, nil, span)
+  const payload, trace = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  const fault = result_edge(handler, {tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)})
+  owner:seal(tir.Body({input}, {}, tir.Term.invoke(tir.Op.protect(region, body), result_edge(body, {}),
+                                                 fault, tir.Edge(missed, {}), span)))
+  const zero = tir.Inst({local_zero}, tir.Op.constant(types.Constant.integer(0)), span)
+  body:seal(tir.Body({}, {zero}, tir.Term.ret({leaks and input or local_zero}), region))
+  handler:seal(tir.Body({payload, trace}, {}, tir.Term.raise_error(payload, tir.TraceMode.rethrow(trace), nil, span)))
+  missed:seal(tir.Body({}, {}, tir.Term.unwind()))
+  const fn = tir.Func(scalar_symbol({int}, {int}), tir.Role.body(), nil, owner, {owner, body, handler, missed}, {}, {region})
+  return verifier.semantic(graph(fn, tir.Phase.semantic()), After(nil))
+end
+
+function test_outline_is_not_a_closure(_: test.Context)
+  rejected(protected_use(false, false), "UnsealedRegion")
+  rejected(protected_use(true, true), "OutlineUse")
+  const fn = ok(protected_use(true, false)).functions[1]
+  const body = fn.blocks[2]:body()
+  test.assert(body.scope == fn.regions[1] and #body.scope:live_homes() == 0)
+end
+
+function test_missing_record_constructor_body(_: test.Context)
+  const ir = compile("record R x: integer end")
+  const broken = tir.TirModule(ir.name, ir.target, ir.phase, ir.declared, {}, {}, nil, {}, {}, {}, {})
+  rejected(verifier.semantic(broken, After(nil)), "ExportSignature")
+end

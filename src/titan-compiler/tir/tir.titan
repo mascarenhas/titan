@@ -61,6 +61,11 @@ record Body
   const parameters: const {Def}
   const instructions: const {Inst}
   const terminator: Term
+  const scope: Region?
+end
+
+function Body.new(parameters: const {Def}, instructions: const {Inst}, terminator: Term, scope: Region?): Body
+  return {parameters = parameters, instructions = instructions, terminator = terminator, scope = scope}
 end
 
 function Block.new(span: source.Span): Block
@@ -106,6 +111,8 @@ union Term
   invoke(op: Op, normal: ExitEdge, error: ExitEdge?, abandon: Edge?, span: source.Span)
   ret(results: const {Def})
   raise_error(payload: Def, mode: TraceMode, exit: ExitEdge?, span: source.Span)
+  leave(region: Region, edge: Edge)
+  dispatch(region: Region, arms: const {Resume})
   propagate(error: Def, trace: Def)
   unwind()
   unreachable()
@@ -130,15 +137,35 @@ record Region
   const parent: Region?
   const handler: Block?
   const cleanup: Block?
-  const live_homes: const {Home}
+  local live: (const {Home})?
+end
+
+function Region.new(parent: Region?, handler: Block?, cleanup: Block?, homes: (const {Home})?): Region
+  return { parent = parent, handler = handler, cleanup = cleanup, live = homes }
+end
+
+--- Body lowering discovers the recovery environment before the graph freezes.
+function Region:seal_homes(homes: const {Home})
+  if self.live then raise "TIR region already sealed" end
+  self.live = homes
+end
+
+function Region:live_homes(): (const {Home})?
+  return self.live
 end
 
 union Action
-  continue_to(Edge)
+  fallthrough()
   return_saved(values: const {Home})
   break_to(Edge)
   propagate(error: Home, trace: Home)
   unwind()
+end
+
+--- A dispatch edge is reachable only with its corresponding saved action.
+record Resume
+  const action: Action
+  const target: Edge
 end
 
 union Barrier
@@ -181,6 +208,7 @@ union Op
   close_protected(Region)
   module_ref(module: string)
   null_closure()
+  result_address(ordinal: integer, ty: types.Type)
   native_call(callee: types.Callable, signature: abi.Signature, arguments: const {Def})
   runtime(helper: abi.Helper, arguments: const {Def})
   root_publish(slot: Home, input: Def)

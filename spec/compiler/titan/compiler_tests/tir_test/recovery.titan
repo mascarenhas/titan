@@ -1,0 +1,172 @@
+local function boundary(entry: tir.Block): (tir.Region, tir.Block, tir.Block, tir.Block)
+  case entry:body().terminator
+  when invoke(op, normal, failure, abandon) then
+    case op
+    when protect(region, body) then
+      test.assert(normal.continuation.target == body and body:body().scope == region)
+      test.assert(#failure.produced == 2 and #abandon.arguments == 0)
+      return region, body, failure.continuation.target, abandon.target
+    else raise "entry is not a protection boundary" end
+  else raise "expected protected entry" end
+end
+
+local function stored(inst: tir.Inst): (tir.Home, tir.Def)
+  case inst.op when store(home, input) then return home, input else raise "expected store" end
+end
+
+local function loaded(inst: tir.Inst): tir.Home
+  case inst.op when load(home) then return home else raise "expected load" end
+end
+
+local function action_at(block: tir.Block): tir.Action
+  const code = block:body().instructions
+  case code[#code].op when save_exit(_, action) then return action else raise "missing saved action" end
+end
+
+local function dispatch(fn: tir.Func, region: tir.Region): const {tir.Resume}
+  for i = 1, #fn.blocks do
+    case fn.blocks[i]:body().terminator
+    when dispatch(owner, arms) then if owner == region then return arms end
+    end
+  end
+  raise "missing cleanup dispatch"
+end
+
+function test_catch_uses_final_mutable_home(_: test.Context)
+  const fn = compile([[function update(x: integer): integer
+  do
+    x = x + 1
+    if x < 5 then raise x end
+  catch x = x + 2 end
+  return x
+end]]).functions[1]
+  const region, body, handler, abandoned = boundary(fn.entry)
+  test.assert(#fn.regions == 1 and not region.cleanup and region.handler == handler)
+  test.assert(handler:body().scope == nil)
+  const slot, x = stored(fn.entry:body().instructions[1])
+  test.assert(x == fn.entry:body().parameters[1] and slot.ty:same(int))
+  test.assert(loaded(body:body().instructions[1]) == slot)
+  test.assert(stored(body:body().instructions[4]) == slot)
+  const code = handler:body().instructions
+  const err, payload = stored(code[1])
+  const trace, text = stored(code[2])
+  test.assert(err.ty:same(value_type) and trace.ty:same(string_type))
+  test.assert(payload == handler:body().parameters[1] and text == handler:body().parameters[2])
+  test.assert(loaded(code[3]) == slot and stored(code[6]) == slot)
+  test.assert(#region:live_homes() == 3)
+  const join = jump(handler).target
+  test.assert(loaded(join:body().instructions[1]) == slot and returned(join)[1] == join:body().instructions[1].outputs[1])
+  case abandoned:body().terminator when unwind() then else raise "abandonment ran a handler" end
+end
+
+function test_trace_origin_survives_rethrow(_: test.Context)
+  const fn = compile([[function guarded(): integer
+  raise nil
+catch
+  if error then raise error, traceback end
+  raise
+end]]).functions[1]
+  const _, raised, handler = boundary(fn.entry)
+  case raised:body().terminator
+  when raise_error(payload, mode, exit) then
+    test.assert(payload.ty:same(value_type) and exit.continuation.target == handler)
+    case mode when capture() then else raise "raise nil did not capture" end
+  else raise "missing raise" end
+  const err, trace = stored(handler:body().instructions[1]), (stored(handler:body().instructions[2]))
+  local pinned, rethrow = false, false
+  for i = 1, #fn.blocks do
+    const block = fn.blocks[i]:body()
+    case block.terminator
+    when raise_error(payload, mode, exit) then
+      if block.scope == nil then
+        test.assert(exit == nil and payload == block.instructions[1].outputs[1])
+        test.assert(loaded(block.instructions[1]) == err and loaded(block.instructions[2]) == trace)
+        case mode
+        when pin(input) then pinned = input == block.instructions[2].outputs[1]
+        when rethrow(input) then rethrow = input == block.instructions[2].outputs[1]
+        else raise "rethrow recaptured the trace" end
+      end
+    end
+  end
+  test.assert(pinned and rethrow)
+end
+
+function test_defer_saves_independent_fixed_results(_: test.Context)
+  const fn = compile([[function pair(): (integer, string) return 1, "x" end
+function cleanup(i: integer) end
+function run(): (integer, string)
+  defer cleanup(1)
+  local v = 2
+  defer do cleanup(v) end
+  return pair()
+end]]).functions[3]
+  const outer, body = boundary(fn.entry)
+  const inner, call, failure, abandon = boundary(body)
+  test.assert(#fn.regions == 2 and inner.parent == outer and outer.parent == nil)
+  local forward: tir.Block
+  case call:body().terminator
+  when invoke(op, normal, raised, dropped) then
+    case op when direct(symbol) then test.assert(symbol.name == "pair") else raise "missing pair call" end
+    test.assert(raised.continuation.target == failure and dropped.target == abandon)
+    forward = normal.continuation.target
+  else raise "missing protected invoke" end
+  const saved = action_at(forward)
+  case saved
+  when return_saved(homes) then
+    test.assert(#homes == 2 and homes[1].ty:same(int) and homes[2].ty:same(string_type))
+    for i = 1, #homes do
+      const home, input = stored(forward:body().instructions[i])
+      test.assert(home == homes[i] and input == forward:body().parameters[i])
+    end
+  else raise "lost the return tuple" end
+  const arms = dispatch(fn, inner)
+  test.assert(#arms == 3 and arms[1].action == action_at(failure) and arms[2].action == action_at(abandon))
+  test.assert(arms[3].action == saved and arms[3].target.target:body().scope == outer)
+  const outgoing = action_at(arms[3].target.target)
+  test.assert(outgoing ~= saved)
+  const outer_arms = dispatch(fn, outer)
+  test.assert(outer_arms[3].action == outgoing)
+  const returned_values = returned(outer_arms[3].target.target)
+  test.assert(#returned_values == 2 and returned_values[1].ty:same(int) and returned_values[2].ty:same(string_type))
+  case arms[1].action when propagate() then else raise "missing pending error" end
+  case arms[2].action when unwind() then else raise "missing pending unwind" end
+end
+
+function test_replacing_cleanup_and_deep_suffixes(_: test.Context)
+  const fn = compile("function f(): integer defer raise 'replacement' return 42 end").functions[1]
+  const region, original = boundary(fn.entry)
+  case action_at(original) when return_saved(values) then test.assert(#values == 1) else raise "missing pending return" end
+  case region.cleanup:body().terminator
+  when raise_error(_, mode, exit) then
+    test.assert(exit == nil)
+    case mode when capture() then else raise "replacement kept the old trace" end
+  else raise "overriding cleanup resumed the pending return" end
+  const deep = compile("function f() " .. strings.rep("defer raise 1; ", 220) .. "raise 2 end").functions[1]
+  test.assert(#deep.regions == 220 and deep.regions[220].parent == deep.regions[219])
+end
+
+function test_normal_cleanup_and_catch_return_crossing(_: test.Context)
+  const module = compile([[function cleanup(i: integer) end
+function f(x: integer): integer
+  do defer cleanup(x) x = 7 end
+  return x
+end
+function g(): integer
+  defer cleanup(1)
+  do return 9 catch return 10 end
+end]])
+  const fn = module.functions[2]
+  const region = boundary(fn.entry)
+  const arms = dispatch(fn, region)
+  case arms[3].action
+  when fallthrough() then test.assert(returned(arms[3].target.target)[1].ty:same(int))
+  else raise "missing normal continuation" end
+  const other = module.functions[3]
+  const outer, start = boundary(other.entry)
+  const inner, wrapped, handler = boundary(start)
+  case wrapped:body().terminator
+  when leave(owner, edge) then
+    test.assert(owner == inner and edge.target:body().scope == outer)
+    test.assert(action_at(edge.target) == action_at(handler) and action_at(handler) == dispatch(other, outer)[3].action)
+  else raise "return skipped the enclosing cleanup" end
+end

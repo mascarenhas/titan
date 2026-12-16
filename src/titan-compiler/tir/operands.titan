@@ -41,13 +41,13 @@ function Op:each_input(visit: function(Def))
   when protect() then
   when save_exit(_, action) then
     case action
-    when continue_to(edge) then visit_all(edge.arguments, visit)
     when break_to(edge) then visit_all(edge.arguments, visit)
     end
   when resume_exit() then
   when close_protected() then
   when module_ref() then
   when null_closure() then
+  when result_address() then
   when native_call(_, _, args) then visit_all(args, visit)
   when runtime(_, args) then visit_all(args, visit)
   when root_publish(_, input) then visit(input)
@@ -62,6 +62,8 @@ end
 function Term:each_input(visit: function(Def))
   case self
   when jump() then
+  when leave() then
+  when dispatch() then
   when branch(condition) then visit(condition)
   when invoke(op) then op:each_input(visit)
   when ret(results) then visit_all(results, visit)
@@ -81,6 +83,9 @@ end
 function Term:each_edge(visit: function(Edge, ExitEdge?))
   case self
   when jump(edge) then visit(edge, nil)
+  when leave(_, edge) then visit(edge, nil)
+  when dispatch(_, arms) then
+    for i = 1, #arms do visit(arms[i].target, nil) end
   when branch(_, yes, no) then visit(yes, nil); visit(no, nil)
   when invoke(_, normal, failure, abandon) then
     visit(normal.continuation, normal)

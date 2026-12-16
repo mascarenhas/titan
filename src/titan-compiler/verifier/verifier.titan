@@ -2,6 +2,7 @@
 local iteration = import "iteration"
 local diagnostic = import "titan-compiler.diagnostic"
 local source = import "titan-compiler.source"
+local cmodel = import "titan-compiler.cmodel"
 local types = import "titan-compiler.types"
 local abi = import "titan-compiler.abi"
 local tir = import "titan-compiler.tir"
@@ -79,6 +80,13 @@ local function Module:collect_declarations(entries: const {types.Export})
   end
 end
 
+local function Module:exported(symbol: types.Callable)
+  const body? = self.calls[symbol_key(symbol)]
+  if symbol.module ~= self.ir.name or not body or not same_callable(body, symbol) then
+    raise problem(nil, "ExportSignature", "no matching body for export " .. symbol_key(symbol))
+  end
+end
+
 local function Module:collect()
   const ir = self.ir
   if ir.target.abi_revision ~= 3 or (ir.target.pointer_bits ~= 32 and ir.target.pointer_bits ~= 64) or
@@ -125,11 +133,8 @@ local function Module:collect()
   end
   for i = 1, #ir.declared.exports do
     case ir.declared.exports[i]
-    when func(symbol) then
-      const body? = self.calls[symbol_key(symbol)]
-      if symbol.module ~= ir.name or not body or not same_callable(body, symbol) then
-        raise problem(nil, "ExportSignature", "no matching body for export " .. symbol_key(symbol))
-      end
+    when func(symbol) then self:exported(symbol)
+    when record_type(_, _, _, constructor) then if constructor then self:exported(constructor) end
     end
   end
 end

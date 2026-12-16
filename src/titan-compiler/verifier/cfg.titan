@@ -85,14 +85,23 @@ local function graph_for(module: Module, fn: tir.Func): Graph
     const region = fn.regions[i]
     if graph.regions[region] or (region.parent and not graph.regions[region.parent]) or
        (region.handler and not graph.nodes[region.handler]) or (region.cleanup and not graph.nodes[region.cleanup]) or
-       region.handler == region.cleanup then
+       (region.handler ~= nil) == (region.cleanup ~= nil) then
       raise problem(fn.entry.span, "InvalidRegion", "invalid handler, cleanup or enclosing region")
     end
-    dense(region.live_homes, fn.entry.span)
-    for j = 1, #region.live_homes do
-      if not graph.homes[region.live_homes[j]] then raise problem(fn.entry.span, "ForeignHome", "unknown recovery home") end
+    const live? = region:live_homes()
+    if not live then raise problem(fn.entry.span, "UnsealedRegion", "the recovery environment is incomplete") end
+    dense(live, fn.entry.span)
+    for j = 1, #live do
+      if not graph.homes[live[j]] then raise problem(fn.entry.span, "ForeignHome", "unknown recovery home") end
     end
     graph.regions[region] = true
+  end
+  for i = 1, #fn.blocks do
+    const node = graph.nodes[fn.blocks[i]]
+    const scope? = node.body.scope
+    if scope and (not graph.regions[scope] or node.block == fn.entry) then
+      raise problem(node.block.span, "OutlineScope", "invalid outline for this block")
+    end
   end
   return graph
 end
@@ -168,10 +177,33 @@ end
 local function Cursor:use(def: tir.Def)
   const site? = self.graph.sites[def]
   if not site then raise problem(def.span, "UndefinedValue", "definition is outside the function") end
+  if site.node.body.scope ~= self.node.body.scope then
+    local hidden = false
+    if self.graph.module.physical and site.node.block == self.graph.fn.entry and site.position == 0 then
+      const parameters = site.node.body.parameters
+      hidden = def == parameters[1] or def == parameters[2] or def == parameters[3]
+    end
+    if not hidden then raise problem(def.span, "OutlineUse", "SSA value escaped its activation; use a shared home") end
+  end
   if self.graph.module.physical and site.position > 0 and not site.exit then
     case site.node.body.instructions[site.position].op
     when module_ref() then self:hidden_use(def, 2)
     when null_closure() then self:hidden_use(def, 3)
+    when result_address(ordinal) then
+      if site.node ~= self.node or self.position ~= #self.node.body.instructions + 1 then
+        raise problem(def.span, "ResultAddress", "result address escaped its call")
+      end
+      case self.node.body.terminator
+      when invoke(op) then
+        case op
+        when native_call(symbol, _, args) then
+          const slot = #args - #symbol.erased.results + ordinal
+          self:hidden_use(def, slot)
+          for i = 4, #args do
+            if i ~= slot and args[i] == def then raise problem(def.span, "ResultAddress", "result address was aliased") end
+          end
+        end
+      end
     end
   end
   if site.exit then
