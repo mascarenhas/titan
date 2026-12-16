@@ -1,0 +1,82 @@
+-- A lambda has one declaration in this image. The callable tag does not
+-- describe, and therefore cannot authorize, any of its environment slots.
+local function capture_shape(role: tir.Role, index: integer, boxed: boolean, physical: boolean,
+                             span: source.Span): types.Type
+  case role
+  when lambda(_, captures, outer, member) then
+    const capture? = captures[index]
+    if capture and capture.boxed == boxed then
+      if physical then return types.erase(capture.ty, outer, member) end
+      return capture.ty
+    end
+  end
+  raise problem(span, "CaptureSlot", "capture ordinal or storage class does not match its lambda")
+end
+
+local function Graph:capture(ordinal: integer, boxed: boolean, span: source.Span): types.Type
+  return capture_shape(self.fn.role, ordinal, boxed, self.module.physical, span)
+end
+
+local function Graph:cell(home: tir.Home, span: source.Span)
+  self:home(home, false)
+  case home.kind when cell() then return end
+  raise problem(span, "CellHome", "a mutable capture needs a distinct rooted cell")
+end
+
+local function Graph:plain_home(home: tir.Home, span: source.Span)
+  self:home(home, false)
+  case home.kind when cell() then raise problem(span, "CellHome", "cell access must preserve box identity") end
+end
+
+local function Graph:closure(symbol: types.Callable, sources: const {tir.CaptureSource},
+                              outputs: const {tir.Def}, span: source.Span)
+  const role? = self.module.lambdas[symbol]
+  if not role then raise problem(span, "LambdaIdentity", "closure refers to an unknown literal") end
+  case role
+  when lambda(_, captures) then
+    dense(sources, span)
+    if #sources ~= #captures then raise problem(span, "CaptureCount", "wrong number of immediate captures") end
+  end
+  const physical = self.module.physical
+  for i = 1, #sources do
+    case sources[i]
+    when copy(value) then operand(capture_shape(role, i, false, physical, span), physical, value)
+    when cell(home) then
+      self:cell(home, span)
+      if not capture_shape(role, i, true, physical, span):same(home.ty) then
+        raise problem(span, "CellType", "captured cell has the wrong element type")
+      end
+    end
+  end
+  self:result(outputs, types.Type.callable(physical and symbol.erased or symbol.declared), span)
+end
+
+-- Initialize an identity once, either on the ordinary successor of cell_new
+-- or at a cell_capture in the entry block. Only initialized values can be
+-- read or captured. The two facts differ for `local x:T; x = ...`.
+local function cell_write(slots: Slots, op: tir.Op)
+  case op
+  when cell_capture(home) then slots.cells[home], slots.initialized[home] = true, true
+  when cell_set(home) then slots.initialized[home] = true
+  end
+end
+
+local function cell_use(slots: Slots, op: tir.Op, span: source.Span)
+  case op
+  when cell_get(home) then
+    if not slots.cells[home] or not slots.initialized[home] then
+      raise problem(span, "UninitializedCell", "capture read before assignment")
+    end
+  when cell_set(home) then
+    if not slots.cells[home] then raise problem(span, "UninitializedCell", "mutation before cell creation") end
+  when closure(_, values) then
+    for i = 1, #values do
+      case values[i]
+      when cell(home) then
+        if not slots.cells[home] or not slots.initialized[home] then
+          raise problem(span, "UninitializedCell", "captured cell has no assigned value")
+        end
+      end
+    end
+  end
+end

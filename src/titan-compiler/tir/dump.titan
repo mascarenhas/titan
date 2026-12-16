@@ -146,6 +146,12 @@ local function Printer:operation(op: Op): string
   when alloc_variant(owner, variant) then return "alloc.variant " .. owner.module .. "." .. owner.name .. "." .. variant.name
   when case_part(_, variant, part) then return "part " .. variant.name .. "." .. part.name
   when bound_method(_, method) then return "bind " .. callable_name(method)
+  when closure(fn) then return "closure " .. fn.name
+  when capture(ordinal) then return "capture " .. ordinal
+  when cell_capture(home, ordinal) then return "capture.cell h" .. self.homes[home] .. " " .. ordinal
+  when cell_new(home) then return "cell.new h" .. self.homes[home]
+  when cell_get(home) then return "cell.get h" .. self.homes[home]
+  when cell_set(home) then return "cell.set h" .. self.homes[home]
   when instantiate(_, app) then return "instantiate " .. callable_name(app.declaration)
   when adjust(_, target) then return "adjust " .. target:display()
   when type_test(_, target) then return "is " .. target:display()

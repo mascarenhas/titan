@@ -41,6 +41,7 @@ local record Module
   const calls: {string: types.Callable}
   const globals: {string: types.Type}
   const immutable: {string: boolean}
+  const lambdas: {types.Callable: tir.Role}
   const records: {string: const {types.Field}}
   const unions: {string: UnionShape}
   const interfaces: {string: const {types.Callable}}
@@ -181,7 +182,7 @@ local function Module:collect()
     end
   end
   self:source_overlays()
-  local have_init = false
+  local have_init, ordinal = false, 0
   for i = 1, #ir.functions do
     const fn = ir.functions[i]
     if fn.symbol.module ~= ir.name then raise problem(fn.entry.span, "FunctionOwner", "function belongs to another module") end
@@ -190,6 +191,17 @@ local function Module:collect()
       const key = symbol_key(fn.symbol)
       if self.calls[key] then raise problem(fn.entry.span, "DuplicateFunction", "duplicate definition of " .. key) end
       self.calls[key] = fn.symbol
+    when lambda(id, captures, owner, member) then
+      ordinal = ordinal + 1
+      if id ~= ordinal or self.lambdas[fn.symbol] or fn.symbol.owner or fn.symbol.receiver then
+        raise problem(fn.entry.span, "LambdaIdentity", "invalid closure declaration or ordinal")
+      end
+      if #captures > 250 then raise problem(fn.entry.span, "CaptureCount", "closure cannot fit the strict entry trailer") end
+      dense(captures, fn.entry.span)
+      if not types.erase_signature(fn.symbol.declared, owner, member):same(fn.symbol.erased) then
+        raise problem(fn.entry.span, "LambdaSignature", "lambda erasure does not match its lexical scopes")
+      end
+      self.lambdas[fn.symbol] = fn.role
     when initializer() then
       if have_init then raise problem(fn.entry.span, "DuplicateInitializer", "multiple module initializers") end
       const sig = fn.symbol.erased
@@ -231,7 +243,7 @@ local function verify(ir: tir.TirModule, physical: boolean, cancel: diagnostic.C
   const module: Module = {
     ir = ir, physical = physical, calls = {}, globals = {}, immutable = {}, records = {}, literals = {},
     unions = {}, interfaces = {}, schemes = {}, prefixes = {}, tags = {}, checked_variants = {}, erased = {},
-    layouts = {}, raw = {}, bridges = {},
+    layouts = {}, raw = {}, bridges = {}, lambdas = {},
   }
   module:collect()
   for i = 1, #ir.functions do

@@ -61,9 +61,22 @@ record CInit
   const input: Def
 end
 
+--- Capture ordinals are one-based in this list. A cell is the same rooted
+-- object throughout a live activation, not a copy of its current contents.
+record Capture
+  const ty: types.Type
+  const boxed: boolean
+end
+
+union CaptureSource
+  copy(input: Def)
+  cell(home: Home)
+end
+
 union Role
   body()
   initializer()
+  lambda(ordinal: integer, captures: const {Capture}, owner_scheme: types.Scheme?, function_scheme: types.Scheme?)
   lua_entry()
   strict_entry()
   protected_body(ordinal: integer)
@@ -92,15 +105,27 @@ record Block
   local content: Body?
 end
 
+--- A logical invocation sharing its caller's physical activation. The
+-- signature determines returns saved across this literal's own cleanups.
+record InlineFrame
+  const parent: InlineFrame?
+  const declaration: source.Span
+  const call_site: source.Span
+  const signature: types.Signature
+end
+
 record Body
   const parameters: const {Def}
   const instructions: const {Inst}
   const terminator: Term
   const scope: Region?
+  const inline_frame: InlineFrame?
 end
 
-function Body.new(parameters: const {Def}, instructions: const {Inst}, terminator: Term, scope: Region?): Body
-  return {parameters = parameters, instructions = instructions, terminator = terminator, scope = scope}
+function Body.new(parameters: const {Def}, instructions: const {Inst}, terminator: Term,
+                  scope: Region?, inline_frame: InlineFrame?): Body
+  return {parameters = parameters, instructions = instructions, terminator = terminator, scope = scope,
+          inline_frame = inline_frame}
 end
 
 function Block.new(span: source.Span): Block
@@ -289,6 +314,12 @@ union Op
   alloc_variant(owner: types.Owner, variant: types.Variant, parts: const {Def})
   case_part(subject: Def, variant: types.Variant, part: types.Field)
   bound_method(receiver: Def, method: types.Callable)
+  closure(target: types.Callable, values: const {CaptureSource})
+  capture(ordinal: integer)
+  cell_capture(home: Home, ordinal: integer)
+  cell_new(home: Home, initial: Def?)
+  cell_get(home: Home)
+  cell_set(home: Home, input: Def)
   instantiate(input: Def, application: types.Application)
   adjust(input: Def, target: types.Type, plan: types.Adjustment)
   type_test(input: Def, target: types.Type, plan: types.Adjustment)

@@ -108,6 +108,12 @@ function effects(op: Op): abi.Effects
   when alloc_variant() then return construction
   when case_part() then return read
   when bound_method() then return construction
+  when closure() then return construction
+  when capture() then return read
+  when cell_capture() then return write
+  when cell_new() then return construction
+  when cell_get() then return read
+  when cell_set() then return write
   when instantiate(_, application) then
     -- No relay is needed when both signatures use the same erasure.
     return application.erased:same(application.applied) and pure or construction

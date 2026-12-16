@@ -8,6 +8,8 @@ local record Unit
   forwards: integer
   const requirements: const {types.Requirement}
   const source_shapes: const {types.Export}
+  const checked: checker.CheckedModule
+  const literals: {Literal}
 end
 
 local function Unit:forward(adapter: cmodel.Adapter): cmodel.Adapter

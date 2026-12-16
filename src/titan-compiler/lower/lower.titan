@@ -32,10 +32,11 @@ local record Draft
   const definitions: {checker.Binding: tir.Def}
   scope: tir.Region?
   exit: tir.Term?
+  inline_frame: tir.InlineFrame?
 end
 
 local function draft(span: source.Span, incoming: Incoming): Draft
-  return Draft(tir.Block(span), incoming, {}, {}, {}, nil, nil)
+  return Draft(tir.Block(span), incoming, {}, {}, {}, nil, nil, nil)
 end
 
 local function Draft:read(binding: checker.Binding): tir.Def
@@ -89,7 +90,10 @@ local record Builder
   const blocks: {Draft}
   const unit: Unit
   const role: tir.Role
-  const results: const {types.Type}
+  results: const {types.Type}
+  const owner_scheme: types.Scheme?
+  const function_scheme: types.Scheme?
+  immediate: Immediate?
   const homes: {tir.Home}
   const locations: {checker.Binding: tir.Home}
   const regions: {tir.Region}
@@ -99,6 +103,7 @@ local record Builder
   failure: tir.Block?
   abandon: tir.Block?
   stopped: boolean
+  prune: boolean
   loop: Loop?
   const assigned: {checker.Binding: boolean}
   borrows: {tir.Def: tir.Def}?
@@ -108,6 +113,7 @@ end
 local function Builder:block(span: source.Span, incoming: Incoming): Draft
   const node = draft(span, incoming)
   if self.scope then node.scope = self.scope.region end
+  if self.immediate then node.inline_frame = self.immediate.frame end
   self.blocks[#self.blocks + 1] = node
   return node
 end
@@ -141,9 +147,11 @@ local function Builder:freeze(): const {tir.Block}
   const blocks: {tir.Block} = {}
   for i = 1, #self.blocks do
     const node = self.blocks[i]
-    node.block:seal(tir.Body(node.parameters as const {tir.Def}, node.code as const {tir.Inst}, node.exit, node.scope))
+    node.block:seal(tir.Body(node.parameters as const {tir.Def}, node.code as const {tir.Inst},
+                             node.exit, node.scope, node.inline_frame))
     blocks[i] = node.block
   end
+  if self.prune then return self:reachable(blocks) end
   return blocks as const {tir.Block}
 end
 
@@ -154,6 +162,7 @@ local function Builder:error_exit(span: source.Span): tir.ExitEdge
     const failure = self:block(span, Incoming.entry())
     const payload, trace = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
     failure.parameters[1], failure.parameters[2] = payload, trace
+    failure.inline_frame = nil
     failure.exit = tir.Term.propagate(payload, trace)
     self.failure = failure.block
   end
@@ -164,6 +173,7 @@ local function Builder:abandon_exit(span: source.Span): tir.Edge
   if self.scope then return self.scope.abandon end
   if not self.abandon then
     const abandon = self:block(span, Incoming.entry())
+    abandon.inline_frame = nil
     abandon.exit = tir.Term.unwind()
     self.abandon = abandon.block
   end
@@ -200,26 +210,33 @@ local function Builder:define(op: tir.Op, ty: types.Type, span: source.Span): ti
   return output
 end
 
-local function function_body(fn: checker.Function, role: tir.Role, unit: Unit, cancel: diagnostic.Cancel): tir.Func?
+local function function_body(fn: checker.Function, role: tir.Role, unit: Unit, cancel: diagnostic.Cancel,
+                               literal: checker.Closure?): tir.Func?
   const entry = draft(fn.span, Incoming.entry())
   const results = fn.symbol.declared.results
+  local owner_scheme? = unit:owner_scheme(fn.symbol)
+  local function_scheme? = fn.symbol.scheme
+  case role when lambda(_, _, owner, member) then owner_scheme, function_scheme = owner, member end
   const builder: Builder = {
     cancel = cancel, blocks = {entry}, unit = unit, role = role, results = results,
-    homes = {}, locations = {}, regions = {}, current = entry, stopped = false, assigned = {},
+    homes = {}, locations = {}, regions = {}, current = entry, stopped = false, prune = false, assigned = {},
+    owner_scheme = owner_scheme, function_scheme = function_scheme,
   }
-  builder:prepare_storage(fn)
+  const crosses = builder:prepare_storage(fn)
+  if literal then builder:read_captures(literal, crosses) end
   local offset = 0
   if fn.receiver then
+    builder:storage(fn.receiver)
     const receiver = tir.Def(fn.receiver.ty, nil, fn.receiver.span)
     entry.parameters[1] = receiver
-    builder:bind(fn.receiver, receiver)
+    builder:declare(fn.receiver, receiver)
     offset = 1
   end
   for i = 1, #fn.parameters do
     const binding = fn.parameters[i]
     const def = tir.Def(binding.ty, nil, binding.span)
     entry.parameters[offset + i] = def
-    builder:bind(binding, def)
+    builder:declare(binding, def)
   end
   builder:statements(fn.body)
   if builder.stopped then return nil end
@@ -261,7 +278,7 @@ function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel,
                obligations: (const {string})?): diagnostic.Result<|tir.TirModule|>
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
   const functions: {tir.Func} = {}
-  const unit = Unit(checked.name, {}, {}, {}, 0, checked.requirements, checked:source_shapes())
+  const unit = Unit(checked.name, {}, {}, {}, 0, checked.requirements, checked:source_shapes(), checked, {})
   for i = 1, #checked.functions do
     const fn? = function_body(checked.functions[i], tir.Role.body(), unit, cancel)
     if not fn then return diagnostic.Result.cancelled() end
@@ -280,6 +297,18 @@ function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel,
     const fn? = unit:raw_function(checked.raw_functions[i], cancel)
     if not fn then return diagnostic.Result.cancelled() end
     functions[#functions + 1] = fn
+  end
+  -- Registration discovers nested literal bodies without adding a compiler
+  -- stack frame per escaping function. Never publish an incomplete body.
+  local i = 1
+  while i <= #unit.literals do
+    const item = unit.literals[i]
+    const literal = item.closure
+    const body = checker.Function(item.symbol, literal.parameters, literal.body, literal.span)
+    const fn? = function_body(body, item.role, unit, cancel, literal)
+    if not fn then return diagnostic.Result.cancelled() end
+    functions[#functions + 1] = fn
+    i = i + 1
   end
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
   local environment? = checked.environment

@@ -228,8 +228,25 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
     expect(output, boolean_type)
     if physical_phase then carrier(output, flag_rep) end
   when convert(input, plan) then self:conversion(input, plan, outputs, span)
-  when load(home) then self:home(home, false); self:result(outputs, home.ty, span)
-  when store(home, input) then self:home(home, false); expect(input, home.ty); no_result(outputs, span)
+  when closure(symbol, captures) then self:closure(symbol, captures, outputs, span)
+  when capture(ordinal) then self:result(outputs, self:capture(ordinal, false, span), span)
+  when cell_capture(home, ordinal) then
+    self:cell(home, span)
+    if not self:capture(ordinal, true, span):same(home.ty) then
+      raise problem(span, "CellType", "wrong element type for forwarded capture")
+    end
+    no_result(outputs, span)
+  when cell_new(home, initial) then
+    self:cell(home, span)
+    if initial then operand(home.ty, physical_phase, initial) end
+    no_result(outputs, span)
+  when cell_get(home) then self:cell(home, span); self:result(outputs, home.ty, span)
+  when cell_set(home, input) then
+    self:cell(home, span)
+    operand(home.ty, physical_phase, input)
+    no_result(outputs, span)
+  when load(home) then self:plain_home(home, span); self:result(outputs, home.ty, span)
+  when store(home, input) then self:plain_home(home, span); expect(input, home.ty); no_result(outputs, span)
   when address(home) then
     case home.kind
     when stable_local() then

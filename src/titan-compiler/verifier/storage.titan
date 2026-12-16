@@ -5,6 +5,7 @@ local record Slots
   const initialized: {tir.Home: boolean}
   const contents: {tir.Home: tir.Def}
   const pins: {tir.Home: boolean}
+  const cells: {tir.Home: boolean}
 end
 
 local record State
@@ -69,7 +70,7 @@ local function saved_homes(action: tir.Action, visit: function(tir.Home))
 end
 
 local function before(node: Node, states: {Node: State}): Slots
-  const slots = Slots({}, {}, {})
+  const slots = Slots({}, {}, {}, {})
   local first = true
   for i = 1, #node.incoming do
     const arc = node.incoming[i]
@@ -78,6 +79,7 @@ local function before(node: Node, states: {Node: State}): Slots
       if first then
         for home in iteration.pairs(previous.initialized) do slots.initialized[home] = true end
         for home in iteration.pairs(previous.pins) do slots.pins[home] = true end
+        for home in iteration.pairs(previous.cells) do slots.cells[home] = true end
         for home, def in iteration.pairs(previous.contents) do slots.contents[home] = incoming_value(arc, def) end
         first = false
       else
@@ -85,6 +87,9 @@ local function before(node: Node, states: {Node: State}): Slots
         -- differ. Only a common value can witness a live register's root.
         for home in iteration.pairs(slots.initialized) do
           if not previous.initialized[home] then slots.initialized[home] = nil end
+        end
+        for home in iteration.pairs(slots.cells) do
+          if not previous.cells[home] then slots.cells[home] = nil end
         end
         for home, def in iteration.pairs(slots.contents) do
           const incoming? = previous.contents[home]
@@ -96,6 +101,14 @@ local function before(node: Node, states: {Node: State}): Slots
   if #node.incoming == 1 then
     const arc = node.incoming[1]
     case arc.origin.body.terminator
+    when invoke(op, normal) then
+      case op
+      when cell_new(home, input) then
+        if arc.exit == normal then
+          slots.cells[home] = true
+          if input then slots.initialized[home] = true else slots.initialized[home] = nil end
+        end
+      end
     when dispatch(_, arms) then
       for i = 1, #arms do
         if arms[i].target == arc.edge then
@@ -118,6 +131,8 @@ local function update(slots: Slots, op: tir.Op)
   when store(home, input) then slots:replace(home, input)
   when root_publish(home, input) then slots:replace(home, input)
   when root_clear(home) then slots:replace(home, nil)
+  when cell_capture() then cell_write(slots, op)
+  when cell_set() then cell_write(slots, op)
   when pin_begin(home, input) then slots:replace(home, input); slots.pins[home] = true
   when pin_end(home) then
     if not slots.pins[home] then raise problem(home.span, "MissingPin", "no active lifetime pin") end
@@ -133,7 +148,8 @@ local function same_homes(a: {tir.Home: boolean}, b: {tir.Home: boolean}): boole
 end
 
 local function changed_slots(old: Slots?, slots: Slots): boolean
-  if not old or not same_homes(old.initialized, slots.initialized) or not same_homes(old.pins, slots.pins) then return true end
+  if not old or not same_homes(old.initialized, slots.initialized) or not same_homes(old.pins, slots.pins) or
+     not same_homes(old.cells, slots.cells) then return true end
   for home, def in iteration.pairs(slots.contents) do if old.contents[home] ~= def then return true end end
   for home in iteration.pairs(old.contents) do if not slots.contents[home] then return true end end
   return false
@@ -208,6 +224,7 @@ local function Graph:check_storage(node: Node, states: {Node: State})
       case node.body.terminator when invoke(op, _, _, _, origin) then operation, span = op, origin end
     end
     if operation then
+      cell_use(slots, operation, span)
       const effect = tir.effects(operation)
       if effect.collects or effect.moves_stack or effect.suspends then
         for def, finish in iteration.pairs(last) do
@@ -235,8 +252,12 @@ local function Graph:check_storage(node: Node, states: {Node: State})
 end
 
 local function Graph:storage()
-  local needs_check = #self.fn.homes > 0
-  if not needs_check then
+  local needs_check = self.module.physical and #self.fn.homes > 0
+  if not self.module.physical then
+    for i = 1, #self.fn.homes do
+      case self.fn.homes[i].kind when cell() then needs_check = true; break end
+    end
+  elseif not needs_check then
     for def in iteration.pairs(self.sites) do
       const site = self.sites[def]
       if tracked(def) and (site.position ~= 0 or site.node.block ~= self.fn.entry) then needs_check = true; break end
@@ -248,7 +269,19 @@ local function Graph:storage()
     const node = self.order[i]
     states[node] = State({}, nil)
   end
-  self:liveness(states)
+  if self.module.physical then self:liveness(states) end
   self:slot_contents(states)
-  for i = 1, #self.order do self:check_storage(self.order[i], states) end
+  for i = 1, #self.order do
+    const node = self.order[i]
+    if self.module.physical then self:check_storage(node, states)
+    else
+      const slots = before(node, states)
+      for j = 1, #node.body.instructions do
+        const inst = node.body.instructions[j]
+        cell_use(slots, inst.op, inst.span)
+        cell_write(slots, inst.op)
+      end
+      case node.body.terminator when invoke(op, _, _, _, span) then cell_use(slots, op, span) end
+    end
+  end
 end

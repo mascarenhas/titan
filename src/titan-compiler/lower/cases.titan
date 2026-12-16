@@ -37,7 +37,8 @@ local function Builder:select_variant(expr: checker.Expression, arms: const {che
       const pair = arm.bindings[j]
       const binding = pair.binding
       const op = tir.Op.case_part(subject, arm.variant, pair.part)
-      self:bind(binding, self:define(op, binding.ty, binding.span))
+      self:storage(binding)
+      self:declare(binding, self:define(op, binding.ty, binding.span))
     end
     self:statements(arm.body)
     if self.stopped then return end

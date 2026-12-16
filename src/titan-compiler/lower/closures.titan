@@ -1,0 +1,102 @@
+local record Literal
+  const symbol: types.Callable
+  const role: tir.Role
+  const closure: checker.Closure
+end
+
+local function declaration_scheme(entries: const {types.Export}, owner: types.Owner): types.Scheme?
+  for i = 1, #entries do
+    const item = entries[i]
+    case item
+    when record_type(id) then if owner:same(id) then return item:scheme() end
+    when union_type(id) then if owner:same(id) then return item:scheme() end
+    end
+  end
+  return nil
+end
+
+local function Unit:owner_scheme(symbol: types.Callable): types.Scheme?
+  if not symbol.owner then return nil end
+  const owner = symbol.owner
+  return declaration_scheme(self.checked:declared_interface().exports, owner) or
+         declaration_scheme(local_entries(self.checked), owner)
+end
+
+local function points_to_const(ty: types.Type): boolean
+  case ty
+  when foreign(ct) then
+    case cmodel.normalized(ct)
+    when pointer(item) then
+      const _, immutable = cmodel.normalized(item)
+      return immutable
+    end
+  end
+  return false
+end
+
+local function Builder:storage(binding: checker.Binding)
+  if self.unit.checked:immediate_capture(binding) then self:carry(binding); return end
+  case self.unit.checked:storage(binding)
+  when captured_cell() then self:carry(binding)
+  when stable() then self:carry(binding)
+  when foreign_auto() then self:carry(binding)
+  when recovery() then self:carry(binding)
+  end
+end
+
+-- `declare` is executed afresh at the declaration, including every loop
+-- iteration. Ordinary reassignment updates the existing cell via `bind`.
+local function Builder:declare(binding: checker.Binding, initial: tir.Def?)
+  case self.unit.checked:storage(binding)
+  when captured_cell() then
+    self:carry(binding)
+    const box = self.locations[binding]
+    self:use_home(box)
+    self:emit(tir.Op.cell_new(box, initial), {}, binding.span)
+    return
+  end
+  if initial then self:bind(binding, initial) end
+end
+
+local function Builder:read_captures(closure: checker.Closure, crosses: boolean)
+  for i = 1, #closure.captures do
+    const binding = closure.captures[i]
+    case self.unit.checked:storage(binding)
+    when captured_cell() then
+      self:carry(binding)
+      const slot = self.locations[binding]
+      self:emit(tir.Op.cell_capture(slot, i), {}, binding.span)
+    else
+      if crosses then self:carry(binding)
+      else self:storage(binding) end
+      self:bind(binding, self:define(tir.Op.capture(i), binding.ty, binding.span))
+    end
+  end
+end
+
+local function Builder:lambda(closure: checker.Closure, ty: types.Type, span: source.Span): tir.Def
+  const captures: {tir.Capture}, values: {tir.CaptureSource} = {}, {}
+  for i = 1, #closure.captures do
+    const binding = closure.captures[i]
+    local shared = false
+    case self.unit.checked:storage(binding)
+    when captured_cell() then
+      const home = self.locations[binding]
+      self:use_home(home)
+      values[i], shared = tir.CaptureSource.cell(home), true
+    else
+      const input = self:read(checker.PlacePlan.binding(binding), binding.ty, span)
+      values[i] = tir.CaptureSource.copy(input)
+    end
+    captures[i] = tir.Capture(binding.ty, shared)
+  end
+  const names: {string} = {}
+  for i = 1, #closure.parameters do names[i] = closure.parameters[i].name end
+  const index = #self.unit.literals + 1
+  const erased = types.erase_signature(closure.signature, self.owner_scheme, self.function_scheme)
+  const symbol = types.Callable(self.unit.name, nil, "<lambda." .. index .. ">", names as const {string},
+                                nil, closure.signature, erased)
+  const role = tir.Role.lambda(index, captures as const {tir.Capture}, self.owner_scheme, self.function_scheme)
+  self.unit.literals[index] = Literal(symbol, role, closure)
+  return self:define(tir.Op.closure(symbol, values as const {tir.CaptureSource}), ty, span)
+end

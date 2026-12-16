@@ -281,6 +281,6 @@ local function Graph:verify(cancel: diagnostic.Cancel): boolean
     cursor:edges()
   end
   if #self.fn.regions > 0 then self:recovery() end
-  if self.module.physical then self:storage() end
+  self:storage()
   return true
 end

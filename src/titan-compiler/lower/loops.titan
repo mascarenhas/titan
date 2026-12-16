@@ -175,7 +175,8 @@ local function Builder:numeric_for(index: checker.Binding, first: checker.Expres
   const rec = self:cycle(before, inputs, body.span)
   const state = self.current.parameters
   const value, remaining? = state[1], state[2]
-  self:bind(index, value)
+  self:storage(index)
+  self:declare(index, value)
   self:statements(body)
   if not self.current.exit then
     const more, next = tir.Def(boolean_type, nil, span), tir.Def(index.ty, nil, span)

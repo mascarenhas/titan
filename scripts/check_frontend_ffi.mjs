@@ -23,7 +23,7 @@ const settings = {
 const suite = mode ? 'compiler_tests.tir_ffi_test' : 'compiler_tests.checker_ffi_test';
 const cases = mode
   ? ['aggregate_snapshot', 'aliased_recovery', 'automatic_and_counted_storage', 'borrowed_call_owners',
-    'canonical_and_copied_entries', 'checked_index_order', 'closed_catalog', 'headerless_entry',
+    'canonical_and_copied_entries', 'captured_const_address', 'checked_index_order', 'closed_catalog', 'headerless_entry',
     'mismatched_adapter_and_storage', 'no_hidden_state_in_raw_body', 'numeric_cast_modes',
     'plain_character', 'variadic_witness']
   : ['aggregate_plans', 'callback_and_aliases', 'character_identity', 'closed_completion', 'counter_calls',

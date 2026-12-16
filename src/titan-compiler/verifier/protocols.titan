@@ -99,13 +99,13 @@ local function Graph:check_sequence(node: Node, inst: tir.Inst, index: integer)
   end
 end
 
-local function Graph:action(action: tir.Action, span: source.Span)
+local function Graph:action(action: tir.Action, span: source.Span, frame: tir.InlineFrame?)
   case action
   when fallthrough() then
   when break_loop() then
   when return_saved(values) then
     const fn = self.fn.symbol
-    const results = self.module.physical and fn.erased.results or fn.declared.results
+    const results = frame and frame.signature.results or (self.module.physical and fn.erased.results or fn.declared.results)
     if #values ~= #results then raise problem(span, "SavedReturn", "wrong count of saved results") end
     dense(values, span)
     for i = 1, #values do
@@ -227,7 +227,7 @@ local function Graph:recovery()
       const inst = code[j]
       case inst.op
       when save_exit(region, action) then
-        self:action(action, inst.span)
+        self:action(action, inst.span, node.body.inline_frame)
         if not saved[region] then saved[region] = {} end
         if (node.body.scope ~= region and node.body.scope ~= region.parent) or saved[region][node] or
            #node.outgoing ~= 1 or node.outgoing[1].dest.block ~= region.cleanup then

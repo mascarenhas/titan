@@ -71,6 +71,7 @@ local function Graph:entry()
   if self.module.physical then
     case fn.role
     when body() then
+    when lambda() then
     when initializer() then
     else raise problem(span, "EntryRole", "no physical ABI for this entry role")
     end
@@ -160,6 +161,7 @@ local function Graph:terminator(node: Node)
       end
     end
   when ret(results) then
+    if node.body.inline_frame then raise problem(span, "InlineExit", "inline return escaped the enclosing function") end
     dense(results, span)
     const shape = self.fn.symbol.erased
     if self.module.physical then

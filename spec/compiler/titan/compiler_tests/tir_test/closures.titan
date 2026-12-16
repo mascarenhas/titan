@@ -1,0 +1,214 @@
+local function closure_at(fn: tir.Func, ordinal: integer): (types.Callable, const {tir.CaptureSource})
+  local index = 0
+  for i = 1, #fn.blocks do
+    case fn.blocks[i]:body().terminator
+    when invoke(op) then
+      case op
+      when closure(symbol, values) then
+        index = index + 1
+        if index == ordinal then return symbol, values end
+      end
+    end
+  end
+  raise "missing closure #" .. ordinal
+end
+
+local function cell_home(source_value: tir.CaptureSource): tir.Home
+  case source_value
+  when cell(home) then return home
+  else raise "mutable capture became a copy" end
+end
+
+function test_sibling_closures_share_one_cell(_: test.Context)
+  const ir = compile([[function make(first:integer, second:integer):function():integer
+    local current=first
+    const read=function():integer return current+second end
+    const write=function() current=current+1 end
+    return function() write() return read() end
+  end]])
+  test.assert(#ir.functions == 4)
+  const outer = ir.functions[1]
+  const create = invoke(outer.entry)
+  const reader, reads = closure_at(outer, 1)
+  const writer, writes = closure_at(outer, 2)
+  const action, copies = closure_at(outer, 3)
+  test.assert(ir.functions[2].symbol == reader and ir.functions[3].symbol == writer and ir.functions[4].symbol == action)
+  const home = cell_home(reads[1])
+  test.assert(cell_home(writes[1]) == home and #reads == 2 and #writes == 1 and #copies == 2)
+  case create
+  when cell_new(cell, initial) then test.assert(cell == home and initial == outer.entry:body().parameters[1])
+  else raise "original declaration has no cell allocation" end
+  case reads[2]
+  when copy(value) then test.assert(value == outer.entry:body().parameters[2])
+  else raise "immutable parameter was boxed" end
+  for i = 2, 3 do
+    const fn = ir.functions[i]
+    case fn.role
+    when lambda(n, manifest) then
+      test.assert(n == i - 1 and manifest[1].boxed and manifest[1].ty:same(int))
+      if i == 2 then test.assert(not manifest[2].boxed) end
+    else raise "non-lambda closure body" end
+    const code = fn.entry:body().instructions
+    case code[1].op
+    when cell_capture(cell, ordinal) then
+      test.assert(ordinal == 1 and cell ~= home)
+      if i == 3 then
+        case code[#code].op when cell_set(box) then test.assert(box == cell) else raise "mutation lost captured identity" end
+      end
+    else raise "closure didn't recover its captured box" end
+  end
+end
+
+function test_nested_capture_and_late_assignment(_: test.Context)
+  const ir = compile([[function make(seed:integer):function(integer):function():integer
+    local fn:function(integer):function():integer = function(x)
+      return function() return seed+x end
+    end
+    seed=7
+    return fn
+  end
+  function later():function():integer
+    local n:integer n=5 return function() return n end
+  end]])
+  const _, outer = closure_at(ir.functions[1], 1)
+  const middle = ir.functions[3]
+  const _, inner = closure_at(middle, 1)
+  case middle.entry:body().instructions[1].op
+  when cell_capture(home, slot) then test.assert(home == cell_home(inner[1]) and slot == 1 and #outer == 1)
+  else raise "deep-only capture lost its shared cell" end
+  case inner[2] when copy(v) then test.assert(v == middle.entry:body().parameters[1]) else raise "expected local copy" end
+  const empty, next = invoke(ir.functions[2].entry)
+  case empty
+  when cell_new(home, initial) then
+    test.assert(not initial)
+    case next:body().instructions[2].op when cell_set(target) then test.assert(home == target) else raise "unexpected initial assignment" end
+  else raise "uninitialized local had no capture cell" end
+end
+
+function test_loop_capture_uses_visible_fresh_value(_: test.Context)
+  const ir = compile([[function make():{function():integer}
+    local fs:{function():integer}={}
+    for i=1,3 do fs[i]=function() return i end end
+    return fs
+  end]])
+  const _, captures = closure_at(ir.functions[1], 1)
+  case captures[1]
+  when copy(value) then
+    local visible = false
+    for i = 1, #ir.functions[1].blocks do
+      const body = ir.functions[1].blocks[i]:body()
+      case body.terminator when invoke(op) then
+        case op when closure() then visible = value == body.parameters[1] and value.ty:same(int) end
+      end
+    end
+    test.assert(visible)
+  else raise "visible loop binding used mutable recurrence storage" end
+end
+
+function test_nested_literal_keeps_lexical_scheme(_: test.Context)
+  const ir = compile([[function wrap<|T|>(x:T):function():T return function() return x end end]])
+  const lambda = ir.functions[2]
+  case lambda.role
+  when lambda(_, captures, owner, member) then
+    test.assert(not owner and member == ir.functions[1].symbol.scheme)
+    test.assert(captures[1].ty:same(ir.functions[1].symbol.declared.inputs[1]))
+    test.assert(lambda.symbol.erased.results[1]:same(value_type))
+  else raise "missing generic closure" end
+end
+
+function test_immediate_has_own_return_and_cleanup_floor(_: test.Context)
+  const ir = compile([[function f(seed:integer):integer
+    defer seed=seed+20
+    local x=(function(n:integer):string defer seed=seed+n return 'ok' end)(3)
+    return seed+#x
+  end]])
+  test.assert(#ir.functions == 1)
+  const fn = ir.functions[1]
+  test.assert(#fn.regions == 2 and fn.regions[2].parent == fn.regions[1])
+  local saved, joined = false, false
+  for i = 1, #fn.blocks do
+    const node = fn.blocks[i]:body()
+    for j = 1, #node.instructions do
+      case node.instructions[j].op
+      when save_exit(region, action) then
+        case action
+        when return_saved(homes) then
+          if region == fn.regions[2] then
+            saved = homes[1].ty:same(string_type) and node.inline_frame ~= nil
+            test.assert(node.inline_frame.signature.results[1]:same(string_type))
+          else test.assert(homes[1].ty:same(int) and not node.inline_frame) end
+        end
+      end
+    end
+    case node.terminator
+    when invoke(op) then
+      case op when closure() then raise "immediate call materialized a closure" when cell_new() then raise "immediate capture allocated a box" end
+    when jump(edge) then
+      if node.inline_frame and not edge.target:body().inline_frame then
+        joined = #edge.arguments == 1 and edge.arguments[1].ty:same(string_type) and edge.target:body().scope == fn.regions[1]
+      end
+    end
+  end
+  test.assert(saved and joined)
+end
+
+function test_immediate_abrupt_exit_has_no_fabricated_result(_: test.Context)
+  const ir = compile([[function f():integer return (function():integer raise 9 end)()+7 end]])
+  local raised = false
+  for i = 1, #ir.functions[1].blocks do
+    const body = ir.functions[1].blocks[i]:body()
+    case body.terminator
+    when raise_error() then raised = body.inline_frame ~= nil
+    when ret() then raise "throw-only literal fabricated a numeric result"
+    end
+  end
+  test.assert(raised)
+end
+
+function test_immediate_call_in_outline_uses_existing_mutable_storage(_: test.Context)
+  const ir = compile([[function inc(n:integer):integer
+    (function() do n=n+1 catch n=0 end end)()
+    return n
+  end]])
+  const fn = ir.functions[1]
+  test.assert(#ir.functions == 1 and #fn.regions == 1)
+  local storage: tir.Home?
+  local seen = false
+  for i = 1, #fn.blocks do
+    const node = fn.blocks[i]:body()
+    for j = 1, #node.instructions do
+      case node.instructions[j].op
+      when store(home, input) then
+        if input == fn.entry:body().parameters[1] then storage = home end
+      end
+    end
+    case node.terminator
+    when ret(values) then
+      test.assert(not node.inline_frame)
+      case node.instructions[#node.instructions].op
+      when load(home) then seen = home == storage and values[1] == node.instructions[#node.instructions].outputs[1]
+      else raise "outside read ignored the inline mutation" end
+    end
+  end
+  test.assert(seen and storage ~= nil)
+end
+
+function test_missing_cell_identity_cannot_be_read(_: test.Context)
+  const span = location()
+  const home = tir.Home(int, tir.HomeKind.cell(), span)
+  const block = tir.Block(span)
+  const item = tir.Def(int, nil, span)
+  block:seal(tir.Body({}, {tir.Inst({item}, tir.Op.cell_get(home), span)}, tir.Term.ret({item})))
+  const spec, fn = destination(), scalar_symbol({}, {int})
+  const body = tir.Func(fn, tir.Role.body(), nil, block, {block}, {home}, {})
+  const view = types.InterfaceSnapshot("app", spec.abi_key, {types.Export.func(fn)}, {}, {}, {}, {})
+  const ir = tir.TirModule("app", spec, tir.Phase.semantic(), view, {}, {body}, nil, {}, {}, {}, {})
+  rejected(verifier.semantic(ir, After(nil)), "UninitializedCell")
+end
+
+function test_non_lambda_cannot_read_capture_slots(_: test.Context)
+  const span = location()
+  const block, def = tir.Block(span), tir.Def(int, nil, span)
+  block:seal(tir.Body({}, {tir.Inst({def}, tir.Op.capture(1), span)}, tir.Term.ret({def})))
+  rejected(semantic(scalar_symbol({}, {int}), {block}), "CaptureSlot")
+end

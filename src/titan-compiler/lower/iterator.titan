@@ -132,7 +132,8 @@ local function Builder:iterate(plan: checker.IteratorPlan, body: checker.Block, 
     const binding = plan.bindings[i]
     local item = control
     if i > offered then item = self:nil_value(span) elseif i > 1 then item = tuple[i] end
-    self:bind(binding.binding, self:apply(item, binding.binding.ty, binding.adjustment, binding.binding.span))
+    self:storage(binding.binding)
+    self:declare(binding.binding, self:apply(item, binding.binding.ty, binding.adjustment, binding.binding.span))
   end
   self:statements(body)
   if not self.current.exit then

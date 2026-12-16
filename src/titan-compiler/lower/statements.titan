@@ -103,14 +103,14 @@ local function Builder:statement(stmt: checker.Statement)
         if binding.ty:accepts_nil() then
           const empty = self:nil_value(binding.span)
           case binding.ty
-          when nil_type() then self:bind(binding, empty)
-          when foreign(ct) then self:bind(binding, self:adjust(empty, types.Conversion.foreign(ct), binding.span))
-          else self:bind(binding, self:adjust(empty, types.Conversion.wrap(binding.ty), binding.span)) end
-        end
+          when nil_type() then self:declare(binding, empty)
+          when foreign(ct) then self:declare(binding, self:adjust(empty, types.Conversion.foreign(ct), binding.span))
+          else self:declare(binding, self:adjust(empty, types.Conversion.wrap(binding.ty), binding.span)) end
+        else self:declare(binding, nil) end
       end
     else
       const values = self:values(expressions, #bindings, bindings)
-      for i = 1, #bindings do self:bind(bindings[i], values[i]) end
+      for i = 1, #bindings do self:declare(bindings[i], values[i]) end
     end
   when assign(plans, expressions) then
     const places: {Place} = {}

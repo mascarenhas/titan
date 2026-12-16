@@ -1,0 +1,105 @@
+-- An inline invocation has an independent return and cleanup floor but no
+-- second Lua activation. The caller's assignments, homes and outer error
+-- target remain visible, exactly as for the body of a local function.
+local record Immediate
+  const frame: tir.InlineFrame
+  const floor: Boundary?
+  const continuation: Draft
+  const mark: Anchor?
+  reached: boolean
+end
+
+local function Builder:finish_inline(context: Immediate, outputs: const {tir.Def}, span: source.Span)
+  const active? = self.anchors
+  self:release(context.mark, span)
+  self.anchors = active
+  const continuation = context.continuation.block
+  context.reached = true
+  if self.scope == context.floor then
+    self.current.exit = tir.Term.jump(tir.Edge(continuation, outputs))
+    return
+  end
+  -- A catch-only outline can return directly from a native function, but an
+  -- inline return must rejoin the containing activation without an SSA leak.
+  const saved: {tir.Home} = {}
+  for i = 1, #outputs do
+    saved[i] = self:home(outputs[i].ty, tir.HomeKind.recovery_field(), span)
+    self:store(saved[i], outputs[i], span)
+  end
+  local parent? = self.scope
+  while parent ~= context.floor do
+    const next = self:block(span, Incoming.entry())
+    next.scope = parent.region.parent
+    self.current.exit = tir.Term.leave(parent.region, tir.Edge(next.block, {}))
+    self.current, parent = next, parent.outer
+  end
+  const values: {tir.Def} = {}
+  for i = 1, #saved do values[i] = self:load(saved[i], span) end
+  self.current.exit = tir.Term.jump(tir.Edge(continuation, values as const {tir.Def}))
+end
+
+local function Builder:inline_call(closure: checker.Closure, args: const {tir.Def},
+                                   span: source.Span): const {tir.Def}
+  const parent, outer? = self.current, self.immediate
+  const sig = closure.signature
+  const frame = tir.InlineFrame(outer and outer.frame, closure.span, span, sig)
+  const join = self:block(span, Incoming.path(parent))
+  for i = 1, #sig.results do join.parameters[i] = tir.Def(sig.results[i], nil, span) end
+  const context = Immediate(frame, self.scope, join, self.anchors, false)
+  const previous, loop?, caught? = self.results, self.loop, self.caught
+  self.immediate, self.results, self.caught = context, sig.results, nil
+  self.current = self:block(closure.span, Incoming.path(parent))
+  parent.exit = tir.Term.jump(tir.Edge(self.current.block, {}))
+  const pending: {checker.Block} = {}
+  const crosses = self:storage_in(closure.body, pending)
+  while #pending > 0 do
+    const block = pending[#pending]
+    pending[#pending] = nil
+    self:storage_in(block, pending)
+  end
+  for i = 1, #closure.parameters do
+    const binding = closure.parameters[i]
+    if crosses then self:carry(binding) else self:storage(binding) end
+    self:declare(binding, args[i])
+  end
+  self:statements(closure.body)
+  if not self.current.exit and not self.stopped then
+    if #sig.results == 0 then self:finish_inline(context, {}, span)
+    else self:finish_inline(context, {self:nil_value(closure.span)}, span) end
+  end
+  self.immediate, self.results, self.loop, self.caught = outer, previous, loop, caught
+  self.current = join
+  if not context.reached then self.prune = true end
+  const result = join.parameters
+  return result as const {tir.Def}
+end
+
+-- A literal that always raises has no result edge. Its continuation provides
+-- types while lowering the surrounding expression, but is not emitted.
+local function Builder:reachable(blocks: {tir.Block}): const {tir.Block}
+  const seen: {tir.Block: boolean} = {[blocks[1]] = true}
+  const queue = {blocks[1]}
+  local i = 1
+  const add = function(edge: tir.Edge, _: tir.ExitEdge?)
+    if not seen[edge.target] then
+      seen[edge.target] = true
+      queue[#queue + 1] = edge.target
+    end
+  end
+  while i <= #queue do
+    queue[i]:body().terminator:each_edge(add)
+    i = i + 1
+  end
+  local n = 0
+  for j = 1, #blocks do
+    if seen[blocks[j]] then n = n + 1; blocks[n] = blocks[j] end
+  end
+  for j = #blocks, n + 1, -1 do blocks[j] = nil end
+  n = 0
+  for j = 1, #self.regions do
+    const region = self.regions[j]
+    if seen[region.handler or region.cleanup] then n = n + 1; self.regions[n] = region end
+  end
+  for j = #self.regions, n + 1, -1 do self.regions[j] = nil end
+  return blocks as const {tir.Block}
+end

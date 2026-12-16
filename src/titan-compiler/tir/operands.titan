@@ -46,6 +46,13 @@ function Op:each_input(visit: function(Def))
   when alloc_variant(_, _, parts) then visit_all(parts, visit)
   when case_part(subject) then visit(subject)
   when bound_method(receiver) then visit(receiver)
+  when closure(_, values) then
+    for i = 1, #values do case values[i] when copy(input) then visit(input) end end
+  when capture() then
+  when cell_capture() then
+  when cell_new(_, initial) then if initial then visit(initial) end
+  when cell_get() then
+  when cell_set(_, input) then visit(input)
   when instantiate(input) then visit(input)
   when adjust(input) then visit(input)
   when type_test(input) then visit(input)

@@ -30,7 +30,8 @@ end
 local function Builder:carry(binding: checker.Binding)
   if self.locations[binding] then return end
   local kind = tir.HomeKind.recovery_field()
-  case binding.storage
+  case self.unit.checked:storage(binding)
+  when captured_cell() then kind = tir.HomeKind.cell()
   when stable() then kind = tir.HomeKind.stable_local()
   when foreign_auto() then kind = tir.HomeKind.foreign_auto()
   end
@@ -81,27 +82,28 @@ local function Builder:storage_in(block: checker.Block, pending: {checker.Block}
       for j = 1, #bindings do
         const binding = bindings[j]
         if crosses then self:carry(binding)
-        else case binding.storage when stable() then self:carry(binding) when foreign_auto() then self:carry(binding) end end
+        else self:storage(binding) end
       end
     end
   end
   return crosses
 end
 
-local function Builder:prepare_storage(fn: checker.Function)
+local function Builder:prepare_storage(fn: checker.Function): boolean
   const pending: {checker.Block} = {}
   const crosses = self:storage_in(fn.body, pending)
   if crosses and fn.receiver then self:carry(fn.receiver) end
   for i = 1, #fn.parameters do
     const binding = fn.parameters[i]
     if crosses then self:carry(binding)
-    else case binding.storage when stable() then self:carry(binding) end end
+    else self:storage(binding) end
   end
   while #pending > 0 do
     const block = pending[#pending]
     pending[#pending] = nil
     self:storage_in(block, pending)
   end
+  return crosses
 end
 
 local function Builder:use_home(home: tir.Home)
@@ -115,11 +117,13 @@ end
 
 local function Builder:load(home: tir.Home, span: source.Span): tir.Def
   self:use_home(home)
+  case home.kind when cell() then return self:define(tir.Op.cell_get(home), home.ty, span) end
   return self:define(tir.Op.load(home), home.ty, span)
 end
 
 local function Builder:store(home: tir.Home, input: tir.Def, span: source.Span)
   self:use_home(home)
+  case home.kind when cell() then self:emit(tir.Op.cell_set(home, input), {}, span); return end
   self:emit(tir.Op.store(home, input), {}, span)
 end
 
@@ -153,9 +157,15 @@ local function Boundary:save(node: Draft, action: tir.Action, span: source.Span)
 end
 
 local function Builder:return_values(values: const {tir.Def}, span: source.Span)
+  const immediate? = self.immediate
+  const floor? = immediate and immediate.floor
   local boundary? = self.scope
-  while boundary and not boundary.cleanup do boundary = boundary.outer end
-  if not boundary then self.current.exit = tir.Term.ret(values); return end
+  while boundary ~= floor and not boundary.cleanup do boundary = boundary.outer end
+  if boundary == floor then
+    if immediate then self:finish_inline(immediate, values, span)
+    else self.current.exit = tir.Term.ret(values) end
+    return
+  end
   if not boundary.returning then
     const homes: {tir.Home} = {}
     for i = 1, #values do homes[i] = self:home(values[i].ty, tir.HomeKind.recovery_field(), span) end
@@ -207,6 +217,12 @@ local function Builder:enter(body: checker.Block, handler: checker.Handler?, cle
   return boundary
 end
 
+local function Builder:bind_caught(binding: checker.Binding, home: tir.Home)
+  case self.unit.checked:storage(binding)
+  when captured_cell() then self:declare(binding, self:load(home, binding.span))
+  else self.locations[binding] = home end
+end
+
 local function Builder:guard(body: checker.Block, handler: checker.Handler, span: source.Span)
   const boundary = self:enter(body, handler, nil, span)
   self:statements(body)
@@ -221,7 +237,9 @@ local function Builder:guard(body: checker.Block, handler: checker.Handler, span
   self.current = boundary.failure
   const old? = self.caught
   self.caught = boundary.captured
-  self.locations[handler.error_binding], self.locations[handler.trace_binding] = self.caught.payload, self.caught.trace
+  self:bind_caught(handler.error_binding, self.caught.payload)
+  self:bind_caught(handler.trace_binding, self.caught.trace)
+  self.caught = Caught(self.locations[handler.error_binding], self.locations[handler.trace_binding])
   self:statements(handler.body)
   self.caught = old
   if normal then

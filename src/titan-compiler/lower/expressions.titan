@@ -85,10 +85,14 @@ local function Builder:call_operation(plan: checker.CallPlan, span: source.Span)
     const args = self:arguments(plan, span)
     return tir.Op.foreign(self.unit:forward(adapter), pointer, args)
   when raw(symbol) then return tir.Op.raw_call(self.unit:raw(symbol), self:arguments(plan, span))
+  when immediate() then raise "immediate call escaped scoped lowering"
   end
 end
 
 local function Builder:call(plan: checker.CallPlan, span: source.Span): const {tir.Def}
+  case plan.callee
+  when immediate(closure) then return self:inline_call(closure, self:arguments(plan, span), span)
+  end
   const op = self:call_operation(plan, span)
   const results: {tir.Def} = {}
   const fixed = plan.results.fixed
@@ -113,6 +117,7 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     case ty when foreign() then return self:define(tir.Op.c_constant(item), ty, span), nil end
     return self:define(tir.Op.constant(item), ty, span), nil
   when read(place) then return self:read(place, ty, span), nil
+  when lambda(closure) then return self:lambda(closure, ty, span), nil
   when add(left, right) then
     const a, b = self:expression(left), (self:expression(right))
     if ty:same(float_type) then return self:define(tir.Op.arithmetic(tir.Arithmetic.add(), a, b), ty, token), nil end
@@ -174,7 +179,16 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
   when from_foreign(input, result) then
     return self:define(tir.Op.from_foreign(self:expression(input), result), ty, span), nil
   when address(binding) then
-    const home = self.locations[binding]
+    local home = self.locations[binding]
+    case home.kind
+    when cell() then
+      -- `const T *` on a captured scalar points to a frozen call argument;
+      -- a C output parameter can never borrow a moving capture box.
+      if not points_to_const(ty) then raise "mutable address of a captured cell" end
+      const snapshot = self:load(home, span)
+      home = self:home(binding.ty, tir.HomeKind.stable_local(), span)
+      self:store(home, snapshot, span)
+    end
     self:use_home(home)
     return self:define(tir.Op.address(home), ty, span), nil
   when function_address(symbol) then return self:define(tir.Op.raw_address(self.unit:raw(symbol)), ty, span), nil
