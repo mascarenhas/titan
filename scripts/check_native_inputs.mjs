@@ -11,7 +11,7 @@
 //     -c / --print-c-objects / browser target / browser compiler host refusals.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -463,8 +463,8 @@ assert.equal(spawnSync(webWsPath, []).status, 17, 'browser host weak.o strong.a'
 // ---------------------------------------------------------------------------
 // 5. Native compiler host -T browser --c-source (with unset TITAN_CLANG_RESOURCES)
 // ---------------------------------------------------------------------------
-write('csrc/browser_helper.h', 'int browser_c_answer(int delta);\n');
-write('csrc/browser_helper.c', '#include <stdarg.h>\n#include "browser_helper.h"\nstatic int sum2(int n, ...) { va_list ap; va_start(ap, n); int a = va_arg(ap, int); int b = va_arg(ap, int); va_end(ap); return a + b + n; }\nint browser_c_answer(int delta) { return sum2(delta, 19, 17); }\n');
+write('csrc/browser_helper.h', '#include <stdarg.h>\nint browser_c_answer(int delta);\n');
+write('csrc/browser_helper.c', '#include "browser_helper.h"\nstatic int sum2(int n, ...) { va_list ap; va_start(ap, n); int a = va_arg(ap, int); int b = va_arg(ap, int); va_end(ap); return a + b + n; }\nint browser_c_answer(int delta) { return sum2(delta, 19, 17); }\n');
 write('src/web_c.titan', 'foreign import "browser_helper.h"\nfunction main(_: {string}): integer return ffi.browser_c_answer(1) as integer end\n');
 
 const webNativeEnv = {
@@ -505,7 +505,11 @@ assert.equal(webLink.status, 0, `browser --c-source link failed: ${webLink.stder
   }
 }
 
-// Warm -T browser --incremental --c-source reuses both Titan and C objects.
+// Backdate the certified .native C object and confirm warm -T browser --incremental
+// reuses both web_c and the cached C object without rewriting its mtime.
+const backdated = new Date(Date.now() - 60_000);
+utimesSync(webCObj, backdated, backdated);
+const beforeWarmMtime = statSync(webCObj).mtimeMs;
 const webWarm = spawnSync(cli, [
   '--target-pack', resolve(browserPack), '-T', 'browser', '-v', '--incremental',
   '-t', 'src', '-I', 'csrc', '-o', 'out-web-c', '--exe', 'out-web-c/web_c.mjs',
@@ -513,5 +517,6 @@ const webWarm = spawnSync(cli, [
 ], { cwd: root, env: webNativeEnv, encoding: 'utf8' });
 assert.equal(webWarm.status, 0, `browser --c-source warm failed: ${webWarm.stderr}`);
 assert.match(webWarm.stderr, /reused web_c/);
+assert.equal(statSync(webCObj).mtimeMs, beforeWarmMtime, 'warm -T browser --c-source must reuse cached .native object');
 
 console.log('PASS: Linux default includes/resource probe, certified --c-source + --print-c-objects (native & -T browser), -X support validation, --ldflag ordering, B1-B4 regressions, and browser-host ordering/refusals');
