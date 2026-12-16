@@ -1,6 +1,7 @@
 --- Batched target C queries. Opening a session does not start a worker or
 -- load Clang into the compiler provider. Each request owns its reply bytes.
 local strings = import "string"
+local bridge = import "titan-compiler.bridge"
 local cmodel = import "titan-compiler.cmodel"
 local diagnostic = import "titan-compiler.diagnostic"
 local source = import "titan-compiler.source"
@@ -55,9 +56,16 @@ function Client:resolve(target: targets.TargetSpec, environment: cmodel.Environm
   end
   self.serial = (self.serial + 1) & 0xffffffff
   const job = self:encode(environment, questions)
-  const reply? = exchange(self.tools.bridge, job.frame, cancel)
-  if reply == nil or cancel:cancelled() then return diagnostic.Result.cancelled() end
-  return decode(job, reply, questions)
+  const issue = function(protocol: boolean, message: string): diagnostic.Issue
+    const label = protocol and "ClangProtocol" or "ClangWorker"
+    const reason = diagnostic.Reason.external(self.tools.bridge, label, message)
+    return diagnostic.Issue(diagnostic.Stage.foreign(), diagnostic.Severity.error(), reason)
+  end
+  case bridge.exchange(self.tools.bridge, "compiler.clang", job.frame, limit, cancel, issue)
+  when ok(reply) then return decode(job, reply, questions)
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
 catch
   if not (error is Failure) then raise end
   if cancel:cancelled() then return diagnostic.Result.cancelled() end

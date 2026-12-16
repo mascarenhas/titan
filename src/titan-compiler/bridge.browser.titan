@@ -1,0 +1,24 @@
+--- The runner pins the host executable; the caller cannot choose a host path.
+local browser = import "browser"
+local diagnostic = import "titan-compiler.diagnostic"
+
+function exchange(_: string, binding: string, frame: string, limit: integer,
+                  cancel: diagnostic.Cancel, issue: function(boolean, string): diagnostic.Issue): diagnostic.Result<|string|>
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  const worker = browser.binding(binding)
+  defer worker:close()
+  const result = worker:call(browser.BrowserValue.is_bytes(frame))
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  case result
+  when is_bytes(reply) then
+    if #reply > limit + 4 then return diagnostic.Result.failed({issue(true, "oversized worker reply")}) end
+    return diagnostic.Result.ok(reply)
+  else return diagnostic.Result.failed({issue(true, "expected a binary worker reply")})
+  end
+catch
+  if not (error is browser.BrowserError) then raise end
+  const problem: browser.BrowserError = error
+  defer problem:close()
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  return diagnostic.Result.failed({issue(false, problem.message)})
+end

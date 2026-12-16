@@ -1,0 +1,61 @@
+--- One child per job. Each service owns its protocol and diagnostic labels.
+local async = import "async"
+local os = import "os"
+local strings = import "string"
+local timer = import "timer"
+local diagnostic = import "titan-compiler.diagnostic"
+
+function exchange(executable: string, _: string, frame: string, limit: integer,
+                  cancel: diagnostic.Cancel, issue: function(boolean, string): diagnostic.Issue): diagnostic.Result<|string|>
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  const child = os.spawn(executable, {}, os.with_parent_stderr)
+  defer do
+    if child:is_running() then
+      child:kill("kill")
+      child:wait()
+    end
+  end
+  -- A quiet helper may spend the whole job in LLVM without an output chunk.
+  -- Keep cancellation live even while the other Task waits on pipe I/O.
+  const watcher = async.run<|nil, nil|>(function (): nil
+    while child:is_running() do
+      if cancel:cancelled() then
+        child:kill("kill")
+        break
+      end
+      timer.sleep(10)
+    end
+    return nil
+  end)
+  defer do
+    watcher:cancel()
+    case async.join(watcher) when failed(err) then err:raise() end
+  end
+  const input = child.stdin
+  defer input:close()
+  const output = child.stdout
+  defer output:close()
+  input:write(frame)
+  input:close()
+  const reply = strings.writer()
+  defer reply:close()
+  local size = 0
+  for bytes in output:read do
+    if cancel:cancelled() then return diagnostic.Result.cancelled() end
+    size = size + #bytes
+    if size > limit + 4 then return diagnostic.Result.failed({issue(true, "oversized worker reply")}) end
+    reply:write(bytes)
+  end
+  const status = child:wait()
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  if status.code ~= 0 or status.signal_number ~= 0 then
+    const detail = "worker failed (status " .. status.code .. ", signal " .. status.signal_number .. ")"
+    return diagnostic.Result.failed({issue(false, detail)})
+  end
+  return diagnostic.Result.ok(reply:drain())
+catch
+  if not (error is async.OperationError) then raise end
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  const problem: async.OperationError = error
+  return diagnostic.Result.failed({issue(false, problem.message)})
+end

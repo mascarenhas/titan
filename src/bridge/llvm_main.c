@@ -46,7 +46,7 @@ static const char *text(uint8_t **at, const uint8_t *end) {
     *at += 4;
     if (n > (size_t)(end - *at) || memchr(*at, 0, n)) return NULL;
     char *result = (char *)*at - 1;
-    memmove(result, *at, n);
+    if (n) memmove(result, *at, n);
     result[n] = 0;
     *at += n;
     return result;
