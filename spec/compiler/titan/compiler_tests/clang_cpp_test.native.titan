@@ -107,7 +107,7 @@ local function resolve_ok(client: c.Queries, p: target.TargetPack, env: c.Enviro
 end
 
 local function resolve_fail(client: c.Queries, p: target.TargetPack, env: c.Environment,
-                            questions: const {c.Query}, needle: string)
+                            questions: const {c.Query}, needle: string, loc_needle: string?)
   test.assert(#needle > 0, "resolve_fail requires a discriminating diagnostic substring")
   case client:resolve(p.spec, env, questions, Cancel())
   when ok(_) then raise "expected Clang query failure containing '" .. needle .. "', but succeeded"
@@ -116,12 +116,17 @@ local function resolve_fail(client: c.Queries, p: target.TargetPack, env: c.Envi
     const msg = issue_text(issues[1])
     test.assert(strings.find(msg, needle) ~= nil,
       "expected diagnostic containing '" .. needle .. "', got:\n" .. msg)
+    if loc_needle and #loc_needle > 0 then
+      test.assert(strings.find(msg, loc_needle) ~= nil,
+        "expected diagnostic location containing '" .. loc_needle .. "', got:\n" .. msg)
+    end
   end
 end
 
 local record BadHeader
   const src: string
   const needle: string
+  const line_num: integer
 end
 
 local function check_i32(decl: c.Declaration, expected: integer, label: string)
@@ -164,7 +169,9 @@ enum { DROPPED = 7 };
 
 #define INC(x) ((x) + 1)
 #define ADD(a, b) ((a) + (b))
-#define SUM3(a, ...) ((a) + (__VA_ARGS__))
+#define VA_ADD3(a, b, c) ((a) + (b) + (c))
+#define VA_CALL(fn, ...) fn(__VA_ARGS__)
+#define VSTR(...) #__VA_ARGS__
 #define PAIR_VAL(x) ((x) * 2)
 int not_a_call(void);
 #define not_a_call(x) ((x) + 100)
@@ -181,13 +188,13 @@ int not_a_call(void);
 /* Recursion guards: every one must terminate cleanly under C99 blue-paint rules */
 int SELF_FN(int x);
 int MUT_A(int x);
+int SELF_OBJ;
 int IND_A;
 int GROW_A;
 #define SELF_FN(x) (SELF_FN(x))
 #define MUT_A(x) MUT_B(x)
 #define MUT_B(x) MUT_A(x)
 #define SELF_OBJ SELF_OBJ
-enum { SELF_OBJ_CHK = 1 };
 #define IND_A IND_B
 #define IND_B IND_A
 #define ID(x) x
@@ -213,7 +220,9 @@ enum {
   V_UNDEF = DROPPED,
   V_ONE_ARG = INC(41),
   V_TWO_ARG = ADD(19, 23),
-  V_VARIADIC = SUM3(10, 20 + 12),
+  V_VARIADIC = VA_CALL(VA_ADD3, 10, 20, 12),
+  V_VARIADIC_EMPTY_LEN = (int)sizeof(VSTR()),
+  V_VARIADIC_MULTI_LEN = (int)sizeof(VSTR(a, b, c)),
   V_REPEAT = PAIR_VAL(10) + PAIR_VAL(11),
   V_RESCAN = OUTER_VAL,
   V_CHAIN = CHAIN_C,
@@ -233,14 +242,16 @@ enum {
 };
 int CAT3(foo, bar, baz)(int a);
 int (*non_call_ptr)(void) = &not_a_call;
-int guard_call(int x) { return WRAP_SELF(x) + MUT_A(x) + IND_A + GROW_A; }
+int guard_call(int x) { return WRAP_SELF(x) + MUT_A(x) + SELF_OBJ + IND_A + GROW_A; }
 _Static_assert(sizeof(S_MULTI(a + b)) == 6, "multi-token stringize");
+_Static_assert(sizeof(VSTR()) == 1 && sizeof(VSTR(a, b, c)) == 8, "variadic stringize");
 ]])
 
   const env = header_env(work, "cpp_macros", "macros.h")
   const ans = resolve_ok(client, p, env, {
     q_val("V_SIMPLE"), q_val("V_MULTI"), q_val("V_UNDEF"),
     q_val("V_ONE_ARG"), q_val("V_TWO_ARG"), q_val("V_VARIADIC"),
+    q_val("V_VARIADIC_EMPTY_LEN"), q_val("V_VARIADIC_MULTI_LEN"),
     q_val("V_REPEAT"), q_val("V_RESCAN"), q_val("V_CHAIN_A"),
     q_val("V_FN_IN_ARG"), q_val("V_CALL_BY_OBJ"), q_val("V_USED_TWICE"),
     q_val("V_NESTED_FN"), q_val("V_EXPIRE"), q_val("V_REPEAT_PRESCAN"),
@@ -255,23 +266,25 @@ _Static_assert(sizeof(S_MULTI(a + b)) == 6, "multi-token stringize");
   check_i32(d[4], 42, "ONE_ARG")
   check_i32(d[5], 42, "TWO_ARG")
   check_i32(d[6], 42, "VARIADIC")
-  check_i32(d[7], 42, "REPEAT")
-  check_i32(d[8], 15, "RESCAN")
-  check_i32(d[9], 33, "CHAIN_A")
-  check_i32(d[10], 13, "FN_IN_ARG")
-  check_i32(d[11], 42, "CALL_BY_OBJ")
-  check_i32(d[12], 22, "USED_TWICE")
-  check_i32(d[13], 10, "NESTED_FN")
-  check_i32(d[14], 20, "EXPIRE")
-  check_i32(d[15], 42, "REPEAT_PRESCAN")
-  check_i32(d[16], 55, "EMPTY")
-  check_i32(d[17], 42, "MULTILINE")
-  check_i32(d[18], 42, "PAREN_COMMA")
-  check_i32(d[19], 77, "RESCAN_PASTE")
-  check_i32(d[20], 6, "STR_MULTI_LEN")
-  test.assert(d[21].origin.name == "foobarbaz")
-  test.assert(d[22].origin.name == "non_call_ptr")
-  test.assert(d[23].origin.name == "guard_call")
+  check_i32(d[7], 1, "VARIADIC_EMPTY_LEN")
+  check_i32(d[8], 8, "VARIADIC_MULTI_LEN")
+  check_i32(d[9], 42, "REPEAT")
+  check_i32(d[10], 15, "RESCAN")
+  check_i32(d[11], 33, "CHAIN_A")
+  check_i32(d[12], 13, "FN_IN_ARG")
+  check_i32(d[13], 42, "CALL_BY_OBJ")
+  check_i32(d[14], 22, "USED_TWICE")
+  check_i32(d[15], 10, "NESTED_FN")
+  check_i32(d[16], 20, "EXPIRE")
+  check_i32(d[17], 42, "REPEAT_PRESCAN")
+  check_i32(d[18], 55, "EMPTY")
+  check_i32(d[19], 42, "MULTILINE")
+  check_i32(d[20], 42, "PAREN_COMMA")
+  check_i32(d[21], 77, "RESCAN_PASTE")
+  check_i32(d[22], 6, "STR_MULTI_LEN")
+  test.assert(d[23].origin.name == "foobarbaz")
+  test.assert(d[24].origin.name == "non_call_ptr")
+  test.assert(d[25].origin.name == "guard_call")
 end
 
 -- Group 2 (20 rows of spec/cpp_spec.lua):
@@ -291,8 +304,10 @@ function test_cpp_stringize_paste_digraphs_and_libuv_xmacros(_: test.Context)
 #define XSTR(x) STR(x)
 #define VAL 123
 #define NO_PRESCAN(x) #x
+#define FAIL_IF_EXPANDED(x) x ## +
 #define SPACE_OBJ (x)
 #define EMPTY_ARG
+#define PASS_EMPTY(x) STR(a x b)
 #define CALL_STR(f, x) f(x)
 #define CAT(a, b) a ## b
 #define XCAT(a, b) CAT(a, b)
@@ -310,8 +325,10 @@ _Static_assert(XSTR(VAL)[0] == '1' && XSTR(VAL)[2] == '3' && sizeof(XSTR(VAL)) =
 _Static_assert(sizeof(STR(a+b)) == 4 && STR(a+b)[1] == '+', "preserve adjacency");
 _Static_assert(sizeof(STR(a   +   b)) == 6 && STR(a   +   b)[1] == ' ', "collapse whitespace");
 _Static_assert(sizeof(STR(a/*comment*/b)) == 4 && STR(a/*comment*/b)[1] == ' ', "comment to space");
+_Static_assert(sizeof(NO_PRESCAN(FAIL_IF_EXPANDED(a))) == 20, "stringize skips prescan of invalid paste");
 _Static_assert(sizeof(CALL_STR(STR, VAL)) == 4 && CALL_STR(STR, VAL)[0] == '1', "generated call");
-_Static_assert(sizeof(STR(a EMPTY_ARG b)) == 14, "empty prescanned spelling");
+_Static_assert(sizeof(PASS_EMPTY(EMPTY_ARG)) == 4 && PASS_EMPTY(EMPTY_ARG)[0] == 'a' &&
+               PASS_EMPTY(EMPTY_ARG)[1] == ' ' && PASS_EMPTY(EMPTY_ARG)[2] == 'b', "whitespace across empty prescanned macro");
 _Static_assert(STR("a\\b")[0] == '"' && STR("a\\b")[1] == 'a' && STR("a\\b")[2] == '\\', "escape quotes/backslashes");
 _Static_assert(sizeof(DIG_STR(%:)) == 3 && DIG_STR(%:)[0] == '%' && DIG_STR(%:)[1] == ':', "digraph spelling");
 
@@ -424,17 +441,19 @@ function test_cpp_comments_continuations_conditionals_and_directives(_: test.Con
     "#else\r\n" ..
     "enum { B_OPS = 0 };\r\n" ..
     "#endif\r\n" ..
-    "#if (0 ? 1 : 0 ? 2 : 3) == 3 && (1 ? 7 : 1 / 0) == 7\r\n" ..
+    "#if (0 ? 1 : 0 ? 2 : 3) == 3 && (1 ? 7 : 1 / 0) == 7 && ((1 ? -1 : 1U) > 0) && ((0 ? 1U : -1) > 0)\r\n" ..
     "enum { B_TERNARY = 1 };\r\n" ..
     "#else\r\n" ..
     "enum { B_TERNARY = 0 };\r\n" ..
     "#endif\r\n" ..
-    "#if (~0ULL >> 60) == 15ULL && ((0xFFU & 0x0FU) | 0x30U) == 0x3FU && (077 == 63)\r\n" ..
+    "#if (~0ULL >> 60) == 15ULL && ((0xFFU & 0x0FU) | 0x30U) == 0x3FU && (077 == 63) && " ..
+    "((0xFFFFFFFFFFFFFFFFULL / 3ULL) == 0x5555555555555555ULL) && ((0xFFFFFFFFFFFFFFFFULL % 10ULL) == 5ULL)\r\n" ..
     "enum { B_BITWISE = 1 };\r\n" ..
     "#else\r\n" ..
     "enum { B_BITWISE = 0 };\r\n" ..
     "#endif\r\n" ..
-    "#if ('A' == 65) && (UNDEF_RESIDUAL_NAME == 0) && defined(FLAG_ON) && defined FLAG_ON && !defined(FLAG_OFF)\r\n" ..
+    "#if ('A' == 65) && ('\\n' == 10) && ('\\x41' == 65) && ('\\101' == 65) && ('\\'' == 39) && " ..
+    "(UNDEF_RESIDUAL_NAME == 0) && defined(FLAG_ON) && defined FLAG_ON && !defined(FLAG_OFF)\r\n" ..
     "enum { B_DEFINED = 1 };\r\n" ..
     "#else\r\n" ..
     "enum { B_DEFINED = 0 };\r\n" ..
@@ -486,27 +505,30 @@ function test_cpp_comments_continuations_conditionals_and_directives(_: test.Con
   check_i32(d[13], 42, "V_BODY")
   check_i32(d[14], 42, "V_CRLF")
 
-  -- Malformed directives, taken div-by-zero in #if, empty #include expansion, #error all fail cleanly
+  -- Malformed directives, div/rem-by-zero, floating #if literal, empty #include, #error all report exact file:line & reason
   const bad_headers: const {BadHeader} = {
-    BadHeader("#if 1 / 0\nint x;\n#endif\n", "division by zero"),
-    BadHeader("#if\nint x;\n#endif\n", "expected value in expression"),
-    BadHeader("#ifdef\nint x;\n#endif\n", "macro name missing"),
-    BadHeader("#ifndef\nint x;\n#endif\n", "macro name missing"),
-    BadHeader("#if 0\n#elif\n#endif\n", "expected value in expression"),
-    BadHeader("#else\n", "#else without #if"),
-    BadHeader("#endif\n", "#endif without #if"),
-    BadHeader("#include\n", "expected \"FILENAME\""),
-    BadHeader("#define\n", "macro name missing"),
-    BadHeader("#undef\n", "macro name missing"),
-    BadHeader("#unknown_directive_xyz\n", "invalid preprocessing directive"),
-    BadHeader("#ifdefX\n", "invalid preprocessing directive"),
-    BadHeader("#define EMPTY_INC\n#include EMPTY_INC\n", "expected \"FILENAME\""),
-    BadHeader("#error deliberate_stop\n", "deliberate_stop"),
+    BadHeader("int lead;\n#if 1 / 0\nint x;\n#endif\n", "division by zero", 2),
+    BadHeader("int lead;\n#if 1U % 0U\nint x;\n#endif\n", "remainder by zero", 2),
+    BadHeader("int lead;\n#if 1.5\nint x;\n#endif\n", "floating point literal", 2),
+    BadHeader("int lead;\n#if\nint x;\n#endif\n", "expected value in expression", 2),
+    BadHeader("int lead;\n#ifdef\nint x;\n#endif\n", "macro name missing", 2),
+    BadHeader("int lead;\n#ifndef\nint x;\n#endif\n", "macro name missing", 2),
+    BadHeader("int lead;\n#if 0\n#elif\n#endif\n", "expected value in expression", 3),
+    BadHeader("int lead;\n#else\n", "#else without #if", 2),
+    BadHeader("int lead;\n#endif\n", "#endif without #if", 2),
+    BadHeader("int lead;\n#include\n", "expected \"FILENAME\"", 2),
+    BadHeader("int lead;\n#define\n", "macro name missing", 2),
+    BadHeader("int lead;\n#undef\n", "macro name missing", 2),
+    BadHeader("int lead;\n#unknown_directive_xyz\n", "invalid preprocessing directive", 2),
+    BadHeader("int lead;\n#ifdefX\n", "invalid preprocessing directive", 2),
+    BadHeader("#define EMPTY_INC\n#include EMPTY_INC\n", "expected \"FILENAME\"", 2),
+    BadHeader("int lead;\n#error deliberate_stop\n", "deliberate_stop", 2),
   }
   for i = 1, #bad_headers do
     const fname = "bad_dir_" .. i .. ".h"
     fs.write_file(path.join(work, fname), bad_headers[i].src)
-    resolve_fail(client, p, header_env(work, "bad_dir_" .. i, fname), {}, bad_headers[i].needle)
+    resolve_fail(client, p, header_env(work, "bad_dir_" .. i, fname), {},
+      bad_headers[i].needle, fname .. ":" .. bad_headers[i].line_num .. ":")
   end
 end
 
@@ -540,11 +562,12 @@ int * _Nullable fn_nullable(int * _Nullable p);
 int * _Null_unspecified fn_null_unspec(int * _Null_unspecified p);
 int * _Nullable_result fn_nullable_res(int * _Nonnull p);
 
-/* Varargs, (void), abstract params, array param bounds, qsort fn-ptr, hard declarators */
+/* Varargs, (void), abstract params + suffixes, array param forms, qsort fn-ptr, hard declarators */
 int fn_varargs(const char *fmt, ...);
 int fn_void(void);
 int fn_abstract(int, const char *);
-int fn_arr_param(int arr[static 4]);
+int fn_abstract_suffixes(int (*)(int), int (*)[4]);
+int fn_arr_param(int a[static const 4], int b[volatile static 2], int c[*]);
 void my_qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, const void *));
 int (*fn_ret_fnptr(int code))(int, int);
 extern int (*fnptr_arr[3])(int);
@@ -591,13 +614,16 @@ _Static_assert(sizeof(expr_arr) == sizeof(int) * ((sizeof(int) << 1) + 2), "expr
     q_ord("ld_val"), q_ord("pp_sym"), q_ord("sized_arr"), q_ord("unsized_arr"),
     q_ord("multi_a"), q_ord("multi_b"), q_ord("cv_val"),
     q_ord("fn_nonnull"), q_ord("fn_nullable"), q_ord("fn_null_unspec"), q_ord("fn_nullable_res"),
-    q_ord("fn_varargs"), q_ord("fn_void"), q_ord("fn_abstract"), q_ord("fn_arr_param"),
-    q_ord("my_qsort"), q_ord("fn_ret_fnptr"), q_ord("fnptr_arr"), q_ord("ptr_to_arr"),
-    q_ord("use_typedef"), q_tag("BitFields"), q_tag("AnonNested"),
+    q_ord("fn_varargs"), q_ord("fn_void"), q_ord("fn_abstract"), q_ord("fn_abstract_suffixes"),
+    q_ord("fn_arr_param"), q_ord("my_qsort"), q_ord("fn_ret_fnptr"), q_ord("fnptr_arr"),
+    q_ord("ptr_to_arr"), q_ord("use_typedef"), q_tag("BitFields"), q_tag("AnonNested"),
     q_val("TC_NEG"), q_val("TC_POS"), q_ord("expr_arr"), q_tag("AttrTagged"), q_ord("attr_fn"),
   })
   const d = ans.declarations
-  -- ld_val returns long double
+  const i32_t = c.CType.integer(3, 32, true)
+  const u32_t = c.CType.integer(3, 32, false)
+
+  -- d[1] ld_val returns long double
   case d[1].ty
   when function_type(proto) then
     case proto.result when floating(fk) then
@@ -605,22 +631,65 @@ _Static_assert(sizeof(expr_arr) == sizeof(int) * ((sizeof(int) << 1) + 2), "expr
     else raise "expected floating" end
   else raise "expected function_type for ld_val" end
 
-  -- fn_nonnull / nullable / null_unspec / nullable_res all decode cleanly to pointer functions
+  -- d[2..7]: pointer-to-pointer, sized/unsized arrays, multi-declarator int + int*, const volatile int
+  test.assert(d[2].ty:same(c.CType.pointer(c.CType.pointer(i32_t))), "pp_sym must be int**")
+  test.assert(d[3].ty:same(c.CType.array(i32_t, 4)), "sized_arr must be int[4]")
+  test.assert(d[4].ty:same(c.CType.array(i32_t, nil)), "unsized_arr must be int[]")
+  test.assert(d[5].ty:same(i32_t), "multi_a must be int")
+  test.assert(d[6].ty:same(c.CType.pointer(i32_t)), "multi_b must be int*")
+  case d[7].ty
+  when qualified(inner, imm, vol) then
+    test.assert(imm and vol and inner:same(i32_t), "cv_val must be const volatile int")
+  else raise "cv_val lost qualifiers" end
+
+  -- d[8..11]: all 4 Clang nullability annotations decode cleanly to pointer functions
   for i = 8, 11 do
     case d[i].ty
     when function_type(proto) then
-      case proto.result when pointer(_) then else raise "nullability lost pointer result" end
+      test.assert(proto.result:same(c.CType.pointer(i32_t)), "nullability lost int* result")
+      test.assert(#proto.inputs == 1 and proto.inputs[1]:same(c.CType.pointer(i32_t)), "nullability lost int* param")
     else raise "nullability lost function_type" end
   end
 
-  -- varargs & void
+  -- d[12..16]: varargs, (void), abstract params, abstract fnptr + ptr-to-array suffixes, array param decay
   case d[12].ty when function_type(proto) then test.assert(proto.variadic and #proto.inputs == 1)
   else raise "fn_varargs" end
   case d[13].ty when function_type(proto) then test.assert(not proto.variadic and #proto.inputs == 0)
   else raise "fn_void" end
+  case d[14].ty
+  when function_type(proto) then
+    test.assert(#proto.inputs == 2 and proto.names[1] == "" and proto.names[2] == "")
+    test.assert(proto.inputs[1]:same(i32_t))
+  else raise "fn_abstract" end
+  case d[15].ty
+  when function_type(proto) then
+    test.assert(#proto.inputs == 2 and proto.names[1] == "" and proto.names[2] == "")
+    case proto.inputs[1]
+    when pointer(fn_t) then
+      case fn_t when function_type(ip) then test.assert(#ip.inputs == 1 and ip.inputs[1]:same(i32_t))
+      else raise "fn_abstract_suffixes param 1 inner" end
+    else raise "fn_abstract_suffixes param 1" end
+    test.assert(proto.inputs[2]:same(c.CType.pointer(c.CType.array(i32_t, 4))), "fn_abstract_suffixes param 2")
+  else raise "fn_abstract_suffixes" end
+  case d[16].ty
+  when function_type(proto) then
+    test.assert(#proto.inputs == 3)
+    test.assert(c.normalized(proto.inputs[1]):same(c.CType.pointer(i32_t)), "static const array param")
+    test.assert(c.normalized(proto.inputs[2]):same(c.CType.pointer(i32_t)), "volatile static array param")
+    test.assert(c.normalized(proto.inputs[3]):same(c.CType.pointer(i32_t)), "[*] array param")
+  else raise "fn_arr_param" end
 
-  -- fn_ret_fnptr returns pointer to function
+  -- d[17..21]: qsort callback, fn-returning-fnptr, fnptr array, ptr-to-array, typedef usage
   case d[17].ty
+  when function_type(proto) then
+    test.assert(#proto.inputs == 4)
+    case proto.inputs[4]
+    when pointer(cb) then
+      case cb when function_type(cp) then test.assert(#cp.inputs == 2 and cp.result:same(i32_t))
+      else raise "my_qsort comparator inner" end
+    else raise "my_qsort comparator pointer" end
+  else raise "my_qsort" end
+  case d[18].ty
   when function_type(proto) then
     case proto.result
     when pointer(inner) then
@@ -628,9 +697,24 @@ _Static_assert(sizeof(expr_arr) == sizeof(int) * ((sizeof(int) << 1) + 2), "expr
       else raise "fn_ret_fnptr inner" end
     else raise "fn_ret_fnptr result" end
   else raise "fn_ret_fnptr" end
+  case d[19].ty
+  when array(elem, cnt) then
+    test.assert(cnt == 3)
+    case elem when pointer(fn_t) then
+      case fn_t when function_type(ip) then test.assert(#ip.inputs == 1 and ip.result:same(i32_t))
+      else raise "fnptr_arr elem fn" end
+    else raise "fnptr_arr elem ptr" end
+  else raise "fnptr_arr" end
+  test.assert(d[20].ty:same(c.CType.pointer(c.CType.array(i32_t, 5))), "ptr_to_arr must be int (*)[5]")
+  case d[21].ty
+  when function_type(proto) then
+    test.assert(c.normalized(proto.result):same(u32_t) and c.normalized(proto.inputs[1]):same(u32_t))
+    case proto.result when typedef(orig) then test.assert(orig.name == "my_u32")
+    else raise "use_typedef lost typedef spelling" end
+  else raise "use_typedef" end
 
   -- BitFields: zero-width bitfield pushes b to bit_offset >= 32
-  const bf? = d[21].layout
+  const bf? = d[22].layout
   test.assert(bf ~= nil)
   const bfa? = bf:lookup("a")
   const bfb? = bf:lookup("b")
@@ -638,26 +722,33 @@ _Static_assert(sizeof(expr_arr) == sizeof(int) * ((sizeof(int) << 1) + 2), "expr
   test.assert(bfb ~= nil and bfb.bit_offset >= 32 and bfb.bit_width == 5)
 
   -- AnonNested: nested anonymous struct inside anonymous union promotes lo and hi
-  const an? = d[22].layout
+  const an? = d[23].layout
   test.assert(an ~= nil)
   const lo? = an:lookup("lo")
   const hi? = an:lookup("hi")
   test.assert(lo ~= nil and hi ~= nil and hi.bit_offset == lo.bit_offset + 16)
 
-  check_i32(d[23], -5, "TC_NEG")
-  check_i32(d[24], 10, "TC_POS")
+  check_i32(d[24], -5, "TC_NEG")
+  check_i32(d[25], 10, "TC_POS")
 
   -- expr_arr has exact constant-expression length (4 << 1) + 2 = 10
-  case d[25].ty
+  case d[26].ty
   when array(_, count) then test.assert(count == 10, "expected expr_arr[10], got " .. (count or -1))
   else raise "expected array for expr_arr" end
 
-  -- AttrTagged alignment == 8
-  test.assert(d[26].layout ~= nil and d[26].layout.alignment == 8)
+  -- AttrTagged alignment == 8 and attr_fn parsed cleanly
+  test.assert(d[27].layout ~= nil and d[27].layout.alignment == 8)
+  case d[28].ty when function_type(proto) then test.assert(#proto.inputs == 1 and proto.result:same(i32_t))
+  else raise "attr_fn" end
 
-  -- Failing _Static_assert is rejected cleanly
+  -- Single-arg _Static_assert(1) keyword succeeds cleanly in a standalone header (free of libc 2-arg macro)
+  fs.write_file(path.join(work, "single_sa.h"), "_Static_assert(1);\nenum { SA_SINGLE_OK = 1 };\n")
+  const sa_ans = resolve_ok(client, p, header_env(work, "single_sa", "single_sa.h"), {q_val("SA_SINGLE_OK")})
+  check_i32(sa_ans.declarations[1], 1, "SA_SINGLE_OK")
+
+  -- Failing _Static_assert is rejected cleanly with file:line
   fs.write_file(path.join(work, "bad_sa.h"), "_Static_assert(0, \"must fail\");\n")
-  resolve_fail(client, p, header_env(work, "bad_sa", "bad_sa.h"), {}, "must fail")
+  resolve_fail(client, p, header_env(work, "bad_sa", "bad_sa.h"), {}, "must fail", "bad_sa.h:1:")
 end
 
 function test_cpp_c99_declarations_nullability_declarators_and_static_assert(_: test.Context)
@@ -704,9 +795,6 @@ function test_cpp_include_guards_links_cycles_depth_and_quoted_headers(_: test.C
   test.assert(ln_sym.code == 0, "symlink failed: " .. ln_sym.stderr)
 
   -- Distinct headers with identical contents are NOT conflated
-  const ident_body = "#pragma once\nstatic const int bump_unused_check = 1;\n"
-  fs.write_file(path.join(work, "ident_a.h"), ident_body .. "#define SEEN_A 1\n")
-  fs.write_file(path.join(work, "ident_b.h"), ident_body .. "#define SEEN_A 1\n")
   fs.write_file(path.join(work, "dup_a.h"), "#pragma once\nenum { DUP_COUNT_VAL = 1 };\n")
   fs.write_file(path.join(work, "dup_b.h"), "#pragma once\nenum { DUP_COUNT_VAL = 1 };\n")
 
@@ -716,6 +804,7 @@ function test_cpp_include_guards_links_cycles_depth_and_quoted_headers(_: test.C
 #pragma once
 #endif
 #define ONCE_NAME once
+#pragma ONCE_NAME
 #ifndef SECOND_PASS
 #define SECOND_PASS 1
 #define MARKER_1 10
@@ -777,7 +866,7 @@ enum {
   fs.write_file(path.join(work, "cycle_a.h"), "#include \"cycle_a.h\"\n#pragma once\n")
   resolve_fail(client, p, header_env(work, "cpp_cycle", "cycle_a.h"), {}, "nested too deeply")
 
-  -- Depth 199 accepted, depth 201 diagnosed ("nested too deeply")
+  -- True libclang TCQ5 boundary (wrapper TU = frame 1): 199 nested headers accepted, 200 rejected at d199.h:1
   proc.mkdir_p(path.join(work, "depth"))
   for i = 1, 198 do
     fs.write_file(path.join(work, "depth", "d" .. i .. ".h"),
@@ -791,9 +880,8 @@ enum {
   check_i32(dans.declarations[1], 199, "DEPTH_OK")
 
   fs.write_file(path.join(work, "depth", "d199.h"), "#include \"d200.h\"\n")
-  fs.write_file(path.join(work, "depth", "d200.h"), "#include \"d201.h\"\n")
-  fs.write_file(path.join(work, "depth", "d201.h"), "enum { DEPTH_TOO_DEEP = 201 };\n")
-  resolve_fail(client, p, env_ok, {q_val("DEPTH_TOO_DEEP")}, "nested too deeply")
+  fs.write_file(path.join(work, "depth", "d200.h"), "enum { DEPTH_TOO_DEEP = 200 };\n")
+  resolve_fail(client, p, env_ok, {q_val("DEPTH_TOO_DEEP")}, "nested too deeply", "d199.h:1:")
 
   -- Quoted C header names (cprobe_spec L35, L42, L50): UTF-8 literal preservation & hostile-byte rejection
   const utf8_dir = path.join(work, "folder 文 $line")
@@ -828,15 +916,21 @@ enum {
     test.assert(rejected, "Environment:unit accepted hostile header byte #" .. i)
   end
 
-  -- Preserves literal backslash / extended Windows namespace strings without mangling on POSIX
-  const ext_h = c.Header(path.join(work, "u.titan"), "\\\\?\\C:\\folder\\header.h", true)
-  const ext_unit = c.Environment("ext_q", {ext_h}, {}, {}, strings.rep("W", 32)):unit(p, tools)
-  test.assert(strings.find(ext_unit.source, "\\\\?\\C:\\folder\\header.h") ~= nil)
+  -- L50: preserves both extended drive and extended UNC Windows namespaces without mangling
+  const ext_names: const {string} = {
+    "\\\\?\\C:\\folder\\header.h",
+    "\\\\?\\UNC\\server\\share\\header.h",
+  }
+  for i = 1, #ext_names do
+    const ext_h = c.Header(path.join(work, "u.titan"), ext_names[i], true)
+    const ext_unit = c.Environment("ext_q", {ext_h}, {}, {}, strings.rep("W", 32)):unit(p, tools)
+    test.assert(strings.find(ext_unit.source, ext_names[i]) ~= nil, "lost extended namespace: " .. ext_names[i])
+  end
 end
 
--- Group 6 (6 rows of spec/cprobe_spec.lua: L850, L908, L973, L3027, L3122, L3406):
--- Ordered header baseline, declaration compatibility, symbolic array bounds, and real
--- Clang enum carrier selection across Linux ELF64 and Browser Wasm32 without linking.
+-- Group 6 (5 rows of spec/cprobe_spec.lua: L850, L908, L973, L3027, L3406):
+-- Ordered header baseline, same-name declaration compatibility (both polarities),
+-- symbolic array bounds, and real Clang enum carrier selection across Linux ELF64 and Browser Wasm32.
 local function check_enum_and_bounds(sdk: string, browser: boolean)
   const p = load_pack(sdk, browser)
   const tools = make_tools(sdk)
@@ -855,8 +949,12 @@ typedef const enum probe_signed qualified_probe_alias;
 enum probe_unsigned { PROBE_U = 1 };
 enum __attribute__((packed)) probe_packed { PACKED_A = 1, PACKED_B = 200 };
 enum probe_wide { PROBE_WIDE = 18446744073709551615ULL };
-enum probe_signed ret_enum(void);
-int ret_int(void);
+/* L908 / L3027: compatible same-name redeclarations (enum vs int carrier, const typedef vs const int) */
+enum probe_signed same_enum_fn(void);
+int same_enum_fn(void);
+typedef const int const_int_alias;
+extern const int same_const_var;
+extern const_int_alias same_const_var;
 ]])
 
   -- Ordered headers (base_defs.h before enum_probe.h) resolve symbolic array bounds & enum carriers
@@ -874,8 +972,8 @@ int ret_int(void);
     q_tag("probe_wide"),
     q_val("PROBE_NEG"),
     q_val("PROBE_WIDE"),
-    q_ord("ret_enum"),
-    q_ord("ret_int"),
+    q_ord("same_enum_fn"),
+    q_ord("same_const_var"),
   })
   const d = ans.declarations
 
@@ -917,22 +1015,38 @@ int ret_int(void);
   check_i32(d[8], -1, "PROBE_NEG")
   check_u64(d[9], -1, "PROBE_WIDE")
 
-  -- Function declaration compatibility: ret_enum returns probe_signed (carrier i32 signed == ret_int return)
+  -- L908 / L3027 positive polarity: same-name enum/int function and const typedef/const int var accepted
   case d[10].ty
-  when function_type(p_enum) then
-    test.assert(p_enum.result:same(d[2].ty), "ret_enum must return probe_signed")
-  else raise "expected function_type for ret_enum" end
-  case d[11].ty
-  when function_type(p_int) then
-    test.assert(p_int.result:same(c.CType.integer(3, 32, true)), "ret_int must return int")
-  else raise "expected function_type for ret_int" end
+  when function_type(p_fn) then
+    test.assert(p_fn.result:same(c.CType.integer(3, 32, true)), "same_enum_fn must resolve to int")
+  else raise "expected function_type for same_enum_fn" end
+  const sv_base, sv_imm, sv_vol = c.normalized(d[11].ty)
+  test.assert(sv_imm and not sv_vol and sv_base:same(c.CType.integer(3, 32, true)),
+    "same_const_var must normalize to const int")
+
+  -- L908 / L3027 negative polarity: conflicting same-name enum/double function & const int/double var rejected
+  fs.write_file(path.join(work, "bad_enum_decl.h"), [[
+enum bad_e { BAD_NEG = -1, BAD_POS = 1 };
+enum bad_e conflict_fn(void);
+double conflict_fn(void);
+]])
+  resolve_fail(client, p, header_env(work, "bad_enum_decl", "bad_enum_decl.h"),
+    {q_ord("conflict_fn")}, "conflicting types for 'conflict_fn'", "bad_enum_decl.h:3:")
+
+  fs.write_file(path.join(work, "bad_var_decl.h"), [[
+typedef const int const_i;
+extern const_i conflict_var;
+extern double conflict_var;
+]])
+  resolve_fail(client, p, header_env(work, "bad_var_decl", "bad_var_decl.h"),
+    {q_ord("conflict_var")}, "different type", "bad_var_decl.h:3:")
 
   -- Reversing header order fails baseline cleanly (missing SYM_BOUND/base_t)
   const rev_env = c.Environment("enum_rev", {
     c.Header(path.join(work, "u.titan"), "enum_probe.h", true),
     c.Header(path.join(work, "u.titan"), "base_defs.h", true),
   }, {}, {work}, strings.rep("F", 32))
-  resolve_fail(client, p, rev_env, {q_ord("sym_array")}, "unknown type name")
+  resolve_fail(client, p, rev_env, {q_ord("sym_array")}, "unknown type name", "enum_probe.h:1:")
 end
 
 function test_cprobe_enum_carriers_headers_and_symbolic_bounds(_: test.Context)
