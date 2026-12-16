@@ -1,0 +1,86 @@
+local test = import "test"
+local target = import "titan-compiler.target"
+
+local function select(label: target.SourceLabel, filename: string): target.Selection
+  case label:select(filename)
+  when ok(choice) then return choice
+  else raise "unexpected classification error for " .. filename
+  end
+end
+
+local function priority(label: target.SourceLabel, filename: string, expected: string): integer
+  case select(label, filename)
+  when candidate(logical, rank) then
+    test.assert(logical == expected, "wrong family: " .. filename)
+    return rank
+  else raise "expected an active candidate: " .. filename
+  end
+end
+
+function test_destination_order(_: test.Context)
+  const labels = {target.SourceLabel.linux(), target.SourceLabel.darwin(),
+                  target.SourceLabel.windows(), target.SourceLabel.browser()}
+  const names = {"linux", "darwin", "windows", "browser"}
+  for i = 1, #labels do
+    const label = labels[i]
+    const fallback = priority(label, "a.b.titan", "a.b.titan")
+    const exact = priority(label, "a.b." .. names[i] .. ".titan", "a.b.titan")
+    if names[i] == "browser" then
+      test.assert(exact > fallback)
+      case select(label, "a.b.native.titan")
+      when inactive(name) then test.assert(name == "a.b.titan")
+      else raise "browser accepted a native contributor"
+      end
+    else
+      const native = priority(label, "a.b.native.titan", "a.b.titan")
+      test.assert(exact > native and native > fallback)
+    end
+    for j = 1, #names do
+      if i ~= j then
+        case select(label, "pkg." .. names[j] .. ".titan")
+        when inactive(name) then test.assert(name == "pkg.titan")
+        else raise "wrong-target main lost its family"
+        end
+      end
+    end
+  end
+end
+
+function test_inactive_parent_marker(_: test.Context)
+  const linux = target.SourceLabel.linux()
+  case select(linux, "pkg.browser.titan")
+  when inactive(logical) then test.assert(logical == "pkg.titan")
+  else raise "pkg/member.titan would escape its parent module"
+  end
+  case select(linux, "member.titan")
+  when candidate(logical) then test.assert(logical == "member.titan")
+  else raise "missing member"
+  end
+  case select(linux, "pkg.browser.c")
+  when ignored() then
+  else raise "non-source file blocked a child"
+  end
+  test.assert(priority(linux, "linux.native.titan", "linux.titan") >
+              priority(linux, "linux.titan", "linux.titan"))
+end
+
+local function invalid(filename: string, prefix: string)
+  case target.SourceLabel.linux():select(filename)
+  when failed(issues) then
+    test.assert(#issues == 1)
+    const issue = issues[1]
+    case issue.stage when resolve() then else raise "wrong error stage" end
+    case issue.reason
+    when external(path, _, message) then
+      test.assert(path == filename and message == prefix .. " in source '" .. filename .. "'")
+    else raise "invalid name reported after reading a source"
+    end
+  else raise "accepted " .. filename
+  end
+end
+
+function test_invalid_inactive_suffixes(_: test.Context)
+  invalid("x.Browser.titan", "mis-cased target label")
+  invalid("x.Linux.native.titan", "stacked target labels")
+  invalid("x.windows.browser.titan", "stacked target labels")
+end

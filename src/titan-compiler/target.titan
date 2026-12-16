@@ -1,9 +1,70 @@
 --- Immutable facts of the destination, independent of the running compiler.
+local path = import "path"
+local strings = import "string"
+local diagnostic = import "titan-compiler.diagnostic"
+
 union SourceLabel
   linux()
   darwin()
   windows()
   browser()
+end
+
+--- A wrong-target main still identifies its folder's private constituents.
+union Selection
+  ignored()
+  inactive(logical: string)
+  candidate(logical: string, priority: integer)
+end
+
+local function SourceLabel:suffix(): string
+  case self
+  when linux() then return ".linux"
+  when darwin() then return ".darwin"
+  when windows() then return ".windows"
+  when browser() then return ".browser"
+  end
+end
+
+local function reserved(suffix: string): boolean
+  return suffix == ".windows" or suffix == ".darwin" or suffix == ".linux"
+      or suffix == ".browser" or suffix == ".native"
+end
+
+local function invalid(basename: string, label: string, reason: string): diagnostic.Result<|Selection|>
+  const message = reason .. " in source '" .. basename .. "'"
+  const issue = diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
+                                 diagnostic.Reason.external(basename, label, message))
+  return diagnostic.Result.failed({issue})
+end
+
+--- Classify a leaf before opening the file. The highest priority in a family
+-- wins within one root: destination (3), native (2), then default (1).
+function SourceLabel:select(basename: string): diagnostic.Result<|Selection|>
+  if strings.sub(basename, -6) ~= ".titan" then
+    return diagnostic.Result.ok(Selection.ignored())
+  end
+  const stem = strings.sub(basename, 1, -7)
+  const suffix = path.extension(stem)
+  const lower = strings.lower(suffix)
+  if #stem == #suffix or not reserved(lower) then
+    return diagnostic.Result.ok(Selection.candidate(basename, 1))
+  end
+  if suffix ~= lower then
+    return invalid(basename, "MisCasedTarget", "mis-cased target label")
+  end
+  const base = strings.sub(stem, 1, #stem - #suffix)
+  const previous = path.extension(base)
+  if #base > #previous and reserved(strings.lower(previous)) then
+    return invalid(basename, "StackedTargets", "stacked target labels")
+  end
+  const logical = base .. ".titan"
+  const destination = self:suffix()
+  if suffix == destination then return diagnostic.Result.ok(Selection.candidate(logical, 3)) end
+  if suffix == ".native" and destination ~= ".browser" then
+    return diagnostic.Result.ok(Selection.candidate(logical, 2))
+  end
+  return diagnostic.Result.ok(Selection.inactive(logical))
 end
 
 union ObjectFormat
