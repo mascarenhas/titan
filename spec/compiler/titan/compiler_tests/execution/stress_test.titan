@@ -1,0 +1,99 @@
+--- Single-Udata GC stress and module Udata Lua-surface execution tests
+-- migrated from spec/coder/coder_spec.lua (L4389-L4654).
+local test = import "test"
+local lua = import "lua"
+-- Import ensures module registration in package.preload on both native and browser.
+local m = import "compiler_tests.execution.stress_mod"
+
+local function run_lua(script: string)
+  const chunk = lua.load("local test = require 'compiler_tests.execution.stress_mod'\n" .. script,
+                         "=stress_test", nil)
+  chunk()
+end
+
+function test_record_fields_mutated_under_gc(_: test.Context)
+  test.assert(m.getname(m.mkbox()) == "init")
+  run_lua([[
+    local b = test.mkbox()
+    assert(type(b) == 'userdata')
+    for i = 1, 1000 do
+      test.setname(b, "v" .. i)
+      collectgarbage()
+    end
+    assert(test.getname(b) == "v1000")
+
+    local bag = test.mkbag()
+    for i = 1, 500 do
+      test.fill_bag(bag, i)
+      collectgarbage()
+    end
+    assert(test.sum_bag(bag) == 500 * 501 / 2)
+  ]])
+end
+
+function test_shared_nested_and_empty_records_under_gc(_: test.Context)
+  run_lua([[
+    test.reset_shared()
+    for i = 1, 800 do
+      test.bump_shared(i)
+      collectgarbage()
+    end
+    assert(test.shared_from_var() == "h800")
+    assert(test.shared_from_arr() == "h800")
+    assert(test.held_box == test.box_store[1])
+    assert(type(test.held_box) == 'userdata')
+
+    local o = test.mk_outer("deep", 7)
+    assert(type(o) == 'userdata')
+    collectgarbage()
+    collectgarbage()
+    local inner = test.get_inner(o)
+    assert(type(inner) == 'userdata')
+    assert(test.inner_val(inner) == "deep")
+    for k = 1, 300 do
+      local _ = test.mk_outer("x" .. k, k)
+      collectgarbage("step")
+    end
+    collectgarbage()
+    assert(test.inner_val(test.get_inner(o)) == "deep")
+
+    local e = test.mk_empty()
+    assert(type(e) == 'userdata')
+    assert(e:answer() == 42)
+    collectgarbage()
+    local e2 = test.id_empty(e)
+    assert(e == e2 and type(e2) == 'userdata')
+    local e3 = test.EmptyE.new()
+    assert(type(e3) == 'userdata' and e3 ~= e and getmetatable(e3) == getmetatable(e))
+  ]])
+end
+
+function test_gc_module_vars_and_module_udata_surface(_: test.Context)
+  run_lua([[
+    for i = 1, 600 do
+      test.gc_arr = test.make_triple(i)
+      collectgarbage()
+      assert(test.sum_gc_arr() == 3 * i + 3)
+    end
+
+    for i = 1, 600 do
+      test.gc_str = "s" .. i
+      collectgarbage()
+      assert(test.get_gc_str() == "s" .. i)
+    end
+
+    assert(type(require('compiler_tests.execution.stress_mod')) == 'userdata')
+    assert(test.surface_f(41) == 42)
+    assert(test.surface_v == 10)
+    test.surface_v = 99
+    assert(test.surface_v == 99)
+    local r = test.SurfaceRec.new(5)
+    assert(type(r) == 'userdata' and test.surface_getx(r) == 5)
+    assert(test.SurfaceRec.new == test.SurfaceRec.new)
+
+    local ok1, e1 = pcall(function() return test.nonexistent end)
+    assert(not ok1 and tostring(e1):find("does not exist", 1, true), tostring(e1))
+    local ok2, e2 = pcall(function() test.surface_f = 1 end)
+    assert(not ok2 and tostring(e2):find("cannot assign", 1, true), tostring(e2))
+  ]])
+end

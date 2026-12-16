@@ -1,0 +1,51 @@
+--- Basic synthetic C FFI runtime matrix fixture migrated from
+-- spec/coder/coder_spec.lua (L595-L634).
+foreign import "ffi_basic_runtime.h"
+
+function echo(): value
+  return ffi.fixture_value_echo("ok")
+end
+
+function store(v: value): value
+  local raw: foreign TValue = nil
+  ffi.fixture_value_store(raw, v)
+  return raw
+end
+
+function seen(v: value): integer
+  return ffi.fixture_value_seen(v) as integer
+end
+
+function write_box(): integer
+  const p: foreign fixture_int_pointer = ffi.fixture_box_void()
+  ffi.fixture_write_int(p, 77)
+  return ffi.fixture_read_int(ffi.fixture_box_void() as foreign fixture_int_pointer) as integer
+end
+
+function string_first_byte(): integer
+  const text = "Titan"
+  return ffi.fixture_first_byte(text as foreign fixture_void_pointer) as integer
+end
+
+function scalar_value(): value
+  return ffi.fixture_scalar_value() as value
+end
+
+function chained_value(): value
+  return ffi.fixture_chain_value() as value
+end
+
+function global_value(): integer
+  ffi.fixture_set_global(29 as foreign fixture_scalar)
+  return ffi.fixture_global as integer
+end
+
+function pointer_present(present: integer): boolean
+  const pointer = ffi.fixture_pointer(present as foreign fixture_scalar)
+  if not pointer then return false end
+  return true
+end
+
+function defined_value(): integer
+  return ffi.FIXTURE_CONSTANT
+end

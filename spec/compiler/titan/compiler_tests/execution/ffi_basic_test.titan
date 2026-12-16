@@ -1,0 +1,44 @@
+--- Basic synthetic C FFI runtime matrix execution tests migrated from
+-- spec/coder/coder_spec.lua (L595-L634). Runs on both native and browser.
+local test = import "test"
+local lua = import "lua"
+local m = import "compiler_tests.execution.ffi_basic_mod"
+
+local function run_lua(script: string)
+  const chunk = lua.load("local ffi_basic = require 'compiler_tests.execution.ffi_basic_mod'\n" .. script,
+                         "=ffi_basic_test", nil)
+  chunk()
+end
+
+function test_tvalue_void_ptr_and_string_cast(_: test.Context)
+  test.assert(m.echo() == "ok")
+  test.assert(m.write_box() == 77)
+  test.assert(m.string_first_byte() == 84)
+
+  run_lua([[
+    assert(ffi_basic.echo() == "ok")
+    local marker = {}
+    assert(ffi_basic.store(marker) == marker)
+    assert(ffi_basic.seen(function() end) == 1)
+    assert(ffi_basic.write_box() == 77)
+    assert(ffi_basic.string_first_byte() == 84)
+  ]])
+end
+
+function test_scalar_chained_globals_pointer_bool_and_defines(_: test.Context)
+  test.assert(m.global_value() == 29)
+  test.assert(not m.pointer_present(0))
+  test.assert(m.pointer_present(1))
+  test.assert(m.defined_value() == 41)
+
+  run_lua([[
+    assert(ffi_basic.scalar_value() == 4)
+    assert(ffi_basic.scalar_value() + 1 == 5)
+    local chained = ffi_basic.chained_value()
+    assert(type(chained) == "number" and chained == 23)
+    assert(ffi_basic.global_value() == 29)
+    assert(ffi_basic.pointer_present(0) == false)
+    assert(ffi_basic.pointer_present(1) == true)
+    assert(ffi_basic.defined_value() == 41)
+  ]])
+end

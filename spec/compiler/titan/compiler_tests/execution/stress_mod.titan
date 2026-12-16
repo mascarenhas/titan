@@ -1,0 +1,94 @@
+--- Single-Udata GC stress and module Udata surface fixture migrated from
+-- spec/coder/coder_spec.lua (L4389-L4654).
+
+record Box
+  s: string
+end
+
+function mkbox(): Box return {s = "init"} end
+function setname(b: Box, s: string): () b.s = s end
+function getname(b: Box): string return b.s end
+
+record Bag
+  xs: {integer}
+end
+
+function mkbag(): Bag return {xs = {}} end
+
+function fill_bag(b: Bag, n: integer): ()
+  const t: {integer} = {}
+  local i = 1
+  while i <= n do
+    t[i] = i
+    i = i + 1
+  end
+  b.xs = t
+end
+
+function sum_bag(b: Bag): integer
+  local s = 0
+  local i = 1
+  while i <= #b.xs do
+    s = s + b.xs[i]
+    i = i + 1
+  end
+  return s
+end
+
+held_box: Box = {s = "init"}
+box_store: {Box} = {}
+
+function reset_shared(): ()
+  held_box = {s = "h0"}
+  box_store = {}
+  box_store[1] = held_box
+end
+
+function bump_shared(i: integer): ()
+  held_box.s = "h" .. i
+end
+
+function shared_from_var(): string return held_box.s end
+function shared_from_arr(): string return box_store[1].s end
+
+record Inner
+  v: string
+end
+
+record Outer
+  inner: Inner
+  n: integer
+end
+
+function mk_outer(s: string, n: integer): Outer return {inner = {v = s}, n = n} end
+function get_inner(o: Outer): Inner return o.inner end
+function inner_val(i: Inner): string return i.v end
+
+record EmptyE end
+function EmptyE:answer(): integer return 42 end
+function mk_empty(): EmptyE return EmptyE.new() end
+function id_empty(e: EmptyE): EmptyE return e end
+
+gc_arr: {integer} = {}
+function make_triple(i: integer): {integer} return {i, i + 1, i + 2} end
+
+function sum_gc_arr(): integer
+  local s = 0
+  local i = 1
+  while i <= #gc_arr do
+    s = s + gc_arr[i]
+    i = i + 1
+  end
+  return s
+end
+
+gc_str: string = ""
+function get_gc_str(): string return gc_str end
+
+record SurfaceRec
+  x: integer
+end
+
+surface_v: integer = 10
+function surface_f(x: integer): integer return x + 1 end
+function surface_getx(r: SurfaceRec): integer return r.x end

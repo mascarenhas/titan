@@ -1,0 +1,235 @@
+--- Map execution tests: Lua wrong-type error, full 8x8 key/value matrix
+-- (declare, assign, index), and key coercion. Migrated from
+-- spec/coder/coder_spec.lua (L3919, L4083 x3, L4089).
+local test = import "test"
+local lua = import "lua"
+local m = import "compiler_tests.execution.maps_mod"
+
+local function run_lua(script: string)
+  const chunk = lua.load("local test = require 'compiler_tests.execution.maps_mod'\n" .. script,
+                         "=maps_test", nil)
+  chunk()
+end
+
+function test_map_lua_wrong_type_and_key_coercion(_: test.Context)
+  test.assert(m.coerce_key_int_to_float() == "foo")
+  test.assert(m.coerce_key_float_to_int() == "foo")
+
+  run_lua([[
+    local tbl = { foo = 10 }
+    local tbl2 = test.bump_foo(tbl)
+    assert(tbl2 == tbl and tbl.foo == 20)
+    test.bump_foo(tbl)
+    assert(tbl.foo == 30)
+    tbl.foo = 'wat'
+    local ok, err = pcall(test.bump_foo, tbl)
+    assert(not ok and tostring(err):find("expected integer", 1, true), tostring(err))
+  ]])
+end
+
+function test_map_declares_all_key_value_combinations(_: test.Context)
+  run_lua([=[
+    do local k1, k2, v1, v2 = "hello", 123, "hello", 123; local m = test.dec_1_1(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = "hello", 123, true, false; local m = test.dec_1_2(k1, k2, v1, v2); assert(m[k1] == true and m[k2] == false) end
+    do local k1, k2, v1, v2 = "hello", 123, 1984, 2112; local m = test.dec_1_3(k1, k2, v1, v2); assert(m[k1] == 1984 and m[k2] == 2112) end
+    do local k1, k2, v1, v2 = "hello", 123, 2.5, 3.14; local m = test.dec_1_4(k1, k2, v1, v2); assert(m[k1] == 2.5 and m[k2] == 3.14) end
+    do local k1, k2, v1, v2 = "hello", 123, "hello", "world"; local m = test.dec_1_5(k1, k2, v1, v2); assert(m[k1] == "hello" and m[k2] == "world") end
+    do local k1, k2, v1, v2 = "hello", 123, test.array_one(), test.array_two(); local m = test.dec_1_6(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = "hello", 123, {x = 10, y = 20}, {}; local m = test.dec_1_7(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = "hello", 123, test.Point.new(10, 20), test.Point.new(30, 40); local m = test.dec_1_8(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = true, false, "hello", 123; local m = test.dec_2_1(k1, k2, v1, v2); assert(m[true] == v1 and m[false] == v2) end
+    do local k1, k2, v1, v2 = true, false, true, false; local m = test.dec_2_2(k1, k2, v1, v2); assert(m[true] == true and m[false] == false) end
+    do local k1, k2, v1, v2 = true, false, 1984, 2112; local m = test.dec_2_3(k1, k2, v1, v2); assert(m[true] == 1984 and m[false] == 2112) end
+    do local k1, k2, v1, v2 = true, false, 2.5, 3.14; local m = test.dec_2_4(k1, k2, v1, v2); assert(m[true] == 2.5 and m[false] == 3.14) end
+    do local k1, k2, v1, v2 = true, false, "hello", "world"; local m = test.dec_2_5(k1, k2, v1, v2); assert(m[true] == "hello" and m[false] == "world") end
+    do local k1, k2, v1, v2 = true, false, test.array_one(), test.array_two(); local m = test.dec_2_6(k1, k2, v1, v2); assert(m[true] == v1 and m[false] == v2) end
+    do local k1, k2, v1, v2 = true, false, {x = 10, y = 20}, {}; local m = test.dec_2_7(k1, k2, v1, v2); assert(m[true] == v1 and m[false] == v2) end
+    do local k1, k2, v1, v2 = true, false, test.Point.new(10, 20), test.Point.new(30, 40); local m = test.dec_2_8(k1, k2, v1, v2); assert(m[true] == v1 and m[false] == v2) end
+    do local k1, k2, v1, v2 = 1984, 2112, "hello", 123; local m = test.dec_3_1(k1, k2, v1, v2); assert(m[1984] == v1 and m[2112] == v2) end
+    do local k1, k2, v1, v2 = 1984, 2112, true, false; local m = test.dec_3_2(k1, k2, v1, v2); assert(m[1984] == true and m[2112] == false) end
+    do local k1, k2, v1, v2 = 1984, 2112, 1984, 2112; local m = test.dec_3_3(k1, k2, v1, v2); assert(m[1984] == 1984 and m[2112] == 2112) end
+    do local k1, k2, v1, v2 = 1984, 2112, 2.5, 3.14; local m = test.dec_3_4(k1, k2, v1, v2); assert(m[1984] == 2.5 and m[2112] == 3.14) end
+    do local k1, k2, v1, v2 = 1984, 2112, "hello", "world"; local m = test.dec_3_5(k1, k2, v1, v2); assert(m[1984] == "hello" and m[2112] == "world") end
+    do local k1, k2, v1, v2 = 1984, 2112, test.array_one(), test.array_two(); local m = test.dec_3_6(k1, k2, v1, v2); assert(m[1984] == v1 and m[2112] == v2) end
+    do local k1, k2, v1, v2 = 1984, 2112, {x = 10, y = 20}, {}; local m = test.dec_3_7(k1, k2, v1, v2); assert(m[1984] == v1 and m[2112] == v2) end
+    do local k1, k2, v1, v2 = 1984, 2112, test.Point.new(10, 20), test.Point.new(30, 40); local m = test.dec_3_8(k1, k2, v1, v2); assert(m[1984] == v1 and m[2112] == v2) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, "hello", 123; local m = test.dec_4_1(k1, k2, v1, v2); assert(m[2.5] == v1 and m[3.14] == v2) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, true, false; local m = test.dec_4_2(k1, k2, v1, v2); assert(m[2.5] == true and m[3.14] == false) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, 1984, 2112; local m = test.dec_4_3(k1, k2, v1, v2); assert(m[2.5] == 1984 and m[3.14] == 2112) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, 2.5, 3.14; local m = test.dec_4_4(k1, k2, v1, v2); assert(m[2.5] == 2.5 and m[3.14] == 3.14) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, "hello", "world"; local m = test.dec_4_5(k1, k2, v1, v2); assert(m[2.5] == "hello" and m[3.14] == "world") end
+    do local k1, k2, v1, v2 = 2.5, 3.14, test.array_one(), test.array_two(); local m = test.dec_4_6(k1, k2, v1, v2); assert(m[2.5] == v1 and m[3.14] == v2) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, {x = 10, y = 20}, {}; local m = test.dec_4_7(k1, k2, v1, v2); assert(m[2.5] == v1 and m[3.14] == v2) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, test.Point.new(10, 20), test.Point.new(30, 40); local m = test.dec_4_8(k1, k2, v1, v2); assert(m[2.5] == v1 and m[3.14] == v2) end
+    do local k1, k2, v1, v2 = "hello", "world", "hello", 123; local m = test.dec_5_1(k1, k2, v1, v2); assert(m["hello"] == v1 and m["world"] == v2) end
+    do local k1, k2, v1, v2 = "hello", "world", true, false; local m = test.dec_5_2(k1, k2, v1, v2); assert(m["hello"] == true and m["world"] == false) end
+    do local k1, k2, v1, v2 = "hello", "world", 1984, 2112; local m = test.dec_5_3(k1, k2, v1, v2); assert(m["hello"] == 1984 and m["world"] == 2112) end
+    do local k1, k2, v1, v2 = "hello", "world", 2.5, 3.14; local m = test.dec_5_4(k1, k2, v1, v2); assert(m["hello"] == 2.5 and m["world"] == 3.14) end
+    do local k1, k2, v1, v2 = "hello", "world", "hello", "world"; local m = test.dec_5_5(k1, k2, v1, v2); assert(m["hello"] == "hello" and m["world"] == "world") end
+    do local k1, k2, v1, v2 = "hello", "world", test.array_one(), test.array_two(); local m = test.dec_5_6(k1, k2, v1, v2); assert(m["hello"] == v1 and m["world"] == v2) end
+    do local k1, k2, v1, v2 = "hello", "world", {x = 10, y = 20}, {}; local m = test.dec_5_7(k1, k2, v1, v2); assert(m["hello"] == v1 and m["world"] == v2) end
+    do local k1, k2, v1, v2 = "hello", "world", test.Point.new(10, 20), test.Point.new(30, 40); local m = test.dec_5_8(k1, k2, v1, v2); assert(m["hello"] == v1 and m["world"] == v2) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), "hello", 123; local m = test.dec_6_1(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), true, false; local m = test.dec_6_2(k1, k2, v1, v2); assert(m[k1] == true and m[k2] == false) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), 1984, 2112; local m = test.dec_6_3(k1, k2, v1, v2); assert(m[k1] == 1984 and m[k2] == 2112) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), 2.5, 3.14; local m = test.dec_6_4(k1, k2, v1, v2); assert(m[k1] == 2.5 and m[k2] == 3.14) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), "hello", "world"; local m = test.dec_6_5(k1, k2, v1, v2); assert(m[k1] == "hello" and m[k2] == "world") end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), test.array_one(), test.array_two(); local m = test.dec_6_6(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), {x = 10, y = 20}, {}; local m = test.dec_6_7(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), test.Point.new(10, 20), test.Point.new(30, 40); local m = test.dec_6_8(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, "hello", 123; local m = test.dec_7_1(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, true, false; local m = test.dec_7_2(k1, k2, v1, v2); assert(m[k1] == true and m[k2] == false) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, 1984, 2112; local m = test.dec_7_3(k1, k2, v1, v2); assert(m[k1] == 1984 and m[k2] == 2112) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, 2.5, 3.14; local m = test.dec_7_4(k1, k2, v1, v2); assert(m[k1] == 2.5 and m[k2] == 3.14) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, "hello", "world"; local m = test.dec_7_5(k1, k2, v1, v2); assert(m[k1] == "hello" and m[k2] == "world") end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, test.array_one(), test.array_two(); local m = test.dec_7_6(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, {x = 10, y = 20}, {}; local m = test.dec_7_7(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, test.Point.new(10, 20), test.Point.new(30, 40); local m = test.dec_7_8(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), "hello", 123; local m = test.dec_8_1(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), true, false; local m = test.dec_8_2(k1, k2, v1, v2); assert(m[k1] == true and m[k2] == false) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), 1984, 2112; local m = test.dec_8_3(k1, k2, v1, v2); assert(m[k1] == 1984 and m[k2] == 2112) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), 2.5, 3.14; local m = test.dec_8_4(k1, k2, v1, v2); assert(m[k1] == 2.5 and m[k2] == 3.14) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), "hello", "world"; local m = test.dec_8_5(k1, k2, v1, v2); assert(m[k1] == "hello" and m[k2] == "world") end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), test.array_one(), test.array_two(); local m = test.dec_8_6(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), {x = 10, y = 20}, {}; local m = test.dec_8_7(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), test.Point.new(10, 20), test.Point.new(30, 40); local m = test.dec_8_8(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+  ]=])
+end
+
+function test_map_assigns_all_key_value_combinations(_: test.Context)
+  run_lua([=[
+    do local k1, k2, v1, v2 = "hello", 123, "hello", 123; local m = test.asg_1_1(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = "hello", 123, true, false; local m = test.asg_1_2(k1, k2, v1, v2); assert(m[k1] == true and m[k2] == false) end
+    do local k1, k2, v1, v2 = "hello", 123, 1984, 2112; local m = test.asg_1_3(k1, k2, v1, v2); assert(m[k1] == 1984 and m[k2] == 2112) end
+    do local k1, k2, v1, v2 = "hello", 123, 2.5, 3.14; local m = test.asg_1_4(k1, k2, v1, v2); assert(m[k1] == 2.5 and m[k2] == 3.14) end
+    do local k1, k2, v1, v2 = "hello", 123, "hello", "world"; local m = test.asg_1_5(k1, k2, v1, v2); assert(m[k1] == "hello" and m[k2] == "world") end
+    do local k1, k2, v1, v2 = "hello", 123, test.array_one(), test.array_two(); local m = test.asg_1_6(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = "hello", 123, {x = 10, y = 20}, {}; local m = test.asg_1_7(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = "hello", 123, test.Point.new(10, 20), test.Point.new(30, 40); local m = test.asg_1_8(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = true, false, "hello", 123; local m = test.asg_2_1(k1, k2, v1, v2); assert(m[true] == v1 and m[false] == v2) end
+    do local k1, k2, v1, v2 = true, false, true, false; local m = test.asg_2_2(k1, k2, v1, v2); assert(m[true] == true and m[false] == false) end
+    do local k1, k2, v1, v2 = true, false, 1984, 2112; local m = test.asg_2_3(k1, k2, v1, v2); assert(m[true] == 1984 and m[false] == 2112) end
+    do local k1, k2, v1, v2 = true, false, 2.5, 3.14; local m = test.asg_2_4(k1, k2, v1, v2); assert(m[true] == 2.5 and m[false] == 3.14) end
+    do local k1, k2, v1, v2 = true, false, "hello", "world"; local m = test.asg_2_5(k1, k2, v1, v2); assert(m[true] == "hello" and m[false] == "world") end
+    do local k1, k2, v1, v2 = true, false, test.array_one(), test.array_two(); local m = test.asg_2_6(k1, k2, v1, v2); assert(m[true] == v1 and m[false] == v2) end
+    do local k1, k2, v1, v2 = true, false, {x = 10, y = 20}, {}; local m = test.asg_2_7(k1, k2, v1, v2); assert(m[true] == v1 and m[false] == v2) end
+    do local k1, k2, v1, v2 = true, false, test.Point.new(10, 20), test.Point.new(30, 40); local m = test.asg_2_8(k1, k2, v1, v2); assert(m[true] == v1 and m[false] == v2) end
+    do local k1, k2, v1, v2 = 1984, 2112, "hello", 123; local m = test.asg_3_1(k1, k2, v1, v2); assert(m[1984] == v1 and m[2112] == v2) end
+    do local k1, k2, v1, v2 = 1984, 2112, true, false; local m = test.asg_3_2(k1, k2, v1, v2); assert(m[1984] == true and m[2112] == false) end
+    do local k1, k2, v1, v2 = 1984, 2112, 1984, 2112; local m = test.asg_3_3(k1, k2, v1, v2); assert(m[1984] == 1984 and m[2112] == 2112) end
+    do local k1, k2, v1, v2 = 1984, 2112, 2.5, 3.14; local m = test.asg_3_4(k1, k2, v1, v2); assert(m[1984] == 2.5 and m[2112] == 3.14) end
+    do local k1, k2, v1, v2 = 1984, 2112, "hello", "world"; local m = test.asg_3_5(k1, k2, v1, v2); assert(m[1984] == "hello" and m[2112] == "world") end
+    do local k1, k2, v1, v2 = 1984, 2112, test.array_one(), test.array_two(); local m = test.asg_3_6(k1, k2, v1, v2); assert(m[1984] == v1 and m[2112] == v2) end
+    do local k1, k2, v1, v2 = 1984, 2112, {x = 10, y = 20}, {}; local m = test.asg_3_7(k1, k2, v1, v2); assert(m[1984] == v1 and m[2112] == v2) end
+    do local k1, k2, v1, v2 = 1984, 2112, test.Point.new(10, 20), test.Point.new(30, 40); local m = test.asg_3_8(k1, k2, v1, v2); assert(m[1984] == v1 and m[2112] == v2) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, "hello", 123; local m = test.asg_4_1(k1, k2, v1, v2); assert(m[2.5] == v1 and m[3.14] == v2) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, true, false; local m = test.asg_4_2(k1, k2, v1, v2); assert(m[2.5] == true and m[3.14] == false) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, 1984, 2112; local m = test.asg_4_3(k1, k2, v1, v2); assert(m[2.5] == 1984 and m[3.14] == 2112) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, 2.5, 3.14; local m = test.asg_4_4(k1, k2, v1, v2); assert(m[2.5] == 2.5 and m[3.14] == 3.14) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, "hello", "world"; local m = test.asg_4_5(k1, k2, v1, v2); assert(m[2.5] == "hello" and m[3.14] == "world") end
+    do local k1, k2, v1, v2 = 2.5, 3.14, test.array_one(), test.array_two(); local m = test.asg_4_6(k1, k2, v1, v2); assert(m[2.5] == v1 and m[3.14] == v2) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, {x = 10, y = 20}, {}; local m = test.asg_4_7(k1, k2, v1, v2); assert(m[2.5] == v1 and m[3.14] == v2) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, test.Point.new(10, 20), test.Point.new(30, 40); local m = test.asg_4_8(k1, k2, v1, v2); assert(m[2.5] == v1 and m[3.14] == v2) end
+    do local k1, k2, v1, v2 = "hello", "world", "hello", 123; local m = test.asg_5_1(k1, k2, v1, v2); assert(m["hello"] == v1 and m["world"] == v2) end
+    do local k1, k2, v1, v2 = "hello", "world", true, false; local m = test.asg_5_2(k1, k2, v1, v2); assert(m["hello"] == true and m["world"] == false) end
+    do local k1, k2, v1, v2 = "hello", "world", 1984, 2112; local m = test.asg_5_3(k1, k2, v1, v2); assert(m["hello"] == 1984 and m["world"] == 2112) end
+    do local k1, k2, v1, v2 = "hello", "world", 2.5, 3.14; local m = test.asg_5_4(k1, k2, v1, v2); assert(m["hello"] == 2.5 and m["world"] == 3.14) end
+    do local k1, k2, v1, v2 = "hello", "world", "hello", "world"; local m = test.asg_5_5(k1, k2, v1, v2); assert(m["hello"] == "hello" and m["world"] == "world") end
+    do local k1, k2, v1, v2 = "hello", "world", test.array_one(), test.array_two(); local m = test.asg_5_6(k1, k2, v1, v2); assert(m["hello"] == v1 and m["world"] == v2) end
+    do local k1, k2, v1, v2 = "hello", "world", {x = 10, y = 20}, {}; local m = test.asg_5_7(k1, k2, v1, v2); assert(m["hello"] == v1 and m["world"] == v2) end
+    do local k1, k2, v1, v2 = "hello", "world", test.Point.new(10, 20), test.Point.new(30, 40); local m = test.asg_5_8(k1, k2, v1, v2); assert(m["hello"] == v1 and m["world"] == v2) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), "hello", 123; local m = test.asg_6_1(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), true, false; local m = test.asg_6_2(k1, k2, v1, v2); assert(m[k1] == true and m[k2] == false) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), 1984, 2112; local m = test.asg_6_3(k1, k2, v1, v2); assert(m[k1] == 1984 and m[k2] == 2112) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), 2.5, 3.14; local m = test.asg_6_4(k1, k2, v1, v2); assert(m[k1] == 2.5 and m[k2] == 3.14) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), "hello", "world"; local m = test.asg_6_5(k1, k2, v1, v2); assert(m[k1] == "hello" and m[k2] == "world") end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), test.array_one(), test.array_two(); local m = test.asg_6_6(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), {x = 10, y = 20}, {}; local m = test.asg_6_7(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), test.Point.new(10, 20), test.Point.new(30, 40); local m = test.asg_6_8(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, "hello", 123; local m = test.asg_7_1(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, true, false; local m = test.asg_7_2(k1, k2, v1, v2); assert(m[k1] == true and m[k2] == false) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, 1984, 2112; local m = test.asg_7_3(k1, k2, v1, v2); assert(m[k1] == 1984 and m[k2] == 2112) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, 2.5, 3.14; local m = test.asg_7_4(k1, k2, v1, v2); assert(m[k1] == 2.5 and m[k2] == 3.14) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, "hello", "world"; local m = test.asg_7_5(k1, k2, v1, v2); assert(m[k1] == "hello" and m[k2] == "world") end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, test.array_one(), test.array_two(); local m = test.asg_7_6(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, {x = 10, y = 20}, {}; local m = test.asg_7_7(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, test.Point.new(10, 20), test.Point.new(30, 40); local m = test.asg_7_8(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), "hello", 123; local m = test.asg_8_1(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), true, false; local m = test.asg_8_2(k1, k2, v1, v2); assert(m[k1] == true and m[k2] == false) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), 1984, 2112; local m = test.asg_8_3(k1, k2, v1, v2); assert(m[k1] == 1984 and m[k2] == 2112) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), 2.5, 3.14; local m = test.asg_8_4(k1, k2, v1, v2); assert(m[k1] == 2.5 and m[k2] == 3.14) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), "hello", "world"; local m = test.asg_8_5(k1, k2, v1, v2); assert(m[k1] == "hello" and m[k2] == "world") end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), test.array_one(), test.array_two(); local m = test.asg_8_6(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), {x = 10, y = 20}, {}; local m = test.asg_8_7(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), test.Point.new(10, 20), test.Point.new(30, 40); local m = test.asg_8_8(k1, k2, v1, v2); assert(m[k1] == v1 and m[k2] == v2) end
+  ]=])
+end
+
+function test_map_indexes_all_key_value_combinations(_: test.Context)
+  run_lua([=[
+    do local k1, k2, v1, v2 = "hello", 123, "hello", 123; assert(test.idx_1_1(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = "hello", 123, true, false; assert(test.idx_1_2(k1, k2, v1, v2) == true) end
+    do local k1, k2, v1, v2 = "hello", 123, 1984, 2112; assert(test.idx_1_3(k1, k2, v1, v2) == 1984) end
+    do local k1, k2, v1, v2 = "hello", 123, 2.5, 3.14; assert(test.idx_1_4(k1, k2, v1, v2) == 2.5) end
+    do local k1, k2, v1, v2 = "hello", 123, "hello", "world"; assert(test.idx_1_5(k1, k2, v1, v2) == "hello") end
+    do local k1, k2, v1, v2 = "hello", 123, test.array_one(), test.array_two(); assert(test.idx_1_6(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = "hello", 123, {x = 10, y = 20}, {}; assert(test.idx_1_7(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = "hello", 123, test.Point.new(10, 20), test.Point.new(30, 40); assert(test.idx_1_8(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = true, false, "hello", 123; assert(test.idx_2_1(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = true, false, true, false; assert(test.idx_2_2(k1, k2, v1, v2) == true) end
+    do local k1, k2, v1, v2 = true, false, 1984, 2112; assert(test.idx_2_3(k1, k2, v1, v2) == 1984) end
+    do local k1, k2, v1, v2 = true, false, 2.5, 3.14; assert(test.idx_2_4(k1, k2, v1, v2) == 2.5) end
+    do local k1, k2, v1, v2 = true, false, "hello", "world"; assert(test.idx_2_5(k1, k2, v1, v2) == "hello") end
+    do local k1, k2, v1, v2 = true, false, test.array_one(), test.array_two(); assert(test.idx_2_6(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = true, false, {x = 10, y = 20}, {}; assert(test.idx_2_7(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = true, false, test.Point.new(10, 20), test.Point.new(30, 40); assert(test.idx_2_8(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = 1984, 2112, "hello", 123; assert(test.idx_3_1(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = 1984, 2112, true, false; assert(test.idx_3_2(k1, k2, v1, v2) == true) end
+    do local k1, k2, v1, v2 = 1984, 2112, 1984, 2112; assert(test.idx_3_3(k1, k2, v1, v2) == 1984) end
+    do local k1, k2, v1, v2 = 1984, 2112, 2.5, 3.14; assert(test.idx_3_4(k1, k2, v1, v2) == 2.5) end
+    do local k1, k2, v1, v2 = 1984, 2112, "hello", "world"; assert(test.idx_3_5(k1, k2, v1, v2) == "hello") end
+    do local k1, k2, v1, v2 = 1984, 2112, test.array_one(), test.array_two(); assert(test.idx_3_6(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = 1984, 2112, {x = 10, y = 20}, {}; assert(test.idx_3_7(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = 1984, 2112, test.Point.new(10, 20), test.Point.new(30, 40); assert(test.idx_3_8(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, "hello", 123; assert(test.idx_4_1(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, true, false; assert(test.idx_4_2(k1, k2, v1, v2) == true) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, 1984, 2112; assert(test.idx_4_3(k1, k2, v1, v2) == 1984) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, 2.5, 3.14; assert(test.idx_4_4(k1, k2, v1, v2) == 2.5) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, "hello", "world"; assert(test.idx_4_5(k1, k2, v1, v2) == "hello") end
+    do local k1, k2, v1, v2 = 2.5, 3.14, test.array_one(), test.array_two(); assert(test.idx_4_6(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, {x = 10, y = 20}, {}; assert(test.idx_4_7(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = 2.5, 3.14, test.Point.new(10, 20), test.Point.new(30, 40); assert(test.idx_4_8(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = "hello", "world", "hello", 123; assert(test.idx_5_1(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = "hello", "world", true, false; assert(test.idx_5_2(k1, k2, v1, v2) == true) end
+    do local k1, k2, v1, v2 = "hello", "world", 1984, 2112; assert(test.idx_5_3(k1, k2, v1, v2) == 1984) end
+    do local k1, k2, v1, v2 = "hello", "world", 2.5, 3.14; assert(test.idx_5_4(k1, k2, v1, v2) == 2.5) end
+    do local k1, k2, v1, v2 = "hello", "world", "hello", "world"; assert(test.idx_5_5(k1, k2, v1, v2) == "hello") end
+    do local k1, k2, v1, v2 = "hello", "world", test.array_one(), test.array_two(); assert(test.idx_5_6(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = "hello", "world", {x = 10, y = 20}, {}; assert(test.idx_5_7(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = "hello", "world", test.Point.new(10, 20), test.Point.new(30, 40); assert(test.idx_5_8(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), "hello", 123; assert(test.idx_6_1(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), true, false; assert(test.idx_6_2(k1, k2, v1, v2) == true) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), 1984, 2112; assert(test.idx_6_3(k1, k2, v1, v2) == 1984) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), 2.5, 3.14; assert(test.idx_6_4(k1, k2, v1, v2) == 2.5) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), "hello", "world"; assert(test.idx_6_5(k1, k2, v1, v2) == "hello") end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), test.array_one(), test.array_two(); assert(test.idx_6_6(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), {x = 10, y = 20}, {}; assert(test.idx_6_7(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = test.array_one(), test.array_two(), test.Point.new(10, 20), test.Point.new(30, 40); assert(test.idx_6_8(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, "hello", 123; assert(test.idx_7_1(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, true, false; assert(test.idx_7_2(k1, k2, v1, v2) == true) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, 1984, 2112; assert(test.idx_7_3(k1, k2, v1, v2) == 1984) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, 2.5, 3.14; assert(test.idx_7_4(k1, k2, v1, v2) == 2.5) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, "hello", "world"; assert(test.idx_7_5(k1, k2, v1, v2) == "hello") end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, test.array_one(), test.array_two(); assert(test.idx_7_6(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, {x = 10, y = 20}, {}; assert(test.idx_7_7(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = {x = 10, y = 20}, {}, test.Point.new(10, 20), test.Point.new(30, 40); assert(test.idx_7_8(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), "hello", 123; assert(test.idx_8_1(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), true, false; assert(test.idx_8_2(k1, k2, v1, v2) == true) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), 1984, 2112; assert(test.idx_8_3(k1, k2, v1, v2) == 1984) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), 2.5, 3.14; assert(test.idx_8_4(k1, k2, v1, v2) == 2.5) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), "hello", "world"; assert(test.idx_8_5(k1, k2, v1, v2) == "hello") end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), test.array_one(), test.array_two(); assert(test.idx_8_6(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), {x = 10, y = 20}, {}; assert(test.idx_8_7(k1, k2, v1, v2) == v1) end
+    do local k1, k2, v1, v2 = test.Point.new(10, 20), test.Point.new(30, 40), test.Point.new(10, 20), test.Point.new(30, 40); assert(test.idx_8_8(k1, k2, v1, v2) == v1) end
+  ]=])
+end

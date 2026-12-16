@@ -1,0 +1,174 @@
+--- Control-flow, dense-array, numeric-for, and logical-operator execution
+-- tests migrated from spec/coder/coder_spec.lua. Exercises both direct Titan
+-- calls and Lua boundary calls via titan.lua on native and browser targets.
+local test = import "test"
+local lua = import "lua"
+local strings = import "string"
+local m = import "compiler_tests.execution.control_mod"
+
+local function run_lua(script: string)
+  const chunk = lua.load("local test = require 'compiler_tests.execution.control_mod'\n" .. script,
+                         "=control_test", nil)
+  chunk()
+end
+
+function test_array_delete_and_bounds(_: test.Context)
+  const arr = m.make_int_array()
+  m.delete_elem(arr, 3)
+  test.assert(#arr == 2)
+
+  run_lua([[
+    local a = test.make_int_array()
+    test.delete_elem(a, 3)
+    assert(#a == 2)
+
+    local b = test.make_tens()
+    local big = (1 << 32) + 1
+    local ok1, e1 = pcall(test.setget_elem, b, big, 99)
+    assert(not ok1 and e1:find("array index too large", 1, true), tostring(e1))
+    local neg = -((1 << 32) - 2)
+    local ok2, e2 = pcall(test.setget_elem, b, neg, 55)
+    assert(not ok2 and e2:find("array index must be positive", 1, true), tostring(e2))
+    assert(#b == 3 and b[1] == 10 and b[2] == 20 and b[3] == 30)
+  ]])
+end
+
+function test_nil_element_conditions_and_option_loops(_: test.Context)
+  const a1 = m.make_empty()
+  test.assert(m.testset_if(a1, 1, 2) == 2 and m.testset_if(a1, 1, 3) == 2)
+  const a2 = m.make_empty()
+  m.testfill_while(a2, 5, 2)
+  test.assert(#a2 == 5)
+  const a3 = m.make_empty()
+  m.testfill_repeat(a3, 5, 2)
+  test.assert(#a3 == 5)
+  test.assert(m.sum_until_nil(m.make_tens()) == 60)
+  test.assert(m.sum_until_nil(m.make_empty()) == 0)
+  test.assert(m.first_present({5, 6}) == 1)
+  test.assert(m.breakable_while(true) == 7)
+
+  run_lua([[
+    local a = test.make_empty()
+    assert(test.testset_if(a, 1, 2) == 2 and test.testset_if(a, 1, 3) == 2)
+    local b = test.make_empty()
+    test.testfill_while(b, 5, 2)
+    assert(#b == 5)
+    local c = test.make_empty()
+    test.testfill_repeat(c, 5, 2)
+    assert(#c == 5)
+    assert(test.sum_until_nil(test.make_tens()) == 60)
+    assert(test.sum_until_nil(test.make_empty()) == 0)
+    assert(test.breakable_while(true) == 7)
+  ]])
+end
+
+function test_nil_element_logical_patterns(_: test.Context)
+  const a1 = m.make_empty()
+  test.assert(m.testset_not(a1, 1, 2) == 2 and m.testset_not(a1, 1, 3) == 2)
+  const a2 = m.make_empty()
+  test.assert(m.testset_and(a2, 1, 2) == 2 and m.testset_and(a2, 1, 3) == 2)
+  const a3 = m.make_empty()
+  test.assert(m.testset_or(a3, 1, 2) == 2 and m.testset_or(a3, 1, 3) == 2)
+  const a4 = m.make_empty()
+  test.assert(m.getor(a4, 1, 2) == 2)
+  a4[1] = 2
+  test.assert(m.getor(a4, 1, 3) == 2)
+  const a5 = m.make_empty()
+  test.assert(m.ternary_elem(a5, 1, 3, 2) == 2)
+  a5[1] = 2
+  test.assert(m.ternary_elem(a5, 1, 2, 3) == 2)
+
+  test.assert(m.tern(3, 5) == 5 and m.tern(5, 3) == 5)
+  test.assert(m.chain_and(1, 2, 3) and not m.chain_and(1, 2, 4))
+  const tens = m.make_tens()
+  test.assert(m.findor(tens, 20) == 2 and m.findor(tens, 99) == 0)
+  test.assert(m.int_and_to_bool(2, 3))
+  test.assert(m.int_and_int(2, 3) == 3)
+  test.assert(m.int_or_int(2, 3) == 2)
+end
+
+function test_boolean_and_option_lua_values_issue_316(_: test.Context)
+  test.assert(m.keep_bool(true, false, true))
+  test.assert(m.keep_bool(true, true, false))
+  test.assert(not m.keep_bool(false, true, true))
+  test.assert(m.described_and(false, true) == "false")
+  test.assert(m.described_and(true, false) == "false")
+  test.assert(m.described_and(true, true) == "true")
+  test.assert(m.described_or(nil, nil) == "nil")
+  test.assert(m.described_or(nil, false) == "false")
+  test.assert(m.described_or(false, true) == "true")
+  test.assert(m.described_or(true, nil) == "true")
+  test.assert(m.pick_int(nil, 5) == 5)
+  test.assert(m.pick_int(3, 5) == 3)
+  test.assert(m.pick_int(nil, nil) == nil)
+  test.assert(m.described_and_int(false, 7) == "nil")
+  test.assert(m.described_and_int(true, 7) == "present")
+
+  const af, afc = m.and_calls(false)
+  test.assert(not af and afc == 0)
+  const at, atc = m.and_calls(true)
+  test.assert(at and atc == 1)
+  const op, opc = m.or_calls(true)
+  test.assert(op == 9 and opc == 0)
+  const oa, oac = m.or_calls(false)
+  test.assert(oa == 5 and oac == 1)
+
+  test.assert(m.pick_three(nil, nil, 3) == 3)
+  test.assert(m.pick_three(nil, 2, 3) == 2)
+  test.assert(m.pick_three(1, 2, 3) == 1)
+  test.assert(m.pick_three(nil, nil, nil) == nil)
+  test.assert(m.pick_payload(true, 20000) == "leftchurned")
+  test.assert(m.pick_payload(false, 20000) == "rightchurned")
+
+  run_lua([[
+    assert(test.and_value(false, true, "hello") == "hello")
+    assert(test.value_or_and("hello", false, true) == "hello")
+    assert(test.ternary_value(true, false, 42) == 42)
+    assert(test.bool_or_value(true, 5) == true)
+    assert(test.bool_or_value(false, "x") == "x")
+    assert(test.value_or_bool(nil, false) == false)
+    assert(test.value_or_bool(false, true) == true)
+  ]])
+end
+
+function test_numeric_for_limits_steps_and_zero_step(_: test.Context)
+  test.assert(m.for_up() == 55)
+  test.assert(m.for_down() == 15)
+  test.assert(m.for_ov(9223372036854775807) == 3)
+  test.assert(m.limit_up(8) == 9223372036854775807)
+  test.assert(m.limit_up(9) == 0)
+  test.assert(m.limit_down(8) == -9223372036854775807 - 1)
+  test.assert(m.limit_down(9) == 0)
+
+  local saw_zero = false
+  do
+    m.for_zero_step()
+  catch
+    saw_zero = strings.find(error as string, "'for' step is zero", 1, true) ~= nil
+  end
+  test.assert(saw_zero, "expected zero-step error")
+
+  test.assert(m.for_int_step(1, 10, 2) == 25)
+  test.assert(m.for_int_pos_lit() == 25)
+  test.assert(m.for_int_neg_lit() == 30)
+  test.assert(m.for_float_step(1.5, 10.5, 0.5) == 114.0)
+  test.assert(m.for_float_pos_lit() == 114.0)
+  test.assert(m.for_float_neg_lit() == 93.5)
+
+  run_lua([[
+    local ok, err = pcall(test.for_zero_step)
+    assert(not ok and tostring(err):find("'for' step is zero", 1, true))
+    assert(test.for_float_step(1.5, 10.5, 0.5) == 114.0)
+  ]])
+end
+
+function test_repeat_scope_if_elseif_and_breaks(_: test.Context)
+  test.assert(m.repeat_body_local({1, 2, 8, 9}) == 3)
+  test.assert(m.abs_if(-1) == 1 and m.abs_if(0) == 0 and m.abs_if(1) == 1)
+  test.assert(m.elseif_val(1) == 10 and m.elseif_val(2) == 20 and m.elseif_val(3) == 30)
+  test.assert(m.elseif_overlap(2) == 20 and m.elseif_overlap(3) == 10 and m.elseif_overlap(1) == 30)
+  test.assert(m.break_for(10) == 21 and m.break_for(3) == 6)
+  test.assert(m.break_while({-1, -2, 7, 9}) == 7 and m.break_while({-1, -2}) == 0)
+  test.assert(m.break_repeat(5) == 5)
+  test.assert(m.break_innermost() == 3)
+end

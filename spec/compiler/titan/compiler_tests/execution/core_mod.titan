@@ -1,0 +1,555 @@
+--- Core execution fixture: zero-return (), call sequencing, root retention,
+-- module variables, unread GC locals, multiple returns/assignments, backtrace,
+-- and Lua entry errorhandler reuse. Migrated from spec/coder/coder_spec.lua.
+foreign import "lstate.h"
+local gc = import "gc"
+
+-- Zero-return () and nil-return functions (L86, L111, L130, L143, L1268).
+function noop(): ()
+end
+
+function effect(x: {integer}): ()
+  x[1] = 42
+end
+
+function make_zero_array(): {integer}
+  return {0}
+end
+
+function first_map(x: {integer: integer}): integer
+  return x[1]
+end
+
+local function bump_helper(x: {integer}): ()
+  x[1] = x[1] + 1
+  return
+end
+
+function bump_twice(x: {integer}): integer
+  bump_helper(x)
+  bump_helper(x)
+  return x[1]
+end
+
+function make_ten_array(): {integer}
+  return {10}
+end
+
+local function void_inner(): ()
+end
+
+function adjusted_void(): value
+  return (void_inner())
+end
+
+function fallthrough_nil(): nil
+end
+
+function bare_nil(): nil
+  return
+end
+
+function bare_zero_return(x: integer)
+  if x > 0 then return end
+end
+
+function call_bare_zero(): integer
+  bare_zero_return(1)
+  bare_zero_return(-1)
+  return 42
+end
+
+-- Call sequencing regressions (L162, L187, L221, L459).
+seq_seen: integer = 0
+
+function seq_yes(): boolean return true end
+function seq_no(): boolean return false end
+
+function seq_mark(): boolean
+  seq_seen = seq_seen + 1
+  return true
+end
+
+function seq_run_or(): integer
+  seq_seen = 0
+  if seq_yes() or seq_mark() then end
+  return seq_seen
+end
+
+function seq_run_and(): integer
+  seq_seen = 0
+  if seq_no() and seq_mark() then end
+  return seq_seen
+end
+
+function seq_bump(): integer
+  seq_seen = seq_seen + 1
+  return seq_seen
+end
+
+function seq_take(a: integer, b: integer): integer
+  return a * 10 + b
+end
+
+function seq_args(): integer
+  seq_seen = 0
+  return seq_take(seq_seen, seq_bump())
+end
+
+function seq_trailing_read(): integer
+  seq_seen = 0
+  return seq_take(seq_bump(), seq_seen)
+end
+
+function seq_two_calls(): integer
+  seq_seen = 0
+  return seq_take(seq_bump(), seq_bump())
+end
+
+function seq_binary(): integer
+  seq_seen = 0
+  return seq_seen * 10 + seq_bump()
+end
+
+local function freeze_sink(text: string, n: integer): integer
+  return #text + n
+end
+
+local function freeze_effect(): integer
+  return 1
+end
+
+function freeze_native_call(text: string): integer
+  return freeze_sink(text, freeze_effect())
+end
+
+function answer_nonvoid(): integer return 42 end
+
+function discard_nonvoid()
+  answer_nonvoid()
+end
+
+-- Root retention through later setup #stress (L247) and setup shapes (L386).
+record RootBox
+  id: integer
+end
+
+local root_cur: RootBox = RootBox.new(0)
+local root_fin_1: boolean = false
+local root_fin_2: boolean = false
+local root_fin_3: boolean = false
+local root_fin_4: boolean = false
+
+local function root_mark(v: value)
+  const id = (v as RootBox).id
+  if id == 1 then root_fin_1 = true
+  elseif id == 2 then root_fin_2 = true
+  elseif id == 3 then root_fin_3 = true
+  elseif id == 4 then root_fin_4 = true
+  end
+end
+
+local function root_consume(r: RootBox): integer
+  root_cur = RootBox.new(101)
+  gc.collect()
+  if root_fin_1 then return -1 end
+  return r.id
+end
+
+function root_replaced_inside_callee(): integer
+  root_fin_1 = false
+  root_cur = RootBox.new(1)
+  gc.finalizable<|RootBox|>(root_cur, root_mark)
+  return root_consume(root_cur)
+end
+
+local function root_replace_arg(): integer
+  root_cur = RootBox.new(102)
+  gc.collect()
+  return 0
+end
+
+local function root_take(r: RootBox, _: integer): integer
+  if root_fin_2 then return -1 end
+  return r.id
+end
+
+function root_replaced_by_later_argument(): integer
+  root_fin_2 = false
+  root_cur = RootBox.new(2)
+  gc.finalizable<|RootBox|>(root_cur, root_mark)
+  return root_take(root_cur, root_replace_arg())
+end
+
+local root_fn: function (integer): integer = function (_: integer): integer
+  return -99
+end
+
+local function root_replace_callee(): integer
+  root_fn = function (_: integer): integer return -98 end
+  gc.collect()
+  return 0
+end
+
+function root_replaced_first_class_callee(): integer
+  root_fin_3 = false
+  const held = RootBox.new(3)
+  gc.finalizable<|RootBox|>(held, root_mark)
+  root_fn = function (_: integer): integer
+    if root_fin_3 then return -1 end
+    return held.id
+  end
+  return root_fn(root_replace_callee())
+end
+
+local function root_make_result(): RootBox
+  const r = RootBox.new(4)
+  gc.finalizable<|RootBox|>(r, root_mark)
+  return r
+end
+
+local function root_collect_effect(): integer
+  gc.collect()
+  return 0
+end
+
+local function root_take_result(r: RootBox, _: integer): integer
+  if root_fin_4 then return -1 end
+  return r.id
+end
+
+function root_returned_by_native_call(): integer
+  root_fin_4 = false
+  return root_take_result(root_make_result(), root_collect_effect())
+end
+
+function root_finalization_state(): (boolean, boolean, boolean, boolean)
+  return root_fin_1, root_fin_2, root_fin_3, root_fin_4
+end
+
+-- Non-GC setup shapes (L386).
+local shape_cur: RootBox = RootBox.new(0)
+local shape_fn: function (integer): integer = function (_: integer): integer return -99 end
+
+local function shape_consume(r: RootBox): integer
+  shape_cur = RootBox.new(101)
+  return r.id
+end
+
+local function shape_replace_arg(): integer
+  shape_cur = RootBox.new(102)
+  return 0
+end
+
+local function shape_take(r: RootBox, _: integer): integer return r.id end
+
+local function shape_replace_callee(): integer
+  shape_fn = function (_: integer): integer return -98 end
+  return 0
+end
+
+local function shape_make(): RootBox return RootBox.new(4) end
+
+local function shape_later(): integer
+  shape_cur = RootBox.new(104)
+  return 0
+end
+
+function shape_inside_callee(): integer
+  shape_cur = RootBox.new(1)
+  return shape_consume(shape_cur)
+end
+
+function shape_later_arg(): integer
+  shape_cur = RootBox.new(2)
+  return shape_take(shape_cur, shape_replace_arg())
+end
+
+function shape_first_class(): integer
+  const held = RootBox.new(3)
+  shape_fn = function (_: integer): integer return held.id end
+  return shape_fn(shape_replace_callee())
+end
+
+function shape_native_result(): integer
+  return shape_take(shape_make(), shape_later())
+end
+
+-- Module-local and exported variables (L1715-1775, L1970-2027).
+local loc_i: integer = 1
+local loc_f: float = 1.0
+local loc_b: boolean = true
+local loc_a: {integer} = {}
+
+function get_loc_i(): integer return loc_i end
+function set_loc_i(x: integer) loc_i = x end
+function get_loc_f(): float return loc_f end
+function set_loc_f(x: float) loc_f = x end
+function get_loc_b(): boolean return loc_b end
+function set_loc_b(x: boolean) loc_b = x end
+function one_arr(): {integer} return {1} end
+function len_loc_a(): integer return #loc_a end
+function set_loc_a(x: {integer}) loc_a = x end
+
+exp_i: integer = 1
+exp_f: float = 1.0
+exp_b: boolean = true
+exp_a: {integer} = {}
+
+function get_exp_i(): integer return exp_i end
+function get_exp_f(): float return exp_f end
+function get_exp_b(): boolean return exp_b end
+function len_exp_a(): integer return #exp_a end
+
+-- Early return stack reset (L1231) and unused locals (L1818).
+function early_return_reset(flag: boolean): integer
+  if flag then return 1 end
+  const y: string = "x"
+  return #y
+end
+
+function unused_locals_fn()
+  const f: float = 1.0
+  -- titan-lint: allow(unused-local): intentional unused local regression (L1818)
+  const i: integer = f
+end
+
+-- Unread GC-bearing locals across all 9 storage shapes (L1833).
+local type MakeVal = function (): value
+local type CountFin = function (): integer
+
+record Holder
+  item: value
+end
+
+local function hold(make: MakeVal): Holder
+  return Holder.new(make())
+end
+
+function unread_assigned(make: MakeVal, spare: MakeVal, collected: CountFin): integer
+  -- titan-lint: allow(unused-local, dead-store): intentional unread GC-rooted local
+  local keep: Holder?
+  -- titan-lint: allow(unused-local, dead-store): sibling temp churn slot
+  local other: Holder?
+  do keep = hold(make) end
+  do other = hold(spare) end
+  return collected()
+end
+
+-- titan-lint: allow(unused-parameter): intentional unread GC-rooted parameter
+function unread_parameter(keep: value, make: MakeVal, spare: MakeVal, collected: CountFin): integer
+  -- titan-lint: allow(unused-local, dead-store): sibling temp churn slot
+  local other: value
+  do keep = make() end
+  do other = spare() end
+  return collected()
+end
+
+function unread_multiple(make: MakeVal, spare: MakeVal, collected: CountFin): integer
+  -- titan-lint: allow(unused-local, dead-store): intentional unread GC-rooted locals
+  local keep: Holder?
+  -- titan-lint: allow(unused-local, dead-store): intentional unread GC-rooted locals
+  local keep_too: Holder?
+  -- titan-lint: allow(unused-local, dead-store): sibling temp churn slots
+  local other: Holder?
+  -- titan-lint: allow(unused-local, dead-store): sibling temp churn slots
+  local other_too: Holder?
+  do keep, keep_too = hold(make), hold(make) end
+  do other, other_too = hold(spare), hold(spare) end
+  return collected()
+end
+
+function unread_replaced(make: MakeVal, spare: MakeVal, collected: CountFin): integer
+  -- titan-lint: allow(unused-local, dead-store): intentional replaced unread local
+  local keep: Holder?
+  do keep = hold(make) end
+  do keep = hold(spare) end
+  return collected()
+end
+
+function unread_after_defer(make: MakeVal, spare: MakeVal, collected: CountFin): integer
+  defer spare()
+  -- titan-lint: allow(unused-local, dead-store): intentional unread local after defer
+  local keep: Holder?
+  -- titan-lint: allow(unused-local, dead-store): sibling temp churn slot
+  local other: Holder?
+  do keep = hold(make) end
+  do other = hold(spare) end
+  return collected()
+end
+
+function unread_immediate_parameter(make: MakeVal, spare: MakeVal, collected: CountFin): integer
+  -- titan-lint: allow(unused-parameter): intentional unread immediate-lambda parameters
+  return (function (keep: Holder?, other: Holder?): integer
+    do keep = hold(make) end
+    do other = hold(spare) end
+    return collected()
+  end)(nil, nil)
+end
+
+union Kept
+  one(holder: Holder)
+end
+
+function unread_binder(make: MakeVal, spare: MakeVal, collected: CountFin): integer
+  case Kept.one(hold(spare))
+  when one(keep) then
+    -- titan-lint: allow(unused-local, dead-store): sibling temp churn slot
+    local other: Holder?
+    do keep = hold(make) end
+    do other = hold(spare) end
+    return collected()
+  end
+end
+
+function unread_declared(make: MakeVal, collected: CountFin): integer
+  const holder = hold(make)
+  -- titan-lint: allow(unused-local): intentional unread declared local root
+  const keep = holder.item
+  holder.item = nil
+  return collected()
+end
+
+function unread_declared_beside_storage(make: MakeVal, collected: CountFin): integer
+  const holder = hold(make)
+  -- titan-lint: allow(unused-local, prefer-const-local): intentional unread local beside mutable C array
+  local total, keep = foreign int.new_array(1), holder.item
+  holder.item = nil
+  total[0] = collected()
+  return total[0]
+end
+
+-- Multiple returns and multiple assignment (L890, L909, L2771, L2793, L2856, L2887).
+function divmod(a: integer, b: integer): (integer, integer)
+  return a // b, a % b
+end
+
+function forward_bare(): (integer, integer)
+  return divmod(13, 2)
+end
+
+function forward_mixed(): (integer, integer, integer)
+  return 10, divmod(13, 2)
+end
+
+local function add3(a: integer, b: integer, c: integer): integer return a + b + c end
+local function add2(a: integer, b: integer): integer return a + b end
+local function two_str(): (string, string) return "a", "b" end
+local function cat2(x: string, y: string): string return x .. y end
+
+function expand_trailing(): integer return add3(10, divmod(7, 2)) end
+function expand_adjusted(): integer return add2(divmod(7, 2), 100) end
+function expand_gc(): string return cat2(two_str()) end
+
+function multi_pair(x: integer): (integer, string)
+  return x * 2, "foo"
+end
+
+function multi_g1(): integer
+  const x, _ = multi_pair(2)
+  return x
+end
+
+function multi_g2(): integer
+  const x = (multi_pair(2))
+  return x
+end
+
+function multi_g3(): integer
+  return (multi_pair(2))
+end
+
+function multi_h(): string
+  const _, y = multi_pair(2)
+  return y
+end
+
+local function cf1(x: integer, _: string): integer return x end
+local function cf2(_: integer, y: string): string return y end
+
+function multi_i(): integer return cf1(multi_pair(2)) end
+function multi_j(): string return cf2(multi_pair(2)) end
+
+local function pair_40_50(): (integer, integer) return 40, 50 end
+local function pair_20_foo(): (integer, string) return 20, "foo" end
+
+function multi_array_init(): {integer}
+  const arr: {integer} = {10, pair_20_foo(), 30, pair_40_50()}
+  return arr
+end
+
+function ma_m1(): integer
+  local x, y = 0, ""
+  x, y = multi_pair(2)
+  return x + (#y - #y)
+end
+
+function ma_m2(): string
+  local x, y = 0, ""
+  x, y = multi_pair(2)
+  return x == 4 and y or ""
+end
+
+function ma_m3(): integer
+  local x, y = 0, ""
+  x, y = 4, "foo"
+  return x + (#y - #y)
+end
+
+function ma_m4(): string
+  local x, y = 0, ""
+  x, y = 4, "foo"
+  return x == 4 and y or ""
+end
+
+function ma_m5(): integer
+  const x: {integer} = {}
+  x[1], x[2] = 4, 2
+  return x[1]
+end
+
+function ma_m6(): integer
+  const x: {integer} = {}
+  x[1], x[2] = 2, 4
+  return x[2]
+end
+
+function ma_m7(): string
+  const x: {string} = {}
+  x[1], x[2] = "foo", ""
+  return x[1]
+end
+
+function ma_m8(): string
+  const x: {string} = {}
+  x[1], x[2] = "", "foo"
+  return x[2]
+end
+
+function ma_m9(): integer
+  local x, y = 2, 4
+  x, y = y, x
+  return x + (y - y)
+end
+
+function ma_m10(): string
+  local x, y = "bar", "foo"
+  x, y = y, x
+  return y == "bar" and x or ""
+end
+
+-- Backtrace on error (L3886) and Lua entry errorhandler reuse (L3904).
+function wrong_value_return(): integer
+  const x: value = {}
+  return x
+end
+
+function current_errfunc(): integer
+  return L.errfunc as integer
+end
+
+function nested_errfunc_relay(cb: function (): integer): (integer, integer)
+  const before = L.errfunc as integer
+  const inner = cb()
+  return before, inner
+end

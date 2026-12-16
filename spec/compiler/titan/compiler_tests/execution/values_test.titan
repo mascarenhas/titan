@@ -1,0 +1,153 @@
+--- Strings, options, numeric coercions, and dynamic value coercion matrix
+-- execution tests migrated from spec/coder/coder_spec.lua.
+local test = import "test"
+local lua = import "lua"
+local strings = import "string"
+local m = import "compiler_tests.execution.values_mod"
+
+local function run_lua(script: string)
+  const chunk = lua.load("local test = require 'compiler_tests.execution.values_mod'\n" .. script,
+                         "=values_test", nil)
+  chunk()
+end
+
+local function expect_err(fn: function (): value, expected: string)
+  local matched = false
+  do
+    fn()
+  catch
+    matched = strings.find(error as string, expected, 1, true) ~= nil
+  end
+  test.assert(matched, "expected error containing '" .. expected .. "'")
+end
+
+function test_strings_literals_bytes_concat_and_compare(_: test.Context)
+  test.assert(m.str_len("foobar") == 6)
+  const nul = m.str_nul()
+  test.assert(#nul == 8 and nul == "foo\0bar\255")
+  const tri = m.str_trigraphs()
+  test.assert(#tri == 27 and tri == "??=??/??'??(??)??!??<??>??-")
+  const bin = m.str_binary_direct()
+  test.assert(#bin == 4 and strings.byte(bin, 1) == 0 and strings.byte(bin, 2) == 1 and
+              strings.byte(bin, 3) == strings.byte("7") and strings.byte(bin, 4) == 255)
+  const d1, d2 = m.str_dollar_templates()
+  test.assert(d1 == "$local ${local}" and d2 == "$line ${line} $A0 plain$")
+  test.assert(m.str_empty() == "")
+
+  const all = m.str_all_256_bytes()
+  test.assert(#all == 256)
+  for b = 0, 255 do test.assert(strings.byte(all, b + 1) == b) end
+
+  test.assert(m.str_concat_foo("a") == "afoo")
+  test.assert(m.str_concat_int("a") == "a2")
+  test.assert(m.str_concat_float("a") == "a2.5")
+  test.assert(m.str_concat5("a", "b", "c", "d", "e") == "abcde")
+  test.assert(m.str_concat5("aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc", "dddddddddd", "eeeeeeeeee") ==
+              "aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeee")
+
+  const l1 = strings.rep("0123456789", 5)
+  const l2 = strings.rep("0123456789", 5)
+  test.assert(m.str_eq(l1, l2))
+  test.assert(m.str_lt("Z", "a"))
+  test.assert(m.str_lt("abc", "abcd"))
+  test.assert(not m.str_lt("abc", "abc"))
+  test.assert(m.str_ge("b", "a"))
+end
+
+function test_options_unwrap_cross_base_and_casts(_: test.Context)
+  test.assert(m.opt_unwrap_present() == 5)
+  expect_err(function(): value return m.opt_unwrap_nil({1, 2, 3}) end, "expected integer but found nil")
+  test.assert(m.opt_concat() == "5!")
+  test.assert(m.opt_unwrap_call() == 9)
+  test.assert(m.opt_int_from_param(5) == 5)
+  test.assert(m.opt_i2f(5) == 5.0 and m.opt_i2f(nil) == nil)
+  test.assert(m.opt_f2i(5.0) == 5 and m.opt_f2i(nil) == nil)
+  expect_err(function(): value return m.opt_f2i(1.5) end, "no integer representation")
+
+  test.assert(m.opt_contextual_value(nil) == nil)
+  test.assert(m.opt_contextual_value("ok") == "ok")
+  expect_err(function(): value return m.opt_contextual_value(42) end, "expected string but found number")
+
+  test.assert(m.opt_bool_init() == 0)
+  test.assert(m.opt_bool_assign() == 0)
+  test.assert(m.opt_bool_return() == nil)
+  test.assert(m.opt_bool_param(nil) == 0)
+  test.assert(m.opt_bool_param(true) == 1)
+  test.assert(m.opt_bool_param(false) == 2)
+  test.assert(m.opt_nil_to_value_opt() == 1)
+  test.assert(m.opt_compare_neq(1, 2) and not m.opt_compare_neq(1, 1))
+  test.assert(m.opt_as_unwrap({5, 6}) == 5)
+  expect_err(function(): value return m.opt_as_unwrap({}) end, "expected integer but found nil")
+  test.assert(m.opt_array_elem_as(m.make_opt_int_values()) == 5)
+  expect_err(function(): value return m.opt_array_elem_as(m.make_opt_int_empty()) end, "expected integer but found nil")
+
+  run_lua([[
+    assert(test.opt_int_from_param(3.0) == 3)
+    assert(test.opt_int_from_param(5) == 5)
+    assert(test.opt_i2f(5) == 5.0 and test.opt_i2f(nil) == nil)
+    assert(test.opt_f2i(5.0) == 5 and test.opt_f2i(nil) == nil)
+    assert(pcall(test.opt_f2i, 1.5) == false)
+    assert(test.opt_bool_return() == nil)
+  ]])
+end
+
+function test_numeric_coercions_and_value_matrix(_: test.Context)
+  test.assert(m.sum_floats(m.float_array_from_ints()) == 6.0)
+  test.assert(m.sum_float_args(1, 2, 3) == 6.0)
+  test.assert(m.coerce_float_to_int() == 1)
+
+  run_lua([[
+    assert(math.type(test.coerce_float_to_int()) == 'integer')
+    assert(test.sum_float_args(1, 2, 3) == 6.0)
+    -- Coercion to value (6 types)
+    assert(test.to_val_integer() == 1)
+    assert(test.to_val_float() == 1.5)
+    assert(test.to_val_boolean() == true)
+    assert(test.to_val_string() == 'foo')
+    assert(test.to_val_nil() == nil)
+    assert(test.to_val_array()[3] == 3)
+    -- Coercion from value (6 types)
+    assert(test.from_val_integer() == 1)
+    assert(test.from_val_float() == 1.5)
+    assert(test.from_val_boolean() == true)
+    assert(test.from_val_string() == 'foo')
+    assert(test.from_val_nil() == nil)
+    assert(test.from_val_array()[3] == 3)
+    -- Coercion from value array element (6 types)
+    assert(test.from_elem_integer() == 1)
+    assert(test.from_elem_float() == 1.5)
+    assert(test.from_elem_boolean() == true)
+    assert(test.from_elem_string() == 'foo')
+    assert(test.from_elem_nil() == nil)
+    assert(test.from_elem_array()[3] == 3)
+    -- Array of values <-> typed array
+    assert(test.array_value_roundtrip()[3] == 3)
+    -- Coercion failures from value (5 types)
+    for _, entry in ipairs({
+      { test.fail_val_integer, 'expected integer' },
+      { test.fail_val_float, 'expected float' },
+      { test.fail_val_string, 'expected string' },
+      { test.fail_val_nil, 'expected nil' },
+      { test.fail_val_array, 'expected array' },
+      { test.fail_elem_integer, 'expected integer' },
+      { test.fail_elem_float, 'expected float' },
+      { test.fail_elem_string, 'expected string' },
+      { test.fail_elem_nil, 'expected nil' },
+      { test.fail_elem_array, 'expected array' },
+    }) do
+      local ok, err = pcall(entry[1])
+      assert(not ok and tostring(err):find(entry[2], 1, true), tostring(err))
+    end
+    -- Strict value-typed array index guard
+    local arr = test.float_array_from_ints()
+    assert(test.read_float_by_value(arr, 2) == 2.0)
+    assert(pcall(test.read_float_by_value, arr, 2.0) == false)
+    assert(pcall(test.read_float_by_value, arr, 'foo') == false)
+    -- Value equality / inequality
+    local tbl = {}
+    assert(test.val_eq(tbl, tbl) == true)
+    assert(test.val_neq(tbl, tbl) == false)
+    assert(test.val_eq(tbl, {}) == false)
+    assert(test.val_neq(tbl, {}) == true)
+  ]])
+end

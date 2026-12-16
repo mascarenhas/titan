@@ -1,0 +1,255 @@
+--- Single-module record, method, static function, Lua interop, and nominal
+-- mismatch fixture migrated from spec/coder/coder_spec.lua.
+foreign import "lua.h"
+
+record ForwardA
+  b: ForwardB
+end
+
+record ForwardB
+  v: integer
+end
+
+function make_forward(n: integer): integer
+  const a: ForwardA = {b = {v = n}}
+  return a.b.v
+end
+
+record Point
+  x: float
+  y: float
+end
+
+function Point:getx(): float return self.x end
+function Point:gety(): float return self.y end
+
+function Point:move(dx: float, dy: float)
+  self.x, self.y = self.x + dx, self.y + dy
+end
+
+g_point: Point = Point.new(0.0, 0.0)
+pub_point: Point = {x = 2.0, y = 3.0}
+assign_point: Point = {x = 0.0, y = 0.0}
+
+function set_g_point()
+  g_point = {x = 1.0, y = 2.0}
+end
+
+function get_g_point_sum(): float
+  set_g_point()
+  return g_point.x + g_point.y
+end
+
+function array_and_map_of_records(): float
+  const arr: {Point} = {{x = 1.0, y = 0.0}, {x = 2.0, y = 0.0}}
+  const m: {integer: Point} = {[1] = {x = 3.0, y = 0.0}}
+  arr[1] = {x = 4.0, y = 0.0}
+  m[2] = {x = 5.0, y = 0.0}
+  return arr[1].x + m[2].x
+end
+
+function point_init_xy(): (float, float)
+  const r: Point = {x = 2.0, y = 3.0}
+  return r.x, r.y
+end
+
+function point_mutate_xy(): (float, float)
+  const r: Point = {x = 0.0, y = 0.0}
+  r.x = 2.0
+  r.y = 3.0
+  return r.x, r.y
+end
+
+function point_new_xy(): (float, float)
+  const r: Point = Point.new(2.0, 3.0)
+  return r.x, r.y
+end
+
+function make_point(x: float, y: float): Point
+  return {x = x, y = y}
+end
+
+function unpack_point(p: Point): (float, float)
+  return p.x, p.y
+end
+
+function point_method_xy(): (float, float)
+  const r: Point = {x = 2.0, y = 3.0}
+  return r:getx(), r:gety()
+end
+
+function point_move_xy(): (float, float)
+  const r: Point = {x = 2.0, y = 3.0}
+  r:move(2.0, 3.0)
+  return r:getx(), r:gety()
+end
+
+function point_value_ok(): float
+  const p: Point = {x = 2.0, y = 0.0}
+  const v: value = p
+  const pp: Point = v
+  p.y = 3.0
+  return pp.y
+end
+
+function points_literal(): {Point}
+  return {{x = 2.0, y = 3.0}}
+end
+
+function points_assign(): {Point}
+  const ps: {Point} = {}
+  ps[1] = {x = 2.0, y = 3.0}
+  return ps
+end
+
+record StrPair
+  x: string
+  y: string
+end
+
+function pair_gc_xy(): (string, string)
+  const r: StrPair = {x = "foo", y = "bar"}
+  return r.x, r.y
+end
+
+record EmptyRec end
+function EmptyRec:m(): integer return 1 end
+function EmptyRec:m1(): integer return self:m2() end
+function EmptyRec:m2(): integer return 1 end
+
+function empty_outside(): integer
+  const r: EmptyRec = {}
+  return r:m()
+end
+
+function empty_inside(): integer
+  const r: EmptyRec = {}
+  return r:m1()
+end
+
+function cast_point_to_empty(): float
+  const p: Point = {x = 2.0, y = 0.0}
+  const v: value = p
+  -- titan-lint: allow(unused-local): cast raises before return
+  const r: EmptyRec = v
+  return 0.0
+end
+
+function cast_int_to_empty(): float
+  const v: value = 0
+  -- titan-lint: allow(unused-local): cast raises before return
+  const r: EmptyRec = v
+  return 0.0
+end
+
+function accept_empty(_: EmptyRec) end
+
+record IntRec
+  x: integer
+end
+
+function read_int_rec(r: IntRec): integer return r.x end
+
+record Expected end
+record Actual end
+
+interface Reader
+  function read(): integer
+end
+
+function expect_record(v: value): Expected return v as Expected end
+function expect_interface(v: value): Reader return v as Reader end
+function make_actual(): Actual return Actual.new() end
+
+-- Verifies native nominal mismatch leaves Lua stack top untouched (L3149).
+function mismatch_stack_delta(v: value, want_interface: boolean): (boolean, integer)
+  const before = ffi.lua_gettop(L) as integer
+  local failed = false
+  do
+    if want_interface then
+      const _ = expect_interface(v)
+    else
+      const _ = expect_record(v)
+    end
+  catch
+    failed = true
+  end
+  const after = ffi.lua_gettop(L) as integer
+  return failed, after - before
+end
+
+record NestedRec
+  x: float
+  y: string
+  z: Point
+end
+
+nested_var: NestedRec = {x = 2.0, y = "foo", z = {x = 2.0, y = 3.0}}
+function make_nested(): NestedRec return {x = 3.0, y = "bar", z = {x = 3.0, y = 2.0}} end
+function nested_x(r: NestedRec): float return r.x end
+function nested_y(r: NestedRec): string return r.y end
+function nested_zx(r: NestedRec): float return r.z.x end
+
+record Box
+  local hidden: integer
+  shown: integer
+end
+
+local function Box:secret(): integer return self.hidden end
+
+function Box.make(shown: integer): Box
+  return Box.new(shown * 10, shown)
+end
+
+local function Box.secret_ctor(seed: integer): Box
+  return Box.new(seed, seed + 1)
+end
+
+function make_box(): Box return Box.new(11, 31) end
+function reveal_box_method(b: Box): integer return b.hidden + b:secret() end
+function reveal_box_sum(b: Box): integer return b.hidden + b.shown end
+
+function box_via_values(): integer
+  const make = Box.new
+  const b = make(13, 37)
+  const secret = b:secret
+  return b.shown + secret()
+end
+
+function box_via_local_ctor(): integer
+  const make = Box.secret_ctor
+  const b = make(41)
+  return b.hidden + b.shown
+end
+
+record native_handle
+  n: integer
+end
+
+function native_handle.make(n: integer): native_handle
+  return native_handle.new(n)
+end
+
+function native_handle:bump(delta: integer): integer
+  self.n = self.n + delta
+  return self.n
+end
+
+function exercise_underscored(): integer
+  const handle = native_handle.make(10)
+  const bound: function (integer): integer = handle:bump
+  return handle:bump(2) + bound(3)
+end
+
+record IPoint
+  x: integer
+  y: integer
+end
+
+function IPoint:mag(): integer return self.x * self.x + self.y * self.y end
+function IPoint:get(): integer return self.x end
+
+function opt_receiver_mag(p: IPoint?): integer return p:mag() end
+function opt_receiver_get(p: IPoint?): integer return p:get() end
+function make_ipoint(a: integer, b: integer): IPoint return IPoint.new(a, b) end
+function field_from_call(a: integer): integer return make_ipoint(a, a + 1).y end

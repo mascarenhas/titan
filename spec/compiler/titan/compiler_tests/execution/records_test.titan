@@ -1,0 +1,223 @@
+--- Record, method, static-function, Lua interop, nominal mismatch, and
+-- cross-module execution tests migrated from spec/coder/coder_spec.lua.
+local test = import "test"
+local lua = import "lua"
+local reflect = import "reflect"
+local strings = import "string"
+local m = import "compiler_tests.execution.records_mod"
+local cross_base = import "compiler_tests.execution.cross_base"
+local cross_top = import "compiler_tests.execution.cross_top"
+
+local function run_lua(script: string)
+  const chunk = lua.load("local test = require 'compiler_tests.execution.records_mod'\n" .. script,
+                         "=records_test", nil)
+  chunk()
+end
+
+function test_record_init_fields_methods_and_casts(_: test.Context)
+  test.assert(m.make_forward(7) == 7)
+  test.assert(m.get_g_point_sum() == 3.0)
+  test.assert(m.array_and_map_of_records() == 9.0)
+  const ix, iy = m.point_init_xy()
+  test.assert(ix == 2.0 and iy == 3.0)
+  const mx, my = m.point_mutate_xy()
+  test.assert(mx == 2.0 and my == 3.0)
+  const nx, ny = m.point_new_xy()
+  test.assert(nx == 2.0 and ny == 3.0)
+  const px, py = m.pair_gc_xy()
+  test.assert(px == "foo" and py == "bar")
+  test.assert(m.empty_outside() == 1 and m.empty_inside() == 1)
+  const gx, gy = m.point_method_xy()
+  test.assert(gx == 2.0 and gy == 3.0)
+  const mvx, mvy = m.point_move_xy()
+  test.assert(mvx == 4.0 and mvy == 6.0)
+  test.assert(m.point_value_ok() == 3.0)
+  test.assert(m.exercise_underscored() == 27)
+  test.assert(m.opt_receiver_mag(m.make_ipoint(3, 4)) == 25)
+  test.assert(m.field_from_call(3) == 4)
+
+  local saw_nil_recv = false
+  do
+    m.opt_receiver_get(nil)
+  catch
+    saw_nil_recv = strings.find(error as string, "but found nil", 1, true) ~= nil
+  end
+  test.assert(saw_nil_recv)
+end
+
+function test_record_nominal_mismatch_and_userdata_guards(_: test.Context)
+  const actual = m.make_actual()
+  const rf, rdelta = m.mismatch_stack_delta(actual, false)
+  test.assert(rf and rdelta == 0)
+  const iface_f, idelta = m.mismatch_stack_delta(actual, true)
+  test.assert(iface_f and idelta == 0)
+
+  run_lua([[
+    local function expect_err(fn, expected, ...)
+      local ok, err = pcall(fn, ...)
+      assert(not ok, "expected error: " .. expected)
+      assert(tostring(err):find(expected, 1, true), tostring(err))
+    end
+    expect_err(test.cast_point_to_empty, "expected compiler_tests.execution.records_mod.EmptyRec but found compiler_tests.execution.records_mod.Point")
+    expect_err(test.cast_int_to_empty, "expected compiler_tests.execution.records_mod.EmptyRec but found number")
+    expect_err(test.accept_empty, "expected compiler_tests.execution.records_mod.EmptyRec but found compiler_tests.execution.records_mod.Point", test.make_point(2, 3))
+    expect_err(test.accept_empty, "expected compiler_tests.execution.records_mod.EmptyRec but found number", 2)
+
+    -- Non-record full userdata (module itself, and io.stdout when available).
+    expect_err(test.read_int_rec, "expected compiler_tests.execution.records_mod.IntRec but found", test)
+    if io and io.stdout then
+      expect_err(test.read_int_rec, "expected compiler_tests.execution.records_mod.IntRec but found", io.stdout)
+    end
+
+    -- Named nominal mismatch and non-stringifying unknown userdata.
+    local actual = test.make_actual()
+    expect_err(test.expect_record, "expected compiler_tests.execution.records_mod.Expected but found compiler_tests.execution.records_mod.Actual", actual)
+    expect_err(test.expect_interface, "expected compiler_tests.execution.records_mod.Reader but found compiler_tests.execution.records_mod.Actual", actual)
+
+    local tostring_calls = 0
+    local opaque = test.make_point(1, 2)
+    local orig_mt = debug.getmetatable(opaque)
+    local fake = {}
+    -- Use a fresh dummy userdata via io.tmpfile or debug.setmetatable on a separate userdata if needed;
+    -- temporarily attach a __tostring trap to a cloned proxy table or module only on a dedicated probe.
+    local probe = test.make_ipoint(1, 2)
+    local probe_mt = debug.getmetatable(probe)
+    debug.setmetatable(probe, {
+      __name = "OpaqueHandle",
+      __tostring = function()
+        tostring_calls = tostring_calls + 1
+        return "unexpected __tostring result"
+      end,
+    })
+    local ok1, e1 = pcall(test.expect_record, probe)
+    local ok2, e2 = pcall(test.expect_interface, probe)
+    debug.setmetatable(probe, probe_mt)
+    assert(not ok1 and tostring(e1):find("expected compiler_tests.execution.records_mod.Expected but found userdata", 1, true), tostring(e1))
+    assert(not ok2 and tostring(e2):find("expected compiler_tests.execution.records_mod.Reader but found userdata", 1, true), tostring(e2))
+    assert(tostring_calls == 0)
+    assert(orig_mt ~= nil)
+  ]])
+end
+
+function test_record_lua_interop_fields_methods_and_visibility(_: test.Context)
+  -- Verify ABI 3 reflection schema for Point replaces legacy ABI 2 TITAN_MT_TYPE string.
+  const pt = m.make_point(2.0, 3.0)
+  case reflect.inspect(pt)
+  when is_record(rec) then
+    test.assert(rec.type.name == "compiler_tests.execution.records_mod.Point")
+    test.assert(#rec.type.fields == 2 and rec.type.fields[1].name == "x" and rec.type.fields[2].name == "y")
+  else raise "expected reflected record for Point" end
+
+  run_lua([[
+    -- Round-trip and metatable identity.
+    local p1 = test.make_point(2, 3)
+    assert(type(p1) == 'userdata')
+    local x, y = test.unpack_point(p1)
+    assert(x == 2.0 and y == 3.0)
+    local p2 = test.make_point(2, 3)
+    assert(p1 ~= p2 and getmetatable(p1) == getmetatable(p2))
+
+    -- Point.new from Lua.
+    local pn = test.Point.new(2, 3)
+    local pnx, pny = test.unpack_point(pn)
+    assert(pnx == 2.0 and pny == 3.0)
+
+    -- Records inside arrays.
+    for _, ps in ipairs({ test.points_literal(), test.points_assign() }) do
+      assert(#ps == 1 and type(ps[1]) == 'userdata')
+      local ax, ay = test.unpack_point(ps[1])
+      assert(ax == 2.0 and ay == 3.0)
+    end
+
+    -- Records through module variables (get and set).
+    local pv = test.pub_point
+    assert(type(pv) == 'userdata')
+    local vx, vy = test.unpack_point(pv)
+    assert(vx == 2.0 and vy == 3.0)
+    test.assign_point = test.make_point(2, 3)
+    local sx, sy = test.unpack_point(test.assign_point)
+    assert(sx == 2.0 and sy == 3.0)
+
+    -- Field access, mutation, and method calls from Lua.
+    local r1 = test.nested_var
+    local r2 = test.make_nested()
+    assert(r1.x == 2.0 and r2.x == 3.0)
+    assert(r1.y == 'foo' and r2.y == 'bar')
+    assert(r1.z.x == 2.0 and r1.z.y == 3.0)
+    assert(r2.z.x == 3.0 and r2.z.y == 2.0)
+    local ok, err = pcall(function() return r1.foo end)
+    assert(not ok and tostring(err):find('does not exist in', 1, true), tostring(err))
+
+    r1.x, r1.y, r1.z.x = 4, 'baz', 5
+    r2.x, r2.y, r2.z.x = 8, 'xyz', 10
+    assert(test.nested_x(r1) == 4.0 and test.nested_y(r1) == 'baz' and test.nested_zx(r1) == 5.0)
+    assert(test.nested_x(r2) == 8.0 and test.nested_y(r2) == 'xyz' and test.nested_zx(r2) == 10.0)
+    ok, err = pcall(function() r1.foo = 2 end)
+    assert(not ok and tostring(err):find('does not exist in', 1, true), tostring(err))
+
+    local pm = test.make_point(2, 3)
+    pm:move(2, 3)
+    assert(pm.x == 4.0 and pm.y == 6.0)
+    ok, err = pcall(function() pm.move = 2 end)
+    assert(not ok and tostring(err):find('does not exist in', 1, true), tostring(err))
+
+    -- Hidden local record fields, methods, and local static constructors.
+    local b = test.make_box()
+    assert(b.shown == 31)
+    b.shown = 42.0
+    assert(b.shown == 42 and math.type(b.shown) == 'integer')
+    assert(test.reveal_box_method(b) == 22)
+    assert(test.box_via_values() == 50)
+    ok, err = pcall(function() return b.hidden end)
+    assert(not ok and tostring(err):find('does not exist in', 1, true), tostring(err))
+    ok, err = pcall(function() b.shown = 3.5 end)
+    assert(not ok and (tostring(err):find('expected integer', 1, true) or
+                       tostring(err):find('no integer representation', 1, true)), tostring(err))
+    assert(b.shown == 42)
+    ok, err = pcall(function() b.hidden = 5 end)
+    assert(not ok and tostring(err):find('does not exist in', 1, true), tostring(err))
+    ok, err = pcall(function() return b:secret() end)
+    assert(not ok and tostring(err):find('does not exist in', 1, true), tostring(err))
+    assert(test.Box.new == nil)
+
+    local b2 = test.Box.make(7)
+    assert(test.reveal_box_sum(b2) == 77 and b2.shown == 7)
+    assert(test.box_via_local_ctor() == 83)
+    assert(test.Box.make == test.Box.make)
+    assert(test.Box.secret_ctor == nil)
+  ]])
+end
+
+function test_cross_module_functions_vars_arrays_and_records(_: test.Context)
+  test.assert(cross_top.call_base_fn() == 42)
+  test.assert(cross_top.mutate_base_var() == 5 and cross_base.a == 5)
+  test.assert(cross_top.multi_assign_base_var() == 5 and cross_base.ma == 5)
+  const ox, oy = cross_top.move_other_module_point()
+  test.assert(ox == 4.0 and oy == 6.0)
+  const rx, ry = cross_top.move_returned_point()
+  test.assert(rx == 12.0 and ry == 23.0)
+  const tx, ty = cross_top.move_transitive_point()
+  test.assert(tx == 4.0 and ty == 6.0)
+  const vx, vy = cross_top.transitive_value_roundtrip()
+  test.assert(vx == 2.0 and vy == 3.0)
+  const cx, cy = cross_top.replace_transitive_point()
+  test.assert(cx == 4.0 and cy == 6.0)
+  test.assert(cross_top.use_public_surface_with_local_members() == 41 + 34)
+
+  const chunk = lua.load([[
+    local base = require 'compiler_tests.execution.cross_base'
+    local top = require 'compiler_tests.execution.cross_top'
+    -- Dense array shared across two modules.
+    local xs = top.roundtrip_array()
+    assert(type(xs) == 'userdata' and #xs == 5)
+    assert(xs[1] == 10 and xs[2] == nil and xs[3] == 30 and xs[4] == nil and xs[5] == 50)
+    assert(base.echo_array(xs) == xs)
+    -- Records created from different loaded modules share metatable.
+    local p1 = top.make_literal_point(2, 3)
+    assert(base.px(p1) == 2.0)
+    local p2 = base.Point.new(2, 3)
+    assert(top.read_px(p2) == 2.0)
+    assert(debug.getmetatable(p1) == debug.getmetatable(p2))
+  ]], "=cross_module_test", nil)
+  chunk()
+end

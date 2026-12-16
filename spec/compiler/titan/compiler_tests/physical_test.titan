@@ -363,3 +363,35 @@ end
   -- `keep` owns one lexical root_slot overwritten twice; dead SSA temps are cleared.
   test.assert(publishes == 1 and clears >= 2)
 end
+
+function test_effect_ordered_parameter_not_rerooted(_: test.Context)
+  const source_text = [[
+local function sink(text: string, n: integer): integer
+  return #text + n
+end
+local function effect(): integer
+  return 1
+end
+function native_call(text: string): integer
+  return sink(text, effect())
+end
+]]
+  const ir = ok(physical.lower(semantic(source_text), active)).ir
+  local found = false
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    if fn.symbol.name == "native_call" then
+      found = true
+      local publishes = 0
+      for j = 1, #fn.blocks do
+        const code = fn.blocks[j]:body().instructions
+        for k = 1, #code do
+          case code[k].op when root_publish() then publishes = publishes + 1 end
+        end
+      end
+      -- Caller-rooted parameter `text` is passed directly without extra Lua stack root_publish.
+      test.assert(publishes == 0, "unexpected root_publish for already-rooted parameter")
+    end
+  end
+  test.assert(found)
+end
