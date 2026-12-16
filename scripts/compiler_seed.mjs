@@ -1,5 +1,5 @@
-// Private S1 transport. Admission comes from the runner's *previously trusted*
-// provider outputs, never from bytes in the current compiler's input list.
+// Every invocation uses a fresh private VFS. Only S1 accepts the runner's
+// previously approved provider digests. Ordinary compilers meter every read.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -31,13 +31,21 @@ export function providerManifest(bytes) {
 function frame(files, digests) {
   if (files.size > 65535 || digests.length > 65535 || digests.some(d => d.length !== 32)) throw new Error('invalid seed inventory');
   const chunks = [Buffer.from('TS1\x01'), word(digests.length), word(files.size), ...digests];
-  for (const [path, bytes] of files) chunks.push(...field(Buffer.from(path)), ...field(Buffer.from(bytes)));
-  if (chunks.reduce((n, part) => n + part.length, 0) > limit) throw new Error('seed input limit exceeded');
-  return Buffer.concat(chunks);
+  let size = 12 + digests.length * 32;
+  for (const [path, bytes] of files) {
+    const name = Buffer.from(path);
+    const data = typeof bytes === 'string' ? Buffer.from(bytes) : bytes;
+    if (!(data instanceof Uint8Array)) throw new TypeError(`expected bytes for ${path}`);
+    size += 8 + name.length + data.length;
+    if (size > limit) throw new Error('seed input limit exceeded');
+    chunks.push(...field(name), ...field(data));
+  }
+  return Buffer.concat(chunks, size);
 }
 
-function outputs(bytes) {
+function outputs(bytes, inspect) {
   const files = new Map();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
   let at = 0;
   const read = count => {
     if (count > bytes.length - at) throw new Error('truncated seed publication');
@@ -46,21 +54,39 @@ function outputs(bytes) {
     return data;
   };
   for (;;) {
-    const path = read(read(4).readUInt32LE()).toString('utf8');
+    const path = decoder.decode(read(read(4).readUInt32LE()));
     if (!path) break;
+    if (inspect) {
+      if (!/^[A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)*$/.test(path) || files.has(path)) {
+        throw new Error('invalid inspected module name');
+      }
+      files.set(path, true);
+      continue;
+    }
     if (!path.startsWith('/out/') || path.slice(5).split('/').some(name => !name || name === '.' || name === '..' || /[\\:\0]/.test(name)) || files.has(path)) {
       throw new Error('invalid seed publication name');
     }
     files.set(path, read(read(4).readUInt32LE()));
   }
   if (at !== bytes.length) throw new Error('trailing seed publication data');
-  return files;
+  return inspect ? [...files.keys()] : files;
 }
 
+// Private S0-built S1 only. Release callers must supply an external manifest
+// digest to openCompiler; no bundle JavaScript runs before verification.
 export async function openSeed(image, worker) {
-  const { default: create, compile } = await import(pathToFileURL(image));
+  return runner(await import(pathToFileURL(image)), worker, true);
+}
+
+export async function openCompiler(bundleDir, manifestPath, expectedDigest, worker) {
+  const { importSeed } = await import('./seed_integrity.mjs');
+  return runner(await importSeed(bundleDir, manifestPath, expectedDigest), worker, false);
+}
+
+async function runner({ default: create, compile }, worker, legacy) {
   const bundle = await compile();
-  return async function run({ pack, inputs, approved = [], args, sdk, query, clang, resources, systemIncludes = [] }) {
+  async function invoke({ pack, inputs, approved = [], args, sdk, query, clang, resources, systemIncludes = [] }, inspect) {
+    if (!legacy && approved.length) throw new Error('legacy approvals require the private S1 compiler');
     // Clang jobs share the host's approved header roots. The guest sees
     // authored files and a manifest, not a filesystem bridge to those roots.
     const files = new Map(inputs);
@@ -82,7 +108,7 @@ export async function openSeed(image, worker) {
     }
     const input = frame(files, approved);
     const binding = executable => bytes => execFileSync(executable, [], { input: bytes, maxBuffer: limit });
-    const bindings = { 'compiler.llvm': binding(worker), 'compiler.link': compilerLink(pack) };
+    const bindings = inspect ? {} : { 'compiler.llvm': binding(worker), 'compiler.link': compilerLink(pack) };
     if (query) bindings['compiler.clang'] = binding(query);
     let sent = false, size = 0;
     const chunks = [];
@@ -96,14 +122,24 @@ export async function openSeed(image, worker) {
       stderr(bytes) { process.stderr.write(bytes); },
     });
     try {
-      const result = await instance.run(['--target-pack', manifestRoot, '-o', '/out', ...args]);
+      const operation = inspect ? ['--check-provider'] : ['-o', '/out'];
+      const result = await instance.run(['--target-pack', manifestRoot, ...operation, ...args]);
       if (result.kind !== 'returned' || result.status !== 0) {
         const error = new Error(`seed failed (${result.kind} ${result.status}): ${Buffer.from(result.bytes).toString()}`);
         error.status = result.status;
         error.kind = result.kind;
         throw error;
       }
-      return outputs(Buffer.concat(chunks));
+      return outputs(Buffer.concat(chunks, size), inspect);
     } finally { await instance.dispose(); }
+  }
+  const run = request => invoke(request, false);
+  run.inspect = ({ pack, inputs, approved, root, supportOnly = false }) => {
+    const args = [];
+    if (root) args.push('--provider-root', root);
+    if (supportOnly) args.push('--support-only');
+    args.push('--', ...inputs.keys());
+    return invoke({ pack, inputs, approved, args }, true);
   };
+  return run;
 }

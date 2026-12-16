@@ -356,7 +356,7 @@ local function report(operation: string, names: const {string})
   for i = 1, #names do os.stderr:write(operation .. " " .. names[i] .. "\n") end
 end
 
-local function check_provider(config: Options, files: resolver.Files, spec: target.TargetSpec)
+local function check_provider(config: Options, files: resolver.Files, spec: target.TargetSpec, inspected: (function(string))?)
   local policy: objects.ProviderPolicy?
   if config.support_only then policy = objects.ProviderPolicy.support()
   elseif config.provider_root then
@@ -382,12 +382,15 @@ local function check_provider(config: Options, files: resolver.Files, spec: targ
   end
   const checked = take(objects.check_provider(carriers as const {backend.ObjectFile}, spec,
                                                metadata.reader(), Active(), policy))
-  if config.verbose then
-    for i = 1, #checked.modules do os.stderr:write("checked " .. checked.modules[i].name .. "\n") end
+  for i = 1, #checked.modules do
+    const name = checked.modules[i].name
+    if config.verbose then os.stderr:write("checked " .. name .. "\n") end
+    if inspected then inspected(name) end
   end
 end
 
-function main(args: {string}): integer
+--- Report module names only after the complete provider job succeeds.
+function run(args: {string}, inspected: (function(string))?): integer
   const config = options(args)
   const files = resolver.filesystem()
   const root = variable("TITAN_ROOT") or installation.root()
@@ -399,7 +402,7 @@ function main(args: {string}): integer
     raise Usage("requested target does not match " .. manifest)
   end
   if config.check_provider then
-    check_provider(config, files, pack.spec)
+    check_provider(config, files, pack.spec, inspected)
     return 0
   end
   const job = inputs(config, pack, root)
@@ -423,4 +426,8 @@ catch
   if error is Usage then os.stderr:write("titanc: " .. (error as Usage).message .. "\n"); return 2 end
   if not (error is Stopped) then raise end
   case error as Stopped when cancelled() then return 130 when failed() then return 1 end
+end
+
+function main(args: {string}): integer
+  return run(args)
 end

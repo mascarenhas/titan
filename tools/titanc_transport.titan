@@ -1,0 +1,92 @@
+-- One TS1 job lives in a fresh, private VFS. The ordinary runner never
+-- imports the historical metadata reader or accepts an admission list.
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+
+local const limit = 512 * 1024 * 1024
+
+local function directory(filename: string)
+  local parent = path.dirname(filename)
+  if fs.stat(parent) then return end
+  const missing = {parent}
+  parent = path.dirname(parent)
+  while not fs.stat(parent) do
+    missing[#missing + 1] = parent
+    parent = path.dirname(parent)
+  end
+  for i = #missing, 1, -1 do fs.mkdir(missing[i]) end
+end
+
+local function stage(admit: (function(const {string}))?)
+  const input = strings.writer()
+  defer input:close()
+  local size = 0
+  for bytes in os.stdin:read do
+    if #bytes > limit - size then raise "compiler input limit exceeded" end
+    input:write(bytes)
+    size = size + #bytes
+  end
+  const bytes = input:drain()
+  const magic, count, total, first = strings.unpack("<c4I4I4", bytes)
+  if magic ~= "TS1\1" or count as integer > 65535 or total as integer > 65535 then raise "invalid compiler input header" end
+  local at = first as integer
+  if admit then
+    const digests: {string} = {}
+    for i = 1, count as integer do
+      const digest, next = strings.unpack("<c32", bytes, at)
+      digests[i], at = digest as string, next as integer
+    end
+    admit(digests as const {string})
+  elseif count as integer ~= 0 then raise "legacy approvals require the private S1 compiler" end
+  for _ = 1, total as integer do
+    const raw, data, next = strings.unpack("<s4s4", bytes, at)
+    const name = raw as string
+    if path.normalize(name) ~= name or not path.is_absolute(name) or name == "/out" or
+       strings.sub(name, 1, 5) == "/out/" or fs.lstat(name) then raise "invalid compiler input name: " .. name end
+    directory(name)
+    fs.write_file(name, data as string)
+    at = next as integer
+  end
+  if at ~= #bytes + 1 then raise "trailing compiler input bytes" end
+end
+
+local function collect()
+  const pending = {"/out"}
+  local remaining = limit - 4
+  while #pending > 0 do
+    const root = pending[#pending]
+    pending[#pending] = nil
+    const files = fs.list(root)
+    for i = 1, #files do
+      const filename = path.join(root, files[i])
+      const info = fs.lstat(filename)
+      if info.kind == "directory" then pending[#pending + 1] = filename
+      elseif info.kind == "file" then
+        remaining = remaining - #filename - 8 - info.size
+        if remaining < 0 then raise "compiler output limit exceeded" end
+        const payload = fs.read_file(filename)
+        os.stdout:write(strings.pack("<s4I4", filename, #payload))
+        os.stdout:write(payload)
+      else raise "unexpected compiler output kind" end
+    end
+  end
+end
+
+local function inspected(module: string)
+  os.stdout:write(strings.pack("<s4", module))
+end
+
+--- Build results are counted path/data pairs. Inspection returns only
+-- counted module names and never creates the output directory.
+function run(args: {string}, launch: function({string}, (function(string))?): integer,
+             admit: (function(const {string}))?): integer
+  stage(admit)
+  const status = launch(args, inspected)
+  if status == 0 then
+    if fs.lstat("/out") then collect() end
+    os.stdout:write(strings.pack("<I4", 0))
+  end
+  return status
+end
