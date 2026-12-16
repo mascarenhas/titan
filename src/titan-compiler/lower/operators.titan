@@ -1,0 +1,89 @@
+-- Only the checked tree knows the written token vocabulary. TIR distinguishes
+-- float arithmetic from wrapping integer operations and never re-parses text.
+local function arithmetic(op: syntax.BinaryOp): tir.Arithmetic
+  case op
+  when div() then return tir.Arithmetic.div()
+  when idiv() then return tir.Arithmetic.idiv()
+  when mod() then return tir.Arithmetic.mod()
+  when pow() then return tir.Arithmetic.pow()
+  when bit_or() then return tir.Arithmetic.bit_or()
+  when bit_xor() then return tir.Arithmetic.bit_xor()
+  when bit_and() then return tir.Arithmetic.bit_and()
+  when shl() then return tir.Arithmetic.shl()
+  when shr() then return tir.Arithmetic.shr()
+  else raise "non-arithmetic operator in checked arithmetic" end
+end
+
+local function predicate(op: syntax.BinaryOp): tir.Predicate
+  case op
+  when eq() then return tir.Predicate.eq()
+  when ne() then return tir.Predicate.ne()
+  when lt() then return tir.Predicate.lt()
+  when le() then return tir.Predicate.le()
+  when gt() then return tir.Predicate.gt()
+  when ge() then return tir.Predicate.ge()
+  else raise "non-relational operator in checked comparison" end
+end
+
+local function unary(op: syntax.UnaryOp): tir.Unary
+  case op
+  when negate() then return tir.Unary.negate()
+  when bit_not() then return tir.Unary.bit_not()
+  when logical_not() then return tir.Unary.logical_not()
+  else raise "length requires a checked collection or string" end
+end
+
+local function Builder:truth(input: tir.Def, span: source.Span): tir.Def
+  case input.ty
+  when boolean() then return input
+  when foreign() then return self:define(tir.Op.from_foreign(input, boolean_type), boolean_type, span)
+  else return self:adjust(input, types.Conversion.test(boolean_type), span) end
+end
+
+local function known_truth(ty: types.Type): boolean?
+  case ty
+  when nil_type() then return false
+  when boolean() then return nil
+  when option() then return nil
+  when value() then return nil
+  when foreign(ct) then
+    case cmodel.normalized(ct)
+    when pointer() then return nil
+    when c_bool() then return nil
+    end
+  end
+  return true
+end
+
+-- Evaluate the left operand exactly once. All right-side work, including
+-- implicit conversions and nonlocal exits, belongs in the selected block.
+local function Builder:logical(left: checker.Expression, right: checker.Expression, is_and: boolean,
+                               short_nil: boolean, ty: types.Type, span: source.Span): tir.Def
+  const input = self:expression(left)
+  const known? = known_truth(input.ty)
+  if known ~= nil then
+    if known == is_and then return (self:expression(right)) end
+    return input
+  end
+  const flag = self:truth(input, span)
+  const parent = self.current
+  const evaluate = self:block(right.span, Incoming.path(parent))
+  const short = self:block(span, Incoming.path(parent))
+  const rhs, lhs = tir.Edge(evaluate.block, {}), tir.Edge(short.block, {})
+  parent.exit = tir.Term.branch(flag, is_and and rhs or lhs, is_and and lhs or rhs)
+  -- Expressions cannot assign lexical bindings. Use the pre-branch state
+  -- for ordinary reads and reserve one parameter for the selected result.
+  const selected = self:block(span, Incoming.path(parent))
+  const result = tir.Def(ty, nil, span)
+  selected.parameters[1] = result
+  self.current = short
+  local value = input
+  if short_nil then value = self:adjust(self:nil_value(span), types.Conversion.wrap(ty), span)
+  elseif not input.ty:same(ty) then value = self:adjust(input, types.Conversion.present(), span) end
+  self.current.exit = tir.Term.jump(tir.Edge(selected.block, {value}))
+  self.current = evaluate
+  const other = self:expression(right)
+  self.current.exit = tir.Term.jump(tir.Edge(selected.block, {other}))
+  self.current = selected
+  return result
+end

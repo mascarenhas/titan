@@ -199,7 +199,7 @@ end
 union Action
   fallthrough()
   return_saved(values: const {Home})
-  break_to(Edge)
+  break_loop()
   propagate(error: Home, trace: Home)
   unwind()
 end
@@ -218,8 +218,38 @@ end
 --- A slow Lua callback may return fewer than the declaration's fixed
 -- results. Only requested positions are projected into typed SSA values.
 function visible_results(sig: types.Signature, request: integer): integer
-  if request >= 0 and request < #sig.results then return request end
+  if request >= 0 and (request < #sig.results or sig.flex ~= nil) then return request end
   return #sig.results
+end
+
+union Arithmetic
+  add()
+  sub()
+  mul()
+  div()
+  idiv()
+  mod()
+  pow()
+  bit_or()
+  bit_xor()
+  bit_and()
+  shl()
+  shr()
+end
+
+union Predicate
+  eq()
+  ne()
+  lt()
+  le()
+  gt()
+  ge()
+end
+
+union Unary
+  negate()
+  logical_not()
+  bit_not()
 end
 
 union Op
@@ -228,6 +258,15 @@ union Op
   sub_wrap(left: Def, right: Def)
   mul_wrap(left: Def, right: Def)
   less_signed(left: Def, right: Def)
+  arithmetic(op: Arithmetic, left: Def, right: Def)
+  compare(op: Predicate, left: Def, right: Def, mode: types.Comparison)
+  unary(op: Unary, input: Def)
+  is_nil(input: Def)
+  length(owner: Def)
+  -- Integer loops use the remaining unsigned count in an i64 carrier;
+  -- floating loops have no count. The boolean controls the next body edge.
+  for_init(first: Def, last: Def, step: Def, mode: types.Step)
+  for_step(index: Def, last: Def, step: Def, remaining: Def?)
   number_text(input: Def)
   concat(parts: const {Def})
   string_length(input: Def)
@@ -256,6 +295,8 @@ union Op
   c_bytes(input: Def, count: Def?, test_only: boolean)
   field_read(owner: Def, field: types.Field)
   field_write(owner: Def, field: types.Field, input: Def)
+  alloc_array(ty: types.Type, count: integer)
+  array_init(owner: Def, index: integer, input: Def)
   array_get(owner: Def, key: Def)
   array_set(owner: Def, key: Def, input: Def)
   alloc_map(key: types.Type, item: types.Type)

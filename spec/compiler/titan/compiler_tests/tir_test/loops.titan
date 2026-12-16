@@ -1,0 +1,218 @@
+local function branch_edges(block: tir.Block): (tir.Def, tir.Block, tir.Block)
+  case block:body().terminator
+  when branch(condition, yes, no) then return condition, yes.target, no.target
+  else raise "missing conditional branch" end
+end
+
+function test_loop_carried_read_after_loop(_: test.Context)
+  const module = compile([[function f(flag:boolean, n:integer):integer
+    while flag do n=3 flag=false end
+    return n
+  end]])
+  const entry = module.functions[1].entry
+  const initial = jump(entry)
+  const header = initial.target
+  const test_value, body, done = branch_edges(header)
+  const params = header:body().parameters
+  test.assert(#params == 2 and test_value == params[1] and returned(done)[1] == params[2])
+  test.assert(initial.arguments[1] == entry:body().parameters[1] and initial.arguments[2] == entry:body().parameters[2])
+  const back = jump(jump(body).target)
+  test.assert(back.target == header and back.arguments[1] == body:body().instructions[2].outputs[1])
+  test.assert(back.arguments[2] == body:body().instructions[1].outputs[1])
+end
+
+function test_nested_loop_latch_and_live_breaks(_: test.Context)
+  const module = compile([[function nested(n:integer):integer
+    local result = 0
+    while n > 0 do
+      local i=n
+      while i > 1 do result=result+i i=i-1 end
+      n=n-1
+    end
+    return result
+  end
+  function f(flag:boolean):integer
+    local answer:integer
+    while true do if flag then answer=1 break end answer=2 break end
+    return answer
+  end
+  function never():integer while true do while true do break end end end]])
+  const fn = module.functions[1]
+  const outer = jump(fn.entry).target
+  const _, body, done = branch_edges(outer)
+  const inner = jump(body).target
+  test.assert(#outer:body().parameters == 2 and #inner:body().parameters >= 2)
+  test.assert(returned(done)[1] == outer:body().parameters[2])
+  const reachable = module.functions[2]
+  local joins = 0
+  for i = 1, #reachable.blocks do
+    const block = reachable.blocks[i]
+    case block:body().terminator
+    when ret(values) then
+      test.assert(#block:body().parameters == 1 and values[1] == block:body().parameters[1])
+      joins = joins + 1
+    end
+  end
+  test.assert(joins == 1)
+  const endless = module.functions[3]
+  for i = 1, #endless.blocks do
+    case endless.blocks[i]:body().terminator when ret() then raise "invented reachable exit from literal true loop" end
+  end
+end
+
+function test_repeat_condition_after_cleanup(_: test.Context)
+  const module = compile([[function count():integer
+    local n=0
+    repeat defer n=n+10 n=n+1 until n>10
+    return n
+  end
+  function tail() repeat defer do end local ready=true until ready end
+  function side():boolean return true end
+  function raises() repeat defer raise 1 until side() end]])
+  for i = 1, 2 do
+    const fn = module.functions[i]
+    local found = false
+    for j = 1, #fn.blocks do
+      case fn.blocks[j]:body().terminator
+      when dispatch(_, arms) then
+        for k = 1, #arms do
+          case arms[k].action
+          when fallthrough() then
+            const test_block = arms[k].target.target
+            const body = test_block:body()
+            case body.instructions[1].op
+            when load(home) then
+              test.assert(home.ty:same(i == 1 and int or bool) and not body.scope)
+              const flag = branch_edges(test_block)
+              test.assert(flag == body.instructions[#body.instructions].outputs[1])
+              found = true
+            else raise "until did not reload its binding after cleanup" end
+          end
+        end
+      end
+    end
+    test.assert(found)
+  end
+  local found_raise = false
+  const abrupt = module.functions[4]
+  for i = 1, #abrupt.blocks do
+    case abrupt.blocks[i]:body().terminator
+    when invoke(op) then case op when direct() then raise "unreachable until was evaluated" end
+    when raise_error() then found_raise = true
+    end
+  end
+  test.assert(found_raise)
+end
+
+function test_numeric_control_is_independent(_: test.Context)
+  const module = compile([[function count(n:integer):integer
+    local sum=0 for i=1,n,2 do sum=sum+i end return sum
+  end
+  function decimal():float local sum=0.0 for i=3.0,1.0,-0.25 do sum=sum+i end return sum end
+  function zero() for i=1,2,0 do break end end]])
+  for i = 1, 3 do
+    const fn = module.functions[i]
+    const init, gate = invoke(fn.entry)
+    case init
+    when for_init(_, _, step, mode) then
+      const integral = i ~= 2
+      case mode when integer() then test.assert(integral) when floating() then test.assert(not integral) end
+      const accepted, preheader = branch_edges(gate)
+      test.assert(accepted == gate:body().parameters[1] and #gate:body().parameters == (integral and 2 or 1))
+      const first = jump(preheader)
+      const header = first.target:body()
+      local increments = 0
+      for j = 1, #header.instructions do
+        const inst = header.instructions[j]
+        case inst.op
+        when for_step(index, _, advance, remaining) then
+          test.assert(index == header.parameters[1] and advance == step)
+          if integral then test.assert(remaining == header.parameters[2] and #inst.outputs == 3)
+          else test.assert(not remaining and #inst.outputs == 2) end
+          increments = increments + 1
+        end
+      end
+      test.assert(increments == (i == 3 and 0 or 1))
+    else raise "zero and dynamic steps must be checked before the body" end
+  end
+end
+
+function test_break_runs_only_intervening_cleanups(_: test.Context)
+  const module = compile([[function f(flag:boolean):integer
+    local n=0
+    while true do
+      defer n=n+1
+      defer n=n+2
+      if flag then break end
+      break
+    end
+    return n
+  end]])
+  const fn = module.functions[1]
+  test.assert(#fn.regions == 2)
+  local destinations = 0
+  for i = 1, #fn.blocks do
+    case fn.blocks[i]:body().terminator
+    when dispatch(region, arms) then
+      for j = 1, #arms do
+        case arms[j].action
+        when break_loop() then
+          destinations = destinations + 1
+          const resume = arms[j].target.target
+          if region == fn.regions[2] then
+            case resume:body().terminator
+            when leave(outer, edge) then test.assert(outer == fn.regions[1] and edge.target == outer.cleanup)
+            else raise "inner break bypassed outer cleanup" end
+          else test.assert(#returned(jump(resume).target) == 1) end
+        end
+      end
+    end
+  end
+  test.assert(destinations == 2)
+end
+
+function test_iterator_setup_nil_and_protected_close(_: test.Context)
+  const module = compile([[function step(limit:integer, control:integer):(integer?,string?) return nil,nil end
+  function close(limit:integer) end
+  function factory():(function(integer,integer):(integer?,string?),integer,integer,function(integer))
+    return step,4,0,close
+  end
+  function consume() for i,item? in factory() do if item then break end end end
+  function dynamic(it:value, close:value) for x:boolean in it,nil,nil,close do break end end]])
+  for i = 4, 5 do
+    const fn = module.functions[i]
+    local calls, closes, setup, checks, dropped = 0, 0, 0, 0, 0
+    test.assert(#fn.regions == 1 and fn.regions[1].cleanup ~= nil)
+    const region = fn.regions[1]
+    for j = 1, #fn.blocks do
+      const body = fn.blocks[j]:body()
+      for k = 1, #body.instructions do
+        case body.instructions[k].op when is_nil() then checks = checks + 1 end
+      end
+      case body.terminator
+      when invoke(op, normal, failure, abandon) then
+        case op
+        when direct(symbol) then
+          test.assert(symbol.name == "factory" and not body.scope and #normal.produced == 4)
+          setup = setup + 1
+        when indirect(_, _, _, wanted) then
+          if body.scope then
+            test.assert(body.scope == region and failure ~= nil and abandon ~= nil)
+            test.assert(wanted == (i == 4 and 2 or 1) and #normal.produced == wanted)
+            calls = calls + 1
+          else
+            test.assert(wanted == 0 and #normal.produced == 0)
+            closes = closes + 1
+          end
+        end
+      when dispatch(_, actions) then
+        for k = 1, #actions do
+          case actions[k].action when break_loop() then dropped = dropped + 1 end
+        end
+      end
+    end
+    test.assert(closes == 1 and dropped == 1)
+    test.assert(calls == (i == 4 and 2 or 1) and setup == (i == 4 and 1 or 0))
+    test.assert(checks == (i == 4 and 1 or 2))
+  end
+end

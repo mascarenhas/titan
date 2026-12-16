@@ -1,0 +1,120 @@
+function test_checked_numeric_operations_keep_token_and_precision(_: test.Context)
+  const module = compile([[function mixed(i:integer,n:float):boolean return i>=n end
+    function floor(a:integer,b:integer):integer return (a // b) % 5 end
+    function floating(a:float,b:float):float return (a+b) // b % 5.0 end
+    function bits(x:integer,n:integer):integer return ~x << n end]])
+  const mixed = module.functions[1].entry:body()
+  const comparison = mixed.instructions[1]
+  test.assert(comparison.span:text() == ">=" and #mixed.instructions == 1)
+  case comparison.op
+  when compare(operator, a, b, mode) then
+    test.assert(a == mixed.parameters[1] and b == mixed.parameters[2])
+    case operator when ge() then else raise "wrong ordering" end
+    case mode when numeric() then else raise "inexact mixed comparison" end
+  else raise "integer was rounded before comparison" end
+  local at = module.functions[2].entry
+  const tokens = {"//", "%"}
+  for i = 1, 2 do
+    case at:body().terminator
+    when invoke(op, normal, failure, abandon, span) then
+      test.assert(span:text() == tokens[i] and failure ~= nil and abandon == nil)
+      case op
+      when arithmetic(kind) then
+        case kind when idiv() then test.assert(i == 1) when mod() then test.assert(i == 2) else raise "wrong guard" end
+      else raise "missing integer arithmetic" end
+      at = normal.continuation.target
+    else raise "integer divisor escaped its guard" end
+  end
+  const floating = module.functions[3].entry
+  test.assert(#returned(floating) == 1)
+  for i = 1, #floating:body().instructions do
+    const inst = floating:body().instructions[i]
+    case inst.op when arithmetic() then test.assert(not tir.effects(inst.op).raises and inst.outputs[1].ty:same(types.Type.float())) end
+  end
+  const bits = module.functions[4].entry:body()
+  case bits.instructions[2].op
+  when arithmetic(op, input, count) then
+    case op when shl() then else raise "wrong shift" end
+    test.assert(count == bits.parameters[2] and input == bits.instructions[1].outputs[1])
+  else raise "expected unsigned shift" end
+end
+
+function test_logical_selection_does_not_evaluate_both_sides(_: test.Context)
+  const module = compile([[function side(): integer return 42 end
+    function pick(x:boolean):integer return x and side() or 7 end
+    function both(x:boolean,y:boolean):boolean return x and y end
+    function always(n:integer):integer return n or side() end
+    function viewed(x:{integer}?):integer local a=x or {} return #a end]])
+  const condition, yes, no = branch_edges(module.functions[2].entry)
+  test.assert(condition == module.functions[2].entry:body().parameters[1])
+  const normal = direct(yes, "side")
+  const join = jump(normal).target
+  test.assert(jump(no).target == join and #join:body().parameters == 1)
+  case no:body().instructions[1].op
+  when constant(value) then case value when nil_value() then else raise "falsy and produced false instead of nil" end
+  else raise "missing nil on unselected numeric branch" end
+  const binary = module.functions[3].entry
+  const flag, positive, negative = branch_edges(binary)
+  test.assert(jump(negative).arguments[1] == flag and jump(positive).arguments[1] == binary:body().parameters[2])
+  const constant_truth = module.functions[4]
+  test.assert(#constant_truth.blocks == 1 and returned(constant_truth.entry)[1] == constant_truth.entry:body().parameters[1])
+  const _, _, fallback = branch_edges(module.functions[5].entry)
+  const alloc = invoke(fallback)
+  case alloc when alloc_array(_, count) then test.assert(count == 0) else raise "missing conditional Array constructor" end
+end
+
+function test_collection_effects_and_array_order(_: test.Context)
+  const module = compile([[function a():string return 'a' end
+    function b():string return 'b' end
+    function pair():const {string} return {a(), b()} end
+    function maps(m:{integer:integer},v:value):boolean return m==v end
+    function order(m:{integer:integer}):integer return #m end
+    function ordinary(a:value,b:value):boolean return a~=b end]])
+  const make, start = invoke(module.functions[3].entry)
+  case make
+  when alloc_array(ty, count) then
+    test.assert(count == 2)
+    case ty when array(q) then case q when immutable() then else raise "const Array lost qualifier" end end
+  else raise "missing Array allocation" end
+  const first = direct(start, "a")
+  const second = direct(first, "b")
+  const ends = {first, second}
+  for i = 1, #ends do
+    const body = ends[i]:body()
+    case body.instructions[1].op
+    when array_init(owner, index, item) then
+      test.assert(index == i and owner == start:body().parameters[1] and item == body.parameters[1])
+    else raise "initializer did not consume its own call result" end
+  end
+  test.assert(returned(second)[1] == start:body().parameters[1])
+  for i = 4, 5 do
+    const op = invoke(module.functions[i].entry)
+    const effects = tir.effects(op)
+    test.assert(effects.raises and effects.suspends and effects.reenters)
+  end
+  const dynamic = module.functions[6].entry:body()
+  const op = dynamic.instructions[1].op
+  case op
+  when compare(_, _, _, mode) then
+    case mode when raw() then test.assert(not tir.effects(op).reenters) else raise "raw equality became __eq" end
+  else raise "missing dynamic comparison" end
+end
+
+function test_incompatible_operations_are_refused(_: test.Context)
+  const span = location()
+  const a = tir.Def(int, nil, span)
+  const value = tir.Def(bool, nil, span)
+  const entry = tir.Block(span)
+  const bad = tir.Op.compare(tir.Predicate.lt(), a, a, types.Comparison.bytes())
+  entry:seal(tir.Body({a}, {tir.Inst({value}, bad, span)}, tir.Term.ret({value})))
+  rejected(semantic(scalar_symbol({int}, {bool}), {entry}), "Comparison")
+  const ty = types.Type.array(types.Qualifier.immutable(), int)
+  const borrowed = tir.Def(ty, nil, span)
+  const forged = tir.Block(span)
+  forged:seal(tir.Body({borrowed, a}, {tir.Inst({}, tir.Op.array_init(borrowed, 1, a), span)}, tir.Term.ret({})))
+  rejected(semantic(scalar_symbol({ty, int}, {}), {forged}), "ArrayInitialization")
+  const wrong_step = tir.Block(span)
+  const op = tir.Op.for_step(a, a, a, a)
+  wrong_step:seal(tir.Body({a}, {tir.Inst({value}, op, span)}, tir.Term.ret({})))
+  rejected(semantic(scalar_symbol({int}, {}), {wrong_step}), "ForControl")
+end

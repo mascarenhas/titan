@@ -52,6 +52,18 @@ function effects(op: Op): abi.Effects
   when sub_wrap() then return pure
   when mul_wrap() then return pure
   when less_signed() then return pure
+  when arithmetic(op, left) then
+    case left.ty
+    when integer() then case op when idiv() then return guard when mod() then return guard end
+    end
+    return pure
+  when compare(_, _, _, mode) then
+    case mode when map() then return call else return read end
+  when unary() then return pure
+  when is_nil() then return pure
+  when length(owner) then case owner.ty when map() then return call else return read end
+  when for_init() then return guard
+  when for_step() then return pure
   when number_text() then return poll:effects()
   when concat() then return poll:effects()
   when string_length() then return read
@@ -109,6 +121,8 @@ function effects(op: Op): abi.Effects
   when c_bytes(_, _, test_only) then return test_only and read or poll:effects()
   when field_read() then return read
   when field_write() then return write
+  when alloc_array() then return construction
+  when array_init() then return write
   when array_get() then return guard
   when array_set() then return poll:effects()
   when alloc_map() then return construction

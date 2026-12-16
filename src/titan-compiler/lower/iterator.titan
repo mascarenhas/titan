@@ -1,0 +1,153 @@
+-- Keep the setup tuple outside the close region. The optional fourth
+-- component closes an established iteration, not a failed setup expression.
+local function Builder:apply(input: tir.Def, ty: types.Type, plan: types.Adjustment, span: source.Span): tir.Def
+  case plan
+  when scalar(step) then return self:adjust(input, step, span)
+  when from_foreign(target) then return self:define(tir.Op.from_foreign(input, target), ty, span)
+  else return self:define(tir.Op.adjust(input, ty, plan), ty, span) end
+end
+
+local function Builder:force(input: tir.Def, span: source.Span): tir.Def
+  case input.ty when option() then return self:adjust(input, types.Conversion.present(), span) end
+  return input
+end
+
+local record Setup
+  const iterator: tir.Def
+  const state: tir.Def?
+  const initial: tir.Def?
+  const close: tir.Def?
+end
+
+local function Builder:setup(plan: checker.IteratorPlan, span: source.Span): Setup
+  local iterator: tir.Def?, state: tir.Def?, initial: tir.Def?, close: tir.Def?
+  local position = 1
+  -- Adjust each logical position before evaluating the next source. Only
+  -- the final producer can supply multiple slots. Surplus expressions run.
+  local i = 1
+  while i <= #plan.values or position <= 4 do
+    local first: tir.Def?, run: (const {tir.Def})?
+    local at = span
+    if i <= #plan.values then
+      const expr = plan.values[i]
+      at = expr.span
+      first, run = self:expression(expr)
+    end
+    local j = 1
+    repeat
+      local item? = first
+      if j > 1 then item = run[j] end
+      if position == 1 then iterator = self:force(item, at)
+      elseif position == 2 then
+        if plan.state then
+          state = self:apply(item or self:nil_value(at), plan.signature.inputs[1], plan.state, at)
+        elseif plan.close and plan.close.argument then state = item or self:nil_value(at) end
+      elseif position == 3 and plan.initial then
+        initial = self:apply(item or self:nil_value(at), plan.signature.inputs[2], plan.initial, at)
+      elseif position == 4 and plan.close then close = item end
+      position, j = position + 1, j + 1
+    until position > 4 or i ~= #plan.values or not run or j > #run
+    i = i + 1
+  end
+  return Setup(iterator, state, initial, close)
+end
+
+local function Builder:iterator_call(callee: tir.Def, signature: types.Signature, state: tir.Def?, control: tir.Def?,
+                                      wanted: integer, span: source.Span): {tir.Def}
+  const args: {tir.Def} = {}
+  if #signature.inputs >= 1 then args[1] = state end
+  if #signature.inputs >= 2 then args[2] = control end
+  const values = args as const {tir.Def}
+  const results: {tir.Def} = {}
+  local count = tir.visible_results(signature, wanted)
+  local op = tir.Op.indirect(callee, signature, values, wanted)
+  case callee.ty
+  when foreign(ct) then
+    case cmodel.normalized(ct)
+    when pointer(base) then
+      case cmodel.normalized(base)
+      when function_type(proto) then
+        const forward = cmodel.Adapter.forward(cmodel.bridge_name(self.unit.name, self.unit.forwards + 1), nil, proto, {})
+        op = tir.Op.foreign(self.unit:forward(forward), callee, values)
+        count = #signature.results
+      end
+    end
+  end
+  for i = 1, count do
+    const ty = signature.results[i] or signature.flex:optional()
+    results[i] = tir.Def(ty, nil, span)
+  end
+  self:emit(op, results as const {tir.Def}, span)
+  return results
+end
+
+local function Builder:iterator_close(close: checker.ClosePlan, setup: Setup, span: source.Span)
+  const target = setup.close
+  local absent: Draft?
+  if close.optional then
+    const skip = self:define(tir.Op.is_nil(target), boolean_type, span)
+    absent = self:block(span, Incoming.path(self.current))
+    const enter = self:block(span, Incoming.path(self.current))
+    self.current.exit = tir.Term.branch(skip, tir.Edge(absent.block, {}), tir.Edge(enter.block, {}))
+    self.current = enter
+  end
+  local state: tir.Def?
+  if close.argument then state = self:apply(setup.state, close.signature.inputs[1], close.argument, span) end
+  self:iterator_call(target, close.signature, state, nil, 0, span)
+  if absent then self.current = self:block(span, Incoming.join({absent, self.current}, {})) end
+end
+
+local function Builder:save_slot(input: tir.Def?, span: source.Span): tir.Home?
+  if not input then return nil end
+  const home = self:home(input.ty, tir.HomeKind.recovery_field(), span)
+  self:store(home, input, span)
+  return home
+end
+
+local function Builder:iterate(plan: checker.IteratorPlan, body: checker.Block, span: source.Span)
+  const setup = self:setup(plan, span)
+  const loop = self:open_loop()
+  local boundary: Boundary?
+  local iterator, state?, initial? = setup.iterator, setup.state, setup.initial
+  if plan.close then
+    const it = self:save_slot(iterator, span)
+    const invariant?, first? = self:save_slot(state, span), self:save_slot(initial, span)
+    boundary = self:enter(body, nil, span, span)
+    iterator = self:load(it, span)
+    if invariant then state = self:load(invariant, span) end
+    if first then initial = self:load(first, span) end
+  end
+  const sig, wanted = plan.signature, #plan.bindings
+  const first = self:iterator_call(iterator, sig, state, initial, wanted, span)
+  const offered = #first
+  const rec = self:cycle(self.current, first, span)
+  const header, tuple = self.current, self.current.parameters
+  const done = self:define(tir.Op.is_nil(tuple[1]), boolean_type, span)
+  const next = self:block(body.span, Incoming.path(header))
+  const exhausted = self:block(span, Incoming.path(header))
+  header.exit = tir.Term.branch(done, tir.Edge(exhausted.block, {}), tir.Edge(next.block, {}))
+  self.current = next
+  const control = self:force(tuple[1], span)
+  for i = 1, wanted do
+    const binding = plan.bindings[i]
+    local item = control
+    if i > offered then item = self:nil_value(span) elseif i > 1 then item = tuple[i] end
+    self:bind(binding.binding, self:apply(item, binding.binding.ty, binding.adjustment, binding.binding.span))
+  end
+  self:statements(body)
+  if not self.current.exit then
+    local advance: tir.Def?
+    if plan.next_control then advance = self:apply(control, sig.inputs[2], plan.next_control, span) end
+    const update = self:iterator_call(iterator, sig, state, advance, wanted, span)
+    for i = 1, #update do rec.updates[i] = update[i] end
+    self:latch(rec, loop, span)
+  end
+  self.current = exhausted
+  if boundary then
+    self:begin_cleanup(boundary, span)
+    self:iterator_close(plan.close, setup, span)
+    self:finish_cleanup(boundary, span)
+  end
+  if not self.current.exit then loop.exits[#loop.exits + 1] = self.current end
+  self:close_loop(loop, span)
+end

@@ -173,6 +173,38 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
       if pointer then expect(pointer, function_pointer(proto)) end
       self:c_call(proto, extras, args, outputs, span)
     else raise problem(span, "AdapterDirection", "foreign call requires a forward adapter") end
+  when arithmetic(kind, a, b) then self:arithmetic(kind, a, b, outputs, span)
+  when compare(kind, a, b, mode) then self:compare(kind, a, b, mode, outputs, span)
+  when unary(kind, input) then
+    const ty = unary_type(kind)
+    operand(ty, physical_phase, input)
+    self:result(outputs, ty, span)
+  when is_nil(input) then
+    if not input.ty:accepts_nil() then raise problem(span, "Presence", "expected a nullable value") end
+    if physical_phase then ordinary_carrier(input) end
+    self:result(outputs, boolean_type, span)
+  when length(owner) then
+    if not measurable(owner.ty) then raise problem(span, "Length", "expected a counted collection") end
+    if physical_phase then ordinary_carrier(owner) end
+    self:result(outputs, integer_type, span)
+  when alloc_array(ty, count) then
+    if count < 0 then raise problem(span, "ArraySize", "negative array capacity") end
+    case ty
+    when array(q) then
+      case q when view() then raise problem(span, "ArrayQualifier", "a view cannot create a proxy") end
+    else raise problem(span, "ArrayType", "expected an array allocation") end
+    self:result(outputs, ty, span)
+  when array_init(owner, index, input) then
+    self:array_init(owner, index, input, span)
+    no_result(outputs, span)
+  when for_init(index, limit, step, mode) then
+    local integer = false
+    case mode when integer() then integer = true end
+    self:controls(index, limit, step, integer, false, outputs, span)
+  when for_step(index, limit, step, remaining) then
+    if remaining then operand(integer_type, physical_phase, remaining) end
+    self:controls(index, limit, step, remaining ~= nil, true, outputs, span)
+  when gc_poll() then no_result(outputs, span)
   when less_signed(left, right) then
     self:integer_operands(left, right)
     const output = single(outputs, span)
@@ -218,21 +250,18 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
   end
 end
 
--- map_init can only write the unexposed result of this graph's fresh
--- allocation, never a parameter supplied by the caller.
-local function Graph:fresh_map(owner: tir.Def): boolean
+-- A raw initialization must use the normal result of this allocation,
+-- not an incoming parameter, alias or arbitrary block argument.
+local function Graph:allocation(owner: tir.Def): tir.Op?
   const site? = self.sites[owner]
-  if not site or site.position ~= 0 or #site.node.incoming ~= 1 then return false end
+  if not site or site.position ~= 0 or #site.node.incoming ~= 1 then return nil end
   const arc = site.node.incoming[1]
   case arc.origin.body.terminator
   when invoke(op, normal) then
-    case op
-    when alloc_map() then
-      return arc.exit == normal and #normal.produced == 1 and site.node.body.parameters[1] == owner and
-             arc.edge.arguments[1] == normal.produced[1]
-    end
+    if arc.exit == normal and #normal.produced == 1 and site.node.body.parameters[1] == owner and
+       arc.edge.arguments[1] == normal.produced[1] then return op end
   end
-  return false
+  return nil
 end
 
 local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: source.Span)
@@ -260,14 +289,15 @@ local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: sou
     if count then expect(count, integer_type) end
     self:result(outputs, test_only and boolean_type or string_type, span)
   when indirect(callee, sig, args, request) then
-    expect(callee, types.Type.callable(sig))
+    if not callee.ty:same(value_type) then expect(callee, types.Type.callable(sig)) end
     -- Lua 5.5.1: LUA_MULTRET in lua.h, MAXRESULTS in lstate.h.
     if request < -1 or request > 250 then raise problem(span, "ResultDemand", "Lua result request is out of range") end
     arguments(args, sig.inputs, span)
     if #outputs ~= tir.visible_results(sig, request) then
       raise problem(span, "ResultDemand", "indirect call projects results outside its visible demand")
     end
-    for i = 1, #outputs do expect(outputs[i], sig.results[i]) end
+    if #outputs - #sig.results > 200 then raise problem(span, "ResultDemand", "too many flexible results") end
+    for i = 1, #outputs do expect(outputs[i], sig.results[i] or sig.flex:optional()) end
   when number_text(input) then
     if not input.ty:same(integer_type) and not input.ty:same(float_type) then
       raise problem(span, "NumberText", "numeric string conversion requires integer or float")
@@ -310,7 +340,10 @@ local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: sou
     end
     self:result(outputs, types.Type.map(key, item), span)
   when map_init(owner, key, input) then
-    if not self:fresh_map(owner) then raise problem(span, "MapInitialization", "raw insertion requires a fresh Map") end
+    const init? = self:allocation(owner)
+    local fresh = false
+    if init then case init when alloc_map() then fresh = true end end
+    if not fresh then raise problem(span, "MapInitialization", "raw insertion requires a fresh Map") end
     case owner.ty
     when map(k, item) then expect(key, k); expect(input, item)
     else raise problem(span, "IndexType", "raw insertion requires a Map")
@@ -380,6 +413,8 @@ local function Graph:physical_op(op: tir.Op, outputs: const {tir.Def}, span: sou
     case owner.ty
     when nominal(id) then case id.kind when interface_type() then return end end
     self.module:storage(owner, field, span)
+  when array_get() then self:managed(op, outputs, span)
+  when array_set() then self:managed(op, outputs, span)
   when alloc_map() then self:managed(op, outputs, span)
   when map_init() then self:managed(op, outputs, span)
   when map_get() then self:managed(op, outputs, span)
@@ -428,7 +463,6 @@ local function Graph:physical_op(op: tir.Op, outputs: const {tir.Def}, span: sou
   when root_clear(slot) then self:home(slot, true); no_result(outputs, span)
   when stack_save() then carrier(single(outputs, span), offset_rep)
   when stack_rebase(offset) then carrier(offset, offset_rep); carrier(single(outputs, span), address_rep)
-  when gc_poll() then no_result(outputs, span)
   when barrier(owner) then carrier(owner, collectable_rep); no_result(outputs, span)
   else raise problem(span, "SemanticOperation", "unlowered operation in physical TIR")
   end

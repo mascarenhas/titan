@@ -17,6 +17,7 @@ local record Boundary
   const live: {tir.Home}
   const seen: {tir.Home: boolean}
   returning: tir.Action?
+  breaking: tir.Action?
 end
 
 local function Builder:home(ty: types.Type, kind: tir.HomeKind, span: source.Span): tir.Home
@@ -59,6 +60,21 @@ local function Builder:storage_in(block: checker.Block, pending: {checker.Block}
         end
       end
       if otherwise and self:storage_in(otherwise, pending) then crosses = true end
+    when assign(places) then
+      for j = 1, #places do
+        case places[j] when binding(binding) then self.assigned[binding] = true end
+      end
+    when while_loop(_, body) then if self:storage_in(body, pending) then crosses = true end
+    when repeat_loop(body) then
+      if self:storage_in(body, pending) then crosses = true; self:repeat_tail(body) end
+    when numeric_for(index, _, _, _, body) then
+      if self:storage_in(body, pending) then self:carry(index); crosses = true end
+    when iterate(plan, body) then
+      if self:storage_in(body, pending) then
+        for j = 1, #plan.bindings do self:carry(plan.bindings[j].binding) end
+        crosses = true
+      end
+      if plan.close then crosses = true end
     when bind(bindings) then
       for j = 1, #bindings do
         const binding = bindings[j]
@@ -157,7 +173,7 @@ local function Builder:return_values(values: const {tir.Def}, span: source.Span)
   boundary:save(current, boundary.returning, span)
 end
 
-local function Builder:enter(body: checker.Block, handler: checker.Handler?, cleanup: checker.Block?, span: source.Span): Boundary
+local function Builder:enter(body: checker.Block, handler: checker.Handler?, cleanup: source.Span?, span: source.Span): Boundary
   const parent = self.current
   const outer? = self.scope
   const failure = self:block(handler and handler.body.span or span, Incoming.entry())
@@ -168,14 +184,14 @@ local function Builder:enter(body: checker.Block, handler: checker.Handler?, cle
   self:store(saved.payload, arg, span); self:store(saved.trace, trace, span)
   local start: Draft?, unwind: Draft?
   if cleanup then
-    start = self:block(cleanup.span, Incoming.entry())
+    start = self:block(cleanup, Incoming.entry())
     unwind = self:block(span, Incoming.entry())
   end
   const live: {tir.Home} = {}
   const region = tir.Region(parent.scope, handler and failure.block, start and start.block, nil)
   self.regions[#self.regions + 1] = region
   const abandon = unwind and tir.Edge(unwind.block, {}) or self:abandon_exit(span)
-  const boundary = Boundary(region, outer, failure, abandon, start, saved, {}, live, {}, nil)
+  const boundary = Boundary(region, outer, failure, abandon, start, saved, {}, live, {}, nil, nil)
   if unwind then
     boundary:save(failure, boundary:action(tir.Action.propagate(saved.payload, saved.trace)), span)
     boundary:save(unwind, boundary:action(tir.Action.unwind()), span)
@@ -212,16 +228,14 @@ local function Builder:guard(body: checker.Block, handler: checker.Handler, span
   end
 end
 
-local function Builder:cleanup(boundary: Boundary, cleanup: checker.Block)
-  const span = cleanup.span
+local function Builder:begin_cleanup(boundary: Boundary, span: source.Span)
   if not self.current.exit then boundary:save(self.current, boundary:action(tir.Action.fallthrough()), span) end
   boundary.region:seal_homes(boundary.live as const {tir.Home})
   self.scope = boundary.outer
   self.current = boundary.cleanup
-  const old? = self.caught
-  self.caught = nil
-  self:statements(cleanup)
-  self.caught = old
+end
+
+local function Builder:finish_cleanup(boundary: Boundary, span: source.Span)
   -- A replacing raise may leave no normal dispatch path at all.
   if self.current.exit or self.stopped then return end
   const dispatch = self.current
@@ -242,9 +256,18 @@ local function Builder:cleanup(boundary: Boundary, cleanup: checker.Block)
       const values: {tir.Def} = {}
       for j = 1, #homes do values[j] = self:load(homes[j], span) end
       self:return_values(values as const {tir.Def}, span)
-    when break_to(edge) then arm.exit = tir.Term.jump(edge)
+    when break_loop() then self:break_loop(span)
     end
   end
   dispatch.exit = tir.Term.dispatch(boundary.region, arms as const {tir.Resume})
   self.current = continuation or dispatch
+end
+
+local function Builder:cleanup(boundary: Boundary, cleanup: checker.Block)
+  self:begin_cleanup(boundary, cleanup.span)
+  const old? = self.caught
+  self.caught = nil
+  self:statements(cleanup)
+  self.caught = old
+  self:finish_cleanup(boundary, cleanup.span)
 end

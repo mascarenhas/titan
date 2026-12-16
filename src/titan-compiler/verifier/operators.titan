@@ -1,0 +1,124 @@
+local function number(ty: types.Type): boolean
+  return ty:same(integer_type) or ty:same(float_type)
+end
+
+local function operand(ty: types.Type, physical: boolean, def: tir.Def)
+  expect(def, ty)
+  if physical then ordinary_carrier(def) end
+end
+
+local function Graph:arithmetic(op: tir.Arithmetic, a: tir.Def, b: tir.Def, out: const {tir.Def}, span: source.Span)
+  local ty = float_type
+  case op
+  when bit_or() then ty = integer_type
+  when bit_xor() then ty = integer_type
+  when bit_and() then ty = integer_type
+  when shl() then ty = integer_type
+  when shr() then ty = integer_type
+  when idiv() then if a.ty:same(integer_type) then ty = integer_type end
+  when mod() then if a.ty:same(integer_type) then ty = integer_type end
+  end
+  operand(ty, self.module.physical, a)
+  operand(ty, self.module.physical, b)
+  self:result(out, ty, span)
+end
+
+local function equality(op: tir.Predicate): boolean
+  case op when eq() then return true when ne() then return true else return false end
+end
+
+local function is_map(ty: types.Type): boolean
+  case ty when map() then return true else return false end
+end
+
+local function c_numeric(ty: types.Type): boolean
+  case ty when foreign(ct) then return numeric(ct) else return false end
+end
+
+local function valid_comparison(op: tir.Predicate, mode: types.Comparison, a: types.Type, b: types.Type): boolean
+  const x, y = a:required(), b:required()
+  if not equality(op) and (a ~= x or b ~= y) then return false end
+  case mode
+  when numeric() then return number(x) and number(y)
+  when bytes() then return x:same(string_type) and y:same(string_type)
+  when foreign() then
+    if (c_numeric(x) and (c_numeric(y) or number(y))) or (number(x) and c_numeric(y)) then return true end
+    case x when foreign() then return equality(op) and x:same(y) end
+    return false
+  end
+  if not equality(op) then return false end
+  case mode
+  when map() then
+    return (is_map(x) and (is_map(y) or y:same(value_type))) or (is_map(y) and x:same(value_type))
+  when raw() then
+    if x:same(nil_type) or y:same(nil_type) then return true end
+    return not is_map(x) and not is_map(y) and (x:same(y) or x:same(value_type) or y:same(value_type))
+  when identity() then
+    case x
+    when nominal(id) then case y when nominal(other) then return id:same(other) end
+    when array() then case y when array() then return true end
+    when callable() then case y when callable() then return true end
+    end
+  end
+  return false
+end
+
+local function Graph:compare(op: tir.Predicate, a: tir.Def, b: tir.Def, mode: types.Comparison,
+                             out: const {tir.Def}, span: source.Span)
+  if not valid_comparison(op, mode, a.ty, b.ty) then
+    raise problem(span, "Comparison", "comparison policy does not match operand representations")
+  end
+  if self.module.physical then ordinary_carrier(a); ordinary_carrier(b) end
+  self:result(out, boolean_type, span)
+end
+
+local function unary_type(op: tir.Unary): types.Type
+  case op
+  when bit_not() then return integer_type
+  when logical_not() then return boolean_type
+  when negate() then return float_type
+  end
+end
+
+local function measurable(ty: types.Type): boolean
+  case ty
+  when array() then return true
+  when map(key) then return key:same(integer_type)
+  when foreign(ct) then case cmodel.normalized(ct) when array(_, size) then return size ~= nil end
+  when owned(ct) then case cmodel.normalized(ct) when array() then return true end
+  end
+  return false
+end
+
+local function Graph:array_init(owner: tir.Def, index: integer, value: tir.Def, span: source.Span)
+  const origin? = self:allocation(owner)
+  if origin then
+    case origin
+    when alloc_array(ty, count) then
+      if index >= 1 and index <= count then
+        case ty
+        when array(_, item) then
+          operand(item, self.module.physical, value)
+          if self.module.physical then ordinary_carrier(owner) end
+          return
+        end
+      end
+    end
+  end
+  raise problem(span, "ArrayInitialization", "initializer must write an in-range slot of a fresh Array")
+end
+
+-- Keep the unsigned remaining count distinct from the visible iteration
+-- value. A float recurrence uses a fresh directional limit comparison.
+local function Graph:controls(a: tir.Def, limit: tir.Def, step: tir.Def, integer: boolean,
+                              advance: boolean, out: const {tir.Def}, span: source.Span)
+  const ty = integer and integer_type or float_type
+  operand(ty, self.module.physical, a)
+  operand(ty, self.module.physical, limit)
+  operand(ty, self.module.physical, step)
+  const count = (advance and 2 or 1) + (integer and 1 or 0)
+  if #out ~= count then raise problem(span, "ForControl", "incorrect numeric loop control tuple") end
+  operand(boolean_type, self.module.physical, out[1])
+  if advance then operand(ty, self.module.physical, out[2]) end
+  if integer then operand(integer_type, self.module.physical, out[count]) end
+end

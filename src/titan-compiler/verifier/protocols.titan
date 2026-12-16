@@ -102,8 +102,7 @@ end
 local function Graph:action(action: tir.Action, span: source.Span)
   case action
   when fallthrough() then
-  when break_to(edge) then
-    if not self.nodes[edge.target] then raise problem(span, "ForeignBlock", "unknown break target") end
+  when break_loop() then
   when return_saved(values) then
     const fn = self.fn.symbol
     const results = self.module.physical and fn.erased.results or fn.declared.results

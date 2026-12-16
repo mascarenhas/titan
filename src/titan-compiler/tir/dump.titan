@@ -73,6 +73,40 @@ local function Printer:operation(op: Op): string
   when sub_wrap() then return "sub.wrap"
   when mul_wrap() then return "mul.wrap"
   when less_signed() then return "lt.signed"
+  when arithmetic(operator) then
+    case operator
+    when add() then return "add.float"
+    when sub() then return "sub.float"
+    when mul() then return "mul.float"
+    when div() then return "div.float"
+    when idiv() then return "div.floor"
+    when mod() then return "mod"
+    when pow() then return "pow"
+    when bit_or() then return "bit.or"
+    when bit_and() then return "bit.and"
+    when bit_xor() then return "bit.xor"
+    when shl() then return "shl"
+    when shr() then return "shr"
+    end
+  when compare(operator) then
+    case operator
+    when eq() then return "eq"
+    when ne() then return "ne"
+    when lt() then return "lt"
+    when le() then return "le"
+    when gt() then return "gt"
+    when ge() then return "ge"
+    end
+  when unary(operator) then
+    case operator
+    when negate() then return "negate.float"
+    when logical_not() then return "not"
+    when bit_not() then return "bit.not"
+    end
+  when is_nil() then return "is.nil"
+  when length() then return "length"
+  when for_init() then return "for.init"
+  when for_step() then return "for.step"
   when number_text() then return "number.text"
   when concat() then return "string.concat"
   when string_length() then return "string.length"
@@ -90,6 +124,8 @@ local function Printer:operation(op: Op): string
   when alloc_record(owner) then return "record.alloc " .. owner.module .. "." .. owner.name
   when field_read(_, field) then return "field.read " .. field.name
   when field_write(_, field) then return "field.write " .. field.name
+  when alloc_array(ty, n) then return "array.alloc " .. ty:display() .. " " .. n
+  when array_init(_, index) then return "array.init " .. index
   when array_get() then return "array.get"
   when array_set() then return "array.set"
   when alloc_map() then return "map.alloc"
@@ -144,7 +180,7 @@ local function action_name(action: Action): string
   when return_saved() then return "return"
   when propagate() then return "error"
   when unwind() then return "unwind"
-  when break_to() then return "break"
+  when break_loop() then return "break"
   end
 end
 

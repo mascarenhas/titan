@@ -11,6 +11,15 @@ function Op:each_input(visit: function(Def))
   when sub_wrap(a, b) then visit(a); visit(b)
   when mul_wrap(a, b) then visit(a); visit(b)
   when less_signed(a, b) then visit(a); visit(b)
+  when arithmetic(_, a, b) then visit(a); visit(b)
+  when compare(_, a, b) then visit(a); visit(b)
+  when unary(_, input) then visit(input)
+  when is_nil(input) then visit(input)
+  when length(owner) then visit(owner)
+  when for_init(first, last, step) then visit(first); visit(last); visit(step)
+  when for_step(index, last, step, remaining) then
+    visit(index); visit(last); visit(step)
+    if remaining then visit(remaining) end
   when number_text(input) then visit(input)
   when concat(parts) then visit_all(parts, visit)
   when string_length(input) then visit(input)
@@ -43,6 +52,8 @@ function Op:each_input(visit: function(Def))
   when c_bytes(input, count) then visit(input); if count then visit(count) end
   when field_read(owner) then visit(owner)
   when field_write(owner, _, input) then visit(owner); visit(input)
+  when alloc_array() then
+  when array_init(owner, _, input) then visit(owner); visit(input)
   when array_get(owner, key) then visit(owner); visit(key)
   when array_set(owner, key, input) then visit(owner); visit(key); visit(input)
   when alloc_map() then
@@ -55,10 +66,7 @@ function Op:each_input(visit: function(Def))
   when pin_begin(_, input) then visit(input)
   when pin_end() then
   when protect() then
-  when save_exit(_, action) then
-    case action
-    when break_to(edge) then visit_all(edge.arguments, visit)
-    end
+  when save_exit() then
   when resume_exit() then
   when close_protected() then
   when module_ref() then

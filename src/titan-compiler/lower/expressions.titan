@@ -94,7 +94,7 @@ local function Builder:call(plan: checker.CallPlan, span: source.Span): const {t
   const fixed = plan.results.fixed
   local count = #fixed
   case op when indirect(_, sig, _, request) then count = tir.visible_results(sig, request) end
-  for i = 1, count do results[i] = tir.Def(fixed[i], nil, span) end
+  for i = 1, count do results[i] = tir.Def(fixed[i] or plan.results.tail:optional(), nil, span) end
   const outputs = results as const {tir.Def}
   self:emit(op, outputs, span)
   return outputs
@@ -104,6 +104,7 @@ end
 -- conversion wraps the first result of an ungrouped final call.
 local function Builder:expression(expr: checker.Expression): (tir.Def?, (const {tir.Def})?)
   const ty, span = expr.ty, expr.span
+  const token = expr.operator_span or span
   case expr.kind
   when constant(item) then
     case ty when foreign() then return self:define(tir.Op.c_constant(item), ty, span), nil end
@@ -111,13 +112,34 @@ local function Builder:expression(expr: checker.Expression): (tir.Def?, (const {
   when read(place) then return self:read(place, ty, span), nil
   when add(left, right) then
     const a, b = self:expression(left), (self:expression(right))
-    return self:define(tir.Op.add_wrap(a, b), ty, span), nil
+    if ty:same(float_type) then return self:define(tir.Op.arithmetic(tir.Arithmetic.add(), a, b), ty, token), nil end
+    return self:define(tir.Op.add_wrap(a, b), ty, token), nil
   when sub(left, right) then
     const a, b = self:expression(left), (self:expression(right))
-    return self:define(tir.Op.sub_wrap(a, b), ty, span), nil
+    if ty:same(float_type) then return self:define(tir.Op.arithmetic(tir.Arithmetic.sub(), a, b), ty, token), nil end
+    return self:define(tir.Op.sub_wrap(a, b), ty, token), nil
   when mul(left, right) then
     const a, b = self:expression(left), (self:expression(right))
-    return self:define(tir.Op.mul_wrap(a, b), ty, span), nil
+    if ty:same(float_type) then return self:define(tir.Op.arithmetic(tir.Arithmetic.mul(), a, b), ty, token), nil end
+    return self:define(tir.Op.mul_wrap(a, b), ty, token), nil
+  when binary(operator, left, right) then
+    const a, b = self:expression(left), (self:expression(right))
+    return self:define(tir.Op.arithmetic(arithmetic(operator), a, b), ty, token), nil
+  when compare(operator, left, right, mode) then
+    const a, b = self:expression(left), (self:expression(right))
+    return self:define(tir.Op.compare(predicate(operator), a, b, mode), ty, token), nil
+  when unary(operator, input) then
+    return self:define(tir.Op.unary(unary(operator), (self:expression(input))), ty, token), nil
+  when logical(left, right, is_and, short_nil) then
+    return self:logical(left, right, is_and, short_nil, ty, token), nil
+  when length(input) then return self:define(tir.Op.length((self:expression(input))), ty, token), nil
+  when array(items) then
+    const array = self:define(tir.Op.alloc_array(ty, #items), ty, token)
+    for i = 1, #items do
+      const input = self:expression(items[i])
+      self:emit(tir.Op.array_init(array, i, input), {}, items[i].span)
+    end
+    return array, nil
   when adjust(inner, plan) then
     const input, run? = self:expression(inner)
     return self:define(tir.Op.adjust(input, ty, plan), ty, span), run
@@ -150,9 +172,9 @@ local function Builder:expression(expr: checker.Expression): (tir.Def?, (const {
     return self:define(tir.Op.c_literal(layout, items as const {tir.CInit}), ty, span), nil
   when less(left, right) then
     const a, b = self:expression(left), (self:expression(right))
-    return self:define(tir.Op.less_signed(a, b), ty, span), nil
+    return self:define(tir.Op.less_signed(a, b), ty, token), nil
   when number_text(input) then return self:define(tir.Op.number_text((self:expression(input))), ty, span), nil
-  when string_length(input) then return self:define(tir.Op.string_length((self:expression(input))), ty, span), nil
+  when string_length(input) then return self:define(tir.Op.string_length((self:expression(input))), ty, token), nil
   when concat(parts) then
     const strings = self:values(parts, #parts)
     return self:define(tir.Op.concat(strings), ty, span), nil
