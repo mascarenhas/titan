@@ -3062,6 +3062,49 @@ target.
 
 ## Source-map extensions, eager loader, and stack survey
 
+### Portable LLVM trace assets
+
+`titan-compiler.browsertrace.build(wasm, image_key, cancel, wasm_name?)`
+consumes the optimized Wasm image and the same 32-byte binary key used
+by the launcher. It returns `Assets(wasm, map, trace_gzip, capabilities)`.
+The optional name is a basename, not a staging path. When supplied, it
+sets the source map's `file` and the relative `sourceMappingURL` in the
+image. The sources themselves come from DWARF file entries, not the
+deployment directory.
+
+The compiler parses final code ranges, function imports and names from
+the image. It removes `.debug_*` and prior map URLs, accounting for any
+removed sections before `CODE`. A bounded DWARF v4 line program emits
+both the developer map and the compact table. It drops tombstones,
+backwards sequences, and ambiguous overlapping `--wrap` sequences; an
+unambiguous owner ends exactly at its own function's end. Line zero and
+end-of-sequence stop attribution. The table joins coincident PCs before
+interning basenames: only the last segment at a PC can affect a row.
+
+For offline optimization, `prepare_trace(wasm, cancel, wasm_name?)`
+returns the stripped image, an unextended standard map, and the
+pre-optimization capabilities. Pass that pair through Binaryen with
+`-ism`, `-osm` and `-osu`. Then `build_trace(wasm, map, image_key, cancel,
+wasm_name?)` binds the rewritten map to the **final** image. A source
+map cannot supply function ranges or bypass the body-size guard. This
+path rejects remaining DWARF and keeps the supplied stripped bytes
+unchanged. Both paths derive storage (`none`, `vfs`, `sql`), virtual
+process and thread capabilities from actual final function imports.
+The build uses those flags to select the SDK JavaScript and sidecars.
+
+The compressed asset is one deterministic gzip member. Its fixed-Huffman
+DEFLATE stream uses a 32 KiB history and bounded search; the header has
+zero modification time and OS byte `0xff`. Both native and browser
+compiler hosts write the same bytes without a host compressor. The
+older Lua compiler uses Node zlib for this step; both producers supply
+the same [uncompressed table format](#the-trace-table).
+
+`scripts/check_browsertrace.mjs` compares the native and Wasm compiler
+outputs on real optimized LLVM programs. It checks the stripped Wasm,
+map locations and inflated `TTRC` against the independent Lua writer,
+then runs the strict loader and bounded symbolizer on Node and Chromium.
+The separate pre-mapped path uses Binaryen to rewrite the actual map.
+
 ### Source-map extensions and image identity
 
 Before compiling the per-link synthetic entrypoint,

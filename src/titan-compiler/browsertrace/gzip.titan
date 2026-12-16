@@ -1,0 +1,135 @@
+-- A portable, deterministic gzip member: one fixed-Huffman DEFLATE block,
+-- 32 KiB history and a bounded longest-match search. Offsets are zero-based;
+-- -1 terminates chains, so byte zero can be a match too.
+local record Bits
+  const out: Buffer
+  bits: integer
+  count: integer
+end
+
+local function Bits:put(value: integer, width: integer)
+  self.bits = self.bits | (value << self.count)
+  self.count = self.count + width
+  while self.count >= 8 do
+    self.out:put(self.bits & 255)
+    self.bits = self.bits >> 8
+    self.count = self.count - 8
+  end
+end
+
+local function reversed(code: integer, width: integer): integer
+  local bits = 0
+  for _ = 1, width do
+    bits = (bits << 1) | (code & 1)
+    code = code >> 1
+  end
+  return bits
+end
+
+local const fixed_codes: {integer} = {}
+local const crc: {integer} = {}
+
+local function codes()
+  for i = 0, 287 do
+    local code, width = i + 48, 8
+    if i >= 280 then code = i - 88
+    elseif i >= 256 then code, width = i - 256, 7
+    elseif i >= 144 then code, width = i + 256, 9 end
+    fixed_codes[i + 1] = (reversed(code, width) << 4) | width
+  end
+end
+
+local function Bits:symbol(symbol: integer)
+  const entry = fixed_codes[symbol + 1]
+  self:put(entry >> 4, entry & 15)
+end
+
+local const lengths: const {integer} = {
+  3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258,
+}
+local const distances: const {integer} = {
+  1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,
+  8193,12289,16385,24577,
+}
+
+local function interval(values: const {integer}, n: integer): integer
+  local lo, hi = 1, #values + 1
+  while lo + 1 < hi do
+    const mid = (lo + hi) // 2
+    if values[mid] > n then hi = mid else lo = mid end
+  end
+  return lo
+end
+
+local function Bits:copy(length: integer, distance: integer)
+  const l = interval(lengths, length)
+  self:symbol(256 + l)
+  if l > 8 and l < 29 then self:put(length - lengths[l], (l - 5) // 4) end
+  const d = interval(distances, distance)
+  self:put(reversed(d - 1, 5), 5)
+  if d > 4 then self:put(distance - distances[d], (d - 3) // 2) end
+end
+
+local function checksums()
+  for i = 0, 255 do
+    local n = i
+    for _ = 1, 8 do
+      if (n & 1) == 1 then n = (n >> 1) ~ 0xedb88320 else n = n >> 1 end
+    end
+    crc[i + 1] = n
+  end
+end
+
+local function bucket(raw: foreign const *unsigned char, pos: integer): integer
+  return ((((raw[pos] as integer) << 10) ~ ((raw[pos + 1] as integer) << 5) ~
+           (raw[pos + 2] as integer)) & 32767) + 1
+end
+
+local function gzip(bytes: string, cancel: diagnostic.Cancel): string
+  const output = buffer()
+  defer output:close()
+  const stream = Bits(output, 0, 0)
+  stream:put(3, 3) -- BFINAL = 1, BTYPE = 01
+  const heads, previous = {} as {integer}, {} as {integer}
+  for i = 1, 32768 do heads[i] = -1 end
+  const raw = bytes as foreign const *unsigned char
+  local checksum, pos, next_check = u32, 0, 0
+  while pos < #bytes do
+    if pos >= next_check then checkpoint(cancel); next_check = pos + 16384 end
+    local best, distance = 2, 0
+    local remaining = #bytes - pos
+    if remaining > 258 then remaining = 258 end
+    if remaining >= 3 then
+      local candidate = heads[bucket(raw, pos)]
+      for _ = 1, 24 do
+        if candidate < 0 or pos - candidate > 32768 then break end
+        if raw[candidate + best] == raw[pos + best] then
+          local length = 0
+          while length < remaining and raw[candidate + length] == raw[pos + length] do length = length + 1 end
+          if length > best then
+            best, distance = length, pos - candidate
+            if best == remaining then break end
+          end
+        end
+        candidate = previous[(candidate & 32767) + 1]
+      end
+    end
+    if best < 3 then
+      best = 1
+      stream:symbol(raw[pos] as integer)
+    else stream:copy(best, distance) end
+    for i = pos, pos + best - 1 do
+      const byte = raw[i] as integer
+      checksum = crc[((checksum ~ byte) & 255) + 1] ~ (checksum >> 8)
+      if #bytes - i >= 3 then
+        const key = bucket(raw, i)
+        previous[(i & 32767) + 1] = heads[key]
+        heads[key] = i
+      end
+    end
+    pos = pos + best
+  end
+  stream:symbol(256)
+  if stream.count > 0 then output:put(stream.bits) end
+  return "\31\139\8\0\0\0\0\0\0\255" .. output:drain() .. strings.pack("<I4I4", checksum ~ u32, #bytes)
+end

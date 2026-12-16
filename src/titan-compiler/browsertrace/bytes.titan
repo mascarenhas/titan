@@ -1,0 +1,134 @@
+-- File offsets in both Wasm and DWARF are zero-based. Each child cursor has
+-- the original byte holder and a checked half-open extent.
+local record Cursor
+  const bytes: string
+  pos: integer
+  const limit: integer
+end
+
+local function Cursor:step(n: integer): integer
+  if n < 0 or n > self.limit - self.pos then refuse("truncated binary input") end
+  const start = self.pos
+  self.pos = start + n
+  return start
+end
+
+local function Cursor:take(n: integer): Cursor
+  const start = self:step(n)
+  return Cursor(self.bytes, start, self.pos)
+end
+
+local function Cursor:byte(): integer
+  const position = self:step(1)
+  const raw = self.bytes as foreign const *unsigned char
+  return raw[position] as integer
+end
+
+local function Cursor:fixed(size: integer): integer
+  const start = self:step(size)
+  const raw = self.bytes as foreign const *unsigned char
+  local result = 0
+  for i = 0, size - 1 do result = result | ((raw[start + i] as integer) << (i * 8)) end
+  return result
+end
+
+local function Cursor:word(): integer
+  local result = 0
+  for shift = 0, 28, 7 do
+    const byte = self:byte()
+    if shift == 28 and byte > 15 then refuse("Wasm unsigned LEB overflow") end
+    result = result | ((byte & 127) << shift)
+    if byte < 128 then return result end
+  end
+  raise Problem.invalid("Wasm unsigned LEB too long")
+end
+
+local function Cursor:leb(signed: boolean): integer
+  local result = 0
+  for shift = 0, 63, 7 do
+    const b = self:byte()
+    if shift == 63 and b ~= 0 and (not signed or b ~= 127) then refuse("DWARF LEB overflow") end
+    local payload = b & 127
+    if b < 128 and signed and payload >= 64 then payload = payload - 128 end
+    result = result | (payload << shift)
+    if b < 128 then return result end
+  end
+  raise Problem.invalid("DWARF LEB too long")
+end
+
+local function Cursor:name(): string
+  const n = self:word()
+  const offset = self:step(n)
+  return strings.sub(self.bytes, offset + 1, self.pos)
+end
+
+local function Cursor:c_string(): string
+  const start = self.pos
+  const data = self.bytes as foreign const *unsigned char
+  for i = start, self.limit - 1 do
+    if data[i] == 0 then
+      self.pos = i + 1
+      return strings.sub(self.bytes, start + 1, i)
+    end
+  end
+  raise Problem.invalid("unterminated DWARF string")
+end
+
+local function Cursor:finish()
+  if self.pos ~= self.limit then refuse("trailing bytes in Wasm section") end
+end
+
+local function uleb(n: integer): string
+  local result = ""
+  while n >= 128 do result = result .. strings.char((n & 127) | 128); n = n >> 7 end
+  return result .. strings.char(n)
+end
+
+-- Bound the number of intermediate strings in large line tables. Every byte
+-- is written before publication, and the last short slab is sliced exactly.
+local const slab_size = 16384
+local record Buffer
+  const slab: owned unsigned char[]
+  const output: strings.StringWriter
+  used: integer
+  size: integer
+end
+
+local function buffer(): Buffer
+  return Buffer(foreign unsigned char.new_array(slab_size), strings.writer(), 0, 0)
+end
+
+local function Buffer:close()
+  self.output:close()
+end
+
+local function Buffer:put(octet: integer)
+  self.slab[self.used] = octet
+  self.used = self.used + 1
+  self.size = self.size + 1
+  if self.used == slab_size then
+    if self.size > max_image then refuse("trace output exceeds the image byte limit") end
+    self.output:write(self.slab as string)
+    self.used = 0
+  end
+end
+
+local function Buffer:word(n: integer)
+  self:put(n & 255)
+  self:put((n >> 8) & 255)
+  self:put((n >> 16) & 255)
+  self:put((n >> 24) & 255)
+end
+
+local function Buffer:short(n: integer)
+  self:put(n & 255)
+  self:put((n >> 8) & 255)
+end
+
+local function Buffer:drain(): string
+  if self.used > 0 then
+    const data: foreign *unsigned char = self.slab
+    self.output:write(data as string(self.used))
+  end
+  return self.output:drain()
+end

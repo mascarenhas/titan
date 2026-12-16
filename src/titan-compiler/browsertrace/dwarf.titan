@@ -1,0 +1,233 @@
+-- DWARF v4 line programs use addresses relative to the CODE payload. Keep
+-- rows flat (PC, file, line, column), sharing each unit's file table. File 0
+-- denotes an unmapped range and never indexes the table.
+local record Sequence
+  const files: {string}
+  const rows: {integer}
+  backwards: boolean
+end
+
+local record Unit
+  const directories: {string}
+  const files: {string}
+  const operands: {integer}
+  const minimum: integer
+  const line_base: integer
+  const line_range: integer
+  const opcode_base: integer
+  address: integer
+  file: integer
+  line: integer
+  column: integer
+  sequence: Sequence
+end
+
+local record Lines
+  const image: Image
+  const cancel: diagnostic.Cancel
+  const sequences: {Sequence}
+  count: integer
+end
+
+local function absolute(name: string): boolean
+  const start = strings.sub(name, 1, 1)
+  if start == "/" or start == "\\" then return true end
+  const drive = strings.sub(name, 2, 3)
+  return drive == ":/" or drive == ":\\"
+end
+
+local function Unit:entry(name: string, data: Cursor)
+  const index = data:word()
+  data:leb(false) -- modification time
+  data:leb(false) -- file length
+  if index > #self.directories or #name == 0 then refuse("invalid DWARF file entry") end
+  if index > 0 and not absolute(name) then name = self.directories[index] .. "/" .. name end
+  self.files[#self.files + 1] = name
+end
+
+local function header(data: Cursor): Unit
+  if data:fixed(2) ~= 4 then refuse("expected DWARF v4 .debug_line") end
+  const head = data:take(data:fixed(4))
+  const minimum, operations = head:byte(), head:byte()
+  head:byte() -- default_is_stmt
+  local base = head:byte()
+  if base >= 128 then base = base - 256 end
+  const range, opcode = head:byte(), head:byte()
+  if operations ~= 1 or minimum == 0 or range == 0 or opcode == 0 then refuse("unsupported DWARF line header") end
+  const operands, directories, files = {} as {integer}, {} as {string}, {} as {string}
+  for i = 1, opcode - 1 do operands[i] = head:byte() end
+  local directory = head:c_string()
+  while directory ~= "" do
+    directories[#directories + 1] = directory
+    directory = head:c_string()
+  end
+  const state = Unit(directories, files, operands, minimum, base, range, opcode,
+                     0, 1, 1, 0, Sequence(files, {}, false))
+  local name = head:c_string()
+  while name ~= "" do state:entry(name, head); name = head:c_string() end
+  return state
+end
+
+local function Unit:row(lines: Lines)
+  lines.count = lines.count + 1
+  if lines.count > max_rows then refuse("too many DWARF line rows") end
+  const file = self.line > 0 and self.file or 0
+  if file > #self.files or (self.line > 0 and file == 0) then refuse("undefined DWARF file number") end
+  const rows = self.sequence.rows
+  const at = #rows
+  if at > 0 and self.address < rows[at - 3] then self.sequence.backwards = true end
+  rows[at + 1], rows[at + 2] = self.address, file
+  rows[at + 3], rows[at + 4] = self.line, self.column
+end
+
+local function Unit:finish(lines: Lines)
+  const bodies = lines.image.bodies
+  const rows = self.sequence.rows
+  local first, limit = 0, 0
+  if #bodies > 0 then
+    first = bodies[1].first - lines.image.code
+    limit = bodies[#bodies].limit - lines.image.code
+  end
+  -- wasm-ld leaves tombstones for discarded functions. Keep only sequences
+  -- wholly inside live code, including the end marker that clears the line.
+  if #rows > 0 and rows[1] >= first and self.address <= limit then
+    self.line = 0
+    self:row(lines)
+    if not self.sequence.backwards then lines.sequences[#lines.sequences + 1] = self.sequence end
+  end
+  self.address, self.file, self.line, self.column = 0, 1, 1, 0
+  self.sequence = Sequence(self.files, {}, false)
+end
+
+local function Unit:extended(data: Cursor, lines: Lines)
+  const op = data:byte()
+  if op == 1 then self:finish(lines)
+  elseif op == 2 then
+    const size = data.limit - data.pos
+    if size < 1 or size > 8 then refuse("invalid DWARF address size") end
+    self.address = data:fixed(size)
+    if self.address < 0 or self.address > u32 then self.address = u32 end
+  elseif op == 3 then self:entry(data:c_string(), data) end
+end
+
+local function Unit:run(data: Cursor, lines: Lines)
+  local steps = 0
+  while data.pos < data.limit do
+    steps = steps + 1
+    if steps % 4096 == 0 then checkpoint(lines.cancel) end
+    const op = data:byte()
+    if op >= self.opcode_base then
+      const adjusted = op - self.opcode_base
+      self.address = self.address + (adjusted // self.line_range) * self.minimum
+      self.line = self.line + self.line_base + adjusted % self.line_range
+      self:row(lines)
+    elseif op == 0 then self:extended(data:take(data:word()), lines)
+    elseif op == 1 then self:row(lines)
+    elseif op == 2 then self.address = self.address + data:word() * self.minimum
+    elseif op == 3 then
+      const delta = data:leb(true)
+      if delta > u32 or delta < -u32 then refuse("DWARF line delta overflow") end
+      self.line = self.line + delta
+    elseif op == 4 then self.file = data:word()
+    elseif op == 5 then self.column = data:word()
+    elseif op == 8 then self.address = self.address + ((255 - self.opcode_base) // self.line_range) * self.minimum
+    elseif op == 9 then self.address = self.address + data:fixed(2)
+    else
+      for _ = 1, self.operands[op] do data:leb(false) end
+    end
+    if self.line > u32 or self.line < -u32 then refuse("DWARF line overflow") end
+    if self.address > u32 then self.address = u32 end
+  end
+  if #self.sequence.rows > 0 then refuse("unterminated DWARF line sequence") end
+end
+
+local function Sequence:limit(): integer
+  return self.rows[#self.rows - 3]
+end
+
+local function before(left: Sequence, right: Sequence): boolean
+  if left.rows[1] ~= right.rows[1] then return left.rows[1] < right.rows[1] end
+  return left:limit() < right:limit()
+end
+
+-- Stable merge order resolves equal ranges by original unit order.
+local function Lines:sort()
+  const rows = self.sequences
+  const temp: {Sequence} = {}
+  local width = 1
+  while width < #rows do
+    for first = 1, #rows, 2 * width do
+      if first % 1024 == 1 then checkpoint(self.cancel) end
+      local middle, limit = first + width, first + 2 * width
+      if middle > #rows + 1 then middle = #rows + 1 end
+      if limit > #rows + 1 then limit = #rows + 1 end
+      local left, right = first, middle
+      for pos = first, limit - 1 do
+        if left < middle and (right >= limit or not before(rows[right], rows[left])) then
+          temp[pos], left = rows[left], left + 1
+        else temp[pos], right = rows[right], right + 1 end
+      end
+    end
+    for i = 1, #rows do rows[i] = temp[i] end
+    width = width * 2
+  end
+end
+
+local function Image:owner(sequence: Sequence): integer?
+  local first, last = 1, #self.bodies
+  const pc = self.code + sequence.rows[1]
+  while first <= last do
+    const mid = (first + last) // 2
+    const body = self.bodies[mid]
+    if pc < body.first then last = mid - 1
+    elseif pc >= body.limit then first = mid + 1
+    elseif self.code + sequence:limit() == body.limit then return mid
+    else return nil end
+  end
+  return nil
+end
+
+-- Wrapped C definitions can relocate onto their wrapper. In an overlapping
+-- group only an unambiguous sequence ending at its own body boundary survives.
+local function Lines:disjoint(): {Sequence}
+  self:sort()
+  const result: {Sequence} = {}
+  const sequences = self.sequences
+  local first = 1
+  while first <= #sequences do
+    checkpoint(self.cancel)
+    local stop, extent = first, sequences[first]:limit()
+    while stop < #sequences and sequences[stop + 1].rows[1] < extent do
+      stop = stop + 1
+      if sequences[stop]:limit() > extent then extent = sequences[stop]:limit() end
+    end
+    if first == stop then result[#result + 1] = sequences[first]
+    else
+      const owners: {integer: integer} = {}
+      for i = first, stop do
+        const owner? = self.image:owner(sequences[i])
+        if owner then owners[owner] = (owners[owner] or 0) + 1 end
+      end
+      for i = first, stop do
+        const owner? = self.image:owner(sequences[i])
+        if owner and owners[owner] == 1 then result[#result + 1] = sequences[i] end
+      end
+    end
+    first = stop + 1
+  end
+  return result
+end
+
+local function line_program(image: Image, cancel: diagnostic.Cancel): {Sequence}
+  const lines = Lines(image, cancel, {}, 0)
+  const data = image.lines
+  while data.pos < data.limit do
+    checkpoint(cancel)
+    const length = data:fixed(4)
+    if length >= 0xfffffff0 then refuse("unsupported 64-bit DWARF line program") end
+    const unit = data:take(length)
+    const state = header(unit)
+    state:run(unit, lines)
+  end
+  return lines:disjoint()
+end

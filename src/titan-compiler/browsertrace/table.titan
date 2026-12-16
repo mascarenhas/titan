@@ -1,0 +1,173 @@
+-- One stream of PC transitions serves both a direct DWARF conversion and
+-- maps rewritten by Binaryen. Coalesce equal PCs before assigning basenames:
+-- the final segment at a PC wins, including an explicit gap.
+local record Trace
+  const image: Image
+  const cancel: diagnostic.Cancel
+  const basenames: {string}
+  const ids: {string: integer}
+  const declaring: {integer}
+  const pcs: Buffer
+  const lines: Buffer
+  const sources: Buffer
+  body: integer
+  last_pc: integer
+  last_line: integer
+  source: integer
+  pending: integer?
+  path: string?
+  line: integer
+  column: integer
+  const oversized: integer?
+  location: string?
+  root: string?
+end
+
+local function trace(image: Image, cancel: diagnostic.Cancel): Trace
+  const first: {integer} = {}
+  local oversized: integer? = nil
+  for i = 1, #image.bodies do
+    first[i] = -1
+    const body = image.bodies[i]
+    if not oversized and body.limit - body.first > max_body then oversized = i end
+  end
+  return Trace(image, cancel, {}, {}, first, buffer(), buffer(), buffer(), 1, 0, 0, -1, nil, nil, 0, 0,
+               oversized, nil, nil)
+end
+
+local function Trace:close()
+  self.pcs:close()
+  self.lines:close()
+  self.sources:close()
+end
+
+local function Trace:basename(path: string?): integer
+  if path == nil or strings.sub(path, -6) ~= ".titan" then return -1 end
+  const bytes = path as foreign const *unsigned char
+  local first = #path
+  while first > 0 and bytes[first - 1] ~= 47 and bytes[first - 1] ~= 92 do first = first - 1 end
+  const name = strings.sub(path, first + 1)
+  const known? = self.ids[name]
+  if known then return known end
+  const index = #self.basenames
+  if index >= 32767 then refuse("too many Titan trace basenames") end
+  self.basenames[index + 1] = name
+  self.ids[name] = index
+  return index
+end
+
+local function Trace:flush()
+  const pc? = self.pending
+  if pc == nil then return end
+  if self.oversized == self.body and not self.location and self.path and #self.path > 0 then
+    self.location = json.encode(self.path) .. ":" .. self.line .. ":" .. self.column
+  end
+  const index = self:basename(self.path)
+  if index >= 0 and self.declaring[self.body] < 0 then self.declaring[self.body] = index end
+  if index ~= self.source or (index >= 0 and self.line ~= self.last_line) then
+    const line = index < 0 and self.last_line or self.line
+    self.pcs:word(pc - self.last_pc)
+    self.lines:word((line - self.last_line) & u32)
+    self.sources:short(index)
+    self.last_pc, self.last_line, self.source = pc, line, index
+  end
+  self.pending = nil
+end
+
+local function Trace:visit(pc: integer, path: string?, line: integer, column: integer)
+  if pc ~= self.pending then self:flush() end
+  const bodies = self.image.bodies
+  while self.body <= #bodies and pc >= bodies[self.body].limit do
+    self.body = self.body + 1
+    self.source = -1
+  end
+  if self.body > #bodies or pc < bodies[self.body].first then return end
+  self.pending, self.path, self.line, self.column = pc, path, line, column
+end
+
+local function Trace:check_size()
+  const ordinal? = self.oversized
+  if not ordinal then return end
+  const body = self.image.bodies[ordinal]
+  const index = self.image.imports + ordinal - 1
+  const name? = self.image.names[index]
+  local label = "function at Wasm index " .. index
+  if name and #name > 0 then label = "function " .. json.encode(name) .. " (Wasm index " .. index .. ")" end
+  local location = "source unavailable (no mapped source within function body)"
+  if self.location then
+    location = "first mapped source " .. self.location
+    if self.root and #self.root > 0 then location = location .. " (sourceRoot " .. json.encode(self.root) .. ")" end
+  end
+  refuse("browser image " .. label .. " body is " .. (body.limit - body.first) ..
+         " bytes, exceeds maximum of " .. max_body .. " bytes; " .. location)
+end
+
+local function Trace:encode(key: string): string
+  self:flush()
+  self:check_size()
+  const image = self.image
+  const count = #image.bodies
+  const output = strings.writer()
+  defer output:close()
+  const texts = strings.writer()
+  defer texts:close()
+  const numbers = buffer()
+  defer numbers:close()
+  local previous, size = 0, 0
+  for i = 1, count do
+    const body = image.bodies[i]
+    numbers:word(body.first - previous)
+    previous = body.limit
+  end
+  for i = 1, count do numbers:word(image.bodies[i].limit - image.bodies[i].first) end
+  const offsets = buffer()
+  defer offsets:close()
+  for i = 1, #self.basenames do
+    const base = self.basenames[i]
+    offsets:word(size)
+    texts:write(base)
+    size = size + #base
+  end
+  for i = 0, image.imports + count - 1 do
+    if i % 1024 == 0 then checkpoint(self.cancel) end
+    offsets:word(size)
+    const name? = image.names[i]
+    if name then texts:write(name); size = size + #name end
+  end
+  offsets:word(size)
+  output:write("TTRC\1\0\0\0" .. key .. strings.pack("<I4I4I4I4I4", image.imports,
+      count, self.sources.size // 2, #self.basenames, size))
+  output:write(numbers:drain())
+  output:write(self.pcs:drain())
+  output:write(self.lines:drain())
+  output:write(offsets:drain())
+  output:write(self.sources:drain())
+  const declared = buffer()
+  defer declared:close()
+  for i = 1, count do declared:short(self.declaring[i]) end
+  output:write(declared:drain())
+  output:write(texts:drain())
+  return output:drain()
+end
+
+local function extension(image: Image, key: string, cancel: diagnostic.Cancel): string
+  const result = strings.writer()
+  defer result:close()
+  result:write(',\n"x_titan_image":"' .. key .. '","x_titan_function_imports":' .. image.imports ..
+               ',"x_titan_function_ranges":[')
+  for i = 1, #image.bodies do
+    if i % 1024 == 1 then checkpoint(cancel) end
+    const body = image.bodies[i]
+    if i > 1 then result:write(",") end
+    result:write("[" .. body.first .. "," .. body.limit .. "]")
+  end
+  result:write('],"x_titan_function_names":[')
+  for i = 0, image.imports + #image.bodies - 1 do
+    if i % 1024 == 0 then checkpoint(cancel) end
+    if i > 0 then result:write(",") end
+    const name? = image.names[i]
+    if name then result:write(json.encode(name)) else result:write("null") end
+  end
+  result:write("]\n}")
+  return result:drain()
+end

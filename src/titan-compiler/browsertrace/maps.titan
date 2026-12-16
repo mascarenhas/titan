@@ -1,0 +1,197 @@
+-- Closed schema for a standard Binaryen source map. The Titan extensions
+-- are outputs, never input authority for body ranges or function names.
+record SourceMap
+  const version: integer
+  const sources: const {string}
+  const names: const {string}
+  const mappings: string
+  const file: string?
+  const sourceRoot: string?
+  const sourcesContent: (const {string?})?
+end
+
+local const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+local function Buffer:vlq(value: integer)
+  local n = value < 0 and ((-value << 1) | 1) or (value << 1)
+  const chars = alphabet as foreign const *unsigned char
+  repeat
+    local digit = n & 31
+    n = n >> 5
+    if n > 0 then digit = digit | 32 end
+    self:put(chars[digit] as integer)
+  until n == 0
+end
+
+local function standard(image: Image, wasm_name: string?, rows: Trace?, cancel: diagnostic.Cancel): string
+  const sequences = line_program(image, cancel)
+  const paths: {string} = {}
+  const ids: {string: integer} = {}
+  const mapping = buffer()
+  defer mapping:close()
+  local generated, source, line, column = 0, 0, 0, 0
+  for i = 1, #sequences do
+    const seq = sequences[i]
+    for j = 1, #seq.rows, 4 do
+      if j % 16384 == 1 then checkpoint(cancel) end
+      const pc = image.code + seq.rows[j]
+      const file = seq.rows[j + 1]
+      if pc < generated then refuse("nonmonotonic DWARF mapping") end
+      if mapping.size > 0 then mapping:put(44) end
+      mapping:vlq(pc - generated)
+      generated = pc
+      if file > 0 then
+        const path = seq.files[file]
+        local id? = ids[path]
+        if not id then
+          id = #paths
+          paths[id + 1] = path
+          ids[path] = id
+        end
+        const next_line, next_column = seq.rows[j + 2] - 1, seq.rows[j + 3]
+        mapping:vlq(id - source)
+        mapping:vlq(next_line - line)
+        const zero_based = next_column > 0 and next_column - 1 or 0
+        mapping:vlq(zero_based - column)
+        source, line, column = id, next_line, zero_based
+        if rows then rows:visit(pc, path, next_line + 1, zero_based + 1) end
+      elseif rows then rows:visit(pc, nil, 0, 0) end
+    end
+  end
+  local file = ""
+  if wasm_name then file = ',"file":' .. json.encode(wasm_name) end
+  return '{"version":3' .. file .. ',"sources":' .. json.encode(paths) ..
+         ',"names":[],"mappings":"' .. mapping:drain() .. '"}'
+end
+
+local function digit(byte: integer): integer
+  if byte >= 65 and byte <= 90 then return byte - 65 end
+  if byte >= 97 and byte <= 122 then return byte - 71 end
+  if byte >= 48 and byte <= 57 then return byte + 4 end
+  if byte == 43 then return 62 end
+  if byte == 47 then return 63 end
+  raise Problem.invalid("invalid source-map VLQ")
+end
+
+local function Cursor:vlq(): integer
+  local number = 0
+  for shift = 0, 30, 5 do
+    const n = digit(self:byte())
+    number = number | ((n & 31) << shift)
+    if number > 2 * u32 + 1 then refuse("source-map VLQ overflow") end
+    if n < 32 then
+      if number & 1 == 1 then return -(number >> 1) end
+      return number >> 1
+    end
+  end
+  raise Problem.invalid("overlong source-map VLQ")
+end
+
+local function Cursor:separator(): boolean
+  if self.pos == self.limit then return true end
+  const data = self.bytes as foreign const *unsigned char
+  return data[self.pos] == 44 or data[self.pos] == 59
+end
+
+local function remap(rows: Trace, map: SourceMap)
+  if map.version ~= 3 then refuse("invalid source-map version") end
+  if map.sourcesContent and #map.sourcesContent ~= 0 and #map.sourcesContent ~= #map.sources then
+    refuse("source map sourcesContent count mismatch")
+  end
+  rows.root = map.sourceRoot
+  const cur = Cursor(map.mappings, 0, #map.mappings)
+  local pc, source, line, column, name, count = 0, 0, 0, 0, 0, 0
+  while cur.pos < cur.limit do
+    if cur:separator() then
+      while cur.pos < cur.limit do
+        if cur:byte() ~= 59 then refuse("invalid generated source-map line") end
+      end
+      break
+    end
+    if count % 4096 == 0 then checkpoint(rows.cancel) end
+    count = count + 1
+    if count > max_rows then refuse("too many source-map rows") end
+    const delta = cur:vlq()
+    if delta < 0 or pc > u32 - delta then refuse("nonmonotonic source-map offset") end
+    pc = pc + delta
+    if cur:separator() then rows:visit(pc, nil, 0, 0)
+    else
+      source = source + cur:vlq()
+      line = line + cur:vlq()
+      column = column + cur:vlq()
+      if source < 0 or source >= #map.sources then refuse("invalid source-map source index") end
+      if line < 0 or line >= u32 or column < 0 or column > u32 then refuse("invalid source-map location") end
+      if not cur:separator() then
+        name = name + cur:vlq()
+        if name < 0 or name >= #map.names then refuse("invalid source-map name index") end
+        if not cur:separator() then refuse("invalid source-map segment arity") end
+      end
+      rows:visit(pc, map.sources[source + 1], line + 1, column + 1)
+    end
+    if cur.pos < cur.limit then
+      const separator = cur:byte()
+      if separator == 44 then
+        if cur:separator() then refuse("empty source-map segment") end
+      else
+        while cur.pos < cur.limit do
+          if cur:byte() ~= 59 then refuse("invalid generated source-map line") end
+        end
+      end
+    end
+  end
+end
+
+local function checked_map(data: string, rows: Trace): string
+  const descriptor = reflect.Type.is_named(reflect.NamedType("titan-compiler.browsertrace.SourceMap"))
+  const map: SourceMap = json.decode(data, descriptor, json.DecodeOption.max_bytes(max_image))
+  remap(rows, map)
+  local last = #data
+  const bytes = data as foreign const *unsigned char
+  while last > 0 and bytes[last - 1] ~= 125 do last = last - 1 end
+  return strings.sub(data, 1, last)
+end
+
+local function publish(image: Image, key: string, cancel: diagnostic.Cancel,
+                       wasm_name: string?, premapped: string?): Assets
+  const rows = trace(image, cancel)
+  defer rows:close()
+  local map: string
+  if premapped then map = checked_map(premapped, rows)
+  else map = standard(image, wasm_name, rows, cancel) end
+  const table = rows:encode(key)
+  const extended = strings.sub(map, 1, -2) .. extension(image, key, cancel)
+  const compressed = gzip(table, cancel)
+  checkpoint(cancel)
+  return Assets(image.bytes, extended, compressed, image.capabilities)
+end
+
+--- Strip linked DWARF and produce a standard map for Binaryen's offline
+-- -ism/-osm pipeline. Re-index the rewritten pair with build_trace.
+function prepare_trace(wasm: string, cancel: diagnostic.Cancel, wasm_name: string?): diagnostic.Result<|Prepared|>
+  return guarded(function (): Prepared
+    const image = inspect(wasm, filename(wasm_name), false, cancel)
+    const map = standard(image, wasm_name, nil, cancel)
+    checkpoint(cancel)
+    return Prepared(image.bytes, map, image.capabilities)
+  end)
+end
+
+--- Bind a rewritten map to the final, already-stripped Wasm image.
+function build_trace(wasm: string, map: string, image_key: string, cancel: diagnostic.Cancel,
+                     wasm_name: string?): diagnostic.Result<|Assets|>
+  return guarded(function (): Assets
+    const key = identity(image_key)
+    const image = inspect(wasm, filename(wasm_name), true, cancel)
+    return publish(image, key, cancel, wasm_name, map)
+  end)
+end
+
+--- Build all deployment bytes from the final optimized DWARF layout.
+function build(wasm: string, image_key: string, cancel: diagnostic.Cancel,
+               wasm_name: string?): diagnostic.Result<|Assets|>
+  return guarded(function (): Assets
+    const key = identity(image_key)
+    const image = inspect(wasm, filename(wasm_name), false, cancel)
+    return publish(image, key, cancel, wasm_name, nil)
+  end)
+end

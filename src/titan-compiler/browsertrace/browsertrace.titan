@@ -1,0 +1,91 @@
+--- Derive browser deployment assets from one final Wasm code layout.
+local strings = import "string"
+local json = import "json"
+local reflect = import "reflect"
+local diagnostic = import "titan-compiler.diagnostic"
+
+union Storage
+  none()
+  vfs()
+  sql()
+end
+
+record Capabilities
+  const storage: Storage
+  const process: boolean
+  const threads: boolean
+end
+
+record Prepared
+  const wasm: string
+  const map: string
+  const capabilities: Capabilities
+end
+
+record Assets
+  const wasm: string
+  const map: string
+  const trace_gzip: string
+  const capabilities: Capabilities
+end
+
+local union Problem
+  invalid(message: string)
+  cancelled()
+end
+
+local function refuse(message: string)
+  raise Problem.invalid(message)
+end
+
+local function checkpoint(cancel: diagnostic.Cancel)
+  if cancel:cancelled() then raise Problem.cancelled() end
+end
+
+local function failure(message: string): diagnostic.Issue
+  return diagnostic.Issue(diagnostic.Stage.link(), diagnostic.Severity.error(),
+                          diagnostic.Reason.external(nil, "BrowserTrace", message))
+end
+
+local function guarded<|T|>(operation: function (): T): diagnostic.Result<|T|>
+  return diagnostic.Result.ok(operation())
+catch
+  if error is Problem then
+    case error as Problem
+    when cancelled() then return diagnostic.Result.cancelled()
+    when invalid(message) then return diagnostic.Result.failed({failure(message)})
+    end
+  elseif error is json.Error then
+    const problem: json.Error = error
+    return diagnostic.Result.failed({failure("invalid source map: " .. problem.message)})
+  end
+  raise
+end
+
+local const u32 = 0xffffffff
+local const max_image = 1073741824
+local const max_body = 7654321
+local const max_rows = 4000000
+local const max_functions = 1000000
+
+local function identity(key: string): string
+  if #key ~= 32 then refuse("expected a 32-byte image key") end
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #key do out:write(strings.format("%02x", (strings.byte(key, i)))) end
+  return out:drain()
+end
+
+local function filename(name: string?): string
+  if name == nil then return "app.wasm.map" end
+  if #name == 0 or name == "." or name == ".." or strings.find(name, "\0") or
+     strings.find(name, "/") or strings.find(name, "\\") or strings.find(name, ":") then
+    refuse("expected a Wasm basename")
+  end
+  return name .. ".map"
+end
+
+do
+  codes()
+  checksums()
+end
