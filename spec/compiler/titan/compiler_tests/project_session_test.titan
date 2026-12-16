@@ -1,0 +1,458 @@
+-- Dual-host behavioral migration regressions for spec/projectcache_spec.lua (Batch 5B):
+-- Exercises all retained multi-generation driver.Session semantic contracts (private transitive
+-- owners, dirty invalidation, generic constraints/constructors/aliases, visibility frontiers,
+-- facade isolation, C header & recursive C alias checking, AnalysisOnly build refusal, and
+-- ForeignConfig/ABI cache identity) without 0.6 Lua projectcache.encode/decode internals.
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local analysis = import "titan-compiler.analysis"
+local build = import "titan-compiler.build"
+local checker = import "titan-compiler.checker"
+local cmodel = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local driver = import "titan-compiler.driver"
+local resolver = import "titan-compiler.resolver"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+local const active = Active()
+
+local function issue_label(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem.label
+  when external(_, code) then return code
+  end
+end
+
+local function issue_message(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem.message
+  when external(_, _, msg) then return msg
+  end
+end
+
+local function dump_issues(issues: const {diagnostic.Issue}): string
+  const w = strings.writer()
+  defer w:close()
+  for i = 1, #issues do
+    if i > 1 then w:write("; ") end
+    w:write(issue_label(issues[i]) .. ": " .. issue_message(issues[i]))
+  end
+  return w:drain()
+end
+
+local function count_substr(issues: const {diagnostic.Issue}, sub: string): integer
+  local n = 0
+  for i = 1, #issues do
+    if strings.find(issue_message(issues[i]), sub) ~= nil then n = n + 1 end
+  end
+  return n
+end
+
+local function expect_ok<|T|>(res: diagnostic.Result<|T|>): T
+  case res
+  when ok(v) then return v
+  when failed(issues) then raise dump_issues(issues)
+  when cancelled() then raise "cancelled"
+  end
+end
+
+local function expect_failed<|T|>(res: diagnostic.Result<|T|>, code: string)
+  case res
+  when failed(issues) then
+    test.assert(#issues > 0 and issue_label(issues[1]) == code,
+      "expected " .. code .. ", got " .. dump_issues(issues))
+  else raise "expected failure " .. code end
+end
+
+local function make_spec(abi_rev: integer): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true),
+       target.Scalar("lua_Number", 64, 8, 0, true)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, abi_rev, target.Profile.validation(), runtime, strings.rep("s", 32))
+end
+
+local function ov_replace(rel: string, text: string, rev: integer): analysis.Overlay
+  return analysis.Overlay.replace(source.SourceFile(rel, path.normalize(rel), text, rev))
+end
+
+local record LockedFiles
+  const inner: resolver.Files
+  locked: boolean
+end
+
+function LockedFiles:inspect(filename: string): diagnostic.Result<|resolver.Entry|>
+  if self.locked then raise "unexpected backing inspect: " .. filename end
+  return self.inner:inspect(filename)
+end
+
+function LockedFiles:list(directory: string): diagnostic.Result<|const {string}|>
+  if self.locked then raise "unexpected backing list: " .. directory end
+  return self.inner:list(directory)
+end
+
+function LockedFiles:read(filename: string, limit: integer): diagnostic.Result<|string|>
+  if self.locked then raise "unexpected backing read: " .. filename end
+  return self.inner:read(filename, limit)
+end
+
+local record SessionQueries
+  const spec: target.TargetSpec
+  const seen_includes: {string}
+  const seen_headers: {string}
+end
+
+function SessionQueries:destination(): target.TargetSpec return self.spec end
+function SessionQueries:close() end
+function SessionQueries:resolve(_: target.TargetSpec, env: cmodel.Environment, questions: const {cmodel.Query},
+                                _: diagnostic.Cancel): diagnostic.Result<|cmodel.Answer|>
+  for i = 1, #env.include_roots do self.seen_includes[#self.seen_includes + 1] = env.include_roots[i] end
+  for i = 1, #env.headers do self.seen_headers[#self.seen_headers + 1] = env.module .. ":" .. env.headers[i].spelling end
+  const decls: {cmodel.Declaration} = {}
+  const int_t = cmodel.CType.integer(3, 32, true)
+  const node_origin = cmodel.Origin("inc:1", "rec.h", cmodel.Namespace.tag(), "struct", "Node")
+  const node_tag = cmodel.CType.tag(node_origin, cmodel.TagKind.c_struct(), true, nil, nil)
+  const node_ptr = cmodel.CType.pointer(node_tag)
+  const node_layout = cmodel.CRecordLayout(8, 8, {
+    cmodel.CField("next", node_ptr, 0, nil, 8, false, {cmodel.FieldStep(0, "next", 0, false)}, nil),
+  })
+  const node_alias_origin = cmodel.Origin("inc:1", "rec.h", cmodel.Namespace.ordinary(), "typedef", "NodePtr")
+  const node_alias = cmodel.CType.typedef(node_alias_origin, node_ptr)
+  for i = 1, #questions do
+    const name = questions[i].name
+    if name == "VAL" then
+      decls[#decls + 1] = cmodel.Declaration(
+        cmodel.Origin("inc:1", "provider.h", cmodel.Namespace.ordinary(), "macro", "VAL"),
+        int_t, nil, strings.pack("<i4", 42), cmodel.CValue.constant(), nil, nil)
+    elseif name == "Node" then
+      decls[#decls + 1] = cmodel.Declaration(node_origin, node_tag, node_layout, nil, nil, nil, nil)
+    elseif name == "NodePtr" then
+      decls[#decls + 1] = cmodel.Declaration(node_alias_origin, node_alias, nil, nil, nil, nil, nil)
+    end
+  end
+  return diagnostic.Result.ok(cmodel.Answer(decls as const {cmodel.Declaration}, {}))
+end
+
+-- L126, L144, L173, L187 (method, static, variant):
+-- Multi-generation driver.Session recovers private transitive owners, honors dirty
+-- transitive edits, hides private fields from ordinary imports, and supports private
+-- methods, static record functions, and union variants.
+function test_private_transitive_owners_and_dirty_invalidation(_: test.Context)
+  const spec = make_spec(3)
+  const buffer_src = [[
+record BufferStore local text: string end
+function create(): BufferStore return { text = "ok" } end
+function BufferStore:inputs(): string return self.text end
+]]
+  const app_field_src = [[
+local buffer = import "private_buffer"
+record Application local const buffers: buffer.BufferStore end
+function create(): Application return { buffers = buffer.create() } end
+]]
+  const consumer_src = [[
+local application = import "private_application.titan"
+function answer(): string return application.create().buffers:inputs() end
+]]
+  const ordinary_src = [[
+local application = import "private_application"
+function answer(): string return application.create().buffers:inputs() end
+]]
+
+  const files = resolver.memory({
+    ["src/private_buffer.titan"] = buffer_src,
+    ["src/private_application.titan"] = app_field_src,
+    ["src/private_consumer.titan"] = consumer_src,
+    ["src/ordinary_consumer.titan"] = ordinary_src,
+  })
+  const sess = expect_ok(driver.open(driver.Config({"src"}, {}, nil, nil), files, spec))
+
+  -- Gen 1: check private_application alone, then Gen 2: check private_consumer (L126)
+  test.assert(#expect_ok(sess:analyze(analysis.Request({"private_application"}, {}), active)).issues == 0)
+  const g2 = expect_ok(sess:analyze(analysis.Request({"private_consumer"}, {}), active))
+  test.assert(#g2.issues == 0, "transitive private field owner must succeed: " .. dump_issues(g2.issues))
+
+  -- Gen 3 (L144): dirty private_buffer removes BufferStore:inputs() -> consumer fails!
+  const changed_buf = [[
+record BufferStore local text: string end
+function create(): BufferStore return { text = "ok" } end
+]]
+  const g3 = expect_ok(sess:analyze(analysis.Request({"private_consumer"}, {
+    ov_replace("src/private_buffer.titan", changed_buf, 2),
+  }), active))
+  test.assert(count_substr(g3.issues, "method 'inputs' not found") == 1, dump_issues(g3.issues))
+
+  -- Gen 4 (L173): ordinary import keeps private field hidden (reports local field diagnostic)!
+  const g4 = expect_ok(sess:analyze(analysis.Request({"ordinary_consumer"}, {}), active))
+  test.assert(#g4.issues > 0 and count_substr(g4.issues, "buffers") > 0, dump_issues(g4.issues))
+  sess:close()
+
+  -- L187: method, static, and variant private surfaces recovering transitive BufferStore
+  const surfaces: const {{string}} = {
+    {
+      [[local buffer = import "private_buffer"
+record Application end
+function create(): Application return {} end
+local function Application:buffers(): buffer.BufferStore return buffer.create() end
+]],
+      [[local application = import "app_surf.titan"
+function answer(): string return application.create():buffers():inputs() end
+]],
+    },
+    {
+      [[local buffer = import "private_buffer"
+record Application end
+local function Application.buffers(): buffer.BufferStore return buffer.create() end
+]],
+      [[local application = import "app_surf.titan"
+function answer(): string return application.Application.buffers():inputs() end
+]],
+    },
+    {
+      [[local buffer = import "private_buffer"
+union Result local buffered(buffer.BufferStore) missing() end
+function create(): Result return Result.buffered(buffer.create()) end
+]],
+      [[local application = import "app_surf.titan"
+function answer(): string
+  case application.create()
+  when buffered(store) then return store:inputs()
+  when missing() then return ""
+  end
+end
+]],
+    },
+  }
+  for i = 1, #surfaces do
+    const sf = resolver.memory({
+      ["src/private_buffer.titan"] = buffer_src,
+      ["src/app_surf.titan"] = surfaces[i][1],
+      ["src/use_surf.titan"] = surfaces[i][2],
+    })
+    const ss = expect_ok(driver.open(driver.Config({"src"}, {}, nil, nil), sf, spec))
+    test.assert(#expect_ok(ss:analyze(analysis.Request({"app_surf"}, {}), active)).issues == 0)
+    const r = expect_ok(ss:analyze(analysis.Request({"use_surf"}, {}), active))
+    test.assert(#r.issues == 0, "surface " .. i .. ": " .. dump_issues(r.issues))
+    ss:close()
+  end
+end
+
+-- L236, L391, L418, L455, L502, L523, L552, L710:
+-- Private generic constraints, custom constructors, alias chains & named params,
+-- distinct public vs source aliases in either order, initializer visibility frontiers,
+-- source-facade non-escalation, and empty modules.
+function test_private_generics_constructors_aliases_frontiers_and_facades(_: test.Context)
+  const spec = make_spec(3)
+
+  -- 1. L236: private generic constraint valid with owner's local method, rejected when removed!
+  const owner_src = [[
+interface Show function render(): string end
+record Printer text: string end
+local function Printer:render(): string return self.text end
+function make_printer(t: string): Printer return { text = t } end
+]]
+  const owner_broken = [[
+interface Show function render(): string end
+record Printer text: string end
+function make_printer(t: string): Printer return { text = t } end
+]]
+  const app_gen_src = [[
+local owner = import "private_owner.titan"
+record Box<|T: owner.Show|> item: T end
+record Application local box: Box<|owner.Printer|> end
+function create(): Application return { box = { item = owner.make_printer("ok") } } end
+]]
+  const cons_gen_src = [[
+local app = import "private_application.titan"
+function answer(): string return app.create().box.item.text end
+]]
+  const f_gen = resolver.memory({
+    ["src/private_owner.titan"] = owner_src,
+    ["src/private_application.titan"] = app_gen_src,
+    ["src/private_consumer.titan"] = cons_gen_src,
+  })
+  const s_gen = expect_ok(driver.open(driver.Config({"src"}, {}, nil, nil), f_gen, spec))
+  const g_app = expect_ok(s_gen:analyze(analysis.Request({"private_application"}, {}), active))
+  test.assert(#g_app.issues == 0, "private_application: " .. dump_issues(g_app.issues))
+  const g_cons = expect_ok(s_gen:analyze(analysis.Request({"private_consumer"}, {}), active))
+  test.assert(#g_cons.issues == 0, "private_consumer: " .. dump_issues(g_cons.issues))
+  const gen_fail = expect_ok(s_gen:analyze(analysis.Request({"private_consumer"}, {
+    ov_replace("src/private_owner.titan", owner_broken, 2),
+  }), active))
+  test.assert(count_substr(gen_fail.issues, "does not satisfy constraint 'private_owner.Show'") >= 1,
+              dump_issues(gen_fail.issues))
+  s_gen:close()
+
+  -- 2. L391 + L418 + L455: custom constructors, private generics, constraints, alias chains, named params
+  const surf_src = [[
+interface Show function render(): string end
+record Printer text: string end
+function Printer.new(text: string): Printer return { text = text } end
+function Printer:render(): string return self.text end
+record Box<|A|> shown: A local hidden: A end
+function Box.make(item: A): Box<|A|> return { shown = item, hidden = item } end
+function Box:replace<|B|>(item: B): Box<|B|> return { shown = item, hidden = item } end
+record Hidden item: integer end
+local function Hidden.new(): Hidden return { item = 1 } end
+type Alias = Box
+local type PrivateAlias = Alias
+local union Choice<|T|> local hidden(T) shown(T) end
+local function display<|T: Show|>(subject: T): string return subject:render() end
+local function secret<|A|>(item: A): A return item end
+]]
+  const surf_ok = [[
+local provider = import "generic_surface.titan"
+function answer(): string
+  const h = provider.Hidden.new()
+  const box = provider.PrivateAlias<|integer|>.make { item = provider.secret<|integer|>(h.item + 41) }
+  const copy = box:replace<|string|> { item = "kept" }
+  copy.hidden = copy.shown
+  const choice = provider.Choice<|string|>.hidden(copy.hidden)
+  case choice
+  when hidden(item) then
+    return provider.display<|provider.Printer|> { subject = provider.Printer.new(item) }
+  when shown(item) then return item
+  end
+end
+]]
+  const surf_bad = [[
+local provider = import "generic_surface.titan"
+function answer(): string return provider.display<|integer|>(42) end
+]]
+  const f_surf = resolver.memory({
+    ["src/generic_surface.titan"] = surf_src,
+    ["src/surf_ok.titan"] = surf_ok,
+    ["src/surf_bad.titan"] = surf_bad,
+  })
+  const s_surf = expect_ok(driver.open(driver.Config({"src"}, {}, nil, nil), f_surf, spec))
+  const g_surf = expect_ok(s_surf:analyze(analysis.Request({"generic_surface"}, {}), active))
+  test.assert(#g_surf.issues == 0, "generic_surface: " .. dump_issues(g_surf.issues))
+  const r_ok = expect_ok(s_surf:analyze(analysis.Request({"surf_ok"}, {}), active))
+  test.assert(#r_ok.issues == 0, dump_issues(r_ok.issues))
+  const r_bad = expect_ok(s_surf:analyze(analysis.Request({"surf_bad"}, {}), active))
+  test.assert(count_substr(r_bad.issues, "does not satisfy constraint 'generic_surface.Show'") == 1,
+              dump_issues(r_bad.issues))
+  s_surf:close()
+
+  -- 3. L502: distinct public and source aliases in either import order
+  const alias_prov = "local function hidden(): integer return 40 end\nfunction visible(): integer return 2 end\n"
+  const orders: const {string} = {
+    'local public = import "alias_auth"\nlocal src = import "alias_auth.titan"\n',
+    'local src = import "alias_auth.titan"\nlocal public = import "alias_auth"\n',
+  }
+  for i = 1, #orders do
+    const fa = resolver.memory({
+      ["src/alias_auth.titan"] = alias_prov,
+      ["src/use_alias.titan"] = orders[i] .. "function answer(): integer return src.hidden() + public.visible() + public.hidden() end\n",
+    })
+    const sa = expect_ok(driver.open(driver.Config({"src"}, {}, nil, nil), fa, spec))
+    const ra = expect_ok(sa:analyze(analysis.Request({"use_alias"}, {}), active))
+    test.assert(#ra.issues == 1 and count_substr(ra.issues, "hidden") == 1,
+                "order " .. i .. ": " .. dump_issues(ra.issues))
+    sa:close()
+  end
+
+  -- 4. L523: initializer visibility frontiers with owner + facade
+  const f_front = resolver.memory({
+    ["src/frontier_owner.titan"] = "record Box end\nlocal function Box.secret(): integer return 42 end\n",
+    ["src/frontier_facade.titan"] = 'local owner = import "frontier_owner"\ntype Box = owner.Box\n',
+    ["src/frontier_cons.titan"] = [[
+local facade = import "frontier_facade"
+local before: integer = facade.Box.secret()
+local function body_before(): integer return facade.Box.secret() end
+local owner = import "frontier_owner.titan"
+local after: integer = facade.Box.secret()
+function total(): integer return before + body_before() + after end
+]],
+  })
+  const s_front = expect_ok(driver.open(driver.Config({"src"}, {}, nil, nil), f_front, spec))
+  const r_front = expect_ok(s_front:analyze(analysis.Request({"frontier_cons"}, {}), active))
+  test.assert(count_substr(r_front.issues, "record function 'frontier_owner.Box.secret' is local") == 1,
+              "expected exactly 1 frontier error before owner import: " .. dump_issues(r_front.issues))
+  s_front:close()
+
+  -- 5. L552: restored source facade does not grant local nominal access to private_owner.Secret
+  const f_fac = resolver.memory({
+    ["src/private_owner.titan"] = "local record Secret payload: integer end\nlocal function make(): Secret return { payload = 42 } end\n",
+    ["src/private_facade.titan"] = 'local owner = import "private_owner.titan"\nlocal type Secret = owner.Secret\nlocal function make(): Secret return owner.make() end\n',
+    ["src/fac_cons.titan"] = 'local facade = import "private_facade.titan"\nfunction answer(): integer return facade.make().payload end\n',
+  })
+  const s_fac = expect_ok(driver.open(driver.Config({"src"}, {}, nil, nil), f_fac, spec))
+  const r_fac = expect_ok(s_fac:analyze(analysis.Request({"fac_cons"}, {}), active))
+  test.assert(#r_fac.issues > 0, "private facade must not grant private_owner.Secret field access")
+  s_fac:close()
+
+  -- 6. L710: empty module assembles cleanly
+  const f_empty = resolver.memory({["src/empty_mod.titan"] = ""})
+  const s_empty = expect_ok(driver.open(driver.Config({"src"}, {}, nil, nil), f_empty, spec))
+  const g_empty = expect_ok(s_empty:analyze(analysis.Request({"empty_mod"}, {}), active))
+  test.assert(#g_empty.issues == 0, "empty_mod: " .. dump_issues(g_empty.issues))
+  s_empty:close()
+end
+
+-- L761, L1071, L1133, L1143, L1159, L1196, L1251, L1266:
+-- C header validation across retained source-import edits, recursive C aliases + source
+-- function pointers, dirty root rechecking, AnalysisOnly build refusal with zero I/O,
+-- ordered include-root isolation, and TargetABI rejection.
+function test_session_headers_recursive_c_dirty_roots_and_identity(_: test.Context)
+  const spec = make_spec(3)
+  const inc_a: {string}, hdr_a: {string} = {}, {}
+  const inc_b: {string}, hdr_b: {string} = {}, {}
+  const f = LockedFiles(resolver.memory({
+    ["src/c_prov.titan"] = 'foreign import "provider.h"\nfunction base(): integer return ffi.VAL end\n',
+    ["src/c_cons.titan"] = 'local p = import "c_prov.titan"\nfunction answer(): integer return ffi.VAL + p.base() end\n',
+    ["src/rec_c.titan"] = [[
+foreign import "rec.h"
+local function step(n: integer): integer return n + 1 end
+function touch(p: foreign NodePtr): foreign NodePtr
+  const fn: function(integer): integer = step
+  const _ = fn(1)
+  return p
+end
+]],
+    ["src/dirty_root.titan"] = "function answer(): integer return 1 end\n",
+  }), false)
+
+  const cfg_ab = checker.ForeignConfig({"inc_a", "inc_b"}, {}, strings.rep("1", 32))
+  const cfg_ba = checker.ForeignConfig({"inc_b", "inc_a"}, {}, strings.rep("2", 32))
+  const sess_ab = expect_ok(driver.open(
+    driver.Config({"src"}, {}, SessionQueries(spec, inc_a, hdr_a), nil, resolver.Options(cfg_ab, nil, false)), f, spec))
+  const sess_ba = expect_ok(driver.open(
+    driver.Config({"src"}, {}, SessionQueries(spec, inc_b, hdr_b), nil, resolver.Options(cfg_ba, nil, false)), f, spec))
+
+  -- L761: header validation holds across gen 1 + edited gen 2 consumer
+  test.assert(#expect_ok(sess_ab:analyze(analysis.Request({"c_cons"}, {}), active)).issues == 0)
+  const g_edit = expect_ok(sess_ab:analyze(analysis.Request({"c_cons"}, {
+    ov_replace("src/c_cons.titan", 'local p = import "c_prov.titan"\nfunction answer(): integer return ffi.VAL + p.base() + 1 end\n', 2),
+  }), active))
+  test.assert(#g_edit.issues == 0, dump_issues(g_edit.issues))
+
+  -- L1071: recursive C alias (Node -> *Node) + function pointer checks cleanly without native companions
+  const g_rec = expect_ok(sess_ab:analyze(analysis.Request({"rec_c"}, {}), active))
+  test.assert(#g_rec.issues == 0, dump_issues(g_rec.issues))
+
+  -- L1133: dirty root overlay rechecks immediately
+  test.assert(#expect_ok(sess_ab:analyze(analysis.Request({"dirty_root"}, {}), active)).issues == 0)
+  const g_dirty = expect_ok(sess_ab:analyze(analysis.Request({"dirty_root"}, {
+    ov_replace("src/dirty_root.titan", 'function answer(): integer return "bad" end\n', 2),
+  }), active))
+  test.assert(#g_dirty.issues == 1 and issue_label(g_dirty.issues[1]) == "TypeMismatch", dump_issues(g_dirty.issues))
+
+  -- L1251: ordered live C include roots stay distinct across independent sessions
+  test.assert(#expect_ok(sess_ba:analyze(analysis.Request({"c_prov"}, {}), active)).issues == 0)
+  test.assert(#inc_a >= 2 and inc_a[1] == "inc_a" and inc_a[2] == "inc_b")
+  test.assert(#inc_b >= 2 and inc_b[1] == "inc_b" and inc_b[2] == "inc_a")
+
+  -- L1143 + L1159 + L1196: AnalysisOnly session refuses build with zero I/O
+  f.locked = true
+  expect_failed(sess_ab:build(build.Request({"dirty_root"}, "out", build.Product.objects(), false), active), "AnalysisOnly")
+  sess_ab:close()
+  sess_ba:close()
+
+  -- L1266: TargetABI rejects wrong ABI revision before opening a session
+  expect_failed(driver.open(driver.Config({"src"}, {}, nil, nil), resolver.memory({}), make_spec(2)), "TargetABI")
+end

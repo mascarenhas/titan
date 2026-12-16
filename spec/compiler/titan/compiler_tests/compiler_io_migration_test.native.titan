@@ -1,0 +1,115 @@
+-- Native compiler I/O migration regressions for spec/compiler_io_spec.lua (Batch 5B):
+-- Covers L469 (binary NUL files, FileSize/FileAccess, inspect/list/read),
+-- L595 (streaming SHA-256 digest & error propagation), and L651/L696 (symlinks,
+-- directory symlinks, canonical target lookup, and dangling symlink refusal).
+local async = import "async"
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local diagnostic = import "titan-compiler.diagnostic"
+local resolver = import "titan-compiler.resolver"
+local sha256 = import "titan-compiler.sha256"
+
+local function label(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(p) then return p.label
+  when external(_, code) then return code
+  end
+end
+
+local function ok<|T|>(res: diagnostic.Result<|T|>): T
+  case res
+  when ok(v) then return v
+  when failed(issues) then raise label(issues[1])
+  when cancelled() then raise "cancelled"
+  end
+end
+
+local function reject<|T|>(res: diagnostic.Result<|T|>, code: string)
+  case res
+  when failed(issues) then test.assert(#issues > 0 and label(issues[1]) == code, label(issues[1]))
+  else raise "expected " .. code end
+end
+
+local function make_symlink(target: string, link: string)
+  const child = os.spawn("ln", {"-s", target, link})
+  child.stdin:close()
+  const st = child:wait()
+  test.assert(st.code == 0 and st.signal_number == 0, "ln -s failed")
+end
+
+function test_filesystem_binary_symlinks_dangling_and_streaming_sha256(_: test.Context)
+  const probe = fs.tmpname()
+  fs.unlink(probe)
+  const root = probe .. "-cio"
+  fs.mkdir(root)
+  const files = resolver.filesystem()
+
+  const sub = path.join(root, "sub")
+  const bin = path.join(root, "bin.dat")
+  const file_link = path.join(root, "file_link")
+  const dir_link = path.join(root, "dir_link")
+  const dangling = path.join(root, "dangling")
+  const missing = path.join(root, "no_such_file")
+
+  defer do
+    do fs.unlink(dangling) catch end
+    do fs.unlink(file_link) catch end
+    do fs.unlink(dir_link) catch end
+    do fs.unlink(bin) catch end
+    do fs.rmdir(sub) catch end
+    do fs.rmdir(root) catch end
+  end
+
+  fs.mkdir(sub)
+
+  -- L469: binary NUL preservation, bounded reads, FileSize & FileAccess normalization
+  const payload = "head\0middle\1\255" .. strings.rep("abc\0", 8192) .. "tail"
+  fs.write_file(bin, payload)
+  test.assert(ok(files:read(bin, #payload)) == payload, "binary NUL bytes must survive read")
+  reject(files:read(bin, #payload - 1), "FileSize")
+  reject(files:read(sub, 16), "FileAccess")
+  reject(files:list(bin), "FileAccess")
+  case ok(files:inspect(missing)) when missing() then else raise "missing path must classify as missing" end
+
+  -- L595: streaming SHA-256 across chunks matches one-shot digest and preserves read errors
+  const ctx = sha256.Context()
+  const step = 4096
+  local off = 1
+  while off <= #payload do
+    local stop = off + step - 1
+    if stop > #payload then stop = #payload end
+    ctx:write(payload, off, stop)
+    off = stop + 1
+  end
+  test.assert(ctx:finish() == sha256.digest(payload), "chunked SHA-256 must match one-shot digest")
+  reject(files:read(missing, 64), "FileAccess")
+
+  -- L651 + L696: symlinks resolve canonically via inspect(); dangling symlinks are missing on inspect()
+  -- while lstat() preserves symlink kind and realpath() rejects dangling targets!
+  make_symlink(bin, file_link)
+  make_symlink(sub, dir_link)
+  make_symlink(path.join(root, "nonexistent_target"), dangling)
+
+  const real_bin = fs.realpath(bin)
+  const real_sub = fs.realpath(sub)
+  case ok(files:inspect(file_link))
+  when file(canon) then test.assert(canon == real_bin, "file symlink must resolve canonically")
+  else raise "file symlink did not resolve as file" end
+  case ok(files:inspect(dir_link))
+  when directory(canon) then test.assert(canon == real_sub, "dir symlink must resolve canonically")
+  else raise "dir symlink did not resolve as directory" end
+
+  const dl? = fs.lstat(dangling)
+  test.assert(dl ~= nil and (dl as fs.Stat).kind == "symlink", "lstat must report dangling symlink")
+  reject(files:inspect(dangling), "FileAccess")
+  local real_failed = false
+  do
+    const _ = fs.realpath(dangling)
+  catch
+    if error is async.OperationError then real_failed = true else raise end
+  end
+  test.assert(real_failed, "realpath must reject dangling symlink")
+end
