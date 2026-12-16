@@ -1,0 +1,203 @@
+--- A generation keeps original syntax and successful checked graphs. Navigation
+-- and completion results carry only detached byte ranges and semantic data.
+local strings = import "string"
+local iteration = import "iteration"
+local source = import "titan-compiler.source"
+local diagnostic = import "titan-compiler.diagnostic"
+local syntax = import "titan-compiler.syntax"
+local types = import "titan-compiler.types"
+local checker = import "titan-compiler.checker"
+
+union Overlay
+  replace(source.SourceFile)
+  remove(canonical_path: string)
+end
+
+record Request
+  const roots: const {string}
+  const overlays: const {Overlay}
+end
+
+record Point
+  const canonical_path: string
+  const revision: integer
+  const offset: integer
+end
+
+record Range
+  const canonical_path: string
+  const revision: integer
+  const first: integer
+  const limit: integer
+end
+
+record Hover
+  const range: Range
+  const detail: string
+  const documentation: types.Document?
+end
+
+record Module
+  const syntax: syntax.ModuleSyntax
+  const result: checker.Check
+end
+
+local record Occurrence
+  const hover: Hover
+  const definition: Range?
+end
+
+local record FileIndex
+  const tree: syntax.FileSyntax
+  const occurrences: {integer: Occurrence}
+  const references: {integer: const {Range}}
+end
+
+record Analysis
+  const generation: integer
+  const issues: const {diagnostic.Issue}
+  local const modules: {string: checker.Check}
+  local const files: {string: FileIndex}
+end
+
+local function range(span: source.Span): Range
+  return Range(span.file.canonical_path, span.file.revision, span.first, span.limit)
+end
+
+local function request_issue(path: string?, label: string, message: string): diagnostic.Issue
+  return diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
+                          diagnostic.Reason.external(path, label, message))
+end
+
+function Overlay:path(): string
+  case self
+  when replace(file) then return file.canonical_path
+  when remove(path) then return path
+  end
+end
+
+--- Check the request before asking the resolver to reselect variant families.
+function validate_overlays(overlays: const {Overlay}): diagnostic.Issue?
+  const seen: {string: boolean} = {}
+  for i = 1, #overlays do
+    const path = overlays[i]:path()
+    if seen[path] then return request_issue(path, "DuplicateOverlay", "more than one edit for '" .. path .. "'") end
+    seen[path] = true
+  end
+  return nil
+end
+
+local function index_declarations(module: syntax.ModuleSyntax, definitions: {string: {string: Range}})
+  const names: {string: Range} = {}
+  definitions[module.name] = names
+  for i = 1, #module.declarations do
+    case module.declarations[i].kind
+    when func(name, params) then
+      names[name.text] = range(name.span)
+      for j = 1, #params do names[name.text .. "\0" .. j] = range(params[j].name.span) end
+    when variable(_, binding) then names[binding.name.text] = range(binding.name.span)
+    end
+  end
+end
+
+local function index_fact(fact: checker.Fact, files: {string: FileIndex}, definitions: {string: {string: Range}},
+                          references: {string: {integer: {Range}}})
+  const here = range(fact.span)
+  local definition: Range?
+  if fact.definition then definition = range(fact.definition)
+  else
+    const owner?, member? = fact:origin()
+    if owner and member and definitions[owner] then definition = definitions[owner][member] end
+  end
+  const hover = Hover(here, fact.detail, fact.documentation)
+  files[here.canonical_path].occurrences[here.first] = Occurrence(hover, definition)
+  if definition then
+    const by_position = references[definition.canonical_path]
+    if not by_position[definition.first] then by_position[definition.first] = {} end
+    const list = by_position[definition.first]
+    list[#list + 1] = here
+  end
+end
+
+--- `issues` contains resolution and parse failures. Each module adds its own
+-- check diagnostics exactly once, without making failed facts navigable.
+function snapshot(generation: integer, modules: const {Module}, issues: const {diagnostic.Issue}): Analysis
+  const checks: {string: checker.Check}, files: {string: FileIndex} = {}, {}
+  const definitions: {string: {string: Range}}, references: {string: {integer: {Range}}} = {}, {}
+  const all: {diagnostic.Issue} = {}
+  for i = 1, #issues do all[i] = issues[i] end
+  for i = 1, #modules do
+    const module = modules[i]
+    const tree, result = module.syntax, module.result
+    checks[tree.name] = result
+    for j = 1, #tree.files do
+      const file = tree.files[j]
+      const path = file.file.canonical_path
+      files[path], references[path] = FileIndex(file, {}, {}), {}
+    end
+    for j = 1, #result.issues do all[#all + 1] = result.issues[j] end
+    if result.checked then index_declarations(tree, definitions) end
+  end
+  for i = 1, #modules do
+    const result = modules[i].result
+    if result.checked then
+      for j = 1, #result.facts do index_fact(result.facts[j], files, definitions, references) end
+    end
+  end
+  for path, by_position in iteration.pairs(references) do
+    const index = files[path]
+    for offset, list in iteration.pairs(by_position) do index.references[offset] = list as const {Range} end
+  end
+  return { generation = generation, issues = all as const {diagnostic.Issue}, modules = checks, files = files }
+end
+
+function Analysis:syntax(canonical_path: string): syntax.FileSyntax?
+  const file? = self.files[canonical_path]
+  if file then return file.tree end
+  return nil
+end
+
+function Analysis:checked(name: string): diagnostic.Result<|checker.CheckedModule|>
+  const result? = self.modules[name]
+  if result == nil then
+    return diagnostic.Result.failed({request_issue(nil, "MissingModule", "no checked module '" .. name .. "' in this generation")})
+  end
+  if result.checked then return diagnostic.Result.ok(result.checked) end
+  return diagnostic.Result.failed(result.issues)
+end
+
+local function valid_point(file: source.SourceFile, point: Point): boolean
+  if file.revision ~= point.revision or point.offset < 1 or point.offset > #file.bytes + 1 then return false end
+  if point.offset == #file.bytes + 1 then return true end
+  const byte = strings.byte(file.bytes, point.offset)
+  return byte < 0x80 or byte >= 0xc0
+end
+
+local function Analysis:at(point: Point): Occurrence?
+  const index? = self.files[point.canonical_path]
+  if index == nil or not valid_point(index.tree.file, point) then return nil end
+  const bytes = index.tree.file.bytes
+  local first = point.offset
+  while first > 1 and name_byte(strings.sub(bytes, first - 1, first - 1)) do first = first - 1 end
+  const occurrence? = index.occurrences[first]
+  if occurrence and point.offset < occurrence.hover.range.limit then return occurrence end
+  return nil
+end
+
+function Analysis:hover(point: Point): Hover?
+  const occurrence? = self:at(point)
+  if occurrence then return occurrence.hover end
+  return nil
+end
+
+function Analysis:definition(point: Point): Range?
+  const occurrence? = self:at(point)
+  if occurrence then return occurrence.definition end
+  return nil
+end
+
+function Analysis:references(point: Point): const {Range}
+  const definition? = self:definition(point)
+  if definition then return self.files[definition.canonical_path].references[definition.first] end
+  return {}
+end

@@ -1,0 +1,83 @@
+local const nil_type = types.Type.nil_type()
+local const boolean_type = types.Type.boolean()
+local const integer_type = types.Type.integer()
+local const float_type = types.Type.float()
+local const string_type = types.Type.string()
+local const value_type = types.Type.value()
+
+local function State:resolve(annotation: syntax.TypeSyntax): types.Type?
+  case annotation.kind
+  when nil_type() then return nil_type
+  when boolean() then return boolean_type
+  when integer() then return integer_type
+  when float() then return float_type
+  when string() then return string_type
+  when value() then return value_type
+  when option(inner) then
+    const ty? = self:resolve(inner)
+    if ty then return ty:optional() end
+  when named(name) then
+    if self.probe and self.probe:matches(name.span) then
+      self.probe:annotation()
+    else
+      self:problem(name.span, "UnknownType", "invalid type '" .. self.module.name .. "." .. name.text .. "' in type declaration")
+    end
+  end
+  return nil
+end
+
+local function conversion(from: types.Type, to: types.Type): types.Conversion?
+  if from:same(to) then return types.Conversion.identity() end
+  case from when foreign() then return nil end
+  case to
+  when foreign() then return nil
+  when value() then return types.Conversion.wrap(to)
+  when option(base) then
+    if from:same(nil_type) or from:same(base) then return types.Conversion.wrap(to) end
+  when boolean() then if not from:same(value_type) then return types.Conversion.test(to) end
+  when float() then if from:same(integer_type) then return types.Conversion.int_to_float() end
+  when integer() then if from:same(float_type) then return types.Conversion.strict(to) end
+  end
+  case from
+  when value() then return types.Conversion.strict(to)
+  when option(inner) then if inner:same(to) then return types.Conversion.present() end
+  end
+  return nil
+end
+
+local function State:adjustment(span: source.Span, from: types.Type, to: types.Type,
+                                context: string): types.Conversion?
+  const plan? = conversion(from, to)
+  if plan == nil then
+    self:problem(span, "TypeMismatch", "types in " .. context .. " do not match, expected " ..
+                 to:display() .. " but found " .. from:display())
+  end
+  return plan
+end
+
+local function State:adjust(expr: Expression, to: types.Type, context: string): Expression?
+  const plan? = self:adjustment(expr.span, expr.ty, to, context)
+  if plan == nil then return nil end
+  case plan when identity() then return expr end
+  return Expression(to, expr.span, ExpressionKind.convert(expr, plan))
+end
+
+-- Conditions observe Lua truthiness, not the strict boolean tag required
+-- when assigning a dynamic value to a typed sink.
+local function State:condition(expr: Expression): Expression?
+  case expr.ty
+  when boolean() then return expr
+  when foreign() then return self:adjust(expr, boolean_type, "condition")
+  else return Expression(boolean_type, expr.span, ExpressionKind.convert(expr, types.Conversion.test(boolean_type)))
+  end
+end
+
+local function literal(span: source.Span, item: syntax.Literal): Expression
+  case item
+  when nil_value() then return Expression(nil_type, span, ExpressionKind.constant(types.Constant.nil_value()))
+  when boolean(b) then return Expression(boolean_type, span, ExpressionKind.constant(types.Constant.boolean(b)))
+  when integer(n) then return Expression(integer_type, span, ExpressionKind.constant(types.Constant.integer(n)))
+  when float(n) then return Expression(float_type, span, ExpressionKind.constant(types.Constant.float(n)))
+  when string(s) then return Expression(string_type, span, ExpressionKind.constant(types.Constant.string(s)))
+  end
+end

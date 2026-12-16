@@ -1,0 +1,295 @@
+--- Semantic descriptors shared by checking, lowering and publication. None
+-- retains syntax, a resolver, or a live C translation unit.
+local strings = import "string"
+local cmodel = import "titan-compiler.cmodel"
+
+record Tag
+  const name: string
+  const value: string
+end
+
+record Document
+  const summary: string
+  const description: string
+  const tags: const {Tag}
+end
+
+record NamedDoc
+  const key: string
+  const document: Document
+end
+
+union OwnerKind
+  record_type()
+  union_type()
+  interface_type()
+end
+
+record Owner
+  const module: string
+  const name: string
+  const kind: OwnerKind
+end
+
+union Qualifier
+  mutable()
+  immutable()
+  view()
+end
+
+union Type
+  nil_type()
+  boolean()
+  integer()
+  float()
+  string()
+  value()
+  option(Type)
+  array(qualifier: Qualifier, element: Type)
+  map(key: Type, element: Type)
+  callable(Signature)
+  nominal(owner: Owner, arguments: const {Type})
+  foreign(cmodel.CType)
+end
+
+record Signature
+  const inputs: const {Type}
+  const vararg: Type?
+  const results: const {Type}
+  const flex: Type?
+end
+
+--- Names belong to a declaration, never to its structural function type.
+record Callable
+  const module: string
+  const owner: Owner?
+  const name: string
+  const names: const {string}
+  const receiver: Type?
+  const declared: Signature
+  const erased: Signature
+end
+
+record Field
+  const name: string
+  const ty: Type
+  const is_const: boolean
+  const logical_index: integer
+end
+
+union Export
+  func(Callable)
+  variable(name: string, ty: Type, is_const: boolean)
+  record_type(owner: Owner, fields: const {Field}, literal: boolean, constructor: Callable?)
+  alias(name: string, target: Type)
+end
+
+function Export:name(): string
+  case self
+  when func(symbol) then return symbol.name
+  when variable(name) then return name
+  when record_type(owner) then return owner.name
+  when alias(name) then return name
+  end
+end
+
+record Import
+  const name: string
+  const source_required: boolean
+end
+
+union Storage
+  traced(slot: integer)
+  native(offset: integer, size: integer, alignment: integer)
+end
+
+record Layout
+  const owner: Owner
+  const uv_count: integer
+  const size: integer
+  const alignment: integer
+  const fields: const {Storage}
+end
+
+record InterfaceSnapshot
+  const name: string
+  const abi_key: string
+  const exports: const {Export}
+  const imports: const {Import}
+  const layouts: const {Layout}
+  const obligations: const {string}
+  const docs: const {NamedDoc}
+end
+
+union Requirement
+  callable(Callable)
+  variable(owner: string, name: string, ty: Type, is_const: boolean)
+  record_shape(owner: Owner, fields: const {Field}, literal: boolean)
+  alias(owner: string, name: string, target: Type)
+end
+
+union Constant
+  nil_value()
+  boolean(boolean)
+  integer(integer)
+  float(float)
+  string(string)
+end
+
+union Conversion
+  identity()
+  present()
+  strict(Type)
+  dynamic(Type)
+  test(Type)
+  int_to_float()
+  wrap(Type)
+  foreign(cmodel.CType)
+end
+
+function Owner:same(other: Owner): boolean
+  if self == other then return true end
+  if self.module ~= other.module or self.name ~= other.name then return false end
+  case self.kind
+  when record_type() then case other.kind when record_type() then return true end
+  when union_type() then case other.kind when union_type() then return true end
+  when interface_type() then case other.kind when interface_type() then return true end
+  end
+  return false
+end
+
+local function same_qualifier(left: Qualifier, right: Qualifier): boolean
+  case left
+  when mutable() then case right when mutable() then return true end
+  when immutable() then case right when immutable() then return true end
+  when view() then case right when view() then return true end
+  end
+  return false
+end
+
+-- Structural nodes may be shared many times in a decoded interface. Memoize
+-- proved pairs for this comparison only. Nominal references end recursion.
+local type Pairs = {Type: {Type: boolean}}
+
+local function same_list(left: const {Type}, right: const {Type}, seen: Pairs): boolean
+  if #left ~= #right then return false end
+  for i = 1, #left do if not equal(left[i], right[i], seen) then return false end end
+  return true
+end
+
+local function same_signature(a: Signature, b: Signature, seen: Pairs): boolean
+  return a == b or (same_list(a.inputs, b.inputs, seen) and equal(a.vararg, b.vararg, seen) and
+                    same_list(a.results, b.results, seen) and equal(a.flex, b.flex, seen))
+end
+
+local function same_structure(left: Type, right: Type, seen: Pairs): boolean
+  case left
+  when option(a) then case right when option(b) then return equal(a, b, seen) end
+  when array(q, a) then case right when array(r, b) then return same_qualifier(q, r) and equal(a, b, seen) end
+  when map(k, a) then case right when map(l, b) then return equal(k, l, seen) and equal(a, b, seen) end
+  when nominal(a, args) then
+    case right when nominal(b, other) then return a:same(b) and same_list(args, other, seen) end
+  when callable(a) then case right when callable(b) then return same_signature(a, b, seen) end
+  end
+  return false
+end
+
+local function equal(left: Type?, right: Type?, seen: Pairs?): boolean
+  if left == right then return true end
+  if left == nil or right == nil then return false end
+  case left
+  when nil_type() then case right when nil_type() then return true end
+  when boolean() then case right when boolean() then return true end
+  when integer() then case right when integer() then return true end
+  when float() then case right when float() then return true end
+  when string() then case right when string() then return true end
+  when value() then case right when value() then return true end
+  when foreign(a) then case right when foreign(b) then return a:same(b) end
+  else
+    const pairs: Pairs = seen or {}
+    if pairs[left] and pairs[left][right] then return true end
+    if not same_structure(left, right, pairs) then return false end
+    if not pairs[left] then pairs[left] = {} end
+    pairs[left][right] = true
+    return true
+  end
+  return false
+end
+
+function Type:same(other: Type): boolean
+  return equal(self, other, nil)
+end
+
+function Signature:same(other: Signature): boolean
+  return same_signature(self, other, {})
+end
+
+function Type:optional(): Type
+  case self
+  when value() then return self
+  when option() then return self
+  else return Type.option(self)
+  end
+end
+
+function Type:required(): Type
+  case self when option(inner) then return inner else return self end
+end
+
+function Type:accepts_nil(): boolean
+  case self
+  when nil_type() then return true
+  when value() then return true
+  when option() then return true
+  else return false
+  end
+end
+
+local function display_list(items: const {Type}, tail: Type?): string
+  if #items == 0 and not tail then return "" end
+  if #items == 1 and not tail then return items[1]:display() end
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #items do
+    if i > 1 then out:write(", ") end
+    out:write(items[i]:display())
+  end
+  if tail then
+    if #items > 0 then out:write(", ") end
+    out:write("...: ")
+    out:write(tail:display())
+  end
+  return out:drain()
+end
+
+function Type:display(): string
+  case self
+  when nil_type() then return "nil"
+  when boolean() then return "boolean"
+  when integer() then return "integer"
+  when float() then return "float"
+  when string() then return "string"
+  when value() then return "value"
+  when option(inner) then return inner:display() .. "?"
+  when array(qualifier, element) then
+    local prefix = ""
+    case qualifier
+    when immutable() then prefix = "const "
+    when view() then prefix = "const? "
+    end
+    return prefix .. "{" .. element:display() .. "}"
+  when map(key, element) then return "{" .. key:display() .. ": " .. element:display() .. "}"
+  when callable(sig) then
+    return "function (" .. display_list(sig.inputs, sig.vararg) .. "): (" .. display_list(sig.results, sig.flex) .. ")"
+  when nominal(owner, args) then
+    const name = owner.module .. "." .. owner.name
+    if #args == 0 then return name end
+    return name .. "<|" .. display_list(args, nil) .. "|>"
+  when foreign(ty) then
+    case ty
+    when tag(origin) then return "foreign " .. origin.name
+    when typedef(origin) then return "foreign " .. origin.name
+    else return "foreign C type"
+    end
+  end
+end

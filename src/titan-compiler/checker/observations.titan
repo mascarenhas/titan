@@ -1,0 +1,123 @@
+--- Observe real scope and assignment state at an exact transformed leaf.
+-- These ephemeral projections have neither a lexical scope nor a binding
+-- backpointer. A caller cannot publish the transformed check as a program.
+union Lookup
+  lexical()
+  type_name()
+  dot()
+end
+
+union SuggestionKind
+  local_var()
+  parameter()
+  module_name()
+  declaration(types.Export)
+  field()
+  primitive()
+end
+
+record Suggestion
+  const name: string
+  const kind: SuggestionKind
+  const detail: string
+  const owner: string
+  const depth: integer
+  const order: integer
+  const documentation: types.Document?
+end
+
+record Observation
+  const lookup: Lookup?
+  const partial: boolean
+  const suggestions: const {Suggestion}
+end
+
+local record Probe
+  const hole: source.Span
+  lookup: Lookup?
+  const items: {Suggestion}
+end
+
+local function Probe:matches(span: source.Span): boolean
+  return self.hole.file == span.file and self.hole.first == span.first and self.hole.limit == span.limit
+end
+
+local function Probe:annotation()
+  self.lookup = Lookup.type_name()
+  const names = {"nil", "boolean", "integer", "float", "string", "value"}
+  for i = 1, #names do
+    self.items[i] = Suggestion(names[i], SuggestionKind.primitive(), names[i], "", 0, i, nil)
+  end
+end
+
+local function describe(item: types.Export): string
+  case item
+  when func(callable) then return types.Type.callable(callable.declared):display()
+  when variable(_, ty) then return ty:display()
+  when record_type(owner) then return owner.module .. "." .. owner.name
+  when alias(_, ty) then return ty:display()
+  end
+end
+
+local function suggestion(kind: SymbolKind, module: string): (SuggestionKind, string, string)
+  case kind
+  when binding(binding, parameter) then
+    const category = parameter and SuggestionKind.parameter() or SuggestionKind.local_var()
+    return category, binding.ty:display(), module
+  when declaration(provider, item) then return SuggestionKind.declaration(item), describe(item), provider
+  when namespace(provider) then return SuggestionKind.module_name(), "module " .. provider, module
+  end
+end
+
+local function Probe:suggest(symbol: Symbol, module: string, depth: integer)
+  const kind, detail, owner = suggestion(symbol.kind, module)
+  self.items[#self.items + 1] = Suggestion(symbol.name, kind, symbol.name .. ": " .. detail,
+                                          owner, depth, symbol.order, symbol.documentation)
+end
+
+local function Probe:lexical(frame: Frame, write: boolean)
+  self.lookup = Lookup.lexical()
+  local block: Scope? = frame.current
+  const seen: {string: boolean} = {}
+  while block do
+    for i = 1, #block.ordered do
+      const symbol = block.ordered[i]
+      if not seen[symbol.name] and block.names[symbol.name] == symbol and frame:visible(symbol) then
+        seen[symbol.name] = true
+        local available = true
+        case symbol.kind
+        when binding(binding) then available = write or not frame.pending[binding]
+        end
+        if available then self:suggest(symbol, frame.state.module.name, block.depth) end
+      end
+    end
+    block = block.parent
+  end
+end
+
+local function Probe:members(frame: Frame, members: Scope)
+  self.lookup = Lookup.dot()
+  for i = 1, #members.ordered do
+    const symbol = members.ordered[i]
+    if members ~= frame.state.top or frame:visible(symbol) then
+      self:suggest(symbol, frame.state.module.name, 0)
+    end
+  end
+end
+
+local function Probe:fields(owner: types.Owner, fields: const {types.Field})
+  self.lookup = Lookup.dot()
+  for i = 1, #fields do
+    const field = fields[i]
+    self.items[i] = Suggestion(field.name, SuggestionKind.field(), field.name .. ": " .. field.ty:display(),
+                               owner.module .. "." .. owner.name, 0, i, nil)
+  end
+end
+
+function observe(module: syntax.ModuleSyntax, imports: const {Imported}, target: target.TargetSpec,
+                 hole: source.Span, cancel: diagnostic.Cancel): diagnostic.Result<|Observation|>
+  const probe = Probe(hole, nil, {})
+  const state = run(module, imports, target, probe, cancel)
+  if state:cancelled() then return diagnostic.Result.cancelled() end
+  return diagnostic.Result.ok(Observation(probe.lookup, #state.issues > 0, probe.items as const {Suggestion}))
+end

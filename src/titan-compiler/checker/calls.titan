@@ -1,0 +1,175 @@
+-- A declaration can grant names. Reading its value into a local deliberately
+-- loses that authority even though the structural signature is unchanged.
+local function Frame:callee(expr: syntax.Expr): (Callee?, types.Signature?, types.Callable?)
+  local access: Access?, computed: Expression?
+  case expr.kind
+  when group(inner) then return self:callee(inner)
+  when name() then access = self:access(expr, false)
+  when member() then access = self:access(expr, false)
+  when index() then access = self:access(expr, false)
+  else computed = self:expression(expr, 1)
+  end
+  if access then
+    const direct? = access.direct
+    if direct then return Callee.direct(direct), direct.declared, direct end
+    computed = Expression(access.ty, expr.span, ExpressionKind.read(access.place))
+  end
+  if computed then
+    case computed.ty
+    when callable(sig) then return Callee.indirect(computed, sig), sig, nil
+    else self.state:problem(expr.span, "NotCallable", "'" .. expr.span:text() .. "' is not a function but " .. computed.ty:display())
+    end
+  end
+  return nil, nil, nil
+end
+
+local function State:label(name: syntax.Identifier, callable: types.Callable, index: integer)
+  local definition: source.Span?
+  if callable.module == self.module.name then
+    case self.first[callable.name].kind
+    when func(_, params) then definition = params[index].name.span
+    end
+  end
+  const ty = callable.declared.inputs[index]
+  self.facts[#self.facts + 1] = {
+    span = name.span, definition = definition, ty = ty, detail = name.text .. ": " .. ty:display(),
+    documentation = nil, owner = callable.module, member = callable.name .. "\0" .. index,
+  }
+end
+
+local function available_parameters(names: const {string}): string
+  const out = strings.writer()
+  defer out:close()
+  local separator = "; available parameters are "
+  for i = 1, #names do
+    if names[i] ~= "_" then
+      out:write(separator)
+      out:write(names[i])
+      separator = ", "
+    end
+  end
+  return out:drain()
+end
+
+local function Frame:named(callable: types.Callable, args: const {syntax.NamedArgument}, opener: source.Span,
+                           actuals: {Actual}, slots: {Slot})
+  const inputs = callable.declared.inputs
+  const indices: {string: integer} = {}
+  local available: string?
+  for i = 1, #callable.names do
+    const name = callable.names[i]
+    if name ~= "_" then indices[name] = i end
+  end
+  const used: {integer: boolean} = {}
+  for i = 1, #args do
+    const field = args[i]
+    const name = field.name.text
+    const index? = indices[name]
+    const expr? = self:expression(field.expression, 1)
+    if index == nil then
+      available = available or available_parameters(callable.names)
+      self.state:problem(field.name.span, "UnknownArgument", "function '" .. callable.name ..
+                         "' has no parameter named '" .. name .. "'" .. available)
+    elseif used[index] then
+      self.state:problem(field.name.span, "DuplicateArgument", "named argument '" .. name .. "' is supplied more than once")
+    else
+      used[index] = true
+      self.state:label(field.name, callable, index)
+      if expr then
+        const context = "named argument '" .. name .. "' of function '" .. callable.name .. "'"
+        const plan? = self.state:adjustment(expr.span, expr.ty, inputs[index], context)
+        if plan then actuals[i], slots[index] = Actual(expr, plan), Slot.take(i, 1) end
+      end
+    end
+  end
+  for i = 1, #inputs do
+    if not used[i] then
+      const plan? = conversion(nil_type, inputs[i])
+      if plan then slots[i] = Slot.omitted(plan)
+      else
+        self.state:problem(opener, "MissingArgument", "parameter '" .. callable.names[i] .. "' of type " ..
+                           inputs[i]:display() .. " cannot be omitted because it does not accept nil")
+      end
+    end
+  end
+end
+
+-- Only an ungrouped final producer can contribute additional projections.
+local function fixed_results(written: syntax.Expr, expr: Expression): (const {types.Type})?
+  case written.kind
+  when call() then
+  when named_call() then
+  else return nil
+  end
+  case expr.kind when call(plan) then return plan.results.fixed else return nil end
+end
+
+local function remaining(wanted: integer, index: integer): integer
+  if index > wanted then return 0 end
+  return wanted - index + 1
+end
+
+local function Frame:positional(inputs: const {types.Type}, args: const {syntax.Expr}, name: string,
+                                opener: source.Span, actuals: {Actual}, slots: {Slot})
+  const suffix = " of call to function '" .. name .. "'"
+  local supplied = 0
+  for i = 1, #args do
+    const demand = i == #args and remaining(#inputs, i) or 1
+    const expr? = self:expression(args[i], demand)
+    if expr then
+      local plan: types.Conversion? = types.Conversion.identity()
+      if i <= #inputs then
+        plan = self.state:adjustment(expr.span, expr.ty, inputs[i], "argument " .. i .. suffix)
+        slots[i] = Slot.take(i, 1)
+      end
+      if plan then actuals[i] = Actual(expr, plan) end
+      supplied = i
+      if demand > 1 then
+        const fixed? = fixed_results(args[i], expr)
+        if fixed then
+          for j = 2, #fixed do
+            const index = i + j - 1
+            if index > #inputs then break end
+            if not fixed[j]:same(inputs[index]) then
+              self.state:problem(expr.span, "ProjectionAdjustment", "additional result requires an unsupported scalar conversion")
+            end
+            slots[index] = Slot.take(i, j)
+            supplied = index
+          end
+        end
+      end
+    else supplied = i end
+  end
+  for i = supplied + 1, #inputs do
+    const plan? = self.state:adjustment(opener, nil_type, inputs[i], "argument " .. i .. suffix)
+    if plan then slots[i] = Slot.omitted(plan) end
+  end
+end
+
+local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {syntax.Expr},
+                          named: (const {syntax.NamedArgument})?, opener: source.Span?, demand: integer): Expression?
+  const target?, sig?, direct? = self:callee(callee)
+  if target == nil or sig == nil then return nil end
+  const start = opener or source.Span(span.file, callee.span.limit, callee.span.limit + 1)
+  if sig.vararg or sig.flex then
+    self.state:problem(start, "UnsupportedTail", "open call signatures are not supported by the scalar checker")
+    return nil
+  end
+  const actuals: {Actual}, slots: {Slot} = {}, {}
+  if named then
+    if direct == nil then
+      self.state:problem(start, "NamedTarget", "named arguments require a direct Titan module function, record function, method, or fixed-arity FFI function")
+      return nil
+    end
+    self:named(direct, named, start, actuals, slots)
+  else
+    self:positional(sig.inputs, args, direct and direct.name or callee.span:text(), start, actuals, slots)
+  end
+  if demand > 0 and #sig.results == 0 then
+    self.state:problem(start, "NoResults", "a function returning no values cannot be used as a value")
+    return nil
+  end
+  const results = ResultPlan(sig.results, sig.flex, Demand.finite(demand), demand)
+  const plan = CallPlan(target, nil, actuals as const {Actual}, slots as const {Slot}, results)
+  return Expression(sig.results[1] or nil_type, span, ExpressionKind.call(plan))
+end

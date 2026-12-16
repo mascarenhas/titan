@@ -1,0 +1,251 @@
+--- Combine original declarations in resolver order without joining source
+-- bytes. Only the selected main file may contribute a module initializer.
+function assemble(name: string, files: const {syntax.FileSyntax}): diagnostic.Result<|syntax.ModuleSyntax|>
+  if #files == 0 then
+    const reason = diagnostic.Reason.external(nil, "MissingMain", "no main source for module '" .. name .. "'")
+    return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(), reason)})
+  end
+  const main = files[1]
+  if #files == 1 then return diagnostic.Result.ok(syntax.ModuleSyntax(name, files, main.declarations, main.initializer)) end
+  const declarations: {syntax.Decl} = {}
+  for i = 1, #files do
+    const tree = files[i]
+    if i > 1 and tree.initializer then
+      const start = tree.initializer.span.first
+      const problem = diagnostic.Diagnostic(source.Span(tree.file, start, start + 2), "ContributorInitializer",
+          "module initializer is only allowed in the folder main source '" .. main.file.display_path .. "'")
+      return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
+                                                        diagnostic.Reason.located(problem))})
+    end
+    for j = 1, #tree.declarations do declarations[#declarations + 1] = tree.declarations[j] end
+  end
+  return diagnostic.Result.ok(syntax.ModuleSyntax(name, files, declarations as const {syntax.Decl}, main.initializer))
+end
+
+local function identifier(decl: syntax.Decl): syntax.Identifier
+  case decl.kind
+  when variable(_, binding) then return binding.name
+  when func(name) then return name
+  when import_module(name) then return name
+  end
+end
+
+local function State:reserve()
+  const decls = self.module.declarations
+  for i = 1, #decls do
+    const decl = decls[i]
+    const name = identifier(decl).text
+    const first? = self.first[name]
+    if first then
+      const line, col = first.span:line_column()
+      self:problem(decl.span, "DuplicateDeclaration", "duplicate declaration for " .. name .. ", previous one at " ..
+                   first.span.file.display_path .. ":" .. line .. ":" .. col)
+    else
+      self.first[name] = decl
+    end
+  end
+end
+
+local function State:import_entries(members: Scope, module: string, entries: const {types.Export},
+                                     docs: {string: types.Document})
+  for i = 1, #entries do
+    const item = entries[i]
+    const name = item:name()
+    members:put(Symbol(name, SymbolKind.declaration(module, item), nil, docs[name], #members.ordered + 1))
+    case item
+    when record_type(owner) then self.owners[owner.module .. "\0" .. owner.name] = item
+    end
+  end
+end
+
+local function import_view(imported: Imported, required: boolean): (types.InterfaceSnapshot?, (const {types.Export})?)
+  case imported
+  when public(snapshot) then
+    if required then return nil, nil end
+    return snapshot, nil
+  when source(snapshot, entries) then
+    if required then return snapshot, entries end
+    return snapshot, nil
+  end
+end
+
+local function State:import_module(alias: syntax.Identifier, path: string, span: source.Span,
+                                   order: integer, imported: Imported?)
+  const name, required = syntax.normalize_import(path)
+  if imported == nil then self:problem(span, "MissingImport", "module '" .. name .. "' not found"); return end
+  const view?, private? = import_view(imported, required)
+  if view == nil then self:problem(span, "SourceRequired", "source required for module '" .. name .. "'"); return end
+  if view.name ~= name or view.abi_key ~= self.destination.abi_key then
+    self:problem(span, "ImportMismatch", "incompatible interface for module '" .. name .. "'")
+    return
+  end
+  const members = scope(nil)
+  const docs: {string: types.Document} = {}
+  for i = 1, #view.docs do docs[view.docs[i].key] = view.docs[i].document end
+  self:import_entries(members, name, view.exports, docs)
+  if private then self:import_entries(members, name, private, docs) end
+  self.imports[#self.imports + 1] = types.Import(name, required)
+  self.top:put(Symbol(alias.text, SymbolKind.namespace(name, members), alias.span, nil, order))
+end
+
+local function State:load_imports(imports: const {Imported})
+  local index = 0
+  const decls = self.module.declarations
+  for i = 1, #decls do
+    const decl = decls[i]
+    case decl.kind
+    when import_module(alias, path, literal_span) then
+      index = index + 1
+      if self.first[alias.text] == decl then self:import_module(alias, path, literal_span, i, imports[index]) end
+    end
+  end
+  if index < #imports then raise "resolver supplied more interfaces than written imports" end
+end
+
+local function State:signatures()
+  const decls = self.module.declarations
+  for i = 1, #decls do
+    const decl = decls[i]
+    case decl.kind
+    when func(name, params, results) then
+      if self.first[name.text] == decl then
+        const inputs: {types.Type}, names: {string}, outputs: {types.Type} = {}, {}, {}
+        const seen: {string: boolean} = {}
+        const before = #self.issues
+        for j = 1, #params do
+          const param = params[j]
+          const key = param.name.text
+          if seen[key] and key ~= "_" then
+            self:problem(decl.span, "DuplicateParameter", "duplicate parameter '" .. key ..
+                         "' in declaration of function '" .. name.text .. "'")
+          end
+          seen[key], names[j] = true, key
+          inputs[j] = self:resolve(param.annotation)
+        end
+        for j = 1, #results do outputs[j] = self:resolve(results[j]) end
+        if #self.issues == before and #inputs == #params and #outputs == #results then
+          const sig = types.Signature(inputs as const {types.Type}, nil, outputs as const {types.Type}, nil)
+          const callable = types.Callable(self.module.name, nil, name.text, names as const {string}, nil, sig, sig)
+          const kind = SymbolKind.declaration(self.module.name, types.Export.func(callable))
+          const symbol = Symbol(name.text, kind, name.span, nil, i)
+          self.top:put(symbol)
+          self:fact(name.span, symbol, types.Type.callable(sig))
+        end
+      end
+    end
+  end
+end
+
+local function State:variable(decl: syntax.Decl, order: integer, is_const: boolean, binding: syntax.Binding,
+                              init: syntax.Expr?, stores: {Statement})
+  const name = binding.name
+  local ty: types.Type?, value_expr: Expression?
+  if binding.annotation then ty = self:resolve(binding.annotation) end
+  if init then
+    const frame = Frame(self, self.top, {}, false, {}, false, order, is_const)
+    const expr? = frame:expression(init, 1)
+    if expr == nil then return end
+    if ty == nil then ty = expr.ty:required() end
+    value_expr = self:adjust(expr, ty, "declaration of module variable " .. name.text)
+  elseif ty then
+    if not ty:accepts_nil() then
+      self:problem(name.span, "ModuleInitializer", (is_const and "const " or "") .. "module variable '" .. name.text ..
+                   "' cannot be initialized with nil because type '" .. ty:display() .. "' does not accept nil")
+      return
+    end
+    value_expr = self:adjust(literal(name.span, syntax.Literal.nil_value()), ty, "module initializer")
+  end
+  if ty == nil or value_expr == nil then return end
+  const item = types.Export.variable(name.text, ty, is_const)
+  const symbol = Symbol(name.text, SymbolKind.declaration(self.module.name, item), name.span, nil, order)
+  self.top:put(symbol)
+  self:fact(name.span, symbol, ty)
+  const place = PlacePlan.global(self.module.name, name.text)
+  stores[#stores + 1] = Statement(decl.span, StatementKind.assign({place}, {value_expr}))
+end
+
+local function State:body(decl: syntax.Decl, callable: types.Callable, params: const {syntax.Parameter},
+                          body: syntax.Block): Function
+  const sig = callable.declared
+  const frame = Frame(self, scope(self.top), {}, false, sig.results, false, nil, false)
+  const bindings: {Binding} = {}
+  for i = 1, #params do bindings[i] = frame:declare(params[i].name, sig.inputs[i], false, true, false) end
+  const block = frame:block(body)
+  if not frame.dead and #sig.results > 0 and not (#sig.results == 1 and sig.results[1]:same(nil_type)) then
+    self:problem(decl.span, "MissingReturn", "function can return nil but return type is not nil")
+  end
+  return Function(callable, bindings as const {Binding}, block, decl.span)
+end
+
+local function State:program(): CheckedModule?
+  const module = self.module
+  const decls = module.declarations
+  const stores: {Statement}, functions: {Function} = {}, {}
+  const exports: {types.Export}, private: {types.Export} = {}, {}
+  for i = 1, #decls do
+    if self:cancelled() then return nil end
+    const decl = decls[i]
+    case decl.kind
+    when variable(is_const, binding, init) then
+      if self.first[binding.name.text] == decl then self:variable(decl, i, is_const, binding, init, stores) end
+    end
+  end
+  for i = 1, #decls do
+    if self:cancelled() then return nil end
+    const decl = decls[i]
+    const name = identifier(decl).text
+    const symbol? = self.top.names[name]
+    if symbol and self.first[name] == decl then
+      case symbol.kind
+      when declaration(_, item) then
+        const entries = decl.is_local and private or exports
+        entries[#entries + 1] = item
+        case item
+        when func(callable) then
+          case decl.kind
+          when func(_, params, _, body) then functions[#functions + 1] = self:body(decl, callable, params, body)
+          end
+        end
+      end
+    end
+  end
+  local init: Block?
+  if module.initializer then
+    const frame = Frame(self, scope(self.top), {}, false, {}, true, nil, false)
+    frame:statements(module.initializer, stores)
+    init = Block(stores as const {Statement}, module.initializer.span)
+  elseif #stores > 0 then
+    init = Block(stores as const {Statement}, stores[1].span)
+  end
+  if #self.issues > 0 or self.probe then return nil end
+  const snapshot = types.InterfaceSnapshot(module.name, self.destination.abi_key,
+      exports as const {types.Export}, self.imports as const {types.Import}, {}, {}, {})
+  return {
+    name = module.name, target = self.destination, functions = functions as const {Function},
+    initializer = init, requirements = self.requirements as const {types.Requirement}, environment = nil,
+    declared = snapshot, private_entries = private as const {types.Export},
+  }
+end
+
+local function run(module: syntax.ModuleSyntax, imports: const {Imported}, destination: target.TargetSpec,
+                   probe: Probe?, cancel: diagnostic.Cancel): (State, CheckedModule?)
+  const state = State(module, destination, cancel, scope(nil), {}, {}, {}, {}, {}, {}, {}, probe, false)
+  if state:cancelled() then return state, nil end
+  state:reserve()
+  if state:cancelled() then return state, nil end
+  state:load_imports(imports)
+  if state:cancelled() then return state, nil end
+  state:signatures()
+  if state:cancelled() then return state, nil end
+  return state, state:program()
+end
+
+--- Ordinary source errors are a completed check without a publishable graph.
+-- The optional query service is borrowed; scalar syntax never opens a C job.
+function check(module: syntax.ModuleSyntax, imports: const {Imported}, target: target.TargetSpec,
+               queries: cmodel.Queries?, cancel: diagnostic.Cancel): diagnostic.Result<|Check|>
+  const state, checked? = run(module, imports, target, nil, cancel)
+  if state:cancelled() then return diagnostic.Result.cancelled() end
+  if checked == nil then return diagnostic.Result.ok(Check(nil, state.issues as const {diagnostic.Issue}, {})) end
+  return diagnostic.Result.ok(Check(checked, {}, state.facts as const {Fact}))
+end

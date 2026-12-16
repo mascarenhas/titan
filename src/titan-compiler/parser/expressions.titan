@@ -19,6 +19,7 @@ end
 
 local union Suffix
   call(args: const {syntax.Expr}, limit: integer)
+  named(opener: integer, args: const {syntax.NamedArgument}, limit: integer)
   member(syntax.Identifier)
   index(key: syntax.Expr, limit: integer)
 end
@@ -34,6 +35,9 @@ local function apply_suffix(receiver: syntax.Expr, suffix: Suffix): syntax.Expr
     return syntax.Expr(source.Span(span.file, span.first, name.span.limit), syntax.ExprKind.member(receiver, name))
   when call(args, limit) then
     return syntax.Expr(source.Span(span.file, span.first, limit), syntax.ExprKind.call(receiver, args))
+  when named(opener, args, limit) then
+    const kind = syntax.ExprKind.named_call(receiver, args, source.Span(span.file, opener, opener + 1))
+    return syntax.Expr(source.Span(span.file, span.first, limit), kind)
   when index(key, limit) then
     return syntax.Expr(source.Span(span.file, span.first, limit), syntax.ExprKind.index(receiver, key))
   end

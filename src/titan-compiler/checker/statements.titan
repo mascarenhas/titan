@@ -1,0 +1,170 @@
+-- Expressions remain in source order, including unused computations. Types
+-- describe destination positions, not producers: the final call may fill more
+-- than one position without evaluating it again.
+local record Values
+  const expressions: {Expression}
+  const types: {types.Type}
+end
+
+local function Frame:values(expressions: const {syntax.Expr}, wanted: integer): Values?
+  const values: {Expression}, slots: {types.Type} = {}, {}
+  local valid = true
+  for i = 1, #expressions do
+    const demand = i == #expressions and remaining(wanted, i) or 1
+    const item? = self:expression(expressions[i], demand)
+    if item then
+      values[i], slots[i] = item, item.ty
+      if demand > 1 then
+        const fixed? = fixed_results(expressions[i], item)
+        if fixed then
+          for j = 2, #fixed do slots[i + j - 1] = fixed[j] end
+        end
+      end
+    else valid = false end
+  end
+  if not valid then return nil end
+  return Values(values, slots)
+end
+
+local function State:adjust_slot(values: Values, index: integer, ty: types.Type, context: string)
+  const items = values.expressions
+  if index <= #items then
+    const adjusted? = self:adjust(items[index], ty, context)
+    if adjusted then items[index] = adjusted end
+  elseif not values.types[index]:same(ty) then
+    self:problem(items[#items].span, "ProjectionAdjustment", "additional result requires an unsupported scalar conversion")
+  end
+end
+
+local function State:enough(values: Values, count: integer, expressions: const {syntax.Expr}): boolean
+  if #values.types >= count then return true end
+  self:problem(expressions[#expressions].span, "MissingValues", "left-hand side expects " .. count ..
+               " value(s) but the expression list produces " .. #values.types)
+  return false
+end
+
+local function Frame:bind(is_const: boolean, names: const {syntax.Binding},
+                          expressions: const {syntax.Expr}): StatementKind?
+  const values? = self:values(expressions, #names)
+  if values == nil then return nil end
+  const empty = #expressions == 0
+  if not empty and not self.state:enough(values, #names, expressions) then return nil end
+  const bindings: {Binding} = {}
+  for i = 1, #names do
+    const binding = names[i]
+    local ty: types.Type?
+    if binding.annotation then ty = self.state:resolve(binding.annotation)
+    elseif empty then
+      self.state:problem(binding.name.span, "MissingAnnotation", "local variable '" .. binding.name.text ..
+                         "' without an initializer requires an explicit type")
+    else ty = binding.preserve_option and values.types[i]:optional() or values.types[i]:required() end
+    if ty then
+      if binding.preserve_option then ty = ty:optional() end
+      if not empty then self.state:adjust_slot(values, i, ty, "declaration of local variable " .. binding.name.text) end
+      bindings[i] = self:declare(binding.name, ty, is_const, false, empty and not ty:accepts_nil())
+    end
+  end
+  return StatementKind.bind(bindings as const {Binding}, values.expressions as const {Expression})
+end
+
+local function Frame:assign(targets: const {syntax.Expr}, expressions: const {syntax.Expr}): StatementKind?
+  const places: {PlacePlan}, expected: {types.Type} = {}, {}
+  local valid = true
+  for i = 1, #targets do
+    const access? = self:access(targets[i], true)
+    if access then places[i], expected[i] = access.place, access.ty else valid = false end
+  end
+  const values? = self:values(expressions, #targets)
+  if not valid or values == nil or not self.state:enough(values, #targets, expressions) then return nil end
+  for i = 1, #targets do self.state:adjust_slot(values, i, expected[i], "assignment") end
+  for i = 1, #places do
+    case places[i] when binding(binding) then self.pending[binding] = nil end
+  end
+  return StatementKind.assign(places as const {PlacePlan}, values.expressions as const {Expression})
+end
+
+local function Frame:return_values(span: source.Span, expressions: const {syntax.Expr}): StatementKind?
+  const wanted = #self.results
+  const values? = self:values(expressions, wanted)
+  self.dead = true
+  if values == nil then return nil end
+  const n = #values.types
+  if n < wanted then
+    if wanted == 1 and self.results[1]:same(nil_type) then
+      values.expressions[1] = literal(span, syntax.Literal.nil_value())
+    else
+      const where = #expressions == 0 and span or expressions[#expressions].span
+      self.state:problem(where, "ReturnCount", "returned " .. n .. " value(s) but function expected " .. wanted)
+      return nil
+    end
+  else
+    for i = 1, wanted do self.state:adjust_slot(values, i, self.results[i], "return") end
+  end
+  return StatementKind.return_values(values.expressions as const {Expression})
+end
+
+local function Frame:branch(arms: const {syntax.Branch}, index: integer, otherwise: syntax.Block?,
+                            span: source.Span): StatementKind?
+  const arm = arms[index]
+  const condition? = self:expression(arm.condition, 1)
+  const yes = self:fork()
+  const on_true = yes:block(arm.body)
+  local no: Frame?, on_false: Block?
+  if index < #arms then
+    no = self:fork()
+    const rest = source.Span(span.file, arms[index + 1].condition.span.first, span.limit)
+    const nested? = no:branch(arms, index + 1, otherwise, rest)
+    if nested then on_false = Block({Statement(rest, nested)}, rest) end
+  elseif otherwise then
+    no = self:fork()
+    on_false = no:block(otherwise)
+  end
+  self:meet(yes, no)
+  if condition == nil then return nil end
+  const test? = self.state:condition(condition)
+  if test == nil then return nil end
+  return StatementKind.branch(test, on_true, on_false)
+end
+
+local function Frame:statement(stmt: syntax.Stmt): StatementKind?
+  case stmt.kind
+  when bind(is_const, names, expressions) then return self:bind(is_const, names, expressions)
+  when assign(targets, expressions) then return self:assign(targets, expressions)
+  when branch(arms, otherwise) then return self:branch(arms, 1, otherwise, stmt.span)
+  when return_values(expressions) then return self:return_values(stmt.span, expressions)
+  when call(expr) then
+    case expr.kind
+    when call() then
+    when named_call() then
+    else
+      const probe? = self.state.probe
+      if probe then
+        case expr.kind
+        when name(name) then if probe:matches(name.span) then probe:lexical(self, true); return nil end
+        when member(receiver, name) then
+          if probe:matches(name.span) then self:member(receiver, name, false); return nil end
+        end
+      end
+      self.state:problem(stmt.span, "ExpectedCall", "only a function call may be used as a statement")
+      return nil
+    end
+    const call? = self:expression(expr, 0)
+    if call then return StatementKind.evaluate(call) end
+    return nil
+  end
+end
+
+local function Frame:statements(block: syntax.Block, items: {Statement})
+  for i = 1, #block.statements do
+    if self.state:cancelled() then return end
+    const stmt = block.statements[i]
+    const kind? = self:statement(stmt)
+    if kind then items[#items + 1] = Statement(stmt.span, kind) end
+  end
+end
+
+local function Frame:block(block: syntax.Block): Block
+  const items: {Statement} = {}
+  self:statements(block, items)
+  return Block(items as const {Statement}, block.span)
+end

@@ -1,0 +1,169 @@
+--- Source occurrences and elaborated operations are separate immutable graphs.
+-- Only this module can publish a checked program.
+local iteration = import "iteration"
+local strings = import "string"
+local source = import "titan-compiler.source"
+local diagnostic = import "titan-compiler.diagnostic"
+local target = import "titan-compiler.target"
+local syntax = import "titan-compiler.syntax"
+local types = import "titan-compiler.types"
+local cmodel = import "titan-compiler.cmodel"
+
+union StorageClass
+  local_value()
+  captured_cell()
+  stable()
+  recovery()
+  foreign_auto()
+end
+
+record Binding
+  const name: string
+  const ty: types.Type
+  const is_const: boolean
+  const storage: StorageClass
+  const span: source.Span
+end
+
+record Function
+  const symbol: types.Callable
+  const parameters: const {Binding}
+  const body: Block
+  const span: source.Span
+end
+
+record Block
+  const statements: const {Statement}
+  const span: source.Span
+end
+
+record Handler
+  const error_binding: Binding
+  const trace_binding: Binding
+  const body: Block
+end
+
+record Statement
+  const span: source.Span
+  const kind: StatementKind
+end
+
+union StatementKind
+  bind(bindings: const {Binding}, values: const {Expression})
+  assign(places: const {PlacePlan}, values: const {Expression})
+  branch(condition: Expression, yes: Block, no: Block?)
+  evaluate(Expression)
+  return_values(values: const {Expression})
+  raise_error(payload: Expression?, trace: Expression?)
+  protected(body: Block, handler: Handler?, cleanup: Block?)
+end
+
+union PlacePlan
+  binding(Binding)
+  field(receiver: Expression, field: types.Field)
+  index(receiver: Expression, key: Expression)
+  global(module: string, name: string)
+end
+
+record Expression
+  const ty: types.Type
+  const span: source.Span
+  const kind: ExpressionKind
+end
+
+union ExpressionKind
+  constant(types.Constant)
+  read(PlacePlan)
+  add(left: Expression, right: Expression)
+  sub(left: Expression, right: Expression)
+  less(left: Expression, right: Expression)
+  convert(source: Expression, plan: types.Conversion)
+  call(CallPlan)
+  construct(owner: types.Owner, fields: const {Expression})
+end
+
+union Callee
+  direct(types.Callable)
+  indirect(value: Expression, signature: types.Signature)
+  foreign(adapter: cmodel.Adapter, pointer: Expression?)
+end
+
+record Actual
+  const expr: Expression
+  const conversion: types.Conversion
+end
+
+union Slot
+  take(actual: integer, projection: integer)
+  omitted(conversion: types.Conversion)
+end
+
+union Demand
+  finite(integer)
+  open(remaining: integer)
+end
+
+record ResultPlan
+  const fixed: const {types.Type}
+  const tail: types.Type?
+  const demand: Demand
+  const lua_request: integer
+end
+
+record CallPlan
+  const callee: Callee
+  const receiver: Expression?
+  const actuals: const {Actual}
+  const slots: const {Slot}
+  const results: ResultPlan
+end
+
+union Imported
+  public(types.InterfaceSnapshot)
+  source(public_view: types.InterfaceSnapshot, private_entries: const {types.Export}, headers: const {cmodel.Header})
+end
+
+record CheckedModule
+  const name: string
+  const target: target.TargetSpec
+  const functions: const {Function}
+  const initializer: Block?
+  const requirements: const {types.Requirement}
+  const environment: cmodel.Environment?
+  local const declared: types.InterfaceSnapshot
+  local const private_entries: const {types.Export}
+end
+
+function CheckedModule:declared_interface(): types.InterfaceSnapshot
+  return self.declared
+end
+
+--- Only a direct source import may request this view. The checker verifies the
+-- marker on the written edge again, even if a resolver supplied a richer view.
+function CheckedModule:source_view(): Imported
+  if self.environment then
+    return Imported.source(self.declared, self.private_entries, self.environment.headers)
+  end
+  return Imported.source(self.declared, self.private_entries, {})
+end
+
+record Fact
+  const span: source.Span
+  const definition: source.Span?
+  const ty: types.Type
+  const detail: string
+  const documentation: types.Document?
+  local const owner: string?
+  local const member: string?
+end
+
+--- Cross-module facts carry a qualified key, not a pointer into another file.
+function Fact:origin(): (string?, string?)
+  return self.owner, self.member
+end
+
+record Check
+  const checked: CheckedModule?
+  const issues: const {diagnostic.Issue}
+  const facts: const {Fact}
+end

@@ -1,0 +1,149 @@
+local union SymbolKind
+  binding(decl: Binding, parameter: boolean)
+  declaration(owner: string, item: types.Export)
+  namespace(owner: string, members: Scope)
+end
+
+local record Symbol
+  const name: string
+  const kind: SymbolKind
+  const definition: source.Span?
+  const documentation: types.Document?
+  const order: integer
+end
+
+local record Scope
+  const parent: Scope?
+  const depth: integer
+  const ordered: {Symbol}
+  const names: {string: Symbol}
+end
+
+local function scope(parent: Scope?): Scope
+  return Scope(parent, parent and parent.depth + 1 or 0, {}, {})
+end
+
+local function Scope:put(symbol: Symbol)
+  self.ordered[#self.ordered + 1] = symbol
+  self.names[symbol.name] = symbol
+end
+
+local record State
+  const module: syntax.ModuleSyntax
+  const destination: target.TargetSpec
+  const cancel: diagnostic.Cancel
+  const top: Scope
+  const first: {string: syntax.Decl}
+  const issues: {diagnostic.Issue}
+  const facts: {Fact}
+  const imports: {types.Import}
+  const requirements: {types.Requirement}
+  const required: {string: boolean}
+  const owners: {string: types.Export}
+  const probe: Probe?
+  stopped: boolean
+end
+
+local function State:cancelled(): boolean
+  self.stopped = self.stopped or self.cancel:cancelled()
+  return self.stopped
+end
+
+local function State:problem(span: source.Span, label: string, message: string)
+  const problem = diagnostic.Diagnostic(span, label, "type error: " .. message)
+  self.issues[#self.issues + 1] = diagnostic.Issue(diagnostic.Stage.check(), diagnostic.Severity.error(),
+                                                 diagnostic.Reason.located(problem))
+end
+
+local function State:fact(span: source.Span, symbol: Symbol, ty: types.Type)
+  local owner: string?, member: string?
+  case symbol.kind
+  when declaration(module) then owner, member = module, symbol.name
+  end
+  self.facts[#self.facts + 1] = {
+    span = span, definition = symbol.definition, ty = ty,
+    detail = symbol.name .. ": " .. ty:display(), documentation = symbol.documentation,
+    owner = owner, member = member,
+  }
+end
+
+local function projection(module: string, item: types.Export): types.Requirement
+  case item
+  when func(symbol) then return types.Requirement.callable(symbol)
+  when variable(name, ty, is_const) then return types.Requirement.variable(module, name, ty, is_const)
+  when record_type(owner, fields, literal) then return types.Requirement.record_shape(owner, fields, literal)
+  when alias(name, ty) then return types.Requirement.alias(module, name, ty)
+  end
+end
+
+local function State:require_entry(module: string, item: types.Export)
+  if module == self.module.name then return end
+  const key = module .. "\0" .. item:name()
+  if self.required[key] then return end
+  self.required[key] = true
+  self.requirements[#self.requirements + 1] = projection(module, item)
+end
+
+-- Parameters and mutable locals share one lexical identity through every
+-- branch. Only declarations without a nil default enter the pending set.
+local record Frame
+  const state: State
+  const current: Scope
+  const pending: {Binding: boolean}
+  dead: boolean
+  const results: const {types.Type}
+  const root: boolean
+  const frontier: integer?
+  const const_initializer: boolean
+end
+
+local function Frame:visible(symbol: Symbol): boolean
+  if self.frontier == nil or symbol.order < self.frontier then return true end
+  case symbol.kind
+  when declaration(_, item) then
+    case item when func() then return true end
+  end
+  return false
+end
+
+local function Frame:lookup(name: string): Symbol?
+  local block: Scope? = self.current
+  while block do
+    const symbol? = block.names[name]
+    if symbol and self:visible(symbol) then return symbol end
+    block = block.parent
+  end
+  return nil
+end
+
+local function Frame:declare(name: syntax.Identifier, ty: types.Type, is_const: boolean,
+                            parameter: boolean, pending: boolean): Binding
+  if name.text == "L" or name.text == "M" then
+    self.state:problem(name.span, "BuiltinShadow", "cannot declare " .. (parameter and "parameter" or "local") ..
+                       " '" .. name.text .. "' because it shadows a built-in local")
+  end
+  const binding = Binding(name.text, ty, is_const, StorageClass.local_value(), name.span)
+  const symbol = Symbol(name.text, SymbolKind.binding(binding, parameter), name.span, nil, #self.current.ordered + 1)
+  self.current:put(symbol)
+  if pending then self.pending[binding] = true end
+  self.state:fact(name.span, symbol, ty)
+  return binding
+end
+
+local function Frame:fork(): Frame
+  const pending: {Binding: boolean} = {}
+  for binding in iteration.pairs(self.pending) do pending[binding] = true end
+  return Frame(self.state, scope(self.current), pending, self.dead, self.results, self.root, self.frontier, self.const_initializer)
+end
+
+-- A path that returns cannot contribute an unassigned local at the join.
+-- Query the original set only: declarations private to an arm never escape.
+local function Frame:meet(yes: Frame, no: Frame?)
+  const yes_live, no_live = not yes.dead, not self.dead and (no == nil or not no.dead)
+  if not yes_live and not no_live then self.dead = true; return end
+  for binding in iteration.pairs(self.pending) do
+    const missing_yes: boolean = yes_live and yes.pending[binding]
+    const missing_no: boolean = no_live and (no == nil or no.pending[binding])
+    if not missing_yes and not missing_no then self.pending[binding] = nil end
+  end
+end

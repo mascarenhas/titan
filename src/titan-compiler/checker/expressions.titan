@@ -1,0 +1,203 @@
+-- A place owns the already-checked receiver and key. Assignment preparation
+-- must never replay either expression when storing the eventual RHS.
+local record Access
+  const place: PlacePlan
+  const ty: types.Type
+  const direct: types.Callable?
+end
+
+local function Frame:use(symbol: Symbol, occurrence: source.Span, write: boolean): Access?
+  const state = self.state
+  case symbol.kind
+  when binding(binding) then
+    if write and binding.is_const then
+      state:problem(occurrence, "ConstLocal", "cannot assign to const local '" .. binding.name .. "'")
+    elseif not write and not self.dead and self.pending[binding] then
+      state:problem(occurrence, "UninitializedLocal", "local variable '" .. binding.name .. "' may be uninitialized when used")
+      self.pending[binding] = nil
+    end
+    state:fact(occurrence, symbol, binding.ty)
+    return Access(PlacePlan.binding(binding), binding.ty, nil)
+  when declaration(module, item) then
+    const own = module == state.module.name
+    state:require_entry(module, item)
+    local ty: types.Type, direct: types.Callable?
+    local forbidden = own and self.frontier ~= nil
+    case item
+    when func(callable) then
+      if write then state:problem(occurrence, "FunctionAssignment", "trying to assign to a function") end
+      ty, direct = types.Type.callable(callable.declared), callable
+    when variable(name, data_type, is_const) then
+      if is_const and (write or (forbidden and self.const_initializer)) then
+        local deferred = false
+        if own then
+          case state.first[name].kind when variable(_, _, init) then deferred = init == nil end
+        end
+        if not write then
+          forbidden = deferred
+        elseif not deferred then
+          state:problem(occurrence, "ConstModuleVariable", "cannot assign to const module variable '" .. name .. "'")
+        elseif not self.root then
+          state:problem(occurrence, "ConstModuleVariable", "const module variable '" .. name ..
+                        "' may only be assigned in its module initializer")
+        end
+      end
+      ty = data_type
+    else
+      state:problem(occurrence, "TypeAsValue", "type '" .. symbol.name .. "' cannot be used as a value")
+      return nil
+    end
+    if forbidden then
+      state:problem(occurrence, "InitializerDependency", "module variable initializer cannot reference this module's variables, functions, or methods")
+    end
+    state:fact(occurrence, symbol, ty)
+    return Access(PlacePlan.global(module, symbol.name), ty, direct)
+  when namespace() then
+    state:problem(occurrence, "ModuleAsValue", "module '" .. symbol.name .. "' cannot be used as a value")
+    return nil
+  end
+end
+
+local function Frame:name(name: syntax.Identifier, write: boolean): Access?
+  const probe? = self.state.probe
+  if probe and probe:matches(name.span) then probe:lexical(self, write); return nil end
+  const symbol? = self:lookup(name.text)
+  if symbol then return self:use(symbol, name.span, write) end
+  self.state:problem(name.span, "UndeclaredVariable", "variable '" .. name.text .. "' not declared")
+  return nil
+end
+
+local function Frame:namespace(receiver: syntax.Expr): (Scope?, string?)
+  case receiver.kind
+  when name(name) then
+    const symbol? = self:lookup(name.text)
+    if name.text == "M" and (not self.frontier or not self.state.first["M"]) then
+      return self.state.top, self.state.module.name
+    end
+    if symbol then
+      case symbol.kind when namespace(owner, members) then return members, owner end
+    end
+  end
+  return nil, nil
+end
+
+local function Frame:member(receiver: syntax.Expr, name: syntax.Identifier, write: boolean): Access?
+  const members?, module? = self:namespace(receiver)
+  const probe? = self.state.probe
+  if members then
+    if probe and probe:matches(name.span) then probe:members(self, members); return nil end
+    const symbol? = members.names[name.text]
+    if symbol and (members ~= self.state.top or self:visible(symbol)) then return self:use(symbol, name.span, write) end
+    if members == self.state.top then
+      self.state:problem(name.span, "UndeclaredVariable", "variable '" .. name.text .. "' not declared")
+    else
+      self.state:problem(name.span, "MissingMember", "member '" .. name.text .. "' not found inside module '" .. module .. "'")
+    end
+    return nil
+  end
+  const base? = self:expression(receiver, 1)
+  if base == nil then return nil end
+  case base.ty
+  when nominal(owner) then
+    const item? = self.state.owners[owner.module .. "\0" .. owner.name]
+    if item then
+      case item
+      when record_type(declared, fields) then
+        if owner:same(declared) then
+          if probe and probe:matches(name.span) then probe:fields(owner, fields); return nil end
+          for i = 1, #fields do
+            const field = fields[i]
+            if field.name == name.text then
+              if write and field.is_const then self.state:problem(name.span, "ConstField", "cannot assign to const field '" .. name.text .. "'") end
+              self.state:require_entry(owner.module, item)
+              return Access(PlacePlan.field(base, field), field.ty, nil)
+            end
+          end
+        end
+      end
+    end
+  end
+  self.state:problem(name.span, "InvalidMember", "trying to access a member of value of type '" .. base.ty:display() .. "'")
+  return nil
+end
+
+local function Frame:index(receiver: syntax.Expr, key: syntax.Expr, write: boolean): Access?
+  const base? = self:expression(receiver, 1)
+  const index? = self:expression(key, 1)
+  if base == nil or index == nil then return nil end
+  local expected: types.Type, result: types.Type
+  case base.ty
+  when array(qualifier, element) then
+    if write then
+      case qualifier
+      when mutable() then
+      else self.state:problem(receiver.span, "ConstArray", "cannot assign to an element of a const array")
+      end
+    end
+    expected, result = integer_type, element:optional()
+  when map(key_type, element) then expected, result = key_type, element:optional()
+  else
+    self.state:problem(receiver.span, "InvalidIndex", "expression in indexing is not an array, map, C pointer, C array, or owned C array but " .. base.ty:display())
+    return nil
+  end
+  const adjusted? = self.state:adjust(index, expected, "indexing")
+  if adjusted == nil then return nil end
+  return Access(PlacePlan.index(base, adjusted), result, nil)
+end
+
+local function Frame:access(expr: syntax.Expr, write: boolean): Access?
+  case expr.kind
+  when name(name) then return self:name(name, write)
+  when member(receiver, name) then return self:member(receiver, name, write)
+  when index(receiver, key) then return self:index(receiver, key, write)
+  else
+    self.state:problem(expr.span, "NotAssignable", "left-hand side of assignment is not an assignable variable")
+    return nil
+  end
+end
+
+local function Frame:binary(span: source.Span, left: syntax.Expr, op: syntax.BinaryOp,
+                            right: syntax.Expr, token: source.Span): Expression?
+  const a? = self:expression(left, 1)
+  const b? = self:expression(right, 1)
+  if a == nil or b == nil then return nil end
+  local kind: ExpressionKind, ty: types.Type
+  case op
+  when add() then kind, ty = ExpressionKind.add(a, b), integer_type
+  when sub() then kind, ty = ExpressionKind.sub(a, b), integer_type
+  when lt() then kind, ty = ExpressionKind.less(a, b), boolean_type
+  else
+    self.state:problem(token, "UnsupportedOperator", "operator '" .. token:text() .. "' is not supported by the scalar checker")
+    return nil
+  end
+  if not a.ty:same(integer_type) or not b.ty:same(integer_type) then
+    const side = a.ty:same(integer_type) and "right" or "left"
+    const found = side == "left" and a.ty or b.ty
+    const family = ty:same(boolean_type) and "relational" or "arithmetic"
+    self.state:problem(span, "OperandType", side .. " hand side of " .. family .. " expression is a " .. found:display() .. " instead of a number")
+    return nil
+  end
+  return Expression(ty, span, kind)
+end
+
+local function Frame:expression(expr: syntax.Expr, demand: integer): Expression?
+  const span = expr.span
+  case expr.kind
+  when literal(item) then return literal(span, item)
+  when unary(_, operand, token) then
+    self:expression(operand, 1)
+    self.state:problem(token, "UnsupportedOperator", "operator '" .. token:text() .. "' is not supported by the scalar checker")
+    return nil
+  when binary(left, op, right, token) then return self:binary(span, left, op, right, token)
+  when group(inner) then
+    const result? = self:expression(inner, 1)
+    if result then return Expression(result.ty, span, result.kind) end
+    return nil
+  when call(callee, args) then return self:call(span, callee, args, nil, nil, demand)
+  when named_call(callee, args, opener) then return self:call(span, callee, {}, args, opener, demand)
+  else
+    const access? = self:access(expr, false)
+    if access == nil then return nil end
+    return Expression(access.ty, span, ExpressionKind.read(access.place))
+  end
+end

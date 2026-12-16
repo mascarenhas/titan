@@ -1,0 +1,247 @@
+union Quality
+  complete()
+  partial()
+  unresolved()
+end
+
+union Context
+  lexical()
+  type_name()
+  dot()
+  colon()
+  foreign()
+  import_name()
+end
+
+union CandidateKind
+  local_var()
+  module_var()
+  parameter()
+  func()
+  method()
+  static_func()
+  field()
+  record_type()
+  union_type()
+  interface_type()
+  variant()
+  type_alias()
+  module_name()
+  foreign_decl()
+  keyword()
+end
+
+record Candidate
+  const name: string
+  const kind: CandidateKind
+  const detail: string
+  const owner_key: string
+  const lookup_key: string
+  const context: Context
+  const scope_depth: integer
+  const order: integer
+  const documentation: types.Document?
+end
+
+record CompletionRequest
+  const base: Analysis
+  const overlays: const {Overlay}
+  const caret: Point
+end
+
+record Completion
+  const quality: Quality
+  const context: Context
+  const replacement: Range
+  const candidates: const {Candidate}
+end
+
+--- The resolver reassembles this one disposable file with the other selected
+-- contributors and obtains checker.observe against its captured catalog.
+record Prepared
+  const file: source.SourceFile
+  const hole: source.Span?
+  const replacement: Range
+  const context: Context
+end
+
+function Prepared:original_byte(offset: integer): integer
+  const hole? = self.hole
+  if hole == nil or offset <= hole.first then return offset end
+  if offset < hole.limit then return self.replacement.first end
+  return offset - hole.limit + self.replacement.limit
+end
+
+local function name_start(char: string): boolean
+  return (char >= "A" and char <= "Z") or (char >= "a" and char <= "z") or char == "_"
+end
+
+local function digit(char: string): boolean
+  return char >= "0" and char <= "9"
+end
+
+local function name_byte(char: string): boolean
+  return name_start(char) or digit(char)
+end
+
+local function char_at(bytes: string, offset: integer): string
+  return strings.sub(bytes, offset, offset)
+end
+
+local function long_limit(bytes: string, start: integer): (integer?, integer?, integer?)
+  if char_at(bytes, start) ~= "[" then return nil, nil, nil end
+  local cursor = start + 1
+  while char_at(bytes, cursor) == "=" do cursor = cursor + 1 end
+  if char_at(bytes, cursor) ~= "[" then return nil, nil, nil end
+  const close = "]" .. strings.sub(bytes, start + 1, cursor - 1) .. "]"
+  const first?, last? = strings.find(bytes, close, cursor + 1)
+  if not last then return #bytes + 2, cursor + 1, #bytes + 1 end
+  return last + 1, cursor + 1, first
+end
+
+local function quote_limit(bytes: string, start: integer, quote: string): integer
+  local cursor = start + 1
+  while cursor <= #bytes do
+    const char = char_at(bytes, cursor)
+    if char == quote then return cursor + 1 end
+    if char == "\\" then cursor = cursor + 1 end
+    cursor = cursor + 1
+  end
+  return #bytes + 2
+end
+
+local function numeric_limit(bytes: string, start: integer): integer
+  local cursor = start
+  while cursor <= #bytes do
+    const char = char_at(bytes, cursor)
+    if char == "e" or char == "E" or char == "p" or char == "P" then
+      const next_char = char_at(bytes, cursor + 1)
+      if next_char == "+" or next_char == "-" then cursor = cursor + 1 end
+    elseif not name_byte(char) and char ~= "." then break end
+    cursor = cursor + 1
+  end
+  return cursor
+end
+
+-- Completion also runs on incomplete buffers. Scan only through the caret;
+-- skip strings/comments as whole tokens, including unterminated long forms.
+local function leaf(bytes: string, caret: integer): (integer, integer, Context, boolean)
+  local cursor = 1
+  local context = Context.lexical()
+  local importing = false
+  while cursor <= #bytes and cursor <= caret do
+    const char = char_at(bytes, cursor)
+    if cursor == caret and not name_start(char) then break end
+    if char == "-" and char_at(bytes, cursor + 1) == "-" then
+      local limit? = long_limit(bytes, cursor + 2)
+      if not limit then
+        const newline? = strings.find(bytes, "\n", cursor + 2)
+        limit = newline and newline + 1 or #bytes + 2
+      end
+      if caret < limit then return caret, caret, context, false end
+      cursor = limit
+    elseif char == "\"" or char == "'" or char == "[" then
+      local limit?, first?, last? = long_limit(bytes, cursor)
+      if char ~= "[" then
+        limit = quote_limit(bytes, cursor, char)
+        first, last = cursor + 1, limit - 1
+      end
+      if limit and caret < limit then
+        if importing and caret >= first and caret <= last then return first, last, Context.import_name(), false end
+        return caret, caret, context, false
+      end
+      cursor = limit or cursor + 1
+      context, importing = Context.lexical(), false
+    elseif name_start(char) then
+      const first = cursor
+      repeat cursor = cursor + 1 until not name_byte(char_at(bytes, cursor))
+      if caret <= cursor then return first, cursor, context, true end
+      importing = strings.sub(bytes, first, cursor - 1) == "import"
+      context = Context.lexical()
+    elseif digit(char) or (char == "." and digit(char_at(bytes, cursor + 1))) then
+      cursor = numeric_limit(bytes, cursor)
+      if caret <= cursor then return caret, caret, context, false end
+      context, importing = Context.lexical(), false
+    else
+      if char > " " then
+        if char == "." then context = Context.dot()
+        elseif char == ":" then context = Context.colon()
+        else context = Context.lexical() end
+        importing = importing and char == "("
+      end
+      cursor = cursor + 1
+    end
+  end
+  return caret, caret, context, true
+end
+
+function prepare(request: CompletionRequest): diagnostic.Result<|Prepared|>
+  const issue? = validate_overlays(request.overlays)
+  if issue then return diagnostic.Result.failed({issue}) end
+  const point = request.caret
+  const path = point.canonical_path
+  local file: source.SourceFile?
+  const tree? = request.base:syntax(path)
+  if tree then file = tree.file end
+  for i = 1, #request.overlays do
+    const overlay = request.overlays[i]
+    if overlay:path() == path then
+      case overlay
+      when replace(revision) then file = revision
+      when remove() then file = nil
+      end
+    end
+  end
+  if not file or not valid_point(file, point) then
+    return diagnostic.Result.failed({request_issue(path, "InvalidCaret", "caret is not a byte boundary in the selected revision")})
+  end
+  const first, limit, context, replace = leaf(file.bytes, point.offset)
+  const replacement = Range(path, point.revision, first, limit)
+  if not replace then return diagnostic.Result.ok(Prepared(file, nil, replacement, context)) end
+  const marker = "__titan_completion"
+  const bytes = strings.sub(file.bytes, 1, first - 1) .. marker .. strings.sub(file.bytes, limit)
+  const copy = source.SourceFile(file.display_path, path, bytes, file.revision)
+  return diagnostic.Result.ok(Prepared(copy, source.Span(copy, first, first + #marker), replacement, context))
+end
+
+local function candidate_kind(kind: checker.SuggestionKind): CandidateKind
+  case kind
+  when local_var() then return CandidateKind.local_var()
+  when parameter() then return CandidateKind.parameter()
+  when module_name() then return CandidateKind.module_name()
+  when primitive() then return CandidateKind.keyword()
+  when field() then return CandidateKind.field()
+  when declaration(item) then
+    case item
+    when func() then return CandidateKind.func()
+    when variable() then return CandidateKind.module_var()
+    when record_type() then return CandidateKind.record_type()
+    when alias() then return CandidateKind.type_alias()
+    end
+  end
+end
+
+local function context_for(lookup: checker.Lookup): Context
+  case lookup
+  when lexical() then return Context.lexical()
+  when dot() then return Context.dot()
+  when type_name() then return Context.type_name()
+  end
+end
+
+function Prepared:finish(observation: checker.Observation?): Completion
+  if not self.hole or not observation or not observation.lookup then
+    return Completion(Quality.unresolved(), self.context, self.replacement, {})
+  end
+  const context = context_for(observation.lookup)
+  const candidates: {Candidate} = {}
+  for i = 1, #observation.suggestions do
+    const item = observation.suggestions[i]
+    local owner = "module:" .. item.owner
+    case item.kind when field() then owner = "nominal:" .. item.owner end
+    candidates[i] = Candidate(item.name, candidate_kind(item.kind), item.detail, owner, item.name,
+                              context, item.depth, item.order, item.documentation)
+  end
+  const quality = observation.partial and Quality.partial() or Quality.complete()
+  return Completion(quality, context, self.replacement, candidates as const {Candidate})
+end

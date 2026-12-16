@@ -37,6 +37,8 @@ do
     peg.define_value("freeze", freeze), peg.define_value("checked", checked_list),
     peg.define_value("identifier", identifier), peg.define_value("program", program),
     peg.define_value("top_variable", top_variable), peg.define_value("top_function", top_function),
+    peg.define_value("import_decl", import_decl), peg.define_value("named", Suffix.named),
+    peg.define_value("argument", syntax.NamedArgument.new),
     peg.define_value("annotation", annotation), peg.define_value("parameter", syntax.Parameter.new),
     peg.define_value("block", block), peg.define_value("binding", binding),
     peg.define_value("bind", bind), peg.define_value("candidate", candidate),
@@ -66,7 +68,11 @@ do
     anyname <- (%file {} {%ANYNAME} {}) -> identifier S
 
     declstart <- ';' / variablehead / %LOCAL / %FUNCTION
-    decl <- ';' S / &variablehead variable^AssignVar / &(%LOCAL S %FUNCTION / %FUNCTION) func^NameFunc
+    decl <- ';' S / &(%LOCAL S %NAME S %ASSIGN S %IMPORT) importdecl
+          / &variablehead variable^AssignVar / &(%LOCAL S %FUNCTION / %FUNCTION) func^NameFunc
+    importdecl <- (%file {} %LOCAL S name %ASSIGN S %IMPORT S
+                   ('(' S {} %STRING^StringLParImport {} S ')'^RParImport {}
+                   / {} %STRING^StringImport {} %absent)) -> import_decl S
     variablehead <- %ANYNAME S (':' / %ASSIGN) / %LOCAL S %ANYNAME S (':' / %ASSIGN)
                   / %CONST S %ANYNAME S (':' / %ASSIGN) / %LOCAL S %CONST S %ANYNAME S (':' / %ASSIGN)
     localopt <- %LOCAL S !(':' / %ASSIGN) %yes / %no
@@ -113,10 +119,15 @@ do
           / (%file {} '(' S exp^ExpSimpleExp ')'^RParSimpleExp {}) -> group_expr S
     scalar <- %NUMBER / %NIL %nil_literal / %TRUE %true_literal / %FALSE %false_literal
     string_expr <- (%file {} (%STRING -> text) {}) -> literal_expr S
-    suffixstart <- %DOT / '(' / %LBRACKET / string_start
+    suffixstart <- %DOT / '(' / '{' / %LBRACKET / string_start
     suffix <- (%DOT S anyname^NameDotExpSuf) -> member
             / ('(' S (&start exprs^ExpExpList / empty) ')'^RParFuncArgs {}) -> call S
+            / ({} '{' S namedargs '}'^RCurlyNamedArgs {}) -> named S
             / (%LBRACKET S exp^ExpExpSuf ']'^RBracketExpSuf {}) -> index S
             / string_expr -> string_call
+    namedargs <- ((fresh (!'}' argument^NameNamedArg
+                 (separator !'}' &. argument^NameNamedArg)* separator?)?) ~> append) -> freeze
+    argument <- (anyname %ASSIGN^AssignNamedArg S exp^ExpNamedArg) -> argument
+    separator <- [,;] S
   ]==], defs)
 end

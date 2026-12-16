@@ -37,6 +37,12 @@ local function binding(name: syntax.Identifier, preserve: boolean, typ: syntax.T
   return syntax.Binding(name, typ, preserve)
 end
 
+local function import_decl(file: source.SourceFile, first: integer, name: syntax.Identifier,
+                           start: integer, path: string, finish: integer, limit: integer?): syntax.Decl
+  const kind = syntax.DeclKind.import_module(name, path, source.Span(file, start, finish))
+  return syntax.Decl(source.Span(file, first, limit or finish), true, kind)
+end
+
 local function top_variable(file: source.SourceFile, first: integer, is_local: boolean,
                             is_const: boolean, name: syntax.Identifier, typ: syntax.TypeSyntax?,
                             expr: syntax.Expr?): syntax.Decl

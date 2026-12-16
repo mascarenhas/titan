@@ -1,3 +1,4 @@
+local strings = import "string"
 local source = import "titan-compiler.source"
 
 record Identifier
@@ -76,6 +77,11 @@ record Expr
   const kind: ExprKind
 end
 
+record NamedArgument
+  const name: Identifier
+  const expression: Expr
+end
+
 union ExprKind
   name(Identifier)
   literal(Literal)
@@ -83,6 +89,7 @@ union ExprKind
   binary(left: Expr, op: BinaryOp, right: Expr, operator_span: source.Span)
   group(Expr)
   call(callee: Expr, arguments: const {Expr})
+  named_call(callee: Expr, arguments: const {NamedArgument}, opener: source.Span)
   member(receiver: Expr, name: Identifier)
   index(receiver: Expr, key: Expr)
 end
@@ -117,6 +124,7 @@ record Decl
 end
 
 union DeclKind
+  import_module(name: Identifier, path: string, literal: source.Span)
   func(name: Identifier, parameters: const {Parameter}, results: const {TypeSyntax}, body: Block)
   variable(is_const: boolean, binding: Binding, initializer: Expr?)
 end
@@ -125,4 +133,28 @@ record FileSyntax
   const file: source.SourceFile
   const declarations: const {Decl}
   const initializer: Block?
+end
+
+record ModuleSyntax
+  const name: string
+  const files: const {FileSyntax}
+  const declarations: const {Decl}
+  const initializer: Block?
+end
+
+local const standard: {string: boolean} = {
+  ["coroutine"] = true, ["uv"] = true, ["async"] = true, ["timer"] = true,
+  ["io"] = true, ["fs"] = true, ["path"] = true, ["net"] = true, ["ssl"] = true,
+  ["url"] = true, ["http"] = true, ["websocket"] = true, ["os"] = true, ["peg"] = true,
+  ["string"] = true, ["test"] = true, ["lua"] = true, ["math"] = true, ["gc"] = true,
+  ["iteration"] = true, ["reflect"] = true, ["sqlite3"] = true, ["json"] = true,
+  ["protobuf"] = true, ["transfer"] = true, ["thread"] = true, ["browser"] = true,
+}
+
+--- A source marker applies to this edge only, before shorthand expansion.
+function normalize_import(path: string): (string, boolean)
+  const required = strings.sub(path, -6) == ".titan"
+  const name = required and strings.sub(path, 1, -7) or path
+  if standard[name] then return "titan." .. name, required end
+  return name, required
 end
