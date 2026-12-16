@@ -131,7 +131,7 @@ local function c_numeric(ty: cmodel.CType): boolean
   end
 end
 
-local function Frame:cast(span: source.Span, written: syntax.Expr, annotation: syntax.TypeSyntax): Expression?
+local function Frame:cast_target(annotation: syntax.TypeSyntax): types.Type?
   local target: types.Type?
   if self.raw then
     -- An unprefixed name in a raw body belongs to the C namespace.
@@ -143,25 +143,5 @@ local function Frame:cast(span: source.Span, written: syntax.Expr, annotation: s
     else self.state:problem(annotation.span, "ExpectedCType", "expected an unprefixed C type")
     end
   else target = self.state:resolve(annotation) end
-  const expr? = self:expression(written, 1, target)
-  if not expr or not target then return nil end
-  if expr.ty:same(target) then return Expression(target, span, expr.kind) end
-  if expr.ty:same(value_type) then
-    case target
-    when foreign() then
-    else return Expression(target, span, ExpressionKind.convert(expr, types.Conversion.dynamic(target)))
-    end
-  end
-  case target
-  when foreign(to) then
-    case expr.ty
-    when foreign(from) then
-      if c_numeric(from) and c_numeric(to) then
-        return Expression(target, span, ExpressionKind.convert(expr, types.Conversion.foreign(to)))
-      end
-    end
-  end
-  const adjusted? = self.state:adjust(expr, target, "cast")
-  if not adjusted then return nil end
-  return Expression(target, span, adjusted.kind)
+  return target
 end

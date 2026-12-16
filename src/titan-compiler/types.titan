@@ -100,6 +100,15 @@ record Callable
   const scheme: Scheme?
 end
 
+--- An invocation never changes the declaration's erased native entry.
+record Application
+  const declaration: Callable
+  const owner_args: const {Type}
+  const function_args: const {Type}
+  const applied: Signature
+  const erased: Signature
+end
+
 record Field
   const name: string
   const ty: Type
@@ -204,6 +213,64 @@ union Conversion
   int_to_float()
   wrap(Type)
   foreign(cmodel.CType)
+end
+
+--- Frozen use-site plans shared with lowering. These are not declarations
+-- and are never serialized as part of a provider's public interface.
+union Absence
+  keep_nil()
+  require_present()
+  map_absent(nil_conversion: Conversion)
+end
+
+union Adjustment
+  scalar(Conversion)
+  from_foreign(target: Type)
+  view(target: Type)
+  callable(CallableAdapter)
+  wrapper(concrete: Type, interface_type: Type)
+  optional(absent: Absence, wrap_target: boolean, inner: Adjustment)
+  array_freeze()
+  array_check(qualifier: Qualifier)
+end
+
+--- Positions are one-based. Tail starts after the fixed prefix in the
+-- corresponding signature. A discarded slot is never projected or guarded.
+union AdapterAction
+  slot(position: integer, plan: Adjustment)
+  fill_nil(position: integer, target: Type)
+  ignore(position: integer)
+  into_tail(position: integer, plan: Adjustment)
+  from_tail(position: integer, plan: Adjustment, absent: Absence)
+  tail(plan: Adjustment)
+  discard_tail()
+end
+
+record CallableAdapter
+  const source: Signature
+  const target: Signature
+  const inputs: const {AdapterAction}
+  const outputs: const {AdapterAction}
+end
+
+record FieldMapping
+  const source: Field
+  const target: Field
+  const adjustment: Adjustment
+end
+
+record MethodMapping
+  const source: Callable
+  const target: Callable
+  const adapter: CallableAdapter?
+  const direct: boolean
+end
+
+record Witness
+  const concrete: Type
+  const interface_type: Type
+  const fields: const {FieldMapping}
+  const methods: const {MethodMapping}
 end
 
 function Owner:same(other: Owner): boolean
@@ -331,6 +398,113 @@ function Type:accepts_nil(): boolean
     case cmodel.normalized(ty) when pointer() then return true else return false end
   else return false
   end
+end
+
+--- A traversal belongs to one binder environment. Reuse its source-identity
+-- memo over every fixed parameter, result and tail, never across environments.
+record Substitution
+  local const binder: Binder?
+  local const arguments: const? {Type}
+  local const owner_scheme: Scheme?
+  local const local_scheme: Scheme?
+  local const cache: {Type: Type}
+end
+
+function instantiate(scheme: Scheme, args: const? {Type}): Substitution
+  return Substitution(scheme.binder, args, nil, nil, {})
+end
+
+local function erasure(owner: Scheme?, fn: Scheme?): Substitution
+  return Substitution(nil, {}, owner, fn, {})
+end
+
+local function Substitution:list(items: const {Type}): const {Type}
+  local changed: {Type}?
+  for i = 1, #items do
+    const item = self:rewrite(items[i])
+    if not changed and item ~= items[i] then
+      changed = {}
+      for j = 1, i - 1 do changed[j] = items[j] end
+    end
+    if changed then changed[i] = item end
+  end
+  if changed then
+    const result = changed
+    return result as const {Type}
+  end
+  return items
+end
+
+function Substitution:signature(sig: Signature): Signature
+  const inputs, results = self:list(sig.inputs), self:list(sig.results)
+  const vararg? = sig.vararg and self:rewrite(sig.vararg)
+  const flex? = sig.flex and self:rewrite(sig.flex)
+  if inputs == sig.inputs and results == sig.results and vararg == sig.vararg and flex == sig.flex then return sig end
+  return Signature(inputs, vararg, results, flex)
+end
+
+local function Substitution:parameter(ty: Type, binder: Binder, ordinal: integer): Type
+  if self.binder then
+    if self.binder:same(binder) then return self.arguments[ordinal + 1] or ty end
+    return ty
+  end
+  local scheme? = self.owner_scheme
+  if self.local_scheme and self.local_scheme.binder:same(binder) then scheme = self.local_scheme end
+  if not scheme or not scheme.binder:same(binder) then raise "unbound type parameter during erasure" end
+  const constraint? = scheme.parameters[ordinal + 1].constraint
+  if not constraint then return Type.value() end
+  return self:rewrite(constraint)
+end
+
+-- Only rewrite leaves of this declaration. A replacement can itself be a
+-- rigid leaf of an enclosing scope and must not be rewritten a second time.
+function Substitution:rewrite(ty: Type): Type
+  const hit? = self.cache[ty]
+  if hit then return hit end
+  local result = ty
+  case ty
+  when parameter(binder, ordinal) then result = self:parameter(ty, binder, ordinal)
+  when nominal(owner, arguments) then
+    if #arguments > 0 then
+      if self.binder then
+        const applied = self:list(arguments)
+        if applied ~= arguments then result = Type.nominal(owner, applied) end
+      else result = Type.nominal(owner, {}) end
+    end
+  when option(inner) then
+    const item = self:rewrite(inner)
+    if item ~= inner then result = item:optional() end
+  when array(qualifier, element) then
+    const item = self:rewrite(element)
+    if item ~= element then result = Type.array(qualifier, item:required()) end
+  when map(key, element) then
+    const k, item = self:rewrite(key), self:rewrite(element)
+    if k ~= key or item ~= element then result = Type.map(k, item:required()) end
+  when callable(sig) then
+    const mapped = self:signature(sig)
+    if mapped ~= sig then result = Type.callable(mapped) end
+  else return ty
+  end
+  self.cache[ty] = result
+  return result
+end
+
+function rigid_arguments(scheme: Scheme?): const {Type}
+  if not scheme then return {} end
+  const arguments: {Type} = {}
+  for i = 1, #scheme.parameters do
+    arguments[i] = Type.parameter(scheme.binder, i - 1, scheme.parameters[i].name)
+  end
+  return arguments as const {Type}
+end
+
+--- Erase a validated declaration under its exact owner and callable scopes.
+function erase_signature(sig: Signature, owner: Scheme?, fn: Scheme?): Signature
+  return erasure(owner, fn):signature(sig)
+end
+
+function erase(ty: Type, owner: Scheme?, fn: Scheme?): Type
+  return erasure(owner, fn):rewrite(ty)
 end
 
 local function display_list(items: const {Type}, tail: Type?): string

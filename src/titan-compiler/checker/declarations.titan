@@ -85,7 +85,7 @@ local function State:forward_alias(target: types.Type): types.Type
   case target
   when nominal(owner) then
     const scheme? = self:owner_scheme(owner)
-    if scheme then return types.Type.nominal(owner, rigid_arguments(scheme)) end
+    if scheme then return types.Type.nominal(owner, types.rigid_arguments(scheme)) end
   end
   return target
 end
@@ -216,7 +216,7 @@ local function State:owner_scheme(owner: types.Owner): types.Scheme?
 end
 
 local function State:owner_type(owner: types.Owner): types.Type
-  return types.Type.nominal(owner, rigid_arguments(self:owner_scheme(owner)))
+  return types.Type.nominal(owner, types.rigid_arguments(self:owner_scheme(owner)))
 end
 
 local function State:annotation_application(id: syntax.Identifier, owner: types.Owner,

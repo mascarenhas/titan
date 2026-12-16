@@ -493,6 +493,179 @@ function test_case_flow_and_hidden_inventory(_: test.Context)
   reject("function f() case 42 when a() then end end", "CaseType")
 end
 
+function test_private_shape_authority(_: test.Context)
+  const lib = library([[record Row local key: integer name:string end
+local type Alias = Row
+union Result ok() local failed(string) end
+local function hidden() end]])
+  const rich = lib:source_view()
+  const plain = checked(consumer("local p = import 'utils'", rich))
+  test.assert(#plain:source_shapes() == 0)
+  const code = "local p = import 'utils' local u = import 'utils.titan' local v = import 'utils.titan'"
+  const client = checked(inspect(assemble(file("app", code, 1)), {rich, rich, rich}))
+  const shapes = client:source_shapes()
+  test.assert(#shapes == 2)
+  case shapes[1]
+  when record_type(owner, fields, literal_allowed) then
+    test.assert(literal_allowed and owner.name == "Row" and fields[1].name == "key" and fields[2].logical_index == 1)
+  else raise "private field inventory missing" end
+  case shapes[2]
+  when union_type(_, variants, count) then
+    test.assert(count == 2 and variants[2].name == "failed" and variants[2].tag == 1)
+  else raise "private union inventory missing" end
+  const tree = ok(checker.assemble("next", {parse(file("next", "local app = import 'app.titan'", 1))}))
+  const transitive = checked(inspect(tree, {client:source_view()}))
+  test.assert(#transitive:source_shapes() == 0 and #client:declared_interface().exports == 0)
+end
+
+function test_interface_fields_and_dispatch(_: test.Context)
+  const module = program([[interface View
+  n: float
+  function read(i: integer): integer
+  label: string
+  function exact(): string
+end
+record Row const label: string const n: integer end
+function Row:exact(): string return self.label end
+function Row:read(key: value): value return key end
+function view(r: Row): View return r end
+function call(v: View): integer return v:read{i=3} end
+function maybe(r: Row?): View? return r end
+function tag(r: Row): boolean return r is View end]])
+  const witness = module.witnesses[1]
+  test.assert(#module.witnesses == 1 and witness.concrete:display() == "app.Row")
+  test.assert(witness.interface_type:display() == "app.View" and #witness.fields == 2 and #witness.methods == 2)
+  test.assert(witness.fields[1].source.logical_index == 1 and witness.fields[1].target.logical_index == 0)
+  test.assert(witness.fields[2].source.logical_index == 0 and witness.fields[2].target.logical_index == 1)
+  case witness.fields[1].adjustment
+  when scalar(plan) then case plan when int_to_float() then else raise "expected numeric snapshot" end
+  else raise "missing snapshot conversion" end
+  const slot = witness.methods[1]
+  test.assert(not slot.direct and slot.source.name == "read" and slot.target.names[1] == "i")
+  test.assert(slot.adapter ~= nil and #slot.adapter.inputs == 1 and #slot.adapter.outputs == 1)
+  case slot.adapter.inputs[1]
+  when slot(_, plan) then
+    case plan when scalar(step) then case step when wrap() then else raise "not injected" end
+    else raise "missing input injection" end
+  else raise "expected a fixed input" end
+  case slot.adapter.outputs[1]
+  when slot(_, plan) then
+    case plan when scalar(step) then case step when strict() then else raise "not projected" end
+    else raise "missing output projection" end
+  else raise "expected a fixed output" end
+  test.assert(witness.methods[2].direct and not witness.methods[2].adapter)
+  const invocation = call(returned(module.functions[5].body))
+  test.assert(read_binding(invocation.receiver) == module.functions[5].parameters[1])
+  case invocation.callee when direct(fn) then test.assert(fn == slot.target) else raise "missing interface method" end
+  case returned(module.functions[6].body).kind
+  when adjust(_, plan) then
+    case plan
+    when optional(absent, wrapped, inner) then
+      test.assert(wrapped)
+      case absent when keep_nil() then else raise "nil was not preserved" end
+      case inner when wrapper() then else raise "missing nested witness" end
+    else raise "expected option map" end
+  else raise "missing optional wrapper" end
+  case returned(module.functions[7].body).kind
+  when type_test(_, target, plan) then
+    test.assert(target:same(witness.interface_type))
+    case plan when wrapper() then else raise "missing nominal predicate" end
+  else raise "is allocated a wrapper" end
+  const tested = program("interface I x:integer end record R const x:integer end function f(r:R):boolean return r is I end")
+  test.assert(#tested.witnesses == 0)
+end
+
+function test_interface_authority_and_failures(_: test.Context)
+  const lib = library([[record Row local const key: integer end
+function Row:get(): integer return self.key end]])
+  const impl = [[interface Read function get(): integer end function convert(r: u.Row): Read return r end]]
+  const imported = checked(consumer("local u = import 'utils' " .. impl, lib:source_view()))
+  const mapping = imported.witnesses[1].methods[1]
+  test.assert(not mapping.direct and mapping.adapter ~= nil and mapping.source.module == "utils")
+  const private = "interface Key key:integer end function convert(r:u.Row):Key return r end"
+  expect_error(consumer("local u = import 'utils' " .. private, lib:source_view()), "InterfaceMismatch")
+  const visible = checked(consumer("local u = import 'utils.titan' " .. private, lib:source_view()))
+  test.assert(visible.witnesses[1].fields[1].source.name == "key")
+  reject("interface I end", "EmptyInterface")
+  reject("interface I x: integer x:string end", "DuplicateMember")
+  reject("interface I x: integer function x() end", "MemberConflict")
+  const header = "interface I x: integer end "
+  const tail = " function cast(r:R):I return r end"
+  const issue = reject(header .. "record R x: integer end" .. tail, "InterfaceMismatch")
+  test.assert(issue.message == "type error: record 'app.R' does not implement interface 'app.I': field 'x' is mutable; a const field is required")
+  reject(header .. "union R x(integer) end" .. tail, "InterfaceMismatch")
+  reject(header .. "interface R x:integer end" .. tail, "TypeMismatch")
+  reject(header .. "record R const x:integer end function f(r:{R}):{I} return r end", "TypeMismatch")
+  reject("interface I function m(x:integer) end record R end function R:m(x:float) end" .. tail, "InterfaceMismatch")
+  const recursive = program([[interface Tree next: Tree? end record Node const next: Node? end
+function project(node:Node):Tree return node end]])
+  test.assert(#recursive.witnesses == 1 and recursive.witnesses[1].fields[1].source.name == "next")
+end
+
+function test_directional_adapters_and_predicates(_: test.Context)
+  const module = program([[function ignore(x:value, y:string?):integer return 3 end
+function adapt():function(integer):(value, string?) return ignore end
+function check(x:value):boolean return x is integer end
+function cast(x:value):integer return x as integer end
+function strict(x:value):integer return x end
+function freeze(xs:{integer}):const {integer} return xs as const {integer} end
+function project(xs:const? {integer}):{integer} return xs as {integer} end]])
+  case returned(module.functions[2].body).kind
+  when adjust(_, plan) then
+    case plan
+    when callable(adapter) then
+      case adapter.inputs[2] when fill_nil(i, ty) then test.assert(i == 2 and ty:accepts_nil())
+      else raise "missing nil input" end
+      case adapter.outputs[2] when fill_nil(i, ty) then test.assert(i == 2 and ty:accepts_nil())
+      else raise "missing nil result" end
+    else raise "missing callable conversion" end
+  else raise "not an adapted function" end
+  case returned(module.functions[3].body).kind
+  when type_test(input, _, plan) then
+    test.assert(read_binding(input).name == "x")
+    case plan when scalar(step) then case step when dynamic() then else raise "missing dynamic acceptance" end
+    else raise "wrong predicate" end
+  else raise "expected nonthrowing predicate" end
+  case returned(module.functions[4].body).kind
+  when convert(_, plan) then case plan when dynamic() then else raise "missing dynamic cast" end
+  else raise "expected checked cast" end
+  case returned(module.functions[5].body).kind
+  when convert(_, plan) then case plan when strict() then else raise "implicit conversion used dynamic policy" end
+  else raise "expected strict assignment" end
+  case returned(module.functions[6].body).kind
+  when adjust(_, plan) then case plan when array_freeze() then else raise "missing array freeze" end
+  else raise "lost qualifier adjustment" end
+  case returned(module.functions[7].body).kind
+  when adjust(_, plan) then case plan when array_check() then else raise "missing qualifier check" end
+  else raise "lost checked qualifier" end
+  reject("function f(x:integer): boolean return x is string end", "InvalidCast")
+  reject("function f(x:integer): string return x as string(1) end", "CountedString")
+  reject("function f(x:const {integer}): {integer} return x as {integer} end", "InvalidCast")
+  reject("function f(x:function(integer)):function(float) return x end", "TypeMismatch")
+  reject("function f(x:function()):function():integer return x end", "TypeMismatch")
+end
+
+function test_erasure_shared_components(_: test.Context)
+  const owner = types.Owner("app", "Box", types.OwnerKind.record_type())
+  const owner_id = types.Binder("app", owner, types.BinderKind.nominal(), "Box", 1)
+  const method_id = types.Binder("app", owner, types.BinderKind.method(), "map", 1)
+  const iface = types.Owner("app", "Read", types.OwnerKind.interface_type())
+  const outer = types.Scheme(owner_id, {types.Parameter("A", nil)})
+  const rigid = types.Type.parameter(owner_id, 0)
+  const local_id = types.Type.parameter(method_id, 0)
+  const constraint = types.Type.nominal(iface, {rigid})
+  const own = types.Scheme(method_id, {types.Parameter("B", constraint)})
+  local pair = types.Type.map(rigid, local_id)
+  for _ = 1, 20 do pair = types.Type.map(pair, pair) end
+  const declared = types.Signature({pair, rigid:optional()}, local_id, {pair}, pair)
+  const erased = types.erase_signature(declared, outer, own)
+  test.assert(erased.inputs[1] == erased.results[1] and erased.flex == erased.results[1])
+  test.assert(erased.inputs[2]:same(types.Type.value()) and erased.vararg:same(types.Type.nominal(iface, {})))
+  const more = types.instantiate(outer, {local_id}):rewrite(rigid)
+  test.assert(more == local_id)
+  test.assert(types.erase(local_id, outer, own):same(types.Type.nominal(iface, {})))
+end
+
 function test_method_and_override_authority(_: test.Context)
   const lib = library([[type Alias = Box
 record Box local x: integer end

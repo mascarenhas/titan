@@ -1,0 +1,191 @@
+-- A declaration carries shape, not permission. Resolve each implementation
+-- in the consuming module (and at the current initializer frontier) before
+-- retaining the independent snapshot and dispatch-slot mappings.
+local record PendingPair
+  const concrete: types.Type
+  const interface_type: types.Type
+end
+
+local function nominal_owner(ty: types.Type): types.Owner?
+  case ty when nominal(owner) then return owner else return nil end
+end
+
+local function is_interface(owner: types.Owner): boolean
+  case owner.kind when interface_type() then return true else return false end
+end
+
+local function State:source_visible(module: string): boolean
+  const order? = self.source_orders[module]
+  return order ~= nil and (not self.frontier or order < self.frontier)
+end
+
+local function State:shape(owner: types.Owner): types.Export?
+  const key = owner_key(owner)
+  if self:source_visible(owner.module) then
+    const hidden? = self.private_owners[key]
+    if hidden then return hidden end
+  end
+  return self.owners[key]
+end
+
+local function State:member(owner: types.Owner, name: string): types.Callable?
+  const key = member_key(owner, name)
+  if self:source_visible(owner.module) then
+    const hidden? = self.defs.private_members[key]
+    if hidden then return hidden end
+  end
+  return self.defs.members[key]
+end
+
+local function applied_context(ty: types.Type, shape: types.Export): types.Substitution?
+  const scheme? = shape:scheme()
+  if scheme then
+    case ty when nominal(_, args) then return types.instantiate(scheme, args) end
+  end
+  return nil
+end
+
+local function applied_field(field: types.Field, ctx: types.Substitution?): types.Field
+  if not ctx then return field end
+  const ty = ctx:rewrite(field.ty)
+  if ty == field.ty then return field end
+  return types.Field(field.name, ty, field.is_const, field.logical_index)
+end
+
+local function applied_method(fn: types.Callable, ctx: types.Substitution?): types.Callable
+  if not ctx then return fn end
+  const receiver? = fn.receiver and ctx:rewrite(fn.receiver)
+  const declared = ctx:signature(fn.declared)
+  return types.Callable(fn.module, fn.owner, fn.name, fn.names, receiver, declared, fn.erased, fn.scheme)
+end
+
+local function find_field(fields: const {types.Field}, name: string): types.Field?
+  for i = 1, #fields do if fields[i].name == name then return fields[i] end end
+  return nil
+end
+
+local function State:snapshots(pair: PendingPair, required: const {types.Field}, source_shape: types.Export,
+                               src: types.Substitution?, dst: types.Substitution?, at: source.Span,
+                               publish: boolean): ((const {types.FieldMapping})?, string?)
+  if #required == 0 then return {}, nil end
+  const mappings: {types.FieldMapping} = {}
+  case source_shape
+  when union_type() then
+    return nil, "interface fields require a record implementation; field '" .. required[1].name .. "' cannot be supplied by a union"
+  when record_type(owner, fields) then
+    for i = 1, #required do
+      const expected = applied_field(required[i], dst)
+      const key = expected.name
+      const field? = find_field(fields, key)
+      if not field then
+        if self:member(owner, key) then return nil, "member '" .. key .. "' is not a field" end
+        return nil, "const field '" .. key .. "' is missing"
+      end
+      if not field.is_const then return nil, "field '" .. key .. "' is mutable; a const field is required" end
+      const concrete = applied_field(field, src)
+      const adjustment? = self:assignment(concrete.ty, expected.ty, at, publish)
+      if not adjustment then
+        return nil, "field '" .. key .. "' has incompatible type '" .. concrete.ty:display() ..
+                    "'; expected '" .. expected.ty:display() .. "'"
+      end
+      mappings[i] = types.FieldMapping(concrete, expected, adjustment)
+    end
+  else return nil, "expected a record implementation for '" .. pair.concrete:display() .. "'"
+  end
+  return mappings as const {types.FieldMapping}, nil
+end
+
+local function State:implementation(owner: types.Owner, shape: types.Export, name: string): (types.Callable?, string?)
+  const method? = self:member(owner, name)
+  if method and method.receiver then return method, nil end
+  local conflict = method ~= nil
+  case shape
+  when record_type(_, fields, _, ctor) then
+    conflict = conflict or find_field(fields, name) ~= nil or (name == "new" and ctor ~= nil)
+  when union_type(_, variants) then conflict = conflict or find_variant(variants, name) ~= nil
+  end
+  if conflict then return nil, "member '" .. name .. "' is not a method" end
+  return nil, "method '" .. name .. "' is missing"
+end
+
+local function aligned_signature(a: types.Callable, b: types.Callable): types.Signature?
+  if not a.scheme and not b.scheme then return a.declared end
+  if not a.scheme or not b.scheme or a.scheme.binder.arity ~= b.scheme.binder.arity then return nil end
+  const alpha = types.instantiate(a.scheme, types.rigid_arguments(b.scheme))
+  for i = 1, #a.scheme.parameters do
+    const x?, y? = a.scheme.parameters[i].constraint, b.scheme.parameters[i].constraint
+    if x ~= y and (not x or not y or not alpha:rewrite(x):same(y)) then return nil end
+  end
+  return alpha:signature(a.declared)
+end
+
+local function State:dispatch_slots(owner: types.Owner, required: const {types.Callable}, shape: types.Export,
+                                    src: types.Substitution?, dst: types.Substitution?, publish: boolean): ((const {types.MethodMapping})?, string?)
+  const slots: {types.MethodMapping} = {}
+  for i = 1, #required do
+    const expected = applied_method(required[i], dst)
+    const decl?, failure? = self:implementation(owner, shape, expected.name)
+    if not decl then return nil, failure end
+    const actual = applied_method(decl, src)
+    const sig? = aligned_signature(actual, expected)
+    const direct = owner.module == self.module.name and sig ~= nil and sig:same(expected.declared)
+    local plan: types.CallableAdapter?
+    if not direct then
+      if sig then plan = adapter(sig, expected.declared) end
+      if not plan then
+        return nil, "method '" .. expected.name .. "' has incompatible type '" .. types.Type.callable(actual.declared):display() ..
+                    "'; expected '" .. types.Type.callable(expected.declared):display() .. "'"
+      end
+    end
+    if publish then self:require_entry(owner.module, types.Export.func(decl)) end
+    slots[i] = types.MethodMapping(actual, expected, plan, direct)
+  end
+  return slots as const {types.MethodMapping}, nil
+end
+
+local function State:witness(pair: PendingPair, actual: types.Owner, expected: types.Owner,
+                             at: source.Span, publish: boolean): (types.Witness?, string?)
+  const shape?, target_shape? = self:shape(actual), self:shape(expected)
+  if not shape or not target_shape then return nil, nil end
+  case target_shape
+  when interface_type(_, fields, methods) then
+    const src?, dst? = applied_context(pair.concrete, shape), applied_context(pair.interface_type, target_shape)
+    const snapshots?, field_error? = self:snapshots(pair, fields, shape, src, dst, at, publish)
+    if not snapshots then return nil, field_error end
+    const slots?, method_error? = self:dispatch_slots(actual, methods, shape, src, dst, publish)
+    if not slots then return nil, method_error end
+    self:require_entry(actual.module, shape)
+    self:require_entry(expected.module, target_shape)
+    return types.Witness(pair.concrete, pair.interface_type, snapshots, slots), nil
+  end
+  return nil, nil
+end
+
+local function State:wrapper(from: types.Type, to: types.Type, at: source.Span, publish: boolean): types.Adjustment?
+  const actual?, expected? = nominal_owner(from), nominal_owner(to)
+  if not actual or not expected or is_interface(actual) or not is_interface(expected) then return nil end
+  for i = 1, #self.witnesses do
+    const prior = self.witnesses[i]
+    if prior.concrete:same(from) and prior.interface_type:same(to) then return types.Adjustment.wrapper(from, to) end
+  end
+  -- Recursive fields refer to their pair by semantic types. The enclosing
+  -- proof still has to succeed before anything can enter the checked module.
+  for i = 1, #self.checking_pairs do
+    const prior = self.checking_pairs[i]
+    if prior.concrete:same(from) and prior.interface_type:same(to) then return types.Adjustment.wrapper(from, to) end
+  end
+  const pair = PendingPair(from, to)
+  const next = #self.checking_pairs + 1
+  self.checking_pairs[next] = pair
+  const witness?, reason? = self:witness(pair, actual, expected, at, publish)
+  self.checking_pairs[next] = nil
+  if not witness then
+    if reason then
+      self:problem(at, "InterfaceMismatch", owner_kind(actual) .. " '" .. from:display() ..
+                   "' does not implement interface '" .. to:display() .. "': " .. reason)
+    end
+    return nil
+  end
+  if publish then self.witnesses[#self.witnesses + 1] = witness end
+  return types.Adjustment.wrapper(from, to)
+end

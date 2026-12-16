@@ -1,0 +1,80 @@
+local function array_cast(a: types.Qualifier, b: types.Qualifier): types.Adjustment?
+  case a
+  when mutable() then case b when immutable() then return types.Adjustment.array_freeze() end
+  when view() then return types.Adjustment.array_check(b)
+  end
+  return nil
+end
+
+local function character_buffer(ty: cmodel.CType): boolean
+  case cmodel.normalized(ty)
+  when plain_char() then return true
+  when integer(rank) then return rank == 1
+  when void_type() then return true
+  else return false
+  end
+end
+
+local function byte_source(ty: types.Type): boolean
+  case ty
+  when foreign(raw) then
+    case cmodel.normalized(raw) when pointer(base) then return character_buffer(base) end
+  when owned(raw) then
+    case cmodel.normalized(raw) when array(base) then return character_buffer(base) end
+  end
+  return false
+end
+
+local function State:written(from: types.Type, to: types.Type, span: source.Span, test_only: boolean): types.Adjustment?
+  if from:same(to) then return types.Adjustment.scalar(types.Conversion.identity()) end
+  case from
+  when value() then
+    if guardable(to) then return types.Adjustment.scalar(types.Conversion.dynamic(to)) end
+  when foreign(c) then
+    if from_c(c, to) then return types.Adjustment.from_foreign(to) end
+    case to
+    when foreign(dest) then
+      if c_numeric(c) and c_numeric(dest) then return types.Adjustment.scalar(types.Conversion.foreign(dest)) end
+    end
+  when array(q, item) then
+    case to
+    when array(r, target) then
+      if not equal_qualifier(q, r) and item:same(target) then
+        const special? = array_cast(q, r)
+        if special then return special end
+      end
+    end
+  end
+  return self:assignment(from, to, span, not test_only)
+end
+
+local function Frame:cast(span: source.Span, written: syntax.Expr, annotation: syntax.TypeSyntax,
+                          test_only: boolean, count: syntax.Expr?): Expression?
+  const target? = self:cast_target(annotation)
+  const expr? = self:expression(written, 1, target)
+  if not expr or not target then return nil end
+  if target:same(string_type) and byte_source(expr.ty) then
+    local size: Expression?
+    if count then
+      const n? = self:expression(count, 1, integer_type)
+      if not n then return nil end
+      size = self.state:adjust(n, integer_type, "string conversion count")
+      if not size then return nil end
+    end
+    return Expression(test_only and boolean_type or string_type, span, ExpressionKind.c_bytes(expr, size, test_only))
+  elseif count then
+    self.state:problem(span, "CountedString", "counted string conversion requires a character or void pointer and a string target")
+    return nil
+  end
+  const before = #self.state.issues
+  const plan? = self.state:written(expr.ty, target, span, test_only)
+  if not plan then
+    if #self.state.issues == before then
+      self.state:problem(span, "InvalidCast", "cannot cast '" .. expr.ty:display() .. "' to '" .. target:display() .. "'")
+    end
+    return nil
+  end
+  if test_only then return Expression(boolean_type, span, ExpressionKind.type_test(expr, target, plan)) end
+  const result = apply_plan(expr, target, plan)
+  return Expression(target, span, result.kind)
+end

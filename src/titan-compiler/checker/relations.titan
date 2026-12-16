@@ -57,7 +57,11 @@ end
 
 local function conversion(from: types.Type, to: types.Type): types.Conversion?
   if from:same(to) then return types.Conversion.identity() end
-  case from when foreign() then return nil end
+  case from
+  when foreign() then
+    if to:same(value_type) and guardable(from) then return types.Conversion.wrap(to) end
+    return nil
+  end
   case to
   when foreign(ty) then
     if accepts_c(from, ty) then return types.Conversion.foreign(ty) end
@@ -76,6 +80,75 @@ local function conversion(from: types.Type, to: types.Type): types.Conversion?
   return nil
 end
 
+local function widening(from: types.Type, to: types.Type): boolean
+  case from
+  when array(_, a) then
+    case to
+    when array(qualifier, b) then
+      case qualifier when view() then return consistent(a, b) end
+    end
+  end
+  return false
+end
+
+-- A compound edge is not a chain of permissive scalar conversions. Option
+-- composition has named absence behavior; structural views use consistency.
+local function State:assignment(from: types.Type, to: types.Type, span: source.Span, publish: boolean): types.Adjustment?
+  case from
+  when foreign(raw) then if from_c(raw, to) then return types.Adjustment.from_foreign(to) end
+  end
+  const step? = conversion(from, to)
+  if step then return types.Adjustment.scalar(step) end
+  if widening(from, to) then return types.Adjustment.view(to) end
+  const a, b = from:required(), to:required()
+  if a ~= from or b ~= to then
+    const inner? = self:assignment(a, b, span, publish)
+    if not inner then return nil end
+    const absent = b ~= to and types.Absence.keep_nil() or types.Absence.require_present()
+    return types.Adjustment.optional(absent, b ~= to, inner)
+  end
+  case a
+  when nominal() then return self:wrapper(a, b, span, publish)
+  when parameter() then
+    const bound? = self:constraint(a)
+    if bound and bound:same(b) then return types.Adjustment.view(b) end
+  end
+  return component(a, b)
+end
+
+local function State:constraint(ty: types.Type): types.Type?
+  case ty
+  when parameter(binder, index) then
+    local at? = self.defs.current
+    while at do
+      if at.binder:same(binder) and at.scheme then return at.scheme.parameters[index + 1].constraint end
+      at = at.parent
+    end
+  end
+  return nil
+end
+
+local function State:match(span: source.Span, from: types.Type, to: types.Type,
+                           context: string): types.Adjustment?
+  const before = #self.issues
+  const plan? = self:assignment(from, to, span, true)
+  if not plan and before == #self.issues then
+    self:problem(span, "TypeMismatch", "types in " .. context .. " do not match, expected " ..
+                 to:display() .. " but found " .. from:display())
+  end
+  return plan
+end
+
+local function apply_plan(expr: Expression, to: types.Type, plan: types.Adjustment): Expression
+  case plan
+  when from_foreign(target) then return Expression(target, expr.span, ExpressionKind.from_foreign(expr, target))
+  when scalar(step) then
+    case step when identity() then return expr end
+    return Expression(to, expr.span, ExpressionKind.convert(expr, step))
+  end
+  return Expression(to, expr.span, ExpressionKind.adjust(expr, plan))
+end
+
 local function State:adjustment(span: source.Span, from: types.Type, to: types.Type,
                                 context: string): types.Conversion?
   const plan? = conversion(from, to)
@@ -87,14 +160,9 @@ local function State:adjustment(span: source.Span, from: types.Type, to: types.T
 end
 
 local function State:adjust(expr: Expression, to: types.Type, context: string): Expression?
-  case expr.ty
-  when foreign(ty) then
-    if from_c(ty, to) then return Expression(to, expr.span, ExpressionKind.from_foreign(expr, to)) end
-  end
-  const plan? = self:adjustment(expr.span, expr.ty, to, context)
-  if plan == nil then return nil end
-  case plan when identity() then return expr end
-  return Expression(to, expr.span, ExpressionKind.convert(expr, plan))
+  const plan? = self:match(expr.span, expr.ty, to, context)
+  if not plan then return nil end
+  return apply_plan(expr, to, plan)
 end
 
 -- Conditions observe Lua truthiness, not the strict boolean tag required

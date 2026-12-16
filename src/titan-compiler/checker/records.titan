@@ -84,7 +84,7 @@ local function State:record_signature(decl: syntax.Decl, order: integer, name: s
   if override then ctor = self.defs.symbols[override]
   else
     const sig = types.Signature(inputs as const {types.Type}, nil, {result}, nil)
-    ctor = types.Callable(owner.module, owner, "new", names as const {string}, nil, sig, erased_signature(sig, scheme, nil))
+    ctor = types.Callable(owner.module, owner, "new", names as const {string}, nil, sig, types.erase_signature(sig, scheme, nil))
   end
   const item = types.Export.record_type(owner, members as const {types.Field}, not override, ctor, scheme)
   self.owners[owner_key(owner)] = item
@@ -131,17 +131,6 @@ local function constructor_body(ctor: types.Callable, fields: const {syntax.Fiel
   return Function(ctor, parameters as const {Binding}, body, span)
 end
 
--- Source authority belongs to the direct edge, not to whichever projection
--- happened to be imported last. Initializers cannot use a later edge.
-local function Frame:nominal_view(owner: types.Owner): types.Export?
-  const key = owner_key(owner)
-  if self:has_private(owner.module) then
-    const private? = self.state.private_owners[key]
-    if private then return private end
-  end
-  return self.state.owners[key]
-end
-
 local function Frame:record_namespace(expr: syntax.Expr): Symbol?
   const symbol? = self:nominal_namespace(expr)
   if symbol then
@@ -159,7 +148,7 @@ local function Frame:constructor_access(symbol: Symbol, span: source.Span, write
     when record_type(owner, _, _, constructor) then
       local ctor? = constructor
       if not ctor then
-        const view? = self:nominal_view(owner)
+        const view? = self.state:shape(owner)
         if view then case view when record_type(_, _, _, visible) then ctor = visible end end
       end
       if not ctor then

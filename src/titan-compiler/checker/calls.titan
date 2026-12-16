@@ -90,16 +90,10 @@ local function available_parameters(names: const {string}): string
 end
 
 local function State:actual(expr: Expression, target: types.Type, span: source.Span, context: string): Actual?
-  case expr.ty
-  when foreign(ty) then
-    if from_c(ty, target) then
-      const converted = Expression(target, expr.span, ExpressionKind.from_foreign(expr, target))
-      return Actual(converted, types.Conversion.identity())
-    end
-  end
-  const plan? = self:adjustment(span, expr.ty, target, context)
-  if plan then return Actual(expr, plan) end
-  return nil
+  const plan? = self:match(span, expr.ty, target, context)
+  if not plan then return nil end
+  case plan when scalar(step) then return Actual(expr, step) end
+  return Actual(apply_plan(expr, target, plan), types.Conversion.identity())
 end
 
 local function Frame:named(callable: types.Callable, args: const {syntax.NamedArgument}, opener: source.Span,

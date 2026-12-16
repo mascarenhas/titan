@@ -11,24 +11,10 @@ local function State:member_body(decl: syntax.Decl, sig: syntax.SignatureSyntax,
   list[#list + 1] = types.Export.func(fn)
 end
 
-local function Frame:has_private(module: string): boolean
-  const order? = self.state.source_orders[module]
-  return order ~= nil and (not self.frontier or order < self.frontier)
-end
-
-local function Frame:nominal_member(owner: types.Owner, name: string): types.Callable?
-  const key = member_key(owner, name)
-  if self:has_private(owner.module) then
-    const hidden? = self.state.defs.private_members[key]
-    if hidden then return hidden end
-  end
-  return self.state.defs.members[key]
-end
-
 local function Frame:alias_namespace(ty: types.Type, span: source.Span): Symbol?
   case ty
   when nominal(owner) then
-    const item? = self:nominal_view(owner)
+    const item? = self.state:shape(owner)
     if item then return Symbol(owner.name, SymbolKind.declaration(owner.module, item), span, nil, 0) end
   end
   return nil
@@ -86,13 +72,13 @@ local function Frame:static_member(symbol: Symbol, name: syntax.Identifier, writ
       owner = declared
     when union_type(declared, variants) then
       owner = declared
-      const view? = self:nominal_view(owner)
+      const view? = self.state:shape(owner)
       if view then case view when union_type(_, visible) then variants = visible end end
       const variant? = find_variant(variants, name.text)
       if variant then fn, generated = variant.constructor, true end
     else return nil
     end
-    if not fn then fn = self:nominal_member(owner, name.text) end
+    if not fn then fn = self.state:member(owner, name.text) end
     if not fn or fn.receiver then
       self.state:problem(name.span, "UnknownStatic", "trying to access invalid " .. owner_kind(owner) ..
                          " function '" .. name.text .. "'")
@@ -120,15 +106,16 @@ end
 local function Frame:method(receiver: syntax.Expr, name: syntax.Identifier): (Expression?, types.Callable?)
   const expr? = self:expression(receiver, 1)
   if not expr then return nil, nil end
-  const ty = expr.ty:required()
+  const base = expr.ty:required()
+  const ty = self.state:constraint(base) or base
   case ty
   when nominal(owner) then
-    const view? = self:nominal_view(owner)
+    const view? = self.state:shape(owner)
     if view then
       local fn: types.Callable?
       case view
       when interface_type(_, _, methods) then fn = interface_method(methods, name.text)
-      else fn = self:nominal_member(owner, name.text)
+      else fn = self.state:member(owner, name.text)
       end
       if fn and fn.receiver then
         self.state:require_entry(owner.module, view)

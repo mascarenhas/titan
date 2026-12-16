@@ -46,6 +46,9 @@ local record State
   const top: Scope
   const first: {string: syntax.Decl}
   const defs: Definitions
+  const witnesses: {types.Witness}
+  const checking_pairs: {PendingPair}
+  frontier: integer?
   const issues: {diagnostic.Issue}
   const facts: {Fact}
   const imports: {types.Import}
@@ -56,6 +59,7 @@ local record State
   const nominals: {string: types.Owner}
   const owners: {string: types.Export}
   const private_owners: {string: types.Export}
+  const imported_shapes: {types.Export}
   const source_orders: {string: integer}
   const probe: Probe?
   c: ForeignUnit?

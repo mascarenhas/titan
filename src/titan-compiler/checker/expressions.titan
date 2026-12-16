@@ -122,12 +122,13 @@ local function Frame:member(receiver: syntax.Expr, name: syntax.Identifier, writ
   end
   const value? = self:expression(receiver, 1)
   if value == nil then return nil end
-  const base? = self.state:adjust(value, value.ty:required(), "member receiver")
+  const required = value.ty:required()
+  const base? = self.state:adjust(value, self.state:constraint(required) or required, "member receiver")
   if not base then return nil end
   case base.ty
   when foreign(ty) then return self:c_member(base, ty, name, write)
   when nominal(owner, args) then
-    const item? = self:nominal_view(owner)
+    const item? = self.state:shape(owner)
     if item then
       case item
       when record_type(_, fields) then return self:field_access(base, owner, args, item, fields, name, write)
@@ -150,7 +151,7 @@ local function Frame:field_access(base: Expression, owner: types.Owner, args: co
       self.state:require_entry(owner.module, item)
       self.state:field_fact(name.span, owner, field)
       const scheme? = item:scheme()
-      const ty = scheme and instantiate(scheme, args):rewrite(field.ty) or field.ty
+      const ty = scheme and types.instantiate(scheme, args):rewrite(field.ty) or field.ty
       return Access(PlacePlan.field(base, field), ty, nil)
     end
   end
@@ -227,7 +228,8 @@ local function Frame:expression(expr: syntax.Expr, demand: integer, expected: ty
     if self.raw then return self:raw_literal(span, item) end
     return literal(span, item)
   when c_literal(annotation, fields) then return self:c_literal(span, annotation, fields)
-  when cast(input, annotation) then return self:cast(span, input, annotation)
+  when cast(input, annotation, _, count) then return self:cast(span, input, annotation, false, count)
+  when type_test(input, annotation, _, count) then return self:cast(span, input, annotation, true, count)
   when constructor(fields) then
     if self.raw then self.state:problem(span, "RawConstructor", "a foreign function cannot construct Titan values"); return nil end
     return self:constructor(span, fields, expected)

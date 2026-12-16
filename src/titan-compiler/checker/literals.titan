@@ -102,7 +102,7 @@ local function Frame:constructor(span: source.Span, fields: const {syntax.Initia
     const ty = expected:required()
     case ty
     when nominal(owner) then
-      const item? = self:nominal_view(owner)
+      const item? = self.state:shape(owner)
       if item then
         case item
         when record_type(declared, members, literal_allowed) then

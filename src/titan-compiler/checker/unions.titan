@@ -26,7 +26,7 @@ local function State:variant(owner: types.Owner, result: types.Type, variant: sy
   if #self.issues ~= before or #parts ~= #variant.parts then return nil end
   const sig = types.Signature(inputs as const {types.Type}, nil, {result}, nil)
   const ctor = types.Callable(owner.module, owner, name, names as const {string}, nil, sig,
-                              erased_signature(sig, scheme, nil))
+                              types.erase_signature(sig, scheme, nil))
   self:fact(variant.name.span, Symbol(ctor:qualified_name(), SymbolKind.declaration(owner.module,
             types.Export.func(ctor)), variant.name.span, nil, 0), types.Type.callable(sig))
   return types.Variant(name, tag, parts as const {types.Field}, ctor)
@@ -113,7 +113,7 @@ local function find_variant(variants: const {types.Variant}, name: string): type
   return nil
 end
 
-local function Frame:case_binding(owner: types.Owner, variant: types.Variant, ctx: Substitution?,
+local function Frame:case_binding(owner: types.Owner, variant: types.Variant, ctx: types.Substitution?,
                                    written: syntax.CaseBinding, index: integer, named: boolean): CaseBinding?
   local part: types.Field?
   if named then
@@ -142,7 +142,7 @@ local function Frame:case_binding(owner: types.Owner, variant: types.Variant, ct
 end
 
 local function Frame:case_arm(owner: types.Owner, variant: types.Variant, arm: syntax.CaseArm,
-                               ctx: Substitution?): CaseArm
+                               ctx: types.Substitution?): CaseArm
   const names: {CaseBinding} = {}
   for i = 1, #arm.bindings do names[i] = self:case_binding(owner, variant, ctx, arm.bindings[i], i, arm.is_named) end
   const ctor = variant.constructor
@@ -190,7 +190,7 @@ local function Frame:dispatch(subject: Expression, shape: types.Export, owner: t
                               written: const {syntax.CaseArm}, otherwise: syntax.Block?): StatementKind
   const arms: {CaseArm}, seen: {string: source.Span} = {}, {}
   const scheme? = shape:scheme()
-  const ctx? = scheme and instantiate(scheme, args)
+  const ctx? = scheme and types.instantiate(scheme, args)
   const exits = ExitSet(self.pending, {}, false)
   local matched = 0
   for i = 1, #written do
@@ -230,7 +230,7 @@ local function Frame:case_of(input: syntax.Expr, arms: const {syntax.CaseArm}, o
   const ty = value.ty:required()
   case ty
   when nominal(owner, args) then
-    const item? = self:nominal_view(owner)
+    const item? = self.state:shape(owner)
     if item then
       case item
       when union_type(_, variants, total) then

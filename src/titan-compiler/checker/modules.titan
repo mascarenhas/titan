@@ -117,7 +117,16 @@ local function State:import_module(alias: syntax.Identifier, path: string, span:
   self:import_entries(members, name, view.exports, docs, self.owners)
   if private then
     const first = self.source_orders[name] == nil
-    if first then self.source_orders[name] = order end
+    if first then
+      self.source_orders[name] = order
+      for i = 1, #private do
+        const entry = private[i]
+        case entry
+        when record_type() then self.imported_shapes[#self.imported_shapes + 1] = entry
+        when union_type() then self.imported_shapes[#self.imported_shapes + 1] = entry
+        end
+      end
+    end
     self:import_entries(members, name, private, docs, self.private_owners)
     case imported
     when source(_, _, headers, raw) then
@@ -157,10 +166,13 @@ local function State:variable(decl: syntax.Decl, order: integer, is_const: boole
   if binding.annotation then ty = self:resolve(binding.annotation) end
   if init then
     const frame = Frame(self, self.top, {}, false, {}, false, order, is_const, false, false)
+    self.frontier = order
     const expr? = frame:expression(init, 1, ty)
-    if expr == nil then return end
-    if ty == nil then ty = expr.ty:required() end
-    value_expr = self:adjust(expr, ty, "declaration of module variable " .. name.text)
+    if expr then
+      if ty == nil then ty = expr.ty:required() end
+      value_expr = self:adjust(expr, ty, "declaration of module variable " .. name.text)
+    end
+    self.frontier = nil
   elseif ty then
     if not ty:accepts_nil() then
       self:problem(name.span, "ModuleInitializer", (is_const and "const " or "") .. "module variable '" .. name.text ..
@@ -287,12 +299,14 @@ local function State:program(): CheckedModule?
   return {
     name = module.name, target = self.destination, functions = functions as const {Function},
     initializer = init, requirements = self.requirements as const {types.Requirement},
+    witnesses = self.witnesses as const {types.Witness},
     environment = unit and unit.environment,
     raw_functions = unit and (unit.raw as const {RawFunction}) or {},
     c_declarations = unit and unit.answer and unit.answer.declarations or {},
     observations = unit and unit.answer and unit.answer.observations or {},
     declared = snapshot, private_entries = private as const {types.Export},
     dependencies = self.layouts as const {types.Layout},
+    imported_shapes = self.imported_shapes as const {types.Export},
   }
 end
 
@@ -302,8 +316,9 @@ local function run(module: syntax.ModuleSyntax, imports: const {Imported}, desti
   const state: State = {
     module = module, destination = destination, cancel = cancel, top = scope(nil), first = {}, defs = definitions(),
     issues = {}, facts = {}, imports = {}, layouts = {}, layout_owners = {},
+    witnesses = {}, checking_pairs = {}, frontier = nil,
     requirements = {}, required = {}, nominals = {}, owners = {},
-    private_owners = {}, source_orders = {}, probe = probe, c = nil, stopped = false,
+    private_owners = {}, imported_shapes = {}, source_orders = {}, probe = probe, c = nil, stopped = false,
   }
   if state:cancelled() then return state, nil end
   state:reserve()

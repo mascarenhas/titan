@@ -124,6 +124,8 @@ union ExpressionKind
   concat(parts: const {Expression})
   string_length(input: Expression)
   convert(source: Expression, plan: types.Conversion)
+  adjust(input: Expression, plan: types.Adjustment)
+  type_test(input: Expression, target: types.Type, plan: types.Adjustment)
   call(CallPlan)
   construct(owner: types.Owner, fields: const {Expression})
   construct_variant(owner: types.Owner, variant: types.Variant, parts: const {Expression})
@@ -131,6 +133,7 @@ union ExpressionKind
   record_literal(owner: types.Owner, actuals: const {Actual}, slots: const {Slot})
   map(entries: const {MapEntry})
   c_literal(layout: cmodel.CRecordLayout, fields: const {CInit})
+  c_bytes(input: Expression, count: Expression?, test_only: boolean)
   from_foreign(input: Expression, target: types.Type)
   address(binding: Binding)
   function_address(symbol: RawSymbol)
@@ -171,6 +174,7 @@ record CallPlan
   const actuals: const {Actual}
   const slots: const {Slot}
   const results: ResultPlan
+  const application: types.Application?
 end
 
 union Imported
@@ -197,9 +201,11 @@ record CheckedModule
   const c_declarations: const {cmodel.Declaration}
   const observations: const {cmodel.Observation}
   const raw_functions: const {RawFunction}
+  const witnesses: const {types.Witness}
   local const declared: types.InterfaceSnapshot
   local const private_entries: const {types.Export}
   local const dependencies: const {types.Layout}
+  local const imported_shapes: const {types.Export}
 end
 
 function CheckedModule:declared_interface(): types.InterfaceSnapshot
@@ -209,6 +215,12 @@ end
 --- Detached binary layout evidence, never re-exported as our own interface.
 function CheckedModule:imported_layouts(): const {types.Layout}
   return self.dependencies
+end
+
+--- Complete private owner overlays for this module's own direct source edges.
+-- These are verification evidence, not part of this module's exported view.
+function CheckedModule:source_shapes(): const {types.Export}
+  return self.imported_shapes
 end
 
 --- Only a direct source import may request this view. The checker verifies the
