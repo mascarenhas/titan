@@ -83,6 +83,16 @@ local function c_pointer(file: source.SourceFile, first: integer, immutable: boo
   return syntax.TypeSyntax(source.Span(file, first, base.span.limit), syntax.TypeKind.c_pointer(base, immutable))
 end
 
+local function c_array(file: source.SourceFile, first: integer, immutable: boolean, element: syntax.TypeSyntax,
+                       limit: integer?): syntax.TypeSyntax
+  if not limit then return element end
+  return syntax.TypeSyntax(source.Span(file, first, limit), syntax.TypeKind.c_array(element, immutable))
+end
+
+local function owned_type(file: source.SourceFile, first: integer, storage: syntax.TypeSyntax): syntax.TypeSyntax
+  return syntax.TypeSyntax(source.Span(file, first, storage.span.limit), syntax.TypeKind.owned(storage))
+end
+
 local function c_function(file: source.SourceFile, first: integer, inputs: const {syntax.TypeSyntax},
                           variadic: boolean, result: syntax.TypeSyntax): syntax.TypeSyntax
   const kind = syntax.TypeKind.c_function(inputs, result, variadic)
@@ -98,9 +108,9 @@ local function record_field(file: source.SourceFile, first: integer, is_local: b
   return syntax.Field(source.Span(file, first, typ.span.limit), is_local, is_const, name, typ)
 end
 
-local function record_decl(file: source.SourceFile, first: integer, is_local: boolean,
-                           name: syntax.Identifier, fields: {syntax.Field}, limit: integer): syntax.Decl
-  const kind = syntax.DeclKind.record_type(name, fields as const {syntax.Field})
+local function record_decl(file: source.SourceFile, first: integer, is_local: boolean, name: syntax.Identifier,
+                           binders: const {syntax.TypeParameter}, fields: const {syntax.Field}, limit: integer): syntax.Decl
+  const kind = syntax.DeclKind.record_type(name, fields, binders)
   return syntax.Decl(source.Span(file, first, limit), is_local, kind)
 end
 
@@ -112,11 +122,29 @@ local function top_variable(file: source.SourceFile, first: integer, is_local: b
   return syntax.Decl(source.Span(file, first, limit), is_local, syntax.DeclKind.variable(is_const, item, expr))
 end
 
-local function top_function(file: source.SourceFile, first: integer, is_local: boolean,
-                            name: syntax.Identifier, params: const {syntax.Parameter},
-                            results: const {syntax.TypeSyntax}, body: syntax.Block, limit: integer): syntax.Decl
-  const kind = syntax.DeclKind.func(name, params, results, body)
-  return syntax.Decl(source.Span(file, first, limit), is_local, kind)
+local record Selector
+  const offset: integer
+  const is_method: boolean
+  const name: syntax.Identifier
+end
+
+local const no_types: const {syntax.TypeSyntax} = {}
+
+local function top_function(file: source.SourceFile, first: integer, is_local: boolean, name: syntax.Identifier,
+                            member: Selector?, signature: syntax.SignatureSyntax, body: syntax.Block,
+                            limit: integer): syntax.Decl
+  const span = source.Span(file, first, limit)
+  if member then
+    const selector = source.Span(file, member.offset, member.offset + 1)
+    if member.is_method then
+      return syntax.Decl(span, is_local, syntax.DeclKind.method(name, selector, member.name, signature, body))
+    end
+    return syntax.Decl(span, is_local, syntax.DeclKind.static(name, selector, member.name, signature, body))
+  end
+  const results? = signature.results
+  const kind = syntax.DeclKind.func(name, signature.parameters, results and results.fixed or no_types, body,
+                                    signature.type_parameters, signature.vararg, results and results.tail)
+  return syntax.Decl(span, is_local, kind)
 end
 
 local function block(file: source.SourceFile, first: integer, statements: {syntax.Stmt}): syntax.Block

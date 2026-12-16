@@ -1,0 +1,98 @@
+local function type_arguments(file: source.SourceFile, first: integer, items: const {syntax.TypeSyntax},
+                              limit: integer): syntax.TypeArguments
+  return syntax.TypeArguments(source.Span(file, first, limit), items)
+end
+
+local function named_type(name: syntax.Identifier, member: syntax.Identifier?,
+                          arguments: syntax.TypeArguments?): syntax.TypeSyntax
+  const base = annotation(name, member)
+  if not arguments then return base end
+  const span = source.Span(name.span.file, name.span.first, arguments.span.limit)
+  return syntax.TypeSyntax(span, syntax.TypeKind.applied(base, arguments))
+end
+
+local function grouped_type(file: source.SourceFile, first: integer, inner: syntax.TypeSyntax,
+                            limit: integer): syntax.TypeSyntax
+  return syntax.TypeSyntax(source.Span(file, first, limit), syntax.TypeKind.grouped(inner))
+end
+
+local function qualified_array(file: source.SourceFile, first: integer, is_view: boolean, finish: integer,
+                               item: syntax.TypeSyntax, limit: integer): syntax.TypeSyntax
+  const kind = syntax.TypeKind.qualified_array(item, is_view, source.Span(file, first, finish))
+  return syntax.TypeSyntax(source.Span(file, first, limit), kind)
+end
+
+local function typed_tail(file: source.SourceFile, first: integer, typ: syntax.TypeSyntax): syntax.Tail
+  return syntax.Tail(source.Span(file, first, typ.span.limit), typ)
+end
+
+local function type_list(file: source.SourceFile, first: integer, items: const {syntax.TypeSyntax},
+                         tail: syntax.Tail?, limit: integer): syntax.TypeList
+  return syntax.TypeList(source.Span(file, first, limit), items, tail)
+end
+
+local function result_list(file: source.SourceFile, first: integer, items: const {syntax.TypeSyntax},
+                           tail: syntax.Tail?, limit: integer, option: integer?, next_pos: integer): syntax.TypeList
+  if not option then return type_list(file, first, items, tail, limit) end
+  if #items ~= 1 or tail then raise syntax_error(file, "OptionTypeList", next_pos) end
+  const grouped = grouped_type(file, first, items[1], limit)
+  return type_list(file, first, {optional_type(grouped, option)}, nil, option)
+end
+
+local function single_result(typ: syntax.TypeSyntax): syntax.TypeList
+  return syntax.TypeList(typ.span, {typ}, nil)
+end
+
+local function function_type(file: source.SourceFile, first: integer, inputs: syntax.TypeList,
+                             results: syntax.TypeList?): syntax.TypeSyntax
+  const span = source.Span(file, first, results and results.span.limit or inputs.span.limit)
+  return syntax.TypeSyntax(span, syntax.TypeKind.callable(inputs, results))
+end
+
+local function signature(binders: const {syntax.TypeParameter}, file: source.SourceFile,
+                         parameters: {syntax.Parameter}, vararg: syntax.Tail?, limit: integer,
+                         results: syntax.TypeList?): syntax.SignatureSyntax
+  if vararg and #parameters >= 100 then raise syntax_error(file, "ListTooLong", limit) end
+  return syntax.SignatureSyntax(binders, checked_list(file, parameters, limit), vararg, results)
+end
+
+local function lambda_tail(file: source.SourceFile, first: integer, limit: integer,
+                           annotation: syntax.TypeSyntax?): syntax.LambdaTail
+  return syntax.LambdaTail(source.Span(file, first, annotation and annotation.span.limit or limit), annotation)
+end
+
+local function lambda(file: source.SourceFile, first: integer, parameters: {syntax.LambdaParameter},
+                      vararg: syntax.LambdaTail?, close: integer, results: syntax.TypeList?, body: syntax.Block,
+                      limit: integer): syntax.Expr
+  if vararg and #parameters >= 100 then raise syntax_error(file, "ListTooLong", close) end
+  const kind = syntax.ExprKind.lambda(checked_list(file, parameters, close), vararg, results, body)
+  return syntax.Expr(source.Span(file, first, limit), kind)
+end
+
+local function alias_decl(file: source.SourceFile, first: integer, is_local: boolean, name: syntax.Identifier,
+                          typ: syntax.TypeSyntax): syntax.Decl
+  return syntax.Decl(source.Span(file, first, typ.span.limit), is_local, syntax.DeclKind.alias(name, typ))
+end
+
+local function payload(typ: syntax.TypeSyntax): const {syntax.VariantPart}
+  return {syntax.VariantPart(nil, typ)}
+end
+
+local function variant(file: source.SourceFile, first: integer, is_local: boolean, name: syntax.Identifier,
+                       parts: const {syntax.VariantPart}, limit: integer): syntax.Variant
+  return syntax.Variant(source.Span(file, first, limit), is_local, name, parts)
+end
+
+local function union_decl(file: source.SourceFile, first: integer, is_local: boolean, name: syntax.Identifier,
+                          binders: const {syntax.TypeParameter}, variants: const {syntax.Variant},
+                          limit: integer): syntax.Decl
+  const kind = syntax.DeclKind.union_type(name, variants, binders)
+  return syntax.Decl(source.Span(file, first, limit), is_local, kind)
+end
+
+local function interface_decl(file: source.SourceFile, first: integer, name: syntax.Identifier,
+                              binders: const {syntax.TypeParameter}, members: const {syntax.InterfaceMember},
+                              limit: integer): syntax.Decl
+  const kind = syntax.DeclKind.interface_type(name, members, binders)
+  return syntax.Decl(source.Span(file, first, limit), false, kind)
+end

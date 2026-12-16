@@ -126,6 +126,178 @@ local function expect_string(text: string, decoded: string)
   end
 end
 
+function test_nominal_members_and_cases(_: test.Context)
+  const tree = parse([[union U<|T|> none() local hidden(T) pair(left:T,right:T) end
+function U:read<|R: p.Render|>(fn:function(T):R): R
+  case self
+  when pair{x=left;right} then return fn(x) catch raise
+  when hidden(x) then return fn(x)
+  else raise
+  end
+end
+interface Reader<|T|> value: T; function read(): T end
+local function Reader.new() end]])
+  test.assert(#tree.declarations == 4)
+  case tree.declarations[1].kind
+  when union_type(name, variants, params) then
+    test.assert(name.text == "U" and #params == 1 and params[1].name.span:text() == "T")
+    test.assert(#variants == 3 and #variants[1].parts == 0)
+    test.assert(variants[2].is_local and variants[2].span:text() == "local hidden(T)")
+    test.assert(variants[2].parts[1].name == nil and variants[2].parts[1].annotation.span:text() == "T")
+    test.assert(variants[3].parts[2].name.span:text() == "right")
+  else raise "expected a union" end
+  case tree.declarations[2].kind
+  when method(owner, selector, name, signature, body) then
+    test.assert(owner.text == "U" and selector:text() == ":" and name.span:text() == "read")
+    test.assert(signature.type_parameters[1].constraint.span:text() == "p.Render")
+    test.assert(signature.parameters[1].annotation.span:text() == "function(T):R")
+    case body.statements[1].kind
+    when case_of(subject, arms, otherwise) then
+      test.assert(subject.span:text() == "self" and #arms == 2 and otherwise.span:text() == "raise")
+      const arm = arms[1]
+      test.assert(arm.is_named and arm.name.text == "pair" and arm.bindings[1].name.text == "x")
+      test.assert(arm.bindings[1].part.span:text() == "left" and arm.bindings[2].part == nil)
+      test.assert(arm.span:text() == "when pair{x=left;right} then return fn(x) catch raise")
+      case arm.body.statements[1].kind when catch_block() then else raise "missing arm handler" end
+      test.assert(not arms[2].is_named and arms[2].bindings[1].name.text == "x")
+    else raise "expected case" end
+  else raise "expected a method" end
+  case tree.declarations[3].kind
+  when interface_type(_, members, params) then
+    test.assert(#params == 1 and #members == 2)
+    case members[1] when field(name, annotation) then test.assert(name.text == "value" and annotation.span:text() == "T")
+    else raise "expected a field" end
+    case members[2] when method(name, sig) then test.assert(name.text == "read" and sig.results.span:text() == "T")
+    else raise "expected an interface method" end
+  else raise "expected an interface" end
+  case tree.declarations[4].kind
+  when static(owner, selector, name) then
+    test.assert(tree.declarations[4].is_local and owner.text == "Reader" and selector:text() == "." and name.text == "new")
+  else raise "expected a record function" end
+end
+
+function test_generic_tails_and_lambdas(_: test.Context)
+  const tree = parse([[type E = Pair<|integer, inner.Box<|string|>|>
+function f<|T: head.B<|A|>|>(a: const? {T}, ...: T): (T, ...: T) end
+function g(fn: (function(integer, ...: string): (string, ...: integer))?) end]])
+  case tree.declarations[1].kind
+  when alias(name, annotation) then
+    test.assert(name.text == "E")
+    case annotation.kind
+    when applied(base, args) then
+      test.assert(base.span:text() == "Pair" and args.span:text() == "<|integer, inner.Box<|string|>|>")
+      test.assert(args.items[2].span:text() == "inner.Box<|string|>")
+    else raise "missing application" end
+  else raise "expected alias" end
+  case tree.declarations[2].kind
+  when func(_, params, results, _, type_params, vararg, flex) then
+    test.assert(type_params[1].constraint.span:text() == "head.B<|A|>" and #params == 1 and #results == 1)
+    test.assert(vararg.span:text() == "...: T" and flex.span:text() == "...: T" and vararg.span.first < flex.span.first)
+    case params[1].annotation.kind
+    when qualified_array(item, view, qualifier) then
+      test.assert(view and qualifier:text() == "const?" and item.span:text() == "T")
+    else raise "lost qualifier" end
+  else raise "missing function" end
+  case tree.declarations[3].kind
+  when func(_, params) then
+    case params[1].annotation.kind
+    when option(group) then
+      case group.kind
+      when grouped(inner) then
+        case inner.kind
+        when callable(inputs, results) then
+          test.assert(#inputs.fixed == 1 and inputs.tail.annotation.span:text() == "string")
+          test.assert(#results.fixed == 1 and results.tail.annotation.span:text() == "integer")
+        else raise "missing a function type" end
+      else raise "lost grouped function type" end
+    else raise "lost outer option" end
+  else raise "expected function argument" end
+  case expression("function (a, ...) return #..., ...[1] end").kind
+  when lambda(params, tail, results, body) then
+    test.assert(params[1].annotation == nil and tail.span:text() == "..." and results == nil)
+    case body.statements[1].kind
+    when return_values(values) then
+      case values[1].kind when dots_count() then else raise "lost tail count" end
+      case values[2].kind when index(receiver, key) then
+        test.assert(receiver.span:text() == "..." and key.span:text() == "1")
+      else raise "lost tail index" end
+    else raise "missing lambda return" end
+  else raise "missing anonymous function" end
+end
+
+function test_loop_syntax_and_range_spread(_: test.Context)
+  const tree = parse([[do
+  for i: integer = 1, #xs, 2 do if i == 3 then break end end
+  for k?, value in pairs(items) do repeat value=step(value) until value==nil end
+  while ready() do tick() end
+end]])
+  const statements = tree.initializer.statements
+  case statements[1].kind
+  when numeric_for(index, first, last, step, body) then
+    test.assert(index.annotation.span:text() == "integer" and first.span:text() == "1" and last.span:text() == "#xs")
+    test.assert(step.span:text() == "2")
+    case body.statements[1].kind
+    when branch(arms) then
+      case arms[1].body.statements[1].kind when break_loop() then else raise "missing break" end
+    else raise "missing loop branch" end
+  else raise "missing numeric loop" end
+  case statements[2].kind
+  when iterate(bindings, values, body) then
+    test.assert(#bindings == 2 and bindings[1].preserve_option and values[1].span:text() == "pairs(items)")
+    case body.statements[1].kind
+    when repeat_loop(loop, condition) then test.assert(#loop.statements == 1 and condition.span:text() == "value==nil")
+    else raise "missing repeat" end
+  else raise "missing generic loop" end
+  case statements[3].kind
+  when while_loop(condition, body) then test.assert(condition.span:text() == "ready()" and body.span:text() == "tick()")
+  else raise "missing while" end
+  case expression("value:map<|integer|>(1, ...xs[2,])").kind
+  when call(callee, args) then
+    case callee.kind
+    when type_apply(input, application) then
+      test.assert(application.items[1].span:text() == "integer")
+      case input.kind when method_ref(_, name, colon) then test.assert(name.text == "map" and colon:text() == ":")
+      else raise "missing method designator" end
+    else raise "missing application" end
+    case args[2].kind
+    when spread(subject) then
+      case subject.kind when subset(xs, lo, hi) then test.assert(xs.span:text() == "xs" and lo.span:text() == "2" and not hi)
+      else raise "lost subset" end
+    else raise "lost spread" end
+  else raise "missing call" end
+  case expression("-v^2 is integer").kind
+  when type_test(input, annotation, token) then
+    test.assert(input.span:text() == "-v^2" and annotation.span:text() == "integer" and token:text() == "is")
+  else raise "lost type test" end
+end
+
+function test_nominal_and_control_diagnostics(_: test.Context)
+  reject("union U local x( end", "RParenVariantPayload", 1, 21)
+  reject("union U a(v: integer, n:string) end function f(u:U) case u when a{x=v,y=v} then end end", "DuplicateCasePart", 1, 73)
+  reject("union Badge secret(string, integer) end", "RParenVariantPayload", 1, 26)
+  reject("local interface I end", "LocalInterface", 1, 17)
+  reject("interface I function f(x: integer end", "RParInterfaceMethod", 1, 35)
+  reject("interface I function end end", "LParInterfaceMethod", 1, 26)
+  reject("type A = const {string: integer}", "ConstMap", 1, 23)
+  reject("record R<|T| end", "RAngleTypeParams", 1, 12)
+  reject("type R<|T|> = A", "GenericTypeAlias", 1, 9)
+  reject("function f(x: Pair<|string,|>) end", "TypeArgument", 1, 28)
+  reject("function X:() end", "NameMethod", 1, 12)
+  reject("function X.() end", "NameStatic", 1, 12)
+  reject("function f(...: integer): (...: integer, string) end", "FlexRetLast", 1, 40)
+  reject("function f(...: integer): ...: integer end", "FlexRetParens", 1, 30)
+  reject("function f(...) end", "VarargColon", 1, 15)
+  reject("function f(): (integer, boolean)? end", "OptionTypeList", 1, 35)
+  reject("x = function<|T|>(a:T) end", "GenericLambda", 1, 15)
+  reject("x = recv:", "NameColonExpSuf", 1, 10)
+  reject("x = cast is", "IsMissingType", 1, 12)
+  reject("function f() for x = 1 do end end", "CommaFor", 1, 24)
+  reject("function f() while x end end", "DoWhile", 1, 22)
+  reject("function f() repeat x() end", "UntilRepeat", 1, 25)
+  reject("function f() case x when false end end", "LParenCaseVariant", 1, 32)
+  reject("function f() for i,x in f() end end", "DoForIn", 1, 29)
+end
+
 function test_c_declarations_and_casts(_: test.Context)
   const tree = parse([[foreign import ("./counter.h")
 local foreign function bump(i: unsigned long long, p: const *int): int
@@ -173,6 +345,37 @@ end]])
     else raise "expected return" end
   else raise "missing caller"
   end
+end
+
+function test_owned_array_and_allocation(_: test.Context)
+  const tree = parse([[type Bytes = owned unsigned char[]
+local bytes = foreign unsigned char.new_array(16384)]])
+  case tree.declarations[1].kind
+  when alias(_, annotation) then
+    case annotation.kind
+    when owned(storage) then
+      test.assert(annotation.span:text() == "owned unsigned char[]" and storage.span:text() == "unsigned char[]")
+      case storage.kind
+      when c_array(item, immutable) then test.assert(item.span:text() == "unsigned char" and not immutable)
+      else raise "missing C Array type" end
+    else raise "missing ownership" end
+  else raise "missing alias" end
+  case tree.declarations[2].kind
+  when variable(_, _, init) then
+    case init.kind
+    when call(callee, args) then
+      test.assert(args[1].span:text() == "16384")
+      case callee.kind
+      when member(receiver, name) then
+        test.assert(name.text == "new_array")
+        case receiver.kind when c_type(typ) then test.assert(typ.span:text() == "unsigned char")
+        else raise "allocation lost its C type" end
+      else raise "missing type operation" end
+    else raise "missing allocation" end
+  else raise "missing binding" end
+  reject("function f(x: owned) end", "OwnedPayload", 1, 20)
+  reject("type A = owned char[", "RBracketCArray", 1, 21)
+  reject("x = foreign int[]", "ForeignTypeMember", 1, 18)
 end
 
 function test_c_diagnostics(_: test.Context)

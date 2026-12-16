@@ -18,9 +18,10 @@ local function constructor(file: source.SourceFile, first: integer, fields: {syn
   return syntax.Expr(source.Span(file, first, limit), kind)
 end
 
-local function c_literal(file: source.SourceFile, first: integer, typ: syntax.TypeSyntax,
-                         fields: const {syntax.NamedArgument}, limit: integer): syntax.Expr
-  return syntax.Expr(source.Span(file, first, limit), syntax.ExprKind.c_literal(typ, fields))
+local function foreign_expr(file: source.SourceFile, first: integer, typ: syntax.TypeSyntax,
+                            fields: (const {syntax.NamedArgument})?, limit: integer?): syntax.Expr
+  if fields then return syntax.Expr(source.Span(file, first, limit), syntax.ExprKind.c_literal(typ, fields)) end
+  return syntax.Expr(source.Span(file, first, typ.span.limit), syntax.ExprKind.c_type(typ))
 end
 
 local function group_expr(file: source.SourceFile, first: integer, expr: syntax.Expr,
@@ -28,11 +29,44 @@ local function group_expr(file: source.SourceFile, first: integer, expr: syntax.
   return syntax.Expr(source.Span(file, first, limit), syntax.ExprKind.group(expr))
 end
 
+local function dots(file: source.SourceFile, first: integer, limit: integer, subject: syntax.Expr?): syntax.Expr
+  if subject then
+    return syntax.Expr(source.Span(file, first, subject.span.limit), syntax.ExprKind.spread(subject))
+  end
+  return syntax.Expr(source.Span(file, first, limit), syntax.ExprKind.dots())
+end
+
+local function dots_count(file: source.SourceFile, first: integer, limit: integer): syntax.Expr
+  return syntax.Expr(source.Span(file, first, limit), syntax.ExprKind.dots_count())
+end
+
+local function expression_list(file: source.SourceFile, items: {syntax.Expr}, limit: integer): const {syntax.Expr}
+  if #items == 101 then
+    case items[101].kind
+    when dots() then return items as const {syntax.Expr}
+    when spread() then return items as const {syntax.Expr}
+    when subset(input) then
+      case input.kind
+      when dots() then return items as const {syntax.Expr}
+      end
+    end
+  end
+  return checked_list(file, items, limit)
+end
+
 local union Suffix
   call(args: const {syntax.Expr}, limit: integer)
   named(opener: integer, args: const {syntax.NamedArgument}, limit: integer)
   member(syntax.Identifier)
+  method(colon: integer, name: syntax.Identifier)
+  type_apply(syntax.TypeArguments)
   index(key: syntax.Expr, limit: integer)
+  subset(first: syntax.Expr?, last: syntax.Expr?, limit: integer)
+end
+
+local function bracket(first: syntax.Expr?, subset: boolean, last: syntax.Expr?, limit: integer): Suffix
+  if subset then return Suffix.subset(first, last, limit) end
+  return Suffix.index(first, limit)
 end
 
 local function string_call(expr: syntax.Expr): Suffix
@@ -44,6 +78,15 @@ local function apply_suffix(receiver: syntax.Expr, suffix: Suffix): syntax.Expr
   case suffix
   when member(name) then
     return syntax.Expr(source.Span(span.file, span.first, name.span.limit), syntax.ExprKind.member(receiver, name))
+  when method(colon, name) then
+    const kind = syntax.ExprKind.method_ref(receiver, name, source.Span(span.file, colon, colon + 1))
+    return syntax.Expr(source.Span(span.file, span.first, name.span.limit), kind)
+  when type_apply(args) then
+    const kind = syntax.ExprKind.type_apply(receiver, args)
+    return syntax.Expr(source.Span(span.file, span.first, args.span.limit), kind)
+  when subset(first, last, limit) then
+    const kind = syntax.ExprKind.subset(receiver, first, last)
+    return syntax.Expr(source.Span(span.file, span.first, limit), kind)
   when call(args, limit) then
     return syntax.Expr(source.Span(span.file, span.first, limit), syntax.ExprKind.call(receiver, args))
   when named(opener, args, limit) then
@@ -116,10 +159,18 @@ local function unary_operators(): peg.Pattern
     prefix_op(peg.literal("#"), syntax.UnaryOp.length()))
 end
 
+local record Cast
+  const offset: integer
+  const is_test: boolean
+  const annotation: syntax.TypeSyntax
+  const count: syntax.Expr?
+  const limit: integer?
+end
+
 local record Operand
   const prefixes: {OperatorToken}
   const expression: syntax.Expr
-  const cast: syntax.TypeSyntax?
+  const cast: Cast?
 end
 
 local record Precedence
@@ -139,8 +190,11 @@ local function Precedence:push(operand: Operand)
     while #operators > 0 and operators[#operators].operator.precedence > 11 do self:reduce() end
     const last = #self.values
     const input = self.values[last]
-    const span = source.Span(input.span.file, input.span.first, cast.span.limit)
-    self.values[last] = syntax.Expr(span, syntax.ExprKind.cast(input, cast))
+    const span = source.Span(input.span.file, input.span.first, cast.limit or cast.annotation.span.limit)
+    const op = source.Span(span.file, cast.offset, cast.offset + 2)
+    const kind = cast.is_test and syntax.ExprKind.type_test(input, cast.annotation, op, cast.count)
+                              or syntax.ExprKind.cast(input, cast.annotation, op, cast.count)
+    self.values[last] = syntax.Expr(span, kind)
   end
 end
 

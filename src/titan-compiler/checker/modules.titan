@@ -30,6 +30,11 @@ local function identifier(decl: syntax.Decl): syntax.Identifier?
   when import_header() then return nil
   when raw_func(name) then return name
   when record_type(name) then return name
+  when union_type(name) then return name
+  when interface_type(name) then return name
+  when alias(name) then return name
+  when method() then return nil
+  when static() then return nil
   end
 end
 

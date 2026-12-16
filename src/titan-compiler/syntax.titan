@@ -20,12 +20,39 @@ union TypeKind
   value()
   named(Identifier)
   qualified(module: Identifier, name: Identifier)
+  applied(base: TypeSyntax, arguments: TypeArguments)
+  grouped(TypeSyntax)
+  callable(inputs: TypeList, results: TypeList?)
   array(element: TypeSyntax)
+  qualified_array(element: TypeSyntax, is_view: boolean, qualifier: source.Span)
   map(key: TypeSyntax, element: TypeSyntax)
   option(TypeSyntax)
   c_name(Identifier)
   c_pointer(base: TypeSyntax, immutable: boolean)
+  c_array(element: TypeSyntax, immutable: boolean)
+  owned(storage: TypeSyntax)
   c_function(inputs: const {TypeSyntax}, result: TypeSyntax, variadic: boolean)
+end
+
+record TypeArguments
+  const span: source.Span
+  const items: const {TypeSyntax}
+end
+
+record TypeParameter
+  const name: Identifier
+  const constraint: TypeSyntax?
+end
+
+record Tail
+  const span: source.Span
+  const annotation: TypeSyntax
+end
+
+record TypeList
+  const span: source.Span
+  const fixed: const {TypeSyntax}
+  const tail: Tail?
 end
 
 record Field
@@ -39,6 +66,40 @@ end
 record Parameter
   const name: Identifier
   const annotation: TypeSyntax
+end
+
+record SignatureSyntax
+  const type_parameters: const {TypeParameter}
+  const parameters: const {Parameter}
+  const vararg: Tail?
+  const results: TypeList?
+end
+
+record LambdaParameter
+  const name: Identifier
+  const annotation: TypeSyntax?
+end
+
+record LambdaTail
+  const span: source.Span
+  const annotation: TypeSyntax?
+end
+
+record VariantPart
+  const name: Identifier?
+  const annotation: TypeSyntax
+end
+
+record Variant
+  const span: source.Span
+  const is_local: boolean
+  const name: Identifier
+  const parts: const {VariantPart}
+end
+
+union InterfaceMember
+  field(name: Identifier, annotation: TypeSyntax)
+  method(name: Identifier, signature: SignatureSyntax)
 end
 
 record Binding
@@ -106,8 +167,17 @@ union ExprKind
   name(Identifier)
   literal(Literal)
   constructor(fields: const {Initializer})
+  c_type(annotation: TypeSyntax)
   c_literal(annotation: TypeSyntax, fields: const {NamedArgument})
-  cast(input: Expr, annotation: TypeSyntax)
+  cast(input: Expr, annotation: TypeSyntax, operator_span: source.Span, count: Expr?)
+  type_test(input: Expr, annotation: TypeSyntax, operator_span: source.Span, count: Expr?)
+  lambda(parameters: const {LambdaParameter}, vararg: LambdaTail?, results: TypeList?, body: Block)
+  type_apply(input: Expr, arguments: TypeArguments)
+  method_ref(receiver: Expr, name: Identifier, colon: source.Span)
+  dots()
+  dots_count()
+  spread(subject: Expr)
+  subset(receiver: Expr, first: Expr?, last: Expr?)
   unary(op: UnaryOp, operand: Expr, operator_span: source.Span)
   binary(left: Expr, op: BinaryOp, right: Expr, operator_span: source.Span)
   group(Expr)
@@ -127,6 +197,19 @@ record Branch
   const body: Block
 end
 
+record CaseBinding
+  const name: Identifier
+  const part: Identifier?
+end
+
+record CaseArm
+  const span: source.Span
+  const name: Identifier
+  const is_named: boolean
+  const bindings: const {CaseBinding}
+  const body: Block
+end
+
 record Stmt
   const span: source.Span
   const kind: StmtKind
@@ -140,6 +223,12 @@ union StmtKind
   bind(is_const: boolean, bindings: const {Binding}, initializers: const {Expr})
   assign(targets: const {Expr}, expressions: const {Expr})
   branch(arms: const {Branch}, otherwise: Block?)
+  case_of(subject: Expr, arms: const {CaseArm}, otherwise: Block?)
+  while_loop(condition: Expr, body: Block)
+  repeat_loop(body: Block, condition: Expr)
+  numeric_for(index: Binding, first: Expr, last: Expr, step: Expr?, body: Block)
+  iterate(bindings: const {Binding}, values: const {Expr}, body: Block)
+  break_loop()
   return_values(expressions: const {Expr})
   call(Expr)
 end
@@ -154,8 +243,14 @@ union DeclKind
   import_module(name: Identifier, path: string, literal: source.Span)
   import_header(path: string, literal: source.Span)
   raw_func(name: Identifier, parameters: const {Parameter}, result: TypeSyntax?, body: Block)
-  record_type(name: Identifier, fields: const {Field})
-  func(name: Identifier, parameters: const {Parameter}, results: const {TypeSyntax}, body: Block)
+  alias(name: Identifier, annotation: TypeSyntax)
+  record_type(name: Identifier, fields: const {Field}, type_parameters: const {TypeParameter})
+  union_type(name: Identifier, variants: const {Variant}, type_parameters: const {TypeParameter})
+  interface_type(name: Identifier, members: const {InterfaceMember}, type_parameters: const {TypeParameter})
+  func(name: Identifier, parameters: const {Parameter}, results: const {TypeSyntax}, body: Block,
+       type_parameters: const {TypeParameter}, vararg: Tail?, flex: Tail?)
+  method(owner: Identifier, selector: source.Span, name: Identifier, signature: SignatureSyntax, body: Block)
+  static(owner: Identifier, selector: source.Span, name: Identifier, signature: SignatureSyntax, body: Block)
   variable(is_const: boolean, binding: Binding, initializer: Expr?)
 end
 

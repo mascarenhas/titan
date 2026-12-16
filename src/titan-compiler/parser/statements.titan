@@ -1,0 +1,45 @@
+local function case_arm(file: source.SourceFile, first: integer, name: syntax.Identifier, named: boolean,
+                        bindings: const {syntax.CaseBinding}, then_limit: integer, body: syntax.Block): syntax.CaseArm
+  if named then
+    const seen: {string: boolean} = {}
+    for i = 1, #bindings do
+      const binding = bindings[i]
+      const part = binding.part or binding.name
+      if seen[part.text] then raise syntax_error(file, "DuplicateCasePart", part.span.first) end
+      seen[part.text] = true
+    end
+  end
+  const limit = #body.statements > 0 and body.span.limit or then_limit
+  return syntax.CaseArm(source.Span(file, first, limit), name, named, bindings, body)
+end
+
+local function case_statement(file: source.SourceFile, first: integer, subject: syntax.Expr,
+                              arms: const {syntax.CaseArm}, otherwise: syntax.Block?, limit: integer): syntax.Stmt
+  return syntax.Stmt(source.Span(file, first, limit), syntax.StmtKind.case_of(subject, arms, otherwise))
+end
+
+local function break_statement(file: source.SourceFile, first: integer, limit: integer): syntax.Stmt
+  return syntax.Stmt(source.Span(file, first, limit), syntax.StmtKind.break_loop())
+end
+
+local function while_loop(file: source.SourceFile, first: integer, condition: syntax.Expr,
+                          body: syntax.Block, limit: integer): syntax.Stmt
+  return syntax.Stmt(source.Span(file, first, limit), syntax.StmtKind.while_loop(condition, body))
+end
+
+local function repeat_loop(file: source.SourceFile, first: integer, body: syntax.Block,
+                           condition: syntax.Expr): syntax.Stmt
+  const span = source.Span(file, first, condition.span.limit)
+  return syntax.Stmt(span, syntax.StmtKind.repeat_loop(body, condition))
+end
+
+local function numeric_for(file: source.SourceFile, first: integer, index: syntax.Binding,
+                           start: syntax.Expr, finish: syntax.Expr, stride: syntax.Expr?,
+                           body: syntax.Block, limit: integer): syntax.Stmt
+  return syntax.Stmt(source.Span(file, first, limit), syntax.StmtKind.numeric_for(index, start, finish, stride, body))
+end
+
+local function iterate(file: source.SourceFile, first: integer, bindings: const {syntax.Binding},
+                       values: const {syntax.Expr}, body: syntax.Block, limit: integer): syntax.Stmt
+  return syntax.Stmt(source.Span(file, first, limit), syntax.StmtKind.iterate(bindings, values, body))
+end

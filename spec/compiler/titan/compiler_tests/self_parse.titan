@@ -1,0 +1,63 @@
+-- scripts/check_compiler_syntax.mjs feeds the exact same physical sources
+-- to each host. Compare written declarations before constructor synthesis.
+local os = import "os"
+local strings = import "string"
+local parser = import "titan-compiler.parser"
+local source = import "titan-compiler.source"
+local syntax = import "titan-compiler.syntax"
+
+local function row(span: source.Span, kind: string, name: syntax.Identifier?, members: integer,
+                   binders: integer, owner: syntax.Identifier?): string
+  const line, column = span:line_column()
+  const at = name and name.span or span
+  const name_line, name_column = at:line_column()
+  const text = name and name.text or "-"
+  return line .. "\t" .. column .. "\t" .. kind .. "\t" .. (owner and owner.text .. "." or "") .. text ..
+         "\t" .. name_line .. "\t" .. name_column .. "\t" .. members .. "\t" .. binders .. "\n"
+end
+
+local function declaration(d: syntax.Decl): string
+  const span = d.span
+  case d.kind
+  when import_module(name) then return row(span, "Import", name, 0, 0)
+  when import_header() then return row(span, "ForeignImport", nil, 0, 0)
+  when raw_func(name, params) then return row(span, "ForeignFunc", name, #params, 0)
+  when alias(name) then return row(span, "TypeAlias", name, 0, 0)
+  when record_type(name, fields, binders) then return row(span, "Record", name, #fields, #binders)
+  when union_type(name, variants, binders) then return row(span, "Union", name, #variants, #binders)
+  when interface_type(name, members, binders) then return row(span, "Interface", name, #members, #binders)
+  when func(name, params, _, _, binders, vararg) then
+    return row(span, "Func", name, #params + (vararg and 1 or 0), #binders)
+  when method(owner, _, name, signature) then
+    return row(span, "Method", name, #signature.parameters + (signature.vararg and 1 or 0), #signature.type_parameters, owner)
+  when static(owner, _, name, signature) then
+    return row(span, "Static", name, #signature.parameters + (signature.vararg and 1 or 0), #signature.type_parameters, owner)
+  when variable(_, binding) then return row(span, "Var", binding.name, 0, 0)
+  end
+end
+
+local function project(name: string, bytes: string): string
+  const file = source.SourceFile(name, name, bytes, 1)
+  const tree?, problem? = parser.parse(file)
+  if problem then raise problem:format() .. " (" .. problem.label .. ")" end
+  const out = strings.writer()
+  defer out:close()
+  out:write(name .. "\n")
+  for i = 1, #tree.declarations do out:write(declaration(tree.declarations[i])) end
+  if tree.initializer then out:write(row(tree.initializer.span, "Init", nil, 0, 0)) end
+  return out:drain()
+end
+
+function main(_: {string}): integer
+  const input = strings.writer()
+  defer input:close()
+  for chunk in os.stdin:read do input:write(chunk) end
+  const bytes = input:drain()
+  local cursor = 1
+  while cursor <= #bytes do
+    const name: string, text: string, next: integer = strings.unpack("<s4s4", bytes, cursor)
+    os.stdout:write(project(name, text))
+    cursor = next
+  end
+  return 0
+end
