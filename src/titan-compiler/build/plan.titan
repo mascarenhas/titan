@@ -217,6 +217,17 @@ local function Job:plan()
   when coff() then if static_link(self.request.product) then fail("StaticTarget", "Windows does not support static providers") end
   end
   self:begin_link_key()
+  const path_prefix = function(parent: string, child: string): boolean
+    if #parent == 0 or #parent >= #child then return false end
+    if strings.sub(child, 1, #parent) ~= parent then return false end
+    const last = strings.sub(parent, -1)
+    if last == "/" or last == path.separator then return true end
+    const sep = strings.sub(child, #parent + 1, #parent + 1)
+    return sep == "/" or sep == path.separator
+  end
+  const paths_overlap = function(a: string, b: string): boolean
+    return a == b or path_prefix(a, b) or path_prefix(b, a)
+  end
   const product = self:product()
   case product
   when program(filename) then
@@ -233,18 +244,18 @@ local function Job:plan()
       for i = 1, #self.graph.ordered do
         const item = self.graph.ordered[i]
         if not (self.request.test_build and item.checked.name == test_runner_module) then
-          if dest == canonical_output(raw_join(self.request.output, item.unit.output_stem .. ".o")) then
+          if paths_overlap(dest, canonical_output(raw_join(self.request.output, item.unit.output_stem .. ".o"))) then
             fail("OutputCollision", "executable path overlaps an object: " .. dest)
           end
           for j = 1, #item.tree.files do
             const file = item.tree.files[j].file
-            if dest == canonical_output(file.display_path) or dest == file.canonical_path then
+            if paths_overlap(dest, canonical_output(file.display_path)) or paths_overlap(dest, file.canonical_path) then
               fail("OutputCollision", "executable path overlaps an input: " .. dest)
             end
           end
           for j = 1, #item.checked.observations do
             const resolved? = item.checked.observations[j].resolved
-            if resolved and dest == resolved then
+            if resolved and paths_overlap(dest, resolved) then
               fail("OutputCollision", "executable path overlaps an input: " .. dest)
             end
           end
@@ -252,17 +263,17 @@ local function Job:plan()
       end
       for i = 1, #self.graph.bindings do
         const provider? = self.graph.bindings[i].provider
-        if provider and dest == provider.canonical_path then fail("OutputCollision", "executable path overlaps a provider: " .. dest) end
+        if provider and paths_overlap(dest, provider.canonical_path) then fail("OutputCollision", "executable path overlaps a provider: " .. dest) end
       end
       if extra_objs then
         for i = 1, #extra_objs do
-          if dest == canonical_output(extra_objs[i]) then fail("OutputCollision", "executable path overlaps an input: " .. dest) end
+          if paths_overlap(dest, canonical_output(extra_objs[i])) then fail("OutputCollision", "executable path overlaps an input: " .. dest) end
         end
       end
       const c_inputs? = self.request.c_sources
       if c_inputs then
         for i = 1, #c_inputs do
-          if dest == canonical_output(c_inputs[i]) then fail("OutputCollision", "executable path overlaps an input: " .. dest) end
+          if paths_overlap(dest, canonical_output(c_inputs[i])) then fail("OutputCollision", "executable path overlaps an input: " .. dest) end
         end
       end
     end

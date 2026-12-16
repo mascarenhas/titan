@@ -55,6 +55,9 @@ local function discoverable(name: string): boolean
 end
 
 local function Discovery:area(directory: string): Area
+  if #directory == 0 or strings.find(directory, "\0") ~= nil then
+    raise Stop.failed({issue(directory, "TestDirectory", "invalid --test-dir directory path")})
+  end
   const selected = take(self.sources.files:inspect(directory), self.cancel)
   local real: string
   case selected
@@ -129,13 +132,15 @@ local function Discovery:entry(area: Area, file: string, pending: {Area})
     when cancelled() then raise Stop.cancelled()
     end
   end
+  const parent = area.prefix == "" and "" or area.prefix .. "."
   if kind == "symlink" then
     if not stem and not (discoverable(file) and test_component(file)) then return end
+    const candidate_name = parent .. (stem or file)
+    if self.excluded[candidate_name] and not self.explicit[candidate_name] then return end
     const resolved? = fs.stat(physical)
     if not resolved then discovery_error(physical, "cannot inspect test source link") end
     kind = resolved.kind
   end
-  const parent = area.prefix == "" and "" or area.prefix .. "."
   if kind == "directory" and discoverable(file) then
     const name = parent .. file
     if entry.kind ~= "symlink" then pending[#pending + 1] = Area(physical, name, area.local_sources)
@@ -167,6 +172,9 @@ function discover(roots: const {string}, directories: const {string}, excluded: 
   const source_map = Sources(filesystem(), roots, label, {}, nil)
   const task = Discovery(source_map, {}, {}, {}, {}, cancel)
   const result: {string}, seen: {string:boolean} = {}, {}
+  if #directories == 0 then
+    discovery_error("--test-dir", "test-root discovery requires at least one --test-dir directory")
+  end
   for i = 1, #excluded do
     if not valid_name(excluded[i]) then discovery_error(excluded[i], "invalid --test-exclude module name") end
     task.excluded[excluded[i]] = true
