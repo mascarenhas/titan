@@ -27,4 +27,13 @@ static inline int next_count(void) {
     return ++count;
 }
 
+#define ALIAS_COUNT (next_count)
+static inline int *cell_at(void) {
+    static int cell = 5;
+    ++cell;
+    return &cell;
+}
+#define TEST_CELL (*cell_at())
+#define TEST_VALUE (TEST_CELL + 17)
+
 #endif

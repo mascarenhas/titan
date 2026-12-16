@@ -119,10 +119,14 @@ class AdapterTypes {
         static constexpr CallingConv conventions[] = {
             CC_C, CC_X86StdCall, CC_X86FastCall, CC_X86VectorCall, CC_Win64, CC_X86_64SysV
         };
-        unsigned conv = byte();
+        const unsigned attributes = byte();
+        const unsigned conv = attributes & 7u;
         if (conv >= sizeof(conventions) / sizeof(conventions[0])) return {};
         FunctionProtoType::ExtProtoInfo info;
-        info.ExtInfo = info.ExtInfo.withCallingConv(conventions[conv]);
+        info.ExtInfo = info.ExtInfo.withCallingConv(conventions[conv])
+            .withNoCallerSavedRegs(attributes & 64u).withCmseNSCall(attributes & 128u);
+        const unsigned regparm = (attributes >> 3) & 7u;
+        if (regparm) info.ExtInfo = info.ExtInfo.withRegParm(regparm - 1);
         info.Variadic = flag();
         auto result = type(depth + 1);
         if (result.isNull() || result->isArrayType() || result->isFunctionType()) return {};

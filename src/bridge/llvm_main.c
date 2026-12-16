@@ -78,7 +78,7 @@ static int clang_unit(titan_clang_request *unit, uint8_t *at, const uint8_t *end
     unit->adapters = adapters;
     for (size_t i = 0; i < unit->adapter_count; ++i) {
         titan_clang_adapter *item = &adapters[i];
-        if (at == end || *at > TITAN_CLANG_PUBLIC_REVERSE) return 0;
+        if (at == end || *at > TITAN_CLANG_PLACE) return 0;
         item->direction = (titan_clang_direction)*at++;
         item->declaration = text(&at, end);
         item->bridge = text(&at, end);

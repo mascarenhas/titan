@@ -106,7 +106,7 @@ for (const [triple, format, pointers, longs] of targets) {
       api._initialize();
       assert.equal(api.check(), 0, `${triple} ${level}: C adapter checks`);
     }
-    console.log(`${triple} ${level}: 16 adapters, 9 rejected requests, verified IR` +
+    console.log(`${triple} ${level}: 20 adapters, 12 rejected requests, verified IR` +
       (level === 'O0' ? ', 3 independent signatures' : '') + (runtime ? ', executed' : ''));
   }
 }

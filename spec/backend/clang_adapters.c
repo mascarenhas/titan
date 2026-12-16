@@ -28,6 +28,8 @@ static uint8_t text_signature[] = {
 static const uint8_t bytes_signature[] = {
     1, 0, 0, 2, 3, 32, 0, 0, 0, 1, 1, 0, 0, 0, 4, 5, 1, 0, 2, 1, 8, 0, 0, 0, 1, 0, 0, 0, 0
 };
+static const uint8_t scalar[] = {0, 1,0,0,0, 2,3,32,0,0,0,1};
+static const uint8_t address[] = {0, 1,0,0,0, 4, 2,3,32,0,0,0,1};
 static const titan_clang_adapter adapters[] = {
     {TITAN_CLANG_FORWARD, "combine", "call_pair", NULL, 0},
     {TITAN_CLANG_INDIRECT, "Transform", "call_indirect", NULL, 0},
@@ -37,6 +39,10 @@ static const titan_clang_adapter adapters[] = {
     {TITAN_CLANG_FORWARD, "write_then_jump", "call_jump", NULL, 0},
     {TITAN_CLANG_FORWARD, "next_count", "count_a", NULL, 0},
     {TITAN_CLANG_FORWARD, "next_count", "count_b", NULL, 0},
+    {TITAN_CLANG_DESIGNATOR, "ALIAS_COUNT", "count_c", NULL, 0},
+    {TITAN_CLANG_READ, "TEST_CELL", "read_cell", scalar, COUNT(scalar)},
+    {TITAN_CLANG_PLACE, "TEST_CELL", "get_cell", address, COUNT(address)},
+    {TITAN_CLANG_READ, "TEST_VALUE", "read_value", scalar, COUNT(scalar)},
     {TITAN_CLANG_REVERSE, "callback", "raw_pair", NULL, 0},
     {TITAN_CLANG_REVERSE, "packed_callback", "raw_packed", NULL, 0},
     {TITAN_CLANG_REVERSE, "invert", "raw_invert", NULL, 0},
@@ -123,6 +129,12 @@ int main(int argc, char **argv) {
            "invalid C adapter signature");
     reject(request, (titan_clang_adapter){TITAN_CLANG_FORWARD, "combine", "wrong", unary, COUNT(unary)},
            "does not match checked signature");
+    reject(request, (titan_clang_adapter){TITAN_CLANG_PLACE, "TEST_VALUE", "bad_place", address, COUNT(address)},
+           "expected a writable addressable C lvalue");
+    reject(request, (titan_clang_adapter){TITAN_CLANG_READ, "TEST_CELL", "bad_type", address, COUNT(address)},
+           "does not match checked access");
+    reject(request, (titan_clang_adapter){TITAN_CLANG_READ, "TEST_CELL;", "bad_name", scalar, COUNT(scalar)},
+           "invalid C operand name");
     uint8_t variant[COUNT(bytes_signature)];
     memcpy(variant, bytes_signature, sizeof(variant));
     for (int sign = 0; sign <= 1; ++sign) {

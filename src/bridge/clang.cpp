@@ -4,6 +4,7 @@
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/RecordLayout.h>
+#include <clang/Basic/CharInfo.h>
 #include <clang/Basic/FileManager.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Basic/TargetInfo.h>
@@ -158,10 +159,10 @@ class Adapter {
         return tmp;
     }
 
-    bool forward(FunctionDecl *bridge, FunctionDecl *callee, QualType result) {
+    bool forward(FunctionDecl *bridge, Expr *callee, QualType result) {
         Sema::ContextRAII enter(sema, bridge);
         unsigned index = 0;
-        Expr *fn = callee ? ref(callee) : ref(bridge->getParamDecl(index++));
+        Expr *fn = callee ? callee : ref(bridge->getParamDecl(index++));
         Expr *dest = result->isVoidType() ? nullptr : ref(bridge->getParamDecl(index++));
         llvm::SmallVector<Expr *> args;
         for (; index < bridge->getNumParams(); index++) {
@@ -171,33 +172,41 @@ class Adapter {
         }
         auto call = sema.BuildCallExpr(nullptr, fn, loc, args, loc);
         if (call.isInvalid()) return false;
+        return returnSnapshot(bridge, result, dest, call.get());
+    }
+
+    bool returnSnapshot(FunctionDecl *bridge, QualType result, Expr *dest, Expr *value) {
         llvm::SmallVector<Stmt *> body;
-        if (!dest) body.push_back(call.get());
+        if (!dest) body.push_back(value);
         else {
             // Initialization, not assignment: a record can contain const
             // members. The result destination is fresh storage, never a home
             // that must be copied back after a mutable pointer argument.
             auto *tmp = temporary(bridge, result, body);
-            tmp->setInit(call.get());
+            tmp->setInit(value);
             auto addr = sema.BuildUnaryOp(nullptr, loc, UO_AddrOf, ref(tmp));
-            if (addr.isInvalid()) return false;
-            auto size = ctx.getSizeType();
-            llvm::APInt bytes(ctx.getIntWidth(size), ctx.getTypeSizeInChars(result).getQuantity());
-            // The parser has already popped its translation-unit scope.
-            // Build the builtin declaration directly, without a parser lookup.
-            if (!copyBuiltin) {
-                constexpr auto id = Builtin::BI__builtin_memcpy;
-                ASTContext::GetBuiltinTypeError status;
-                auto type = ctx.GetBuiltinType(id, status);
-                if (status != ASTContext::GE_None) return false;
-                copyBuiltin = sema.CreateBuiltin(&ctx.Idents.get("__builtin_memcpy"), type, id, loc);
-            }
-            Expr *args[] = {dest, addr.get(), IntegerLiteral::Create(ctx, bytes, size, loc)};
-            auto copy = sema.BuildCallExpr(nullptr, ref(copyBuiltin), loc, args, loc);
-            if (copy.isInvalid()) return false;
-            body.push_back(copy.get());
+            if (addr.isInvalid() || !copyBytes(body, result, dest, addr.get())) return false;
         }
         bridge->setBody(CompoundStmt::Create(ctx, body, {}, loc, loc));
+        return true;
+    }
+
+    bool copyBytes(llvm::SmallVectorImpl<Stmt *> &body, QualType result, Expr *dest, Expr *address) {
+        auto size = ctx.getSizeType();
+        llvm::APInt bytes(ctx.getIntWidth(size), ctx.getTypeSizeInChars(result).getQuantity());
+        // The parser has already popped its translation-unit scope.
+        // Build the builtin declaration directly, without a parser lookup.
+        if (!copyBuiltin) {
+            constexpr auto id = Builtin::BI__builtin_memcpy;
+            ASTContext::GetBuiltinTypeError status;
+            auto type = ctx.GetBuiltinType(id, status);
+            if (status != ASTContext::GE_None) return false;
+            copyBuiltin = sema.CreateBuiltin(&ctx.Idents.get("__builtin_memcpy"), type, id, loc);
+        }
+        Expr *args[] = {dest, address, IntegerLiteral::Create(ctx, bytes, size, loc)};
+        auto copy = sema.BuildCallExpr(nullptr, ref(copyBuiltin), loc, args, loc);
+        if (copy.isInvalid()) return false;
+        body.push_back(copy.get());
         return true;
     }
 
@@ -255,7 +264,7 @@ public:
         return getter;
     }
 
-    FunctionDecl *build(const titan_clang_adapter &spec) {
+    FunctionDecl *build(const titan_clang_adapter &spec, size_t ordinal) {
         FunctionDecl *callee = nullptr;
         bool inverse = spec.direction == TITAN_CLANG_REVERSE || spec.direction == TITAN_CLANG_PUBLIC_REVERSE;
         QualType signature, witness;
@@ -263,6 +272,63 @@ public:
         if (!titan_bridge::AdapterTypes(ctx, spec).decode(witness, extras)) {
             error = "invalid C adapter signature";
             return nullptr;
+        }
+        Expr *designator = nullptr;
+        if (spec.direction >= TITAN_CLANG_DESIGNATOR) {
+            auto *probe = &ctx.Idents.get("__titan_operand_" + std::to_string(ordinal));
+            for (auto *decl : tu->lookup(probe)) {
+                auto *alias = llvm::dyn_cast<TypedefNameDecl>(decl);
+                if (!alias) continue;
+                auto *type = llvm::dyn_cast<TypeOfExprType>(alias->getUnderlyingType().getTypePtr());
+                if (type) designator = type->getUnderlyingExpr()->IgnoreParens();
+            }
+            if (!designator) { error = "missing C operand expression"; return nullptr; }
+            loc = designator->getExprLoc();
+            sema.MarkDeclarationsReferencedInExpr(designator);
+            if (spec.direction != TITAN_CLANG_DESIGNATOR) {
+                auto *id = &ctx.Idents.get(spec.bridge);
+                if (!witness.isNull() || extras.size() != 1 || !tu->lookup(id).empty()) {
+                    error = "invalid C value adapter";
+                    return nullptr;
+                }
+                auto result = extras[0].getUnqualifiedType();
+                if (!result->isObjectType() || result->isIncompleteType()) {
+                    error = "invalid C operand storage";
+                    return nullptr;
+                }
+                auto *entry = function(id, ctx.getFunctionType(ctx.VoidTy, {ctx.getPointerType(result)},
+                                                               FunctionProtoType::ExtProtoInfo()));
+                Sema::ContextRAII enter(sema, entry);
+                Expr *dest = ref(entry->getParamDecl(0));
+                if (spec.direction == TITAN_CLANG_PLACE) {
+                    if (designator->isModifiableLvalue(ctx) != Expr::MLV_Valid ||
+                        designator->refersToBitField()) {
+                        error = "expected a writable addressable C lvalue";
+                        return nullptr;
+                    }
+                    auto address = sema.BuildUnaryOp(nullptr, loc, UO_AddrOf, designator);
+                    if (address.isInvalid()) return nullptr;
+                    designator = address.get();
+                } else if (!result->isArrayType()) {
+                    auto value = sema.DefaultFunctionArrayLvalueConversion(designator);
+                    if (value.isInvalid()) return nullptr;
+                    designator = value.get();
+                }
+                if (!ctx.hasSameUnqualifiedType(result, designator->getType())) {
+                    error = "C operand type does not match checked access";
+                    return nullptr;
+                }
+                if (result->isArrayType()) {
+                    // An array cannot initialize a temporary of array type.
+                    // Copy exactly the verified fixed extent from its lvalue.
+                    auto address = sema.BuildUnaryOp(nullptr, loc, UO_AddrOf, designator);
+                    if (address.isInvalid()) return nullptr;
+                    llvm::SmallVector<Stmt *> body;
+                    if (!copyBytes(body, result, dest, address.get())) return nullptr;
+                    entry->setBody(CompoundStmt::Create(ctx, body, {}, loc, loc));
+                } else if (!returnSnapshot(entry, result, dest, designator)) return nullptr;
+                return entry;
+            }
         }
         if (spec.direction == TITAN_CLANG_INDIRECT) {
             loc = ctx.getSourceManager().getLocForStartOfFile(ctx.getSourceManager().getMainFileID());
@@ -272,6 +338,8 @@ public:
                 signature = pointer->getPointeeType();
                 types.push_back(pointer);
             }
+        } else if (designator) {
+            signature = designator->getType();
         } else if (spec.direction == TITAN_CLANG_FORWARD || inverse) {
             if (!spec.declaration[0]) { error = "missing C adapter declaration"; return nullptr; }
             auto *name = &ctx.Idents.get(spec.declaration);
@@ -330,7 +398,7 @@ public:
         for (auto type : proto->getParamTypes()) if (!snapshot(type)) return nullptr;
         for (auto type : extras) if (!snapshot(type)) return nullptr;
         auto *bridge = function(id, ctx.getFunctionType(ctx.VoidTy, types, FunctionProtoType::ExtProtoInfo()));
-        bool ok = inverse ? reverse(callee, bridge, result) : forward(bridge, callee, result);
+        bool ok = inverse ? reverse(callee, bridge, result) : forward(bridge, callee ? ref(callee) : designator, result);
         if (!ok) return nullptr;
         return inverse ? callee : bridge;
     }
@@ -374,7 +442,7 @@ public:
         if (!request.adapter_count) return;
         Adapter adapter(ci, storage.error);
         for (size_t i = 0; i < request.adapter_count; i++) {
-            auto *definition = adapter.build(request.adapters[i]);
+            auto *definition = adapter.build(request.adapters[i], i);
             if (!definition || !generator->HandleTopLevelDecl(DeclGroupRef(definition))) {
                 if (storage.error.empty()) storage.error = "failed to generate C adapter";
                 return;
@@ -435,7 +503,7 @@ public:
             // this image; the image's public API is its canonical resolver.
             for (size_t i = 0; i < request.adapter_count; ++i) {
                 const auto &spec = request.adapters[i];
-                if (spec.direction == TITAN_CLANG_FORWARD || spec.direction == TITAN_CLANG_INDIRECT) {
+                if (spec.direction != TITAN_CLANG_REVERSE && spec.direction != TITAN_CLANG_PUBLIC_REVERSE) {
                     if (auto *fn = dest.getFunction(spec.bridge)) fn->setVisibility(llvm::GlobalValue::HiddenVisibility);
                 } else if (spec.signature_length) {
                     if (auto *fn = dest.getFunction(spec.declaration)) {
@@ -464,6 +532,27 @@ bool run(const titan_clang_request &request, titan_clang_result &out) {
     auto input = llvm::makeIntrusiveRefCnt<llvm::vfs::InMemoryFileSystem>();
     fs->pushOverlay(input); // Set the overlay's working directory before mapping relative paths.
     auto source = llvm::StringRef(request.source, request.source_length);
+    // Place the same unevaluated typed probes used by queries after all
+    // authored headers. Their ASTs, never generated C wrapper bodies, are
+    // materialized in the functions above. No arbitrary expression text.
+    std::string probes;
+    for (size_t i = 0; i < request.adapter_count; ++i) {
+        const auto &spec = request.adapters[i];
+        if (spec.direction < TITAN_CLANG_DESIGNATOR) continue;
+        if (!isValidAsciiIdentifier(spec.declaration)) {
+            out.storage->error = "invalid C operand name";
+            return false;
+        }
+        if (probes.empty()) probes.assign(source);
+        probes += "\ntypedef __typeof__((";
+        probes += spec.declaration;
+        probes += ")) __titan_operand_" + std::to_string(i) + ";\n";
+        if (probes.size() > titan_bridge::QueryState::limit) {
+            out.storage->error = "C operand unit exceeds byte limit";
+            return false;
+        }
+    }
+    if (!probes.empty()) source = probes;
     input->addFile(request.filename, 0, llvm::MemoryBuffer::getMemBufferCopy(source, request.filename));
     auto observed = request.batch ? out.storage->queries.watch(fs, request) : fs;
     auto files = llvm::makeIntrusiveRefCnt<FileManager>(FileSystemOptions{}, observed);

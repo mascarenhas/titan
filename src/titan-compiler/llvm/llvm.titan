@@ -14,6 +14,14 @@ local tir = import "titan-compiler.tir"
 local types = import "titan-compiler.types"
 local verifier = import "titan-compiler.verifier"
 
+--- A detached, typed access to a named C expression in the adapter unit.
+record Access
+  const name: string
+  const symbol: string
+  const result: cmodel.CType
+  const address: boolean
+end
+
 record Job
   const request_id: integer
   const pack_key: string
@@ -22,6 +30,7 @@ record Job
   const environment: cmodel.Environment?
   const adapters: const {cmodel.Adapter}
   const emit_ir: boolean
+  const accesses: (const {Access})?
 end
 
 interface Host
@@ -81,7 +90,10 @@ local function Emitter:submit(image: Image, environment: cmodel.Environment?, ad
                             cancel: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
   self.serial = (self.serial + 1) & 0xffffffff
-  const job = Job(self.serial, self.pack.build_key, self.pack.spec, image:finish(), environment, adapters, self.emit_ir)
+  local accesses: (const {Access})?
+  if #image.accesses > 0 then accesses = image.accesses as const {Access} end
+  const job = Job(self.serial, self.pack.build_key, self.pack.spec, image:finish(), environment, adapters,
+                  self.emit_ir, accesses)
   const result = self.host:emit(job, cancel)
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
   return result

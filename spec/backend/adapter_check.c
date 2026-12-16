@@ -70,6 +70,10 @@ void raw_packed(Packed *out, const Packed *value, int *const *address) {
 void raw_notify(int *const *address) { **address += 8; }
 
 extern void call_text(int *dst, const char *const *message);
+extern void count_c(int *dst);
+extern void read_cell(int *dst);
+extern void get_cell(int **dst);
+extern void read_value(int *dst);
 
 int check(void) {
     int from = -4, to = 0;
@@ -114,6 +118,15 @@ int check(void) {
     count_a(&a);
     count_b(&b);
     if (a != 1 || b != 2) return 10;
+    count_c(&a);
+    if (a != 3) return 46;
+    int *p;
+    read_cell(&a);
+    get_cell(&p);
+    if (a != 6 || *p != 7) return 47;
+    *p = 40;
+    read_value(&b);
+    if (b != 58 || *p != 41) return 48;
     if (!setjmp(landing)) {
         call_jump(&first, &second);
         return 11;

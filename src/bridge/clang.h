@@ -9,7 +9,8 @@ extern "C" {
 #endif
 
 typedef enum titan_clang_direction {
-    TITAN_CLANG_FORWARD, TITAN_CLANG_INDIRECT, TITAN_CLANG_REVERSE, TITAN_CLANG_PUBLIC_REVERSE
+    TITAN_CLANG_FORWARD, TITAN_CLANG_INDIRECT, TITAN_CLANG_REVERSE, TITAN_CLANG_PUBLIC_REVERSE,
+    TITAN_CLANG_DESIGNATOR, TITAN_CLANG_READ, TITAN_CLANG_PLACE
 } titan_clang_direction;
 
 /* For forward and reverse, declaration names a C prototype in this unit.
@@ -18,6 +19,9 @@ typedef enum titan_clang_direction {
  * defines the original C entry and calls bridge; forward defines bridge.
  * signature, if supplied, is a typed witness, not C source: u8 presence,
  * optional function type, u32 extra_count, then pre-promotion C types.
+ * A designator is an object-like function alias in this same unit.
+ * READ and PLACE return a typed snapshot or the address of an lvalue;
+ * a single extra type, without a function signature, describes the result.
  * The header is authoritative for a named prototype. */
 typedef struct titan_clang_adapter {
     titan_clang_direction direction;
