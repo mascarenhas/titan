@@ -205,7 +205,7 @@ In Lua, `require("titan").backtrace()` returns the raw unified Titan/Lua traceba
 
 - Frames appear innermost-to-outermost, interleaving Titan frames (`mod.func`, `mod.Record:method`, `mod.Record.static`, `anonymous function at mod.titan:12`) and Lua frames, with `.titan` filenames and line numbers when debug information is present.
 - Catching and handling an error in Titan clears the stored trace; a bare `raise` or `raise err, trace` pins the original trace for outer handlers; a fresh `raise err` captures a new trace.
-- On the browser target, unified traces come from the `<stem>.wasm.trace` file served alongside `<stem>.wasm` (see [WebAssembly and the Browser Target](browser-target.md)).
+- On the browser target, unified traces come from the gzip-compressed `<stem>.wasm.trace.gz` file served alongside `<stem>.wasm` (loaded in the background by default; pass `requireTrace: true` for full Titan frames on early and initializer errors; see [WebAssembly and the Browser Target](browser-target.md#traces)).
 
 ### Standalone executable errors
 

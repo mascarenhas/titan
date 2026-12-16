@@ -267,7 +267,7 @@ Both targets default `TITAN_LINT_FLAGS` to
 | `TITAN_NO_LINE_DIRECTIVES` | Set to `1` to omit `#line` directives (rejected on `--target browser`). |
 | `TITAN_PROBE_CACHE_DISABLE` | Set to `1` to bypass the persistent C-FFI probe cache. |
 | `TITAN_PREFIX` | Alternate prefix for the persistent C-FFI probe cache. |
-| `TITAN_NODE` | Node 26+ executable used for browser library validation and `titan-browser-run`. |
+| `TITAN_NODE` | Node 26+ executable used for browser trace compression during image links, browser library validation, and `titan-browser-run`. |
 | `TITAN_RUNTIME_PREBUILT` | In a Titan source checkout, set to `1` to skip rebuilding the checkout runtime archive. |
 
 ### Toolchain and terminal variables
@@ -330,7 +330,7 @@ Paths relative to `out/` on Linux and macOS:
   application DLL at `out/lib/titan/0.6/<module>.dll` (see
   [Windows](windows-build.md)).
 - On **browser**, library builds emit only `out/app/main.a`, and programs emit
-  `out/app/main.mjs`, `out/app/main.wasm`, `out/app/main.wasm.trace`, and
+  `out/app/main.mjs`, `out/app/main.wasm`, `out/app/main.wasm.trace.gz`, and
   `out/app/main.wasm.map` (see [Browser target](browser-target.md)).
 - Omitting `-o` writes generated C, objects, and headers beside each source
   file and places final outputs relative to the working directory. However,
