@@ -156,14 +156,23 @@ local function Slots:replace(home: tir.Home, input: tir.Def?)
   if input then self.initialized[home] = true else self.initialized[home] = nil end
 end
 
-local function update(slots: Slots, op: tir.Op)
+local function update(slots: Slots, op: tir.Op, homes: const {tir.Home})
   case op
   when flex_begin(home) then slots.initialized[home] = true
   when store(home, input) then slots:replace(home, input)
   when root_publish(home, input) then slots:replace(home, input)
   when root_clear(home) then
     slots:replace(home, nil)
-    case home.kind when cell() then slots.cells[home] = nil end
+    case home.kind
+    when cell() then slots.cells[home] = nil
+    when tail_roots() then
+      for i = 1, #homes do
+        const candidate = homes[i]
+        case candidate.kind
+        when tail_backing(roots) then if roots == home then slots.initialized[candidate] = nil end
+        end
+      end
+    end
   when cell_capture() then cell_write(slots, op)
   when cell_set() then cell_write(slots, op)
   when pin_begin(home, input) then slots:replace(home, input); slots.pins[home] = true
@@ -199,7 +208,7 @@ local function Graph:slot_contents(states: {Node: State})
       const node = self.order[i]
       const state = states[node]
       const slots, code = before(node, states, self.fn), node.body.instructions
-      for j = 1, #code do update(slots, code[j].op) end
+      for j = 1, #code do update(slots, code[j].op, self.fn.homes) end
       if changed_slots(state.out, slots) then state.out, changed = slots, true end
     end
   end
@@ -278,7 +287,7 @@ local function Graph:check_storage(node: Node, states: {Node: State})
           end
         end
       end
-      update(slots, operation)
+      update(slots, operation, self.fn.homes)
     end
   end
   if #node.outgoing == 0 then
@@ -318,7 +327,7 @@ local function Graph:storage()
         const inst = node.body.instructions[j]
         cell_use(slots, inst.op, inst.span)
         tail_use(slots, inst.op, inst.span)
-        update(slots, inst.op)
+        update(slots, inst.op, self.fn.homes)
       end
       case node.body.terminator
       when invoke(op, _, _, _, span) then cell_use(slots, op, span); tail_use(slots, op, span)

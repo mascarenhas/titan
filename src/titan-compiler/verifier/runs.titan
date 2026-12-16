@@ -187,11 +187,18 @@ local function tail_ready(slots: Slots, home: tir.Home?, span: source.Span)
   if home and not slots.initialized[home] then raise problem(span, "UninitializedTail", "descriptor used before publication") end
 end
 
+local function tail_source(slots: Slots, origin: tir.RunSource, span: source.Span)
+  case origin
+  when dots(home) then tail_ready(slots, home, span)
+  when buffer(home) then tail_ready(slots, home, span)
+  end
+end
+
 local function tail_use(slots: Slots, op: tir.Op, span: source.Span)
   case op
   when flex_finish(home) then tail_ready(slots, home, span)
   when flex_push(home) then tail_ready(slots, home, span)
-  when flex_append(home) then tail_ready(slots, home, span)
+  when flex_append(home, rest) then tail_ready(slots, home, span); tail_source(slots, rest.run.source, span)
   when tail_params(home) then tail_ready(slots, home, span)
   when tail_results(output) then tail_ready(slots, output.inherit, span)
   when direct(_, _, _, _, input, output) then
@@ -201,11 +208,10 @@ local function tail_use(slots: Slots, op: tir.Op, span: source.Span)
     tail_ready(slots, input, span)
     if output then tail_ready(slots, output.inherit, span) end
   when dots_count(input) then tail_ready(slots, input, span)
-  when run_range(source) then
-    case source
-    when dots(home) then tail_ready(slots, home, span)
-    when buffer(home) then tail_ready(slots, home, span)
-    end
+  when run_range(source) then tail_source(slots, source, span)
+  when run_read(run) then tail_source(slots, run.source, span)
+  when pack(_, _, rest) then if rest then tail_source(slots, rest.run.source, span) end
+  when collect(_, _, rest) then if rest then tail_source(slots, rest.run.source, span) end
   when save_exit(_, action) then
     case action when return_saved(_, tail) then tail_ready(slots, tail, span) end
   end

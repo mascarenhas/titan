@@ -69,15 +69,24 @@ local function Graph:publication(node: Node, place: tir.ScopePlace, normal: tir.
     when protect(region) then
       if region.cleanup and region.parent == node.body.scope then
         const cleanup = self.nodes[region.cleanup].body
-        local retracted = false
+        local retracted: tir.Inst?
         for i = 1, #cleanup.instructions do
-          case cleanup.instructions[i].op
+          const inst = cleanup.instructions[i]
+          case inst.op
           when scope_retract(original, snapshot) then
             if retracted or snapshot ~= next.body.parameters[1] or not same_place(place, original) then
               raise problem(span, "ScopeLifetime", "mismatched or duplicate scope retraction")
             end
-            retracted = true
-          when resume_exit() then if retracted then return end
+            retracted = inst
+          when resume_exit() then
+            if retracted then
+              if not self.retractions then self.retractions = {} end
+              if self.retractions[retracted] then
+                raise problem(span, "ScopeLifetime", "duplicate publication for scope retraction")
+              end
+              self.retractions[retracted] = true
+              return
+            end
           end
         end
       end

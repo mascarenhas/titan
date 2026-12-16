@@ -201,3 +201,100 @@ function test_inline_tail_and_presence_are_lexically_isolated(_: test.Context)
   end
   test.assert(input ~= nil and result ~= nil and inner and outer)
 end
+
+function test_root_clear_invalidates_paired_tail_backing_until_republish(_: test.Context)
+  -- Mode 1: range normalized BEFORE root_clear(roots), then run_read after clear -> UninitializedTail
+  -- Mode 2: range normalized AFTER root_clear(roots), then run_read -> UninitializedTail
+  -- Mode 3: root_clear(roots) followed by fresh pack(backing) -> legal republish succeeds
+  -- Mode 4: range normalized BEFORE root_clear(roots), then collect consumer after clear -> UninitializedTail
+  const opt_str = string_type:optional()
+  const arr_str = types.Type.array(types.Qualifier.mutable(), string_type)
+  const run_probe = function(mode: integer): diagnostic.Result<|verifier.VerifiedModule|>
+    const span = location()
+    const entry, packed, polled, after_repub = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+    const failure = tir.Block(span)
+    const orig_root = tir.Home(string_type, tir.HomeKind.root_slot(), span)
+    const roots = tir.Home(string_type, tir.HomeKind.tail_roots(2), span)
+    const backing = tir.Home(string_type, tir.HomeKind.tail_backing(roots), span)
+    const params = hidden(span)
+    const str = tir.Def(string_type, abi.Rep.collectable(), span)
+    const err1, trace1 = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+    const err2, trace2 = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+    const err3, trace3 = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+    const a, b = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+    failure:seal(tir.Body({a, b}, {}, tir.Term.propagate(a, b)))
+    entry:seal(tir.Body(params as const {tir.Def}, {
+        tir.Inst({str}, tir.Op.constant(types.Constant.string("hi")), span),
+        tir.Inst({}, tir.Op.root_publish(orig_root, str), span),
+      }, tir.Term.invoke(tir.Op.pack(backing, {str}, nil), tir.ExitEdge({}, tir.Edge(packed, {})),
+                         result_edge(failure, {err1, trace1}), nil, span)))
+    const origin = tir.RunSource.buffer(backing)
+    const first_pre, count_pre = tir.Def(int, abi.Rep.i64(), span), tir.Def(int, abi.Rep.i64(), span)
+    const first_post, count_post = tir.Def(int, abi.Rep.i64(), span), tir.Def(int, abi.Rep.i64(), span)
+    const idx, out = tir.Def(int, abi.Rep.i64(), span), tir.Def(opt_str, abi.Rep.boxed(), span)
+    if mode == 1 then
+      packed:seal(tir.Body({}, {
+          tir.Inst({first_pre, count_pre}, tir.Op.run_range(origin, string_type, nil, nil), span),
+          tir.Inst({}, tir.Op.root_clear(orig_root), span),
+          tir.Inst({}, tir.Op.root_clear(roots), span),
+        }, tir.Term.invoke(tir.Op.gc_poll(), tir.ExitEdge({}, tir.Edge(polled, {})),
+                           result_edge(failure, {err2, trace2}), nil, span)))
+      polled:seal(tir.Body({}, {
+          tir.Inst({idx}, tir.Op.constant(types.Constant.integer(0)), span),
+          tir.Inst({out}, tir.Op.run_read(tir.Run(origin, string_type, first_pre, count_pre), idx, true), span),
+          tir.Inst({}, tir.Op.keep_alive(out), span),
+        }, tir.Term.ret({})))
+      return physical(scalar_symbol({}, {}), {entry, packed, polled, failure}, {orig_root, roots, backing})
+    elseif mode == 2 then
+      packed:seal(tir.Body({}, {
+          tir.Inst({}, tir.Op.root_clear(orig_root), span),
+          tir.Inst({}, tir.Op.root_clear(roots), span),
+        }, tir.Term.invoke(tir.Op.gc_poll(), tir.ExitEdge({}, tir.Edge(polled, {})),
+                           result_edge(failure, {err2, trace2}), nil, span)))
+      polled:seal(tir.Body({}, {
+          tir.Inst({first_post, count_post}, tir.Op.run_range(origin, string_type, nil, nil), span),
+          tir.Inst({idx}, tir.Op.constant(types.Constant.integer(0)), span),
+          tir.Inst({out}, tir.Op.run_read(tir.Run(origin, string_type, first_post, count_post), idx, true), span),
+          tir.Inst({}, tir.Op.keep_alive(out), span),
+        }, tir.Term.ret({})))
+      return physical(scalar_symbol({}, {}), {entry, packed, polled, failure}, {orig_root, roots, backing})
+    elseif mode == 3 then
+      const str2 = tir.Def(string_type, abi.Rep.collectable(), span)
+      packed:seal(tir.Body({}, {
+          tir.Inst({}, tir.Op.root_clear(orig_root), span),
+          tir.Inst({}, tir.Op.root_clear(roots), span),
+          tir.Inst({str2}, tir.Op.constant(types.Constant.string("ok")), span),
+          tir.Inst({}, tir.Op.root_publish(orig_root, str2), span),
+        }, tir.Term.invoke(tir.Op.pack(backing, {str2}, nil), tir.ExitEdge({}, tir.Edge(after_repub, {})),
+                           result_edge(failure, {err3, trace3}), nil, span)))
+      after_repub:seal(tir.Body({}, {
+          tir.Inst({first_post, count_post}, tir.Op.run_range(origin, string_type, nil, nil), span),
+          tir.Inst({idx}, tir.Op.constant(types.Constant.integer(0)), span),
+          tir.Inst({out}, tir.Op.run_read(tir.Run(origin, string_type, first_post, count_post), idx, true), span),
+          tir.Inst({}, tir.Op.keep_alive(out), span),
+        }, tir.Term.ret({})))
+      return physical(scalar_symbol({}, {}), {entry, packed, after_repub, failure}, {orig_root, roots, backing})
+    else
+      const done = tir.Block(span)
+      const collected = tir.Def(arr_str, abi.Rep.collectable(), span)
+      const ret_arr = tir.Def(arr_str, abi.Rep.collectable(), span)
+      const proj = types.Projection(string_type, string_type, types.Adjustment.scalar(types.Conversion.identity()), nil)
+      const rest = tir.Append(tir.Run(origin, string_type, first_pre, count_pre), types.OpenRun(proj, 1))
+      packed:seal(tir.Body({}, {
+          tir.Inst({first_pre, count_pre}, tir.Op.run_range(origin, string_type, nil, nil), span),
+          tir.Inst({}, tir.Op.root_clear(orig_root), span),
+          tir.Inst({}, tir.Op.root_clear(roots), span),
+        }, tir.Term.invoke(tir.Op.gc_poll(), tir.ExitEdge({}, tir.Edge(polled, {})),
+                           result_edge(failure, {err2, trace2}), nil, span)))
+      polled:seal(tir.Body({}, {},
+          tir.Term.invoke(tir.Op.collect(arr_str, {}, rest), result_edge(done, {collected}),
+                          result_edge(failure, {err3, trace3}), nil, span)))
+      done:seal(tir.Body({ret_arr}, {tir.Inst({}, tir.Op.keep_alive(ret_arr), span)}, tir.Term.ret({})))
+      return physical(scalar_symbol({}, {}), {entry, packed, polled, done, failure}, {orig_root, roots, backing})
+    end
+  end
+  rejected(run_probe(1), "UninitializedTail")
+  rejected(run_probe(2), "UninitializedTail")
+  ok(run_probe(3))
+  rejected(run_probe(4), "UninitializedTail")
+end

@@ -32,6 +32,7 @@ local record Graph
   const regions: {tir.Region: boolean}
   const order: {Node}
   placements: {tir.Def: boolean}?
+  retractions: {tir.Inst: boolean}?
 end
 
 -- Declared types still live in static instruction evidence. No rigid
@@ -318,13 +319,11 @@ local function Cursor:use(def: tir.Def)
     if self.graph.module.physical and site.node.block == self.graph.fn.entry and site.position == 0 then
       const parameters = site.node.body.parameters
       allowed = def == parameters[1] or def == parameters[2] or def == parameters[3]
-    elseif self.node.cleanup and site.node.body.scope == self.node.body.scope and
-           self.position >= 1 and self.position <= #self.node.body.instructions then
-      -- scope_retract carries publication proof tokens resolved from the shared
-      -- activation environment (verified by Graph:publication), not SSA values.
-      case self.node.body.instructions[self.position].op
-      when scope_retract() then allowed = true
-      end
+    elseif self.position >= 1 and self.position <= #self.node.body.instructions and
+           self.graph.retractions and self.graph.retractions[self.node.body.instructions[self.position]] then
+      -- Only an exact retraction proven by Graph:publication resolves its token
+      -- from the shared activation environment rather than SSA values.
+      allowed = true
     end
     if not allowed then raise problem(def.span, "OutlineUse", "SSA value escaped its activation; use a shared home") end
   end
@@ -374,10 +373,17 @@ local function Cursor:edges()
     const args, params = arc.edge.arguments, arc.dest.body.parameters
     self.exit = arc.exit
     if #args ~= #params then raise problem(self.node.block.span, "EdgeArity", "wrong number of block arguments") end
+    const crosses = arc.dest.body.scope ~= self.node.body.scope or arc.dest.cleanup ~= self.node.cleanup
+    if crosses and not arc.exit and #args > 0 then
+      raise problem(self.node.block.span, "OutlineEdge", "cross-outline edge cannot pass SSA arguments")
+    end
     dense(args, self.node.block.span)
     for j = 1, #args do
       const def, param = args[j], params[j]
       self:use(def)
+      if crosses and (not arc.exit or self.graph.sites[def].exit ~= arc.exit) then
+        raise problem(def.span, "OutlineEdge", "cross-outline edge cannot pass SSA arguments")
+      end
       if not def.ty:same(param.ty) or (self.graph.module.physical and not def.rep:same(param.rep)) then
         raise problem(def.span, "EdgeType", "block argument does not match its parameter")
       end
@@ -400,6 +406,12 @@ local function Graph:verify(cancel: diagnostic.Cancel): boolean
       const inst = instructions[j]
       const effect = tir.effects(inst.op)
       if effect.raises or effect.suspends then raise problem(inst.span, "MissingInvoke", "nonlocal operation requires an invoke") end
+      case inst.op
+      when scope_retract() then
+        if not self.retractions or not self.retractions[inst] then
+          raise problem(inst.span, "ScopeLifetime", "scope retraction requires a matching publication")
+        end
+      end
       self:operation(inst.op, inst.outputs, inst.span, node.body.inline_frame)
       inst.op:each_input(use)
       if self.module.physical then self:check_sequence(node, inst, j) end

@@ -252,4 +252,73 @@ function test_cleanup_outline_isolates_ssa_values(_: test.Context)
 
   rejected(forged(false), "OutlineUse")
   rejected(forged(true), "OutlineUse")
+
+  -- Cross-outline cleanup dispatch and ingress edges cannot smuggle SSA args.
+  const forged_edge = function(dispatch_arg: boolean): diagnostic.Result<|tir.TirModule|>
+    const span = location()
+    const symbol = scalar_symbol({int}, {})
+    const param = tir.Def(int, nil, span)
+    const err_home = tir.Home(value_type, tir.HomeKind.root_slot(), span)
+    const trace_home = tir.Home(string_type, tir.HomeKind.root_slot(), span)
+    const entry, body, fail, ab = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+    const cleanup, cont, rethrow, drop = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+    const region = tir.Region(nil, nil, cleanup, {err_home, trace_home})
+    const fall_act, prop_act, unw_act = tir.Action.fallthrough(), tir.Action.propagate(err_home, trace_home), tir.Action.unwind()
+    const err_p, trace_p = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+    const err_in, trace_in = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+    entry:seal(tir.Body({param}, {}, tir.Term.invoke(tir.Op.protect(region, body),
+        tir.ExitEdge({}, tir.Edge(body, {})),
+        tir.ExitEdge({err_p, trace_p}, tir.Edge(fail, {err_p, trace_p})),
+        tir.Edge(ab, {}), span), nil, nil))
+    const ingress_params: {tir.Def} = {}
+    const ingress_args: {tir.Def} = {}
+    const body_args: {tir.Def} = {}
+    const body_insts: {tir.Inst} = {}
+    if not dispatch_arg then
+      const p = tir.Def(int, nil, span)
+      ingress_params[1] = p
+      ingress_args[1] = param
+      const b = tir.Def(int, nil, span)
+      body_insts[1] = iconst(b, 1)
+      body_args[1] = b
+    end
+    body_insts[#body_insts + 1] = tir.Inst({}, tir.Op.save_exit(region, fall_act), span)
+    body:seal(tir.Body({}, body_insts as const {tir.Inst},
+        tir.Term.leave(region, tir.Edge(cleanup, body_args as const {tir.Def})), region, nil))
+    fail:seal(tir.Body({err_in, trace_in}, {
+        tir.Inst({}, tir.Op.store(err_home, err_in), span),
+        tir.Inst({}, tir.Op.store(trace_home, trace_in), span),
+        tir.Inst({}, tir.Op.save_exit(region, prop_act), span),
+      }, tir.Term.jump(tir.Edge(cleanup, ingress_args as const {tir.Def})), nil, nil))
+    ab:seal(tir.Body({}, {tir.Inst({}, tir.Op.save_exit(region, unw_act), span)},
+        tir.Term.jump(tir.Edge(cleanup, ingress_args as const {tir.Def})), nil, nil))
+    const inner = tir.Def(int, nil, span)
+    const cont_params: {tir.Def} = {}
+    const fall_args: {tir.Def} = {}
+    if dispatch_arg then
+      cont_params[1] = tir.Def(int, nil, span)
+      fall_args[1] = inner
+    end
+    cleanup:seal(tir.Body(ingress_params as const {tir.Def}, {
+        iconst(inner, 9),
+        tir.Inst({}, tir.Op.resume_exit(region), span),
+      }, tir.Term.dispatch(region, {
+        tir.Resume(fall_act, tir.Edge(cont, fall_args as const {tir.Def})),
+        tir.Resume(prop_act, tir.Edge(rethrow, {})),
+        tir.Resume(unw_act, tir.Edge(drop, {})),
+      }), nil, nil))
+    cont:seal(tir.Body(cont_params as const {tir.Def}, {}, tir.Term.ret({}), nil, nil))
+    const e_load, t_load = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+    rethrow:seal(tir.Body({}, {
+        tir.Inst({e_load}, tir.Op.load(err_home), span),
+        tir.Inst({t_load}, tir.Op.load(trace_home), span),
+      }, tir.Term.raise_error(e_load, tir.TraceMode.rethrow(t_load), nil, span), nil, nil))
+    drop:seal(tir.Body({}, {}, tir.Term.unwind(), nil, nil))
+    const fn = tir.Func(symbol, tir.Role.body(), nil, entry,
+                        {entry, body, fail, ab, cleanup, cont, rethrow, drop},
+                        {err_home, trace_home}, {region})
+    return verifier.semantic(graph(fn, tir.Phase.semantic()), After(nil))
+  end
+  rejected(forged_edge(true), "OutlineEdge")
+  rejected(forged_edge(false), "OutlineEdge")
 end
