@@ -38,9 +38,11 @@ local function State:comparable(a: types.Type, b: types.Type): types.Comparison?
     case other when parameter() then return types.Comparison.raw() end
     return nil
   end
+  -- Map `__eq` applies to a Map operand itself; behind an Option the
+  -- comparison is raw.
   if x:same(value_type) or y:same(value_type) then
     if not guardable(x) or not guardable(y) then return nil end
-    if map_type(x) or map_type(y) then return types.Comparison.map() end
+    if map_type(a) or map_type(b) then return types.Comparison.map() end
     return types.Comparison.raw()
   end
   case x
@@ -50,7 +52,11 @@ local function State:comparable(a: types.Type, b: types.Type): types.Comparison?
     end
   when array(_, item) then
     case y when array(_, element) then if self:consistent(item, element) then return types.Comparison.identity() end end
-  when map() then if self:consistent(x, y) then return types.Comparison.map() end
+  when map() then
+    if self:consistent(x, y) then
+      if map_type(a) and map_type(b) then return types.Comparison.map() end
+      return types.Comparison.raw()
+    end
   when callable() then if self:consistent(x, y) then return types.Comparison.identity() end
   when foreign(raw) then
     if x:same(y) then

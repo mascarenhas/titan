@@ -674,13 +674,13 @@ end
 function observations
   bind narrow:function (integer): integer = test.short : function (integer): integer
   bind wide:function (integer, integer): integer = adjust callable(test.short) : function (integer, integer): integer
-  return present(values[1]) : integer,present(entries["x"]) : integer,<narrow == wide> : boolean,<wide == narrow> : boolean
+  return present(values[1]) : integer,present(entries["x"]) : integer,compare identity(narrow, wide) : boolean,compare identity(wide, narrow) : boolean
 ]])
   plans([[function fn(candidate: boolean?): boolean
     return candidate == nil
 end
 ]], [[function fn
-  return <candidate == nil> : boolean
+  return compare raw(candidate, nil) : boolean
 ]])
 end
 

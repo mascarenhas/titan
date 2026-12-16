@@ -1,0 +1,33 @@
+-- S0 declaration_order_spec.lua@975: keeps imported raw value equality and callback-free metamethod operands legal
+function test_keeps_imported_raw_value_equality_and_callback_free(_: test.Context)
+  diagnoses([[local dep = import "implicit_provider"
+local seed: integer?
+record Box number: integer end
+function Box:read(): integer return seed end
+interface Reader function read(): integer end
+local index: integer = dep.registry["answer"]
+local length = #dep.integers
+local optional_index: integer = dep.maybe_registry["answer"]
+local optional_length = #dep.maybe_integers
+local optional_spread = {...dep.maybe_integers}
+local called = (dep.callable as function(integer): integer)(41)
+local raw = dep.dynamic ==
+    ({["k"] = Box(1):read} as value)
+local optional_raw = dep.maybe_registry ==
+    ({["k"] = Box(1):read} as {value: value})
+local options_raw = dep.maybe_registry ==
+    (({["k"] = Box(1):read} as {value: value}) as ({value: value})?)
+local fresh = ({["k"] = Box(1):read} as {value: value})[
+    function(): integer return seed end]
+]], [[]], {Module("implicit_provider", [[registry: {value: value} = {}
+integers: {integer: value} = {}
+maybe_registry: ({value: value})? = ({} as {value: value})
+maybe_integers: ({integer: value})? = ({} as {integer: value})
+dynamic: value = ({} as {value: value})
+callable: value = ({} as {value: value})
+flag = false
+record Scalar number: integer end
+record Holder callback: function(): integer end
+function consume(number: integer): integer return number end
+]])})
+end

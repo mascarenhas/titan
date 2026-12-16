@@ -258,6 +258,13 @@ local function shape(expr: checker.Expression): string
     for i = 1, #entries do parts[i] = "[" .. shape(entries[i].key) .. "]=" .. shape(entries[i].item) end
     return "{" .. list(parts) .. "}"
   when type_test(input, ty, plan) then return "is " .. ty:display() .. " by " .. plan_text(plan) .. "(" .. shape(input) .. ")"
+  when compare(_, left, right, mode) then
+    local how = "raw"
+    case mode
+    when numeric() then how = "numeric" when bytes() then how = "bytes" when identity() then how = "identity"
+    when map() then how = "map" when foreign() then how = "foreign"
+    end
+    return "compare " .. how .. "(" .. shape(left) .. ", " .. shape(right) .. ")"
   when lambda(closure) then return "lambda " .. types.Type.callable(closure.signature):display()
   else return "<" .. expr.span:text() .. ">"
   end

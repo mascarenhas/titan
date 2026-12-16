@@ -264,3 +264,25 @@ end
     strings.format(c, 11, "function (foreign *int): integer") .. strings.format(c, 12, "{ foreign *int }") ..
     strings.format(c, 13, "(foreign *int)?"), nil)
 end
+
+-- Map equality calls `__eq` only for a Map operand itself; an Option of a Map
+-- compares raw, without a metamethod (S0 compares only Map/Map and
+-- Map/value through `__eq`).
+function test_compares_an_option_of_a_map_raw(_: test.Context)
+  plans([[function compare(m: {string: integer}, n: {string: value}, o: ({string: integer})?, v: value)
+  local direct = m == n
+  local boxed = m == v
+  local option = o == m
+  local options = o == (n as ({string: value})?)
+  local option_value = o == v
+  local reverse = v ~= o
+end
+]], [[function compare
+  bind direct:boolean = compare map(m, n) : boolean
+  bind boxed:boolean = compare map(m, v) : boolean
+  bind option:boolean = compare raw(o, m) : boolean
+  bind options:boolean = compare raw(o, wrap({ string : value }?)(n)) : boolean
+  bind option_value:boolean = compare raw(o, v) : boolean
+  bind reverse:boolean = compare raw(v, o) : boolean
+]])
+end
