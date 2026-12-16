@@ -13,6 +13,9 @@ local function State:resolve(annotation: syntax.TypeSyntax): types.Type?
   when float() then return float_type
   when string() then return string_type
   when value() then return value_type
+  when c_name() then return self:c_annotation(annotation)
+  when c_pointer() then return self:c_annotation(annotation)
+  when c_function() then return self:c_annotation(annotation)
   when option(inner) then
     const ty? = self:resolve(inner)
     if ty then return ty:optional() end
@@ -64,7 +67,9 @@ local function conversion(from: types.Type, to: types.Type): types.Conversion?
   if from:same(to) then return types.Conversion.identity() end
   case from when foreign() then return nil end
   case to
-  when foreign() then return nil
+  when foreign(ty) then
+    if accepts_c(from, ty) then return types.Conversion.foreign(ty) end
+    return nil
   when value() then return types.Conversion.wrap(to)
   when option(base) then
     if from:same(nil_type) or from:same(base) then return types.Conversion.wrap(to) end
@@ -90,6 +95,10 @@ local function State:adjustment(span: source.Span, from: types.Type, to: types.T
 end
 
 local function State:adjust(expr: Expression, to: types.Type, context: string): Expression?
+  case expr.ty
+  when foreign(ty) then
+    if from_c(ty, to) then return Expression(to, expr.span, ExpressionKind.from_foreign(expr, to)) end
+  end
   const plan? = self:adjustment(expr.span, expr.ty, to, context)
   if plan == nil then return nil end
   case plan when identity() then return expr end

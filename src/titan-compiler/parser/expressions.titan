@@ -18,6 +18,11 @@ local function constructor(file: source.SourceFile, first: integer, fields: {syn
   return syntax.Expr(source.Span(file, first, limit), kind)
 end
 
+local function c_literal(file: source.SourceFile, first: integer, typ: syntax.TypeSyntax,
+                         fields: const {syntax.NamedArgument}, limit: integer): syntax.Expr
+  return syntax.Expr(source.Span(file, first, limit), syntax.ExprKind.c_literal(typ, fields))
+end
+
 local function group_expr(file: source.SourceFile, first: integer, expr: syntax.Expr,
                           limit: integer): syntax.Expr
   return syntax.Expr(source.Span(file, first, limit), syntax.ExprKind.group(expr))
@@ -114,6 +119,7 @@ end
 local record Operand
   const prefixes: {OperatorToken}
   const expression: syntax.Expr
+  const cast: syntax.TypeSyntax?
 end
 
 local record Precedence
@@ -127,6 +133,15 @@ local function Precedence:push(operand: Operand)
   const operators = self.operators
   for i = 1, #operand.prefixes do operators[#operators + 1] = operand.prefixes[i] end
   self.values[#self.values + 1] = operand.expression
+  const cast? = operand.cast
+  if cast then
+    -- Both unary prefixes and powers bind more tightly than a written cast.
+    while #operators > 0 and operators[#operators].operator.precedence > 11 do self:reduce() end
+    const last = #self.values
+    const input = self.values[last]
+    const span = source.Span(input.span.file, input.span.first, cast.span.limit)
+    self.values[last] = syntax.Expr(span, syntax.ExprKind.cast(input, cast))
+  end
 end
 
 local function Precedence:reduce()

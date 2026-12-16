@@ -327,8 +327,19 @@ function test_scalar_conversions(_: test.Context)
   reject("function f(): integer return 'bad' end", "TypeMismatch")
   reject("function f(): integer return 1 + true end", "OperandType")
   reject("function f(): boolean return 1 < 'x' end", "OperandType")
-  reject("function f(): integer return 2 * 3 end", "UnsupportedOperator")
-  reject("function f(): integer return -1 end", "UnsupportedOperator")
+  const product = program("function f(n: integer): integer return n * 10 + 2 end").functions[1]
+  case returned(product.body).kind when add(lhs, rhs) then
+    test.assert(rhs.span:text() == "2")
+    case lhs.kind when mul(a, b) then test.assert(read_binding(a) == product.parameters[1] and b.span:text() == "10")
+    else raise "missing integer product" end
+  else raise "multiplication must bind before addition" end
+  const negated = program("function f(n: integer): integer return -n end").functions[1]
+  case returned(negated.body).kind when sub(zero, n) then
+    case zero.kind when constant(item) then
+      case item when integer(k) then test.assert(k == 0 and read_binding(n) == negated.parameters[1])
+      else raise "wrong integer zero" end
+    else raise "expected constant zero" end
+  else raise "expected wrapping negation" end
 end
 
 local function strict_boolean(expr: checker.Expression)
@@ -349,6 +360,11 @@ function test_boolean_sink_and_condition(_: test.Context)
 end
 function take(b: boolean) end
 function run(v: value) take(v) end]])
+  const cast = program("function f(v: value): boolean return v as boolean end").functions[1]
+  case returned(cast.body).kind when convert(expr, plan) then
+    case plan when dynamic(ty) then test.assert(ty:same(types.Type.boolean()) and read_binding(expr) == cast.parameters[1])
+    else raise "a written cast is dynamic, not a strict assignment" end
+  else raise "missing dynamic cast" end
   const body = module.functions[1].body
   strict_boolean(returned(body))
   case body.statements[1].kind

@@ -2,6 +2,7 @@ local union SymbolKind
   binding(decl: Binding, parameter: boolean)
   declaration(owner: string, item: types.Export)
   namespace(owner: string, members: Scope)
+  raw(symbol: RawSymbol)
 end
 
 local record Symbol
@@ -46,6 +47,7 @@ local record State
   const private_owners: {string: types.Export}
   const source_orders: {string: integer}
   const probe: Probe?
+  c: ForeignUnit?
   stopped: boolean
 end
 
@@ -64,6 +66,7 @@ local function State:fact(span: source.Span, symbol: Symbol, ty: types.Type)
   local owner: string?, member: string?
   case symbol.kind
   when declaration(module) then owner, member = module, symbol.name
+  when raw(entry) then owner, member = entry.module, entry.name
   end
   self.facts[#self.facts + 1] = {
     span = span, definition = symbol.definition, ty = ty,
@@ -108,11 +111,13 @@ local record Frame
   const const_initializer: boolean
   const catching: boolean
   const in_cleanup: boolean
+  const raw: RawContext?
 end
 
 local function Frame:visible(symbol: Symbol): boolean
   if self.frontier == nil or symbol.order < self.frontier then return true end
   case symbol.kind
+  when raw() then return true
   when declaration(_, item) then
     case item
     when func() then return true
@@ -138,7 +143,13 @@ local function Frame:declare(name: syntax.Identifier, ty: types.Type, is_const: 
     self.state:problem(name.span, "BuiltinShadow", "cannot declare " .. (parameter and "parameter" or "local") ..
                        " '" .. name.text .. "' because it shadows a built-in local")
   end
-  const binding = Binding(name.text, ty, is_const, StorageClass.local_value(), name.span)
+  local storage = StorageClass.local_value()
+  case ty
+  when foreign() then storage = StorageClass.stable()
+  else
+    if self.raw then self.state:problem(name.span, "RawLocal", "a foreign function local must have a C type") end
+  end
+  const binding = Binding(name.text, ty, is_const, storage, name.span)
   const symbol = Symbol(name.text, SymbolKind.binding(binding, parameter), name.span, nil, #self.current.ordered + 1)
   self.current:put(symbol)
   if pending then self.pending[binding] = true end
@@ -151,7 +162,7 @@ local function Frame:fork(enter_catch: boolean?, enter_cleanup: boolean?): Frame
   for binding in iteration.pairs(self.pending) do pending[binding] = true end
   const catching = enter_catch == true or (self.catching and enter_cleanup ~= true)
   return Frame(self.state, scope(self.current), pending, self.dead, self.results, self.root, self.frontier,
-               self.const_initializer, catching, self.in_cleanup or enter_cleanup == true)
+               self.const_initializer, catching, self.in_cleanup or enter_cleanup == true, self.raw)
 end
 
 local function Frame:follow(child: Frame)

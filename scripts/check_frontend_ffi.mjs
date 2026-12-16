@@ -1,0 +1,70 @@
+// node scripts/check_frontend_ffi.mjs OUTPUT_DIR QUERY_WORKER_OR_- LINUX_PACK WASM_PACK
+// Each compiler host checks both destinations against the same target packs.
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { readFileSync, realpathSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { buildQuery } from './llvm_worker.mjs';
+
+const [output, query, linux, wasm] = process.argv.slice(2);
+assert(output && query && linux && wasm, 'pass an output directory, worker or -, and Linux and Wasm pack roots');
+const root = resolve(output);
+const worker = query === '-' ? buildQuery(join(root, 'worker')) : realpathSync(query);
+const tool = (...args) => execFileSync('llvm-config', args, { encoding: 'utf8' }).trim();
+const driver = join(tool('--bindir'), 'clang');
+const settings = {
+  TITAN_FFI_DRIVER: driver, TITAN_FFI_WORKER: worker, TITAN_FFI_VERSION: tool('--version'),
+  TITAN_FFI_RESOURCES: execFileSync(driver, ['-print-resource-dir'], { encoding: 'utf8' }).trim(),
+  TITAN_FFI_FIXTURES: realpathSync('spec/compiler/titan/compiler_tests/checker_ffi'),
+  TITAN_FFI_BACKEND: realpathSync('spec/backend'),
+};
+const suite = 'compiler_tests.checker_ffi_test';
+const expected = ['aggregate_plans', 'callback_and_aliases', 'closed_completion', 'counter_calls',
+  'foreign_diagnostics', 'qualified_storage', 'query_recovery', 'transitive_copies', 'variadic_and_layout_closure']
+  .map(name => `${suite}.test_${name}`);
+
+function check(host, destination, status, output) {
+  process.stdout.write(output);
+  assert.equal(status, 0, `${host} -> ${destination}`);
+  const observed = [...output.matchAll(/^\[ +OK \] (\S+)/gm)].map(hit => hit[1]);
+  assert.deepEqual(observed.sort(), expected);
+  console.log(`${host} -> ${destination}: ${expected.length} FFI cases passed`);
+}
+
+for (const host of ['native', 'browser']) {
+  const out = join(root, host);
+  const args = ['-q', '-t', 'src;spec/compiler/titan', ...(host === 'browser' ? ['-T', 'browser'] : [])];
+  const image = join(out, host === 'browser' ? 'tests.mjs' : 'tests');
+  execFileSync('titanc', [...args, '--lint', '--lint-enable=all', '--lint-deny=warnings', '--lint-deny=hints',
+    'titan-compiler.parser', 'titan-compiler.checker', 'titan-compiler.analysis', suite], { stdio: 'inherit' });
+  execFileSync('titanc', [...args, '--incremental', '--test', '-j4', '-o', out, '--exe', image, suite],
+    { stdio: 'inherit' });
+  const factory = host === 'browser' ? await import(pathToFileURL(image)) : undefined;
+  const bundle = factory && await factory.compile();
+  for (const [destination, pack] of [['linux', linux], ['browser', wasm]]) {
+    const env = { ...settings, TITAN_FFI_PACK: realpathSync(pack), TITAN_FFI_DESTINATION: destination };
+    const input = readFileSync(join(pack, 'target.tpk'));
+    if (!factory) {
+      const run = spawnSync(image, ['-v'], { env: { ...process.env, ...env }, input, encoding: 'utf8' });
+      if (run.error) throw run.error;
+      check(host, destination, run.status, run.stdout + run.stderr);
+      continue;
+    }
+    const chunks = [];
+    const sink = bytes => { chunks.push(Buffer.from(bytes)); };
+    let sent = false;
+    const app = factory.default({ ...bundle, requireTrace: true, env, stdout: sink, stderr: sink,
+      stdin() { if (sent) return null; sent = true; return input; },
+      bindings: { 'compiler.clang': frame => {
+        assert(frame instanceof Uint8Array);
+        return new Uint8Array(execFileSync(worker, [], { input: frame, maxBuffer: (16 << 20) + 4 }));
+      } },
+    });
+    try {
+      const run = await app.run(['-v']);
+      check(host, destination, run.status, Buffer.concat(chunks).toString());
+      assert.equal(run.kind, 'returned');
+    } finally { await app.dispose(); }
+  }
+}

@@ -106,6 +106,10 @@ local function terminals(): {peg.Definition}
     reserved[i] = pattern
     defs[#defs + 1] = peg.define(strings.upper(word), pattern)
   end
+  const cwords = {"signed", "unsigned", "short", "long", "int", "char", "double"}
+  for i = 1, #cwords do
+    defs[#defs + 1] = peg.define("C" .. strings.upper(cwords[i]), keyword(cwords[i]))
+  end
   const identifier = peg.compile("[a-zA-Z_] [a-zA-Z_0-9]*")
   defs[#defs + 1] = peg.define("ANYNAME", identifier)
   defs[#defs + 1] = peg.define("NAME", peg.difference(identifier, peg.choice(...reserved)))

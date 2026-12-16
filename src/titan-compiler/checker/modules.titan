@@ -22,11 +22,13 @@ function assemble(name: string, files: const {syntax.FileSyntax}): diagnostic.Re
   return diagnostic.Result.ok(syntax.ModuleSyntax(name, files, declarations as const {syntax.Decl}, main.initializer))
 end
 
-local function identifier(decl: syntax.Decl): syntax.Identifier
+local function identifier(decl: syntax.Decl): syntax.Identifier?
   case decl.kind
   when variable(_, binding) then return binding.name
   when func(name) then return name
   when import_module(name) then return name
+  when import_header() then return nil
+  when raw_func(name) then return name
   when record_type(name) then return name
   end
 end
@@ -35,17 +37,21 @@ local function State:reserve()
   const decls = self.module.declarations
   for i = 1, #decls do
     const decl = decls[i]
-    const name = identifier(decl).text
-    const first? = self.first[name]
-    if first then
-      const line, col = first.span:line_column()
-      self:problem(decl.span, "DuplicateDeclaration", "duplicate declaration for " .. name .. ", previous one at " ..
-                   first.span.file.display_path .. ":" .. line .. ":" .. col)
-    else
-      self.first[name] = decl
-      case decl.kind
-      when record_type() then self.nominals[name] = types.Owner(self.module.name, name, types.OwnerKind.record_type())
-      end
+    const id? = identifier(decl)
+    if id then self:reserve_name(decl, id.text) end
+  end
+end
+
+local function State:reserve_name(decl: syntax.Decl, name: string)
+  const first? = self.first[name]
+  if first then
+    const line, col = first.span:line_column()
+    self:problem(decl.span, "DuplicateDeclaration", "duplicate declaration for " .. name .. ", previous one at " ..
+                 first.span.file.display_path .. ":" .. line .. ":" .. col)
+  else
+    self.first[name] = decl
+    case decl.kind
+    when record_type() then self.nominals[name] = types.Owner(self.module.name, name, types.OwnerKind.record_type())
     end
   end
 end
@@ -88,8 +94,13 @@ local function State:import_module(alias: syntax.Identifier, path: string, span:
   for i = 1, #view.docs do docs[view.docs[i].key] = view.docs[i].document end
   self:import_entries(members, name, view.exports, docs, self.owners)
   if private then
-    if not self.source_orders[name] then self.source_orders[name] = order end
+    const first = self.source_orders[name] == nil
+    if first then self.source_orders[name] = order end
     self:import_entries(members, name, private, docs, self.private_owners)
+    case imported
+    when source(_, _, headers, raw) then
+      if #headers > 0 or #raw > 0 then self:foreign_unit():inherit(name, members, first, headers, raw) end
+    end
   end
   for i = 1, #view.layouts do
     const layout = view.layouts[i]
@@ -124,6 +135,8 @@ local function State:signatures()
     case decl.kind
     when record_type(name, fields) then
       if self.first[name.text] == decl then self:record_signature(decl, i, name, fields) end
+    when raw_func(name, params, result) then
+      if self.first[name.text] == decl then self:raw_signature(decl, i, name, params, result) end
     when func(name, params, results) then
       if self.first[name.text] == decl then
         const inputs: {types.Type}, names: {string}, outputs: {types.Type} = {}, {}, {}
@@ -213,10 +226,14 @@ local function State:program(): CheckedModule?
   for i = 1, #decls do
     if self:cancelled() then return nil end
     const decl = decls[i]
-    const name = identifier(decl).text
-    const symbol? = self.top.names[name]
-    if symbol and self.first[name] == decl then
+    const id? = identifier(decl)
+    const symbol? = id and self.top.names[id.text]
+    if symbol and self.first[id.text] == decl then
       case symbol.kind
+      when raw(entry) then
+        case decl.kind
+        when raw_func(_, params, _, body) then self:raw_body(entry, params, body, decl.span)
+        end
       when declaration(_, item) then
         const entries = decl.is_local and private or exports
         local view = item
@@ -247,30 +264,42 @@ local function State:program(): CheckedModule?
   elseif #stores > 0 then
     init = Block(stores as const {Statement}, stores[1].span)
   end
+  const unit? = self.c
+  if unit then
+    unit:finish(self)
+    if unit.pending then return nil end
+  end
   if #self.issues > 0 or self.probe then return nil end
   const snapshot = types.InterfaceSnapshot(module.name, self.destination.abi_key,
       exports as const {types.Export}, self.imports as const {types.Import}, {}, {}, {})
   return {
     name = module.name, target = self.destination, functions = functions as const {Function},
-    initializer = init, requirements = self.requirements as const {types.Requirement}, environment = nil,
+    initializer = init, requirements = self.requirements as const {types.Requirement},
+    environment = unit and unit.environment,
+    raw_functions = unit and (unit.raw as const {RawFunction}) or {},
+    c_declarations = unit and unit.answer and unit.answer.declarations or {},
+    observations = unit and unit.answer and unit.answer.observations or {},
     declared = snapshot, private_entries = private as const {types.Export},
     dependencies = self.layouts as const {types.Layout},
   }
 end
 
 local function run(module: syntax.ModuleSyntax, imports: const {Imported}, destination: target.TargetSpec,
-                   probe: Probe?, cancel: diagnostic.Cancel): (State, CheckedModule?)
+                   probe: Probe?, cancel: diagnostic.Cancel, config: ForeignConfig?,
+                   catalog: cmodel.Answer?): (State, CheckedModule?)
   const state: State = {
     module = module, destination = destination, cancel = cancel, top = scope(nil), first = {},
     issues = {}, facts = {}, imports = {}, layouts = {}, layout_owners = {},
     requirements = {}, required = {}, nominals = {}, owners = {},
-    private_owners = {}, source_orders = {}, probe = probe, stopped = false,
+    private_owners = {}, source_orders = {}, probe = probe, c = nil, stopped = false,
   }
   if state:cancelled() then return state, nil end
   state:reserve()
   if state:cancelled() then return state, nil end
   state:load_imports(imports)
   if state:cancelled() then return state, nil end
+  state:headers(config, catalog)
+  if #state.issues > 0 and not probe then return state, nil end
   state:signatures()
   if state:cancelled() then return state, nil end
   return state, state:program()
@@ -279,9 +308,32 @@ end
 --- Ordinary source errors are a completed check without a publishable graph.
 -- The optional query service is borrowed; scalar syntax never opens a C job.
 function check(module: syntax.ModuleSyntax, imports: const {Imported}, target: target.TargetSpec,
-               queries: cmodel.Queries?, cancel: diagnostic.Cancel): diagnostic.Result<|Check|>
-  const state, checked? = run(module, imports, target, nil, cancel)
-  if state:cancelled() then return diagnostic.Result.cancelled() end
-  if checked == nil then return diagnostic.Result.ok(Check(nil, state.issues as const {diagnostic.Issue}, {})) end
-  return diagnostic.Result.ok(Check(checked, {}, state.facts as const {Fact}))
+               queries: cmodel.Queries?, cancel: diagnostic.Cancel,
+               foreign_config: ForeignConfig?): diagnostic.Result<|Check|>
+  local catalog: cmodel.Answer?
+  while true do
+    const state, checked? = run(module, imports, target, nil, cancel, foreign_config, catalog)
+    if state:cancelled() then return diagnostic.Result.cancelled() end
+    if checked then return diagnostic.Result.ok(Check(checked, {}, state.facts as const {Fact})) end
+    const unit? = state.c
+    if not unit or not unit.pending then
+      return diagnostic.Result.ok(Check(nil, state.issues as const {diagnostic.Issue}, {}))
+    end
+    if not queries then
+      const reason = diagnostic.Reason.external(nil, "MissingQueries", "C declarations require a query service")
+      return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.foreign(), diagnostic.Severity.error(), reason)})
+    end
+    -- Each batch supersedes the complete previous TU. No part of a provisional
+    -- check (including its diagnostics and navigation facts) is published.
+    case queries:resolve(target, unit.environment, unit.questions as const {cmodel.Query}, cancel)
+    when ok(answer) then catalog = answer
+    when cancelled() then return diagnostic.Result.cancelled()
+    when failed(issues) then
+      if cancel:cancelled() then return diagnostic.Result.cancelled() end
+      case issues[1].reason
+      when located() then return diagnostic.Result.ok(Check(nil, issues, {}))
+      when external() then return diagnostic.Result.failed(issues)
+      end
+    end
+  end
 end

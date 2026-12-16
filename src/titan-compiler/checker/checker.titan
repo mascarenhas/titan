@@ -32,6 +32,23 @@ record Function
   const span: source.Span
 end
 
+--- Raw entries are neither Titan closures nor exported Titan declarations.
+record RawSymbol
+  const module: string
+  const name: string
+  const is_local: boolean
+  const adapter: cmodel.Adapter
+end
+
+record RawFunction
+  const symbol: RawSymbol
+  const parameters: const {Binding}
+  const body: Block
+  const span: source.Span
+  local const calls: const {RawSymbol}
+  local const questions: const {cmodel.Query}
+end
+
 record Block
   const statements: const {Statement}
   const span: source.Span
@@ -61,6 +78,7 @@ end
 union PlacePlan
   binding(Binding)
   field(receiver: Expression, field: types.Field)
+  c_field(receiver: Expression, field: cmodel.CField)
   index(receiver: Expression, key: Expression)
   global(module: string, name: string)
 end
@@ -76,11 +94,17 @@ record MapEntry
   const item: Expression
 end
 
+record CInit
+  const field: cmodel.CField
+  const item: Expression
+end
+
 union ExpressionKind
   constant(types.Constant)
   read(PlacePlan)
   add(left: Expression, right: Expression)
   sub(left: Expression, right: Expression)
+  mul(left: Expression, right: Expression)
   less(left: Expression, right: Expression)
   number_text(input: Expression)
   concat(parts: const {Expression})
@@ -90,12 +114,17 @@ union ExpressionKind
   construct(owner: types.Owner, fields: const {Expression})
   record_literal(owner: types.Owner, actuals: const {Actual}, slots: const {Slot})
   map(entries: const {MapEntry})
+  c_literal(layout: cmodel.CRecordLayout, fields: const {CInit})
+  from_foreign(input: Expression, target: types.Type)
+  address(binding: Binding)
+  function_address(symbol: RawSymbol)
 end
 
 union Callee
   direct(types.Callable)
   indirect(value: Expression, signature: types.Signature)
   foreign(adapter: cmodel.Adapter, pointer: Expression?)
+  raw(symbol: RawSymbol)
 end
 
 record Actual
@@ -130,7 +159,16 @@ end
 
 union Imported
   public(types.InterfaceSnapshot)
-  source(public_view: types.InterfaceSnapshot, private_entries: const {types.Export}, headers: const {cmodel.Header})
+  source(public_view: types.InterfaceSnapshot, private_entries: const {types.Export},
+         headers: const {cmodel.Header}, raw: const {RawFunction})
+end
+
+--- The logical root-map key excludes physical paths. Target-pack include
+-- paths and defines belong to the query service, not this per-job overlay.
+record ForeignConfig
+  const include_roots: const {string}
+  const defines: const {string}
+  const key: string
 end
 
 record CheckedModule
@@ -140,6 +178,9 @@ record CheckedModule
   const initializer: Block?
   const requirements: const {types.Requirement}
   const environment: cmodel.Environment?
+  const c_declarations: const {cmodel.Declaration}
+  const observations: const {cmodel.Observation}
+  const raw_functions: const {RawFunction}
   local const declared: types.InterfaceSnapshot
   local const private_entries: const {types.Export}
   local const dependencies: const {types.Layout}
@@ -158,9 +199,9 @@ end
 -- marker on the written edge again, even if a resolver supplied a richer view.
 function CheckedModule:source_view(): Imported
   if self.environment then
-    return Imported.source(self.declared, self.private_entries, self.environment.headers)
+    return Imported.source(self.declared, self.private_entries, self.environment.headers, self.raw_functions)
   end
-  return Imported.source(self.declared, self.private_entries, {})
+  return Imported.source(self.declared, self.private_entries, {}, self.raw_functions)
 end
 
 record Fact

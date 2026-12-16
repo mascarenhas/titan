@@ -1,0 +1,196 @@
+-- One C translation unit per logical module. A missing declaration records a
+-- question, never a guessed type. Each answer starts a fresh check, and only
+-- the last complete answer supplies the published declarations/observations.
+local record ForeignUnit
+  const headers: {cmodel.Header}
+  const inherited: {cmodel.Header: boolean}
+  environment: cmodel.Environment?
+  answer: cmodel.Answer?
+  const types: {string: cmodel.Declaration}
+  const values: {string: cmodel.Declaration}
+  const questions: {cmodel.Query}
+  const requested: {string: boolean}
+  pending: boolean
+  const raw: {RawFunction}
+  const recipes: {string: RawFunction}
+  const selected: {string: boolean}
+  const copies: {RawFunction}
+  collecting: RawContext?
+  bridges: integer
+end
+
+local function State:foreign_unit(): ForeignUnit
+  if self.c then return self.c end
+  const unit: ForeignUnit = {
+    headers = {}, inherited = {}, environment = nil, answer = nil, types = {}, values = {},
+    questions = {}, requested = {}, pending = false, raw = {}, recipes = {}, selected = {}, copies = {},
+    collecting = nil, bridges = 0,
+  }
+  self.c = unit
+  return unit
+end
+
+local function raw_key(entry: RawSymbol): string
+  return entry.module .. "\0" .. entry.name
+end
+
+-- A shared transitive header is included once even in a diamond. Distinct
+-- written includes of the same file in one owner are distinct directives.
+local function ForeignUnit:inherit(module: string, members: Scope, first: boolean,
+                                  headers: const {cmodel.Header}, raw: const {RawFunction})
+  if first then
+    for i = 1, #headers do
+      const header = headers[i]
+      if not self.inherited[header] then
+        self.inherited[header] = true
+        self.headers[#self.headers + 1] = header
+      end
+    end
+  end
+  for i = 1, #raw do
+    const fn = raw[i]
+    const entry = fn.symbol
+    if first then self.recipes[raw_key(entry)] = fn end
+    if entry.module == module then
+      members:put(Symbol(entry.name, SymbolKind.raw(entry), nil, nil, #members.ordered + 1))
+    end
+  end
+end
+
+local function is_type(decl: cmodel.Declaration): boolean
+  case decl.origin.namespace when tag() then return true end
+  case decl.ty when typedef(origin) then return origin.name == decl.origin.name end
+  return false
+end
+
+local function State:headers(config: ForeignConfig?, catalog: cmodel.Answer?)
+  const decls = self.module.declarations
+  for i = 1, #decls do
+    case decls[i].kind
+    when import_header(path, literal) then
+      const headers = self:foreign_unit().headers
+      -- Quoted includes search beside the physical owner before the ordered
+      -- include roots. An SDK header is a pack input, never a local override.
+      headers[#headers + 1] = cmodel.Header(literal.file.canonical_path, path, path ~= "titan/ffi.h")
+    end
+  end
+  const unit? = self.c
+  if not unit or #unit.headers == 0 or #self.issues > 0 then return end
+  if not config then
+    self:problem(decls[1].span, "MissingForeignConfig", "foreign imports require a C include environment")
+    return
+  end
+  unit.environment = cmodel.Environment(self.module.name, unit.headers as const {cmodel.Header},
+                                         config.defines, config.include_roots, config.key)
+  unit.answer = catalog
+  if not catalog then
+    unit.pending = self.probe == nil
+    return
+  end
+  for i = 1, #catalog.declarations do
+    const decl = catalog.declarations[i]
+    -- An ordinary lookup may select a typedef, in which case using it as
+    -- a function is a type error, not a request for another C translation.
+    case decl.origin.namespace
+    when ordinary() then unit.values[decl.origin.name] = decl
+    end
+    if is_type(decl) then unit.types[decl.origin.name] = decl end
+  end
+end
+
+local function State:question(q: cmodel.Query): cmodel.Declaration?
+  const unit? = self.c
+  if unit and unit.environment then
+    const collection = q.type_only and unit.types or unit.values
+    const answer? = collection[q.name]
+    if not self.probe then
+      const key = (q.type_only and "T" or "V") .. q.name
+      const body? = unit.collecting
+      if body and not body.requested[key] then
+        body.requested[key] = true
+        body.questions[#body.questions + 1] = q
+      end
+      if not unit.requested[key] then
+        unit.requested[key] = true
+        unit.questions[#unit.questions + 1] = q
+      end
+      if not answer then unit.pending = true end
+      return answer
+    end
+    if answer then return answer end
+  end
+  -- A completion transform consumes a closed catalog. It cannot add a query
+  -- or project the result of looking up the same spelling in another module.
+  self:problem(q.span, "MissingCDeclaration", "unknown C declaration: " .. q.name)
+  return nil
+end
+
+local function State:bridge_name(): string
+  const unit = self:foreign_unit()
+  unit.bridges = unit.bridges + 1
+  return cmodel.bridge_name(self.module.name, unit.bridges)
+end
+
+local function ForeignUnit:select(entry: RawSymbol, consumer: string)
+  if entry.module == consumer then return end
+  const key = raw_key(entry)
+  if self.selected[key] then return end
+  self.selected[key] = true
+  self.copies[#self.copies + 1] = self.recipes[key]
+end
+
+-- Query signatures and field storage by value, including aggregates that are
+-- only mentioned through a prototype, not a written Titan C literal. Pointers
+-- do not require complete pointees, except for their callable prototypes.
+local function State:need_layout(ty: cmodel.CType, at: source.Span)
+  const base = cmodel.normalized(ty)
+  case base
+  when tag(origin, kind, complete) then
+    case kind when c_enum() then return end
+    if not complete then self:problem(at, "IncompleteType", "incomplete C type '" .. origin.name .. "'"); return end
+    const name? = tag_name(ty)
+    if not name or name == "" then return end
+    const declaration? = self:question(cmodel.Query.type_name(name, at))
+    if declaration and not declaration.layout then self:problem(at, "MissingLayout", "missing C record layout for '" .. name .. "'") end
+  when function_type(proto) then self:prototype_layouts(proto, at)
+  when pointer(pointee) then
+    case cmodel.normalized(pointee)
+    when function_type(proto) then
+      const name? = tag_name(ty)
+      if name and name ~= "" then self:question(cmodel.Query.type_name(name, at)) end
+      self:prototype_layouts(proto, at)
+    end
+  when array(element) then self:need_layout(element, at)
+  end
+end
+
+local function State:prototype_layouts(proto: cmodel.Prototype, at: source.Span)
+  for i = 1, #proto.inputs do self:need_layout(proto.inputs[i], at) end
+  self:need_layout(proto.result, at)
+end
+
+local function ForeignUnit:finish(state: State)
+  local i = 1
+  while i <= #self.copies do
+    const fn = self.copies[i]
+    self.raw[#self.raw + 1] = fn
+    for j = 1, #fn.calls do self:select(fn.calls[j], state.module.name) end
+    for j = 1, #fn.questions do state:question(fn.questions[j]) end
+    state:prototype_layouts(fn.symbol:prototype(), fn.span)
+    i = i + 1
+  end
+  i = 1
+  while i <= #self.questions do
+    if state:cancelled() then return end
+    const q = self.questions[i]
+    const index = q.type_only and self.types or self.values
+    const decl? = index[q.name]
+    if decl then
+      const layout? = decl.layout
+      if layout then
+        for j = 1, #layout.fields do state:need_layout(layout.fields[j].ty, q.span) end
+      else state:need_layout(decl.ty, q.span) end
+    end
+    i = i + 1
+  end
+end

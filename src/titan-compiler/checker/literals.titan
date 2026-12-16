@@ -18,8 +18,8 @@ local function Frame:record_literal(span: source.Span, written: const {syntax.In
         self.state:field_fact(name.span, owner, field)
         const expr? = self:expression(item, 1, field.ty)
         if expr then
-          const plan? = self.state:adjustment(name.span, expr.ty, field.ty, "field " .. name.text)
-          if plan then actuals[i], slots[index] = Actual(expr, plan), Slot.take(i, 1) else valid = false end
+          const actual? = self.state:actual(expr, field.ty, name.span, "field " .. name.text)
+          if actual then actuals[i], slots[index] = actual, Slot.take(i, 1) else valid = false end
         else valid = false end
       end
     when positional(item) then

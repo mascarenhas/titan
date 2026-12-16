@@ -1,0 +1,119 @@
+local record RawContext
+  const calls: {RawSymbol}
+  const questions: {cmodel.Query}
+  const requested: {string: boolean}
+end
+
+function RawSymbol:prototype(): cmodel.Prototype
+  case self.adapter
+  when reverse(_, _, proto) then return proto
+  when forward() then raise "a raw entry requires a reverse C adapter"
+  end
+end
+
+local function State:raw_signature(decl: syntax.Decl, order: integer, name: syntax.Identifier,
+                                   parameters: const {syntax.Parameter}, result: syntax.TypeSyntax?)
+  if not decl.is_local then
+    self:problem(name.span, "PublicRaw", "public foreign functions require an exported C entry")
+    return
+  end
+  const args: {cmodel.CType}, names: {string} = {}, {}
+  const seen: {string: boolean} = {}
+  for i = 1, #parameters do
+    const param = parameters[i]
+    const key = param.name.text
+    if seen[key] and key ~= "_" then
+      self:problem(decl.span, "DuplicateParameter", "duplicate parameter '" .. key ..
+                   "' in declaration of function '" .. name.text .. "'")
+    end
+    seen[key] = true
+    const ty? = self:c_parameter(param.annotation)
+    if ty then args[#args + 1], names[i] = ty, key end
+  end
+  local output: cmodel.CType? = cmodel.CType.void_type()
+  if result then output = self:c_type(result) end
+  if not output or #args ~= #parameters then return end
+  const proto = cmodel.Prototype(args as const {cmodel.CType}, names as const {string}, output, false,
+                                 cmodel.CallConv.c(), {})
+  const owner = self.module.name
+  const entry = cmodel.raw_entry(owner, name.text)
+  const body = cmodel.raw_body(owner, name.text, owner)
+  const raw = RawSymbol(owner, name.text, decl.is_local, cmodel.Adapter.reverse(entry, body, proto))
+  const symbol = Symbol(name.text, SymbolKind.raw(raw), name.span, nil, order)
+  self.top:put(symbol)
+  self:fact(name.span, symbol, types.Type.foreign(c_pointer_type(proto)))
+end
+
+local function c_results(proto: cmodel.Prototype): const {types.Type}
+  if c_void(proto.result) then return {} end
+  return {types.Type.foreign(unqualified(proto.result))}
+end
+
+local function State:raw_body(entry: RawSymbol, parameters: const {syntax.Parameter},
+                              body: syntax.Block, span: source.Span)
+  const proto = entry:prototype()
+  const context = RawContext({}, {}, {})
+  const frame = Frame(self, scope(self.top), {}, false, c_results(proto), false, nil, false, false, false, context)
+  const bindings: {Binding} = {}
+  for i = 1, #parameters do
+    bindings[i] = frame:declare(parameters[i].name, types.Type.foreign(proto.inputs[i]), false, true, false)
+  end
+  -- Calls and body-local C annotations both need declaration evidence when
+  -- this helper is reached through a source edge in a different module.
+  const unit = self:foreign_unit()
+  unit.collecting = context
+  const block = frame:block(body)
+  unit.collecting = nil
+  if not frame.dead and not c_void(proto.result) then
+    self:problem(span, "MissingRawReturn", "foreign function can reach its end without returning a value")
+  end
+  const functions = unit.raw
+  functions[#functions + 1] = {
+    symbol = entry, parameters = bindings as const {Binding}, body = block, span = span,
+    calls = context.calls as const {RawSymbol}, questions = context.questions as const {cmodel.Query},
+  }
+end
+
+-- A direct designator call copies the helper into the consuming TU. An
+-- address (even one called through a variable later) always denotes its owner.
+local function Frame:raw_designator(expr: syntax.Expr, call: boolean): RawSymbol?
+  local symbol: Symbol?
+  local occurrence = expr.span
+  case expr.kind
+  when name(name) then symbol = self:lookup(name.text)
+  when member(receiver, name) then
+    const members? = self:namespace(receiver)
+    if members then symbol = members.names[name.text] end
+    occurrence = name.span
+  end
+  if not symbol then return nil end
+  case symbol.kind
+  when raw(entry) then
+    const proto = entry:prototype()
+    self.state:fact(occurrence, symbol, types.Type.foreign(c_pointer_type(proto)))
+    if call then
+      const unit = self.state:foreign_unit()
+      unit:select(entry, self.state.module.name)
+      if self.raw then self.raw.calls[#self.raw.calls + 1] = entry end
+    end
+    return entry
+  end
+  return nil
+end
+
+local function Frame:raw_literal(span: source.Span, item: syntax.Literal): Expression?
+  case item
+  when integer(n) then
+    const ty? = self.state:c_builtin("int", span)
+    if not ty then return nil end
+    return Expression(types.Type.foreign(ty), span, ExpressionKind.constant(types.Constant.integer(n)))
+  when float(n) then
+    const ty = types.Type.foreign(cmodel.CType.floating(cmodel.FloatKind.f64()))
+    return Expression(ty, span, ExpressionKind.constant(types.Constant.float(n)))
+  when boolean(b) then
+    const ty = types.Type.foreign(cmodel.CType.c_bool())
+    return Expression(ty, span, ExpressionKind.constant(types.Constant.boolean(b)))
+  when nil_value() then return literal(span, item)
+  when string() then self.state:problem(span, "RawLiteral", "a Titan string is not a C value"); return nil
+  end
+end

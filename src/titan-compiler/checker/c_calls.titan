@@ -1,0 +1,181 @@
+local function Frame:is_ffi(receiver: syntax.Expr): boolean
+  case receiver.kind
+  when name(name) then return name.text == "ffi" and self:lookup("ffi") == nil
+  else return false
+  end
+end
+
+local function Frame:ffi_target(name: syntax.Identifier): Callee?
+  const probe? = self.state.probe
+  if probe and probe:matches(name.span) then
+    self:ffi_members(probe)
+    return nil
+  end
+  const question = cmodel.Query(name.text, cmodel.Namespace.ordinary(), name.span)
+  const decl? = self.state:question(question)
+  if not decl then return nil end
+  if is_type(decl) then
+    self.state:problem(name.span, "MissingMember", "member '" .. name.text .. "' not found inside module 'ffi'")
+    return nil
+  end
+  case cmodel.normalized(decl.ty)
+  when function_type(proto) then
+    const adapter = cmodel.Adapter.forward(self.state:bridge_name(), decl.origin, proto, {})
+    return Callee.foreign(adapter, nil)
+  else
+    self.state:problem(name.span, "NotCallable", "'ffi." .. name.text .. "' is not a function")
+    return nil
+  end
+end
+
+local function Frame:ffi_members(probe: Probe)
+  const unit? = self.state.c
+  if not unit or not unit.answer then return end
+  probe.lookup = Lookup.dot()
+  const declarations = unit.answer.declarations
+  for i = 1, #declarations do
+    const decl = declarations[i]
+    if not is_type(decl) then
+      const name = decl.origin.name
+      probe.items[#probe.items + 1] = Suggestion(name, SuggestionKind.foreign_decl(),
+          name .. ": " .. types.Type.foreign(decl.ty):display(), "ffi", 0, i, nil)
+    end
+  end
+end
+
+-- Only a direct argument may expose a local's address. Both aliases refer to
+-- the same stable binding; no value-result temporaries or copy-back stores.
+local function c_address(expr: Expression, target: cmodel.CType): Expression?
+  case cmodel.normalized(target)
+  when pointer(pointee) then
+    case expr.kind
+    when read(place) then
+      case place
+      when binding(binding) then
+        case binding.ty
+        when foreign(actual) then
+          const target_base, target_const, target_volatile = cmodel.normalized(pointee)
+          const actual_base, actual_const, actual_volatile = cmodel.normalized(actual)
+          if (not (binding.is_const or actual_const) or target_const) and
+             (not actual_volatile or target_volatile) and target_base:same(actual_base) then
+            return Expression(types.Type.foreign(target), expr.span, ExpressionKind.address(binding))
+          end
+        end
+      end
+    end
+  end
+  return nil
+end
+
+local function Frame:c_argument(arg: syntax.Expr, ty: cmodel.CType, context: string): Actual?
+  const to = types.Type.foreign(unqualified(ty))
+  const expr? = self:expression(arg, 1, to)
+  if not expr then return nil end
+  const address? = c_address(expr, ty)
+  if address then return Actual(address, types.Conversion.identity()) end
+  const plan? = self.state:adjustment(arg.span, expr.ty, to, context)
+  if plan then return Actual(expr, plan) end
+  return nil
+end
+
+-- Clang performs the platform default argument promotions. The adapter needs
+-- the pre-promotion C type, including the exact typedef/rank of a C actual.
+local function Frame:variadic_actual(arg: syntax.Expr): (Actual?, cmodel.CType?)
+  const expr? = self:expression(arg, 1)
+  if not expr then return nil, nil end
+  local target: cmodel.CType?
+  case expr.ty
+  when foreign(ty) then return Actual(expr, types.Conversion.identity()), ty
+  when integer() then target = self.state:c_builtin("lua_Integer", arg.span)
+  when float() then target = cmodel.CType.floating(cmodel.FloatKind.f64())
+  when boolean() then target = cmodel.CType.c_bool()
+  else self.state:problem(arg.span, "InvalidVararg", "invalid C variadic argument of type " .. expr.ty:display())
+  end
+  if not target then return nil, nil end
+  return Actual(expr, types.Conversion.foreign(target)), target
+end
+
+local function Frame:c_named(proto: cmodel.Prototype, name: string, args: const {syntax.NamedArgument},
+                             opener: source.Span, actuals: {Actual}, slots: {Slot})
+  const labels: {string: integer} = {}
+  for i = 1, #proto.names do
+    const label = proto.names[i]
+    if label ~= "" and label ~= "_" then labels[label] = i end
+  end
+  const used: {integer: boolean} = {}
+  for i = 1, #args do
+    const field = args[i]
+    const label = field.name.text
+    const index? = labels[label]
+    if not index then
+      self.state:problem(field.name.span, "UnknownArgument", "function '" .. name .. "' has no parameter named '" ..
+                         label .. "'" .. available_parameters(proto.names))
+    elseif used[index] then
+      self.state:problem(field.name.span, "DuplicateArgument", "named argument '" .. label .. "' is supplied more than once")
+    else
+      used[index] = true
+      const actual? = self:c_argument(field.expression, proto.inputs[index],
+                                      "named argument '" .. label .. "' of function '" .. name .. "'")
+      if actual then actuals[i], slots[index] = actual, Slot.take(i, 1) end
+    end
+  end
+  for i = 1, #proto.inputs do
+    if not used[i] then
+      const ty = types.Type.foreign(proto.inputs[i])
+      const omitted? = conversion(nil_type, ty)
+      if omitted then slots[i] = Slot.omitted(omitted)
+      else self.state:problem(opener, "MissingArgument", "parameter '" .. proto.names[i] .. "' of type " ..
+                              ty:display() .. " cannot be omitted because it does not accept nil") end
+    end
+  end
+end
+
+local function Frame:c_call(span: source.Span, callee: Callee, proto: cmodel.Prototype, name: string,
+                            args: const {syntax.Expr}, named: (const {syntax.NamedArgument})?,
+                            opener: source.Span, demand: integer): Expression?
+  const actuals: {Actual}, slots: {Slot} = {}, {}
+  const count = #proto.inputs
+  if named then
+    case callee
+    when foreign(_, pointer) then
+      if pointer or proto.variadic then
+        self.state:problem(opener, "NamedTarget", "named arguments require a direct Titan module function, record function, method, or fixed-arity FFI function")
+        return nil
+      end
+    end
+    self:c_named(proto, name, named, opener, actuals, slots)
+  else
+    if #args < count or (not proto.variadic and #args ~= count) then
+      self.state:problem(opener, "CArity", "function '" .. name .. "' called with " .. #args .. " arguments but expects " ..
+                         (proto.variadic and "at least " or "") .. count .. ".\n" .. types.Type.foreign(c_pointer_type(proto)):display())
+      return nil
+    end
+    for i = 1, count do
+      const actual? = self:c_argument(args[i], proto.inputs[i], "argument " .. i .. " of call to function '" .. name .. "'")
+      if actual then actuals[i], slots[i] = actual, Slot.take(i, 1) end
+    end
+    if #args > count then
+      const extras: {cmodel.CType} = {}
+      for i = count + 1, #args do
+        const actual?, ty? = self:variadic_actual(args[i])
+        if not actual or not ty then return nil end
+        actuals[i], slots[i], extras[i - count] = actual, Slot.take(i, 1), ty
+      end
+      case callee
+      when foreign(adapter, pointer) then
+        case adapter
+        when forward(symbol, origin) then
+          callee = Callee.foreign(cmodel.Adapter.forward(symbol, origin, proto, extras as const {cmodel.CType}), pointer)
+        end
+      end
+    end
+  end
+  const outputs = c_results(proto)
+  if demand > 0 and #outputs == 0 then
+    self.state:problem(opener, "NoResults", "a function returning no values cannot be used as a value")
+    return nil
+  end
+  const results = ResultPlan(outputs, nil, Demand.finite(demand), demand)
+  const plan = CallPlan(callee, nil, actuals as const {Actual}, slots as const {Slot}, results)
+  return Expression(outputs[1] or nil_type, span, ExpressionKind.call(plan))
+end

@@ -65,6 +65,9 @@ local function Frame:bind(is_const: boolean, names: const {syntax.Binding},
     else ty = binding.preserve_option and values.types[i]:optional() or values.types[i]:required() end
     if ty then
       if binding.preserve_option then ty = ty:optional() end
+      if self.raw and empty and not ty:accepts_nil() then
+        self.state:problem(binding.name.span, "RawInitializer", "a local declaration inside a foreign function requires an initializer")
+      end
       if not empty then self.state:adjust_slot(values, i, ty, "declaration of local variable " .. binding.name.text) end
       bindings[i] = self:declare(binding.name, ty, is_const, false, empty and not ty:accepts_nil())
     end

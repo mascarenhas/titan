@@ -126,6 +126,75 @@ local function expect_string(text: string, decoded: string)
   end
 end
 
+function test_c_declarations_and_casts(_: test.Context)
+  const tree = parse([[foreign import ("./counter.h")
+local foreign function bump(i: unsigned long long, p: const *int): int
+  local n: int = ffi.next_val()
+  return n
+end
+function run(): integer
+  local fp: foreign function (): int = bump
+  local p = foreign Pair { x=2, d=1.0; }
+  return fp() as integer * 10 + p.x as integer
+end]])
+  case tree.declarations[1].kind
+  when import_header(path, literal) then
+    test.assert(path == "./counter.h" and literal:text() == '"./counter.h"')
+    test.assert(tree.declarations[1].span:text() == 'foreign import ("./counter.h")')
+  else raise "missing header"
+  end
+  case tree.declarations[2].kind
+  when raw_func(name, params, result, body) then
+    test.assert(tree.declarations[2].is_local and name.text == "bump" and result.span:text() == "int")
+    case params[1].annotation.kind when c_name(word) then test.assert(word.text == "unsigned long long")
+    else raise "expected C integer" end
+    case params[2].annotation.kind when c_pointer(base, immutable) then
+      test.assert(immutable and base.span:text() == "int" and params[2].annotation.span:text() == "const *int")
+    else raise "expected C pointer" end
+    test.assert(#body.statements == 2)
+  else raise "missing raw entry"
+  end
+  case tree.declarations[3].kind
+  when func(_, _, _, body) then
+    case body.statements[1].kind when bind(_, names) then
+      case names[1].annotation.kind when c_function(inputs, result, variadic) then
+        test.assert(#inputs == 0 and result.span:text() == "int" and not variadic)
+      else raise "expected function pointer" end
+    else raise "missing pointer local" end
+    case body.statements[2].kind when bind(_, _, values) then
+      case values[1].kind when c_literal(typ, fields) then
+        test.assert(typ.span:text() == "Pair" and fields[1].name.text == "x" and fields[2].name.text == "d")
+      else raise "missing C literal" end
+    else raise "missing aggregate" end
+    case body.statements[3].kind when return_values(values) then
+      case values[1].kind when binary(left, _, right) then
+        test.assert(left.span:text() == "fp() as integer * 10" and right.span:text() == "p.x as integer")
+      else raise "lost cast precedence" end
+    else raise "expected return" end
+  else raise "missing caller"
+  end
+end
+
+function test_c_diagnostics(_: test.Context)
+  reject('local bad = foreign import "x.h"', "BoundForeignImport", 1, 28)
+  reject("foreign import (", "StringLParImport", 1, 17)
+  reject("foreign import ", "StringImport", 1, 16)
+  reject('foreign import ("x.h"', "RParImport", 1, 22)
+  reject("local foreign function f(): int raise 2 end", "ForeignRaise", 1, 33)
+  reject("local foreign function f(): int defer g() end", "ForeignDefer", 1, 33)
+  reject("local foreign function f(): int return 1,2 end", "ForeignReturnList", 1, 41)
+  reject("local foreign function f(): int return 2 catch end", "ForeignCatch", 1, 42)
+  reject("local foreign function f() local x: foreign int end", "ForeignBodyForeign", 1, 37)
+  reject("function f() local x: foreign function() end", "ForeignReturnColon", 1, 42)
+  reject("x = foreign Pair { a=1, b= }", "ExpCLiteralField", 1, 28)
+  reject("x = foreign Pair { a=1, 3 }", "NameCLiteralField", 1, 25)
+  reject("x = foreign Pair { a }", "AssignCLiteralField", 1, 22)
+  reject("x = foreign Pair {a=3", "RCurlyCLiteral", 1, 22)
+  reject("x = foreign int", "ForeignTypeMember", 1, 16)
+  reject("x = 3 as", "CastMissingType", 1, 9)
+  reject("function f(x:foreign ) end", "TypeDecl", 1, 22)
+end
+
 function test_protected_block_positions(_: test.Context)
   const tree = parse([[do
   defer do raise "cleanup" end

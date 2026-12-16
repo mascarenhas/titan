@@ -1,0 +1,129 @@
+local function tag_name(ty: cmodel.CType): string?
+  case ty
+  when tag(origin) then return origin.name
+  when typedef(origin) then return origin.name
+  when qualified(base) then return tag_name(base)
+  else return nil
+  end
+end
+
+local function State:c_layout(ty: cmodel.CType, at: source.Span): cmodel.CRecordLayout?
+  case cmodel.normalized(ty)
+  when tag(_, kind, complete) then
+    case kind when c_enum() then return nil end
+    if not complete then return nil end
+    const name? = tag_name(ty)
+    if not name or name == "" then return nil end
+    const decl? = self:question(cmodel.Query.type_name(name, at))
+    if decl and unqualified(decl.ty):same(unqualified(ty)) then return decl.layout end
+  end
+  return nil
+end
+
+local function State:c_field(layout: cmodel.CRecordLayout, ty: cmodel.CType,
+                             name: syntax.Identifier): cmodel.CField?
+  const probe? = self.probe
+  if probe and probe:matches(name.span) then
+    probe.lookup = Lookup.dot()
+    for i = 1, #layout.fields do
+      const field = layout.fields[i]
+      const detail = field.name .. ": " .. types.Type.foreign(field.ty):display()
+      probe.items[i] = Suggestion(field.name, SuggestionKind.field(), detail, tag_name(ty), 0, i, nil)
+    end
+    return nil
+  end
+  for i = 1, #layout.fields do
+    const field = layout.fields[i]
+    if field.name == name.text then return field end
+  end
+  self:problem(name.span, "MissingCField", "field '" .. name.text .. "' not found in C type '" ..
+               types.Type.foreign(ty):display() .. "'")
+  return nil
+end
+
+-- A by-value member read drops its top-level qualifiers. For a write, walk
+-- the actual places back to the storage declaration, not the read types.
+local function State:check_c_storage(expr: Expression, at: source.Span)
+  case expr.kind
+  when read(place) then
+    case place
+    when binding(binding) then
+      case binding.ty
+      when foreign(ty) then
+        const _, immutable = cmodel.normalized(ty)
+        if immutable or binding.is_const then
+          self:problem(at, "ConstCField", "cannot mutate inline C storage of const local '" .. binding.name .. "'")
+        end
+        return
+      end
+    when c_field(base, field) then
+      const _, immutable = cmodel.normalized(field.ty)
+      if immutable then self:problem(at, "ConstCField", "cannot assign to const C field '" .. field.name .. "'")
+      else self:check_c_storage(base, at) end
+      return
+    end
+  when c_literal() then
+    self:problem(at, "TemporaryCField", "a C struct literal is a temporary; bind it to a local to assign its members")
+    return
+  end
+  self:problem(at, "TemporaryCField", "cannot assign to a field of a temporary by-value C aggregate")
+end
+
+local function Frame:c_member(base: Expression, ty: cmodel.CType, name: syntax.Identifier, write: boolean): Access?
+  const layout? = self.state:c_layout(ty, name.span)
+  if not layout then
+    self.state:problem(name.span, "InvalidCMember", "trying to access a member of value of type '" .. base.ty:display() .. "'")
+    return nil
+  end
+  const field? = self.state:c_field(layout, ty, name)
+  if not field then return nil end
+  if write then
+    const _, immutable = cmodel.normalized(field.ty)
+    if immutable then
+      self.state:problem(name.span, "ConstCField", "cannot assign to const C field '" .. name.text .. "'")
+    else self.state:check_c_storage(base, name.span) end
+  end
+  return Access(PlacePlan.c_field(base, field), types.Type.foreign(unqualified(field.ty)), nil)
+end
+
+local function Frame:c_literal(span: source.Span, annotation: syntax.TypeSyntax,
+                               fields: const {syntax.NamedArgument}): Expression?
+  const ty? = self.state:c_type(annotation)
+  if not ty then return nil end
+  const result = types.Type.foreign(ty)
+  const layout? = self.state:c_layout(ty, annotation.span)
+  if not layout or (#layout.fields > 0 and layout.fields[#layout.fields].is_flexible) then
+    self.state:problem(span, "InvalidCRecord", "a C struct literal needs a complete struct or union type without a flexible array member, found " .. result:display())
+    return nil
+  end
+  local single = false
+  case cmodel.normalized(ty) when tag(_, kind) then case kind when c_union() then single = true end end
+  const initializers: {CInit}, seen: {string: boolean} = {}, {}
+  for i = 1, #fields do
+    const written = fields[i]
+    const name = written.name
+    const field? = self.state:c_field(layout, ty, name)
+    if not field then return nil end
+    if seen[name.text] then
+      self.state:problem(name.span, "DuplicateCField", "field '" .. name.text .. "' is set more than once in this C struct literal")
+      return nil
+    end
+    if single and i > 1 then
+      self.state:problem(name.span, "UnionFields", "a C union literal can initialize only one member")
+      return nil
+    end
+    case cmodel.normalized(field.ty)
+    when array() then
+      self.state:problem(name.span, "ArrayCField", "cannot initialize array field '" .. name.text .. "' in a C struct literal")
+      return nil
+    end
+    seen[name.text] = true
+    const target = types.Type.foreign(unqualified(field.ty))
+    const expr? = self:expression(written.expression, 1, target)
+    if not expr then return nil end
+    const item? = self.state:adjust(expr, target, "field '" .. name.text .. "' of C struct literal")
+    if not item then return nil end
+    initializers[i] = CInit(field, item)
+  end
+  return Expression(result, span, ExpressionKind.c_literal(layout, initializers as const {CInit}))
+end

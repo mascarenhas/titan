@@ -96,6 +96,9 @@ local function index_declarations(module: syntax.ModuleSyntax, definitions: {str
       names[name.text] = range(name.span)
       for j = 1, #params do names[name.text .. "\0" .. j] = range(params[j].name.span) end
     when variable(_, binding) then names[binding.name.text] = range(binding.name.span)
+    when raw_func(name, params) then
+      names[name.text] = range(name.span)
+      for j = 1, #params do names[name.text .. "\0" .. j] = range(params[j].name.span) end
     when record_type(name, fields) then
       names[name.text] = range(name.span)
       for j = 1, #fields do

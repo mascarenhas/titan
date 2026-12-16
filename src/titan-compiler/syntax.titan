@@ -23,6 +23,9 @@ union TypeKind
   array(element: TypeSyntax)
   map(key: TypeSyntax, element: TypeSyntax)
   option(TypeSyntax)
+  c_name(Identifier)
+  c_pointer(base: TypeSyntax, immutable: boolean)
+  c_function(inputs: const {TypeSyntax}, result: TypeSyntax, variadic: boolean)
 end
 
 record Field
@@ -103,6 +106,8 @@ union ExprKind
   name(Identifier)
   literal(Literal)
   constructor(fields: const {Initializer})
+  c_literal(annotation: TypeSyntax, fields: const {NamedArgument})
+  cast(input: Expr, annotation: TypeSyntax)
   unary(op: UnaryOp, operand: Expr, operator_span: source.Span)
   binary(left: Expr, op: BinaryOp, right: Expr, operator_span: source.Span)
   group(Expr)
@@ -147,6 +152,8 @@ end
 
 union DeclKind
   import_module(name: Identifier, path: string, literal: source.Span)
+  import_header(path: string, literal: source.Span)
+  raw_func(name: Identifier, parameters: const {Parameter}, result: TypeSyntax?, body: Block)
   record_type(name: Identifier, fields: const {Field})
   func(name: Identifier, parameters: const {Parameter}, results: const {TypeSyntax}, body: Block)
   variable(is_const: boolean, binding: Binding, initializer: Expr?)

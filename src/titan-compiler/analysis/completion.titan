@@ -209,6 +209,7 @@ local function candidate_kind(kind: checker.SuggestionKind): CandidateKind
   when local_var() then return CandidateKind.local_var()
   when parameter() then return CandidateKind.parameter()
   when module_name() then return CandidateKind.module_name()
+  when foreign_decl() then return CandidateKind.foreign_decl()
   when primitive() then return CandidateKind.keyword()
   when field() then return CandidateKind.field()
   when declaration(item) then

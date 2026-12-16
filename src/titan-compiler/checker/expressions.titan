@@ -21,7 +21,14 @@ local function Frame:use(symbol: Symbol, occurrence: source.Span, write: boolean
     end
     state:fact(occurrence, symbol, binding.ty)
     return Access(PlacePlan.binding(binding), binding.ty, nil)
+  when raw() then
+    state:problem(occurrence, "FunctionAssignment", "trying to assign to a function")
+    return nil
   when declaration(module, item) then
+    if self.raw then
+      state:problem(occurrence, "RawAccess", "a foreign function cannot access a Titan declaration")
+      return nil
+    end
     const own = module == state.module.name
     state:require_entry(module, item)
     local ty: types.Type, direct: types.Callable?
@@ -106,9 +113,15 @@ local function Frame:member(receiver: syntax.Expr, name: syntax.Identifier, writ
     end
     return nil
   end
+  if self:is_ffi(receiver) then
+    if probe and probe:matches(name.span) then self:ffi_members(probe)
+    else self.state:problem(name.span, "CDesignator", "expected a direct call to a C function") end
+    return nil
+  end
   const base? = self:expression(receiver, 1)
   if base == nil then return nil end
   case base.ty
+  when foreign(ty) then return self:c_member(base, ty, name, write)
   when nominal(owner) then
     const item? = self:record_view(owner)
     if item then
@@ -180,6 +193,7 @@ local function Frame:binary(span: source.Span, left: syntax.Expr, op: syntax.Bin
   case op
   when add() then kind, ty = ExpressionKind.add(a, b), integer_type
   when sub() then kind, ty = ExpressionKind.sub(a, b), integer_type
+  when mul() then kind, ty = ExpressionKind.mul(a, b), integer_type
   when lt() then kind, ty = ExpressionKind.less(a, b), boolean_type
   else
     self.state:problem(token, "UnsupportedOperator", "operator '" .. token:text() .. "' is not supported by the scalar checker")
@@ -198,12 +212,30 @@ end
 local function Frame:expression(expr: syntax.Expr, demand: integer, expected: types.Type?): Expression?
   const span = expr.span
   case expr.kind
-  when literal(item) then return literal(span, item)
-  when constructor(fields) then return self:constructor(span, fields, expected)
+  when literal(item) then
+    if self.raw then return self:raw_literal(span, item) end
+    return literal(span, item)
+  when c_literal(annotation, fields) then return self:c_literal(span, annotation, fields)
+  when cast(input, annotation) then return self:cast(span, input, annotation)
+  when constructor(fields) then
+    if self.raw then self.state:problem(span, "RawConstructor", "a foreign function cannot construct Titan values"); return nil end
+    return self:constructor(span, fields, expected)
   when unary(op, operand, token) then
     const input? = self:expression(operand, 1)
     if input == nil then return nil end
     case op
+    when negate() then
+      case input.kind
+      when constant(item) then
+        case item
+        when integer(n) then return Expression(input.ty, span, ExpressionKind.constant(types.Constant.integer(-n)))
+        when float(n) then return Expression(input.ty, span, ExpressionKind.constant(types.Constant.float(-n)))
+        end
+      end
+      if input.ty:same(integer_type) then
+        const zero = Expression(integer_type, token, ExpressionKind.constant(types.Constant.integer(0)))
+        return Expression(integer_type, span, ExpressionKind.sub(zero, input))
+      end
     when length() then
       if input.ty:required():same(string_type) then
         const text = self.state:adjust(input, string_type, "length")
@@ -220,6 +252,11 @@ local function Frame:expression(expr: syntax.Expr, demand: integer, expected: ty
   when call(callee, args) then return self:call(span, callee, args, nil, nil, demand)
   when named_call(callee, args, opener) then return self:call(span, callee, {}, args, opener, demand)
   else
+    const entry? = self:raw_designator(expr, false)
+    if entry then
+      const ty = types.Type.foreign(c_pointer_type(entry:prototype()))
+      return Expression(ty, span, ExpressionKind.function_address(entry))
+    end
     const access? = self:access(expr, false)
     if access == nil then return nil end
     return Expression(access.ty, span, ExpressionKind.read(access.place))

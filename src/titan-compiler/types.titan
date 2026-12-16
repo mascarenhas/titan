@@ -241,6 +241,8 @@ function Type:accepts_nil(): boolean
   when nil_type() then return true
   when value() then return true
   when option() then return true
+  when foreign(ty) then
+    case cmodel.normalized(ty) when pointer() then return true else return false end
   else return false
   end
 end
@@ -260,6 +262,50 @@ local function display_list(items: const {Type}, tail: Type?): string
     out:write(tail:display())
   end
   return out:drain()
+end
+
+local const integer_names = { "char", "short", "int", "long", "long long", "__int128" }
+
+local function c_display(ty: cmodel.CType): string
+  case ty
+  when tag(origin) then return origin.name
+  when typedef(origin) then return origin.name
+  when c_bool() then return "bool"
+  when void_type() then return "void"
+  when integer(rank, _, signed) then
+    const name = integer_names[rank]
+    return signed and name or "unsigned " .. name
+  when floating(kind) then
+    case kind
+    when f32() then return "float"
+    when f64() then return "double"
+    when long_double() then return "long double"
+    end
+  when pointer(base) then
+    case base
+    when function_type() then return c_display(base)
+    when qualified(item, immutable, volatile) then
+      return (immutable and "const " or "") .. (volatile and "volatile " or "") .. "*" .. c_display(item)
+    else return "*" .. c_display(base)
+    end
+  when qualified(base, immutable, volatile) then
+    return (immutable and "const " or "") .. (volatile and "volatile " or "") .. c_display(base)
+  when array(base, n) then
+    if n then return c_display(base) .. "[" .. n .. "]" end
+    return c_display(base) .. "[]"
+  when function_type(proto) then
+    const out = strings.writer()
+    defer out:close()
+    out:write("function (")
+    for i = 1, #proto.inputs do
+      if i > 1 then out:write(", ") end
+      out:write(c_display(proto.inputs[i]))
+    end
+    if proto.variadic then out:write(#proto.inputs > 0 and ", ..." or "...") end
+    out:write("): ")
+    out:write(c_display(proto.result))
+    return out:drain()
+  end
 end
 
 function Type:display(): string
@@ -285,11 +331,6 @@ function Type:display(): string
     const name = owner.module .. "." .. owner.name
     if #args == 0 then return name end
     return name .. "<|" .. display_list(args, nil) .. "|>"
-  when foreign(ty) then
-    case ty
-    when tag(origin) then return "foreign " .. origin.name
-    when typedef(origin) then return "foreign " .. origin.name
-    else return "foreign C type"
-    end
+  when foreign(ty) then return "foreign " .. c_display(ty)
   end
 end

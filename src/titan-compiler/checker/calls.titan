@@ -1,6 +1,12 @@
 -- A declaration can grant names. Reading its value into a local deliberately
 -- loses that authority even though the structural signature is unchanged.
 local function Frame:callee(expr: syntax.Expr): (Callee?, types.Signature?, types.Callable?)
+  case expr.kind
+  when member(receiver, name) then
+    if self:is_ffi(receiver) then return self:ffi_target(name), nil, nil end
+  end
+  const raw? = self:raw_designator(expr, true)
+  if raw then return Callee.raw(raw), nil, nil end
   local access: Access?, computed: Expression?
   const record_symbol? = self:record_namespace(expr)
   if record_symbol then
@@ -25,8 +31,14 @@ local function Frame:callee(expr: syntax.Expr): (Callee?, types.Signature?, type
   if computed then
     case computed.ty
     when callable(sig) then return Callee.indirect(computed, sig), sig, nil
-    else self.state:problem(expr.span, "NotCallable", "'" .. expr.span:text() .. "' is not a function but " .. computed.ty:display())
+    when foreign(ty) then
+      const proto? = c_prototype(ty)
+      if proto then
+        const adapter = cmodel.Adapter.forward(self.state:bridge_name(), nil, proto, {})
+        return Callee.foreign(adapter, computed), nil, nil
+      end
     end
+    self.state:problem(expr.span, "NotCallable", "'" .. expr.span:text() .. "' is not a function but " .. computed.ty:display())
   end
   return nil, nil, nil
 end
@@ -52,13 +64,26 @@ local function available_parameters(names: const {string}): string
   defer out:close()
   local separator = "; available parameters are "
   for i = 1, #names do
-    if names[i] ~= "_" then
+    if names[i] ~= "_" and names[i] ~= "" then
       out:write(separator)
       out:write(names[i])
       separator = ", "
     end
   end
   return out:drain()
+end
+
+local function State:actual(expr: Expression, target: types.Type, span: source.Span, context: string): Actual?
+  case expr.ty
+  when foreign(ty) then
+    if from_c(ty, target) then
+      const converted = Expression(target, expr.span, ExpressionKind.from_foreign(expr, target))
+      return Actual(converted, types.Conversion.identity())
+    end
+  end
+  const plan? = self:adjustment(span, expr.ty, target, context)
+  if plan then return Actual(expr, plan) end
+  return nil
 end
 
 local function Frame:named(callable: types.Callable, args: const {syntax.NamedArgument}, opener: source.Span,
@@ -87,8 +112,8 @@ local function Frame:named(callable: types.Callable, args: const {syntax.NamedAr
       self.state:label(field.name, callable, index)
       if expr then
         const context = "named argument '" .. name .. "' of function '" .. qualified_name(callable) .. "'"
-        const plan? = self.state:adjustment(field.name.span, expr.ty, inputs[index], context)
-        if plan then actuals[i], slots[index] = Actual(expr, plan), Slot.take(i, 1) end
+        const actual? = self.state:actual(expr, inputs[index], field.name.span, context)
+        if actual then actuals[i], slots[index] = actual, Slot.take(i, 1) end
       end
     end
   end
@@ -127,12 +152,10 @@ local function Frame:positional(inputs: const {types.Type}, args: const {syntax.
     const demand = i == #args and remaining(#inputs, i) or 1
     const expr? = self:expression(args[i], demand, inputs[i])
     if expr then
-      local plan: types.Conversion? = types.Conversion.identity()
       if i <= #inputs then
-        plan = self.state:adjustment(expr.span, expr.ty, inputs[i], "argument " .. i .. suffix)
+        actuals[i] = self.state:actual(expr, inputs[i], expr.span, "argument " .. i .. suffix)
         slots[i] = Slot.take(i, 1)
-      end
-      if plan then actuals[i] = Actual(expr, plan) end
+      else actuals[i] = Actual(expr, types.Conversion.identity()) end
       supplied = i
       if demand > 1 then
         const fixed? = fixed_results(args[i], expr)
@@ -159,8 +182,17 @@ end
 local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {syntax.Expr},
                           named: (const {syntax.NamedArgument})?, opener: source.Span?, demand: integer): Expression?
   const target?, sig?, direct? = self:callee(callee)
-  if target == nil or sig == nil then return nil end
+  if target == nil then return nil end
   const start = opener or source.Span(span.file, callee.span.limit, callee.span.limit + 1)
+  case target
+  when raw(entry) then return self:c_call(span, target, entry:prototype(), callee.span:text(), args, named, start, demand)
+  when foreign(adapter) then
+    case adapter
+    when forward(_, _, proto) then return self:c_call(span, target, proto, callee.span:text(), args, named, start, demand)
+    when reverse() then raise "expected a forward C call adapter"
+    end
+  end
+  if self.raw then self.state:problem(span, "RawCall", "a foreign function cannot call a Titan function"); return nil end
   if sig.vararg or sig.flex then
     self.state:problem(start, "UnsupportedTail", "open call signatures are not supported by the scalar checker")
     return nil

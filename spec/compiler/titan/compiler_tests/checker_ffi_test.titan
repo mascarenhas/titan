@@ -1,0 +1,433 @@
+-- scripts/check_frontend_ffi.mjs supplies a verified target pack and the same
+-- real Clang worker to both hosts. No synthetic declaration answers.
+local test = import "test"
+local os = import "os"
+local strings = import "string"
+local source = import "titan-compiler.source"
+local syntax = import "titan-compiler.syntax"
+local parser = import "titan-compiler.parser"
+local diagnostic = import "titan-compiler.diagnostic"
+local target = import "titan-compiler.target"
+local clang = import "titan-compiler.clang"
+local c = import "titan-compiler.cmodel"
+local checker = import "titan-compiler.checker"
+local types = import "titan-compiler.types"
+
+local record Cancel
+  const stop: boolean
+end
+
+function Cancel:cancelled(): boolean return self.stop end
+local const running = Cancel(false)
+local manifest: target.TargetPack?
+
+local function setting(name: string): string
+  const data? = os.getenv("TITAN_FFI_" .. name)
+  if not data then raise "missing frontend FFI setting: " .. name end
+  return data
+end
+
+local function message(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem:format()
+  when external(_, _, text) then return text
+  end
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(data) then return data
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then raise message(issues[1])
+  end
+end
+
+-- Parent streams become available when the test runtime starts, not during
+-- module initialization. All cases in this process target the same pack.
+local function destination(): target.TargetPack
+  if manifest then return manifest end
+  const data = strings.writer()
+  defer data:close()
+  for chunk in os.stdin:read do data:write(chunk) end
+  const loaded = ok(target.load(data:drain(), setting("PACK")))
+  manifest = loaded
+  return loaded
+end
+
+local function client(): c.Queries
+  const tools = target.Toolchain(setting("DRIVER"), setting("WORKER"), "", "", "", setting("RESOURCES"), setting("VERSION"))
+  return clang.open(destination(), tools)
+end
+
+local function config(): checker.ForeignConfig
+  return checker.ForeignConfig({}, {}, destination().spec.abi_key)
+end
+
+local function parse(name: string, text: string, backend: boolean?): syntax.ModuleSyntax
+  const dir = setting(backend and "BACKEND" or "FIXTURES")
+  const path = dir .. "/" .. name .. ".titan"
+  const file = source.SourceFile(name .. ".titan", path, text, 1)
+  const tree = ok(parser.parse_request(file, running))
+  return ok(checker.assemble(name, {tree}))
+end
+
+local function checked(result: checker.Check): checker.CheckedModule
+  if #result.issues > 0 then raise message(result.issues[1]) end
+  return result.checked
+end
+
+local function inspect(tree: syntax.ModuleSyntax, imports: const {checker.Imported}): checker.Check
+  const service = client()
+  defer service:close()
+  return ok(checker.check(tree, imports, destination().spec, service, running, config()))
+end
+
+local function program(body: string): checker.CheckedModule
+  return checked(inspect(parse("app", 'foreign import "adapter.h"\n' .. body, true), {}))
+end
+
+local function rejection(result: checker.Check, expected: string): diagnostic.Diagnostic
+  test.assert(result.checked == nil and #result.facts == 0 and #result.issues > 0)
+  case result.issues[1].reason
+  when located(problem) then
+    if problem.label ~= expected then raise "expected " .. expected .. ", got " .. problem:format() end
+    return problem
+  else raise "expected a located error"
+  end
+end
+
+local function declaration(module: checker.CheckedModule, name: string): c.Declaration
+  for i = 1, #module.c_declarations do
+    const item = module.c_declarations[i]
+    if item.origin.name == name then return item end
+  end
+  raise "missing detached declaration: " .. name
+end
+
+local function call(expr: checker.Expression): checker.CallPlan
+  case expr.kind
+  when call(plan) then return plan
+  when from_foreign(input, result) then test.assert(result:same(types.Type.integer())); return call(input)
+  else raise "expected a call"
+  end
+end
+
+local function returned(body: checker.Block): checker.Expression
+  case body.statements[#body.statements].kind
+  when return_values(values) then return values[1]
+  else raise "expected a return"
+  end
+end
+
+local function initializer(stmt: checker.Statement): checker.Expression
+  case stmt.kind when bind(_, values) then return values[1] else raise "expected a local" end
+end
+
+local function raw_owner(): checker.CheckedModule
+  return checked(inspect(parse("dep", [[foreign import "./counter.h"
+local foreign function increment(): int
+  return ffi.next_val()
+end
+function by_owner(): integer
+  return increment() as integer
+end]]), {}))
+end
+
+function test_counter_calls(_: test.Context)
+  const dep = raw_owner()
+  test.assert(#dep.raw_functions == 1 and #dep:declared_interface().exports == 1)
+  const entry = dep.raw_functions[1].symbol
+  case entry.adapter when reverse(symbol, implementation, proto) then
+    test.assert(symbol == c.raw_entry("dep", "increment") and implementation == c.raw_body("dep", "increment", "dep"))
+    test.assert(#proto.inputs == 0 and proto.result:same(c.CType.integer(3, 32, true)))
+  else raise "raw entry is missing its reverse adapter" end
+  const direct = parse("consumer", [[local dep = import "dep.titan"
+function main(_: {string}): integer
+  local first = dep.increment() as integer
+  local second = dep.by_owner()
+  return first * 10 + second
+end]])
+  const addressed = parse("via_address", [[local dep = import "dep.titan"
+function main(_: {string}): integer
+  local fp: foreign function (): int = dep.increment
+  local first = fp() as integer
+  local second = dep.by_owner()
+  return first * 10 + second
+end]])
+  const local_view = dep:source_view()
+  const consumer = checked(inspect(direct, {local_view}))
+  test.assert(#consumer.raw_functions == 1 and consumer.raw_functions[1] == dep.raw_functions[1])
+  test.assert(consumer.environment.headers[1].origin == dep.environment.headers[1].origin)
+  test.assert(declaration(consumer, "next_val").origin.relative_path == "counter.h")
+  case call(initializer(consumer.functions[1].body.statements[1])).callee
+  when raw(symbol) then test.assert(symbol == entry)
+  else raise "private direct call lost its owner" end
+  case returned(consumer.functions[1].body).kind when add(first) then
+    case first.kind when mul() then else raise "lost counter result order" end
+  else raise "missing counter sum" end
+  const via = checked(inspect(addressed, {local_view}))
+  test.assert(#via.raw_functions == 0)
+  const body = via.functions[1].body.statements
+  case initializer(body[1]).kind when function_address(symbol) then test.assert(symbol == entry)
+  else raise "missing canonical address" end
+  case call(initializer(body[2])).callee when foreign(adapter, pointer) then
+    test.assert(pointer ~= nil)
+    case adapter when forward(_, callee, proto) then
+      test.assert(callee == nil and #proto.inputs == 0 and proto.result:same(entry:prototype().result))
+    else raise "indirect call must be a forward adapter" end
+  else raise "indirect call was rewritten to a private direct copy" end
+  const denied = parse("outside", [[local dep = import "dep"
+function f(): integer return dep.increment() as integer end]])
+  rejection(inspect(denied, {local_view}), "MissingMember")
+end
+
+function test_transitive_copies(_: test.Context)
+  const dep = raw_owner()
+  const relay = checked(inspect(parse("relay", [[local dep = import "dep.titan"
+local foreign function read(): int return dep.increment() end]]), {dep:source_view()}))
+  const client_module = parse("app", [[local r = import "relay.titan"
+foreign import "invoke.h"
+function read(): integer return r.read() as integer end]])
+  const consumer = checked(inspect(client_module, {relay:source_view()}))
+  test.assert(#consumer.raw_functions == 2 and consumer.raw_functions[1].symbol.module == "relay")
+  test.assert(consumer.raw_functions[2] == dep.raw_functions[1])
+  const headers = consumer.environment.headers
+  test.assert(#headers == 2 and headers[1] == dep.environment.headers[1] and headers[2].spelling == "invoke.h")
+  const producer = program([[local foreign function value_of(): int
+  local p = foreign Pair { x=3, d=2.5 }
+  return p.x
+end]])
+  const caller = parse("caller", [[local lib = import "app.titan"
+function value_of(): integer return lib.value_of() as integer end]])
+  const copy = checked(inspect(caller, {producer:source_view()}))
+  test.assert(declaration(copy, "Pair").layout.fields[2].bit_offset == 64)
+  const denied = parse("outside", [[local r = import "relay.titan"
+function f(): integer return r.increment() as integer end]])
+  rejection(inspect(denied, {relay:source_view()}), "MissingMember")
+end
+
+function test_aggregate_plans(_: test.Context)
+  const module = program([[function mix(): integer
+  local p = foreign Pair { x=3, d=2.5 }
+  p.x = 4
+  local q = ffi.combine { plus=true, p=p, n=1 }
+  local packed = foreign Packed { count=52, tag=9 }
+  return q.x as integer
+end]])
+  const body = module.functions[1].body
+  const pair = declaration(module, "Pair")
+  const packed = declaration(module, "Packed")
+  test.assert(pair.layout.fields[2].bit_offset == 64 and pair.layout.fields[2].alignment == 4)
+  test.assert(packed.layout.size == 5 and packed.layout.alignment == 1 and packed.layout.fields[2].bit_offset == 8)
+  case initializer(body.statements[1]).kind when c_literal(layout, fields) then
+    test.assert(layout == pair.layout and fields[1].field.name == "x" and fields[2].field.name == "d")
+    test.assert(fields[1].item.span:text() == "3" and fields[2].item.span:text() == "2.5")
+  else raise "missing C aggregate" end
+  case body.statements[2].kind when assign(places) then
+    case places[1] when c_field(receiver, field) then
+      test.assert(field.bit_offset == 64 and receiver.span:text() == "p")
+    else raise "missing field place" end
+  else raise "missing C field store" end
+  const plan = call(initializer(body.statements[3]))
+  test.assert(plan.actuals[1].expr.span:text() == "true" and plan.actuals[2].expr.span:text() == "p")
+  const formal = {2, 3, 1}
+  for i = 1, 3 do
+    case plan.slots[i] when take(actual, projection) then test.assert(actual == formal[i] and projection == 1)
+    else raise "missing named projection" end
+  end
+  case initializer(body.statements[4]).kind when c_literal(layout, fields) then
+    test.assert(layout == packed.layout and fields[1].field.name == "count")
+    const _, immutable = c.normalized(fields[1].field.ty)
+    test.assert(immutable)
+  else raise "lost const member initializer" end
+  case returned(body).kind when from_foreign(input) then
+    case input.kind when read(place) then
+      case place when c_field(_, field) then test.assert(field == pair.layout.fields[2])
+      else raise "missing projected field" end
+    else raise "missing C read" end
+  else raise "missing C-to-Titan conversion" end
+
+  const record_module = program([[record R x: integer end
+function make(): R return { x = ffi.next_count() } end]])
+  case returned(record_module.functions[2].body).kind
+  when record_literal(_, actuals) then
+    case actuals[1].expr.kind
+    when from_foreign(input, ty) then
+      test.assert(input.span:text() == "ffi.next_count()" and ty:same(types.Type.integer()))
+    else raise "record field missed its C-to-Titan conversion" end
+  else raise "expected a record literal" end
+end
+
+function test_callback_and_aliases(_: test.Context)
+  const consumer = checked(inspect(parse("app", [[foreign import "invoke.h"
+local foreign function identity(x: int): int return x end
+function f(): integer return ffi.invoke_now(identity, 7) as integer end]]), {}))
+  const entry = consumer.raw_functions[1].symbol
+  const invoke = call(returned(consumer.functions[1].body))
+  case invoke.actuals[1].expr.kind when function_address(symbol) then test.assert(symbol == entry)
+  else raise "a raw callback must be passed by canonical address" end
+  const module = program([[function jump(): integer
+  local home: foreign int = 0
+  do ffi.write_then_jump(home, home) catch return home as integer end
+  return 0
+end]])
+  const first = module.functions[1].body.statements
+  case first[1].kind when bind(bindings) then
+    const binding = bindings[1]
+    case binding.storage when stable() then else raise "missing stable addressable storage" end
+    case first[2].kind when protected(normal, handler) then
+      test.assert(handler ~= nil)
+      case normal.statements[1].kind when evaluate(expr) then
+        const args = call(expr).actuals
+        for i = 1, 2 do
+          case args[i].expr.kind when address(home) then test.assert(home == binding)
+          else raise "out parameter was copied" end
+        end
+      else raise "missing jumping call" end
+      case returned(handler.body).kind when from_foreign(input) then
+        case input.kind when read(place) then
+          case place when binding(home) then test.assert(home == binding) else raise "wrong home" end
+        else raise "expected a load" end
+      else raise "missing recovery read" end
+    else raise "missing protected call" end
+  else raise "missing home" end
+end
+
+function test_qualified_storage(_: test.Context)
+  const prefix = 'foreign import "invoke.h"\n'
+  const module = checked(inspect(parse("app", prefix .. [[function read(): integer
+  local view = foreign View {}
+  local a: foreign ReadOnly = 2
+  local b: foreign Watched = 3
+  return ffi.observe(a, b) as integer
+end]]), {}))
+  -- Neither typedef appears as a written type: both are reached through
+  -- qualified fields in the anonymous aggregate.
+  test.assert(declaration(module, "Element").layout.fields[1].name == "x")
+  case c.normalized(declaration(module, "Adjust").ty) when pointer() then
+  else raise "lost the qualified callback typedef" end
+  const actuals = call(returned(module.functions[1].body)).actuals
+  for i = 1, 2 do
+    case actuals[i].expr.kind
+    when address(home) then test.assert(home.name == (i == 1 and "a" or "b"))
+    else raise "qualified argument did not retain its storage" end
+  end
+  rejection(inspect(parse("app", prefix .. "function f() local a: foreign ReadOnly = 2 ffi.modify(a) end"), {}), "TypeMismatch")
+  rejection(inspect(parse("app", prefix .. "function f() local b: foreign Watched = 3 ffi.modify(b) end"), {}), "TypeMismatch")
+  rejection(inspect(parse("app", prefix .. "function f() local x = foreign Frozen {} x.x = 2 end"), {}), "ConstCField")
+  rejection(inspect(parse("app", prefix .. "function f() local x = foreign View {} x.item.x = 2 end"), {}), "ConstCField")
+end
+
+function test_variadic_and_layout_closure(_: test.Context)
+  const module = program([[function f(): integer
+  local p = foreign Packed { tag=9, count=52 }
+  local fp = ffi.callback_address()
+  local q = fp(foreign Pair {}, 1, true)
+  return ffi.promoted(123, -11 as foreign Small, 2.5 as foreign Real, p) as integer
+end]])
+  const body = module.functions[1].body
+  const pointer_type = declaration(module, "Transform").ty
+  case call(initializer(body.statements[3])).callee when foreign(_, pointer) then
+    case pointer.ty when foreign(ty) then test.assert(ty:same(pointer_type)) else raise "lost typedef" end
+  else raise "expected an indirect C call" end
+  const variadic = call(returned(body))
+  case variadic.actuals[2].expr.kind
+  when convert(input) then
+    case input.kind when constant(item) then
+      case item when integer(value) then test.assert(value == -11) else raise "missing signed integer" end
+    else raise "missing variadic constant" end
+  else raise "missing written C conversion" end
+  case variadic.callee when foreign(adapter) then
+    case adapter when forward(_, callee, proto, extras) then
+      test.assert(callee.name == "promoted" and proto.variadic and #extras == 3)
+      test.assert(extras[1]:same(c.CType.integer(1, 8, true)) and extras[2]:same(c.CType.floating(c.FloatKind.f32())))
+      test.assert(extras[3]:same(declaration(module, "Packed").ty))
+    else raise "expected forward adapter" end
+  else raise "expected C vararg call" end
+  const box = checked(inspect(parse("app", [[foreign import "invoke.h"
+function copy(b: foreign Box): foreign Box return ffi.round_trip(b) end]]), {}))
+  const layout = declaration(box, "Box").layout
+  test.assert(layout.size == destination().spec.long_bits // 8)
+  test.assert(layout.size == (setting("DESTINATION") == "browser" and 4 or 8))
+  const indirect = program([[function project(): integer
+  local result = ffi.callback_address()
+  return 1
+end]])
+  test.assert(declaration(indirect, "Pair").layout.fields[1].name == "d")
+end
+
+local function reject(body: string, label: string): diagnostic.Diagnostic
+  const tree = parse("app", 'foreign import "adapter.h"\n' .. body, true)
+  return rejection(inspect(tree, {}), label)
+end
+
+function test_foreign_diagnostics(_: test.Context)
+  const duplicate = reject("function f() local p = foreign Pair {x=2,x=3} end", "DuplicateCField")
+  test.assert(duplicate:format() == "app.titan:2:42: type error: field 'x' is set more than once in this C struct literal")
+  const missing = reject("function f() local p = foreign Pair {bad=2} end", "MissingCField")
+  test.assert(missing:format() == "app.titan:2:38: type error: field 'bad' not found in C type 'foreign Pair'")
+  reject("function test() const x: foreign int = 0 ffi.write_then_jump(x,x) end", "TypeMismatch")
+  reject("function f() local p = foreign Packed {count=3} p.count = 3 end", "ConstCField")
+  const direct = reject("function f() const p = foreign Pair { x=3, d=2.5 } p.x = 4 end", "ConstCField")
+  const nested = reject("function f() const o = foreign Large {} o.p.x = 4 end", "ConstCField")
+  test.assert(direct.message == "type error: cannot mutate inline C storage of const local 'p'")
+  test.assert(nested.message == "type error: cannot mutate inline C storage of const local 'o'")
+  reject("function f() foreign Pair {}.x = 2 end", "TemporaryCField")
+  reject("function f() local x: foreign int = 1 ffi.notify(x,3) end", "CArity")
+  reject("function f() local p = foreign int { x=1 } end", "InvalidCRecord")
+  reject("function f() ffi.Pair() end", "MissingMember")
+  reject("local foreign function f(): int local x: int return 2 end", "RawInitializer")
+  const bad_field = reject("function f() local p = foreign Pair {x=true} end", "TypeMismatch")
+  test.assert(bad_field:format() == "app.titan:2:40: type error: types in field 'x' of C struct literal do not match, expected foreign int but found boolean")
+  reject("function f() end local foreign function g() f() end", "RawAccess")
+  const source_code = [[foreign import "invoke.h"
+function identity(x: integer): integer return x end
+function f(): integer return ffi.invoke_now(identity, 7) as integer end]]
+  rejection(inspect(parse("app", source_code), {}), "TypeMismatch")
+end
+
+function test_query_recovery(_: test.Context)
+  const service = client()
+  defer service:close()
+  const bad = parse("bad", [[foreign import "invoke.h"
+function f() ffi.unknown() end]])
+  const good = parse("ok", [[foreign import "invoke.h"
+function f(): integer return 2 end]])
+  const result = ok(checker.check(bad, {}, destination().spec, service, running, config()))
+  const problem = rejection(result, "CQueryRejected")
+  test.assert(problem.span:text() == "unknown")
+  case checker.check(good, {}, destination().spec, service, Cancel(true), config())
+  when cancelled() then else raise "cancellation published a header check" end
+  const valid = checked(ok(checker.check(good, {}, destination().spec, service, running, config())))
+  test.assert(#valid.c_declarations == 0 and #valid.observations > 0)
+  service:close()
+  case checker.check(good, {}, destination().spec, service, running, config())
+  when failed(issues) then
+    case issues[1].reason when external(_, label) then test.assert(label == "ClangClosed")
+    else raise "expected worker failure" end
+  else raise "closed service did not fail" end
+  const plain = parse("plain", "function f(): integer return 1 end")
+  const scalar = checked(ok(checker.check(plain, {}, destination().spec, service, running)))
+  test.assert(scalar.environment == nil and #scalar.observations == 0)
+end
+
+function test_closed_completion(_: test.Context)
+  const dep = raw_owner()
+  const tree = parse("dep", [[foreign import "./counter.h"
+function f() ffi.hole() end]])
+  const file = tree.files[1].file
+  const start = strings.find(file.bytes, "hole")
+  const hole = source.Span(file, start, start + 4)
+  const catalog = c.Answer(dep.c_declarations, dep.observations)
+  const observed = ok(checker.observe(tree, {}, destination().spec, hole, running, config(), catalog))
+  case observed.lookup when dot() then else raise "expected C member context" end
+  test.assert(#observed.suggestions == 1 and observed.suggestions[1].name == "next_val")
+  const unavailable = ok(checker.observe(tree, {}, destination().spec, hole, running, config()))
+  test.assert(#unavailable.suggestions == 0 and unavailable.lookup == nil)
+  const shadow = parse("app", [[foreign import "invoke.h"
+record R field: integer end
+function f(ffi: R): integer return ffi.field end]])
+  const ordinary = checked(inspect(shadow, {}))
+  test.assert(#ordinary.c_declarations == 0)
+end
+

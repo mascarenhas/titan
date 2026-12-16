@@ -56,6 +56,43 @@ local function import_decl(file: source.SourceFile, first: integer, name: syntax
   return syntax.Decl(source.Span(file, first, limit or finish), true, kind)
 end
 
+local function header_decl(file: source.SourceFile, first: integer, start: integer, path: string,
+                           finish: integer, limit: integer?): syntax.Decl
+  const kind = syntax.DeclKind.import_header(path, source.Span(file, start, finish))
+  return syntax.Decl(source.Span(file, first, limit or finish), false, kind)
+end
+
+local function raw_function(file: source.SourceFile, first: integer, is_local: boolean, name: syntax.Identifier,
+                            params: const {syntax.Parameter}, result: syntax.TypeSyntax?, body: syntax.Block,
+                            limit: integer): syntax.Decl
+  const kind = syntax.DeclKind.raw_func(name, params, result, body)
+  return syntax.Decl(source.Span(file, first, limit), is_local, kind)
+end
+
+local function c_name(file: source.SourceFile, first: integer, head: string, second: string?, third: string?,
+                      limit: integer): syntax.TypeSyntax
+  local name = head
+  if second then name = name .. " " .. second end
+  if third then name = name .. " " .. third end
+  const span = source.Span(file, first, limit)
+  return syntax.TypeSyntax(span, syntax.TypeKind.c_name(syntax.Identifier(span, name)))
+end
+
+local function c_pointer(file: source.SourceFile, first: integer, immutable: boolean,
+                         base: syntax.TypeSyntax): syntax.TypeSyntax
+  return syntax.TypeSyntax(source.Span(file, first, base.span.limit), syntax.TypeKind.c_pointer(base, immutable))
+end
+
+local function c_function(file: source.SourceFile, first: integer, inputs: const {syntax.TypeSyntax},
+                          variadic: boolean, result: syntax.TypeSyntax): syntax.TypeSyntax
+  const kind = syntax.TypeKind.c_function(inputs, result, variadic)
+  return syntax.TypeSyntax(source.Span(file, first, result.span.limit), kind)
+end
+
+local function c_type(file: source.SourceFile, first: integer, inner: syntax.TypeSyntax, limit: integer?): syntax.TypeSyntax
+  return syntax.TypeSyntax(source.Span(file, first, limit or inner.span.limit), inner.kind)
+end
+
 local function record_field(file: source.SourceFile, first: integer, is_local: boolean, is_const: boolean,
                             name: syntax.Identifier, typ: syntax.TypeSyntax): syntax.Field
   return syntax.Field(source.Span(file, first, typ.span.limit), is_local, is_const, name, typ)

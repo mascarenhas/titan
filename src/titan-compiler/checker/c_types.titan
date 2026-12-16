@@ -1,0 +1,156 @@
+-- Primitive C spellings take their representation from the destination, not
+-- the host executing this checker. In particular, long differs on WASI.
+local const c_integrals: {string: boolean} = {
+  ["char"] = true, ["signed char"] = true, ["unsigned char"] = true,
+  ["short"] = true, ["unsigned short"] = true, ["int"] = true, ["unsigned int"] = true,
+  ["long"] = true, ["unsigned long"] = true, ["long long"] = true, ["unsigned long long"] = true,
+}
+
+local function State:c_builtin(name: string, at: source.Span): cmodel.CType?
+  if name == "void" then return cmodel.CType.void_type() end
+  if name == "bool" then return cmodel.CType.c_bool() end
+  if name == "float" then return cmodel.CType.floating(cmodel.FloatKind.f32()) end
+  if name == "double" then return cmodel.CType.floating(cmodel.FloatKind.f64()) end
+  if name == "long double" then return cmodel.CType.floating(cmodel.FloatKind.long_double()) end
+  const scalar? = self.destination.runtime_layout:scalar(name)
+  if not scalar or scalar.signed == nil then
+    self:problem(at, "MissingScalar", "target has no C integer layout for '" .. name .. "'")
+    return nil
+  end
+  return cmodel.CType.integer(scalar.rank, scalar.bits, scalar.signed)
+end
+
+local function State:c_name(name: syntax.Identifier): cmodel.CType?
+  const word = name.text
+  if c_integrals[word] or word == "void" or word == "bool" or word == "float" or
+     word == "double" or word == "long double" then return self:c_builtin(word, name.span) end
+  const decl? = self:question(cmodel.Query.type_name(word, name.span))
+  if decl then return decl.ty end
+  return nil
+end
+
+local function c_void(ty: cmodel.CType): boolean
+  case cmodel.normalized(ty) when void_type() then return true else return false end
+end
+
+local function c_pointer_type(proto: cmodel.Prototype): cmodel.CType
+  return cmodel.CType.pointer(cmodel.CType.function_type(proto))
+end
+
+local function c_prototype(ty: cmodel.CType): cmodel.Prototype?
+  case cmodel.normalized(ty)
+  when pointer(pointee) then case cmodel.normalized(pointee) when function_type(sig) then return sig end
+  end
+  return nil
+end
+
+local function State:c_type(written: syntax.TypeSyntax): cmodel.CType?
+  case written.kind
+  when c_name(name) then return self:c_name(name)
+  when c_pointer(base, immutable) then
+    const item? = self:c_type(base)
+    if not item then return nil end
+    if immutable then return cmodel.CType.pointer(cmodel.CType.qualified(item, true, false)) end
+    return cmodel.CType.pointer(item)
+  when c_function(inputs, result, variadic) then
+    const types_in: {cmodel.CType}, names: {string} = {}, {}
+    for i = 1, #inputs do
+      const ty? = self:c_parameter(inputs[i])
+      if ty then types_in[#types_in + 1], names[i] = ty, "" end
+    end
+    const output? = self:c_type(result)
+    if not output or #types_in ~= #inputs then return nil end
+    const proto = cmodel.Prototype(types_in as const {cmodel.CType}, names as const {string}, output, variadic,
+                                   cmodel.CallConv.c(), {})
+    return c_pointer_type(proto)
+  else self:problem(written.span, "ExpectedCType", "expected a C type"); return nil
+  end
+end
+
+local function State:c_parameter(written: syntax.TypeSyntax): cmodel.CType?
+  const ty? = self:c_type(written)
+  if ty and c_void(ty) then
+    self:problem(written.span, "VoidParameter", "a C parameter cannot have type void")
+    return nil
+  end
+  return ty
+end
+
+local function State:c_annotation(written: syntax.TypeSyntax): types.Type?
+  const ty? = self:c_type(written)
+  if not ty then return nil end
+  if c_void(ty) then self:problem(written.span, "VoidValue", "void is not a value type"); return nil end
+  return types.Type.foreign(ty)
+end
+
+-- Top-level field qualifications govern stores, not the value produced by
+-- reading a field or the initializer of a const-member aggregate.
+local function unqualified(ty: cmodel.CType): cmodel.CType
+  const base, immutable, volatile = cmodel.normalized(ty)
+  if immutable or volatile then return base end
+  return ty
+end
+
+local function accepts_c(from: types.Type, to: cmodel.CType): boolean
+  case cmodel.normalized(to)
+  when integer() then return from:same(integer_type)
+  when floating() then return from:same(float_type) or from:same(integer_type)
+  when c_bool() then return from:same(boolean_type) or from:same(integer_type)
+  when pointer() then return from:same(nil_type)
+  end
+  return false
+end
+
+local function from_c(from: cmodel.CType, to: types.Type): boolean
+  case cmodel.normalized(from)
+  when integer() then return to:same(integer_type)
+  when floating() then return to:same(float_type)
+  when c_bool() then return to:same(boolean_type) or to:same(integer_type)
+  when pointer() then return to:same(boolean_type)
+  end
+  return false
+end
+
+local function c_numeric(ty: cmodel.CType): boolean
+  case cmodel.normalized(ty)
+  when integer() then return true
+  when floating() then return true
+  when c_bool() then return true
+  else return false
+  end
+end
+
+local function Frame:cast(span: source.Span, written: syntax.Expr, annotation: syntax.TypeSyntax): Expression?
+  local target: types.Type?
+  if self.raw then
+    -- An unprefixed name in a raw body belongs to the C namespace.
+    case annotation.kind
+    when named(name) then
+      const c_type? = self.state:c_name(name)
+      if c_type then target = types.Type.foreign(c_type) end
+    when float() then target = types.Type.foreign(cmodel.CType.floating(cmodel.FloatKind.f32()))
+    else self.state:problem(annotation.span, "ExpectedCType", "expected an unprefixed C type")
+    end
+  else target = self.state:resolve(annotation) end
+  const expr? = self:expression(written, 1, target)
+  if not expr or not target then return nil end
+  if expr.ty:same(target) then return Expression(target, span, expr.kind) end
+  if expr.ty:same(value_type) then
+    case target
+    when foreign() then
+    else return Expression(target, span, ExpressionKind.convert(expr, types.Conversion.dynamic(target)))
+    end
+  end
+  case target
+  when foreign(to) then
+    case expr.ty
+    when foreign(from) then
+      if c_numeric(from) and c_numeric(to) then
+        return Expression(target, span, ExpressionKind.convert(expr, types.Conversion.foreign(to)))
+      end
+    end
+  end
+  const adjusted? = self.state:adjust(expr, target, "cast")
+  if not adjusted then return nil end
+  return Expression(target, span, adjusted.kind)
+end

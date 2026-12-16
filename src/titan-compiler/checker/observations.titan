@@ -11,6 +11,7 @@ union SuggestionKind
   local_var()
   parameter()
   module_name()
+  foreign_decl()
   declaration(types.Export)
   field()
   primitive()
@@ -66,6 +67,7 @@ local function suggestion(kind: SymbolKind, module: string): (SuggestionKind, st
     return category, binding.ty:display(), module
   when declaration(provider, item) then return SuggestionKind.declaration(item), describe(item), provider
   when namespace(provider) then return SuggestionKind.module_name(), "module " .. provider, module
+  when raw(entry) then return SuggestionKind.foreign_decl(), "foreign function", entry.module
   end
 end
 
@@ -115,9 +117,10 @@ local function Probe:fields(owner: types.Owner, fields: const {types.Field})
 end
 
 function observe(module: syntax.ModuleSyntax, imports: const {Imported}, target: target.TargetSpec,
-                 hole: source.Span, cancel: diagnostic.Cancel): diagnostic.Result<|Observation|>
+                 hole: source.Span, cancel: diagnostic.Cancel, foreign_config: ForeignConfig?,
+                 catalog: cmodel.Answer?): diagnostic.Result<|Observation|>
   const probe = Probe(hole, nil, {})
-  const state = run(module, imports, target, probe, cancel)
+  const state = run(module, imports, target, probe, cancel, foreign_config, catalog)
   if state:cancelled() then return diagnostic.Result.cancelled() end
   return diagnostic.Result.ok(Observation(probe.lookup, #state.issues > 0, probe.items as const {Suggestion}))
 end

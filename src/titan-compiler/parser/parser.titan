@@ -38,6 +38,10 @@ do
     peg.define_value("identifier", identifier), peg.define_value("program", program),
     peg.define_value("top_variable", top_variable), peg.define_value("top_function", top_function),
     peg.define_value("import_decl", import_decl), peg.define_value("named", Suffix.named),
+    peg.define_value("header_decl", header_decl), peg.define_value("raw_function", raw_function),
+    peg.define_value("c_name", c_name), peg.define_value("c_pointer", c_pointer),
+    peg.define_value("c_function", c_function), peg.define_value("c_type", c_type),
+    peg.define_value("c_literal", c_literal),
     peg.define_value("argument", syntax.NamedArgument.new),
     peg.define_value("annotation", annotation), peg.define_value("parameter", syntax.Parameter.new),
     peg.define_value("collection_type", collection_type), peg.define_value("optional_type", optional_type),
@@ -74,13 +78,16 @@ do
     name <- raw_name S
     anyname <- (%file {} {%ANYNAME} {}) -> identifier S
 
-    declstart <- ';' / variablehead / %LOCAL / %FUNCTION / %RECORD
+    declstart <- ';' / variablehead / %LOCAL / %FUNCTION / %RECORD / %FOREIGN
     decl <- ';' S / &(%LOCAL S %NAME S %ASSIGN S %IMPORT) importdecl
+          / %LOCAL S %NAME S %ASSIGN S %FOREIGN S %IMPORT S %{BoundForeignImport}
           / &variablehead variable^AssignVar / &(%LOCAL S %FUNCTION / %FUNCTION) func^NameFunc
           / &(%LOCAL S %RECORD / %RECORD) recorddecl^NameRecord
-    importdecl <- (%file {} %LOCAL S name %ASSIGN S %IMPORT S
-                   ('(' S {} %STRING^StringLParImport {} S ')'^RParImport {}
-                   / {} %STRING^StringImport {} %absent)) -> import_decl S
+          / (%file {} %FOREIGN S %IMPORT S importpath) -> header_decl S
+          / &((%LOCAL S)? %FOREIGN S %FUNCTION) rawfunc^NameFunc
+    importdecl <- (%file {} %LOCAL S name %ASSIGN S %IMPORT S importpath) -> import_decl S
+    importpath <- '(' S {} %STRING^StringLParImport {} S ')'^RParImport {}
+                / {} %STRING^StringImport {} %absent
     variablehead <- %ANYNAME S (':' / %ASSIGN) / %LOCAL S %ANYNAME S (':' / %ASSIGN)
                   / %CONST S %ANYNAME S (':' / %ASSIGN) / %LOCAL S %CONST S %ANYNAME S (':' / %ASSIGN)
     localopt <- %LOCAL S !(':' / %ASSIGN) %yes / %no
@@ -99,10 +106,45 @@ do
     parameters <- (%file ((fresh (&%NAME parameter^DeclParList (',' S parameter^DeclParList)*)?) ~> append) {}) -> checked
     parameter <- (name ':'^ParamSemicolon S type^TypeDecl) -> parameter
     type <- (base_type ('?' {} S / %absent)) -> optional_type
-    base_type <- (anyname (%DOT S anyname^QualName / %absent)) -> annotation
+    base_type <- (%file {} %FOREIGN S ctype^TypeDecl %absent) -> c_type
+               / (anyname (%DOT S anyname^QualName / %absent)) -> annotation
                / (%file {} '{' S type^TypeType (':' S type^TypeType / %absent) '}'^RCurlyType {}) -> collection_type S
     results <- '(' S ((fresh (type (',' S type^TypelistType)*)?) ~> append) -> freeze ')'^RParenTypelist S
              / ((fresh type) ~> append) -> freeze
+
+    ctype <- (%file {} (%CONST S %yes / %no) '*' S cbase^TypeDecl) -> c_pointer / cbase
+    cbase <- (%file {} %FUNCTION S '(' S cinputs ')'^RParenTypelist S
+               ':'^ForeignReturnColon S ctype^TypeFunc) -> c_function
+           / (%file {} '(' S ctype^LParenType ')'^RParenTypelist {}) -> c_type S
+           / (%file {} ({%CUNSIGNED} S ({%CLONG} (S {%CLONG} / %absent)
+                      / {%CCHAR / %CSHORT / %CINT} %absent)
+              / {%CSIGNED} S {%CCHAR}^TypeDecl %absent
+              / {%CLONG} (S {%CLONG / %CDOUBLE} / %absent) %absent
+              / {%ANYNAME} %absent %absent) {}) -> c_name S
+    cinputs <- ((fresh ctype (',' S !'...' ctype^TypelistType)*) ~> append) -> freeze
+               (',' S '...' S %yes / %no)
+             / empty ('...' S %yes / %no)
+    rawfunc <- (%file {} localopt %FOREIGN S %FUNCTION S anyname^NameFunc
+                ('<|' %{GenericForeignFunc})? '('^LParPList S rawparams^DeclParList ')'^RParPList S
+                (':' S ctype^TypeFunc / %absent) rawblock^Statement %END^EndFunc {}) -> raw_function S
+    rawparams <- (%file ((fresh (&%NAME rawparam^DeclParList (',' S rawparam^DeclParList)*)?) ~> append) {}) -> checked
+    rawparam <- (name ':'^ParamSemicolon S ctype^TypeDecl) -> parameter
+    rawblock <- (%file {} ((fresh (&stmtstart rawstmt^Statement)* (&%RETURN rawret^ExpReturn)?) ~> append)
+                 (&%CATCH %{ForeignCatch})?) -> block
+    rawstmt <- ';' S / &%RAISE %{ForeignRaise} / &%DEFER %{ForeignDefer}
+             / ((%file {} %DO S rawblock^Statement %END^EndBlock {}) -> enclosed) -> scope S
+             / (%file {} %IF S ((fresh rawarm^ExpIf (%ELSEIF S rawarm^ExpElseIf)*) ~> append)
+                (%ELSE S rawblock^Statement / %absent) %END^EndIf {}) -> branch S
+             / (%file {} (%LOCAL S)? %CONST S %yes rawbindings^DeclLocal %ASSIGN^AssignLocal S exprs^ExpLocal) -> bind
+             / (%file {} %LOCAL S %no rawbindings^DeclLocal (%ASSIGN S exprs^ExpLocal / empty)) -> bind
+             / &start assignment_or_call^ExpStat
+    rawarm <- (exp %THEN^ThenIf S rawblock^Statement) -> arm
+    rawbindings <- ((fresh rawbinding (S ',' S rawbinding^DeclParList)*) ~> append) -> freeze {} S
+    rawbinding <- (raw_name (S &'?' %{ForeignOption})? %no (S ':' S rawtype^TypeDecl / %absent)) -> binding
+    rawtype <- (&%FOREIGN %{ForeignBodyForeign} / &%OWNED %{ForeignBodyOwned}
+                / &'{' %{ForeignBodyTitanType} / ctype) (&'?' %{ForeignOption})?
+    rawret <- (%file {} %RETURN {} S ((fresh (&start exp^ExpReturn (&',' %{ForeignReturnList})?)?) ~> append) -> freeze
+               (';' {} S / %absent)) -> return_values
 
     block <- (simple ({} %CATCH {} S simple^CatchBlock / %absent %absent %absent)) -> catch_block
     simple <- (%file {} statements) -> block
@@ -129,16 +171,20 @@ do
 
     exprs <- &start (%file ((fresh exp^ExpExpList (',' S exp^ExpExpList)*) ~> append) {}) -> checked
     start <- base_start / %NOT / [#~-]
-    base_start <- %NAME / %NIL / %FALSE / %TRUE / '(' / '{' / [0-9] / '.' [0-9] / ['"[]
+    base_start <- %NAME / %NIL / %FALSE / %TRUE / %FOREIGN / '(' / '{' / [0-9] / '.' [0-9] / ['"[]
     string_start <- ['"] / '[' [=[]
     exp <- &start (((operand -> begin_expression) {: binary operand^OpExp :}*) ~> step) -> finish_expression
     binary <- (%file {} %binary {}) -> operator S
     unary <- (%file {} %unary {}) -> operator S
-    operand <- &start (((fresh unary*) ~> append) prefix^ExpSimpleExp) -> operand
+    operand <- &start (((fresh unary*) ~> append) prefix^ExpSimpleExp (%AS S type^CastMissingType / %absent)) -> operand
     prefix <- &base_start (base^ExpSimpleExp (&suffixstart suffix^ExpSuffix)*) ~> apply_suffix
     base <- name -> name_expr / (%file {} scalar {}) -> literal_expr S / string_expr
           / (%file {} '(' S exp^ExpSimpleExp ')'^RParSimpleExp {}) -> group_expr S
           / (%file {} '{' S fields '}'^RCurlyInitList {}) -> constructor S
+          / (%file {} %FOREIGN S ctype^TypeDecl '{'^ForeignTypeMember S cfields '}'^RCurlyCLiteral {}) -> c_literal S
+    cfields <- ((fresh (!'}' &. cfield^NameCLiteralField
+                (separator !'}' &. cfield^NameCLiteralField)* separator?)?) ~> append) -> freeze
+    cfield <- (anyname %ASSIGN^AssignCLiteralField S exp^ExpCLiteralField) -> argument
     fields <- (fresh (!'}' &. field^ExpFieldList (separator !'}' field^ExpFieldList)* separator?)?) ~> append
     field <- &(%ANYNAME S %ASSIGN) (anyname %ASSIGN S exp^ExpFieldList) -> field
            / (%LBRACKET S exp^ExpExpSuf ']'^RBracketExpSuf S %ASSIGN^AssignField S exp^ExpFieldList) -> keyed
