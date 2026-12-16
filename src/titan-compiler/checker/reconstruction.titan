@@ -55,33 +55,49 @@ local function Formation:fields(fields: const {types.Field}): boolean
   return true
 end
 
+-- A written application forms the owner's own members, statics and methods
+-- included, but not nested owners: those form when a projection reaches them.
 local function Formation:owner(owner: types.Owner): boolean
   const entry? = self.state:shape(owner)
   if not entry then return false end
   case entry
   when record_type(_, fields, _, ctor) then
-    return self:fields(fields) and (not ctor or self:signature(ctor.declared))
+    if not self:fields(fields) or (ctor and not self:signature(ctor.declared)) then return false end
   when union_type(_, variants) then
     for i = 1, #variants do if not self:fields(variants[i].parts) then return false end end
   when interface_type(_, fields, methods) then
     if not self:fields(fields) then return false end
     for i = 1, #methods do if not self:signature(methods[i].declared) then return false end end
   end
+  const members = self.state.member_order
+  for i = 1, #members do
+    const member_owner? = members[i].owner
+    if member_owner and member_owner:same(owner) and not self:signature(members[i].declared) then return false end
+  end
   return true
+end
+
+local function sensitive(args: const {types.Type}): boolean
+  for i = 1, #args do
+    case args[i]
+    when nil_type() then return true
+    when option() then return true
+    when foreign() then return true
+    end
+  end
+  return false
+end
+
+-- Projecting a member of an applied owner forms that member's type.
+local function State:form(scheme: types.Scheme, args: const {types.Type}, ty: types.Type, at: source.Span,
+                          subject: types.Type): boolean
+  if not sensitive(args) then return true end
+  return Formation(self, at, scheme, args, {}, "cannot form applied type '" .. subject:display() .. "': "):visit(ty)
 end
 
 local function State:reconstruct(scheme: types.Scheme, args: const {types.Type}, at: source.Span,
                                  fn: types.Callable?, closing: string?): boolean
-  local sensitive = false
-  for i = 1, #args do
-    case args[i]
-    when nil_type() then sensitive = true
-    when option() then sensitive = true
-    when foreign() then sensitive = true
-    end
-    if sensitive then break end
-  end
-  if not sensitive then return true end
+  if not sensitive(args) then return true end
   const check = Formation(self, at, scheme, args, {}, closing)
   case scheme.binder.kind
   when nominal() then if not check:owner(scheme.binder.owner) then return false end

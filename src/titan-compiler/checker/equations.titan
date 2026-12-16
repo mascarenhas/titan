@@ -7,26 +7,45 @@ local record Participant
   const slot: integer
 end
 
+-- A structured type, written in its use's binders, equal to the class.
+local record Shape
+  const use: Selection
+  const ty: types.Type
+end
+
+-- Shapes never let a class reach itself, so the occurs check terminates.
 local record Choices
   const members: {Participant}
+  const shapes: {Shape}
 end
 
 local function Selection:group(set: Inference, slot: integer): Choices
   if not set.links then set.links = {} end
   const known? = set.links[slot]
   if known then return known end
-  const group = Choices({Participant(self, set, slot)})
+  const group = Choices({Participant(self, set, slot)}, {})
   set.links[slot] = group
   return group
 end
 
-local function Choices:join(other: Choices)
-  if self == other then return end
+local function Choices:reaches(group: Choices): boolean
+  for i = 1, #self.shapes do
+    const shape = self.shapes[i]
+    if shape.use:mentions(group, shape.ty) then return true end
+  end
+  return false
+end
+
+-- False when the merged class would contain itself.
+local function Choices:join(other: Choices): boolean
+  if self == other then return true end
   for i = 1, #other.members do
     const member = other.members[i]
     member.set.links[member.slot] = self
     self.members[#self.members + 1] = member
   end
+  for i = 1, #other.shapes do self.shapes[#self.shapes + 1] = other.shapes[i] end
+  return not self:reaches(self)
 end
 
 local function Selection:consequences(set: Inference, slot: integer, evidence: types.Type)
@@ -54,6 +73,10 @@ local function Selection:choose(set: Inference, slot: integer, evidence: types.T
     const member = group.members[i]
     member.use:consequences(member.set, member.slot, evidence)
   end
+  for i = 1, #group.shapes do
+    const shape = group.shapes[i]
+    shape.use:select(shape.ty, evidence)
+  end
 end
 
 local function Selection:variable(ty: types.Type): Choices?
@@ -74,7 +97,9 @@ local function Selection:mentions(group: Choices, ty: types.Type?): boolean
   case ty
   when parameter(binder, index) then
     const set? = self:cells(binder)
-    return set ~= nil and set.links ~= nil and set.links[index + 1] == group
+    const links? = set and set.links
+    const linked? = links and links[index + 1]
+    return linked ~= nil and (linked == group or linked:reaches(group))
   when array(_, item) then return self:mentions(group, item)
   when map(key, item) then return self:mentions(group, key) or self:mentions(group, item)
   when option(item) then return self:mentions(group, item)
@@ -90,6 +115,12 @@ local record Equation
   const producer: Selection
   const at: source.Span
   const index: integer
+end
+
+local function Equation:shape(group: Choices, use: Selection, ty: types.Type): boolean
+  if use:mentions(group, ty) then return self:recursive(group) end
+  group.shapes[#group.shapes + 1] = Shape(use, ty)
+  return true
 end
 
 local function Equation:recursive(group: Choices): boolean
@@ -120,9 +151,9 @@ local function Equation:connect(a: types.Type?, b: types.Type?): boolean
   if not outer:open(a) then inner:select(b, outer:known(a)); return true end
   if not inner:open(b) then outer:select(a, inner:known(b)); return true end
   const left?, right? = outer:variable(a), inner:variable(b)
-  if left and right then left:join(right); return true end
-  if left then return not inner:mentions(left, b) or self:recursive(left) end
-  if right then return not outer:mentions(right, a) or self:recursive(right) end
+  if left and right then return left:join(right) or self:recursive(left) end
+  if left then return self:shape(left, inner, b) end
+  if right then return self:shape(right, outer, a) end
   case a
   when option(item) then return self:connect(item, b:required())
   when array(_, item) then
@@ -155,12 +186,21 @@ local record Discovery
   const pending: {PendingProducer}
 end
 
+-- A closed consumer position is evidence for its producer.
+local function PendingProducer:offer()
+  const eq = self.equation
+  const offered? = self.offered
+  if offered and not eq.consumer:open(self.pattern) then eq.producer:select(offered, eq.consumer:known(self.pattern)) end
+end
+
+-- Inner producers are scheduled before their consumers. Context flows down
+-- first, so no inner use defaults while an outer one still holds evidence.
 local function Discovery:finish(): boolean
+  for i = #self.pending, 1, -1 do self.pending[i]:offer() end
   for i = 1, #self.pending do
     const item = self.pending[i]
     const eq = item.equation
-    const offered? = item.offered
-    if offered and not eq.consumer:open(item.pattern) then eq.producer:select(offered, eq.consumer:known(item.pattern)) end
+    item:offer()
     const app? = eq.producer:finish(eq.producer.state, eq.at)
     if not app then return false end
     const value? = item.finish(app)

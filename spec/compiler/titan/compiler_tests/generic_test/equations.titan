@@ -145,3 +145,37 @@ function bad():value return take(dup) end]])
                 #problem:format() < 256, problem:format())
   end
 end
+
+-- The class joined after a structural equation must still see it.
+function test_reversed_occurs_check(_: test.Context)
+  const producers = {[[function consume<|T|>(callback:function({T}):T) end
+function make<|U|>():function(U):U raise "x" end]], [[function consume<|T|>(callback:function({T}, T)) end
+function make<|U|>():function(U, U) raise "x" end]]}
+  for i = 1, #producers do
+    const result = check(producers[i] .. " function run() consume(make()) end")
+    test.assert(not result.checked and #result.issues == 1)
+    test.assert(located(result.issues[1]).message ==
+                "type error: cannot infer a recursive type for type parameter 'T' in call to 'consume' from argument 1")
+  end
+end
+
+-- An outer call's evidence reaches a nested producer before it defaults.
+function test_outer_evidence_first(_: test.Context)
+  const module = program([[interface Show function show():string end
+record Row end
+function Row:show():string return "row" end
+function empty_arr<|V:Show|>():{V} return {} end
+function wrap<|U:Show|>(x:{U}):{{U}} return {x} end
+function pair<|T|>(a:T, b:T):T return a end
+function from_element<|T|>(make:function(T):{T}, item:T):{T} return make(item) end
+function singleton<|U|>(item:U):{U} return {item} end
+function use()
+  local nested = pair(wrap(empty_arr()), {{Row()}})
+  local shaped = from_element(singleton, 7)
+end]])
+  const stats = find_fn(module, "use").body.statements
+  const wrapped = invocation(invocation(init(stats[1])).actuals[1].expr)
+  expect(wrapped.application.function_args[1], "test.Row")
+  expect(invocation(wrapped.actuals[1].expr).application.function_args[1], "test.Row")
+  expect_locals(find_fn(module, "use").body, {"{ { test.Row } }", "{ integer }"})
+end

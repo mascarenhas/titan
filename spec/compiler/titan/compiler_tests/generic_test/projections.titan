@@ -154,3 +154,28 @@ function render<|T:Show|>(item:T):string return item:show() end
 function use(item:Renderable):string return render(item) end]])
   expect(invocation(returned(find_fn(module, "use"))).application.function_args[1], "test.Renderable")
 end
+
+-- A method of a waiting call result waits with it, without a result hint.
+function test_receiver_projections(_: test.Context)
+  const module = program([[record Box<|T|> item:T end
+function Box:get():T return self.item end
+function Box:id(item:T):T return item end
+record Holder<|T|> box:Box<|T|> end
+function make_box<|T|>():Box<|T|> return Box<|T|>.new((42 as value) as T) end
+function make_holder<|T|>():Holder<|T|> return Holder<|T|>.new(make_box<|T|>()) end
+function make_boxes<|T|>():{Box<|T|>} return {make_box<|T|>()} end
+function agree<|T|>(left:T, right:T):T return left end
+function take<|T|>(callback:function(T):T, item:T):T return callback(item) end
+function use()
+  local direct = agree(make_box():get(), 42)
+  local field = agree(make_holder().box:get(), 42)
+  local indexed = agree(make_boxes()[1]:get(), 42)
+  local bound = take(make_box():id, 42)
+end]])
+  expect_locals(find_fn(module, "use").body, {"integer", "integer", "integer", "integer"})
+  const stats = find_fn(module, "use").body.statements
+  for i = 1, 3 do
+    const method = invocation(invocation(init(stats[i])).actuals[1].expr)
+    expect(method.results.fixed[1], "integer")
+  end
+end

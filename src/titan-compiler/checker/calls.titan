@@ -1,6 +1,7 @@
 -- A declaration can grant names. Reading its value into a local deliberately
 -- loses that authority even though the structural signature is unchanged.
-local function Frame:callee(expr: syntax.Expr, checked: Expression?): (Callee?, types.Signature?, types.Callable?, Expression?, Expression?)
+local function Frame:callee(expr: syntax.Expr, checked: Expression?, received: Expression?):
+                            (Callee?, types.Signature?, types.Callable?, Expression?, Expression?)
   if checked then return self:computed_callee(expr, checked) end
   case expr.kind
   when lambda(parameters, vararg, results, body) then
@@ -8,7 +9,7 @@ local function Frame:callee(expr: syntax.Expr, checked: Expression?): (Callee?, 
     if not closure then return nil, nil, nil, nil, nil end
     return Callee.immediate(closure), closure.signature, nil, nil, nil
   when method_ref(receiver, name) then
-    const base?, method? = self:method(receiver, name)
+    const base?, method? = self:method(receiver, name, nil, received)
     if not base or not method then return nil, nil, nil, nil, nil end
     return Callee.direct(method), method.declared, method, base, nil
   when member(receiver, name) then
@@ -307,19 +308,32 @@ end
 local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {syntax.Expr},
                           named: (const {syntax.NamedArgument})?, opener: source.Span?, demand: integer,
                           expected: types.Type?, list: ListDemand?, pending: PendingFunction?,
-                          checked: Expression?): Expression?
+                          checked: Expression?, received: Expression?): Expression?
   case callee.kind when member(receiver, name) then
     if name.text == "titan_record_field" and self:is_ffi(receiver) then
       return self:record_field(span, args, named ~= nil)
     end
   end
-  if pending and pending.discovery and rooted(callee) then
-    return self:derived(callee, pending, called_shape, function(fn: Expression): Expression?
-      return self:call(span, callee, args, named, opener, demand, expected, list, nil, fn)
-    end)
+  if pending and pending.discovery then
+    case callee.kind when method_ref(receiver, name) then
+      if rooted(receiver) then
+        return self:derived(receiver, pending, function(shape: types.Type): types.Type?
+          const sig? = self.state:method_signature(shape, name.text)
+          if not sig then return nil end
+          return called_shape(types.Type.callable(sig))
+        end, function(object: Expression): Expression?
+          return self:call(span, callee, args, named, opener, demand, expected, list, nil, nil, object)
+        end)
+      end
+    end
+    if rooted(callee) then
+      return self:derived(callee, pending, called_shape, function(fn: Expression): Expression?
+        return self:call(span, callee, args, named, opener, demand, expected, list, nil, fn)
+      end)
+    end
   end
   const base, outer_args? = strip_application(callee)
-  local target?, declaration?, direct?, receiver?, dynamic? = self:callee(base, checked)
+  local target?, declaration?, direct?, receiver?, dynamic? = self:callee(base, checked, received)
   const start = opener or source.Span(span.file, callee.span.limit, callee.span.limit + 1)
   local evaluated: Values?
   if dynamic then
@@ -375,8 +389,10 @@ local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {s
           end
           return nil
         end
-        if not outer and not work:finish() then return nil end
+        -- A deferred constructor's own components are evidence before a
+        -- waiting producer settles its defaults.
         if not self:deferred_arguments(use, args, named, indices, prepared) then return nil end
+        if not outer and not work:finish() then return nil end
       end
       const closed, admitted = use:close(self.state, start)
       application, valid, sig = closed, admitted, closed.applied

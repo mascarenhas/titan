@@ -118,7 +118,7 @@ local function State:import_entries(members: Scope?, module: string, entries: co
       if fn.owner then
         const index = owners == self.owners and self.defs.members or self.defs.private_members
         const key = member_key(fn.owner, fn.name)
-        if self.probe and not index[key] then self.member_order[#self.member_order + 1] = fn end
+        if not index[key] then self.member_order[#self.member_order + 1] = fn end
         index[key] = fn
         publish = false
       end

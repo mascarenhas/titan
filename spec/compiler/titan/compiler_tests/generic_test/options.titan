@@ -120,6 +120,18 @@ function test_option_structural_sinks(_: test.Context)
 end]], 2)
   has(errors[1], "expected { integer } but found { value }?")
   has(errors[2], "expected { string : integer }? but found { string : value }")
+  -- Option to Option keeps the gradual container view under its nil test.
+  const module = program([[function arrays(x:{integer}?):{value}? return x end
+function maps(x:{string:integer}?):{string:value}? return x end]])
+  const names = {"arrays", "maps"}
+  for i = 1, #names do
+    case returned(find_fn(module, names[i])).kind when adjust(_, plan) then
+      case plan when optional(absent, target_optional, inner) then
+        case absent when keep_nil() then else raise "absence changed" end
+        case inner when view() then test.assert(target_optional) else raise "lost the container view" end
+      else raise "missing Option boundary" end
+    else raise "missing adjustment" end
+  end
 end
 
 function test_optional_binder_evidence(_: test.Context)

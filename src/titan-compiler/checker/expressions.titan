@@ -178,6 +178,7 @@ local function Frame:field_access(base: Expression, owner: types.Owner, args: co
       self.state:require_entry(owner.module, item)
       self.state:field_fact(name.span, owner, field)
       const scheme? = item:scheme()
+      if scheme and not self.state:form(scheme, args, field.ty, name.span, base.ty:required()) then return nil end
       local ty = scheme and types.instantiate(scheme, args):rewrite(field.ty) or field.ty
       if not write and ty ~= field.ty then self.state:require_projection(types.erase(field.ty, scheme, nil), ty) end
       const embedded? = embedded_type(ty)
@@ -318,10 +319,16 @@ local function Frame:expression(expr: syntax.Expr, demand: integer, expected: ty
     end
     return nil
   when method_ref(receiver, name) then
-    const base?, method? = self:method(receiver, name, true)
-    if not base or not method then return nil end
-    const value = Expression(types.Type.callable(method.declared), span, ExpressionKind.bound_method(base, method))
-    return self:function_value(value, method, base, expected, pending)
+    if pending and pending.discovery and rooted(receiver) then
+      return self:derived(receiver, pending, function(shape: types.Type): types.Type?
+        const sig? = self.state:method_signature(shape, name.text)
+        if not sig then return nil end
+        return types.Type.callable(sig)
+      end, function(object: Expression): Expression?
+        return self:bound_method(span, receiver, name, expected, nil, object)
+      end)
+    end
+    return self:bound_method(span, receiver, name, expected, pending)
   when type_apply(input) then
     local subject = "explicit type arguments"
     case input.kind when method_ref() then subject = "explicit method type arguments" end

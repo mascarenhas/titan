@@ -136,8 +136,11 @@ end
 
 -- The receiver is evaluated exactly once. Reading a method without immediately
 -- calling it produces a positional-only bound closure, not a declaration.
-local function Frame:method(receiver: syntax.Expr, name: syntax.Identifier, reference: boolean?): (Expression?, types.Callable?)
-  const expr? = self:expression(receiver, 1)
+-- A receiver already checked as the projection of a waiting call is not
+-- evaluated again.
+local function Frame:method(receiver: syntax.Expr, name: syntax.Identifier, reference: boolean?,
+                            checked: Expression?): (Expression?, types.Callable?)
+  const expr? = checked or self:expression(receiver, 1)
   if not expr then return nil, nil end
   const base = expr.ty:required()
   const ty = self.state:constraint(base) or base
@@ -175,4 +178,31 @@ local function Frame:method(receiver: syntax.Expr, name: syntax.Identifier, refe
   end
   self.state:problem(name.span, "UnknownMethod", "method '" .. name.text .. "' not found in type '" .. ty:display() .. "'")
   return nil, nil
+end
+
+local function Frame:bound_method(span: source.Span, receiver: syntax.Expr, name: syntax.Identifier,
+                                  expected: types.Type?, pending: PendingFunction?, checked: Expression?): Expression?
+  const base?, method? = self:method(receiver, name, true, checked)
+  if not base or not method then return nil end
+  const value = Expression(types.Type.callable(method.declared), span, ExpressionKind.bound_method(base, method))
+  return self:function_value(value, method, base, expected, pending)
+end
+
+-- The signature a method of `ty` would have, with `ty`'s own type
+-- arguments substituted.
+local function State:method_signature(ty: types.Type, name: string): types.Signature?
+  case ty:required() when nominal(owner, args) then
+    const item? = self:shape(owner)
+    if not item then return nil end
+    local fn: types.Callable?
+    case item
+    when interface_type(_, _, methods) then fn = interface_method(methods, name)
+    else fn = self:member(owner, name)
+    end
+    if not fn or not fn.receiver then return nil end
+    const scheme? = item:scheme()
+    if not scheme then return fn.declared end
+    return types.instantiate(scheme, args):signature(fn.declared)
+  end
+  return nil
 end

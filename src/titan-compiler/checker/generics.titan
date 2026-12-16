@@ -274,6 +274,10 @@ local function Selection:defaults(set: Inference?)
     if not set.args[i] then
       const group? = set.links and set.links[i]
       if group then
+        for j = 1, #group.shapes do
+          const shape = group.shapes[j]
+          if not set.args[i] and not shape.use:open(shape.ty) then self:choose(set, i, shape.use:known(shape.ty)) end
+        end
         for j = 1, #group.members do
           const member = group.members[j]
           const bound? = member.set.scheme.parameters[member.slot].constraint
@@ -435,14 +439,21 @@ local function rooted(expr: syntax.Expr): boolean
   end
 end
 
+-- A method of a call result, called or bound, is a projection of that call.
+local function method_of_call(expr: syntax.Expr): boolean
+  case expr.kind when method_ref(receiver) then return rooted(receiver) end
+  return false
+end
+
 -- A read or call of a call result can take evidence for that inner call
 -- from its parent even when the parent's own parameters are known.
 local function projection(expr: syntax.Expr): boolean
   case expr.kind
-  when call(callee) then return rooted(callee)
-  when named_call(callee) then return rooted(callee)
+  when call(callee) then return rooted(callee) or method_of_call(callee)
+  when named_call(callee) then return rooted(callee) or method_of_call(callee)
   when member(base) then return rooted(base)
   when index(base) then return rooted(base)
+  when method_ref(receiver) then return rooted(receiver)
   when group(inner) then return projection(inner)
   else return false
   end

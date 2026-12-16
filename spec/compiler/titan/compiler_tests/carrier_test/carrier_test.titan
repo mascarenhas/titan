@@ -80,6 +80,14 @@ end
 
 -- Deferred, consumed and defaulted generic arguments lower, verify and
 -- physically erase without an inference parameter in any occurrence.
+function test_rigid_to_rigid_casts(_: test.Context)
+  const actual = verify([[interface Show function render():string end
+function cast<|T:Show, U:Show|>(item:U):T return item as T end
+function test<|T:Show, U:Show|>(item:U):boolean return item is T end
+function arrays(items:{integer}?):{value}? return items end]])
+  test.assert(actual.ir.functions[1].symbol.erased.results[1]:display() == "app.Show")
+end
+
 function test_generic_occurrence_lowering(_: test.Context)
   verify([[record Pair<|T|> first:T second:T end
 record Plain item:integer end

@@ -97,20 +97,21 @@ end
 -- destination on the semantic graph (notably `return v as T`).
 local function Frame:cast_input(expr: Expression, target: types.Type): Expression?
   if expr.ty:same(target) then return expr end
+  local input = expr
   case expr.ty
   when parameter() then
     const bound? = self.state:constraint(expr.ty)
-    if bound then return apply_plan(expr, bound, types.Adjustment.view(bound)) end
-    return Expression(value_type, expr.span, ExpressionKind.convert(expr, types.Conversion.wrap(value_type)))
+    if bound then input = apply_plan(expr, bound, types.Adjustment.view(bound))
+    else input = Expression(value_type, expr.span, ExpressionKind.convert(expr, types.Conversion.wrap(value_type))) end
   end
   case target
   when parameter() then
     const bound? = self.state:constraint(target)
-    if not bound or bound:same(expr.ty) then
-      return self.state:adjust(expr, value_type, "written cast")
+    if not bound or bound:same(input.ty) then
+      return self.state:adjust(input, value_type, "written cast")
     end
   end
-  return expr
+  return input
 end
 
 local function Frame:cast(span: source.Span, written: syntax.Expr, annotation: syntax.TypeSyntax,

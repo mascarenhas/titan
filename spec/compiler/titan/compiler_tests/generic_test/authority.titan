@@ -95,6 +95,25 @@ function bad() produce<|nil|>() end]], "flexible return cannot have type nil")
   const accepted = program([[record Slots<|T|> rows: {T} index:{string:T} end
 function get(slots:Slots<|integer?|>):integer return slots.index["x"] or slots.rows[1] end]])
   expect(returned(find_fn(accepted, "get")).ty, "integer")
+  -- A written application forms the owner's methods too; a nested owner
+  -- forms when a projection reaches it.
+  rejects([[record Box<|T|> end
+function Box:table():{T:integer} return {} end
+function use(b:Box<|integer?|>) end]], "type of map key cannot be option type")
+  const table = [[record Table<|K|> data:{K:integer} end
+]]
+  rejects(table .. [[function make<|T|>():Table<|T|> return { data = {} } end
+function use() const t = make<|integer?|>() const d = t.data end]],
+          "cannot form applied type 'test.Table<|integer?|>': type of map key cannot be option type")
+  rejects(table .. [[record Wrap<|U|> t:Table<|U|> end
+function use(w:Wrap<|integer?|>) const d = w.t.data end]],
+          "cannot form applied type 'test.Table<|integer?|>': type of map key cannot be option type")
+  program([[record Box<|T|> end
+function Box:table():{T:integer} return {} end
+function make<|T|>():Box<|T|> return Box<|T|>() end
+function use() local made = make<|integer?|>() end
+record List<|T|> item:T next:List<|T|>? end
+function walk(list:List<|integer?|>):List<|integer?|>? return list.next end]])
 end
 
 function test_public_snapshot_constraints(_: test.Context)

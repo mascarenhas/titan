@@ -121,12 +121,15 @@ local function State:assignment(from: types.Type, to: types.Type, span: source.S
   if a ~= from or b ~= to then
     const inner? = self:assignment(a, b, span, publish)
     if not inner then return nil end
-    -- Absence composes with scalar steps, never with gradual consistency
-    -- between distinct containers.
+    -- Wrapping or forcing an Option composes with scalar steps, never with
+    -- gradual consistency between distinct containers. Option to Option
+    -- keeps the structural view under a nil-preserving boundary.
     case inner when view() then
-      case a
-      when array() then if not self:widening(a, b) then return nil end
-      when map() then return nil
+      if (a ~= from) ~= (b ~= to) then
+        case a
+        when array() then if not self:widening(a, b) then return nil end
+        when map() then return nil
+        end
       end
     end
     const absent = b ~= to and types.Absence.keep_nil() or types.Absence.require_present()

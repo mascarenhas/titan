@@ -186,6 +186,13 @@ function use(mapper:IntegerMapper):string return apply<|IntegerMapper|>(mapper) 
   test.assert(#module.witnesses == 1 and module.witnesses[1].methods[1].direct)
 end
 
+function test_rigid_to_rigid_casts(_: test.Context)
+  -- Both rigid parameters cross their shared Interface carrier.
+  program([[interface Show function render():string end
+function cast<|T:Show, U:Show|>(item:U):T return item as T end
+function test<|T:Show, U:Show|>(item:U):boolean return item is T end]])
+end
+
 function test_rigid_operations(_: test.Context)
   const module = program([[function transport<|T|>(item:T, dynamic:value, items:{T}, values:{string:T}):
     ({T}, T?, value, T, T, T, boolean, integer)
