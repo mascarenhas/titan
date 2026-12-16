@@ -1,0 +1,370 @@
+-- The scannerless grammar exposes token boundaries as syntax spans or as the
+-- position of the next required token. Exercise the actual parser, not a
+-- separate tokenization grammar in the test runner.
+local test = import "test"
+local parser = import "titan-compiler.parser"
+local source = import "titan-compiler.source"
+local syntax = import "titan-compiler.syntax"
+
+local function file(text: string): source.SourceFile
+  return source.SourceFile("case.titan", "/src/case.titan", text, 1)
+end
+
+local function positions(text: string, lines: const {integer}, columns: const {integer})
+  const input = file(text)
+  for i = 1, #text do
+    const line, column = input:line_column(i)
+    test.assert(line == lines[i] and column == columns[i], "incorrect location at byte " .. i)
+  end
+end
+
+function test_line_numbers(_: test.Context)
+  positions("a\nbbbbbb\n\ncde\nfghhh", {1,1,2,2,2,2,2,2,2,3,4,4,4,4,5,5,5,5,5}, {1,2,1,2,3,4,5,6,7,1,1,2,3,4,1,2,3,4,5})
+end
+
+function test_single_line(_: test.Context)
+  positions("abc", {1,1,1}, {1,2,3})
+end
+
+local function parse(text: string): syntax.FileSyntax
+  const tree?, problem? = parser.parse(file(text))
+  if problem then raise problem:format() end
+  return tree
+end
+
+local function expression(text: string): syntax.Expr
+  const tree = parse("x=" .. text)
+  test.assert(#tree.declarations == 1)
+  case tree.declarations[1].kind
+  when variable(_, _, expr) then
+    test.assert(expr.span:text() == text, "wrong extent for " .. text)
+    return expr
+  else raise "expected an expression" end
+end
+
+local function literal(text: string): syntax.Literal
+  case expression(text).kind
+  when literal(item) then return item
+  else raise "expected literal: " .. text end
+end
+
+local function integer_literal(text: string, value: integer)
+  case literal(text)
+  when integer(n, spelling) then test.assert(n == value and spelling == text)
+  else raise "not an integer: " .. text end
+end
+
+local function real_literal(text: string, value: float)
+  case literal(text)
+  when float(n, spelling) then test.assert(n == value and spelling == text)
+  else raise "not a float: " .. text end
+end
+
+local function string_literal(text: string, decoded: string)
+  case literal(text)
+  when string(bytes) then test.assert(bytes == decoded, "wrong string bytes: " .. text)
+  else raise "not a string: " .. text end
+end
+
+local function reject(text: string, label: string, column: integer, line: integer?)
+  const tree?, problem? = parser.parse(file(text))
+  if tree then raise "unexpected acceptance: " .. text end
+  const row, col = problem.span:line_column()
+  test.assert(problem.label == label and row == (line or 1) and col == column, problem:format())
+end
+
+local function names(words: const {string})
+  for i = 1, #words do
+    case expression(words[i]).kind
+    when name(id) then test.assert(id.text == words[i] and id.span:text() == words[i])
+    else raise "not an identifier: " .. words[i] end
+  end
+end
+
+function test_contextual_primitives(_: test.Context)
+  names({"boolean", "integer", "float", "string", "value"})
+end
+
+local function operator(token: string)
+  case expression("x" .. token .. "y").kind
+  when binary(left, _, right, op) then
+    test.assert(left.span:text() == "x" and op:text() == token and right.span:text() == "y")
+  else raise "not an infix operator: " .. token end
+end
+
+function test_generic_delimiters(_: test.Context)
+  const tree = parse("type Q = Box<|Box<|T|>|>")
+  case tree.declarations[1].kind
+  when alias(_, ty) then
+    case ty.kind
+    when applied(outer, args) then
+      test.assert(outer.span:text() == "Box" and args.span:text() == "<|Box<|T|>|>")
+      case args.items[1].kind
+      when applied(inner, nested) then
+        test.assert(inner.span:text() == "Box" and nested.span:text() == "<|T|>" and nested.items[1].span:text() == "T")
+      else raise "missing nested application" end
+    else raise "missing outer application" end
+  else raise "missing alias" end
+  const tokens = {"<", "<<", "<=", ">", ">>", ">=", "|"}
+  for i = 1, #tokens do operator(tokens[i]) end
+end
+
+function test_named_labels(_: test.Context)
+  const labels = {"label", "repeat", "when", "interface"}
+  case expression("f{label=1,repeat=2,when=3,interface=4}").kind
+  when named_call(_, args) then
+    test.assert(#args == #labels)
+    for i = 1, #labels do test.assert(args[i].name.text == labels[i]) end
+  else raise "missing named arguments" end
+end
+
+function test_c_names(_: test.Context)
+  const labels = {"field", "repeat", "type", "when", "interface"}
+  for i = 1, #labels do
+    case expression("ffi." .. labels[i]).kind
+    when member(base, name) then test.assert(base.span:text() == "ffi" and name.text == labels[i])
+    else raise "missing C member" end
+  end
+end
+
+local function reserved(words: const {string})
+  for i = 1, #words do reject("function f(" .. words[i] .. ":integer) end", "RParPList", 12) end
+end
+
+function test_reserved_words(_: test.Context)
+  reserved({"and", "is", "const", "owned", "union", "case", "when", "interface"})
+end
+
+function test_compound_keywords(_: test.Context)
+  reserved({"if", "else", "elseif"})
+  case parse("do if a then elseif b then else end end").initializer.statements[1].kind
+  when branch(arms, otherwise) then
+    test.assert(#arms == 2 and arms[2].condition.span:text() == "b" and otherwise ~= nil)
+  else raise "elseif split into two tokens" end
+end
+
+function test_keyword_captures(_: test.Context)
+  reserved({"nil", "true", "false", "return", "defer", "owned"})
+  const block = parse("do defer close() return nil,true,false end").initializer
+  test.assert(#block.statements == 2)
+  case block.statements[1].kind when deferred(body) then test.assert(#body.statements == 1)
+  else raise "defer changed statement order" end
+  case block.statements[2].kind
+  when return_values(values) then
+    test.assert(#values == 3 and values[1].span:text() == "nil" and values[2].span:text() == "true" and values[3].span:text() == "false")
+  else raise "return introduced a spurious capture" end
+end
+
+function test_identifiers(_: test.Context)
+  names({"hello", "_", "_test_17"})
+end
+
+function test_identifier_boundaries(_: test.Context)
+  names({"return17", "deferred", "andy", "island", "_end", "unionized", "casefold", "whenever", "interfaces", "interfaced", "constant"})
+end
+
+function test_adjacent_symbols(_: test.Context)
+  reject("x=a+++b", "OpExp", 5)
+  reject("x=a.", "NameDotExpSuf", 5)
+  const block = parse("do local x?=y end").initializer
+  case block.statements[1].kind when bind(_, bindings) then test.assert(bindings[1].preserve_option)
+  else raise "missing option marker" end
+  reject("x=a::", "NameColonExpSuf", 5)
+  operator("..")
+  case expression("...").kind when dots() then else raise "split dots" end
+  reject("x=a<==b", "OpExp", 6)
+  test.assert(parse("x=a---").comments[1].span:text() == "---")
+  reject("x=a///b", "OpExp", 6)
+  operator("~=")
+  reject("x=a~~=b", "ExpSimpleExp", 5)
+  reject("x=a->-b", "OpExp", 5)
+  test.assert(parse("x=a-->").comments[1].span:text() == "-->")
+end
+
+function test_comparisons_and_shifts(_: test.Context)
+  case expression("Outer<Inner<T>>n").kind
+  when binary(left, op, right) then
+    test.assert(left.span:text() == "Outer<Inner" and right.span:text() == "T>>n")
+    case op when lt() then else raise "angle bracket consumed as generic opener" end
+    case right.kind when binary(_, shift) then
+      case shift when shr() then else raise "right shift split into comparisons" end
+    else raise "missing shift" end
+  else raise "missing comparison" end
+  const tokens = {">", ">=", ">>", "<", "<=", "<<"}
+  for i = 1, #tokens do operator(tokens[i]) end
+end
+
+function test_integers(_: test.Context)
+  integer_literal("0", 0)
+  integer_literal("17", 17)
+  integer_literal("0x1abcdef", 0x1abcdef)
+  integer_literal("0x1ABCDEF", 0x1abcdef)
+end
+
+function test_floats(_: test.Context)
+  real_literal("0.0", 0.0)
+  real_literal("0.", 0.0)
+  real_literal(".0", 0.0)
+  real_literal("1.0e+1", 10.0)
+  real_literal("1.0e-1", 0.1)
+  real_literal("1e10", 1e10)
+  real_literal("1E10", 1e10)
+  real_literal("0x1ap2", 104.0)
+end
+
+function test_numeric_dots(_: test.Context)
+  real_literal(".1", 0.1)
+  case expression("a..2").kind
+  when binary(_, op, right) then
+    case op when concat() then test.assert(right.span:text() == "2") else raise "not concatenation" end
+  else raise "split concatenation" end
+  case expression("...3").kind when spread(item) then test.assert(item.span:text() == "3")
+  else raise "spread consumed part of the numeral" end
+  real_literal("4.", 4.0)
+end
+
+function test_malformed_numerals(_: test.Context)
+  const invalid = {"1abcdef", "1.2.3.4", "1e", "1e2e3", "1p5", ".1.", "4.."}
+  for i = 1, #invalid do reject("x=" .. invalid[i], "MalformedNumber", 3) end
+  reject("local x = 1337require", "MalformedNumber", 11)
+  reject("local x = 1337collectgarbage", "MalformedNumber", 11)
+end
+
+function test_short_strings(_: test.Context)
+  string_literal('""', "")
+  string_literal('"asdf"', "asdf")
+end
+
+function test_string_whitespace(_: test.Context)
+  string_literal('" asdf  "', " asdf  ")
+end
+
+function test_quoted_strings(_: test.Context)
+  string_literal([["O'Neil"]], "O'Neil")
+  string_literal([['aa"bb"cc']], 'aa"bb"cc')
+end
+
+function test_simple_escapes(_: test.Context)
+  string_literal([["\a\b\f\n\r\t\v\\\'\""]], "\a\b\f\n\r\t\v\\'\"")
+end
+
+local const breaks = {"\n", "\r", "\n\r", "\r\n"}
+
+function test_escaped_newlines(_: test.Context)
+  for i = 1, #breaks do string_literal('"A\\' .. breaks[i] .. 'B"', "A\nB") end
+end
+
+function test_decimal_escapes(_: test.Context)
+  string_literal([["A\9B"]], "A\tB")
+  string_literal([["A\10B"]], "A\nB")
+  string_literal([["A\100B"]], "AdB")
+  string_literal([["A\1000B"]], "Ad0B")
+end
+
+function test_hex_escapes(_: test.Context)
+  string_literal([["A\x09B"]], "A\tB")
+  string_literal([["A\x0AB"]], "A\nB")
+  string_literal([["A\x64B"]], "AdB")
+end
+
+function test_unicode_escapes(_: test.Context)
+  string_literal([["A\u{9}B"]], "A\tB")
+  string_literal([["A\u{A}B"]], "A\nB")
+  string_literal([["A\u{64}B"]], "AdB")
+  string_literal([["\u{10FFFF}"]], "\244\143\191\191")
+end
+
+function test_bad_escape(_: test.Context)
+  reject([[x="\o"]], "InvalidEscape", 5)
+end
+
+function test_decimal_overflow(_: test.Context)
+  reject([[x="\555"]], "MalformedEscape_decimal", 6)
+end
+
+function test_decimal_width(_: test.Context)
+  string_literal([["\12340"]], "{40")
+end
+
+function test_bad_hexadecimal(_: test.Context)
+  reject([[x="\x"]], "MalformedEscape_x", 6)
+  reject([[x="\xa"]], "MalformedEscape_x", 6)
+  reject([[x="\xag"]], "MalformedEscape_x", 6)
+end
+
+function test_bad_unicode(_: test.Context)
+  const invalid = {[["\u"]], [["\u{"]], [["\u{}"]], [["\u{ab1"]], [["\u{ag}"]], [["\u{110000}"]]}
+  for i = 1, #invalid do reject("x=" .. invalid[i], "MalformedEscape_u", 6) end
+end
+
+function test_unclosed_strings(_: test.Context)
+  reject("x=\"'", "UnclosedShortString", 4)
+  reject('x="A', "UnclosedShortString", 4)
+  reject('x="A\n', "UnclosedShortString", 1, 2)
+  reject('x="A\r', "UnclosedShortString", 6)
+  reject('x="A\\\n\nB', "UnclosedShortString", 1, 3)
+  reject('x="A\\\r\rB', "UnclosedShortString", 8)
+  reject('x="\\"', "UnclosedShortString", 4)
+  reject("x=[[]", "UnclosedLongString", 5)
+  reject("x=[[]=]", "UnclosedLongString", 5)
+end
+
+function test_long_strings(_: test.Context)
+  string_literal("[[abc\\o\\x\"'def]]", "abc\\o\\x\"'def")
+  string_literal("[[ ]===] ]]", " ]===] ")
+end
+
+function test_overlapping_close(_: test.Context)
+  string_literal("[==[ Hi ]]]]=]==]", " Hi ]]]]=")
+end
+
+function test_bracket_boundaries(_: test.Context)
+  string_literal("[[[a]]", "[a")
+  reject("x=a[[[a]]]", "fail", 10)
+  case expression("a[  [[a]]]").kind
+  when index(_, key) then test.assert(key.span:text() == "[[a]]")
+  else raise "long string was not an index" end
+end
+
+function test_long_leading_newline(_: test.Context)
+  for i = 1, #breaks do string_literal("[[" .. breaks[i] .. "hello]]", "hello") end
+  string_literal("[[\n\nhello]]", "\nhello")
+  string_literal("[[\r\rhello]]", "\rhello")
+end
+
+function test_short_comments(_: test.Context)
+  const tree = parse("do if true then--then\nelse end end")
+  test.assert(#tree.comments == 1 and tree.comments[1].span:text() == "--then\n" and not tree.comments[1].is_long)
+  case tree.initializer.statements[1].kind when branch(_, otherwise) then test.assert(otherwise ~= nil)
+  else raise "else was commented out" end
+end
+
+function test_comment_at_eof(_: test.Context)
+  const tree = parse("--aaaa")
+  test.assert(#tree.declarations == 0 and #tree.comments == 1 and tree.comments[1].span:text() == "--aaaa")
+end
+
+function test_long_comments(_: test.Context)
+  const branch = parse("do if true then--[[a\n\n\n]]else end end")
+  test.assert(branch.comments[1].is_long and branch.comments[1].span:text() == "--[[a\n\n\n]]")
+  case branch.initializer.statements[1].kind when branch(_, otherwise) then test.assert(otherwise ~= nil)
+  else raise "long comment consumed else" end
+  const discarded = parse("--[[\nreturn 1\n--]]")
+  test.assert(#discarded.declarations == 0 and #discarded.comments == 1 and discarded.comments[1].is_long)
+  const live = parse("do ---[[\nreturn 1\n--]]\nend")
+  test.assert(#live.comments == 2 and not live.comments[1].is_long and not live.comments[2].is_long)
+  case live.initializer.statements[1].kind when return_values(values) then test.assert(values[1].span:text() == "1")
+  else raise "triple dash opened a long comment" end
+end
+
+function test_program_tokens(_: test.Context)
+  const decl = parse("local x: float = 10.0").declarations[1]
+  case decl.kind
+  when variable(_, binding, value) then
+    test.assert(decl.is_local and binding.name.text == "x" and binding.annotation.span:text() == "float")
+    case value.kind when literal(item) then
+      case item when float(n, spelling) then test.assert(n == 10.0 and spelling == "10.0")
+      else raise "lost float tag" end
+    else raise "lost initializer" end
+  else raise "lost declaration" end
+end
