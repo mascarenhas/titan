@@ -510,15 +510,37 @@ static void same_image_provider(const char *directory) {
     CHECK(lua_tointeger(L, -2) == 42 && lua_touserdata(L, -1) == comb_syms);
     lua_pop(L, 2);
     CHECK(lua_gettop(L) == 0);
-    /* Closed launcher catalog blocks same-image lookup. */
-    lua_State *C = luaL_newstate();
-    static const TitanLinkedModules empty = {linked, linked};
-    lua_pushconstlightuserdata(C, &empty);
-    lua_setfield(C, LUA_REGISTRYINDEX, TITAN_LINKED_MODULES_KEY);
-    lua_pushcfunction(C, comb_ord);
-    CHECK(lua_pcall(C, 0, 2, 0) == LUA_ERRRUN);
-    CHECK(strstr(lua_tostring(C, -1), "not supplied by the application") != NULL);
-    lua_close(C);
+    /* Under a launcher catalog (including abi3_entry.c's heap-userdata wrapper
+    ** pointing at static launcher entries):
+    ** - Main-executable callers (&edge), NULL caller_addr, and unidentifiable
+    **   heap {NULL, NULL} catalogs remain strictly closed even with searcher.
+    ** - Distinct dynamic plugin DSOs resolve their own co-linked modules. */
+    {
+      lua_State *C = luaL_newstate();
+      luaL_openlibs(C);
+      titan_install_searcher(C);
+      TitanLinkedModules *heap_cat = lua_newuserdatauv(C, sizeof(*heap_cat), 0);
+      heap_cat->begin = linked;
+      heap_cat->end = linked;
+      lua_setfield(C, LUA_REGISTRYINDEX, "test.heap.catalog.keep");
+      lua_pushlightuserdata(C, heap_cat);
+      lua_setfield(C, LUA_REGISTRYINDEX, TITAN_LINKED_MODULES_KEY);
+      CHECK(snprintf(pathbuf, sizeof(pathbuf), "%s/real-path", directory) < (int)sizeof(pathbuf));
+      lua_pushstring(C, pathbuf);
+      lua_setfield(C, LUA_REGISTRYINDEX, TITAN_PATH_KEY);
+      /* Main executable static edge stays strictly closed despite searcher + real-path. */
+      reject(C, &edge, "not supplied by the application");
+      /* Stack-copied edge (non-mapped caller_addr) also stays strictly closed. */
+      TitanRuntimeImport stack_edge = edge;
+      reject(C, &stack_edge, "not supplied by the application");
+      /* Distinct co-linked plugin DSO succeeds under launcher catalog. */
+      lua_pushcfunction(C, comb_ord);
+      CHECK(lua_pcall(C, 0, 2, 0) == LUA_OK);
+      CHECK(lua_tointeger(C, -2) == 42 && lua_touserdata(C, -1) == comb_syms);
+      lua_pop(C, 2);
+      CHECK(lua_gettop(C) == 0);
+      lua_close(C);
+    }
     /* Long >256B abi_symbol exercises luaL_Buffer path and keeps Lua stack balanced. */
     lua_pushcfunction(L, comb_long);
     CHECK(lua_pcall(L, 0, 0, 0) == LUA_ERRRUN);
@@ -576,7 +598,12 @@ static void same_image_provider(const char *directory) {
     lua_close(L);
   }
 
-  /* 5. RTLD_GLOBAL sibling DSO (external_only.so) MUST NOT satisfy same-image lookup. */
+  /* 5. RTLD_GLOBAL sibling DSO (external_only.so) MUST NOT satisfy same-image lookup,
+  **    AND under a launcher catalog:
+  **    - refuses without TITAN_SEARCHER_KEY,
+  **    - refuses when catalog owner is unidentifiable heap {NULL, NULL},
+  **    - resolves real-path/fixture/views.so when TITAN_SEARCHER_KEY is active (L343),
+  **    - reports searcher miss on empty-path. */
   CHECK(snprintf(pathbuf, sizeof(pathbuf), "%s/external_only.so", directory) < (int)sizeof(pathbuf));
   ext_h = dlopen(pathbuf, RTLD_NOW | RTLD_LOCAL);
   CHECK(ext_h != NULL);
@@ -586,6 +613,54 @@ static void same_image_provider(const char *directory) {
     lua_pushcfunction(L, ext_ord);
     CHECK(lua_pcall(L, 0, 2, 0) == LUA_ERRRUN);
     CHECK(strstr(lua_tostring(L, -1), "not supplied by the application") != NULL);
+    lua_close(L);
+  }
+  {
+    /* Distinct plugin DSO under launcher catalog WITHOUT searcher refuses. */
+    lua_State *L = luaL_newstate();
+    TitanLinkedModules *heap_cat = lua_newuserdatauv(L, sizeof(*heap_cat), 0);
+    heap_cat->begin = linked;
+    heap_cat->end = linked;
+    lua_setfield(L, LUA_REGISTRYINDEX, "test.heap.catalog.keep");
+    lua_pushlightuserdata(L, heap_cat);
+    lua_setfield(L, LUA_REGISTRYINDEX, TITAN_LINKED_MODULES_KEY);
+    CHECK(snprintf(pathbuf, sizeof(pathbuf), "%s/real-path", directory) < (int)sizeof(pathbuf));
+    lua_pushstring(L, pathbuf);
+    lua_setfield(L, LUA_REGISTRYINDEX, TITAN_PATH_KEY);
+    lua_pushcfunction(L, ext_ord);
+    CHECK(lua_pcall(L, 0, 2, 0) == LUA_ERRRUN);
+    CHECK(strstr(lua_tostring(L, -1), "not supplied by the application") != NULL);
+    lua_pop(L, 1);
+    /* Unidentifiable heap {NULL, NULL} catalog stays fail-closed even WITH searcher. */
+    luaL_openlibs(L);
+    titan_install_searcher(L);
+    heap_cat->begin = NULL;
+    heap_cat->end = NULL;
+    lua_pushcfunction(L, ext_ord);
+    CHECK(lua_pcall(L, 0, 2, 0) == LUA_ERRRUN);
+    CHECK(strstr(lua_tostring(L, -1), "not supplied by the application") != NULL);
+    lua_pop(L, 1);
+    /* Valid launcher catalog + TITAN_SEARCHER_KEY + empty-path reports searcher miss. */
+    heap_cat->begin = linked;
+    heap_cat->end = linked;
+    CHECK(snprintf(pathbuf, sizeof(pathbuf), "%s/empty-path", directory) < (int)sizeof(pathbuf));
+    lua_pushstring(L, pathbuf);
+    lua_setfield(L, LUA_REGISTRYINDEX, TITAN_PATH_KEY);
+    lua_pushcfunction(L, ext_ord);
+    CHECK(lua_pcall(L, 0, 2, 0) == LUA_ERRRUN);
+    CHECK(strstr(lua_tostring(L, -1), "cannot load Titan module 'fixture.views':") != NULL);
+    lua_pop(L, 1);
+    /* Valid launcher catalog + TITAN_SEARCHER_KEY + real-path resolves fixture/views.so (L343). */
+    CHECK(snprintf(pathbuf, sizeof(pathbuf), "%s/real-path", directory) < (int)sizeof(pathbuf));
+    lua_pushstring(L, pathbuf);
+    lua_setfield(L, LUA_REGISTRYINDEX, TITAN_PATH_KEY);
+    lua_pushcfunction(L, ext_ord);
+    CHECK(lua_pcall(L, 0, 2, 0) == LUA_OK);
+    CHECK(lua_tointeger(L, -2) == 42 && lua_touserdata(L, -1) != NULL &&
+          lua_touserdata(L, -1) != comb_syms && lua_touserdata(L, -1) != fix_syms &&
+          lua_touserdata(L, -1) != titan_cast_func(void *, fixture_views_symbols));
+    lua_pop(L, 2);
+    CHECK(lua_gettop(L) == 0);
     lua_close(L);
   }
 

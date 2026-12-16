@@ -1569,9 +1569,10 @@ void *loadlib(lua_State *L, const char *file) {
 ** registry is the only common owner before any Titan module initializes.
 ** This uses one of the slots reserved by the preceding canonical lookup. */
 static TitanModuleProvider titan_path_find_linked_module(lua_State *L,
-    const char *module, int *has_catalog) {
+    const char *module, int *has_catalog, const void **catalog_owner) {
     TitanModuleProvider result = { NULL, NULL };
     const TitanLinkedModules *linked = NULL;
+    *catalog_owner = NULL;
     lua_pushliteral(L, TITAN_LINKED_MODULES_KEY);
     if (lua_rawget(L, LUA_REGISTRYINDEX) == LUA_TLIGHTUSERDATA)
         linked = (const TitanLinkedModules *)lua_touserdata(L, -1);
@@ -1580,6 +1581,9 @@ static TitanModuleProvider titan_path_find_linked_module(lua_State *L,
     if (linked != NULL) {
         const TitanLinkedModule *begin = linked->begin;
         const TitanLinkedModule *end = linked->end;
+        /* abi3_entry.c heap-allocates TitanLinkedModules in a Lua userdata;
+        ** entries (`begin`) live in the launcher executable's immutable image. */
+        *catalog_owner = begin != NULL ? (const void *)begin : (const void *)linked;
         while (begin < end) {
             const TitanLinkedModule *entry = begin + (end - begin) / 2;
             int order = strcmp(module, entry->name);
@@ -1685,6 +1689,51 @@ static TitanModuleSymbols titan_path_same_image_symbols(lua_State *L,
     lua_settop(L, top);
     return result;
 }
+
+/* Return 1 only when caller_addr lives in a mapped dynamic DSO image distinct
+** from both the launcher catalog owner and the main executable. Returns 0
+** (keeping the catalog strictly closed) for NULL, stack/heap, main-executable,
+** or unidentifiable catalog owners. */
+static int titan_path_is_external_dso(const void *catalog_owner,
+    const void *caller_addr) {
+    if (caller_addr == NULL || catalog_owner == NULL) return 0;
+#if defined(_WIN32)
+    {
+        HMODULE caller_mod = NULL;
+        HMODULE exe_mod = GetModuleHandleA(NULL);
+        HMODULE cat_mod = NULL;
+        if (!GetModuleHandleExA(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                (LPCSTR)caller_addr, &caller_mod) ||
+            caller_mod == NULL || caller_mod == exe_mod)
+            return 0;
+        if (!GetModuleHandleExA(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                (LPCSTR)catalog_owner, &cat_mod) ||
+            cat_mod == NULL)
+            return 0;
+        return caller_mod != cat_mod;
+    }
+#else
+    {
+        Dl_info caller_info;
+        Dl_info cat_info;
+        if (dladdr(caller_addr, &caller_info) == 0 ||
+            caller_info.dli_fname == NULL || caller_info.dli_fname[0] == '\0' ||
+            caller_info.dli_fbase == NULL)
+            return 0;
+#if defined(__APPLE__)
+        if (caller_info.dli_fbase == (const void *)_dyld_get_image_header(0))
+            return 0;
+#endif
+        if (dladdr(catalog_owner, &cat_info) == 0 || cat_info.dli_fbase == NULL)
+            return 0;
+        return caller_info.dli_fbase != cat_info.dli_fbase;
+    }
+#endif
+}
 #endif
 
 static TitanModuleProvider titan_module_provider_resolve(lua_State *L,
@@ -1692,10 +1741,12 @@ static TitanModuleProvider titan_module_provider_resolve(lua_State *L,
     const void *caller_addr) {
     TitanModuleProvider provider = { NULL, NULL };
     int has_catalog;
+    const void *catalog_owner = NULL;
     size_t length = strlen(module);
 #if !defined(TITAN_BUILD_ABI3) || defined(TITAN_TARGET_BROWSER)
     (void)abi_symbol;
     (void)caller_addr;
+    (void)catalog_owner;
 #endif
     if (titan_path_push_canonical_module(L, module, length)) {
         const TitanModuleData *data;
@@ -1716,16 +1767,17 @@ static TitanModuleProvider titan_module_provider_resolve(lua_State *L,
         luaL_error(L, "Titan canonical module '%s' is unavailable", module);
     provider.symbols = titan_path_find_preload(L, module, length, NULL, NULL);
     if (provider.symbols != NULL) return provider;
-    provider = titan_path_find_linked_module(L, module, &has_catalog);
+    provider = titan_path_find_linked_module(L, module, &has_catalog, &catalog_owner);
     if (provider.symbols != NULL || provider.handle != NULL) return provider;
     if (*file == '\0') {
 #if defined(TITAN_BUILD_ABI3) && !defined(TITAN_TARGET_BROWSER)
-        /* Plain Lua has no launcher catalog. First check whether the caller's
-        ** own dynamic image co-links this module (ignoring disk files and
-        ** sibling DSOs, and working even under raw package.loadlib). Otherwise
-        ** elect the same file as the installed searcher without calling its
-        ** opener so the importing edge verifies the provider before init. */
-        if (!has_catalog) {
+        /* Plain Lua has no launcher catalog; a dynamically loaded runtime
+        ** plugin DSO outside the launcher catalog's image (e.g. via require()
+        ** inside a --static executable) also falls through after canonical,
+        ** preload, and catalog misses to check its own co-linked image and
+        ** the installed Titan searcher, while the launcher image's own
+        ** catalog remains strictly closed. */
+        if (!has_catalog || titan_path_is_external_dso(catalog_owner, caller_addr)) {
             provider.symbols = titan_path_same_image_symbols(L, abi_symbol, caller_addr);
             if (provider.symbols != NULL) return provider;
             {

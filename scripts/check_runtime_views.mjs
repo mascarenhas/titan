@@ -58,6 +58,10 @@ for (const target of ['native', 'browser']) {
     const fakeDir = join(directory, 'fake-path', 'fixture');
     mkdirSync(fakeDir, {recursive: true});
     writeFileSync(join(fakeDir, 'views.so'), 'not-a-valid-elf-dso');
+    const realDir = join(directory, 'real-path', 'fixture');
+    mkdirSync(realDir, {recursive: true});
+    writeFileSync(join(realDir, 'views.so'), readFileSync(dso));
+    mkdirSync(join(directory, 'empty-path'), {recursive: true});
     const support = compile('support', 'titan-runtime/ltitanlib.c');
     run(CC, [client, support, archive, ...libs, '-o', program]);
     run(program, [directory]);
