@@ -1,7 +1,6 @@
 --- Top consumer module for all multi-module function, variable, dense-array,
 -- record, and local-member visibility tests migrated from spec/coder/coder_spec.lua.
 local base = import "compiler_tests.execution.cross_base"
-local mid = import "compiler_tests.execution.cross_mid"
 
 function call_base_fn(): integer
   return base.answer()
@@ -35,31 +34,12 @@ function move_returned_point(): (float, float)
   return p.x, p.y
 end
 
-function move_transitive_point(): (float, float)
-  const p = mid.make_point(2.0, 3.0)
-  p:move(2.0, 3.0)
-  return p.x, p.y
-end
-
-function transitive_value_roundtrip(): (float, float)
-  local p = mid.make_point(2.0, 3.0)
-  const v: value = p
-  p = v
-  return p.x, p.y
-end
-
 function make_literal_point(x: float, y: float): base.Point
   return {x = x, y = y}
 end
 
 function read_px(p: base.Point): float
   return p.x
-end
-
-function replace_transitive_point(): (float, float)
-  local p = mid.make_point(2.0, 3.0)
-  p = {x = 4.0, y = 6.0}
-  return p.x, p.y
 end
 
 function use_public_surface_with_local_members(): integer

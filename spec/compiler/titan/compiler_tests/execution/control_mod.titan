@@ -96,7 +96,6 @@ function testset_not(t: {integer}, i: integer, v: integer): integer
 end
 
 function testset_and(t: {integer}, i: integer, v: integer): integer
-  -- titan-lint: allow(always-truthy-operand): tests integer element alongside non-nil integer
   if t[i] and v then
     return t[i]
   else
@@ -106,7 +105,6 @@ function testset_and(t: {integer}, i: integer, v: integer): integer
 end
 
 function testset_or(t: {integer}, i: integer, v: integer): integer
-  -- titan-lint: allow(identical-operands): exercises repeated nil-element check in 'or'
   if not t[i] or not t[i] then
     t[i] = v
   end
@@ -180,6 +178,7 @@ function value_or_and(v: value, a: boolean, b: boolean): value
 end
 
 function ternary_value(cond: boolean, a: boolean, fallback: value): value
+  -- titan-lint: allow(falsy-ternary-branch): tests Lua 'a and b or c' fallthrough semantics
   return cond and a or fallback
 end
 
@@ -191,13 +190,13 @@ function value_or_bool(v: value, fallback: boolean): value
   return v or fallback
 end
 
-function and_calls(flag: boolean): (boolean, integer)
+function and_calls(flag: boolean): (boolean?, integer)
   local calls = 0
   const bump = function(): boolean
     calls = calls + 1
     return true
   end
-  const result: boolean = flag and bump()
+  const result: boolean? = flag and bump()
   return result, calls
 end
 
@@ -218,7 +217,7 @@ function pick_three(a: integer?, b: integer?, c: integer?): integer?
 end
 
 local function make_payload(name: string): Payload?
-  return Payload.new(name)
+  return Payload(name)
 end
 
 local function churn_name(count: integer): string
@@ -242,17 +241,14 @@ function pick_payload(present: boolean, churn: integer): string
 end
 
 function int_and_to_bool(a: integer, b: integer): boolean
-  -- titan-lint: allow(always-truthy-operand): tests integer-to-boolean coercion of 'and'
   return a and b
 end
 
 function int_and_int(a: integer, b: integer): integer
-  -- titan-lint: allow(always-truthy-operand): tests integer 'and' value selection
   return a and b
 end
 
 function int_or_int(a: integer, b: integer): integer
-  -- titan-lint: allow(always-truthy-operand): tests integer 'or' value selection
   return a or b
 end
 

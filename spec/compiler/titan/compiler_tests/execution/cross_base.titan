@@ -38,7 +38,7 @@ function px(p: Point): float
 end
 
 record Box
-  local hidden: integer
+  local const hidden: integer
   shown: integer
 end
 
@@ -47,7 +47,7 @@ local function Box:secret(): integer
 end
 
 function make_box(hidden: integer, shown: integer): Box
-  return Box.new(hidden, shown)
+  return Box(hidden, shown)
 end
 
 function reveal_box(b: Box): integer

@@ -218,8 +218,14 @@ function test_abi_version_constants_in_sync(_: test.Context)
   when ok(bytes) then wire = bytes
   else raise "encode_public failed" end
   test.assert(strings.sub(wire, 1, 8) == "TTMD\1\2\3\0")
-  const kind: integer, fmt: integer, rev: integer = strings.unpack("<BBI2", wire, 5)
-  test.assert(kind == 1 and fmt == 2 and rev == 3)
+  const kind: integer, fmt: integer, rev: integer, _, dir_len: integer =
+      strings.unpack("<BBI2I4I4", wire, 5)
+  test.assert(kind == 1 and fmt == 2 and rev == 3 and dir_len > 0)
+  -- Verify protobuf Directory field #2 (series) directly in the TTMD wire header.
+  const dir_bytes = strings.sub(wire, 49, 48 + dir_len)
+  const expected_prefix = strings.char(10, #"mod_sync") .. "mod_sync" .. strings.char(18, 3) .. "0.7"
+  test.assert(strings.sub(dir_bytes, 1, #expected_prefix) == expected_prefix,
+              "TTMD Directory series field must encode '0.7'")
   case metadata.read_public(wire, "mod_sync", spec, metadata.reader(), Running())
   when ok(decoded) then test.assert(decoded.name == "mod_sync")
   else raise "read_public round-trip failed" end

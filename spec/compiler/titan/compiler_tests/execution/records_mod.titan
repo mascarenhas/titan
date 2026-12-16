@@ -27,7 +27,7 @@ function Point:move(dx: float, dy: float)
   self.x, self.y = self.x + dx, self.y + dy
 end
 
-g_point: Point = Point.new(0.0, 0.0)
+g_point: Point = Point(0.0, 0.0)
 pub_point: Point = {x = 2.0, y = 3.0}
 assign_point: Point = {x = 0.0, y = 0.0}
 
@@ -61,6 +61,7 @@ function point_mutate_xy(): (float, float)
 end
 
 function point_new_xy(): (float, float)
+  -- titan-lint: allow(prefer-record-call-shorthand): explicitly exercises Point.new(...)
   const r: Point = Point.new(2.0, 3.0)
   return r.x, r.y
 end
@@ -130,14 +131,14 @@ end
 function cast_point_to_empty(): float
   const p: Point = {x = 2.0, y = 0.0}
   const v: value = p
-  -- titan-lint: allow(unused-local): cast raises before return
+  -- titan-lint: allow(unused-local-binding): cast raises before return
   const r: EmptyRec = v
   return 0.0
 end
 
 function cast_int_to_empty(): float
   const v: value = 0
-  -- titan-lint: allow(unused-local): cast raises before return
+  -- titan-lint: allow(unused-local-binding): cast raises before return
   const r: EmptyRec = v
   return 0.0
 end
@@ -159,7 +160,7 @@ end
 
 function expect_record(v: value): Expected return v as Expected end
 function expect_interface(v: value): Reader return v as Reader end
-function make_actual(): Actual return Actual.new() end
+function make_actual(): Actual return Actual() end
 
 -- Verifies native nominal mismatch leaves Lua stack top untouched (L3149).
 function mismatch_stack_delta(v: value, want_interface: boolean): (boolean, integer)
@@ -191,21 +192,21 @@ function nested_y(r: NestedRec): string return r.y end
 function nested_zx(r: NestedRec): float return r.z.x end
 
 record Box
-  local hidden: integer
+  local const hidden: integer
   shown: integer
 end
 
 local function Box:secret(): integer return self.hidden end
 
 function Box.make(shown: integer): Box
-  return Box.new(shown * 10, shown)
+  return Box(shown * 10, shown)
 end
 
 local function Box.secret_ctor(seed: integer): Box
-  return Box.new(seed, seed + 1)
+  return Box(seed, seed + 1)
 end
 
-function make_box(): Box return Box.new(11, 31) end
+function make_box(): Box return Box(11, 31) end
 function reveal_box_method(b: Box): integer return b.hidden + b:secret() end
 function reveal_box_sum(b: Box): integer return b.hidden + b.shown end
 
@@ -227,7 +228,7 @@ record native_handle
 end
 
 function native_handle.make(n: integer): native_handle
-  return native_handle.new(n)
+  return native_handle(n)
 end
 
 function native_handle:bump(delta: integer): integer
@@ -251,5 +252,5 @@ function IPoint:get(): integer return self.x end
 
 function opt_receiver_mag(p: IPoint?): integer return p:mag() end
 function opt_receiver_get(p: IPoint?): integer return p:get() end
-function make_ipoint(a: integer, b: integer): IPoint return IPoint.new(a, b) end
+function make_ipoint(a: integer, b: integer): IPoint return IPoint(a, b) end
 function field_from_call(a: integer): integer return make_ipoint(a, a + 1).y end

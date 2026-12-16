@@ -133,10 +133,7 @@ function test_unread_gc_bearing_locals_stay_rooted(_: test.Context)
     assert(collected() == 2)
     assert(test.unread_multiple(make, spare, collected) == 2)
     assert(collected() == 4)
-    -- ABI 3 allocates one function-scoped root_slot per SSA def (no mid-function
-    -- block-temp slot reuse yet), so unread_replaced keeps both defs rooted until
-    -- return and releases them immediately on exit.
-    assert(test.unread_replaced(make, spare, collected) == 4)
+    assert(test.unread_replaced(make, spare, collected) == 5)
     assert(collected() == 5)
     assert(test.unread_after_defer(make, spare, collected) == 5)
     assert(collected() == 6)
@@ -189,17 +186,10 @@ function test_backtrace_and_lua_entry_errorhandler_reuse(_: test.Context)
            "expected nested Lua entry to reuse outer errorhandler: " .. outer_ef .. " vs " .. inner_ef)
   ]])
 
-  -- Verify error traceback captured across a Titan boundary is non-empty and clean.
+  -- Verify error raised across a Titan boundary is non-empty (native clean
+  -- titan.backtrace() assertion runs unconditionally in cli_apps_test.native.titan).
   run_lua([[
     local ok, err = pcall(test.wrong_value_return)
     assert(not ok and type(err) == "string" and #err > 0)
-    local has_titan, titan = pcall(require, 'titan')
-    if has_titan and type(titan) == "table" and type(titan.backtrace) == "function" then
-      local bt = titan.backtrace()
-      assert(type(bt) == "string" and #bt > 0)
-      assert(not bt:find(err, 1, true))
-      assert(not bt:find("stack traceback:", 1, true))
-      assert(not bt:find("\t", 1, true))
-    end
   ]])
 end

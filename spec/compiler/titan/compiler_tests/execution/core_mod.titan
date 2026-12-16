@@ -134,7 +134,7 @@ record RootBox
   id: integer
 end
 
-local root_cur: RootBox = RootBox.new(0)
+local root_cur: RootBox = RootBox(0)
 local root_fin_1: boolean = false
 local root_fin_2: boolean = false
 local root_fin_3: boolean = false
@@ -150,7 +150,7 @@ local function root_mark(v: value)
 end
 
 local function root_consume(r: RootBox): integer
-  root_cur = RootBox.new(101)
+  root_cur = RootBox(101)
   gc.collect()
   if root_fin_1 then return -1 end
   return r.id
@@ -158,13 +158,13 @@ end
 
 function root_replaced_inside_callee(): integer
   root_fin_1 = false
-  root_cur = RootBox.new(1)
+  root_cur = RootBox(1)
   gc.finalizable<|RootBox|>(root_cur, root_mark)
   return root_consume(root_cur)
 end
 
 local function root_replace_arg(): integer
-  root_cur = RootBox.new(102)
+  root_cur = RootBox(102)
   gc.collect()
   return 0
 end
@@ -176,7 +176,7 @@ end
 
 function root_replaced_by_later_argument(): integer
   root_fin_2 = false
-  root_cur = RootBox.new(2)
+  root_cur = RootBox(2)
   gc.finalizable<|RootBox|>(root_cur, root_mark)
   return root_take(root_cur, root_replace_arg())
 end
@@ -193,7 +193,7 @@ end
 
 function root_replaced_first_class_callee(): integer
   root_fin_3 = false
-  const held = RootBox.new(3)
+  const held = RootBox(3)
   gc.finalizable<|RootBox|>(held, root_mark)
   root_fn = function (_: integer): integer
     if root_fin_3 then return -1 end
@@ -203,7 +203,7 @@ function root_replaced_first_class_callee(): integer
 end
 
 local function root_make_result(): RootBox
-  const r = RootBox.new(4)
+  const r = RootBox(4)
   gc.finalizable<|RootBox|>(r, root_mark)
   return r
 end
@@ -228,16 +228,16 @@ function root_finalization_state(): (boolean, boolean, boolean, boolean)
 end
 
 -- Non-GC setup shapes (L386).
-local shape_cur: RootBox = RootBox.new(0)
+local shape_cur: RootBox = RootBox(0)
 local shape_fn: function (integer): integer = function (_: integer): integer return -99 end
 
 local function shape_consume(r: RootBox): integer
-  shape_cur = RootBox.new(101)
+  shape_cur = RootBox(101)
   return r.id
 end
 
 local function shape_replace_arg(): integer
-  shape_cur = RootBox.new(102)
+  shape_cur = RootBox(102)
   return 0
 end
 
@@ -248,25 +248,25 @@ local function shape_replace_callee(): integer
   return 0
 end
 
-local function shape_make(): RootBox return RootBox.new(4) end
+local function shape_make(): RootBox return RootBox(4) end
 
 local function shape_later(): integer
-  shape_cur = RootBox.new(104)
+  shape_cur = RootBox(104)
   return 0
 end
 
 function shape_inside_callee(): integer
-  shape_cur = RootBox.new(1)
+  shape_cur = RootBox(1)
   return shape_consume(shape_cur)
 end
 
 function shape_later_arg(): integer
-  shape_cur = RootBox.new(2)
+  shape_cur = RootBox(2)
   return shape_take(shape_cur, shape_replace_arg())
 end
 
 function shape_first_class(): integer
-  const held = RootBox.new(3)
+  const held = RootBox(3)
   shape_fn = function (_: integer): integer return held.id end
   return shape_fn(shape_replace_callee())
 end
@@ -310,7 +310,7 @@ end
 
 function unused_locals_fn()
   const f: float = 1.0
-  -- titan-lint: allow(unused-local): intentional unused local regression (L1818)
+  -- titan-lint: allow(unused-local-binding): intentional unused local regression (L1818)
   const i: integer = f
 end
 
@@ -323,22 +323,21 @@ record Holder
 end
 
 local function hold(make: MakeVal): Holder
-  return Holder.new(make())
+  return Holder(make())
 end
 
 function unread_assigned(make: MakeVal, spare: MakeVal, collected: CountFin): integer
-  -- titan-lint: allow(unused-local, dead-store): intentional unread GC-rooted local
+  -- titan-lint: allow(unused-local-binding): intentional unread GC-rooted local
   local keep: Holder?
-  -- titan-lint: allow(unused-local, dead-store): sibling temp churn slot
+  -- titan-lint: allow(unused-local-binding): sibling temp churn slot
   local other: Holder?
   do keep = hold(make) end
   do other = hold(spare) end
   return collected()
 end
 
--- titan-lint: allow(unused-parameter): intentional unread GC-rooted parameter
 function unread_parameter(keep: value, make: MakeVal, spare: MakeVal, collected: CountFin): integer
-  -- titan-lint: allow(unused-local, dead-store): sibling temp churn slot
+  -- titan-lint: allow(unused-local-binding): sibling temp churn slot
   local other: value
   do keep = make() end
   do other = spare() end
@@ -346,13 +345,13 @@ function unread_parameter(keep: value, make: MakeVal, spare: MakeVal, collected:
 end
 
 function unread_multiple(make: MakeVal, spare: MakeVal, collected: CountFin): integer
-  -- titan-lint: allow(unused-local, dead-store): intentional unread GC-rooted locals
+  -- titan-lint: allow(unused-local-binding): intentional unread GC-rooted locals
   local keep: Holder?
-  -- titan-lint: allow(unused-local, dead-store): intentional unread GC-rooted locals
+  -- titan-lint: allow(unused-local-binding): intentional unread GC-rooted locals
   local keep_too: Holder?
-  -- titan-lint: allow(unused-local, dead-store): sibling temp churn slots
+  -- titan-lint: allow(unused-local-binding): sibling temp churn slots
   local other: Holder?
-  -- titan-lint: allow(unused-local, dead-store): sibling temp churn slots
+  -- titan-lint: allow(unused-local-binding): sibling temp churn slots
   local other_too: Holder?
   do keep, keep_too = hold(make), hold(make) end
   do other, other_too = hold(spare), hold(spare) end
@@ -360,7 +359,7 @@ function unread_multiple(make: MakeVal, spare: MakeVal, collected: CountFin): in
 end
 
 function unread_replaced(make: MakeVal, spare: MakeVal, collected: CountFin): integer
-  -- titan-lint: allow(unused-local, dead-store): intentional replaced unread local
+  -- titan-lint: allow(unused-local-binding): intentional replaced unread local
   local keep: Holder?
   do keep = hold(make) end
   do keep = hold(spare) end
@@ -369,9 +368,9 @@ end
 
 function unread_after_defer(make: MakeVal, spare: MakeVal, collected: CountFin): integer
   defer spare()
-  -- titan-lint: allow(unused-local, dead-store): intentional unread local after defer
+  -- titan-lint: allow(unused-local-binding): intentional unread local after defer
   local keep: Holder?
-  -- titan-lint: allow(unused-local, dead-store): sibling temp churn slot
+  -- titan-lint: allow(unused-local-binding): sibling temp churn slot
   local other: Holder?
   do keep = hold(make) end
   do other = hold(spare) end
@@ -379,7 +378,7 @@ function unread_after_defer(make: MakeVal, spare: MakeVal, collected: CountFin):
 end
 
 function unread_immediate_parameter(make: MakeVal, spare: MakeVal, collected: CountFin): integer
-  -- titan-lint: allow(unused-parameter): intentional unread immediate-lambda parameters
+  -- titan-lint: allow(unused-lambda-param): intentional unread immediate-lambda parameters
   return (function (keep: Holder?, other: Holder?): integer
     do keep = hold(make) end
     do other = hold(spare) end
@@ -394,7 +393,7 @@ end
 function unread_binder(make: MakeVal, spare: MakeVal, collected: CountFin): integer
   case Kept.one(hold(spare))
   when one(keep) then
-    -- titan-lint: allow(unused-local, dead-store): sibling temp churn slot
+    -- titan-lint: allow(unused-local-binding): sibling temp churn slot
     local other: Holder?
     do keep = hold(make) end
     do other = hold(spare) end
@@ -404,7 +403,7 @@ end
 
 function unread_declared(make: MakeVal, collected: CountFin): integer
   const holder = hold(make)
-  -- titan-lint: allow(unused-local): intentional unread declared local root
+  -- titan-lint: allow(unused-local-binding): intentional unread declared local root
   const keep = holder.item
   holder.item = nil
   return collected()
@@ -412,7 +411,7 @@ end
 
 function unread_declared_beside_storage(make: MakeVal, collected: CountFin): integer
   const holder = hold(make)
-  -- titan-lint: allow(unused-local, prefer-const-local): intentional unread local beside mutable C array
+  -- titan-lint: allow(unused-local-binding, prefer-const-local): intentional unread local beside mutable C array
   local total, keep = foreign int.new_array(1), holder.item
   holder.item = nil
   total[0] = collected()

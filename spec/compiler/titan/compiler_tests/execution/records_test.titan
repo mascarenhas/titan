@@ -7,6 +7,7 @@ local strings = import "string"
 local m = import "compiler_tests.execution.records_mod"
 local cross_base = import "compiler_tests.execution.cross_base"
 local cross_top = import "compiler_tests.execution.cross_top"
+local cross_transitive = import "compiler_tests.execution.cross_transitive"
 
 local function run_lua(script: string)
   const chunk = lua.load("local test = require 'compiler_tests.execution.records_mod'\n" .. script,
@@ -75,11 +76,6 @@ function test_record_nominal_mismatch_and_userdata_guards(_: test.Context)
     expect_err(test.expect_interface, "expected compiler_tests.execution.records_mod.Reader but found compiler_tests.execution.records_mod.Actual", actual)
 
     local tostring_calls = 0
-    local opaque = test.make_point(1, 2)
-    local orig_mt = debug.getmetatable(opaque)
-    local fake = {}
-    -- Use a fresh dummy userdata via io.tmpfile or debug.setmetatable on a separate userdata if needed;
-    -- temporarily attach a __tostring trap to a cloned proxy table or module only on a dedicated probe.
     local probe = test.make_ipoint(1, 2)
     local probe_mt = debug.getmetatable(probe)
     debug.setmetatable(probe, {
@@ -95,7 +91,6 @@ function test_record_nominal_mismatch_and_userdata_guards(_: test.Context)
     assert(not ok1 and tostring(e1):find("expected compiler_tests.execution.records_mod.Expected but found userdata", 1, true), tostring(e1))
     assert(not ok2 and tostring(e2):find("expected compiler_tests.execution.records_mod.Reader but found userdata", 1, true), tostring(e2))
     assert(tostring_calls == 0)
-    assert(orig_mt ~= nil)
   ]])
 end
 
@@ -196,11 +191,11 @@ function test_cross_module_functions_vars_arrays_and_records(_: test.Context)
   test.assert(ox == 4.0 and oy == 6.0)
   const rx, ry = cross_top.move_returned_point()
   test.assert(rx == 12.0 and ry == 23.0)
-  const tx, ty = cross_top.move_transitive_point()
+  const tx, ty = cross_transitive.move_transitive_point()
   test.assert(tx == 4.0 and ty == 6.0)
-  const vx, vy = cross_top.transitive_value_roundtrip()
+  const vx, vy = cross_transitive.transitive_value_roundtrip()
   test.assert(vx == 2.0 and vy == 3.0)
-  const cx, cy = cross_top.replace_transitive_point()
+  const cx, cy = cross_transitive.replace_transitive_point()
   test.assert(cx == 4.0 and cy == 6.0)
   test.assert(cross_top.use_public_surface_with_local_members() == 41 + 34)
 

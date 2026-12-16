@@ -66,7 +66,7 @@ function inner_val(i: Inner): string return i.v end
 
 record EmptyE end
 function EmptyE:answer(): integer return 42 end
-function mk_empty(): EmptyE return EmptyE.new() end
+function mk_empty(): EmptyE return EmptyE() end
 function id_empty(e: EmptyE): EmptyE return e end
 
 gc_arr: {integer} = {}
