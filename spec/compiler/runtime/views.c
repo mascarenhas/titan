@@ -378,6 +378,55 @@ static void lua_client(lua_State *L, const char *loader) {
 }
 
 #ifndef __wasm__
+#include "lualib.h"
+extern int luaopen_titan(lua_State *);
+
+static int package_client(lua_State *L) {
+  const TitanRuntimeMember *bound;
+  TitanRuntimeImport file = edge;
+  file.requirements = &needs[2];
+  file.requirement_count = 1;
+  int top = lua_gettop(L);
+  Udata *state = titan_runtime_import(L, &file, &bound);
+  CHECK(lua_gettop(L) == top);
+  lua_pushinteger(L, titan_cast_func(Increment, bound->native)(L, state, NULL, 7));
+  return 1;
+}
+
+static void package_provider(const char *directory) {
+  lua_State *L = luaL_newstate();
+  luaL_openlibs(L);
+  lua_pushstring(L, directory);
+  lua_setfield(L, LUA_REGISTRYINDEX, TITAN_PATH_KEY);
+  reject(L, &edge, "not supplied by the application");
+  luaL_getsubtable(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE);
+  lua_pushcfunction(L, luaopen_titan);
+  lua_setfield(L, -2, "titan");
+  lua_pushcfunction(L, package_client);
+  lua_setfield(L, -2, "titan-compiler.client");
+  lua_pop(L, 1);
+  CHECK(luaL_dostring(L, "package.path = ''; package.cpath = ''; require 'titan'") == LUA_OK);
+
+  static const TitanLinkedModules empty = {linked, linked};
+  lua_pushconstlightuserdata(L, &empty);
+  lua_setfield(L, LUA_REGISTRYINDEX, TITAN_LINKED_MODULES_KEY);
+  reject(L, &edge, "not supplied by the application");
+  lua_pushnil(L);
+  lua_setfield(L, LUA_REGISTRYINDEX, TITAN_LINKED_MODULES_KEY);
+  TitanRuntimeImport bad = edge;
+  bad.file = "absent.so";
+  reject(L, &bad, "cannot load module 'absent.so'");
+  bad.file = "";
+  bad.abi_key = (TitanStringConst)SPAN("0123456789abcdef\0fedcba987654320");
+  reject(L, &bad, "incompatible runtime descriptor");
+  uninitialized(L);
+  CHECK(luaL_dostring(L,
+      "assert(require('titan-compiler.client') == 42); "
+      "assert(package.loaded['fixture.views'] == nil); "
+      "assert(require('fixture.views').increment(7) == 42)") == LUA_OK);
+  lua_close(L);
+}
+
 static void file_provider(const char *directory) {
   lua_State *L = luaL_newstate();
   lua_pushstring(L, directory);
@@ -431,6 +480,8 @@ int main(int argc, char **argv) {
   CHECK(argc == 2);
   run();
   file_provider(argv[1]);
+  package_provider(argv[1]);
+  puts("ABI 3: nested Lua provider imports, closed catalog and explicit paths passed");
   puts("ABI 3: distinct DSO owner cannot redirect an image-local raw binding");
   return 0;
 }

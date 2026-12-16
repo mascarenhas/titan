@@ -45,7 +45,8 @@ for (const target of ['native', 'browser']) {
     const dso = join(directory, 'fixture.so');
     run(CC, ['-shared', '-Wl,-Bsymbolic-functions', provider, ...libs, '-o', dso]);
     checkMarker(dso, true);
-    run(CC, [client, archive, ...libs, '-o', program]);
+    const support = compile('support', 'titan-runtime/ltitanlib.c');
+    run(CC, [client, support, archive, ...libs, '-o', program]);
     run(program, [directory]);
   }
   checkMarker(program, false);
