@@ -24,8 +24,10 @@ const suite = mode ? 'compiler_tests.tir_ffi_test' : 'compiler_tests.checker_ffi
 const cases = mode
   ? ['aggregate_snapshot', 'aliased_recovery', 'automatic_and_counted_storage', 'borrowed_call_owners',
     'canonical_and_copied_entries', 'captured_const_address', 'checked_index_order', 'closed_catalog', 'headerless_entry',
+    'lua_storage_bridges',
     'mismatched_adapter_and_storage', 'no_hidden_state_in_raw_body', 'numeric_cast_modes',
-    'plain_character', 'projected_call_owners', 'variadic_witness']
+    'plain_character', 'projected_call_owners', 'promoted_storage', 'raw_numeric_loop', 'scope_adoption',
+    'stable_subobject_address', 'variadic_witness']
   : ['aggregate_plans', 'callback_and_aliases', 'character_identity', 'closed_completion', 'counter_calls',
     'foreign_diagnostics', 'qualified_storage', 'query_recovery', 'transitive_copies', 'variadic_and_layout_closure'];
 const expected = cases.map(name => `${suite}.test_${name}`);
@@ -51,6 +53,7 @@ for (const host of ['native', 'browser']) {
   const bundle = factory && await factory.compile();
   for (const [destination, pack] of [['linux', linux], ['browser', wasm]]) {
     const env = { ...settings, TITAN_FFI_PACK: realpathSync(pack), TITAN_FFI_DESTINATION: destination };
+    if (destination === 'linux') env.TITAN_FFI_SYSTEM = process.env.TITAN_SYSTEM_INCLUDES || '/usr/include';
     const input = readFileSync(join(pack, 'target.tpk'));
     if (!factory) {
       const run = spawnSync(image, ['-v'], { env: { ...process.env, ...env }, input, encoding: 'utf8' });

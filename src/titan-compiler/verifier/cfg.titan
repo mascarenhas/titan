@@ -100,6 +100,10 @@ local function graph_for(module: Module, fn: tir.Func): Graph
     const home = fn.homes[i]
     if graph.homes[home] then raise problem(home.span, "DuplicateHome", "storage home listed twice") end
     if module.physical then module:carrier_type(home.ty, home.span) end
+    case home.kind
+    when external() then
+      case fn.role when adopt() then else raise problem(home.span, "AdoptCapture", "external home outside adopted helper") end
+    end
     graph.homes[home] = true
   end
   dense(fn.regions, fn.entry.span)
@@ -196,6 +200,29 @@ local function Cursor:hidden_use(def: tir.Def, slot: integer)
   raise problem(def.span, "HiddenUse", "native call witness used outside its hidden argument slot")
 end
 
+-- A conversion of an rvalue to const T* creates a temporary lasting through
+-- this one call. Other actuals can have their own nonlocal continuations, so
+-- the defining instruction need not share the final call's basic block.
+local function Cursor:reference_use(def: tir.Def)
+  if self.position == #self.node.body.instructions + 1 then
+    case self.node.body.terminator
+    when invoke(operation) then
+      local args: (const {tir.Def})?
+      case operation
+      when foreign(_, _, actuals) then args = actuals
+      when raw_call(_, actuals) then args = actuals
+      when direct(_, _, actuals) then args = actuals
+      when indirect(_, _, actuals) then args = actuals
+      when native_call(_, _, actuals) then args = actuals
+      end
+      if args then
+        for i = 1, #args do if args[i] == def then return end end
+      end
+    end
+  end
+  raise problem(def.span, "ReferenceEscape", "temporary C address escaped its call")
+end
+
 local function Cursor:use(def: tir.Def)
   const site? = self.graph.sites[def]
   if not site then raise problem(def.span, "UndefinedValue", "definition is outside the function") end
@@ -206,6 +233,11 @@ local function Cursor:use(def: tir.Def)
       hidden = def == parameters[1] or def == parameters[2] or def == parameters[3]
     end
     if not hidden then raise problem(def.span, "OutlineUse", "SSA value escaped its activation; use a shared home") end
+  end
+  if site.position > 0 and not site.exit then
+    case site.node.body.instructions[site.position].op
+    when c_reference() then self:reference_use(def)
+    end
   end
   if self.graph.module.physical and site.position > 0 and not site.exit then
     case site.node.body.instructions[site.position].op

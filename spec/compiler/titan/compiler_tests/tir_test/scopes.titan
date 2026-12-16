@@ -1,0 +1,68 @@
+local function raw_int(): cmodel.CType
+  return cmodel.CType.integer(3, 32, true)
+end
+
+function test_call_temporary_is_not_an_addressable_binding(_: test.Context)
+  const span = location()
+  const source_type = types.Type.foreign(raw_int())
+  const pointer = cmodel.CType.pointer(cmodel.CType.qualified(raw_int(), true, false))
+  const arg = tir.Def(source_type, nil, span)
+  const out = tir.Def(types.Type.foreign(pointer), nil, span)
+  const block = tir.Block(span)
+  const instruction = tir.Inst({out}, tir.Op.c_reference(arg, pointer), span)
+  block:seal(tir.Body({arg}, {instruction}, tir.Term.ret({out})))
+  rejected(semantic(scalar_symbol({source_type}, {out.ty}), {block}), "ReferenceEscape")
+  const bogus = tir.Block(span)
+  const writable = cmodel.CType.pointer(raw_int())
+  const pointer_value = tir.Def(types.Type.foreign(writable), nil, span)
+  bogus:seal(tir.Body({arg}, {tir.Inst({pointer_value}, tir.Op.c_reference(arg, writable), span)},
+                        tir.Term.ret({pointer_value})))
+  rejected(semantic(scalar_symbol({arg.ty}, {pointer_value.ty}), {bogus}), "CReference")
+end
+
+function test_adoption_is_not_an_ordinary_return_or_hidden_state(_: test.Context)
+  const span = location()
+  const entry = tir.Block(span)
+  entry:seal(tir.Body({}, {}, tir.Term.adopt_done()))
+  rejected(semantic(scalar_symbol({}, {}), {entry}), "AdoptExit")
+  const home = tir.Home(types.Type.foreign(raw_int()), tir.HomeKind.external(1), span)
+  const fn = tir.Func(scalar_symbol({}, {}), tir.Role.body(), nil, entry, {entry}, {home}, {})
+  rejected(verifier.semantic(graph(fn, tir.Phase.semantic()), After(nil)), "AdoptCapture")
+  const impostor = cmodel.Origin(strings.rep("a", 32) .. "source:1", "lobject.h", cmodel.Namespace.tag(), "file", "Udata")
+  const declared = cmodel.CType.tag(impostor, cmodel.TagKind.c_struct(), true)
+  const pointer = tir.Def(types.Type.foreign(cmodel.CType.pointer(declared)), nil, span)
+  const forged = tir.Block(span)
+  forged:seal(tir.Body({}, {tir.Inst({pointer}, tir.Op.module_self(), span)}, tir.Term.ret({pointer})))
+  rejected(semantic(scalar_symbol({}, {pointer.ty}), {forged}), "LuaModule")
+end
+
+local function forged_scope(root: string, cleanup: boolean): diagnostic.Result<|tir.TirModule|>
+  const span = location()
+  const scope = cmodel.Origin(root, "titan/scope.h", cmodel.Namespace.tag(), "file", "titan_scope")
+  const token = cmodel.Origin(root, "titan/scope.h", cmodel.Namespace.tag(), "file", "titan_scope_token")
+  const storage = types.Type.foreign(cmodel.CType.tag(scope, cmodel.TagKind.c_struct(), true, cmodel.Builtin.scope_storage()))
+  const item = types.Type.foreign(cmodel.CType.tag(token, cmodel.TagKind.c_struct(), true, cmodel.Builtin.scope_token()))
+  const home = tir.Home(storage, tir.HomeKind.stable_local(), span)
+  const slot, entry = tir.ScopePlace.local_storage(home), tir.Block(span)
+  const value = tir.Def(item, nil, span)
+  const error_edge, ok_edge = tir.Block(span), tir.Block(span)
+  const e, trace = tir.Def(value_type,nil,span), tir.Def(string_type,nil,span)
+  const failure = result_edge(error_edge, {tir.Def(value_type,nil,span),tir.Def(string_type,nil,span)})
+  error_edge:seal(tir.Body({e,trace}, {}, tir.Term.propagate(e, trace)))
+  const code: {tir.Inst} = {}
+  if cleanup then code[1] = tir.Inst({}, tir.Op.scope_retract(slot, value), span) end
+  ok_edge:seal(tir.Body({value},code as const {tir.Inst},tir.Term.ret({})))
+  entry:seal(tir.Body({}, {}, tir.Term.invoke(tir.Op.scope_publish(slot),
+                        result_edge(ok_edge,{tir.Def(item,nil,span)}),failure,nil,span)))
+  const fn = tir.Func(scalar_symbol({}, {}),tir.Role.body(),nil,entry,{entry,ok_edge,error_edge},{home},{})
+  return verifier.semantic(graph(fn,tir.Phase.semantic()),After(nil))
+end
+
+function test_scope_publication_authenticates_pack_and_all_exits(_: test.Context)
+  rejected(forged_scope(strings.rep("a",32) .. "source:1", false), "PublishStorage")
+  rejected(forged_scope(strings.rep("a",32) .. "pack:01", false), "PublishStorage")
+  rejected(forged_scope(strings.rep("x",32) .. "pack:1", true), "PublishStorage")
+  -- Even a valid token followed by an unconditional fallthrough retraction
+  -- needs a genuine cleanup edge to cover errors and nonlocal exits.
+  rejected(forged_scope(strings.rep("a",32) .. "pack:1", true), "ScopeLifetime")
+end

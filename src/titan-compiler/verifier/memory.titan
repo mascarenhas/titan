@@ -98,7 +98,10 @@ end
 local function Graph:checked_address(value: tir.Def, span: source.Span): cmodel.CType
   const op? = self:producer(value)
   if op then
-    case op when raw_index() then return pointer_item(value) end
+    case op
+    when raw_index() then return pointer_item(value)
+    when c_global_address() then return pointer_item(value)
+    end
   end
   const producer? = self:allocation(value)
   if producer then case producer when c_index() then return pointer_item(value) end end

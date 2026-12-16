@@ -58,6 +58,10 @@ local function conversion(plan: types.Conversion): string
   when int_to_float() then return "int.to.float"
   when wrap(ty) then return "wrap " .. ty:display()
   when foreign() then return "convert.foreign"
+  when to_tvalue() then return "to.tvalue"
+  when from_tvalue() then return "from.tvalue"
+  when to_udata() then return "to.udata"
+  when from_udata() then return "from.udata"
   end
 end
 
@@ -178,6 +182,22 @@ local function Printer:operation(op: Op): string
   when from_foreign(_, target) then return "from.foreign " .. target:display()
   when c_constant(item) then return "constant.c " .. literal(item)
   when c_cast() then return "cast.c"
+  when c_binary() then return "c.binary"
+  when c_unary() then return "c.unary"
+  when c_compare() then return "c.compare"
+  when c_truth() then return "c.truth"
+  when c_global(decl) then return "c.global " .. decl.origin.name
+  when c_global_address(decl) then return "c.global.address " .. decl.origin.name
+  when c_reference() then return "c.reference"
+  when c_field_address() then return "c.field.address"
+  when c_member(_, field) then return "c.member " .. field.name
+  when lua_state() then return "current.state"
+  when module_self() then return "current.module"
+  when record_field(_, owner, field) then return "record.storage " .. owner.name .. "." .. field.name
+  when embedded(_, field) then return "address.embedded " .. field.name
+  when scope_publish() then return "scope.publish"
+  when scope_token() then return "scope.token"
+  when scope_retract() then return "scope.retract"
   when c_literal(layout) then return "literal.c " .. layout.size .. "/" .. layout.alignment
   when c_read(_, field) then return "read.c " .. field.name
   when c_write(home, path) then return "write.c h" .. self.homes[home] .. "." .. path[#path].name
@@ -228,6 +248,12 @@ local function Printer:terminator(term: Term, use: function(Def))
   const out = self.out
   case term
   when jump(edge) then out:write("jump "); self:edge(edge)
+  when adopt(token, helper, _, done, returned, refused) then
+    out:write("adopt " .. helper.name); self:input(token)
+    if done then out:write(" done "); self:edge(done) end
+    if returned then out:write(" return "); self:exit(returned) end
+    out:write(" refused "); self:edge(refused)
+  when adopt_done() then out:write("adopt.done")
   when leave(region, edge) then out:write("leave r" .. self.regions[region] .. " "); self:edge(edge)
   when dispatch(region, arms) then
     out:write("dispatch r" .. self.regions[region])

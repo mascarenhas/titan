@@ -6,16 +6,20 @@ local union Place
   field(owner: tir.Def, field: types.Field)
   c_field(base: CBase, path: const {cmodel.CField})
   c_index(base: tir.Def, key: tir.Def, element: cmodel.CType, bounds: types.IndexBounds, span: source.Span)
+  c_pointer(base: tir.Def, element: cmodel.CType, field: cmodel.CField, span: source.Span)
   array(owner: tir.Def, key: tir.Def)
   map(owner: tir.Def, key: tir.Def)
 end
 
-local function Builder:place(plan: checker.PlacePlan): Place
+local function Builder:place(plan: checker.PlacePlan, decl_span: source.Span): Place
   case plan
   when binding(binding) then return Place.binding(binding)
   when global(module, name) then return Place.global(module, name)
   when field(receiver, field) then return Place.field(self:expression(receiver), field)
+  when c_value(decl) then return Place.c_field(CBase.address(self:c_global_address(decl, decl_span)), {})
   when c_field(receiver, field) then
+    const pointee? = pointer_type(receiver.ty)
+    if pointee then return Place.c_pointer(self:expression(receiver), pointee, field, receiver.span) end
     const path: {cmodel.CField} = {}
     const base = self:c_place(receiver, path)
     path[#path + 1] = field
@@ -38,9 +42,25 @@ end
 
 local function Builder:read(plan: checker.PlacePlan, ty: types.Type, span: source.Span): tir.Def
   case plan
-  when c_field(receiver, field) then return self:define(tir.Op.c_read(self:expression(receiver), field), ty, span)
+  when c_field(receiver, field) then
+    const pointee? = pointer_type(receiver.ty)
+    if pointee then
+      const owner = self:expression(receiver)
+      const address = self:dereference(owner, pointee, receiver.span)
+      const result = self:define(tir.Op.c_member(address, field), ty, span)
+      self:keep_owner(address, span)
+      return result
+    end
+    if storage_item(receiver.ty) then
+      case receiver.kind
+      when read(place) then return self:define(tir.Op.scope_token(self:scope_place(place, span)), ty, span)
+      end
+    end
+    return self:define(tir.Op.c_read(self:expression(receiver), field), ty, span)
+  when c_value(decl) then return self:define(tir.Op.c_global(decl), ty, span)
   end
-  case self:place(plan)
+  case self:place(plan, span)
+  when c_pointer() then raise "C member address must be checked before reading"
   when c_field() then raise "C reads must use a snapshot"
   when c_index(base, key, element, bounds, at) then
     const address = self:index_address(base, key, element, bounds, at)
@@ -52,7 +72,17 @@ local function Builder:read(plan: checker.PlacePlan, ty: types.Type, span: sourc
     if home then return self:load(home, span) end
     return self.current:read(binding)
   when global(module, name) then return self:define(tir.Op.global_read(module, name), ty, span)
-  when field(owner, field) then return self:define(tir.Op.field_read(owner, field), ty, span)
+  when field(owner, field) then
+    if not field.ty:same(ty) and pointer_type(ty) then
+      case field.ty
+      when foreign(raw) then
+        case cmodel.normalized(raw)
+        when tag() then return self:embedded(owner, field, ty, span)
+        when array() then return self:embedded(owner, field, ty, span)
+        end
+      end
+    end
+    return self:define(tir.Op.field_read(owner, field), ty, span)
   when array(owner, key) then return self:define(tir.Op.array_get(owner, key), ty, span)
   when map(owner, key) then return self:define(tir.Op.map_get(owner, key), ty, span)
   end
@@ -70,6 +100,8 @@ local function Builder:write(place: Place, input: tir.Def, span: source.Span)
     end
   when c_index(base, key, element, bounds, at) then
     self:store_at(self:index_address(base, key, element, bounds, at), {}, input, span)
+  when c_pointer(owner, pointee, field, at) then
+    self:store_at(self:dereference(owner, pointee, at), {field}, input, span)
   when array(owner, key) then self:emit(tir.Op.array_set(owner, key, input), {}, span)
   when map(owner, key) then self:emit(tir.Op.map_set(owner, key, input), {}, span)
   end
@@ -114,7 +146,7 @@ local function Builder:statement(stmt: checker.Statement)
     end
   when assign(plans, expressions) then
     const places: {Place} = {}
-    for i = 1, #plans do places[i] = self:place(plans[i]) end
+    for i = 1, #plans do places[i] = self:place(plans[i], span) end
     const values = self:values(expressions, #plans)
     for i = 1, #places do self:write(places[i], values[i], span) end
   when branch(condition, yes, no) then self:branch(condition, yes, no, span)
@@ -125,6 +157,8 @@ local function Builder:statement(stmt: checker.Statement)
   when iterate(plan, body) then self:iterate(plan, body, span)
   when break_loop() then self:break_loop(span)
   when scope(body) then self:statements(body)
+  when publish(place, body) then self:publish(place, body, span)
+  when adopt(token, body, handler, otherwise, captures) then self:adopt(token, body, handler, otherwise, captures, span)
   when evaluate(expr) then self:expression(expr)
   when return_values(expressions) then self:return_list(expressions, span)
   when raise_error(payload, trace) then

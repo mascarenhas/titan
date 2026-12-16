@@ -1,0 +1,263 @@
+-- The ordinary ABI already recognizes only the pinned Lua declaration,
+-- including its canonical header role. A user tag of the same name is not
+-- evidence for a cross-language `TValue` or collectable pointer conversion.
+local function lua_type(ct: cmodel.CType, name: string): boolean
+  case cmodel.normalized(ct)
+  when tag(origin, kind) then
+    case kind
+    when c_struct() then
+      if origin.name ~= name or origin.scope ~= "file" or #origin.root < 38 then return false end
+      if strings.sub(origin.root, 33, 37) ~= "pack:" then return false end
+      if name == "lua_State" then return origin.relative_path == "lua.h" or origin.relative_path == "lstate.h" end
+      return origin.relative_path == "lobject.h"
+    end
+  end
+  return false
+end
+
+local function tvalue_type(ty: types.Type): boolean
+  case ty when foreign(ct) then return lua_type(ct, "TValue") else return false end
+end
+
+local function udata_type(ty: types.Type): boolean
+  case ty
+  when foreign(ct) then case cmodel.normalized(ct) when pointer(item) then return lua_type(item, "Udata") end
+  end
+  return false
+end
+
+local function userdata(ty: types.Type): boolean
+  case ty when nominal() then return true when array() then return true when owned() then return true else return false end
+end
+
+local function boxable(ty: types.Type): boolean
+  case ty:required()
+  when foreign(ct) then
+    case cmodel.normalized(ct) when pointer() then return true end
+    return lua_type(ct, "TValue") or numeric(ct)
+  else return true end
+end
+
+local function pointer_conversion(a: cmodel.CType, b: cmodel.CType): boolean
+  const left?, right? = element_of(a), element_of(b)
+  if not left or not right then return false end
+  const src, sc, sv = cmodel.normalized(left)
+  const dst, dc, dv = cmodel.normalized(right)
+  if (sc and not dc) or (sv and not dv) then return false end
+  case src when function_type() then case dst when void_type() then return true else return src:same(dst) end end
+  case dst when function_type() then case src when void_type() then return true else return false end end
+  return true
+end
+
+local function raw(fn: tir.Func): boolean
+  case fn.role when raw() then return true else return false end
+end
+
+local function is_pointer(ct: cmodel.CType): boolean
+  case cmodel.normalized(ct) when pointer() then return true else return false end
+end
+
+local function foreign_type(ty: types.Type, span: source.Span): cmodel.CType
+  case ty when foreign(ct) then return ct end
+  raise problem(span, "CType", "operation requires a C value")
+end
+
+local function Graph:c_arithmetic(kind: tir.Arithmetic, a: tir.Def, b: tir.Def, output: tir.Def, span: source.Span)
+  const x, y, result = foreign_type(a.ty, span), foreign_type(b.ty, span), foreign_type(output.ty, span)
+  if self.module.physical then ordinary_carrier(a); ordinary_carrier(b); ordinary_carrier(output) end
+  if is_pointer(x) or is_pointer(y) then
+    case kind
+    when add() then
+      if (is_pointer(x) and integral(b.ty) and x:same(result)) or
+         (is_pointer(y) and integral(a.ty) and y:same(result)) then return end
+    when sub() then
+      if is_pointer(x) and integral(b.ty) and x:same(result) then return end
+      if is_pointer(x) and is_pointer(y) and cmodel.normalized(element_of(x)):same(cmodel.normalized(element_of(y))) then
+        const diff = self.module.ir.target.runtime_layout:scalar("ptrdiff_t")
+        if diff and result:same(cmodel.CType.integer(diff.rank, diff.bits, true)) then return end
+      end
+    end
+  elseif numeric(x) and numeric(y) and x:same(result) then
+    local integral_only = false
+    case kind
+    when idiv() then raise problem(span, "COperator", "floor division is not a native C operator")
+    when pow() then raise problem(span, "COperator", "power is not a native C operator")
+    when shl() then if integral(a.ty) and integral(b.ty) then return end
+    when shr() then if integral(a.ty) and integral(b.ty) then return end
+    when mod() then integral_only = true
+    when bit_and() then integral_only = true
+    when bit_or() then integral_only = true
+    when bit_xor() then integral_only = true
+    end
+    if x:same(y) and (not integral_only or integral(a.ty)) then return end
+  end
+  raise problem(span, "COperator", "inconsistent promoted C operands or result")
+end
+
+local function Graph:c_compare(kind: tir.Predicate, a: tir.Def, b: tir.Def, out: const {tir.Def}, span: source.Span)
+  const x, y = foreign_type(a.ty, span), foreign_type(b.ty, span)
+  if self.module.physical then ordinary_carrier(a); ordinary_carrier(b) end
+  local valid = numeric(x) and x:same(y)
+  const p?, q? = element_of(x), element_of(y)
+  if p and q then
+    const left, right = cmodel.normalized(p), (cmodel.normalized(q))
+    valid = left:same(right)
+    case left when void_type() then valid = equality(kind) when function_type() then valid = valid and equality(kind) end
+    case right when void_type() then valid = equality(kind) end
+  end
+  if not valid then raise problem(span, "CComparison", "comparison needs compatible C operands") end
+  if raw(self.fn) then
+    const int = self.module.ir.target.runtime_layout:scalar("int")
+    self:result(out, types.Type.foreign(cmodel.CType.integer(int.rank, int.bits, true)), span)
+  else self:result(out, boolean_type, span) end
+end
+
+local function category_matches(a: cmodel.CValue, b: cmodel.CValue): boolean
+  case a
+  when lvalue(ro) then case b when lvalue(other) then return ro == other end
+  when constant() then case b when constant() then return true end
+  when rvalue() then case b when rvalue() then return true end
+  when function_decl() then case b when function_decl() then return true end
+  end
+  return false
+end
+
+local function same_fact(a: cmodel.Declaration, b: cmodel.Declaration): boolean
+  if a == b then return true end
+  const x, y = a.origin, b.origin
+  if x.name ~= y.name or x.relative_path ~= y.relative_path or x.scope ~= y.scope or x.root ~= y.root or
+     not a.ty:same(b.ty) or not a.category or not b.category or not category_matches(a.category, b.category) or
+     a.constant_bits ~= b.constant_bits then return false end
+  if a.macro or b.macro then return a.macro ~= nil and b.macro ~= nil and a.macro.digest == b.macro.digest end
+  return true
+end
+
+local function Graph:c_global(decl: cmodel.Declaration, address: boolean, outputs: const {tir.Def}, span: source.Span)
+  local known = false
+  for i = 1, #self.module.ir.c_declarations do
+    if same_fact(decl, self.module.ir.c_declarations[i]) then known = true; break end
+  end
+  if not known or not decl.category then raise problem(span, "CDeclaration", "C value absent from this translation unit") end
+  if address then
+    case decl.category
+    when lvalue() then self:result(outputs, types.Type.foreign(cmodel.CType.pointer(decl.ty)), span); return
+    end
+    raise problem(span, "ReadonlyCValue", "address requires a persistent C lvalue")
+  end
+  case decl.category
+  when function_decl() then self:result(outputs, types.Type.foreign(cmodel.CType.pointer(decl.ty)), span)
+  else self:result(outputs, c_value(decl.ty), span) end
+end
+
+local function Graph:c_reference(input: tir.Def, target: cmodel.CType, outputs: const {tir.Def}, span: source.Span)
+  const src = foreign_type(input.ty, span)
+  case cmodel.normalized(target)
+  when pointer(item) then
+    const pointed, immutable = cmodel.normalized(item)
+    local compatible = pointed:same(cmodel.normalized(src))
+    case pointed when void_type() then compatible = true end
+    if immutable and compatible then
+      if self.module.physical then ordinary_carrier(input) end
+      self:result(outputs, types.Type.foreign(target), span)
+      return
+    end
+  end
+  raise problem(span, "CReference", "a temporary C value may only supply a matching const pointer")
+end
+
+local function Graph:readonly_global(address: tir.Def): boolean
+  const producer? = self:producer(address)
+  if producer then
+    case producer
+    when c_global_address(decl) then
+      if decl.category then case decl.category when lvalue(readonly) then return readonly end end
+    end
+  end
+  return false
+end
+
+local function Graph:field_address(address: tir.Def, path: const {cmodel.CField}, target: cmodel.CType,
+                                    outputs: const {tir.Def}, span: source.Span)
+  const producer? = self:producer(address)
+  local direct = false
+  if producer then case producer when address() then direct = true end end
+  local item = direct and pointer_item(address) or self:checked_address(address, span)
+  local immutable = self:readonly_global(address)
+  dense(path, span)
+  for i = 1, #path do
+    const field = path[i]
+    const _, readonly = cmodel.normalized(item)
+    immutable = immutable or readonly
+    self.module:check_field(types.Type.foreign(item), field, span, false)
+    if field.bit_width then raise problem(span, "BitfieldAddress", "cannot take a bitfield address") end
+    item = field.ty
+  end
+  case cmodel.normalized(target)
+  when pointer(dest) then
+    const _, readonly = cmodel.normalized(dest)
+    if (not immutable or readonly) and compatible_element(item, dest) then
+      self:result(outputs, types.Type.foreign(target), span)
+      return
+    end
+  end
+  raise problem(span, "CAddress", "member projection changes C qualifiers or element type")
+end
+
+local function embedded_type(ty: types.Type, span: source.Span): cmodel.CType
+  const raw = foreign_type(ty, span)
+  case cmodel.normalized(raw)
+  when tag(_, kind, complete) then
+    if complete and not lua_type(raw, "TValue") then
+      case kind when c_struct() then return raw when c_union() then return raw end
+    end
+  when array(item, count) then if count then return item end
+  end
+  raise problem(span, "EmbeddedField", "only an embedded C object can yield a typed interior pointer")
+end
+
+local function Graph:record_field(object: tir.Def, owner: types.Owner, field: types.Field,
+                                   output: tir.Def, span: source.Span)
+  if not raw(self.fn) or owner.module ~= self.module.ir.name or not udata_type(object.ty) then
+    raise problem(span, "RecordFieldOwner", "private storage projection requires a same-module raw owner")
+  end
+  const fields? = self.module.records[qualify(owner.module, owner.name)]
+  local present = false
+  if fields then
+    for i = 1, #fields do if same_field(field, fields[i]) then present = true; break end end
+  end
+  if not present then raise problem(span, "UnknownField", "unknown private field " .. field.name) end
+  const ct = foreign_type(output.ty, span)
+  if self.module.physical then
+    ordinary_carrier(object); ordinary_carrier(output)
+    self.module:layout(owner, span)
+  end
+  if abi.traced(field.ty) then
+    if lua_type(ct, "TValue") then return end
+  else
+    local scalar: string?
+    case field.ty
+    when integer() then scalar = "lua_Integer"
+    when float() then scalar = "lua_Number"
+    when nil_type() then scalar = "int"
+    when boolean() then scalar = "int"
+    when foreign(c) then
+      case cmodel.normalized(c)
+      when tag(_, kind) then
+        case kind when c_enum() then if ct:same(c) then return end
+        else if ct:same(cmodel.CType.pointer(c)) then return end end
+      when array(item, extent) then if extent and ct:same(cmodel.CType.pointer(item)) then return end
+      else if ct:same(c) then return end end
+    end
+    if scalar then
+      const facts? = self.module.ir.target.runtime_layout:scalar(scalar)
+      if facts then
+        case cmodel.normalized(ct)
+        when integer(rank, width, signed) then
+          if rank == facts.rank and width == facts.bits and signed == facts.signed then return end
+        when floating(kind) then case kind when f64() then if scalar == "lua_Number" and facts.bits == 64 then return end end
+        end
+      end
+    end
+  end
+  raise problem(span, "RecordFieldType", "private field projection does not match its physical storage")
+end

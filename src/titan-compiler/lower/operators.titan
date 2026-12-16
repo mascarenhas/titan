@@ -2,6 +2,9 @@
 -- float arithmetic from wrapping integer operations and never re-parses text.
 local function arithmetic(op: syntax.BinaryOp): tir.Arithmetic
   case op
+  when add() then return tir.Arithmetic.add()
+  when sub() then return tir.Arithmetic.sub()
+  when mul() then return tir.Arithmetic.mul()
   when div() then return tir.Arithmetic.div()
   when idiv() then return tir.Arithmetic.idiv()
   when mod() then return tir.Arithmetic.mod()

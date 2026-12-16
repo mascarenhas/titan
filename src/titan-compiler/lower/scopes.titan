@@ -1,0 +1,114 @@
+-- Scope storage never travels by value. Keep its original lexical home or
+-- owner across the outlined body and snapshot only the copyable token.
+local function builtin(ty: cmodel.CType): cmodel.Builtin?
+  case cmodel.normalized(ty) when tag(_, _, _, role) then return role end
+  return nil
+end
+
+local function storage_item(ty: types.Type): boolean
+  case ty
+  when foreign(ct) then
+    const role? = builtin(ct)
+    if role then case role when scope_storage() then return true end end
+  end
+  return false
+end
+
+local function token_type(ty: cmodel.CType): boolean
+  const role? = builtin(ty)
+  if role then case role when scope_token() then return true end end
+  return false
+end
+
+local function Unit:token_type(): types.Type
+  const declarations = self.checked.c_declarations
+  for i = 1, #declarations do
+    const decl = declarations[i]
+    if token_type(decl.ty) then return types.Type.foreign(decl.ty) end
+  end
+  raise "checked publication lacks its destination token descriptor"
+end
+
+local function Builder:scope_place(place: checker.PlacePlan, span: source.Span): tir.ScopePlace
+  case place
+  when binding(binding) then
+    if storage_item(binding.ty) then
+      const home = self.locations[binding]
+      self:use_home(home)
+      return tir.ScopePlace.local_storage(home)
+    end
+    return tir.ScopePlace.owned_storage(self:read(place, binding.ty, span))
+  when field(receiver, field) then
+    const owner = self:expression(receiver)
+    if storage_item(field.ty) then return tir.ScopePlace.field(owner, field) end
+    return tir.ScopePlace.owned_storage(self:define(tir.Op.field_read(owner, field), field.ty, span))
+  else raise "scope publication requires stable storage" end
+end
+
+local function Builder:publish(place: checker.PlacePlan, body: checker.Block, span: source.Span)
+  const storage = self:scope_place(place, span)
+  const token = self:define(tir.Op.scope_publish(storage), self.unit:token_type(), span)
+  const boundary = self:enter(body, nil, span, span)
+  self:statements(body)
+  if self.stopped then return end
+  self:begin_cleanup(boundary, span)
+  self:emit(tir.Op.scope_retract(storage, token), {}, span)
+  self:finish_cleanup(boundary, span)
+end
+
+local function adopted_edges(fn: tir.Func): (boolean, boolean)
+  local done, result = false, false
+  for i = 1, #fn.blocks do
+    case fn.blocks[i]:body().terminator
+    when adopt_done() then done = true
+    when ret() then result = true
+    end
+  end
+  return done, result
+end
+
+-- A raw frame has no Lua state and must not own a setjmp. Its C environment
+-- contains pointers to the actual captures and one typed result destination.
+-- Refusal and escaping failures both resume the optional raw alternative.
+local function Builder:adopt(token: checker.Expression, body: checker.Block, handler: checker.Handler,
+                              otherwise: checker.Block?, captures: const {checker.Binding}, span: source.Span)
+  const input = self:expression(token)
+  const ordinal = #self.unit.helpers + 1
+  const owners: {tir.Home}, types_in: {types.Type} = {}, {}
+  for i = 1, #captures do
+    const binding = captures[i]
+    owners[i], types_in[i] = self.locations[binding], binding.ty
+  end
+  const role = tir.Role.adopt(ordinal, types_in as const {types.Type})
+  const signature = types.Signature({}, nil, self.results, nil)
+  const symbol = types.Callable(self.unit.name, nil, "<adopt." .. ordinal .. ">", {}, nil, signature, signature)
+  const guarded = checker.Statement(span, checker.StatementKind.protected(body, handler, nil))
+  const checked = checker.Function(symbol, {}, checker.Block({guarded}, span), span)
+  const helper? = function_body(checked, role, self.unit, self.cancel, nil, captures)
+  if not helper then self.stopped = true; return end
+  self.unit.helpers[ordinal] = helper
+  const normal, returned = adopted_edges(helper)
+  const parent = self.current
+  local done: Draft?, result: tir.ExitEdge?
+  if normal then done = self:block(span, Incoming.path(parent)) end
+  if returned then
+    const deliver = self:block(span, Incoming.path(parent))
+    const defs: {tir.Def} = {}
+    for i = 1, #self.results do
+      defs[i] = tir.Def(self.results[i], nil, span)
+      deliver.parameters[i] = tir.Def(self.results[i], nil, span)
+    end
+    const values = defs as const {tir.Def}
+    result = tir.ExitEdge(values, tir.Edge(deliver.block, values))
+    deliver.exit = tir.Term.ret(deliver.parameters as const {tir.Def})
+  end
+  const refused = self:block(otherwise and otherwise.span or span, Incoming.path(parent))
+  parent.exit = tir.Term.adopt(input, symbol, owners as const {tir.Home}, done and tir.Edge(done.block, {}),
+                               result, tir.Edge(refused.block, {}), span)
+  self.current = refused
+  if otherwise then self:statements(otherwise) end
+  if done then
+    if self.current.exit then self.current = done
+    else self.current = self:block(span, Incoming.join({done, self.current}, {})) end
+  end
+end

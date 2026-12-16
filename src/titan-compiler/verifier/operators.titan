@@ -138,7 +138,12 @@ end
 -- value. A float recurrence uses a fresh directional limit comparison.
 local function Graph:controls(a: tir.Def, limit: tir.Def, step: tir.Def, integer: boolean,
                               advance: boolean, out: const {tir.Def}, span: source.Span)
-  const ty = integer and integer_type or float_type
+  local ty = integer and integer_type or float_type
+  case self.fn.role
+  when raw() then
+    if not c_numeric(a.ty) or integer then raise problem(span, "ForControl", "raw recurrence requires a C number") end
+    ty = a.ty
+  end
   operand(ty, self.module.physical, a)
   operand(ty, self.module.physical, limit)
   operand(ty, self.module.physical, step)

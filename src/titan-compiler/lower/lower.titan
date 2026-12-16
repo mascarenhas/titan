@@ -214,7 +214,7 @@ local function Builder:define(op: tir.Op, ty: types.Type, span: source.Span): ti
 end
 
 local function function_body(fn: checker.Function, role: tir.Role, unit: Unit, cancel: diagnostic.Cancel,
-                               literal: checker.Closure?): tir.Func?
+                               literal: checker.Closure?, borrowed: (const {checker.Binding})?): tir.Func?
   const entry = draft(fn.span, Incoming.entry())
   const results = fn.symbol.declared.results
   local owner_scheme? = unit:owner_scheme(fn.symbol)
@@ -229,6 +229,12 @@ local function function_body(fn: checker.Function, role: tir.Role, unit: Unit, c
   if fn.symbol.declared.flex then builder.flex = builder:backing(fn.symbol.declared.flex, 200, fn.span) end
   const crosses = builder:prepare_storage(fn)
   if literal then builder:read_captures(literal, crosses) end
+  if borrowed then
+    for i = 1, #borrowed do
+      const binding = borrowed[i]
+      builder.locations[binding] = builder:home(binding.ty, tir.HomeKind.external(i), binding.span)
+    end
+  end
   local offset = 0
   if fn.receiver then
     builder:storage(fn.receiver)
@@ -245,6 +251,9 @@ local function function_body(fn: checker.Function, role: tir.Role, unit: Unit, c
   end
   builder:statements(fn.body)
   if builder.stopped then return nil end
+  if not builder.current.exit then
+    case role when adopt() then builder.current.exit = tir.Term.adopt_done() end
+  end
   if not builder.current.exit then
     if builder.flex then builder:emit(tir.Op.flex_begin(builder.flex), {}, fn.body.span) end
     if #results == 0 then builder:return_values({}, fn.body.span)
@@ -284,7 +293,7 @@ function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel,
                obligations: (const {string})?, link: types.LinkGroup?): diagnostic.Result<|tir.TirModule|>
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
   const functions: {tir.Func} = {}
-  const unit = Unit(checked.name, {}, {}, {}, 0, checked.requirements, checked:source_shapes(), checked, {})
+  const unit = Unit(checked.name, {}, {}, {}, 0, checked.requirements, checked:source_shapes(), checked, {}, {})
   for i = 1, #checked.functions do
     const fn? = function_body(checked.functions[i], tir.Role.body(), unit, cancel)
     if not fn then return diagnostic.Result.cancelled() end
@@ -304,6 +313,7 @@ function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel,
     if not fn then return diagnostic.Result.cancelled() end
     functions[#functions + 1] = fn
   end
+  for i = 1, #unit.helpers do functions[#functions + 1] = unit.helpers[i] end
   -- Registration discovers nested literal bodies without adding a compiler
   -- stack frame per escaping function. Never publish an incomplete body.
   local i = 1

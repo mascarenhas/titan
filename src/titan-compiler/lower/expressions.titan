@@ -12,6 +12,10 @@ local function conversion_type(input: tir.Def, plan: types.Conversion): types.Ty
   when int_to_float() then return float_type
   when wrap(ty) then return ty
   when foreign(ct) then return types.Type.foreign(ct)
+  when to_tvalue(ct) then return types.Type.foreign(ct)
+  when to_udata(ct) then return types.Type.foreign(ct)
+  when from_tvalue(ty) then return ty
+  when from_udata(ty) then return ty
   end
 end
 
@@ -158,7 +162,27 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
   when constant(item) then
     case ty when foreign() then return self:define(tir.Op.c_constant(item), ty, span), nil end
     return self:define(tir.Op.constant(item), ty, span), nil
-  when read(place) then return self:read(place, ty, span), nil
+  when read(place) then
+    const value = self:read(place, ty, span)
+    if anchor and self.borrows then
+      const owner? = self.borrows[value]
+      if owner then self:anchor(owner, anchor, span) end
+    end
+    return value, nil
+  when lua_state() then return self:define(tir.Op.lua_state(), ty, span), nil
+  when module_ref() then return self:define(tir.Op.module_self(), ty, span), nil
+  when c_truth(input) then return self:define(tir.Op.c_truth((self:expression(input))), boolean_type, span), nil
+  when record_field(object, owner, field) then
+    return self:define(tir.Op.record_field(self:expression(object), owner, field), ty, span), nil
+  when c_address(place) then return self:field_address(place, ty, span, anchor), nil
+  when c_reference(input) then
+    case ty
+    when foreign(pointer) then
+      const scalar = self:expression(input)
+      const ref = self:define(tir.Op.c_reference(scalar, pointer), ty, span)
+      case self.role when raw() then else self:companion(ref, scalar) end
+      return ref, nil
+    else raise "C rvalue reference requires a const pointer" end
   when lambda(closure) then return self:lambda(closure, ty, span), nil
   when dots_count() then return self:define(tir.Op.dots_count(self:input_tail()), integer_type, span), nil
   when dots_index(key) then
@@ -187,16 +211,21 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     return self:define(tir.Op.mul_wrap(a, b), ty, token), nil
   when binary(operator, left, right) then
     const a, b = self:expression(left), (self:expression(right))
+    case ty when foreign() then return self:define(tir.Op.c_binary(arithmetic(operator), a, b), ty, token), nil end
     return self:define(tir.Op.arithmetic(arithmetic(operator), a, b), ty, token), nil
   when compare(operator, left, right, mode) then
     -- A direct fixed C array comparison uses the actual address, not a
     -- fresh by-value snapshot for each appearance of the same variable.
     const a, b = self:c_base(left), self:c_base(right)
-    const result = self:define(tir.Op.compare(predicate(operator), a, b, mode), ty, token)
+    local op = tir.Op.compare(predicate(operator), a, b, mode)
+    case mode when foreign() then op = tir.Op.c_compare(predicate(operator), a, b) end
+    const result = self:define(op, ty, token)
     self:keep_owner(a, token); self:keep_owner(b, token)
     return result, nil
   when unary(operator, input) then
-    return self:define(tir.Op.unary(unary(operator), (self:expression(input))), ty, token), nil
+    const operand = self:expression(input)
+    case ty when foreign() then return self:define(tir.Op.c_unary(unary(operator), operand), ty, token), nil end
+    return self:define(tir.Op.unary(unary(operator), operand), ty, token), nil
   when logical(left, right, is_and, short_nil) then
     return self:logical(left, right, is_and, short_nil, ty, token), nil
   when length(input) then return self:define(tir.Op.length((self:expression(input))), ty, token), nil
@@ -269,6 +298,23 @@ local function Builder:expression(expr: checker.Expression, anchor: checker.Bind
     const fields = self:project(actuals, slots, span)
     return self:define(tir.Op.alloc_record(owner, fields), ty, span), nil
   when convert(inner, plan) then
+    -- A C arithmetic operand can decay a fixed array implicitly. Comparing
+    -- two reads of the same array must compare its real storage twice.
+    case plan
+    when foreign(target) then
+      case inner.ty
+      when foreign(base) then
+        case cmodel.normalized(base)
+        when array() then
+          case cmodel.normalized(target) when pointer() then
+            const input = self:c_base(inner)
+            const converted = self:adjust(input, plan, span)
+            if self.borrows and self.borrows[input] then self:companion(converted, self.borrows[input]) end
+            return converted, nil
+          end
+        end
+      end
+    end
     const input, run? = self:expression(inner, anchor)
     const output = self:adjust(input, plan, span)
     if self.borrows and self.borrows[input] then self.borrows[output] = self.borrows[input] end

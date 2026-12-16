@@ -55,7 +55,9 @@ local function Builder:latch(rec: Recurrence, loop: Loop, span: source.Span)
   local latch = self:block(span, Incoming.path(parent))
   parent.exit = tir.Term.jump(tir.Edge(latch.block, {}))
   self.current = latch
-  if loop.poll then self:emit(tir.Op.gc_poll(), {}, span); latch = self.current end
+  if loop.poll then
+    case self.role when raw() then else self:emit(tir.Op.gc_poll(), {}, span); latch = self.current end
+  end
   rec.latch = latch
   self.current = parent
 end

@@ -16,11 +16,16 @@ local function numeric(ty: cmodel.CType): boolean
   when integer() then return true
   when plain_char() then return true
   when floating() then return true
+  when tag(_, kind) then case kind when c_enum() then return true else return false end
   else return false end
 end
 
 local function to_c(from: types.Type, to: cmodel.CType): boolean
-  case from when foreign(input) then return numeric(input) and numeric(to) end
+  case from
+  when foreign(input) then
+    if numeric(input) and numeric(to) then return true end
+    return pointer_conversion(input, to)
+  end
   case cmodel.normalized(to)
   when integer() then return from:same(integer_type)
   when plain_char() then return from:same(integer_type)
@@ -39,6 +44,7 @@ local function from_c(input: types.Type, target: types.Type): boolean
     when floating() then return target:same(float_type)
     when c_bool() then return target:same(boolean_type) or target:same(integer_type)
     when pointer() then return target:same(boolean_type)
+    when tag(_, kind) then case kind when c_enum() then return target:same(integer_type) end
     end
   end
   return false
@@ -54,6 +60,17 @@ local function Graph:c_constant(item: types.Constant, output: tir.Def, span: sou
   case output.ty
   when foreign(ty) then
     if to_c(literal_type(item), ty) then return end
+    case item
+    when string() then
+      case self.fn.role
+      when raw() then
+        case cmodel.normalized(ty)
+        when pointer(pointee) then
+          const char, immutable = cmodel.normalized(pointee)
+          case char when plain_char() then if immutable then return end end
+        end
+      end
+    end
   end
   raise problem(span, "CLiteral", "C literal has an incompatible scalar type")
 end
@@ -68,7 +85,10 @@ local function Graph:address(home: tir.Home, output: tir.Def, span: source.Span)
       when foreign(source) then
         const a, ac, av = cmodel.normalized(source)
         const b, bc, bv = cmodel.normalized(target)
-        if (not ac or bc) and (not av or bv) and a:same(b) then return end
+        if (not ac or bc) and (not av or bv) then
+          if a:same(b) then return end
+          case b when void_type() then if not element_of(a) then return end end
+        end
       end
     end
   end
@@ -285,6 +305,18 @@ local function raw_instruction(inst: tir.Inst)
   case inst.op
   when c_constant() then return
   when c_cast() then return
+  when c_binary() then return
+  when c_unary() then return
+  when c_compare() then return
+  when c_truth() then return
+  when c_global() then return
+  when c_global_address() then return
+  when c_reference() then return
+  when c_field_address() then return
+  when c_member() then return
+  when record_field() then return
+  when for_init() then return
+  when for_step() then return
   when c_literal() then return
   when c_storage() then return
   when c_subarray() then return
@@ -317,6 +349,7 @@ local function Graph:raw_blocks()
     when jump() then
     when branch() then
     when ret() then
+    when adopt() then
     when invoke(op, _, failure, abandon, span) then
       case op
       when foreign() then

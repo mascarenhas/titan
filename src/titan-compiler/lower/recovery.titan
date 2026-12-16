@@ -67,6 +67,10 @@ local function Builder:storage_in(block: checker.Block, pending: {checker.Block}
         case places[j] when binding(binding) then self.assigned[binding] = true end
       end
     when scope(body) then if self:storage_in(body, pending) then crosses = true end
+    when publish(_, body) then pending[#pending + 1] = body; crosses = true
+    when adopt(_, _, _, otherwise, captures) then
+      if otherwise then self:storage_in(otherwise, pending) end
+      for j = 1, #captures do self:carry(captures[j]) end
     when while_loop(_, body) then if self:storage_in(body, pending) then crosses = true end
     when repeat_loop(body) then
       if self:storage_in(body, pending) then crosses = true; self:repeat_tail(body) end

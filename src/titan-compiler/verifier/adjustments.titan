@@ -58,6 +58,10 @@ local function scalar_shape(from: types.Type, to: types.Type, plan: types.Conver
     return to:same(target) and (to:same(value_type) or to:same(from:optional()) or
                                (from:same(nil_type) and to:accepts_nil()))
   when foreign(raw) then return to_c(from, raw) and to:same(types.Type.foreign(raw))
+  when to_tvalue(ct) then return lua_type(ct, "TValue") and to:same(types.Type.foreign(ct)) and boxable(from)
+  when from_tvalue(ty) then return tvalue_type(from) and to:same(ty) and boxable(to)
+  when to_udata(ct) then return udata_type(to) and to:same(types.Type.foreign(ct)) and userdata(from)
+  when from_udata(ty) then return udata_type(from) and to:same(ty) and (userdata(to) or to:same(value_type))
   end
 end
 

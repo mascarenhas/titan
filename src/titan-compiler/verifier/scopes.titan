@@ -1,0 +1,154 @@
+local function builtin_type(ty: cmodel.CType, token: boolean, key: string): boolean
+  case cmodel.normalized(ty)
+  when tag(origin, kind, complete, role) then
+    if not complete or not role or origin.scope ~= "file" or origin.relative_path ~= "titan/scope.h" or
+       strings.sub(origin.root, 1, 37) ~= key .. "pack:" or #origin.root <= 37 then return false end
+    for i = 38, #origin.root do
+      const byte = strings.byte(origin.root, i)
+      if byte < 48 or byte > 57 or (i == 38 and byte == 48) then return false end
+    end
+    case kind when c_struct() then else return false end
+    case origin.namespace when tag() then else return false end
+    case role
+    when scope_storage() then return not token and origin.name == "titan_scope"
+    when scope_token() then return token and origin.name == "titan_scope_token"
+    end
+  end
+  return false
+end
+
+local function Graph:scope_token(token: tir.Def, span: source.Span)
+  if not builtin_type(foreign_type(token.ty, span), true, self.module.ir.target.abi_key) then
+    raise problem(span, "ScopeToken", "expected an authenticated destination scope token")
+  end
+  if self.module.physical then ordinary_carrier(token) end
+end
+
+local function Graph:scope_place(place: tir.ScopePlace, span: source.Span)
+  local storage: cmodel.CType?
+  case place
+  when local_storage(home) then
+    self:plain_home(home, span)
+    storage = foreign_type(home.ty, span)
+  when owned_storage(owner) then
+    if self.module.physical then ordinary_carrier(owner) end
+    case owner.ty when owned(raw) then case cmodel.normalized(raw) when pointer(item) then storage = item end end
+  when field(owner, field) then
+    if field.is_const then raise problem(span, "PublishStorage", "cannot publish through a const field") end
+    storage = foreign_type(self.module:field(owner, field, span), span)
+    if self.module.physical then self.module:storage(owner, field, span) end
+  end
+  if storage and builtin_type(storage, false, self.module.ir.target.abi_key) then
+    const _, immutable = cmodel.normalized(storage)
+    if not immutable then return end
+  end
+  raise problem(span, "PublishStorage", "publication requires the original mutable scope storage")
+end
+
+local function same_place(a: tir.ScopePlace, b: tir.ScopePlace): boolean
+  if a == b then return true end
+  case a
+  when local_storage(home) then case b when local_storage(other) then return home == other end
+  when owned_storage(owner) then case b when owned_storage(other) then return owner == other end
+  when field(owner, field) then case b when field(other, member) then return owner == other and same_field(field, member) end
+  end
+  return false
+end
+
+-- The invoker cannot cross the outlining boundary until its published
+-- token is saved. Force every normal path through the same cleanup and
+-- forbid executing its retract with another slot or an arbitrary token.
+local function Graph:publication(node: Node, place: tir.ScopePlace, normal: tir.ExitEdge, span: source.Span)
+  const next = self.nodes[normal.continuation.target]
+  if #next.incoming ~= 1 or #normal.produced ~= 1 or normal.continuation.arguments[1] ~= normal.produced[1] then
+    raise problem(span, "ScopeLifetime", "publication must preserve the exact token")
+  end
+  case next.body.terminator
+  when invoke(op) then
+    case op
+    when protect(region) then
+      if region.cleanup and region.parent == node.body.scope then
+        const cleanup = self.nodes[region.cleanup].body
+        local retracted = false
+        for i = 1, #cleanup.instructions do
+          case cleanup.instructions[i].op
+          when scope_retract(original, snapshot) then
+            if retracted or snapshot ~= next.body.parameters[1] or not same_place(place, original) then
+              raise problem(span, "ScopeLifetime", "mismatched or duplicate scope retraction")
+            end
+            retracted = true
+          when resume_exit() then if retracted then return end
+          end
+        end
+      end
+    end
+  end
+  raise problem(span, "ScopeLifetime", "publication must retract in its own protected cleanup")
+end
+
+local function Graph:adopt_entry(captures: const {types.Type}, params: const {tir.Def}, span: source.Span)
+  const fn = self.fn
+  if fn.symbol.receiver or #fn.symbol.declared.inputs ~= 0 or fn.symbol.declared.flex or fn.symbol.declared.vararg or
+     not fn.symbol.declared:same(fn.symbol.erased) or #fn.symbol.declared.results > 1 then
+    raise problem(span, "AdoptSignature", "expected an ordinary adopted helper with at most one C result")
+  end
+  if #fn.symbol.declared.results == 1 then foreign_type(fn.symbol.declared.results[1], span) end
+  if self.module.physical then
+    const signature = abi.adopt_signature()
+    if not fn.signature or not fn.signature:same(signature) then raise problem(span, "AdoptSignature", "wrong adoption ABI") end
+    carriers(params, signature.parameters, span)
+    expect(params[1], opaque_pointer); expect(params[2], value_type); expect(params[3], value_type); expect(params[4], opaque_pointer)
+  elseif fn.signature or #params ~= 0 then raise problem(span, "AdoptSignature", "parent captures require shared homes") end
+  local count = 0
+  const seen: {integer: boolean} = {}
+  for i = 1, #fn.homes do
+    const home = fn.homes[i]
+    case home.kind
+    when external(ordinal) then
+      if not captures[ordinal] or not captures[ordinal]:same(home.ty) or seen[ordinal] then
+        raise problem(home.span, "AdoptCapture", "invalid adoption capture ordinal or storage type")
+      end
+      foreign_type(home.ty, home.span)
+      seen[ordinal], count = true, count + 1
+    end
+  end
+  if count ~= #captures then raise problem(span, "AdoptCapture", "not all external C homes were bound") end
+end
+
+local function Graph:adopt(token: tir.Def, helper: types.Callable, captures: const {tir.Home}, done: tir.Edge?,
+                            result: tir.ExitEdge?, refused: tir.Edge, span: source.Span)
+  if not raw(self.fn) then raise problem(span, "AdoptEntry", "only a raw frame can adopt a scope") end
+  self:scope_token(token, span)
+  const nested? = self.module.adopters[helper]
+  if not nested then raise problem(span, "AdoptEntry", "unknown or ordinary adoption helper") end
+  local completes, returns = false, false
+  for i = 1, #nested.blocks do
+    const body? = nested.blocks[i]:body()
+    if not body then raise problem(span, "UnsealedBlock", "unfinished adoption helper") end
+    case body.terminator when ret() then returns = true when adopt_done() then completes = true end
+  end
+  if completes ~= (done ~= nil) or returns ~= (result ~= nil) or #refused.arguments > 0 or (done and #done.arguments > 0) then
+    raise problem(span, "AdoptExit", "adoption result does not match the helper's actual exits")
+  end
+  const shape = helper.declared
+  const results = self.fn.symbol.declared.results
+  if #shape.results ~= #results or (#results == 1 and not shape.results[1]:same(results[1])) then
+    raise problem(span, "AdoptResult", "adopted return must match the enclosing C return type")
+  end
+  if result then
+    arguments(result.produced, results, span)
+    if self.module.physical then result_tuple(result.produced, shape, span) end
+  end
+  dense(captures, span)
+  case nested.role
+  when adopt(_, slots) then
+    if #slots ~= #captures then raise problem(span, "AdoptCapture", "wrong size of adoption environment") end
+    const seen: {tir.Home: boolean} = {}
+    for i = 1, #slots do
+      const slot = captures[i]
+      self:plain_home(slot, span)
+      if not slot.ty:same(slots[i]) or seen[slot] then raise problem(span, "AdoptCapture", "incorrect C capture storage") end
+      seen[slot] = true
+    end
+  end
+end

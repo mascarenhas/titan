@@ -10,6 +10,7 @@ local record Unit
   const source_shapes: const {types.Export}
   const checked: checker.CheckedModule
   const literals: {Literal}
+  const helpers: {tir.Func}
 end
 
 local function Unit:forward(adapter: cmodel.Adapter): cmodel.Adapter

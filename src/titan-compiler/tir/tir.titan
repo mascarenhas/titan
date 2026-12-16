@@ -74,6 +74,7 @@ union Role
   strict_entry()
   protected_body(ordinal: integer)
   raw(symbol: types.RawEntry)
+  adopt(ordinal: integer, captures: const {types.Type})
   adapter()
 end
 
@@ -166,6 +167,14 @@ record Choice
   const target: Edge
 end
 
+--- The effective address of a published scope is selected before entering
+-- the block. Owned or embedded storage keeps its original owner anchored.
+union ScopePlace
+  local_storage(home: Home)
+  owned_storage(owner: Def)
+  field(owner: Def, field: types.Field)
+end
+
 union Term
   jump(Edge)
   branch(condition: Def, yes: Edge, no: Edge)
@@ -175,6 +184,9 @@ union Term
   raise_error(payload: Def, mode: TraceMode, exit: ExitEdge?, span: source.Span)
   leave(region: Region, edge: Edge)
   dispatch(region: Region, arms: const {Resume})
+  adopt(token: Def, helper: types.Callable, captures: const {Home}, done: Edge?, returned: ExitEdge?,
+        refused: Edge, span: source.Span)
+  adopt_done()
   propagate(error: Def, trace: Def)
   unwind()
   unreachable()
@@ -194,6 +206,7 @@ union HomeKind
   tail_backing(roots: Home?)
   tail_roots(capacity: integer)
   foreign_auto()
+  external(ordinal: integer)
 end
 
 record Region
@@ -347,6 +360,22 @@ union Op
   from_foreign(input: Def, target: types.Type)
   c_constant(value: types.Constant)
   c_cast(input: Def, target: cmodel.CType)
+  c_binary(op: Arithmetic, left: Def, right: Def)
+  c_unary(op: Unary, input: Def)
+  c_compare(op: Predicate, left: Def, right: Def)
+  c_truth(input: Def)
+  c_global(declaration: cmodel.Declaration)
+  c_global_address(declaration: cmodel.Declaration)
+  c_reference(input: Def, target: cmodel.CType)
+  c_field_address(address: Def, path: const {cmodel.CField}, target: cmodel.CType)
+  c_member(address: Def, field: cmodel.CField)
+  lua_state()
+  module_self()
+  record_field(object: Def, owner: types.Owner, field: types.Field)
+  embedded(owner: Def, field: types.Field)
+  scope_publish(place: ScopePlace)
+  scope_token(place: ScopePlace)
+  scope_retract(place: ScopePlace, token: Def)
   c_literal(layout: cmodel.CRecordLayout, fields: const {CInit})
   c_read(receiver: Def, field: cmodel.CField)
   c_write(home: Home, path: const {cmodel.CField}, input: Def)

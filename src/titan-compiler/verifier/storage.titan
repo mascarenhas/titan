@@ -71,8 +71,13 @@ local function saved_homes(action: tir.Action, visit: function(tir.Home))
   end
 end
 
-local function before(node: Node, states: {Node: State}): Slots
+local function before(node: Node, states: {Node: State}, fn: tir.Func): Slots
   const slots = Slots({}, {}, {}, {})
+  if node.block == fn.entry then
+    for i = 1, #fn.homes do
+      case fn.homes[i].kind when external() then slots.initialized[fn.homes[i]] = true end
+    end
+  end
   local first = true
   for i = 1, #node.incoming do
     const arc = node.incoming[i]
@@ -166,7 +171,7 @@ local function Graph:slot_contents(states: {Node: State})
     for i = 1, #self.order do
       const node = self.order[i]
       const state = states[node]
-      const slots, code = before(node, states), node.body.instructions
+      const slots, code = before(node, states, self.fn), node.body.instructions
       for j = 1, #code do update(slots, code[j].op) end
       if changed_slots(state.out, slots) then state.out, changed = slots, true end
     end
@@ -190,7 +195,7 @@ local function Graph:rooted(slots: Slots, def: tir.Def): boolean
 end
 
 local function Graph:check_storage(node: Node, states: {Node: State})
-  const slots, code = before(node, states), node.body.instructions
+  const slots, code = before(node, states, self.fn), node.body.instructions
   for i = 2, #node.incoming do
     if not same_homes(slots.pins, states[node.incoming[i].origin].out.pins) then
       raise problem(node.block.span, "PinScope", "predecessors disagree on the live lifetime pins")
@@ -283,7 +288,7 @@ local function Graph:storage()
     const node = self.order[i]
     if self.module.physical then self:check_storage(node, states)
     else
-      const slots = before(node, states)
+      const slots = before(node, states, self.fn)
       for j = 1, #node.body.instructions do
         const inst = node.body.instructions[j]
         cell_use(slots, inst.op, inst.span)

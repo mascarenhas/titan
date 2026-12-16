@@ -63,6 +63,9 @@ local function Graph:entry()
   const sig = self.module.physical and symbol.erased or symbol.declared
   local start = 1
   case fn.role
+  when adopt(_, captures) then
+    self:adopt_entry(captures, params, span)
+    return
   when raw(raw) then
     self:raw_entry(raw, params, span)
     return
@@ -146,6 +149,7 @@ local function Graph:terminator(node: Node)
     if not effect.raises and not effect.suspends then raise problem(origin, "PureInvoke", "operation has no nonlocal exit") end
     self:operation(op, normal.produced, origin, node.body.inline_frame)
     case op
+    when scope_publish(place) then self:publication(node, place, normal, origin)
     when protect(region, entry) then
       if region.parent ~= node.body.scope or normal.continuation.target ~= entry or
          self.nodes[entry].body.scope ~= region or #normal.continuation.arguments ~= 0 or
@@ -161,6 +165,11 @@ local function Graph:terminator(node: Node)
         end
       end
     end
+  when adopt(token, helper, captures, done, result, refused, at) then
+    self:adopt(token, helper, captures, done, result, refused, at)
+  when adopt_done() then
+    case self.fn.role when adopt() then else raise problem(span, "AdoptExit", "outside an adopted helper") end
+    if node.body.scope or node.body.inline_frame then raise problem(span, "AdoptExit", "adopted exit bypassed a boundary") end
   when ret(results) then
     if node.body.inline_frame then raise problem(span, "InlineExit", "inline return escaped the enclosing function") end
     dense(results, span)

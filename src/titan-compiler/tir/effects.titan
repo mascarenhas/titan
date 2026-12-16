@@ -62,7 +62,8 @@ function effects(op: Op): abi.Effects
   when unary() then return pure
   when is_nil() then return pure
   when length(owner) then case owner.ty when map() then return call else return read end
-  when for_init() then return guard
+  when for_init(_, _, _, mode) then
+    case mode when c_integer() then return pure when c_floating() then return pure else return guard end
   when for_step() then return pure
   when number_text() then return poll:effects()
   when concat() then return poll:effects()
@@ -70,6 +71,11 @@ function effects(op: Op): abi.Effects
   when convert(input, plan) then
     case plan
     when identity() then return pure
+    when to_tvalue() then
+      case input.ty when foreign() then return guard else return read end
+    when from_tvalue(ty) then case ty when value() then return read else return guard end
+    when to_udata() then return read
+    when from_udata(ty) then case ty when value() then return read else return guard end
     when int_to_float() then return pure
     when wrap() then return pure
     when test() then return pure
@@ -123,6 +129,22 @@ function effects(op: Op): abi.Effects
     return pure
   when c_constant() then return pure
   when c_cast() then return pure
+  when c_binary() then return pure
+  when c_unary() then return pure
+  when c_compare() then return pure
+  when c_truth() then return pure
+  when c_global() then return read
+  when c_global_address() then return read
+  when c_reference() then return write
+  when c_field_address() then return read
+  when c_member() then return read
+  when lua_state() then return pure
+  when module_self() then return pure
+  when record_field() then return read
+  when embedded() then return read
+  when scope_publish() then return guard
+  when scope_token() then return read
+  when scope_retract() then return write
   when c_literal() then return pure
   when c_read() then return read
   when c_write() then return write

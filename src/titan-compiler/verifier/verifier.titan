@@ -1,5 +1,6 @@
 --- Verify the immutable graph being handed off, not facts cached by a builder.
 local iteration = import "iteration"
+local strings = import "string"
 local diagnostic = import "titan-compiler.diagnostic"
 local source = import "titan-compiler.source"
 local cmodel = import "titan-compiler.cmodel"
@@ -42,6 +43,7 @@ local record Module
   const globals: {string: types.Type}
   const immutable: {string: boolean}
   const lambdas: {types.Callable: tir.Role}
+  const adopters: {types.Callable: tir.Func}
   const records: {string: const {types.Field}}
   const unions: {string: UnionShape}
   const interfaces: {string: const {types.Callable}}
@@ -189,7 +191,7 @@ local function Module:collect()
     end
   end
   self:source_overlays()
-  local have_init, ordinal = false, 0
+  local have_init, ordinal, adopters = false, 0, 0
   for i = 1, #ir.functions do
     const fn = ir.functions[i]
     if fn.symbol.module ~= ir.name then raise problem(fn.entry.span, "FunctionOwner", "function belongs to another module") end
@@ -217,6 +219,13 @@ local function Module:collect()
       end
       have_init = true
     when raw(symbol) then self:declare_raw(fn, symbol)
+    when adopt(id, captures) then
+      adopters = adopters + 1
+      if id ~= adopters or self.adopters[fn.symbol] or fn.symbol.owner or fn.symbol.receiver then
+        raise problem(fn.entry.span, "AdoptEntry", "duplicate or unscoped adopter")
+      end
+      dense(captures, fn.entry.span)
+      self.adopters[fn.symbol] = fn
     when protected_body(ordinal) then
       if ordinal < 1 then raise problem(fn.entry.span, "BodyOrdinal", "outlined body ordinal must be positive") end
     end
@@ -255,7 +264,7 @@ local function verify(ir: tir.TirModule, physical: boolean, cancel: diagnostic.C
   const module: Module = {
     ir = ir, physical = physical, calls = {}, globals = {}, immutable = {}, records = {}, literals = {},
     unions = {}, interfaces = {}, schemes = {}, prefixes = {}, tags = {}, checked_variants = {}, erased = {},
-    layouts = {}, raw = {}, public_raw = {}, bridges = {}, lambdas = {},
+    layouts = {}, raw = {}, public_raw = {}, bridges = {}, lambdas = {}, adopters = {},
   }
   module:collect()
   for i = 1, #ir.functions do

@@ -144,7 +144,7 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
     when raw() then
       case input.ty
       when foreign(from) then
-        if numeric(from) and numeric(target) then
+        if (numeric(from) and numeric(target)) or pointer_conversion(from, target) then
           if self.module.physical then ordinary_carrier(input) end
           self:result(outputs, types.Type.foreign(target), span)
           return
@@ -152,6 +152,54 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
       end
     end
     raise problem(span, "RawCast", "unchecked numeric conversions require a raw C body")
+  when lua_state() then
+    const value = single(outputs, span)
+    if raw(self.fn) or not lua_type(pointer_item(value), "lua_State") then
+      raise problem(span, "LuaState", "current state requires the actual Lua state carrier")
+    end
+    if physical_phase then ordinary_carrier(value) end
+  when module_self() then
+    const value = single(outputs, span)
+    if raw(self.fn) or not udata_type(value.ty) then raise problem(span, "LuaModule", "invalid module carrier") end
+    if physical_phase then ordinary_carrier(value) end
+  when c_binary(kind, a, b) then self:c_arithmetic(kind, a, b, single(outputs, span), span)
+  when c_unary(kind, input) then
+    if not c_numeric(input.ty) then raise problem(span, "COperator", "expected promoted numeric unary operand") end
+    case kind
+    when bit_not() then if not integral(input.ty) then raise problem(span, "COperator", "expected C integer") end
+    when logical_not() then raise problem(span, "COperator", "logical operation requires a truth test")
+    end
+    if physical_phase then ordinary_carrier(input) end
+    self:result(outputs, input.ty, span)
+  when c_compare(kind, a, b) then self:c_compare(kind, a, b, outputs, span)
+  when c_truth(input) then
+    const ct = foreign_type(input.ty, span)
+    if not numeric(ct) and not element_of(ct) then raise problem(span, "CTruth", "condition requires a C scalar") end
+    if physical_phase then ordinary_carrier(input) end
+    self:result(outputs, boolean_type, span)
+  when c_global(decl) then self:c_global(decl, false, outputs, span)
+  when c_global_address(decl) then self:c_global(decl, true, outputs, span)
+  when c_reference(input, target) then self:c_reference(input, target, outputs, span)
+  when c_field_address(address, path, target) then self:field_address(address, path, target, outputs, span)
+  when c_member(address, field) then
+    self.module:check_field(c_value(self:checked_address(address, span)), field, span, false)
+    self:result(outputs, c_value(field.ty), span)
+  when scope_publish(place) then
+    self:scope_place(place, span)
+    self:scope_token(single(outputs, span), span)
+  when scope_token(place) then
+    self:scope_place(place, span)
+    self:scope_token(single(outputs, span), span)
+  when scope_retract(place, token) then
+    self:scope_place(place, span)
+    self:scope_token(token, span)
+    no_result(outputs, span)
+  when embedded(owner, field) then
+    const ty = self.module:field(owner, field, span)
+    const target = embedded_type(ty, span)
+    self:result(outputs, types.Type.foreign(cmodel.CType.pointer(target)), span)
+    if physical_phase then ordinary_carrier(owner); self.module:storage(owner, field, span) end
+  when record_field(object, owner, field) then self:record_field(object, owner, field, single(outputs, span), span)
   when c_literal(layout, fields) then self:c_literal(layout, fields, single(outputs, span), span)
   when c_read(receiver, field) then
     self.module:check_field(receiver.ty, field, span, false)
@@ -178,7 +226,9 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
   when c_store(address, path, input) then
     const item = self:checked_address(address, span)
     const _, immutable = cmodel.normalized(item)
-    if immutable then raise problem(span, "ConstCElement", "cannot store through a const C address") end
+    if immutable or self:readonly_global(address) then
+      raise problem(span, "ConstCElement", "cannot store through a const C address")
+    end
     operand(self.module:path_type(c_value(item), path, span, true), physical_phase, input)
     no_result(outputs, span)
   when root_clear(slot) then self:home(slot, true); no_result(outputs, span)
@@ -224,8 +274,9 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
     self:array_init(owner, index, input, span)
     no_result(outputs, span)
   when for_init(index, limit, step, mode) then
-    local integer = false
-    case mode when integer() then integer = true end
+    local integer, native = false, false
+    case mode when integer() then integer = true when c_integer() then native = true when c_floating() then native = true end
+    if native ~= raw(self.fn) then raise problem(span, "ForControl", "wrong iteration policy for this entry role") end
     self:controls(index, limit, step, integer, false, outputs, span)
   when for_step(index, limit, step, remaining) then
     if remaining then operand(integer_type, physical_phase, remaining) end
@@ -261,6 +312,7 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
     when stable_local() then
     when foreign_auto() then
     when recovery_field() then
+    when external() then
     else raise problem(span, "AddressHome", "address requires a stable home")
     end
     const def = single(outputs, span)

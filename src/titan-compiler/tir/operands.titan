@@ -16,6 +16,14 @@ local function visit_run(run: Run, visit: function(Def))
   visit(run.first); visit(run.count)
 end
 
+local function visit_place(place: ScopePlace, visit: function(Def))
+  case place
+  when local_storage() then
+  when owned_storage(owner) then visit(owner)
+  when field(owner) then visit(owner)
+  end
+end
+
 function Op:each_input(visit: function(Def))
   case self
   when constant() then
@@ -65,6 +73,22 @@ function Op:each_input(visit: function(Def))
   when from_foreign(input) then visit(input)
   when c_constant() then
   when c_cast(input) then visit(input)
+  when c_binary(_, a, b) then visit(a); visit(b)
+  when c_unary(_, input) then visit(input)
+  when c_compare(_, a, b) then visit(a); visit(b)
+  when c_truth(input) then visit(input)
+  when c_global() then
+  when c_global_address() then
+  when c_reference(input) then visit(input)
+  when c_field_address(address) then visit(address)
+  when c_member(address) then visit(address)
+  when lua_state() then
+  when module_self() then
+  when record_field(object) then visit(object)
+  when embedded(owner) then visit(owner)
+  when scope_publish(place) then visit_place(place, visit)
+  when scope_token(place) then visit_place(place, visit)
+  when scope_retract(place, token) then visit_place(place, visit); visit(token)
   when c_literal(_, fields) then for i = 1, #fields do visit(fields[i].input) end
   when c_read(receiver) then visit(receiver)
   when c_write(_, _, input) then visit(input)
@@ -140,6 +164,8 @@ function Term:each_input(visit: function(Def))
     when rethrow(trace) then visit(trace)
     when pin(trace) then visit(trace)
     end
+  when adopt(token) then visit(token)
+  when adopt_done() then
   when propagate(payload, trace) then visit(payload); visit(trace)
   when unwind() then
   when unreachable() then
@@ -163,6 +189,11 @@ function Term:each_edge(visit: function(Edge, ExitEdge?))
   when raise_error(_, _, exit) then
     if exit then visit(exit.continuation, exit) end
   when ret() then
+  when adopt(_, _, _, done, returned, refused) then
+    if done then visit(done, nil) end
+    if returned then visit(returned.continuation, returned) end
+    visit(refused, nil)
+  when adopt_done() then
   when propagate() then
   when unwind() then
   when unreachable() then

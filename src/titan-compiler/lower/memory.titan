@@ -36,16 +36,18 @@ local function Builder:borrow(expr: checker.Expression, target: cmodel.CType, an
   return self:borrowed_value(self:c_base(expr), target, anchor, span)
 end
 
+local function Builder:anchor(owner: tir.Def, anchor: checker.Binding, span: source.Span)
+  -- Never republish the replaceable variable or re-evaluate the owner.
+  -- It may already have changed by the time the binding tuple commits.
+  const slot = self:home(anchor.ty, tir.HomeKind.root_slot(), anchor.span)
+  self.locations[anchor] = slot
+  self:store(slot, owner, span)
+  self.anchors = Anchor(slot, self.anchors)
+end
+
 local function Builder:borrowed_value(owner: tir.Def, target: cmodel.CType, anchor: checker.Binding?,
                                        span: source.Span): tir.Def
-  if anchor then
-    -- Never republish the replaceable variable or re-evaluate the owner.
-    -- It may already have changed by the time the binding tuple commits.
-    const slot = self:home(anchor.ty, tir.HomeKind.root_slot(), anchor.span)
-    self.locations[anchor] = slot
-    self:store(slot, owner, span)
-    self.anchors = Anchor(slot, self.anchors)
-  end
+  if anchor then self:anchor(owner, anchor, span) end
   const view = self:define(tir.Op.borrow(owner, target), types.Type.foreign(target), span)
   if not anchor then
     case owner.ty
@@ -65,7 +67,14 @@ local function Builder:c_place(receiver: checker.Expression, fields: {cmodel.CFi
     when binding(binding) then
       const slot? = self.locations[binding]
       if slot then self:use_home(slot); return CBase.home(slot) end
+    when c_value(decl) then return CBase.address(self:c_global_address(decl, receiver.span))
     when c_field(outer, field) then
+      const pointee? = pointer_type(outer.ty)
+      if pointee then
+        const pointer = self:dereference(self:expression(outer), pointee, outer.span)
+        fields[#fields + 1] = field
+        return CBase.address(pointer)
+      end
       const base? = self:c_place(outer, fields)
       if base then fields[#fields + 1] = field; return base end
     when c_index(outer, index, element, bounds) then
@@ -75,6 +84,35 @@ local function Builder:c_place(receiver: checker.Expression, fields: {cmodel.CFi
     end
   end
   return nil
+end
+
+local function pointer_type(ty: types.Type): cmodel.CType?
+  local c: cmodel.CType?
+  case ty when foreign(raw) then c = raw when owned(raw) then c = raw end
+  if c then case cmodel.normalized(c) when pointer(item) then return item end end
+  return nil
+end
+
+local function Builder:embedded(owner: tir.Def, field: types.Field, ty: types.Type, span: source.Span): tir.Def
+  const view = self:define(tir.Op.embedded(owner, field), ty, span)
+  self:companion(view, owner)
+  return view
+end
+
+local function Builder:c_global_address(decl: cmodel.Declaration, span: source.Span): tir.Def
+  const ty = types.Type.foreign(cmodel.CType.pointer(decl.ty))
+  return self:define(tir.Op.c_global_address(decl), ty, span)
+end
+
+local function Builder:dereference(owner: tir.Def, element: cmodel.CType, span: source.Span): tir.Def
+  local zero: tir.Def
+  case self.role
+  when raw() then
+    const facts = self.unit.checked.target.runtime_layout:scalar("int")
+    const ty = types.Type.foreign(cmodel.CType.integer(facts.rank, facts.bits, facts.signed))
+    zero = self:define(tir.Op.c_constant(types.Constant.integer(0)), ty, span)
+  else zero = self:define(tir.Op.constant(types.Constant.integer(0)), integer_type, span) end
+  return self:index_address(owner, zero, element, types.IndexBounds.unchecked(), span)
 end
 
 local function Builder:c_base(expr: checker.Expression): tir.Def
@@ -114,6 +152,39 @@ local function Builder:index_address(owner: tir.Def, index: tir.Def, element: cm
     if self.borrows and self.borrows[owner] then self:companion(address, self.borrows[owner]) end
   end
   return address
+end
+
+local function Builder:field_root(base: CBase, span: source.Span): tir.Def
+  case base
+  when home(slot) then
+    case slot.ty
+    when foreign(ct) then
+      return self:define(tir.Op.address(slot), types.Type.foreign(cmodel.CType.pointer(ct)), span)
+    end
+  when address(pointer) then return pointer
+  end
+  raise "member address requires actual C storage"
+end
+
+local function Builder:field_address(place: checker.PlacePlan, ty: types.Type, span: source.Span,
+                                      anchor: checker.Binding?): tir.Def
+  local pointer: tir.Def
+  local path: const {cmodel.CField} = {}
+  case self:place(place, span)
+  when c_field(base, members) then pointer, path = self:field_root(base, span), members
+  when c_pointer(owner, pointee, field, at) then
+    pointer, path = self:dereference(owner, pointee, at), {field}
+  when c_index(owner, key, item, bounds, at) then pointer = self:index_address(owner, key, item, bounds, at)
+  else raise "address of a temporary or a non-C place" end
+  case ty
+  when foreign(ct) then
+    const address = self:define(tir.Op.c_field_address(pointer, path, ct), ty, span)
+    const owner? = self.borrows and self.borrows[pointer]
+    if owner then
+      if anchor then self:anchor(owner, anchor, span) else self:companion(address, owner) end
+    end
+    return address
+  else raise "checked member address requires an exact pointer" end
 end
 
 local function Builder:store_at(pointer: tir.Def, fields: const {cmodel.CField}, input: tir.Def, span: source.Span)
