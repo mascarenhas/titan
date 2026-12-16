@@ -17,7 +17,7 @@ end
 local function graph(fn: tir.Func, phase: tir.Phase): tir.TirModule
   const target_spec = destination()
   const view = types.InterfaceSnapshot("app", target_spec.abi_key, {types.Export.func(fn.symbol)}, {}, {}, {}, {})
-  return tir.TirModule("app", target_spec, phase, view, {}, {fn}, nil, {})
+  return tir.TirModule("app", target_spec, phase, view, {}, {fn}, nil, {}, {}, {}, {})
 end
 
 local function semantic(fn: types.Callable, blocks: const {tir.Block}): diagnostic.Result<|tir.TirModule|>
@@ -181,10 +181,10 @@ function test_consumer_requirement_needs_an_import(_: test.Context)
   const fn = compile("function f(x: integer): integer return x end").functions[1]
   const ir = graph(fn, tir.Phase.semantic())
   const requirements: const {types.Requirement} = {types.Requirement.variable("other", "x", int, false)}
-  const other = tir.TirModule(ir.name, ir.target, ir.phase, ir.declared, requirements, ir.functions, nil, {})
+  const other = tir.TirModule(ir.name, ir.target, ir.phase, ir.declared, requirements, ir.functions, nil, {}, {}, {}, {})
   rejected(verifier.semantic(other, After(nil)), "UnknownImport")
   const wrong = types.InterfaceSnapshot(ir.name, ir.target.abi_key, {types.Export.func(scalar_symbol({int}, {bool}))},
                                         {}, {}, {}, {})
-  const exported = tir.TirModule(ir.name, ir.target, ir.phase, wrong, {}, ir.functions, nil, {})
+  const exported = tir.TirModule(ir.name, ir.target, ir.phase, wrong, {}, ir.functions, nil, {}, {}, {}, {})
   rejected(verifier.semantic(exported, After(nil)), "ExportSignature")
 end

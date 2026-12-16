@@ -21,6 +21,9 @@ record TirModule
   const functions: const {Func}
   const environment: cmodel.Environment?
   const adapters: const {cmodel.Adapter}
+  const local_entries: const {types.Export}
+  const imported_layouts: const {types.Layout}
+  const local_layouts: const {types.Layout}
 end
 
 union Role
@@ -148,6 +151,9 @@ union Op
   add_wrap(left: Def, right: Def)
   sub_wrap(left: Def, right: Def)
   less_signed(left: Def, right: Def)
+  number_text(input: Def)
+  concat(parts: const {Def})
+  string_length(input: Def)
   convert(input: Def, plan: types.Conversion)
   load(home: Home)
   store(home: Home, input: Def)
@@ -160,6 +166,8 @@ union Op
   field_write(owner: Def, field: types.Field, input: Def)
   array_get(owner: Def, key: Def)
   array_set(owner: Def, key: Def, input: Def)
+  alloc_map(key: types.Type, item: types.Type)
+  map_init(owner: Def, key: Def, input: Def)
   map_get(owner: Def, key: Def)
   map_set(owner: Def, key: Def, input: Def)
   global_read(module: string, name: string)

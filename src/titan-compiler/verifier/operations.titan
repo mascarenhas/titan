@@ -106,12 +106,7 @@ local function Module:global(module: string, name: string, ty: types.Type, span:
   const expected? = self.globals[key]
   if expected then
     if not ty:same(expected) then raise problem(span, "GlobalType", "incompatible global access") end
-  elseif module ~= self.ir.name then raise problem(span, "MissingRequirement", "unrecorded global access to " .. key)
-  else
-    -- Private globals do not appear in the exported interface. Every access
-    -- must agree on the one carrier, including the initializer's store.
-    self.globals[key] = ty
-  end
+  else raise problem(span, "MissingRequirement", "unrecorded global access to " .. key) end
 end
 
 local function Graph:home(home: tir.Home, root: boolean)
@@ -162,6 +157,23 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
   end
 end
 
+-- map_init can only write the unexposed result of this graph's fresh
+-- allocation, never a parameter supplied by the caller.
+local function Graph:fresh_map(owner: tir.Def): boolean
+  const site? = self.sites[owner]
+  if not site or site.position ~= 0 or #site.node.incoming ~= 1 then return false end
+  const arc = site.node.incoming[1]
+  case arc.origin.body.terminator
+  when invoke(op, normal) then
+    case op
+    when alloc_map() then
+      return arc.exit == normal and #normal.produced == 1 and site.node.body.parameters[1] == owner and
+             arc.edge.arguments[1] == normal.produced[1]
+    end
+  end
+  return false
+end
+
 local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: source.Span)
   case op
   when direct(symbol, receiver, args) then self:call(symbol, receiver, args, outputs, span)
@@ -185,8 +197,21 @@ local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: sou
       end
     else raise problem(span, "AdapterDirection", "foreign call requires a forward adapter")
     end
+  when number_text(input) then
+    if not input.ty:same(integer_type) and not input.ty:same(float_type) then
+      raise problem(span, "NumberText", "numeric string conversion requires integer or float")
+    end
+    self:result(outputs, string_type, span)
+  when concat(parts) then
+    dense(parts, span)
+    if #parts < 2 then raise problem(span, "ConcatArity", "concatenation requires at least two operands") end
+    for i = 1, #parts do expect(parts[i], string_type) end
+    self:result(outputs, string_type, span)
+  when string_length(input) then expect(input, string_type); self:result(outputs, integer_type, span)
   when alloc_record(owner, args) then
-    const fields? = self.module.records[qualify(owner.module, owner.name)]
+    const name = qualify(owner.module, owner.name)
+    if not self.module.literals[name] then raise problem(span, "LiteralAuthority", "no construction authority for " .. name) end
+    const fields? = self.module.records[name]
     if not fields or #args ~= #fields then raise problem(span, "RecordShape", "unknown record shape or wrong field count") end
     dense(args, span)
     for i = 1, #args do expect(args[i], fields[i].ty) end
@@ -194,6 +219,19 @@ local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: sou
   when field_read(owner, field) then self.module:field(owner, field, span); self:result(outputs, field.ty, span)
   when array_get(owner, key) then self:result(outputs, index_type(owner, key, true, false), span)
   when array_set(owner, key, input) then expect(input, index_type(owner, key, true, true)); no_result(outputs, span)
+  when alloc_map(key, item) then
+    case key
+    when nil_type() then raise problem(span, "MapKey", "nil Map key")
+    when option() then raise problem(span, "MapKey", "optional Map key")
+    end
+    self:result(outputs, types.Type.map(key, item), span)
+  when map_init(owner, key, input) then
+    if not self:fresh_map(owner) then raise problem(span, "MapInitialization", "raw insertion requires a fresh Map") end
+    case owner.ty
+    when map(k, item) then expect(key, k); expect(input, item)
+    else raise problem(span, "IndexType", "raw insertion requires a Map")
+    end
+    no_result(outputs, span)
   when map_get(owner, key) then self:result(outputs, index_type(owner, key, false, false), span)
   when map_set(owner, key, input) then expect(input, index_type(owner, key, false, true)); no_result(outputs, span)
   when global_read(module, name) then self.module:global(module, name, single(outputs, span).ty, span)
@@ -215,6 +253,10 @@ local function Graph:state_argument(state: tir.Def, span: source.Span)
   end
 end
 
+local function ordinary_carrier(def: tir.Def)
+  carrier(def, abi.parameter(def.ty))
+end
+
 local function Graph:producer(def: tir.Def): tir.Op?
   const site? = self.sites[def]
   if not site or site.position == 0 or site.exit then return nil end
@@ -234,9 +276,27 @@ local function Graph:hidden_arguments(symbol: types.Callable, args: const {tir.D
   raise problem(span, "CalleeClosure", "direct call must pass a null closure")
 end
 
+local function Graph:managed(op: tir.Op, outputs: const {tir.Def}, span: source.Span)
+  self:semantic_op(op, outputs, span)
+  op:each_input(ordinary_carrier)
+end
+
 local function Graph:physical_op(op: tir.Op, outputs: const {tir.Def}, span: source.Span)
   const target = self.module.ir.target
   case op
+  when number_text() then self:managed(op, outputs, span)
+  when concat() then self:managed(op, outputs, span)
+  when string_length() then self:managed(op, outputs, span)
+  when alloc_record(owner) then
+    self:managed(op, outputs, span)
+    self.module:layout(owner, span)
+  when field_read(owner, field) then
+    self:managed(op, outputs, span)
+    self.module:storage(owner, field, span)
+  when alloc_map() then self:managed(op, outputs, span)
+  when map_init() then self:managed(op, outputs, span)
+  when map_get() then self:managed(op, outputs, span)
+  when map_set() then self:managed(op, outputs, span)
   when module_ref(name) then
     local found = false
     const imports = self.module.ir.declared.imports

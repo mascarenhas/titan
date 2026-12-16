@@ -10,6 +10,9 @@ function Op:each_input(visit: function(Def))
   when add_wrap(a, b) then visit(a); visit(b)
   when sub_wrap(a, b) then visit(a); visit(b)
   when less_signed(a, b) then visit(a); visit(b)
+  when number_text(input) then visit(input)
+  when concat(parts) then visit_all(parts, visit)
+  when string_length(input) then visit(input)
   when convert(input) then visit(input)
   when load() then
   when store(_, input) then visit(input)
@@ -26,6 +29,8 @@ function Op:each_input(visit: function(Def))
   when field_write(owner, _, input) then visit(owner); visit(input)
   when array_get(owner, key) then visit(owner); visit(key)
   when array_set(owner, key, input) then visit(owner); visit(key); visit(input)
+  when alloc_map() then
+  when map_init(owner, key, input) then visit(owner); visit(key); visit(input)
   when map_get(owner, key) then visit(owner); visit(key)
   when map_set(owner, key, input) then visit(owner); visit(key); visit(input)
   when global_read() then

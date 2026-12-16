@@ -12,16 +12,20 @@ local const write = abi.Effects {
   reads = false, writes = true, allocates = false, collects = false, moves_stack = false,
   reenters = false, raises = false, suspends = false, external = false, fresh_identity = false,
 }
-local const guard = abi.Effects {
-  reads = true, writes = false, allocates = false, collects = false, moves_stack = false,
-  reenters = false, raises = true, suspends = false, external = false, fresh_identity = false,
-}
+-- Formatting the error (and running the error handler) can allocate,
+-- collect and reenter even though the successful projection is a pure check.
+local const guard = abi.Helper.gc_poll():effects()
 local const call = abi.Effects {
   reads = true, writes = true, allocates = true, collects = true, moves_stack = true,
   reenters = true, raises = true, suspends = true, external = true, fresh_identity = true,
 }
+-- Both constructors include the post-initialization GC poll. No reentry is
+-- possible between creating the fresh white owner and filling its fields.
+local const construction = abi.Effects {
+  reads = true, writes = true, allocates = true, collects = true, moves_stack = true,
+  reenters = true, raises = true, suspends = false, external = true, fresh_identity = true,
+}
 local const lookup = abi.Helper.map_lookup()
-local const allocate = abi.Helper.new_nominal()
 local const poll = abi.Helper.gc_poll()
 local const protect = abi.Helper.protect()
 local const close = abi.Helper.protect_close()
@@ -32,6 +36,9 @@ function effects(op: Op): abi.Effects
   when add_wrap() then return pure
   when sub_wrap() then return pure
   when less_signed() then return pure
+  when number_text() then return poll:effects()
+  when concat() then return poll:effects()
+  when string_length() then return read
   when convert(_, plan) then
     case plan
     when identity() then return pure
@@ -49,11 +56,13 @@ function effects(op: Op): abi.Effects
   when direct() then return call
   when indirect() then return call
   when foreign() then return call
-  when alloc_record() then return allocate:effects()
+  when alloc_record() then return construction
   when field_read() then return read
   when field_write() then return write
   when array_get() then return guard
   when array_set() then return poll:effects()
+  when alloc_map() then return construction
+  when map_init() then return poll:effects()
   when map_get() then return lookup:effects()
   when map_set() then return call
   when global_read() then return read

@@ -33,6 +33,8 @@ local record Module
   const calls: {string: types.Callable}
   const globals: {string: types.Type}
   const records: {string: const {types.Field}}
+  const literals: {string: boolean}
+  const layouts: {string: types.Layout}
 end
 
 local function qualify(module: string, name: string): string
@@ -56,8 +58,24 @@ local function Module:collect_requirement(item: types.Requirement): string
   case item
   when callable(symbol) then self.calls[symbol_key(symbol)] = symbol; return symbol.module
   when variable(module, name, ty) then self.globals[qualify(module, name)] = ty; return module
-  when record_shape(id, fields) then self.records[qualify(id.module, id.name)] = fields; return id.module
+  when record_shape(id, fields, literal) then
+    const key = qualify(id.module, id.name)
+    self.records[key], self.literals[key] = fields, literal
+    return id.module
   when alias(module) then return module
+  end
+end
+
+local function Module:collect_declarations(entries: const {types.Export})
+  dense(entries, nil)
+  for i = 1, #entries do
+    case entries[i]
+    when variable(name, ty) then self.globals[qualify(self.ir.name, name)] = ty
+    when record_type(owner, fields) then
+      if owner.module ~= self.ir.name then raise problem(nil, "RecordOwner", "record declared by another module") end
+      const key = qualify(owner.module, owner.name)
+      self.records[key], self.literals[key] = fields, true
+    end
   end
 end
 
@@ -69,13 +87,13 @@ local function Module:collect()
   end
   dense(ir.functions, nil)
   dense(ir.requirements, nil)
-  dense(ir.declared.exports, nil)
-  for i = 1, #ir.declared.exports do
-    case ir.declared.exports[i]
-    when variable(name, ty) then self.globals[qualify(ir.name, name)] = ty
-    when record_type(owner, fields) then self.records[qualify(owner.module, owner.name)] = fields
-    end
+  if not self.physical and #ir.local_layouts > 0 then
+    raise problem(nil, "LayoutPhase", "semantic module retained a local physical layout")
   end
+  -- The producer sees its full shape, even when the published prefix omits
+  -- private fields. Never widen a binary consumer's source authority.
+  self:collect_declarations(ir.declared.exports)
+  self:collect_declarations(ir.local_entries)
   if #ir.requirements > 0 then
     const imports: {string: boolean} = {}
     dense(ir.declared.imports, nil)
@@ -122,7 +140,7 @@ local function verify(ir: tir.TirModule, physical: boolean, cancel: diagnostic.C
   when semantic() then if physical then raise problem(nil, "Phase", "expected physical TIR") end
   when physical() then if not physical then raise problem(nil, "Phase", "expected semantic TIR") end
   end
-  const module = Module(ir, physical, {}, {}, {})
+  const module = Module(ir, physical, {}, {}, {}, {}, {})
   module:collect()
   for i = 1, #ir.functions do
     if cancel:cancelled() then return diagnostic.Result.cancelled() end

@@ -1,0 +1,135 @@
+local const cell = "record Cell text: string; count: integer end "
+
+function test_checked_constructor_and_field_schedule(_: test.Context)
+  const ir = compile(cell .. [[
+function run(c: Cell, s: string): integer
+  c.text = c.text .. s
+  c.count = c.count + 1
+  return #c.text
+end]])
+  const ctor = ir.functions[1].entry
+  const alloc, finish = invoke(ctor)
+  case alloc
+  when alloc_record(owner, fields) then
+    test.assert(owner.name == "Cell" and fields[1] == ctor:body().parameters[1] and fields[2] == ctor:body().parameters[2])
+  else raise "constructor did not allocate the checked shape" end
+  test.assert(returned(finish)[1] == finish:body().parameters[1])
+  const entry = ir.functions[2].entry
+  const concat, stores = invoke(entry)
+  case concat
+  when concat(parts) then
+    test.assert(#parts == 2 and parts[1] == entry:body().instructions[1].outputs[1] and parts[2] == entry:body().parameters[2])
+  else raise "missing string concatenation" end
+  const code = stores:body().instructions
+  case code[1].op
+  when field_write(owner, field, input) then
+    test.assert(owner == entry:body().parameters[1] and field.logical_index == 0 and input == stores:body().parameters[1])
+  else raise "traced field replacement not first" end
+  case code[5].op
+  when field_write(_, field, input) then test.assert(field.logical_index == 1 and input == code[4].outputs[1])
+  else raise "native field replacement lost" end
+  case code[7].op
+  when string_length(input) then test.assert(input == code[6].outputs[1] and returned(stores)[1] == code[7].outputs[1])
+  else raise "missing string byte length" end
+end
+
+function test_record_literal_preserves_overwritten_effects(_: test.Context)
+  const ir = compile(cell .. [[
+function bump(n: integer): integer return n + 1 end
+function run(): Cell return { count = bump(1), text = "ok", count = bump(2) } end]])
+  const first = direct(ir.functions[3].entry, "bump")
+  const last = direct(first, "bump")
+  const alloc = invoke(last)
+  case alloc
+  when alloc_record(_, fields) then
+    test.assert(#fields == 2 and fields[1] == first:body().instructions[1].outputs[1])
+    test.assert(fields[2] == last:body().parameters[1] and fields[2] ~= first:body().parameters[1])
+  else raise "expected record literal allocation" end
+end
+
+function test_unpublished_private_field_evidence(_: test.Context)
+  const ir = compile([[record Box local secret: integer text: string end
+function read(b: Box): integer return b.secret end]])
+  case ir.declared.exports[1]
+  when record_type(_, fields, allowed, constructor) then
+    test.assert(#fields == 1 and fields[1].name == "text" and fields[1].logical_index == 1)
+    test.assert(not allowed and constructor == nil)
+  else raise "missing public record" end
+  case ir.local_entries[1]
+  when record_type(_, full) then test.assert(#full == 2 and full[1].name == "secret")
+  else raise "lost private shape" end
+  const read = ir.functions[2].entry
+  case read:body().instructions[1].op
+  when field_read(_, field) then test.assert(field.logical_index == 0 and field.name == "secret")
+  else raise "missing private read" end
+end
+
+function test_number_conversion_before_next_operand(_: test.Context)
+  const module = compile([[function next(): integer return 8 end
+function f(s: string?, n: integer): string return s .. n .. next() .. ":" .. 3.0 end]])
+  const entry = module.functions[2].entry
+  const guard, after_guard = invoke(entry)
+  case guard when convert(_, plan) then case plan when present() then else raise "missing unwrap" end
+  else raise "expected first operand guard" end
+  const first, formatted = invoke(after_guard)
+  case first when number_text(input) then test.assert(input == entry:body().parameters[2])
+  else raise "evaluated a later operand before formatting" end
+  const second = direct(formatted, "next")
+  const op, ready = invoke(second)
+  case op when number_text(input) then test.assert(input == second:body().parameters[1])
+  else raise "missing second conversion" end
+  const combine, finish = invoke(ready)
+  case combine
+  when concat(parts) then
+    test.assert(#parts == 4 and parts[1] == after_guard:body().parameters[1] and parts[2] == formatted:body().parameters[1])
+    test.assert(parts[3] == ready:body().parameters[1] and parts[4] == ready:body().instructions[1].outputs[1])
+  else raise "unflattened string concatenation" end
+  test.assert(returned(finish)[1] == finish:body().parameters[1])
+end
+
+function test_map_build_read_and_user_update(_: test.Context)
+  const ir = compile([[function key(): string return "a" end
+function run(k: string): integer
+  local m: {string:integer} = { [key()] = 1, [k] = 2 }
+  m[k] = 3
+  return m[k]
+end]])
+  const run = ir.functions[2]
+  const alloc, table_ready = invoke(run.entry)
+  case alloc when alloc_map(key, item) then test.assert(key:same(string_type) and item:same(int) and tir.effects(alloc).fresh_identity)
+  else raise "missing Map allocation" end
+  const map = table_ready:body().parameters[1]
+  const key_ready = direct(table_ready, "key")
+  const first, later = invoke(key_ready)
+  case first when map_init(owner, key, item) then
+    test.assert(owner == map and key == key_ready:body().parameters[1] and item.ty:same(int) and not tir.effects(first).suspends)
+  else raise "raw initializer expected" end
+  const second, stores = invoke(later)
+  case second when map_init(owner, key) then test.assert(owner == map and key == run.entry:body().parameters[1])
+  else raise "lost second map entry" end
+  const store, reads = invoke(stores)
+  case store when map_set(owner, key, item) then
+    test.assert(owner == map and key == run.entry:body().parameters[1] and item.ty:same(int:optional()) and tir.effects(store).suspends)
+  else raise "ordinary assignment cannot use the raw initializer" end
+  const lookup, guard = invoke(reads)
+  case lookup when map_get(owner, key) then test.assert(owner == map and key == run.entry:body().parameters[1])
+  else raise "missing Map access" end
+  const check, done = invoke(guard)
+  case check when convert(input, plan) then
+    test.assert(input == guard:body().parameters[1] and input.ty:same(int:optional()))
+    case plan when present() then else raise "missing Map nil guard" end
+  else raise "returned a raw boxed value" end
+  test.assert(returned(done)[1] == done:body().parameters[1])
+end
+
+function test_imported_layout_is_not_a_public_declaration(_: test.Context)
+  const id = types.Owner("data", "Box", types.OwnerKind.record_type())
+  const layout = types.Layout(id, 1, 0, 1, {types.Storage.traced(0)})
+  const field = types.Field("text", string_type, false, 2)
+  const view = types.InterfaceSnapshot("data", destination().abi_key, {types.Export.record_type(id, {field}, false, nil)},
+                                       {}, {layout}, {}, {})
+  const checked = check([[local a = import "data" local b = import "data"
+function read(x: a.Box): string return x.text end]], {checker.Imported.public(view), checker.Imported.public(view)})
+  const ir = ok(verifier.semantic(ok(lower.build(checked, After(nil))), After(nil)))
+  test.assert(#ir.declared.layouts == 0 and #ir.imported_layouts == 1 and ir.imported_layouts[1] == layout)
+end

@@ -169,6 +169,13 @@ local function function_body(fn: checker.Function, role: tir.Role, adapters: {cm
   return tir.Func(fn.symbol, role, nil, entry.block, builder:freeze(), {}, {})
 end
 
+local function local_entries(checked: checker.CheckedModule): const {types.Export}
+  case checked:source_view()
+  when source(_, entries) then return entries
+  else raise "checked module has no source view"
+  end
+end
+
 function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel): diagnostic.Result<|tir.TirModule|>
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
   const functions: {tir.Func}, adapters: {cmodel.Adapter} = {}, {}
@@ -189,7 +196,7 @@ function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel): diagn
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
   return diagnostic.Result.ok(tir.TirModule(checked.name, checked.target, tir.Phase.semantic(),
       checked:declared_interface(), checked.requirements, functions as const {tir.Func}, checked.environment,
-      adapters as const {cmodel.Adapter}))
+      adapters as const {cmodel.Adapter}, local_entries(checked), checked:imported_layouts(), {}))
 catch
   if error is diagnostic.Issue then return diagnostic.Result.failed({error as diagnostic.Issue}) end
   raise

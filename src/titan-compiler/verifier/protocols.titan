@@ -1,31 +1,52 @@
--- A physical field access is meaningful only with an exact layout. Field
--- positions in a public prefix need not equal the source's logical indexes.
+-- Public prefixes, private producer layouts and imported prefixes have
+-- different visibility. Check physical evidence against the destination once
+-- per accessed owner. Never let an imported offset choose a storage class.
+local function lookup_layout(layouts: const {types.Layout}, id: types.Owner): types.Layout?
+  for i = 1, #layouts do if id:same(layouts[i].owner) then return layouts[i] end end
+  return nil
+end
+
+local function Module:layout(id: types.Owner, span: source.Span): types.Layout
+  const key = qualify(id.module, id.name)
+  const known? = self.layouts[key]
+  if known then return known end
+  const fields? = self.records[key]
+  if not fields then raise problem(span, "RecordShape", "missing record fields for " .. key) end
+  local chosen: types.Layout?, prefix: (const {types.Field})?
+  if id.module == self.ir.name then
+    chosen = lookup_layout(self.ir.local_layouts, id)
+    if chosen then
+      for i = 1, #self.ir.declared.exports do
+        case self.ir.declared.exports[i]
+        when record_type(owner, public_fields) then
+          if id:same(owner) then prefix = public_fields; break end
+        end
+      end
+    else chosen = lookup_layout(self.ir.declared.layouts, id) end
+  else chosen = lookup_layout(self.ir.imported_layouts, id) end
+  if not chosen then raise problem(span, "MissingLayout", "no physical layout for " .. key) end
+  const expected = abi.layout(id, fields, self.ir.target, prefix)
+  if not abi.same_layout(expected, chosen) then raise problem(span, "InvalidLayout", "wrong physical layout for " .. key) end
+  if prefix then
+    const public? = lookup_layout(self.ir.declared.layouts, id)
+    if not public or not abi.same_layout(abi.layout(id, prefix, self.ir.target), public) then
+      raise problem(span, "InvalidLayout", "missing or incompatible public prefix for " .. key)
+    end
+  end
+  self.layouts[key] = chosen
+  return chosen
+catch
+  if not (error is abi.LayoutError) then raise end
+  raise problem(span, "InvalidLayout", (error as abi.LayoutError).message)
+end
+
 local function Module:storage(owner: tir.Def, field: types.Field, span: source.Span): types.Storage
   case owner.ty
   when nominal(id) then
-    const layouts = self.ir.declared.layouts
-    for i = 1, #layouts do
-      const layout = layouts[i]
-      if id:same(layout.owner) then
-        const fields = self.records[qualify(id.module, id.name)]
-        for j = 1, #fields do
-          if fields[j].logical_index == field.logical_index and layout.fields[j] then
-            const storage = layout.fields[j]
-            case storage
-            when traced(slot) then
-              if slot < 0 or slot >= layout.uv_count or layout.uv_count > 65535 then
-                raise problem(span, "InvalidLayout", "traced field is outside the userdata's user values")
-              end
-            when native(offset, size, alignment) then
-              if offset < 0 or size < 1 or alignment < 1 or offset % alignment ~= 0 or
-                 size > layout.size or offset > layout.size - size then
-                raise problem(span, "InvalidLayout", "native field is outside or misaligned within its payload")
-              end
-            end
-            return storage
-          end
-        end
-      end
+    const layout = self:layout(id, span)
+    const fields = self.records[qualify(id.module, id.name)]
+    for i = 1, #fields do
+      if fields[i].logical_index == field.logical_index then return layout.fields[i] end
     end
   end
   raise problem(span, "MissingLayout", "no physical access plan for " .. field.name)

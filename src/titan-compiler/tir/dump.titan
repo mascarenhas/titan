@@ -72,6 +72,9 @@ local function Printer:operation(op: Op): string
   when add_wrap() then return "add.wrap"
   when sub_wrap() then return "sub.wrap"
   when less_signed() then return "lt.signed"
+  when number_text() then return "number.text"
+  when concat() then return "string.concat"
+  when string_length() then return "string.length"
   when convert(_, plan) then return conversion(plan)
   when load(home) then return "load h" .. self.homes[home]
   when store(home) then return "store h" .. self.homes[home]
@@ -88,6 +91,8 @@ local function Printer:operation(op: Op): string
   when field_write(_, field) then return "field.write " .. field.name
   when array_get() then return "array.get"
   when array_set() then return "array.set"
+  when alloc_map() then return "map.alloc"
+  when map_init() then return "map.init"
   when map_get() then return "map.get"
   when map_set() then return "map.set"
   when global_read(module, name) then return "global.read " .. module .. "." .. name

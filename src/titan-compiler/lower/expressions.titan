@@ -20,20 +20,20 @@ local function Builder:adjust(input: tir.Def, plan: types.Conversion, span: sour
   return self:define(tir.Op.convert(input, plan), conversion_type(input, plan), span)
 end
 
-local function Builder:arguments(plan: checker.CallPlan, span: source.Span): const {tir.Def}
+local function Builder:project(actuals: const {checker.Actual}, slots: const {checker.Slot}, span: source.Span): const {tir.Def}
   -- Evaluate every actual, including surplus expressions. Only the last
   -- positional producer can supply additional projections.
   const values: {tir.Def} = {}
   local tail: (const {tir.Def})?
-  for i = 1, #plan.actuals do
-    const actual = plan.actuals[i]
+  for i = 1, #actuals do
+    const actual = actuals[i]
     const first?, run? = self:expression(actual.expr)
     if first then values[i] = self:adjust(first, actual.conversion, actual.expr.span) end
     tail = run
   end
   const args: {tir.Def} = {}
-  for i = 1, #plan.slots do
-    case plan.slots[i]
+  for i = 1, #slots do
+    case slots[i]
     when take(actual, projection) then
       if projection == 1 then args[i] = values[actual]
       else args[i] = tail[projection] end
@@ -41,6 +41,24 @@ local function Builder:arguments(plan: checker.CallPlan, span: source.Span): con
     end
   end
   return args as const {tir.Def}
+end
+
+local function Builder:arguments(plan: checker.CallPlan, span: source.Span): const {tir.Def}
+  return self:project(plan.actuals, plan.slots, span)
+end
+
+local function Builder:map_literal(ty: types.Type, entries: const {checker.MapEntry}, span: source.Span): tir.Def
+  case ty
+  when map(key, item) then
+    const table = self:define(tir.Op.alloc_map(key, item), ty, span)
+    for i = 1, #entries do
+      const pair = entries[i]
+      const k, v = self:expression(pair.key), (self:expression(pair.item))
+      self:emit(tir.Op.map_init(table, k, v), {}, pair.item.span)
+    end
+    return table
+  else raise "checked Map literal lost its declared shape"
+  end
 end
 
 local function Builder:call_operation(plan: checker.CallPlan, span: source.Span): tir.Op
@@ -86,6 +104,15 @@ local function Builder:expression(expr: checker.Expression): (tir.Def?, (const {
   when less(left, right) then
     const a, b = self:expression(left), (self:expression(right))
     return self:define(tir.Op.less_signed(a, b), ty, span), nil
+  when number_text(input) then return self:define(tir.Op.number_text((self:expression(input))), ty, span), nil
+  when string_length(input) then return self:define(tir.Op.string_length((self:expression(input))), ty, span), nil
+  when concat(parts) then
+    const strings = self:values(parts, #parts)
+    return self:define(tir.Op.concat(strings), ty, span), nil
+  when map(entries) then return self:map_literal(ty, entries, span), nil
+  when record_literal(owner, actuals, slots) then
+    const fields = self:project(actuals, slots, span)
+    return self:define(tir.Op.alloc_record(owner, fields), ty, span), nil
   when convert(inner, plan) then
     const input, run? = self:expression(inner)
     return self:adjust(input, plan, span), run

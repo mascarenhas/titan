@@ -82,7 +82,7 @@ function test_reject_wrong_target_and_abi_entry(_: test.Context)
   const ir = graph(fn, tir.Phase.semantic())
   rejected(verifier.physical(ir, After(nil)), "Phase")
   const wrong = types.InterfaceSnapshot("app", strings.rep("b", 32), {}, {}, {}, {}, {})
-  const other = tir.TirModule(ir.name, ir.target, ir.phase, wrong, {}, {fn}, nil, {})
+  const other = tir.TirModule(ir.name, ir.target, ir.phase, wrong, {}, {fn}, nil, {}, {}, {}, {})
   rejected(verifier.semantic(other, After(nil)), "ModuleIdentity")
 end
 
@@ -99,7 +99,7 @@ function test_helper_effects_and_returning_unwind(_: test.Context)
   test.assert(close.suspends and not close.raises and close.moves_stack)
 end
 
-local function field_store(barrier: tir.Barrier?): diagnostic.Result<|verifier.VerifiedModule|>
+local function field_store(barrier: tir.Barrier?, slot: integer?): diagnostic.Result<|verifier.VerifiedModule|>
   const span = location()
   const id = types.Owner("app", "Box", types.OwnerKind.record_type())
   const ty = types.Type.nominal(id, {})
@@ -115,16 +115,17 @@ local function field_store(barrier: tir.Barrier?): diagnostic.Result<|verifier.V
   const symbol = scalar_symbol({ty, string_type}, {})
   const spec = destination()
   const fn = tir.Func(symbol, tir.Role.body(), abi.signature(symbol, spec), entry, {entry}, {}, {})
-  const layout = types.Layout(id, 1, 0, 1, {types.Storage.traced(0)})
+  const layout = types.Layout(id, 1, 0, 1, {types.Storage.traced(slot or 0)})
   const view = types.InterfaceSnapshot("app", spec.abi_key, {
     types.Export.record_type(id, {field}, false, nil), types.Export.func(symbol),
   }, {}, {layout}, {}, {})
-  return verifier.physical(tir.TirModule("app", spec, tir.Phase.physical(), view, {}, {fn}, nil, {}), After(nil))
+  return verifier.physical(tir.TirModule("app", spec, tir.Phase.physical(), view, {}, {fn}, nil, {}, {}, {}, {}), After(nil))
 end
 
 function test_userdata_store_requires_back_barrier(_: test.Context)
   rejected(field_store(nil), "MissingBarrier")
   rejected(field_store(tir.Barrier.forward()), "MissingBarrier")
+  rejected(field_store(tir.Barrier.backward(), 1), "InvalidLayout")
   const proof = ok(field_store(tir.Barrier.backward()))
   test.assert(proof.ir.declared.layouts[1].uv_count == 1)
 end
@@ -197,7 +198,7 @@ local function native_call(wrong_owner: boolean, wrong_closure: boolean, leaks: 
   entry:seal(tir.Body(params as const {tir.Def}, code as const {tir.Inst}, term))
   const fn = tir.Func(caller, tir.Role.body(), abi.signature(caller, spec), entry, {entry, done, failure, unwind}, {}, {})
   const view = types.InterfaceSnapshot("app", spec.abi_key, {types.Export.func(caller)}, {types.Import("dep", false)}, {}, {}, {})
-  const ir = tir.TirModule("app", spec, tir.Phase.physical(), view, {types.Requirement.callable(callee)}, {fn}, nil, {})
+  const ir = tir.TirModule("app", spec, tir.Phase.physical(), view, {types.Requirement.callable(callee)}, {fn}, nil, {}, {}, {}, {})
   return verifier.physical(ir, After(nil))
 end
 
