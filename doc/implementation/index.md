@@ -145,7 +145,7 @@ Two invariants shape everything downstream of the checker:
 
 | Chapter | Covers |
 | --- | --- |
-| [Coroutines](coroutines.md) | `titan.coroutine`: minicoro SELF/BACK routing, transfer roots, trace outcomes, native stacks and JSPI browser backend, retirement, and abandoned-stack unwind. |
+| [Coroutines](coroutines.md) | `titan.coroutine`: minicoro SELF/BACK routing, transfer roots, trace outcomes, native stacks and JSPI browser backend, retirement, [ABI 3 scope adoption](foreign-functions.md#abi-3-scope-adoption), [mixed-stack qualification](coroutines.md#abi-3-runtime-qualification), and abandoned-stack unwind. |
 | [Async runtime and public libuv ownership](libuv-runtime.md) | `titan.async`: Task scheduler over public UV, browser driver, Completion/subscription/external waits, [state-scope callback adoption in `titan.uv`](libuv-runtime.md#state-scope-callback-adoption-in-titanuv), native retirement, receivers, workers, and Lua-state close. |
 | [Extending the libuv binding](libuv-extension-guide.md) | Adding `uv_*` wrappers and Task adapters: native owners, foreign callback boundary, synchronization entries, external wake bridge, socket handoff, and teardown. |
 | [Thread-library implementation](thread-library.md) | `titan.thread`: native bounded MPMC ring over external wake, registration pins, state-close withdrawal, endpoint release chain, OS-join retirement, shared `Group` and `thread.map` coordination, and [browser `SharedArrayBuffer` / Web Worker implementation](thread-library.md#browser-implementation) (`TWP\x02` wire framing, `titan-browser-thread.mjs`, `WaitHub`, `RetirementGate`, F1/F2 abandonment). |

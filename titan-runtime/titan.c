@@ -4865,3 +4865,28 @@ void titan_adopt_abort(titan_adopt_frame *frame) {
   titan_unwind_clear_trace(cb);
   titan_adopt_finish(frame);
 }
+
+#ifdef TITAN_BUILD_ABI3
+void titan_scope_unpublish(lua_State *L, titan_scope *place, const titan_scope_token *snapshot) {
+  titan_scope_retract(L, place, *snapshot);
+}
+
+/* The raw parent, including its C captures, is outside the returns-twice
+** frame. Only frame.lj.status is written by a throw. Enter has already
+** installed the callback's jump link: setjmp must precede any user code. */
+TITAN_NOINLINE int titan_adopt_invoke(const titan_scope_token *snapshot,
+    const void *owner, int reserve, titan_adopt_body body, void *env) {
+  titan_adopt_frame frame;
+  if (reserve < LUA_MINSTACK || reserve > INT_MAX - 2)
+    return TITAN_ADOPT_REFUSED;
+  lua_State *cb = titan_adopt_enter(*snapshot, owner, reserve, &frame);
+  if (cb == NULL) return TITAN_ADOPT_REFUSED;
+  if (TITAN_SETJMP(frame.lj.b) == 0) {
+    int disposition = body(cb, frame.mod, NULL, env);
+    titan_adopt_leave(&frame);
+    return disposition;
+  }
+  titan_adopt_abort(&frame);
+  return TITAN_ADOPT_FAULT;
+}
+#endif

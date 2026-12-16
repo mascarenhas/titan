@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {mkdirSync} from 'node:fs';
 import {join, resolve} from 'node:path';
-import {reactorToolchain, runReactor} from './runtime_reactor.mjs';
+import {reactorToolchain, reactorTrace, runReactor} from './runtime_reactor.mjs';
 
 const {TITAN_S0_PREFIX: sdk, WASI_SDK_PATH: wasi, LIBBT_DIR = 'libbacktrace', CC = 'clang'} = process.env;
 assert.ok(sdk && wasi && process.argv[2], 'set TITAN_S0_PREFIX, WASI_SDK_PATH and the output directory');
@@ -14,24 +14,6 @@ const fixture = 'spec/compiler/runtime/outlined_trace';
 const run = (cc, args) => execFileSync(cc, args, {stdio: 'inherit'});
 const common = ['-DTITAN_BUILD_ABI3', '-ffunction-sections', '-fdata-sections',
   '-Werror=implicit-function-declaration', '-Wno-override-module'];
-
-// Supply the independently derived table to the real factory. In the second
-// run a name-only table exercises the function-index fallback used by JSC.
-function traceTable(wasm, locations) {
-  return execFileSync(join(sdk, 'bin/lua'), ['-E', '-e', `
-    local trace = require('titan-compiler.browsertrace')
-    local wasm = io.read('a')
-    local map = '{"version":3,"sources":[],"names":[],"mappings":""}'
-    if ${locations} then
-      local stripped
-      stripped, map = assert(trace.dwarf_map(wasm, 'outlined.wasm.map'))
-      -- No pre-code DWARF is expected in these linked reactors. The actual
-      -- PC comparison below also detects stale position assumptions.
-    end
-    local _, bytes = assert(trace.rewrite(wasm, map, string.rep('a', 64)))
-    io.write(bytes)
-  `], {input: wasm, maxBuffer: 16 << 20});
-}
 
 for (const profile of ['-O0', '-O2']) {
   const out = join(root, profile.slice(1));
@@ -56,7 +38,7 @@ for (const profile of ['-O0', '-O2']) {
     run(reactor.cc, [...reactor.flags, ...common, profile, ...(!locations ? ['-DNAME_ONLY'] : []),
       '-c', `${fixture}.c`, '-o', host]);
     await runReactor(reactor, [host, ir, ...runtime], join(out, `${name}.wasm`),
-      bytes => traceTable(bytes, locations));
+      bytes => reactorTrace(sdk, bytes, locations));
   }
   console.log(`${profile}: native, Wasm DWARF and Wasm names-only passed`);
 }

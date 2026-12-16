@@ -20,6 +20,22 @@ export function reactorToolchain(sdk, wasi) {
   };
 }
 
+// Use the independent 0.6 reference writer over final linked code. A table
+// without DWARF exercises the function-index fallback used by JSC.
+export function reactorTrace(sdk, wasm, locations = true) {
+  return execFileSync(join(sdk, 'bin/lua'), ['-E', '-e', `
+    local trace = require('titan-compiler.browsertrace')
+    local wasm = io.read('a')
+    local map = '{"version":3,"sources":[],"names":[],"mappings":""}'
+    if ${locations} then
+      local stripped
+      stripped, map = assert(trace.dwarf_map(wasm, 'reactor.wasm.map'))
+    end
+    local _, bytes = assert(trace.rewrite(wasm, map, string.rep('a', 64)))
+    io.write(bytes)
+  `], {input: wasm, maxBuffer: 16 << 20});
+}
+
 export async function runReactor({cc, browser}, objects, wasm, traceTable) {
   // An optimization level on the Clang link would run a first wasm-opt that
   // strips the names needed by the explicit stack-check pass.

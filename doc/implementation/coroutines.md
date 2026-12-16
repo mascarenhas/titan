@@ -619,6 +619,28 @@ publication (`record[i].stack_key`) or active `in <token>` adoption
 `titan_no_switch`, do not hide `running()`, and do not blanket-reject
 `resume`/`error`/`transfer` or finalizer unwinding.
 
+## ABI 3 runtime qualification
+
+`scripts/check_runtime_coro.mjs` links the native LLVM provider as a
+separate DSO and the browser provider as a second Wasm object. Both use
+real Lua 5.5.1 frames on three minicoro stacks. A tagged yield to the
+outermost resumer leaves two members stacked and a C callback entered
+but not returned. The fixture forces collection and growth of the parked
+threads' Lua stacks and, on Wasm, grows linear memory before continuing
+the deepest member. The pending payload is rooted only by its owner.
+On a second chain, collection during a suspended `__close` must unwind
+all three floors, skip the interrupted close and run the remaining closer
+exactly once.
+
+The callback also exercises [scope adoption](foreign-functions.md#abi-3-scope-adoption)
+and pinning through the matching tag. An independently linked provider
+raises after the normal callback returns. The trace must interleave the
+provider, interpreted Lua, executable and outer Lua activations in that
+order. Emit source locations for the `titanentry` wrappers as well as the
+bodies: the native collector drops frames without a source filename, and
+dropping the wrapper would remove the very boundary used to splice a Lua
+activation between two native frames.
+
 ## Tests
 
 Coroutine behavior tests run against the canonical combined standard provider.

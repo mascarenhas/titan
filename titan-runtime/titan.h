@@ -171,8 +171,8 @@ TITAN_RUNTIME_FUNC TITAN_COLD l_noret titan_unwind_guard_failed(lua_State *L,
     lua_longjmp *guard, l_uint32 oldnC, CallInfo *oldci, lu_byte oldah,
     ptrdiff_t olderrfunc, ptrdiff_t level);
 
-/* The boundary of one adoption. A generated, never-inlined invoker owns it
-** and is the only function that calls setjmp for the adoption: the foreign
+/* The boundary of one adoption. A never-inlined invoker owns it and is
+** the only function that calls setjmp for the adoption: the foreign
 ** function's own locals (the block's C captures and its outcome) live in a
 ** frame without setjmp. titan_adopt_enter writes every field before the
 ** invoker's setjmp and nothing but `lj.status` changes until the matching
@@ -206,6 +206,18 @@ TITAN_RUNTIME_FUNC void titan_adopt_leave(titan_adopt_frame *frame);
 ** block's catch, or a self-close of the callback thread. Closes what is still
 ** open on the thread, drops any error, and leaves the thread idle. */
 TITAN_RUNTIME_FUNC void titan_adopt_abort(titan_adopt_frame *frame);
+
+#ifdef TITAN_BUILD_ABI3
+/* Pass a pointer to the caller's immutable publication snapshot, not an
+** unclassified C aggregate by value. The private env contains by-reference
+** C captures and any typed return destination. Body returns DONE or RETURN;
+** only RETURN authorizes reading the destination. Nothing escapes the call. */
+typedef int (*titan_adopt_body)(lua_State *, Udata *, CClosure *, void *);
+TITAN_RUNTIME_FUNC TITAN_NOINLINE int titan_adopt_invoke(const titan_scope_token *snapshot,
+    const void *owner, int reserve, titan_adopt_body body, void *env);
+TITAN_RUNTIME_FUNC void titan_scope_unpublish(lua_State *L, titan_scope *place,
+    const titan_scope_token *snapshot);
+#endif
 
 /* TITAN_ABI_VERSION is the monotonic compiled-module compatibility integer,
    encoded as a canonical decimal string in module metadata. TITAN_VERSION is

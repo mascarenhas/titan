@@ -651,6 +651,39 @@ import of `titan.coroutine`:
   Native state scopes do **not** activate the browser bridge's blanket
   `titan_no_switch` guard (which remains constant `0` natively).
 
+### ABI 3 scope adoption
+
+The LLVM caller publishes the original `titan_scope *`, never a copy.
+`titan_scope_publish(L, module, place, owner, slot)` receives the signed
+`savestack` **byte offset** of two adjacent reserved stack slots. It can move
+the Lua stack: rebase before using another slot. `owner` is the address of
+a private byte of the defining module, thread-local natively and local to
+the instance on wasm32. Save `place->token` to a determinate home after a
+successful publication. Retract on every cleanup edge with
+`titan_scope_unpublish(L, place, &snapshot)`. It uses the original token,
+not a possibly replaced value of `place->token`. The pointer form avoids
+classifying a by-value C aggregate in generated IR.
+
+`titan_adopt_invoke(&snapshot, owner, reserve, body, env)` is the only
+returns-twice frame of an ABI 3 adoption. It is a non-inlined runtime
+function, not an LLVM `setjmp` in the raw caller. `reserve` is
+`LUA_MINSTACK` plus the helper's root slots. The runtime checks the addition
+of the two callback slots before calling `titan_adopt_enter`. Refusal
+returns `TITAN_ADOPT_REFUSED` (2) without entering the helper. Otherwise
+the live guard calls `int body(lua_State *, Udata *, CClosure *, void *)`
+with the pooled callback thread, publishing module, null closure and opaque
+parent-owned environment. The environment retains stable addresses of the
+captured C variables and any aligned result destination. It must not escape.
+
+The helper returns `TITAN_ADOPT_DONE` (0) for fallthrough or
+`TITAN_ADOPT_RETURN` (1) after publishing the enclosing raw return. Only
+the latter authorizes reading the result. An error past the helper's
+catch or a self-close lands in the runtime guard; `titan_adopt_abort`
+resets and retires the callback frame and the invoker returns
+`TITAN_ADOPT_FAULT` (3). A refusal or fault selects the raw `else` arm
+when present. No longjmp crosses the foreign caller. The generated-C
+invoker below is the ABI 2 implementation of the same rules.
+
 ### Checker and coder lowering
 
 * **Publication (`StatPublish`):** `checker/statements.lua` restricts
