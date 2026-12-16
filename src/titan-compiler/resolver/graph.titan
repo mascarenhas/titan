@@ -16,7 +16,7 @@ end
 record Graph
   const ordered: const {SourceModule}
   const bindings: const {Binding}
-  local const modules: const {analysis.Module}
+  const modules: const {analysis.Module}
   local const other_issues: const {diagnostic.Issue}
   local const catalog: Catalog
 end

@@ -1,0 +1,199 @@
+-- Discovery is an inventory over the real command's source roots. It never
+-- opens source files. The ordinary resolver selects variants and enforces
+-- folder-module privacy exactly as it will for the subsequent check.
+local record Area
+  const directory: string
+  const prefix: string
+  const local_sources: Sources
+end
+
+local record Discovery
+  const sources: Sources
+  const areas: {Area}
+  const explicit: {string:boolean}
+  const excluded: {string:boolean}
+  const found: {string:Unit}
+  const cancel: diagnostic.Cancel
+end
+
+local function discovery_error(pathname: string, text: string)
+  raise Stop.failed({issue(pathname, "TestDiscovery", text)})
+end
+
+local function path_key(value: string): string
+  const normalized = path.to_slash(path.normalize(value))
+  if path.separator == "\\" then return strings.lower(normalized) end
+  return normalized
+end
+
+local function full_path(value: string): string
+  if path.is_absolute(value) then return path.normalize(value) end
+  return path.join(fs.pwd(), value)
+end
+
+local function within(value: string, parent: string): string?
+  const candidate, prefix = path_key(value), path_key(parent)
+  if candidate == prefix then return "" end
+  local boundary = prefix
+  if strings.sub(prefix, -1) ~= "/" then boundary = prefix .. "/" end
+  if strings.sub(candidate, 1, #boundary) == boundary then
+    return strings.sub(path.to_slash(path.normalize(value)), #boundary + 1)
+  end
+  return nil
+end
+
+local function test_component(name: string): boolean
+  return name == "test" or name == "tests" or name == "spec" or name == "specs" or
+         strings.sub(name, -5) == "_test" or strings.sub(name, -6) == "_tests" or
+         strings.sub(name, -5) == "_spec" or strings.sub(name, -6) == "_specs"
+end
+
+local function discoverable(name: string): boolean
+  -- A path component is not itself a root. In particular `titan` may
+  -- contain test modules even where bare `titan` is reserved.
+  return not strings.find(name, ".") and module_pattern:match(name) ~= nil
+end
+
+local function Discovery:area(directory: string): Area
+  const selected = take(self.sources.files:inspect(directory), self.cancel)
+  local real: string
+  case selected
+  when directory(canonical) then real = canonical
+  else raise Stop.failed({issue(directory, "TestDirectory", "--test-dir must name an existing directory")}) end
+  const full = full_path(directory)
+  for i = 1, #self.sources.roots do
+    const root = self.sources.roots[i]
+    local suffix? = within(full, full_path(root))
+    if not suffix then
+      case take(self.sources.files:inspect(root), self.cancel)
+      when directory(canonical) then suffix = within(real, canonical)
+      end
+    end
+    if suffix then
+      const prefix = strings.gsub(suffix, "/", function(_: string): string return "." end)
+      const base = path.join(root, path.from_slash(suffix))
+      return Area(base, prefix, Sources(self.sources.files, {root}, self.sources.label, {}, nil))
+    end
+  end
+  raise Stop.failed({issue(directory, "TestDirectory", "--test-dir is outside every --tree source root")})
+end
+
+local function Discovery:consider(name: string, filename: string, folder: boolean, local_sources: Sources)
+  if self.found[name] or not valid_name(name) or (self.excluded[name] and not self.explicit[name]) then return end
+  case local_sources:select(name, self.cancel, true)
+  when ok(selection) then
+    case selection
+    when missing() then
+      if folder then return end
+      discovery_error(filename, "source disappeared during test discovery")
+    when selected(unit) then
+      if folder and path_key(path.dirname(unit.files[1].display_path)) ~= path_key(filename) then return end
+    end
+  when failed(issues) then
+    case issues[1].reason when external(_, label) then if label == "FolderConstituent" then return end end
+    raise Stop.failed(issues)
+  when cancelled() then raise Stop.cancelled() end
+  case take(self.sources:select(name, self.cancel, true), self.cancel)
+  when selected(unit) then
+    for i = 1, #self.areas do
+      if within(full_path(unit.files[1].display_path), full_path(self.areas[i].directory)) then
+        self.found[name] = unit
+        return
+      end
+    end
+    discovery_error(filename, "test module '" .. name .. "' is shadowed by '" .. unit.files[1].display_path .. "'")
+  when missing() then discovery_error(filename, "source disappeared during test discovery") end
+end
+
+local function Discovery:entry(area: Area, file: string, pending: {Area})
+  if strings.sub(file, 1, 1) == "." then return end
+  const physical = path.join(area.directory, file)
+  const entry? = fs.lstat(physical)
+  if not entry then discovery_error(physical, "file disappeared during test discovery") end
+  local kind = entry.kind
+  local stem: string?
+  if (kind == "file" or kind == "symlink") and strings.sub(file, -6) == ".titan" then
+    case self.sources.label:select(file)
+    when ok(selection) then
+      case selection
+      when candidate(name) then
+        const leaf = strings.sub(name, 1, -7)
+        if discoverable(leaf) and test_component(leaf) then stem = leaf end
+      end
+    when failed(issues) then
+      if kind == "symlink" then
+        const resolved? = fs.stat(physical)
+        if not resolved or resolved.kind ~= "file" then return end
+      end
+      raise Stop.failed(issues)
+    when cancelled() then raise Stop.cancelled()
+    end
+  end
+  if kind == "symlink" then
+    if not stem and not (discoverable(file) and test_component(file)) then return end
+    const resolved? = fs.stat(physical)
+    if not resolved then discovery_error(physical, "cannot inspect test source link") end
+    kind = resolved.kind
+  end
+  const parent = area.prefix == "" and "" or area.prefix .. "."
+  if kind == "directory" and discoverable(file) then
+    const name = parent .. file
+    if entry.kind ~= "symlink" then pending[#pending + 1] = Area(physical, name, area.local_sources)
+    elseif test_component(file) then self:consider(name, physical, true, area.local_sources) end
+  elseif kind == "file" and stem then self:consider(parent .. stem, physical, false, area.local_sources) end
+end
+
+local function Discovery:walk(root: Area)
+  const pending = {root}
+  while #pending > 0 do
+    const area = pending[#pending]
+    pending[#pending] = nil
+    const directory, prefix = area.directory, area.prefix
+    if test_component(path.basename(directory)) then self:consider(prefix, directory, true, area.local_sources) end
+    const names = fs.list(directory)
+    sort_names(names)
+    for i = 1, #names do
+      checkpoint(self.cancel)
+      self:entry(area, names[i], pending)
+    end
+  end
+end
+
+--- Explicit modules come first and override exclusions. The remaining roots
+-- are deduplicated and ordered by unsigned bytes, not filesystem locale.
+function discover(roots: const {string}, directories: const {string}, excluded: const {string},
+                  explicit: const {string}, label: target.SourceLabel,
+                  cancel: diagnostic.Cancel): diagnostic.Result<|const {string}|>
+  const source_map = Sources(filesystem(), roots, label, {}, nil)
+  const task = Discovery(source_map, {}, {}, {}, {}, cancel)
+  const result: {string}, seen: {string:boolean} = {}, {}
+  for i = 1, #excluded do
+    if not valid_name(excluded[i]) then discovery_error(excluded[i], "invalid --test-exclude module name") end
+    task.excluded[excluded[i]] = true
+  end
+  for i = 1, #explicit do
+    const name = explicit[i]
+    if not valid_name(name) then discovery_error(name, "invalid module name") end
+    if not task.explicit[name] then result[#result + 1], task.explicit[name] = name, true end
+  end
+  for i = 1, #directories do
+    checkpoint(cancel)
+    const area = task:area(directories[i])
+    const key = path_key(area.directory)
+    if not seen[key] then task.areas[#task.areas + 1], seen[key] = area, true end
+  end
+  for i = 1, #task.areas do task:walk(task.areas[i]) end
+  const names: {string} = {}
+  for name in iteration.pairs(task.found) do if not task.explicit[name] then names[#names + 1] = name end end
+  sort_names(names)
+  for i = 1, #names do result[#result + 1] = names[i] end
+  if #result == 0 then discovery_error("--test-dir", "no test modules found") end
+  return diagnostic.Result.ok(result as const {string})
+catch
+  if error is async.OperationError then return diagnostic.Result.failed({io_problem("--test-dir", error as async.OperationError)}) end
+  if not (error is Stop) then raise end
+  case error as Stop
+  when cancelled() then return diagnostic.Result.cancelled()
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  end
+end

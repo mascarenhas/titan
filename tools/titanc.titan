@@ -4,12 +4,14 @@ local installation = import "titanc_host"
 local os = import "os"
 local path = import "path"
 local strings = import "string"
+local analysis = import "titan-compiler.analysis"
 local backend = import "titan-compiler.backend"
 local build = import "titan-compiler.build"
 local checker = import "titan-compiler.checker"
 local clang = import "titan-compiler.clang"
 local diagnostic = import "titan-compiler.diagnostic"
 local driver = import "titan-compiler.driver"
+local lint = import "titan-compiler.lint"
 local llvm = import "titan-compiler.llvm"
 local metadata = import "titan-compiler.metadata"
 local objects = import "titan-compiler.objects"
@@ -22,6 +24,16 @@ local record Usage
   const message: string
 end
 
+local union Stopped
+  failed()
+  cancelled()
+end
+
+local function reject(message: string)
+  os.stderr:write("titanc: " .. message .. "\n")
+  raise Stopped.failed()
+end
+
 local record Active end
 function Active:cancelled(): boolean return false end
 
@@ -32,6 +44,12 @@ local record Options
   const includes: {string}
   const defines: {string}
   const exports: {types.LinkInput}
+  const directives: {lint.Directive}
+  const areas: {string}
+  const excluded: {string}
+  linting: boolean
+  testing: boolean
+  format: string?
   source_first: boolean
   output: string?
   manifest: string?
@@ -59,13 +77,31 @@ local function variable(name: string): string?
   return nil
 end
 
+local function lint_conflict(config: Options): string?
+  if config.output then return "-o/--output" end
+  if config.executable then return "--exe" end
+  if config.compile_only then return "-c/--compile-only" end
+  if config.static_link then return "--static" end
+  if config.source_first then return "--source-first" end
+  if config.incremental then return "--incremental" end
+  if config.emit_ir then return "--emit-llvm" end
+  if config.check_provider then return "--check-provider" end
+  if #config.exports > 0 then
+    case config.exports[1]
+    when library() then return "--export-lib"
+    when framework() then return "--export-framework"
+    end
+  end
+  return nil
+end
+
 local function options(args: {string}): Options
   const config: Options = {
     sources = {}, binaries = {}, roots = {}, includes = {}, defines = {}, source_first = false,
     output = nil, manifest = nil, destination = variable("TITAN_TARGET"), executable = nil,
     compile_only = false, static_link = false, incremental = false, verbose = false, emit_ir = false,
     check_provider = false, support_only = false,
-    exports = {},
+    exports = {}, directives = {}, areas = {}, excluded = {}, linting = false, testing = false,
   }
   local i = 0
   const argument = function(flag: string): string
@@ -80,6 +116,20 @@ local function options(args: {string}): Options
       for j = i + 1, #args do config.roots[#config.roots + 1] = args[j] end
       break
     elseif arg == "--check-provider" then config.check_provider = true
+    elseif arg == "--lint" then config.linting = true
+    elseif arg == "--test" then config.testing = true
+    elseif arg == "--test-dir" then config.areas[#config.areas + 1] = argument(arg)
+    elseif arg == "--test-exclude" then config.excluded[#config.excluded + 1] = argument(arg)
+    elseif strings.sub(arg, 1, 7) == "--lint-" then
+      const equal? = strings.find(arg, "=")
+      local name, setting = arg, ""
+      if equal then name, setting = strings.sub(arg, 1, equal - 1), strings.sub(arg, equal + 1)
+      else setting = argument(arg) end
+      if name == "--lint-format" then config.format = setting
+      elseif name == "--lint-enable" then config.directives[#config.directives + 1] = lint.Directive.enable(setting)
+      elseif name == "--lint-allow" then config.directives[#config.directives + 1] = lint.Directive.allow(setting)
+      elseif name == "--lint-deny" then config.directives[#config.directives + 1] = lint.Directive.deny(setting)
+      else raise Usage("unknown lint option: " .. name) end
     elseif arg == "--provider-root" then config.provider_root = argument(arg)
     elseif arg == "--support-only" then config.support_only = true
     elseif arg == "--target-pack" then config.manifest = path.join(argument(arg), "target.tpk")
@@ -109,6 +159,22 @@ local function options(args: {string}): Options
     elseif strings.sub(arg, 1, 1) == "-" then raise Usage("unknown option: " .. arg)
     else config.roots[#config.roots + 1] = arg end
   end
+  if not config.linting and (#config.directives > 0 or config.format) then
+    reject("--lint-enable, --lint-allow, --lint-deny and --lint-format require --lint")
+  end
+  if not config.testing and (#config.areas > 0 or #config.excluded > 0) then
+    reject("--test-dir and --test-exclude require --test")
+  end
+  if #config.excluded > 0 and #config.areas == 0 then reject("--test-exclude requires --test-dir") end
+  if config.testing and not config.linting then raise Usage("--test requires --lint") end
+  if config.linting then
+    const conflict? = lint_conflict(config)
+    if conflict then reject("--lint cannot be combined with " .. conflict .. ": linting builds no outputs") end
+    if config.format and config.format ~= "human" and config.format ~= "json" then
+      reject("--lint-format must be human or json")
+    end
+    if #config.roots == 0 and #config.areas == 0 then reject("at least one module name or test directory is required") end
+  end
   if config.check_provider then
     if #config.roots == 0 then raise Usage("--check-provider requires at least one input file") end
     if config.provider_root and config.support_only then raise Usage("--provider-root conflicts with --support-only") end
@@ -127,7 +193,7 @@ local function options(args: {string}): Options
     raise Usage("--export-lib and --export-framework require a library build")
   end
   if #config.sources == 0 then config.sources[1] = "." end
-  if #config.roots == 0 then raise Usage("at least one module name is required") end
+  if #config.roots == 0 and #config.areas == 0 then raise Usage("at least one module name is required") end
   return config
 end
 
@@ -138,11 +204,6 @@ local function show(issues: const {diagnostic.Issue})
     when external(name, _, message) then os.stderr:write((name or "titanc") .. ": " .. message .. "\n")
     end
   end
-end
-
-local union Stopped
-  failed()
-  cancelled()
 end
 
 local function take<|T|>(result: diagnostic.Result<|T|>): T
@@ -204,7 +265,14 @@ local function settings(config: Options, spec: target.TargetSpec, root: string, 
   return resolver.Options(c, installed, config.source_first)
 end
 
-local function service(config: Options, pack: target.TargetPack, files: resolver.Files, root: string): driver.Session
+local record Inputs
+  const chain: target.Toolchain
+  const options: resolver.Options
+  const browser_root: string
+  const binaries: const {string}
+end
+
+local function inputs(config: Options, pack: target.TargetPack, root: string): Inputs
   const tool = path.join(root, "libexec", "titan", "0.7")
   const browser = label(pack.spec) == "browser"
   const sdk? = variable("WASI_SDK_PATH")
@@ -218,14 +286,7 @@ local function service(config: Options, pack: target.TargetPack, files: resolver
   end
   const chain = target.Toolchain(cc, variable("TITAN_CLANG_WORKER") or path.join(tool, "query"), linker,
       variable("TITAN_AR") or "llvm-ar", "llvm-ranlib", variable("TITAN_CLANG_RESOURCES") or "", pack.build_key, paths)
-  const host = llvm.worker(pack, variable("TITAN_LLVM_WORKER") or path.join(tool, "llvm-worker"), chain)
-  const emitter = llvm.open(pack, host, config.emit_ir)
-  const queries = clang.open(pack, chain)
   const browser_root = variable("TITAN_BROWSER_SDK") or path.join(root, "lib", "titan-browser", "0.7")
-  const tools = build.tools(pack, chain, variable("WASM_OPT") or "wasm-opt", browser_root)
-  local transferred = false
-  defer do if not transferred then queries:close(); emitter:close(); tools:close() end end
-  const services = build.Services(pack, emitter, tools)
   const binaries: {string} = {}
   if browser then binaries[1] = browser_root end
   for i = 1, #config.binaries do binaries[#binaries + 1] = config.binaries[i] end
@@ -235,8 +296,57 @@ local function service(config: Options, pack: target.TargetPack, files: resolver
     binaries[#binaries + 1] = "."
     binaries[#binaries + 1] = path.join(root, "lib", "titan", "0.7")
   end
-  const options = settings(config, pack.spec, root, system)
-  const setup = driver.Config(config.sources as const {string}, binaries as const {string}, queries, services, options)
+  return Inputs(chain, settings(config, pack.spec, root, system), browser_root, binaries as const {string})
+end
+
+local record Selected
+  const names: {string:boolean}
+end
+
+local function Selected:binary(name: string): boolean return self.names[name] == true end
+
+local function lint_roots(config: Options, pack: target.TargetPack, files: resolver.Files, setup: Inputs): integer
+  const policy = take(lint.configure(config.directives as const {lint.Directive}))
+  const active = Active()
+  const roots = config.sources as const {string}
+  local names = config.roots as const {string}
+  if #config.areas > 0 then
+    names = take(resolver.discover(roots, config.areas as const {string}, config.excluded as const {string},
+                                    names, pack.spec.source_label, active))
+  end
+  const queries = clang.open(pack, setup.chain)
+  defer queries:close()
+  const providers = resolver.Providers(files, setup.binaries, pack.spec, false, metadata.reader())
+  const graph = take(resolver.resolve(files, roots, pack.spec, analysis.Request(names, {}), queries, active,
+                                       providers, setup.options))
+  const errors = graph:diagnostics()
+  if #errors > 0 then show(errors); return 1 end
+  const requested: {string:boolean} = {}
+  for i = 1, #names do requested[names[i]] = true end
+  const selected = Selected({})
+  for i = 1, #graph.bindings do
+    const item = graph.bindings[i]
+    if item.provider then selected.names[item.name] = true end
+  end
+  const units: {lint.Unit} = {}
+  for i = 1, #graph.modules do
+    const item = graph.modules[i]
+    if requested[item.syntax.name] then units[#units + 1] = lint.Unit(item.syntax, item.result, selected) end
+  end
+  const report = take(lint.check(units as const {lint.Unit}, policy, active))
+  if config.format == "json" then os.stdout:write(report:json()) else os.stdout:write(report:human()) end
+  return report.denied_count > 0 and 1 or 0
+end
+
+local function service(config: Options, pack: target.TargetPack, files: resolver.Files, root: string, job: Inputs): driver.Session
+  const worker = variable("TITAN_LLVM_WORKER") or path.join(root, "libexec", "titan", "0.7", "llvm-worker")
+  const emitter = llvm.open(pack, llvm.worker(pack, worker, job.chain), config.emit_ir)
+  const queries = clang.open(pack, job.chain)
+  const tools = build.tools(pack, job.chain, variable("WASM_OPT") or "wasm-opt", job.browser_root)
+  local transferred = false
+  defer do if not transferred then queries:close(); emitter:close(); tools:close() end end
+  const services = build.Services(pack, emitter, tools)
+  const setup = driver.Config(config.sources as const {string}, job.binaries, queries, services, job.options)
   const session = take(driver.open(setup, files, pack.spec))
   transferred = true
   return session
@@ -292,8 +402,10 @@ function main(args: {string}): integer
     check_provider(config, files, pack.spec)
     return 0
   end
+  const job = inputs(config, pack, root)
+  if config.linting then return lint_roots(config, pack, files, job) end
   if label(pack.spec) == "browser" and not config.output then raise Usage("browser builds require --output DIR") end
-  const compiler = service(config, pack, files, root)
+  const compiler = service(config, pack, files, root, job)
   defer compiler:close()
   -- The LLVM printer uses the live verified module, never a cached object.
   local exports: (const {types.LinkInput})?
