@@ -4309,6 +4309,207 @@ function test_canonical_heap_buffer_fast_path_vs_decorated_and_external_growers(
       "protobuf.serialize did not use generated fast path (gen=" .. gen_bytes .. ", ref=" .. ref_bytes .. ")")
 end
 
+record MeteredPage
+  const items: const {integer}
+end
+
+record MeteredRows
+  const flags: {boolean}
+  const numbers: {float}
+  const names: {string}
+end
+
+record MeteredResource
+  const id: integer
+end
+
+local function page_budget(elements: integer): protobuf.DecodeBudget
+  return protobuf.DecodeBudget(1000000, elements, 4194304, 16)
+end
+
+function test_metered_packed_array_limit(context: test.Context)
+  const sample = MeteredPage({})
+  const target = descriptor(sample)
+  const packed = function (count: integer): string
+    return backpatch_field(1, backpatch_field(3, string.rep("\2", count)))
+  end
+  const full = packed(16384)
+  const too_many = packed(16385)
+  with_path_codecs(context, function ()
+    const prior = protobuf.find_generated_codec(sample)
+    const page: MeteredPage = protobuf.deserialize_metered(full, target, page_budget(16384))
+    test.assert(#page.items == 16384 and page.items[1] == 1 and page.items[16384] == 1)
+    expect_path(function ()
+      protobuf.deserialize_metered(too_many, target, page_budget(16384))
+    end, "protobuf: decode element limit exceeded")
+    expect_path(function ()
+      protobuf.deserialize_metered(full, target, protobuf.DecodeBudget(1000000, 16384, 32768, 8))
+    end, "protobuf: decode allocation limit exceeded")
+    const ordinary: MeteredPage = protobuf.deserialize(too_many, target)
+    test.assert(#ordinary.items == 16385 and protobuf.find_generated_codec(sample) == prior)
+  end)
+end
+
+function test_metered_repeated_and_merged_fields(_: test.Context)
+  const target = descriptor(MeteredPage({}))
+  -- Unpacked -1, legacy slot 0, packed 1 and 2 across two occurrences.
+  const first = backpatch_field(1, string.char(24, 1, 10, 2, 8, 0))
+  const second = backpatch_field(1, string.char(26, 2, 2, 4))
+  const job = page_budget(4)
+  const page: MeteredPage = protobuf.deserialize_metered(first .. second, target, job)
+  test.assert(#page.items == 4 and page.items[1] == -1 and page.items[2] == 0)
+  test.assert(page.items[3] == 1 and page.items[4] == 2)
+  expect_path(function () protobuf.deserialize_metered(second, target, job) end,
+    "protobuf: decode element limit exceeded")
+  expect_path(function () protobuf.deserialize_metered(first .. second, target, page_budget(3)) end,
+    "protobuf: decode element limit exceeded")
+
+  -- The second child occurrence replaces the first string. Its retained
+  -- result fits, but the scratch bytes for merging both occurrences do not.
+  const child = Node(string.rep("m", 8192), nil)
+  const shared = Shared(child, Node("", nil))
+  const single = protobuf.serialize(shared)
+  const schema = descriptor(shared)
+  const restored: Shared = protobuf.deserialize_metered(single, schema,
+    protobuf.DecodeBudget(200000, 0, 20000, 8))
+  test.assert(restored.left.name == child.name and restored.right.name == "")
+  expect_path(function ()
+    protobuf.deserialize_metered(backpatch_field(1, protobuf.serialize(child)) .. single, schema,
+      protobuf.DecodeBudget(200000, 0, 20000, 8))
+  end, "protobuf: decode allocation limit exceeded")
+
+  const variant = backpatch_field(2, string.char(8, 6)) .. backpatch_field(2, backpatch_field(2, ""))
+  const choice: Choice = protobuf.deserialize_metered(variant, descriptor(Choice.empty()), page_budget(0))
+  case choice
+  when pair(number, note) then test.assert(number == 3 and note == "")
+  else raise "metered oneof merge lost its first part"
+  end
+end
+
+function test_metered_dense_arrays(_: test.Context)
+  const target = descriptor(MeteredPage({}))
+  const empty: MeteredPage = protobuf.deserialize_metered("\10\0", target, page_budget(0))
+  test.assert(#empty.items == 0)
+  const holes = {"\10\0", "\10\2\8\0\10\0"}
+  for index = 1, #holes do
+    const wire = backpatch_field(1, holes[index])
+    expect_path(function () protobuf.deserialize_metered(wire, target, page_budget(2)) end,
+      "protobuf: hole in metered Array")
+  end
+  const sample = MeteredRows({false}, {0.0, 1.5}, {""})
+  const rows = descriptor(sample)
+  const encoded = protobuf.serialize(sample)
+  const decoded: MeteredRows = protobuf.deserialize_metered(encoded, rows, page_budget(4))
+  test.assert(#decoded.flags == 1 and decoded.flags[1] == false)
+  test.assert(#decoded.numbers == 2 and decoded.numbers[1] == 0.0 and decoded.numbers[2] == 1.5)
+  test.assert(#decoded.names == 1 and decoded.names[1] == "")
+  expect_path(function () protobuf.deserialize_metered(encoded, rows, page_budget(3)) end,
+    "protobuf: decode element limit exceeded")
+  const unpacked = backpatch_field(1, "\24\0") ..
+    backpatch_field(2, "\25" .. string.pack("<d", 1.5)) .. "\26\0"
+  expect_path(function () protobuf.deserialize_metered(unpacked, rows, page_budget(1)) end,
+    "protobuf: decode element limit exceeded")
+end
+
+function test_metered_work_and_allocation(_: test.Context)
+  const target = descriptor(IntegerValue(0))
+  expect_path(function () protobuf.DecodeBudget(1, -1, 0, 0) end,
+    "protobuf: negative decode budget")
+  expect_path(function ()
+    protobuf.deserialize_metered("\8\128", target, protobuf.DecodeBudget(0, 0, 4096, 2))
+  end, "protobuf: decode work limit exceeded")
+  const skipped = "\8\2" .. backpatch_field(7, string.rep("x", 1024))
+  expect_path(function ()
+    protobuf.deserialize_metered(skipped, target, protobuf.DecodeBudget(1000, 0, 4096, 2))
+  end, "protobuf: decode work limit exceeded")
+  const repeated = string.rep("\8\2", 1024)
+  expect_path(function ()
+    protobuf.deserialize_metered(repeated, target, protobuf.DecodeBudget(20000, 0, 8192, 2))
+  end, "protobuf: decode allocation limit exceeded")
+
+  -- Tag 1 and the other tags congruent to 1 modulo 128 share one bucket.
+  const output = string.writer()
+  for index = 0, 63 do
+    append_test_varint(output, (index * 128 + 1) << 3)
+    output:write("\2")
+  end
+  const collisions = output:drain()
+  expect_path(function ()
+    protobuf.deserialize_metered(collisions, target, protobuf.DecodeBudget(1000, 0, 65536, 2))
+  end, "protobuf: decode work limit exceeded")
+  const value_with_unknowns: IntegerValue =
+    protobuf.deserialize_metered(collisions, target, page_budget(0))
+  test.assert(value_with_unknowns.number == 1)
+  -- Unknown field, duplicate scalar and overlong varint are not a reason to
+  -- require canonical wire input. The final scalar occurrence still wins.
+  const changed: IntegerValue =
+    protobuf.deserialize_metered("\8\2\16\1\8\146\0", target, page_budget(0))
+  test.assert(changed.number == 9)
+end
+
+function test_metered_nested_depth_and_no_replay(context: test.Context)
+  const nested = PathRecord(IntegerValue(7))
+  const target = descriptor(nested)
+  const wire = protobuf.serialize(nested)
+  with_path_codecs(context, function ()
+    const ok: PathRecord = protobuf.deserialize_metered(wire, target,
+      protobuf.DecodeBudget(500, 0, 16384, 3))
+    test.assert(ok.child.number == 7)
+    expect_path(function ()
+      protobuf.deserialize_metered(wire, target, protobuf.DecodeBudget(500, 0, 16384, 2))
+    end, "protobuf: decode depth limit exceeded")
+    expect_path(function () protobuf.deserialize_metered("\10\0", target, page_budget(0)) end,
+      "protobuf: missing required field 1")
+    expect_path(function () protobuf.deserialize("\10\0", target) end,
+      "protobuf: missing required field 1 at $[\"child\"][\"number\"]")
+  end)
+  -- The leaf itself fits. Only the additional unknown group inside that
+  -- message crosses the depth ceiling, before any field value is decoded.
+  const groups = backpatch_field(1, "\8\2\51\51\52\52")
+  const allowed: PathRecord = protobuf.deserialize_metered(groups, target,
+    protobuf.DecodeBudget(500, 0, 16384, 3))
+  test.assert(allowed.child.number == 1)
+  expect_path(function ()
+    const deeper = backpatch_field(1, "\8\2\51\51\51\52\52\52")
+    protobuf.deserialize_metered(deeper, target, protobuf.DecodeBudget(500, 0, 16384, 3))
+  end, "protobuf: decode depth limit exceeded")
+end
+
+function test_metered_closed_descriptors(_: test.Context)
+  const job = page_budget(100)
+  const before = path_hook_decodes
+  const hooked = PathHookBox(PathHooked(1))
+  expect_path(function ()
+    protobuf.deserialize_metered("\10\0", descriptor(hooked), job)
+  end, "protobuf: metered descriptor has transfer hooks")
+  test.assert(path_hook_decodes == before)
+  expect_path(function ()
+    protobuf.deserialize_metered("\10\0", descriptor(HookedChoice.none()), job)
+  end, "protobuf: metered descriptor has transfer hooks")
+  expect_path(function ()
+    protobuf.deserialize_metered("", descriptor(AnyValue(nil)), job)
+  end, "protobuf: unsupported metered descriptor")
+  expect_path(function ()
+    protobuf.deserialize_metered("\8\0", descriptor(Narrow(0)), job)
+  end, "protobuf: unsupported metered descriptor")
+  expect_path(function ()
+    protobuf.deserialize_metered("", descriptor(Arrays({}, {}, {}, nil, {})), job)
+  end, "protobuf: metered Array needs fixed mutability")
+  const probe = MeteredResource(1)
+  const resource = descriptor(probe)
+  case resource
+  when is_record(rec) then
+    protobuf.register_resource_codec(probe, rec,
+      function (_: value, _: value): integer raise "unexpected packet encode" end,
+      function (_: value, _: foreign const *void, _: integer): value
+        raise "unexpected packet decode"
+      end)
+  else raise "expected a metered resource descriptor"
+  end
+  expect_path(function () protobuf.deserialize_metered("\8\2", resource, job) end,
+    "protobuf: metered descriptor has a packet resource")
+end
+
 do
   CODEC_DEPTH_LIMIT = ffi.TITAN_CODEC_DEPTH_LIMIT
   -- A leaf field is probed at depth + 1, so the accepted record chain is one less.

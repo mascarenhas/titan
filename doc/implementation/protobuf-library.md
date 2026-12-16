@@ -864,6 +864,58 @@ final C range, qualifier, fixed-array extent, and construction checks. A decoded
 pointer remains a borrowed address. No GC object from the source state enters
 the destination heap.
 
+### Metered compiler input
+
+The compiler's metadata reader calls the compiled `titan.protobuf` provider
+with a local, closed schema. The transport's `context` and the decoder's
+`budget` are separate: supplying a packet context never enables metering,
+and metered input has no packet authority.
+
+```text
+DecodeBudget.new(work: integer, elements: integer, allocation_bytes: integer,
+                 max_depth: integer): DecodeBudget
+deserialize_metered(bytes: string, descriptor: reflect.Type,
+                    budget: DecodeBudget): value
+```
+
+One job shares the budget across the directory and its pages. The three
+remaining counters are private; the depth ceiling is constant. Negative
+limits fail construction. Each charge checks the remaining allowance before
+subtracting. Failure raises immediately and never refunds previous charges.
+
+* **Work.** Prepay each message scan by its byte length, including unknown
+  fields, groups, malformed input, and overwritten occurrences. Nested and
+  merged slices pay for their own scans. Charge schema traversal, directory
+  growth, index construction and each collision-chain probe, field and Array
+  traversal, and byte copies separately. A long bucket chain cannot turn a
+  small input into unbounded work.
+* **Elements.** Debit each Array position before inserting it, in wire
+  order, for legacy slots and packed and unpacked scalars. Reject a missing
+  slot value before a trailing hole can disappear from the Array's length.
+  A zero-length Array consumes no elements.
+* **Allocation bytes.** Use conservative charges for decoder-owned storage,
+  not a measurement of the Lua heap or allocator overhead. Charge native
+  directory and index buffers at their new capacity times the entry width
+  plus a header allowance, checking the product against the budget and
+  `size_t`. Charge builders and fresh reflected instances before construction.
+  Each Array position reserves 64 bytes for cumulative backing-store growth.
+  A merge charges its ordinal scratch space, writer, chunk strings, contiguous
+  buffer, and final string before their respective copies. Borrowed byte
+  ranges retain their existing `holder` and need no byte copy.
+* **Depth.** The configured ceiling applies to field traversal, Array
+  elements, and nested groups. It cannot relax `TITAN_CODEC_DEPTH_LIMIT`.
+
+Check all fields and all union arms, even absent or unselected ones, following
+recursive nominal names once. Allow only public records and unions with all
+members public, scalars, Options, and Arrays of fixed mutability. Refuse
+transfer hooks, registered packet resources, `value`, foreign storage, and
+other open or unsupported types. Reflected construction never invokes `new`.
+The reader uses neither generated nominal dispatch nor the packed bulk
+allocator, even in a nested field. It does not change `use_generated_codecs`
+and does not replay failures to attribute paths. Normalization follows the
+ordinary wire rules, including duplicate scalars and oneof merging; it does
+not compare re-encoded bytes. The caller validates graph semantics separately.
+
 ## Anonymous root messages
 
 `serialize_fields` accepts an ordered `const {reflect.Type}` descriptor and an

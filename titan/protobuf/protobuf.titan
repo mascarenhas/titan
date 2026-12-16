@@ -1091,6 +1091,100 @@ function serialize(candidate: value): string
   return buffer_to_string(buf)
 end
 
+-- Compiled collaboration with the compiler's metadata reader. A job shares
+-- these counters across its directory and pages, including failed attempts.
+record DecodeBudget
+  local work: integer
+  local elements: integer
+  local allocation_bytes: integer
+  const max_depth: integer
+end
+
+function DecodeBudget.new(work: integer, elements: integer, allocation_bytes: integer,
+                          max_depth: integer): DecodeBudget
+  if work < 0 or elements < 0 or allocation_bytes < 0 or max_depth < 0 then
+    raise "protobuf: negative decode budget"
+  end
+  return { work = work, elements = elements, allocation_bytes = allocation_bytes,
+           max_depth = max_depth }
+end
+
+local function DecodeBudget:charge(work: integer, bytes: integer)
+  if work > self.work then raise "protobuf: decode work limit exceeded" end
+  if bytes > self.allocation_bytes then raise "protobuf: decode allocation limit exceeded" end
+  self.work = self.work - work
+  self.allocation_bytes = self.allocation_bytes - bytes
+end
+
+local function DecodeBudget:check_depth(depth: integer)
+  if depth > self.max_depth then raise "protobuf: decode depth limit exceeded" end
+end
+
+-- The descriptor is local, not named by the input. Check even absent fields
+-- and unselected variants before admitting the graph to structural decoding.
+local function DecodeBudget:check_schema(descriptor: reflect.Type,
+    seen: {string: boolean}, depth: integer)
+  require_depth(depth)
+  self:charge(1, 0)
+  case descriptor
+  when is_boolean() then
+  when is_integer() then
+  when is_float() then
+  when is_string() then
+  when is_nil() then
+  when is_option(base) then self:check_schema(base, seen, depth + 1)
+  when is_named(named) then
+    self:charge(1, 128)
+    self:check_schema(named:resolve(), seen, depth)
+  when is_array{is_const, elem_descriptor} then
+    case is_const
+    when is_maybe_const() then raise "protobuf: metered Array needs fixed mutability"
+    end
+    self:check_schema(elem_descriptor, seen, depth + 1)
+  when is_record(rec) then
+    if seen[rec.name] then return end
+    self:charge(1 + #rec.methods + #rec.statics, 256)
+    if find_resource_codec_by_name(rec.name) ~= nil then
+      raise "protobuf: metered descriptor has a packet resource"
+    end
+    const hook? = find_transfer_hooks(rec, "protobuf")
+    if hook ~= nil then raise "protobuf: metered descriptor has transfer hooks" end
+    require_record(rec)
+    seen[rec.name] = true
+    for index = 1, #rec.fields do
+      self:check_schema(rec.fields[index].type, seen, depth + 1)
+    end
+  when is_union(un) then
+    if seen[un.name] then return end
+    self:charge(1 + #un.variants, 128)
+    require_union(un)
+    seen[un.name] = true
+    for index = 1, #un.variants do
+      const parts = un.variants[index].parts
+      for part = 1, #parts do self:check_schema(parts[part].type, seen, depth + 1) end
+    end
+  else raise "protobuf: unsupported metered descriptor"
+  end
+end
+
+-- Deliberately bypass packet_context, generated root dispatch and the
+-- failure-only second decode used by the ordinary diagnostic path.
+function deserialize_metered(bytes: string, descriptor: reflect.Type,
+                             budget: DecodeBudget): value
+  check_message_size(#bytes)
+  budget:check_depth(1)
+  budget:charge(1, 128)
+  budget:check_schema(descriptor, {}, 1)
+  const root = resolve_type(descriptor)
+  case root
+  when is_record(rec) then
+    return decode_record(read_message_slice(bytes, 0, #bytes, bytes, nil, budget, 1), rec, 1)
+  when is_union(un) then
+    return decode_union(read_message_slice(bytes, 0, #bytes, bytes, nil, budget, 1), un, 1)
+  else raise "protobuf: root must be a public record or union"
+  end
+end
+
 -- Root reconstruction from an already-resolved nominal descriptor, so a
 -- caller that holds one never allocates a reflect.Type wrapper to reach it.
 -- A nominal with a generated codec always decodes through it.

@@ -12,6 +12,7 @@ local record Message
   const base: foreign const *uint8_t
   const holder: string?
   const context: value
+  const budget: DecodeBudget?
   const first: foreign titan_protobuf_field
   entries: (owned titan_protobuf_field[])?
   count: integer
@@ -50,7 +51,7 @@ local function WireReader:key(): (integer, integer)
 end
 
 local function WireReader:field(number: integer, wire: integer,
-                                 depth: integer): (integer, integer, integer)
+    depth: integer, budget: DecodeBudget?): (integer, integer, integer)
   if wire == 0 then return self:varint(), 0, 0 end
   if wire == 1 then return 0, self:take(8), 8 end
   if wire == 2 then
@@ -61,6 +62,7 @@ local function WireReader:field(number: integer, wire: integer,
   if wire == 5 then return 0, self:take(4), 4 end
   if wire == 3 then
     require_depth(depth)
+    if budget ~= nil then budget:check_depth(depth) end
     const start = self.position
     while self.position < self.limit do
       local nested_number, nested_wire = self:key()
@@ -68,7 +70,7 @@ local function WireReader:field(number: integer, wire: integer,
         if nested_number ~= number then raise "protobuf: mismatched end group" end
         return 0, start, self.position - start
       end
-      self:field(nested_number, nested_wire, depth + 1)
+      self:field(nested_number, nested_wire, depth + 1, budget)
     end
     raise "protobuf: unterminated group"
   end
@@ -83,15 +85,28 @@ local function Message:entry(index: integer): foreign *titan_protobuf_field
   return (entries as foreign *titan_protobuf_field) + (index - 2)
 end
 
+-- A message is at most 2^31-1 bytes. Every occurrence costs at least
+-- two bytes, so the largest doubled capacity fits a signed 64-bit integer.
+-- Check both the caller's byte allowance and the native allocation width.
+local function DecodeBudget:buffer(capacity: integer, width: integer)
+  if capacity > self.allocation_bytes // width or
+      (foreign size_t.sizeof == 4 and capacity > 4294967295 // width) then
+    raise "protobuf: decode allocation limit exceeded"
+  end
+  self:charge(capacity, 64 + capacity * width)
+end
+
 local function Message:append(number: integer, wire: integer, bits: integer,
                                offset: integer, length: integer)
   if self.count == 1 then
+    if self.budget ~= nil then self.budget:buffer(4, foreign titan_protobuf_field.sizeof) end
     const entries: owned titan_protobuf_field[] = foreign titan_protobuf_field.new_array(4)
     self.entries = entries
   elseif self.count > 1 and self.count - 1 == #self.entries then
     const populated: owned titan_protobuf_field[] = self.entries
-    const entries: owned titan_protobuf_field[] =
-        foreign titan_protobuf_field.new_array((self.count - 1) * 2)
+    const capacity = (self.count - 1) * 2
+    if self.budget ~= nil then self.budget:buffer(capacity, foreign titan_protobuf_field.sizeof) end
+    const entries: owned titan_protobuf_field[] = foreign titan_protobuf_field.new_array(capacity)
     ffi.memcpy(entries, populated,
         ((self.count - 1) * foreign titan_protobuf_field.sizeof) as foreign size_t)
     self.entries = entries
@@ -109,15 +124,23 @@ local function read_message_slice(
     base: foreign const *uint8_t,
     offset: integer,
     length: integer,
-    holder: string?, context: value): Message
+    holder: string?, context: value, budget: DecodeBudget?, depth: integer?): Message
+  -- Prepay each scan, including malformed, skipped and duplicate fields.
+  -- Descending into a slice pays again, whether borrowed or merged.
+  local wire_depth = 1
+  if budget ~= nil then
+    wire_depth = depth or 1
+    budget:check_depth(wire_depth)
+    budget:charge(length + 1, 320)
+  end
   const reader = WireReader(base, offset + length, offset)
   const message = Message {
-    base = base, holder = holder, context = context,
+    base = base, holder = holder, context = context, budget = budget,
     first = foreign titan_protobuf_field.new(), entries = nil, count = 0, index = nil,
   }
   while reader.position < reader.limit do
     local number, wire = reader:key()
-    local bits, start, count = reader:field(number, wire, 1)
+    local bits, start, count = reader:field(number, wire, wire_depth, budget)
     message:append(number, wire, bits, start, count)
   end
   return message
@@ -132,7 +155,7 @@ end
 local function occurrence_message(base: foreign const *uint8_t, holder: string?,
                                   context: value): Message
   return Message {
-    base = base, holder = holder, context = context,
+    base = base, holder = holder, context = context, budget = nil,
     first = foreign titan_protobuf_field.new(), entries = nil, count = 0, index = nil,
   }
 end
@@ -166,6 +189,7 @@ local function Message:chained(number: integer, head: integer): (integer, intege
   local before = 0
   local current = head
   while current ~= 0 do
+    if self.budget ~= nil then self.budget:charge(1, 0) end
     const field = self:entry(current)
     if field.number == number then return current, before end
     before = current
@@ -185,6 +209,7 @@ local function Message:last_index(number: integer): integer
     -- Ordered-only readers need no index; the load factor stays at most 1/2.
     local capacity = 4
     while capacity < self.count * 2 do capacity = capacity * 2 end
+    if self.budget ~= nil then self.budget:buffer(capacity, foreign uint32_t.sizeof) end
     buckets = foreign uint32_t.new_array(capacity)
     for index = 1, self.count do
       const field = self:entry(index)
@@ -246,25 +271,35 @@ local function Message:merged_slice(
     return self.base, field.offset, field.length, self.holder
   end
   -- Walk only this field's occurrences, then restore wire encounter order.
+  if self.budget ~= nil then self.budget:charge(1, 256) end
   const chunks: {integer} = {}
   while index ~= 0 do
     field = self:entry(index)
     require_wire(field, 2)
+    if self.budget ~= nil then self.budget:charge(1, 64) end
     chunks[#chunks + 1] = index
     index = field.previous
   end
+  if self.budget ~= nil then self.budget:charge(1, 768) end
   const output = string.writer()
   for part = #chunks, 1, -1 do
     const chunk = self:entry(chunks[part])
+    if self.budget ~= nil then self.budget:merge_chunk(chunk.length) end
     output:write(slice_to_string(self.base, chunk.offset, chunk.length))
   end
   const merged = output:drain()
   return merged, 0, #merged, merged
 end
 
-local function Message:merged_message(number: integer): Message
+-- A chunk is copied into a byte string, the writer's contiguous buffer and
+-- the final merged string. Length is bounded by the 31-bit message limit.
+local function DecodeBudget:merge_chunk(length: integer)
+  self:charge(1 + length * 3, 128 + length * 3)
+end
+
+local function Message:merged_message(number: integer, depth: integer?): Message
   local base, offset, length, holder? = self:merged_slice(number)
-  return read_message_slice(base, offset, length, holder, self.context)
+  return read_message_slice(base, offset, length, holder, self.context, self.budget, depth)
 end
 
 -- The structural branch for an embedded nominal with a generated codec.
@@ -292,8 +327,15 @@ local function Message:record_constructor(descriptor: reflect.RecordType):
   return nil
 end
 
+-- Pay for the builder, its cumulative geometric growth, and reflected
+-- construction of a fresh nominal before allocating either destination.
+local function DecodeBudget:nominal(count: integer)
+  self:charge(1 + count, 384 + 96 * count)
+end
+
 local function decode_record_fields(message: Message, descriptor: reflect.RecordType,
     depth: integer): value
+  if message.budget ~= nil then message.budget:nominal(#descriptor.fields) end
   const fields: {value} = {}
   for index = 1, #descriptor.fields do
     const field = descriptor.fields[index]
@@ -325,6 +367,7 @@ local function Message:select_union_variant(variant_count: integer):
   local selected_field = 0
   local extra_chunks: {integer}? = nil
   local saw_other = false
+  if self.budget ~= nil then self.budget:charge(self.count, 0) end
   for index = 1, self.count do
     const field = self:entry(index)
     const ordinal = field_ordinal(field.number)
@@ -337,8 +380,10 @@ local function Message:select_union_variant(variant_count: integer):
         extra_chunks = nil
       else
         if extra_chunks == nil then
+          if self.budget ~= nil then self.budget:charge(1, 320) end
           extra_chunks = {selected_field}
         end
+        if self.budget ~= nil then self.budget:charge(1, 64) end
         extra_chunks[#extra_chunks + 1] = index
       end
     end
@@ -347,9 +392,11 @@ local function Message:select_union_variant(variant_count: integer):
     raise "protobuf: union has no recognized variant"
   end
   if extra_chunks ~= nil then
+    if self.budget ~= nil then self.budget:charge(1, 768) end
     const payload = string.writer()
     for index = 1, #extra_chunks do
       const chunk = self:entry(extra_chunks[index])
+      if self.budget ~= nil then self.budget:merge_chunk(chunk.length) end
       payload:write(slice_to_string(self.base, chunk.offset, chunk.length))
     end
     const merged = payload:drain()
@@ -359,19 +406,20 @@ local function Message:select_union_variant(variant_count: integer):
   return selected, self.base, field.offset, field.length, self.holder, saw_other
 end
 
-local function Message:union_variant(descriptor: reflect.UnionType):
+local function Message:union_variant(descriptor: reflect.UnionType, depth: integer):
     (reflect.VariantType, Message)
   local selected, base, offset, length, holder?, _ =
     self:select_union_variant(#descriptor.variants)
   return descriptor.variants[selected],
-    read_message_slice(base, offset, length, holder, self.context)
+    read_message_slice(base, offset, length, holder, self.context, self.budget, depth)
 end
 
 local function decode_union(message: Message, descriptor: reflect.UnionType,
                              depth: integer): value
   require_depth(depth)
   if not (message.context is PortableCodec) then require_union(descriptor) end
-  local variant, parts_message = message:union_variant(descriptor)
+  local variant, parts_message = message:union_variant(descriptor, depth)
+  if message.budget ~= nil then message.budget:nominal(#variant.parts) end
   const parts: {value} = {}
   for index = 1, #variant.parts do
     const part = variant.parts[index]
@@ -384,11 +432,22 @@ local function decode_union(message: Message, descriptor: reflect.UnionType,
   return descriptor:construct(variant.tag, frozen)
 end
 
+-- The 64 bytes per item include cumulative backing-store growth (the Array
+-- doubles), not just the final cell. Debit before touching the destination.
+local function DecodeBudget:item(depth: integer)
+  self:check_depth(depth)
+  if self.elements == 0 then raise "protobuf: decode element limit exceeded" end
+  self.elements = self.elements - 1
+  self:charge(1, 64)
+end
+
 -- Elements decode in wire order, accepting legacy slot-1 messages, packed
 -- scalar fields, and proto3 unpacked scalar occurrences, while validating
 -- every constness flag occurrence in wire order.
 local function decode_array_entries(message: Message, element: reflect.Type,
                                     depth: integer): {value}
+  const budget? = message.budget
+  if budget ~= nil then budget:charge(message.count, 256) end
   const entries: {value} = {}
   const ak = scalar_array_kind(element)
   local count = 0
@@ -399,10 +458,15 @@ local function decode_array_entries(message: Message, element: reflect.Type,
       require_wire(field, 2)
       require_depth(depth + 1)
       count = count + 1
+      if budget ~= nil then budget:item(depth + 1) end
       const slot = read_message_slice(
-          message.base, field.offset, field.length, message.holder, message.context)
+          message.base, field.offset, field.length, message.holder, message.context,
+          budget, depth + 1)
       if slot:last(1) ~= nil then
         entries[count] = decode_field(slot, 1, element, depth + 1)
+      end
+      if budget ~= nil and entries[count] == nil then
+        raise "protobuf: hole in metered Array"
       end
       trace_leave()
     elseif field.number == 2 then
@@ -421,6 +485,7 @@ local function decode_array_entries(message: Message, element: reflect.Type,
           trace_index(count + 1)
           require_depth(depth + 1)
           if field.bits ~= 0 and field.bits ~= 1 then raise "protobuf: invalid boolean" end
+          if budget ~= nil then budget:item(depth + 1) end
           count = count + 1
           entries[count] = field.bits == 1
           trace_leave()
@@ -430,8 +495,10 @@ local function decode_array_entries(message: Message, element: reflect.Type,
             trace_index(count + 1)
             require_depth(depth + 1)
             trace_leave()
+            if budget ~= nil then budget:charge(field.length, 128) end
             const reader = WireReader(message.base, field.offset + field.length, field.offset)
             while reader.position < reader.limit do
+              if budget ~= nil then budget:item(depth + 1) end
               count = count + 1
               if codec_trace ~= nil then trace_index(count) end
               const bits = reader:varint()
@@ -445,6 +512,7 @@ local function decode_array_entries(message: Message, element: reflect.Type,
         if field.wire == 0 then
           trace_index(count + 1)
           require_depth(depth + 1)
+          if budget ~= nil then budget:item(depth + 1) end
           count = count + 1
           entries[count] = unzigzag(field.bits)
           trace_leave()
@@ -454,8 +522,10 @@ local function decode_array_entries(message: Message, element: reflect.Type,
             trace_index(count + 1)
             require_depth(depth + 1)
             trace_leave()
+            if budget ~= nil then budget:charge(field.length, 128) end
             const reader = WireReader(message.base, field.offset + field.length, field.offset)
             while reader.position < reader.limit do
+              if budget ~= nil then budget:item(depth + 1) end
               count = count + 1
               if codec_trace ~= nil then trace_index(count) end
               entries[count] = unzigzag(reader:varint())
@@ -467,6 +537,7 @@ local function decode_array_entries(message: Message, element: reflect.Type,
         if field.wire == 1 then
           trace_index(count + 1)
           require_depth(depth + 1)
+          if budget ~= nil then budget:item(depth + 1) end
           count = count + 1
           entries[count] = ffi.titan_protobuf_read_double(
               message.base, field.offset as foreign size_t)
@@ -481,6 +552,7 @@ local function decode_array_entries(message: Message, element: reflect.Type,
             local off = field.offset
             const ending = field.offset + field.length
             while off < ending do
+              if budget ~= nil then budget:item(depth + 1) end
               count = count + 1
               entries[count] = ffi.titan_protobuf_read_double(
                   message.base, off as foreign size_t)
@@ -931,7 +1003,7 @@ end
 local function Message:array_field(number: integer,
     constness: reflect.ArrayTypeConstness, element: reflect.Type,
     depth: integer): value
-  if codec_trace == nil then
+  if self.budget == nil and codec_trace == nil then
     const ak = scalar_array_kind(element)
     if ak >= 0 then
       local base, offset, length, _? = self:merged_slice(number)
@@ -945,7 +1017,7 @@ local function Message:array_field(number: integer,
       end
     end
   end
-  return decode_array(self:merged_message(number), constness, element, depth)
+  return decode_array(self:merged_message(number, depth), constness, element, depth)
 end
 
 local function Message:resource_field(field: foreign *titan_protobuf_field,
@@ -1000,9 +1072,11 @@ end
 local function Message:record_field(number: integer,
     field: foreign *titan_protobuf_field, record_type: reflect.RecordType,
     depth: integer): value
-  local handled, restored = self:record_codec(number, field, record_type, depth)
-  if handled then return restored end
-  const message = self:merged_message(number)
+  if self.budget == nil then
+    local handled, restored = self:record_codec(number, field, record_type, depth)
+    if handled then return restored end
+  end
+  const message = self:merged_message(number, depth)
   require_depth(depth)
   const constructor? = message:record_constructor(record_type)
   if constructor ~= nil then return constructor:decode_record(message, record_type, depth) end
@@ -1011,11 +1085,13 @@ end
 
 local function Message:union_field(number: integer,
     union_type: reflect.UnionType, depth: integer): value
-  local generated, metatable = find_named_codec(union_type.name, 1)
-  if generated ~= nil then
-    return self:generated_nominal(number, generated, metatable, depth)
+  if self.budget == nil then
+    local generated, metatable = find_named_codec(union_type.name, 1)
+    if generated ~= nil then
+      return self:generated_nominal(number, generated, metatable, depth)
+    end
   end
-  return decode_union(self:merged_message(number), union_type, depth)
+  return decode_union(self:merged_message(number, depth), union_type, depth)
 end
 
 -- Foreign composites use a secondary dispatch, leaving only the four common
@@ -1025,7 +1101,7 @@ local function Message:other_field(number: integer,
     depth: integer): value
   case descriptor
   when is_nil() then
-    self:merged_message(number)
+    self:merged_message(number, depth)
     return nil
   when is_boolean() then
     require_wire(field, 0)
@@ -1039,6 +1115,7 @@ local function Message:other_field(number: integer,
     return ffi.titan_protobuf_read_double(self.base, field.offset as foreign size_t)
   when is_string() then
     require_wire(field, 2)
+    if self.budget ~= nil then self.budget:charge(field.length, 64 + field.length) end
     return slice_to_string(self.base, field.offset, field.length)
   when is_foreign_integer{spelling, is_signed, bits} then
     require_wire(field, 0)
@@ -1107,6 +1184,7 @@ end
 local function decode_field(message: Message, number: integer,
                               descriptor: reflect.Type, depth: integer): value
   require_depth(depth)
+  if message.budget ~= nil then message.budget:check_depth(depth) end
   local resolved, field, absent = message:resolved_field(number, descriptor)
   if absent then return nil end
   case resolved
