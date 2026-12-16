@@ -298,15 +298,15 @@ function test_lua_browser_require_misses_ignore_provider_environment(_: test.Con
     end
     const before = miss()
     const previous? = browser_os.getenv("TITAN_PATH")
-    const versioned? = browser_os.getenv("TITAN_PATH_0_6")
+    const versioned? = browser_os.getenv("TITAN_PATH_0_7")
     defer do
       if previous ~= nil then browser_os.setenv("TITAN_PATH", previous)
       else browser_os.unsetenv("TITAN_PATH") end
-      if versioned ~= nil then browser_os.setenv("TITAN_PATH_0_6", versioned)
-      else browser_os.unsetenv("TITAN_PATH_0_6") end
+      if versioned ~= nil then browser_os.setenv("TITAN_PATH_0_7", versioned)
+      else browser_os.unsetenv("TITAN_PATH_0_7") end
     end
     browser_os.setenv("TITAN_PATH", "/browser/provider/one")
-    browser_os.setenv("TITAN_PATH_0_6", "/browser/provider/two")
+    browser_os.setenv("TITAN_PATH_0_7", "/browser/provider/two")
     test.assert(miss() == before, "browser provider search read the environment")
     const check = tlua.load([[
       return function(message, provider)

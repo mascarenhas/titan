@@ -1,5 +1,5 @@
--- Synchronous, test-private child boundary. Reuse the compiler's host command
--- transport rather than requiring an active Titan Runtime to test one.
+-- Synchronous, test-private child boundary. Avoid requiring an active Titan
+-- async Runtime to test one, and avoid depending on legacy Lua compiler modules.
 local common = import "support.common.titan"
 
 local type Helpers = function (string): (value)
@@ -18,10 +18,49 @@ local helpers: Helpers? = nil
 local function helper_functions(): Helpers
   if not helpers then
     helpers = common.lua_helper([==[
-      local platform = require "titan-compiler.platform"
-      local compiler_io = require "titan-compiler.io".new_sync()
       local lfs = require "lfs"
       local system = require "titan.os"
+      local is_windows = package.config:sub(1, 1) == "\\"
+
+      local function join_path(directory, name)
+        if directory == "" then return name end
+        local tail = directory:sub(-1)
+        if tail == "/" or (is_windows and tail == "\\") then
+          return directory .. name
+        end
+        return directory .. "/" .. name
+      end
+
+      local function read_file(path)
+        local file, err = io.open(path, "rb")
+        if not file then return nil, err end
+        local contents = file:read("a")
+        local closed, close_err = file:close()
+        if not closed then return nil, close_err end
+        return contents
+      end
+
+      local function write_file(path, contents)
+        local file, err = io.open(path, "wb")
+        if not file then return nil, err end
+        local wrote, write_err = file:write(contents)
+        local closed, close_err = file:close()
+        if not wrote then return nil, write_err end
+        if not closed then return nil, close_err end
+        return true
+      end
+
+      local function tmpname()
+        local path = assert(os.tmpname())
+        if is_windows then
+          local directory = system.getenv("TEMP") or system.getenv("TMP")
+          if directory then
+            path = join_path(directory, path:match("([^/\\]+)$") or path)
+          end
+          assert(write_file(path, ""))
+        end
+        return path
+      end
 
       local function argv_table(argv)
         local result = {}
@@ -32,23 +71,65 @@ local function helper_functions(): Helpers
       local function native_status(code)
         -- The Windows CRT returns an int; retain every bit of the native
         -- DWORD exit status rather than treating high bits as POSIX signals.
-        if platform.windows and type(code) == "number" then
+        if is_windows and type(code) == "number" then
           return code & 0xffffffff
         end
         return code or 1
       end
 
-      local function render(argv)
-        if platform.windows then
-          return assert(platform.windows_command(argv, false))
+      local function crt_argument(word)
+        local parts, slashes = { '"' }, 0
+        for index = 1, #word do
+          local character = word:sub(index, index)
+          if character == "\\" then
+            slashes = slashes + 1
+          else
+            parts[#parts + 1] = string.rep("\\",
+              character == '"' and (slashes * 2 + 1) or slashes)
+            parts[#parts + 1] = character
+            slashes = 0
+          end
         end
+        parts[#parts + 1] = string.rep("\\", slashes * 2)
+        parts[#parts + 1] = '"'
+        return table.concat(parts)
+      end
+
+      local cmd_meta = {}
+      for character in ('()[]%!^"`<>&|;, *?\t'):gmatch(".") do
+        cmd_meta[character] = true
+      end
+
+      local function cmd_argument(word)
+        return (word:gsub(".", function(character)
+          return cmd_meta[character] and ("^" .. character) or character
+        end))
+      end
+
+      local function windows_command(argv, merge_stderr)
+        assert(#argv > 0, "command is empty")
+        local words = {}
+        for index, word in ipairs(argv) do
+          assert(type(word) == "string", "command argument must be a string")
+          assert(not word:find("\0", 1, true), "command argument contains NUL")
+          assert(not word:find("[\r\n]"), "Windows command arguments cannot contain line breaks")
+          assert(utf8.len(word), "Windows command arguments must be valid UTF-8")
+          words[index] = cmd_argument(crt_argument(index == 1 and word:gsub("/", "\\") or word))
+        end
+        local command = 'set "LANG=C"&&set "LC_ALL=C"&&' .. table.concat(words, " ")
+        return merge_stderr and (command .. " 2>&1") or command
+      end
+
+      local function render(argv, merge_stderr)
+        if is_windows then return windows_command(argv, merge_stderr) end
         local quoted = {}
         for index, argument in ipairs(argv) do
           assert(not argument:find("\0", 1, true), "command argument contains NUL")
           quoted[index] = "'" .. argument:gsub("'", "'\\''") .. "'"
         end
         assert(#quoted > 0, "command is empty")
-        return table.concat(quoted, " ")
+        local command = table.concat(quoted, " ")
+        return merge_stderr and ("LANG=C LC_ALL=C " .. command .. " 2>&1") or command
       end
 
       -- No yielding call occurs between changing cwd/environment and restoring
@@ -81,14 +162,20 @@ local function helper_functions(): Helpers
           if directory then assert(lfs.chdir(directory)) end
           if capture then
             assert(input == nil, "captured test command does not accept stdin")
-            local outcome = compiler_io:run(argv)
-            return outcome.output or outcome.diagnostic or "",
-                   outcome.why or "spawn", native_status(outcome.status)
+            local command = render(argv, true)
+            local pipe = assert(io.popen(command, is_windows and "rb" or "r"))
+            local output = pipe:read("a") or ""
+            local ok, why, code = pipe:close()
+            if not ok and not is_windows and why == "exit" and
+               type(code) == "number" and code >= 129 and code <= 192 then
+              why, code = "signal", code - 128
+            end
+            return output, why or "spawn", ok and 0 or native_status(code)
           end
-          local command = render(argv)
+          local command = render(argv, false)
           local ok, why, code
           if input ~= nil then
-            local pipe = assert(io.popen(command, platform.windows and "wb" or "w"))
+            local pipe = assert(io.popen(command, is_windows and "wb" or "w"))
             local wrote, failure = pipe:write(input)
             ok, why, code = pipe:close()
             assert(wrote, failure)
@@ -111,9 +198,9 @@ local function helper_functions(): Helpers
       end
 
       local function tool(name)
-        local sdk = os.getenv("TITAN_TEST_SDK_ROOT")
-        local executable = name .. (platform.windows and ".exe" or "")
-        return sdk and platform.join(platform.join(sdk, "bin"), executable) or executable
+        local sdk = system.getenv("TITAN_TEST_SDK_ROOT")
+        local executable = name .. (is_windows and ".exe" or "")
+        return sdk and join_path(join_path(sdk, "bin"), executable) or executable
       end
 
       local function remove_tree(path)
@@ -125,7 +212,7 @@ local function helper_functions(): Helpers
         if mode == "directory" then
           for entry in lfs.dir(path) do
             if entry ~= "." and entry ~= ".." then
-              remove_tree(platform.join(path, entry))
+              remove_tree(join_path(path, entry))
             end
           end
           assert(lfs.rmdir(path))
@@ -135,26 +222,26 @@ local function helper_functions(): Helpers
       end
 
       local function copy_windows_runtime(directory)
-        local sdk = assert(os.getenv("TITAN_TEST_SDK_ROOT"),
+        local sdk = assert(system.getenv("TITAN_TEST_SDK_ROOT"),
           "Windows child fixtures require TITAN_TEST_SDK_ROOT")
-        local source = platform.join(sdk, "bin")
-        local destination = platform.join(directory, "bin")
+        local source = join_path(sdk, "bin")
+        local destination = join_path(directory, "bin")
         -- The controlled loader resolves native dependencies beside the EXE.
         -- Each child owns copies from the same validated SDK as its compiler;
         -- removing the fixture workspace also removes these runtime DLLs.
         for name in lfs.dir(source) do
           if name:lower():match("%.dll$") then
-            local contents = assert(compiler_io:read_file(platform.join(source, name)))
-            assert(compiler_io:write_file(platform.join(destination, name), contents))
+            local contents = assert(read_file(join_path(source, name)))
+            assert(write_file(join_path(destination, name), contents))
           end
         end
         -- Ordinary imports keep the standard provider external on Windows.
-        -- A child launcher resolves it under its own lib/titan/0.6 layout.
-        local provider = os.getenv("TITAN_TEST_PROVIDER_DIR") or
-          platform.join(sdk, "lib/titan/0.6")
-        local contents = assert(compiler_io:read_file(platform.join(provider, "titan.dll")))
-        assert(compiler_io:write_file(
-          platform.join(directory, "lib/titan/0.6/titan.dll"), contents))
+        -- A child launcher resolves it under its own lib/titan/0.7 layout.
+        local provider = system.getenv("TITAN_TEST_PROVIDER_DIR") or
+          join_path(sdk, "lib/titan/0.7")
+        local contents = assert(read_file(join_path(provider, "titan.dll")))
+        assert(write_file(
+          join_path(directory, "lib/titan/0.7/titan.dll"), contents))
       end
 
       local functions = {
@@ -163,20 +250,20 @@ local function helper_functions(): Helpers
         lua = function(source)
           -- Windows' compiler transport intentionally rejects multiline argv.
           -- A source file also avoids command-length limits for boundary probes.
-          local path = assert(compiler_io:tmpname())
+          local path = tmpname()
           local result = table.pack(pcall(function()
             -- -E keeps the SDK's Lua paths deterministic. A plain Lua host
             -- reaches Titan modules only through the Titan searcher, which
             -- loading the support module installs. The prefix shares the
             -- probe's first line, so its line numbers are unchanged.
-            assert(compiler_io:write_file(path, 'require("titan"); ' .. source))
+            assert(write_file(path, 'require("titan"); ' .. source))
             -- Coverage explicitly selects the same provider directory as
             -- Titan children.
-            local provider = os.getenv("TITAN_TEST_PROVIDER_DIR")
-            local environment = provider and { TITAN_PATH_0_6 = provider } or nil
+            local provider = system.getenv("TITAN_TEST_PROVIDER_DIR")
+            local environment = provider and { TITAN_PATH_0_7 = provider } or nil
             return run(true, {tool("lua"), "-E", path}, nil, environment)
           end))
-          assert(compiler_io:unlink(path))
+          assert(os.remove(path))
           if not result[1] then error(result[2], 0) end
           return table.unpack(result, 2, result.n)
         end,
@@ -185,25 +272,25 @@ local function helper_functions(): Helpers
           local argv = {tool("titanc")}
           -- Windows production providers are DLL-only. Unix retains the
           -- archive-linked SQLite worker oracle; both execute the same child.
-          if static and not platform.windows then argv[#argv + 1] = "--static" end
+          if static and not is_windows then argv[#argv + 1] = "--static" end
           argv[#argv + 1] = name
           if extra then
             for index = 1, #extra do argv[#argv + 1] = extra[index] end
           end
           local output, why, status = run(true, argv, directory, environment)
-          if platform.windows and why == "exit" and status == 0 then
+          if is_windows and why == "exit" and status == 0 then
             copy_windows_runtime(directory)
           end
           return output, why, status
         end,
         program = function(directory, name)
-          return platform.join(directory,
-            platform.windows and ("bin/" .. name .. ".exe") or name)
+          return join_path(directory,
+            is_windows and ("bin/" .. name .. ".exe") or name)
         end,
         fixture_object = function(name)
-          local directory = os.getenv("TITAN_TEST_BUILD_DIR") or
-            platform.join(assert(lfs.currentdir()), ".titan-tests")
-          return platform.join(directory, name .. ".o")
+          local directory = system.getenv("TITAN_TEST_BUILD_DIR") or
+            join_path(assert(lfs.currentdir()), ".titan-tests")
+          return join_path(directory, name .. ".o")
         end,
         remove_tree = remove_tree,
       }
