@@ -493,6 +493,51 @@ function test_case_flow_and_hidden_inventory(_: test.Context)
   reject("function f() case 42 when a() then end end", "CaseType")
 end
 
+function test_source_only_requirements(_: test.Context)
+  const decls = [[local function secret() end
+function visible() end
+local private_number=3
+public_number=7
+record Hidden local n:integer end
+local function Hidden:read():integer return self.n end
+record Open local n:integer end
+function Open.new(n:integer):Open return {n=n} end
+union Token local hidden() present() end
+local union Internal mark() end]]
+  const lib = library(decls)
+  -- A paired provider can decode the two views into distinct descriptors.
+  local rich = lib:source_view()
+  case rich
+  when source(_, private, headers, raw) then
+    rich = checker.Imported.source(library(decls):declared_interface(), private, headers, raw)
+  end
+  const source_text = [[local u=import "utils.titan"
+local p=import "utils"
+function run():integer
+  u.secret()
+  u.visible()
+  p.visible()
+  local a=u.Hidden(2)
+  local b=u.Open(3)
+  local c=u.Token.hidden()
+  local d=u.Token.present()
+  local e=u.Internal.mark()
+  return a:read()+u.private_number+u.public_number
+end]]
+  const checked_module = checked(inspect(assemble(file("app", source_text, 1)), {rich, rich}))
+  const selected: {string:boolean} = {}
+  for i = 1, #checked_module.requirements do
+    case checked_module.requirements[i]
+    when callable(fn, private) then selected[fn:qualified_name()] = private == true
+    when variable(_, name, _, _, private) then selected[name] = private == true
+    end
+  end
+  test.assert(selected["secret"] and selected["Hidden.new"] and selected["Hidden.read"] and selected["private_number"])
+  test.assert(selected["Token.hidden"] and selected["Internal.mark"])
+  test.assert(selected["visible"] == false and selected["public_number"] == false)
+  test.assert(selected["Open.new"] == false and selected["Token.present"] == false)
+end
+
 function test_private_shape_authority(_: test.Context)
   const lib = library([[record Row local key: integer name:string end
 local type Alias = Row

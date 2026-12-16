@@ -68,10 +68,34 @@ local function State:reserve_name(decl: syntax.Decl, name: string)
   end
 end
 
+-- Paired source shapes also contain public constructors. Their deserialized
+-- instances need not be pointer-identical to those in the public view.
+local function State:source_entry(item: types.Export)
+  case item
+  when func(fn) then self.source_calls[fn] = true
+  when variable() then self.source_variables[item] = true
+  when record_type(owner, _, _, ctor) then
+    if not ctor then return end
+    const public? = self.owners[owner_key(owner)]
+    if public then
+      case public when record_type(_, _, _, visible) then if visible then return end end
+    end
+    self.source_calls[ctor] = true
+  when union_type(owner, variants) then
+    local visible = 0
+    const public? = self.owners[owner_key(owner)]
+    if public then case public when union_type(_, exported) then visible = #exported end end
+    for i = 1, #variants do
+      if variants[i].tag >= visible then self.source_calls[variants[i].constructor] = true end
+    end
+  end
+end
+
 local function State:import_entries(members: Scope, module: string, entries: const {types.Export},
                                      docs: {string: types.Document}, owners: {string: types.Export})
   for i = 1, #entries do
     const item = entries[i]
+    if owners == self.private_owners then self:source_entry(item) end
     const name = item:name()
     local publish = true
     case item
@@ -319,7 +343,8 @@ local function run(module: syntax.ModuleSyntax, imports: const {Imported}, desti
     issues = {}, facts = {}, imports = {}, layouts = {}, layout_owners = {},
     witnesses = {}, checking_pairs = {}, frontier = nil,
     requirements = {}, required = {}, nominals = {}, owners = {},
-    private_owners = {}, imported_shapes = {}, source_orders = {}, probe = probe, c = nil, stopped = false,
+    private_owners = {}, imported_shapes = {}, source_orders = {}, source_calls = {}, source_variables = {},
+    probe = probe, c = nil, stopped = false,
   }
   if state:cancelled() then return state, nil end
   state:reserve()

@@ -59,6 +59,8 @@ local record State
   const nominals: {string: types.Owner}
   const owners: {string: types.Export}
   const private_owners: {string: types.Export}
+  const source_calls: {types.Callable: boolean}
+  const source_variables: {types.Export: boolean}
   const imported_shapes: {types.Export}
   const source_orders: {string: integer}
   const probe: Probe?
@@ -90,10 +92,11 @@ local function State:fact(span: source.Span, symbol: Symbol, ty: types.Type)
   }
 end
 
-local function projection(module: string, item: types.Export, literal: boolean): types.Requirement
+local function State:projection(module: string, item: types.Export, literal: boolean): types.Requirement
   case item
-  when func(symbol) then return types.Requirement.callable(symbol)
-  when variable(name, ty, is_const) then return types.Requirement.variable(module, name, ty, is_const)
+  when func(symbol) then return types.Requirement.callable(symbol, self.source_calls[symbol] == true)
+  when variable(name, ty, is_const) then
+    return types.Requirement.variable(module, name, ty, is_const, self.source_variables[item] == true)
   when record_type(owner, fields, _, _, scheme) then return types.Requirement.record_shape(owner, fields, literal, scheme)
   when union_type(owner, variants, _, scheme) then return types.Requirement.union_shape(owner, variants, nil, scheme)
   when interface_type(owner, fields, methods, scheme) then
@@ -134,7 +137,7 @@ local function State:require_entry(module: string, item: types.Export, literal: 
   -- provider to retain literal construction authority.
   const slot = previous or #self.requirements + 1
   self.required[key] = slot
-  self.requirements[slot] = projection(module, item, literal == true)
+  self.requirements[slot] = self:projection(module, item, literal == true)
 end
 
 -- Parameters and mutable locals share one lexical identity through every

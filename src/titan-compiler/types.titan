@@ -188,8 +188,10 @@ record InterfaceSnapshot
 end
 
 union Requirement
-  callable(Callable)
-  variable(owner: string, name: string, ty: Type, is_const: boolean)
+  -- Only source-private use needs the owner's private resolver. The flag is
+  -- not part of the exported callable, surface key or public inventory.
+  callable(symbol: Callable, source_only: boolean?)
+  variable(owner: string, name: string, ty: Type, is_const: boolean, source_only: boolean?)
   record_shape(owner: Owner, fields: const {Field}, literal: boolean, scheme: Scheme?)
   union_shape(owner: Owner, variants: const {Variant}, closed_count: integer?, scheme: Scheme?)
   interface_shape(owner: Owner, fields: const {Field}, methods: const {Callable}, scheme: Scheme?)
