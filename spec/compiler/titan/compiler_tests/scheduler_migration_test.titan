@@ -1,0 +1,372 @@
+-- Dual-host (native + JSPI) migration regressions for Batch 6B:
+--   - spec/coder/build_scheduler_spec.lua: L159 (x9), L165, L182, L198, L214, L228 (import discovery &
+--     folder merge), L1046, L1060, L1079, L1370, L1380, L1401, L1641, L1698, L1806, L1824 (scheduler
+--     decisions, diamond order, certified zero-worker skip, failure propagation, concurrency cap, cancel)
+--   - spec/coder/parallel_compilation_spec.lua: L949, L962, L991 (serial -j 1, cache hits, partial peer handling)
+local iteration = import "iteration"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local timer = import "timer"
+local analysis = import "titan-compiler.analysis"
+local backend = import "titan-compiler.backend"
+local build = import "titan-compiler.build"
+local checker = import "titan-compiler.checker"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local resolver = import "titan-compiler.resolver"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+local verifier = import "titan-compiler.verifier"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+local const active = Active()
+
+local record MutableCancel
+  stopped: boolean
+end
+function MutableCancel:cancelled(): boolean return self.stopped end
+
+local function issue_label(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(p) then return p.label
+  when external(_, code) then return code
+  end
+end
+
+local function expect_ok<|T|>(res: diagnostic.Result<|T|>): T
+  case res
+  when ok(v) then return v
+  when failed(issues) then raise "unexpected failure: " .. issue_label(issues[1])
+  when cancelled() then raise "unexpected cancel"
+  end
+end
+
+local function uleb(n: integer): string
+  local x = n
+  const out = strings.writer()
+  defer out:close()
+  while true do
+    local b = x & 127
+    x = x >> 7
+    if x ~= 0 then b = b | 128 end
+    out:write(strings.char(b))
+    if x == 0 then break end
+  end
+  return out:drain()
+end
+
+local function section(id: integer, body: string): string
+  return strings.char(id) .. uleb(#body) .. body
+end
+
+local function wasm_str(s: string): string return uleb(#s) .. s end
+
+local function wasm_object(module_name: string, public_meta: string): string
+  const flat = strings.gsub(module_name, "\\.", function(_: string): string return "_" end)
+  const syms: const {string} = {
+    "luaopen_" .. flat, flat .. "_abi", flat .. "_abi_value", flat .. "_types",
+    flat .. "_layouts", flat .. "_runtime", flat .. "_init", flat .. "_symbols",
+  }
+  const tsec = section(1, "\1\96\0\0")
+  const fsec = section(3, "\1\0")
+  const msec = section(5, "\1\0\1")
+  const csec = section(10, "\1\2\0\11")
+  const dsec = section(11, "\1\0\65\0\11" .. uleb(#public_meta) .. public_meta)
+  const link = strings.writer()
+  defer link:close()
+  link:write(uleb(2))
+  const stab = strings.writer()
+  defer stab:close()
+  stab:write(uleb(#syms))
+  for i = 1, #syms do stab:write("\0\0" .. uleb(0) .. wasm_str(syms[i])) end
+  const sb = stab:drain()
+  link:write("\8" .. uleb(#sb) .. sb)
+  const sinfo = "\1" .. wasm_str(".titan.meta") .. "\0\0"
+  link:write("\5" .. uleb(#sinfo) .. sinfo)
+  const lsec = section(0, wasm_str("linking") .. link:drain())
+  return "\0asm\1\0\0\0" .. tsec .. fsec .. msec .. csec .. dsec .. lsec
+end
+
+local function make_spec(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "wasi", "browser", "wasm32", "dwarf", "wasm",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true),
+       target.Scalar("lua_Number", 64, 8, 0, true)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  return target.TargetSpec(target.SourceLabel.browser(), "wasm32-unknown-wasip1", "generic", {},
+      "e-m:e-p:32:32", target.ObjectFormat.wasm(), 32, 32, true, 3, target.Profile.validation(), runtime, strings.rep("s", 32))
+end
+
+local function make_pack(spec: target.TargetSpec): target.TargetPack
+  return target.TargetPack(spec, "pack", "sysroot", {}, {}, {}, {}, {}, {}, strings.rep("k", 32))
+end
+
+local record SchedStore
+  const map: {string: string}
+  const fail_read: {string: boolean}
+end
+
+function SchedStore:inspect(filename: string): diagnostic.Result<|resolver.Entry|>
+  if self.map[filename] ~= nil then return diagnostic.Result.ok(resolver.Entry.file(filename)) end
+  const prefix = filename == "." and "" or filename .. "/"
+  for k in iteration.pairs(self.map) do
+    if strings.sub(k, 1, #prefix) == prefix then return diagnostic.Result.ok(resolver.Entry.directory(filename)) end
+  end
+  return diagnostic.Result.ok(resolver.Entry.missing())
+end
+
+function SchedStore:list(directory: string): diagnostic.Result<|const {string}|>
+  const out: {string}, seen: {string: boolean} = {}, {}
+  const prefix = directory == "." and "" or directory .. "/"
+  for k in iteration.pairs(self.map) do
+    if strings.sub(k, 1, #prefix) == prefix then
+      const rest = strings.sub(k, #prefix + 1)
+      const slash? = strings.find(rest, "/")
+      const entry = slash and strings.sub(rest, 1, (slash as integer) - 1) or rest
+      if #entry > 0 and not seen[entry] then seen[entry] = true; out[#out + 1] = entry end
+    end
+  end
+  return diagnostic.Result.ok(out as const {string})
+end
+
+function SchedStore:read(filename: string, _: integer): diagnostic.Result<|string|>
+  if self.fail_read[filename] then
+    return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
+      diagnostic.Reason.external(filename, "FileAccess", "unreadable source"))})
+  end
+  const v? = self.map[filename]
+  if v then return diagnostic.Result.ok(v) end
+  return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
+    diagnostic.Reason.external(filename, "FileAccess", "missing"))})
+end
+
+local record SchedEmitter
+  const spec: target.TargetSpec
+  const emitted: {string}
+  const fail_on: string?
+  const cancel_on: string?
+  const cancel_token: MutableCancel?
+  const delay_ms: integer
+  in_flight: integer
+  max_active: integer
+end
+
+function SchedEmitter:close() end
+function SchedEmitter:emit(module: verifier.VerifiedModule, cancel: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  const name = module.ir.declared.name
+  self.emitted[#self.emitted + 1] = name
+  self.in_flight = self.in_flight + 1
+  if self.in_flight > self.max_active then self.max_active = self.in_flight end
+  defer do self.in_flight = self.in_flight - 1 end
+  if self.delay_ms > 0 then timer.sleep(self.delay_ms) end
+  if self.cancel_on and name == self.cancel_on and self.cancel_token then
+    (self.cancel_token as MutableCancel).stopped = true
+    return diagnostic.Result.cancelled()
+  end
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  if self.fail_on and name == self.fail_on then
+    return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.emit(), diagnostic.Severity.error(),
+      diagnostic.Reason.external(name, "EmitBoom", "injected emitter failure"))})
+  end
+  const pub = expect_ok(metadata.encode_public(module.ir.declared, self.spec))
+  const obj_path = strings.gsub(name, "\\.", function(_: string): string return "/" end) .. ".o"
+  return diagnostic.Result.ok(backend.ObjectSet(backend.ObjectFile(obj_path, wasm_object(name, pub)), {}, nil))
+end
+
+function SchedEmitter:launcher(_: string, _: const {backend.Module}, _: diagnostic.Cancel,
+                               _: string?, _: boolean?): diagnostic.Result<|backend.ObjectFile|>
+  return diagnostic.Result.ok(backend.ObjectFile("__launcher.o", wasm_object("__launcher", "")))
+end
+
+local record SchedStage
+  const output: string
+  const stored: {string: string}
+  const staged_order: {string}
+  const fail_publish: boolean
+end
+
+function SchedStage:protect(_: string): diagnostic.Result<|boolean|> return diagnostic.Result.ok(true) end
+function SchedStage:object(view: types.InterfaceSnapshot, files: backend.ObjectSet,
+                           _: backend.ObjectSet?, reused: boolean): diagnostic.Result<|string|>
+  const final = path.normalize(path.join(self.output, files.primary.name))
+  self.staged_order[#self.staged_order + 1] = view.name
+  if not reused then self.stored[final] = files.primary.bytes end
+  return diagnostic.Result.ok(final)
+end
+function SchedStage:launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
+  return diagnostic.Result.ok(file.name)
+end
+function SchedStage:compile_c(_: const {string}, _: checker.ForeignConfig?, _: boolean, _: boolean,
+                              _: diagnostic.Cancel): diagnostic.Result<|const {build.CompiledC}|>
+  return diagnostic.Result.ok({})
+end
+function SchedStage:link_reuse(_: build.Product, _: const {string}, _: string, _: boolean,
+                               _: diagnostic.Cancel, _: (const {string})?): diagnostic.Result<|(const {string})?|>
+  return diagnostic.Result.ok(nil)
+end
+function SchedStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
+                         _: string?, _: const {types.LinkInput}, _: (const {backend.ObjectFile})?,
+                         _: (const {build.LinkArg})?, _: boolean?,
+                         _: (const {string})?): diagnostic.Result<|const {string}|>
+  return diagnostic.Result.ok({})
+end
+function SchedStage:publish(_: diagnostic.Cancel): diagnostic.Result<|const {string}|>
+  if self.fail_publish then
+    return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.publish(), diagnostic.Severity.error(),
+      diagnostic.Reason.external(self.output, "PublishFailed", "injected publish failure"))})
+  end
+  return diagnostic.Result.ok({})
+end
+function SchedStage:close() end
+
+local record SchedTools
+  const stored: {string: string}
+  const staged_order: {string}
+  const fail_publish: boolean
+end
+
+function SchedTools:lock(output: string, _: build.Product, _: diagnostic.Cancel): diagnostic.Result<|build.Stage|>
+  return diagnostic.Result.ok(SchedStage(output, self.stored, self.staged_order, self.fail_publish))
+end
+function SchedTools:close() end
+
+-- L1046, L1060, L1079, L1370, L1380, L1401, L1641, L1698, L1806, L1824 (build_scheduler)
+-- + L949, L962, L991 (parallel_compilation): diamond dependency & deterministic plan order,
+-- certified zero-worker skip, concurrency bound, emitter/publish failure, and mid-build cancellation!
+function test_scheduler_diamond_certified_skip_failure_and_cancellation(_: test.Context)
+  const spec = make_spec()
+  const pack = make_pack(spec)
+
+  const store: {string: string} = {
+    ["src/base.titan"] = "function v(): integer return 1 end\n",
+    ["src/left.titan"] = 'local b = import "base"\nfunction l(): integer return b.v() + 2 end\n',
+    ["src/right.titan"] = 'local b = import "base"\nfunction r(): integer return b.v() + 3 end\n',
+    ["src/top.titan"] = 'local l = import "left"\nlocal r = import "right"\nfunction main(_: {string}): integer return l.l() + r.r() end\n',
+  }
+  const files = SchedStore(store, {})
+  const req_par = build.Request({"top"}, "out", build.Product.objects(), true, false, nil, nil, false, nil, 2, false)
+
+  -- 1. Cold diamond build under -j 2: stages in exact deterministic dependency/plan order, respects cap <= 2!
+  const em1 = SchedEmitter(spec, {}, nil, nil, nil, 10, 0, 0)
+  const tools1 = SchedTools({}, {}, false)
+  const r1 = expect_ok(build.run(files, {"src"}, {}, nil, build.Services(pack, em1, tools1), req_par, active))
+  test.assert(#r1.compiled == 4 and #r1.reused == 0)
+  test.assert(em1.max_active <= 2, "concurrency cap violated: " .. em1.max_active)
+  -- base must precede left & right; top must be last in staged order!
+  test.assert(tools1.staged_order[1] == "base" and tools1.staged_order[4] == "top")
+
+  -- 2. L1370 + L962: Warm build when every module is certified starts ZERO emitter workers!
+  for k, v in iteration.pairs(tools1.stored) do store[k] = v end
+  const em2 = SchedEmitter(spec, {}, nil, nil, nil, 0, 0, 0)
+  const tools2 = SchedTools({}, {}, false)
+  const r2 = expect_ok(build.run(files, {"src"}, {}, nil, build.Services(pack, em2, tools2), req_par, active))
+  test.assert(#r2.compiled == 0 and #r2.reused == 4 and #em2.emitted == 0, "certified warm build must invoke 0 emitters")
+
+  -- 3. L949: Serial -j 1 path stays strictly max_active == 1
+  const fresh_files = SchedStore({
+    ["src/base.titan"] = store["src/base.titan"],
+    ["src/left.titan"] = store["src/left.titan"],
+    ["src/right.titan"] = store["src/right.titan"],
+    ["src/top.titan"] = store["src/top.titan"],
+  }, {})
+  const req_seq = build.Request({"top"}, "out", build.Product.objects(), false, false, nil, nil, false, nil, 1, false)
+  const em_seq = SchedEmitter(spec, {}, nil, nil, nil, 5, 0, 0)
+  const tools_seq = SchedTools({}, {}, false)
+  expect_ok(build.run(fresh_files, {"src"}, {}, nil, build.Services(pack, em_seq, tools_seq), req_seq, active))
+  test.assert(em_seq.max_active == 1 and #em_seq.emitted == 4)
+
+  -- 4. L1060 + L1079 + L1401 + L991: emitter failure returns EmitBoom cleanly & never reports success
+  const em_fail = SchedEmitter(spec, {}, "left", nil, nil, 5, 0, 0)
+  const tools_fail = SchedTools({}, {}, false)
+  case build.run(fresh_files, {"src"}, {}, nil, build.Services(pack, em_fail, tools_fail), req_par, active)
+  when failed(issues) then test.assert(issue_label(issues[1]) == "EmitBoom")
+  else raise "expected EmitBoom" end
+
+  -- 5. L1641: publication failure fails the build cleanly
+  const em_pub = SchedEmitter(spec, {}, nil, nil, nil, 0, 0, 0)
+  const tools_pub = SchedTools({}, {}, true)
+  case build.run(fresh_files, {"src"}, {}, nil, build.Services(pack, em_pub, tools_pub), req_par, active)
+  when failed(issues) then test.assert(issue_label(issues[1]) == "PublishFailed")
+  else raise "expected PublishFailed" end
+
+  -- 6. L1806 + L1824: mid-build cancellation drops queued work & returns cancelled() without publishing!
+  const tok = MutableCancel(false)
+  const em_can = SchedEmitter(spec, {}, nil, "base", tok, 5, 0, 0)
+  const tools_can = SchedTools({}, {}, false)
+  case build.run(fresh_files, {"src"}, {}, nil, build.Services(pack, em_can, tools_can), req_seq, tok)
+  when cancelled() then
+    test.assert(#em_can.emitted == 1 and em_can.emitted[1] == "base", "queued work must drop after cancellation")
+    test.assert(#tools_can.staged_order == 0, "cancelled build must discard results")
+  else raise "expected cancelled()" end
+end
+
+-- L159 (x9), L165, L182, L198, L214, L228 (build_scheduler):
+-- Full Titan parser + resolver import discovery across plain/parenthesized imports, comments,
+-- strings, escapes (\x2e/\u{2E}), .titan source-required, shorthands, comments between tokens,
+-- late imports, folder constituent merge, lexical error diagnosis, and unreadable constituents!
+function test_import_discovery_comments_strings_escapes_and_folder_merge(_: test.Context)
+  const spec = make_spec()
+
+  const files = SchedStore({
+    ["src/a.titan"] = "function f(): integer return 1 end\n",
+    ["src/b/c.titan"] = "function f(): integer return 2 end\n",
+    ["src/z.titan"] = "function f(): integer return 3 end\n",
+    ["src/m.titan"] = "function f(): integer return 4 end\n",
+    ["src/late.titan"] = "function f(): integer return 5 end\n",
+    ["src/a/b/c.titan"] = "function f(): integer return 6 end\n",
+    ["src/pkg/mod.titan"] = "local function hidden(): integer return 7 end\n",
+    ["src/titan/string.titan"] = "function f(): integer return 8 end\n",
+    ["src/syntax_cases.titan"] = [===[
+-- local ignored1 = import "missing_comment"
+--[==[
+local ignored2 = import "missing_block_comment"
+]==]
+local s = "local ignored3 = import \"missing_string\""
+local t = [[
+local ignored4 = import "missing_long_string"
+]]
+local a = import "a"
+local bc = import("b.c")
+local z = import [=[z]=]
+local esc = import "a\x2eb\u{2E}c"
+local src_req = import "pkg.mod.titan"
+local sh = import "string"
+local --[[c1]] m --c2
+= --c3
+import --c4
+( --c5
+"m" --c6
+) --c7
+local importer = 1
+function first(): integer return importer + a.f() + bc.f() + z.f() + esc.f() + src_req.hidden() + sh.f() + m.f() + late.f() end
+local late = import "late"
+]===],
+    ["src/folder/folder.titan"] = 'local a = import "a"\nlocal pm = import "pkg.mod"\nfunction f(): integer return a.f() + part_f() end\n',
+    ["src/folder/part.titan"] = 'local pm2 = import "pkg.mod.titan"\nlocal z = import "z"\nlocal function part_f(): integer return pm2.hidden() + z.f() end\n',
+    ["src/bad_lex.titan"] = 'local a = import "a"\nlocal n = 1x\n',
+    ["src/bad_gram.titan"] = 'local a = import "a"\nfunction (\n',
+    ["src/unr/unr.titan"] = "function f(): integer return 1 end\n",
+    ["src/unr/part.titan"] = "function g(): integer return 2 end\n",
+  }, {["src/unr/part.titan"] = true})
+
+  -- L159 (x9): all valid forms resolve & check cleanly without touching missing_* in comments/strings!
+  const g1 = expect_ok(resolver.resolve(files, {"src"}, spec, analysis.Request({"syntax_cases"}, {}), nil, active))
+  test.assert(#g1.ordered == 9, "expected 8 deps + syntax_cases, got " .. #g1.ordered)
+
+  -- L198: folder constituents merge ordinary + source_required imports cleanly (pkg.mod upgraded to source!)
+  const g2 = expect_ok(resolver.resolve(files, {"src"}, spec, analysis.Request({"folder"}, {}), nil, active))
+  test.assert(#g2.ordered == 4, "expected a, pkg.mod, z, folder")
+
+  -- L165 + L214: lexical & grammar errors are diagnosed cleanly!
+  const g_lex = expect_ok(resolver.resolve(files, {"src"}, spec, analysis.Request({"bad_lex"}, {}), nil, active))
+  test.assert(#g_lex.ordered == 0 and #g_lex:diagnostics() > 0, "expected lexical error")
+  const g_gram = expect_ok(resolver.resolve(files, {"src"}, spec, analysis.Request({"bad_gram"}, {}), nil, active))
+  test.assert(#g_gram.ordered == 0 and #g_gram:diagnostics() > 0, "expected grammar error")
+
+  -- L228: unreadable folder constituent fails with FileAccess!
+  const g_unr = expect_ok(resolver.resolve(files, {"src"}, spec, analysis.Request({"unr"}, {}), nil, active))
+  const unr_issues = g_unr:diagnostics()
+  test.assert(#g_unr.ordered == 0 and #unr_issues > 0 and issue_label(unr_issues[1]) == "FileAccess",
+      "expected FileAccess on unreadable constituent")
+end

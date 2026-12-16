@@ -239,8 +239,26 @@ local function Job:plan()
       reserved[3] = canonical_output(stem .. ".wasm.map")
       reserved[4] = canonical_output(stem .. ".wasm.trace.gz")
     end
+    const out_root = canonical_output(self.request.output)
+    const blocked: {string} = {
+      raw_join(out_root, ".titan-build.lock"),
+      raw_join(out_root, ".titan-target"),
+      raw_join(out_root, ".titan-links"),
+      raw_join(out_root, ".native"),
+      raw_join(out_root, ".titan"),
+    }
     for r = 1, #reserved do
       const dest = reserved[r]
+      const dest_parent = raw_parent(dest)
+      if paths_overlap(dest, raw_join(dest_parent, ".titan-build.lock")) or
+         paths_overlap(dest, raw_join(dest_parent, ".titan-target")) then
+        fail("OutputCollision", "executable path overlaps compiler metadata: " .. dest)
+      end
+      for b = 1, #blocked do
+        if paths_overlap(dest, blocked[b]) then
+          fail("OutputCollision", "executable path overlaps compiler metadata: " .. dest)
+        end
+      end
       for i = 1, #self.graph.ordered do
         const item = self.graph.ordered[i]
         if not (self.request.test_build and item.checked.name == test_runner_module) then

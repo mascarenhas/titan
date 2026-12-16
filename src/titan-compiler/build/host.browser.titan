@@ -16,7 +16,11 @@ catch
   raise Stop.failed({issue(diagnostic.Stage.link(), nil, "LinkWorker", problem.message)})
 end
 
-local function acquire(domains: {string}, cancel: diagnostic.Cancel): function()
+local function stat_file_identity(_: string): string?
+  return nil
+end
+
+local function acquire(domains: {string}, cancel: diagnostic.Cancel): (function(), {string: boolean})
   checkpoint(cancel)
   const out = strings.writer()
   defer out:close()
@@ -26,7 +30,7 @@ local function acquire(domains: {string}, cancel: diagnostic.Cancel): function()
   if #lease ~= 8 then fail("LinkProtocol", "invalid output lease") end
   return function()
     if request(strings.pack("<c4Bc8", "TLK\2", 5, lease)) ~= "" then fail("LinkProtocol", "invalid release reply") end
-  end
+  end, {}
 end
 
 -- The Wasm compiler host uses synchronous JS worker bindings; stay sequential.

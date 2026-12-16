@@ -44,6 +44,18 @@ local function stat_ctime_ns(filename: string): integer?
   return ctime
 end
 
+local function stat_file_identity(filename: string): string?
+  const support: {string: value} = lua.require("titan")
+  const query: (function(string, boolean): ({string: value}?, string?))? = support["_stat_precise"]
+  if not query then return nil end
+  const info?, err? = query(filename, false)
+  if not info or err ~= nil then return nil end
+  const dev: string? = info["dev"]
+  const ino: string? = info["ino"]
+  if dev and ino then return "posix:" .. dev .. ":" .. ino end
+  return nil
+end
+
 local function open_lock(filename: string): Lock
   const support: {string: value} = lua.require("titan")
   const open: function(string): (value, string?) = support["_output_lock_open"]
@@ -69,7 +81,7 @@ end
 
 -- At most two domains: --output and the explicit --exe parent. If a tree was
 -- replaced while waiting, drop the old identities and order the new set.
-local function acquire(domains: {string}, cancel: diagnostic.Cancel): function()
+local function acquire(domains: {string}, cancel: diagnostic.Cancel): (function(), {string: boolean})
   while true do
     const locks: {Lock} = {}
     local committed = false
@@ -84,7 +96,12 @@ local function acquire(domains: {string}, cancel: diagnostic.Cancel): function()
     if #locks == 2 and locks[2].identity < locks[1].identity then locks[1], locks[2] = locks[2], locks[1] end
     local valid = true
     for i = 1, #locks do if not locks[i]:acquire(cancel) then valid = false; break end end
-    if valid then committed = true; return release end
+    if valid then
+      const ids: {string: boolean} = {}
+      for i = 1, #locks do ids[locks[i].identity] = true end
+      committed = true
+      return release, ids
+    end
   end
 end
 

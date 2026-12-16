@@ -1,0 +1,223 @@
+-- Native migration regressions for Batch 6B:
+--   - spec/coder/build_scheduler_spec.lua: L816 (_stat_precise ctime_ns & hardlink identity),
+--     L1146, L1161, L1175, L1222 (output-tree locks in this process)
+--   - spec/coder/build_coordination_spec.lua: L282, L294, L302, L1012 (Unicode output tree,
+--     symlink convergence, two-domain ordering, substituted lock leaf refusal)
+local async = import "async"
+local fs = import "fs"
+local lua = import "lua"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local timer = import "timer"
+local build = import "titan-compiler.build"
+local diagnostic = import "titan-compiler.diagnostic"
+local target = import "titan-compiler.target"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+local const active = Active()
+
+local record Cancelled end
+function Cancelled:cancelled(): boolean return true end
+local const cancelled_token = Cancelled()
+
+local function issue_label(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(p) then return p.label
+  when external(_, code) then return code
+  end
+end
+
+local function dump_issues(issues: const {diagnostic.Issue}): string
+  const w = strings.writer()
+  defer w:close()
+  for i = 1, #issues do
+    if i > 1 then w:write("; ") end
+    w:write(issue_label(issues[i]))
+  end
+  return w:drain()
+end
+
+local function make_temp(tag: string): string
+  const probe = fs.tmpname()
+  fs.unlink(probe)
+  const dir = probe .. "-" .. tag
+  fs.mkdir(dir)
+  return dir
+end
+
+local function run_cmd(program: string, args: {string})
+  const child = os.spawn(program, args)
+  child.stdin:close()
+  const st = child:wait()
+  test.assert(st.code == 0 and st.signal_number == 0, program .. " failed")
+end
+
+local function rm_rf(dir: string)
+  run_cmd("rm", {"-rf", dir})
+end
+
+local function make_pack(): target.TargetPack
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+  return target.TargetPack(spec, "", "", {}, {}, {}, {}, {}, {}, strings.rep("k", 32))
+end
+
+local function make_tools(): build.Tools
+  const chain = target.Toolchain("cc", "", "", "ar", "", "", strings.rep("i", 32), nil)
+  return build.tools(make_pack(), chain, "", "")
+end
+
+-- L816: native _stat_precise reports missing ENOENT/code 2, integer nanosecond
+-- ctime changes after a restored-mtime rewrite, and shared hardlink dev/ino identity!
+function test_precise_stat_ctime_and_hardlink_identity(_: test.Context)
+  const root = make_temp("stat")
+  defer rm_rf(root)
+  const support: {string: value} = lua.require("titan")
+  const query_opt: (function(string, boolean): ({string: value}?, string?, integer?))? = support["_stat_precise"]
+  test.assert(query_opt ~= nil, "_stat_precise missing from titan runtime")
+  const query = query_opt as function(string, boolean): ({string: value}?, string?, integer?)
+
+  const absent?, absent_err?, absent_code? = query(path.join(root, "missing"), true)
+  test.assert(absent == nil, "missing file must return nil")
+  test.assert(absent_err ~= nil and strings.find(absent_err as string, "ENOENT") ~= nil)
+  test.assert(absent_code == 2)
+
+  const ref_file = path.join(root, "reference.txt")
+  const tgt_file = path.join(root, "target.txt")
+  const hard_file = path.join(root, "hard.txt")
+  fs.write_file(ref_file, "aaaa")
+  fs.write_file(tgt_file, "aaaa")
+  run_cmd("ln", {tgt_file, hard_file})
+  run_cmd("touch", {"-r", ref_file, tgt_file})
+
+  const before? = query(tgt_file, true)
+  const hard_obs? = query(hard_file, true)
+  const dir_obs? = query(root, true)
+  test.assert(before ~= nil and hard_obs ~= nil and dir_obs ~= nil)
+  const b = before as {string: value}
+  const h = hard_obs as {string: value}
+  const d = dir_obs as {string: value}
+  const d_kind: string = d["kind"]
+  const b_kind: string = b["kind"]
+  const b_size: integer = b["size"]
+  const b_mode: integer = b["mode"]
+  const b_mtime: integer = b["mtime_ns"]
+  const b_ctime: integer = b["ctime_ns"]
+  const b_dev: string = b["dev"]
+  const b_ino: string = b["ino"]
+  const h_dev: string = h["dev"]
+  const h_ino: string = h["ino"]
+  test.assert(d_kind == "directory" and b_kind == "file" and b_size == 4 and b_mode > 0)
+  test.assert(b_dev == h_dev and b_ino == h_ino, "hardlinks must share dev and ino")
+
+  timer.sleep(20)
+  fs.write_file(tgt_file, "bbbb")
+  run_cmd("touch", {"-r", ref_file, tgt_file})
+  const after? = query(tgt_file, true)
+  test.assert(after ~= nil)
+  const a = after as {string: value}
+  const a_mtime: integer = a["mtime_ns"]
+  const a_ctime: integer = a["ctime_ns"]
+  test.assert(a_mtime == b_mtime, "restored mtime should match before")
+  test.assert(a_ctime > b_ctime, "restored-mtime rewrite must advance integer nanosecond ctime_ns")
+end
+
+-- L1146, L1161, L1175, L1222 (build_scheduler) + L282, L294, L302, L1012 (build_coordination):
+-- Output-tree locks create missing dirs (including Unicode), converge symlink aliases,
+-- order external --exe & --output domains consistently, refuse non-dir / dangling / substituted
+-- lock leaves, cancel cleanly while waiting, and release on close without deleting .titan-build.lock!
+function test_output_locks_create_converge_order_and_reject_substitutes(_: test.Context)
+  const root = make_temp("locks")
+  defer rm_rf(root)
+  const tools = make_tools()
+  defer tools:close()
+
+  -- L1146 + L282: creates nested missing dirs including Unicode name & leaves .titan-build.lock behind
+  const nested = path.join(root, "out/release/build Ω")
+  case tools:lock(nested, build.Product.objects(), active)
+  when ok(stage) then
+    const lock_info? = fs.lstat(path.join(nested, ".titan-build.lock"))
+    test.assert(lock_info ~= nil and (lock_info as fs.Stat).kind == "file")
+    -- Concurrent task with cancelled token fails with cancelled() while lock is held!
+    case tools:lock(nested, build.Product.objects(), cancelled_token)
+    when cancelled() then
+    else raise "expected cancelled while lock held" end
+    stage:close()
+    -- Lock file remains on disk after release!
+    const after_info? = fs.lstat(path.join(nested, ".titan-build.lock"))
+    test.assert(after_info ~= nil and (after_info as fs.Stat).kind == "file")
+  when failed(issues) then raise "nested lock failed: " .. dump_issues(issues)
+  when cancelled() then raise "cancelled" end
+
+  -- L294 + L302: physical symlink alias deduplication + two-domain external --exe ordering!
+  const phys = path.join(root, "phys")
+  const alias = path.join(root, "alias")
+  const ext = path.join(root, "external")
+  fs.mkdir(phys)
+  fs.mkdir(ext)
+  run_cmd("ln", {"-s", phys, alias})
+  -- Locking output=phys with exe inside alias deduplicates to one domain without self-deadlock!
+  case tools:lock(phys, build.Product.program(path.join(alias, "app"), false), active)
+  when ok(stage) then stage:close()
+  when failed(issues) then raise "alias dedup lock failed: " .. dump_issues(issues)
+  when cancelled() then raise "cancelled" end
+
+  -- Two distinct domains locked in opposite orders by concurrent tasks serialize cleanly!
+  local phase = 0
+  local done = false
+  case tools:lock(phys, build.Product.program(path.join(ext, "app"), false), active)
+  when ok(holder) then
+    const waiter = async.run<|nil, nil|>(function(): nil
+      case tools:lock(ext, build.Product.program(path.join(phys, "other"), false), active)
+      when ok(second) then
+        test.assert(phase == 1, "waiter acquired lock before holder released!")
+        second:close()
+        done = true
+      end
+      return nil
+    end)
+    timer.sleep(40)
+    phase = 1
+    holder:close()
+    case async.join(waiter) when failed(err) then err:raise() end
+    test.assert(done, "two-domain waiter failed")
+  else raise "holder lock failed" end
+
+  -- L1175: non-directory output, non-directory parent, and dangling symlink output paths rejected cleanly
+  const reg_file = path.join(root, "file")
+  fs.write_file(reg_file, "not a dir")
+  case tools:lock(reg_file, build.Product.objects(), active)
+  when failed(issues) then test.assert(issue_label(issues[1]) == "NotDirectory", "reg_file: " .. dump_issues(issues))
+  else raise "expected NotDirectory for regular file output dir" end
+
+  case tools:lock(path.join(reg_file, "out"), build.Product.objects(), active)
+  when failed(issues) then
+    const lbl = issue_label(issues[1])
+    test.assert(lbl == "BuildIO" or lbl == "NotDirectory", "reg_file/out: " .. dump_issues(issues))
+  else raise "expected failure for non-directory parent" end
+
+  const dangling = path.join(root, "dangling")
+  run_cmd("ln", {"-s", path.join(root, "absent"), dangling})
+  case tools:lock(dangling, build.Product.objects(), active)
+  when failed(issues) then test.assert(issue_label(issues[1]) == "BuildIO" or issue_label(issues[1]) == "NotDirectory")
+  else raise "expected failure on dangling symlink output dir" end
+
+  -- L1012: substituted .titan-build.lock (directory or symlink) rejected with OutputLock!
+  const sub_dir = path.join(root, "sub-dir")
+  fs.mkdir(sub_dir)
+  fs.mkdir(path.join(sub_dir, ".titan-build.lock"))
+  case tools:lock(sub_dir, build.Product.objects(), active)
+  when failed(issues) then test.assert(issue_label(issues[1]) == "OutputLock")
+  else raise "expected OutputLock for directory .titan-build.lock" end
+
+  const sub_sym = path.join(root, "sub-sym")
+  fs.mkdir(sub_sym)
+  run_cmd("ln", {"-s", reg_file, path.join(sub_sym, ".titan-build.lock")})
+  case tools:lock(sub_sym, build.Product.objects(), active)
+  when failed(issues) then test.assert(issue_label(issues[1]) == "OutputLock")
+  else raise "expected OutputLock for symlink .titan-build.lock" end
+end

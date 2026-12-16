@@ -145,6 +145,7 @@ local record Transaction
   const root: string
   const cancel: diagnostic.Cancel
   const release: function()
+  const lock_ids: {string: boolean}
   const temporary: {string}
   const pending: {Pending}
   const outputs: {string}
@@ -229,12 +230,19 @@ function Host:lock(output: string, product: Product, cancel: diagnostic.Cancel):
       const other = try_realpath(other_raw) or path.normalize(other_raw)
       if other ~= root then domains[2] = other end
     end
-    const release = acquire(domains, cancel)
+    const release, lock_ids = acquire(domains, cancel)
     local committed = false
     defer do if not committed then release() end end
+    case product
+    when program(filename) then
+      const target_id? = stat_file_identity(absolute(filename))
+      if target_id and lock_ids[target_id] then
+        fail("OutputCollision", "executable path overlaps the active build lock: " .. filename)
+      end
+    end
     for i = 1, #domains do target_marker(domains[i], self.pack.spec.source_label, i == 1) end
     checkpoint(cancel)
-    const tx = Transaction(self, root, cancel, release, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+    const tx = Transaction(self, root, cancel, release, lock_ids, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
                            LinkCertState(nil, nil, false), {}, {}, false, false)
     committed = true
     return tx
@@ -326,7 +334,8 @@ local function Transaction:reserve(final: string): string
   if self.protected[canon] then
     fail("OutputCollision", "output path overlaps a protected input: " .. raw)
   end
-  if self.taken[canon] or leaf == lock_name or leaf == marker_name then
+  const id? = stat_file_identity(raw)
+  if self.taken[canon] or leaf == lock_name or leaf == marker_name or (id and self.lock_ids[id]) then
     fail("OutputCollision", "conflicting output path: " .. raw)
   end
   self.taken[canon] = true
