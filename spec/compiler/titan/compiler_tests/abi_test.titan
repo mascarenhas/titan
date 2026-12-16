@@ -1,0 +1,148 @@
+local test = import "test"
+local strings = import "string"
+local abi = import "titan-compiler.abi"
+local c = import "titan-compiler.cmodel"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+local function destination(wasm: boolean): target.TargetSpec
+  -- The helper size is size_t, not C long. Compare LLP64 with wasm32.
+  const runtime = target.RuntimeLayout("lua-5.5.1", wasm and "wasi" or "ucrt", "", "c",
+                                      wasm and "exnref" or "seh", wasm and "static" or "coff", {}, {})
+  return target.TargetSpec {
+    source_label = wasm and target.SourceLabel.browser() or target.SourceLabel.windows(),
+    triple = wasm and "wasm32-unknown-wasip1" or "x86_64-w64-windows-gnu", cpu = "generic",
+    features = {}, data_layout = wasm and "e-p:32:32" or "e-p:64:64",
+    object_format = wasm and target.ObjectFormat.wasm() or target.ObjectFormat.coff(),
+    pointer_bits = wasm and 32 or 64, long_bits = 32, little_endian = true, abi_revision = 3,
+    profile = target.Profile.validation(), runtime_layout = runtime, abi_key = strings.rep("k", 32),
+  }
+end
+
+local function native(shape: types.Signature): abi.Signature
+  const symbol = types.Callable("pkg", nil, "entry", {}, nil, shape, shape)
+  return abi.signature(symbol, destination(false))
+end
+
+function test_hidden_order_and_erasure(_: test.Context)
+  const owner = types.Owner("pkg", "Receiver", types.OwnerKind.record_type())
+  const receiver = types.Type.nominal(owner, {})
+  const declared = types.Signature({types.Type.string()}, nil, {types.Type.string()}, nil)
+  const erased = types.Signature({types.Type.value(), types.Type.integer(), types.Type.float(),
+                                  types.Type.boolean(), types.Type.string()}, types.Type.integer(),
+                                 {types.Type.value(), types.Type.float()}, types.Type.string())
+  const symbol = types.Callable("pkg", owner, "method", {}, receiver, declared, erased)
+  const actual = abi.signature(symbol, destination(false))
+  const expected = abi.Signature({
+    abi.Rep.pointer(), abi.Rep.collectable(), abi.Rep.collectable(), abi.Rep.collectable(),
+    abi.Rep.boxed(), abi.Rep.i64(), abi.Rep.f64(), abi.Rep.i32(), abi.Rep.collectable(),
+    abi.Rep.pointer(), abi.Rep.i32(), abi.Rep.pointer(), abi.Rep.pointer(),
+    abi.Rep.pointer(), abi.Rep.i32(),
+  }, nil)
+  test.assert(expected:same(actual) and actual:same(expected))
+  test.assert(not actual:same(abi.Signature(expected.parameters, abi.Rep.boxed())))
+end
+
+function test_fixed_and_flexible_results(_: test.Context)
+  const state = abi.Rep.pointer()
+  const owner = abi.Rep.collectable()
+  const direct = native(types.Signature({}, nil, {types.Type.integer(), types.Type.string()}, nil))
+  test.assert(direct:same(abi.Signature({state, owner, owner, abi.Rep.pointer()}, abi.Rep.i64())))
+  const empty = native(types.Signature({}, nil, {}, nil))
+  test.assert(empty:same(abi.Signature({state, owner, owner}, nil)))
+  const nil_value = native(types.Signature({}, nil, {types.Type.nil_type()}, nil))
+  test.assert(nil_value:same(abi.Signature({state, owner, owner}, abi.Rep.i32())))
+  const tail = native(types.Signature({}, nil, {}, types.Type.value()))
+  test.assert(tail:same(abi.Signature({state, owner, owner, abi.Rep.pointer(), abi.Rep.i32()}, nil)))
+  const reference = native(types.Signature({}, nil, {types.Type.string()}, nil))
+  test.assert(reference:same(abi.Signature({state, owner, owner}, owner)))
+  test.assert(not reference:same(abi.Signature({state, owner, owner}, state)))
+end
+
+local function foreign_tag(name: string, root: string): c.CType
+  const origin = c.Origin(strings.rep("r", 32) .. root, "lobject.h", c.Namespace.tag(), "file", name)
+  return c.CType.tag(origin, c.TagKind.c_struct(), true)
+end
+
+function test_snapshot_vs_raw_pointer(_: test.Context)
+  const cell = foreign_tag("Cell", "include:1")
+  const alias = c.CType.typedef(c.Origin("lib", "cell.h", c.Namespace.ordinary(), "file", "Cell"), cell)
+  const record_type = types.Type.foreign(alias)
+  const ptr = types.Type.foreign(c.CType.pointer(alias))
+  const by_value = native(types.Signature({record_type}, nil, {record_type}, nil))
+  const by_pointer = native(types.Signature({ptr}, nil, {ptr}, nil))
+  test.assert(#by_value.parameters == 5 and by_value.result == nil)
+  test.assert(#by_pointer.parameters == 4 and by_pointer.result:same(abi.Rep.pointer()))
+  test.assert(by_value.parameters[4]:same(abi.Rep.pointer()) and by_value.parameters[5]:same(abi.Rep.pointer()))
+  const tv = foreign_tag("TValue", "pack:2")
+  const user_tv = foreign_tag("TValue", "include:1")
+  const userdata = foreign_tag("Udata", "pack:2")
+  test.assert(abi.parameter(types.Type.foreign(tv)):same(abi.Rep.boxed()))
+  test.assert(abi.parameter(types.Type.foreign(c.CType.pointer(tv))):same(abi.Rep.pointer()))
+  test.assert(abi.parameter(types.Type.foreign(user_tv)):same(abi.Rep.pointer()))
+  test.assert(abi.parameter(types.Type.foreign(c.CType.pointer(userdata))):same(abi.Rep.collectable()))
+  test.assert(abi.parameter(types.Type.foreign(c.CType.pointer(c.CType.pointer(userdata)))):same(abi.Rep.pointer()))
+end
+
+function test_numeric_options_and_foreign_bits(_: test.Context)
+  const narrow = types.Type.foreign(c.CType.integer(1, 8, true))
+  const wide = types.Type.foreign(c.CType.integer(5, 64, false))
+  const single = types.Type.foreign(c.CType.floating(c.FloatKind.f32()))
+  const double = types.Type.foreign(c.CType.floating(c.FloatKind.f64()))
+  const extended = types.Type.foreign(c.CType.floating(c.FloatKind.long_double()))
+  const sig = native(types.Signature({narrow, wide, single, double, extended, types.Type.option(wide),
+                                      types.Type.option(types.Type.integer())}, nil, {extended}, nil))
+  test.assert(sig:same(abi.Signature({
+    abi.Rep.pointer(), abi.Rep.collectable(), abi.Rep.collectable(),
+    abi.Rep.i32(), abi.Rep.i64(), abi.Rep.i32(), abi.Rep.f64(), abi.Rep.pointer(),
+    abi.Rep.pointer(), abi.Rep.boxed(), abi.Rep.pointer(),
+  }, nil)))
+  test.assert(not abi.Rep.aggregate(16, 4):same(abi.Rep.aggregate(16, 8)))
+  test.assert(not abi.Rep.stack_address():same(abi.Rep.stack_offset()))
+end
+
+function test_protected_helper_matrix(_: test.Context)
+  const p, i, offset, gc = abi.Rep.pointer(), abi.Rep.i32(), abi.Rep.stack_offset(), abi.Rep.collectable()
+  const spec = destination(true)
+  const enter = abi.contract(abi.Helper.protect(), spec)
+  const close = abi.contract(abi.Helper.protect_close(), spec)
+  test.assert(enter.signature:same(abi.Signature({p, p, p, i}, i)))
+  test.assert(close.signature:same(abi.Signature({p, offset, i, i}, i)))
+  const helpers = {enter, close}
+  for j = 1, #helpers do
+    const effect = helpers[j].effects
+    test.assert(effect.collects and effect.moves_stack and effect.reenters and effect.suspends)
+    test.assert(not effect.raises and not effect.fresh_identity)
+  end
+  const save = abi.contract(abi.Helper.protect_snapshot(), spec)
+  test.assert(save.signature:same(abi.Signature({p, offset, i, offset, offset, gc, gc, gc}, nil)))
+  const effect = save.effects
+  test.assert(effect.reads and effect.writes and not effect.allocates and not effect.collects)
+  test.assert(not effect.moves_stack and not effect.reenters and not effect.raises and not effect.suspends)
+  const unwind = abi.contract(abi.Helper.unwind_close(), spec)
+  test.assert(unwind.signature:same(abi.Signature({p, offset}, nil)))
+  test.assert(unwind.effects.reenters and unwind.effects.collects and unwind.effects.moves_stack)
+  test.assert(not unwind.effects.raises and not unwind.effects.suspends)
+  const clear = abi.contract(abi.Helper.unwind_clear_trace(), spec)
+  test.assert(clear.signature:same(abi.Signature({p}, nil)))
+  test.assert(clear.effects.allocates and not clear.effects.raises and not clear.effects.suspends)
+  test.assert(abi.contract(abi.Helper.unwind(), spec).signature:same(abi.Signature({p}, nil)))
+end
+
+function test_allocating_helper_matrix(_: test.Context)
+  const p, i, offset, gc = abi.Rep.pointer(), abi.Rep.i32(), abi.Rep.stack_offset(), abi.Rep.collectable()
+  const wasm, native64 = destination(true), destination(false)
+  const alloc = abi.Helper.new_nominal()
+  const narrow = abi.contract(alloc, wasm)
+  const wide = abi.contract(alloc, native64)
+  test.assert(narrow.signature:same(abi.Signature({p, i, i, gc, offset, i, i}, gc)))
+  test.assert(wide.signature:same(abi.Signature({p, abi.Rep.i64(), i, gc, offset, i, i}, gc)))
+  test.assert(narrow.effects.fresh_identity and narrow.effects.raises and narrow.effects.collects)
+  const lookup = abi.contract(abi.Helper.map_lookup(), wasm)
+  test.assert(lookup.signature:same(abi.Signature({p, gc, offset}, nil)))
+  test.assert(lookup.effects.reenters and lookup.effects.suspends and lookup.effects.raises and lookup.effects.moves_stack)
+  const poll = abi.contract(abi.Helper.gc_poll(), wasm)
+  test.assert(poll.signature:same(abi.Signature({p}, nil)))
+  test.assert(poll.effects.collects and poll.effects.moves_stack and poll.effects.reenters)
+  test.assert(poll.effects.raises and not poll.effects.suspends and not poll.effects.fresh_identity)
+end

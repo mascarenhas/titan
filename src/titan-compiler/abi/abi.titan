@@ -1,0 +1,175 @@
+--- ABI 3 internal entry shapes. External C classification belongs to Clang.
+local strings = import "string"
+local c = import "titan-compiler.cmodel"
+local targets = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+union Rep
+  i1()
+  i32()
+  i64()
+  f64()
+  pointer()
+  collectable()
+  boxed()
+  aggregate(size: integer, alignment: integer)
+  stack_address()
+  stack_offset()
+end
+
+record Signature
+  const parameters: const {Rep}
+  const result: Rep?
+end
+
+-- Reuse immutable scalar representatives during graph construction. Equality
+-- must still work for independently reconstructed graphs.
+local const i32 = Rep.i32()
+local const i64 = Rep.i64()
+local const f64 = Rep.f64()
+local const pointer = Rep.pointer()
+local const collectable = Rep.collectable()
+local const boxed = Rep.boxed()
+local const offset = Rep.stack_offset()
+
+function Rep:same(other: Rep): boolean
+  if self == other then return true end
+  case self
+  when i1() then case other when i1() then return true end
+  when i32() then case other when i32() then return true end
+  when i64() then case other when i64() then return true end
+  when f64() then case other when f64() then return true end
+  when pointer() then case other when pointer() then return true end
+  when collectable() then case other when collectable() then return true end
+  when boxed() then case other when boxed() then return true end
+  when stack_address() then case other when stack_address() then return true end
+  when stack_offset() then case other when stack_offset() then return true end
+  when aggregate(size, alignment) then
+    case other when aggregate(n, a) then return size == n and alignment == a end
+  end
+  return false
+end
+
+function Signature:same(other: Signature): boolean
+  if self == other then return true end
+  if #self.parameters ~= #other.parameters then return false end
+  for i = 1, #self.parameters do
+    if not self.parameters[i]:same(other.parameters[i]) then return false end
+  end
+  const a?, b? = self.result, other.result
+  if not a or not b then return a == b end
+  return a:same(b)
+end
+
+local function unqualified(ty: c.CType): c.CType
+  while true do
+    case ty
+    when qualified(base) then ty = base
+    when typedef(_, base) then ty = base
+    else return ty
+    end
+  end
+end
+
+-- Clang origins carry a 32-byte logical root-map key followed by the role.
+-- A user's unrelated struct with the same name is not a Lua GC carrier.
+local function lua_struct(ty: c.CType, name: string): boolean
+  case ty
+  when tag(origin, kind) then
+    case kind
+    when c_struct() then
+      return origin.name == name and origin.scope == "file" and
+             origin.relative_path == "lobject.h" and strings.sub(origin.root, 33, 37) == "pack:"
+    end
+  end
+  return false
+end
+
+-- Second result: first result travels indirectly through a fresh destination.
+-- A pointer argument may instead be an ordinary direct C pointer.
+local function foreign_carrier(ty: c.CType): (Rep, boolean)
+  const base = unqualified(ty)
+  case base
+  when c_bool() then return i32, false
+  when integer(_, bits) then
+    if bits <= 32 then return i32, false end
+    if bits <= 64 then return i64, false end
+  when floating(format) then
+    case format
+    when f32() then return i32, false  -- bitcast, no FP conversion or NaN quieting
+    when f64() then return f64, false
+    when long_double() then return pointer, true
+    end
+  when pointer(pointee) then
+    if lua_struct(unqualified(pointee), "Udata") then return collectable, false end
+    return pointer, false
+  when tag() then
+    if lua_struct(base, "TValue") then return boxed, true end
+  when function_type() then return pointer, false
+  when void_type() then raise "void is not a Titan parameter or fixed result"
+  end
+  -- Aggregates, arrays and wide scalars use aligned snapshots, never a C
+  -- by-value struct convention. The declaration owns the storage layout.
+  return pointer, true
+end
+
+local function native_option(ty: types.Type): boolean
+  case ty
+  when foreign(ct) then
+    case unqualified(ct)
+    when c_bool() then return true
+    when integer() then return true
+    when floating() then return true
+    end
+  end
+  return false
+end
+
+local function carrier(ty: types.Type): (Rep, boolean)
+  case ty
+  when nil_type() then return i32, false
+  when boolean() then return i32, false
+  when integer() then return i64, false
+  when float() then return f64, false
+  when string() then return collectable, false
+  when array() then return collectable, false
+  when map() then return collectable, false
+  when nominal() then return collectable, false
+  when value() then return boxed, true
+  when callable() then return boxed, true
+  when option(base) then
+    if native_option(base) then return pointer, true end
+    return boxed, true
+  when foreign(ct) then return foreign_carrier(ct)
+  end
+end
+
+--- Physical carrier of a native input, including the rooted snapshot cases.
+function parameter(ty: types.Type): Rep
+  return (carrier(ty))
+end
+
+--- Physical order is independent of caller demand. Use only the erased shape;
+-- source names and generic arguments still belong to the semantic callable.
+function signature(symbol: types.Callable, target: targets.TargetSpec): Signature
+  if target.abi_revision ~= 3 then raise "expected an ABI 3 destination" end
+  const shape = symbol.erased
+  const params = {pointer, collectable, collectable} -- L, module, closure or null
+  if symbol.receiver then params[#params + 1] = parameter(symbol.receiver) end
+  for i = 1, #shape.inputs do params[#params + 1] = parameter(shape.inputs[i]) end
+  if shape.vararg then
+    params[#params + 1] = pointer
+    params[#params + 1] = i32
+  end
+  local result: Rep? = nil
+  if #shape.results > 0 then
+    const first, indirect = carrier(shape.results[1])
+    if indirect then params[#params + 1] = pointer else result = first end
+    for _ = 2, #shape.results do params[#params + 1] = pointer end
+  end
+  if shape.flex then
+    params[#params + 1] = pointer
+    params[#params + 1] = i32
+  end
+  return Signature(params as const {Rep}, result)
+end

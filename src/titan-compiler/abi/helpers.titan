@@ -1,0 +1,121 @@
+--- Effects describe an entire invocation, including fallback paths, finalizers
+-- and protected user code. raises describes escaping errors, not status values.
+record Effects
+  const reads: boolean
+  const writes: boolean
+  const allocates: boolean
+  const collects: boolean
+  const moves_stack: boolean
+  const reenters: boolean
+  const raises: boolean
+  const suspends: boolean
+  const external: boolean
+  const fresh_identity: boolean
+end
+
+union Helper
+  protect()
+  protect_close()
+  protect_snapshot()
+  unwind_close()
+  unwind_clear_trace()
+  unwind()
+  new_nominal()
+  map_lookup()
+  gc_poll()
+end
+
+record Contract
+  const signature: Signature
+  const effects: Effects
+end
+
+local const protected_call = Effects {
+  reads = true, writes = true, allocates = true, collects = true, moves_stack = true,
+  reenters = true, raises = false, suspends = true, external = true, fresh_identity = false,
+}
+local const snapshot = Effects {
+  reads = true, writes = true, allocates = false, collects = false, moves_stack = false,
+  reenters = false, raises = false, suspends = false, external = false, fresh_identity = false,
+}
+local const cleanup = Effects {
+  reads = true, writes = true, allocates = true, collects = true, moves_stack = true,
+  reenters = true, raises = false, suspends = false, external = true, fresh_identity = false,
+}
+local const clear_trace = Effects {
+  reads = true, writes = true, allocates = true, collects = true, moves_stack = false,
+  reenters = false, raises = false, suspends = false, external = false, fresh_identity = false,
+}
+local const allocation = Effects {
+  reads = true, writes = true, allocates = true, collects = true, moves_stack = false,
+  reenters = false, raises = true, suspends = false, external = false, fresh_identity = true,
+}
+local const lookup = Effects {
+  reads = true, writes = true, allocates = true, collects = true, moves_stack = true,
+  reenters = true, raises = true, suspends = true, external = true, fresh_identity = false,
+}
+local const poll = Effects {
+  reads = true, writes = true, allocates = true, collects = true, moves_stack = true,
+  reenters = true, raises = true, suspends = false, external = true, fresh_identity = false,
+}
+
+function Helper:effects(): Effects
+  case self
+  when protect() then return protected_call
+  when protect_close() then return protected_call
+  when protect_snapshot() then return snapshot
+  when unwind_close() then return cleanup
+  when unwind_clear_trace() then return clear_trace
+  when unwind() then return cleanup
+  when new_nominal() then return allocation
+  when map_lookup() then return lookup
+  when gc_poll() then return poll
+  end
+end
+
+function Helper:symbol(): string
+  case self
+  when protect() then return "titan_protect"
+  when protect_close() then return "titan_protect_close"
+  when protect_snapshot() then return "titan_protect_snapshot"
+  when unwind_close() then return "titan_unwind_close"
+  when unwind_clear_trace() then return "titan_unwind_clear_trace"
+  when unwind() then return "titan_unwind"
+  when new_nominal() then return "titan_new_nominal_udata"
+  when map_lookup() then return "titan_map_lookup"
+  when gc_poll() then return "titan_gc_poll"
+  end
+end
+
+-- Stack offsets remain distinct from size_t even on targets of equal width.
+-- new_nominal's following slot depth is in StackValues, not bytes.
+local const protect = Signature({pointer, pointer, pointer, i32}, i32)
+local const protect_close = Signature({pointer, offset, i32, i32}, i32)
+local const protect_snapshot = Signature({pointer, offset, i32, offset, offset,
+                                         collectable, collectable, collectable}, nil)
+local const unwind_close = Signature({pointer, offset}, nil)
+local const state_only = Signature({pointer}, nil)
+local const map_lookup = Signature({pointer, collectable, offset}, nil)
+local const nominal32 = Signature({pointer, i32, i32, collectable, offset, i32, i32}, collectable)
+local const nominal64 = Signature({pointer, i64, i32, collectable, offset, i32, i32}, collectable)
+
+local function Helper:signature(target: targets.TargetSpec): Signature
+  case self
+  when protect() then return protect
+  when protect_close() then return protect_close
+  when protect_snapshot() then return protect_snapshot
+  when unwind_close() then return unwind_close
+  when unwind_clear_trace() then return state_only
+  when unwind() then return state_only
+  when new_nominal() then
+    if target.pointer_bits == 32 then return nominal32 end
+    if target.pointer_bits == 64 then return nominal64 end
+    raise "unsupported destination size_t"
+  when map_lookup() then return map_lookup
+  when gc_poll() then return state_only
+  end
+end
+
+function contract(helper: Helper, target: targets.TargetSpec): Contract
+  return Contract(helper:signature(target), helper:effects())
+end
