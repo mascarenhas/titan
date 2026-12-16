@@ -96,15 +96,19 @@ local function Frame:lambda_type(span: source.Span, params: const {syntax.Lambda
   local tail: types.Type?, flex: types.Type?
   local outputs: const {types.Type} = {}
   if vararg then
-    if vararg.annotation then tail = self.state:resolve(vararg.annotation)
+    if vararg.annotation then tail = self.state:tail_type(self.state:resolve(vararg.annotation), vararg.span, false)
     elseif context and context.vararg then tail = context.vararg
-    else self.state:problem(vararg.span, "LambdaParameter", "cannot infer the type of '...' in anonymous function") end
+    else
+      const why = context and "the lambda is variadic but the expected type is not"
+                         or "annotate it or use the lambda where its type is known"
+      self.state:problem(vararg.span, "LambdaParameter", "cannot infer the type of '...'; " .. why)
+    end
   end
   if results then
     const fixed? = self.state:resolve_list(results.fixed)
     if not fixed then return nil end
     outputs = fixed
-    flex = self.state:resolve_tail(results.tail)
+    flex = self.state:resolve_tail(results.tail, true)
   elseif context then outputs, flex = context.results, context.flex end
   if #self.state.issues ~= before or #inputs ~= #params then return nil end
   return types.Signature(inputs as const {types.Type}, tail, outputs, flex)

@@ -56,6 +56,32 @@ local function State:map_key(ty: types.Type, span: source.Span): boolean
   return false
 end
 
+-- A terminal producer in a positional collection is an open demand. Use the
+-- same finite prefix and dynamic run as argument lists and returns.
+local function Frame:positional_item(item: syntax.Expr, expected: types.Type?, index: integer, count: integer,
+                                    role: string): (Expression?, types.Type?)
+  if index == count and (call_syntax(item) or is_run(item)) then
+    const values? = self:values({item}, 0, {}, false, expected, nil, expected == nil)
+    if not values then return nil, nil end
+    const dynamic? = values.expansion and values.expansion.dynamic
+    const first? = dynamic or values.types[1]
+    const element = expected or (first and first:required()) or integer_type
+    for i = 1, #values.types do
+      self.state:adjust_slot(values, i, element, role .. " at position " .. (index + i - 1))
+    end
+    if not values:finish(self.state, element, nil, true) then return nil, nil end
+    return values.expressions[1], element
+  elseif is_run(item) then
+    const description = dots_syntax(item) and "'...'" or "a spread"
+    self.state:problem(item.span, "ExpansionPosition", description .. " must be the last field in a positional constructor")
+    return nil, nil
+  end
+  const input? = self:expression(item, 1, expected)
+  if not input then return nil, nil end
+  const element = expected or input.ty:required()
+  return self.state:adjust(input, element, role .. " at position " .. index), element
+end
+
 local function Frame:map_literal(span: source.Span, fields: const {syntax.Initializer}, key_type: types.Type?,
                                  item_type: types.Type?): Expression?
   const entries: {MapEntry} = {}
@@ -74,7 +100,7 @@ local function Frame:map_literal(span: source.Span, fields: const {syntax.Initia
         return nil
       end
       key = Expression(integer_type, v.span, ExpressionKind.constant(types.Constant.integer(i)))
-      item = self:expression(v, 1, item_type)
+      item, item_type = self:positional_item(v, item_type, i, #fields, "map value initializer")
     when named(name) then
       self.state:problem(name.span, "NamedMapField", "initializing field '" .. name.text .. "' when expecting map")
       return nil
@@ -90,7 +116,8 @@ local function Frame:map_literal(span: source.Span, fields: const {syntax.Initia
     end
     if not item_type then item_type = item.ty:required() end
     const k? = self.state:adjust(key, key_type, "map key initializer at position " .. i)
-    const v? = self.state:adjust(item, item_type, "map value initializer at position " .. i)
+    local v: Expression? = item
+    if keyed then v = self.state:adjust(item, item_type, "map value initializer at position " .. i) end
     if not k or not v then return nil end
     entries[i] = MapEntry(k, v)
   end
@@ -109,12 +136,9 @@ local function Frame:array_literal(span: source.Span, fields: const {syntax.Init
       self.state:problem(key.span, "ComputedArrayField", "initializing a computed field when expecting array")
       return nil
     when positional(item) then
-      const input? = self:expression(item, 1, expected)
-      if not input then return nil end
-      if not expected then expected = input.ty:required() end
-      const value? = self.state:adjust(input, expected, "array initializer at position " .. i)
+      const value?, element? = self:positional_item(item, expected, i, #fields, "array initializer")
       if not value then return nil end
-      values[i] = value
+      expected, values[i] = element, value
     end
   end
   local selected = qualifier

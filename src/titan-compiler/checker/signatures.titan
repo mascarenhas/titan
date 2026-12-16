@@ -9,8 +9,8 @@ local function State:resolve_list(items: const {syntax.TypeSyntax}): (const {typ
   return resolved as const {types.Type}
 end
 
-local function State:resolve_tail(tail: syntax.Tail?): types.Type?
-  if tail then return self:resolve(tail.annotation) end
+local function State:resolve_tail(tail: syntax.Tail?, output: boolean?): types.Type?
+  if tail then return self:tail_type(self:resolve(tail.annotation), tail.annotation.span, output == true) end
   return nil
 end
 
@@ -20,7 +20,7 @@ local function State:function_type(inputs: syntax.TypeList, outputs: syntax.Type
   if not arguments or (inputs.tail and not vararg) then return nil end
   if not outputs then return types.Type.callable(types.Signature(arguments, vararg, {}, nil)) end
   const results? = self:resolve_list(outputs.fixed)
-  const flex? = self:resolve_tail(outputs.tail)
+  const flex? = self:resolve_tail(outputs.tail, true)
   if not results or (outputs.tail and not flex) then return nil end
   return types.Type.callable(types.Signature(arguments, vararg, results, flex))
 end
@@ -55,7 +55,7 @@ local function State:callable(span: source.Span, id: syntax.Identifier, owner: t
   end
   const vararg? = self:resolve_tail(tail)
   const outputs? = self:resolve_list(results)
-  const flex? = self:resolve_tail(flex_tail)
+  const flex? = self:resolve_tail(flex_tail, true)
   self.defs.current = nil
   if not valid or not outputs or (tail and not vararg) or (flex_tail and not flex) then return nil, context end
   const sig = types.Signature(inputs as const {types.Type}, vararg, outputs, flex)

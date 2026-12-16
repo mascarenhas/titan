@@ -159,6 +159,12 @@ record CInit
   const item: Expression
 end
 
+union SpreadSource
+  dots()
+  array(base: Expression)
+  map(base: Expression)
+end
+
 union ExpressionKind
   constant(types.Constant)
   read(PlacePlan)
@@ -182,6 +188,11 @@ union ExpressionKind
   type_test(input: Expression, target: types.Type, plan: types.Adjustment)
   call(CallPlan)
   lambda(Closure)
+  dots_count()
+  dots_index(key: Expression)
+  spread(source: SpreadSource, element: types.Type, first: Expression?, last: Expression?)
+  expand(input: Expression, slots: const {types.Projection}, tail: types.OpenRun?)
+  nil_after(input: Expression)
   construct(owner: types.Owner, fields: const {Expression})
   construct_variant(owner: types.Owner, variant: types.Variant, parts: const {Expression})
   bound_method(receiver: Expression, method: types.Callable)
@@ -227,6 +238,13 @@ record ResultPlan
   const lua_request: integer
 end
 
+--- Static tail positions are explicit references into the original actuals.
+-- A remaining open run, when present, belongs to the last actual alone.
+record Varargs
+  const fixed: const {Slot}
+  const open_actual: integer?
+end
+
 record CallPlan
   const callee: Callee
   const receiver: Expression?
@@ -234,6 +252,7 @@ record CallPlan
   const slots: const {Slot}
   const results: ResultPlan
   const application: types.Application?
+  const varargs: Varargs?
 end
 
 --- A read-only projection of the selected module's transitive dependencies.

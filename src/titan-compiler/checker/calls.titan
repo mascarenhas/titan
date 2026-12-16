@@ -1,20 +1,20 @@
 -- A declaration can grant names. Reading its value into a local deliberately
 -- loses that authority even though the structural signature is unchanged.
-local function Frame:callee(expr: syntax.Expr): (Callee?, types.Signature?, types.Callable?, Expression?)
+local function Frame:callee(expr: syntax.Expr): (Callee?, types.Signature?, types.Callable?, Expression?, Expression?)
   case expr.kind
   when lambda(parameters, vararg, results, body) then
     const closure? = self:closure(expr.span, parameters, vararg, results, body, nil, true)
-    if not closure then return nil, nil, nil, nil end
-    return Callee.immediate(closure), closure.signature, nil, nil
+    if not closure then return nil, nil, nil, nil, nil end
+    return Callee.immediate(closure), closure.signature, nil, nil, nil
   when method_ref(receiver, name) then
     const base?, method? = self:method(receiver, name)
-    if not base or not method then return nil, nil, nil, nil end
-    return Callee.direct(method), method.declared, method, base
+    if not base or not method then return nil, nil, nil, nil, nil end
+    return Callee.direct(method), method.declared, method, base, nil
   when member(receiver, name) then
-    if self:is_ffi(receiver) then return self:ffi_target(name), nil, nil, nil end
+    if self:is_ffi(receiver) then return self:ffi_target(name), nil, nil, nil, nil end
   end
   const raw? = self:raw_designator(expr, true)
-  if raw then return Callee.raw(raw), nil, nil, nil end
+  if raw then return Callee.raw(raw), nil, nil, nil, nil end
   local access: Access?, computed: Expression?
   const record_symbol? = self:record_namespace(expr)
   if record_symbol then
@@ -33,25 +33,26 @@ local function Frame:callee(expr: syntax.Expr): (Callee?, types.Signature?, type
   end
   if access then
     const direct? = access.direct
-    if direct then return Callee.direct(direct), direct.declared, direct, nil end
+    if direct then return Callee.direct(direct), direct.declared, direct, nil, nil end
     computed = Expression(access.ty, expr.span, ExpressionKind.read(access.place))
   end
   if computed then
     case computed.ty:required()
     when callable(sig) then
       const fn? = self.state:adjust(computed, computed.ty:required(), "call target")
-      if fn then return Callee.indirect(fn, sig), sig, nil, nil end
-      return nil, nil, nil, nil
+      if fn then return Callee.indirect(fn, sig), sig, nil, nil, nil end
+      return nil, nil, nil, nil, nil
+    when value() then return nil, nil, nil, nil, computed
     when foreign(ty) then
       const proto? = c_prototype(ty)
       if proto then
         const adapter = cmodel.Adapter.forward(self.state:bridge_name(), nil, proto, {})
-        return Callee.foreign(adapter, computed), nil, nil, nil
+        return Callee.foreign(adapter, computed), nil, nil, nil, nil
       end
     end
     self.state:problem(expr.span, "NotCallable", "'" .. expr.span:text() .. "' is not a function but " .. computed.ty:display())
   end
-  return nil, nil, nil, nil
+  return nil, nil, nil, nil, nil
 end
 
 local function State:label(name: syntax.Identifier, callable: types.Callable, index: integer)
@@ -167,48 +168,70 @@ local function remaining(wanted: integer, index: integer): integer
   return wanted - index + 1
 end
 
-local function Frame:positional(inputs: const {types.Type}, args: const {syntax.Expr}, name: string,
-                                opener: source.Span, actuals: {Actual}, slots: {Slot}, prepared: {Expression}?)
+local function Frame:pass(values: Values, sig: types.Signature, name: string, opener: source.Span,
+                          actuals: {Actual}, slots: {Slot}): Varargs?
   const suffix = " of call to function '" .. name .. "'"
-  local supplied = 0
-  for i = 1, #args do
-    const demand = i == #args and remaining(#inputs, i) or 1
-    const expr? = (prepared and prepared[i]) or self:expression(args[i], demand, inputs[i])
-    if expr then
-      if i <= #inputs then
-        actuals[i] = self.state:actual(expr, inputs[i], expr.span, "argument " .. i .. suffix, true)
-        slots[i] = Slot.take(i, 1)
-      else actuals[i] = Actual(expr, types.Conversion.identity()) end
-      supplied = i
-      if demand > 1 then
-        const fixed? = fixed_results(args[i], expr)
-        if fixed then
-          for j = 2, #fixed do
-            const index = i + j - 1
-            if index > #inputs then break end
-            if not fixed[j]:same(inputs[index]) then
-              self.state:problem(expr.span, "ProjectionAdjustment", "additional result requires an unsupported scalar conversion")
-            end
-            slots[index] = Slot.take(i, j)
-            supplied = index
-          end
-        end
-      end
-    else supplied = i end
+  const fixed, n, supplied = #sig.inputs, #values.expressions, #values.types
+  local rest: {Slot}?
+  if sig.vararg then rest = {} end
+  for i = 1, supplied do
+    const target? = sig.inputs[i] or sig.vararg
+    if not target then break end
+    const where = "argument " .. i .. suffix
+    if values.expansion and i >= n then self.state:adjust_slot(values, i, target, where, true)
+    else
+      const item = values.expressions[i]
+      actuals[i] = self.state:actual(item, target, item.span, where, true)
+    end
+    const ref = i > n and Slot.take(n, i - n + 1) or Slot.take(i, 1)
+    if i <= fixed then slots[i] = ref else rest[i - fixed] = ref end
   end
-  for i = supplied + 1, #inputs do
-    const plan? = self.state:adjustment(opener, nil_type, inputs[i], "argument " .. i .. suffix)
+  for i = supplied + 1, fixed do
+    const plan? = self.state:adjustment(opener, nil_type, sig.inputs[i], "argument " .. i .. suffix)
     if plan then slots[i] = Slot.omitted(plan) end
   end
+  if not values:finish(self.state, sig.vararg, name) then return nil end
+  for i = 1, n do
+    if not actuals[i] then actuals[i] = Actual(values.expressions[i], types.Conversion.identity()) end
+  end
+  if sig.vararg then
+    if #rest > 200 then self.state:problem(opener, "VarargLimit", "too many variadic arguments (maximum 200)") end
+    local run: integer?
+    if values.expansion and values.expansion.dynamic then run = n end
+    const positions = rest
+    return Varargs(positions as const {Slot}, run)
+  end
+  return nil
+end
+
+local function inferred_signature(values: Values, demand: integer, expected: types.Type?,
+                                    list: ListDemand?): types.Signature
+  const results: {types.Type} = {}
+  for i = 1, demand do
+    local ty? = list and list:target(i)
+    if not ty and i == 1 then ty = expected end
+    results[i] = ty or value_type
+  end
+  local flex: types.Type?
+  if list and list:open() then flex = list.tail or value_type end
+  return types.Signature(values.types as const {types.Type}, values.expansion and values.expansion.dynamic,
+                         results as const {types.Type}, flex)
 end
 
 local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {syntax.Expr},
                           named: (const {syntax.NamedArgument})?, opener: source.Span?, demand: integer,
-                          expected: types.Type?): Expression?
+                          expected: types.Type?, list: ListDemand?): Expression?
   const base, outer_args? = strip_application(callee)
-  const target?, declaration?, direct?, receiver? = self:callee(base)
-  if target == nil then return nil end
+  local target?, declaration?, direct?, receiver?, dynamic? = self:callee(base)
   const start = opener or source.Span(span.file, callee.span.limit, callee.span.limit + 1)
+  local evaluated: Values?
+  if dynamic then
+    evaluated = self:values(args, 0, {}, false, nil, nil, true)
+    if not evaluated then return nil end
+    declaration = inferred_signature(evaluated, demand, expected, list)
+    target = Callee.indirect(dynamic, declaration)
+  end
+  if target == nil then return nil end
   if outer_args and not direct then
     self.state:problem(start, "NotGeneric", "explicit type arguments require a direct generic call")
     return nil
@@ -237,31 +260,35 @@ local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {s
       sig = application.applied
     end
   end
-  if sig.vararg or sig.flex then
-    self.state:problem(start, "UnsupportedTail", "open call signatures are not supported by the scalar checker")
-    return nil
-  end
   const actuals: {Actual}, slots: {Slot} = {}, {}
+  local varargs: Varargs?
   if named then
     if direct == nil then
       self.state:problem(start, "NamedTarget", "named arguments require a direct Titan module function, record function, method, or fixed-arity FFI function")
       return nil
     end
+    if sig.vararg then
+      self.state:problem(start, "NamedVariadic", "named arguments are not supported for variadic function '" ..
+                         direct:qualified_name() .. "'")
+      return nil
+    end
     self:named(direct, sig.inputs, named, start, actuals, slots, prepared)
   else
-    self:positional(sig.inputs, args, direct and direct:qualified_name() or callee.span:text(), start, actuals, slots, prepared)
-  end
-  if demand > 0 and #sig.results == 0 then
-    self.state:problem(start, "NoResults", "a function returning no values cannot be used as a value")
-    return nil
+    if not evaluated then evaluated = self:values(args, #sig.inputs, sig.inputs, false, sig.vararg, prepared) end
+    if not evaluated then return nil end
+    varargs = self:pass(evaluated, sig, direct and direct:qualified_name() or callee.span:text(), start, actuals, slots)
   end
   case target when indirect() then
+    const open = list ~= nil and list:open()
     for i = 1, #sig.results do
-      if i > demand then break end
+      if i > demand and not open then break end
       self.state:require_nominal(sig.results[i])
     end
+    if sig.flex and (open or demand > #sig.results) then self.state:require_nominal(sig.flex) end
   end
-  const results = ResultPlan(sig.results, sig.flex, Demand.finite(demand), demand)
-  const plan = CallPlan(target, receiver, actuals as const {Actual}, slots as const {Slot}, results, application)
-  return Expression(sig.results[1] or nil_type, span, ExpressionKind.call(plan))
+  const results? = self.state:result_plan(sig, demand, list, start)
+  if not results then return nil end
+  const plan = CallPlan(target, receiver, actuals as const {Actual}, slots as const {Slot}, results, application, varargs)
+  const visible = sig.results[1] or (sig.flex and sig.flex:optional()) or nil_type
+  return Expression(visible, span, ExpressionKind.call(plan))
 end

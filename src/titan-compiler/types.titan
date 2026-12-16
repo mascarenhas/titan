@@ -236,6 +236,23 @@ union Step
   floating()
 end
 
+--- One delivery from a producer, including the checker-selected adjustment.
+record Projection
+  const source_type: Type
+  const target_type: Type
+  const adjustment: Adjustment
+  -- Finite reads from a dynamic run: true pads with nil, false raises on
+  -- absence. A fixed result or an existing open-run element needs neither.
+  const nil_fill: boolean?
+end
+
+--- The first unconsumed element, one-based in the dynamic part after the
+-- static result prefix. Omitted finite values never increment its count.
+record OpenRun
+  const element: Projection
+  const first: integer
+end
+
 --- C indexing is zero-based. An uncounted raw view has no length to test,
 -- but ordinary Titan must still check it for a null base.
 union IndexBounds
@@ -260,6 +277,7 @@ end
 union Adjustment
   scalar(Conversion)
   from_foreign(target: Type)
+  borrow(target: cmodel.CType)
   view(target: Type)
   callable(CallableAdapter)
   wrapper(concrete: Type, interface_type: Type)

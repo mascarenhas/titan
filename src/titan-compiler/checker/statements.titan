@@ -4,37 +4,71 @@
 local record Values
   const expressions: {Expression}
   const types: {types.Type}
+  const expansion: Expansion?
+  projections: {types.Projection}?
 end
 
 local function Frame:values(expressions: const {syntax.Expr}, wanted: integer, expected: const? {types.Type},
-                            direct_local: boolean?): Values?
+                            direct_local: boolean?, tail: types.Type?, prepared: {Expression}?,
+                            infer: boolean?, iterator: boolean?): Values?
   const values: {Expression}, slots: {types.Type} = {}, {}
+  local expansion: Expansion?
   local valid = true
   for i = 1, #expressions do
-    const demand = i == #expressions and remaining(wanted, i) or 1
-    const item? = self:expression(expressions[i], demand, expected[i], direct_local)
-    if item then
-      values[i], slots[i] = item, item.ty
-      if demand > 1 then
-        const fixed? = fixed_results(expressions[i], item)
-        if fixed then
-          for j = 2, #fixed do slots[i + j - 1] = fixed[j] end
+    const written = expressions[i]
+    const last = i == #expressions
+    local demand = remaining(wanted, i)
+    local list: ListDemand?
+    if last then
+      list = ListDemand(expected, i, tail, infer == true, false, iterator)
+      if iterator == true and dots_syntax(written) and i > 1 then
+        const sig? = slots[1] and iterator_signature(slots[1])
+        if sig then
+          const n = #sig.inputs > 2 and 2 or #sig.inputs
+          demand = remaining(1 + n, i)
+          if demand < 1 then demand = 1 end
         end
+      end
+    elseif demand > 0 or tail or infer == true then demand = 1 end
+    local item? = prepared and prepared[i]
+    if not item then
+      if last and is_run(written) then item = self:spread(written)
+      else item = self:expression(written, demand, expected[i] or tail, direct_local, list) end
+    end
+    if item then
+      values[i] = item
+      if last and (call_syntax(written) or is_run(written)) then
+        expansion = finite_shape(item, dots_syntax(written), demand, list, slots)
+      end
+      if not expansion and (demand > 0 or tail or infer == true) then
+        local scalar = true
+        if last and call_syntax(written) then
+          case item.kind when call(plan) then scalar = #plan.results.fixed > 0 or plan.results.tail ~= nil end
+        end
+        if scalar then slots[i] = item.ty end
       end
     else valid = false end
   end
   if not valid then return nil end
-  return Values(values, slots)
+  return Values(values, slots, expansion)
 end
 
 local function State:adjust_slot(values: Values, index: integer, ty: types.Type, context: string,
                                  temporary_ok: boolean?)
   const items = values.expressions
-  if index <= #items then
+  if values.expansion and index >= #items then
+    const source_type = values.types[index]
+    if source_type:same(ty) then return end
+    const pos = index - #items + 1
+    const fill? = values.expansion.fills and values.expansion.fills[pos]
+    const step? = self:project(source_type, ty, items[#items].span, context, temporary_ok, fill)
+    if step then
+      if not values.projections then values.projections = {} end
+      values.projections[pos] = step
+    end
+  else
     const adjusted? = self:adjust(items[index], ty, context, temporary_ok)
     if adjusted then items[index] = adjusted end
-  elseif not values.types[index]:same(ty) then
-    self:problem(items[#items].span, "ProjectionAdjustment", "additional result requires an unsupported scalar conversion")
   end
 end
 
@@ -71,10 +105,17 @@ local function Frame:bind(is_const: boolean, names: const {syntax.Binding},
         self.state:problem(binding.name.span, "RawInitializer", "a local declaration inside a foreign function requires an initializer")
       end
       if not empty then self.state:adjust_slot(values, i, ty, "declaration of local variable " .. binding.name.text, true) end
-      bindings[i] = self:declare(binding.name, ty, is_const, false, empty and not ty:accepts_nil(), nil,
-                                 anchor(values.expressions[i]))
+      local owner? = anchor(values.expressions[i])
+      if values.projections and i >= #values.expressions then
+        const projection? = values.projections[i - #values.expressions + 1]
+        if projection and borrow_target(ty) and borrowed_projection(projection.adjustment) then
+          owner = Binding("", projection.source_type:required(), true, StorageClass.stable(), binding.name.span)
+        end
+      end
+      bindings[i] = self:declare(binding.name, ty, is_const, false, empty and not ty:accepts_nil(), nil, owner)
     end
   end
+  if not values:finish(self.state, nil, nil) then return nil end
   return StatementKind.bind(bindings as const {Binding}, values.expressions as const {Expression})
 end
 
@@ -88,6 +129,7 @@ local function Frame:assign(targets: const {syntax.Expr}, expressions: const {sy
   const values? = self:values(expressions, #targets, expected)
   if not valid or values == nil or not self.state:enough(values, #targets, expressions) then return nil end
   for i = 1, #targets do self.state:adjust_slot(values, i, expected[i], "assignment") end
+  if not values:finish(self.state, nil, nil) then return nil end
   for i = 1, #places do
     case places[i] when binding(binding) then self.pending[binding] = nil end
   end
@@ -97,7 +139,7 @@ end
 local function Frame:return_values(span: source.Span, expressions: const {syntax.Expr}): StatementKind?
   if self.in_cleanup then self.state:problem(span, "CleanupReturn", "cannot 'return' from inside a finally block") end
   const wanted = #self.results
-  const values? = self:values(expressions, wanted, self.results)
+  const values? = self:values(expressions, wanted, self.results, false, self.flex)
   self.dead = true
   if values == nil then return nil end
   const n = #values.types
@@ -111,7 +153,11 @@ local function Frame:return_values(span: source.Span, expressions: const {syntax
     end
   else
     for i = 1, wanted do self.state:adjust_slot(values, i, self.results[i], "return") end
+    if self.flex then
+      for i = wanted + 1, n do self.state:adjust_slot(values, i, self.flex, "flexible return") end
+    end
   end
+  if not values:finish(self.state, self.flex, nil) then return nil end
   return StatementKind.return_values(values.expressions as const {Expression})
 end
 

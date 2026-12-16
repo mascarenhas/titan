@@ -203,12 +203,27 @@ local function Frame:access(expr: syntax.Expr, write: boolean): Access?
   end
 end
 
-local function Frame:expression(expr: syntax.Expr, demand: integer, expected: types.Type?, direct_local: boolean?): Expression?
+local function Frame:expression(expr: syntax.Expr, demand: integer, expected: types.Type?, direct_local: boolean?,
+                                list: ListDemand?): Expression?
   const span = expr.span
   case expr.kind
   when literal(item) then
     if self.raw then return self:raw_literal(span, item) end
     return literal(span, item)
+  when dots_count() then
+    if not self:run_element(span) then return nil end
+    return Expression(integer_type, span, ExpressionKind.dots_count())
+  when dots() then self:illegal_marker(expr); return nil
+  when spread() then self:illegal_marker(expr); return nil
+  when subset() then
+    if is_run(expr) then self:illegal_marker(expr)
+    else self.state:problem(span, "SubsetPosition", "a subset index can only be used in a spread expression") end
+    return nil
+  when index(base, key) then
+    if dots_syntax(base) then return self:run_index(span, key) end
+    const place? = self:index(base, key, false)
+    if not place then return nil end
+    return Expression(place.ty, span, ExpressionKind.read(place.place))
   when lambda(parameters, vararg, results, body) then
     const closure? = self:closure(span, parameters, vararg, results, body, expected, false)
     if not closure then return nil end
@@ -230,8 +245,18 @@ local function Frame:expression(expr: syntax.Expr, demand: integer, expected: ty
     return self.state:unary(span, op, input, token)
   when binary(left, op, right, token) then return self:binary(span, left, op, right, token, expected)
   when group(inner) then
-    const result? = self:expression(inner, 1, expected)
-    if result then return Expression(result.ty, span, result.kind, result.operator_span) end
+    if is_run(inner) then return self:single_marker(inner, span) end
+    local grouped: ListDemand?
+    if call_syntax(inner) then grouped = ListDemand({}, 1, nil, false, true) end
+    const result? = self:expression(inner, 1, expected, false, grouped)
+    if result then
+      case result.kind when call(plan) then
+        if #plan.results.fixed == 0 and not plan.results.tail then
+          return Expression(nil_type, span, ExpressionKind.nil_after(result))
+        end
+      end
+      return Expression(result.ty, span, result.kind, result.operator_span)
+    end
     return nil
   when method_ref(receiver, name) then
     const base?, method? = self:method(receiver, name)
@@ -244,8 +269,8 @@ local function Frame:expression(expr: syntax.Expr, demand: integer, expected: ty
   when call(callee, args) then
     const payload?, operation? = allocation_callee(callee)
     if payload then return self:allocate_c(span, payload, operation, args, expected, direct_local == true) end
-    return self:call(span, callee, args, nil, nil, demand, expected)
-  when named_call(callee, args, opener) then return self:call(span, callee, {}, args, opener, demand, expected)
+    return self:call(span, callee, args, nil, nil, demand, expected, list)
+  when named_call(callee, args, opener) then return self:call(span, callee, {}, args, opener, demand, expected, list)
   else
     const entry? = self:raw_designator(expr, false)
     if entry then

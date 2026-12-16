@@ -356,15 +356,29 @@ local function Frame:select_arguments(use: Selection, args: const {syntax.Expr},
     const pattern? = index and (sig.inputs[index] or sig.vararg)
     const source_expr = named and named[i].expression or args[i]
     if pattern and use:open(pattern) and not needs_context(source_expr) then
-      const demand = not named and i == n and remaining(#sig.inputs, i) or 1
-      const producer? = self:expression(source_expr, demand)
-      if not producer then return false end
-      prepared[i] = producer
-      use:select(pattern, producer.ty)
-      if demand > 1 then
-        const fixed? = fixed_results(source_expr, producer)
-        if fixed then for j = 2, #fixed do use:select(sig.inputs[i + j - 1] or sig.vararg, fixed[j]) end end
+      const last = not named and i == n
+      const demand = last and remaining(#sig.inputs, i) or 1
+      local producer: Expression?
+      if last and is_run(source_expr) then
+        producer = self:spread(source_expr)
+        if not producer then return false end
+        case producer.kind when spread(_, element) then
+          for j = i, #sig.inputs do use:select(sig.inputs[j], element:optional()) end
+          use:select(sig.vararg, element)
+        end
+      else
+        local list: ListDemand?
+        if last and sig.vararg then list = ListDemand({}, 1, nil, true) end
+        producer = self:expression(source_expr, demand, nil, false, list)
+        if not producer then return false end
+        use:select(pattern, producer.ty)
+        if last then
+          const fixed? = fixed_results(source_expr, producer)
+          if fixed then for j = 2, #fixed do use:select(sig.inputs[i + j - 1] or sig.vararg, fixed[j]) end end
+          case producer.kind when call(plan) then use:select(sig.vararg, plan.results.tail) end
+        end
       end
+      prepared[i] = producer
     end
   end
   return true

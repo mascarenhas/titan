@@ -36,40 +36,48 @@ local function temporary_owner(input: Expression): boolean
   end
 end
 
-local function State:borrow(input: Expression, target: types.Type, explicit: boolean, temporary_ok: boolean,
-                             context: string): Expression?
-  const raw? = borrow_target(target)
-  if not raw then return nil end
-  const owner_type = input.ty:required()
-  -- An existing raw array view is not a new owner. Ordinary identity or
-  -- optional projection must not recursively decay that view into itself.
-  if owner_type:same(target:required()) then return nil end
-  const to = c_element(raw)
+local function borrowable(owner_type: types.Type, target: cmodel.CType, explicit: boolean): boolean
+  const to = c_element(target)
   case owner_type
   when string() then
     const _, immutable = cmodel.normalized(to)
-    if not character_buffer(to) or (not explicit and not immutable) then return nil end
+    return character_buffer(to) and (explicit or immutable)
   when owned(storage) then
     const item? = c_element(storage)
-    if not item or not compatible_pointee(item, to) then return nil end
+    return item ~= nil and compatible_pointee(item, to)
+  when foreign(storage) then
+    case cmodel.normalized(storage) when array(item) then return compatible_pointee(item, to) end
+  end
+  return false
+end
+
+local function State:borrow(input: Expression, target: types.Type, explicit: boolean, temporary_ok: boolean,
+                             context: string): Expression?
+  const raw? = borrow_target(target)
+  const owner_type = input.ty:required()
+  if not raw or owner_type:same(target:required()) or not borrowable(owner_type, raw, explicit) then return nil end
+  case owner_type
+  when owned() then
     if not temporary_ok and temporary_owner(input) then
       self:problem(input.span, "TemporaryOwner", "temporary owned C value of type '" .. input.ty:display() ..
                    "' cannot implicitly decay to borrowed pointer '" .. target:display() .. "' in " .. context ..
                    " because no variable or owner retains it; store it in an 'owned' field or local, or use a non-escaping argument")
       return nil
     end
-  when foreign(storage) then
-    case cmodel.normalized(storage)
-    when array(item) then if not compatible_pointee(item, to) then return nil end
-    else return nil
-    end
-  else return nil
   end
   const owner? = self:adjust(input, owner_type, "borrowed buffer")
   if not owner then return nil end
   const view = Expression(target:required(), input.span, ExpressionKind.borrow(owner, raw))
   if target == target:required() then return view end
   return Expression(target, input.span, ExpressionKind.convert(view, types.Conversion.wrap(target)))
+end
+
+local function borrowed_projection(step: types.Adjustment): boolean
+  case step
+  when borrow() then return true
+  when optional(_, _, inner) then return borrowed_projection(inner)
+  else return false
+  end
 end
 
 local function anchor(expr: Expression?): Binding?

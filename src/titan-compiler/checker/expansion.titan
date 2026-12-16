@@ -1,0 +1,253 @@
+-- A checked list owns one producer per written expression. Only the final
+-- producer may contain more than one value; every occurrence still executes
+-- exactly once, including discarded results and empty ranges.
+local record ListDemand
+  const expected: const? {types.Type}
+  const start: integer
+  const tail: types.Type?
+  const infer: boolean
+  const grouped: boolean?
+  const iterator: boolean?
+end
+
+local function ListDemand:open(): boolean return self.tail ~= nil or self.infer end
+
+local function ListDemand:target(i: integer): types.Type?
+  return self.expected[self.start + i - 1]
+end
+
+local function call_syntax(expr: syntax.Expr): boolean
+  case expr.kind
+  when call() then return true
+  when named_call() then return true
+  else return false
+  end
+end
+
+local function dots_syntax(expr: syntax.Expr): boolean
+  case expr.kind when dots() then return true else return false end
+end
+
+local function is_run(expr: syntax.Expr): boolean
+  case expr.kind
+  when dots() then return true
+  when subset(base) then return dots_syntax(base)
+  when spread() then return true
+  else return false
+  end
+end
+
+local function Frame:run_element(at: source.Span): types.Type?
+  if not self.vararg then
+    const message = self.hidden_vararg == true and "'...' is not visible inside an inner function" or
+                    "'...' can only be used inside a variadic function"
+    self.state:problem(at, "VarargScope", message)
+  end
+  return self.vararg
+end
+
+local function Frame:run_index(span: source.Span, key: syntax.Expr): Expression?
+  const ty? = self:run_element(span)
+  const expr? = self:expression(key, 1, integer_type)
+  if not ty or not expr then return nil end
+  const index? = self.state:adjust(expr, integer_type, "variadic index")
+  if not index then return nil end
+  return Expression(ty, span, ExpressionKind.dots_index(index))
+end
+
+local function Frame:range_bound(bound: syntax.Expr?): Expression?
+  if not bound then return nil end
+  const expr? = self:expression(bound, 1, integer_type)
+  if not expr then return nil end
+  return self.state:adjust(expr, integer_type, "spread bound")
+end
+
+local function Frame:spread_source(expr: syntax.Expr): (SpreadSource?, types.Type?)
+  if dots_syntax(expr) then return SpreadSource.dots(), self:run_element(expr.span) end
+  const item? = self:expression(expr, 1)
+  if not item then return nil, nil end
+  const base? = self.state:adjust(item, item.ty:required(), "spread subject")
+  if not base then return nil, nil end
+  case base.ty
+  when array(_, element) then return SpreadSource.array(base), element
+  when map(key, element) then if key:same(integer_type) then return SpreadSource.map(base), element end
+  end
+  self.state:problem(expr.span, "SpreadSubject", "spread subject must be an Array or integer-keyed Map, but found '" ..
+                     base.ty:display() .. "'")
+  return nil, nil
+end
+
+local function Frame:spread(expr: syntax.Expr): Expression?
+  local subject = expr
+  case expr.kind
+  when spread(input) then
+    if dots_syntax(input) then
+      self.state:problem(expr.span, "SpreadSubject", "a collection spread cannot use bare '...' as its subject; use the vararg tail directly")
+      return nil
+    end
+    subject = input
+  end
+  local lower: syntax.Expr?, upper: syntax.Expr?
+  case subject.kind when subset(base, first, last) then subject, lower, upper = base, first, last end
+  const origin?, ty? = self:spread_source(subject)
+  const first?, last? = self:range_bound(lower), self:range_bound(upper)
+  if not origin or not ty or (lower and not first) or (upper and not last) then return nil end
+  if not guardable(ty) then
+    self.state:problem(expr.span, "SpreadElement", "cannot check spread element of type '" .. ty:display() .. "'")
+    return nil
+  end
+  return Expression(nil_type, expr.span, ExpressionKind.spread(origin, ty, first, last))
+end
+
+local function Frame:illegal_marker(expr: syntax.Expr)
+  if dots_syntax(expr) and not self:run_element(expr.span) then return end
+  const label = dots_syntax(expr) and "'...'" or "a spread"
+  self.state:problem(expr.span, "ExpansionPosition", label .. " can only be used as the last item of an argument list, a return, " ..
+                     "an assignment, a generic for iterator tuple, or a positional array/integer-keyed map constructor")
+end
+
+local function State:tail_type(ty: types.Type?, span: source.Span, output: boolean): types.Type?
+  if not ty then return nil end
+  const role = output and "a flexible return" or "a variadic parameter"
+  case ty
+  when nil_type() then self:problem(span, "InvalidTail", role .. " cannot have type nil"); return nil
+  when option(item) then
+    if not guardable(item) then
+      self:problem(span, "InvalidTail", role .. " cannot use type " .. ty:display() ..
+                   " because it has no supported variadic-value representation")
+      return nil
+    end
+  when foreign(raw) then
+    case cmodel.normalized(raw)
+    when pointer() then self:problem(span, "InvalidTail", role .. " cannot have a foreign pointer type")
+    else self:problem(span, "InvalidTail", role .. " cannot use type " .. ty:display() ..
+                      " because it has no supported variadic-value representation")
+    end
+    return nil
+  end
+  return ty
+end
+
+local function State:result_plan(sig: types.Signature, demand: integer, list: ListDemand?, at: source.Span): ResultPlan?
+  if sig.flex and demand - #sig.results > 200 then
+    self:problem(at, "ResultLimit", "finite flexible-result demand is " .. (demand - #sig.results) .. " value(s), maximum is 200")
+    return nil
+  end
+  if list and list:open() then
+    if sig.flex then return ResultPlan(sig.results, sig.flex, Demand.open(demand), -1) end
+    demand = #sig.results
+  end
+  if demand > 0 and #sig.results == 0 and not sig.flex then
+    if list and list.grouped == true then demand = 0
+    else
+      self:problem(at, "NoResults", "a function returning no values cannot be used as a value")
+      return nil
+    end
+  end
+  return ResultPlan(sig.results, sig.flex, Demand.finite(demand), demand)
+end
+
+-- Projections are indexed relative to the terminal producer. Any remaining
+-- dynamic portion starts *after* the flexible elements already consumed.
+local record Expansion
+  const fixed: integer
+  const dynamic: types.Type?
+  const first: integer
+  const bare: boolean
+  const fills: {boolean}?
+end
+
+local function finite_shape(input: Expression, marker: boolean, demand: integer,
+                            list: ListDemand, slots: {types.Type}): Expansion?
+  const i = list.start
+  case input.kind
+  when spread(_, ty) then
+    const fills: {boolean} = {}
+    for k = 1, demand do
+      const target? = list:target(k)
+      const fill = not marker or list.grouped == true or (list.iterator == true and i + k - 1 <= 3) or
+                   (target ~= nil and conversion(nil_type, target) ~= nil)
+      fills[k] = fill
+      slots[i + k - 1] = fill and ty:optional() or ty
+    end
+    return Expansion(demand, list:open() and ty, demand + 1, marker, fills)
+  when call(plan) then
+    const result = plan.results
+    local count = #result.fixed
+    if not list:open() and count > demand then count = demand end
+    for j = 1, count do slots[i + j - 1] = result.fixed[j] end
+    if result.tail then
+      local fills: {boolean}?
+      if demand > count then
+        fills = {}
+        for j = count + 1, demand do slots[i + j - 1], fills[j] = result.tail:optional(), true end
+      end
+      const used = demand > count and demand - count or 0
+      if list:open() or used > 0 then return Expansion(count + used, list:open() and result.tail, used + 1, false, fills) end
+    end
+    if count > 1 then return Expansion(count, nil, 1, false) end
+  end
+  return nil
+end
+
+local function State:project(from: types.Type, to: types.Type, at: source.Span, context: string,
+                             argument: boolean?, nil_fill: boolean?): types.Projection?
+  const raw? = borrow_target(to)
+  if argument == true and raw and borrowable(from:required(), raw, false) then
+    local plan = types.Adjustment.borrow(raw)
+    if from ~= from:required() then plan = types.Adjustment.optional(types.Absence.require_present(), false, plan) end
+    return types.Projection(from, to, plan, nil_fill)
+  end
+  const step? = self:match(at, from, to, context)
+  if not step then return nil end
+  return types.Projection(from, to, step, nil_fill)
+end
+
+local function identity_projection(ty: types.Type, nil_fill: boolean?): types.Projection
+  return types.Projection(ty, ty, types.Adjustment.scalar(types.Conversion.identity()), nil_fill)
+end
+
+local function Values:finish(state: State, target: types.Type?, forwarding: string?, container: boolean?): boolean
+  const expansion? = self.expansion
+  if not expansion then return true end
+  const i = #self.expressions
+  const input = self.expressions[i]
+  local run: types.OpenRun?
+  if expansion.dynamic then
+    const source_type = expansion.dynamic
+    const sink = target or source_type
+    if forwarding and expansion.bare and not consistent(source_type, sink) and not widening(source_type, sink) then
+      state:problem(input.span, "VarargForward", "'...' element type " .. source_type:display() ..
+                    " is not compatible with the '...' element type " .. sink:display() .. " of function '" .. forwarding .. "'")
+      return false
+    end
+    const step? = state:project(source_type, sink, input.span, "open tail element")
+    if not step then return false end
+    run = types.OpenRun(step, expansion.first)
+  end
+  if not run and not self.projections and container ~= true then
+    case input.kind when call() then return true end
+  end
+  const slots = self.projections or {}
+  for j = 1, expansion.fixed do
+    if not slots[j] then
+      const fill? = expansion.fills and expansion.fills[j]
+      slots[j] = identity_projection(self.types[i + j - 1], fill)
+    end
+  end
+  const first? = slots[1]
+  self.expressions[i] = Expression(first and first.target_type or nil_type, input.span,
+                                  ExpressionKind.expand(input, slots as const {types.Projection}, run))
+  return true
+end
+
+local function Frame:single_marker(expr: syntax.Expr, span: source.Span): Expression?
+  const item? = self:spread(expr)
+  if not item then return nil end
+  const slots: {types.Type} = {}
+  const shape = finite_shape(item, dots_syntax(expr), 1, ListDemand({}, 1, nil, false, true), slots)
+  const values = Values({item}, slots, shape)
+  values:finish(self.state, nil, nil)
+  const adjusted = values.expressions[1]
+  return Expression(adjusted.ty, span, adjusted.kind)
+end

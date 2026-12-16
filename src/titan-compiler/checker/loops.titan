@@ -150,8 +150,8 @@ end
 
 local function Frame:iterate(span: source.Span, written: const {syntax.Binding}, expressions: const {syntax.Expr},
                               body: syntax.Block): StatementKind?
-  const tuple? = self:values(expressions, 4, {})
-  if not tuple then return nil end
+  const tuple? = self:values(expressions, 4, {}, false, nil, nil, false, true)
+  if not tuple or not tuple:finish(self.state, nil, nil) then return nil end
   const slots: {types.Type} = {}
   for i = 1, 4 do slots[i] = tuple.types[i] or nil_type end
   const annotations: {types.Type} = {}

@@ -68,34 +68,74 @@ local function State:c_address(expr: Expression, target: cmodel.CType): Expressi
   return nil
 end
 
-local function Frame:c_argument(arg: syntax.Expr, ty: cmodel.CType, context: string): Actual?
-  const to = types.Type.foreign(unqualified(ty))
-  const expr? = self:expression(arg, 1, to)
-  if not expr then return nil end
-  const address? = self.state:c_address(expr, ty)
+local function State:c_actual(expr: Expression, ty: cmodel.CType, context: string): Actual?
+  const address? = self:c_address(expr, ty)
   if address then return Actual(address, types.Conversion.identity()) end
-  const borrowed? = self.state:borrow(expr, to, false, true, context)
-  if borrowed then return Actual(borrowed, types.Conversion.identity()) end
-  const plan? = self.state:adjustment(arg.span, expr.ty, to, context)
-  if plan then return Actual(expr, plan) end
+  return self:actual(expr, types.Type.foreign(unqualified(ty)), expr.span, context, true)
+end
+
+local function Frame:c_argument(arg: syntax.Expr, ty: cmodel.CType, context: string): Actual?
+  const expr? = self:expression(arg, 1, types.Type.foreign(unqualified(ty)))
+  if not expr then return nil end
+  return self.state:c_actual(expr, ty, context)
+end
+
+-- Preserve pre-promotion type evidence. Clang performs default promotions
+-- for the destination, never the compiler host.
+local function State:variadic_type(ty: types.Type, span: source.Span): cmodel.CType?
+  case ty
+  when foreign(raw) then return raw
+  when integer() then return self:c_builtin("lua_Integer", span)
+  when float() then return cmodel.CType.floating(cmodel.FloatKind.f64())
+  when boolean() then return cmodel.CType.c_bool()
+  else self:problem(span, "InvalidVararg", "invalid C variadic argument of type " .. ty:display())
+  end
   return nil
 end
 
--- Clang performs the platform default argument promotions. The adapter needs
--- the pre-promotion C type, including the exact typedef/rank of a C actual.
-local function Frame:variadic_actual(arg: syntax.Expr): (Actual?, cmodel.CType?)
-  const expr? = self:expression(arg, 1)
-  if not expr then return nil, nil end
-  local target: cmodel.CType?
-  case expr.ty
-  when foreign(ty) then return Actual(expr, types.Conversion.identity()), ty
-  when integer() then target = self.state:c_builtin("lua_Integer", arg.span)
-  when float() then target = cmodel.CType.floating(cmodel.FloatKind.f64())
-  when boolean() then target = cmodel.CType.c_bool()
-  else self.state:problem(arg.span, "InvalidVararg", "invalid C variadic argument of type " .. expr.ty:display())
+-- A final producer may fill many finite C slots, but an open Titan run
+-- cannot be promoted according to a variadic C prototype.
+local function Frame:c_positional(proto: cmodel.Prototype, name: string, args: const {syntax.Expr},
+                                  opener: source.Span, actuals: {Actual}, slots: {Slot}): (const {cmodel.CType})?
+  const inputs: {types.Type} = {}
+  const fixed, n = #proto.inputs, #args
+  for i = 1, fixed do inputs[i] = types.Type.foreign(unqualified(proto.inputs[i])) end
+  const given? = self:values(args, fixed, inputs, false, nil, nil, proto.variadic)
+  if not given then return nil end
+  if proto.variadic and given.expansion and given.expansion.dynamic then
+    self.state:problem(args[n].span, "OpenCVararg", "cannot pass a runtime-open Titan result sequence to a foreign (C) variadic function")
+    return nil
   end
-  if not target then return nil, nil end
-  return Actual(expr, types.Conversion.foreign(target)), target
+  const surplus = not proto.variadic and n > fixed and not (n == fixed + 1 and is_run(args[n]))
+  if #given.types < fixed or surplus then
+    const supplied = surplus and n or #given.types
+    self.state:problem(opener, "CArity", "function '" .. name .. "' called with " .. supplied .. " arguments but expects " ..
+                       fixed .. ".\n" .. types.Type.foreign(c_pointer_type(proto)):display())
+    return nil
+  end
+  const extras: {cmodel.CType} = {}
+  for i = 1, #given.types do
+    const producer = i > n and n or i
+    const expr = given.expressions[producer]
+    const context = "argument " .. i .. " of call to function '" .. name .. "'"
+    local ty? = proto.inputs[i]
+    if not ty then
+      ty = self.state:variadic_type(given.types[i], expr.span)
+      if not ty then return nil end
+      extras[i - fixed] = ty
+    end
+    if given.expansion and i >= n then
+      self.state:adjust_slot(given, i, types.Type.foreign(unqualified(ty)), context, true)
+    else
+      const actual? = self.state:c_actual(expr, ty, context)
+      if not actual then return nil end
+      actuals[i] = actual
+    end
+    slots[i] = Slot.take(producer, i - producer + 1)
+  end
+  if not given:finish(self.state, nil, nil) then return nil end
+  if given.expansion then actuals[n] = Actual(given.expressions[n], types.Conversion.identity()) end
+  return extras as const {cmodel.CType}
 end
 
 local function Frame:c_named(proto: cmodel.Prototype, name: string, args: const {syntax.NamedArgument},
@@ -137,7 +177,6 @@ local function Frame:c_call(span: source.Span, callee: Callee, proto: cmodel.Pro
                             args: const {syntax.Expr}, named: (const {syntax.NamedArgument})?,
                             opener: source.Span, demand: integer): Expression?
   const actuals: {Actual}, slots: {Slot} = {}, {}
-  const count = #proto.inputs
   if named then
     case callee
     when foreign(_, pointer) then
@@ -148,27 +187,14 @@ local function Frame:c_call(span: source.Span, callee: Callee, proto: cmodel.Pro
     end
     self:c_named(proto, name, named, opener, actuals, slots)
   else
-    if #args < count or (not proto.variadic and #args ~= count) then
-      self.state:problem(opener, "CArity", "function '" .. name .. "' called with " .. #args .. " arguments but expects " ..
-                         (proto.variadic and "at least " or "") .. count .. ".\n" .. types.Type.foreign(c_pointer_type(proto)):display())
-      return nil
-    end
-    for i = 1, count do
-      const actual? = self:c_argument(args[i], proto.inputs[i], "argument " .. i .. " of call to function '" .. name .. "'")
-      if actual then actuals[i], slots[i] = actual, Slot.take(i, 1) end
-    end
-    if #args > count then
-      const extras: {cmodel.CType} = {}
-      for i = count + 1, #args do
-        const actual?, ty? = self:variadic_actual(args[i])
-        if not actual or not ty then return nil end
-        actuals[i], slots[i], extras[i - count] = actual, Slot.take(i, 1), ty
-      end
+    const extras? = self:c_positional(proto, name, args, opener, actuals, slots)
+    if not extras then return nil end
+    if #extras > 0 then
       case callee
       when foreign(adapter, pointer) then
         case adapter
         when forward(symbol, origin) then
-          callee = Callee.foreign(cmodel.Adapter.forward(symbol, origin, proto, extras as const {cmodel.CType}), pointer)
+          callee = Callee.foreign(cmodel.Adapter.forward(symbol, origin, proto, extras), pointer)
         end
       end
     end

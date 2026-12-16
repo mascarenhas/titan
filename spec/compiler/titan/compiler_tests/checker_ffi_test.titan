@@ -507,6 +507,52 @@ end]]), {}))
 end
 
 function test_variadic_and_layout_closure(_: test.Context)
+  const prefix = 'foreign import "invoke.h"\n'
+  const fixed = checked(inspect(parse("app", prefix .. [[function use(xs:{integer}):integer
+  return ffi.echo_char(...xs) as integer
+end
+function pass(...:integer):integer return ffi.echo_char(...) as integer end
+function text(xs:{string}) ffi.take_bytes(...xs) end]]), {}))
+  for i = 1, 2 do
+    const plan = call(returned(fixed.functions[i].body))
+    test.assert(#plan.actuals == 1 and #plan.slots == 1 and not plan.varargs)
+    case plan.actuals[1].expr.kind
+    when expand(_, slots, tail) then
+      test.assert(#slots == 1 and not tail and slots[1].target_type:display() == "foreign char")
+      test.assert(slots[1].source_type:display() == (i == 1 and "integer?" or "integer"))
+    else raise "a spread carrier cannot be passed as a C formal" end
+  end
+  case fixed.functions[3].body.statements[1].kind
+  when evaluate(expr) then
+    const args = call(expr)
+    test.assert(#args.slots == 3 and #args.actuals == 1)
+    case args.actuals[1].expr.kind
+    when expand(_, slots, tail) then
+      test.assert(not tail and #slots == 3)
+      for i = 1, #slots do
+        case slots[i].adjustment
+        when optional(_, _, step) then
+          case step when borrow() then else raise "C projection lost its original string root" end
+        else raise "unchecked optional C projection" end
+      end
+    else raise "not a spread" end
+  else raise "missing C projection consumer" end
+  const bad = parse("app", [[foreign import "adapter.h"
+function send(...:integer) ffi.promoted(1,...) end]], true)
+  rejection(inspect(bad, {}), "OpenCVararg")
+  const captured = parse("app", [[foreign import "adapter.h"
+function fail()
+  local n:foreign int=0
+  ffi.write_then_jump(n,n)
+  local f=function():integer return n as integer end
+end]], true)
+  rejection(inspect(captured, {}), "CapturedAddress")
+  const aggregate = parse("app", [[foreign import "adapter.h"
+function fail()
+  local p=foreign Pair{x=1}
+  local f=function():integer return p.x as integer end
+end]], true)
+  rejection(inspect(aggregate, {}), "CaptureAggregate")
   const module = program([[function f(): integer
   local p = foreign Packed { tag=9, count=52 }
   local fp = ffi.callback_address()

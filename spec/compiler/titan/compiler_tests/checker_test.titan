@@ -240,6 +240,161 @@ function empty() local f=function(n: integer) return n end end]])
   reject(text:drain(), "CaptureLimit")
 end
 
+local function expansion(expr: checker.Expression): (checker.Expression, const {types.Projection}, types.OpenRun?)
+  case expr.kind
+  when expand(input, slots, tail) then return input, slots, tail
+  else raise "expected a single stabilized tail producer: " .. expr.span:text() end
+end
+
+function test_typed_variadic_input(_: test.Context)
+  const module = program([[function sum(x:integer,...:integer):integer return x+#... end
+function pass(...:integer):integer return sum(...) end
+function one(...:integer):integer? return (...) end
+function strict(...:integer):integer return ...[2] end
+function three():integer return sum(1,2,3) end
+function collect(...:integer):{float} return {1,...[2,4]} end
+function bind(...:integer):(integer,integer?)
+  local x:integer,y:integer?=...
+  return x,y
+end]])
+  const sum = module.functions[1]
+  test.assert(sum.symbol.declared.vararg:same(types.Type.integer()) and #sum.parameters == 1)
+  case returned(sum.body).kind
+  when add(_, n) then case n.kind when dots_count() then else raise "wrong count source" end
+  else raise "missing count" end
+  const pass = call(returned(module.functions[2].body))
+  test.assert(#pass.slots == 1 and pass.varargs.open_actual == 1 and #pass.varargs.fixed == 0)
+  const input, prefix, run? = expansion(pass.actuals[1].expr)
+  test.assert(#prefix == 1 and prefix[1].source_type:same(types.Type.integer()) and run.first == 2)
+  case input.kind
+  when spread(from) then case from when dots() then else raise "wrong forwarding source" end
+  else raise "no run marker" end
+  const _, scalar, single? = expansion(returned(module.functions[3].body))
+  test.assert(not single and #scalar == 1 and scalar[1].source_type:same(types.Type.integer():optional()))
+  case returned(module.functions[4].body).kind
+  when dots_index(key) then test.assert(key.span:text() == "2")
+  else raise "dense variadic index lost" end
+  const tail = call(returned(module.functions[5].body)).varargs
+  test.assert(#tail.fixed == 2 and tail.open_actual == nil)
+  case tail.fixed[2] when take(i,j) then test.assert(i == 3 and j == 1) else raise "missing tail argument" end
+  case returned(module.functions[6].body).kind
+  when array(items) then
+    const base, fixed, open? = expansion(items[2])
+    test.assert(#fixed == 0 and open.first == 1 and open.element.target_type:same(types.Type.float()))
+    case base.kind
+    when spread(_, _, a, b) then test.assert(a.span:text() == "2" and b.span:text() == "4")
+    else raise "lost ordered range" end
+  else raise "lost variadic Array" end
+  case module.functions[7].body.statements[1].kind
+  when bind(_, values) then
+    const _, finite, rest? = expansion(values[1])
+    test.assert(#values == 1 and #finite == 2 and not rest)
+    test.assert(finite[1].nil_fill == false and finite[2].nil_fill == true)
+    test.assert(finite[1].source_type:same(types.Type.integer()) and finite[2].source_type:same(types.Type.integer():optional()))
+  else raise "missing projections" end
+end
+
+function test_flexible_demand_and_dynamic_calls(_: test.Context)
+  const module = program([[function many():(integer,string,...:integer) return 1,"two",3,4 end
+function fill():(integer,string,integer?) return many() end
+function send():(integer,string,integer,...:float) return many() end
+function pair():(integer,integer) return 1,2 end
+function project():(float,float) return pair() end
+function collect():{float} return {pair()} end
+function map(xs:{integer}):{integer:float} return {0,...xs[2,]} end
+function dynamic(fn:value):(integer,string) return fn(7) end
+function ignore(fn:value) fn(9) end
+function grouped():integer return (many()) end
+function echo(fn:value, xs:{integer}):(...:string) return fn(true,...xs) end]])
+  const fixed = call(returned(module.functions[2].body))
+  test.assert(fixed.results.lua_request == 3 and #fixed.results.fixed == 2)
+  test.assert(fixed.results.tail:same(types.Type.integer()))
+  const producer, prefix, run? = expansion(returned(module.functions[3].body))
+  const plan = call(producer)
+  test.assert(#prefix == 3 and plan.results.lua_request == -1 and run.first == 2)
+  test.assert(prefix[2].nil_fill == nil and prefix[3].nil_fill == true and run.element.nil_fill == nil)
+  case plan.results.demand when open(n) then test.assert(n == 3) else raise "lost open demand" end
+  test.assert(run.element.source_type:same(types.Type.integer()) and run.element.target_type:same(types.Type.float()))
+  case prefix[3].adjustment when scalar(action) then
+    case action when present() then else raise "projected flexible slot lacks nil guard" end
+  else raise "wrong finite conversion" end
+  const pair, slots, tail? = expansion(returned(module.functions[5].body))
+  test.assert(not tail and call(pair).results.lua_request == 2 and #slots == 2)
+  for i = 1, 2 do
+    case slots[i].adjustment when scalar(step) then
+      case step when int_to_float() then else raise "lost numeric projection" end
+    else raise "unexpected result adjustment" end
+  end
+  case returned(module.functions[6].body).kind
+  when array(items) then
+    const last, projections, rest? = expansion(items[1])
+    test.assert(#items == 1 and #projections == 2 and not rest and call(last).results.lua_request == 2)
+  else raise "lost positional expansion" end
+  case returned(module.functions[7].body).kind
+  when map(fields) then
+    const last, projections, rest? = expansion(fields[2].item)
+    test.assert(#projections == 0 and rest.first == 1 and rest.element.target_type:same(types.Type.float()))
+    case last.kind when spread(origin, _, first, limit) then
+      test.assert(first.span:text() == "2" and not limit)
+      case origin when array(base) then test.assert(base.span:text() == "xs") else raise "lost Array spread" end
+    else raise "expected spread" end
+  else raise "lost integer Map expansion" end
+  case call(returned(module.functions[8].body)).callee
+  when indirect(fn, sig) then
+    test.assert(fn.ty:same(types.Type.value()) and #sig.inputs == 1 and sig.inputs[1]:same(types.Type.integer()))
+    test.assert(sig.results[1]:same(types.Type.integer()) and sig.results[2]:same(types.Type.string()))
+  else raise "lost contextual call" end
+  case module.functions[9].body.statements[1].kind when evaluate(expr) then
+    test.assert(call(expr).results.lua_request == 0 and #call(expr).results.fixed == 0)
+  else raise "missing discard" end
+  test.assert(call(returned(module.functions[10].body)).results.lua_request == 1)
+  const dynamic, _, result_tail? = expansion(returned(module.functions[11].body))
+  test.assert(result_tail.element.target_type:same(types.Type.string()))
+  const input = call(dynamic)
+  test.assert(input.varargs.open_actual == 2)
+  case input.callee when indirect(_, sig) then
+    test.assert(#sig.inputs == 1 and sig.vararg:same(types.Type.integer()) and sig.flex:same(types.Type.string()))
+  else raise "missing contextual tail" end
+end
+
+function test_tail_context_and_diagnostics(_: test.Context)
+  const flow = program([[function select<|T|>(...:T):T return ...[1] end
+function from(xs:{string}):string return select(...xs) end
+function apply(f:function(...:integer):(...:integer)) end
+function run() apply(function(...) return ... end) end
+function iterator(m:{integer:string}):(string?,string?) return ...m[1,2] end]])
+  const use = call(returned(flow.functions[2].body))
+  test.assert(use.application.function_args[1]:same(types.Type.string()) and use.varargs.open_actual == 1)
+  case flow.functions[4].body.statements[1].kind
+  when evaluate(expr) then
+    const fn = as_closure(call(expr).actuals[1].expr)
+    test.assert(fn.signature.vararg:same(types.Type.integer()) and fn.signature.flex:same(types.Type.integer()))
+  else raise "missing variadic lambda" end
+  const carrier, parts, tail? = expansion(returned(flow.functions[5].body))
+  test.assert(not tail and #parts == 2 and parts[1].source_type:same(types.Type.string():optional()))
+  case carrier.kind when spread(origin) then
+    case origin when map(m) then test.assert(m.span:text() == "m") else raise "not a Map source" end
+  else raise "missing range projection" end
+  const discard = program("function effect() end function f():nil return (effect()) end")
+  case returned(discard.functions[2].body).kind
+  when nil_after(input) then test.assert(call(input).results.lua_request == 0)
+  else raise "grouped no-result call needs an effect followed by nil" end
+  const opt = program("function read(...:integer?):(integer,integer?) return ... end")
+  const _, projections = expansion(returned(opt.functions[1].body))
+  test.assert(projections[1].nil_fill == false and projections[2].nil_fill == true)
+  reject("function f() local x=#... end", "VarargScope")
+  reject("function f(...:integer) local g=function():integer return #... end end", "VarargScope")
+  reject("function f(...:nil) end", "InvalidTail")
+  reject("function f():(...:nil) end", "InvalidTail")
+  reject("function f(...:integer) local x=1 + ... end", "ExpansionPosition")
+  reject("function f(...:integer) local x={...,1} end", "ExpansionPosition")
+  reject("function f(x:{string:integer}) local y=...x end", "SpreadSubject")
+  reject("function f(x:{integer}) local y=x[1,3] end", "SubsetPosition")
+  reject("function f(...:integer) end function g(...:string) f(...) end", "VarargForward")
+  reject("function f(...:float) end function g(...:integer) f(...) end", "VarargForward")
+  reject("function f(...:integer) end function g() f{} end", "NamedVariadic")
+end
+
 function test_array_parameter_and_result(_: test.Context)
   const entry = program("function main(args: {string}): integer return 0 end")
   const main = entry.functions[1]
