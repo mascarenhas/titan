@@ -7,7 +7,7 @@ export async function run(context) {
     await image.initialize();
     context.assert(image.trace.state === 'ready', 'required trace did not load');
     const result = await image.run(['one', '', '\0three']);
-    context.assert(result.kind === 'returned' && result.status === 63, 'wrong program result');
+    context.assert(result.kind === 'returned' && result.status === Number(context.args[0]), 'wrong launcher result');
   } finally { await image.dispose(); }
 
   const {createTrace} = await import('./titan-wasm-factory.mjs');
@@ -23,7 +23,7 @@ export async function run(context) {
   });
   context.assert(entry !== undefined, 'missing a real fixture.adjust source line');
   const row = trace.lookup(entry, 0, 1);
-  context.assert([3, 4, 6].includes(row.line), 'misattributed fixture.adjust instruction');
+  context.assert(context.args.slice(1).includes(String(row.line)), 'misattributed fixture.adjust instruction');
   words.set([entry, 0, 1]);
   context.assert(trace.symbolize(0, 32, 8, 64, 10, 16) === 1 && words[4] === row.line,
     'bounded C-symbolizer handoff lost the line');

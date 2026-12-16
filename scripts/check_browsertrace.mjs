@@ -3,7 +3,7 @@
 // scripts/check_llvm_emission.mjs. Never rebuild or modify that input tree.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {copyFileSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
+import {copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {gunzipSync} from 'node:zlib';
@@ -98,7 +98,7 @@ function check(data, file, identity, mapped) {
   return `${data.wasm.length} B Wasm, ${data.text.length} B map, ${table.length} -> ${data.gzip.length} B gzip`;
 }
 
-function deploy(dir, identity, data) {
+function deploy(dir, identity, data, expected) {
   mkdirSync(dir, {recursive: true});
   for (const [suffix, bytes] of [['', data.wasm], ['.map', data.text], ['.trace.gz', data.gzip]]) {
     writeFileSync(join(dir, `app.wasm${suffix}`), bytes);
@@ -118,19 +118,31 @@ function deploy(dir, identity, data) {
   for (const engine of ['node', 'chromium']) {
     const flags = engine === 'chromium' && process.env.TITAN_CHROME ? ['--chrome', process.env.TITAN_CHROME] : [];
     run(process.execPath, ['titan-runtime/browser/titan-browser-run.mjs', '--engine', engine, ...flags,
-      '--grace', '0', '--root', dir, '--js-test', test]);
+      '--grace', '0', '--root', dir, '--js-test', test, '--', ...expected]);
   }
 }
 
 for (const profile of ['validation', 'production']) {
-  const file = join(source, `browser-${profile}`, 'program.wasm');
+  const dir = join(source, `browser-${profile}`);
+  const file = join(dir, 'program.wasm');
   const final = readFileSync(file);
-  const identities = final.toString('latin1').match(/[0-9a-f]{64}(?=\0)/g);
-  assert.equal(identities?.length, 1, 'expected one embedded image identity');
+  // The emission harness leaves the last linked program in this cell. A
+  // source-free client has a different launcher, input identity and result.
+  const client = existsSync(join(dir, 'consumer.o'));
+  assert.equal(existsSync(join(dir, 'consumer-launcher.o')), client, 'incomplete client fixture');
+  const launcher = readFileSync(join(dir, client ? 'consumer-launcher.o' : 'launcher.o'));
+  const identities = launcher.toString('latin1').match(/[0-9a-f]{64}(?=\0)/g);
+  assert.equal(identities?.length, 1, 'expected one launcher image identity');
   const [identity] = identities;
+  assert.ok(final.includes(`${identity}\0`), 'linked image does not match the selected launcher');
+  const code = execFileSync('llvm-objdump', ['--disassemble', '--line-numbers',
+    '--disassemble-symbols=fixture_ℳ_adjust_titan', join(dir, 'fixture.o')], {encoding: 'utf8'});
+  const lines = new Set(Array.from(code.matchAll(/fixture\.titan:(\d+)/g), match => match[1]));
+  assert.ok(lines.size > 0, 'fixture.adjust has no object source locations');
+  const expected = [client ? '14' : '63', ...lines];
   const data = await convert('build', identity, final);
   const summary = check(data, file, identity);
-  deploy(join(root, profile), identity, data);
+  deploy(join(root, profile), identity, data, expected);
   console.log(`${profile}: ${summary}; both compiler hosts, Lua oracle, Node and Chromium agree`);
   if (profile !== 'validation') continue;
   const linked = readFileSync(`${file}.in`);
@@ -148,6 +160,6 @@ for (const profile of ['validation', 'production']) {
     '-osu', 'app.wasm.map', '-o', output]);
   const mapped = await convert('mapped', identity, readFileSync(output), readFileSync(post));
   const mappedSummary = check(mapped, output, identity, post);
-  deploy(join(root, 'premapped'), identity, mapped);
+  deploy(join(root, 'premapped'), identity, mapped, expected);
   console.log(`pre-mapped Binaryen: ${mappedSummary}; actual -ism/-osm image passed both engines`);
 }
