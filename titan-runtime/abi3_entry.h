@@ -19,6 +19,7 @@ TITAN_RUNTIME_FUNC void titan_entry_catalog(lua_State *L, const TitanLinkedModul
 TITAN_RUNTIME_FUNC void titan_entry_skip_bootstrap(lua_State *L);
 
 #ifdef TITAN_TARGET_BROWSER
+TITAN_RUNTIME_FUNC void titan_browser_inherit_catalog(lua_State *L);
 TITAN_RUNTIME_FUNC int titan_entry_initialize(uint64_t id, const char *name, TitanEntryInstall install,
     int has_browser);
 TITAN_RUNTIME_FUNC int titan_entry_initialize_thread(uint64_t id, TitanEntryInstall install, int has_browser);

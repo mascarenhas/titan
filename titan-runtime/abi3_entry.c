@@ -1,8 +1,57 @@
 /* Common stack and process plumbing for LLVM-produced ABI 3 images. */
+#if defined(TITAN_TARGET_BROWSER) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "abi3_entry.h"
 #include "lualib.h"
 #ifdef TITAN_TARGET_BROWSER
+#include <errno.h>
+#include <time.h>
 #include "titan/browser.h"
+
+extern int luaopen_titan(lua_State *L);
+
+/* wasi-libc's calendar is UTC-only: local time comes from the host, which
+ * fills tm_sec..tm_isdst and __tm_gmtoff on success and leaves the tm alone
+ * on failure. %Z names the UTC offset as +hhmm/-hhmm, one stable name per
+ * tm_isdst like musl's two zone names. */
+static char titan_browser_zones[2][8];
+
+static struct tm *titan_browser_zone(struct tm *tm) {
+    char *zone = titan_browser_zones[tm->tm_isdst > 0];
+    long offset = tm->__tm_gmtoff, magnitude = offset < 0 ? -offset : offset;
+    snprintf(zone, sizeof titan_browser_zones[0], "%c%02ld%02ld", offset < 0 ? '-' : '+',
+        magnitude / 3600 % 100, magnitude / 60 % 60);
+    tm->__tm_zone = zone;
+    return tm;
+}
+
+struct tm *localtime_r(const time_t *restrict t, struct tm *restrict tm) {
+    if (!titan_browser_localtime((int64_t)*t, tm)) {
+        errno = EOVERFLOW;
+        return NULL;
+    }
+    return titan_browser_zone(tm);
+}
+
+struct tm *localtime(const time_t *t) {
+    static struct tm result;
+    return localtime_r(t, &result);
+}
+
+/* -1 is also a valid time. mktime ignores the input tm_wday, and a
+ * successful conversion always sets it. */
+time_t mktime(struct tm *tm) {
+    int64_t t;
+    tm->tm_wday = -1;
+    t = titan_browser_mktime(tm);
+    if (t == -1 && tm->tm_wday == -1) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    titan_browser_zone(tm);
+    return (time_t)t;
+}
 #endif
 
 ptrdiff_t titan_entry_begin(lua_State *L, int expected, int hidden) {
@@ -41,7 +90,29 @@ void titan_entry_skip_bootstrap(lua_State *L) {
     lua_rawsetp(L, LUA_REGISTRYINDEX, &skip_bootstrap_key);
 }
 
+#ifdef TITAN_TARGET_BROWSER
+static const TitanLinkedModule *browser_catalog_entries;
+static size_t browser_catalog_count;
+
+void titan_browser_inherit_catalog(lua_State *L) {
+    if (!browser_catalog_entries) return;
+    lua_pushliteral(L, TITAN_LINKED_MODULES_KEY);
+    if (lua_rawget(L, LUA_REGISTRYINDEX) != LUA_TNIL) {
+        lua_pop(L, 1);
+        return;
+    }
+    lua_pop(L, 1);
+    titan_entry_catalog(L, browser_catalog_entries, browser_catalog_count);
+}
+#endif
+
 void titan_entry_catalog(lua_State *L, const TitanLinkedModule *entries, size_t count) {
+#ifdef TITAN_TARGET_BROWSER
+    if (entries && !browser_catalog_entries) {
+        browser_catalog_entries = entries;
+        browser_catalog_count = count;
+    }
+#endif
     /* Keep the descriptor in a separate traced registry entry. Entries are
      * immutable image data; only the two bounding pointers belong to L. */
     static const char key;
@@ -77,10 +148,17 @@ static void initialize(lua_State *L, const Entry *entry) {
     luaL_openlibs(L);
 #ifdef TITAN_TARGET_BROWSER
     titan_browser_install_tmp_io(L);
-    if (luaL_loadstring(L, TITAN_LUA_BROWSER_PROFILE) != LUA_OK) lua_error(L);
-    lua_call(L, 0, 0);
 #endif
     titan_install_searcher(L);
+#ifdef TITAN_TARGET_BROWSER
+    if (luaL_loadstring(L, TITAN_LUA_BROWSER_PROFILE) != LUA_OK) lua_error(L);
+    lua_call(L, 0, 0);
+    lua_getglobal(L, "package");
+    lua_getfield(L, -1, "preload");
+    lua_pushcfunction(L, luaopen_titan);
+    lua_setfield(L, -2, "titan");
+    lua_pop(L, 2);
+#endif
     entry->install(L);
     lua_getglobal(L, "require");
     lua_pushstring(L, entry->name);

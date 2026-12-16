@@ -1,8 +1,17 @@
 /* Independently compiled against the public ABI 3 runtime. This client does
  * not share the command encoder, LLVM declarations or the compiler runtime. */
+#if defined(TITAN_TARGET_BROWSER) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "titan.h"
 #include "codec_roundtrip.h"
 #include <lualib.h>
+#ifdef TITAN_TARGET_BROWSER
+#include <errno.h>
+#include <time.h>
+extern int luaopen_titan(lua_State *L);
+extern lua_State *titan_browser_owner_thread(void);
+#endif
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
@@ -575,6 +584,41 @@ int check(void) {
         if (!status) status = restore(b, counter, "return 15.0", 20);
     }
     lua_close(b);
+#ifdef TITAN_TARGET_BROWSER
+    if (!status) {
+        /* Host calendar wrappers (localtime_r / localtime / mktime). */
+        time_t epoch = (time_t)1700000000;
+        struct tm local_tm;
+        memset(&local_tm, 0, sizeof(local_tm));
+        CHECK(localtime_r(&epoch, &local_tm) == &local_tm);
+        CHECK(local_tm.__tm_zone != NULL &&
+              (local_tm.__tm_zone[0] == '+' || local_tm.__tm_zone[0] == '-'));
+        struct tm *shared_tm = localtime(&epoch);
+        CHECK(shared_tm != NULL && shared_tm->tm_year == local_tm.tm_year &&
+              shared_tm->tm_mon == local_tm.tm_mon && shared_tm->tm_mday == local_tm.tm_mday);
+        struct tm round_tm = local_tm;
+        CHECK(mktime(&round_tm) == epoch);
+        time_t overflow = (time_t)9000000000000000LL;
+        errno = 0;
+        CHECK(localtime_r(&overflow, &local_tm) == NULL && errno == EOVERFLOW);
+        /* Owner state preloads "titan" from ltitanlib.o in titan-runtime.a. */
+        lua_State *owner = titan_browser_owner_thread();
+        CHECK(owner != NULL);
+        int top = lua_gettop(owner);
+        CHECK(luaL_dostring(owner, "local t = require('titan'); assert(type(t.backtrace) == 'function')") == LUA_OK);
+        lua_settop(owner, top);
+        /* C-created child state inherits browser linked module catalog. */
+        lua_State *child = luaL_newstate();
+        CHECK(child != NULL);
+        luaL_openlibs(child);
+        titan_install_searcher(child);
+        luaL_requiref(child, "titan", luaopen_titan, 0);
+        lua_pop(child, 1);
+        TitanModuleProvider prov = titan_module_provider(child, "fixture", "");
+        CHECK(prov.symbols == fixture_symbols);
+        lua_close(child);
+    }
+#endif
     if (!status) check_protection();
     return status;
 }

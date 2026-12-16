@@ -2039,6 +2039,10 @@ static int titan_path_search_files(lua_State *L, const char *name,
 }
 #endif
 
+#if defined(TITAN_TARGET_BROWSER) && defined(TITAN_BUILD_ABI3)
+extern void titan_browser_inherit_catalog(lua_State *L) __attribute__((weak));
+#endif
+
 void titan_install_searcher(lua_State *L) {
     int top = lua_gettop(L);
     luaL_checkstack(L, 4, "installing the Titan searcher");
@@ -2060,6 +2064,10 @@ void titan_install_searcher(lua_State *L) {
     lua_pushboolean(L, 1);
     lua_rawset(L, LUA_REGISTRYINDEX);
     lua_settop(L, top);
+#if defined(TITAN_TARGET_BROWSER) && defined(TITAN_BUILD_ABI3)
+    if (titan_browser_inherit_catalog != NULL)
+        titan_browser_inherit_catalog(L);
+#endif
 }
 
 /* ======================================================================== */
