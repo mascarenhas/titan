@@ -306,6 +306,30 @@ function test_ordered_typed_aliases(_: test.Context)
   typed_alias(true)
 end
 
+local function alias_fields(browser: boolean)
+  const p = pack(browser)
+  const client = service(p)
+  defer client:close()
+  const item = query("Dates", c.Namespace.ordinary())
+  const facts = get(client:resolve(p.spec, environment(), {item}, Cancel())).declarations
+  const layout = facts[1].layout
+  test.assert(layout:physical_count() == 2 and #layout.fields == 4)
+  const date = layout:lookup("mtime")
+  test.assert(layout.fields[1].name == "mtime" and not layout.fields[1].alias and layout.fields[1].bit_offset == 0)
+  test.assert(date == layout.fields[4] and layout.fields[3].name == "bits_view")
+  test.assert(date.bit_offset == 64 and date.alignment == 1 and #date.path == 4)
+  test.assert(date.path[1].ordinal == 1 and date.path[1].name == "stamp")
+  test.assert(date.path[2].name == nil and date.path[3].owner_union and date.path[4].name == "sec")
+  const _, immutable = c.normalized(date.ty)
+  test.assert(immutable and date.alias.origin.name == "mtime" and #date.alias.digest == 32)
+  test.assert(not layout:lookup("ignored_alias") and not layout:lookup("gone_alias"))
+end
+
+function test_dotted_field_projection(_: test.Context)
+  alias_fields(false)
+  alias_fields(true)
+end
+
 local function enum_layout(browser: boolean)
   const p = pack(browser)
   const client = service(p)

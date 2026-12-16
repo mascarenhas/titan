@@ -6,6 +6,7 @@
 #include <clang/Frontend/CompilerInstance.h>
 #include <clang/Lex/PPCallbacks.h>
 #include <clang/Lex/Preprocessor.h>
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/StringSet.h>
 #include <llvm/Support/Endian.h>
@@ -91,6 +92,52 @@ class Facts {
     std::string &error;
     llvm::DenseSet<const RecordDecl *> emitted, queued;
     std::vector<const RecordDecl *> pending;
+    struct Dotted { llvm::StringRef name; const MacroInfo *info; };
+    llvm::DenseMap<const IdentifierInfo *, llvm::SmallVector<Dotted, 1>> byFirst;
+    bool indexed = false;
+
+    // Macros are looked up at the end of this ordered TU. No expression or
+    // guessed field text enters the layout: require IDENT(.IDENT)+ tokens.
+    void fieldMacros() {
+        indexed = true;
+        auto &pp = ci.getPreprocessor();
+        for (const auto &entry : pp.macros(false)) {
+            auto *info = pp.getMacroInfo(entry.first);
+            if (!info || info->isFunctionLike()) continue;
+            auto tokens = info->tokens();
+            if (tokens.size() < 3 || tokens.size() > 95 || tokens.size() % 2 == 0) continue;
+            size_t i = 0;
+            for (; i < tokens.size(); ++i) {
+                if (!(i & 1 ? tokens[i].is(tok::period) : tokens[i].is(tok::identifier))) break;
+            }
+            if (i == tokens.size())
+                byFirst[tokens.front().getIdentifierInfo()].push_back({entry.first->getName(), info});
+        }
+    }
+
+    struct Projection {
+        Dotted macro;
+        llvm::SmallVector<NamedDecl *, 4> path;
+    };
+
+    bool resolve(RecordDecl *root, Projection &projection) {
+        auto tokens = projection.macro.info->tokens();
+        for (size_t i = 0; i < tokens.size(); i += 2) {
+            if (!root) return false;
+            auto lookup = root->lookup(tokens[i].getIdentifierInfo());
+            if (!lookup.isSingleResult()) return false;
+            auto *decl = lookup.front();
+            if (auto *indirect = llvm::dyn_cast<IndirectFieldDecl>(decl))
+                projection.path.append(indirect->chain().begin(), indirect->chain().end());
+            else if (llvm::isa<FieldDecl>(decl)) projection.path.push_back(decl);
+            else return false;
+            if (projection.path.size() > 48) { error = "C field macro path is too deep"; return false; }
+            auto *field = llvm::cast<FieldDecl>(projection.path.back());
+            root = field->getType()->getAsRecordDecl();
+            if (root) root = root->getDefinition();
+        }
+        return true;
+    }
 
     void append(const char *bytes, size_t size) {
         if (size > QueryState::limit - data.size()) {
@@ -268,22 +315,29 @@ class Facts {
         // Clang inserts IndirectFieldDecls immediately after their anonymous
         // container. Keep the promoted leaves in declaration order, with the
         // actual storage path rather than pretending they are extra fields.
+        if (!indexed) fieldMacros();
         uint32_t count = 0;
+        std::vector<Projection> aliases;
         for (auto *d : record->decls()) {
             auto *field = llvm::dyn_cast<FieldDecl>(d);
-            if ((field && !field->isAnonymousStructOrUnion()) || llvm::isa<IndirectFieldDecl>(d))
-                ++count;
+            if ((!field || field->isAnonymousStructOrUnion()) && !llvm::isa<IndirectFieldDecl>(d)) continue;
+            if (++count > 65535) { error = "too many C record fields"; return; }
+            auto *id = llvm::cast<NamedDecl>(d)->getIdentifier();
+            if (!id) continue;
+            auto found = byFirst.find(id);
+            if (found == byFirst.end()) continue;
+            for (const auto &candidate : found->second) {
+                Projection projection{candidate, {}};
+                if (resolve(record, projection)) {
+                    if (++count > 65535) { error = "too many C record fields"; return; }
+                    aliases.push_back(std::move(projection));
+                }
+                if (!error.empty()) return;
+            }
         }
-        if (count > 65535) { error = "too many C record fields"; return; }
         number(count);
-        for (auto *d : record->decls()) {
-            auto *field = llvm::dyn_cast<FieldDecl>(d);
-            llvm::ArrayRef<NamedDecl *> path;
-            if (auto *promoted = llvm::dyn_cast<IndirectFieldDecl>(d)) {
-                path = promoted->chain();
-                if (path.size() > 48) { error = "promoted C field path is too deep"; return; }
-                field = promoted->getAnonField();
-            } else if (!field || field->isAnonymousStructOrUnion()) continue;
+        auto emit = [&](FieldDecl *field, llvm::ArrayRef<NamedDecl *> path, const Dotted *alias) {
+            if (path.size() > 48) { error = "promoted C field path is too deep"; return; }
 
             uint64_t offset = 0;
             auto ty = field->getType();
@@ -308,7 +362,7 @@ class Facts {
                     pending.push_back(definition);
                 }
             }
-            text(field->getName());
+            text(alias ? alias->name : field->getName());
             type(ty);
             wide(offset);
             byte(field->isBitField());
@@ -323,6 +377,23 @@ class Facts {
                 wide(ctx.getFieldOffset(step));
                 byte(step->getParent()->isUnion());
             }
+            byte(alias != nullptr);
+            if (alias) {
+                origin(alias->info->getDefinitionLoc(), TITAN_CLANG_MACRO, alias->name);
+                macroDigest(*alias->info);
+            }
+        };
+        for (auto *d : record->decls()) {
+            if (auto *promoted = llvm::dyn_cast<IndirectFieldDecl>(d))
+                emit(promoted->getAnonField(), promoted->chain(), nullptr);
+            else if (auto *field = llvm::dyn_cast<FieldDecl>(d); field && !field->isAnonymousStructOrUnion())
+                emit(field, {}, nullptr);
+            if (!error.empty()) return;
+        }
+        llvm::sort(aliases, [](const Projection &a, const Projection &b) { return a.macro.name < b.macro.name; });
+        for (const auto &alias : aliases) {
+            emit(llvm::cast<FieldDecl>(alias.path.back()), alias.path, &alias.macro);
+            if (!error.empty()) return;
         }
     }
 

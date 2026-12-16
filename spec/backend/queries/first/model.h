@@ -58,4 +58,19 @@ typedef struct {
     struct HiddenPointee *pointer_only;
     Choice first, second;
 } Nested;
+
+typedef struct __attribute__((packed)) {
+    int mtime;
+    const struct {
+        union {
+            struct { unsigned char code; int sec; };
+            unsigned word;
+        };
+    } stamp;
+} Dates;
+#define mtime stamp.sec
+#define bits_view stamp.word
+#define ignored_alias stamp.missing
+#define gone_alias stamp.code
+#undef gone_alias
 #endif

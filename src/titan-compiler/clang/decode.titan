@@ -1,4 +1,4 @@
--- Version 4 of the local service protocol. This transient format does not
+-- Version 5 of the local service protocol. This transient format does not
 -- describe provider metadata. All lengths and indexes are little-endian u32.
 local record Reader
   const data: string
@@ -181,6 +181,7 @@ local function Reader:layout(): cmodel.CRecordLayout?
   if not self:flag() then return nil end
   const size, alignment = self:wide(), self:word()
   const fields: {cmodel.CField} = {}
+  local projections = false
   for i = 1, self:count() do
     const name, ty, offset = self:text(), self:ctype(0), self:wide()
     local width: integer? = nil
@@ -191,7 +192,7 @@ local function Reader:layout(): cmodel.CRecordLayout?
     local total = 0
     for j = 1, length do
       const ordinal, label, bits = self:word(), self:text(), self:wide()
-      if bits > offset - total or (j == length and label ~= name) then
+      if bits > offset - total or (j == length and label == "") then
         raise Failure("ClangProtocol", "invalid promoted field step")
       end
       total = total + bits
@@ -200,7 +201,18 @@ local function Reader:layout(): cmodel.CRecordLayout?
       steps[j] = cmodel.FieldStep(ordinal, display, bits, self:flag())
     end
     if length > 0 and total ~= offset then raise Failure("ClangProtocol", "incorrect promoted field offset") end
-    fields[i] = cmodel.CField(name, ty, offset, width, align, flexible, steps as const {cmodel.FieldStep})
+    local projected: cmodel.Macro?
+    if self:flag() then
+      const origin = self:origin()
+      if length < 2 or namespace_code(origin.namespace) ~= 2 or origin.name ~= name then
+        raise Failure("ClangProtocol", "invalid projected C field")
+      end
+      projected = cmodel.Macro(origin, self:bytes(32))
+      projections = true
+    elseif projections or (length > 0 and steps[length].name ~= name) then
+      raise Failure("ClangProtocol", "invalid physical C field")
+    end
+    fields[i] = cmodel.CField(name, ty, offset, width, align, flexible, steps as const {cmodel.FieldStep}, projected)
   end
   return cmodel.CRecordLayout(size, alignment, fields as const {cmodel.CField})
 end

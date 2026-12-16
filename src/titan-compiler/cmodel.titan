@@ -310,18 +310,34 @@ record CField
   const alignment: integer
   const is_flexible: boolean
   const path: const {FieldStep}
+  const alias: Macro?
 end
 
 function CField.new(name: string, ty: CType, bit_offset: integer, bit_width: integer?, alignment: integer,
-                    is_flexible: boolean, path: (const {FieldStep})?): CField
+                    is_flexible: boolean, path: (const {FieldStep})?, alias: Macro?): CField
   return {name = name, ty = ty, bit_offset = bit_offset, bit_width = bit_width, alignment = alignment,
-          is_flexible = is_flexible, path = path or {}}
+          is_flexible = is_flexible, path = path or {}, alias = alias}
 end
 
 record CRecordLayout
   const size: integer
   const alignment: integer
   const fields: const {CField}
+end
+
+--- The physical prefix excludes appended dotted preprocessor projections.
+function CRecordLayout:physical_count(): integer
+  local count = #self.fields
+  while count > 0 and self.fields[count].alias do count = count - 1 end
+  return count
+end
+
+--- The preprocessor-visible alias wins over a same-spelling physical member.
+function CRecordLayout:lookup(name: string): CField?
+  for i = #self.fields, 1, -1 do
+    if self.fields[i].name == name then return self.fields[i] end
+  end
+  return nil
 end
 
 union CValue
