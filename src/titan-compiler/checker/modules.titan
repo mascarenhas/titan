@@ -143,7 +143,10 @@ end
 local function State:import_module(alias: syntax.Identifier, path: string, span: source.Span,
                                    order: integer, imported: Imported?)
   const name, required = syntax.normalize_import(path)
-  if imported == nil then self:problem(span, "MissingImport", "module '" .. name .. "' not found"); return end
+  if imported == nil then
+    self:problem(span, "MissingImport", (required and "source module '" or "module '") .. name .. "' not found")
+    return
+  end
   const view?, private? = import_view(imported, required)
   if view == nil then self:problem(span, "SourceRequired", "source required for module '" .. name .. "'"); return end
   if view.name ~= name or view.abi_key ~= self.destination.abi_key then

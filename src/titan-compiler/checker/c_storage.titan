@@ -51,12 +51,29 @@ local function State:can_assign_object(ty: cmodel.CType, at: source.Span,
   return true
 end
 
+-- A local is storage, which neither C void nor a raw C function type has,
+-- whether written directly or reached through an alias.
+local function State:storage_type(id: syntax.Identifier, annotation: syntax.TypeSyntax): types.Type?
+  const ty? = self:resolve(annotation, id)
+  const raw? = ty and as_foreign(ty)
+  if raw then case cmodel.normalized(raw) when function_type() then
+    self:problem(id.span, "LocalCType", "local variable '" .. id.text .. "' cannot have raw C function type")
+    return nil
+  end end
+  return ty
+end
+
 local function State:check_uninitialized(id: syntax.Identifier, ty: types.Type)
   const raw? = as_foreign(ty)
   if not raw then return end
   case cmodel.normalized(raw)
-  when array() then
-    self:problem(id.span, "CArrayInitializer", "local variable '" .. id.text .. "' of C array type '" .. ty:display() .. "' requires an initializer")
+  when array(_, count) then
+    if count then
+      self:problem(id.span, "CArrayInitializer", "local variable '" .. id.text .. "' of C array type '" .. ty:display() .. "' requires an initializer")
+    else
+      self:problem(id.span, "CArrayExtent", "declaration of local variable '" .. id.text .. "' requires a complete C array type, but '" ..
+                   ty:display() .. "' has no known extent")
+    end
   when tag() then
     if not self:can_assign_object(raw, id.span, {}) then
       self:problem(id.span, "CObjectInitializer", "local variable '" .. id.text .. "' of non-assignable C aggregate type '" ..

@@ -1,0 +1,357 @@
+-- S0 error_handling_spec.lua@51: typechecks a try+catch
+function test_typechecks_a_try_catch(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): nil
+                nop(1)
+            catch
+                nop(2)
+            end
+]], [[]], nil)
+end
+
+-- S0 error_handling_spec.lua@61: typechecks a try+catch with defer
+function test_typechecks_a_try_catch_with_defer(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): nil
+                defer nop(3)
+                nop(1)
+            catch
+                nop(2)
+            end
+]], [[]], nil)
+end
+
+-- S0 error_handling_spec.lua@72: typechecks a deferred cleanup
+function test_typechecks_a_deferred_cleanup(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): nil
+                defer nop(2)
+                nop(1)
+            end
+]], [[]], nil)
+end
+
+-- S0 error_handling_spec.lua@81: catch can read `error` as a value
+function test_catch_can_read_error_as_a_value(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): nil
+                nop(1)
+            catch
+                local e: value = error
+            end
+]], [[]], nil)
+end
+
+-- S0 error_handling_spec.lua@91: catch can read `traceback` as a string
+function test_catch_can_read_traceback_as_a_string(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): nil
+                nop(1)
+            catch
+                local s: string = traceback
+                nop(#s)
+            end
+]], [[]], nil)
+end
+
+-- S0 error_handling_spec.lua@102: catch can concatenate `traceback` (it is a string)
+function test_catch_can_concatenate_traceback_it_is_a_string(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): string
+                nop(1)
+                return ""
+            catch
+                return "trace: " .. traceback
+            end
+]], [[]], nil)
+end
+
+-- S0 error_handling_spec.lua@113: accepts a bare `raise` inside a catch
+function test_accepts_a_bare_raise_inside_a_catch(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): nil
+                nop(1)
+            catch
+                raise
+            end
+]], [[]], nil)
+end
+
+-- S0 error_handling_spec.lua@123: accepts `raise <exp>` inside a catch
+function test_accepts_raise_exp_inside_a_catch(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): nil
+                nop(1)
+            catch
+                raise "rethrown: " .. traceback
+            end
+]], [[]], nil)
+end
+
+-- S0 error_handling_spec.lua@133: accepts `raise <exp>, <trace>` with a string trace
+function test_accepts_raise_exp_trace_with_a_string_trace(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            record Failure
+                error: value
+                trace: string
+            end
+            function rethrow(failure: Failure): nil
+                raise failure.error, failure.trace
+            end
+            function append(inner: string): nil
+                nop(1)
+            catch
+                raise error, inner .. "\n" .. traceback
+            end
+]], [[]], nil)
+end
+
+-- S0 error_handling_spec.lua@150: accepts `raise <exp>` in a defer
+function test_accepts_raise_exp_in_a_defer(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): nil
+                defer raise "boom"
+                nop(1)
+            end
+]], [[]], nil)
+end
+
+-- S0 error_handling_spec.lua@159: accepts a break to a loop written INSIDE a defer
+function test_accepts_a_break_to_a_loop_written_inside_a_defer(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): nil
+                defer while true do
+                    break
+                end
+                nop(1)
+            end
+]], [[]], nil)
+end
+
+-- S0 error_handling_spec.lua@170: accepts return/break inside a lambda defined in a defer
+function test_accepts_return_break_inside_a_lambda_defined_in_a_defer(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): nil
+                defer do
+                    local g: function (): integer = function(): integer
+                        while true do
+                            break
+                        end
+                        return 1
+                    end
+                    nop(g())
+                end
+                nop(1)
+            end
+]], [[]], nil)
+end
+
+-- S0 error_handling_spec.lua@187: accepts a bare raise inside a catch written in an inner lambda's catch
+function test_accepts_a_bare_raise_inside_a_catch_written_in_an_inner(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): nil
+                local g: function (): nil = function(): nil
+                    nop(1)
+                catch
+                    raise
+                end
+                g()
+            end
+]], [[]], nil)
+end
+
+-- S0 error_handling_spec.lua@202: needs no trailing return when body+catch both return
+function test_needs_no_trailing_return_when_body_catch_both_return(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): integer
+                return 1
+            catch
+                return 2
+            end
+]], [[]], nil)
+end
+
+-- S0 error_handling_spec.lua@212: needs no trailing return when an unconditional defer raise terminates
+function test_needs_no_trailing_return_when_an_unconditional_defer(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): integer
+                defer raise "always"
+                nop(1)
+            end
+]], [[]], nil)
+end
+
+-- S0 error_handling_spec.lua@222: body+catch returning satisfies always-returns through a straight-line defer
+function test_body_catch_returning_satisfies_always_returns_through_a(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): integer
+                defer nop(3)
+                return 1
+            catch
+                return 2
+            end
+]], [[]], nil)
+end
+
+-- S0 error_handling_spec.lua@236: rejects a bare raise outside any catch
+function test_rejects_a_bare_raise_outside_any_catch(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): nil
+                raise
+            end
+]], [[test.titan:4:17: type error: bare 'raise' (a re-raise) is only valid inside a catch block
+]], nil)
+end
+
+-- S0 error_handling_spec.lua@244: rejects a `raise` trace that is not a string
+function test_rejects_a_raise_trace_that_is_not_a_string(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): nil
+                raise "boom", 42
+            end
+]], [[test.titan:4:31: type error: types in raise trace do not match, expected string but found integer
+]], nil)
+end
+
+-- S0 error_handling_spec.lua@252: checks the names a `raise` trace reads
+function test_checks_the_names_a_raise_trace_reads(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): nil
+                raise "boom", missing
+            end
+]], [[test.titan:4:31: type error: variable 'missing' not declared
+]], nil)
+end
+
+-- S0 error_handling_spec.lua@260: rejects a bare raise in a try body
+function test_rejects_a_bare_raise_in_a_try_body(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): nil
+                raise
+            catch
+                nop(1)
+            end
+]], [[test.titan:4:17: type error: bare 'raise' (a re-raise) is only valid inside a catch block
+]], nil)
+end
+
+-- S0 error_handling_spec.lua@270: rejects a bare raise in a defer statement
+function test_rejects_a_bare_raise_in_a_defer_statement(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): nil
+                defer raise
+                return
+            end
+]], [[test.titan:4:23: type error: bare 'raise' (a re-raise) is only valid inside a catch block
+]], nil)
+end
+
+-- S0 error_handling_spec.lua@279: rejects a bare raise inside a lambda nested in a catch
+function test_rejects_a_bare_raise_inside_a_lambda_nested_in_a_catch(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): nil
+                nop(1)
+            catch
+                local g: function (): nil = function(): nil
+                    raise
+                end
+                g()
+            end
+]], [[test.titan:7:21: type error: bare 'raise' (a re-raise) is only valid inside a catch block
+]], nil)
+end
+
+-- S0 error_handling_spec.lua@294: rejects a return inside a defer
+function test_rejects_a_return_inside_a_defer(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): integer
+                defer do
+                    return 2
+                end
+                return 1
+            end
+]], [[test.titan:5:21: type error: cannot 'return' from inside a finally block
+]], nil)
+end
+
+-- S0 error_handling_spec.lua@305: rejects a break that escapes a defer
+function test_rejects_a_break_that_escapes_a_defer(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): nil
+                while true do
+                    defer break
+                    nop(1)
+                end
+            end
+]], [[test.titan:5:27: type error: 'break' cannot escape a finally block
+]], nil)
+end
+
+-- S0 error_handling_spec.lua@316: rejects a body local referenced in the catch (sibling scope)
+function test_rejects_a_body_local_referenced_in_the_catch_sibling_scope(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): nil
+                local x: integer = 1
+                nop(x)
+            catch
+                nop(x)
+            end
+]], [[test.titan:7:21: type error: variable 'x' not declared
+]], nil)
+end
+
+-- S0 error_handling_spec.lua@327: rejects assignment to the implicit catch error local
+function test_rejects_assignment_to_the_implicit_catch_error_local(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): value
+                nop(1)
+            catch
+                error = "replacement"
+                return error
+            end
+]], [[test.titan:6:17: type error: cannot assign to catch local 'error'
+test.titan:3:13: type error: function can return nil but return type is not nil
+]], nil)
+end
+
+-- S0 error_handling_spec.lua@338: rejects assignment to the implicit catch traceback local
+function test_rejects_assignment_to_the_implicit_catch_traceback_local(_: test.Context)
+  diagnoses([[function nop(n: integer): nil
+end
+            function f(): string
+                nop(1)
+            catch
+                traceback = "replacement"
+                return traceback
+            end
+]], [[test.titan:6:17: type error: cannot assign to catch local 'traceback'
+test.titan:3:13: type error: function can return nil but return type is not nil
+]], nil)
+end
+

@@ -40,16 +40,19 @@ local function State:written(from: types.Type, to: types.Type, span: source.Span
     self:require_entry(concrete.module, shape)
     return types.Adjustment.unwrap(to)
   end
-  -- Only the direct scalar pair may wrap a concrete value as an Interface;
-  -- a written cast never lifts that wrapper through an Option.
+  -- Only the direct pair may wrap a concrete value as an Interface or widen
+  -- an Array to `const?`; a written cast never lifts either through an Option.
   if from ~= from:required() or to ~= to:required() then
-    const source? = nominal_owner(from:required())
-    const goal? = nominal_owner(to:required())
+    const a, b = from:required(), to:required()
+    if self:widening(a, b) then return nil end
+    const source?, goal? = nominal_owner(a), nominal_owner(b)
     if source and goal and not is_interface(source) and is_interface(goal) then return nil end
   end
   case from
   when value() then
-    if guardable(to) or pointer_item(as_foreign(to)) then
+    -- Lua's own TValue receives the value itself through the assignment bridge.
+    const raw? = as_foreign(to)
+    if not (raw and lua_tag(raw, "TValue")) and (guardable(to) or pointer_item(raw)) then
       self:require_nominal(to)
       return types.Adjustment.scalar(types.Conversion.dynamic(to))
     end

@@ -62,6 +62,8 @@ local function Frame:capture_use(binding: Binding, owner: CaptureContext?, occur
     if context.parent_pending[binding] then
       self.state:problem(context.span, "UninitializedCapture", "cannot capture potentially uninitialized local variable '" ..
                          binding.name .. "' in anonymous function")
+      -- Like a read, the capture reports the local once.
+      context.parent_pending[binding] = nil
     end
     if context.immediate then inventory.inlined[binding] = true
     elseif not inventory.captured[binding] then

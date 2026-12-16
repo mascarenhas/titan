@@ -5,7 +5,8 @@ local const float_type = types.Type.float()
 local const string_type = types.Type.string()
 local const value_type = types.Type.value()
 
-local function State:resolve(annotation: syntax.TypeSyntax): types.Type?
+-- A declared local names its own storage in `object`.
+local function State:resolve(annotation: syntax.TypeSyntax, object: syntax.Identifier?): types.Type?
   case annotation.kind
   when nil_type() then return nil_type
   when boolean() then return boolean_type
@@ -13,10 +14,10 @@ local function State:resolve(annotation: syntax.TypeSyntax): types.Type?
   when float() then return float_type
   when string() then return string_type
   when value() then return value_type
-  when c_name() then return self:c_annotation(annotation)
-  when c_pointer() then return self:c_annotation(annotation)
-  when c_function() then return self:c_annotation(annotation)
-  when c_array() then return self:c_annotation(annotation)
+  when c_name() then return self:c_annotation(annotation, object)
+  when c_pointer() then return self:c_annotation(annotation, object)
+  when c_function() then return self:c_annotation(annotation, object)
+  when c_array() then return self:c_annotation(annotation, object)
   when owned(storage) then
     const ty? = self:c_type(storage)
     if ty then
@@ -75,7 +76,9 @@ local function conversion(from: types.Type, to: types.Type): types.Conversion?
   when foreign(ty) then
     if accepts_c(from, ty) then return types.Conversion.foreign(ty) end
     return nil
-  when value() then return types.Conversion.wrap(to)
+  when value() then
+    if guardable(from) then return types.Conversion.wrap(to) end
+    return nil
   when option(base) then
     if from:same(nil_type) or from:same(base) then return types.Conversion.wrap(to) end
   when boolean() then if not from:same(value_type) then return types.Conversion.test(to) end

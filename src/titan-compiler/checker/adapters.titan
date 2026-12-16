@@ -1,12 +1,19 @@
 -- Callable inputs flow from the target signature into the source; outputs
 -- travel the other way. Component consistency never lifts an ordinary scalar
 -- conversion (including nominal-to-Interface construction) under a function.
+
+-- A Lua value can be guarded at this type. Lua's own TValue is a boxed value;
+-- a raw C pointer boxes too, but keeps no pointee identity to check against.
 local function guardable(ty: types.Type): boolean
   case ty
-  when foreign(raw) then return c_numeric(raw)
+  when foreign(raw) then return c_numeric(raw) or lua_tag(raw, "TValue")
   when option(inner) then return guardable(inner)
   when array(_, item) then return guardable(item)
   when map(key, item) then return guardable(key) and guardable(item)
+  when callable(sig) then
+    for i = 1, #sig.inputs do if not guardable(sig.inputs[i]) then return false end end
+    for i = 1, #sig.results do if not guardable(sig.results[i]) then return false end end
+    return (not sig.vararg or guardable(sig.vararg)) and (not sig.flex or guardable(sig.flex))
   else return true
   end
 end

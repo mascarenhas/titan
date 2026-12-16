@@ -405,6 +405,15 @@ local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {s
   return call
 end
 
+-- A function value is called through Lua, whose finite result request is
+-- bounded.
+local function State:result_limit(at: source.Span, request: integer): boolean
+  if request <= 250 then return true end
+  self:problem(at, "ResultLimit", "function-value call can require " .. request .. " finite VM results, but Lua 5.5 " ..
+               "supports at most 250; reduce the result demand or use a direct Titan call")
+  return false
+end
+
 local function Frame:finish_call(span: source.Span, start: source.Span, callee: syntax.Expr, target: Callee,
                                  direct: types.Callable?, receiver: Expression?, application: types.Application?,
                                  sig: types.Signature, args: const {syntax.Expr}, named: (const {syntax.NamedArgument})?,
@@ -426,14 +435,9 @@ local function Frame:finish_call(span: source.Span, start: source.Span, callee: 
   end
   const results? = self.state:result_plan(sig, demand, list, start)
   if not results then return nil end
-  -- A function value is called through Lua, whose finite result request is
-  -- bounded; a direct Titan call returns through its native descriptor.
-  if results.lua_request > 250 then
-    case target when indirect() then
-      self.state:problem(start, "ResultLimit", "function-value call can require " .. results.lua_request ..
-                         " finite VM results, but Lua 5.5 supports at most 250; reduce the result demand or use a direct Titan call")
-      return nil
-    end
+  -- A direct Titan call returns through its native descriptor.
+  case target when indirect() then
+    if not self.state:result_limit(start, results.lua_request) then return nil end
   end
   self.state:retain_results(target, results, application)
   local construction: Construction?

@@ -94,7 +94,8 @@ local function Frame:spread(expr: syntax.Expr, subject_type: types.Type?): Expre
   const first?, last? = self:range_bound(lower), self:range_bound(upper)
   if not origin or not ty or (lower and not first) or (upper and not last) then return nil end
   if not guardable(ty) then
-    self.state:problem(expr.span, "SpreadElement", "cannot check spread element of type '" .. ty:display() .. "'")
+    self.state:problem(expr.span, "SpreadElement", "cannot spread elements of type '" .. ty:display() ..
+                       "' because the type has no sound runtime guard")
     return nil
   end
   return Expression(nil_type, expr.span, ExpressionKind.spread(origin, ty, first, last))

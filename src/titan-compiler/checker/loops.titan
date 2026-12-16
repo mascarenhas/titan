@@ -173,6 +173,23 @@ local function Selection:iterator_results(annotations: {types.Type}, count: inte
   end
 end
 
+-- The iterator and close slots take a C function itself at its own C
+-- signature, even when parenthesized.
+local function Frame:c_function_syntax(expr: syntax.Expr): syntax.Expr?
+  local written = expr
+  while true do case written.kind when group(inner) then written = inner else break end end
+  case written.kind when member(base) then
+    if self:is_ffi(base) then return written end
+  end
+  return nil
+end
+
+local function Frame:c_function_read(written: syntax.Expr, span: source.Span): Expression?
+  const access? = self:access(written, false)
+  if not access then return nil end
+  return Expression(access.ty, span, ExpressionKind.read(access.place))
+end
+
 local function Frame:iteration_setup(expressions: const {syntax.Expr}, annotations: {types.Type}, count: integer): Values?
   const first = expressions[1]
   if call_syntax(first) or is_run(first) then
@@ -180,15 +197,9 @@ local function Frame:iteration_setup(expressions: const {syntax.Expr}, annotatio
   end
   const pending = PendingFunction(nil)
   local fn: Expression?
-  case first.kind when member(base) then
-    -- A C function iterates on its own C signature.
-    if self:is_ffi(base) then
-      const access? = self:access(first, false)
-      if not access then return nil end
-      fn = Expression(access.ty, first.span, ExpressionKind.read(access.place))
-    end
-  end
-  if not fn then fn = self:expression(first, 1, nil, false, nil, nil, nil, pending) end
+  const c_function? = self:c_function_syntax(first)
+  if c_function then fn = self:c_function_read(c_function, first.span)
+  else fn = self:expression(first, 1, nil, false, nil, nil, nil, pending) end
   if not fn then return nil end
   const use? = pending.selection
   const hints: {types.Type} = {}
@@ -245,6 +256,11 @@ local function Frame:iterate(span: source.Span, written: const {syntax.Binding},
     self.state:problem(first, "IteratorArity", "generic for iterator expects at most 2 parameter(s) but found " .. #sig.inputs)
     return nil
   end
+  if sig.flex and #written - #sig.results > 200 then
+    self.state:problem(first, "ResultLimit", "finite flexible-result demand is " .. (#written - #sig.results) ..
+                       " value(s), maximum is 200")
+    return nil
+  end
   const control? = iteration_type(sig, 1)
   if not control then self.state:problem(first, "IteratorArity", "generic for iterator must return at least one value"); return nil end
   if control:same(nil_type) then self.state:problem(first, "IteratorControl", "generic for iterator control result cannot be nil-only"); return nil end
@@ -252,6 +268,8 @@ local function Frame:iterate(span: source.Span, written: const {syntax.Binding},
     self.state:problem(first, "IteratorControl", "generic for iterator control result must be optional, value, or a nullable C pointer but found " .. control:display())
     return nil
   end
+  -- Each step calls a Titan iterator as a function value.
+  if not as_foreign(iterator) and not self.state:result_limit(span, #written) then return nil end
   local state: types.Adjustment?, initial: types.Adjustment?, next_control: types.Adjustment?
   if sig.inputs[1] then state = self.state:match(first, slots[2], sig.inputs[1], "generic for iterator state") end
   if sig.inputs[2] then

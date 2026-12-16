@@ -32,7 +32,10 @@ local function Frame:values(expressions: const {syntax.Expr}, wanted: integer, e
     elseif demand > 0 or tail or infer == true then demand = 1 end
     local item? = prepared and prepared[i]
     if not item then
-      if last and is_run(written) then item = self:spread(written)
+      local c_close: syntax.Expr?
+      if iterator and i == 4 then c_close = self:c_function_syntax(written) end
+      if c_close then item = self:c_function_read(c_close, written.span)
+      elseif last and is_run(written) then item = self:spread(written)
       elseif iterator and i == 4 and slots[2] and not slots[2]:same(nil_type) and not call_syntax(written) then
         const close = types.Signature({slots[2]}, nil, {}, nil)
         item = self:expression(written, demand, types.Type.callable(close), false, list)
@@ -88,12 +91,11 @@ local function Frame:bind(is_const: boolean, names: const {syntax.Binding},
   const annotations: {types.Type} = {}
   for i = 1, #names do
     const annotation? = names[i].annotation
-    if annotation then annotations[i] = self.state:resolve(annotation) end
+    if annotation then annotations[i] = self.state:storage_type(names[i].name, annotation) end
   end
   const values? = self:values(expressions, #names, annotations, true)
-  if values == nil then return nil end
   const empty = #expressions == 0
-  if not empty and not self.state:enough(values, #names, expressions) then
+  if not values or not empty and not self.state:enough(values, #names, expressions) then
     -- Annotated names stay declared, so their later uses are not reported again.
     for i = 1, #names do
       const ty? = annotations[i]
@@ -321,7 +323,16 @@ local function Frame:statements(block: syntax.Block, items: {Statement}, until_e
     if kind then items[#items + 1] = Statement(stmt.span, kind) end
   end
   local condition: Expression?
-  if until_expr then condition = current:check_condition(until_expr) end
+  if until_expr then
+    -- A body that always leaves the loop never evaluates its `until`, which
+    -- may name declarations the dead suffix did not make.
+    if current.dead and not self.state.probe then
+      condition = Expression(boolean_type, until_expr.span, ExpressionKind.constant(types.Constant.boolean(true)))
+    else
+      -- A read reported in `until` still reports after the loop exits.
+      condition = current:fork():check_condition(until_expr)
+    end
+  end
   if not defers then return condition end
   -- Resolve `until` in the innermost suffix scope, but keep the expression
   -- on the loop. It runs only after every cleanup has returned normally.

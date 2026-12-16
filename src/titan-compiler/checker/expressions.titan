@@ -11,6 +11,17 @@ local function State:module_access(span: source.Span, name: string, write: boole
   else self:problem(span, "ModuleAsValue", "trying to access module '" .. name .. "' as a first-class value") end
 end
 
+-- A nominal type, or an alias of one, has no first-class value.
+local function State:type_value(span: source.Span, owner: types.Owner)
+  const name = owner.module .. "." .. owner.name
+  case owner.kind
+  when record_type() then self:problem(span, "TypeAsValue", "trying to access record type '" .. name .. "' as a first-class value")
+  when union_type() then self:problem(span, "TypeAsValue", "trying to access union type '" .. name .. "' as a first-class value")
+  when interface_type() then
+    self:problem(span, "TypeAsValue", "interface '" .. owner.name .. "' is a type and has no runtime value")
+  end
+end
+
 local function Frame:use(symbol: Symbol, occurrence: source.Span, write: boolean): Access?
   const state = self.state
   case symbol.kind
@@ -66,16 +77,16 @@ local function Frame:use(symbol: Symbol, occurrence: source.Span, write: boolean
         end
       end
       ty = data_type
-    when record_type(owner) then
-      state:problem(occurrence, "TypeAsValue", "trying to access record type '" .. owner.module .. "." ..
-                    owner.name .. "' as a first-class value")
-      return nil
-    when union_type(owner) then
-      state:problem(occurrence, "TypeAsValue", "trying to access union type '" .. owner.module .. "." ..
-                    owner.name .. "' as a first-class value")
-      return nil
-    when interface_type(owner) then
-      state:problem(occurrence, "TypeAsValue", "interface '" .. owner.name .. "' is a type and has no runtime value")
+    when record_type(owner) then state:type_value(occurrence, owner); return nil
+    when union_type(owner) then state:type_value(occurrence, owner); return nil
+    when interface_type(owner) then state:type_value(occurrence, owner); return nil
+    when alias(_, target) then
+      case target when nominal(owner) then state:type_value(occurrence, owner); return nil end
+      if not own then
+        state:problem(occurrence, "MissingMember", "member '" .. symbol.name .. "' not found inside module '" .. module .. "'")
+        return nil
+      end
+      state:problem(occurrence, "TypeAsValue", "type '" .. symbol.name .. "' cannot be used as a value")
       return nil
     else
       state:problem(occurrence, "TypeAsValue", "type '" .. symbol.name .. "' cannot be used as a value")
@@ -106,9 +117,15 @@ local function Frame:name(name: syntax.Identifier, write: boolean): Access?
     const decl? = self.state.defs.type_decls[name.text]
     if decl then
       case decl.kind when interface_type() then
-        self.state:problem(name.span, "TypeAsValue", "interface '" .. name.text .. "' is a type and has no runtime value")
+        self.state:type_value(name.span, types.Owner(self.state.module.name, name.text, types.OwnerKind.interface_type()))
         return nil
       end
+    end
+    const alias? = self.state.defs.aliases[name.text]
+    if alias then
+      const ty? = self.state:type_alias(alias)
+      if not ty then return nil end
+      case ty when nominal(owner) then self.state:type_value(name.span, owner); return nil end
     end
     self.state:problem(name.span, "UndeclaredVariable", "variable '" .. name.text .. "' not declared")
   end
@@ -259,7 +276,16 @@ local function Frame:indexed(object: Expression?, key: syntax.Expr, write: boole
   end
   const adjusted? = self.state:adjust(index, expected, term)
   if adjusted == nil then return nil end
-  if not write then self.state:require_nominal(result) end
+  if not write then
+    -- Genuine Lua writes may have stored anything, so a read checks each element.
+    if not guardable(result) then
+      const stored = term == "map indexing" and "map values" or "array elements"
+      self.state:problem(object.span, "UnguardedRead", "cannot read " .. stored .. " of type '" .. result:required():display() ..
+                         "' because the type has no sound runtime guard")
+      return nil
+    end
+    self.state:require_nominal(result)
+  end
   return Access(PlacePlan.index(base, adjusted), result, nil)
 end
 

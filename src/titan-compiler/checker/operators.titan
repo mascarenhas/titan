@@ -290,6 +290,11 @@ local function State:unary(span: source.Span, op: syntax.UnaryOp, input: Express
       const collection = self:adjust(input, ty, "length")
       return Expression(integer_type, span, ExpressionKind.length(collection), token)
     end
+    case ty when map(key) then
+      self:problem(span, "LengthType", "trying to take the length of a map with key type " .. key:display() ..
+                   " instead of an integer-keyed map")
+      return nil
+    end
     self:problem(span, "LengthType", "trying to take the length of a " .. input.ty:display() ..
                  " instead of an array, integer-keyed map, string, C array, or counted owned C array")
     return nil

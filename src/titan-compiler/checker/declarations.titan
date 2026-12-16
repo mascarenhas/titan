@@ -232,8 +232,14 @@ local function State:reserve_type(decl: syntax.Decl, id: syntax.Identifier, cate
     when union_type() then other = "union"
     when interface_type() then other = "interface"
     end
-    self:problem(decl.span, "DuplicateType", category .. " '" .. name .. "' conflicts with " .. other ..
-                 " declared at " .. location(previous.span))
+    const at = location(previous.span)
+    if category == "type alias" and other == category then
+      self:problem(decl.span, "DuplicateType", "duplicate type alias for " .. name .. ", previous one at " .. at)
+    elseif category == "interface" and other == category then
+      self:problem(decl.span, "DuplicateType", "duplicate interface '" .. name .. "', previous one at " .. at)
+    else
+      self:problem(decl.span, "DuplicateType", category .. " '" .. name .. "' conflicts with " .. other .. " declared at " .. at)
+    end
     return false
   end
   self.defs.type_decls[name] = decl
@@ -280,8 +286,9 @@ local function State:prepare_types()
     case decl.kind
     when alias(name) then
       if self.defs.type_decls[name.text] == decl then
-        const ty? = self:type_alias(self.defs.aliases[name.text])
-        if ty and not decl.is_local then self:public_type(decl.span, ty) end
+        const alias = self.defs.aliases[name.text]
+        const ty? = self:type_alias(alias)
+        if ty and not decl.is_local then self:public_type(alias.target.span, ty) end
       end
     end
   end

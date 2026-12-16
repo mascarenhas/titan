@@ -1231,9 +1231,31 @@ end
 
 local record Mismatches text: string end
 
-local function Mismatches:case(body: string, wanted: string)
-  const got = callable_problems(body)
+local function Mismatches:same(body: string, got: string, wanted: string)
   if got ~= wanted then self.text = self.text .. "\nfor " .. body .. "\n  expected " .. wanted .. "\n  got      " .. got end
+end
+
+local function Mismatches:case(body: string, wanted: string)
+  self:same(body, callable_problems(body), wanted)
+end
+
+-- A module the case imports through a direct ".titan" edge.
+local record Provider
+  const name: string
+  const text: string
+end
+
+-- Every diagnostic of a module over its source-visible providers, one line each.
+local function Mismatches:module(text: string, wanted: string, providers: (const {Provider})?)
+  const imports: {checker.Imported} = {}
+  if providers then
+    for i = 1, #providers do imports[i] = checked(inspect(parse(providers[i].name, providers[i].text), {})):source_view() end
+  end
+  const result = inspect(parse("test", text), imports as const {checker.Imported})
+  test.assert(result.checked == nil or #result.issues == 0)
+  local got = ""
+  for i = 1, #result.issues do got = got .. message(result.issues[i]) .. "\n" end
+  self:same(text, got, wanted)
 end
 
 -- C functions and C variadics at Titan's callable boundaries: decay only to
@@ -1294,11 +1316,491 @@ function test_callable_c_boundaries(_: test.Context)
                 "test.titan:2:26: type error: a variadic parameter cannot use type foreign callable_int because it has " ..
                 "no supported variadic-value representation\ntest.titan:2:68: " .. open)
   if out.text ~= "" then raise out.text end
-  -- Lua's own TValue shares the input and output tail descriptor.
+  -- Lua's own TValue shares the input and output tail descriptor, so its
+  -- elements unpack, index and forward like boxed values.
   checked(inspect(parse("test", [[foreign import "titan/ffi.h"
 local function take(...: foreign TValue): nil
   return nil
 end
 local function give(): (...: foreign TValue)
+end
+local function sink(...: foreign TValue): integer
+  local a, b = ...
+  local c, d = ...[1], ...[2]
+  local x: value, y: value, z: value, w: value = a, b, c, d
+  return #{x, y, z, w}
+end
+local function relay(...: foreign TValue): (...: foreign TValue) return ... end
+local function pass(...: foreign TValue): integer
+  return sink(...) + sink(relay(...))
 end]]), {}))
+end
+
+-- Header-backed checker semantics: C locals and definite assignment, C keys
+-- and pointer elements in Lua containers, C iterator and close slots,
+-- target-evaluated array extents, foreign aliases across source imports and C
+-- type tests.
+function test_semantic_c_cases(_: test.Context)
+  const out = Mismatches("")
+  -- definite_assignment/160_1
+  out:module([[foreign import "semantics.h"
+function bad()
+    local unused_void: foreign void
+    local unused_void_alias: foreign da_void
+end
+]],
+             [[test.titan:3:11: type error: local variable 'unused_void' cannot have C void type
+test.titan:4:11: type error: local variable 'unused_void_alias' cannot have C void type
+]], nil)
+  out:module([[foreign import "semantics.h"
+function bad()
+    local unused_raw: foreign da_raw_fn
+end
+]],
+             [[test.titan:3:11: type error: local variable 'unused_raw' cannot have raw C function type
+]], nil)
+  -- definite_assignment/206_1
+  out:module([[foreign import "semantics.h"
+function bad()
+    local a: foreign da_arr
+    local b: foreign int[]
+    local c: foreign da_fam
+    local d: foreign da_const_plain
+    local e: foreign da_const_field
+    local f: foreign da_const_arr_field
+    local g: foreign da_nested_const
+    local h: foreign da_nested_fam
+    local i: foreign da_const_union
+end
+]],
+             [[test.titan:3:11: type error: local variable 'a' of C array type 'foreign da_arr' requires an initializer
+test.titan:4:11: type error: declaration of local variable 'b' requires a complete C array type, but 'foreign int[]' has no known extent
+test.titan:5:11: type error: local variable 'c' of non-assignable C aggregate type 'foreign da_fam' requires an initializer
+test.titan:6:11: type error: local variable 'd' of non-assignable C aggregate type 'foreign da_const_plain' requires an initializer
+test.titan:7:11: type error: local variable 'e' of non-assignable C aggregate type 'foreign da_const_field' requires an initializer
+test.titan:8:11: type error: local variable 'f' of non-assignable C aggregate type 'foreign da_const_arr_field' requires an initializer
+test.titan:9:11: type error: local variable 'g' of non-assignable C aggregate type 'foreign da_nested_const' requires an initializer
+test.titan:10:11: type error: local variable 'h' of non-assignable C aggregate type 'foreign da_nested_fam' requires an initializer
+test.titan:11:11: type error: local variable 'i' of non-assignable C aggregate type 'foreign da_const_union' requires an initializer
+]], nil)
+  -- definite_assignment/242_1
+  out:module([[foreign import "semantics.h"
+function bad()
+    local a: foreign da_inline_const
+    local b: foreign da_nested_inline_const
+    local c: foreign da_inline_const_union
+    local d: foreign da_nested_const_union
+    local e: foreign da_const_tag_member
+    local f: foreign da_const_ptr_member
+    local g: foreign da_const_ptr_to_const
+    local h: foreign da_const_fnptr
+    local i: foreign da_const_ptr_arr
+    local j: foreign da_anon_struct_const
+    local k: foreign da_anon_const_bitfield
+end
+]],
+             [[test.titan:3:11: type error: local variable 'a' of non-assignable C aggregate type 'foreign da_inline_const' requires an initializer
+test.titan:4:11: type error: local variable 'b' of non-assignable C aggregate type 'foreign da_nested_inline_const' requires an initializer
+test.titan:5:11: type error: local variable 'c' of non-assignable C aggregate type 'foreign da_inline_const_union' requires an initializer
+test.titan:6:11: type error: local variable 'd' of non-assignable C aggregate type 'foreign da_nested_const_union' requires an initializer
+test.titan:7:11: type error: local variable 'e' of non-assignable C aggregate type 'foreign da_const_tag_member' requires an initializer
+test.titan:8:11: type error: local variable 'f' of non-assignable C aggregate type 'foreign da_const_ptr_member' requires an initializer
+test.titan:9:11: type error: local variable 'g' of non-assignable C aggregate type 'foreign da_const_ptr_to_const' requires an initializer
+test.titan:10:11: type error: local variable 'h' of non-assignable C aggregate type 'foreign da_const_fnptr' requires an initializer
+test.titan:11:11: type error: local variable 'i' of non-assignable C aggregate type 'foreign da_const_ptr_arr' requires an initializer
+test.titan:12:11: type error: local variable 'j' of non-assignable C aggregate type 'foreign da_anon_struct_const' requires an initializer
+test.titan:13:11: type error: local variable 'k' of non-assignable C aggregate type 'foreign da_anon_const_bitfield' requires an initializer
+]], nil)
+  -- definite_assignment/242_2
+  out:module([[foreign import "semantics.h"
+function good(): integer
+    local a: foreign da_ptr_to_const
+    local b: foreign da_mut_fnptr
+    local c: foreign da_ptr_to_const_arr
+    local d: foreign da_anon_mut_bitfield
+    a = ffi.da_get_p2c()
+    b = ffi.da_get_fn()
+    c = ffi.da_get_pa()
+    d = ffi.da_get_bf()
+    local _ = b
+    local _ = c
+    return (a.x as integer) + (d.x as integer)
+end
+]],
+             [[]], nil)
+  -- definite_assignment/242_3
+  out:module([[local dep = import "dep.titan"
+function bad()
+    local s: foreign da_inline_const
+    local u: foreign da_inline_const_union
+    local b: foreign da_anon_const_bitfield
+    local _ = dep.Holder
+end
+]],
+             [[test.titan:3:11: type error: local variable 's' of non-assignable C aggregate type 'foreign da_inline_const' requires an initializer
+test.titan:4:11: type error: local variable 'u' of non-assignable C aggregate type 'foreign da_inline_const_union' requires an initializer
+test.titan:5:11: type error: local variable 'b' of non-assignable C aggregate type 'foreign da_anon_const_bitfield' requires an initializer
+test.titan:6:19: type error: trying to access record type 'dep.Holder' as a first-class value
+]], {Provider("dep", [[foreign import "semantics.h"
+record Holder
+    const item: foreign da_inline_const
+end
+]])})
+  -- definite_assignment/242_4
+  out:module([[foreign import "semantics.h"
+function ok(): integer return 1 end
+]],
+             [[]], nil)
+  -- definite_assignment/242_5
+  out:module([[foreign import "semantics.h"
+function bad()
+    local s: foreign da_inline_const
+    local b: foreign da_anon_const_bitfield
+end
+]],
+             [[test.titan:3:11: type error: local variable 's' of non-assignable C aggregate type 'foreign da_inline_const' requires an initializer
+test.titan:4:11: type error: local variable 'b' of non-assignable C aggregate type 'foreign da_anon_const_bitfield' requires an initializer
+]], nil)
+  -- definite_assignment/407_1
+  out:module([[foreign import "semantics.h"
+foreign function ok_ptr(): *da_int
+    local p: *da_int
+    return p
+end
+]],
+             [[]], nil)
+  -- definite_assignment/407_2
+  out:module([[foreign import "semantics.h"
+foreign function bad_int(): da_int
+    local x: da_int
+    x = 1
+    return x
+end
+]],
+             [[test.titan:3:11: type error: a local declaration inside a foreign function requires an initializer
+]], nil)
+  -- definite_assignment/407_3
+  out:module([[foreign import "semantics.h"
+foreign function bad_mixed(): da_int
+    local x: da_int, p: *da_int
+    x = 1
+    return x
+end
+]],
+             [[test.titan:3:11: type error: a local declaration inside a foreign function requires an initializer
+]], nil)
+  -- definite_assignment/536_1
+  out:module([[foreign import "semantics.h"
+function bad(): integer
+    local b: foreign da_box
+    return ffi.da_read(b) as integer
+end
+]],
+             [[test.titan:4:24: type error: local variable 'b' may be uninitialized when used
+]], nil)
+  -- definite_assignment/536_2
+  out:module([[foreign import "semantics.h"
+function bad()
+    local b: foreign da_box
+    ffi.da_fill(b)
+end
+]],
+             [[test.titan:4:17: type error: local variable 'b' may be uninitialized when used
+]], nil)
+  -- definite_assignment/56_1
+  out:module([[foreign import "titan/ffi.h" foreign import "semantics.h"
+record Box
+    const n: integer
+end
+union Tag
+    none()
+    some(integer)
+end
+interface Named
+    n: integer
+end
+function all_types<|T|>(t: T): integer
+    local i: integer
+    local f: float
+    local b: boolean
+    local s: string
+    local arr: {integer}
+    local carr: const {integer}
+    local marr: const? {integer}
+    local mp: {string: integer}
+    local fn: function(): integer
+    local rec: Box
+    local u: Tag
+    local iface: Named
+    local gen: T
+    local ci: foreign int
+    local ek: foreign da_kind
+    local st: foreign da_pair
+    local cp: foreign da_const_ptr_field
+    local cu: foreign da_num
+    local own: owned *da_pair
+    local tv: foreign TValue
+
+    i = 1
+    f = 2.0
+    b = true
+    s = "ok"
+    arr = {1}
+    carr = {2}
+    marr = arr
+    mp = {["k"] = 3}
+    fn = function(): integer return 4 end
+    rec = Box(5)
+    u = Tag.some(6)
+    iface = rec
+    gen = t
+    ci = 7 as foreign int
+    ek = ffi.da_make_kind()
+    st = ffi.da_make_pair()
+    cp = ffi.da_make_cp()
+    cu = ffi.da_make_num()
+    own = foreign da_pair.new()
+    tv = 1
+
+    local _ = gen
+    local _ = cp
+    local _ = cu
+    local _ = own
+    local _ = tv
+    local _ = carr
+    local _ = marr
+    local _ = mp
+    local _ = u
+    local _ = b
+    return i + (f as integer) + #s + #arr + fn() + iface.n
+        + (ci as integer) + (ek as integer) + (st.x as integer)
+end
+]],
+             [[]], nil)
+  -- dense_arrays/347_2
+  out:module([[foreign import "semantics.h"
+
+function noninteger_map(m: {float: string}): integer
+    return #m
+end
+
+local function c_integer_map(
+    m: {foreign ffi_int: string}
+): integer
+    return #m
+end
+]],
+             [[test.titan:4:12: type error: trying to take the length of a map with key type float instead of an integer-keyed map
+test.titan:10:12: type error: trying to take the length of a map with key type foreign ffi_int instead of an integer-keyed map
+]], nil)
+  -- for_in/327_1
+  out:module([[foreign import "semantics.h"
+
+function run(): nil
+    for p: foreign ffi_int_ptr in ffi.ffi_next, nil, nil, ffi.ffi_close do
+    end
+    return nil
+end
+]],
+             [[]], nil)
+  -- grammar_semantics/132_1
+  out:module([[foreign import "titan/ffi.h"
+local function pointer(): foreign *Udata
+    return M as foreign *Udata
+end
+]],
+             [[]], nil)
+  -- grammar_semantics/95_1
+  out:module([[foreign import "semantics.h"
+local function use()
+    local fixed = foreign int.new_array(ffi.COUNT)
+    local owner: owned int[] = foreign int.new_array(ffi.COUNT)
+    local zero = foreign int.new_array(ffi.ZERO)
+    local dynamic = foreign int.new_array(ffi.DYNAMIC)
+    local huge = foreign int.new_array(ffi.HUGE)
+    local negative = foreign int.new_array(ffi.NEGATIVE)
+    local cast_count = foreign int.new_array(ffi.TRUNCATED as foreign unsigned char)
+    local integer_count = foreign int.new_array(ffi.COUNT as integer)
+end
+]],
+             [[]], nil)
+  -- source_import_local_visibility/453_1
+  out:module([[local provider = import "source_alias_provider.titan"
+foreign type Pointer = *Wide
+local type Composite = provider.WideFunction?
+function inspect(): integer return 1 end
+]],
+             [[]], {Provider("source_alias_provider", [[foreign import "semantics.h"
+foreign type Wide = source_alias_wide_enum
+local type WideArray = {foreign Wide}
+local type WideMap = {string: WideArray}
+local type WideFunction = function (WideMap): integer
+]])})
+  -- source_import_local_visibility/497_1
+  out:module([[local provider =
+    import "source_probe_input_provider.titan"
+
+function inspect(): integer
+    local right = provider.left() as foreign *Right
+    if right == nil then return -1 end
+    return 1
+end
+]],
+             [[]], {Provider("source_probe_input_provider", [[foreign import "semantics.h"
+foreign type Left = SourceProbeInputLeft
+foreign type Right = SourceProbeInputRight
+
+local function left(): foreign *Left
+    return ffi.source_probe_input_left()
+end
+]])})
+  -- type_aliases/392_1
+  out:module([[foreign import "semantics.h"
+type Public = (foreign ffi_int)
+foreign type Private = ffi_int
+
+local function keep(x: foreign Private): foreign Private
+    return x
+end
+]],
+             [[test.titan:2:6: type error: type alias 'Public' cannot name a direct foreign type; use 'foreign type'
+]], nil)
+  -- type_relations_soundness/236_1
+  out:module([[foreign import "semantics.h"
+
+function bridge(): integer
+    local source: {float} = {2.0}
+    local middle: {foreign ffi_double} = source
+    local final: {integer} = middle
+    return final[1]
+end
+]],
+             [[test.titan:5:42: type error: types in declaration of local variable middle do not match, expected { foreign ffi_double } but found { float }
+test.titan:6:30: type error: types in declaration of local variable final do not match, expected { integer } but found { foreign ffi_double }
+]], nil)
+  -- type_relations_soundness/437_1
+  out:module([[foreign import "semantics.h"
+
+function read_array(): integer
+    local one = 1 as foreign ffi_int
+    local xs: {foreign ffi_int} = {one}
+    return xs[1]
+end
+
+function read_map(): integer
+    local one = 1 as foreign ffi_int
+    local map: {string: foreign ffi_int} = {
+        ["one"] = one
+    }
+    return map["one"]
+end
+]],
+             [[]], nil)
+  -- type_relations_soundness/460_1
+  out:module([[foreign import "semantics.h"
+
+local function implicit(v: value): nil
+    local pointer: foreign *ffi_int = v
+end
+
+local function compare(
+    pointer: foreign *ffi_int,
+    dynamic: value
+): boolean
+    return pointer == dynamic
+end
+
+local function construct(
+    pointer: foreign *ffi_int
+): {foreign *ffi_int}
+    return {pointer}
+end
+
+local function raw(pointer: foreign *ffi_int): nil
+end
+
+local function expose(): value
+    return raw
+end
+]],
+             [[test.titan:4:39: type error: types in declaration of local variable pointer do not match, expected foreign *ffi_int but found value
+test.titan:11:12: type error: C binary operator '==' requires arithmetic operands, object pointers, a pointer and nil, or matching function pointers (found 'foreign *ffi_int' and 'value')
+test.titan:17:12: type error: cannot construct an array with element type foreign *ffi_int because genuine Lua writes have no sound dynamic coercion for that type
+test.titan:24:12: type error: types in return do not match, expected value but found function (foreign *ffi_int): nil
+]], nil)
+  -- type_relations_soundness/498_1
+  out:module([[foreign import "semantics.h"
+
+local function read_array(
+    pointers: {foreign *ffi_int}
+)
+    local pointer = pointers[1]
+end
+
+local function read_map(
+    pointers: {string: foreign *ffi_int}
+)
+    local pointer = pointers["one"]
+end
+]],
+             [[test.titan:6:21: type error: cannot read array elements of type 'foreign *ffi_int' because the type has no sound runtime guard
+test.titan:12:21: type error: cannot read map values of type 'foreign *ffi_int' because the type has no sound runtime guard
+]], nil)
+  -- type_relations_soundness/521_1
+  out:module([[foreign import "semantics.h"
+
+local function write_array(
+    pointers: {foreign *ffi_int},
+    pointer: foreign *ffi_int
+)
+    pointers[1] = pointer
+end
+
+local function write_map(
+    pointer: foreign *ffi_int
+)
+    local pointers: {string: foreign *ffi_int} = {
+        ["one"] = pointer,
+    }
+    pointers["two"] = pointer
+end
+]],
+             [[]], nil)
+  -- type_tests/127_1
+  out:module([[foreign import "semantics.h"
+function array(v: value): boolean
+    return v is foreign test_array
+end
+]],
+             [[test.titan:3:12: type error: cannot cast 'value' to 'foreign test_array'
+]], nil)
+  -- type_tests/127_2
+  out:module([[foreign import "semantics.h"
+function aggregate(v: value): boolean
+    return v is foreign test_record
+end
+]],
+             [[test.titan:3:12: type error: cannot cast 'value' to 'foreign test_record'
+]], nil)
+  -- type_tests/97_1
+  out:module([[foreign import "titan/ffi.h" foreign import "semantics.h"
+
+function c_integer(v: value): boolean
+    return v is foreign ffi_int
+end
+function c_float(v: value): boolean
+    return v is foreign ffi_double
+end
+function c_pointer(v: value): boolean
+    return v is foreign ffi_void_ptr
+end
+function c_userdata(v: value): boolean
+    return v is foreign *Udata
+end
+function c_tvalue(v: value): boolean
+    return v is foreign TValue
+end
+]],
+             [[]], nil)
+  if out.text ~= "" then raise out.text end
 end

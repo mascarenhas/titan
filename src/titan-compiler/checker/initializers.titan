@@ -96,6 +96,10 @@ local function Initializer:deliver(reason: string?, exposed: boolean, ty: types.
   return reason
 end
 
+local function Initializer:project(reason: string?, exposed: boolean, slot: types.Projection): string?
+  return self:deliver(self:deliver(reason, exposed, slot.source_type), exposed, slot.target_type)
+end
+
 local function Initializer:pair(a: Expression, b: Expression, exposed: boolean): string?
   const first?, second? = self:visit(a, exposed), self:visit(b, exposed)
   return first or second
@@ -130,10 +134,11 @@ local function Initializer:visit(expr: Expression, exposed: boolean): string?
   when instantiate(input) then reason = self:visit(input, exposed)
   when type_test(input) then self:visit(input, exposed)
   when expand(input, slots, tail) then
-    -- An expansion delivers each slot and its open tail, not its first type.
+    -- An expansion delivers each produced slot and its open tail, not its
+    -- first type; a source type keeps its own methods even when widened.
     const cause? = self:visit(input, exposed)
-    for i = 1, #slots do reason = reason or self:deliver(cause, exposed, slots[i].target_type) end
-    if tail then reason = reason or self:deliver(cause, exposed, tail.element.target_type) end
+    for i = 1, #slots do reason = reason or self:project(cause, exposed, slots[i]) end
+    if tail then reason = reason or self:project(cause, exposed, tail.element) end
     return reason
   when spread(origin, element, first, last) then
     case origin

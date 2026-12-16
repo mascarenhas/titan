@@ -1601,6 +1601,19 @@ record Outer item: Scalar end]]):declared_interface())
   end
 end
 
+function test_expansion_owner_methods(_: test.Context)
+  const owner = checker.Imported.public(library([[function make_pair<|T|>(): (integer, T) raise "never" end
+function use(a: value): integer return 1 end
+function use2(a: value, b: value): integer return 2 end]]):declared_interface())
+  const own = "local u=import 'utils'\nrecord Own n: integer end\nfunction Own:get(): integer return self.n end\n"
+  -- The second slot widens an Own with methods of this module to value.
+  const problem = expect_error(inspect(assemble(file("app", own .. "local r = u.use2(u.make_pair<|Own|>())", 1)), {owner}),
+                               "InitializerDependency")
+  test.assert(problem:format() == "app.titan:4:11: type error: module variable initializer cannot reference this " ..
+              "module's variables, functions, or methods", problem:format())
+  checked(inspect(assemble(file("app", own .. "local r = u.use(u.make_pair<|Own|>())", 1)), {owner}))
+end
+
 function test_constrained_projection_requirements(_: test.Context)
   const owner = library([[interface Show function render():string end
 record Printer text:string end

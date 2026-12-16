@@ -140,7 +140,8 @@ local function State:question(q: cmodel.Query): cmodel.Declaration?
   end
   -- A completion transform consumes a closed catalog. It cannot add a query
   -- or project the result of looking up the same spelling in another module.
-  self:problem(q.span, "MissingCDeclaration", "unknown C declaration: " .. q.name)
+  if q.type_only then self:problem(q.span, "MissingCDeclaration", "foreign type '" .. q.name .. "' is not declared")
+  else self:problem(q.span, "MissingCDeclaration", "unknown C declaration: " .. q.name) end
   return nil
 end
 

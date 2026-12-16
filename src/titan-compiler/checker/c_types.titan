@@ -92,10 +92,14 @@ local function State:c_parameter(written: syntax.TypeSyntax): cmodel.CType?
   return ty
 end
 
-local function State:c_annotation(written: syntax.TypeSyntax): types.Type?
+local function State:c_annotation(written: syntax.TypeSyntax, object: syntax.Identifier?): types.Type?
   const ty? = self:c_type(written)
   if not ty then return nil end
-  if c_void(ty) then self:problem(written.span, "VoidValue", "void is not a value type"); return nil end
+  if c_void(ty) then
+    if object then self:problem(object.span, "LocalCType", "local variable '" .. object.text .. "' cannot have C void type")
+    else self:problem(written.span, "VoidValue", "void is not a value type") end
+    return nil
+  end
   case cmodel.normalized(ty) when tag(origin, _, complete) then
     if not complete then
       self:problem(written.span, "IncompleteType", "incomplete C type '" .. origin.name .. "'")

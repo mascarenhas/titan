@@ -162,7 +162,14 @@ local function Frame:c_pointer_op(span: source.Span, op: syntax.BinaryOp, a: Exp
       const ty = self.raw and types.Type.foreign(self.state:c_builtin("int", token)) or boolean_type
       return Expression(ty, span, ExpressionKind.compare(op, as_c(a, l), as_c(b, r), types.Comparison.foreign()), token)
     end
-    self.state:problem(span, "Incomparable", "incompatible C pointer comparison")
+    if p and q then
+      self.state:problem(span, "Incomparable", "incompatible C pointer comparison")
+    else
+      const operands = equality and "arithmetic operands, object pointers, a pointer and nil, or matching function pointers"
+                       or "arithmetic operands or qualification-compatible object pointers"
+      self.state:problem(span, "Incomparable", "C binary operator '" .. token:text() .. "' requires " .. operands ..
+                         " (found '" .. a.ty:display() .. "' and '" .. b.ty:display() .. "')")
+    end
     return nil
   end
   local result: cmodel.CType?

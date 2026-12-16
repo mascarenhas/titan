@@ -102,7 +102,7 @@ end
 -- same finite prefix and dynamic run as argument lists and returns.
 local function Frame:positional_item(item: syntax.Expr, expected: types.Type?, index: integer, count: integer,
                                     map: boolean, use: Selection?): (Expression?, types.Type?)
-  const role = map and "map value initializer" or "array initializer"
+  const role = map and "positional map initializer" or "array initializer"
   const want? = closed(expected, use)
   if index == count and (call_syntax(item) or is_run(item)) then
     local prepared: {Expression}?
@@ -130,7 +130,10 @@ local function Frame:positional_item(item: syntax.Expr, expected: types.Type?, i
   const input? = self:component(item, want, expected, use)
   if not input then return nil, nil end
   const element = want or settle(expected, use, input.ty:required())
-  return self.state:adjust(input, element, role .. " at position " .. index), element
+  -- A written element type checks the item in place; inferred elements are
+  -- reconciled afterwards and name the item's position.
+  const label = (want and not use) and role or role .. " at position " .. index
+  return self.state:adjust(input, element, label), element
 end
 
 -- A computed key selects before its value, and every field before the next.
@@ -181,21 +184,8 @@ end
 
 -- Genuine Lua writes into an Array are checked dynamically, and a raw C
 -- pointer anywhere in the element type has no such check.
-local function lua_writable(ty: types.Type): boolean
-  case ty
-  when callable(sig) then
-    for i = 1, #sig.inputs do if not lua_writable(sig.inputs[i]) then return false end end
-    for i = 1, #sig.results do if not lua_writable(sig.results[i]) then return false end end
-    return (not sig.vararg or lua_writable(sig.vararg)) and (not sig.flex or lua_writable(sig.flex))
-  when option(inner) then return lua_writable(inner)
-  when array(_, item) then return lua_writable(item)
-  when map(key, item) then return lua_writable(key) and lua_writable(item)
-  else return guardable(ty)
-  end
-end
-
 local function State:array_writer(span: source.Span, element: types.Type?)
-  if not element or lua_writable(element) then return end
+  if not element or guardable(element) then return end
   local shown = element
   case element when foreign(raw) then shown = types.Type.foreign(cmodel.normalized(raw)) end
   self:problem(span, "ArrayWriter", "cannot construct an array with element type " .. shown:display() ..

@@ -1,0 +1,345 @@
+-- Checker semantics of statements, values and declarations: const values,
+-- definite assignment, defer and error handling, generic for, dense Arrays,
+-- type aliases, relations, type tests and source-import visibility.
+local test = import "test"
+local strings = import "string"
+local diagnostic = import "titan-compiler.diagnostic"
+local source = import "titan-compiler.source"
+local syntax = import "titan-compiler.syntax"
+local parser = import "titan-compiler.parser"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+local checker = import "titan-compiler.checker"
+
+local record Never end
+function Never:cancelled(): boolean return false end
+
+local function destination(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+      {target.Scalar("int", 32, 4, 3, true)}, {})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function message(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem:format()
+  when external(_, _, text) then return text
+  end
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then raise message(issues[1])
+  end
+end
+
+-- A provider module of a multi-module case.
+local record Module
+  const name: string
+  const text: string
+end
+
+-- Written imports bind positionally. A '.titan' edge sees the source view;
+-- every checked provider is a reachable public owner that can name its
+-- private members in diagnostics.
+local record Graph
+  const checked: {string: checker.CheckedModule}
+end
+
+function Graph:cancelled(): boolean return false end
+
+function Graph:public_view(module: string): types.InterfaceSnapshot?
+  const found? = self.checked[module]
+  if found then return found:declared_interface() end
+  return nil
+end
+
+function Graph:private_label(module: string, owner: string?, name: string): string?
+  const found? = self.checked[module]
+  if found then return found:private_label(owner, name) end
+  return nil
+end
+
+local function imports_of(module: syntax.ModuleSyntax, graph: Graph): (const {checker.Imported}, boolean)
+  const out: {checker.Imported} = {}
+  for i = 1, #module.declarations do
+    case module.declarations[i].kind
+    when import_module(_, path) then
+      const name, required = syntax.normalize_import(path)
+      const found? = graph.checked[name]
+      if not found then return out as const {checker.Imported}, false end
+      if required then out[#out + 1] = found:source_view()
+      else out[#out + 1] = checker.Imported.public(found:declared_interface()) end
+    end
+  end
+  return out as const {checker.Imported}, true
+end
+
+local function parse(name: string, text: string, graph: Graph): syntax.ModuleSyntax
+  const file = source.SourceFile(name .. ".titan", "/src/" .. name .. ".titan", text, 1)
+  return ok(checker.assemble(name, {ok(parser.parse_request(file, graph))}))
+end
+
+local function check(tree: syntax.ModuleSyntax, imports: const {checker.Imported}, graph: Graph): checker.Check
+  return ok(checker.check(tree, imports, destination(), nil, graph, nil, graph, graph))
+end
+
+-- Check each provider once every module it imports is available.
+local function graph_of(providers: (const {Module})?): Graph
+  const graph = Graph({})
+  if not providers then return graph end
+  for _ = 1, #providers do
+    for i = 1, #providers do
+      const provider = providers[i]
+      if not graph.checked[provider.name] then
+        const tree = parse(provider.name, provider.text, graph)
+        const imports, complete = imports_of(tree, graph)
+        if complete then
+          const result = check(tree, imports, graph)
+          if #result.issues > 0 then raise message(result.issues[1]) end
+          graph.checked[provider.name] = result.checked
+        end
+      end
+    end
+  end
+  return graph
+end
+
+local function check_main(text: string, providers: (const {Module})?): checker.Check
+  const graph = graph_of(providers)
+  const tree = parse("test", text, graph)
+  return check(tree, imports_of(tree, graph), graph)
+end
+
+-- Every diagnostic of module `test`, one formatted line each.
+local function diagnostics(text: string, providers: (const {Module})?): string
+  const result = check_main(text, providers)
+  local out = ""
+  for i = 1, #result.issues do out = out .. message(result.issues[i]) .. "\n" end
+  test.assert(out == "" or not result.checked)
+  return out
+end
+
+-- The exact diagnostics of a case, or none for an accepted one.
+local function diagnoses(text: string, wanted: string, providers: (const {Module})?)
+  const got = diagnostics(text, providers)
+  test.assert(got == wanted, "for\n" .. text .. "expected\n" .. wanted .. "got\n" .. got)
+end
+
+local function program(text: string, providers: (const {Module})?): checker.CheckedModule
+  const result = check_main(text, providers)
+  if #result.issues > 0 then raise message(result.issues[1]) .. " in\n" .. text end
+  return result.checked
+end
+
+local function find_fn(module: checker.CheckedModule, name: string): checker.Function
+  for i = 1, #module.functions do
+    const fn = module.functions[i]
+    if fn.symbol:qualified_name() == name then return fn end
+  end
+  raise "missing function " .. name
+end
+
+local function statement(module: checker.CheckedModule, name: string, index: integer): checker.Statement
+  return find_fn(module, name).body.statements[index]
+end
+
+local function values_of(stmt: checker.Statement): const {checker.Expression}
+  case stmt.kind
+  when bind(_, values) then return values
+  when assign(_, values) then return values
+  when return_values(values) then return values
+  when evaluate(expr) then return {expr}
+  else raise "statement carries no values: " .. stmt.span:text()
+  end
+end
+
+local function bindings_of(stmt: checker.Statement): const {checker.Binding}
+  case stmt.kind when bind(bindings) then return bindings
+  else raise "missing binding: " .. stmt.span:text() end
+end
+
+-- The first value of a function's final return.
+local function returned(module: checker.CheckedModule, name: string): checker.Expression
+  const body = find_fn(module, name).body.statements
+  return values_of(body[#body])[1]
+end
+
+local function list(items: {string}): string
+  local text = ""
+  for i = 1, #items do text = text .. (i > 1 and "," or "") .. items[i] end
+  return text
+end
+
+local function conversion_text(conversion: types.Conversion): string
+  case conversion
+  when identity() then return "identity"
+  when present() then return "present"
+  when strict(ty) then return "strict(" .. ty:display() .. ")"
+  when dynamic(ty) then return "dynamic(" .. ty:display() .. ")"
+  when test(ty) then return "test(" .. ty:display() .. ")"
+  when int_to_float() then return "int_to_float"
+  when wrap(ty) then return "wrap(" .. ty:display() .. ")"
+  when foreign(ty) then return "foreign(" .. types.Type.foreign(ty):display() .. ")"
+  when to_tvalue() then return "to_tvalue"
+  when from_tvalue(ty) then return "from_tvalue(" .. ty:display() .. ")"
+  when to_udata() then return "to_udata"
+  when from_udata(ty) then return "from_udata(" .. ty:display() .. ")"
+  end
+end
+
+local function absence_text(absent: types.Absence): string
+  case absent
+  when keep_nil() then return "keep_nil"
+  when require_present() then return "present"
+  when map_absent(conversion) then return "map_absent(" .. conversion_text(conversion) .. ")"
+  end
+end
+
+local function plan_text(plan: types.Adjustment): string
+  case plan
+  when scalar(conversion) then return conversion_text(conversion)
+  when from_foreign(ty) then return "from_foreign(" .. ty:display() .. ")"
+  when borrow(ty) then return "borrow(" .. types.Type.foreign(ty):display() .. ")"
+  when view(ty) then return "view(" .. ty:display() .. ")"
+  when callable() then return "callable"
+  when wrapper(_, interface_type) then return "wrapper(" .. interface_type:display() .. ")"
+  when unwrap(concrete) then return "unwrap(" .. concrete:display() .. ")"
+  when optional(absent, wrap_target, inner) then
+    return "optional(" .. absence_text(absent) .. "," .. (wrap_target and "wrap" or "keep") .. "," .. plan_text(inner) .. ")"
+  when array_freeze(in_place) then return in_place and "array_freeze(in_place)" or "array_freeze"
+  when array_check(qualifier) then return "array_check(" .. types.Type.array(qualifier, types.Type.value()):display() .. ")"
+  end
+end
+
+local function projection_text(item: types.Projection): string
+  local text = plan_text(item.adjustment) .. ":" .. item.target_type:display()
+  if item.nil_fill == true then text = text .. "?fill"
+  elseif item.nil_fill == false then text = text .. "!present" end
+  return text
+end
+
+local function place_text(place: checker.PlacePlan): string
+  case place
+  when binding(binding) then return binding.name
+  when field(receiver, item) then return shape(receiver) .. "." .. item.name
+  when index(receiver, key) then return shape(receiver) .. "[" .. shape(key) .. "]"
+  when global(module, name) then return module .. "." .. name
+  else return "c"
+  end
+end
+
+-- A compact rendering of a checked expression tree: the semantic plans a
+-- test pins, not source spelling.
+local function shape(expr: checker.Expression): string
+  case expr.kind
+  when constant() then return expr.span:text()
+  when read(place) then return place_text(place)
+  when convert(source_expr, plan) then return conversion_text(plan) .. "(" .. shape(source_expr) .. ")"
+  when adjust(input, plan) then return "adjust " .. plan_text(plan) .. "(" .. shape(input) .. ")"
+  when call(plan) then
+    case plan.callee when direct(fn) then return fn:qualified_name() .. "()" end
+    return "call()"
+  when expand(input, slots, tail) then
+    const parts: {string} = {}
+    for i = 1, #slots do parts[i] = projection_text(slots[i]) end
+    local text = "expand(" .. shape(input) .. ";" .. list(parts)
+    if tail then text = text .. ";tail@" .. tail.first .. " " .. projection_text(tail.element) end
+    return text .. ")"
+  when array(items) then
+    const parts: {string} = {}
+    for i = 1, #items do parts[i] = shape(items[i]) end
+    return "{" .. list(parts) .. "}"
+  when map(entries) then
+    const parts: {string} = {}
+    for i = 1, #entries do parts[i] = "[" .. shape(entries[i].key) .. "]=" .. shape(entries[i].item) end
+    return "{" .. list(parts) .. "}"
+  when type_test(input, ty, plan) then return "is " .. ty:display() .. " by " .. plan_text(plan) .. "(" .. shape(input) .. ")"
+  when lambda(closure) then return "lambda " .. types.Type.callable(closure.signature):display()
+  else return "<" .. expr.span:text() .. ">"
+  end
+end
+
+-- The shape of one statement's values, each with its type.
+local function shapes(stmt: checker.Statement): string
+  const items = values_of(stmt)
+  const out: {string} = {}
+  for i = 1, #items do out[i] = shape(items[i]) .. " : " .. items[i].ty:display() end
+  return list(out)
+end
+
+local function same(got: string, wanted: string, what: string?)
+  test.assert(got == wanted, (what or "shape") .. ":\n  expected " .. wanted .. "\n  got      " .. got)
+end
+local function iterator_text(plan: checker.IteratorPlan): string
+  const slots: {string} = {}
+  for i = 1, #plan.slots do slots[i] = plan.slots[i]:display() end
+  const bound: {string} = {}
+  for i = 1, #plan.bindings do
+    const item = plan.bindings[i]
+    bound[i] = item.binding.name .. ":" .. item.binding.ty:display() .. "<-" .. item.source_type:display() .. " by " .. plan_text(item.adjustment)
+  end
+  local text = "slots[" .. list(slots) .. "] sig " .. types.Type.callable(plan.signature):display() .. " bind[" .. list(bound) .. "]"
+  const state? = plan.state
+  if state then text = text .. " state " .. plan_text(state) end
+  const initial? = plan.initial
+  if initial then text = text .. " initial " .. plan_text(initial) end
+  const close? = plan.close
+  if close then
+    text = text .. " close " .. types.Type.callable(close.signature):display() .. (close.optional and " optional" or "")
+  end
+  const values: {string} = {}
+  for i = 1, #plan.values do values[i] = shape(plan.values[i]) .. ":" .. plan.values[i].ty:display() end
+  return text .. " values[" .. list(values) .. "]"
+end
+
+-- Whether each Array freeze among the values reuses its fresh source in place.
+local function freezes(module: checker.CheckedModule, values: const {checker.Expression}, indent: string): string
+  local out = ""
+  for i = 1, #values do
+    case values[i].kind when adjust(_, plan) then
+      case plan when array_freeze() then
+        out = out .. indent .. "  " .. (module:consumes_array(plan) and "in place" or "copy") .. "\n"
+      end
+    end
+  end
+  return out
+end
+
+-- The value plans of a block's declarations, assignments, returns, calls and
+-- generic for loops, one statement per line.
+local function block_plans(module: checker.CheckedModule, statements: const {checker.Statement}, indent: string): string
+  local out = ""
+  for i = 1, #statements do
+    const stmt = statements[i]
+    case stmt.kind
+    when bind(bindings, values) then
+      const names: {string} = {}
+      for j = 1, #bindings do
+        names[j] = (bindings[j].is_const and "const " or "") .. bindings[j].name .. ":" .. bindings[j].ty:display()
+      end
+      const written = #values > 0 and " = " .. shapes(stmt) or ""
+      out = out .. indent .. "bind " .. list(names) .. written .. "\n" .. freezes(module, values, indent)
+    when assign() then out = out .. indent .. "assign " .. shapes(stmt) .. "\n"
+    when return_values(values) then out = out .. indent .. "return " .. shapes(stmt) .. "\n" .. freezes(module, values, indent)
+    when evaluate() then out = out .. indent .. "eval " .. shapes(stmt) .. "\n"
+    when iterate(plan, body) then
+      out = out .. indent .. "iterate " .. iterator_text(plan) .. "\n" .. block_plans(module, body.statements, indent .. "  ")
+    end
+  end
+  return out
+end
+
+-- Every function's value plans in an accepted program.
+local function plans(text: string, wanted: string)
+  const module = program(text)
+  local got = ""
+  for i = 1, #module.functions do
+    const fn = module.functions[i]
+    got = got .. "function " .. fn.symbol:qualified_name() .. "\n" .. block_plans(module, fn.body.statements, "  ")
+  end
+  same(got, wanted, "plans")
+end

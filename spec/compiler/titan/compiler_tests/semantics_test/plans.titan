@@ -1,0 +1,696 @@
+-- Const locals, Array freezes and in-place linear builders (S0 const_values_spec.lua @29, @77, @112, @245, @267, @301, @404).
+function test_const_value_plans(_: test.Context)
+  plans([[function read(): integer?
+    local pending: integer?
+    return pending
+end
+
+
+function read_many(): (integer?, string?)
+    local first: integer?, second: string?
+    return first, second
+end
+]], [[function read
+  bind pending:integer?
+  return pending : integer?
+function read_many
+  bind first:integer?,second:string?
+  return first : integer?,second : string?
+]])
+  plans([[function good(): integer
+    local const answer = 42
+    return answer
+end
+]], [[function good
+  bind const answer:integer = 42 : integer
+  return answer : integer
+]])
+  plans([[function answer(flag: boolean): integer
+    local pending: integer?
+    if flag then
+        pending = 42
+    else
+        pending = 0
+    end
+    const answer = pending
+    return answer
+end
+]], [[function answer
+  bind pending:integer?
+  bind const answer:integer = present(pending) : integer
+  return answer : integer
+]])
+  plans([[function make(): const { integer }
+    return { 10, 20 }
+end
+]], [[function make
+  return {10,20} : const { integer }
+]])
+  plans([[function freeze(items: { integer }): const { integer }
+    return items as const { integer }
+end
+
+function can_freeze(items: { integer }): boolean
+    return items is const { integer }
+end
+]], [[function freeze
+  return adjust array_freeze(items) : const { integer }
+    copy
+function can_freeze
+  return is const { integer } by array_freeze(items) : boolean
+]])
+  plans([[local function increment(input: integer): integer
+    return input + 1
+end
+
+local function observe(items: { integer }): integer
+    return #items
+end
+
+function linear(): const { integer }
+    local items = { 1, 2 }
+    return items as const { integer }
+end
+
+function builder(count: integer): const { integer }
+    local items: { integer } = {}
+    for index = 1, count do
+        items[#items + 1] = increment(index)
+    end
+    if #items ~= count then
+        raise "builder length mismatch"
+    end
+    local tail = items[#items]
+    if tail ~= count + 1 then
+        raise "builder element mismatch"
+    end
+    return items as const { integer }
+end
+
+function unrelated_closure(): const { integer }
+    local items = { 1, 2 }
+    local answer = function(): integer
+        return 42
+    end
+    local ignored = answer()
+    return items as const { integer }
+end
+
+function escaped(): const { integer }
+    local items = { 1, 2 }
+    local alias = items
+    return items as const { integer }
+end
+
+function passed(): const { integer }
+    local items = { 1, 2 }
+    local length = observe(items)
+    return items as const { integer }
+end
+
+function captured(): const { integer }
+    local items = { 1, 2 }
+    local length = function(): integer
+        return #items
+    end
+    return items as const { integer }
+end
+
+function rebound(): const { integer }
+    local items = { 1, 2 }
+    items = { 3, 4 }
+    return items as const { integer }
+end
+
+function used_after(): const { integer }
+    local items = { 1, 2 }
+    const frozen = items as const { integer }
+    items[1] = 3
+    return frozen
+end
+]], [[function increment
+  return <input + 1> : integer
+function observe
+  return <#items> : integer
+function linear
+  bind items:{ integer } = {1,2} : { integer }
+  return adjust array_freeze(items) : const { integer }
+    in place
+function builder
+  bind items:{ integer } = {} : { integer }
+  bind tail:integer = present(items[<#items>]) : integer
+  return adjust array_freeze(items) : const { integer }
+    in place
+function unrelated_closure
+  bind items:{ integer } = {1,2} : { integer }
+  bind answer:function (): integer = lambda function (): integer : function (): integer
+  bind ignored:integer = call() : integer
+  return adjust array_freeze(items) : const { integer }
+    in place
+function escaped
+  bind items:{ integer } = {1,2} : { integer }
+  bind alias:{ integer } = items : { integer }
+  return adjust array_freeze(items) : const { integer }
+    copy
+function passed
+  bind items:{ integer } = {1,2} : { integer }
+  bind length:integer = observe() : integer
+  return adjust array_freeze(items) : const { integer }
+    copy
+function captured
+  bind items:{ integer } = {1,2} : { integer }
+  bind length:function (): integer = lambda function (): integer : function (): integer
+  return adjust array_freeze(items) : const { integer }
+    copy
+function rebound
+  bind items:{ integer } = {1,2} : { integer }
+  assign {3,4} : { integer }
+  return adjust array_freeze(items) : const { integer }
+    copy
+function used_after
+  bind items:{ integer } = {1,2} : { integer }
+  bind const frozen:const { integer } = adjust array_freeze(items) : const { integer }
+    copy
+  assign wrap(integer?)(3) : integer?
+  return frozen : const { integer }
+]])
+  plans([[local function consume(items: const { integer }): integer
+    return #items
+end
+
+function call_consumer(count: integer): integer
+    local items: { integer } = {}
+    for index = 1, count do
+        items[index] = index
+    end
+    local frozen = items as const { integer }
+    return consume(frozen)
+end
+
+function value_return(): value
+    local items = { 1, 2 }
+    local frozen = items as const { integer }
+    return frozen
+end
+
+function nested_argument(): integer
+    local items = { 1, 2 }
+    return consume(items as const { integer })
+end
+
+function converted_return(): value
+    local items = { 1, 2 }
+    return items as const { integer }
+end
+
+local function build(count: integer): { integer }
+    local items: { integer } = {}
+    for index = 1, count do
+        items[index] = index
+    end
+    return items
+end
+
+function linear_call(count: integer): const { integer }
+    local frozen = build(count) as const { integer }
+    return frozen
+end
+]], [[function consume
+  return <#items> : integer
+function call_consumer
+  bind items:{ integer } = {} : { integer }
+  bind frozen:const { integer } = adjust array_freeze(items) : const { integer }
+    in place
+  return consume() : integer
+function value_return
+  bind items:{ integer } = {1,2} : { integer }
+  bind frozen:const { integer } = adjust array_freeze(items) : const { integer }
+    in place
+  return wrap(value)(frozen) : value
+function nested_argument
+  bind items:{ integer } = {1,2} : { integer }
+  return consume() : integer
+function converted_return
+  bind items:{ integer } = {1,2} : { integer }
+  return wrap(value)(adjust array_freeze(items)) : value
+function build
+  bind items:{ integer } = {} : { integer }
+  return items : { integer }
+function linear_call
+  bind frozen:const { integer } = adjust array_freeze(build()) : const { integer }
+    in place
+  return frozen : const { integer }
+]])
+end
+
+-- Constructor shapes, positional Map results and linear Array returns (S0 dense_arrays_spec.lua @62, @146, @185, @207, @238, @257, @272, @547, @582, @606).
+function test_dense_array_plans(_: test.Context)
+  plans([[function use(): nil
+    local empty = {}
+    local nils = { nil }
+    local keyed = { [1] = 2 }
+    return nil
+end
+]], [[function use
+  bind empty:{ integer } = {} : { integer }
+  bind nils:{ nil } = {nil} : { nil }
+  bind keyed:{ integer : integer } = {[1]=2} : { integer : integer }
+  return nil : nil
+]])
+  plans([[function use(): nil
+    local m: {float: float} = { [1] = 2 }
+    return nil
+end
+]], [[function use
+  bind m:{ float : float } = {[int_to_float(1)]=int_to_float(2)} : { float : float }
+  return nil : nil
+]])
+  plans([[function pair(): (integer, integer)
+    return 2, 3
+end
+
+function use(): nil
+    local a: {integer} = { 1, pair() }
+    local m: {integer: integer} = { 1, pair() }
+    return nil
+end
+]], [[function pair
+  return 2 : integer,3 : integer
+function use
+  bind a:{ integer } = {1,expand(pair();identity:integer,identity:integer)} : { integer }
+  bind m:{ integer : integer } = {[1]=1,[pair()]=expand(pair();identity:integer,identity:integer)} : { integer : integer }
+  return nil : nil
+]])
+  plans([[function values(): (...: integer)
+end
+
+function flexible(): {integer: integer}
+    return { 1, values() }
+end
+
+function contextual(f: value): {integer: integer}
+    return { 1, f() }
+end
+]], [[function values
+function flexible
+  return {[1]=1,[values()]=expand(values();;tail@1 identity:integer)} : { integer : integer }
+function contextual
+  return {[1]=1,[f()]=expand(call();;tail@1 identity:integer)} : { integer : integer }
+]])
+  plans([[function values(): (...: integer)
+end
+
+function collect(): {integer: float}
+    return { 1, values() }
+end
+]], [[function values
+function collect
+  return {[1]=int_to_float(1),[values()]=expand(values();;tail@1 int_to_float:float)} : { integer : float }
+]])
+  plans([[function collect(...: string): {integer: string}
+    return { "head", ... }
+end
+]], [[function collect
+  return {["head"]="head",[...]=expand(<...>;;tail@1 identity:string)} : { integer : string }
+]])
+  plans([[function pair(): (integer, integer)
+    return 1, 2
+end
+
+function use(): nil
+    local m: {integer: integer} = { pair(), (pair()) }
+    return nil
+end
+]], [[function pair
+  return 1 : integer,2 : integer
+function use
+  bind m:{ integer : integer } = {[pair()]=pair(),[(pair())]=pair()} : { integer : integer }
+  return nil : nil
+]])
+  plans([[function make_fresh(): {integer}
+    return { 1, 2, 3 }
+end
+
+function make_builder(): {integer}
+    local a: {integer} = {}
+    a[1] = 10
+    a[2] = 20
+    return a
+end
+
+function use(): nil
+    local c1: const {integer} = make_fresh()
+    local c2: const {integer} = make_builder()
+    return nil
+end
+]], [[function make_fresh
+  return {1,2,3} : { integer }
+function make_builder
+  bind a:{ integer } = {} : { integer }
+  assign wrap(integer?)(10) : integer?
+  assign wrap(integer?)(20) : integer?
+  return a : { integer }
+function use
+  bind c1:const { integer } = adjust array_freeze(make_fresh()) : const { integer }
+    in place
+  bind c2:const { integer } = adjust array_freeze(make_builder()) : const { integer }
+    in place
+  return nil : nil
+]])
+  plans([[function escape_via_alias(sink: {{integer}}): {integer}
+    local a: {integer} = {}
+    sink[1] = a
+    return a
+end
+
+function use(sink: {{integer}}): nil
+    local c: const {integer} = escape_via_alias(sink) as const {integer}
+    return nil
+end
+]], [[function escape_via_alias
+  bind a:{ integer } = {} : { integer }
+  assign wrap({ integer }?)(a) : { integer }?
+  return a : { integer }
+function use
+  bind c:const { integer } = adjust array_freeze(escape_via_alias()) : const { integer }
+    copy
+  return nil : nil
+]])
+  plans([[function producer(): {integer}
+    return { 1, 2, 3 }
+end
+
+function use(): function (): ({integer})
+    local f = producer
+    return f
+end
+]], [[function producer
+  return {1,2,3} : { integer }
+function use
+  bind f:function (): { integer } = test.producer : function (): { integer }
+  return f : function (): { integer }
+]])
+end
+
+-- Generic for tuple slots, iterator signatures, bindings and close calls (S0 for_in_spec.lua @23, @147, @169, @194, @214, @263, @284, @311, @347, @370).
+function test_iterator_plans(_: test.Context)
+  plans([[function next_line(_: nil): string?
+    return nil
+end
+
+function run(): nil
+    for line: string in next_line do
+    end
+    return nil
+end
+]], [[function next_line
+  return wrap(string?)(nil) : string?
+function run
+  iterate slots[function (nil): string?,nil,nil,nil] sig function (nil): string? bind[line:string<-string by identity] state identity values[test.next_line:function (nil): string?]
+  return nil : nil
+]])
+  plans([[function step(): (...: integer)
+end
+
+function run(): nil
+    for n: integer in step do
+    end
+    return nil
+end
+]], [[function step
+function run
+  iterate slots[function (): (...: integer),nil,nil,nil] sig function (): (...: integer) bind[n:integer<-integer by identity] values[test.step:function (): (...: integer)]
+  return nil : nil
+]])
+  plans([[function step(): (integer?, ...: string)
+    return nil
+end
+
+function run(): nil
+    for n: integer, a: string?, b: string in step do
+    end
+    return nil
+end
+]], [[function step
+  return wrap(integer?)(nil) : integer?
+function run
+  iterate slots[function (): (integer?, ...: string),nil,nil,nil] sig function (): (integer?, ...: string) bind[n:integer<-integer by identity,a:string?<-string? by identity,b:string<-string? by present] values[test.step:function (): (integer?, ...: string)]
+  return nil : nil
+]])
+  plans([[function step(): integer?
+    return nil
+end
+
+function run(): nil
+    for n: integer in step, nil, nil, nil, 99 do
+    end
+    return nil
+end
+]], [[function step
+  return wrap(integer?)(nil) : integer?
+function run
+  iterate slots[function (): integer?,nil,nil,nil] sig function (): integer? bind[n:integer<-integer by identity] values[test.step:function (): integer?,nil:nil,nil:nil,nil:nil,99:integer]
+  return nil : nil
+]])
+  plans([[function step(): integer?
+    return nil
+end
+
+function close(): (integer, ...: string)
+    return 1
+end
+
+function run(): nil
+    for n: integer in step, nil, nil, close do
+    end
+    return nil
+end
+]], [[function step
+  return wrap(integer?)(nil) : integer?
+function close
+  return 1 : integer
+function run
+  iterate slots[function (): integer?,nil,nil,function (): (integer, ...: string)] sig function (): integer? bind[n:integer<-integer by identity] close function (): (integer, ...: string) values[test.step:function (): integer?,nil:nil,nil:nil,test.close:function (): (integer, ...: string)]
+  return nil : nil
+]])
+  plans([[function run(nextv: value, closev: value): nil
+    for n: integer, label: string in nextv, nil, nil, closev do
+    end
+    return nil
+end
+]], [[function run
+  iterate slots[value,nil,nil,value] sig function (): (integer?, string) bind[n:integer<-integer by identity,label:string<-string by identity] close function (): () optional values[nextv:value,nil:nil,nil:nil,closev:value]
+  return nil : nil
+]])
+  plans([[function run(factory: value): nil
+    for n: integer, label: string? in factory(7, "ctx") do
+    end
+    return nil
+end
+]], [[function run
+  iterate slots[value,value,value,value] sig function (value, value): (integer?, string?) bind[n:integer<-integer by identity,label:string?<-string? by identity] state identity initial identity close function (value): () optional values[call():value]
+  return nil : nil
+]])
+  plans([[function run(nextv: value): nil
+    for n: integer in nextv, "ctx", 0 do
+    end
+    return nil
+end
+]], [[function run
+  iterate slots[value,string,integer,nil] sig function (string, integer): integer? bind[n:integer<-integer by identity] state identity initial identity values[nextv:value,"ctx":string,0:integer]
+  return nil : nil
+]])
+  plans([[function step(limit: value, n: value): value
+    return nil
+end
+
+function run(...: value): nil
+    for x: value in step, ... do
+    end
+    return nil
+end
+]], [[function step
+  return wrap(value)(nil) : value
+function run
+  iterate slots[function (value, value): value,value,value,nil] sig function (value, value): value bind[x:value<-value by identity] state identity initial identity values[test.step:function (value, value): value,expand(<...>;identity:value?fill,identity:value?fill):value]
+  return nil : nil
+]])
+  plans([[function step(_: nil, n: integer): integer?
+    return nil
+end
+
+function close(_: nil): nil
+    return nil
+end
+
+function run(...: function (nil): nil): nil
+    for x: integer in step, nil, 0, ... do
+    end
+    return nil
+end
+]], [[function step
+  return wrap(integer?)(nil) : integer?
+function close
+  return nil : nil
+function run
+  iterate slots[function (nil, integer): integer?,nil,integer,function (nil): nil] sig function (nil, integer): integer? bind[x:integer<-integer by identity] state identity initial identity close function (nil): nil values[test.step:function (nil, integer): integer?,nil:nil,0:integer,expand(<...>;identity:function (nil): nil!present):function (nil): nil]
+  return nil : nil
+]])
+end
+
+-- Module namespace members (S0 grammar_semantics_spec.lua @43).
+function test_module_namespace_plans(_: test.Context)
+  plans([[local count: integer = 17
+local end: integer = 4
+function read(): integer
+    local count = 99
+    M.count = M.count + 1
+    return M.count + M.end
+end
+]], [[function read
+  bind count:integer = 99 : integer
+  assign <M.count + 1> : integer
+  return <M.count + M.end> : integer
+]])
+end
+
+-- Aliases resolve to their target types (S0 type_aliases_spec.lua @30, @53).
+function test_alias_plans(_: test.Context)
+  plans([[type Count = integer
+type AlsoCount = Count
+type Counter = function (Count): AlsoCount
+
+function id(x: AlsoCount): Count
+    return x
+end
+]], [[function id
+  return x : integer
+]])
+  plans([[function id(x: Number): Number
+    return x
+end
+
+record Box
+    data: Number
+end
+
+type OtherNumber = Number
+type Number = integer
+]], [[function id
+  return x : integer
+function Box.new
+  return <record Box
+    data: Number
+end> : test.Box
+]])
+end
+
+-- Truthiness, Option sinks, open runs and callable comparisons (S0 type_relations_soundness_spec.lua @29, @82, @150, @331, @376).
+function test_relation_plans(_: test.Context)
+  plans([[function negate(a: value): boolean
+    return not a
+end
+function conjoin(a: value, b: value): boolean
+    return a and b
+end
+function disjoin(a: value, b: value): boolean
+    return a or b
+end
+function boolean_default(a: value)
+    local result = a or false
+end
+function strict(a: value): boolean
+    return a
+end
+function optional<|T|>(a: T?): boolean
+    return not a
+end
+]], [[function negate
+  return <not a> : boolean
+function conjoin
+  return <a and b> : boolean
+function disjoin
+  return <a or b> : boolean
+function boolean_default
+  bind result:value = <a or false> : value
+function strict
+  return strict(boolean)(a) : boolean
+function optional
+  return <not a> : boolean
+]])
+  plans([[function identity(x: integer)
+    local y: integer = x
+end
+
+function force(x: integer?)
+    local y: float = x
+end
+
+function wrap(x: integer)
+    local y: float? = x
+end
+]], [[function identity
+  bind y:integer = x : integer
+function force
+  bind y:float = adjust optional(present,keep,int_to_float)(x) : float
+function wrap
+  bind y:float? = adjust optional(keep_nil,wrap,int_to_float)(x) : float?
+]])
+  plans([[function produce(): (...: integer?)
+    return 1
+end
+
+function inferred(): {integer}
+    return {produce()}
+end
+
+function contextual(): {float}
+    local values: {float} = {produce()}
+    return values
+end
+]], [[function produce
+  return <1> : integer?
+function inferred
+  return {expand(produce();;tail@1 present:integer)} : { integer }
+function contextual
+  bind values:{ float } = {expand(produce();;tail@1 optional(present,keep,int_to_float):float)} : { float }
+  return values : { float }
+]])
+  plans([[local function short(x: integer): integer
+    return x
+end
+
+function observations(
+    values: {integer},
+    entries: {string: integer}
+): (integer, integer, boolean, boolean)
+    local narrow: function (integer): integer = short
+    local wide: function (integer, integer): integer = short
+    return values[1], entries["x"],
+        narrow == wide, wide == narrow
+end
+]], [[function short
+  return x : integer
+function observations
+  bind narrow:function (integer): integer = test.short : function (integer): integer
+  bind wide:function (integer, integer): integer = adjust callable(test.short) : function (integer, integer): integer
+  return present(values[1]) : integer,present(entries["x"]) : integer,<narrow == wide> : boolean,<wide == narrow> : boolean
+]])
+  plans([[function fn(candidate: boolean?): boolean
+    return candidate == nil
+end
+]], [[function fn
+  return <candidate == nil> : boolean
+]])
+end
+
+-- Admitted type tests (S0 type_tests_spec.lua @17).
+function test_type_test_plans(_: test.Context)
+  plans([[function is_integer(v: value): boolean
+    return v is integer
+end
+]], [[function is_integer
+  return is integer by dynamic(integer)(v) : boolean
+]])
+end
+
