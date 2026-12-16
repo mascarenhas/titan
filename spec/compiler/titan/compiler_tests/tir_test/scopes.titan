@@ -116,4 +116,53 @@ function test_scope_publication_authenticates_pack_and_all_exits(_: test.Context
                       {entry, body, fail, ab, cleanup, cont, rethrow, drop},
                       {home, err_home, trace_home}, {region})
   rejected(verifier.semantic(graph(fn, tir.Phase.semantic()), After(nil)), "ScopeLifetime")
+
+  -- Reusing the exact verified tir.Inst retraction object in a pre-protect
+  -- block alongside the legitimate cleanup occurrence must also be rejected.
+  const entry2, post_pub, body2, fail2, ab2 = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const cleanup2, cont2, rethrow2, drop2 = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const region2 = tir.Region(nil, nil, cleanup2, {home, err_home, trace_home})
+  const pub_out = tir.Def(item, nil, span)
+  const pub_in = tir.Def(item, nil, span)
+  const err_a, trace_a = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  const err_b, trace_b = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  const err_c, trace_c = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  const err_d, trace_d = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  const pub_fail = tir.Block(span)
+  pub_fail:seal(tir.Body({err_b, trace_b}, {}, tir.Term.propagate(err_b, trace_b), nil, nil))
+  const shared_retract = tir.Inst({}, tir.Op.scope_retract(tir.ScopePlace.local_storage(home), pub_in), span)
+  entry2:seal(tir.Body({}, {}, tir.Term.invoke(tir.Op.scope_publish(tir.ScopePlace.local_storage(home)),
+      result_edge(post_pub, {pub_out}), result_edge(pub_fail, {err_a, trace_a}), nil, span), nil, nil))
+  post_pub:seal(tir.Body({pub_in}, {shared_retract}, tir.Term.invoke(tir.Op.protect(region2, body2),
+      tir.ExitEdge({}, tir.Edge(body2, {})),
+      tir.ExitEdge({err_c, trace_c}, tir.Edge(fail2, {err_c, trace_c})),
+      tir.Edge(ab2, {}), span), nil, nil))
+  body2:seal(tir.Body({}, {tir.Inst({}, tir.Op.save_exit(region2, fall_act), span)},
+      tir.Term.leave(region2, tir.Edge(cleanup2, {})), region2, nil))
+  fail2:seal(tir.Body({err_d, trace_d}, {
+      tir.Inst({}, tir.Op.store(err_home, err_d), span),
+      tir.Inst({}, tir.Op.store(trace_home, trace_d), span),
+      tir.Inst({}, tir.Op.save_exit(region2, prop_act), span),
+    }, tir.Term.jump(tir.Edge(cleanup2, {})), nil, nil))
+  ab2:seal(tir.Body({}, {tir.Inst({}, tir.Op.save_exit(region2, unw_act), span)},
+      tir.Term.jump(tir.Edge(cleanup2, {})), nil, nil))
+  cleanup2:seal(tir.Body({}, {
+      shared_retract,
+      tir.Inst({}, tir.Op.resume_exit(region2), span),
+    }, tir.Term.dispatch(region2, {
+      tir.Resume(fall_act, tir.Edge(cont2, {})),
+      tir.Resume(prop_act, tir.Edge(rethrow2, {})),
+      tir.Resume(unw_act, tir.Edge(drop2, {})),
+    }), nil, nil))
+  cont2:seal(tir.Body({}, {}, tir.Term.ret({}), nil, nil))
+  const e_load2, t_load2 = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  rethrow2:seal(tir.Body({}, {
+      tir.Inst({e_load2}, tir.Op.load(err_home), span),
+      tir.Inst({t_load2}, tir.Op.load(trace_home), span),
+    }, tir.Term.raise_error(e_load2, tir.TraceMode.rethrow(t_load2), nil, span), nil, nil))
+  drop2:seal(tir.Body({}, {}, tir.Term.unwind(), nil, nil))
+  const fn2 = tir.Func(scalar_symbol({}, {}), tir.Role.body(), nil, entry2,
+                       {entry2, post_pub, pub_fail, body2, fail2, ab2, cleanup2, cont2, rethrow2, drop2},
+                       {home, err_home, trace_home}, {region2})
+  rejected(verifier.semantic(graph(fn2, tir.Phase.semantic()), After(nil)), "ScopeLifetime")
 end

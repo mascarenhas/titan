@@ -6,6 +6,7 @@ local record Slots
   const contents: {tir.Home: DefSet}
   const pins: {tir.Home: boolean}
   const cells: {tir.Home: boolean}
+  const ranges: {tir.Def: tir.Home}
 end
 
 local record State
@@ -88,7 +89,7 @@ local function saved_homes(action: tir.Action, visit: function(tir.Home))
 end
 
 local function before(node: Node, states: {Node: State}, fn: tir.Func): Slots
-  const slots, live = Slots({}, {}, {}, {}), states[node].live_in
+  const slots, live = Slots({}, {}, {}, {}, {}), states[node].live_in
   if node.block == fn.entry then
     for i = 1, #fn.homes do
       case fn.homes[i].kind when external() then slots.initialized[fn.homes[i]] = true end
@@ -103,6 +104,7 @@ local function before(node: Node, states: {Node: State}, fn: tir.Func): Slots
         for home in iteration.pairs(previous.initialized) do slots.initialized[home] = true end
         for home in iteration.pairs(previous.pins) do slots.pins[home] = true end
         for home in iteration.pairs(previous.cells) do slots.cells[home] = true end
+        for def, home in iteration.pairs(previous.ranges) do slots.ranges[def] = home end
         for home, names in iteration.pairs(previous.contents) do
           slots.contents[home] = incoming_values(arc, live, names)
         end
@@ -115,6 +117,9 @@ local function before(node: Node, states: {Node: State}, fn: tir.Func): Slots
         end
         for home in iteration.pairs(slots.cells) do
           if not previous.cells[home] then slots.cells[home] = nil end
+        end
+        for def, home in iteration.pairs(slots.ranges) do
+          if previous.ranges[def] ~= home then slots.ranges[def] = nil end
         end
         for home, common in iteration.pairs(slots.contents) do
           const incoming? = previous.contents[home]
@@ -152,13 +157,22 @@ local function Slots:replace(home: tir.Home, input: tir.Def?)
   when root_slot() then
     if input and input.rep then self.contents[home] = {[input] = true}
     else self.contents[home] = nil end
+  when tail_backing() then invalidate_ranges(self, home)
   end
   if input then self.initialized[home] = true else self.initialized[home] = nil end
 end
 
-local function update(slots: Slots, op: tir.Op, homes: const {tir.Home})
+local function update(slots: Slots, op: tir.Op, outputs: (const {tir.Def})?, homes: const {tir.Home})
   case op
-  when flex_begin(home) then slots.initialized[home] = true
+  when flex_begin(home) then slots.initialized[home] = true; invalidate_ranges(slots, home)
+  when flex_finish(home) then invalidate_ranges(slots, home)
+  when run_range(origin) then
+    if outputs and #outputs >= 1 then
+      case origin
+      when dots(home) then if home then slots.ranges[outputs[1]] = home end
+      when buffer(home) then slots.ranges[outputs[1]] = home
+      end
+    end
   when store(home, input) then slots:replace(home, input)
   when root_publish(home, input) then slots:replace(home, input)
   when root_clear(home) then
@@ -169,7 +183,11 @@ local function update(slots: Slots, op: tir.Op, homes: const {tir.Home})
       for i = 1, #homes do
         const candidate = homes[i]
         case candidate.kind
-        when tail_backing(roots) then if roots == home then slots.initialized[candidate] = nil end
+        when tail_backing(roots) then
+          if roots == home then
+            slots.initialized[candidate] = nil
+            invalidate_ranges(slots, candidate)
+          end
         end
       end
     end
@@ -197,6 +215,8 @@ local function changed_slots(old: Slots?, slots: Slots): boolean
     if not prior or not same_set(prior, names) then return true end
   end
   for home in iteration.pairs(old.contents) do if not slots.contents[home] then return true end end
+  for def, home in iteration.pairs(slots.ranges) do if old.ranges[def] ~= home then return true end end
+  for def in iteration.pairs(old.ranges) do if not slots.ranges[def] then return true end end
   return false
 end
 
@@ -208,7 +228,10 @@ local function Graph:slot_contents(states: {Node: State})
       const node = self.order[i]
       const state = states[node]
       const slots, code = before(node, states, self.fn), node.body.instructions
-      for j = 1, #code do update(slots, code[j].op, self.fn.homes) end
+      for j = 1, #code do update(slots, code[j].op, code[j].outputs, self.fn.homes) end
+      case node.body.terminator
+      when invoke(op) then tail_invalidate(slots, op, node)
+      end
       if changed_slots(state.out, slots) then state.out, changed = slots, true end
     end
   end
@@ -252,9 +275,10 @@ local function Graph:check_storage(node: Node, states: {Node: State})
   for i = #code, 1, -1 do position = i; code[i].op:each_input(use) end
   for i = 1, #code + 1 do
     local operation: tir.Op?
+    local outputs: (const {tir.Def})?
     local span = node.block.span
     if i <= #code then
-      operation, span = code[i].op, code[i].span
+      operation, outputs, span = code[i].op, code[i].outputs, code[i].span
       case operation
       when save_exit(_, action) then
         saved_homes(action, function(home: tir.Home)
@@ -287,7 +311,7 @@ local function Graph:check_storage(node: Node, states: {Node: State})
           end
         end
       end
-      update(slots, operation, self.fn.homes)
+      update(slots, operation, outputs, self.fn.homes)
     end
   end
   if #node.outgoing == 0 then
@@ -327,7 +351,7 @@ local function Graph:storage()
         const inst = node.body.instructions[j]
         cell_use(slots, inst.op, inst.span)
         tail_use(slots, inst.op, inst.span)
-        update(slots, inst.op, self.fn.homes)
+        update(slots, inst.op, inst.outputs, self.fn.homes)
       end
       case node.body.terminator
       when invoke(op, _, _, _, span) then cell_use(slots, op, span); tail_use(slots, op, span)

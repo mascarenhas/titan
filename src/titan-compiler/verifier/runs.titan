@@ -170,16 +170,41 @@ end
 -- A failed call has not produced a run. Only its normal edge can grant
 -- access to the caller-owned destination. Inline calls instead establish
 -- the same promise through flex_begin and their successful return paths.
-local function tail_output(slots: Slots, op: tir.Op, origin: Node)
+local function invalidate_ranges(slots: Slots, home: tir.Home)
+  for def, owner in iteration.pairs(slots.ranges) do
+    if owner == home then slots.ranges[def] = nil end
+  end
+end
+
+local function tail_target(op: tir.Op, origin: Node): tir.Home?
   case op
-  when pack(home) then slots.initialized[home] = true
-  when direct(_, _, _, _, _, result) then if result then slots.initialized[result.home] = true end
-  when indirect(_, _, _, _, _, result) then if result then slots.initialized[result.home] = true end
+  when pack(home) then return home
+  when flex_push(home) then return home
+  when flex_append(home) then return home
+  when direct(_, _, _, _, _, result) then return result and result.home
+  when indirect(_, _, _, _, _, result) then return result and result.home
   when native_call(symbol) then
     if symbol.erased.flex then
       const code = origin.body.instructions
-      case code[#code].op when tail_results(result) then slots.initialized[result.home] = true end
+      case code[#code].op when tail_results(result) then return result.home end
     end
+  end
+  return nil
+end
+
+local function tail_invalidate(slots: Slots, op: tir.Op, origin: Node)
+  const home? = tail_target(op, origin)
+  if home then invalidate_ranges(slots, home) end
+end
+
+local function tail_output(slots: Slots, op: tir.Op, origin: Node)
+  const home? = tail_target(op, origin)
+  if home then
+    invalidate_ranges(slots, home)
+    case op
+    when flex_push() then
+    when flex_append() then
+    else slots.initialized[home] = true end
   end
 end
 
@@ -194,11 +219,24 @@ local function tail_source(slots: Slots, origin: tir.RunSource, span: source.Spa
   end
 end
 
+local function tail_run(slots: Slots, run: tir.Run, span: source.Span)
+  local home: tir.Home?
+  case run.source
+  when dots(target) then home = target
+  when buffer(target) then home = target
+  end
+  if not home then return end
+  tail_ready(slots, home, span)
+  if slots.ranges[run.first] ~= home then
+    raise problem(span, "UninitializedTail", "normalized descriptor was invalidated by clear or republish")
+  end
+end
+
 local function tail_use(slots: Slots, op: tir.Op, span: source.Span)
   case op
   when flex_finish(home) then tail_ready(slots, home, span)
   when flex_push(home) then tail_ready(slots, home, span)
-  when flex_append(home, rest) then tail_ready(slots, home, span); tail_source(slots, rest.run.source, span)
+  when flex_append(home, rest) then tail_ready(slots, home, span); tail_run(slots, rest.run, span)
   when tail_params(home) then tail_ready(slots, home, span)
   when tail_results(output) then tail_ready(slots, output.inherit, span)
   when direct(_, _, _, _, input, output) then
@@ -209,9 +247,9 @@ local function tail_use(slots: Slots, op: tir.Op, span: source.Span)
     if output then tail_ready(slots, output.inherit, span) end
   when dots_count(input) then tail_ready(slots, input, span)
   when run_range(source) then tail_source(slots, source, span)
-  when run_read(run) then tail_source(slots, run.source, span)
-  when pack(_, _, rest) then if rest then tail_source(slots, rest.run.source, span) end
-  when collect(_, _, rest) then if rest then tail_source(slots, rest.run.source, span) end
+  when run_read(run) then tail_run(slots, run, span)
+  when pack(_, _, rest) then if rest then tail_run(slots, rest.run, span) end
+  when collect(_, _, rest) then if rest then tail_run(slots, rest.run, span) end
   when save_exit(_, action) then
     case action when return_saved(_, tail) then tail_ready(slots, tail, span) end
   end

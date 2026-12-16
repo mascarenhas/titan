@@ -32,7 +32,12 @@ local record Graph
   const regions: {tir.Region: boolean}
   const order: {Node}
   placements: {tir.Def: boolean}?
-  retractions: {tir.Inst: boolean}?
+  retractions: {Node: {integer: boolean}}?
+end
+
+local function Graph:proven_retraction(node: Node, position: integer): boolean
+  const slots? = self.retractions and self.retractions[node]
+  return slots ~= nil and slots[position] == true
 end
 
 -- Declared types still live in static instruction evidence. No rigid
@@ -319,10 +324,9 @@ local function Cursor:use(def: tir.Def)
     if self.graph.module.physical and site.node.block == self.graph.fn.entry and site.position == 0 then
       const parameters = site.node.body.parameters
       allowed = def == parameters[1] or def == parameters[2] or def == parameters[3]
-    elseif self.position >= 1 and self.position <= #self.node.body.instructions and
-           self.graph.retractions and self.graph.retractions[self.node.body.instructions[self.position]] then
-      -- Only an exact retraction proven by Graph:publication resolves its token
-      -- from the shared activation environment rather than SSA values.
+    elseif self.graph:proven_retraction(self.node, self.position) then
+      -- Only the exact cleanup occurrence proven by Graph:publication resolves
+      -- its token from the shared activation environment rather than SSA values.
       allowed = true
     end
     if not allowed then raise problem(def.span, "OutlineUse", "SSA value escaped its activation; use a shared home") end
@@ -408,7 +412,7 @@ local function Graph:verify(cancel: diagnostic.Cancel): boolean
       if effect.raises or effect.suspends then raise problem(inst.span, "MissingInvoke", "nonlocal operation requires an invoke") end
       case inst.op
       when scope_retract() then
-        if not self.retractions or not self.retractions[inst] then
+        if not self:proven_retraction(node, j) then
           raise problem(inst.span, "ScopeLifetime", "scope retraction requires a matching publication")
         end
       end
