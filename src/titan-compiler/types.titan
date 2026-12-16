@@ -187,6 +187,17 @@ record Layout
   const fields: const {Storage}
 end
 
+union LinkInput
+  library(name: string)
+  framework(name: string)
+end
+
+--- One ordered stream per physical provider. Repeated names are meaningful.
+record LinkGroup
+  const provider: string
+  const inputs: const {LinkInput}
+end
+
 record InterfaceSnapshot
   const name: string
   const abi_key: string
@@ -195,6 +206,7 @@ record InterfaceSnapshot
   const layouts: const {Layout}
   const obligations: const {string}
   const docs: const {NamedDoc}
+  const link: LinkGroup?
 end
 
 union Requirement
