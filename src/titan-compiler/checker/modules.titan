@@ -353,7 +353,7 @@ local function State:program(): CheckedModule?
     dependencies = self.layouts as const {types.Layout},
     imported_shapes = self.imported_shapes as const {types.Export},
     method_spans = self.defs.method_spans,
-    cells = self:boxed_bindings(),
+    cells = self:boxed_bindings(), inlined = self.capture.inlined,
   }
 end
 
@@ -363,7 +363,7 @@ local function run(module: syntax.ModuleSyntax, imports: const {Imported}, desti
   const state: State = {
     module = module, destination = destination, cancel = cancel, top = scope(nil), first = {}, defs = definitions(),
     issues = {}, facts = {}, imports = {}, layouts = {}, layout_owners = {},
-    witnesses = {}, checking_pairs = {}, frontier = nil, capture = CaptureState({}, {}, {}),
+    witnesses = {}, checking_pairs = {}, frontier = nil, capture = CaptureState({}, {}, {}, {}),
     requirements = {}, required = {}, nominals = {}, owners = {},
     private_owners = {}, imported_shapes = {}, source_orders = {}, source_calls = {}, source_variables = {},
     catalog = public_catalog, registered = {}, retained = {}, probe = probe, c = nil, stopped = false,

@@ -273,6 +273,7 @@ record CheckedModule
   local const imported_shapes: const {types.Export}
   local const method_spans: {types.Callable: source.Span}
   local const cells: {Binding: boolean}
+  local const inlined: {Binding: boolean}
 end
 
 --- A write anywhere in the declaring function or its descendants can
@@ -280,6 +281,12 @@ end
 function CheckedModule:storage(binding: Binding): StorageClass
   if self.cells[binding] then return StorageClass.captured_cell() end
   return binding.storage
+end
+
+--- The binding crosses an inline frame, possibly as well as an escaping
+-- closure. Lowering can plan a local home without forcing an escaping cell.
+function CheckedModule:immediate_capture(binding: Binding): boolean
+  return self.inlined[binding] == true
 end
 
 --- Only lexical declarations in this module have an origin. A recovered

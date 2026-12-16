@@ -13,6 +13,7 @@ local record CaptureState
   const assigned: {Binding: boolean}
   const captured: {Binding: boolean}
   const addressed: {Binding: boolean}
+  const inlined: {Binding: boolean}
 end
 
 local function State:boxed_bindings(): {Binding: boolean}
@@ -62,7 +63,8 @@ local function Frame:capture_use(binding: Binding, owner: CaptureContext?, occur
       self.state:problem(context.span, "UninitializedCapture", "cannot capture potentially uninitialized local variable '" ..
                          binding.name .. "' in anonymous function")
     end
-    if not context.immediate then inventory.captured[binding] = true end
+    if context.immediate then inventory.inlined[binding] = true
+    else inventory.captured[binding] = true end
     context = context.parent
   end
 end
