@@ -404,3 +404,44 @@ function test_call_requires_canonical_owner_and_null_closure(_: test.Context)
   const op = invoke(verified.ir.functions[1].entry)
   case op when native_call(callee) then test.assert(callee.module == "dep") else raise "call identity changed" end
 end
+
+local function clear_probe(kind: tir.HomeKind, read_after_clear: boolean): diagnostic.Result<|verifier.VerifiedModule|>
+  const span = location()
+  const entry = tir.Block(span)
+  const params = hidden(span)
+  const home = tir.Home(string_type, kind, span)
+  case kind
+  when cell() then
+    const after, failure = tir.Block(span), tir.Block(span)
+    const err, trace = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+    const a, b = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+    failure:seal(tir.Body({a, b}, {}, tir.Term.propagate(a, b)))
+    entry:seal(tir.Body(params as const {tir.Def}, {},
+        tir.Term.invoke(tir.Op.cell_new(home), tir.ExitEdge({}, tir.Edge(after, {})),
+                        result_edge(failure, {err, trace}), nil, span)))
+    const text = tir.Def(string_type, abi.Rep.collectable(), span)
+    const code = {
+      tir.Inst({text}, tir.Op.constant(types.Constant.string("x")), span),
+      tir.Inst({}, tir.Op.cell_set(home, text), span),
+      tir.Inst({}, tir.Op.root_clear(home), span),
+    }
+    if read_after_clear then
+      const stale = tir.Def(string_type, abi.Rep.collectable(), span)
+      code[4] = tir.Inst({stale}, tir.Op.cell_get(home), span)
+    end
+    after:seal(tir.Body({}, code as const {tir.Inst}, tir.Term.ret({})))
+    return physical(scalar_symbol({}, {}), {entry, after, failure}, {home})
+  else
+    entry:seal(tir.Body(params as const {tir.Def}, {tir.Inst({}, tir.Op.root_clear(home), span)}, tir.Term.ret({})))
+    return physical(scalar_symbol({}, {}), {entry}, {home})
+  end
+end
+
+function test_root_clear_handles_traced_home_kinds(_: test.Context)
+  ok(clear_probe(tir.HomeKind.root_slot(), false))
+  ok(clear_probe(tir.HomeKind.cell(), false))
+  ok(clear_probe(tir.HomeKind.tail_roots(4), false))
+  rejected(clear_probe(tir.HomeKind.cell(), true), "UninitializedCell")
+  rejected(clear_probe(tir.HomeKind.stable_local(), false), "NotRoot")
+  rejected(clear_probe(tir.HomeKind.foreign_auto(), false), "NotRoot")
+end

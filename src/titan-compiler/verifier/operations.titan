@@ -232,7 +232,14 @@ local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: sourc
     end
     operand(self.module:path_type(c_value(item), path, span, true), physical_phase, input)
     no_result(outputs, span)
-  when root_clear(slot) then self:home(slot, true); no_result(outputs, span)
+  when root_clear(slot) then
+    self:home(slot, false)
+    case slot.kind
+    when root_slot() then
+    when cell() then
+    when tail_roots() then
+    else raise problem(span, "NotRoot", "expected a traced root slot") end
+    no_result(outputs, span)
   when foreign(adapter, pointer, args) then
     if not self.module.bridges[adapter] then raise problem(span, "MissingAdapter", "foreign call uses an unregistered adapter") end
     case adapter

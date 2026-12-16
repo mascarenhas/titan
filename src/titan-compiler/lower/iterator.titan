@@ -86,8 +86,7 @@ local function Builder:iterator_call(callee: tir.Def, signature: types.Signature
   return results
 end
 
-local function Builder:iterator_close(close: checker.ClosePlan, setup: Setup, span: source.Span)
-  const target = setup.close
+local function Builder:iterator_close(close: checker.ClosePlan, target: tir.Def, argument: tir.Def?, span: source.Span)
   local absent: Draft?
   if close.optional then
     const skip = self:define(tir.Op.is_nil(target), boolean_type, span)
@@ -97,7 +96,7 @@ local function Builder:iterator_close(close: checker.ClosePlan, setup: Setup, sp
     self.current = enter
   end
   local state: tir.Def?
-  if close.argument then state = self:apply(setup.state, close.signature.inputs[1], close.argument, span) end
+  if close.argument then state = self:apply(argument, close.signature.inputs[1], close.argument, span) end
   self:iterator_call(target, close.signature, state, nil, 0, span)
   if absent then self.current = self:block(span, Incoming.join({absent, self.current}, {})) end
 end
@@ -113,10 +112,13 @@ local function Builder:iterate(plan: checker.IteratorPlan, body: checker.Block, 
   const setup = self:setup(plan, span)
   const loop = self:open_loop()
   local boundary: Boundary?
+  local closer: tir.Home?, close_state: tir.Home?
   local iterator, state?, initial? = setup.iterator, setup.state, setup.initial
   if plan.close then
     const it = self:save_slot(iterator, span)
     const invariant?, first? = self:save_slot(state, span), self:save_slot(initial, span)
+    closer = self:save_slot(setup.close, span)
+    if plan.close.argument then close_state = invariant end
     boundary = self:enter(body, nil, span, span)
     iterator = self:load(it, span)
     if invariant then state = self:load(invariant, span) end
@@ -151,7 +153,10 @@ local function Builder:iterate(plan: checker.IteratorPlan, body: checker.Block, 
   self.current = exhausted
   if boundary then
     self:begin_cleanup(boundary, span)
-    self:iterator_close(plan.close, setup, span)
+    const target = self:load(closer, span)
+    local argument: tir.Def?
+    if close_state then argument = self:load(close_state, span) end
+    self:iterator_close(plan.close, target, argument, span)
     self:finish_cleanup(boundary, span)
   end
   if not self.current.exit then loop.exits[#loop.exits + 1] = self.current end

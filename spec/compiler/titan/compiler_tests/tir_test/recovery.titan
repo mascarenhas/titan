@@ -170,3 +170,86 @@ end]])
     test.assert(action_at(edge.target) == action_at(handler) and action_at(handler) == dispatch(other, outer)[3].action)
   else raise "return skipped the enclosing cleanup" end
 end
+
+function test_cleanup_outline_isolates_ssa_values(_: test.Context)
+  -- Nested defer inside defer and sibling raising defers sharing top-level
+  -- escape sinks must verify cleanly as disjoint cleanup outlines.
+  const nested = compile([[function step(n: integer): integer return n + 1 end
+  function f(x: integer): integer
+    defer do
+      defer do x = step(x) end
+      x = step(x)
+    end
+    return x
+  end
+  function siblings(flag: boolean): integer
+    local n = 0
+    if flag then defer n = step(n) end
+    if not flag then defer n = step(n) end
+    return n
+  end]])
+  test.assert(#nested.functions[2].regions == 2 and #nested.functions[3].regions == 2)
+
+  const forged = function(leak_out: boolean): diagnostic.Result<|tir.TirModule|>
+    const span = location()
+    const symbol = scalar_symbol({int}, {})
+    const param = tir.Def(int, nil, span)
+    const err_home = tir.Home(value_type, tir.HomeKind.root_slot(), span)
+    const trace_home = tir.Home(string_type, tir.HomeKind.root_slot(), span)
+    const entry = tir.Block(span)
+    const body = tir.Block(span)
+    const fail = tir.Block(span)
+    const ab = tir.Block(span)
+    const cleanup = tir.Block(span)
+    const cont = tir.Block(span)
+    const rethrow = tir.Block(span)
+    const drop = tir.Block(span)
+    const region = tir.Region(nil, nil, cleanup, {err_home, trace_home})
+    const fall_act = tir.Action.fallthrough()
+    const prop_act = tir.Action.propagate(err_home, trace_home)
+    const unw_act = tir.Action.unwind()
+    const err_p, trace_p = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+    const err_in, trace_in = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+    entry:seal(tir.Body({param}, {}, tir.Term.invoke(tir.Op.protect(region, body),
+        tir.ExitEdge({}, tir.Edge(body, {})),
+        tir.ExitEdge({err_p, trace_p}, tir.Edge(fail, {err_p, trace_p})),
+        tir.Edge(ab, {}), span), nil, nil))
+    body:seal(tir.Body({}, {tir.Inst({}, tir.Op.save_exit(region, fall_act), span)},
+        tir.Term.leave(region, tir.Edge(cleanup, {})), region, nil))
+    fail:seal(tir.Body({err_in, trace_in}, {
+        tir.Inst({}, tir.Op.store(err_home, err_in), span),
+        tir.Inst({}, tir.Op.store(trace_home, trace_in), span),
+        tir.Inst({}, tir.Op.save_exit(region, prop_act), span),
+      }, tir.Term.jump(tir.Edge(cleanup, {})), nil, nil))
+    ab:seal(tir.Body({}, {tir.Inst({}, tir.Op.save_exit(region, unw_act), span)},
+        tir.Term.jump(tir.Edge(cleanup, {})), nil, nil))
+    const inner = tir.Def(int, nil, span)
+    local cleanup_insts: {tir.Inst}, cont_insts: {tir.Inst}
+    if leak_out then
+      cleanup_insts = {iconst(inner, 7), tir.Inst({}, tir.Op.resume_exit(region), span)}
+      cont_insts = {tir.Inst({}, tir.Op.keep_alive(inner), span)}
+    else
+      cleanup_insts = {tir.Inst({}, tir.Op.keep_alive(param), span), tir.Inst({}, tir.Op.resume_exit(region), span)}
+      cont_insts = {}
+    end
+    cleanup:seal(tir.Body({}, cleanup_insts as const {tir.Inst}, tir.Term.dispatch(region, {
+        tir.Resume(fall_act, tir.Edge(cont, {})),
+        tir.Resume(prop_act, tir.Edge(rethrow, {})),
+        tir.Resume(unw_act, tir.Edge(drop, {})),
+      }), nil, nil))
+    cont:seal(tir.Body({}, cont_insts as const {tir.Inst}, tir.Term.ret({}), nil, nil))
+    const e_load, t_load = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+    rethrow:seal(tir.Body({}, {
+        tir.Inst({e_load}, tir.Op.load(err_home), span),
+        tir.Inst({t_load}, tir.Op.load(trace_home), span),
+      }, tir.Term.raise_error(e_load, tir.TraceMode.rethrow(t_load), nil, span), nil, nil))
+    drop:seal(tir.Body({}, {}, tir.Term.unwind(), nil, nil))
+    const fn = tir.Func(symbol, tir.Role.body(), nil, entry,
+                        {entry, body, fail, ab, cleanup, cont, rethrow, drop},
+                        {err_home, trace_home}, {region})
+    return verifier.semantic(graph(fn, tir.Phase.semantic()), After(nil))
+  end
+
+  rejected(forged(false), "OutlineUse")
+  rejected(forged(true), "OutlineUse")
+end

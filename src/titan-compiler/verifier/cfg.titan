@@ -7,6 +7,7 @@ local record Node
   const outgoing: {Arc}
   order: integer
   parent: Node?
+  cleanup: tir.Region?
 end
 
 local record Arc
@@ -92,7 +93,7 @@ local function graph_for(module: Module, fn: tir.Func): Graph
     if graph.nodes[block] then raise problem(block.span, "DuplicateBlock", "block listed twice") end
     const body? = block:body()
     if not body then raise problem(block.span, "UnsealedBlock", "block has no body") end
-    graph.nodes[block] = Node(block, body, {}, {}, 0, nil)
+    graph.nodes[block] = Node(block, body, {}, {}, 0, nil, nil)
   end
   if not graph.nodes[fn.entry] then raise problem(fn.entry.span, "MissingEntry", "entry is not in the block list") end
   for i = 1, #fn.blocks do graph:connect(graph.nodes[fn.blocks[i]]) end
@@ -224,16 +225,108 @@ local function Cursor:reference_use(def: tir.Def)
   raise problem(def.span, "ReferenceEscape", "temporary C address escaped its call")
 end
 
+-- Each cleanup region compiles as its own outlined function even though its
+-- blocks share region.parent's scope. Partition reachable cleanup blocks so
+-- SSA values cannot silently cross into or out of a cleanup outline.
+local function Graph:mark_cleanups()
+  if #self.fn.regions == 0 then return end
+  const starts: {tir.Block: tir.Region} = {}
+  const dispatches: {tir.Region: const {tir.Resume}} = {}
+  const leaves: {tir.Region: {tir.Block}} = {}
+  for i = 1, #self.fn.regions do
+    const region = self.fn.regions[i]
+    if region.cleanup then starts[region.cleanup] = region end
+  end
+  for i = 1, #self.order do
+    const body = self.order[i].body
+    case body.terminator
+    when dispatch(region, arms) then dispatches[region] = arms
+    when leave(region, edge) then
+      local list? = leaves[region]
+      if not list then list = {}; leaves[region] = list end
+      list[#list + 1] = edge.target
+    end
+  end
+  for i = 1, #self.fn.regions do
+    const region = self.fn.regions[i]
+    const entry? = region.cleanup
+    if entry then
+      const start = self.nodes[entry]
+      if start.order > 0 then
+        if start.cleanup and start.cleanup ~= region then
+          raise problem(entry.span, "OutlineScope", "cleanup outline overlaps another cleanup")
+        end
+        start.cleanup = region
+        const queue: {Node} = {start}
+        const add = function(target: tir.Block)
+          const node = self.nodes[target]
+          if node.order == 0 or node.body.scope ~= region.parent or starts[target] then return end
+          if node.cleanup then
+            if node.cleanup ~= region then
+              raise problem(target.span, "OutlineScope", "cleanup outline overlaps another cleanup")
+            end
+            return
+          end
+          node.cleanup = region
+          queue[#queue + 1] = node
+        end
+        local at = 1
+        while at <= #queue do
+          const node = queue[at]
+          at = at + 1
+          case node.body.terminator
+          when dispatch() then
+          when leave() then
+          when raise_error() then
+          when invoke(op, normal, failure, abandon) then
+            case op
+            when protect(inner) then
+              if failure then add(failure.continuation.target) end
+              if inner.cleanup then
+                if abandon then add(abandon.target) end
+                const arms? = dispatches[inner]
+                if arms then
+                  for j = 1, #arms do
+                    case arms[j].action when unwind() then else add(arms[j].target.target) end
+                  end
+                end
+              else
+                const exits? = leaves[inner]
+                if exits then
+                  for j = 1, #exits do add(exits[j]) end
+                end
+              end
+            else
+              -- Non-protect failure/abandon edges target shared escape sinks,
+              -- not blocks compiled into this cleanup outline.
+              add(normal.continuation.target)
+            end
+          else
+            for j = 1, #node.outgoing do add(node.outgoing[j].dest.block) end
+          end
+        end
+      end
+    end
+  end
+end
+
 local function Cursor:use(def: tir.Def)
   const site? = self.graph.sites[def]
   if not site then raise problem(def.span, "UndefinedValue", "definition is outside the function") end
-  if site.node.body.scope ~= self.node.body.scope then
-    local hidden = false
+  if site.node.body.scope ~= self.node.body.scope or site.node.cleanup ~= self.node.cleanup then
+    local allowed = false
     if self.graph.module.physical and site.node.block == self.graph.fn.entry and site.position == 0 then
       const parameters = site.node.body.parameters
-      hidden = def == parameters[1] or def == parameters[2] or def == parameters[3]
+      allowed = def == parameters[1] or def == parameters[2] or def == parameters[3]
+    elseif self.node.cleanup and site.node.body.scope == self.node.body.scope and
+           self.position >= 1 and self.position <= #self.node.body.instructions then
+      -- scope_retract carries publication proof tokens resolved from the shared
+      -- activation environment (verified by Graph:publication), not SSA values.
+      case self.node.body.instructions[self.position].op
+      when scope_retract() then allowed = true
+      end
     end
-    if not hidden then raise problem(def.span, "OutlineUse", "SSA value escaped its activation; use a shared home") end
+    if not allowed then raise problem(def.span, "OutlineUse", "SSA value escaped its activation; use a shared home") end
   end
   if self.graph.placements and self.graph.placements[def] ~= nil then self:inline_use(def, site) end
   if site.position > 0 and not site.exit then
@@ -295,6 +388,7 @@ end
 local function Graph:verify(cancel: diagnostic.Cancel): boolean
   self:dominators()
   self:entry()
+  self:mark_cleanups()
   for i = 1, #self.order do
     if cancel:cancelled() then return false end
     const node = self.order[i]

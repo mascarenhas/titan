@@ -195,13 +195,30 @@ function test_iterator_setup_nil_and_protected_close(_: test.Context)
         when direct(symbol) then
           test.assert(symbol.name == "factory" and not body.scope and #normal.produced == 4)
           setup = setup + 1
-        when indirect(_, _, _, wanted) then
+        when indirect(callee, _, args, wanted) then
           if body.scope then
             test.assert(body.scope == region and failure ~= nil and abandon ~= nil)
             test.assert(wanted == (i == 4 and 2 or 1) and #normal.produced == wanted)
             calls = calls + 1
           else
             test.assert(wanted == 0 and #normal.produced == 0)
+            const cleanup_body = region.cleanup:body()
+            local loaded_callee, loaded_arg = false, #args == 0
+            for m = 1, #cleanup_body.instructions do
+              const inst = cleanup_body.instructions[m]
+              case inst.op
+              when load(home) then
+                const is_recovery = function(kind: tir.HomeKind): boolean
+                  case kind when recovery_field() then return true else return false end
+                end
+                if inst.outputs[1] == callee then loaded_callee = true; test.assert(is_recovery(home.kind)) end
+                if #args == 1 and inst.outputs[1] == args[1] then
+                  loaded_arg = true
+                  test.assert(is_recovery(home.kind))
+                end
+              end
+            end
+            test.assert(loaded_callee and loaded_arg, "iterator closer and state must reload from recovery homes in cleanup")
             closes = closes + 1
           end
         end
