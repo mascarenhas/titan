@@ -188,8 +188,10 @@ local function render_depfile(rule_target: string, inputs: const {string}): stri
 end
 
 local record ResolvedTool
+  const program: string
   const selected: string
   const canonical: string
+  const physical_digest: string
   const identity: string
 end
 
@@ -300,13 +302,10 @@ catch
   return nil
 end
 
-local function resolve_tool(files: resolver.Files, program: string, cancel: diagnostic.Cancel): ResolvedTool?
-  const selected?, canonical?, info? = resolve_posix_tool(program, cancel)
-  if not selected or not canonical or not info then return nil end
-  const version? = probe_tool_version(selected, cancel)
-  if not version then return nil end
+local function tool_physical_digest(files: resolver.Files, selected: string, canonical: string,
+                                    info: fs.Stat): string
   const hash = sha256.Context()
-  token(hash, "titan.native.c.tool.2")
+  token(hash, "titan.native.c.tool.phys.1")
   token(hash, selected)
   token(hash, canonical)
   signed64(hash, info.device)
@@ -325,8 +324,29 @@ local function resolve_tool(files: resolver.Files, program: string, cancel: diag
     token(hash, "b")
     token(hash, sha256.digest(bytes))
   else token(hash, "x") end
+  return hash:finish()
+end
+
+local function check_c_tool(files: resolver.Files, tool: ResolvedTool, cancel: diagnostic.Cancel)
+  const selected?, canonical?, info? = resolve_posix_tool(tool.program, cancel)
+  if not selected or not canonical or not info or
+     selected ~= tool.selected or canonical ~= tool.canonical or
+     tool_physical_digest(files, selected, canonical, info) ~= tool.physical_digest then
+    fail("ChangedInput", "C compiler tool changed during build: " .. tool.selected)
+  end
+end
+
+local function resolve_tool(files: resolver.Files, program: string, cancel: diagnostic.Cancel): ResolvedTool?
+  const selected?, canonical?, info? = resolve_posix_tool(program, cancel)
+  if not selected or not canonical or not info then return nil end
+  const physical_digest = tool_physical_digest(files, selected, canonical, info)
+  const version? = probe_tool_version(selected, cancel)
+  if not version then return nil end
+  const hash = sha256.Context()
+  token(hash, "titan.native.c.tool.2")
+  token(hash, physical_digest)
   token(hash, version)
-  return ResolvedTool(selected, canonical, hash:finish())
+  return ResolvedTool(program, selected, canonical, physical_digest, hash:finish())
 end
 
 local function c_compile_args(pack: target.TargetPack, chain: target.Toolchain,
@@ -511,8 +531,12 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
   cc_args[#cc_args + 1] = staged
   execute(clang, cc_args, cancel)
 
-  -- Re-check source and every preprocessed header (both symlink resolution
-  -- and file bytes) immediately as well as before final publish.
+  -- Re-check the selected C tool, source, and every preprocessed header (both
+  -- symlink resolution and file bytes) immediately as well as before final publish.
+  if tool then
+    checkpoint(cancel)
+    check_c_tool(files, tool, cancel)
+  end
   for i = 1, #deps do
     checkpoint(cancel)
     check_c_dep(files, deps[i])
@@ -542,6 +566,12 @@ function Transaction:compile_c(sources: const {string}, config: checker.ForeignC
     directory(native_dir)
     const prefix = c_compile_args(self.host.pack, self.host.tools, config)
     const tool? = resolve_tool(files, self.host.tools.clang, cancel)
+    if tool then
+      self.c_tool_checks[#self.c_tool_checks + 1] = function(fs_files: resolver.Files, tok: diagnostic.Cancel)
+        check_c_tool(fs_files, tool, tok)
+      end
+      self:protect_path(tool.canonical)
+    end
     const by_canonical: {string: CompiledC} = {}
     const results: {CompiledC} = {}
     for i = 1, #sources do

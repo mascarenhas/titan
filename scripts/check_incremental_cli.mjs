@@ -87,7 +87,19 @@ function nativeCerts(outDir) {
 function nativeTemps(outDir) {
   const dir = join(outDir, '.native');
   if (!existsSync(dir)) return [];
-  return readdirSync(dir).filter((f) => f.startsWith('.tmp') || f.startsWith('tmp'));
+  return readdirSync(dir).filter((f) => f.startsWith('.titan-stage-'));
+}
+
+function nativePublished(outDir) {
+  const dir = join(outDir, '.native');
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).filter((f) => f.endsWith('.o') || f.endsWith('.cert') || f.endsWith('.d'));
+}
+
+function countLines(file) {
+  if (!existsSync(file)) return 0;
+  const text = readFileSync(file, 'utf8').trim();
+  return text === '' ? 0 : text.split('\n').length;
 }
 
 const work = mkdtempSync(join(outRoot, 'inc-cli-'));
@@ -111,7 +123,12 @@ await runCases(logPath, [
     const chosenCC = join(chosen, 'myclang');
     const shadowCC = join(shadow, 'myclang');
     const countFile = join(dir, 'chosen.count');
-    writeWrapper(chosenCC, `#!/bin/sh\necho x >> "${countFile}"\nexec "${realClang}" "$@"\n`, 0o755);
+    const countingWrapper = (extraFlag = '') => `#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "-c" ]; then echo c >> "${countFile}"; break; fi
+done
+exec "${realClang}" ${extraFlag} "$@"
+`;
 
     for (const mode of [0o644, 0o401, 0o654]) {
       const outDir = join(dir, `out-${mode.toString(8)}`);
@@ -119,20 +136,26 @@ await runCases(logPath, [
       writeWrapper(shadowCC, '#!/bin/sh\necho "shadow must not run" >&2\nexit 99\n', mode);
       const env = { TITAN_CLANG: 'myclang', PATH: `${dirShadow}:${shadow}:${chosen}:${process.env.PATH}` };
 
-      writeWrapper(chosenCC, `#!/bin/sh\necho x >> "${countFile}"\nexec "${realClang}" "$@"\n`, 0o755);
+      writeWrapper(chosenCC, countingWrapper(), 0o755);
+      const beforeCold = countLines(countFile);
       const cold = compileC(dir, outDir, src, env);
+      assert.equal(countLines(countFile), beforeCold + 1, `mode ${mode.toString(8)}: cold must invoke -c once`);
       const coldObj = cold.stdout.trim();
       const coldHash = sha256File(coldObj);
       assert.equal(nativeCerts(outDir).length, 1, 'certified build must emit .cert');
 
-      // Editing ineligible shadow leaves warm cache intact.
+      // Editing ineligible shadow leaves warm cache intact AND skips -c completely.
       writeWrapper(shadowCC, '#!/bin/sh\n# edited while still ineligible\nexit 98\n', mode);
+      const beforeWarm = countLines(countFile);
       const warmSame = compileC(dir, outDir, src, env);
+      assert.equal(countLines(countFile), beforeWarm, `mode ${mode.toString(8)}: warm hit must skip -c`);
       assert.equal(sha256File(warmSame.stdout.trim()), coldHash);
 
-      // Replacing actual executable with -fno-ident MUST invalidate cached object.
-      writeWrapper(chosenCC, `#!/bin/sh\nexec "${realClang}" -fno-ident "$@"\n`, 0o755);
+      // Replacing actual executable with -fno-ident MUST invalidate cached object and invoke -c.
+      writeWrapper(chosenCC, countingWrapper('-fno-ident'), 0o755);
+      const beforeReplace = countLines(countFile);
       const warmReplaced = compileC(dir, outDir, src, env);
+      assert.equal(countLines(countFile), beforeReplace + 1, `mode ${mode.toString(8)}: replaced tool must invoke -c`);
       const cleanReplaced = compileC(dir, cleanDir, src, env);
       const warmHash = sha256File(warmReplaced.stdout.trim());
       const cleanHash = sha256File(cleanReplaced.stdout.trim());
@@ -175,7 +198,64 @@ await runCases(logPath, [
     const noExecOut = join(dir, 'out-noexec');
     writeWrapper(shadowCC, '#!/bin/sh\nexit 99\n', 0o644);
     compileC(dir, noExecOut, src, { TITAN_CLANG: 'myclang', PATH: shadow }, 1);
-    assert.equal(nativeCerts(noExecOut).length, 0);
+    assert.equal(nativePublished(noExecOut).length, 0);
+    assert.equal(nativeTemps(noExecOut).length, 0);
+
+    // Mid-build selected tool symlink retarget (during -E) must abort with ChangedInput
+    // on BOTH cold misses (publishing nothing) and warm hits (preserving prior valid object).
+    const rtDir = join(dir, 'retarget');
+    mkdirSync(rtDir, { recursive: true });
+    const rtSrc = join(rtDir, 'tool.c');
+    writeFileSync(rtSrc, 'int rt(void) { return 7; }\n');
+    const flip = join(rtDir, 'flip');
+    const rtCount = join(rtDir, 'rt.count');
+    const rtLink = join(rtDir, 'compiler');
+    const rtFirst = join(rtDir, 'first');
+    const rtSecond = join(rtDir, 'second');
+    writeWrapper(rtFirst, `#!/bin/sh
+for opt in "$@"; do
+  if [ "$opt" = "-E" ] && [ -f "${flip}" ]; then
+    ln -sfn "${rtSecond}" "${rtLink}"
+  elif [ "$opt" = "-c" ]; then
+    echo c >> "${rtCount}"
+  fi
+done
+exec "${realClang}" "$@"
+`, 0o755);
+    writeWrapper(rtSecond, `#!/bin/sh\nexec "${realClang}" -fno-ident "$@"\n`, 0o755);
+    symlinkSync(rtFirst, rtLink);
+    writeFileSync(flip, '1');
+
+    // (a) Cold miss retarget: fails ChangedInput, cleans up .titan-stage-*, publishes zero .o/.cert/.d.
+    const rtColdOut = join(rtDir, 'out-cold');
+    const rtColdRes = compileC(rtDir, rtColdOut, rtSrc, { TITAN_CLANG: rtLink }, 1);
+    assert.match(rtColdRes.stderr, /C compiler tool changed during build/);
+    assert.equal(nativePublished(rtColdOut).length, 0, 'aborted retarget must publish no .o/.cert/.d');
+    assert.equal(nativeTemps(rtColdOut).length, 0, 'aborted retarget must remove .titan-stage-*');
+
+    // (b) Clean certified build with symlink pointing to first, then retarget during warm hit:
+    // warm hit must abort with ChangedInput and keep original valid object intact.
+    rmSync(flip);
+    rmSync(rtLink);
+    symlinkSync(rtFirst, rtLink);
+    const rtWarmOut = join(rtDir, 'out-warm');
+    const rtGoodObj = compileC(rtDir, rtWarmOut, rtSrc, { TITAN_CLANG: rtLink }, 0).stdout.trim();
+    const rtGoodHash = sha256File(rtGoodObj);
+    const rtCountAfterCold = countLines(rtCount);
+
+    writeFileSync(flip, '1');
+    const rtWarmDrift = compileC(rtDir, rtWarmOut, rtSrc, { TITAN_CLANG: rtLink }, 1);
+    assert.match(rtWarmDrift.stderr, /C compiler tool changed during build/);
+    assert.equal(nativeTemps(rtWarmOut).length, 0, 'aborted warm retarget must remove .titan-stage-*');
+    assert.equal(sha256File(rtGoodObj), rtGoodHash, 'aborted warm retarget must keep prior object');
+
+    // Restoring symlink to first without flip reuses cleanly with ZERO -c invocations.
+    rmSync(flip);
+    rmSync(rtLink);
+    symlinkSync(rtFirst, rtLink);
+    const rtReuse = compileC(rtDir, rtWarmOut, rtSrc, { TITAN_CLANG: rtLink }, 0);
+    assert.equal(sha256File(rtReuse.stdout.trim()), rtGoodHash);
+    assert.equal(countLines(rtCount), rtCountAfterCold, 'restored warm hit must skip -c');
   }],
 
   ['cli.incremental.test_c_source_path_special_names_and_empty_entries', () => {
@@ -486,8 +566,8 @@ exec "${realClang}" "$@"
         TITAN_DEP_MODE: mode,
       }, 1);
       assert.match(res.stderr, pattern, `mode ${mode}: unexpected stderr: ${res.stderr}`);
-      assert.equal(nativeCerts(badOut).length, 0, `mode ${mode} must not publish .cert`);
-      assert.equal(nativeTemps(badOut).length, 0, `mode ${mode} must clean up scratch dir`);
+      assert.equal(nativePublished(badOut).length, 0, `mode ${mode} must not publish .o/.cert/.d`);
+      assert.equal(nativeTemps(badOut).length, 0, `mode ${mode} must clean up .titan-stage-*`);
     }
 
     // (3) Failing preprocess probe cleans up scratch files and publishes no .o/.cert/.d.
@@ -496,7 +576,7 @@ exec "${realClang}" "$@"
     const brokenOut = join(dir, 'out-broken');
     const brokenRes = compileC(dir, brokenOut, brokenSrc, twinEnv, 1);
     assert.match(brokenRes.stderr, /intentional preprocess failure/);
-    assert.equal(nativeCerts(brokenOut).length, 0);
+    assert.equal(nativePublished(brokenOut).length, 0);
     assert.equal(nativeTemps(brokenOut).length, 0);
   }],
 ]);
