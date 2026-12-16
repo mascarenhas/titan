@@ -212,6 +212,17 @@ constant bytes and type must agree. An object-like macro also carries its
 own declaration origin and a 32-byte token digest. These facts do not
 become a second serialized Clang cache.
 
+A record layout starts with real members and anonymous promotions in
+declaration order. A separate suffix, sorted by macro name, contains
+active dotted field aliases such as `#define mtime stamp.sec`. Only
+`physical_count()` rows participate in storage and flexible-tail checks.
+`lookup("mtime")` can return an alias even if a real `mtime` is present.
+The validator checks the macro origin and digest and resolves the
+alias against **physical** members only. At each named component it
+checks the anonymous prefix, physical ordinal, local offsets, and
+parent record or union. The selected leaf must preserve its C type,
+bit width and accumulated `const` and `volatile` qualifiers.
+
 For a complete enum, the private C tag has an additional `CInteger`
 with the rank, bit width and signedness of Clang's chosen compatible
 integer. Other tags, including incomplete enums, cannot carry that

@@ -71,6 +71,52 @@ function test_promoted_fields_use_their_physical_parent(_: test.Context)
   checked({}, {shape({c.CField("not_bits", c.CType.floating(c.FloatKind.f32()), 0, 1, 0, false)})}, "bit-field")
 end
 
+function test_dotted_alias_proves_its_physical_path(_: test.Context)
+  const word = c.CType.integer(3, 32, true)
+  const stamp = origin("Stamp", c.Namespace.tag())
+  const node = c.CType.tag(stamp, c.TagKind.c_struct(), true)
+  const anonymous = c.FieldStep(0, nil, 0, false)
+  const leaf = c.FieldStep(1, "sec", 0, true)
+  const nested = c.Declaration(stamp, node, c.CRecordLayout(4, 4, {field("sec", 0, {anonymous, leaf})}), nil)
+  const first = field("mtime", 0, {})
+  const container = c.CField("stamp", c.CType.qualified(node, true, false), 32, nil, 1, false)
+  const tail = c.CField("tail", c.CType.array(word, nil), 128, nil, 4, true)
+  const root = c.FieldStep(1, "stamp", 32, false)
+  const path: const {c.FieldStep} = {root, anonymous, leaf}
+  const fixed = c.CType.qualified(word, true, false)
+  const macro = c.Macro(origin("mtime", c.Namespace.macro()), strings.rep("m", 32))
+  const make = function(route: const {c.FieldStep}, witness: c.Macro, ty: c.CType): c.CField
+    return c.CField("mtime", ty, 32, nil, 1, false, route, witness)
+  end
+  const date = make(path, macro, fixed)
+  const related = c.CField("update", fixed, 32, nil, 1, false, path,
+                           c.Macro(origin("update", c.Namespace.macro()), macro.digest))
+  -- Both declarations of mtime survive. The preprocessor-visible alias
+  -- shadows the real member; neither alias displaces the flexible tail.
+  const outer = shape({first, container, tail, date, related})
+  checked({}, {outer, nested})
+  test.assert(outer.layout:physical_count() == 3 and outer.layout:lookup("mtime") == date)
+  checked({}, {shape({first, container, tail, related, date}), nested}, "unordered")
+  checked({}, {shape({first, container, date, tail}), nested}, "misplaced")
+  checked({}, {outer}, "missing C field alias layout")
+  const bad = function(item: c.CField, expected: string)
+    checked({}, {shape({first, container, tail, item}), nested}, expected)
+  end
+  bad(make(path, c.Macro(macro.origin, "bad"), fixed), "digest")
+  bad(make(path, c.Macro(origin("mtime", c.Namespace.ordinary()), macro.digest), fixed), "alias origin")
+  bad(make(path, c.Macro(origin("update", c.Namespace.macro()), macro.digest), fixed), "alias name")
+  bad(make({c.FieldStep(2, "stamp", 32, false), anonymous, leaf}, macro, fixed), "alias hop")
+  bad(make({c.FieldStep(1, "stamp", 32, true), anonymous, leaf}, macro, fixed), "alias hop")
+  bad(make({root, c.FieldStep(0, nil, 8, false), leaf}, macro, fixed), "promoted")
+  bad(make({root, anonymous, c.FieldStep(1, "sec", 0, false)}, macro, fixed), "promoted")
+  bad(make({root, anonymous, c.FieldStep(1, "hour", 0, true)}, macro, fixed), "component")
+  bad(make({root, leaf}, macro, fixed), "depth")
+  bad(c.CField("mtime", fixed, 32, nil, 4, false, path, macro), "overaligned")
+  bad(c.CField("mtime", fixed, 64, nil, 1, false, path, macro), "leaf")
+  bad(make(path, macro, word), "leaf")
+  bad(make(path, macro, c.CType.qualified(c.CType.integer(3, 32, false), true, false)), "leaf")
+end
+
 function test_value_witness_and_macro_identity(_: test.Context)
   const int = c.CType.integer(3, 32, true)
   const mutable = origin("counter", c.Namespace.ordinary())

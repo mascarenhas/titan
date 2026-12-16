@@ -175,20 +175,33 @@ local function Evidence:layout(layout: cmodel.CRecordLayout, ty: cmodel.CType)
      layout.size % layout.alignment ~= 0 or #layout.fields > 65535 then invalid("invalid C record layout extent") end
   const bits = layout.size * 8
   const names: {string: boolean} = {}
+  const physical = layout:physical_count()
   local previous: const {cmodel.FieldStep} = {}
   for i = 1, #layout.fields do
     const field = layout.fields[i]
     self:step()
     self:text(field.name)
-    if field.name ~= "" then
+    const alias? = field.alias
+    if alias then
+      if i <= physical or #field.path < 2 or #field.path > 48 then invalid("misplaced C field alias") end
+      if i > physical + 1 and not byte_less(layout.fields[i - 1].name, field.name) then
+        invalid("unordered C field aliases")
+      end
+      self:origin(alias.origin)
+      case alias.origin.namespace when macro() then else invalid("invalid C field alias origin") end
+      if alias.origin.name ~= field.name then invalid("mismatched C field alias name") end
+      valid_digest(alias.digest)
+    elseif field.name ~= "" then
       if names[field.name] then invalid("duplicate C field name") end
       names[field.name] = true
     end
     if field.bit_offset < 0 or field.bit_offset > bits then invalid("C field outside record extent") end
     self:visit(field.ty, 1)
     const base = cmodel.normalized(field.ty)
-    self:promotion(field, previous, is_union)
-    previous = field.path
+    if not alias then
+      self:promotion(field, previous, is_union)
+      previous = field.path
+    end
     const width? = field.bit_width
     if width then
       local capacity: integer?
@@ -211,7 +224,7 @@ local function Evidence:layout(layout: cmodel.CRecordLayout, ty: cmodel.CType)
     end
     local flexible = false
     case base when array(_, count) then flexible = count == nil end
-    if field.is_flexible ~= flexible or (flexible and (i ~= #layout.fields or is_union or width ~= nil)) then
+    if field.is_flexible ~= flexible or (flexible and not alias and (i ~= physical or is_union or width ~= nil)) then
       invalid("invalid C flexible array field")
     end
   end
@@ -291,6 +304,123 @@ local function Evidence:declaration(decl: cmodel.Declaration)
   end
 end
 
+-- Dotted macros select physical fields, never other projections. Walk each
+-- named segment through its actual layout, including any anonymous prefix.
+-- Build the name index only for a layout reached by a projection.
+local record Member
+  const field: cmodel.CField
+  const ordinal: integer
+end
+
+local record Physical
+  const layout: cmodel.CRecordLayout
+  const union_owner: boolean
+  members: {string: Member}?
+end
+
+local function Evidence:member(owner: Physical, name: string): Member
+  if not owner.members then
+    const members: {string: Member} = {}
+    local ordinal = 0
+    for i = 1, owner.layout:physical_count() do
+      self:step()
+      const field = owner.layout.fields[i]
+      if #field.path > 0 then ordinal = field.path[1].ordinal end
+      if field.name ~= "" then members[field.name] = Member(field, ordinal) end
+      ordinal = ordinal + 1
+    end
+    owner.members = members
+  end
+  const item? = owner.members[name]
+  if not item then invalid("unknown C field alias component") end
+  return item
+end
+
+local function Evidence:layout_key(ty: cmodel.CType): string
+  case ty
+  when tag(origin, kind, complete) then
+    if not complete then invalid("incomplete C field alias owner") end
+    local code = 0
+    case kind
+    when c_struct() then
+    when c_union() then code = 1
+    when c_enum() then invalid("enum C field alias owner")
+    end
+    const n = 17 + #origin.root + #origin.relative_path + #origin.scope + #origin.name
+    if self.reader then self.reader:charge(n, n * 2 + 128) end
+    return strings.pack("<Bs4s4s4s4", code, origin.root, origin.relative_path, origin.scope, origin.name)
+  else invalid("non-record C field alias owner") end
+  raise "unreachable"
+end
+
+local function Evidence:projection(index: {string: Physical}, owner: Physical, field: cmodel.CField)
+  local start, remaining, names = 1, field.bit_offset, 0
+  local immutable, volatile = false, false
+  const path = field.path
+  for i = 1, #path do
+    self:step()
+    const step = path[i]
+    const name? = step.name
+    if name then
+      self:text(name)
+      names = names + 1
+      const item = self:member(owner, name)
+      const actual = item.field
+      if #actual.path == 0 then
+        if i ~= start or step.ordinal ~= item.ordinal or step.owner_union ~= owner.union_owner or
+           step.bit_offset ~= actual.bit_offset then invalid("incorrect C field alias hop") end
+      else
+        if i - start + 1 ~= #actual.path then invalid("incorrect C field alias depth") end
+        for j = 1, #actual.path do
+          const a, b = actual.path[j], path[start + j - 1]
+          if a.name ~= b.name or a.ordinal ~= b.ordinal or a.bit_offset ~= b.bit_offset or
+             a.owner_union ~= b.owner_union then invalid("incorrect promoted C field alias hop") end
+        end
+      end
+      if actual.bit_offset > remaining then invalid("incorrect C field alias offset") end
+      if field.alignment > actual.alignment then invalid("overaligned C field alias") end
+      remaining = remaining - actual.bit_offset
+      const base, fixed, sensitive = cmodel.normalized(actual.ty)
+      immutable, volatile = immutable or fixed, volatile or sensitive
+      if i == #path then
+        const leaf, read_only, vol = cmodel.normalized(field.ty)
+        if names < 2 or remaining ~= 0 or actual.bit_width ~= field.bit_width or
+           immutable ~= read_only or volatile ~= vol or not base:same(leaf) then
+          invalid("incorrect C field alias leaf")
+        end
+        return
+      end
+      const nested? = index[self:layout_key(base)]
+      if not nested then invalid("missing C field alias layout") end
+      owner = nested
+      start = i + 1
+    end
+  end
+  invalid("missing C field alias leaf")
+end
+
+local function Evidence:projections(declarations: const {cmodel.Declaration})
+  const layouts: {string: Physical} = {}
+  for i = 1, #declarations do
+    const decl = declarations[i]
+    if decl.layout then
+      self:step()
+      const base = cmodel.normalized(decl.ty)
+      local is_union = false
+      case base when tag(_, kind) then case kind when c_union() then is_union = true end end
+      layouts[self:layout_key(base)] = Physical(decl.layout, is_union)
+    end
+  end
+  for i = 1, #declarations do
+    const decl = declarations[i]
+    const layout? = decl.layout
+    if layout and #layout.fields > 0 and layout.fields[#layout.fields].alias then
+      const owner = layouts[self:layout_key(cmodel.normalized(decl.ty))]
+      for j = layout:physical_count() + 1, #layout.fields do self:projection(layouts, owner, layout.fields[j]) end
+    end
+  end
+end
+
 --- Validate detached Clang facts within the same admission budget as TTMD.
 -- These declarations are never persisted as a substitute for a new TU.
 function check_c_inputs(headers: const {cmodel.Header}, declarations: const {cmodel.Declaration},
@@ -302,7 +432,14 @@ function check_c_inputs(headers: const {cmodel.Header}, declarations: const {cmo
     if #declarations > 65535 then invalid("too many C declarations") end
     const evidence = Evidence(target, reader, cancel, {}, 0)
     evidence:headers(headers)
-    for i = 1, #declarations do evidence:declaration(declarations[i]) end
+    local aliases = false
+    for i = 1, #declarations do
+      const decl = declarations[i]
+      evidence:declaration(decl)
+      const layout? = decl.layout
+      if layout and #layout.fields > 0 and layout.fields[#layout.fields].alias then aliases = true end
+    end
+    if aliases then evidence:projections(declarations) end
     return true
   end)
 end
