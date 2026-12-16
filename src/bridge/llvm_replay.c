@@ -398,6 +398,19 @@ static const char *instruction(Job *j, Reader *r, unsigned op) {
         return NULL;
     }
     if (op == TLB_CALL) return call(j, r);
+    if (op == TLB_COPY || op == TLB_ZERO) {
+        Value *to = value(j, word(r), owner);
+        Value *from = op == TLB_COPY ? value(j, word(r), owner) : NULL;
+        uint32_t count = word(r);
+        REQUIRE(end(r) && to && to->type == TLB_POINTER && count && count <= TITAN_LLVM_LIMIT,
+                "invalid memory operation");
+        LLVMValueRef n = LLVMConstInt(j->types[TLB_I32], count, 0);
+        if (op == TLB_COPY) {
+            REQUIRE(from && from->type == TLB_POINTER, "invalid snapshot source");
+            LLVMBuildMemCpy(b, to->ref, 1, from->ref, 1, n);
+        } else LLVMBuildMemSet(b, to->ref, LLVMConstInt(j->types[TLB_I8], 0, 0), n, 1);
+        return NULL;
+    }
     if (op == TLB_STORE) {
         Value *ptr = value(j, word(r), owner), *item = value(j, word(r), owner);
         uint32_t align = word(r);
@@ -446,6 +459,9 @@ static const char *instruction(Job *j, Reader *r, unsigned op) {
         while (first && LLVMIsAPHINode(first)) first = LLVMGetNextInstruction(first);
         if (first) LLVMPositionBuilderBefore(j->storage, first);
         else LLVMPositionBuilderAtEnd(j->storage, entry);
+        // PositionBefore can inherit a source location, while an empty entry
+        // can retain the previous function's. A hoisted alloca has no source PC.
+        LLVMSetCurrentDebugLocation2(j->storage, NULL);
         out->ref = LLVMBuildAlloca(j->storage, LLVMArrayType2(j->types[TLB_I8], size), "");
         LLVMSetAlignment(out->ref, align);
         out->type = TLB_POINTER;
@@ -461,7 +477,35 @@ static const char *instruction(Job *j, Reader *r, unsigned op) {
     }
     Value *a = value(j, word(r), owner);
     REQUIRE(a && scalar(a->type), "invalid or undefined operand");
-    if (op == TLB_LOAD) {
+    if (op == TLB_PACK_F32 || op == TLB_UNPACK_F32) {
+        LLVMTypeRef single = LLVMFloatTypeInContext(j->context);
+        if (op == TLB_PACK_F32) {
+            REQUIRE(end(r) && a->type == TLB_F64, "expected a double");
+            out->type = TLB_I32;
+            out->ref = LLVMBuildBitCast(b, LLVMBuildFPTrunc(b, a->ref, single, ""), j->types[TLB_I32], "");
+        } else {
+            REQUIRE(end(r) && a->type == TLB_I32, "expected float bits");
+            out->type = TLB_F64;
+            out->ref = LLVMBuildFPExt(b, LLVMBuildBitCast(b, a->ref, single, ""), j->types[TLB_F64], "");
+        }
+    } else if (op == TLB_SITO_F32 || op == TLB_UITO_F32) {
+        REQUIRE(end(r) && integer(a->type), "expected integer for float");
+        LLVMTypeRef single = LLVMFloatTypeInContext(j->context);
+        LLVMValueRef f = op == TLB_SITO_F32 ? LLVMBuildSIToFP(b, a->ref, single, "")
+                                            : LLVMBuildUIToFP(b, a->ref, single, "");
+        out->type = TLB_I32;
+        out->ref = LLVMBuildBitCast(b, f, j->types[TLB_I32], "");
+    } else if (op == TLB_UITOFP) {
+        REQUIRE(end(r) && integer(a->type), "expected unsigned integer");
+        out->type = TLB_F64;
+        out->ref = LLVMBuildUIToFP(b, a->ref, j->types[TLB_F64], "");
+    } else if (op == TLB_FPTOSI || op == TLB_FPTOUI) {
+        unsigned type = byte(r);
+        REQUIRE(end(r) && a->type == TLB_F64 && integer(type), "invalid floating conversion");
+        out->type = type;
+        out->ref = op == TLB_FPTOSI ? LLVMBuildFPToSI(b, a->ref, j->types[type], "")
+                                     : LLVMBuildFPToUI(b, a->ref, j->types[type], "");
+    } else if (op == TLB_LOAD) {
         unsigned type = byte(r), align = word(r);
         REQUIRE(end(r) && scalar(type) && a->type == TLB_POINTER && alignment(align), "invalid load");
         out->ref = LLVMBuildLoad2(b, j->types[type], a->ref, "");
@@ -509,7 +553,18 @@ static const char *instruction(Job *j, Reader *r, unsigned op) {
 }
 
 static const char *command(Job *j, Reader *r, unsigned op) {
-    REQUIRE(op >= TLB_FUNCTION && op <= TLB_ELEMENT, "unknown LLVM opcode");
+    REQUIRE(op >= TLB_FUNCTION && op <= TLB_UITO_F32, "unknown LLVM opcode");
+    if (op == TLB_CELL) {
+        Value *out = destination(j, word(r));
+        REQUIRE(out && end(r) && j->globals_size <= TITAN_LLVM_LIMIT - 8, "invalid binding cell");
+        j->globals_size += 8;
+        out->ref = LLVMAddGlobal(j->module, j->types[TLB_POINTER], ".titan.raw");
+        LLVMSetLinkage(out->ref, LLVMInternalLinkage);
+        LLVMSetInitializer(out->ref, LLVMConstNull(j->types[TLB_POINTER]));
+        out->type = TLB_POINTER;
+        out->extent = 8;
+        return NULL;
+    }
     if (op == TLB_ELEMENT) {
         Value *out = destination(j, word(r)), *table = value(j, word(r), 0);
         uint32_t index = word(r);

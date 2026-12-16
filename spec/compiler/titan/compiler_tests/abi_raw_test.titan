@@ -1,0 +1,32 @@
+local test = import "test"
+local abi = import "titan-compiler.abi"
+local c = import "titan-compiler.cmodel"
+
+local function signature(name: string, input: c.CType, result: c.CType, call: c.CallConv): c.Prototype
+  return c.Prototype({input}, {name}, result, false, call, {})
+end
+
+function test_snapshot_contract(_: test.Context)
+  const origin = c.Origin("header", "common.h", c.Namespace.tag(), "file", "Packet")
+  const aggregate = c.CType.tag(origin, c.TagKind.c_struct(), true)
+  const by_value = signature("item", aggregate, aggregate, c.CallConv.c())
+  const output = signature("address", c.CType.pointer(aggregate), c.CType.void_type(), c.CallConv.c())
+  const p = abi.Rep.pointer()
+  test.assert(abi.raw_signature(by_value):same(abi.Signature({p, p}, nil)))
+  test.assert(abi.raw_signature(output):same(abi.Signature({p}, nil)))
+  test.assert(abi.raw_key(by_value) ~= abi.raw_key(output))
+end
+
+function test_private_address_fingerprint(_: test.Context)
+  const int = c.CType.integer(3, 32, true)
+  const plain = c.CType.pointer(c.CType.qualified(c.CType.plain_char(true), true, false))
+  const signed = c.CType.pointer(c.CType.qualified(c.CType.integer(1, 8, true), true, false))
+  const entry = signature("message", plain, int, c.CallConv.c())
+  const renamed = signature("bytes", plain, int, c.CallConv.c())
+  const changed = signature("message", signed, int, c.CallConv.c())
+  const calling = signature("message", plain, int, c.CallConv.stdcall())
+  test.assert(abi.raw_signature(entry):same(abi.raw_signature(changed)))
+  test.assert(abi.raw_key(entry) == abi.raw_key(renamed))
+  test.assert(abi.raw_key(entry) ~= abi.raw_key(changed))
+  test.assert(abi.raw_key(entry) ~= abi.raw_key(calling))
+end

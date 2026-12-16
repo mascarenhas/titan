@@ -59,6 +59,16 @@ enum titan_llvm_op {
     TLB_GLOBAL,       /* value, initializer, name, linkage, section, u32 alignment */
     TLB_STORAGE,      /* value, u32 snapshot bytes, u32 alignment; in entry */
     TLB_MUL,          /* output, lhs, rhs; wrapping multiply */
-    TLB_ELEMENT       /* output, global array, u32 zero-based index */
+    TLB_ELEMENT,      /* output, global array, u32 zero-based index */
+    TLB_COPY,         /* destination, source, u32 byte count (possibly unaligned) */
+    TLB_ZERO,         /* destination, u32 byte count */
+    TLB_CELL,         /* pointer to an initially null image-local binding cell */
+    TLB_PACK_F32,     /* output, double: IEEE float representation as i32 */
+    TLB_UNPACK_F32,   /* output, i32: IEEE float representation to double */
+    TLB_UITOFP,       /* output, unsigned integer to double */
+    TLB_FPTOSI,       /* output, double, integer type */
+    TLB_FPTOUI,       /* output, double, integer type */
+    TLB_SITO_F32,     /* output, integer, rounded once to float bits */
+    TLB_UITO_F32
 };
 #endif

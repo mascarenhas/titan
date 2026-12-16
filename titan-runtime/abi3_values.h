@@ -12,6 +12,21 @@ TITAN_RUNTIME_FUNC void titan_values_close(lua_State *L, ptrdiff_t base);
 TITAN_RUNTIME_FUNC void titan_recovery_keys(lua_State *L, ptrdiff_t first);
 TITAN_RUNTIME_FUNC void titan_recovery_raise(lua_State *L, const TValue *error, TString *trace);
 TITAN_RUNTIME_FUNC void titan_recovery_report(lua_State *L, int status);
+TITAN_RUNTIME_FUNC void titan_bind_raw_checked(lua_State *L, Udata *owner, const char *name,
+    const char *key_name, const TitanStringConst *expected, void **cell);
+TITAN_RUNTIME_FUNC void *titan_raw_address(void **cell);
+TITAN_RUNTIME_FUNC void titan_c_conversion_error(lua_State *L, const char *file, int line, int column,
+    const char *message);
+TITAN_RUNTIME_FUNC int titan_c_fits_float(double number);
+TITAN_RUNTIME_FUNC int titan_c_fits_int(double number, int bits, int is_signed);
+TITAN_RUNTIME_FUNC int titan_c_bool(double number);
+TITAN_RUNTIME_FUNC double titan_c_long_double_cast(const void *value);
+TITAN_RUNTIME_FUNC void titan_c_integer_to_long_double(void *result, uint64_t input, int is_signed);
+TITAN_RUNTIME_FUNC uint64_t titan_c_read_bits(const void *source, size_t offset, int width, int is_signed);
+TITAN_RUNTIME_FUNC void titan_c_write_bits(void *destination, size_t offset, int width, uint64_t value);
+TITAN_RUNTIME_FUNC void titan_c_to_long_double(void *result, double number);
+TITAN_RUNTIME_FUNC double titan_c_from_long_double(lua_State *L, const void *value,
+    const char *file, int line, int column);
 TITAN_RUNTIME_FUNC TValue *titan_value_slot(lua_State *L, ptrdiff_t offset);
 TITAN_RUNTIME_FUNC void *titan_value_payload(Udata *object);
 TITAN_RUNTIME_FUNC void titan_value_copy(lua_State *L, TValue *out, const TValue *input);

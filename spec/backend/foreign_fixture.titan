@@ -1,0 +1,101 @@
+foreign import "ffi_values.h"
+
+local foreign function identity(x: int): int return x end
+local foreign function accept(_: const *char): int return 17 end
+local foreign function repack(p: Packed): Packed return p end
+
+function callback(n: integer): integer
+  return ffi.invoke_now(identity, n) as integer
+end
+
+function character(n: integer): integer
+  return ffi.next_signed(n) as integer + ffi.read_now(accept) as integer
+end
+
+function packed(n: integer): integer
+  local p = foreign Packed { count=n, tag=9 }
+  local q = ffi.invoke_packed(repack, p)
+  return q.count as integer + q.tag as integer
+end
+
+function aggregate(): integer
+  local p = foreign Pair { x=3, d=2.5 }
+  local copy = p
+  p.x = 4
+  local q = ffi.combine { plus=true, p=p, n=1 }
+  return ffi.pair_snapshot(copy,q) as integer
+end
+
+function nested(): integer
+  local x = foreign Large { p=foreign Pair { d=0.25, x=31 } }
+  local before = x.p
+  x.p.x = 42
+  local after = ffi.rotate(x)
+  return before.x as integer * 100 + after.p.x as integer
+end
+
+function packed_output(): integer
+  local home: foreign int = 0
+  local q = ffi.change(foreign Packed {tag=7,count=12},home,home)
+  return q.tag as integer * 100 + q.count as integer + home as integer
+end
+
+function indirect(): integer
+  local fp = ffi.callback_address()
+  local out = fp(foreign Pair {x=13, d=4.0}, -3, true)
+  return out.x as integer
+end
+
+function promoted(): integer
+  local p = foreign Packed { count=52, tag=9 }
+  return ffi.promoted(123, -11 as foreign Small, 2.5 as foreign Real, p) as integer
+end
+
+function alias(): integer
+  local n: foreign int = 0
+  local same = ffi.same_address(n,n)
+  return same as integer * 100 + n as integer
+end
+
+function aliased_raise(): integer
+  local home: foreign int = 0
+  do ffi.write_then_jump(home, home) catch return home as integer end
+  return 0
+end
+
+function bits(): integer
+  local data = foreign Bits { code=6, bias=-3, tag=7 }
+  data.code = 5
+  return ffi.bits_snapshot(data) as integer + data.bias as integer
+end
+
+function narrow(n: integer): integer
+  local x: foreign Small = n
+  return x as integer
+end
+
+function narrow_real(n: float): float
+  local x: foreign Real = n
+  return x as float
+end
+
+function high(): integer return ffi.large_unsigned() as integer end
+
+function single_round(n: integer): float return (n as foreign float) as float end
+
+function checked(n: foreign double): foreign int return n as foreign int end
+
+function checked_float(n: foreign double): foreign float return n as foreign float end
+
+function wrap(n: foreign long): foreign Small return n as foreign Small end
+
+local foreign function narrow_raw(x: double): int return x as int end
+
+function raw_float(x: float): integer return narrow_raw(x) as integer end
+
+function missing(): integer
+  local fn = ffi.no_callback()
+  return fn(1) as integer
+end
+
+function main(_: {string}): integer return 37 end

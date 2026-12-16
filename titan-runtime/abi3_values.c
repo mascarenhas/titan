@@ -4,6 +4,84 @@
 #include "lapi.h"
 #include "lauxlib.h"
 #include "lvm.h"
+#include <float.h>
+#include <math.h>
+
+void titan_bind_raw_checked(lua_State *L, Udata *owner, const char *name,
+    const char *key_name, const TitanStringConst *expected, void **cell) {
+    TitanModuleSymbols resolve = ((TitanModuleData *)getudatamem(owner))->symbols;
+    const TitanStringConst *key = resolve(key_name);
+    void *address = resolve(name);
+    if (!address || !key || !titan_runtime_key_equal(key, expected))
+        luaL_error(L, "invalid private C binding for '%s'", name);
+    void *previous = NULL;
+    if (!__atomic_compare_exchange_n(cell, &previous, address, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
+        previous != address)
+        luaL_error(L, "foreign function '%s' has a different native binding", name);
+}
+
+void *titan_raw_address(void **cell) { return __atomic_load_n(cell, __ATOMIC_ACQUIRE); }
+
+void titan_c_conversion_error(lua_State *L, const char *file, int line, int column, const char *message) {
+    luaL_error(L, "%s:%d:%d: %s", file, line, column, message);
+}
+
+int titan_c_fits_float(double number) {
+    return isfinite(number) && number >= -FLT_MAX && number <= FLT_MAX;
+}
+
+int titan_c_fits_int(double number, int bits, int is_signed) {
+    double whole = trunc(number);
+    double upper = ldexp(1.0, bits - is_signed);
+    return isfinite(number) && whole >= (is_signed ? -upper : 0.0) && whole < upper;
+}
+
+int titan_c_bool(double number) { return number != 0; }
+
+double titan_c_long_double_cast(const void *input) {
+    long double value;
+    memcpy(&value, input, sizeof(value));
+    return (double)value;
+}
+
+void titan_c_integer_to_long_double(void *result, uint64_t input, int is_signed) {
+    long double value = is_signed ? (long double)(int64_t)input : (long double)input;
+    memcpy(result, &value, sizeof(value));
+}
+
+/* The supported targets number bit fields from the low bit of the first
+ * byte. Touch only the containing bytes, including for packed final fields. */
+uint64_t titan_c_read_bits(const void *source, size_t offset, int width, int is_signed) {
+    const unsigned char *bytes = source;
+    uint64_t value = 0;
+    for (int i = 0; i < width; ++i)
+        value |= (uint64_t)((bytes[(offset + i) >> 3] >> ((offset + i) & 7)) & 1u) << i;
+    if (is_signed && width < 64 && (value & (UINT64_C(1) << (width - 1))))
+        value |= UINT64_MAX << width;
+    return value;
+}
+
+void titan_c_write_bits(void *destination, size_t offset, int width, uint64_t value) {
+    unsigned char *bytes = destination;
+    for (int i = 0; i < width; ++i) {
+        unsigned char *byte = &bytes[(offset + i) >> 3];
+        unsigned bit = (offset + i) & 7;
+        *byte = (unsigned char)((*byte & ~(1u << bit)) | (((value >> i) & 1u) << bit));
+    }
+}
+
+void titan_c_to_long_double(void *result, double number) {
+    long double value = number;
+    memcpy(result, &value, sizeof(value));
+}
+
+double titan_c_from_long_double(lua_State *L, const void *input, const char *file, int line, int column) {
+    long double value;
+    memcpy(&value, input, sizeof(value));
+    if (!isfinite(value) || value < -DBL_MAX || value > DBL_MAX)
+        titan_c_conversion_error(L, file, line, column, "type error, numeric value is outside the range of float");
+    return (double)value;
+}
 
 ptrdiff_t titan_values_open(lua_State *L, int count) {
     if (count < 0 || count > INT_MAX - 4) luaL_error(L, "too many protected values");

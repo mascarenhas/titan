@@ -1,0 +1,18 @@
+--- The platform C ABI belongs to the canonical Clang entry. A raw body
+-- receives the result address (when nonvoid), then an aligned snapshot
+-- address per parameter, never a Lua state, module or closure.
+function raw_signature(proto: c.Prototype): Signature
+  const params: {Rep} = {}
+  case c.normalized(proto.result)
+  when void_type() then
+  else params[1] = pointer end
+  for _ = 1, #proto.inputs do params[#params + 1] = pointer end
+  return Signature(params as const {Rep}, nil)
+end
+
+--- Exact private raw-address contract, including C argument/return tags,
+-- calling convention, variadicness and ABI attributes. Parameter labels do
+-- not change the physical C binding.
+function raw_key(proto: c.Prototype): string
+  return type_key("X", types.Type.foreign(c.CType.function_type(proto)))
+end

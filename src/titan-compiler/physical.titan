@@ -18,8 +18,8 @@ local record Graph
   const defs: {tir.Def: tir.Def}
   const target: target.TargetSpec
   const module: string
-  const state: tir.Def
-  const owner: tir.Def
+  const state: tir.Def?
+  const owner: tir.Def?
   const homes: {tir.Home}
   const storage: {tir.Home: tir.Home}
   const regions: {tir.Region: tir.Region}
@@ -32,6 +32,7 @@ end
 
 local function check_entry(fn: tir.Func, sig: abi.Signature)
   case fn.role
+  when raw() then return
   when body() then
   else raise unsupported(fn.entry.span, "this entry role")
   end
@@ -50,6 +51,15 @@ end
 local function output_rep(op: tir.Op, span: source.Span): abi.Rep?
   case op
   when constant() then
+  when raw_address() then
+  when c_constant() then
+  when c_cast() then
+  when c_read() then
+  when c_write() then
+  when c_literal() then
+  when from_foreign() then
+  when mul_wrap() then
+  when address() then
   when load() then
   when store() then
   when save_exit() then
@@ -66,6 +76,7 @@ local function output_rep(op: tir.Op, span: source.Span): abi.Rep?
     when int_to_float() then
     when wrap() then
     when test() then
+    when foreign() then
     else raise unsupported(span, "a non-scalar conversion")
     end
   else raise unsupported(span, "this operation")
@@ -104,6 +115,9 @@ local function Graph:declare(block: tir.Block, body: tir.Body)
         raise unsupported(span, "variadic or indirect call result transport")
       end
     when protect() then
+    when from_foreign() then
+    when raw_call() then
+    when foreign() then
     when alloc_record() then
     when alloc_map() then
     when map_init() then
@@ -168,6 +182,18 @@ end
 local function Graph:operation(op: tir.Op): tir.Op
   case op
   when constant() then return op
+  when c_constant() then return op
+  when c_cast(input, ct) then return tir.Op.c_cast(self.defs[input], ct)
+  when raw_address() then return op
+  when address(home) then return tir.Op.address(self.storage[home])
+  when from_foreign(input, target_type) then return tir.Op.from_foreign(self.defs[input], target_type)
+  when mul_wrap(a, b) then return tir.Op.mul_wrap(self.defs[a], self.defs[b])
+  when c_read(receiver, field) then return tir.Op.c_read(self.defs[receiver], field)
+  when c_write(home, path, input) then return tir.Op.c_write(self.storage[home], path, self.defs[input])
+  when c_literal(layout, fields) then
+    const init: {tir.CInit} = {}
+    for i = 1, #fields do init[i] = tir.CInit(fields[i].field, self.defs[fields[i].input]) end
+    return tir.Op.c_literal(layout, init as const {tir.CInit})
   when protect(region, entry) then return tir.Op.protect(self.regions[region], self.blocks[entry])
   when save_exit(region, action) then return tir.Op.save_exit(self.regions[region], self:action(action))
   when resume_exit(region) then return tir.Op.resume_exit(self.regions[region])
@@ -214,16 +240,21 @@ end
 
 local function Graph:invoke(op: tir.Op, instructions: {tir.Inst}, span: source.Span): tir.Op
   case op
+  when raw_call(raw, actuals) then return tir.Op.raw_call(raw, self:transfer(actuals, instructions))
+  when foreign(adapter, pointer, actuals) then
+    local callee: tir.Def?
+    if pointer then callee = self.defs[pointer] end
+    return tir.Op.foreign(adapter, callee, self:transfer(actuals, instructions))
   when direct(symbol, receiver, arguments) then
     const signature = abi.signature(symbol, self.target)
-    local owner = self.owner
+    local owner: tir.Def = self.owner
     if symbol.module ~= self.module then
       owner = tir.Def(object, signature.parameters[2], span)
       instructions[#instructions + 1] = tir.Inst({owner}, tir.Op.module_ref(symbol.module), span)
     end
     const closure = tir.Def(object, signature.parameters[3], span)
     instructions[#instructions + 1] = tir.Inst({closure}, tir.Op.null_closure(), span)
-    const args = {self.state, owner, closure}
+    const args: {tir.Def} = {self.state, owner, closure}
     if receiver then args[4] = self.defs[receiver] end
     const values = self:transfer(arguments, instructions)
     for i = 1, #values do args[#args + 1] = values[i] end
@@ -325,12 +356,12 @@ end
 local function Graph:seal(block: tir.Block, entry: tir.Block, sig: abi.Signature)
   const body = block:body()
   const parameters: {tir.Def} = {}
-  if block == entry then
+  if block == entry and self.state then
     parameters[1], parameters[2] = self.state, self.owner
     parameters[3] = tir.Def(object, sig.parameters[3], entry.span)
   end
   for i = 1, #body.parameters do parameters[#parameters + 1] = self.defs[body.parameters[i]] end
-  if block == entry then
+  if block == entry and self.state then
     for i = #parameters + 1, #sig.parameters do parameters[i] = tir.Def(address, sig.parameters[i], entry.span) end
   end
   const instructions: {tir.Inst} = {}
@@ -347,10 +378,16 @@ local function Graph:seal(block: tir.Block, entry: tir.Block, sig: abi.Signature
 end
 
 local function lower_function(fn: tir.Func, destination: target.TargetSpec, cancel: diagnostic.Cancel): tir.Func?
-  const sig = abi.signature(fn.symbol, destination)
+  local sig: abi.Signature
+  local state: tir.Def?, owner: tir.Def?
+  case fn.role
+  when raw(symbol) then sig = abi.raw_signature(symbol.prototype)
+  else
+    sig = abi.signature(fn.symbol, destination)
+    state, owner = tir.Def(address, sig.parameters[1], fn.entry.span), tir.Def(object, sig.parameters[2], fn.entry.span)
+  end
   check_entry(fn, sig)
-  const graph = Graph({}, {}, destination, fn.symbol.module, tir.Def(address, sig.parameters[1], fn.entry.span),
-                      tir.Def(object, sig.parameters[2], fn.entry.span), {}, {}, {}, {})
+  const graph = Graph({}, {}, destination, fn.symbol.module, state, owner, {}, {}, {}, {})
   const blocks: {tir.Block} = {}
   for i = 1, #fn.blocks do
     if cancel:cancelled() then return nil end
@@ -375,14 +412,14 @@ local function planned(ir: tir.TirModule, functions: const {tir.Func}): tir.TirM
   for i = 1, #original.exports do
     case original.exports[i]
     when record_type(owner, fields) then
-      visible[#visible + 1] = abi.layout(owner, fields, ir.target)
+      visible[#visible + 1] = abi.layout(owner, fields, ir.target, nil, ir.c_declarations)
       prefixes[owner.name] = fields
     end
   end
   for i = 1, #ir.local_entries do
     case ir.local_entries[i]
     when record_type(owner, fields) then
-      private[#private + 1] = abi.layout(owner, fields, ir.target, prefixes[owner.name])
+      private[#private + 1] = abi.layout(owner, fields, ir.target, prefixes[owner.name], ir.c_declarations)
     end
   end
   for i = 1, #ir.imported_layouts do
@@ -395,7 +432,7 @@ local function planned(ir: tir.TirModule, functions: const {tir.Func}): tir.TirM
     when record_shape(owner, fields) then
       const key = owner.module .. "\0" .. owner.name
       if not present[key] then
-        imported[#imported + 1] = abi.layout(owner, fields, ir.target)
+        imported[#imported + 1] = abi.layout(owner, fields, ir.target, nil, ir.c_declarations)
         present[key] = true
       end
     end
@@ -404,7 +441,7 @@ local function planned(ir: tir.TirModule, functions: const {tir.Func}): tir.TirM
                                        visible as const {types.Layout}, original.obligations, original.docs)
   return tir.TirModule(ir.name, ir.target, tir.Phase.physical(), view, ir.requirements, functions,
                        ir.environment, ir.adapters, ir.local_entries, imported as const {types.Layout},
-                       private as const {types.Layout})
+                       private as const {types.Layout}, ir.c_declarations)
 end
 
 function lower(ir: tir.TirModule, cancel: diagnostic.Cancel): diagnostic.Result<|verifier.VerifiedModule|>

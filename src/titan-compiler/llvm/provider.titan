@@ -11,6 +11,7 @@ end
 local record Symbol
   const name: string
   const pointer: integer
+  const getter: Function?
 end
 
 local function mangle(name: string): string
@@ -67,7 +68,8 @@ local function Image:resolver(fn: Function, symbols: const {Symbol})
     const compared = self:external("strcmp", i32, {ptr, ptr}, {lookup, self:c_string(item.name)})
     self:branch(self:binary(eq, compared, self:int(0)), found, next_item)
     self:position(found)
-    self:ret(item.pointer)
+    if item.getter then self:ret(self:call(item.getter, {}))
+    else self:ret(item.pointer) end
     self:position(next_item)
   end
   self:ret(self:none())
@@ -113,6 +115,12 @@ local function Image:initialize(init: Function, resolver: Function, view: intege
   self:ret(module)
   self:position(create)
   self:bind(state, module, imports)
+  for i = 1, #self.raw_imports do
+    const raw = self.raw_imports[i]
+    const owner = self:pointer(module, self.modules[raw.owner])
+    self:helper(abi.Helper.raw_bind(), {state, owner, self:c_string(raw.name), self:c_string(raw.name .. "_key"),
+                                       raw.key, raw.cell})
+  end
   for i = 1, #required do
     const plan = required[i]
     if plan.required then
@@ -158,12 +166,18 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   const symbols: {Symbol} = {}
   const entries: {string: Entry} = {}
   const traced: {Entry} = {}
+  self.c_declarations = ir.c_declarations
   for i = 1, #ir.functions do
     if cancel:cancelled() then return false end
     const fn = ir.functions[i]
-    const member = qualified(fn.symbol)
-    entries[member] = self:entry(fn, prefix, member)
-    traced[i] = entries[member]
+    case fn.role
+    when raw(raw) then
+      self:declare_raw(fn, raw, symbols)
+    else
+      const member = qualified(fn.symbol)
+      entries[member] = self:entry(fn, prefix, member)
+      traced[#traced + 1] = entries[member]
+    end
   end
   const rows = metadata.inventory(ir.declared)
   const members: {integer} = {}
@@ -199,12 +213,18 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   end
   for i = 1, #ir.functions do
     const fn = ir.functions[i]
-    const member = qualified(fn.symbol)
-    const entry = entries[member]
-    const display = ir.name .. "." .. member
-    if not self:body(fn, entry.native, display, cancel) then return false end
-    self:wrapper(entry, display, payload, false)
-    self:wrapper(entry, display, payload, true)
+    case fn.role
+    when raw(raw) then
+      const native = self.declarations[fn.symbol.name]
+      if not self:body(fn, native, raw.module .. "." .. raw.name, cancel) then return false end
+    else
+      const member = qualified(fn.symbol)
+      const entry = entries[member]
+      const display = ir.name .. "." .. member
+      if not self:body(fn, entry.native, display, cancel) then return false end
+      self:wrapper(entry, display, payload, false)
+      self:wrapper(entry, display, payload, true)
+    end
   end
   const table = self:array(members as const {integer}, prefix .. "members")
   const manifest = self:global(self:structure({name, self:int(0), nothing}), prefix .. "manifest", self.pointer_bytes)

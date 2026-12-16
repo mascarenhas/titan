@@ -1,0 +1,18 @@
+#ifndef TITAN_FFI_VALUES_H
+#define TITAN_FFI_VALUES_H
+#include "adapter.h"
+
+typedef int (*Identity)(int);
+typedef int (*ReadChar)(const char *);
+typedef Packed (*Repack)(Packed);
+typedef struct { unsigned code:3; signed bias:5; unsigned char tag; } Bits;
+static inline int invoke_now(Identity fn, int n) { return fn(n); }
+static inline int read_now(ReadChar fn) { return fn("abc"); }
+static inline Packed invoke_packed(Repack fn, Packed p) { return fn(p); }
+static inline int pair_snapshot(Pair a, Pair b) { return a.x * 10 + b.x; }
+static inline int bits_snapshot(Bits x) { return x.code * 10 + x.bias + x.tag; }
+static inline unsigned long long large_unsigned(void) { return ~0ULL; }
+static inline int next_signed(char byte) { return (int)byte + 1; }
+static inline int same_address(int *a, int *b) { *a = 9; *b += 7; return a == b; }
+static inline Identity no_callback(void) { return (Identity)0; }
+#endif

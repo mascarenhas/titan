@@ -235,6 +235,26 @@ public:
           loc(ci.getSourceManager().getLocForStartOfFile(ci.getSourceManager().getMainFileID())),
           error(error) {}
 
+    // Taking a raw function's address is a C expression too. Let Clang
+    // choose the true function-pointer type, even for a target using sret.
+    FunctionDecl *addressGetter(FunctionDecl *entry) {
+        auto name = (entry->getName() + "_address").str();
+        auto *id = &ctx.Idents.get(name);
+        if (!tu->lookup(id).empty()) {
+            error = "occupied C entry address getter: " + name;
+            return nullptr;
+        }
+        auto type = ctx.getFunctionType(ctx.getPointerType(entry->getType()), {},
+                                        FunctionProtoType::ExtProtoInfo());
+        auto *getter = function(id, type);
+        Sema::ContextRAII enter(sema, getter);
+        auto address = sema.BuildUnaryOp(nullptr, loc, UO_AddrOf, ref(entry));
+        if (address.isInvalid()) return nullptr;
+        Stmt *body[] = {ReturnStmt::Create(ctx, loc, address.get(), nullptr)};
+        getter->setBody(CompoundStmt::Create(ctx, body, {}, loc, loc));
+        return getter;
+    }
+
     FunctionDecl *build(const titan_clang_adapter &spec) {
         FunctionDecl *callee = nullptr;
         QualType signature, witness;
@@ -359,6 +379,15 @@ public:
                 if (storage.error.empty()) storage.error = "failed to generate C adapter";
                 return;
             }
+            // Header prototypes already have a C-visible designator. Synthetic
+            // entries carry the structural witness for their private getter.
+            if (request.adapters[i].direction == TITAN_CLANG_REVERSE && request.adapters[i].signature_length) {
+                auto *getter = adapter.addressGetter(definition);
+                if (!getter || !generator->HandleTopLevelDecl(DeclGroupRef(getter))) {
+                    if (storage.error.empty()) storage.error = "failed to generate C entry address getter";
+                    return;
+                }
+            }
         }
     }
 };
@@ -397,8 +426,26 @@ public:
         else {
             llvm::raw_string_ostream diagnostics(error);
             if (llvm::verifyModule(*module, &diagnostics)) return;
-            if (llvm::Linker::linkModules(dest, std::move(module)))
+            if (llvm::Linker::linkModules(dest, std::move(module))) {
                 error = "could not link Clang adapters";
+                return;
+            }
+            // Private adapters remain linkable by an independent object in
+            // this image; the image's public API is its canonical resolver.
+            for (size_t i = 0; i < request.adapter_count; ++i) {
+                const auto &spec = request.adapters[i];
+                if (spec.direction != TITAN_CLANG_REVERSE) {
+                    if (auto *fn = dest.getFunction(spec.bridge)) fn->setVisibility(llvm::GlobalValue::HiddenVisibility);
+                } else if (spec.signature_length) {
+                    if (auto *fn = dest.getFunction(spec.declaration)) fn->setVisibility(llvm::GlobalValue::HiddenVisibility);
+                    std::string getter = std::string(spec.declaration) + "_address";
+                    if (auto *fn = dest.getFunction(getter)) fn->setLinkage(llvm::GlobalValue::InternalLinkage);
+                    if (auto *fn = dest.getFunction(spec.bridge); fn && !fn->isDeclaration()) {
+                        fn->setVisibility(llvm::GlobalValue::DefaultVisibility);
+                        fn->setLinkage(llvm::GlobalValue::InternalLinkage);
+                    }
+                }
+            }
         }
     }
 };

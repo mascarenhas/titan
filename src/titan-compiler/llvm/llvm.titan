@@ -105,6 +105,9 @@ function Emitter:emit(module: verifier.VerifiedModule, cancel: diagnostic.Cancel
   end
   return self:submit(image, ir.environment, ir.adapters, cancel)
 catch
+  if error is abi.LayoutError then
+    return diagnostic.Result.failed({issue("LLVMLayout", (error as abi.LayoutError).message)})
+  end
   if error is diagnostic.Diagnostic then
     const problem: diagnostic.Diagnostic = error
     const reason = diagnostic.Reason.located(problem)

@@ -132,7 +132,7 @@ end
 
 local function Flow:managed(inst: tir.Inst): integer
   const image, state, values = self.image, self.state, self.values
-  const module = values[self.owner]
+  const module = self.owner and values[self.owner] or 0
   case inst.op
   when root_publish(home, input) then image:box(state, self:slot(self.slots[home]), input.ty, values[input]); return 0
   when root_clear(home) then return image:external("titan_value_nil", void, {ptr}, {self:slot(self.slots[home])})

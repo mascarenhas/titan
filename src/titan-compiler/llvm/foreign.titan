@@ -1,0 +1,160 @@
+-- C values are transported at their exact destination widths in memory.
+-- SSA uses canonical integer carriers, i32 float bits, or a fresh snapshot
+-- address. A caller never lends the address of a replaceable aggregate value.
+local record CObject
+  const size: integer
+  const align: integer
+  const memory: integer
+  const signed: boolean
+end
+
+local record Binding
+  const owner: string
+  const name: string
+  const key: integer
+  const cell: integer
+end
+
+local function c_type_of(ty: types.Type): cmodel.CType
+  case ty when foreign(ct) then return ct else raise Failure("LLVMStorage", "expected a C value") end
+end
+
+local function width(bits: integer): integer
+  if bits == 8 then return i8 end
+  if bits == 16 then return i16 end
+  if bits == 32 then return i32 end
+  if bits == 64 then return i64 end
+  raise Failure("LLVMStorage", "unsupported C integer width: " .. bits)
+end
+
+local function Image:c_object(ct: cmodel.CType): CObject
+  const base = cmodel.normalized(ct)
+  const found? = self.c_extents[base]
+  if found then return found end
+  const size, align = abi.c_storage(base, self.spec, self.c_declarations)
+  local memory, signed = void, false
+  case base
+  when integer(_, bits, sign) then memory, signed = width(bits), sign
+  when plain_char(sign) then memory, signed = width(size * 8), sign
+  when c_bool() then memory = width(size * 8)
+  when pointer() then memory = ptr
+  when floating(kind) then
+    case kind when f32() then memory = i32 when f64() then memory = f64 end
+  end
+  const object = CObject(size, align, memory, signed)
+  self.c_extents[base] = object
+  return object
+end
+
+local function Image:copy_bytes(to: integer, from: integer, count: integer)
+  self:command(39, strings.pack("<I4I4I4", to, from, count))
+end
+
+local function Image:load_c(address: integer, slot: CObject, align: integer?): integer
+  if slot.memory == void then
+    const snapshot = self:storage(slot.size, slot.align)
+    self:copy_bytes(snapshot, address, slot.size)
+    return snapshot
+  end
+  const value = self:load(address, slot.memory, align or slot.align)
+  if slot.memory == i8 or slot.memory == i16 then return self:cast(slot.signed and sext or zext, value, i32) end
+  return value
+end
+
+local function Image:store_c(address: integer, slot: CObject, input: integer, align: integer?)
+  if slot.memory == void then self:copy_bytes(address, input, slot.size); return end
+  if slot.memory == i8 or slot.memory == i16 then input = self:cast(trunc, input, slot.memory) end
+  self:store(address, input, align or slot.align)
+end
+
+local function Image:load_member(base: integer, field: cmodel.CField): integer
+  const layout = self:c_object(field.ty)
+  if field.bit_width then
+    const bits = self:external("titan_c_read_bits", i64, {ptr, self.size_type, i32, i32},
+      {base, self:size(field.bit_offset), self:int(field.bit_width), self:int(flag(layout.signed))})
+    if layout.memory == i64 then return bits end
+    return self:cast(trunc, bits, i32)
+  end
+  -- The parent may itself be embedded in a packed object.
+  return self:load_c(self:offset(base, field.bit_offset // 8), layout, 1)
+end
+
+local function Image:store_member(base: integer, field: cmodel.CField, input: integer)
+  const layout = self:c_object(field.ty)
+  if field.bit_width then
+    if layout.memory ~= i64 then input = self:cast(zext, input, i64) end
+    self:external("titan_c_write_bits", void, {ptr, self.size_type, i32, i64},
+                  {base, self:size(field.bit_offset), self:int(field.bit_width), input})
+  else self:store_c(self:offset(base, field.bit_offset // 8), layout, input, 1) end
+end
+
+local function Image:declare_raw(fn: tir.Func, raw: tir.Raw, symbols: {Symbol})
+  const defining = raw.module == self.name
+  self:native(fn.symbol.name, fn.signature, defining and public or internal)
+  if not defining then return end
+  const name = cmodel.raw_entry(raw.module, raw.name)
+  const getter = self:declare(name .. "_address", imported, ptr, {})
+  self.foreign_entries[name] = getter
+  const key = self:global(self:counted(abi.raw_key(raw.prototype)), name .. "_key", self.pointer_bytes)
+  symbols[#symbols + 1] = Symbol(name, 0, getter)
+  symbols[#symbols + 1] = Symbol(name .. "_key", key)
+end
+
+local function Image:raw_address(raw: tir.Raw): integer
+  const name = cmodel.raw_entry(raw.module, raw.name)
+  if raw.module == self.name then return self:call(self.foreign_entries[name], {}) end
+  local item? = self.raw_bindings[name]
+  if not item then
+    const cell = self:new_value()
+    self:command(41, strings.pack("<I4", cell))
+    const key = self:global(self:counted(abi.raw_key(raw.prototype)), name .. "_required", self.pointer_bytes)
+    item = Binding(raw.module, name, key, cell)
+    self.raw_bindings[name] = item
+    self.raw_imports[#self.raw_imports + 1] = item
+  end
+  return self:external("titan_raw_address", ptr, {ptr}, {item.cell})
+end
+
+local function Flow:c_call(symbol: string, proto: cmodel.Prototype, actuals: const {tir.Def}, callee: tir.Def?,
+                           span: source.Span, raw: boolean): integer
+  const image = self.image
+  const args: {integer} = {}
+  if callee then
+    const pointer = self.values[callee]
+    if not self.frame.raw then
+      self:numeric():c_guard(image:binary(ne, pointer, image:none()), span, "cannot call a NULL C function pointer")
+    end
+    args[1] = pointer
+  end
+  local result: CObject?
+  local out = 0
+  case cmodel.normalized(proto.result)
+  when void_type() then
+  else
+    result = image:c_object(proto.result)
+    out = image:storage(result.size, result.align)
+    args[#args + 1] = out
+  end
+  for i = 1, #actuals do
+    const input = actuals[i]
+    const object = image:c_object(c_type_of(input.ty))
+    local slot = self.values[input]
+    if object.memory ~= void then
+      const snapshot = image:storage(object.size, object.align)
+      image:store_c(snapshot, object, slot, nil)
+      slot = snapshot
+    end
+    args[#args + 1] = slot
+  end
+  local bridge: Function
+  if raw then bridge = image.declarations[symbol]
+  else
+    const params: {integer} = {}
+    for i = 1, #args do params[i] = ptr end
+    bridge = image:declare(symbol, imported, void, params as const {integer})
+  end
+  image:call(bridge, args as const {integer})
+  if not result then return 0 end
+  if result.memory == void then return out end
+  return image:load_c(out, result, nil)
+end

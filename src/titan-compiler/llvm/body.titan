@@ -48,7 +48,7 @@ local record Flow
   const values: {tir.Def: integer}
   const incoming: {tir.Def: {Incoming}}
   const order: {tir.Block}
-  const owner: tir.Def
+  const owner: tir.Def?
   const body_scope: integer
   const slots: {tir.Home: integer}
   state: integer
@@ -79,7 +79,10 @@ local function Flow:declare(entry: tir.Block, cancel: diagnostic.Cancel): boolea
     const body = block:body()
     for j = 1, #body.parameters do
       const def = body.parameters[j]
-      if block == entry then self.values[def] = image:parameter(self.fn, j - 1)
+      if block == entry then
+        local index = j - 1
+        if self.frame.raw and #self.frame.ir.symbol.erased.results > 0 then index = index + 1 end
+        self.values[def] = image:parameter(self.fn, index)
       else
         const id = image:new_value()
         image:command(4, strings.pack("<I4I4B", id, self.blocks[block], image:carrier(def.rep)))
@@ -165,10 +168,37 @@ local function Flow:operation(inst: tir.Inst): integer
       const pool = image:object_at(values[self.owner], image.pool_slot)
       return image:object_at(pool, image.pool[text])
     end
+  when mul_wrap(a, b) then return image:binary(37, values[a], values[b])
+  when raw_address(raw) then return image:raw_address(raw)
+  when address(home) then return self:local_address(home)
+  when c_write(home, path, input) then
+    local address = self:local_address(home)
+    for i = 1, #path - 1 do address = image:offset(address, path[i].bit_offset // 8) end
+    image:store_member(address, path[#path], values[input])
+    return 0
+  when c_read(receiver, field) then return image:load_member(values[receiver], field)
+  when c_literal(layout, fields) then
+    const slot = image:storage(layout.size, layout.alignment)
+    image:command(40, strings.pack("<I4I4", slot, layout.size))
+    for i = 1, #fields do image:store_member(slot, fields[i].field, values[fields[i].input]) end
+    return slot
+  when c_constant(value) then return self:numeric():c_constant(value, inst.outputs[1].ty, inst.span)
+  when c_cast(input, ct) then return self:numeric():to_c(input.ty, values[input], ct, inst.span)
+  when from_foreign(input, ty) then return self:numeric():from_c(c_type_of(input.ty), values[input], ty, inst.span)
+  when foreign(adapter, callee, args) then
+    case adapter
+    when forward(symbol, _, proto) then return self:c_call(symbol, proto, args, callee, inst.span, false)
+    else raise located(inst.span, "cannot call a reverse C adapter") end
+  when raw_call(raw, args) then
+    const symbol = cmodel.raw_body(raw.module, raw.name, image.name)
+    return self:c_call(symbol, raw.prototype, args, nil, inst.span, true)
   when result_address(_, ty) then return image:result_slot(ty)
   when load(home) then return self:read_home(home)
   when store(home, input) then
-    image:store(self:local_address(home), values[input], image:result_alignment(home.ty))
+    const destination = self:local_address(home)
+    case home.ty
+    when foreign(ct) then image:store_c(destination, image:c_object(ct), values[input], nil)
+    else image:store(destination, values[input], image:result_alignment(home.ty)) end
     return 0
   when save_exit(region, action) then
     image:store(self:selector(self.frame.regions[region]), image:int(self.frame.actions[action]), 4)
@@ -197,6 +227,7 @@ local function Flow:operation(inst: tir.Inst): integer
   when less_signed(a, b) then return image:binary(slt, values[a], values[b])
   when convert(input, plan) then
     case plan
+    when foreign(ct) then return self:numeric():to_c(input.ty, values[input], ct, inst.span)
     when identity() then
       if image:carrier(input.rep) == i1 and image:carrier(inst.outputs[1].rep) == i32 then
         return image:cast(zext, values[input], i32)

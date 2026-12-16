@@ -1,0 +1,113 @@
+#include "titan.h"
+#include "abi3_values.h"
+#include <lualib.h>
+#include <stdarg.h>
+#include <string.h>
+#include "ffi_values.h"
+
+static lua_State *active;
+extern int luaopen_ffi_fixture(lua_State *L);
+extern void *ffi_fixture_symbols(const char *name);
+extern Udata *ffi_fixture_init(lua_State *L);
+
+/* The private resolver is the capability. A stale prototype or a different
+ * image's address must not modify an already published native binding. */
+static int bind_entry(lua_State *L) {
+    const char *entry = "titan_raw_6666695f66697874757265_6964656e74697479";
+    const char *key = "titan_raw_6666695f66697874757265_6964656e74697479_key";
+    const TitanStringConst wrong = {4, "bad!"};
+    const TitanStringConst *expected = lua_toboolean(L, 1) ? ffi_fixture_symbols(key) : &wrong;
+    void **cell = lua_touserdata(L, 2);
+    titan_bind_raw_checked(L, ffi_fixture_init(L), entry, key, expected, cell);
+    return 0;
+}
+
+static int try_bind(lua_State *L, int matching, void **cell) {
+    lua_pushcfunction(L, bind_entry);
+    lua_pushboolean(L, matching);
+    lua_pushlightuserdata(L, cell);
+    int status = lua_pcall(L, 2, 0, 0);
+    if (status != LUA_OK) lua_pop(L, 1);
+    return status;
+}
+
+Pair combine(Pair p, Small n, _Bool plus) {
+    p.x += plus ? n : -n;
+    p.d *= 2;
+    return p;
+}
+
+Pair callback(Pair p, Small n, _Bool plus) {
+    return (Pair){p.d * 3, p.x + (plus ? n : -n)};
+}
+
+Packed change(Packed value, int *a, int *b) {
+    *a = value.count + 1;
+    *b += 2;
+    return (Packed){value.tag + 1, *a};
+}
+
+Large rotate(Large before) {
+    before.p.x += 9;
+    return before;
+}
+
+int promoted(int marker, ...) {
+    va_list list;
+    va_start(list, marker);
+    int small = va_arg(list, int);
+    double real = va_arg(list, double);
+    Packed packed = va_arg(list, Packed);
+    va_end(list);
+    return marker == 123 && small == -11 && real == 2.5 && packed.tag == 9 && packed.count == 52;
+}
+
+void write_then_jump(int *first, int *second) {
+    *first = 64;
+    *second += first == second ? 3 : 0;
+    luaL_checkstack(active, 16000, "moving before a nonlocal C return");
+    lua_gc(active, LUA_GCCOLLECT);
+    luaL_error(active, "jump after aliased output");
+}
+
+int check(void) {
+    lua_State *L = luaL_newstate();
+    if (!L) return 1;
+    active = L;
+    luaL_openlibs(L);
+    titan_module_preload(L, "ffi_fixture", 11, luaopen_ffi_fixture, ffi_fixture_symbols);
+    void *cell = NULL;
+    if (try_bind(L, 0, &cell) == LUA_OK || cell) return 81;
+    if (try_bind(L, 1, &cell) != LUA_OK || !cell || try_bind(L, 1, &cell) != LUA_OK) return 82;
+    typedef int (*IdentityFn)(int);
+    if (titan_cast_func(IdentityFn, titan_raw_address(&cell))(42) != 42) return 83;
+    void *other = titan_cast_func(void *, luaopen_ffi_fixture);
+    void *previous = other;
+    if (try_bind(L, 1, &other) == LUA_OK || other != previous) return 84;
+    int status = luaL_dostring(L,
+        "local m = require('ffi_fixture')\n"
+        "assert(m.callback(48) == 48 and m.character(13) == 31)\n"
+        "assert(m.packed(52) == 61 and m.packed_output() == 830)\n"
+        "assert(m.aggregate() == 35 and m.nested() == 3151)\n"
+        "assert(m.indirect() == 10 and m.promoted() == 1)\n"
+        "assert(m.alias() == 116 and m.aliased_raise() == 67)\n"
+        "assert(m.bits() == 51 and m.narrow(-128) == -128 and m.narrow(127) == 127)\n"
+        "for _,call in ipairs{function() m.narrow(128) end, function() m.narrow(-129) end,\n"
+        "    function() m.narrow_real(math.huge) end, function() m.narrow_real(1e80) end, m.high} do\n"
+        "  local ok, why = pcall(call); assert(not ok and why:find('outside the range',1,true),why) end\n"
+        "assert(m.narrow_real(2.5) == 2.5)\n"
+        "assert(m.checked(-4.75) == -4 and m.raw_float(7.5) == 7 and m.wrap(255) == -1)\n"
+        "assert(m.checked_float(1.5) == 1.5 and not pcall(m.checked_float, math.huge))\n"
+        "assert(not pcall(m.checked,1e50) and not pcall(m.checked, 0/0))\n"
+        "assert(m.single_round(0x4000004000000001) == 0x4000008000000000)\n"
+        "local ok,why = pcall(m.missing); assert(not ok and why:find('cannot call a NULL C function pointer',1,true),why)\n"
+        "assert(m.callback(13) == 13)\n");
+    if (status != LUA_OK) fprintf(stderr, "foreign client: %s\n", lua_tostring(L, -1));
+    lua_close(L);
+    active = NULL;
+    return status;
+}
+
+#ifndef TITAN_TARGET_BROWSER
+int main(void) { return check(); }
+#endif

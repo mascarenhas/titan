@@ -16,6 +16,8 @@ end
 
 local record Activation
   const ir: tir.Func
+  const raw: boolean
+  const alignment: integer
   const regions: {tir.Region: Outline}
   const cleanups: {tir.Block: Outline}
   const actions: {tir.Action: integer}
@@ -70,15 +72,28 @@ local function activation(image: Image, ir: tir.Func, fn: Function): Activation
   -- roots and the three interned keys required by titan_protect_snapshot.
   local depth = #ir.regions > 0 and 6 or 1
   const slots: {tir.Home: integer}, locals: {tir.Home: integer} = {}, {}
+  local align = 8
+  local raw = false
+  case ir.role when raw() then raw = true end
   for i = 1, #ir.homes do
     const home = ir.homes[i]
     case home.kind
     when root_slot() then slots[home], depth = depth, depth + 1
-    when stable_local() then locals[home], bytes = bytes, bytes + 8
+    when stable_local() then
+      local size, alignment = 8, 8
+      case home.ty
+      when foreign(ct) then
+        const object = image:c_object(ct)
+        size, alignment = object.size, object.align
+      end
+      if alignment > align then align = alignment end
+      bytes = (bytes + alignment - 1) & -alignment
+      locals[home], bytes = bytes, bytes + size
+      if bytes > wire_limit then raise located(home.span, "native local storage exceeds frame limit") end
     else raise located(home.span, "unsupported frame home") end
   end
   if #ir.regions == 0 and bytes == start then bytes = 0 end
-  const frame = Activation(ir, {}, {}, {}, slots, locals, bytes, depth)
+  const frame = Activation(ir, raw, align, {}, {}, {}, slots, locals, bytes, depth)
   if #ir.regions == 0 then return frame end
   const entries: {tir.Region: tir.Block} = {}
   for i = 1, #ir.blocks do
@@ -130,7 +145,9 @@ end
 local function Activation:flow(image: Image, fn: Function, entry: tir.Block, display: string,
                                outline: Outline?, is_cleanup: boolean): Flow
   const scope = image:subprogram(fn, entry.span, display)
-  return Flow(image, fn, {}, {}, {}, {}, self.ir.entry:body().parameters[2], scope,
+  local owner: tir.Def?
+  if not self.raw then owner = self.ir.entry:body().parameters[2] end
+  return Flow(image, fn, {}, {}, {}, {}, owner, scope,
               self.slots, 0, 0, self.depth > 1, self, outline, is_cleanup, 0)
 end
 
@@ -149,7 +166,13 @@ end
 local function Flow:open_frame()
   const frame, image = self.frame, self.image
   const params = frame.ir.entry:body().parameters
-  if self.outline then
+  if frame.raw then
+    if frame.size > 0 then self.environment = image:storage(frame.size, frame.alignment) end
+    for i = 1, #params do
+      const param = params[i]
+      self.values[param] = image:load_c(self.values[param], image:c_object(c_type_of(param.ty)), nil)
+    end
+  elseif self.outline then
     self.state = image:parameter(self.fn, 0)
     self.environment = image:parameter(self.fn, 1)
     self.values[params[1]] = self.state
@@ -159,7 +182,7 @@ local function Flow:open_frame()
   else
     self.state = self.values[params[1]]
     if self.reserve then self.base = image:helper(abi.Helper.values_open(), {self.state, image:int(frame.depth)}) end
-    if frame.size > 0 then self.environment = image:storage(frame.size, 8) end
+    if frame.size > 0 then self.environment = image:storage(frame.size, frame.alignment) end
     if #frame.ir.regions > 0 then
       image:store(self.environment, self.values[params[2]], image.pointer_bytes)
       image:store(image:offset(self.environment, 8), self.values[params[3]], image.pointer_bytes)
@@ -181,7 +204,9 @@ local function Flow:read_home(home: tir.Home): integer
     when boxed() then return self.image:copy(self.state, source_value)
     else return self.image:unbox(home.ty, source_value) end
   end
-  return self.image:load_result(self:local_address(home), home.ty)
+  const address = self:local_address(home)
+  case home.ty when foreign(ct) then return self.image:load_c(address, self.image:c_object(ct), nil) end
+  return self.image:load_result(address, home.ty)
 end
 
 local function Flow:selector(plan: Outline): integer
@@ -201,7 +226,10 @@ end
 local function Flow:finish(values: const {integer})
   const image = self.image
   const results = self.frame.ir.symbol.erased.results
-  if self.outline then
+  if self.frame.raw then
+    if #values > 0 then image:store_c(image:parameter(self.fn, 0), image:c_object(c_type_of(results[1])), values[1], nil) end
+    image:ret()
+  elseif self.outline then
     for i = 1, #values do image:store(self:result(i), values[i], image:result_alignment(results[i])) end
     image:store(self:route(), image:int(0), 4)
     image:ret()

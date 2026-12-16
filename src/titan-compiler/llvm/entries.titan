@@ -53,10 +53,22 @@ local function Wrapper:tag(index: integer, tag: integer, expected: string)
   self:check(image:binary(eq, actual, image:int(tag)), index, expected)
 end
 
+local function scalar_boundary(ct: cmodel.CType, span: source.Span): types.Type
+  case cmodel.normalized(ct)
+  when integer() then return types.Type.integer()
+  when plain_char() then return types.Type.integer()
+  when floating() then return types.Type.float()
+  when c_bool() then return types.Type.boolean()
+  else raise located(span, "unsupported direct C scalar entry") end
+end
+
 local function Wrapper:input(ty: types.Type, index: integer, module: integer): integer
   const image, state = self.image, self.state
   const arg = image:int(index)
   case ty
+  when foreign(ct) then
+    const source_type = scalar_boundary(ct, self.span)
+    return self:numeric():to_c(source_type, self:input(source_type, index, module), ct, self.span)
   when nil_type() then self:tag(index, 0, "nil"); return image:int(0)
   when boolean() then
     if self.strict then self:tag(index, 1, "boolean") end
@@ -122,6 +134,9 @@ end
 local function Wrapper:output(ty: types.Type, result: integer)
   const image, state = self.image, self.state
   case ty
+  when foreign(ct) then
+    const target = scalar_boundary(ct, self.span)
+    self:output(target, self:numeric():from_c(ct, result, target, self.span))
   when nil_type() then image:external("lua_pushnil", void, {ptr}, {state})
   when boolean() then image:external("lua_pushboolean", void, {ptr, i32}, {state, result})
   when integer() then image:external("lua_pushinteger", void, {ptr, i64}, {state, result})

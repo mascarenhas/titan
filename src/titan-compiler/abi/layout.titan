@@ -84,6 +84,17 @@ local function Plan:c_extent(ty: c.CType, depth: integer): Extent?
   end
 end
 
+--- A C by-value snapshot always uses the actual destination object extent,
+-- including member padding. It is not a Titan record's two-region layout.
+function c_storage(ty: c.CType, target: targets.TargetSpec,
+                   declarations: const {c.Declaration}): (integer, integer)
+  const limit = target.pointer_bits == 32 and 0xffffffff or 0x7fffffffffffffff
+  const plan = Plan(target.runtime_layout, declarations, limit, {}, 0, 0, 1)
+  const extent? = plan:c_extent(ty, 0)
+  if not extent then raise LayoutError("C snapshot carries an untracked Lua object") end
+  return extent.size, extent.alignment
+end
+
 --- A record's traced fields, including options, live in Lua uservalue slots.
 function traced(ty: types.Type): boolean
   case ty

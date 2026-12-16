@@ -1,0 +1,77 @@
+-- Portable producer for the independent C ABI and private source-copy gates.
+local os = import "os"
+local strings = import "string"
+local sha256 = import "titan-compiler.sha256"
+local diagnostic = import "titan-compiler.diagnostic"
+local source = import "titan-compiler.source"
+local parser = import "titan-compiler.parser"
+local target = import "titan-compiler.target"
+local checker = import "titan-compiler.checker"
+local clang = import "titan-compiler.clang"
+local lower = import "titan-compiler.lower"
+local physical = import "titan-compiler.physical"
+local backend = import "titan-compiler.backend"
+local llvm = import "titan-compiler.llvm"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+local const active = Active()
+
+local function problem(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(detail) then return detail:format()
+  when external(_, label, message) then return label .. ": " .. message
+  end
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then raise problem(issues[1])
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+function main(args: {string}): integer
+  const input = strings.writer()
+  defer input:close()
+  for chunk in os.stdin:read do input:write(chunk) end
+  const data = input:drain()
+  const manifest: string, count: integer, first: integer = strings.unpack("<s4I4", data)
+  const pack = ok(target.load(manifest, args[1]))
+  const tools = target.Toolchain(args[2], args[3], "", "", "", args[4], args[5])
+  const client = clang.open(pack, tools)
+  defer client:close()
+  const emitter = llvm.open(pack, llvm.worker(pack, args[6], tools), true)
+  defer emitter:close()
+  const config = checker.ForeignConfig({}, {}, sha256.digest("fixture-headers\0" .. pack.spec.abi_key))
+  local at = first
+  const sources: {string: checker.Imported} = {}
+  const objects: {string: string} = {}
+  for _ = 1, count do
+    const name: string, dir: string, dependency: string, text: string, next_pos: integer =
+      strings.unpack("<s4s4s4s4", data, at)
+    at = next_pos
+    const imports: {checker.Imported} = {}
+    const catalog: {backend.Module} = {}
+    if dependency ~= "" then
+      imports[1] = sources[dependency]
+      catalog[1] = backend.Module(dependency, nil)
+    end
+    catalog[#catalog + 1] = backend.Module(name, nil)
+    const file = source.SourceFile(name .. ".titan", dir .. "/" .. name .. ".titan", text, 1)
+    const tree = ok(parser.parse_request(file, active))
+    const syntax = ok(checker.assemble(name, {tree}))
+    const answer = ok(checker.check(syntax, imports as const {checker.Imported}, pack.spec, client, active, config))
+    if #answer.issues > 0 then raise problem(answer.issues[1]) end
+    const checked = answer.checked
+    sources[name] = checked:source_view()
+    const proof = ok(physical.lower(ok(lower.build(checked, active)), active))
+    const files = ok(emitter:emit(proof, active))
+    objects[name] = files.primary.bytes
+    const key = sha256.digest("ffi-entry\0" .. pack.build_key .. (objects[dependency] or "") .. objects[name])
+    const launcher = ok(emitter:launcher(name, catalog as const {backend.Module}, active, key))
+    os.stdout:write(strings.pack("<s4s4s4s4c32", name, files.primary.bytes, files.ir_text as string, launcher.bytes, key))
+  end
+  return 0
+end
