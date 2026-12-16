@@ -45,7 +45,10 @@ local function Frame:use(symbol: Symbol, occurrence: source.Span, write: boolean
     local forbidden = own and self.frontier ~= nil
     case item
     when func(callable) then
-      if write then state:problem(occurrence, "FunctionAssignment", "trying to assign to a function") end
+      if write then
+        state:problem(occurrence, "FunctionAssignment", "trying to assign to a function")
+        return nil
+      end
       ty, direct = types.Type.callable(callable.declared), callable
     when variable(name, data_type, is_const) then
       if is_const and (write or (forbidden and self.const_initializer)) then
@@ -379,6 +382,17 @@ local function Frame:expression(expr: syntax.Expr, demand: integer, expected: ty
     end
     const access? = self:access(expr, false)
     if access == nil then return nil end
+    -- A C function is a value only where it decays to a matching C function
+    -- pointer; it has no closure or Lua-callable form.
+    case access.place when c_value(decl) then
+      case decl.category when function_decl() then
+        const target? = expected and as_foreign(expected:required())
+        if not target or not pointer_conversion(cmodel.CType.pointer(decl.ty), target, false) then
+          self.state:problem(span, "ForeignFunctionValue", "a foreign (C) function cannot be used as a first-class value")
+          return nil
+        end
+      end
+    end
     const value = Expression(access.ty, span, ExpressionKind.read(access.place))
     if access.direct then
       case expr.kind when member(base) then

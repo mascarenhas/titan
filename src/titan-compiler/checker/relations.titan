@@ -165,12 +165,12 @@ local function State:constraint(ty: types.Type): types.Type?
 end
 
 local function State:match(span: source.Span, from: types.Type, to: types.Type,
-                           context: string): types.Adjustment?
+                           context: string, mismatch: string?): types.Adjustment?
   const before = #self.issues
   const plan? = self:assignment(from, to, span, true)
   if not plan and before == #self.issues then
-    self:problem(span, "TypeMismatch", "types in " .. context .. " do not match, expected " ..
-                 to:display() .. " but found " .. from:display())
+    self:problem(span, "TypeMismatch", mismatch or ("types in " .. context .. " do not match, expected " ..
+                 to:display() .. " but found " .. from:display()))
   end
   return plan
 end

@@ -111,7 +111,6 @@ local function Frame:static_member(symbol: Symbol, name: syntax.Identifier, writ
       return nil
     end
     local owner: types.Owner, fn: types.Callable?
-    local generated = false
     case item
     when record_type(declared) then
       if name.text == "new" then return self:constructor_access(symbol, name.span, write, namespace) end
@@ -121,7 +120,7 @@ local function Frame:static_member(symbol: Symbol, name: syntax.Identifier, writ
       const view? = self.state:shape(owner)
       if view then case view when union_type(_, visible) then variants = visible end end
       const variant? = find_variant(variants, name.text)
-      if variant then fn, generated = variant.constructor, true end
+      if variant then fn = variant.constructor end
     else return nil
     end
     if not fn then fn = self.state:member(owner, name.text) end
@@ -132,9 +131,6 @@ local function Frame:static_member(symbol: Symbol, name: syntax.Identifier, writ
       return nil
     end
     if write then self.state:problem(name.span, "FunctionAssignment", "trying to assign to a function") end
-    if self.frontier and not generated and owner.module == self.state.module.name then
-      self.state:problem(name.span, "InitializerDependency", "module variable initializer cannot reference this module's variables, functions, or methods")
-    end
     self.state:require_entry(module, item)
     self.state:require_entry(module, types.Export.func(fn))
     self.state:callable_fact(name, fn)
@@ -184,8 +180,11 @@ local function Frame:method(receiver: syntax.Expr, name: syntax.Identifier, refe
       if self.state:private_label(owner, name.text) == "method" then
         self.state:problem(receiver.span, "UnknownMethod", "method '" .. owner.module .. "." .. owner.name .. ":" ..
                            name.text .. "' is local to module '" .. owner.module .. "'")
-        return nil, nil
+      else
+        self.state:problem(name.span, "UnknownMethod", "method '" .. name.text .. "' not found in " ..
+                           owner_kind(owner) .. " '" .. ty:display() .. "'")
       end
+      return nil, nil
     elseif self.state:hidden_owner(owner, receiver.span, "UnknownMethod") then return nil, nil end
   else
     const use = reference and "reference" or "call"

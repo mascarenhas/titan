@@ -340,6 +340,7 @@ local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {s
     evaluated = self:values(args, 0, {}, false, nil, nil, true)
     if not evaluated then return nil end
     declaration = inferred_signature(evaluated, demand, expected, list)
+    if declaration.flex and not self.state:tail_type(declaration.flex, span, true) then return nil end
     target = Callee.indirect(dynamic, declaration)
   end
   if target == nil then return nil end
@@ -425,6 +426,15 @@ local function Frame:finish_call(span: source.Span, start: source.Span, callee: 
   end
   const results? = self.state:result_plan(sig, demand, list, start)
   if not results then return nil end
+  -- A function value is called through Lua, whose finite result request is
+  -- bounded; a direct Titan call returns through its native descriptor.
+  if results.lua_request > 250 then
+    case target when indirect() then
+      self.state:problem(start, "ResultLimit", "function-value call can require " .. results.lua_request ..
+                         " finite VM results, but Lua 5.5 supports at most 250; reduce the result demand or use a direct Titan call")
+      return nil
+    end
+  end
   self.state:retain_results(target, results, application)
   local construction: Construction?
   if site and site.fused then

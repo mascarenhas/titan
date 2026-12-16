@@ -1,0 +1,356 @@
+local function lambda_of(expr: checker.Expression): checker.Closure
+  case expr.kind
+  when lambda(closure) then return closure
+  when adjust(inner) then return lambda_of(inner)
+  when convert(inner) then return lambda_of(inner)
+  else raise "missing lambda in " .. shape(expr)
+  end
+end
+
+local function value_at(module: checker.CheckedModule, name: string, index: integer): checker.Expression
+  return values_of(statement(module, name, index))[1]
+end
+
+local function storage_text(module: checker.CheckedModule, binding: checker.Binding): string
+  case module:storage(binding)
+  when local_value() then return "local"
+  when captured_cell() then return "cell"
+  when loop_control() then return "control"
+  else return "other"
+  end
+end
+
+local function captures(closure: checker.Closure): string
+  const names: {string} = {}
+  for i = 1, #closure.captures do names[i] = closure.captures[i].name end
+  return list(names)
+end
+
+function test_captured_mutated_local(_: test.Context)
+  const module = program([[function make(): function (): integer
+  local n: integer = 0
+  local inc = function(): integer
+    n = n + 1
+    return n
+  end
+  return inc
+end]])
+  const n = bindings_of(statement(module, "make", 1))[1]
+  const inc = lambda_of(value_at(module, "make", 2))
+  test.assert(inc.captures[1] == n and #inc.captures == 1, "the lambda captures the declared n")
+  same(storage_text(module, n), "cell", "a captured and assigned local")
+end
+
+function test_captured_immutable_local(_: test.Context)
+  const module = program([[function make(): function (): integer
+  local n: integer = 7
+  local get = function(): integer return n end
+  return get
+end]])
+  const n = bindings_of(statement(module, "make", 1))[1]
+  test.assert(lambda_of(value_at(module, "make", 2)).captures[1] == n, "captured")
+  same(storage_text(module, n), "local", "a captured immutable local")
+end
+
+function test_uncaptured_locals(_: test.Context)
+  const mutated = program([[function f(): integer
+  local n: integer = 0
+  n = n + 1
+  return n
+end]])
+  same(storage_text(mutated, bindings_of(statement(mutated, "f", 1))[1]), "local", "mutated only")
+  case statement(mutated, "f", 2).kind when assign(places) then
+    case places[1] when binding(target) then test.assert(target == bindings_of(statement(mutated, "f", 1))[1]) end
+  else raise "expected an assignment" end
+  const plain = program("function f(): integer\n  local n: integer = 3\n  return n\nend")
+  same(storage_text(plain, bindings_of(statement(plain, "f", 1))[1]), "local", "neither")
+end
+
+function test_shadowing_inner_local(_: test.Context)
+  const module = program([[function f(): integer
+  local x: integer = 1
+  local g = function(): integer
+    local x: integer = 2
+    return x
+  end
+  return x
+end]])
+  same(captures(lambda_of(value_at(module, "f", 2))), "", "inner shadow")
+  same(storage_text(module, bindings_of(statement(module, "f", 1))[1]), "local")
+end
+
+function test_transitive_capture(_: test.Context)
+  const module = program([[function f(): integer
+  local a: integer = 1
+  local b = function(): function (): integer
+    local c = function(): integer
+      return a
+    end
+    return c
+  end
+  return 1
+end]])
+  const a = bindings_of(statement(module, "f", 1))[1]
+  const outer = lambda_of(value_at(module, "f", 2))
+  const inner = lambda_of(values_of(outer.body.statements[1])[1])
+  test.assert(outer.captures[1] == a and inner.captures[1] == a, "forwarded through the middle function")
+end
+
+function test_parameter_and_self_captures(_: test.Context)
+  const adder = program([[function adder(x: integer): function (): integer
+  local g = function(): integer return x end
+  return g
+end]])
+  test.assert(lambda_of(value_at(adder, "adder", 1)).captures[1] == find_fn(adder, "adder").parameters[1])
+  const method = program([[record C n: integer end
+function C:m(): function (): integer
+  local g = function(): integer return self.n end
+  return g
+end]])
+  const m = find_fn(method, "C.m")
+  test.assert(m.receiver ~= nil and lambda_of(value_at(method, "C.m", 1)).captures[1] == m.receiver, "self")
+end
+
+function test_captured_loop_control(_: test.Context)
+  const module = program([[function f(): {function (): integer}
+  local fns: {function (): integer} = {}
+  for i = 1, 3 do
+    fns[i] = function(): integer return i end
+  end
+  return fns
+end]])
+  case statement(module, "f", 2).kind when numeric_for(index, _, _, _, body) then
+    test.assert(lambda_of(values_of(body.statements[1])[1]).captures[1] == index, "captures the control")
+    same(storage_text(module, index), "control", "a fresh per-iteration control")
+  else raise "expected a numeric for" end
+end
+
+local function captured_source(count: integer): string
+  local declarations, terms = "", ""
+  for i = 1, count do
+    const name = "capture_" .. strings.format("%03d", i)
+    declarations = declarations .. "  local " .. name .. ": integer = " .. i .. "\n"
+    terms = terms .. (i > 1 and ", " or "") .. name
+  end
+  -- A flat constructor reads every capture without a deep expression.
+  return "function make(): function (): {integer}\n" .. declarations ..
+         "  return function(): {integer}\n    return { " .. terms .. " }\n  end\nend"
+end
+
+function test_capture_limit(_: test.Context)
+  test.assert(#lambda_of(returned(program(captured_source(250)), "make")).captures == 250)
+  rejects(captured_source(251), "CaptureLimit", "type error: function captures too many variables (251, max 250)")
+end
+
+function test_contextual_parameters(_: test.Context)
+  const assigned = program([[function f(): integer
+  local g: function (integer): integer = function(x) return x + 1 end
+  return g(2)
+end]])
+  same(shapes(statement(assigned, "f", 1)), "lambda function (integer): integer : function (integer): integer")
+  same(shapes(statement(assigned, "f", 2)),
+       "[call indirect g as function (integer): integer(2) slots[take1.1] -> (integer) finite 1 lua 1] : integer")
+  const argument = program([[function apply(g: function (integer): integer, x: integer): integer
+  return g(x)
+end
+function f(): integer
+  return apply(function(y) return y + 1 end, 5)
+end]])
+  same(shapes(statement(argument, "f", 1)),
+       "[call apply(lambda function (integer): integer,5) slots[take1.1,take2.1] -> (integer) finite 1 lua 1] : integer")
+  const from_result = program([[function make(): function (integer): integer
+  return function(x) return x * 2 end
+end]])
+  same(shapes(statement(from_result, "make", 1)), "lambda function (integer): integer : function (integer): integer")
+  const annotated = program([[function f(): integer
+  local g: function (integer): integer = function(x: integer) return x end
+  return g(1)
+end]])
+  same(shapes(statement(annotated, "f", 1)), "lambda function (integer): integer : function (integer): integer")
+end
+
+function test_uninferable_parameter(_: test.Context)
+  rejects([[function f(): integer
+  local g = function(x) return x end
+  return 1
+end]], "LambdaParameter",
+          "type error: cannot infer type of parameter 'x'; annotate it or use the lambda where its type is known")
+end
+
+function test_contextual_results(_: test.Context)
+  const multiple = program([[function f(): integer
+  local g: function (integer): (integer, integer) =
+    function(x) return x, x + 1 end
+  local a: integer, b: integer = g(2)
+  return a + b
+end]])
+  same(shapes(statement(multiple, "f", 1)),
+       "lambda function (integer): (integer, integer) : function (integer): (integer, integer)")
+  same(shapes(statement(multiple, "f", 2)), "[call indirect g as function (integer): (integer, integer)(2) " ..
+       "slots[take1.1] -> (integer,integer) finite 2 lua 2] : integer")
+  -- The body is checked against the context's result, not used to synthesize it.
+  const widened = program([[function f(): float
+  local g: function (integer): float = function(x) return x end
+  return g(2)
+end]])
+  const lambda = lambda_of(value_at(widened, "f", 1))
+  same(signature_text(lambda.signature), "function (integer): float")
+  same(shapes(lambda.body.statements[1]), "int_to_float(x) : float")
+  rejects([[function f(): integer
+  local g: function (integer): string = function(x) return x end
+  return 1
+end]], "TypeMismatch", "type error: types in return do not match, expected string but found integer")
+end
+
+function test_default_zero_results(_: test.Context)
+  const empty = program([[function f(): integer
+  local g = function(x: integer) end
+  g(1)
+  return 1
+end]])
+  same(shapes(statement(empty, "f", 2)),
+       "[call indirect g as function (integer): ()(1) slots[take1.1] -> () finite 0 lua 0] : nil")
+  const explicit = program([[function f(): integer
+  local g = function(x: integer): () end
+  g(1)
+  return 1
+end]])
+  same(shapes(statement(explicit, "f", 1)), "lambda function (integer): () : function (integer): ()")
+  -- Body results are evaluated for effects and discarded.
+  const discarded = program([[function f(): integer
+  local g = function(x: integer) return x + 1 end
+  return 1
+end]])
+  const lambda = lambda_of(value_at(discarded, "f", 1))
+  same(signature_text(lambda.signature), "function (integer): ()")
+  same(shapes(lambda.body.statements[1]), "(x + 1) : integer")
+end
+
+function test_explicit_zero_results_override(_: test.Context)
+  const module = program([[function f()
+  local g: function (integer): value = function(x): () end
+end]])
+  same(shapes(statement(module, "f", 1)),
+       "adjust callable(slot1:identity->fill_nil1)(lambda function (integer): ()) : function (integer): value")
+end
+
+function test_immediate_literal_boundaries(_: test.Context)
+  rejects([[function run(): integer
+  return (function (item): integer return 42 end)(1)
+end]], "LambdaParameter",
+          "type error: cannot infer type of parameter 'item'; annotate it or use the lambda where its type is known")
+  const found = problems([[function run(): integer
+  local result: integer = (function () return 42 end)()
+  return result
+end]])
+  test.assert(#found == 2, "the empty producer and the short declaration only")
+  same(found[1].message, "type error: a function returning no values cannot be used as a value")
+  same(found[2].message, "type error: left-hand side expects 1 value(s) but the expression list produces 0")
+  rejects([[function run(...: integer): integer
+  return (function (): integer return #... end)()
+end]], "VarargScope", "type error: '...' is not visible inside an inner function")
+end
+
+function test_immediate_capture_identity(_: test.Context)
+  const module = program([[function run(): integer
+  local outer = 7
+  return (function (): integer return outer end)()
+end]])
+  const outer = bindings_of(statement(module, "run", 1))[1]
+  case call_of(value_at(module, "run", 2)).callee when immediate(closure) then
+    test.assert(closure.captures[1] == outer, "the literal captures the declaration")
+    case values_of(closure.body.statements[1])[1].kind when read(place) then
+      case place when binding(read) then test.assert(read == outer, "the body reads the same binding") end
+    else raise "expected a read" end
+  else raise "expected an immediate callee" end
+  test.assert(module:immediate_capture(outer), "crosses an inline frame")
+end
+
+function test_top_level_lambda_initializers(_: test.Context)
+  const local_lambda = program("local f = function(x: integer): integer return x + 1 end")
+  const init? = local_lambda.initializer
+  test.assert(init ~= nil and shapes(init.statements[1]) ==
+              "lambda function (integer): integer : function (integer): integer", "module variable lambda")
+  const exported = program([[local f = function(x: integer): integer return x * 2 end
+function apply(x: integer): integer return f(x) end
+function setf(g: function (integer): integer) f = g end]])
+  same(shapes(statement(exported, "apply", 1)),
+       "[call indirect test.f as function (integer): integer(x) slots[take1.1] -> (integer) finite 1 lua 1] : integer")
+  const grouped = program([[record R
+  x: integer
+end
+local r = (R.new(1))]])
+  const record_init? = grouped.initializer
+  test.assert(record_init ~= nil and shapes(record_init.statements[1]) ==
+              "[call R.new(1) slots[take1.1] -> (test.R) finite 1 lua 1] : test.R", "constant constructor")
+end
+
+function test_initializer_dependencies(_: test.Context)
+  const message = "type error: module variable initializer cannot reference this module's variables, functions, or methods"
+  rejects("b = 1\na = b", "InitializerDependency", message)
+  rejects([[record R
+  x: integer
+end
+source = 1
+local r = R.new(source)]], "InitializerDependency", message)
+  rejects("key = 1\nlocal m = { [key] = 42 }", "InitializerDependency", message)
+  rejects([[record Adder base: integer end
+function Adder:add(x: integer): integer return self.base + x end
+a = Adder.new(1)
+local f = a:add]], "InitializerDependency", message)
+end
+
+function test_lambda_definition_errors(_: test.Context)
+  rejects([[function g(): integer
+  local f: function (integer): integer = function(n: integer): integer
+    return f(n)
+  end
+  return 1
+end]], "UndeclaredVariable", "type error: variable 'f' not declared")
+  rejects([[function g(): integer
+  local f: function (integer, integer): integer =
+    function(x: integer, x: integer): integer return x end
+  return 1
+end]], "DuplicateParameter", "type error: duplicate parameter 'x' in anonymous function")
+end
+
+local const adder = [[record Adder base: integer end
+function Adder:add(x: integer): integer return self.base + x end
+]]
+
+function test_bound_method_values(_: test.Context)
+  const module = program(adder .. [[function use(): function (integer): integer
+  local a = Adder.new(0)
+  local f = a:add
+  return f
+end]])
+  same(shapes(statement(module, "use", 2)), "a:add : function (integer): integer")
+  same(shown(bindings_of(statement(module, "use", 2))[1].ty), "function (integer): integer")
+  const expected = program(adder .. [[function use(): integer
+  local a = Adder.new(1)
+  local f: function (integer): integer = a:add
+  return f(2)
+end]])
+  same(shapes(statement(expected, "use", 2)), "a:add : function (integer): integer")
+  const top = program(adder .. "local f = Adder.new(1):add")
+  const init? = top.initializer
+  test.assert(init ~= nil and shapes(init.statements[1]) ==
+              "[call Adder.new(1) slots[take1.1] -> (test.Adder) finite 1 lua 1]:add : function (integer): integer",
+              "a constant receiver is a sound initializer")
+end
+
+function test_bound_method_errors(_: test.Context)
+  rejects(adder .. [[function use()
+  local a = Adder.new(1)
+  local f: function (string): string = a:add
+end]], "TypeMismatch", "type error: types in declaration of local variable f do not match, " ..
+       "expected function (string): string but found function (integer): integer")
+  rejects([[function use()
+  local n = 3
+  local f = n:bump
+end]], "UnknownMethod", "type error: expected record in receiver of method reference but found 'integer'")
+  rejects(adder .. [[function use()
+  local a = Adder.new(1)
+  local f = a:nope
+end]], "UnknownMethod", "type error: method 'nope' not found in record 'test.Adder'")
+end

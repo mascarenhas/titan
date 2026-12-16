@@ -545,6 +545,7 @@ local function context_only(expr: syntax.Expr, component: boolean): boolean
     if not results or (tail and not tail.annotation) then return true end
     for i = 1, #params do if not params[i].annotation then return true end end
   when group(inner) then return context_only(inner, component)
+  when spread(input) then return component and context_only(input, true)
   when call() then return component
   when named_call() then return component
   end

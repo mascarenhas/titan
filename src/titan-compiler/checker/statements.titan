@@ -93,7 +93,14 @@ local function Frame:bind(is_const: boolean, names: const {syntax.Binding},
   const values? = self:values(expressions, #names, annotations, true)
   if values == nil then return nil end
   const empty = #expressions == 0
-  if not empty and not self.state:enough(values, #names, expressions) then return nil end
+  if not empty and not self.state:enough(values, #names, expressions) then
+    -- Annotated names stay declared, so their later uses are not reported again.
+    for i = 1, #names do
+      const ty? = annotations[i]
+      if ty then self:declare(names[i].name, ty, is_const, false, false) end
+    end
+    return nil
+  end
   const bindings: {Binding} = {}
   for i = 1, #names do
     const binding = names[i]

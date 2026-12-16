@@ -159,3 +159,33 @@ function test_generic_lowering_keeps_interface(_: test.Context)
   end
   raise "project was not lowered"
 end
+
+-- Callable adapters, finite and open result projections, spreads and
+-- vararg forwarding pass the semantic and physical verifiers.
+function test_callable_adjustment_lowering(_: test.Context)
+  const actual = verify([[function fixed(a:integer?, b:value):integer return 1 end
+function g(...:integer):integer return 0 end
+function values():(integer, ...:integer) return 1 end
+function take(head:integer, ...:integer):integer return head end
+function rest(...:integer):{integer} return {1, ...} end
+function fill(a:integer?, b:boolean, ...:integer):integer return 1 end
+function use(items:{integer}, ...:integer):integer
+  local noargs:function():integer = fixed
+  local moved:function(integer):integer = g
+  local boxed:function(...:value):integer = g
+  local a:integer?, b:integer = values()
+  local maybe:integer? = (...)
+  local xs:{integer} = {1, values()}
+  local total = noargs() + moved(1) + boxed(1, 2) + take(values()) + take(0, ...items[2,]) + fill(...) + #rest(...)
+  return total + b + #xs + (maybe or 0) + (a or 0)
+end]])
+  -- Each adjusted function value keeps its own callable adjustment.
+  const dump = actual.ir:dump()
+  local adapters, at = 0, 1
+  while true do
+    const found? = strings.find(dump, "adjust function (", at, true)
+    if not found then break end
+    adapters, at = adapters + 1, found + 1
+  end
+  test.assert(adapters == 3, "expected three callable adjustments, got " .. adapters)
+end

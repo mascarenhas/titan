@@ -62,9 +62,9 @@ local function Frame:range_bound(bound: syntax.Expr?): Expression?
   return self.state:adjust(expr, integer_type, "spread bound")
 end
 
-local function Frame:spread_source(expr: syntax.Expr): (SpreadSource?, types.Type?)
+local function Frame:spread_source(expr: syntax.Expr, expected: types.Type?): (SpreadSource?, types.Type?)
   if dots_syntax(expr) then return SpreadSource.dots(), self:run_element(expr.span) end
-  const item? = self:expression(expr, 1)
+  const item? = self:expression(expr, 1, expected)
   if not item then return nil, nil end
   const base? = self.state:adjust(item, item.ty:required(), "spread subject")
   if not base then return nil, nil end
@@ -77,7 +77,8 @@ local function Frame:spread_source(expr: syntax.Expr): (SpreadSource?, types.Typ
   return nil, nil
 end
 
-local function Frame:spread(expr: syntax.Expr): Expression?
+-- A closed constructor names the container a generic subject produces.
+local function Frame:spread(expr: syntax.Expr, subject_type: types.Type?): Expression?
   local subject = expr
   case expr.kind
   when spread(input) then
@@ -89,7 +90,7 @@ local function Frame:spread(expr: syntax.Expr): Expression?
   end
   local lower: syntax.Expr?, upper: syntax.Expr?
   case subject.kind when subset(base, first, last) then subject, lower, upper = base, first, last end
-  const origin?, ty? = self:spread_source(subject)
+  const origin?, ty? = self:spread_source(subject, subject_type)
   const first?, last? = self:range_bound(lower), self:range_bound(upper)
   if not origin or not ty or (lower and not first) or (upper and not last) then return nil end
   if not guardable(ty) then
@@ -118,6 +119,8 @@ local function State:tail_type(ty: types.Type?, span: source.Span, output: boole
       return nil
     end
   when foreign(raw) then
+    -- Lua's own TValue shares the boxed value descriptor.
+    if lua_tag(raw, "TValue") then return ty end
     case cmodel.normalized(raw)
     when pointer() then self:problem(span, "InvalidTail", role .. " cannot have a foreign pointer type")
     else self:problem(span, "InvalidTail", role .. " cannot use type " .. ty:display() ..
@@ -138,11 +141,12 @@ local function State:result_plan(sig: types.Signature, demand: integer, list: Li
     demand = #sig.results
   end
   if demand > 0 and #sig.results == 0 and not sig.flex then
-    if list and list.grouped == true then demand = 0
-    else
+    if not list or list.grouped ~= true then
       self:problem(at, "NoResults", "a function returning no values cannot be used as a value")
-      return nil
+      -- A list consumer still reports its own arity against no values.
+      if not list then return nil end
     end
+    demand = 0
   end
   return ResultPlan(sig.results, sig.flex, Demand.finite(demand), demand)
 end
@@ -207,7 +211,15 @@ local function identity_projection(ty: types.Type, nil_fill: boolean?): types.Pr
   return types.Projection(ty, ty, types.Adjustment.scalar(types.Conversion.identity()), nil_fill)
 end
 
-local function Values:finish(state: State, target: types.Type?, forwarding: string?, project_all: boolean?): boolean
+-- How a positional constructor names its open source.
+local function open_source(input: Expression, bare: boolean): string
+  if bare then return "'...'" end
+  case input.kind when spread() then return "spread" end
+  return "open result"
+end
+
+local function Values:finish(state: State, target: types.Type?, forwarding: string?, project_all: boolean?,
+                             container: string?): boolean
   const expansion? = self.expansion
   if not expansion then return true end
   const i = #self.expressions
@@ -221,9 +233,14 @@ local function Values:finish(state: State, target: types.Type?, forwarding: stri
                     " is not compatible with the '...' element type " .. sink:display() .. " of function '" .. forwarding .. "'")
       return false
     end
-    const step? = state:project(source_type, sink, input.span, "open tail element")
-    if not step then return false end
-    run = types.OpenRun(step, expansion.first)
+    local mismatch: string?
+    if container then
+      mismatch = open_source(input, expansion.bare) .. " element type " .. source_type:display() ..
+                 " is not coerceable to " .. container .. " element type " .. sink:display()
+    end
+    const plan? = state:match(input.span, source_type, sink, "open tail element", mismatch)
+    if not plan then return false end
+    run = types.OpenRun(types.Projection(source_type, sink, plan, nil), expansion.first)
   end
   if not run and not self.projections and project_all ~= true then
     case input.kind when call() then return true end

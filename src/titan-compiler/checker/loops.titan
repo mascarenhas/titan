@@ -179,7 +179,16 @@ local function Frame:iteration_setup(expressions: const {syntax.Expr}, annotatio
     return self:values(expressions, 4, {}, false, nil, nil, false, true)
   end
   const pending = PendingFunction(nil)
-  const fn? = self:expression(first, 1, nil, false, nil, nil, nil, pending)
+  local fn: Expression?
+  case first.kind when member(base) then
+    -- A C function iterates on its own C signature.
+    if self:is_ffi(base) then
+      const access? = self:access(first, false)
+      if not access then return nil end
+      fn = Expression(access.ty, first.span, ExpressionKind.read(access.place))
+    end
+  end
+  if not fn then fn = self:expression(first, 1, nil, false, nil, nil, nil, pending) end
   if not fn then return nil end
   const use? = pending.selection
   const hints: {types.Type} = {}

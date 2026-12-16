@@ -1,0 +1,338 @@
+-- Flexible results `(fixed..., ...: T)`: finite projections, open tails,
+-- surplus effects and the result-count limits.
+
+function test_finite_flexible_declaration(_: test.Context)
+  const module = program([[function values(): (integer, ...: string)
+  return 1
+end
+function use(): nil
+  local n: integer, safe: string?, forced: string = values()
+  return nil
+end]])
+  -- The fixed result, a nil-filled optional slot and a forced required slot.
+  same(shapes(statement(module, "use", 1)), "expand([call values() slots[] -> (integer;...string) finite 3 lua 3];" ..
+       "identity:integer,identity:string??fill,present:string?fill) : integer")
+  const dynamic = program([[function values(): (...: value)
+end
+function use(): nil
+  local x: value = values()
+  return nil
+end]])
+  same(shapes(statement(dynamic, "use", 1)), "[call values() slots[] -> (;...value) finite 1 lua 1] : value")
+  rejects([[function values(): (...: string)
+end
+function use(): nil
+  local x: integer? = values()
+  return nil
+end]], "TypeMismatch",
+          "type error: types in declaration of local variable x do not match, expected integer? but found string?")
+end
+
+function test_fixed_result_surplus(_: test.Context)
+  const truncated = program([[function pair(): (integer, string)
+  return 1, "x"
+end
+function use(): nil
+  local n: integer = pair()
+  return nil
+end]])
+  const call = call_of(values_of(statement(truncated, "use", 1))[1])
+  same(call_text(call), "call pair() slots[] -> (integer,string) finite 1 lua 1", "one visible result of two")
+  const effect = program([[function effect(): ()
+end
+function use(): nil
+  local n: integer = 1, effect()
+  return nil
+end]])
+  same(shapes(statement(effect, "use", 1)), "1 : integer,[call effect() slots[] -> () finite 0 lua 0] : nil")
+  same(shapes(program([[function effect(): ()
+end
+function use(): integer
+  return 1, effect()
+end]]).functions[2].body.statements[1]), "1 : integer,[call effect() slots[] -> () finite 0 lua 0] : nil")
+end
+
+function test_finite_flexible_assignment(_: test.Context)
+  const module = program([[function values(): (...: integer)
+end
+function use(): nil
+  local a: integer? = nil
+  local b: integer = 0
+  a, b = values()
+  return nil
+end]])
+  same(shapes(statement(module, "use", 3)), "expand([call values() slots[] -> (;...integer) finite 2 lua 2];" ..
+       "identity:integer??fill,present:integer?fill) : integer?")
+  rejects([[function one(): integer
+  return 1
+end
+function use(): nil
+  local a: integer, b: integer = one()
+  return nil
+end]], "MissingValues", "type error: left-hand side expects 2 value(s) but the expression list produces 1")
+end
+
+function test_argument_demands(_: test.Context)
+  const surplus = program([[function take(n: integer): nil
+  return nil
+end
+function use(): nil
+  take(1, 2, 3)
+  return nil
+end]])
+  -- Surplus actuals are evaluated for effects but fill no slot.
+  same(shapes(statement(surplus, "use", 1)), "[call take(1,2,3) slots[take1.1] -> (nil) finite 0 lua 0] : nil")
+  const padded = program([[function take(a: integer?, b: value): nil
+  return nil
+end
+function use(): nil
+  take()
+  return nil
+end]])
+  same(shapes(statement(padded, "use", 1)),
+       "[call take() slots[omit:wrap(integer?),omit:wrap(value)] -> (nil) finite 0 lua 0] : nil")
+end
+
+function test_open_argument_tails(_: test.Context)
+  const module = program([[function values(): (integer, ...: integer)
+  return 1
+end
+function only(): (...: integer)
+end
+function pair(): (integer, string)
+  return 1, "x"
+end
+function take(head: integer, ...: integer): nil
+  return nil
+end
+function flags(head: boolean, ...: integer): nil
+  return nil
+end
+function rest(...: integer): nil
+  return nil
+end
+function boxed(...: value): nil
+  return nil
+end
+function use(): {integer}
+  take(values())
+  flags(true, 1, values())
+  rest(only())
+  boxed(pair())
+  local xs: {integer} = { 1, values() }
+  return xs
+end]])
+  const run = "expand([call values() slots[] -> (integer;...integer) open 0 lua -1];identity:integer;tail@1 identity:integer)"
+  same(shapes(statement(module, "use", 1)), "[call take(expand([call values() slots[] -> (integer;...integer) open 1 " ..
+       "lua -1];identity:integer;tail@1 identity:integer)) slots[take1.1] rest[;open1] -> (nil) finite 0 lua 0] : nil")
+  -- Scalar tail elements precede the final open producer in the same run.
+  same(shapes(statement(module, "use", 2)), "[call flags(true,1," .. run .. ") slots[take1.1] " ..
+       "rest[take2.1,take3.1;open3] -> (nil) finite 0 lua 0] : nil")
+  same(shapes(statement(module, "use", 3)), "[call rest(expand([call only() slots[] -> (;...integer) open 0 lua -1];;" ..
+       "tail@1 identity:integer)) slots[] rest[;open1] -> (nil) finite 0 lua 0] : nil")
+  -- A fixed-only producer is narrowed statically, without an open run.
+  same(shapes(statement(module, "use", 4)), "[call boxed(expand([call pair() slots[] -> (integer,string) finite 2 lua 2];" ..
+       "wrap(value):value,wrap(value):value)) slots[] rest[take1.1,take1.2] -> (nil) finite 0 lua 0] : nil")
+  same(shapes(statement(module, "use", 5)), "{1," .. run .. "} : { integer }")
+end
+
+function test_return_projections(_: test.Context)
+  const fixed = program([[function values(): (...: integer)
+end
+function use(): (integer?, integer)
+  return values()
+end]])
+  same(shape(returned(fixed, "use")), "expand([call values() slots[] -> (;...integer) finite 2 lua 2];" ..
+       "identity:integer??fill,present:integer?fill)")
+  const open = program([[function values(): (string, ...: string)
+  return "first"
+end
+function use(): (boolean, ...: string)
+  return true, values()
+end]])
+  same(shapes(statement(open, "use", 1)), "true : boolean,expand([call values() slots[] -> (string;...string) open 0 " ..
+       "lua -1];identity:string;tail@1 identity:string) : string")
+end
+
+function test_constructor_projections(_: test.Context)
+  const array = program([[function values(): (string, ...: string)
+  return "first"
+end
+function use(): {string}
+  local xs: {string} = { values() }
+  return xs
+end]])
+  same(shapes(statement(array, "use", 1)), "{expand([call values() slots[] -> (string;...string) open 0 lua -1];" ..
+       "identity:string;tail@1 identity:string)} : { string }")
+  const slots = program([[record Box
+  maybe: integer?
+end
+function values(): (...: integer)
+end
+function take(maybe: integer?): nil
+  return nil
+end
+function use(): nil
+  local box: Box = { maybe = values() }
+  local map: {string: integer} = { ["x"] = values() }
+  take { maybe = values() }
+  return nil
+end]])
+  const one = "[call values() slots[] -> (;...integer) finite 1 lua 1]"
+  same(shapes(statement(slots, "use", 1)), "new Box(" .. one .. ") slots[take1.1] : test.Box")
+  same(shapes(statement(slots, "use", 2)), "{[\"x\"]=present(" .. one .. ")} : { string : integer }")
+  same(shapes(statement(slots, "use", 3)), "[call take(" .. one .. ") slots[take1.1] -> (nil) finite 0 lua 0] : nil")
+  const grouped = program([[function one(): integer
+  return 1
+end
+function use(): integer
+  return (one())
+end]])
+  same(shapes(statement(grouped, "use", 1)), "[call one() slots[] -> (integer) finite 1 lua 1] : integer")
+  rejects([[function values(): (...: string)
+end
+
+function use(): nil
+  local xs: {integer} = { values() }
+  return nil
+end]], "TypeMismatch", "type error: open result element type string is not coerceable to array element type integer")
+end
+
+local function declarations(prefix: string, count: integer): string
+  local text = ""
+  for i = 1, count do text = text .. (i > 1 and ", " or "") .. prefix .. i .. ": integer?" end
+  return text
+end
+
+function test_finite_flexible_limit(_: test.Context)
+  const source = "function values(): (...: integer)\nend\nfunction use(): nil\n  local "
+  same(shape(values_of(statement(program(source .. declarations("v", 200) .. " = values()\n  return nil\nend"), "use", 1))[1]),
+       "[call values() slots[] -> (;...integer) finite 200 lua 200]")
+  rejects(source .. declarations("v", 201) .. " = values()\n  return nil\nend", "ResultLimit",
+          "type error: finite flexible-result demand is 201 value(s), maximum is 200")
+end
+
+local function repeated(item: string, count: integer): string
+  local text = ""
+  for i = 1, count do text = text .. (i > 1 and ", " or "") .. item end
+  return text
+end
+
+function test_function_value_result_limit(_: test.Context)
+  const fixed51 = repeated("integer", 51)
+  const finite251 = repeated("integer", 251)
+  -- A statically named Titan function returns through its native descriptor.
+  const direct = program("function producer(): (" .. fixed51 .. ", ...: integer)\n  return " .. repeated("1", 51) ..
+                         "\nend\nfunction direct(): (" .. finite251 .. ")\n  return producer()\nend")
+  same(demand_text(call_of(returned(direct, "direct")).results.demand), "finite 251")
+  rejects("function generic(f: function (): (" .. fixed51 .. ", ...: integer)): (" .. finite251 .. ")\n  return f()\nend",
+          "ResultLimit", "type error: function-value call can require 251 finite VM results, but Lua 5.5 supports at " ..
+          "most 250; reduce the result demand or use a direct Titan call")
+  -- An open request has no finite count.
+  const relay = program("function relay(f: function (): (" .. fixed51 .. ", ...: integer)): (" .. fixed51 ..
+                        ", ...: integer)\n  return f()\nend")
+  same(demand_text(call_of(returned(relay, "relay")).results.demand), "open 51")
+end
+
+function test_flexible_declarations(_: test.Context)
+  const module = program([[record Box
+  n: integer
+end
+function names(): (...: string)
+end
+function Box.lookup(): (boolean, ...: integer)
+  return true
+end
+function Box:items(): (...: value)
+end]])
+  same(signature_text(find_fn(module, "names").symbol.declared), "function (): (...: string)")
+  same(signature_text(find_fn(module, "Box.lookup").symbol.declared), "function (): (boolean, ...: integer)")
+  same(signature_text(find_fn(module, "Box.items").symbol.declared), "function (): (...: value)")
+end
+
+function test_contextual_flexible_lambdas(_: test.Context)
+  const module = program([[function run(): nil
+  local inferred: function (): (boolean, ...: integer) = function()
+    return true
+  end
+  local explicit: function (): (value, ...: integer) = function(): ()
+  end
+  return nil
+end]])
+  same(shapes(statement(module, "run", 1)),
+       "lambda function (): (boolean, ...: integer) : function (): (boolean, ...: integer)")
+  -- An explicit `: ()` keeps zero results and adapts to the sink.
+  same(shapes(statement(module, "run", 2)),
+       "adjust callable(->fill_nil1)(lambda function (): ()) : function (): (value, ...: integer)")
+end
+
+function test_flexible_declaration_errors(_: test.Context)
+  rejects("function bad(): (...: nil)\nend", "InvalidTail", "type error: a flexible return cannot have type nil")
+  const found = problems("function bad(): (...: Missing)\nend")
+  test.assert(#found == 1, "one unresolved tail")
+  same(found[1]:format(), "test.titan:1:23: type error: invalid type 'test.Missing' in type declaration")
+  rejects([[record Box
+  n: integer
+end
+function Box.make(): (Box, ...: integer)
+  return Box.new(1)
+end
+local box = Box.make()]], "InitializerDependency",
+          "type error: module variable initializer cannot reference this module's variables, functions, or methods")
+  rejects("local record Secret\nend\nfunction leak(): (...: Secret)\nend", "PrivateType",
+          "type error: cannot export local record type 'test.Secret' from Titan module 'test'")
+end
+
+-- `main` is an executable entry only with exactly `({string}): integer`.
+function test_flexible_and_variadic_main(_: test.Context)
+  const entry = types.Signature({types.Type.array(types.Qualifier.mutable(), types.Type.string())}, nil,
+                                {types.Type.integer()}, nil)
+  const flexible = find_fn(program("function main(args: {string}): (integer, ...: integer)\n  return 0\nend"), "main")
+  const variadic = find_fn(program("function main(...: {string}): integer\n  return 0\nend"), "main")
+  test.assert(not flexible.symbol.declared:same(entry) and not variadic.symbol.declared:same(entry))
+  test.assert(find_fn(program("function main(args: {string}): integer\n  return 0\nend"), "main").symbol.declared:same(entry))
+end
+
+-- Serves one public owner snapshot and counts its reads.
+local record Owners
+  const owner: types.InterfaceSnapshot
+  reads: integer
+end
+
+function Owners:cancelled(): boolean return false end
+function Owners:public_view(name: string): types.InterfaceSnapshot?
+  if name ~= self.owner.name then return nil end
+  self.reads = self.reads + 1
+  return self.owner
+end
+
+-- A provider's record callable tails name another module's records; a
+-- client recovers that owner once and requires each shape it reads.
+function test_recovered_tail_owners(_: test.Context)
+  const owner = program("record StaticR n: integer end\nrecord MethodR n: integer end", "owner")
+  const consumer = program([[local o = import "owner"
+record Box n: integer end
+function Box.make(): (...: o.StaticR)
+end
+function Box:get(): (...: o.MethodR)
+end]], "consumer", {checker.Imported.public(owner:declared_interface())})
+  const catalog = Owners(owner:declared_interface(), 0)
+  const file = source.SourceFile("client.titan", "/src/client.titan", [[local c = import "consumer"
+function use(): integer
+  local s = c.Box.make()
+  local m = c.Box.new(1):get()
+  return s.n + m.n
+end]], 1)
+  const tree = ok(checker.assemble("client", {ok(parser.parse_request(file, catalog))}))
+  const result = ok(checker.check(tree, {checker.Imported.public(consumer:declared_interface())}, destination(), nil,
+                                  catalog, nil, catalog))
+  test.assert(#result.issues == 0 and result.checked ~= nil, "client checks")
+  test.assert(catalog.reads == 1, "the owner is recovered once")
+  local shapes_found = ""
+  for i = 1, #result.checked.requirements do
+    case result.checked.requirements[i] when record_shape(item) then
+      if item.module == "owner" then shapes_found = shapes_found .. item.name .. ";" end
+    end
+  end
+  same(shapes_found, "StaticR;MethodR;", "owner shapes")
+end

@@ -1219,3 +1219,86 @@ end]]), {}))
                                 "local v = x.__titan_completion end")
   test.assert(incomplete == 0)
 end
+
+-- Every diagnostic of a callable program over "callable.h", in order.
+local function callable_problems(body: string): string
+  const result = inspect(parse("test", 'foreign import "callable.h"\n' .. body), {})
+  test.assert(result.checked == nil or #result.issues == 0)
+  local text = ""
+  for i = 1, #result.issues do text = text .. (i > 1 and "\n" or "") .. message(result.issues[i]) end
+  return text
+end
+
+local record Mismatches text: string end
+
+local function Mismatches:case(body: string, wanted: string)
+  const got = callable_problems(body)
+  if got ~= wanted then self.text = self.text .. "\nfor " .. body .. "\n  expected " .. wanted .. "\n  got      " .. got end
+end
+
+-- C functions and C variadics at Titan's callable boundaries: decay only to
+-- a matching C function pointer, strict C arity, no open Titan runs into C
+-- varargs, and no Lua-written Array or flexible tail of raw C pointers.
+function test_callable_c_boundaries(_: test.Context)
+  const arity = "function 'ffi.callable_add' called with %d arguments but expects 2.\n" ..
+                "foreign function (callable_int, callable_int): callable_int"
+  const open = "type error: cannot pass a runtime-open Titan result sequence to a foreign (C) variadic function"
+  const out = Mismatches("")
+  -- A C function pointer and a Titan function are never adjusted into each other.
+  out:case("function a(p: foreign callable_unary) local f: function (integer): integer = p end",
+           "test.titan:2:78: type error: types in declaration of local variable f do not match, expected " ..
+           "function (integer): integer but found foreign callable_unary")
+  out:case("function b(f: function (integer): integer) local p: foreign callable_unary = f end",
+           "test.titan:2:78: type error: types in declaration of local variable p do not match, expected " ..
+           "foreign callable_unary but found function (integer): integer")
+  out:case("function use() local f = ffi:callable_abs end",
+                "test.titan:2:26: type error: trying to access module 'ffi' as a first-class value")
+  out:case("function g(): value return ffi.callable_abs end",
+                "test.titan:2:28: type error: a foreign (C) function cannot be used as a first-class value")
+  out:case("function h(): foreign callable_unary return ffi.callable_negate end", "")
+  out:case("function w(): foreign callable_unary return ffi.callable_abs end",
+                "test.titan:2:45: type error: a foreign (C) function cannot be used as a first-class value")
+  out:case("function run(): integer return ffi.callable_add(1) end",
+                "test.titan:2:48: type error: " .. strings.format(arity, 1))
+  out:case("function use(): nil ffi.callable_add(1, 2, 3) return nil end",
+                "test.titan:2:37: type error: " .. strings.format(arity, 3))
+  out:case("function zero(): () end function use(): nil ffi.callable_add(1, zero()) return nil end",
+                "test.titan:2:69: type error: a function returning no values cannot be used as a value\n" ..
+                "test.titan:2:61: type error: " .. strings.format(arity, 1))
+  out:case("function use(f: value): nil local xs: {foreign callable_int_ptr} = { f() } return nil end",
+                "test.titan:2:70: type error: a flexible return cannot have a foreign pointer type\n" ..
+                "test.titan:2:68: type error: cannot construct an array with element type foreign *int because " ..
+                "genuine Lua writes have no sound dynamic coercion for that type")
+  out:case("function use(): integer local xs: const {foreign callable_int_ptr} = {} " ..
+                "local ys: {function(foreign callable_int_ptr): integer} = {} return #xs + #ys end",
+                "test.titan:2:70: type error: cannot construct an array with element type foreign *int because " ..
+                "genuine Lua writes have no sound dynamic coercion for that type\n" ..
+                "test.titan:2:131: type error: cannot construct an array with element type function " ..
+                "(foreign callable_int_ptr): integer because genuine Lua writes have no sound dynamic coercion for that type")
+  out:case("function use(f: value): nil ffi.callable_add(1) ffi.callable_add(1, 2, 3) " ..
+                "ffi.callable_sum(1, f()) return nil end function valid(f: value): integer return ffi.callable_add(f()) end",
+                "test.titan:2:45: type error: " .. strings.format(arity, 1) .. "\n" ..
+                "test.titan:2:65: type error: " .. strings.format(arity, 3) .. "\n" .. "test.titan:2:95: " .. open)
+  out:case("function bad_pointer(): (...: foreign callable_int_ptr) end " ..
+                "function bad_scalar(): (...: foreign callable_int) end",
+                "test.titan:2:31: type error: a flexible return cannot have a foreign pointer type\n" ..
+                "test.titan:2:90: type error: a flexible return cannot use type foreign callable_int because it has " ..
+                "no supported variadic-value representation")
+  out:case("function run(): nil for n: foreign callable_int_ptr in ffi.callable_next, nil, nil do end return nil end", "")
+  out:case("function use() local item: value = ...ffi.callable_values end",
+                "test.titan:2:39: type error: spread subject must be an Array or integer-keyed Map, but found 'foreign int[4]'")
+  out:case("local function finite(items: {foreign callable_int}): foreign callable_int " ..
+                "return ffi.callable_add(...items) end", "")
+  out:case("function open(items: {foreign callable_int}) ffi.callable_sum(0, ...items) end", "test.titan:2:66: " .. open)
+  out:case("function open_input(...: foreign callable_int) ffi.callable_sum(0, ...[2,]) end",
+                "test.titan:2:26: type error: a variadic parameter cannot use type foreign callable_int because it has " ..
+                "no supported variadic-value representation\ntest.titan:2:68: " .. open)
+  if out.text ~= "" then raise out.text end
+  -- Lua's own TValue shares the input and output tail descriptor.
+  checked(inspect(parse("test", [[foreign import "titan/ffi.h"
+local function take(...: foreign TValue): nil
+  return nil
+end
+local function give(): (...: foreign TValue)
+end]]), {}))
+end

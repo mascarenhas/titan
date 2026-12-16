@@ -101,10 +101,18 @@ end
 -- A terminal producer in a positional collection is an open demand. Use the
 -- same finite prefix and dynamic run as argument lists and returns.
 local function Frame:positional_item(item: syntax.Expr, expected: types.Type?, index: integer, count: integer,
-                                    role: string, use: Selection?): (Expression?, types.Type?)
+                                    map: boolean, use: Selection?): (Expression?, types.Type?)
+  const role = map and "map value initializer" or "array initializer"
   const want? = closed(expected, use)
   if index == count and (call_syntax(item) or is_run(item)) then
-    const values? = self:values({item}, 0, {}, false, want, nil, want == nil)
+    local prepared: {Expression}?
+    if want and is_run(item) and not dots_syntax(item) then
+      const container = map and types.Type.map(integer_type, want) or types.Type.array(types.Qualifier.mutable(), want)
+      const spread? = self:spread(item, container)
+      if not spread then return nil, nil end
+      prepared = {spread}
+    end
+    const values? = self:values({item}, 0, {}, false, want, prepared, want == nil)
     if not values then return nil, nil end
     const dynamic? = values.expansion and values.expansion.dynamic
     const first? = dynamic or values.types[1]
@@ -112,7 +120,7 @@ local function Frame:positional_item(item: syntax.Expr, expected: types.Type?, i
     for i = 1, #values.types do
       self.state:adjust_slot(values, i, element, role .. " at position " .. (index + i - 1))
     end
-    if not values:finish(self.state, element, nil, true) then return nil, nil end
+    if not values:finish(self.state, element, nil, true, map and "positional map" or "array") then return nil, nil end
     return values.expressions[1], element
   elseif is_run(item) then
     const description = dots_syntax(item) and "'...'" or "a spread"
@@ -129,7 +137,7 @@ end
 local function Frame:map_literal(span: source.Span, fields: const {syntax.Initializer}, key_type: types.Type?,
                                  item_type: types.Type?, use: Selection?): Expression?
   const entries: {MapEntry} = {}
-  local keyed, positional = false, false
+  local keyed = false
   local key_target?, item_target? = closed(key_type, use), closed(item_type, use)
   for i = 1, #fields do
     local key: Expression?, item: Expression?
@@ -144,7 +152,6 @@ local function Frame:map_literal(span: source.Span, fields: const {syntax.Initia
       end
       item = self:component(v, item_target, item_type, use)
     when positional(v) then
-      positional = true
       if not keyed and key_target and not key_target:same(integer_type) then
         self.state:problem(v.span, "PositionalMapKey", "positional fields require an integer-keyed map, but found key type " .. key_target:display())
         return nil
@@ -154,13 +161,9 @@ local function Frame:map_literal(span: source.Span, fields: const {syntax.Initia
         key_target = settle(key_type, use, integer_type)
         item_target = item_target or closed(item_type, use)
       end
-      item, item_target = self:positional_item(v, item_target or item_type, i, #fields, "map value initializer", use)
+      item, item_target = self:positional_item(v, item_target or item_type, i, #fields, true, use)
     when named(name) then
       self.state:problem(name.span, "NamedMapField", "initializing field '" .. name.text .. "' when expecting map")
-      return nil
-    end
-    if keyed and positional then
-      self.state:problem(span, "MixedConstructor", "cannot mix computed, positional fields in a constructor")
       return nil
     end
     if not key or not item then return nil end
@@ -176,6 +179,29 @@ local function Frame:map_literal(span: source.Span, fields: const {syntax.Initia
   return Expression(ty, span, ExpressionKind.map(entries as const {MapEntry}))
 end
 
+-- Genuine Lua writes into an Array are checked dynamically, and a raw C
+-- pointer anywhere in the element type has no such check.
+local function lua_writable(ty: types.Type): boolean
+  case ty
+  when callable(sig) then
+    for i = 1, #sig.inputs do if not lua_writable(sig.inputs[i]) then return false end end
+    for i = 1, #sig.results do if not lua_writable(sig.results[i]) then return false end end
+    return (not sig.vararg or lua_writable(sig.vararg)) and (not sig.flex or lua_writable(sig.flex))
+  when option(inner) then return lua_writable(inner)
+  when array(_, item) then return lua_writable(item)
+  when map(key, item) then return lua_writable(key) and lua_writable(item)
+  else return guardable(ty)
+  end
+end
+
+local function State:array_writer(span: source.Span, element: types.Type?)
+  if not element or lua_writable(element) then return end
+  local shown = element
+  case element when foreign(raw) then shown = types.Type.foreign(cmodel.normalized(raw)) end
+  self:problem(span, "ArrayWriter", "cannot construct an array with element type " .. shown:display() ..
+               " because genuine Lua writes have no sound dynamic coercion for that type")
+end
+
 local function Frame:array_literal(span: source.Span, fields: const {syntax.Initializer}, qualifier: types.Qualifier,
                                    expected: types.Type?, use: Selection?): Expression?
   local element? = closed(expected, use)
@@ -189,22 +215,62 @@ local function Frame:array_literal(span: source.Span, fields: const {syntax.Init
       self.state:problem(key.span, "ComputedArrayField", "initializing a computed field when expecting array")
       return nil
     when positional(item) then
-      const value?, chosen? = self:positional_item(item, element or expected, i, #fields, "array initializer", use)
-      if not value then return nil end
+      const value?, chosen? = self:positional_item(item, element or expected, i, #fields, false, use)
+      if not value then
+        self.state:array_writer(span, element)
+        return nil
+      end
       element, values[i] = chosen, value
     end
   end
+  const item = element or empty(expected, use)
+  self.state:array_writer(span, item)
   local selected = qualifier
   case qualifier when view() then selected = types.Qualifier.immutable() end
-  const ty = types.Type.array(selected, element or empty(expected, use))
+  const ty = types.Type.array(selected, item)
   -- Lua writes into a mutable Array run through its element guard.
   case selected when mutable() then self.state:require_nominal(ty) end
   return Expression(ty, span, ExpressionKind.array(values as const {Expression}))
 end
 
+-- The field kinds of a mixed constructor, in written order, or nil.
+local function mixed_fields(fields: const {syntax.Initializer}): string?
+  local kinds = ""
+  local named, computed, positional = false, false, false
+  for i = 1, #fields do
+    local kind = ""
+    case fields[i]
+    when named() then if not named then named, kind = true, "named" end
+    when keyed() then if not computed then computed, kind = true, "computed" end
+    when positional() then if not positional then positional, kind = true, "positional" end
+    end
+    if kind ~= "" then kinds = kinds == "" and kind or kinds .. ", " .. kind end
+  end
+  if (named and computed) or (named and positional) or (computed and positional) then return kinds end
+  return nil
+end
+
+-- A rejected constructor still checks its field expressions, but not
+-- where a run would have been placed.
+local function Frame:field_expressions(fields: const {syntax.Initializer})
+  for i = 1, #fields do
+    case fields[i]
+    when named(_, item) then self:expression(item, 1)
+    when keyed(key, item) then self:expression(key, 1); self:expression(item, 1)
+    when positional(item) then if not is_run(item) then self:expression(item, 1) end
+    end
+  end
+end
+
 -- With a generic selection, expected is the argument's open pattern.
 local function Frame:constructor(span: source.Span, fields: const {syntax.Initializer}, expected: types.Type?,
                                  use: Selection?): Expression?
+  const mixed? = mixed_fields(fields)
+  if mixed then
+    self.state:problem(span, "MixedConstructor", "cannot mix " .. mixed .. " fields in a constructor")
+    self:field_expressions(fields)
+    return nil
+  end
   if expected then
     const ty = expected:required()
     case ty
@@ -228,13 +294,7 @@ local function Frame:constructor(span: source.Span, fields: const {syntax.Initia
         when union_type() then
           self.state:problem(span, "ConstructorContext", "union type '" .. ty:display() ..
                              "' cannot be constructed with a record initializer")
-          for i = 1, #fields do
-            case fields[i]
-            when named(_, item) then self:expression(item, 1)
-            when keyed(key, item) then self:expression(key, 1); self:expression(item, 1)
-            when positional(item) then self:expression(item, 1)
-            end
-          end
+          self:field_expressions(fields)
           return nil
         end
       end

@@ -1,0 +1,234 @@
+-- Array, integer-keyed Map and vararg spreads: subjects, slices, finite
+-- projections, open runs and their placement.
+
+function test_spread_subjects(_: test.Context)
+  const arrays = program([[function use(
+  mutable: {integer},
+  frozen: const { integer },
+  readable: const? { integer },
+  upper: value
+)
+  local whole: integer? = ...mutable
+  local prefix: integer? = ...frozen[, upper]
+  local suffix: integer? = ...readable[1.0,]
+  local middle: integer? = ...mutable[2, 4]
+end]])
+  same(shapes(statement(arrays, "use", 1)), "expand(spread(array mutable:integer);identity:integer??fill) : integer?")
+  same(shapes(statement(arrays, "use", 2)),
+       "expand(spread(array frozen:integer to strict(integer)(upper));identity:integer??fill) : integer?")
+  same(shapes(statement(arrays, "use", 3)),
+       "expand(spread(array readable:integer from strict(integer)(1.0));identity:integer??fill) : integer?")
+  same(shapes(statement(arrays, "use", 4)), "expand(spread(array mutable:integer from 2 to 4);identity:integer??fill) : integer?")
+  const maps = program([[type Index = integer
+type Items = {Index: string}
+function use(items: Items)
+  local whole: string? = ...items
+  local prefix: string? = ...items[, 3]
+  local suffix: string? = ...items[2,]
+  local middle: string? = ...items[2, 3]
+end]])
+  same(shapes(statement(maps, "use", 1)), "expand(spread(map items:string);identity:string??fill) : string?")
+  same(shapes(statement(maps, "use", 4)), "expand(spread(map items:string from 2 to 3);identity:string??fill) : string?")
+  const varargs = program([[function use(...: integer)
+  local whole: integer? = ...
+  local prefix: integer? = ...[, 3]
+  local suffix: integer? = ...[2,]
+  local middle: integer? = ...[2, 3]
+end]])
+  same(shapes(statement(varargs, "use", 1)), "expand(spread(...:integer);identity:integer??fill) : integer?")
+  same(shapes(statement(varargs, "use", 2)), "expand(spread(...:integer to 3);identity:integer??fill) : integer?")
+  same(shapes(statement(varargs, "use", 3)), "expand(spread(...:integer from 2);identity:integer??fill) : integer?")
+  same(shapes(statement(varargs, "use", 4)), "expand(spread(...:integer from 2 to 3);identity:integer??fill) : integer?")
+  const indexed = program([[function sink(...: integer)
+end
+function use(...: {integer})
+  sink(... ...[1])
+end]])
+  same(shapes(statement(indexed, "use", 1)), "[call sink(expand(spread(array ...[1]:integer);;tail@1 identity:integer)) " ..
+       "slots[] rest[;open1] -> () finite 0 lua 0] : nil")
+end
+
+function test_spread_projections(_: test.Context)
+  const finite = program([[function use(items: {integer})
+  local optional: integer?, required: integer = ...items[2,]
+end]])
+  same(shapes(statement(finite, "use", 1)), "expand(spread(array items:integer from 2);identity:integer??fill," ..
+       "present:integer?fill) : integer?")
+  const open = program([[function sink(...: integer)
+end
+function use(items: {integer})
+  sink(10, ...items[2,])
+end]])
+  same(shapes(statement(open, "use", 1)), "[call sink(10,expand(spread(array items:integer from 2);;tail@1 " ..
+       "identity:integer)) slots[] rest[take1.1;open2] -> () finite 0 lua 0] : nil")
+  const grouped = program("function use(...: integer)\n  local item = (...[1, 2])\nend")
+  same(shapes(statement(grouped, "use", 1)), "present(expand(spread(...:integer from 1 to 2);identity:integer??fill)) : integer")
+end
+
+function test_generic_spread_producers(_: test.Context)
+  const module = program([[function make_array<|T|>(): {T} return {} end
+function make_map<|T|>(): {integer: T} return {} end
+
+function fixed<|T|>(head: T, middle: T, tail: T)
+end
+
+function open<|T|>(head: T, ...: T)
+end
+
+function use()
+  fixed(1, ...make_array())
+  open(1, ...make_array())
+  fixed(1, ...make_map())
+  open(1, ...make_map())
+  fixed(1, ...make_array<|integer|>())
+  open(1, ...make_map<|integer|>())
+end]])
+  -- One spread carrier feeds both finite slots, or the whole open run.
+  const array = "spread(array [call make_array() slots[] -> ({ value }) finite 1 lua 1]:value)"
+  const map = "spread(map [call make_map() slots[] -> ({ integer : value }) finite 1 lua 1]:value)"
+  const finite = ";strict(integer):integer?fill,strict(integer):integer?fill)) slots[take1.1,take2.1,take2.2] -> () finite 0 lua 0] : nil"
+  const tail = ";;tail@1 strict(integer):integer)) slots[take1.1] rest[;open2] -> () finite 0 lua 0] : nil"
+  same(shapes(statement(module, "use", 1)), "[call fixed(1,expand(" .. array .. finite)
+  same(shapes(statement(module, "use", 2)), "[call open(1,expand(" .. array .. tail)
+  same(shapes(statement(module, "use", 3)), "[call fixed(1,expand(" .. map .. finite)
+  same(shapes(statement(module, "use", 4)), "[call open(1,expand(" .. map .. tail)
+  same(shapes(statement(module, "use", 5)), "[call fixed(1,expand(spread(array [call make_array() slots[] -> ({ integer }) " ..
+       "finite 1 lua 1]:integer);present:integer?fill,present:integer?fill)) slots[take1.1,take2.1,take2.2] -> () finite 0 lua 0] : nil")
+  same(shapes(statement(module, "use", 6)), "[call open(1,expand(spread(map [call make_map() slots[] -> ({ integer : integer }) " ..
+       "finite 1 lua 1]:integer);;tail@1 identity:integer)) slots[take1.1] rest[;open2] -> () finite 0 lua 0] : nil")
+end
+
+function test_optional_and_open_spread_evidence(_: test.Context)
+  const module = program([[function box<|T|>(item: T?): {T}
+  return {}
+end
+
+function gather<|T|>(...: T): {T}
+  return {}
+end
+
+function use(items: {integer})
+  local finite = box(...items[2, 2])
+  local open = gather(...items)
+end]])
+  same(shown(bindings_of(statement(module, "use", 1))[1].ty), "{ integer }")
+  same(shown(bindings_of(statement(module, "use", 2))[1].ty), "{ integer }")
+end
+
+function test_generic_for_spread(_: test.Context)
+  const module = program([[function step<|T|>(state: T, control: T): T?
+  return nil
+end
+
+function supply<|U|>(): {U}
+  return {}
+end
+
+function use()
+  for item: value in step, ...supply() do
+  end
+end]])
+  case statement(module, "use", 1).kind when iterate(plan) then
+    same(signature_text(plan.signature), "function (value, value): value")
+    const types_shown: {string} = {}
+    for i = 1, #plan.slots do types_shown[i] = plan.slots[i]:display() end
+    same(list(types_shown), "function (value, value): value,value,value,value")
+  else raise "expected a generic for" end
+end
+
+function test_constructor_spread_evidence(_: test.Context)
+  const module = program([[function make_array<|T|>(): {T} return {} end
+function make_map<|T|>(): {integer: T} return {} end
+function make_optional_array<|T|>(): {T}? return {} end
+function make_optional_map<|T|>(): {integer: T}? return {} end
+
+function choose_array<|T|>(items: {T}, witness: T): {T}
+  return items
+end
+
+function choose_map<|T|>(
+  items: {integer: T}, witness: T
+): {integer: T}
+  return items
+end
+
+function use()
+  local array = choose_array({...make_array()}, 1)
+  local map = choose_map({...make_map()}, 2)
+  local optional_array =
+    choose_array({...make_optional_array()}, 3)
+  local optional_map =
+    choose_map({...make_optional_map()}, 4)
+end]])
+  -- The sibling closes the constructor, which then closes its producer.
+  same(shown(bindings_of(statement(module, "use", 1))[1].ty), "{ integer }")
+  same(shown(bindings_of(statement(module, "use", 2))[1].ty), "{ integer : integer }")
+  same(shown(bindings_of(statement(module, "use", 3))[1].ty), "{ integer }")
+  same(shown(bindings_of(statement(module, "use", 4))[1].ty), "{ integer : integer }")
+  same(shape(values_of(statement(module, "use", 1))[1]), "[call choose_array({expand(spread(array [call make_array() " ..
+       "slots[] -> ({ integer }) finite 1 lua 1]:integer);;tail@1 identity:integer)},1) slots[take1.1,take2.1] -> " ..
+       "({ integer }) finite 1 lua 1]")
+end
+
+function test_optional_generic_containers(_: test.Context)
+  const module = program([[function make_array<|T|>(): {T}? return {} end
+function make_map<|T|>(): {integer: T}? return {} end
+
+function use()
+  local number: integer? = ...make_array<|integer|>()
+  local text: string? = ...(make_map<|string|>())
+end]])
+  same(shapes(statement(module, "use", 1)), "expand(spread(array present([call make_array() slots[] -> ({ integer }?) " ..
+       "finite 1 lua 1]):integer);identity:integer??fill) : integer?")
+  same(shapes(statement(module, "use", 2)), "expand(spread(map present([call make_map() slots[] -> ({ integer : string }?) " ..
+       "finite 1 lua 1]):string);identity:string??fill) : string?")
+  const unwrapped = program([[function use(
+  array: {integer}?, map: {integer: string}?
+)
+  local number: integer? = ...array
+  local text: string? = ...map
+end]])
+  same(shapes(statement(unwrapped, "use", 1)), "expand(spread(array present(array):integer);identity:integer??fill) : integer?")
+end
+
+function test_spread_subject_errors(_: test.Context)
+  const keys = {"string", "float", "value"}
+  for i = 1, #keys do
+    rejects("function use(items: {" .. keys[i] .. ": integer})\n  local item: integer? = ...items\nend", "SpreadSubject",
+            "type error: spread subject must be an Array or integer-keyed Map, but found '{ " .. keys[i] .. " : integer }'")
+  end
+  rejects("function use(items: value)\n  local item: value = ...items\nend", "SpreadSubject",
+          "type error: spread subject must be an Array or integer-keyed Map, but found 'value'")
+  const unary = {"... - 1", "... ~1"}
+  for i = 1, #unary do
+    rejects("function use(): integer\n  return " .. unary[i] .. "\nend", "SpreadSubject",
+            "type error: spread subject must be an Array or integer-keyed Map, but found 'integer'")
+  end
+end
+
+function test_spread_bound_errors(_: test.Context)
+  const slices = {"[\"first\", 3]", "[1, \"last\"]"}
+  for i = 1, #slices do
+    rejects("function use(items: {integer})\n  local item: integer? = ...items" .. slices[i] .. "\nend", "TypeMismatch",
+            "type error: types in spread bound do not match, expected integer but found string")
+  end
+  rejects("function use()\n  local item: integer? = ...[, 2]\nend", "VarargScope",
+          "type error: '...' can only be used inside a variadic function")
+  const subsets = {"[, 3]", "[2,]", "[2, 3]"}
+  for i = 1, #subsets do
+    rejects("function use(items: {integer})\n  local item: integer? = items" .. subsets[i] .. "\nend", "SubsetPosition",
+            "type error: a subset index can only be used in a spread expression")
+  end
+end
+
+function test_spread_placement(_: test.Context)
+  const argument = "type error: a spread can only be used as the last item of an argument list, a return, an assignment, " ..
+                   "a generic for iterator tuple, or a positional array/integer-keyed map constructor"
+  const field = "type error: a spread must be the last field in a positional constructor"
+  rejects("function sink(a: integer, b: integer, c: integer) end\nfunction use(items: {integer})\n  sink(0, ...items, 1)\nend",
+          "ExpansionPosition", argument)
+  rejects("function use(items: {integer})\n  local out = {0, ...items, 1}\nend", "ExpansionPosition", field)
+  rejects("function sink(a: integer, b: integer) end\nfunction use(...: integer)\n  sink(...[1, 2], 1)\nend",
+          "ExpansionPosition", argument)
+  rejects("function use(...: integer)\n  local out = {...[1, 2], 1}\nend", "ExpansionPosition", field)
+end

@@ -53,9 +53,18 @@ local function State:callable(span: source.Span, id: syntax.Identifier, owner: t
     const ty? = self:resolve(param.annotation)
     if ty then inputs[i] = ty else valid = false end
   end
-  const vararg? = self:resolve_tail(tail)
+  -- A rejected tail element is reported, and the body is still checked
+  -- against the written type.
+  local vararg: types.Type?, flex: types.Type?
+  if tail then
+    vararg = self:resolve(tail.annotation)
+    self:tail_type(vararg, tail.annotation.span, false)
+  end
   const outputs? = self:resolve_list(results)
-  const flex? = self:resolve_tail(flex_tail, true)
+  if flex_tail then
+    flex = self:resolve(flex_tail.annotation)
+    self:tail_type(flex, flex_tail.annotation.span, true)
+  end
   self.defs.current = nil
   if not valid or not outputs or (tail and not vararg) or (flex_tail and not flex) then return nil, context end
   const sig = types.Signature(inputs as const {types.Type}, vararg, outputs, flex)
