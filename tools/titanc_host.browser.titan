@@ -1,0 +1,4 @@
+-- The runner mounts the selected SDK under a fixed, private VFS prefix.
+function root(): string
+  return "/sdk"
+end

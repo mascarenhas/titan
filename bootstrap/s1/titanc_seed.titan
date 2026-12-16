@@ -1,0 +1,67 @@
+-- Private S0 → S1 entry. Each call receives an isolated, sealed runner job.
+-- Ordinary installed compilers do not import this module or its admission API.
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local reader = import "titan-compiler.metaread"
+local cli = import "titanc"
+
+local function directory(filename: string)
+  const parent = path.dirname(filename)
+  if not fs.stat(parent) then directory(parent); fs.mkdir(parent) end
+end
+
+local function stage()
+  const input = strings.writer()
+  defer input:close()
+  local size = 0
+  for bytes in os.stdin:read do
+    if #bytes > 512 * 1024 * 1024 - size then raise "S1 input limit exceeded" end
+    input:write(bytes)
+    size = size + #bytes
+  end
+  const bytes = input:drain()
+  const magic, count, total, first = strings.unpack("<c4I4I4", bytes)
+  if magic ~= "TS1\1" or count as integer > 65535 or total as integer > 65535 then raise "invalid S1 input header" end
+  local at = first as integer
+  const digests: {string} = {}
+  for i = 1, count as integer do
+    const digest, next = strings.unpack("<c32", bytes, at)
+    digests[i], at = digest as string, next as integer
+  end
+  reader.install_manifest(digests as const {string})
+  for _ = 1, total as integer do
+    const raw, data, next = strings.unpack("<s4s4", bytes, at)
+    const name = raw as string
+    if path.normalize(name) ~= name or not path.is_absolute(name) or fs.lstat(name) then raise "invalid S1 input name: " .. name end
+    directory(name)
+    fs.write_file(name, data as string)
+    at = next as integer
+  end
+  if at ~= #bytes + 1 then raise "trailing S1 input bytes" end
+end
+
+local function collect(root: string)
+  const files = fs.list(root)
+  for i = 1, #files do
+    const filename = path.join(root, files[i])
+    const info = fs.lstat(filename)
+    if info.kind == "directory" then collect(filename)
+    elseif info.kind == "file" then
+      const payload = fs.read_file(filename)
+      os.stdout:write(strings.pack("<s4I4", filename, #payload))
+      os.stdout:write(payload)
+    else raise "unexpected S1 output kind" end
+  end
+end
+
+function main(args: {string}): integer
+  stage()
+  const status = cli.main(args)
+  if status == 0 then
+    collect("/out")
+    os.stdout:write(strings.pack("<I4", 0))
+  end
+  return status
+end

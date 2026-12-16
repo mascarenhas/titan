@@ -1,0 +1,6 @@
+local path = import "path"
+local os = import "os"
+
+function root(): string
+  return path.dirname(path.dirname(os.exepath()))
+end
