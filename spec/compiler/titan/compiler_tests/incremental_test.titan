@@ -1023,3 +1023,75 @@ function test_c_header_observations_negative_misses_and_cancellation(_: test.Con
   when cancelled() then
   else raise "expected cancelled on C header query cancellation" end
 end
+
+local function make_regular_archive(member_name: string, payload: string): string
+  const pad = (#payload % 2 == 1) and "\n" or ""
+  const header = strings.format("%-16s%-12d%-6d%-6d%-8s%-10d`\n",
+                                member_name .. "/", 0, 0, 0, "100644", #payload)
+  return "!<arch>\n" .. header .. payload .. pad
+end
+
+-- Regression for #2035 B1(1): a declared-only provider edit (generic identity<|T|>
+-- replaced with erased value form) changes compile-time semantic_key and forces
+-- incremental recompilation of both public and explicit-source consumers.
+function test_declared_only_generic_edit_invalidates_incremental_consumer(_: test.Context)
+  const store = make_store({
+    ["src/p.titan"] = "function identity<|T|>(item: T): T return item end\n" ..
+                      "local function helper<|T|>(x: T): T return x end\n",
+    ["src/app.titan"] = 'local p = import "p"\n' ..
+                        "function f(): integer if p.identity(37) is integer then return 37 end return 41 end\n",
+    ["src/priv.titan"] = 'local p = import "p.titan"\n' ..
+                         "function g(): integer if p.helper(37) is integer then return 37 end return 41 end\n",
+  })
+  const e1 = WasmEmitter({}, false, nil)
+  const r1 = expect_ok(run_build(store, {"app", "priv"}, "out", true, e1))
+  test.assert(#r1.compiled == 3 and #r1.reused == 0)
+
+  const e2 = WasmEmitter({}, false, nil)
+  const r2 = expect_ok(run_build(store, {"app", "priv"}, "out", true, e2))
+  test.assert(#r2.compiled == 0 and #r2.reused == 3 and #e2.emitted == 0)
+
+  -- Edit only public identity<|T|> -> identity(value): both p and app must recompile.
+  store:put("src/p.titan", "function identity(item: value): value return item end\n" ..
+                           "local function helper<|T|>(x: T): T return x end\n")
+  const e3 = WasmEmitter({}, false, nil)
+  const r3 = expect_ok(run_build(store, {"app", "priv"}, "out", true, e3))
+  test.assert(#r3.compiled == 3 and #r3.reused == 0)
+
+  -- Edit only private helper<|T|> -> helper(value): explicit-source consumer priv must recompile,
+  -- while public consumer app may reuse.
+  store:put("src/p.titan", "function identity(item: value): value return item end\n" ..
+                           "local function helper(x: value): value return x end\n")
+  const e4 = WasmEmitter({}, false, nil)
+  const r4 = expect_ok(run_build(store, {"app", "priv"}, "out", true, e4))
+  test.assert(#r4.compiled == 2 and #r4.reused == 1 and r4.reused[1] == "app")
+end
+
+-- Regression for #2035 B1(2): a compiled generic provider vs an explicit source
+-- replacement with the erased value signature must fail with InconsistentSelection,
+-- while alpha-renaming T -> U stays consistent.
+function test_declared_only_source_replacement_raises_inconsistent_selection(_: test.Context)
+  const build_store = make_store({
+    ["src/dep.titan"] = "function identity<|T|>(item: T): T return item end\n",
+  })
+  expect_ok(run_build(build_store, {"dep"}, "out", false, WasmEmitter({}, false, nil)))
+  const sealed_obj = build_store:get("out/dep.o") or ""
+  const public_obj = expect_ok(objects.for_link(backend.ObjectSet(backend.ObjectFile("dep.o", sealed_obj), {}),
+                                                make_spec(), "dep"))
+  const dep_archive = make_regular_archive("dep.o", public_obj.primary.bytes)
+
+  const store = make_store({
+    ["bin/dep.a"] = dep_archive,
+    ["src/dep.titan"] = "function identity(item: value): value return item end\n",
+    ["src/user_src.titan"] = 'local d = import "dep.titan"\nfunction g(): value return d.identity(37) end\n',
+    ["src/root.titan"] = 'local d = import "dep"\nlocal b = import "user_src"\n' ..
+                         "function h(): integer return d.identity(37) + (b.g() as integer) end\n",
+  })
+  expect_failed(run_build(store, {"root"}, "out2", false, WasmEmitter({}, false, nil), nil, {"bin"}),
+                "InconsistentSelection")
+
+  -- Positive control: alpha-renaming the generic type parameter T -> U keeps declared_inventory identical.
+  store:put("src/dep.titan", "function identity<|U|>(item: U): U return item end\n")
+  const ok_report = expect_ok(run_build(store, {"root"}, "out3", false, WasmEmitter({}, false, nil), nil, {"bin"}))
+  test.assert(#ok_report.compiled == 3)
+end

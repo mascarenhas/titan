@@ -46,7 +46,7 @@ local function Job:foreign_key(hash: sha256.Context, module: checker.CheckedModu
       const alias? = header.typedef_decl
       if alias then
         token(hash, alias.module)
-        token(hash, abi.export_key(types.Export.alias(alias.name, types.Type.foreign(alias.base))))
+        token(hash, abi.declared_export_key(types.Export.alias(alias.name, types.Type.foreign(alias.base))))
       else token(hash, "") end
     end
   else token(hash, "") end

@@ -169,7 +169,7 @@ end
 -- selected earlier. Compare semantic projections, not TTMD or native layouts.
 local function same_projection(a: types.InterfaceSnapshot, b: types.InterfaceSnapshot): boolean
   if a.name ~= b.name or a.abi_key ~= b.abi_key then return false end
-  const x, y = metadata.inventory(a), metadata.inventory(b)
+  const x, y = metadata.declared_inventory(a), metadata.declared_inventory(b)
   if #x ~= #y then return false end
   for i = 1, #x do
     const left, right = x[i], y[i]

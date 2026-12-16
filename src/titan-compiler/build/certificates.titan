@@ -83,7 +83,7 @@ local function semantic_key(view: types.InterfaceSnapshot): string
   const hash = sha256.Context()
   token(hash, "titan.interface.3.1")
   token(hash, view.name); token(hash, view.abi_key)
-  const rows = metadata.inventory(view)
+  const rows = metadata.declared_inventory(view)
   count(hash, #rows)
   for i = 1, #rows do
     const row = rows[i]
