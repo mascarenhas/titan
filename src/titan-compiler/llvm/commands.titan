@@ -1,0 +1,281 @@
+-- Byte selectors and opcodes are versioned in src/bridge/llvm_ops.h. Only
+-- the local emitter sees these numbers; TIR uses object identity throughout.
+local const void = 0
+local const ptr = 1
+local const i1 = 2
+local const i32 = 5
+local const i64 = 6
+local const f64 = 7
+local const public = 0
+local const internal = 1
+local const imported = 2
+local const uwtable = 1
+local const noinline = 2
+local const nomerge = 4
+local const add = 8
+local const sub = 9
+local const slt = 10
+local const eq = 11
+local const ne = 12
+local const zext = 13
+local const sitofp = 16
+local const gep = 17
+local const struct_op = 33
+local const array_op = 34
+
+local record Function
+  const id: integer
+  const name: string
+  const result: integer
+  const params: const {integer}
+  const linkage: integer
+end
+
+local record Image
+  const name: string
+  const spec: targets.TargetSpec
+  const size_type: integer
+  const pointer_bytes: integer
+  const out: strings.StringWriter
+  const declarations: {string: Function}
+  const addresses: {Function: integer}
+  const literals: {string: integer}
+  const files: {source.SourceFile: integer}
+  functions: integer
+  blocks: integer
+  values: integer
+  nodes: integer
+  commands: integer
+  length: integer
+  null: integer
+end
+
+local function Image.new(name: string, spec: targets.TargetSpec): Image
+  const size_type = spec.pointer_bits == 32 and i32 or i64
+  return { name = name, spec = spec, size_type = size_type, pointer_bytes = spec.pointer_bits // 8,
+           out = strings.writer(), declarations = {}, addresses = {}, literals = {}, files = {},
+           functions = 0, blocks = 0, values = 0, nodes = 0, commands = 0, length = 0, null = 0 }
+end
+
+local function Image:command(op: integer, bytes: string)
+  self.commands = self.commands + 1
+  self.length = self.length + 5 + #bytes
+  if self.commands > 4000000 or self.length > wire_limit then
+    raise Failure("LLVMSize", "LLVM command budget exceeded")
+  end
+  self.out:write(strings.pack("<BI4", op, #bytes))
+  self.out:write(bytes)
+end
+
+local function Image:finish(): string
+  const header = strings.pack("<c4I2I2s4I4I4I4I4I4", "TLB\1", 23, 1, self.name, self.functions,
+                              self.blocks, self.values, self.nodes, self.commands)
+  return header .. self.out:drain()
+end
+
+local function Image:new_value(): integer
+  self.values = self.values + 1
+  return self.values
+end
+
+local function Image:carrier(rep: abi.Rep?): integer
+  if rep == nil then return void end
+  case rep
+  when i1() then return i1
+  when i32() then return i32
+  when i64() then return i64
+  when f64() then return f64
+  when stack_offset() then return self.size_type
+  when aggregate() then raise Failure("LLVMStorage", "aggregate requires a snapshot address")
+  else return ptr
+  end
+end
+
+local function Image:declare(name: string, linkage: integer, result: integer,
+                             params: const {integer}, flags: integer?): Function
+  const found? = self.declarations[name]
+  if found then
+    if found.linkage ~= imported or linkage ~= imported or found.result ~= result or #found.params ~= #params then
+      raise Failure("LLVMDeclaration", "conflicting function: " .. name)
+    end
+    for i = 1, #params do
+      if found.params[i] ~= params[i] then raise Failure("LLVMDeclaration", "conflicting parameters: " .. name) end
+    end
+    return found
+  end
+  self.functions = self.functions + 1
+  const fn = Function(self.functions, name, result, params, linkage)
+  self.declarations[name] = fn
+  const row = strings.writer()
+  defer row:close()
+  row:write(strings.pack("<I4s4BBBBI4", fn.id, name, linkage, flags or 0, result, 0, #params))
+  for i = 1, #params do row:write(strings.char(params[i], 0)) end
+  self:command(1, row:drain())
+  return fn
+end
+
+local function Image:native(name: string, signature: abi.Signature): Function
+  const params: {integer} = {}
+  for i = 1, #signature.parameters do params[i] = self:carrier(signature.parameters[i]) end
+  return self:declare(name, public, self:carrier(signature.result), params as const {integer}, uwtable | noinline)
+end
+
+local function Image:address(fn: Function): integer
+  const found? = self.addresses[fn]
+  if found then return found end
+  const result = self:new_value()
+  self:command(31, strings.pack("<I4I4", result, fn.id))
+  self.addresses[fn] = result
+  return result
+end
+
+local function Image:parameter(fn: Function, index: integer): integer
+  const value = self:new_value()
+  self:command(2, strings.pack("<I4I4I4", value, fn.id, index))
+  return value
+end
+
+local function Image:block(fn: Function): integer
+  self.blocks = self.blocks + 1
+  self:command(3, strings.pack("<I4I4", self.blocks, fn.id))
+  return self.blocks
+end
+
+local function Image:position(block: integer)
+  self:command(5, strings.pack("<I4", block))
+end
+
+local function Image:start(fn: Function)
+  self:position(self:block(fn))
+end
+
+local function Image:constant(ty: integer, bits: string): integer
+  const result = self:new_value()
+  self:command(7, strings.pack("<I4B", result, ty) .. bits)
+  return result
+end
+
+local function Image:none(): integer
+  if self.null == 0 then self.null = self:constant(ptr, "") end
+  return self.null
+end
+
+local function Image:int(n: integer): integer
+  return self:constant(i32, strings.pack("<i4", n))
+end
+
+local function Image:size(n: integer): integer
+  if self.size_type == i32 then return self:int(n) end
+  return self:constant(i64, strings.pack("<i8", n))
+end
+
+local function Image:binary(op: integer, a: integer, b: integer): integer
+  const result = self:new_value()
+  self:command(op, strings.pack("<I4I4I4", result, a, b))
+  return result
+end
+
+local function Image:cast(op: integer, input: integer, ty: integer): integer
+  const result = self:new_value()
+  self:command(op, strings.pack("<I4I4B", result, input, ty))
+  return result
+end
+
+local function Image:offset(input: integer, offset: integer): integer
+  if offset == 0 then return input end
+  return self:binary(gep, input, self:size(offset))
+end
+
+local function Image:alloca(ty: integer, align: integer): integer
+  const result = self:new_value()
+  self:command(18, strings.pack("<I4BI4", result, ty, align))
+  return result
+end
+
+local function Image:load(address: integer, ty: integer, align: integer): integer
+  const result = self:new_value()
+  self:command(19, strings.pack("<I4I4BI4", result, address, ty, align))
+  return result
+end
+
+local function Image:pointer(address: integer, offset: integer): integer
+  return self:load(self:offset(address, offset), ptr, self.pointer_bytes)
+end
+
+local function list(prefix: string, items: const {integer}): string
+  const row = strings.writer()
+  defer row:close()
+  row:write(prefix)
+  row:write(strings.pack("<I4", #items))
+  for i = 1, #items do row:write(strings.pack("<I4", items[i])) end
+  return row:drain()
+end
+
+local function Image:call(fn: Function, args: const {integer}, indirect: integer?): integer
+  local result = 0
+  if fn.result ~= void then result = self:new_value() end
+  self:command(21, list(strings.pack("<I4I4I4", result, fn.id, indirect or 0), args))
+  return result
+end
+
+local function Image:external(name: string, result: integer, params: const {integer},
+                              args: const {integer}): integer
+  return self:call(self:declare(name, imported, result, params), args)
+end
+
+local function Image:jump(block: integer)
+  self:command(22, strings.pack("<I4", block))
+end
+
+local function Image:branch(condition: integer, yes: integer, no: integer)
+  self:command(23, strings.pack("<I4I4I4", condition, yes, no))
+end
+
+local function Image:ret(result: integer?)
+  self:command(24, strings.pack("<I4", result or 0))
+end
+
+local function Image:aggregate(op: integer, fields: const {integer}): integer
+  const result = self:new_value()
+  self:command(op, list(strings.pack("<I4", result), fields))
+  return result
+end
+
+local function Image:structure(fields: const {integer}): integer
+  return self:aggregate(struct_op, fields)
+end
+
+local function Image:global(initializer: integer, name: string, alignment: integer, section: integer?): integer
+  const result = self:new_value()
+  const linkage = section == 1 and public or internal
+  self:command(35, strings.pack("<I4I4s4BBI4", result, initializer, name, linkage, section or 0, alignment))
+  return result
+end
+
+local function Image:array(items: const {integer}, name: string): integer
+  if #items == 0 then return self:none() end
+  return self:global(self:aggregate(array_op, items), name, self.pointer_bytes)
+end
+
+local function Image:bytes(bytes: string): integer
+  const result = self:new_value()
+  self:command(32, strings.pack("<I4s4", result, bytes))
+  return result
+end
+
+local function Image:literal(bytes: string): integer
+  const known? = self.literals[bytes]
+  if known then return known end
+  const data = self:bytes(bytes)
+  const result = self:global(data, ".titan.str." .. data, 1)
+  self.literals[bytes] = result
+  return result
+end
+
+local function Image:c_string(text: string): integer
+  return self:literal(text .. "\0")
+end
+
+local function Image:counted(bytes: string): integer
+  return self:structure({self:size(#bytes), self:literal(bytes)})
+end

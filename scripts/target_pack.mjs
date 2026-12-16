@@ -73,7 +73,7 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
   for (const name of readdirSync(source).filter(n => n.endsWith('.h')).sort()) {
     copy(join(source, name), `include/lua/${name}`);
   }
-  for (const name of ['titan.h', 'transfer.h', 'titan/ffi.h', 'titan/scope.h']) {
+  for (const name of ['titan.h', 'abi3_entry.h', 'transfer.h', 'titan/ffi.h', 'titan/scope.h', 'titan/browser.h']) {
     copy(join(runtimeDir, name), `include/runtime/${name}`);
   }
   const includes = ['include/runtime', 'include/lua'];
@@ -115,9 +115,9 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
   const scratch = mkdtempSync(join(tmpdir(), 'titan-runtime-'));
   try {
     const objects = [];
-    for (const name of ['titan', 'titan_path']) {
+    for (const name of ['titan', 'titan_path', 'abi3_entry']) {
       const object = join(scratch, `${name}.o`);
-      execFileSync(cc, ['-target', triple, ...flags,
+      execFileSync(cc, ['-target', triple, `-I${runtimeDir}`, ...flags,
         ...(wasm ? ['-mllvm', '-wasm-enable-sjlj', '-mllvm', '-wasm-use-legacy-eh=false'] : []),
         `-ffile-prefix-map=${runtimeDir}=titan-runtime`, `-ffile-prefix-map=${root}=.`,
         '-fdebug-compilation-dir=.', '-c', join(runtimeDir, `${name}.c`), '-o', object]);
@@ -128,7 +128,14 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
     copy(archive, runtime[0]);
   } finally { rmSync(scratch, { recursive: true }); }
   runtime.push(copy(join(lib, 'liblua.a'), 'lib/liblua.a'));
-  if (!wasm) runtime.push(copy(join(lib, 'libbacktrace.a'), 'lib/libbacktrace.a'));
+  if (!wasm) {
+    // S0's GCC archive may use ELFCOMPRESS_ZLIB. A WebAssembly-only SDK's
+    // sibling ld.lld lacks zlib; retain all native DWARF uncompressed.
+    const backtrace = 'lib/libbacktrace.a';
+    execFileSync(join(bin, 'llvm-objcopy'), ['--decompress-debug-sections',
+      join(lib, 'libbacktrace.a'), join(root, backtrace)]);
+    runtime.push(backtrace);
+  }
   const linker = wasm ? join(wasi, 'bin/wasm-ld') : (process.env.LD_LLD || 'ld.lld');
   const tools = [driver, cc, ar, linker];
   if (wasm) tools.push(process.env.WASM_OPT || 'wasm-opt');

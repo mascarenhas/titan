@@ -22,6 +22,7 @@ end
 
 interface Backend
   function emit(module: verifier.VerifiedModule, cancel: diagnostic.Cancel): diagnostic.Result<|ObjectSet|>
-  function launcher(entry: string, modules: const {Module}, cancel: diagnostic.Cancel): diagnostic.Result<|ObjectFile|>
+  function launcher(entry: string, modules: const {Module}, cancel: diagnostic.Cancel,
+                    image_key: string?): diagnostic.Result<|ObjectFile|>
   function close()
 end

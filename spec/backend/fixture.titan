@@ -1,0 +1,21 @@
+function adjust(x: integer): integer
+  local y: integer
+  if x < 0 then
+    y = x + 7
+  else
+    y = x - 7
+  end
+  return y
+end
+
+function negative(x: integer): boolean
+  return x < 0
+end
+
+function real(x: integer): float
+  return x
+end
+
+function main(args: {string}): integer
+  return 63
+end

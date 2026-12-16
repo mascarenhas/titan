@@ -1,0 +1,87 @@
+-- Cross-host execution fixture. The native and Wasm producers receive only
+-- a target manifest and the same Titan source; stdout is a binary transcript.
+local os = import "os"
+local strings = import "string"
+local backend = import "titan-compiler.backend"
+local checker = import "titan-compiler.checker"
+local diagnostic = import "titan-compiler.diagnostic"
+local llvm = import "titan-compiler.llvm"
+local lower = import "titan-compiler.lower"
+local parser = import "titan-compiler.parser"
+local physical = import "titan-compiler.physical"
+local sha256 = import "titan-compiler.sha256"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+
+local record Cancel
+  const stop: boolean
+end
+function Cancel:cancelled(): boolean return self.stop end
+
+local const active = Cancel(false)
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem:format()
+    when external(_, label, message) then raise label .. ": " .. message
+    end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function rejected<|T|>(result: diagnostic.Result<|T|>, label: string)
+  case result
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, actual, _) then if label == actual then return end
+    end
+  end
+  raise "expected " .. label
+end
+
+function main(args: {string}): integer
+  const input = strings.writer()
+  defer input:close()
+  for chunk in os.stdin:read do input:write(chunk) end
+  const manifest, text = strings.unpack("<s4s4", input:drain())
+  const pack = ok(target.load(manifest as string, "/relocated"))
+  const file = source.SourceFile("fixture.titan", "/src/fixture.titan", text as string, 1)
+  const tree = ok(parser.parse_request(file, active))
+  const unit = ok(checker.assemble("fixture", {tree}))
+  const checked = ok(checker.check(unit, {}, pack.spec, nil, active))
+  if #checked.issues ~= 0 then
+    case checked.issues[1].reason
+    when located(problem) then raise problem:format()
+    when external(_, _, message) then raise message
+    end
+  end
+  const module = ok(physical.lower(ok(lower.build(checked.checked, active)), active))
+  const host = llvm.worker(pack, args[1])
+  const emitter = llvm.open(pack, host, true)
+  defer emitter:close()
+  const wrong = llvm.Job(7, pack.spec.abi_key, pack.spec, "", nil, {}, false)
+  rejected(host:emit(wrong, active), "LLVMTarget")
+  case emitter:emit(module, Cancel(true))
+  when cancelled() then
+  else raise "cancelled job published output"
+  end
+  const files = ok(emitter:emit(module, active))
+  if files.primary.name ~= "fixture.o" or #files.companions ~= 0 then raise "wrong object projection" end
+  const contexts: const {backend.Module} = {backend.Module("fixture", nil)}
+  const key = sha256.digest("launcher\0" .. pack.build_key .. files.primary.bytes)
+  const launcher = ok(emitter:launcher("fixture", contexts, active, key))
+  emitter:close()
+  rejected(emitter:emit(module, active), "LLVMClosed")
+  rejected(host:emit(wrong, active), "LLVMClosed")
+  const plain = llvm.open(pack, llvm.worker(pack, args[1]), false)
+  defer plain:close()
+  const next_files = ok(plain:emit(module, active))
+  if next_files.ir_text ~= nil or next_files.primary.bytes ~= files.primary.bytes then
+    raise "IR rendering affected object emission"
+  end
+  os.stdout:write(strings.pack("<s4s4s4c32", files.primary.bytes, launcher.bytes, files.ir_text as string, key))
+  return 0
+end

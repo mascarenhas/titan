@@ -1,0 +1,93 @@
+local const wire_limit = 256 * 1024 * 1024
+
+local record Worker
+  const pack: targets.TargetPack
+  const executable: string
+  closed: boolean
+end
+
+function worker(pack: targets.TargetPack, executable: string): Host
+  return Worker(pack, executable, false)
+end
+
+function Worker:close()
+  self.closed = true
+end
+
+local function flag(enabled: boolean): integer
+  if enabled then return 1 end
+  return 0
+end
+
+local function feature_string(spec: targets.TargetSpec): string
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #spec.features do
+    if i > 1 then out:write(",") end
+    out:write(spec.features[i])
+  end
+  return out:drain()
+end
+
+local function reply_failure(message: string): Failure
+  return Failure("LLVMProtocol", message)
+end
+
+local function reply_word(reply: string, start: integer): integer
+  if start + 3 > #reply then raise reply_failure("truncated worker response") end
+  return (strings.unpack("<I4", reply, start))
+end
+
+local function decode(reply: string, identity: string, job: Job): backend.ObjectSet
+  if reply_word(reply, 1) ~= #reply - 4 or strings.sub(reply, 5, 44) ~= identity then
+    raise reply_failure("mismatched worker response")
+  end
+  const length = reply_word(reply, 46)
+  const status = strings.byte(reply, 45)
+  if status == 1 then
+    if length == 0 or length ~= #reply - 49 then raise reply_failure("malformed emission failure") end
+    raise Failure("LLVMRejected", strings.sub(reply, 50))
+  end
+  if status ~= 0 or length == 0 then raise reply_failure("invalid worker result") end
+  const dump = reply_word(reply, length + 50)
+  if length + dump + 53 ~= #reply or (dump > 0) ~= job.emit_ir then
+    raise reply_failure("malformed object or LLVM dump")
+  end
+  local text: string? = nil
+  if dump > 0 then text = strings.sub(reply, 54 + length) end
+  const module_length = reply_word(job.payload, 9)
+  if module_length == 0 or module_length > #job.payload - 12 then raise reply_failure("invalid module identity") end
+  const name = strings.sub(job.payload, 13, 12 + module_length)
+  return backend.ObjectSet(backend.ObjectFile(name .. ".o", strings.sub(reply, 50, 49 + length)), {}, text)
+end
+
+function Worker:emit(job: Job, cancel: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  if self.closed then return diagnostic.Result.failed({issue("LLVMClosed", "worker is closed")}) end
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  if job.pack_key ~= self.pack.build_key or not matches(job.target, self.pack) then
+    return diagnostic.Result.failed({issue("LLVMTarget", "LLVM job differs from the selected pack")})
+  end
+  if job.request_id < 0 or job.request_id > 0xffffffff or #job.payload > wire_limit then
+    raise reply_failure("invalid LLVM request identity or size")
+  end
+  if #job.adapters > 0 then raise Failure("LLVMAdapters", "missing C adapter job input") end
+  const spec = self.pack.spec
+  const id = strings.pack("<c4I4c32", "TLE\1", job.request_id, job.pack_key)
+  const header = strings.pack("<s4s4s4s4BBI4", spec.triple, spec.cpu, feature_string(spec), spec.data_layout,
+                              flag(production(spec)), flag(job.emit_ir), #job.payload)
+  const length = #id + #header + #job.payload
+  if length > wire_limit then raise reply_failure("LLVM job exceeds byte limit") end
+  const frame = strings.pack("<I4", length) .. id .. header .. job.payload
+  const problem = function(protocol: boolean, message: string): diagnostic.Issue
+    return issue(protocol and "LLVMProtocol" or "LLVMWorker", message)
+  end
+  case bridge.exchange(self.executable, "compiler.llvm", frame, wire_limit, cancel, problem)
+  when ok(reply) then return diagnostic.Result.ok(decode(reply, id, job))
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+catch
+  if not (error is Failure) then raise end
+  const failure: Failure = error
+  return diagnostic.Result.failed({issue(failure.label, failure.message)})
+end

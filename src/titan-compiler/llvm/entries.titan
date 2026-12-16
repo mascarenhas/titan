@@ -1,0 +1,147 @@
+-- Stack indices are one-based. Never keep a stack-derived address over a
+-- call: load CallInfo.func again after padding or any potentially moving call.
+local record Wrapper
+  const image: Image
+  const fn: Function
+  const state: integer
+  const span: source.Span
+  const scope: integer
+  const strict: boolean
+end
+
+local function Image:field(name: string, field: string): integer
+  const layout? = self.spec.runtime_layout:structure(name)
+  if layout then
+    const offset? = layout:offset(field)
+    if offset ~= nil then return offset end
+  end
+  raise Failure("LLVMLayout", "missing addressable field " .. name .. "." .. field)
+end
+
+local function Wrapper:argument(index: integer): integer
+  const image = self.image
+  const ci = image:pointer(self.state, image:field("lua_State", "ci"))
+  const base = image:pointer(ci, image:field("CallInfo", "func") + image:field("StkIdRel", "p"))
+  const size = image.spec.runtime_layout:structure("StackValue").size
+  return image:offset(base, index * size + image:field("TValue", "value_"))
+end
+
+local function Wrapper:check(predicate: integer, index: integer, expected: string)
+  const image = self.image
+  const success, fail = image:block(self.fn), image:block(self.fn)
+  image:branch(predicate, success, fail)
+  image:position(fail)
+  image:location(self.scope, self.span)
+  const line, column = self.span:line_column()
+  const file = image:c_string(self.span.file.display_path)
+  if index == 0 then
+    image:ret(image:external("titan_entry_bad_carrier", i32, {ptr}, {self.state}))
+  elseif expected == "" then
+    image:ret(image:external("titan_entry_nonintegral", i32, {ptr, i32, ptr, i32, i32},
+                             {self.state, image:int(index), file, image:int(line), image:int(column)}))
+  else
+    image:ret(image:external("titan_entry_wrong_type", i32, {ptr, i32, ptr, ptr, i32, i32},
+                             {self.state, image:int(index), image:c_string(expected), file, image:int(line), image:int(column)}))
+  end
+  image:position(success)
+  image:location(self.scope, self.span)
+end
+
+local function Wrapper:tag(index: integer, tag: integer, expected: string)
+  const image = self.image
+  const actual = image:external("lua_type", i32, {ptr, i32}, {self.state, image:int(index)})
+  self:check(image:binary(eq, actual, image:int(tag)), index, expected)
+end
+
+local function Wrapper:input(ty: types.Type, index: integer): integer
+  const image, state = self.image, self.state
+  const arg = image:int(index)
+  case ty
+  when nil_type() then self:tag(index, 0, "nil"); return image:int(0)
+  when boolean() then
+    if self.strict then self:tag(index, 1, "boolean") end
+    return image:external("lua_toboolean", i32, {ptr, i32}, {state, arg})
+  when integer() then
+    if self.strict then
+      const ok = image:external("lua_isinteger", i32, {ptr, i32}, {state, arg})
+      self:check(image:binary(ne, ok, image:int(0)), index, "integer")
+      return image:external("lua_tointegerx", i64, {ptr, i32, ptr}, {state, arg, image:none()})
+    end
+    -- lua_tointegerx on its own would also accept numeric strings.
+    self:tag(index, 3, "integer")
+    const ok = image:alloca(i32, 4)
+    const value = image:external("lua_tointegerx", i64, {ptr, i32, ptr}, {state, arg, ok})
+    self:check(image:binary(ne, image:load(ok, i32, 4), image:int(0)), index, "")
+    return value
+  when float() then
+    self:tag(index, 3, "float")
+    if self.strict then
+      const integer = image:external("lua_isinteger", i32, {ptr, i32}, {state, arg})
+      self:check(image:binary(eq, integer, image:int(0)), index, "float")
+    end
+    return image:external("lua_tonumberx", f64, {ptr, i32, ptr}, {state, arg, image:none()})
+  when string() then self:tag(index, 4, "string"); return image:pointer(self:argument(index), 0)
+  when map() then self:tag(index, 5, "table"); return image:pointer(self:argument(index), 0)
+  when array(qualifier) then
+    case qualifier when mutable() then else raise located(self.span, "unsupported array qualifier at entry") end
+    self:tag(index, 7, "array")
+    const metatable = image:external("titan_array_metatable", ptr, {ptr}, {state})
+    const proxy = image:pointer(self:argument(index), 0)
+    const actual = image:pointer(proxy, image:field("Udata", "metatable"))
+    self:check(image:binary(eq, actual, metatable), index, "array")
+    return image:pointer(proxy, image:field("Udata", "uv") + image:field("UValue", "uv") + image:field("TValue", "value_"))
+  else raise located(self.span, "unsupported input boundary: " .. ty:display())
+  end
+end
+
+local function Wrapper:carrier(entry: Entry, payload: integer): integer
+  const image, state = self.image, self.state
+  if not self.strict then
+    const active = image:pointer(self:argument(0), 0)
+    return image:external("titan_lua_entry_unwrap", ptr, {ptr, ptr, ptr}, {state, active, image:address(entry.native)})
+  end
+  const fn = image:external("titan_strict_entry_carrier", ptr, {ptr, ptr, ptr, image.size_type},
+                            {state, image:address(entry.lua), image:address(entry.strict), image:size(payload)})
+  const offset = image:field("CClosure", "upvalue") + image.spec.runtime_layout:structure("TValue").size
+  const key = image:pointer(fn, offset + image:field("TValue", "value_"))
+  const ok = image:external("titan_runtime_key_equal", i32, {ptr, ptr}, {key, entry.key})
+  self:check(image:binary(ne, ok, image:int(0)), 0, "")
+  return fn
+end
+
+local function Wrapper:output(ty: types.Type, result: integer)
+  const image, state = self.image, self.state
+  case ty
+  when nil_type() then image:external("lua_pushnil", void, {ptr}, {state})
+  when boolean() then image:external("lua_pushboolean", void, {ptr, i32}, {state, result})
+  when integer() then image:external("lua_pushinteger", void, {ptr, i64}, {state, result})
+  when float() then image:external("lua_pushnumber", void, {ptr, f64}, {state, result})
+  else raise located(self.span, "unsupported result boundary: " .. ty:display())
+  end
+end
+
+local function Image:wrapper(entry: Entry, display: string, payload: integer, strict: boolean)
+  const fn = strict and entry.strict or entry.lua
+  const span = entry.ir.entry.span
+  const scope = self:subprogram(fn, span, display .. (strict and "_titanentry_strict" or "_titanentry_lua"))
+  self:start(fn)
+  self:location(scope, span)
+  const state = self:parameter(fn, 0)
+  const wrapper = Wrapper(self, fn, state, span, scope, strict)
+  const carrier = wrapper:carrier(entry, payload)
+  const shape = entry.ir.symbol.erased
+  if shape.vararg or shape.flex or #shape.results > 1 then
+    raise located(span, "unsupported Lua entry result or argument tail")
+  end
+  const hidden = flag(strict)
+  const previous = self:external("titan_entry_begin", self.size_type, {ptr, i32, i32},
+                                 {state, self:int(#shape.inputs), self:int(hidden)})
+  const module = self:pointer(carrier, self:field("CClosure", "upvalue") + self:field("TValue", "value_"))
+  const args = {state, module, carrier}
+  for i = 1, #shape.inputs do args[3 + i] = wrapper:input(shape.inputs[i], i + hidden) end
+  const result = self:call(entry.native, args as const {integer})
+  if #shape.results > 0 then wrapper:output(shape.results[1], result) end
+  const errfunc = self:offset(state, self:field("lua_State", "errfunc"))
+  self:command(20, strings.pack("<I4I4I4", errfunc, previous, self.pointer_bytes))
+  self:ret(self:int(#shape.results))
+end

@@ -1,0 +1,153 @@
+-- All resident keys, callable tags, typed rows and transfer descriptors are
+-- distinct constants. The resolver never references the compiler-only TTMD.
+local record Entry
+  const ir: tir.Func
+  const native: Function
+  const lua: Function
+  const strict: Function
+  const key: integer
+end
+
+local record Symbol
+  const name: string
+  const pointer: integer
+end
+
+local function mangle(name: string): string
+  return (strings.gsub(name, "[.-]", function (_: string): string return "_" end))
+end
+
+local function qualified(symbol: types.Callable): string
+  const owner? = symbol.owner
+  if owner then return owner.name .. "." .. symbol.name end
+  return symbol.name
+end
+
+local function Image:entry(ir: tir.Func, prefix: string, name: string): Entry
+  const stem = prefix .. "\226\132\179_" .. name
+  const native = self:native(stem .. "_titan", ir.signature)
+  const lua = self:declare(stem .. "_titanentry_lua", internal, i32, {ptr}, uwtable | noinline | nomerge)
+  const strict = self:declare(stem .. "_titanentry_strict", internal, i32, {ptr}, uwtable | noinline | nomerge)
+  const key = self:global(self:counted(abi.callable_key(ir.symbol)), stem .. "_key", self.pointer_bytes)
+  return Entry(ir, native, lua, strict, key)
+end
+
+local function Image:publish_bytes(fn: Function, bytes: integer, size: integer)
+  self:start(fn)
+  self:external("lua_pushlstring", ptr, {ptr, ptr, self.size_type}, {self:parameter(fn, 0), bytes, self:size(size)})
+  self:ret(self:int(1))
+end
+
+local function Image:accessors(prefix: string, envelope: string, symbols: {Symbol})
+  const blob = self:global(self:bytes(envelope), prefix .. "ttmd", 1, 1)
+  const accessor = self:declare(prefix .. "types", public, i32, {ptr})
+  const layouts = self:declare(prefix .. "layouts", public, i32, {ptr})
+  self:publish_bytes(accessor, blob, #envelope)
+  self:publish_bytes(layouts, blob, #envelope)
+  const query = self:declare(prefix .. "abi", public, i32, {ptr})
+  const marker = self:declare(prefix .. "abi_value", public, ptr, {})
+  const version = self:c_string("3")
+  self:publish_bytes(query, version, 1)
+  self:start(marker)
+  self:ret(version)
+  symbols[#symbols + 1] = Symbol(query.name, self:address(query))
+  symbols[#symbols + 1] = Symbol(marker.name, self:address(marker))
+end
+
+local function Image:resolver(fn: Function, symbols: const {Symbol})
+  self:start(fn)
+  const lookup = self:parameter(fn, 0)
+  for i = 1, #symbols do
+    const item = symbols[i]
+    const found, next_item = self:block(fn), self:block(fn)
+    const compared = self:external("strcmp", i32, {ptr, ptr}, {lookup, self:c_string(item.name)})
+    self:branch(self:binary(eq, compared, self:int(0)), found, next_item)
+    self:position(found)
+    self:ret(item.pointer)
+    self:position(next_item)
+  end
+  self:ret(self:none())
+end
+
+local function Image:initialize(init: Function, resolver: Function, view: integer,
+                                closures: const {Entry}, payload: integer)
+  self:start(init)
+  const state = self:parameter(init, 0)
+  const fresh = self:alloca(i32, 4)
+  const module = self:external("titan_runtime_begin", ptr, {ptr, ptr, ptr, self.size_type, i32, ptr},
+                              {state, view, self:address(resolver), self:size(payload), self:int(#closures), fresh})
+  const create, cached = self:block(init), self:block(init)
+  self:branch(self:binary(ne, self:load(fresh, i32, 4), self:int(0)), create, cached)
+  self:position(cached)
+  self:ret(module)
+  self:position(create)
+  if #closures > 0 then
+    self:external("luaL_checkstack", void, {ptr, i32, ptr}, {state, self:int(1), self:c_string("installing Titan closures")})
+    for i = 1, #closures do
+      const entry = closures[i]
+      self:external("titan_transfer_restore_empty", void, {ptr, ptr, ptr, ptr, ptr, ptr},
+                    {state, module, self:address(entry.lua), entry.key, self:address(entry.native), self:address(entry.strict)})
+      self:external("lua_setiuservalue", i32, {ptr, i32, i32}, {state, self:int(-2), self:int(i)})
+    end
+  end
+  self:ret(self:external("titan_runtime_publish", ptr, {ptr, ptr, ptr}, {state, view, module}))
+end
+
+local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagnostic.Cancel): boolean
+  const stem = mangle(ir.name)
+  const prefix = stem .. "_"
+  const name = self:c_string(ir.name)
+  const nothing = self:none()
+  const symbols: {Symbol} = {}
+  const entries: {string: Entry} = {}
+  const payload = self.spec.runtime_layout:structure("TitanModuleData").size
+  for i = 1, #ir.functions do
+    if cancel:cancelled() then return false end
+    const fn = ir.functions[i]
+    const member = qualified(fn.symbol)
+    const entry = self:entry(fn, prefix, member)
+    entries[member] = entry
+    const display = ir.name .. "." .. member
+    if not self:body(fn, entry.native, display, cancel) then return false end
+    self:wrapper(entry, display, payload, false)
+    self:wrapper(entry, display, payload, true)
+  end
+  const rows = metadata.inventory(ir.declared)
+  const members: {integer} = {}
+  const closures: {Entry} = {}
+  for i = 1, #rows do
+    const row = rows[i]
+    local slot, native, tag = -1, nothing, nothing
+    if row.kind == 1 then
+      const entry? = entries[row.name]
+      if not entry then raise Failure("LLVMModule", "missing body for " .. row.name) end
+      slot = #closures
+      closures[slot + 1] = entry
+      native, tag = self:address(entry.native), entry.key
+      symbols[#symbols + 1] = Symbol(entry.native.name, native)
+    elseif row.kind ~= 4 then raise Failure("LLVMModule", "unsupported runtime member: " .. row.name) end
+    members[i] = self:structure({self:c_string(row.name), self:counted(row.key), self:int(row.kind),
+                                 self:int(row.flags), self:int(slot), native, nothing, tag})
+  end
+  const table = self:array(members as const {integer}, prefix .. "members")
+  const manifest = self:global(self:structure({name, self:int(0), nothing}), prefix .. "manifest", self.pointer_bytes)
+  symbols[#symbols + 1] = Symbol("__titan_transfer_manifest", manifest)
+  const init = self:declare(prefix .. "init", public, ptr, {ptr}, uwtable)
+  const resolver = self:declare(prefix .. "symbols", public, ptr, {ptr})
+  const info = self:structure({name, self:counted(self.spec.abi_key), self:address(init), self:size(#members),
+                               table, self:size(0), nothing, manifest})
+  const view = self:global(info, prefix .. "view", self.pointer_bytes)
+  const runtime = self:declare(prefix .. "runtime", public, ptr, {})
+  self:start(runtime)
+  self:ret(view)
+  const opener = self:declare("luaopen_" .. stem, public, i32, {ptr}, uwtable)
+  self:start(opener)
+  self:ret(self:external("titan_runtime_open", i32, {ptr, ptr, ptr}, {self:parameter(opener, 0), view, self:address(opener)}))
+  self:initialize(init, resolver, view, closures as const {Entry}, payload)
+  self:accessors(prefix, envelope, symbols)
+  symbols[#symbols + 1] = Symbol(runtime.name, self:address(runtime))
+  symbols[#symbols + 1] = Symbol(init.name, self:address(init))
+  symbols[#symbols + 1] = Symbol(opener.name, self:address(opener))
+  self:resolver(resolver, symbols as const {Symbol})
+  return true
+end

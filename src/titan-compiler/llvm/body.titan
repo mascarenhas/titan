@@ -1,0 +1,180 @@
+local function Image:node(): integer
+  self.nodes = self.nodes + 1
+  return self.nodes
+end
+
+local function Image:file(file: source.SourceFile): integer
+  const known? = self.files[file]
+  if known then return known end
+  const id = self:node()
+  const name = file.display_path
+  self:command(26, strings.pack("<I4s4s4", id, path.basename(name), path.dirname(name)))
+  self.files[file] = id
+  return id
+end
+
+local function Image:subprogram(fn: Function, span: source.Span, name: string): integer
+  const file = self:file(span.file)
+  const id = self:node()
+  const line = span:line_column()
+  self:command(27, strings.pack("<I4I4I4s4I4", id, fn.id, file, name, line))
+  return id
+end
+
+local function Image:lexical(scope: integer, span: source.Span): integer
+  const file = self:file(span.file)
+  const id = self:node()
+  const line, column = span:line_column()
+  self:command(28, strings.pack("<I4I4I4I4I4", id, scope, file, line, column & 0xffff))
+  return id
+end
+
+local function Image:location(scope: integer, span: source.Span)
+  const line, column = span:line_column()
+  const id = self:node()
+  self:command(29, strings.pack("<I4I4I4I4I4", id, scope, 0, line, column & 0xffff))
+  self:command(30, strings.pack("<I4", id))
+end
+
+local record Incoming
+  const predecessor: integer
+  const input: tir.Def
+end
+
+local record Flow
+  const image: Image
+  const fn: Function
+  const blocks: {tir.Block: integer}
+  const values: {tir.Def: integer}
+  const incoming: {tir.Def: {Incoming}}
+  const order: {tir.Block}
+end
+
+-- Breadth-first discovery puts every strict dominator before its uses, with
+-- no dependence on the source order of loop headers, latches or exits.
+local function Flow:discover(block: tir.Block)
+  if self.blocks[block] then return end
+  self.blocks[block] = self.image:block(self.fn)
+  self.order[#self.order + 1] = block
+end
+
+local function Flow:declare(entry: tir.Block, cancel: diagnostic.Cancel): boolean
+  self:discover(entry)
+  const image = self.image
+  const visit = function(edge: tir.Edge, _: tir.ExitEdge?) self:discover(edge.target) end
+  local i = 1
+  while i <= #self.order do
+    if cancel:cancelled() then return false end
+    const block = self.order[i]
+    const body = block:body()
+    for j = 1, #body.parameters do
+      const def = body.parameters[j]
+      if block == entry then self.values[def] = image:parameter(self.fn, j - 1)
+      else
+        const id = image:new_value()
+        image:command(4, strings.pack("<I4I4B", id, self.blocks[block], image:carrier(def.rep)))
+        self.values[def] = id
+        self.incoming[def] = {}
+      end
+    end
+    body.terminator:each_edge(visit)
+    i = i + 1
+  end
+  return true
+end
+
+local function Flow:edge(predecessor: integer, edge: tir.Edge): integer
+  const params = edge.target:body().parameters
+  for i = 1, #params do
+    const inputs = self.incoming[params[i]]
+    inputs[#inputs + 1] = Incoming(predecessor, edge.arguments[i])
+  end
+  return self.blocks[edge.target]
+end
+
+local function Flow:attach(block: tir.Block)
+  const params = block:body().parameters
+  for i = 1, #params do
+    const phi = params[i]
+    const inputs = self.incoming[phi]
+    const row = strings.writer()
+    defer row:close()
+    row:write(strings.pack("<I4I4", self.values[phi], #inputs))
+    for j = 1, #inputs do
+      const edge = inputs[j]
+      row:write(strings.pack("<I4I4", edge.predecessor, self.values[edge.input]))
+    end
+    self.image:command(6, row:drain())
+  end
+end
+
+local function Flow:operation(inst: tir.Inst): integer
+  const image, values = self.image, self.values
+  case inst.op
+  when constant(value) then
+    case value
+    when nil_value() then return image:int(0)
+    when boolean(b) then return image:int(flag(b))
+    when integer(n) then return image:constant(i64, strings.pack("<i8", n))
+    when float(n) then return image:constant(f64, strings.pack("<d", n))
+    end
+  when add_wrap(a, b) then return image:binary(add, values[a], values[b])
+  when sub_wrap(a, b) then return image:binary(sub, values[a], values[b])
+  when less_signed(a, b) then return image:binary(slt, values[a], values[b])
+  when convert(input, plan) then
+    case plan
+    when identity() then
+      if image:carrier(input.rep) == i1 and image:carrier(inst.outputs[1].rep) == i32 then
+        return image:cast(zext, values[input], i32)
+      end
+      return values[input]
+    when int_to_float() then return image:cast(sitofp, values[input], f64)
+    end
+  end
+  raise located(inst.span, "unsupported physical instruction")
+end
+
+local function Flow:exit(block: tir.Block, term: tir.Term)
+  const image, current = self.image, self.blocks[block]
+  case term
+  when jump(edge) then image:jump(self:edge(current, edge))
+  when branch(test, yes, no) then
+    local predicate = self.values[test]
+    if image:carrier(test.rep) == i32 then predicate = image:binary(ne, predicate, image:int(0)) end
+    if yes.target == no.target and #yes.arguments > 0 then
+      -- LLVM indexes PHIs by predecessor, not by edge. Give the second
+      -- transfer its own identity even when both successors are the same.
+      const split = image:block(self.fn)
+      image:branch(predicate, self:edge(current, yes), split)
+      image:position(split)
+      image:jump(self:edge(split, no))
+    else image:branch(predicate, self:edge(current, yes), self:edge(current, no)) end
+  when ret(results) then
+    if #results == 0 then image:ret() else image:ret(self.values[results[1]]) end
+  when unreachable() then image:command(25, "")
+  else raise located(block.span, "unsupported physical terminator")
+  end
+end
+
+local function Image:body(ir: tir.Func, fn: Function, display: string, cancel: diagnostic.Cancel): boolean
+  const scope = self:subprogram(fn, ir.entry.span, display)
+  const flow = Flow(self, fn, {}, {}, {}, {})
+  if not flow:declare(ir.entry, cancel) then return false end
+  for i = 1, #flow.order do
+    if cancel:cancelled() then return false end
+    const block = flow.order[i]
+    const body = block:body()
+    const block_scope = self:lexical(scope, block.span)
+    self:position(flow.blocks[block])
+    self:location(block_scope, block.span)
+    for j = 1, #body.instructions do
+      const inst = body.instructions[j]
+      self:location(block_scope, inst.span)
+      const result = flow:operation(inst)
+      flow.values[inst.outputs[1]] = result
+    end
+    flow:exit(block, body.terminator)
+  end
+  for i = 2, #flow.order do flow:attach(flow.order[i]) end
+  return true
+end

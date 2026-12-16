@@ -1,0 +1,105 @@
+-- The runtime binary searches this image-local table with strcmp. Its order
+-- is independent of dependency traversal and preload installation order.
+local function before(left: string, right: string): boolean
+  const common = #left < #right and #left or #right
+  for i = 1, common do
+    const a, b = strings.byte(left, i), (strings.byte(right, i))
+    if a ~= b then return a < b end
+  end
+  return #left < #right
+end
+
+local function catalog_order(modules: const {backend.Module}): const {integer}
+  const order: {integer} = {}
+  for i = 1, #modules do order[i] = i end
+  const sift = function(root: integer, limit: integer)
+    while root * 2 <= limit do
+      local child = root * 2
+      if child < limit and before(modules[order[child]].name, modules[order[child + 1]].name) then
+        child = child + 1
+      end
+      if not before(modules[order[root]].name, modules[order[child]].name) then return end
+      order[root], order[child] = order[child], order[root]
+      root = child
+    end
+  end
+  for i = #order // 2, 1, -1 do sift(i, #order) end
+  for i = #order, 2, -1 do
+    order[1], order[i] = order[i], order[1]
+    sift(1, i - 1)
+  end
+  return order as const {integer}
+end
+
+local function Image:install(entry: string, modules: const {backend.Module}): Function
+  const install = self:declare("titan_image_install", internal, void, {ptr}, uwtable)
+  const rows: {integer} = {}
+  const seen: {string: boolean} = {}
+  local selected = false
+  self:start(install)
+  const state = self:parameter(install, 0)
+  for i = 1, #modules do
+    const item = modules[i]
+    const name = self:c_string(item.name)
+    const stem = mangle(item.name)
+    if seen[stem] then raise Failure("LLVMModule", "conflicting linked module: " .. item.name) end
+    seen[stem] = true
+    local resolver, path_id = self:none(), self:none()
+    const provider? = item.provider
+    if provider then
+      case self.spec.source_label
+      when browser() then raise Failure("LLVMModule", "browser programs cannot load a dynamic provider: " .. item.name)
+      end
+      path_id = self:c_string(provider)
+    else
+      resolver = self:address(self:declare(stem .. "_symbols", imported, ptr, {ptr}))
+      const opener = self:address(self:declare("luaopen_" .. stem, imported, i32, {ptr}))
+      self:external("titan_module_preload", void, {ptr, ptr, self.size_type, ptr, ptr},
+                    {state, name, self:size(#item.name), opener, resolver})
+    end
+    if item.name == entry then selected = true end
+    rows[i] = self:structure({name, resolver, path_id})
+  end
+  if not selected then raise Failure("LLVMModule", "program entry is not in the linked catalog") end
+  const order = catalog_order(modules)
+  const sorted: {integer} = {}
+  for i = 1, #order do sorted[i] = rows[order[i]] end
+  const catalog = self:array(sorted as const {integer}, "titan_linked_entries")
+  self:external("titan_entry_catalog", void, {ptr, ptr, self.size_type}, {state, catalog, self:size(#rows)})
+  self:ret()
+  return install
+end
+
+local function hex(key: string): string
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #key do out:write(strings.format("%02x", (strings.byte(key, i)))) end
+  return out:drain()
+end
+
+local function Image:launcher(entry: string, modules: const {backend.Module}, image_key: string?)
+  const name = self:c_string(entry)
+  const install = self:address(self:install(entry, modules))
+  case self.spec.source_label
+  when browser() then
+    if not image_key or #image_key ~= 32 then raise Failure("LLVMTrace", "browser link requires a SHA-256 image key") end
+    const identity = self:declare("titan_browser_trace_identity", public, ptr, {})
+    self:start(identity)
+    self:ret(self:c_string(hex(image_key)))
+    const init = self:declare("titan_browser_initialize", public, i32, {i64})
+    self:start(init)
+    self:ret(self:external("titan_entry_initialize", i32, {i64, ptr, ptr}, {self:parameter(init, 0), name, install}))
+    const run = self:declare("titan_browser_entry", public, i32, {i64, i32, ptr, ptr})
+    self:start(run)
+    self:ret(self:external("titan_entry_run", i32, run.params,
+                           {self:parameter(run, 0), self:parameter(run, 1), self:parameter(run, 2), self:parameter(run, 3)}))
+    const close = self:declare("titan_browser_close", public, i32, {i64})
+    self:start(close)
+    self:ret(self:external("titan_entry_close", i32, close.params, {self:parameter(close, 0)}))
+  else
+    const main = self:declare("main", public, i32, {i32, ptr}, uwtable)
+    self:start(main)
+    self:ret(self:external("titan_entry_main", i32, {i32, ptr, ptr, ptr},
+                           {self:parameter(main, 0), self:parameter(main, 1), name, install}))
+  end
+end

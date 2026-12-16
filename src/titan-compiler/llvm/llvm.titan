@@ -1,0 +1,134 @@
+--- LLVM-backed emission takes only physical verifier proofs. No LLVM object
+-- is shared by jobs or exposed to a Titan caller, even on a native host.
+local path = import "path"
+local strings = import "string"
+local abi = import "titan-compiler.abi"
+local backend = import "titan-compiler.backend"
+local bridge = import "titan-compiler.bridge"
+local cmodel = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local source = import "titan-compiler.source"
+local targets = import "titan-compiler.target"
+local tir = import "titan-compiler.tir"
+local types = import "titan-compiler.types"
+local verifier = import "titan-compiler.verifier"
+
+record Job
+  const request_id: integer
+  const pack_key: string
+  const target: targets.TargetSpec
+  const payload: string
+  const environment: cmodel.Environment?
+  const adapters: const {cmodel.Adapter}
+  const emit_ir: boolean
+end
+
+interface Host
+  function emit(job: Job, cancel: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  function close()
+end
+
+local record Emitter
+  const pack: targets.TargetPack
+  const host: Host
+  const emit_ir: boolean
+  serial: integer
+  closed: boolean
+end
+
+local record Failure
+  const label: string
+  const message: string
+end
+
+local function issue(label: string, message: string): diagnostic.Issue
+  const reason = diagnostic.Reason.external(nil, label, message)
+  return diagnostic.Issue(diagnostic.Stage.emit(), diagnostic.Severity.error(), reason)
+end
+
+local function located(span: source.Span, message: string): diagnostic.Diagnostic
+  return diagnostic.Diagnostic(span, "LLVMEmission", message)
+end
+
+local function production(spec: targets.TargetSpec): boolean
+  case spec.profile when production() then return true when validation() then return false end
+end
+
+local function matches(source_spec: targets.TargetSpec, pack: targets.TargetPack): boolean
+  const spec = pack.spec
+  if source_spec.abi_revision ~= 3 or #source_spec.abi_key ~= 32 or #pack.build_key ~= 32 then return false end
+  if source_spec == spec then return true end
+  if source_spec.abi_key ~= spec.abi_key or source_spec.triple ~= spec.triple or
+     source_spec.cpu ~= spec.cpu or source_spec.data_layout ~= spec.data_layout or
+     source_spec.pointer_bits ~= spec.pointer_bits or source_spec.long_bits ~= spec.long_bits or
+     production(source_spec) ~= production(spec) or #source_spec.features ~= #spec.features then return false end
+  for i = 1, #spec.features do if source_spec.features[i] ~= spec.features[i] then return false end end
+  return true
+end
+
+function open(pack: targets.TargetPack, host: Host, emit_ir: boolean): backend.Backend
+  return Emitter(pack, host, emit_ir, 0, false)
+end
+
+function Emitter:close()
+  if self.closed then return end
+  self.closed = true
+  self.host:close()
+end
+
+local function Emitter:submit(image: Image, environment: cmodel.Environment?, adapters: const {cmodel.Adapter},
+                            cancel: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  self.serial = (self.serial + 1) & 0xffffffff
+  const job = Job(self.serial, self.pack.build_key, self.pack.spec, image:finish(), environment, adapters, self.emit_ir)
+  const result = self.host:emit(job, cancel)
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  return result
+end
+
+function Emitter:emit(module: verifier.VerifiedModule, cancel: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  if self.closed then return diagnostic.Result.failed({issue("LLVMClosed", "emitter is closed")}) end
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  const ir = module.ir
+  if not matches(ir.target, self.pack) then
+    return diagnostic.Result.failed({issue("LLVMTarget", "verified target differs from the selected pack")})
+  end
+  const image = Image(ir.name, self.pack.spec)
+  defer image.out:close()
+  case metadata.encode_public(ir.declared, self.pack.spec)
+  when ok(envelope) then
+    if cancel:cancelled() then return diagnostic.Result.cancelled() end
+    if not image:provider(ir, envelope, cancel) then return diagnostic.Result.cancelled() end
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+  return self:submit(image, ir.environment, ir.adapters, cancel)
+catch
+  if error is diagnostic.Diagnostic then
+    const problem: diagnostic.Diagnostic = error
+    const reason = diagnostic.Reason.located(problem)
+    return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.emit(), diagnostic.Severity.error(), reason)})
+  end
+  if not (error is Failure) then raise end
+  const problem: Failure = error
+  return diagnostic.Result.failed({issue(problem.label, problem.message)})
+end
+
+function Emitter:launcher(entry: string, modules: const {backend.Module}, cancel: diagnostic.Cancel,
+                          image_key: string?): diagnostic.Result<|backend.ObjectFile|>
+  if self.closed then return diagnostic.Result.failed({issue("LLVMClosed", "emitter is closed")}) end
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  const image = Image("titan.launcher", self.pack.spec)
+  defer image.out:close()
+  image:launcher(entry, modules, image_key)
+  case self:submit(image, nil, {}, cancel)
+  when ok(files) then return diagnostic.Result.ok(files.primary)
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+catch
+  if not (error is Failure) then raise end
+  const problem: Failure = error
+  return diagnostic.Result.failed({issue(problem.label, problem.message)})
+end
