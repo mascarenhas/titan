@@ -48,6 +48,10 @@ local function check(pack: target.TargetPack, label: string)
     raise "pack assets did not relocate"
   end
   os.stdout:write(spec.abi_key .. pack.build_key .. pack.runtime[1].digest)
+  for i = 1, #pack.providers do
+    const provider = pack.providers[i]
+    os.stdout:write(provider.path .. provider.digest)
+  end
 end
 
 function main(args: {string}): integer

@@ -2,11 +2,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { copyFileSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { buildLayoutProbe } from './llvm_worker.mjs';
-import { createTargetPack } from './target_pack.mjs';
+import { createTargetPack, sealProviders } from './target_pack.mjs';
 
 assert(process.argv[2], 'pass an isolated output directory');
 const root = resolve(process.argv[2]);
@@ -70,5 +70,22 @@ for (const label of ['linux', 'browser']) {
   escape.write('../', index);
   hash(Buffer.concat([abiKey, escape.subarray(settings)])).copy(escape, 36);
   assert.match((await check('reject', escape)).toString(), /pack-relative/);
+
+  const names = ['library.a', 'compiler.a'];
+  copyFileSync(join(dir, 'lib/liblua.a'), join(dir, names[0]));
+  copyFileSync(join(dir, 'lib/titan-runtime.a'), join(dir, names[1]));
+  for (const invalid of [[], ['../library.a'], [names[0], names[0]], ['missing.a'], ['target.tpk']]) {
+    assert.throws(() => sealProviders(dir, invalid));
+    assert.deepEqual(readFileSync(path), manifest);
+  }
+  const sealed = sealProviders(dir, names);
+  assert.deepEqual(sealed.abiKey, abiKey);
+  assert(!sealed.buildKey.equals(buildKey));
+  const installed = readFileSync(path);
+  const providerBytes = names.map(name => Buffer.concat([Buffer.from(name), hash(readFileSync(join(dir, name)))]));
+  assert.deepEqual(await check(label, installed), Buffer.concat([abiKey, sealed.buildKey,
+    hash(readFileSync(join(dir, 'lib/titan-runtime.a'))), ...providerBytes]));
+  assert.throws(() => sealProviders(dir, names), /already has providers/);
+  assert.deepEqual(readFileSync(path), installed);
 }
 console.log('Rejected version, damaged keys, partial/trailing data and a rehashed path escape on both hosts');
