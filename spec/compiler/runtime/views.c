@@ -185,6 +185,8 @@ static void verify_imports(lua_State *L) {
   lua_close(alternate);
   Udata *state = titan_runtime_import(L, &edge, bound);
   CHECK(lua_gettop(L) == 0 && bound[1]->slot == 3 && bound[2]->slot == 4);
+  CHECK(titan_module_preload_symbols(L, MODULE, sizeof(MODULE) - 1,
+        luaopen_fixture_views) == fixture_views_symbols);
   CHECK(ivalue(&state->uv[bound[1]->slot].uv) == 35);
   CHECK(titan_cast_func(Increment, bound[2]->native)(L, state, NULL, 7) == 42);
   CHECK(titan_cast_func(Raw, raw_cell)(21) == 42);
@@ -445,6 +447,29 @@ static void file_provider(const char *directory) {
   file.requirement_count--;
   Udata *module = titan_runtime_import(L, &file, bound);
   CHECK(titan_cast_func(Increment, bound[1]->native)(L, module, NULL, 7) == 42);
+  /* Dynamically loaded providers must register their own native preload so
+  ** independent Lua states can inherit them without launcher preloads. */
+  const TitanModuleData *data = (const TitanModuleData *)getudatamem(module);
+  CHECK(lua_getfield(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE) == LUA_TTABLE);
+  CHECK(lua_getfield(L, -1, MODULE) == LUA_TFUNCTION);
+  lua_CFunction dso_opener = lua_tocfunction(L, -1);
+  CHECK(dso_opener != NULL && dso_opener != luaopen_fixture_views);
+  TitanModuleSymbols dso_symbols =
+      titan_module_preload_symbols(L, MODULE, sizeof(MODULE) - 1, dso_opener);
+  CHECK(dso_symbols != NULL && dso_symbols == data->symbols &&
+        dso_symbols != fixture_views_symbols);
+  lua_pop(L, 2);
+  lua_State *child = luaL_newstate();
+  CHECK(child != NULL);
+  titan_module_preload(child, MODULE, sizeof(MODULE) - 1, dso_opener, dso_symbols);
+  lua_pushcfunction(child, dso_opener);
+  lua_pushliteral(child, MODULE);
+  lua_pushliteral(child, ":preload:");
+  CHECK(lua_pcall(child, 2, 1, 0) == LUA_OK);
+  CHECK(lua_getfield(child, -1, "increment") == LUA_TFUNCTION);
+  lua_pushinteger(child, 7);
+  CHECK(lua_pcall(child, 1, 1, 0) == LUA_OK && lua_tointeger(child, -1) == 42);
+  lua_close(child);
   lua_close(L);
 }
 #endif

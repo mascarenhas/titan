@@ -219,6 +219,7 @@ void *fixture_views_symbols(const char *symbol) {
   if (!strcmp(symbol, "fixture_views_abi")) return titan_cast_func(void *, fixture_views_abi);
   if (!strcmp(symbol, "fixture_views_abi_value")) return titan_cast_func(void *, fixture_views_abi_value);
   if (!strcmp(symbol, "fixture_views_init")) return titan_cast_func(void *, fixture_views_init);
+  if (!strcmp(symbol, "luaopen_fixture_views")) return titan_cast_func(void *, luaopen_fixture_views);
   if (!strcmp(symbol, "fixture_views_increment")) return titan_cast_func(void *, increment);
   if (!strcmp(symbol, "fixture_views_raw")) return titan_cast_func(void *, raw);
   return NULL;

@@ -2471,6 +2471,37 @@ static void titan_index_codecs(lua_State *L, Udata *module, Udata *guard) {
     lua_pop(L, 1);
 }
 
+/* Resolve a module's canonical luaopen_* entry from its symbol resolver so
+** dynamically loaded providers publish native preload descriptors on init,
+** matching statically linked launchers for independent Lua states. */
+static lua_CFunction titan_runtime_opener(lua_State *L, const char *name,
+                                          size_t length,
+                                          TitanModuleSymbols resolver) {
+    char fixed[256];
+    if (length <= sizeof(fixed) - sizeof("luaopen_")) {
+        memcpy(fixed, "luaopen_", sizeof("luaopen_") - 1);
+        for (size_t i = 0; i < length; ++i) {
+            char c = name[i];
+            fixed[sizeof("luaopen_") - 1 + i] = (c == '.' || c == '-') ? '_' : c;
+        }
+        fixed[sizeof("luaopen_") - 1 + length] = '\0';
+        return titan_cast_func(lua_CFunction, resolver(fixed));
+    }
+    luaL_checkstack(L, 2, "resolving a Titan module opener");
+    luaL_Buffer buf;
+    luaL_buffinit(L, &buf);
+    luaL_addlstring(&buf, "luaopen_", sizeof("luaopen_") - 1);
+    for (size_t i = 0; i < length; ++i) {
+        char c = name[i];
+        luaL_addchar(&buf, (c == '.' || c == '-') ? '_' : c);
+    }
+    luaL_pushresult(&buf);
+    const char *symbol = lua_tostring(L, -1);
+    lua_CFunction opener = titan_cast_func(lua_CFunction, resolver(symbol));
+    lua_pop(L, 1);
+    return opener;
+}
+
 Udata *titan_runtime_publish(lua_State *L, const TitanRuntimeModule *view,
                              Udata *module) {
     lua_assert(ttisfulluserdata(s2v(L->top.p - 1)) &&
@@ -2496,6 +2527,14 @@ Udata *titan_runtime_publish(lua_State *L, const TitanRuntimeModule *view,
         lua_insert(L, -2);
         lua_rawset(L, LUA_REGISTRYINDEX);
         titan_activation_end(L, guard);
+        const TitanModuleData *data = (const TitanModuleData *)getudatamem(module);
+        if (data->symbols != NULL) {
+            size_t name_len = strlen(view->name);
+            lua_CFunction opener =
+                titan_runtime_opener(L, view->name, name_len, data->symbols);
+            if (opener != NULL)
+                titan_module_preload(L, view->name, name_len, opener, data->symbols);
+        }
         return module;
     }
     if (kind != LUA_TUSERDATA)
