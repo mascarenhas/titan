@@ -381,6 +381,9 @@ static void lua_client(lua_State *L, const char *loader) {
 
 #ifndef __wasm__
 #include "lualib.h"
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 extern int luaopen_titan(lua_State *);
 
 static int package_client(lua_State *L) {
@@ -472,6 +475,139 @@ static void file_provider(const char *directory) {
   lua_close(child);
   lua_close(L);
 }
+
+#if !defined(_WIN32)
+static void *must_dlsym(void *handle, const char *name) {
+  void *sym = dlsym(handle, name);
+  CHECK(sym != NULL);
+  return sym;
+}
+
+static void same_image_provider(const char *directory) {
+  char pathbuf[4096];
+  void *(*own_syms_fn)(void);
+  lua_CFunction comb_ord, comb_src, comb_long, ext_ord, sib_ord, ext_opener;
+  void *comb_h, *ext_h, *sib_h, *fix_h, *comb_syms, *fix_syms;
+
+  CHECK(snprintf(pathbuf, sizeof(pathbuf), "%s/combined.so", directory) < (int)sizeof(pathbuf));
+  comb_h = dlopen(pathbuf, RTLD_NOW | RTLD_LOCAL);
+  CHECK(comb_h != NULL);
+  comb_ord = titan_cast_func(lua_CFunction, must_dlsym(comb_h, "same_image_ordinary"));
+  comb_src = titan_cast_func(lua_CFunction, must_dlsym(comb_h, "same_image_source"));
+  comb_long = titan_cast_func(lua_CFunction, must_dlsym(comb_h, "same_image_long_name"));
+  own_syms_fn = titan_cast_func(void *(*)(void), must_dlsym(comb_h, "same_image_own_symbols"));
+  comb_syms = own_syms_fn();
+  CHECK(comb_syms != NULL);
+
+  /* 1. Co-linked ordinary import works WITHOUT TITAN_SEARCHER_KEY and ignores fake disk fixture/views.so */
+  {
+    lua_State *L = luaL_newstate();
+    CHECK(snprintf(pathbuf, sizeof(pathbuf), "%s/fake-path", directory) < (int)sizeof(pathbuf));
+    lua_pushstring(L, pathbuf);
+    lua_setfield(L, LUA_REGISTRYINDEX, TITAN_PATH_KEY);
+    lua_pushcfunction(L, comb_ord);
+    CHECK(lua_pcall(L, 0, 2, 0) == LUA_OK);
+    CHECK(lua_tointeger(L, -2) == 42 && lua_touserdata(L, -1) == comb_syms);
+    lua_pop(L, 2);
+    CHECK(lua_gettop(L) == 0);
+    /* Closed launcher catalog blocks same-image lookup. */
+    lua_State *C = luaL_newstate();
+    static const TitanLinkedModules empty = {linked, linked};
+    lua_pushconstlightuserdata(C, &empty);
+    lua_setfield(C, LUA_REGISTRYINDEX, TITAN_LINKED_MODULES_KEY);
+    lua_pushcfunction(C, comb_ord);
+    CHECK(lua_pcall(C, 0, 2, 0) == LUA_ERRRUN);
+    CHECK(strstr(lua_tostring(C, -1), "not supplied by the application") != NULL);
+    lua_close(C);
+    /* Long >256B abi_symbol exercises luaL_Buffer path and keeps Lua stack balanced. */
+    lua_pushcfunction(L, comb_long);
+    CHECK(lua_pcall(L, 0, 0, 0) == LUA_ERRRUN);
+    CHECK(strstr(lua_tostring(L, -1), "not supplied by the application") != NULL);
+    lua_pop(L, 1);
+    CHECK(lua_gettop(L) == 0);
+    lua_close(L);
+  }
+
+  /* 2. Co-linked titan_source_import succeeds cleanly without disk provider or searcher (L2263/L2312). */
+  {
+    lua_State *L = luaL_newstate();
+    lua_pushcfunction(L, comb_src);
+    CHECK(lua_pcall(L, 0, 2, 0) == LUA_OK);
+    CHECK(lua_tointeger(L, -2) == 42 && lua_touserdata(L, -1) == comb_syms);
+    lua_pop(L, 2);
+    CHECK(lua_gettop(L) == 0);
+    lua_close(L);
+  }
+
+  /* Open fixture.so with RTLD_GLOBAL to test canonical-first, preload, cross-provider refusal, and sibling rejection. */
+  CHECK(snprintf(pathbuf, sizeof(pathbuf), "%s/fixture.so", directory) < (int)sizeof(pathbuf));
+  fix_h = dlopen(pathbuf, RTLD_NOW | RTLD_GLOBAL);
+  CHECK(fix_h != NULL);
+  ext_opener = titan_cast_func(lua_CFunction, must_dlsym(fix_h, "luaopen_fixture_views"));
+  fix_syms = must_dlsym(fix_h, "fixture_views_symbols");
+  CHECK(fix_syms != comb_syms);
+
+  /* 3. ABI 3 ordinary imports bind canonical-first safely; source_import still refuses foreign canonical provider. */
+  {
+    lua_State *L = luaL_newstate();
+    lua_pushcfunction(L, ext_opener);
+    lua_pushliteral(L, MODULE);
+    lua_pushliteral(L, ":preload:");
+    CHECK(lua_pcall(L, 2, 1, 0) == LUA_OK);
+    lua_pop(L, 1);
+    lua_pushcfunction(L, comb_ord);
+    CHECK(lua_pcall(L, 0, 2, 0) == LUA_OK);
+    CHECK(lua_tointeger(L, -2) == 42 && lua_touserdata(L, -1) == fix_syms);
+    lua_pop(L, 2);
+    lua_pushcfunction(L, comb_src);
+    CHECK(lua_pcall(L, 0, 2, 0) == LUA_ERRRUN);
+    CHECK(strstr(lua_tostring(L, -1), WRONG_SOURCE) != NULL);
+    lua_close(L);
+  }
+
+  /* 4. Preload beats co-linked same-image lookup. */
+  {
+    lua_State *L = luaL_newstate();
+    titan_module_preload(L, MODULE, sizeof(MODULE) - 1, ext_opener,
+        titan_cast_func(TitanModuleSymbols, fix_syms));
+    lua_pushcfunction(L, comb_ord);
+    CHECK(lua_pcall(L, 0, 2, 0) == LUA_OK);
+    CHECK(lua_tointeger(L, -2) == 42 && lua_touserdata(L, -1) == fix_syms);
+    lua_close(L);
+  }
+
+  /* 5. RTLD_GLOBAL sibling DSO (external_only.so) MUST NOT satisfy same-image lookup. */
+  CHECK(snprintf(pathbuf, sizeof(pathbuf), "%s/external_only.so", directory) < (int)sizeof(pathbuf));
+  ext_h = dlopen(pathbuf, RTLD_NOW | RTLD_LOCAL);
+  CHECK(ext_h != NULL);
+  ext_ord = titan_cast_func(lua_CFunction, must_dlsym(ext_h, "same_image_ordinary"));
+  {
+    lua_State *L = luaL_newstate();
+    lua_pushcfunction(L, ext_ord);
+    CHECK(lua_pcall(L, 0, 2, 0) == LUA_ERRRUN);
+    CHECK(strstr(lua_tostring(L, -1), "not supplied by the application") != NULL);
+    lua_close(L);
+  }
+
+  /* 6. DT_NEEDED sibling DSO (linked_sibling.so -> fixture.so) MUST be rejected by dli_fbase check. */
+  CHECK(snprintf(pathbuf, sizeof(pathbuf), "%s/linked_sibling.so", directory) < (int)sizeof(pathbuf));
+  sib_h = dlopen(pathbuf, RTLD_NOW | RTLD_LOCAL);
+  CHECK(sib_h != NULL);
+  sib_ord = titan_cast_func(lua_CFunction, must_dlsym(sib_h, "same_image_ordinary"));
+  {
+    lua_State *L = luaL_newstate();
+    lua_pushcfunction(L, sib_ord);
+    CHECK(lua_pcall(L, 0, 2, 0) == LUA_ERRRUN);
+    CHECK(strstr(lua_tostring(L, -1), "not supplied by the application") != NULL);
+    lua_close(L);
+  }
+
+  dlclose(sib_h);
+  dlclose(ext_h);
+  dlclose(fix_h);
+  dlclose(comb_h);
+}
+#endif
 #endif
 
 static int run(void) {
@@ -506,6 +642,10 @@ int main(int argc, char **argv) {
   run();
   file_provider(argv[1]);
   package_provider(argv[1]);
+#if !defined(_WIN32)
+  same_image_provider(argv[1]);
+  puts("ABI 3: same-image DSO ordinary, source_import, canonical, and sibling isolation passed");
+#endif
   puts("ABI 3: nested Lua provider imports, closed catalog and explicit paths passed");
   puts("ABI 3: distinct DSO owner cannot redirect an image-local raw binding");
   return 0;

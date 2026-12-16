@@ -830,7 +830,7 @@ Udata *titan_source_import(lua_State *L, const TitanRuntimeImport *edge,
                            const TitanRuntimeModule *owner, const TitanRuntimeMember **bindings) {
     TitanRuntimeImport direct = *edge;
     direct.direct = owner;
-    return titan_runtime_import(L, &direct, bindings);
+    return titan_runtime_import_at(L, &direct, (const void *)edge, bindings);
 }
 
 const TitanRuntimeMember *titan_source_member(lua_State *L, Udata *owner, const char *symbol,

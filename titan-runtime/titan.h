@@ -740,7 +740,8 @@ typedef struct TitanLinkedModules {
 ** launcher's private linked-module set, in that order, before opening a
 ** fallback image. A NULL file permits only the initialized canonical lookup;
 ** an empty file disables the caller's fallback. Without a launcher catalog,
-** native ABI 3 imports with an empty file may use the installed Titan package
+** native ABI 3 imports with an empty file check the caller's own dynamic image
+** for a co-linked provider before falling back to the installed Titan package
 ** searcher. All successful lookups and checks preserve the Lua stack. */
 TITAN_RUNTIME_FUNC TitanModuleProvider titan_module_provider(lua_State *L,
     const char *module, const char *file);
@@ -1194,8 +1195,16 @@ TITAN_RUNTIME_FUNC Udata *titan_runtime_begin(lua_State *L,
     size_t payload_size, int nuv, int *fresh);
 TITAN_RUNTIME_FUNC Udata *titan_runtime_publish(lua_State *L,
     const TitanRuntimeModule *view, Udata *module);
+/* Internal ABI 3 provider lookup carrying the caller's static import address
+** for same-DSO co-linked module resolution when no launcher catalog is active. */
+TITAN_RUNTIME_FUNC TitanModuleProvider titan_module_provider_at(lua_State *L,
+    const char *module, const char *file, const char *abi_symbol,
+    const void *caller_addr);
 /* The caller owns one per-state binding per requirement. No binding is
 ** written until election, initialization and all checks have succeeded. */
+TITAN_RUNTIME_FUNC Udata *titan_runtime_import_at(lua_State *L,
+    const TitanRuntimeImport *edge, const void *caller_addr,
+    const TitanRuntimeMember **bindings);
 TITAN_RUNTIME_FUNC Udata *titan_runtime_import(lua_State *L,
     const TitanRuntimeImport *edge, const TitanRuntimeMember **bindings);
 /* The caller roots table and a boxed key. The same slot holds the raw or

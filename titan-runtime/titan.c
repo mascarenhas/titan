@@ -2624,9 +2624,11 @@ static const TitanRuntimeModule *titan_runtime_check(lua_State *L,
 
 /* The resolver is elected afresh for every edge, including after init: an
 ** earlier dependency can install another canonical instance in this state. */
-Udata *titan_runtime_import(lua_State *L, const TitanRuntimeImport *edge,
-                            const TitanRuntimeMember **bindings) {
-    TitanModuleProvider provider = titan_module_provider(L, edge->name, edge->file);
+Udata *titan_runtime_import_at(lua_State *L, const TitanRuntimeImport *edge,
+                               const void *caller_addr,
+                               const TitanRuntimeMember **bindings) {
+    TitanModuleProvider provider = titan_module_provider_at(
+        L, edge->name, edge->file, edge->abi_symbol, caller_addr);
     const TitanRuntimeModule *module = titan_runtime_check(L, provider, edge);
     Udata *result = module->init(L);
     if (!titan_path_push_canonical_module(L, edge->name, strlen(edge->name)))
@@ -2668,6 +2670,11 @@ Udata *titan_runtime_import(lua_State *L, const TitanRuntimeImport *edge,
         bindings[i] = titan_runtime_find(module, &edge->requirements[i]);
     lua_pop(L, 1);
     return state;
+}
+
+Udata *titan_runtime_import(lua_State *L, const TitanRuntimeImport *edge,
+                            const TitanRuntimeMember **bindings) {
+    return titan_runtime_import_at(L, edge, (const void *)edge, bindings);
 }
 
 void titan_map_lookup(lua_State *L, Table *table, ptrdiff_t key_slot) {

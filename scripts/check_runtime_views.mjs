@@ -2,7 +2,7 @@
 // From the checkout root: node scripts/check_runtime_views.mjs <output-dir>
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {mkdirSync, readFileSync} from 'node:fs';
+import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {join, resolve} from 'node:path';
 import {reactorToolchain, runReactor} from './runtime_reactor.mjs';
 
@@ -28,7 +28,7 @@ for (const target of ['native', 'browser']) {
     run(wasm ? reactor.cc : CC, [...flags, ...common, '-c', source, '-o', object]);
     return object;
   };
-  const runtime = ['titan', 'titan_path'].map(name => compile(name, `titan-runtime/${name}.c`));
+  const runtime = ['titan', 'titan_path', 'abi3_values'].map(name => compile(name, `titan-runtime/${name}.c`));
   const provider = compile('provider', 'spec/compiler/runtime/views_provider.c');
   const client = compile('client', 'spec/compiler/runtime/views.c');
   const archive = join(directory, 'fixture.a');
@@ -45,6 +45,19 @@ for (const target of ['native', 'browser']) {
     const dso = join(directory, 'fixture.so');
     run(CC, ['-shared', '-Wl,-Bsymbolic-functions', provider, ...libs, '-o', dso]);
     checkMarker(dso, true);
+    const sameCombinedObj = join(directory, 'same_combined.o');
+    run(CC, [...flags, ...common, '-DWITH_CO_LINKED_PROVIDER', '-c',
+      'spec/compiler/runtime/views_same_image.c', '-o', sameCombinedObj]);
+    const sameExternalObj = compile('same_external', 'spec/compiler/runtime/views_same_image.c');
+    run(CC, ['-shared', '-Wl,-Bsymbolic-functions', sameCombinedObj, provider, ...libs,
+      '-o', join(directory, 'combined.so')]);
+    run(CC, ['-shared', '-Wl,-Bsymbolic-functions', sameExternalObj, ...libs,
+      '-o', join(directory, 'external_only.so')]);
+    run(CC, ['-shared', '-Wl,-Bsymbolic-functions', sameExternalObj, dso, '-Wl,-rpath,$ORIGIN',
+      ...libs, '-o', join(directory, 'linked_sibling.so')]);
+    const fakeDir = join(directory, 'fake-path', 'fixture');
+    mkdirSync(fakeDir, {recursive: true});
+    writeFileSync(join(fakeDir, 'views.so'), 'not-a-valid-elf-dso');
     const support = compile('support', 'titan-runtime/ltitanlib.c');
     run(CC, [client, support, archive, ...libs, '-o', program]);
     run(program, [directory]);
