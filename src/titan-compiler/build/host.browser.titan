@@ -20,12 +20,12 @@ local function acquire(domains: {string}, cancel: diagnostic.Cancel): function()
   checkpoint(cancel)
   const out = strings.writer()
   defer out:close()
-  out:write(strings.pack("<c4BI4", "TLK\1", 0, #domains))
+  out:write(strings.pack("<c4BI4", "TLK\2", 0, #domains))
   for i = 1, #domains do out:write(strings.pack("<s4", fs.realpath(domains[i]))) end
   const lease = request(out:drain())
   if #lease ~= 8 then fail("LinkProtocol", "invalid output lease") end
   return function()
-    if request(strings.pack("<c4Bc8", "TLK\1", 5, lease)) ~= "" then fail("LinkProtocol", "invalid release reply") end
+    if request(strings.pack("<c4Bc8", "TLK\2", 5, lease)) ~= "" then fail("LinkProtocol", "invalid release reply") end
   end
 end
 
@@ -41,7 +41,7 @@ end
 local function Transaction:execute(command: Command, inputs: const {string}, output: string, cancel: diagnostic.Cancel)
   const out = strings.writer()
   defer out:close()
-  out:write(strings.pack("<c4Bc32I4", "TLK\1", code(command), self.host.pack.build_key, #inputs))
+  out:write(strings.pack("<c4Bc32I4", "TLK\2", code(command), self.host.pack.build_key, #inputs))
   local remaining = file_limit
   const files = resolver.filesystem()
   for i = 1, #inputs do
@@ -50,6 +50,18 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     remaining = remaining - #bytes
     out:write(strings.pack("<s4I4", path.basename(inputs[i]), #bytes))
     out:write(bytes)
+  end
+  local exports: const {types.LinkInput} = {}
+  case command
+  when shared(items) then exports = items
+  when program(items) then exports = items
+  end
+  out:write(strings.pack("<I4", #exports))
+  for i = 1, #exports do
+    case exports[i]
+    when library(name) then out:write(strings.pack("<Bs4", 1, name))
+    when framework(name) then out:write(strings.pack("<Bs4", 2, name))
+    end
   end
   checkpoint(cancel)
   const result = request(out:drain())

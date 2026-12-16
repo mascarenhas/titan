@@ -281,7 +281,7 @@ local function method_sites(checked: checker.CheckedModule): const {tir.MethodSi
 end
 
 function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel,
-               obligations: (const {string})?): diagnostic.Result<|tir.TirModule|>
+               obligations: (const {string})?, link: types.LinkGroup?): diagnostic.Result<|tir.TirModule|>
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
   const functions: {tir.Func} = {}
   const unit = Unit(checked.name, {}, {}, {}, 0, checked.requirements, checked:source_shapes(), checked, {})
@@ -324,9 +324,9 @@ function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel,
     environment = cmodel.Environment(checked.name, {}, {}, {}, checked.target.abi_key)
   end
   local declared = checked:declared_interface()
-  if obligations and #obligations > 0 then
+  if link or (obligations and #obligations > 0) then
     declared = types.InterfaceSnapshot(declared.name, declared.abi_key, declared.exports, declared.imports,
-                                       declared.layouts, obligations, declared.docs)
+                                       declared.layouts, obligations or declared.obligations, declared.docs, link)
   end
   return diagnostic.Result.ok(tir.TirModule(checked.name, checked.target, tir.Phase.semantic(),
       declared, checked.requirements, functions as const {tir.Func}, environment,

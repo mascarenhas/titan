@@ -82,7 +82,7 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = proc
   return bytes => {
     expect(bytes instanceof Uint8Array && bytes.length <= limit + (1 << 20), 'invalid request extent');
     const job = cursor(bytes);
-    expect(job.take(4).toString() === 'TLK\x01', 'unsupported operation header');
+    expect(job.take(4).toString() === 'TLK\x02', 'unsupported operation header');
     const op = job.take(1)[0];
     if (op === 0) {
       expect(!lease, 'output already locked');
@@ -116,6 +116,15 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = proc
         writeFileSync(file, job.field(), { flag: 'wx' });
         inputs.push(file);
       }
+      const extra = [];
+      const length = job.word();
+      expect(!length || (length <= 65535 && !browser && (op === 2 || op === 3)), 'invalid export count');
+      for (let i = 0; i < length; i++) {
+        const kind = job.take(1)[0];
+        const name = job.text();
+        expect(kind === 1 && /^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,63}$/.test(name), 'invalid exported library');
+        extra.push(`-l${name}`);
+      }
       job.end();
       const output = join(stage, 'result');
       const run = (program, args) => execFileSync(program, args, { stdio: ['ignore', 'ignore', 'inherit'] });
@@ -123,13 +132,18 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = proc
       if (op === 2) {
         expect(!browser, 'Wasm shared provider');
         run(clang, ['-target', 'x86_64-unknown-linux-gnu', '-shared', '-o', output, '-fuse-ld=lld', ...inputs,
-          '-Wl,--exclude-libs,ALL', ...pack.runtime, ...pack.libs]);
+          '-Wl,--exclude-libs,ALL', ...pack.runtime, ...pack.libs, ...extra]);
       }
       if (op === 3) {
         const target = browser ? ['-target', 'wasm32-unknown-wasip1', `--sysroot=${pack.sysroot}`, ...wasmFlags]
           : ['-target', 'x86_64-unknown-linux-gnu', '-fuse-ld=lld', '-Wl,--gc-sections'];
+        const archives = browser ? [] : inputs.filter(path => path.endsWith('.a'));
+        const payload = archives.length ? [...inputs.filter(path => !path.endsWith('.a')),
+          '-Wl,--start-group', ...archives, '-Wl,--end-group',
+          '-Wl,--start-group', pack.runtime[0], ...archives, '-Wl,--end-group', ...pack.runtime.slice(1)]
+          : [...inputs, ...pack.runtime];
         run(browser ? join(wasi, 'bin', 'clang') : clang,
-          [...target, '-o', output, ...pack.startup, ...inputs, ...pack.runtime, ...pack.libs]);
+          [...target, '-o', output, ...pack.startup, ...payload, ...pack.libs, ...extra]);
       }
       if (op === 4) {
         expect(browser && inputs.length === 1, 'invalid optimizer inputs');

@@ -1,0 +1,50 @@
+-- The executable gate exercises carrier election and Clang. Here stress the
+-- physical SCC which may exist even without a cycle in the module graph.
+local build = import "titan-compiler.build.titan"
+local types = import "titan-compiler.types"
+local test = import "test"
+local strings = import "string"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+
+local function provider(archive: string, name: string, library: string): build.Producer
+  return build.Producer(archive, name, types.LinkGroup(name, {types.LinkInput.library(library)}), {}, {}, {}, false, nil)
+end
+
+local function expect(inputs: const {types.LinkInput}, order: const {string})
+  test.assert(#inputs == #order)
+  for i = 1, #inputs do
+    case inputs[i]
+    when library(name) then test.assert(name == order[i])
+    else raise "unexpected framework in Linux provider graph" end
+  end
+end
+
+function test_cycle_keeps_archive_order_and_group_boundaries(_: test.Context)
+  const alpha = provider("z.a", "alpha", "left")
+  const beta = provider("a.a", "beta", "right")
+  const root = provider("main.a", "owner", "startup")
+  const dep = build.Producer("dependent.a", "leaf", types.LinkGroup("leaf", {
+    types.LinkInput.library("left"), types.LinkInput.library("right"), types.LinkInput.library("left"),
+  }), {}, {}, {}, false, nil)
+  build.connect(alpha, beta); build.connect(beta, alpha)
+  build.connect(root, alpha); build.connect(root, beta)
+  build.connect(beta, dep); build.connect(alpha, dep); build.connect(alpha, dep)
+  expect(build.ordered_stream({dep, alpha, root, beta}, Active()), {"startup", "right", "left", "left", "right", "left"})
+end
+
+function test_ordered_stream_is_iterative_and_deterministic(_: test.Context)
+  const count = 512
+  const chain: {build.Producer} = {}
+  for i = 1, count do
+    chain[i] = provider("series.a", strings.format("key%04d", i), "item" .. i)
+    if i > 1 then build.connect(chain[i], chain[i - 1]) end
+  end
+  const head = provider("series.a", "additional", "another")
+  chain[count + 1] = head
+  const stream = build.ordered_stream(chain, Active())
+  const expected = {"another"}
+  for i = count, 1, -1 do expected[#expected + 1] = "item" .. i end
+  expect(stream, expected as const {string})
+end

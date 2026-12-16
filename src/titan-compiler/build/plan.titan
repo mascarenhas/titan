@@ -107,6 +107,14 @@ local function Job:plan()
       self.entry = name
     end
   end
+  const exports? = self.request.exports
+  if exports then
+    case self:product() when library() then
+    else fail("LinkInputs", "--export-lib and --export-framework require a library build") end
+    const group = types.LinkGroup(common_prefix(self.roots), exports)
+    take(metadata.check_link_group(group, spec))
+    self.exported = group
+  end
   const library = not self.entry and not static_link(self.request.product)
   self.obligations = take<|resolver.Obligations|>(self.graph:obligations(self.roots, library, self.cancel))
   case self.request.product

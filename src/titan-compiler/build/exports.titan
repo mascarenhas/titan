@@ -1,0 +1,220 @@
+-- Arbitrarily many logical modules can share one physical provider. Their
+-- dependency graph may be acyclic even though its provider projection isn't.
+-- Ties follow the original unsigned-byte archive order, not election order.
+local record Producer
+  const archive: string
+  const label: string
+  const group: types.LinkGroup?
+  const next: {Producer}
+  const previous: {Producer}
+  const seen: {Producer:boolean}
+  visited: boolean
+  component: Component?
+end
+
+local record Component
+  const members: {Producer}
+  const dependencies: {Component}
+  const seen: {Component:boolean}
+  remaining: integer
+end
+
+local record Walk
+  const node: Producer
+  index: integer
+end
+
+local function compare_bytes(left: string, right: string): boolean
+  const a = left as foreign const *unsigned char
+  const b = right as foreign const *unsigned char
+  local n = #left
+  if n > #right then n = #right end
+  for i = 0, n - 1 do
+    if a[i] ~= b[i] then return a[i] < b[i] end
+  end
+  return #left < #right
+end
+
+local function before(a: Producer, b: Producer): boolean
+  if a.archive ~= b.archive then return compare_bytes(a.archive, b.archive) end
+  return compare_bytes(a.label, b.label)
+end
+
+local function stream_equal(a: types.LinkGroup?, b: types.LinkGroup?): boolean
+  if not a or not b then return a == b end
+  if #a.inputs ~= #b.inputs then return false end
+  for i = 1, #a.inputs do
+    case a.inputs[i]
+    when library(name) then case b.inputs[i] when library(other) then if name ~= other then return false end else return false end
+    when framework(name) then case b.inputs[i] when framework(other) then if name ~= other then return false end else return false end
+    end
+  end
+  return true
+end
+
+local function connect(a: Producer, b: Producer)
+  if a ~= b and not a.seen[b] then
+    a.seen[b] = true
+    a.next[#a.next + 1] = b
+    b.previous[#b.previous + 1] = a
+  end
+end
+
+-- Every traversal is iterative: a large package graph must not exhaust the
+-- compiler's own C-call budget. First visit the outgoing edges in postorder,
+-- then collect components on the reversed graph in reverse postorder.
+local function components(all: {Producer}, cancel: diagnostic.Cancel): {Component}
+  const order: {Producer}, path: {Walk} = {}, {}
+  for i = 1, #all do
+    const root = all[i]
+    if not root.visited then
+      root.visited = true
+      path[1] = Walk(root, 1)
+      while #path > 0 do
+        checkpoint(cancel)
+        const step = path[#path]
+        const child? = step.node.next[step.index]
+        if not child then
+          order[#order + 1] = step.node
+          path[#path] = nil
+        else
+          step.index = step.index + 1
+          if not child.visited then
+            child.visited = true
+            path[#path + 1] = Walk(child, 1)
+          end
+        end
+      end
+    end
+  end
+  const result: {Component} = {}
+  for i = #order, 1, -1 do
+    const root = order[i]
+    if not root.component then
+      const group = Component({root}, {}, {}, 0)
+      result[#result + 1] = group
+      root.component = group
+      local j = 1
+      while j <= #group.members do
+        checkpoint(cancel)
+        const incoming = group.members[j].previous
+        for k = 1, #incoming do
+          const child = incoming[k]
+          if not child.component then
+            child.component = group
+            group.members[#group.members + 1] = child
+          end
+        end
+        j = j + 1
+      end
+    end
+  end
+  for i = 1, #all do
+    const from = all[i]
+    const parent = from.component
+    for j = 1, #from.next do
+      const child = from.next[j].component
+      if parent ~= child and not parent.seen[child] then
+        parent.seen[child] = true
+        parent.dependencies[#parent.dependencies + 1] = child
+        child.remaining = child.remaining + 1
+      end
+    end
+  end
+  return result
+end
+
+-- The min-heap is used twice: for provider order inside one SCC and for the
+-- worklist of SCCs with no remaining dependent. The smallest member of each
+-- component is its deterministic tie-breaker.
+local function insert_producer(heap: {Producer}, item: Producer)
+  local i = #heap + 1
+  while i > 1 and before(item, heap[i // 2]) do heap[i] = heap[i // 2]; i = i // 2 end
+  heap[i] = item
+end
+
+local function take_producer(heap: {Producer}): Producer
+  const first, last = heap[1], heap[#heap]
+  heap[#heap] = nil
+  if #heap > 0 then
+    local at = 1
+    while at * 2 <= #heap do
+      local child = at * 2
+      if child < #heap and before(heap[child + 1], heap[child]) then child = child + 1 end
+      if not before(heap[child], last) then break end
+      heap[at] = heap[child]
+      at = child
+    end
+    heap[at] = last
+  end
+  return first
+end
+
+local function ordered_stream(all: {Producer}, cancel: diagnostic.Cancel): const {types.LinkInput}
+  const groups = components(all, cancel)
+  const ready: {Producer} = {}
+  for i = 1, #groups do
+    const group = groups[i]
+    local minimum = 1
+    for j = 2, #group.members do if before(group.members[j], group.members[minimum]) then minimum = j end end
+    if minimum ~= 1 then group.members[minimum], group.members[1] = group.members[1], group.members[minimum] end
+    if group.remaining == 0 then insert_producer(ready, group.members[1]) end
+  end
+  const stream: {types.LinkInput}, inside: {Producer} = {}, {}
+  while #ready > 0 do
+    checkpoint(cancel)
+    const group = take_producer(ready).component
+    for i = 1, #group.members do insert_producer(inside, group.members[i]) end
+    while #inside > 0 do
+      const item? = take_producer(inside).group
+      if item then for j = 1, #item.inputs do stream[#stream + 1] = item.inputs[j] end end
+    end
+    for i = 1, #group.dependencies do
+      const other = group.dependencies[i]
+      other.remaining = other.remaining - 1
+      if other.remaining == 0 then insert_producer(ready, other.members[1]) end
+    end
+  end
+  return stream as const {types.LinkInput}
+end
+
+local function Job:exported_inputs(): const {types.LinkInput}
+  if self.exported then return self.exported.inputs end
+  if not self.entry then return {} end
+  local any = false
+  for i = 1, #self.graph.bindings do
+    const provider? = self.graph.bindings[i].provider
+    if provider and not provider.shared and provider.view.link then any = true; break end
+  end
+  if not any then return {} end
+  const all: {Producer}, by_key: {string:Producer}, by_name: {string:Producer} = {}, {}, {}
+  for i = 1, #self.graph.bindings do
+    const provider? = self.graph.bindings[i].provider
+    if provider and not provider.shared then
+      const view = provider.view
+      const group? = view.link
+      const label = group and group.provider or ""
+      const key = provider.canonical_path .. "\0" .. label
+      local node? = by_key[key]
+      if not node then
+        node = Producer(provider.canonical_path, label, group, {}, {}, {}, false, nil)
+        all[#all + 1], by_key[key] = node, node
+      elseif not stream_equal(group, node.group) then
+        fail("LinkInputs", "conflicting exported link inputs for " .. label .. " in " .. provider.relative_path)
+      end
+      by_name[view.name] = node
+    end
+  end
+  for i = 1, #self.graph.bindings do
+    const binding = self.graph.bindings[i]
+    const node? = by_name[binding.name]
+    if node then
+      const imports = binding.provider.view.imports
+      for j = 1, #imports do
+        const dependency? = by_name[imports[j].name]
+        if dependency then connect(node, dependency) end
+      end
+    end
+  end
+  return ordered_stream(all, self.cancel)
+end

@@ -23,9 +23,21 @@ local function assets_key(hash: sha256.Context, items: const {target.Asset})
   for i = 1, #items do token(hash, items[i].path); token(hash, items[i].digest) end
 end
 
+local function link_key(hash: sha256.Context, group: types.LinkGroup?)
+  if not group then token(hash, ""); return end
+  token(hash, group.provider)
+  count(hash, #group.inputs)
+  for i = 1, #group.inputs do
+    case group.inputs[i]
+    when library(name) then token(hash, "l:" .. name)
+    when framework(name) then token(hash, "f:" .. name) end
+  end
+end
+
 local function Job:begin_link_key()
   const hash, pack = self.link_key, self.services.pack
-  token(hash, "titan.link.3.1")
+  token(hash, "titan.link.3.2")
+  link_key(hash, self.exported)
   token(hash, pack.build_key)
   token(hash, self.entry or "")
   if self.entry then
@@ -109,7 +121,8 @@ end
 
 local function Job:recipe(item: resolver.SourceModule): Recipe
   const hash = sha256.Context()
-  token(hash, "titan.object.3.3")
+  token(hash, "titan.object.3.4")
+  link_key(hash, self.exported)
   token(hash, self.services.pack.build_key)
   token(hash, item.checked.name)
   token(hash, path.to_slash(item.unit.output_stem))
@@ -139,14 +152,17 @@ local function Job:recipe(item: resolver.SourceModule): Recipe
   return Recipe(hash:finish(), sources as const {metadata.Input}, dependencies as const {metadata.Dependency})
 end
 
-local function Recipe:certificate(checked: checker.CheckedModule, companions: const {backend.ObjectFile}): metadata.SourceRecord
+local function Recipe:certificate(checked: checker.CheckedModule, public: types.InterfaceSnapshot,
+                                  companions: const {backend.ObjectFile}): metadata.SourceRecord
   const extra: {metadata.Input} = {}
   for i = 1, #companions do
     const file = companions[i]
     extra[i] = metadata.Input(file.name, sha256.digest(file.bytes))
   end
+  local headers: (const {cmodel.Header})?
+  if checked.environment and #checked.environment.headers > 0 then headers = checked.environment.headers end
   return metadata.SourceRecord(checked.name, self.key, self.sources, self.dependencies, entries(checked), checked.observations,
-                               extra as const {metadata.Input})
+                               extra as const {metadata.Input}, metadata.test_functions(public), nil, headers)
 end
 
 local const file_limit = 512 * 1024 * 1024
@@ -190,6 +206,8 @@ local function Job:restore(item: resolver.SourceModule, filename: string, recipe
     if saved.source_record.recipe ~= recipe.key or not observations_match(saved.source_record.headers, item.checked.observations) then
       return nil
     end
+    if not stream_equal(self.exported, saved.view.link) then return nil end
+    if self.exported and self.exported.provider ~= saved.view.link.provider then return nil end
     if semantic_key(saved.view) ~= self:projection(name).interface_digest then return nil end
     return files
   end

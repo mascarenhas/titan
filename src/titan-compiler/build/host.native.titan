@@ -61,12 +61,13 @@ end
 
 local const provider_exports: const {string} = {"_abi", "_abi_value", "_types", "_layouts", "_runtime", "_init", "_symbols"}
 
-local function Transaction:pack_assets(args: {string}, assets: const {target.Asset})
-  for i = 1, #assets do
+local function Transaction:pack_assets(args: {string}, assets: const {target.Asset}, first: integer?, last: integer?)
+  const files = resolver.filesystem()
+  for i = first or 1, last or #assets do
     const item = assets[i]
     const filename = path.join(self.host.pack.root, path.from_slash(item.path))
     checkpoint(self.cancel)
-    const bytes = take(resolver.filesystem():read(filename, file_limit))
+    const bytes = take(files:read(filename, file_limit))
     if sha256.digest(bytes) ~= item.digest then fail("PackChanged", "pack asset digest does not match: " .. filename) end
     args[#args + 1] = filename
   end
@@ -96,6 +97,48 @@ local function execute(program: string, args: {string}, cancel: diagnostic.Cance
   end
 end
 
+local function link_flags(args: {string}, exports: const {types.LinkInput})
+  for i = 1, #exports do
+    case exports[i]
+    when library(name) then args[#args + 1] = "-l" .. name
+    when framework(name) then
+      args[#args + 1] = "-framework"
+      args[#args + 1] = name
+    end
+  end
+end
+
+-- ELF requires archive extraction to revisit selected providers after the
+-- runtime introduces new references. Darwin performs that rescan itself.
+local function split_archive_inputs(inputs: const {string}, args: {string}): const {string}
+  const archives: {string} = {}
+  for i = 1, #inputs do
+    if path.extension(inputs[i]) == ".a" then archives[#archives + 1] = inputs[i]
+    else args[#args + 1] = inputs[i] end
+  end
+  return archives as const {string}
+end
+
+local function Transaction:program_inputs(inputs: const {string}, args: {string})
+  const pack = self.host.pack
+  case pack.spec.object_format
+  when elf() then
+    const archives = split_archive_inputs(inputs, args)
+    if #archives > 0 then
+      args[#args + 1] = "-Wl,--start-group"
+      append_args(args, archives)
+      args[#args + 1] = "-Wl,--end-group"
+      args[#args + 1] = "-Wl,--start-group"
+      self:pack_assets(args, pack.runtime, 1, 1)
+      append_args(args, archives)
+      args[#args + 1] = "-Wl,--end-group"
+      self:pack_assets(args, pack.runtime, 2)
+      return
+    end
+  else append_args(args, inputs) end
+  self:pack_assets(args, pack.runtime)
+end
+
 local function Transaction:execute(command: Command, inputs: const {string}, output: string, cancel: diagnostic.Cancel)
   const host, pack = self.host, self.host.pack
   case command
@@ -107,7 +150,7 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     const args = {inputs[1], "-o", output}
     append_args(args, optimizer_flags(pack.spec.profile))
     execute(host.optimizer, args, cancel)
-  when program() then
+  when program(exported) then
     const args = {"-target", pack.spec.triple, "-o", output}
     if #pack.sysroot > 0 then args[#args + 1] = "--sysroot=" .. pack.sysroot end
     -- wasi-sdk's clang selects its matching wasm-ld; --ld-path is a native
@@ -117,11 +160,11 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     else if #host.tools.linker > 0 then args[#args + 1] = "--ld-path=" .. host.tools.linker end end
     append_args(args, program_flags(pack.spec.object_format))
     self:pack_assets(args, pack.startup)
-    append_args(args, inputs)
-    self:pack_assets(args, pack.runtime)
+    self:program_inputs(inputs, args)
     append_args(args, pack.link_inputs)
+    link_flags(args, exported)
     execute(host.tools.clang, args, cancel)
-  when shared() then
+  when shared(exported) then
     const args = {"-target", pack.spec.triple, "-shared", "-o", output}
     if #host.tools.linker > 0 then args[#args + 1] = "--ld-path=" .. host.tools.linker end
     append_args(args, inputs)
@@ -150,6 +193,7 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     end
     self:pack_assets(args, pack.runtime)
     append_args(args, pack.link_inputs)
+    link_flags(args, exported)
     execute(host.tools.clang, args, cancel)
   end
 end

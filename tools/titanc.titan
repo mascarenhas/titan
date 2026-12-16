@@ -16,6 +16,7 @@ local objects = import "titan-compiler.objects"
 local resolver = import "titan-compiler.resolver"
 local sha256 = import "titan-compiler.sha256"
 local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
 
 local record Usage
   const message: string
@@ -30,6 +31,7 @@ local record Options
   const roots: {string}
   const includes: {string}
   const defines: {string}
+  const exports: {types.LinkInput}
   source_first: boolean
   output: string?
   manifest: string?
@@ -63,6 +65,7 @@ local function options(args: {string}): Options
     output = nil, manifest = nil, destination = variable("TITAN_TARGET"), executable = nil,
     compile_only = false, static_link = false, incremental = false, verbose = false, emit_ir = false,
     check_provider = false, support_only = false,
+    exports = {},
   }
   local i = 0
   const argument = function(flag: string): string
@@ -86,6 +89,12 @@ local function options(args: {string}): Options
     elseif arg == "-T" or arg == "--target" then config.destination = argument(arg)
     elseif arg == "--binary-root" then add_roots(config.binaries, argument(arg))
     elseif arg == "--source-first" then config.source_first = true
+    elseif arg == "--export-lib" then config.exports[#config.exports + 1] = types.LinkInput.library(argument(arg))
+    elseif arg == "--export-framework" then config.exports[#config.exports + 1] = types.LinkInput.framework(argument(arg))
+    elseif strings.sub(arg, 1, 13) == "--export-lib=" then
+      config.exports[#config.exports + 1] = types.LinkInput.library(strings.sub(arg, 14))
+    elseif strings.sub(arg, 1, 19) == "--export-framework=" then
+      config.exports[#config.exports + 1] = types.LinkInput.framework(strings.sub(arg, 20))
     elseif arg == "-I" or arg == "--include-dir" then config.includes[#config.includes + 1] = argument(arg)
     elseif arg == "-D" or arg == "--define" then config.defines[#config.defines + 1] = argument(arg)
     elseif strings.sub(arg, 1, 2) == "-I" then config.includes[#config.includes + 1] = strings.sub(arg, 3)
@@ -105,7 +114,7 @@ local function options(args: {string}): Options
     if config.provider_root and config.support_only then raise Usage("--provider-root conflicts with --support-only") end
     if config.executable or config.output or config.compile_only or config.static_link or config.incremental or
        config.emit_ir or config.source_first or #config.sources > 0 or #config.binaries > 0 or
-       #config.defines > 0 or #config.includes > 0 then
+       #config.defines > 0 or #config.includes > 0 or #config.exports > 0 then
       raise Usage("--check-provider does not accept build or search options")
     end
     return config
@@ -114,6 +123,9 @@ local function options(args: {string}): Options
     raise Usage("--provider-root and --support-only require --check-provider")
   end
   if config.compile_only and config.executable then raise Usage("--exe cannot be combined with --compile-only") end
+  if #config.exports > 0 and (config.compile_only or config.executable) then
+    raise Usage("--export-lib and --export-framework require a library build")
+  end
   if #config.sources == 0 then config.sources[1] = "." end
   if #config.roots == 0 then raise Usage("at least one module name is required") end
   return config
@@ -284,8 +296,10 @@ function main(args: {string}): integer
   const compiler = service(config, pack, files, root)
   defer compiler:close()
   -- The LLVM printer uses the live verified module, never a cached object.
+  local exports: (const {types.LinkInput})?
+  if #config.exports > 0 then exports = config.exports as const {types.LinkInput} end
   const request = build.Request(config.roots as const {string}, config.output or ".", product(config),
-                                config.incremental and not config.emit_ir, config.output == nil)
+                                config.incremental and not config.emit_ir, config.output == nil, exports)
   const result = take(compiler:build(request, Active()))
   if config.verbose then
     report("compiled", result.compiled); report("reused", result.reused)

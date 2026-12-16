@@ -1,7 +1,7 @@
 local union Command
   archive()
-  shared()
-  program()
+  shared(exported: const {types.LinkInput})
+  program(exported: const {types.LinkInput})
   optimize()
 end
 
@@ -44,42 +44,44 @@ local function Transaction:inputs(paths: const {string}): const {string}
   return result as const {string}
 end
 
-local function Transaction:library(roots: const {string}, inputs: const {string}, cancel: diagnostic.Cancel)
+local function Transaction:library(roots: const {string}, inputs: const {string}, cancel: diagnostic.Cancel,
+                                  exported: const {types.LinkInput})
   const stem = path.join(self.root, slash(common_prefix(roots)))
   const target = self.host.pack.spec
   case target.object_format
-  when coff() then self:execute(Command.shared(), inputs, self:reserve(stem .. ".dll"), cancel)
+  when coff() then self:execute(Command.shared(exported), inputs, self:reserve(stem .. ".dll"), cancel)
   when wasm() then self:execute(Command.archive(), inputs, self:reserve(stem .. ".a"), cancel)
   else
     self:execute(Command.archive(), inputs, self:reserve(stem .. ".a"), cancel)
-    self:execute(Command.shared(), inputs, self:reserve(stem .. ".so"), cancel)
+    self:execute(Command.shared(exported), inputs, self:reserve(stem .. ".so"), cancel)
   end
 end
 
-local function Transaction:program(name: string, inputs: const {string}, cancel: diagnostic.Cancel, image_key: string?)
+local function Transaction:program(name: string, inputs: const {string}, cancel: diagnostic.Cancel, image_key: string?,
+                                  exported: const {types.LinkInput})
   local filename = name
   case self.host.pack.spec.object_format
   when wasm() then
     if not image_key or #image_key ~= 32 then fail("ImageIdentity", "browser program needs a link key") end
     const dir = self:scratch(self.root)
     const raw, optimized = path.join(dir, "image.wasm.in"), path.join(dir, "image.wasm")
-    self:execute(Command.program(), inputs, raw, cancel)
+    self:execute(Command.program(exported), inputs, raw, cancel)
     self:execute(Command.optimize(), {raw}, optimized, cancel)
     self:browser(filename, optimized, image_key, cancel)
     return
   when coff() then if strings.lower(strings.sub(filename, -4)) ~= ".exe" then filename = filename .. ".exe" end
   end
-  self:execute(Command.program(), inputs, self:reserve(filename), cancel)
+  self:execute(Command.program(exported), inputs, self:reserve(filename), cancel)
 end
 
 function Transaction:link(product: Product, roots: const {string}, inputs: const {string}, cancel: diagnostic.Cancel,
-                          image_key: string?): diagnostic.Result<|const {string}|>
+                          image_key: string?, exported: const {types.LinkInput}): diagnostic.Result<|const {string}|>
   return guarded<|const {string}|>(diagnostic.Stage.link(), self.root, function(): const {string}
     checkpoint(cancel)
     const files = self:inputs(inputs)
     case product
-    when library() then self:library(roots, files, cancel)
-    when program(filename) then self:program(filename, files, cancel, image_key)
+    when library() then self:library(roots, files, cancel, exported)
+    when program(filename) then self:program(filename, files, cancel, image_key, exported)
     else fail("InvalidProduct", "linking requires a program or provider") end
     checkpoint(cancel)
     return self.outputs as const {string}
