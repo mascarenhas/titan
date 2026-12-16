@@ -1,0 +1,202 @@
+--- One successful source selection in dependency-first order. A provider
+-- consumer needs the checked interface, not the producer's checker state.
+record SourceModule
+  const unit: Unit
+  const tree: syntax.ModuleSyntax
+  const checked: checker.CheckedModule
+end
+
+record Graph
+  const ordered: const {SourceModule}
+  local const modules: const {analysis.Module}
+  local const other_issues: const {diagnostic.Issue}
+  local const catalog: Catalog
+end
+
+local function append(dest: {diagnostic.Issue}, items: const {diagnostic.Issue})
+  for i = 1, #items do dest[#dest + 1] = items[i] end
+end
+
+function Graph:snapshot(generation: integer): analysis.Analysis
+  return analysis.snapshot(generation, self.modules, self.other_issues)
+end
+
+--- Build clients do not need an editor occurrence index.
+function Graph:diagnostics(): const {diagnostic.Issue}
+  const issues: {diagnostic.Issue} = {}
+  append(issues, self.other_issues)
+  for i = 1, #self.modules do append(issues, self.modules[i].result.issues) end
+  return issues as const {diagnostic.Issue}
+end
+
+local record Import
+  const name: string
+  const source_required: boolean
+  const span: source.Span
+end
+
+local function imports_of(module: syntax.ModuleSyntax): const {Import}
+  const imports: {Import} = {}
+  const decls = module.declarations
+  for i = 1, #decls do
+    case decls[i].kind
+    when import_module(_, spelling, literal) then
+      const name, required = syntax.normalize_import(spelling)
+      imports[#imports + 1] = Import(name, required, literal)
+    end
+  end
+  return imports as const {Import}
+end
+
+local function located(edge: Import, label: string, message: string): diagnostic.Issue
+  const problem = diagnostic.Diagnostic(edge.span, label, message)
+  return diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(), diagnostic.Reason.located(problem))
+end
+
+local function missing(name: string, edge: Import?): diagnostic.Issue
+  if not edge then return issue(nil, "MissingModule", "source module '" .. name .. "' not found") end
+  const prefix = edge.source_required and "source module '" or "module '"
+  return located(edge, "MissingImport", prefix .. name .. "' not found")
+end
+
+local record Frame
+  const unit: Unit
+  const tree: syntax.ModuleSyntax
+  const edges: const {Import}
+  const imports: {checker.Imported}
+  const issues: {diagnostic.Issue}
+  next_edge: integer
+end
+
+local union State
+  visiting()
+  failed()
+  checked(checker.CheckedModule)
+end
+
+local record Job
+  const sources: Sources
+  const target: target.TargetSpec
+  const queries: cmodel.Queries?
+  const cancel: diagnostic.Cancel
+  const selected: {string: State}
+  const stack: {Frame}
+  const ordered: {SourceModule}
+  const modules: {analysis.Module}
+  const other_issues: {diagnostic.Issue}
+  const catalog: Catalog
+  const probe: Probe?
+end
+
+-- Loading an input may fail while independent roots remain valid. Preserve
+-- the module's own diagnostic once, without inventing syntax on parse error.
+local function Job:open(name: string, edge: Import?)
+  self.selected[name] = State.visiting()
+  case take(self.sources:select(name, self.cancel), self.cancel)
+  when missing() then
+    self.selected[name] = State.failed()
+    const problem = missing(name, edge)
+    if edge then
+      const frame = self.stack[#self.stack]
+      frame.issues[#frame.issues + 1] = problem
+      frame.next_edge = frame.next_edge + 1
+    else self.other_issues[#self.other_issues + 1] = problem end
+  when selected(unit) then
+    for i = 1, #unit.files do self.catalog.owners[unit.files[i].canonical_path] = name end
+    const tree = take(self.sources:parse(unit, self.cancel), self.cancel)
+    self.stack[#self.stack + 1] = Frame(unit, tree, imports_of(tree), {}, {}, 1)
+  end
+catch
+  if not (error is Stop) then raise end
+  case error as Stop
+  when failed(issues) then self.selected[name] = State.failed(); append(self.other_issues, issues)
+  when cancelled() then raise
+  end
+end
+
+local function Job:dependency(frame: Frame, edge: Import)
+  const state? = self.selected[edge.name]
+  if not state then
+    self:open(edge.name, edge)
+    return
+  end
+  case state
+  when visiting() then
+    frame.issues[#frame.issues + 1] = located(edge, "CircularImport", "circular reference to module '" .. edge.name .. "'")
+  when failed() then
+    frame.issues[#frame.issues + 1] = located(edge, "DependencyFailed", "cannot check imported module '" .. edge.name .. "'")
+  when checked(module) then
+    -- Permission belongs to the written edge, not to the graph node. A sibling
+    -- alias for the same selected source still sees the public interface only.
+    if #frame.issues == 0 then
+      if edge.source_required then frame.imports[frame.next_edge] = module:source_view()
+      else frame.imports[frame.next_edge] = checker.Imported.public(module:declared_interface()) end
+    end
+  end
+  frame.next_edge = frame.next_edge + 1
+end
+
+local function Job:check(frame: Frame): checker.Check
+  if #frame.issues > 0 then return checker.Check(nil, frame.issues as const {diagnostic.Issue}, {}) end
+  const imports = frame.imports as const {checker.Imported}
+  return take(checker.check(frame.tree, imports, self.target, self.queries, self.cancel), self.cancel)
+end
+
+local function Job:finish(frame: Frame)
+  self.stack[#self.stack] = nil
+  const name = frame.unit.name
+  const probe? = self.probe
+  if probe and probe.owner == name then
+    if #frame.issues == 0 then
+      const imports = frame.imports as const {checker.Imported}
+      probe.result = take<|checker.Observation|>(checker.observe(frame.tree, imports, self.target, probe.hole, self.cancel), self.cancel)
+    end
+    return
+  end
+  const result = self:check(frame)
+  self.modules[#self.modules + 1] = analysis.Module(frame.tree, result)
+  const checked? = result.checked
+  if checked then
+    self.selected[name] = State.checked(checked)
+    self.ordered[#self.ordered + 1] = SourceModule(frame.unit, frame.tree, checked)
+  else self.selected[name] = State.failed() end
+end
+
+-- An explicit stack, not compiler recursion, bounds host stack usage for
+-- deep import chains. Every frame is checked after all its written edges.
+local function Job:visit(root: string)
+  checkpoint(self.cancel)
+  if self.selected[root] then return end
+  self:open(root, nil)
+  while #self.stack > 0 do
+    checkpoint(self.cancel)
+    const frame = self.stack[#self.stack]
+    if frame.next_edge > #frame.edges then self:finish(frame)
+    else self:dependency(frame, frame.edges[frame.next_edge]) end
+  end
+end
+
+local function job(inputs: Sources, catalog: Catalog, cancel: diagnostic.Cancel, queries: cmodel.Queries?, probe: Probe?): Job
+  return Job(inputs, catalog.target, queries, cancel, {}, {}, {}, {}, {}, catalog, probe)
+end
+
+--- Build one coherent graph. Only a complete successful check contributes
+-- typed facts. Editor mode also retains a closed file journal for completion.
+function resolve(files: Files, roots: const {string}, destination: target.TargetSpec,
+                 request: analysis.Request, queries: cmodel.Queries?, cancel: diagnostic.Cancel): diagnostic.Result<|Graph|>
+  checkpoint(cancel)
+  const catalog = Catalog(roots, destination, request.overlays, {}, Captured({}, {}, {}))
+  const inputs = take(sources(Recording(files, catalog.files), roots, destination.source_label, request.overlays), cancel)
+  const current = job(inputs, catalog, cancel, queries, nil)
+  for i = 1, #request.roots do current:visit(request.roots[i]) end
+  checkpoint(cancel)
+  return diagnostic.Result.ok({ ordered = current.ordered as const {SourceModule},
+      modules = current.modules as const {analysis.Module}, other_issues = current.other_issues as const {diagnostic.Issue},
+      catalog = catalog })
+catch
+  if not (error is Stop) then raise end
+  case error as Stop
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+end

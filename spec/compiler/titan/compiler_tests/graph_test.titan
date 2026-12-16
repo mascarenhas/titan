@@ -1,0 +1,234 @@
+local test = import "test"
+local fs = import "fs"
+local path = import "path"
+local strings = import "string"
+local analysis = import "titan-compiler.analysis"
+local diagnostic = import "titan-compiler.diagnostic"
+local resolver = import "titan-compiler.resolver"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+
+local record After
+  remaining: integer?
+end
+
+function After:cancelled(): boolean
+  if self.remaining == nil then return false end
+  if self.remaining == 0 then return true end
+  self.remaining = self.remaining - 1
+  return false
+end
+
+local function destination(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function label(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem.label
+  when external(_, code) then return code
+  end
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(data) then return data
+  when failed(issues) then raise label(issues[1])
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function failed<|T|>(result: diagnostic.Result<|T|>, code: string)
+  case result
+  when failed(issues) then test.assert(#issues > 0 and label(issues[1]) == code, label(issues[1]))
+  else raise "expected " .. code
+  end
+end
+
+local function graph(files: {string: string}, roots: const {string}): resolver.Graph
+  return ok(resolver.resolve(resolver.memory(files), {"src"}, destination(), analysis.Request(roots, {}), nil, After(nil)))
+end
+
+local const library = [[local function private(): integer return 9 end
+function public(): integer return 8 end]]
+local const caller = [[local dep = import "dep"
+function run(): integer return dep.public() end]]
+
+local function file(name: string, text: string, revision: integer): source.SourceFile
+  const filename = path.join("src", name .. ".titan")
+  return source.SourceFile(filename, filename, text, revision)
+end
+
+local function point(src: source.SourceFile, token: string): analysis.Point
+  const offset = strings.find(src.bytes, token)
+  return analysis.Point(src.canonical_path, src.revision, offset)
+end
+
+local function contains(result: analysis.Completion, name: string): boolean
+  for i = 1, #result.candidates do if result.candidates[i].name == name then return true end end
+  return false
+end
+
+function test_written_source_privilege_is_per_alias(_: test.Context)
+  const own = [[local a = import "dep"
+local b = import "dep.titan"
+function both(): integer return a.public() + b.private() end]]
+  const bad = [[local b = import "dep.titan"
+local a = import "dep"
+function bad(): integer return a.private() end]]
+  const result = graph({["src/dep.titan"] = library, ["src/a.titan"] = own, ["src/b.titan"] = bad}, {"a", "b", "a"})
+  const snapshot = result:snapshot(8)
+  test.assert(#result.ordered == 2 and result.ordered[1].checked.name == "dep" and result.ordered[2].checked.name == "a")
+  const client = ok(snapshot:checked("a"))
+  const imports = client:declared_interface().imports
+  test.assert(#imports == 2 and not imports[1].source_required and imports[2].source_required)
+  test.assert(#client.requirements == 2 and #snapshot.issues == 1 and #result:diagnostics() == 1)
+  failed(snapshot:checked("b"), "MissingMember")
+end
+
+function test_partial_graph_and_circular_import(_: test.Context)
+  const result = graph({
+    ["src/a.titan"] = [[local b = import "b"]],
+    ["src/b.titan"] = [[local a = import "a"]],
+    ["src/missing.titan"] = [[local x = import "lost.titan"]],
+    ["src/broken.titan"] = "x = 1e",
+    ["src/ok.titan"] = "x = 42",
+  }, {"a", "missing", "broken", "ok"})
+  const snapshot = result:snapshot(1)
+  failed(snapshot:checked("b"), "CircularImport")
+  failed(snapshot:checked("a"), "DependencyFailed")
+  failed(snapshot:checked("missing"), "MissingImport")
+  test.assert(#result.ordered == 1 and ok(snapshot:checked("ok")).name == "ok")
+  test.assert(#snapshot.issues == 4 and label(snapshot.issues[1]) == "MalformedNumber")
+  test.assert(snapshot:syntax(path.normalize("src/broken.titan")) == nil and snapshot:syntax(path.normalize("src/a.titan")) ~= nil)
+end
+
+function test_import_order_and_graph_deduplication(_: test.Context)
+  const result = graph({
+    ["src/app.titan"] = [[local z = import "last" local a = import "first"]],
+    ["src/last.titan"] = [[local dep = import "low"]],
+    ["src/first.titan"] = [[local dep = import "low"]],
+    ["src/low.titan"] = "",
+  }, {"app", "low"})
+  const expected = {"low", "last", "first", "app"}
+  test.assert(#result.ordered == #expected and #result:diagnostics() == 0)
+  for i = 1, #expected do test.assert(result.ordered[i].checked.name == expected[i]) end
+end
+
+function test_deep_import_chain_uses_explicit_frames(_: test.Context)
+  const files: {string: string} = {["src/m257.titan"] = "n = 1"}
+  for i = 1, 256 do files["src/m" .. i .. ".titan"] = "local next = import 'm" .. (i + 1) .. "'" end
+  const result = graph(files, {"m1"})
+  test.assert(#result:diagnostics() == 0 and #result.ordered == 257)
+  test.assert(result.ordered[1].checked.name == "m257" and result.ordered[257].checked.name == "m1")
+end
+
+function test_closed_completion_and_authority(_: test.Context)
+  const result = graph({["src/dep.titan"] = library, ["src/app.titan"] = caller,
+                        ["src/hidden.titan"] = "function surprise() end"}, {"app"})
+  const base = result:snapshot(9)
+  const original = base:syntax(path.normalize("src/app.titan")).file
+  const use = point(original, "public")
+  const ordinary = ok(result:complete(analysis.CompletionRequest(base, {}, use), After(nil)))
+  test.assert(contains(ordinary, "public") and not contains(ordinary, "private"))
+  const edit = file("app", [[local dep = import "dep.titan" function run(): integer return dep.private() end]], 3)
+  const richer = ok(result:complete(analysis.CompletionRequest(base, {analysis.Overlay.replace(edit)}, point(edit, "private")), After(nil)))
+  test.assert(contains(richer, "private") and contains(richer, "public"))
+  const unknown = file("app", [[local dep = import "hidden" function run() dep.surprise() end]], 4)
+  const miss = ok(result:complete(analysis.CompletionRequest(base, {analysis.Overlay.replace(unknown)}, point(unknown, "surprise")), After(nil)))
+  case miss.quality when unresolved() then else raise "unobserved dependency escaped the closed catalog" end
+  test.assert(base:definition(use).canonical_path == path.normalize("src/dep.titan") and #base:references(use) == 2)
+  test.assert(base:syntax(original.canonical_path).file == original and #base.issues == 0)
+end
+
+function test_recheck_changed_dependency_in_disposable_completion(_: test.Context)
+  const result = graph({["src/dep.titan"] = library, ["src/app.titan"] = caller}, {"app"})
+  const base = result:snapshot(1)
+  const use = point(base:syntax(path.normalize("src/app.titan")).file, "public")
+  const revised = analysis.Overlay.replace(file("dep", "function replacement(): integer return 12 end", 2))
+  const request = analysis.CompletionRequest(base, {revised}, use)
+  const current = ok(result:complete(request, After(nil)))
+  test.assert(contains(current, "replacement") and not contains(current, "public"))
+  const previous = ok(result:complete(analysis.CompletionRequest(base, {}, use), After(nil)))
+  test.assert(contains(previous, "public") and not contains(previous, "replacement"))
+end
+
+function test_incomplete_editor_text_uses_original_captured_siblings(_: test.Context)
+  const work = graph({["src/pkg/pkg.titan"] = "function run(): integer return other() end",
+                      ["src/pkg/defs.titan"] = "local function other(): integer return 8 end"}, {"pkg"})
+  const base = work:snapshot(55)
+  const updated = file("pkg/pkg", "function run(): integer return oth() end", 7)
+  const where = point(updated, "oth")
+  const result = ok(work:complete(analysis.CompletionRequest(base, {analysis.Overlay.replace(updated)}, where), After(nil)))
+  test.assert(contains(result, "other") and result.replacement.first == where.offset and result.replacement.limit == where.offset + 3)
+  const wrong = analysis.Point(updated.canonical_path, 4, where.offset)
+  failed(work:complete(analysis.CompletionRequest(base, {analysis.Overlay.replace(updated)}, wrong), After(nil)), "InvalidCaret")
+end
+
+function test_stale_edits_and_cancellation(_: test.Context)
+  const initial = file("app", caller, 6)
+  const request = analysis.Request({"app"}, {analysis.Overlay.replace(initial)})
+  const files = resolver.memory({["src/dep.titan"] = library})
+  const dest = destination()
+  for i = 0, 8 do
+    case resolver.resolve(files, {"src"}, dest, request, nil, After(i))
+    when cancelled() then else raise "cancelled graph escaped" end
+  end
+  const result = ok(resolver.resolve(files, {"src"}, dest, request, nil, After(nil)))
+  const base = result:snapshot(1)
+  const before = file("app", caller, 5)
+  failed(result:complete(analysis.CompletionRequest(base, {analysis.Overlay.replace(before)}, point(before, "public")), After(nil)), "StaleOverlay")
+  const clash = file("app", "x = 2", 6)
+  failed(result:complete(analysis.CompletionRequest(base, {analysis.Overlay.replace(clash)}, point(clash, "x")), After(nil)), "StaleOverlay")
+  const completion = analysis.CompletionRequest(base, {}, point(initial, "public"))
+  for i = 0, 5 do
+    case result:complete(completion, After(i)) when cancelled() then else raise "cancelled completion escaped" end
+  end
+  test.assert(contains(ok(result:complete(completion, After(nil))), "public"))
+end
+
+function test_relative_catalog_selects_new_target_member(_: test.Context)
+  const directory = fs.tmpname()
+  fs.unlink(directory)
+  fs.mkdir(directory)
+  defer fs.rmdir(directory)
+  const previous = fs.pwd()
+  fs.chdir(directory)
+  defer fs.chdir(previous)
+  fs.mkdir("src")
+  defer fs.rmdir("src")
+  const app, dep = path.join("src", "app.titan"), path.join("src", "dep.titan")
+  fs.write_file(app, caller)
+  defer fs.unlink(app)
+  fs.write_file(dep, library)
+  defer fs.unlink(dep)
+  const request = analysis.Request({"app"}, {})
+  const graph = ok(resolver.resolve(resolver.filesystem(), {"src"}, destination(), request, nil, After(nil)))
+  const base = graph:snapshot(4)
+  const use = point(base:syntax(fs.realpath(app)).file, "public")
+  const change = function(name: string): analysis.Completion
+    const canonical = path.join(fs.realpath("src"), name)
+    const edit = source.SourceFile(name, canonical, "function linux_only(): integer return 1 end", 3)
+    return ok(graph:complete(analysis.CompletionRequest(base, {analysis.Overlay.replace(edit)}, use), After(nil)))
+  end
+  fs.write_file(dep, "function unexpected() end")
+  const flat = change("dep.titan")
+  test.assert(contains(flat, "linux_only") and not contains(flat, "public"))
+  const variant = change("dep.linux.titan")
+  test.assert(contains(variant, "linux_only") and not contains(variant, "public"))
+  const promoted = change(path.join("dep", "dep.titan"))
+  test.assert(contains(promoted, "linux_only") and not contains(promoted, "unexpected"))
+end
+
+function test_failed_initial_overlay_keeps_its_revision(_: test.Context)
+  const broken = file("app", "x = 1e", 6)
+  const request = analysis.Request({"app"}, {analysis.Overlay.replace(broken)})
+  const result = ok(resolver.resolve(resolver.memory({}), {"src"}, destination(), request, nil, After(nil)))
+  const base = result:snapshot(2)
+  test.assert(base:syntax(broken.canonical_path) == nil and label(base.issues[1]) == "MalformedNumber")
+  const old = file("app", "x = 2", 5)
+  const stale = analysis.CompletionRequest(base, {analysis.Overlay.replace(old)}, point(old, "x"))
+  failed(result:complete(stale, After(nil)), "StaleOverlay")
+end

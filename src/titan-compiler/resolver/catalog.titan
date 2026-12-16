@@ -1,0 +1,160 @@
+-- The recording service is disposable. Its captured data contains neither an
+-- open file service nor a query client. Reuse exact lookup outcomes (including
+-- misses), original immutable byte strings and directory membership.
+local record Captured
+  const entries: {string: Entry}
+  const lists: {string: const {string}}
+  const bytes: {string: string}
+end
+
+local record Recording
+  const host: Files
+  const saved: Captured
+end
+
+function Recording:inspect(filename: string): diagnostic.Result<|Entry|>
+  const known? = self.saved.entries[filename]
+  if known then return diagnostic.Result.ok(known) end
+  const result = self.host:inspect(filename)
+  case result
+  when ok(entry) then
+    self.saved.entries[filename] = entry
+    -- An edit can cause a relative or symlinked directory to be replayed by
+    -- its canonical name. Bind both spellings to the same captured identity.
+    case entry
+    when file(canonical) then self.saved.entries[canonical] = entry
+    when directory(canonical) then self.saved.entries[canonical] = entry
+    end
+  end
+  return result
+end
+
+function Recording:list(directory: string): diagnostic.Result<|const {string}|>
+  const known? = self.saved.lists[directory]
+  if known then return diagnostic.Result.ok(known) end
+  const result = self.host:list(directory)
+  case result when ok(names) then self.saved.lists[directory] = names end
+  return result
+end
+
+function Recording:read(filename: string, max_bytes: integer): diagnostic.Result<|string|>
+  if self.saved.bytes[filename] then return self.saved:read(filename, max_bytes) end
+  const result = self.host:read(filename, max_bytes)
+  case result when ok(bytes) then self.saved.bytes[filename] = bytes end
+  return result
+end
+
+function Captured:inspect(filename: string): diagnostic.Result<|Entry|>
+  return diagnostic.Result.ok(self.entries[filename] or Entry.missing())
+end
+
+function Captured:list(directory: string): diagnostic.Result<|const {string}|>
+  const names? = self.lists[directory]
+  if names then return diagnostic.Result.ok(names) end
+  return diagnostic.Result.failed({issue(directory, "CatalogMiss", "directory was not in the captured catalog")})
+end
+
+function Captured:read(filename: string, max_bytes: integer): diagnostic.Result<|string|>
+  const bytes? = self.bytes[filename]
+  if not bytes then return diagnostic.Result.failed({issue(filename, "CatalogMiss", "file was not in the captured catalog")}) end
+  if #bytes > max_bytes then return oversized(filename, max_bytes) end
+  return diagnostic.Result.ok(bytes)
+end
+
+local record Catalog
+  const roots: const {string}
+  const target: target.TargetSpec
+  const overlays: const {analysis.Overlay}
+  const owners: {string: string}
+  const files: Captured
+end
+
+local record Probe
+  const owner: string
+  const hole: source.Span
+  result: checker.Observation?
+end
+
+local function Catalog:transform(request: analysis.CompletionRequest, file: source.SourceFile): const {analysis.Overlay}
+  const edits: {analysis.Overlay} = {analysis.Overlay.replace(file)}
+  const seen: {string: boolean} = {[file.canonical_path] = true}
+  for i = 1, #request.overlays do
+    const edit = request.overlays[i]
+    if edit:path() ~= file.canonical_path then
+      seen[edit:path()] = true
+      edits[#edits + 1] = edit
+    end
+  end
+  for i = 1, #self.overlays do
+    const original = self.overlays[i]
+    if not seen[original:path()] then edits[#edits + 1] = original end
+  end
+  return edits as const {analysis.Overlay}
+end
+
+local function Graph:seed(current: Job, owner: string, edits: const {analysis.Overlay})
+  -- Unchanged dependencies are already checked. An edit invalidates its
+  -- consumers in dependency order. A new family member requires reselection.
+  const changed: {string: boolean} = {[owner] = true}
+  for i = 1, #edits do
+    const module? = self.catalog.owners[edits[i]:path()]
+    if not module then return end
+    changed[module] = true
+  end
+  for i = 1, #self.ordered do
+    const module = self.ordered[i].checked
+    const imports = module:declared_interface().imports
+    for j = 1, #imports do
+      if changed[imports[j].name] then changed[module.name] = true; break end
+    end
+    if not changed[module.name] then current.selected[module.name] = State.checked(module) end
+  end
+end
+
+local function Catalog:revision(base: analysis.Analysis, filename: string): source.SourceFile?
+  const tree? = base:syntax(filename)
+  if tree then return tree.file end
+  -- A failed parse has no tree, but the overlay revision is still known.
+  for i = 1, #self.overlays do
+    case self.overlays[i]
+    when replace(file) then if file.canonical_path == filename then return file end
+    end
+  end
+  return nil
+end
+
+--- Check one disposable hole against the captured dependency catalog. A miss
+-- is unresolved and never asks a live resolver or Clang worker for new data.
+function Graph:complete(request: analysis.CompletionRequest, cancel: diagnostic.Cancel): diagnostic.Result<|analysis.Completion|>
+  checkpoint(cancel)
+  for i = 1, #request.overlays do
+    case request.overlays[i]
+    when replace(file) then
+      const captured? = self.catalog:revision(request.base, file.canonical_path)
+      if captured and (file.revision < captured.revision or
+                       (file.revision == captured.revision and file.bytes ~= captured.bytes)) then
+        return diagnostic.Result.failed({issue(file.canonical_path, "StaleOverlay", "edit is not a newer revision of the captured source")})
+      end
+    end
+  end
+  const prepared = take(analysis.prepare(request), cancel)
+  const owner? = self.catalog.owners[request.caret.canonical_path]
+  if not owner or not prepared.hole then return diagnostic.Result.ok(prepared:finish(nil)) end
+  const base = self.catalog
+  const edits = base:transform(request, prepared.file)
+  const inputs = take(sources(base.files, base.roots, base.target.source_label, edits), cancel)
+  const probe = Probe(owner, prepared.hole, nil)
+  -- Never modify the snapshot during a speculative request.
+  const ephemeral = Catalog(base.roots, base.target, edits, {}, base.files)
+  const current = job(inputs, ephemeral, cancel, nil, probe)
+  self:seed(current, owner, request.overlays)
+  current:visit(owner)
+  checkpoint(cancel)
+  return diagnostic.Result.ok(prepared:finish(probe.result))
+catch
+  if not (error is Stop) then raise end
+  case error as Stop
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+end

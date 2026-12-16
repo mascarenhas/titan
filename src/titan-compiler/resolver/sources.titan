@@ -20,7 +20,6 @@ record Sources
   local const label: target.SourceLabel
   local const edits: {string: analysis.Overlay}
   local const additions: {string: {string}}
-  local const edited: boolean
 end
 
 local function Sources.new(files: Files, roots: const {string}, label: target.SourceLabel,
@@ -32,7 +31,7 @@ local function Sources.new(files: Files, roots: const {string}, label: target.So
     edits[name] = overlay
     case overlay when replace() then add_path(additions, name) end
   end
-  return { files = files, roots = roots, label = label, edits = edits, additions = additions, edited = #overlays > 0 }
+  return { files = files, roots = roots, label = label, edits = edits, additions = additions }
 end
 
 function sources(files: Files, roots: const {string}, label: target.SourceLabel,
@@ -90,9 +89,9 @@ local function Sources:inspect(filename: string, cancel: diagnostic.Cancel): Ent
 end
 
 local function Sources:canonical(directory: string, cancel: diagnostic.Cancel): string
-  if not self.edited then return directory end
-  -- A new unsaved folder can sit under a relative or symlinked tree root.
-  -- Resolve its nearest existing ancestor before matching canonical overlays.
+  -- Record the nearest existing ancestor even in an unedited generation.
+  -- The next request can add a new family under a relative or symlinked root
+  -- and must recover its canonical directory without consulting the live host.
   local cursor, tail = directory, ""
   while true do
     case take(self.files:inspect(cursor), cancel)
