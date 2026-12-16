@@ -787,6 +787,41 @@ function item():integer return lib.IntBox(4).item end]], checker.Imported.public
   test.assert(returned(remote.functions[2].body).ty:same(types.Type.integer()))
 end
 
+function test_forward_and_cyclic_constraints(_: test.Context)
+  const api = "interface Read<|T|> function get():T end "
+  const self = reject(api .. "record Bad<|T:Read<|T|>|> x:T end", "CyclicConstraint")
+  test.assert(self.span:text() == "Read<|T|>" and self.message == "type error: cyclic type parameter constraints involving 'T'")
+  const mutual = reject(api .. "function bad<|A:Read<|B|>, B:Read<|A|>|>() end", "CyclicConstraint")
+  test.assert(mutual.message == "type error: cyclic type parameter constraints involving 'A', 'B'")
+  reject(api .. "function bad<|A:Read<|{B}|>, B:Read<|function():A|>|>() end", "CyclicConstraint")
+  const module = program(api .. [[function f<|A:Read<|B|>,B:Read<|C|>,C:Read<|integer|>|>() end
+function call() f() end]])
+  case module.functions[2].body.statements[1].kind
+  when evaluate(expr) then
+    const args = applied(call(expr)).function_args
+    test.assert(args[1]:display() == "app.Read<|app.Read<|app.Read<|integer|>|>|>")
+    test.assert(args[2]:display() == "app.Read<|app.Read<|integer|>|>" and args[3]:display() == "app.Read<|integer|>")
+  else raise "missing closed call" end
+end
+
+function test_forward_aliased_owners(_: test.Context)
+  const module = program([[type Crate=Box
+type IntBox=Crate<|integer|>
+record Box<|T|> const item:T end
+type Reader=Read
+record Store<|S:Reader<|integer|>|> source:S end
+interface Read<|T|> function get():T end
+function produce():IntBox return Crate(7) end]])
+  test.assert(returned(module.functions[3].body).ty:display() == "app.Box<|integer|>")
+  const entries = module:declared_interface().exports
+  case entries[5] when record_type(_, _, _, _, scheme) then
+    test.assert(scheme.parameters[1].constraint:display() == "app.Read<|integer|>")
+  else raise "lost a constraint declared before its interface" end
+  const collision = "interface Foo function ping() end local Foo=1 "
+  reject(collision .. "function Foo:bar() end", "UnknownOwner")
+  reject(collision .. "function Foo.bar() end", "UnknownOwner")
+end
+
 function test_constrained_application(_: test.Context)
   const api = [[interface Read<|T|> function get():T end
 record Box<|T|> const item:T end

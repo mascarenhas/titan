@@ -91,8 +91,12 @@ end
 local function State:declare_member(decl: syntax.Decl, order: integer, class: syntax.Identifier,
                                      id: syntax.Identifier, method: boolean, sig: syntax.SignatureSyntax)
   const owner? = self.nominals[class.text]
-  if not owner or not self.first[class.text] then
-    self:problem(decl.span, "UnknownOwner", "record or union '" .. class.text .. "' not declared")
+  if not owner or is_interface(owner) or not self.first[class.text] then
+    const member = method and "method declaration '" .. class.text .. ":" or "record function declaration '" .. class.text .. "."
+    const declared = self.first[class.text] ~= nil
+    const prefix = declared and "member referenced by " or "record referenced by "
+    const reason = declared and "' is not a record" or "' does not exist"
+    self:problem(decl.span, "UnknownOwner", prefix .. member .. id.text .. reason)
     return
   end
   const key = member_key(owner, id.text)
@@ -189,6 +193,11 @@ local function State:interface_signature(decl: syntax.Decl, name: syntax.Identif
       end
     end
     seen[id.text] = kind
+  end
+  if #fields > 65533 then
+    self:problem(decl.span, "InterfaceFieldLimit", "interface '" .. name.text .. "' declares " .. #fields ..
+                 " fields but at most 65533 are supported")
+    return
   end
   if before ~= #self.issues or #members ~= #fields + #methods then return end
   self.owners[owner_key(owner)] = types.Export.interface_type(owner, fields as const {types.Field},

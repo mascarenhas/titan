@@ -206,8 +206,17 @@ local function Selection:defaults(set: Inference?)
       if not constraint then set:bind(i, value_type) end
     end
   end
-  for i = 1, #set.scheme.parameters do
-    if not set.args[i] then set:bind(i, self:known(set.scheme.parameters[i].constraint)) end
+  -- Declarations permit forward references. Only substitute a bound whose
+  -- own inputs have closed, never place an inference leaf in an Application.
+  while not set:complete() do
+    const before = set.selected
+    for i = 1, #set.scheme.parameters do
+      if not set.args[i] then
+        const bound = self:known(set.scheme.parameters[i].constraint)
+        if not self:open(bound) then set:bind(i, bound) end
+      end
+    end
+    if before == set.selected then raise "cyclic constraint reached a checked generic application" end
   end
 end
 
@@ -262,11 +271,11 @@ local function Frame:applied_alias(expr: syntax.Expr): types.Type?
   return nil
 end
 
-local function forwards_owner(scheme: types.Scheme, args: const {types.Type}): boolean
-  if #args ~= #scheme.parameters then return false end
+local function forwards_owner(owner: types.Binder, args: const {types.Type}): boolean
+  if #args ~= owner.arity then return false end
   for i = 1, #args do
     case args[i]
-    when parameter(binder, ordinal) then if not binder:same(scheme.binder) or ordinal ~= i - 1 then return false end
+    when parameter(binder, ordinal) then if not binder:same(owner) or ordinal ~= i - 1 then return false end
     else return false
     end
   end
@@ -290,7 +299,7 @@ local function Frame:explicit_arguments(use: Selection?, expr: syntax.Expr, oute
   if namespace and owner then
     const closed? = self:applied_alias(namespace)
     if closed then case closed when nominal(_, args) then
-      if not forwards_owner(owner.scheme, args) then
+      if not forwards_owner(owner.scheme.binder, args) then
         if owner_args then
           self.state:problem(at, "ClosedAlias", "a concrete type alias cannot receive type arguments")
           return false

@@ -144,7 +144,10 @@ end
 local function Frame:case_arm(owner: types.Owner, variant: types.Variant, arm: syntax.CaseArm,
                                ctx: types.Substitution?): CaseArm
   const names: {CaseBinding} = {}
-  for i = 1, #arm.bindings do names[i] = self:case_binding(owner, variant, ctx, arm.bindings[i], i, arm.is_named) end
+  for i = 1, #arm.bindings do
+    const binding? = self:case_binding(owner, variant, ctx, arm.bindings[i], i, arm.is_named)
+    if binding then names[#names + 1] = binding end
+  end
   const ctor = variant.constructor
   self.state:fact(arm.name.span, Symbol(ctor:qualified_name(), SymbolKind.declaration(owner.module,
                   types.Export.func(ctor)), nil, nil, 0), types.Type.callable(ctor.declared))
@@ -207,7 +210,7 @@ local function Frame:dispatch(subject: Expression, shape: types.Export, owner: t
                            "', previous one at " .. location(previous))
       else seen[key], matched = arm.span, matched + 1 end
       const child = self:fork()
-      arms[i] = child:case_arm(owner, variant, arm, ctx)
+      arms[#arms + 1] = child:case_arm(owner, variant, arm, ctx)
       exits:add(child)
     end
   end

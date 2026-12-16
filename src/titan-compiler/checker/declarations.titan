@@ -118,11 +118,77 @@ local function State:parameter_scope(owner: types.Owner?, kind: types.BinderKind
   return TypeScope(parent, binder, written, names, nil)
 end
 
+-- Every binder in this list was reserved before resolving a single bound.
+-- Walk same-scope references only; enclosing owner parameters are rigid.
+local record Constraints
+  const binder: types.Binder
+  const params: {types.Parameter}
+  const path: {integer}
+  const position: {integer}
+  const cyclic: {boolean}
+end
+
+local function Constraints:references(ty: types.Type?, seen: {types.Type:boolean})
+  if not ty or seen[ty] then return end
+  seen[ty] = true
+  case ty
+  when parameter(binder, ordinal) then
+    if self.binder:same(binder) then self:visit(ordinal + 1) end
+  when nominal(_, args) then for i = 1, #args do self:references(args[i], seen) end
+  when option(base) then self:references(base, seen)
+  when array(_, element) then self:references(element, seen)
+  when map(key, item) then self:references(key, seen); self:references(item, seen)
+  when callable(sig) then
+    for i = 1, #sig.inputs do self:references(sig.inputs[i], seen) end
+    for i = 1, #sig.results do self:references(sig.results[i], seen) end
+    self:references(sig.vararg, seen)
+    self:references(sig.flex, seen)
+  end
+end
+
+local function Constraints:visit(i: integer)
+  const at? = self.position[i]
+  if at then
+    if at > 0 then for j = at, #self.path do self.cyclic[self.path[j]] = true end end
+    return
+  end
+  const bound? = self.params[i].constraint
+  if bound then
+    const next = #self.path + 1
+    self.position[i], self.path[next] = next, i
+    self:references(bound, {})
+    self.path[next] = nil
+  end
+  self.position[i] = 0
+end
+
+local function State:reject_cycles(scope: TypeScope, params: {types.Parameter})
+  const graph = Constraints(scope.binder, params, {}, {}, {})
+  for i = 1, #params do graph:visit(i) end
+  for first = 1, #params do
+    if graph.cyclic[first] then
+      const names = strings.writer()
+      defer names:close()
+      for i = first, #params do
+        if graph.cyclic[i] then
+          if i > first then names:write(", ") end
+          names:write("'" .. params[i].name .. "'")
+          params[i] = types.Parameter(params[i].name, nil)
+        end
+      end
+      self:problem(scope.written[first].constraint.span, "CyclicConstraint",
+                   "cyclic type parameter constraints involving " .. names:drain())
+      return
+    end
+  end
+end
+
 local function State:finish_scope(context: TypeScope)
   if context.scheme then return end
   const saved? = self.defs.current
   self.defs.current = context
   const params: {types.Parameter} = {}
+  local constrained = false
   for i = 1, #context.written do
     const item = context.written[i]
     local bound: types.Type?
@@ -138,8 +204,10 @@ local function State:finish_scope(context: TypeScope)
         end
       end
     end
+    if bound then constrained = true end
     params[i] = types.Parameter(item.name.text, bound)
   end
+  if constrained then self:reject_cycles(context, params) end
   self.defs.current = saved
   context.scheme = types.Scheme(context.binder, params as const {types.Parameter})
 end
@@ -236,11 +304,18 @@ local function State:finish_applications()
   for i = 1, #self.defs.pending do self:check_owner_use(self.defs.pending[i]) end
 end
 
+local function State:owner_binder(owner: types.Owner): types.Binder?
+  if owner.module == self.module.name then
+    const scope? = self.defs.parameters[owner.name]
+    return scope and scope.binder
+  end
+  const scheme? = self:owner_scheme(owner)
+  return scheme and scheme.binder
+end
+
 local function State:annotation_application(id: syntax.Identifier, owner: types.Owner,
                                             args: syntax.TypeArguments?): types.Type?
-  const scheme? = self:owner_scheme(owner)
-  const local_scope? = owner.module == self.module.name and self.defs.parameters[owner.name]
-  const binder? = (scheme and scheme.binder) or (local_scope and local_scope.binder)
+  const binder? = self:owner_binder(owner)
   const arity = binder and binder.arity or 0
   local items: const {types.Type} = {}
   if args then
@@ -254,8 +329,9 @@ local function State:annotation_application(id: syntax.Identifier, owner: types.
     items = actuals
   elseif binder and self.defs.forwarding then
     const rigid: {types.Type} = {}
+    const scheme? = self:owner_scheme(owner)
     for i = 1, arity do
-      const label? = scheme and scheme.parameters[i].name
+      const label = scheme and scheme.parameters[i].name or self.defs.parameters[owner.name].written[i].name.text
       rigid[i] = types.Type.parameter(binder, i - 1, label)
     end
     items = rigid as const {types.Type}
@@ -278,8 +354,8 @@ local function State:alias_application(id: syntax.Identifier, target: types.Type
                                        args: syntax.TypeArguments?): types.Type?
   case target
   when nominal(owner, fixed) then
-    const scheme? = self:owner_scheme(owner)
-    if scheme and forwards_owner(scheme, fixed) then return self:annotation_application(id, owner, args) end
+    const binder? = self:owner_binder(owner)
+    if binder and forwards_owner(binder, fixed) then return self:annotation_application(id, owner, args) end
   end
   if args then
     self:problem(id.span, "ClosedAlias", "a concrete type alias cannot receive type arguments")
