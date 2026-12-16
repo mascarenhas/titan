@@ -164,6 +164,21 @@ local function Module:adjustment(from: types.Type, to: types.Type, plan: types.A
       self:adapter(adapter, test_only, span)
       return
     end
+  when unwrap(concrete) then
+    -- `I? is R` tests the original value, including nil. It neither forces
+    -- presence nor asks whether an unrelated R could implement I.
+    case from:required()
+    when nominal(source_owner) then
+      case source_owner.kind
+      when interface_type() then
+        case concrete
+        when nominal(target) then
+          const key = qualify(target.module, target.name)
+          const expected = self.physical and types.Type.nominal(target, {}) or concrete
+          if to:same(expected) and (self.records[key] ~= nil or self.unions[key] ~= nil) then return end
+        end
+      end
+    end
   when wrapper(concrete, interface_type) then
     -- The executable Def sees a single nominal carrier. Its checked plan
     -- still chooses the exact applied pair, not any pair with those owners.

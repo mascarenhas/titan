@@ -15,6 +15,34 @@ local function applied_call(block: tir.Block, name: string): (types.Application,
   else raise "missing application to " .. name end
 end
 
+function test_optional_interface_downcast_preserves_absence(_: test.Context)
+  const ir = compile([[interface Size count:integer end
+    record Other label:string end
+    union Answer no() end
+    function accepts(view:Size?):boolean return view is Other end
+    function cast(view:Size?):Answer return view as Answer end]])
+  test.assert(#ir.witnesses == 0)
+  const predicate = ir.functions[#ir.functions - 1].entry
+  const body = predicate:body()
+  test.assert(#body.instructions == 1 and returned(predicate)[1] == body.instructions[1].outputs[1])
+  case body.instructions[1].op
+  when type_test(input, target, plan) then
+    case plan
+    when unwrap(ty) then test.assert(input == body.parameters[1] and target:same(ty) and ty:display() == "app.Other")
+    else raise "missing identity predicate" end
+  else raise "optional predicate forced its receiver" end
+  const cast = ir.functions[#ir.functions].entry
+  const op = invoke(cast)
+  case op
+  when adjust(input, target, plan) then
+    case plan
+    when unwrap(ty) then
+      test.assert(input == cast:body().parameters[1] and target:same(ty) and ty:display() == "app.Answer")
+      test.assert(tir.effects(op).raises and not tir.effects(op).fresh_identity)
+    else raise "not an identity downcast" end
+  else raise "unexpected pre-projection before downcast" end
+end
+
 function test_deferred_result_keeps_rigid_binding(_: test.Context)
   const module = compile([[function id<|T|>(x:T):T
     defer do end

@@ -103,6 +103,7 @@ function effects(op: Op): abi.Effects
     case plan
     when view() then return pure
     when array_check() then return guard
+    when unwrap() then return guard
     else return construction end
   when type_test() then return read
   when c_bytes(_, _, test_only) then return test_only and read or poll:effects()
