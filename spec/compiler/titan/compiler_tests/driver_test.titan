@@ -101,6 +101,63 @@ function test_cancelled_generation_does_not_replace_catalog(_: test.Context)
   failed(compiler:build(build.Request({"client"}, "not-created", build.Product.objects(), false), active), "AnalysisOnly")
 end
 
+local function packet_source(x: string): string
+  return [[union Packet<|T|> moved(x:T,text:string) empty() end
+function create():Packet<|integer|>
+    return Packet<|integer|>.moved{x=]] .. x .. [[,text="ready"}
+end]]
+end
+local const packet_path = path.normalize("src/packets.titan")
+local const packet_request = analysis.Request({"packets"}, {})
+
+local function packet_session(): driver.Session
+  const files = resolver.memory({[packet_path] = packet_source("1")})
+  return ok(driver.open(driver.Config({"src"}, {}, nil, nil), files, destination()))
+end
+
+local function require_new_source(compiler: driver.Session)
+  failed(compiler:build(build.Request({"packets"}, "not-created", build.Product.objects(), true), active), "AnalysisOnly")
+  const removed = analysis.Request({"packets"}, {analysis.Overlay.remove(packet_path)})
+  const missing = ok(compiler:analyze(removed, active))
+  test.assert(#missing.issues == 1 and label(missing.issues[1]) == "MissingModule")
+  failed(missing:checked("packets"), "MissingModule")
+end
+
+local function failed_packet(compiler: driver.Session, revision: integer): string
+  const edit = source.SourceFile(packet_path, packet_path, packet_source('"wrong"'), revision)
+  const result = ok(compiler:analyze(analysis.Request({"packets"}, {analysis.Overlay.replace(edit)}), active))
+  failed(result:checked("packets"), "TypeMismatch")
+  case result.issues[1].reason
+  when located(issue) then
+    test.assert(issue.span.file.revision == revision)
+    test.assert(strings.find(issue.message, "expected integer but found string") ~= nil)
+    return issue:format()
+  else raise "unlocated generic argument diagnostic" end
+end
+
+function test_failed_generic_analysis_is_not_a_build_cache(_: test.Context)
+  const compiler = packet_session()
+  defer compiler:close()
+  const first = failed_packet(compiler, 2)
+  require_new_source(compiler)
+  test.assert(failed_packet(compiler, 3) == first)
+  const fixed = ok(compiler:analyze(packet_request, active))
+  test.assert(#fixed.issues == 0 and ok(fixed:checked("packets")).name == "packets")
+end
+
+function test_checked_generic_analysis_is_not_a_build_cache(_: test.Context)
+  const compiler = packet_session()
+  defer compiler:close()
+  const saved = ok(compiler:analyze(packet_request, active))
+  const checked = ok(saved:checked("packets"))
+  require_new_source(compiler)
+  failed_packet(compiler, 2)
+  const rechecked = ok(compiler:analyze(packet_request, active))
+  test.assert(#rechecked.issues == 0 and rechecked.generation > saved.generation)
+  test.assert(ok(saved:checked("packets")) == checked and #saved.issues == 0)
+  test.assert(ok(rechecked:checked("packets")).name == checked.name)
+end
+
 function test_reject_wrong_destination_without_query(_: test.Context)
   const spec = destination()
   const wrong = target.TargetSpec(spec.source_label, "other-triple", spec.cpu, spec.features, spec.data_layout, spec.object_format,

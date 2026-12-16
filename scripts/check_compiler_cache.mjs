@@ -2,7 +2,7 @@
 // service. Each mutation runs incrementally, then independently from empty.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openSeed } from './compiler_seed.mjs';
@@ -138,6 +138,49 @@ for (const [label, pack] of [['linux', native], ['browser', browser]]) {
     text(producer, implementation);
     build([], all);
   }]]);
+
+  const packets = join(src, 'packets.titan');
+  const create = x => `union Packet<|T|> moved(x:T,text:string) empty() end
+function create():Packet<|integer|>
+    return Packet<|integer|>.moved{x=${x},text="ready"}
+end`;
+  const packetArgs = ['-c', 'packets'];
+  await runCases(join(root, `analysis-${label}.log`), [
+    ['cli.cache.test_invalid_generic_recheck', () => {
+      text(packets, create('"wrong"'));
+      const analysis = spawnSync(cli, ['--lint', '--target-pack', resolve(pack), '-t', 'authored', 'packets'],
+        { cwd, env, encoding: 'utf8' });
+      assert.equal(analysis.status, 1, analysis.stderr);
+      assert.equal(analysis.stdout, '');
+      const failed = call('invalid', packetArgs, true, 1);
+      assert.match(failed, /packets\.titan:3:36: .*expected integer but found string/);
+      assert.equal(failed, analysis.stderr);
+      assert(!existsSync(join(cwd, 'invalid/packets.o')));
+      unlinkSync(packets);
+      assert.match(call('invalid', packetArgs, true, 1), /source module 'packets' not found/);
+      text(packets, create('"wrong"'));
+      assert.equal(call('invalid', packetArgs, true, 1), failed);
+      text(packets, create(1));
+      assert.deepEqual(symbols(call('invalid', packetArgs), 'compiled'), ['packets']);
+      assert.deepEqual(symbols(call('invalid', packetArgs), 'reused'), ['packets']);
+    }],
+    ['cli.cache.test_valid_generic_recheck', () => {
+      text(packets, create(1));
+      assert.deepEqual(symbols(call('valid', packetArgs), 'compiled'), ['packets']);
+      const object = join(cwd, 'valid/packets.o');
+      const original = readFileSync(object);
+      unlinkSync(packets);
+      assert.match(call('valid', packetArgs, true, 1), /source module 'packets' not found/);
+      text(packets, create('"wrong"'));
+      assert.match(call('valid', packetArgs, true, 1), /expected integer but found string/);
+      assert(readFileSync(object).equals(original));
+      text(packets, create(2));
+      assert.deepEqual(symbols(call('valid', packetArgs), 'compiled'), ['packets']);
+      assert(!readFileSync(object).equals(original));
+      call('clean-packets', packetArgs, false);
+      compare('valid', 'clean-packets', 'packets.o');
+    }],
+  ]);
 
   const privateBody = n => `local function local_value(): integer return ${n} end`;
   const helper = (owner, n) => `local data = import '${owner}'\n${privateBody(n)}\nfunction answer(): integer return data.answer() end`;
