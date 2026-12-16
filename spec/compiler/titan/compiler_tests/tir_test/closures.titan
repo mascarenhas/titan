@@ -19,6 +19,43 @@ local function cell_home(source_value: tir.CaptureSource): tir.Home
   else raise "mutable capture became a copy" end
 end
 
+local function restore(ty: types.Type, requirement: types.Requirement?, overlay: types.Export?,
+                       boxed: boolean?): diagnostic.Result<|verifier.VerifiedModule|>
+  const spec, span = destination(), location()
+  const symbol, entry = scalar_symbol({}, {}), tir.Block(span)
+  const role = tir.Role.lambda(1, {tir.Capture(ty, boxed == true)}, nil, nil)
+  -- A write-only slot still participates in the transfer manifest.
+  entry:seal(tir.Body(hidden(span) as const {tir.Def}, {}, tir.Term.ret({})))
+  const fn = tir.Func(symbol, role, abi.signature(symbol, spec), entry, {entry}, {}, {})
+  const view = types.InterfaceSnapshot("app", spec.abi_key, {}, {types.Import("lib", overlay ~= nil)}, {}, {}, {})
+  const shapes: {types.Export}, needs: {types.Requirement}, layouts: {types.Layout} = {}, {}, {}
+  if overlay then
+    shapes[1] = overlay
+    case overlay when record_type(id, fields) then layouts[1] = abi.layout(id, fields, spec) end
+  end
+  if requirement then needs[1] = requirement end
+  const ir = tir.TirModule("app", spec, tir.Phase.physical(), view, needs as const {types.Requirement},
+                           {fn}, nil, {}, {}, layouts as const {types.Layout}, {}, {}, shapes as const {types.Export})
+  return verifier.physical(ir, After(nil))
+end
+
+function test_restore_checks_each_nominal_capture_shape(_: test.Context)
+  const record_id = types.Owner("lib", "Token", types.OwnerKind.record_type())
+  const union_id = types.Owner("lib", "Token", types.OwnerKind.union_type())
+  const iface = types.Owner("lib", "Token", types.OwnerKind.interface_type())
+  const token = types.Type.nominal(record_id, {})
+  const methods = types.Requirement.interface_shape(iface, {}, {})
+  rejected(restore(token:optional(), nil, nil, true), "CaptureShape")
+  rejected(restore(token, methods), "CaptureShape")
+  rejected(restore(types.Type.nominal(union_id, {}), nil), "CaptureShape")
+  rejected(restore(types.Type.nominal(iface, {}), types.Requirement.record_shape(record_id, {}, false)), "CaptureShape")
+  const view = ok(restore(types.Type.nominal(iface, {}), methods)).ir
+  test.assert(view.requirements[1] == methods)
+  const source_record = types.Export.record_type(record_id, {}, false, nil)
+  const private = ok(restore(token:optional(), nil, source_record, true)).ir
+  test.assert(private.source_shapes[1] == source_record and #private.requirements == 0)
+end
+
 function test_sibling_closures_share_one_cell(_: test.Context)
   const ir = compile([[function make(first:integer, second:integer):function():integer
     local current=first

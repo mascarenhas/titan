@@ -13,6 +13,22 @@ local function capture_shape(role: tir.Role, index: integer, boxed: boolean, phy
   raise problem(span, "CaptureSlot", "capture ordinal or storage class does not match its lambda")
 end
 
+-- Transfer restores each slot, even if the lambda never reads it. Only a
+-- nominal (possibly optional) checks a metatable; a container of nominals
+-- does not check its elements at this boundary.
+local function Module:restore_shape(ty: types.Type, span: source.Span)
+  case ty:required()
+  when nominal(id) then
+    const key = qualify(id.module, id.name)
+    case id.kind
+    when record_type() then if self.records[key] and not self.interfaces[key] then return end
+    when union_type() then if self.unions[key] then return end
+    when interface_type() then if self.interfaces[key] then return end
+    end
+    raise problem(span, "CaptureShape", "no matching declaration for captured " .. key)
+  end
+end
+
 local function Graph:capture(ordinal: integer, boxed: boolean, span: source.Span): types.Type
   return capture_shape(self.fn.role, ordinal, boxed, self.module.physical, span)
 end

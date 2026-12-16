@@ -219,6 +219,13 @@ local function Module:collect()
       end
       if #captures > 250 then raise problem(fn.entry.span, "CaptureCount", "closure cannot fit the strict entry trailer") end
       dense(captures, fn.entry.span)
+      if self.physical then
+        for j = 1, #captures do
+          local ty = captures[j].ty
+          if owner or member then ty = types.erase(ty, owner, member) end
+          self:restore_shape(ty, fn.entry.span)
+        end
+      end
       if not types.erase_signature(fn.symbol.declared, owner, member):same(fn.symbol.erased) then
         raise problem(fn.entry.span, "LambdaSignature", "lambda erasure does not match its lexical scopes")
       end
