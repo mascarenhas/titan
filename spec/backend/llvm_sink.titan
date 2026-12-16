@@ -1,0 +1,113 @@
+-- One portable producer, two encodings. The benchmark wire uses byte-sized
+-- registers in four spaces: types, values, blocks and debug metadata.
+local os = import "os"
+local strings = import "string"
+
+local function commands(out: strings.StringWriter, name: string)
+  -- Function and parameter attributes. Index 255 denotes the function itself.
+  out:write("F" .. strings.char(1, 6) .. name .. "\0")
+  out:write("A" .. strings.char(1, 255, 0) .. "noinline\0")
+  out:write("A" .. strings.char(1, 255, 2) .. "uwtable\0")
+  out:write("A" .. strings.char(1, 3, 0) .. "signext\0")
+  out:write("A" .. strings.char(1, 4, 0) .. "zeroext\0")
+  for i = 0, 3 do out:write("p" .. strings.char(i + 2, 1, i)) end
+  -- A lexical block at the call site and an inlined subprogram.
+  out:write("D" .. strings.char(3, 1, 2, 10) .. name .. "\0")
+  out:write("D" .. strings.char(4, 1, 2, 30) .. "adjust\0")
+  out:write("d" .. strings.char(1, 3))
+  out:write("L" .. strings.char(5, 3, 1, 12, 3))
+  out:write("l" .. strings.char(6, 5, 13, 5, 0))
+  out:write("l" .. strings.char(7, 4, 31, 7, 6))
+  out:write("l" .. strings.char(8, 3, 11, 3, 0))
+  out:write("l" .. strings.char(9, 3, 15, 5, 0))
+  out:write("l" .. strings.char(10, 3, 17, 3, 0))
+  for i = 1, 4 do out:write("B" .. strings.char(i, 1)) end
+  out:write("b" .. strings.char(1, 8))
+  out:write("g" .. strings.char(6, 5, 2, 1))
+  out:write("r" .. strings.char(7, 3, 6, 4))
+  out:write("?" .. strings.char(5, 2, 3))
+  out:write("b" .. strings.char(2, 7))
+  out:write("c" .. strings.char(8, 7, 3, 2, 4, 5))
+  out:write("A" .. strings.char(8, 1, 0) .. "signext\0")
+  out:write("A" .. strings.char(8, 2, 0) .. "zeroext\0")
+  out:write("+" .. strings.char(9, 7, 8))
+  out:write("j" .. strings.char(4))
+  out:write("b" .. strings.char(3, 9))
+  out:write("x" .. strings.char(10, 4, 3))
+  out:write("-" .. strings.char(11, 7, 10))
+  out:write("j" .. strings.char(4))
+  out:write("b" .. strings.char(4, 10))
+  out:write("h" .. strings.char(12, 3))
+  out:write("e" .. strings.char(12, 9, 2))
+  out:write("e" .. strings.char(12, 11, 3))
+  out:write("w" .. strings.char(12, 6, 4))
+  out:write("R" .. strings.char(12))
+end
+
+local function binary(count: integer): string
+  const out = strings.writer()
+  out:write("TLO\1")
+  out:write("m" .. strings.char(4) .. "Dwarf Version\0")
+  out:write("m" .. strings.char(3) .. "Debug Info Version\0")
+  out:write("f" .. strings.char(1) .. "sink.titan\0/src\0")
+  out:write("u" .. strings.char(1) .. "Titan\0")
+  out:write("t" .. strings.char(2, 1))
+  out:write("i" .. strings.char(1, 1))
+  out:write("i" .. strings.char(2, 8))
+  out:write("i" .. strings.char(3, 32))
+  out:write("P" .. strings.char(4))
+  out:write("S" .. strings.char(5, 2, 2, 3))
+  out:write("T" .. strings.char(6, 3, 4, 4, 4, 2, 1))
+  out:write("T" .. strings.char(7, 3, 2, 2, 1))
+  for i = 1, count do commands(out, "update_" .. i) end
+  return out:drain()
+end
+
+local function assembly(count: integer): string
+  const out = strings.writer()
+  out:write([[source_filename = "sink.titan"
+!llvm.module.flags = !{!0, !1}
+!llvm.dbg.cu = !{!2}
+!0 = !{i32 2, !"Dwarf Version", i32 4}
+!1 = !{i32 2, !"Debug Info Version", i32 3}
+!2 = distinct !DICompileUnit(language: DW_LANG_C99, file: !3, producer: "Titan", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)
+!3 = !DIFile(filename: "sink.titan", directory: "/src")
+!4 = !DISubroutineType(types: !5)
+!5 = !{}
+]])
+  for i = 1, count do
+    const name = "update_" .. i
+    const base = i * 8
+    out:write("define i32 @" .. name .. "(ptr %s, ptr %f, i8 signext %n, i1 zeroext %flag) noinline uwtable !dbg !" .. base .. " {\n")
+    out:write("entry:\n  %p = getelementptr inbounds { i8, i32 }, ptr %s, i32 0, i32 1, !dbg !" .. (base + 5) .. "\n")
+    out:write("  %v = load i32, ptr %p, align 4, !dbg !" .. (base + 5) .. "\n")
+    out:write("  br i1 %flag, label %yes, label %no, !dbg !" .. (base + 5) .. "\n")
+    out:write("yes:\n  %called = call i32 %f(i8 signext %n, i1 zeroext %flag), !dbg !" .. (base + 4) .. "\n")
+    out:write("  %plus = add i32 %v, %called, !dbg !" .. (base + 4) .. "\n")
+    out:write("  br label %exit, !dbg !" .. (base + 4) .. "\n")
+    out:write("no:\n  %wide = sext i8 %n to i32, !dbg !" .. (base + 6) .. "\n")
+    out:write("  %minus = sub i32 %v, %wide, !dbg !" .. (base + 6) .. "\n")
+    out:write("  br label %exit, !dbg !" .. (base + 6) .. "\n")
+    out:write("exit:\n  %result = phi i32 [ %plus, %yes ], [ %minus, %no ], !dbg !" .. (base + 7) .. "\n")
+    out:write("  store i32 %result, ptr %p, align 4, !dbg !" .. (base + 7) .. "\n")
+    out:write("  ret i32 %result, !dbg !" .. (base + 7) .. "\n}\n")
+    out:write("!" .. base .. ' = distinct !DISubprogram(name: "' .. name .. '", scope: !3, file: !3, line: 10, type: !4, scopeLine: 10, spFlags: DISPFlagDefinition, unit: !2, retainedNodes: !5)\n')
+    out:write("!" .. (base + 1) .. ' = distinct !DISubprogram(name: "adjust", scope: !3, file: !3, line: 30, type: !4, scopeLine: 30, spFlags: DISPFlagDefinition, unit: !2, retainedNodes: !5)\n')
+    out:write("!" .. (base + 2) .. " = distinct !DILexicalBlock(scope: !" .. base .. ", file: !3, line: 12, column: 3)\n")
+    out:write("!" .. (base + 3) .. " = !DILocation(line: 13, column: 5, scope: !" .. (base + 2) .. ")\n")
+    out:write("!" .. (base + 4) .. " = !DILocation(line: 31, column: 7, scope: !" .. (base + 1) .. ", inlinedAt: !" .. (base + 3) .. ")\n")
+    out:write("!" .. (base + 5) .. " = !DILocation(line: 11, column: 3, scope: !" .. base .. ")\n")
+    out:write("!" .. (base + 6) .. " = !DILocation(line: 15, column: 5, scope: !" .. base .. ")\n")
+    out:write("!" .. (base + 7) .. " = !DILocation(line: 17, column: 3, scope: !" .. base .. ")\n")
+  end
+  return out:drain()
+end
+
+function main(args: {string}): integer
+  local count = 1
+  if args[2] == "batch" then count = 32 end
+  if args[1] == "ops" then os.stdout:write(binary(count))
+  elseif args[1] == "text" then os.stdout:write(assembly(count))
+  else raise "expected ops or text" end
+  return 0
+end
