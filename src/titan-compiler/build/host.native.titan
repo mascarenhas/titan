@@ -132,10 +132,16 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
       const exports = strings.writer()
       defer exports:close()
       exports:write("EXPORTS\n")
-      for i = 1, #self.symbols do
-        const stem = self.symbols[i]
+      for i = 1, #self.providers do
+        const view = self.providers[i]
+        const stem = mangle(view.name)
         for j = 1, #provider_exports do exports:write("  " .. stem .. provider_exports[j] .. "\n") end
         exports:write("  luaopen_" .. stem .. "\n")
+        for j = 1, #view.exports do
+          case view.exports[j]
+          when raw(entry) then exports:write("  " .. cmodel.public_entry(entry.module, entry.name) .. "\n")
+          end
+        end
       end
       const filename = path.join(path.dirname(output), "provider.def")
       fs.write_file(filename, exports:drain())

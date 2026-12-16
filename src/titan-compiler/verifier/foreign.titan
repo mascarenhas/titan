@@ -97,9 +97,16 @@ local function Module:c_layout(ty: types.Type, span: source.Span, writing: boole
 end
 
 local function field_matches(item: cmodel.CField, expected: cmodel.CField): boolean
-  return item == expected or (item.name == expected.name and item.ty:same(expected.ty) and
-      item.bit_offset == expected.bit_offset and item.bit_width == expected.bit_width and
-      item.alignment == expected.alignment and item.is_flexible == expected.is_flexible)
+  if item == expected then return true end
+  if item.name ~= expected.name or not item.ty:same(expected.ty) or item.bit_offset ~= expected.bit_offset or
+     item.bit_width ~= expected.bit_width or item.alignment ~= expected.alignment or
+     item.is_flexible ~= expected.is_flexible or #item.path ~= #expected.path then return false end
+  for i = 1, #item.path do
+    const actual, wanted = item.path[i], expected.path[i]
+    if actual.name ~= wanted.name or actual.ordinal ~= wanted.ordinal or actual.bit_offset ~= wanted.bit_offset or
+       actual.owner_union ~= wanted.owner_union then return false end
+  end
+  return true
 end
 
 local function Module:check_field(ty: types.Type, field: cmodel.CField, span: source.Span, writing: boolean)
@@ -190,7 +197,38 @@ local function Module:adapters()
   end
 end
 
-local function Module:declare_raw(fn: tir.Func, raw: tir.Raw)
+-- Declaration labels participate in module compatibility, not in the
+-- identity of a C function pointer used after an address projection.
+local function same_raw_declaration(a: types.RawEntry, b: types.RawEntry): boolean
+  if a == b then return true end
+  if a.module ~= b.module or a.name ~= b.name or not same_prototype(a.prototype, b.prototype) then return false end
+  const left, right = a.prototype.names, b.prototype.names
+  if #left ~= #right then return false end
+  for i = 1, #left do if left[i] ~= right[i] then return false end end
+  return true
+end
+
+local function Module:register_raw(entry: types.RawEntry)
+  const key = qualify(entry.module, entry.name)
+  const prototype = entry.prototype
+  if self.public_raw[key] or prototype.variadic or #prototype.names ~= #prototype.inputs then
+    raise problem(nil, "RawDeclaration", "invalid or duplicate C declaration for " .. key)
+  end
+  dense(prototype.names, nil)
+  self.public_raw[key] = entry
+end
+
+local function Module:reverse_matches(raw: types.RawEntry, entry: string, proto: cmodel.Prototype,
+                                      public: boolean): boolean
+  const declaration? = self.public_raw[qualify(raw.module, raw.name)]
+  if not same_prototype(proto, raw.prototype) then return false end
+  if declaration then
+    return public and entry == cmodel.public_entry(raw.module, raw.name) and same_raw_declaration(raw, declaration)
+  end
+  return not public and entry == cmodel.raw_entry(raw.module, raw.name)
+end
+
+local function Module:declare_raw(fn: tir.Func, raw: types.RawEntry)
   const name = cmodel.raw_body(raw.module, raw.name, self.ir.name)
   if fn.symbol.name ~= name or fn.symbol.owner or fn.symbol.receiver or self.raw[name] then
     raise problem(fn.entry.span, "RawIdentity", "raw body has a duplicate or incorrect implementation name")
@@ -199,19 +237,26 @@ local function Module:declare_raw(fn: tir.Func, raw: tir.Raw)
   if raw.module == self.ir.name then
     for i = 1, #self.ir.adapters do
       case self.ir.adapters[i]
-      when reverse(entry, body, proto) then
-        if entry == cmodel.raw_entry(raw.module, raw.name) and body == name and same_prototype(proto, raw.prototype) then return end
+      when reverse(entry, body, proto, public) then
+        if body == name and self:reverse_matches(raw, entry, proto, public == true) then return end
       end
     end
     raise problem(fn.entry.span, "RawEntry", "defining module is missing its canonical C entry")
+  elseif self.public_raw[qualify(raw.module, raw.name)] then
+    raise problem(fn.entry.span, "RawBinding", "an imported public C body cannot be copied")
   end
 end
 
-local function Module:raw_binding(raw: tir.Raw, span: source.Span, direct: boolean)
+local function Module:raw_binding(raw: types.RawEntry, span: source.Span, direct: boolean)
   if direct or raw.module == self.ir.name then
     const fn? = self.raw[cmodel.raw_body(raw.module, raw.name, self.ir.name)]
-    if fn and same_prototype(fn.prototype, raw.prototype) then return end
+    if fn and same_raw_declaration(fn, raw) then return end
   else
+    const selected? = self.public_raw[qualify(raw.module, raw.name)]
+    if selected then
+      if same_raw_declaration(selected, raw) then return end
+      raise problem(span, "RawBinding", "selected public C declaration does not match its address")
+    end
     for i = 1, #self.ir.declared.imports do
       const dep = self.ir.declared.imports[i]
       if dep.name == raw.module and dep.source_required then return end
@@ -296,7 +341,7 @@ local function Graph:raw_blocks()
   end
 end
 
-local function Graph:raw_entry(raw: tir.Raw, params: const {tir.Def}, span: source.Span)
+local function Graph:raw_entry(raw: types.RawEntry, params: const {tir.Def}, span: source.Span)
   const fn, proto = self.fn, raw.prototype
   if #fn.regions ~= 0 or #params ~= #proto.inputs or proto.variadic or fn.symbol.erased.flex or fn.symbol.erased.vararg then
     raise problem(span, "RawEntry", "a raw implementation has only fixed C arguments and no Lua recovery frames")

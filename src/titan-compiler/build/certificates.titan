@@ -109,7 +109,7 @@ end
 
 local function Job:recipe(item: resolver.SourceModule): Recipe
   const hash = sha256.Context()
-  token(hash, "titan.object.3.2")
+  token(hash, "titan.object.3.3")
   token(hash, self.services.pack.build_key)
   token(hash, item.checked.name)
   token(hash, path.to_slash(item.unit.output_stem))

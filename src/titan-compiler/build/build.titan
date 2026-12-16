@@ -54,7 +54,7 @@ interface Tools
 end
 
 interface Stage
-  function object(name: string, files: backend.ObjectSet, link_files: backend.ObjectSet?, reused: boolean): diagnostic.Result<|string|>
+  function object(view: types.InterfaceSnapshot, files: backend.ObjectSet, link_files: backend.ObjectSet?, reused: boolean): diagnostic.Result<|string|>
   function launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
   function link(product: Product, roots: const {string}, inputs: const {string}, cancel: diagnostic.Cancel,
                 image_key: string?): diagnostic.Result<|const {string}|>
@@ -149,7 +149,7 @@ local function Job:object(item: resolver.SourceModule)
     stripped = take<|backend.ObjectSet|>(objects.for_link(mapped, self.services.pack.spec))
     self:hash_object(stripped)
   end
-  const input = take(self.stage:object(item.checked.name, mapped, stripped, reused))
+  const input = take(self.stage:object(item.checked:declared_interface(), mapped, stripped, reused))
   if self.link then self.inputs[#self.inputs + 1] = input end
 end
 

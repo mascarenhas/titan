@@ -49,13 +49,6 @@ function TirModule.new(name: string, target: target.TargetSpec, phase: Phase, de
            source_shapes = source_shapes or {}, witnesses = witnesses or {}, method_sites = method_sites or {} }
 end
 
---- Same declaration, different choices for a body copy and a canonical address.
-record Raw
-  const module: string
-  const name: string
-  const prototype: cmodel.Prototype
-end
-
 record CInit
   const field: cmodel.CField
   const input: Def
@@ -80,7 +73,7 @@ union Role
   lua_entry()
   strict_entry()
   protected_body(ordinal: integer)
-  raw(symbol: Raw)
+  raw(symbol: types.RawEntry)
   adapter()
 end
 
@@ -349,8 +342,8 @@ union Op
   tail_params(home: Home)
   tail_results(output: Flex)
   foreign(adapter: cmodel.Adapter, pointer: Def?, arguments: const {Def})
-  raw_call(callee: Raw, arguments: const {Def})
-  raw_address(callee: Raw)
+  raw_call(callee: types.RawEntry, arguments: const {Def})
+  raw_address(callee: types.RawEntry)
   from_foreign(input: Def, target: types.Type)
   c_constant(value: types.Constant)
   c_cast(input: Def, target: cmodel.CType)

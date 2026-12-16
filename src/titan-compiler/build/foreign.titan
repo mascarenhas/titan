@@ -11,7 +11,7 @@ local function private_key(module: checker.CheckedModule): string
   else token(hash, empty_digest) end
   for i = 1, #module.raw_functions do
     const symbol = module.raw_functions[i].symbol
-    if symbol.module == module.name then
+    if symbol.is_local and symbol.module == module.name then
       const proto = symbol:prototype()
       token(hash, symbol.name)
       token(hash, abi.raw_key(proto))
@@ -43,6 +43,11 @@ local function Job:foreign_key(hash: sha256.Context, module: checker.CheckedModu
     for i = 1, #environment.headers do
       const header = environment.headers[i]
       token(hash, header.origin); token(hash, header.spelling); count(hash, header.quoted and 1 or 0)
+      const alias? = header.typedef_decl
+      if alias then
+        token(hash, alias.module)
+        token(hash, abi.export_key(types.Export.alias(alias.name, types.Type.foreign(alias.base))))
+      else token(hash, "") end
     end
   else token(hash, "") end
   count(hash, #module.observations)

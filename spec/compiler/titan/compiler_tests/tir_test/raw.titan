@@ -1,0 +1,72 @@
+local function raw_source(name: string, text: string, imports: const {checker.Imported}): tir.TirModule
+  const file = source.SourceFile(name .. ".titan", "/src/" .. name .. ".titan", text, 1)
+  const module = ok(checker.assemble(name, {ok(parser.parse_request(file, After(nil)))}))
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+                                       {target.Scalar("int",32,4,3,true)}, {})
+  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+  const result = ok(checker.check(module, imports, spec, nil, After(nil)))
+  if #result.issues > 0 then raise describe(result.issues[1]) end
+  return ok(verifier.semantic(ok(lower.build(result.checked, After(nil))), After(nil)))
+end
+
+local function public_entry(view: types.InterfaceSnapshot): types.RawEntry
+  case view.exports[1]
+  when raw(fn) then return fn
+  else raise "foreign function became a registered Titan closure" end
+end
+
+local function raw_view(ir: tir.TirModule, requirement: types.Requirement): tir.TirModule
+  return tir.TirModule(ir.name, ir.target, ir.phase, ir.declared, {requirement}, ir.functions, ir.environment,
+                       ir.adapters, ir.local_entries, ir.imported_layouts, ir.local_layouts, ir.c_declarations)
+end
+
+function test_raw_address_requires_original_declaration(_: test.Context)
+  const producer = raw_source("lib", [[foreign function choose(first:int,second:int):int return first end]], {})
+  const declaration = public_entry(producer.declared)
+  const proto = declaration.prototype
+  test.assert(declaration.module == "lib" and declaration.name == "choose" and proto.names[1] == "first")
+  case producer.adapters[1]
+  when reverse(entry, body, signature, public) then
+    test.assert(entry == cmodel.public_entry("lib", "choose") and public == true)
+    test.assert(body == producer.functions[1].symbol.name and signature == proto)
+  else raise "missing raw defining image adapter" end
+  const client = raw_source("app", [[local lib=import 'lib'
+    function run():integer return lib.choose{second=2,first=1} as integer end]],
+    {checker.Imported.public(producer.declared)})
+  test.assert(#client.functions == 1 and #client.requirements == 1 and #client.adapters == 1)
+  case client.requirements[1]
+  when raw(entry) then test.assert(entry.prototype.names[2] == "second")
+  else raise "missing public raw requirement" end
+  local observed = false
+  const fn = client.functions[1]
+  for i = 1, #fn.blocks do
+    case fn.blocks[i]:body().terminator
+    when invoke(op) then
+      case op
+      when foreign(adapter, address, args) then
+        case adapter
+        when forward(_, named) then test.assert(not named and address ~= nil and #args == 2)
+        else raise "named C consumer leaked a reverse adapter" end
+        test.assert(args[1].span.first > args[2].span.first)
+        observed = true
+      when raw_call() then raise "dynamic public call copied producer body"
+      end
+    end
+  end
+  test.assert(observed)
+  const changed = cmodel.Prototype(proto.inputs, {"other","second"}, proto.result, false, proto.convention, proto.attributes)
+  const bad = types.Requirement.raw(types.RawEntry("lib", "choose", changed))
+  rejected(verifier.semantic(raw_view(client, bad), After(nil)), "RawBinding")
+end
+
+function test_public_raw_body_and_private_adapter_are_not_interchangeable(_: test.Context)
+  const producer = raw_source("lib", "foreign function id(x:int):int return x end", {})
+  const entry = public_entry(producer.declared)
+  const wrong = cmodel.Adapter.reverse(cmodel.raw_entry("lib", "id"), producer.functions[1].symbol.name, entry.prototype)
+  const forged = tir.TirModule(producer.name, producer.target, producer.phase, producer.declared, {},
+                               producer.functions, producer.environment, {wrong}, {}, {}, {})
+  rejected(verifier.semantic(forged, After(nil)), "RawEntry")
+  const absent = tir.TirModule(producer.name, producer.target, producer.phase, producer.declared, {}, {}, nil, {}, {}, {}, {})
+  rejected(verifier.semantic(absent, After(nil)), "RawDeclaration")
+end

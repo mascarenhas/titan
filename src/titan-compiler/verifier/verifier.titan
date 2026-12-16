@@ -52,7 +52,8 @@ local record Module
   const erased: {types.Type: boolean}
   const literals: {string: boolean}
   const layouts: {string: types.Layout}
-  const raw: {string: tir.Raw}
+  const raw: {string: types.RawEntry}
+  const public_raw: {string: types.RawEntry}
   const bridges: {cmodel.Adapter: boolean}
 end
 
@@ -87,6 +88,7 @@ end
 local function Module:collect_requirement(item: types.Requirement): string
   case item
   when callable(symbol) then self.calls[symbol_key(symbol)] = symbol; return symbol.module
+  when raw(symbol) then self:register_raw(symbol); return symbol.module
   when variable(module, name, ty, is_const) then
     const key = qualify(module, name)
     self.globals[key], self.immutable[key] = ty, is_const
@@ -113,10 +115,15 @@ local function Module:interface_members(id: types.Owner, fields: const {types.Fi
   for i = 1, #methods do self.calls[symbol_key(methods[i])] = methods[i] end
 end
 
-local function Module:collect_declarations(entries: const {types.Export})
+local function Module:collect_declarations(entries: const {types.Export}, public: boolean)
   dense(entries, nil)
   for i = 1, #entries do
     case entries[i]
+    when raw(symbol) then
+      if not public or symbol.module ~= self.ir.name then
+        raise problem(nil, "RawDeclaration", "raw declarations belong only to the defining public interface")
+      end
+      self:register_raw(symbol)
     when variable(name, ty, is_const) then
       const key = qualify(self.ir.name, name)
       self.globals[key], self.immutable[key] = ty, is_const
@@ -156,8 +163,8 @@ local function Module:collect()
   end
   -- The producer sees its full shape, even when the published prefix omits
   -- private fields. Never widen a binary consumer's source authority.
-  self:collect_declarations(ir.declared.exports)
-  self:collect_declarations(ir.local_entries)
+  self:collect_declarations(ir.declared.exports, true)
+  self:collect_declarations(ir.local_entries, false)
   if #ir.requirements > 0 then
     const imports: {string: boolean} = {}
     dense(ir.declared.imports, nil)
@@ -216,9 +223,9 @@ local function Module:collect()
   end
   for i = 1, #ir.adapters do
     case ir.adapters[i]
-    when reverse(entry, implementation) then
+    when reverse(entry, implementation, proto, public) then
       const binding? = self.raw[implementation]
-      if not binding or binding.module ~= ir.name or entry ~= cmodel.raw_entry(ir.name, binding.name) then
+      if not binding or binding.module ~= ir.name or not self:reverse_matches(binding, entry, proto, public == true) then
         raise problem(nil, "RawEntry", "reverse adapter does not belong to a local C implementation")
       end
     end
@@ -227,6 +234,11 @@ local function Module:collect()
   for i = 1, #ir.declared.exports do
     case ir.declared.exports[i]
     when func(symbol) then self:exported(symbol)
+    when raw(entry) then
+      const fn? = self.raw[cmodel.raw_body(entry.module, entry.name, ir.name)]
+      if not fn or not same_raw_declaration(fn, entry) then
+        raise problem(nil, "RawDeclaration", "no matching public C implementation for " .. entry.name)
+      end
     when record_type(_, _, _, constructor) then if constructor then self:exported(constructor) end
     when union_type(_, variants) then
       for j = 1, #variants do self:exported(variants[j].constructor) end
@@ -243,7 +255,7 @@ local function verify(ir: tir.TirModule, physical: boolean, cancel: diagnostic.C
   const module: Module = {
     ir = ir, physical = physical, calls = {}, globals = {}, immutable = {}, records = {}, literals = {},
     unions = {}, interfaces = {}, schemes = {}, prefixes = {}, tags = {}, checked_variants = {}, erased = {},
-    layouts = {}, raw = {}, bridges = {}, lambdas = {},
+    layouts = {}, raw = {}, public_raw = {}, bridges = {}, lambdas = {},
   }
   module:collect()
   for i = 1, #ir.functions do

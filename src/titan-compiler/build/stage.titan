@@ -71,7 +71,7 @@ local record Transaction
   const outputs: {string}
   const taken: {string: boolean}
   const parts: {string: const {string}}
-  const symbols: {string}
+  const providers: {types.InterfaceSnapshot}
   published: boolean
   closed: boolean
 end
@@ -194,7 +194,7 @@ function Transaction:publish(cancel: diagnostic.Cancel): diagnostic.Result<|cons
   end)
 end
 
-function Transaction:object(name: string, files: backend.ObjectSet, link_files: backend.ObjectSet?, reused: boolean): diagnostic.Result<|string|>
+function Transaction:object(view: types.InterfaceSnapshot, files: backend.ObjectSet, link_files: backend.ObjectSet?, reused: boolean): diagnostic.Result<|string|>
   return guarded<|string|>(diagnostic.Stage.publish(), files.primary.name, function(): string
     checkpoint(self.cancel)
     const final = path.join(self.root, files.primary.name)
@@ -208,10 +208,12 @@ function Transaction:object(name: string, files: backend.ObjectSet, link_files: 
       fs.write_file(self:reserve(final), files.primary.bytes)
     end
     if not link_files then return final end
-    const dir, stem = self:scratch(self.root), mangle(name)
+    const dir, stem = self:scratch(self.root), mangle(view.name)
     const primary = path.join(dir, stem .. ".o")
     fs.write_file(primary, link_files.primary.bytes)
-    self.symbols[#self.symbols + 1] = stem
+    case self.host.pack.spec.object_format
+    when coff() then self.providers[#self.providers + 1] = view
+    end
     if #link_files.companions > 0 then
       const companions: {string} = {}
       for i = 1, #link_files.companions do
