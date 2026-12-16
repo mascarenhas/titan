@@ -15,6 +15,35 @@ local function Lock:close()
   self.methods["close"](self.handle)
 end
 
+local union AccessCheck
+  allowed()
+  denied()
+  uncertain()
+end
+
+-- Audited runtime boundary for POSIX faccessat(AT_FDCWD, path, X_OK, AT_EACCESS)
+-- and precise inode change timestamps (used for execute-only C tool identity).
+local function executable_access(filename: string): AccessCheck
+  const support: {string: value} = lua.require("titan")
+  const check: (function(string): (boolean?, string?))? = support["_executable_access"]
+  if not check then return AccessCheck.uncertain() end
+  const ok?, err? = check(filename)
+  if err ~= nil then return AccessCheck.uncertain() end
+  if ok == true then return AccessCheck.allowed() end
+  if ok == false then return AccessCheck.denied() end
+  return AccessCheck.uncertain()
+end
+
+local function stat_ctime_ns(filename: string): integer?
+  const support: {string: value} = lua.require("titan")
+  const query: (function(string, boolean): ({string: value}?, string?))? = support["_stat_precise"]
+  if not query then return nil end
+  const info?, err? = query(filename, true)
+  if not info or err ~= nil then return nil end
+  const ctime: integer? = info["ctime_ns"]
+  return ctime
+end
+
 local function open_lock(filename: string): Lock
   const support: {string: value} = lua.require("titan")
   const open: function(string): (value, string?) = support["_output_lock_open"]

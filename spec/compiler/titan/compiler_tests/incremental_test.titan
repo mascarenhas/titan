@@ -101,8 +101,10 @@ local const protocol_suffixes: const {string} = {
   "_abi", "_abi_value", "_types", "_layouts", "_runtime", "_init", "_symbols"
 }
 
-local function wasm_companion(): string
+local function wasm_companion(tag: string?): string
+  const extra = tag and wasm_custom("titan.tag", tag) or ""
   return "\0asm\1\0\0\0" ..
+    extra ..
     wasm_custom("linking", "\2") ..
     wasm_custom("target_features", "\1+\11bulk-memory")
 end
@@ -244,6 +246,7 @@ local record MemoryStage
   const store: Store
   const root: string
   const pending: {string: string}
+  const staged_companions: {string: const {string}}
   published: boolean
 end
 
@@ -251,9 +254,12 @@ function MemoryStage:protect(_: string): diagnostic.Result<|boolean|>
   return diagnostic.Result.ok(true)
 end
 
-function MemoryStage:object(_: types.InterfaceSnapshot, files: backend.ObjectSet,
+function MemoryStage:object(view: types.InterfaceSnapshot, files: backend.ObjectSet,
                             _: backend.ObjectSet?, reused: boolean): diagnostic.Result<|string|>
   const final = path.normalize(path.join(self.root, files.primary.name))
+  const names: {string} = {}
+  for i = 1, #files.companions do names[i] = files.companions[i].name end
+  self.staged_companions[view.name] = names as const {string}
   if not reused then
     const folder = path.dirname(final)
     for i = 1, #files.companions do
@@ -295,10 +301,13 @@ function MemoryStage:close() end
 
 local record MemoryTools
   const store: Store
+  last_stage: MemoryStage?
 end
 
 function MemoryTools:lock(root: string, _: build.Product, _: diagnostic.Cancel): diagnostic.Result<|build.Stage|>
-  return diagnostic.Result.ok(MemoryStage(self.store, root, {}, false))
+  const stage = MemoryStage(self.store, root, {}, {}, false)
+  self.last_stage = stage
+  return diagnostic.Result.ok(stage)
 end
 
 function MemoryTools:close() end
@@ -318,7 +327,9 @@ function WasmEmitter:emit(module: verifier.VerifiedModule, _: diagnostic.Cancel)
   const slash = module_slash(name)
   const companions: {backend.ObjectFile} = {}
   if self.emit_companion then
-    companions[1] = backend.ObjectFile(path.basename(slash) .. ".part1.o", wasm_companion())
+    const stem = path.basename(slash)
+    companions[1] = backend.ObjectFile(stem .. ".part1.o", wasm_companion("part1"))
+    companions[2] = backend.ObjectFile(stem .. ".part2.o", wasm_companion("part2"))
   end
   return diagnostic.Result.ok(backend.ObjectSet(backend.ObjectFile(slash .. ".o", obj),
                                                 companions as const {backend.ObjectFile}, nil))
@@ -356,14 +367,24 @@ function MockQueries:resolve(spec: target.TargetSpec, environment: cmodel.Enviro
     local found_bytes: string?
     for r = 1, #environment.include_roots do
       const candidate = path.normalize(path.join(environment.include_roots[r], hdr.spelling))
-      const data? = self.store:get(candidate)
-      if data ~= nil then
-        found_path = candidate
-        found_bytes = data
-        observations[#observations + 1] = cmodel.Observation(candidate, candidate, sha256.digest(data))
-        break
-      else
-        observations[#observations + 1] = cmodel.Observation(candidate, nil, nil)
+      case self.store:inspect(candidate)
+      when cancelled() then return diagnostic.Result.cancelled()
+      when failed(issues) then return diagnostic.Result.failed(issues)
+      when ok(entry) then
+        case entry
+        when file(real) then
+          case self.store:read(real, 65536)
+          when cancelled() then return diagnostic.Result.cancelled()
+          when failed(issues) then return diagnostic.Result.failed(issues)
+          when ok(data) then
+            found_path = real
+            found_bytes = data
+            observations[#observations + 1] = cmodel.Observation(candidate, real, sha256.digest(data))
+            break
+          end
+        else
+          observations[#observations + 1] = cmodel.Observation(candidate, nil, nil)
+        end
       end
     end
     if not found_path or not found_bytes then
@@ -393,7 +414,7 @@ local function run_build(store: Store, roots: const {string}, output: string, in
                          exports: (const {types.LinkInput})?, omit_records: boolean?,
                          cancel: Active?): diagnostic.Result<|build.Report|>
   const active_pack = pack or make_pack()
-  const services = build.Services(active_pack, emitter, MemoryTools(store))
+  const services = build.Services(active_pack, emitter, MemoryTools(store, nil))
   local effective? = options
   if source_first then
     effective = resolver.Options(options and options.foreign_config, options and options.installed_source, true)
@@ -431,30 +452,57 @@ function test_recipe_keys_preserve_boundaries_and_domains(_: test.Context)
   const r3b = expect_ok(run_build(store, {"ab.c", "a.bc"}, "out", true, e3b, make_pack("m", "b")))
   test.assert(#r3b.compiled == 2 and #r3b.reused == 0)
 
-  -- Swapping ForeignConfig define order or include root order changes the recipe key.
+  -- Change strictly ONE ForeignConfig dimension at a time on the SAME module
+  -- with an unchanged ForeignConfig.key to prove length-delimited boundaries
+  -- and order sensitivity on defines and include_roots independently.
   const cfg_key = strings.rep("f", 32)
-  const opts_ab = resolver.Options(checker.ForeignConfig({"inc1", "inc2"}, {"A=1", "B=2"}, cfg_key), nil, false)
-  const opts_ba = resolver.Options(checker.ForeignConfig({"inc2", "inc1"}, {"A=1", "B=2"}, cfg_key), nil, false)
-  const opts_def = resolver.Options(checker.ForeignConfig({"inc1", "inc2"}, {"B=2", "A=1"}, cfg_key), nil, false)
   const q = MockQueries(store, make_spec(), false)
   store:put("inc1/h.h", "int probe_val(void);")
+  store:put("hdr/h.h", "int probe_val(void);")
   store:put("src/cmod.titan", 'foreign import "h.h"\nfunction g(): integer return ffi.probe_val() as integer end\n')
 
+  -- 1. Baseline: roots={"inc1","inc2"}, defines={"AB","C"}.
+  const opts_1 = resolver.Options(checker.ForeignConfig({"inc1", "inc2"}, {"AB", "C"}, cfg_key), nil, false)
   const e4 = WasmEmitter({}, false, nil)
-  expect_ok(run_build(store, {"cmod"}, "out", true, e4, make_pack("m"), nil, q, opts_ab))
+  expect_ok(run_build(store, {"cmod"}, "out", true, e4, make_pack("m"), nil, q, opts_1))
   test.assert(#e4.emitted == 1)
+  const e4w = WasmEmitter({}, false, nil)
+  const r4w = expect_ok(run_build(store, {"cmod"}, "out", true, e4w, make_pack("m"), nil, q, opts_1))
+  test.assert(#r4w.reused == 1 and #e4w.emitted == 0)
 
+  -- 2. Define length boundary ONLY: {"AB","C"} -> {"A","BC"} (same concatenated bytes, same roots, same key).
+  const opts_2 = resolver.Options(checker.ForeignConfig({"inc1", "inc2"}, {"A", "BC"}, cfg_key), nil, false)
   const e5 = WasmEmitter({}, false, nil)
-  const r5 = expect_ok(run_build(store, {"cmod"}, "out", true, e5, make_pack("m"), nil, q, opts_ab))
-  test.assert(#r5.reused == 1 and #e5.emitted == 0)
+  const r5 = expect_ok(run_build(store, {"cmod"}, "out", true, e5, make_pack("m"), nil, q, opts_2))
+  test.assert(#r5.compiled == 1 and #r5.reused == 0)
+  const e5w = WasmEmitter({}, false, nil)
+  const r5w = expect_ok(run_build(store, {"cmod"}, "out", true, e5w, make_pack("m"), nil, q, opts_2))
+  test.assert(#r5w.reused == 1 and #e5w.emitted == 0)
 
+  -- 3. Order-only define permutation: {"A","BC"} -> {"BC","A"} (same roots, same key).
+  const opts_3 = resolver.Options(checker.ForeignConfig({"inc1", "inc2"}, {"BC", "A"}, cfg_key), nil, false)
   const e6 = WasmEmitter({}, false, nil)
-  const r6 = expect_ok(run_build(store, {"cmod"}, "out", true, e6, make_pack("m"), nil, q, opts_ba))
+  const r6 = expect_ok(run_build(store, {"cmod"}, "out", true, e6, make_pack("m"), nil, q, opts_3))
   test.assert(#r6.compiled == 1 and #r6.reused == 0)
+  const e6w = WasmEmitter({}, false, nil)
+  const r6w = expect_ok(run_build(store, {"cmod"}, "out", true, e6w, make_pack("m"), nil, q, opts_3))
+  test.assert(#r6w.reused == 1 and #e6w.emitted == 0)
 
+  -- 4. Order-only include_roots permutation: {"inc1","inc2"} -> {"inc2","inc1"} (same defines, same key).
+  const opts_4 = resolver.Options(checker.ForeignConfig({"inc2", "inc1"}, {"BC", "A"}, cfg_key), nil, false)
   const e7 = WasmEmitter({}, false, nil)
-  const r7 = expect_ok(run_build(store, {"cmod"}, "out", true, e7, make_pack("m"), nil, q, opts_def))
+  const r7 = expect_ok(run_build(store, {"cmod"}, "out", true, e7, make_pack("m"), nil, q, opts_4))
   test.assert(#r7.compiled == 1 and #r7.reused == 0)
+
+  -- 5. Include-root length boundary ONLY: {"hdr","ab","c"} -> {"hdr","a","bc"} (same defines, same key).
+  const opts_5 = resolver.Options(checker.ForeignConfig({"hdr", "ab", "c"}, {"BC", "A"}, cfg_key), nil, false)
+  expect_ok(run_build(store, {"cmod"}, "out", true, WasmEmitter({}, false, nil), make_pack("m"), nil, q, opts_5))
+  const e8w = WasmEmitter({}, false, nil)
+  test.assert(#expect_ok(run_build(store, {"cmod"}, "out", true, e8w, make_pack("m"), nil, q, opts_5)).reused == 1)
+  const opts_6 = resolver.Options(checker.ForeignConfig({"hdr", "a", "bc"}, {"BC", "A"}, cfg_key), nil, false)
+  const e8 = WasmEmitter({}, false, nil)
+  const r8 = expect_ok(run_build(store, {"cmod"}, "out", true, e8, make_pack("m"), nil, q, opts_6))
+  test.assert(#r8.compiled == 1 and #r8.reused == 0)
 end
 
 -- L218, L246, L924, L2651: mid-build source and provider edits fail revalidation before publish.
@@ -462,6 +510,14 @@ function test_revalidation_detects_mid_build_source_and_provider_edits(_: test.C
   const store = make_store({
     ["src/app.titan"] = "function value(): integer return 11 end\n",
   })
+  -- Rewriting the same bytes during emit still passes content revalidation and publishes.
+  const same_touch = WasmEmitter({}, false, function(name: string)
+    if name == "app" then store:put("src/app.titan", "function value(): integer return 11 end\n") end
+  end)
+  const r_touch = expect_ok(run_build(store, {"app"}, "out", true, same_touch))
+  test.assert(#r_touch.compiled == 1 and store:get("out/app.o") ~= nil)
+  store:remove("out/app.o")
+
   const mutator = WasmEmitter({}, false, function(name: string)
     if name == "app" then store:put("src/app.titan", "function value(): integer return 22 end\n") end
   end)
@@ -535,38 +591,73 @@ function test_read_errors_and_cancellation_propagate(_: test.Context)
   else raise "expected cancelled on pre-cancelled token" end
 end
 
--- L395, L2382, L2564: primary + ordered companion objects restore without invoking emitter,
--- and missing or tampered companions force a clean rebuild.
+-- L395, L2382, L2564: primary + ordered multi-companion objects restore in exact
+-- order without invoking emitter, and missing, swapped, or tampered companions miss.
 function test_restored_producer_and_companions_reuse_without_emitting(_: test.Context)
   const store = make_store({
     ["src/mod.titan"] = "function f(): integer return 42 end\n",
   })
+  const pack = make_pack()
+  const run_with_tools = function(emitter: WasmEmitter): (build.Report, MemoryStage)
+    const tools = MemoryTools(store, nil)
+    const services = build.Services(pack, emitter, tools)
+    const req = build.Request({"mod"}, "out", build.Product.objects(), true,
+                              false, nil, nil, false, nil, 1)
+    const report = expect_ok(build.run(store, {"src"}, {}, nil, services, req, running(), nil))
+    test.assert(tools.last_stage ~= nil)
+    return report, tools.last_stage
+  end
+
   const cold = WasmEmitter({}, true, nil)
-  const r1 = expect_ok(run_build(store, {"mod"}, "out", true, cold))
+  const r1, s1 = run_with_tools(cold)
   test.assert(#r1.compiled == 1 and #cold.emitted == 1)
-  test.assert(store:get("out/mod.o") ~= nil and store:get("out/mod.part1.o") ~= nil)
+  const p1_bytes? = store:get("out/mod.part1.o")
+  const p2_bytes? = store:get("out/mod.part2.o")
+  test.assert(store:get("out/mod.o") ~= nil and p1_bytes ~= nil and p2_bytes ~= nil and p1_bytes ~= p2_bytes)
+  const cold_order? = s1.staged_companions["mod"]
+  test.assert(cold_order ~= nil and #cold_order == 2 and
+              cold_order[1] == "mod.part1.o" and cold_order[2] == "mod.part2.o")
 
-  -- Warm reuse restores primary + companion with 0 emitter calls.
+  -- Inspect embedded ordered companion inventory directly via objects.companions.
+  const sealed_primary = backend.ObjectFile("mod.o", store:get("out/mod.o") or "")
+  const embedded = expect_ok(objects.companions(sealed_primary, "mod", pack.spec, metadata.reader(), running()))
+  test.assert(#embedded == 2 and embedded[1].path == "mod.part1.o" and embedded[2].path == "mod.part2.o")
+
+  -- Warm reuse restores primary + BOTH companions in exact order with 0 emitter calls.
   const warm = WasmEmitter({}, true, nil)
-  const r2 = expect_ok(run_build(store, {"mod"}, "out", true, warm))
+  const r2, s2 = run_with_tools(warm)
   test.assert(#r2.reused == 1 and #r2.compiled == 0 and #warm.emitted == 0)
+  const warm_order? = s2.staged_companions["mod"]
+  test.assert(warm_order ~= nil and #warm_order == 2 and
+              warm_order[1] == "mod.part1.o" and warm_order[2] == "mod.part2.o")
 
-  -- Missing companion forces cache miss and restores it cleanly.
-  store:remove("out/mod.part1.o")
+  -- Swapping part1 and part2 bytes breaks positional digest order and forces rebuild!
+  store:put("out/mod.part1.o", p2_bytes or "")
+  store:put("out/mod.part2.o", p1_bytes or "")
+  const miss_swapped = WasmEmitter({}, true, nil)
+  const r_swap, _ = run_with_tools(miss_swapped)
+  test.assert(#r_swap.compiled == 1 and #r_swap.reused == 0)
+  test.assert(store:get("out/mod.part1.o") == p1_bytes and store:get("out/mod.part2.o") == p2_bytes)
+
+  -- Missing second companion forces cache miss and restores it cleanly.
+  store:remove("out/mod.part2.o")
   const miss_missing = WasmEmitter({}, true, nil)
-  const r3 = expect_ok(run_build(store, {"mod"}, "out", true, miss_missing))
-  test.assert(#r3.compiled == 1 and #r3.reused == 0 and store:get("out/mod.part1.o") ~= nil)
+  const r3, _ = run_with_tools(miss_missing)
+  test.assert(#r3.compiled == 1 and #r3.reused == 0 and store:get("out/mod.part2.o") == p2_bytes)
 
-  -- Tampered companion digest forces cache miss and rewrites valid companion.
-  store:put("out/mod.part1.o", wasm_companion() .. "\0")
+  -- Tampered first companion digest forces cache miss and rewrites valid companion.
+  store:put("out/mod.part1.o", wasm_companion("part1") .. "\0")
   const miss_tampered = WasmEmitter({}, true, nil)
-  const r4 = expect_ok(run_build(store, {"mod"}, "out", true, miss_tampered))
-  test.assert(#r4.compiled == 1 and #r4.reused == 0)
+  const r4, _ = run_with_tools(miss_tampered)
+  test.assert(#r4.compiled == 1 and #r4.reused == 0 and store:get("out/mod.part1.o") == p1_bytes)
 
-  -- Following run hits cleanly again.
+  -- Following run hits cleanly again with preserved companion order.
   const warm2 = WasmEmitter({}, true, nil)
-  const r5 = expect_ok(run_build(store, {"mod"}, "out", true, warm2))
+  const r5, s5 = run_with_tools(warm2)
   test.assert(#r5.reused == 1 and #warm2.emitted == 0)
+  const warm2_order? = s5.staged_companions["mod"]
+  test.assert(warm2_order ~= nil and #warm2_order == 2 and
+              warm2_order[1] == "mod.part1.o" and warm2_order[2] == "mod.part2.o")
 end
 
 -- L408, L424, L2067, L2072, L2081, L2110, L2120: public vs private producer digests,
@@ -641,12 +732,14 @@ local function compile_stripped(name: string, src_text: string): backend.ObjectF
 end
 
 -- L438, L2098: binary provider projection is per logical module in a combined
--- archive, and provider-vs-source binding switches invalidate cleanly.
+-- archive; changing only lib.a's public surface invalidates an unchanged consumer,
+-- while switching to an authored source with the same public API compiles lib.a
+-- and reuses consumer (ABI 3 semantic interface invariance).
 function test_binary_provider_projection_and_binding_switches(_: test.Context)
   const a_v1 = compile_stripped("lib.a", "function f(): integer return 1 end\n")
   const b_v1 = compile_stripped("lib.b", "function g(): integer return 2 end\n")
   const b_v2 = compile_stripped("lib.b", "function g(x: integer): integer return x end\n")
-  const a_v2 = compile_stripped("lib.a", "function f(x: integer): integer return x end\n")
+  const a_v2 = compile_stripped("lib.a", "function f(): integer return 1 end\nfunction extra(): integer return 9 end\n")
 
   const store = make_store({
     ["bin/lib.a"] = make_archive({a_v1, b_v1}),
@@ -654,54 +747,75 @@ function test_binary_provider_projection_and_binding_switches(_: test.Context)
   })
   const e1 = WasmEmitter({}, false, nil)
   const r1 = expect_ok(run_build(store, {"consumer"}, "out", true, e1, nil, {"bin"}))
-  test.assert(#r1.compiled == 1 and #e1.emitted == 1)
+  test.assert(#r1.compiled == 1 and r1.compiled[1] == "consumer" and #e1.emitted == 1)
 
   -- Rebuilt combined provider archive changes ONLY lib.b; consumer importing lib.a MUST reuse!
   store:put("bin/lib.a", make_archive({a_v1, b_v2}))
   const e2 = WasmEmitter({}, false, nil)
   const r2 = expect_ok(run_build(store, {"consumer"}, "out", true, e2, nil, {"bin"}))
-  test.assert(#r2.reused == 1 and #e2.emitted == 0)
+  test.assert(#r2.reused == 1 and r2.reused[1] == "consumer" and #e2.emitted == 0)
 
-  -- Changing lib.a's public interface in the archive invalidates consumer!
+  -- Change ONLY lib.a's public surface in bin/lib.a (retaining consumer.titan byte-for-byte):
+  -- consumer MUST recompile!
   store:put("bin/lib.a", make_archive({a_v2, b_v2}))
-  store:put("src/consumer.titan", 'local a = import "lib.a"\nfunction run(): integer return a.f(3) end\n')
   const e3 = WasmEmitter({}, false, nil)
   const r3 = expect_ok(run_build(store, {"consumer"}, "out", true, e3, nil, {"bin"}))
-  test.assert(#r3.compiled == 1 and #r3.reused == 0)
+  test.assert(#r3.compiled == 1 and r3.compiled[1] == "consumer" and #r3.reused == 0)
 
-  -- Switching lib.a from binary provider to authored source with identical public signature
-  -- keeps consumer reuse when public interface matches, OR recompiles lib.a as source.
-  store:put("src/lib/a.titan", "function f(x: integer): integer return x + 10 end\n")
+  -- Switch lib.a from binary provider to authored source with the IDENTICAL public surface:
+  -- lib.a compiles from source AND consumer REUSES its cached object!
+  store:put("src/lib/a.titan", "function f(): integer return 2 end\nfunction extra(): integer return 10 end\n")
   const e4 = WasmEmitter({}, false, nil)
   const r4 = expect_ok(run_build(store, {"consumer"}, "out", true, e4, nil, {"bin"}, nil, nil, nil, true))
-  test.assert(contains(r4.compiled, "lib.a"))
+  test.assert(#r4.compiled == 1 and r4.compiled[1] == "lib.a" and
+              #r4.reused == 1 and r4.reused[1] == "consumer" and #e4.emitted == 1)
 end
 
--- L456, L2089: transitive source-only obligations invalidate contextual consumers.
+-- L456, L2081, L2089: transitive source-only obligations invalidate contextual
+-- consumers, and diamond dependency reports stay deterministic without duplicates.
 function test_folded_obligations_invalidate_contextual_consumers(_: test.Context)
   const store = make_store({
     ["sdk/exta.titan"] = "function answer(): integer return 27 end\n",
     ["sdk/extb.titan"] = "function answer(): integer return 31 end\n",
     ["src/pkg/helper.titan"] = 'local d = import "exta"\nfunction fetch(): integer return d.answer() end\n',
-    ["src/pkg/api.titan"] = 'local h = import "pkg.helper"\nfunction go(): integer return h.fetch() end\n',
+    ["src/pkg/left.titan"] = 'local h = import "pkg.helper"\nfunction l(): integer return h.fetch() + 1 end\n',
+    ["src/pkg/right.titan"] = 'local h = import "pkg.helper"\nfunction r(): integer return h.fetch() + 2 end\n',
+    ["src/pkg/api.titan"] = 'local l = import "pkg.left"\nlocal r = import "pkg.right"\n' ..
+      "function go(): integer return l.l() + r.r() end\n",
   })
   const opts = resolver.Options(nil, "sdk", false)
   const e1 = WasmEmitter({}, false, nil)
   const r1 = expect_ok(run_build(store, {"pkg.api"}, "out", true, e1, nil, nil, nil, opts))
-  test.assert(contains(r1.compiled, "pkg.api") and contains(r1.compiled, "pkg.helper"))
+  test.assert(#r1.compiled == 4 and #r1.reused == 0)
   test.assert(not contains(r1.compiled, "exta"))
+  -- Deterministic order with zero duplicate names across the diamond.
+  const seen: {string: boolean} = {}
+  for i = 1, #r1.compiled do
+    test.assert(not seen[r1.compiled[i]], "duplicate compiled module: " .. r1.compiled[i])
+    seen[r1.compiled[i]] = true
+  end
+  test.assert(r1.compiled[1] == "pkg.helper" and r1.compiled[4] == "pkg.api")
 
-  -- Warm hit.
+  -- Clean second run produces the exact same deterministic order.
+  const e1b = WasmEmitter({}, false, nil)
+  const r1b = expect_ok(run_build(store, {"pkg.api"}, "out2", true, e1b, nil, nil, nil, opts))
+  test.assert(#r1b.compiled == 4)
+  for i = 1, 4 do test.assert(r1b.compiled[i] == r1.compiled[i]) end
+
+  -- Warm hit preserves deterministic order without duplicates.
   const e2 = WasmEmitter({}, false, nil)
   const r2 = expect_ok(run_build(store, {"pkg.api"}, "out", true, e2, nil, nil, nil, opts))
-  test.assert(#r2.reused == 2 and #e2.emitted == 0)
+  test.assert(#r2.reused == 4 and #e2.emitted == 0)
+  for i = 1, 4 do test.assert(r2.reused[i] == r1.compiled[i]) end
 
   -- Switch helper's installed obligation exta -> extb with identical public signature:
-  -- BOTH pkg.helper AND contextual consumer pkg.api must recompile!
+  -- pkg.helper AND every contextual consumer in the diamond must recompile!
   store:put("src/pkg/helper.titan", 'local d = import "extb"\nfunction fetch(): integer return d.answer() end\n')
   const e3 = WasmEmitter({}, false, nil)
   const r3 = expect_ok(run_build(store, {"pkg.api"}, "out", true, e3, nil, nil, nil, opts))
-  test.assert(contains(r3.compiled, "pkg.helper") and contains(r3.compiled, "pkg.api"))
+  test.assert(#r3.compiled == 4 and #r3.reused == 0 and
+              contains(r3.compiled, "pkg.helper") and contains(r3.compiled, "pkg.left") and
+              contains(r3.compiled, "pkg.right") and contains(r3.compiled, "pkg.api"))
 end
 
 -- L1299: compile policy stays independent of link-only and resolution settings,
@@ -776,13 +890,21 @@ function test_source_edits_folder_membership_layout_and_output_movement(_: test.
   const r5 = expect_ok(run_build(store, {"mod"}, "out", true, e5))
   test.assert(#r5.compiled == 1 and #r5.reused == 0)
 
-  -- Output movement: moving cached object into a new output directory without
-  -- matching output_stem / fresh build forces clean compilation.
+  -- Output movement: relocating cached objects at their matching relative stem
+  -- into a new output directory reuses cleanly without re-emitting.
   const moved_bytes = store:get("out/mod.o") or ""
-  store:put("moved/sub/mod.o", moved_bytes)
+  store:put("moved/mod.o", moved_bytes)
   const e6 = WasmEmitter({}, false, nil)
   const r6 = expect_ok(run_build(store, {"mod"}, "moved", true, e6))
-  test.assert(#r6.compiled == 1 and #r6.reused == 0)
+  test.assert(#r6.compiled == 0 and #r6.reused == 1 and #e6.emitted == 0)
+
+  -- Nested module stem relocation also reuses cleanly.
+  store:put("src/pkg/sub.titan", "function v(): integer return 7 end\n")
+  expect_ok(run_build(store, {"pkg.sub"}, "out", true, WasmEmitter({}, false, nil)))
+  store:put("moved/pkg/sub.o", store:get("out/pkg/sub.o") or "")
+  const e7 = WasmEmitter({}, false, nil)
+  const r7 = expect_ok(run_build(store, {"pkg.sub"}, "moved", true, e7))
+  test.assert(#r7.compiled == 0 and #r7.reused == 1 and #e7.emitted == 0)
 end
 
 -- L2129, L2141, L2522, L2534, L2687, L2703: missing, truncated, wrong-kind,
@@ -864,7 +986,33 @@ function test_c_header_observations_negative_misses_and_cancellation(_: test.Con
   end)
   expect_failed(run_build(store, {"ffi_mod"}, "out", true, mutator, nil, nil, q, opts), "ChangedInput")
 
-  -- Cancellation during header query propagates cancelled().
+  -- Missing header propagates MissingHeader from query layer cleanly.
+  const saved_h1 = store:get("inc1/opt.h") or ""
+  const saved_h2 = store:get("inc2/opt.h") or ""
+  store:remove("inc1/opt.h")
+  store:remove("inc2/opt.h")
+  expect_failed(run_build(store, {"ffi_mod"}, "out", true, WasmEmitter({}, false, nil), nil, nil, q, opts),
+                "MissingHeader")
+  store:put("inc1/opt.h", saved_h1)
+  store:put("inc2/opt.h", saved_h2)
+
+  -- Warm build restores first, then unreadable header propagates FileAccess on both warm and cold queries.
+  expect_ok(run_build(store, {"ffi_mod"}, "out", true, WasmEmitter({}, false, nil), nil, nil, q, opts))
+  store.fail_reads["inc1/opt.h"] = "header permission denied"
+  expect_failed(run_build(store, {"ffi_mod"}, "out", true, WasmEmitter({}, false, nil), nil, nil, q, opts),
+                "FileAccess")
+  store:remove("out/ffi_mod.o")
+  expect_failed(run_build(store, {"ffi_mod"}, "out", true, WasmEmitter({}, false, nil), nil, nil, q, opts),
+                "FileAccess")
+  store.fail_reads["inc1/opt.h"] = nil
+
+  -- Cancellation during header file read AND during query dispatch both propagate cancelled().
+  store.cancel_reads["inc1/opt.h"] = true
+  case run_build(store, {"ffi_mod"}, "out", true, WasmEmitter({}, false, nil), nil, nil, q, opts)
+  when cancelled() then
+  else raise "expected cancelled on C header read cancellation" end
+  store.cancel_reads["inc1/opt.h"] = nil
+
   q.cancel_on_query = true
   case run_build(store, {"ffi_mod"}, "out", true, WasmEmitter({}, false, nil), nil, nil, q, opts)
   when cancelled() then

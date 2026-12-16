@@ -187,28 +187,80 @@ local function render_depfile(rule_target: string, inputs: const {string}): stri
   return out:drain()
 end
 
-local function resolve_tool_path(files: resolver.Files, program: string): string?
-  if strings.find(program, "/") ~= nil or strings.find(program, "\\") ~= nil then
-    case files:inspect(program)
-    when cancelled() then raise Stop.cancelled()
-    when ok(entry) then
-      case entry when file(real) then return real end
+local record ResolvedTool
+  const selected: string
+  const canonical: string
+  const identity: string
+end
+
+local function signed64(hash: sha256.Context, n: integer)
+  write(hash, strings.pack("<i8", n))
+end
+
+local function posix_join(dir: string, name: string): string
+  if #dir == 0 then return "./" .. name end
+  if strings.sub(dir, -1) == "/" then return dir .. name end
+  return dir .. "/" .. name
+end
+
+local function posix_selected(candidate: string): string
+  if strings.sub(candidate, 1, 1) == "/" then return candidate end
+  return posix_join(fs.pwd(), candidate)
+end
+
+-- Check one POSIX candidate without skipping past uncertain I/O or eligibility
+-- failures. Returns (selected, canonical, stat, stop).
+local function check_posix_candidate(candidate: string): (string?, string?, fs.Stat?, boolean)
+  local info: fs.Stat?
+  do
+    info = fs.stat(candidate)
+  catch
+    if error is async.OperationError and (error as async.OperationError).name == "ENOTDIR" then
+      return nil, nil, nil, false
     end
-    return nil
+    return nil, nil, nil, true
+  end
+  if not info or info.kind ~= "file" then return nil, nil, nil, false end
+  case executable_access(candidate)
+  when allowed() then
+    local canonical = ""
+    do
+      canonical = fs.realpath(candidate)
+    catch
+      return nil, nil, nil, true
+    end
+    return posix_selected(candidate), canonical, info, true
+  when denied() then return nil, nil, nil, false
+  when uncertain() then return nil, nil, nil, true
+  end
+end
+
+-- Resolve the effective executable spelling and physical identity without
+-- guessing on unset PATH, non-POSIX hosts, or uncertain eligibility.
+local function resolve_posix_tool(program: string, cancel: diagnostic.Cancel): (string?, string?, fs.Stat?)
+  if #program == 0 or strings.find(program, "\0") ~= nil or path.separator ~= "/" then
+    return nil, nil, nil
+  end
+  if strings.find(program, "/") ~= nil then
+    checkpoint(cancel)
+    const selected?, canonical?, info? = check_posix_candidate(program)
+    return selected, canonical, info
   end
   const search? = os.getenv("PATH")
-  if not search or #search == 0 then return nil end
-  const sep = path.separator == "\\" and ";" or ":"
-  for dir in strings.split(search, sep) do
-    if #dir > 0 then
-      case files:inspect(path.join(dir, program))
-      when cancelled() then raise Stop.cancelled()
-      when ok(entry) then
-        case entry when file(real) then return real end
-      end
-    end
+  if search == nil then return nil, nil, nil end
+  local start = 1
+  while true do
+    checkpoint(cancel)
+    const colon? = strings.find(search, ":", start, true)
+    const dir = colon and strings.sub(search, start, colon - 1) or strings.sub(search, start)
+    const candidate = posix_join(dir, program)
+    const selected?, canonical?, info?, stop = check_posix_candidate(candidate)
+    if selected and canonical and info then return selected, canonical, info end
+    if stop then return nil, nil, nil end
+    if not colon then break end
+    start = colon + 1
   end
-  return nil
+  return nil, nil, nil
 end
 
 local function probe_tool_version(program: string, cancel: diagnostic.Cancel): string?
@@ -248,19 +300,33 @@ catch
   return nil
 end
 
-local function tool_identity(files: resolver.Files, program: string, cancel: diagnostic.Cancel): string?
-  const resolved? = resolve_tool_path(files, program)
-  if not resolved then return nil end
-  const bytes? = try_read(files, resolved, file_limit)
-  if not bytes then return nil end
-  const version? = probe_tool_version(program, cancel)
+local function resolve_tool(files: resolver.Files, program: string, cancel: diagnostic.Cancel): ResolvedTool?
+  const selected?, canonical?, info? = resolve_posix_tool(program, cancel)
+  if not selected or not canonical or not info then return nil end
+  const version? = probe_tool_version(selected, cancel)
   if not version then return nil end
   const hash = sha256.Context()
-  token(hash, "titan.native.c.tool.1")
-  token(hash, resolved)
-  token(hash, sha256.digest(bytes))
+  token(hash, "titan.native.c.tool.2")
+  token(hash, selected)
+  token(hash, canonical)
+  signed64(hash, info.device)
+  signed64(hash, info.inode)
+  signed64(hash, info.size)
+  signed64(hash, info.mode)
+  signed64(hash, info.modified_seconds)
+  signed64(hash, info.modified_nanoseconds)
+  const ctime? = stat_ctime_ns(canonical)
+  if ctime then
+    token(hash, "c")
+    signed64(hash, ctime)
+  else token(hash, "n") end
+  const bytes? = try_read(files, canonical, file_limit)
+  if bytes then
+    token(hash, "b")
+    token(hash, sha256.digest(bytes))
+  else token(hash, "x") end
   token(hash, version)
-  return hash:finish()
+  return ResolvedTool(selected, canonical, hash:finish())
 end
 
 local function c_compile_args(pack: target.TargetPack, chain: target.Toolchain,
@@ -327,11 +393,12 @@ local function c_compile_args(pack: target.TargetPack, chain: target.Toolchain,
 end
 
 local function Transaction:compile_c_one(files: resolver.Files, native_dir: string, source_arg: string,
-                                         canonical: string, prefix: const {string}, tool_id: string?,
+                                         canonical: string, prefix: const {string}, tool: ResolvedTool?,
                                          incremental: boolean, omit_records: boolean,
                                          cancel: diagnostic.Cancel): CompiledC
   checkpoint(cancel)
   const host, pack = self.host, self.host.pack
+  const clang = tool and tool.selected or host.tools.clang
   const stem_hash = sha256.Context()
   token(stem_hash, "titan.native.c.path.1")
   token(stem_hash, canonical)
@@ -359,7 +426,7 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
   pre_args[#pre_args + 1] = source_arg
   pre_args[#pre_args + 1] = "-o"
   pre_args[#pre_args + 1] = pre_i
-  execute(host.tools.clang, pre_args, cancel)
+  execute(clang, pre_args, cancel)
 
   const dep_bytes = take(files:read(pre_d, file_limit))
   const pre_bytes = take(files:read(pre_i, file_limit))
@@ -392,13 +459,13 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
   end
 
   const dep_output = exact_main and render_depfile("titan-native", raw_deps) or dep_bytes
-  const cacheable = tool_id ~= nil
+  const cacheable = tool ~= nil
   local input_digest = ""
-  if tool_id then
+  if tool then
     const input_hash = sha256.Context()
     token(input_hash, "titan.native.c.input.3")
     token(input_hash, pack.build_key)
-    token(input_hash, tool_id)
+    token(input_hash, tool.identity)
     strings_key(input_hash, prefix)
     token(input_hash, canonical)
     token(input_hash, authored_digest)
@@ -442,7 +509,7 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
   cc_args[#cc_args + 1] = source_arg
   cc_args[#cc_args + 1] = "-o"
   cc_args[#cc_args + 1] = staged
-  execute(host.tools.clang, cc_args, cancel)
+  execute(clang, cc_args, cancel)
 
   -- Re-check source and every preprocessed header (both symlink resolution
   -- and file bytes) immediately as well as before final publish.
@@ -474,7 +541,7 @@ function Transaction:compile_c(sources: const {string}, config: checker.ForeignC
     const native_dir = path.join(self.root, ".native")
     directory(native_dir)
     const prefix = c_compile_args(self.host.pack, self.host.tools, config)
-    const tool_id? = tool_identity(files, self.host.tools.clang, cancel)
+    const tool? = resolve_tool(files, self.host.tools.clang, cancel)
     const by_canonical: {string: CompiledC} = {}
     const results: {CompiledC} = {}
     for i = 1, #sources do
@@ -488,7 +555,7 @@ function Transaction:compile_c(sources: const {string}, config: checker.ForeignC
         const existing? = by_canonical[canonical]
         if existing then results[i] = existing
         else
-          const built = self:compile_c_one(files, native_dir, named, canonical, prefix, tool_id,
+          const built = self:compile_c_one(files, native_dir, named, canonical, prefix, tool,
                                            incremental, omit_records, cancel)
           by_canonical[canonical] = built
           results[i] = built
