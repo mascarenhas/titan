@@ -1,0 +1,1000 @@
+-- Browser image profiles, loader surfaces, real Node 26 + Chromium 156 JSPI images,
+-- protected entry containment, dynamic-provider guards, and native fallback trace
+-- covering spec/coder/browser_images_spec.lua.
+local test = import "test"
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local iter = import "iteration"
+local strings = import "string"
+local proc = import "compiler_tests.process_support"
+
+local function run_checked(exe: string, args: {string}, env: {string: string}, cwd: string?): proc.RunResult
+  const res = proc.spawn_capture(exe, args, env, cwd)
+  if res.code ~= 0 then
+    raise exe .. " failed (" .. res.code .. "): " .. res.stdout .. res.stderr
+  end
+  return res
+end
+
+local function wasi_sdk(): string
+  const w? = os.getenv("WASI_SDK_PATH")
+  if w and #w > 0 then return w end
+  raise "set WASI_SDK_PATH to pinned wasi-sdk 34"
+end
+
+local function wasm_opt(): string
+  const w? = os.getenv("WASM_OPT")
+  if w and #w > 0 then return w end
+  raise "set WASM_OPT to pinned Binaryen 133 wasm-opt"
+end
+
+local function ld_lld(): string
+  const l? = os.getenv("TITAN_LD_LLD")
+  if l and #l > 0 then return l end
+  return path.join(path.dirname(proc.clang_bin()), "ld.lld")
+end
+
+local function browser_env(extra: {string: string}?): {string: string}
+  const ap = proc.abi3_prefix()
+  const wasi = wasi_sdk()
+  const clang = proc.clang_bin()
+  const llvm_dir = path.dirname(clang)
+  const lld_dir = path.dirname(ld_lld())
+  const env = proc.clean_env({
+    ["PATH"] = path.join(wasi, "bin") .. ":" .. lld_dir .. ":" .. llvm_dir .. ":/usr/bin:/bin",
+    ["TITAN_CLANG"] = clang,
+    ["TITAN_NODE"] = proc.node_bin(),
+    ["WASI_SDK_PATH"] = wasi,
+    ["WASM_OPT"] = wasm_opt(),
+    ["TITAN_LD_LLD"] = ld_lld(),
+    ["TITAN_LLVM_AR"] = path.join(llvm_dir, "llvm-ar"),
+    ["TITAN_BROWSER_SDK"] = path.join(ap, "lib", "titan-browser", "0.7"),
+    ["TITAN_LIBEXEC"] = path.join(ap, "libexec", "titan", "0.7"),
+    ["TITAN_LLVM_WORKER"] = path.join(ap, "libexec", "titan", "0.7", "llvm-worker"),
+    ["TITAN_CLANG_WORKER"] = path.join(ap, "libexec", "titan", "0.7", "query"),
+    ["TITAN_SYSTEM_INCLUDES"] = "/usr/local/include;/usr/include",
+  })
+  const chrome? = os.getenv("TITAN_CHROME")
+  if chrome and #chrome > 0 then env["TITAN_CHROME"] = chrome end
+  if extra then
+    for k, v in iter.pairs(extra) do env[k] = v end
+  end
+  return env
+end
+
+local function run_runner(runner: string, engine: string, cwd: string, extra_args: {string}): proc.RunResult
+  const args: {string} = {"--engine", engine, "--grace", "0"}
+  if engine == "chromium" then
+    const chrome? = os.getenv("TITAN_CHROME")
+    if chrome and #chrome > 0 then
+      args[#args + 1] = "--chrome"
+      args[#args + 1] = chrome
+    end
+  end
+  for i = 1, #extra_args do args[#args + 1] = extra_args[i] end
+  return run_checked(runner, args, browser_env(), cwd)
+end
+
+local function run_both_engines(runner: string, cwd: string, extra_args: {string}): proc.RunResult
+  const n = run_runner(runner, "node", cwd, extra_args)
+  const c = run_runner(runner, "chromium", cwd, extra_args)
+  test.assert(n.stdout == c.stdout, "Node vs Chromium stdout mismatch:\nnode=" .. n.stdout .. "\nchromium=" .. c.stdout)
+  return n
+end
+
+local function verify_image_identity(mjs_path: string, expected_source: string): string
+  const script = [[
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {dirname, resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+const image = process.argv[1];
+const expectedSource = process.argv[2];
+const map = JSON.parse(await readFile(image.replace(/\.mjs$/, '.wasm.map'), 'utf8'));
+if (expectedSource) {
+  assert.ok(map.sources.some(s => s.replaceAll('\\', '/').split('/').at(-1) === expectedSource),
+    'final source map omitted ' + expectedSource);
+}
+const mod = await import(pathToFileURL(image).href);
+assert.deepEqual(Object.keys(mod).sort(), ['compile', 'default']);
+const instance = mod.default({requireTrace: true, locateFile: name => resolve(dirname(image), name)});
+try {
+  assert.deepEqual(Object.keys(instance).sort(),
+    ['initialize', 'run', 'call', 'callTask', 'notify', 'drain', 'dispose', 'trace'].sort());
+  await instance.initialize();
+  assert.ok(Object.isFrozen(instance.trace));
+  assert.equal(instance.trace.state, 'ready', instance.trace.reason);
+  assert.match(map.x_titan_image, /^[0-9a-f]{64}$/);
+  assert.ok(Number.isInteger(map.x_titan_function_imports));
+  assert.ok(map.x_titan_function_ranges.length > 0);
+  assert.equal(map.x_titan_function_names.length,
+    map.x_titan_function_imports + map.x_titan_function_ranges.length);
+  process.stdout.write(map.x_titan_image);
+} finally {
+  await instance.dispose();
+}
+]]
+  return run_checked(proc.node_bin(), {"--input-type=module", "-e", script, mjs_path, expected_source},
+                     browser_env()).stdout
+end
+
+local function inspect_wasm_exports_and_imports(wasm_path: string): string
+  const script = [[
+import {readFileSync} from 'node:fs';
+const mod = new WebAssembly.Module(readFileSync(process.argv[1]));
+const exps = WebAssembly.Module.exports(mod).map(e => e.name).sort();
+const imps = WebAssembly.Module.imports(mod).map(i => `${i.module}.${i.name}:${i.kind}`).sort();
+process.stdout.write(JSON.stringify({exports: exps, imports: imps}));
+]]
+  return run_checked(proc.node_bin(), {"--input-type=module", "-e", script, wasm_path}, browser_env()).stdout
+end
+
+-- ===========================================================================
+-- 1. Stock Lua browser profile, ABI 3 reactor/exnref/optimizer flags,
+--    closed SDK assets, loader/factory surface validation, opaque URL, .mjs
+--    suffix & -c without JS SDK (L172, L241, L268, L298, L335, L351, L382,
+--    L929, L942, L953, L1033, L1063, L1084, L1095, L1856)
+-- ===========================================================================
+function test_browser_image_loader_surface_flags_and_stock_lua(_: test.Context)
+  -- L172: ABI 3 abi3_entry.c applies TITAN_LUA_BROWSER_PROFILE only under #ifdef TITAN_TARGET_BROWSER.
+  const entry_c = fs.read_file("titan-runtime/abi3_entry.c")
+  const p_open? = strings.find(entry_c, "luaL_openlibs(L);")
+  const p_ifdef? = strings.find(entry_c, "#ifdef TITAN_TARGET_BROWSER", p_open or 1)
+  const p_prof? = strings.find(entry_c, "if (luaL_loadstring(L, TITAN_LUA_BROWSER_PROFILE) != LUA_OK) lua_error(L);", p_ifdef or 1)
+  const p_call? = strings.find(entry_c, "lua_call(L, 0, 0);", p_prof or 1)
+  const p_endif? = strings.find(entry_c, "#endif", p_call or 1)
+  const p_searcher? = strings.find(entry_c, "titan_install_searcher(L);", p_endif or 1)
+  const p_install? = strings.find(entry_c, "entry->install(L);", p_searcher or 1)
+  test.assert(p_open ~= nil and p_ifdef ~= nil and p_prof ~= nil and p_call ~= nil and
+              p_endif ~= nil and p_searcher ~= nil and p_install ~= nil,
+              "abi3_entry.c browser stock-Lua initialization order drifted")
+
+  -- L382, L929, L942, L953, L1033, L1063, L1084, L1095: verify ABI 3 reactor, stack-check, exnref,
+  -- long-double, and production test-only frame-preserving Binaryen passes.
+  const link_src = fs.read_file("src/titan-compiler/build/link.titan")
+  const required_link: const {string} = {
+    "-mexec-model=reactor", "-mexception-handling",
+    "-Wl,--gc-sections,--stack-first,-z,stack-size=1048576,--export-table",
+    "-Wl,--initial-heap=15728640,--max-memory=2147483648",
+    "-Wl,--export=titan_browser_trace_identity",
+    "-Wl,--export=titan_browser_initialize", "-Wl,--export=titan_browser_entry",
+    "-Wl,--export=titan_browser_close",
+    "-Wl,--export=__stack_pointer,--export=__stack_low,--export=__stack_high,--export=malloc,--export=free",
+    "--debuginfo", "--stack-check", "--enable-exception-handling",
+    "--skip-pass=inlining-optimizing", "--skip-pass=duplicate-function-elimination",
+  }
+  for i = 1, #required_link do
+    test.assert(strings.find(link_src, required_link[i]) ~= nil, "link.titan missing: " .. required_link[i])
+  end
+  const pack_mjs = fs.read_file("scripts/target_pack.mjs")
+  test.assert(strings.find(pack_mjs, "-lc-printscan-long-double") ~= nil and
+              strings.find(pack_mjs, "-lsetjmp") ~= nil and
+              strings.find(pack_mjs, "-lwasi-emulated-process-clocks") ~= nil,
+              "target_pack.mjs missing required browser WASI link libraries")
+
+  -- L335: closed browser SDK JS/service asset list in link_cert.native.titan.
+  const lc_src = fs.read_file("src/titan-compiler/build/link_cert.native.titan")
+  const closed_assets: const {string} = {
+    "titan-wasm-factory.mjs", "titan-browser.mjs", "titan-browser-vfs.mjs",
+    "titan-storage-worker.mjs", "titan-browser-sql.mjs", "titan-sqlite3-service.wasm",
+    "titan-browser-process.mjs", "titan-browser-thread.mjs",
+  }
+  for i = 1, #closed_assets do
+    test.assert(strings.find(lc_src, closed_assets[i]) ~= nil, "link_cert missing browser SDK asset " .. closed_assets[i])
+  end
+
+  -- L241, L268, L298, L351, L1856: test real ABI 3 browser CLI with:
+  -- (a) -c object build succeeds without JS SDK assets,
+  -- (b) --exe app.js rejected with "must end in .mjs",
+  -- (c) missing titan-wasm-factory.mjs refused with zero published outputs,
+  -- (d) tampered factory & loader surfaces refused with BrowserSDK diagnostic,
+  -- (e) valid emitted .mjs exposes only compile & default create and handles opaque data: URL!
+  const ap = proc.abi3_prefix()
+  const titanc = path.join(ap, "bin", "titanc")
+  const real_bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const src = path.join(dir, "src")
+  const out = path.join(dir, "out")
+  proc.mkdir_p(src)
+  fs.write_file(path.join(src, "plain.titan"), "function main(args: {string}): integer return #args end\n")
+
+  -- Stage a stripped browser SDK containing target.tpk + titan.a + sysroot/lib/include but NO .mjs files.
+  const no_js_sdk = path.join(dir, "no-js-sdk")
+  proc.mkdir_p(no_js_sdk)
+  run_checked("/usr/bin/cp", {"-a", path.join(real_bsdk, "target.tpk"), path.join(real_bsdk, "titan.a"),
+                              path.join(real_bsdk, "include"), path.join(real_bsdk, "lib"),
+                              path.join(real_bsdk, "sysroot"), no_js_sdk}, proc.clean_env())
+
+  -- L1856(a): -c succeeds without JS SDK assets.
+  run_checked(titanc, {"-q", "--target", "browser", "-c", "--incremental", "-t", src, "-o", out, "plain"},
+              browser_env({["TITAN_BROWSER_SDK"] = no_js_sdk}))
+  test.assert(fs.lstat(path.join(out, "plain.o")) ~= nil)
+
+  -- L1856(b): --exe app.js refused with "must end in .mjs".
+  const bad_sfx = proc.spawn_capture(titanc, {"-q", "--target", "browser", "-t", src, "-o", out, "--exe", path.join(out, "app.js"), "plain"},
+                                     browser_env())
+  test.assert(bad_sfx.code ~= 0 and strings.find(bad_sfx.stdout .. bad_sfx.stderr, "must end in .mjs") ~= nil,
+              bad_sfx.stdout .. bad_sfx.stderr)
+
+  -- L351 & L1856(c): missing titan-wasm-factory.mjs fails cleanly with zero published .mjs/.wasm.
+  const miss_js = proc.spawn_capture(titanc, {"-q", "--target", "browser", "-t", src, "-o", out, "plain"},
+                                     browser_env({["TITAN_BROWSER_SDK"] = no_js_sdk}))
+  test.assert(miss_js.code ~= 0 and strings.find(miss_js.stdout .. miss_js.stderr, "titan-wasm-factory.mjs") ~= nil,
+              miss_js.stdout .. miss_js.stderr)
+  test.assert(fs.lstat(path.join(out, "plain.mjs")) == nil and fs.lstat(path.join(out, "plain.wasm")) == nil)
+
+  -- L298: unsupported factory surface (extra export default / missing export function) and loader surface rejected!
+  const bad_sdk = path.join(dir, "bad-sdk")
+  proc.mkdir_p(bad_sdk)
+  run_checked("/usr/bin/cp", {"-a", real_bsdk .. "/.", bad_sdk}, proc.clean_env())
+  const orig_factory = fs.read_file(path.join(bad_sdk, "titan-wasm-factory.mjs"))
+  const orig_loader = fs.read_file(path.join(bad_sdk, "titan-browser.mjs"))
+
+  fs.write_file(path.join(bad_sdk, "titan-wasm-factory.mjs"), "async function instantiate() {}\n")
+  const bad_fac = proc.spawn_capture(titanc, {"-q", "--target", "browser", "-t", src, "-o", out, "plain"},
+                                     browser_env({["TITAN_BROWSER_SDK"] = bad_sdk}))
+  test.assert(bad_fac.code ~= 0 and strings.find(bad_fac.stdout .. bad_fac.stderr, "unexpected SDK export") ~= nil,
+              bad_fac.stdout .. bad_fac.stderr)
+  test.assert(fs.lstat(path.join(out, "plain.mjs")) == nil)
+
+  fs.write_file(path.join(bad_sdk, "titan-wasm-factory.mjs"), orig_factory)
+  fs.write_file(path.join(bad_sdk, "titan-browser.mjs"), "function create() {}\n")
+  const bad_ldr = proc.spawn_capture(titanc, {"-q", "--target", "browser", "-t", src, "-o", out, "plain"},
+                                     browser_env({["TITAN_BROWSER_SDK"] = bad_sdk}))
+  test.assert(bad_ldr.code ~= 0 and strings.find(bad_ldr.stdout .. bad_ldr.stderr, "unexpected SDK export") ~= nil,
+              bad_ldr.stdout .. bad_ldr.stderr)
+  test.assert(fs.lstat(path.join(out, "plain.mjs")) == nil)
+  fs.write_file(path.join(bad_sdk, "titan-browser.mjs"), orig_loader)
+
+  -- L241 & L268: valid emitted .mjs has exact 2 exports (compile & default create), zero import/require,
+  -- and binds directory='' cleanly under an opaque data: URL with caller locateFile or cached pair!
+  run_checked(titanc, {"-q", "--target", "browser", "-t", src, "-o", out, "plain"}, browser_env())
+  const mjs_text = fs.read_file(path.join(out, "plain.mjs"))
+  test.assert(strings.find(mjs_text, "import(") == nil and strings.find(mjs_text, "require(") == nil)
+  test.assert(strings.find(mjs_text, "\nexport function compile(options = {}) {\n") ~= nil)
+  test.assert(strings.find(mjs_text, "\nexport default function create(options = {}) {\n") ~= nil)
+  const opaque_check = [[
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const mjs = readFileSync(process.argv[1], 'utf8');
+const wasmPath = process.argv[2];
+const tracePath = process.argv[3];
+const url = 'data:text/javascript;base64,' + Buffer.from(mjs, 'utf8').toString('base64');
+const mod = await import(url);
+assert.deepEqual(Object.keys(mod).sort(), ['compile', 'default']);
+const seen = [];
+const bundle = await mod.compile({locateFile: (name, dir) => {
+  seen.push([name, dir]);
+  if (name.endsWith('.wasm')) return wasmPath;
+  if (name.endsWith('.wasm.trace.gz')) return tracePath;
+  throw new Error('unexpected ' + name);
+}});
+assert.equal(seen[0][1], '', 'opaque data: URL must pass empty directory');
+const inst = mod.default({wasmModule: bundle.wasmModule, traceBytes: bundle.traceBytes});
+try {
+  const res = await inst.run(['a', 'b']);
+  assert.equal(res.kind, 'returned');
+  assert.equal(res.status, 2);
+} finally { await inst.dispose(); }
+process.stdout.write('OPAQUE_URL_OK');
+]]
+  const opq = run_checked(proc.node_bin(), {
+    "--input-type=module", "-e", opaque_check,
+    path.join(out, "plain.mjs"), path.join(out, "plain.wasm"), path.join(out, "plain.wasm.trace.gz"),
+  }, browser_env())
+  test.assert(opq.stdout == "OPAQUE_URL_OK", opq.stdout .. opq.stderr)
+end
+
+-- ===========================================================================
+-- 2. Live dual-engine long double, default/explicit programs + preloads +
+--    bootstrap + degraded trace, and thread export election
+--    (L382, L427, L684, L1416, L1609)
+-- ===========================================================================
+function test_browser_long_double_programs_preloads_and_thread_election_dual_engine(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const titanc = path.join(ap, "bin", "titanc")
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const runner = path.join(bsdk, "titan-browser-run")
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  -- L1416: long double formatting exactness on BOTH native Linux and Browser (Node 26 + Chromium 156).
+  const ld_src = path.join(dir, "ld-src")
+  const ld_nat = path.join(dir, "ld-nat")
+  const ld_web = path.join(dir, "ld-web")
+  proc.mkdir_p(ld_src)
+  fs.write_file(path.join(ld_src, "long_double.titan"),
+                fs.read_file("spec/fixtures/browser_images/long_double.titan"))
+  run_checked(titanc, {"-q", "--target", "browser", "--incremental", "-t", ld_src, "-o", ld_web,
+                       "--exe", path.join(ld_web, "long_double.mjs"), "long_double"}, browser_env())
+  const ld_web_res = run_both_engines(runner, ld_web, {path.join(ld_web, "long_double.mjs")})
+  test.assert(strings.find(ld_web_res.stdout, "text=1.00000000000000000087") ~= nil, ld_web_res.stdout)
+
+  -- Compare against native Linux x86_64 extended precision too.
+  run_checked(titanc, {"-q", "--incremental", "-t", ld_src, "-o", ld_nat,
+                       "--exe", path.join(ld_nat, "long_double"), "long_double"},
+              browser_env({["TITAN_PATH_0_7"] = path.join(ap, "lib", "titan", "0.7")}))
+  const ld_nat_res = run_checked(path.join(ld_nat, "long_double"), {},
+                                 proc.clean_env({["TITAN_PATH_0_7"] = path.join(ap, "lib", "titan", "0.7")}))
+  test.assert(strings.find(ld_nat_res.stdout, "text=1.00000000000000000087") ~= nil, ld_nat_res.stdout)
+
+  -- L1609: ABI 3 intentionally restricts --ldflag to native targets; verify refusal, then build
+  -- default & explicit browser programs (program-main.titan), verify exact Wasm exports & zero .titan.*
+  -- DATA symbols, run all 4 program-main argument/binary-error cases, degraded trace compile({trace:false}),
+  -- and direct unwrapped Node import on BOTH Node 26 and Chromium 156!
+  const prog_src = path.join(dir, "prog-src")
+  const prog_out = path.join(dir, "prog-out")
+  proc.mkdir_p(prog_src)
+  fs.write_file(path.join(prog_src, "image_main.titan"),
+                fs.read_file("spec/fixtures/browser_images/program-main.titan"))
+  const bad_ld = proc.spawn_capture(titanc, {
+    "-q", "--target", "browser", "--ldflag=-Wl,--wrap=luaL_openselectedlibs", "-t", prog_src, "-o", prog_out, "image_main",
+  }, browser_env())
+  test.assert(bad_ld.code ~= 0 and strings.find(bad_ld.stdout .. bad_ld.stderr, "--ldflag requires a native target") ~= nil,
+              bad_ld.stdout .. bad_ld.stderr)
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--incremental", "-t", prog_src, "-o", prog_out, "image_main",
+  }, browser_env())
+  const explicit_mjs = path.join(prog_out, "explicit-program.mjs")
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--incremental", "--exe", explicit_mjs, "-t", prog_src, "-o", prog_out, "image_main",
+  }, browser_env())
+
+  const inv_json = inspect_wasm_exports_and_imports(path.join(prog_out, "image_main.wasm"))
+  const must_exp: const {string} = {
+    '"titan_browser_initialize"', '"titan_browser_entry"', '"titan_browser_invoke"',
+    '"titan_browser_release_callable"', '"titan_browser_call_sync"', '"titan_browser_close"',
+    '"titan_browser_trace_identity"', '"malloc"', '"free"', '"memory"',
+    '"__indirect_function_table"', '"_initialize"', '"__stack_pointer"',
+    '"__stack_low"', '"__stack_high"', '"__set_stack_limits"',
+  }
+  for i = 1, #must_exp do
+    test.assert(strings.find(inv_json, must_exp[i]) ~= nil, "missing Wasm export " .. must_exp[i] .. " in " .. inv_json)
+  end
+  test.assert(strings.find(inv_json, '"main"') == nil and strings.find(inv_json, '"_start"') == nil and
+              strings.find(inv_json, '"titan_browser_initialize_thread"') == nil and
+              strings.find(inv_json, '"titan_browser_thread_entry"') == nil,
+              "unexpected export in non-thread browser image: " .. inv_json)
+
+  const objdump = path.join(wasi_sdk(), "bin", "llvm-objdump")
+  const segs = run_checked(objdump, {"-t", path.join(prog_out, "image_main.wasm")}, proc.clean_env()).stdout
+  test.assert(strings.find(segs, ".titan.") == nil, "linked browser Wasm retained .titan.* section")
+
+  -- Run all 4 program-main argument/binary-error cases on BOTH Node 26 and Chromium 156!
+  const prog_results = path.join(prog_out, "program-results.mjs")
+  fs.write_file(prog_results, [[
+export async function run(context) {
+  context.assert(context.args.length === 2, 'default and explicit program images are required');
+  const encode = value => new TextEncoder().encode(value);
+  const binary = new Uint8Array([65, 0, 255, 195, 40]);
+  const failure = new Uint8Array([...encode('uncaught'), 0, 255, 195, 40]);
+  for (const image of context.args) {
+    const { create, locateFile } = await context.image(image);
+    for (const [args, kind, status] of [
+      [[], 'returned', 0],
+      [['minus'], 'returned', -1],
+      [[new Uint8Array(), binary, new Uint8Array(2097152)], 'returned', 1],
+      [['error'], 'failed', 1],
+    ]) {
+      const stdout = [], stderr = [];
+      const instance = create({
+        locateFile,
+        stdout: bytes => { stdout.push(...bytes); },
+        stderr: bytes => { stderr.push(...bytes); },
+      });
+      try {
+        await instance.initialize();
+        context.assert(stdout.length === 0 && stderr.length === 0, 'initialization must not execute main');
+        const result = await instance.run(args);
+        context.assert(result.kind === kind && result.status === status, `${image}: ${result.kind}/${result.status}`);
+        context.equalBytes(result.bytes, kind === 'failed' ? failure : new Uint8Array(), `${image}: completion bytes`);
+        if (kind === 'failed') {
+          const prefix = new Uint8Array([...encode('image_main: '), ...failure, 10]);
+          context.equalBytes(new Uint8Array(stderr).subarray(0, prefix.length), prefix, `${image}: uncaught binary report`);
+        }
+      } finally {
+        await instance.dispose();
+      }
+    }
+  }
+}
+]])
+  run_both_engines(runner, prog_out, {"--js-test", prog_results, "--", "image_main.mjs", "explicit-program.mjs"})
+
+  -- Degraded trace via compile({trace: false}) on BOTH engines + direct unwrapped Node import.
+  const deg_js = path.join(prog_out, "degraded-default.mjs")
+  fs.write_file(deg_js, [[
+export async function run(context) {
+  const { create, compile, locateFile } = await context.image(context.args[0]);
+  const calls = [];
+  const bundle = await compile({
+    trace: false,
+    locateFile: (name, dir) => { calls.push(name); return locateFile(name, dir); },
+  });
+  context.assert(calls.length === 1 && calls[0].endsWith('.wasm'), 'compile(trace:false) calls: ' + calls.join(','));
+  context.assert(bundle.traceBytes === null, 'expected traceBytes: null');
+  let located = 0;
+  const instance = create({ ...bundle, locateFile: () => { located++; throw new Error('must not locate'); } });
+  try {
+    const res = await instance.run([]);
+    context.assert(res.kind === 'returned' && res.status === 0, 'bad result');
+    context.assert(instance.trace.state === 'degraded', 'expected degraded trace');
+    context.assert(located === 0, 'locateFile called');
+  } finally { await instance.dispose(); }
+}
+]])
+  run_both_engines(runner, prog_out, {"--allow-degraded-trace", "--js-test", deg_js, "--", "image_main.mjs"})
+
+  const direct_node = [[
+import {pathToFileURL} from 'node:url';
+const mod = await import(pathToFileURL(process.argv[1]).href);
+const bundle = await mod.compile({trace: false});
+if (!(bundle.wasmModule instanceof WebAssembly.Module) || bundle.traceBytes !== null) throw new Error('bad bundle');
+let located = 0;
+const inst = mod.default({...bundle, locateFile: () => { located++; throw new Error('forbid'); }});
+try {
+  const res = await inst.run([]);
+  if (res.kind !== 'returned' || res.status !== 0) throw new Error('bad run');
+  if (inst.trace.state !== 'degraded' || located !== 0) throw new Error('bad trace');
+} finally { await inst.dispose(); }
+process.stdout.write('DIRECT_DEGRADED_OK');
+]]
+  const dn = run_checked(proc.node_bin(), {"--input-type=module", "-e", direct_node, path.join(prog_out, "image_main.mjs")},
+                         browser_env())
+  test.assert(dn.stdout == "DIRECT_DEGRADED_OK", dn.stdout .. dn.stderr)
+
+  -- L427 & L684: thread export election from reached browser module graph (direct + archive with dormant sibling).
+  const thr_root = path.join(dir, "thr")
+  const psrc = path.join(thr_root, "psrc")
+  const pout = path.join(thr_root, "pout")
+  const asrc = path.join(thr_root, "asrc")
+  const aout1 = path.join(thr_root, "aout-plain")
+  const aout2 = path.join(thr_root, "aout-threaded")
+  proc.mkdir_p(path.join(psrc, "pkg"))
+  proc.mkdir_p(asrc)
+  fs.write_file(path.join(psrc, "pkg", "plain.titan"), "function value(): integer return 7 end\n")
+  fs.write_file(path.join(psrc, "pkg", "threaded.titan"), [[
+local thread = import "thread"
+function make(): integer
+  const tx, rx = thread.channel<|integer|>(1)
+  tx:close()
+  rx:close()
+  return 1
+end
+]])
+  run_checked(titanc, {"-q", "--target", "browser", "-t", psrc, "-o", pout, "pkg.plain", "pkg.threaded"}, browser_env())
+  fs.write_file(path.join(asrc, "app_plain.titan"), [[
+local p = import "pkg.plain"
+function main(_: {string}): integer return p.value() end
+]])
+  fs.write_file(path.join(asrc, "app_threaded.titan"), [[
+local t = import "pkg.threaded"
+function main(_: {string}): integer return t.make() end
+]])
+  run_checked(titanc, {"-q", "--target", "browser", "--binary-root", pout, "-t", asrc, "-o", aout1, "app_plain"}, browser_env())
+  run_checked(titanc, {"-q", "--target", "browser", "--binary-root", pout, "-t", asrc, "-o", aout2, "app_threaded"}, browser_env())
+
+  const exp_plain = inspect_wasm_exports_and_imports(path.join(aout1, "app_plain.wasm"))
+  test.assert(strings.find(exp_plain, '"titan_browser_initialize_thread"') == nil and
+              strings.find(exp_plain, '"titan_browser_thread_entry"') == nil,
+              "dormant threaded sibling must not elect thread exports: " .. exp_plain)
+  const exp_thr = inspect_wasm_exports_and_imports(path.join(aout2, "app_threaded.wasm"))
+  test.assert(strings.find(exp_thr, '"titan_browser_initialize_thread"') ~= nil and
+              strings.find(exp_thr, '"titan_browser_thread_entry"') ~= nil,
+              "reached titan.thread must elect thread exports: " .. exp_thr)
+  test.assert(strings.find(fs.read_file(path.join(aout2, "app_threaded.mjs")), "titanBrowserThreads") ~= nil)
+end
+
+-- ===========================================================================
+-- 3. Host imports, ASCII metadata names, vcslow attribution, UTF-8 trace names,
+--    stable link identity, production optimization certification, contributor
+--    prologue source mapping, and --test image runner (L1467, L1487, L1551,
+--    L1725, L1752, L1905, L1933, L1986, L2052, L2095, L2167)
+-- ===========================================================================
+function test_browser_host_imports_payload_names_vcslow_utf8_contributor_and_test_runner(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const titanc = path.join(ap, "bin", "titanc")
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const runner = path.join(bsdk, "titan-browser-run")
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  -- L1551: undeclared host import refused (zero published outputs) vs declared env.page_value published.
+  const h_src = path.join(dir, "host-src")
+  const h_out = path.join(dir, "host-out")
+  proc.mkdir_p(h_src)
+  fs.write_file(path.join(h_src, "checked.titan"), "function main(args: {string}): integer return #args end\n")
+  const helper_c = path.join(dir, "helper.c")
+  fs.write_file(helper_c, "int page_value(void);\n__attribute__((constructor)) static void load(void) { page_value(); }\n")
+  const bad_imp = proc.spawn_capture(titanc, {"-q", "--target", "browser", "--c-source", helper_c, "-t", h_src, "-o", h_out, "checked"}, browser_env())
+  test.assert(bad_imp.code ~= 0 and strings.find(bad_imp.stdout .. bad_imp.stderr, "undefined symbol: page_value") ~= nil,
+              bad_imp.stdout .. bad_imp.stderr)
+  test.assert(fs.lstat(path.join(h_out, "checked.mjs")) == nil and fs.lstat(path.join(h_out, "checked.wasm")) == nil)
+
+  fs.write_file(helper_c,
+                '__attribute__((import_module("env"), import_name("page_value")))\nint page_value(void);\n' ..
+                '__attribute__((constructor)) static void load(void) { page_value(); }\n')
+  run_checked(titanc, {"-q", "--target", "browser", "--c-source", helper_c, "-t", h_src, "-o", h_out, "checked"}, browser_env())
+  const h_inv = inspect_wasm_exports_and_imports(path.join(h_out, "checked.wasm"))
+  test.assert(strings.find(h_inv, '"env.page_value:function"') ~= nil, h_inv)
+
+  -- L1725: modules and C helpers spelling ASCII metadata payload names.
+  const p_src = path.join(dir, "pay-src")
+  const p_out = path.join(dir, "pay-out")
+  proc.mkdir_p(p_src)
+  fs.write_file(path.join(p_src, "titan_object_source.titan"), "function value(): integer return 2 end\n")
+  fs.write_file(path.join(p_src, "init.titan"), "function value(): integer return 3 end\n")
+  fs.write_file(path.join(p_src, "app.titan"), [[
+local source = import "titan_object_source"
+local init = import "init"
+function main(_: {string}): integer return source.value() * init.value() end
+]])
+  fs.write_file(path.join(p_src, "plain.titan"), "function main(_: {string}): integer return 7 end\n")
+  const pay_c = path.join(dir, "pay_helper.c")
+  fs.write_file(pay_c, "const unsigned char plain_titan_metadata[] = { 1 };\nconst unsigned char titan_object_source_plain[] = { 2 };\n")
+  run_checked(titanc, {"-q", "--target", "browser", "-t", p_src, "-o", p_out, "app"}, browser_env())
+  const app_run = proc.spawn_capture(runner, {"--engine", "node", "--grace", "0", path.join(p_out, "app.mjs")}, browser_env(), p_out)
+  test.assert(app_run.code == 6, "expected exit 6, got " .. app_run.code .. ": " .. app_run.stdout .. app_run.stderr)
+
+  run_checked(titanc, {"-q", "--target", "browser", "--c-source", pay_c, "-t", p_src, "-o", p_out, "plain"}, browser_env())
+  const plain_run = proc.spawn_capture(runner, {"--engine", "node", "--grace", "0", path.join(p_out, "plain.mjs")}, browser_env(), p_out)
+  test.assert(plain_run.code == 7, "expected exit 7, got " .. plain_run.code .. ": " .. plain_run.stdout .. plain_run.stderr)
+
+  -- L1752: caller attribution without exposing _vcslow_ frames.
+  const v_src = path.join(dir, "vcs-src")
+  const v_out = path.join(dir, "vcs-out")
+  proc.mkdir_p(v_src)
+  fs.write_file(path.join(v_src, "vcslow_trace.titan"), [[
+local io = import "titan.io"
+local function wide_bad(_: value): value
+  return "not-an-int"
+end
+function call_a(f: function (integer): integer, x: integer): integer
+  return f(x) + 1
+end
+function call_b(f: function (integer): integer, x: integer): integer
+  return f(x) + 2
+end
+function main(_: {string}): integer
+  local dyn: value = wide_bad
+  local fn = dyn as function (integer): integer
+  do
+    local _ = call_a(fn, 1)
+  catch
+    io.print("ERR_A=" .. (error as string))
+    io.print("TB_A_BEGIN")
+    io.print(traceback)
+    io.print("TB_A_END")
+  end
+  do
+    local _ = call_b(fn, 1)
+  catch
+    io.print("ERR_B=" .. (error as string))
+    io.print("TB_B_BEGIN")
+    io.print(traceback)
+    io.print("TB_B_END")
+  end
+  return 0
+end
+]])
+  run_checked(titanc, {"-q", "--target", "browser", "-t", v_src, "-o", v_out, "vcslow_trace"}, browser_env())
+  const v_run = run_runner(runner, "node", v_out, {path.join(v_out, "vcslow_trace.mjs")})
+  test.assert(strings.find(v_run.stdout, "vcslow_trace.titan:5: in vcslow_trace.call_a") ~= nil and
+              strings.find(v_run.stdout, "vcslow_trace.titan:8: in vcslow_trace.call_b") ~= nil and
+              strings.find(v_run.stdout, "_vcslow_") == nil, v_run.stdout)
+
+  -- L1905: resolves UTF-8 function name from extended map through instantiated TITAN_NAMES_KEY table.
+  const u_src = path.join(dir, "utf-src")
+  const u_out = path.join(dir, "utf-out")
+  proc.mkdir_p(u_src)
+  fs.write_file(path.join(u_src, "trace_names.titan"), fs.read_file("spec/fixtures/browser_images/trace-names.titan"))
+  fs.write_file(path.join(u_src, "trace-names.h"), fs.read_file("spec/fixtures/browser_images/trace-names.h"))
+  fs.write_file(path.join(u_src, "trace-names.c"), fs.read_file("spec/fixtures/browser_images/trace-names.c"))
+  run_checked(titanc, {"-q", "--target", "browser", "--c-source", path.join(u_src, "trace-names.c"),
+                       "-t", u_src, "-o", u_out, "trace_names"}, browser_env())
+  const find_sym_js = [[
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const map = JSON.parse(readFileSync(process.argv[1], 'utf8'));
+const hit = map.x_titan_function_names.find(n => typeof n === 'string' && n.includes('labelled'));
+assert.ok(hit, 'missing labelled symbol in x_titan_function_names');
+process.stdout.write(hit);
+]]
+  const utf_sym = run_checked(proc.node_bin(), {"--input-type=module", "-e", find_sym_js,
+                                                path.join(u_out, "trace_names.wasm.map")}, browser_env()).stdout
+  const u_run = run_runner(runner, "node", u_out, {path.join(u_out, "trace_names.mjs"), "--", utf_sym})
+  test.assert(u_run.code == 0, u_run.stdout .. u_run.stderr)
+
+  -- L1933, L1986, L2052: repeated clean link stability + production __OPTIMIZE__ across FFI, Titan, and authored C.
+  const opt_src = path.join(dir, "opt-src")
+  const opt_out1 = path.join(dir, "opt-out1")
+  const opt_out2 = path.join(dir, "opt-out2")
+  proc.mkdir_p(opt_src)
+  fs.write_file(path.join(opt_src, "optimized.h"), [[
+#ifndef TITAN_IMAGE_OPTIMIZED_H
+#define TITAN_IMAGE_OPTIMIZED_H
+#if !defined(__OPTIMIZE__) || !__OPTIMIZE__
+#error optimization did not reach this compilation
+#endif
+#define TITAN_IMAGE_OPTIMIZED 42
+#endif
+]])
+  fs.write_file(path.join(opt_src, "opt_main.titan"), [[
+foreign import "optimized.h"
+function main(_: {string}): integer
+  return ffi.TITAN_IMAGE_OPTIMIZED
+end
+]])
+  fs.write_file(path.join(opt_src, "helper.c"),
+                '#include "optimized.h"\nint titan_image_optimized(void) { return TITAN_IMAGE_OPTIMIZED; }\n')
+  run_checked(titanc, {"-q", "--target", "browser", "--incremental", "-j2", "--c-source", path.join(opt_src, "helper.c"),
+                       "-t", opt_src, "-o", opt_out1, "opt_main"}, browser_env())
+  run_checked(titanc, {"-q", "--target", "browser", "--incremental", "-j2", "--c-source", path.join(opt_src, "helper.c"),
+                       "-t", opt_src, "-o", opt_out2, "opt_main"}, browser_env())
+  const id1 = verify_image_identity(path.join(opt_out1, "opt_main.mjs"), "opt_main.titan")
+  const id2 = verify_image_identity(path.join(opt_out2, "opt_main.mjs"), "opt_main.titan")
+  test.assert(id1 == id2, "identical browser links produced different x_titan_image: " .. id1 .. " vs " .. id2)
+  const orig_o = fs.read_file(path.join(opt_out1, "opt_main.o"))
+  run_checked(titanc, {"-q", "--target", "browser", "--incremental", "-j2", "--c-source", path.join(opt_src, "helper.c"),
+                       "-t", opt_src, "-o", opt_out1, "opt_main"}, browser_env())
+  test.assert(fs.read_file(path.join(opt_out1, "opt_main.o")) == orig_o, "warm incremental .o changed")
+
+  -- L2095: selected contributor prologue maps to its own physical source (member.browser.titan).
+  const c_src = path.join(dir, "contrib-src")
+  const c_out = path.join(dir, "contrib-out")
+  proc.mkdir_p(path.join(c_src, "source_location"))
+  fs.write_file(path.join(c_src, "source_location", "source_location.titan"), [[
+local definitions = import "definitions.titan"
+function main(args: {string}): integer
+  return definitions.copied(0) + selected_leaf(#args)
+end
+]])
+  fs.write_file(path.join(c_src, "source_location", "member.browser.titan"), [[
+local function selected_leaf(n: integer): integer
+  const rooted = {n}
+  return rooted[1]
+end
+]])
+  fs.write_file(path.join(c_src, "definitions.titan"), fs.read_file("spec/fixtures/browser_images/definitions.titan"))
+  run_checked(titanc, {"-q", "--target", "browser", "--exe", path.join(c_out, "contributor.mjs"),
+                       "-t", c_src, "-o", c_out, "source_location"}, browser_env())
+  const check_prologue_js = [[
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const map = JSON.parse(readFileSync(process.argv[1], 'utf8'));
+const indices = map.x_titan_function_names.flatMap((name, i) =>
+  typeof name === 'string' && name.endsWith('selected_leaf_titan') ? [i] : []);
+assert.equal(indices.length, 1, 'selected_leaf missing or ambiguous: ' + JSON.stringify(indices));
+const [start, end] = map.x_titan_function_ranges[indices[0] - map.x_titan_function_imports];
+const alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+function vlq(seg) {
+  const vals = [];
+  let v = 0, shift = 0;
+  for (const ch of seg) {
+    const d = alpha.indexOf(ch);
+    assert.ok(d >= 0);
+    v += (d & 31) * (2 ** shift);
+    if (d & 32) { shift += 5; continue; }
+    vals.push(v & 1 ? -Math.floor(v / 2) : v / 2);
+    v = 0; shift = 0;
+  }
+  return vals;
+}
+assert.ok(!map.mappings.includes(';'));
+let pc = 0, source = 0, line = 0, found = false;
+for (const seg of map.mappings.split(',')) {
+  const f = vlq(seg);
+  pc += f[0];
+  if (f.length === 1) continue;
+  source += f[1]; line += f[2];
+  if (pc < start) continue;
+  if (pc >= end) break;
+  assert.equal(map.sources[source].replaceAll('\\', '/').split('/').at(-1), 'member.browser.titan');
+  assert.ok(line >= 0);
+  found = true;
+  break;
+}
+assert.ok(found, 'selected_leaf prologue had no mapped instruction');
+process.stdout.write('PROLOGUE_OK');
+]]
+  const pro = run_checked(proc.node_bin(), {"--input-type=module", "-e", check_prologue_js,
+                                            path.join(c_out, "contributor.wasm.map")}, browser_env())
+  test.assert(pro.stdout == "PROLOGUE_OK", pro.stdout .. pro.stderr)
+
+  -- L1467, L1487, L2167: normal CLI --test browser image + --filter execution + max locals < 10000!
+  const t_src = path.join(dir, "test-src")
+  const t_out = path.join(dir, "test-out")
+  proc.mkdir_p(t_src)
+  fs.write_file(path.join(t_src, "image_case.titan"), [[
+local test = import "test"
+function test_trivial(context: test.Context)
+  test.assert(context:name() == "image_case.test_trivial")
+end
+function test_other(context: test.Context)
+  test.assert(context:name() == "image_case.test_other")
+end
+]])
+  run_checked(titanc, {"-q", "--target", "browser", "--test", "--incremental", "-t", t_src, "-o", t_out, "image_case"},
+              browser_env())
+  verify_image_identity(path.join(t_out, "image_case.mjs"), "image_case.titan")
+  const t_run = run_runner(runner, "node", t_out, {
+    path.join(t_out, "image_case.mjs"), "--", "--filter=^image_case[.]test_trivial$",
+  })
+  test.assert(strings.find(t_run.stdout, "[==========] 1 test ran.") ~= nil and
+              strings.find(t_run.stdout, "[  PASSED  ] 1 test.") ~= nil, t_run.stdout)
+
+  -- L1467: real coroutine.tests + gc.tests browser --test image keeps max declared locals < 10000!
+  const co_out = path.join(dir, "co-out")
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--test", "--exe", path.join(co_out, "public.mjs"),
+    "--c-source", fs.realpath("spec/fixtures/browser_runtime/close.c"),
+    "-t", "spec/stdlib/titan", "-o", co_out, "coroutine.tests", "gc.tests",
+  }, browser_env())
+  verify_image_identity(path.join(co_out, "public.mjs"), "unwind_common.titan")
+  const locals_js = [[
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const wasm = readFileSync(process.argv[1]);
+const map = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+let maxLocals = 0;
+for (const [start, end] of map.x_titan_function_ranges) {
+  let pos = start;
+  function u32() {
+    let val = 0, factor = 1;
+    for (let i = 0; i < 5; i++) {
+      assert.ok(pos < end, 'truncated local decl');
+      const d = wasm[pos++];
+      val += (d & 127) * factor;
+      if (d < 128) return val;
+      factor *= 128;
+    }
+    throw new Error('overlong uleb');
+  }
+  const groups = u32();
+  let count = 0;
+  for (let g = 0; g < groups; g++) { count += u32(); pos++; }
+  if (count > maxLocals) maxLocals = count;
+}
+assert.ok(maxLocals > 0 && maxLocals < 10000, 'maxLocals=' + maxLocals);
+process.stdout.write('LOCALS_OK:' + maxLocals);
+]]
+  const loc_res = run_checked(proc.node_bin(), {"--input-type=module", "-e", locals_js,
+                                                path.join(co_out, "public.wasm"), path.join(co_out, "public.wasm.map")},
+                              browser_env())
+  test.assert(strings.find(loc_res.stdout, "LOCALS_OK:") ~= nil, loc_res.stdout .. loc_res.stderr)
+end
+
+-- ===========================================================================
+-- 4. Browser C-runtime dynamic guards, C stdio batches, protected entry
+--    containment on BOTH Node 26 & Chromium 156, and native fallback trace
+--    255-frame truncation boundary (L1596, L1810, L1839, L2208)
+-- ===========================================================================
+function test_browser_c_runtime_guards_stdio_protected_entry_and_native_fallback_trace(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const lsdk = path.join(ap, "lib", "titan", "0.7")
+  const runner = path.join(bsdk, "titan-browser-run")
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  -- Build and run ABI 3 browser C-runtime probes (L1596 dynamic-guards, L1839 stdio-only,
+  -- L1810 all 6 protected-entry cases) linked directly against ABI 3 browser titan-runtime.a + liblua.a
+  -- through real abi3_entry.c entrypoints + titan-wasm-factory.mjs + titan-browser.mjs on BOTH engines!
+  const build_c_images_mjs = path.join(dir, "build_c_images.mjs")
+  fs.write_file(build_c_images_mjs, [==[
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {readFileSync, writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+
+const [repo, bsdk, wasi, wasmOpt, workDir] = process.argv.slice(2);
+const cc = join(wasi, 'bin/clang');
+const sysroot = join(wasi, 'share/wasi-sysroot');
+const librt = join(bsdk, 'lib/titan-runtime.a');
+const liblua = join(bsdk, 'lib/liblua.a');
+const factorySrc = readFileSync(join(bsdk, 'titan-wasm-factory.mjs'), 'utf8');
+const loaderSrc = readFileSync(join(bsdk, 'titan-browser.mjs'), 'utf8');
+
+function emitLoader(wasmBase, identity) {
+  const fac = factorySrc
+    .replace('export default instantiate;', '')
+    .replaceAll('\nexport function ', '\nfunction ');
+  const ldr = loaderSrc.replace('export function create(', 'function create(');
+  return `${fac}\nconst titanCreate = (() => {\n${ldr}\nreturn create;\n})();\n` +
+    `export function compile(options = {}) {\n` +
+    `  const dir = new URL('.', import.meta.url).href;\n` +
+    `  const locateFile = options.locateFile ?? (n => new URL(n, import.meta.url).href);\n` +
+    `  return compileBundle({...options, locateFile}, {identity: ${JSON.stringify(identity)}, wasm: ${JSON.stringify(wasmBase)}, directory: dir});\n` +
+    `}\n` +
+    `export default function create(options = {}) {\n` +
+    `  const dir = new URL('.', import.meta.url).href;\n` +
+    `  const locateFile = options.locateFile ?? (n => new URL(n, import.meta.url).href);\n` +
+    `  return titanCreate(instantiate, {...options, locateFile}, {identity: ${JSON.stringify(identity)}, wasm: ${JSON.stringify(wasmBase)}, directory: dir});\n` +
+    `}\n`;
+}
+
+const ltitanObj = join(workDir, 'ltitanlib.o');
+execFileSync(cc, [
+  '--target=wasm32-wasip1', `--sysroot=${sysroot}`,
+  '-std=c99', '-O1', '-g', '-DTITAN_TARGET_BROWSER=1', '-DTITAN_BUILD_ABI3',
+  '-DLUAI_MAXCCALLS=100', '-DLUA_USE_BROWSER', '-DLUA_USE_OFF_T',
+  '-D_WASI_EMULATED_PROCESS_CLOCKS', '-Dl_signalT=int', '-mexception-handling',
+  '-mllvm', '-wasm-enable-sjlj', '-mllvm', '-wasm-use-legacy-eh=false',
+  `-I${join(repo, 'titan-runtime')}`, `-I${join(bsdk, 'include/lua')}`, `-I${join(bsdk, 'include/runtime')}`,
+  '-c', join(repo, 'titan-runtime/ltitanlib.c'), '-o', ltitanObj,
+], {stdio: 'pipe'});
+
+function buildOne(name, workerCode, extraLinkFlags = [], extraObjs = [], modName = 'titan') {
+  const cfile = join(workDir, `${name}.c`);
+  const ofile = join(workDir, `${name}.o`);
+  const rawWasm = join(workDir, `${name}.in.wasm`);
+  const wasm = join(workDir, `${name}.wasm`);
+  const mjs = join(workDir, `${name}.mjs`);
+  const identity = 'b'.repeat(64);
+  const src = `
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "lua.h"
+#include "lauxlib.h"
+#include "lualib.h"
+#include "titan.h"
+#include "abi3_entry.h"
+#include "titan/browser.h"
+
+${workerCode}
+
+static int fixture_open(lua_State *L) {
+  lua_newtable(L);
+  lua_pushcfunction(L, titan_browser_worker);
+  lua_setfield(L, -2, "main");
+  return 1;
+}
+static void fixture_install(lua_State *L) {
+  lua_getglobal(L, "package");
+  lua_getfield(L, -1, "preload");
+  lua_pushcfunction(L, fixture_open);
+  lua_setfield(L, -2, "${modName}");
+  lua_pop(L, 2);
+}
+TITAN_WASM_EXPORT("titan_browser_trace_identity")
+const char *titan_browser_trace_identity(void) { return "${identity}"; }
+TITAN_WASM_EXPORT("titan_browser_initialize")
+int titan_browser_initialize(uint64_t id) { return titan_entry_initialize(id, "${modName}", fixture_install, 0); }
+TITAN_WASM_EXPORT("titan_browser_entry")
+int titan_browser_entry(uint64_t id, int argc, const unsigned char *const *argv, const size_t *lengths) {
+  return titan_entry_run(id, argc, argv, lengths);
+}
+TITAN_WASM_EXPORT("titan_browser_invoke")
+int titan_browser_invoke(uint64_t id, uint32_t a, uint32_t b, uint32_t c, uint32_t d, const titan_browser_value *p) {
+  (void)a; (void)b; (void)c; (void)d; (void)p;
+  return titan_entry_invoke_unavailable(id);
+}
+TITAN_WASM_EXPORT("titan_browser_release_callable")
+int titan_browser_release_callable(uint32_t a, uint32_t b, uint32_t c) { (void)a; (void)b; (void)c; return 3; }
+TITAN_WASM_EXPORT("titan_browser_call_sync")
+int titan_browser_call_sync(const titan_browser_identity *a, uint32_t b,
+                            const titan_browser_value *c, titan_browser_sync_result *res) {
+  (void)a; (void)b; (void)c; return titan_entry_call_sync_unavailable(res);
+}
+TITAN_WASM_EXPORT("titan_browser_close")
+int titan_browser_close(uint64_t id) { return titan_entry_close(id); }
+`;
+  writeFileSync(cfile, src);
+  execFileSync(cc, [
+    '--target=wasm32-wasip1', `--sysroot=${sysroot}`,
+    '-std=c99', '-O1', '-g', '-DTITAN_TARGET_BROWSER=1', '-DTITAN_BUILD_ABI3',
+    '-DLUAI_MAXCCALLS=100', '-DLUA_USE_BROWSER', '-DLUA_USE_OFF_T',
+    '-D_WASI_EMULATED_PROCESS_CLOCKS', '-Dl_signalT=int', '-mexception-handling',
+    '-mllvm', '-wasm-enable-sjlj', '-mllvm', '-wasm-use-legacy-eh=false',
+    `-I${join(repo, 'titan-runtime')}`, `-I${join(bsdk, 'include/lua')}`, `-I${join(bsdk, 'include/runtime')}`,
+    '-c', cfile, '-o', ofile,
+  ], {stdio: 'pipe'});
+  execFileSync(cc, [
+    '--target=wasm32-wasip1', `--sysroot=${sysroot}`,
+    ofile, ...extraObjs, librt, liblua, '-mexec-model=reactor', '-mexception-handling',
+    '-Wl,--gc-sections,--stack-first,-z,stack-size=1048576,--export-table',
+    '-Wl,--initial-heap=15728640,--max-memory=2147483648',
+    '-Wl,--export=__stack_pointer,--export=__stack_low,--export=__stack_high,--export=malloc,--export=free',
+    '-lc-printscan-long-double', '-lsetjmp', '-lwasi-emulated-process-clocks',
+    ...extraLinkFlags, '-o', rawWasm,
+  ], {stdio: 'pipe'});
+  execFileSync(wasmOpt, [
+    rawWasm, '-o', wasm, '-O2', '--debuginfo', '--stack-check',
+    '--enable-exception-handling', '--enable-multivalue', '--enable-bulk-memory',
+    '--enable-mutable-globals', '--enable-sign-ext', '--enable-nontrapping-float-to-int',
+    '--enable-reference-types',
+  ], {stdio: 'pipe'});
+  const imps = WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(wasm)));
+  for (const imp of imps) {
+    assert.ok(!['dlopen', 'dlsym', 'dlerror'].includes(imp.name) && !imp.name.includes('backtrace'),
+      `${name}: forbidden native import ${imp.name}`);
+  }
+  writeFileSync(mjs, emitLoader(`${name}.wasm`, identity));
+}
+
+buildOne('dynamic-guards', readFileSync(join(repo, 'spec/fixtures/browser_images/dynamic-guards.c'), 'utf8'), [], [ltitanObj], '_fixture_entry');
+buildOne('stdio-only', readFileSync(join(repo, 'spec/fixtures/browser_images/stdio-only.c'), 'utf8'));
+for (const [name, flags] of [
+  ['entry-close', []],
+  ['entry-binary', []],
+  ['entry-tostring', []],
+  ['entry-state-oom', ['-Wl,--wrap=luaL_newstate']],
+  ['entry-long-error', []],
+  ['entry-bootstrap-oom', ['-Wl,--wrap=luaL_openselectedlibs', '-Wl,--wrap=lua_pcallk']],
+]) {
+  buildOne(name, readFileSync(join(repo, `spec/fixtures/browser_images/${name}.c`), 'utf8'), flags);
+}
+console.log('C_IMAGES_BUILT_OK');
+]==])
+
+  const built = run_checked(proc.node_bin(), {
+    build_c_images_mjs, fs.realpath("."), bsdk, wasi_sdk(), wasm_opt(), dir,
+  }, browser_env())
+  test.assert(strings.find(built.stdout, "C_IMAGES_BUILT_OK") ~= nil, built.stdout .. built.stderr)
+
+  -- L1596: five dynamic-provider guard diagnostics on BOTH Node 26 and Chromium 156.
+  const dg = run_both_engines(runner, dir, {"--allow-degraded-trace", path.join(dir, "dynamic-guards.mjs")})
+  test.assert(strings.find(dg.stdout, "dynamic-guards=5") ~= nil, dg.stdout)
+
+  -- L1839: native C stdio batches and rejected file calls on BOTH Node 26 and Chromium 156.
+  const stdio_mjs = path.join(dir, "stdio-only-test.mjs")
+  fs.write_file(stdio_mjs, fs.read_file("spec/fixtures/browser_images/stdio-only.mjs"))
+  run_both_engines(runner, dir, {"--allow-degraded-trace", "--js-test", stdio_mjs, "--", "stdio-only.mjs"})
+
+  -- L1810: all 6 protected-entry containment cases on BOTH Node 26 and Chromium 156!
+  const entry_mjs = path.join(dir, "entry-results.mjs")
+  const raw_entry_mjs = fs.read_file("spec/fixtures/browser_images/entry-results.mjs")
+  -- ABI 3 abi3_entry.c reports "error while reporting failure" (shared native+browser report()).
+  const abi3_entry_mjs = strings.gsub(raw_entry_mjs, "error while reporting browser failure",
+                                      function(_: string): string return "error while reporting failure" end)
+  fs.write_file(entry_mjs, abi3_entry_mjs)
+  const fix_imps = path.join(dir, "fixture-imports.mjs")
+  fs.write_file(fix_imps, fs.read_file("spec/fixtures/browser_runtime/fixture-imports.mjs"))
+  run_both_engines(runner, dir, {
+    "--allow-degraded-trace", "--imports", fix_imps, "--js-test", entry_mjs, "--",
+    "entry-close", "entry-binary", "entry-tostring", "entry-state-oom", "entry-long-error", "entry-bootstrap-oom",
+  })
+
+  -- L2208: native trace backend invariance (-DTITAN_NO_LIBBACKTRACE -DTITAN_BUILD_ABI3)
+  -- keeps direct fallback capture depth, frame order, and 255-frame truncation boundary!
+  const rt_o = path.join(dir, "titan_fallback.o")
+  const path_o = path.join(dir, "titan_path.o")
+  const fix_o = path.join(dir, "native_trace.o")
+  const trace_exe = path.join(dir, "native_trace")
+  const clang = proc.clang_bin()
+  const cflags: {string} = {
+    "-std=c99", "-O0", "-g", "-Wall", "-Wextra",
+    "-DTITAN_BUILD_ABI3", "-DTITAN_NO_LIBBACKTRACE",
+    "-Ititan-runtime",
+    "-I" .. path.join(lsdk, "include", "lua"),
+    "-I" .. path.join(lsdk, "include", "runtime"),
+    "-I" .. path.join(lsdk, "include", "deps"),
+  }
+  const rt_args: {string} = {}
+  for i = 1, #cflags do rt_args[#rt_args + 1] = cflags[i] end
+  rt_args[#rt_args + 1] = "-c"; rt_args[#rt_args + 1] = "titan-runtime/titan.c"; rt_args[#rt_args + 1] = "-o"; rt_args[#rt_args + 1] = rt_o
+  run_checked(clang, rt_args, proc.clean_env({["CCACHE_DISABLE"] = "1"}))
+
+  const path_args: {string} = {}
+  for i = 1, #cflags do path_args[#path_args + 1] = cflags[i] end
+  path_args[#path_args + 1] = "-c"; path_args[#path_args + 1] = "titan-runtime/titan_path.c"; path_args[#path_args + 1] = "-o"; path_args[#path_args + 1] = path_o
+  run_checked(clang, path_args, proc.clean_env({["CCACHE_DISABLE"] = "1"}))
+
+  const fx_args: {string} = {}
+  for i = 1, #cflags do fx_args[#fx_args + 1] = cflags[i] end
+  fx_args[#fx_args + 1] = "-c"; fx_args[#fx_args + 1] = "spec/fixtures/browser_images/native-trace.c"; fx_args[#fx_args + 1] = "-o"; fx_args[#fx_args + 1] = fix_o
+  run_checked(clang, fx_args, proc.clean_env({["CCACHE_DISABLE"] = "1"}))
+
+  run_checked(clang, {
+    "-rdynamic", fix_o, rt_o, path_o, path.join(lsdk, "lib", "liblua.a"), "-lm", "-ldl", "-pthread", "-o", trace_exe,
+  }, proc.clean_env({["CCACHE_DISABLE"] = "1"}))
+  const nt = run_checked(trace_exe, {}, proc.clean_env())
+  test.assert(strings.match(nt.stdout, "fallback shallow=\\d+ deep=255 long-trace=\\d+") ~= nil,
+              "unexpected native fallback trace output: " .. nt.stdout)
+end

@@ -1,0 +1,695 @@
+-- Browser provider structural validation, resolver precedence, and live multi-tier
+-- archive builds covering spec/coder/browser_providers_spec.lua and
+-- spec/coder/browser_protocol_spec.lua.
+local test = import "test"
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local iter = import "iteration"
+local strings = import "string"
+local analysis = import "titan-compiler.analysis"
+local diagnostic = import "titan-compiler.diagnostic"
+local backend = import "titan-compiler.backend"
+local targets = import "titan-compiler.target"
+local objects = import "titan-compiler.objects"
+local metadata = import "titan-compiler.metadata"
+local resolver = import "titan-compiler.resolver"
+local proc = import "compiler_tests.process_support"
+
+local record Running
+end
+
+function Running:cancelled(): boolean return false end
+function Running:checkpoint(): boolean return false end
+
+local const running = Running()
+
+local function issue_text(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem.label .. ": " .. problem.message
+  when external(_, code, message) then return code .. ": " .. message
+  end
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(value) then return value
+  when failed(issues) then raise issue_text(issues[1])
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function expect_fail<|T|>(result: diagnostic.Result<|T|>, expected: string)
+  case result
+  when failed(issues) then
+    const msg = issue_text(issues[1])
+    test.assert(strings.find(msg, expected) ~= nil, "expected '" .. expected .. "', got: " .. msg)
+  when ok() then raise "expected failure containing '" .. expected .. "'"
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function run_checked(exe: string, args: {string}, env: {string: string}, cwd: string?): proc.RunResult
+  const res = proc.spawn_capture(exe, args, env, cwd)
+  if res.code ~= 0 then
+    raise exe .. " failed (" .. res.code .. "): " .. res.stdout .. res.stderr
+  end
+  return res
+end
+
+local function wasi_sdk(): string
+  const w? = os.getenv("WASI_SDK_PATH")
+  if w and #w > 0 then return w end
+  raise "set WASI_SDK_PATH to pinned wasi-sdk 34"
+end
+
+local function wasm_opt(): string
+  const w? = os.getenv("WASM_OPT")
+  if w and #w > 0 then return w end
+  raise "set WASM_OPT to pinned Binaryen 133 wasm-opt"
+end
+
+local function ld_lld(): string
+  const l? = os.getenv("TITAN_LD_LLD")
+  if l and #l > 0 then return l end
+  return path.join(path.dirname(proc.clang_bin()), "ld.lld")
+end
+
+local function browser_env(extra: {string: string}?): {string: string}
+  const ap = proc.abi3_prefix()
+  const wasi = wasi_sdk()
+  const clang = proc.clang_bin()
+  const llvm_dir = path.dirname(clang)
+  const lld_dir = path.dirname(ld_lld())
+  const env = proc.clean_env({
+    ["PATH"] = path.join(wasi, "bin") .. ":" .. lld_dir .. ":" .. llvm_dir .. ":/usr/bin:/bin",
+    ["TITAN_CLANG"] = clang,
+    ["TITAN_NODE"] = proc.node_bin(),
+    ["WASI_SDK_PATH"] = wasi,
+    ["WASM_OPT"] = wasm_opt(),
+    ["TITAN_LD_LLD"] = ld_lld(),
+    ["TITAN_LLVM_AR"] = path.join(llvm_dir, "llvm-ar"),
+    ["TITAN_BROWSER_SDK"] = path.join(ap, "lib", "titan-browser", "0.7"),
+    ["TITAN_LIBEXEC"] = path.join(ap, "libexec", "titan", "0.7"),
+    ["TITAN_LLVM_WORKER"] = path.join(ap, "libexec", "titan", "0.7", "llvm-worker"),
+    ["TITAN_CLANG_WORKER"] = path.join(ap, "libexec", "titan", "0.7", "query"),
+    ["TITAN_SYSTEM_INCLUDES"] = "/usr/local/include;/usr/include",
+  })
+  const chrome? = os.getenv("TITAN_CHROME")
+  if chrome and #chrome > 0 then env["TITAN_CHROME"] = chrome end
+  if extra then
+    for k, v in iter.pairs(extra) do env[k] = v end
+  end
+  return env
+end
+
+local function uleb(value: integer): string
+  local n = value
+  const w = strings.writer()
+  defer w:close()
+  while true do
+    const digit = n & 127
+    n = n >> 7
+    if n ~= 0 then w:write(strings.char(digit | 128))
+    else w:write(strings.char(digit)); break end
+  end
+  return w:drain()
+end
+
+local function wasm_text(s: string): string return uleb(#s) .. s end
+local function wasm_sec(id: integer, body: string): string return strings.char(id) .. uleb(#body) .. body end
+local function wasm_custom(name: string, body: string): string return wasm_sec(0, wasm_text(name) .. body) end
+
+local function make_ar(members: const {backend.ObjectFile}): string
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const ar = path.join(path.dirname(proc.clang_bin()), "llvm-ar")
+  const out = path.join(dir, "out.a")
+  const args: {string} = {"rcsD", out}
+  for i = 1, #members do
+    const p = path.join(dir, members[i].name)
+    fs.write_file(p, members[i].bytes)
+    args[#args + 1] = p
+  end
+  run_checked(ar, args, proc.clean_env())
+  return fs.read_file(out)
+end
+
+local record SynthOpts
+  const modname: string?
+  const payload: string?
+  const omit_symbol: string?
+  const weak_symbol: string?
+  const local_symbol: string?
+  const data_symbol: string?
+  const import_name: string?
+  const undef_name: string?
+  const extra_symbol: string?
+end
+
+-- Build a minimal linking-v2 relocatable Wasm object matching the loaded browser TargetSpec.
+local function synth_wasm_obj(spec: targets.TargetSpec, opts: SynthOpts): string
+  const hdr = "\0asm\1\0\0\0"
+  const types_sec = wasm_sec(1, "\1\96\0\0")
+  local imp_sec = ""
+  local fn_import_count = 0
+  const imp? = opts.import_name
+  if imp then
+    imp_sec = wasm_sec(2, "\1" .. wasm_text("env") .. wasm_text(imp) .. "\0\0")
+    fn_import_count = 1
+  elseif opts.undef_name ~= nil then
+    imp_sec = wasm_sec(2, "\1" .. wasm_text("env") .. wasm_text("_placeholder") .. "\0\0")
+    fn_import_count = 1
+  end
+
+  const fn_syms: {string} = {}
+  const fn_flags: {integer} = {}
+  const data_syms: {string} = {}
+  const data_flags: {integer} = {}
+  const mod? = opts.modname
+  if mod then
+    const stem = strings.gsub(mod, "[.-]", function(_: string): string return "_" end)
+    const proto: const {string} = {
+      stem .. "_abi", stem .. "_abi_value", stem .. "_types", stem .. "_layouts",
+      stem .. "_runtime", stem .. "_init", stem .. "_symbols", "luaopen_" .. stem,
+    }
+    for i = 1, #proto do
+      const sym = proto[i]
+      if opts.omit_symbol ~= sym then
+        if opts.data_symbol == sym then
+          data_syms[#data_syms + 1] = sym
+          data_flags[#data_flags + 1] = 0
+        else
+          local fl = 0
+          if opts.weak_symbol == sym then fl = 1
+          elseif opts.local_symbol == sym then fl = 2 end
+          fn_syms[#fn_syms + 1] = sym
+          fn_flags[#fn_flags + 1] = fl
+        end
+      end
+    end
+  end
+  const extra? = opts.extra_symbol
+  if extra then
+    fn_syms[#fn_syms + 1] = extra
+    fn_flags[#fn_flags + 1] = 0
+  end
+
+  const fn_body = strings.writer()
+  defer fn_body:close()
+  fn_body:write(uleb(#fn_syms))
+  for _ = 1, #fn_syms do fn_body:write("\0") end
+  const fn_sec = #fn_syms > 0 and wasm_sec(3, fn_body:drain()) or ""
+
+  const code_body = strings.writer()
+  defer code_body:close()
+  code_body:write(uleb(#fn_syms))
+  for _ = 1, #fn_syms do code_body:write("\2\0\11") end
+  const code_sec = #fn_syms > 0 and wasm_sec(10, code_body:drain()) or ""
+
+  const segs_name: {string} = {}
+  const segs_bytes: {string} = {}
+  const pay? = opts.payload
+  if pay then
+    segs_name[#segs_name + 1] = ".titan.meta"
+    segs_bytes[#segs_bytes + 1] = pay
+  end
+  if #data_syms > 0 then
+    segs_name[#segs_name + 1] = ".data.sym"
+    segs_bytes[#segs_bytes + 1] = "\1\0\0\0"
+  end
+
+  local dc_sec = ""
+  local data_sec = ""
+  if #segs_bytes > 0 then
+    dc_sec = wasm_sec(12, uleb(#segs_bytes))
+    const db = strings.writer()
+    defer db:close()
+    db:write(uleb(#segs_bytes))
+    local data_off = 0
+    for i = 1, #segs_bytes do
+      db:write("\0\65" .. uleb(data_off) .. "\11" .. uleb(#segs_bytes[i]) .. segs_bytes[i])
+      data_off = data_off + #segs_bytes[i]
+    end
+    data_sec = wasm_sec(11, db:drain())
+  end
+
+  const link_body = strings.writer()
+  defer link_body:close()
+  link_body:write("\2") -- linking v2
+  if #segs_name > 0 then
+    const si = strings.writer()
+    defer si:close()
+    si:write(uleb(#segs_name))
+    for i = 1, #segs_name do si:write(wasm_text(segs_name[i]) .. "\0\0") end
+    const si_bytes = si:drain()
+    link_body:write("\5" .. uleb(#si_bytes) .. si_bytes)
+  end
+  const total_syms = #fn_syms + #data_syms + (opts.undef_name and 1 or 0)
+  if total_syms > 0 then
+    const st = strings.writer()
+    defer st:close()
+    st:write(uleb(total_syms))
+    for i = 1, #fn_syms do
+      st:write("\0" .. uleb(fn_flags[i]) .. uleb(fn_import_count + i - 1) .. wasm_text(fn_syms[i]))
+    end
+    const data_seg_idx = pay and 1 or 0
+    for i = 1, #data_syms do
+      st:write("\1" .. uleb(data_flags[i]) .. wasm_text(data_syms[i]) .. uleb(data_seg_idx) .. "\0\4")
+    end
+    const und? = opts.undef_name
+    if und then
+      -- Undefined function symbol carrying an explicit name (WASM_SYM_UNDEFINED=16 | EXPLICIT_NAME=64 = 80).
+      st:write("\0" .. uleb(80) .. "\0" .. wasm_text(und))
+    end
+    const st_bytes = st:drain()
+    link_body:write("\8" .. uleb(#st_bytes) .. st_bytes)
+  end
+  const link_sec = wasm_custom("linking", link_body:drain())
+
+  const tf = strings.writer()
+  defer tf:close()
+  tf:write(uleb(#spec.features))
+  for i = 1, #spec.features do
+    const f = spec.features[i]
+    tf:write(strings.sub(f, 1, 1) .. wasm_text(strings.sub(f, 2)))
+  end
+  const tf_sec = wasm_custom("target_features", tf:drain())
+  return hdr .. types_sec .. imp_sec .. fn_sec .. dc_sec .. code_sec .. data_sec .. link_sec .. tf_sec
+end
+
+local function run_dual_engine(runner: string, root_dir: string, mjs: string, extra_args: {string}): proc.RunResult
+  const env = browser_env()
+  const node_args: {string} = {"--engine", "node", "--grace", "0"}
+  for i = 1, #extra_args do node_args[#node_args + 1] = extra_args[i] end
+  node_args[#node_args + 1] = mjs
+  const node_res = run_checked(runner, node_args, env, root_dir)
+
+  const chrome_args: {string} = {"--engine", "chromium", "--grace", "0"}
+  const chrome? = os.getenv("TITAN_CHROME")
+  if chrome and #chrome > 0 then
+    chrome_args[#chrome_args + 1] = "--chrome"
+    chrome_args[#chrome_args + 1] = chrome
+  end
+  for i = 1, #extra_args do chrome_args[#chrome_args + 1] = extra_args[i] end
+  chrome_args[#chrome_args + 1] = mjs
+  const chrome_res = run_checked(runner, chrome_args, env, root_dir)
+  test.assert(node_res.stdout == chrome_res.stdout,
+              "Node vs Chromium stdout mismatch:\nnode=" .. node_res.stdout .. "\nchromium=" .. chrome_res.stdout)
+  return node_res
+end
+
+-- ===========================================================================
+-- 1. Structural provider validation, forbidden imports, binding kinds, plans
+--    (browser_providers_spec.lua L180, L194 x3, L202 x8, L211, L236, L1266 x4)
+-- ===========================================================================
+function test_browser_provider_protocol_symbols_forbidden_imports_and_plan_bytes(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const bpack = ok(targets.load(fs.read_file(path.join(bsdk, "target.tpk")), bsdk))
+  const spec = bpack.spec
+
+  -- Extract a genuine ABI 3 browser TTMD envelope from installed titan.a (titan.gc) to build
+  -- real structural protocol fixtures with zero mocked metadata.
+  const bindex = ok(objects.index(fs.read_file(path.join(bsdk, "titan.a")), spec, running, metadata.reader(), true))
+  local real_env = ""
+  case ok(bindex:lookup("titan.gc"))
+  when public(env) then real_env = env
+  else raise "missing titan.gc envelope in installed browser titan.a" end
+
+  const good_obj = synth_wasm_obj(spec, SynthOpts {modname = "titan.gc", payload = real_env})
+  const part_obj = synth_wasm_obj(spec, SynthOpts {})
+  const good_ar = make_ar({backend.ObjectFile("titan_gc.o", good_obj)})
+
+  -- L180: accepts primary protocol and rejects sibling substitutes.
+  const rep = ok(objects.check_provider({backend.ObjectFile("titan.a", good_ar)}, spec, metadata.reader(), running))
+  test.assert(#rep.modules == 1 and rep.modules[1].name == "titan.gc")
+
+  const split_miss = synth_wasm_obj(spec, SynthOpts {modname = "titan.gc", payload = real_env, omit_symbol = "titan_gc_types"})
+  const split_sub = synth_wasm_obj(spec, SynthOpts {extra_symbol = "titan_gc_types"})
+  const sub_ar = make_ar({backend.ObjectFile("titan_gc.o", split_miss), backend.ObjectFile("sibling.o", split_sub)})
+  expect_fail(objects.check_provider({backend.ObjectFile("titan.a", sub_ar)}, spec, metadata.reader(), running),
+              "incomplete Titan provider: missing titan_gc_types")
+
+  -- L194 x3: rejects weak, local, and data protocol definitions.
+  const weak_ar = make_ar({backend.ObjectFile("titan_gc.o", synth_wasm_obj(spec, SynthOpts {
+    modname = "titan.gc", payload = real_env, weak_symbol = "titan_gc_abi"}))})
+  expect_fail(objects.check_provider({backend.ObjectFile("titan.a", weak_ar)}, spec, metadata.reader(), running),
+              "incomplete Titan provider: missing titan_gc_abi")
+
+  const local_ar = make_ar({backend.ObjectFile("titan_gc.o", synth_wasm_obj(spec, SynthOpts {
+    modname = "titan.gc", payload = real_env, local_symbol = "titan_gc_abi"}))})
+  expect_fail(objects.check_provider({backend.ObjectFile("titan.a", local_ar)}, spec, metadata.reader(), running),
+              "incomplete Titan provider: missing titan_gc_abi")
+
+  const data_ar = make_ar({backend.ObjectFile("titan_gc.o", synth_wasm_obj(spec, SynthOpts {
+    modname = "titan.gc", payload = real_env, data_symbol = "titan_gc_abi"}))})
+  expect_fail(objects.check_provider({backend.ObjectFile("titan.a", data_ar)}, spec, metadata.reader(), running),
+              "incomplete Titan provider: missing titan_gc_abi")
+
+  -- L202 x8: rejects forbidden imports & undefined symbols in every member (even metadata-free member #2).
+  const forbidden: const {string} = {"dlopen", "dlsym", "backtrace_full", "__backtrace_create_state"}
+  for i = 1, #forbidden do
+    const sym = forbidden[i]
+    const imp_ar = make_ar({
+      backend.ObjectFile("titan_gc.o", good_obj),
+      backend.ObjectFile("helper.o", synth_wasm_obj(spec, SynthOpts {import_name = sym})),
+    })
+    expect_fail(objects.check_provider({backend.ObjectFile("titan.a", imp_ar)}, spec, metadata.reader(), running),
+                "browser provider imports forbidden symbol " .. sym)
+
+    const und_ar = make_ar({
+      backend.ObjectFile("titan_gc.o", good_obj),
+      backend.ObjectFile("helper.o", synth_wasm_obj(spec, SynthOpts {undef_name = sym})),
+    })
+    expect_fail(objects.check_provider({backend.ObjectFile("titan.a", und_ar)}, spec, metadata.reader(), running),
+                "browser provider imports forbidden symbol " .. sym)
+  end
+
+  -- L211 & L236: planned split-part verification requires exact member count and byte-for-byte identity.
+  const two_plan: const {backend.ObjectFile} = {
+    backend.ObjectFile("titan_gc.o", good_obj),
+    backend.ObjectFile("titan_gc.part1.o", part_obj),
+  }
+  const two_ar = make_ar(two_plan)
+  ok(objects.check_provider({backend.ObjectFile("titan.a", two_ar)}, spec, metadata.reader(), running, nil, two_plan))
+  expect_fail(objects.check_provider({backend.ObjectFile("titan.a", good_ar)}, spec, metadata.reader(), running, nil, two_plan),
+              "missing planned provider member or companion")
+
+  -- L1266 x4: corrupt container, corrupt member bytes, LLVM bitcode (LTO), and missing protocol symbol.
+  expect_fail(objects.check_provider({backend.ObjectFile("titan.a", "not-an-archive")}, spec, metadata.reader(), running),
+              "provider container kind mismatch")
+  const tampered_part = strings.sub(part_obj, 1, -2) .. strings.char((strings.byte(part_obj, #part_obj) ~ 1))
+  const corrupt_mem_ar = make_ar({
+    backend.ObjectFile("titan_gc.o", good_obj),
+    backend.ObjectFile("titan_gc.part1.o", tampered_part),
+  })
+  expect_fail(objects.check_provider({backend.ObjectFile("titan.a", corrupt_mem_ar)}, spec, metadata.reader(), running, nil, two_plan),
+              "provider member bytes mismatch")
+
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+  const lto_c = path.join(dir, "lto.c")
+  const lto_o = path.join(dir, "lto.o")
+  fs.write_file(lto_c, "int lto_probe(void) { return 7; }\n")
+  run_checked(path.join(wasi_sdk(), "bin", "clang"), {
+    "--target=wasm32-wasip1", "--sysroot=" .. path.join(wasi_sdk(), "share", "wasi-sysroot"),
+    "-flto", "-c", lto_c, "-o", lto_o,
+  }, proc.clean_env())
+  const lto_ar = make_ar({backend.ObjectFile("lto.o", fs.read_file(lto_o))})
+  expect_fail(objects.check_provider({backend.ObjectFile("pkg.a", lto_ar)}, spec, metadata.reader(), running),
+              "invalid Wasm object header")
+end
+
+-- ===========================================================================
+-- 2. Browser resolver selection, native DSO skip, terminal native archive,
+--    source_first/explicit_source, closure (L257, L291, L301, L317 x2, L404, L534)
+-- ===========================================================================
+function test_browser_provider_resolver_precedence_and_closure(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const lsdk = path.join(ap, "lib", "titan", "0.7")
+  const bpack = ok(targets.load(fs.read_file(path.join(bsdk, "target.tpk")), bsdk))
+  const lpack = ok(targets.load(fs.read_file(path.join(lsdk, "target.tpk")), lsdk))
+
+  const b_titan_a = fs.read_file(path.join(bsdk, "titan.a"))
+  const l_titan_a = fs.read_file(path.join(lsdk, "titan.a"))
+
+  -- L257 & L291: browser uses .a archive (never DSO pass), ignores native .so and falls back to .browser.titan.
+  const files1 = resolver.memory({
+    ["bin/pkg.so"] = "native DSO bytes",
+    ["sdk/titan.a"] = b_titan_a,
+    ["src/pkg/mod.browser.titan"] = 'local gc = import "gc"\nfunction answer(): integer gc.collect() return 42 end\n',
+    ["src/pkg/mod.native.titan"] = "function answer(): integer return 1 end\n",
+  })
+  const bprovs1 = resolver.Providers(files1, {"sdk", "bin"}, bpack.spec, false, metadata.reader())
+  const plan1 = ok(resolver.resolve(files1, {"src"}, bpack.spec, analysis.Request({"pkg.mod"}, {}),
+                                    nil, running, bprovs1, resolver.Options(nil, nil, false)))
+  local saw_pkg_source, saw_gc_archive = false, false
+  for i = 1, #plan1.bindings do
+    const b = plan1.bindings[i]
+    if b.name == "pkg.mod" then
+      test.assert(b.provider == nil, "pkg.mod must select browser source over ignored .so")
+      saw_pkg_source = true
+    elseif b.name == "titan.gc" then
+      const p? = b.provider
+      test.assert(p ~= nil and not p.shared and p.relative_path == "titan.a", "titan.gc must come from SDK titan.a")
+      saw_gc_archive = true
+    end
+  end
+  test.assert(#plan1.ordered == 1 and path.basename(plan1.ordered[1].unit.files[1].canonical_path) == "mod.browser.titan")
+  test.assert(saw_pkg_source and saw_gc_archive)
+
+  -- L301: a native ELF archive (.a) at a matching browser path is terminal rather than source fallback.
+  const files2 = resolver.memory({
+    ["bin/titan.a"] = l_titan_a,
+    ["src/titan/gc.titan"] = "function collect() end\n",
+    ["src/app.titan"] = 'local g = import "gc"\nfunction f() g.collect() end\n',
+  })
+  const bprovs2 = resolver.Providers(files2, {"bin"}, bpack.spec, false, metadata.reader())
+  const bad_graph = ok(resolver.resolve(files2, {"src"}, bpack.spec, analysis.Request({"app"}, {}),
+                                        nil, running, bprovs2, resolver.Options(nil, nil, false)))
+  const bad_snap = bad_graph:snapshot(1)
+  test.assert(#bad_snap.issues > 0, "native ELF archive in browser resolver unexpectedly succeeded")
+  const bad_msg = issue_text(bad_snap.issues[1])
+  test.assert(strings.find(bad_msg, "invalid Wasm object header") ~= nil, "unexpected error: " .. bad_msg)
+
+  -- L317 x2: source_first and explicit_source (.titan import) retain source over compiled browser archive.
+  const files3 = resolver.memory({
+    ["bin/titan.a"] = b_titan_a,
+    ["src/titan/gc.titan"] = "function custom(): integer return 7 end\n",
+    ["src/app.titan"] = 'local g = import "titan.gc.titan"\nfunction f(): integer return g.custom() end\n',
+    ["src/plain.titan"] = 'local g = import "gc"\nfunction f(): integer return g.custom() end\n',
+  })
+  const bprovs3 = resolver.Providers(files3, {"bin"}, bpack.spec, false, metadata.reader())
+  const sf = ok(resolver.resolve(files3, {"src"}, bpack.spec, analysis.Request({"plain"}, {}),
+                                 nil, running, bprovs3, resolver.Options(nil, nil, true)))
+  local saw_sf_source = false
+  for i = 1, #sf.bindings do
+    if sf.bindings[i].name == "titan.gc" then
+      test.assert(sf.bindings[i].provider == nil, "source_first must select source over archive")
+      saw_sf_source = true
+    end
+  end
+  test.assert(saw_sf_source)
+
+  const exp_plan = ok(resolver.resolve(files3, {"src"}, bpack.spec, analysis.Request({"app"}, {}),
+                                       nil, running, bprovs3, resolver.Options(nil, nil, false)))
+  local saw_exp_source = false
+  for i = 1, #exp_plan.bindings do
+    if exp_plan.bindings[i].name == "titan.gc" then
+      test.assert(exp_plan.bindings[i].provider == nil, "explicit .titan import must select source over archive")
+      saw_exp_source = true
+    end
+  end
+  test.assert(saw_exp_source)
+
+  -- L404 & L534: browser archive + source dependency closure works cleanly; native target still sees native .a.
+  const nprovs = resolver.Providers(files2, {"bin"}, lpack.spec, true, metadata.reader())
+  const nplan = ok(resolver.resolve(files2, {"src"}, lpack.spec, analysis.Request({"app"}, {}),
+                                    nil, running, nprovs, resolver.Options(nil, nil, false)))
+  local saw_native_gc = false
+  for i = 1, #nplan.bindings do
+    if nplan.bindings[i].name == "titan.gc" then
+      test.assert(nplan.bindings[i].provider ~= nil)
+      saw_native_gc = true
+    end
+  end
+  test.assert(saw_native_gc)
+end
+
+-- ===========================================================================
+-- 3. Live ABI 3 browser multi-tier providers, deleted-source consumer on BOTH
+--    Node 26 & Chromium 156, and missing-SDK refusal (browser_protocol L337,
+--    browser_providers L806, L848, L1106, L1281 x2)
+-- ===========================================================================
+function test_browser_real_multi_tier_providers_and_deleted_source_dual_engine(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const titanc = path.join(ap, "bin", "titanc")
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const runner = path.join(bsdk, "titan-browser-run")
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  -- A. browser_protocol L337 + browser_providers L806: build pkg.a, delete source, run consumer on BOTH engines.
+  const src1 = path.join(dir, "src1")
+  const out1 = path.join(dir, "out1")
+  const lib1 = path.join(dir, "libprefix", "lib", "titan-browser", "0.7")
+  proc.mkdir_p(path.join(src1, "pkg"))
+  proc.mkdir_p(lib1)
+  fs.write_file(path.join(src1, "pkg", "left.titan"), "function answer(): integer return 42 end\n")
+  fs.write_file(path.join(src1, "pkg", "right.titan"), "function twice(n: integer): integer return n * 2 end\n")
+
+  run_checked(titanc, {"-q", "--target", "browser", "-t", src1, "-o", out1, "pkg.left", "pkg.right"}, browser_env())
+  const pkg_a = path.join(out1, "pkg.a")
+  test.assert(fs.lstat(pkg_a) ~= nil, "missing browser archive pkg.a")
+  test.assert(fs.lstat(path.join(out1, "pkg.so")) == nil, "browser archive build must not emit .so")
+
+  -- Verify static archive inspection via objects.index.
+  const bpack = ok(targets.load(fs.read_file(path.join(bsdk, "target.tpk")), bsdk))
+  const pkg_idx = ok(objects.index(fs.read_file(pkg_a), bpack.spec, running, metadata.reader(), true))
+  test.assert(#pkg_idx.names == 2 and pkg_idx.names[1] == "pkg.left" and pkg_idx.names[2] == "pkg.right")
+
+  -- Install pkg.a into isolated library prefix, delete all pkg sources & build output.
+  fs.write_file(path.join(lib1, "pkg.a"), fs.read_file(pkg_a))
+  proc.remove_tree(path.join(src1, "pkg"))
+  proc.remove_tree(out1)
+  test.assert(fs.lstat(path.join(src1, "pkg")) == nil)
+
+  fs.write_file(path.join(src1, "consumer.titan"), [[
+foreign import "stdio.h"
+local left = import "pkg.left"
+local right = import "pkg.right"
+function main(_: {string}): integer
+  const line = "answer " .. left.answer() .. ", twice " .. right.twice(21) .. "\n"
+  ffi.fwrite(line, 1, #line, ffi.stdout)
+  return 0
+end
+]])
+  const build_cons = run_checked(titanc, {
+    "-v", "--target", "browser", "--binary-root", lib1, "-t", src1, "-o", out1, "consumer",
+  }, browser_env())
+  const vout = build_cons.stdout .. build_cons.stderr
+  test.assert(strings.find(vout, "pkg/left") == nil and strings.find(vout, "pkg/right") == nil,
+              "consumer recompiled deleted pkg sources:\n" .. vout)
+  const cons_res = run_dual_engine(runner, out1, path.join(out1, "consumer.mjs"), {})
+  test.assert(cons_res.stdout == "answer 42, twice 42\n", "unexpected consumer output: " .. cons_res.stdout)
+
+  -- B. browser_providers L848 & L1106: multi-tier browser archives keeping SDK titan.a and
+  --    compiled browser archives external while ignoring .native.titan and .so.
+  const tier_root = path.join(dir, "tiers")
+  const inst = path.join(tier_root, "installed")
+  const prod = path.join(tier_root, "producer")
+  const mid = path.join(tier_root, "mid")
+  const app_src = path.join(tier_root, "app")
+  proc.mkdir_p(path.join(inst, "measures"))
+  proc.mkdir_p(prod)
+  proc.mkdir_p(mid)
+  proc.mkdir_p(app_src)
+  fs.write_file(path.join(inst, "measures", "counter.native.titan"), "const native_only = true\n")
+  fs.write_file(path.join(inst, "measures", "counter.so"), "not a browser input")
+  fs.write_file(path.join(inst, "units.h"), "typedef struct ticket_data { int unused; } ticket_data;\n")
+  fs.write_file(path.join(inst, "units.titan"), [[
+foreign import "units.h"
+record Ticket
+  serial: integer
+  local data: foreign ticket_data
+end
+function Ticket.new(serial: integer): Ticket
+  local data = foreign ticket_data.new()
+  return { serial = serial, data = data }
+end
+function Ticket:code(): integer
+  return self.serial + 100
+end
+]])
+  fs.write_file(path.join(inst, "measures", "counter.browser.titan"), [[
+local units = import "units"
+type Ticket = units.Ticket
+serial = 0
+function next(): Ticket
+  serial = serial + 1
+  return units.Ticket(serial)
+end
+do
+  serial = 40
+end
+]])
+  fs.write_file(path.join(prod, "left.titan"), [[
+local counter = import "measures.counter"
+type Ticket = counter.Ticket
+function next(): Ticket return counter.next() end
+]])
+  fs.write_file(path.join(prod, "right.titan"), [[
+local counter = import "measures.counter"
+function current(): integer return counter.serial end
+]])
+
+  -- Build left.a and right.a independently from source measures.counter + units, then bundle measures.a & units.a.
+  const out_left = path.join(tier_root, "out-left")
+  const out_right = path.join(tier_root, "out-right")
+  const out_base = path.join(tier_root, "out-base")
+  run_checked(titanc, {"-q", "--target", "browser", "-t", prod .. ";" .. inst, "-o", out_left, "left"}, browser_env())
+  run_checked(titanc, {"-q", "--target", "browser", "-t", prod .. ";" .. inst, "-o", out_right, "right"}, browser_env())
+  test.assert(fs.lstat(path.join(out_left, "left.a")) ~= nil and fs.lstat(path.join(out_right, "right.a")) ~= nil)
+
+  -- Multi-tier: build measures.a and units.a separately, delete source, build tier2.a against measures.a + units.a + titan.a,
+  -- verify tier2.a only carries tier2 (never re-bundling units/measures/titan), and execute consumer on Node 26!
+  run_checked(titanc, {"-q", "--target", "browser", "-t", inst, "-o", out_base, "units"}, browser_env())
+  const out_meas = path.join(tier_root, "out-meas")
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--binary-root", out_base, "-t", inst, "-o", out_meas, "measures.counter",
+  }, browser_env())
+  const tier_bins = path.join(tier_root, "bins")
+  proc.mkdir_p(tier_bins)
+  fs.write_file(path.join(tier_bins, "units.a"), fs.read_file(path.join(out_base, "units.a")))
+  fs.write_file(path.join(tier_bins, "measures.a"), fs.read_file(path.join(out_meas, "measures", "counter.a")))
+  proc.remove_tree(inst)
+
+  fs.write_file(path.join(mid, "tier2.titan"), [[
+local counter = import "measures.counter"
+local strings = import "string"
+function label(): string
+  const t = counter.next()
+  return strings.format("ticket:%d:%d", t:code(), counter.serial)
+end
+]])
+  const out_mid = path.join(tier_root, "out-mid")
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--binary-root", tier_bins, "-t", mid, "-o", out_mid, "tier2",
+  }, browser_env())
+  const tier2_idx = ok(objects.index(fs.read_file(path.join(out_mid, "tier2.a")), bpack.spec, running, metadata.reader(), true))
+  test.assert(#tier2_idx.names == 1 and tier2_idx.names[1] == "tier2",
+              "tier2.a unexpectedly bundled external dependencies")
+
+  fs.write_file(path.join(tier_bins, "tier2.a"), fs.read_file(path.join(out_mid, "tier2.a")))
+  proc.remove_tree(mid)
+  fs.write_file(path.join(app_src, "tier_app.titan"), [[
+local io = import "io"
+local tier2 = import "tier2"
+function main(_: {string}): integer
+  io.print(tier2.label())
+  return 0
+end
+]])
+  const out_app = path.join(tier_root, "out-app")
+  run_checked(titanc, {
+    "-q", "--target", "browser", "--binary-root", tier_bins, "-t", app_src, "-o", out_app, "tier_app",
+  }, browser_env())
+  const tier_res = run_checked(runner, {"--engine", "node", "--grace", "0", path.join(out_app, "tier_app.mjs")},
+                               browser_env(), out_app)
+  test.assert(tier_res.stdout == "ticket:141:41\n", "unexpected multi-tier output: " .. tier_res.stdout)
+
+  -- C. browser_providers L1281 x2: missing browser SDK refused before program & test linking, zero outputs published.
+  const empty_sdk = path.join(dir, "empty-sdk")
+  proc.mkdir_p(empty_sdk)
+  const miss_src = path.join(dir, "miss-src")
+  const miss_out = path.join(dir, "miss-out")
+  proc.mkdir_p(miss_src)
+  fs.write_file(path.join(miss_src, "prog.titan"), "function main(_: {string}): integer return 0 end\n")
+  fs.write_file(path.join(miss_src, "case_test.titan"), [[
+local test = import "test"
+function test_ok(_: test.Context) test.assert(true) end
+]])
+  const no_js_sdk = path.join(dir, "no-js-sdk")
+  proc.mkdir_p(no_js_sdk)
+  run_checked("/usr/bin/cp", {"-a", path.join(bsdk, "target.tpk"), path.join(bsdk, "titan.a"),
+                              path.join(bsdk, "include"), path.join(bsdk, "lib"),
+                              path.join(bsdk, "sysroot"), no_js_sdk}, proc.clean_env())
+  const miss_env = browser_env({["TITAN_BROWSER_SDK"] = no_js_sdk})
+  const r_prog = proc.spawn_capture(titanc, {"-q", "--target", "browser", "-t", miss_src, "-o", miss_out, "prog"}, miss_env)
+  test.assert(r_prog.code ~= 0 and strings.find(r_prog.stdout .. r_prog.stderr, "titan-wasm-factory.mjs") ~= nil,
+              "expected missing JS SDK diagnostic for program: " .. r_prog.stdout .. r_prog.stderr)
+  test.assert(fs.lstat(path.join(miss_out, "prog.mjs")) == nil and fs.lstat(path.join(miss_out, "prog.wasm")) == nil)
+
+  const r_test = proc.spawn_capture(titanc, {"-q", "--target", "browser", "--test", "-t", miss_src, "-o", miss_out, "case_test"}, miss_env)
+  test.assert(r_test.code ~= 0 and strings.find(r_test.stdout .. r_test.stderr, "titan-wasm-factory.mjs") ~= nil,
+              "expected missing JS SDK diagnostic for --test: " .. r_test.stdout .. r_test.stderr)
+  test.assert(fs.lstat(path.join(miss_out, "case_test.mjs")) == nil and fs.lstat(path.join(miss_out, "case_test.wasm")) == nil)
+
+  const r_pack = proc.spawn_capture(titanc, {"-q", "--target", "browser", "--target-pack", empty_sdk,
+                                             "-t", miss_src, "-o", miss_out, "prog"}, browser_env())
+  test.assert(r_pack.code ~= 0 and strings.find(r_pack.stdout .. r_pack.stderr, "target.tpk") ~= nil,
+              "expected missing target.tpk diagnostic: " .. r_pack.stdout .. r_pack.stderr)
+  test.assert(fs.lstat(path.join(miss_out, "prog.mjs")) == nil and fs.lstat(path.join(miss_out, "prog.wasm")) == nil)
+end
