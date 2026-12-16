@@ -1,0 +1,745 @@
+-- Browser Coder Migration Batch 4B: browser toolchain, stdlib closure, and
+-- incremental browser build/target-isolation migration suites against ABI 3.
+local fs = import "fs"
+local iter = import "iteration"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local analysis = import "titan-compiler.analysis"
+local backend = import "titan-compiler.backend"
+local browsertrace = import "titan-compiler.browsertrace"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local objects = import "titan-compiler.objects"
+local resolver = import "titan-compiler.resolver"
+local targets = import "titan-compiler.target"
+local proc = import "compiler_tests.process_support"
+
+local record Active
+end
+function Active:cancelled(): boolean return false end
+local const running: diagnostic.Cancel = Active()
+
+local function issue_msg(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(p) then return p:format()
+  when external(_, _, m) then return m
+  end
+end
+
+local function join_strs(items: const {string}, sep: string): string
+  const w = strings.writer()
+  defer w:close()
+  for i = 1, #items do
+    if i > 1 then w:write(sep) end
+    w:write(items[i])
+  end
+  return w:drain()
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(value) then return value
+  when failed(issues) then
+    const parts: {string} = {}
+    for i = 1, #issues do parts[i] = issue_msg(issues[i]) end
+    raise join_strs(parts as const {string}, "\n")
+  when cancelled() then raise "cancelled"
+  end
+end
+
+local function run_checked(program: string, args: {string}, env: {string: string}): proc.RunResult
+  const r = proc.spawn_capture(program, args, env)
+  test.assert(r.code == 0 and r.signal_number == 0,
+              program .. " failed (" .. r.code .. "):\n" .. r.stdout .. r.stderr)
+  return r
+end
+
+local function lua_bin(): string
+  return path.join(proc.lua_prefix(), "bin", "lua")
+end
+
+local function wasi_sdk(): string
+  const w? = os.getenv("WASI_SDK_PATH")
+  test.assert(w ~= nil and #w > 0, "set WASI_SDK_PATH for browser migration suites")
+  return w
+end
+
+local function wasm_opt_bin(): string
+  const w? = os.getenv("WASM_OPT")
+  test.assert(w ~= nil and #w > 0, "set WASM_OPT for browser migration suites")
+  return w
+end
+
+local function chrome_bin(): string
+  const c? = os.getenv("TITAN_CHROME")
+  test.assert(c ~= nil and #c > 0, "set TITAN_CHROME for dual-engine browser migration suites")
+  return c
+end
+
+local function lld_bin(): string
+  const l? = os.getenv("TITAN_LD_LLD")
+  if l and #l > 0 then return l end
+  return "ld.lld"
+end
+
+local function abi3_browser_env(extra: ({string: string})?): {string: string}
+  const ap = proc.abi3_prefix()
+  const clang = proc.clang_bin()
+  const lld = lld_bin()
+  const w = wasi_sdk()
+  const base_path = path.join(ap, "bin") .. ":" .. path.dirname(clang) .. ":" ..
+                    path.dirname(lld) .. ":" .. path.join(w, "bin") .. ":/usr/bin:/bin"
+  const env = proc.clean_env({
+    ["PATH"] = base_path,
+    ["TITAN_CLANG"] = clang,
+    ["TITAN_LD_LLD"] = lld,
+    ["TITAN_LLVM_AR"] = path.join(path.dirname(clang), "llvm-ar"),
+    ["WASI_SDK_PATH"] = w,
+    ["WASM_OPT"] = wasm_opt_bin(),
+    ["TITAN_NODE"] = proc.node_bin(),
+    ["TITAN_CHROME"] = chrome_bin(),
+  })
+  if extra then
+    for k, v in iter.pairs(extra) do env[k] = v end
+  end
+  return env
+end
+
+local function abi3_native_env(extra: ({string: string})?): {string: string}
+  const ap = proc.abi3_prefix()
+  const env = abi3_browser_env({["TITAN_PATH_0_7"] = path.join(ap, "lib", "titan", "0.7")})
+  if extra then
+    for k, v in iter.pairs(extra) do env[k] = v end
+  end
+  return env
+end
+
+local function uleb(n: integer): string
+  const out: {string} = {}
+  local v = n
+  repeat
+    local b = v & 127
+    v = v >> 7
+    if v ~= 0 then b = b | 128 end
+    out[#out + 1] = strings.char(b)
+  until v == 0
+  return join_strs(out as const {string}, "")
+end
+
+local function wasm_sec(id: integer, payload: string): string
+  return strings.char(id) .. uleb(#payload) .. payload
+end
+
+local function wasm_text(s: string): string
+  return uleb(#s) .. s
+end
+
+-- Build a synthetic Wasm module whose single body exceeds 7,654,321 bytes for
+-- browser_incremental_spec L158 oversize program/test body guards.
+local function oversized_wasm(func_name: string?, source_file: string?): string
+  const body_size = 7654322
+  const nop_count = body_size - 2
+  const body = "\0" .. strings.rep("\1", nop_count) .. "\11"
+  const code_sec = wasm_sec(10, "\1" .. uleb(#body) .. body)
+  const parts: {string} = {
+    "\0asm\1\0\0\0",
+    wasm_sec(1, "\1\96\0\0"),
+    wasm_sec(3, "\1\0"),
+    code_sec,
+  }
+  if func_name then
+    const fn_sub = "\1" .. "\0" .. wasm_text(func_name)
+    parts[#parts + 1] = wasm_sec(0, wasm_text("name") .. "\1" .. uleb(#fn_sub) .. fn_sub)
+  end
+  if source_file then
+    -- Minimal DWARF v4 .debug_line mapping code offset 6 -> source_file:42:7.
+    const header_body = join_strs({
+      "\1\1\1\251\14\13",
+      "\0\1\1\1\1\0\0\0\1\0\0\1",
+      "\0",
+      source_file .. "\0\0\0\0",
+      "\0",
+    }, "")
+    -- Code payload begins with count (1 B) + uleb(7654322) (4 B) = offset 5 -> map PC 6 inside body.
+    const prog = "\0\5\2" .. strings.pack("<I4", 6) .. "\3" .. uleb(41) .. "\5\7\1\2\4\0\1\1"
+    const unit_body = strings.pack("<I2I4", 4, #header_body) .. header_body .. prog
+    const dl = strings.pack("<I4", #unit_body) .. unit_body
+    parts[#parts + 1] = wasm_sec(0, wasm_text(".debug_line") .. dl)
+  else
+    -- Valid DWARF v4 .debug_line section with zero mapped rows inside body -> source unavailable.
+    const header_body = "\1\1\1\251\14\13\0\1\1\1\1\0\0\0\1\0\0\1\0\0"
+    const unit_body = strings.pack("<I2I4", 4, #header_body) .. header_body
+    const dl = strings.pack("<I4", #unit_body) .. unit_body
+    parts[#parts + 1] = wasm_sec(0, wasm_text(".debug_line") .. dl)
+  end
+  return join_strs(parts as const {string}, "")
+end
+
+-- ===========================================================================
+-- 1. browser_toolchain_spec L74, L223, L259, L308, L325:
+--    real fork record + target C facts, standard stream macros, parallel -j2 +
+--    browser Lua header origin, authored C-only --print-c-objects, env target.
+-- ===========================================================================
+function test_browser_toolchain_fork_record_stdio_macros_parallel_c_only_and_env_target(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const titanc = path.join(ap, "bin", "titanc")
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const bpack = ok(targets.load(fs.read_file(path.join(bsdk, "target.tpk")), bsdk))
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  -- L74: verify browser fork record & target C facts in target.tpk, compile Wasm .o with TTMD.
+  test.assert(bpack.spec.triple == "wasm32-unknown-wasip1")
+  test.assert(bpack.spec.pointer_bits == 32 and bpack.spec.long_bits == 32)
+  test.assert(strings.find(bpack.spec.runtime_layout.lua_config, "wasi-sdk=34") ~= nil, bpack.spec.runtime_layout.lua_config)
+  test.assert(strings.find(bpack.spec.runtime_layout.lua_config, "sjlj=wasm-exnref") ~= nil, bpack.spec.runtime_layout.lua_config)
+  test.assert(strings.find(bpack.spec.runtime_layout.lua_config, "LUAI_MAXCCALLS=100") ~= nil, bpack.spec.runtime_layout.lua_config)
+  const src = path.join(dir, "src")
+  const out = path.join(dir, "out")
+  proc.mkdir_p(src)
+  proc.mkdir_p(out)
+  fs.write_file(path.join(src, "object_fixture.titan"), [[
+foreign import "stdint.h"
+function size_ok(): integer return 32 end
+]])
+  run_checked(titanc, {"-q", "--target", "browser", "-c", "-t", src, "-o", out, "object_fixture"}, abi3_browser_env())
+  const obj_bytes = fs.read_file(path.join(out, "object_fixture.o"))
+  test.assert(strings.sub(obj_bytes, 1, 4) == "\0asm", "expected Wasm object header")
+  const mod_check = ok(objects.restore(backend.ObjectSet(backend.ObjectFile("object_fixture.o", obj_bytes), {}),
+                                       "object_fixture", bpack.spec, metadata.reader(), running))
+  test.assert(mod_check.view.name == "object_fixture")
+
+  -- L223: compile real standard stream macro values (fwrite, stdout, stderr) through clang.
+  fs.write_file(path.join(src, "stdio_fixture.titan"), [[
+foreign import "stdio.h"
+function write_stdout(): integer
+  return ffi.fwrite("out", 1, 3, ffi.stdout)
+end
+function write_stderr(): integer
+  return ffi.fwrite("err", 1, 3, ffi.stderr)
+end
+]])
+  run_checked(titanc, {"-q", "--target", "browser", "-c", "-t", src, "-o", out, "stdio_fixture"}, abi3_browser_env())
+  const stdio_bytes = fs.read_file(path.join(out, "stdio_fixture.o"))
+  test.assert(strings.sub(stdio_bytes, 1, 4) == "\0asm", "expected Wasm object for stdio_fixture")
+  const stdio_check = ok(objects.restore(backend.ObjectSet(backend.ObjectFile("stdio_fixture.o", stdio_bytes), {}),
+                                         "stdio_fixture", bpack.spec, metadata.reader(), running))
+  test.assert(stdio_check.view.name == "stdio_fixture")
+
+  -- L259: parallel -j2 -c --incremental browser build + verify browser Lua header origin via -MD.
+  const out_par = path.join(dir, "out-par")
+  proc.mkdir_p(out_par)
+  run_checked(titanc, {"-q", "--target", "browser", "-c", "--incremental", "-j2",
+                       "-t", src, "-o", out_par, "object_fixture", "stdio_fixture"}, abi3_browser_env())
+  test.assert(strings.sub(fs.read_file(path.join(out_par, "object_fixture.o")), 1, 4) == "\0asm")
+  test.assert(strings.sub(fs.read_file(path.join(out_par, "stdio_fixture.o")), 1, 4) == "\0asm")
+  const hdr_c = path.join(dir, "hdr_check.c")
+  const hdr_d = path.join(dir, "hdr_check.d")
+  fs.write_file(hdr_c, '#include "lua.h"\n#include "lstate.h"\n#include "lobject.h"\n#include "ldo.h"\n#include "titan.h"\nint h(void) { return LUAI_MAXCCALLS; }\n')
+  run_checked(path.join(wasi_sdk(), "bin", "clang"), {
+    "--target=wasm32-wasip1", "--sysroot=" .. path.join(bsdk, "sysroot"),
+    "-std=c99", "-mexception-handling", "-mllvm", "-wasm-enable-sjlj", "-mllvm", "-wasm-use-legacy-eh=false",
+    "-DTITAN_BUILD_ABI3", "-DTITAN_TARGET_BROWSER=1",
+    "-DLUAI_MAXCCALLS=100", "-DLUA_USE_BROWSER", "-DLUA_USE_OFF_T", "-Dl_signalT=int",
+    "-I" .. path.join(bsdk, "include", "runtime"),
+    "-I" .. path.join(bsdk, "include", "lua"),
+    "-MD", "-MF", hdr_d, "-c", hdr_c, "-o", path.join(dir, "hdr_check.o"),
+  }, proc.clean_env({["CCACHE_DISABLE"] = "1"}))
+  const dep_txt = fs.read_file(hdr_d)
+  const expected_lua_inc = path.join(bsdk, "include", "lua")
+  for _, h in iter.ipairs({"lua.h", "luaconf.h", "lstate.h", "lobject.h", "ldo.h"}) do
+    test.assert(strings.find(dep_txt, path.join(expected_lua_inc, h)) ~= nil,
+                "browser Lua header not from browser SDK: " .. h .. "\n" .. dep_txt)
+  end
+
+  -- L308: authored C-only work with browser Lua & no runtime archive (--c-source --print-c-objects).
+  const helper_c = path.join(src, "helper.c")
+  fs.write_file(helper_c, [[
+#if TITAN_TARGET_BROWSER != 1 || __SIZEOF_POINTER__ != 4
+#error incorrect browser compile policy
+#endif
+int browser_helper(void) { return 42; }
+]])
+  const out_c = path.join(dir, "out-c")
+  proc.mkdir_p(out_c)
+  const rc = run_checked(titanc, {
+    "-q", "--target", "browser", "-c", "--incremental",
+    "--c-source", helper_c, "--print-c-objects", "-o", out_c,
+  }, abi3_browser_env())
+  local first, last = 1, #rc.stdout
+  while first <= last and (strings.byte(rc.stdout, first) == 32 or strings.byte(rc.stdout, first) == 10 or strings.byte(rc.stdout, first) == 13 or strings.byte(rc.stdout, first) == 9) do
+    first = first + 1
+  end
+  while last >= first and (strings.byte(rc.stdout, last) == 32 or strings.byte(rc.stdout, last) == 10 or strings.byte(rc.stdout, last) == 13 or strings.byte(rc.stdout, last) == 9) do
+    last = last - 1
+  end
+  const printed = strings.sub(rc.stdout, first, last)
+  test.assert(#printed > 0 and fs.lstat(printed) ~= nil, "missing printed C object: " .. rc.stdout)
+  test.assert(strings.sub(fs.read_file(printed), 1, 4) == "\0asm", "authored C-only object not Wasm")
+  test.assert(fs.lstat(path.join(out_c, "helper.so")) == nil)
+
+  -- L325: environment TITAN_TARGET=browser requires --output and writes nothing beside source.
+  const r_env = proc.spawn_capture(titanc, {"-q", "-c", "-t", src, "object_fixture"},
+                                   abi3_browser_env({["TITAN_TARGET"] = "browser"}))
+  test.assert(r_env.code ~= 0 and strings.find(r_env.stdout .. r_env.stderr, "browser builds require --output") ~= nil,
+              "expected browser --output error: " .. r_env.stdout .. r_env.stderr)
+  test.assert(fs.lstat(path.join(src, "object_fixture.o")) == nil)
+end
+
+-- ===========================================================================
+-- 2. browser_stdlib_closure_spec L52, L100, L119, L138, L398, L416, L430, L450:
+--    cold/warm browser test suite, absent modules, neutral archive check,
+--    ExternalWait native+browser literal refusal, TTMD inventories, SQLite
+--    service path/symbol allowlists & storage import classes.
+-- ===========================================================================
+function test_browser_stdlib_closure_external_wait_absent_modules_and_sqlite_service(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const titanc = path.join(ap, "bin", "titanc")
+  const lsdk = path.join(ap, "lib", "titan", "0.7")
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const runner = path.join(bsdk, "titan-browser-run")
+  const lua_exe = lua_bin()
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  -- L398: ExternalWait record literal rejected on BOTH native and browser targets.
+  const ext_src = path.join(dir, "ext-src")
+  proc.mkdir_p(ext_src)
+  fs.write_file(path.join(ext_src, "external_literal.titan"),
+                'local async = import "async"\nlocal wait: async.ExternalWait = {}\n')
+  const want_ext = "cannot construct record type 'titan.async.ExternalWait' outside module 'titan.async' because it has local fields"
+  const r_nat = proc.spawn_capture(titanc, {"-q", "-c", "-t", ext_src, "-o", path.join(dir, "ext-nat"), "external_literal"},
+                                   abi3_native_env())
+  test.assert(r_nat.code ~= 0 and strings.find(r_nat.stdout .. r_nat.stderr, want_ext) ~= nil,
+              "native ExternalWait literal mismatch: " .. r_nat.stdout .. r_nat.stderr)
+  const r_brw = proc.spawn_capture(titanc, {"-q", "--target", "browser", "-c", "-t", ext_src, "-o", path.join(dir, "ext-brw"), "external_literal"},
+                                   abi3_browser_env())
+  test.assert(r_brw.code ~= 0 and strings.find(r_brw.stdout .. r_brw.stderr, want_ext) ~= nil,
+              "browser ExternalWait literal mismatch: " .. r_brw.stdout .. r_brw.stderr)
+
+  -- L100: every absent standard module rejected at compile time on --target browser.
+  const abs_src = path.join(dir, "abs-src")
+  proc.mkdir_p(abs_src)
+  for _, absent in iter.ipairs({"net", "ssl", "uv"}) do
+    const mod = "use_" .. absent
+    fs.write_file(path.join(abs_src, mod .. ".titan"),
+                  'local m = import "' .. absent .. '"\nfunction f(): integer return 1 end\n')
+    const r = proc.spawn_capture(titanc, {"-q", "--target", "browser", "-c", "-t", abs_src, "-o", path.join(dir, "abs-" .. absent), mod},
+                                 abi3_browser_env())
+    test.assert(r.code ~= 0 and strings.find(r.stdout .. r.stderr, "module 'titan." .. absent .. "' not found") ~= nil,
+                "absent module " .. absent .. " mismatch: " .. r.stdout .. r.stderr)
+  end
+
+  -- L119, L138, L450: zero-legacy closure checks — injected absent import fails on browser resolver,
+  -- neutral archive carrying uv_* symbols vs real browser titan.a (0 uv_*/SSL_*/sqlite3_* symbols),
+  -- and real shipped titan-sqlite3-service.wasm stays free of Lua/dlopen/entropy imports while
+  -- browser SQLite source headers stay strictly *.browser.h.
+  const bpack_early = ok(targets.load(fs.read_file(path.join(bsdk, "target.tpk")), bsdk))
+  const leak_mem = resolver.memory({
+    ["src/leak.browser.titan"] = 'local net = import "net"\nfunction f(): integer return 1 end\n',
+  })
+  const bprovs_empty = resolver.Providers(leak_mem, {}, bpack_early.spec, false, metadata.reader())
+  const leak_g = ok(resolver.resolve(leak_mem, {"src"}, bpack_early.spec, analysis.Request({"leak"}, {}),
+                                     nil, running, bprovs_empty))
+  const leak_snap = leak_g:snapshot(1)
+  test.assert(#leak_snap.issues > 0 and strings.find(issue_msg(leak_snap.issues[1]), "titan.net") ~= nil,
+              "injected absent import not rejected")
+
+  -- L138: real browser titan.a contains zero uv_*, SSL_*, or sqlite3_* defined symbols (even under neutral names),
+  -- while a synthetic neutral payload.a carrying uv_closure_intruder exposes that forbidden symbol via llvm-nm.
+  const raw_c = path.join(dir, "raw.c")
+  const raw_o = path.join(dir, "raw.o")
+  const payload_a = path.join(dir, "payload.a")
+  fs.write_file(raw_c, "int uv_closure_intruder(void) { return 7; }\n")
+  run_checked(path.join(wasi_sdk(), "bin", "clang"), {
+    "--target=wasm32-wasip1", "--sysroot=" .. path.join(bsdk, "sysroot"),
+    "-c", raw_c, "-o", raw_o,
+  }, proc.clean_env({["CCACHE_DISABLE"] = "1"}))
+  const ar = path.join(wasi_sdk(), "bin", "llvm-ar")
+  const nm = path.join(wasi_sdk(), "bin", "llvm-nm")
+  run_checked(ar, {"rcsD", payload_a, raw_o}, proc.clean_env())
+  const nm_bad = run_checked(nm, {"--defined-only", payload_a}, proc.clean_env())
+  test.assert(strings.find(nm_bad.stdout, "uv_closure_intruder") ~= nil, nm_bad.stdout)
+  const nm_sdk = run_checked(nm, {"--defined-only", path.join(bsdk, "titan.a")}, proc.clean_env())
+  test.assert(strings.find(nm_sdk.stdout, " uv_") == nil, "forbidden uv_* symbol in browser titan.a")
+  test.assert(strings.find(nm_sdk.stdout, " SSL_") == nil, "forbidden SSL_* symbol in browser titan.a")
+  test.assert(strings.find(nm_sdk.stdout, " sqlite3_") == nil, "forbidden sqlite3_* symbol in browser titan.a")
+
+  -- L450: validate every import & signature of shipped titan-sqlite3-service.wasm directly against
+  -- scripts/browser_imports.lua class "service:sqlite3" (no Lua/dlopen/random imports), and verify
+  -- scripts/browser_imports.lua isolates sqlite3 imports strictly outside entry.
+  const svc_wasm = path.join(bsdk, "titan-sqlite3-service.wasm")
+  const lua_audit = path.join(dir, "audit_imports.lua")
+  fs.write_file(lua_audit, [==[
+local manifest = dofile("scripts/browser_imports.lua")
+local svc_path = assert(arg[1])
+local f = assert(io.open(svc_path, "rb"))
+local data = assert(f:read("a")); f:close()
+assert(data:sub(1, 8) == "\0asm\1\0\0\0", "not a Wasm module")
+local pos = 9
+local function uleb()
+  local v, s = 0, 0
+  while true do
+    local b = assert(data:byte(pos)); pos = pos + 1
+    v = v | ((b & 0x7f) << s)
+    if b < 0x80 then return v end
+    s = s + 7
+  end
+end
+local function str()
+  local n = uleb(); local s = data:sub(pos, pos + n - 1); pos = pos + n; return s
+end
+local vtmap = { [0x7f]="i32", [0x7e]="i64", [0x7d]="f32", [0x7c]="f64" }
+local types, imports = {}, {}
+while pos <= #data do
+  local id = data:byte(pos); pos = pos + 1
+  local sz = uleb(); local after = pos + sz
+  if id == 1 then
+    local n = uleb()
+    for i = 0, n - 1 do
+      assert(data:byte(pos) == 0x60); pos = pos + 1
+      local np = uleb(); local ps = {}
+      for j = 1, np do ps[j] = assert(vtmap[data:byte(pos)]); pos = pos + 1 end
+      local nr = uleb(); local rs = {}
+      for j = 1, nr do rs[j] = assert(vtmap[data:byte(pos)]); pos = pos + 1 end
+      types[i] = "(" .. table.concat(ps, ",") .. ")->(" .. table.concat(rs, ",") .. ")"
+    end
+  elseif id == 2 then
+    local n = uleb()
+    for _ = 1, n do
+      local m, nm = str(), str()
+      local kind = data:byte(pos); pos = pos + 1
+      assert(kind == 0, "unexpected non-function import kind " .. kind)
+      imports[#imports + 1] = { m, nm, assert(types[uleb()]) }
+    end
+  end
+  pos = after
+end
+local svc_allowed = {}
+local sql_in_entry, sql_in_sql = false, false
+for _, row in ipairs(manifest.imports) do
+  if row[1] == "service:sqlite3" then svc_allowed[row[2] .. "\0" .. row[3]] = row[4] end
+  if row[1] == "sqlite3" then sql_in_sql = true end
+  if row[1] == "entry" and (row[3]:find("sql", 1, true) or row[3]:find("vfs", 1, true)) then
+    sql_in_entry = true
+  end
+end
+assert(#imports > 0, "expected WASI imports in titan-sqlite3-service.wasm")
+for _, imp in ipairs(imports) do
+  local exp = svc_allowed[imp[1] .. "\0" .. imp[2]]
+  assert(exp, "disallowed SQLite service import: " .. imp[1] .. "." .. imp[2])
+  assert(exp == imp[3], "SQLite service signature mismatch for " .. imp[2] .. ": " .. imp[3] .. " vs " .. exp)
+end
+assert(not sql_in_entry and sql_in_sql, "sqlite3 imports must stay exclusively outside entry")
+]==])
+  run_checked(lua_exe, {"-E", lua_audit, svc_wasm}, proc.clean_env())
+
+  -- L52: cold and warm real browser stdlib test build & dual-engine execution + .titan-target.
+  const suite_out = path.join(dir, "suite-out")
+  proc.mkdir_p(suite_out)
+  const suite_mjs = path.join(suite_out, "stdlib.mjs")
+  const r_cold = run_checked(titanc, {
+    "-v", "--target", "browser", "--incremental", "--test", "--no-uv-bootstrap",
+    "-t", "spec/stdlib/titan", "-o", suite_out, "--exe", suite_mjs, "test.tests",
+  }, abi3_browser_env())
+  test.assert(strings.find(r_cold.stdout .. r_cold.stderr, "compiled test.tests") ~= nil)
+  test.assert(fs.read_file(path.join(suite_out, ".titan-target")) == "browser\n")
+  const r_warm = run_checked(titanc, {
+    "-v", "--target", "browser", "--incremental", "--test", "--no-uv-bootstrap",
+    "-t", "spec/stdlib/titan", "-o", suite_out, "--exe", suite_mjs, "test.tests",
+  }, abi3_browser_env())
+  test.assert(strings.find(r_warm.stdout .. r_warm.stderr, "reused test.tests") ~= nil, r_warm.stdout .. r_warm.stderr)
+  for _, eng in iter.ipairs({"node", "chromium"}) do
+    const argv: {string} = {"--engine", eng, "--timeout", "60000", "--grace", "1500", "--root", suite_out}
+    if eng == "chromium" then argv[#argv + 1] = "--chrome"; argv[#argv + 1] = chrome_bin() end
+    argv[#argv + 1] = suite_mjs
+    const r = run_checked(runner, argv, abi3_browser_env())
+    test.assert(strings.find(r.stdout, "[  PASSED  ] 1 test.") ~= nil, eng .. ":\n" .. r.stdout)
+  end
+
+  -- L416 & L430: pin both installed browser (24) and native (26) TTMD module inventories.
+  const bpack = ok(targets.load(fs.read_file(path.join(bsdk, "target.tpk")), bsdk))
+  const lpack = ok(targets.load(fs.read_file(path.join(lsdk, "target.tpk")), lsdk))
+  const b_rep = ok(objects.check_provider({backend.ObjectFile("titan.a", fs.read_file(path.join(bsdk, "titan.a")))},
+                                          bpack.spec, metadata.reader(), running))
+  const l_rep = ok(objects.check_provider({backend.ObjectFile("titan.a", fs.read_file(path.join(lsdk, "titan.a")))},
+                                          lpack.spec, metadata.reader(), running))
+  test.assert(#b_rep.modules == 24, "expected 24 browser stdlib modules, got " .. #b_rep.modules)
+  test.assert(#l_rep.modules == 26, "expected 26 native stdlib modules, got " .. #l_rep.modules)
+  for i = 1, #b_rep.modules do
+    const n = b_rep.modules[i].name
+    test.assert(n ~= "titan.net" and n ~= "titan.ssl" and n ~= "titan.uv", "absent module leaked into browser titan.a: " .. n)
+  end
+end
+
+-- ===========================================================================
+-- 3. browser_incremental_spec L158 x2 (oversize program/test body guards),
+--    L295 (parentheses in every -X archive/object path),
+--    L481 (4-file cert, warm link hit, tamper invalidation & byte restoration),
+--    L628 (interrupted/incomplete artifact refusal before entry).
+-- ===========================================================================
+function test_browser_incremental_four_file_cert_tamper_interrupted_and_parentheses(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const titanc = path.join(ap, "bin", "titanc")
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const runner = path.join(bsdk, "titan-browser-run")
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  -- L158 x2: oversize program (named + mapped source) and test (unnamed + unmapped) bodies rejected.
+  const img_key = strings.rep("a", 32)
+  const over_prog = oversized_wasm("oversized_guard_case", "actual.browser.titan")
+  const r_op = browsertrace.build(over_prog, img_key, running)
+  case r_op
+  when failed(issues) then
+    const msg = issue_msg(issues[1])
+    test.assert(strings.find(msg, "body is 7654322 bytes, exceeds maximum of 7654321 bytes") ~= nil, msg)
+    test.assert(strings.find(msg, 'function "oversized_guard_case" (Wasm index 0)') ~= nil, msg)
+    test.assert(strings.find(msg, 'first mapped source "actual.browser.titan":42:7') ~= nil, msg)
+  else
+    raise "expected oversize program body refusal"
+  end
+
+  const over_test = oversized_wasm(nil, nil)
+  const r_ot = browsertrace.build(over_test, img_key, running)
+  case r_ot
+  when failed(issues) then
+    const msg = issue_msg(issues[1])
+    test.assert(strings.find(msg, "body is 7654322 bytes, exceeds maximum of 7654321 bytes") ~= nil, msg)
+    test.assert(strings.find(msg, "function at Wasm index 0") ~= nil, msg)
+    test.assert(strings.find(msg, "source unavailable (no mapped source within function body)") ~= nil, msg)
+  else
+    raise "expected oversize test body refusal"
+  end
+
+  -- L295: selected archive members & direct objects with parentheses in every path.
+  const paren_src = path.join(dir, "paren-src")
+  const paren_dir = path.join(dir, "native(dir)")
+  const paren_out = path.join(dir, "paren-out")
+  proc.mkdir_p(paren_src)
+  proc.mkdir_p(paren_dir)
+  proc.mkdir_p(paren_out)
+  fs.write_file(path.join(paren_src, "punctuation.h"), "int archive_answer(void);\nint object_answer(void);\n")
+  fs.write_file(path.join(paren_src, "pair_main.titan"), [[
+foreign import "punctuation.h"
+function main(_: {string}): integer
+  return ffi.archive_answer() + ffi.object_answer()
+end
+]])
+  const helper_c = path.join(paren_src, "helper.c")
+  const direct_c = path.join(paren_src, "direct.c")
+  const archive = path.join(paren_dir, "lib(helper).a")
+  const member = path.join(paren_dir, "helper(part).o")
+  const direct = path.join(paren_dir, "direct(part).o")
+  const cc = path.join(wasi_sdk(), "bin", "clang")
+  const ar = path.join(wasi_sdk(), "bin", "llvm-ar")
+
+  const rebuild_paren = function(val: integer)
+    fs.write_file(helper_c, "int archive_answer(void) { return " .. val .. "; }\n")
+    fs.write_file(direct_c, "int object_answer(void) { return 0; }\n")
+    run_checked(cc, {
+      "--target=wasm32-wasip1", "--sysroot=" .. path.join(bsdk, "sysroot"),
+      "-mexception-handling", "-mllvm", "-wasm-enable-sjlj", "-mllvm", "-wasm-use-legacy-eh=false",
+      "-c", helper_c, "-o", member,
+    }, proc.clean_env())
+    run_checked(cc, {
+      "--target=wasm32-wasip1", "--sysroot=" .. path.join(bsdk, "sysroot"),
+      "-mexception-handling", "-mllvm", "-wasm-enable-sjlj", "-mllvm", "-wasm-use-legacy-eh=false",
+      "-c", direct_c, "-o", direct,
+    }, proc.clean_env())
+    run_checked(ar, {"rcsD", archive, member}, proc.clean_env())
+  end
+
+  rebuild_paren(0)
+  const p_mjs = path.join(paren_out, "pair_main.mjs")
+  run_checked(titanc, {
+    "-v", "--target", "browser", "--incremental", "-t", paren_src, "-o", paren_out,
+    "-X", archive, direct, "--exe", p_mjs, "pair_main",
+  }, abi3_browser_env())
+  const p_warm = run_checked(titanc, {
+    "-v", "--target", "browser", "--incremental", "-t", paren_src, "-o", paren_out,
+    "-X", archive, direct, "--exe", p_mjs, "pair_main",
+  }, abi3_browser_env())
+  test.assert(strings.find(p_warm.stdout .. p_warm.stderr, "reused pair_main") ~= nil)
+  run_checked(runner, {"--engine", "node", "--grace", "0", "--root", paren_out, p_mjs}, abi3_browser_env())
+
+  rebuild_paren(7)
+  const p_miss = run_checked(titanc, {
+    "-v", "--target", "browser", "--incremental", "-t", paren_src, "-o", paren_out,
+    "-X", archive, direct, "--exe", p_mjs, "pair_main",
+  }, abi3_browser_env())
+  test.assert(strings.find(p_miss.stdout .. p_miss.stderr, "reused pair_main") ~= nil, "titan object must stay warm")
+  const r_exit7 = proc.spawn_capture(runner, {"--engine", "node", "--grace", "0", "--root", paren_out, p_mjs}, abi3_browser_env())
+  test.assert(r_exit7.code == 7, "expected status 7 after helper edit, got " .. r_exit7.code .. "\n" .. r_exit7.stdout .. r_exit7.stderr)
+
+  -- L481 & L628: certify all 4 image files (.mjs, .wasm, .wasm.map, .wasm.trace.gz),
+  -- tamper restoration, and interrupted/incomplete artifact refusal before entry.
+  const four_src = path.join(dir, "four-src")
+  const four_out = path.join(dir, "four-out")
+  proc.mkdir_p(four_src)
+  proc.mkdir_p(four_out)
+  fs.write_file(path.join(four_src, "four_main.titan"), "function main(_: {string}): integer return 0 end\n")
+  const f_mjs = path.join(four_out, "four_main.mjs")
+  const f_wasm = path.join(four_out, "four_main.wasm")
+  const f_map = path.join(four_out, "four_main.wasm.map")
+  const f_trace = path.join(four_out, "four_main.wasm.trace.gz")
+  const four_files: const {string} = {f_mjs, f_wasm, f_map, f_trace}
+
+  run_checked(titanc, {"-q", "--target", "browser", "--incremental", "-t", four_src, "-o", four_out, "--exe", f_mjs, "four_main"}, abi3_browser_env())
+  const orig: {string} = {}
+  for i = 1, #four_files do orig[i] = fs.read_file(four_files[i]) end
+
+  -- Warm hit keeps exact bytes of all 4 files.
+  const f_hit = run_checked(titanc, {"-v", "--target", "browser", "--incremental", "-t", four_src, "-o", four_out, "--exe", f_mjs, "four_main"}, abi3_browser_env())
+  test.assert(strings.find(f_hit.stdout .. f_hit.stderr, "reused four_main") ~= nil)
+  for i = 1, #four_files do test.assert(fs.read_file(four_files[i]) == orig[i]) end
+
+  -- Tampering each of the 4 files triggers link miss (with warm object reuse) and restores exact bytes.
+  for i = 1, #four_files do
+    fs.write_file(four_files[i], orig[i] .. "corrupt")
+    const r = run_checked(titanc, {"-v", "--target", "browser", "--incremental", "-t", four_src, "-o", four_out, "--exe", f_mjs, "four_main"}, abi3_browser_env())
+    test.assert(strings.find(r.stdout .. r.stderr, "reused four_main") ~= nil, "object should stay warm on tamper #" .. i)
+    for j = 1, #four_files do
+      test.assert(fs.read_file(four_files[j]) == orig[j], "file #" .. j .. " not restored after tamper #" .. i)
+    end
+  end
+
+  -- L628: incomplete/corrupt image set refused before entering main.
+  const bad_set = path.join(dir, "bad-set")
+  proc.mkdir_p(bad_set)
+  fs.write_file(path.join(bad_set, "four_main.mjs"), orig[1])
+  fs.write_file(path.join(bad_set, "four_main.wasm"), orig[2])
+  -- Missing .wasm.trace.gz -> refused under default strict trace requirement.
+  const r_notrace = proc.spawn_capture(runner, {"--engine", "node", "--grace", "0", "--root", bad_set, path.join(bad_set, "four_main.mjs")}, abi3_browser_env())
+  test.assert(r_notrace.code ~= 0, "missing trace.gz unexpectedly passed")
+  -- Corrupt .wasm.trace.gz -> refused.
+  fs.write_file(path.join(bad_set, "four_main.wasm.trace.gz"), "corrupt-trace-bytes")
+  const r_badtrace = proc.spawn_capture(runner, {"--engine", "node", "--grace", "0", "--root", bad_set, path.join(bad_set, "four_main.mjs")}, abi3_browser_env())
+  test.assert(r_badtrace.code ~= 0, "corrupt trace.gz unexpectedly passed")
+  -- Missing .wasm -> refused.
+  fs.unlink(path.join(bad_set, "four_main.wasm"))
+  fs.write_file(path.join(bad_set, "four_main.wasm.trace.gz"), orig[4])
+  const r_nowasm = proc.spawn_capture(runner, {"--engine", "node", "--grace", "0", "--root", bad_set, path.join(bad_set, "four_main.mjs")}, abi3_browser_env())
+  test.assert(r_nowasm.code ~= 0, "missing .wasm unexpectedly passed")
+end
+
+-- ===========================================================================
+-- 4. browser_incremental_spec L675 (warm browser variant reuse leaves native
+--    unchanged), L719 (transplanted foreign object/link certs rejected in both
+--    directions), L749 (missing --output + mixed-target roots), L769 (native
+--    <-> browser target switch without shared state).
+-- ===========================================================================
+function test_browser_incremental_warm_variant_transplanted_certs_and_target_isolation(_: test.Context)
+  const ap = proc.abi3_prefix()
+  const titanc = path.join(ap, "bin", "titanc")
+  const lsdk = path.join(ap, "lib", "titan", "0.7")
+  const bsdk = path.join(ap, "lib", "titan-browser", "0.7")
+  const dir = proc.temp_dir()
+  defer proc.remove_tree(dir)
+
+  const src = path.join(dir, "src")
+  proc.mkdir_p(path.join(src, "bundle"))
+  fs.write_file(path.join(src, "bundle", "first.titan"), "function a(): integer return 10 end\n")
+  fs.write_file(path.join(src, "bundle", "second.native.titan"), 'local f = import "bundle.first"\nfunction b(): integer return f.a() + 1 end\n')
+  fs.write_file(path.join(src, "bundle", "second.browser.titan"), 'local f = import "bundle.first"\nfunction b(): integer return f.a() + 2 end\n')
+
+  const nat_out = path.join(dir, "native-out")
+  const brw_out = path.join(dir, "browser-out")
+  proc.mkdir_p(nat_out)
+  proc.mkdir_p(brw_out)
+
+  -- L675: build both targets, edit only second.browser.titan -> only browser second recompiles, native untouched.
+  run_checked(titanc, {"-q", "--incremental", "--source-first", "-t", src, "-o", nat_out, "bundle.first", "bundle.second"}, abi3_native_env())
+  run_checked(titanc, {"-q", "--target", "browser", "--incremental", "--source-first", "-t", src, "-o", brw_out, "bundle.first", "bundle.second"}, abi3_browser_env())
+  const nat_first_before = fs.read_file(path.join(nat_out, "bundle", "first.o"))
+  const nat_second_before = fs.read_file(path.join(nat_out, "bundle", "second.o"))
+  const brw_first_before = fs.read_file(path.join(brw_out, "bundle", "first.o"))
+
+  fs.write_file(path.join(src, "bundle", "second.browser.titan"), 'local f = import "bundle.first"\nfunction b(): integer return f.a() + 20 end\n')
+  const r_edit = run_checked(titanc, {"-v", "--target", "browser", "--incremental", "--source-first", "-t", src, "-o", brw_out, "bundle.first", "bundle.second"}, abi3_browser_env())
+  const edit_out = r_edit.stdout .. r_edit.stderr
+  test.assert(strings.find(edit_out, "reused bundle.first") ~= nil, "bundle.first should be warm hit:\n" .. edit_out)
+  test.assert(strings.find(edit_out, "compiled bundle.second") ~= nil, "bundle.second should recompile:\n" .. edit_out)
+  test.assert(fs.read_file(path.join(brw_out, "bundle", "first.o")) == brw_first_before)
+  test.assert(fs.read_file(path.join(nat_out, "bundle", "first.o")) == nat_first_before)
+  test.assert(fs.read_file(path.join(nat_out, "bundle", "second.o")) == nat_second_before)
+
+  -- L719: transplant native .o into browser dir and vice versa -> both detect mismatch & restore target object.
+  const brw_second_o = path.join(brw_out, "bundle", "second.o")
+  const nat_second_o = path.join(nat_out, "bundle", "second.o")
+  fs.write_file(brw_second_o, fs.read_file(nat_second_o))
+  const r_tr_b = run_checked(titanc, {"-v", "--target", "browser", "--incremental", "--source-first", "-t", src, "-o", brw_out, "bundle.first", "bundle.second"}, abi3_browser_env())
+  test.assert(strings.find(r_tr_b.stdout .. r_tr_b.stderr, "compiled bundle.second") ~= nil)
+  test.assert(strings.sub(fs.read_file(brw_second_o), 1, 4) == "\0asm", "transplanted native .o not replaced with Wasm")
+
+  fs.write_file(nat_second_o, fs.read_file(brw_second_o))
+  const r_tr_n = run_checked(titanc, {"-v", "--incremental", "--source-first", "-t", src, "-o", nat_out, "bundle.first", "bundle.second"}, abi3_native_env())
+  test.assert(strings.find(r_tr_n.stdout .. r_tr_n.stderr, "compiled bundle.second") ~= nil)
+  test.assert(strings.sub(fs.read_file(nat_second_o), 1, 4) == "\127ELF", "transplanted Wasm .o not replaced with ELF")
+
+  -- L749: missing --output and mixed-target roots refused in both directions (incl. source-adjacent .titan-target).
+  const r_miss_out = proc.spawn_capture(titanc, {"-q", "--target", "browser", "-c", "-t", src, "bundle.first"}, abi3_browser_env())
+  test.assert(r_miss_out.code ~= 0 and strings.find(r_miss_out.stdout .. r_miss_out.stderr, "browser builds require --output") ~= nil)
+
+  const r_b_in_n = proc.spawn_capture(titanc, {"-q", "--target", "browser", "-c", "-t", src, "-o", nat_out, "bundle.first"}, abi3_browser_env())
+  test.assert(r_b_in_n.code ~= 0 and strings.find(r_b_in_n.stdout .. r_b_in_n.stderr, "nonempty browser output directory has no target marker") ~= nil,
+              r_b_in_n.stdout .. r_b_in_n.stderr)
+
+  const r_n_in_b = proc.spawn_capture(titanc, {"-q", "-c", "-t", src, "-o", brw_out, "bundle.first"}, abi3_native_env())
+  test.assert(r_n_in_b.code ~= 0 and strings.find(r_n_in_b.stdout .. r_n_in_b.stderr, "output directory belongs to a different target") ~= nil,
+              r_n_in_b.stdout .. r_n_in_b.stderr)
+
+  fs.write_file(path.join(src, ".titan-target"), "browser\n")
+  const r_adj = proc.spawn_capture(titanc, {"-q", "-c", "-t", src, "-o", src, "bundle.first"}, abi3_native_env())
+  test.assert(r_adj.code ~= 0 and strings.find(r_adj.stdout .. r_adj.stderr, "output directory belongs to a different target") ~= nil,
+              r_adj.stdout .. r_adj.stderr)
+  fs.unlink(path.join(src, ".titan-target"))
+
+  -- L769: switch native -> browser -> native through resolver.resolve without sharing source or warm native provider state.
+  const lpack = ok(targets.load(fs.read_file(path.join(lsdk, "target.tpk")), lsdk))
+  const bpack = ok(targets.load(fs.read_file(path.join(bsdk, "target.tpk")), bsdk))
+  const warm_src = path.join(dir, "warm-src")
+  const warm_out = path.join(dir, "warm-out")
+  proc.mkdir_p(path.join(warm_src, "warm"))
+  proc.mkdir_p(warm_out)
+  fs.write_file(path.join(warm_src, "warm", "provider.titan"), "function answer(): integer return 42 end\n")
+  run_checked(titanc, {"-q", "-t", warm_src, "-o", warm_out, "warm.provider"}, abi3_native_env())
+  const warm_a = fs.read_file(path.join(warm_out, "warm", "provider.a"))
+  const mem = resolver.memory({
+    ["bin/warm/provider.a"] = warm_a,
+    ["src/sequence.native.titan"] = 'local p = import "warm.provider"\nrecord Item native_value: integer end\nfunction k(): integer return p.answer() end\n',
+    ["src/sequence.browser.titan"] = 'local p = import "warm.provider"\nrecord Item browser_value: string end\nfunction k(): string return p.browser_only() end\n',
+    ["src/warm/provider.titan"] = "function answer(): integer return 42 end\n",
+    ["src/warm/provider.browser.titan"] = "function browser_only(): string return 'browser' end\n",
+  })
+  const nprovs = resolver.Providers(mem, {"bin"}, lpack.spec, true, metadata.reader())
+  const bprovs = resolver.Providers(mem, {"src"}, bpack.spec, false, metadata.reader())
+
+  const nat1 = ok(resolver.resolve(mem, {"src"}, lpack.spec, analysis.Request({"sequence"}, {}), nil, running, nprovs))
+  const brw1 = ok(resolver.resolve(mem, {"src"}, bpack.spec, analysis.Request({"sequence"}, {}), nil, running, bprovs))
+  const nat2 = ok(resolver.resolve(mem, {"src"}, lpack.spec, analysis.Request({"sequence"}, {}), nil, running, nprovs))
+
+  const find_src = function(g: resolver.Graph, name: string): string
+    for i = 1, #g.ordered do
+      if g.ordered[i].unit.name == name then
+        return g.ordered[i].unit.files[1].display_path
+      end
+    end
+    return ""
+  end
+  const find_prov = function(g: resolver.Graph, name: string): boolean
+    for i = 1, #g.bindings do
+      if g.bindings[i].name == name then return g.bindings[i].provider ~= nil end
+    end
+    return false
+  end
+  test.assert(strings.find(find_src(nat1, "sequence"), "sequence.native.titan") ~= nil)
+  test.assert(strings.find(find_src(brw1, "sequence"), "sequence.browser.titan") ~= nil)
+  test.assert(strings.find(find_src(nat2, "sequence"), "sequence.native.titan") ~= nil)
+  test.assert(find_prov(nat1, "warm.provider"), "native must select compiled warm.a")
+  test.assert(not find_prov(brw1, "warm.provider") and strings.find(find_src(brw1, "warm.provider"), "provider.browser.titan") ~= nil,
+              "browser must ignore native warm.a and select provider.browser.titan")
+  test.assert(find_prov(nat2, "warm.provider"), "returning to native must still select compiled warm.a")
+end
