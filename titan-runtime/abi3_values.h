@@ -9,6 +9,19 @@
  * A pointer from titan_value_slot is valid only until the next moving call. */
 TITAN_RUNTIME_FUNC ptrdiff_t titan_values_open(lua_State *L, int count);
 TITAN_RUNTIME_FUNC void titan_values_close(lua_State *L, ptrdiff_t base);
+TITAN_RUNTIME_FUNC void titan_cell_new(lua_State *L, ptrdiff_t root, const TValue *initial);
+TITAN_RUNTIME_FUNC Udata *titan_checked_cell(lua_State *L, const TValue *value);
+TITAN_RUNTIME_FUNC void titan_capture_pointer(TValue *out, void *pointer);
+TITAN_RUNTIME_FUNC void *titan_read_pointer(lua_State *L, const TValue *value);
+TITAN_RUNTIME_FUNC double titan_capture_long_double(lua_State *L, const void *input);
+TITAN_RUNTIME_FUNC void titan_capture_unsigned(lua_State *L, lua_Unsigned value);
+TITAN_RUNTIME_FUNC void titan_lambda_new(lua_State *L, Udata *module, lua_CFunction lua,
+    const TitanStringConst *key, void *native, lua_CFunction strict, int count, const TValue *captures, ptrdiff_t root);
+TITAN_RUNTIME_FUNC void titan_lambda_project(lua_State *L, CClosure *fn, void *native,
+    int count, const unsigned char *cells);
+TITAN_RUNTIME_FUNC void titan_lambda_restore(lua_State *L, Udata *module, int first,
+    lua_CFunction lua, const TitanStringConst *key, void *native, lua_CFunction strict, int count,
+    const unsigned char *cells);
 TITAN_RUNTIME_FUNC void titan_recovery_keys(lua_State *L, ptrdiff_t first);
 TITAN_RUNTIME_FUNC void titan_recovery_raise(lua_State *L, const TValue *error, TString *trace);
 TITAN_RUNTIME_FUNC void titan_recovery_report(lua_State *L, int status);

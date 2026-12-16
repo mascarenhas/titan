@@ -384,6 +384,42 @@ function WitnessHolder:make(): function(value): integer return typed_value end
 function field_relay(b: WitnessBox<|function(value): integer|>): FunctionView return b end
 function method_relay(h: WitnessHolder): FunctionMaker return h end
 
+function siblings(seed:integer, stride:integer): (function():integer, function():integer)
+  local current = seed
+  const step = function():integer current = current + stride return current end
+  return step, function():integer return current end
+end
+
+function counter(seed:integer):function(integer):integer
+  return function(n:integer):integer seed=seed+n return seed end
+end
+
+function nested_lambda(seed:integer):function(integer):function():integer
+  const make = function(n:integer):function():integer return function():integer return seed+n end end
+  seed=7
+  return make
+end
+
+function by_iteration():{function():integer}
+  local callbacks:{function():integer}={}
+  for i=1,3 do callbacks[i]=function() return i end end
+  return callbacks
+end
+
+function generic_capture<|T|>(item:T):function():T
+  return function() return item end
+end
+
+function inline_cleanup(seed:integer):integer
+  defer seed=seed+20
+  local x=(function(n:integer):string defer seed=seed+n return "ok" end)(3)
+  return seed+#x
+end
+
+function text_state(text:string):function(string):string
+  return function(more:string):string text=text..more return text end
+end
+
 function read_borrow(text: string, gc: function()): integer
   local p: foreign const *unsigned char = text
   text = "changed"

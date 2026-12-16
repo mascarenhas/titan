@@ -2,10 +2,111 @@
  * selection, conversions and the order of effects are chosen by the emitter. */
 #include "abi3_values.h"
 #include "lapi.h"
+#include "lfunc.h"
 #include "lauxlib.h"
 #include "lvm.h"
 #include <float.h>
 #include <math.h>
+
+/* Mutable cells carry their current value in a traced slot. They are shared
+ * by live siblings but never cross a transfer boundary as an object. */
+static const char cell_cookie;
+
+static Udata *cell_at(lua_State *L, ptrdiff_t root, const TValue *initial) {
+    Udata *cell = luaS_newudata(L, sizeof(void *), 1);
+    setuvalue(L, s2v(restorestack(L, root)), cell);
+    *(const void **)getudatamem(cell) = &cell_cookie;
+    if (initial) setobj2n(L, &cell->uv[0].uv, initial);
+    return cell;
+}
+
+void titan_cell_new(lua_State *L, ptrdiff_t root, const TValue *initial) {
+    cell_at(L, root, initial);
+    luaC_checkGC(L);
+}
+
+Udata *titan_checked_cell(lua_State *L, const TValue *value) {
+    Udata *cell = ttisfulluserdata(value) ? uvalue(value) : NULL;
+    if (!cell || cell->nuvalue != 1 || cell->len != sizeof(void *) ||
+        *(const void **)getudatamem(cell) != &cell_cookie) luaL_error(L, "invalid Titan capture cell");
+    return cell;
+}
+
+void titan_capture_pointer(TValue *out, void *pointer) { setpvalue(out, pointer); }
+void *titan_read_pointer(lua_State *L, const TValue *value) {
+    if (!ttislightuserdata(value)) luaL_error(L, "invalid C pointer capture");
+    return pvalue(value);
+}
+
+double titan_capture_long_double(lua_State *L, const void *input) {
+    long double value;
+    memcpy(&value, input, sizeof(value));
+    if (value < -DBL_MAX || value > DBL_MAX)
+        luaL_error(L, "type error, C scalar is outside its Titan carrier range");
+    return (double)value;
+}
+
+void titan_capture_unsigned(lua_State *L, lua_Unsigned value) {
+    if (value > LUA_MAXINTEGER) luaL_error(L, "type error, C scalar is outside its Titan carrier range");
+}
+
+static CClosure *lambda_header(lua_State *L, Udata *module, lua_CFunction lua,
+        const TitanStringConst *key, void *native, lua_CFunction strict, int count) {
+    if (count < 0 || count > MAXUPVAL - 5) luaL_error(L, "invalid Titan capture count");
+    CClosure *fn = luaF_newCclosure(L, 5 + count);
+    fn->f = lua;
+    setuvalue(L, &fn->upvalue[0], module);
+    setpvalue(&fn->upvalue[1], (void *)key);
+    setpvalue(&fn->upvalue[2], native);
+    setpvalue(&fn->upvalue[3], TITAN_BRAND);
+    setfvalue(&fn->upvalue[4 + count], strict);
+    return fn;
+}
+
+void titan_lambda_new(lua_State *L, Udata *module, lua_CFunction lua, const TitanStringConst *key,
+                       void *native, lua_CFunction strict, int count, const TValue *captures, ptrdiff_t root) {
+    CClosure *fn = lambda_header(L, module, lua, key, native, strict, count);
+    for (int i = 0; i < count; ++i) setobj2n(L, &fn->upvalue[4 + i], &captures[i]);
+    setclCvalue(L, s2v(restorestack(L, root)), fn);
+    luaC_checkGC(L);
+}
+
+void titan_lambda_project(lua_State *L, CClosure *fn, void *native, int count, const unsigned char *cells) {
+    const TitanTransferEntry *entry = titan_transfer_entry(L, fn);
+    if (!entry->coercive || entry->native != native || entry->capture_count != (unsigned)count)
+        luaL_error(L, "wrong Titan closure projection");
+    luaL_checkstack(L, count, "projecting captures");
+    for (int i = 0; i < count; ++i) {
+        const TValue *slot = &fn->upvalue[4 + i];
+        if (cells[i]) slot = &titan_checked_cell(L, slot)->uv[0].uv;
+        lua_pushtvalue(L, *slot);
+    }
+}
+
+void titan_lambda_restore(lua_State *L, Udata *module, int first, lua_CFunction lua,
+        const TitanStringConst *key, void *native, lua_CFunction strict, int count, const unsigned char *cells) {
+    first = lua_absindex(L, first);
+    if (count < 1 || count > MAXUPVAL - 5 || first < 1 || first > lua_gettop(L) - count + 1)
+        luaL_error(L, "invalid Titan closure captures");
+    luaL_checkstack(L, count + 1, "restoring captures");
+    ptrdiff_t base = savestack(L, L->top.p);
+    for (int i = 0; i < count; ++i) {
+        TValue item = lua_totvalue(L, first + i);
+        if (cells[i]) {
+            ptrdiff_t root = savestack(L, L->top.p);
+            setnilvalue(s2v(L->top.p));
+            L->top.p++;
+            cell_at(L, root, &item);
+        } else lua_pushtvalue(L, item);
+    }
+    CClosure *fn = lambda_header(L, module, lua, key, native, strict, count);
+    StkId start = restorestack(L, base);
+    for (int i = 0; i < count; ++i) setobj2n(L, &fn->upvalue[4 + i], s2v(start + i));
+    setclCvalue(L, s2v(start), fn);
+    L->top.p = start + 1;
+    (void)titan_checked_callable(L, s2v(start), key);
+    luaC_checkGC(L);
+}
 
 void titan_bind_raw_checked(lua_State *L, Udata *owner, const char *name,
     const char *key_name, const TitanStringConst *expected, void **cell) {

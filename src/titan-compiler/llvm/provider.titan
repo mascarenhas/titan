@@ -8,6 +8,7 @@ local record Entry
   const strict: Function
   const key: integer
   const bound: boolean?
+  const captures: (const {tir.Capture})?
 end
 
 local record Symbol
@@ -31,12 +32,19 @@ local function body_name(symbol: types.Callable): string
 end
 
 local function Image:entry(ir: tir.Func, prefix: string, name: string): Entry
-  const stem = prefix .. "\226\132\179_" .. name
-  const native = self:native(body_name(ir.symbol), ir.signature, nil, #ir.regions > 0)
+  local stem = prefix .. "\226\132\179_" .. name
+  local native: Function
+  local captures: (const {tir.Capture})?
+  case ir.role
+  when lambda(ordinal, environment) then
+    captures = environment
+    stem = prefix .. "lambda_" .. ordinal
+    native = self:native(stem .. "_titan", ir.signature, internal, #ir.regions > 0)
+  else native = self:native(body_name(ir.symbol), ir.signature, nil, #ir.regions > 0) end
   const lua = self:declare(stem .. "_titanentry_lua", internal, i32, {ptr}, uwtable | noinline | nomerge)
   const strict = self:declare(stem .. "_titanentry_strict", internal, i32, {ptr}, uwtable | noinline | nomerge)
   const key = self:global(self:counted(abi.callable_key(ir.symbol)), stem .. "_key", self.pointer_bytes)
-  return Entry(ir.symbol, ir.entry.span, native, lua, strict, key)
+  return Entry(ir.symbol, ir.entry.span, native, lua, strict, key, false, captures)
 end
 
 local function Image:publish_bytes(fn: Function, bytes: integer, size: integer)
@@ -223,8 +231,10 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
     when initializer() then self.initializer = self:native(prefix .. "initialize", fn.signature, internal, #fn.regions > 0)
     else
       const member = qualified(fn.symbol)
-      entries[member] = self:entry(fn, prefix, member)
-      traced[#traced + 1] = entries[member]
+      const entry = self:entry(fn, prefix, member)
+      entries[member] = entry
+      if entry.captures then self.lambdas[fn.symbol] = entry end
+      traced[#traced + 1] = entry
     end
   end
   const rows = metadata.inventory(ir.declared)
@@ -244,7 +254,7 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   for i = 1, #traced do
     const entry = traced[i]
     const member = entry.symbol:qualified_name()
-    if self.closures[member] == nil then
+    if not entry.captures and self.closures[member] == nil then
       self.closures[member] = #closures
       closures[#closures + 1] = entry
     end

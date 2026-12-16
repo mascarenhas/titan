@@ -198,6 +198,10 @@ export async function checkEmission(native, image, worker, buildPack) {
       assert.match(ir, /call .*@titan_interface_witness\(/);
       assert.match(ir, /call .*@titan_transfer_restore_bound\(/);
       assert.match(ir, /call .*@titan_transfer_restore_adapter\(/);
+      assert.match(ir, /call .*@titan_lambda_project\(/);
+      assert.match(ir, /call .*@titan_lambda_restore\(/);
+      assert.match(ir, /!DISubprogram\(name: "<immediate>"/);
+      assert.match(ir, /!DILocation\([^\n]+inlinedAt:/);
       assert.match(ir, /!DISubprogram\(name: "fixture\.ordered", linkageName: "[^"]+_titan__protected_2"/);
       assert.match(ir, /define internal .*@".*ordered_titan__protected_1".*\(ptr/);
       assert.match(ir, /"disable-tail-calls"="true"/);

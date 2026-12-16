@@ -1,0 +1,85 @@
+-- A live mutable capture is always the same cell. Only the transfer callbacks
+-- project its current element and allocate a fresh destination-state cell.
+local function Image:box_capture(state: integer, out: integer, ty: types.Type, value: integer)
+  case ty
+  when foreign(ct) then
+    case cmodel.normalized(ct)
+    when pointer() then self:external("titan_capture_pointer", void, {ptr,ptr}, {out,value}); return
+    when c_bool() then self:box(state, out, types.Type.boolean(), value); return
+    when floating(kind) then
+      case kind
+      when f32() then value = self:unary(43, value)
+      when f64() then
+      when long_double() then
+        value = self:external("titan_capture_long_double", f64, {ptr,ptr}, {state,value})
+      end
+      self:box(state, out, types.Type.float(), value)
+      return
+    end
+    const slot = self:c_object(ct)
+    if slot.size < 8 then value = self:cast(slot.signed and sext or zext, value, i64)
+    elseif not slot.signed then
+      self:external("titan_capture_unsigned", void, {ptr,i64}, {state,value})
+    end
+    self:box(state, out, types.Type.integer(), value)
+  else self:box(state, out, ty, value) end
+end
+
+local function Image:capture_box(state: integer, ty: types.Type, value: integer): integer
+  const snapshot = self:snapshot()
+  self:box_capture(state, snapshot, ty, value)
+  return snapshot
+end
+
+local function Flow:captured_slot(ordinal: integer): integer
+  const closure = self.values[self.frame.ir.entry:body().parameters[3]]
+  return self.image:offset(closure, self.image:upvalue(3 + ordinal))
+end
+
+local function Flow:cell_item(home: tir.Home): integer
+  const cell = self.image:pointer(self:slot(self.slots[home]), self.image:field("TValue", "value_"))
+  return self.image:offset(cell, self.image:uv(0))
+end
+
+local function Flow:capture_value(address: integer, ty: types.Type, span: source.Span): integer
+  const image, module = self.image, self.values[self.owner]
+  case ty
+  when foreign(ct) then
+    case cmodel.normalized(ct)
+    when pointer() then return image:external("titan_read_pointer", ptr, {ptr,ptr}, {self.state,address})
+    when c_bool() then return image:checked(self.fn, self.state, module, types.Type.boolean(), address, span, self.body_scope)
+    when floating() then
+      const value = image:checked(self.fn, self.state, module, types.Type.float(), address, span, self.body_scope)
+      return self:numeric():to_c(types.Type.float(), value, ct, span)
+    end
+    const number = image:checked(self.fn, self.state, module, types.Type.integer(), address, span, self.body_scope)
+    return self:numeric():to_c(types.Type.integer(), number, ct, span)
+  end
+  case abi.parameter(ty) when boxed() then address = image:copy(self.state, address) end
+  return image:checked(self.fn, self.state, module, ty, address, span, self.body_scope)
+end
+
+local function Flow:capture(ordinal: integer, ty: types.Type, span: source.Span): integer
+  return self:capture_value(self:captured_slot(ordinal), ty, span)
+end
+
+local function Flow:closure(symbol: types.Callable, captures: const {tir.CaptureSource}): integer
+  const image = self.image
+  const entry = image.lambdas[symbol]
+  local captures_ptr = image:none()
+  if #captures > 0 then
+    const tag = image.spec.runtime_layout:structure("TValue")
+    captures_ptr = image:storage(tag.size * #captures, tag.alignment)
+    for i = 1, #captures do
+      const dest = image:offset(captures_ptr, (i - 1) * tag.size)
+      case captures[i]
+      when copy(input) then image:box_capture(self.state, dest, input.ty, self.values[input])
+      when cell(home) then
+        image:external("titan_value_copy", void, {ptr,ptr,ptr}, {self.state,dest,self:slot(self.slots[home])})
+      end
+    end
+  end
+  image:helper(abi.Helper.lambda_new(), {self.state, self.values[self.owner], image:address(entry.lua), entry.key,
+               image:address(entry.native), image:address(entry.strict), image:int(#captures), captures_ptr, self.base})
+  return image:copy(self.state, self:slot(0))
+end

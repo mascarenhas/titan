@@ -305,17 +305,17 @@ static const char *debug(Job *j, Reader *r, unsigned op) {
         Metadata *file = metadata(j, word(r), FILE_NODE);
         Bytes display = bytes(r);
         unsigned line = word(r);
-        REQUIRE(end(r) && fn && fn->linkage != TLB_IMPORT && file && display.size && text(display) && line,
-                "invalid debug subprogram");
-        REQUIRE(!LLVMGetSubprogram(fn->ref), "duplicate function subprogram");
-        size_t len;
-        const char *name = LLVMGetValueName2(fn->ref, &len);
+        REQUIRE(end(r) && (!owner || (fn && fn->linkage != TLB_IMPORT)) &&
+                file && display.size && text(display) && line, "invalid debug subprogram");
+        REQUIRE(!fn || !LLVMGetSubprogram(fn->ref), "duplicate function subprogram");
+        size_t len = 0;
+        const char *name = fn ? LLVMGetValueName2(fn->ref, &len) : "";
         LLVMMetadataRef ty = LLVMDIBuilderCreateSubroutineType(j->di, file->ref, NULL, 0, LLVMDIFlagZero);
         out->kind = SCOPE;
         out->owner = owner;
         out->ref = LLVMDIBuilderCreateFunction(j->di, file->ref, display.data, display.size,
-            name, len, file->ref, line, ty, fn->linkage == TLB_LOCAL, 1, line, LLVMDIFlagZero, j->optimized);
-        LLVMSetSubprogram(fn->ref, out->ref);
+            name, len, file->ref, line, ty, !fn || fn->linkage == TLB_LOCAL, 1, line, LLVMDIFlagZero, j->optimized);
+        if (fn) LLVMSetSubprogram(fn->ref, out->ref);
     } else {
         Metadata *parent = metadata(j, word(r), SCOPE);
         uint32_t second = word(r), line = word(r), column = word(r);

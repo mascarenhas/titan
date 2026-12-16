@@ -126,12 +126,21 @@ local function Image:transfer_row(entry: Entry, resolver: Function, symbols: {Sy
   const native, strict, lua = self:address(entry.native), self:address(entry.strict), self:address(entry.lua)
   const project = self:declare(stem .. "_project", internal, void, {ptr, ptr}, uwtable)
   const restore = self:declare(stem .. "_restore", internal, void, {ptr, ptr, i32}, uwtable)
+  local count, cells = flag(entry.bound or false), self:none()
+  if entry.captures and #entry.captures > 0 then
+    count = #entry.captures
+    const mask = strings.writer()
+    defer mask:close()
+    for i = 1, count do mask:write(strings.char(flag(entry.captures[i].boxed))) end
+    cells = self:global(self:bytes(mask:drain()), stem .. "_cells", 1)
+  end
   self:start(project)
   const state, fn = self:parameter(project, 0), self:parameter(project, 1)
   local slot = 0
   if entry.bound then
     slot = self:method_slot(entry.symbol.owner)
     self:helper(abi.Helper.project_bound(), {state, fn, lua, entry.key, native, strict, self:int(slot), self:address(resolver)})
+  elseif count > 0 then self:helper(abi.Helper.lambda_project(), {state, fn, native, self:int(count), cells})
   else self:helper(abi.Helper.project_empty(), {state, fn, lua}) end
   self:ret()
   self:start(restore)
@@ -140,9 +149,12 @@ local function Image:transfer_row(entry: Entry, resolver: Function, symbols: {Sy
     self:helper(abi.Helper.restore_bound(), {dest, module, self:parameter(restore, 2), lua, entry.key,
                                            native, strict, self:int(slot), self:address(resolver)})
     symbols[#symbols + 1] = Symbol(bound_restore_name(entry.symbol), self:address(restore))
+  elseif count > 0 then
+    self:helper(abi.Helper.lambda_restore(), {dest, module, self:parameter(restore, 2), lua, entry.key,
+                                            native, strict, self:int(count), cells})
   else self:helper(abi.Helper.restore_empty(), {dest, module, lua, entry.key, native, strict}) end
   self:ret()
-  return self:structure({native, strict, self:int(flag(entry.bound or false)), self:address(project),
+  return self:structure({native, strict, self:int(count), self:address(project),
                          self:address(restore), lua, entry.key})
 end
 

@@ -49,7 +49,7 @@ enum titan_llvm_op {
     TLB_RET,          /* optional result */
     TLB_UNREACHABLE,
     TLB_FILE,         /* metadata, filename, directory; first file starts the compile unit */
-    TLB_SUBPROGRAM,   /* metadata, function, file, display name, line */
+    TLB_SUBPROGRAM,   /* metadata, function (0 = inline only), file, display name, line */
     TLB_LEXICAL,      /* metadata, parent scope, file, line, column */
     TLB_LOCATION,     /* metadata, scope, optional inlined-at, line, column */
     TLB_DEBUG,        /* optional location */

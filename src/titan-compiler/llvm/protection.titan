@@ -100,6 +100,7 @@ local function activation(image: Image, ir: tir.Func, fn: Function): Activation
     const home = ir.homes[i]
     case home.kind
     when root_slot() then slots[home], depth = depth, depth + 1
+    when cell() then slots[home], depth = depth, depth + 1
     when stable_local() then
       local size, alignment = 8, 8
       case home.ty

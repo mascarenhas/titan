@@ -29,11 +29,40 @@ local function Image:lexical(scope: integer, span: source.Span): integer
   return id
 end
 
-local function Image:location(scope: integer, span: source.Span)
+local function Image:position_id(scope: integer, span: source.Span, origin: integer): integer
   const line, column = span:line_column()
   const id = self:node()
-  self:command(29, strings.pack("<I4I4I4I4I4", id, scope, 0, line, column & 0xffff))
-  self:command(30, strings.pack("<I4", id))
+  self:command(29, strings.pack("<I4I4I4I4I4", id, scope, origin, line, column & 0xffff))
+  return id
+end
+
+local function Image:location(scope: integer, span: source.Span)
+  self:command(30, strings.pack("<I4", self:position_id(scope, span, self.inline_origin)))
+end
+
+local record Inlining
+  const scope: integer
+  const origin: integer
+end
+
+-- An immediately called literal has no runtime entry or transfer ordinal.
+-- Its debug-only subprogram instead points at the enclosing call site.
+local function Image:inlining(cache: {tir.InlineFrame: Inlining}, frame: tir.InlineFrame,
+                              root: integer): Inlining
+  const known? = cache[frame]
+  if known then return known end
+  local caller, outer = root, 0
+  if frame.parent then
+    const parent = self:inlining(cache, frame.parent, root)
+    caller, outer = parent.scope, parent.origin
+  end
+  const origin = self:position_id(caller, frame.call_site, outer)
+  const scope, file = self:node(), self:file(frame.declaration.file)
+  const line = frame.declaration:line_column()
+  self:command(27, strings.pack("<I4I4I4s4I4", scope, 0, file, "<immediate>", line))
+  const result = Inlining(scope, origin)
+  cache[frame] = result
+  return result
 end
 
 local record Incoming
@@ -49,7 +78,7 @@ local record Flow
   const incoming: {tir.Def: {Incoming}}
   const order: {tir.Block}
   const owner: tir.Def?
-  const body_scope: integer
+  body_scope: integer
   const slots: {tir.Home: integer}
   state: integer
   base: integer
@@ -114,6 +143,8 @@ local function Flow:declare(entry: tir.Block, cancel: diagnostic.Cancel): boolea
           when map_get() then self.reserve = true
           when alloc_map() then self.reserve = true
           when alloc_array() then self.reserve = true
+          when closure() then self.reserve = true
+          when cell_new() then self.reserve = true
           when allocate_c() then self.reserve = true
           when c_bytes() then self.reserve = true
           when array_set() then self.reserve = true
@@ -184,6 +215,24 @@ local function Flow:operation(inst: tir.Inst): integer
     const owner, address = image:global_slot(values[self.owner], module, name)
     image:write_global(self.state, owner, address, input.ty, values[input])
     return 0
+  when closure(symbol, captures) then return self:closure(symbol, captures)
+  when capture(ordinal) then return self:capture(ordinal, inst.outputs[1].ty, inst.span)
+  when cell_new(home, initial) then
+    local value = image:none()
+    if initial then value = image:capture_box(self.state, initial.ty, values[initial]) end
+    return image:helper(abi.Helper.cell_new(), {self.state, self:offset(self.slots[home]), value})
+  when cell_capture(home, ordinal) then
+    const item = self:captured_slot(ordinal)
+    image:external("titan_checked_cell", ptr, {ptr,ptr}, {self.state,item})
+    return image:external("titan_value_copy", void, {ptr,ptr,ptr}, {self.state,self:slot(self.slots[home]),item})
+  when cell_get(home) then
+    return self:capture_value(self:cell_item(home), home.ty, inst.span)
+  when cell_set(home, input) then
+    const cell = self:slot(self.slots[home])
+    const object = image:pointer(cell, image:field("TValue","value_"))
+    const destination = image:offset(object, image:uv(0))
+    image:box_capture(self.state, destination, input.ty, values[input])
+    return image:external("titan_value_barrier", void, {ptr,ptr,ptr}, {self.state,object,destination})
   when bound_method(receiver, method) then
     const result = image:snapshot()
     local module = values[self.owner]
@@ -369,10 +418,17 @@ local function Flow:emit(entry: tir.Block, cancel: diagnostic.Cancel): boolean
   const image = self.image
   image.active = self.fn
   if not self:declare(entry, cancel) then return false end
+  const root = self.body_scope
+  const cache: {tir.InlineFrame: Inlining} = {}
   for i = 1, #self.order do
     if cancel:cancelled() then return false end
     const block = self.order[i]
     const body = block:body()
+    self.body_scope, image.inline_origin = root, 0
+    if body.inline_frame then
+      const inline = image:inlining(cache, body.inline_frame, root)
+      self.body_scope, image.inline_origin = inline.scope, inline.origin
+    end
     const block_scope = image:lexical(self.body_scope, block.span)
     image:position(self.blocks[block])
     image:location(block_scope, block.span)
@@ -389,6 +445,7 @@ local function Flow:emit(entry: tir.Block, cancel: diagnostic.Cancel): boolean
       self:exit(block, body.terminator)
     end
   end
+  image.inline_origin = 0
   for i = 2, #self.order do self:attach(self.order[i]) end
   return true
 end

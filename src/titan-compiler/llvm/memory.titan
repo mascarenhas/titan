@@ -128,17 +128,20 @@ local function Flow:allocate_c(payload: cmodel.CType, count: tir.Def?, storage: 
   return address
 end
 
+local function Flow:index_bound(owner: tir.Def, bounds: types.IndexBounds): integer
+  case bounds
+  when fixed(n) then return self.image:integer(n)
+  when owned() then return self.image:external("titan_owned_count", i64, {ptr}, {self.values[owner]})
+  when unchecked() then return self.image:integer(-1)
+  end
+end
+
 local function Flow:c_index(owner: tir.Def, key: tir.Def, element: cmodel.CType,
                             bounds: types.IndexBounds?, span: source.Span): integer
   const image, base = self.image, self:borrow(owner)
   const index = self:integer_operand(key, bounds ~= nil)
   if bounds then
-    local length: integer
-    case bounds
-    when fixed(n) then length = image:integer(n)
-    when owned() then length = image:external("titan_owned_count", i64, {ptr}, {self.values[owner]})
-    when unchecked() then length = image:integer(-1)
-    end
+    const length = self:index_bound(owner, bounds)
     const line, column = span:line_column()
     image:helper(abi.Helper.c_index_check(), {self.state,base,index,length,
         image:c_string(span.file.display_path),image:int(line),image:int(column)})

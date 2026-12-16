@@ -81,6 +81,12 @@ static int consume(lua_State *L) {
         "local f = require('fixture')\n"
         "assert(f.initial==13 and f.state()==15 and f.current==15 and f.message=='fresh')\n"
         "local function full() collectgarbage('collect') end\n"
+        "local step,peek=f.siblings(5,4);assert(peek()==5 and step()==9);full();assert(step()==13 and peek()==13)\n"
+        "assert(f.nested_lambda(99)(14)()==21 and f.inline_cleanup(10)==15)\n"
+        "local funcs=f.by_iteration();full();assert(funcs[3]()==3 and funcs[1]()==1 and funcs[2]()==2)\n"
+        "local keep=f.generic_capture('hi'); full(); assert(keep()=='hi')\n"
+        "local text=f.text_state('s'); for i=1,32 do assert(#text('a')==i+1); full() end\n"
+        "local bad=f.counter(7); debug.setupvalue(bad,5,f.Offset(1)); assert(not pcall(bad,1))\n"
         "assert(f.read_borrow(string.rep('B',16000),full)==66 and f.hidden_view(5,full)==38)\n"
         "assert(f.terminated('stop\\0here')=='stop')\n"
         "local bytes=f.owned_buffer(3); full(); assert(f.byte_count(bytes)==3 and f.contents(bytes)=='A\\0B')\n"
@@ -305,15 +311,28 @@ int check(void) {
     int status = consume(a);
     if (!status) status = consume(b);
     if (!status) CHECK(fixture_init(a) != fixture_init(b));
-    const TitanTransferEntry *bound = NULL, *adapted = NULL;
+    const TitanTransferEntry *bound = NULL, *adapted = NULL, *counter = NULL;
     if (!status) {
         bound = project(a, "return require('fixture').exported(3)", 0);
         adapted = project(a, "return require('fixture').as_int()", 1);
         CHECK(bound && adapted && bound != adapted);
+        lua_settop(a, 0);
+        CHECK(luaL_dostring(a, "local c=require('fixture').counter(13); assert(c(2)==15); return c") == LUA_OK);
+        TValue value = lua_totvalue(a, -1);
+        CHECK(ttisCclosure(&value));
+        CClosure *fn = clCvalue(&value);
+        counter = titan_transfer_entry(a, fn);
+        CHECK(counter->capture_count == 1);
+        counter->project(a, fn);
+        CHECK(lua_gettop(a) == 2 && lua_isinteger(a, -1) && lua_tointeger(a, -1) == 15);
     }
     lua_close(a);
     if (!status) status = restore(b, bound, "return require('fixture').Offset(70)", 76);
     if (!status) status = restore(b, adapted, "return require('fixture').identity", 5);
+    if (!status) {
+        status = restore(b, counter, "return 15", 20);
+        if (!status) status = restore(b, counter, "return 15", 20);
+    }
     lua_close(b);
     if (!status) check_protection();
     return status;
