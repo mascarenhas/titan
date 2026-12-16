@@ -130,7 +130,7 @@ local function files(root, relative, result)
             end
         end
     end
-    table.sort(result)
+    if relative == "" then table.sort(result) end
     return result
 end
 
@@ -246,9 +246,42 @@ local function retire_windows_exe_helper(destination)
     end
 end
 
+-- ABI 3 keeps one transaction receipt per pack. Only these namespaces can
+-- occur in a receipt; a path supplied by a module rock is never authority.
+local native_pack = "lib/titan/0.7"
+local browser_pack = "lib/titan-browser/0.7"
+local function sdk_pack(relative)
+    local native = relative:match("^lib/titan/0%.7/(.+)$")
+    local browser = relative:match("^lib/titan%-browser/0%.7/(.+)$")
+    local path = native or browser
+    if path then
+        local head = path:match("^[^/]+")
+        if head == "include" or head == "lib" or head == "sysroot" or
+           head == "target.tpk" or head == "sdk-files" or head == "build-profile" or
+           head == "titan.a" or head == "titan-compiler.a" or head == "libtitan.a" then
+            return native and native_pack or browser_pack
+        end
+        if native and (head:match("^titan%.") or head:match("^titan%-compiler%.")) then
+            return native_pack
+        end
+        if browser and (head:match("%.mjs$") or head:match("%.wasm$") or
+            head:match("%.wasm%.map$") or head:match("%.wasm%.trace%.gz$") or
+            head == "titan-browser-run" or head == "absent-modules" or head == "libtitan-lpeglabel.a") then
+            return browser_pack
+        end
+        if native == "_titan_browser/windows_job.dll" then return browser_pack end
+    end
+    local tool = relative:gsub("%.exe$", "")
+    if tool == "bin/titanc" or tool == "bin/titanc-driver" or
+       tool == "libexec/titan/0.7/llvm-worker" or tool == "libexec/titan/0.7/query" then
+        return native_pack
+    end
+    if relative == "bin/titan-browser-job.exe" then return browser_pack end
+end
+
 local function titan_owned(relative)
     local library = relative:match("^lib/titan/%d+[.]%d+/(.+)$")
-    return library == "libtitan.a" or library == "titan.a" or
+    return sdk_pack(relative) or library == "libtitan.a" or library == "titan.a" or
         library == "titan.so" or library == "titan.dll" or
         (library and library:match("^titan[.]so[.]dSYM/")) or
         relative == "include/titan.h" or relative == "include/minicoro.h" or
@@ -319,6 +352,8 @@ local function publish_sdk_digests(destination, inventory, common_prefix)
     return relative
 end
 
+local publish_packs, read_pack, remove_packs
+
 function installer.publish(package_dir, destination, lua_prefix, program)
     assert(package_dir and destination and lua_prefix and program,
         "publish requires package directory, tree, Lua prefix and LuaRocks program")
@@ -329,7 +364,17 @@ function installer.publish(package_dir, destination, lua_prefix, program)
     assert(not windows or common_prefix,
         "the Windows Titan rock requires the Lua SDK prefix as its installation tree")
     local payload = package_dir .. "/titan-sdk"
+    assert(lfs.symlinkattributes(payload, "mode") == "directory", "not an ordinary SDK payload: " .. payload)
     local inventory = files(payload)
+    local abi3 = package_dir:match("/0%.7%.[^/]+$") ~= nil
+    for _, relative in ipairs(inventory) do
+        if relative:match("^lib/titan/0%.7/") or relative:match("^lib/titan%-browser/0%.7/") then
+            abi3 = true
+        end
+    end
+    if abi3 then
+        return publish_packs(package_dir, destination, lua_prefix, program, inventory, common_prefix)
+    end
     for _, relative in ipairs(inventory) do
         assert(relative:match("^[^/]+/") and
             ({ include = true, lib = true, share = true, etc = true,
@@ -381,10 +426,8 @@ local function sdk_digests_path(relative)
         relative:match("^lib/titan/%d+[.]%d+/sdk%-digests$") ~= nil
 end
 
--- Every file `make browser-sdk` writes in lib/titan-browser/<release>;
--- spec/browser_sdk_spec.lua checks a fresh SDK build against this list.
--- Uninstall removes them and keeps any other file there, such as an
--- application archive.
+-- Fixed legacy browser assets (spec/browser_sdk_spec.lua). ABI 3 obtains
+-- the exact nested asset list from its pack's sdk-files receipt instead.
 installer.browser_sdk_owned = {
     "libtitan.a",
     "libtitan-lpeglabel.a",
@@ -425,21 +468,30 @@ function installer.uninstall(package_dir, program)
                    same(installed.tree, destination) then
                     local release = version:match("^(%d+[.]%d+)[.]")
                     if release then releases[release] = true end
-                    for _, relative in ipairs(files(candidate .. "/titan-sdk")) do
-                        if titan_owned(relative) then
-                            inventory[relative] = true
-                            local sdk_release = relative:match("^lib/titan/(%d+[.]%d+)/")
-                            if sdk_release then releases[sdk_release] = true end
+                    if release ~= "0.7" then
+                        for _, relative in ipairs(files(candidate .. "/titan-sdk")) do
+                            if titan_owned(relative) and not sdk_pack(relative) then
+                                inventory[relative] = true
+                                local sdk_release = relative:match("^lib/titan/(%d+[.]%d+)/")
+                                if sdk_release then releases[sdk_release] = true end
+                            end
                         end
+                        if sdk_digests_path(installed.digests) then inventory[installed.digests] = true end
                     end
-                    if sdk_digests_path(installed.digests) then inventory[installed.digests] = true end
                 end
             end
         end
     end
+    local packs = {}
     for release in pairs(releases) do
-        for _, name in ipairs(installer.browser_sdk_owned) do
-            inventory["lib/titan-browser/" .. release .. "/" .. name] = true
+        if release == "0.7" then
+            for _, root in ipairs({ native_pack, browser_pack }) do
+                for _, path in ipairs(read_pack(destination, root)) do packs[#packs + 1] = path end
+            end
+        else
+            for _, name in ipairs(installer.browser_sdk_owned) do
+                inventory["lib/titan-browser/" .. release .. "/" .. name] = true
+            end
         end
     end
     for relative in pairs(inventory) do
@@ -453,6 +505,7 @@ function installer.uninstall(package_dir, program)
         return nil, "LuaRocks removal failed (" .. tostring(why) .. " " ..
             tostring(status) .. "); Titan SDK files were preserved"
     end
+    remove_packs(destination, packs)
     local paths = {}
     for relative in pairs(inventory) do
         paths[#paths + 1] = relative
@@ -540,6 +593,7 @@ local function browser_module_path(relative, browser_release, rest, release)
         ", not the installed " .. tostring(release) .. ": " .. relative)
     local first = rest:match("^[^/]+")
     local sdk_owned = first:match("^titan") or first:match("^libtitan") or first:match("^_titan") or
+        sdk_pack("lib/titan-browser/" .. release .. "/" .. first) or
         (release ~= "0.6" and first == "target.tpk")
     for _, name in ipairs(installer.browser_sdk_owned) do
         sdk_owned = sdk_owned or first == fold(name)
@@ -588,6 +642,7 @@ local function module_path(relative, release)
         local root = key:sub(1, #key - #modules) .. base
         assert(not titan_owned(root) and not sdk_digests_path(root) and
             (release == "0.6" or base ~= "target.tpk") and
+            (release ~= "0.7" or base ~= "titan-compiler") and
             base ~= "titan.so.dsym" and base ~= "_titan_browser" and base ~= "titan" and
             base ~= "titan.titan", "reserved SDK path: " .. relative)
     else
@@ -677,6 +732,184 @@ local function write_atomic(uv, path, data)
     assert(uv.fs_close(fd))
     fd = nil
     assert(uv.fs_rename(temporary, path))
+end
+
+-- target.tpk owns all content digests. This separate text receipt owns only
+-- the installed paths, including files under the nested sysroot. It is never
+-- read as code and survives removal of the private rock installation.
+local function pack_owner(path)
+    if path:match("^lib/") then return sdk_pack(path) end
+    return sdk_pack(path) or (titan_owned(path) and native_pack)
+end
+
+local function check_sdk_path(path)
+    for part in (path .. "/"):gmatch("([^/]*)/") do
+        assert(portable_component(part), "invalid SDK path: " .. path)
+    end
+end
+
+read_pack = function(destination, root)
+    local check = inspect_paths(require("luv"), destination)
+    local receipt, paths = root .. "/sdk-files", {}
+    if not check(receipt, "file") then return paths end
+    local input <close> = assert(io.open(destination .. "/" .. receipt, "rb"))
+    local seen = {}
+    for line in input:lines("L") do
+        assert(line:sub(-1) == "\n", "truncated SDK inventory: " .. receipt)
+        local path = line:sub(1, -2)
+        check_sdk_path(path)
+        local key = fold(path)
+        assert(key ~= receipt and not seen[key] and pack_owner(path) == root,
+            "invalid SDK inventory path: " .. path)
+        seen[key] = true
+        check(path, "file")
+        paths[#paths + 1] = path
+    end
+    assert(#paths > 0, "empty SDK inventory: " .. receipt)
+    paths[#paths + 1] = receipt
+    return paths
+end
+
+-- Every displaced file keeps its original inode until commit. In particular,
+-- never truncate a mapped DSO and never walk a whole SDK directory to remove
+-- files that may belong to an application. Failed restoration preserves the
+-- transaction directory and its backups for manual recovery.
+local function sdk_transaction(destination, apply)
+    local uv = require "luv"
+    local stage = assert(uv.fs_mkdtemp(destination .. "/.titan-sdk-XXXXXX"))
+    local changes, created = {}, {}
+    local committed = false
+    local guard <close> = setmetatable({}, { __close = function()
+        if not committed then
+            for i = #changes, 1, -1 do
+                local change = changes[i]
+                if change.installed then assert(uv.fs_unlink(change.final)) end
+                if change.saved then assert(uv.fs_rename(change.saved, change.final)) end
+            end
+            for i = #created, 1, -1 do lfs.rmdir(created[i]) end
+        end
+        remove_tree(stage)
+    end })
+    local function ensure(dir)
+        if dir == destination or lfs.symlinkattributes(dir, "mode") == "directory" then return end
+        ensure(assert(parent(dir)))
+        assert(lfs.mkdir(dir))
+        created[#created + 1] = dir
+    end
+    local function replace(path, source, data)
+        local file = destination .. "/" .. path
+        local change = { final = file }
+        local tmp = stage .. "/" .. (#changes + 1)
+        if source then
+            local stat = assert(uv.fs_lstat(source))
+            assert(regular(stat), "SDK input is not an ordinary file: " .. source)
+            assert(uv.fs_copyfile(source, tmp))
+            local executable = path:match("^bin/") or path:match("^libexec/") or
+                path == browser_pack .. "/titan-browser-run" or
+                path:match("^lib/titan/0%.7/[^/]+%.so$") or path:match("%.dll$")
+            if not windows then assert(uv.fs_chmod(tmp, executable and 493 or 420)) end
+            assert(uv.fs_utime(tmp, stat.atime.sec, stat.mtime.sec))
+        elseif data then
+            write_atomic(uv, tmp, data)
+            if not windows then assert(uv.fs_chmod(tmp, 420)) end
+        end
+        changes[#changes + 1] = change
+        local existing = lstat(uv, file)
+        if existing then
+            assert(regular(existing), "not an ordinary SDK file: " .. file)
+            local old = tmp .. ".previous"
+            assert(uv.fs_rename(file, old))
+            change.saved = old
+        end
+        if source or data then
+            ensure(assert(parent(file)))
+            assert(uv.fs_rename(tmp, file))
+            change.installed = true
+        end
+    end
+    apply(replace, uv)
+    committed = true
+end
+
+remove_packs = function(destination, paths)
+    if #paths == 0 then return end
+    sdk_transaction(destination, function(replace)
+        for _, path in ipairs(paths) do replace(path) end
+    end)
+    prune(destination, paths)
+end
+
+publish_packs = function(package_dir, destination, lua_prefix, program, inventory, common_prefix)
+    local check = inspect_paths(require("luv"), destination)
+    local incoming, packs, stale, spellings = {}, {}, {}, {}
+    local browser_rock = package_dir:match("/titan%-browser/0%.7%.[^/]+$")
+    local native_rock = package_dir:match("/titan/0%.7%.[^/]+$")
+    local config = lfs.symlinkattributes(package_dir .. "/installer", "mode")
+    assert(not config or config == "directory", "not an ordinary SDK installer directory")
+    for _, path in ipairs(inventory) do
+        check_sdk_path(path)
+        local first = path:match("^([^/]+)/")
+        local root = pack_owner(path)
+        local key = fold(path)
+        assert(not spellings[key], "SDK file/directory conflict: " .. path)
+        local directory = parent(path)
+        while directory do
+            local lower = fold(directory)
+            assert(not incoming[lower] and (not spellings[lower] or spellings[lower] == directory),
+                "SDK path alias: " .. path)
+            if spellings[lower] then break end
+            spellings[lower] = directory
+            directory = parent(directory)
+        end
+        assert(first and (first == "include" or first == "lib" or first == "share" or
+            first == "etc" or first == "src" or first == "bin" or (first == "libexec" and root)),
+            "unexpected SDK payload path: " .. path)
+        assert(key ~= native_pack .. "/sdk-files" and key ~= browser_pack .. "/sdk-files",
+               "reserved SDK path: " .. path)
+        assert(not (key:match("^lib/titan/") or key:match("^lib/titan%-browser/")) or
+            path:sub(1, #native_pack + 1) == native_pack .. "/" or
+            path:sub(1, #browser_pack + 1) == browser_pack .. "/", "wrong SDK series: " .. path)
+        assert(not ((browser_rock and root == native_pack) or (native_rock and root == browser_pack)),
+            "wrong SDK package for " .. path)
+        if not lua_owned(path, common_prefix) then
+            local exists = check(path, "file")
+            assert(not (exists and not root and (key:match("^lib/titan/") or key:match("^lib/titan%-browser/"))),
+                "SDK payload conflicts with unowned provider: " .. path)
+            assert(not incoming[key], "duplicate SDK path: " .. path)
+            incoming[key] = path
+            if root then
+                packs[root] = packs[root] or {}
+                table.insert(packs[root], path)
+            end
+        end
+    end
+    local receipts = {}
+    for _, root in ipairs({ native_pack, browser_pack }) do
+        local paths = packs[root]
+        if paths then
+            local receipt = root .. "/sdk-files"
+            for _, old in ipairs(read_pack(destination, root)) do
+                local replacement = incoming[fold(old)]
+                assert(not replacement or replacement == old, "SDK path alias: " .. old)
+                if old ~= receipt and not replacement then stale[#stale + 1] = old end
+            end
+            receipts[#receipts + 1] = { path = receipt, data = table.concat(paths, "\n") .. "\n" }
+        end
+    end
+    sdk_transaction(destination, function(replace, uv)
+        for _, path in ipairs(inventory) do
+            if incoming[fold(path)] then replace(path, package_dir .. "/titan-sdk/" .. path) end
+        end
+        for _, path in ipairs(stale) do replace(path) end
+        for _, receipt in ipairs(receipts) do replace(receipt.path, nil, receipt.data) end
+        prepare_windows_cleanup_launcher(destination)
+        retire_windows_exe_helper(destination)
+        mkdir(package_dir .. "/installer")
+        write_atomic(uv, package_dir .. "/installer/location.lua", string.format(
+            "return { tree = %q, lua_dir = %q, luarocks = %q }\n", destination, lua_prefix, program))
+    end)
+    prune(destination, stale)
+    return true
 end
 
 local function write_record(uv, path, active, pending, paths)
@@ -1014,6 +1247,10 @@ function installer.uninstall_browser_sdk(sdk_tree, release)
     assert(type(release) == "string" and release:match("^%d+[.]%d+$"),
         "usage: titan_install.lua uninstall-browser-sdk TREE RELEASE")
     local destination = physical(sdk_tree)
+    if release == "0.7" then
+        remove_packs(destination, read_pack(destination, browser_pack))
+        return true
+    end
     local relative = "lib/titan-browser/" .. release
     local paths = {}
     local function append(asset)

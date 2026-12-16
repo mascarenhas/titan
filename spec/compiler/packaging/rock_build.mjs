@@ -46,10 +46,16 @@ if (action === 'build') {
   const stage = join('build', 'lib', browser ? 'titan-browser' : 'titan', '0.7');
   mkdirSync(stage, {recursive: true});
   for (const name of products) writeFileSync(join(stage, name), files.get(`/out/${name}`));
-  copyFileSync(join(process.env.M19_PACK, 'target.tpk'), join(stage, 'target.tpk'));
+  // Publish the real nested runtime, headers and browser sysroot, not just
+  // enough of the manifest for a provider inspection to accept its ABI.
+  cpSync(process.env.M19_PACK, stage, {recursive: true});
   if (!browser) {
     mkdirSync('build/bin', {recursive: true});
     copyFileSync(process.env.M19_CHECKER, 'build/bin/titanc');
+    copyFileSync(process.env.M19_DRIVER, 'build/bin/titanc-driver');
+    const tools = join('build', 'libexec/titan/0.7');
+    mkdirSync(tools, {recursive: true});
+    copyFileSync(process.env.M19_WORKER, join(tools, 'llvm-worker'));
   }
 } else {
   assert.equal(action, 'install');

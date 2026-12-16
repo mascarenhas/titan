@@ -438,7 +438,7 @@ name. `stage-rock-payload` keeps the built SDK
 and provider pair under `<rock-prefix>/titan-sdk`. The rockspec's
 `post_install` hook runs `<rock-prefix>/installer/titan_install.lua` by
 absolute path to copy that payload into the canonical SDK locations; it needs no
-source directory, Makefile or compiler. Its installed-SDK digest bootstrap
+source directory, Makefile or compiler. The 0.6 SDK digest bootstrap
 (`publish_sdk_digests`) loads the support module with `package.cpath` set to
 exactly `<tree>/lib/lua/5.5/?.so` (`?.dll` on Windows), which LuaRocks has
 already deployed. On Windows, the copier also deletes the unrecorded
@@ -452,8 +452,8 @@ declares no `modules`.
 `titan-uninstall` (`scripts/titan_install.lua`) removes all installed Titan
 rock versions through LuaRocks first. Only when that succeeds does it remove
 the exact external Titan files, including the `make browser-sdk`-owned files
-under `lib/titan-browser/<ver>/` for each matching release
-(`installer.browser_sdk_owned`, the [browser SDK file
+under `lib/titan-browser/<ver>/` for each matching release. For 0.6 this
+uses `installer.browser_sdk_owned` (the [browser SDK file
 list](../language/browser-target.md#installing-the-browser-sdk) in code, which
 `spec/browser_sdk_spec.lua` checks against the files a fresh SDK build writes); Lua,
 LuaRocks, dependency modules, the fork's `lib/browser/`, user archives under
@@ -465,12 +465,40 @@ destination DLL before replacing or removing it.
 `scripts/titan_install.lua uninstall-browser-sdk <TITAN_INSTALL_TREE>
 <TITAN_LIBRARY_VERSION>` (with the tree's Lua modules on its paths, as
 `publish` does). `installer.uninstall_browser_sdk` checks every
-`installer.browser_sdk_owned` path first and refuses, removing nothing, when
+legacy `installer.browser_sdk_owned` path first and refuses, removing nothing, when
 one is neither a file nor a link (`browser SDK file is not a file: <path>`);
 it then removes those files and prunes `lib/titan-browser/<ver>/` and
 `lib/titan-browser/` only when they are empty. It is the only target that
 edits an installation tree without installing; clean targets still never
 touch one.
+
+### ABI 3 SDK ownership
+
+The 0.7 publisher uses `target.tpk` for content digests. It never loads a
+Lua compiler, support DLL, or provider to generate another digest table.
+Two path-only receipts, `lib/titan/0.7/sdk-files` and
+`lib/titan-browser/0.7/sdk-files`, list the exact installed SDK files in
+sorted order, relative to the installation root. The receipts name neither
+themselves nor files owned by Lua. The native receipt also covers
+`bin/titanc`, `bin/titanc-driver`, and `libexec/titan/0.7/{llvm-worker,query}`
+(with `.exe` on Windows) when supplied by the retained SDK. The publisher
+makes those tools executable, but not headers or dSYM contents.
+
+Each pack reserves its nested headers, libraries, sysroot, target manifest,
+receipt, and standard and compiler providers. Browser runtime assets at the
+pack root belong to the SDK, not to third-party package directories. The
+installer checks path spelling, file kinds, parents and the previous receipt
+before changing the destination. It keeps displaced files in a private
+transaction directory until the new files, stale-file removals, receipt and
+rock location are in place. A failed update restores the previous files and
+receipt in reverse order. The installer never truncates a mapped image.
+
+A browser-only uninstall uses just its recorded paths, even if LuaRocks
+has already removed the browser rock. A full removal reads both receipts
+before asking LuaRocks to remove Titan. A malformed or cross-pack receipt,
+or a redirected directory, stops removal. Only empty directories are
+pruned. Neither removal walks the installed pack to guess ownership, so
+application files and additions to shared directories survive.
 
 ### Module rock publication and removal
 
@@ -607,7 +635,11 @@ The gate checks native static and shared consumers and a browser consumer,
 then attempts malformed, mixed-target and wrong-prefix installations. A
 rejected publication must leave both the old files and their ownership
 records intact. Removing an exact version does not require its target pack
-or a working compiler.
+or a working compiler. The gate also installs both nested target packs,
+checks executable modes and receipt contents, and removes the SDK after
+LuaRocks retires the browser rock. `spec/abi3_sdk_install_spec.lua` covers
+failed replacement, stale-file retirement, independent browser removal
+and untrusted receipt paths.
 
 ## Checks
 

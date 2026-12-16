@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, writeFileSync} from 'node:fs';
+import {copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync} from 'node:fs';
 import {basename, dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {providerManifest} from './compiler_seed.mjs';
@@ -269,6 +269,23 @@ install(packRock('titan', 'linux'), tree, linux);
 install(packRock('titan-browser', 'browser'), tree, browser);
 const modules = join(tree, 'lib/titan/0.7');
 const portable = join(tree, 'lib/titan-browser/0.7');
+const packed = [];
+for (const [target, installed] of [[linux, modules], [browser, portable]]) {
+  const list = read(join(installed, 'sdk-files')).toString().trimEnd().split('\n');
+  assert.deepEqual(list, [...new Set(list)].sort());
+  const dir = installed === modules ? 'titan' : 'titan-browser';
+  const paths = ['target.tpk', 'include/runtime/titan.h', 'include/lua/lobject.h', 'lib/titan-runtime.a'];
+  if (dir === 'titan-browser') paths.push('sysroot/include/wasm32-wasip1/stdio.h');
+  for (const name of paths) {
+    assert(list.includes(`lib/${dir}/0.7/${name}`));
+    assert.ok(read(join(installed, name)).equals(read(join(target, name))));
+  }
+  packed.push(...list, `lib/${dir}/0.7/sdk-files`);
+}
+for (const program of ['bin/titanc', 'bin/titanc-driver', 'libexec/titan/0.7/llvm-worker']) {
+  assert(packed.includes(program));
+  assert.equal(statSync(join(tree, program)).mode & 0o777, 0o755);
+}
 for (const [target, published] of [[linux, modules], [browser, portable]]) {
   const bytes = read(join(published, 'orbit.a'));
   assert.equal(providerManifest(bytes).length, 2);
@@ -372,6 +389,12 @@ renameSync(wasmPack + '.unavailable', wasmPack);
 replace(wasmPack, originalPack);
 rejectRock({'modules/target.tpk': originalPack}, /reserved SDK path/);
 rejectRock({'browser/target.tpk': originalPack}, /reserved SDK path/);
+for (const name of ['modules/sdk-files', 'modules/titan-compiler.a', 'modules/titan-compiler.so',
+  'modules/titan-compiler.so.dSYM/Contents/Info.plist', 'modules/include/foreign.h',
+  'modules/lib/libfoo.a', 'browser/SDK-FILES', 'browser/titan-compiler.a', 'browser/include/abi.h',
+  'browser/lib/libfoo.a', 'browser/sysroot/new.h', 'browser/runner.mjs', 'browser/runner.wasm']) {
+  rejectRock({[name]: 'unowned'}, /reserved SDK path/);
+}
 renameSync(checker, checker + '.unavailable');
 rejectRock(forNative(nativeArchive), /missing installed compiler/);
 renameSync(checker + '.unavailable', checker);
@@ -386,3 +409,13 @@ replace(wasmPack, originalPack);
 assert.deepEqual(read(join(portable, 'orbit.a')), read(join(originals.get(browser), 'orbit.a')));
 assert.deepEqual(read(join(modules, 'orbit.a')), read(join(originals.get(linux), 'orbit.a')));
 console.log(`compiled source rock: native shared/static + Wasm returned 12; ${attempts} rejections, ownership and removal passed`);
+
+// LuaRocks retires the private browser source first. Its projected nested
+// files still have their own recorded inventory, without owning siblings.
+const retained = [join(modules, 'client.a'), join(portable, 'client.a'), join(portable, 'sysroot/local.h')];
+for (const name of retained) writeFileSync(name, 'third-party');
+run(rocks, [...baseArgs, '--tree', tree, 'remove', 'titan-browser', version], {env: rockEnv});
+run(join(tree, 'bin/titan-uninstall'), ['--luarocks', rocks], {env: rockEnv});
+for (const name of packed) assert(!existsSync(join(tree, name)), `SDK left ${name} behind`);
+for (const name of retained) assert.equal(read(name).toString(), 'third-party');
+console.log('offline SDK: native and browser pack receipts removed only the installed files');
