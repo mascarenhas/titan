@@ -18,7 +18,9 @@ description = {
 supported_platforms = { "linux" }
 dependencies = {
    "lua ~> 5.5",
-   "titan == 0.7.0-1"
+   "titan == 0.7.0-1",
+   "lpeglabel >= 1.6.2",
+   "argparse >= 0.7.0"
 }
 hooks = {
    post_install = '"$(LUA)" "$(PREFIX)/installer/titan_install.lua" publish "$(PREFIX)" "$(SCRIPTS_DIR)/.." "$(LUA_DIR)" "$(LUA_BINDIR)/luarocks"'
@@ -32,6 +34,10 @@ build = {
       ROCKS_TREE = "$(SCRIPTS_DIR)/..",
       ROCK_LUA = "$(LUA)"
    },
-   install_variables = { INST_PREFIX = "$(PREFIX)" },
+   install_variables = {
+      INST_PREFIX = "$(PREFIX)",
+      INST_BINDIR = "$(BINDIR)",
+      INST_LUADIR = "$(LUADIR)"
+   },
    copy_directories = { "LICENSES" }
 }

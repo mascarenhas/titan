@@ -61,9 +61,10 @@ export function sourceFiles() {
   for (const script of ['abi3.mk', 'abi3_base.mjs', 'bootstrap_stage.mjs', 'bootstrap_sdk.mjs', 'pack_source_rocks.mjs',
     'bootstrap_inputs.tsv', 'bootstrap_mirror.lua', 'browser_imports.lua', 'lua_browser.sh', 'compiler_seed.mjs',
     'compiler_link.mjs', 'llvm_worker.mjs', 'provider_support.mjs', 'target_pack.mjs', 'seed_integrity.mjs',
-    'seed_manifest.lua', 'titan_install.lua', 'titan-install', 'titan-uninstall', 'titan_support_exports.map']) {
+    'seed_manifest.lua', 'titan_install.lua', 'titan-install', 'titan-uninstall', 'titan-dts-gen', 'titan_support_exports.map']) {
     result.push('scripts/' + script);
   }
+  result.push('titan-compiler/dts.lua', 'titan-compiler/path.lua');
   const select = (root, pattern) => {
     for (const name of files(root)) if (pattern.test(name)) result.push(join(root, name));
   };
@@ -72,6 +73,7 @@ export function sourceFiles() {
   select('tools', /^(?:titanc[^/]*\.titan|titanc_start\.c)$/);
   select('titan-runtime', /(?:\.(?:c|h|mjs|titan)|\/titan-browser-run)$/);
   select('lua-5.5.1/src', /(?:^Makefile$|\.(?:c|h|hpp)$)/);
+  select('titan-compiler/dts', /\.lua$/);
   select('vendor/lpeglabel', /(?:^LICENSE$|^UPSTREAM\.md$|\.[ch]$)/);
   select('LICENSES', /./);
   return result.sort();

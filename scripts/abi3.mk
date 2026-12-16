@@ -28,6 +28,12 @@ install install-browser-sdk:
 	  install -m 0755 scripts/titan-install scripts/titan-uninstall "$(INST_BINDIR)/"; \
 	  mv "$(INST_PREFIX)/titan-sdk/lib/lua/5.5/titan.so" "$(INST_LIBDIR)/titan.so"; \
 	  rmdir "$(INST_PREFIX)/titan-sdk/lib/lua/5.5" "$(INST_PREFIX)/titan-sdk/lib/lua"; \
+	else \
+	  set -e; test -n "$(INST_BINDIR)" && test -n "$(INST_LUADIR)"; \
+	  mkdir -p "$(INST_BINDIR)" "$(INST_LUADIR)/titan-compiler/dts"; \
+	  install -m 0755 scripts/titan-dts-gen "$(INST_BINDIR)/titan-dts-gen"; \
+	  install -m 0644 titan-compiler/dts.lua titan-compiler/path.lua "$(INST_LUADIR)/titan-compiler/"; \
+	  install -m 0644 titan-compiler/dts/*.lua "$(INST_LUADIR)/titan-compiler/dts/"; \
 	fi
 	install -m 0644 THIRD_PARTY_NOTICES.md LICENSE "$(INST_PREFIX)/"
 

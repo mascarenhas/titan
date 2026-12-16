@@ -176,6 +176,11 @@ function installBoth(output, prefix, tools, rows, rehearsal) {
         const root = execFileSync(join(prefix, 'bin/titanc'), ['--print-root'], {env: {PATH: ''}, encoding: 'utf8'});
         assert.equal(realpathSync(root.trim()), prefix);
       }
+    } else {
+      const ver = execFileSync(join(prefix, 'bin/titan-dts-gen'), ['--version'], {
+        env: {HOME: tools.env.HOME, PATH: '/usr/bin:/bin'}, encoding: 'utf8',
+      });
+      assert.equal(ver.trim(), 'titan-dts-gen 0.7.0');
     }
     row.installed = list.length;
     console.log(`${pkg}: ${list.length} installed files verified against the private rock payload`);
