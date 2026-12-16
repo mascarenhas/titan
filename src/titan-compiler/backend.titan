@@ -1,0 +1,19 @@
+--- A backend only consumes physical IR carrying the verifier's proof.
+local diagnostic = import "titan-compiler.diagnostic"
+local verifier = import "titan-compiler.verifier"
+
+record ObjectFile
+  const name: string
+  const bytes: string
+end
+
+record ObjectSet
+  const primary: ObjectFile
+  const companions: const {ObjectFile}
+  const ir_text: string?
+end
+
+interface Backend
+  function emit(module: verifier.VerifiedModule, cancel: diagnostic.Cancel): diagnostic.Result<|ObjectSet|>
+  function close()
+end

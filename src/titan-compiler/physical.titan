@@ -1,0 +1,182 @@
+--- Lower a semantically verified graph without modifying it. Allocate all
+-- block and definition identities before wiring edges, including backedges.
+local abi = import "titan-compiler.abi"
+local cmodel = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+local tir = import "titan-compiler.tir"
+local types = import "titan-compiler.types"
+local verifier = import "titan-compiler.verifier"
+
+local const condition = abi.Rep.i1()
+local const address = types.Type.foreign(cmodel.CType.pointer(cmodel.CType.void_type()))
+local const object = types.Type.value()
+
+local record Graph
+  const blocks: {tir.Block: tir.Block}
+  const defs: {tir.Def: tir.Def}
+end
+
+local function unsupported(span: source.Span, what: string): diagnostic.Diagnostic
+  return diagnostic.Diagnostic(span, "PhysicalLowering", "no physical lowering for " .. what)
+end
+
+local function check_entry(fn: tir.Func, sig: abi.Signature)
+  case fn.role
+  when body() then
+  else raise unsupported(fn.entry.span, "this entry role")
+  end
+  const shape = fn.symbol.erased
+  if shape.vararg or shape.flex or #shape.results > 1 or (#shape.results == 1 and sig.result == nil) then
+    raise unsupported(fn.entry.span, "variadic or indirect result transport")
+  end
+  if #fn.regions > 0 or #fn.homes > 0 then
+    raise unsupported(fn.entry.span, "an entry with recovery or addressable storage")
+  end
+end
+
+local function output_rep(op: tir.Op, span: source.Span): abi.Rep?
+  case op
+  when constant(value) then
+    case value when string() then raise unsupported(span, "a pooled string literal") end
+  when add_wrap() then
+  when sub_wrap() then
+  when less_signed() then return condition
+  when convert(_, plan) then
+    case plan
+    when identity() then
+    when int_to_float() then
+    else raise unsupported(span, "a non-scalar conversion")
+    end
+  else raise unsupported(span, "this operation")
+  end
+  return nil
+end
+
+local function Graph:declare(block: tir.Block, body: tir.Body)
+  self.blocks[block] = tir.Block(block.span)
+  for i = 1, #body.parameters do
+    const param = body.parameters[i]
+    self.defs[param] = tir.Def(param.ty, abi.parameter(param.ty), param.span)
+  end
+  for i = 1, #body.instructions do
+    const inst = body.instructions[i]
+    const rep? = output_rep(inst.op, inst.span)
+    for j = 1, #inst.outputs do
+      const def = inst.outputs[j]
+      self.defs[def] = tir.Def(def.ty, rep or abi.parameter(def.ty), def.span)
+    end
+  end
+  case body.terminator
+  when invoke{span} then raise unsupported(span, "an invoking operation")
+  when raise_error{span} then raise unsupported(span, "a raised error")
+  when propagate() then raise unsupported(block.span, "error propagation")
+  when unwind() then raise unsupported(block.span, "an abandonment edge")
+  end
+end
+
+local function Graph:operation(op: tir.Op): tir.Op
+  case op
+  when constant() then return op
+  when add_wrap(left, right) then return tir.Op.add_wrap(self.defs[left], self.defs[right])
+  when sub_wrap(left, right) then return tir.Op.sub_wrap(self.defs[left], self.defs[right])
+  when less_signed(left, right) then return tir.Op.less_signed(self.defs[left], self.defs[right])
+  when convert(input, plan) then return tir.Op.convert(self.defs[input], plan)
+  else raise "undeclared physical operation"
+  end
+end
+
+-- Block parameters and direct boolean returns are normalized i32. A branch
+-- on the comparison itself consumes i1 and needs no extension.
+local function Graph:transfer(values: const {tir.Def}, instructions: {tir.Inst}): const {tir.Def}
+  if #values == 0 then return values end
+  const mapped: {tir.Def} = {}
+  for i = 1, #values do
+    const input = self.defs[values[i]]
+    if input.rep:same(condition) then
+      const output = tir.Def(input.ty, abi.parameter(input.ty), input.span)
+      const extend = tir.Op.convert(input, types.Conversion.identity())
+      instructions[#instructions + 1] = tir.Inst({output}, extend, input.span)
+      mapped[i] = output
+    else mapped[i] = input end
+  end
+  return mapped as const {tir.Def}
+end
+
+local function Graph:edge(edge: tir.Edge, instructions: {tir.Inst}): tir.Edge
+  return tir.Edge(self.blocks[edge.target], self:transfer(edge.arguments, instructions))
+end
+
+local function Graph:terminator(term: tir.Term, instructions: {tir.Inst}): tir.Term
+  case term
+  when jump(edge) then return tir.Term.jump(self:edge(edge, instructions))
+  when branch(input, yes, no) then
+    const positive = self:edge(yes, instructions)
+    const negative = self:edge(no, instructions)
+    return tir.Term.branch(self.defs[input], positive, negative)
+  when ret(results) then return tir.Term.ret(self:transfer(results, instructions))
+  when unreachable() then return term
+  else raise "undeclared physical terminator"
+  end
+end
+
+local function Graph:seal(block: tir.Block, entry: tir.Block, sig: abi.Signature)
+  const body = block:body()
+  const parameters: {tir.Def} = {}
+  if block == entry then
+    parameters[1] = tir.Def(address, sig.parameters[1], entry.span)
+    parameters[2] = tir.Def(object, sig.parameters[2], entry.span)
+    parameters[3] = tir.Def(object, sig.parameters[3], entry.span)
+  end
+  for i = 1, #body.parameters do parameters[#parameters + 1] = self.defs[body.parameters[i]] end
+  const instructions: {tir.Inst} = {}
+  for i = 1, #body.instructions do
+    const inst = body.instructions[i]
+    const outputs: {tir.Def} = {}
+    for j = 1, #inst.outputs do outputs[j] = self.defs[inst.outputs[j]] end
+    instructions[i] = tir.Inst(outputs as const {tir.Def}, self:operation(inst.op), inst.span)
+  end
+  const term = self:terminator(body.terminator, instructions)
+  self.blocks[block]:seal(tir.Body(parameters as const {tir.Def}, instructions as const {tir.Inst}, term))
+end
+
+local function lower_function(fn: tir.Func, destination: target.TargetSpec, cancel: diagnostic.Cancel): tir.Func?
+  const sig = abi.signature(fn.symbol, destination)
+  check_entry(fn, sig)
+  const graph = Graph({}, {})
+  const blocks: {tir.Block} = {}
+  for i = 1, #fn.blocks do
+    if cancel:cancelled() then return nil end
+    const block = fn.blocks[i]
+    graph:declare(block, block:body())
+    blocks[i] = graph.blocks[block]
+  end
+  for i = 1, #fn.blocks do
+    if cancel:cancelled() then return nil end
+    graph:seal(fn.blocks[i], fn.entry, sig)
+  end
+  return tir.Func(fn.symbol, fn.role, sig, graph.blocks[fn.entry], blocks as const {tir.Block}, fn.homes, fn.regions)
+end
+
+function lower(ir: tir.TirModule, cancel: diagnostic.Cancel): diagnostic.Result<|verifier.VerifiedModule|>
+  case verifier.semantic(ir, cancel)
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  when ok() then
+  end
+  const functions: {tir.Func} = {}
+  for i = 1, #ir.functions do
+    const fn? = lower_function(ir.functions[i], ir.target, cancel)
+    if not fn then return diagnostic.Result.cancelled() end
+    functions[i] = fn
+  end
+  const result = tir.TirModule(ir.name, ir.target, tir.Phase.physical(), ir.declared, ir.requirements,
+                               functions as const {tir.Func}, ir.environment, ir.adapters)
+  return verifier.physical(result, cancel)
+catch
+  if not (error is diagnostic.Diagnostic) then raise end
+  const problem: diagnostic.Diagnostic = error
+  const issue = diagnostic.Issue(diagnostic.Stage.verify(), diagnostic.Severity.error(), diagnostic.Reason.located(problem))
+  return diagnostic.Result.failed({issue})
+end

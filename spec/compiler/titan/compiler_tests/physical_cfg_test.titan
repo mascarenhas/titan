@@ -1,0 +1,81 @@
+local test = import "test"
+local strings = import "string"
+local abi = import "titan-compiler.abi"
+local physical = import "titan-compiler.physical"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+local tir = import "titan-compiler.tir"
+local types = import "titan-compiler.types"
+
+local record Running
+end
+
+function Running:cancelled(): boolean return false end
+
+local const span = source.Span(source.SourceFile("loop.titan", "/src/loop.titan", "x", 1), 1, 2)
+local const int = types.Type.integer()
+local const bool = types.Type.boolean()
+
+local function graph(entry: tir.Block, blocks: const {tir.Block}): tir.TirModule
+  const runtime = target.RuntimeLayout("5.5.1", "wasi", "", "c", "exnref", "static", {}, {})
+  const spec = target.TargetSpec(target.SourceLabel.browser(), "wasm32-unknown-wasip1", "generic", {},
+      "e-p:32:32", target.ObjectFormat.wasm(), 32, 32, true, 3, target.Profile.validation(), runtime, strings.rep("w", 32))
+  const sig = types.Signature({int}, nil, {bool}, nil)
+  const symbol = types.Callable("loop", nil, "run", {"x"}, nil, sig, sig)
+  const fn = tir.Func(symbol, tir.Role.body(), nil, entry, blocks, {}, {})
+  const view = types.InterfaceSnapshot("loop", spec.abi_key, {types.Export.func(symbol)}, {}, {}, {}, {})
+  return tir.TirModule("loop", spec, tir.Phase.semantic(), view, {}, {fn}, nil, {})
+end
+
+local function number(output: tir.Def, value: integer): tir.Inst
+  return tir.Inst({output}, tir.Op.constant(types.Constant.integer(value)), span)
+end
+
+function test_physical_backedge(_: test.Context)
+  const entry, head, step, done = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const x, zero, one = tir.Def(int, nil, span), tir.Def(int, nil, span), tir.Def(int, nil, span)
+  const i, next = tir.Def(int, nil, span), tir.Def(int, nil, span)
+  const flag, result = tir.Def(bool, nil, span), tir.Def(bool, nil, span)
+  entry:seal(tir.Body({x}, {number(zero, 0), number(one, 1)}, tir.Term.jump(tir.Edge(head, {x}))))
+  head:seal(tir.Body({i}, {tir.Inst({flag}, tir.Op.less_signed(i, zero), span)},
+                     tir.Term.branch(flag, tir.Edge(step, {}), tir.Edge(done, {flag}))))
+  step:seal(tir.Body({}, {tir.Inst({next}, tir.Op.add_wrap(i, one), span)}, tir.Term.jump(tir.Edge(head, {next}))))
+  done:seal(tir.Body({result}, {}, tir.Term.ret({result})))
+  -- Every edge except head -> step targets an earlier-listed block. Neither
+  -- block order nor the source graph's physical addresses define dominance.
+  case physical.lower(graph(entry, {done, head, step, entry}), Running())
+  when ok(proof) then
+    const fn = proof.ir.functions[1]
+    case fn.entry:body().terminator
+    when jump(first) then
+      const loop = first.target:body()
+      case loop.terminator
+      when branch(cond, yes, no) then
+        test.assert(cond.rep:same(abi.Rep.i1()) and no.arguments[1].rep:same(abi.Rep.i32()))
+        test.assert(no.target:body().parameters[1].rep:same(abi.Rep.i32()))
+        case yes.target:body().terminator
+        when jump(back) then
+          test.assert(back.target == first.target and back.target ~= head)
+          test.assert(back.arguments[1] == yes.target:body().instructions[1].outputs[1])
+        else raise "lost backedge" end
+      else raise "predicate no longer branches" end
+    else raise "lost loop entry" end
+  when failed(issues) then
+    case issues[1].reason when located(problem) then raise problem:format()
+    when external(_, _, message) then raise message end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+function test_unlowered_exit_is_located(_: test.Context)
+  const entry = tir.Block(span)
+  const x = tir.Def(int, nil, span)
+  entry:seal(tir.Body({x}, {}, tir.Term.raise_error(x, tir.TraceMode.capture(), nil, span)))
+  case physical.lower(graph(entry, {entry}), Running())
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then test.assert(problem.span == span and problem.label == "PhysicalLowering")
+    else raise "source span lost" end
+  else raise "unlowered exit reached the backend"
+  end
+end

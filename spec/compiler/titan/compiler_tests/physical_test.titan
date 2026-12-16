@@ -1,0 +1,159 @@
+local test = import "test"
+local strings = import "string"
+local abi = import "titan-compiler.abi"
+local checker = import "titan-compiler.checker"
+local diagnostic = import "titan-compiler.diagnostic"
+local lower = import "titan-compiler.lower"
+local parser = import "titan-compiler.parser"
+local physical = import "titan-compiler.physical"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+local tir = import "titan-compiler.tir"
+local types = import "titan-compiler.types"
+local verifier = import "titan-compiler.verifier"
+
+local record Cancel
+  const stop: boolean
+end
+
+function Cancel:cancelled(): boolean return self.stop end
+
+local const active = Cancel(false)
+local const sample = [[function adjust(x: integer): integer
+  local y: integer
+  if x < 0 then
+    y = x + 7
+  else
+    y = x - 7
+  end
+  return y
+end
+]]
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem:format()
+    when external(_, _, message) then raise message
+    end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function semantic(text: string): tir.TirModule
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+  const file = source.SourceFile("demo.titan", "/src/demo.titan", text, 1)
+  const tree = ok(parser.parse_request(file, active))
+  const module = ok(checker.assemble("demo", {tree}))
+  const result = ok(checker.check(module, {}, spec, nil, active))
+  test.assert(#result.issues == 0 and result.checked ~= nil)
+  return ok(lower.build(result.checked, active))
+end
+
+local function exit_of(arm: tir.Block, input: tir.Def, plus: boolean): tir.Edge
+  const body = arm:body()
+  case body.terminator
+  when jump(edge) then
+    test.assert(#edge.arguments == 1 and edge.arguments[1].rep:same(abi.Rep.i64()))
+    const last = body.instructions[#body.instructions]
+    test.assert(last.outputs[1] == edge.arguments[1])
+    case last.op
+    when add_wrap(left) then test.assert(plus and left == input)
+    when sub_wrap(left) then test.assert(not plus and left == input)
+    else raise "expected a wrapping operation"
+    end
+    return edge
+  else raise "expected a jump into the join"
+  end
+end
+
+function test_physical_diamond(_: test.Context)
+  const before = semantic(sample)
+  const ir = ok(physical.lower(before, active)).ir
+  const fn = ir.functions[1]
+  test.assert(fn.signature:same(abi.signature(fn.symbol, ir.target)))
+  const entry = fn.entry:body()
+  const params = entry.parameters
+  test.assert(#params == 4 and params[1].rep:same(abi.Rep.pointer()))
+  test.assert(params[2].rep:same(abi.Rep.collectable()) and params[3].rep:same(abi.Rep.collectable()))
+  test.assert(params[4].ty:same(types.Type.integer()) and params[4].rep:same(abi.Rep.i64()))
+  const original = before.functions[1]
+  test.assert(original.signature == nil and original.entry ~= fn.entry)
+  test.assert(#original.entry:body().parameters == 1 and original.entry:body().parameters[1].rep == nil)
+  case entry.terminator
+  when branch(condition, yes, no) then
+    test.assert(condition.rep:same(abi.Rep.i1()))
+    const positive = exit_of(yes.target, params[4], true)
+    const negative = exit_of(no.target, params[4], false)
+    test.assert(positive.target == negative.target and positive.arguments[1] ~= negative.arguments[1])
+    const join = positive.target:body()
+    test.assert(#join.parameters == 1 and join.parameters[1].rep:same(abi.Rep.i64()))
+    case join.terminator
+    when ret(results) then test.assert(#results == 1 and results[1] == join.parameters[1])
+    else raise "physical join lost its return"
+    end
+  else raise "expected the signed comparison branch"
+  end
+end
+
+function test_returned_comparison_width(_: test.Context)
+  const ir = ok(physical.lower(semantic("function negative(x: integer): boolean return x < 0 end"), active)).ir
+  const fn = ir.functions[1]
+  const body = fn.entry:body()
+  test.assert(fn.signature.result:same(abi.Rep.i32()))
+  const extend = body.instructions[#body.instructions]
+  case extend.op
+  when convert(input, plan) then
+    test.assert(input.rep:same(abi.Rep.i1()) and extend.outputs[1].rep:same(abi.Rep.i32()))
+    case plan when identity() then else raise "changed comparison value at ABI boundary" end
+  else raise "returned a narrow predicate"
+  end
+  case body.terminator when ret(values) then test.assert(values[1] == extend.outputs[1])
+  else raise "missing boolean return" end
+end
+
+local function reject(result: diagnostic.Result<|verifier.VerifiedModule|>)
+  case result
+  when failed(issues) then
+    test.assert(#issues > 0)
+    case issues[1].stage when verify() then else raise "not a verifier failure" end
+  else raise "unsafe physical graph was certified"
+  end
+end
+
+local function module_with(ir: tir.TirModule, fn: tir.Func): tir.TirModule
+  return tir.TirModule(ir.name, ir.target, ir.phase, ir.declared, ir.requirements, {fn}, ir.environment, ir.adapters)
+end
+
+function test_missing_physical_evidence(_: test.Context)
+  const good = ok(physical.lower(semantic("function id(x: integer): integer return x end"), active)).ir
+  const fn = good.functions[1]
+  const body = fn.entry:body()
+  const missing = tir.Func(fn.symbol, fn.role, nil, fn.entry, fn.blocks, fn.homes, fn.regions)
+  reject(verifier.physical(module_with(good, missing), active))
+  const entry = tir.Block(fn.entry.span)
+  entry:seal(tir.Body({body.parameters[4]}, body.instructions, body.terminator))
+  const no_hidden = tir.Func(fn.symbol, fn.role, fn.signature, entry, {entry}, fn.homes, fn.regions)
+  reject(verifier.physical(module_with(good, no_hidden), active))
+  const wrong = abi.Signature(fn.signature.parameters, abi.Rep.i32())
+  const bad_abi = tir.Func(fn.symbol, fn.role, wrong, fn.entry, fn.blocks, fn.homes, fn.regions)
+  reject(verifier.physical(module_with(good, bad_abi), active))
+end
+
+function test_semantic_gate_and_cancellation(_: test.Context)
+  const before = semantic(sample)
+  const fn = before.functions[1]
+  const premature = tir.Func(fn.symbol, fn.role, abi.signature(fn.symbol, before.target),
+                             fn.entry, fn.blocks, fn.homes, fn.regions)
+  reject(physical.lower(module_with(before, premature), active))
+  case physical.lower(before, Cancel(true))
+  when cancelled() then
+  else raise "cancelled lowering produced a module or an error"
+  end
+  const next = ok(physical.lower(before, active))
+  test.assert(next.ir.functions[1].signature.result:same(abi.Rep.i64()))
+end
