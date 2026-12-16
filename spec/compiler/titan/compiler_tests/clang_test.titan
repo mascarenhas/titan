@@ -152,6 +152,27 @@ end
 function test_linux_c_environment(_: test.Context) inspect(pack(false)) end
 function test_wasm_c_environment(_: test.Context) inspect(pack(true)) end
 
+function test_foreign_type_lookup(_: test.Context)
+  const p = pack(false)
+  const client = service(p)
+  defer client:close()
+  const ordinary = query("Named", c.Namespace.ordinary())
+  const span = ordinary.span
+  const answer = get(client:resolve(p.spec, environment(),
+      {c.Query.type_name("Named", span), c.Query.type_name("Count", span), ordinary}, Cancel(nil)))
+  const tag, alias, callable = answer.declarations[1], answer.declarations[2], answer.declarations[3]
+  case tag.origin.namespace when tag() then else raise "ordinary function hid the tag" end
+  test.assert(tag.layout.size == 1 and tag.layout.fields[1].name == "byte")
+  case alias.origin.namespace when ordinary() then else raise "tag hid the typedef" end
+  check_count(alias.ty, 64)
+  case callable.ty when function_type() then else raise "ordinary query incorrectly returned a tag" end
+  case client:resolve(p.spec, environment(), {c.Query.type_name("dispatch", span)}, Cancel(nil))
+  when failed(issues) then
+    case issues[1].reason when located(problem) then test.assert(problem.span == span)
+    else raise "missing type was not located" end
+  else raise "a function is not a type" end
+end
+
 function test_rejection_and_recovery(_: test.Context)
   const p = pack(false)
   const client = service(p)

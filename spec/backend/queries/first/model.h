@@ -4,6 +4,9 @@
 #include <choice.h>
 
 typedef unsigned long Count;
+struct Named { signed char byte; };
+extern int Named(void);
+struct Count { int ignored; };
 typedef struct Node Node;
 struct Node {
     const short code;

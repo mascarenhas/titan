@@ -292,9 +292,17 @@ class Facts {
 
     void declaration(const titan_clang_question &question, size_t index) {
         if (question.space == TITAN_CLANG_MACRO) { macro(question, index); return; }
-        for (auto *decl : ctx.getTranslationUnitDecl()->lookup(&ctx.Idents.get(question.name))) {
+        auto declarations = ctx.getTranslationUnitDecl()->lookup(&ctx.Idents.get(question.name));
+        auto space = question.space;
+        if (space == TITAN_CLANG_TYPE_NAME) {
+            space = TITAN_CLANG_TAG;
+            for (auto *decl : declarations) {
+                if (llvm::isa<TypedefNameDecl>(decl)) { space = TITAN_CLANG_ORDINARY; break; }
+            }
+        }
+        for (auto *decl : declarations) {
             QualType q;
-            if (question.space == TITAN_CLANG_TAG) {
+            if (space == TITAN_CLANG_TAG) {
                 auto *tag = llvm::dyn_cast<TagDecl>(decl);
                 if (!tag) continue;
                 q = ctx.getCanonicalTagType(tag);
@@ -302,7 +310,7 @@ class Facts {
                 q = ctx.getTypedefType(ElaboratedTypeKeyword::None, {}, alias);
             } else if (auto *value = llvm::dyn_cast<ValueDecl>(decl)) q = value->getType();
             else continue;
-            origin(decl->getLocation(), question.space, question.name);
+            origin(decl->getLocation(), space, question.name);
             type(q, 0, llvm::dyn_cast<FunctionDecl>(decl));
             layout(q);
             if (auto *enumerator = llvm::dyn_cast<EnumConstantDecl>(decl)) constant(enumerator->getInitVal());

@@ -105,6 +105,17 @@ record Query
   const name: string
   const namespace: Namespace
   const span: source.Span
+  const type_only: boolean
+end
+
+function Query.new(name: string, namespace: Namespace, span: source.Span): Query
+  return { name = name, namespace = namespace, span = span, type_only = false }
+end
+
+--- Resolve a foreign type, preferring an ordinary typedef over a file-scope
+-- tag. The declaration retains the namespace actually chosen by Clang.
+function Query.type_name(name: string, span: source.Span): Query
+  return { name = name, namespace = Namespace.ordinary(), span = span, type_only = true }
 end
 
 record Observation

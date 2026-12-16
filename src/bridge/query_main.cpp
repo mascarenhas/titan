@@ -75,7 +75,7 @@ int query() {
     std::vector<titan_clang_question> questions;
     for (auto &name : names) {
         unsigned space = *r.take(1);
-        if (space > TITAN_CLANG_MACRO) throw "invalid C namespace";
+        if (space > TITAN_CLANG_TYPE_NAME) throw "invalid C namespace";
         name = r.text();
         questions.push_back({name.c_str(), static_cast<titan_clang_namespace>(space)});
     }

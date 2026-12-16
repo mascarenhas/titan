@@ -13,6 +13,10 @@ export function buildLayoutProbe(root) {
   return buildTool(root, 'target-layout', ['target_layout']);
 }
 
+export function buildQuery(root) {
+  return buildTool(root, 'query', ['query_main']);
+}
+
 function buildTool(root, name, sources) {
   mkdirSync(root, { recursive: true });
   const config = (...args) => execFileSync('llvm-config', args, { encoding: 'utf8' }).trim().split(/\s+/);
@@ -26,7 +30,7 @@ function buildTool(root, name, sources) {
   const objects = [];
   for (const unit of [...sources, 'clang', 'query']) {
     const obj = join(root, `${unit}.o`);
-    const cxx = unit === 'clang' || unit === 'query';
+    const cxx = unit === 'clang' || unit === 'query' || unit === 'query_main';
     const flags = cxx ? [...config('--cxxflags').filter(flag => !flag.startsWith('-I')),
       '-isystem', ...config('--includedir'), '-fexceptions'] : [...config('--cflags'), '-std=c11'];
     execFileSync(cxx ? clangxx : clang, [...flags, ...warnings, '-O1', '-c',

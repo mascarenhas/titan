@@ -153,10 +153,18 @@ local function Reader:answer(questions: const {cmodel.Query}): cmodel.Answer
   for i = 1, #questions do
     const origin = self:origin()
     const q = questions[i]
-    if origin.name ~= q.name or namespace_code(origin.namespace) ~= namespace_code(q.namespace) then
+    const ty, layout? = self:ctype(0), self:layout()
+    local matches = namespace_code(origin.namespace) == namespace_code(q.namespace)
+    if q.type_only then
+      case ty
+      when typedef() then matches = namespace_code(origin.namespace) == 0
+      when tag() then matches = namespace_code(origin.namespace) == 1
+      else matches = false
+      end
+    end
+    if origin.name ~= q.name or not matches then
       raise Failure("ClangProtocol", "unexpected C declaration in reply")
     end
-    const ty, layout? = self:ctype(0), self:layout()
     local bits: string? = nil
     if self:flag() then bits = self:text() end
     declarations[i] = cmodel.Declaration(origin, ty, layout, bits)
