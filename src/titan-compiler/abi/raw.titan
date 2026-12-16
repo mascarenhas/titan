@@ -10,6 +10,12 @@ function raw_signature(proto: c.Prototype): Signature
   return Signature(params as const {Rep}, nil)
 end
 
+--- An adoption callback returns a disposition. The enclosing C result and
+-- capture addresses live in the caller's opaque, nonescaping environment.
+function adopt_signature(): Signature
+  return Signature({pointer, collectable, collectable, pointer}, i32)
+end
+
 --- Exact private raw-address contract, including C argument/return tags,
 -- calling convention, variadicness and ABI attributes. Parameter labels do
 -- not change the physical C binding.
