@@ -95,6 +95,13 @@ static Udata *lose_election(lua_State *L) {
   return titan_runtime_publish(L, &earlier, unpublished);
 }
 
+static Udata *publish_candidate(lua_State *L) {
+  int fresh;
+  Udata *state = titan_runtime_begin(L, &earlier, candidate, sizeof(TitanModuleData), 5, &fresh);
+  CHECK(fresh);
+  return titan_runtime_publish(L, &earlier, state);
+}
+
 static Udata *failed_init(lua_State *L) {
   int fresh;
   titan_runtime_begin(L, &earlier, candidate, sizeof(TitanModuleData), 5, &fresh);
@@ -106,7 +113,7 @@ static Udata *failed_init(lua_State *L) {
 static void verify_imports(lua_State *L) {
   const TitanRuntimeModule *view = fixture_views_runtime();
   const TitanRuntimeMember *bound[COUNT(needs)];
-  TitanRuntimeMember shifted[5];
+  TitanRuntimeMember shifted[8];
   CHECK(view->member_count == COUNT(shifted));
   memcpy(shifted, view->members, sizeof(shifted));
   earlier = *view;
@@ -144,6 +151,15 @@ static void verify_imports(lua_State *L) {
   earlier.transfer = NULL;
   reject(L, &edge, "incompatible runtime descriptor");
   earlier.transfer = &empty;
+  /* Invalid slot assignments must not leak type-only rows through a module
+  ** metatable or leave behind a partially installed canonical provider. */
+  earlier.init = publish_candidate;
+  for (size_t i = 5; i < COUNT(shifted); ++i) {
+    shifted[i].slot = i == 5 ? 5 : 1;
+    reject(L, &edge, "invalid slot");
+    uninitialized(L);
+    shifted[i] = view->members[i];
+  }
   earlier.init = failed_init;
   reject(L, &edge, "rejected initializer");
   uninitialized(L);
@@ -177,6 +193,31 @@ static void verify_imports(lua_State *L) {
   CHECK(titan_runtime_import(L, &other, bound) == state);
   CHECK(lua_gettop(L) == 0);
   earlier.members = view->members;
+}
+
+static void exercise_shapes(lua_State *L, Udata *state) {
+  TitanRuntimeRequirement shapes[] = {
+    {"variant", SPAN("Some\0item:i64"), TITAN_RUNTIME_UNION, 0, NULL},
+    {"writer", SPAN("text\0write"), TITAN_RUNTIME_INTERFACE, 0, NULL},
+    {"variant", SPAN("count\0\1"), TITAN_RUNTIME_CLOSED_COUNT, 0, NULL},
+  };
+  const TitanRuntimeMember *bound[COUNT(shapes)];
+  TitanRuntimeImport request = edge;
+  request.requirements = shapes;
+  request.requirement_count = 2;  /* No exhaustiveness dependence. */
+  CHECK(titan_runtime_import(L, &request, bound) == state);
+  CHECK(bound[0]->slot == 1 && bound[1]->slot == TITAN_RUNTIME_NO_SLOT);
+  request.requirement_count = 3;
+  reject(L, &request, "incompatible member 'variant'");
+  shapes[2].key = (TitanStringConst)SPAN("count\0\2");
+  CHECK(titan_runtime_import(L, &request, bound) == state);
+  CHECK(bound[2]->slot == TITAN_RUNTIME_NO_SLOT);
+  request.requirement_count = 2;
+  shapes[1].key = (TitanStringConst)SPAN("write\0text");
+  reject(L, &request, "incompatible member 'writer'");
+  shapes[1].key = (TitanStringConst)SPAN("text\0write");
+  shapes[0].key = (TitanStringConst)SPAN("Some\0item:i64\0More");
+  reject(L, &request, "incompatible member 'variant'");
 }
 
 static void exercise_record(lua_State *L, Udata *state) {
@@ -317,6 +358,12 @@ static void lua_client(lua_State *L, const char *loader) {
   lua_pushstring(L, loader);
   lua_call(L, 2, 1);
   lua_setglobal(L, "m");
+  CHECK(luaL_dostring(L, "return m.variant.tag") == LUA_OK && lua_tointeger(L, -1) == 17);
+  lua_pop(L, 1);
+  CHECK(luaL_loadstring(L, "return m.writer") == LUA_OK);
+  CHECK(lua_pcall(L, 0, 0, 0) == LUA_ERRRUN);
+  CHECK(strstr(lua_tostring(L, -1), "does not exist"));
+  lua_pop(L, 1);
   CHECK(luaL_dostring(L, "return m.increment(7), m.seed") == LUA_OK);
   CHECK(lua_tointeger(L, -2) == 42 && lua_tointeger(L, -1) == 35);
   lua_pop(L, 2);
@@ -354,6 +401,7 @@ static int run(void) {
   CHECK(L && T && LUA_VERSION_RELEASE_NUM == 50501);
   verify_imports(L);
   Udata *state = fixture_views_runtime()->init(L);
+  exercise_shapes(L, state);
   exercise_record(L, state);
   transfer(L, state, T);
   exercise_handoff(L, state);

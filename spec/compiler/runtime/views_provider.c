@@ -134,6 +134,9 @@ static const TitanRuntimeMember members[] = {
    4, titan_cast_func(void *, increment), NULL, &function_key},
   {"raw", SPAN("c\0int"), TITAN_RUNTIME_RAW, 0, NO_SLOT, titan_cast_func(void *, raw), NULL, NULL},
   {"seed", SPAN("i64"), TITAN_RUNTIME_VARIABLE, TITAN_RUNTIME_CONST, 3, NULL, NULL, NULL},
+  {"variant", SPAN("Some\0item:i64"), TITAN_RUNTIME_UNION, 0, 1, NULL, NULL, NULL},
+  {"variant", SPAN("count\0\2"), TITAN_RUNTIME_CLOSED_COUNT, 0, NO_SLOT, NULL, NULL, NULL},
+  {"writer", SPAN("text\0write"), TITAN_RUNTIME_INTERFACE, 0, NO_SLOT, NULL, NULL, NULL},
 };
 
 void *fixture_views_symbols(const char *symbol);
@@ -153,6 +156,10 @@ Udata *fixture_views_init(lua_State *L) {
   lua_pushconstlightuserdata(L, &schemas[0]);
   lua_rawsetp(L, -2, TITAN_MT_TYPE);
   lua_setiuservalue(L, -2, 1);
+  lua_newtable(L);
+  lua_pushinteger(L, 17);
+  lua_setfield(L, -2, "tag");
+  lua_setiuservalue(L, -2, 2);
   lua_pushinteger(L, 35);
   lua_setiuservalue(L, -2, 4);
   restore(L, module, 0);

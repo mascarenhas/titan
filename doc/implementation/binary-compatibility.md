@@ -32,7 +32,15 @@ declaration keys are counted `TitanStringConst` byte spans, not C strings or
 hash-only identities. Declaration keys include fixed parameter names. A
 function's separate `callable_key` excludes them and is the structural tag
 in closure upvalue 1. A slot is the provider's zero-based UV index, never
-part of a semantic key. The nominal schemas are ordered by qualified name.
+part of a semantic key. A union publishes a statics slot and one complete
+public data shape: ordered names, tags and part signatures. Its distinct
+closed-count row has the same qualified name and no slot. An import selects
+the latter only if exhaustiveness affected control flow or definite
+assignment. An Interface carries its entire ordered field and method shape
+and never has a slot. The runtime checks these slot rules before exposing
+the module to Lua and again for the final elected bindings.
+
+The nominal schemas are ordered by qualified name.
 A field keeps its logical index, including any private gaps; its accessor
 and the nominal projector implement physical access. The declared and
 visible field counts remain distinct. Type parameters reference their

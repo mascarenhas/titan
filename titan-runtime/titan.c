@@ -2216,15 +2216,37 @@ static int titan_runtime_access(lua_State *L) {
     return 1;
 }
 
+/* An Interface has no Lua value. A union publishes its statics exactly once:
+** a closed-coverage proof shares its public name, never its mutable slot. */
+static void titan_member_slot(lua_State *L, const char *module,
+                              const TitanRuntimeMember *member, const Udata *state) {
+    int invalid;
+    switch (member->kind) {
+    case TITAN_RUNTIME_INTERFACE:
+    case TITAN_RUNTIME_CLOSED_COUNT:
+        invalid = member->slot != TITAN_RUNTIME_NO_SLOT;
+        break;
+    case TITAN_RUNTIME_VARIABLE:
+    case TITAN_RUNTIME_FUNCTION:
+    case TITAN_RUNTIME_UNION:
+        invalid = member->slot >= state->nuvalue;
+        break;
+    default:
+        invalid = member->slot != TITAN_RUNTIME_NO_SLOT && member->slot >= state->nuvalue;
+        break;
+    }
+    if (invalid)
+        luaL_error(L, "Titan module '%s' has invalid slot for '%s'", module, member->name);
+}
+
 static void titan_runtime_metatable(lua_State *L, const TitanRuntimeModule *view,
                                     Udata *module) {
     int map = 0;
     for (size_t i = 0; i < view->member_count; i++) {
         const TitanRuntimeMember *member = &view->members[i];
+        titan_member_slot(L, view->name, member, module);
         if (member->slot == TITAN_RUNTIME_NO_SLOT || member->kind == TITAN_RUNTIME_RAW ||
             strchr(member->name, '.') != NULL) continue;
-        if (member->slot >= module->nuvalue)
-            luaL_error(L, "Titan module '%s' has invalid slot for '%s'", view->name, member->name);
         if (!map) {
             luaL_checkstack(L, 5, "installing a Titan module metatable");
             lua_newtable(L);
@@ -2377,9 +2399,7 @@ Udata *titan_runtime_import(lua_State *L, const TitanRuntimeImport *edge,
     for (size_t i = 0; i < edge->requirement_count; i++) {
         const TitanRuntimeRequirement *want = &edge->requirements[i];
         const TitanRuntimeMember *have = titan_runtime_find(module, want);
-        if ((have->kind == TITAN_RUNTIME_VARIABLE || have->kind == TITAN_RUNTIME_FUNCTION)
-            && have->slot >= state->nuvalue)
-            luaL_error(L, "Titan module '%s' has invalid slot for '%s'", edge->name, want->name);
+        titan_member_slot(L, edge->name, have, state);
         if (want->raw_binding != NULL) {
             void *bound = __atomic_load_n(want->raw_binding, __ATOMIC_ACQUIRE);
             if (bound != NULL && bound != have->native)
