@@ -504,6 +504,37 @@ function CapturedOwners:public_view(name: string): types.InterfaceSnapshot?
   return nil
 end
 
+function test_explicit_interface_unwrap(_: test.Context)
+  const types_text = [[interface I size:integer end
+record Other n:integer end
+union Result none() end
+]]
+  const module = program(types_text .. [[function as_record(x:I):Other return x as Other end
+function as_union(x:I?):Result return x as Result end
+function test(x:I?):boolean return x is Other end]])
+  test.assert(#module.witnesses == 0)
+  const outputs = {"app.Other", "app.Result"}
+  for i = 1, 2 do
+    const fn = module.functions[#module.functions - 3 + i]
+    const value = returned(fn.body)
+    case value.kind when adjust(input, plan) then
+      test.assert(read_binding(input) == fn.parameters[1])
+      case plan when unwrap(target) then
+        test.assert(target:same(value.ty) and target:display() == outputs[i])
+      else raise "downcast created a wrapper" end
+    else raise "missing checked interface projection" end
+  end
+  const predicate = module.functions[#module.functions]
+  case returned(predicate.body).kind when type_test(input, target, plan) then
+    test.assert(read_binding(input) == predicate.parameters[1] and input.ty:display() == "app.I?")
+    case plan when unwrap(concrete) then test.assert(target:same(concrete) and target:display() == "app.Other")
+    else raise "missing receiver test" end
+  else raise "an optional interface test must not raise on nil" end
+  reject(types_text .. "function f(x:I):Other return x end", "TypeMismatch")
+  reject(types_text .. "function f(x:I):Other? return x as Other? end", "InvalidCast")
+  reject(types_text .. "interface J size:integer end function f(x:I):J return x as J end", "InvalidCast")
+end
+
 function test_disjoint_type_and_value_imports(_: test.Context)
   const provider = file("utils", [[View=3
 interface View size:integer end

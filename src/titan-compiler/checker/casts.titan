@@ -27,6 +27,16 @@ end
 
 local function State:written(from: types.Type, to: types.Type, span: source.Span, test_only: boolean): types.Adjustment?
   if from:same(to) then return types.Adjustment.scalar(types.Conversion.identity()) end
+  -- A written downcast tests the original concrete identity, not structural
+  -- satisfaction. In particular, `nil is R` through I? must not force I.
+  const iface? = nominal_owner(from:required())
+  const concrete? = nominal_owner(to)
+  if iface and is_interface(iface) and concrete and not is_interface(concrete) then
+    const shape? = self:shape(concrete)
+    if not shape then return nil end
+    self:require_entry(concrete.module, shape)
+    return types.Adjustment.unwrap(to)
+  end
   case from
   when value() then
     if guardable(to) then

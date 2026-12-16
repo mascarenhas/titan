@@ -231,6 +231,7 @@ union Adjustment
   view(target: Type)
   callable(CallableAdapter)
   wrapper(concrete: Type, interface_type: Type)
+  unwrap(concrete: Type)
   optional(absent: Absence, wrap_target: boolean, inner: Adjustment)
   array_freeze()
   array_check(qualifier: Qualifier)
