@@ -1,0 +1,179 @@
+--- The runtime elects relative carriers; physical file names and digests
+-- belong only to the build host. No candidate is loaded or executed.
+record Provider
+  const view: types.InterfaceSnapshot
+  const relative_path: string
+  const canonical_path: string
+  const digest: string
+  const shared: boolean
+end
+
+local record Image
+  const index: objects.Index
+  const shared: boolean
+  const digest: string
+end
+
+record Providers
+  local const files: Files
+  local const roots: const {string}
+  local const destination: target.TargetSpec
+  local const static_link: boolean
+  local const reader: metadata.Reader
+  local const images: {string: Image}
+  local remaining: integer
+end
+
+--- One reader and one byte allowance cover all candidates in this job.
+local const max_provider_bytes = 512 * 1024 * 1024
+
+function Providers.new(files: Files, roots: const {string}, destination: target.TargetSpec,
+                       static_link: boolean, reader: metadata.Reader): Providers
+  return { files = files, roots = roots, destination = destination, static_link = static_link,
+           reader = reader, images = {}, remaining = 2 * max_provider_bytes }
+end
+
+local function Providers:image(filename: string, shared: boolean, cancel: diagnostic.Cancel): Image
+  const previous? = self.images[filename]
+  if previous then
+    if shared ~= previous.shared then
+      raise Stop.failed({issue(filename, "InvalidObject", "provider container kind mismatch")})
+    end
+    return previous
+  end
+  local limit = max_provider_bytes
+  if self.remaining < limit then limit = self.remaining end
+  const bytes = take(self.files:read(filename, limit), cancel)
+  self.remaining = self.remaining - #bytes
+  const index = take(objects.index(bytes, self.destination, cancel, self.reader, not shared), cancel)
+  const hash = sha256.Context()
+  for offset = 1, #bytes, 65536 do
+    checkpoint(cancel)
+    local last = offset + 65535
+    if last > #bytes then last = #bytes end
+    hash:write(bytes, offset, last)
+  end
+  const image = Image(index, shared, hash:finish())
+  self.images[filename] = image
+  return image
+end
+
+local function Providers:claim(name: string, relative_path: string, filename: string, shared: boolean,
+                               cancel: diagnostic.Cancel): Provider?
+  const image = self:image(filename, shared, cancel)
+  case take(image.index:lookup(name), cancel)
+  when absent() then return nil
+  when public(envelope) then
+    const view = take(metadata.read_public(envelope, name, self.destination, self.reader, cancel), cancel)
+    return Provider(view, path.to_slash(relative_path), filename, image.digest, shared)
+  end
+catch
+  if not (error is Stop) then raise end
+  case error as Stop
+  when cancelled() then raise
+  when failed(issues) then
+    const reasons: {diagnostic.Issue} = {}
+    for i = 1, #issues do
+      case issues[i].reason
+      when located() then reasons[i] = issues[i]
+      when external(_, label, message) then reasons[i] = issue(filename, label, message)
+      end
+    end
+    raise Stop.failed(reasons as const {diagnostic.Issue})
+  end
+end
+
+local function candidates(name: string, extension: string): const {string}
+  const names: {string} = {}
+  const stem = relative(name)
+  local start = 1
+  while true do
+    const slash? = strings.find(stem, path.separator, start)
+    if not slash then break end
+    names[#names + 1] = strings.sub(stem, 1, slash - 1) .. extension
+    start = slash + 1
+  end
+  names[#names + 1] = stem .. extension
+  return names as const {string}
+end
+
+local function Providers:pass(name: string, extension: string, cancel: diagnostic.Cancel): Provider?
+  const paths = candidates(name, extension)
+  const occupied: {string: boolean} = {}
+  for i = 1, #self.roots do
+    for j = 1, #paths do
+      const relative_path = paths[j]
+      if not occupied[relative_path] then
+        checkpoint(cancel)
+        const candidate = path.join(self.roots[i], relative_path)
+        case take(self.files:inspect(candidate), cancel)
+        when missing() then
+        when directory() then
+          raise Stop.failed({issue(candidate, "ProviderKind", "compiled module candidate is a directory")})
+        when file(canonical) then
+          occupied[relative_path] = true
+          const provider? = self:claim(name, relative_path, canonical, extension ~= ".a", cancel)
+          if provider then return provider end
+          if j == #paths then
+            raise Stop.failed({issue(candidate, "MissingMarkers", "exact compiled module has no claim for '" .. name .. "'")})
+          end
+        end
+      end
+    end
+  end
+  return nil
+end
+
+local function Providers:find(name: string, cancel: diagnostic.Cancel): Provider?
+  case self.destination.object_format
+  when coff() then
+    if self.static_link then raise Stop.failed({issue(nil, "StaticTarget", "Windows does not support static providers")}) end
+    return self:pass(name, ".dll", cancel)
+  when wasm() then return self:pass(name, ".a", cancel)
+  else
+    if not self.static_link then
+      const shared? = self:pass(name, ".so", cancel)
+      if shared then return shared end
+    end
+    return self:pass(name, ".a", cancel)
+  end
+end
+
+-- A dormant archive sibling does not demand its dependencies, but its
+-- physical definition still conflicts with an independently selected owner.
+-- Rebuild the set from final reachable bindings, never speculative probes.
+local function Providers:validate(bindings: {Binding}, cancel: diagnostic.Cancel)
+  const selected: {string: Binding}, carried: {string: string}, seen: {string: boolean} = {}, {}, {}
+  for i = 1, #bindings do selected[bindings[i].name] = bindings[i] end
+  for i = 1, #bindings do
+    const provider? = bindings[i].provider
+    if provider and not provider.shared and not seen[provider.canonical_path] then
+      const file = provider.canonical_path
+      seen[file] = true
+      const names = self.images[file].index.names
+      for j = 1, #names do
+        checkpoint(cancel)
+        const name = names[j]
+        const prior?, binding? = carried[name], selected[name]
+        if prior and prior ~= file or binding and (not binding.provider or binding.provider.canonical_path ~= file) then
+          raise Stop.failed({issue(file, "DuplicateOwner", "archive contains independently selected module '" .. name .. "'")})
+        end
+        carried[name] = file
+      end
+    end
+  end
+end
+
+-- A later explicit reference can replace an ordinary dependency that was
+-- selected earlier. Compare semantic projections, not TTMD or native layouts.
+local function same_projection(a: types.InterfaceSnapshot, b: types.InterfaceSnapshot): boolean
+  if a.name ~= b.name or a.abi_key ~= b.abi_key then return false end
+  const x, y = metadata.inventory(a), metadata.inventory(b)
+  if #x ~= #y then return false end
+  for i = 1, #x do
+    const left, right = x[i], y[i]
+    if left.name ~= right.name or left.kind ~= right.kind or left.flags ~= right.flags or
+       left.key ~= right.key or left.callable_key ~= right.callable_key then return false end
+  end
+  return true
+end

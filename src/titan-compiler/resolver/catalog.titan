@@ -95,6 +95,10 @@ end
 local function Graph:seed(current: Job, owner: string, edits: const {analysis.Overlay})
   -- Unchanged dependencies are already checked. An edit invalidates its
   -- consumers in dependency order. A new family member requires reselection.
+  for i = 1, #self.bindings do
+    const binding = self.bindings[i]
+    if binding.provider then current.selected[binding.name] = State.compiled(binding.provider) end
+  end
   const changed: {string: boolean} = {[owner] = true}
   for i = 1, #edits do
     const module? = self.catalog.owners[edits[i]:path()]
