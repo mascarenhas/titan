@@ -115,6 +115,7 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = proc
       for (let i = 0; i < count; i++) {
         const name = job.text();
         expect(/^[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:a|o|in)$/.test(name), 'invalid link input');
+        if (op !== 4) expect(!name.endsWith('.in'), 'invalid link input');
         const file = join(stage, name);
         const data = job.field();
         if (op === 1) expect(name.endsWith('.o'), 'archive input is not a flat object');
@@ -137,7 +138,7 @@ export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = proc
         extra.push(`-l${name}`);
       }
       job.end();
-      const output = join(stage, 'result');
+      const output = join(stage, browser && op === 3 ? 'image.wasm.in' : 'result');
       const run = (program, args) => execFileSync(program, args, { stdio: ['ignore', 'ignore', 'inherit'] });
       if (op === 1) run(ar, ['rcsD', output, ...inputs]);
       if (op === 2) {
