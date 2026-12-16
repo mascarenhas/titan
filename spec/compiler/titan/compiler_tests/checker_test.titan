@@ -493,6 +493,67 @@ function test_case_flow_and_hidden_inventory(_: test.Context)
   reject("function f() case 42 when a() then end end", "CaseType")
 end
 
+local record CapturedOwners
+  const view: types.InterfaceSnapshot
+  reads: integer
+end
+
+function CapturedOwners:public_view(name: string): types.InterfaceSnapshot?
+  self.reads = self.reads + 1
+  if name == self.view.name then return self.view end
+  return nil
+end
+
+function test_transitive_public_owners(_: test.Context)
+  const owner = library([[record Row local private_field:string n:integer end
+function Row:get():integer return self.n end
+local function Row:hidden():string return self.private_field end
+union Token known(integer) local missing() end]])
+  const module = ok(checker.assemble("facade", {parse(file("facade", [[local base=import "utils"
+function read(x:base.Row):base.Row return x end
+function id(v:base.Token):base.Token return v end
+function row():base.Row raise "no rows" end
+function token():base.Token raise "no tokens" end]], 2))}))
+  const api = checked(inspect(module, {owner:source_view()})):source_view()
+  const prefix = "local facade=import 'facade.titan' "
+  const catalog = CapturedOwners(owner:declared_interface(), 0)
+  const unused = assemble(file("unused", prefix .. "function ignore() facade.row() end", 1))
+  const light = checked(ok(checker.check(unused, {api}, destination(), nil, After(nil), nil, catalog)))
+  test.assert(#light:declared_interface().imports == 1 and catalog.reads == 0)
+  const text = prefix .. [[function run():integer
+  local row=facade.row()
+  case facade.token() when known(n) then return row:get()+row.n+n end
+  return 0
+end]]
+  const input = assemble(file("client", text, 3))
+  const client = checked(ok(checker.check(input, {api}, destination(), nil, After(nil), nil, catalog)))
+  const deps = client:declared_interface().imports
+  test.assert(catalog.reads == 1 and #deps == 2 and deps[1].name == "facade" and deps[1].source_required)
+  test.assert(deps[2].name == "utils" and not deps[2].source_required and #client:source_shapes() == 0)
+  local method, record_use, token = false, false, false
+  for i = 1, #client.requirements do
+    case client.requirements[i]
+    when callable(fn, private) then
+      if fn.module == "utils" then method = fn:qualified_name() == "Row.get" and private == false end
+    when record_shape(_, fields) then record_use = #fields == 1 and fields[1].name == "n"
+    when union_shape(_, variants) then token = #variants == 1 and variants[1].name == "known"
+    end
+  end
+  test.assert(method and record_use and token)
+  const invalid = {"facade.row().private_field", "facade.row():hidden()", "utils.row()"}
+  const labels = {"MissingField", "UnknownMethod", "UndeclaredVariable"}
+  for i = 1, #invalid do
+    const tree = assemble(file("bad", prefix .. "function f() local x=" .. invalid[i] .. " end", 4))
+    expect_error(ok(checker.check(tree, {api}, destination(), nil, After(nil), nil, catalog)), labels[i])
+  end
+  const with_hole = assemble(file("hole", prefix .. "function f() local x=facade.row().hole end", 5))
+  const src = with_hole.files[1].file
+  const first = strings.find(src.bytes, "hole")
+  const observation = ok(checker.observe(with_hole, {api}, destination(), source.Span(src, first, first + 4),
+                                         After(nil), nil, nil, catalog))
+  test.assert(#observation.suggestions == 1 and observation.suggestions[1].name == "n")
+end
+
 function test_source_only_requirements(_: test.Context)
   const decls = [[local function secret() end
 function visible() end

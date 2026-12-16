@@ -178,6 +178,12 @@ record CallPlan
   const application: types.Application?
 end
 
+--- A read-only projection of the selected module's transitive dependencies.
+-- Never supplies a lexical name, a private declaration or a live loader.
+interface Catalog
+  function public_view(name: string): types.InterfaceSnapshot?
+end
+
 union Imported
   public(types.InterfaceSnapshot)
   source(public_view: types.InterfaceSnapshot, private_entries: const {types.Export},

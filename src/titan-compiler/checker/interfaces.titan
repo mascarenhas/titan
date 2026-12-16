@@ -20,6 +20,7 @@ local function State:source_visible(module: string): boolean
 end
 
 local function State:shape(owner: types.Owner): types.Export?
+  self:recover_owner(owner.module)
   const key = owner_key(owner)
   if self:source_visible(owner.module) then
     const hidden? = self.private_owners[key]
@@ -29,6 +30,7 @@ local function State:shape(owner: types.Owner): types.Export?
 end
 
 local function State:member(owner: types.Owner, name: string): types.Callable?
+  self:recover_owner(owner.module)
   const key = member_key(owner, name)
   if self:source_visible(owner.module) then
     const hidden? = self.defs.private_members[key]

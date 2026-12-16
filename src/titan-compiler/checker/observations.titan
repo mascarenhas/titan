@@ -120,9 +120,9 @@ end
 
 function observe(module: syntax.ModuleSyntax, imports: const {Imported}, target: target.TargetSpec,
                  hole: source.Span, cancel: diagnostic.Cancel, foreign_config: ForeignConfig?,
-                 catalog: cmodel.Answer?): diagnostic.Result<|Observation|>
+                 catalog: cmodel.Answer?, public_catalog: Catalog?): diagnostic.Result<|Observation|>
   const probe = Probe(hole, nil, {})
-  const state = run(module, imports, target, probe, cancel, foreign_config, catalog)
+  const state = run(module, imports, target, probe, cancel, foreign_config, catalog, public_catalog)
   if state:cancelled() then return diagnostic.Result.cancelled() end
   return diagnostic.Result.ok(Observation(probe.lookup, #state.issues > 0, probe.items as const {Suggestion}))
 end

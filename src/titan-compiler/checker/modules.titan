@@ -91,18 +91,18 @@ local function State:source_entry(item: types.Export)
   end
 end
 
-local function State:import_entries(members: Scope, module: string, entries: const {types.Export},
-                                     docs: {string: types.Document}, owners: {string: types.Export})
+local function State:import_entries(members: Scope?, module: string, entries: const {types.Export},
+                                     docs: {string: types.Document}?, owners: {string: types.Export})
   for i = 1, #entries do
     const item = entries[i]
     if owners == self.private_owners then self:source_entry(item) end
     const name = item:name()
     local publish = true
     case item
-    when record_type(owner) then owners[owner_key(owner)] = item; members:add_type(item)
-    when union_type(owner) then owners[owner_key(owner)] = item; members:add_type(item)
-    when interface_type(owner) then owners[owner_key(owner)] = item; members:add_type(item)
-    when alias() then members:add_type(item)
+    when record_type(owner) then owners[owner_key(owner)] = item; if members then members:add_type(item) end
+    when union_type(owner) then owners[owner_key(owner)] = item; if members then members:add_type(item) end
+    when interface_type(owner) then owners[owner_key(owner)] = item; if members then members:add_type(item) end
+    when alias() then if members then members:add_type(item) end
     when func(fn) then
       if fn.owner then
         const index = owners == self.owners and self.defs.members or self.defs.private_members
@@ -110,7 +110,9 @@ local function State:import_entries(members: Scope, module: string, entries: con
         publish = false
       end
     end
-    if publish then members:put(Symbol(name, SymbolKind.declaration(module, item), nil, docs[name], #members.ordered + 1)) end
+    if publish and members then
+      members:put(Symbol(name, SymbolKind.declaration(module, item), nil, docs[name], #members.ordered + 1))
+    end
   end
 end
 
@@ -157,6 +159,13 @@ local function State:import_module(alias: syntax.Identifier, path: string, span:
       if #headers > 0 or #raw > 0 then self:foreign_unit():inherit(name, members, first, headers, raw) end
     end
   end
+  self:include_layouts(view)
+  self.registered[name] = true
+  self.imports[#self.imports + 1] = types.Import(name, required)
+  self.top:put(Symbol(alias.text, SymbolKind.namespace(name, members), alias.span, nil, order))
+end
+
+local function State:include_layouts(view: types.InterfaceSnapshot)
   for i = 1, #view.layouts do
     const layout = view.layouts[i]
     const key = owner_key(layout.owner)
@@ -165,8 +174,17 @@ local function State:import_module(alias: syntax.Identifier, path: string, span:
       self.layouts[#self.layouts + 1] = layout
     end
   end
-  self.imports[#self.imports + 1] = types.Import(name, required)
-  self.top:put(Symbol(alias.text, SymbolKind.namespace(name, members), alias.span, nil, order))
+end
+
+-- Keep the owner lookup independent of lexical imports. Memoize misses
+-- within this check only; even a completion probe sees just its own catalog.
+local function State:recover_owner(module: string)
+  if not self.catalog or module == self.module.name or self.registered[module] ~= nil then return end
+  self.registered[module] = false
+  const view? = self.catalog:public_view(module)
+  if not view or view.name ~= module or view.abi_key ~= self.destination.abi_key then return end
+  self:import_entries(nil, module, view.exports, nil, self.owners)
+  self:include_layouts(view)
 end
 
 local function State:load_imports(imports: const {Imported})
@@ -337,14 +355,14 @@ end
 
 local function run(module: syntax.ModuleSyntax, imports: const {Imported}, destination: target.TargetSpec,
                    probe: Probe?, cancel: diagnostic.Cancel, config: ForeignConfig?,
-                   catalog: cmodel.Answer?): (State, CheckedModule?)
+                   catalog: cmodel.Answer?, public_catalog: Catalog?): (State, CheckedModule?)
   const state: State = {
     module = module, destination = destination, cancel = cancel, top = scope(nil), first = {}, defs = definitions(),
     issues = {}, facts = {}, imports = {}, layouts = {}, layout_owners = {},
     witnesses = {}, checking_pairs = {}, frontier = nil,
     requirements = {}, required = {}, nominals = {}, owners = {},
     private_owners = {}, imported_shapes = {}, source_orders = {}, source_calls = {}, source_variables = {},
-    probe = probe, c = nil, stopped = false,
+    catalog = public_catalog, registered = {}, probe = probe, c = nil, stopped = false,
   }
   if state:cancelled() then return state, nil end
   state:reserve()
@@ -364,10 +382,10 @@ end
 -- The optional query service is borrowed; scalar syntax never opens a C job.
 function check(module: syntax.ModuleSyntax, imports: const {Imported}, target: target.TargetSpec,
                queries: cmodel.Queries?, cancel: diagnostic.Cancel,
-               foreign_config: ForeignConfig?): diagnostic.Result<|Check|>
+               foreign_config: ForeignConfig?, public_catalog: Catalog?): diagnostic.Result<|Check|>
   local catalog: cmodel.Answer?
   while true do
-    const state, checked? = run(module, imports, target, nil, cancel, foreign_config, catalog)
+    const state, checked? = run(module, imports, target, nil, cancel, foreign_config, catalog, public_catalog)
     if state:cancelled() then return diagnostic.Result.cancelled() end
     if checked then return diagnostic.Result.ok(Check(checked, {}, state.facts as const {Fact})) end
     const unit? = state.c

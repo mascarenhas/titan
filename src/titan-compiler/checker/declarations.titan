@@ -283,7 +283,7 @@ local function State:owner_scheme(owner: types.Owner): types.Scheme?
     const context? = self.defs.parameters[owner.name]
     return context and context.scheme
   end
-  const item? = self.owners[owner_key(owner)] or self.private_owners[owner_key(owner)]
+  const item? = self:shape(owner)
   return item and item:scheme()
 end
 
