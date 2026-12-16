@@ -272,7 +272,9 @@ local function c_display(ty: cmodel.CType): string
   when typedef(origin) then return origin.name
   when c_bool() then return "bool"
   when void_type() then return "void"
+  when plain_char() then return "char"
   when integer(rank, _, signed) then
+    if rank == 1 and signed then return "signed char" end
     const name = integer_names[rank]
     return signed and name or "unsigned " .. name
   when floating(kind) then

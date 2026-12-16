@@ -293,6 +293,43 @@ end]])
   else raise "missing home" end
 end
 
+function test_character_identity(_: test.Context)
+  const prefix = 'foreign import "invoke.h"\n'
+  const module = checked(inspect(parse("app", prefix .. [[function read(p: foreign const *char,
+  s: foreign const *signed char, u: foreign const *unsigned char): integer
+  ffi.take_bytes(p, s, u)
+  local c: foreign char = 1
+  return ffi.echo_char(c) as integer
+end]]), {}))
+  const fn = module.functions[1]
+  const spellings = {"foreign const *char", "foreign const *signed char", "foreign const *unsigned char"}
+  for i = 1, #spellings do
+    const ty = fn.parameters[i].ty
+    test.assert(ty:display() == spellings[i])
+    for j = 1, #spellings do test.assert(ty:same(fn.parameters[j].ty) == (i == j)) end
+  end
+  case c.normalized(declaration(module, "echo_char").ty)
+  when function_type(proto) then
+    case proto.inputs[1]
+    when plain_char(signed) then test.assert(signed == destination().spec.runtime_layout:scalar("char").signed)
+    else raise "collapsed plain char parameter" end
+    test.assert(proto.result:same(proto.inputs[1]))
+  else raise "expected a C function" end
+  const callback = "local foreign function read(p: const *"
+  const suffix = "): int return 1 end\nfunction f(): integer return ffi.read_char(read) as integer end"
+  const valid = checked(inspect(parse("app", prefix .. callback .. "char" .. suffix), {}))
+  const actual = call(returned(valid.functions[1].body)).actuals[1].expr
+  case actual.kind
+  when function_address(entry) then test.assert(entry == valid.raw_functions[1].symbol)
+  else raise "lost the matching char callback" end
+  const mismatches = {"signed char", "unsigned char"}
+  for i = 1, #mismatches do
+    const invalid = parse("app", prefix .. callback .. mismatches[i] .. suffix)
+    const problem = rejection(inspect(invalid, {}), "TypeMismatch")
+    test.assert(problem.span:text() == "read")
+  end
+end
+
 function test_qualified_storage(_: test.Context)
   const prefix = 'foreign import "invoke.h"\n'
   const module = checked(inspect(parse("app", prefix .. [[function read(): integer

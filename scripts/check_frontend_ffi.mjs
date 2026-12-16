@@ -20,7 +20,7 @@ const settings = {
   TITAN_FFI_BACKEND: realpathSync('spec/backend'),
 };
 const suite = 'compiler_tests.checker_ffi_test';
-const expected = ['aggregate_plans', 'callback_and_aliases', 'closed_completion', 'counter_calls',
+const expected = ['aggregate_plans', 'callback_and_aliases', 'character_identity', 'closed_completion', 'counter_calls',
   'foreign_diagnostics', 'qualified_storage', 'query_recovery', 'transitive_copies', 'variadic_and_layout_closure']
   .map(name => `${suite}.test_${name}`);
 

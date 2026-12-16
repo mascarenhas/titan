@@ -17,6 +17,9 @@ local function State:c_builtin(name: string, at: source.Span): cmodel.CType?
     self:problem(at, "MissingScalar", "target has no C integer layout for '" .. name .. "'")
     return nil
   end
+  -- Plain char is a third C type, even when it shares both representation
+  -- and signedness with one of the two explicitly signed character types.
+  if name == "char" then return cmodel.CType.plain_char(scalar.signed) end
   return cmodel.CType.integer(scalar.rank, scalar.bits, scalar.signed)
 end
 
@@ -94,6 +97,7 @@ end
 local function accepts_c(from: types.Type, to: cmodel.CType): boolean
   case cmodel.normalized(to)
   when integer() then return from:same(integer_type)
+  when plain_char() then return from:same(integer_type)
   when floating() then return from:same(float_type) or from:same(integer_type)
   when c_bool() then return from:same(boolean_type) or from:same(integer_type)
   when pointer() then return from:same(nil_type)
@@ -104,6 +108,7 @@ end
 local function from_c(from: cmodel.CType, to: types.Type): boolean
   case cmodel.normalized(from)
   when integer() then return to:same(integer_type)
+  when plain_char() then return to:same(integer_type)
   when floating() then return to:same(float_type)
   when c_bool() then return to:same(boolean_type) or to:same(integer_type)
   when pointer() then return to:same(boolean_type)
@@ -114,6 +119,7 @@ end
 local function c_numeric(ty: cmodel.CType): boolean
   case cmodel.normalized(ty)
   when integer() then return true
+  when plain_char() then return true
   when floating() then return true
   when c_bool() then return true
   else return false

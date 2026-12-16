@@ -16,5 +16,10 @@ typedef const int ReadOnly;
 typedef volatile int Watched;
 int observe(const int *read_only, volatile int *watched);
 void modify(int *value);
+char echo_char(char value);
+void take_bytes(const char *plain, const signed char *signed_bytes,
+                const unsigned char *unsigned_bytes);
+typedef int (*ReadChar)(const char *bytes);
+int read_char(ReadChar action);
 
 #endif
