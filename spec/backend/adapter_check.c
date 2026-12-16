@@ -24,6 +24,13 @@ void raw_fresh(int *dst, const int *value) { *dst = *value + 2; }
 static jmp_buf landing;
 static int home;
 
+void get_mark(char (**address)[3]);
+void call_escape(const int *code);
+void escape(int code) {
+    home = code;
+    longjmp(landing, 1);
+}
+
 Pair combine(Pair p, Small n, _Bool plus) {
     p.x += plus ? n : -n;
     p.d *= 0.5;
@@ -131,6 +138,14 @@ int check(void) {
     *p = 40;
     read_value(&b);
     if (b != 58 || *p != 41) return 48;
+    char (*literal)[3] = NULL;
+    get_mark(&literal);
+    if (!literal || memcmp(*literal, "ok", 3)) return 50;
+    if (!setjmp(landing)) {
+        call_escape(&marker);
+        return 51;
+    }
+    if (home != 123) return 52;
     if (!setjmp(landing)) {
         call_jump(&first, &second);
         return 11;

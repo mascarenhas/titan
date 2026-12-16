@@ -310,9 +310,12 @@ public:
                 Sema::ContextRAII enter(sema, entry);
                 Expr *dest = ref(entry->getParamDecl(0));
                 if (spec.direction == TITAN_CLANG_PLACE) {
-                    if (designator->isModifiableLvalue(ctx) != Expr::MLV_Valid ||
+                    // Array lvalues (including string literal macros) can
+                    // decay or supply a const address, but are never assignable.
+                    bool array = designator->isLValue() && designator->getType()->isArrayType();
+                    if ((!array && designator->isModifiableLvalue(ctx) != Expr::MLV_Valid) ||
                         designator->refersToBitField()) {
-                        error = "expected a writable addressable C lvalue";
+                        error = std::string("expected a writable addressable C lvalue: ") + spec.declaration;
                         return nullptr;
                     }
                     auto address = sema.BuildUnaryOp(nullptr, loc, UO_AddrOf, designator);
@@ -371,7 +374,13 @@ public:
             error = std::string("expected a C function prototype: ") + spec.declaration;
             return nullptr;
         }
-        if (!witness.isNull() && !ctx.hasSameType(signature, witness)) {
+        // A named declaration's noreturn annotation governs control flow,
+        // not its argument ABI. Compare only the structural witness but
+        // invoke the actual attributed declaration.
+        auto abi = signature;
+        if (!inverse && fn->getNoReturnAttr())
+            abi = QualType(ctx.adjustFunctionType(fn, fn->getExtInfo().withNoReturn(false)), 0);
+        if (!witness.isNull() && !ctx.hasSameType(abi, witness)) {
             error = std::string("C prototype does not match checked signature: ") + spec.declaration;
             return nullptr;
         }

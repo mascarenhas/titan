@@ -34,6 +34,8 @@ static uint8_t text_signature[] = {
 static const uint8_t bytes_signature[] = {
     1, 0, 0, 2, 3, 32, 0, 0, 0, 1, 1, 0, 0, 0, 4, 5, 1, 0, 2, 1, 8, 0, 0, 0, 1, 0, 0, 0, 0
 };
+static uint8_t literal_address[] = {0, 1,0,0,0, 4,6,3,0,0,0, 10,1};
+static const uint8_t abort_signature[] = {1, 0,0,0, 1,0,0,0, 2,3,32,0,0,0,1, 0,0,0,0};
 static const uint8_t scalar[] = {0, 1,0,0,0, 2,3,32,0,0,0,1};
 static const uint8_t address[] = {0, 1,0,0,0, 4, 2,3,32,0,0,0,1};
 static const titan_clang_adapter adapters[] = {
@@ -43,6 +45,8 @@ static const titan_clang_adapter adapters[] = {
     {TITAN_CLANG_FORWARD, "rotate", "call_large", NULL, 0},
     {TITAN_CLANG_FORWARD, "promoted", "call_variadic", extras, COUNT(extras)},
     {TITAN_CLANG_FORWARD, "legacy", "call_legacy", unprototyped, COUNT(unprototyped)},
+    {TITAN_CLANG_PLACE, "MARK", "get_mark", literal_address, COUNT(literal_address)},
+    {TITAN_CLANG_FORWARD, "escape", "call_escape", abort_signature, COUNT(abort_signature)},
     {TITAN_CLANG_FORWARD, "write_then_jump", "call_jump", NULL, 0},
     {TITAN_CLANG_FORWARD, "next_count", "count_a", NULL, 0},
     {TITAN_CLANG_FORWARD, "next_count", "count_b", NULL, 0},
@@ -117,7 +121,8 @@ int main(int argc, char **argv) {
     LLVMSetTarget(module, triple);
     LLVMSetModuleDataLayout(module, layout);
     raw_invert(module);
-    static const char source[] = "#include <adapter.h>\nextern int legacy();\n";
+    static const char source[] = "#include <adapter.h>\nextern int legacy();\n#define MARK \"ok\"\n"
+                                 "extern void escape(int) __attribute__((noreturn));\n";
     titan_clang_request request = {
         .driver = argv[1], .triple = triple, .filename = "adapters.c",
         .source = source, .source_length = sizeof(source) - 1,
@@ -150,6 +155,7 @@ int main(int argc, char **argv) {
                "does not match checked signature");
     }
     text_signature[19] = strcmp(argv[3], "O0") == 0;
+    literal_address[COUNT(literal_address) - 1] = text_signature[19];
     text_signature[19] ^= 1;
     reject(request, (titan_clang_adapter){TITAN_CLANG_FORWARD, "take_str", "wrong", text_signature, COUNT(text_signature)},
            "invalid C adapter signature");
