@@ -1,0 +1,813 @@
+-- Portable dual-host migration regressions for spec/driver_spec.lua Batch 3A:
+-- target source selection & stdlib compositions, compiled-interface validation
+-- (constructors, Array qualifiers, C99 descriptors), and build preflight
+-- (main alias resolution, generic main refusal, -c multi-main, prefixes, stems).
+local test = import "test"
+local path = import "path"
+local protobuf = import "protobuf"
+local strings = import "string"
+local analysis = import "titan-compiler.analysis"
+local backend = import "titan-compiler.backend"
+local build = import "titan-compiler.build"
+local checker = import "titan-compiler.checker"
+local cmodel = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local objects = import "titan-compiler.objects"
+local resolver = import "titan-compiler.resolver"
+local sha256 = import "titan-compiler.sha256"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+local verifier = import "titan-compiler.verifier"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+local const active = Active()
+
+local function issue_label(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem.label
+  when external(_, code) then return code
+  end
+end
+
+local function expect_ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(data) then return data
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem.label .. ": " .. problem.message
+    when external(_, code, text) then raise code .. ": " .. text
+    end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function expect_failed<|T|>(result: diagnostic.Result<|T|>, code: string)
+  case result
+  when failed(issues) then test.assert(#issues > 0 and issue_label(issues[1]) == code, issue_label(issues[1]))
+  else raise "expected " .. code end
+end
+
+local function wasm_spec(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "wasi", "", "c", "exnref", "static",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true),
+       target.Scalar("lua_Number", 64, 8, 0, true)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  return target.TargetSpec(target.SourceLabel.browser(), "wasm32-unknown-wasip1", "generic", {"+bulk-memory"},
+      "e-p:32:32", target.ObjectFormat.wasm(), 32, 32, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function wasm_pack(): target.TargetPack
+  return target.TargetPack(wasm_spec(), "", "", {}, {}, {}, {}, {}, {}, strings.rep("k", 32))
+end
+
+-- Counting/fault-injecting Files wrapper to prove inactive files are never read
+-- and selected read/list failures do not silently fall back to later roots.
+local record CountingFiles
+  const inner: resolver.Files
+  const reads: {string: integer}
+  const fail_read: {string: boolean}
+  const fail_list: {string: boolean}
+end
+
+function CountingFiles:inspect(filename: string): diagnostic.Result<|resolver.Entry|>
+  return self.inner:inspect(filename)
+end
+
+function CountingFiles:list(directory: string): diagnostic.Result<|const {string}|>
+  const key = path.to_slash(path.normalize(directory))
+  if self.fail_list[key] then
+    return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
+      diagnostic.Reason.external(directory, "FileAccess", "injected list failure"))})
+  end
+  return self.inner:list(directory)
+end
+
+function CountingFiles:read(filename: string, limit: integer): diagnostic.Result<|string|>
+  const key = path.to_slash(path.normalize(filename))
+  self.reads[key] = (self.reads[key] or 0) + 1
+  if self.fail_read[key] then
+    return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
+      diagnostic.Reason.external(filename, "FileAccess", "injected read failure"))})
+  end
+  return self.inner:read(filename, limit)
+end
+
+local function basenames(unit: resolver.Unit): {string}
+  const out: {string} = {}
+  for i = 1, #unit.files do out[i] = path.basename(unit.files[i].canonical_path) end
+  return out
+end
+
+local function same_list(actual: {string}, expected: const? {string}): boolean
+  if #actual ~= #expected then return false end
+  for i = 1, #expected do
+    if actual[i] ~= expected[i] then return false end
+  end
+  return true
+end
+
+local function checked_of(g: resolver.Graph, name: string): checker.CheckedModule
+  for i = 1, #g.ordered do
+    if g.ordered[i].unit.name == name then return g.ordered[i].checked end
+  end
+  raise "missing checked module " .. name
+end
+
+local function select_unit(files: resolver.Files, roots: const {string}, label: target.SourceLabel, name: string): resolver.Unit
+  const src = expect_ok(resolver.sources(files, roots, label, {}))
+  case expect_ok(src:select(name, active))
+  when selected(unit) then return unit
+  else raise "missing module " .. name end
+end
+
+local function assert_missing(files: resolver.Files, roots: const {string}, label: target.SourceLabel, name: string)
+  const src = expect_ok(resolver.sources(files, roots, label, {}))
+  case expect_ok(src:select(name, active))
+  when missing() then
+  else raise "expected missing module " .. name end
+end
+
+-- L239, L270, L14309, L14731, L14754, L14772, L14794, L14805, L14830, L14877, L14887:
+-- Complete target-row selection, reserved suffixes, order preservation, zero inactive reads,
+-- terminal selected I/O errors, and logical stems.
+function test_target_source_selection_rows_and_reserved_suffixes(_: test.Context)
+  const labels: const {target.SourceLabel} = {
+    target.SourceLabel.linux(),
+    target.SourceLabel.darwin(),
+    target.SourceLabel.windows(),
+    target.SourceLabel.browser(),
+  }
+  const label_names: const {string} = {"linux", "darwin", "windows", "browser"}
+
+  -- 1. Every target row selects <name>.<target>.titan -> <name>.native.titan (if native) -> <name>.titan,
+  -- and keeps logical output_stem independent of physical variant filename.
+  for idx = 1, #labels do
+    const lbl, name = labels[idx], label_names[idx]
+    const all_files = resolver.memory({
+      ["src/choice.titan"] = "x = 0\n",
+      ["src/choice.native.titan"] = "x = 1\n",
+      ["src/choice.linux.titan"] = "x = 2\n",
+      ["src/choice.darwin.titan"] = "x = 3\n",
+      ["src/choice.windows.titan"] = "x = 4\n",
+      ["src/choice.browser.titan"] = "x = 5\n",
+      ["src/only.browser.titan"] = "y = 9\n",
+    })
+    const u1 = select_unit(all_files, {"src"}, lbl, "choice")
+    test.assert(path.basename(u1.files[1].canonical_path) == "choice." .. name .. ".titan")
+    test.assert(u1.output_stem == path.normalize("choice"))
+
+    -- Removing exact target file falls back to native (for OS targets) or shared default (for browser).
+    const without_exact = expect_ok(resolver.sources(all_files, {"src"}, lbl,
+        {analysis.Overlay.remove(path.normalize("src/choice." .. name .. ".titan"))}))
+    case expect_ok(without_exact:select("choice", active))
+    when selected(u2) then
+      const expected = name == "browser" and "choice.titan" or "choice.native.titan"
+      test.assert(path.basename(u2.files[1].canonical_path) == expected)
+      test.assert(u2.output_stem == path.normalize("choice"))
+    else raise "fallback missing for " .. name end
+
+    if name == "browser" then
+      const only = select_unit(all_files, {"src"}, lbl, "only")
+      test.assert(path.basename(only.files[1].canonical_path) == "only.browser.titan")
+      test.assert(only.output_stem == path.normalize("only"))
+    else
+      assert_missing(all_files, {"src"}, lbl, "only")
+    end
+  end
+
+  -- 2. Reserved suffix classification without mutating dotted names (L239, L14794).
+  const suffix_files = resolver.memory({
+    ["src/linux/linux.titan"] = "a = 1\n",
+    ["src/linux/linux.native.titan"] = "a = 2\n",
+    ["src/linux/x.y.titan"] = "b = 3\n",
+    ["src/linux/notes.c"] = "not titan\n",
+  })
+  const u_lin = select_unit(suffix_files, {"src"}, target.SourceLabel.linux(), "linux")
+  test.assert(same_list(basenames(u_lin), {"linux.native.titan", "x.y.titan"}))
+  const u_br = select_unit(suffix_files, {"src"}, target.SourceLabel.browser(), "linux")
+  test.assert(same_list(basenames(u_br), {"linux.titan", "x.y.titan"}))
+
+  const stacked: const {string} = {"x.linux.native.titan", "x.Linux.native.titan"}
+  for i = 1, #stacked do
+    const f = resolver.memory({["src/m/m.titan"] = "", ["src/m/" .. stacked[i]] = ""})
+    expect_failed(expect_ok(resolver.sources(f, {"src"}, target.SourceLabel.linux(), {})):select("m", active), "StackedTargets")
+  end
+  const miscase_inactive = resolver.memory({["src/m/m.titan"] = "", ["src/m/m.Windows.titan"] = ""})
+  expect_failed(expect_ok(resolver.sources(miscase_inactive, {"src"}, target.SourceLabel.linux(), {})):select("m", active), "MisCasedTarget")
+
+  -- 3. No-variant contributor order is preserved when any one member becomes a variant (L14772).
+  const plain_f = resolver.memory({
+    ["src/pkg/pkg.titan"] = "a = 1\n",
+    ["src/pkg/alpha.titan"] = "local b = 2\n",
+    ["src/pkg/beta.titan"] = "local c = 3\n",
+    ["src/pkg/gamma.titan"] = "local d = 4\n",
+  })
+  const var_f = resolver.memory({
+    ["src/pkg/pkg.titan"] = "a = 1\n",
+    ["src/pkg/alpha.titan"] = "local b = 2\n",
+    ["src/pkg/beta.native.titan"] = "local c = 3\n",
+    ["src/pkg/gamma.titan"] = "local d = 4\n",
+  })
+  test.assert(same_list(basenames(select_unit(plain_f, {"src"}, target.SourceLabel.linux(), "pkg")),
+      {"pkg.titan", "alpha.titan", "beta.titan", "gamma.titan"}))
+  test.assert(same_list(basenames(select_unit(var_f, {"src"}, target.SourceLabel.linux(), "pkg")),
+      {"pkg.titan", "alpha.titan", "beta.native.titan", "gamma.titan"}))
+
+  -- 4. Never reads inactive syntax/headers, and selected read/list failures do NOT fall back (L14805, L14830).
+  const base_mem = resolver.memory({
+    ["r1/mod.linux.titan"] = "x = 1\n",
+    ["r1/mod.browser.titan"] = "@@@ invalid syntax @@@\n",
+    ["r1/dir/dir.titan"] = "y = 2\n",
+    ["r2/mod.titan"] = "x = 99\n",
+    ["r2/dir.titan"] = "y = 99\n",
+  })
+  const counting = CountingFiles(base_mem, {}, {}, {})
+  const src_ok = expect_ok(resolver.sources(counting, {"r1", "r2"}, target.SourceLabel.linux(), {}))
+  const u_mod = select_unit(counting, {"r1", "r2"}, target.SourceLabel.linux(), "mod")
+  expect_ok(src_ok:parse(u_mod, active))
+  test.assert((counting.reads["r1/mod.linux.titan"] or 0) == 1)
+  test.assert((counting.reads["r1/mod.browser.titan"] or 0) == 0)
+
+  const fail_read = CountingFiles(base_mem, {}, {["r1/mod.linux.titan"] = true}, {})
+  const src_fr = expect_ok(resolver.sources(fail_read, {"r1", "r2"}, target.SourceLabel.linux(), {}))
+  expect_failed(src_fr:parse(select_unit(fail_read, {"r1", "r2"}, target.SourceLabel.linux(), "mod"), active), "FileAccess")
+
+  const fail_list = CountingFiles(base_mem, {}, {}, {["r1/dir"] = true})
+  const src_fl = expect_ok(resolver.sources(fail_list, {"r1", "r2"}, target.SourceLabel.linux(), {}))
+  expect_failed(src_fl:select("dir", active), "FileAccess")
+end
+
+-- L14367, L14380, L14441, L14467..L14699: stdlib target-aware compositions and blocked contributors.
+function test_stdlib_target_composition_and_blocked_contributors(_: test.Context)
+  const stdlib = resolver.memory({
+    ["titan/net.native.titan"] = "x = 1\n",
+    ["titan/ssl.native.titan"] = "x = 1\n",
+    ["titan/uv/uv.native.titan"] = "x = 1\n",
+    ["titan/uv/tcp.titan"] = "local t = 1\n",
+    ["titan/browser/browser.browser.titan"] = "x = 1\n",
+    ["titan/browser/events.browser.titan"] = "local e = 1\n",
+    ["titan/async/async.titan"] = "x = 1\n",
+    ["titan/async/external.browser.titan"] = "local a = 1\n",
+    ["titan/async/external.native.titan"] = "local a = 1\n",
+    ["titan/async/foreign.native.titan"] = "local b = 1\n",
+    ["titan/async/receiver.native.titan"] = "local c = 1\n",
+    ["titan/async/runtime.browser.titan"] = "local d = 1\n",
+    ["titan/async/runtime.native.titan"] = "local d = 1\n",
+    ["titan/http/http.titan"] = "x = 1\n",
+    ["titan/http/client.browser.titan"] = "local a = 1\n",
+    ["titan/http/client.native.titan"] = "local a = 1\n",
+    ["titan/http/headers.titan"] = "local b = 1\n",
+    ["titan/http/native_imports.native.titan"] = "local c = 1\n",
+    ["titan/http/options.titan"] = "local d = 1\n",
+    ["titan/http/parser.native.titan"] = "local e = 1\n",
+    ["titan/http/pool.native.titan"] = "local f = 1\n",
+    ["titan/http/server.native.titan"] = "local g = 1\n",
+    ["titan/http/transfer.native.titan"] = "local h = 1\n",
+    ["titan/http/upgrade.native.titan"] = "local i = 1\n",
+    ["titan/websocket/websocket.browser.titan"] = "x = 1\n",
+    ["titan/websocket/websocket.native.titan"] = "x = 1\n",
+    ["titan/websocket/client.browser.titan"] = "local a = 1\n",
+    ["titan/websocket/connection.native.titan"] = "local a = 1\n",
+    ["titan/websocket/crypto.native.titan"] = "local b = 1\n",
+    ["titan/websocket/frames.native.titan"] = "local c = 1\n",
+    ["titan/websocket/handshake.native.titan"] = "local d = 1\n",
+    ["titan/websocket/types.titan"] = "local e = 1\n",
+    ["titan/websocket/utf8.titan"] = "local f = 1\n",
+    ["titan/timer.browser.titan"] = "x = 1\n",
+    ["titan/timer.native.titan"] = "x = 1\n",
+    ["titan/io.titan"] = "x = 1\n",
+    ["titan/fs.browser.titan"] = "x = 1\n",
+    ["titan/fs.native.titan"] = "x = 1\n",
+    ["titan/sqlite3/sqlite3.browser.titan"] = "x = 1\n",
+    ["titan/sqlite3/sqlite3.native.titan"] = "x = 1\n",
+    ["titan/sqlite3/bindings.browser.titan"] = "local a = 1\n",
+    ["titan/sqlite3/bindings.native.titan"] = "local a = 1\n",
+    ["titan/sqlite3/row.titan"] = "local b = 1\n",
+    ["titan/sqlite3/validation.titan"] = "local c = 1\n",
+    ["titan/sqlite3/worker.native.titan"] = "local d = 1\n",
+    ["titan/lua/lua.titan"] = "x = 1\n",
+    ["titan/lua/background.native.titan"] = "local a = 1\n",
+    ["titan/lua/loading.titan"] = "local b = 1\n",
+    ["titan/lua/worker.titan"] = "local c = 1\n",
+    ["titan/os/os.titan"] = "x = 1\n",
+    ["titan/os/clock.browser.titan"] = "local a = 1\n",
+    ["titan/os/clock.native.titan"] = "local a = 1\n",
+    ["titan/os/environment.browser.titan"] = "local b = 1\n",
+    ["titan/os/environment.native.titan"] = "local b = 1\n",
+    ["titan/os/process.browser.titan"] = "local c = 1\n",
+    ["titan/os/process.native.titan"] = "local c = 1\n",
+    ["titan/os/stdio.browser.titan"] = "local d = 1\n",
+    ["titan/os/stdio.native.titan"] = "local d = 1\n",
+    ["titan/thread/thread.browser.titan"] = "x = 1\n",
+    ["titan/thread/thread.native.titan"] = "x = 1\n",
+    ["titan/thread/channel.browser.titan"] = "local a = 1\n",
+    ["titan/thread/channel.native.titan"] = "local a = 1\n",
+    ["titan/thread/group.titan"] = "local b = 1\n",
+    ["titan/thread/spawn.browser.titan"] = "local c = 1\n",
+    ["titan/thread/spawn.native.titan"] = "local c = 1\n",
+    ["titan/thread/wire.browser.titan"] = "local d = 1\n",
+  })
+
+  const labels: const {target.SourceLabel} = {
+    target.SourceLabel.linux(),
+    target.SourceLabel.darwin(),
+    target.SourceLabel.windows(),
+    target.SourceLabel.browser(),
+  }
+
+  for idx = 1, #labels do
+    const lbl = labels[idx]
+    const browser = idx == 4
+    const src = expect_ok(resolver.sources(stdlib, {"."}, lbl, {}))
+
+    if browser then
+      assert_missing(stdlib, {"."}, lbl, "titan.net")
+      assert_missing(stdlib, {"."}, lbl, "titan.ssl")
+      assert_missing(stdlib, {"."}, lbl, "titan.uv")
+      test.assert(same_list(basenames(select_unit(stdlib, {"."}, lbl, "titan.browser")),
+          {"browser.browser.titan", "events.browser.titan"}))
+    else
+      test.assert(same_list(basenames(select_unit(stdlib, {"."}, lbl, "titan.net")), {"net.native.titan"}))
+      test.assert(same_list(basenames(select_unit(stdlib, {"."}, lbl, "titan.ssl")), {"ssl.native.titan"}))
+      test.assert(same_list(basenames(select_unit(stdlib, {"."}, lbl, "titan.uv")), {"uv.native.titan", "tcp.titan"}))
+      assert_missing(stdlib, {"."}, lbl, "titan.browser")
+    end
+
+    -- Native-only folder contributor titan.uv.tcp is blocked on EVERY target including browser (L14699).
+    expect_failed(src:select("titan.uv.tcp", active), "FolderConstituent")
+
+    -- titan.async, titan.http, titan.websocket, titan.timer, titan.io, titan.fs,
+    -- titan.sqlite3, titan.lua, titan.os, titan.thread exact compositions.
+    test.assert(same_list(basenames(select_unit(stdlib, {"."}, lbl, "titan.async")),
+        browser and {"async.titan", "external.browser.titan", "runtime.browser.titan"}
+        or {"async.titan", "external.native.titan", "foreign.native.titan", "receiver.native.titan", "runtime.native.titan"}))
+    test.assert(same_list(basenames(select_unit(stdlib, {"."}, lbl, "titan.http")),
+        browser and {"http.titan", "client.browser.titan", "headers.titan", "options.titan"}
+        or {"http.titan", "client.native.titan", "headers.titan", "native_imports.native.titan", "options.titan",
+            "parser.native.titan", "pool.native.titan", "server.native.titan", "transfer.native.titan", "upgrade.native.titan"}))
+    test.assert(same_list(basenames(select_unit(stdlib, {"."}, lbl, "titan.websocket")),
+        browser and {"websocket.browser.titan", "client.browser.titan", "types.titan", "utf8.titan"}
+        or {"websocket.native.titan", "connection.native.titan", "crypto.native.titan", "frames.native.titan",
+            "handshake.native.titan", "types.titan", "utf8.titan"}))
+    test.assert(same_list(basenames(select_unit(stdlib, {"."}, lbl, "titan.timer")),
+        {browser and "timer.browser.titan" or "timer.native.titan"}))
+    test.assert(same_list(basenames(select_unit(stdlib, {"."}, lbl, "titan.io")), {"io.titan"}))
+    test.assert(same_list(basenames(select_unit(stdlib, {"."}, lbl, "titan.fs")),
+        {browser and "fs.browser.titan" or "fs.native.titan"}))
+    test.assert(same_list(basenames(select_unit(stdlib, {"."}, lbl, "titan.sqlite3")),
+        browser and {"sqlite3.browser.titan", "bindings.browser.titan", "row.titan", "validation.titan"}
+        or {"sqlite3.native.titan", "bindings.native.titan", "row.titan", "validation.titan", "worker.native.titan"}))
+    test.assert(same_list(basenames(select_unit(stdlib, {"."}, lbl, "titan.lua")),
+        browser and {"lua.titan", "loading.titan", "worker.titan"}
+        or {"lua.titan", "background.native.titan", "loading.titan", "worker.titan"}))
+    test.assert(same_list(basenames(select_unit(stdlib, {"."}, lbl, "titan.os")),
+        browser and {"os.titan", "clock.browser.titan", "environment.browser.titan", "process.browser.titan", "stdio.browser.titan"}
+        or {"os.titan", "clock.native.titan", "environment.native.titan", "process.native.titan", "stdio.native.titan"}))
+    test.assert(same_list(basenames(select_unit(stdlib, {"."}, lbl, "titan.thread")),
+        browser and {"thread.browser.titan", "channel.browser.titan", "group.titan", "spawn.browser.titan", "wire.browser.titan"}
+        or {"thread.native.titan", "channel.native.titan", "group.titan", "spawn.native.titan"}))
+    expect_failed(src:select("titan.os.clock", active), "FolderConstituent")
+    expect_failed(src:select("titan.lua.loading", active), "FolderConstituent")
+    expect_failed(src:select("titan.thread.group", active), "FolderConstituent")
+  end
+
+  -- Importing native-only stdlib module on browser fails resolution cleanly (L14380).
+  const app_files = resolver.memory({
+    ["src/app.titan"] = 'local net = import "net"\nfunction run(): integer return 0 end\n',
+    ["titan/net.native.titan"] = "function ok(): integer return 1 end\n",
+  })
+  const graph = expect_ok(resolver.resolve(app_files, {"src", "."}, wasm_spec(), analysis.Request({"app"}, {}), nil, active))
+  const diags = graph:diagnostics()
+  test.assert(#diags > 0 and issue_label(diags[1]) == "MissingImport")
+end
+
+-- L2920, L2949, L2970, L2992, L3012, L3044, L3068, L3104..L3225:
+-- Compiled-interface validation for custom/private record constructors, all three canonical Array
+-- qualifiers + hostile raw TTMD qualifier rejection, boolean var const, and C99 types.
+function test_compiled_interface_constructors_arrays_and_c99_validation(_: test.Context)
+  const spec = wasm_spec()
+  const reader = metadata.reader()
+
+  -- 1. Custom public new (incl. generic new<|T|>) and private new omission (L2920, L2949, L2970).
+  const files = resolver.memory({
+    ["src/custom.titan"] = [[
+record Box x: integer end
+function Box.new<|T|>(v: T): T return v end
+record Hidden y: integer end
+local function Hidden.new(v: integer): Hidden return { y = v } end
+record DefaultRec z: integer end
+]],
+    ["src/custom2.titan"] = [[
+record DefaultRec z: integer end
+local function DefaultRec.new(v: integer): DefaultRec return { z = v } end
+]],
+  })
+  const g1 = expect_ok(resolver.resolve(files, {"src"}, spec, analysis.Request({"custom", "custom2"}, {}), nil, active))
+  test.assert(#g1:diagnostics() == 0)
+  const view1 = checked_of(g1, "custom"):declared_interface()
+  const pub1 = expect_ok(metadata.encode_public(view1, spec))
+  const dec1 = expect_ok(metadata.read_public(pub1, "custom", spec, reader, active))
+  local saw_box, saw_hidden, saw_default, saw_box_new = false, false, false, false
+  for i = 1, #dec1.exports do
+    case dec1.exports[i]
+    when record_type(owner, _, literal, ctor) then
+      if owner.name == "Box" then
+        test.assert(not literal and ctor ~= nil and (ctor as types.Callable).scheme ~= nil)
+        saw_box = true
+        saw_box_new = true
+      end
+      if owner.name == "Hidden" then test.assert(not literal and ctor == nil); saw_hidden = true end
+      if owner.name == "DefaultRec" then test.assert(literal and ctor ~= nil); saw_default = true end
+    end
+  end
+  test.assert(saw_box and saw_hidden and saw_default and saw_box_new)
+
+  -- L2949 + L2970: literal-constructible record requires its synthesized constructor;
+  -- override authority changes public & source interface identity.
+  const owner_r = types.Owner("ctor_id", "Box", types.OwnerKind.record_type())
+  const f_r: const {types.Field} = {types.Field("x", types.Type.integer(), false, 0)}
+  const synth_sig = types.Signature({types.Type.integer()}, nil, {types.Type.nominal(owner_r, {})}, nil)
+  const synth_ctor = types.Callable("ctor_id", owner_r, "new", {"x"}, nil, synth_sig, synth_sig)
+  const missing_ctor = types.InterfaceSnapshot("ctor_id", spec.abi_key,
+      {types.Export.record_type(owner_r, f_r, true, nil)}, {}, {}, {}, {})
+  expect_failed(metadata.encode_public(missing_ctor, spec), "InvalidMetadata")
+  const v_synth = types.InterfaceSnapshot("ctor_id", spec.abi_key,
+      {types.Export.record_type(owner_r, f_r, true, synth_ctor)}, {}, {}, {}, {})
+  const v_priv = types.InterfaceSnapshot("ctor_id", spec.abi_key,
+      {types.Export.record_type(owner_r, f_r, false, nil)}, {}, {}, {}, {})
+  const b_synth = expect_ok(metadata.encode_public(v_synth, spec))
+  const b_priv = expect_ok(metadata.encode_public(v_priv, spec))
+  test.assert(b_synth ~= b_priv)
+  const d0 = sha256.digest("r")
+  const sr1 = expect_ok(metadata.encode_source(metadata.SourceRecord("ctor_id", d0, {}, {}, {}, {}, {}), spec, sha256.digest(b_synth), d0, v_synth))
+  const sr2 = expect_ok(metadata.encode_source(metadata.SourceRecord("ctor_id", d0, {}, {}, {}, {}, {}), spec, sha256.digest(b_priv), d0, v_priv))
+  test.assert(sr1 ~= sr2)
+
+  -- 2. All three canonical Array qualifiers round-trip in checked public interfaces & raw snapshots (L2992, L3012).
+  const arr_files = resolver.memory({
+    ["src/arrs.titan"] = [[
+record Box items: const? { boolean } end
+interface View items: const? { boolean } end
+function identity(items: const? { boolean }): const? { boolean } return items end
+function optional(items: const? { boolean }?): const? { boolean }? return items end
+const ro_var: const { boolean } = {}
+mut_var: { boolean } = {}
+]],
+  })
+  const g_arr = expect_ok(resolver.resolve(arr_files, {"src"}, spec, analysis.Request({"arrs"}, {}), nil, active))
+  test.assert(#g_arr:diagnostics() == 0)
+  const arr_pub = expect_ok(metadata.encode_public(checked_of(g_arr, "arrs"):declared_interface(), spec))
+  const arr_dec = expect_ok(metadata.read_public(arr_pub, "arrs", spec, reader, active))
+  local saw_maybe_field, saw_ro_var, saw_mut_var = false, false, false
+  for i = 1, #arr_dec.exports do
+    case arr_dec.exports[i]
+    when record_type(_, fields) then
+      case fields[1].ty when array(q) then case q when view() then saw_maybe_field = true end end
+    when variable(name, _, is_const) then
+      if name == "ro_var" then test.assert(is_const); saw_ro_var = true end
+      if name == "mut_var" then test.assert(not is_const); saw_mut_var = true end
+    end
+  end
+  test.assert(saw_maybe_field and saw_ro_var and saw_mut_var)
+
+  const quals: const {types.Qualifier} = {types.Qualifier.mutable(), types.Qualifier.immutable(), types.Qualifier.view()}
+  for i = 1, #quals do
+    const a = types.Type.array(quals[i], types.Type.boolean())
+    const snap = types.InterfaceSnapshot("aq", spec.abi_key, {
+      types.Export.variable("a", a, false),
+      types.Export.variable("o", a:optional(), false),
+      types.Export.variable("m", types.Type.map(types.Type.string(), a), false),
+      types.Export.variable("n", types.Type.array(types.Qualifier.mutable(), a), false),
+    }, {}, {}, {}, {})
+    const back = expect_ok(metadata.read_public(expect_ok(metadata.encode_public(snap, spec)), "aq", spec, reader, active))
+    test.assert(#back.exports == 4)
+  end
+
+  -- 3. Hostile raw TTMD with invalid Array qualifier union tag is rejected (L3044).
+  const sp = protobuf.serialize(metadata.StringPage({"items"}))
+  const bad_arr_page = protobuf.serialize(metadata.TypePage({metadata.TypeRow.boolean(), metadata.TypeRow.array(types.Qualifier.view(), 1)}))
+  -- TypeRow.array is encoded inside TypePage; build a raw TTMD with invalid qualifier field tag 9 inside TypeRow.array.
+  const hostile_tp = "\10\2\40\1\10\6\90\4\10\2\72\0"  -- malformed Qualifier tag 9 inside array
+  const dp = protobuf.serialize(metadata.DeclarationPage({metadata.Declaration.variable(1, 2, false)}))
+  const pages: const {metadata.PageRef} = {
+    metadata.PageRef(2, 1, 1, #sp),
+    metadata.PageRef(4, 1, 2, #hostile_tp),
+    metadata.PageRef(5, 1, 1, #dp),
+  }
+  const dir_bytes = protobuf.serialize(metadata.Directory("aq", "0.7", spec.triple, spec.abi_key, nil, nil, pages))
+  const body = dir_bytes .. sp .. hostile_tp .. dp
+  const hdr = "TTMD\1\3\0\0" .. strings.pack("<I4I4", #dir_bytes, #body - #dir_bytes)
+  const raw_packet = hdr .. sha256.digest(hdr .. body) .. body
+  test.assert(#bad_arr_page > 0)
+  expect_failed(metadata.read_public(raw_packet, "aq", spec, reader, active), "InvalidMetadata")
+
+  -- 4. Portable C99 metadata: primitives, void*, callbacks, owned, Void alias, reject value-facing void (L3104..L3225).
+  const cint = cmodel.CType.integer(3, 32, true)
+  const cvoid = cmodel.CType.void_type()
+  const cb_sig = cmodel.Prototype({cmodel.CType.pointer(cmodel.CType.qualified(cvoid, true, false)), cint},
+                                  {"ctx", "code"}, cvoid, false, cmodel.CallConv.c(), {})
+  const cb_ty = types.Type.foreign(cmodel.CType.pointer(cmodel.CType.function_type(cb_sig)))
+  const void_ptr = types.Type.foreign(cmodel.CType.pointer(cvoid))
+  const owned_int = types.Type.owned(cmodel.CType.pointer(cint))
+  const c_sig = types.Signature({cb_ty}, nil, {cb_ty}, nil)
+  const c_snap = types.InterfaceSnapshot("c99", spec.abi_key, {
+    types.Export.func(types.Callable("c99", nil, "f", {"cb"}, nil, c_sig, c_sig)),
+    types.Export.variable("vp", void_ptr, false),
+    types.Export.variable("ow", owned_int, false),
+    types.Export.alias("Void", types.Type.foreign(cvoid)),
+  }, {}, {}, {}, {})
+  const c_back = expect_ok(metadata.read_public(expect_ok(metadata.encode_public(c_snap, spec)), "c99", spec, reader, active))
+  test.assert(#c_back.exports == 4)
+
+  -- L3124: C function pointers in TValue-backed slots (Option, Array, Map, Record field).
+  const cb_owner = types.Owner("c99", "Hold", types.OwnerKind.record_type())
+  const cb_fields: const {types.Field} = {types.Field("cb", cb_ty, false, 0)}
+  const tv_snap = types.InterfaceSnapshot("c99", spec.abi_key, {
+    types.Export.record_type(cb_owner, cb_fields, false, nil),
+    types.Export.variable("opt_cb", cb_ty:optional(), false),
+    types.Export.variable("map_cb", types.Type.map(types.Type.string(), cb_ty), false),
+  }, {}, {}, {}, {})
+  const tv_back = expect_ok(metadata.read_public(expect_ok(metadata.encode_public(tv_snap, spec)), "c99", spec, reader, active))
+  test.assert(#tv_back.exports == 3)
+
+  -- L3169: public raw C declaration round-trips without granting source authority.
+  const raw_proto = cmodel.Prototype({cint}, {"x"}, cint, false, cmodel.CallConv.c(), {})
+  const raw_snap = types.InterfaceSnapshot("c99", spec.abi_key, {
+    types.Export.raw(types.RawEntry("c99", "c_add", raw_proto)),
+  }, {}, {}, {}, {})
+  const raw_back = expect_ok(metadata.read_public(expect_ok(metadata.encode_public(raw_snap, spec)), "c99", spec, reader, active))
+  test.assert(#raw_back.exports == 1)
+  case raw_back.exports[1] when raw(entry) then test.assert(entry.name == "c_add") else raise "expected raw export" end
+
+  -- Reject unboxed C function, incomplete public C array, and void raw parameter (L3169).
+  const bad_unboxed = types.InterfaceSnapshot("c99", spec.abi_key, {
+    types.Export.variable("bad_fn", types.Type.foreign(cmodel.CType.function_type(cb_sig)), false),
+  }, {}, {}, {}, {})
+  expect_failed(metadata.encode_public(bad_unboxed, spec), "InvalidMetadata")
+  const bad_arr = types.InterfaceSnapshot("c99", spec.abi_key, {
+    types.Export.variable("bad_arr", types.Type.foreign(cmodel.CType.array(cint, nil)), false),
+  }, {}, {}, {}, {})
+  expect_failed(metadata.encode_public(bad_arr, spec), "InvalidMetadata")
+  const bad_raw_proto = cmodel.Prototype({cvoid}, {"v"}, cvoid, false, cmodel.CallConv.c(), {})
+  const bad_raw = types.InterfaceSnapshot("c99", spec.abi_key, {
+    types.Export.raw(types.RawEntry("c99", "bad_raw", bad_raw_proto)),
+  }, {}, {}, {}, {})
+  expect_failed(metadata.encode_public(bad_raw, spec), "InvalidMetadata")
+end
+
+-- Minimal Wasm object/archive helpers for preflight + binary-provider tests.
+local function uleb(n: integer): string
+  const out = strings.writer()
+  defer out:close()
+  local v = n
+  repeat
+    local b = v & 127
+    v = v >> 7
+    if v ~= 0 then b = b | 128 end
+    out:write(strings.char(b))
+  until v == 0
+  return out:drain()
+end
+
+local function wasm_sec(id: integer, payload: string): string
+  return strings.char(id) .. uleb(#payload) .. payload
+end
+
+local function wasm_custom(name: string, payload: string): string
+  return wasm_sec(0, uleb(#name) .. name .. payload)
+end
+
+local function mangle(name: string): string
+  return (strings.gsub(name, "[.-]", function(_: string): string return "_" end))
+end
+
+local const protocol_suffixes: const {string} = {
+  "_abi", "_abi_value", "_types", "_layouts", "_runtime", "_init", "_symbols",
+}
+
+local function wasm_object(name: string, pub_meta: string): string
+  const stem = mangle(name)
+  const syms: {string} = {"luaopen_" .. stem}
+  for i = 1, #protocol_suffixes do syms[#syms + 1] = stem .. protocol_suffixes[i] end
+  const n = #syms
+  const type_sec = wasm_sec(1, "\1\96\0\0")
+  const func_sec = wasm_sec(3, uleb(n) .. strings.rep("\0", n))
+  const code_sec = wasm_sec(10, uleb(n) .. strings.rep("\2\0\11", n))
+  const data_sec = wasm_sec(11, "\1\0\65\0\11" .. uleb(#pub_meta) .. pub_meta)
+  const seg_info = "\1" .. uleb(11) .. ".titan.meta\0\0"
+  const sym_buf = strings.writer()
+  defer sym_buf:close()
+  sym_buf:write(uleb(n))
+  for i = 1, n do
+    const s = syms[i]
+    sym_buf:write("\0\0" .. uleb(i - 1) .. uleb(#s) .. s)
+  end
+  const sym_table = sym_buf:drain()
+  const linking = "\2\5" .. uleb(#seg_info) .. seg_info .. "\8" .. uleb(#sym_table) .. sym_table
+  return "\0asm\1\0\0\0" .. type_sec .. func_sec .. code_sec .. data_sec ..
+    wasm_custom("linking", linking) .. wasm_custom("target_features", "\1+\11bulk-memory")
+end
+
+local function ar_member(name: string, bytes: string): string
+  local header = name .. "/"
+  if #header < 16 then header = header .. strings.rep(" ", 16 - #header) end
+  local sz = strings.format("%d", #bytes)
+  if #sz < 10 then sz = sz .. strings.rep(" ", 10 - #sz) end
+  local body = header .. "0           0     0     100644  " .. sz .. "`\n" .. bytes
+  if (#bytes & 1) == 1 then body = body .. "\n" end
+  return body
+end
+
+local function make_archive(name: string, bytes: string): string
+  return "!<arch>\n" .. ar_member(name, bytes)
+end
+
+local record PreflightStage
+  last_product: build.Product?
+  const object_names: {string}
+  const linked_names: {string}
+end
+
+function PreflightStage:protect(_: string): diagnostic.Result<|boolean|> return diagnostic.Result.ok(true) end
+function PreflightStage:object(_: types.InterfaceSnapshot, files: backend.ObjectSet, _: backend.ObjectSet?,
+                               _: boolean): diagnostic.Result<|string|>
+  self.object_names[#self.object_names + 1] = files.primary.name
+  return diagnostic.Result.ok(files.primary.name)
+end
+function PreflightStage:launcher(file: backend.ObjectFile): diagnostic.Result<|string|> return diagnostic.Result.ok(file.name) end
+function PreflightStage:compile_c(_: const {string}, _: checker.ForeignConfig?, _: boolean, _: boolean,
+                                  _: diagnostic.Cancel): diagnostic.Result<|const {build.CompiledC}|>
+  return diagnostic.Result.ok({})
+end
+function PreflightStage:link_reuse(_: build.Product, _: const {string}, _: string, _: boolean,
+                                   _: diagnostic.Cancel, _: (const {string})?): diagnostic.Result<|(const {string})?|>
+  return diagnostic.Result.ok(nil)
+end
+function PreflightStage:link(product: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
+                             _: string?, _: const {types.LinkInput}, _: (const {backend.ObjectFile})?,
+                             _: (const {build.LinkArg})?, _: boolean?,
+                             _: (const {string})?): diagnostic.Result<|const {string}|>
+  self.last_product = product
+  self.linked_names[#self.linked_names + 1] = "linked"
+  return diagnostic.Result.ok({"out/linked"})
+end
+function PreflightStage:publish(_: diagnostic.Cancel): diagnostic.Result<|const {string}|>
+  return diagnostic.Result.ok({"out/linked"})
+end
+function PreflightStage:close() end
+
+local record PreflightTools
+  stage: PreflightStage?
+end
+function PreflightTools:lock(_: string, _: build.Product, _: diagnostic.Cancel): diagnostic.Result<|build.Stage|>
+  const st = PreflightStage(nil, {}, {})
+  self.stage = st
+  return diagnostic.Result.ok(st)
+end
+function PreflightTools:close() end
+
+local record DummyEmitter end
+function DummyEmitter:emit(module: verifier.VerifiedModule, _: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  const name = module.ir.name
+  const rel = (strings.gsub(name, "\\.", function(_: string): string return "/" end)) .. ".o"
+  const meta = expect_ok(metadata.encode_public(module.ir.declared, module.ir.target))
+  return diagnostic.Result.ok(backend.ObjectSet(backend.ObjectFile(rel, wasm_object(name, meta)), {}, nil))
+end
+function DummyEmitter:launcher(entry: string, _: const {backend.Module}, _: diagnostic.Cancel,
+                               _: string?, _: boolean?): diagnostic.Result<|backend.ObjectFile|>
+  return diagnostic.Result.ok(backend.ObjectFile(entry .. ".launcher.o", ""))
+end
+function DummyEmitter:close() end
+
+local function make_provider_archive(name: string, text: string): string
+  const spec = wasm_spec()
+  const files = resolver.memory({["src/" .. (strings.gsub(name, "\\.", function(_: string): string return "/" end)) .. ".titan"] = text})
+  const g = expect_ok(resolver.resolve(files, {"src"}, spec, analysis.Request({name}, {}), nil, active))
+  const pub = expect_ok(metadata.encode_public(checked_of(g, name):declared_interface(), spec))
+  const obj = wasm_object(name, pub)
+  const clean = expect_ok(objects.for_link(backend.ObjectSet(backend.ObjectFile(mangle(name) .. ".o", obj), {}, nil), spec, name))
+  return make_archive(mangle(name) .. ".o", clean.primary.bytes)
+end
+
+-- L1322, L1355, L3275, L3302, L4761, L5063, L5087, L5107, L5181, L5195, L14277, L15092:
+-- main selection via transparent aliases (source & binary provider), generic main refusal,
+-- multi-main -c allowance, common prefix deduplication & reserved titan prefix, symbol collision,
+-- and shallow-to-exact binary candidate order.
+function test_build_preflight_main_aliases_generic_refusal_and_prefixes(_: test.Context)
+  const pack = wasm_pack()
+  const run_build = function(files: resolver.Files, bin: const {string}, req: build.Request): (diagnostic.Result<|build.Report|>, PreflightStage?)
+    const tools = PreflightTools(nil)
+    const res = build.run(files, {"src"}, bin, nil, build.Services(pack, DummyEmitter(), tools), req, active)
+    return res, tools.stage
+  end
+
+  -- 1. L5063: main via local, self-qualified (M.Result), and imported source aliases selects program!
+  const alias_src = resolver.memory({
+    ["src/types.titan"] = "type Args = {string}\n",
+    ["src/app.titan"] = [[
+local types = import "types"
+type Arguments = types.Args
+type Result = integer
+type Code = M.Result
+function main(args: Arguments): Code return #args end
+]],
+  })
+  const r_alias, st_alias? = run_build(alias_src, {}, build.Request({"app"}, "out", build.Product.infer(false), false))
+  expect_ok(r_alias)
+  test.assert(st_alias ~= nil)
+  case (st_alias as PreflightStage).last_product
+  when program(filename) then test.assert(filename == path.normalize("out/app.mjs"))
+  else raise "expected standalone program via transparent main aliases" end
+
+  -- 2. L5087: main via binary-provider archive alias (checked_types.Args) selects program!
+  const prov_types = make_provider_archive("checked_types", "type Args = {string}\n")
+  const bin_alias_src = resolver.memory({
+    ["bin/checked_types.a"] = prov_types,
+    ["src/app.titan"] = [[
+local ct = import "checked_types"
+function main(args: ct.Args): integer return #args end
+]],
+  })
+  const r_bin, st_bin? = run_build(bin_alias_src, {"bin"}, build.Request({"app"}, "out", build.Product.infer(false), false))
+  expect_ok(r_bin)
+  case (st_bin as PreflightStage).last_product
+  when program() then
+  else raise "expected standalone program via binary-provider main alias" end
+
+  -- 3. L5107 + L15092: generic main<|T|>, bad signatures, non-functions are NOT main;
+  -- second main rejected on program/infer, ALLOWED on -c (Product.objects())!
+  const bad_mains: const {string} = {
+    "function answer(): integer return 42 end\n",
+    "function main() end\n",
+    "function main<|T|>(args: {string}): integer return #args end\n",
+    "function main(...: string): integer return 0 end\n",
+    "function main(args: {string}?): integer return 0 end\n",
+    "main: integer = 1\n",
+    "record main x: integer end\n",
+    "type main = integer\n",
+  }
+  for i = 1, #bad_mains do
+    const f = resolver.memory({["src/bad.titan"] = bad_mains[i]})
+    const r_bad, _ = run_build(f, {}, build.Request({"bad"}, "out", build.Product.program("out/bad.mjs"), false))
+    expect_failed(r_bad, "MissingMain")
+  end
+
+  const two_mains = resolver.memory({
+    ["src/a.titan"] = "function main(_: {string}): integer return 0 end\n",
+    ["src/b.titan"] = "function main(_: {string}): integer return 1 end\n",
+  })
+  const r_two, _ = run_build(two_mains, {}, build.Request({"a", "b"}, "out", build.Product.infer(false), false))
+  expect_failed(r_two, "MultipleMain")
+  const r_two_c, _ = run_build(two_mains, {}, build.Request({"a", "b"}, "out", build.Product.objects(), false))
+  expect_ok(r_two_c)
+
+  -- Empty --exe "" rejected with ProgramPath (L4761).
+  const one_main = resolver.memory({["src/a.titan"] = "function main(_: {string}): integer return 0 end\n"})
+  const r_empty_exe, _ = run_build(one_main, {}, build.Request({"a"}, "out", build.Product.program(""), false))
+  expect_failed(r_empty_exe, "ProgramPath")
+
+  -- 4. L3275, L5181, L5195: root deduplication, reserved titan component allowed in common prefix,
+  -- unrelated library roots -> ProviderPrefix, colliding C symbols -> SymbolCollision.
+  const lib_files = resolver.memory({
+    ["src/foo/bar/left.titan"] = "function l(): integer return 1 end\n",
+    ["src/foo/bar/right.titan"] = "function r(): integer return 2 end\n",
+    ["src/pkg/titan/left.titan"] = "function l(): integer return 1 end\n",
+    ["src/pkg/titan/right.titan"] = "function r(): integer return 2 end\n",
+    ["src/alpha.titan"] = "function a(): integer return 1 end\n",
+    ["src/beta.titan"] = "function b(): integer return 2 end\n",
+    ["src/foobar/baz.titan"] = "function z(): integer return 3 end\n",
+    ["src/clash/a-b.titan"] = "function x(): integer return 1 end\n",
+    ["src/clash/a/b.titan"] = "function y(): integer return 2 end\n",
+  })
+  const r_dedup, st_dedup? = run_build(lib_files, {},
+      build.Request({"foo.bar.left", "foo.bar.left", "foo.bar.right"}, "out", build.Product.library(), false))
+  expect_ok(r_dedup)
+  test.assert(#(st_dedup as PreflightStage).object_names == 2)
+
+  const r_titan_pfx, _ = run_build(lib_files, {},
+      build.Request({"pkg.titan.left", "pkg.titan.right"}, "out", build.Product.library(), false))
+  expect_ok(r_titan_pfx)
+
+  const r_unrel1, _ = run_build(lib_files, {}, build.Request({"alpha", "beta"}, "out", build.Product.library(), false))
+  expect_failed(r_unrel1, "ProviderPrefix")
+  const r_unrel2, _ = run_build(lib_files, {}, build.Request({"foo.bar.left", "foobar.baz"}, "out", build.Product.library(), false))
+  expect_failed(r_unrel2, "ProviderPrefix")
+
+  const r_clash, _ = run_build(lib_files, {}, build.Request({"clash.a-b", "clash.a.b"}, "out", build.Product.library(), false))
+  expect_failed(r_clash, "SymbolCollision")
+
+  -- 5. L3302: shallow-to-exact provider candidate order (a.a before a/b.a before a/b/c.a).
+  const deep_prov_shallow = make_provider_archive("a.b.c", "function shallow(): integer return 1 end\n")
+  const deep_prov_exact = make_provider_archive("a.b.c", "function exact(): integer return 2 end\n")
+  const shallow_files = resolver.memory({
+    ["bin/a.a"] = deep_prov_shallow,
+    ["bin/a/b/c.a"] = deep_prov_exact,
+    ["src/use.titan"] = 'local m = import "a.b.c"\nfunction run(): integer return m.shallow() end\n',
+  })
+  const provs = resolver.Providers(shallow_files, {"bin"}, pack.spec, true, metadata.reader())
+  const g_shallow = expect_ok(resolver.resolve(shallow_files, {"src"}, pack.spec,
+      analysis.Request({"use"}, {}), nil, active, provs))
+  test.assert(#g_shallow:diagnostics() == 0)
+end

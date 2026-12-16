@@ -183,7 +183,7 @@ end
 -- A certificate is a cache hint, not authority for an import. No private
 -- type or input becomes usable until the container is bound to its companions.
 local function Job:restore(item: resolver.SourceModule, filename: string, recipe: Recipe): backend.ObjectSet?
-  const full = path.join(self.request.output, filename)
+  const full = raw_join(self.request.output, filename)
   const bytes? = self:cached_file(full)
   if not bytes then return nil end
   const primary = backend.ObjectFile(filename, bytes)

@@ -1,8 +1,17 @@
 local resolver = import "titan-compiler.resolver"
 
+function exe_dir(): string?
+  return nil
+end
+
 -- The runner mounts the selected SDK under a fixed, private VFS prefix.
 function root(): string
   return "/sdk"
+end
+
+function compiler_root(override: string?): (string?, string?)
+  if override and #override > 0 then return override, nil end
+  return "/sdk", nil
 end
 
 function default_system_includes(_: resolver.Files): (const {string})?

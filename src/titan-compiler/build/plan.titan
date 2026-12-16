@@ -25,7 +25,9 @@ local function has_main(view: types.InterfaceSnapshot): boolean
   for i = 1, #view.exports do
     case view.exports[i]
     when func(symbol) then
-      if not symbol.owner and symbol.name == "main" and symbol.declared:same(main_signature) then return true end
+      if not symbol.owner and not symbol.scheme and symbol.name == "main" and symbol.declared:same(main_signature) then
+        return true
+      end
     end
   end
   return false
@@ -63,10 +65,10 @@ local function Job:product(): Product
     local owner = entry
     if self.request.test_build then owner = self.roots[1] end
     const stem = self.by_name[owner].unit.output_stem
-    local filename = path.join(self.request.output, stem)
+    local filename = raw_join(self.request.output, stem)
     case self.services.pack.spec.object_format
     when wasm() then filename = filename .. ".mjs"
-    when coff() then filename = path.join(self.request.output, "bin", owner .. ".exe")
+    when coff() then filename = raw_join(raw_join(self.request.output, "bin"), owner .. ".exe")
     end
     return Product.program(filename, linked)
   else return self.request.product end
@@ -113,16 +115,18 @@ local function Job:plan()
       end
     end
   end
-  if self.request.test_build then
-    case self.request.product
-    when objects() then
-    else self.entry = test_runner_module end
+  case self.request.product
+  when objects() then
   else
-    for i = 1, #self.roots do
-      const name = self.roots[i]
-      if has_main(self.by_name[name].checked:declared_interface()) then
-        if self.entry then fail("MultipleMain", "more than one requested module declares main") end
-        self.entry = name
+    if self.request.test_build then
+      self.entry = test_runner_module
+    else
+      for i = 1, #self.roots do
+        const name = self.roots[i]
+        if has_main(self.by_name[name].checked:declared_interface()) then
+          if self.entry then fail("MultipleMain", "more than one requested module declares main") end
+          self.entry = name
+        end
       end
     end
   end
@@ -211,16 +215,16 @@ local function Job:plan()
   const product = self:product()
   case product
   when program(filename) then
-    const dest = absolute(filename)
+    const dest = canonical_output(filename)
     for i = 1, #self.graph.ordered do
       const item = self.graph.ordered[i]
       if not (self.request.test_build and item.checked.name == test_runner_module) then
-        if dest == absolute(path.join(self.request.output, item.unit.output_stem .. ".o")) then
+        if dest == canonical_output(raw_join(self.request.output, item.unit.output_stem .. ".o")) then
           fail("OutputCollision", "executable path overlaps an object: " .. dest)
         end
         for j = 1, #item.tree.files do
           const file = item.tree.files[j].file
-          if dest == absolute(file.display_path) or dest == file.canonical_path then
+          if dest == canonical_output(file.display_path) or dest == file.canonical_path then
             fail("OutputCollision", "executable path overlaps an input: " .. dest)
           end
         end

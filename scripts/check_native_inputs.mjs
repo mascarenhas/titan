@@ -281,11 +281,11 @@ write('src/pure_main.titan', 'function main(_: {string}): integer return 0 end\n
 mkdirSync(join(root, 'orig-out'), { recursive: true });
 symlinkSync(join(root, 'orig-out'), join(root, 'orig-link'));
 const coldAlias = run(['-t', 'src', '--incremental', '-o', 'orig-out', '--exe', 'orig-link/pure_main.o', 'pure_main'], 1);
-assert.match(coldAlias.stderr, /conflicting output path/);
+assert.match(coldAlias.stderr, /executable path overlaps an object/);
 run(['-t', 'src', '--incremental', '-o', 'orig-out', '--exe', 'orig-out/pure-exe', 'pure_main']);
 const warmObjHash = createHash('sha256').update(readFileSync(join(root, 'orig-out/pure_main.o'))).digest('hex');
 const warmAlias = run(['-t', 'src', '--incremental', '-o', 'orig-out', '--exe', 'orig-link/pure_main.o', 'pure_main'], 1);
-assert.match(warmAlias.stderr, /conflicting output path/);
+assert.match(warmAlias.stderr, /executable path overlaps an object/);
 assert.equal(createHash('sha256').update(readFileSync(join(root, 'orig-out/pure_main.o'))).digest('hex'), warmObjHash);
 const warmCObj = run(['-c', '--incremental', '-o', 'orig-out', '--c-source', 'csrc/part_a.c', '--print-c-objects']).stdout.trim();
 const warmCHash = createHash('sha256').update(readFileSync(warmCObj)).digest('hex');

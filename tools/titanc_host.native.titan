@@ -1,11 +1,34 @@
 local async = import "async"
+local fs = import "fs"
 local os = import "os"
 local path = import "path"
 local strings = import "string"
 local resolver = import "titan-compiler.resolver"
 
+function exe_dir(): string?
+  return path.dirname(os.exepath())
+end
+
 function root(): string
+  const exe = os.exepath()
+  const physical = fs.realpath(exe)
+  return path.dirname(path.dirname(physical))
+catch
   return path.dirname(path.dirname(os.exepath()))
+end
+
+function compiler_root(override: string?): (string?, string?)
+  if override and #override > 0 then
+    if path.is_absolute(override) then return path.normalize(override), nil end
+    const cwd = os.cwd()
+    return path.normalize(path.join(cwd, override)), nil
+  end
+  const physical = fs.realpath(os.exepath())
+  return path.dirname(path.dirname(physical)), nil
+catch
+  if error is async.OperationError then return nil, (error as async.OperationError).message end
+  if error is string then return nil, error as string end
+  return nil, "cannot determine compiler root"
 end
 
 -- Match clean `clang -E -x c -v` Linux search order when TITAN_SYSTEM_INCLUDES

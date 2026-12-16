@@ -62,8 +62,8 @@ end
 
 local function canonical_leaf(filename: string): string
   const full = absolute(filename)
-  const parent = path.dirname(full)
-  if parent == full then return full end
+  const parent = raw_parent(full)
+  if parent == full then return path.normalize(full) end
   return path.join(canonical_output(parent), path.basename(full))
 end
 
