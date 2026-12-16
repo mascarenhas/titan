@@ -15,6 +15,17 @@ catch
   raise
 end
 
+--- PEG runs synchronously. Discard either outcome if cancelled during the match.
+function parse_request(file: source.SourceFile, cancel: diagnostic.Cancel): diagnostic.Result<|syntax.FileSyntax|>
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  const tree?, problem? = parse(file)
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  if tree then return diagnostic.Result.ok(tree) end
+  const issue = diagnostic.Issue(diagnostic.Stage.parse(), diagnostic.Severity.error(),
+                                 diagnostic.Reason.located(problem))
+  return diagnostic.Result.failed({issue})
+end
+
 do
   const defs = terminals()
   const actions = {

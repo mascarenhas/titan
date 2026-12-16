@@ -10,3 +10,43 @@ function Diagnostic:format(): string
   const line, column = self.span:line_column()
   return self.span.file.display_path .. ":" .. line .. ":" .. column .. ": " .. self.message
 end
+
+union Stage
+  resolve()
+  parse()
+  check()
+  lint()
+  verify()
+  foreign()
+  emit()
+  link()
+  publish()
+end
+
+union Severity
+  error()
+  warning()
+  hint()
+end
+
+union Reason
+  located(Diagnostic)
+  external(path: string?, label: string, message: string)
+end
+
+record Issue
+  const stage: Stage
+  const severity: Severity
+  const reason: Reason
+end
+
+--- A failed request reports at least one issue. Cancellation is not an error.
+union Result<|T|>
+  ok(data: T)
+  failed(issues: const {Issue})
+  cancelled()
+end
+
+interface Cancel
+  function cancelled(): boolean
+end

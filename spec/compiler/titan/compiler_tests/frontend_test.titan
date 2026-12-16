@@ -1,8 +1,73 @@
 local test = import "test"
 local strings = import "string"
 local source = import "titan-compiler.source"
+local diagnostic = import "titan-compiler.diagnostic"
 local parser = import "titan-compiler.parser"
 local syntax = import "titan-compiler.syntax"
+
+local record CancelAfter
+  remaining: integer?
+end
+
+function CancelAfter:cancelled(): boolean
+  if self.remaining == nil then return false end
+  if self.remaining == 0 then return true end
+  self.remaining = self.remaining - 1
+  return false
+end
+
+local function expect_cancelled(file: source.SourceFile, allowed: integer)
+  case parser.parse_request(file, CancelAfter(allowed))
+  when ok() then raise "published a cancelled syntax tree"
+  when failed() then raise "published a cancelled diagnostic"
+  when cancelled() then return
+  end
+end
+
+function test_parse_request_cancellation(_: test.Context)
+  const valid = source.SourceFile("new.titan", "/src/new.titan", "x = 1", 1)
+  const invalid = source.SourceFile("old.titan", "/src/old.titan", "x = 1e", 2)
+  expect_cancelled(invalid, 0)
+  expect_cancelled(invalid, 1)
+  expect_cancelled(valid, 1)
+  case parser.parse_request(valid, CancelAfter(nil))
+  when ok(tree) then test.assert(tree.file == valid and #tree.declarations == 1)
+  else raise "cancelled request leaked into the next parse"
+  end
+end
+
+local function check_parse_issue(issue: diagnostic.Issue, file: source.SourceFile)
+  case issue.stage
+  when parse() then
+    case issue.severity
+    when error() then
+      case issue.reason
+      when located(problem) then
+        test.assert(problem.span.file == file and problem.label == "MalformedNumber")
+        test.assert(problem:format() == "bad.titan:2:5: syntax error: Malformed number.")
+      else raise "expected a located diagnostic"
+      end
+    else raise "expected an error"
+    end
+  else raise "expected a parse issue"
+  end
+end
+
+function test_parse_request_failure_and_recovery(_: test.Context)
+  const invalid = source.SourceFile("bad.titan", "/src/file.titan", "-- first\nx = 1e", 41)
+  const valid = source.SourceFile("updated.titan", "/src/file.titan", "", 42)
+  const cancel = CancelAfter(nil)
+  case parser.parse_request(invalid, cancel)
+  when failed(issues) then
+    test.assert(#issues == 1)
+    case parser.parse_request(valid, cancel)
+    when ok(tree) then test.assert(tree.file == valid and #tree.declarations == 0)
+    else raise "recovery did not return the new revision"
+    end
+    check_parse_issue(issues[1], invalid)
+  else raise "malformed source did not fail"
+  end
+end
 
 local function parse(text: string): syntax.FileSyntax
   const file = source.SourceFile("test.titan", "/src/test.titan", text, 7)
