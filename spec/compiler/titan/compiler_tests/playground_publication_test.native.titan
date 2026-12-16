@@ -1,0 +1,470 @@
+-- Native ABI 3 verification of portable publication transactions
+-- (spec/windows_publication_spec.lua portable rows) and structural/live
+-- playground contracts (spec/playground_spec.lua portable rows).
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local backend = import "titan-compiler.backend"
+local build = import "titan-compiler.build"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local objects = import "titan-compiler.objects"
+local resolver = import "titan-compiler.resolver"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+local proc = import "compiler_tests.process_support"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+local const active = Active()
+
+local function repo_root(): string
+  const explicit? = os.getenv("TEST_REPO")
+  if explicit and #explicit > 0 then return fs.realpath(explicit) end
+  return fs.realpath(".")
+end
+
+local function wasi_sdk(): string
+  const explicit? = os.getenv("WASI_SDK_PATH")
+  if explicit and #explicit > 0 then return fs.realpath(explicit) end
+  return "/opt/wasi-sdk"
+end
+
+local function tool_env(work: string, sdk: string): {string: string}
+  const cc = proc.clang_bin()
+  local search = path.dirname(cc) .. ":/usr/bin:/bin"
+  const extra: {string: string} = {
+    ["TITAN_ROOT"] = sdk,
+    ["TITAN_PATH_0_7"] = work .. ";" .. path.join(sdk, "lib", "titan", "0.7"),
+    ["TITAN_CLANG"] = cc,
+    ["TITAN_SYSTEM_INCLUDES"] = "/usr/local/include;/usr/include/x86_64-linux-gnu;/usr/include",
+    ["WASI_SDK_PATH"] = wasi_sdk(),
+    ["TMPDIR"] = work,
+  }
+  const res_dir? = os.getenv("TITAN_CLANG_RESOURCES")
+  if res_dir and #res_dir > 0 then extra["TITAN_CLANG_RESOURCES"] = res_dir end
+  const lld? = os.getenv("TITAN_LLD") or os.getenv("TITAN_LD_LLD")
+  if lld and #lld > 0 then
+    extra["TITAN_LLD"] = lld
+    search = path.dirname(lld) .. ":" .. search
+  end
+  const ar? = os.getenv("TITAN_AR") or os.getenv("TITAN_LLVM_AR")
+  if ar and #ar > 0 then
+    extra["TITAN_AR"] = ar
+    search = path.dirname(ar) .. ":" .. search
+  end
+  const wopt? = os.getenv("WASM_OPT")
+  if wopt and #wopt > 0 then
+    extra["WASM_OPT"] = wopt
+    search = path.dirname(wopt) .. ":" .. search
+  end
+  extra["PATH"] = search
+  return proc.clean_env(extra)
+end
+
+local function ok_res<|T|>(res: diagnostic.Result<|T|>): T
+  case res
+  when ok(v) then return v
+  when failed(issues) then
+    const first = issues[1]
+    case first.reason
+    when located(p) then raise p.label .. ": " .. p.message
+    when external(_, code, msg) then raise code .. ": " .. msg
+    end
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function expect_fail<|T|>(res: diagnostic.Result<|T|>, code: string)
+  case res
+  when failed(issues) then
+    test.assert(#issues > 0, "expected issues for " .. code)
+    case issues[1].reason
+    when located(p) then test.assert(p.label == code, "expected " .. code .. ", got " .. p.label)
+    when external(_, c) then test.assert(c == code, "expected " .. code .. ", got " .. c)
+    end
+  else raise "expected failure " .. code
+  end
+end
+
+local function dummy_pack(root: string): target.TargetPack
+  const rt = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+    "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), rt, strings.rep("a", 32))
+  return target.TargetPack(spec, root, "", {}, {}, {}, {}, {}, {}, strings.rep("k", 32))
+end
+
+local function dummy_tools(root: string): build.Tools
+  const pack = dummy_pack(root)
+  const chain = target.Toolchain("clang", "query", "ld.lld", "llvm-ar", "llvm-ranlib", "", pack.build_key, {})
+  return build.tools(pack, chain, "wasm-opt", "")
+end
+
+local function dummy_view(name: string): types.InterfaceSnapshot
+  return types.InterfaceSnapshot(name, strings.rep("a", 32), {}, {}, {}, {}, {}, nil)
+end
+
+-- Ports spec/windows_publication_spec.lua portable ABI 3 build/stage.titan rows:
+-- L63 (companion before final commit), L127 (restore previous companion bytes on failed commit),
+-- L210 (remove newly created companion on failed commit), L227 (rollback companions when final cannot be replaced),
+-- L257 (preserve destinations when linked input disappears before publish),
+-- L263 (reject protected input/destination alias collisions).
+function test_stage_publication_commit_order_rollback_and_collision_guards(_: test.Context)
+  -- 1. L63: commits companions before final image and leaves zero staging directories
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const out = path.join(work, "out")
+    proc.mkdir_p(out)
+    fs.write_file(path.join(out, "comp.part1.o"), "old companion")
+    fs.write_file(path.join(out, "mod.o"), "old image")
+    const tools = dummy_tools(work)
+    defer tools:close()
+    const stage = ok_res(tools:lock(out, build.Product.objects(), active))
+    defer stage:close()
+    const files = backend.ObjectSet(
+      backend.ObjectFile("mod.o", "new image"),
+      {backend.ObjectFile("comp.part1.o", "new companion")},
+      nil)
+    ok_res(stage:object(dummy_view("mod"), files, nil, false))
+    const published = ok_res(stage:publish(active))
+    test.assert(#published == 2, "expected 2 published files")
+    test.assert(path.basename(published[1]) == "comp.part1.o", "companion must commit first")
+    test.assert(path.basename(published[2]) == "mod.o", "primary image must commit after companion")
+    test.assert(fs.read_file(path.join(out, "comp.part1.o")) == "new companion")
+    test.assert(fs.read_file(path.join(out, "mod.o")) == "new image")
+  end
+
+  -- 2. L127 & L227: restores exact previous companion bytes when later final commit fails
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const out = path.join(work, "out")
+    proc.mkdir_p(out)
+    fs.write_file(path.join(out, "comp.part1.o"), "old companion")
+    -- Replacing a directory at the final image path triggers OutputKind after comp.part1.o is installed.
+    proc.mkdir_p(path.join(out, "mod.o"))
+    const tools = dummy_tools(work)
+    defer tools:close()
+    const stage = ok_res(tools:lock(out, build.Product.objects(), active))
+    const files = backend.ObjectSet(
+      backend.ObjectFile("mod.o", "new image"),
+      {backend.ObjectFile("comp.part1.o", "new companion")},
+      nil)
+    ok_res(stage:object(dummy_view("mod"), files, nil, false))
+    expect_fail(stage:publish(active), "OutputKind")
+    stage:close()
+    test.assert(fs.read_file(path.join(out, "comp.part1.o")) == "old companion",
+      "rollback did not restore exact previous companion bytes")
+    const st? = fs.lstat(path.join(out, "mod.o"))
+    test.assert(st ~= nil and st.kind == "directory", "final directory should remain intact")
+  end
+
+  -- 3. L210: removes a newly created companion when the later final commit fails
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const out = path.join(work, "out")
+    proc.mkdir_p(out)
+    proc.mkdir_p(path.join(out, "mod.o"))
+    const tools = dummy_tools(work)
+    defer tools:close()
+    const stage = ok_res(tools:lock(out, build.Product.objects(), active))
+    const files = backend.ObjectSet(
+      backend.ObjectFile("mod.o", "new image"),
+      {backend.ObjectFile("fresh.part1.o", "new companion")},
+      nil)
+    ok_res(stage:object(dummy_view("mod"), files, nil, false))
+    expect_fail(stage:publish(active), "OutputKind")
+    stage:close()
+    test.assert(fs.lstat(path.join(out, "fresh.part1.o")) == nil,
+      "newly created companion was not removed on rollback")
+  end
+
+  -- 4. L257 & L263: preserves destinations if tracked linked file disappears; rejects input/output aliases
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const out = path.join(work, "out")
+    proc.mkdir_p(out)
+    const existing = path.join(out, "mod.o")
+    fs.write_file(existing, "preserved image")
+    const tools = dummy_tools(work)
+    defer tools:close()
+
+    -- L257: linked launcher input disappears before publish -> ChangedInput, destination preserved
+    do
+      const stage = ok_res(tools:lock(out, build.Product.objects(), active))
+      const files = backend.ObjectSet(backend.ObjectFile("mod.o", "new image"), {}, nil)
+      ok_res(stage:object(dummy_view("mod"), files, nil, false))
+      const launcher_path = ok_res(stage:launcher(backend.ObjectFile("launch.o", "stub")))
+      fs.unlink(launcher_path)
+      expect_fail(stage:publish(active), "ChangedInput")
+      stage:close()
+      test.assert(fs.read_file(existing) == "preserved image")
+    end
+
+    -- L263: output aliasing a protected input or duplicate output path rejected with OutputCollision
+    do
+      const stage = ok_res(tools:lock(out, build.Product.objects(), active))
+      ok_res(stage:protect(existing))
+      const files = backend.ObjectSet(backend.ObjectFile("mod.o", "overwrite"), {}, nil)
+      expect_fail(stage:object(dummy_view("mod"), files, nil, false), "OutputCollision")
+      stage:close()
+      test.assert(fs.read_file(existing) == "preserved image")
+    end
+  end
+end
+
+-- Ports spec/playground_spec.lua L37, L65, L106 (in-memory compiler filesystem contracts)
+function test_playground_in_memory_filesystem_namespace_and_bounds(_: test.Context)
+  const raw = {
+    ["/project/a/main.titan"] = "main",
+    ["/project/a/sub/b.titan"] = "b",
+    ["/project/empty.titan"] = "",
+  }
+  const files = resolver.memory(raw)
+  -- Snapshot isolation: mutating original table does not affect memory filesystem.
+  raw["/project/a/main.titan"] = "mutated"
+  test.assert(ok_res(files:read("/project/a/main.titan", 4)) == "main")
+  test.assert(ok_res(files:read("/project/empty.titan", 0)) == "")
+  expect_fail(files:read("/project/a/main.titan", 3), "FileSize")
+  expect_fail(files:read("/project/missing.titan", 16), "FileAccess")
+  expect_fail(files:read("/project/a", 16), "FileAccess")
+
+  case ok_res(files:inspect("/project/a/main.titan"))
+  when file(p) then test.assert(p == "/project/a/main.titan")
+  else raise "expected file inspect" end
+  case ok_res(files:inspect("/project/a"))
+  when directory(p) then test.assert(p == "/project/a")
+  else raise "expected directory inspect" end
+  case ok_res(files:inspect("/project/missing.titan"))
+  when missing() then else raise "expected missing inspect" end
+
+  const entries = ok_res(files:list("/project/a"))
+  test.assert(#entries == 2)
+  local seen_main, seen_sub = false, false
+  for i = 1, #entries do
+    if entries[i] == "main.titan" then seen_main = true
+    elseif entries[i] == "sub" then seen_sub = true end
+  end
+  test.assert(seen_main and seen_sub, "expected main.titan and sub in /project/a")
+  expect_fail(files:list("/project/a/main.titan"), "FileAccess")
+  expect_fail(files:list("/project/nope"), "FileAccess")
+end
+
+-- Ports spec/playground_spec.lua L1180:
+-- 1. Browser titan-runtime.a contains zero compiler-only browsertrace symbols.
+-- 2. Real wasm32-wasip1 C probe verifies sizeof(size_t)==4, sizeof(lua_Integer)==8,
+--    luaopen_titan exposes backtrace without _browsertrace_*, and
+--    titan_browsertrace_register handles all 11 64-bit lua_Integer scan positions.
+function test_playground_browser_runtime_excludes_browsertrace_and_wasm32_64bit_scans(_: test.Context)
+  const sdk = proc.abi3_prefix()
+  const bsdk = path.join(sdk, "lib", "titan-browser", "0.7")
+  const wasi = wasi_sdk()
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+
+  const rt_a = path.join(bsdk, "lib", "titan-runtime.a")
+  const lua_a = path.join(bsdk, "lib", "liblua.a")
+  const objdump = path.join(wasi, "bin", "llvm-objdump")
+  const sym_res = proc.spawn_capture(objdump, {"-t", rt_a}, proc.clean_env(nil), work)
+  test.assert(sym_res.code == 0, "llvm-objdump failed:\n" .. sym_res.stderr)
+  test.assert(strings.find(strings.lower(sym_res.stdout), "browsertrace") == nil,
+    "browser titan-runtime.a leaked browsertrace symbol:\n" .. sym_res.stdout)
+
+  const probe_c = path.join(work, "bt_wasm32_probe.c")
+  fs.write_file(probe_c, [[
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "lua.h"
+#include "lauxlib.h"
+#include "lualib.h"
+#include "titan_browsertrace.h"
+
+extern int luaopen_titan(lua_State *L);
+
+int main(void) {
+  _Static_assert(sizeof(size_t) == 4, "expected 32-bit size_t on wasm32");
+  _Static_assert(sizeof(lua_Integer) == 8, "expected 64-bit lua_Integer");
+  lua_State *L = luaL_newstate();
+  assert(L != NULL);
+  luaL_openlibs(L);
+
+  luaopen_titan(L);
+  assert(lua_getfield(L, -1, "backtrace") == LUA_TFUNCTION);
+  lua_pop(L, 1);
+  assert(lua_getfield(L, -1, "_browsertrace_dwarf_map") == LUA_TNIL);
+  lua_pop(L, 1);
+  assert(lua_getfield(L, -1, "_browsertrace_build_trace") == LUA_TNIL);
+  lua_pop(L, 1);
+  assert(lua_getfield(L, -1, "_browsertrace_scan_json_string") == LUA_TNIL);
+  lua_pop(L, 2);
+
+  lua_newtable(L);
+  titan_browsertrace_register(L);
+  static const struct { lua_Integer pos; lua_Integer exp_stop; int exp_close; } cases[] = {
+    { -5, 6, 1 },
+    { 0, 6, 1 },
+    { 1, 6, 1 },
+    { 6, 6, 1 },
+    { 7, 12, 0 },
+    { 11, 12, 0 },
+    { 12, 12, 0 },
+    { (lua_Integer)INT64_C(0x100000001), 12, 0 },
+    { (lua_Integer)INT64_C(0x100000002), 12, 0 },
+    { LUA_MAXINTEGER, 12, 0 },
+    { LUA_MININTEGER, 6, 1 },
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    lua_getfield(L, -1, "_browsertrace_scan_json_string");
+    lua_pushliteral(L, "hello\"world");
+    lua_pushinteger(L, cases[i].pos);
+    assert(lua_pcall(L, 2, 2, 0) == LUA_OK);
+    assert(lua_tointeger(L, -2) == cases[i].exp_stop);
+    assert(lua_toboolean(L, -1) == cases[i].exp_close);
+    lua_pop(L, 2);
+  }
+  lua_pop(L, 1);
+  lua_close(L);
+  puts("WASM32_BT_PROBE_OK");
+  return 0;
+}
+]])
+
+  const repo = repo_root()
+  const wasm_path = path.join(work, "bt_wasm32_probe.wasm")
+  const wasi_clang = path.join(wasi, "bin", "clang")
+  const cc_res = proc.spawn_capture(wasi_clang, {
+    "--target=wasm32-wasip1",
+    "--sysroot=" .. path.join(bsdk, "sysroot"),
+    "-mexception-handling", "-mllvm", "-wasm-enable-sjlj", "-mllvm", "-wasm-use-legacy-eh=false",
+    "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+    "-DTITAN_TARGET_BROWSER", "-DTITAN_BUILD_ABI3",
+    "-I" .. path.join(bsdk, "include", "lua"),
+    "-I" .. path.join(bsdk, "include", "runtime"),
+    "-I" .. path.join(repo, "titan-runtime"),
+    probe_c,
+    path.join(repo, "titan-runtime", "ltitanlib.c"),
+    rt_a, lua_a,
+    "-lsetjmp", "-lwasi-emulated-process-clocks", "-lc-printscan-long-double",
+    "-o", wasm_path,
+  }, proc.clean_env(nil), work)
+  test.assert(cc_res.code == 0, "wasi-sdk compile failed:\n" .. cc_res.stderr)
+
+  const runner = path.join(work, "run_probe.mjs")
+  fs.write_file(runner, [[
+import { readFileSync } from "node:fs";
+import { WASI } from "node:wasi";
+const wasi = new WASI({ version: "preview1" });
+const wasm = await WebAssembly.compile(readFileSync(process.argv[2]));
+const instance = await WebAssembly.instantiate(wasm, wasi.getImportObject());
+wasi.start(instance);
+]])
+  const run_res = proc.spawn_capture(proc.node_bin(), {"--no-warnings", runner, wasm_path}, proc.clean_env(nil), work)
+  test.assert(run_res.code == 0 and strings.find(run_res.stdout, "WASM32_BT_PROBE_OK") ~= nil,
+    "wasm32 browsertrace probe failed:\nstdout:\n" .. run_res.stdout .. "\nstderr:\n" .. run_res.stderr)
+end
+
+-- Ports spec/playground_spec.lua L2369 (--no-source-records) & L2400 (browser private native layout isolation)
+function test_playground_no_source_records_and_browser_private_layout_isolation(_: test.Context)
+  const sdk = proc.abi3_prefix()
+  const titanc = path.join(sdk, "bin", "titanc")
+
+  -- 1. L2369: --no-source-records links objects without .titan.source and refuses --incremental / -c
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const src = path.join(work, "src")
+    const out = path.join(work, "out")
+    proc.mkdir_p(src)
+    fs.write_file(path.join(src, "app.titan"), [[
+local util = import "util"
+function main(_: {string}): integer
+  if util.twice(21) == 42 then return 0 end
+  return 1
+end
+]])
+    fs.write_file(path.join(src, "util.titan"), [[
+function twice(x: integer): integer
+  return 2 * x
+end
+]])
+    const env = tool_env(work, sdk)
+    const exe = path.join(out, "app")
+    const build_res = proc.spawn_capture(titanc, {
+      "-q", "--no-source-records", "-j2", "-t", src, "-o", out, "--exe", exe, "app",
+    }, env, work)
+    test.assert(build_res.code == 0,
+      "--no-source-records build failed:\n" .. build_res.stdout .. "\n" .. build_res.stderr)
+    const app_res = proc.spawn_capture(exe, {}, env, work)
+    test.assert(app_res.code == 0, "built app exited " .. app_res.code .. ": " .. app_res.stderr)
+
+    const pack = ok_res(target.load(fs.read_file(path.join(sdk, "lib", "titan", "0.7", "target.tpk")),
+      path.join(sdk, "lib", "titan", "0.7")))
+    const names: const {string} = {"app", "util"}
+    for i = 1, #names do
+      const obj = fs.read_file(path.join(out, names[i] .. ".o"))
+      case objects.restore(backend.ObjectSet(backend.ObjectFile(names[i] .. ".o", obj), {}, nil),
+                           names[i], pack.spec, metadata.reader(), active)
+      when failed(issues) then
+        case issues[1].reason
+        when external(_, _, msg) then test.assert(strings.find(msg, "missing source record") ~= nil, msg)
+        when located(p) then test.assert(strings.find(p.message, "missing source record") ~= nil, p.message)
+        end
+      else raise "expected missing source record in " .. names[i] .. ".o" end
+    end
+
+    const bad_flags: const {string} = {"--incremental", "-c"}
+    for i = 1, #bad_flags do
+      const bad = proc.spawn_capture(titanc, {
+        "-q", "--no-source-records", bad_flags[i], "-t", src, "-o", out, "app",
+      }, env, work)
+      test.assert(bad.code ~= 0, "expected --no-source-records " .. bad_flags[i] .. " to fail")
+      test.assert(strings.find(bad.stderr, "--no-source-records") ~= nil, bad.stderr)
+    end
+  end
+
+  -- 2. L2400: --target browser -c emits private native C layout only into source importers
+  do
+    const work = proc.temp_dir()
+    defer proc.remove_tree(work)
+    const src = path.join(work, "src")
+    const out = path.join(work, "out")
+    proc.mkdir_p(path.join(src, "pkg"))
+    const header = path.join(work, "opaque.h")
+    fs.write_file(header,
+      "typedef struct my_handle my_handle;\n" ..
+      "typedef struct priv_state { int x; } priv_state;\n")
+    fs.write_file(path.join(src, "pkg", "a.titan"),
+      "foreign import " .. strings.format("%q", header) .. "\n" ..
+      "record Handle\n" ..
+      "  const width: integer\n" ..
+      "  local const raw: foreign *my_handle\n" ..
+      "  local const state: foreign priv_state\n" ..
+      "end\n" ..
+      "function make(width: integer): Handle\n" ..
+      "  return Handle(width, nil, foreign priv_state.new())\n" ..
+      "end\n")
+    fs.write_file(path.join(src, "pkg", "b.titan"),
+      'local a = import "pkg.a"\n' ..
+      "function seven(): integer\n  return a.make(7).width\nend\n")
+    fs.write_file(path.join(src, "pkg", "c.titan"),
+      'local a = import "pkg.a.titan"\n' ..
+      "function state_of(h: a.Handle): integer\n  return h.state.x as integer\nend\n")
+    const env = tool_env(work, sdk)
+    const res = proc.spawn_capture(titanc, {
+      "-q", "--target", "browser", "-c", "--emit-llvm", "-t", src, "-o", out, "pkg.b", "pkg.c",
+    }, env, work)
+    test.assert(res.code == 0,
+      "browser -c --emit-llvm failed:\n" .. res.stdout .. "\n" .. res.stderr)
+    const b_ll = fs.read_file(path.join(out, "pkg", "b.ll"))
+    const c_ll = fs.read_file(path.join(out, "pkg", "c.ll"))
+    test.assert(strings.find(b_ll, "my_handle") == nil and strings.find(b_ll, "priv_state") == nil,
+      "ordinary importer pkg.b leaked private C type layout into LLVM IR")
+    test.assert(strings.find(c_ll, "state_of") ~= nil, "missing pkg.c state_of in LLVM IR")
+  end
+end
