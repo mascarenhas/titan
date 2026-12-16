@@ -1832,6 +1832,48 @@ function project(node:Node):Tree return node end]])
   test.assert(#recursive.witnesses == 1 and recursive.witnesses[1].fields[1].source.name == "next")
 end
 
+function test_variadic_callback_inputs(_: test.Context)
+  const module = program([[type Capture = function(value, ...:value):(...:value)
+function second(first:value, other:value):value return other end
+function capture():Capture return second end
+function rest(first:value, a:integer?, b:string?, ...:value):(...:value) return ... end
+function forward():Capture return rest end]])
+  for k = 1, 2 do
+    const result = returned(module.functions[2 * k].body)
+    case result.kind
+    when adjust(_, plan) then
+      case plan
+      when callable(adapter) then
+        const inputs = adapter.inputs
+        test.assert(#inputs == k + 2)
+        for i = 2, k + 1 do
+          case inputs[i]
+          when from_tail(position, component, absent) then
+            test.assert(position == i)
+            case absent when keep_nil() then else raise "empty input tail must supply nil" end
+            case component
+            when scalar(step) then
+              case step
+              when identity() then test.assert(k == 1)
+              when strict(ty) then test.assert(k == 2 and ty:same(adapter.source.inputs[i]))
+              else raise "wrong tail argument conversion" end
+            else raise "missing present argument conversion" end
+          else raise "ignored a supplied variadic argument" end
+        end
+        case inputs[#inputs]
+        when discard_tail() then test.assert(k == 1)
+        when tail() then test.assert(k == 2)
+        else raise "missing residual input-tail policy" end
+      else raise "expected a callback adapter" end
+    else raise "unadapted callback" end
+  end
+  reject("function bad(f:function(value,integer)):function(value,...:value) return f end", "TypeMismatch")
+  reject("function bad(f:function(value,string?)):function(value,...:integer) return f end", "TypeMismatch")
+  -- Unlike flexible output projection, an input component never lifts
+  -- an integer into an optional slot just because the tail may be empty.
+  reject("function bad(f:function(value,integer?)):function(value,...:integer) return f end", "TypeMismatch")
+end
+
 function test_directional_adapters_and_predicates(_: test.Context)
   const module = program([[function ignore(x:value, y:string?):integer return 3 end
 function adapt():function(integer):(value, string?) return ignore end

@@ -55,9 +55,13 @@ local function State:component(from: types.Type, to: types.Type): types.Adjustme
   return types.Adjustment.view(to)
 end
 
-local function State:from_tail(index: integer, source: types.Type, target: types.Type): types.AdapterAction?
+local function State:from_tail(index: integer, source: types.Type, target: types.Type,
+                              results: boolean): types.AdapterAction?
+  -- A caller can supply an empty tail. Unlike a partial flexible result,
+  -- a missing fixed argument must always be able to receive nil.
+  if not results and not target:accepts_nil() then return nil end
   local plan? = self:component(source, target)
-  if not plan and target ~= target:required() then
+  if not plan and results and target ~= target:required() then
     const inner? = self:component(source, target:required())
     if inner then plan = types.Adjustment.optional(types.Absence.keep_nil(), true, inner) end
   end
@@ -76,8 +80,8 @@ local function State:adapter_run(inputs: const {types.Type}, input_tail: types.T
       const plan? = self:component(src, dst)
       if not plan then return nil end
       actions[i] = types.AdapterAction.slot(i, plan)
-    elseif results and input_tail then
-      const action? = self:from_tail(i, input_tail, dst)
+    elseif input_tail then
+      const action? = self:from_tail(i, input_tail, dst, results)
       if not action then return nil end
       actions[i] = action
     elseif dst:accepts_nil() then actions[i] = types.AdapterAction.fill_nil(i, dst)
