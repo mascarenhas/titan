@@ -255,35 +255,46 @@ record Item
   const n: integer
 end
 local function make(n: integer): Item return Item(n) end
-function run(): integer
-  const once = (function (x: Item): integer
-    return x.n
-  end)(make(4))
-  const kept = make(7)
-  local acc = once
-  for _ = 1, 2 do
-    acc = acc + (function (x: Item): integer
-      const tmp = make(9)
-      return x.n + tmp.n * 0
-    end)(kept)
-  end
-  return acc + kept.n
+function unused_arg(): integer
+  return (function (_: Item): integer return 41 end)(make(1))
+end
+function outer_stays(): integer
+  const outer = make(1)
+  return (function (x: Item): integer return 40 + x.n end)(outer)
+end
+function discarded(): integer
+  const n = (function (): (integer, Item) return 41, make(1) end)()
+  return n
+end
+function reuse_nested(): integer
+  return (function (t: Item): integer
+    const inner = (function (u: Item): integer return u.n end)(t)
+    return 40 + inner
+  end)(make(1))
 end
 ]]
   const ir = ok(physical.lower(semantic(source_text), active)).ir
-  local clears = 0
+  const cleared: {string: integer} = {}
+  local outer_inner_clears = 0
   for i = 1, #ir.functions do
     const fn = ir.functions[i]
-    if fn.symbol.name == "run" then
-      for j = 1, #fn.blocks do
-        const code = fn.blocks[j]:body().instructions
-        for k = 1, #code do
-          case code[k].op when root_clear() then clears = clears + 1 end
+    local count = 0
+    for j = 1, #fn.blocks do
+      const body = fn.blocks[j]:body()
+      for k = 1, #body.instructions do
+        case body.instructions[k].op
+        when root_clear() then
+          count = count + 1
+          if fn.symbol.name == "reuse_nested" and (body.root_frame or body.inline_frame) then
+            outer_inner_clears = outer_inner_clears + 1
+          end
         end
       end
     end
+    cleared[fn.symbol.name] = count
   end
-  -- Must clear the dead once-argument root slot and the loop-local tmp root slot,
-  -- while keeping `kept` safely rooted across the loop back-edge (verified by verifier.physical).
-  test.assert(clears >= 2)
+  test.assert(cleared["unused_arg"] >= 1)
+  test.assert(cleared["outer_stays"] == 0)
+  test.assert(cleared["discarded"] >= 1)
+  test.assert(cleared["reuse_nested"] >= 1 and outer_inner_clears == 0)
 end

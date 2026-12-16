@@ -1,6 +1,5 @@
 --- Lower a semantically verified graph without modifying it. Allocate all
 -- block and definition identities before wiring edges, including backedges.
-local iteration = import "iteration"
 local abi = import "titan-compiler.abi"
 local cmodel = import "titan-compiler.cmodel"
 local diagnostic = import "titan-compiler.diagnostic"
@@ -70,6 +69,7 @@ local record Pending
   const term: tir.Term
   const scope: tir.Region?
   const inline_frame: tir.InlineFrame?
+  const root_frame: tir.InlineFrame?
   const clear_after: integer
 end
 
@@ -81,6 +81,7 @@ local record Segment
   code: {tir.Inst}
   const scope: tir.Region?
   const inline_frame: tir.InlineFrame?
+  const root_frame: tir.InlineFrame?
   clear_after: integer
   const pending: {Pending}?
 end
@@ -89,9 +90,10 @@ local function Segment:finish(term: tir.Term)
   if self.pending then
     const list = self.pending
     list[#list + 1] = Pending(self.block, self.parameters, self.code, term, self.scope,
-                              self.inline_frame, self.clear_after)
+                              self.inline_frame, self.root_frame, self.clear_after)
   else
-    self.block:seal(tir.Body(self.parameters, self.code as const {tir.Inst}, term, self.scope, self.inline_frame))
+    self.block:seal(tir.Body(self.parameters, self.code as const {tir.Inst}, term, self.scope,
+                             self.inline_frame, self.root_frame))
   end
 end
 
@@ -114,7 +116,6 @@ local record Graph
   const landings: {tir.Region: tir.Block}
   const inlines: {tir.InlineFrame: tir.InlineFrame}
   const pending: {Pending}?
-  const published: {tir.Home: tir.Def}
   propagate: tir.Block?
 end
 
@@ -950,7 +951,7 @@ local function Graph:normal(op: tir.Op, exit: tir.ExitEdge, segment: Segment, sp
     if i <= visible then self:publish(parameters[i], code) end
   end
   const continuation = Segment(start, parameters as const {tir.Def}, code, segment.scope,
-                               segment.inline_frame, #code, self.pending)
+                               segment.inline_frame, segment.root_frame, #code, self.pending)
   for i = 1, visible do
     const source_result = exit.produced[i]
     self.defs[source_result] = self:adapt(continuation, parameters[i], self.defs[source_result].ty, span)
@@ -1022,7 +1023,6 @@ local function Graph:publish(input: tir.Def, instructions: {tir.Inst})
   else return end
   const slot = tir.Home(input.ty, tir.HomeKind.root_slot(), input.span)
   self.homes[#self.homes + 1] = slot
-  if self.pending then self.published[slot] = input end
   instructions[#instructions + 1] = tir.Inst({}, tir.Op.root_publish(slot, input), input.span)
 end
 
@@ -1106,9 +1106,11 @@ local function Graph:inline_scope(frame: tir.InlineFrame): tir.InlineFrame
   const known? = self.inlines[frame]
   if known then return known end
   const parent? = frame.parent and self:inline_scope(frame.parent)
+  const root_parent? = frame.root_parent and self:inline_scope(frame.root_parent)
   const sig = types.erase_signature(frame.signature, self.scheme, self.member_scheme)
   const next = tir.InlineFrame(parent, frame.declaration, frame.call_site, sig,
-                                frame.input and self.storage[frame.input], self:budget(frame.output))
+                                frame.input and self.storage[frame.input], self:budget(frame.output),
+                                root_parent)
   self.inlines[frame] = next
   return next
 end
@@ -1138,26 +1140,31 @@ local function Graph:seal(block: tir.Block, entry: tir.Block, sig: abi.Signature
   local scope: tir.Region?
   if body.scope then scope = self.regions[body.scope] end
   const frame? = body.inline_frame and self:inline_scope(body.inline_frame)
+  const root_frame? = body.root_frame and self:inline_scope(body.root_frame)
   const segment = Segment(self.blocks[block], parameters as const {tir.Def}, instructions, scope,
-                          frame, clear_after, self.pending)
+                          frame, root_frame, clear_after, self.pending)
   for i = 1, #body.instructions do self:append(body.instructions[i], segment) end
   const term = self:terminator(body.terminator, segment)
   segment:finish(term)
 end
 
-local function is_ancestor(ancestor: tir.InlineFrame?, frame: tir.InlineFrame?): boolean
+local function parent_root(frame: tir.InlineFrame): tir.InlineFrame?
+  return frame.root_parent or frame.parent
+end
+
+local function is_root_ancestor(ancestor: tir.InlineFrame?, frame: tir.InlineFrame?): boolean
   if ancestor == nil then return true end
   local cur? = frame
   while cur do
     if cur == ancestor then return true end
-    cur = cur.parent
+    cur = parent_root(cur)
   end
   return false
 end
 
-local function common_frame(a: tir.InlineFrame?, b: tir.InlineFrame?): tir.InlineFrame?
+local function common_root(a: tir.InlineFrame?, b: tir.InlineFrame?): tir.InlineFrame?
   local cur? = a
-  while cur and not is_ancestor(cur, b) do cur = cur.parent end
+  while cur and not is_root_ancestor(cur, b) do cur = parent_root(cur) end
   return cur
 end
 
@@ -1203,7 +1210,7 @@ local function visit_op_homes(op: tir.Op, frame: tir.InlineFrame?,
   when run_read(run) then visit_run_source(run.source, frame, visit)
   when pack(home, _, rest) then
     const callee? = input_backing[home]
-    if callee and callee.parent == frame then visit(home, callee) else visit(home, frame) end
+    if callee and (callee == frame or parent_root(callee) == frame) then visit(home, callee) else visit(home, frame) end
     if rest then visit_run_source(rest.run.source, frame, visit) end
   when collect(_, _, rest) then if rest then visit_run_source(rest.run.source, frame, visit) end
   when flex_begin(home) then visit(home, frame)
@@ -1226,31 +1233,23 @@ local function visit_op_homes(op: tir.Op, frame: tir.InlineFrame?,
   end
 end
 
-local function tracked_def(def: tir.Def): boolean
-  case def.rep
-  when collectable() then return true
-  when boxed() then return true
-  else return false
-  end
-end
-
--- Clear every stack-rooted home strictly owned by an exited immediate lambda
--- (plus any dead synthetic argument/vararg-pack root slot feeding it) at its
--- continuation and ancestor unwind targets, after the target publishes its own
--- incoming parameters. Demanded result roots stay live in the caller.
-local function seal_inlines(pending: const {Pending}, homes: const {tir.Home}, published: {tir.Home: tir.Def})
+-- Clear every stack-rooted home strictly owned by an exited immediate-lambda
+-- root scope (argument evaluation and body) at its continuation and ancestor
+-- unwind targets, after the target publishes its own incoming parameters.
+-- Demanded result roots and enclosing locals stay live in the caller.
+local function seal_inlines(pending: const {Pending}, homes: const {tir.Home})
   const frame_of: {tir.Block: tir.InlineFrame} = {}
   const frames: {tir.InlineFrame} = {}
   const frame_seen: {tir.InlineFrame: boolean} = {}
   for i = 1, #pending do
-    const f? = pending[i].inline_frame
+    const f? = pending[i].root_frame or pending[i].inline_frame
     if f then
       frame_of[pending[i].block] = f
       local cur? = f
       while cur and not frame_seen[cur] do
         frame_seen[cur] = true
         frames[#frames + 1] = cur
-        cur = cur.parent
+        cur = parent_root(cur)
       end
     end
   end
@@ -1260,26 +1259,14 @@ local function seal_inlines(pending: const {Pending}, homes: const {tir.Home}, p
   const pinned: {tir.Home: boolean} = {}
   const def_seen: {tir.Def: boolean} = {}
   const def_defined: {tir.Def: tir.InlineFrame} = {}
-  const def_block: {tir.Def: tir.Block} = {}
   const def_owner: {tir.Def: tir.InlineFrame} = {}
-  const frame_inputs: {tir.InlineFrame: {tir.Def: boolean}} = {}
-  const mark_frame_input = function(frame: tir.InlineFrame?, def: tir.Def)
-    if not tracked_def(def) then return end
-    local cur? = frame
-    while cur do
-      local set? = frame_inputs[cur]
-      if not set then set = {}; frame_inputs[cur] = set end
-      set[def] = true
-      cur = cur.parent
-    end
-  end
   const mark_single = function(home: tir.Home, frame: tir.InlineFrame?)
     if not home_seen[home] then
       home_seen[home] = true
       if frame then home_owner[home] = frame end
     else
       const prev? = home_owner[home]
-      if prev then home_owner[home] = common_frame(prev, frame) end
+      if prev then home_owner[home] = common_root(prev, frame) end
     end
   end
   const mark_home = function(home: tir.Home, frame: tir.InlineFrame?)
@@ -1292,7 +1279,7 @@ local function seal_inlines(pending: const {Pending}, homes: const {tir.Home}, p
       if frame then def_owner[def] = frame end
     else
       const prev? = def_owner[def]
-      if prev then def_owner[def] = common_frame(prev, frame) end
+      if prev then def_owner[def] = common_root(prev, frame) end
     end
   end
   for i = 1, #frames do
@@ -1302,20 +1289,17 @@ local function seal_inlines(pending: const {Pending}, homes: const {tir.Home}, p
       mark_home(f.input, f)
     end
     if f.output then
-      mark_home(f.output.home, f.parent)
-      if f.output.inherit then mark_home(f.output.inherit, f.parent) end
+      const outer? = parent_root(f)
+      mark_home(f.output.home, outer)
+      if f.output.inherit then mark_home(f.output.inherit, outer) end
     end
   end
   for i = 1, #pending do
     const p = pending[i]
-    const f? = p.inline_frame
-    const mark_input = function(d: tir.Def)
-      mark_def(d, f)
-      if f then mark_frame_input(f, d) end
-    end
+    const f? = p.root_frame or p.inline_frame
+    const mark_input = function(d: tir.Def) mark_def(d, f) end
     for k = 1, #p.parameters do
       const param = p.parameters[k]
-      def_block[param] = p.block
       if f then def_defined[param] = f end
       mark_def(param, f)
     end
@@ -1323,7 +1307,6 @@ local function seal_inlines(pending: const {Pending}, homes: const {tir.Home}, p
       const inst = p.code[k]
       for j = 1, #inst.outputs do
         const out = inst.outputs[j]
-        def_block[out] = p.block
         if f then def_defined[out] = f end
         mark_def(out, f)
       end
@@ -1332,56 +1315,19 @@ local function seal_inlines(pending: const {Pending}, homes: const {tir.Home}, p
     end
     p.term:each_input(mark_input)
     p.term:each_edge(function(edge: tir.Edge, exit: tir.ExitEdge?)
-      for j = 1, #edge.arguments do mark_input(edge.arguments[j]) end
+      for j = 1, #edge.arguments do mark_def(edge.arguments[j], f) end
       if exit then
         for j = 1, #exit.produced do
           const out = exit.produced[j]
-          def_block[out] = p.block
           if f then def_defined[out] = f end
           mark_def(out, f)
         end
       end
     end)
     case p.term
-    when invoke(op) then
-      visit_op_homes(op, f, mark_home, pinned, input_backing)
-      case op
-      when pack(home) then
-        const callee? = input_backing[home]
-        if callee then op:each_input(function(d: tir.Def) mark_frame_input(callee, d) end) end
-      end
+    when invoke(op) then visit_op_homes(op, f, mark_home, pinned, input_backing)
     when adopt(_, _, captures) then for j = 1, #captures do mark_home(captures[j], f) end
     when dispatch(_, arms) then for j = 1, #arms do visit_action_homes(arms[j].action, f, mark_home) end
-    end
-  end
-  const live_in: {tir.Block: {tir.Def: boolean}} = {}
-  for i = 1, #pending do
-    const p = pending[i]
-    const live: {tir.Def: boolean} = {}
-    live_in[p.block] = live
-    const read = function(def: tir.Def)
-      if def_block[def] ~= p.block and tracked_def(def) then live[def] = true end
-    end
-    for k = 1, #p.code do p.code[k].op:each_input(read) end
-    p.term:each_input(read)
-    p.term:each_edge(function(edge: tir.Edge, _: tir.ExitEdge?)
-      for j = 1, #edge.arguments do read(edge.arguments[j]) end
-    end)
-  end
-  local changed = true
-  while changed do
-    changed = false
-    for i = #pending, 1, -1 do
-      const p = pending[i]
-      const live = live_in[p.block]
-      p.term:each_edge(function(edge: tir.Edge, _: tir.ExitEdge?)
-        const succ? = live_in[edge.target]
-        if succ then
-          for def in iteration.pairs(succ) do
-            if def_block[def] ~= p.block and not live[def] then live[def], changed = true, true end
-          end
-        end
-      end)
     end
   end
   for i = 1, #pending do
@@ -1398,49 +1344,34 @@ local function seal_inlines(pending: const {Pending}, homes: const {tir.Home}, p
     end
   end
   const frame_roots: {tir.InlineFrame: {tir.Home}} = {}
-  const frame_input_slots: {tir.InlineFrame: {tir.Home}} = {}
   for i = 1, #homes do
     const home = homes[i]
-    if not pinned[home] then
-      const owner? = home_owner[home]
-      if owner then
-        local clearable = false
-        case home.kind
-        when root_slot() then clearable = true
-        when cell() then clearable = true
-        when tail_roots() then clearable = true
-        end
-        if clearable then
-          local list? = frame_roots[owner]
-          if not list then list = {}; frame_roots[owner] = list end
-          list[#list + 1] = home
-        end
+    const owner? = not pinned[home] and home_owner[home]
+    if owner then
+      local clearable = false
+      case home.kind
+      when root_slot() then clearable = true
+      when cell() then clearable = true
+      when tail_roots() then clearable = true
       end
-      const def? = published[home]
-      if def then
-        for j = 1, #frames do
-          const f = frames[j]
-          const used? = frame_inputs[f]
-          if used and used[def] and owner ~= f then
-            local list? = frame_input_slots[f]
-            if not list then list = {}; frame_input_slots[f] = list end
-            list[#list + 1] = home
-          end
-        end
+      if clearable then
+        local list? = frame_roots[owner]
+        if not list then list = {}; frame_roots[owner] = list end
+        list[#list + 1] = home
       end
     end
   end
   const exits: {tir.Block: {tir.InlineFrame}} = {}
   const exit_seen: {tir.Block: {tir.InlineFrame: boolean}} = {}
   for i = 1, #pending do
-    const src? = pending[i].inline_frame
+    const src? = pending[i].root_frame or pending[i].inline_frame
     if src then
       pending[i].term:each_edge(function(edge: tir.Edge, _: tir.ExitEdge?)
         const target = edge.target
         const dst? = frame_of[target]
         local cur? = src
-        while cur and not is_ancestor(cur, dst) do
-          if frame_roots[cur] or frame_input_slots[cur] then
+        while cur and not is_root_ancestor(cur, dst) do
+          if frame_roots[cur] then
             local seen? = exit_seen[target]
             if not seen then seen = {}; exit_seen[target] = seen end
             if not seen[cur] then
@@ -1450,7 +1381,7 @@ local function seal_inlines(pending: const {Pending}, homes: const {tir.Home}, p
               list[#list + 1] = cur
             end
           end
-          cur = cur.parent
+          cur = parent_root(cur)
         end
       end)
     end
@@ -1468,35 +1399,14 @@ local function seal_inlines(pending: const {Pending}, homes: const {tir.Home}, p
     if cleared then
       const merged: {tir.Inst} = {}
       for k = 1, p.clear_after do merged[#merged + 1] = p.code[k] end
-      const done: {tir.Home: boolean} = {}
-      const live = live_in[p.block]
       for j = 1, #cleared do
-        const local_roots? = frame_roots[cleared[j]]
-        if local_roots then
-          for k = 1, #local_roots do
-            const h = local_roots[k]
-            if not done[h] then
-              done[h] = true
-              merged[#merged + 1] = tir.Inst({}, tir.Op.root_clear(h), p.block.span)
-            end
-          end
-        end
-        const inputs? = frame_input_slots[cleared[j]]
-        if inputs then
-          for k = 1, #inputs do
-            const h = inputs[k]
-            const def = published[h]
-            if not done[h] and def_block[def] ~= p.block and not live[def] then
-              done[h] = true
-              merged[#merged + 1] = tir.Inst({}, tir.Op.root_clear(h), p.block.span)
-            end
-          end
-        end
+        const list = frame_roots[cleared[j]]
+        for k = 1, #list do merged[#merged + 1] = tir.Inst({}, tir.Op.root_clear(list[k]), p.block.span) end
       end
       for k = p.clear_after + 1, #p.code do merged[#merged + 1] = p.code[k] end
-      p.block:seal(tir.Body(p.parameters, merged as const {tir.Inst}, p.term, p.scope, p.inline_frame))
+      p.block:seal(tir.Body(p.parameters, merged as const {tir.Inst}, p.term, p.scope, p.inline_frame, p.root_frame))
     else
-      p.block:seal(tir.Body(p.parameters, p.code as const {tir.Inst}, p.term, p.scope, p.inline_frame))
+      p.block:seal(tir.Body(p.parameters, p.code as const {tir.Inst}, p.term, p.scope, p.inline_frame, p.root_frame))
     end
   end
 end
@@ -1521,11 +1431,12 @@ local function lower_function(fn: tir.Func, destination: target.TargetSpec, owne
   local pending: {Pending}?
   if state then
     for i = 1, #fn.blocks do
-      if fn.blocks[i]:body().inline_frame then pending = {}; break end
+      const body = fn.blocks[i]:body()
+      if body.inline_frame or body.root_frame then pending = {}; break end
     end
   end
   const graph = Graph({}, {}, destination, fn.symbol.module, state, owner, {}, {}, {}, {}, owners, scheme,
-                      method_scheme, {}, {}, {}, {}, pending, {}, nil)
+                      method_scheme, {}, {}, {}, {}, pending, nil)
   const blocks: {tir.Block} = {}
   for i = 1, #fn.blocks do graph:bound_edge(fn.blocks[i]:body()) end
   for i = 1, #fn.blocks do
@@ -1541,7 +1452,7 @@ local function lower_function(fn: tir.Func, destination: target.TargetSpec, owne
   end
   if pending then
     const sealed: {Pending} = pending
-    seal_inlines(sealed as const {Pending}, graph.homes as const {tir.Home}, graph.published)
+    seal_inlines(sealed as const {Pending}, graph.homes as const {tir.Home})
   end
   for i = 1, #graph.added do blocks[#blocks + 1] = graph.added[i] end
   return tir.Func(fn.symbol, fn.role, sig, graph.blocks[fn.entry], blocks as const {tir.Block},

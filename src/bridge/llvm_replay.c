@@ -151,13 +151,18 @@ static void extensions(Job *j, const Function *fn, LLVMValueRef call) {
     }
 }
 
+static bool wasm_triple(const char *triple) {
+    return (strncmp(triple, "wasm32", 6) == 0 && (triple[6] == '\0' || triple[6] == '-')) ||
+           (strncmp(triple, "wasm64", 6) == 0 && (triple[6] == '\0' || triple[6] == '-'));
+}
+
 static const char *declare(Job *j, Reader *r) {
     uint32_t id = word(r);
     Bytes name = bytes(r);
     unsigned linkage = byte(r), flags = byte(r), result = byte(r), ext = byte(r);
     uint32_t n = word(r);
     const char *triple = LLVMGetTarget(j->module);
-    bool wasm = strstr(triple, "wasm") != NULL;
+    bool wasm = wasm_triple(triple);
     REQUIRE(id && id <= j->function_count && !j->functions[id].ref, "invalid or duplicate function ID");
     REQUIRE(valid_name(j, name), "invalid or duplicate function name");
     REQUIRE(linkage <= TLB_IMPORT &&

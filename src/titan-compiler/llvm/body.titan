@@ -578,12 +578,16 @@ local function Flow:exit(block: tir.Block, term: tir.Term)
   end
 end
 
-local function inline_ancestor(ancestor: tir.InlineFrame?, frame: tir.InlineFrame?): boolean
+local function root_scope(body: tir.Body): tir.InlineFrame?
+  return body.root_frame or body.inline_frame
+end
+
+local function root_ancestor(ancestor: tir.InlineFrame?, frame: tir.InlineFrame?): boolean
   if ancestor == nil then return true end
   local cur? = frame
   while cur do
     if cur == ancestor then return true end
-    cur = cur.parent
+    cur = cur.root_parent or cur.parent
   end
   return false
 end
@@ -593,11 +597,11 @@ local function Flow:inline_exits(): {tir.Block: boolean}
   const blocks = self.frame.ir.blocks
   for i = 1, #blocks do
     const body = blocks[i]:body()
-    const src? = body.inline_frame
+    const src? = root_scope(body)
     if src then
       body.terminator:each_edge(function(edge: tir.Edge, _: tir.ExitEdge?)
         const target = edge.target
-        if self.blocks[target] and not inline_ancestor(src, target:body().inline_frame) then
+        if self.blocks[target] and not root_ancestor(src, root_scope(target:body())) then
           exits[target] = true
         end
       end)

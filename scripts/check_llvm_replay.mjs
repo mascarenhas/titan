@@ -237,9 +237,12 @@ assert.equal(wasmGood.error, undefined);
 assert.match(wasmGood.ir, /"wasm-export-name"="exported_entry"/);
 assert.match(wasmGood.ir, /"wasm-import-module"="env"/);
 assert.match(wasmGood.ir, /"wasm-import-name"="host_marker"/);
+const fakeWasm = 'x86_64-wasm-linux-gnu';
 const wasmInvalid = [
   ['wasm export on linux', linux, layout, module({ accessor: op(1, words(3), field('fixture_types'), bytes(0, 32, ptr, 0), words(0)) })],
   ['wasm import on linux', linux, layout, module({ imp: op(1, words(4), field('host_marker'), bytes(2, 64, i32, 0), words(0)) }, words(4, 6, 19, 9))],
+  ['wasm export on spoofed triple', fakeWasm, layout, module({ accessor: op(1, words(3), field('fixture_types'), bytes(0, 32, ptr, 0), words(0)) })],
+  ['wasm import on spoofed triple', fakeWasm, layout, module({ imp: op(1, words(4), field('host_marker'), bytes(2, 64, i32, 0), words(0)) }, words(4, 6, 19, 9))],
   ['wasm export on internal', wasm, wasmLayout, module({ callback: op(1, words(2), field('adjust'), bytes(1, 32, i32, 0), words(0)) })],
   ['wasm export with hidden', wasm, wasmLayout, module({ accessor: op(1, words(3), field('fixture_types'), bytes(0, 48, ptr, 0), words(0)) })],
   ['wasm import on export', wasm, wasmLayout, module({ accessor: op(1, words(3), field('fixture_types'), bytes(0, 64, ptr, 0), words(0)) })],
