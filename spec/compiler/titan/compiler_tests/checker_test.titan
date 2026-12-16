@@ -409,7 +409,14 @@ function count(i:integer)
   for a=3.0,1.0,-0.25 do break end
   for j=1,2,0 do break end
 end
-function deferred() repeat defer do end local done=true until done end]])
+function deferred() repeat defer do end local done=true until done end
+function after_cleanup():integer
+  local n=0
+  repeat defer n=n+10 n=n+1 until n>10
+  return n
+end
+function side():boolean return true end
+function raises() repeat defer raise 1 until side() end]])
   const repeat_body = module.functions[3].body
   case repeat_body.statements[2].kind
   when repeat_loop(body, test_expr) then
@@ -431,10 +438,30 @@ function deferred() repeat defer do end local done=true until done end]])
   case module.functions[5].body.statements[1].kind
   when repeat_loop(body, condition) then
     case body.statements[1].kind when protected(tail) then
-      case tail.statements[2].kind when bind(saved) then test.assert(saved[1] == read_binding(condition))
-      else raise "condition not saved before cleanup" end
+      test.assert(#tail.statements == 1)
+      case tail.statements[1].kind when bind(bindings) then test.assert(bindings[1] == read_binding(condition))
+      else raise "lost the body-local binding after cleanup" end
     else raise "lost pending cleanup" end
   else raise "lost deferred repeat" end
+  const mutation = module.functions[6].body
+  const n = read_binding(returned(mutation))
+  case mutation.statements[2].kind
+  when repeat_loop(body, condition) then
+    case condition.kind
+    when compare(_, current, limit) then test.assert(read_binding(current) == n and limit.span:text() == "10")
+    else raise "until must read the counter after the defer" end
+    case body.statements[1].kind
+    when protected(tail, _, cleanup) then
+      test.assert(#tail.statements == 1 and tail.statements[1].span:text() == "n=n+1")
+      test.assert(cleanup.statements[1].span:text() == "n=n+10")
+    else raise "missing deferred increment" end
+  else raise "lost loop with mutated counter" end
+  case module.functions[8].body.statements[1].kind
+  when repeat_loop(body, condition) then
+    test.assert(condition.span:text() == "side()")
+    case body.statements[1].kind when protected(tail) then test.assert(#tail.statements == 0)
+    else raise "side effect ran inside protected suffix" end
+  else raise "lost raising cleanup" end
   reject("function f() break end", "OutsideLoop")
   reject("function f() while true do defer do break end end end", "CleanupBreak")
   reject("function f() for i=1,2 do i=3 end end", "ForAssignment")

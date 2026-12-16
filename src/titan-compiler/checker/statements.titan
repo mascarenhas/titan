@@ -200,13 +200,8 @@ local function Frame:statements(block: syntax.Block, items: {Statement}, until_e
   local condition: Expression?
   if until_expr then condition = current:check_condition(until_expr) end
   if not defers then return condition end
-  if condition then
-    -- A deferred repeat must evaluate `until` while tail locals are still
-    -- in scope, before cleanup. Only the saved boolean crosses that boundary.
-    const saved = Binding("", boolean_type, true, StorageClass.stable(), condition.span)
-    items[#items + 1] = Statement(condition.span, StatementKind.bind({saved}, {condition}))
-    condition = Expression(boolean_type, condition.span, ExpressionKind.read(PlacePlan.binding(saved)))
-  end
+  -- Resolve `until` in the innermost suffix scope, but keep the expression
+  -- on the loop. It runs only after every cleanup has returned normally.
   for i = #defers, 1, -1 do
     const saved = defers[i]
     const final = saved.parent:fork { enter_cleanup = true }
