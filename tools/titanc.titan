@@ -139,12 +139,28 @@ local function logical_roots(out: strings.StringWriter, role: string, roots: {st
   end
 end
 
-local function settings(config: Options, spec: target.TargetSpec, root: string): resolver.Options
+-- Only a native pack without a sysroot may use the build host's explicitly
+-- selected libc headers. Never pass the running machine's default search to
+-- a cross-target Clang job.
+local function system_roots(pack: target.TargetPack): {string}?
+  if pack.sysroot ~= "" or label(pack.spec) == "browser" then return nil end
+  const setting? = variable("TITAN_SYSTEM_INCLUDES")
+  if not setting then return nil end
+  const roots: {string} = {}
+  for directory in strings.split(setting, ";") do
+    if not path.is_absolute(directory) then raise Usage("TITAN_SYSTEM_INCLUDES expects absolute directories") end
+    roots[#roots + 1] = path.normalize(directory)
+  end
+  return roots
+end
+
+local function settings(config: Options, spec: target.TargetSpec, root: string, system: {string}?): resolver.Options
   const input = strings.writer()
   defer input:close()
   input:write("titan.roots\1" .. spec.abi_key)
   logical_roots(input, "source", config.sources)
   logical_roots(input, "include", config.includes)
+  if system then logical_roots(input, "system", system) end
   const c = checker.ForeignConfig(config.includes as const {string}, config.defines as const {string}, sha256.digest(input:drain()))
   const installed = path.join(root, "lib", "titan", "0.7")
   return resolver.Options(c, installed, config.source_first)
@@ -156,8 +172,14 @@ local function service(config: Options, pack: target.TargetPack, files: resolver
   const sdk? = variable("WASI_SDK_PATH")
   const cc = browser and sdk and path.join(sdk, "bin", "clang") or variable("TITAN_CLANG") or "clang"
   const linker = browser and sdk and path.join(sdk, "bin", "wasm-ld") or variable("TITAN_LLD") or "ld.lld"
+  const system? = system_roots(pack)
+  local paths: (const {string})?
+  if system then
+    const selected = system
+    paths = selected as const {string}
+  end
   const chain = target.Toolchain(cc, variable("TITAN_CLANG_WORKER") or path.join(tool, "query"), linker,
-      variable("TITAN_AR") or "llvm-ar", "llvm-ranlib", variable("TITAN_CLANG_RESOURCES") or "", pack.build_key)
+      variable("TITAN_AR") or "llvm-ar", "llvm-ranlib", variable("TITAN_CLANG_RESOURCES") or "", pack.build_key, paths)
   const host = llvm.worker(pack, variable("TITAN_LLVM_WORKER") or path.join(tool, "llvm-worker"), chain)
   const emitter = llvm.open(pack, host, config.emit_ir)
   const queries = clang.open(pack, chain)
@@ -175,7 +197,7 @@ local function service(config: Options, pack: target.TargetPack, files: resolver
     binaries[#binaries + 1] = "."
     binaries[#binaries + 1] = path.join(root, "lib", "titan", "0.7")
   end
-  const options = settings(config, pack.spec, root)
+  const options = settings(config, pack.spec, root, system)
   const setup = driver.Config(config.sources as const {string}, binaries as const {string}, queries, services, options)
   const session = take(driver.open(setup, files, pack.spec))
   transferred = true

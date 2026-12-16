@@ -111,10 +111,22 @@ for (const [label, pack] of [['linux', native], ['browser', browser]]) {
   await runImage(join(cwd, 'client-out', destination), wasm, 31);
   console.log(`${label}: unchanged public projection, external check-only boundary, folded obligation switch and source-free relink passed`);
 
+  // This host-only header is never an authored or package include. A browser
+  // target must not find it, even when the compiler itself runs on Linux.
+  const system = join(cwd, 'system include');
+  mkdirSync(system);
+  text(join(system, 'titan_host_only.h'), 'static inline int host_value(void) { return 41; }\n');
+  text(join(src, 'isolated.titan'), 'foreign import "titan_host_only.h"\nfunction read(): integer return ffi.host_value() as integer end');
+  env.TITAN_SYSTEM_INCLUDES = system;
+  const separated = call('isolation', ['-c', 'isolated'], false, wasm ? 1 : 0);
+  if (wasm) assert.match(separated, /titan_host_only.h/);
+  else assert.deepEqual(symbols(separated, 'compiled'), ['isolated']);
+
   // Source-only inline C helpers are reached by body copy only on direct
   // calls. An address-only client keeps the same activated owner across edits.
   const helperSource = fn => `foreign import "sample.h"\nlocal foreign function next_value(): int return ffi.${fn}() end`;
-  text(join(src, 'sample.h'), 'static inline int first(void) { return 41; }\nstatic inline int other(void) { return 43; }\n');
+  const systemHeader = wasm ? '#include <stddef.h>\n#include <math.h>\n' : '#include <stddef.h>\n#include <titan_host_only.h>\n';
+  text(join(src, 'sample.h'), systemHeader + `static inline int first(void) { return ${wasm ? '41' : 'host_value()'}; }\nstatic inline int other(void) { return 43; }\n`);
   text(join(src, 'owner.titan'), helperSource('first'));
   text(join(src, 'direct.titan'), `local d = import "owner.titan" function main(args: {string}): integer return d.next_value() as integer end`);
   text(join(src, 'address.titan'), `local d = import "owner.titan" function main(args: {string}): integer
@@ -138,7 +150,7 @@ for (const [label, pack] of [['linux', native], ['browser', browser]]) {
       return [filename, readFileSync(filename)];
     }));
     const products = await runner({ pack, inputs, args: ['-t', src, '--exe', `/out/${destination}`, owner],
-      sdk: wasm && env.TITAN_BROWSER_SDK, query: resolve(query), clang, resources });
+      sdk: wasm && env.TITAN_BROWSER_SDK, query: resolve(query), clang, resources, systemIncludes: [system] });
     const seedDir = join(cwd, `s1-${owner}-${phase}`);
     mkdirSync(seedDir);
     for (const [name, bytes] of products) {
@@ -152,7 +164,7 @@ for (const [label, pack] of [['linux', native], ['browser', browser]]) {
   for (const name of ['direct', 'address']) await helperCase(name, 'first', 41, true);
   text(join(src, 'owner.titan'), helperSource('other'));
   for (const name of ['direct', 'address']) await helperCase(name, 'other', 43, name === 'direct');
-  text(join(src, 'sample.h'), 'static inline int first(void) { return 41; }\nstatic inline int other(void) { return 44; }\n');
+  text(join(src, 'sample.h'), systemHeader + 'static inline int first(void) { return 41; }\nstatic inline int other(void) { return 44; }\n');
   for (const name of ['direct', 'address']) await helperCase(name, 'header', 44, true);
   console.log(`${label}: direct-copy, canonical address and observed C header edits matched clean execution`);
 }

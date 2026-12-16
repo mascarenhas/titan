@@ -60,7 +60,7 @@ function outputs(bytes) {
 export async function openSeed(image, worker) {
   const { default: create, compile } = await import(pathToFileURL(image));
   const bundle = await compile();
-  return async function run({ pack, inputs, approved = [], args, sdk, query, clang, resources }) {
+  return async function run({ pack, inputs, approved = [], args, sdk, query, clang, resources, systemIncludes = [] }) {
     // Clang jobs share the host's approved header roots. The guest sees
     // authored files and a manifest, not a filesystem bridge to those roots.
     const files = new Map(inputs);
@@ -70,6 +70,10 @@ export async function openSeed(image, worker) {
       if (!clang || !resources) throw new Error('Clang queries require a driver and resource directory');
       env.TITAN_CLANG = clang;
       env.TITAN_CLANG_RESOURCES = resources;
+      if (systemIncludes.length) {
+        if (systemIncludes.some(path => /[;\0]/.test(path))) throw new Error('invalid system include directory');
+        env.TITAN_SYSTEM_INCLUDES = systemIncludes.join(';');
+      }
     }
     files.set(`${manifestRoot}/target.tpk`, readFileSync(join(pack, 'target.tpk')));
     if (sdk) for (const name of ['titan-browser.mjs', 'titan-wasm-factory.mjs', 'titan-browser-process.mjs',
