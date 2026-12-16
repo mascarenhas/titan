@@ -29,7 +29,8 @@ typedef struct titan_clang_adapter {
 
 typedef enum titan_clang_namespace {
     TITAN_CLANG_ORDINARY, TITAN_CLANG_TAG, TITAN_CLANG_MACRO,
-    TITAN_CLANG_TYPE_NAME /* query only; select typedef first, then tag */
+    TITAN_CLANG_TYPE_NAME, /* query only; select typedef first, then tag */
+    TITAN_CLANG_VALUE_NAME /* query only; select macro first, then value */
 } titan_clang_namespace;
 
 typedef struct titan_clang_question {

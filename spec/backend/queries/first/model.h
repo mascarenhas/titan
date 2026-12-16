@@ -25,4 +25,20 @@ enum State { NEGATIVE = -5, POSITIVE = 9 };
 #define COMPUTED ((unsigned int)(FROM_HEADER + FROM_ENV + FROM_PACK))
 #define SCALE 1.25f
 #define BUMP(x) ((x) + 1)
+
+extern int shadowed;
+#define shadowed (11 + FROM_ENV)
+extern int mutable_value;
+extern const int readonly_value;
+extern int *current_cache(void);
+#define CACHE (*current_cache())
+#define READONLY_ALIAS (readonly_value)
+#define CALCULATED (*current_cache() + 2)
+typedef struct __attribute__((packed)) {
+    char lead;
+    union {
+        struct { unsigned short x; unsigned int tag; };
+        long long bits;
+    };
+} Promoted;
 #endif

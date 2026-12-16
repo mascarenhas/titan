@@ -209,6 +209,56 @@ local function inspect(p: target.TargetPack)
   test.assert(missed and found, "incomplete ordered include search")
 end
 
+local function values(browser: boolean)
+  const p = pack(browser)
+  const client = service(p)
+  defer client:close()
+  const where = query("dispatch", c.Namespace.ordinary()).span
+  const questions: const {c.Query} = {
+    c.Query.value_name("shadowed", where), c.Query.value_name("CACHE", where),
+    c.Query.value_name("CALCULATED", where), c.Query.value_name("READONLY_ALIAS", where),
+    c.Query.value_name("mutable_value", where), c.Query.value_name("readonly_value", where),
+    c.Query.value_name("current_cache", where), c.Query.value_name("NEGATIVE", where),
+    c.Query.type_name("Promoted", where),
+  }
+  const facts = get(client:resolve(p.spec, environment(), questions, Cancel()))
+  const items = facts.declarations
+  test.assert(items[1].constant_bits == strings.pack("<i4", 18))
+  case items[1].category when constant() then else raise "missing macro priority" end
+  case items[2].category when lvalue(immutable) then test.assert(not immutable)
+  else raise "lost C macro lvalue" end
+  case items[3].category when rvalue() then else raise "nonconstant macro conflated with lvalue" end
+  case items[4].category when lvalue(immutable) then test.assert(immutable)
+  else raise "lost readonly macro alias" end
+  for i = 1, 4 do
+    const macro = items[i].macro
+    test.assert(#macro.digest == 32 and macro.origin == items[i].origin)
+    test.assert(items[i].origin.name == questions[i].name)
+    if i > 1 then test.assert(items[i].constant_bits == nil and macro.digest ~= items[1].macro.digest) end
+  end
+  for i = 5, 6 do
+    case items[i].category when lvalue(immutable) then test.assert(immutable == (i == 6))
+    else raise "ordinary object not an lvalue" end
+    test.assert(items[i].macro == nil)
+  end
+  case items[7].category when function_decl() then else raise "lost function definition" end
+  case items[8].category when constant() then test.assert(items[8].constant_bits == strings.pack("<i4", -5))
+  else raise "lost enum value" end
+  const fields = items[9].layout.fields
+  test.assert(#fields == 4 and fields[1].name == "lead" and #fields[1].path == 0)
+  const tag, bits = fields[3], fields[4]
+  test.assert(tag.name == "tag" and tag.bit_offset == 40 and tag.alignment == 1)
+  test.assert(#tag.path == 3 and not tag.path[1].owner_union and tag.path[1].ordinal == 1)
+  test.assert(tag.path[2].owner_union and tag.path[2].ordinal == 0 and tag.path[2].name == nil)
+  test.assert(tag.path[3].ordinal == 1 and tag.path[3].bit_offset == 32 and tag.path[3].name == "tag")
+  test.assert(#bits.path == 2 and bits.path[2].owner_union and bits.path[2].ordinal == 1)
+end
+
+function test_value_names_and_promotions(_: test.Context)
+  values(false)
+  values(true)
+end
+
 function test_character_identity(_: test.Context)
   const p = pack(false)
   const client = service(p)

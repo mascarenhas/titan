@@ -57,7 +57,7 @@ int query() {
         throw "partial or trailing Clang frame";
     Reader r{frame.data(), frame.data() + n};
     const char *identity = r.take(header);
-    if (std::memcmp(identity, "TCQ\1", 4)) throw "unsupported Clang frame version";
+    if (std::memcmp(identity, "TCQ\2", 4)) throw "unsupported Clang frame version";
     auto driver = r.text(), triple = r.text(), layout = r.text(), filename = r.text(), source = r.text();
     std::vector<std::string> flags(r.count());
     std::vector<const char *> args;
@@ -75,7 +75,7 @@ int query() {
     std::vector<titan_clang_question> questions;
     for (auto &name : names) {
         unsigned space = *r.take(1);
-        if (space > TITAN_CLANG_TYPE_NAME) throw "invalid C namespace";
+        if (space > TITAN_CLANG_VALUE_NAME) throw "invalid C namespace";
         name = r.text();
         questions.push_back({name.c_str(), static_cast<titan_clang_namespace>(space)});
     }

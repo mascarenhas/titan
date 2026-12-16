@@ -12,19 +12,20 @@ local function string_list(out: strings.StringWriter, values: const {string})
   for i = 1, #values do out:write(strings.pack("<s4", values[i])) end
 end
 
--- The __auto_type initializer expands an object macro once in its original TU.
+-- Unevaluated typeof preserves the lvalue category and all original C
+-- qualifiers, including for macros that refer to a function-local cell.
 local function probes(unit: cmodel.Unit, questions: const {cmodel.Query}): string
   const out = strings.writer()
   defer out:close()
   out:write(unit.source)
   for i = 1, #questions do
     const question = questions[i]
-    case question.namespace
-    when macro() then
+    local expand = question.value_only
+    case question.namespace when macro() then expand = true end
+    if expand then
       const name = question.name
       if not identifier:match(name) then raise Failure("ClangInput", "invalid C macro name") end
-      out:write("#ifdef " .. name .. "\nstatic __auto_type __titan_query_" .. i .. " = (" .. name .. ");\n#endif\n")
-    else
+      out:write("#ifdef " .. name .. "\ntypedef __typeof__((" .. name .. ")) __titan_query_" .. i .. ";\n#endif\n")
     end
   end
   return out:drain()
@@ -46,10 +47,10 @@ local function Client:encode(environment: cmodel.Environment, questions: const {
   body:write(strings.pack("<I4", #questions))
   for i = 1, #questions do
     const q = questions[i]
-    body:write(strings.pack("<Bs4", q.type_only and 3 or namespace_code(q.namespace), q.name))
+    body:write(strings.pack("<Bs4", q.type_only and 3 or q.value_only and 4 or namespace_code(q.namespace), q.name))
   end
   const payload = body:drain()
-  const identity = strings.pack("<c4I4c32", "TCQ\1", self.serial, self.pack.build_key)
+  const identity = strings.pack("<c4I4c32", "TCQ\2", self.serial, self.pack.build_key)
   if #identity + #payload > limit then raise Failure("ClangInput", "C query exceeds frame budget") end
   return Job(strings.pack("<I4", #identity + #payload) .. identity .. payload, identity, unit.roles, spec.abi_key)
 end

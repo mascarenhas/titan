@@ -194,6 +194,15 @@ record Prototype
   const attributes: const {string}
 end
 
+--- Ordinal is the zero-based physical Clang FieldDecl index in this parent.
+-- The final step names the promoted leaf. Anonymous hops have nil names.
+record FieldStep
+  const ordinal: integer
+  const name: string?
+  const bit_offset: integer
+  const owner_union: boolean
+end
+
 record CField
   const name: string
   const ty: CType
@@ -201,6 +210,13 @@ record CField
   const bit_width: integer?
   const alignment: integer
   const is_flexible: boolean
+  const path: const {FieldStep}
+end
+
+function CField.new(name: string, ty: CType, bit_offset: integer, bit_width: integer?, alignment: integer,
+                    is_flexible: boolean, path: (const {FieldStep})?): CField
+  return {name = name, ty = ty, bit_offset = bit_offset, bit_width = bit_width, alignment = alignment,
+          is_flexible = is_flexible, path = path or {}}
 end
 
 record CRecordLayout
@@ -209,11 +225,25 @@ record CRecordLayout
   const fields: const {CField}
 end
 
+union CValue
+  constant()
+  lvalue(readonly: boolean)
+  rvalue()
+  function_decl()
+end
+
+record Macro
+  const origin: Origin
+  const digest: string
+end
+
 record Declaration
   const origin: Origin
   const ty: CType
   const layout: CRecordLayout?
   const constant_bits: string?
+  const category: CValue?
+  const macro: Macro?
 end
 
 record Query
@@ -221,16 +251,23 @@ record Query
   const namespace: Namespace
   const span: source.Span
   const type_only: boolean
+  const value_only: boolean
 end
 
 function Query.new(name: string, namespace: Namespace, span: source.Span): Query
-  return { name = name, namespace = namespace, span = span, type_only = false }
+  return { name = name, namespace = namespace, span = span, type_only = false, value_only = false }
 end
 
 --- Resolve a foreign type, preferring an ordinary typedef over a file-scope
 -- tag. The declaration retains the namespace actually chosen by Clang.
 function Query.type_name(name: string, span: source.Span): Query
-  return { name = name, namespace = Namespace.ordinary(), span = span, type_only = true }
+  return { name = name, namespace = Namespace.ordinary(), span = span, type_only = true, value_only = false }
+end
+
+--- Look up the preprocessor-visible value: an object macro takes precedence
+-- over the ordinary declaration it shadows. This never returns a typedef.
+function Query.value_name(name: string, span: source.Span): Query
+  return { name = name, namespace = Namespace.ordinary(), span = span, type_only = false, value_only = true }
 end
 
 record Observation

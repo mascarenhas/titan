@@ -81,6 +81,7 @@ public:
 
 // Wire tags are independent of Clang enum ordinals. See clang/decode.titan.
 enum TypeTag : uint8_t { Void, Bool, Integer, Floating, Pointer, Qualified, Array, Tag, Alias, Function, PlainChar };
+enum Category : uint8_t { TypeName, Constant, Writable, ReadOnly, RValue, FunctionName };
 
 class Facts {
     CompilerInstance &ci;
@@ -248,15 +249,54 @@ class Facts {
         const auto &layout = ctx.getASTRecordLayout(record);
         wide(layout.getSize().getQuantity());
         number(layout.getAlignment().getQuantity());
-        number(layout.getFieldCount());
-        for (auto *field : record->fields()) {
+        // Clang inserts IndirectFieldDecls immediately after their anonymous
+        // container. Keep the promoted leaves in declaration order, with the
+        // actual storage path rather than pretending they are extra fields.
+        uint32_t count = 0;
+        for (auto *d : record->decls()) {
+            auto *field = llvm::dyn_cast<FieldDecl>(d);
+            if ((field && !field->isAnonymousStructOrUnion()) || llvm::isa<IndirectFieldDecl>(d))
+                ++count;
+        }
+        if (count > 65535) { error = "too many C record fields"; return; }
+        number(count);
+        for (auto *d : record->decls()) {
+            auto *field = llvm::dyn_cast<FieldDecl>(d);
+            llvm::ArrayRef<NamedDecl *> path;
+            if (auto *promoted = llvm::dyn_cast<IndirectFieldDecl>(d)) {
+                path = promoted->chain();
+                if (path.size() > 48) { error = "promoted C field path is too deep"; return; }
+                field = promoted->getAnonField();
+            } else if (!field || field->isAnonymousStructOrUnion()) continue;
+
+            uint64_t offset = 0;
+            auto ty = field->getType();
+            unsigned align = field->isBitField() ? 0 : ctx.getDeclAlign(field, true).getQuantity();
+            if (path.empty()) offset = layout.getFieldOffset(field->getFieldIndex());
+            for (auto *part : path) {
+                auto *step = llvm::cast<FieldDecl>(part);
+                offset += ctx.getFieldOffset(step);
+                if (step->getType().isConstQualified()) ty.addConst();
+                if (step->getType().isVolatileQualified()) ty.addVolatile();
+                if (!step->isBitField())
+                    align = std::min<unsigned>(align, ctx.getDeclAlign(step, true).getQuantity());
+            }
+            while (align > 1 && (offset % (uint64_t(align) * 8))) align >>= 1;
             text(field->getName());
-            type(field->getType());
-            wide(layout.getFieldOffset(field->getFieldIndex()));
+            type(ty);
+            wide(offset);
             byte(field->isBitField());
             if (field->isBitField()) number(field->getBitWidthValue());
-            number(field->isBitField() ? 0 : ctx.getDeclAlign(field, true).getQuantity());
-            byte(field->getType()->isIncompleteArrayType());
+            number(align);
+            byte(ty->isIncompleteArrayType());
+            number(path.size());
+            for (auto *part : path) {
+                auto *step = llvm::cast<FieldDecl>(part);
+                number(step->getFieldIndex());
+                text(step->getName());
+                wide(ctx.getFieldOffset(step));
+                byte(step->getParent()->isUnion());
+            }
         }
     }
 
@@ -268,6 +308,21 @@ class Facts {
             byte(bits.extractBitsAsZExtValue(std::min(8u, bits.getBitWidth() - offset), offset));
     }
 
+    void macroDigest(const MacroInfo &info) {
+        llvm::SHA256 hash;
+        auto &pp = ci.getPreprocessor();
+        for (const Token &token : info.tokens()) {
+            auto spelling = pp.getSpelling(token);
+            char header[8];
+            llvm::support::endian::write32le(header, token.getKind());
+            llvm::support::endian::write32le(header + 4, spelling.size());
+            hash.update(llvm::StringRef(header, sizeof(header)));
+            hash.update(spelling);
+        }
+        auto bytes = hash.final();
+        append(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    }
+
     void macro(const titan_clang_question &question, size_t index) {
         auto *info = ci.getPreprocessor().getMacroInfo(&ctx.Idents.get(question.name));
         if (!info || info->isFunctionLike()) {
@@ -276,25 +331,46 @@ class Facts {
         }
         auto *id = &ctx.Idents.get("__titan_query_" + std::to_string(index));
         for (auto *d : ctx.getTranslationUnitDecl()->lookup(id)) {
-            auto *v = llvm::dyn_cast<VarDecl>(d);
-            if (!v || !v->hasInit()) continue;
+            auto *alias = llvm::dyn_cast<TypedefNameDecl>(d);
+            if (!alias) continue;
+            auto *expression = llvm::dyn_cast<TypeOfExprType>(alias->getUnderlyingType().getTypePtr());
+            if (!expression) continue;
+            auto *value = expression->getUnderlyingExpr()->IgnoreParens();
             origin(info->getDefinitionLoc(), TITAN_CLANG_MACRO, question.name);
-            type(v->getType());
-            byte(0); // no aggregate layout on a scalar question
-            Expr::EvalResult result;
-            if (v->getInit()->EvaluateAsRValue(result, ctx)) {
-                if (result.Val.isInt()) { constant(result.Val.getInt()); return; }
-                if (result.Val.isFloat()) { constant(result.Val.getFloat().bitcastToAPInt()); return; }
+            QualType q = value->getType();
+            type(q);
+            layout(q);
+            Category kind = RValue;
+            if (q->isFunctionType()) kind = FunctionName;
+            else if (value->isLValue())
+                kind = value->isModifiableLvalue(ctx) == Expr::MLV_Valid ? Writable : ReadOnly;
+            else {
+                Expr::EvalResult result;
+                if (value->EvaluateAsRValue(result, ctx) && !result.HasSideEffects) {
+                    if (result.Val.isInt()) { constant(result.Val.getInt()); kind = Constant; }
+                    else if (result.Val.isFloat()) {
+                        constant(result.Val.getFloat().bitcastToAPInt());
+                        kind = Constant;
+                    }
+                }
             }
-            break;
+            if (kind != Constant) byte(0);
+            byte(kind);
+            macroDigest(*info);
+            return;
         }
-        error = std::string("expected a scalar C constant: ") + question.name;
+        error = std::string("missing macro expression: ") + question.name;
     }
 
     void declaration(const titan_clang_question &question, size_t index) {
         if (question.space == TITAN_CLANG_MACRO) { macro(question, index); return; }
         auto declarations = ctx.getTranslationUnitDecl()->lookup(&ctx.Idents.get(question.name));
         auto space = question.space;
+        if (space == TITAN_CLANG_VALUE_NAME) {
+            auto *info = ci.getPreprocessor().getMacroInfo(&ctx.Idents.get(question.name));
+            if (info && !info->isFunctionLike()) { macro(question, index); return; }
+            space = TITAN_CLANG_ORDINARY;
+        }
         if (space == TITAN_CLANG_TYPE_NAME) {
             space = TITAN_CLANG_TAG;
             for (auto *decl : declarations) {
@@ -308,14 +384,23 @@ class Facts {
                 if (!tag) continue;
                 q = ctx.getCanonicalTagType(tag);
             } else if (auto *alias = llvm::dyn_cast<TypedefNameDecl>(decl)) {
+                if (question.space == TITAN_CLANG_VALUE_NAME) continue;
                 q = ctx.getTypedefType(ElaboratedTypeKeyword::None, {}, alias);
             } else if (auto *value = llvm::dyn_cast<ValueDecl>(decl)) q = value->getType();
             else continue;
             origin(decl->getLocation(), space, question.name);
             type(q, 0, llvm::dyn_cast<FunctionDecl>(decl));
             layout(q);
-            if (auto *enumerator = llvm::dyn_cast<EnumConstantDecl>(decl)) constant(enumerator->getInitVal());
-            else byte(0);
+            if (auto *enumerator = llvm::dyn_cast<EnumConstantDecl>(decl)) {
+                constant(enumerator->getInitVal());
+                byte(Constant);
+            } else {
+                byte(0);
+                if (llvm::isa<FunctionDecl>(decl)) byte(FunctionName);
+                else if (llvm::isa<VarDecl>(decl))
+                    byte(q.isConstQualified() || q->isArrayType() ? ReadOnly : Writable);
+                else byte(TypeName);
+            }
             return;
         }
         error = std::string("unknown C declaration: ") + question.name;

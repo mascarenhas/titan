@@ -1,4 +1,4 @@
--- Version 1 of the local service protocol. This transient format does not
+-- Version 2 of the local service protocol. This transient format does not
 -- describe provider metadata. All lengths and indexes are little-endian u32.
 local record Reader
   const data: string
@@ -159,9 +159,35 @@ local function Reader:layout(): cmodel.CRecordLayout?
     const name, ty, offset = self:text(), self:ctype(0), self:wide()
     local width: integer? = nil
     if self:flag() then width = self:word() end
-    fields[i] = cmodel.CField(name, ty, offset, width, self:word(), self:flag())
+    const align, flexible, length = self:word(), self:flag(), self:count()
+    if length == 1 or length > 48 then raise Failure("ClangProtocol", "invalid promoted field depth") end
+    const steps: {cmodel.FieldStep} = {}
+    local total = 0
+    for j = 1, length do
+      const ordinal, label, bits = self:word(), self:text(), self:wide()
+      if bits > offset - total or (j == length and label ~= name) then
+        raise Failure("ClangProtocol", "invalid promoted field step")
+      end
+      total = total + bits
+      local display: string?
+      if label ~= "" then display = label end
+      steps[j] = cmodel.FieldStep(ordinal, display, bits, self:flag())
+    end
+    if length > 0 and total ~= offset then raise Failure("ClangProtocol", "incorrect promoted field offset") end
+    fields[i] = cmodel.CField(name, ty, offset, width, align, flexible, steps as const {cmodel.FieldStep})
   end
   return cmodel.CRecordLayout(size, alignment, fields as const {cmodel.CField})
+end
+
+local function Reader:category(): cmodel.CValue?
+  const selector = self:byte()
+  if selector == 0 then return nil end
+  if selector == 1 then return cmodel.CValue.constant() end
+  if selector == 2 then return cmodel.CValue.lvalue(false) end
+  if selector == 3 then return cmodel.CValue.lvalue(true) end
+  if selector == 4 then return cmodel.CValue.rvalue() end
+  if selector == 5 then return cmodel.CValue.function_decl() end
+  raise Failure("ClangProtocol", "invalid C value category")
 end
 
 local function Reader:answer(questions: const {cmodel.Query}): cmodel.Answer
@@ -172,7 +198,9 @@ local function Reader:answer(questions: const {cmodel.Query}): cmodel.Answer
     const q = questions[i]
     const ty, layout? = self:ctype(0), self:layout()
     local matches = namespace_code(origin.namespace) == namespace_code(q.namespace)
-    if q.type_only then
+    if q.value_only then
+      matches = namespace_code(origin.namespace) ~= 1
+    elseif q.type_only then
       case ty
       when typedef() then matches = namespace_code(origin.namespace) == 0
       when tag() then matches = namespace_code(origin.namespace) == 1
@@ -184,7 +212,12 @@ local function Reader:answer(questions: const {cmodel.Query}): cmodel.Answer
     end
     local bits: string? = nil
     if self:flag() then bits = self:text() end
-    declarations[i] = cmodel.Declaration(origin, ty, layout, bits)
+    const category? = self:category()
+    local macro: cmodel.Macro?
+    case origin.namespace when macro() then macro = cmodel.Macro(origin, self:bytes(32)) end
+    if q.value_only and not category then raise Failure("ClangProtocol", "missing C value witness") end
+    if q.type_only and category then raise Failure("ClangProtocol", "expected a type, not a value") end
+    declarations[i] = cmodel.Declaration(origin, ty, layout, bits, category, macro)
   end
   const observations: {cmodel.Observation} = {}
   for i = 1, self:count() do
