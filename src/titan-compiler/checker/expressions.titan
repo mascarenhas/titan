@@ -181,6 +181,7 @@ local function Frame:index(receiver: syntax.Expr, key: syntax.Expr, write: boole
   end
   const adjusted? = self.state:adjust(index, expected, "indexing")
   if adjusted == nil then return nil end
+  if not write then self.state:require_nominal(result) end
   return Access(PlacePlan.index(base, adjusted), result, nil)
 end
 

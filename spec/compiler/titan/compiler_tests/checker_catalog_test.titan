@@ -53,6 +53,10 @@ type RowAlias = r.Row
 type BoxAlias = r.Box
 function make():r.Row return {count=7} end
 function consume(item:r.Row) end
+function maybe():r.Row? return nil end
+function make_cb():function(r.Row) raise 1 end
+function get_cb():function():r.Row raise 1 end
+function table():{string:r.Row} raise 1 end
 function list(items:{r.Row}):{r.Row} return items end]], {rows:source_view()}, catalog)
   const api = checker.Imported.public(facade:declared_interface())
   const cases = {"shared=f.make()", "local cached=f.make()",
@@ -60,7 +64,9 @@ function list(items:{r.Row}):{r.Row} return items end]], {rows:source_view()}, c
     "function pass(x:f.BoxAlias<|integer|>):f.BoxAlias<|integer|> return x end",
     "function check(x:value):boolean return x is f.RowAlias end",
     "function cast(x:value):f.RowAlias return x as f.RowAlias end",
-    "function use(x:value) f.consume(x) end", "nested=f.list"}
+    "function use(x:value) f.consume(x) end", "nested=f.list",
+    "function use() local row=f.maybe() end", "function use() local h:function(value)=f.make_cb() end",
+    "function use() local row?=f.table()['k'] end", "function use() local row=f.get_cb()() end"}
   for i = 1, #cases do
     const client = check(spec, "client", "local f=import 'facade' " .. cases[i], {api}, catalog)
     local found = false

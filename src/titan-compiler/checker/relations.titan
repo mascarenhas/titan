@@ -99,7 +99,10 @@ local function State:assignment(from: types.Type, to: types.Type, span: source.S
   end
   const step? = conversion(from, to)
   if step then
-    case step when strict(target) then self:require_nominal(target) end
+    case step
+    when strict(target) then self:require_nominal(target)
+    when present() then self:require_nominal(to)
+    end
     return types.Adjustment.scalar(step)
   end
   if widening(from, to) then return types.Adjustment.view(to) end
@@ -116,7 +119,11 @@ local function State:assignment(from: types.Type, to: types.Type, span: source.S
     const bound? = self:constraint(a)
     if bound and bound:same(b) then return types.Adjustment.view(b) end
   end
-  return component(a, b)
+  const plan? = component(a, b)
+  if plan then
+    case plan when callable() then self:require_nominal(a); self:require_nominal(b) end
+  end
+  return plan
 end
 
 local function State:constraint(ty: types.Type): types.Type?

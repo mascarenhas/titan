@@ -241,6 +241,12 @@ local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {s
     self.state:problem(start, "NoResults", "a function returning no values cannot be used as a value")
     return nil
   end
+  case target when indirect() then
+    for i = 1, #sig.results do
+      if i > demand then break end
+      self.state:require_nominal(sig.results[i])
+    end
+  end
   const results = ResultPlan(sig.results, sig.flex, Demand.finite(demand), demand)
   const plan = CallPlan(target, receiver, actuals as const {Actual}, slots as const {Slot}, results, application)
   return Expression(sig.results[1] or nil_type, span, ExpressionKind.call(plan))
