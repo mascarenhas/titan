@@ -1,0 +1,251 @@
+record Member
+  const display_path: string
+  const canonical_path: string
+end
+
+record Unit
+  const name: string
+  const files: const {Member}
+  const output_stem: string
+end
+
+union Selection
+  missing()
+  selected(Unit)
+end
+
+record Sources
+  local const files: Files
+  local const roots: const {string}
+  local const label: target.SourceLabel
+  local const edits: {string: analysis.Overlay}
+  local const additions: {string: {string}}
+  local const edited: boolean
+end
+
+local function Sources.new(files: Files, roots: const {string}, label: target.SourceLabel,
+                           overlays: const {analysis.Overlay}): Sources
+  const edits: {string: analysis.Overlay}, additions: {string: {string}} = {}, {}
+  for i = 1, #overlays do
+    const overlay = overlays[i]
+    const name = overlay:path()
+    edits[name] = overlay
+    case overlay when replace() then add_path(additions, name) end
+  end
+  return { files = files, roots = roots, label = label, edits = edits, additions = additions, edited = #overlays > 0 }
+end
+
+function sources(files: Files, roots: const {string}, label: target.SourceLabel,
+                 overlays: const {analysis.Overlay}): diagnostic.Result<|Sources|>
+  const problem? = analysis.validate_overlays(overlays)
+  if problem then return diagnostic.Result.failed({problem}) end
+  return diagnostic.Result.ok(Sources(files, roots, label, overlays))
+end
+
+-- Short-circuit at the boundary of a single lookup. Never convert an
+-- unexpected implementation exception into a source diagnostic or a miss.
+local union Stop
+  failed(issues: const {diagnostic.Issue})
+  cancelled()
+end
+
+local function checkpoint(cancel: diagnostic.Cancel)
+  if cancel:cancelled() then raise Stop.cancelled() end
+end
+
+local function take<|T|>(result: diagnostic.Result<|T|>, cancel: diagnostic.Cancel): T
+  checkpoint(cancel)
+  case result
+  when ok(data) then return data
+  when cancelled() then raise Stop.cancelled()
+  when failed(issues) then raise Stop.failed(issues)
+  end
+end
+
+local const module_pattern = strings.compile_regex([[^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*)*$]])
+
+--- The terminal .titan spelling is an import directive, not a module name.
+function valid_name(name: string): boolean
+  return name ~= "titan" and strings.sub(name, -6) ~= ".titan" and module_pattern:match(name) ~= nil
+end
+
+local function relative(name: string): string
+  return (strings.gsub(name, [[\.]], function(_: string): string return path.separator end))
+end
+
+local function Sources:inspect(filename: string, cancel: diagnostic.Cancel): Entry
+  checkpoint(cancel)
+  const edit? = self.edits[filename]
+  if edit then
+    case edit when replace() then return Entry.file(filename) when remove() then return Entry.missing() end
+  end
+  const entry = take(self.files:inspect(filename), cancel)
+  case entry
+  when missing() then if self.additions[filename] then return Entry.directory(filename) end
+  when file(canonical) then
+    const overlay? = self.edits[canonical]
+    if overlay then case overlay when remove() then return Entry.missing() end end
+  end
+  return entry
+end
+
+local function Sources:canonical(directory: string, cancel: diagnostic.Cancel): string
+  if not self.edited then return directory end
+  -- A new unsaved folder can sit under a relative or symlinked tree root.
+  -- Resolve its nearest existing ancestor before matching canonical overlays.
+  local cursor, tail = directory, ""
+  while true do
+    case take(self.files:inspect(cursor), cancel)
+    when directory(canonical) then return tail == "" and canonical or path.join(canonical, tail)
+    when file() then return directory
+    when missing() then
+      const parent = path.dirname(cursor)
+      if parent == cursor then return directory end
+      tail, cursor = path.join(path.basename(cursor), tail), parent
+    end
+  end
+end
+
+local function Sources:family(directory: string, base: string, all: boolean, cancel: diagnostic.Cancel): Member?
+  const prefix = self:canonical(directory, cancel)
+  const suffixes = self.label:suffixes(all)
+  for i = 1, #suffixes do
+    const leaf = base .. suffixes[i] .. ".titan"
+    const filename = path.join(prefix, leaf)
+    case self:inspect(filename, cancel)
+    when file(canonical) then return Member(prefix == directory and filename or path.join(directory, leaf), canonical)
+    end
+  end
+  return nil
+end
+
+local record Candidate
+  const member: Member
+  const priority: integer
+end
+
+local function earlier(a: string, b: string): boolean
+  for i = 1, #a do
+    if i > #b then return false end
+    const left, right = strings.byte(a, i), (strings.byte(b, i))
+    if left ~= right then return left < right end
+  end
+  return #a < #b
+end
+
+-- In-place heap sort by unsigned bytes; Lua's active locale is irrelevant.
+local function sift(names: {string}, top: integer, limit: integer)
+  while top * 2 <= limit do
+    local child = top * 2
+    if child < limit and earlier(names[child], names[child + 1]) then child = child + 1 end
+    if not earlier(names[top], names[child]) then return end
+    names[top], names[child] = names[child], names[top]
+    top = child
+  end
+end
+
+local function sort_names(names: {string})
+  for i = #names // 2, 1, -1 do sift(names, i, #names) end
+  for i = #names, 2, -1 do
+    names[1], names[i] = names[i], names[1]
+    sift(names, 1, i - 1)
+  end
+end
+
+local function Sources:folder(directory: string, main: Member, logical_main: string, cancel: diagnostic.Cancel): const {Member}
+  const selected: {string: Candidate}, order: {string} = {}, {}
+  const prefix = self:canonical(directory, cancel)
+  const consider = function(name: string)
+    if strings.sub(name, -6) ~= ".titan" then return end
+    const filename = path.join(directory, name)
+    case self:inspect(prefix == directory and filename or path.join(prefix, name), cancel)
+    when file(canonical) then
+      case take(self.label:select(name), cancel)
+      when candidate(logical, priority) then
+        if logical == logical_main then return end
+        const previous? = selected[logical]
+        if not previous then order[#order + 1] = logical end
+        if not previous or priority > previous.priority then selected[logical] = Candidate(Member(filename, canonical), priority) end
+      end
+    end
+  end
+  case take(self.files:inspect(directory), cancel)
+  when directory() then
+    const names = take(self.files:list(directory), cancel)
+    for i = 1, #names do consider(names[i]) end
+  end
+  const additions? = self.additions[prefix]
+  if additions then for i = 1, #additions do consider(additions[i]) end end
+  sort_names(order)
+  const members = {main}
+  for i = 1, #order do members[i + 1] = selected[order[i]].member end
+  return members as const {Member}
+end
+
+--- Select the first active representation without reading any source bytes.
+-- The parent marker blocks only an existing flat constituent, never a deeper
+-- folder, and remains a privacy boundary even on an inactive target.
+function Sources:select(name: string, cancel: diagnostic.Cancel): diagnostic.Result<|Selection|>
+  checkpoint(cancel)
+  if not valid_name(name) then
+    return diagnostic.Result.failed({issue(nil, "ModuleName", "invalid logical module name '" .. name .. "'")})
+  end
+  const rel = relative(name)
+  const base = path.basename(rel)
+  for i = 1, #self.roots do
+    const root = self.roots[i]
+    const folder = path.join(root, rel)
+    const main? = self:family(folder, base, false, cancel)
+    if main then
+      const members = self:folder(folder, main, base .. ".titan", cancel)
+      return diagnostic.Result.ok(Selection.selected(Unit(name, members, path.join(rel, base))))
+    end
+    const parent = path.dirname(folder)
+    const flat? = self:family(parent, base, false, cancel)
+    if flat then
+      if rel ~= base then
+        const marker? = self:family(parent, path.basename(parent), true, cancel)
+        if marker then
+          const owner = strings.sub(name, 1, #name - #base - 1)
+          const message = "source module '" .. name .. "' cannot be loaded directly: constituent '" ..
+                          flat.display_path .. "' belongs to folder module '" .. owner ..
+                          "' whose main source is '" .. marker.display_path .. "'"
+          return diagnostic.Result.failed({issue(flat.display_path, "FolderConstituent", message)})
+        end
+      end
+      return diagnostic.Result.ok(Selection.selected(Unit(name, {flat}, rel)))
+    end
+  end
+  return diagnostic.Result.ok(Selection.missing())
+catch
+  if not (error is Stop) then raise end
+  case error as Stop
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+end
+
+local const max_source_bytes = 256 * 1024 * 1024
+
+local function Sources:load(item: Member, cancel: diagnostic.Cancel): source.SourceFile
+  const edit? = self.edits[item.canonical_path]
+  if edit then case edit when replace(file) then return file end end
+  const bytes = take(self.files:read(item.canonical_path, max_source_bytes), cancel)
+  return source.SourceFile(item.display_path, item.canonical_path, bytes, 0)
+end
+
+function Sources:parse(unit: Unit, cancel: diagnostic.Cancel): diagnostic.Result<|syntax.ModuleSyntax|>
+  const trees: {syntax.FileSyntax} = {}
+  for i = 1, #unit.files do
+    checkpoint(cancel)
+    const file = self:load(unit.files[i], cancel)
+    trees[i] = take<|syntax.FileSyntax|>(parser.parse_request(file, cancel), cancel)
+  end
+  return checker.assemble(unit.name, trees as const {syntax.FileSyntax})
+catch
+  if not (error is Stop) then raise end
+  case error as Stop
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+end

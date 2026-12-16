@@ -1,0 +1,175 @@
+--- Resolve original files before parsing. An absent path is different from a
+-- present file that could not be opened, or a directory that could not be read.
+local async = import "async"
+local fs = import "fs"
+local iteration = import "iteration"
+local path = import "path"
+local strings = import "string"
+local analysis = import "titan-compiler.analysis"
+local checker = import "titan-compiler.checker"
+local diagnostic = import "titan-compiler.diagnostic"
+local parser = import "titan-compiler.parser"
+local source = import "titan-compiler.source"
+local syntax = import "titan-compiler.syntax"
+local target = import "titan-compiler.target"
+
+union Entry
+  missing()
+  file(canonical_path: string)
+  directory(canonical_path: string)
+end
+
+interface Files
+  function inspect(path: string): diagnostic.Result<|Entry|>
+  function list(path: string): diagnostic.Result<|const {string}|>
+  function read(path: string, max_bytes: integer): diagnostic.Result<|string|>
+end
+
+local function issue(filename: string?, label: string, message: string): diagnostic.Issue
+  return diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
+                          diagnostic.Reason.external(filename, label, message))
+end
+
+local function io_problem(filename: string, err: async.OperationError): diagnostic.Issue
+  return issue(filename, "FileAccess", err.operation .. ": " .. err.name .. ": " .. err.message)
+end
+
+local function oversized(filename: string, limit: integer): diagnostic.Result<|string|>
+  return diagnostic.Result.failed({issue(filename, "FileSize", "file exceeds " .. limit .. " bytes")})
+end
+
+local record Disk end
+
+--- Bind to the execution host's filesystem (the resident VFS in a browser).
+function filesystem(): Files
+  return Disk()
+end
+
+local function entry_stat(filename: string): fs.Stat?
+  return fs.lstat(filename)
+catch
+  -- A regular file in an intermediate position precludes this representation.
+  -- Do not suppress the same error while following an occupied symlink.
+  if error is async.OperationError and (error as async.OperationError).name == "ENOTDIR" then return nil end
+  raise
+end
+
+function Disk:inspect(filename: string): diagnostic.Result<|Entry|>
+  const item? = entry_stat(filename)
+  if not item then return diagnostic.Result.ok(Entry.missing()) end
+  const canonical = fs.realpath(filename)
+  local info = item
+  if item.kind == "symlink" then
+    const resolved? = fs.stat(canonical)
+    if not resolved then return diagnostic.Result.failed({issue(filename, "FileAccess", "dangling symbolic link")}) end
+    info = resolved
+  end
+  if info.kind == "file" then return diagnostic.Result.ok(Entry.file(canonical)) end
+  if info.kind == "directory" then return diagnostic.Result.ok(Entry.directory(canonical)) end
+  return diagnostic.Result.failed({issue(filename, "FileKind", "expected a regular file or directory")})
+catch
+  if not (error is async.OperationError) then raise end
+  return diagnostic.Result.failed({io_problem(filename, error as async.OperationError)})
+end
+
+function Disk:list(directory: string): diagnostic.Result<|const {string}|>
+  return diagnostic.Result.ok(fs.list(directory) as const {string})
+catch
+  if not (error is async.OperationError) then raise end
+  return diagnostic.Result.failed({io_problem(directory, error as async.OperationError)})
+end
+
+local function chunk_size(remaining: integer): integer
+  if remaining >= 65536 then return 65536 end
+  return remaining + 1
+end
+
+function Disk:read(filename: string, max_bytes: integer): diagnostic.Result<|string|>
+  const info? = fs.stat(filename)
+  if not info or info.kind ~= "file" then
+    return diagnostic.Result.failed({issue(filename, "FileAccess", "expected an existing regular file")})
+  end
+  if info.size > max_bytes then return oversized(filename, max_bytes) end
+  const file = fs.open(filename, "rb")
+  defer file:close()
+  -- Never trust stat alone: handle short reads, growth and replacement. Most
+  -- source files fit in the first chunk and need no writer or extra copy.
+  const first? = file:read(chunk_size(max_bytes))
+  if not first then return diagnostic.Result.ok("") end
+  if #first > max_bytes then return oversized(filename, max_bytes) end
+  local remaining = max_bytes - #first
+  local part? = file:read(chunk_size(remaining))
+  if not part then return diagnostic.Result.ok(first) end
+  const out = strings.writer()
+  defer out:close()
+  out:write(first)
+  while part do
+    if #part > remaining then return oversized(filename, max_bytes) end
+    out:write(part)
+    remaining = remaining - #part
+    part = file:read(chunk_size(remaining))
+  end
+  return diagnostic.Result.ok(out:drain())
+catch
+  if not (error is async.OperationError) then raise end
+  return diagnostic.Result.failed({io_problem(filename, error as async.OperationError)})
+end
+
+local record Memory
+  const contents: {string: string}
+  const directories: {string: const {string}}
+end
+
+-- Build each directory once. Shared ancestors contribute a single child
+-- entry even when a project contains many files in that subtree.
+local function add_path(directories: {string: {string}}, filename: string)
+  local current = filename
+  while true do
+    const parent = path.dirname(current)
+    if current == parent then return end
+    const children? = directories[parent]
+    if children then children[#children + 1] = path.basename(current); return end
+    directories[parent] = {path.basename(current)}
+    current = parent
+  end
+end
+
+--- Snapshot a virtual source or binary tree. The caller can subsequently
+-- mutate its Map without changing byte ownership in an existing generation.
+function memory(files: {string: string}): Files
+  const entries: {string: string}, directories: {string: {string}} = {}, {}
+  for filename, bytes in iteration.pairs(files) do
+    const canonical = path.normalize(filename)
+    if entries[canonical] ~= nil or directories[canonical] ~= nil or canonical == path.dirname(canonical) then
+      raise "inconsistent virtual file tree at " .. canonical
+    end
+    entries[canonical] = bytes
+    add_path(directories, canonical)
+  end
+  const frozen: {string: const {string}} = {}
+  for directory, children in iteration.pairs(directories) do
+    if entries[directory] then raise "virtual file is also a directory: " .. directory end
+    frozen[directory] = children as const {string}
+  end
+  return Memory(entries, frozen)
+end
+
+function Memory:inspect(filename: string): diagnostic.Result<|Entry|>
+  const canonical = path.normalize(filename)
+  if self.contents[canonical] then return diagnostic.Result.ok(Entry.file(canonical)) end
+  if self.directories[canonical] then return diagnostic.Result.ok(Entry.directory(canonical)) end
+  return diagnostic.Result.ok(Entry.missing())
+end
+
+function Memory:list(directory: string): diagnostic.Result<|const {string}|>
+  const names? = self.directories[path.normalize(directory)]
+  if names then return diagnostic.Result.ok(names) end
+  return diagnostic.Result.failed({issue(directory, "FileAccess", "expected an existing directory")})
+end
+
+function Memory:read(filename: string, max_bytes: integer): diagnostic.Result<|string|>
+  const bytes? = self.contents[path.normalize(filename)]
+  if not bytes then return diagnostic.Result.failed({issue(filename, "FileAccess", "expected an existing regular file")}) end
+  if #bytes > max_bytes then return oversized(filename, max_bytes) end
+  return diagnostic.Result.ok(bytes)
+end
