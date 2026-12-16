@@ -1,0 +1,70 @@
+#ifndef TITAN_BRIDGE_CLANG_H
+#define TITAN_BRIDGE_CLANG_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* A logical C translation unit. The caller supplies the Clang executable path
+ * for resource discovery and the pack's ordered flags, headers and defines.
+ * The source may contain NULs; all other input strings are NUL-terminated. */
+typedef struct titan_clang_request {
+    const char *driver;
+    const char *triple;
+    const char *filename;
+    const char *source;
+    size_t source_length;
+    const char *const *args;
+    size_t arg_count;
+    const char *const *types; /* file-scope typedefs or record tags, in order */
+    size_t type_count;
+} titan_clang_request;
+
+typedef enum titan_clang_sign {
+    TITAN_CLANG_NON_INTEGER, TITAN_CLANG_SIGNED, TITAN_CLANG_UNSIGNED
+} titan_clang_sign;
+
+typedef struct titan_clang_field {
+    const char *name;
+    uint64_t offset_bits;
+    uint64_t width_bits; /* allocation width for bit-fields; zero for a FAM */
+    unsigned alignment_bits; /* effective alignment; zero for bit-fields */
+    titan_clang_sign signedness;
+    int is_bit_field;
+    int is_flexible;
+} titan_clang_field;
+
+typedef struct titan_clang_layout {
+    const char *name;
+    uint64_t size_bits;
+    unsigned alignment_bits;
+    titan_clang_sign signedness;
+    const titan_clang_field *fields;
+    size_t field_count;
+} titan_clang_layout;
+
+typedef struct titan_clang_result {
+    const char *triple;
+    const char *data_layout;
+    const char *object_format;
+    unsigned pointer_bits;
+    unsigned long_bits;
+    int little_endian;
+    const titan_clang_layout *types;
+    size_t type_count;
+    const char *error;
+    struct titan_clang_storage *storage;
+} titan_clang_result;
+
+/* Returns zero on success. All result data is detached from Clang and owned
+ * by out until dispose. Dispose on both success and failure. */
+int titan_clang_run(const titan_clang_request *request, titan_clang_result *out);
+void titan_clang_dispose(titan_clang_result *out);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

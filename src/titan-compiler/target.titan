@@ -1,0 +1,96 @@
+--- Immutable facts of the destination, independent of the running compiler.
+union SourceLabel
+  linux()
+  darwin()
+  windows()
+  browser()
+end
+
+union ObjectFormat
+  elf()
+  macho()
+  coff()
+  wasm()
+end
+
+union Profile
+  validation()
+  production()
+end
+
+-- Sizes and alignments are bytes unless explicitly identified as bits.
+record Scalar
+  const name: string
+  const bits: integer
+  const alignment: integer
+  const rank: integer
+  const signed: boolean?
+end
+
+record FieldLayout
+  const name: string
+  const bit_offset: integer
+  const bit_width: integer?
+end
+
+record RecordLayout
+  const name: string
+  const size: integer
+  const alignment: integer
+  const fields: const {FieldLayout}
+end
+
+record RuntimeLayout
+  const lua_config: string
+  const crt: string
+  const os_minimum: string
+  const call_abi: string
+  const unwind_abi: string
+  const loader_abi: string
+  const scalars: const {Scalar}
+  const records: const {RecordLayout}
+end
+
+record TargetSpec
+  const source_label: SourceLabel
+  const triple: string
+  const cpu: string
+  const features: const {string}
+  const data_layout: string
+  const object_format: ObjectFormat
+  const pointer_bits: integer
+  const long_bits: integer
+  const little_endian: boolean
+  const abi_revision: integer
+  const profile: Profile
+  const runtime_layout: RuntimeLayout
+  const abi_key: string
+end
+
+record Toolchain
+  const clang: string
+  const bridge: string
+  const linker: string
+  const archiver: string
+  const ranlib: string
+  const resource_dir: string
+  const identity: string
+end
+
+record Asset
+  const path: string
+  const digest: string
+end
+
+record TargetPack
+  const spec: TargetSpec
+  const root: string
+  const sysroot: string
+  const includes: const {string}
+  const defines: const {string}
+  const startup: const {Asset}
+  const runtime: const {Asset}
+  const providers: const {Asset}
+  const link_inputs: const {string}
+  const build_key: string
+end
