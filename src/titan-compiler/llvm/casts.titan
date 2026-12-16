@@ -115,6 +115,9 @@ local function Numeric:to_c(source_type: types.Type, value: integer, destination
   when integer() then
   when foreign(ct) then
     if cmodel.normalized(ct):same(base) then return test and image:int(1) or value end
+    -- The checked pointer conversion (including array decay) changes the
+    -- pointee evidence, not LLVM's opaque pointer carrier.
+    case base when pointer() then if c_pointee(source_type) then return value end end
     case cmodel.normalized(ct)
     when integer(_, bits, sign) then
       signed, checked = sign, false

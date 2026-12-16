@@ -45,6 +45,23 @@ function constant_address(first: integer): integer
   return ffi.pointed(items[1].value) as integer
 end
 
+local foreign function raw_roundtrip(p: *int): int
+  const erased = p as *void
+  const restored = erased as *int
+  const view = restored as const *int
+  return view[0]
+end
+
+function pointer_roundtrip(n: integer): integer
+  local items = foreign int.new_array(2)
+  items[0] = n
+  local p: foreign *int = items
+  const erased = p as foreign *void
+  const restored = erased as foreign *int
+  const view = restored as foreign const *int
+  return view[0] as integer + raw_roundtrip(restored) as integer
+end
+
 local foreign function ordinary(x: int, y: int): int
   if x then return (x * 3 / y) + (x % y) end
   return 0
