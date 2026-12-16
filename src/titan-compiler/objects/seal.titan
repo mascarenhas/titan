@@ -160,7 +160,7 @@ function restore(files: backend.ObjectSet, name: string, target: targets.TargetS
     const bound = bind(files, target, name, Budget(reader, cancel, 0, 0))
     const view = take(metadata.read_public(bound.public_bytes, name, target, reader, cancel))
     const source_record = take(metadata.read_source(source_bytes(bound.image), name, target, bound.public_digest,
-                                                   bound.object_digest, reader, cancel))
+                                                   bound.object_digest, reader, cancel, view))
     match_inputs(bound.inputs, source_record.companions)
     return Restored(view, source_record)
   end)

@@ -1,0 +1,349 @@
+-- A reference to a rigid parameter never grants access to a different
+-- declaration's scope, even if the declarations use the same spelling.
+-- Revisit shared type nodes under each new scope; memoize within that scope.
+local record Surface
+  const owners: Owners
+  const owner: types.Owner?
+  const inherited: types.Scheme?
+  const own: types.Scheme?
+  seen: {types.Type: integer}
+  const c_seen: {cmodel.CType: integer}
+  references: {integer}?
+  pending_owner: boolean
+end
+
+local function arity(scheme: types.Scheme?): integer
+  if scheme then return #scheme.parameters end
+  return 0
+end
+
+local function surface(owners: Owners, owner: types.Owner?, inherited: types.Scheme?, own: types.Scheme?): Surface
+  return Surface(owners, owner, inherited, own, {}, {}, nil, false)
+end
+
+local function Surface:charge(work: integer, bytes: integer)
+  const g? = self.owners.graph
+  if g then g.job:charge(work, bytes) end
+end
+
+local function as_interface(constraint: types.Type): types.Owner
+  case constraint
+  when nominal(owner) then
+    case owner.kind when interface_type() then return owner end
+  end
+  raise Problem.invalid("type parameter constraint is not an Interface")
+end
+
+local function owner_binder(owner: types.Owner, count: integer): types.Binder
+  return types.Binder(owner.module, owner, types.BinderKind.nominal(), owner.name, count)
+end
+
+local function Surface:parameter(binder: types.Binder, ordinal: integer, name: string?)
+  if ordinal < 0 or ordinal >= binder.arity then invalid("invalid parameter ordinal") end
+  if name then identifier(name, false) end
+  local scheme? = self.own
+  if scheme and binder:same(scheme.binder) then
+    if self.references then self.references[#self.references + 1] = ordinal + 1 end
+  else
+    scheme = self.inherited
+    if not scheme or not binder:same(scheme.binder) then
+      -- A private writer can see a method before it has the paired public
+      -- owner descriptor. Never let an unresolved binder through restoration.
+      const owner? = self.owner
+      if owner and owner.module == self.owners.module and not self.owners:definition(owner) and
+         not self.owners.graph and binder:same(owner_binder(owner, binder.arity)) then
+        self.owners:check(owner, binder.arity)
+        self.pending_owner = true
+        return
+      end
+      raise Problem.invalid("out-of-scope type parameter")
+    end
+  end
+  if #scheme.parameters ~= binder.arity then invalid("scheme arity mismatch") end
+  if name and name ~= scheme.parameters[ordinal + 1].name then invalid("wrong parameter diagnostic name") end
+end
+
+local function owned_element(storage: cmodel.CType): cmodel.CType
+  const base, immutable, volatile = cmodel.normalized(storage)
+  if immutable or volatile then invalid("qualified owned storage") end
+  case base
+  when pointer(element) then return element
+  when array(element, count) then
+    if count ~= nil then invalid("owned array has a fixed extent") end
+    return element
+  else raise Problem.invalid("owned storage must be a pointer or counted array") end
+end
+
+local function check_storage(storage: cmodel.CType): cmodel.CType
+  const element = owned_element(storage)
+  const base, immutable = cmodel.normalized(element)
+  if immutable then invalid("const owned element") end
+  case base
+  when void_type() then invalid("void owned element")
+  when function_type() then invalid("function owned element")
+  when array(_, count) then if not count or count < 1 then invalid("incomplete owned element") end
+  when tag(_, _, complete) then if not complete then invalid("incomplete owned element") end
+  end
+  return element
+end
+
+-- C identity is structural, but an exported tag or typedef must also have
+-- a reproducible name. A declaration may provide that name for an anonymous
+-- target, not for arbitrary anonymous nodes nested below it.
+local function Surface:c_public(ty: cmodel.CType, depth: integer, pointed: boolean, named: boolean)
+  if depth > max_height then invalid("metadata type depth exceeded") end
+  const state = (pointed and 1 or 0) + (named and 2 or 0)
+  const mask = 1 << state
+  const prior = self.c_seen[ty] or 0
+  if prior & mask ~= 0 then return end
+  self:charge(1, 64)
+  self.c_seen[ty] = prior | mask
+  case ty
+  when pointer(element) then self:c_public(element, depth + 1, true, false)
+  when qualified(base) then self:c_public(base, depth + 1, pointed, named)
+  when typedef(origin, base) then
+    identifier(origin.name, false)
+    self:c_public(base, depth + 1, pointed, true)
+  when array(element, count) then
+    if not count or count < 1 then invalid("incomplete public C array") end
+    self:c_public(element, depth + 1, false, false)
+  when function_type(proto) then
+    if not pointed then invalid("unboxed public C function") end
+    for i = 1, #proto.inputs do self:c_public(proto.inputs[i], depth + 1, false, false) end
+    self:c_public(proto.result, depth + 1, false, false)
+  when tag(origin, kind, complete) then
+    case kind when c_enum() then invalid("private C enum in public type") end
+    if not named then identifier(origin.name, false) end
+    if not complete and not pointed then invalid("incomplete public C aggregate") end
+  end
+end
+
+-- A C pointer may occur in a declared signature, but not transitively
+-- inside a generic argument. Only an exact VM TValue tag is boxable.
+local function check_argument(ty: types.Type, ct: cmodel.CType)
+  case cmodel.normalized(ct)
+  when plain_char() then return
+  when integer() then return
+  when floating() then return
+  when c_bool() then return
+  when tag() then case abi.parameter(ty) when boxed() then return end
+  end
+  invalid("ineligible C type in generic argument")
+end
+
+local function Surface:signature(sig: types.Signature, depth: integer, argument: boolean?)
+  for i = 1, #sig.inputs do self:visit(sig.inputs[i], depth, argument) end
+  if sig.vararg then self:visit(sig.vararg, depth, argument) end
+  for i = 1, #sig.results do self:visit(sig.results[i], depth, argument) end
+  if sig.flex then self:visit(sig.flex, depth, argument) end
+end
+
+-- Unlike erasure, validation has to follow the arguments of every nominal
+-- application. A hidden out-of-scope leaf cannot disappear into its carrier.
+local function Surface:visit(ty: types.Type, depth: integer, argument: boolean?)
+  if depth > max_height then invalid("metadata type depth exceeded") end
+  const strength = argument and 2 or 1
+  if (self.seen[ty] or 0) >= strength then return end
+  self:charge(1, 128)
+  self.seen[ty] = strength
+  case ty
+  when parameter(binder, ordinal, name) then self:parameter(binder, ordinal, name)
+  when nominal(owner, arguments) then
+    self.owners:check(owner, #arguments)
+    for i = 1, #arguments do self:visit(arguments[i], depth + 1, true) end
+  when option(base) then self:visit(base, depth + 1, argument)
+  when array(_, element) then self:visit(element, depth + 1, argument)
+  when map(key, element) then self:visit(key, depth + 1, argument); self:visit(element, depth + 1, argument)
+  when callable(sig) then self:signature(sig, depth + 1, argument)
+  when owned(storage) then
+    const element = check_storage(storage)
+    if self.owners.public then self:c_public(element, depth + 1, false, false) end
+  when foreign(ct) then
+    if argument then check_argument(ty, ct) end
+    if self.owners.public then self:c_public(ct, depth + 1, false, false) end
+  end
+end
+
+-- At most 100 parameters. Do not recurse through their constraints whilst
+-- descending a type: a forward chain must not multiply the type depth.
+local function check_cycles(edges: {{integer}}, marks: {integer}, index: integer)
+  if marks[index] == 1 then invalid("cyclic type parameter constraints") end
+  if marks[index] == 2 then return end
+  marks[index] = 1
+  for i = 1, #edges[index] do check_cycles(edges, marks, edges[index][i]) end
+  marks[index] = 2
+end
+
+local function Surface:bind(kind: types.BinderKind, name: string)
+  const scheme? = self.own
+  if not scheme then return end
+  const count = #scheme.parameters
+  if count < 1 or count > max_arity or scheme.binder.arity ~= count then invalid("invalid scheme arity") end
+  const expected = types.Binder(self.owners.module, self.owner, kind, name, count)
+  if not expected:same(scheme.binder) then invalid("wrong scheme binder") end
+  const names: {string: boolean} = {}
+  if self.inherited then
+    for i = 1, #self.inherited.parameters do names[self.inherited.parameters[i].name] = true end
+  end
+  const edges: {{integer}} = {}
+  for i = 1, count do
+    const param = scheme.parameters[i]
+    identifier(param.name, false)
+    if names[param.name] then invalid("duplicate type parameter name") end
+    names[param.name] = true
+    edges[i] = {}
+    if param.constraint then
+      as_interface(param.constraint)
+      self.seen, self.references = {}, edges[i]
+      self:visit(param.constraint, 1)
+    end
+  end
+  self.references = nil
+  const marks: {integer} = {}
+  for i = 1, count do check_cycles(edges, marks, i) end
+end
+
+-- Generated constructors, method receivers and forwarding aliases all
+-- refer to an exact owner applied to every rigid parameter in order.
+local function rigid(owners: Owners, ty: types.Type)
+  case ty
+  when nominal(owner, args) then
+    owners:check(owner, #args)
+    if #args == 0 then return end
+    const expected = owner_binder(owner, #args)
+    const entry? = owners:definition(owner)
+    const scheme? = entry and entry:scheme()
+    for i = 1, #args do
+      case args[i]
+      when parameter(binder, ordinal, name) then
+        if ordinal ~= i - 1 or not binder:same(expected) then invalid("wrong rigid owner argument") end
+        if name then
+          identifier(name, false)
+          if scheme and name ~= scheme.parameters[i].name then invalid("wrong parameter diagnostic name") end
+        end
+      else invalid("non-rigid owner argument") end
+    end
+  else invalid("expected owning nominal application") end
+end
+
+local function Owners:symbol(symbol: types.Callable, synthesized: boolean)
+  const owner? = symbol.owner
+  local inherited: types.Scheme? = nil
+  local kind = types.BinderKind.func()
+  if owner then
+    const decl? = self:definition(owner)
+    if decl then inherited = decl:scheme() end
+    if symbol.receiver then kind = types.BinderKind.method() else kind = types.BinderKind.static() end
+  end
+  const ctx = surface(self, owner, inherited, symbol.scheme)
+  ctx:bind(kind, symbol.name)
+  if symbol.receiver then
+    rigid(self, symbol.receiver)
+    ctx:visit(symbol.receiver, 1)
+  end
+  if synthesized then rigid(self, symbol.declared.results[1]) end
+  ctx:signature(symbol.declared, 2)
+  if not ctx.pending_owner then
+    const expected = types.erase_signature(symbol.declared, inherited, symbol.scheme)
+    if not expected:same(symbol.erased) then invalid("wrong erased callable signature") end
+  end
+end
+
+local function Surface:fields(items: const {types.Field})
+  for i = 1, #items do self:visit(items[i].ty, 1) end
+end
+
+local function Owners:nominal(owner: types.Owner, scheme: types.Scheme?): Surface
+  self:check(owner, arity(scheme))
+  const ctx = surface(self, owner, nil, scheme)
+  ctx:bind(types.BinderKind.nominal(), owner.name)
+  return ctx
+end
+
+local function Owners:alias(ty: types.Type)
+  case ty
+  when nominal(_, args) then
+    if #args > 0 then
+      case args[1] when parameter() then rigid(self, ty); return end
+    end
+  end
+  surface(self):visit(ty, 1)
+end
+
+-- The source page contains the complete declaration, not a second set of
+-- options for interpreting its public projection. Select its public fields
+-- by logical index and its public variants by tag before comparing keys.
+local function paired_record(public: types.Export, owner: types.Owner, fields: const {types.Field},
+                             literal: boolean, ctor: types.Callable?, scheme: types.Scheme?)
+  case public
+  when record_type(actual, visible, constructible, constructor) then
+    if not actual:same(owner) or constructible and (not literal or #fields ~= #visible) then
+      invalid("inconsistent private record projection")
+    end
+    const selected: {types.Field} = {}
+    for i = 1, #visible do
+      const index = visible[i].logical_index + 1
+      if index > #fields then invalid("inconsistent private record projection") end
+      selected[i] = fields[index]
+    end
+    const projected = types.Export.record_type(owner, selected as const {types.Field}, constructible, ctor, scheme)
+    if abi.export_key(projected) ~= abi.export_key(public) then invalid("inconsistent private record projection") end
+    if constructor and (not ctor or abi.export_key(types.Export.func(ctor)) ~=
+                                    abi.export_key(types.Export.func(constructor))) then
+      invalid("inconsistent private record constructor")
+    end
+  else invalid("private record projection has wrong owner") end
+end
+
+local function paired_union(public: types.Export, owner: types.Owner, variants: const {types.Variant},
+                            total: integer, scheme: types.Scheme?)
+  case public
+  when union_type(actual, visible, count) then
+    if not actual:same(owner) or count ~= total then invalid("inconsistent private union projection") end
+    const selected: {types.Variant} = {}
+    local hidden = #visible
+    for i = 1, #variants do
+      const variant = variants[i]
+      if variant.tag < #visible then selected[#selected + 1] = variant
+      elseif variant.tag == hidden then hidden = hidden + 1
+      else invalid("unordered private union tags") end
+    end
+    const projected = types.Export.union_type(owner, selected as const {types.Variant}, total, scheme)
+    if abi.export_key(projected) ~= abi.export_key(public) then invalid("inconsistent private union projection") end
+  else invalid("private union projection has wrong owner") end
+end
+
+local function Owners:validate(items: const {types.Export}, cancel: diagnostic.Cancel?)
+  const g? = self.graph
+  if g then
+    for i = 1, #g.owners do
+      if i % 128 == 1 then checkpoint(cancel) end
+      self:check(g.owners[i], g.arities[i])
+    end
+  end
+  for i = 1, #items do
+    if i % 128 == 1 then checkpoint(cancel) end
+    case items[i]
+    when func(symbol) then self:symbol(symbol, false)
+    when variable(_, ty) then surface(self):visit(ty, 1)
+    when alias(_, ty) then self:alias(ty)
+    when record_type(owner, fields, literal, ctor, scheme) then
+      self:nominal(owner, scheme):fields(fields)
+      if literal and not ctor then invalid("missing generated record constructor") end
+      if ctor then self:symbol(ctor, literal) end
+      const visible? = self.complement and self.complement[owner.name]
+      if visible then paired_record(visible, owner, fields, literal, ctor, scheme) end
+    when union_type(owner, variants, total, scheme) then
+      const ctx = self:nominal(owner, scheme)
+      for j = 1, #variants do
+        ctx:fields(variants[j].parts)
+        self:symbol(variants[j].constructor, true)
+      end
+      const visible? = self.complement and self.complement[owner.name]
+      if visible then paired_union(visible, owner, variants, total, scheme) end
+    when interface_type(owner, fields, methods, scheme) then
+      self:nominal(owner, scheme):fields(fields)
+      for j = 1, #methods do self:symbol(methods[j], false) end
+    end
+  end
+end

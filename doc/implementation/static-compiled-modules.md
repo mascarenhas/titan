@@ -86,10 +86,48 @@ decoded declarations and checks capabilities and ownership before returning
 a graph. It checks layout bounds and overlap, not the destination-specific
 classification performed by physical lowering.
 
+### Generic and nominal wire shapes
+
+A scheme pairs a binder coordinate (logical module, optional nominal owner,
+role, name and arity) with ordered parameter descriptors. A use identifies
+the binder and a zero-based ordinal. Parameter spelling is diagnostic, not
+part of the ABI key. The reader checks the exact enclosing owner and
+callable scopes, including an unused owner's binder, forward constraints,
+cycles and each callable's independently reconstructed erased signature.
+A declared application keeps all arguments. A generic carrier has an
+explicit `erased_nominal` row without arguments, not a malformed application
+that the reader silently repairs. A forwarding alias must retain the whole
+ordered vector of the referenced owner's rigid parameters.
+
+A union's public shape contains only visible variants, in declaration order
+with dense zero-based tags. The owner key includes the scheme, names, tags
+and parts. Constructors get separate callable keys. A separate closed-count
+key also includes hidden variants in the count, not their names. Interfaces
+carry complete, ordered fields and method declarations. Neither use-site
+witnesses nor adjustment plans enter this inventory.
+
+An explicit source import can see the full declaration with private fields
+or interleaved private variants. During object restoration the validated
+public view closes the source view's owner scopes. Both projections must
+agree on the visible logical indexes, public variant tags, declarations and
+schemes. A private method cannot invent its owner's generic parameters.
+Record `new` overrides are ordinary static callables; only a generated
+constructor must match the fields and return its own applied owner.
+
+An `owned` type names its C pointer or counted-array storage row, not the
+corresponding borrowed pointer. Public C shapes are checked recursively;
+incomplete objects cannot be allocated as owned storage, and private enum
+identities do not become publicly exportable through an owner. A raw C
+pointer permitted in a signature is still inadmissible inside a generic
+argument. Validation distinguishes the two contexts even when they share
+the same graph node.
+
 A plain C `char` has its own scalar row, separate from the rank-one signed
 and unsigned integer rows. Both producer and reader check its signedness
 against the destination's `char` fact. In particular, equal numeric ranges
 do not make `const char *` and `const signed char *` the same signature.
+
+### Bounded graph and wire admission
 
 The writer starts a page at 2,048 strings or 1,024 structured rows. It
 bisects overlong pages at the midpoint, lower half first, and rejects a

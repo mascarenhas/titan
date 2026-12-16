@@ -57,58 +57,142 @@ local function check_symbol(symbol: types.Callable, module: string)
   end
 end
 
-local function check_record(module: string, owner: types.Owner, fields: const {types.Field},
-                            literal: boolean, ctor: types.Callable?)
-  case owner.kind
-  when record_type() then
-  else invalid("invalid record owner kind") end
-  if owner.module ~= module then invalid("wrong record owner") end
+local function field_names(fields: const {types.Field}, dense: boolean): {string: boolean}
   const names: {string: boolean} = {}
   local prior = -1
   for i = 1, #fields do
     const field = fields[i]
     identifier(field.name, false)
-    if names[field.name] then invalid("duplicate record field") end
+    if names[field.name] then invalid("duplicate field name") end
     if field.logical_index <= prior or field.logical_index >= max_nodes then invalid("invalid logical field index") end
-    if literal and field.logical_index ~= i - 1 then invalid("literal record has a hidden field") end
+    if dense and field.logical_index ~= i - 1 then invalid("data shape has a hidden field") end
     prior = field.logical_index
     names[field.name] = true
   end
-  if ctor then
-    check_symbol(ctor, module)
-    if not ctor.owner or not owner:same(ctor.owner) or ctor.name ~= "new" or ctor.receiver then
-      invalid("invalid record constructor")
+  return names
+end
+
+local function own_member(symbol: types.Callable, owner: types.Owner)
+  check_symbol(symbol, owner.module)
+  if not symbol.owner or not owner:same(symbol.owner) then invalid("invalid nominal member owner") end
+end
+
+local function generated(symbol: types.Callable, owner: types.Owner, fields: const {types.Field})
+  const sig = symbol.declared
+  if symbol.scheme ~= nil or sig.vararg ~= nil or #sig.inputs ~= #fields then invalid("invalid constructor parameters") end
+  if #sig.results ~= 1 or sig.flex then invalid("invalid constructor result") end
+  case sig.results[1]
+  when nominal(result) then if not result:same(owner) then invalid("wrong constructor result") end
+  else invalid("non-nominal constructor result") end
+  for i = 1, #fields do
+    if fields[i].name ~= symbol.names[i] or not fields[i].ty:same(sig.inputs[i]) then
+      invalid("constructor does not match fields")
     end
-    if #ctor.declared.results ~= 1 or ctor.declared.flex then invalid("invalid constructor result") end
-    case ctor.declared.results[1]
-    when nominal(result) then if not result:same(owner) then invalid("wrong constructor result") end
-    else invalid("non-nominal constructor result") end
   end
 end
 
-local function check_declarations(module: string, items: const {types.Export},
+local function reserve(named: {string: types.Export}, name: string, item: types.Export)
+  if named[name] then invalid("duplicate metadata declaration") end
+  named[name] = item
+end
+
+local function check_union(item: types.Export, owner: types.Owner, variants: const {types.Variant}, total: integer,
+                           public: boolean, named: {string: types.Export})
+  case owner.kind when union_type() then else invalid("invalid union owner kind") end
+  if total < 1 or total > max_nodes or #variants > total or not public and #variants ~= total then
+    invalid("invalid union variant count")
+  end
+  const tags: {integer: boolean} = {}
+  for i = 1, #variants do
+    const variant = variants[i]
+    identifier(variant.name, false)
+    if variant.tag < 0 or variant.tag >= total or tags[variant.tag] or (public and variant.tag ~= i - 1) then
+      invalid("invalid union variant tag")
+    end
+    tags[variant.tag] = true
+    if #variant.parts > 65534 then invalid("too many union parts") end
+    field_names(variant.parts, true)
+    for j = 1, #variant.parts do
+      if variant.parts[j].is_const then invalid("const union part") end
+    end
+    const ctor = variant.constructor
+    own_member(ctor, owner)
+    if ctor.name ~= variant.name or ctor.receiver then invalid("invalid variant constructor") end
+    generated(ctor, owner, variant.parts)
+    reserve(named, ctor:qualified_name(), item)
+  end
+end
+
+local function check_interface(owner: types.Owner, fields: const {types.Field}, methods: const {types.Callable})
+  case owner.kind when interface_type() then else invalid("invalid interface owner kind") end
+  if #fields > 65533 or #fields + #methods == 0 then invalid("invalid interface member count") end
+  const names = field_names(fields, true)
+  for i = 1, #methods do
+    const method = methods[i]
+    own_member(method, owner)
+    if not method.receiver then invalid("interface method has no receiver") end
+    if names[method.name] then invalid("duplicate interface member") end
+    names[method.name] = true
+  end
+end
+
+local function check_declarations(module: string, items: const {types.Export}, public: boolean,
                                   cancel: diagnostic.Cancel?): {string: types.Export}
   identifier(module, true)
   const named: {string: types.Export} = {}
+  const values: {string: types.Export} = {}
+  const member_fields: {string: {string: boolean}} = {}
   for i = 1, #items do
     if i % 128 == 1 then checkpoint(cancel) end
     const item = items[i]
-    local name = item:name()
-    identifier(name, false)
     case item
     when func(symbol) then
       check_symbol(symbol, module)
-      name = exposed(symbol)
+      if symbol.owner then
+        case symbol.owner.kind
+        when interface_type() then invalid("interface method outside its owner shape")
+        end
+      end
+      reserve(values, symbol:qualified_name(), item)
+    when variable(name) then
+      identifier(name, false)
+      reserve(values, name, item)
+    when alias(name) then
+      identifier(name, false)
+      reserve(named, name, item)
     when record_type(owner, fields, literal, ctor) then
-      check_record(module, owner, fields, literal, ctor)
+      if owner.module ~= module then invalid("wrong record owner") end
+      case owner.kind when record_type() then else invalid("invalid record owner kind") end
+      reserve(named, owner.name, item)
+      reserve(values, owner.name, item)
+      const members = field_names(fields, literal or not public)
+      member_fields[owner.name] = members
       if ctor then
-        const member = exposed(ctor)
-        if named[member] then invalid("duplicate metadata declaration") end
-        named[member] = item
+        if members["new"] then invalid("constructor conflicts with field") end
+        own_member(ctor, owner)
+        if ctor.name ~= "new" or ctor.receiver then invalid("invalid record constructor") end
+        if literal then generated(ctor, owner, fields) end
+        reserve(values, ctor:qualified_name(), item)
+      end
+    when union_type(owner, variants, total) then
+      if owner.module ~= module then invalid("wrong union owner") end
+      reserve(named, owner.name, item)
+      reserve(values, owner.name, item)
+      check_union(item, owner, variants, total, public, values)
+    when interface_type(owner, fields, methods) then
+      if owner.module ~= module then invalid("wrong interface owner") end
+      reserve(named, owner.name, item)
+      check_interface(owner, fields, methods)
+    end
+  end
+  for i = 1, #items do
+    case items[i]
+    when func(symbol) then
+      if symbol.owner then
+        const fields? = member_fields[symbol.owner.name]
+        if fields and fields[symbol.name] then invalid("member conflicts with field") end
       end
     end
-    if named[name] then invalid("duplicate metadata declaration") end
-    named[name] = item
   end
   return named
 end
@@ -146,28 +230,47 @@ local record Owners
   const public: boolean
   const entries: {string: types.Export}
   const dependencies: {string: boolean}
+  const arities: {string: integer}
+  const complement: {string: types.Export}?
+  const graph: Graph?
 end
 
-local function Owners:check(owner: types.Owner)
+local function Owners:definition(owner: types.Owner): types.Export?
   if owner.module ~= self.module then
     if not self.dependencies[owner.module] then invalid("owner has no declared dependency") end
-    return
+    return nil
   end
-  const entry? = self.entries[owner.name]
+  local entry? = self.entries[owner.name]
+  if not entry and self.complement then entry = self.complement[owner.name] end
+  if not entry then
+    if self.public or self.complement then invalid("missing nominal definition") end
+    return nil
+  end
+  case entry
+  when record_type(declared) then if not owner:same(declared) then invalid("nominal definition mismatch") end
+  when union_type(declared) then if not owner:same(declared) then invalid("nominal definition mismatch") end
+  when interface_type(declared) then if not owner:same(declared) then invalid("nominal definition mismatch") end
+  else invalid("non-nominal definition") end
+  return entry
+end
+
+local function Owners:check(owner: types.Owner, arity: integer?)
+  const entry? = self:definition(owner)
+  if arity == nil then return end
+  if arity < 0 or arity > max_arity then invalid("invalid nominal arity") end
+  const key = owner_key(owner)
+  const previous? = self.arities[key]
+  if previous and previous ~= arity then invalid("inconsistent nominal arity") end
   if entry then
-    case entry
-    when record_type(declared) then
-      if not owner:same(declared) then invalid("nominal definition mismatch") end
-      return
-    end
+    const scheme? = entry:scheme()
+    if (scheme and #scheme.parameters or 0) ~= arity then invalid("nominal arity mismatch") end
   end
-  -- A private source collaborator may refer to a public owner.
-  if self.public then invalid("missing nominal definition") end
+  self.arities[key] = arity
 end
 
 local function validate_public(view: types.InterfaceSnapshot, target: targets.TargetSpec,
-                               cancel: diagnostic.Cancel?): Owners
-  const named = check_declarations(view.name, view.exports, cancel)
+                               cancel: diagnostic.Cancel?, graph: Graph?): Owners
+  const named = check_declarations(view.name, view.exports, true, cancel)
   const modules: {string: boolean} = {}
   const layouts: {string: boolean} = {}
   for i = 1, #view.layouts do
@@ -203,7 +306,9 @@ local function validate_public(view: types.InterfaceSnapshot, target: targets.Ta
     if #key == 0 or docs[key] then invalid("invalid documentation key") end
     docs[key] = true
   end
-  return Owners(view.name, true, named, modules)
+  const scope = Owners(view.name, true, named, modules, {}, nil, graph)
+  scope:validate(view.exports, cancel)
+  return scope
 end
 
 local function check_inputs(items: const {Input}, cancel: diagnostic.Cancel?)
@@ -218,9 +323,10 @@ local function check_inputs(items: const {Input}, cancel: diagnostic.Cancel?)
   end
 end
 
-local function validate_source(item: SourceRecord, cancel: diagnostic.Cancel?): Owners
+local function validate_source(item: SourceRecord, cancel: diagnostic.Cancel?, graph: Graph?,
+                               public_view: types.InterfaceSnapshot?): Owners
   valid_digest(item.recipe)
-  const named = check_declarations(item.name, item.private_entries, cancel)
+  const named = check_declarations(item.name, item.private_entries, false, cancel)
   const modules: {string: boolean} = {}
   check_inputs(item.sources, cancel)
   check_inputs(item.companions, cancel)
@@ -243,5 +349,21 @@ local function validate_source(item: SourceRecord, cancel: diagnostic.Cancel?): 
       valid_digest(observation.digest)
     elseif observation.digest then invalid("digest without a resolved header") end
   end
-  return Owners(item.name, false, named, modules)
+  local complement: {string: types.Export}? = nil
+  if public_view then
+    if public_view.name ~= item.name then invalid("source record owner mismatch") end
+    complement = {}
+    for i = 1, #public_view.exports do
+      if i % 128 == 1 then checkpoint(cancel) end
+      const item = public_view.exports[i]
+      case item
+      when record_type(owner) then complement[owner.name] = item
+      when union_type(owner) then complement[owner.name] = item
+      when interface_type(owner) then complement[owner.name] = item
+      end
+    end
+  end
+  const scope = Owners(item.name, false, named, modules, {}, complement, graph)
+  scope:validate(item.private_entries, cancel)
+  return scope
 end

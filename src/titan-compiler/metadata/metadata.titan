@@ -107,6 +107,26 @@ union CTypeRow
   plain_char(signed: boolean)
 end
 
+-- A rigid leaf can name a binder before the declaration's constraints have
+-- been resolved. Only these coordinates, never a live scope, cross the wire.
+record BinderRow
+  const module: integer
+  const owner: integer?
+  const kind: types.BinderKind
+  const name: integer
+  const arity: integer
+end
+
+record ParameterRow
+  const name: integer
+  const constraint: integer?
+end
+
+record SchemeRow
+  const binder: BinderRow
+  const parameters: const {ParameterRow}
+end
+
 union TypeRow
   nil_type()
   boolean()
@@ -121,6 +141,9 @@ union TypeRow
   nominal(owner: integer, arguments: const {integer})
   foreign(ctype: integer)
   c(CTypeRow)
+  parameter(binder: BinderRow, ordinal: integer, diagnostic_name: integer?)
+  owned(storage: integer)
+  erased_nominal(owner: integer)
 end
 
 record CallableRow
@@ -131,6 +154,7 @@ record CallableRow
   const receiver: integer?
   const declared: integer
   const erased: integer
+  const scheme: SchemeRow?
 end
 
 record FieldRow
@@ -140,11 +164,20 @@ record FieldRow
   const logical_index: integer
 end
 
+record VariantRow
+  const name: integer
+  const tag: integer
+  const parts: const {FieldRow}
+  const constructor: CallableRow
+end
+
 union Declaration
   func(CallableRow)
   variable(name: integer, ty: integer, is_const: boolean)
-  record_type(owner: integer, fields: const {FieldRow}, literal: boolean, constructor: CallableRow?)
+  record_type(owner: integer, fields: const {FieldRow}, literal: boolean, constructor: CallableRow?, scheme: SchemeRow?)
   alias(name: integer, target: integer)
+  union_type(owner: integer, variants: const {VariantRow}, total: integer, scheme: SchemeRow?)
+  interface_type(owner: integer, fields: const {FieldRow}, methods: const {CallableRow}, scheme: SchemeRow?)
 end
 
 record LayoutRow
@@ -216,6 +249,7 @@ local const max_nodes = 1000000
 local const max_edges = 4000000
 local const max_pool = 64 * 1024 * 1024
 local const max_height = 64
+local const max_arity = 100
 
 local union Problem
   invalid(message: string)

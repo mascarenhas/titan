@@ -78,6 +78,22 @@ local function Numbering:signature(sig: types.Signature): integer
   return id
 end
 
+local function Numbering:binder(binder: types.Binder): BinderRow
+  local owner: integer? = nil
+  if binder.owner then owner = self.pool:owner(binder.owner) end
+  return BinderRow(self.pool.ids[binder.module], owner, binder.kind, self.pool.ids[binder.name], binder.arity)
+end
+
+local function Numbering:scheme(scheme: types.Scheme?): SchemeRow?
+  if not scheme then return nil end
+  const parameters: {ParameterRow} = {}
+  for i = 1, #scheme.parameters do
+    const param = scheme.parameters[i]
+    parameters[i] = ParameterRow(self.pool.ids[param.name], self:optional(param.constraint))
+  end
+  return SchemeRow(self:binder(scheme.binder), parameters as const {ParameterRow})
+end
+
 local function Numbering:row_id(ty: types.Type): integer
   case ty
   when nil_type() then return self:intern(TypeRow.nil_type())
@@ -92,7 +108,14 @@ local function Numbering:row_id(ty: types.Type): integer
     const first = self:id(key)
     return self:intern(TypeRow.map(first, self:id(element)))
   when nominal(owner, arguments) then
-    return self:intern(TypeRow.nominal(self.pool:owner(owner), self:list(arguments)))
+    const shell = self.pool.shells[owner_key(owner)]
+    if #arguments == 0 and (shell.arity or 0) > 0 then return self:intern(TypeRow.erased_nominal(shell.id)) end
+    return self:intern(TypeRow.nominal(shell.id, self:list(arguments)))
+  when parameter(binder, ordinal, name) then
+    local label: integer? = nil
+    if name then label = self.pool.ids[name] end
+    return self:intern(TypeRow.parameter(self:binder(binder), ordinal, label))
+  when owned(ct) then return self:intern(TypeRow.owned(self:c_id(ct)))
   when foreign(ct) then return self:intern(TypeRow.foreign(self:c_id(ct)))
   when callable(sig) then return self:signature(sig)
   end
@@ -113,22 +136,40 @@ local function Numbering:call(symbol: types.Callable): CallableRow
   const declared = self:signature(symbol.declared)
   const erased = self:signature(symbol.erased)
   return CallableRow(self.pool.ids[symbol.module], owner, self.pool.ids[symbol.name],
-                     self.pool:list(symbol.names), receiver, declared, erased)
+                     self.pool:list(symbol.names), receiver, declared, erased, self:scheme(symbol.scheme))
+end
+
+local function Numbering:fields(fields: const {types.Field}): const {FieldRow}
+  const rows: {FieldRow} = {}
+  for i = 1, #fields do
+    const field = fields[i]
+    rows[i] = FieldRow(self.pool.ids[field.name], self:id(field.ty), field.is_const, field.logical_index)
+  end
+  return rows as const {FieldRow}
 end
 
 local function Numbering:declaration(item: types.Export): Declaration
   case item
   when func(symbol) then return Declaration.func(self:call(symbol))
   when variable(name, ty, immutable) then return Declaration.variable(self.pool.ids[name], self:id(ty), immutable)
-  when record_type(owner, fields, literal, constructor) then
-    const members: {FieldRow} = {}
-    for i = 1, #fields do
-      const field = fields[i]
-      members[i] = FieldRow(self.pool.ids[field.name], self:id(field.ty), field.is_const, field.logical_index)
-    end
+  when record_type(owner, fields, literal, constructor, scheme) then
+    const members = self:fields(fields)
     local ctor: CallableRow? = nil
     if constructor then ctor = self:call(constructor) end
-    return Declaration.record_type(self.pool:owner(owner), members as const {FieldRow}, literal, ctor)
+    return Declaration.record_type(self.pool:owner(owner), members, literal, ctor, self:scheme(scheme))
+  when union_type(owner, variants, total, scheme) then
+    const rows: {VariantRow} = {}
+    for i = 1, #variants do
+      const variant = variants[i]
+      rows[i] = VariantRow(self.pool.ids[variant.name], variant.tag, self:fields(variant.parts),
+                           self:call(variant.constructor))
+    end
+    return Declaration.union_type(self.pool:owner(owner), rows as const {VariantRow}, total, self:scheme(scheme))
+  when interface_type(owner, fields, methods, scheme) then
+    const members = self:fields(fields)
+    const rows: {CallableRow} = {}
+    for i = 1, #methods do rows[i] = self:call(methods[i]) end
+    return Declaration.interface_type(self.pool:owner(owner), members, rows as const {CallableRow}, self:scheme(scheme))
   when alias(name, target) then return Declaration.alias(self.pool.ids[name], self:id(target))
   end
 end

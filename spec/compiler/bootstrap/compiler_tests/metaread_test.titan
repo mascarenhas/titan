@@ -26,6 +26,11 @@ end
 local const allowed = strings.char(108, 32, 126, 98, 56, 25, 9, 144, 226, 86, 5, 249, 252, 137, 216, 2,
                                    0, 53, 111, 58, 70, 128, 61, 86, 206, 196, 201, 127, 141, 127, 43, 200)
 
+-- Independent section-3/5/8 fixture for the phantom Empty<T> declaration.
+-- Its callable-free owner still needs both binder identity and arity.
+local const generic_digest = strings.char(166, 255, 75, 159, 170, 3, 140, 204, 130, 171, 91, 208, 202, 180, 95, 241,
+                                          198, 155, 94, 214, 254, 140, 242, 89, 43, 202, 157, 75, 223, 217, 250, 183)
+
 local record Running end
 
 function Running:cancelled(): boolean return false end
@@ -49,6 +54,16 @@ local function wire_admission()
   when ok(restored) then test.assert(restored.exports[1]:name() == "x")
   else raise "runner-approved frame was not read" end
 
+  const owner = types.Owner("m", "Empty", types.OwnerKind.record_type())
+  const binder = types.Binder("m", owner, types.BinderKind.nominal(), "Empty", 1)
+  const scheme = types.Scheme(binder, {types.Parameter("T", nil)})
+  const entry = types.Export.record_type(owner, {}, false, nil, scheme)
+  const generic = write(types.InterfaceSnapshot("m", pack.abi_key, {entry}, {}, {}, {}, {}), pack)
+  test.assert(strings.sub(generic, 17, 48) == generic_digest)
+  case metadata.read_public(generic, "m", pack, reader, Running())
+  when ok(restored) then test.assert(restored.exports[1]:scheme():same(scheme))
+  else raise "runner-approved generic frame was not read" end
+
   -- Replace the directory by invalid wire bytes of the same size and recompute
   -- a valid framing digest. The refusal must precede even the first decode.
   const header = strings.sub(bytes, 1, 16)
@@ -71,7 +86,7 @@ function test_runner_owned_manifest(_: test.Context)
   const replaced = strings.rep("\0", 31) .. "b"
   rejected(function () metaread.install_manifest({trusted, "bad"}) end,
            "metadata: invalid S1 digest")
-  metaread.install_manifest({trusted, allowed})
+  metaread.install_manifest({trusted, allowed, generic_digest})
   wire_admission()
   rejected(function () metaread.install_manifest({replaced}) end,
            "metadata: S1 manifest already installed")

@@ -73,7 +73,7 @@ local function Graph:add_owner(row: OwnerRow)
   const module, name = self:string(row.module), self:string(row.name)
   identifier(module, true)
   identifier(name, false)
-  if row.arity < 0 or row.arity > max_edges then invalid("invalid nominal arity") end
+  if row.arity < 0 or row.arity > max_arity then invalid("invalid nominal arity") end
   if #self.owners > 0 then
     const prior = self.owners[#self.owners]
     if not (byte_less(prior.module, module) or (prior.module == module and byte_less(prior.name, name))) then
@@ -175,6 +175,31 @@ local function Graph:c_shape(row: CTypeRow): cmodel.CType
   end
 end
 
+local function Graph:binder(row: BinderRow): types.Binder
+  if row.arity < 1 or row.arity > max_arity then invalid("invalid binder arity") end
+  local owner: types.Owner? = nil
+  if row.owner then
+    owner = self:owner(row.owner)
+    case row.kind
+    when nominal() then
+      if self.arities[row.owner] ~= row.arity then invalid("binder and nominal arity disagree") end
+    end
+  end
+  return types.Binder(self:string(row.module), owner, row.kind, self:string(row.name), row.arity)
+end
+
+local function Graph:scheme(row: SchemeRow?): types.Scheme?
+  if not row then return nil end
+  if #row.parameters ~= row.binder.arity then invalid("scheme arity mismatch") end
+  const binder = self:binder(row.binder)
+  const parameters: {types.Parameter} = {}
+  for i = 1, #row.parameters do
+    const param = row.parameters[i]
+    parameters[i] = types.Parameter(self:string(param.name), self:optional(param.constraint))
+  end
+  return types.Scheme(binder, parameters as const {types.Parameter})
+end
+
 local function Graph:shape(row: TypeRow): Resolved
   case row
   when nil_type() then return Resolved.titan(types.Type.nil_type())
@@ -193,6 +218,16 @@ local function Graph:shape(row: TypeRow): Resolved
     const owner = self:owner(id)
     if #arguments ~= self.arities[id] then invalid("nominal arity mismatch") end
     return Resolved.titan(types.Type.nominal(owner, self:list(arguments)))
+  when erased_nominal(id) then
+    const owner = self:owner(id)
+    if self.arities[id] == 0 then invalid("erasure of a non-generic owner") end
+    return Resolved.titan(types.Type.nominal(owner, {}))
+  when parameter(binder, ordinal, name) then
+    if ordinal < 0 or ordinal >= binder.arity then invalid("invalid parameter ordinal") end
+    local display: string? = nil
+    if name then display = self:string(name) end
+    return Resolved.titan(types.Type.parameter(self:binder(binder), ordinal, display))
+  when owned(id) then return Resolved.titan(types.Type.owned(self:c_type(id)))
   when foreign(id) then return Resolved.titan(types.Type.foreign(self:c_type(id)))
   when c(ct) then return Resolved.foreign(self:c_shape(ct))
   end
@@ -208,11 +243,11 @@ end
 -- Recomputing an ABI key visits a shared subgraph once per declaration.
 -- Charge that work before entering the key builder, not once per file and
 -- not once per possible path (which could expand a shared DAG exponentially).
-local function Graph:prepay_key()
+local function Graph:prepay_key(first: integer)
   const pending = self.pending
   self.epoch = self.epoch + 1
   local count = 0
-  for i = 1, #self.children do count = count + 1; pending[count] = self.children[i] end
+  for i = first, #self.children do count = count + 1; pending[count] = self.children[i] end
   local steps = 0
   while count > 0 do
     const node = self.nodes[pending[count]]
@@ -229,25 +264,48 @@ local function Graph:prepay_key()
 end
 
 local function Graph:call(row: CallableRow): types.Callable
+  const first = #self.children + 1
   local owner: types.Owner? = nil
   if row.owner then owner = self:owner(row.owner) end
-  return types.Callable(self:string(row.module), owner, self:string(row.name), self:strings(row.names),
-                        self:optional(row.receiver), self:signature(row.declared), self:signature(row.erased))
+  const symbol = types.Callable(self:string(row.module), owner, self:string(row.name), self:strings(row.names),
+                               self:optional(row.receiver), self:signature(row.declared), self:signature(row.erased),
+                               self:scheme(row.scheme))
+  -- A union can have many constructors sharing one deep signature. Each is
+  -- validated in its own scope and projects a separate callable key.
+  self:prepay_key(first)
+  return symbol
+end
+
+local function Graph:fields(rows: const {FieldRow}): const {types.Field}
+  const fields: {types.Field} = {}
+  for i = 1, #rows do
+    const field = rows[i]
+    fields[i] = types.Field(self:string(field.name), self:ty(field.ty), field.is_const, field.logical_index)
+  end
+  return fields as const {types.Field}
 end
 
 local function Graph:declaration(row: Declaration): types.Export
   case row
   when func(symbol) then return types.Export.func(self:call(symbol))
   when variable(name, ty, immutable) then return types.Export.variable(self:string(name), self:ty(ty), immutable)
-  when record_type(owner, members, literal, constructor) then
-    const fields: {types.Field} = {}
-    for i = 1, #members do
-      const field = members[i]
-      fields[i] = types.Field(self:string(field.name), self:ty(field.ty), field.is_const, field.logical_index)
-    end
+  when record_type(owner, members, literal, constructor, scheme) then
     local ctor: types.Callable? = nil
     if constructor then ctor = self:call(constructor) end
-    return types.Export.record_type(self:owner(owner), fields as const {types.Field}, literal, ctor)
+    return types.Export.record_type(self:owner(owner), self:fields(members), literal, ctor, self:scheme(scheme))
+  when union_type(owner, variants, total, scheme) then
+    const entries: {types.Variant} = {}
+    for i = 1, #variants do
+      const variant = variants[i]
+      entries[i] = types.Variant(self:string(variant.name), variant.tag, self:fields(variant.parts),
+                                 self:call(variant.constructor))
+    end
+    return types.Export.union_type(self:owner(owner), entries as const {types.Variant}, total, self:scheme(scheme))
+  when interface_type(owner, fields, methods, scheme) then
+    const symbols: {types.Callable} = {}
+    for i = 1, #methods do symbols[i] = self:call(methods[i]) end
+    return types.Export.interface_type(self:owner(owner), self:fields(fields), symbols as const {types.Callable},
+                                       self:scheme(scheme))
   when alias(name, target) then return types.Export.alias(self:string(name), self:ty(target))
   end
 end
@@ -255,7 +313,14 @@ end
 local function Graph:entry(row: Declaration, public: boolean): types.Export
   self.children, self.text_bytes = {}, 0
   const entry = self:declaration(row)
-  if public then self:prepay_key() end
+  if public then self:prepay_key(1)
+  else
+    -- Paired private projections can also require a complete shape key.
+    case entry
+    when record_type() then self:prepay_key(1)
+    when union_type() then self:prepay_key(1)
+    end
+  end
   return entry
 end
 

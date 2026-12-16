@@ -1,0 +1,127 @@
+-- No checker object crosses the boundary: consume only the separately
+-- encoded public and private projections of a real checked provider.
+local test = import "test"
+local strings = import "string"
+local source = import "titan-compiler.source"
+local parser = import "titan-compiler.parser"
+local checker = import "titan-compiler.checker"
+local metadata = import "titan-compiler.metadata"
+local diagnostic = import "titan-compiler.diagnostic"
+local target = import "titan-compiler.target"
+local sha256 = import "titan-compiler.sha256"
+
+local record Running end
+function Running:cancelled(): boolean return false end
+
+local function destination(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function problem(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(detail) then return detail:format()
+  when external(_, _, text) then return text
+  end
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then raise problem(issues[1])
+  when cancelled() then raise "unexpected cancellation" end
+end
+
+local function inspect(name: string, text: string, imports: const {checker.Imported}): checker.Check
+  const file = source.SourceFile(name .. ".titan", "/test/" .. name .. ".titan", text, 1)
+  const module = ok(checker.assemble(name, {ok(parser.parse_request(file, Running()))}))
+  return ok(checker.check(module, imports, destination(), nil, Running()))
+end
+
+local function checked(result: checker.Check): checker.CheckedModule
+  if #result.issues > 0 then raise problem(result.issues[1]) end
+  return result.checked
+end
+
+local function transport(text: string): checker.Imported
+  const provider = checked(inspect("utils", text, {}))
+  const bytes = ok(metadata.encode_public(provider:declared_interface(), destination()))
+  const reader = metadata.reader()
+  const restored = ok(metadata.read_public(bytes, "utils", destination(), reader, Running()))
+  const d = sha256.digest(text)
+  const public_digest = ok(metadata.checksum(bytes, false))
+  case provider:source_view()
+  when source(_, private) then
+    const receipt = metadata.SourceRecord("utils", d, {}, {}, private, {}, {})
+    const saved = ok(metadata.encode_source(receipt, destination(), public_digest, d))
+    const paired = ok(metadata.read_source(saved, "utils", destination(), public_digest, d, reader, Running(), restored))
+    return checker.Imported.source(restored, paired.private_entries, {}, {})
+  else raise "missing private view" end
+end
+
+local function returned_call(module: checker.CheckedModule): checker.CallPlan
+  case module.functions[1].body.statements[1].kind
+  when return_values(results) then
+    case results[1].kind when call(plan) then return plan end
+  end
+  raise "expected a return call"
+end
+
+function test_private_variants_need_source_authority(_: test.Context)
+  const view = transport("union Token local hidden() lit(integer) local mark() pair(left:integer,right:string) end")
+  const make = " function make(): lib.Token return lib.Token.hidden() end"
+  const denied = inspect("app", "local lib = import 'utils'" .. make, {view})
+  test.assert(not denied.checked and #denied.issues > 0)
+  case denied.issues[1].reason
+  when located(detail) then test.assert(detail.label == "UnknownStatic")
+  else raise "expected a visibility error" end
+  const accepted = checked(inspect("app", "local lib = import 'utils.titan'" .. make, {view}))
+  case returned_call(accepted).callee
+  when direct(ctor) then test.assert(ctor:qualified_name() == "Token.hidden" and ctor.module == "utils")
+  else raise "lost the private variant constructor" end
+end
+
+function test_public_override_and_receiver(_: test.Context)
+  const view = transport([[type Alias = Box
+record Box local x: integer end
+function Box.new(seed: integer): Box return {x=seed} end
+function Box:add(n: integer): integer return self.x + n end
+function Box.empty(): Alias return Alias(0) end]])
+  const consumer = checked(inspect("app", [[local p = import "utils"
+function f(): integer return p.Box{seed=3}:add{n=1} end]], {view}))
+  const call = returned_call(consumer)
+  case call.callee
+  when direct(method) then test.assert(method:qualified_name() == "Box.add" and method.names[1] == "n")
+  else raise "lost method declaration" end
+  case call.receiver.kind
+  when call(construction) then
+    case construction.callee
+    when direct(ctor) then test.assert(ctor:qualified_name() == "Box.new" and ctor.names[1] == "seed")
+    else raise "lost the override" end
+  else raise "override was treated as a literal" end
+end
+
+function test_generated_generic_signatures(_: test.Context)
+  const view = transport([[union Result<|T|> ok(data:T) local hidden() failed(string) end
+interface Read<|T|> function get(): T end
+record Box<|T|> const item:T end
+function Box:get():T return self.item end]])
+  case view
+  when source(public, private) then
+    test.assert(#public.exports == 4 and #private == 1)
+    case public.exports[1]
+    when union_type(_, variants, total, scheme) then
+      test.assert(#variants == 2 and total == 3 and variants[2].tag == 1 and variants[2].name == "failed")
+      case variants[1].parts[1].ty
+      when parameter(binder, ordinal) then test.assert(binder:same(scheme.binder) and ordinal == 0)
+      else raise "lost a public rigid payload" end
+      case variants[1].constructor.erased.inputs[1]
+      when value() then
+      else raise "expected an erased value carrier" end
+    else raise "lost union projection" end
+    case private[1]
+    when union_type(_, variants) then test.assert(variants[2].tag == 2 and variants[2].name == "hidden")
+    else raise "lost the interleaved private variant" end
+  else raise "lost public and private views" end
+end

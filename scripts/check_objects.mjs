@@ -162,6 +162,10 @@ for (const target of targets) {
   assert.deepEqual(required(await query('companions', sealed), `${label} companions`),
     concat('aux.o\0', hash(aux.bytes)));
   assert.deepEqual(required(await query('restore', sealed, aux.bytes), `${label} restore`), recipe);
+  // A correct object digest does not authorize a private declaration to
+  // reference a missing owner from the corresponding public projection.
+  const orphan = required(await query('orphan', main.bytes, aux.bytes), `${label} private owner`);
+  refused(await query('restore', orphan, aux.bytes), /missing nominal definition/);
   refused(await query('restore', sealed), /binding mismatch/);
   refused(await query('restore', altered(sealed, source + 16), aux.bytes), /checksum/);
   refused(await query('escape', main.bytes, aux.bytes), /companion path/);

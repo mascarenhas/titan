@@ -124,13 +124,6 @@ local function read_pages(bytes: string, directory: Directory, offset: integer, 
   return rows
 end
 
-local function Tables:check_owners(scope: Owners)
-  for i = 1, #self.graph.owners do
-    if i % 128 == 1 then checkpoint(self.graph.cancel) end
-    scope:check(self.graph.owners[i])
-  end
-end
-
 local function decode_public(bytes: string, name: string, target: targets.TargetSpec, job: Reader,
                              cancel: diagnostic.Cancel): types.InterfaceSnapshot
   const directory, offset = open(bytes, name, target, public_kind, job, cancel)
@@ -138,7 +131,7 @@ local function decode_public(bytes: string, name: string, target: targets.Target
   const view = types.InterfaceSnapshot(name, directory.abi_key, rows.entries as const {types.Export},
       rows.imports as const {types.Import}, rows.layouts as const {types.Layout},
       rows.obligations as const {string}, rows.docs as const {types.NamedDoc})
-  rows:check_owners(validate_public(view, target, cancel))
+  validate_public(view, target, cancel, rows.graph)
   -- Recompute the compatibility projection, not the wire bytes. It must agree
   -- with declarations even for a file with a freshly recomputed checksum.
   const expected = project_inventory(view, cancel)
@@ -155,7 +148,7 @@ end
 
 local function decode_source(bytes: string, name: string, target: targets.TargetSpec,
                              public_digest: string, object_digest: string,
-                             job: Reader, cancel: diagnostic.Cancel): SourceRecord
+                             job: Reader, cancel: diagnostic.Cancel, public_view: types.InterfaceSnapshot?): SourceRecord
   const directory, offset = open(bytes, name, target, private_kind, job, cancel)
   if directory.public_digest ~= public_digest or directory.object_digest ~= object_digest then
     invalid("source record binding mismatch")
@@ -165,7 +158,7 @@ local function decode_source(bytes: string, name: string, target: targets.Target
   const item = SourceRecord(name, rows.recipe, rows.sources as const {Input},
                             rows.dependencies as const {Dependency}, rows.entries as const {types.Export},
                             rows.headers as const {cmodel.Observation}, rows.companions as const {Input})
-  rows:check_owners(validate_source(item, cancel))
+  validate_source(item, cancel, rows.graph, public_view)
   checkpoint(cancel)
   return item
 end
@@ -252,9 +245,9 @@ function read_public(bytes: string, name: string, target: targets.TargetSpec,
 end
 
 function read_source(bytes: string, name: string, target: targets.TargetSpec, public_digest: string,
-                     object_digest: string, reader: metaread.Reader,
-                     cancel: diagnostic.Cancel): diagnostic.Result<|SourceRecord|>
+                     object_digest: string, reader: metaread.Reader, cancel: diagnostic.Cancel,
+                     public_view: types.InterfaceSnapshot?): diagnostic.Result<|SourceRecord|>
   return guarded(name, function (): SourceRecord
-    return decode_source(bytes, name, target, public_digest, object_digest, reader, cancel)
+    return decode_source(bytes, name, target, public_digest, object_digest, reader, cancel, public_view)
   end)
 end

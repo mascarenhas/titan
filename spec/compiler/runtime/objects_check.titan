@@ -3,6 +3,7 @@ local os = import "os"
 local strings = import "string"
 local objects = import "titan-compiler.objects"
 local metadata = import "titan-compiler.metadata"
+local types = import "titan-compiler.types"
 local backend = import "titan-compiler.backend"
 local targets = import "titan-compiler.target"
 local diagnostic = import "titan-compiler.diagnostic"
@@ -63,9 +64,14 @@ local function process(args: {string}, input: string): string
   const primary = backend.ObjectFile("moved.o", bytes)
   const files = backend.ObjectSet(primary, helpers, "retained IR")
   const recipe = sha256.digest("private-object-recipe")
-  if op == "seal" or op == "escape" then
+  if op == "seal" or op == "escape" or op == "orphan" then
+    local entries: const {types.Export} = {}
+    if op == "orphan" then
+      const owner = types.Owner(name, "Missing", types.OwnerKind.record_type())
+      entries = {types.Export.alias("ThroughPrivate", types.Type.nominal(owner, {}))}
+    end
     const source = metadata.SourceRecord(name, recipe, {metadata.Input("private/source.titan", sha256.digest("source"))},
-                                         {}, {}, {}, paths)
+                                         {}, entries, {}, paths)
     const sealed = take(objects.seal(files, source, target))
     if sealed.ir_text ~= files.ir_text or sealed.companions ~= helpers then raise "lost object context" end
     return sealed.primary.bytes
