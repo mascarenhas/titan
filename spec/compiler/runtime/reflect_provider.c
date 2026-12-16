@@ -200,7 +200,8 @@ static const TitanTransferModule manifest = {MODULE, COUNT(functions), functions
   X(ORIGIN, MODULE ".ffi") X(NEXT, "next") X(BITS, "bits") X(TAIL, "tail") \
   X(UINT, "unsigned int") X(CONST, "const") X(ARRAY_NAME, "owned " MODULE ".ffi.Word[]") \
   X(UNION_NAME, "Payload") X(POINTER_NAME, "owned *ListNode") X(DOUBLE_NAME, "double") \
-  X(BINARY_TEXT, "p\0q") X(CONSTRAINT, "ReadBound") X(ANONYMOUS, "")
+  X(BINARY_TEXT, "p\0q") X(CONSTRAINT, "ReadBound") X(ANONYMOUS, "") \
+  X(STATUS, "Status") X(WIDE, "Wide") X(OPAQUE, "Opaque")
 #define STRING_ID(id, text) id,
 enum { REFLECT_STRINGS(STRING_ID) };
 #define STRING_FIELD(id, text) char id[sizeof(text)];
@@ -211,7 +212,7 @@ static const TitanStringConst strings[] = { REFLECT_STRINGS(STRING_SPAN) };
 
 enum { I, V, F, S_DATA, S_LABEL, S_CHOICE, S_READ, READ_INT, T, U, X, OPTION_T, VIEW_VALUE, VIEW_T,
        MUTABLE, CONSTANT, MAP, FNC, C_UINT, C_WORD, OWNED_WORDS, C_NAMED, C_PTR, C_ARRAY, C_UNSIZED,
-       C_NODE, OWNED_NODE, C_DOUBLE, C_UNION, C_VOID, C_CALLBACK };
+       C_NODE, OWNED_NODE, C_DOUBLE, C_UNION, C_VOID, C_CALLBACK, C_STATUS, C_WIDE, C_OPAQUE, C_STATUS_REF };
 enum { R_INT, R_VALUE, R_FLOAT, R_LABEL, R_CHOICE, R_T, R_X, R_WORD, R_C_INT, R_C_NAMED,
        R_NODE, R_CONST, R_MAP, R_MAP_VALUE, R_GET, R_NEW, R_Z, R_A, R_VOID };
 static const uint32_t refs[] = {
@@ -250,6 +251,10 @@ static const TitanReflectType types[] = {
   [C_UNION] = {TITAN_TYPE_C_UNION, 0, NONE, EMPTY, 8, NONE},
   [C_VOID] = {TITAN_TYPE_C_VOID, 0, NONE, EMPTY, 9, NONE},
   [C_CALLBACK] = {TITAN_TYPE_C_FUNCTION, 0, NONE, EMPTY, 10, NONE},
+  [C_STATUS] = {TITAN_TYPE_C_ENUM, 0, NONE, EMPTY, 10, NONE},
+  [C_WIDE] = {TITAN_TYPE_C_ENUM, 0, NONE, EMPTY, 11, NONE},
+  [C_OPAQUE] = {TITAN_TYPE_C_ENUM, 0, NONE, EMPTY, 12, NONE},
+  [C_STATUS_REF] = {TITAN_TYPE_C_NAMED, 0, NONE, EMPTY, 13, NONE},
 };
 static const TitanReflectBinder binders[] = {
   {MOD, BOX, TITAN_BIND_NOMINAL, BOX, {0, 3}},
@@ -306,6 +311,10 @@ static const TitanReflectForeign foreign[] = {
   {DOUBLE_NAME, NONE, NONE, NONE, 0, 0, 64, EMPTY, EMPTY, -1, NONE},
   {UNION_NAME, UNION_NAME, NONE, ORIGIN, TITAN_FOREIGN_COMPLETE, 0, 0, EMPTY, ONE(3), -1, NONE},
   {NONE, NONE, NONE, NONE, 0, 0, 0, EMPTY, EMPTY, -1, NONE},
+  {STATUS, STATUS, NONE, ORIGIN, TITAN_FOREIGN_COMPLETE | TITAN_FOREIGN_SIGNED, 1, 8, EMPTY, EMPTY, -1, NONE},
+  {WIDE, WIDE, NONE, ORIGIN, TITAN_FOREIGN_COMPLETE, 4, sizeof(long) * 8, EMPTY, EMPTY, -1, NONE},
+  {OPAQUE, OPAQUE, NONE, ORIGIN, 0, 0, 0, EMPTY, EMPTY, -1, NONE},
+  {STATUS, NONE, NONE, ORIGIN, 0, 0, 0, EMPTY, EMPTY, -1, C_STATUS},
 };
 static const TitanReflectCField c_fields[] = {
   {NEXT, C_PTR, 0, NONE}, {BITS, C_UINT, 0, 3}, {TAIL, C_UNSIZED, TITAN_CFIELD_FLEXIBLE, NONE},

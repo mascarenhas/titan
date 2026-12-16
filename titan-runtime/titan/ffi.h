@@ -79,6 +79,7 @@ TITAN_RUNTIME_FUNC int titan_runtime_key_equal(const TitanStringConst *a,
 #define TITAN_TYPE_C_UNION      22u
 #define TITAN_TYPE_C_TYPEDEF    23u
 #define TITAN_TYPE_C_FUNCTION   24u
+#define TITAN_TYPE_C_ENUM       25u
 
 #define TITAN_REFLECT_MUTABLE 0u
 #define TITAN_REFLECT_CONST   1u
@@ -191,7 +192,7 @@ typedef struct TitanReflectForeign {
   uint32_t alias;
   uint32_t origin;           /* logical declaration scope, not a build path */
   uint32_t flags;
-  uint32_t rank;
+  uint32_t rank;             /* complete enums use their exact compatible integer */
   uint32_t bits;
   TitanReflectSpan qualifiers; /* refs to strings */
   TitanReflectSpan fields;     /* c_fields */

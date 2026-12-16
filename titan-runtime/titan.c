@@ -3489,6 +3489,28 @@ static int titan_reflect_signature(const TitanReflectionModule *a,
     return 1;
 }
 
+/* This reader executes on the destination, unlike the compiler probing it.
+** Rank is significant even when two C integer types have identical widths. */
+static int titan_reflect_enum(const TitanReflectForeign *f) {
+    if (f->origin == TITAN_REFLECT_NONE || f->tag == TITAN_REFLECT_NONE ||
+        f->fields.count || (f->flags & TITAN_FOREIGN_FAM) || f->extent != -1)
+        return 0;
+    if (!(f->flags & TITAN_FOREIGN_COMPLETE))
+        return !f->rank && !f->bits && !(f->flags & TITAN_FOREIGN_SIGNED);
+    switch (f->rank) {
+      case 0: return f->bits == CHAR_BIT * sizeof(_Bool) && !(f->flags & TITAN_FOREIGN_SIGNED);
+      case 1: return f->bits == CHAR_BIT;
+      case 2: return f->bits == CHAR_BIT * sizeof(short);
+      case 3: return f->bits == CHAR_BIT * sizeof(int);
+      case 4: return f->bits == CHAR_BIT * sizeof(long);
+      case 5: return f->bits == CHAR_BIT * sizeof(long long);
+#ifdef __SIZEOF_INT128__
+      case 6: return f->bits == CHAR_BIT * __SIZEOF_INT128__;
+#endif
+      default: return 0;
+    }
+}
+
 static int titan_reflect_foreign(const TitanReflectionModule *a,
                                   const TitanReflectType *type, size_t limit) {
     if (type->detail >= a->foreign_count) return 0;
@@ -3505,7 +3527,8 @@ static int titan_reflect_foreign(const TitanReflectionModule *a,
         if (f->reference >= a->type_count || f->spelling == TITAN_REFLECT_NONE) return 0;
         const TitanReflectType *decl = &a->types[f->reference];
         if ((decl->kind != TITAN_TYPE_C_STRUCT && decl->kind != TITAN_TYPE_C_UNION &&
-             decl->kind != TITAN_TYPE_C_TYPEDEF) || decl->detail >= a->foreign_count)
+             decl->kind != TITAN_TYPE_C_TYPEDEF && decl->kind != TITAN_TYPE_C_ENUM) ||
+            decl->detail >= a->foreign_count)
             return 0;
         const TitanReflectForeign *target = &a->foreign_types[decl->detail];
         if (f->origin != target->origin ||
@@ -3515,6 +3538,7 @@ static int titan_reflect_foreign(const TitanReflectionModule *a,
     if (type->kind == TITAN_TYPE_C_INTEGER && (!f->bits || f->spelling == TITAN_REFLECT_NONE))
         return 0;
     if (type->kind == TITAN_TYPE_C_FLOAT && f->spelling == TITAN_REFLECT_NONE) return 0;
+    if (type->kind == TITAN_TYPE_C_ENUM) return titan_reflect_enum(f);
     if (type->kind != TITAN_TYPE_C_STRUCT && type->kind != TITAN_TYPE_C_UNION)
         return !f->fields.count && !(f->flags & TITAN_FOREIGN_FAM);
     if (!(f->flags & TITAN_FOREIGN_COMPLETE) && f->fields.count) return 0;
@@ -3614,7 +3638,7 @@ static int titan_reflect_type(const TitanReflectionModule *a, size_t id) {
       case TITAN_TYPE_C_POINTER: case TITAN_TYPE_C_ARRAY: case TITAN_TYPE_C_TYPEDEF:
         return n == 1 && carrier == type && titan_reflect_foreign(a, type, id);
       case TITAN_TYPE_C_VOID: case TITAN_TYPE_C_NAMED: case TITAN_TYPE_C_INTEGER:
-      case TITAN_TYPE_C_FLOAT: case TITAN_TYPE_C_STRUCT: case TITAN_TYPE_C_UNION:
+      case TITAN_TYPE_C_FLOAT: case TITAN_TYPE_C_STRUCT: case TITAN_TYPE_C_UNION: case TITAN_TYPE_C_ENUM:
         return !n && carrier == type && titan_reflect_foreign(a, type, id);
       default: return 0;
     }

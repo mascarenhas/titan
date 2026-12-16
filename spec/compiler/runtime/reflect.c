@@ -276,7 +276,7 @@ static void inspect_types(lua_State *L, Udata *owner) {
   CHECK(a->types[declared->vararg].kind == TITAN_TYPE_INTEGER && erased->vararg == declared->vararg);
   CHECK(a->types[declared->flex].kind == TITAN_TYPE_PARAMETER && a->types[erased->flex].kind == TITAN_TYPE_VALUE);
   CHECK(a->types[a->refs[erased->results.first]].kind == TITAN_TYPE_VALUE);
-  unsigned qualifiers = 0, counted = 0, aggregate = 0, constraint = 0;
+  unsigned qualifiers = 0, counted = 0, aggregate = 0, constraint = 0, enums = 0;
   for (size_t i = 0; i < a->string_count; ++i) {
     const TitanStringConst *s = &a->strings[i];
     if (s->len == 3 && !memcmp(s->data, "p\0q", 3)) ++counted;
@@ -286,6 +286,27 @@ static void inspect_types(lua_State *L, Udata *owner) {
     if (type->kind == TITAN_TYPE_ARRAY) qualifiers |= 1u << type->qualifier;
     if (type->kind == TITAN_TYPE_PARAMETER && a->types[type->erased].kind == TITAN_TYPE_NOMINAL)
       ++constraint;
+    if (type->kind == TITAN_TYPE_C_ENUM) {
+      const TitanReflectForeign *e = &a->foreign_types[type->detail];
+      CHECK(same(&a->strings[e->origin], NAME "ffi"));
+      if (same(&a->strings[e->tag], "Status")) {
+        CHECK(e->flags == (TITAN_FOREIGN_COMPLETE | TITAN_FOREIGN_SIGNED) && e->rank == 1 && e->bits == 8);
+        enums |= 1;
+      } else if (same(&a->strings[e->tag], "Wide")) {
+        CHECK(e->flags == TITAN_FOREIGN_COMPLETE && e->rank == 4 && e->bits == sizeof(long) * 8);
+        enums |= 2;
+      } else {
+        CHECK(same(&a->strings[e->tag], "Opaque") && !e->flags && !e->rank && !e->bits);
+        enums |= 4;
+      }
+    }
+    if (type->kind == TITAN_TYPE_C_NAMED) {
+      const TitanReflectForeign *f = &a->foreign_types[type->detail];
+      if (same(&a->strings[f->spelling], "Status")) {
+        CHECK(a->types[f->reference].kind == TITAN_TYPE_C_ENUM);
+        enums |= 8;
+      }
+    }
     if (type->kind == TITAN_TYPE_C_STRUCT) {
       const TitanReflectForeign *node = &a->foreign_types[type->detail];
       CHECK(same(&a->strings[node->tag], "ListNode") && same(&a->strings[node->origin], NAME "ffi"));
@@ -315,6 +336,7 @@ static void inspect_types(lua_State *L, Udata *owner) {
     }
   }
   CHECK(qualifiers == 7 && counted == 1 && aggregate == 4 && constraint == 1);
+  CHECK(enums == 15);
   CHECK(a->owned_count == 2);
   for (size_t i = 0; i < a->owned_count; ++i) {
     const TitanReflectOwned *row = &a->owned[i];
@@ -385,8 +407,11 @@ static void invalid_rows(void) {
     {TITAN_TYPE_INTEGER, 0, NONE, {0,0}, NONE, NONE},
     {TITAN_TYPE_PARAMETER, 0, NONE, {0,0}, 0, 0},
   };
-  for (int test = 0; test < 11; ++test) {
+  const TitanReflectType enum_type = {TITAN_TYPE_C_ENUM, 0, NONE, {0, 0}, 0, NONE};
+  for (int test = 0; test < 17; ++test) {
     lua_State *L = luaL_newstate();
+    TitanReflectForeign enumeration = {1, 1, NONE, 0, TITAN_FOREIGN_COMPLETE, 3, 32,
+                                       {0, 0}, {0, 0}, -1, NONE};
     TitanReflectNominal nominal = valid;
     TitanReflectionModule arena = {.transfer = &no_entries, .strings = strings, .string_count = 2,
                                    .nominals = &nominal, .nominal_count = 1};
@@ -406,6 +431,20 @@ static void invalid_rows(void) {
               arena.parameters = &parameter; arena.parameter_count = 1;
               arena.binders = &binder; arena.binder_count = 1; break;
       case 10: nominal.declared_count = 1; nominal.fields.count = 1; break;
+      default:
+        arena.types = &enum_type; arena.type_count = 1;
+        arena.foreign_types = &enumeration; arena.foreign_count = 1;
+        if (test == 11) enumeration.bits = 0;
+        if (test == 12) enumeration.rank = 7;
+        if (test == 13) enumeration.flags = 0;
+        if (test == 14) enumeration.origin = NONE;
+        if (test == 15) enumeration.tag = NONE;
+        if (test == 16) {
+          enumeration.flags |= TITAN_FOREIGN_SIGNED;
+          enumeration.rank = 0;
+          enumeration.bits = 8;
+        }
+        break;
     }
     candidate = &arena;
     if (test == 5) refuse(L, install_empty, 0, "reflection owner");

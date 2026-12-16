@@ -97,8 +97,17 @@ qualifier lists, signedness and scalar facts, completeness, ordered fields,
 bit widths and flexible-array evidence. An array extent is the destination
 compiler's evaluated count, or `-1` for unsized. A named C backreference
 resolves one step to the matching declaration; a pointer may close a
-recursive struct, but a cycle of typedef aliases is invalid. Module-owned
-storage records preserve the element type, surface and destination
+recursive struct, but a cycle of typedef aliases is invalid.
+
+`TITAN_TYPE_C_ENUM` (25) references the existing foreign table, with a
+declaration tag and origin but no field list, type arguments or extent.
+A complete enum records the rank, bit width and signedness of its compatible
+integer. The reader runs on the destination and checks that rank's C width:
+a `long` has 64 bits on LP64 and 32 on wasm32 even when the compiler host
+is the same. An opaque enum carries no integer facts. Neither kind lists
+enumerators; an enumerator's expression type is separate compiler evidence.
+
+Module-owned storage records preserve the element type, surface and destination
 `sizeof`. Builtin counted arrays use the canonical builtin registry
 metatable and its checked `TitanOwnedBuiltin` row; they have no duplicative
 per-provider metatable or owner slot.
