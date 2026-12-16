@@ -3,6 +3,7 @@
 --   lua scripts/test_migration.lua --self-test
 --   lua scripts/test_migration.lua --generate CLEAN_CHECKOUT LISTING NEW_DIRECTORY
 --   lua scripts/test_migration.lua inventory.csv --ledger cases.jsonl
+--   lua scripts/test_migration.lua --annotations cases.jsonl frontend-cases.jsonl
 --   lua scripts/test_migration.lua inventory.csv linux.json windows.json ...
 -- A lane has baseline, lane, host, target, profile, absolute root, cases (file,
 -- line, title, optional fixture_key and outcome) and empty (file -> reason).
@@ -335,6 +336,99 @@ local function audit(tracked, path)
         :format(report.files, #cases, locations, excess, report.identified, unresolved))
 end
 
+-- A sparse port register does not close obligations. Verify identities against
+-- the frozen discovery register and actual runs against verbose Titan logs.
+local function passed_tests(lines, path)
+    local started, passed, total = {}, {}, nil
+    for line in lines do
+        local event, name = line:match("^%[%s*(%u+)%s*%]%s+(%S+)")
+        if event == "RUN" then
+            assert(not total and not started[name], path .. ": duplicate or late execution of " .. name)
+            started[name] = true
+        elseif event == "OK" then
+            assert(not total and started[name] and not passed[name], path .. ": invalid success for " .. name)
+            passed[name] = true
+        elseif event == "PASSED" then
+            assert(not total and tonumber(name), path .. ": invalid pass summary")
+            total = tonumber(name)
+        elseif event == "FAILED" or event == "SKIPPED" then
+            error(path .. ": run contains " .. event)
+        end
+    end
+    assert(total and total > 0 and total == size(started) and total == size(passed),
+        path .. ": incomplete or empty run")
+    return passed
+end
+
+local function nonempty(items, context)
+    assert(getmetatable(items) == getmetatable(json.array()) and #items > 0, "expected nonempty array: " .. context)
+    return items
+end
+
+local function port(row, original, fixtures, logs)
+    local id = row.id
+    for _, field in ipairs { "baseline", "file", "line", "title", "repeated_label", "domain", "suite",
+        "stress_file", "exclusive_file" } do
+        assert(row[field] == original[field], "changed " .. field .. ": " .. id)
+    end
+    assert(original.baseline == revision and original.status == "unreviewed" and row.status == "ported"
+        and row.retirement_reason == json.null, "invalid port status: " .. id)
+    if row.repeated_label then
+        local key = row.fixture_key
+        assert(text(key), "missing fixture key: " .. id)
+        local group = id_prefix(row)
+        fixtures[group] = fixtures[group] or {}
+        assert(not fixtures[group][key], "duplicate fixture key: " .. id)
+        fixtures[group][key] = true
+    else
+        assert(row.fixture_key == original.fixture_key, "changed fixture key: " .. id)
+    end
+    for _, observation in ipairs(nonempty(row.preserved_observations, id)) do
+        assert(text(observation), "empty observation: " .. id)
+    end
+    local replacements = {}
+    for _, name in ipairs(nonempty(row.replacement_ids, id)) do
+        assert(text(name) and not replacements[name], "invalid or duplicate replacement: " .. id)
+        replacements[name] = {}
+    end
+    for _, run in ipairs(nonempty(row.evidence, id)) do
+        local name, path = run.replacement_id, run.log
+        local lanes = assert(replacements[name], "unknown replacement in evidence: " .. id)
+        assert(text(run.host) and text(run.arch) and text(run.target) and text(run.profile) and text(run.runner)
+            and text(path) and run.outcome == "passed", "missing provenance or unsuccessful result: " .. id)
+        local lane = json.encode({ run.host, run.arch, run.target, run.profile, run.runner })
+        assert(not lanes[lane], "duplicate evidence lane: " .. id)
+        lanes[lane] = true
+        if not logs[path] then
+            logs[path] = { lane = lane, passed = passed_tests(io.lines(path), path) }
+        end
+        assert(logs[path].lane == lane, "one log assigned to multiple lanes: " .. path)
+        assert(logs[path].passed[name], "missing " .. name .. " in " .. path)
+    end
+    for name, lanes in pairs(replacements) do assert(next(lanes), "missing evidence: " .. name) end
+end
+
+local function annotations(baseline, path)
+    local rows, fixtures, logs = {}, {}, {}
+    for line in io.lines(path) do
+        local row = json.decode(line)
+        assert(text(row.id) and not rows[row.id], "missing or duplicate annotation ID: " .. tostring(row.id))
+        rows[row.id] = row
+    end
+    local count = size(rows)
+    assert(count > 0, "empty annotation register")
+    for line in io.lines(baseline) do
+        local original = json.decode(line)
+        local row = rows[original.id]
+        if row then
+            port(row, original, fixtures, logs)
+            rows[original.id] = nil
+        end
+    end
+    assert(not next(rows), "unknown annotation ID: " .. tostring(next(rows)))
+    print(("%d ported registrations, %d verified run logs"):format(count, size(logs)))
+end
+
 local function self_test()
     local a, b = "spec/a_spec.lua", "spec/b_spec.lua"
     local function case(file, key, outcome)
@@ -366,6 +460,13 @@ local function self_test()
     reject(unix({ case(a, " ") }), win)
     reject(unix({ x }, { [a] = "conflict", [b] = "Windows only" }), win)
     reject(unix({ case(a, "x", "success") }), win)
+    local function parse(log) return passed_tests(log:gmatch("[^\n]+"), "synthetic") end
+    local ran = "[ RUN      ] unit.test_one\n[       OK ] unit.test_one (0.05 ms)\n"
+    local summary = "[  PASSED  ] 1 test.\n"
+    assert(parse(ran .. summary)["unit.test_one"])
+    for _, bad in ipairs { ran, summary, ran .. ran .. summary, ran .. "[  FAILED  ] unit.test_two\n" .. summary } do
+        assert(not pcall(parse, bad), "bad run log accepted")
+    end
     print("Synthetic lane checks passed: paths, multiline title, variants, order, missing, zero, duplicate, unavailable")
 end
 
@@ -373,6 +474,8 @@ if #arg == 1 and arg[1] == "--self-test" then
     self_test()
 elseif #arg == 4 and arg[1] == "--generate" then
     generate(arg[2], arg[3], arg[4])
+elseif #arg == 3 and arg[1] == "--annotations" then
+    annotations(arg[2], arg[3])
 elseif #arg == 3 and arg[2] == "--ledger" then
     audit(inventory(arg[1]), arg[3])
 elseif #arg >= 2 then
@@ -387,5 +490,5 @@ elseif #arg >= 2 then
     print(json.encode(report, { indent = 2 }))
     if #report.needs_fixture_review > 0 then os.exit(2) end
 else
-    error("usage: test_migration.lua --self-test | --generate CHECKOUT LISTING NEW_DIRECTORY | inventory.csv {--ledger cases.jsonl | LANE...}", 0)
+    error("usage: test_migration.lua --self-test | --generate CHECKOUT LISTING NEW_DIRECTORY | --annotations CASES.jsonl PORTS.jsonl | inventory.csv {--ledger cases.jsonl | LANE...}", 0)
 end
