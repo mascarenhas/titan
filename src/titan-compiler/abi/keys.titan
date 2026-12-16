@@ -110,8 +110,12 @@ local function Keys:c_shape(ty: c.CType): string
     end
   when pointer(pointee) then return "p" .. strings.pack("<I4", self:c_id(pointee))
   when array(element, count) then return "a" .. strings.pack("<I4i8", self:c_id(element), count or -1)
-  when tag(origin, kind) then
-    return "t" .. strings.pack("<BBs4s4s4s4", tag_id(kind), namespace_id(origin.namespace),
+  when tag(origin, kind, _, builtin) then
+    local key = "t"
+    if builtin then
+      case builtin when scope_storage() then key = "S" when scope_token() then key = "T" end
+    end
+    return key .. strings.pack("<BBs4s4s4s4", tag_id(kind), namespace_id(origin.namespace),
                                origin.root, origin.relative_path, origin.scope, origin.name)
   when function_type(proto) then
     const out = strings.writer()
@@ -289,10 +293,22 @@ function closed_count_key(total: integer): string
   return "TAK\1C" .. strings.pack("<I4I4", 0, total)
 end
 
+-- Public declarations also bind the formal labels used by named calls.
+-- A raw address remains a structural C function pointer (abi.raw_key).
+local function raw_declaration(entry: types.RawEntry): string
+  const out = strings.writer()
+  defer out:close()
+  const proto = entry.prototype
+  out:write(strings.pack("<s4I4", raw_key(proto), #proto.names))
+  for i = 1, #proto.names do out:write(strings.pack("<s4", proto.names[i])) end
+  return "TAK\1D" .. out:drain()
+end
+
 --- The runtime row separately checks exposed name, member kind, and flags.
 function export_key(item: types.Export): string
   case item
   when func(symbol) then return declaration_key(symbol)
+  when raw(symbol) then return raw_declaration(symbol)
   when variable(_, ty) then return type_key("V", ty)
   when record_type(_, fields, _, _, scheme) then return record_key(fields, scheme)
   when union_type(owner, variants, _, scheme) then return union_key(owner, variants, scheme)
@@ -304,6 +320,7 @@ end
 function requirement_key(item: types.Requirement): string
   case item
   when callable(symbol) then return declaration_key(symbol)
+  when raw(symbol) then return raw_declaration(symbol)
   when variable(_, _, ty) then return type_key("V", ty)
   when record_shape(_, fields, _, scheme) then return record_key(fields, scheme)
   when union_shape(owner, variants, _, scheme) then return union_key(owner, variants, scheme)

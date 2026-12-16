@@ -3,6 +3,7 @@
 local record Reader
   const data: string
   const roots: const {string}
+  const abi_key: string
   cursor: integer
 end
 
@@ -66,7 +67,11 @@ local function Reader:origin(): cmodel.Origin
   const index = self:word()
   if index > #self.roots then raise Failure("ClangProtocol", "invalid C origin root") end
   const root = index == 0 and "environment" or self.roots[index]
-  return cmodel.Origin(root, self:text(), self:namespace(), self:text(), self:text())
+  const path, namespace, scope, name = self:text(), self:namespace(), self:text(), self:text()
+  if path == "titan/scope.h" and strings.sub(root, 33, 37) == "pack:" then
+    return cmodel.Origin(self.abi_key .. strings.sub(root, 33), path, namespace, scope, name)
+  end
+  return cmodel.Origin(root, path, namespace, scope, name)
 end
 
 local function Reader:convention(): cmodel.CallConv
@@ -128,7 +133,18 @@ local function Reader:ctype(depth: integer): cmodel.CType
     if self:flag() then count = self:wide() end
     return cmodel.CType.array(self:ctype(depth + 1), count)
   end
-  if kind == 7 then return cmodel.CType.tag(self:origin(), self:tag(), self:flag()) end
+  if kind == 7 then
+    const origin, tag, complete = self:origin(), self:tag(), self:flag()
+    local builtin: cmodel.Builtin?
+    if complete and origin.relative_path == "titan/scope.h" and origin.scope == "file" and
+       strings.sub(origin.root, 33, 37) == "pack:" then
+      case tag when c_struct() then
+        if origin.name == "titan_scope" then builtin = cmodel.Builtin.scope_storage()
+        elseif origin.name == "titan_scope_token" then builtin = cmodel.Builtin.scope_token() end
+      end
+    end
+    return cmodel.CType.tag(origin, tag, complete, builtin)
+  end
   if kind == 8 then return cmodel.CType.typedef(self:origin(), self:ctype(depth + 1)) end
   if kind == 9 then return cmodel.CType.function_type(self:prototype(depth)) end
   if kind == 10 then return cmodel.CType.plain_char(self:flag()) end
@@ -180,7 +196,7 @@ local function Reader:answer(questions: const {cmodel.Query}): cmodel.Answer
 end
 
 local function decode(job: Job, reply: string, questions: const {cmodel.Query}): diagnostic.Result<|cmodel.Answer|>
-  const reader = Reader(reply, job.roots, 1)
+  const reader = Reader(reply, job.roots, job.abi_key, 1)
   if #reply > limit + 4 or reader:word() ~= #reply - 4 or reader:bytes(40) ~= job.identity then
     raise Failure("ClangProtocol", "mismatched C query reply")
   end

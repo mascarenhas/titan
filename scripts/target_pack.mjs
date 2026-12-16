@@ -124,6 +124,7 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
       });
     }
     inventory(join(root, sysroot), headers, sysroot);
+    includes.push('sysroot/include/wasm32-wasip1');
     flags.push(`--sysroot=${join(root, sysroot)}`, '-mexception-handling', '-gdwarf-4', '-gline-tables-only');
   } else {
     defines.push('_GNU_SOURCE', 'LUA_USE_LINUX');

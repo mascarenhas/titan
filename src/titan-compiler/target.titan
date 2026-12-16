@@ -171,6 +171,8 @@ record Toolchain
   const ranlib: string
   const resource_dir: string
   const identity: string
+  -- Host-selected libc search, never consulted by a sysroot or Wasm job.
+  const system_includes: (const {string})?
 end
 
 record Asset

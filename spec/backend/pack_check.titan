@@ -38,6 +38,9 @@ local function check(pack: target.TargetPack, label: string)
     if pointer ~= 4 or spec.triple ~= "wasm32-unknown-wasip1" or pack.sysroot ~= "/moved/sysroot" then
       raise "wrong Wasm destination"
     end
+    if pack.includes[#pack.includes] ~= "/moved/sysroot/include/wasm32-wasip1" then
+      raise "missing relocated target C include directory"
+    end
   elseif pointer ~= 8 or spec.triple ~= "x86_64-unknown-linux-gnu" or pack.sysroot ~= "" then
     raise "wrong native destination"
   end

@@ -25,6 +25,7 @@ local record Job
   const frame: string
   const identity: string
   const roots: const {string}
+  const abi_key: string
 end
 
 function open(pack: targets.TargetPack, tools: targets.Toolchain): cmodel.Queries

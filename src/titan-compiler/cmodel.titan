@@ -36,13 +36,37 @@ record InvalidUnit
   const message: string
 end
 
-local function include_roots(paths: const {string}, role: string, flag: string,
-                             args: {string}, roots: {string}, roles: {string})
-  for i = 1, #paths do
-    args[#args + 1] = flag
-    args[#args + 1] = paths[i]
-    roots[#roots + 1] = paths[i]
-    roles[#roles + 1] = role .. ":" .. i
+local function include_root(directory: string, role: string, flag: string,
+                            args: {string}, roots: {string}, roles: {string})
+  args[#args + 1] = flag
+  args[#args + 1] = directory
+  roots[#roots + 1] = directory
+  roles[#roles + 1] = role
+end
+
+local function search(pack: targets.TargetPack, tools: targets.Toolchain, args: {string},
+                      roots: {string}, roles: {string})
+  -- The resource directory's C headers use #include_next to reach the
+  -- matching libc. -nostdinc prevents any implicit host search.
+  local first_system = #pack.includes + 1
+  for i = 1, #pack.includes do
+    const dir = pack.includes[i]
+    if pack.sysroot ~= "" and strings.sub(dir, 1, #pack.sysroot) == pack.sysroot then
+      const sep = strings.sub(dir, #pack.sysroot + 1, #pack.sysroot + 1)
+      if sep == "/" or sep == "\\" then first_system = i; break end
+    end
+    include_root(dir, "pack:" .. i, "-isystem", args, roots, roles)
+  end
+  if tools.resource_dir ~= "" then
+    include_root(path.join(tools.resource_dir, "include"), "resource:1", "-isystem", args, roots, roles)
+  end
+  for i = first_system, #pack.includes do
+    include_root(pack.includes[i], "pack:" .. i, "-isystem", args, roots, roles)
+  end
+  if pack.sysroot ~= "" or not tools.system_includes then return end
+  case pack.spec.source_label when browser() then return end
+  for i = 1, #tools.system_includes do
+    include_root(tools.system_includes[i], "system:" .. i, "-isystem", args, roots, roles)
   end
 end
 
@@ -75,8 +99,10 @@ function Environment:unit(pack: targets.TargetPack, tools: targets.Toolchain): U
   defines(args, pack.defines)
   defines(args, self.defines)
   const roots: {string}, roles: {string} = {}, {}
-  include_roots(self.include_roots, "include", "-I", args, roots, roles)
-  include_roots(pack.includes, "pack", "-isystem", args, roots, roles)
+  for i = 1, #self.include_roots do
+    include_root(self.include_roots[i], "include:" .. i, "-I", args, roots, roles)
+  end
+  search(pack, tools, args, roots, roles)
   const out = strings.writer()
   defer out:close()
   for i = 1, #self.headers do
@@ -138,6 +164,13 @@ union CallConv
   sysv64()
 end
 
+--- These two compiler-known objects are identified by the owning target
+-- pack's canonical scope header, never by spelling alone.
+union Builtin
+  scope_storage()
+  scope_token()
+end
+
 union CType
   void_type()
   c_bool()
@@ -146,7 +179,7 @@ union CType
   pointer(pointee: CType)
   qualified(base: CType, is_const: boolean, is_volatile: boolean)
   array(element: CType, count: integer?)
-  tag(origin: Origin, kind: TagKind, complete: boolean)
+  tag(origin: Origin, kind: TagKind, complete: boolean, builtin: Builtin?)
   typedef(origin: Origin, base: CType)
   function_type(Prototype)
   plain_char(signed: boolean)
@@ -332,6 +365,15 @@ function normalized(ty: CType): (CType, boolean, boolean)
   end
 end
 
+local function same_builtin(a: Builtin?, b: Builtin?): boolean
+  if not a or not b then return a == b end
+  case a
+  when scope_storage() then case b when scope_storage() then return true end
+  when scope_token() then case b when scope_token() then return true end
+  end
+  return false
+end
+
 local function same_type(left: CType, other: CType, memo: Compared?): boolean
   if left == other then return true end
   const a, ac, av = normalized(left)
@@ -349,8 +391,11 @@ local function same_type(left: CType, other: CType, memo: Compared?): boolean
     case b when pointer(p) then return same_type(pointee, p, memo) end
   when array(element, count) then
     case b when array(e, n) then return count == n and same_type(element, e, memo) end
-  when tag(origin, kind) then
-    case b when tag(o, k) then return same_tag(kind, k) and same_origin(origin, o) end
+  when tag(origin, kind, _, builtin) then
+    case b
+    when tag(o, k, _, marker) then
+      return same_tag(kind, k) and same_origin(origin, o) and same_builtin(builtin, marker)
+    end
   when function_type(proto) then
     case b when function_type(p) then return same_prototype(proto, p, memo) end
   end

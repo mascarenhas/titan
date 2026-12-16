@@ -1,6 +1,7 @@
 local test = import "test"
 local abi = import "titan-compiler.abi"
 local c = import "titan-compiler.cmodel"
+local types = import "titan-compiler.types"
 
 local function signature(name: string, input: c.CType, result: c.CType, call: c.CallConv): c.Prototype
   return c.Prototype({input}, {name}, result, false, call, {})
@@ -29,4 +30,9 @@ function test_private_address_fingerprint(_: test.Context)
   test.assert(abi.raw_key(entry) == abi.raw_key(renamed))
   test.assert(abi.raw_key(entry) ~= abi.raw_key(changed))
   test.assert(abi.raw_key(entry) ~= abi.raw_key(calling))
+  const exported = types.Export.raw(types.RawEntry("api", "send", entry))
+  const selected = types.Requirement.raw(types.RawEntry("api", "send", entry))
+  const renamed_call = types.Requirement.raw(types.RawEntry("api", "send", renamed))
+  test.assert(abi.export_key(exported) == abi.requirement_key(selected))
+  test.assert(abi.export_key(exported) ~= abi.requirement_key(renamed_call))
 end

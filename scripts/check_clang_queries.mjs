@@ -15,10 +15,10 @@ function dataLayout(driver, triple) {
 
 function checkResults(text) {
   process.stdout.write(text);
-  assert.match(text, /\[  PASSED  \] 8 tests\./);
+  assert.match(text, /\[  PASSED  \] 9 tests\./);
   for (const name of ['linux_c_environment', 'wasm_c_environment', 'query_lifetime',
                        'rejection_and_recovery', 'header_only_query', 'quoted_header_owner', 'foreign_type_lookup',
-                       'character_identity']) {
+                       'character_identity', 'target_header_authority']) {
     assert(text.includes(`[       OK ] compiler_tests.clang_test.test_${name} `), name);
   }
 }
@@ -27,6 +27,8 @@ export async function checkQueries(root, worker, driver, version) {
   const env = {
     TITAN_QUERY_DRIVER: driver, TITAN_QUERY_WORKER: worker, TITAN_QUERY_VERSION: version,
     TITAN_QUERY_ROOT: realpathSync('spec/backend/queries'),
+    TITAN_QUERY_RUNTIME: realpathSync('titan-runtime'),
+    TITAN_QUERY_WASI: realpathSync(join(process.env.WASI_SDK_PATH, 'share/wasi-sysroot')),
     TITAN_QUERY_CHOICE_SHA256: createHash('sha256').update(readFileSync('spec/backend/queries/second/choice.h')).digest('hex'),
     TITAN_QUERY_RESOURCES: execFileSync(driver, ['-print-resource-dir'], { encoding: 'utf8' }).trim(),
     TITAN_QUERY_LINUX_LAYOUT: dataLayout(driver, 'x86_64-unknown-linux-gnu'),

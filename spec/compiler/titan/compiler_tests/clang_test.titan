@@ -67,6 +67,66 @@ local function get(result: diagnostic.Result<|c.Answer|>): c.Answer
   end
 end
 
+local function scope_header(browser: boolean)
+  const p = pack(browser)
+  const runtime = config("RUNTIME")
+  const sysroot = browser and config("WASI") or ""
+  const includes: {string} = {runtime}
+  if browser then includes[2] = sysroot .. "/include/wasm32-wasip1" end
+  const selected = target.TargetPack(p.spec, p.root, sysroot, includes as const {string}, {}, {}, {}, {}, {}, p.build_key)
+  const system: const {string} = {"/usr/include"}
+  const tools = target.Toolchain(config("DRIVER"), config("WORKER"), "", "", "", config("RESOURCES"),
+                                config("VERSION"), system)
+  const service = clang.open(selected, tools)
+  defer service:close()
+  const headers: const {c.Header} = {
+    c.Header("", "titan/scope.h", false), c.Header("", "math.h", false),
+    c.Header("", "stdarg.h", false), c.Header("", "stddef.h", false),
+  }
+  const where = query("size_t", c.Namespace.ordinary()).span
+  const questions: const {c.Query} = {c.Query.type_name("titan_scope", where),
+    c.Query.type_name("titan_scope_token", where), c.Query.type_name("size_t", where),
+    c.Query("sin", c.Namespace.ordinary(), where)}
+  local previous: c.CType?
+  for i = 1, 2 do
+    const env = c.Environment("unit", headers, {}, {}, strings.rep(i == 1 and "A" or "B", 32))
+    const unit = env:unit(selected, tools)
+    const role = strings.sub(unit.roles[2], 33)
+    test.assert(role == "resource:1" and #unit.roles == 3)
+    test.assert(strings.sub(unit.roles[3], 33) == (browser and "pack:2" or "system:1"))
+    const response = get(service:resolve(p.spec, env, questions, Cancel()))
+    const decls = response.declarations
+    const storage, token = c.normalized(decls[1].ty), (c.normalized(decls[2].ty))
+    case storage when tag(origin, _, complete, builtin) then
+      test.assert(complete and origin.root == p.spec.abi_key .. "pack:1" and origin.relative_path == "titan/scope.h")
+      if builtin then case builtin when scope_storage() then else raise "wrong scope authority" end
+      else raise "unbranded scope storage" end
+    else raise "expected scope tag" end
+    case token when tag(origin, _, _, builtin) then
+      test.assert(origin.root == p.spec.abi_key .. "pack:1")
+      if builtin then case builtin when scope_token() then else raise "wrong token authority" end
+      else raise "unbranded scope token" end
+    else raise "expected token tag" end
+    if previous then test.assert(previous:same(token)) end
+    previous = token
+    case c.normalized(decls[3].ty)
+    when integer(_, width, sign) then test.assert(not sign and width == p.spec.pointer_bits)
+    else raise "wrong size_t" end
+    case decls[4].ty when function_type(sig) then test.assert(#sig.inputs == 1) else raise "missing sin" end
+  end
+  const forged = c.Environment("fake", {c.Header("", "titan/scope.h", false)}, {},
+                              {config("ROOT") .. "/shadow"}, strings.rep("F", 32))
+  const facts = get(service:resolve(p.spec, forged, {questions[2]}, Cancel()))
+  const tag = c.normalized(facts.declarations[1].ty)
+  case tag when tag(_, _, _, builtin) then test.assert(not builtin and not tag:same(previous))
+  else raise "expected impostor struct" end
+end
+
+function test_target_header_authority(_: test.Context)
+  scope_header(false)
+  scope_header(true)
+end
+
 local function check_count(t: c.CType, bits: integer)
   case t
   when typedef(origin, base) then
