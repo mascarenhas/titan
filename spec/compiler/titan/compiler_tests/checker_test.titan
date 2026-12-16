@@ -1577,6 +1577,30 @@ function test_array_writer_requirements(_: test.Context)
   end
 end
 
+function test_spread_constructor_authority(_: test.Context)
+  const owner = checker.Imported.public(library([[record Holder item: function(): integer end
+record Scalar number: integer end
+record Outer item: Scalar end]]):declared_interface())
+  const callback = "function(): integer return seed end"
+  const delivered = {"u.Holder(...{" .. callback .. "})", "u.Holder(...{[1] = " .. callback .. "})",
+                     "u.Holder((...{" .. callback .. "}))", "u.Holder {item = (...{" .. callback .. "})}"}
+  const dropped = {"u.Scalar(1, " .. callback .. ")", "u.Scalar(1, ...{" .. callback .. "})",
+                   "u.Scalar(...{1 as value, (" .. callback .. ") as value})", "u.Scalar(#{" .. callback .. "})",
+                   "u.Outer(u.Scalar(1, ...{" .. callback .. "}))"}
+  for i = 1, #delivered + #dropped do
+    const init = delivered[i] or dropped[i - #delivered]
+    const input = assemble(file("probe", "local u=import 'utils'\nlocal seed: integer?\nlocal held = " .. init, 1))
+    const module = checked(inspect(input, {owner}))
+    local literal = false
+    for j = 1, #module.requirements do
+      case module.requirements[j]
+      when record_shape(id, _, authority) then literal = literal or (id.module == "utils" and authority)
+      end
+    end
+    test.assert(literal == (i <= #delivered), init)
+  end
+end
+
 function test_constrained_projection_requirements(_: test.Context)
   const owner = library([[interface Show function render():string end
 record Printer text:string end

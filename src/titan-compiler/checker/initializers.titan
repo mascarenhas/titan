@@ -87,6 +87,15 @@ local function Initializer:call(plan: CallPlan, exposed: boolean): string?
   return stored
 end
 
+-- A value delivered at `ty` carries a delayed closure onward unless it is
+-- primitive.
+local function Initializer:deliver(reason: string?, exposed: boolean, ty: types.Type): string?
+  if self.state:own_methods(ty) then reason = dependency end
+  if reason and exposed then self:reject(reason) end
+  if primitive(ty) then return nil end
+  return reason
+end
+
 local function Initializer:pair(a: Expression, b: Expression, exposed: boolean): string?
   const first?, second? = self:visit(a, exposed), self:visit(b, exposed)
   return first or second
@@ -120,14 +129,21 @@ local function Initializer:visit(expr: Expression, exposed: boolean): string?
   when convert(input) then reason = self:visit(input, exposed)
   when instantiate(input) then reason = self:visit(input, exposed)
   when type_test(input) then self:visit(input, exposed)
-  when expand(input) then reason = self:visit(input, exposed)
-  when spread(origin, _, first, last) then
+  when expand(input, slots, tail) then
+    -- An expansion delivers each slot and its open tail, not its first type.
+    const cause? = self:visit(input, exposed)
+    for i = 1, #slots do reason = reason or self:deliver(cause, exposed, slots[i].target_type) end
+    if tail then reason = reason or self:deliver(cause, exposed, tail.element.target_type) end
+    return reason
+  when spread(origin, element, first, last) then
     case origin
     when array(base) then reason = self:visit(base, exposed)
     when map(base) then reason = self:visit(base, exposed or not fixed_origin(base))
     end
     if first then self:visit(first, exposed) end
     if last then self:visit(last, exposed) end
+    -- A spread's own type is synthetic; its elements are what it delivers.
+    return self:deliver(reason, exposed, element)
   when array(items) then reason = self:list(items, exposed)
   when map(entries) then
     for i = 1, #entries do
@@ -163,8 +179,5 @@ local function Initializer:visit(expr: Expression, exposed: boolean): string?
   when nil_after(input) then self:visit(input, exposed)
   when number_text(input) then self:visit(input, exposed)
   end
-  if self.state:own_methods(expr.ty) then reason = dependency end
-  if reason and exposed then self:reject(reason) end
-  if primitive(expr.ty) then return nil end
-  return reason
+  return self:deliver(reason, exposed, expr.ty)
 end
