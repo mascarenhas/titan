@@ -37,6 +37,50 @@ function test_live_collectable_requires_continuous_root(_: test.Context)
   test.assert(returned(fn.blocks[2])[1] == fn.entry:body().instructions[1].outputs[1])
 end
 
+local function aliases_at_poll(disagree: boolean): diagnostic.Result<|verifier.VerifiedModule|>
+  const span = location()
+  const entry, join, done, failure = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const params, flag = hidden(span), tir.Def(bool, abi.Rep.i32(), span)
+  params[4] = flag
+  const home = tir.Home(string_type, tir.HomeKind.root_slot(), span)
+  const text, other = tir.Def(string_type, abi.Rep.collectable(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+  const a, b = tir.Def(string_type, abi.Rep.collectable(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+  const yes, no = tir.Edge(join, {text, text}), tir.Edge(join, {text, disagree and other or text})
+  entry:seal(tir.Body(params as const {tir.Def}, {
+    tir.Inst({text}, tir.Op.constant(types.Constant.string("live")), span),
+    tir.Inst({other}, tir.Op.constant(types.Constant.string("unrooted")), span),
+    tir.Inst({}, tir.Op.root_publish(home, text), span),
+  }, tir.Term.branch(flag, yes, no)))
+  join:seal(tir.Body({a, b}, {}, poll(span, done, failure)))
+  done:seal(tir.Body({}, {tir.Inst({}, tir.Op.keep_alive(a), span), tir.Inst({}, tir.Op.keep_alive(b), span)},
+                     tir.Term.ret({text})))
+  return physical(scalar_symbol({bool}, {string_type}), {entry, join, done, failure}, {home})
+end
+
+function test_root_witnesses_survive_parallel_arguments(_: test.Context)
+  rejected(aliases_at_poll(true), "MissingRoot")
+  const fn = ok(aliases_at_poll(false)).ir.functions[1]
+  test.assert(returned(fn.blocks[3])[1] == fn.entry:body().instructions[1].outputs[1])
+end
+
+function test_loop_parameter_loses_previous_root(_: test.Context)
+  const span = location()
+  const entry, header, body, failure = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const home = tir.Home(string_type, tir.HomeKind.root_slot(), span)
+  const start, current = tir.Def(string_type, abi.Rep.collectable(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+  const next = tir.Def(string_type, abi.Rep.collectable(), span)
+  entry:seal(tir.Body(hidden(span) as const {tir.Def}, {
+    tir.Inst({start}, tir.Op.constant(types.Constant.string("first")), span),
+    tir.Inst({}, tir.Op.root_publish(home, start), span),
+  }, tir.Term.jump(tir.Edge(header, {start}))))
+  header:seal(tir.Body({current}, {}, poll(span, body, failure)))
+  body:seal(tir.Body({}, {
+    tir.Inst({}, tir.Op.keep_alive(current), span),
+    tir.Inst({next}, tir.Op.constant(types.Constant.string("next")), span),
+  }, tir.Term.jump(tir.Edge(header, {next}))))
+  rejected(physical(scalar_symbol({}, {}), {entry, header, body, failure}, {home}), "MissingRoot")
+end
+
 local function stack_graph(rebase: boolean): diagnostic.Result<|verifier.VerifiedModule|>
   const span = location()
   const entry, after, failure = tir.Block(span), tir.Block(span), tir.Block(span)
@@ -99,23 +143,23 @@ function test_helper_effects_and_returning_unwind(_: test.Context)
   test.assert(close.suspends and not close.raises and close.moves_stack)
 end
 
-local function field_store(barrier: tir.Barrier?, slot: integer?): diagnostic.Result<|verifier.VerifiedModule|>
+local function field_store(barrier: tir.Barrier?, slot: integer?, stored: types.Type?): diagnostic.Result<|verifier.VerifiedModule|>
   const span = location()
   const id = types.Owner("app", "Box", types.OwnerKind.record_type())
   const ty = types.Type.nominal(id, {})
-  const field = types.Field("text", string_type, false, 2)
+  const field = types.Field("item", stored or string_type, false, 2)
   const params = hidden(span)
   const object = tir.Def(ty, abi.Rep.collectable(), span)
-  const text = tir.Def(string_type, abi.Rep.collectable(), span)
-  params[4], params[5] = object, text
-  const code = {tir.Inst({}, tir.Op.field_write(object, field, text), span)}
-  if barrier then code[2] = tir.Inst({}, tir.Op.barrier(object, text, barrier), span) end
+  const input = tir.Def(field.ty, abi.parameter(field.ty), span)
+  params[4], params[5] = object, input
+  const code = {tir.Inst({}, tir.Op.field_write(object, field, input), span)}
+  if barrier then code[2] = tir.Inst({}, tir.Op.barrier(object, input, barrier), span) end
   const entry = tir.Block(span)
   entry:seal(tir.Body(params as const {tir.Def}, code as const {tir.Inst}, tir.Term.ret({})))
-  const symbol = scalar_symbol({ty, string_type}, {})
+  const symbol = scalar_symbol({ty, field.ty}, {})
   const spec = destination()
   const fn = tir.Func(symbol, tir.Role.body(), abi.signature(symbol, spec), entry, {entry}, {}, {})
-  const layout = types.Layout(id, 1, 0, 1, {types.Storage.traced(slot or 0)})
+  const layout = slot and types.Layout(id, 1, 0, 1, {types.Storage.traced(slot)}) or abi.layout(id, {field}, spec)
   const view = types.InterfaceSnapshot("app", spec.abi_key, {
     types.Export.record_type(id, {field}, false, nil), types.Export.func(symbol),
   }, {}, {layout}, {}, {})
@@ -128,6 +172,14 @@ function test_userdata_store_requires_back_barrier(_: test.Context)
   rejected(field_store(tir.Barrier.backward(), 1), "InvalidLayout")
   const proof = ok(field_store(tir.Barrier.backward()))
   test.assert(proof.ir.declared.layouts[1].uv_count == 1)
+end
+
+function test_boxed_scalar_option_stores_in_native_payload(_: test.Context)
+  const proof = ok(field_store(nil, nil, int:optional()))
+  const layout = proof.ir.declared.layouts[1]
+  test.assert(layout.uv_count == 0 and layout.size == 16)
+  rejected(field_store(nil, nil, string_type:optional()), "MissingBarrier")
+  rejected(field_store(nil, 0, int:optional()), "InvalidLayout")
 end
 
 local function pin_case(overwrite: boolean, release: boolean): diagnostic.Result<|verifier.VerifiedModule|>

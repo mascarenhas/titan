@@ -92,10 +92,9 @@ local function Graph:check_sequence(node: Node, inst: tir.Inst, index: integer)
       end
       raise problem(inst.span, "MissingBarrier", "traced userdata store requires its backward barrier")
     when native() then
-      case input.rep
-      when collectable() then raise problem(inst.span, "UntracedField", "collectable stored in native payload")
-      when boxed() then raise problem(inst.span, "UntracedField", "boxed value stored in native payload")
-      end
+      -- The operation already matched the erased field type. An ordinary
+      -- scalar option travels boxed but stores only its flag and payload.
+      if abi.traced(input.ty) then raise problem(inst.span, "UntracedField", "traced value stored in native payload") end
     end
   end
 end

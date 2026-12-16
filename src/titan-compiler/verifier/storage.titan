@@ -1,15 +1,15 @@
 -- A native register is not a Lua root. Compute live-in values backwards over
 -- every exit; compute definite slot contents forwards over the same graph.
-local type Live = {tir.Def: boolean}
+local type DefSet = {tir.Def: boolean}
 local record Slots
   const initialized: {tir.Home: boolean}
-  const contents: {tir.Home: tir.Def}
+  const contents: {tir.Home: DefSet}
   const pins: {tir.Home: boolean}
   const cells: {tir.Home: boolean}
 end
 
 local record State
-  const live_in: Live
+  const live_in: DefSet
   out: Slots?
 end
 
@@ -52,12 +52,25 @@ local function Graph:liveness(states: {Node: State})
   end
 end
 
--- Translate a published value across a parallel block-argument transfer.
-local function incoming_value(arc: Arc, def: tir.Def): tir.Def
-  for i = 1, #arc.edge.arguments do
-    if arc.edge.arguments[i] == def then return arc.dest.body.parameters[i] end
+-- Parallel transfer adds every parameter bound to the published value.
+-- Keep dominating names too, but never inherit a previous iteration's
+-- parameters: definitions local to the destination are not live-in.
+local function incoming_values(arc: Arc, live: DefSet, previous: DefSet, common: DefSet?): DefSet?
+  local names: DefSet?
+  for def in iteration.pairs(previous) do
+    if live[def] and (not common or common[def]) then
+      if not names then names = {} end
+      names[def] = true
+    end
   end
-  return def
+  for i = 1, #arc.edge.arguments do
+    const param = arc.dest.body.parameters[i]
+    if previous[arc.edge.arguments[i]] and (not common or common[param]) then
+      if not names then names = {} end
+      names[param] = true
+    end
+  end
+  return names
 end
 
 -- Dispatch is a refinement of the pending action, not an arbitrary branch.
@@ -72,7 +85,7 @@ local function saved_homes(action: tir.Action, visit: function(tir.Home))
 end
 
 local function before(node: Node, states: {Node: State}, fn: tir.Func): Slots
-  const slots = Slots({}, {}, {}, {})
+  const slots, live = Slots({}, {}, {}, {}), states[node].live_in
   if node.block == fn.entry then
     for i = 1, #fn.homes do
       case fn.homes[i].kind when external() then slots.initialized[fn.homes[i]] = true end
@@ -87,7 +100,9 @@ local function before(node: Node, states: {Node: State}, fn: tir.Func): Slots
         for home in iteration.pairs(previous.initialized) do slots.initialized[home] = true end
         for home in iteration.pairs(previous.pins) do slots.pins[home] = true end
         for home in iteration.pairs(previous.cells) do slots.cells[home] = true end
-        for home, def in iteration.pairs(previous.contents) do slots.contents[home] = incoming_value(arc, def) end
+        for home, names in iteration.pairs(previous.contents) do
+          slots.contents[home] = incoming_values(arc, live, names)
+        end
         first = false
       else
         -- A home written on both paths is initialized even if the values
@@ -98,9 +113,9 @@ local function before(node: Node, states: {Node: State}, fn: tir.Func): Slots
         for home in iteration.pairs(slots.cells) do
           if not previous.cells[home] then slots.cells[home] = nil end
         end
-        for home, def in iteration.pairs(slots.contents) do
+        for home, common in iteration.pairs(slots.contents) do
           const incoming? = previous.contents[home]
-          if not incoming or incoming_value(arc, incoming) ~= def then slots.contents[home] = nil end
+          slots.contents[home] = incoming and incoming_values(arc, live, incoming, common)
         end
       end
     end
@@ -130,7 +145,11 @@ end
 
 local function Slots:replace(home: tir.Home, input: tir.Def?)
   if self.pins[home] then raise problem(home.span, "PinnedHome", "lifetime pin overwritten before release") end
-  self.contents[home] = input
+  case home.kind
+  when root_slot() then
+    if input and input.rep then self.contents[home] = {[input] = true}
+    else self.contents[home] = nil end
+  end
   if input then self.initialized[home] = true else self.initialized[home] = nil end
 end
 
@@ -150,16 +169,19 @@ local function update(slots: Slots, op: tir.Op)
   end
 end
 
-local function same_homes(a: {tir.Home: boolean}, b: {tir.Home: boolean}): boolean
-  for home in iteration.pairs(a) do if not b[home] then return false end end
-  for home in iteration.pairs(b) do if not a[home] then return false end end
+local function same_set<|K|>(a: {K: boolean}, b: {K: boolean}): boolean
+  for key in iteration.pairs(a) do if not b[key] then return false end end
+  for key in iteration.pairs(b) do if not a[key] then return false end end
   return true
 end
 
 local function changed_slots(old: Slots?, slots: Slots): boolean
-  if not old or not same_homes(old.initialized, slots.initialized) or not same_homes(old.pins, slots.pins) or
-     not same_homes(old.cells, slots.cells) then return true end
-  for home, def in iteration.pairs(slots.contents) do if old.contents[home] ~= def then return true end end
+  if not old or not same_set(old.initialized, slots.initialized) or not same_set(old.pins, slots.pins) or
+     not same_set(old.cells, slots.cells) then return true end
+  for home, names in iteration.pairs(slots.contents) do
+    const prior? = old.contents[home]
+    if not prior or not same_set(prior, names) then return true end
+  end
   for home in iteration.pairs(old.contents) do if not slots.contents[home] then return true end end
   return false
 end
@@ -188,16 +210,14 @@ local function Graph:rooted(slots: Slots, def: tir.Def): boolean
     when null_closure() then return true -- no collectable object
     end
   end
-  for home, item in iteration.pairs(slots.contents) do
-    if item == def then case home.kind when root_slot() then return true end end
-  end
+  for _, names in iteration.pairs(slots.contents) do if names[def] then return true end end
   return false
 end
 
 local function Graph:check_storage(node: Node, states: {Node: State})
   const slots, code = before(node, states, self.fn), node.body.instructions
   for i = 2, #node.incoming do
-    if not same_homes(slots.pins, states[node.incoming[i].origin].out.pins) then
+    if not same_set(slots.pins, states[node.incoming[i].origin].out.pins) then
       raise problem(node.block.span, "PinScope", "predecessors disagree on the live lifetime pins")
     end
   end
