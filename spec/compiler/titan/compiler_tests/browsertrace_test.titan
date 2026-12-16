@@ -587,7 +587,7 @@ function test_premapped_schema_and_vlq_errors(_: test.Context)
   end
   rejected(trace.build_trace(base, '{"version":3,"names":[],"sources":[]}', key(), Running(1000)), "source map")
   const extended = strings.sub(small_map, 1, -2) .. ',"x_titan_image":"fake"}'
-  rejected(trace.build_trace(base, extended, key(), Running(1000)), "source map")
+  rejected(trace.build_trace(base, extended, key(), Running(1000)), "source map already contains x_titan_image")
 end
 
 -- =========================================================================
@@ -596,17 +596,35 @@ end
 
 -- Covers L53, L65, L87, L95, L210, L213.
 function test_final_map_imports_exports_padded_lebs_and_json_escapes(_: test.Context)
-  const std = '{"version":3,"sources":["selected.browser.titan"],"names":["run"],"mappings":"AAAAA,E"}\n'
+  const std = '{"version":3,"sources":["selected.browser.titan"],"names":["run"],"mappings":"AAAAA,E","x_other":{"keep":[null,true,false,1.25e+2]}}\n'
   const wasm = two_fn_image(names_section("\2\0" .. text("module_ℳ_run_titan") .. "\1" .. text('quoted"name')))
   const out = ok(trace.build_trace(wasm, std, key(), Running(1000)))
+  test.assert(strings.sub(out.map, 1, #std - 2) == strings.sub(std, 1, -3),
+              "standard map bytes and x_other extension were not preserved verbatim")
   const base_off = #header + #types + 5 + 4
   test.assert(strings.find(out.map, '"x_titan_image":"' .. hex_key() .. '"') ~= nil)
   test.assert(strings.find(out.map, '"x_titan_function_imports":0') ~= nil)
   test.assert(strings.find(out.map, '"x_titan_function_ranges":[[' .. base_off .. ',' .. (base_off + 2) ..
                                     '],[' .. (base_off + 3) .. ',' .. (base_off + 6) .. ']]') ~= nil, out.map)
   test.assert(strings.find(out.map, '"x_titan_function_names":["module_ℳ_run_titan","quoted\\"name"]') ~= nil, out.map)
-  -- Already-extended maps cannot be fed back as input authority.
-  rejected(trace.build_trace(wasm, out.map, key(), Running(1000)), "source map")
+  -- Standard optional extensions (ignoreList, x_google_ignoreList) and deep extensions up to depth 128 survive verbatim.
+  const ig_map = '{"version":3,"sources":["selected.browser.titan"],"names":["run"],"mappings":"AAAAA,E","ignoreList":[0],"x_google_ignoreList":[0],"deep33":' ..
+                 strings.rep("[", 33) .. "0" .. strings.rep("]", 33) .. ',"deep":' ..
+                 strings.rep("[", 127) .. "0" .. strings.rep("]", 127) .. ',"deepObj":' ..
+                 strings.rep('{"a":', 127) .. "0" .. strings.rep("}", 127) .. "}"
+  const ig_out = ok(trace.build_trace(wasm, ig_map, key(), Running(1000)))
+  test.assert(strings.sub(ig_out.map, 1, #ig_map - 1) == strings.sub(ig_map, 1, -2),
+              "ignoreList/deep extension bytes were not preserved verbatim")
+  -- Already-extended maps and all four reserved x_titan_* keys are refused specifically.
+  rejected(trace.build_trace(wasm, out.map, key(), Running(1000)), "source map already contains x_titan_image")
+  const reserved: const {string} = {
+    "x_titan_image", "x_titan_function_imports", "x_titan_function_ranges", "x_titan_function_names",
+  }
+  for i = 1, #reserved do
+    const dup = '{"version":3,"sources":["selected.browser.titan"],"names":["run"],"mappings":"AAAAA,E","' ..
+                reserved[i] .. '":0}'
+    rejected(trace.build_trace(wasm, dup, key(), Running(1000)), "source map already contains " .. reserved[i])
+  end
 
   -- L65: Counts only function imports across all 5 import kinds and indexes names imports-first.
   const t2 = section(1, "\2\96\0\0\96\2\127\126\1\124")
@@ -716,41 +734,41 @@ end
 function test_malformed_standard_maps_and_mappings_matrix(_: test.Context)
   const wasm = two_fn_image()
   const bad_maps: const {BadCase} = {
-    BadCase("", "invalid source map"),
+    BadCase("", "expected a JSON value"),
     BadCase("[]", "expected JSON object"),
-    BadCase(small_map .. "x", "invalid source map"),
-    BadCase('{"version":3,"version":3,"sources":[],"names":[],"mappings":""}', "duplicate"),
-    BadCase('{version:3}', "invalid source map"),
-    BadCase('{"version" 3}', "invalid source map"),
-    BadCase('{"version":3 "sources":[]}', "invalid source map"),
-    BadCase('{"version":3,}', "invalid source map"),
-    BadCase('{"version":"unterminated}', "invalid source map"),
-    BadCase('{"version":"\\x"}', "invalid source map"),
-    BadCase('{"version":"\\u00xx"}', "invalid source map"),
-    BadCase('{"version":"\\ud800"}', "invalid source map"),
-    BadCase('{"version":"\\udfff"}', "invalid source map"),
-    BadCase('{"version":"\255"}', "invalid source map"),
-    BadCase('{"version":03}', "invalid source map"),
-    BadCase('{"version":3.}', "invalid source map"),
-    BadCase('{"version":3e+}', "invalid source map"),
-    BadCase('{"version":3e999}', "invalid source map"),
+    BadCase(small_map .. "x", "unexpected data after JSON value"),
+    BadCase('{"version":3,"version":3,"sources":[],"names":[],"mappings":""}', "duplicate JSON object member"),
+    BadCase('{version:3}', "expected a quoted object key"),
+    BadCase('{"version" 3}', "expected ':' after object key"),
+    BadCase('{"version":3 "sources":[]}', "expected ',' or '}' after object member"),
+    BadCase('{"version":3,}', "expected a quoted object key"),
+    BadCase('{"version":"unterminated}', "expected closing quote"),
+    BadCase('{"version":"\\x"}', "invalid JSON string escape"),
+    BadCase('{"version":"\\u00xx"}', "expected a hexadecimal digit in Unicode escape"),
+    BadCase('{"version":"\\ud800"}', "expected a low surrogate escape"),
+    BadCase('{"version":"\\udfff"}', "unexpected low surrogate escape"),
+    BadCase('{"version":"\255"}', "invalid UTF-8 in JSON string"),
+    BadCase('{"version":03}', "leading zero in JSON number"),
+    BadCase('{"version":3.}', "expected a digit after decimal point"),
+    BadCase('{"version":3e+}', "expected an exponent digit"),
+    BadCase('{"version":3e999}', "number is outside the finite float range"),
     BadCase('{"version":2,"sources":["a.titan"],"names":[],"mappings":""}', "invalid source-map version"),
-    BadCase('{"version":3,"sections":[],"sources":["a.titan"],"names":[],"mappings":""}', "unknown source-map field"),
-    BadCase('{"version":3,"sources":{},"names":[],"mappings":""}', "expected JSON array"),
-    BadCase('{"version":3,"sources":["a.titan"],"names":[null],"mappings":""}', "expected JSON string"),
-    BadCase('{"version":3,"sources":["a.titan"],"names":[],"mappings":null}', "expected JSON string"),
-    BadCase('{"version":3,"file":false,"sources":["a.titan"],"names":[],"mappings":""}', "expected JSON string"),
-    BadCase('{"version":3,"sources":["a.titan"],"sourcesContent":[null,null],"names":[],"mappings":""}', "sourcesContent count mismatch"),
-    BadCase('{"version":3,"sources":["a.titan"],"sourcesContent":[3],"names":[],"mappings":""}', "expected JSON string"),
-    BadCase('{"extra":' .. strings.rep("[", 40) .. "0" .. strings.rep("]", 40) .. "}", "nesting exceeds max_depth"),
+    BadCase('{"version":3,"sections":[],"sources":["a.titan"],"names":[],"mappings":""}', "indexed source maps are unsupported"),
+    BadCase('{"version":3,"sources":{},"names":[],"mappings":""}', "expected JSON array for sources"),
+    BadCase('{"version":3,"sources":["a.titan"],"names":[null],"mappings":""}', "expected JSON string in names"),
+    BadCase('{"version":3,"sources":["a.titan"],"names":[],"mappings":null}', "expected JSON string for mappings"),
+    BadCase('{"version":3,"file":false,"sources":["a.titan"],"names":[],"mappings":""}', "expected JSON string for file"),
+    BadCase('{"version":3,"sources":["a.titan"],"sourcesContent":[null,null],"names":[],"mappings":""}', "source map sourcesContent count mismatch"),
+    BadCase('{"version":3,"sources":["a.titan"],"sourcesContent":[3],"names":[],"mappings":""}', "expected JSON string or null in sourcesContent"),
+    BadCase('{"extra":' .. strings.rep("[", 128) .. "0" .. strings.rep("]", 128) .. "}", "JSON container nesting exceeds max_depth"),
   }
   test.assert(#bad_maps == 27)
   for i = 1, #bad_maps do
     rejected(trace.build_trace(wasm, bad_maps[i].input, key(), Running(1000)), bad_maps[i].expect)
   end
-  -- Also explicitly verify deep JSON nesting limit (> default 128 depth) is rejected.
-  rejected(trace.build_trace(wasm, '{"sources":' .. strings.rep("[", 140) .. "0" .. strings.rep("]", 140) .. "}",
-                             key(), Running(1000)), "invalid source map")
+  -- Also verify S0's 257-nested-array case is rejected cleanly with the exact depth diagnostic.
+  rejected(trace.build_trace(wasm, '{"extra":' .. strings.rep("[", 257) .. "0" .. strings.rep("]", 257) .. "}",
+                             key(), Running(1000)), "JSON container nesting exceeds max_depth")
 
   const bad_mappings: const {BadCase} = {
     BadCase("!", "invalid source-map VLQ"),

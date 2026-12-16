@@ -168,16 +168,28 @@ local function check_sources_content(raw: value, source_count: integer)
   end
 end
 
+local const reserved_extensions: const {string} = {
+  "x_titan_image",
+  "x_titan_function_imports",
+  "x_titan_function_ranges",
+  "x_titan_function_names",
+}
+
 local function decode_source_map(data: string): SourceMap
+  -- Allow deeply nested Source Map v3 extensions up to titan.json's documented
+  -- 128-container ceiling (safely below LPegLabel's MAXRECLEVEL=200 capture
+  -- limit) while sizing the private PEG match stack for mixed sibling nesting.
+  peg.set_max_stack(2048)
+  defer peg.set_max_stack(400)
   const raw = json.decode(data, nil, json.DecodeOption.null_value(null_sentinel),
-                          json.DecodeOption.max_bytes(max_image))
+                          json.DecodeOption.max_bytes(max_image),
+                          json.DecodeOption.max_depth(128))
   if not (raw is {string: value}) then refuse("invalid source map: expected JSON object") end
   const obj = raw as {string: value}
-  for key, _ in iter.pairs(obj) do
-    if key ~= "version" and key ~= "sources" and key ~= "names" and key ~= "mappings" and
-       key ~= "file" and key ~= "sourceRoot" and key ~= "sourcesContent" then
-      refuse("invalid source map: unknown source-map field '" .. key .. "'")
-    end
+  if obj["sections"] ~= nil then refuse("indexed source maps are unsupported") end
+  for i = 1, #reserved_extensions do
+    const name = reserved_extensions[i]
+    if obj[name] ~= nil then refuse("source map already contains " .. name) end
   end
   const ver = obj["version"]
   if ver == nil then refuse("invalid source map: missing required field 'version'") end
