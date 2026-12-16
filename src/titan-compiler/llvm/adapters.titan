@@ -63,8 +63,8 @@ local function c_adapter(out: strings.StringWriter, item: cmodel.Adapter)
     c_prototype(signature, proto, 0)
     signature:write(strings.pack("<I4", #extras))
     for i = 1, #extras do c_type(signature, extras[i], 0) end
-  when reverse(symbol, implementation, proto) then
-    out:write(strings.pack("<Bs4s4", 2, symbol, implementation))
+  when reverse(symbol, implementation, proto, exposed) then
+    out:write(strings.pack("<Bs4s4", exposed and 3 or 2, symbol, implementation))
     c_prototype(signature, proto, 0)
     signature:write(strings.pack("<I4", 0))
   end

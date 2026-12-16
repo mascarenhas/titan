@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 typedef enum titan_clang_direction {
-    TITAN_CLANG_FORWARD, TITAN_CLANG_INDIRECT, TITAN_CLANG_REVERSE
+    TITAN_CLANG_FORWARD, TITAN_CLANG_INDIRECT, TITAN_CLANG_REVERSE, TITAN_CLANG_PUBLIC_REVERSE
 } titan_clang_direction;
 
 /* For forward and reverse, declaration names a C prototype in this unit.

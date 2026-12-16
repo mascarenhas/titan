@@ -28,7 +28,7 @@ local function qualified(symbol: types.Callable): string
 end
 
 local function body_name(symbol: types.Callable): string
-  return mangle(symbol.module) .. "_\226\132\179_" .. qualified(symbol) .. "_titan"
+  return cmodel.public_entry(symbol.module, qualified(symbol))
 end
 
 local function Image:entry(ir: tir.Func, prefix: string, name: string): Entry
@@ -230,6 +230,7 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   const entries: {string: Entry} = {}
   const traced: {Entry} = {}
   self.c_declarations = ir.c_declarations
+  self:public_reverse(ir.adapters)
   for i = 1, #ir.functions do
     if cancel:cancelled() then return false end
     const fn = ir.functions[i]
@@ -324,6 +325,7 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
     elseif row.kind == 3 then
       const plan = self.records[ir.name .. "." .. row.name]
       schema, slot = plan.schema, plan.statics
+    elseif row.kind == 5 then native = self.public_entries[cmodel.public_entry(ir.name, row.name)]
     elseif row.kind == 6 then slot = self.unions[ir.name .. "." .. row.name].statics
     elseif row.kind ~= 4 and row.kind ~= 7 and row.kind ~= 8 then
       raise Failure("LLVMModule", "unsupported runtime member: " .. row.name)

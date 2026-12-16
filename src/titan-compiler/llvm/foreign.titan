@@ -89,21 +89,42 @@ local function Image:store_member(base: integer, field: cmodel.CField, input: in
   else self:store_c(self:offset(base, field.bit_offset // 8), layout, input, 1) end
 end
 
-local function Image:declare_raw(fn: tir.Func, raw: tir.Raw, symbols: {Symbol})
+-- The runtime row needs a constant address, not a function declaration
+-- guessed from source types. Resolve it after Clang classifies the entry.
+local function Image:public_reverse(adapters: const {cmodel.Adapter})
+  for i = 1, #adapters do
+    case adapters[i]
+    when reverse(symbol, _, _, exposed) then
+      if exposed then
+        const result = self:new_value()
+        self:command(62, strings.pack("<I4I4", result, i))
+        self.public_entries[symbol] = result
+      end
+    end
+  end
+end
+
+local function Image:declare_raw(fn: tir.Func, raw: types.RawEntry, symbols: {Symbol})
   const defining = raw.module == self.name
   self:native(fn.symbol.name, fn.signature, defining and public or internal)
   if not defining then return end
-  const name = cmodel.raw_entry(raw.module, raw.name)
+  const exposed = cmodel.public_entry(raw.module, raw.name)
+  const key = cmodel.raw_entry(raw.module, raw.name)
+  const name = self.public_entries[exposed] and exposed or key
   const getter = self:declare(name .. "_address", imported, ptr, {})
-  self.foreign_entries[name] = getter
-  const key = self:global(self:counted(abi.raw_key(raw.prototype)), name .. "_key", self.pointer_bytes)
+  self.foreign_entries[key] = getter
   symbols[#symbols + 1] = Symbol(name, 0, getter)
-  symbols[#symbols + 1] = Symbol(name .. "_key", key)
+  if name == key then
+    const signature = self:global(self:counted(abi.raw_key(raw.prototype)), name .. "_key", self.pointer_bytes)
+    symbols[#symbols + 1] = Symbol(name .. "_key", signature)
+  end
 end
 
-local function Image:raw_address(raw: tir.Raw): integer
+local function Image:raw_address(raw: types.RawEntry): integer
   const name = cmodel.raw_entry(raw.module, raw.name)
   if raw.module == self.name then return self:call(self.foreign_entries[name], {}) end
+  const cell? = self.raw_cells[name]
+  if cell then return self:external("titan_raw_address", ptr, {ptr}, {cell}) end
   local item? = self.raw_bindings[name]
   if not item then
     const cell = self:new_value()

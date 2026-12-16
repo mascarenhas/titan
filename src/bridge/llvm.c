@@ -55,22 +55,36 @@ static char *build(LLVMModuleRef module, LLVMTargetMachineRef machine,
     LLVMDisposeTargetData(data);
     if (!matches) return LLVMCreateMessage("LLVM data layout differs from the selected target");
     LLVMSetTarget(module, target->triple);
-    const char *issue = titan_llvm_replay(module, commands, length, target->optimized);
-    if (issue) return LLVMCreateMessage(issue);
-    if (target->adapters) {
+    LLVMValueRef *relocations = NULL;
+    const char *issue = titan_llvm_replay(module, commands, length, target, &relocations);
+    char *message = issue ? LLVMCreateMessage(issue) : verify(module);
+    if (!message && target->adapters) {
 #ifdef TITAN_LLVM_WASM_ONLY
-        return LLVMCreateMessage("Clang adapters unavailable in the offline worker");
+        message = LLVMCreateMessage("Clang adapters unavailable in the offline worker");
 #else
         titan_clang_request adapters = *target->adapters;
         adapters.destination = module;
         titan_clang_result result;
-        int status = titan_clang_run(&adapters, &result);
-        char *message = status ? LLVMCreateMessage(result.error) : NULL;
+        if (titan_clang_run(&adapters, &result)) message = LLVMCreateMessage(result.error);
         titan_clang_dispose(&result);
-        if (message) return message;
+        // Only Clang knows the calling convention of a by-value C function.
+        // The descriptor uses its opaque address, never a guessed prototype.
+        for (size_t i = 0; !message && relocations && i < adapters.adapter_count; ++i) {
+            LLVMValueRef site = relocations[i];
+            if (!site) continue;
+            LLVMValueRef fn = LLVMGetNamedFunction(module, adapters.adapters[i].declaration);
+            if (!fn || LLVMIsDeclaration(fn) || LLVMGetLinkage(fn) != LLVMExternalLinkage ||
+                LLVMGetVisibility(fn) == LLVMHiddenVisibility || LLVMTypeOf(fn) != LLVMTypeOf(site)) {
+                message = LLVMCreateMessage("unresolved public Clang entry address");
+                break;
+            }
+            LLVMReplaceAllUsesWith(site, fn);
+            LLVMDeleteGlobal(site);
+        }
+        if (!message) message = verify(module);
 #endif
     }
-    char *message = verify(module);
+    free(relocations);
     if (message) return message;
     LLVMPassBuilderOptionsRef options = LLVMCreatePassBuilderOptions();
     LLVMErrorRef error = LLVMRunPasses(module, target->optimized ? "default<O2>" : "default<O0>",

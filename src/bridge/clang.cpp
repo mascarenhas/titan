@@ -257,6 +257,7 @@ public:
 
     FunctionDecl *build(const titan_clang_adapter &spec) {
         FunctionDecl *callee = nullptr;
+        bool inverse = spec.direction == TITAN_CLANG_REVERSE || spec.direction == TITAN_CLANG_PUBLIC_REVERSE;
         QualType signature, witness;
         llvm::SmallVector<QualType> types, extras;
         if (!titan_bridge::AdapterTypes(ctx, spec).decode(witness, extras)) {
@@ -271,14 +272,14 @@ public:
                 signature = pointer->getPointeeType();
                 types.push_back(pointer);
             }
-        } else if (spec.direction == TITAN_CLANG_FORWARD || spec.direction == TITAN_CLANG_REVERSE) {
+        } else if (spec.direction == TITAN_CLANG_FORWARD || inverse) {
             if (!spec.declaration[0]) { error = "missing C adapter declaration"; return nullptr; }
             auto *name = &ctx.Idents.get(spec.declaration);
             auto found = tu->lookup(name);
             for (auto *decl : found) {
                 if ((callee = llvm::dyn_cast<FunctionDecl>(decl))) break;
             }
-            if (spec.direction == TITAN_CLANG_REVERSE && found.empty() && !witness.isNull()) {
+            if (inverse && found.empty() && !witness.isNull()) {
                 loc = ctx.getSourceManager().getLocForStartOfFile(ctx.getSourceManager().getMainFileID());
                 callee = function(name, witness);
             }
@@ -296,7 +297,6 @@ public:
             error = std::string("C prototype does not match checked signature: ") + spec.declaration;
             return nullptr;
         }
-        bool inverse = spec.direction == TITAN_CLANG_REVERSE;
         if (inverse && (proto->isVariadic() || callee->isDefined())) {
             error = std::string("expected an undefined nonvariadic C entry: ") + spec.declaration;
             return nullptr;
@@ -381,7 +381,8 @@ public:
             }
             // Header prototypes already have a C-visible designator. Synthetic
             // entries carry the structural witness for their private getter.
-            if (request.adapters[i].direction == TITAN_CLANG_REVERSE && request.adapters[i].signature_length) {
+            if ((request.adapters[i].direction == TITAN_CLANG_REVERSE ||
+                 request.adapters[i].direction == TITAN_CLANG_PUBLIC_REVERSE) && request.adapters[i].signature_length) {
                 auto *getter = adapter.addressGetter(definition);
                 if (!getter || !generator->HandleTopLevelDecl(DeclGroupRef(getter))) {
                     if (storage.error.empty()) storage.error = "failed to generate C entry address getter";
@@ -434,10 +435,14 @@ public:
             // this image; the image's public API is its canonical resolver.
             for (size_t i = 0; i < request.adapter_count; ++i) {
                 const auto &spec = request.adapters[i];
-                if (spec.direction != TITAN_CLANG_REVERSE) {
+                if (spec.direction == TITAN_CLANG_FORWARD || spec.direction == TITAN_CLANG_INDIRECT) {
                     if (auto *fn = dest.getFunction(spec.bridge)) fn->setVisibility(llvm::GlobalValue::HiddenVisibility);
                 } else if (spec.signature_length) {
-                    if (auto *fn = dest.getFunction(spec.declaration)) fn->setVisibility(llvm::GlobalValue::HiddenVisibility);
+                    if (auto *fn = dest.getFunction(spec.declaration)) {
+                        if (spec.direction == TITAN_CLANG_REVERSE) fn->setVisibility(llvm::GlobalValue::HiddenVisibility);
+                        else fn->setVisibility(dest.getTargetTriple().isOSBinFormatELF()
+                            ? llvm::GlobalValue::ProtectedVisibility : llvm::GlobalValue::DefaultVisibility);
+                    }
                     std::string getter = std::string(spec.declaration) + "_address";
                     if (auto *fn = dest.getFunction(getter)) fn->setLinkage(llvm::GlobalValue::InternalLinkage);
                     if (auto *fn = dest.getFunction(spec.bridge); fn && !fn->isDeclaration()) {

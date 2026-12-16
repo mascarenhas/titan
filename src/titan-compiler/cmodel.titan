@@ -376,7 +376,7 @@ end
 
 union Adapter
   forward(symbol: string, callee: Origin?, prototype: Prototype, extras: const {CType})
-  reverse(symbol: string, implementation: string, prototype: Prototype)
+  reverse(symbol: string, implementation: string, prototype: Prototype, public: boolean?)
 end
 
 local function same_namespace(a: Namespace, b: Namespace): boolean
@@ -457,6 +457,13 @@ local function component(name: string): string
     out:write(strings.format("%02x", b))
   end
   return out:drain()
+end
+
+--- Native entrypoint spelling shared by public Titan and C declarations.
+-- Private helper copies retain their independent consumer-local identities.
+function public_entry(owner: string, name: string): string
+  const module = strings.gsub(owner, "[.-]", function (_: string): string return "_" end)
+  return module .. "_\226\132\179_" .. name .. "_titan"
 end
 
 function raw_entry(owner: string, name: string): string

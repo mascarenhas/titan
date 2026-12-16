@@ -12,6 +12,8 @@ local lower = import "titan-compiler.lower"
 local physical = import "titan-compiler.physical"
 local backend = import "titan-compiler.backend"
 local llvm = import "titan-compiler.llvm"
+local metadata = import "titan-compiler.metadata"
+local metaread = import "titan-compiler.metaread"
 
 local record Active end
 function Active:cancelled(): boolean return false end
@@ -55,7 +57,18 @@ function main(args: {string}): integer
     const imports: {checker.Imported} = {}
     const catalog: {backend.Module} = {}
     if dependency ~= "" then
-      imports[1] = sources[dependency]
+      const local_source? = sources[dependency]
+      if local_source then imports[1] = local_source
+      else
+        -- A separate compiler state gets only the selected public envelope.
+        const envelope: string, approved: string, digest: string, after: integer =
+          strings.unpack("<s4c32c32", data, at)
+        at = after
+        metaread.install_manifest({approved})
+        const view = ok(metadata.read_public(envelope, dependency, pack.spec, metadata.reader(), active))
+        imports[1] = checker.Imported.public(view)
+        objects[dependency] = digest
+      end
       catalog[1] = backend.Module(dependency, nil)
     end
     catalog[#catalog + 1] = backend.Module(name, nil)
@@ -73,5 +86,6 @@ function main(args: {string}): integer
     const launcher = ok(emitter:launcher(name, catalog as const {backend.Module}, active, key))
     os.stdout:write(strings.pack("<s4s4s4s4c32", name, files.primary.bytes, files.ir_text as string, launcher.bytes, key))
   end
+  if at ~= #data + 1 then raise "trailing fixture input" end
   return 0
 end

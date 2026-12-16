@@ -1,5 +1,8 @@
 #include "llvm_internal.h"
 #include "llvm_ops.h"
+#ifndef TITAN_LLVM_WASM_ONLY
+#include "clang.h"
+#endif
 #include <llvm-c/DebugInfo.h>
 #include <llvm-c/Target.h>
 #include <stdbool.h>
@@ -20,7 +23,7 @@ typedef struct {
     LLVMValueRef ref;
     uint32_t owner, extent;
     uint8_t type, depth;
-    bool incoming, bytes;
+    bool incoming, bytes, external;
 } Value;
 enum MetaKind { FILE_NODE = 1, SCOPE, LOCATION };
 typedef struct { LLVMMetadataRef ref; uint32_t owner; unsigned kind, depth; } Metadata;
@@ -40,6 +43,8 @@ typedef struct {
     Metadata *metadata;
     uint32_t function_count, block_count, value_count, metadata_count;
     uint32_t globals_size, storage_size;
+    const struct titan_clang_request *adapters;
+    LLVMValueRef **relocations;
     void *scratch;
     size_t capacity;
 } Job;
@@ -98,7 +103,7 @@ static Value *destination(Job *j, uint32_t id) {
 static Value *value(Job *j, uint32_t id, uint32_t owner) {
     if (!id || id > j->value_count) return NULL;
     Value *v = &j->values[id];
-    return v->ref && (!v->owner || v->owner == owner) ? v : NULL;
+    return v->ref && (!v->owner || v->owner == owner) && (!owner || !v->external) ? v : NULL;
 }
 static Metadata *metadata(Job *j, uint32_t id, enum MetaKind kind) {
     return id && id <= j->metadata_count && j->metadata[id].kind == (unsigned)kind ? &j->metadata[id] : NULL;
@@ -107,6 +112,7 @@ static Metadata *metadata(Job *j, uint32_t id, enum MetaKind kind) {
 static bool valid_name(Job *j, Bytes name) {
     return name.size && name.size <= 65535 && text(name) && name.data[0] != '\1' &&
            !(name.size >= 5 && !memcmp(name.data, "llvm.", 5)) &&
+           !(name.size >= 15 && !memcmp(name.data, ".titan.pending.", 15)) &&
            !LLVMGetNamedFunctionWithLength(j->module, name.data, name.size) &&
            !LLVMGetNamedGlobalWithLength(j->module, name.data, name.size);
 }
@@ -578,6 +584,33 @@ static const char *instruction(Job *j, Reader *r, unsigned op) {
 }
 
 static const char *command(Job *j, Reader *r, unsigned op) {
+    if (op == TLB_EXTERNAL_ADDRESS) {
+#ifdef TITAN_LLVM_WASM_ONLY
+        return "external C addresses unavailable in the offline worker";
+#else
+        Value *out = destination(j, word(r));
+        uint32_t index = word(r);
+        REQUIRE(out && end(r) && j->adapters && index && index <= j->adapters->adapter_count &&
+                j->adapters->adapter_count <= 65535 && j->adapters->adapters &&
+                j->adapters->adapters[index - 1].direction == TITAN_CLANG_PUBLIC_REVERSE,
+                "invalid public C address ordinal");
+        if (!*j->relocations) {
+            *j->relocations = calloc(j->adapters->adapter_count, sizeof(LLVMValueRef));
+            REQUIRE(*j->relocations, "cannot allocate C address table");
+        }
+        LLVMValueRef *site = *j->relocations + index - 1;
+        if (!*site) {
+            *site = LLVMAddGlobal(j->module, j->types[TLB_I8], ".titan.pending.address");
+            LLVMSetLinkage(*site, LLVMPrivateLinkage);
+            LLVMSetInitializer(*site, LLVMConstNull(j->types[TLB_I8]));
+        }
+        out->ref = *site;
+        out->external = true;
+        out->type = TLB_POINTER;
+        out->extent = 8;
+        return NULL;
+#endif
+    }
     REQUIRE(op >= TLB_FUNCTION && op <= TLB_FLE, "unknown LLVM opcode");
     if (op == TLB_CELL) {
         Value *out = destination(j, word(r));
@@ -699,9 +732,11 @@ static const char *replay(Job *j, Reader *r) {
     return NULL;
 }
 
-const char *titan_llvm_replay(LLVMModuleRef module, const void *commands, size_t length, int optimized) {
+const char *titan_llvm_replay(LLVMModuleRef module, const void *commands, size_t length,
+                              const titan_llvm_target *target, LLVMValueRef **relocations) {
     LLVMContextRef ctx = LLVMGetModuleContext(module);
-    Job j = {.context = ctx, .module = module, .optimized = optimized,
+    Job j = {.context = ctx, .module = module, .optimized = target->optimized,
+             .adapters = target->adapters, .relocations = relocations,
              .builder = LLVMCreateBuilderInContext(ctx), .storage = LLVMCreateBuilderInContext(ctx),
              .di = LLVMCreateDIBuilder(module),
              .types = {LLVMVoidTypeInContext(ctx), LLVMPointerTypeInContext(ctx, 0),

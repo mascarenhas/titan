@@ -130,21 +130,37 @@ const rawCommands = [
   op(1, words(2), field('call_counter'), bytes(2, 0, 0, 0), words(1), bytes(ptr, 0)),
   param(1, 0), block(1, 1), position(1), op(21, words(0, 2, 0, 1, 1)), op(24, words(0)),
 ];
-const rawBody = concat(Buffer.from('TLB\x01'), words(23 | (1 << 16)), field('counters'),
-                       words(2, 1, 1, 0, rawCommands.length), ...rawCommands);
+function addressJob(ordinal, asCall = false) {
+  const body = [
+    op(62, words(2, ordinal)), op(33, words(3, 1, 2)),
+    op(35, words(4, 3), field('raw_descriptor'), bytes(0, 0), words(8)),
+    ...rawCommands,
+  ];
+  if (asCall) body[body.length - 2] = op(21, words(0, 2, 2, 1, 1));
+  return concat(Buffer.from('TLB\x01'), words(23 | (1 << 16)), field('counters'),
+                words(2, 1, 4, 0, body.length), ...body);
+}
+const rawBody = addressJob(2);
 const driver = join(execFileSync('llvm-config', ['--bindir'], { encoding: 'utf8' }).trim(), 'clang');
-function clangUnit(width) {
+function clangUnit(width, direction = 3) {
   const expected = field(concat(bytes(1, 0, 0, 2, 3), words(width), bytes(1), words(0, 0)));
   return concat(field(driver), field('counters.ffi.h'), field('#include <adapter.h>\n'),
                 words(2), field('-nostdinc'), field('-Ispec/backend'), words(2),
                 bytes(0), field('next_count'), field('call_counter'), expected,
-                bytes(2), field('read_counter'), field('raw_counter'), expected);
+                bytes(direction), field('read_counter'), field('raw_counter'), expected);
 }
 for (const triple of [linux, wasm]) {
   const layout = dataLayout(triple);
   const result = emit(frame(triple, layout, 1, 1, rawBody, clangUnit(32)));
   assert.equal(result.error, undefined);
   assert.match(result.ir, /define .*@read_counter[(]/);
+  assert.match(result.ir, /@raw_descriptor = .*constant \{ ptr \} \{ ptr @read_counter \}/);
+  assert(!result.ir.includes('.titan.pending.'));
+  for (const ordinal of [0, 1, 3])
+    assert.match(emit(frame(triple, layout, 0, 0, addressJob(ordinal), clangUnit(32))).error, /C address ordinal/);
+  assert.match(emit(frame(triple, layout, 0, 0, rawBody, clangUnit(32, 2))).error, /C address ordinal/);
+  assert.match(emit(frame(triple, layout, 0, 0, rawBody)).error, /C address ordinal/);
+  assert.match(emit(frame(triple, layout, 0, 0, addressJob(2, true), clangUnit(32))).error, /callee/);
   const object = join(root, `${triple}-counter.o`);
   writeFileSync(object, result.object);
   if (triple === linux) {

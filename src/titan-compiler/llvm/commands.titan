@@ -73,6 +73,8 @@ local record Image
   owned_start: integer
   const owned_types: {string: Owned}
   const owned_order: {Owned}
+  const public_entries: {string: integer}
+  const raw_cells: {string: integer}
   const raw_bindings: {string: Binding}
   const raw_imports: {Binding}
   const foreign_entries: {string: Function}
@@ -100,6 +102,7 @@ local function Image.new(name: string, spec: targets.TargetSpec): Image
            payload_offset = 0, current = 0,
            c_declarations = {}, c_extents = {}, raw_bindings = {}, raw_imports = {}, foreign_entries = {},
            owned_start = 0, owned_types = {}, owned_order = {},
+           public_entries = {}, raw_cells = {},
            functions = 0, blocks = 0, values = 0, nodes = 0, commands = 0, length = 0, null = 0 }
 end
 

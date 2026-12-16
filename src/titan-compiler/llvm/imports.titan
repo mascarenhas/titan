@@ -17,6 +17,7 @@ end
 local function requirement(item: types.Requirement): (string, string, integer, integer)
   case item
   when callable(symbol) then return symbol.module, qualified(symbol), 1, 0
+  when raw(symbol) then return symbol.module, symbol.name, 5, 0
   when variable(owner, name, _, immutable) then return owner, name, 2, flag(immutable)
   when record_shape(owner, _, literal) then return owner.module, owner.name, 3, flag(literal) * 2
   when union_shape(owner) then return owner.module, owner.name, 6, 0
@@ -82,8 +83,15 @@ local function Image:import_plan(ir: tir.TirModule, first_slot: integer): (const
           else
             const _, member, kind, flags = requirement(item)
             self:bind_at(item, payload)
+            local cell = self:none()
+            case item
+            when raw(symbol) then
+              cell = self:new_value()
+              self:command(41, strings.pack("<I4", cell))
+              self.raw_cells[cmodel.raw_entry(symbol.module, symbol.name)] = cell
+            end
             items[#items + 1] = self:structure({self:c_string(member), self:counted(abi.requirement_key(item)),
-                                               self:int(kind), self:int(flags), self:none()})
+                                               self:int(kind), self:int(flags), cell})
             payload = payload + self.pointer_bytes
             case item
             when union_shape(_, _, total) then
