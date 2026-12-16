@@ -1,0 +1,122 @@
+-- These helpers project typed syntax, not the source spelling or a mutable
+-- parser AST. Desugaring that now belongs to the checker is checked there.
+local test = import "test"
+local strings = import "string"
+local syntax = import "titan-compiler.syntax"
+local source = import "titan-compiler.source"
+local diagnostic = import "titan-compiler.diagnostic"
+local parser = import "titan-compiler.parser"
+local checker = import "titan-compiler.checker"
+local target = import "titan-compiler.target"
+
+local function parse(text: string, path: string?): syntax.FileSyntax
+  const name = path or "parser.titan"
+  const file = source.SourceFile(name, "/src/" .. name, text, 1)
+  const tree?, issue? = parser.parse(file)
+  if issue then raise issue:format() .. " in " .. text end
+  test.assert(tree.file == file)
+  return tree
+end
+
+local function reject(text: string, label: string?): diagnostic.Diagnostic
+  const file = source.SourceFile("bad.titan", "/src/bad.titan", text, 1)
+  const tree?, issue? = parser.parse(file)
+  test.assert(not tree and issue ~= nil, "accepted " .. text)
+  if label and label ~= issue.label then raise "expected " .. label .. ", got " .. issue.label .. " in " .. text end
+  return issue
+end
+
+local function position(span: source.Span, path: string, row: integer, column: integer)
+  const line, col = span:line_column()
+  test.assert(span.file.display_path == path and line == row and col == column,
+              "expected " .. path .. ":" .. row .. ":" .. column .. ", got " .. span.file.display_path .. ":" .. line .. ":" .. col)
+end
+
+local function closing(span: source.Span, row: integer, column: integer)
+  const last = source.Span(span.file, span.limit - 3, span.limit)
+  test.assert(last:text() == "end")
+  position(last, span.file.display_path, row, column)
+end
+
+local function in_function(text: string): string
+  return "function foo(): nil\n    " .. text .. "\nend"
+end
+
+local function statements(text: string): const {syntax.Stmt}
+  case parse(in_function(text)).declarations[1].kind
+  when func(_, _, _, body) then return body.statements
+  else raise "expected function" end
+end
+
+local function reject_statement(text: string, label: string)
+  reject(in_function(text), label)
+end
+
+local function expression(text: string): syntax.Expr
+  const body = statements("x = " .. text)
+  test.assert(#body == 1, "expression left trailing statements: " .. text)
+  case body[1].kind when assign(_, values) then
+    test.assert(#values == 1)
+    return values[1]
+  else raise "expected expression assignment" end
+end
+
+local function reject_expression(text: string, label: string)
+  reject_statement("x = " .. text, label)
+end
+
+local function annotation(text: string): syntax.TypeSyntax
+  case parse("local x: " .. text .. " = nil").declarations[1].kind
+  when variable(_, binding) then return binding.annotation
+  else raise "missing type annotation" end
+end
+
+local function reject_type(text: string, label: string)
+  reject("local x: " .. text .. " = nil", label)
+end
+
+local function initial(stmt: syntax.Stmt): syntax.Expr
+  case stmt.kind when bind(_, _, values) then return values[1] else raise "expected local initializer" end
+end
+
+local function arguments(expr: syntax.Expr): const {syntax.Expr}
+  case expr.kind when call(_, args) then return args else raise "expected positional call: " .. expr.span:text() end
+end
+
+local function returns(stmt: syntax.Stmt): const {syntax.Expr}
+  case stmt.kind when return_values(items) then return items else raise "expected return" end
+end
+
+local function name_of(expr: syntax.Expr): string
+  case expr.kind when name(id) then return id.text else raise "expected name: " .. expr.span:text() end
+end
+
+local function integer_value(expr: syntax.Expr): integer
+  case expr.kind when literal(lit) then case lit when integer(n) then return n end end
+  raise "expected integer: " .. expr.span:text()
+end
+
+local record Running end
+function Running:cancelled(): boolean return false end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(data) then return data
+  when failed(issues) then
+    case issues[1].reason when located(problem) then raise problem:format()
+    when external(_, _, text) then raise text end
+  when cancelled() then raise "unexpected cancellation" end
+end
+
+local function checked(tree: syntax.FileSyntax): checker.CheckedModule
+  const module = ok(checker.assemble("sample", {tree}))
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+  const result = ok(checker.check(module, {}, spec, nil, Running()))
+  if #result.issues > 0 then
+    case result.issues[1].reason when located(problem) then raise problem:format()
+    when external(_, _, message) then raise message end
+  end
+  return result.checked
+end

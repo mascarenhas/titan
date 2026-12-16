@@ -214,7 +214,7 @@ do
              / (%file {} %BREAK {}) -> break_statement S
              / ((%file {} %DO S rawblock^Statement %END^EndBlock {}) -> enclosed) -> scope S
              / (%file {} %WHILE S rawexp^ExpWhile %DO^DoWhile S rawblock^Statement %END^EndWhile {}) -> while_loop S
-             / (%file {} %REPEAT S rawblock^Statement %UNTIL^UntilRepeat S rawexp^ExpRepeat) -> repeat_loop
+             / (%file {} %REPEAT S rawblock^Statement {} %UNTIL^UntilRepeat S rawexp^ExpRepeat) -> repeat_loop
              / &(%FOR S %NAME S (',' / %IN)) %{ForeignForIn}
              / (%file {} %FOR S rawbinding^DeclFor S (&(',' / %IN) %{ForeignForIn})?
                 %ASSIGN^InFor S rawexp^Exp1For ','^CommaFor S rawexp^Exp2For
@@ -279,7 +279,7 @@ do
              %END^EndScope {}) -> publish S
           / (%file {} %BREAK {}) -> break_statement S
           / (%file {} %WHILE S exp^ExpWhile %DO^DoWhile S block^Statement %END^EndWhile {}) -> while_loop S
-          / (%file {} %REPEAT S block^Statement %UNTIL^UntilRepeat S exp^ExpRepeat) -> repeat_loop
+          / (%file {} %REPEAT S block^Statement {} %UNTIL^UntilRepeat S exp^ExpRepeat) -> repeat_loop
           / &%CASE casestat^ExpCase / &%FOR forstat^DeclFor
           / (%file {} %RAISE {} S (&start exp^ExpSimpleExp (',' S exp^ExpRaiseTrace / %absent)
                                  / %absent %absent)) -> raise_statement

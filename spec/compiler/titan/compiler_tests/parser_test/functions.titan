@@ -1,0 +1,136 @@
+local function parameters(params: const {syntax.Parameter}, count: integer)
+  test.assert(#params == count)
+  for i = 1, count do
+    test.assert(params[i].name.text == (i == 1 and "x" or "y") and type_shape(params[i].annotation) == "C:int")
+  end
+end
+
+function test_function_declarations(_: test.Context)
+  const decls = parse([[local function fA(): nil end
+local function fB(x:foreign int): nil end
+local function fC(x:foreign int,y:foreign int): nil end]]).declarations
+  const names = {"fA", "fB", "fC"}
+  for i = 1, #names do
+    case decls[i].kind when func(name, params, results, body) then
+      test.assert(decls[i].is_local and name.text == names[i] and #body.statements == 0 and type_list(results) == "nil")
+      parameters(params, i - 1)
+    else raise "expected ordinary function" end
+  end
+end
+
+function test_foreign_declarations(_: test.Context)
+  const decls = parse([[foreign function notify() return end
+foreign function apply(item: *Item, callback: function(int): int): int return callback(0) end
+foreign type Nested = function(function(int): int): void
+foreign type Variadic = function(int, ...): int
+local foreign function private_callback(input: int): int return input end]]).declarations
+  case decls[1].kind when raw_func(_, _, output, body) then
+    test.assert(not decls[1].is_local and not output and #returns(body.statements[1]) == 0)
+  else raise "missing implicit void" end
+  case decls[2].kind when raw_func(_, params) then
+    test.assert(type_shape(params[1].annotation) == "ptr(C:Item)" and type_shape(params[2].annotation) == "cfn(C:int)->C:int")
+  else raise "missing callback" end
+  case decls[3].kind when c_alias(_, ty) then test.assert(type_shape(ty) == "cfn(cfn(C:int)->C:int)->C:void")
+  else raise "missing nested callback" end
+  case decls[4].kind when c_alias(_, ty) then test.assert(type_shape(ty) == "cfn(C:int,...)->C:int")
+  else raise "missing variadic callback" end
+  case decls[5].kind when raw_func(name) then test.assert(decls[5].is_local and name.text == "private_callback")
+  else raise "missing local callback" end
+  reject("local foreign type X = int", "TopLevelDecl")
+end
+
+function test_method_declarations(_: test.Context)
+  const decls = parse([[function Record:fA(): nil end
+function Record:fB(x:foreign int): nil end
+function Record:fC(x:foreign int,y:foreign int): nil end
+local function Record:fD(): nil end]]).declarations
+  const names = {"fA", "fB", "fC", "fD"}
+  for i = 1, #names do
+    case decls[i].kind when method(owner, selector, name, sig, body) then
+      test.assert(owner.text == "Record" and selector:text() == ":" and name.text == names[i])
+      test.assert(#body.statements == 0 and decls[i].is_local == (i == 4))
+      parameters(sig.parameters, i == 4 and 0 or i - 1)
+    else raise "expected method" end
+  end
+end
+
+function test_static_declarations(_: test.Context)
+  const decls = parse([[function Record.fA(): nil end
+function Record.fB(x:foreign int): nil end
+local function Record.fC(): nil end]]).declarations
+  const names = {"fA", "fB", "fC"}
+  for i = 1, #names do
+    case decls[i].kind when static(owner, selector, name, sig, body) then
+      test.assert(owner.text == "Record" and selector:text() == "." and name.text == names[i])
+      test.assert(#body.statements == 0 and decls[i].is_local == (i == 3))
+      parameters(sig.parameters, i == 2 and 1 or 0)
+    else raise "expected static function" end
+  end
+end
+
+function test_implicit_void(_: test.Context)
+  const decls = parse("function foo() end local function bar() end").declarations
+  for i = 1, 2 do
+    case decls[i].kind when func(name, _, results, _, _, _, tail) then
+      test.assert(name.text == (i == 1 and "foo" or "bar") and #results == 0 and not tail)
+    else raise "missing function" end
+  end
+end
+
+local function lambda(expr: syntax.Expr): (const {syntax.LambdaParameter}, syntax.LambdaTail?, syntax.TypeList?, syntax.Block)
+  case expr.kind when lambda(params, tail, results, body) then return params, tail, results, body
+  else raise "expected lambda" end
+end
+
+function test_lambda_inferred(_: test.Context)
+  const params, tail?, results?, body = lambda(initial(statements("local g = function(x) return x end")[1]))
+  test.assert(#params == 1 and params[1].name.text == "x" and not params[1].annotation and not tail and not results)
+  test.assert(name_of(returns(body.statements[1])[1]) == "x")
+end
+
+function test_lambda_typed(_: test.Context)
+  const params, tail?, results = lambda(initial(statements("local g = function(x:integer):integer return x end")[1]))
+  test.assert(params[1].name.text == "x" and type_shape(params[1].annotation) == "integer" and not tail)
+  test.assert(type_list(results.fixed, results.tail) == "integer")
+end
+
+function test_lambda_parameters(_: test.Context)
+  const body = statements("local g=function() return 1 end local h=function(a,b:integer,c) return a end")
+  test.assert(local_decl(body[1])[1].name.text == "g" and local_decl(body[2])[1].name.text == "h")
+  test.assert(#lambda(initial(body[1])) == 0)
+  const params = lambda(initial(body[2]))
+  test.assert(#params == 3 and params[1].name.text == "a" and not params[1].annotation)
+  test.assert(params[2].name.text == "b" and type_shape(params[2].annotation) == "integer")
+  test.assert(params[3].name.text == "c" and not params[3].annotation)
+end
+
+function test_lambda_empty_annotation(_: test.Context)
+  const _, _?, results = lambda(initial(statements("local g = function(): () end")[1]))
+  test.assert(#results.fixed == 0 and not results.tail)
+end
+
+function test_nested_lambda(_: test.Context)
+  const stats = statements([[local g = function(x: integer): integer
+  local h = function(y: integer): integer return x + y end
+  return h(x)
+end]])
+  const _, _?, _?, body = lambda(initial(stats[1]))
+  const nested = lambda(initial(body.statements[1]))
+  test.assert(nested[1].name.text == "y" and #body.statements == 2)
+end
+
+function test_lambda_argument(_: test.Context)
+  const stats = statements("apply(function(x:integer):integer return x end, 1)")
+  case stats[1].kind when call(expr) then
+    const args = arguments(expr)
+    test.assert(#args == 2 and #lambda(args[1]) == 1 and integer_value(args[2]) == 1)
+  else raise "missing call statement" end
+end
+
+function test_lambda_field(_: test.Context)
+  const value = initial(statements("local t = {function(x:integer):integer return x end}")[1])
+  case value.kind when constructor(fields) then
+    case fields[1] when positional(item) then test.assert(lambda(item)[1].name.text == "x")
+    else raise "missing positional field" end
+  else raise "missing constructor" end
+end

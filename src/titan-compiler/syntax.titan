@@ -227,7 +227,7 @@ union StmtKind
   branch(arms: const {Branch}, otherwise: Block?)
   case_of(subject: Expr, arms: const {CaseArm}, otherwise: Block?)
   while_loop(condition: Expr, body: Block)
-  repeat_loop(body: Block, condition: Expr)
+  repeat_loop(body: Block, condition: Expr, keyword: source.Span)
   numeric_for(index: Binding, first: Expr, last: Expr, step: Expr?, body: Block)
   iterate(bindings: const {Binding}, values: const {Expr}, body: Block)
   break_loop()

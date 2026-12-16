@@ -28,9 +28,9 @@ local function while_loop(file: source.SourceFile, first: integer, condition: sy
 end
 
 local function repeat_loop(file: source.SourceFile, first: integer, body: syntax.Block,
-                           condition: syntax.Expr): syntax.Stmt
+                           keyword: integer, condition: syntax.Expr): syntax.Stmt
   const span = source.Span(file, first, condition.span.limit)
-  return syntax.Stmt(span, syntax.StmtKind.repeat_loop(body, condition))
+  return syntax.Stmt(span, syntax.StmtKind.repeat_loop(body, condition, source.Span(file, keyword, keyword + 5)))
 end
 
 local function numeric_for(file: source.SourceFile, first: integer, index: syntax.Binding,

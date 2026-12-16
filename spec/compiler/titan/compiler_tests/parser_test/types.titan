@@ -1,0 +1,304 @@
+-- Compact, tag-sensitive comparisons keep nested qualifiers and the four
+-- callable lists distinct. Groups remain explicit in syntax but transparent
+-- to the type represented here.
+local function type_list(items: const {syntax.TypeSyntax}, tail: syntax.Tail?): string
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #items do
+    if i > 1 then out:write(",") end
+    out:write(type_shape(items[i]))
+  end
+  if tail then
+    if #items > 0 then out:write(",") end
+    out:write("..." .. type_shape(tail.annotation))
+  end
+  return out:drain()
+end
+
+local function type_shape(ty: syntax.TypeSyntax): string
+  case ty.kind
+  when nil_type() then return "nil"
+  when boolean() then return "boolean"
+  when integer() then return "integer"
+  when float() then return "float"
+  when string() then return "string"
+  when value() then return "value"
+  when named(name) then return "@" .. name.text
+  when qualified(owner, name) then return "@" .. owner.text .. "." .. name.text
+  when grouped(inner) then return type_shape(inner)
+  when applied(base, args) then return type_shape(base) .. "<" .. type_list(args.items) .. ">"
+  when option(inner) then return "?(" .. type_shape(inner) .. ")"
+  when array(inner) then return "array(" .. type_shape(inner) .. ")"
+  when qualified_array(inner, view) then return (view and "view(" or "const(") .. type_shape(inner) .. ")"
+  when map(key, item) then return "map(" .. type_shape(key) .. "," .. type_shape(item) .. ")"
+  when callable(inputs, results) then
+    const suffix = results and "->(" .. type_list(results.fixed, results.tail) .. ")" or ""
+    return "fn(" .. type_list(inputs.fixed, inputs.tail) .. ")" .. suffix
+  when c_name(name) then return "C:" .. name.text
+  when c_pointer(base, immutable) then return (immutable and "constptr(" or "ptr(") .. type_shape(base) .. ")"
+  when c_array(base, immutable) then return (immutable and "constarray(" or "carray(") .. type_shape(base) .. ")"
+  when owned(storage) then return "owned(" .. type_shape(storage) .. ")"
+  when c_function(inputs, result, variadic) then
+    const tail = variadic and (#inputs > 0 and ",..." or "...") or ""
+    return "cfn(" .. type_list(inputs) .. tail .. ")->" .. type_shape(result)
+  end
+end
+
+local function expect_type(text: string, expected: string)
+  const actual = type_shape(annotation(text))
+  test.assert(actual == expected, text .. ": expected " .. expected .. ", found " .. actual)
+end
+
+function test_primitive_types(_: test.Context)
+  expect_type("nil", "nil")
+  expect_type("int", "@int")
+end
+
+function test_c_primitives(_: test.Context)
+  const names = {"void", "bool", "char", "signed char", "unsigned char", "short", "unsigned short", "int", "unsigned int",
+                 "long", "unsigned long", "long long", "unsigned long long", "float", "double", "long double"}
+  for i = 1, #names do expect_type("foreign " .. names[i], "C:" .. names[i]) end
+  const bad = {"signed short", "signed int", "signed long"}
+  for i = 1, #bad do reject("local x: foreign " .. bad[i] .. " = nil") end
+end
+
+function test_c_type_namespaces(_: test.Context)
+  const inputs = {"foreign float.new_array(2)", "foreign unsigned long.sizeof", "foreign (*int).alignof", "foreign Packet.new(3)"}
+  const expected = {"C:float", "C:unsigned long", "ptr(C:int)", "C:Packet"}
+  for i = 1, #inputs do
+    local selected = expression(inputs[i])
+    case selected.kind when call(fn) then selected = fn end
+    case selected.kind when member(base) then
+      case base.kind when c_type(ty) then test.assert(type_shape(ty) == expected[i]) else raise "not a C namespace" end
+    else raise "not a member" end
+  end
+  case expression("char.new_array(2)").kind when call(fn) then
+    case fn.kind when member(base) then test.assert(name_of(base) == "char") else raise "missing member" end
+  else raise "missing ordinary call" end
+  reject_expression("foreign int", "ForeignTypeMember")
+end
+
+function test_const_c_owners(_: test.Context)
+  expect_type("foreign const *unsigned long long", "constptr(C:unsigned long long)")
+  expect_type("owned (const *float)[]", "owned(carray(constptr(C:float)))")
+end
+
+function test_qualified_type(_: test.Context)
+  expect_type("foo.bar", "@foo.bar")
+end
+
+function test_keyword_names(_: test.Context)
+  const names = {"when", "end", "function", "type", "interface"}
+  for i = 1, #names do
+    const path = "module." .. names[i]
+    expect_type(path, "@" .. path)
+    case expression(path).kind when member(base, name) then test.assert(name_of(base) == "module" and name.text == names[i])
+    else raise "missing keyword member" end
+  end
+  const decls = parse([[function when() end
+function R:when() end
+function R.end() end
+record R when:integer end
+union U when() end
+local:integer=1
+local local:integer=2
+local record:integer=3]]).declarations
+  test.assert(#decls == 8 and not decls[6].is_local and decls[7].is_local and variable(decls[8]).name.text == "record")
+  reject("function f(when: integer) end", "RParPList")
+end
+
+function test_owned_types(_: test.Context)
+  expect_type("owned *Item", "owned(ptr(C:Item))")
+  expect_type("owned Item[]", "owned(carray(C:Item))")
+  expect_type("owned (*Item)[]", "owned(carray(ptr(C:Item)))")
+  expect_type("owned Handle", "owned(C:Handle)")
+end
+
+function test_optional_owners(_: test.Context)
+  expect_type("(owned *Item)?", "?(owned(ptr(C:Item)))")
+  expect_type("(owned Item[])?", "?(owned(carray(C:Item)))")
+end
+
+function test_malformed_owners(_: test.Context)
+  expect_type("owned Item", "owned(C:Item)")
+  reject_type("owned *", "TypeDecl")
+  reject_type("owned Item[", "RBracketCArray")
+  reject_type("owned Item[4]", "RBracketCArray")
+  reject_type("owned (*int", "RParenTypelist")
+end
+
+function test_owned_locations(_: test.Context)
+  const decl = parse("local x: owned Item[]? = nil", "owners.titan").declarations[1]
+  case variable(decl).annotation.kind when option(owner) then
+    position(owner.span, "owners.titan", 1, 10)
+    case owner.kind when owned(storage) then
+      position(storage.span, "owners.titan", 1, 16)
+      case storage.kind when c_array(base) then
+        case base.kind when c_name(name) then position(name.span, "owners.titan", 1, 16) else raise "missing C name" end
+      else raise "not an array" end
+    else raise "missing owner" end
+  else raise "missing option" end
+end
+
+function test_array_types(_: test.Context)
+  expect_type("{int}", "array(@int)")
+  expect_type("{{int}}", "array(array(@int))")
+  expect_type("const {int}", "const(@int)")
+  expect_type("const {{int}}", "const(array(@int))")
+  expect_type("{const {int}}", "array(const(@int))")
+  expect_type("const {const {int}}", "const(const(@int))")
+end
+
+function test_independent_const_qualifiers(_: test.Context)
+  expect_type("const {integer}?", "?(const(integer))")
+  expect_type("const? {foreign const *int}", "view(constptr(C:int))")
+  expect_type("foreign const int[]", "constarray(C:int)")
+  expect_type("(foreign const *int)?", "?(constptr(C:int))")
+end
+
+function test_view_types(_: test.Context)
+  expect_type("const? {int}", "view(@int)")
+  expect_type("const? {{int}}", "view(array(@int))")
+  expect_type("const? {integer}?", "?(view(integer))")
+  expect_type("const? {integer?}", "view(?(integer))")
+end
+
+function test_obsolete_const_types(_: test.Context)
+  reject_type("{const integer}", "RCurlyType")
+  const variants = {"const ", "const? "}
+  for i = 1, #variants do
+    reject_type(variants[i] .. "{integer: string}", "ConstMap")
+    reject_type(variants[i] .. "{}", "TypeConstArray")
+    reject_type(variants[i] .. "{integer", "RCurlyType")
+  end
+end
+
+function test_map_types(_: test.Context)
+  expect_type("{int: string}", "map(@int,string)")
+  expect_type("{{int:string}:{string:int}}", "map(map(@int,string),map(string,@int))")
+end
+
+function test_option_types(_: test.Context)
+  const inputs = {"integer", "boolean", "float", "string", "Foo", "foo.Bar", "{integer}", "{integer:string}"}
+  const types = {"integer", "boolean", "float", "string", "@Foo", "@foo.Bar", "array(integer)", "map(integer,string)"}
+  for i = 1, #inputs do expect_type(inputs[i] .. "?", "?(" .. types[i] .. ")") end
+  expect_type("{{int:string}:{string:int}}", "map(map(@int,string),map(string,@int))")
+end
+
+function test_grouped_types(_: test.Context)
+  expect_type("(T)", "@T")
+  expect_type("(((T)))", "@T")
+  expect_type("(T)?", "?(@T)")
+  expect_type("((T)?)", "?(@T)")
+  expect_type("(((T?)))", "?(@T)")
+  const text = "local type Wrapped = mod.Item"
+  case parse(text, "grouped.titan").declarations[1].kind when alias(_, ty) then
+    position(ty.span, "grouped.titan", 1, strings.find(text, "mod"))
+    case ty.kind when qualified(_, name) then position(name.span, "grouped.titan", 1, strings.find(text, "Item"))
+    else raise "lost qualified target" end
+  else raise "missing alias" end
+end
+
+local function applied_call(expr: syntax.Expr): syntax.TypeArguments
+  case expr.kind when call(fn) then case fn.kind when type_apply(_, args) then return args end end
+  raise "expected explicit type arguments: " .. expr.span:text()
+end
+
+function test_grouped_containers(_: test.Context)
+  expect_type("({(string): ((T)?)})?", "?(map(string,?(@T)))")
+  expect_type("(const? {(T)})?", "?(view(@T))")
+  expect_type("mod.Box<|{T}?|>", "@mod.Box<?(array(@T))>")
+  test.assert(type_shape(applied_call(expression("make<|T?|>()")).items[1]) == "?(@T)")
+  case expression("item as (T)?").kind when cast(_, ty) then test.assert(type_shape(ty) == "?(@T)")
+  else raise "missing grouped cast" end
+end
+
+function test_optional_callables(_: test.Context)
+  expect_type("function (T?): (U?)", "fn(?(@T))->(?(@U))")
+  expect_type("(function (T): (U))?", "?(fn(@T)->(@U))")
+  expect_type("function (function (T): (U)): (V?)", "fn(fn(@T)->(@U))->(?(@V))")
+end
+
+function test_dense_grouped_lists(_: test.Context)
+  const args = applied_call(expression("make<|function (T): (U?), V?|>()")).items
+  test.assert(#args == 2 and type_list(args) == "fn(@T)->(?(@U)),?(@V)")
+  case args[1].kind when callable(inputs, outputs) then
+    test.assert(#inputs.fixed == 1 and #outputs.fixed == 1 and not inputs.tail and not outputs.tail)
+  else raise "missing callable argument" end
+end
+
+function test_grouped_return_lists(_: test.Context)
+  const decls = parse([[function one(): T? end
+function callback(): (function (T): (U))? end
+function many(): (T, U?, ...: ({V})) end]]).declarations
+  const expected = {"?(@T)", "?(fn(@T)->(@U))", "@T,?(@U),...array(@V)"}
+  for i = 1, 3 do
+    case decls[i].kind when func(_, _, results, _, _, _, tail) then test.assert(type_list(results, tail) == expected[i])
+    else raise "missing result list" end
+  end
+end
+
+function test_grouped_foreign_types(_: test.Context)
+  expect_type("foreign function(int): int", "cfn(C:int)->C:int")
+  expect_type("foreign const *(function(int): int)", "constptr(cfn(C:int)->C:int)")
+  expect_type("owned *(*Item)", "owned(ptr(ptr(C:Item)))")
+  expect_type("function(foreign *int): foreign int", "fn(ptr(C:int))->(C:int)")
+end
+
+function test_malformed_grouped_types(_: test.Context)
+  reject_type("()", "LParenType")
+  reject_type("(T,U)", "RParenTypelist")
+  reject_type("((T,U))", "RParenTypelist")
+  reject_type("(...:T)", "LParenType")
+  reject_type("function(): ()?", "OptionTypeList")
+  reject_type("function(): (T,U)?", "OptionTypeList")
+  reject_type("function(): (...:T)?", "OptionTypeList")
+  reject_type("(T", "RParenTypelist")
+  reject_type("(T)??", "fail")
+end
+
+function test_nested_type_arguments(_: test.Context)
+  expect_type("Pair<|integer, string|>", "@Pair<integer,string>")
+  expect_type("mod.Outer<|mod.Inner<|T|>|>", "@mod.Outer<@mod.Inner<@T>>")
+end
+
+function test_type_application_precedence(_: test.Context)
+  expect_type("Pair<|T, {mod.Item}|>?", "?(@Pair<@T,array(@mod.Item)>)")
+end
+
+function test_plain_nominal_types(_: test.Context)
+  -- An unapplied name cannot accidentally inherit a type argument list.
+  const decls = parse("local direct: Plain = nil\nlocal qualified: mod.Plain = nil").declarations
+  case variable(decls[1]).annotation.kind when named(id) then test.assert(id.text == "Plain") else raise "not a bare name" end
+  case variable(decls[2]).annotation.kind when qualified(mod, id) then test.assert(mod.text == "mod" and id.text == "Plain")
+  else raise "not a qualified name" end
+end
+
+function test_callable_empty(_: test.Context)
+  expect_type("function (): ()", "fn()->()")
+end
+
+function test_callable_one(_: test.Context)
+  expect_type("function (a): (b)", "fn(@a)->(@b)")
+end
+
+function test_callable_many(_: test.Context)
+  expect_type("function (a, b): (c, d, e)", "fn(@a,@b)->(@c,@d,@e)")
+end
+
+function test_callable_single_result(_: test.Context)
+  expect_type("function(a): b", "fn(@a)->(@b)")
+end
+
+function test_callable_nested_results(_: test.Context)
+  const expected = "fn(@a)->(fn(@b)->(@c))"
+  expect_type("function(a): function(b): c", expected)
+  expect_type("function(a): (function(b): c)", expected)
+  expect_type("function (function (a): (b)): (c)", "fn(fn(@a)->(@b))->(@c)")
+  case parse("local function f(): function (a): (function (b): (c)) end").declarations[1].kind
+  when func(_, _, results) then test.assert(type_shape(results[1]) == expected) else raise "missing callable return" end
+end
+
+function test_callable_precedence(_: test.Context)
+  expect_type("function (a, function (b): (c), d): (e)", "fn(@a,fn(@b)->(@c),@d)->(@e)")
+end

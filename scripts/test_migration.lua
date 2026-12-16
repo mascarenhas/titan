@@ -371,8 +371,7 @@ local function port(row, original, fixtures, logs)
         "stress_file", "exclusive_file" } do
         assert(row[field] == original[field], "changed " .. field .. ": " .. id)
     end
-    assert(original.baseline == revision and original.status == "unreviewed" and row.status == "ported"
-        and row.retirement_reason == json.null, "invalid port status: " .. id)
+    assert(original.baseline == revision and original.status == "unreviewed", "invalid baseline: " .. id)
     if row.repeated_label then
         local key = row.fixture_key
         assert(text(key), "missing fixture key: " .. id)
@@ -383,6 +382,18 @@ local function port(row, original, fixtures, logs)
     else
         assert(row.fixture_key == original.fixture_key, "changed fixture key: " .. id)
     end
+    -- A request is for reviewer adjudication, never a pass. A port may also
+    -- document a defunct subassertion while proving the retained behavior.
+    if row.status == "retirement_requested" then
+        assert(text(row.retirement_reason), "missing retirement reason: " .. id)
+        for _, field in ipairs { "replacement_ids", "preserved_observations", "evidence" } do
+            assert(getmetatable(row[field]) == getmetatable(json.array()) and #row[field] == 0,
+                "retirement request contains execution claims: " .. id)
+        end
+        return
+    end
+    assert(row.status == "ported" and (row.retirement_reason == json.null or text(row.retirement_reason)),
+        "invalid port status: " .. id)
     for _, observation in ipairs(nonempty(row.preserved_observations, id)) do
         assert(text(observation), "empty observation: " .. id)
     end
@@ -409,7 +420,7 @@ local function port(row, original, fixtures, logs)
 end
 
 local function annotations(baseline, path)
-    local rows, fixtures, logs = {}, {}, {}
+    local rows, fixtures, logs, retirements = {}, {}, {}, 0
     for line in io.lines(path) do
         local row = json.decode(line)
         assert(text(row.id) and not rows[row.id], "missing or duplicate annotation ID: " .. tostring(row.id))
@@ -422,11 +433,13 @@ local function annotations(baseline, path)
         local row = rows[original.id]
         if row then
             port(row, original, fixtures, logs)
+            if row.status == "retirement_requested" then retirements = retirements + 1 end
             rows[original.id] = nil
         end
     end
     assert(not next(rows), "unknown annotation ID: " .. tostring(next(rows)))
-    print(("%d ported registrations, %d verified run logs"):format(count, size(logs)))
+    print(("%d ported registrations, %d verified run logs, %d retirement requests")
+        :format(count - retirements, size(logs), retirements))
 end
 
 local function self_test()
