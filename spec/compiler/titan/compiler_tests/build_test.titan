@@ -73,6 +73,11 @@ function MockStage:compile_c(sources: const {string}, _: checker.ForeignConfig?,
   return diagnostic.Result.ok(out as const {build.CompiledC})
 end
 
+function MockStage:link_reuse(_: build.Product, _: const {string}, _: string, _: boolean,
+                              _: diagnostic.Cancel): diagnostic.Result<|(const {string})?|>
+  return diagnostic.Result.ok(nil)
+end
+
 function MockStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
                         _: string?, _: const {types.LinkInput}, _: (const {backend.ObjectFile})?,
                         _: (const {build.LinkArg})?, _: boolean?,
@@ -241,6 +246,11 @@ end
 function GuardedStage:compile_c(_: const {string}, _: checker.ForeignConfig?, _: boolean, _: boolean,
                                 _: diagnostic.Cancel): diagnostic.Result<|const {build.CompiledC}|>
   return diagnostic.Result.ok({})
+end
+
+function GuardedStage:link_reuse(_: build.Product, _: const {string}, _: string, _: boolean,
+                                 _: diagnostic.Cancel): diagnostic.Result<|(const {string})?|>
+  return diagnostic.Result.ok(nil)
 end
 
 function GuardedStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
@@ -524,4 +534,112 @@ function test_no_uv_bootstrap_forwards_to_launcher_and_enforces_program_mode(_: 
          active)
   when ok() then else raise "expected --test --no-uv-bootstrap build to succeed" end
   test.assert(emitter.launcher_calls == 3 and emitter.last_entry == "titan.test.runner" and emitter.last_skip == true)
+end
+
+local record ReuseStage
+  const c_path: string
+  const c_digest: string
+  const hit_outputs: (const {string})?
+  last_image_key: string?
+  last_cacheable: boolean?
+  link_calls: integer
+end
+
+function ReuseStage:protect(_: string): diagnostic.Result<|boolean|>
+  return diagnostic.Result.ok(true)
+end
+
+function ReuseStage:object(_: types.InterfaceSnapshot, files: backend.ObjectSet,
+                           _: backend.ObjectSet?, _: boolean): diagnostic.Result<|string|>
+  return diagnostic.Result.ok(files.primary.name)
+end
+
+function ReuseStage:launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
+  return diagnostic.Result.ok(file.name)
+end
+
+function ReuseStage:compile_c(sources: const {string}, _: checker.ForeignConfig?, _: boolean, _: boolean,
+                              _: diagnostic.Cancel): diagnostic.Result<|const {build.CompiledC}|>
+  const out: {build.CompiledC} = {}
+  for i = 1, #sources do
+    out[i] = build.CompiledC(self.c_path, self.c_path, self.c_digest, true)
+  end
+  return diagnostic.Result.ok(out as const {build.CompiledC})
+end
+
+function ReuseStage:link_reuse(_: build.Product, _: const {string}, image_key: string, cacheable: boolean,
+                               _: diagnostic.Cancel): diagnostic.Result<|(const {string})?|>
+  self.last_image_key = image_key
+  self.last_cacheable = cacheable
+  if cacheable then return diagnostic.Result.ok(self.hit_outputs) end
+  return diagnostic.Result.ok(nil)
+end
+
+function ReuseStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
+                         _: string?, _: const {types.LinkInput}, _: (const {backend.ObjectFile})?,
+                         _: (const {build.LinkArg})?, _: boolean?,
+                         _: (const {string})?): diagnostic.Result<|const {string}|>
+  self.link_calls = self.link_calls + 1
+  return diagnostic.Result.ok({"out/app.mjs"})
+end
+
+function ReuseStage:publish(_: diagnostic.Cancel): diagnostic.Result<|const {string}|>
+  return diagnostic.Result.ok({})
+end
+
+function ReuseStage:close() end
+
+local record ReuseTools
+  const stage: ReuseStage
+end
+
+function ReuseTools:lock(_: string, _: build.Product, _: diagnostic.Cancel): diagnostic.Result<|build.Stage|>
+  return diagnostic.Result.ok(self.stage)
+end
+
+function ReuseTools:close() end
+
+function test_final_link_reuse_skips_runner_and_keeps_image_key_path_free(_: test.Context)
+  const test_api = "record Context end\nrecord Case end\nfunction Case.new(_: string, _: string, _: function(Context)): Case return {} end\nfunction run(_: {string}, _: {Case}): integer return 0 end\n"
+  const files = resolver.memory({
+    ["src/app.titan"] = "function main(_: {string}): integer return 0 end\n",
+    ["src/titan/test.titan"] = test_api,
+    ["src/suite_test.titan"] = "local t = import \"test\"\nfunction test_one(_: t.Context) end\n",
+  })
+
+  -- 1. Two completely different C cache paths with the same C object digest produce identical image_key (#1932).
+  const digest = strings.rep("d", 32)
+  const s1 = ReuseStage("/rootA/.native/aaaa.o", digest, nil, nil, nil, 0)
+  const s2 = ReuseStage("/rootB/.native/bbbb.o", digest, nil, nil, nil, 0)
+  const e1 = CaptureEmitter(nil, nil, nil, 0)
+  const e2 = CaptureEmitter(nil, nil, nil, 0)
+  const req1 = build.Request({"app"}, "out", build.Product.infer(false), true, false, nil, nil, false, nil, 1, false, nil, {"a.c"})
+  const req2 = build.Request({"app"}, "out", build.Product.infer(false), true, false, nil, nil, false, nil, 1, false, nil, {"b.c"})
+  case build.run(files, {"src"}, {}, nil, build.Services(wasm_pack_full(), e1, ReuseTools(s1)), req1, active)
+  when ok() then else raise "expected s1 ok" end
+  case build.run(files, {"src"}, {}, nil, build.Services(wasm_pack_full(), e2, ReuseTools(s2)), req2, active)
+  when ok() then else raise "expected s2 ok" end
+  test.assert(s1.last_image_key ~= nil and s1.last_image_key == s2.last_image_key)
+  test.assert(s1.last_cacheable == true and s1.link_calls == 1)
+
+  -- 2. On a --test --incremental link_reuse hit, neither titan.test.runner launcher nor Stage:link runs.
+  const hit_stage = ReuseStage("/rootA/.native/aaaa.o", digest, {"out/suite_test.mjs"}, nil, nil, 0)
+  const hit_emit = CaptureEmitter(nil, nil, nil, 0)
+  const hit_req = build.Request({"suite_test"}, "out", build.Product.infer(false), true, false, nil, nil, false, nil, 1, true)
+  case build.run(files, {"src"}, {}, nil, build.Services(wasm_pack_full(), hit_emit, ReuseTools(hit_stage)), hit_req, active)
+  when ok(rep) then
+    test.assert(hit_stage.last_cacheable == true)
+    test.assert(hit_stage.link_calls == 0, "final-link hit must skip Stage:link")
+    test.assert(hit_emit.launcher_calls == 0, "final-link hit must skip emitter:launcher")
+    test.assert(#rep.outputs == 1 and rep.outputs[1] == "out/suite_test.mjs")
+  else raise "expected --test hit ok" end
+
+  -- 3. Non-incremental and --no-source-records mark link_reuse non-cacheable.
+  const noninc = ReuseStage("/rootA/.native/aaaa.o", digest, {"out/app.mjs"}, nil, nil, 0)
+  const noninc_emit = CaptureEmitter(nil, nil, nil, 0)
+  case build.run(files, {"src"}, {}, nil, build.Services(wasm_pack_full(), noninc_emit, ReuseTools(noninc)),
+                 build.Request({"app"}, "out", build.Product.infer(false), false), active)
+  when ok() then
+    test.assert(noninc.last_cacheable == false and noninc.link_calls == 1)
+  else raise "expected non-incremental ok" end
 end

@@ -372,7 +372,7 @@ local function c_compile_args(pack: target.TargetPack, chain: target.Toolchain,
     args[#args + 1] = spec.features[i]
   end
   case spec.profile
-  when validation() then args[#args + 1] = "-O0"; args[#args + 1] = "-g"
+  when validation() then args[#args + 1] = "-O0"; args[#args + 1] = "-g"; args[#args + 1] = "-fdebug-compilation-dir=."
   when production() then args[#args + 1] = "-O2"
   end
   case spec.object_format
@@ -515,6 +515,7 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
           self:claim_existing(final_obj)
           self:claim_existing(final_cert)
           self:claim_existing(final_dep)
+          self:track_linked(final_obj, expected_obj)
           return CompiledC(final_obj, final_obj, expected_obj, true)
         end
       end
@@ -553,6 +554,7 @@ local function Transaction:compile_c_one(files: resolver.Files, native_dir: stri
     fs.write_file(self:reserve(final_cert), native_cert_magic .. input_digest .. obj_digest .. "\0\0\0\0")
   end
   fs.write_file(self:reserve(final_dep), dep_output)
+  self:track_linked(staged, obj_digest)
   return CompiledC(final_obj, staged, obj_digest, false)
 end
 

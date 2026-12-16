@@ -94,6 +94,8 @@ interface Stage
   function launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
   function compile_c(sources: const {string}, config: checker.ForeignConfig?, incremental: boolean,
                      omit_records: boolean, cancel: diagnostic.Cancel): diagnostic.Result<|const {CompiledC}|>
+  function link_reuse(product: Product, roots: const {string}, image_key: string, cacheable: boolean,
+                      cancel: diagnostic.Cancel): diagnostic.Result<|(const {string})?|>
   function link(product: Product, roots: const {string}, inputs: const {string}, cancel: diagnostic.Cancel,
                 image_key: string?, exported: const {types.LinkInput},
                 support: (const {backend.ObjectFile})?,
@@ -160,6 +162,8 @@ local record Job
   const reused: {string}
   const inputs: {string}
   const link_key: sha256.Context
+  const runner_source: string?
+  synthetic_item: resolver.SourceModule?
   entry: string?
   exported: types.LinkGroup?
   link: boolean
@@ -253,7 +257,6 @@ end
 local function Job:commit_object(entry: Built)
   if entry.synthetic then
     if entry.stripped then
-      self:hash_object(entry.stripped)
       const file = backend.ObjectFile("titan_test_runner.o", entry.stripped.primary.bytes)
       self.inputs[#self.inputs + 1] = take<|string|>(self.stage:launcher(file))
       for i = 1, #entry.stripped.companions do
@@ -282,17 +285,20 @@ local function Job:build_objects()
       if self.obligations:check_only(item.unit.name) then
         self.rechecked[#self.rechecked + 1] = item.unit.name
       else
-        const filename = item.unit.output_stem .. ".o"
-        const synthetic = self.request.test_build and item.checked.name == test_runner_module
-        local files: backend.ObjectSet?, recipe: Recipe?
-        if not synthetic and not self.request.omit_source_records then
-          recipe = self:recipe(item)
-          if self.request.incremental then files = self:restore(item, filename, recipe) end
+        if self.request.test_build and item.checked.name == test_runner_module then
+          self.synthetic_item = item
+        else
+          const filename = item.unit.output_stem .. ".o"
+          local files: backend.ObjectSet?, recipe: Recipe?
+          if not self.request.omit_source_records then
+            recipe = self:recipe(item)
+            if self.request.incremental then files = self:restore(item, filename, recipe) end
+          end
+          const reused = files ~= nil
+          if not files then files = self:compile(item, recipe, self.cancel) end
+          checkpoint(self.cancel)
+          self:commit_object(self:finish_object(item, filename, files, reused, false))
         end
-        const reused = files ~= nil
-        if not files then files = self:compile(item, recipe, self.cancel) end
-        checkpoint(self.cancel)
-        self:commit_object(self:finish_object(item, filename, files, reused, synthetic))
       end
     end
     return
@@ -304,17 +310,18 @@ local function Job:build_objects()
     const item = self.graph.ordered[i]
     if self.obligations:check_only(item.unit.name) then
       self.rechecked[#self.rechecked + 1] = item.unit.name
+    elseif self.request.test_build and item.checked.name == test_runner_module then
+      self.synthetic_item = item
     else
       total = total + 1
       const filename = item.unit.output_stem .. ".o"
-      const synthetic = self.request.test_build and item.checked.name == test_runner_module
       local files: backend.ObjectSet?, recipe: Recipe?
-      if not synthetic and not self.request.omit_source_records then
+      if not self.request.omit_source_records then
         recipe = self:recipe(item)
         if self.request.incremental then files = self:restore(item, filename, recipe) end
       end
       if files then built[total] = self:finish_object(item, filename, files, true, false)
-      else misses[#misses + 1] = Work(total, item, filename, recipe, synthetic) end
+      else misses[#misses + 1] = Work(total, item, filename, recipe, false) end
     end
   end
   local workers = #misses
@@ -379,41 +386,77 @@ local function Job:finish(): Report
     const compiled = take(self.stage:compile_c(c_inputs, self.options and self.options.foreign_config,
                                                self.request.incremental, self.request.omit_source_records, self.cancel))
     const linked: {string: boolean} = {}
+    local c_index = 0
     for i = 1, #compiled do
       const entry = compiled[i]
       c_objects[i] = entry.path
       if self.link and not linked[entry.path] then
         linked[entry.path] = true
-        token(self.link_key, path.basename(entry.path))
+        c_index = c_index + 1
+        -- Hash only the compiled C object digest and ordinal, never the
+        -- absolute-path-derived cache basename, so browser image_key stays path-free.
+        count(self.link_key, c_index)
         token(self.link_key, entry.digest)
         self.inputs[#self.inputs + 1] = entry.link_path
       end
     end
   end
+  local reused_outputs: (const {string})?
   if self.link then
-    if extra then
-      for i = 1, #extra.paths do self.inputs[#self.inputs + 1] = extra.paths[i] end
-    end
     const provider_archives = self:external_inputs()
-    local key: string?
-    if self.entry then
-      const modules = self.modules as const {backend.Module}
-      case self.services.pack.spec.object_format when wasm() then key = self.link_key:finish() end
-      const launcher = take(self.services.emitter:launcher(self.entry, modules, self.cancel, key,
-                                                           self.request.no_uv_bootstrap))
-      checkpoint(self.cancel)
-      self.inputs[#self.inputs + 1] = take<|string|>(self.stage:launcher(launcher))
+    const exported = self:exported_inputs()
+    count(self.link_key, #exported)
+    for i = 1, #exported do
+      case exported[i]
+      when library(name) then token(self.link_key, "el:" .. name)
+      when framework(name) then token(self.link_key, "ef:" .. name) end
     end
-    take(self.stage:link(self:product(), self.roots, self.inputs as const {string}, self.cancel, key,
-                         self:exported_inputs(), support and support.members, self.request.native_links,
-                         self.request.test_build, provider_archives))
+    const image_key = self.link_key:finish()
+    const product = self:product()
+    const has_opaque_flags = self.request.native_links ~= nil and #(self.request.native_links as const {LinkArg}) > 0
+    const cacheable = self.request.incremental and not self.request.omit_source_records and not has_opaque_flags
+    reused_outputs = take(self.stage:link_reuse(product, self.roots, image_key, cacheable, self.cancel))
+    if not reused_outputs then
+      const synth? = self.synthetic_item
+      if synth then
+        const files = self:compile(synth, nil, self.cancel)
+        checkpoint(self.cancel)
+        self:commit_object(self:finish_object(synth, synth.unit.output_stem .. ".o", files, false, true))
+      end
+      if extra then
+        for i = 1, #extra.paths do self.inputs[#self.inputs + 1] = extra.paths[i] end
+      end
+      local key: string?
+      if self.entry then
+        const modules = self.modules as const {backend.Module}
+        case self.services.pack.spec.object_format when wasm() then key = image_key end
+        const launcher = take(self.services.emitter:launcher(self.entry, modules, self.cancel, key,
+                                                             self.request.no_uv_bootstrap))
+        checkpoint(self.cancel)
+        self.inputs[#self.inputs + 1] = take<|string|>(self.stage:launcher(launcher))
+      end
+      take(self.stage:link(product, self.roots, self.inputs as const {string}, self.cancel, key,
+                           exported, support and support.members, self.request.native_links,
+                           self.request.test_build, provider_archives))
+    end
   end
   checkpoint(self.cancel)
   self:revalidate()
   if support then support:revalidate(self.files, self.cancel) end
   if extra then extra:revalidate(self.files, self.cancel) end
   checkpoint(self.cancel)
-  const outputs = take(self.stage:publish(self.cancel))
+  const published = take(self.stage:publish(self.cancel))
+  local outputs = published
+  if reused_outputs and #reused_outputs > 0 then
+    if #published == 0 then
+      outputs = reused_outputs
+    else
+      const merged: {string} = {}
+      for i = 1, #published do merged[#merged + 1] = published[i] end
+      for i = 1, #reused_outputs do merged[#merged + 1] = reused_outputs[i] end
+      outputs = merged as const {string}
+    end
+  end
   return Report(self.compiled as const {string}, self.reused as const {string}, self.rechecked as const {string},
                 outputs, {}, c_objects as const {string})
 end
@@ -484,6 +527,7 @@ function run(files: resolver.Files, source_roots: const {string}, binary_roots: 
                                       effective))
   const problems = graph:diagnostics()
   if #problems > 0 then return diagnostic.Result.failed(problems) end
+  local runner_source: string?
   if request.test_build then
     for i = 1, #graph.bindings do
       if graph.bindings[i].name == test_runner_module then
@@ -493,8 +537,9 @@ function run(files: resolver.Files, source_roots: const {string}, binary_roots: 
     local link_tests = true
     case request.product when objects() then link_tests = false end
     if link_tests then
-      const runner_source = render_test_runner(discover_tests(graph))
-      const synthetic_file = source.SourceFile("<test-runner>", "<test-runner>", runner_source, 0)
+      const rendered = render_test_runner(discover_tests(graph))
+      runner_source = rendered
+      const synthetic_file = source.SourceFile("<test-runner>", "<test-runner>", rendered, 0)
       graph = take(graph:extend_synthetic(files, test_runner_module, synthetic_file, queries, cancel, providers))
       const runner_problems = graph:diagnostics()
       if #runner_problems > 0 then return diagnostic.Result.failed(runner_problems) end
@@ -504,7 +549,8 @@ function run(files: resolver.Files, source_roots: const {string}, binary_roots: 
     request = request, services = services, cancel = cancel, files = files, source_roots = source_roots, queries = queries,
     options = effective, stage = stage, reader = reader, obligations = nil, rechecked = {},
     graph = graph, roots = roots, by_name = {}, providers = {}, projections = {}, modules = {}, compiled = {},
-    reused = {}, inputs = {}, link_key = sha256.Context(), entry = nil, link = true,
+    reused = {}, inputs = {}, link_key = sha256.Context(), runner_source = runner_source, synthetic_item = nil,
+    entry = nil, link = true,
   }
   return diagnostic.Result.ok(job:finish())
 catch

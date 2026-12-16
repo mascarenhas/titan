@@ -1,0 +1,523 @@
+#!/usr/bin/env node
+// End-to-end live gate for m4-final-link-cert (#1925, #1928, #1929, #1931, #1932):
+//  1. Zero-link & zero-LLVM no-op reuse on Linux executables, Linux libraries,
+//     --test executables (skipping synthetic runner), Browser JSPI executables,
+//     and physical-parent symlink aliases (L163, L173, L675, L710).
+//  2. Output integrity invalidation: modified/deleted outputs & companions,
+//     stripped execute bit, leaf symlink refusal, malformed/unreadable certs,
+//     read-only .titan-links rollback, local tool replacement, and opaque flags.
+//  3. Linked-input drift refusal (#1925 B1 / probe.sh): mid-link mutation of
+//     warm .native/<sha>.o, staged stripped app.o, and linker symlink retarget
+//     abort with ChangedInput preserving prior executable; unchanged touch commits.
+//  4. Path-independent embedded browser image_key (#1931, #1932): byte-identical
+//     .wasm + .wasm.trace.gz across two distinct source/output roots for BOTH
+//     pure Titan and --c-source browser builds.
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import {
+  chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
+  readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
+} from 'node:fs';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { runCases } from './compiler_cases.mjs';
+
+const [outArg, driverArg, linuxPackArg, browserPackArg, llvmWorkerArg, queryWorkerArg, browserSdkArg] =
+  process.argv.slice(2);
+assert(browserSdkArg,
+  'usage: check_final_link_cert.mjs OUT DRIVER LINUX_PACK BROWSER_PACK LLVM_WORKER QUERY_WORKER BROWSER_SDK');
+
+const outRoot = resolve(outArg);
+mkdirSync(outRoot, { recursive: true });
+const root = mkdtempSync(join(outRoot, 'final-link-'));
+const driver = resolve(driverArg);
+const linuxPack = resolve(linuxPackArg);
+const browserPack = resolve(browserPackArg);
+const realLlvm = resolve(llvmWorkerArg);
+const queryWorker = resolve(queryWorkerArg);
+const browserSdk = resolve(browserSdkArg);
+
+const bindir = execFileSync('llvm-config', ['--bindir'], { encoding: 'utf8' }).trim();
+const realClang = join(bindir, 'clang');
+const realAr = join(bindir, 'llvm-ar');
+const realLld = existsSync(join(bindir, 'ld.lld'))
+  ? join(bindir, 'ld.lld')
+  : execFileSync('sh', ['-c', 'command -v ld.lld'], { encoding: 'utf8' }).trim();
+const realOpt = execFileSync('sh', ['-c', 'command -v wasm-opt'], { encoding: 'utf8' }).trim();
+const resources = execFileSync(realClang, ['-print-resource-dir'], { encoding: 'utf8' }).trim();
+const wasiClang = process.env.WASI_SDK_PATH ? join(process.env.WASI_SDK_PATH, 'bin', 'clang') : realClang;
+const wasiResources = execFileSync(wasiClang, ['-print-resource-dir'], { encoding: 'utf8' }).trim();
+
+function write(rel, content) {
+  const full = join(root, rel);
+  mkdirSync(join(full, '..'), { recursive: true });
+  writeFileSync(full, content);
+  return full;
+}
+
+function writeExec(rel, content) {
+  const full = write(rel, content);
+  chmodSync(full, 0o755);
+  return full;
+}
+
+function countLines(file) {
+  if (!existsSync(file)) return 0;
+  const text = readFileSync(file, 'utf8').trim();
+  return text === '' ? 0 : text.split('\n').length;
+}
+
+function certFiles(outDir) {
+  const dir = join(outDir, '.titan-links');
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).filter(f => f.endsWith('.cert')).map(f => join(dir, f));
+}
+
+function stageDirs(dir) {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).filter(f => f.startsWith('.titan-stage-'));
+}
+
+function runCli(args, status = 0, pack = linuxPack, extraEnv = {}, cwd = root) {
+  const env = {
+    ...process.env,
+    TITAN_CLANG: realClang,
+    TITAN_CLANG_RESOURCES: resources,
+    TITAN_LLD: realLld,
+    TITAN_AR: realAr,
+    TITAN_CLANG_WORKER: queryWorker,
+    TITAN_LLVM_WORKER: realLlvm,
+    TITAN_BROWSER_SDK: browserSdk,
+    ...extraEnv,
+  };
+  const res = spawnSync(driver, ['--target-pack', pack, ...args], { cwd, env, encoding: 'utf8' });
+  if (res.error) throw res.error;
+  assert.equal(res.status, status, `${args.join(' ')}: ${res.stderr || res.stdout}`);
+  return res;
+}
+
+function runExe(exe, expected, extraEnv = {}) {
+  const res = spawnSync(exe, [], { cwd: root, env: { ...process.env, ...extraEnv }, encoding: 'utf8' });
+  if (res.error) throw res.error;
+  assert.equal(res.status, expected, `${exe}: ${res.stderr || res.stdout}`);
+}
+
+async function runBrowser(mjsPath) {
+  const { default: create } = await import(`${pathToFileURL(mjsPath).href}?t=${Date.now()}-${Math.random()}`);
+  const app = create({ requireTrace: true });
+  try {
+    const res = await app.run([]);
+    assert.equal(app.trace.state, 'ready');
+    return res;
+  } finally {
+    await app.dispose();
+  }
+}
+
+// Shared counting tool wrappers (pass --version / -E / -c transparently, count link/ar/llvm calls).
+const ccCount = join(root, 'counts/cc-link.log');
+const arCount = join(root, 'counts/ar.log');
+const llvmCount = join(root, 'counts/llvm.log');
+mkdirSync(join(root, 'counts'), { recursive: true });
+
+const countCC = writeExec('bin/count-cc', `#!/usr/bin/env bash
+set -eu
+for a in "$@"; do
+  case "$a" in -E|-c|--version|-print-resource-dir) exec "${realClang}" "$@" ;; esac
+done
+echo link >> "${ccCount}"
+exec "${realClang}" "$@"
+`);
+const countWasiCC = writeExec('bin/count-wasi-cc', `#!/usr/bin/env bash
+set -eu
+for a in "$@"; do
+  case "$a" in -E|-c|--version|-print-resource-dir) exec "${wasiClang}" "$@" ;; esac
+done
+echo link >> "${ccCount}"
+exec "${wasiClang}" "$@"
+`);
+const countAr = writeExec('bin/count-ar', `#!/usr/bin/env bash
+set -eu
+for a in "$@"; do
+  case "$a" in --version) exec "${realAr}" "$@" ;; esac
+done
+echo ar >> "${arCount}"
+exec "${realAr}" "$@"
+`);
+const countLlvm = writeExec('bin/count-llvm', `#!/usr/bin/env bash
+set -eu
+echo llvm >> "${llvmCount}"
+exec "${realLlvm}" "$@"
+`);
+
+const logPath = join(outRoot, 'final-link-cert.log');
+
+await runCases(logPath, [
+  ['cli.final_link.test_zero_link_noop_reuse_and_parent_alias', async () => {
+    // 1. Linux executable + parent-directory symlink alias (L163, L173, L675).
+    write('src-noop/app.titan', 'function main(_: {string}): integer return 42 end\n');
+    const outDir = join(root, 'out-noop');
+    const exe = join(outDir, 'app');
+    const env = { TITAN_CLANG: countCC, TITAN_AR: countAr, TITAN_LLVM_WORKER: countLlvm };
+
+    const c0 = countLines(ccCount);
+    const l0 = countLines(llvmCount);
+    runCli(['-t', 'src-noop', '--incremental', '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, env);
+    assert.equal(countLines(ccCount), c0 + 1, 'cold exe must link once');
+    assert(countLines(llvmCount) > l0, 'cold exe must run LLVM');
+    assert.equal(certFiles(outDir).length, 1, 'must write one .titan-links/*.cert');
+    runExe(exe, 42);
+
+    const past = new Date(Date.now() - 60_000);
+    utimesSync(exe, past, past);
+    const savedMtime = statSync(exe).mtimeMs;
+
+    // Warm repeat: ZERO link jobs, ZERO LLVM jobs, executable mtime untouched!
+    const c1 = countLines(ccCount);
+    const l1 = countLines(llvmCount);
+    runCli(['-t', 'src-noop', '--incremental', '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, env);
+    assert.equal(countLines(ccCount), c1, 'warm hit must run ZERO link jobs');
+    assert.equal(countLines(llvmCount), l1, 'warm hit must run ZERO LLVM jobs');
+    assert.equal(statSync(exe).mtimeMs, savedMtime, 'warm hit must not rewrite executable');
+
+    // Physical-parent symlink alias reuses exact same final link cert (L173)!
+    const aliasDir = join(root, 'out-noop-alias');
+    symlinkSync(outDir, aliasDir);
+    runCli(['-t', 'src-noop', '--incremental', '-o', aliasDir, '--exe', join(aliasDir, 'app'), 'app'], 0, linuxPack, env);
+    assert.equal(countLines(ccCount), c1, 'parent-symlink alias must hit final link cert');
+    assert.equal(countLines(llvmCount), l1, 'parent-symlink alias must run ZERO LLVM jobs');
+    assert.equal(statSync(exe).mtimeMs, savedMtime);
+
+    // 2. Linux library (.a + .so) zero-link & zero-archiver no-op reuse.
+    write('src-noop/libmod.titan', 'function val(): integer return 9 end\n');
+    const libOut = join(root, 'out-lib');
+    const a0 = countLines(arCount);
+    const lc0 = countLines(ccCount);
+    runCli(['-t', 'src-noop', '--incremental', '-o', libOut, 'libmod'], 0, linuxPack, env);
+    assert.equal(countLines(arCount), a0 + 1);
+    assert.equal(countLines(ccCount), lc0 + 1);
+    const libA = join(libOut, 'libmod.a');
+    const libSo = join(libOut, 'libmod.so');
+    utimesSync(libA, past, past);
+    utimesSync(libSo, past, past);
+    const aMtime = statSync(libA).mtimeMs;
+    const soMtime = statSync(libSo).mtimeMs;
+
+    const a1 = countLines(arCount);
+    const lc1 = countLines(ccCount);
+    const ll1 = countLines(llvmCount);
+    runCli(['-t', 'src-noop', '--incremental', '-o', libOut, 'libmod'], 0, linuxPack, env);
+    assert.equal(countLines(arCount), a1, 'warm library hit must skip archiver');
+    assert.equal(countLines(ccCount), lc1, 'warm library hit must skip shared linker');
+    assert.equal(countLines(llvmCount), ll1, 'warm library hit must skip LLVM');
+    assert.equal(statSync(libA).mtimeMs, aMtime);
+    assert.equal(statSync(libSo).mtimeMs, soMtime);
+
+    // Deleting .so alone invalidates library cert and rebuilds cleanly from reused .o!
+    rmSync(libSo);
+    runCli(['-t', 'src-noop', '--incremental', '-o', libOut, 'libmod'], 0, linuxPack, env);
+    assert(existsSync(libSo), 'missing library output must be restored');
+    assert.equal(countLines(arCount), a1 + 1);
+    assert.equal(countLines(ccCount), lc1 + 1);
+
+    // 3. --test executable skips synthetic runner LLVM + link on repeat, keeps separate targets (L710).
+    write('src-test/titan/test.titan', [
+      'record Context hits: integer end',
+      'record Case const name: string const owner: string const fn: function(Context) end',
+      'function Case.new(o: string, n: string, f: function(Context)): Case return { name = n, owner = o, fn = f } end',
+      'function run(_: {string}, cases: {Case}): integer',
+      '  const c = Context(0)',
+      '  for i = 1, #cases do cases[i].fn(c) end',
+      '  return c.hits',
+      'end',
+      '',
+    ].join('\n'));
+    write('src-test/suite_test.titan', 'local t = import "test"\nfunction test_one(c: t.Context) c.hits = c.hits + 7 end\n');
+    const testOut = join(root, 'out-test');
+    const testExe1 = join(testOut, 'runner1');
+    const testExe2 = join(testOut, 'runner2');
+    runCli(['-t', 'src-test', '--incremental', '--test', '-o', testOut, '--exe', testExe1, 'suite_test'], 0, linuxPack, env);
+    runExe(testExe1, 7);
+    utimesSync(testExe1, past, past);
+    const tMtime = statSync(testExe1).mtimeMs;
+
+    const tc1 = countLines(ccCount);
+    const tl1 = countLines(llvmCount);
+    runCli(['-t', 'src-test', '--incremental', '--test', '-o', testOut, '--exe', testExe1, 'suite_test'], 0, linuxPack, env);
+    assert.equal(countLines(ccCount), tc1, 'warm --test hit must run ZERO link jobs');
+    assert.equal(countLines(llvmCount), tl1, 'warm --test hit must skip titan.test.runner & launcher LLVM');
+    assert.equal(statSync(testExe1).mtimeMs, tMtime);
+
+    // Separate --exe target reuses suite_test.o and links runner2 without clobbering runner1's cert!
+    runCli(['-t', 'src-test', '--incremental', '--test', '-o', testOut, '--exe', testExe2, 'suite_test'], 0, linuxPack, env);
+    assert.equal(countLines(ccCount), tc1 + 1);
+    assert.equal(certFiles(testOut).length, 2, 'two test targets must hold two distinct certs');
+    runExe(testExe2, 7);
+    // runner1 STILL hits its own cert!
+    const tc2 = countLines(ccCount);
+    runCli(['-t', 'src-test', '--incremental', '--test', '-o', testOut, '--exe', testExe1, 'suite_test'], 0, linuxPack, env);
+    assert.equal(countLines(ccCount), tc2, 'runner1 cert must remain intact after runner2 build');
+
+    // 4. Browser executable zero-link no-op reuse + companion invalidation.
+    const webOut = join(root, 'out-web');
+    const webMjs = join(webOut, 'app.mjs');
+    const webEnv = {
+      TITAN_CLANG: countWasiCC,
+      TITAN_CLANG_RESOURCES: wasiResources,
+      TITAN_LLVM_WORKER: countLlvm,
+      WASI_SDK_PATH: '',
+    };
+    const wc0 = countLines(ccCount);
+    runCli(['-T', 'browser', '-t', 'src-noop', '--incremental', '-o', webOut, '--exe', webMjs, 'app'], 0, browserPack, webEnv);
+    assert.equal(countLines(ccCount), wc0 + 1);
+    const wRes = await runBrowser(webMjs);
+    assert.equal(wRes.kind, 'returned');
+    assert.equal(wRes.status, 42);
+
+    const wc1 = countLines(ccCount);
+    const wl1 = countLines(llvmCount);
+    runCli(['-T', 'browser', '-t', 'src-noop', '--incremental', '-o', webOut, '--exe', webMjs, 'app'], 0, browserPack, webEnv);
+    assert.equal(countLines(ccCount), wc1, 'warm browser hit must skip wasm link');
+    assert.equal(countLines(llvmCount), wl1, 'warm browser hit must skip LLVM');
+
+    // Removing companion .wasm.trace.gz invalidates browser cert and restores it!
+    const traceGz = join(webOut, 'app.wasm.trace.gz');
+    rmSync(traceGz);
+    runCli(['-T', 'browser', '-t', 'src-noop', '--incremental', '-o', webOut, '--exe', webMjs, 'app'], 0, browserPack, webEnv);
+    assert(existsSync(traceGz), 'missing browser trace companion must trigger relink');
+    assert.equal(countLines(ccCount), wc1 + 1);
+  }],
+
+  ['cli.final_link.test_invalidation_certs_rollback_and_tools', () => {
+    write('src-inv/app.titan', 'function main(_: {string}): integer return 19 end\n');
+    const outDir = join(root, 'out-inv');
+    const exe = join(outDir, 'app');
+    const env = { TITAN_CLANG: countCC, TITAN_LLVM_WORKER: countLlvm };
+
+    runCli(['-t', 'src-inv', '--incremental', '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, env);
+    runExe(exe, 19);
+    const [certPath] = certFiles(outDir);
+    assert(certPath, 'expected cert file');
+
+    // (a) Tampered output bytes -> miss + restore (L317/L1441).
+    writeFileSync(exe, 'tampered');
+    const c1 = countLines(ccCount);
+    runCli(['-t', 'src-inv', '--incremental', '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, env);
+    assert.equal(countLines(ccCount), c1 + 1);
+    runExe(exe, 19);
+
+    // (b) Stripped execute bit (chmod 0644) -> miss + restore 0755 (L333).
+    chmodSync(exe, 0o644);
+    const c2 = countLines(ccCount);
+    runCli(['-t', 'src-inv', '--incremental', '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, env);
+    assert.equal(countLines(ccCount), c2 + 1);
+    assert.notEqual(statSync(exe).mode & 0o111, 0);
+    runExe(exe, 19);
+
+    // (c) Leaf symlink substitution -> miss & publish refuses non-regular leaf (L272/L325).
+    const orig = join(outDir, 'orig-app');
+    renameSync(exe, orig);
+    symlinkSync(orig, exe);
+    const symBad = runCli(['-t', 'src-inv', '--incremental', '-o', outDir, '--exe', exe, 'app'], 1, linuxPack, env);
+    assert.match(symBad.stderr, /cannot replace non-regular output/);
+    assert(lstatSync(exe).isSymbolicLink());
+    rmSync(exe);
+    renameSync(orig, exe);
+    // Re-establish clean cert.
+    runCli(['-t', 'src-inv', '--incremental', '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, env);
+
+    // (d) Malformed/extended schema cert -> clean miss + rewrite (L506).
+    const validCert = readFileSync(certPath);
+    writeFileSync(certPath, Buffer.concat([validCert, Buffer.from('extra')]));
+    const c3 = countLines(ccCount);
+    runCli(['-t', 'src-inv', '--incremental', '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, env);
+    assert.equal(countLines(ccCount), c3 + 1);
+    assert.equal(readFileSync(certPath).length, validCert.length);
+
+    // (e) Unreadable cert (chmod 000) -> explicit error, NOT silent ignore (L551).
+    chmodSync(certPath, 0o000);
+    try {
+      const unreadable = runCli(['-t', 'src-inv', '--incremental', '-o', outDir, '--exe', exe, 'app'], 1, linuxPack, env);
+      assert.match(unreadable.stderr, /EACCES|Permission denied|BuildIO/);
+    } finally {
+      chmodSync(certPath, 0o644);
+    }
+
+    // (f) Read-only .titan-links dir during cert publication -> rollback preserves prior exe (#1929)!
+    write('src-inv/app.titan', 'function main(_: {string}): integer return 23 end\n');
+    const linksDir = join(outDir, '.titan-links');
+    chmodSync(linksDir, 0o555);
+    try {
+      runCli(['-t', 'src-inv', '--incremental', '-o', outDir, '--exe', exe, 'app'], 1, linuxPack, env);
+      // Prior executable (19) MUST still be intact!
+      runExe(exe, 19);
+    } finally {
+      chmodSync(linksDir, 0o755);
+    }
+    // Restoring permissions lets 23 succeed cleanly.
+    runCli(['-t', 'src-inv', '--incremental', '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, env);
+    runExe(exe, 23);
+
+    // (g) Local linker tool replacement with identical pack.build_key invalidates cert (L305 toolchain)!
+    const altCC = writeExec('bin/alt-cc', `#!/usr/bin/env bash
+set -eu
+for a in "$@"; do
+  case "$a" in -E|-c|--version|-print-resource-dir) exec "${realClang}" "$@" ;; esac
+done
+echo link >> "${ccCount}"
+exec "${realClang}" -Wl,--build-id=none "$@"
+`);
+    const c4 = countLines(ccCount);
+    runCli(['-t', 'src-inv', '--incremental', '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, {
+      TITAN_CLANG: altCC,
+      TITAN_LLVM_WORKER: countLlvm,
+    });
+    assert.equal(countLines(ccCount), c4 + 1, 'replaced local linker tool must invalidate final link cert');
+
+    // (h) Opaque native link flag (--ldflag) bypasses final link cert and removes stale cert (#1928).
+    const c5 = countLines(ccCount);
+    runCli(['-t', 'src-inv', '--incremental', '--ldflag=-Wl,--as-needed', '-o', outDir, '--exe', exe, 'app'],
+      0, linuxPack, { TITAN_CLANG: altCC, TITAN_LLVM_WORKER: countLlvm });
+    assert.equal(countLines(ccCount), c5 + 1);
+    assert.equal(certFiles(outDir).length, 0, 'opaque native flag must remove stale final link cert');
+  }],
+
+  ['cli.final_link.test_linked_object_drift_and_touch_revalidation', () => {
+    // Exact #1925 B1 / probe.sh reproduction: warm .native/<sha>.o mutation,
+    // staged stripped app.o mutation, linker retarget, and unchanged touch (L498/L1536/L1483).
+    write('src-drift/val.h', 'int get_val(void);\n');
+    const helperC = write('src-drift/helper.c', 'int get_val(void) { return 11; }\n');
+    write('src-drift/app.titan', 'foreign import "val.h"\nfunction main(_: {string}): integer return ffi.get_val() as integer end\n');
+
+    const altObj = join(root, 'src-drift/alternate.o');
+    execFileSync(realClang, ['-x', 'c', '-c', '-fPIC', '-o', altObj, '-'], {
+      input: 'int get_val(void) { return 29; }\n',
+    });
+
+    const flagNative = join(root, 'src-drift/flag-native');
+    const flagMain = join(root, 'src-drift/flag-main');
+    const flagTouch = join(root, 'src-drift/flag-touch');
+    const flagRetarget = join(root, 'src-drift/flag-retarget');
+    const linkLink = join(root, 'bin/drift-link');
+    const driftCC2 = writeExec('bin/drift-cc-2', `#!/usr/bin/env bash
+exec "${realClang}" -fno-ident "$@"
+`);
+    const driftCC1 = writeExec('bin/drift-cc-1', `#!/usr/bin/env bash
+set -eu
+for a in "$@"; do
+  case "$a" in -E|-c|--version|-print-resource-dir) exec "${realClang}" "$@" ;; esac
+done
+for a in "$@"; do
+  case "$a" in
+    */.native/*.o)
+      if [ -f "${flagNative}" ]; then cp "${altObj}" "$a"; fi
+      if [ -f "${flagTouch}" ]; then touch "$a"; fi
+      ;;
+    */.titan-stage-*/app.o)
+      if [ -f "${flagMain}" ]; then printf 'corrupt' >> "$a"; fi
+      ;;
+  esac
+done
+if [ -f "${flagRetarget}" ]; then ln -sfn "${driftCC2}" "${linkLink}"; fi
+exec "${realClang}" "$@"
+`);
+    symlinkSync(driftCC1, linkLink);
+
+    const outDir = join(root, 'out-drift');
+    const exe = join(outDir, 'app');
+    const env = { TITAN_CLANG: linkLink };
+
+    // Initial clean build -> exit 11.
+    runCli(['-t', 'src-drift', '-I', 'src-drift', '--incremental', '--c-source', helperC,
+      '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, env);
+    runExe(exe, 11);
+
+    // Force a link miss by removing the final link cert while keeping warm .native/*.o and app.o!
+    for (const c of certFiles(outDir)) rmSync(c);
+
+    // (a) Mid-link replacement of warm .native/<sha>.o with alternate.o (29): MUST fail ChangedInput & keep 11!
+    writeFileSync(flagNative, '1');
+    const badNative = runCli(['-t', 'src-drift', '-I', 'src-drift', '--incremental', '--c-source', helperC,
+      '-o', outDir, '--exe', exe, 'app'], 1, linuxPack, env);
+    rmSync(flagNative);
+    assert.match(badNative.stderr, /linked input changed during build/);
+    assert.equal(stageDirs(outDir).length, 0);
+    runExe(exe, 11);
+
+    // Restore clean warm .native/*.o by removing corrupted one and rebuilding cleanly -> 11.
+    rmSync(join(outDir, '.native'), { recursive: true, force: true });
+    runCli(['-t', 'src-drift', '-I', 'src-drift', '--incremental', '--c-source', helperC,
+      '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, env);
+    runExe(exe, 11);
+
+    // (b) Mid-link mutation of staged stripped app.o: MUST fail ChangedInput & keep 11!
+    for (const c of certFiles(outDir)) rmSync(c);
+    writeFileSync(flagMain, '1');
+    const badMain = runCli(['-t', 'src-drift', '-I', 'src-drift', '--incremental', '--c-source', helperC,
+      '-o', outDir, '--exe', exe, 'app'], 1, linuxPack, env);
+    rmSync(flagMain);
+    assert.match(badMain.stderr, /linked input changed during build/);
+    assert.equal(stageDirs(outDir).length, 0);
+    runExe(exe, 11);
+
+    // (c) Mid-link linker symlink retarget: MUST fail ChangedInput & keep 11!
+    for (const c of certFiles(outDir)) rmSync(c);
+    writeFileSync(flagRetarget, '1');
+    const badTool = runCli(['-t', 'src-drift', '-I', 'src-drift', '--incremental', '--c-source', helperC,
+      '-o', outDir, '--exe', exe, 'app'], 1, linuxPack, env);
+    rmSync(flagRetarget);
+    rmSync(linkLink);
+    symlinkSync(driftCC1, linkLink);
+    assert.match(badTool.stderr, /C compiler tool changed during build/);
+    runExe(exe, 11);
+
+    // (d) Mid-link touch (mtime only, unchanged bytes) of warm .native/<sha>.o: MUST commit cleanly (L1483)!
+    for (const c of certFiles(outDir)) rmSync(c);
+    writeFileSync(flagTouch, '1');
+    runCli(['-t', 'src-drift', '-I', 'src-drift', '--incremental', '--c-source', helperC,
+      '-o', outDir, '--exe', exe, 'app'], 0, linuxPack, env);
+    rmSync(flagTouch);
+    runExe(exe, 11);
+  }],
+
+  ['cli.final_link.test_browser_image_key_is_path_independent', async () => {
+    // #1931 & #1932: identical pure Titan AND --c-source browser images compiled under
+    // two completely separate source/output directory trees MUST emit byte-identical
+    // .wasm (including embedded titan_browser_trace_identity) and .wasm.trace.gz!
+    const webEnv = {
+      TITAN_CLANG: wasiClang,
+      TITAN_CLANG_RESOURCES: wasiResources,
+      WASI_SDK_PATH: '',
+    };
+    const pureSrc = 'function main(_: {string}): integer return 37 end\n';
+    const hdrSrc = 'int c_reloc(void);\n';
+    const cSrc = '#include "reloc.h"\nint c_reloc(void) { return 37; }\n';
+    const titanCSrc = 'foreign import "reloc.h"\nfunction main(_: {string}): integer return ffi.c_reloc() as integer end\n';
+
+    for (const tag of ['alpha-tree-one', 'beta-tree-two-longer']) {
+      write(`${tag}/src/pure.titan`, pureSrc);
+      write(`${tag}/src/reloc.h`, hdrSrc);
+      write(`${tag}/csrc/reloc.c`, cSrc);
+      write(`${tag}/src/with_c.titan`, titanCSrc);
+
+      const pDir = join(root, tag);
+      runCli(['-T', 'browser', '-t', 'src', '--incremental', '-o', 'out-pure', '--exe', 'out-pure/pure.mjs', 'pure'],
+        0, browserPack, webEnv, pDir);
+      runCli(['-T', 'browser', '-t', 'src', '-I', 'src', '--incremental', '--c-source', 'csrc/reloc.c',
+        '-o', 'out-c', '--exe', 'out-c/with_c.mjs', 'with_c'],
+        0, browserPack, webEnv, pDir);
+    }
+
+    const a = join(root, 'alpha-tree-one');
+    const b = join(root, 'beta-tree-two-longer');
+    for (const rel of ['out-pure/pure.wasm', 'out-pure/pure.wasm.trace.gz', 'out-c/with_c.wasm', 'out-c/with_c.wasm.trace.gz']) {
+      assert(readFileSync(join(a, rel)).equals(readFileSync(join(b, rel))),
+        `path leakage detected in ${rel}`);
+    }
+    const r = await runBrowser(join(a, 'out-c/with_c.mjs'));
+    assert.equal(r.kind, 'returned');
+    assert.equal(r.status, 37);
+  }],
+]);
+
+console.log('PASS: final link certification (zero-link reuse, invalidation/rollback, #1925 B1 drift, #1931/#1932 path-free browser image_key)');

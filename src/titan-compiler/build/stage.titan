@@ -38,6 +38,28 @@ local record DepDigest
   const digest: string
 end
 
+local record LinkedFile
+  const path: string
+  const digest: string
+end
+
+local record LinkOutput
+  const path: string
+  const executable: boolean
+end
+
+local record LinkCertState
+  target_id: string?
+  cert_key: string?
+  reused: boolean
+end
+
+local function LinkCertState:reset(target: string?, key: string?, hit: boolean)
+  self.target_id = target
+  self.cert_key = key
+  self.reused = hit
+end
+
 local function directory(name: string)
   const info? = fs.stat(name)
   if info then
@@ -107,6 +129,11 @@ local record Transaction
   const c_deps: {DepDigest}
   const c_dep_seen: {string: boolean}
   const c_tool_checks: {function(resolver.Files, diagnostic.Cancel)}
+  const link_tool_checks: {function(resolver.Files, diagnostic.Cancel)}
+  const linked_files: {LinkedFile}
+  const linked_seen: {string: boolean}
+  const link_outputs: {LinkOutput}
+  const link_cert: LinkCertState
   const parts: {string: const {string}}
   const providers: {types.InterfaceSnapshot}
   published: boolean
@@ -150,7 +177,8 @@ function Host:lock(output: string, product: Product, cancel: diagnostic.Cancel):
     defer do if not committed then release() end end
     for i = 1, #domains do target_marker(domains[i], self.pack.spec.source_label, i == 1) end
     checkpoint(cancel)
-    const tx = Transaction(self, root, cancel, release, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, false)
+    const tx = Transaction(self, root, cancel, release, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+                           LinkCertState(nil, nil, false), {}, {}, false, false)
     committed = true
     return tx
   end)
@@ -215,6 +243,23 @@ local function Transaction:track_c_dep(dep: DepDigest)
   self.c_deps[#self.c_deps + 1] = dep
 end
 
+local function Transaction:track_linked(filename: string, digest: string)
+  const key = filename .. "\0" .. digest
+  if self.linked_seen[key] then return end
+  self.linked_seen[key] = true
+  self.linked_files[#self.linked_files + 1] = LinkedFile(filename, digest)
+end
+
+local function check_linked_file(files: resolver.Files, item: LinkedFile)
+  case take(files:inspect(item.path))
+  when file(real) then
+    const data = take(files:read(real, file_limit))
+    if sha256.digest(data) ~= item.digest then
+      fail("ChangedInput", "linked input changed during build: " .. item.path)
+    end
+  else fail("ChangedInput", "linked input disappeared during build: " .. item.path) end
+end
+
 local function Transaction:reserve(final: string): string
   const destination = absolute(final)
   const canon = canonical_output(destination)
@@ -264,15 +309,23 @@ end
 function Transaction:publish(cancel: diagnostic.Cancel): diagnostic.Result<|const {string}|>
   return guarded<|const {string}|>(diagnostic.Stage.publish(), self.root, function(): const {string}
     if self.closed or self.published then fail("BuildClosed", "stage is no longer open") end
-    if #self.c_deps > 0 or #self.c_tool_checks > 0 then
+    if #self.c_deps > 0 or #self.c_tool_checks > 0 or #self.link_tool_checks > 0 or #self.linked_files > 0 then
       const files = resolver.filesystem()
       for i = 1, #self.c_tool_checks do
         checkpoint(cancel)
         self.c_tool_checks[i](files, cancel)
       end
+      for i = 1, #self.link_tool_checks do
+        checkpoint(cancel)
+        self.link_tool_checks[i](files, cancel)
+      end
       for i = 1, #self.c_deps do
         checkpoint(cancel)
         check_c_dep(files, self.c_deps[i])
+      end
+      for i = 1, #self.linked_files do
+        checkpoint(cancel)
+        check_linked_file(files, self.linked_files[i])
       end
     end
     for i = 1, #self.pending do
@@ -281,6 +334,10 @@ function Transaction:publish(cancel: diagnostic.Cancel): diagnostic.Result<|cons
         fail("OutputCollision", "output path overlaps a protected input: " .. dest)
       end
     end
+    const target_id? = self.link_cert.target_id
+    const cert_key? = self.link_cert.cert_key
+    const write_cert = not self.link_cert.reused and target_id ~= nil and cert_key ~= nil and #self.link_outputs > 0
+    if write_cert then prepare_link_cert_dir(self.root) end
     for i = 1, #self.pending do
       checkpoint(cancel)
       const item = self.pending[i]
@@ -293,7 +350,11 @@ function Transaction:publish(cancel: diagnostic.Cancel): diagnostic.Result<|cons
       fs.rename(item.staged, item.final)
       item.installed = true
     end
-    checkpoint(cancel)
+    if write_cert and target_id and cert_key then
+      write_link_cert(self.root, target_id, cert_key, self.link_outputs, cancel)
+    elseif not self.link_cert.reused and target_id then
+      remove_link_cert(self.root, target_id, cancel)
+    end
     self.published = true
     return self.outputs as const {string}
   end)
@@ -321,6 +382,7 @@ function Transaction:object(view: types.InterfaceSnapshot, files: backend.Object
     const dir, stem = self:scratch(self.root), mangle(view.name)
     const primary = path.join(dir, stem .. ".o")
     fs.write_file(primary, link_files.primary.bytes)
+    self:track_linked(primary, sha256.digest(link_files.primary.bytes))
     case self.host.pack.spec.object_format
     when coff() then self.providers[#self.providers + 1] = view
     end
@@ -329,6 +391,7 @@ function Transaction:object(view: types.InterfaceSnapshot, files: backend.Object
       for i = 1, #link_files.companions do
         companions[i] = path.join(dir, stem .. ".part" .. i .. ".o")
         fs.write_file(companions[i], link_files.companions[i].bytes)
+        self:track_linked(companions[i], sha256.digest(link_files.companions[i].bytes))
       end
       self.parts[primary] = companions as const {string}
     end
@@ -343,6 +406,7 @@ function Transaction:launcher(file: backend.ObjectFile): diagnostic.Result<|stri
     if #name == 0 then name = "launcher.o" end
     const temporary = path.join(self:scratch(self.root), name)
     fs.write_file(temporary, file.bytes)
+    self:track_linked(temporary, sha256.digest(file.bytes))
     return temporary
   end)
 end

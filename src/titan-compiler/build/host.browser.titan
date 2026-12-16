@@ -43,6 +43,16 @@ local function code(command: Command): integer
   end
 end
 
+local function prepare_link_cert_dir(_: string) end
+local function remove_link_cert(_: string, _: string, _: diagnostic.Cancel) end
+local function write_link_cert(_: string, _: string, _: string, _: {LinkOutput}, _: diagnostic.Cancel) end
+
+function Transaction:link_reuse(_: Product, _: const {string}, _: string, _: boolean,
+                                _: diagnostic.Cancel): diagnostic.Result<|(const {string})?|>
+  self.link_cert:reset(nil, nil, false)
+  return diagnostic.Result.ok(nil)
+end
+
 function Transaction:compile_c(sources: const {string}, _: checker.ForeignConfig?, _: boolean, _: boolean,
                                _: diagnostic.Cancel): diagnostic.Result<|const {CompiledC}|>
   if #sources == 0 then return diagnostic.Result.ok({}) end

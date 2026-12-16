@@ -280,6 +280,11 @@ function MemoryStage:compile_c(_: const {string}, _: checker.ForeignConfig?, _: 
   return diagnostic.Result.ok({})
 end
 
+function MemoryStage:link_reuse(_: build.Product, _: const {string}, _: string, _: boolean,
+                                _: diagnostic.Cancel): diagnostic.Result<|(const {string})?|>
+  return diagnostic.Result.ok(nil)
+end
+
 function MemoryStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
                           _: string?, _: const {types.LinkInput}, _: (const {backend.ObjectFile})?,
                           _: (const {build.LinkArg})?, _: boolean?,

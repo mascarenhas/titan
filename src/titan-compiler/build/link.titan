@@ -58,6 +58,7 @@ local function Transaction:inputs(paths: const {string}, support: (const {backen
       const member = support[i]
       const name = path.join(directory, member.name)
       fs.write_file(name, member.bytes)
+      self:track_linked(name, sha256.digest(member.bytes))
       result[#result + 1] = name
     end
   end
@@ -103,13 +104,23 @@ function Transaction:link(product: Product, roots: const {string}, inputs: const
                           providers: (const {string})?): diagnostic.Result<|const {string}|>
   return guarded<|const {string}|>(diagnostic.Stage.link(), self.root, function(): const {string}
     checkpoint(cancel)
+    const start = #self.pending + 1
     const files = self:inputs(inputs, support)
     const extra = native_links or {}
     const external = providers or {}
+    local native_exec = false
     case product
     when library() then self:library(roots, files, cancel, exported, extra, support ~= nil)
-    when program(filename) then self:program(filename, files, cancel, image_key, exported, extra, test_image == true, external)
+    when program(filename) then
+      case self.host.pack.spec.object_format
+      when elf() then native_exec = true
+      when macho() then native_exec = true
+      end
+      self:program(filename, files, cancel, image_key, exported, extra, test_image == true, external)
     else fail("InvalidProduct", "linking requires a program or provider") end
+    for i = start, #self.pending do
+      self.link_outputs[#self.link_outputs + 1] = LinkOutput(self.pending[i].final, native_exec and i == start)
+    end
     checkpoint(cancel)
     return self.outputs as const {string}
   end)

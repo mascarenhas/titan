@@ -102,6 +102,7 @@ local function Transaction:pack_assets(args: {string}, assets: const {target.Ass
     checkpoint(self.cancel)
     const bytes = take(files:read(filename, file_limit))
     if sha256.digest(bytes) ~= item.digest then fail("PackChanged", "pack asset digest does not match: " .. filename) end
+    self:track_linked(filename, item.digest)
     args[#args + 1] = filename
   end
 end
