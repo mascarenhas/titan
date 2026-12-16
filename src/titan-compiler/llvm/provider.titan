@@ -23,9 +23,13 @@ local function qualified(symbol: types.Callable): string
   return symbol.name
 end
 
+local function body_name(symbol: types.Callable): string
+  return mangle(symbol.module) .. "_\226\132\179_" .. qualified(symbol) .. "_titan"
+end
+
 local function Image:entry(ir: tir.Func, prefix: string, name: string): Entry
   const stem = prefix .. "\226\132\179_" .. name
-  const native = self:native(stem .. "_titan", ir.signature)
+  const native = self:native(body_name(ir.symbol), ir.signature)
   const lua = self:declare(stem .. "_titanentry_lua", internal, i32, {ptr}, uwtable | noinline | nomerge)
   const strict = self:declare(stem .. "_titanentry_strict", internal, i32, {ptr}, uwtable | noinline | nomerge)
   const key = self:global(self:counted(abi.callable_key(ir.symbol)), stem .. "_key", self.pointer_bytes)
@@ -70,17 +74,18 @@ local function Image:resolver(fn: Function, symbols: const {Symbol})
 end
 
 local function Image:initialize(init: Function, resolver: Function, view: integer,
-                                closures: const {Entry}, payload: integer)
+                                closures: const {Entry}, imports: const {Import}, payload: integer)
   self:start(init)
   const state = self:parameter(init, 0)
   const fresh = self:alloca(i32, 4)
   const module = self:external("titan_runtime_begin", ptr, {ptr, ptr, ptr, self.size_type, i32, ptr},
-                              {state, view, self:address(resolver), self:size(payload), self:int(#closures), fresh})
+                              {state, view, self:address(resolver), self:size(payload), self:int(#closures + #imports), fresh})
   const create, cached = self:block(init), self:block(init)
   self:branch(self:binary(ne, self:load(fresh, i32, 4), self:int(0)), create, cached)
   self:position(cached)
   self:ret(module)
   self:position(create)
+  self:bind(state, module, imports)
   if #closures > 0 then
     self:external("luaL_checkstack", void, {ptr, i32, ptr}, {state, self:int(1), self:c_string("installing Titan closures")})
     for i = 1, #closures do
@@ -100,17 +105,11 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   const nothing = self:none()
   const symbols: {Symbol} = {}
   const entries: {string: Entry} = {}
-  const payload = self.spec.runtime_layout:structure("TitanModuleData").size
   for i = 1, #ir.functions do
     if cancel:cancelled() then return false end
     const fn = ir.functions[i]
     const member = qualified(fn.symbol)
-    const entry = self:entry(fn, prefix, member)
-    entries[member] = entry
-    const display = ir.name .. "." .. member
-    if not self:body(fn, entry.native, display, cancel) then return false end
-    self:wrapper(entry, display, payload, false)
-    self:wrapper(entry, display, payload, true)
+    entries[member] = self:entry(fn, prefix, member)
   end
   const rows = metadata.inventory(ir.declared)
   const members: {integer} = {}
@@ -129,6 +128,16 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
     members[i] = self:structure({self:c_string(row.name), self:counted(row.key), self:int(row.kind),
                                  self:int(row.flags), self:int(slot), native, nothing, tag})
   end
+  const imports, payload = self:import_plan(ir, #closures)
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    const member = qualified(fn.symbol)
+    const entry = entries[member]
+    const display = ir.name .. "." .. member
+    if not self:body(fn, entry.native, display, cancel) then return false end
+    self:wrapper(entry, display, payload, false)
+    self:wrapper(entry, display, payload, true)
+  end
   const table = self:array(members as const {integer}, prefix .. "members")
   const manifest = self:global(self:structure({name, self:int(0), nothing}), prefix .. "manifest", self.pointer_bytes)
   symbols[#symbols + 1] = Symbol("__titan_transfer_manifest", manifest)
@@ -143,7 +152,7 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   const opener = self:declare("luaopen_" .. stem, public, i32, {ptr}, uwtable)
   self:start(opener)
   self:ret(self:external("titan_runtime_open", i32, {ptr, ptr, ptr}, {self:parameter(opener, 0), view, self:address(opener)}))
-  self:initialize(init, resolver, view, closures as const {Entry}, payload)
+  self:initialize(init, resolver, view, closures as const {Entry}, imports, payload)
   self:accessors(prefix, envelope, symbols)
   symbols[#symbols + 1] = Symbol(runtime.name, self:address(runtime))
   symbols[#symbols + 1] = Symbol(init.name, self:address(init))

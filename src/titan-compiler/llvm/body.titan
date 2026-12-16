@@ -48,6 +48,8 @@ local record Flow
   const values: {tir.Def: integer}
   const incoming: {tir.Def: {Incoming}}
   const order: {tir.Block}
+  const owner: tir.Def
+  const body_scope: integer
 end
 
 -- Breadth-first discovery puts every strict dominator before its uses, with
@@ -77,7 +79,28 @@ local function Flow:declare(entry: tir.Block, cancel: diagnostic.Cancel): boolea
         self.incoming[def] = {}
       end
     end
-    body.terminator:each_edge(visit)
+    case body.terminator
+    when invoke(_, normal, failure, abandon, span) then
+      -- An unprotected call leaves by ordinary Lua transfer. Only a plain
+      -- propagate/unwind sink may be elided; recovery needs status dispatch.
+      if failure then
+        const sink = failure.continuation.target:body()
+        case sink.terminator
+        when propagate(payload, trace) then
+          if #sink.instructions ~= 0 or #sink.parameters ~= 2 or payload ~= sink.parameters[1] or
+             trace ~= sink.parameters[2] or failure.continuation.arguments[1] ~= failure.produced[1] or
+             failure.continuation.arguments[2] ~= failure.produced[2] then raise located(span, "nontrivial error transfer") end
+        else raise located(span, "protected call requires a status handler") end
+      end
+      if abandon then
+        const sink = abandon.target:body()
+        case sink.terminator
+        when unwind() then
+          if #sink.instructions ~= 0 or #sink.parameters ~= 0 then raise located(span, "nontrivial unwind transfer") end
+        else raise located(span, "protected call requires an abandonment handler") end
+      end
+      self:discover(normal.continuation.target)
+    else body.terminator:each_edge(visit) end
     i = i + 1
   end
   return true
@@ -118,6 +141,24 @@ local function Flow:operation(inst: tir.Inst): integer
     when integer(n) then return image:constant(i64, strings.pack("<i8", n))
     when float(n) then return image:constant(f64, strings.pack("<d", n))
     end
+  when null_closure() then return image:none()
+  when module_ref(module) then
+    const offset = image.modules[module]
+    return image:pointer(values[self.owner], offset)
+  when native_call(symbol, signature, inputs) then
+    const name = body_name(symbol)
+    const args: {integer} = {}
+    for i = 1, #inputs do args[i] = values[inputs[i]] end
+    local target: Function, address: integer?
+    if symbol.module == image.name then target = image.declarations[name]
+    else
+      -- The type witness supplies only the LLVM signature. Read the address
+      -- from this state's elected row, never from an external symbol.
+      target = image:native(name, signature, imported)
+      const binding = image:pointer(values[self.owner], image.payload_offset + image.bindings[name])
+      address = image:pointer(binding, image:field("TitanRuntimeMember", "native"))
+    end
+    return image:call(target, args as const {integer}, address)
   when add_wrap(a, b) then return image:binary(add, values[a], values[b])
   when sub_wrap(a, b) then return image:binary(sub, values[a], values[b])
   when less_signed(a, b) then return image:binary(slt, values[a], values[b])
@@ -149,6 +190,11 @@ local function Flow:exit(block: tir.Block, term: tir.Term)
       image:position(split)
       image:jump(self:edge(split, no))
     else image:branch(predicate, self:edge(current, yes), self:edge(current, no)) end
+  when invoke(op, normal, _, _, span) then
+    image:location(self.body_scope, span)
+    const result = self:operation(tir.Inst(normal.produced, op, span))
+    if #normal.produced > 0 then self.values[normal.produced[1]] = result end
+    image:jump(self:edge(current, normal.continuation))
   when ret(results) then
     if #results == 0 then image:ret() else image:ret(self.values[results[1]]) end
   when unreachable() then image:command(25, "")
@@ -158,7 +204,7 @@ end
 
 local function Image:body(ir: tir.Func, fn: Function, display: string, cancel: diagnostic.Cancel): boolean
   const scope = self:subprogram(fn, ir.entry.span, display)
-  const flow = Flow(self, fn, {}, {}, {}, {})
+  const flow = Flow(self, fn, {}, {}, {}, {}, ir.entry:body().parameters[2], scope)
   if not flow:declare(ir.entry, cancel) then return false end
   for i = 1, #flow.order do
     if cancel:cancelled() then return false end
@@ -171,7 +217,7 @@ local function Image:body(ir: tir.Func, fn: Function, display: string, cancel: d
       const inst = body.instructions[j]
       self:location(block_scope, inst.span)
       const result = flow:operation(inst)
-      flow.values[inst.outputs[1]] = result
+      if #inst.outputs > 0 then flow.values[inst.outputs[1]] = result end
     end
     flow:exit(block, body.terminator)
   end

@@ -7,6 +7,8 @@ local checker = import "titan-compiler.checker"
 local diagnostic = import "titan-compiler.diagnostic"
 local llvm = import "titan-compiler.llvm"
 local lower = import "titan-compiler.lower"
+local metadata = import "titan-compiler.metadata"
+local metaread = import "titan-compiler.metaread"
 local parser = import "titan-compiler.parser"
 local physical = import "titan-compiler.physical"
 local sha256 = import "titan-compiler.sha256"
@@ -46,12 +48,24 @@ function main(args: {string}): integer
   const input = strings.writer()
   defer input:close()
   for chunk in os.stdin:read do input:write(chunk) end
-  const manifest, text = strings.unpack("<s4s4", input:drain())
-  const pack = ok(target.load(manifest as string, "/relocated"))
-  const file = source.SourceFile("fixture.titan", "/src/fixture.titan", text as string, 1)
+  const bytes = input:drain()
+  const manifest: string, text: string, next_pos: integer = strings.unpack("<s4s4", bytes)
+  const pack = ok(target.load(manifest, "/relocated"))
+  const name = args[2] or "fixture"
+  const imports: {checker.Imported} = {}
+  const contexts: {backend.Module} = {}
+  if next_pos <= #bytes then
+    const envelope: string, approved: string = strings.unpack("<s4c32", bytes, next_pos)
+    metaread.install_manifest({approved})
+    const view = ok(metadata.read_public(envelope, "fixture", pack.spec, metadata.reader(), active))
+    imports[1] = checker.Imported.public(view)
+    contexts[1] = backend.Module(view.name, nil)
+  end
+  contexts[#contexts + 1] = backend.Module(name, nil)
+  const file = source.SourceFile(name .. ".titan", "/src/" .. name .. ".titan", text, 1)
   const tree = ok(parser.parse_request(file, active))
-  const unit = ok(checker.assemble("fixture", {tree}))
-  const checked = ok(checker.check(unit, {}, pack.spec, nil, active))
+  const unit = ok(checker.assemble(name, {tree}))
+  const checked = ok(checker.check(unit, imports as const {checker.Imported}, pack.spec, nil, active))
   if #checked.issues ~= 0 then
     case checked.issues[1].reason
     when located(problem) then raise problem:format()
@@ -69,10 +83,9 @@ function main(args: {string}): integer
   else raise "cancelled job published output"
   end
   const files = ok(emitter:emit(module, active))
-  if files.primary.name ~= "fixture.o" or #files.companions ~= 0 then raise "wrong object projection" end
-  const contexts: const {backend.Module} = {backend.Module("fixture", nil)}
-  const key = sha256.digest("launcher\0" .. pack.build_key .. files.primary.bytes)
-  const launcher = ok(emitter:launcher("fixture", contexts, active, key))
+  if files.primary.name ~= name .. ".o" or #files.companions ~= 0 then raise "wrong object projection" end
+  const key = sha256.digest("launcher\0" .. pack.build_key .. files.primary.bytes .. strings.sub(bytes, next_pos))
+  const launcher = ok(emitter:launcher(name, contexts as const {backend.Module}, active, key))
   emitter:close()
   rejected(emitter:emit(module, active), "LLVMClosed")
   rejected(host:emit(wrong, active), "LLVMClosed")

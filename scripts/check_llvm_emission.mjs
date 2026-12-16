@@ -1,6 +1,6 @@
 // From the checkout: node scripts/check_llvm_emission.mjs OUTPUT_DIR
-// The S1 bootstrap reader is never used to open an unapproved provider here:
-// both producers compile source in memory and only invoke the metadata writer.
+// The first job compiles a provider; the second sees only its newly emitted,
+// independently hashed public envelope. No shared-cache input is admitted.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -20,7 +20,7 @@ const maxBuffer = (256 << 20) + 4;
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 // The envelope's independent checksum is unique to this public interface and
 // is never a runtime key. Check these actual bytes, not a symbol-table name.
-function publicMarker(object) {
+function publicEnvelope(object) {
   const start = object.indexOf(Buffer.from('TTMD\x01\x02\x03\x00'));
   assert(start >= 0);
   const end = start + object.readUInt32LE(start + 8);
@@ -30,9 +30,13 @@ function publicMarker(object) {
     .update(object.subarray(start + 48, end)).digest();
   assert.deepEqual(sum, marker);
   assert.equal(object.indexOf(marker, start + 48), -1, 'public metadata duplicated');
-  return marker;
+  return { marker, envelope: object.subarray(start, end) };
 }
 const source = readFileSync('spec/backend/fixture.titan');
+const consumer = Buffer.from(`local calc = import "fixture"
+function increment(n: integer): integer return n + 1 end
+function main(args: {string}): integer return increment(calc.adjust(20)) end
+`);
 const word = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
 const field = b => Buffer.concat([word(b.length), b]);
 const cmd = (bin, args) => execFileSync(bin, args, { stdio: 'inherit' });
@@ -65,7 +69,7 @@ function transcript(bytes) {
   return { object, launcher, ir, identity: bytes.subarray(at).toString('hex') };
 }
 
-async function browserProduce(create, bundle, worker, input) {
+async function browserProduce(create, bundle, worker, input, name) {
   const output = [];
   let claims = 0, used = false;
   const instance = create({ ...bundle, requireTrace: true,
@@ -78,7 +82,7 @@ async function browserProduce(create, bundle, worker, input) {
     } },
   });
   try {
-    const run = await instance.run(['not-an-executable']);
+    const run = await instance.run(['not-an-executable', name]);
     assert.equal(run.kind, 'returned');
     assert.equal(run.status, 0);
     assert.equal(claims, 3, 'worker called on cancellation, a target mismatch or a closed emitter');
@@ -86,7 +90,7 @@ async function browserProduce(create, bundle, worker, input) {
   } finally { await instance.dispose(); }
 }
 
-function linkNative(dir, provider, launcher, marker) {
+function linkNative(dir, provider, launcher, marker, imported) {
   const client = join(dir, 'client'), program = join(dir, 'program');
   const flags = ['-std=c99', '-Wall', '-Wextra', '-Werror', '-fuse-ld=lld', '-Wl,--gc-sections',
     '-D_GNU_SOURCE', '-DLUA_USE_LINUX', '-DTITAN_BUILD_ABI3', `-I${dir}/include/runtime`, `-I${dir}/include/lua`];
@@ -94,20 +98,20 @@ function linkNative(dir, provider, launcher, marker) {
     `${dir}/lib/libbacktrace.a`, '-lm', '-ldl', '-pthread'];
   cmd('clang', [...flags, '-O2', 'spec/backend/emit_client.c', ...libs, '-o', client]);
   cmd(client, []);
-  cmd('clang', [...flags, launcher, ...libs, '-o', program]);
+  cmd('clang', [...flags, launcher, ...imported, ...libs, '-o', program]);
   assert(readFileSync(client).includes(marker));
   assert(!readFileSync(program).includes(marker), 'native program retained compiler metadata');
   const run = spawnSync(program, ['one', '', 'three with spaces'], { stdio: 'inherit' });
-  assert.equal(run.status, 63);
+  assert.equal(run.status, imported.length ? 14 : 63);
 }
 
-async function linkBrowser(dir, provider, launcher, identity, marker) {
+async function linkBrowser(dir, provider, launcher, identity, marker, imported) {
   const { cc, flags } = toolchain;
   const client = join(dir, 'client.o');
   cmd(cc, [...flags, '-DTITAN_BUILD_ABI3', '-Wall', '-Wextra', '-Werror', '-c', 'spec/backend/emit_client.c', '-o', client]);
   for (const test of [true, false]) {
     const wasm = join(dir, test ? 'with-client.wasm' : 'program.wasm');
-    cmd(cc, [launcher, ...(test ? [client, '-Wl,--export=check'] : []), provider,
+    cmd(cc, [launcher, ...imported, ...(test ? [client, '-Wl,--export=check'] : []), provider,
       `${dir}/lib/titan-runtime.a`, `${dir}/lib/liblua.a`, '-mexec-model=reactor', '-mexception-handling',
       '-Wl,--gc-sections,--stack-first,-z,stack-size=1048576,--export-table',
       ...exports.map(name => `-Wl,--export=${name}`),
@@ -126,7 +130,7 @@ async function linkBrowser(dir, provider, launcher, identity, marker) {
       await image.initialize();
       if (test) assert.equal(context.exports.check(), 0);
       const run = await image.run(test ? [] : ['one', '', '\0three']);
-      assert.equal(run.status, 63);
+      assert.equal(run.status, imported.length ? 14 : 63);
       assert.equal(run.kind, 'returned');
       await assert.rejects(image.run([]), { code: 'TITAN_BROWSER_STATE' });
     } finally { await image.dispose(); }
@@ -146,13 +150,13 @@ export async function checkEmission(native, image, worker, buildPack) {
       key = manifest.subarray(4, 36);
       const input = Buffer.concat([field(manifest), field(source)]);
       const result = execFileSync(native, [worker], { input, maxBuffer });
-      const browserResult = await browserProduce(create, bundle, worker, input);
+      const browserResult = await browserProduce(create, bundle, worker, input, 'fixture');
       assert.deepEqual(browserResult, result, 'different native/Node object, IR, launcher or key');
       const { object, launcher, ir, identity } = transcript(result);
       assert.match(ir, /!DISubprogram\(name: "fixture.adjust"/);
       assert.match(ir, /!DILocation\(line: \d+, column: \d+/);
       if (profile === 'validation') assert.match(ir, /phi i64/);
-      const marker = publicMarker(object);
+      const { marker, envelope } = publicEnvelope(object);
       assert(!launcher.includes(marker));
       const provider = join(dir, 'fixture.o'), main = join(dir, 'launcher.o');
       writeFileSync(provider, object);
@@ -161,9 +165,24 @@ export async function checkEmission(native, image, worker, buildPack) {
       const dwarf = execFileSync('llvm-dwarfdump', ['--debug-info', '--debug-line', provider]).toString();
       assert.match(dwarf, /fixture\.titan/);
       assert.match(dwarf, /fixture\.adjust/);
-      if (label === 'linux') linkNative(dir, provider, main, marker);
-      else await linkBrowser(dir, provider, main, identity, marker);
-      console.log(`${label} ${profile}: ${object.length} B ${hash(object)}; native/Node emitter parity, DWARF, Lua/strict, launcher and section GC`);
+      if (label === 'linux') linkNative(dir, provider, main, marker, []);
+      else await linkBrowser(dir, provider, main, identity, marker, []);
+
+      const request = Buffer.concat([field(manifest), field(consumer), field(envelope), marker]);
+      const second = execFileSync(native, [worker, 'demo.client'], { input: request, maxBuffer });
+      assert.deepEqual(await browserProduce(create, bundle, worker, request, 'demo.client'), second);
+      const imported = transcript(second);
+      assert.match(imported.ir, /@titan_runtime_import[(]/);
+      assert.match(imported.ir, /call i64 %[0-9]+[(]ptr [^,]+, ptr [^,]+, ptr null, i64 20[)]/);
+      const consumerObject = join(dir, 'consumer.o'), consumerLauncher = join(dir, 'consumer-launcher.o');
+      writeFileSync(consumerObject, imported.object);
+      writeFileSync(consumerLauncher, imported.launcher);
+      const consumerWire = publicEnvelope(imported.object);
+      if (label === 'linux') linkNative(dir, provider, consumerLauncher, marker, [consumerObject]);
+      else await linkBrowser(dir, provider, consumerLauncher, imported.identity, marker, [consumerObject]);
+      const final = readFileSync(join(dir, label === 'linux' ? 'program' : 'program.wasm'));
+      assert(!final.includes(consumerWire.marker), 'program retained the consumer metadata');
+      console.log(`${label} ${profile}: ${object.length} B ${hash(object)}; native/Node parity, DWARF, Lua/strict, binary import and section GC`);
     }
   }
 }

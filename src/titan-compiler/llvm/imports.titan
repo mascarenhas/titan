@@ -1,0 +1,78 @@
+-- Each distinct import owns one traced module slot. The native bytes after
+-- TitanModuleData hold the binding for each verified requirement, in order.
+local record Import
+  const name: string
+  const slot: integer
+  const descriptor: integer
+  const bindings: integer
+end
+
+local function requirement(item: types.Requirement): (string, string, integer, integer)
+  case item
+  when callable(symbol) then return symbol.module, qualified(symbol), 1, 0
+  when variable(owner, name, _, immutable) then return owner, name, 2, flag(immutable)
+  when record_shape(owner, _, literal) then return owner.module, owner.name, 3, flag(literal) * 2
+  when alias(owner, name) then return owner, name, 4, 0
+  end
+end
+
+local function Image:import_plan(ir: tir.TirModule, first_slot: integer): (const {Import}, integer)
+  const rows: {Import} = {}
+  const groups: {string: {types.Requirement}} = {}
+  for i = 1, #ir.requirements do
+    const item = ir.requirements[i]
+    const owner = requirement(item)
+    if not groups[owner] then groups[owner] = {} end
+    const group = groups[owner]
+    group[#group + 1] = item
+  end
+  const runtime = self.spec.runtime_layout
+  local payload = runtime:structure("TitanModuleData").size
+  if #ir.declared.imports == 0 then return {}, payload end
+  const uv = self:field("Udata", "uv") + self:field("UValue", "uv") + self:field("TValue", "value_")
+  const stride = runtime:structure("UValue").size
+  for i = 1, #ir.declared.imports do
+    const name = ir.declared.imports[i].name
+    if not self.modules[name] then
+      const slot = first_slot + #rows
+      self.modules[name] = uv + slot * stride
+      const offset = payload
+      const items: {integer} = {}
+      const group? = groups[name]
+      if group then
+        for j = 1, #group do
+          const item = group[j]
+          const _, member, kind, flags = requirement(item)
+          case item when callable(symbol) then self.bindings[body_name(symbol)] = payload end
+          items[j] = self:structure({self:c_string(member), self:counted(abi.requirement_key(item)), self:int(kind),
+                                     self:int(flags), self:none()})
+          payload = payload + self.pointer_bytes
+        end
+      end
+      const prefix = mangle(name) .. "_"
+      const requirements = self:array(items as const {integer}, ".titan.required." .. i)
+      -- Do not fabricate a DSO path from a logical name: the launcher or a
+      -- matching preload selects the carrier, including an ancestor bundle.
+      const row = self:structure({self:c_string(name), self:c_string(""), self:c_string(prefix .. "abi"),
+          self:c_string(prefix .. "runtime"), self:counted(self.spec.abi_key), self:none(), self:size(#items), requirements})
+      const descriptor = self:global(row, ".titan.import." .. i, self.pointer_bytes)
+      rows[#rows + 1] = Import(name, slot, descriptor, offset)
+    end
+  end
+  if first_slot + #rows > 65535 then raise Failure("LLVMModule", "module exceeds Lua uservalue count") end
+  self.payload_offset = self:field("Udata", "uv") + (first_slot + #rows) * stride
+  return rows as const {Import}, payload
+end
+
+local function Image:bind(state: integer, module: integer, rows: const {Import})
+  for i = 1, #rows do
+    const row = rows[i]
+    const bindings = self:offset(module, self.payload_offset + row.bindings)
+    self:external("titan_runtime_import", ptr, {ptr, ptr, ptr}, {state, row.descriptor, bindings})
+    -- A successful import has already re-elected and checked this canonical
+    -- value. Publish it through Lua's barriered API, keeping the owner rooted.
+    self:external("titan_path_push_canonical_module", i32, {ptr, ptr, self.size_type},
+                  {state, self:c_string(row.name), self:size(#row.name)})
+    self:external("lua_setiuservalue", i32, {ptr, i32, i32}, {state, self:int(-2), self:int(row.slot + 1)})
+  end
+end

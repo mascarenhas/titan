@@ -41,6 +41,9 @@ local record Image
   const addresses: {Function: integer}
   const literals: {string: integer}
   const files: {source.SourceFile: integer}
+  const modules: {string: integer}
+  const bindings: {string: integer}
+  payload_offset: integer
   functions: integer
   blocks: integer
   values: integer
@@ -54,6 +57,7 @@ local function Image.new(name: string, spec: targets.TargetSpec): Image
   const size_type = spec.pointer_bits == 32 and i32 or i64
   return { name = name, spec = spec, size_type = size_type, pointer_bytes = spec.pointer_bits // 8,
            out = strings.writer(), declarations = {}, addresses = {}, literals = {}, files = {},
+           modules = {}, bindings = {}, payload_offset = 0,
            functions = 0, blocks = 0, values = 0, nodes = 0, commands = 0, length = 0, null = 0 }
 end
 
@@ -114,10 +118,10 @@ local function Image:declare(name: string, linkage: integer, result: integer,
   return fn
 end
 
-local function Image:native(name: string, signature: abi.Signature): Function
+local function Image:native(name: string, signature: abi.Signature, linkage: integer?): Function
   const params: {integer} = {}
   for i = 1, #signature.parameters do params[i] = self:carrier(signature.parameters[i]) end
-  return self:declare(name, public, self:carrier(signature.result), params as const {integer}, uwtable | noinline)
+  return self:declare(name, linkage or public, self:carrier(signature.result), params as const {integer}, uwtable | noinline)
 end
 
 local function Image:address(fn: Function): integer
