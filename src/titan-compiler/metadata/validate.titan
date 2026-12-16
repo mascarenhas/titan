@@ -1,0 +1,201 @@
+-- Shared semantic checks. No encoded input or unverified slot count drives an
+-- allocation here. The decoder validates individual IDs during construction.
+local function letter(n: integer): boolean
+  return n == 95 or (n >= 65 and n <= 90) or (n >= 97 and n <= 122)
+end
+
+local function identifier(text: string, module: boolean)
+  if #text == 0 then invalid("empty metadata name") end
+  const bytes = text as foreign const *unsigned char
+  local start = true
+  for i = 0, #text - 1 do
+    const b = bytes[i] as integer
+    if start then
+      if not letter(b) then invalid("invalid metadata name") end
+      start = false
+    elseif module and b == 46 then start = true
+    elseif not (letter(b) or (b >= 48 and b <= 57) or (module and b == 45)) then
+      invalid("invalid metadata name")
+    end
+  end
+  if start or (module and strings.sub(text, -6) == ".titan") then invalid("invalid metadata name") end
+end
+
+local function file_name(path: string)
+  if #path == 0 or strings.find(path, "\0") then invalid("invalid metadata file name") end
+end
+
+local function check_symbol(symbol: types.Callable, module: string)
+  if symbol.module ~= module then invalid("wrong callable owner") end
+  identifier(symbol.name, false)
+  if symbol.owner then
+    if symbol.owner.module ~= module then invalid("wrong method owner") end
+    identifier(symbol.owner.name, false)
+  end
+  if symbol.receiver then
+    if not symbol.owner then invalid("receiver without owner") end
+    case symbol.receiver
+    when nominal(owner) then
+      if not owner:same(symbol.owner) then invalid("wrong receiver type") end
+    else invalid("non-nominal receiver") end
+  end
+  if #symbol.names ~= #symbol.declared.inputs then invalid("parameter name count mismatch") end
+  const seen: {string: boolean} = {}
+  for i = 1, #symbol.names do
+    const name = symbol.names[i]
+    identifier(name, false)
+    if name ~= "_" and seen[name] then invalid("duplicate parameter name") end
+    seen[name] = true
+  end
+end
+
+local function check_record(module: string, owner: types.Owner, fields: const {types.Field},
+                            literal: boolean, ctor: types.Callable?)
+  case owner.kind
+  when record_type() then
+  else invalid("invalid record owner kind") end
+  if owner.module ~= module then invalid("wrong record owner") end
+  const names: {string: boolean} = {}
+  local prior = -1
+  for i = 1, #fields do
+    const field = fields[i]
+    identifier(field.name, false)
+    if names[field.name] then invalid("duplicate record field") end
+    if field.logical_index <= prior or field.logical_index >= max_nodes then invalid("invalid logical field index") end
+    if literal and field.logical_index ~= i - 1 then invalid("literal record has a hidden field") end
+    prior = field.logical_index
+    names[field.name] = true
+  end
+  if ctor then
+    check_symbol(ctor, module)
+    if not ctor.owner or not owner:same(ctor.owner) or ctor.name ~= "new" or ctor.receiver then
+      invalid("invalid record constructor")
+    end
+    if #ctor.declared.results ~= 1 or ctor.declared.flex then invalid("invalid constructor result") end
+    case ctor.declared.results[1]
+    when nominal(result) then if not result:same(owner) then invalid("wrong constructor result") end
+    else invalid("non-nominal constructor result") end
+  end
+end
+
+local function check_declarations(module: string, items: const {types.Export},
+                                  cancel: diagnostic.Cancel?): {string: types.Export}
+  identifier(module, true)
+  const named: {string: types.Export} = {}
+  for i = 1, #items do
+    if i % 128 == 1 then checkpoint(cancel) end
+    const item = items[i]
+    local name = item:name()
+    identifier(name, false)
+    case item
+    when func(symbol) then
+      check_symbol(symbol, module)
+      name = exposed(symbol)
+    when record_type(owner, fields, literal, ctor) then
+      check_record(module, owner, fields, literal, ctor)
+    end
+    if named[name] then invalid("duplicate metadata declaration") end
+    named[name] = item
+  end
+  return named
+end
+
+local function aligned(n: integer): boolean
+  return n > 0 and n <= 0x40000000 and (n & (n - 1)) == 0
+end
+
+local function fits_layout(layout: types.Layout, target: targets.TargetSpec, fields: const {types.Field})
+  const limit = target.pointer_bits == 32 and 0xffffffff or 0x7fffffffffffffff
+  if layout.uv_count < 0 or layout.uv_count > 65535 or layout.size < 0 or layout.size > limit or
+     not aligned(layout.alignment) or layout.size % layout.alignment ~= 0 or #fields ~= #layout.fields then
+    invalid("invalid metadata layout extent")
+  end
+  local slot, end_offset = -1, 0
+  for i = 1, #layout.fields do
+    case layout.fields[i]
+    when traced(index) then
+      if index <= slot or index >= layout.uv_count then invalid("invalid traced field slot") end
+      slot = index
+    when native(offset, size, alignment) then
+      if offset < end_offset or size <= 0 or not aligned(alignment) or alignment > layout.alignment or
+         offset % alignment ~= 0 or offset > layout.size or size > layout.size - offset then
+        invalid("invalid native field extent")
+      end
+      end_offset = offset + size
+    end
+  end
+end
+
+local function validate_public(view: types.InterfaceSnapshot, target: targets.TargetSpec,
+                               cancel: diagnostic.Cancel?)
+  const named = check_declarations(view.name, view.exports, cancel)
+  const layouts: {string: boolean} = {}
+  for i = 1, #view.layouts do
+    if i % 128 == 1 then checkpoint(cancel) end
+    const layout = view.layouts[i]
+    const name = layout.owner.name
+    const decl? = named[name]
+    if decl == nil then raise Problem.invalid("layout without a declaration") end
+    if layouts[name] then invalid("duplicate layout") end
+    case decl
+    when record_type(owner, fields) then
+      if not owner:same(layout.owner) then invalid("layout owner mismatch") end
+      fits_layout(layout, target, fields)
+    else invalid("layout for a non-record") end
+    layouts[name] = true
+  end
+  for i = 1, #view.imports do
+    if i % 128 == 1 then checkpoint(cancel) end
+    identifier(view.imports[i].name, true)
+    if view.imports[i].name == view.name then invalid("self import") end
+  end
+  for i = 1, #view.obligations do
+    if i % 128 == 1 then checkpoint(cancel) end
+    identifier(view.obligations[i], true)
+    if view.obligations[i] == view.name then invalid("self dependency") end
+  end
+  const docs: {string: boolean} = {}
+  for i = 1, #view.docs do
+    if i % 128 == 1 then checkpoint(cancel) end
+    const key = view.docs[i].key
+    if #key == 0 or docs[key] then invalid("invalid documentation key") end
+    docs[key] = true
+  end
+end
+
+local function check_inputs(items: const {Input}, cancel: diagnostic.Cancel?)
+  const seen: {string: boolean} = {}
+  for i = 1, #items do
+    if i % 128 == 1 then checkpoint(cancel) end
+    const item = items[i]
+    file_name(item.path)
+    valid_digest(item.digest)
+    if seen[item.path] then invalid("duplicate input path") end
+    seen[item.path] = true
+  end
+end
+
+local function validate_source(item: SourceRecord, cancel: diagnostic.Cancel?)
+  valid_digest(item.recipe)
+  check_declarations(item.name, item.private_entries, cancel)
+  check_inputs(item.sources, cancel)
+  check_inputs(item.companions, cancel)
+  for i = 1, #item.dependencies do
+    if i % 128 == 1 then checkpoint(cancel) end
+    const dep = item.dependencies[i]
+    identifier(dep.name, true)
+    if dep.name == item.name then invalid("self dependency") end
+    valid_digest(dep.interface_digest)
+    valid_digest(dep.copies_digest)
+    valid_digest(dep.requires_digest)
+  end
+  for i = 1, #item.headers do
+    if i % 128 == 1 then checkpoint(cancel) end
+    const observation = item.headers[i]
+    file_name(observation.candidate)
+    if observation.resolved then
+      file_name(observation.resolved)
+      valid_digest(observation.digest)
+    elseif observation.digest then invalid("digest without a resolved header") end
+  end
+end

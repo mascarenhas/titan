@@ -1,0 +1,166 @@
+-- The frame owns record boundaries, not protobuf. The byte order and three
+-- independent version domains are checked before selecting any descriptor.
+local record Envelope
+  const references: {PageRef}
+  const pages: {string}
+  length: integer
+  nodes: integer
+end
+
+local function format_version(kind: integer): integer
+  if kind == public_kind then return 2 end
+  return 4
+end
+
+local function page_rows(section: integer): integer
+  if section == 2 then return 2048 end
+  return 1024
+end
+
+local function slice<|T|>(items: const {T}, first: integer, count: integer): const {T}
+  if count == #items then return items end
+  const part: {T} = {}
+  for i = 1, count do part[i] = items[first + i - 1] end
+  return part as const {T}
+end
+
+local function put_page<|T|>(out: Envelope, section: integer, items: const {T}, first: integer,
+                            count: integer, encode: function (const {T}): string)
+  if #out.pages >= max_pages then invalid("too many metadata pages") end
+  const bytes = encode(slice(items, first, count))
+  if #bytes > max_page then
+    if count == 1 then invalid("metadata row exceeds page limit") end
+    const left = count // 2
+    put_page(out, section, items, first, left, encode)
+    put_page(out, section, items, first + left, count - left, encode)
+    return
+  end
+  if #bytes > max_bytes - out.length then invalid("record exceeds byte limit") end
+  out.length = out.length + #bytes
+  out.references[#out.references + 1] = PageRef(section, first, count, #bytes)
+  out.pages[#out.pages + 1] = bytes
+end
+
+local function section<|T|>(out: Envelope, id: integer, items: const {T},
+                           encode: function (const {T}): string)
+  if #items > max_nodes - out.nodes then invalid("metadata node limit exceeded") end
+  out.nodes = out.nodes + #items
+  const capacity = page_rows(id)
+  for first = 1, #items, capacity do
+    local count = #items - first + 1
+    if count > capacity then count = capacity end
+    put_page(out, id, items, first, count, encode)
+  end
+end
+
+local function Envelope:finish(name: string, kind: integer, target: targets.TargetSpec,
+                               public_digest: string?, object_digest: string?): string
+  const directory = Directory(name, "0.7", target.triple, target.abi_key, public_digest,
+                              object_digest, self.references as const {PageRef})
+  const data = protobuf.serialize(directory)
+  if #data > max_directory then invalid("metadata directory exceeds byte limit") end
+  if #data > max_bytes - 48 - self.length then invalid("record exceeds byte limit") end
+  const prefix = "TTMD" .. strings.pack("<BBI2I4I4", kind, format_version(kind), 3,
+                                        48 + #data + self.length, #data)
+  const hash = sha256.Context()
+  hash:write(prefix, 1, 16)
+  hash:write(data, 1, #data)
+  for i = 1, #self.pages do hash:write(self.pages[i], 1, #self.pages[i]) end
+  const wire = strings.writer()
+  defer wire:close()
+  wire:write(prefix)
+  wire:write(hash:finish())
+  wire:write(data)
+  for i = 1, #self.pages do wire:write(self.pages[i]) end
+  return wire:drain()
+end
+
+local function root(name: string): reflect.Type
+  return reflect.Type.is_named(reflect.NamedType("titan-compiler.metadata." .. name))
+end
+
+local function valid_digest(bytes: string?)
+  if bytes == nil or #bytes ~= 32 then invalid("expected a 32-byte digest") end
+end
+
+local function destination(target: targets.TargetSpec)
+  if target.abi_revision ~= 3 or #target.triple == 0 then invalid("invalid metadata destination") end
+  valid_digest(target.abi_key)
+end
+
+local function valid_binding(kind: integer, public_digest: string?, object_digest: string?)
+  if kind == public_kind then
+    if public_digest or object_digest then invalid("private binding in public directory") end
+  else
+    valid_digest(public_digest)
+    valid_digest(object_digest)
+  end
+end
+
+local function verify_directory(directory: Directory, name: string?, target: targets.TargetSpec,
+                                kind: integer, remaining: integer)
+  identifier(directory.name, true)
+  if name and directory.name ~= name then invalid("module name mismatch") end
+  if directory.series ~= "0.7" or directory.target_key ~= target.triple or
+     directory.abi_key ~= target.abi_key then invalid("incompatible metadata target") end
+  valid_binding(kind, directory.public_digest, directory.object_digest)
+  if #directory.pages > max_pages then invalid("too many metadata pages") end
+  const limit = kind == public_kind and 9 or 10
+  local previous, first, nodes = 1, 1, 0
+  for i = 1, #directory.pages do
+    const page = directory.pages[i]
+    if page.section < 2 or page.section > limit or page.section < previous then
+      invalid("invalid metadata section order")
+    end
+    if previous ~= page.section then previous, first = page.section, 1 end
+    if page.first ~= first or page.count <= 0 or page.count > page_rows(page.section) then
+      invalid("invalid metadata row range")
+    end
+    if page.length <= 0 or page.length > max_page or page.length > remaining then
+      invalid("invalid metadata page length")
+    end
+    if page.count > max_nodes - nodes then invalid("metadata node limit exceeded") end
+    remaining = remaining - page.length
+    nodes = nodes + page.count
+    first = first + page.count
+  end
+  if remaining ~= 0 then invalid("metadata pages do not exhaust the record") end
+end
+
+local function framing(bytes: string, kind: integer, job: Reader?,
+                       cancel: diagnostic.Cancel?): (string, integer)
+  checkpoint(cancel)
+  if #bytes < 48 or #bytes > max_bytes then invalid("invalid metadata extent") end
+  if job then job:charge(48, 128) end
+  if strings.sub(bytes, 1, 4) ~= "TTMD" then invalid("invalid metadata magic") end
+  const selected: integer, version: integer, revision: integer, length: integer, size: integer =
+      strings.unpack("<BBI2I4I4", bytes, 5)
+  if kind ~= selected or version ~= format_version(kind) or revision ~= 3 then
+    invalid("unsupported metadata kind, format or ABI")
+  end
+  if length ~= #bytes or size <= 0 or size > max_directory or size > length - 48 then
+    invalid("invalid metadata framing lengths")
+  end
+  if job then job:charge(length, 8192 + size) end
+  const hash = sha256.Context()
+  hash:write(bytes, 1, 16)
+  for first = 49, length, 65536 do
+    checkpoint(cancel)
+    local last = first + 65535
+    if last > length then last = length end
+    hash:write(bytes, first, last)
+  end
+  const checksum = hash:finish()
+  if checksum ~= strings.sub(bytes, 17, 48) then invalid("metadata checksum mismatch") end
+  return checksum, size
+end
+
+local function open(bytes: string, name: string?, target: targets.TargetSpec, kind: integer,
+                    job: Reader, cancel: diagnostic.Cancel): (Directory, integer)
+  destination(target)
+  const checksum, size = framing(bytes, kind, job, cancel)
+  if not job:admit(checksum) then invalid("unapproved metadata envelope") end
+  const directory: Directory = job:decode(strings.sub(bytes, 49, 48 + size), root("Directory"))
+  verify_directory(directory, name, target, kind, #bytes - 48 - size)
+  return directory, 49 + size
+end

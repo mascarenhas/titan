@@ -1,0 +1,79 @@
+-- TTMD ordering is independent of locale, table iteration and allocation.
+local function byte_less(a: string, b: string): boolean
+  local count = #a
+  if #b < count then count = #b end
+  const left = a as foreign const *unsigned char
+  const right = b as foreign const *unsigned char
+  for i = 0, count - 1 do
+    if left[i] ~= right[i] then return left[i] < right[i] end
+  end
+  return #a < #b
+end
+
+local function sort<|T|>(rows: {T}, less: function (T, T): boolean, cancel: diagnostic.Cancel?)
+  const work: {T} = {}
+  local width = 1
+  while width < #rows do
+    local first = 1
+    while first <= #rows do
+      local middle, limit = first + width, first + width * 2
+      if middle > #rows + 1 then middle = #rows + 1 end
+      if limit > #rows + 1 then limit = #rows + 1 end
+      local i, j = first, middle
+      for k = first, limit - 1 do
+        if k % 1024 == 1 then checkpoint(cancel) end
+        if i < middle and (j == limit or not less(rows[j], rows[i])) then
+          work[k], i = rows[i], i + 1
+        else
+          work[k], j = rows[j], j + 1
+        end
+      end
+      first = limit
+    end
+    for i = 1, #rows do rows[i] = work[i] end
+    width = width * 2
+  end
+end
+
+local function member_less(left: RuntimeMember, right: RuntimeMember): boolean
+  if left.name == right.name then return left.kind < right.kind end
+  return byte_less(left.name, right.name)
+end
+
+local function exposed(symbol: types.Callable): string
+  if symbol.owner then return symbol.owner.name .. "." .. symbol.name end
+  return symbol.name
+end
+
+local function callable_member(symbol: types.Callable): RuntimeMember
+  return RuntimeMember(exposed(symbol), 1, 0, abi.export_key(types.Export.func(symbol)),
+                       abi.callable_key(symbol))
+end
+
+-- Constructors are separate statics even when the declaration nests them.
+local function project_inventory(view: types.InterfaceSnapshot, cancel: diagnostic.Cancel?): const {RuntimeMember}
+  const rows: {RuntimeMember} = {}
+  for i = 1, #view.exports do
+    if i % 128 == 1 then checkpoint(cancel) end
+    const item = view.exports[i]
+    case item
+    when func(symbol) then rows[#rows + 1] = callable_member(symbol)
+    when variable(name, _, immutable) then
+      rows[#rows + 1] = RuntimeMember(name, 2, immutable and 1 or 0, abi.export_key(item), nil)
+    when record_type(owner, _, literal, constructor) then
+      rows[#rows + 1] = RuntimeMember(owner.name, 3, literal and 2 or 0, abi.export_key(item), nil)
+      if constructor then rows[#rows + 1] = callable_member(constructor) end
+    when alias(name) then rows[#rows + 1] = RuntimeMember(name, 4, 0, abi.export_key(item), nil)
+    end
+  end
+  sort(rows, member_less, cancel)
+  for i = 2, #rows do
+    if not member_less(rows[i - 1], rows[i]) then invalid("duplicate runtime member") end
+  end
+  return rows as const {RuntimeMember}
+end
+
+--- The loader and the public metadata publisher consume the same projection.
+function inventory(view: types.InterfaceSnapshot): const {RuntimeMember}
+  return project_inventory(view, nil)
+end

@@ -2,6 +2,10 @@ local test = import "test"
 local strings = import "string"
 local reflect = import "reflect"
 local metaread = import "titan-compiler.metaread"
+local metadata = import "titan-compiler.metadata"
+local targets = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+local sha256 = import "titan-compiler.sha256"
 
 record Page
   const row: integer
@@ -17,6 +21,48 @@ local function rejected(action: function (), expected: string)
   raise "accepted an unauthorized S1 read: " .. expected
 end
 
+-- Fixed independently from the writer. The S1 runner does not obtain its
+-- approved digest from the candidate file, even for fresh compiler output.
+local const allowed = strings.char(108, 32, 126, 98, 56, 25, 9, 144, 226, 86, 5, 249, 252, 137, 216, 2,
+                                   0, 53, 111, 58, 70, 128, 61, 86, 206, 196, 201, 127, 141, 127, 43, 200)
+
+local record Running end
+
+function Running:cancelled(): boolean return false end
+
+local function write(view: types.InterfaceSnapshot, pack: targets.TargetSpec): string
+  case metadata.encode_public(view, pack)
+  when ok(envelope) then return envelope
+  else raise "bootstrap writer failed" end
+end
+
+local function wire_admission()
+  const runtime = targets.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  const pack = targets.TargetSpec(targets.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", targets.ObjectFormat.elf(), 64, 64, true, 3, targets.Profile.validation(), runtime, strings.rep("a", 32))
+  const x = types.Export.variable("x", types.Type.integer(), true)
+  const view = types.InterfaceSnapshot("m", pack.abi_key, {x}, {}, {}, {}, {})
+  const bytes = write(view, pack)
+  test.assert(strings.sub(bytes, 17, 48) == allowed)
+  const reader = metadata.reader()
+  case metadata.read_public(bytes, "m", pack, reader, Running())
+  when ok(restored) then test.assert(restored.exports[1]:name() == "x")
+  else raise "runner-approved frame was not read" end
+
+  -- Replace the directory by invalid wire bytes of the same size and recompute
+  -- a valid framing digest. The refusal must precede even the first decode.
+  const header = strings.sub(bytes, 1, 16)
+  const body = "\0" .. strings.sub(bytes, 50)
+  const forged = header .. sha256.digest(header .. body) .. body
+  case metadata.read_public(forged, "m", pack, reader, Running())
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, label, text) then
+      test.assert(label == "InvalidMetadata" and text == "unapproved metadata envelope")
+    else raise "unexpected bootstrap diagnostic" end
+  else raise "admitted a substituted envelope" end
+end
+
 -- A runner installs one immutable digest set per state, before any read.
 function test_runner_owned_manifest(_: test.Context)
   rejected(function () metaread.Reader(1000, 1, 4096, 2) end,
@@ -25,7 +71,8 @@ function test_runner_owned_manifest(_: test.Context)
   const replaced = strings.rep("\0", 31) .. "b"
   rejected(function () metaread.install_manifest({trusted, "bad"}) end,
            "metadata: invalid S1 digest")
-  metaread.install_manifest({trusted})
+  metaread.install_manifest({trusted, allowed})
+  wire_admission()
   rejected(function () metaread.install_manifest({replaced}) end,
            "metadata: S1 manifest already installed")
   const reader = metaread.Reader(1000, 1, 4096, 2)

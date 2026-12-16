@@ -1,0 +1,251 @@
+-- A frame first validates the complete directory. Pages are then decoded one
+-- at a time and narrowed to a known root immediately at the codec boundary.
+local record Tables
+  const graph: Graph
+  const entries: {types.Export}
+  const layouts: {types.Layout}
+  const imports: {types.Import}
+  const obligations: {string}
+  const members: {RuntimeMember}
+  const docs: {types.NamedDoc}
+  recipe: string?
+  const sources: {Input}
+  const dependencies: {Dependency}
+  const headers: {cmodel.Observation}
+  const companions: {Input}
+end
+
+local function count(ref: PageRef, actual: integer)
+  if ref.count ~= actual then invalid("metadata page row count mismatch") end
+end
+
+local function append<|T|>(result: {T}, rows: const {T}, ref: PageRef)
+  count(ref, #rows)
+  for i = 1, #rows do result[#result + 1] = rows[i] end
+end
+
+local function Tables:shared(bytes: string, ref: PageRef, public: boolean)
+  const g = self.graph
+  if ref.section == 2 then
+    const page: StringPage = g.job:decode(bytes, root("StringPage"))
+    count(ref, #page.rows)
+    for i = 1, #page.rows do g:add_text(page.rows[i]) end
+  elseif ref.section == 3 then
+    const page: OwnerPage = g.job:decode(bytes, root("OwnerPage"))
+    count(ref, #page.rows)
+    for i = 1, #page.rows do g:add_owner(page.rows[i]) end
+  elseif ref.section == 4 then
+    const page: TypePage = g.job:decode(bytes, root("TypePage"))
+    count(ref, #page.rows)
+    for i = 1, #page.rows do g:add_type(page.rows[i]) end
+  else
+    local rows: const {Declaration}
+    if public then
+      const page: DeclarationPage = g.job:decode(bytes, root("DeclarationPage"))
+      rows = page.rows
+    else
+      const page: PrivatePage = g.job:decode(bytes, root("PrivatePage"))
+      rows = page.rows
+    end
+    count(ref, #rows)
+    for i = 1, #rows do self.entries[#self.entries + 1] = g:entry(rows[i], public) end
+  end
+end
+
+local function Tables:public_page(bytes: string, ref: PageRef)
+  const g = self.graph
+  if ref.section == 6 then
+    const page: LayoutPage = g.job:decode(bytes, root("LayoutPage"))
+    count(ref, #page.rows)
+    for i = 1, #page.rows do
+      const row = page.rows[i]
+      g:charge(#row.fields)
+      self.layouts[#self.layouts + 1] = types.Layout(g:owner(row.owner), row.uv_count, row.size,
+                                                    row.alignment, row.fields)
+    end
+  elseif ref.section == 7 then
+    const page: DependencyPage = g.job:decode(bytes, root("DependencyPage"))
+    count(ref, #page.rows)
+    for i = 1, #page.rows do
+      case page.rows[i]
+      when imported(name, required) then
+        if #self.obligations > 0 then invalid("import after a link obligation") end
+        self.imports[#self.imports + 1] = types.Import(g:string(name), required)
+      when obligation(name) then self.obligations[#self.obligations + 1] = g:string(name)
+      end
+    end
+  elseif ref.section == 8 then
+    const page: InventoryPage = g.job:decode(bytes, root("InventoryPage"))
+    append(self.members, page.rows, ref)
+  else
+    const page: DocumentPage = g.job:decode(bytes, root("DocumentPage"))
+    for i = 1, #page.rows do g:charge(#page.rows[i].document.tags) end
+    append(self.docs, page.rows, ref)
+  end
+end
+
+local function Tables:private_page(bytes: string, ref: PageRef)
+  const job = self.graph.job
+  if ref.section == 6 then
+    const page: RecipePage = job:decode(bytes, root("RecipePage"))
+    if self.recipe or ref.count ~= 1 or #page.rows ~= 1 then invalid("expected a single recipe") end
+    self.recipe = page.rows[1]
+  elseif ref.section == 7 then
+    const page: SourcePage = job:decode(bytes, root("SourcePage"))
+    append(self.sources, page.rows, ref)
+  elseif ref.section == 8 then
+    const page: CertificatePage = job:decode(bytes, root("CertificatePage"))
+    append(self.dependencies, page.rows, ref)
+  elseif ref.section == 9 then
+    const page: HeaderPage = job:decode(bytes, root("HeaderPage"))
+    append(self.headers, page.rows, ref)
+  else
+    const page: CompanionPage = job:decode(bytes, root("CompanionPage"))
+    append(self.companions, page.rows, ref)
+  end
+end
+
+local function read_pages(bytes: string, directory: Directory, offset: integer, public: boolean,
+                          job: Reader, cancel: diagnostic.Cancel): Tables
+  job:charge(1, 4096)
+  const rows = Tables(graph(job, cancel), {}, {}, {}, {}, {}, {}, nil, {}, {}, {}, {})
+  for i = 1, #directory.pages do
+    checkpoint(cancel)
+    const ref = directory.pages[i]
+    job:charge(ref.length + ref.count, 128 + ref.length + ref.count * 640)
+    const data = strings.sub(bytes, offset, offset + ref.length - 1)
+    if ref.section <= 5 then rows:shared(data, ref, public)
+    elseif public then rows:public_page(data, ref)
+    else rows:private_page(data, ref) end
+    offset = offset + ref.length
+  end
+  rows.graph:check_used()
+  checkpoint(cancel)
+  return rows
+end
+
+local function Tables:check_owners(name: string, public: boolean)
+  const modules: {string: boolean} = {}
+  for i = 1, #self.imports do modules[self.imports[i].name] = true end
+  for i = 1, #self.dependencies do modules[self.dependencies[i].name] = true end
+  for i = 1, #self.obligations do modules[self.obligations[i]] = true end
+  const definitions: {string: types.Owner} = {}
+  for i = 1, #self.entries do
+    case self.entries[i]
+    when record_type(owner) then definitions[owner.name] = owner
+    end
+  end
+  for i = 1, #self.graph.owners do
+    if i % 128 == 1 then checkpoint(self.graph.cancel) end
+    const owner = self.graph.owners[i]
+    if owner.module == name then
+      -- The public declaration may supply a source collaborator's owner.
+      const declaration? = definitions[owner.name]
+      if public and not declaration then invalid("missing nominal definition") end
+      if declaration and not owner:same(declaration) then invalid("nominal definition mismatch") end
+    elseif not modules[owner.module] then invalid("owner has no declared dependency") end
+  end
+end
+
+local function decode_public(bytes: string, name: string, target: targets.TargetSpec, job: Reader,
+                             cancel: diagnostic.Cancel): types.InterfaceSnapshot
+  const directory, offset = open(bytes, name, target, public_kind, job, cancel)
+  const rows = read_pages(bytes, directory, offset, true, job, cancel)
+  const view = types.InterfaceSnapshot(name, directory.abi_key, rows.entries as const {types.Export},
+      rows.imports as const {types.Import}, rows.layouts as const {types.Layout},
+      rows.obligations as const {string}, rows.docs as const {types.NamedDoc})
+  validate_public(view, target, cancel)
+  rows:check_owners(name, true)
+  -- Recompute the compatibility projection, not the wire bytes. It must agree
+  -- with declarations even for a file with a freshly recomputed checksum.
+  const expected = project_inventory(view, cancel)
+  if #rows.members ~= #expected then invalid("incomplete runtime inventory") end
+  for i = 1, #expected do
+    if i % 128 == 1 then checkpoint(cancel) end
+    const a, b = rows.members[i], expected[i]
+    if a.name ~= b.name or a.kind ~= b.kind or a.flags ~= b.flags or
+       a.key ~= b.key or a.callable_key ~= b.callable_key then invalid("runtime inventory mismatch") end
+  end
+  checkpoint(cancel)
+  return view
+end
+
+local function decode_source(bytes: string, name: string, target: targets.TargetSpec,
+                             public_digest: string, object_digest: string,
+                             job: Reader, cancel: diagnostic.Cancel): SourceRecord
+  const directory, offset = open(bytes, name, target, private_kind, job, cancel)
+  if directory.public_digest ~= public_digest or directory.object_digest ~= object_digest then
+    invalid("source record binding mismatch")
+  end
+  const rows = read_pages(bytes, directory, offset, false, job, cancel)
+  if not rows.recipe then raise Problem.invalid("missing source recipe") end
+  const item = SourceRecord(name, rows.recipe, rows.sources as const {Input},
+                            rows.dependencies as const {Dependency}, rows.entries as const {types.Export},
+                            rows.headers as const {cmodel.Observation}, rows.companions as const {Input})
+  rows:check_owners(name, false)
+  validate_source(item, cancel)
+  checkpoint(cancel)
+  return item
+end
+
+-- Only known framing/codec refusals become metadata diagnostics. In
+-- particular, an unrelated raised value from a cancellation hook propagates.
+local function guarded<|T|>(name: string, op: function (): T): diagnostic.Result<|T|>
+  return diagnostic.Result.ok(op())
+catch
+  if error is Problem then
+    case error as Problem
+    when cancelled() then return diagnostic.Result.cancelled()
+    when invalid(message) then return diagnostic.Result.failed({issue(name, message)})
+    end
+  elseif error is string then
+    const message: string = error
+    if strings.sub(message, 1, 10) == "protobuf: " then
+      return diagnostic.Result.failed({issue(name, message)})
+    end
+  end
+  raise
+end
+
+--- Check a newly emitted envelope before sealing or removing a private
+-- section. This deliberately grants no authority to decode any of its pages.
+function checksum(bytes: string, private_record: boolean): diagnostic.Result<|string|>
+  return guarded("TTMD", function (): string
+    return (framing(bytes, private_record and private_kind or public_kind, nil, nil))
+  end)
+end
+
+--- Inspect a candidate for name selection. Only read_public publishes a
+-- checked interface; an archive scan does not need unrelated type graphs.
+function inspect_public(bytes: string, target: targets.TargetSpec, reader: metaread.Reader,
+                        cancel: diagnostic.Cancel): diagnostic.Result<|Directory|>
+  return guarded("TTMD", function (): Directory
+    return (open(bytes, nil, target, public_kind, reader, cancel))
+  end)
+end
+
+function encode_public(view: types.InterfaceSnapshot, target: targets.TargetSpec): diagnostic.Result<|string|>
+  return guarded(view.name, function (): string return write_public(view, target) end)
+end
+
+function encode_source(source_record: SourceRecord, target: targets.TargetSpec, public_digest: string,
+                       object_digest: string): diagnostic.Result<|string|>
+  return guarded(source_record.name, function (): string
+    return write_source(source_record, target, public_digest, object_digest)
+  end)
+end
+
+function read_public(bytes: string, name: string, target: targets.TargetSpec,
+                     reader: metaread.Reader, cancel: diagnostic.Cancel): diagnostic.Result<|types.InterfaceSnapshot|>
+  return guarded(name, function (): types.InterfaceSnapshot
+    return decode_public(bytes, name, target, reader, cancel)
+  end)
+end
+
+function read_source(bytes: string, name: string, target: targets.TargetSpec, public_digest: string,
+                     object_digest: string, reader: metaread.Reader,
+                     cancel: diagnostic.Cancel): diagnostic.Result<|SourceRecord|>
+  return guarded(name, function (): SourceRecord
+    return decode_source(bytes, name, target, public_digest, object_digest, reader, cancel)
+  end)
+end

@@ -1,0 +1,217 @@
+-- Only the writer uses protobuf bytes for structural interning. Child IDs
+-- already refer to interned rows. Pointer memoization bounds traversal of
+-- shared input DAGs without exposing their allocation history on the wire.
+local record Numbering
+  const pool: Pool
+  const rows: {TypeRow}
+  const interned: {string: integer}
+  const titan: {types.Type: integer}
+  const foreign_types: {cmodel.CType: integer}
+  const signatures: {types.Signature: integer}
+end
+
+local function Numbering:intern(row: TypeRow): integer
+  const key = protobuf.serialize(row)
+  const prior? = self.interned[key]
+  if prior then return prior end
+  const id = #self.rows + 1
+  if id > max_nodes then invalid("metadata node limit exceeded") end
+  self.rows[id] = row
+  self.interned[key] = id
+  return id
+end
+
+local function Numbering:origin(origin: cmodel.Origin): OriginRow
+  const ids = self.pool.ids
+  return OriginRow(ids[origin.root], ids[origin.relative_path], origin.namespace,
+                   ids[origin.scope], ids[origin.name])
+end
+
+local function Numbering:c_row(ty: cmodel.CType): CTypeRow
+  case ty
+  when void_type() then return CTypeRow.void_type()
+  when c_bool() then return CTypeRow.c_bool()
+  when integer(rank, bits, signed) then return CTypeRow.integer(rank, bits, signed)
+  when floating(format) then return CTypeRow.floating(format)
+  when pointer(pointee) then return CTypeRow.pointer(self:c_id(pointee))
+  when qualified(base, immutable, volatile) then return CTypeRow.qualified(self:c_id(base), immutable, volatile)
+  when array(element, count) then return CTypeRow.array(self:c_id(element), count)
+  when tag(origin, kind, complete) then return CTypeRow.tag(self:origin(origin), kind, complete)
+  when typedef(origin, base) then return CTypeRow.typedef(self:origin(origin), self:c_id(base))
+  when function_type(proto) then
+    const inputs: {integer} = {}
+    for i = 1, #proto.inputs do inputs[i] = self:c_id(proto.inputs[i]) end
+    return CTypeRow.function_type(PrototypeRow(inputs as const {integer}, self.pool:list(proto.names),
+                                               self:c_id(proto.result), proto.variadic, proto.convention,
+                                               self.pool:list(proto.attributes)))
+  end
+end
+
+local function Numbering:c_id(ty: cmodel.CType): integer
+  const cached? = self.foreign_types[ty]
+  if cached then return cached end
+  const id = self:intern(TypeRow.c(self:c_row(ty)))
+  self.foreign_types[ty] = id
+  return id
+end
+
+local function Numbering:list(items: const {types.Type}): const {integer}
+  const refs: {integer} = {}
+  for i = 1, #items do refs[i] = self:id(items[i]) end
+  return refs as const {integer}
+end
+
+local function Numbering:optional(ty: types.Type?): integer?
+  if ty == nil then return nil end
+  return self:id(ty)
+end
+
+local function Numbering:signature(sig: types.Signature): integer
+  const cached? = self.signatures[sig]
+  if cached then return cached end
+  const inputs = self:list(sig.inputs)
+  const vararg? = self:optional(sig.vararg)
+  const results = self:list(sig.results)
+  const id = self:intern(TypeRow.callable(inputs, vararg, results, self:optional(sig.flex)))
+  self.signatures[sig] = id
+  return id
+end
+
+local function Numbering:row_id(ty: types.Type): integer
+  case ty
+  when nil_type() then return self:intern(TypeRow.nil_type())
+  when boolean() then return self:intern(TypeRow.boolean())
+  when integer() then return self:intern(TypeRow.integer())
+  when float() then return self:intern(TypeRow.float())
+  when string() then return self:intern(TypeRow.string())
+  when value() then return self:intern(TypeRow.value())
+  when option(base) then return self:intern(TypeRow.option(self:id(base)))
+  when array(qualifier, element) then return self:intern(TypeRow.array(qualifier, self:id(element)))
+  when map(key, element) then
+    const first = self:id(key)
+    return self:intern(TypeRow.map(first, self:id(element)))
+  when nominal(owner, arguments) then
+    return self:intern(TypeRow.nominal(self.pool:owner(owner), self:list(arguments)))
+  when foreign(ct) then return self:intern(TypeRow.foreign(self:c_id(ct)))
+  when callable(sig) then return self:signature(sig)
+  end
+end
+
+local function Numbering:id(ty: types.Type): integer
+  const cached? = self.titan[ty]
+  if cached then return cached end
+  const id = self:row_id(ty)
+  self.titan[ty] = id
+  return id
+end
+
+local function Numbering:call(symbol: types.Callable): CallableRow
+  local owner: integer? = nil
+  if symbol.owner then owner = self.pool:owner(symbol.owner) end
+  const receiver? = self:optional(symbol.receiver)
+  const declared = self:signature(symbol.declared)
+  const erased = self:signature(symbol.erased)
+  return CallableRow(self.pool.ids[symbol.module], owner, self.pool.ids[symbol.name],
+                     self.pool:list(symbol.names), receiver, declared, erased)
+end
+
+local function Numbering:declaration(item: types.Export): Declaration
+  case item
+  when func(symbol) then return Declaration.func(self:call(symbol))
+  when variable(name, ty, immutable) then return Declaration.variable(self.pool.ids[name], self:id(ty), immutable)
+  when record_type(owner, fields, literal, constructor) then
+    const members: {FieldRow} = {}
+    for i = 1, #fields do
+      const field = fields[i]
+      members[i] = FieldRow(self.pool.ids[field.name], self:id(field.ty), field.is_const, field.logical_index)
+    end
+    local ctor: CallableRow? = nil
+    if constructor then ctor = self:call(constructor) end
+    return Declaration.record_type(self.pool:owner(owner), members as const {FieldRow}, literal, ctor)
+  when alias(name, target) then return Declaration.alias(self.pool.ids[name], self:id(target))
+  end
+end
+
+local function declarations(out: Envelope, pool: Pool, items: const {types.Export}, public: boolean)
+  pool:declarations(items)
+  const owners = pool:number()
+  section(out, 2, pool.text as const {string}, function (rows: const {string}): string
+    return protobuf.serialize(StringPage(rows))
+  end)
+  section(out, 3, owners, function (rows: const {OwnerRow}): string
+    return protobuf.serialize(OwnerPage(rows))
+  end)
+  const numbering = Numbering(pool, {}, {}, {}, {}, {})
+  const entries: {Declaration} = {}
+  for i = 1, #items do entries[i] = numbering:declaration(items[i]) end
+  section(out, 4, numbering.rows as const {TypeRow}, function (rows: const {TypeRow}): string
+    return protobuf.serialize(TypePage(rows))
+  end)
+  section(out, 5, entries as const {Declaration}, function (rows: const {Declaration}): string
+    if public then return protobuf.serialize(DeclarationPage(rows)) end
+    return protobuf.serialize(PrivatePage(rows))
+  end)
+end
+
+local function write_public(view: types.InterfaceSnapshot, target: targets.TargetSpec): string
+  destination(target)
+  if view.abi_key ~= target.abi_key then invalid("incompatible metadata target") end
+  validate_public(view, target, nil)
+  const pool = new_pool()
+  for i = 1, #view.layouts do pool:add_owner(view.layouts[i].owner) end
+  for i = 1, #view.imports do pool:add(view.imports[i].name) end
+  pool:add_list(view.obligations)
+  const out = Envelope({}, {}, 0, 0)
+  declarations(out, pool, view.exports, true)
+  const layouts: {LayoutRow} = {}
+  for i = 1, #view.layouts do
+    const layout = view.layouts[i]
+    layouts[i] = LayoutRow(pool:owner(layout.owner), layout.uv_count, layout.size, layout.alignment, layout.fields)
+  end
+  section(out, 6, layouts as const {LayoutRow}, function (rows: const {LayoutRow}): string
+    return protobuf.serialize(LayoutPage(rows))
+  end)
+  const dependencies: {DependencyRow} = {}
+  for i = 1, #view.imports do
+    const item = view.imports[i]
+    dependencies[i] = DependencyRow.imported(pool.ids[item.name], item.source_required)
+  end
+  for i = 1, #view.obligations do
+    dependencies[#dependencies + 1] = DependencyRow.obligation(pool.ids[view.obligations[i]])
+  end
+  section(out, 7, dependencies as const {DependencyRow}, function (rows: const {DependencyRow}): string
+    return protobuf.serialize(DependencyPage(rows))
+  end)
+  section(out, 8, inventory(view), function (rows: const {RuntimeMember}): string
+    return protobuf.serialize(InventoryPage(rows))
+  end)
+  section(out, 9, view.docs, function (rows: const {types.NamedDoc}): string
+    return protobuf.serialize(DocumentPage(rows))
+  end)
+  return out:finish(view.name, public_kind, target, nil, nil)
+end
+
+local function write_source(item: SourceRecord, target: targets.TargetSpec, public_digest: string,
+                            object_digest: string): string
+  destination(target)
+  valid_binding(private_kind, public_digest, object_digest)
+  validate_source(item, nil)
+  const out = Envelope({}, {}, 0, 0)
+  declarations(out, new_pool(), item.private_entries, false)
+  section(out, 6, {item.recipe} as const {string}, function (rows: const {string}): string
+    return protobuf.serialize(RecipePage(rows))
+  end)
+  section(out, 7, item.sources, function (rows: const {Input}): string
+    return protobuf.serialize(SourcePage(rows))
+  end)
+  section(out, 8, item.dependencies, function (rows: const {Dependency}): string
+    return protobuf.serialize(CertificatePage(rows))
+  end)
+  section(out, 9, item.headers, function (rows: const {cmodel.Observation}): string
+    return protobuf.serialize(HeaderPage(rows))
+  end)
+  section(out, 10, item.companions, function (rows: const {Input}): string
+    return protobuf.serialize(CompanionPage(rows))
+  end)
+  return out:finish(item.name, private_kind, target, public_digest, object_digest)
+end

@@ -18,6 +18,89 @@ The implementation is split among:
 * `titanc`, which coordinates module compilation and finalizes invocation-wide
   membership.
 
+## ABI 3 metadata envelopes
+
+The LLVM compiler reads **data**, not a provider entry point. Its
+`titan-compiler.metadata` module serializes and checks two records with
+independent format versions. The [runtime compatibility
+view](binary-compatibility.md#abi-3-runtime-views) is a separate root, not a
+third metadata decoder. The generated-C protocol described later in this
+chapter belongs to the ABI 2 compiler.
+
+Each record starts with this little-endian header. Offsets are zero-based.
+
+| Offset | Size | Meaning |
+|---:|---:|---|
+| 0 | 4 | ASCII `TTMD` |
+| 4 | 1 | Kind: public 1 or private 2 |
+| 5 | 1 | Format: public 2 or private 4 |
+| 6 | 2 | Runtime ABI 3 |
+| 8 | 4 | Total byte length, including this header |
+| 12 | 4 | Directory byte length |
+| 16 | 32 | SHA-256 of bytes `[0,16)` followed by `[48,total)` |
+
+The digest is binary, not hexadecimal. `titan-compiler.sha256` streams both
+spans without joining or copying the full record. The digest detects
+corruption, not provenance. `metadata.checksum` checks only framing and
+integrity, for example when sealing fresh compiler output. `inspect_public`
+also checks admission and the directory. It can index candidate names
+without constructing unrelated type graphs. Only `read_public` returns a
+validated `types.InterfaceSnapshot`.
+
+At offset 48, a protobuf `Directory` identifies the logical module, series
+`0.7`, destination triple and target ABI key. Private records also bind the
+public checksum and object digest; neither field may appear in a public
+record. Page references give the section, first logical row, row count,
+and byte count. Empty sections are omitted. Rows start at 1 per section.
+Lengths must be positive and exhaust the record in directory order. No
+offset can alias a page or leave an unclaimed suffix.
+
+The schema in `src/titan-compiler/metadata/metadata.titan` fixes the field
+and union-arm order. Each page has one dense, const `rows` Array. Section
+1 is the directory. Sections 2–4 are the unsigned-byte-sorted string pool,
+ordered nominal owner shells with arity, and structural Titan and C type
+rows. The writer interns child rows before parents, in first-use order
+from declarations. A structural reference can only point backward.
+Nominal references instead point to owner shells, so `Node` can contain
+`Node?` without serializing an object cycle. Logical field indexes and UV
+slots are zero-based, unlike wire IDs. Private field gaps are significant.
+
+| Section | Public | Private |
+|---:|---|---|
+| 5 | Ordered declarations | Source-visible private declarations |
+| 6 | Traced and native layouts | One recipe digest |
+| 7 | Written imports, then link obligations | Ordered source inputs |
+| 8 | Runtime compatibility inventory | Dependency certificates |
+| 9 | Detached docs and tags | Header observations, including misses |
+| 10 | — | Ordered companion inputs |
+
+Docs carry their own strings. A prose change cannot renumber semantic rows.
+The runtime inventory uses the same `abi.export_key` and `abi.callable_key`
+as LLVM materialization. The reader recomputes this projection from the
+decoded declarations and checks capabilities and ownership before returning
+a graph. It checks layout bounds and overlap, not the destination-specific
+classification performed by physical lowering.
+
+The writer starts a page at 2,048 strings or 1,024 structured rows. It
+bisects overlong pages at the midpoint, lower half first, and rejects a
+single oversized row. A record is limited to 256 MiB, its directory to
+1 MiB, each of at most 8,192 pages to 128 KiB, and its string pool to
+64 MiB. The graph admits at most one million rows, four million reference
+edges and 64 levels of structural types. Reads share a [metered job
+budget](protobuf-library.md#metered-compiler-input) for framing, wire
+processing and graph construction. Cancellation checks run during hashing,
+between pages, and through long validation walks. No read serializes a page
+again to test for canonical protobuf bytes: unknown fields, repeated scalars
+and overlong varints remain subject to ordinary protobuf normalization.
+Writer goldens check the byte contract independently.
+
+The seed compiler selects `bootstrap/s1/titan-compiler/metaread.titan` ahead
+of `src/` only when building the isolated S1 reader. Its runner installs a
+private snapshot of approved 32-byte digests once per state. An unapproved
+digest prevents even the directory decode, including after a substituted
+file has had its embedded checksum recomputed. The ordinary reader has no
+manifest installation API and uses the compiled metered protobuf provider.
+
 ## Why metadata is an object section
 
 An archive can contain arbitrary raw bytes, but the native operations Titan

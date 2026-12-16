@@ -1,0 +1,166 @@
+-- Pool numbers must not depend on Map iteration or the partition into pages.
+-- Visiting a nominal stops at its owner shell and argument list. Definitions
+-- are separate, which permits recursive records without a cyclic wire object.
+local record Shell
+  const owner: types.Owner
+  arity: integer?
+  id: integer
+end
+
+local record Pool
+  const text: {string}
+  const ids: {string: integer}
+  const owners: {Shell}
+  const shells: {string: Shell}
+  const visited: {types.Type: boolean}
+  const visited_c: {cmodel.CType: boolean}
+  bytes: integer
+end
+
+local function new_pool(): Pool
+  return Pool({}, {}, {}, {}, {}, {}, 0)
+end
+
+local function Pool:add(text: string)
+  if self.ids[text] then return end
+  if #text > max_pool - self.bytes then invalid("metadata string pool exceeds byte limit") end
+  self.bytes = self.bytes + #text
+  self.text[#self.text + 1] = text
+  self.ids[text] = #self.text
+end
+
+local function Pool:add_list(items: const {string})
+  for i = 1, #items do self:add(items[i]) end
+end
+
+local function owner_key(owner: types.Owner): string
+  return owner.module .. "\0" .. owner.name
+end
+
+local function Pool:add_owner(owner: types.Owner?, arity: integer?)
+  if owner == nil then return end
+  const key = owner_key(owner)
+  const old? = self.shells[key]
+  if old then
+    if not old.owner:same(owner) then invalid("inconsistent nominal kind") end
+    if arity then
+      if old.arity and old.arity ~= arity then invalid("inconsistent nominal arity") end
+      old.arity = arity
+    end
+    return
+  end
+  self:add(owner.module)
+  self:add(owner.name)
+  const shell = Shell(owner, arity, 0)
+  self.owners[#self.owners + 1] = shell
+  self.shells[key] = shell
+end
+
+local function Pool:origin(origin: cmodel.Origin)
+  self:add(origin.root)
+  self:add(origin.relative_path)
+  self:add(origin.scope)
+  self:add(origin.name)
+end
+
+local function Pool:foreign_type(ty: cmodel.CType, depth: integer)
+  if depth > max_height then invalid("metadata type depth exceeded") end
+  if self.visited_c[ty] then return end
+  self.visited_c[ty] = true
+  case ty
+  when tag(origin) then self:origin(origin)
+  when typedef(origin, base) then
+    self:origin(origin)
+    self:foreign_type(base, depth + 1)
+  when pointer(pointee) then self:foreign_type(pointee, depth + 1)
+  when qualified(base) then self:foreign_type(base, depth + 1)
+  when array(element) then self:foreign_type(element, depth + 1)
+  when function_type(proto) then
+    self:add_list(proto.names)
+    self:add_list(proto.attributes)
+    for i = 1, #proto.inputs do self:foreign_type(proto.inputs[i], depth + 1) end
+    self:foreign_type(proto.result, depth + 1)
+  end
+end
+
+local function Pool:signature(sig: types.Signature, depth: integer)
+  for i = 1, #sig.inputs do self:visit(sig.inputs[i], depth + 1) end
+  self:visit(sig.vararg, depth + 1)
+  for i = 1, #sig.results do self:visit(sig.results[i], depth + 1) end
+  self:visit(sig.flex, depth + 1)
+end
+
+local function Pool:visit(ty: types.Type?, depth: integer)
+  if ty == nil then return end
+  if depth > max_height then invalid("metadata type depth exceeded") end
+  if self.visited[ty] then return end
+  self.visited[ty] = true
+  case ty
+  when option(base) then self:visit(base, depth + 1)
+  when array(_, element) then self:visit(element, depth + 1)
+  when map(key, element) then
+    self:visit(key, depth + 1)
+    self:visit(element, depth + 1)
+  when callable(sig) then self:signature(sig, depth)
+  when nominal(owner, arguments) then
+    self:add_owner(owner, #arguments)
+    for i = 1, #arguments do self:visit(arguments[i], depth + 1) end
+  when foreign(ct) then self:foreign_type(ct, depth + 1)
+  end
+end
+
+local function Pool:symbol(symbol: types.Callable)
+  self:add(symbol.module)
+  self:add_owner(symbol.owner)
+  self:add(symbol.name)
+  self:add_list(symbol.names)
+  self:visit(symbol.receiver, 1)
+  self:signature(symbol.declared, 1)
+  self:signature(symbol.erased, 1)
+end
+
+local function Pool:declarations(items: const {types.Export})
+  for i = 1, #items do
+    case items[i]
+    when func(symbol) then self:symbol(symbol)
+    when variable(name, ty) then self:add(name); self:visit(ty, 1)
+    when record_type(owner, fields, _, constructor) then
+      self:add_owner(owner)
+      for j = 1, #fields do
+        self:add(fields[j].name)
+        self:visit(fields[j].ty, 1)
+      end
+      if constructor then self:symbol(constructor) end
+    when alias(name, target) then self:add(name); self:visit(target, 1)
+    end
+  end
+end
+
+local function shell_less(a: Shell, b: Shell): boolean
+  if a.owner.module == b.owner.module then return byte_less(a.owner.name, b.owner.name) end
+  return byte_less(a.owner.module, b.owner.module)
+end
+
+local function Pool:number(): const {OwnerRow}
+  sort(self.text, byte_less)
+  for i = 1, #self.text do self.ids[self.text[i]] = i end
+  sort(self.owners, shell_less)
+  const rows: {OwnerRow} = {}
+  for i = 1, #self.owners do
+    const shell = self.owners[i]
+    shell.id = i
+    rows[i] = OwnerRow(self.ids[shell.owner.module], self.ids[shell.owner.name],
+                       shell.owner.kind, shell.arity or 0)
+  end
+  return rows as const {OwnerRow}
+end
+
+local function Pool:owner(owner: types.Owner): integer
+  return self.shells[owner_key(owner)].id
+end
+
+local function Pool:list(items: const {string}): const {integer}
+  const rows: {integer} = {}
+  for i = 1, #items do rows[i] = self.ids[items[i]] end
+  return rows as const {integer}
+end

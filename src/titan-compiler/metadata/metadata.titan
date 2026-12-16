@@ -1,0 +1,235 @@
+--- Compiler-readable TTMD: immutable schema rows and detached semantic views.
+-- A reader never consults a provider for a descriptor or executes provider code.
+local strings = import "string"
+local protobuf = import "protobuf"
+local reflect = import "reflect"
+local abi = import "titan-compiler.abi"
+local cmodel = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local metaread = import "titan-compiler.metaread"
+local sha256 = import "titan-compiler.sha256"
+local targets = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+type Reader = metaread.Reader
+
+--- Reuse this reader for every candidate and certificate in one job.
+function reader(): metaread.Reader
+  return metaread.Reader(4294967296, 16000000, 2147483648, 32)
+end
+
+record PageRef
+  const section: integer
+  const first: integer
+  const count: integer
+  const length: integer
+end
+
+record Directory
+  const name: string
+  const series: string
+  const target_key: string
+  const abi_key: string
+  const public_digest: string?
+  const object_digest: string?
+  const pages: const {PageRef}
+end
+
+record Input
+  const path: string
+  const digest: string
+end
+
+record Dependency
+  const name: string
+  const source_required: boolean
+  const interface_digest: string
+  const copies_digest: string
+  const requires_digest: string
+end
+
+record SourceRecord
+  const name: string
+  const recipe: string
+  const sources: const {Input}
+  const dependencies: const {Dependency}
+  const private_entries: const {types.Export}
+  const headers: const {cmodel.Observation}
+  const companions: const {Input}
+end
+
+--- Opaque ABI keys. Physical slots and pointers are not wire identities.
+record RuntimeMember
+  const name: string
+  const kind: integer
+  const flags: integer
+  const key: string
+  const callable_key: string?
+end
+
+-- Sections 2..5: string IDs are byte-sorted, owner IDs are assigned before
+-- graph traversal, and type rows refer only to earlier types and owner shells.
+record OwnerRow
+  const module: integer
+  const name: integer
+  const kind: types.OwnerKind
+  const arity: integer
+end
+
+record OriginRow
+  const root: integer
+  const relative_path: integer
+  const namespace: cmodel.Namespace
+  const scope: integer
+  const name: integer
+end
+
+record PrototypeRow
+  const inputs: const {integer}
+  const names: const {integer}
+  const result: integer
+  const variadic: boolean
+  const convention: cmodel.CallConv
+  const attributes: const {integer}
+end
+
+union CTypeRow
+  void_type()
+  c_bool()
+  integer(rank: integer, bits: integer, signed: boolean)
+  floating(format: cmodel.FloatKind)
+  pointer(pointee: integer)
+  qualified(base: integer, is_const: boolean, is_volatile: boolean)
+  array(element: integer, count: integer?)
+  tag(origin: OriginRow, kind: cmodel.TagKind, complete: boolean)
+  typedef(origin: OriginRow, base: integer)
+  function_type(PrototypeRow)
+end
+
+union TypeRow
+  nil_type()
+  boolean()
+  integer()
+  float()
+  string()
+  value()
+  option(base: integer)
+  array(qualifier: types.Qualifier, element: integer)
+  map(key: integer, element: integer)
+  callable(inputs: const {integer}, vararg: integer?, results: const {integer}, flex: integer?)
+  nominal(owner: integer, arguments: const {integer})
+  foreign(ctype: integer)
+  c(CTypeRow)
+end
+
+record CallableRow
+  const module: integer
+  const owner: integer?
+  const name: integer
+  const names: const {integer}
+  const receiver: integer?
+  const declared: integer
+  const erased: integer
+end
+
+record FieldRow
+  const name: integer
+  const ty: integer
+  const is_const: boolean
+  const logical_index: integer
+end
+
+union Declaration
+  func(CallableRow)
+  variable(name: integer, ty: integer, is_const: boolean)
+  record_type(owner: integer, fields: const {FieldRow}, literal: boolean, constructor: CallableRow?)
+  alias(name: integer, target: integer)
+end
+
+record LayoutRow
+  const owner: integer
+  const uv_count: integer
+  const size: integer
+  const alignment: integer
+  const fields: const {types.Storage}
+end
+
+union DependencyRow
+  imported(name: integer, source_required: boolean)
+  obligation(name: integer)
+end
+
+record StringPage
+  const rows: const {string}
+end
+record OwnerPage
+  const rows: const {OwnerRow}
+end
+record TypePage
+  const rows: const {TypeRow}
+end
+record DeclarationPage
+  const rows: const {Declaration}
+end
+record LayoutPage
+  const rows: const {LayoutRow}
+end
+record DependencyPage
+  const rows: const {DependencyRow}
+end
+record InventoryPage
+  const rows: const {RuntimeMember}
+end
+record DocumentPage
+  const rows: const {types.NamedDoc}
+end
+
+-- Private sections 5..10. Paths, observations, and file digests never enter
+-- the public pools or affect type numbering in the public projection.
+record PrivatePage
+  const rows: const {Declaration}
+end
+record RecipePage
+  const rows: const {string}
+end
+record SourcePage
+  const rows: const {Input}
+end
+record CertificatePage
+  const rows: const {Dependency}
+end
+record HeaderPage
+  const rows: const {cmodel.Observation}
+end
+record CompanionPage
+  const rows: const {Input}
+end
+
+local const public_kind = 1
+local const private_kind = 2
+local const max_bytes = 256 * 1024 * 1024
+local const max_directory = 1024 * 1024
+local const max_pages = 8192
+local const max_page = 128 * 1024
+local const max_nodes = 1000000
+local const max_edges = 4000000
+local const max_pool = 64 * 1024 * 1024
+local const max_height = 64
+
+local union Problem
+  invalid(message: string)
+  cancelled()
+end
+
+local function invalid(message: string)
+  raise Problem.invalid(message)
+end
+
+local function checkpoint(cancel: diagnostic.Cancel?)
+  if cancel and cancel:cancelled() then raise Problem.cancelled() end
+end
+
+local function issue(name: string, message: string): diagnostic.Issue
+  return diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
+                          diagnostic.Reason.external(name, "InvalidMetadata", message))
+end
