@@ -673,3 +673,28 @@ function test_final_link_reuse_skips_runner_and_keeps_image_key_path_free(_: tes
     test.assert(pub_stage.last_cacheable == false and pub_stage.link_calls == 1)
   else raise "expected --no-source-records ok" end
 end
+
+-- L2193, L2246, L2658: reject unrelated library roots, direct mangled symbol
+-- collisions, and cross-family protocol symbol collisions BEFORE emitting code.
+function test_preflight_rejects_protocol_symbol_and_library_collisions(_: test.Context)
+  const files = resolver.memory({
+    ["src/alpha.titan"] = "function probe(): integer return 1 end\n",
+    ["src/beta.titan"] = "function probe(): integer return 2 end\n",
+    ["src/clash/a-b.titan"] = "function probe(): integer return 1 end\n",
+    ["src/clash/a/b.titan"] = "function probe(): integer return 2 end\n",
+    ["src/luaopen/bundle/foo.titan"] = "function probe(): integer return 2 end\n",
+    ["src/bundle/left.titan"] = 'local other = import "luaopen.bundle.foo"\nfunction probe(): integer return other.probe() end\n',
+    ["src/bundle/foo_abi.titan"] = "function probe(): integer return 1 end\n",
+    ["src/bundle/foo_abi_value.titan"] = "function probe(): integer return 1 end\n",
+  })
+  const probe = function(roots: const {string}, expected: string)
+    const emitter = SlowEmitter(0, 0, {}, {})
+    const svc = build.Services(pack_for(false), emitter, MockTools())
+    failed(build.run(files, {"src"}, {}, nil, svc, build.Request(roots, "out", build.Product.infer(false)), active), expected)
+    test.assert(#emitter.started == 0, "preflight must fail before emitting objects")
+  end
+  probe({"alpha", "beta"}, "ProviderPrefix")
+  probe({"clash.a-b", "clash.a.b"}, "SymbolCollision")
+  probe({"bundle.left", "bundle.foo_abi"}, "SymbolCollision")
+  probe({"bundle.left", "bundle.foo_abi_value"}, "SymbolCollision")
+end

@@ -252,6 +252,26 @@ local function Job:plan()
   case spec.object_format
   when coff() then if static_link(self.request.product) then fail("StaticTarget", "Windows does not support static providers") end
   end
+  -- Reject cross-family protocol symbol collisions (e.g. luaopen.bundle.foo's
+  -- luaopen_bundle_foo_abi vs bundle.foo_abi's opener) before emitting code.
+  const protocol_suffixes: const {string} = {"_abi", "_abi_value", "_types", "_layouts", "_runtime", "_init", "_symbols"}
+  const linked_symbols: {string: string} = {}
+  const claim_symbol = function(sym: string, owner: string)
+    const prev? = linked_symbols[sym]
+    if prev and prev ~= owner then
+      fail("SymbolCollision", "cannot link C symbol '" .. sym .. "' for both '" .. prev .. "' and '" .. owner .. "'")
+    end
+    linked_symbols[sym] = owner
+  end
+  for i = 1, #self.graph.bindings do
+    const binding = self.graph.bindings[i]
+    const provider? = binding.provider
+    if not provider or (self.entry ~= nil and not provider.shared) then
+      const key = mangle(binding.name)
+      claim_symbol("luaopen_" .. key, binding.name)
+      for j = 1, #protocol_suffixes do claim_symbol(key .. protocol_suffixes[j], binding.name) end
+    end
+  end
   self:begin_link_key()
   const path_prefix = function(parent: string, child: string): boolean
     if #parent == 0 or #parent >= #child then return false end
@@ -265,9 +285,11 @@ local function Job:plan()
     return a == b or path_prefix(a, b) or path_prefix(b, a)
   end
   const product = self:product()
+  const reserved: {string} = {}
+  local output_kind = "executable path"
   case product
   when program(filename) then
-    const reserved: {string} = {canonical_output(filename)}
+    reserved[1] = canonical_output(filename)
     case spec.object_format
     when wasm() then
       const stem = strings.sub(filename, 1, #filename - 4)
@@ -275,6 +297,18 @@ local function Job:plan()
       reserved[3] = canonical_output(stem .. ".wasm.map")
       reserved[4] = canonical_output(stem .. ".wasm.trace.gz")
     end
+  when library() then
+    output_kind = "library output"
+    const stem = raw_join(self.request.output, slash(common_prefix(self.roots)))
+    case spec.object_format
+    when coff() then reserved[1] = canonical_output(stem .. ".dll")
+    when wasm() then reserved[1] = canonical_output(stem .. ".a")
+    else
+      reserved[1] = canonical_output(stem .. ".a")
+      reserved[2] = canonical_output(stem .. ".so")
+    end
+  end
+  if #reserved > 0 then
     const out_root = canonical_output(self.request.output)
     const blocked: {string} = {
       raw_join(out_root, ".titan-build.lock"),
@@ -288,46 +322,46 @@ local function Job:plan()
       const dest_parent = raw_parent(dest)
       if paths_overlap(dest, raw_join(dest_parent, ".titan-build.lock")) or
          paths_overlap(dest, raw_join(dest_parent, ".titan-target")) then
-        fail("OutputCollision", "executable path overlaps compiler metadata: " .. dest)
+        fail("OutputCollision", output_kind .. " overlaps compiler metadata: " .. dest)
       end
       for b = 1, #blocked do
         if paths_overlap(dest, blocked[b]) then
-          fail("OutputCollision", "executable path overlaps compiler metadata: " .. dest)
+          fail("OutputCollision", output_kind .. " overlaps compiler metadata: " .. dest)
         end
       end
       for i = 1, #self.graph.ordered do
         const item = self.graph.ordered[i]
         if not (self.request.test_build and item.checked.name == test_runner_module) then
           if paths_overlap(dest, canonical_output(raw_join(self.request.output, item.unit.output_stem .. ".o"))) then
-            fail("OutputCollision", "executable path overlaps an object: " .. dest)
+            fail("OutputCollision", output_kind .. " overlaps an object: " .. dest)
           end
           for j = 1, #item.tree.files do
             const file = item.tree.files[j].file
             if paths_overlap(dest, canonical_output(file.display_path)) or paths_overlap(dest, file.canonical_path) then
-              fail("OutputCollision", "executable path overlaps an input: " .. dest)
+              fail("OutputCollision", output_kind .. " overlaps an input: " .. dest)
             end
           end
           for j = 1, #item.checked.observations do
             const resolved? = item.checked.observations[j].resolved
             if resolved and paths_overlap(dest, resolved) then
-              fail("OutputCollision", "executable path overlaps an input: " .. dest)
+              fail("OutputCollision", output_kind .. " overlaps an input: " .. dest)
             end
           end
         end
       end
       for i = 1, #self.graph.bindings do
         const provider? = self.graph.bindings[i].provider
-        if provider and paths_overlap(dest, provider.canonical_path) then fail("OutputCollision", "executable path overlaps a provider: " .. dest) end
+        if provider and paths_overlap(dest, provider.canonical_path) then fail("OutputCollision", output_kind .. " overlaps a provider: " .. dest) end
       end
       if extra_objs then
         for i = 1, #extra_objs do
-          if paths_overlap(dest, canonical_output(extra_objs[i])) then fail("OutputCollision", "executable path overlaps an input: " .. dest) end
+          if paths_overlap(dest, canonical_output(extra_objs[i])) then fail("OutputCollision", output_kind .. " overlaps an input: " .. dest) end
         end
       end
       const c_inputs? = self.request.c_sources
       if c_inputs then
         for i = 1, #c_inputs do
-          if paths_overlap(dest, canonical_output(c_inputs[i])) then fail("OutputCollision", "executable path overlaps an input: " .. dest) end
+          if paths_overlap(dest, canonical_output(c_inputs[i])) then fail("OutputCollision", output_kind .. " overlaps an input: " .. dest) end
         end
       end
     end
