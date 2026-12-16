@@ -97,6 +97,123 @@ local function call(expr: checker.Expression): checker.CallPlan
   case expr.kind when call(plan) then return plan else raise "expected a checked call" end
 end
 
+local function as_closure(expr: checker.Expression): checker.Closure
+  case expr.kind when lambda(item) then return item else raise "not a closure" end
+end
+
+local function binding_value(stmt: checker.Statement): (checker.Binding, checker.Expression)
+  case stmt.kind when bind(names, values) then return names[1], values[1] else raise "not a local binding" end
+end
+
+function test_closure_cells_and_identity(_: test.Context)
+  const module = program([[function make(first:integer, second:integer):function():integer
+  local current = first
+  const read = function():integer return current + second end
+  const update = function() current = current + 1 end
+  first = 7
+  return function() update() return read() end
+end
+function after(initial:integer):function():integer
+  local get = function():integer return initial end
+  initial = 3
+  return get
+end
+function assigned():function():integer
+  local x:integer
+  x = 1
+  return function() return x end
+end]])
+  const make = module.functions[1]
+  const now, init = binding_value(make.body.statements[1])
+  test.assert(read_binding(init) == make.parameters[1])
+  const read, read_expr = binding_value(make.body.statements[2])
+  const update, update_expr = binding_value(make.body.statements[3])
+  const reader, writer = as_closure(read_expr), as_closure(update_expr)
+  test.assert(#reader.captures == 2 and reader.captures[1] == now and reader.captures[2] == make.parameters[2])
+  test.assert(#writer.captures == 1 and writer.captures[1] == now)
+  const run = as_closure(returned(make.body))
+  test.assert(#run.captures == 2 and run.captures[1] == update and run.captures[2] == read)
+  case module:storage(now) when captured_cell() then else raise "mutable current wasn't shared" end
+  for i = 1, 2 do
+    case module:storage(make.parameters[i]) when local_value() then else raise "unneeded parameter box" end
+  end
+  case module:storage(module.functions[2].parameters[1])
+  when captured_cell() then else raise "later assignment did not reach the first closure" end
+  const initialized = as_closure(returned(module.functions[3].body))
+  case module:storage(initialized.captures[1])
+  when captured_cell() then else raise "definite initialization did not assign to the cell" end
+end
+
+function test_transitive_and_immediate_closures(_: test.Context)
+  const module = program([[local offset=7
+function outer(base:integer):function(integer):function():integer
+  const delta=2
+  return function(k)
+    return function() base=base+delta return base+k+offset end
+  end
+end
+function inline(seed:integer):integer
+  return (function(k:integer):integer seed=seed+k return seed end)(5)
+end
+function loops():{function():integer}
+  local fs:{function():integer}={}
+  for i=1,3 do
+    fs[i]=function() return i end
+  end
+  return fs
+end]])
+  const fn = module.functions[1]
+  const middle = as_closure(returned(fn.body))
+  const nested = as_closure(returned(middle.body))
+  test.assert(#middle.captures == 2 and #nested.captures == 3)
+  test.assert(middle.captures[1] == fn.parameters[1] and middle.captures[2].name == "delta")
+  for i = 1, 2 do test.assert(middle.captures[i] == nested.captures[i]) end
+  test.assert(nested.captures[3] == middle.parameters[1] and middle.parameters[1].ty:same(types.Type.integer()))
+  case module:storage(nested.captures[1]) when captured_cell() then else raise "lost transitive cell" end
+  case call(returned(module.functions[2].body)).callee
+  when immediate(body) then
+    test.assert(#body.captures == 1 and body.captures[1] == module.functions[2].parameters[1])
+    case module:storage(body.captures[1]) when local_value() then else raise "boxed immediate-only capture" end
+  else raise "immediate invocation escaped" end
+  case module.functions[3].body.statements[2].kind
+  when numeric_for(index, _, _, _, body) then
+    case body.statements[1].kind
+    when assign(_, values) then
+      case values[1].kind
+      when convert(input) then
+        test.assert(as_closure(input).captures[1] == index)
+        case module:storage(index) when loop_control() then else raise "captured hidden recurrence" end
+      else raise "unadjusted Array store" end
+    else raise "lost closure-producing store" end
+  else raise "lost loop" end
+end
+
+function test_lambda_context_and_errors(_: test.Context)
+  const module = program([[function apply(f:function(integer):integer):integer return f(2) end
+function add(n:integer):integer return apply(function(x) return x+n end) end
+function empty() local f=function(n: integer) return n end end]])
+  const fn = as_closure(call(returned(module.functions[2].body)).actuals[1].expr)
+  test.assert(fn.signature.inputs[1]:same(types.Type.integer()) and fn.signature.results[1]:same(types.Type.integer()))
+  const _, plain = binding_value(module.functions[3].body.statements[1])
+  test.assert(#as_closure(plain).signature.results == 0)
+  reject("function m() local g=function(x) return x end end", "LambdaParameter")
+  reject("function m() local g=function(x:integer,x:integer) end end", "DuplicateParameter")
+  reject("function m() local x:integer local g=function() x=2 end end", "UninitializedCapture")
+  reject("function m() local x:integer local g=function():integer return x end end", "UninitializedCapture")
+  reject("function m() local g=function():integer return g() end end", "UndeclaredVariable")
+  reject("function m() local g=function():integer end end", "MissingReturn")
+  reject("function m() for i=1,3 do local g=function() break end end end", "OutsideLoop")
+  reject("function m() const x=2 local g=function() x=4 end end", "ConstLocal")
+  const text = strings.writer()
+  defer text:close()
+  text:write("function m() ")
+  for i = 1, 251 do text:write("local x" .. i .. " = 1 ") end
+  text:write("local f=function() ")
+  for i = 1, 251 do text:write("local _ = x" .. i .. " ") end
+  text:write("end end")
+  reject(text:drain(), "CaptureLimit")
+end
+
 function test_array_parameter_and_result(_: test.Context)
   const entry = program("function main(args: {string}): integer return 0 end")
   const main = entry.functions[1]

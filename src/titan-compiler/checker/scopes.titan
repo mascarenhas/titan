@@ -1,5 +1,5 @@
 local union SymbolKind
-  binding(decl: Binding, parameter: boolean)
+  binding(decl: Binding, parameter: boolean, owner: CaptureContext?)
   declaration(owner: string, item: types.Export)
   namespace(owner: string, members: Scope)
   raw(symbol: RawSymbol)
@@ -49,6 +49,7 @@ local record State
   const defs: Definitions
   const witnesses: {types.Witness}
   const checking_pairs: {PendingPair}
+  const capture: CaptureState
   frontier: integer?
   const issues: {diagnostic.Issue}
   const facts: {Fact}
@@ -179,11 +180,16 @@ local record Frame
   const raw: RawContext?
   const loop: ExitSet?
   const break_barrier: boolean?
+  const lambda: CaptureContext?
+  const vararg: types.Type?
+  const flex: types.Type?
+  const hidden_vararg: boolean?
 end
 
 local function Frame:visible(symbol: Symbol): boolean
   if self.frontier == nil or symbol.order < self.frontier then return true end
   case symbol.kind
+  when binding() then return true
   when raw() then return true
   when declaration(_, item) then
     case item
@@ -220,7 +226,7 @@ local function Frame:declare(name: syntax.Identifier, ty: types.Type, is_const: 
   if control == true then storage = StorageClass.loop_control() end
   if borrow then self.current.retains_owner = true end
   const binding = Binding(name.text, ty, is_const, storage, name.span, borrow)
-  const symbol = Symbol(name.text, SymbolKind.binding(binding, parameter), name.span, nil, #self.current.ordered + 1)
+  const symbol = Symbol(name.text, SymbolKind.binding(binding, parameter, self.lambda), name.span, nil, #self.current.ordered + 1)
   self.current:put(symbol)
   if pending then self.pending[binding] = true end
   self.state:fact(name.span, symbol, ty)
@@ -236,7 +242,8 @@ local function Frame:fork(enter_catch: boolean?, enter_cleanup: boolean?, loop: 
   if enter_cleanup == true then barrier, target = barrier or target ~= nil, nil
   elseif loop then barrier = false end
   return Frame(self.state, scope(self.current), pending, self.dead, self.results, self.root, self.frontier,
-               self.const_initializer, catching, self.in_cleanup or enter_cleanup == true, self.raw, target, barrier)
+               self.const_initializer, catching, self.in_cleanup or enter_cleanup == true, self.raw, target, barrier,
+               self.lambda, self.vararg, self.flex, self.hidden_vararg)
 end
 
 local function Frame:follow(child: Frame)

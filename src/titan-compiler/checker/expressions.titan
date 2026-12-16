@@ -9,7 +9,8 @@ end
 local function Frame:use(symbol: Symbol, occurrence: source.Span, write: boolean): Access?
   const state = self.state
   case symbol.kind
-  when binding(binding) then
+  when binding(binding, _, owner) then
+    self:capture_use(binding, owner, occurrence, write)
     if write and binding.is_const then
       case binding.storage
       when recovery() then state:problem(occurrence, "CatchAssignment", "cannot assign to catch local '" .. binding.name .. "'")
@@ -34,7 +35,7 @@ local function Frame:use(symbol: Symbol, occurrence: source.Span, write: boolean
     const own = module == state.module.name
     state:require_entry(module, item)
     local ty: types.Type, direct: types.Callable?
-    local forbidden = own and self.frontier ~= nil
+    local forbidden = own and self.frontier ~= nil and (not self.lambda or self.lambda.immediate)
     case item
     when func(callable) then
       if write then state:problem(occurrence, "FunctionAssignment", "trying to assign to a function") end
@@ -208,6 +209,10 @@ local function Frame:expression(expr: syntax.Expr, demand: integer, expected: ty
   when literal(item) then
     if self.raw then return self:raw_literal(span, item) end
     return literal(span, item)
+  when lambda(parameters, vararg, results, body) then
+    const closure? = self:closure(span, parameters, vararg, results, body, expected, false)
+    if not closure then return nil end
+    return Expression(types.Type.callable(closure.signature), span, ExpressionKind.lambda(closure))
   when c_literal(annotation, fields) then return self:c_literal(span, annotation, fields)
   when cast(input, annotation, _, count) then return self:cast(span, input, annotation, false, count)
   when type_test(input, annotation, _, count) then return self:cast(span, input, annotation, true, count)

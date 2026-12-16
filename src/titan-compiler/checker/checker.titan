@@ -36,6 +36,16 @@ record Function
   const receiver: Binding?
 end
 
+--- The capture list contains the original enclosing bindings in first-use
+-- order, including those forwarded only to a more deeply nested closure.
+record Closure
+  const signature: types.Signature
+  const parameters: const {Binding}
+  const captures: const {Binding}
+  const body: Block
+  const span: source.Span
+end
+
 --- Raw entries are neither Titan closures nor exported Titan declarations.
 record RawSymbol
   const module: string
@@ -171,6 +181,7 @@ union ExpressionKind
   adjust(input: Expression, plan: types.Adjustment)
   type_test(input: Expression, target: types.Type, plan: types.Adjustment)
   call(CallPlan)
+  lambda(Closure)
   construct(owner: types.Owner, fields: const {Expression})
   construct_variant(owner: types.Owner, variant: types.Variant, parts: const {Expression})
   bound_method(receiver: Expression, method: types.Callable)
@@ -188,6 +199,7 @@ end
 
 union Callee
   direct(types.Callable)
+  immediate(Closure)
   indirect(value: Expression, signature: types.Signature)
   foreign(adapter: cmodel.Adapter, pointer: Expression?)
   raw(symbol: RawSymbol)
@@ -260,6 +272,14 @@ record CheckedModule
   local const dependencies: const {types.Layout}
   local const imported_shapes: const {types.Export}
   local const method_spans: {types.Callable: source.Span}
+  local const cells: {Binding: boolean}
+end
+
+--- A write anywhere in the declaring function or its descendants can
+-- change how an earlier capture is represented.
+function CheckedModule:storage(binding: Binding): StorageClass
+  if self.cells[binding] then return StorageClass.captured_cell() end
+  return binding.storage
 end
 
 --- Only lexical declarations in this module have an origin. A recovered

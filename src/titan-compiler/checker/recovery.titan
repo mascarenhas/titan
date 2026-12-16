@@ -20,7 +20,7 @@ end
 
 local function Frame:recovery_binding(keyword: source.Span, name: string, ty: types.Type): Binding
   const binding = Binding(name, ty, true, StorageClass.recovery(), keyword)
-  self.current:put(Symbol(name, SymbolKind.binding(binding, false), keyword, nil, #self.current.ordered + 1))
+  self.current:put(Symbol(name, SymbolKind.binding(binding, false, self.lambda), keyword, nil, #self.current.ordered + 1))
   return binding
 end
 

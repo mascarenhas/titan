@@ -45,7 +45,7 @@ end
 
 -- Only a direct argument may expose a local's address. Both aliases refer to
 -- the same stable binding; no value-result temporaries or copy-back stores.
-local function c_address(expr: Expression, target: cmodel.CType): Expression?
+local function State:c_address(expr: Expression, target: cmodel.CType): Expression?
   case cmodel.normalized(target)
   when pointer(pointee) then
     case expr.kind
@@ -58,6 +58,7 @@ local function c_address(expr: Expression, target: cmodel.CType): Expression?
           const actual_base, actual_const, actual_volatile = cmodel.normalized(actual)
           if (not (binding.is_const or actual_const) or target_const) and
              (not actual_volatile or target_volatile) and target_base:same(actual_base) then
+            if not target_const then self:take_address(binding, expr.span) end
             return Expression(types.Type.foreign(target), expr.span, ExpressionKind.address(binding))
           end
         end
@@ -71,7 +72,7 @@ local function Frame:c_argument(arg: syntax.Expr, ty: cmodel.CType, context: str
   const to = types.Type.foreign(unqualified(ty))
   const expr? = self:expression(arg, 1, to)
   if not expr then return nil end
-  const address? = c_address(expr, ty)
+  const address? = self.state:c_address(expr, ty)
   if address then return Actual(address, types.Conversion.identity()) end
   const borrowed? = self.state:borrow(expr, to, false, true, context)
   if borrowed then return Actual(borrowed, types.Conversion.identity()) end

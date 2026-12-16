@@ -1,0 +1,136 @@
+-- Capture is an occurrence property. Storage is a whole-body property:
+-- an assignment *after* any lambda makes all captures share the same cell.
+local record CaptureContext
+  const parent: CaptureContext?
+  const span: source.Span
+  const parent_pending: {Binding: boolean}
+  const captures: {Binding}
+  const seen: {Binding: boolean}
+  const immediate: boolean
+end
+
+local record CaptureState
+  const assigned: {Binding: boolean}
+  const captured: {Binding: boolean}
+  const addressed: {Binding: boolean}
+end
+
+local function State:boxed_bindings(): {Binding: boolean}
+  const cells = self.capture.captured
+  for binding in iteration.pairs(cells) do
+    if not self.capture.assigned[binding] then cells[binding] = nil end
+  end
+  return cells
+end
+
+local function State:take_address(binding: Binding, at: source.Span)
+  if self.capture.captured[binding] then
+    self:problem(at, "CapturedAddress", "cannot take the mutable C address of captured variable '" .. binding.name .. "'")
+  end
+  self.capture.addressed[binding] = true
+end
+
+local function Frame:capture_use(binding: Binding, owner: CaptureContext?, occurrence: source.Span, write: boolean)
+  const inventory = self.state.capture
+  if write then inventory.assigned[binding] = true end
+  local context? = self.lambda
+  if context == owner then return end
+  case binding.ty
+  when foreign(raw) then
+    case cmodel.normalized(raw)
+    when tag(_, kind) then
+      case kind when c_enum() then else
+        self.state:problem(occurrence, "CaptureAggregate", "cannot capture C aggregate variable '" .. binding.name ..
+                           "'; capture an explicit pointer to its automatic storage instead")
+        return
+      end
+    when array() then
+      self.state:problem(occurrence, "CaptureAggregate", "cannot capture C aggregate variable '" .. binding.name ..
+                         "'; capture an explicit pointer to its automatic storage instead")
+      return
+    end
+  end
+  if inventory.addressed[binding] then
+    self.state:problem(occurrence, "CapturedAddress", "cannot capture variable '" .. binding.name .. "' after taking its mutable C address")
+    return
+  end
+  while context and context ~= owner do
+    if context.seen[binding] then break end
+    context.seen[binding] = true
+    context.captures[#context.captures + 1] = binding
+    if context.parent_pending[binding] then
+      self.state:problem(context.span, "UninitializedCapture", "cannot capture potentially uninitialized local variable '" ..
+                         binding.name .. "' in anonymous function")
+    end
+    if not context.immediate then inventory.captured[binding] = true end
+    context = context.parent
+  end
+end
+
+local function expected_lambda(ty: types.Type?, fixed: integer): types.Signature?
+  if ty then
+    case ty:required() when callable(sig) then if #sig.inputs == fixed then return sig end end
+  end
+  return nil
+end
+
+local function Frame:lambda_type(span: source.Span, params: const {syntax.LambdaParameter}, vararg: syntax.LambdaTail?,
+                                 results: syntax.TypeList?, expected: types.Type?): types.Signature?
+  const context? = expected_lambda(expected, #params)
+  const names: {string: boolean}, inputs: {types.Type} = {}, {}
+  const before = #self.state.issues
+  for i = 1, #params do
+    const id = params[i].name
+    const annotation? = params[i].annotation
+    if annotation then inputs[i] = self.state:resolve(annotation)
+    elseif context then inputs[i] = context.inputs[i]
+    else self.state:problem(id.span, "LambdaParameter", "cannot infer type of parameter '" .. id.text ..
+                            "'; annotate it or use the lambda where its type is known") end
+    if names[id.text] and id.text ~= "_" then
+      self.state:problem(span, "DuplicateParameter", "duplicate parameter '" .. id.text .. "' in anonymous function")
+    end
+    names[id.text] = true
+  end
+  local tail: types.Type?, flex: types.Type?
+  local outputs: const {types.Type} = {}
+  if vararg then
+    if vararg.annotation then tail = self.state:resolve(vararg.annotation)
+    elseif context and context.vararg then tail = context.vararg
+    else self.state:problem(vararg.span, "LambdaParameter", "cannot infer the type of '...' in anonymous function") end
+  end
+  if results then
+    const fixed? = self.state:resolve_list(results.fixed)
+    if not fixed then return nil end
+    outputs = fixed
+    flex = self.state:resolve_tail(results.tail)
+  elseif context then outputs, flex = context.results, context.flex end
+  if #self.state.issues ~= before or #inputs ~= #params then return nil end
+  return types.Signature(inputs as const {types.Type}, tail, outputs, flex)
+end
+
+local function Frame:closure(span: source.Span, params: const {syntax.LambdaParameter}, vararg: syntax.LambdaTail?,
+                              results: syntax.TypeList?, body: syntax.Block, expected: types.Type?,
+                              immediate: boolean): Closure?
+  if self.raw then self.state:problem(span, "RawClosure", "a foreign function cannot create a Titan closure"); return nil end
+  const sig? = self:lambda_type(span, params, vararg, results, expected)
+  if not sig then return nil end
+  const context = CaptureContext(self.lambda, span, self.pending, {}, {}, immediate)
+  const child = Frame(self.state, scope(self.current), {}, false, sig.results, false, self.frontier, false,
+                      false, false, nil, nil, false, context, sig.vararg, sig.flex,
+                      self.vararg ~= nil or self.hidden_vararg == true)
+  const bindings: {Binding} = {}
+  for i = 1, #params do bindings[i] = child:declare(params[i].name, sig.inputs[i], false, true, false) end
+  const block = child:block(body)
+  child:check_return_coverage(span)
+  if #context.captures > 250 then
+    self.state:problem(span, "CaptureLimit", "function captures too many variables (" .. #context.captures .. ", max 250)")
+  end
+  return Closure(sig, bindings as const {Binding}, context.captures as const {Binding}, block, span)
+end
+
+local function Frame:check_return_coverage(span: source.Span)
+  if self.dead or #self.results == 0 or (#self.results == 1 and self.results[1]:same(nil_type)) then return end
+  const message = #self.results > 1 and "function can fall through but return type requires " .. #self.results .. " fixed values"
+                                  or "function can return nil but return type is not nil"
+  self.state:problem(span, "MissingReturn", message)
+end
