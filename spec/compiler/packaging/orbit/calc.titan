@@ -1,0 +1,3 @@
+function adjust(x: integer): integer
+  return x + 7
+end

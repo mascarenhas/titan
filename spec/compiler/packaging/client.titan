@@ -1,0 +1,6 @@
+local calc = import "orbit.calc"
+local extra = import "orbit.extra"
+
+function main(_: {string}): integer
+  return calc.adjust(extra.scale(10))
+end

@@ -568,6 +568,32 @@ The author-facing packaging guide and complete rockspec example live in
   unrelated ordinary Lua rocks are refused. On Windows, consumers holding a
   mapped provider DLL must exit before replacing or removing it.
 
+### ABI 3 publication qualification
+
+`scripts/check_m19_publication.mjs OUT BUILD` consumes a matching output
+of `scripts/check_compiler_build.mjs`. To reuse an existing toolchain, pass
+`OUT DRIVER S1_IMAGE LLVM_WORKER LINUX_PACK BROWSER_PACK` instead. Set
+`TITAN_ROOT` to the metered build SDK and `TITAN_S0_PREFIX` to the
+independent earlier-series installation. A Linux host needs its matching
+LuaRocks, LLVM tools, wasi-sdk, Binaryen and Node with JSPI. The gate writes
+a new workspace under `OUT`; it does not publish into either SDK.
+
+The archive-only and shared-only clients start outside the source tree.
+For the dynamic case, an independent Lua client checks that the elected
+provider really moved a public closure. The original executable must use
+the new slot and implementation, but refuse a changed parameter name or an
+earlier runtime ABI. Static Linux and browser programs keep their linked
+implementation across provider replacement.
+
+The two miniature SDK source rocks are test inputs, not release artifacts.
+They carry the same private S1 compiler, its runner and a digest-locked
+asset inventory. Their builds compile the packaged sources against explicit
+local base packs, compare the installed archives with the native compiler's
+outputs and exercise the installed providers. A damaged, same-size loader
+must be rejected before import. A separate source-only module exercises
+`titan-install --path` and exact-version removal. These checks do not
+qualify the legacy Lua compiler's archive reader for ABI 3 module rocks.
+
 ## Checks
 
 Explicit PE, SDK, compiler, launcher, runtime, provider, and native-suite

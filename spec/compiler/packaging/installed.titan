@@ -1,0 +1,6 @@
+local calc = import "orbit.calc"
+local bonus = import "orbit_bonus"
+
+function main(_: {string}): integer
+  return calc.adjust(bonus.bonus())
+end
