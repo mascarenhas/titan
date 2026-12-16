@@ -20,6 +20,18 @@ function test_c_alias_qualifiers(_: test.Context)
   test.assert(not c.CType.array(alias, 3):same(c.CType.array(alias, nil)))
 end
 
+function test_raw_symbol_separation(_: test.Context)
+  const entry = c.raw_entry("a.b", "get")
+  const body = c.raw_body("a.b", "get", "a.b")
+  const copy = c.raw_body("a.b", "get", "consumer")
+  test.assert(entry ~= body and entry ~= copy and body ~= copy)
+  test.assert(entry ~= c.raw_entry("a_b", "get") and entry ~= c.raw_entry("a-b", "get"))
+  test.assert(body ~= c.raw_entry("a.b", "get_impl"))
+  test.assert(copy ~= c.raw_body("a.b", "get", "second"))
+  test.assert(copy ~= c.raw_body("a.b", "get", "consumer_copy"))
+  test.assert(c.bridge_name("a.b", 1) ~= c.bridge_name("a.b", 2))
+end
+
 function test_c_tag_completion(_: test.Context)
   const forward = c.CType.tag(origin("a", "file"), c.TagKind.c_struct(), false)
   const complete = c.CType.tag(origin("a", "file"), c.TagKind.c_struct(), true)

@@ -13,7 +13,15 @@ record ObjectSet
   const ir_text: string?
 end
 
+--- A linked module has an in-image resolver. A dynamic one has an exact
+-- elected provider path, potentially shared by several logical modules.
+record Module
+  const name: string
+  const provider: string?
+end
+
 interface Backend
   function emit(module: verifier.VerifiedModule, cancel: diagnostic.Cancel): diagnostic.Result<|ObjectSet|>
+  function launcher(entry: string, modules: const {Module}, cancel: diagnostic.Cancel): diagnostic.Result<|ObjectFile|>
   function close()
 end

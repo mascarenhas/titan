@@ -1,5 +1,6 @@
 --- Detached C declarations. A tag reference ends recursion through C records;
 -- a tag and a typedef with the same spelling retain distinct origins.
+local strings = import "string"
 local diagnostic = import "titan-compiler.diagnostic"
 local source = import "titan-compiler.source"
 local targets = import "titan-compiler.target"
@@ -184,6 +185,32 @@ local function same_prototype(a: Prototype, b: Prototype): boolean
     if not a.inputs[i]:same(b.inputs[i]) then return false end
   end
   return true
+end
+
+-- Encode each component separately. A role cannot collide with part of a
+-- user spelling, and a copied body never shares the owner's entry symbol.
+local function component(name: string): string
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #name do
+    const b = strings.byte(name, i)
+    out:write(strings.format("%02x", b))
+  end
+  return out:drain()
+end
+
+function raw_entry(owner: string, name: string): string
+  return "titan_raw_" .. component(owner) .. "_" .. component(name)
+end
+
+function raw_body(owner: string, name: string, consumer: string): string
+  const suffix = component(owner) .. "_" .. component(name)
+  if owner == consumer then return "titan_impl_" .. suffix end
+  return "titan_copy_" .. component(consumer) .. "_" .. suffix
+end
+
+function bridge_name(module: string, ordinal: integer): string
+  return "titan_call_" .. component(module) .. "_" .. ordinal
 end
 
 --- Strip aliases, returning the base and its const and volatile qualifiers.
