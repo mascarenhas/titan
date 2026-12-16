@@ -242,6 +242,7 @@ function test_query_lifetime(_: test.Context)
   const p = pack(false)
   const client = service(p)
   defer client:close()
+  test.assert(client:destination() == p.spec)
   const env = environment()
   const questions: const {c.Query} = {query("dispatch", c.Namespace.ordinary())}
   for i = 0, 1 do

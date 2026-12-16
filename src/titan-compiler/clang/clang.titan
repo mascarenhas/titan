@@ -31,6 +31,10 @@ function open(pack: targets.TargetPack, tools: targets.Toolchain): cmodel.Querie
   return Client(pack, tools, 0, false)
 end
 
+function Client:destination(): targets.TargetSpec
+  return self.pack.spec
+end
+
 function Client:close()
   self.closed = true
 end

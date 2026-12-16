@@ -3,9 +3,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, copyFileSync, cpSync, mkdirSync, mkdtempSync,
+  readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { buildLayoutProbe } from './llvm_worker.mjs';
 
@@ -13,7 +14,32 @@ const word = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
 const bytes = x => { const b = Buffer.from(x); return Buffer.concat([word(b.length), b]); };
 const list = (items, encode = bytes) => Buffer.concat([word(items.length), ...items.map(encode)]);
 const digest = data => createHash('sha256').update(data).digest();
-const version = tool => execFileSync(tool, ['--version'], { encoding: 'utf8' }).split('\n')[0];
+function executable(tool) {
+  if (tool.includes('/') || tool.includes('\\')) return realpathSync(tool);
+  for (const path of process.env.PATH.split(delimiter)) {
+    const file = join(path, tool);
+    try {
+      accessSync(file, constants.X_OK);
+      return realpathSync(file);
+    } catch (error) {
+      if (error.code !== 'ENOENT' && error.code !== 'EACCES' && error.code !== 'ENOTDIR') throw error;
+    }
+  }
+  throw new Error(`executable not found: ${tool}`);
+}
+
+// Preserve argv[0] for multicall binaries like lld; only byte hashing is
+// deduplicated by real path. No installation path enters the recipe.
+function toolIdentity(tools) {
+  const digests = new Map();
+  return list(tools, tool => {
+    const file = executable(tool);
+    if (!digests.has(file)) digests.set(file, digest(readFileSync(file)));
+    const banner = execFileSync(tool, ['--version'], { encoding: 'utf8' }).split('\n')[0];
+    return Buffer.concat([bytes(banner), digests.get(file)]);
+  });
+}
+
 function inventory(path, entries, prefix) {
   for (const item of readdirSync(path, { withFileTypes: true }).sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)))) {
     const file = join(path, item.name), relative = `${prefix}/${item.name}`;
@@ -137,9 +163,8 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
     runtime.push(backtrace);
   }
   const linker = wasm ? join(wasi, 'bin/wasm-ld') : (process.env.LD_LLD || 'ld.lld');
-  const tools = [driver, cc, ar, linker];
-  if (wasm) tools.push(process.env.WASM_OPT || 'wasm-opt');
-  const identity = tools.map(version).join('\n');
+  const tools = [driver, cc, ar, linker, wasm ? (process.env.WASM_OPT || 'wasm-opt') : join(bin, 'llvm-objcopy')];
+  const identity = toolIdentity(tools);
   return writePack(root, facts, {
     profile, identity, sysroot, includes, defines, startup: [], runtime, providers: [], headers: Buffer.concat(headers),
     linkInputs: wasm ? ['-lc-printscan-long-double', '-lsetjmp', '-lwasi-emulated-process-clocks'] : ['-lm', '-ldl', '-pthread'],

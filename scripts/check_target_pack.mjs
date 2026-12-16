@@ -43,6 +43,16 @@ for (const label of ['linux', 'browser']) {
   const { path, abiKey, buildKey } = createTargetPack(dir, label, 'validation', probe);
   const manifest = readFileSync(path);
   assert(!manifest.includes(Buffer.from(dir)));
+  const bin = execFileSync('llvm-config', ['--bindir'], { encoding: 'utf8' }).trim();
+  const tools = [join(bin, 'clang')];
+  if (label === 'browser') {
+    tools.push(join(process.env.WASI_SDK_PATH, 'bin/clang'), join(process.env.WASI_SDK_PATH, 'bin/wasm-ld'));
+    if (process.env.WASM_OPT) tools.push(process.env.WASM_OPT);
+  }
+  for (const tool of tools) {
+    assert(manifest.includes(hash(readFileSync(tool))), `missing tool digest: ${tool}`);
+    assert(!manifest.includes(Buffer.from(tool)), `leaked host tool path: ${tool}`);
+  }
   const value = await check(label, manifest);
   assert.deepEqual(value, Buffer.concat([abiKey, buildKey, hash(readFileSync(join(dir, 'lib/titan-runtime.a')))]));
   console.log(`${label}: ${manifest.length} B, identical native/Wasm facts and relocated asset identities`);

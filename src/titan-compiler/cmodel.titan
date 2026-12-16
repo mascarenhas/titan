@@ -130,6 +130,7 @@ record Answer
 end
 
 interface Queries
+  function destination(): targets.TargetSpec
   function resolve(target: targets.TargetSpec, environment: Environment,
                    questions: const {Query}, cancel: diagnostic.Cancel): diagnostic.Result<|Answer|>
   function close()

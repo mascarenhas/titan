@@ -380,7 +380,9 @@ function load(bytes: string, root: string): diagnostic.Result<|TargetPack|>
   if hash:finish() ~= build_key then raise InvalidPack("target build key mismatch") end
   const build = Manifest(settings, 1)
   const spec = Manifest(facts, 1):spec(build:profile(), abi_key)
-  if build:text() == "" then raise InvalidPack("missing tool identity") end
+  const identity_size = build:word()
+  if identity_size == 0 then raise InvalidPack("missing tool identity") end
+  build:take(identity_size) -- banners and raw executable digests bound into build_key
   local sysroot = build:text()
   if sysroot ~= "" then sysroot = path.join(root, relative(sysroot)) end
   const includes, defines = build:list(root), build:list()
