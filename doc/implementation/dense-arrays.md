@@ -194,12 +194,13 @@ The nonthrowing backing probe is essential when a dynamic value happens to be
 an ordinary Map Table: "not an Array backing" is a normal negative result, not
 corruption.
 
-Validation deliberately does not inspect user value 2. Only mutable
-`__newindex` loads and invokes it for a non-nil Lua write; the const
-constructor and freeze helper maintain the nil invariant. Supported code never
-mutates either ownership link, the qualifier, or the writer. Debug-library or
-C-level forgery is programmer-responsible; the helpers add no defensive checks
-and do not repair damaged objects.
+In ABI 3 the boundary probes also check the zero-payload, two-UV shape
+and the ownership links in both directions. Copying the metatable and
+backing into another userdata does not turn it into the canonical proxy.
+Only mutable `__newindex` loads the second user value and checks that it
+is a C closure before a non-nil Lua write. The const constructor and
+freeze helper maintain the nil invariant. The ABI 2 probes assume the
+ownership links are intact. Neither version repairs damaged objects.
 
 ## Internal and boxed representations
 

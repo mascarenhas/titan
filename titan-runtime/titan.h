@@ -516,6 +516,26 @@ static inline void titan_bt_record_permanent_base(lua_State *L, void *handle,
 */
 typedef void (*TitanInterfaceMethod)(void);
 
+#ifdef TITAN_BUILD_ABI3
+typedef void (*TitanInterfaceFactory)(lua_State *, Udata *emitter,
+                                      Udata *concrete, TValue *out);
+/* Register during init, emitter rooted at -1. Both dynamic and direct
+** conversion use the same erased metatable pair. Method ordinals are
+** zero-based. A predicate does not allocate or invoke a factory. */
+TITAN_RUNTIME_FUNC void titan_interface_witness(
+    lua_State *L, Udata *emitter, Table *concrete_mt, Table *interface_mt,
+    int fields, int methods, const TitanInterfaceMethod *entries,
+    TitanInterfaceFactory create);
+TITAN_RUNTIME_FUNC TitanInterfaceMethod titan_interface_method(
+    lua_State *L, Udata *wrapper, Table *expected_mt, int fields, int methods,
+    int ordinal);
+/* Keep source rooted across conversion. The factory writes a caller-owned
+** snapshot outside the Lua stack; publish it before any subsequent poll. */
+TITAN_RUNTIME_FUNC int titan_interface_coerce(
+    lua_State *L, const TValue *source, Table *expected_mt, int test_only,
+    TValue *out);
+#endif
+
 /* Implementation notes: doc/implementation/variadic-parameters.md#seven-titanvarg-structs-one-per-ctype */
 /* Variadic-parameter descriptors. One per `ctype` so `args` has the exact
 ** element pointer type. `n_args` is the TOTAL backing count; `start` is NOT a
@@ -785,6 +805,11 @@ static l_inline Udata *titan_array_try_proxy(Table *backing, Table *metatable) {
     if (TITAN_LIKELY(ttisfulluserdata(&value))) {
       Udata *maybe_proxy = uvalue(&value);
       if (TITAN_LIKELY(maybe_proxy->metatable == metatable)) {
+#ifdef TITAN_BUILD_ABI3
+        if (!metatable || maybe_proxy->len != 0 || maybe_proxy->nuvalue != 2 ||
+            !ttistable(&maybe_proxy->uv[0].uv) || hvalue(&maybe_proxy->uv[0].uv) != backing)
+          return NULL;
+#endif
         return maybe_proxy;
       }
     }
@@ -810,6 +835,15 @@ static l_inline Table *titan_array_try_backing(const TValue *value,
   if (ttisfulluserdata(value)) {
     Udata *maybe_proxy = uvalue(value);
     if (TITAN_LIKELY(maybe_proxy->metatable == metatable)) {
+#ifdef TITAN_BUILD_ABI3
+      if (!metatable || maybe_proxy->len != 0 || maybe_proxy->nuvalue != 2 ||
+          !ttistable(&maybe_proxy->uv[0].uv))
+        return NULL;
+      Table *backing = hvalue(&maybe_proxy->uv[0].uv);
+      if (!backing->asize || *getArrTag(backing, 0) != ctb(LUA_VUSERDATA) ||
+          gco2u(getArrVal(backing, 0)->gc) != maybe_proxy)
+        return NULL;
+#endif
       return hvalue(&maybe_proxy->uv[0].uv);
     }
   }
@@ -826,7 +860,11 @@ static l_inline Table *titan_array_try_backing_either(const TValue *value,
     Udata *maybe_proxy = uvalue(value);
     if (TITAN_LIKELY(maybe_proxy->metatable == mutable_metatable ||
                      maybe_proxy->metatable == const_metatable)) {
+#ifdef TITAN_BUILD_ABI3
+      return titan_array_try_backing(value, maybe_proxy->metatable);
+#else
       return hvalue(&maybe_proxy->uv[0].uv);
+#endif
     }
   }
   return NULL;
@@ -956,12 +994,16 @@ TITAN_RUNTIME_FUNC CClosure *titan_lua_entry_unwrap(lua_State *L,
                                                     void *native);
 static l_inline CClosure *titan_lua_entry_carrier(lua_State *L, void *native) {
   CClosure *fn = clCvalue(s2v(L->ci->func.p));
+#ifdef TITAN_BUILD_ABI3
+  return titan_lua_entry_unwrap(L, fn, native);
+#else
   if (TITAN_UNLIKELY(fn->nupvalues >= 6 &&
                      ttislightuserdata(&fn->upvalue[2]) &&
                      pvalue(&fn->upvalue[2]) != native)) {
     return titan_lua_entry_unwrap(L, fn, native);
   }
   return fn;
+#endif
 }
 
 TITAN_RUNTIME_FUNC CClosure *titan_strict_entry_carrier(
@@ -983,6 +1025,36 @@ static l_inline ptrdiff_t titan_lua_entry_pad_args(lua_State *L,
   }
   return nargs;
 }
+
+#ifdef TITAN_BUILD_ABI3
+/* Non-allocating on success. `boxed` is rooted across this check and the
+** subsequent call. No function or key pointer in it is trusted on input. */
+TITAN_RUNTIME_FUNC CClosure *titan_checked_callable(
+    lua_State *L, const TValue *boxed, const TitanStringConst *key);
+/* A well-formed nonmatch selects the strict entry. An untrusted claimed
+** Titan closure is an error, never licence to try the Lua fallback. */
+TITAN_RUNTIME_FUNC int titan_callable_matches(
+    lua_State *L, CClosure *fn, const TitanStringConst *expected);
+
+/* Snapshot and reconstruction require published module state. Incoming
+** tokens are compared with the elected entry addresses, never read first. */
+TITAN_RUNTIME_FUNC const TitanTransferEntry *titan_transfer_entry(
+    lua_State *L, CClosure *fn);
+TITAN_RUNTIME_FUNC const TitanTransferEntry *titan_transfer_resolve(
+    lua_State *L, Udata *module, const void *token);
+
+/* `expected_mt_slot` is a zero-based metatable UV in the defining module.
+** Project pushes just the receiver. Restore takes a Lua stack index and
+** pushes the new closure, preserving all caller-owned slots. */
+TITAN_RUNTIME_FUNC void titan_transfer_project_bound(
+    lua_State *L, CClosure *fn, lua_CFunction coercive,
+    const TitanStringConst *key, void *native, lua_CFunction strict,
+    int expected_mt_slot, TitanModuleSymbols resolver);
+TITAN_RUNTIME_FUNC void titan_transfer_restore_bound(
+    lua_State *L, Udata *module, int capture_base, lua_CFunction coercive,
+    const TitanStringConst *key, void *native, lua_CFunction strict,
+    int expected_mt_slot, TitanModuleSymbols resolver);
+#endif
 
 TITAN_RUNTIME_FUNC void titan_transfer_project_empty(lua_State *L,
                                                      CClosure *fn,
@@ -1123,9 +1195,10 @@ TITAN_RUNTIME_FUNC const TitanRuntimeSchema *titan_runtime_schema(
     const TitanRuntimeModule *module, const char *name);
 TITAN_RUNTIME_FUNC int titan_runtime_open(lua_State *L,
     const TitanRuntimeModule *module, lua_CFunction opener);
-/* A hit returns the canonical state with no stack change. A miss leaves
-** exactly one new, unpublished userdata on top; publish consumes that root
-** after the initializer has completed. payload_size includes the header. */
+/* A hit returns the canonical state with no stack change. A miss leaves a
+** private module root at -1, with a runtime-owned close guard immediately
+** below it for a callable roster or installed witness. Keep both slots undisturbed;
+** publish consumes the roots. payload_size includes the header. */
 TITAN_RUNTIME_FUNC Udata *titan_runtime_begin(lua_State *L,
     const TitanRuntimeModule *view, TitanModuleSymbols resolver,
     size_t payload_size, int nuv, int *fresh);

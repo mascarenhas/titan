@@ -61,8 +61,11 @@ member pointers. A later state cannot redirect an image's raw address.
 `titan_runtime_begin` returns an existing canonical module without changing
 the Lua top, or leaves one unpublished module rooted on top. The new native
 payload starts with `TitanModuleData`; its remaining bytes are zeroed.
-`titan_runtime_publish` consumes the private root and respects an earlier
-winner. The Lua metatable exposes public slots through a shared member map;
+A callable roster or an Interface witness requires a private
+[activation guard](transfer-library.md#abi-3-closure-authority) below that
+root. Generated initialization preserves this slot and addresses the module
+from the top. `titan_runtime_publish` consumes both roots and respects an
+earlier winner. The Lua metatable exposes public slots through a shared member map;
 only a generated variable accessor may convert and store a Lua write.
 `titan_runtime_open` checks the exact requested file name before initialization,
 except for a `:preload:` alias, and retains native backtrace invalidation.

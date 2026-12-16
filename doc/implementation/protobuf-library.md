@@ -739,6 +739,11 @@ Destination metatable identity and element byte size never come from wire bytes:
   `TITAN_MT_TYPE`, and `TITAN_MT_PAYLOAD == b->elem_size`), raising
   `"invalid Titan owned C metatable registry entry"` on tampering, and publishes
   a new metatable only when `create_if_missing != 0`.
+  In ABI 3 the builtin `TITAN_MT_TYPE` is the exact closed surface name
+  (`char`, `signed char`, `unsigned char`, etc.), not a Lua expression or
+  a pointer into a particular image. Counted storage has exactly one
+  integer UV. Check its count against the payload byte length *before*
+  conversion to `size_t`; even on wasm32 the count is a Lua integer.
 - **Typedefs & compiler `_init` verification:** `titan-compiler/types.lua`
   records module declaration scope via `types.c_declaration_origin` (exposed on
   `reflect.Type.is_foreign_typedef.origin`). `titan-compiler/coder/generate.lua`

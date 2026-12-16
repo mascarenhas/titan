@@ -123,7 +123,7 @@ static void restore(lua_State *L, Udata *module, int first) {
 static int raw(int n) { return 2 * n; }
 
 static const TitanTransferEntry entries[] = {
-  {titan_cast_func(void *, increment), strict, 0, captures, restore},
+  {titan_cast_func(void *, increment), strict, 0, captures, restore, coercive, &function_key},
 };
 static const TitanTransferModule manifest = {MODULE, COUNT(entries), entries};
 static const TitanRuntimeMember members[] = {

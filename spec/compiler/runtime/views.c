@@ -78,6 +78,7 @@ static int bad_marker(lua_State *L) {
   return 1;
 }
 static void *candidate(const char *symbol) {
+  if (!strcmp(symbol, TITAN_TRANSFER_MANIFEST_SYMBOL)) return (void *)earlier.transfer;
   if (!strcmp(symbol, "fixture_views_runtime")) return titan_cast_func(void *, earlier_query);
   return fixture_views_symbols(symbol);
 }
@@ -274,10 +275,8 @@ static void transfer(lua_State *L, Udata *state, lua_State *T) {
   CClosure *copy = clCvalue(s2v(T->top.p - 1));
   CHECK(copy != closure && uvalue(&copy->upvalue[0]) == destination);
   CHECK(&expected != tag);
-  titan_transfer_restore_adapter(T, destination, -1, &expected, tag, entry->native, entry->strict);
-  CClosure *adapter = clCvalue(s2v(T->top.p - 1));
-  CHECK(adapter->nupvalues == 6 && clCvalue(&adapter->upvalue[4]) == copy);
-  lua_pop(T, 1);
+  CHECK(titan_checked_callable(T, s2v(T->top.p - 1), &expected) == copy);
+  CHECK(titan_transfer_resolve(T, destination, entry) == titan_transfer_entry(T, copy));
   lua_pushinteger(T, 7);
   lua_call(T, 1, 1);
   CHECK(lua_tointeger(T, -1) == 42);

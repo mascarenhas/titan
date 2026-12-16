@@ -630,6 +630,10 @@ consumer-local strict relay. Eligibility, construction, and fallback are in
 
 ### Cross-state closure transfer metadata
 
+The [ABI 3 activation and transfer boundary](transfer-library.md#abi-3-closure-authority)
+adds the coercive entry and counted key to each immutable row. The
+generated-C layout described here is ABI 2.
+
 `coder/closure_transfer.lua` emits one immutable `TitanTransferModule` manifest
 per generated module (`coder._transfer_emit_manifest`), named
 `<prefix>\u2119_transfer_manifest`, beside its `<prefix>\u2119_transfer_entries`

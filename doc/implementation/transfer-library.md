@@ -328,6 +328,59 @@ state closes. Manually loaded native libraries keep the caller-owned code
 lifetime, as for raw C functions and preload snapshots. A packet pins no origin
 Lua object.
 
+### ABI 3 closure authority
+
+The LLVM runtime keeps the projection and restoration callback signatures
+above. Its `TitanTransferEntry` also records the coercive Lua entry and the
+address of the immutable, counted callable key. Each native definition owns
+one row. Sharing a body address between entries with different signatures
+or captures is invalid. A provider with no such entries still exposes the
+same `TitanTransferModule` through its runtime view and its symbol resolver.
+
+The runtime indexes the entries once, when initializing the module:
+
+1. Build the native-entry index from the defining image, rejecting duplicate
+   addresses and incomplete rows. The index is private to the Lua global
+   state. Its registry table has weak module keys, so it cannot keep a failed
+   initializer alive.
+2. Mark the activation guard to be closed *below* the topmost module root.
+   The guard retains its own stack offset and initializer thread. Only then
+   give the provisional owner access to its entries.
+3. `titan_runtime_publish` picks the canonical winner before closing the
+   guard. On failure or abandonment, ordinary Lua closing unlinks the guard
+   before its nonallocating close method drops the initializer thread.
+   Neither action relies on the module root above it: that slot may now hold
+   an error. A leaked closure cannot outlive its initializer's authority
+   unless its module was elected.
+
+`titan_callable_matches` first checks the brand, actual module, resolver
+and entry pointers. Upvalue 1 must equal the manifest's key **address**
+before any counted bytes are read. The expected key of an importing image
+can have a different address; equality uses the length and all the bytes.
+An authentic nonmatch selects the strict relay, not the permissive Lua
+fallback. `titan_checked_callable` requires an exact match. Genuine Lua
+functions are a separate case. Lua entry unwrapping and strict entry
+validation also authenticate the closure before inspecting its captures.
+
+The header occupies slots 0–3: defining module, key, native entry and brand.
+The strict entry is last. A bound method has six slots, with the receiver
+in slot 4. Its defining image owns all three trampolines. The project and
+restore callbacks verify the elected resolver and the receiver's actual
+metatable against the defining module's zero-based metatable slot. A
+realized adapter has a null coercive pointer in its manifest row: its
+closure inherits the immediate source's Lua entry. Each link adds one
+upvalue and snapshots only its immediate source, never all the copied
+prefix slots again.
+
+`titan_transfer_entry` and `titan_transfer_resolve` require a published
+owner. Resolution compares an incoming token with the elected manifest's
+row addresses **before** reading it. That token is local to the image;
+browser workers still use the ordinal protocol below. The independent
+`scripts/check_runtime_closures.mjs` gate transfers projected captures
+between two Lua states and calls a reconstructed adapter after closing
+the source. It also checks denial of allocation during cleanup, failed and
+losing owners, fresh mutable cells, malformed headers, and forged keys.
+
 ## Scoped resource table and manual resource ownership
 
 ### Packet-scoped resource table (`titan_transfer_resource_table`)

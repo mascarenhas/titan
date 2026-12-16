@@ -32,6 +32,13 @@ typedef struct TitanTransferEntry {
     unsigned capture_count;
     void (*project)(lua_State *, CClosure *);
     void (*restore)(lua_State *, Udata *, int);
+#ifdef TITAN_BUILD_ABI3
+    /* Adapters inherit the immediate source's Lua entry and use NULL here.
+     * The closure's UV1 must name this exact descriptor before comparison
+     * with an independently compiled client's counted key. */
+    lua_CFunction coercive;
+    const TitanStringConst *callable_key;
+#endif
 } TitanTransferEntry;
 
 typedef struct TitanTransferModule {
@@ -1899,6 +1906,12 @@ static inline Table *titan_registry_lookup_owned_mt(
  *   !create_if_missing; otherwise publish and return the metatable. */
 static inline Table *titan_owned_builtin_metatable(
     lua_State *L, const TitanOwnedBuiltin *b, int create_if_missing) {
+#ifdef TITAN_BUILD_ABI3
+  /* Closed names from titan_owned_find_builtin are the portable data, not
+   * Lua expressions or image-dependent pointers into a header's copy. */
+  const char *tag_buf = b->surface;
+  size_t tag_len = strlen(tag_buf);
+#else
   char tag_buf[96];
   int n;
   if (b->is_float) {
@@ -1914,6 +1927,7 @@ static inline Table *titan_owned_builtin_metatable(
     titan_codec_raise(L, "invalid Titan owned C metatable registry entry");
   }
   size_t tag_len = (size_t)n;
+#endif
   size_t key_len = strlen(b->registry_key);
   if (!ttistable(&G(L)->l_registry)) {
     titan_codec_raise(L, "invalid Titan owned C metatable registry entry");
@@ -2022,6 +2036,12 @@ static inline int titan_owned_udata_info(
   if (cnt < 0) {
     return 0;
   }
+#ifdef TITAN_BUILD_ABI3
+  lua_Integer width = titan_owned_mt_elem_size(titan_owned_udata_metatable(candidate));
+  if (u->nuvalue != 1 || width <= 0 || (uint64_t)width > SIZE_MAX ||
+      (uint64_t)cnt > u->len / (size_t)width || (size_t)cnt * (size_t)width != u->len)
+    return 0;
+#endif
   *out_data = (const uint8_t *)getudatamem(u);
   *out_count = (size_t)cnt;
   *out_byte_len = u->len;
@@ -2313,7 +2333,12 @@ static inline void titan_codec_put_owned_c_field(
   titan_codec_check_c_profile(L, p);
   lua_Integer raw_count = (u->nuvalue >= 1 && ttisinteger(&u->uv[0].uv))
       ? ivalue(&u->uv[0].uv) : -1;
+#ifdef TITAN_BUILD_ABI3
+  if (u->nuvalue != 1 || raw_count < 0 || (uint64_t)raw_count > u->len / p->elem_size ||
+      (size_t)raw_count * p->elem_size != u->len) {
+#else
   if (raw_count < 0 || (size_t)raw_count > u->len / p->elem_size) {
+#endif
     titan_codec_raise(L, "protobuf: invalid owned foreign array");
   }
   int64_t mark = titan_codec_begin(L, state, (int64_t)number * 8 + 2);

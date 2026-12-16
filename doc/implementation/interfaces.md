@@ -301,6 +301,32 @@ Interface metatable key. If the entry is empty, it stores a one-upvalue C
 closure of the witness capturing `_mod`; a non-empty entry is left alone, so
 the first registered witness in a state wins.
 
+### ABI 3 witness registration and dispatch
+
+`titan_interface_witness` runs during the casting module's initialization,
+with that module rooted on top. Unlike the generated-C witness closure
+above, an ABI 3 witness holds a typed factory, field count and a copy of the
+complete native method vector. The concrete and Interface metatables select
+a table with weak emitter keys. Each emitter can install multiple vectors:
+erasure can give different applied pairs the same two nominal metatables.
+The entries are runtime data only. Neither an import nor a static type test
+publishes a witness for an adjustment that never constructs a wrapper.
+
+`titan_interface_coerce` accepts an exact Interface identity or picks the
+first registered witness with a live emitter for the erased pair. A
+predicate does not allocate or invoke a factory. A conversion keeps the
+source rooted and passes a caller-owned, address-stable output snapshot
+to the factory. The caller publishes the result before any subsequent
+poll. A failed or superseded emitter cannot authorize conversion.
+
+`titan_interface_method` takes the expected Interface metatable, field and
+method counts from the checked shape, and a zero-based ordinal. It checks
+the wrapper's byte extent, UV count, live casting module, concrete receiver
+and **whole** method vector. Splicing together slots from two legitimate
+applied witnesses does not authorize a new vector. The returned entry
+takes the casting module, not the defining module of an extracted bound
+closure. That closure separately captures the wrapper as its receiver.
+
 ## Native entry ABI and adjustment entries
 
 A concrete method uses the ordinary method ABI:
