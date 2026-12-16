@@ -174,3 +174,38 @@ function test_definite_home_initialization_at_join(_: test.Context)
   const join = ok(conditional_store(true)).ir.functions[1].blocks[2]
   test.assert(returned(join)[1] == join:body().instructions[1].outputs[1])
 end
+
+local function native_call(wrong_owner: boolean, wrong_closure: boolean, leaks: boolean): diagnostic.Result<|verifier.VerifiedModule|>
+  const span = location()
+  const spec = destination()
+  const entry, done, failure, unwind = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const caller = scalar_symbol({}, {int})
+  const callee = types.Callable("dep", nil, "f", {}, nil, caller.declared, caller.erased)
+  const module, empty = tir.Def(value_type, abi.Rep.collectable(), span), tir.Def(value_type, abi.Rep.collectable(), span)
+  const params = hidden(span)
+  const code = {tir.Inst({module}, tir.Op.module_ref("dep"), span), tir.Inst({empty}, tir.Op.null_closure(), span)}
+  if leaks then code[3] = tir.Inst({}, tir.Op.keep_alive(empty), span) end
+  const op = tir.Op.native_call(callee, abi.signature(callee, spec),
+      {params[1], wrong_owner and params[2] or module, wrong_closure and params[3] or empty})
+  const result, output = tir.Def(int, abi.Rep.i64(), span), tir.Def(int, abi.Rep.i64(), span)
+  const err, trace = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+  const a, b = tir.Def(value_type, abi.Rep.boxed(), span), tir.Def(string_type, abi.Rep.collectable(), span)
+  failure:seal(tir.Body({a, b}, {}, tir.Term.propagate(a, b)))
+  unwind:seal(tir.Body({}, {}, tir.Term.unwind()))
+  done:seal(tir.Body({output}, {}, tir.Term.ret({output})))
+  const term = tir.Term.invoke(op, result_edge(done, {result}), result_edge(failure, {err, trace}), tir.Edge(unwind, {}), span)
+  entry:seal(tir.Body(params as const {tir.Def}, code as const {tir.Inst}, term))
+  const fn = tir.Func(caller, tir.Role.body(), abi.signature(caller, spec), entry, {entry, done, failure, unwind}, {}, {})
+  const view = types.InterfaceSnapshot("app", spec.abi_key, {types.Export.func(caller)}, {types.Import("dep", false)}, {}, {}, {})
+  const ir = tir.TirModule("app", spec, tir.Phase.physical(), view, {types.Requirement.callable(callee)}, {fn}, nil, {})
+  return verifier.physical(ir, After(nil))
+end
+
+function test_call_requires_canonical_owner_and_null_closure(_: test.Context)
+  rejected(native_call(true, false, false), "CalleeModule")
+  rejected(native_call(false, true, false), "CalleeClosure")
+  rejected(native_call(false, false, true), "HiddenUse")
+  const verified = ok(native_call(false, false, false))
+  const op = invoke(verified.ir.functions[1].entry)
+  case op when native_call(callee) then test.assert(callee.module == "dep") else raise "call identity changed" end
+end

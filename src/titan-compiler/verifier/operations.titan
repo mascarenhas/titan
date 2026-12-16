@@ -215,14 +215,43 @@ local function Graph:state_argument(state: tir.Def, span: source.Span)
   end
 end
 
+local function Graph:producer(def: tir.Def): tir.Op?
+  const site? = self.sites[def]
+  if not site or site.position == 0 or site.exit then return nil end
+  return site.node.body.instructions[site.position].op
+end
+
+local function Graph:hidden_arguments(symbol: types.Callable, args: const {tir.Def}, span: source.Span)
+  self:state_argument(args[1], span)
+  local matched = args[2] == self.nodes[self.fn.entry].body.parameters[2] and symbol.module == self.module.ir.name
+  const module_op? = self:producer(args[2])
+  if module_op then
+    case module_op when module_ref(module) then matched = module == symbol.module end
+  end
+  if not matched then raise problem(span, "CalleeModule", "native call must pass the callee's own module") end
+  const closure? = self:producer(args[3])
+  if closure then case closure when null_closure() then return end end
+  raise problem(span, "CalleeClosure", "direct call must pass a null closure")
+end
+
 local function Graph:physical_op(op: tir.Op, outputs: const {tir.Def}, span: source.Span)
   const target = self.module.ir.target
   case op
+  when module_ref(name) then
+    local found = false
+    const imports = self.module.ir.declared.imports
+    for i = 1, #imports do if imports[i].name == name then found = true; break end end
+    if not found then raise problem(span, "CalleeModule", "unresolved module reference " .. name) end
+    const output = single(outputs, span)
+    expect(output, value_type); carrier(output, collectable_rep)
+  when null_closure() then
+    const output = single(outputs, span)
+    expect(output, value_type); carrier(output, collectable_rep)
   when native_call(symbol, signature, args) then
     self.module:check_callable(symbol, span)
     if not signature:same(abi.signature(symbol, target)) then raise problem(span, "AbiSignature", "call ABI mismatch") end
     carriers(args, signature.parameters, span); physical_result(outputs, signature.result, span)
-    self:state_argument(args[1], span)
+    self:hidden_arguments(symbol, args, span)
     local start = 4
     if symbol.receiver then expect(args[start], symbol.receiver); start = start + 1 end
     for i = 1, #symbol.erased.inputs do expect(args[start + i - 1], symbol.erased.inputs[i]) end

@@ -171,6 +171,8 @@ union Op
   save_exit(region: Region, action: Action)
   resume_exit(Region)
   close_protected(Region)
+  module_ref(module: string)
+  null_closure()
   native_call(callee: types.Callable, signature: abi.Signature, arguments: const {Def})
   runtime(helper: abi.Helper, arguments: const {Def})
   root_publish(slot: Home, input: Def)

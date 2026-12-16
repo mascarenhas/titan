@@ -155,9 +155,25 @@ local record Cursor
   exit: tir.ExitEdge?
 end
 
+local function Cursor:hidden_use(def: tir.Def, slot: integer)
+  if self.position == #self.node.body.instructions + 1 then
+    case self.node.body.terminator
+    when invoke(op) then
+      case op when native_call(_, _, args) then if args[slot] == def then return end end
+    end
+  end
+  raise problem(def.span, "HiddenUse", "native call witness used outside its hidden argument slot")
+end
+
 local function Cursor:use(def: tir.Def)
   const site? = self.graph.sites[def]
   if not site then raise problem(def.span, "UndefinedValue", "definition is outside the function") end
+  if self.graph.module.physical and site.position > 0 and not site.exit then
+    case site.node.body.instructions[site.position].op
+    when module_ref() then self:hidden_use(def, 2)
+    when null_closure() then self:hidden_use(def, 3)
+    end
+  end
   if site.exit then
     if site.exit ~= self.exit then raise problem(def.span, "ExitScope", "result used outside its producing exit") end
   elseif site.node == self.node then
@@ -207,6 +223,7 @@ local function Graph:verify(cancel: diagnostic.Cancel): boolean
     cursor.position = #instructions + 1
     self:terminator(node)
     node.body.terminator:each_input(use)
+    cursor.position = cursor.position + 1
     cursor:edges()
   end
   if #self.fn.regions > 0 then self:recovery() end

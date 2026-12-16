@@ -99,6 +99,8 @@ local function Printer:operation(op: Op): string
   when save_exit(region) then return "save.exit r" .. self.regions[region]
   when resume_exit(region) then return "resume.exit r" .. self.regions[region]
   when close_protected(region) then return "close.protected r" .. self.regions[region]
+  when module_ref(module) then return "module.ref " .. module
+  when null_closure() then return "closure.null"
   when native_call(symbol) then return "call.native " .. callable_name(symbol)
   when runtime(helper) then return "runtime " .. helper:symbol()
   when root_publish(slot) then return "root.publish h" .. self.homes[slot]

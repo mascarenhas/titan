@@ -41,6 +41,8 @@ function Op:each_input(visit: function(Def))
     end
   when resume_exit() then
   when close_protected() then
+  when module_ref() then
+  when null_closure() then
   when native_call(_, _, args) then visit_all(args, visit)
   when runtime(_, args) then visit_all(args, visit)
   when root_publish(_, input) then visit(input)

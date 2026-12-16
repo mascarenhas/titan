@@ -136,6 +136,13 @@ end
 local function Graph:rooted(slots: Slots, def: tir.Def): boolean
   const site = self.sites[def]
   if site.node.block == self.fn.entry and site.position == 0 then return true end
+  const op? = self:producer(def)
+  if op then
+    case op
+    when module_ref() then return true -- immutable traced import slot
+    when null_closure() then return true -- no collectable object
+    end
+  end
   for home, item in iteration.pairs(slots.contents) do
     if item == def then case home.kind when root_slot() then return true end end
   end
