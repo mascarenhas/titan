@@ -212,6 +212,52 @@ local function State:prototype_layouts(proto: cmodel.Prototype, at: source.Span)
   self:need_layout(proto.result, at)
 end
 
+local function reflected_pointee_name(ty: cmodel.CType): (string?, cmodel.CType?)
+  local cur = ty
+  local has_ptr = false
+  while true do
+    case cur
+    when qualified(base) then cur = base
+    when pointer(pointee) then cur, has_ptr = pointee, true
+    when array(element) then cur = element
+    else break end
+  end
+  if not has_ptr then return nil, nil end
+  local alias_name: string?
+  local leaf = cur
+  while true do
+    case leaf
+    when qualified(base) then leaf = base
+    when typedef(origin, base) then
+      if not alias_name and origin.scope == "file" and origin.name ~= "" and strings.sub(origin.name, 1, 1) ~= "@" then
+        alias_name = origin.name
+      end
+      leaf = base
+    else break end
+  end
+  case leaf
+  when tag(origin, kind, complete) then
+    case kind when c_enum() then return nil, nil end
+    if not complete then return nil, nil end
+    if alias_name then return alias_name, leaf end
+    if origin.scope == "file" and origin.name ~= "" and strings.sub(origin.name, 1, 1) ~= "@" then
+      return origin.name, leaf
+    end
+  end
+  return nil, nil
+end
+
+local function ForeignUnit:has_layout(ty: cmodel.CType): boolean
+  const answer? = self.answer
+  if not answer then return false end
+  const decls = answer.declarations
+  for i = 1, #decls do
+    const d = decls[i]
+    if d.layout and unqualified(d.ty):same(unqualified(ty)) then return true end
+  end
+  return false
+end
+
 local function ForeignUnit:finish(state: State)
   const config? = state.foreign_config
   if config and #self.headers > 0 then
@@ -241,7 +287,13 @@ local function ForeignUnit:finish(state: State)
         -- witness when its field is invoked or supplied to another adapter.
         for j = 1, decl.layout:physical_count() do
           const field = decl.layout.fields[j]
-          if c_prototype(field.ty) then state:need_layout(field.ty, q.span) end
+          if c_prototype(field.ty) then state:need_layout(field.ty, q.span)
+          else
+            const name?, target? = reflected_pointee_name(field.ty)
+            if name and target and not self.requested["T" .. name] and not self:has_layout(target) then
+              state:question(cmodel.Query.type_name(name, q.span))
+            end
+          end
         end
       elseif not q.type_only or c_prototype(decl.ty) then state:need_layout(decl.ty, q.span) end
     end

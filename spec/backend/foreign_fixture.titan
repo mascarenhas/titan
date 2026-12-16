@@ -1,4 +1,5 @@
 foreign import "ffi_values.h"
+foreign type FixtureSample = Sample
 
 local foreign function identity(x: int): int return x end
 
@@ -228,6 +229,12 @@ function alias_bytes(): owned Byte[]
   return bytes
 end
 
+function raw_bytes(): owned unsigned char[]
+  local bytes: owned unsigned char[] = foreign unsigned char.new_array(2)
+  bytes[1] = 93
+  return bytes
+end
+
 record Packet
   const fixed: foreign Fixed
   const data: owned Byte[]
@@ -249,6 +256,39 @@ function heap_buffers(n: integer, collect: function()): integer
   items[0].elements[2] = 63
   collect()
   return items[0].elements[2] as integer + #items
+end
+
+function heap_alias_buffers(n: integer): integer
+  local items: owned FixtureSample[] = foreign FixtureSample.new_array(n)
+  items[0].elements[1] = 19
+  return items[0].elements[1] as integer + #items
+end
+
+record OptionalPtrRec
+  const ptr: (foreign *void)?
+end
+
+function optional_ptr_roundtrip(): integer
+  const empty = OptionalPtrRec(nil)
+  if empty.ptr ~= nil then return -1 end
+  const cell: owned *int = foreign int.new()
+  cell[0] = 41
+  const full = OptionalPtrRec(cell as foreign *void)
+  const p? = full.ptr
+  if p == nil then return -2 end
+  return (p as foreign *int)[0] as integer
+end
+
+function capture_ullong_opt(): function (): boolean
+  local optional: (foreign unsigned long long)? = ffi.large_unsigned()
+  return function (): boolean
+    if optional ~= nil then
+      const ok = (optional as foreign unsigned long long) == ffi.large_unsigned()
+      optional = nil
+      return ok
+    end
+    return false
+  end
 end
 
 function callback(n: integer): integer

@@ -880,6 +880,23 @@ function constrained_box_sum(): integer
   return sum
 end
 
+interface ZRecConstraint<|T: ZRecConstraint<|ZRecMarker|>|>
+  function score(): integer
+  function self_ref(): T
+end
+
+record ZRecMarker
+  const value: integer
+end
+
+function ZRecMarker:score(): integer return self.value end
+function ZRecMarker:self_ref(): ZRecMarker return self end
+
+function recursive_constraint_sum(): integer
+  const iface: ZRecConstraint<|ZRecMarker|> = ZRecMarker(21)
+  return iface:score() + iface:self_ref():score()
+end
+
 function immediate_gc_probe(watch: function(Cell), collect: function()): Cell
   const kept = (function (): Cell
     const temp = Cell("dead", 1)
@@ -888,6 +905,18 @@ function immediate_gc_probe(watch: function(Cell), collect: function()): Cell
   end)()
   collect()
   return kept
+end
+
+function replaced_local_gc(watch: function(Cell), collect: function()): Cell
+  local keep: Cell?
+  do
+    const first = Cell("first", 1)
+    watch(first)
+    keep = first
+  end
+  do keep = Cell("second", 2) end
+  collect()
+  return keep as Cell
 end
 
 function main(args: {string}): integer

@@ -75,6 +75,7 @@ local function State:source_entry(item: types.Export)
   case item
   when func(fn) then self.source_calls[fn] = true
   when variable() then self.source_variables[item] = true
+  when alias() then self.source_aliases[item] = true
   when record_type(owner, _, _, ctor) then
     if not ctor then return end
     const public? = self.owners[owner_key(owner)]
@@ -410,6 +411,7 @@ local function run(module: syntax.ModuleSyntax, imports: const {Imported}, desti
     witnesses = {}, checking_pairs = {}, frontier = nil, capture = CaptureState({}, {}, {}, {}), linear = Linearity({}, {}, {}),
     requirements = {}, required = {}, nominals = {}, owners = {},
     private_owners = {}, imported_shapes = {}, source_orders = {}, source_calls = {}, source_variables = {},
+    source_aliases = {},
     catalog = public_catalog, visibility = visibility, foreign_config = config, registered = {}, retained = {},
     probe = probe, c = nil, stopped = false,
   }

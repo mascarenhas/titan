@@ -311,17 +311,40 @@ local function Flow:operation(inst: tir.Inst): integer
   when closure(symbol, captures) then return self:closure(symbol, captures)
   when capture(ordinal) then return self:capture(ordinal, inst.outputs[1].ty, inst.span)
   when cell_new(home, initial) then
+    const raw? = image:raw_capture_extent(home.ty)
+    if raw then
+      local init_ptr = image:none()
+      if initial then
+        init_ptr = image:storage(raw.size, raw.align)
+        image:store_c(init_ptr, raw, values[initial], nil)
+      end
+      return image:helper(abi.Helper.raw_cell_new(), {self.state, self:offset(self.slots[home]), init_ptr, image:size(raw.size)})
+    end
     local value = image:none()
     if initial then value = image:capture_box(self.state, initial.ty, values[initial]) end
     return image:helper(abi.Helper.cell_new(), {self.state, self:offset(self.slots[home]), value})
   when cell_capture(home, ordinal) then
     const item = self:captured_slot(ordinal)
-    image:external("titan_checked_cell", ptr, {ptr,ptr}, {self.state,item})
+    const raw? = image:raw_capture_extent(home.ty)
+    if raw then
+      image:external("titan_checked_raw_cell", ptr, {ptr,ptr,image.size_type}, {self.state, item, image:size(raw.size)})
+    else image:external("titan_checked_cell", ptr, {ptr,ptr}, {self.state,item}) end
     return image:external("titan_value_copy", void, {ptr,ptr,ptr}, {self.state,self:slot(self.slots[home]),item})
   when cell_get(home) then
+    const raw? = image:raw_capture_extent(home.ty)
+    if raw then
+      const payload = image:external("titan_raw_cell_data", ptr, {ptr}, {self:slot(self.slots[home])})
+      return image:load_c(payload, raw, nil)
+    end
     return self:capture_value(self:cell_item(home), home.ty, inst.span)
   when cell_set(home, input) then
     const cell = self:slot(self.slots[home])
+    const raw? = image:raw_capture_extent(home.ty)
+    if raw then
+      const payload = image:external("titan_raw_cell_data", ptr, {ptr}, {cell})
+      image:store_c(payload, raw, values[input], nil)
+      return 0
+    end
     const object = image:pointer(cell, image:field("TValue","value_"))
     const destination = image:offset(object, image:uv(0))
     image:box_capture(self.state, destination, input.ty, values[input])
@@ -386,7 +409,10 @@ local function Flow:operation(inst: tir.Inst): integer
     if #path == 0 then image:store_c(values[base], image:c_object(c_type_of(input.ty)), values[input], 1)
     else image:store_member(image:c_subobject(values[base], path, #path - 1), path[#path], values[input]) end
     return 0
-  when alloc_array(ty, count) then return self:make_vector(ty,image:integer(count),self.base)
+  when alloc_array(ty, count) then
+    const vec = self:make_vector(ty,image:integer(count),self.base)
+    image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+    return vec
   when array_get(owner, key) then return self:array_read(owner, values[key], inst.outputs[1].ty, inst.span)
   when array_init(owner, index, input) then return self:array_init(owner, index, input)
   when array_set(owner, key, input) then return self:array_store(owner, values[key], input)

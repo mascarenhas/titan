@@ -67,10 +67,51 @@ local function Image:component(fn: Function, state: integer, module: integer, fr
   case from
   when value() then return self:checked(fn, state, module, to, input, span)
   when nominal(owner) then
-    case to when nominal(other) then if owner:same(other) then return input end end
+    case to
+    when nominal(other) then
+      if owner:same(other) then return input end
+      local from_iface, to_iface = false, false
+      case owner.kind when interface_type() then from_iface = true end
+      case other.kind when interface_type() then to_iface = true end
+      if not from_iface and to_iface then
+        const pair? = self:erased_pair(from, to)
+        if pair then
+          return self:wrap_interface(state, module, input, pair.witness.concrete, pair.witness.interface_type, span)
+        end
+      elseif from_iface and not to_iface then
+        const source_value = self:boxed(state, from, input)
+        const receiver = self:unwrap(module, source_value, from, to)
+        self:require(fn, self:binary(ne, receiver, self:none()), state, source_value, to:display(), span, nil)
+        return receiver
+      end
+    end
   when array() then case to when array() then return input end
   when map() then case to when map() then return input end
-  when option() then case to when option() then return input end
+  when option(from_base) then
+    case to
+    when option(to_base) then
+      case from_base
+      when nominal(a) then
+        case to_base
+        when nominal(b) then
+          if not a:same(b) then
+            const missing, present, done = self:block(fn), self:block(fn), self:block(fn)
+            const result = self:result_slot(to)
+            self:branch(self:present(from, input), present, missing)
+            self:position(missing)
+            self:absent_slot(result, to)
+            self:jump(done)
+            self:position(present)
+            const inner = self:component(fn, state, module, from_base, to_base, self:present_item(from, input), nil, span)
+            self:present_slot(state, result, to, inner)
+            self:jump(done)
+            self:position(done)
+            return self:load_result(result, to)
+          end
+        end
+      end
+      return input
+    end
   when callable() then case to when callable() then return input end
   end
   raise Failure("LLVMAdjustment", "no carrier projection from " .. from:display() .. " to " .. to:display())

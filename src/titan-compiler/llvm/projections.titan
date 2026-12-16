@@ -164,9 +164,9 @@ local function Image:project_field(fn: Function, state: integer, object: integer
 end
 
 local function Image:construct_field(fn: Function, state: integer, module: integer, object: integer,
-                                     storage: types.Storage, ty: types.Type, value: integer)
+                                     storage: types.Storage, ty: types.Type, value: integer, scratch: integer?)
   if Projection(self,fn,state,true):field(object,storage,ty,value) then return end
-  const item = self:dynamic(fn,state,module,ty,value)
+  const item = self:dynamic(fn,state,module,ty,value,nil,nil,scratch)
   self:write_field(state,object,storage,ty,item)
   case storage
   when traced(slot) then

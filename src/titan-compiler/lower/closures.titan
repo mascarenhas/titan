@@ -46,7 +46,7 @@ end
 
 -- `declare` is executed afresh at the declaration, including every loop
 -- iteration. Ordinary reassignment updates the existing cell via `bind`.
-local function Builder:declare(binding: checker.Binding, initial: tir.Def?)
+local function Builder:declare(binding: checker.Binding, initial: tir.Def?, is_param: boolean?)
   case self.unit.checked:storage(binding)
   when captured_cell() then
     self:carry(binding)
@@ -54,6 +54,19 @@ local function Builder:declare(binding: checker.Binding, initial: tir.Def?)
     self:use_home(box)
     self:emit(tir.Op.cell_new(box, initial), {}, binding.span)
     return
+  end
+  local is_raw = false
+  case self.role when raw() then is_raw = true end
+  if not is_raw and not self.locations[binding] and abi.traced(binding.ty) then
+    if is_param then
+      if self.assigned[binding] then
+        self.lexical_roots[binding] = self:home(binding.ty, tir.HomeKind.root_slot(), binding.span)
+      end
+    else
+      const slot = self:home(binding.ty, tir.HomeKind.root_slot(), binding.span)
+      self.lexical_roots[binding] = slot
+      self.anchors = Anchor(slot, self.anchors)
+    end
   end
   if initial then self:bind(binding, initial) end
 end

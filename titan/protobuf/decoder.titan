@@ -717,6 +717,9 @@ local function resolve_static_owned_destination(
       or ("Titan owned C owned " .. first.name .. "[] metatable")
   const mt = ffi.titan_registry_lookup_owned_mt(L, key, #key as foreign size_t)
   if mt == nil then raise "protobuf: unknown owned foreign array type" end
+  if ffi.titan_owned_mt_elem_size(mt) <= 0 then
+    raise "protobuf: incompatible owned foreign array type"
+  end
   const hydrated? = reflect.find_owned_foreign_array(key)
   if hydrated == nil then raise "protobuf: incompatible owned foreign array type" end
   const dst_meta? = classify_owned_mt_meta(mt, hydrated.elem_descriptor)
@@ -892,6 +895,9 @@ local function resolve_dynamic_owned_destination(
     mt = ffi.titan_registry_lookup_owned_mt(L, key, #key as foreign size_t)
   end
   if mt == nil then raise "protobuf: unknown owned foreign array type" end
+  if ffi.titan_owned_mt_elem_size(mt) <= 0 then
+    raise "protobuf: incompatible owned foreign array type"
+  end
   const hydrated? = reflect.find_owned_foreign_array(key)
   if hydrated == nil then raise "protobuf: incompatible owned foreign array type" end
   const dst_meta? = classify_owned_mt_meta(mt, hydrated.elem_descriptor)

@@ -134,7 +134,11 @@ end
 local function Builder:bind(binding: checker.Binding, input: tir.Def)
   const home? = self.locations[binding]
   if home then self:store(home, input, input.span)
-  else self.current.definitions[binding] = input end
+  else
+    self.current.definitions[binding] = input
+    const root? = self.lexical_roots[binding]
+    if root then self:store(root, input, input.span) end
+  end
 end
 
 local function Builder:raise_error(input: tir.Def, mode: tir.TraceMode, span: source.Span)
@@ -257,6 +261,7 @@ local function Builder:guard(body: checker.Block, handler: checker.Handler, span
 end
 
 local function Builder:begin_cleanup(boundary: Boundary, span: source.Span)
+  self:release(boundary.mark, span)
   if not self.current.exit then boundary:save(self.current, boundary:action(tir.Action.fallthrough()), span) end
   boundary.region:seal_homes(boundary.live as const {tir.Home})
   self.scope = boundary.outer

@@ -166,6 +166,7 @@ local function Flow:read_selected(run: tir.Run, index: integer, ty: types.Type, 
     image:box(self.state,self:slot(0),types.Type.integer(),key)
     image:helper(abi.Helper.map_lookup(),{self.state,self.values[base],self.base})
     const snapshot = image:copy(self.state,self:slot(0))
+    image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
     return image:checked(self.fn,self.state,self.values[self.owner],ty,snapshot,span,self.body_scope)
   when array(base) then return self:array_read(base,key,ty,span)
   when dots(home) then

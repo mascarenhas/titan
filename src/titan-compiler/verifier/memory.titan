@@ -29,6 +29,9 @@ local function can_borrow(owner: types.Type, target: cmodel.CType): boolean
   when foreign(storage) then
     case cmodel.normalized(storage)
     when array(item) then return compatible_element(item, dest) or pointer_conversion(cmodel.CType.pointer(item), target)
+    when tag(_, kind) then
+      case kind when c_enum() then return false end
+      return compatible_element(storage, dest) or pointer_conversion(cmodel.CType.pointer(storage), target)
     end
   end
   return false

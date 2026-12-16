@@ -1,5 +1,6 @@
 --- Lower a semantically verified graph without modifying it. Allocate all
 -- block and definition identities before wiring edges, including backedges.
+local iteration = import "iteration"
 local abi = import "titan-compiler.abi"
 local cmodel = import "titan-compiler.cmodel"
 local diagnostic = import "titan-compiler.diagnostic"
@@ -116,6 +117,7 @@ local record Graph
   const landings: {tir.Region: tir.Block}
   const inlines: {tir.InlineFrame: tir.InlineFrame}
   const pending: {Pending}?
+  const ssa_roots: {tir.Def: tir.Home}
   propagate: tir.Block?
 end
 
@@ -1023,6 +1025,7 @@ local function Graph:publish(input: tir.Def, instructions: {tir.Inst})
   else return end
   const slot = tir.Home(input.ty, tir.HomeKind.root_slot(), input.span)
   self.homes[#self.homes + 1] = slot
+  self.ssa_roots[input] = slot
   instructions[#instructions + 1] = tir.Inst({}, tir.Op.root_publish(slot, input), input.span)
 end
 
@@ -1237,7 +1240,208 @@ end
 -- root scope (argument evaluation and body) at its continuation and ancestor
 -- unwind targets, after the target publishes its own incoming parameters.
 -- Demanded result roots and enclosing locals stay live in the caller.
-local function seal_inlines(pending: const {Pending}, homes: const {tir.Home})
+local function is_escape_sink(term: tir.Term): boolean
+  case term
+  when propagate() then return true
+  when unwind() then return true
+  when adopt_done() then return true
+  when unreachable() then return true
+  else return false end
+end
+
+local function seal_pending(pending: const {Pending}, homes: {tir.Home},
+                            ssa_roots: {tir.Def: tir.Home}, has_inlines: boolean)
+  -- Phase 1: Backward SSA liveness over synthesized SSA root_slots so dead
+  -- temporaries and overwritten values do not stay pinned until function exit.
+  const n = #pending
+  const index_of: {tir.Block: integer} = {}
+  const def_block: {tir.Def: integer} = {}
+  const def_order: {tir.Def} = {}
+  for i = 1, n do
+    const p = pending[i]
+    index_of[p.block] = i
+    for k = 1, #p.parameters do
+      if ssa_roots[p.parameters[k]] then
+        def_block[p.parameters[k]] = i
+        def_order[#def_order + 1] = p.parameters[k]
+      end
+    end
+    for k = 1, #p.code do
+      const outs = p.code[k].outputs
+      for j = 1, #outs do
+        if ssa_roots[outs[j]] then
+          def_block[outs[j]] = i
+          def_order[#def_order + 1] = outs[j]
+        end
+      end
+    end
+  end
+  const succs: {{integer}}, preds: {{integer}} = {}, {}
+  const live_in: {{tir.Def: boolean}}, live_out: {{tir.Def: boolean}} = {}, {}
+  const term_uses: {{tir.Def}} = {}
+  for i = 1, n do
+    succs[i], preds[i], live_in[i], live_out[i], term_uses[i] = {}, {}, {}, {}, {}
+  end
+  for i = 1, n do
+    const p = pending[i]
+    const live = live_in[i]
+    const read = function(d: tir.Def)
+      if ssa_roots[d] and def_block[d] ~= i then live[d] = true end
+    end
+    for k = 1, #p.code do
+      const op = p.code[k].op
+      local self_publish = false
+      case op
+      when root_publish(slot, input) then
+        if ssa_roots[input] == slot then self_publish = true end
+      end
+      if not self_publish then op:each_input(read) end
+    end
+    const tuses = term_uses[i]
+    const tseen: {tir.Def: boolean} = {}
+    const read_term = function(d: tir.Def)
+      if ssa_roots[d] then
+        if def_block[d] ~= i then live[d] = true end
+        if not tseen[d] then tseen[d] = true; tuses[#tuses + 1] = d end
+      end
+    end
+    p.term:each_input(read_term)
+    p.term:each_edge(function(edge: tir.Edge, _: tir.ExitEdge?)
+      for j = 1, #edge.arguments do read_term(edge.arguments[j]) end
+      const target? = index_of[edge.target]
+      if target then
+        succs[i][#succs[i] + 1] = target
+        preds[target][#preds[target] + 1] = i
+      end
+    end)
+  end
+  local changed = true
+  while changed do
+    changed = false
+    for i = n, 1, -1 do
+      const out_set, in_set = live_out[i], live_in[i]
+      const edges = succs[i]
+      for j = 1, #edges do
+        for d in iteration.pairs(live_in[edges[j]]) do
+          if not out_set[d] then out_set[d] = true end
+          if def_block[d] ~= i and not in_set[d] then in_set[d], changed = true, true end
+        end
+      end
+    end
+  end
+  const out_order: {{tir.Def}} = {}
+  for i = 1, n do
+    const out_set, tuses = live_out[i], term_uses[i]
+    const list: {tir.Def} = {}
+    const seen: {tir.Def: boolean} = {}
+    for k = 1, #tuses do
+      const d = tuses[k]
+      if not seen[d] then seen[d] = true; list[#list + 1] = d end
+    end
+    local has_out = false
+    for _ in iteration.pairs(out_set) do has_out = true; break end
+    if has_out then
+      for k = 1, #def_order do
+        const d = def_order[k]
+        if out_set[d] and not seen[d] then seen[d] = true; list[#list + 1] = d end
+      end
+    end
+    out_order[i] = list
+  end
+  const dropped_homes: {tir.Home: boolean} = {}
+  const per_block_code: {{tir.Inst}} = {}
+  const per_block_clear_after: {integer} = {}
+  for i = 1, n do
+    const p = pending[i]
+    const code = p.code
+    const live: {tir.Def: boolean} = {}
+    const out_list = out_order[i]
+    for k = 1, #out_list do live[out_list[k]] = true end
+    const drop: {integer: boolean} = {}
+    const after: {integer: {tir.Home}} = {}
+    for k = #code, 1, -1 do
+      const inst = code[k]
+      local self_def: tir.Def?
+      case inst.op
+      when root_publish(slot, input) then
+        if ssa_roots[input] == slot then self_def = input end
+      end
+      if self_def then
+        if not live[self_def] then
+          drop[k] = true
+          dropped_homes[ssa_roots[self_def]] = true
+        end
+      else
+        const dead: {tir.Home} = {}
+        inst.op:each_input(function(d: tir.Def)
+          const slot? = ssa_roots[d]
+          if slot and not live[d] then
+            live[d] = true
+            dead[#dead + 1] = slot
+          end
+        end)
+        if #dead > 0 then after[k] = dead end
+      end
+    end
+    const entry_clears: {tir.Home} = {}
+    if not is_escape_sink(p.term) then
+      const p_preds = preds[i]
+      const in_set = live_in[i]
+      const seen_clear: {tir.Home: boolean} = {}
+      for j = 1, #p_preds do
+        const pr_list = out_order[p_preds[j]]
+        for k = 1, #pr_list do
+          const d = pr_list[k]
+          if not in_set[d] and def_block[d] ~= i then
+            const slot = ssa_roots[d]
+            if not seen_clear[slot] then
+              seen_clear[slot] = true
+              entry_clears[#entry_clears + 1] = slot
+            end
+          end
+        end
+      end
+    end
+    const merged: {tir.Inst} = {}
+    for k = 1, p.clear_after do
+      if not drop[k] then merged[#merged + 1] = code[k] end
+      const clears? = after[k]
+      if clears then
+        for j = 1, #clears do merged[#merged + 1] = tir.Inst({}, tir.Op.root_clear(clears[j]), code[k].span) end
+      end
+    end
+    const new_clear_after = #merged
+    for j = 1, #entry_clears do
+      merged[#merged + 1] = tir.Inst({}, tir.Op.root_clear(entry_clears[j]), p.block.span)
+    end
+    for k = p.clear_after + 1, #code do
+      if not drop[k] then merged[#merged + 1] = code[k] end
+      const clears? = after[k]
+      if clears then
+        for j = 1, #clears do merged[#merged + 1] = tir.Inst({}, tir.Op.root_clear(clears[j]), code[k].span) end
+      end
+    end
+    per_block_code[i] = merged
+    per_block_clear_after[i] = new_clear_after
+  end
+  local keep_n = 0
+  for i = 1, #homes do
+    if not dropped_homes[homes[i]] then
+      keep_n = keep_n + 1
+      homes[keep_n] = homes[i]
+    end
+  end
+  for i = #homes, keep_n + 1, -1 do homes[i] = nil end
+  if not has_inlines then
+    for i = 1, n do
+      const p = pending[i]
+      const code = per_block_code[i]
+      p.block:seal(tir.Body(p.parameters, code as const {tir.Inst}, p.term, p.scope,
+                            p.inline_frame, p.root_frame))
+    end
+    return
+  end
+  -- Phase 2: Clear InlineFrame-local homes on root_scope exits.
   const frame_of: {tir.Block: tir.InlineFrame} = {}
   const frames: {tir.InlineFrame} = {}
   const frame_seen: {tir.InlineFrame: boolean} = {}
@@ -1303,8 +1507,9 @@ local function seal_inlines(pending: const {Pending}, homes: const {tir.Home})
       if f then def_defined[param] = f end
       mark_def(param, f)
     end
-    for k = 1, #p.code do
-      const inst = p.code[k]
+    const code = per_block_code[i]
+    for k = 1, #code do
+      const inst = code[k]
       for j = 1, #inst.outputs do
         const out = inst.outputs[j]
         if f then def_defined[out] = f end
@@ -1331,7 +1536,7 @@ local function seal_inlines(pending: const {Pending}, homes: const {tir.Home})
     end
   end
   for i = 1, #pending do
-    const code = pending[i].code
+    const code = per_block_code[i]
     for k = 1, #code do
       case code[k].op
       when root_publish(slot, input) then
@@ -1388,25 +1593,20 @@ local function seal_inlines(pending: const {Pending}, homes: const {tir.Home})
   end
   for i = 1, #pending do
     const p = pending[i]
-    local skip = false
-    case p.term
-    when propagate() then skip = true
-    when unwind() then skip = true
-    when adopt_done() then skip = true
-    when unreachable() then skip = true
-    end
-    const cleared? = not skip and exits[p.block]
+    const code = per_block_code[i]
+    const cleared? = not is_escape_sink(p.term) and exits[p.block]
     if cleared then
+      const cut = per_block_clear_after[i]
       const merged: {tir.Inst} = {}
-      for k = 1, p.clear_after do merged[#merged + 1] = p.code[k] end
+      for k = 1, cut do merged[#merged + 1] = code[k] end
       for j = 1, #cleared do
         const list = frame_roots[cleared[j]]
         for k = 1, #list do merged[#merged + 1] = tir.Inst({}, tir.Op.root_clear(list[k]), p.block.span) end
       end
-      for k = p.clear_after + 1, #p.code do merged[#merged + 1] = p.code[k] end
+      for k = cut + 1, #code do merged[#merged + 1] = code[k] end
       p.block:seal(tir.Body(p.parameters, merged as const {tir.Inst}, p.term, p.scope, p.inline_frame, p.root_frame))
     else
-      p.block:seal(tir.Body(p.parameters, p.code as const {tir.Inst}, p.term, p.scope, p.inline_frame, p.root_frame))
+      p.block:seal(tir.Body(p.parameters, code as const {tir.Inst}, p.term, p.scope, p.inline_frame, p.root_frame))
     end
   end
 end
@@ -1429,14 +1629,16 @@ local function lower_function(fn: tir.Func, destination: target.TargetSpec, owne
   local method_scheme? = fn.symbol.scheme
   case fn.role when lambda(_, _, outer, member) then scheme, method_scheme = outer, member end
   local pending: {Pending}?
+  local has_inlines = false
   if state then
+    pending = {}
     for i = 1, #fn.blocks do
       const body = fn.blocks[i]:body()
-      if body.inline_frame or body.root_frame then pending = {}; break end
+      if body.inline_frame or body.root_frame then has_inlines = true; break end
     end
   end
   const graph = Graph({}, {}, destination, fn.symbol.module, state, owner, {}, {}, {}, {}, owners, scheme,
-                      method_scheme, {}, {}, {}, {}, pending, nil)
+                      method_scheme, {}, {}, {}, {}, pending, {}, nil)
   const blocks: {tir.Block} = {}
   for i = 1, #fn.blocks do graph:bound_edge(fn.blocks[i]:body()) end
   for i = 1, #fn.blocks do
@@ -1452,7 +1654,7 @@ local function lower_function(fn: tir.Func, destination: target.TargetSpec, owne
   end
   if pending then
     const sealed: {Pending} = pending
-    seal_inlines(sealed as const {Pending}, graph.homes as const {tir.Home})
+    seal_pending(sealed as const {Pending}, graph.homes, graph.ssa_roots, has_inlines)
   end
   for i = 1, #graph.added do blocks[#blocks + 1] = graph.added[i] end
   return tir.Func(fn.symbol, fn.role, sig, graph.blocks[fn.entry], blocks as const {tir.Block},

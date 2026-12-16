@@ -256,7 +256,7 @@ union Requirement
   record_shape(owner: Owner, fields: const {Field}, literal: boolean, scheme: Scheme?)
   union_shape(owner: Owner, variants: const {Variant}, closed_count: integer?, scheme: Scheme?)
   interface_shape(owner: Owner, fields: const {Field}, methods: const {Callable}, scheme: Scheme?)
-  alias(owner: string, name: string, target: Type)
+  alias(owner: string, name: string, target: Type, private: boolean?)
   raw(symbol: RawEntry)
 end
 

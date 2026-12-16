@@ -80,7 +80,10 @@ local function Image:import_plan(ir: tir.TirModule, first_slot: integer): (const
       if group then
         for j = 1, #group do
           const item = group[j]
-          if source_only(item) then hidden[#hidden + 1] = item
+          local private_alias = false
+          case item when alias(_, _, _, private) then private_alias = private == true end
+          if private_alias then
+          elseif source_only(item) then hidden[#hidden + 1] = item
           else
             const _, member, kind, flags = requirement(item)
             self:bind_at(item, payload)

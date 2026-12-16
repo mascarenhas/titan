@@ -131,10 +131,12 @@ local function Image:strict(fn: Function, state: integer, module: integer, from:
 end
 
 local function Image:dynamic(fn: Function, state: integer, module: integer, ty: types.Type,
-                             value: integer, span: source.Span?, scope: integer?): integer
+                             value: integer, span: source.Span?, scope: integer?, scratch: integer?): integer
   const kind = lua_result_kind(ty)
   if kind ~= 0 then
-    const out = self:copy(state, value)
+    local out = scratch or 0
+    if scratch then self:external("titan_value_copy", void, {ptr, ptr, ptr}, {state, out, value})
+    else out = self:copy(state, value) end
     self:external("titan_dynamic_scalar", i32, {ptr, i32, ptr}, {value, self:int(kind), out})
     value = out
   end
@@ -152,6 +154,7 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
     end
     case cmodel.normalized(ct)
     when pointer() then return self:external("titan_checked_pointer",ptr,{ptr,ptr},{state,value})
+    when function_type() then return self:external("titan_checked_pointer",ptr,{ptr,ptr},{state,value})
     when array(_, count) then
       if not count then return self:external("titan_checked_pointer",ptr,{ptr,ptr},{state,value}) end
     end
@@ -233,6 +236,7 @@ end
 local function Flow:fresh_text(text: integer): integer
   self.image:box(self.state, self:slot(0), types.Type.string(), text)
   self.image:helper(abi.Helper.gc_poll(), {self.state})
+  self.image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
   return text
 end
 
@@ -267,6 +271,7 @@ local function Flow:managed(inst: tir.Inst): integer
   when alloc_map() then
     const table = image:helper(abi.Helper.map_new(), {state, self.base})
     image:helper(abi.Helper.gc_poll(), {state})
+    image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
     return table
   when map_init(owner, key, input) then return self:map_store(owner, key, input, true)
   when map_set(owner, key, input) then return self:map_store(owner, key, input, false)
@@ -274,6 +279,7 @@ local function Flow:managed(inst: tir.Inst): integer
     image:box(state, self:slot(0), key.ty, values[key])
     image:helper(abi.Helper.map_lookup(), {state, values[owner], self.base})
     const snapshot = image:copy(state, self:slot(0))
+    image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
     return image:checked(self.fn, state, module, inst.outputs[1].ty, snapshot, inst.span, self.body_scope)
   when convert(input, plan) then
     case plan
@@ -299,7 +305,12 @@ local function Flow:managed(inst: tir.Inst): integer
   when case_part(subject, variant, part) then
     const layout = image:variant_layout(variant.constructor.owner, variant)
     const ty = variant.constructor.erased.inputs[part.logical_index + 1]
-    return image:read_field(state, values[subject], layout.fields[part.logical_index + 1], ty)
+    const storage = layout.fields[part.logical_index + 1]
+    case storage
+    when native(offset) then
+      if nonboxable(ty) then return image:payload(values[subject], offset) end
+    end
+    return image:read_field(state, values[subject], storage, ty)
   when field_read(owner, field) then
     const storage = image:field_storage(owner.ty, field)
     return image:read_field(state, values[owner], storage, inst.outputs[1].ty)

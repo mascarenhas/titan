@@ -32,6 +32,10 @@ TITAN_RUNTIME_FUNC lua_Integer titan_open_results(lua_State *L, ptrdiff_t base, 
 TITAN_RUNTIME_FUNC void titan_stack_argument(lua_State *L, int index, int expected, int strict, TValue *out);
 TITAN_RUNTIME_FUNC void titan_cell_new(lua_State *L, ptrdiff_t root, const TValue *initial);
 TITAN_RUNTIME_FUNC Udata *titan_checked_cell(lua_State *L, const TValue *value);
+TITAN_RUNTIME_FUNC void *titan_raw_cell_new(lua_State *L, ptrdiff_t root, const void *initial, size_t size);
+TITAN_RUNTIME_FUNC void *titan_raw_cell_push(lua_State *L, size_t size);
+TITAN_RUNTIME_FUNC void *titan_checked_raw_cell(lua_State *L, const TValue *value, size_t size);
+TITAN_RUNTIME_FUNC void *titan_raw_cell_data(const TValue *value);
 TITAN_RUNTIME_FUNC void titan_capture_pointer(TValue *out, void *pointer);
 TITAN_RUNTIME_FUNC void *titan_read_pointer(lua_State *L, const TValue *value);
 TITAN_RUNTIME_FUNC void *titan_checked_pointer(lua_State *L, const TValue *value);
@@ -44,6 +48,7 @@ TITAN_RUNTIME_FUNC double titan_capture_long_double(lua_State *L, const void *in
 TITAN_RUNTIME_FUNC void titan_capture_unsigned(lua_State *L, lua_Unsigned value);
 TITAN_RUNTIME_FUNC void titan_lambda_new(lua_State *L, Udata *module, lua_CFunction lua,
     const TitanStringConst *key, void *native, lua_CFunction strict, int count, const TValue *captures, ptrdiff_t root);
+TITAN_RUNTIME_FUNC void titan_lambda_check(lua_State *L, CClosure *fn, void *native, int count);
 TITAN_RUNTIME_FUNC void titan_lambda_project(lua_State *L, CClosure *fn, void *native,
     int count, const unsigned char *cells);
 TITAN_RUNTIME_FUNC int titan_lambda_arguments(lua_State *L, int first, int count);

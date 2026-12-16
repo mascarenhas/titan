@@ -101,6 +101,8 @@ local record Builder
   root_frame: tir.InlineFrame?
   const homes: {tir.Home}
   const locations: {checker.Binding: tir.Home}
+  const lexical_roots: {checker.Binding: tir.Home}
+  const borrowed_cases: {checker.Binding: tir.Def}
   const regions: {tir.Region}
   scope: Boundary?
   caught: Caught?
@@ -227,8 +229,8 @@ local function function_body(fn: checker.Function, role: tir.Role, unit: Unit, c
   case role when lambda(_, _, owner, member) then owner_scheme, function_scheme = owner, member end
   const builder: Builder = {
     cancel = cancel, blocks = {entry}, unit = unit, role = role, results = results,
-    homes = {}, locations = {}, regions = {}, current = entry, stopped = false, prune = false, assigned = {},
-    owner_scheme = owner_scheme, function_scheme = function_scheme,
+    homes = {}, locations = {}, lexical_roots = {}, borrowed_cases = {}, regions = {}, current = entry, stopped = false,
+    prune = false, assigned = {}, owner_scheme = owner_scheme, function_scheme = function_scheme,
   }
   builder.vararg = fn.symbol.declared.vararg
   if fn.symbol.declared.flex then builder.flex = builder:backing(fn.symbol.declared.flex, 200, fn.span) end
@@ -245,14 +247,14 @@ local function function_body(fn: checker.Function, role: tir.Role, unit: Unit, c
     builder:storage(fn.receiver)
     const receiver = tir.Def(fn.receiver.ty, nil, fn.receiver.span)
     entry.parameters[1] = receiver
-    builder:declare(fn.receiver, receiver)
+    builder:declare(fn.receiver, receiver, true)
     offset = 1
   end
   for i = 1, #fn.parameters do
     const binding = fn.parameters[i]
     const def = tir.Def(binding.ty, nil, binding.span)
     entry.parameters[offset + i] = def
-    builder:declare(binding, def)
+    builder:declare(binding, def, true)
   end
   builder:statements(fn.body)
   if builder.stopped then return nil end

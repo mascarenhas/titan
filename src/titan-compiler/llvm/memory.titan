@@ -18,9 +18,23 @@ local function Image:c_layout(ty: cmodel.CType): cmodel.CRecordLayout?
   return nil
 end
 
+local function hex_bytes(raw: string): string
+  const out = strings.writer()
+  defer out:close()
+  const hex = "0123456789abcdef"
+  for i = 1, #raw do
+    const b = strings.byte(raw, i)
+    const hi, lo = (b >> 4) + 1, (b & 15) + 1
+    out:write(strings.sub(hex, hi, hi))
+    out:write(strings.sub(hex, lo, lo))
+  end
+  return out:drain()
+end
+
 local function Image:ffi_scope(origin: cmodel.Origin): string
   if strings.sub(origin.root, 1, 7) == "module:" then return strings.sub(origin.root, 8) .. ".ffi" end
-  return self.name .. ".ffi"
+  const payload = "titan-ffi-scope/1\0" .. strings.pack("<s4s4s4", origin.root, origin.relative_path, origin.scope)
+  return "c-header-" .. hex_bytes(sha256.digest(payload))
 end
 
 local function Image:owned_name(plan: Owned): string
@@ -37,22 +51,22 @@ local function Image:owned_name(plan: Owned): string
 end
 
 local function primitive_array(item: cmodel.CType): string?
-  const base, immutable, volatile = cmodel.normalized(item)
-  if immutable or volatile then return nil end
-  case base
+  -- Only bare unqualified C primitives share builtin owned metatables.
+  -- Typedefs (including stdint aliases like int64_t) retain nominal identity.
+  case item
   when c_bool() then return "bool"
   when plain_char() then return "char"
   when integer(rank) then if rank > 5 then return nil end
   when floating(kind) then case kind when long_double() then return nil end
   else return nil end
-  return strings.sub(types.Type.foreign(base):display(), 9)
+  return strings.sub(types.Type.foreign(item):display(), 9)
 end
 
 -- prefix = -1 marks an object without a count UV. An Array has a zero
 -- minimum and prefix; a flexible object has its Clang sizeof/offsetof facts.
 local function Image:owned_spec(storage: cmodel.CType): Owned
   const ty = types.Type.owned(storage)
-  const key = abi.storage_key(ty)
+  const key = abi.reflection_key(ty)
   const previous? = self.owned_types[key]
   if previous then return previous end
   if self.module_slots then raise Failure("LLVMLayout", "owned metatable added after freezing module layout") end
@@ -141,9 +155,11 @@ local function Flow:allocate_c(payload: cmodel.CType, count: tir.Def?, storage: 
       const mt = image:object_at(self.values[self.owner], plan.slot)
       const length = count and self:integer_operand(count, true) or image:integer(1)
       const line, column = span:line_column()
-      return image:helper(abi.Helper.owned_new(), {self.state, mt, length, image:integer(plan.minimum),
+      const obj = image:helper(abi.Helper.owned_new(), {self.state, mt, length, image:integer(plan.minimum),
           image:integer(plan.prefix), image:integer(plan.stride), self.base,
           image:c_string(span.file.display_path), image:int(line), image:int(column)})
+      image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+      return obj
     else raise located(span, "missing owned object type") end
   when automatic_array(n) then extent = n
   when automatic_view(n) then extent = n

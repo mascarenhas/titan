@@ -2,6 +2,7 @@
  * selection, conversions and the order of effects are chosen by the emitter. */
 #include "abi3_values.h"
 #include "lapi.h"
+#include "ldo.h"
 #include "lfunc.h"
 #include "lauxlib.h"
 #include "lvm.h"
@@ -12,6 +13,8 @@
 /* Mutable cells carry their current value in a traced slot. They are shared
  * by live siblings but never cross a transfer boundary as an object. */
 static const char cell_cookie;
+static const char raw_cell_cookie;
+#define TITAN_RAW_CELL_OFFSET 16u
 
 static Udata *cell_at(lua_State *L, ptrdiff_t root, const TValue *initial) {
     Udata *cell = luaS_newudata(L, sizeof(void *), 1);
@@ -31,6 +34,43 @@ Udata *titan_checked_cell(lua_State *L, const TValue *value) {
     if (!cell || cell->nuvalue != 1 || cell->len != sizeof(void *) ||
         *(const void **)getudatamem(cell) != &cell_cookie) luaL_error(L, "invalid Titan capture cell");
     return cell;
+}
+
+void *titan_raw_cell_new(lua_State *L, ptrdiff_t root, const void *initial, size_t size) {
+    if (size > MAX_SIZE - TITAN_RAW_CELL_OFFSET) luaL_error(L, "capture cell exceeds size limit");
+    Udata *cell = luaS_newudata(L, TITAN_RAW_CELL_OFFSET + size, 0);
+    setuvalue(L, s2v(restorestack(L, root)), cell);
+    *(const void **)getudatamem(cell) = &raw_cell_cookie;
+    void *payload = (char *)getudatamem(cell) + TITAN_RAW_CELL_OFFSET;
+    if (initial) memcpy(payload, initial, size);
+    else memset(payload, 0, size);
+    luaC_checkGC(L);
+    return payload;
+}
+
+void *titan_raw_cell_push(lua_State *L, size_t size) {
+    if (size > MAX_SIZE - TITAN_RAW_CELL_OFFSET) luaL_error(L, "capture cell exceeds size limit");
+    luaL_checkstack(L, 1, "restoring raw capture cell");
+    Udata *cell = luaS_newudata(L, TITAN_RAW_CELL_OFFSET + size, 0);
+    *(const void **)getudatamem(cell) = &raw_cell_cookie;
+    void *payload = (char *)getudatamem(cell) + TITAN_RAW_CELL_OFFSET;
+    memset(payload, 0, size);
+    setuvalue(L, s2v(L->top.p), cell);
+    L->top.p++;
+    luaC_checkGC(L);
+    return payload;
+}
+
+void *titan_checked_raw_cell(lua_State *L, const TValue *value, size_t size) {
+    Udata *cell = ttisfulluserdata(value) ? uvalue(value) : NULL;
+    if (!cell || cell->nuvalue != 0 || cell->len != TITAN_RAW_CELL_OFFSET + size ||
+        *(const void **)getudatamem(cell) != &raw_cell_cookie)
+        luaL_error(L, "invalid Titan raw capture cell");
+    return (char *)getudatamem(cell) + TITAN_RAW_CELL_OFFSET;
+}
+
+void *titan_raw_cell_data(const TValue *value) {
+    return (char *)getudatamem(uvalue(value)) + TITAN_RAW_CELL_OFFSET;
 }
 
 void titan_capture_pointer(TValue *out, void *pointer) { setpvalue(out, pointer); }
@@ -100,11 +140,15 @@ void titan_lambda_new(lua_State *L, Udata *module, lua_CFunction lua, const Tita
     luaC_checkGC(L);
 }
 
-void titan_lambda_project(lua_State *L, CClosure *fn, void *native, int count, const unsigned char *cells) {
+void titan_lambda_check(lua_State *L, CClosure *fn, void *native, int count) {
     const TitanTransferEntry *entry = titan_transfer_entry(L, fn);
     if (!entry->coercive || entry->native != native || entry->capture_count != (unsigned)count)
         luaL_error(L, "wrong Titan closure projection");
     luaL_checkstack(L, count, "projecting captures");
+}
+
+void titan_lambda_project(lua_State *L, CClosure *fn, void *native, int count, const unsigned char *cells) {
+    titan_lambda_check(L, fn, native, count);
     for (int i = 0; i < count; ++i) {
         const TValue *slot = &fn->upvalue[4 + i];
         if (cells[i]) slot = &titan_checked_cell(L, slot)->uv[0].uv;
@@ -272,7 +316,8 @@ double titan_c_from_long_double(lua_State *L, const void *input, const char *fil
 
 ptrdiff_t titan_values_open(lua_State *L, int count) {
     if (count < 0 || count > INT_MAX - 4) luaL_error(L, "too many protected values");
-    luaL_checkstack(L, count + 4, "reserving Titan roots");
+    luaD_checkstack(L, count + 4);
+    if (L->ci->top.p < L->top.p + count + 4) L->ci->top.p = L->top.p + count + 4;
     ptrdiff_t base = savestack(L, L->top.p);
     for (int i = 0; i < count; i++) setnilvalue(s2v(L->top.p + i));
     L->top.p += count;

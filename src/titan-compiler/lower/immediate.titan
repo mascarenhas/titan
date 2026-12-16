@@ -79,6 +79,7 @@ local function Builder:inline_call(closure: checker.Closure, args: const {tir.De
     if #sig.results == 0 then self:return_values({}, span)
     else self:return_values({self:nil_value(closure.span)}, span) end
   end
+  self.anchors = context.mark
   self.immediate, self.results, self.loop, self.caught = outer, previous, loop, caught
   self.vararg, self.flex = dots, destination
   self.root_frame = outer_root

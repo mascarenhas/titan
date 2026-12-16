@@ -27,9 +27,13 @@ const exports = ['titan_browser_trace_identity', 'titan_browser_initialize', 'ti
 const checks = resolve('spec/compiler/titan/compiler_tests/checker_ffi');
 const cases = [
   ['ffi_fixture', resolve('spec/backend'), '', readFileSync('spec/backend/foreign_fixture.titan')],
-  ['byte_reader', checks, '', `function accept(bytes: owned unsigned char[]): integer
-    return bytes[1] as integer
-  end`],
+  ['byte_reader', resolve('spec/backend'), '', `foreign import "ffi_values.h"
+    function accept(bytes: owned unsigned char[]): integer
+      return bytes[1] as integer
+    end
+    function accept_alias(bytes: owned Byte[]): integer
+      return bytes[1] as integer
+    end`],
   ['dep', checks, '', `foreign import "./counter.h"
     local foreign function increment(): int return ffi.next_val() end
     local record LocalBox item: integer end

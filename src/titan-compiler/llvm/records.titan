@@ -144,7 +144,9 @@ end
 local function Image:optional_field(state: integer, object: integer, offset: integer, alignment: integer,
                                    base: types.Type, input: integer?): integer
   const ty = self:carrier(abi.parameter(base))
-  if ty ~= i32 and ty ~= i64 and ty ~= f64 then raise Failure("LLVMStorage", "unsupported native option field") end
+  if ty ~= i32 and ty ~= i64 and ty ~= f64 and ty ~= ptr then
+    raise Failure("LLVMStorage", "unsupported native option field")
+  end
   const flag_address = self:payload(object, offset)
   const integer = self.spec.runtime_layout:scalar("int")
   const value_address = self:offset(flag_address, (integer.bits // 8 + alignment - 1) & -alignment)
@@ -239,6 +241,17 @@ local function Image:read_access(state: integer, object: integer, out: integer, 
   self:ret()
 end
 
+local function unassignable_pointer(ty: types.Type): boolean
+  case ty:required()
+  when foreign(ct) then
+    case cmodel.normalized(ct)
+    when pointer() then return true
+    when function_type() then return true
+    end
+  end
+  return false
+end
+
 local function Image:accessor(name: string, field: types.Field, storage: types.Storage): integer
   const fn = self:declare(name, internal, void, {ptr, ptr, ptr, ptr, i32})
   self:start(fn)
@@ -253,6 +266,9 @@ local function Image:accessor(name: string, field: types.Field, storage: types.S
     self:command(25, "")
   elseif nonboxable(field.ty) then
     self:helper(abi.Helper.value_error(), {state, self:c_string("cannot assign an embedded C object from Lua")})
+    self:command(25, "")
+  elseif unassignable_pointer(field.ty) then
+    self:helper(abi.Helper.value_error(), {state, self:c_string("cannot assign a raw C pointer field from Lua")})
     self:command(25, "")
   else
     const item = self:dynamic(fn, state, module, field.ty, out)

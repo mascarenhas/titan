@@ -162,30 +162,112 @@ local function Image:bound_entry(original: Entry, payload: integer): Entry
   return entry
 end
 
+local function Image:raw_transfer(fn: Function, state: integer, ty: types.Type, address: integer,
+                                  value: integer, writing: boolean)
+  const walk = Projection(self, fn, state, writing)
+  const opt? = self:native_option(ty)
+  if opt then
+    const present, done = self:block(fn), self:block(fn)
+    const int_layout = self.spec.runtime_layout:scalar("int")
+    local exists: integer
+    if writing then
+      exists = self:binary(ne, self:external("titan_value_kind", i32, {ptr}, {value}), self:int(1))
+      self:store(address, self:cast(zext, exists, i32), int_layout.alignment)
+    else
+      self:external("titan_value_nil", void, {ptr}, {value})
+      exists = self:binary(ne, self:load(address, i32, int_layout.alignment), self:int(0))
+    end
+    self:branch(exists, present, done)
+    self:position(present)
+    walk:walk(c_type_of(ty:required()), self:offset(address, opt.offset), value)
+    self:jump(done)
+    self:position(done)
+    return
+  end
+  walk:walk(c_type_of(ty), address, value)
+end
+
+local function Image:custom_transfer(captures: (const {tir.Capture})?): boolean
+  if not captures then return false end
+  for i = 1, #captures do
+    const ty = captures[i].ty
+    if self:raw_capture_extent(ty) or is_managed_udata_pointer(ty:required()) then return true end
+  end
+  return false
+end
+
 local function Image:transfer_row(entry: Entry, resolver: Function, symbols: {Symbol}): integer
   const stem = entry.native.name
   const native, strict, lua = self:address(entry.native), self:address(entry.strict), self:address(entry.lua)
   const project = self:declare(stem .. "_project", internal, void, {ptr, ptr}, uwtable)
   const restore = self:declare(stem .. "_restore", internal, void, {ptr, ptr, i32}, uwtable)
+  const custom = self:custom_transfer(entry.captures)
   local count, cells = flag(entry.bound or false), self:none()
   if entry.captures and #entry.captures > 0 then
     count = #entry.captures
     const mask = strings.writer()
     defer mask:close()
-    for i = 1, count do mask:write(strings.char(flag(entry.captures[i].boxed))) end
+    for i = 1, count do
+      const cap = entry.captures[i]
+      mask:write(strings.char(flag(cap.boxed and not self:raw_capture_extent(cap.ty))))
+    end
     cells = self:global(self:bytes(mask:drain()), stem .. "_cells", 1)
   end
   self:start(project)
   const state, fn = self:parameter(project, 0), self:parameter(project, 1)
   local slot = 0
+  local project_done = false
   if entry.bound then
     slot = self:method_slot(entry.symbol.owner)
     self:helper(abi.Helper.project_bound(), {state, fn, lua, entry.key, native, strict, self:int(slot), self:address(resolver)})
+  elseif count > 0 and custom then
+    self:helper(abi.Helper.lambda_check(), {state, fn, native, self:int(count)})
+    const out = self:snapshot()
+    for i = 1, count do
+      const cap = entry.captures[i]
+      const ty = cap.ty
+      const up = self:offset(fn, self:upvalue(3 + i))
+      if is_managed_udata_pointer(ty) then
+        self:helper(abi.Helper.value_error(), {state, self:c_string("cannot transfer a captured Lua-managed C pointer")})
+        self:command(25, "")
+        project_done = true
+        break
+      elseif is_managed_udata_pointer(ty:required()) then
+        local item = up
+        if cap.boxed then
+          const cell = self:external("titan_checked_cell", ptr, {ptr, ptr}, {state, up})
+          item = self:offset(cell, self:uv(0))
+        end
+        const bad, empty = self:block(project), self:block(project)
+        self:branch(self:binary(ne, self:external("titan_value_kind", i32, {ptr}, {item}), self:int(1)), bad, empty)
+        self:position(bad)
+        self:helper(abi.Helper.value_error(), {state, self:c_string("cannot transfer a captured Lua-managed C pointer")})
+        self:command(25, "")
+        self:position(empty)
+        self:external("titan_value_push", void, {ptr, ptr}, {state, item})
+      else
+        const raw? = self:raw_capture_extent(ty)
+        if raw then
+          const payload = self:external("titan_checked_raw_cell", ptr, {ptr, ptr, self.size_type},
+                                        {state, up, self:size(raw.size)})
+          self:raw_transfer(project, state, ty, payload, out, false)
+          self:external("titan_value_push", void, {ptr, ptr}, {state, out})
+        else
+          local item = up
+          if cap.boxed then
+            const cell = self:external("titan_checked_cell", ptr, {ptr, ptr}, {state, up})
+            item = self:offset(cell, self:uv(0))
+          end
+          self:external("titan_value_push", void, {ptr, ptr}, {state, item})
+        end
+      end
+    end
   elseif count > 0 then self:helper(abi.Helper.lambda_project(), {state, fn, native, self:int(count), cells})
   else self:helper(abi.Helper.project_empty(), {state, fn, lua}) end
-  self:ret()
+  if not project_done then self:ret() end
   self:start(restore)
   const dest, module = self:parameter(restore, 0), self:parameter(restore, 1)
+  local restore_done = false
   if entry.bound then
     self:helper(abi.Helper.restore_bound(), {dest, module, self:parameter(restore, 2), lua, entry.key,
                                            native, strict, self:int(slot), self:address(resolver)})
@@ -194,18 +276,43 @@ local function Image:transfer_row(entry: Entry, resolver: Function, symbols: {Sy
     const first = self:helper(abi.Helper.lambda_arguments(), {dest, self:parameter(restore, 2), self:int(count)})
     const base = self:binary(add, self:external("lua_gettop", i32, {ptr}, {dest}), self:int(1))
     const numeric = Numeric(self, restore, dest, nil, false)
-    const slot = self:snapshot()
+    const item = self:snapshot()
     for i = 1, count do
       const ty = entry.captures[i].ty
       const index = self:binary(add, first, self:int(i - 1))
-      self:external("titan_lua_argument", void, {ptr, i32, i32, ptr}, {dest, index, self:int(lua_result_kind(ty)), slot})
-      const value = numeric:capture_value(module, slot, ty, entry.span)
-      if value ~= slot then self:box_capture(dest, slot, ty, value) end
-      self:external("titan_value_push", void, {ptr, ptr}, {dest, slot})
+      if is_managed_udata_pointer(ty) then
+        self:helper(abi.Helper.value_error(), {dest, self:c_string("cannot transfer a captured Lua-managed C pointer")})
+        self:command(25, "")
+        restore_done = true
+        break
+      elseif is_managed_udata_pointer(ty:required()) then
+        self:external("titan_lua_argument", void, {ptr, i32, i32, ptr}, {dest, index, self:int(0), item})
+        const bad, empty = self:block(restore), self:block(restore)
+        self:branch(self:binary(ne, self:external("titan_value_kind", i32, {ptr}, {item}), self:int(1)), bad, empty)
+        self:position(bad)
+        self:helper(abi.Helper.value_error(), {dest, self:c_string("cannot transfer a captured Lua-managed C pointer")})
+        self:command(25, "")
+        self:position(empty)
+        self:external("titan_value_push", void, {ptr, ptr}, {dest, item})
+      else
+        const raw? = self:raw_capture_extent(ty)
+        if raw then
+          self:external("titan_lua_argument", void, {ptr, i32, i32, ptr}, {dest, index, self:int(0), item})
+          const payload = self:helper(abi.Helper.raw_cell_push(), {dest, self:size(raw.size)})
+          self:raw_transfer(restore, dest, ty, payload, item, true)
+        else
+          self:external("titan_lua_argument", void, {ptr, i32, i32, ptr}, {dest, index, self:int(lua_result_kind(ty)), item})
+          const value = numeric:capture_value(module, item, ty, entry.span)
+          if value ~= item then self:box_capture(dest, item, ty, value) end
+          self:external("titan_value_push", void, {ptr, ptr}, {dest, item})
+        end
+      end
     end
-    self:helper(abi.Helper.lambda_restore(), {dest, module, base, lua, entry.key, native, strict, self:int(count), cells})
+    if not restore_done then
+      self:helper(abi.Helper.lambda_restore(), {dest, module, base, lua, entry.key, native, strict, self:int(count), cells})
+    end
   else self:helper(abi.Helper.restore_empty(), {dest, module, lua, entry.key, native, strict}) end
-  self:ret()
+  if not restore_done then self:ret() end
   return self:structure({native, strict, self:int(count), self:address(project),
                          self:address(restore), lua, entry.key})
 end

@@ -68,6 +68,7 @@ local record State
   const private_owners: {string: types.Export}
   const source_calls: {types.Callable: boolean}
   const source_variables: {types.Export: boolean}
+  const source_aliases: {types.Export: boolean}
   const imported_shapes: {types.Export}
   const source_orders: {string: integer}
   const catalog: Catalog?
@@ -125,7 +126,7 @@ local function State:projection(module: string, item: types.Export, literal: boo
   when union_type(owner, variants, _, scheme) then return types.Requirement.union_shape(owner, variants, nil, scheme)
   when interface_type(owner, fields, methods, scheme) then
     return types.Requirement.interface_shape(owner, fields, methods, scheme)
-  when alias(name, ty) then return types.Requirement.alias(module, name, ty)
+  when alias(name, ty) then return types.Requirement.alias(module, name, ty, self.source_aliases[item] == true)
   when raw(entry) then return types.Requirement.raw(entry)
   end
 end
@@ -223,6 +224,15 @@ local function Frame:lookup(name: string): Symbol?
   return nil
 end
 
+local function retains_gc(ty: types.Type): boolean
+  case ty
+  when nil_type() then return false
+  when boolean() then return false
+  when integer() then return false
+  when float() then return false
+  else return true end
+end
+
 local function Frame:declare(name: syntax.Identifier, ty: types.Type, is_const: boolean,
                             parameter: boolean, pending: boolean, control: boolean?, borrow: Binding?): Binding
   if not self.raw and (name.text == "L" or name.text == "M") then
@@ -236,7 +246,7 @@ local function Frame:declare(name: syntax.Identifier, ty: types.Type, is_const: 
     if self.raw then self.state:problem(name.span, "RawLocal", "a foreign function local must have a C type") end
   end
   if control == true then storage = StorageClass.loop_control() end
-  if borrow then self.current.retains_owner = true end
+  if borrow or (not parameter and not self.raw and retains_gc(ty)) then self.current.retains_owner = true end
   const binding = Binding(name.text, ty, is_const, storage, name.span, borrow)
   if self.raw then self.raw.locals[binding] = true end
   const symbol = Symbol(name.text, SymbolKind.binding(binding, parameter, self.lambda), name.span, nil, #self.current.ordered + 1)

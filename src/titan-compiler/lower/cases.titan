@@ -33,15 +33,44 @@ local function Builder:select_variant(expr: checker.Expression, arms: const {che
     self.current = start
     -- Project exactly the named/positional subset, before any arm-local
     -- protection: a catch in that arm can observe its binders.
+    const arm_anchors? = self.anchors
+    local anchored_subject = false
     for j = 1, #arm.bindings do
       const pair = arm.bindings[j]
       const binding = pair.binding
+      local embedded_c = false
+      case binding.ty
+      when foreign(ct) then
+        case cmodel.normalized(ct)
+        when tag(_, _, _, _, carrier) then embedded_c = carrier == nil and not abi.traced(binding.ty)
+        when array(_, count) then embedded_c = count ~= nil
+        end
+      end
+      if embedded_c and not anchored_subject then
+        const hold = self:home(subject.ty, tir.HomeKind.root_slot(), arm.span)
+        self:store(hold, subject, arm.span)
+        self.anchors = Anchor(hold, self.anchors)
+        anchored_subject = true
+      end
       const op = tir.Op.case_part(subject, arm.variant, pair.part)
-      self:storage(binding)
-      self:declare(binding, self:define(op, binding.ty, binding.span))
+      local borrow_in_place = false
+      if embedded_c and not self.locations[binding] then
+        case self.unit.checked:storage(binding)
+        when captured_cell() then
+        else borrow_in_place = true end
+      end
+      if not borrow_in_place then self:storage(binding) end
+      const extracted = self:define(op, binding.ty, binding.span)
+      if embedded_c then self:companion(extracted, subject) end
+      if borrow_in_place then
+        self.borrowed_cases[binding] = extracted
+        self.current.definitions[binding] = extracted
+      else self:declare(binding, extracted) end
     end
     self:statements(arm.body)
     if self.stopped then return end
+    self:release(arm_anchors, arm.span)
+    self.anchors = arm_anchors
     if not self.current.exit then exits[#exits + 1] = self.current end
   end
   const unmatched = self:block(otherwise and otherwise.span or span, Incoming.path(parent))

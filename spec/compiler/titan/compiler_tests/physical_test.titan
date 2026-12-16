@@ -275,26 +275,91 @@ end
 ]]
   const ir = ok(physical.lower(semantic(source_text), active)).ir
   const cleared: {string: integer} = {}
-  local outer_inner_clears = 0
+  local outer_stays_live, reuse_outer_live, discarded_leaks = false, false, false
   for i = 1, #ir.functions do
     const fn = ir.functions[i]
     local count = 0
+    const published_homes: {tir.Home: boolean} = {}
+    const cleared_homes: {tir.Home: boolean} = {}
+    const inner_cleared: {tir.Home: boolean} = {}
+    const outer_published: {tir.Home: boolean} = {}
+    const reuse_t_published: {tir.Home: boolean} = {}
     for j = 1, #fn.blocks do
       const body = fn.blocks[j]:body()
+      const scope? = body.root_frame or body.inline_frame
       for k = 1, #body.instructions do
         case body.instructions[k].op
-        when root_clear() then
-          count = count + 1
-          if fn.symbol.name == "reuse_nested" and (body.root_frame or body.inline_frame) then
-            outer_inner_clears = outer_inner_clears + 1
+        when root_publish(home) then
+          published_homes[home] = true
+          if fn.symbol.name == "outer_stays" and scope == nil then outer_published[home] = true end
+          if fn.symbol.name == "reuse_nested" and scope ~= nil and scope.parent == nil then
+            reuse_t_published[home] = true
           end
+        when root_clear(home) then
+          count = count + 1
+          cleared_homes[home] = true
+          if fn.symbol.name == "reuse_nested" and scope ~= nil and scope.parent ~= nil then
+            inner_cleared[home] = true
+          end
+        end
+      end
+    end
+    if fn.symbol.name == "outer_stays" then
+      for j = 1, #fn.homes do
+        if outer_published[fn.homes[j]] and not cleared_homes[fn.homes[j]] then outer_stays_live = true end
+      end
+    elseif fn.symbol.name == "discarded" then
+      for j = 1, #fn.homes do
+        if published_homes[fn.homes[j]] and not cleared_homes[fn.homes[j]] then discarded_leaks = true end
+      end
+    elseif fn.symbol.name == "reuse_nested" then
+      for j = 1, #fn.homes do
+        if reuse_t_published[fn.homes[j]] and cleared_homes[fn.homes[j]] and not inner_cleared[fn.homes[j]] then
+          reuse_outer_live = true
         end
       end
     end
     cleared[fn.symbol.name] = count
   end
   test.assert(cleared["unused_arg"] >= 1)
-  test.assert(cleared["outer_stays"] == 0)
-  test.assert(cleared["discarded"] >= 1)
-  test.assert(cleared["reuse_nested"] >= 1 and outer_inner_clears == 0)
+  test.assert(outer_stays_live)
+  test.assert(not discarded_leaks)
+  test.assert(cleared["reuse_nested"] >= 1 and reuse_outer_live)
+end
+
+function test_replaced_local_and_dead_temporary_root_clearing(_: test.Context)
+  const source_text = [[
+record Item
+  const n: integer
+end
+local function make(n: integer): Item return Item(n) end
+function replaced(probe: function (): integer): integer
+  local keep: Item?
+  do keep = make(1) end
+  do keep = make(2) end
+  return probe()
+end
+]]
+  const ir = ok(physical.lower(semantic(source_text), active)).ir
+  local publishes, clears = 0, 0
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    if fn.symbol.name == "replaced" then
+      const counts: {tir.Home: integer} = {}
+      for j = 1, #fn.blocks do
+        const code = fn.blocks[j]:body().instructions
+        for k = 1, #code do
+          case code[k].op
+          when root_publish(home) then counts[home] = (counts[home] or 0) + 1
+          when root_clear() then clears = clears + 1
+          end
+        end
+      end
+      for j = 1, #fn.homes do
+        if (counts[fn.homes[j]] or 0) >= 2 then publishes = publishes + 1 end
+      end
+    end
+  end
+  -- `keep` owns one lexical root_slot overwritten twice; dead SSA temps are cleared.
+  test.assert(publishes == 1 and clears >= 2)
 end

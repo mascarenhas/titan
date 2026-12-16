@@ -630,6 +630,7 @@ local function inspect_owned_candidate(candidate: value, expected_err: string,
   local raw: foreign TValue = candidate
   const mt = ffi.titan_owned_udata_metatable(raw)
   if mt == nil then raise expected_err end
+  if ffi.titan_owned_mt_elem_size(mt) <= 0 then raise unsupported_err end
   local elem_desc: reflect.Type? = nil
   case reflect.inspect(candidate)
   when is_owned_foreign_array{arr_t = type} then elem_desc = arr_t.elem_descriptor

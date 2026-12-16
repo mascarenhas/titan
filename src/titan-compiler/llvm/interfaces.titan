@@ -173,6 +173,24 @@ local function Image:pair(source_type: types.Type, target: types.Type): Pair
   raise Failure("LLVMInterface", "missing checked witness: " .. source_type:display() .. " to " .. target:display())
 end
 
+local function Image:erased_pair(source_type: types.Type, target: types.Type): Pair?
+  const target_owner = owner_of(target)
+  const source_owner = owner_of(source_type)
+  for i = 1, #self.pairs do
+    const pair = self.pairs[i]
+    const witness = pair.witness
+    if witness.concrete:same(source_type) and owner_of(witness.interface_type):same(target_owner) then return pair end
+  end
+  for i = 1, #self.pairs do
+    const pair = self.pairs[i]
+    const witness = pair.witness
+    if owner_of(witness.concrete):same(source_owner) and owner_of(witness.interface_type):same(target_owner) then
+      return pair
+    end
+  end
+  return nil
+end
+
 local function Image:register_witnesses(state: integer, module: integer)
   for i = 1, #self.pairs do
     const pair = self.pairs[i]

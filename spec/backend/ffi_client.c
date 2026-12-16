@@ -31,22 +31,38 @@ static int text_is(const TitanReflectionModule *arena, uint32_t id, const char *
 }
 
 static int scoped_array(lua_State *L) {
-    static const char key[] = "Titan owned C owned ffi_fixture.ffi.Sample[] metatable";
-    Table *mt = titan_registry_lookup_owned_mt(L, key, sizeof(key) - 1);
+    /* Module-local `foreign type FixtureSample = Sample` keeps `<module>.ffi` origin,
+     * while header-declared `Sample` gets a deterministic shared `c-header-<sha256>` origin. */
+    static const char mod_key[] = "Titan owned C owned ffi_fixture.ffi.FixtureSample[] metatable";
+    Table *mt = titan_registry_lookup_owned_mt(L, mod_key, sizeof(mod_key) - 1);
     TitanReflectView view;
     if (!mt || !titan_reflect_owned(L, mt, &view) || view.builtin || !view.arena)
-        return luaL_error(L, "missing scoped owned Sample[]");
+        return luaL_error(L, "missing scoped owned FixtureSample[]");
     const TitanReflectionModule *arena = view.arena;
     const TitanReflectOwned *owned = &arena->owned[view.index];
     const TitanReflectType *array = &arena->types[owned->type_id];
-    if (!text_is(arena, owned->surface, key) || owned->element_size != sizeof(Sample) ||
+    if (!text_is(arena, owned->surface, mod_key) || owned->element_size != sizeof(Sample) ||
         array->kind != TITAN_TYPE_OWNED_ARRAY || array->arguments.count != 1)
-        return luaL_error(L, "wrong owned Sample[] profile");
+        return luaL_error(L, "wrong owned FixtureSample[] profile");
     const TitanReflectType *element = &arena->types[arena->refs[array->arguments.first]];
-    if (element->kind != TITAN_TYPE_C_TYPEDEF) return luaL_error(L, "lost Sample typedef");
+    if (element->kind != TITAN_TYPE_C_TYPEDEF || element->arguments.count != 1)
+        return luaL_error(L, "lost FixtureSample typedef");
     const TitanReflectForeign *alias = &arena->foreign_types[element->detail];
-    if (!text_is(arena, alias->origin, "ffi_fixture.ffi") || !text_is(arena, alias->alias, "Sample"))
-        return luaL_error(L, "wrong Sample typedef origin");
+    if (!text_is(arena, alias->origin, "ffi_fixture.ffi") || !text_is(arena, alias->alias, "FixtureSample"))
+        return luaL_error(L, "wrong FixtureSample typedef origin");
+    const TitanReflectType *base = &arena->types[arena->refs[element->arguments.first]];
+    if (base->kind != TITAN_TYPE_C_TYPEDEF) return luaL_error(L, "lost underlying Sample typedef");
+    const TitanReflectForeign *header = &arena->foreign_types[base->detail];
+    if (header->origin >= arena->string_count || arena->strings[header->origin].len != 73 ||
+        memcmp(arena->strings[header->origin].data, "c-header-", 9) != 0 ||
+        !text_is(arena, header->alias, "Sample"))
+        return luaL_error(L, "wrong header Sample typedef origin");
+    char header_key[160];
+    int n = snprintf(header_key, sizeof(header_key), "Titan owned C owned %.*s.Sample[] metatable",
+                     (int)arena->strings[header->origin].len, arena->strings[header->origin].data);
+    if (n <= 0 || (size_t)n >= sizeof(header_key)) return luaL_error(L, "Sample key overflow");
+    Table *header_mt = titan_registry_lookup_owned_mt(L, header_key, (size_t)n);
+    if (!header_mt || header_mt == mt) return luaL_error(L, "missing distinct shared header Sample[]");
     return 0;
 }
 
@@ -145,7 +161,9 @@ int check(void) {
     lua_setglobal(L, "project_native");
     int status = luaL_dostring(L,
         "local m = require('ffi_fixture')\n"
-        "assert(require('byte_reader').accept(m.alias_bytes()) == 93)\n"
+        "do local br = require('byte_reader')\n"
+        "assert(br.accept(m.raw_bytes()) == 93 and br.accept_alias(m.alias_bytes()) == 93)\n"
+        "assert(not pcall(br.accept, m.alias_bytes()) and not pcall(br.accept_alias, m.raw_bytes())) end\n"
         "assert(m.publish(40)==41 and m.old_token()==-1)\n"
         "assert(m.publish(2)==33 and m.publish(4)==55 and m.old_token()==-1)\n"
         "assert(m.heap_publish(6)==7 and m.old_token()==-1)\n"
@@ -187,8 +205,10 @@ int check(void) {
         "local n=0; local function rhs() n=n+1; collectgarbage('collect'); return 15 end\n"
         "assert(not pcall(m.nested_buffers,2,rhs) and n==0)\n"
         "assert(m.nested_buffers(1,rhs)==47 and n==1)\n"
-        "assert(m.heap_buffers(2,rhs)==65 and n==2)\n"
+        "assert(m.heap_buffers(2,rhs)==65 and n==2 and m.heap_alias_buffers(2)==21)\n"
         "scoped_array()\n"
+        "assert(m.optional_ptr_roundtrip()==41)\n"
+        "do local f=m.capture_ullong_opt(); assert(f()==true and f()==false) end\n"
         "do local p,bytes=roundtrip(m.packet()); collectgarbage('collect')\n"
         "assert(m.packet_value(p)==104 and bytes==string.char(10,5,26,3,3,0,26,18,4,10,2,0,93)) end\n"
         "assert(m.buffer_call('A',function() collectgarbage('collect');return 'xB' end)==151)\n"

@@ -242,8 +242,16 @@ local function Image:initialize(init: Function, resolver: Function, view: intege
   end
   if vfs_linked then self:call(self:declare("titan_browser_vfs_linked", imported, i32, {}, wasm_import), {}) end
   if process_linked then self:call(self:declare("titan_browser_process_linked", imported, i32, {}, wasm_import), {}) end
-  if self.initializer then self:call(self.initializer, {state, module, self:none()}) end
-  self:ret(self:external("titan_runtime_publish", ptr, {ptr, ptr, ptr}, {state, view, module}))
+  const published = self:external("titan_runtime_publish", ptr, {ptr, ptr, ptr}, {state, view, module})
+  if self.initializer then
+    const run, done = self:block(init), self:block(init)
+    self:branch(self:binary(eq, published, module), run, done)
+    self:position(run)
+    self:call(self.initializer, {state, module, self:none()})
+    self:jump(done)
+    self:position(done)
+  end
+  self:ret(published)
 end
 
 local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagnostic.Cancel): boolean

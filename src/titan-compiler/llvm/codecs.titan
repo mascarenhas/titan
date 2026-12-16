@@ -244,25 +244,30 @@ local function Image:wire_decode(name: string, fqtn: string, messages: const {Me
     const scratch = self:binary(add,base,self:size(size))
     const object = self:helper(abi.Helper.new_nominal(), {state,self:size(body.size),self:int(body.uv_count),
         self:metatable(module,message.owner),base,self:int(0),self:int(message.ordinal-1)})
-    const flags: {integer} = {}
+    const flags: {integer: integer} = {}
     for j = 1, #fields do
       const field = fields[j]
-      flags[j] = self:external("titan_wire_get",i32,
+      const got = self:external("titan_wire_get",i32,
           {ptr,ptr,ptr,ptr,ptr,self.size_type,ptr,i32,self.size_type,ptr},
           {state,wire,field.address,module,data,length,directory,child,scratch,self:packed_member(object,field)})
+      if field.packed then flags[j] = got end
     end
-    for j = 1, #fields do
-      const field = fields[j]
-      local done = 0
-      if field.packed then
-        const handoff = self:block(fn)
-        done = self:block(fn)
-        self:branch(self:binary(eq,flags[j],self:int(0)),handoff,done)
-        self:position(handoff)
+    if #fields > 0 then
+      const value = self:snapshot()
+      const dyn_scratch = self:snapshot()
+      for j = 1, #fields do
+        const field = fields[j]
+        local done = 0
+        if field.packed then
+          const handoff = self:block(fn)
+          done = self:block(fn)
+          self:branch(self:binary(eq,flags[j],self:int(0)),handoff,done)
+          self:position(handoff)
+        end
+        self:external("titan_value_copy",void,{ptr,ptr,ptr},{state,value,self:root_at(state,scratch,j)})
+        self:construct_field(fn,state,module,object,field.storage,field.ty,value,dyn_scratch)
+        if field.packed then self:jump(done); self:position(done) end
       end
-      const value = self:copy(state,self:root_at(state,scratch,j))
-      self:construct_field(fn,state,module,object,field.storage,field.ty,value)
-      if field.packed then self:jump(done); self:position(done) end
     end
     self:external("titan_values_close",void,{ptr,self.size_type},{state,scratch})
     self:helper(abi.Helper.gc_poll(),{state})

@@ -6,6 +6,7 @@ local function Image:box_capture(state: integer, out: integer, ty: types.Type, v
     if abi.traced(ty) then self:box(state,out,ty,value); return end
     case cmodel.normalized(ct)
     when pointer() then self:external("titan_capture_pointer", void, {ptr,ptr}, {out,value}); return
+    when function_type() then self:external("titan_capture_pointer", void, {ptr,ptr}, {out,value}); return
     when array() then self:external("titan_capture_pointer", void, {ptr,ptr}, {out,value}); return
     when c_bool() then self:box(state, out, types.Type.boolean(), value); return
     when floating(kind) then
@@ -50,6 +51,7 @@ local function Numeric:capture_value(module: integer, address: integer, ty: type
     if abi.traced(ty) then return image:checked(self.fn,self.state,module,ty,address,span,self.body_scope) end
     case cmodel.normalized(ct)
     when pointer() then return image:external("titan_read_pointer", ptr, {ptr,ptr}, {self.state,address})
+    when function_type() then return image:external("titan_read_pointer", ptr, {ptr,ptr}, {self.state,address})
     when c_bool() then return image:checked(self.fn, self.state, module, types.Type.boolean(), address, span, self.body_scope)
     when floating() then
       const value = image:checked(self.fn, self.state, module, types.Type.float(), address, span, self.body_scope)
@@ -66,21 +68,73 @@ local function Flow:capture_value(address: integer, ty: types.Type, span: source
   return self:numeric():capture_value(self.values[self.owner], address, ty, span)
 end
 
+local function is_managed_udata_pointer(ty: types.Type): boolean
+  case ty
+  when foreign() then return abi.parameter(ty):same(abi.Rep.collectable())
+  else return false end
+end
+
+local function Image:raw_capture_extent(ty: types.Type): CObject?
+  const opt? = self:native_option(ty)
+  if opt then return opt.extent end
+  case ty
+  when foreign(ct) then
+    if not abi.traced(ty) then return self:c_object(ct) end
+  end
+  return nil
+end
+
 local function Flow:capture(ordinal: integer, ty: types.Type, span: source.Span): integer
-  return self:capture_value(self:captured_slot(ordinal), ty, span)
+  const slot = self:captured_slot(ordinal)
+  const raw? = self.image:raw_capture_extent(ty)
+  if raw then
+    const payload = self.image:external("titan_raw_cell_data", ptr, {ptr}, {slot})
+    return self.image:load_c(payload, raw, nil)
+  end
+  return self:capture_value(slot, ty, span)
 end
 
 local function Flow:closure(symbol: types.Callable, captures: const {tir.CaptureSource}): integer
   const image = self.image
   const entry = image.lambdas[symbol]
   local captures_ptr = image:none()
+  local raw_count = 0
+  for i = 1, #captures do
+    case captures[i]
+    when copy(input) then
+      if image:raw_capture_extent(input.ty) then raw_count = raw_count + 1 end
+    end
+  end
+  local raw_base = 0
+  if raw_count > 0 then raw_base = image:helper(abi.Helper.values_open(), {self.state, image:int(raw_count)}) end
+  const raw_roots: {integer: integer} = {}
+  local raw_index = 0
   if #captures > 0 then
+    const stride = image.spec.runtime_layout:structure("StackValue").size
+    for i = 1, #captures do
+      case captures[i]
+      when copy(input) then
+        const raw? = image:raw_capture_extent(input.ty)
+        if raw then
+          const temp = image:storage(raw.size, raw.align)
+          image:store_c(temp, raw, self.values[input], nil)
+          const root = raw_index == 0 and raw_base or image:binary(add, raw_base, image:size(raw_index * stride))
+          image:helper(abi.Helper.raw_cell_new(), {self.state, root, temp, image:size(raw.size)})
+          raw_roots[i] = raw_index
+          raw_index = raw_index + 1
+        end
+      end
+    end
     const tag = image.spec.runtime_layout:structure("TValue")
     captures_ptr = image:storage(tag.size * #captures, tag.alignment)
     for i = 1, #captures do
       const dest = image:offset(captures_ptr, (i - 1) * tag.size)
       case captures[i]
-      when copy(input) then image:box_capture(self.state, dest, input.ty, self.values[input])
+      when copy(input) then
+        const at? = raw_roots[i]
+        if at then
+          image:external("titan_value_copy", void, {ptr,ptr,ptr}, {self.state, dest, image:root_at(self.state, raw_base, at)})
+        else image:box_capture(self.state, dest, input.ty, self.values[input]) end
       when cell(home) then
         image:external("titan_value_copy", void, {ptr,ptr,ptr}, {self.state,dest,self:slot(self.slots[home])})
       end
@@ -88,5 +142,8 @@ local function Flow:closure(symbol: types.Callable, captures: const {tir.Capture
   end
   image:helper(abi.Helper.lambda_new(), {self.state, self.values[self.owner], image:address(entry.lua), entry.key,
                image:address(entry.native), image:address(entry.strict), image:int(#captures), captures_ptr, self.base})
-  return image:copy(self.state, self:slot(0))
+  if raw_count > 0 then image:external("titan_values_close", void, {ptr, image.size_type}, {self.state, raw_base}) end
+  const fn_val = image:copy(self.state, self:slot(0))
+  image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+  return fn_val
 end

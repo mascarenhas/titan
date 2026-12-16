@@ -135,6 +135,7 @@ local function Builder:iterate(plan: checker.IteratorPlan, body: checker.Block, 
   header.exit = tir.Term.branch(done, tir.Edge(exhausted.block, {}), tir.Edge(next.block, {}))
   self.current = next
   const control = self:force(tuple[1], span)
+  const iter_anchors? = self.anchors
   for i = 1, wanted do
     const binding = plan.bindings[i]
     local item = control
@@ -143,6 +144,8 @@ local function Builder:iterate(plan: checker.IteratorPlan, body: checker.Block, 
     self:declare(binding.binding, self:apply(item, binding.binding.ty, binding.adjustment, binding.binding.span))
   end
   self:statements(body)
+  self:release(iter_anchors, span)
+  self.anchors = iter_anchors
   if not self.current.exit then
     local advance: tir.Def?
     if plan.next_control then advance = self:apply(control, sig.inputs[2], plan.next_control, span) end

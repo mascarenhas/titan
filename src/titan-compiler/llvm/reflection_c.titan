@@ -74,14 +74,22 @@ local function Arena:foreign_type(input: cmodel.CType): integer
   when pointer(item) then kind,arguments[1] = 19,self:foreign_type(item)
   when array(item,n) then kind,size,arguments[1] = 20,n or -1,self:foreign_type(item)
   when typedef(location,base) then
+    const key = "D" .. origin_text(location) .. location.name
     kind,origin,alias = 23,self:text(self.image:ffi_scope(location)),self:text(location.name)
+    if self.active[key] then
+      const row = #self.foreign_types
+      self.foreign_types[row+1] = 0
+      self.pending[row+1] = Backreference(key,alias,origin,quals)
+      return self:row(16,0,-1,{},row,-1)
+    end
+    self.active[key],defining = true,key
     arguments[1] = self:foreign_type(base)
   when function_type(sig) then
     const id = self:row(24,0,-1,{},self:c_signature(sig),-1)
     self.c_ids[input] = id
     return id
   when tag(location,category,complete,_,carrier) then
-    const key = origin_text(location) .. location.name
+    const key = "T" .. origin_text(location) .. location.name
     origin,tag = self:text(self.image:ffi_scope(location)),self:text(location.name)
     if self.active[key] then
       const row = #self.foreign_types
@@ -95,17 +103,16 @@ local function Arena:foreign_type(input: cmodel.CType): integer
     when c_union() then kind = 22
     when c_enum() then kind = 25
     end
-    if complete then
-      flags = 2
-      if carrier then rank,bits,flags = carrier.rank,carrier.bits,flags | flag(carrier.signed)
-      else
-        const layout? = self.image:c_layout(ty)
-        if layout then
-          local flexible: boolean
-          fields, flexible = self:c_fields_of(layout)
-          if flexible then flags = flags | 4 end
-        end
-      end
+    if carrier then
+      if complete then rank,bits,flags = carrier.rank,carrier.bits,2 | flag(carrier.signed) end
+    else
+      const layout? = self.image:c_layout(ty)
+      if layout then
+        flags = 2
+        local flexible: boolean
+        fields, flexible = self:c_fields_of(layout)
+        if flexible then flags = flags | 4 end
+      elseif complete then flags = 2 end
     end
   end
   const detail = #self.foreign_types
