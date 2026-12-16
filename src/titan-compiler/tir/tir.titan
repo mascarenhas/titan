@@ -35,6 +35,8 @@ record TirModule
   const source_shapes: const {types.Export}
   const witnesses: const {types.Witness}
   const method_sites: const {MethodSite}
+  -- Public members of module-local nominals, never binary exports.
+  const local_surface: const {types.Export}
 end
 
 function TirModule.new(name: string, target: target.TargetSpec, phase: Phase, declared: types.InterfaceSnapshot,
@@ -42,11 +44,13 @@ function TirModule.new(name: string, target: target.TargetSpec, phase: Phase, de
                        adapters: const {cmodel.Adapter}, local_entries: const {types.Export},
                        imported_layouts: const {types.Layout}, local_layouts: const {types.Layout},
                        c_declarations: (const {cmodel.Declaration})?, source_shapes: (const {types.Export})?,
-                       witnesses: (const {types.Witness})?, method_sites: (const {MethodSite})?): TirModule
+                       witnesses: (const {types.Witness})?, method_sites: (const {MethodSite})?,
+                       local_surface: (const {types.Export})?): TirModule
   return { name = name, target = target, phase = phase, declared = declared, requirements = requirements,
            functions = functions, environment = environment, adapters = adapters, local_entries = local_entries,
            imported_layouts = imported_layouts, local_layouts = local_layouts, c_declarations = c_declarations or {},
-           source_shapes = source_shapes or {}, witnesses = witnesses or {}, method_sites = method_sites or {} }
+           source_shapes = source_shapes or {}, witnesses = witnesses or {}, method_sites = method_sites or {},
+           local_surface = local_surface or {} }
 end
 
 record CInit

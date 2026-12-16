@@ -11,6 +11,52 @@ local function same_variant(a: types.Variant, b: types.Variant): boolean
   return true
 end
 
+-- The full source declaration supplies storage and body authority. Its
+-- reflection view can only select members, not renumber or replace them.
+local function local_projection(full: types.Export, view: types.Export?)
+  if full == view then return end
+  if view and same_scheme(full:scheme(), view:scheme()) then
+    case full
+    when record_type(owner, fields, literal, ctor) then
+      case view
+      when record_type(id, visible, allowed, published) then
+        if owner:same(id) and (not allowed or (literal and #fields == #visible)) and
+           (not published or (ctor and same_callable(ctor, published))) then
+          local previous = -1
+          for i = 1, #visible do
+            const field? = visible[i]
+            const declared? = field and fields[field.logical_index + 1]
+            if not declared or field.logical_index <= previous or not same_field(declared, field) then
+              raise problem(nil, "LocalSurface", "invalid public field of " .. id.name)
+            end
+            previous = field.logical_index
+          end
+          return
+        end
+      end
+    when union_type(owner, variants, total) then
+      case view
+      when union_type(id, visible, count) then
+        if owner:same(id) and count == total then
+          local position = 0
+          for i = 1, #variants do
+            const variant = variants[i]
+            if variant.tag < #visible then
+              position = position + 1
+              const published? = visible[position]
+              if not published or published.tag ~= position - 1 or not same_variant(variant, published) then
+                raise problem(nil, "LocalSurface", "invalid public variant of " .. id.name)
+              end
+            end
+          end
+          if position == #visible then return end
+        end
+      end
+    end
+  end
+  raise problem(nil, "LocalSurface", "missing or mismatched local projection for " .. full:name())
+end
+
 -- The public requirement may omit private variants. A separate, direct
 -- source proof provides their actual tags; no numeric range grants access.
 local function private_owner(item: types.Export): types.Owner

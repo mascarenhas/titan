@@ -119,6 +119,7 @@ end
 
 local function Module:collect_declarations(entries: const {types.Export}, public: boolean)
   dense(entries, nil)
+  local projected = 0
   for i = 1, #entries do
     case entries[i]
     when raw(symbol) then
@@ -132,15 +133,26 @@ local function Module:collect_declarations(entries: const {types.Export}, public
     when record_type(owner, fields, _, _, scheme) then
       if owner.module ~= self.ir.name then raise problem(nil, "RecordOwner", "record declared by another module") end
       const key = qualify(owner.module, owner.name)
+      if not public and not self.records[key] then
+        projected = projected + 1
+        local_projection(entries[i], self.ir.local_surface[projected])
+      end
       self.records[key], self.literals[key], self.schemes[key] = fields, true, scheme
     when union_type(owner, variants, total, scheme) then
       if owner.module ~= self.ir.name then raise problem(nil, "UnionOwner", "union declared by another module") end
       const key = qualify(owner.module, owner.name)
+      if not public and not self.unions[key] then
+        projected = projected + 1
+        local_projection(entries[i], self.ir.local_surface[projected])
+      end
       self.unions[key], self.schemes[key] = UnionShape(owner, variants, total, scheme), scheme
     when interface_type(owner, fields, methods, scheme) then
       if owner.module ~= self.ir.name then raise problem(nil, "InterfaceOwner", "interface declared by another module") end
       self:interface_members(owner, fields, methods, scheme)
     end
+  end
+  if not public and projected ~= #self.ir.local_surface then
+    raise problem(nil, "LocalSurface", "unexpected local nominal projection")
   end
 end
 

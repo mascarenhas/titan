@@ -341,7 +341,7 @@ function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel,
   return diagnostic.Result.ok(tir.TirModule(checked.name, checked.target, tir.Phase.semantic(),
       declared, checked.requirements, functions as const {tir.Func}, environment,
       unit.adapters as const {cmodel.Adapter}, local_entries(checked), checked:imported_layouts(), {}, checked.c_declarations,
-      unit.source_shapes, checked.witnesses, method_sites(checked)))
+      unit.source_shapes, checked.witnesses, method_sites(checked), checked:local_surface()))
 catch
   if error is diagnostic.Issue then return diagnostic.Result.failed({error as diagnostic.Issue}) end
   raise

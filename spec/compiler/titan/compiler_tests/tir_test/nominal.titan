@@ -97,6 +97,27 @@ function read(b: Box): integer return b.secret end]])
   else raise "missing private read" end
 end
 
+function test_local_reflection_preserves_visibility_and_ordinals(_: test.Context)
+  const ir = compile([[local record Box local secret: integer text: string end
+record Published local private: boolean name: string end
+local union Token local secret(integer) text(string) end]])
+  test.assert(#ir.declared.exports == 1 and ir.declared.exports[1]:name() == "Published")
+  test.assert(#ir.local_surface == 2)
+  case ir.local_surface[1]
+  when record_type(owner, fields, literal, constructor) then
+    test.assert(owner.name == "Box" and #fields == 1 and not literal and not constructor)
+    test.assert(fields[1].name == "text" and fields[1].logical_index == 1)
+  else raise "lost local record projection" end
+  case ir.local_surface[2]
+  when union_type(owner, variants, count) then
+    test.assert(owner.name == "Token" and count == 2 and #variants == 1)
+    test.assert(variants[1].name == "text" and variants[1].tag == 0)
+  else raise "lost local union projection" end
+  const wrong = tir.TirModule(ir.name, ir.target, ir.phase, ir.declared, {}, ir.functions, nil, {},
+      ir.local_entries, {}, {}, {}, {}, {}, {}, {ir.declared.exports[1], ir.local_surface[2]})
+  rejected(verifier.semantic(wrong, After(nil)), "LocalSurface")
+end
+
 function test_number_conversion_before_next_operand(_: test.Context)
   const module = compile([[function next(): integer return 8 end
 function f(s: string?, n: integer): string return s .. n .. next() .. ":" .. 3.0 end]])
