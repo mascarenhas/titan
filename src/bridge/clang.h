@@ -83,6 +83,7 @@ typedef struct titan_clang_layout {
     uint64_t size_bits;
     unsigned alignment_bits;
     titan_clang_sign signedness;
+    unsigned rank; /* C conversion rank within integer or floating family */
     const titan_clang_field *fields;
     size_t field_count;
 } titan_clang_layout;

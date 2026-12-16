@@ -2,6 +2,7 @@
 local path = import "path"
 local strings = import "string"
 local diagnostic = import "titan-compiler.diagnostic"
+local sha256 = import "titan-compiler.sha256"
 
 union SourceLabel
   linux()
@@ -121,6 +122,31 @@ record RuntimeLayout
   const records: const {RecordLayout}
 end
 
+function RuntimeLayout:scalar(name: string): Scalar?
+  for i = 1, #self.scalars do
+    if self.scalars[i].name == name then return self.scalars[i] end
+  end
+  return nil
+end
+
+function RuntimeLayout:structure(name: string): RecordLayout?
+  for i = 1, #self.records do
+    if self.records[i].name == name then return self.records[i] end
+  end
+  return nil
+end
+
+--- Byte-addressable fields only. Bit-fields require their full FieldLayout.
+function RecordLayout:offset(name: string): integer?
+  for i = 1, #self.fields do
+    const field = self.fields[i]
+    if field.name == name and field.bit_width == nil and field.bit_offset % 8 == 0 then
+      return field.bit_offset // 8
+    end
+  end
+  return nil
+end
+
 record TargetSpec
   const source_label: SourceLabel
   const triple: string
@@ -163,4 +189,210 @@ record TargetPack
   const providers: const {Asset}
   const link_inputs: const {string}
   const build_key: string
+end
+
+-- TPK1 is a pair of counted blocks. The compatibility hash covers only the
+-- target facts. The stricter build hash binds that key to the installation's
+-- tools, profile, include inventory and ordered link inputs. Neither includes
+-- the physical location supplied by the caller.
+local record Manifest
+  const bytes: string
+  cursor: integer
+end
+
+local record InvalidPack
+  const message: string
+end
+
+local function Manifest:take(n: integer): integer
+  const first = self.cursor
+  if n > #self.bytes - first + 1 then raise InvalidPack("truncated target pack") end
+  self.cursor = first + n
+  return first
+end
+
+local function Manifest:word(): integer
+  return strings.unpack("<I4", self.bytes, self:take(4))
+end
+
+local function Manifest:byte(): integer
+  return (strings.byte(self.bytes, self:take(1)))
+end
+
+local function Manifest:count(): integer
+  const count = self:word()
+  if count > 65535 or count > (#self.bytes - self.cursor + 1) // 4 then
+    raise InvalidPack("invalid target pack list length")
+  end
+  return count
+end
+
+local function Manifest:read(n: integer): string
+  const first = self:take(n)
+  return strings.sub(self.bytes, first, first + n - 1)
+end
+
+local function Manifest:text(): string
+  const s = self:read(self:word())
+  if strings.find(s, "\0") then raise InvalidPack("NUL in target pack text") end
+  return s
+end
+
+local function Manifest:finish()
+  if self.cursor ~= #self.bytes + 1 then raise InvalidPack("trailing target pack data") end
+end
+
+local function relative(name: string): string
+  if name == "" or strings.find(name, "\\") or strings.find(name, ":") or
+     strings.sub(name, 1, 1) == "/" or name == ".." or strings.sub(name, 1, 3) == "../" or
+     name == "." or path.to_slash(path.normalize(name)) ~= name then
+    raise InvalidPack("expected a canonical pack-relative path")
+  end
+  return name
+end
+
+local function Manifest:list(root: string?): const {string}
+  const list: {string} = {}
+  for i = 1, self:count() do
+    const value = self:text()
+    if root then list[i] = path.join(root, relative(value)) else list[i] = value end
+  end
+  return list as const {string}
+end
+
+local function Manifest:assets(): const {Asset}
+  const entries: {Asset} = {}
+  for i = 1, self:count() do
+    entries[i] = Asset(relative(self:text()), self:read(32))
+  end
+  return entries as const {Asset}
+end
+
+local function Manifest:alignment(): integer
+  const n = self:word()
+  if n == 0 or (n & (n - 1)) ~= 0 then raise InvalidPack("invalid target alignment") end
+  return n
+end
+
+local function Manifest:scalars(): const {Scalar}
+  const rows: {Scalar} = {}
+  const seen: {string: boolean} = {}
+  for i = 1, self:count() do
+    const name, bits, align = self:text(), self:word(), self:alignment()
+    const rank, sign = self:byte(), self:byte()
+    if name == "" or seen[name] or bits == 0 or bits % 8 ~= 0 or sign > 2 then
+      raise InvalidPack("invalid target scalar")
+    end
+    seen[name] = true
+    local signed: boolean? = nil
+    if sign ~= 0 then signed = sign == 1 end
+    rows[i] = Scalar(name, bits, align, rank, signed)
+  end
+  return rows as const {Scalar}
+end
+
+local function Manifest:records(): const {RecordLayout}
+  const rows: {RecordLayout} = {}
+  const seen: {string: boolean} = {}
+  for i = 1, self:count() do
+    const name, size, align = self:text(), self:word(), self:alignment()
+    if name == "" or seen[name] or size == 0 or size % align ~= 0 then
+      raise InvalidPack("invalid target record")
+    end
+    seen[name] = true
+    const fields: {FieldLayout} = {}
+    for j = 1, self:count() do
+      const member, offset, width = self:text(), self:word(), self:word()
+      if offset > size * 8 or (width ~= 0xffffffff and width > size * 8 - offset) then
+        raise InvalidPack("field outside target record")
+      end
+      local bits: integer? = nil
+      if width ~= 0xffffffff then bits = width end
+      fields[j] = FieldLayout(member, offset, bits)
+    end
+    rows[i] = RecordLayout(name, size, align, fields as const {FieldLayout})
+  end
+  return rows as const {RecordLayout}
+end
+
+local function destination(label: string, format: string, triple: string,
+                            pointers: integer, longs: integer): (SourceLabel, ObjectFormat)
+  if label == "linux" and format == "elf" and triple == "x86_64-unknown-linux-gnu" and
+     pointers == 64 and longs == 64 then return SourceLabel.linux(), ObjectFormat.elf() end
+  if label == "windows" and format == "coff" and triple == "x86_64-w64-windows-gnu" and
+     pointers == 64 and longs == 32 then return SourceLabel.windows(), ObjectFormat.coff() end
+  if label == "darwin" and format == "macho" and strings.find(triple, "arm64-apple-macosx") == 1 and
+     pointers == 64 and longs == 64 then return SourceLabel.darwin(), ObjectFormat.macho() end
+  if label == "browser" and format == "wasm" and triple == "wasm32-unknown-wasip1" and
+     pointers == 32 and longs == 32 then return SourceLabel.browser(), ObjectFormat.wasm() end
+  raise InvalidPack("inconsistent or unsupported target")
+end
+
+local function Manifest:spec(profile: Profile, key: string): TargetSpec
+  if self:word() ~= 3 then raise InvalidPack("expected target ABI 3") end
+  const label, cpu, features = self:text(), self:text(), self:list()
+  const lua_config, crt, minimum = self:text(), self:text(), self:text()
+  const call, unwind, loader = self:text(), self:text(), self:text()
+  const triple, format, layout = self:text(), self:text(), self:text()
+  const pointers, longs, endian = self:byte(), self:byte(), self:byte()
+  const source_label, object_format = destination(label, format, triple, pointers, longs)
+  if endian ~= 1 or strings.sub(layout, 1, 1) ~= "e" or cpu == "" then
+    raise InvalidPack("invalid target data model")
+  end
+  const scalars = self:scalars()
+  const records = self:records()
+  self:finish()
+  const runtime = RuntimeLayout(lua_config, crt, minimum, call, unwind, loader, scalars, records)
+  const integer?, number?, int? = runtime:scalar("lua_Integer"), runtime:scalar("lua_Number"), runtime:scalar("int")
+  const offset?, size? = runtime:scalar("ptrdiff_t"), runtime:scalar("size_t")
+  if not integer or integer.bits ~= 64 or integer.signed ~= true or not number or number.bits ~= 64 or
+     number.signed ~= nil or not int or int.bits ~= 32 or int.signed ~= true or not offset or
+     offset.bits ~= pointers or offset.signed ~= true or not size or size.bits ~= pointers or size.signed ~= false then
+    raise InvalidPack("inconsistent target scalar facts")
+  end
+  if not runtime:structure("TValue") or not runtime:structure("UValue") or not runtime:structure("lua_State") or
+     not runtime:structure("TitanRuntimeModule") then raise InvalidPack("missing target record facts") end
+  return TargetSpec(source_label, triple, cpu, features, layout, object_format, pointers, longs,
+                    true, 3, profile, runtime, key)
+end
+
+local function Manifest:profile(): Profile
+  const name = self:text()
+  if name == "validation" then return Profile.validation() end
+  if name == "production" then return Profile.production() end
+  raise InvalidPack("invalid target profile")
+end
+
+--- Read a relocatable pack without opening its assets or executing target code.
+-- The caller supplies the manifest's containing directory.
+function load(bytes: string, root: string): diagnostic.Result<|TargetPack|>
+  if #bytes > 16 * 1024 * 1024 then raise InvalidPack("target pack exceeds byte limit") end
+  const input = Manifest(bytes, 1)
+  if input:read(4) ~= "TPK\1" then raise InvalidPack("unsupported target pack format") end
+  const abi_key, build_key = input:read(32), input:read(32)
+  const facts = input:read(input:word())
+  const settings = input:read(input:word())
+  input:finish()
+  if sha256.digest(facts) ~= abi_key then raise InvalidPack("target compatibility key mismatch") end
+  const hash = sha256.Context()
+  hash:write(abi_key, 1, #abi_key)
+  hash:write(settings, 1, #settings)
+  if hash:finish() ~= build_key then raise InvalidPack("target build key mismatch") end
+  const build = Manifest(settings, 1)
+  const spec = Manifest(facts, 1):spec(build:profile(), abi_key)
+  if build:text() == "" then raise InvalidPack("missing tool identity") end
+  local sysroot = build:text()
+  if sysroot ~= "" then sysroot = path.join(root, relative(sysroot)) end
+  const includes, defines = build:list(root), build:list()
+  const startup, runtime, providers = build:assets(), build:assets(), build:assets()
+  const link_inputs = build:list()
+  build:take(32) -- header inventory digest, already bound into build_key
+  build:finish()
+  return diagnostic.Result.ok(TargetPack(spec, root, sysroot, includes, defines, startup, runtime,
+                                        providers, link_inputs, build_key))
+catch
+  if not (error is InvalidPack) then raise end
+  const problem: InvalidPack = error
+  const reason = diagnostic.Reason.external(root, "InvalidTargetPack", problem.message)
+  return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(), reason)})
 end

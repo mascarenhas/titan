@@ -75,11 +75,28 @@ titan_clang_sign signedness(QualType type) {
     return TITAN_CLANG_NON_INTEGER;
 }
 
+unsigned conversionRank(ASTContext &ctx, QualType type) {
+    if (type->isIntegerType() && !type->isBooleanType()) {
+        if (ctx.getIntegerTypeOrder(type, ctx.SignedCharTy) == 0) return 1;
+        if (ctx.getIntegerTypeOrder(type, ctx.ShortTy) == 0) return 2;
+        if (ctx.getIntegerTypeOrder(type, ctx.IntTy) == 0) return 3;
+        if (ctx.getIntegerTypeOrder(type, ctx.LongTy) == 0) return 4;
+        if (ctx.getIntegerTypeOrder(type, ctx.LongLongTy) == 0) return 5;
+        if (ctx.getIntegerTypeOrder(type, ctx.Int128Ty) == 0) return 6;
+    } else if (type->isRealFloatingType()) {
+        if (ctx.getFloatingTypeOrder(type, ctx.FloatTy) == 0) return 1;
+        if (ctx.getFloatingTypeOrder(type, ctx.DoubleTy) == 0) return 2;
+        if (ctx.getFloatingTypeOrder(type, ctx.LongDoubleTy) == 0) return 3;
+    }
+    return 0;
+}
+
 void describe(ASTContext &ctx, QualType type, titan_clang_layout &out,
               titan_clang_storage &storage) {
     out.size_bits = ctx.getTypeSize(type);
     out.alignment_bits = ctx.getTypeAlign(type);
     out.signedness = signedness(type);
+    out.rank = conversionRank(ctx, type);
     auto *record = type->getAsRecordDecl();
     if (!record) return;
     record = record->getDefinition();

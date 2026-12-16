@@ -6,6 +6,14 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 export function buildWorker(root) {
+  return buildTool(root, 'llvm-worker', ['llvm', 'llvm_main', 'llvm_replay']);
+}
+
+export function buildLayoutProbe(root) {
+  return buildTool(root, 'target-layout', ['target_layout']);
+}
+
+function buildTool(root, name, sources) {
   mkdirSync(root, { recursive: true });
   const config = (...args) => execFileSync('llvm-config', args, { encoding: 'utf8' }).trim().split(/\s+/);
   const [version] = config('--version');
@@ -13,10 +21,10 @@ export function buildWorker(root) {
   const [bin] = config('--bindir');
   const clang = join(bin, 'clang');
   const clangxx = join(bin, 'clang++');
-  const out = join(root, 'llvm-worker');
+  const out = join(root, name);
   const warnings = ['-Wall', '-Wextra', '-Werror'];
   const objects = [];
-  for (const unit of ['llvm', 'llvm_main', 'llvm_replay', 'clang', 'query']) {
+  for (const unit of [...sources, 'clang', 'query']) {
     const obj = join(root, `${unit}.o`);
     const cxx = unit === 'clang' || unit === 'query';
     const flags = cxx ? [...config('--cxxflags').filter(flag => !flag.startsWith('-I')),

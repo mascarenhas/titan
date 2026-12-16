@@ -1,0 +1,56 @@
+-- A binary probe for the native and Wasm loaders. The runner provides the
+-- identical raw manifest on stdin, without exposing the filesystem to Wasm.
+local os = import "os"
+local strings = import "string"
+local target = import "titan-compiler.target"
+
+local function check(pack: target.TargetPack, label: string)
+  const spec = pack.spec
+  const layout = spec.runtime_layout
+  const int, long = layout:scalar("int"), layout:scalar("long")
+  const num = layout:scalar("lua_Number")
+  const word = layout:scalar("lua_Integer")
+  if word.bits ~= 64 or word.signed ~= true or int.rank ~= 3 or int.bits ~= 32 or
+     long.rank ~= 4 or long.bits ~= spec.long_bits or num.signed ~= nil or num.bits ~= 64 then
+    raise "mismatched scalar layout"
+  end
+  const pointer = spec.pointer_bits // 8
+  const module = layout:structure("TitanRuntimeModule")
+  if module:offset("abi_key") ~= pointer or module:offset("init") ~= 3 * pointer or
+     module:offset("transfer") ~= 8 * pointer or module.size ~= 9 * pointer then
+    raise "mismatched runtime module offsets"
+  end
+  if layout:structure("TitanModuleData").size ~= pointer then raise "bad module prefix" end
+  if layout:structure("UValue").alignment < word.alignment then raise "bad UValue alignment" end
+  if label == "browser" then
+    if pointer ~= 4 or spec.triple ~= "wasm32-unknown-wasip1" or pack.sysroot ~= "/moved/sysroot" then
+      raise "wrong Wasm destination"
+    end
+  elseif pointer ~= 8 or spec.triple ~= "x86_64-unknown-linux-gnu" or pack.sysroot ~= "" then
+    raise "wrong native destination"
+  end
+  if pack.includes[1] ~= "/moved/include/runtime" or pack.runtime[1].path ~= "lib/titan-runtime.a" then
+    raise "pack assets did not relocate"
+  end
+  os.stdout:write(spec.abi_key .. pack.build_key .. pack.runtime[1].digest)
+end
+
+function main(args: {string}): integer
+  const input = strings.writer()
+  defer input:close()
+  for chunk in os.stdin:read do input:write(chunk) end
+  case target.load(input:drain(), "/moved")
+  when ok(pack) then
+    if args[1] == "reject" then raise "invalid pack was accepted" end
+    check(pack, args[1])
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, label, message) then
+      if args[1] ~= "reject" or label ~= "InvalidTargetPack" then raise message end
+      os.stdout:write(message)
+    else raise "bad pack failure"
+    end
+  when cancelled() then raise "unexpected cancellation"
+  end
+  return 0
+end
