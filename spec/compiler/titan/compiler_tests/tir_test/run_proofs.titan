@@ -138,6 +138,44 @@ function test_native_option_descriptors_require_numeric_payloads(_: test.Context
   rejected(packed_native(false, types.Type.foreign(sample):optional()), "TailElement")
 end
 
+local function input_adapter(second: types.AdapterAction): diagnostic.Result<|tir.TirModule|>
+  const span = location()
+  const actual = types.Signature({value_type, value_type}, nil, {value_type}, nil)
+  const expected = types.Signature({value_type}, value_type, {}, value_type)
+  const identity = types.Adjustment.scalar(types.Conversion.identity())
+  const plan = types.CallableAdapter(actual, expected,
+    {types.AdapterAction.slot(1, identity), second, types.AdapterAction.discard_tail()},
+    {types.AdapterAction.into_tail(1, identity)})
+  const callback = tir.Def(types.Type.callable(actual), nil, span)
+  const result = tir.Def(bool, nil, span)
+  const op = tir.Op.type_test(callback, types.Type.callable(expected), types.Adjustment.callable(plan))
+  const entry = tir.Block(span)
+  entry:seal(tir.Body({callback}, {tir.Inst({result}, op, span)}, tir.Term.ret({result})))
+  return semantic(scalar_symbol({callback.ty}, {bool}), {entry})
+end
+
+function test_input_tail_supplies_fixed_argument_before_nil_fill(_: test.Context)
+  const ir = compile([[type Capture = function (value, ...: value): (...: value)
+    function second(first: value, other: value): value return other end
+    function capture(): Capture return second end]])
+  case next_normal(ir.functions[2].entry)
+  when adjust(_, _, adjustment) then
+    case adjustment
+    when callable(plan) then
+      const action = plan.inputs[2]
+      case action
+      when from_tail(index, item, absent) then
+        test.assert(index == 2)
+        case absent when keep_nil() then else raise "empty varargs must supply nil" end
+        const probe = ok(input_adapter(action)).functions[1].entry
+        test.assert(returned(probe)[1] == probe:body().instructions[1].outputs[1])
+        rejected(input_adapter(types.AdapterAction.fill_nil(2, value_type)), "AdapterSlot")
+        rejected(input_adapter(types.AdapterAction.from_tail(2, item, types.Absence.require_present())), "AdapterSlot")
+      else raise "present variadic argument replaced by nil" end
+    else raise "missing callback schedule" end
+  else raise "missing variadic callback adapter" end
+end
+
 function test_inline_tail_and_presence_are_lexically_isolated(_: test.Context)
   const ir = compile([[function f(...:string):(...:string)
     return (function(...:string):(...:string) defer do end return ... end)("local", ...)

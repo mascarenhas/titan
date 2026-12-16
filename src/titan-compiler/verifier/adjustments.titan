@@ -106,7 +106,8 @@ end
 
 local function Module:adapter_slots(source_types: const {types.Type}, source_tail: types.Type?,
                                     targets: const {types.Type}, target_tail: types.Type?,
-                                    actions: const {types.AdapterAction}, test_only: boolean, span: source.Span?)
+                                    actions: const {types.AdapterAction}, results: boolean,
+                                    test_only: boolean, span: source.Span?)
   dense(actions, span)
   local count = #targets
   if #source_types > count then count = #source_types end
@@ -120,7 +121,7 @@ local function Module:adapter_slots(source_types: const {types.Type}, source_tai
     when slot(index, plan) then
       if index == i and from and to then self:component(from, to, plan, test_only, span); valid = true end
     when fill_nil(index, target) then
-      valid = index == i and from == nil and to ~= nil and to:same(target) and to:accepts_nil()
+      valid = index == i and from == nil and not source_tail and to ~= nil and to:same(target) and to:accepts_nil()
     when ignore(index) then valid = index == i and from ~= nil and to == nil and target_tail == nil
     when into_tail(index, plan) then
       if index == i and from and not to and target_tail then
@@ -129,11 +130,13 @@ local function Module:adapter_slots(source_types: const {types.Type}, source_tai
       end
     when from_tail(index, plan, absent) then
       if index == i and not from and to and source_tail then
-        self:component(source_tail, to, plan, test_only, span, true)
+        -- Input tails can be empty: each fixed parameter supplied by
+        -- one must preserve nil. Only result slots may demand presence.
+        self:component(source_tail, to, plan, test_only, span, results)
         case absent
         when keep_nil() then valid = to:accepts_nil()
-        when require_present() then valid = true
-        when map_absent(step) then valid = scalar_shape(nil_type, to, step)
+        when require_present() then valid = results
+        when map_absent(step) then valid = results and scalar_shape(nil_type, to, step)
         end
       end
     when tail(plan) then
@@ -149,8 +152,8 @@ end
 
 local function Module:adapter(plan: types.CallableAdapter, test_only: boolean, span: source.Span?)
   const source_sig, target = plan.source, plan.target
-  self:adapter_slots(target.inputs, target.vararg, source_sig.inputs, source_sig.vararg, plan.inputs, test_only, span)
-  self:adapter_slots(source_sig.results, source_sig.flex, target.results, target.flex, plan.outputs, test_only, span)
+  self:adapter_slots(target.inputs, target.vararg, source_sig.inputs, source_sig.vararg, plan.inputs, false, test_only, span)
+  self:adapter_slots(source_sig.results, source_sig.flex, target.results, target.flex, plan.outputs, true, test_only, span)
 end
 
 local function Module:adjustment(from: types.Type, to: types.Type, plan: types.Adjustment, test_only: boolean, span: source.Span?)
