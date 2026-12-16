@@ -73,6 +73,7 @@ for (const target of ['native', 'browser', 'lto', 'sanitize']) {
         ? Buffer.from(WebAssembly.Module.customSections(new WebAssembly.Module(readFileSync(program)), 'name')[0])
         : execFileSync(NM, ['--defined-only', program]);
       assert.equal(names.includes('titan_reflect_named'), !closed, `${program}: reader code`);
+      assert.equal(names.includes('titan_generated_codec'), !closed, `${program}: codec reader`);
     }
     console.log(`${target}: ${name} passed`);
   }

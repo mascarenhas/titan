@@ -2201,6 +2201,7 @@ typedef struct TitanActivation {
     TitanModuleSymbols resolver;
     const TitanTransferModule *manifest;
     const TitanReflectionModule *reflection;
+    const TitanCodecModule *codecs;
     ptrdiff_t level;
     int reflection_checked;
 } TitanActivation;
@@ -2238,12 +2239,14 @@ static void titan_push_callable_owners(lua_State *L) {
 ** passed to indirect dispatch. Guard UV0 owns the long registry key; UV1
 ** keeps the initializing thread alive only until its close boundary. */
 static void titan_activate(lua_State *L, const TitanTransferModule *manifest,
-                           TitanModuleSymbols resolver, const TitanReflectionModule *reflection) {
+                           TitanModuleSymbols resolver, const TitanReflectionModule *reflection,
+                           const TitanCodecModule *codecs) {
     luaL_checkstack(L, LUA_MINSTACK + 8, "registering Titan callables");
     TitanActivation *activation = lua_newuserdatauv(L, sizeof(*activation), 2);
     activation->resolver = resolver;
     activation->manifest = manifest;
     activation->reflection = reflection;
+    activation->codecs = codecs;
     activation->reflection_checked = 0;
     lua_pushfstring(L, "Titan module %s", manifest->name);
     lua_setiuservalue(L, -2, 1);
@@ -2328,8 +2331,13 @@ Udata *titan_runtime_begin(lua_State *L, const TitanRuntimeModule *view,
     const TitanReflectionModule *reflection = resolver(TITAN_REFLECTION_SYMBOL);
     if (reflection && reflection->transfer != manifest)
         luaL_error(L, "invalid Titan reflection owner for '%s'", view->name);
+    const TitanCodecModule *codecs = resolver(TITAN_CODECS_SYMBOL);
+    if (codecs && (!reflection || codecs->arena != reflection ||
+        codecs->count != reflection->nominal_count || codecs->count > (size_t)nuv ||
+        (codecs->count && (!codecs->entries || !reflection->nominals))))
+        luaL_error(L, "invalid Titan codec inventory for '%s'", view->name);
     if (manifest->entry_count || reflection)
-        titan_activate(L, manifest, resolver, reflection);
+        titan_activate(L, manifest, resolver, reflection, codecs);
     *fresh = 1;
     return uvalue(s2v(L->top.p - 1));
 }
@@ -2409,11 +2417,66 @@ static void titan_runtime_metatable(lua_State *L, const TitanRuntimeModule *view
     lua_pop(L, 1);
 }
 
+/* A raw Table key in the private activation index is distinct from the
+** lightuserdata native addresses used by the closure roster. Index even the
+** ineligible rows, so a fabricated nominal metatable is not a clean miss. */
+static const TitanTransferCodec *titan_codec_row(lua_State *L,
+        const TitanCodecModule *table, size_t index) {
+    const TitanTransferCodec *codec = table->entries[index];
+    if (!codec) return NULL;
+    const TitanReflectionModule *arena = table->arena;
+    const TitanReflectNominal *nominal = &arena->nominals[index];
+    int is_union = nominal->brand == TITAN_UNION;
+    if ((!is_union && nominal->brand != TITAN_RECORD) ||
+        !(nominal->flags & TITAN_REFLECT_PUBLIC) ||
+        (is_union ? nominal->variants.count : nominal->fields.count) != nominal->declared_count ||
+        nominal->name >= arena->string_count || !arena->strings ||
+        !codec->name || codec->is_union != is_union || !codec->encode || !codec->decode)
+        luaL_error(L, "invalid Titan generated codec");
+    const TitanStringConst *name = &arena->strings[nominal->name];
+    if (!name->len || !name->data || strlen(codec->name) != name->len ||
+        memcmp(codec->name, name->data, name->len))
+        luaL_error(L, "wrong Titan generated codec name");
+    return codec;
+}
+
+static lua_Integer titan_metatable_brand(Table *mt);
+
+static void titan_index_codecs(lua_State *L, Udata *module, Udata *guard) {
+    const TitanActivation *activation = (const TitanActivation *)getudatamem(guard);
+    const TitanCodecModule *table = activation->codecs;
+    if (!table) return;
+    luaL_checkstack(L, 3, "indexing Titan generated codecs");
+    TValue index;
+    sethvalue(L, &index, guard->metatable);
+    lua_pushtvalue(L, index);
+    for (size_t i = 0; i < table->count; ++i) {
+        const TitanReflectNominal *nominal = &table->arena->nominals[i];
+        titan_codec_row(L, table, i);
+        if (nominal->mt_slot >= module->nuvalue ||
+            !ttistable(&module->uv[nominal->mt_slot].uv))
+            luaL_error(L, "invalid Titan codec metatable");
+        TValue key = module->uv[nominal->mt_slot].uv;
+        if (titan_codec_module(hvalue(&key)) != module ||
+            titan_metatable_brand(hvalue(&key)) != nominal->brand)
+            luaL_error(L, "wrong Titan codec owner");
+        lua_pushtvalue(L, key);
+        if (lua_rawget(L, -2) != LUA_TNIL)
+            luaL_error(L, "duplicate Titan codec metatable");
+        lua_pop(L, 1);
+        lua_pushtvalue(L, key);
+        lua_pushinteger(L, (lua_Integer)i);
+        lua_rawset(L, -3);
+    }
+    lua_pop(L, 1);
+}
+
 Udata *titan_runtime_publish(lua_State *L, const TitanRuntimeModule *view,
                              Udata *module) {
     lua_assert(ttisfulluserdata(s2v(L->top.p - 1)) &&
                uvalue(s2v(L->top.p - 1)) == module);
     Udata *guard = titan_activation(L, module);
+    if (guard) titan_index_codecs(L, module, guard);
     titan_runtime_metatable(L, view, module);
     /* A dependency may have initialized this logical module in the meantime.
     ** Form the key before checking so publication cannot call another init. */
@@ -3259,7 +3322,7 @@ void titan_interface_witness(lua_State *L, Udata *emitter, Table *concrete_mt,
         const TitanTransferModule *manifest = data->symbols(TITAN_TRANSFER_MANIFEST_SYMBOL);
         if (!manifest || manifest->entry_count)
             luaL_error(L, "invalid Titan Interface emitter");
-        titan_activate(L, manifest, data->symbols, NULL);
+        titan_activate(L, manifest, data->symbols, NULL, NULL);
     }
     (void)titan_callable_owner(L, emitter, 1);
     luaL_checkstack(L, 6, "registering a Titan Interface");
@@ -3863,6 +3926,37 @@ int titan_reflect_metatable(lua_State *L, Table *mt, TitanReflectView *out) {
         }
     }
     return 0;
+}
+
+const TitanTransferCodec *titan_generated_codec(lua_State *L, Table *mt) {
+    lua_Integer brand = titan_metatable_brand(mt);
+    if (brand != TITAN_RECORD && brand != TITAN_UNION) return NULL;
+    Udata *module = titan_codec_module(mt);
+    Udata *guard = titan_active_owner(L, module, 1);
+    if (!guard) luaL_error(L, "invalid Titan codec owner");
+    const TitanActivation *activation = (const TitanActivation *)getudatamem(guard);
+    const TitanCodecModule *table = activation->codecs;
+    if (!table) return NULL;
+
+    TValue key, slot;
+    sethvalue(L, &key, mt);
+    if (!tagisempty(luaH_get(guard->metatable, &key, &slot)) && ttisinteger(&slot) &&
+        (lua_Unsigned)ivalue(&slot) < table->count) {
+        size_t index = (size_t)ivalue(&slot);
+        const TitanReflectNominal *nominal = &table->arena->nominals[index];
+        const TValue *actual = &module->uv[nominal->mt_slot].uv;
+        if (nominal->brand == brand && ttistable(actual) && hvalue(actual) == mt)
+            return table->entries[index];
+    }
+    /* A type can be used in its own initializer, before publication has
+    ** built the index. Use the same canonical metatable and row checks. */
+    if (ttisthread(&guard->uv[1].uv)) {
+        TitanReflectView view;
+        if (titan_reflect_metatable(L, mt, &view))
+            return titan_codec_row(L, table, view.index);
+    }
+    luaL_error(L, "invalid Titan codec metatable");
+    return NULL;
 }
 
 int titan_reflect_callable(lua_State *L, CClosure *fn, TitanReflectView *out) {

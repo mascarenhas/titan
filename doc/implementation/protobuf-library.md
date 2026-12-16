@@ -310,19 +310,31 @@ parts directory serves the selected variant, so variant count does not grow
 that directory. Wider records or payloads stay reflective, whose per-level C
 stack does not grow with field count.
 
-The declaring module emits one `TitanTransferCodec` entry per codec and
-binds the nominal's canonical metatable to it under `TITAN_MT_CODEC`
-([closure transfer metadata](codegen-overview.md#cross-state-closure-transfer-metadata)).
-These layouts and the inline codec runtime in `transfer.h` are generated-code
-ABI that no load-time check covers
-([compiled-module ABI](codegen-overview.md#compiled-module-abi)).
+The declaring module emits one `TitanTransferCodec` entry per codec. In
+ABI 3, the owner's optional `__titan_codecs` resolver branch returns a
+`TitanCodecModule` with the exact reflection arena, its nominal count and
+one entry pointer per nominal in that arena's order. A missing table or a
+null pointer in the vector selects reflection. A different arena, mismatched
+count, wrong kind or name, missing callback, or a codec for a nonpublic or
+partially visible declaration is an error. The initializer needs no separate
+registration call. Publication indexes each canonical metatable in the
+private activation so later lookups take constant time. During initialization
+the owner can already use its metatables through the checked arena; a failed
+or displaced initializer cannot keep that authority. No metatable-supplied
+code address is followed.
+
+The older generated-C provider binds the canonical metatable under
+`TITAN_MT_CODEC` ([closure transfer metadata](codegen-overview.md#cross-state-closure-transfer-metadata)).
+These layouts and the inline codec runtime in `transfer.h` are
+[generated-code ABI](codegen-overview.md#compiled-module-abi).
 `find_generated_codec` reads the binding with raw table reads and returns nil
 when the metatable also has a registered resource codec
 (`transfer.h` `titan_codec_for_metatable`), so resource capabilities keep their
 precedence. Erased generic applications share the one metatable and entry.
 
-The entry's address is the nominal's codec identity tag; no codec path
-compares nominal names. The entry is an element of the declaring module's
+The entry's address is the nominal's codec identity tag. ABI 3 checks the
+qualified name at registration, not on the published lookup path. In the
+generated-C backend the entry is an element of the declaring module's
 `TITAN_MODULE_PRIVATE const` `<prefix>\u2119_transfer_codecs` array, defined
 once in the module's part 0 (internal linkage when the module is unsplit; an
 unexported symbol shared by its parts when it is

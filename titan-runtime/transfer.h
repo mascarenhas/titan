@@ -405,16 +405,28 @@ typedef void (*TitanCodecEncode)(lua_State *L, TitanCodecState *state,
 typedef void (*TitanCodecDecode)(lua_State *L, TitanCodecState *state,
     Udata *module, const uint8_t *data, size_t length, int depth);
 
-/* One immutable entry per generated record or union, emitted beside the
- * module manifest. The declaring module's initializer binds its canonical
- * metatable to the entry address under TITAN_MT_CODEC, beside
- * TITAN_MT_PROJECT/TITAN_MT_CONSTRUCT. */
+/* One immutable entry per eligible record or union. */
 typedef struct TitanTransferCodec {
     const char *name;
     int is_union;
     TitanCodecEncode encode;
     TitanCodecDecode decode;
 } TitanTransferCodec;
+
+#ifdef TITAN_BUILD_ABI3
+/* An optional resolver capability, parallel to the owning arena's nominal
+ * table. NULL at an ordinal selects the reflective path. No metatable value
+ * supplies a code address. */
+#define TITAN_CODECS_SYMBOL "__titan_codecs"
+typedef struct TitanCodecModule {
+    const TitanReflectionModule *arena;
+    size_t count;
+    const TitanTransferCodec *const *entries;
+} TitanCodecModule;
+
+TITAN_RUNTIME_FUNC const TitanTransferCodec *titan_generated_codec(
+    lua_State *L, Table *metatable);
+#endif
 
 /* The latest occurrence of one declared field and its occurrence count. */
 typedef struct TitanCodecField {
@@ -487,24 +499,21 @@ static inline int titan_codec_has_resource(
   return !tagisempty(luaH_get(hvalue(resources), &key, &slot));
 }
 
-/* Resolve a canonical nominal metatable to its bound generated codec. Raw
- * reads only: no allocation, metamethod, or error. NULL selects reflection:
- * no generated codec, or a registered resource capability. */
+/* A resource capability takes precedence over any structural codec. Raw,
+ * stack-neutral reads; a corrupt ABI 3 binding is an error, not a miss. */
 static inline const TitanTransferCodec *titan_codec_for_metatable(
     lua_State *L, const TValue *resources, Table *metatable) {
-  TValue key;
-  TValue slot;
-  if (metatable == NULL) {
-    return NULL;
-  }
+  if (!metatable || titan_codec_has_resource(L, resources, metatable)) return NULL;
+#ifdef TITAN_BUILD_ABI3
+  return titan_generated_codec(L, metatable);
+#else
+  TValue key, slot;
   setpvalue(&key, TITAN_MT_CODEC);
   if (tagisempty(luaH_get(metatable, &key, &slot)) || !ttislightuserdata(&slot)) {
     return NULL;
   }
-  if (titan_codec_has_resource(L, resources, metatable)) {
-    return NULL;
-  }
   return (const TitanTransferCodec *)pvalue(&slot);
+#endif
 }
 
 /* A codec entry is the nominal's identity tag: the declaring module defines

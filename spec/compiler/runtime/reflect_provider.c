@@ -22,7 +22,7 @@ int fixture_reflect_abi(lua_State *L) { lua_pushliteral(L, "3"); return 1; }
 
 /* Module slots and local declaration indexes are not interchangeable. */
 enum { DATA_MT = 0, READ_MT, CHOICE_MT, LABEL_MT, OWNED_MT, POINTER_MT,
-       DATA_GET, NEW_LABEL, MAKE_CHOICE, READ_Z, READ_A, GENERIC_FN, SLOT_COUNT };
+       DATA_GET, NEW_LABEL, MAKE_CHOICE, READ_Z, READ_A, GENERIC_FN, WIRE_MT, SLOT_COUNT };
 enum { GET, NEW, SOME, ZREAD, AREAD, GENERIC, ADAPTER };
 
 static Udata *allocate(lua_State *L, Udata *module, unsigned slot, int count, int tag) {
@@ -57,6 +57,11 @@ static void access_label(lua_State *L, Udata *module, Udata *object, TValue *out
     luaL_error(L, "invalid label access");
   setobj(L, out, &object->uv[0].uv);
 }
+static void access_wire(lua_State *L, Udata *module, Udata *object, TValue *out, int write) {
+  if (write || object->nuvalue != 1 || object->metatable != hvalue(&module->uv[WIRE_MT].uv))
+    luaL_error(L, "invalid wire access");
+  setobj(L, out, &object->uv[0].uv);
+}
 static void project(lua_State *L, Udata *object, lua_Integer index, TValue *out) {
   if (index != 1 && index != 3) luaL_error(L, "projection skipped the private field gap");
   luaL_checkstack(L, 5000, "moving during projection");
@@ -88,6 +93,9 @@ static void construct_choice(lua_State *L, Udata *m, lua_Integer tag, TValue *fi
 }
 static void construct_label(lua_State *L, Udata *m, lua_Integer tag, TValue *fields, TValue *out) {
   construct(L, m, tag, fields, out, LABEL_MT);
+}
+static void construct_wire(lua_State *L, Udata *m, lua_Integer tag, TValue *fields, TValue *out) {
+  construct(L, m, tag, fields, out, WIRE_MT);
 }
 
 /* These entry points are also usable with no reflection data linked. */
@@ -191,7 +199,7 @@ static const TitanTransferModule manifest = {MODULE, COUNT(functions), functions
 ** with the live resolver strings in a single ELF SHF_MERGE section. */
 #define REFLECT_STRINGS(X) \
   X(MOD, MODULE) X(DATA, MODULE ".Data") X(LABEL, MODULE ".Label") \
-  X(CHOICE, MODULE ".Choice") X(READ, MODULE ".Read") \
+  X(CHOICE, MODULE ".Choice") X(READ, MODULE ".Read") X(WIRE, MODULE ".Wire") \
   X(BOX, "Data") X(READER, "Read") X(TYPE_T, "T") X(TYPE_U, "U") \
   X(PHANTOM, "ReflectionPhantomMarker_3ca47601") X(TYPE_X, "X") \
   X(ID, "id") X(ITEM, "item") X(GET_NAME, "get") X(NEW_NAME, "new") \
@@ -282,6 +290,7 @@ static const TitanReflectField fields[] = {
   {ITEM, I, 0, TITAN_REFLECT_FIELD_CONST, access_label},
   {ID, I, 0, TITAN_REFLECT_FIELD_CONST, access_snapshot},
   {ITEM, I, 0, 0, NULL},
+  {ITEM, I, 0, TITAN_REFLECT_FIELD_CONST, access_wire},
 };
 static const TitanReflectVariant variants[] = {{SOME_NAME, 0, ONE(4), SOME}};
 static const TitanReflectCallable callables[] = {
@@ -299,6 +308,8 @@ static const TitanReflectNominal nominals[] = {
    NULL, project, construct_label},
   {READ, TITAN_INTERFACE, TITAN_REFLECT_PUBLIC, READ_MT, 2, 1, ONE(3), EMPTY, {R_Z, 2}, EMPTY,
    NULL, NULL, NULL},
+  {WIRE, TITAN_RECORD, TITAN_REFLECT_PUBLIC, WIRE_MT, NONE, 1, ONE(5), EMPTY, EMPTY, EMPTY,
+   NULL, project, construct_wire},
 };
 static const TitanReflectForeign foreign[] = {
   {UINT, NONE, NONE, NONE, 0, 3, 32, EMPTY, EMPTY, -1, NONE},
@@ -332,10 +343,32 @@ const TitanReflectionModule fixture_arena = {
   TABLE(nominals), TABLE(foreign), TABLE(c_fields), TABLE(owned),
 };
 
+/* The canonical table contains no entry pointer, even on an image with a
+** generated codec. Only this owner's immutable ordinal vector selects it. */
+static void write_wire(lua_State *L, TitanCodecState *state, Udata *object,
+                       const TitanCodecPath *path, int depth) {
+  titan_codec_depth(L, depth);
+  titan_codec_put_varint(L, state->buf, 8, titan_codec_zigzag(ivalue(&object->uv[0].uv)));
+}
+static void read_wire(lua_State *L, TitanCodecState *state, Udata *m,
+                      const uint8_t *bytes, size_t length, int depth) {
+  TitanCodecField field;
+  titan_codec_depth(L, depth);
+  titan_codec_parse(L, bytes, length, &field, 1);
+  if (!field.count) titan_codec_raise(L, "protobuf: missing required field 1");
+  lua_Integer value = titan_codec_get_integer(L, &field);
+  Udata *u = allocate(L, m, WIRE_MT, 1, -1);
+  setivalue(&u->uv[0].uv, value);
+}
+static const TitanTransferCodec wire = {pool.WIRE, 0, write_wire, read_wire};
+static const TitanTransferCodec *const codecs[] = {NULL, NULL, NULL, NULL, &wire};
+const TitanCodecModule fixture_codecs = {&fixture_arena, COUNT(codecs), codecs};
+
 static void *symbols(const char *name) {
   if (!strcmp(name, TITAN_TRANSFER_MANIFEST_SYMBOL)) return (void *)&manifest;
 #ifndef CLOSED
   if (!strcmp(name, TITAN_REFLECTION_SYMBOL)) return (void *)&fixture_arena;
+  if (!strcmp(name, TITAN_CODECS_SYMBOL)) return (void *)&fixture_codecs;
 #endif
   return NULL;
 }
@@ -364,6 +397,12 @@ Udata *fixture_start(lua_State *L, Initializer inspect) {
     lua_rawsetp(L, -2, TITAN_MT_TYPE);
     lua_setiuservalue(L, -2, (int)i + 1);
   }
+  lua_newtable(L);
+  titan_pushmodule(L, m);
+  lua_rawsetp(L, -2, TITAN_MT_MOD);
+  lua_pushinteger(L, TITAN_RECORD);
+  lua_rawsetp(L, -2, TITAN_BRAND);
+  lua_setiuservalue(L, -2, WIRE_MT + 1);
   for (int i = 0; i < ADAPTER; ++i) {
     functions[i].restore(L, m, 0);
     lua_setiuservalue(L, -2, DATA_GET + i + 1);
@@ -375,7 +414,8 @@ Udata *fixture_initialize(lua_State *L) { return fixture_start(L, NULL); }
 
 /* Host values have actual slots and tags, not serialized stand-ins. */
 Udata *fixture_instance(lua_State *L, Udata *m, int kind) {
-  Udata *u = allocate(L, m, (unsigned)kind, kind == READ_MT ? 3 : (kind == CHOICE_MT ? 1 : 2),
+  Udata *u = allocate(L, m, (unsigned)kind,
+                      kind == READ_MT ? 3 : (kind == CHOICE_MT || kind == WIRE_MT ? 1 : 2),
                       kind == CHOICE_MT ? 1 : -1);
   if (kind == READ_MT) {
     setuvalue(L, &u->uv[0].uv, m);

@@ -13,6 +13,7 @@
 extern Udata *fixture_initialize(lua_State *);
 extern Udata *fixture_start(lua_State *, void (*)(lua_State *, Udata *));
 extern Udata *fixture_instance(lua_State *, Udata *, int);
+extern const TitanCodecModule fixture_codecs;
 
 int __wrap_luaL_loadbufferx(lua_State *L, const char *data, size_t size,
                             const char *name, const char *mode) {
@@ -108,6 +109,7 @@ static void inspect_provisional(lua_State *L, Udata *owner) {
   CHECK(!titan_reflect_named(L, TEXT(NAME "Data"), &view));
   CHECK(titan_reflect_metatable(L, hvalue(&owner->uv[0].uv), &escaped));
   CHECK(escaped.module == owner);
+  CHECK(titan_generated_codec(L, hvalue(&owner->uv[12].uv)) == fixture_codecs.entries[4]);
   member(L, &escaped, TITAN_REFLECT_METHOD, 1, "get");
   lua_setfield(L, LUA_REGISTRYINDEX, "escaped");
   luaL_error(L, "failed initializer");
@@ -121,11 +123,18 @@ static int stale_member(lua_State *L) {
   titan_reflect_member(L, &escaped, TITAN_REFLECT_METHOD, 1, &out);
   return 0;
 }
+static int find_codec(lua_State *L) {
+  TValue mt = lua_totvalue(L, 1);
+  titan_generated_codec(L, hvalue(&mt));
+  return 0;
+}
 static void revoked(lua_State *L) {
   TitanReflectView view;
   refuse(L, fail_initializer, 0, "failed initializer");
   CHECK(!titan_reflect_named(L, TEXT(NAME "Data"), &view));
   CHECK(!titan_reflect_metatable(L, hvalue(&escaped.module->uv[0].uv), &view));
+  lua_pushtvalue(L, escaped.module->uv[12].uv);
+  refuse(L, find_codec, 1, "invalid Titan codec owner");
   lua_gc(L, LUA_GCCOLLECT);
   lua_getfield(L, LUA_REGISTRYINDEX, "escaped");
   refuse(L, forged_key, 1, "noncanonical Titan callable owner");
@@ -260,6 +269,54 @@ static void inspect_construction(lua_State *L) {
   lua_settop(L, top);
 }
 
+static void inspect_codec(lua_State *L, Udata *owner) {
+  int top = lua_gettop(L);
+  TitanReflectView view = named(L, NAME "Wire");
+  const TitanReflectNominal *row = &view.arena->nominals[view.index];
+  TValue mt = owner->uv[row->mt_slot].uv;
+  Udata *object = fixture_instance(L, owner, row->mt_slot);
+  TValue value = lua_totvalue(L, -1), none = {0};
+  setnilvalue(&none);
+  CHECK(uvalue(&value) == object && object->metatable == hvalue(&mt));
+  const TitanTransferCodec *codec = titan_codec_find(L, none, value);
+  CHECK(codec && codec == fixture_codecs.entries[view.index]);
+  CHECK(codec == titan_codec_find_metatable(L, none, mt, 0));
+  CHECK(!titan_codec_find_metatable(L, none, mt, 1));
+  CHECK(!titan_generated_codec(L, hvalue(&owner->uv[0].uv))); /* Data has a private field. */
+  CHECK(!titan_generated_codec(L, hvalue(&owner->uv[2].uv))); /* Choice has a private arm. */
+
+  /* No value under a public metatable key is permission to dereference it. */
+  lua_pushtvalue(L, mt);
+  lua_pushlightuserdata(L, (void *)(uintptr_t)1);
+  lua_rawsetp(L, -2, TITAN_MT_CODEC);
+  lua_pop(L, 1);
+  CHECK(titan_codec_find(L, none, value) == codec);
+  lua_newtable(L);
+  TValue resources = lua_totvalue(L, -1);
+  lua_pushtvalue(L, mt);
+  lua_pushboolean(L, 1);
+  lua_rawset(L, -3);
+  CHECK(!titan_codec_find(L, resources, value));
+  CHECK(!titan_codec_find_metatable(L, resources, mt, 0));
+  lua_pop(L, 1);
+
+  uint8_t bytes[12];
+  titan_protobuf_buffer buf;
+  titan_protobuf_buf_init(&buf, bytes, 0, sizeof(bytes), NULL, NULL);
+  titan_codec_encode_root(L, none, none, 0, none, &buf, codec, value);
+  CHECK(buf.length == 2 && bytes[0] == 8 && bytes[1] == 84); /* integer 42 */
+  bytes[1] = 83; /* decode a distinct value, -42 */
+  lua_gc(L, LUA_GCCOLLECT);
+  titan_codec_decode_nominal(L, none, none, none, none, codec, mt, bytes, buf.length, 1);
+  TValue result = lua_totvalue(L, -1), field;
+  CHECK(ttisfulluserdata(&result) && uvalue(&result) != object &&
+        uvalue(&result)->metatable == hvalue(&mt));
+  titan_reflect_field(L, uvalue(&result), 1, &field, 0);
+  CHECK(ttisinteger(&field) && ivalue(&field) == -42);
+  CHECK(lua_gettop(L) == top + 2);
+  lua_settop(L, top);
+}
+
 static void inspect_types(lua_State *L, Udata *owner) {
   TitanReflectView view;
   CClosure *fn = clCvalue(&owner->uv[11].uv);
@@ -363,15 +420,18 @@ static void inspect_types(lua_State *L, Udata *owner) {
 static const TitanTransferModule no_entries = {"probe.empty", 0, NULL};
 static const TitanRuntimeModule empty = {.name = "probe.empty", .transfer = &no_entries};
 static const TitanReflectionModule *candidate;
+static const TitanCodecModule *candidate_codecs;
 static void *resolve(const char *name) {
   if (!strcmp(name, TITAN_TRANSFER_MANIFEST_SYMBOL)) return (void *)&no_entries;
   if (!strcmp(name, TITAN_REFLECTION_SYMBOL)) return (void *)candidate;
+  if (!strcmp(name, TITAN_CODECS_SYMBOL)) return (void *)candidate_codecs;
   return NULL;
 }
 static int read_empty(lua_State *L) {
   TitanReflectView view;
   CHECK(titan_reflect_named(L, TEXT("probe.empty.Empty"), &view));
   CHECK(view.module->nuvalue == 1 && view.index == 0);
+  CHECK(!titan_generated_codec(L, hvalue(&view.module->uv[0].uv)));
   return 0;
 }
 static int install_empty(lua_State *L) {
@@ -456,6 +516,33 @@ static void invalid_rows(void) {
     CHECK(lua_gettop(L) == 0);
     lua_close(L);
   }
+  for (int test = 0; test < 8; ++test) {
+    lua_State *L = luaL_newstate();
+    TitanReflectNominal nominal = valid;
+    TitanReflectionModule arena = {.transfer = &no_entries, .strings = strings, .string_count = 2,
+                                   .nominals = &nominal, .nominal_count = 1};
+    TitanTransferCodec codec = *fixture_codecs.entries[4];
+    codec.name = "probe.empty.Empty";
+    const TitanTransferCodec *row = &codec;
+    TitanCodecModule codecs = {&arena, 1, &row};
+    candidate = &arena;
+    candidate_codecs = &codecs;
+    const char *message = "invalid Titan generated codec";
+    switch (test) {
+      case 0: codecs.arena = fixture_codecs.arena; message = "codec inventory"; break;
+      case 1: codecs.count = 0; message = "codec inventory"; break;
+      case 2: codecs.entries = NULL; message = "codec inventory"; break;
+      case 3: codec.name = "probe.empty.Other"; message = "codec name"; break;
+      case 4: codec.is_union = 1; break;
+      case 5: codec.encode = NULL; break;
+      case 6: nominal.declared_count = 1; break;
+      case 7: nominal.flags = 0; break;
+    }
+    refuse(L, install_empty, 0, message);
+    CHECK(!titan_path_push_canonical_module(L, TEXT("probe.empty")));
+    lua_close(L);
+  }
+  candidate_codecs = NULL;
   candidate = NULL;
 }
 #endif
@@ -481,7 +568,10 @@ static int run(void) {
   lua_pushinteger(L, TITAN_RECORD);
   lua_rawsetp(L, -2, TITAN_BRAND);
   CHECK(!titan_reflect_metatable(L, hvalue(s2v(L->top.p - 1)), &miss));
-  lua_pop(L, 1);
+  lua_pushconstlightuserdata(L, fixture_codecs.entries[4]);
+  lua_rawsetp(L, -2, TITAN_MT_CODEC);
+  refuse(L, find_codec, 1, "invalid Titan codec metatable");
+  inspect_codec(L, owner);
   inspect_types(L, owner);
   inspect_record(L, owner);
   inspect_construction(L);
@@ -491,6 +581,7 @@ static int run(void) {
   CHECK(named(T, NAME "Read").arena == named(L, NAME "Read").arena);
   lua_close(L);
   inspect_record(T, fixture_initialize(T));
+  inspect_codec(T, fixture_initialize(T));
   L = T;
   CHECK(!titan_path_push_canonical_module(L, TEXT("titan.protobuf")) && lua_gettop(L) == 0);
   printf("ABI 3 reflection: two states, generic erasure, callbacks, C recursion, %d refusals\n", refusals);
