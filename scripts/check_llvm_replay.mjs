@@ -97,6 +97,10 @@ for (const triple of [linux, wasm, 'arm64-apple-macosx14.0.0', 'x86_64-w64-windo
     assert.match(dwarf, /DW_TAG_inlined_subroutine/);
     assert.match(dwarf, /sink\.titan/);
     assert(result.object.includes(payload));
+    const section = triple.includes('-apple-') ? '__TEXT,__titanmeta' :
+      triple.includes('-windows-') ? '.ttmeta' : '.titan.meta';
+    assert(result.ir.includes(`section "${section}", align 1`));
+    assert(result.object.includes(Buffer.from(section.split(',').at(-1))));
     const obj = join(root, `${id}.o`);
     writeFileSync(obj, result.object);
     const exe = join(root, id);

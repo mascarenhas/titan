@@ -256,8 +256,11 @@ static const char *global(Job *j, Reader *r) {
     LLVMSetGlobalConstant(g, 1);
     LLVMSetAlignment(g, align);
     visibility(j, g, linkage);
-    if (section == TLB_METADATA)
-        LLVMSetSection(g, strstr(LLVMGetTarget(j->module), "-apple-") ? "__TEXT,__titanmeta" : ".titan.meta");
+    if (section == TLB_METADATA) {
+        const char *triple = LLVMGetTarget(j->module);
+        LLVMSetSection(g, strstr(triple, "-apple-") ? "__TEXT,__titanmeta" :
+                          strstr(triple, "-windows-") ? ".ttmeta" : ".titan.meta");
+    }
     out->ref = g;
     out->type = TLB_POINTER;
     out->extent = 8;
