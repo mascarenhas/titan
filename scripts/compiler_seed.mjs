@@ -85,13 +85,17 @@ export async function openCompiler(bundleDir, manifestPath, expectedDigest, work
 
 async function runner({ default: create, compile }, worker, legacy) {
   const bundle = await compile();
-  async function invoke({ pack, inputs, approved = [], args, sdk, query, clang, resources, systemIncludes = [] }, inspect, onArchive) {
+  async function invoke({ pack, inputs, approved = [], args, sdk, query, clang, resources, systemIncludes = [], cwd }, inspect, onArchive) {
     if (!legacy && approved.length) throw new Error('legacy approvals require the private S1 compiler');
     // Clang jobs share the host's approved header roots. The guest sees
     // authored files and a manifest, not a filesystem bridge to those roots.
     const files = new Map(inputs);
     const manifestRoot = query ? resolve(pack) : '/pack';
     const env = {};
+    if (cwd !== undefined) {
+      if (typeof cwd !== 'string' || cwd.includes('\0')) throw new Error('invalid compiler working directory');
+      env.TITAN_JOB_CWD = cwd;
+    }
     if (query) {
       if (!clang || !resources) throw new Error('Clang queries require a driver and resource directory');
       env.TITAN_CLANG = clang;
@@ -142,7 +146,7 @@ async function runner({ default: create, compile }, worker, legacy) {
     if (!planned) throw new Error('provider job did not create an archive');
     return { files, planned };
   };
-  run.inspect = ({ pack, inputs, approved, root, supportOnly = false, planned }) => {
+  run.inspect = ({ pack, inputs, approved, root, supportOnly = false, planned, cwd }) => {
     const args = [];
     if (root) args.push('--provider-root', root);
     if (supportOnly) args.push('--support-only');
@@ -157,7 +161,7 @@ async function runner({ default: create, compile }, worker, legacy) {
       }
     }
     args.push('--', ...inputs.keys());
-    return invoke({ pack, inputs: files, approved, args }, true);
+    return invoke({ pack, inputs: files, approved, args, cwd }, true);
   };
   return run;
 }

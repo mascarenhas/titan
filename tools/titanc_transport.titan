@@ -19,6 +19,11 @@ local function directory(filename: string)
   for i = #missing, 1, -1 do fs.mkdir(missing[i]) end
 end
 
+local function input_path(name: string): boolean
+  return path.is_absolute(name) and path.normalize(name) == name and
+         name ~= "/out" and strings.sub(name, 1, 5) ~= "/out/"
+end
+
 local function stage(admit: (function(const {string}))?)
   const input = strings.writer()
   defer input:close()
@@ -43,13 +48,19 @@ local function stage(admit: (function(const {string}))?)
   for _ = 1, total as integer do
     const raw, data, next = strings.unpack("<s4s4", bytes, at)
     const name = raw as string
-    if path.normalize(name) ~= name or not path.is_absolute(name) or name == "/out" or
-       strings.sub(name, 1, 5) == "/out/" or fs.lstat(name) then raise "invalid compiler input name: " .. name end
+    if not input_path(name) or fs.lstat(name) then raise "invalid compiler input name: " .. name end
     directory(name)
     fs.write_file(name, data as string)
     at = next as integer
   end
   if at ~= #bytes + 1 then raise "trailing compiler input bytes" end
+  -- Preserve relative source spellings while quoted C includes resolve
+  -- beside their physical owner in the host's corresponding input tree.
+  const cwd? = os.getenv("TITAN_JOB_CWD")
+  if cwd then
+    if not input_path(cwd) then raise "invalid compiler working directory: " .. cwd end
+    os.chdir(cwd)
+  end
 end
 
 local function collect()

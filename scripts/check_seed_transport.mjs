@@ -19,10 +19,10 @@ mkdirSync(root, { recursive: true });
 
 // Bypass the host-side inventory checks: the metered *guest* must reject a
 // nonzero approval count before touching its CLI or looking at any files.
-async function refuse(input, message) {
+async function refuse(input, message, env = {}) {
   let sent = false;
   const stdout = [], stderr = [];
-  const app = image.default({ ...compiled, requireTrace: true,
+  const app = image.default({ ...compiled, requireTrace: true, env,
     stdin() { if (sent) return null; sent = true; return input; },
     stdout(bytes) { stdout.push(Buffer.from(bytes)); }, stderr(bytes) { stderr.push(Buffer.from(bytes)); } });
   try {
@@ -37,6 +37,9 @@ const frame = (count, files, ...payload) => Buffer.concat([Buffer.from('TS1\x01'
 await refuse(frame(1, 0, Buffer.alloc(32)), /legacy approvals require the private S1 compiler/);
 await refuse(frame(0, 65536), /invalid compiler input header/);
 await refuse(frame(0, 0, word(1)), /trailing compiler input bytes/);
+for (const cwd of ['relative', '/src/..', '/out', '/out/foreign']) {
+  await refuse(frame(0, 0), /invalid compiler working directory/, { TITAN_JOB_CWD: cwd });
+}
 for (const name of ['relative', '/src/../fake', '/out/forged.a', '/src/repeated']) {
   const row = [word(name.length), Buffer.from(name), word(0)];
   await refuse(frame(0, 2, ...row, ...row), /invalid compiler input name/);
