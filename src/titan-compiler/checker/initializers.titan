@@ -56,7 +56,9 @@ local function Initializer:call(plan: CallPlan, exposed: boolean): string?
   case plan.callee
   when direct(fn) then
     generated = self.state:allocation_site(fn) ~= nil
-    if not generated and fn.module == self.state.module.name and not (fn.owner and is_interface(fn.owner)) then
+    -- A module function was already reported where its name was read.
+    const owner? = fn.owner
+    if not generated and fn.module == self.state.module.name and owner and not is_interface(owner) then
       self:reject(dependency)
     end
   when raw(fn) then if fn.module == self.state.module.name then self:reject(dependency) end

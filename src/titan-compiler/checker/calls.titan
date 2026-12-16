@@ -13,7 +13,10 @@ local function Frame:callee(expr: syntax.Expr, checked: Expression?, received: E
     if not base or not method then return nil, nil, nil, nil, nil end
     return Callee.direct(method), method.declared, method, base, nil
   when member(receiver, name) then
-    if self:is_ffi(receiver) then return self:ffi_target(name), nil, nil, nil, nil end
+    if self:is_ffi(receiver) then
+      const target?, object = self:ffi_target(name)
+      if not object then return target, nil, nil, nil, nil end
+    end
   end
   const raw? = self:raw_designator(expr, true)
   if raw then

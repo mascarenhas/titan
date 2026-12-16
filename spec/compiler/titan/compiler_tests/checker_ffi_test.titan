@@ -1932,3 +1932,395 @@ end
     "test.titan:12:10: type error: C enum type 'foreign ffi_wide_enum' " .. carrier .. "\n", nil)
   if out.text ~= "" then raise out.text end
 end
+
+-- S0 declaration_order_spec.lua: module-variable initializers over imported C
+-- constants, values and calls, which never reach this module's own
+-- declarations, including its local foreign functions.
+function test_initializer_c_cases(_: test.Context)
+  const out = Mismatches("")
+  -- declaration_order/235_1
+  out:module([[foreign import "limits.h"
+foreign import "stdlib.h"
+local maximum: integer = ffi.LLONG_MAX as integer
+const native_maximum = ffi.INT_MAX
+const magnitude: integer = ffi.abs(-7)
+const layout = foreign int.sizeof + foreign int.alignof
+local values = {ffi.abs(-1) as integer, ffi.INT_MAX as integer}
+foreign import "module_initializers.h"
+const enumeration: integer = ffi.INITIALIZER_ENUM
+local macro: integer = ffi.INITIALIZER_MACRO
+const foreign_value: integer = ffi.initializer_value
+local field: integer = ffi.initializer_object.number
+const element: integer = ffi.initializer_array[1]
+local indirect: integer = ffi.initializer_pointer(3)
+local pointer = ffi.initializer_pointer
+local owned = foreign int.new_array(ffi.initializer_count())
+]],
+             [[]], nil)
+  -- declaration_order/257_1
+  out:module([[foreign import "stdlib.h"
+const magnitude: integer = ffi.abs(-7)
+]],
+             [[]], nil)
+  -- declaration_order/405_1
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = seed
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_10
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+const bad = own
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_11
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = {own}
+]],
+             [[test.titan:11:14: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_12
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = Box.new
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_13
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = Box.make()
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_14
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = Alias.make()
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_15
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = Alias.make
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_16
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = Box(1):read()
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_17
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = Box(seed)
+]],
+             [[test.titan:11:17: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_18
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = Box {number = seed}
+]],
+             [[test.titan:11:27: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_19
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = ffi.abs(seed)
+]],
+             [[test.titan:11:21: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_2
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = fixed
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_20
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = {...values}
+]],
+             [[test.titan:11:17: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_21
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = {...{1, 2}[seed, 2]}
+]],
+             [[test.titan:11:24: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_22
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = (...{1, 2}[1, seed])
+]],
+             [[test.titan:11:27: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_23
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = own_foreign()
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_24
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = own_foreign as foreign function(): int
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_3
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = {seed + 1}
+]],
+             [[test.titan:11:14: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_4
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad: {integer: integer} = {[seed] = 1}
+]],
+             [[test.titan:11:35: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_5
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = seed as float
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_6
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = seed is integer
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_7
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad: integer = values[1]
+]],
+             [[test.titan:11:22: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_8
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad: integer = ({1, 2})[seed]
+]],
+             [[test.titan:11:31: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  -- declaration_order/405_9
+  out:module([[    foreign import "stdlib.h"
+    local seed = 1
+    const fixed = 2
+    local values = {1, 2}
+    record Box number: integer end
+    type Alias = Box
+    function own(): integer return seed end
+    local foreign function own_foreign(): int return 1 end
+    function Box.make(): Box return {number = seed} end
+    function Box:read(): integer return self.number end
+local bad = own()
+]],
+             [[test.titan:11:13: type error: module variable initializer cannot reference this module's variables, functions, or methods
+]], nil)
+  if out.text ~= "" then raise out.text end
+end

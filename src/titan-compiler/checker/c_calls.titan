@@ -5,27 +5,29 @@ local function Frame:is_ffi(receiver: syntax.Expr): boolean
   end
 end
 
-local function Frame:ffi_target(name: syntax.Identifier): Callee?
+-- A C function is called directly. The second result says the name is a C
+-- object holding a function pointer, which the caller reads and calls through.
+local function Frame:ffi_target(name: syntax.Identifier): (Callee?, boolean)
   const probe? = self.state.probe
   if probe and probe:matches(name.span) then
     self:ffi_members(probe)
-    return nil
+    return nil, false
   end
   const question = cmodel.Query.value_name(name.text, name.span)
   const decl? = self.state:question(question)
-  if not decl then return nil end
+  if not decl then return nil, false end
   if is_type(decl) then
     self.state:problem(name.span, "MissingMember", "member '" .. name.text .. "' not found inside module 'ffi'")
-    return nil
+    return nil, false
   end
   case cmodel.normalized(decl.ty)
   when function_type(proto) then
     const adapter = cmodel.Adapter.forward(self.state:bridge_name(), decl.origin, proto, {})
-    return Callee.foreign(adapter, nil)
-  else
-    self.state:problem(name.span, "NotCallable", "'ffi." .. name.text .. "' is not a function")
-    return nil
+    return Callee.foreign(adapter, nil), false
   end
+  if c_prototype(decl.ty) then return nil, true end
+  self.state:problem(name.span, "NotCallable", "'ffi." .. name.text .. "' is not a function")
+  return nil, false
 end
 
 local function Frame:ffi_members(probe: Probe)

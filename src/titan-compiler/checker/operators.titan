@@ -27,6 +27,19 @@ local function State:same_application(owner: types.Owner, a: const {types.Type},
   return true
 end
 
+-- Name the operand that keeps a relational expression from being numeric or
+-- textual, judged against the other operand.
+local function relational(x: types.Type, y: types.Type): string
+  const left, right = numeric(x) or c_number(x), numeric(y) or c_number(y)
+  const text, other = x:same(string_type), y:same(string_type)
+  if right and not left then return "left hand side of relational expression is a " .. x:display() .. " instead of a number" end
+  if left and not right then return "right hand side of relational expression is a " .. y:display() .. " instead of a number" end
+  if other and not text then return "left hand side of relational expression is a " .. x:display() .. " instead of a string" end
+  if text and not other then return "right hand side of relational expression is a " .. y:display() .. " instead of a string" end
+  if x:same(y) then return "trying to use relational expression with two " .. x:display() .. " values" end
+  return "trying to use relational expression with " .. x:display() .. " and " .. y:display()
+end
+
 local function State:comparable(a: types.Type, b: types.Type): types.Comparison?
   const x, y = a:required(), b:required()
   if (c_number(x) and (c_number(y) or numeric(y))) or (c_number(y) and numeric(x)) then return types.Comparison.foreign() end
@@ -84,10 +97,7 @@ local function State:compare(span: source.Span, op: syntax.BinaryOp, a: Expressi
     const x, y = a.ty:required(), b.ty:required()
     if not ((numeric(x) and numeric(y)) or (x:same(string_type) and y:same(string_type)) or
             (c_number(x) and c_number(y)) or (c_number(x) and numeric(y)) or (numeric(x) and c_number(y))) then
-      const valid = numeric(x) or x:same(string_type) or c_number(x)
-      const side, found = valid and "right" or "left", valid and y or x
-      self:problem(span, "OperandType", side .. " hand side of relational expression is a " .. found:display() ..
-                   " instead of a number or string")
+      self:problem(span, "OperandType", relational(x, y))
       return nil
     end
     a = self:adjust(a, x, "comparison")

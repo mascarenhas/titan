@@ -30,10 +30,10 @@ const cases = mode
     'raw_automatic_extent_and_character_array', 'raw_numeric_loop', 'rvalue_field_const_address', 'scope_adoption',
     'stable_subobject_address', 'variadic_witness']
   : ['aggregate_plans', 'c_completion', 'callable_c_boundaries', 'callback_and_aliases', 'character_identity', 'closed_completion', 'counter_calls',
-    'foreign_diagnostics', 'generic_transient_argument', 'interface_c_signatures', 'named_available',
-    'named_bad_labels', 'named_indirect', 'named_positional_arity', 'named_record_omissions', 'named_unavailable',
-    'named_variadic', 'qualified_storage', 'query_recovery', 'semantic_c_cases', 'transitive_copies',
-    'variadic_and_layout_closure', 'wide_enum_carriers'];
+    'foreign_diagnostics', 'generic_transient_argument', 'initializer_c_cases', 'interface_c_signatures',
+    'named_available', 'named_bad_labels', 'named_indirect', 'named_positional_arity', 'named_record_omissions',
+    'named_unavailable', 'named_variadic', 'qualified_storage', 'query_recovery', 'semantic_c_cases',
+    'transitive_copies', 'variadic_and_layout_closure', 'wide_enum_carriers'];
 const expected = cases.map(name => `${suite}.test_${name}`);
 
 function check(host, destination, status, output) {
