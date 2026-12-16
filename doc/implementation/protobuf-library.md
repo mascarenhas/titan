@@ -885,14 +885,17 @@ and metered input has no packet authority.
 ```text
 DecodeBudget.new(work: integer, elements: integer, allocation_bytes: integer,
                  max_depth: integer): DecodeBudget
+DecodeBudget:charge(work: integer, bytes: integer)
 deserialize_metered(bytes: string, descriptor: reflect.Type,
                     budget: DecodeBudget): value
 ```
 
 One job shares the budget across the directory and its pages. The three
 remaining counters are private; the depth ceiling is constant. Negative
-limits fail construction. Each charge checks the remaining allowance before
-subtracting. Failure raises immediately and never refunds previous charges.
+limits fail construction. The compiler charges its own framing, checksums,
+and graph materialization through `:charge` on that same budget. A charge
+rejects negative amounts and checks both allowances before subtracting
+either. Failure raises immediately and never refunds previous charges.
 
 * **Work.** Prepay each message scan by its byte length, including unknown
   fields, groups, malformed input, and overwritten occurrences. Nested and

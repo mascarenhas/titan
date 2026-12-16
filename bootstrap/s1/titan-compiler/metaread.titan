@@ -20,6 +20,8 @@ end
 record Reader
   local const manifest: {string: boolean}
   local admitted: boolean
+  local work: integer
+  local allocation_bytes: integer
 end
 
 function Reader.new(work: integer, elements: integer, allocation_bytes: integer,
@@ -28,12 +30,23 @@ function Reader.new(work: integer, elements: integer, allocation_bytes: integer,
     raise "protobuf: negative decode budget"
   end
   if approved == nil then raise "metadata: S1 manifest not installed" end
-  return { manifest = approved, admitted = false }
+  return { manifest = approved, admitted = false, work = work,
+           allocation_bytes = allocation_bytes }
 end
 
 function Reader:admit(envelope_digest: string): boolean
   self.admitted = self.manifest[envelope_digest] == true
   return self.admitted
+end
+
+-- The old codec handles only runner-approved input. Outer framing and graph
+-- operations remain bounded even when a candidate has not yet been admitted.
+function Reader:charge(work: integer, allocation_bytes: integer)
+  if work < 0 or allocation_bytes < 0 then raise "protobuf: negative decode charge" end
+  if work > self.work then raise "protobuf: decode work limit exceeded" end
+  if allocation_bytes > self.allocation_bytes then raise "protobuf: decode allocation limit exceeded" end
+  self.work = self.work - work
+  self.allocation_bytes = self.allocation_bytes - allocation_bytes
 end
 
 function Reader:decode(bytes: string, descriptor: reflect.Type): value

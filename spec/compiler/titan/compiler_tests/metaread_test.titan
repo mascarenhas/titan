@@ -7,6 +7,19 @@ record Page
   const rows: const {integer}
 end
 
+function test_graph_and_wire_share_charges(_: test.Context)
+  const reader = metaread.Reader(1024, 1, 16384, 3)
+  const descriptor = reflect.Type.is_named(reflect.NamedType("compiler_tests.metaread_test.Page"))
+  reader:charge(1024, 0)
+  do
+    reader:decode("\10\3\26\1\2", descriptor)
+  catch
+    test.assert(error == "protobuf: decode work limit exceeded")
+    return
+  end
+  raise "a wire read did not pay for framing"
+end
+
 function test_pages_share_job_budget(_: test.Context)
   const reader = metaread.Reader(1024, 1, 16384, 3)
   const descriptor = reflect.Type.is_named(reflect.NamedType("compiler_tests.metaread_test.Page"))

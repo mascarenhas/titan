@@ -545,6 +545,7 @@ return {
         ["titan.protobuf"] = {
             { "DecodeBudget", "implemented", "protobuf.tests.test_metered_work_and_allocation" },
             { "DecodeBudget.new", "implemented", "protobuf.tests.test_metered_work_and_allocation" },
+            { "DecodeBudget:charge", "implemented", "protobuf.tests.test_metered_work_and_allocation" },
             { "PortableCodec", "implemented", "protobuf.tests" },
             { "PortableCodec:decode", "implemented", "protobuf.tests" },
             { "PortableCodec:describe", "implemented", "protobuf.tests" },

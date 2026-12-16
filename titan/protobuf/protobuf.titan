@@ -1109,7 +1109,9 @@ function DecodeBudget.new(work: integer, elements: integer, allocation_bytes: in
            max_depth = max_depth }
 end
 
-local function DecodeBudget:charge(work: integer, bytes: integer)
+--- Charge framing and graph work against the same job as the wire decoder.
+function DecodeBudget:charge(work: integer, bytes: integer)
+  if work < 0 or bytes < 0 then raise "protobuf: negative decode charge" end
   if work > self.work then raise "protobuf: decode work limit exceeded" end
   if bytes > self.allocation_bytes then raise "protobuf: decode allocation limit exceeded" end
   self.work = self.work - work

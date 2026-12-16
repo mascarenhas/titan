@@ -17,6 +17,10 @@ function Reader:admit(envelope_digest: string): boolean
   return true
 end
 
+function Reader:charge(work: integer, allocation_bytes: integer)
+  self.budget:charge(work, allocation_bytes)
+end
+
 function Reader:decode(bytes: string, descriptor: reflect.Type): value
   return protobuf.deserialize_metered(bytes, descriptor, self.budget)
 end

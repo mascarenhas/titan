@@ -1010,9 +1010,9 @@ inventory is the authority for each member.
 | `thread` | yes, from `titan/thread/*.browser.titan`, shared `group.titan`, and `thread.browser.h` (all 53 members) | none | `thread.tests` (run under `--cross-origin-isolated` by `spec/coder/browser_thread_spec.lua`, plus cross-engine `spec/browser/thread.test.mjs`) | reads image identity tag and 128-bit `capKey`, installs `_TITAN_THREAD_BOOTSTRAP`, registers channel resources and cross-worker transfer provider | `channel_retain_sender_native`, `channel_retain_receiver_native`, `channel_release_sender_native`, `channel_release_receiver_native` |
 
 The table (together with `fs` and `sqlite3`) covers all twenty-three shared
-browser modules (17 complete and 6 subsets: 1012 public provider declarations—
+browser modules (17 complete and 6 subsets: 1013 public provider declarations—
 including fields and variants—reported by `scripts/check_browser_stdlib.lua
-inventory`, backed by 750 member status rows and 94 absent members in
+inventory`, backed by 751 member status rows and 94 absent members in
 `scripts/browser_stdlib_inventory.lua`). The provider's browser-only
 `titan.browser` has no native counterpart; its owners and tests are described
 in [browser bridge runtime](browser-bridge.md#test-layers).

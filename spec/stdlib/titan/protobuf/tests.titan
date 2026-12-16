@@ -4413,6 +4413,16 @@ end
 
 function test_metered_work_and_allocation(_: test.Context)
   const target = descriptor(IntegerValue(0))
+  const shared = protobuf.DecodeBudget(1000, 0, 8192, 3)
+  expect_path(function () shared:charge(-1, 0) end, "protobuf: negative decode charge")
+  expect_path(function () shared:charge(0, -1) end, "protobuf: negative decode charge")
+  expect_path(function () shared:charge(1000, 8193) end, "protobuf: decode allocation limit exceeded")
+  shared:charge(1000, 8192)
+  expect_path(function () protobuf.deserialize_metered("\8\2", target, shared) end,
+              "protobuf: decode work limit exceeded")
+  const read = protobuf.DecodeBudget(1000, 0, 8192, 3)
+  protobuf.deserialize_metered("\8\2", target, read)
+  expect_path(function () read:charge(0, 8192) end, "protobuf: decode allocation limit exceeded")
   expect_path(function () protobuf.DecodeBudget(1, -1, 0, 0) end,
     "protobuf: negative decode budget")
   expect_path(function ()
