@@ -307,24 +307,37 @@ function test_browser_sessions_isolate_catalogs_completion_and_refuse_build(_: t
   const spec = browser_spec(false, "a")
   const lin = linux_spec("b")
 
-  -- 1. L82: two browser sessions differing only in provider zi.a catalog stay completely isolated.
-  const zi_a = wasm_ar(spec, {{"zi", "function from_a(): integer return 1 end\n"}})
-  const zi_b = wasm_ar(spec, {{"zi", "function from_b(): string return 'b' end\n"}})
-  const files = resolver.memory({
-    ["bin_a/zi.a"] = zi_a,
-    ["bin_b/zi.a"] = zi_b,
-    ["src/use_a.titan"] = 'local z = import "zi"\nfunction f(): integer return z.from_a() end\n',
-    ["src/use_b.titan"] = 'local z = import "zi"\nfunction f(): string return z.from_b() end\n',
+  -- 1. L82: two browser sessions using the EXACT SAME logical path bin/zi.a and same member name
+  -- zi.v() (integer vs string) stay completely isolated across repeated alternation!
+  const zi_int = wasm_ar(spec, {{"zi", "function v(): integer return 1 end\n"}})
+  const zi_str = wasm_ar(spec, {{"zi", "function v(): string return 'b' end\n"}})
+  const use_int = 'local z = import "zi"\nfunction f(): integer return z.v() end\n'
+  const use_str = 'local z = import "zi"\nfunction f(): string return z.v() end\n'
+  const files_a = LockedFiles(resolver.memory({
+    ["bin/zi.a"] = zi_int,
+    ["src/use_int.titan"] = use_int,
+    ["src/use_str.titan"] = use_str,
+  }), false)
+  const files_b = resolver.memory({
+    ["bin/zi.a"] = zi_str,
+    ["src/use_int.titan"] = use_int,
+    ["src/use_str.titan"] = use_str,
   })
-  const sess_a = expect_ok(driver.open(driver.Config({"src"}, {"bin_a"}, nil, nil), files, spec))
-  const sess_b = expect_ok(driver.open(driver.Config({"src"}, {"bin_b"}, nil, nil), files, spec))
-  test.assert(#expect_ok(sess_a:analyze(analysis.Request({"use_a"}, {}), active)).issues == 0, "sess_a resolves from_a")
-  test.assert(#expect_ok(sess_b:analyze(analysis.Request({"use_b"}, {}), active)).issues == 0, "sess_b resolves from_b")
-  test.assert(#expect_ok(sess_a:analyze(analysis.Request({"use_b"}, {}), active)).issues > 0, "sess_a must not see bin_b")
-  test.assert(#expect_ok(sess_b:analyze(analysis.Request({"use_a"}, {}), active)).issues > 0, "sess_b must not see bin_a")
+  const sess_a = expect_ok(driver.open(driver.Config({"src"}, {"bin"}, nil, nil), files_a, spec))
+  const sess_b = expect_ok(driver.open(driver.Config({"src"}, {"bin"}, nil, nil), files_b, spec))
+  for _ = 1, 2 do
+    test.assert(#expect_ok(sess_a:analyze(analysis.Request({"use_int"}, {}), active)).issues == 0, "sess_a integer zi.v()")
+    const b_on_int = expect_ok(sess_b:analyze(analysis.Request({"use_int"}, {}), active)).issues
+    test.assert(#b_on_int == 1 and issue_label(b_on_int[1]) == "TypeMismatch", "sess_b must reject integer return")
+    test.assert(#expect_ok(sess_b:analyze(analysis.Request({"use_str"}, {}), active)).issues == 0, "sess_b string zi.v()")
+    const a_on_str = expect_ok(sess_a:analyze(analysis.Request({"use_str"}, {}), active)).issues
+    test.assert(#a_on_str == 1 and issue_label(a_on_str[1]) == "TypeMismatch", "sess_a must reject string return")
+  end
 
-  -- 2. L299: analysis-only session (services == nil) refuses build publication with AnalysisOnly.
-  const req = build.Request({"use_a"}, "out", build.Product.objects(), false)
+  -- 2. L299: analysis-only session (services == nil) refuses build publication with AnalysisOnly
+  -- with ZERO backing file access!
+  files_a.locked = true
+  const req = build.Request({"use_int"}, "out", build.Product.objects(), false)
   expect_failed(sess_a:build(req, active), "AnalysisOnly")
   sess_a:close()
   sess_b:close()
@@ -362,6 +375,7 @@ function test_browser_sessions_isolate_catalogs_completion_and_refuse_build(_: t
   const g_wrong = expect_ok(resolver.resolve(f_wrong, {"src"}, spec, analysis.Request({"app"}, {}), nil, active,
       resolver.Providers(f_wrong, {"reloc"}, spec, true, metadata.reader())))
   test.assert(#g_wrong:diagnostics() > 0, "wrong-target ELF archive must fail under Wasm target")
+  test.assert(issue_label(g_wrong:diagnostics()[1]) == "InvalidObject", issue_label(g_wrong:diagnostics()[1]))
   test.assert(issue_path(g_wrong:diagnostics()[1]) == "reloc/titan.a", issue_path(g_wrong:diagnostics()[1]))
 end
 
@@ -523,11 +537,17 @@ function test_browser_recipe_and_archive_policy_identity(_: test.Context)
   const e2, k_val2 = run_build(br_val, "1", build.Product.library())
   test.assert(e2 == 0 and k_val2 == k_val, "warm browser validation must reuse")
 
-  -- Switching to browser production invalidates object AND changes link_key!
+  -- L1129a: changing pack.build_key ALONE (same TargetSpec) invalidates object & changes link_key!
+  const e2b, k_bkey = run_build(br_val, "2", build.Product.library())
+  test.assert(e2b == 1 and k_bkey ~= k_val, "changing pack.build_key alone must invalidate object & link key")
+
+  -- L1129b: changing TargetSpec ALONE (validation -> production, same pack.build_key "2") invalidates object & link_key!
   const e3, k_prod = run_build(br_prod, "2", build.Product.library())
-  test.assert(e3 == 1 and k_prod ~= k_val, "browser production profile must invalidate validation object & link key")
+  test.assert(e3 == 1 and k_prod ~= k_bkey and k_prod ~= k_val,
+              "changing browser TargetSpec alone must invalidate validation object & link key")
 
   -- Native Linux target has distinct link key and refuses to reuse browser object!
   const e4, k_lin = run_build(lin, "3", build.Product.library())
-  test.assert(e4 == 1 and k_lin ~= k_val and k_lin ~= k_prod, "native target must not reuse browser object or link key")
+  test.assert(e4 == 1 and k_lin ~= k_val and k_lin ~= k_bkey and k_lin ~= k_prod,
+              "native target must not reuse browser object or link key")
 end

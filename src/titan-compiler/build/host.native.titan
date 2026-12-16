@@ -108,9 +108,81 @@ local function Transaction:pack_assets(args: {string}, assets: const {target.Ass
   end
 end
 
+local function is_word_byte(b: integer): boolean
+  return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+end
+
+local function is_binaryen_133(raw: string): boolean
+  local start = 1
+  while true do
+    const pos?, stop? = strings.find(raw, "version 133", start)
+    if not pos or not stop then return false end
+    const left_ok = (pos as integer) == 1 or not is_word_byte(strings.byte(raw, (pos as integer) - 1))
+    const right_ok = (stop as integer) == #raw or not is_word_byte(strings.byte(raw, (stop as integer) + 1))
+    if left_ok and right_ok then return true end
+    start = (pos as integer) + 1
+  end
+end
+
+local function spawn_tool(program: string, args: {string}, inherit: boolean): os.Process
+  if inherit then
+    return os.spawn(program, args, os.with_parent_stdout, os.with_parent_stderr)
+  end
+  return os.spawn(program, args)
+catch
+  if not (error is async.OperationError) then raise end
+  const err: async.OperationError = error
+  raise Stop.failed({issue(diagnostic.Stage.link(), program, "ToolNotFound",
+    "cannot run '" .. program .. "': " .. err.name .. ": " .. err.message)})
+end
+
+local function check_binaryen_version(program: string, cancel: diagnostic.Cancel)
+  checkpoint(cancel)
+  const child = spawn_tool(program, {"--version"}, false)
+  defer do if child:is_running() then child:kill("kill"); child:wait() end end
+  child.stdin:close()
+  const stdout, stderr = child.stdout, child.stderr
+  defer stdout:close()
+  defer stderr:close()
+  const drain_err = async.run<|nil, nil|>(function(): nil
+    for _ in stderr:read do end
+    return nil
+  end)
+  defer do
+    drain_err:cancel()
+    drain_task(drain_err)
+  end
+  const out = strings.writer()
+  defer out:close()
+  local size = 0
+  for chunk in stdout:read do
+    checkpoint(cancel)
+    size = size + #chunk
+    if size > 4096 then break end
+    out:write(chunk)
+  end
+  drain_task(drain_err)
+  const status = child:wait()
+  checkpoint(cancel)
+  if status.code ~= 0 or status.signal_number ~= 0 then
+    raise Stop.failed({issue(diagnostic.Stage.link(), program, "LinkFailed",
+      "tool failed (status " .. status.code .. ", signal " .. status.signal_number .. ")")})
+  end
+  const raw = out:drain()
+  if is_binaryen_133(raw) then return end
+  local last = #raw
+  while last > 0 do
+    const b = strings.byte(raw, last)
+    if b == 10 or b == 13 or b == 32 or b == 9 then last = last - 1 else break end
+  end
+  const found = last > 0 and strings.sub(raw, 1, last) or "(empty output)"
+  raise Stop.failed({issue(diagnostic.Stage.link(), program, "ToolVersion",
+    "browser target requires Binaryen 133 ('wasm-opt version 133'), found '" .. found .. "'")})
+end
+
 local function execute(program: string, args: {string}, cancel: diagnostic.Cancel)
   checkpoint(cancel)
-  const child = os.spawn(program, args, os.with_parent_stdout, os.with_parent_stderr)
+  const child = spawn_tool(program, args, true)
   child.stdin:close()
   defer do if child:is_running() then child:kill("kill"); child:wait() end end
   const watcher = async.run<|nil, nil|>(function(): nil
@@ -213,6 +285,7 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     execute(host.tools.archiver, args, cancel)
     if audit then self:audit_library(output, planned, nil) end
   when optimize(preserve_frames) then
+    check_binaryen_version(host.optimizer, cancel)
     const args = {inputs[1], "-o", output}
     append_args(args, optimizer_flags(pack.spec.profile, preserve_frames))
     execute(host.optimizer, args, cancel)

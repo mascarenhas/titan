@@ -136,14 +136,36 @@ await runCases(logFile, [
       webEnv({ WASM_OPT: '', BINARYEN_ROOT: '', PATH: `${pathOptDir}:${process.env.PATH}` }));
     assert.equal(hits(optPathLog).length, 1);
 
-    // 1d. Explicit missing WASM_OPT fails cleanly without falling back to BINARYEN_ROOT or PATH
+    // 1d. Explicit missing WASM_OPT fails cleanly naming the missing tool (never the output dir!) without fallback
+    const missingOptPath = join(root, 'no-such/wasm-opt');
     const missOpt = runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
       '-o', join(root, 'out-opt-miss'), 'prog'], 1,
-      webEnv({ WASM_OPT: join(root, 'no-such/wasm-opt'), BINARYEN_ROOT: binaryenRoot,
+      webEnv({ WASM_OPT: missingOptPath, BINARYEN_ROOT: binaryenRoot,
         PATH: `${pathOptDir}:${process.env.PATH}` }));
     assert.equal(hits(optBinLog).length, 1, 'missing explicit WASM_OPT must not fall back to BINARYEN_ROOT');
     assert.equal(hits(optPathLog).length, 1, 'missing explicit WASM_OPT must not fall back to PATH');
+    assert(missOpt.stderr.includes(missingOptPath), `missing wasm-opt must name tool path:\n${missOpt.stderr}`);
+    assert.match(missOpt.stderr, /cannot run '.*no-such\/wasm-opt'/);
+    assert(!missOpt.stderr.includes('out-opt-miss'), `must not blame output dir:\n${missOpt.stderr}`);
     assert(!missOpt.stderr.includes('stack traceback'));
+
+    // 1e. L215 + L1026 Binaryen 133 version pin: reject different release (132) and unrecognized banner!
+    const oldOpt = join(root, 'wasm-opt-132');
+    writeFileSync(oldOpt, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "wasm-opt version 132 (version_132)"; exit 0; fi\nexec '${realWasmOpt}' "$@"\n`);
+    chmodSync(oldOpt, 0o755);
+    const oldRes = runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
+      '-o', join(root, 'out-opt-132'), 'prog'], 1, webEnv({ WASM_OPT: oldOpt }));
+    assert(oldRes.stderr.includes(oldOpt), `old wasm-opt must name tool path:\n${oldRes.stderr}`);
+    assert.match(oldRes.stderr, /Binaryen 133.*version 132/);
+    assert(!existsSync(join(root, 'out-opt-132/prog.mjs')), 'rejected Binaryen 132 must not publish output');
+
+    const badOpt = join(root, 'wasm-opt-garbage');
+    writeFileSync(badOpt, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "weird-tool-banner"; exit 0; fi\nexit 0\n');
+    chmodSync(badOpt, 0o755);
+    const badRes = runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src',
+      '-o', join(root, 'out-opt-bad'), 'prog'], 1, webEnv({ WASM_OPT: badOpt }));
+    assert(badRes.stderr.includes(badOpt), `unrecognized wasm-opt must name tool path:\n${badRes.stderr}`);
+    assert.match(badRes.stderr, /Binaryen 133.*weird-tool-banner/);
 
     // L1055: WASI_SDK_PATH selects <sdk>/bin/{clang,wasm-ld,llvm-ar} when TITAN_AR unset;
     // empty WASI_SDK_PATH falls back to TITAN_CLANG/TITAN_AR!
@@ -179,17 +201,18 @@ await runCases(logFile, [
     writeFileSync(join(noLdWasi, 'bin/clang'),
       `#!/bin/sh\nexec '${wasiClang}' -fuse-ld='${join(noLdWasi, 'bin/no-such-wasm-ld')}' "$@"\n`);
     chmodSync(join(noLdWasi, 'bin/clang'), 0o755);
-    for (const [label, args, env] of [
-      ['missing clang', ['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'm-cc'), 'prog'], webEnv({ TITAN_CLANG: join(root, 'no-such/clang') })],
-      ['missing llvm-ar', ['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'm-ar'), 'lib'], webEnv({ TITAN_AR: join(root, 'no-such/llvm-ar') })],
-      ['missing wasm-ld', ['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'm-ld'), 'prog'], webEnv({ TITAN_CLANG: join(noLdWasi, 'bin/clang') })],
-      ['failing wasm-opt', ['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'f-opt'), 'prog'], webEnv({ WASM_OPT: failTool })],
-      ['failing clang', ['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'f-cc'), 'prog'], webEnv({ TITAN_CLANG: failTool })],
-      ['failing llvm-ar', ['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'f-ar'), 'lib'], webEnv({ TITAN_AR: failTool })],
-      ['missing target.tpk', ['--target-pack', join(root, 'empty-pack'), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'f-pk'), 'lib'], webEnv()],
+    for (const [label, args, env, pat, forbid] of [
+      ['missing clang', ['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'out-miss-cc'), 'prog'], webEnv({ TITAN_CLANG: join(root, 'no-such/clang') }), /cannot run '.*no-such\/clang'/, 'out-miss-cc'],
+      ['missing llvm-ar', ['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'out-miss-ar'), 'lib'], webEnv({ TITAN_AR: join(root, 'no-such/llvm-ar') }), /cannot run '.*no-such\/llvm-ar'/, 'out-miss-ar'],
+      ['missing wasm-ld', ['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'm-ld'), 'prog'], webEnv({ TITAN_CLANG: join(noLdWasi, 'bin/clang') }), /no-such-wasm-ld|tool failed/, null],
+      ['failing wasm-opt', ['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'f-opt'), 'prog'], webEnv({ WASM_OPT: failTool }), /fail-tool.*tool failed \(status 42/, null],
+      ['failing clang', ['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'f-cc'), 'prog'], webEnv({ TITAN_CLANG: failTool }), /fail-tool.*tool failed \(status 42/, null],
+      ['failing llvm-ar', ['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'f-ar'), 'lib'], webEnv({ TITAN_AR: failTool }), /fail-tool.*tool failed \(status 42/, null],
+      ['missing target.tpk', ['--target-pack', join(root, 'empty-pack'), '-T', 'browser', '-t', 'tool-src', '-o', join(root, 'f-pk'), 'lib'], webEnv(), /empty-pack\/target\.tpk/, null],
     ]) {
       const r = runRaw(args, 1, env);
-      assert(r.stderr.length > 0, `${label}: expected diagnostic on stderr`);
+      assert.match(r.stderr, pat, `${label}: unexpected stderr:\n${r.stderr}`);
+      if (forbid) assert(!r.stderr.includes(forbid), `${label}: must not blame output dir '${forbid}':\n${r.stderr}`);
       assert(!r.stderr.includes('stack traceback'), `${label}: unexpected traceback:\n${r.stderr}`);
     }
   }],
@@ -211,26 +234,36 @@ await runCases(logFile, [
       '-o', join(root, 'out-tamper-rt'), 'prog'], 1, webEnv());
     assert.match(rTamperRt.stderr, /modified|digest|target pack|PackChanged/i);
 
-    // L657 + L672 + L732: relative -I and symlink-parent -I (sym/link/../real-inc -> physical 37 vs lexical 99)
+    // L657 + L672 + L732: relative -I, absolute -I, and symlink-parent -I (sym/link/../real-inc -> physical 27 vs lexical 99)
     // plus missing -I tolerated when unused!
     write('rel-inc/rel_hdr.h', '#define REL_BASE 10\n');
+    const absIncDir = join(root, 'abs-inc');
+    write('abs-inc/abs_hdr.h', '#define ABS_ADD 5\n');
     write('physical/real-inc/sym_hdr.h', '#define SYM_DELTA 27\n');
     mkdirSync(join(root, 'physical/sub'), { recursive: true });
     write('sym-route/real-inc/sym_hdr.h', '#define SYM_DELTA 99\n');
     symlinkSync(join(root, 'physical/sub'), join(root, 'sym-route/link'));
     write('inc-src/app.titan', [
       'foreign import "rel_hdr.h"',
+      'foreign import "abs_hdr.h"',
       'foreign import "sym_hdr.h"',
-      'function main(_: {string}): integer return (ffi.REL_BASE + ffi.SYM_DELTA) as integer end',
+      'function main(_: {string}): integer return (ffi.REL_BASE + ffi.ABS_ADD + ffi.SYM_DELTA) as integer end',
       '',
     ].join('\n'));
     const incOut = join(root, 'out-inc');
     runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'inc-src',
-      '-I', 'rel-inc', '-I', 'sym-route/link/../real-inc', '-I', 'nonexistent-inc',
+      '-I', 'rel-inc', '-I', absIncDir, '-I', 'sym-route/link/../real-inc', '-I', 'nonexistent-inc',
       '-o', incOut, 'app'], 0, webEnv());
     const incRes = await runBrowserImage(join(incOut, 'app.mjs'));
-    assert.equal(incRes.code, 37, 'symlink-parent -I must resolve physical ../real-inc (10+27=37, not lexical 99)');
+    assert.equal(incRes.code, 42, 'relative + absolute + symlink-parent -I must resolve physically (10+5+27=42, not lexical 114)');
     assert.equal(incRes.trace.state, 'ready');
+
+    // L1598 + L1613: every browser --ldflag spelling (LTO, SJLJ/EH, target/sysroot) is refused!
+    for (const flag of ['-flto', '-Wl,--gc-sections', '-mexception-handling', '--target=wasm32-unknown-wasip1', '--sysroot=/tmp']) {
+      const rFlag = runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'pk-src',
+        `--ldflag=${flag}`, '-o', join(root, 'out-bad-ldflag'), 'prog'], 1, webEnv());
+      assert.match(rFlag.stderr, /--ldflag requires a native target/, `flag ${flag} stderr:\n${rFlag.stderr}`);
+    }
 
     // L1750: browser build searches TITAN_BROWSER_SDK (lib/titan-browser/0.7) and does NOT read lib/titan/0.7!
     write('sdk-src/web_mod.titan', 'function val(): integer return 37 end\n');

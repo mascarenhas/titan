@@ -167,20 +167,50 @@ end
 local const lock_name = ".titan-build.lock"
 local const marker_name = ".titan-target"
 
+local function marker_owner(bytes: string): string?
+  if bytes == "linux\n" then return "linux" end
+  if bytes == "darwin\n" then return "darwin" end
+  if bytes == "windows\n" then return "windows" end
+  if bytes == "browser\n" then return "browser" end
+  return nil
+end
+
 local function target_marker(root: string, label: target.SourceLabel, create: boolean)
   const filename = path.join(root, marker_name)
   const marker? = fs.lstat(filename)
-  const expected = strings.sub(label:suffixes(false)[1], 2) .. "\n"
+  const wanted = strings.sub(label:suffixes(false)[1], 2)
   if marker then
-    if marker.kind ~= "file" or marker.size ~= #expected or fs.read_file(filename) ~= expected then
-      fail("OutputTarget", "output directory belongs to a different target: " .. root)
+    if marker.kind ~= "file" or marker.size > 16 then
+      fail("OutputTarget", "cannot read target marker '" .. filename .. "': invalid target marker")
     end
-  elseif create and expected == "browser\n" then
+    local bytes = ""
+    do
+      bytes = fs.read_file(filename)
+    catch
+      if not (error is async.OperationError) then raise end
+      const err: async.OperationError = error
+      fail("OutputTarget", "cannot read target marker '" .. filename .. "': " .. err.name .. ": " .. err.message)
+    end
+    const actual? = marker_owner(bytes)
+    if not actual then
+      fail("OutputTarget", "cannot read target marker '" .. filename .. "': invalid target marker")
+    end
+    if actual ~= wanted then
+      fail("OutputTarget", "output root '" .. root .. "' belongs to target '" .. actual ..
+                           "', not '" .. wanted .. "'; use a separate --output directory")
+    end
+  elseif create and wanted == "browser" then
     const names = fs.list(root)
     for i = 1, #names do
       if names[i] ~= lock_name then fail("OutputTarget", "nonempty browser output directory has no target marker: " .. root) end
     end
-    fs.write_file(filename, "browser\n")
+    do
+      fs.write_file(filename, "browser\n")
+    catch
+      if not (error is async.OperationError) then raise end
+      const err: async.OperationError = error
+      fail("OutputTarget", "cannot write target marker '" .. filename .. "': " .. err.name .. ": " .. err.message)
+    end
   end
 end
 

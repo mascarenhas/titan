@@ -94,10 +94,10 @@ await runCases(logFile, [
     assert.equal(statSync(marker).mtimeMs, savedMtime, 'warm browser root must not rewrite .titan-target');
     const linIntoBr = runRaw(['--target-pack', resolve(linuxPack), '-t', 'src', '-c', '-o', brOut, 'mod'],
       1, cleanEnv());
-    assert.match(linIntoBr.stderr, /belongs to a different target/);
+    assert.match(linIntoBr.stderr, /output root '.*br-out' belongs to target 'browser', not 'linux'; use a separate --output directory/);
     const linExeIntoBr = runRaw(['--target-pack', resolve(linuxPack), '-t', 'src', '-o', join(root, 'lin-sep'),
       '--exe', join(brOut, 'prog'), 'mod'], 1, cleanEnv());
-    assert.match(linExeIntoBr.stderr, /belongs to a different target/);
+    assert.match(linExeIntoBr.stderr, /output root '.*br-out' belongs to target 'browser', not 'linux'; use a separate --output directory/);
 
     // L1063: unmarked nonempty root allowed for Linux (creates no marker), refused for browser without touching files!
     const nonEmpty = join(root, 'nonempty');
@@ -117,7 +117,7 @@ await runCases(logFile, [
     runRaw(['--target-pack', resolve(linuxPack), '-t', 'src', '-c', '-o', linMarked, 'mod'], 0, cleanEnv());
     const brIntoLin = runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'src', '-c',
       '-o', linMarked, 'mod'], 1, webEnv());
-    assert.match(brIntoLin.stderr, /belongs to a different target/);
+    assert.match(brIntoLin.stderr, /output root '.*lin-marked' belongs to target 'linux', not 'browser'; use a separate --output directory/);
     const sepBr = join(root, 'sep-browser');
     runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'src', '-c', '-o', sepBr, 'mod'],
       0, webEnv());
@@ -132,39 +132,44 @@ await runCases(logFile, [
       writeFileSync(badMark, content);
       const r = runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'src', '-c',
         '-o', badDir, 'mod'], 1, webEnv());
-      assert.match(r.stderr, /belongs to a different target/);
+      assert.match(r.stderr, /cannot read target marker '.*\.titan-target': invalid target marker/);
       assert.equal(readFileSync(badMark, 'utf8'), content, 'malformed marker must not be relabeled');
     }
     rmSync(badMark);
     mkdirSync(badMark);
     assert.match(runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'src', '-c',
-      '-o', badDir, 'mod'], 1, webEnv()).stderr, /belongs to a different target/);
+      '-o', badDir, 'mod'], 1, webEnv()).stderr, /cannot read target marker '.*\.titan-target': invalid target marker/);
     assert(lstatSync(badMark).isDirectory());
     rmSync(badMark, { recursive: true });
     const symTarget = join(root, 'real-marker.txt');
     writeFileSync(symTarget, 'browser\n');
     symlinkSync(symTarget, badMark);
     assert.match(runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'src', '-c',
-      '-o', badDir, 'mod'], 1, webEnv()).stderr, /belongs to a different target/);
+      '-o', badDir, 'mod'], 1, webEnv()).stderr, /cannot read target marker '.*\.titan-target': invalid target marker/);
     assert(lstatSync(badMark).isSymbolicLink());
     rmSync(badMark);
 
-    // Unreadable valid-length marker (chmod 0000) + unwritable directory (L1083 + L1104)!
+    // Unreadable valid-length marker (chmod 0000) + unwritable directory with pre-existing writable
+    // .titan-build.lock so locking succeeds and target_marker genuinely fails writing .titan-target (L1083 + L1104)!
     if (process.getuid && process.getuid() !== 0) {
       writeFileSync(badMark, 'browser\n');
       chmodSync(badMark, 0o000);
       try {
-        runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'src', '-c',
+        const unread = runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'src', '-c',
           '-o', badDir, 'mod'], 1, webEnv());
+        assert.match(unread.stderr, /cannot read target marker '.*\.titan-target': EACCES/);
       } finally {
         chmodSync(badMark, 0o644);
       }
       const roDir = join(root, 'ro-out');
       mkdirSync(roDir, { recursive: true });
+      writeFileSync(join(roDir, '.titan-build.lock'), '');
+      chmodSync(join(roDir, '.titan-build.lock'), 0o644);
       chmodSync(roDir, 0o555);
       try {
-        runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'src', '-c',
+        const unwrit = runRaw(['--target-pack', resolve(browserValPack), '-T', 'browser', '-t', 'src', '-c',
           '-o', roDir, 'mod'], 1, webEnv());
+        assert.match(unwrit.stderr, /cannot write target marker '.*ro-out\/\.titan-target': EACCES/);
       } finally {
         chmodSync(roDir, 0o755);
       }
@@ -227,7 +232,7 @@ await runCases(logFile, [
     rmSync(ffiH);
     const missingHdr = runRaw(['--target-pack', hdrPack, '-T', 'browser', '-DUSER_DEF=7', '-t', 'hdr-src', '--lint',
       'uses_header'], 1, qEnv);
-    assert.match(missingHdr.stderr, /titan\/ffi\.h.*not found|for_browser\.h/);
+    assert.match(missingHdr.stderr, /titan\/ffi\.h.*not found/);
   }],
 
   ['cli.browser_iso.test_browser_link_cert_tools_and_fixed_path_swap', () => {
