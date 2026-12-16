@@ -42,7 +42,8 @@ local function Job:begin_link_key()
   token(hash, self.entry or "")
   if self.entry then
     strings_key(hash, program_flags(pack.spec.object_format))
-    case pack.spec.object_format when wasm() then strings_key(hash, optimizer_flags(pack.spec.profile)) end
+    case pack.spec.object_format
+    when wasm() then strings_key(hash, optimizer_flags(pack.spec.profile, self.request.test_build)) end
   end
   strings_key(hash, self.roots)
   count(hash, #self.modules)
@@ -231,19 +232,21 @@ local function Job:revalidate()
     else
       const item = self.by_name[binding.name]
       self:recheck_headers(item.checked)
-      const trees = item.tree.files
-      case take(sources:select(binding.name, self.cancel))
-      when missing() then fail("ChangedInput", "source disappeared during build: " .. binding.name)
-      when selected(selection) then
-        if #selection.files ~= #trees or selection.installed ~= item.unit.installed then
-          fail("ChangedInput", "source family changed during build: " .. binding.name)
-        end
-        for j = 1, #trees do
-          const file = trees[j].file
-          const selected = selection.files[j]
-          if file.canonical_path ~= selected.canonical_path or file.display_path ~= selected.display_path or
-             take(self.files:read(file.canonical_path, file_limit)) ~= file.bytes then
-            fail("ChangedInput", "source changed during build: " .. file.display_path)
+      if not (self.request.test_build and binding.name == test_runner_module) then
+        const trees = item.tree.files
+        case take(sources:select(binding.name, self.cancel))
+        when missing() then fail("ChangedInput", "source disappeared during build: " .. binding.name)
+        when selected(selection) then
+          if #selection.files ~= #trees or selection.installed ~= item.unit.installed then
+            fail("ChangedInput", "source family changed during build: " .. binding.name)
+          end
+          for j = 1, #trees do
+            const file = trees[j].file
+            const selected = selection.files[j]
+            if file.canonical_path ~= selected.canonical_path or file.display_path ~= selected.display_path or
+               take(self.files:read(file.canonical_path, file_limit)) ~= file.bytes then
+              fail("ChangedInput", "source changed during build: " .. file.display_path)
+            end
           end
         end
       end

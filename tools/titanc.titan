@@ -243,7 +243,6 @@ local function options(args: {string}): Options
     reject("--test-dir and --test-exclude require --test")
   end
   if #config.excluded > 0 and #config.areas == 0 then reject("--test-exclude requires --test-dir") end
-  if config.testing and not config.linting then raise Usage("--test requires --lint") end
   if config.linting then
     const conflict? = lint_conflict(config)
     if conflict then reject("--lint cannot be combined with " .. conflict .. ": linting builds no outputs") end
@@ -256,7 +255,7 @@ local function options(args: {string}): Options
     if #config.roots == 0 then raise Usage("--check-provider requires at least one input file") end
     if config.provider_root and config.support_only then raise Usage("--provider-root conflicts with --support-only") end
     if config.executable or config.output or config.compile_only or config.static_link or config.incremental or
-       config.emit_ir or config.source_first or #config.sources > 0 or #config.binaries > 0 or
+       config.emit_ir or config.source_first or config.testing or #config.sources > 0 or #config.binaries > 0 or
        #config.defines > 0 or #config.includes > 0 or #config.exports > 0 or #config.native_links > 0 or
        config.jobs_raw ~= nil or config.support or config.omit_source_records then
       raise Usage("--check-provider does not accept build or search options")
@@ -265,6 +264,12 @@ local function options(args: {string}): Options
   end
   if config.provider_root or config.support_only or #config.planned > 0 then
     raise Usage("--provider-root, --support-only and --planned-member require --check-provider")
+  end
+  if config.testing and #config.exports > 0 then
+    raise Usage("--export-lib and --export-framework cannot be combined with --test")
+  end
+  if config.testing and config.support then
+    raise Usage("--provider-support cannot be combined with --test")
   end
   if config.support and (config.compile_only or config.executable) then
     raise Usage("--provider-support requires a library build")
@@ -286,7 +291,10 @@ local function options(args: {string}): Options
     config.jobs = parsed
   end
   if #config.sources == 0 then config.sources[1] = "." end
-  if #config.roots == 0 and #config.areas == 0 then reject("at least one module name is required") end
+  if #config.roots == 0 and #config.areas == 0 then
+    if config.testing then reject("at least one module name or test directory is required") end
+    reject("at least one module name is required")
+  end
   return config
 end
 
@@ -355,7 +363,7 @@ local function settings(config: Options, spec: target.TargetSpec, root: string, 
   if system then logical_roots(input, "system", system) end
   const c = checker.ForeignConfig(config.includes as const {string}, config.defines as const {string}, sha256.digest(input:drain()))
   const installed = path.join(root, "lib", "titan", "0.7")
-  return resolver.Options(c, installed, config.source_first)
+  return resolver.Options(c, installed, config.source_first or config.testing)
 end
 
 local record Inputs
@@ -381,7 +389,6 @@ local function inputs(config: Options, pack: target.TargetPack, root: string): I
       variable("TITAN_AR") or "llvm-ar", "llvm-ranlib", variable("TITAN_CLANG_RESOURCES") or "", pack.build_key, paths)
   const browser_root = variable("TITAN_BROWSER_SDK") or path.join(root, "lib", "titan-browser", "0.7")
   const binaries: {string} = {}
-  if browser then binaries[1] = browser_root end
   for i = 1, #config.binaries do binaries[#binaries + 1] = config.binaries[i] end
   const custom? = variable("TITAN_PATH_0_7") or variable("TITAN_PATH")
   if custom then add_roots(binaries, custom)
@@ -389,6 +396,7 @@ local function inputs(config: Options, pack: target.TargetPack, root: string): I
     binaries[#binaries + 1] = "."
     binaries[#binaries + 1] = path.join(root, "lib", "titan", "0.7")
   end
+  if browser then binaries[#binaries + 1] = browser_root end
   return Inputs(chain, settings(config, pack.spec, root, system), browser_root, binaries as const {string})
 end
 
@@ -502,6 +510,11 @@ function run(args: {string}, inspected: (function(string))?): integer
   const job = inputs(config, pack, root)
   if config.linting then return lint_roots(config, pack, files, job) end
   if label(pack.spec) == "browser" and not config.output then raise Usage("browser builds require --output DIR") end
+  local roots = config.roots as const {string}
+  if config.testing and #config.areas > 0 then
+    roots = take(resolver.discover(config.sources as const {string}, config.areas as const {string},
+                                   config.excluded as const {string}, roots, pack.spec.source_label, Active()))
+  end
   const compiler = service(config, pack, files, root, job)
   defer compiler:close()
   -- The LLVM printer uses the live verified module, never a cached object.
@@ -509,9 +522,9 @@ function run(args: {string}, inspected: (function(string))?): integer
   if #config.exports > 0 then exports = config.exports as const {types.LinkInput} end
   local extra: (const {build.LinkArg})?
   if #config.native_links > 0 then extra = config.native_links as const {build.LinkArg} end
-  const request = build.Request(config.roots as const {string}, config.output or ".", product(config),
+  const request = build.Request(roots, config.output or ".", product(config),
                                 config.incremental and not config.emit_ir, config.output == nil, exports, config.support,
-                                config.omit_source_records, extra, config.jobs)
+                                config.omit_source_records, extra, config.jobs, config.testing)
   const result = take(compiler:build(request, Active()))
   if config.verbose then
     report("compiled", result.compiled); report("reused", result.reused)

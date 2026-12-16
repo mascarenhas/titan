@@ -60,11 +60,13 @@ local function Job:product(): Product
   when infer(linked) then
     const entry? = self.entry
     if not entry then return Product.library() end
-    const stem = self.by_name[entry].unit.output_stem
+    local owner = entry
+    if self.request.test_build then owner = self.roots[1] end
+    const stem = self.by_name[owner].unit.output_stem
     local filename = path.join(self.request.output, stem)
     case self.services.pack.spec.object_format
     when wasm() then filename = filename .. ".mjs"
-    when coff() then filename = path.join(self.request.output, "bin", entry .. ".exe")
+    when coff() then filename = path.join(self.request.output, "bin", owner .. ".exe")
     end
     return Product.program(filename, linked)
   else return self.request.product end
@@ -100,11 +102,17 @@ local function Job:plan()
     if paths[stem] then fail("OutputCollision", "modules '" .. paths[stem] .. "' and '" .. name .. "' have the same output") end
     paths[stem], self.by_name[name] = name, item
   end
-  for i = 1, #self.roots do
-    const name = self.roots[i]
-    if has_main(self.by_name[name].checked:declared_interface()) then
-      if self.entry then fail("MultipleMain", "more than one requested module declares main") end
-      self.entry = name
+  if self.request.test_build then
+    case self.request.product
+    when objects() then
+    else self.entry = test_runner_module end
+  else
+    for i = 1, #self.roots do
+      const name = self.roots[i]
+      if has_main(self.by_name[name].checked:declared_interface()) then
+        if self.entry then fail("MultipleMain", "more than one requested module declares main") end
+        self.entry = name
+      end
     end
   end
   const exports? = self.request.exports
@@ -135,7 +143,14 @@ local function Job:plan()
     end
   end
   const library = not self.entry and not static_link(self.request.product)
-  self.obligations = take<|resolver.Obligations|>(self.graph:obligations(self.roots, library, self.cancel))
+  local obligation_roots = self.roots
+  if self.request.test_build and self.entry then
+    const expanded: {string} = {}
+    for i = 1, #self.roots do expanded[i] = self.roots[i] end
+    expanded[#expanded + 1] = test_runner_module
+    obligation_roots = expanded as const {string}
+  end
+  self.obligations = take<|resolver.Obligations|>(self.graph:obligations(obligation_roots, library, self.cancel))
   case self.request.product
   when program(filename) then
     if not self.entry then fail("MissingMain", "no requested module declares main(args: {string}): integer") end
@@ -168,13 +183,15 @@ local function Job:plan()
     const dest = absolute(filename)
     for i = 1, #self.graph.ordered do
       const item = self.graph.ordered[i]
-      if dest == absolute(path.join(self.request.output, item.unit.output_stem .. ".o")) then
-        fail("OutputCollision", "executable path overlaps an object: " .. dest)
-      end
-      for j = 1, #item.tree.files do
-        const file = item.tree.files[j].file
-        if dest == absolute(file.display_path) or dest == file.canonical_path then
-          fail("OutputCollision", "executable path overlaps an input: " .. dest)
+      if not (self.request.test_build and item.checked.name == test_runner_module) then
+        if dest == absolute(path.join(self.request.output, item.unit.output_stem .. ".o")) then
+          fail("OutputCollision", "executable path overlaps an object: " .. dest)
+        end
+        for j = 1, #item.tree.files do
+          const file = item.tree.files[j].file
+          if dest == absolute(file.display_path) or dest == file.canonical_path then
+            fail("OutputCollision", "executable path overlaps an input: " .. dest)
+          end
         end
       end
     end

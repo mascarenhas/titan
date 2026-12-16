@@ -28,7 +28,10 @@ local function Job:load(name: string, providers: Providers?, origin: Provider?, 
   end
   const source_first = self.catalog.options.source_first
   if source_first or not providers then
-    case take(self.sources:select(name, self.cancel, explicit_root), self.cancel)
+    -- Authored --tree sources precede binary providers under source_first,
+    -- while installed SDK source fallback stays behind binary providers.
+    const authored_only = explicit_root or (providers ~= nil)
+    case take(self.sources:select(name, self.cancel, authored_only), self.cancel)
     when selected(unit) then return self:source(unit)
     end
   end
@@ -43,7 +46,7 @@ local function Job:load(name: string, providers: Providers?, origin: Provider?, 
       return Planned.frame(Frame(name, Input.compiled(selected), edges, {}, {}, 1))
     end
   end
-  if providers and not source_first then
+  if providers and (not source_first or (not explicit_root and self.catalog.options.installed_source ~= nil)) then
     case take(self.sources:select(name, self.cancel, explicit_root), self.cancel)
     when selected(unit) then return self:source(unit)
     end
@@ -63,12 +66,13 @@ local record Demand
   source_required: boolean
 end
 
-local function Job:plan_imports(roots: const {string}, providers: Providers)
+local function Job:plan_demands(initial: const {Demand}, explicit: {string: boolean}, providers: Providers)
   if providers.destination.abi_key ~= self.target.abi_key or providers.destination.triple ~= self.target.triple then
     raise Stop.failed({issue(nil, "ProviderTarget", "provider search and source destination disagree")})
   end
   const demands: {string: Demand}, queue: {Demand} = {}, {}
   const request = function(name: string, required: boolean, origin: Provider?)
+    if self.selected[name] then return end
     const prior? = demands[name]
     if prior then
       if required and not prior.source_required then
@@ -90,8 +94,10 @@ local function Job:plan_imports(roots: const {string}, providers: Providers)
       demands[name], queue[#queue + 1] = next, next
     end
   end
-  const explicit: {string: boolean} = {}
-  for i = 1, #roots do request(roots[i], true, nil); explicit[roots[i]] = true end
+  for i = 1, #initial do
+    const item = initial[i]
+    request(item.name, item.source_required, item.origin)
+  end
   local index = 1
   while index <= #queue do
     checkpoint(self.cancel)
@@ -111,4 +117,19 @@ local function Job:plan_imports(roots: const {string}, providers: Providers)
       end
     end
   end
+end
+
+local function Job:plan_imports(roots: const {string}, providers: Providers)
+  const initial: {Demand}, explicit: {string: boolean} = {}, {}
+  for i = 1, #roots do
+    initial[i] = Demand(roots[i], nil, true)
+    explicit[roots[i]] = true
+  end
+  self:plan_demands(initial as const {Demand}, explicit, providers)
+end
+
+local function Job:plan_edges(edges: const {Import}, providers: Providers)
+  const initial: {Demand} = {}
+  for i = 1, #edges do initial[i] = Demand(edges[i].name, nil, edges[i].source_required) end
+  self:plan_demands(initial as const {Demand}, {}, providers)
 end

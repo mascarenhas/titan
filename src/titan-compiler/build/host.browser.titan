@@ -64,6 +64,12 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
   when program(items, extra) then
     if #extra > 0 then fail("LinkInputs", "-l and -L are not supported in the browser compiler host") end
     exports = items
+  when optimize(preserve_frames) then
+    if preserve_frames then
+      case self.host.pack.spec.profile
+      when production() then fail("LinkProtocol", "production browser test images require the native compiler host")
+      end
+    end
   end
   out:write(strings.pack("<I4", #exports))
   for i = 1, #exports do

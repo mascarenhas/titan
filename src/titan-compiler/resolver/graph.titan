@@ -307,3 +307,55 @@ catch
   when cancelled() then return diagnostic.Result.cancelled()
   end
 end
+
+--- Extend a checked graph with one synthetic in-memory root without re-parsing
+-- or re-checking existing modules. Prior source and provider elections stand.
+function Graph:extend_synthetic(files: Files, name: string, file: source.SourceFile,
+                                queries: cmodel.Queries?, cancel: diagnostic.Cancel,
+                                providers: Providers?): diagnostic.Result<|Graph|>
+  checkpoint(cancel)
+  const base = self.catalog
+  const captured = Captured({}, {}, {})
+  for k, v in iteration.pairs(base.files.entries) do captured.entries[k] = v end
+  for k, v in iteration.pairs(base.files.lists) do captured.lists[k] = v end
+  for k, v in iteration.pairs(base.files.bytes) do captured.bytes[k] = v end
+  const owners: {string: string} = {}
+  for k, v in iteration.pairs(base.owners) do owners[k] = v end
+  const catalog = Catalog(base.roots, base.target, base.overlays, owners, captured, base.options)
+  const inputs = take(sources(Recording(files, catalog.files), base.roots, base.target.source_label,
+                              base.overlays, base.options.installed_source), cancel)
+  const current = job(inputs, catalog, cancel, queries, nil)
+  for i = 1, #self.ordered do
+    const item = self.ordered[i]
+    current.ordered[i] = item
+    current.selected[item.checked.name] = State.checked(item.checked)
+  end
+  for i = 1, #self.bindings do
+    const binding = self.bindings[i]
+    current.bindings[i] = binding
+    if binding.provider then current.selected[binding.name] = State.compiled(binding.provider) end
+  end
+  for i = 1, #self.modules do current.modules[i] = self.modules[i] end
+  for i = 1, #self.other_issues do current.other_issues[i] = self.other_issues[i] end
+  if current.selected[name] then
+    return diagnostic.Result.failed({issue(nil, "ReservedTestModule", "logical module '" .. name .. "' is reserved by --test")})
+  end
+  const parsed = take<|syntax.FileSyntax|>(parser.parse_request(file, cancel), cancel)
+  const tree = take<|syntax.ModuleSyntax|>(checker.assemble(name, {parsed}), cancel)
+  const unit = Unit(name, {Member(file.display_path, file.canonical_path)}, relative(name), false)
+  const edges = imports_of(tree)
+  current.plan[name] = Planned.frame(Frame(name, Input.source(unit, tree), edges, {}, {}, 1))
+  if providers then current:plan_edges(edges, providers) end
+  current:visit(name)
+  if providers then providers:validate(current.bindings, cancel) end
+  checkpoint(cancel)
+  return diagnostic.Result.ok({ ordered = current.ordered as const {SourceModule},
+      bindings = current.bindings as const {Binding}, modules = current.modules as const {analysis.Module},
+      other_issues = current.other_issues as const {diagnostic.Issue}, catalog = catalog })
+catch
+  if not (error is Stop) then raise end
+  case error as Stop
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+end

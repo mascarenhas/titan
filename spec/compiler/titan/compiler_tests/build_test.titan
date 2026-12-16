@@ -57,7 +57,7 @@ end
 
 function MockStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
                         _: string?, _: const {types.LinkInput}, _: (const {backend.ObjectFile})?,
-                        _: (const {build.LinkArg})?): diagnostic.Result<|const {string}|>
+                        _: (const {build.LinkArg})?, _: boolean?): diagnostic.Result<|const {string}|>
   return diagnostic.Result.ok({})
 end
 
@@ -192,7 +192,7 @@ end
 
 function GuardedStage:link(_: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
                            _: string?, _: const {types.LinkInput}, _: (const {backend.ObjectFile})?,
-                           _: (const {build.LinkArg})?): diagnostic.Result<|const {string}|>
+                           _: (const {build.LinkArg})?, _: boolean?): diagnostic.Result<|const {string}|>
   return diagnostic.Result.ok({})
 end
 
@@ -273,4 +273,35 @@ function test_parent_task_cancellation_drains_workers_before_stage_close(ctx: te
   test.assert(stage.closed and stage.leaked_at_close == 0 and emitter.in_flight == 0)
   timer.sleep(150)
   test.assert(#emitter.completed == 0)
+end
+
+function test_build_test_mode_enforces_reserved_modules_and_conflicts(_: test.Context)
+  const test_api = "record Context end\nrecord Case end\nfunction Case.new(_: string, _: string, _: function(Context)): Case return {} end\nfunction run(_: {string}, _: {Case}): integer return 0 end\n"
+  const files = resolver.memory({
+    ["src/titan/test.titan"] = test_api,
+    ["src/math.titan"] = "local test = import \"test\"\nfunction test_bad(_: test.Context) end\n",
+    ["src/app_test.titan"] = "local test = import \"test\"\nfunction test_ok(_: test.Context) end\n",
+    ["src/titan/test/runner.titan"] = "function f() end\n",
+    ["src/imports_runner.titan"] = "local r = import \"titan.test.runner\"\nfunction f() r.f() end\n",
+  })
+  const services = build.Services(pack_for(false), SlowEmitter(0, 0, {}, {}), MockTools())
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"titan.test.runner"}, "out", build.Product.infer(false), false, false, nil, nil, false, nil, 1, true),
+         active), "ReservedTestModule")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"imports_runner"}, "out", build.Product.infer(false), false, false, nil, nil, false, nil, 1, true),
+         active), "ReservedTestModule")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"math"}, "out", build.Product.infer(false), false, false, nil, nil, false, nil, 1, true),
+         active), "ReservedTestOwner")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app_test"}, "out", build.Product.library(), false, false, nil, nil, false, nil, 1, true),
+         active), "InvalidProduct")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app_test"}, "out", build.Product.infer(false), false, false,
+                       {types.LinkInput.library("m")}, nil, false, nil, 1, true),
+         active), "LinkInputs")
+  failed(build.run(files, {"src"}, {}, nil, services,
+         build.Request({"app_test"}, "out", build.Product.infer(false), false, false, nil, "app.tps", false, nil, 1, true),
+         active), "ProviderSupport")
 end

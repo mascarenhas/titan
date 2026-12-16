@@ -1,0 +1,122 @@
+-- Synthetic test-runner discovery and source rendering. There is no special
+-- AST node, lowering path, or test runtime hook: `titan.test.runner` is
+-- checked, lowered, verified, emitted, and linked as an ordinary module.
+local const test_runner_module = "titan.test.runner"
+local const test_batch_size = 64
+
+local record TestCase
+  const owner: string
+  const name: string
+  const full_name: string
+end
+
+local function quote_titan(value: string): string
+  const out = strings.writer()
+  defer out:close()
+  out:write("\"")
+  for i = 1, #value do
+    const ch = strings.sub(value, i, i)
+    if ch == "\\" then out:write("\\\\")
+    elseif ch == "\"" then out:write("\\\"")
+    elseif ch == "\n" then out:write("\\n")
+    elseif ch == "\r" then out:write("\\r")
+    else out:write(ch) end
+  end
+  out:write("\"")
+  return out:drain()
+end
+
+local function sort_cases(cases: {TestCase})
+  const sift = function(top: integer, limit: integer)
+    local cur = top
+    while cur * 2 <= limit do
+      local child = cur * 2
+      if child < limit and compare_bytes(cases[child].full_name, cases[child + 1].full_name) then
+        child = child + 1
+      end
+      if not compare_bytes(cases[cur].full_name, cases[child].full_name) then return end
+      cases[cur], cases[child] = cases[child], cases[cur]
+      cur = child
+    end
+  end
+  for i = #cases // 2, 1, -1 do sift(i, #cases) end
+  for i = #cases, 2, -1 do
+    cases[1], cases[i] = cases[i], cases[1]
+    sift(1, i - 1)
+  end
+end
+
+-- Discover test_* functions across authored source-backed modules in the
+-- resolved dependency closure. Installed binary providers are never scanned.
+local function discover_tests(graph: resolver.Graph): const {TestCase}
+  const cases: {TestCase} = {}
+  for i = 1, #graph.ordered do
+    const item = graph.ordered[i]
+    if not item.unit.installed then
+      const names? = metadata.test_functions(item.checked:declared_interface())
+      if names then
+        const owner = item.checked.name
+        for j = 1, #names do
+          const fn = names[j]
+          cases[#cases + 1] = TestCase(owner, fn, owner .. "." .. fn)
+        end
+      end
+    end
+  end
+  sort_cases(cases)
+  return cases as const {TestCase}
+end
+
+local function render_test_runner(cases: const {TestCase}): string
+  const aliases: {string: string}, owner_order: {string} = {}, {}
+  const out = strings.writer()
+  defer out:close()
+  out:write("local test = import \"titan.test\"\n")
+  for i = 1, #cases do
+    const owner = cases[i].owner
+    const parsed, _ = syntax.normalize_import(owner)
+    if parsed ~= owner then
+      fail("ReservedTestOwner", "test owner module '" .. owner ..
+           "' is reserved by standard-library import shorthand for '" ..
+           parsed .. "'; choose a nonreserved test module name")
+    end
+    if not aliases[owner] then
+      owner_order[#owner_order + 1] = owner
+      const alias = "test_module_" .. #owner_order
+      aliases[owner] = alias
+      -- Explicit .titan preserves the checked source provenance and any
+      -- inherited C headers needed to reconstruct exported native fields.
+      out:write("local " .. alias .. " = import " .. quote_titan(owner .. ".titan") .. "\n")
+    end
+  end
+  for i = 1, #cases do
+    const item = cases[i]
+    out:write("\nlocal function run_test_" .. i .. "(context: test.Context)\n")
+    out:write("  " .. aliases[item.owner] .. "." .. item.name .. "(context)\n")
+    out:write("end\n")
+  end
+  local batches = 0
+  local first = 1
+  while first <= #cases do
+    batches = batches + 1
+    local last = first + test_batch_size - 1
+    if last > #cases then last = #cases end
+    out:write("\nlocal function register_test_batch_" .. batches .. "(cases: {test.Case})\n")
+    for i = first, last do
+      const item = cases[i]
+      out:write("  cases[#cases + 1] = test.Case.new(" ..
+                quote_titan(item.full_name) .. ", " .. quote_titan(item.owner) ..
+                ", run_test_" .. i .. ")\n")
+    end
+    out:write("end\n")
+    first = last + 1
+  end
+  out:write("\nfunction main(args: {string}): integer\n")
+  out:write("  local cases: {test.Case} = {}\n")
+  for i = 1, batches do
+    out:write("  register_test_batch_" .. i .. "(cases)\n")
+  end
+  out:write("  return test.run(args, cases)\n")
+  out:write("end\n")
+  return out:drain()
+end

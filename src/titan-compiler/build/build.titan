@@ -18,6 +18,8 @@ local objects = import "titan-compiler.objects"
 local physical = import "titan-compiler.physical"
 local resolver = import "titan-compiler.resolver"
 local sha256 = import "titan-compiler.sha256"
+local source = import "titan-compiler.source"
+local syntax = import "titan-compiler.syntax"
 local target = import "titan-compiler.target"
 local types = import "titan-compiler.types"
 
@@ -46,18 +48,19 @@ record Request
   const omit_source_records: boolean
   const native_links: (const {LinkArg})?
   const jobs: integer
+  const test_build: boolean
 end
 
 function Request.new(roots: const {string}, output: string, product: Product, incremental: boolean,
                      source_adjacent: boolean?, exports: (const {types.LinkInput})?, support: string?,
                      omit_source_records: boolean?, native_links: (const {LinkArg})?,
-                     jobs: integer?): Request
+                     jobs: integer?, test_build: boolean?): Request
   local concurrency = 1
   if jobs ~= nil then concurrency = jobs end
   return {roots = roots, output = output, product = product, incremental = incremental,
           source_adjacent = source_adjacent == true, exports = exports, support = support,
           omit_source_records = omit_source_records == true, native_links = native_links,
-          jobs = concurrency}
+          jobs = concurrency, test_build = test_build == true}
 end
 
 record Services
@@ -77,7 +80,8 @@ interface Stage
   function link(product: Product, roots: const {string}, inputs: const {string}, cancel: diagnostic.Cancel,
                 image_key: string?, exported: const {types.LinkInput},
                 support: (const {backend.ObjectFile})?,
-                native_links: (const {LinkArg})?): diagnostic.Result<|const {string}|>
+                native_links: (const {LinkArg})?,
+                test_image: boolean?): diagnostic.Result<|const {string}|>
   function publish(cancel: diagnostic.Cancel): diagnostic.Result<|const {string}|>
   function close()
 end
@@ -147,6 +151,7 @@ local record Work
   const item: resolver.SourceModule
   const filename: string
   const recipe: Recipe?
+  const synthetic: boolean
 end
 
 local record Built
@@ -154,6 +159,7 @@ local record Built
   const mapped: backend.ObjectSet
   const stripped: backend.ObjectSet?
   const reused: boolean
+  const synthetic: boolean
 end
 
 local record Pool
@@ -188,7 +194,7 @@ local function Job:compile(item: resolver.SourceModule, recipe: Recipe?, cancel:
 end
 
 local function Job:finish_object(item: resolver.SourceModule, filename: string,
-                                 files: backend.ObjectSet, reused: boolean): Built
+                                 files: backend.ObjectSet, reused: boolean, synthetic: boolean): Built
   -- Physical producer filenames never select the cache path. Map the canonical
   -- logical stem identically for a fresh primary or a restored certificate.
   local mapped = backend.ObjectSet(backend.ObjectFile(filename, files.primary.bytes), files.companions, files.ir_text)
@@ -197,15 +203,15 @@ local function Job:finish_object(item: resolver.SourceModule, filename: string,
     stripped = take<|backend.ObjectSet|>(objects.for_link(mapped, self.services.pack.spec, item.checked.name))
     -- Link-only publication uses the checked public bytes, not an
     -- independently serialized (or accidentally reusable) loose object.
-    if self.request.omit_source_records then mapped = stripped end
+    if self.request.omit_source_records or synthetic then mapped = stripped end
   end
-  return Built(item, mapped, stripped, reused)
+  return Built(item, mapped, stripped, reused, synthetic)
 end
 
 local function Job:compile_work(work: Work, cancel: diagnostic.Cancel): diagnostic.Result<|Built|>
   const files = self:compile(work.item, work.recipe, cancel)
   checkpoint(cancel)
-  return diagnostic.Result.ok(self:finish_object(work.item, work.filename, files, false))
+  return diagnostic.Result.ok(self:finish_object(work.item, work.filename, files, false, work.synthetic))
 catch
   if not (error is Stop) then raise end
   case error as Stop
@@ -226,6 +232,18 @@ local function drain_task(task: async.Task<|nil, nil|>)
 end
 
 local function Job:commit_object(entry: Built)
+  if entry.synthetic then
+    if entry.stripped then
+      self:hash_object(entry.stripped)
+      const file = backend.ObjectFile("titan_test_runner.o", entry.stripped.primary.bytes)
+      self.inputs[#self.inputs + 1] = take<|string|>(self.stage:launcher(file))
+      for i = 1, #entry.stripped.companions do
+        const companion = backend.ObjectFile("titan_test_runner.part" .. i .. ".o", entry.stripped.companions[i].bytes)
+        self.inputs[#self.inputs + 1] = take<|string|>(self.stage:launcher(companion))
+      end
+    end
+    return
+  end
   if entry.reused then self.reused[#self.reused + 1] = entry.item.checked.name
   else self.compiled[#self.compiled + 1] = entry.item.checked.name end
   if entry.stripped then self:hash_object(entry.stripped) end
@@ -246,15 +264,16 @@ local function Job:build_objects()
         self.rechecked[#self.rechecked + 1] = item.unit.name
       else
         const filename = item.unit.output_stem .. ".o"
+        const synthetic = self.request.test_build and item.checked.name == test_runner_module
         local files: backend.ObjectSet?, recipe: Recipe?
-        if not self.request.omit_source_records then
+        if not synthetic and not self.request.omit_source_records then
           recipe = self:recipe(item)
           if self.request.incremental then files = self:restore(item, filename, recipe) end
         end
         const reused = files ~= nil
         if not files then files = self:compile(item, recipe, self.cancel) end
         checkpoint(self.cancel)
-        self:commit_object(self:finish_object(item, filename, files, reused))
+        self:commit_object(self:finish_object(item, filename, files, reused, synthetic))
       end
     end
     return
@@ -269,13 +288,14 @@ local function Job:build_objects()
     else
       total = total + 1
       const filename = item.unit.output_stem .. ".o"
+      const synthetic = self.request.test_build and item.checked.name == test_runner_module
       local files: backend.ObjectSet?, recipe: Recipe?
-      if not self.request.omit_source_records then
+      if not synthetic and not self.request.omit_source_records then
         recipe = self:recipe(item)
         if self.request.incremental then files = self:restore(item, filename, recipe) end
       end
-      if files then built[total] = self:finish_object(item, filename, files, true)
-      else misses[#misses + 1] = Work(total, item, filename, recipe) end
+      if files then built[total] = self:finish_object(item, filename, files, true, false)
+      else misses[#misses + 1] = Work(total, item, filename, recipe, synthetic) end
     end
   end
   local workers = #misses
@@ -342,7 +362,8 @@ local function Job:finish(): Report
       self.inputs[#self.inputs + 1] = take<|string|>(self.stage:launcher(launcher))
     end
     take(self.stage:link(self:product(), self.roots, self.inputs as const {string}, self.cancel, key,
-                         self:exported_inputs(), support and support.members, self.request.native_links))
+                         self:exported_inputs(), support and support.members, self.request.native_links,
+                         self.request.test_build))
   end
   checkpoint(self.cancel)
   self:revalidate()
@@ -360,6 +381,18 @@ function run(files: resolver.Files, source_roots: const {string}, binary_roots: 
   if #roots == 0 then fail("MissingRoots", "at least one module name is required") end
   if request.output == "" then fail("OutputDirectory", "output directory cannot be empty") end
   if request.jobs < 1 then fail("InvalidJobs", "--jobs and TITAN_JOBS require a positive integer") end
+  if request.test_build then
+    for i = 1, #roots do
+      if roots[i] == test_runner_module then
+        fail("ReservedTestModule", "logical module '" .. test_runner_module .. "' is reserved by --test")
+      end
+    end
+    if request.exports then fail("LinkInputs", "--export-lib and --export-framework cannot be combined with --test") end
+    if request.support then fail("ProviderSupport", "--provider-support cannot be combined with --test") end
+    case request.product
+    when library() then fail("InvalidProduct", "--test produces a test executable or object files, not a library")
+    end
+  end
   if request.omit_source_records then
     local conflicts = request.incremental
     case request.product when objects() then conflicts = true end
@@ -371,13 +404,33 @@ function run(files: resolver.Files, source_roots: const {string}, binary_roots: 
   const reader = metadata.reader()
   const target = services.pack.spec
   const providers = resolver.Providers(files, binary_roots, target, static_link(request.product), reader)
-  const graph = take(resolver.resolve(files, source_roots, target, analysis.Request(roots, {}), queries, cancel, providers,
-                                      options))
+  local effective: resolver.Options? = options
+  if request.test_build then
+    effective = resolver.Options(options and options.foreign_config, options and options.installed_source, true)
+  end
+  local graph = take(resolver.resolve(files, source_roots, target, analysis.Request(roots, {}), queries, cancel, providers,
+                                      effective))
   const problems = graph:diagnostics()
   if #problems > 0 then return diagnostic.Result.failed(problems) end
+  if request.test_build then
+    for i = 1, #graph.bindings do
+      if graph.bindings[i].name == test_runner_module then
+        fail("ReservedTestModule", "logical module '" .. test_runner_module .. "' is reserved by --test")
+      end
+    end
+    local link_tests = true
+    case request.product when objects() then link_tests = false end
+    if link_tests then
+      const runner_source = render_test_runner(discover_tests(graph))
+      const synthetic_file = source.SourceFile("<test-runner>", "<test-runner>", runner_source, 0)
+      graph = take(graph:extend_synthetic(files, test_runner_module, synthetic_file, queries, cancel, providers))
+      const runner_problems = graph:diagnostics()
+      if #runner_problems > 0 then return diagnostic.Result.failed(runner_problems) end
+    end
+  end
   const job: Job = {
     request = request, services = services, cancel = cancel, files = files, source_roots = source_roots, queries = queries,
-    options = options, stage = stage, reader = reader, obligations = nil, rechecked = {},
+    options = effective, stage = stage, reader = reader, obligations = nil, rechecked = {},
     graph = graph, roots = roots, by_name = {}, providers = {}, projections = {}, modules = {}, compiled = {},
     reused = {}, inputs = {}, link_key = sha256.Context(), entry = nil, link = true,
   }

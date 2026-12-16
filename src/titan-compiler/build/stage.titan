@@ -229,7 +229,9 @@ end
 function Transaction:launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
   return guarded<|string|>(diagnostic.Stage.link(), file.name, function(): string
     checkpoint(self.cancel)
-    const temporary = path.join(self:scratch(self.root), "launcher.o")
+    local name = path.basename(file.name)
+    if #name == 0 then name = "launcher.o" end
+    const temporary = path.join(self:scratch(self.root), name)
     fs.write_file(temporary, file.bytes)
     return temporary
   end)

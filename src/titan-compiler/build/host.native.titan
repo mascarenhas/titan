@@ -188,9 +188,9 @@ local function Transaction:execute(command: Command, inputs: const {string}, out
     append_args(args, inputs)
     execute(host.tools.archiver, args, cancel)
     if audit then self:audit_library(output, planned, nil) end
-  when optimize() then
+  when optimize(preserve_frames) then
     const args = {inputs[1], "-o", output}
-    append_args(args, optimizer_flags(pack.spec.profile))
+    append_args(args, optimizer_flags(pack.spec.profile, preserve_frames))
     execute(host.optimizer, args, cancel)
   when program(exported, extra) then
     const args = {"-target", pack.spec.triple, "-o", output}

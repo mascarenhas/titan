@@ -2,7 +2,7 @@ local union Command
   archive(audit: boolean)
   shared(exported: const {types.LinkInput}, native_links: const {LinkArg}, audit: boolean, archive: string?)
   program(exported: const {types.LinkInput}, native_links: const {LinkArg})
-  optimize()
+  optimize(preserve_frames: boolean)
 end
 
 local function append_args(output: {string}, values: const {string})
@@ -28,11 +28,18 @@ local function program_flags(format: target.ObjectFormat): const {string}
   end
 end
 
-local function optimizer_flags(profile: target.Profile): const {string}
+local function optimizer_flags(profile: target.Profile, preserve_frames: boolean): const {string}
   const flags = {"--debuginfo", "--stack-check", "--enable-exception-handling", "--enable-multivalue",
     "--enable-bulk-memory", "--enable-mutable-globals", "--enable-sign-ext", "--enable-nontrapping-float-to-int",
     "--enable-reference-types"}
-  case profile when production() then flags[#flags + 1] = "-O2" end
+  case profile
+  when production() then
+    flags[#flags + 1] = "-O2"
+    if preserve_frames then
+      flags[#flags + 1] = "--skip-pass=inlining-optimizing"
+      flags[#flags + 1] = "--skip-pass=duplicate-function-elimination"
+    end
+  end
   return flags as const {string}
 end
 
@@ -71,7 +78,7 @@ local function Transaction:library(roots: const {string}, inputs: const {string}
 end
 
 local function Transaction:program(name: string, inputs: const {string}, cancel: diagnostic.Cancel, image_key: string?,
-                                  exported: const {types.LinkInput}, native_links: const {LinkArg})
+                                  exported: const {types.LinkInput}, native_links: const {LinkArg}, preserve_frames: boolean)
   local filename = name
   case self.host.pack.spec.object_format
   when wasm() then
@@ -79,7 +86,7 @@ local function Transaction:program(name: string, inputs: const {string}, cancel:
     const dir = self:scratch(self.root)
     const raw, optimized = path.join(dir, "image.wasm.in"), path.join(dir, "image.wasm")
     self:execute(Command.program(exported, native_links), inputs, raw, cancel)
-    self:execute(Command.optimize(), {raw}, optimized, cancel)
+    self:execute(Command.optimize(preserve_frames), {raw}, optimized, cancel)
     self:browser(filename, optimized, image_key, cancel)
     return
   when coff() then if strings.lower(strings.sub(filename, -4)) ~= ".exe" then filename = filename .. ".exe" end
@@ -90,14 +97,15 @@ end
 function Transaction:link(product: Product, roots: const {string}, inputs: const {string}, cancel: diagnostic.Cancel,
                           image_key: string?, exported: const {types.LinkInput},
                           support: (const {backend.ObjectFile})?,
-                          native_links: (const {LinkArg})?): diagnostic.Result<|const {string}|>
+                          native_links: (const {LinkArg})?,
+                          test_image: boolean?): diagnostic.Result<|const {string}|>
   return guarded<|const {string}|>(diagnostic.Stage.link(), self.root, function(): const {string}
     checkpoint(cancel)
     const files = self:inputs(inputs, support)
     const extra = native_links or {}
     case product
     when library() then self:library(roots, files, cancel, exported, extra, support ~= nil)
-    when program(filename) then self:program(filename, files, cancel, image_key, exported, extra)
+    when program(filename) then self:program(filename, files, cancel, image_key, exported, extra, test_image == true)
     else fail("InvalidProduct", "linking requires a program or provider") end
     checkpoint(cancel)
     return self.outputs as const {string}
