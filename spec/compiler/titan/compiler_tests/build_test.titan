@@ -74,7 +74,7 @@ function MockStage:compile_c(sources: const {string}, _: checker.ForeignConfig?,
 end
 
 function MockStage:link_reuse(_: build.Product, _: const {string}, _: string, _: boolean,
-                              _: diagnostic.Cancel): diagnostic.Result<|(const {string})?|>
+                              _: diagnostic.Cancel, _: (const {string})?): diagnostic.Result<|(const {string})?|>
   return diagnostic.Result.ok(nil)
 end
 
@@ -249,7 +249,7 @@ function GuardedStage:compile_c(_: const {string}, _: checker.ForeignConfig?, _:
 end
 
 function GuardedStage:link_reuse(_: build.Product, _: const {string}, _: string, _: boolean,
-                                 _: diagnostic.Cancel): diagnostic.Result<|(const {string})?|>
+                                 _: diagnostic.Cancel, _: (const {string})?): diagnostic.Result<|(const {string})?|>
   return diagnostic.Result.ok(nil)
 end
 
@@ -542,6 +542,7 @@ local record ReuseStage
   const hit_outputs: (const {string})?
   last_image_key: string?
   last_cacheable: boolean?
+  last_archive_members: (const {string})?
   link_calls: integer
 end
 
@@ -568,9 +569,10 @@ function ReuseStage:compile_c(sources: const {string}, _: checker.ForeignConfig?
 end
 
 function ReuseStage:link_reuse(_: build.Product, _: const {string}, image_key: string, cacheable: boolean,
-                               _: diagnostic.Cancel): diagnostic.Result<|(const {string})?|>
+                               _: diagnostic.Cancel, archive_members: (const {string})?): diagnostic.Result<|(const {string})?|>
   self.last_image_key = image_key
   self.last_cacheable = cacheable
+  self.last_archive_members = archive_members
   if cacheable then return diagnostic.Result.ok(self.hit_outputs) end
   return diagnostic.Result.ok(nil)
 end
@@ -609,8 +611,8 @@ function test_final_link_reuse_skips_runner_and_keeps_image_key_path_free(_: tes
 
   -- 1. Two completely different C cache paths with the same C object digest produce identical image_key (#1932).
   const digest = strings.rep("d", 32)
-  const s1 = ReuseStage("/rootA/.native/aaaa.o", digest, nil, nil, nil, 0)
-  const s2 = ReuseStage("/rootB/.native/bbbb.o", digest, nil, nil, nil, 0)
+  const s1 = ReuseStage("/rootA/.native/aaaa.o", digest, nil, nil, nil, nil, 0)
+  const s2 = ReuseStage("/rootB/.native/bbbb.o", digest, nil, nil, nil, nil, 0)
   const e1 = CaptureEmitter(nil, nil, nil, 0)
   const e2 = CaptureEmitter(nil, nil, nil, 0)
   const req1 = build.Request({"app"}, "out", build.Product.infer(false), true, false, nil, nil, false, nil, 1, false, nil, {"a.c"})
@@ -621,9 +623,12 @@ function test_final_link_reuse_skips_runner_and_keeps_image_key_path_free(_: tes
   when ok() then else raise "expected s2 ok" end
   test.assert(s1.last_image_key ~= nil and s1.last_image_key == s2.last_image_key)
   test.assert(s1.last_cacheable == true and s1.link_calls == 1)
+  const m1? = s1.last_archive_members
+  const m2? = s2.last_archive_members
+  test.assert(m1 ~= nil and m2 ~= nil and (m1 as const {string})[1] == "aaaa.o" and (m2 as const {string})[1] == "bbbb.o")
 
   -- 2. On a --test --incremental link_reuse hit, neither titan.test.runner launcher nor Stage:link runs.
-  const hit_stage = ReuseStage("/rootA/.native/aaaa.o", digest, {"out/suite_test.mjs"}, nil, nil, 0)
+  const hit_stage = ReuseStage("/rootA/.native/aaaa.o", digest, {"out/suite_test.mjs"}, nil, nil, nil, 0)
   const hit_emit = CaptureEmitter(nil, nil, nil, 0)
   const hit_req = build.Request({"suite_test"}, "out", build.Product.infer(false), true, false, nil, nil, false, nil, 1, true)
   case build.run(files, {"src"}, {}, nil, build.Services(wasm_pack_full(), hit_emit, ReuseTools(hit_stage)), hit_req, active)
@@ -635,11 +640,19 @@ function test_final_link_reuse_skips_runner_and_keeps_image_key_path_free(_: tes
   else raise "expected --test hit ok" end
 
   -- 3. Non-incremental and --no-source-records mark link_reuse non-cacheable.
-  const noninc = ReuseStage("/rootA/.native/aaaa.o", digest, {"out/app.mjs"}, nil, nil, 0)
+  const noninc = ReuseStage("/rootA/.native/aaaa.o", digest, {"out/app.mjs"}, nil, nil, nil, 0)
   const noninc_emit = CaptureEmitter(nil, nil, nil, 0)
   case build.run(files, {"src"}, {}, nil, build.Services(wasm_pack_full(), noninc_emit, ReuseTools(noninc)),
                  build.Request({"app"}, "out", build.Product.infer(false), false), active)
   when ok() then
     test.assert(noninc.last_cacheable == false and noninc.link_calls == 1)
   else raise "expected non-incremental ok" end
+
+  const pub_stage = ReuseStage("/rootA/.native/aaaa.o", digest, {"out/app.mjs"}, nil, nil, nil, 0)
+  const pub_emit = CaptureEmitter(nil, nil, nil, 0)
+  const pub_req = build.Request({"app"}, "out", build.Product.infer(false), false, false, nil, nil, true)
+  case build.run(files, {"src"}, {}, nil, build.Services(wasm_pack_full(), pub_emit, ReuseTools(pub_stage)), pub_req, active)
+  when ok() then
+    test.assert(pub_stage.last_cacheable == false and pub_stage.link_calls == 1)
+  else raise "expected --no-source-records ok" end
 end

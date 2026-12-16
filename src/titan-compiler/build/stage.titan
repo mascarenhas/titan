@@ -337,6 +337,9 @@ function Transaction:publish(cancel: diagnostic.Cancel): diagnostic.Result<|cons
     const target_id? = self.link_cert.target_id
     const cert_key? = self.link_cert.cert_key
     const write_cert = not self.link_cert.reused and target_id ~= nil and cert_key ~= nil and #self.link_outputs > 0
+    if target_id then
+      self:guard_link_cert(target_id, not self.link_cert.reused)
+    end
     if write_cert then prepare_link_cert_dir(self.root) end
     for i = 1, #self.pending do
       checkpoint(cancel)
@@ -354,6 +357,8 @@ function Transaction:publish(cancel: diagnostic.Cancel): diagnostic.Result<|cons
       write_link_cert(self.root, target_id, cert_key, self.link_outputs, cancel)
     elseif not self.link_cert.reused and target_id then
       remove_link_cert(self.root, target_id, cancel)
+    else
+      checkpoint(cancel)
     end
     self.published = true
     return self.outputs as const {string}

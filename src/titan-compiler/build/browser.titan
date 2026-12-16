@@ -35,6 +35,7 @@ local function Transaction:asset(name: string): string
   checkpoint(self.cancel)
   const file = path.join(self.host.browser_sdk, name)
   const bytes = take(resolver.filesystem():read(file, file_limit))
+  self:protect_path(file)
   self:track_linked(file, sha256.digest(bytes))
   return bytes
 end

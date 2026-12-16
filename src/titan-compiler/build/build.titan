@@ -95,7 +95,7 @@ interface Stage
   function compile_c(sources: const {string}, config: checker.ForeignConfig?, incremental: boolean,
                      omit_records: boolean, cancel: diagnostic.Cancel): diagnostic.Result<|const {CompiledC}|>
   function link_reuse(product: Product, roots: const {string}, image_key: string, cacheable: boolean,
-                      cancel: diagnostic.Cancel): diagnostic.Result<|(const {string})?|>
+                      cancel: diagnostic.Cancel, archive_members: (const {string})?): diagnostic.Result<|(const {string})?|>
   function link(product: Product, roots: const {string}, inputs: const {string}, cancel: diagnostic.Cancel,
                 image_key: string?, exported: const {types.LinkInput},
                 support: (const {backend.ObjectFile})?,
@@ -381,6 +381,7 @@ local function Job:finish(): Report
   if extra_paths and #extra_paths > 0 then extra = self:read_extra_objects(extra_paths) end
   self:build_objects()
   const c_objects: {string} = {}
+  const c_members: {string} = {}
   const c_inputs? = self.request.c_sources
   if c_inputs and #c_inputs > 0 then
     const compiled = take(self.stage:compile_c(c_inputs, self.options and self.options.foreign_config,
@@ -393,10 +394,12 @@ local function Job:finish(): Report
       if self.link and not linked[entry.path] then
         linked[entry.path] = true
         c_index = c_index + 1
-        -- Hash only the compiled C object digest and ordinal, never the
-        -- absolute-path-derived cache basename, so browser image_key stays path-free.
+        -- Hash only the compiled C object digest and ordinal in image_key,
+        -- keeping browser image_key path-free; local archive member names go
+        -- only into the local .titan-links archive cert key.
         count(self.link_key, c_index)
         token(self.link_key, entry.digest)
+        c_members[c_index] = path.basename(entry.path)
         self.inputs[#self.inputs + 1] = entry.link_path
       end
     end
@@ -413,9 +416,12 @@ local function Job:finish(): Report
     end
     const image_key = self.link_key:finish()
     const product = self:product()
-    const has_opaque_flags = self.request.native_links ~= nil and #(self.request.native_links as const {LinkArg}) > 0
+    const has_opaque_flags = (self.request.native_links ~= nil and #(self.request.native_links as const {LinkArg}) > 0) or
+                             #exported > 0
     const cacheable = self.request.incremental and not self.request.omit_source_records and not has_opaque_flags
-    reused_outputs = take(self.stage:link_reuse(product, self.roots, image_key, cacheable, self.cancel))
+    local archive_members: (const {string})?
+    if #c_members > 0 then archive_members = c_members as const {string} end
+    reused_outputs = take(self.stage:link_reuse(product, self.roots, image_key, cacheable, self.cancel, archive_members))
     if not reused_outputs then
       const synth? = self.synthetic_item
       if synth then

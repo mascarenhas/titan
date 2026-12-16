@@ -15,9 +15,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
-  chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
+  chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
   readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { runCases } from './compiler_cases.mjs';
@@ -88,8 +89,12 @@ function runCli(args, status = 0, pack = linuxPack, extraEnv = {}, cwd = root) {
     TITAN_CLANG_WORKER: queryWorker,
     TITAN_LLVM_WORKER: realLlvm,
     TITAN_BROWSER_SDK: browserSdk,
-    ...extraEnv,
   };
+  for (const k of ['LIBRARY_PATH', 'COMPILER_PATH', 'LD_RUN_PATH', 'GCC_EXEC_PREFIX',
+    'DYLD_LIBRARY_PATH', 'DYLD_FRAMEWORK_PATH', 'DYLD_FALLBACK_LIBRARY_PATH']) {
+    delete env[k];
+  }
+  Object.assign(env, extraEnv);
   const res = spawnSync(driver, ['--target-pack', pack, ...args], { cwd, env, encoding: 'utf8' });
   if (res.error) throw res.error;
   assert.equal(res.status, status, `${args.join(' ')}: ${res.stderr || res.stdout}`);
@@ -518,6 +523,139 @@ exec "${realClang}" "$@"
     assert.equal(r.kind, 'returned');
     assert.equal(r.status, 37);
   }],
+
+  ['cli.final_link.test_r2_soundness_exported_authority_protection_and_archives', () => {
+    // Regression suite for all #1952 B1-B4 and #1956 probes (cases.sh, libs.sh, collision.sh, aliased.sh).
+
+    // B1a: --export-lib producer + --static consumer + LIBRARY_PATH swap -> must NOT serve stale 11 (must return 29).
+    const b1 = join(root, 'r2-b1');
+    mkdirSync(join(b1, 'lib'), { recursive: true });
+    write('r2-b1/src/pkg.h', 'int answer_b1(void);\n');
+    write('r2-b1/src/pkg.titan', 'foreign import "pkg.h"\nfunction n(): integer return ffi.answer_b1() as integer end\n');
+    write('r2-b1/src/app.titan', 'local p = import "pkg"\nfunction main(_: {string}): integer return p.n() end\n');
+    const makeCustomLib = (val) => {
+      const obj = join(b1, 'lib/get.o');
+      const arc = join(b1, 'lib/libficustom.a');
+      rmSync(arc, { force: true });
+      execFileSync(realClang, ['-x', 'c', '-fPIC', '-c', '-o', obj, '-'], {
+        input: `int answer_b1(void) { return ${val}; }\n`,
+      });
+      execFileSync(realAr, ['rcsD', arc, obj]);
+    };
+    const b1Env = { LIBRARY_PATH: join(b1, 'lib') };
+    makeCustomLib(11);
+    runCli(['-t', 'src', '-I', 'src', '--export-lib', 'ficustom', '--incremental', '-o', 'prov', 'pkg'], 0, linuxPack, b1Env, b1);
+    rmSync(join(b1, 'src/pkg.titan'));
+    runCli(['-t', 'src', '--binary-root', 'prov', '--static', '--incremental', '-o', 'dest', '--exe', 'dest/app', 'app'],
+      0, linuxPack, b1Env, b1);
+    runExe(join(b1, 'dest/app'), 11);
+    assert.equal(certFiles(join(b1, 'dest')).length, 0, 'exported link flags / LIBRARY_PATH must not write link cert');
+    makeCustomLib(29);
+    runCli(['-t', 'src', '--binary-root', 'prov', '--static', '--incremental', '-o', 'dest', '--exe', 'dest/app', 'app'],
+      0, linuxPack, b1Env, b1);
+    runExe(join(b1, 'dest/app'), 29);
+
+    // B1a-2: --export-lib WITHOUT LIBRARY_PATH also disables final-link caching.
+    write('r2-b1/src/math_prov.titan', 'function m(): integer return 3 end\n');
+    runCli(['-t', 'src', '--export-lib', 'm', '--incremental', '-o', 'prov-m', 'math_prov'], 0, linuxPack, {}, b1);
+    assert.equal(certFiles(join(b1, 'prov-m')).length, 0, '--export-lib alone must not write link cert');
+
+    // B1a-3: Ambient LIBRARY_PATH alone on a plain program bypasses and clears stale final-link cert.
+    const lpOut = join(root, 'r2-b1-lp');
+    write('r2-b1-lp-src/plain.titan', 'function main(_: {string}): integer return 5 end\n');
+    runCli(['-t', 'r2-b1-lp-src', '--incremental', '-o', lpOut, '--exe', join(lpOut, 'plain'), 'plain'], 0, linuxPack);
+    assert.equal(certFiles(lpOut).length, 1);
+    runCli(['-t', 'r2-b1-lp-src', '--incremental', '-o', lpOut, '--exe', join(lpOut, 'plain'), 'plain'],
+      0, linuxPack, { LIBRARY_PATH: join(b1, 'lib') });
+    assert.equal(certFiles(lpOut).length, 0, 'ambient LIBRARY_PATH must clear stale final link cert');
+
+    // B1b: Mutated pack/lib/titan-runtime.a fails PackChanged on warm hit too (not just clean build).
+    const packCopy = join(root, 'r2-pack-copy');
+    cpSync(linuxPack, packCopy, { recursive: true });
+    write('r2-pack-src/app.titan', 'function main(_: {string}): integer return 37 end\n');
+    const packOut = join(root, 'r2-pack-out');
+    runCli(['-t', 'r2-pack-src', '--incremental', '-o', packOut, '--exe', join(packOut, 'app'), 'app'], 0, packCopy);
+    runExe(join(packOut, 'app'), 37);
+    const rtArchive = join(packCopy, 'lib/titan-runtime.a');
+    writeFileSync(rtArchive, Buffer.concat([readFileSync(rtArchive), Buffer.from('mutated')]));
+    const packWarmBad = runCli(['-t', 'r2-pack-src', '--incremental', '-o', packOut, '--exe', join(packOut, 'app'), 'app'],
+      1, packCopy);
+    assert.match(packWarmBad.stderr, /pack asset digest does not match/);
+
+    // B2a: Forged cert pointing at out/copy instead of requested out/prog MUST miss and recreate out/prog.
+    const b2p = join(root, 'r2-b2-prog');
+    write('r2-b2-prog/src/app.titan', 'function main(_: {string}): integer return 37 end\n');
+    runCli(['-t', 'src', '--incremental', '-o', 'out', '--exe', 'out/prog', 'app'], 0, linuxPack, {}, b2p);
+    {
+      const [cf] = certFiles(join(b2p, 'out'));
+      const raw = readFileSync(cf);
+      const plen = raw.readUInt32LE(40);
+      const orig = raw.subarray(44, 44 + plen).toString('utf8');
+      const moved = `${orig.slice(0, -4)}copy`;
+      renameSync(orig, moved);
+      const payload = Buffer.from(raw.subarray(0, -32));
+      payload.write(moved, 44);
+      writeFileSync(cf, Buffer.concat([payload, createHash('sha256').update(payload).digest()]));
+    }
+    runCli(['-t', 'src', '--incremental', '-o', 'out', '--exe', 'out/prog', 'app'], 0, linuxPack, {}, b2p);
+    assert(existsSync(join(b2p, 'out/prog')), 'forged cert path must miss and recreate out/prog');
+    runExe(join(b2p, 'out/prog'), 37);
+
+    // B2b: Forged library cert trimmed to 1 row (omitting .so) MUST miss and recreate out/pkg.so.
+    const b2l = join(root, 'r2-b2-lib');
+    write('r2-b2-lib/src/pkg.titan', 'function n(): integer return 22 end\n');
+    runCli(['-t', 'src', '--incremental', '-o', 'out', 'pkg'], 0, linuxPack, {}, b2l);
+    {
+      const [cf] = certFiles(join(b2l, 'out'));
+      const raw = readFileSync(cf);
+      const plen = raw.readUInt32LE(40);
+      const payload = Buffer.from(raw.subarray(0, 44 + plen + 33));
+      payload.writeUInt32LE(1, 36);
+      writeFileSync(cf, Buffer.concat([payload, createHash('sha256').update(payload).digest()]));
+      rmSync(join(b2l, 'out/pkg.so'));
+    }
+    runCli(['-t', 'src', '--incremental', '-o', 'out', 'pkg'], 0, linuxPack, {}, b2l);
+    assert(existsSync(join(b2l, 'out/pkg.so')), 'trimmed library cert must miss and recreate out/pkg.so');
+
+    // B3a: Protected #include pointing at .titan-links/<hash>.cert must NEVER be overwritten OR deleted.
+    const b3 = join(root, 'r2-b3-col');
+    write('r2-b3-col/src/app.titan', 'function main(_: {string}): integer return 37 end\n');
+    runCli(['-t', 'src', '--incremental', '-o', 'out', '--exe', 'out/app', 'app'], 0, linuxPack, {}, b3);
+    const [colCert] = certFiles(join(b3, 'out'));
+    const hdrText = 'int from_fixture(void) { return 31; }\n';
+    writeFileSync(colCert, hdrText);
+    const useC = write('r2-b3-col/use.c', `#include "${colCert}"\n`);
+    const incCol = runCli(['-t', 'src', '--incremental', '-o', 'out', '--exe', 'out/app', '--c-source', useC, 'app'],
+      1, linuxPack, {}, b3);
+    assert.match(incCol.stderr, /link certificate path overlaps a protected input/);
+    assert.equal(readFileSync(colCert, 'utf8'), hdrText, 'incremental build must not clobber protected cert header');
+    const nonIncCol = runCli(['-t', 'src', '-o', 'out', '--exe', 'out/app', '--c-source', useC, 'app'],
+      1, linuxPack, {}, b3);
+    assert.match(nonIncCol.stderr, /link certificate path overlaps a protected input/);
+    assert.equal(readFileSync(colCert, 'utf8'), hdrText, 'non-incremental build must not delete protected cert header');
+
+    // B3b (#1956 aliased.sh): --exe pointing at pack/lib/titan-runtime.a must fail OutputCollision without clobbering it.
+    const packCopy2 = join(root, 'r2-pack-alias');
+    cpSync(linuxPack, packCopy2, { recursive: true });
+    const rtTarget = join(packCopy2, 'lib/titan-runtime.a');
+    const rtBefore = readFileSync(rtTarget);
+    const aliasBad = runCli(['-t', 'r2-pack-src', '--incremental', '-o', join(root, 'r2-alias-out'),
+      '--exe', rtTarget, 'app'], 1, packCopy2);
+    assert.match(aliasBad.stderr, /output path overlaps a protected input/);
+    assert(readFileSync(rtTarget).equals(rtBefore), 'aliased --exe must not overwrite pack/lib/titan-runtime.a');
+
+    // B4: Moving C source directory into shared --output library MUST rebuild archive with new <sha>.o member name.
+    const b4 = join(root, 'r2-b4-arc');
+    write('r2-b4-arc/a/mod.titan', 'function val(): integer return 42 end\n');
+    write('r2-b4-arc/a/same.c', 'int cfoo(void) { return 1; }\n');
+    write('r2-b4-arc/b/mod.titan', 'function val(): integer return 42 end\n');
+    write('r2-b4-arc/b/same.c', 'int cfoo(void) { return 1; }\n');
+    runCli(['-t', '.', '--incremental', '-o', '../out', '--c-source', 'same.c', 'mod'], 0, linuxPack, {}, join(b4, 'a'));
+    runCli(['-t', '.', '--incremental', '-o', '../out', '--c-source', 'same.c', 'mod'], 0, linuxPack, {}, join(b4, 'b'));
+    runCli(['-t', '.', '--incremental', '-o', '../clean', '--c-source', 'same.c', 'mod'], 0, linuxPack, {}, join(b4, 'b'));
+    assert(readFileSync(join(b4, 'out/mod.a')).equals(readFileSync(join(b4, 'clean/mod.a'))),
+      'moved C source library archive must match clean build byte-for-byte');
+  }],
 ]);
 
-console.log('PASS: final link certification (zero-link reuse, invalidation/rollback, #1925 B1 drift, #1931/#1932 path-free browser image_key)');
+console.log('PASS: final link certification (zero-link reuse, invalidation/rollback, #1925 B1 drift, #1931/#1932 path-free browser image_key, #1952/#1956 B1-B4)');
