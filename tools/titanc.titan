@@ -4,12 +4,15 @@ local installation = import "titanc_host"
 local os = import "os"
 local path = import "path"
 local strings = import "string"
+local backend = import "titan-compiler.backend"
 local build = import "titan-compiler.build"
 local checker = import "titan-compiler.checker"
 local clang = import "titan-compiler.clang"
 local diagnostic = import "titan-compiler.diagnostic"
 local driver = import "titan-compiler.driver"
 local llvm = import "titan-compiler.llvm"
+local metadata = import "titan-compiler.metadata"
+local objects = import "titan-compiler.objects"
 local resolver = import "titan-compiler.resolver"
 local sha256 = import "titan-compiler.sha256"
 local target = import "titan-compiler.target"
@@ -37,6 +40,9 @@ local record Options
   incremental: boolean
   verbose: boolean
   emit_ir: boolean
+  check_provider: boolean
+  support_only: boolean
+  provider_root: string?
 end
 
 local function add_roots(roots: {string}, names: string)
@@ -56,6 +62,7 @@ local function options(args: {string}): Options
     sources = {}, binaries = {}, roots = {}, includes = {}, defines = {}, source_first = false,
     output = nil, manifest = nil, destination = variable("TITAN_TARGET"), executable = nil,
     compile_only = false, static_link = false, incremental = false, verbose = false, emit_ir = false,
+    check_provider = false, support_only = false,
   }
   local i = 0
   const argument = function(flag: string): string
@@ -66,7 +73,13 @@ local function options(args: {string}): Options
   while i < #args do
     i = i + 1
     const arg = args[i]
-    if arg == "--target-pack" then config.manifest = path.join(argument(arg), "target.tpk")
+    if arg == "--" then
+      for j = i + 1, #args do config.roots[#config.roots + 1] = args[j] end
+      break
+    elseif arg == "--check-provider" then config.check_provider = true
+    elseif arg == "--provider-root" then config.provider_root = argument(arg)
+    elseif arg == "--support-only" then config.support_only = true
+    elseif arg == "--target-pack" then config.manifest = path.join(argument(arg), "target.tpk")
     elseif arg == "--pack" then config.manifest = argument(arg)
     elseif arg == "-o" or arg == "--output" then config.output = argument(arg)
     elseif arg == "-t" or arg == "--tree" then add_roots(config.sources, argument(arg))
@@ -86,6 +99,19 @@ local function options(args: {string}): Options
     elseif arg == "-q" or arg == "--quiet" then config.verbose = false
     elseif strings.sub(arg, 1, 1) == "-" then raise Usage("unknown option: " .. arg)
     else config.roots[#config.roots + 1] = arg end
+  end
+  if config.check_provider then
+    if #config.roots == 0 then raise Usage("--check-provider requires at least one input file") end
+    if config.provider_root and config.support_only then raise Usage("--provider-root conflicts with --support-only") end
+    if config.executable or config.output or config.compile_only or config.static_link or config.incremental or
+       config.emit_ir or config.source_first or #config.sources > 0 or #config.binaries > 0 or
+       #config.defines > 0 or #config.includes > 0 then
+      raise Usage("--check-provider does not accept build or search options")
+    end
+    return config
+  end
+  if config.provider_root or config.support_only then
+    raise Usage("--provider-root and --support-only require --check-provider")
   end
   if config.compile_only and config.executable then raise Usage("--exe cannot be combined with --compile-only") end
   if #config.sources == 0 then config.sources[1] = "." end
@@ -208,16 +234,51 @@ local function report(operation: string, names: const {string})
   for i = 1, #names do os.stderr:write(operation .. " " .. names[i] .. "\n") end
 end
 
+local function check_provider(config: Options, files: resolver.Files, spec: target.TargetSpec)
+  local policy: objects.ProviderPolicy?
+  if config.support_only then policy = objects.ProviderPolicy.support()
+  elseif config.provider_root then
+    case take(files:inspect(config.provider_root))
+    when directory(root) then policy = objects.ProviderPolicy.modules(root)
+    else raise Usage("--provider-root must name an existing directory") end
+  end
+  const carriers: {backend.ObjectFile} = {}
+  local remaining = resolver.max_job_bytes
+  for i = 1, #config.roots do
+    const named = config.roots[i]
+    case take(files:inspect(named))
+    when file(filename) then
+      local limit = resolver.max_provider_bytes
+      if remaining < limit then limit = remaining end
+      const bytes = take(files:read(filename, limit))
+      remaining = remaining - #bytes
+      carriers[i] = backend.ObjectFile(filename, bytes)
+    else
+      os.stderr:write(named .. ": expected an existing regular provider file\n")
+      raise Stopped.failed()
+    end
+  end
+  const checked = take(objects.check_provider(carriers as const {backend.ObjectFile}, spec,
+                                               metadata.reader(), Active(), policy))
+  if config.verbose then
+    for i = 1, #checked.modules do os.stderr:write("checked " .. checked.modules[i].name .. "\n") end
+  end
+end
+
 function main(args: {string}): integer
   const config = options(args)
   const files = resolver.filesystem()
   const root = variable("TITAN_ROOT") or installation.root()
-  const manifest = config.manifest or variable("TITAN_TARGET_PACK") or
-    path.join(root, "lib", "titan", "0.7", "packs", config.destination or "native", "target.tpk")
+  const sdk = config.destination == "browser" and "titan-browser" or "titan"
+  const manifest = config.manifest or variable("TITAN_TARGET_PACK") or path.join(root, "lib", sdk, "0.7", "target.tpk")
   const pack = take(target.load(take(files:read(manifest, 16 * 1024 * 1024)), path.dirname(manifest)))
   if config.destination and config.destination ~= label(pack.spec) and config.destination ~= pack.spec.triple and
      not (config.destination == "native" and label(pack.spec) ~= "browser") then
     raise Usage("requested target does not match " .. manifest)
+  end
+  if config.check_provider then
+    check_provider(config, files, pack.spec)
+    return 0
   end
   if label(pack.spec) == "browser" and not config.output then raise Usage("browser builds require --output DIR") end
   const compiler = service(config, pack, files, root)

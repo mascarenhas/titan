@@ -25,12 +25,13 @@ record Providers
 end
 
 --- One reader and one byte allowance cover all candidates in this job.
-local const max_provider_bytes = 512 * 1024 * 1024
+const max_provider_bytes = 512 * 1024 * 1024
+const max_job_bytes = 2 * max_provider_bytes
 
 function Providers.new(files: Files, roots: const {string}, destination: target.TargetSpec,
                        static_link: boolean, reader: metadata.Reader): Providers
   return { files = files, roots = roots, destination = destination, static_link = static_link,
-           reader = reader, images = {}, remaining = 2 * max_provider_bytes }
+           reader = reader, images = {}, remaining = max_job_bytes }
 end
 
 local function Providers:image(filename: string, shared: boolean, cancel: diagnostic.Cancel): Image
