@@ -37,7 +37,7 @@ local function Numbering:c_row(ty: cmodel.CType): CTypeRow
   when pointer(pointee) then return CTypeRow.pointer(self:c_id(pointee))
   when qualified(base, immutable, volatile) then return CTypeRow.qualified(self:c_id(base), immutable, volatile)
   when array(element, count) then return CTypeRow.array(self:c_id(element), count)
-  when tag(origin, kind, complete) then return CTypeRow.tag(self:origin(origin), kind, complete)
+  when tag(origin, kind, complete, builtin) then return CTypeRow.tag(self:origin(origin), kind, complete, builtin)
   when typedef(origin, base) then return CTypeRow.typedef(self:origin(origin), self:c_id(base))
   when function_type(proto) then
     const inputs: {integer} = {}
@@ -151,6 +151,9 @@ end
 local function Numbering:declaration(item: types.Export): Declaration
   case item
   when func(symbol) then return Declaration.func(self:call(symbol))
+  when raw(symbol) then
+    return Declaration.raw(self.pool.ids[symbol.module], self.pool.ids[symbol.name],
+                           self:c_id(cmodel.CType.function_type(symbol.prototype)))
   when variable(name, ty, immutable) then return Declaration.variable(self.pool.ids[name], self:id(ty), immutable)
   when record_type(owner, fields, literal, constructor, scheme) then
     const members = self:fields(fields)

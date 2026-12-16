@@ -53,6 +53,7 @@ local function project_inventory(view: types.InterfaceSnapshot, cancel: diagnost
     const item = view.exports[i]
     case item
     when func(symbol) then rows[#rows + 1] = callable_member(symbol)
+    when raw(symbol) then rows[#rows + 1] = RuntimeMember(symbol.name, 5, 0, abi.export_key(item), nil)
     when variable(name, _, immutable) then
       rows[#rows + 1] = RuntimeMember(name, 2, immutable and 1 or 0, abi.export_key(item), nil)
     when record_type(owner, _, literal, constructor) then

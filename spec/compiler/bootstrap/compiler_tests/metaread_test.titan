@@ -5,6 +5,7 @@ local metaread = import "titan-compiler.metaread"
 local metadata = import "titan-compiler.metadata"
 local targets = import "titan-compiler.target"
 local types = import "titan-compiler.types"
+local c = import "titan-compiler.cmodel"
 local sha256 = import "titan-compiler.sha256"
 
 record Page
@@ -30,6 +31,10 @@ local const allowed = strings.char(108, 32, 126, 98, 56, 25, 9, 144, 226, 86, 5,
 -- Its callable-free owner still needs both binder identity and arity.
 local const generic_digest = strings.char(166, 255, 75, 159, 170, 3, 140, 204, 130, 171, 91, 208, 202, 180, 95, 241,
                                           198, 155, 94, 214, 254, 140, 242, 89, 43, 202, 157, 75, 223, 217, 250, 183)
+
+-- Independent SHA-256 of [0,16) and [48,end) for int m.id(int x).
+local const raw_digest = strings.char(100, 49, 128, 10, 6, 145, 113, 128, 248, 112, 94, 155, 31, 221, 147, 158,
+                                      225, 77, 94, 246, 169, 97, 122, 227, 185, 131, 27, 254, 10, 207, 226, 61)
 
 local record Running end
 
@@ -64,6 +69,18 @@ local function wire_admission()
   when ok(restored) then test.assert(restored.exports[1]:scheme():same(scheme))
   else raise "runner-approved generic frame was not read" end
 
+  const int = c.CType.integer(3, 32, true)
+  const proto = c.Prototype({int}, {"x"}, int, false, c.CallConv.c(), {})
+  const raw = types.Export.raw(types.RawEntry("m", "id", proto))
+  const published = write(types.InterfaceSnapshot("m", pack.abi_key, {raw}, {}, {}, {}, {}), pack)
+  test.assert(strings.sub(published, 17, 48) == raw_digest)
+  case metadata.read_public(published, "m", pack, reader, Running())
+  when ok(restored) then
+    case restored.exports[1]
+    when raw(symbol) then test.assert(symbol.prototype.names[1] == "x" and symbol.name == "id")
+    else raise "S1 lost raw callable identity" end
+  else raise "runner-approved raw frame was not read" end
+
   -- Replace the directory by invalid wire bytes of the same size and recompute
   -- a valid framing digest. The refusal must precede even the first decode.
   const header = strings.sub(bytes, 1, 16)
@@ -86,7 +103,7 @@ function test_runner_owned_manifest(_: test.Context)
   const replaced = strings.rep("\0", 31) .. "b"
   rejected(function () metaread.install_manifest({trusted, "bad"}) end,
            "metadata: invalid S1 digest")
-  metaread.install_manifest({trusted, allowed, generic_digest})
+  metaread.install_manifest({trusted, allowed, generic_digest, raw_digest})
   wire_admission()
   rejected(function () metaread.install_manifest({replaced}) end,
            "metadata: S1 manifest already installed")

@@ -101,7 +101,7 @@ union CTypeRow
   pointer(pointee: integer)
   qualified(base: integer, is_const: boolean, is_volatile: boolean)
   array(element: integer, count: integer?)
-  tag(origin: OriginRow, kind: cmodel.TagKind, complete: boolean)
+  tag(origin: OriginRow, kind: cmodel.TagKind, complete: boolean, builtin: cmodel.Builtin?)
   typedef(origin: OriginRow, base: integer)
   function_type(PrototypeRow)
   plain_char(signed: boolean)
@@ -178,6 +178,7 @@ union Declaration
   alias(name: integer, target: integer)
   union_type(owner: integer, variants: const {VariantRow}, total: integer, scheme: SchemeRow?)
   interface_type(owner: integer, fields: const {FieldRow}, methods: const {CallableRow}, scheme: SchemeRow?)
+  raw(module: integer, name: integer, prototype: integer)
 end
 
 record LayoutRow

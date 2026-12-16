@@ -19,6 +19,7 @@ end
 local record Graph
   const job: Reader
   const cancel: diagnostic.Cancel
+  const abi_key: string
   const char_fact: targets.Scalar?
   const text: {string}
   const used_text: {integer: boolean}
@@ -36,7 +37,8 @@ local record Graph
 end
 
 local function graph(job: Reader, cancel: diagnostic.Cancel, target: targets.TargetSpec): Graph
-  return Graph(job, cancel, target.runtime_layout:scalar("char"), {}, {}, {}, {}, {}, {}, {}, {}, 1, 0, 0, 0, 0)
+  return Graph(job, cancel, target.abi_key, target.runtime_layout:scalar("char"),
+               {}, {}, {}, {}, {}, {}, {}, {}, 1, 0, 0, 0, 0)
 end
 
 local function Graph:charge(count: integer)
@@ -163,7 +165,10 @@ local function Graph:c_shape(row: CTypeRow): cmodel.CType
   when array(element, count) then
     if count and count < 0 then invalid("invalid C array bound") end
     return cmodel.CType.array(self:c_type(element), count)
-  when tag(origin, kind, complete) then return cmodel.CType.tag(self:origin(origin), kind, complete)
+  when tag(row_origin, kind, complete, builtin) then
+    const origin = self:origin(row_origin)
+    check_builtin(self.abi_key, origin, kind, complete, builtin)
+    return cmodel.CType.tag(origin, kind, complete, builtin)
   when typedef(origin, base) then return cmodel.CType.typedef(self:origin(origin), self:c_type(base))
   when function_type(proto) then
     if #proto.names ~= 0 and #proto.names ~= #proto.inputs then invalid("C parameter name count mismatch") end
@@ -288,6 +293,10 @@ end
 local function Graph:declaration(row: Declaration): types.Export
   case row
   when func(symbol) then return types.Export.func(self:call(symbol))
+  when raw(module, name, prototype) then
+    case self:c_type(prototype)
+    when function_type(proto) then return types.Export.raw(types.RawEntry(self:string(module), self:string(name), proto))
+    else raise Problem.invalid("expected a C prototype for a raw declaration") end
   when variable(name, ty, immutable) then return types.Export.variable(self:string(name), self:ty(ty), immutable)
   when record_type(owner, members, literal, constructor, scheme) then
     local ctor: types.Callable? = nil

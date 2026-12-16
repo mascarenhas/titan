@@ -136,6 +136,34 @@ and unsigned integer rows. Both producer and reader check its signedness
 against the destination's `char` fact. In particular, equal numeric ranges
 do not make `const char *` and `const signed char *` the same signature.
 
+### Raw declarations and scope origins
+
+`Declaration.raw` (section 5, arm 7) holds the pooled logical module and
+member names and one reference into section 4. The referenced node must
+be a C function prototype. The producer and reader check the owner,
+fixed arity, parameter labels and exportable C components. An input
+cannot be void. Neither an input nor a result can be an array, an
+unboxed function or an incomplete aggregate by value. Pointers preserve
+the target declaration's qualifier and typedef chains.
+
+The section 8 row has kind 5, zero flags and no Titan callable key.
+Its declaration key includes the C prototype and ordered parameter
+labels. Renaming a parameter changes named-call compatibility, not
+`abi.raw_key` for the C function pointer. No native address, Lua
+closure, physical slot or raw helper body crosses the wire. Local raw
+helpers use the separate checked source recipe, never a `raw` row in
+`SourceRecord.private_entries`.
+
+An optional field on a C tag identifies the two state-scope builtins.
+It requires a complete file-scope struct tag in `titan/scope.h`, the
+exact spelling `titan_scope` or `titan_scope_token` for the selected
+kind and a root consisting of the 32-byte destination ABI key followed
+by `pack:` and the positive decimal include ordinal. A user header of
+the same name has no such authority. The opaque token is copyable;
+the publication place is not a valid raw by-value argument or result.
+Its type still describes embedded storage, an owning pointer or a field
+initialized in place through a generated record constructor.
+
 ### Bounded graph and wire admission
 
 The writer starts a page at 2,048 strings or 1,024 structured rows. It

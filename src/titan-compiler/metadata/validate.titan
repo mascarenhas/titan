@@ -29,8 +29,52 @@ local function check_char(fact: targets.Scalar?, signed: boolean)
   if not fact or fact.signed ~= signed then invalid("plain char signedness does not match target") end
 end
 
+-- The two opaque declarations belong to the destination pack. A user header
+-- with the same path or spelling cannot supply their storage privileges.
+local function check_builtin(abi_key: string, origin: cmodel.Origin, kind: cmodel.TagKind,
+                             complete: boolean, builtin: cmodel.Builtin?)
+  const storage = origin.name == "titan_scope"
+  const token = origin.name == "titan_scope_token"
+  const reserved = (storage or token) and origin.relative_path == "titan/scope.h" and
+                   strings.sub(origin.root, 33, 37) == "pack:"
+  if not builtin then
+    if reserved then invalid("missing state-scope builtin identity") end
+    return
+  end
+  if not reserved or not complete or origin.scope ~= "file" or
+      strings.sub(origin.root, 1, 32) ~= abi_key then invalid("invalid state-scope builtin origin") end
+  case kind when c_struct() then else invalid("invalid state-scope builtin kind") end
+  case origin.namespace when tag() then else invalid("invalid state-scope builtin namespace") end
+  -- The prefix is binary, not a string terminator-delimited digest. Require
+  -- the canonical nonzero decimal ordinal written by Environment:unit.
+  const bytes = origin.root as foreign const *unsigned char
+  if #origin.root < 38 or #origin.root > 47 or bytes[37] == 48 then invalid("invalid pack ordinal") end
+  local index = 0
+  for i = 37, #origin.root - 1 do
+    const digit = bytes[i] as integer - 48
+    if digit < 0 or digit > 9 then invalid("invalid pack ordinal") end
+    index = index * 10 + digit
+  end
+  if index > 0x7fffffff then invalid("invalid pack ordinal") end
+  case builtin
+  when scope_storage() then if not storage then invalid("wrong state-scope storage tag") end
+  when scope_token() then if not token then invalid("wrong state-scope token tag") end
+  end
+end
+
 local function file_name(path: string)
   if #path == 0 or strings.find(path, "\0") then invalid("invalid metadata file name") end
+end
+
+local function labels(names: const {string}, count: integer)
+  if #names ~= count then invalid("parameter name count mismatch") end
+  const seen: {string: boolean} = {}
+  for i = 1, #names do
+    const name = names[i]
+    identifier(name, false)
+    if name ~= "_" and seen[name] then invalid("duplicate parameter name") end
+    seen[name] = true
+  end
 end
 
 local function check_symbol(symbol: types.Callable, module: string)
@@ -47,14 +91,7 @@ local function check_symbol(symbol: types.Callable, module: string)
       if not owner:same(symbol.owner) then invalid("wrong receiver type") end
     else invalid("non-nominal receiver") end
   end
-  if #symbol.names ~= #symbol.declared.inputs then invalid("parameter name count mismatch") end
-  const seen: {string: boolean} = {}
-  for i = 1, #symbol.names do
-    const name = symbol.names[i]
-    identifier(name, false)
-    if name ~= "_" and seen[name] then invalid("duplicate parameter name") end
-    seen[name] = true
-  end
+  labels(symbol.names, #symbol.declared.inputs)
 end
 
 local function field_names(fields: const {types.Field}, dense: boolean): {string: boolean}
@@ -194,6 +231,7 @@ local function paired_declarations(view: types.InterfaceSnapshot, named: {string
       disjoint(values, symbol:qualified_name(), nil)
       check_member(symbol, fields)
     when variable(name) then disjoint(values, name, nil)
+    when raw(symbol) then disjoint(values, symbol.name, nil)
     end
   end
   return complement
@@ -218,6 +256,12 @@ local function check_declarations(module: string, items: const {types.Export}, p
         end
       end
       reserve(values, symbol:qualified_name(), item)
+    when raw(symbol) then
+      if not public then invalid("raw declaration in private metadata") end
+      if symbol.module ~= module then invalid("wrong raw declaration owner") end
+      identifier(symbol.name, false)
+      labels(symbol.prototype.names, #symbol.prototype.inputs)
+      reserve(values, symbol.name, item)
     when variable(name) then
       identifier(name, false)
       reserve(values, name, item)

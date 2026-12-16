@@ -86,6 +86,12 @@ local function exercise_goldens(generated: boolean)
   when variable(name, ty, immutable) then
     test.assert(name == "x" and immutable and ty:same(types.Type.integer()))
   else raise "lost variable" end
+  -- An independent varint and counted-key writer encoded int id(int x).
+  const int = c.CType.integer(3, 32, true)
+  const proto = c.Prototype({int}, {"x"}, int, false, c.CallConv.c(), {})
+  const raw = encoded(snapshot({types.Export.raw(types.RawEntry("m", "id", proto))}))
+  test.assert(#raw == 362 and hex(sha256.digest(raw)) ==
+      "22cbba2815a70c528c1ac9392ae107377ad97c1052d24492bb3cb42943f31db2")
   const public_digest = strings.sub(empty, 17, 48)
   const object_digest = strings.rep("o", 32)
   const source = metadata.SourceRecord("m", strings.rep("r", 32),
@@ -114,6 +120,7 @@ function test_wire_goldens(_: test.Context)
   test.assert(hex(protobuf.serialize(metadata.TypeRow.owned(1))) == "7a020802")
   test.assert(hex(protobuf.serialize(metadata.TypeRow.erased_nominal(1))) == "8201020802")
   test.assert(hex(protobuf.serialize(metadata.CTypeRow.plain_char(true))) == "5a020801")
+  test.assert(hex(protobuf.serialize(metadata.Declaration.raw(2, 1, 2))) == "3a06080410021804")
 end
 
 -- Construct independent, checksummed frames so graph failures cannot be
@@ -136,6 +143,145 @@ end
 
 local function one(section: integer, count: integer, bytes: string): string
   return packet({metadata.PageRef(section, 1, count, #bytes)}, bytes)
+end
+
+local function raw_export(proto: c.Prototype): types.Export
+  return types.Export.raw(types.RawEntry("m", "call", proto))
+end
+
+local function unary(input: c.CType, result: c.CType, label: string): c.Prototype
+  return c.Prototype({input}, {label}, result, false, c.CallConv.c(), {})
+end
+
+local function scope_origin(root: string, name: string): c.Origin
+  return c.Origin(root, "titan/scope.h", c.Namespace.tag(), "file", name)
+end
+
+function test_raw_declaration_identity(_: test.Context)
+  const key = destination().abi_key .. "pack:1"
+  const storage = c.CType.tag(scope_origin(key, "titan_scope"), c.TagKind.c_struct(), true, c.Builtin.scope_storage())
+  const token = c.CType.tag(scope_origin(key, "titan_scope_token"), c.TagKind.c_struct(), true, c.Builtin.scope_token())
+  const ptr = c.CType.pointer(storage)
+  const cb = c.CType.pointer(c.CType.function_type(unary(token, token, "ctx")))
+  const proto = c.Prototype({ptr, cb}, {"place", "callback"}, token, false, c.CallConv.sysv64(), {"regparm(1)"})
+  const symbol = raw_export(proto)
+  const alias = types.Export.alias("Handle", types.Type.owned(ptr))
+  const owner = types.Owner("m", "Box", types.OwnerKind.record_type())
+  const field = types.Field("place", types.Type.foreign(storage), false, 0)
+  const shape = types.Signature({field.ty}, nil, {types.Type.nominal(owner, {})}, nil)
+  const constructor = types.Callable("m", owner, "new", {"place"}, nil, shape, shape)
+  const box = types.Export.record_type(owner, {field}, true, constructor)
+  const result = read(encoded(snapshot({symbol, alias, box})))
+  case result.exports[1]
+  when raw(entry) then
+    test.assert(entry.module == "m" and entry.name == "call")
+    test.assert(c.CType.function_type(entry.prototype):same(c.CType.function_type(proto)))
+    test.assert(entry.prototype.names[1] == "place" and entry.prototype.names[2] == "callback")
+    const row = metadata.inventory(result)[4]
+    test.assert(row.name == "call" and row.kind == 5 and row.flags == 0 and row.callable_key == nil)
+    test.assert(row.key == abi.requirement_key(types.Requirement.raw(entry)))
+    const renamed = c.Prototype(proto.inputs, {"where", "callback"}, proto.result,
+                                false, proto.convention, proto.attributes)
+    test.assert(abi.raw_key(renamed) == abi.raw_key(entry.prototype) and abi.export_key(raw_export(renamed)) ~= row.key)
+  else raise "lost raw declaration" end
+  const bad = unary(storage, token, "x")
+  reject(metadata.encode_public(snapshot({raw_export(bad)}), destination()), "storage cannot be copied")
+  reject(metadata.encode_public(snapshot({raw_export(unary(ptr, storage, "slot"))}), destination()),
+         "storage cannot be copied")
+end
+
+function test_raw_declaration_rejections(_: test.Context)
+  const int = c.CType.integer(3, 32, true)
+  const void = c.CType.void_type()
+  const proto = unary(int, void, "x")
+  const raw = raw_export(proto)
+  const target = destination()
+  const d = target.abi_key
+  const invalid = function (p: c.Prototype, part: string)
+    reject(metadata.encode_public(snapshot({raw_export(p)}), target), part)
+  end
+  invalid(c.Prototype({int}, {}, void, false, c.CallConv.c(), {}), "name count")
+  invalid(c.Prototype({int, int}, {"x", "x"}, void, false, c.CallConv.c(), {}), "duplicate parameter")
+  invalid(c.Prototype({int}, {"x"}, void, true, c.CallConv.c(), {}), "variadic")
+  invalid(unary(void, int, "none"), "void raw parameter")
+  invalid(unary(c.CType.function_type(proto), void, "cb"), "unboxed function")
+  invalid(unary(int, c.CType.array(int, 3), "arg"), "array in raw signature")
+  const incomplete = c.CType.tag(c.Origin("a", "test.h", c.Namespace.tag(), "file", "Item"),
+                                 c.TagKind.c_struct(), false)
+  invalid(unary(incomplete, void, "item"), "incomplete public C aggregate")
+  test.assert(read(encoded(snapshot({raw_export(unary(c.CType.pointer(incomplete), void, "p"))}))).exports[1]:name() == "call")
+  reject(metadata.encode_public(snapshot({types.Export.raw(types.RawEntry("other", "call", proto))}), target),
+         "wrong raw declaration owner")
+  reject(metadata.encode_public(snapshot({raw, types.Export.variable("call", types.Type.integer(), true)}), target),
+         "duplicate metadata declaration")
+  const secret = metadata.SourceRecord("m", d, {}, {}, {raw}, {}, {})
+  reject(metadata.encode_source(secret, target, d, d), "raw declaration in private")
+  -- Bypass the writer with a complete private envelope and matching public
+  -- and object bindings. A source record still cannot grant a raw C address.
+  const pool = protobuf.serialize(metadata.StringPage({"call", "m", "x"}))
+  const signature = metadata.PrototypeRow({1}, {3}, 2, false, c.CallConv.c(), {})
+  const graph = protobuf.serialize(metadata.TypePage({
+    metadata.TypeRow.c(metadata.CTypeRow.integer(3, 32, true)),
+    metadata.TypeRow.c(metadata.CTypeRow.void_type()),
+    metadata.TypeRow.c(metadata.CTypeRow.function_type(signature)),
+  }))
+  const claims = protobuf.serialize(metadata.PrivatePage({metadata.Declaration.raw(2, 1, 3)}))
+  const recipe = protobuf.serialize(metadata.RecipePage({d}))
+  const dir = protobuf.serialize(metadata.Directory("m", "0.7", target.triple, d, d, d, {
+    metadata.PageRef(2, 1, 3, #pool), metadata.PageRef(4, 1, 3, #graph),
+    metadata.PageRef(5, 1, 1, #claims), metadata.PageRef(6, 1, 1, #recipe),
+  }))
+  const body = dir .. pool .. graph .. claims .. recipe
+  const header = "TTMD" .. strings.pack("<BBI2I4I4", 2, 4, 3, #body + 48, #dir)
+  const forged = header .. sha256.digest(header .. body) .. body
+  reject(metadata.read_source(forged, "m", target, d, d, metadata.reader(), After(nil), snapshot({})),
+         "raw declaration in private")
+  -- In-range, reachable type IDs are not enough: a raw prototype must point
+  -- to a C function, not an ordinary Titan type or scalar C node.
+  const text = protobuf.serialize(metadata.StringPage({"call", "m"}))
+  const declarations = protobuf.serialize(metadata.DeclarationPage({metadata.Declaration.raw(2, 1, 1)}))
+  const nodes = {metadata.TypeRow.integer(), metadata.TypeRow.c(metadata.CTypeRow.c_bool())}
+  for i = 1, #nodes do
+    const rows = protobuf.serialize(metadata.TypePage({nodes[i]}))
+    refuse(packet({metadata.PageRef(2, 1, 2, #text), metadata.PageRef(4, 1, 1, #rows),
+                   metadata.PageRef(5, 1, 1, #declarations)}, text .. rows .. declarations),
+           i == 1 and "Titan row used as C" or "expected a C prototype")
+  end
+end
+
+function test_scope_builtin_authority(_: test.Context)
+  const key = destination().abi_key
+  const struct = c.TagKind.c_struct()
+  const token = c.Builtin.scope_token()
+  const function_type = function (ty: c.CType): types.InterfaceSnapshot
+    return snapshot({raw_export(unary(ty, c.CType.void_type(), "ticket"))})
+  end
+  const roots = {key .. "source:1", key .. "pack:0", key .. "pack:01", key .. "pack:1x",
+                 strings.rep("z", 32) .. "pack:1"}
+  for i = 1, #roots do
+    const origin = scope_origin(roots[i], "titan_scope_token")
+    reject(metadata.encode_public(function_type(c.CType.tag(origin, struct, true, token)), destination()),
+           (i == 1 or i == #roots) and "builtin origin" or "pack ordinal")
+  end
+  const origin = scope_origin(key .. "pack:1", "titan_scope_token")
+  const reject_tag = function (ty: c.CType, text: string)
+    reject(metadata.encode_public(function_type(c.CType.pointer(ty)), destination()), text)
+  end
+  reject_tag(c.CType.tag(origin, struct, true), "missing state-scope")
+  reject_tag(c.CType.tag(origin, struct, false, token), "builtin origin")
+  reject_tag(c.CType.tag(origin, struct, true, c.Builtin.scope_storage()), "wrong state-scope")
+  reject_tag(c.CType.tag(origin, c.TagKind.c_union(), true, token), "builtin kind")
+  const shadow = scope_origin(key .. "include:1", "titan_scope_token")
+  const ordinary = c.CType.tag(shadow, struct, true)
+  test.assert(not ordinary:same(c.CType.tag(origin, struct, true, token)))
+  test.assert(read(encoded(function_type(ordinary))).exports[1]:name() == "call")
+  -- Independent, checksummed page: even an untrusted row with the right
+  -- scope spelling and pack suffix cannot select another target's builtin.
+  const text = protobuf.serialize(metadata.StringPage({"file", "titan/scope.h", "titan_scope_token", roots[5]}))
+  const forged = metadata.OriginRow(4, 2, c.Namespace.tag(), 1, 3)
+  const row = metadata.CTypeRow.tag(forged, struct, true, token)
+  const rows = protobuf.serialize(metadata.TypePage({metadata.TypeRow.c(row)}))
+  refuse(packet({metadata.PageRef(2, 1, 4, #text), metadata.PageRef(4, 1, 1, #rows)}, text .. rows), "builtin origin")
 end
 
 function test_plain_char_identity_and_target_signedness(_: test.Context)

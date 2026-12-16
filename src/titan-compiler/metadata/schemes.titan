@@ -127,6 +127,28 @@ local function Surface:c_public(ty: cmodel.CType, depth: integer, pointed: boole
   end
 end
 
+-- A foreign declaration is a C designator. The function itself is legal at
+-- this root, never as a raw parameter or return value. Apply these checks
+-- after peeling C aliases, but retain every written type in the actual row.
+local function Surface:raw_component(ty: cmodel.CType, result: boolean)
+  case cmodel.normalized(ty)
+  when void_type() then if not result then invalid("void raw parameter") end
+  when array() then invalid("array in raw signature")
+  when function_type() then invalid("unboxed function in raw signature")
+  when tag(_, _, _, builtin) then
+    if builtin then
+      case builtin when scope_storage() then invalid("state-scope storage cannot be copied") end
+    end
+  end
+  self:c_public(ty, 2, false, false)
+end
+
+local function Surface:raw(proto: cmodel.Prototype)
+  if proto.variadic then invalid("variadic raw declaration") end
+  for i = 1, #proto.inputs do self:raw_component(proto.inputs[i], false) end
+  self:raw_component(proto.result, true)
+end
+
 -- A C pointer may occur in a declared signature, but not transitively
 -- inside a generic argument. Only an exact VM TValue tag is boxable.
 local function check_argument(ty: types.Type, ct: cmodel.CType)
@@ -334,6 +356,7 @@ local function Owners:validate(items: const {types.Export}, cancel: diagnostic.C
     if i % 128 == 1 then checkpoint(cancel) end
     case items[i]
     when func(symbol) then self:symbol(symbol, false)
+    when raw(symbol) then surface(self):raw(symbol.prototype)
     when variable(_, ty) then surface(self):visit(ty, 1)
     when alias(_, ty) then self:alias(ty)
     when record_type(owner, fields, literal, ctor, scheme) then

@@ -15,12 +15,13 @@ local record Pool
   const heights: {types.Type: integer}
   const c_heights: {cmodel.CType: integer}
   const scope: Owners
+  const abi_key: string
   const char_fact: targets.Scalar?
   bytes: integer
 end
 
 local function new_pool(scope: Owners, target: targets.TargetSpec): Pool
-  return Pool({}, {}, {}, {}, {}, {}, scope, target.runtime_layout:scalar("char"), 0)
+  return Pool({}, {}, {}, {}, {}, {}, scope, target.abi_key, target.runtime_layout:scalar("char"), 0)
 end
 
 local function Pool:add(text: string)
@@ -89,7 +90,9 @@ local function Pool:foreign_type(ty: cmodel.CType, depth: integer): integer
   local child = 0
   case ty
   when plain_char(signed) then check_char(self.char_fact, signed)
-  when tag(origin) then self:origin(origin)
+  when tag(origin, kind, complete, builtin) then
+    check_builtin(self.abi_key, origin, kind, complete, builtin)
+    self:origin(origin)
   when typedef(origin, base) then
     self:origin(origin)
     child = self:foreign_type(base, depth + 1)
@@ -185,6 +188,10 @@ local function Pool:declarations(items: const {types.Export})
   for i = 1, #items do
     case items[i]
     when func(symbol) then self:symbol(symbol)
+    when raw(symbol) then
+      self:add(symbol.module)
+      self:add(symbol.name)
+      self:foreign_type(cmodel.CType.function_type(symbol.prototype), 1)
     when variable(name, ty) then self:add(name); self:visit(ty, 1)
     when record_type(owner, fields, _, constructor, scheme) then
       self:definition(owner, scheme)
