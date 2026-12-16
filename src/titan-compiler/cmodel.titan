@@ -6,11 +6,20 @@ local diagnostic = import "titan-compiler.diagnostic"
 local source = import "titan-compiler.source"
 local targets = import "titan-compiler.target"
 
+--- A source-module typedef is an ordered declaration, not an include path
+-- or an unrestricted fragment of C. Its owner survives direct-source reuse.
+record TypeDef
+  const name: string
+  const base: CType
+  const module: string
+end
+
 --- origin is the physical source file owning this directive, not a lookup key.
 record Header
   const origin: string
   const spelling: string
   const quoted: boolean
+  const typedef_decl: TypeDef?
 end
 
 --- key identifies the ordered logical root map, including each package role
@@ -34,6 +43,80 @@ end
 
 record InvalidUnit
   const message: string
+end
+
+local const c_identifier = strings.compile_regex("^[A-Za-z_][A-Za-z_0-9]*$")
+local const integer_bases: const {string} = {"signed char", "short", "int", "long", "long long", "__int128"}
+
+local function identifier(name: string): string
+  if not c_identifier:match(name) then raise InvalidUnit("invalid C typedef identifier") end
+  return name
+end
+
+local function convention_prefix(convention: CallConv): string
+  case convention
+  when c() then return ""
+  when stdcall() then return "__attribute__((stdcall)) "
+  when fastcall() then return "__attribute__((fastcall)) "
+  when vectorcall() then return "__attribute__((vectorcall)) "
+  when win64() then return "__attribute__((ms_abi)) "
+  when sysv64() then return "__attribute__((sysv_abi)) "
+  end
+end
+
+-- Print only checked type names and fixed declarators. Always parenthesize
+-- a pointer that binds to a function or array; preserve qualifiers at the
+-- exact pointer level rather than moving them to the pointee.
+local function declarator(ty: CType, name: string, qualifiers: string, depth: integer): string
+  if depth > 48 then raise InvalidUnit("C typedef nesting exceeds 48") end
+  local head = ""
+  case ty
+  when void_type() then head = "void"
+  when c_bool() then head = "_Bool"
+  when plain_char() then head = "char"
+  when integer(rank, _, signed) then
+    if rank < 1 or rank > #integer_bases then raise InvalidUnit("unsupported C integer rank") end
+    head = integer_bases[rank]
+    if not signed then head = rank == 1 and "unsigned char" or "unsigned " .. head end
+  when floating(format) then
+    case format
+    when f32() then head = "float"
+    when f64() then head = "double"
+    when long_double() then head = "long double" end
+  when typedef(origin) then head = identifier(origin.name)
+  when tag(origin, kind) then
+    case kind
+    when c_struct() then head = "struct "
+    when c_union() then head = "union "
+    when c_enum() then head = "enum " end
+    head = head .. identifier(origin.name)
+  when qualified(inner, immutable, volatile) then
+    if immutable then qualifiers = qualifiers .. "const " end
+    if volatile then qualifiers = qualifiers .. "volatile " end
+    return declarator(inner, name, qualifiers, depth + 1)
+  when pointer(pointee) then
+    local next = "*" .. qualifiers .. name
+    case pointee
+    when array() then next = "(" .. next .. ")"
+    when function_type() then next = "(" .. next .. ")"
+    end
+    return declarator(pointee, next, "", depth + 1)
+  when array(item, n) then
+    if n and n <= 0 then raise InvalidUnit("invalid C array typedef extent") end
+    return declarator(item, name .. "[" .. (n and ("" .. n) or "") .. "]", qualifiers, depth + 1)
+  when function_type(proto) then
+    const params = strings.writer()
+    defer params:close()
+    if #proto.inputs == 0 then params:write("void") end
+    for i = 1, #proto.inputs do
+      if i ~= 1 then params:write(", ") end
+      params:write(declarator(proto.inputs[i], "", "", depth + 1))
+    end
+    if proto.variadic then params:write(", ...") end
+    const fn = convention_prefix(proto.convention) .. name .. "(" .. params:drain() .. ")"
+    return declarator(proto.result, fn, qualifiers, depth + 1)
+  end
+  return qualifiers .. head .. " " .. name
 end
 
 local function include_root(directory: string, role: string, flag: string,
@@ -110,7 +193,10 @@ function Environment:unit(pack: targets.TargetPack, tools: targets.Toolchain): U
     const name = header.spelling
     if strings.find(name, ">") or strings.find(name, "\n") or strings.find(name, "\r") or
        strings.find(name, "\0") then raise InvalidUnit("invalid C header spelling") end
-    if header.quoted then
+    if header.typedef_decl then
+      const alias = header.typedef_decl
+      out:write("typedef " .. declarator(alias.base, identifier(alias.name), "", 0) .. ";\n")
+    elseif header.quoted then
       const absolute = path.is_absolute(name)
       const candidate = absolute and name or path.join(path.dirname(header.origin), name)
       if strings.find(candidate, '"') or strings.find(candidate, "\n") or

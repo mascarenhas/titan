@@ -4,6 +4,7 @@ local record Reader
   const data: string
   const roots: const {string}
   const abi_key: string
+  const headers: const {cmodel.Header}
   cursor: integer
 end
 
@@ -68,6 +69,14 @@ local function Reader:origin(): cmodel.Origin
   if index > #self.roots then raise Failure("ClangProtocol", "invalid C origin root") end
   const root = index == 0 and "environment" or self.roots[index]
   const path, namespace, scope, name = self:text(), self:namespace(), self:text(), self:text()
+  if index == 0 and scope == "file" and namespace_code(namespace) == 0 then
+    for i = 1, #self.headers do
+      const alias? = self.headers[i].typedef_decl
+      if alias and alias.name == name then
+        return cmodel.Origin("module:" .. alias.module, alias.module .. ".ffi.h", namespace, scope, name)
+      end
+    end
+  end
   if path == "titan/scope.h" and strings.sub(root, 33, 37) == "pack:" then
     return cmodel.Origin(self.abi_key .. strings.sub(root, 33), path, namespace, scope, name)
   end
@@ -229,7 +238,7 @@ local function Reader:answer(questions: const {cmodel.Query}): cmodel.Answer
 end
 
 local function decode(job: Job, reply: string, questions: const {cmodel.Query}): diagnostic.Result<|cmodel.Answer|>
-  const reader = Reader(reply, job.roots, job.abi_key, 1)
+  const reader = Reader(reply, job.roots, job.abi_key, job.headers, 1)
   if #reply > limit + 4 or reader:word() ~= #reply - 4 or reader:bytes(40) ~= job.identity then
     raise Failure("ClangProtocol", "mismatched C query reply")
   end

@@ -82,11 +82,13 @@ local function scope_header(browser: boolean)
   const headers: const {c.Header} = {
     c.Header("", "titan/scope.h", false), c.Header("", "math.h", false),
     c.Header("", "stdarg.h", false), c.Header("", "stddef.h", false),
+    c.Header("", "errno.h", false), c.Header("", "stdint.h", false),
   }
   const where = query("size_t", c.Namespace.ordinary()).span
   const questions: const {c.Query} = {c.Query.type_name("titan_scope", where),
     c.Query.type_name("titan_scope_token", where), c.Query.type_name("size_t", where),
-    c.Query("sin", c.Namespace.ordinary(), where)}
+    c.Query("sin", c.Namespace.ordinary(), where), c.Query.value_name("errno", where),
+    c.Query.value_name("EIO", where), c.Query.value_name("SIZE_MAX", where)}
   local previous: c.CType?
   for i = 1, 2 do
     const env = c.Environment("unit", headers, {}, {}, strings.rep(i == 1 and "A" or "B", 32))
@@ -113,6 +115,9 @@ local function scope_header(browser: boolean)
     when integer(_, width, sign) then test.assert(not sign and width == p.spec.pointer_bits)
     else raise "wrong size_t" end
     case decls[4].ty when function_type(sig) then test.assert(#sig.inputs == 1) else raise "missing sin" end
+    test.assert(decls[5].origin.name == "errno" and decls[5].constant_bits == nil)
+    case decls[5].category when lvalue(readonly) then test.assert(not readonly) else raise "lost errno lvalue" end
+    test.assert(decls[6].constant_bits ~= nil and decls[7].constant_bits == strings.rep("\255", p.spec.pointer_bits // 8))
   end
   const forged = c.Environment("fake", {c.Header("", "titan/scope.h", false)}, {},
                               {config("ROOT") .. "/shadow"}, strings.rep("F", 32))
@@ -257,6 +262,48 @@ end
 function test_value_names_and_promotions(_: test.Context)
   values(false)
   values(true)
+end
+
+local function typed_alias(browser: boolean)
+  const p = pack(browser)
+  const client = service(p)
+  defer client:close()
+  const env = environment()
+  const where = query("Named", c.Namespace.ordinary()).span
+  const input = get(client:resolve(p.spec, env, {c.Query.type_name("Named", where)}, Cancel()))
+  const named = input.declarations[1].ty
+  const owner = "pkg.source"
+  const declared = c.Origin("module:" .. owner, owner .. ".ffi.h", c.Namespace.ordinary(), "file", "LocalNamed")
+  const int = c.CType.integer(3, 32, true)
+  const pointer = c.CType.pointer(c.CType.array(c.CType.qualified(int, true, false), 3))
+  const callback = c.CType.pointer(c.CType.function_type(c.Prototype(
+    {c.CType.pointer(c.CType.typedef(declared, named)), pointer}, {"", ""}, int, false, c.CallConv.c(), {})))
+  const set: const {c.Header} = {
+    env.headers[1],
+    c.Header("/src/owner.titan", "LocalNamed", false, c.TypeDef("LocalNamed", named, owner)),
+    c.Header("/src/owner.titan", "LocalRow", false, c.TypeDef("LocalRow", pointer, owner)),
+    c.Header("/src/owner.titan", "LocalCallback", false, c.TypeDef("LocalCallback", callback, owner)),
+  }
+  const inherited = c.Environment("consumer", set, env.defines, env.include_roots, env.key)
+  const result = get(client:resolve(p.spec, inherited, {c.Query.type_name("LocalNamed", where),
+    c.Query.type_name("LocalRow", where), c.Query.type_name("LocalCallback", where)}, Cancel()))
+  test.assert(result.declarations[1].ty:same(named) and result.declarations[2].ty:same(pointer))
+  test.assert(result.declarations[3].ty:same(callback) and result.declarations[3].origin.root == "module:" .. owner)
+  case client:resolve(p.spec, env, {c.Query.type_name("LocalCallback", where)}, Cancel())
+  when failed() then
+  else raise "typedef leaked across translation units" end
+  const forged = c.Header("", "unsafe", false, c.TypeDef("T; int unsafe", int, owner))
+  case client:resolve(p.spec, c.Environment("bad", {forged}, {}, {}, env.key), {}, Cancel())
+  when failed(issues) then
+    case issues[1].reason
+    when external(_, label) then test.assert(label == "ClangInput")
+    else raise "invalid typedef reached Clang" end
+  else raise "unchecked alias text" end
+end
+
+function test_ordered_typed_aliases(_: test.Context)
+  typed_alias(false)
+  typed_alias(true)
 end
 
 function test_character_identity(_: test.Context)

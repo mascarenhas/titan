@@ -52,5 +52,6 @@ local function Client:encode(environment: cmodel.Environment, questions: const {
   const payload = body:drain()
   const identity = strings.pack("<c4I4c32", "TCQ\2", self.serial, self.pack.build_key)
   if #identity + #payload > limit then raise Failure("ClangInput", "C query exceeds frame budget") end
-  return Job(strings.pack("<I4", #identity + #payload) .. identity .. payload, identity, unit.roles, spec.abi_key)
+  return Job(strings.pack("<I4", #identity + #payload) .. identity .. payload, identity, unit.roles,
+             spec.abi_key, environment.headers)
 end
