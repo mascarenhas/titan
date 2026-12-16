@@ -389,7 +389,7 @@ local function Flow:operation(inst: tir.Inst): integer
       -- The type witness supplies only the LLVM signature. Read the address
       -- from this state's elected row, never from an external symbol.
       target = image:native(name, signature, imported)
-      const binding = image:pointer(values[self.owner], image.payload_offset + image.bindings[name])
+      const binding = image:binding(values[self.owner],name)
       address = image:pointer(binding, image:field("TitanRuntimeMember", "native"))
     end
     return image:call(target, args as const {integer}, address)

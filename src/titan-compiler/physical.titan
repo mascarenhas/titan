@@ -867,8 +867,11 @@ local function Graph:normal(op: tir.Op, exit: tir.ExitEdge, segment: Segment, sp
   local expected: (const {types.Type})?
   case op when native_call(symbol) then expected = symbol.erased.results end
   if not expected then return self:exit(exit, segment.code) end
-  local split = false
-  for i = 1, #expected do
+  -- The native ABI always produces every fixed result. Only the semantic
+  -- demand prefix is observed through the applied generic result types.
+  const visible = #exit.produced
+  local split = visible ~= #expected
+  for i = 1, visible do
     if not expected[i]:same(self.defs[exit.produced[i]].ty) then split = true; break end
   end
   if not split then return self:exit(exit, segment.code) end
@@ -877,10 +880,10 @@ local function Graph:normal(op: tir.Op, exit: tir.ExitEdge, segment: Segment, sp
   const code: {tir.Inst} = {}
   for i = 1, #expected do
     produced[i], parameters[i] = physical_def(expected[i], span), physical_def(expected[i], span)
-    self:publish(parameters[i], code)
+    if i <= visible then self:publish(parameters[i], code) end
   end
   const continuation = Segment(start, parameters as const {tir.Def}, code, segment.scope, segment.inline_frame)
-  for i = 1, #expected do
+  for i = 1, visible do
     const source_result = exit.produced[i]
     self.defs[source_result] = self:adapt(continuation, parameters[i], self.defs[source_result].ty, span)
   end

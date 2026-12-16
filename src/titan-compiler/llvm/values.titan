@@ -194,9 +194,7 @@ local function Image:checked(fn: Function, state: integer, module: integer, ty: 
     self:position(done)
     if span and scope then self:location(scope, span) end
     return result
-  when callable(sig) then
-    self:helper(abi.Helper.callable_mode(), {state, value, self:call_type(sig).key})
-    return value
+  when callable() then return value -- callability belongs to invocation
   when nominal(owner) then
     case owner.kind
     when interface_type() then

@@ -121,10 +121,7 @@ local function Wrapper:input(ty: types.Type, index: integer, module: integer): i
   when value() then return image:copy(state, self:argument(index))
   when owned() then
     return image:checked(self.fn, state, module, ty, image:copy(state, self:argument(index)), self.span, self.scope)
-  when callable(signature) then
-    const value = image:copy(state, self:argument(index))
-    image:helper(abi.Helper.callable_mode(), {state, value, image:call_type(signature).key})
-    return value
+  when callable() then return image:copy(state, self:argument(index))
   when option(base) then
     const value = image:copy(state, self:argument(index))
     case base

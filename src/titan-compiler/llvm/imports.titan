@@ -66,6 +66,7 @@ local function Image:import_plan(ir: tir.TirModule, first_slot: integer): (const
   const runtime = self.spec.runtime_layout
   local payload = runtime:structure("TitanModuleData").size
   if #ir.declared.imports == 0 then return {}, payload end
+  self.module_offset = self:new_value()
   const uv = self:field("Udata", "uv") + self:field("UValue", "uv") + self:field("TValue", "value_")
   const stride = runtime:structure("UValue").size
   for i = 1, #ir.declared.imports do
@@ -120,14 +121,23 @@ local function Image:import_plan(ir: tir.TirModule, first_slot: integer): (const
     end
   end
   if first_slot + #rows > 65535 then raise Failure("LLVMModule", "module exceeds Lua uservalue count") end
-  self.payload_offset = self:field("Udata", "uv") + (first_slot + #rows) * stride
   return rows as const {Import}, payload
 end
 
+-- Both addends are constants at replay, including in validation builds.
+-- Module imports guarantee at least one UV, so the payload starts directly
+-- after the final uservalue rather than using Lua's Udata0 layout.
+local function Image:binding(module: integer, name: string): integer
+  const offset = self:binary(add,self.module_offset,self:size(self.bindings[name]))
+  return self:load(self:binary(gep,module,offset),ptr,self.pointer_bytes)
+end
+
 local function Image:bind(state: integer, module: integer, rows: const {Import})
+  if #rows == 0 then return end
+  const payload = self:binary(gep,module,self.module_offset)
   for i = 1, #rows do
     const row = rows[i]
-    const bindings = self:offset(module, self.payload_offset + row.bindings)
+    const bindings = self:offset(payload, row.bindings)
     if row.direct then
       -- A hidden definition must be present in this same binary image.
       -- Ordinary provider imports never acquire this private capability.

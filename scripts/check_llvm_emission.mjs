@@ -44,6 +44,11 @@ end
 function increment(n: integer): integer return n + 1 end
 function score(c: calc.Cell): integer return c.count end
 function main(args: {string}): integer
+  -- Owned metatable slots are discovered after the import plan. They must
+  -- not overwrite the payload bindings for calls, globals or nominal shapes.
+  local bytes: owned unsigned char[] = foreign unsigned char.new_array(3)
+  local ints: owned int[] = foreign int.new_array(2)
+  if calc.byte_count(bytes) ~= 3 or #ints ~= 2 then return 91 end
   local hidden = calc.hidden("abc", 20)
   local cell = calc.Cell("def", 2)
   local copy: calc.Cell = { text = cell.text, count = hidden.count }

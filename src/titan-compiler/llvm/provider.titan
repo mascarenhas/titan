@@ -155,8 +155,8 @@ local function Image:initialize(init: Function, resolver: Function, view: intege
     if plan.required then
       const owner = self:pointer(module, self.modules[plan.owner.module])
       if plan.is_public then
-        const offset = self.payload_offset + self.bindings[record_name(plan.owner)]
-        self:helper(abi.Helper.record_bind(), {state, module, self:int(plan.metatable), owner, self:pointer(module, offset)})
+        const binding = self:binding(module,record_name(plan.owner))
+        self:helper(abi.Helper.record_bind(), {state, module, self:int(plan.metatable), owner, binding})
       else self:helper(abi.Helper.bind_metatable(), {state, module, self:int(plan.metatable), owner,
              self:c_string(mt_name(plan.owner)), self:int(3)}) end
     end
@@ -166,8 +166,8 @@ local function Image:initialize(init: Function, resolver: Function, view: intege
     if plan.required then
       const owner = self:pointer(module, self.modules[plan.owner.module])
       if plan.is_public then
-        const offset = self.payload_offset + self.bindings[record_name(plan.owner)]
-        self:helper(abi.Helper.union_bind(), {state, module, self:int(plan.metatable), owner, self:pointer(module, offset)})
+        const binding = self:binding(module,record_name(plan.owner))
+        self:helper(abi.Helper.union_bind(), {state, module, self:int(plan.metatable), owner, binding})
       else self:helper(abi.Helper.bind_metatable(), {state, module, self:int(plan.metatable), owner,
              self:c_string(mt_name(plan.owner)), self:int(4)}) end
     end
@@ -367,6 +367,7 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   symbols[#symbols + 1] = Symbol("__titan_reflection", reflection)
   slots = slots + #self.owned_order
   if slots > 65535 then raise Failure("LLVMModule", "module exceeds Lua uservalue count") end
+  self.module_slots = slots
   symbols[#symbols + 1] = Symbol("__titan_transfer_manifest", manifest)
   const info = self:structure({name, self:counted(self.spec.abi_key), self:address(init), self:size(#members),
                                table, self:size(#plans), schemas, manifest})

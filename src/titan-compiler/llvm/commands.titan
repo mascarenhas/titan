@@ -49,6 +49,8 @@ local record Image
   const files: {source.SourceFile: integer}
   const modules: {string: integer}
   const bindings: {string: integer}
+  module_offset: integer?
+  module_slots: integer?
   const records: {string: RecordPlan}
   const unions: {string: UnionPlan}
   const variants: {types.Variant: types.Layout}
@@ -84,7 +86,6 @@ local record Image
   const raw_imports: {Binding}
   const foreign_entries: {string: Function}
   pool_slot: integer
-  payload_offset: integer
   current: integer
   active: Function?
   functions: integer
@@ -104,7 +105,7 @@ local function Image.new(name: string, spec: targets.TargetSpec): Image
            public_count = 0, interfaces = {}, interface_order = {}, pairs = {}, pool = {}, pool_slot = -1,
            variables = {}, variable_types = {}, writers = {}, writer_order = {},
            adjustments = {}, relays = {}, lambdas = {}, inline_origin = 0,
-           payload_offset = 0, current = 0,
+           current = 0,
            c_declarations = {}, c_extents = {}, options = {}, raw_bindings = {}, raw_imports = {}, foreign_entries = {},
            adopters = {}, scope_identity = 0,
            owned_start = 0, owned_types = {}, owned_order = {},
@@ -123,9 +124,19 @@ local function Image:command(op: integer, bytes: string)
 end
 
 local function Image:finish(): string
+  const body = self.out:drain()
+  local prologue = ""
+  if self.module_offset then
+    -- All module UVs are now known. Define the reserved constant before
+    -- its first use, keeping the ordinary replay grammar and command budget.
+    const offset = self:field("Udata","uv") + self.module_slots * self.spec.runtime_layout:structure("UValue").size
+    const bits = strings.pack(self.size_type == i32 and "<i4" or "<i8",offset)
+    self:command(7,strings.pack("<I4B",self.module_offset,self.size_type) .. bits)
+    prologue = self.out:drain()
+  end
   const header = strings.pack("<c4I2I2s4I4I4I4I4I4", "TLB\1", 23, 1, self.name, self.functions,
                               self.blocks, self.values, self.nodes, self.commands)
-  return header .. self.out:drain()
+  return header .. prologue .. body
 end
 
 local function Image:new_value(): integer

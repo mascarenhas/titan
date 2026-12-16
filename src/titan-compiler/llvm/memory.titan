@@ -55,6 +55,7 @@ local function Image:owned_spec(storage: cmodel.CType): Owned
   const key = abi.storage_key(ty)
   const previous? = self.owned_types[key]
   if previous then return previous end
+  if self.module_slots then raise Failure("LLVMLayout", "owned metatable added after freezing module layout") end
   local builtin: string?
   local minimum, prefix, stride = 0, -1, 0
   case cmodel.normalized(storage)

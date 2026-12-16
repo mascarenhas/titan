@@ -143,7 +143,7 @@ local function Image:adaptation(fn: Function, source_sig: types.Signature, targe
     else
       source_fn = self:native(source_name, abi.signature(method, self.spec), imported)
       args[2] = self:pointer(module, self.modules[method.module])
-      const binding = self:pointer(module, self.payload_offset + self.bindings[source_name])
+      const binding = self:binding(module,source_name)
       pointer = self:pointer(binding, self:field("TitanRuntimeMember", "native"))
     end
     args[4] = self:parameter(fn, 3)
@@ -265,7 +265,7 @@ local function Flow:boxed_predicate(boxed: integer, target: types.Type, dynamic:
   when array(q) then
     const array = image:external("titan_vector_backing", ptr, {ptr,ptr,i32}, {self.state,boxed,image:int(qualifier(q))})
     return image:cast(zext,image:binary(ne,array,image:none()),i32)
-  when callable() then return image:external("titan_value_is_callable", i32, {ptr}, {boxed})
+  when callable() then return image:int(1)
   when foreign(ct) then
     case cmodel.normalized(ct)
     when pointer() then

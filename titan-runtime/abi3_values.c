@@ -819,8 +819,6 @@ Udata *titan_global_owner(lua_State *L, const char *name, size_t length) {
     return owner;
 }
 
-int titan_value_is_callable(const TValue *value) { return ttisfunction(value); }
-
 int titan_matches_nominal(const TValue *value, Table *expected) {
     return ttisfulluserdata(value) && uvalue(value)->metatable == expected;
 }
@@ -837,7 +835,8 @@ Udata *titan_interface_receiver(const TValue *value, Table *interface_mt, Table 
  * before either the raw call or the trailing strict entry can be selected.
  * No closure-supplied tag pointer is dereferenced during classification. */
 int titan_callable_mode(lua_State *L, const TValue *value, const TitanStringConst *key) {
-    if (!ttisfunction(value)) return luaL_error(L, "expected a function");
+    /* Unbranded values retain Lua's dispatch, including __call and its
+     * ordinary invocation-time failure for a non-callable value. */
     if (!ttisCclosure(value)) return 0;
     CClosure *fn = clCvalue(value);
     if (fn->nupvalues < 4 || !ttislightuserdata(&fn->upvalue[3]) ||

@@ -30,7 +30,7 @@ local function Image:global_slot(module: integer, owner: string, name: string): 
     return module, self:offset(module, self:uv(index))
   end
   const provider = self:pointer(module, self.modules[owner])
-  const binding = self:pointer(module, self.payload_offset + self.bindings[global_key(owner, name)])
+  const binding = self:binding(module,global_key(owner,name))
   const index = self:load(self:offset(binding, self:field("TitanRuntimeMember", "slot")), i32, 4)
   const stride = self.spec.runtime_layout:structure("UValue").size
   const field = self:binary(gep, self:offset(provider, self:uv(0)), self:binary(37, index, self:int(stride)))

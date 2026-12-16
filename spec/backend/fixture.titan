@@ -222,6 +222,23 @@ function exported(n: integer): function(integer): integer
   return object:add
 end
 
+local function as_type<|T|>(v: value): T return v end
+local function partly<|T|>(v: value): (integer,T) return 43, v end
+function discarded_projection(): integer
+  as_type<|integer|>("discarded")
+  const number = partly<|integer|>("suffix")
+  return number
+end
+function required_projection(): integer return as_type<|integer|>("needed") end
+
+local callback_slot: function(integer): integer = nil as value
+function take_callback(item: value): function(integer): integer
+  callback_slot = item
+  return callback_slot
+end
+function is_callback(item: value): boolean return item is function(integer): integer end
+function pass_callback(action: function(integer): integer): value return action end
+
 function call_action(action: function(integer): integer, n: integer): integer
   return action(n)
 end
