@@ -105,6 +105,8 @@ end
 
 --- A logical invocation sharing its caller's physical activation. The
 -- signature determines returns saved across this literal's own cleanups.
+-- `root_parent` tracks the enclosing root-ownership boundary when an immediate
+-- call is evaluated inside another immediate call's arguments.
 record InlineFrame
   const parent: InlineFrame?
   const declaration: source.Span
@@ -112,6 +114,14 @@ record InlineFrame
   const signature: types.Signature
   const input: Home?
   const output: Flex?
+  const root_parent: InlineFrame?
+end
+
+function InlineFrame.new(parent: InlineFrame?, declaration: source.Span, call_site: source.Span,
+                         signature: types.Signature, input: Home?, output: Flex?,
+                         root_parent: InlineFrame?): InlineFrame
+  return {parent = parent, declaration = declaration, call_site = call_site, signature = signature,
+          input = input, output = output, root_parent = root_parent}
 end
 
 record Body
@@ -120,12 +130,13 @@ record Body
   const terminator: Term
   const scope: Region?
   const inline_frame: InlineFrame?
+  const root_frame: InlineFrame?
 end
 
 function Body.new(parameters: const {Def}, instructions: const {Inst}, terminator: Term,
-                  scope: Region?, inline_frame: InlineFrame?): Body
+                  scope: Region?, inline_frame: InlineFrame?, root_frame: InlineFrame?): Body
   return {parameters = parameters, instructions = instructions, terminator = terminator, scope = scope,
-          inline_frame = inline_frame}
+          inline_frame = inline_frame, root_frame = root_frame}
 end
 
 function Block.new(span: source.Span): Block

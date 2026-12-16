@@ -34,10 +34,11 @@ local record Draft
   scope: tir.Region?
   exit: tir.Term?
   inline_frame: tir.InlineFrame?
+  root_frame: tir.InlineFrame?
 end
 
 local function draft(span: source.Span, incoming: Incoming): Draft
-  return Draft(tir.Block(span), incoming, {}, {}, {}, nil, nil, nil)
+  return Draft(tir.Block(span), incoming, {}, {}, {}, nil, nil, nil, nil)
 end
 
 local function Draft:read(binding: checker.Binding): tir.Def
@@ -97,6 +98,7 @@ local record Builder
   const owner_scheme: types.Scheme?
   const function_scheme: types.Scheme?
   immediate: Immediate?
+  root_frame: tir.InlineFrame?
   const homes: {tir.Home}
   const locations: {checker.Binding: tir.Home}
   const regions: {tir.Region}
@@ -117,6 +119,7 @@ local function Builder:block(span: source.Span, incoming: Incoming): Draft
   const node = draft(span, incoming)
   if self.scope then node.scope = self.scope.region end
   if self.immediate then node.inline_frame = self.immediate.frame end
+  if self.root_frame and self.root_frame ~= node.inline_frame then node.root_frame = self.root_frame end
   self.blocks[#self.blocks + 1] = node
   return node
 end
@@ -151,7 +154,7 @@ local function Builder:freeze(): const {tir.Block}
   for i = 1, #self.blocks do
     const node = self.blocks[i]
     node.block:seal(tir.Body(node.parameters as const {tir.Def}, node.code as const {tir.Inst},
-                             node.exit, node.scope, node.inline_frame))
+                             node.exit, node.scope, node.inline_frame, node.root_frame))
     blocks[i] = node.block
   end
   if self.prune then return self:reachable(blocks) end
@@ -166,6 +169,7 @@ local function Builder:error_exit(span: source.Span): tir.ExitEdge
     const payload, trace = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
     failure.parameters[1], failure.parameters[2] = payload, trace
     failure.inline_frame = nil
+    failure.root_frame = nil
     failure.exit = tir.Term.propagate(payload, trace)
     self.failure = failure.block
   end
@@ -177,6 +181,7 @@ local function Builder:abandon_exit(span: source.Span): tir.Edge
   if not self.abandon then
     const abandon = self:block(span, Incoming.entry())
     abandon.inline_frame = nil
+    abandon.root_frame = nil
     abandon.exit = tir.Term.unwind()
     self.abandon = abandon.block
   end

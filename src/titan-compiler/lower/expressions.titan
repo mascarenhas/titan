@@ -48,7 +48,8 @@ end
 
 local function Builder:project(actuals: const {checker.Actual}, slots: const {checker.Slot}, span: source.Span,
                                 varargs: checker.Varargs?, element: types.Type?,
-                                construction: checker.Construction?): (const {tir.Def}, tir.Home?)
+                                construction: checker.Construction?,
+                                preset: tir.Home?): (const {tir.Def}, tir.Home?)
   const values: {tir.Def} = {}
   local projected: (const {tir.Def})?, rest: tir.Append?
   local cursor: tir.Def?
@@ -68,15 +69,15 @@ local function Builder:project(actuals: const {checker.Actual}, slots: const {ch
   const args = self:select_slots(slots, values, projected, span)
   if not varargs then return args, nil end
   const scalars = self:select_slots(varargs.fixed, values, projected, span)
-  const storage = self:backing(element, rest and 200 or #scalars, span)
+  const storage = preset or self:backing(element, rest and 200 or #scalars, span)
   self:touch_backing(storage)
   self:emit(tir.Op.pack(storage, scalars, rest), {}, span)
   return args, storage
 end
 
 local function Builder:arguments(plan: checker.CallPlan, span: source.Span,
-                                  element: types.Type?): (const {tir.Def}, tir.Home?)
-  return self:project(plan.actuals, plan.slots, span, plan.varargs, element)
+                                  element: types.Type?, preset: tir.Home?): (const {tir.Def}, tir.Home?)
+  return self:project(plan.actuals, plan.slots, span, plan.varargs, element, nil, preset)
 end
 
 local function Builder:map_literal(ty: types.Type, entries: const {checker.MapEntry}, span: source.Span): tir.Def
@@ -139,8 +140,22 @@ local function Builder:produce(plan: checker.CallPlan, span: source.Span, inheri
   local outputs: const {tir.Def}
   case plan.callee
   when immediate(closure) then
-    const args, input? = self:arguments(plan, span, closure.signature.vararg)
-    outputs = self:inline_call(closure, args, span, input, output)
+    const sig = closure.signature
+    const outer_inline? = self.immediate and self.immediate.frame
+    const outer_root? = self.root_frame
+    local input: tir.Home?
+    if sig.vararg and plan.varargs then
+      input = self:backing(sig.vararg, plan.varargs.open_actual and 200 or #plan.varargs.fixed, span)
+    end
+    const frame = tir.InlineFrame(outer_inline, closure.span, span, sig, input, output, outer_root)
+    const parent = self.current
+    self.root_frame = frame
+    const arg_entry = self:block(span, Incoming.path(parent))
+    parent.exit = tir.Term.jump(tir.Edge(arg_entry.block, {}))
+    self.current = arg_entry
+    const args = self:arguments(plan, span, sig.vararg, input)
+    const wanted = tir.visible_results(sig, request)
+    outputs = self:inline_call(closure, args, span, frame, outer_root, wanted)
   else
     const op = self:call_operation(plan, span, output)
     const results: {tir.Def} = {}

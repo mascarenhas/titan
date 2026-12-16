@@ -170,9 +170,13 @@ local function Graph:terminator(node: Node)
     self:adopt(token, helper, captures, done, result, refused, at)
   when adopt_done() then
     case self.fn.role when adopt() then else raise problem(span, "AdoptExit", "outside an adopted helper") end
-    if node.body.scope or node.body.inline_frame then raise problem(span, "AdoptExit", "adopted exit bypassed a boundary") end
+    if node.body.scope ~= nil or node.body.inline_frame ~= nil or node.body.root_frame ~= nil then
+      raise problem(span, "AdoptExit", "adopted exit bypassed a boundary")
+    end
   when ret(results) then
-    if node.body.inline_frame then raise problem(span, "InlineExit", "inline return escaped the enclosing function") end
+    if node.body.inline_frame or node.body.root_frame then
+      raise problem(span, "InlineExit", "inline return escaped the enclosing function")
+    end
     dense(results, span)
     const shape = self.fn.symbol.erased
     if shape.flex then

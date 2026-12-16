@@ -230,6 +230,122 @@ function test_immediate_call_in_outline_uses_existing_mutable_storage(_: test.Co
   test.assert(seen and storage ~= nil)
 end
 
+function test_immediate_root_frame_arguments_nesting_and_visible_results(_: test.Context)
+  -- (a) Outer immediate call passing `...` into an inner immediate call's arguments:
+  -- arg_entry preserves outer inline_frame while binding root_frame to the inner call.
+  const ir_dots = compile([[function f(...: integer): integer
+    return (function(...: integer): integer
+      return (function(...: integer): integer return #... end)(...)
+    end)(...)
+  end]])
+  const fn_dots = ir_dots.functions[1]
+  local saw_arg_entry, saw_outer_dots = false, false
+  for i = 1, #fn_dots.blocks do
+    const body = fn_dots.blocks[i]:body()
+    if body.root_frame and body.inline_frame and body.root_frame ~= body.inline_frame then
+      test.assert(body.root_frame.parent == body.inline_frame)
+      test.assert(body.root_frame.root_parent == body.inline_frame)
+      saw_arg_entry = true
+      for j = 1, #body.instructions do
+        case body.instructions[j].op
+        when run_range(origin) then
+          case origin when dots(home) then
+            if home == body.inline_frame.input then saw_outer_dots = true end
+          end
+        end
+      end
+    end
+  end
+  test.assert(saw_arg_entry and saw_outer_dots,
+              "expected arg_entry with distinct inline_frame/root_frame reading outer inline dots")
+
+  -- (b) Nested immediate call inside another immediate call's argument:
+  -- inner frame gets parent = nil (outer inline) and root_parent = outer_call_frame,
+  -- and inner join lands in root_frame = outer_call_frame.
+  const ir_nest = compile([[function g(x: string): integer
+    return (function(s: string): integer return #s end)(
+      (function(t: string): string return t .. "!" end)(x)
+    )
+  end]])
+  const fn_nest = ir_nest.functions[1]
+  local outer_frame: tir.InlineFrame?, inner_frame: tir.InlineFrame?
+  local inner_join_in_outer = false
+  for i = 1, #fn_nest.blocks do
+    const body = fn_nest.blocks[i]:body()
+    const frame? = body.inline_frame
+    if frame then
+      if frame.root_parent then inner_frame = frame else outer_frame = frame end
+    end
+    case body.terminator
+    when jump(edge) then
+      if frame and frame.root_parent and not edge.target:body().inline_frame and
+         edge.target:body().root_frame == frame.root_parent then
+        inner_join_in_outer = true
+      end
+    end
+  end
+  test.assert(outer_frame ~= nil and inner_frame ~= nil)
+  test.assert(inner_frame.parent == nil and inner_frame.root_parent == outer_frame)
+  test.assert(inner_join_in_outer, "nested immediate-in-arg join must remain in outer root_frame")
+
+  -- (c) Discarded fixed results (request == 0 and request == 1 < #sig.results) are omitted
+  -- from join.parameters and do not allocate recovery_field homes when leaving catch.
+  const ir_vis = compile([[function h(): integer
+    (function(): (string, string) do return "a", "b" catch return "c", "d" end end)()
+    local first: string = (function(): (string, string) do return "x", "y" catch return "z", "w" end end)()
+    return #first
+  end]])
+  const fn_vis = ir_vis.functions[1]
+  local saw_zero, saw_one = false, false
+  for i = 1, #fn_vis.blocks do
+    const body = fn_vis.blocks[i]:body()
+    case body.terminator
+    when jump(edge) then
+      if body.inline_frame and not edge.target:body().inline_frame then
+        const n = #edge.target:body().parameters
+        test.assert(#edge.arguments == n)
+        if n == 0 then saw_zero = true
+        elseif n == 1 then saw_one = true
+        else raise "unexpected discarded result parameter count: " .. n end
+      end
+    end
+  end
+  test.assert(saw_zero and saw_one, "expected 0-arg and 1-arg join continuations for discarded immediate results")
+  -- Count recovery_field homes: only the 1 kept string result (from the catch-exit of `first`) should exist.
+  local recovery_count = 0
+  for i = 1, #fn_vis.homes do
+    case fn_vis.homes[i].kind when recovery_field() then recovery_count = recovery_count + 1 end
+  end
+  test.assert(recovery_count == 1, "discarded immediate results must not allocate recovery_field homes")
+
+  -- (d) Raising inside an immediate call's argument exits arg_entry (root_frame = frame)
+  -- into the outer catch handler (root_frame = nil).
+  const ir_catch = compile([[function boom(): string raise "err" end
+  function k(): integer
+    do
+      (function(s: string): integer return #s end)(boom())
+    catch
+      return 12
+    end
+    return 0
+  end]])
+  const fn_catch = ir_catch.functions[2]
+  local saw_arg_error_exit = false
+  for i = 1, #fn_catch.blocks do
+    const body = fn_catch.blocks[i]:body()
+    if body.root_frame and not body.inline_frame then
+      case body.terminator
+      when invoke(_, _, failure) then
+        if failure and not failure.continuation.target:body().root_frame and
+           not failure.continuation.target:body().inline_frame then
+          saw_arg_error_exit = true
+        end
+      end
+    end
+  end
+  test.assert(saw_arg_error_exit, "raising inside immediate arg_entry must exit root_frame into outer catch handler")
+end
+
 function test_missing_cell_identity_cannot_be_read(_: test.Context)
   const span = location()
   const home = tir.Home(int, tir.HomeKind.cell(), span)
