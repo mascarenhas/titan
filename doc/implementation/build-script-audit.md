@@ -604,6 +604,45 @@ The author-facing packaging guide and complete rockspec example live in
   unrelated ordinary Lua rocks are refused. On Windows, consumers holding a
   mapped provider DLL must exit before replacing or removing it.
 
+### Verifying the portable compiler seed
+
+The W3 bundle is an external release input, not a compiler selected from
+`PATH`. Place `manifest.json` outside the bundle directory. Generate it in
+a trusted staging job, retain the printed SHA-256 in the release lock, and
+use that independent digest to verify the staged copy:
+
+```sh
+lua scripts/seed_manifest.lua create "$bundle" "$manifest"
+lua scripts/seed_manifest.lua verify "$bundle" "$manifest" "$expected_sha256"
+```
+
+The Lua script uses LuaFileSystem for directory entries and streams the
+file contents through a Lua SHA-256 implementation. It neither runs a
+compiler nor parses a manifest as source. Its canonical JSON fixes the
+compiler version, ABI 3 and protocol identities `TPK1`, `TCQ5`, `TLE2`,
+and `TLK2`. Each file contributes its slash-separated relative name, byte
+count and lowercase SHA-256, sorted by name bytes. The inventory includes
+every companion and requires nonempty `compiler.mjs`, `compiler.wasm` and
+`compiler.wasm.trace.gz`. No link or path alias may stand for a file.
+The manifest does not hash itself. The source and build provenance belongs
+in the release record that authenticates its digest.
+
+Keep `scripts/seed_integrity.mjs` outside the bundle as trusted runner code.
+Its synchronous `verifySeed(bundleDir, manifestPath, expectedDigest)` checks
+the lock, protocol and the entire directory before returning the manifest.
+`await importSeed(bundleDir, manifestPath, expectedDigest)` then checks JSPI
+and imports the verified loader. Its module cache key includes the release
+digest. A missing or unexpected companion stops import even when the entry
+module itself matches. Keep the verified directory immutable during use.
+The historical S1 runner is a different input and uses its own admission
+checks, not a W3 manifest.
+
+`node scripts/check_seed_manifest.mjs OUT ABI3_IMAGE.mjs [EXPECTED_EXIT]`
+uses a published browser image to check the independent Lua and Node
+hashes, import order and failure paths. Set `LUA` to a Lua 5.5 executable
+with LuaFileSystem. For the real `installed-browser/client.mjs` fixture
+below, pass `27` to execute the verified image with strict tracing.
+
 ### ABI 3 publication qualification
 
 `scripts/check_m19_publication.mjs OUT BUILD` consumes a matching output
