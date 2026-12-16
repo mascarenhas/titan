@@ -43,6 +43,42 @@ function test_optional_interface_downcast_preserves_absence(_: test.Context)
   else raise "unexpected pre-projection before downcast" end
 end
 
+local function unwrap_probe(view: types.Owner, concrete: types.Owner,
+                            needs: const {types.Requirement}): diagnostic.Result<|verifier.VerifiedModule|>
+  const spec, span = destination(), location()
+  const input_type = types.Type.nominal(view, {}):optional()
+  const result_type = types.Type.nominal(concrete, {})
+  const symbol = scalar_symbol({input_type}, {bool})
+  const args = hidden(span)
+  args[4] = tir.Def(input_type, abi.parameter(input_type), span)
+  const result = tir.Def(bool, abi.parameter(bool), span)
+  const step = tir.Op.type_test(args[4], result_type, types.Adjustment.unwrap(result_type))
+  const block = tir.Block(span)
+  block:seal(tir.Body(args as const {tir.Def}, {tir.Inst({result}, step, span)}, tir.Term.ret({result})))
+  const fn = tir.Func(symbol, tir.Role.body(), abi.signature(symbol, spec), block, {block}, {}, {})
+  const surface = types.InterfaceSnapshot("app", spec.abi_key, {types.Export.func(symbol)},
+                                          {types.Import("lib", false)}, {}, {}, {})
+  const ir = tir.TirModule("app", spec, tir.Phase.physical(), surface, needs, {fn}, nil, {}, {}, {}, {})
+  return verifier.physical(ir, After(nil))
+end
+
+function test_unwrap_requires_both_metatables(_: test.Context)
+  const iface = types.Owner("lib", "Show", types.OwnerKind.interface_type())
+  const record_id = types.Owner("lib", "Printer", types.OwnerKind.record_type())
+  const show = types.Requirement.interface_shape(iface, {}, {})
+  const printer = types.Requirement.record_shape(record_id, {}, false)
+  const impostor = types.Owner("lib", "Printer", types.OwnerKind.interface_type())
+  const wrong = types.Requirement.interface_shape(impostor, {}, {})
+  rejected(unwrap_probe(iface, record_id, {printer}), "UnwrapShape")
+  rejected(unwrap_probe(iface, record_id, {show, wrong}), "Adjustment")
+  rejected(unwrap_probe(iface, impostor, {show, wrong}), "Adjustment")
+  const entry = ok(unwrap_probe(iface, record_id, {show, printer})).ir.functions[1].entry
+  case entry:body().instructions[1].op
+  when type_test(input, target) then
+    test.assert(input == entry:body().parameters[4] and input.ty:accepts_nil() and target:same(types.Type.nominal(record_id, {})))
+  else raise "lost optional receiver test" end
+end
+
 function test_deferred_result_keeps_rigid_binding(_: test.Context)
   const module = compile([[function id<|T|>(x:T):T
     defer do end

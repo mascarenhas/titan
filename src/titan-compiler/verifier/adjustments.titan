@@ -193,9 +193,17 @@ local function Module:adjustment(from: types.Type, to: types.Type, plan: types.A
       when interface_type() then
         case concrete
         when nominal(target) then
-          const key = qualify(target.module, target.name)
-          const expected = self.physical and types.Type.nominal(target, {}) or concrete
-          if to:same(expected) and (self.records[key] ~= nil or self.unions[key] ~= nil) then return end
+          case target.kind
+          when interface_type() then
+          else
+            const expected = self.physical and types.Type.nominal(target, {}) or concrete
+            if to:same(expected) and self:has_shape(target) then
+              if self.physical and not self:has_shape(source_owner) then
+                raise problem(span, "UnwrapShape", "no Interface declaration for " .. qualify(source_owner.module, source_owner.name))
+              end
+              return
+            end
+          end
         end
       end
     end

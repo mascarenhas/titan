@@ -19,13 +19,9 @@ end
 local function Module:restore_shape(ty: types.Type, span: source.Span)
   case ty:required()
   when nominal(id) then
-    const key = qualify(id.module, id.name)
-    case id.kind
-    when record_type() then if self.records[key] and not self.interfaces[key] then return end
-    when union_type() then if self.unions[key] then return end
-    when interface_type() then if self.interfaces[key] then return end
+    if not self:has_shape(id) then
+      raise problem(span, "CaptureShape", "no matching declaration for captured " .. qualify(id.module, id.name))
     end
-    raise problem(span, "CaptureShape", "no matching declaration for captured " .. key)
   end
 end
 

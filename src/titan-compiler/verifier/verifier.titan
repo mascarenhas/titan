@@ -63,6 +63,17 @@ local function qualify(module: string, name: string): string
   return module .. "." .. name
 end
 
+-- Interface fields share the record lookup table, but the runtime
+-- metatables are distinct even when the member lists happen to agree.
+local function Module:has_shape(id: types.Owner): boolean
+  const key = qualify(id.module, id.name)
+  case id.kind
+  when record_type() then return self.records[key] ~= nil and self.interfaces[key] == nil
+  when union_type() then return self.unions[key] ~= nil
+  when interface_type() then return self.interfaces[key] ~= nil
+  end
+end
+
 local function symbol_key(symbol: types.Callable): string
   if symbol.owner then return qualify(symbol.module, symbol.owner.name) .. "." .. symbol.name end
   return qualify(symbol.module, symbol.name)
