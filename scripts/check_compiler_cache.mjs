@@ -6,6 +6,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openSeed } from './compiler_seed.mjs';
+import { runCases } from './compiler_cases.mjs';
 
 const [, , output, executable, worker, query, native, browser, seed] = process.argv;
 assert(output && executable && worker && query && native && browser && seed,
@@ -74,6 +75,70 @@ for (const [label, pack] of [['linux', native], ['browser', browser]]) {
     assert(!existsSync(join(cwd, 'library/exta.o')) && !existsSync(join(cwd, 'library/extb.o')));
     assert(!existsSync(join(sdk, '.titan-build.lock')));
   };
+  await runCases(join(root, `cache-${label}.log`), [['cli.cache.test_generic_source_reload', () => {
+    const owner = join(src, 'owner.titan');
+    const producer = join(src, 'producer.titan');
+    const consumer = join(src, 'consumer.titan');
+    const api = `interface Show function render(): string end
+      record Printer text: string end`;
+    const full = `${api}\nlocal function Printer:render(): string return self.text end`;
+    const implementation = `local owner = import "owner.titan"
+      record Box<|T: owner.Show|> item: T end
+      record Application local box: Box<|owner.Printer|> end
+      function create(): Application return { box = Box<|owner.Printer|>(owner.Printer("hello")) } end`;
+    const ordinary = `local public = import "owner"
+      function expose(item: public.Printer): public.Printer return item end`;
+    const direct = `local producer = import "producer.titan"
+      function answer(): string return producer.create().box.item.text end`;
+    const args = ['-c', '--binary-root', 'binaries', 'consumer'];
+    const build = (compiled, reused) => {
+      const log = call('reload', args);
+      assert.deepEqual(symbols(log, 'compiled'), compiled, log);
+      assert.deepEqual(symbols(log, 'reused'), reused, log);
+    };
+
+    // The elected binary supplies only public evidence. A later .titan
+    // edge must replace it with source without upgrading ordinary aliases.
+    text(owner, api);
+    call('binaries', ['owner'], false);
+    text(owner, full);
+    text(consumer, ordinary);
+    build(['consumer'], []);
+    assert(!existsSync(join(cwd, 'reload/owner.o')));
+    text(consumer, `${ordinary}\nfunction hidden(p: public.Printer): string return p:render() end`);
+    assert.match(call('reload', args, true, 1), /method 'render' not found in type 'owner\.Printer'/);
+    text(producer, implementation);
+    text(consumer, `${ordinary}\n${direct}`);
+    build(['consumer', 'owner', 'producer'], []);
+    build([], ['consumer', 'owner', 'producer']);
+    text(consumer, `${ordinary}\n${direct.replace('item.text', 'item:render()')}`);
+    assert.match(call('reload', args, true, 1), /method 'owner\.Printer:render' is local to module 'owner'/);
+
+    // Restore two retained producers. Outer sees the public owner first;
+    // the private constraint belongs to producer's own direct source edge.
+    text(join(src, 'outer.titan'), `local owner = import "owner"
+      local producer = import "producer.titan"
+      function expose(item: owner.Printer): owner.Printer return item end
+      record Shell local app: producer.Application end
+      function create(): Shell return { app = producer.create() } end`);
+    text(consumer, `local outer = import "outer.titan"
+      function probe() local app = outer.create() end`);
+    build(['consumer', 'outer'], ['owner', 'producer']);
+    const all = ['consumer', 'outer', 'owner', 'producer'];
+    build([], all);
+    call('clean-reload', args, false);
+    for (const name of all) compare('reload', 'clean-reload', `${name}.o`);
+    text(owner, api);
+    assert.match(call('reload', args, true, 1), /does not satisfy constraint 'owner\.Show'/);
+    text(owner, `${full}\nfunction added() end`);
+    assert.match(call('reload', args, true, 1), /source module 'owner' does not match a compiled interface/);
+    text(owner, full);
+    text(producer, `${implementation}\nfunction leak(item: Box<|owner.Printer|>) end`);
+    assert.match(call('reload', args, true, 1), /public module interface is not recoverable: .*does not satisfy constraint 'owner\.Show'/);
+    text(producer, implementation);
+    build([], all);
+  }]]);
+
   const privateBody = n => `local function local_value(): integer return ${n} end`;
   const helper = (owner, n) => `local data = import '${owner}'\n${privateBody(n)}\nfunction answer(): integer return data.answer() end`;
   const primary = join(src, 'pkg/api.titan');

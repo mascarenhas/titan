@@ -191,7 +191,18 @@ function PublicOwners:public_view(name: string): types.InterfaceSnapshot?
   return self.index[name]
 end
 
-local function Job:owners(frame: Frame): checker.Catalog?
+-- A failed lookup can distinguish a hidden member from a missing one.
+-- Neither a binary selection nor an unrelated source root supplies labels.
+function PublicOwners:private_label(module: string, owner: string?, name: string): string?
+  if self:public_view(module) then
+    case self.selected[module]
+    when checked(item) then return item:private_label(owner, name)
+    end
+  end
+  return nil
+end
+
+local function Job:owners(frame: Frame): PublicOwners?
   if #frame.edges == 0 then return nil end
   return PublicOwners(self.selected, frame.edges, self.cancel, nil)
 end
@@ -199,8 +210,9 @@ end
 local function Job:check(frame: Frame, tree: syntax.ModuleSyntax): checker.Check
   if #frame.issues > 0 then return checker.Check(nil, frame.issues as const {diagnostic.Issue}, {}) end
   const imports = frame.imports as const {checker.Imported}
+  const owners? = self:owners(frame)
   const attempted = checker.check(tree, imports, self.target, self.queries, self.cancel,
-                                  self.catalog.options.foreign_config, self:owners(frame))
+                                  self.catalog.options.foreign_config, owners, owners)
   if self.probe then
     -- A changed dependency requiring a fresh TU is outside this generation.
     case attempted when failed(issues) then return checker.Check(nil, issues, {}) end
