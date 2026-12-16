@@ -16,13 +16,15 @@ typedef enum titan_clang_direction {
  * For indirect, it names a function-pointer typedef instead. The pointer
  * contract is void bridge([callee,] [result *,] const arg *, ...). Reverse
  * defines the original C entry and calls bridge; forward defines bridge.
- * Extra operand types refer to typedefs or tags before default promotions. */
+ * signature, if supplied, is a typed witness, not C source: u8 presence,
+ * optional function type, u32 extra_count, then pre-promotion C types.
+ * The header is authoritative for a named prototype. */
 typedef struct titan_clang_adapter {
     titan_clang_direction direction;
     const char *declaration;
     const char *bridge;
-    const char *const *extras;
-    size_t extra_count;
+    const uint8_t *signature;
+    size_t signature_length;
 } titan_clang_adapter;
 
 typedef enum titan_clang_namespace {

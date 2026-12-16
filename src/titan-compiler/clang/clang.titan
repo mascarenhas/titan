@@ -71,6 +71,9 @@ function Client:resolve(target: targets.TargetSpec, environment: cmodel.Environm
   when cancelled() then return diagnostic.Result.cancelled()
   end
 catch
+  if error is cmodel.InvalidUnit then
+    return failure(diagnostic.Reason.external(self.tools.bridge, "ClangInput", (error as cmodel.InvalidUnit).message))
+  end
   if not (error is Failure) then raise end
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
   const problem: Failure = error

@@ -1,4 +1,5 @@
 #include "clang.h"
+#include "adapter_types.hpp"
 #include "query.hpp"
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Decl.h>
@@ -134,11 +135,10 @@ class Adapter {
         return sema.BuildDeclRefExpr(d, d->getType(), VK_LValue, loc);
     }
 
-    FunctionDecl *pointerFunction(IdentifierInfo *id, llvm::ArrayRef<QualType> types) {
-        auto sig = ctx.getFunctionType(ctx.VoidTy, types, FunctionProtoType::ExtProtoInfo());
+    FunctionDecl *function(IdentifierInfo *id, QualType sig) {
         auto *fn = FunctionDecl::Create(ctx, tu, loc, loc, id, sig, nullptr, SC_None);
         llvm::SmallVector<ParmVarDecl *> params;
-        for (auto t : types) {
+        for (auto t : sig->castAs<FunctionProtoType>()->getParamTypes()) {
             auto *p = ParmVarDecl::Create(ctx, fn, loc, loc, nullptr, t, nullptr, SC_None, nullptr);
             p->setScopeInfo(0, params.size());
             params.push_back(p);
@@ -234,18 +234,30 @@ public:
 
     FunctionDecl *build(const titan_clang_adapter &spec) {
         FunctionDecl *callee = nullptr;
-        QualType signature;
-        llvm::SmallVector<QualType> types;
+        QualType signature, witness;
+        llvm::SmallVector<QualType> types, extras;
+        if (!titan_bridge::AdapterTypes(ctx, spec).decode(witness, extras)) {
+            error = "invalid C adapter signature";
+            return nullptr;
+        }
         if (spec.direction == TITAN_CLANG_INDIRECT) {
             loc = ctx.getSourceManager().getLocForStartOfFile(ctx.getSourceManager().getMainFileID());
-            auto pointer = namedType(ctx, spec.declaration);
+            auto pointer = spec.declaration[0] ? namedType(ctx, spec.declaration)
+                         : witness.isNull() ? QualType{} : ctx.getPointerType(witness);
             if (!pointer.isNull() && pointer->isFunctionPointerType()) {
                 signature = pointer->getPointeeType();
                 types.push_back(pointer);
             }
         } else if (spec.direction == TITAN_CLANG_FORWARD || spec.direction == TITAN_CLANG_REVERSE) {
-            for (auto *decl : tu->lookup(&ctx.Idents.get(spec.declaration))) {
+            if (!spec.declaration[0]) { error = "missing C adapter declaration"; return nullptr; }
+            auto *name = &ctx.Idents.get(spec.declaration);
+            auto found = tu->lookup(name);
+            for (auto *decl : found) {
                 if ((callee = llvm::dyn_cast<FunctionDecl>(decl))) break;
+            }
+            if (spec.direction == TITAN_CLANG_REVERSE && found.empty() && !witness.isNull()) {
+                loc = ctx.getSourceManager().getLocForStartOfFile(ctx.getSourceManager().getMainFileID());
+                callee = function(name, witness);
             }
             if (callee) {
                 signature = callee->getType();
@@ -257,12 +269,16 @@ public:
             error = std::string("expected a C function prototype: ") + spec.declaration;
             return nullptr;
         }
+        if (!witness.isNull() && !ctx.hasSameType(signature, witness)) {
+            error = std::string("C prototype does not match checked signature: ") + spec.declaration;
+            return nullptr;
+        }
         bool inverse = spec.direction == TITAN_CLANG_REVERSE;
         if (inverse && (proto->isVariadic() || callee->isDefined())) {
             error = std::string("expected an undefined nonvariadic C entry: ") + spec.declaration;
             return nullptr;
         }
-        if (spec.extra_count && !proto->isVariadic()) {
+        if (!extras.empty() && !proto->isVariadic()) {
             error = std::string("extra arguments on a nonvariadic prototype: ") + spec.declaration;
             return nullptr;
         }
@@ -289,9 +305,8 @@ public:
             return true;
         };
         for (auto type : proto->getParamTypes()) if (!snapshot(type)) return nullptr;
-        for (size_t i = 0; i < spec.extra_count; i++)
-            if (!snapshot(namedType(ctx, spec.extras[i]))) return nullptr;
-        auto *bridge = pointerFunction(id, types);
+        for (auto type : extras) if (!snapshot(type)) return nullptr;
+        auto *bridge = function(id, ctx.getFunctionType(ctx.VoidTy, types, FunctionProtoType::ExtProtoInfo()));
         bool ok = inverse ? reverse(callee, bridge, result) : forward(bridge, callee, result);
         if (!ok) return nullptr;
         return inverse ? callee : bridge;

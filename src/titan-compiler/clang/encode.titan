@@ -1,5 +1,3 @@
-local path = import "path"
-
 local function namespace_code(space: cmodel.Namespace): integer
   case space
   when ordinary() then return 0
@@ -8,54 +6,17 @@ local function namespace_code(space: cmodel.Namespace): integer
   end
 end
 
-local function string_list(out: strings.StringWriter, values: {string})
+local function string_list(out: strings.StringWriter, values: const {string})
   if #values > 65535 then raise Failure("ClangInput", "too many C query arguments") end
   out:write(strings.pack("<I4", #values))
   for i = 1, #values do out:write(strings.pack("<s4", values[i])) end
 end
 
-local function include_roots(paths: const {string}, role: string, flag: string,
-                             args: {string}, roots: {string}, roles: {string})
-  for i = 1, #paths do
-    const path = paths[i]
-    args[#args + 1] = flag
-    args[#args + 1] = path
-    roots[#roots + 1] = path
-    roles[#roles + 1] = role .. ":" .. i
-  end
-end
-
-local function defines(args: {string}, values: const {string})
-  for i = 1, #values do args[#args + 1] = "-D" .. values[i] end
-end
-
--- Only include directives and compile-time declaration probes enter Clang.
 -- The __auto_type initializer expands an object macro once in its original TU.
-local function unit(environment: cmodel.Environment, questions: const {cmodel.Query},
-                    roots: {string}, roles: {string}): string
+local function probes(unit: cmodel.Unit, questions: const {cmodel.Query}): string
   const out = strings.writer()
   defer out:close()
-  for i = 1, #environment.headers do
-    const header = environment.headers[i]
-    const name = header.spelling
-    if strings.find(name, ">") or strings.find(name, "\n") or strings.find(name, "\r") or
-       strings.find(name, "\0") then raise Failure("ClangInput", "invalid C header spelling") end
-    if header.quoted then
-      const absolute = path.is_absolute(name)
-      const candidate = absolute and name or path.join(path.dirname(header.origin), name)
-      if strings.find(candidate, '"') or strings.find(candidate, "\n") or
-         strings.find(candidate, "\r") or strings.find(candidate, "\0") then
-        raise Failure("ClangInput", "invalid quoted C header path")
-      end
-      roots[#roots + 1] = path.dirname(candidate)
-      roles[#roles + 1] = "source:" .. i
-      -- Source collaborators do not share a quote directory. Let the actual
-      -- preprocessor observe a miss beside this owner before the -I search.
-      if not absolute then out:write('#if __has_include("' .. candidate .. '")\n') end
-      out:write('#include "' .. candidate .. '"\n')
-      if not absolute then out:write("#else\n#include <" .. name .. ">\n#endif\n") end
-    else out:write("#include <" .. name .. ">\n") end
-  end
+  out:write(unit.source)
   for i = 1, #questions do
     const question = questions[i]
     case question.namespace
@@ -73,39 +34,15 @@ local const identifier = strings.compile_regex("^[A-Za-z_][A-Za-z_0-9]*$")
 
 local function Client:encode(environment: cmodel.Environment, questions: const {cmodel.Query}): Job
   if #self.pack.build_key ~= 32 then raise Failure("ClangInput", "expected a 32-byte pack key") end
-  if #environment.key ~= 32 then raise Failure("ClangInput", "expected a 32-byte root map key") end
   if #questions > 65535 then raise Failure("ClangInput", "too many C queries") end
   const spec = self.pack.spec
-  const args = {"-nostdinc", "-resource-dir", self.tools.resource_dir}
-  if self.pack.sysroot ~= "" then args[#args + 1] = "--sysroot=" .. self.pack.sysroot end
-  if spec.cpu ~= "generic" then
-    args[#args + 1] = "-Xclang"
-    args[#args + 1] = "-target-cpu"
-    args[#args + 1] = "-Xclang"
-    args[#args + 1] = spec.cpu
-  end
-  for i = 1, #spec.features do
-    args[#args + 1] = "-Xclang"
-    args[#args + 1] = "-target-feature"
-    args[#args + 1] = "-Xclang"
-    args[#args + 1] = spec.features[i]
-  end
-  case spec.profile
-  when validation() then args[#args + 1] = "-O0"
-  when production() then args[#args + 1] = "-O2"
-  end
-  defines(args, self.pack.defines)
-  defines(args, environment.defines)
-  const roots: {string}, roles: {string} = {}, {}
-  include_roots(environment.include_roots, "include", "-I", args, roots, roles)
-  include_roots(self.pack.includes, "pack", "-isystem", args, roots, roles)
+  const unit = environment:unit(self.pack, self.tools)
   const body = strings.writer()
   defer body:close()
   body:write(strings.pack("<s4s4s4s4s4", self.tools.clang, spec.triple, spec.data_layout,
-                          environment.module .. ".ffi.h", unit(environment, questions, roots, roles)))
-  for i = 1, #roles do roles[i] = environment.key .. roles[i] end
-  string_list(body, args)
-  string_list(body, roots)
+                          environment.module .. ".ffi.h", probes(unit, questions)))
+  string_list(body, unit.arguments)
+  string_list(body, unit.roots)
   body:write(strings.pack("<I4", #questions))
   for i = 1, #questions do
     const q = questions[i]
@@ -114,6 +51,5 @@ local function Client:encode(environment: cmodel.Environment, questions: const {
   const payload = body:drain()
   const identity = strings.pack("<c4I4c32", "TCQ\1", self.serial, self.pack.build_key)
   if #identity + #payload > limit then raise Failure("ClangInput", "C query exceeds frame budget") end
-  return Job(strings.pack("<I4", #identity + #payload) .. identity .. payload, identity,
-             roles as const {string})
+  return Job(strings.pack("<I4", #identity + #payload) .. identity .. payload, identity, unit.roles)
 end

@@ -10,7 +10,17 @@
 
 #define COUNT(array) (sizeof(array) / sizeof((array)[0]))
 
-static const char *const extras[] = {"Small", "Real", "Packed"};
+/* Three pre-promotion typedefs from adapter.h. Extra operands may also be
+ * unnamed types, which use the same recursive encodings as function inputs. */
+static const uint8_t extras[] = {
+    0, 3, 0, 0, 0,
+    8, 5, 0, 0, 0, 'S','m','a','l','l',
+    8, 4, 0, 0, 0, 'R','e','a','l',
+    8, 6, 0, 0, 0, 'P','a','c','k','e','d'
+};
+static const uint8_t unary[] = {
+    1, 0, 0, 2, 3, 32, 0, 0, 0, 1, 1, 0, 0, 0, 2, 3, 32, 0, 0, 0, 1, 0, 0, 0, 0
+};
 static const titan_clang_adapter adapters[] = {
     {TITAN_CLANG_FORWARD, "combine", "call_pair", NULL, 0},
     {TITAN_CLANG_INDIRECT, "Transform", "call_indirect", NULL, 0},
@@ -25,6 +35,8 @@ static const titan_clang_adapter adapters[] = {
     {TITAN_CLANG_REVERSE, "invert", "raw_invert", NULL, 0},
     {TITAN_CLANG_REVERSE, "notify", "raw_notify", NULL, 0},
     {TITAN_CLANG_FORWARD, "callback_address", "get_callback", NULL, 0},
+    {TITAN_CLANG_INDIRECT, "", "anonymous_pointer", unary, COUNT(unary)},
+    {TITAN_CLANG_REVERSE, "fresh_entry", "raw_fresh", unary, COUNT(unary)},
 };
 
 static void fail(const char *why) {
@@ -91,7 +103,7 @@ int main(int argc, char **argv) {
         .args = (const char *const *)(argv + 6), .arg_count = (size_t)argc - 6,
         .adapters = adapters, .adapter_count = COUNT(adapters), .destination = module,
     };
-    reject(request, (titan_clang_adapter){TITAN_CLANG_FORWARD, "combine", "extra", extras, 1},
+    reject(request, (titan_clang_adapter){TITAN_CLANG_FORWARD, "combine", "extra", extras, COUNT(extras)},
            "nonvariadic prototype");
     reject(request, (titan_clang_adapter){TITAN_CLANG_REVERSE, "promoted", "inverse", NULL, 0},
            "nonvariadic C entry");
@@ -99,6 +111,10 @@ int main(int argc, char **argv) {
            "expected a C function prototype");
     reject(request, (titan_clang_adapter){TITAN_CLANG_FORWARD, "combine", "callback", NULL, 0},
            "occupied adapter name");
+    reject(request, (titan_clang_adapter){TITAN_CLANG_INDIRECT, "", "truncated", unary, COUNT(unary) - 1},
+           "invalid C adapter signature");
+    reject(request, (titan_clang_adapter){TITAN_CLANG_FORWARD, "combine", "wrong", unary, COUNT(unary)},
+           "does not match checked signature");
     titan_clang_result result;
     if (titan_clang_run(&request, &result)) fail(result.error);
     titan_clang_dispose(&result);

@@ -57,13 +57,14 @@ const commands = {
   accessor: op(1, words(3), field('fixture_types'), bytes(0, 0, ptr, 0), words(0)),
   readBlock: block(6, 3), readPosition: position(6), readReturn: op(24, words(15)),
 };
-const identity = concat(Buffer.from('TLE\x01'), words(17), Buffer.alloc(32, 0xa5));
+const identity = concat(Buffer.from('TLE\x02'), words(17), Buffer.alloc(32, 0xa5));
 function module(changes = {}, counts = words(3, 6, 19, 9)) {
   const code = Object.values({ ...commands, ...changes });
   return concat(Buffer.from('TLB\x01'), words(23 | (1 << 16)), field('fixture'), counts, words(code.length), ...code);
 }
-function frame(triple, layout, optimized, dump, stream) {
-  return field(concat(identity, field(triple), field('generic'), field(''), field(layout), bytes(optimized, dump), field(stream)));
+function frame(triple, layout, optimized, dump, stream, unit = Buffer.alloc(0)) {
+  return field(concat(identity, field(triple), field('generic'), field(''), field(layout),
+                      bytes(optimized, dump), field(stream), field(unit)));
 }
 function emit(input) {
   const result = execFileSync(worker, [], { input, maxBuffer: 8 << 20 });
@@ -122,6 +123,46 @@ for (const triple of [linux, wasm, 'arm64-apple-macosx14.0.0', 'x86_64-w64-windo
   }
 }
 
+// One real TLE2 job links a typed, forward counter call and a reverse C
+// entry around a pointer-only implementation built by the ordinary replay.
+const rawCommands = [
+  op(1, words(1), field('raw_counter'), bytes(0, 0, 0, 0), words(1), bytes(ptr, 0)),
+  op(1, words(2), field('call_counter'), bytes(2, 0, 0, 0), words(1), bytes(ptr, 0)),
+  param(1, 0), block(1, 1), position(1), op(21, words(0, 2, 0, 1, 1)), op(24, words(0)),
+];
+const rawBody = concat(Buffer.from('TLB\x01'), words(23 | (1 << 16)), field('counters'),
+                       words(2, 1, 1, 0, rawCommands.length), ...rawCommands);
+const driver = join(execFileSync('llvm-config', ['--bindir'], { encoding: 'utf8' }).trim(), 'clang');
+function clangUnit(width) {
+  const expected = field(concat(bytes(1, 0, 0, 2, 3), words(width), bytes(1), words(0, 0)));
+  return concat(field(driver), field('counters.ffi.h'), field('#include <adapter.h>\n'),
+                words(2), field('-nostdinc'), field('-Ispec/backend'), words(2),
+                bytes(0), field('next_count'), field('call_counter'), expected,
+                bytes(2), field('read_counter'), field('raw_counter'), expected);
+}
+for (const triple of [linux, wasm]) {
+  const layout = dataLayout(triple);
+  const result = emit(frame(triple, layout, 1, 1, rawBody, clangUnit(32)));
+  assert.equal(result.error, undefined);
+  assert.match(result.ir, /define .*@read_counter[(]/);
+  const object = join(root, `${triple}-counter.o`);
+  writeFileSync(object, result.object);
+  if (triple === linux) {
+    const exe = join(root, 'counter');
+    run(driver, ['-O2', 'spec/backend/adapter_counter.c', object, '-o', exe]);
+    run(exe, []);
+  } else {
+    const exe = join(root, 'counter.wasm');
+    run(join(wasi, 'bin/clang'), ['-nostdlib', '-Wl,--no-entry,--export=run_counter',
+                                  'spec/backend/adapter_counter.c', object, '-o', exe]);
+    const { instance } = await WebAssembly.instantiate(readFileSync(exe));
+    assert.equal(instance.exports.run_counter(), 0);
+  }
+  const bad = emit(frame(triple, layout, 0, 0, rawBody, clangUnit(16)));
+  assert.match(bad.error, /invalid C adapter signature/);
+  console.log(`${triple}: typed adapter unit, mismatched signature rejection and shared state executed`);
+}
+
 const layout = dataLayout(linux);
 const invalid = [
   ['opcode', module({ offset: op(255) }), /opcode/],
@@ -153,9 +194,10 @@ for (const [name, data, pattern] of invalid) {
 }
 assert.match(emit(frame(linux, 'e-p:32:32', 0, 0, stream)).error, /data layout/);
 const good = frame(linux, layout, 0, 0, stream);
-for (const input of [good.subarray(0, -1), concat(good, bytes(0)), words(0xffffffff)]) {
+for (const input of [good.subarray(0, -1), concat(good, bytes(0)), words(0xffffffff),
+                     frame(linux, layout, 0, 0, stream, words(0xffffffff))]) {
   const result = spawnSync(worker, [], { input });
   assert.equal(result.status, 2);
   assert.equal(result.stdout.length, 0);
 }
-console.log(`Rejected ${invalid.length} malformed command streams, a different layout and three broken transports`);
+console.log(`Rejected ${invalid.length} malformed command streams, a different layout and four broken transports`);

@@ -3,11 +3,12 @@ local const wire_limit = 256 * 1024 * 1024
 local record Worker
   const pack: targets.TargetPack
   const executable: string
+  const tools: targets.Toolchain?
   closed: boolean
 end
 
-function worker(pack: targets.TargetPack, executable: string): Host
-  return Worker(pack, executable, false)
+function worker(pack: targets.TargetPack, executable: string, tools: targets.Toolchain?): Host
+  return Worker(pack, executable, tools, false)
 end
 
 function Worker:close()
@@ -70,14 +71,14 @@ function Worker:emit(job: Job, cancel: diagnostic.Cancel): diagnostic.Result<|ba
   if job.request_id < 0 or job.request_id > 0xffffffff or #job.payload > wire_limit then
     raise reply_failure("invalid LLVM request identity or size")
   end
-  if #job.adapters > 0 then raise Failure("LLVMAdapters", "missing C adapter job input") end
+  const unit = self:clang_unit(job)
   const spec = self.pack.spec
-  const id = strings.pack("<c4I4c32", "TLE\1", job.request_id, job.pack_key)
+  const id = strings.pack("<c4I4c32", "TLE\2", job.request_id, job.pack_key)
   const header = strings.pack("<s4s4s4s4BBI4", spec.triple, spec.cpu, feature_string(spec), spec.data_layout,
                               flag(production(spec)), flag(job.emit_ir), #job.payload)
-  const length = #id + #header + #job.payload
+  const length = #id + #header + #job.payload + 4 + #unit
   if length > wire_limit then raise reply_failure("LLVM job exceeds byte limit") end
-  const frame = strings.pack("<I4", length) .. id .. header .. job.payload
+  const frame = strings.pack("<I4", length) .. id .. header .. job.payload .. strings.pack("<I4", #unit) .. unit
   const problem = function(protocol: boolean, message: string): diagnostic.Issue
     return issue(protocol and "LLVMProtocol" or "LLVMWorker", message)
   end
@@ -87,6 +88,9 @@ function Worker:emit(job: Job, cancel: diagnostic.Cancel): diagnostic.Result<|ba
   when cancelled() then return diagnostic.Result.cancelled()
   end
 catch
+  if error is cmodel.InvalidUnit then
+    return diagnostic.Result.failed({issue("LLVMAdapters", (error as cmodel.InvalidUnit).message)})
+  end
   if not (error is Failure) then raise end
   const failure: Failure = error
   return diagnostic.Result.failed({issue(failure.label, failure.message)})

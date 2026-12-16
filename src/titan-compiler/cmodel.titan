@@ -1,5 +1,6 @@
 --- Detached C declarations. A tag reference ends recursion through C records;
 -- a tag and a typedef with the same spelling retain distinct origins.
+local path = import "path"
 local strings = import "string"
 local diagnostic = import "titan-compiler.diagnostic"
 local source = import "titan-compiler.source"
@@ -20,6 +21,86 @@ record Environment
   const defines: const {string}
   const include_roots: const {string}
   const key: string
+end
+
+--- One ordered C unit for both declaration queries and the final adapter TU.
+-- roles are logical identities, roots are the files' physical search roots.
+record Unit
+  const source: string
+  const arguments: const {string}
+  const roots: const {string}
+  const roles: const {string}
+end
+
+record InvalidUnit
+  const message: string
+end
+
+local function include_roots(paths: const {string}, role: string, flag: string,
+                             args: {string}, roots: {string}, roles: {string})
+  for i = 1, #paths do
+    args[#args + 1] = flag
+    args[#args + 1] = paths[i]
+    roots[#roots + 1] = paths[i]
+    roles[#roles + 1] = role .. ":" .. i
+  end
+end
+
+local function defines(args: {string}, values: const {string})
+  for i = 1, #values do args[#args + 1] = "-D" .. values[i] end
+end
+
+function Environment:unit(pack: targets.TargetPack, tools: targets.Toolchain): Unit
+  if #self.key ~= 32 then raise InvalidUnit("expected a 32-byte root map key") end
+  const spec = pack.spec
+  const args = {"-nostdinc", "-resource-dir", tools.resource_dir}
+  if pack.sysroot ~= "" then args[#args + 1] = "--sysroot=" .. pack.sysroot end
+  if spec.cpu ~= "generic" then
+    args[#args + 1] = "-Xclang"
+    args[#args + 1] = "-target-cpu"
+    args[#args + 1] = "-Xclang"
+    args[#args + 1] = spec.cpu
+  end
+  for i = 1, #spec.features do
+    args[#args + 1] = "-Xclang"
+    args[#args + 1] = "-target-feature"
+    args[#args + 1] = "-Xclang"
+    args[#args + 1] = spec.features[i]
+  end
+  case spec.profile
+  when validation() then args[#args + 1] = "-O0"
+  when production() then args[#args + 1] = "-O2"
+  end
+  case spec.object_format when elf() then args[#args + 1] = "-fPIC" end
+  defines(args, pack.defines)
+  defines(args, self.defines)
+  const roots: {string}, roles: {string} = {}, {}
+  include_roots(self.include_roots, "include", "-I", args, roots, roles)
+  include_roots(pack.includes, "pack", "-isystem", args, roots, roles)
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #self.headers do
+    const header = self.headers[i]
+    const name = header.spelling
+    if strings.find(name, ">") or strings.find(name, "\n") or strings.find(name, "\r") or
+       strings.find(name, "\0") then raise InvalidUnit("invalid C header spelling") end
+    if header.quoted then
+      const absolute = path.is_absolute(name)
+      const candidate = absolute and name or path.join(path.dirname(header.origin), name)
+      if strings.find(candidate, '"') or strings.find(candidate, "\n") or
+         strings.find(candidate, "\r") or strings.find(candidate, "\0") then
+        raise InvalidUnit("invalid quoted C header path")
+      end
+      roots[#roots + 1] = path.dirname(candidate)
+      roles[#roles + 1] = "source:" .. i
+      -- The directive owner's quote directory precedes the shared -I search.
+      if not absolute then out:write('#if __has_include("' .. candidate .. '")\n') end
+      out:write('#include "' .. candidate .. '"\n')
+      if not absolute then out:write("#else\n#include <" .. name .. ">\n#endif\n") end
+    else out:write("#include <" .. name .. ">\n") end
+  end
+  for i = 1, #roles do roles[i] = self.key .. roles[i] end
+  return Unit(out:drain(), args as const {string}, roots as const {string}, roles as const {string})
 end
 
 union Namespace

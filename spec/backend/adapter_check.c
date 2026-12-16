@@ -15,6 +15,9 @@ void call_jump(int *const *, int *const *);
 void count_a(int *);
 void count_b(int *);
 void get_callback(Transform *);
+void anonymous_pointer(int (*)(int), int *, const int *);
+int fresh_entry(int);
+void raw_fresh(int *dst, const int *value) { *dst = *value + 2; }
 
 static jmp_buf landing;
 static int home;
@@ -67,6 +70,9 @@ void raw_packed(Packed *out, const Packed *value, int *const *address) {
 void raw_notify(int *const *address) { **address += 8; }
 
 int check(void) {
+    int from = -4, to = 0;
+    anonymous_pointer(fresh_entry, &to, &from);
+    if (to != -2 || fresh_entry(19) != 21) return 44;
     Pair input = {22, 6}, output;
     Small n = -11;
     _Bool plus = 1;

@@ -1,5 +1,6 @@
 /* One binary job on stdin. Never send Clang or LLVM diagnostics to stdout
  * except as a counted failure reply with the original request identity. */
+#include "clang.h"
 #include "llvm.h"
 #include "llvm_ops.h"
 #include <stdio.h>
@@ -52,8 +53,47 @@ static const char *text(uint8_t **at, const uint8_t *end) {
     return result;
 }
 
+static int clang_unit(titan_clang_request *unit, uint8_t *at, const uint8_t *end) {
+    if (end - at > 16 * 1024 * 1024) return 0;
+    unit->driver = text(&at, end);
+    unit->filename = text(&at, end);
+    unit->source = text(&at, end);
+    if (!unit->driver || !unit->filename || !unit->source || end - at < 4) return 0;
+    unit->source_length = strlen(unit->source);
+    unit->arg_count = little(at);
+    at += 4;
+    if (unit->arg_count > 65535 || unit->arg_count > (size_t)(end - at) / 4) return 0;
+    const char **args = unit->arg_count ? calloc(unit->arg_count, sizeof(*args)) : NULL;
+    unit->args = args;
+    if (unit->arg_count && !args) return 0;
+    for (size_t i = 0; i < unit->arg_count; ++i)
+        if (!(args[i] = text(&at, end))) return 0;
+    if (end - at < 4) return 0;
+    unit->adapter_count = little(at);
+    at += 4;
+    if (!unit->adapter_count || unit->adapter_count > 65535 ||
+        unit->adapter_count > (size_t)(end - at) / 13) return 0;
+    titan_clang_adapter *adapters = calloc(unit->adapter_count, sizeof(*adapters));
+    if (!adapters) return 0;
+    unit->adapters = adapters;
+    for (size_t i = 0; i < unit->adapter_count; ++i) {
+        titan_clang_adapter *item = &adapters[i];
+        if (at == end || *at > TITAN_CLANG_REVERSE) return 0;
+        item->direction = (titan_clang_direction)*at++;
+        item->declaration = text(&at, end);
+        item->bridge = text(&at, end);
+        if (!item->declaration || !item->bridge || !*item->bridge || end - at < 4) return 0;
+        item->signature_length = little(at);
+        at += 4;
+        if (!item->signature_length || item->signature_length > (size_t)(end - at)) return 0;
+        item->signature = at;
+        at += item->signature_length;
+    }
+    return at == end;
+}
+
 static int run(uint8_t *frame, size_t n) {
-    if (memcmp(frame, "TLE\1", 4)) return 0;
+    if (memcmp(frame, "TLE\2", 4)) return 0;
     uint8_t *at = frame + IDENTITY_SIZE;
     const uint8_t *end = frame + n;
     titan_llvm_target target = {0};
@@ -67,11 +107,25 @@ static int run(uint8_t *frame, size_t n) {
     target.emit_ir = *at++;
     uint32_t length = little(at);
     at += 4;
-    if ((size_t)(end - at) != length) return 0;
+    if (length > (size_t)(end - at) || end - at - length < 4) return 0;
+    const uint8_t *commands = at;
+    at += length;
+    uint32_t unit_bytes = little(at);
+    at += 4;
+    if (unit_bytes != (size_t)(end - at)) return 0;
+    titan_clang_request unit = {.triple = target.triple};
+    int ok = 0;
+    if (unit_bytes) {
+        if (!clang_unit(&unit, at, end)) goto done;
+        target.adapters = &unit;
+    }
     titan_llvm_result result;
-    titan_llvm_emit(&target, at, length, &result);
-    int ok = reply(frame, &result);
+    titan_llvm_emit(&target, commands, length, &result);
+    ok = reply(frame, &result);
     titan_llvm_dispose(&result);
+done:
+    free((void *)unit.args);
+    free((void *)unit.adapters);
     return ok;
 }
 
