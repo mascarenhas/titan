@@ -126,6 +126,29 @@ local function expect_string(text: string, decoded: string)
   end
 end
 
+function test_record_and_map_positions(_: test.Context)
+  const tree = parse("local record R local const end: integer; data: { string : R? } end")
+  const decl = tree.declarations[1]
+  case decl.kind
+  when record_type(name, fields) then
+    test.assert(decl.is_local and name.text == "R" and decl.span:text() == tree.file.bytes)
+    test.assert(fields[1].span:text() == "local const end: integer" and fields[1].is_local and fields[1].is_const)
+    case fields[2].annotation.kind
+    when map(key, item) then test.assert(key.span:text() == "string" and item.span:text() == "R?")
+    else raise "expected Map annotation"
+    end
+  else raise "missing record declaration"
+  end
+  reject("record", "NameRecord", 1, 7)
+  reject("record R x:", "TypeRecordField", 1, 12)
+  reject("record R x: integer", "EndRecord", 1, 20)
+  reject("function f(m: {string:}) end", "TypeType", 1, 23)
+  reject("function f(c: lib.) end", "QualName", 1, 19)
+  reject("x = {[a] 1}", "AssignField", 1, 10)
+  reject("x = {[a] = 1", "RCurlyInitList", 1, 13)
+  reject("x = {x = 1, y = }", "ExpFieldList", 1, 17)
+end
+
 function test_numeric_tags_and_spelling(_: test.Context)
   expect_integer("0", 0)
   expect_integer("0x1e", 30)

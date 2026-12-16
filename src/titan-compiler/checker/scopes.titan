@@ -38,8 +38,11 @@ local record State
   const facts: {Fact}
   const imports: {types.Import}
   const requirements: {types.Requirement}
-  const required: {string: boolean}
+  const required: {string: integer}
+  const nominals: {string: types.Owner}
   const owners: {string: types.Export}
+  const private_owners: {string: types.Export}
+  const source_orders: {string: integer}
   const probe: Probe?
   stopped: boolean
 end
@@ -67,21 +70,27 @@ local function State:fact(span: source.Span, symbol: Symbol, ty: types.Type)
   }
 end
 
-local function projection(module: string, item: types.Export): types.Requirement
+local function projection(module: string, item: types.Export, literal: boolean): types.Requirement
   case item
   when func(symbol) then return types.Requirement.callable(symbol)
   when variable(name, ty, is_const) then return types.Requirement.variable(module, name, ty, is_const)
-  when record_type(owner, fields, literal) then return types.Requirement.record_shape(owner, fields, literal)
+  when record_type(owner, fields) then return types.Requirement.record_shape(owner, fields, literal)
   when alias(name, ty) then return types.Requirement.alias(module, name, ty)
   end
 end
 
-local function State:require_entry(module: string, item: types.Export)
+local function State:require_entry(module: string, item: types.Export, literal: boolean?)
   if module == self.module.name then return end
-  const key = module .. "\0" .. item:name()
-  if self.required[key] then return end
-  self.required[key] = true
-  self.requirements[#self.requirements + 1] = projection(module, item)
+  local name = item:name()
+  case item when func(callable) then name = qualified_name(callable) end
+  const key = module .. "\0" .. name
+  const previous? = self.required[key]
+  if previous and not literal then return end
+  -- A field read requires the shape, but only raw allocation requires the
+  -- provider to retain literal construction authority.
+  const slot = previous or #self.requirements + 1
+  self.required[key] = slot
+  self.requirements[slot] = projection(module, item, literal == true)
 end
 
 -- Parameters and mutable locals share one lexical identity through every
@@ -101,7 +110,10 @@ local function Frame:visible(symbol: Symbol): boolean
   if self.frontier == nil or symbol.order < self.frontier then return true end
   case symbol.kind
   when declaration(_, item) then
-    case item when func() then return true end
+    case item
+    when func() then return true
+    when record_type() then return true
+    end
   end
   return false
 end

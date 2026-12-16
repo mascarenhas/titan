@@ -99,7 +99,7 @@ local function Probe:members(frame: Frame, members: Scope)
   self.lookup = Lookup.dot()
   for i = 1, #members.ordered do
     const symbol = members.ordered[i]
-    if members ~= frame.state.top or frame:visible(symbol) then
+    if members.names[symbol.name] == symbol and (members ~= frame.state.top or frame:visible(symbol)) then
       self:suggest(symbol, frame.state.module.name, 0)
     end
   end

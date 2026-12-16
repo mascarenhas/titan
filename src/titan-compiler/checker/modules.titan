@@ -27,6 +27,7 @@ local function identifier(decl: syntax.Decl): syntax.Identifier
   when variable(_, binding) then return binding.name
   when func(name) then return name
   when import_module(name) then return name
+  when record_type(name) then return name
   end
 end
 
@@ -42,18 +43,21 @@ local function State:reserve()
                    first.span.file.display_path .. ":" .. line .. ":" .. col)
     else
       self.first[name] = decl
+      case decl.kind
+      when record_type() then self.nominals[name] = types.Owner(self.module.name, name, types.OwnerKind.record_type())
+      end
     end
   end
 end
 
 local function State:import_entries(members: Scope, module: string, entries: const {types.Export},
-                                     docs: {string: types.Document})
+                                     docs: {string: types.Document}, owners: {string: types.Export})
   for i = 1, #entries do
     const item = entries[i]
     const name = item:name()
     members:put(Symbol(name, SymbolKind.declaration(module, item), nil, docs[name], #members.ordered + 1))
     case item
-    when record_type(owner) then self.owners[owner.module .. "\0" .. owner.name] = item
+    when record_type(owner) then owners[owner_key(owner)] = item
     end
   end
 end
@@ -82,8 +86,11 @@ local function State:import_module(alias: syntax.Identifier, path: string, span:
   const members = scope(nil)
   const docs: {string: types.Document} = {}
   for i = 1, #view.docs do docs[view.docs[i].key] = view.docs[i].document end
-  self:import_entries(members, name, view.exports, docs)
-  if private then self:import_entries(members, name, private, docs) end
+  self:import_entries(members, name, view.exports, docs, self.owners)
+  if private then
+    if not self.source_orders[name] then self.source_orders[name] = order end
+    self:import_entries(members, name, private, docs, self.private_owners)
+  end
   self.imports[#self.imports + 1] = types.Import(name, required)
   self.top:put(Symbol(alias.text, SymbolKind.namespace(name, members), alias.span, nil, order))
 end
@@ -107,6 +114,8 @@ local function State:signatures()
   for i = 1, #decls do
     const decl = decls[i]
     case decl.kind
+    when record_type(name, fields) then
+      if self.first[name.text] == decl then self:record_signature(decl, i, name, fields) end
     when func(name, params, results) then
       if self.first[name.text] == decl then
         const inputs: {types.Type}, names: {string}, outputs: {types.Type} = {}, {}, {}
@@ -129,7 +138,9 @@ local function State:signatures()
           const kind = SymbolKind.declaration(self.module.name, types.Export.func(callable))
           const symbol = Symbol(name.text, kind, name.span, nil, i)
           self.top:put(symbol)
-          self:fact(name.span, symbol, types.Type.callable(sig))
+          const ty = types.Type.callable(sig)
+          if not decl.is_local then self:public_type(decl.span, ty) end
+          self:fact(name.span, symbol, ty)
         end
       end
     end
@@ -143,7 +154,7 @@ local function State:variable(decl: syntax.Decl, order: integer, is_const: boole
   if binding.annotation then ty = self:resolve(binding.annotation) end
   if init then
     const frame = Frame(self, self.top, {}, false, {}, false, order, is_const)
-    const expr? = frame:expression(init, 1)
+    const expr? = frame:expression(init, 1, ty)
     if expr == nil then return end
     if ty == nil then ty = expr.ty:required() end
     value_expr = self:adjust(expr, ty, "declaration of module variable " .. name.text)
@@ -156,6 +167,7 @@ local function State:variable(decl: syntax.Decl, order: integer, is_const: boole
     value_expr = self:adjust(literal(name.span, syntax.Literal.nil_value()), ty, "module initializer")
   end
   if ty == nil or value_expr == nil then return end
+  if not decl.is_local then self:public_type(decl.span, ty) end
   const item = types.Export.variable(name.text, ty, is_const)
   const symbol = Symbol(name.text, SymbolKind.declaration(self.module.name, item), name.span, nil, order)
   self.top:put(symbol)
@@ -199,13 +211,23 @@ local function State:program(): CheckedModule?
       case symbol.kind
       when declaration(_, item) then
         const entries = decl.is_local and private or exports
-        entries[#entries + 1] = item
+        local view = item
         case item
         when func(callable) then
           case decl.kind
           when func(_, params, _, body) then functions[#functions + 1] = self:body(decl, callable, params, body)
           end
+        when record_type(owner, fields, _, ctor) then
+          case decl.kind
+          when record_type(_, written) then
+            functions[#functions + 1] = constructor_body(ctor, written, decl.span)
+            if not decl.is_local then
+              view = public_record(owner, fields, written, item)
+              if view ~= item then private[#private + 1] = item end
+            end
+          end
         end
+        entries[#entries + 1] = view
       end
     end
   end
@@ -229,7 +251,11 @@ end
 
 local function run(module: syntax.ModuleSyntax, imports: const {Imported}, destination: target.TargetSpec,
                    probe: Probe?, cancel: diagnostic.Cancel): (State, CheckedModule?)
-  const state = State(module, destination, cancel, scope(nil), {}, {}, {}, {}, {}, {}, {}, probe, false)
+  const state: State = {
+    module = module, destination = destination, cancel = cancel, top = scope(nil), first = {},
+    issues = {}, facts = {}, imports = {}, requirements = {}, required = {}, nominals = {}, owners = {},
+    private_owners = {}, source_orders = {}, probe = probe, stopped = false,
+  }
   if state:cancelled() then return state, nil end
   state:reserve()
   if state:cancelled() then return state, nil end

@@ -6,12 +6,12 @@ local record Values
   const types: {types.Type}
 end
 
-local function Frame:values(expressions: const {syntax.Expr}, wanted: integer): Values?
+local function Frame:values(expressions: const {syntax.Expr}, wanted: integer, expected: const? {types.Type}): Values?
   const values: {Expression}, slots: {types.Type} = {}, {}
   local valid = true
   for i = 1, #expressions do
     const demand = i == #expressions and remaining(wanted, i) or 1
-    const item? = self:expression(expressions[i], demand)
+    const item? = self:expression(expressions[i], demand, expected[i])
     if item then
       values[i], slots[i] = item, item.ty
       if demand > 1 then
@@ -45,7 +45,12 @@ end
 
 local function Frame:bind(is_const: boolean, names: const {syntax.Binding},
                           expressions: const {syntax.Expr}): StatementKind?
-  const values? = self:values(expressions, #names)
+  const annotations: {types.Type} = {}
+  for i = 1, #names do
+    const annotation? = names[i].annotation
+    if annotation then annotations[i] = self.state:resolve(annotation) end
+  end
+  const values? = self:values(expressions, #names, annotations)
   if values == nil then return nil end
   const empty = #expressions == 0
   if not empty and not self.state:enough(values, #names, expressions) then return nil end
@@ -53,7 +58,7 @@ local function Frame:bind(is_const: boolean, names: const {syntax.Binding},
   for i = 1, #names do
     const binding = names[i]
     local ty: types.Type?
-    if binding.annotation then ty = self.state:resolve(binding.annotation)
+    if binding.annotation then ty = annotations[i]
     elseif empty then
       self.state:problem(binding.name.span, "MissingAnnotation", "local variable '" .. binding.name.text ..
                          "' without an initializer requires an explicit type")
@@ -74,7 +79,7 @@ local function Frame:assign(targets: const {syntax.Expr}, expressions: const {sy
     const access? = self:access(targets[i], true)
     if access then places[i], expected[i] = access.place, access.ty else valid = false end
   end
-  const values? = self:values(expressions, #targets)
+  const values? = self:values(expressions, #targets, expected)
   if not valid or values == nil or not self.state:enough(values, #targets, expressions) then return nil end
   for i = 1, #targets do self.state:adjust_slot(values, i, expected[i], "assignment") end
   for i = 1, #places do
@@ -85,7 +90,7 @@ end
 
 local function Frame:return_values(span: source.Span, expressions: const {syntax.Expr}): StatementKind?
   const wanted = #self.results
-  const values? = self:values(expressions, wanted)
+  const values? = self:values(expressions, wanted, self.results)
   self.dead = true
   if values == nil then return nil end
   const n = #values.types

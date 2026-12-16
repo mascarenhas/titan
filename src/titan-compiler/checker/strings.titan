@@ -1,0 +1,72 @@
+local function Frame:concat_operand(written: syntax.Expr): Expression?
+  const expr? = self:expression(written, 1)
+  if not expr then return nil end
+  const ty = expr.ty:required()
+  case ty
+  when string() then
+  when integer() then
+  when float() then
+  else
+    self.state:problem(expr.span, "ConcatType", "cannot concatenate with " .. ty:display() .. " value")
+    return nil
+  end
+  return self.state:adjust(expr, ty, "concatenation")
+end
+
+local function fold_text(parts: {Expression}, first: integer, span: source.Span): Expression
+  const out = strings.writer()
+  defer out:close()
+  for i = first, #parts do
+    case parts[i].kind
+    when constant(item) then
+      case item
+      when string(s) then out:write(s)
+      when integer(n) then out:write("" .. n)
+      when float(n) then out:write("" .. n)
+      end
+    end
+  end
+  return Expression(string_type, span, ExpressionKind.constant(types.Constant.string(out:drain())))
+end
+
+-- Only a maximal literal suffix folds. A grouped left-hand chain keeps its
+-- own allocation; the right spine becomes one n-ary operation in linear time.
+local function Frame:concatenate(span: source.Span, left: syntax.Expr, right: syntax.Expr): Expression?
+  const parts: {Expression} = {}
+  local current, rest = left, right
+  while true do
+    const expr? = self:concat_operand(current)
+    if not expr then return nil end
+    parts[#parts + 1] = expr
+    case rest.kind
+    when binary(lhs, op, rhs) then
+      case op when concat() then current, rest = lhs, rhs else break end
+    else break
+    end
+  end
+  const last? = self:concat_operand(rest)
+  if not last then return nil end
+  case last.kind
+  when concat(tail) then
+    for i = 1, #tail do parts[#parts + 1] = tail[i] end
+  else
+    parts[#parts + 1] = last
+    local start = #parts + 1
+    for i = #parts, 1, -1 do
+      case parts[i].kind when constant() then start = i else break end
+    end
+    if start < #parts then
+      if start == 1 then return fold_text(parts, start, span) end
+      const suffix = source.Span(span.file, parts[start].span.first, span.limit)
+      parts[start] = fold_text(parts, start, suffix)
+      for i = #parts, start + 1, -1 do parts[i] = nil end
+    end
+  end
+  for i = 1, #parts do
+    const part = parts[i]
+    if not part.ty:same(string_type) then
+      parts[i] = Expression(string_type, part.span, ExpressionKind.number_text(part))
+    end
+  end
+  return Expression(string_type, span, ExpressionKind.concat(parts as const {Expression}))
+end

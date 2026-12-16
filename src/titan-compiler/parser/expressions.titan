@@ -12,6 +12,12 @@ local function literal_expr(file: source.SourceFile, first: integer, literal: sy
   return syntax.Expr(source.Span(file, first, limit), syntax.ExprKind.literal(literal))
 end
 
+local function constructor(file: source.SourceFile, first: integer, fields: {syntax.Initializer},
+                           limit: integer): syntax.Expr
+  const kind = syntax.ExprKind.constructor(fields as const {syntax.Initializer})
+  return syntax.Expr(source.Span(file, first, limit), kind)
+end
+
 local function group_expr(file: source.SourceFile, first: integer, expr: syntax.Expr,
                           limit: integer): syntax.Expr
   return syntax.Expr(source.Span(file, first, limit), syntax.ExprKind.group(expr))

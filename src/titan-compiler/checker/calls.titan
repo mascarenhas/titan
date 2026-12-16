@@ -2,12 +2,20 @@
 -- loses that authority even though the structural signature is unchanged.
 local function Frame:callee(expr: syntax.Expr): (Callee?, types.Signature?, types.Callable?)
   local access: Access?, computed: Expression?
-  case expr.kind
-  when group(inner) then return self:callee(inner)
-  when name() then access = self:access(expr, false)
-  when member() then access = self:access(expr, false)
-  when index() then access = self:access(expr, false)
-  else computed = self:expression(expr, 1)
+  const record_symbol? = self:record_namespace(expr)
+  if record_symbol then
+    case expr.kind
+    when member(_, name) then access = self:constructor_access(record_symbol, name.span, false)
+    else access = self:constructor_access(record_symbol, expr.span, false)
+    end
+  else
+    case expr.kind
+    when group(inner) then return self:callee(inner)
+    when name() then access = self:access(expr, false)
+    when member() then access = self:access(expr, false)
+    when index() then access = self:access(expr, false)
+    else computed = self:expression(expr, 1)
+    end
   end
   if access then
     const direct? = access.direct
@@ -26,14 +34,16 @@ end
 local function State:label(name: syntax.Identifier, callable: types.Callable, index: integer)
   local definition: source.Span?
   if callable.module == self.module.name then
-    case self.first[callable.name].kind
+    const declaration = callable.owner and callable.owner.name or callable.name
+    case self.first[declaration].kind
     when func(_, params) then definition = params[index].name.span
+    when record_type(_, fields) then definition = fields[index].name.span
     end
   end
   const ty = callable.declared.inputs[index]
   self.facts[#self.facts + 1] = {
     span = name.span, definition = definition, ty = ty, detail = name.text .. ": " .. ty:display(),
-    documentation = nil, owner = callable.module, member = callable.name .. "\0" .. index,
+    documentation = nil, owner = callable.module, member = qualified_name(callable) .. "\0" .. index,
   }
 end
 
@@ -65,10 +75,10 @@ local function Frame:named(callable: types.Callable, args: const {syntax.NamedAr
     const field = args[i]
     const name = field.name.text
     const index? = indices[name]
-    const expr? = self:expression(field.expression, 1)
+    const expr? = self:expression(field.expression, 1, index and inputs[index])
     if index == nil then
       available = available or available_parameters(callable.names)
-      self.state:problem(field.name.span, "UnknownArgument", "function '" .. callable.name ..
+      self.state:problem(field.name.span, "UnknownArgument", "function '" .. qualified_name(callable) ..
                          "' has no parameter named '" .. name .. "'" .. available)
     elseif used[index] then
       self.state:problem(field.name.span, "DuplicateArgument", "named argument '" .. name .. "' is supplied more than once")
@@ -76,8 +86,8 @@ local function Frame:named(callable: types.Callable, args: const {syntax.NamedAr
       used[index] = true
       self.state:label(field.name, callable, index)
       if expr then
-        const context = "named argument '" .. name .. "' of function '" .. callable.name .. "'"
-        const plan? = self.state:adjustment(expr.span, expr.ty, inputs[index], context)
+        const context = "named argument '" .. name .. "' of function '" .. qualified_name(callable) .. "'"
+        const plan? = self.state:adjustment(field.name.span, expr.ty, inputs[index], context)
         if plan then actuals[i], slots[index] = Actual(expr, plan), Slot.take(i, 1) end
       end
     end
@@ -115,7 +125,7 @@ local function Frame:positional(inputs: const {types.Type}, args: const {syntax.
   local supplied = 0
   for i = 1, #args do
     const demand = i == #args and remaining(#inputs, i) or 1
-    const expr? = self:expression(args[i], demand)
+    const expr? = self:expression(args[i], demand, inputs[i])
     if expr then
       local plan: types.Conversion? = types.Conversion.identity()
       if i <= #inputs then
@@ -163,7 +173,7 @@ local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {s
     end
     self:named(direct, named, start, actuals, slots)
   else
-    self:positional(sig.inputs, args, direct and direct.name or callee.span:text(), start, actuals, slots)
+    self:positional(sig.inputs, args, direct and qualified_name(direct) or callee.span:text(), start, actuals, slots)
   end
   if demand > 0 and #sig.results == 0 then
     self.state:problem(start, "NoResults", "a function returning no values cannot be used as a value")

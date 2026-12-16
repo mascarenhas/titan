@@ -18,7 +18,11 @@ local function checked_list<|T|>(file: source.SourceFile, items: {T}, limit: int
   return items as const {T}
 end
 
-local function annotation(name: syntax.Identifier): syntax.TypeSyntax
+local function annotation(name: syntax.Identifier, member: syntax.Identifier?): syntax.TypeSyntax
+  if member then
+    const span = source.Span(name.span.file, name.span.first, member.span.limit)
+    return syntax.TypeSyntax(span, syntax.TypeKind.qualified(name, member))
+  end
   local kind: syntax.TypeKind
   if name.text == "nil" then kind = syntax.TypeKind.nil_type()
   elseif name.text == "boolean" then kind = syntax.TypeKind.boolean()
@@ -30,9 +34,10 @@ local function annotation(name: syntax.Identifier): syntax.TypeSyntax
   return syntax.TypeSyntax(name.span, kind)
 end
 
-local function array_type(file: source.SourceFile, first: integer, element: syntax.TypeSyntax,
-                          limit: integer): syntax.TypeSyntax
-  return syntax.TypeSyntax(source.Span(file, first, limit), syntax.TypeKind.array(element))
+local function collection_type(file: source.SourceFile, first: integer, key: syntax.TypeSyntax,
+                               element: syntax.TypeSyntax?, limit: integer): syntax.TypeSyntax
+  const kind = element and syntax.TypeKind.map(key, element) or syntax.TypeKind.array(key)
+  return syntax.TypeSyntax(source.Span(file, first, limit), kind)
 end
 
 local function optional_type(base: syntax.TypeSyntax, limit: integer?): syntax.TypeSyntax
@@ -49,6 +54,17 @@ local function import_decl(file: source.SourceFile, first: integer, name: syntax
                            start: integer, path: string, finish: integer, limit: integer?): syntax.Decl
   const kind = syntax.DeclKind.import_module(name, path, source.Span(file, start, finish))
   return syntax.Decl(source.Span(file, first, limit or finish), true, kind)
+end
+
+local function record_field(file: source.SourceFile, first: integer, is_local: boolean, is_const: boolean,
+                            name: syntax.Identifier, typ: syntax.TypeSyntax): syntax.Field
+  return syntax.Field(source.Span(file, first, typ.span.limit), is_local, is_const, name, typ)
+end
+
+local function record_decl(file: source.SourceFile, first: integer, is_local: boolean,
+                           name: syntax.Identifier, fields: {syntax.Field}, limit: integer): syntax.Decl
+  const kind = syntax.DeclKind.record_type(name, fields as const {syntax.Field})
+  return syntax.Decl(source.Span(file, first, limit), is_local, kind)
 end
 
 local function top_variable(file: source.SourceFile, first: integer, is_local: boolean,

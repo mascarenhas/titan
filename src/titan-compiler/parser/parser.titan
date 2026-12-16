@@ -40,7 +40,10 @@ do
     peg.define_value("import_decl", import_decl), peg.define_value("named", Suffix.named),
     peg.define_value("argument", syntax.NamedArgument.new),
     peg.define_value("annotation", annotation), peg.define_value("parameter", syntax.Parameter.new),
-    peg.define_value("array_type", array_type), peg.define_value("optional_type", optional_type),
+    peg.define_value("collection_type", collection_type), peg.define_value("optional_type", optional_type),
+    peg.define_value("record_decl", record_decl), peg.define_value("record_field", record_field),
+    peg.define_value("constructor", constructor), peg.define_value("keyed", syntax.Initializer.keyed),
+    peg.define_value("field", syntax.Initializer.named), peg.define_value("positional", syntax.Initializer.positional),
     peg.define_value("block", block), peg.define_value("binding", binding),
     peg.define_value("bind", bind), peg.define_value("candidate", candidate),
     peg.define_value("return_values", return_values), peg.define_value("branch", branch),
@@ -68,9 +71,10 @@ do
     name <- raw_name S
     anyname <- (%file {} {%ANYNAME} {}) -> identifier S
 
-    declstart <- ';' / variablehead / %LOCAL / %FUNCTION
+    declstart <- ';' / variablehead / %LOCAL / %FUNCTION / %RECORD
     decl <- ';' S / &(%LOCAL S %NAME S %ASSIGN S %IMPORT) importdecl
           / &variablehead variable^AssignVar / &(%LOCAL S %FUNCTION / %FUNCTION) func^NameFunc
+          / &(%LOCAL S %RECORD / %RECORD) recorddecl^NameRecord
     importdecl <- (%file {} %LOCAL S name %ASSIGN S %IMPORT S
                    ('(' S {} %STRING^StringLParImport {} S ')'^RParImport {}
                    / {} %STRING^StringImport {} %absent)) -> import_decl S
@@ -81,14 +85,19 @@ do
     variable <- (%file {} localopt constopt anyname
                 (':' S type^TypeDecl (%ASSIGN S exp^ExpVarDec / %absent)
                 / %absent %ASSIGN S exp^ExpVarDec)) -> top_variable
+    recorddecl <- (%file {} localopt %RECORD S anyname^NameRecord
+                   ((fresh (&fieldhead recordfield^FieldRecord)*) ~> append) %END^EndRecord {}) -> record_decl S
+    fieldhead <- %ANYNAME S ':' / %LOCAL S %ANYNAME S ':' / %CONST S %ANYNAME S ':'
+               / %LOCAL S %CONST S %ANYNAME S ':'
+    recordfield <- (%file {} localopt constopt anyname ':' S type^TypeRecordField) -> record_field (';' S)?
     func <- (%file {} localopt %FUNCTION S anyname^NameFunc '('^LParPList S
              parameters^DeclParList ')'^RParPList S (':' S results^TypeFunc / empty)
              block^Statement %END^EndFunc {}) -> top_function S
     parameters <- (%file ((fresh (&%NAME parameter^DeclParList (',' S parameter^DeclParList)*)?) ~> append) {}) -> checked
     parameter <- (name ':'^ParamSemicolon S type^TypeDecl) -> parameter
     type <- (base_type ('?' {} S / %absent)) -> optional_type
-    base_type <- anyname -> annotation
-               / (%file {} '{' S type^TypeType '}'^RCurlyType {}) -> array_type S
+    base_type <- (anyname (%DOT S anyname^QualName / %absent)) -> annotation
+               / (%file {} '{' S type^TypeType (':' S type^TypeType / %absent) '}'^RCurlyType {}) -> collection_type S
     results <- '(' S ((fresh (type (',' S type^TypelistType)*)?) ~> append) -> freeze ')'^RParenTypelist S
              / ((fresh type) ~> append) -> freeze
 
@@ -111,7 +120,7 @@ do
 
     exprs <- &start (%file ((fresh exp^ExpExpList (',' S exp^ExpExpList)*) ~> append) {}) -> checked
     start <- base_start / %NOT / [#~-]
-    base_start <- %NAME / %NIL / %FALSE / %TRUE / '(' / [0-9] / '.' [0-9] / ['"[]
+    base_start <- %NAME / %NIL / %FALSE / %TRUE / '(' / '{' / [0-9] / '.' [0-9] / ['"[]
     string_start <- ['"] / '[' [=[]
     exp <- &start (((operand -> begin_expression) {: binary operand^OpExp :}*) ~> step) -> finish_expression
     binary <- (%file {} %binary {}) -> operator S
@@ -120,6 +129,11 @@ do
     prefix <- &base_start (base^ExpSimpleExp (&suffixstart suffix^ExpSuffix)*) ~> apply_suffix
     base <- name -> name_expr / (%file {} scalar {}) -> literal_expr S / string_expr
           / (%file {} '(' S exp^ExpSimpleExp ')'^RParSimpleExp {}) -> group_expr S
+          / (%file {} '{' S fields '}'^RCurlyInitList {}) -> constructor S
+    fields <- (fresh (!'}' &. field^ExpFieldList (separator !'}' field^ExpFieldList)* separator?)?) ~> append
+    field <- &(%ANYNAME S %ASSIGN) (anyname %ASSIGN S exp^ExpFieldList) -> field
+           / (%LBRACKET S exp^ExpExpSuf ']'^RBracketExpSuf S %ASSIGN^AssignField S exp^ExpFieldList) -> keyed
+           / &start exp -> positional
     scalar <- %NUMBER / %NIL %nil_literal / %TRUE %true_literal / %FALSE %false_literal
     string_expr <- (%file {} (%STRING -> text) {}) -> literal_expr S
     suffixstart <- %DOT / '(' / '{' / %LBRACKET / string_start

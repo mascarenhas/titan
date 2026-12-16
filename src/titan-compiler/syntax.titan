@@ -19,8 +19,18 @@ union TypeKind
   string()
   value()
   named(Identifier)
+  qualified(module: Identifier, name: Identifier)
   array(element: TypeSyntax)
+  map(key: TypeSyntax, element: TypeSyntax)
   option(TypeSyntax)
+end
+
+record Field
+  const span: source.Span
+  const is_local: boolean
+  const is_const: boolean
+  const name: Identifier
+  const annotation: TypeSyntax
 end
 
 record Parameter
@@ -83,9 +93,16 @@ record NamedArgument
   const expression: Expr
 end
 
+union Initializer
+  named(name: Identifier, item: Expr)
+  keyed(key: Expr, item: Expr)
+  positional(item: Expr)
+end
+
 union ExprKind
   name(Identifier)
   literal(Literal)
+  constructor(fields: const {Initializer})
   unary(op: UnaryOp, operand: Expr, operator_span: source.Span)
   binary(left: Expr, op: BinaryOp, right: Expr, operator_span: source.Span)
   group(Expr)
@@ -126,6 +143,7 @@ end
 
 union DeclKind
   import_module(name: Identifier, path: string, literal: source.Span)
+  record_type(name: Identifier, fields: const {Field})
   func(name: Identifier, parameters: const {Parameter}, results: const {TypeSyntax}, body: Block)
   variable(is_const: boolean, binding: Binding, initializer: Expr?)
 end

@@ -19,12 +19,43 @@ local function State:resolve(annotation: syntax.TypeSyntax): types.Type?
   when array(element) then
     const item? = self:resolve(element)
     if item then return types.Type.array(types.Qualifier.mutable(), item:required()) end
+  when map(key, element) then
+    const key_type? = self:resolve(key)
+    const item? = self:resolve(element)
+    if key_type and item and self:map_key(key_type, key.span) then return types.Type.map(key_type, item:required()) end
   when named(name) then
+    const owner? = self.nominals[name.text]
     if self.probe and self.probe:matches(name.span) then
       self.probe:annotation()
+    elseif owner then
+      const ty = types.Type.nominal(owner, {})
+      self:nominal_fact(name.span, owner, ty)
+      return ty
     else
       self:problem(name.span, "UnknownType", "invalid type '" .. self.module.name .. "." .. name.text .. "' in type declaration")
     end
+  when qualified(module, name) then
+    const alias? = self.top.names[module.text]
+    if alias then
+      case alias.kind
+      when namespace(provider, members) then
+        const symbol? = members.names[name.text]
+        if symbol then
+          case symbol.kind
+          when declaration(_, item) then
+            case item
+            when record_type(owner) then
+              const ty = types.Type.nominal(owner, {})
+              self:require_entry(provider, item)
+              self:nominal_fact(name.span, owner, ty)
+              return ty
+            when alias(_, ty) then self:require_entry(provider, item); return ty
+            end
+          end
+        end
+      end
+    end
+    self:problem(name.span, "UnknownType", "invalid type '" .. module.text .. "." .. name.text .. "' in type declaration")
   end
   return nil
 end

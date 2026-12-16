@@ -71,15 +71,25 @@ record Expression
   const kind: ExpressionKind
 end
 
+record MapEntry
+  const key: Expression
+  const item: Expression
+end
+
 union ExpressionKind
   constant(types.Constant)
   read(PlacePlan)
   add(left: Expression, right: Expression)
   sub(left: Expression, right: Expression)
   less(left: Expression, right: Expression)
+  number_text(input: Expression)
+  concat(parts: const {Expression})
+  string_length(input: Expression)
   convert(source: Expression, plan: types.Conversion)
   call(CallPlan)
   construct(owner: types.Owner, fields: const {Expression})
+  record_literal(owner: types.Owner, actuals: const {Actual}, slots: const {Slot})
+  map(entries: const {MapEntry})
 end
 
 union Callee

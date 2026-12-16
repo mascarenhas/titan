@@ -1,0 +1,166 @@
+-- Nominal identity precedes the shape: mutually recursive records can refer
+-- to one another without building a recursive graph of field descriptors.
+local function owner_key(owner: types.Owner): string
+  return owner.module .. "\0" .. owner.name
+end
+
+local function qualified_name(symbol: types.Callable): string
+  return symbol.owner and symbol.owner.name .. "." .. symbol.name or symbol.name
+end
+
+local function State:public_type(span: source.Span, ty: types.Type)
+  case ty
+  when nominal(owner) then
+    if owner.module == self.module.name and self.first[owner.name].is_local then
+      self:problem(span, "PrivateType", "cannot export local record type '" .. ty:display() ..
+                   "' from Titan module '" .. self.module.name .. "'")
+    end
+  when array(_, element) then self:public_type(span, element)
+  when option(base) then self:public_type(span, base)
+  when map(key, item) then self:public_type(span, key); self:public_type(span, item)
+  when callable(sig) then
+    for i = 1, #sig.inputs do self:public_type(span, sig.inputs[i]) end
+    for i = 1, #sig.results do self:public_type(span, sig.results[i]) end
+  end
+end
+
+local function State:nominal_fact(span: source.Span, owner: types.Owner, ty: types.Type)
+  self.facts[#self.facts + 1] = {
+    span = span, definition = nil, ty = ty, detail = ty:display(),
+    documentation = nil, owner = owner.module, member = owner.name,
+  }
+end
+
+local function State:field_fact(span: source.Span, owner: types.Owner, field: types.Field)
+  local definition: source.Span?
+  if owner.module == self.module.name then
+    case self.first[owner.name].kind
+    when record_type(_, fields) then definition = fields[field.logical_index + 1].name.span
+    end
+  end
+  self.facts[#self.facts + 1] = {
+    span = span, definition = definition, ty = field.ty, detail = field.name .. ": " .. field.ty:display(),
+    documentation = nil, owner = owner.module, member = owner.name .. "." .. field.name,
+  }
+end
+
+local function State:record_signature(decl: syntax.Decl, order: integer, name: syntax.Identifier,
+                                      fields: const {syntax.Field})
+  const owner = self.nominals[name.text]
+  const result = types.Type.nominal(owner, {})
+  const names: {string}, inputs: {types.Type}, members: {types.Field} = {}, {}, {}
+  const seen: {string: boolean} = {}
+  const before = #self.issues
+  for i = 1, #fields do
+    const field = fields[i]
+    const key = field.name.text
+    if seen[key] then
+      self:problem(field.span, "DuplicateField", "redeclaration of field '" .. key .. "' in record '" .. name.text .. "'")
+    end
+    seen[key] = true
+    const ty? = self:resolve(field.annotation)
+    if ty then
+      if not decl.is_local and not field.is_local then self:public_type(field.span, ty) end
+      names[i], inputs[i] = key, ty
+      -- Logical indices, like reflection, count private fields from zero.
+      members[i] = types.Field(key, ty, field.is_const, i - 1)
+      self:field_fact(field.name.span, owner, members[i])
+    end
+  end
+  if #self.issues ~= before or #members ~= #fields then return end
+  const sig = types.Signature(inputs as const {types.Type}, nil, {result}, nil)
+  const ctor = types.Callable(owner.module, owner, "new", names as const {string}, nil, sig, sig)
+  const item = types.Export.record_type(owner, members as const {types.Field}, true, ctor)
+  self.owners[owner_key(owner)] = item
+  const symbol = Symbol(name.text, SymbolKind.declaration(owner.module, item), name.span, nil, order)
+  self.top:put(symbol)
+  self:fact(name.span, symbol, result)
+end
+
+-- A public view must not leak private fields or their constructor parameters.
+-- The direct .titan collaboration view retains the original complete shape.
+local function public_record(owner: types.Owner, fields: const {types.Field}, written: const {syntax.Field},
+                             full: types.Export): types.Export
+  local public: {types.Field}?
+  for i = 1, #written do
+    if written[i].is_local then
+      if public == nil then
+        public = {}
+        for j = 1, i - 1 do public[j] = fields[j] end
+      end
+    elseif public then public[#public + 1] = fields[i] end
+  end
+  if public then
+    const visible = public
+    return types.Export.record_type(owner, visible as const {types.Field}, false, nil)
+  end
+  return full
+end
+
+local function constructor_body(ctor: types.Callable, fields: const {syntax.Field}, span: source.Span): Function
+  const parameters: {Binding}, values: {Expression} = {}, {}
+  for i = 1, #fields do
+    const name = fields[i].name
+    const ty = ctor.declared.inputs[i]
+    const parameter = Binding(name.text, ty, false, StorageClass.local_value(), name.span)
+    parameters[i] = parameter
+    values[i] = Expression(ty, name.span, ExpressionKind.read(PlacePlan.binding(parameter)))
+  end
+  const kind = ExpressionKind.construct(ctor.owner, values as const {Expression})
+  const result = Expression(ctor.declared.results[1], span, kind)
+  const body = Block({Statement(span, StatementKind.return_values({result}))}, span)
+  return Function(ctor, parameters as const {Binding}, body, span)
+end
+
+-- Source authority belongs to the direct edge, not to whichever projection
+-- happened to be imported last. Initializers cannot use a later edge.
+local function Frame:record_view(owner: types.Owner): types.Export?
+  const key = owner_key(owner)
+  const order? = self.state.source_orders[owner.module]
+  if order and (not self.frontier or order < self.frontier) then
+    const private? = self.state.private_owners[key]
+    if private then return private end
+  end
+  return self.state.owners[key]
+end
+
+local function Frame:record_namespace(expr: syntax.Expr): Symbol?
+  local symbol: Symbol?
+  case expr.kind
+  when name(name) then symbol = self:lookup(name.text)
+  when member(receiver, name) then
+    const members? = self:namespace(receiver)
+    if members then symbol = members.names[name.text] end
+  end
+  if symbol then
+    case symbol.kind
+    when declaration(_, item) then case item when record_type() then return symbol end
+    end
+  end
+  return nil
+end
+
+local function Frame:constructor_access(symbol: Symbol, span: source.Span, write: boolean): Access?
+  case symbol.kind
+  when declaration(module, item) then
+    case item
+    when record_type(owner, _, _, constructor) then
+      local ctor? = constructor
+      if not ctor then
+        const view? = self:record_view(owner)
+        if view then case view when record_type(_, _, _, visible) then ctor = visible end end
+      end
+      if not ctor then
+        self.state:problem(span, "PrivateConstructor", "member 'new' not found inside record '" ..
+                           module .. "." .. owner.name .. "'")
+        return nil
+      end
+      if write then self.state:problem(span, "FunctionAssignment", "trying to assign to a function") end
+      self.state:require_entry(module, types.Export.func(ctor))
+      const ty = types.Type.callable(ctor.declared)
+      self.state:fact(span, symbol, ty)
+      return Access(PlacePlan.global(module, qualified_name(ctor)), ty, ctor)
+    end
+  end
+  raise "expected a record namespace"
+end

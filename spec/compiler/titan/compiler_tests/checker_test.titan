@@ -408,6 +408,199 @@ function run(): integer return a.public_fn(1) + b.public_fn(2) end]], 1))
   expect_error(consumer("local lib = import 'utils'", checker.Imported.public(bad_view)), "ImportMismatch")
 end
 
+local const cell = "record Cell text: string; count: integer end "
+
+function test_record_constructor_and_fields(_: test.Context)
+  const module = program(cell .. [[
+function make(s: string, n: integer): Cell return Cell { count=n, text=s } end
+function extend(c: Cell, suffix: string): integer
+  c.text = c.text .. suffix
+  c.count = c.count + 1
+  return #c.text
+end]])
+  const ctor = module.functions[1]
+  const make = module.functions[2]
+  case module:declared_interface().exports[1]
+  when record_type(owner, fields, literal_allowed, constructor) then
+    test.assert(owner.name == "Cell" and owner.module == "app" and literal_allowed and constructor == ctor.symbol)
+    test.assert(fields[1].logical_index == 0 and fields[2].logical_index == 1)
+    test.assert(ctor.symbol.name == "new" and ctor.symbol.owner == owner and ctor.symbol.names[1] == "text")
+    case returned(ctor.body).kind
+    when construct(record_owner, values) then
+      test.assert(record_owner == owner and read_binding(values[1]) == ctor.parameters[1])
+      test.assert(read_binding(values[2]) == ctor.parameters[2] and values[2].ty:same(types.Type.integer()))
+    else raise "synthesized new lost direct construction"
+    end
+    const plan = call(returned(make.body))
+    case plan.callee when direct(symbol) then test.assert(symbol == ctor.symbol)
+    else raise "constructor call lost direct target" end
+    test.assert(read_binding(plan.actuals[1].expr) == make.parameters[2] and read_binding(plan.actuals[2].expr) == make.parameters[1])
+    assert_slot(plan.slots[1], 2, 1)
+    assert_slot(plan.slots[2], 1, 1)
+    const extend = module.functions[3]
+    case extend.body.statements[1].kind
+    when assign(places, values) then
+      case places[1] when field(receiver, target_field) then
+        test.assert(read_binding(receiver) == extend.parameters[1] and target_field == fields[1])
+      else raise "expected traced field place" end
+      case values[1].kind when concat(parts) then
+        test.assert(#parts == 2 and parts[1].span:text() == "c.text" and read_binding(parts[2]) == extend.parameters[2])
+      else raise "missing concatenation" end
+    else raise "missing assignment"
+    end
+    case returned(extend.body).kind
+    when string_length(input) then test.assert(input.span:text() == "c.text" and input.ty:same(types.Type.string()))
+    else raise "missing byte length"
+    end
+  else raise "missing nominal export"
+  end
+  const other = program("local first = Cell.new('ok', 0) " .. cell ..
+                        "function get(): Cell return M.Cell('set', 1) end")
+  test.assert(#other.initializer.statements == 1 and call(returned(other.functions[2].body)).results.fixed[1]:display() == "app.Cell")
+end
+
+function test_string_chain_adjustments(_: test.Context)
+  const fn = program([[function combine(text: string?, n: integer, x: float): string
+    return text .. n .. x .. ":" .. 3.0 .. 4
+  end]]).functions[1]
+  case returned(fn.body).kind
+  when concat(parts) then
+    test.assert(#parts == 4)
+    case parts[1].kind when convert(input, plan) then
+      case plan when present() then test.assert(read_binding(input) == fn.parameters[1])
+      else raise "optional text must be unwrapped" end
+    else raise "missing text check" end
+    for i = 2, 3 do
+      case parts[i].kind when number_text(input) then
+        test.assert(read_binding(input) == fn.parameters[i] and parts[i].ty:same(types.Type.string()))
+      else raise "missing ordered numeric formatting" end
+    end
+    case parts[4].kind when constant(item) then
+      case item when string(s) then test.assert(s == ":3.04") else raise "wrong literal type" end
+    else raise "constant suffix was not folded" end
+  else raise "missing flattened chain"
+  end
+  const wide = program("function f(s: string): string return s" .. strings.rep(" .. s", 256) .. " end")
+  case returned(wide.functions[1].body).kind when concat(parts) then test.assert(#parts == 257)
+  else raise "wide chain lost" end
+  reject("function f(v: value): string return 'v' .. v end", "ConcatType")
+end
+
+function test_record_literal_order(_: test.Context)
+  const module = program(cell .. [[
+function bump(n: integer): integer return n + 1 end
+function run(): Cell return {count=bump(1), text="x", count=bump(2)} end]])
+  case returned(module.functions[3].body).kind
+  when record_literal(owner, actuals, slots) then
+    test.assert(owner.name == "Cell" and #actuals == 3 and #slots == 2)
+    test.assert(actuals[1].expr.span:text() == "bump(1)" and actuals[3].expr.span:text() == "bump(2)")
+    assert_slot(slots[1], 2, 1)
+    assert_slot(slots[2], 3, 1)
+  else raise "expected literal evaluation plan"
+  end
+  const trees = program([[record Node label: string next: Node? end
+function wrap(): Node return {label="outer", next={label="inner"}} end]])
+  case returned(trees.functions[2].body).kind
+  when record_literal(_, actuals) then
+    case actuals[2].expr.kind
+    when record_literal(_, _, slots) then case slots[2] when omitted() then else raise "expected nil next" end
+    else raise "missing nested record"
+    end
+  else raise "expected outer record"
+  end
+  reject(cell .. "function f(): Cell return { count=2 } end", "MissingField")
+  reject(cell .. "function f(): Cell return { count=2, x='hi' } end", "UnknownField")
+  reject(cell .. "function f(): Cell return Cell {text='a',count=1,text='b'} end", "DuplicateArgument")
+  reject("record R const x: integer end function f(r: R) r.x=1 end", "ConstField")
+  reject("record R x: integer x: integer end", "DuplicateField")
+  reject("local record R end function f(): R return R() end", "PrivateType")
+  reject("function f(): string return 's' .. false end", "ConcatType")
+end
+
+function test_record_provider_authority(_: test.Context)
+  const tree = ok(checker.assemble("utils", {parse(file("utils", cell .. [[
+record Box local key: integer text: string end
+function make(): Box return Box(4, "ok") end]], 4))}))
+  const lib = checked(inspect(tree, {}))
+  const public = checker.Imported.public(lib:declared_interface())
+  const source_view = lib:source_view()
+  case lib:declared_interface().exports[2]
+  when record_type(_, fields, allowed, ctor) then
+    test.assert(not allowed and ctor == nil and #fields == 1 and fields[1].logical_index == 1)
+  else raise "missing public projection"
+  end
+  const head = "local u = import 'utils' "
+  const via_source = "local u = import 'utils.titan' "
+  const secret = "function f(): integer return u.make().key end"
+  expect_error(consumer(head .. secret, source_view), "MissingField")
+  const source_edge = "local private = import 'utils.titan' "
+  const early = assemble(file("app", head .. "x = u.make().key " .. source_edge, 1))
+  expect_error(inspect(early, {public, source_view}), "MissingField")
+  const late = assemble(file("app", source_edge .. head .. secret, 2))
+  test.assert(returned(checked(inspect(late, {source_view, public})).functions[1].body).ty:same(types.Type.integer()))
+  test.assert(returned(checked(consumer(via_source .. secret, source_view)).functions[1].body).ty:same(types.Type.integer()))
+  expect_error(consumer(head .. "function f(): u.Box return u.Box(1,'x') end", public), "PrivateConstructor")
+  expect_error(consumer(head .. "function f(): u.Box return {text='x'} end", public), "LiteralAuthority")
+  const client = checked(consumer(head .. [[function f(c: u.Cell): string
+  local t = u.Cell.new(c.text, 1)
+  return t.text
+end]], public))
+  test.assert(#client.requirements == 2)
+  case client.requirements[1] when record_shape(owner, _, allocated) then test.assert(owner.name == "Cell" and not allocated)
+  else raise "missing public record shape" end
+  case client.requirements[2] when callable(ctor) then test.assert(ctor.owner.name == "Cell" and ctor.name == "new")
+  else raise "missing constructor signature" end
+  const literal = checked(consumer(head .. "function f(): u.Cell return {count=3,text='ok'} end", public))
+  case literal.requirements[1] when record_shape(_, _, allocated) then test.assert(allocated and #literal.requirements == 1)
+  else raise "raw allocation must require literal authority" end
+end
+
+function test_map_literals_and_reads(_: test.Context)
+  const module = program([[function key(): string return "x" end
+function run(k: string): integer
+  local m: {string: integer?} = { [key()] = 1, [k] = 2 }
+  m[k] = 4
+  m["unused"] = nil
+  return m[k]
+end]])
+  const body = module.functions[2].body
+  case body.statements[1].kind
+  when bind(names, values) then
+    test.assert(names[1].ty:same(types.Type.map(types.Type.string(), types.Type.integer())))
+    case values[1].kind
+    when map(entries) then
+      test.assert(#entries == 2 and entries[1].key.span:text() == "key()" and entries[2].item.span:text() == "2")
+      assert_demand(call(entries[1].key), 1)
+    else raise "missing ordered map construction"
+    end
+  else raise "missing map binding"
+  end
+  case body.statements[3].kind
+  when assign(places, values) then
+    case places[1] when index(_, key) then test.assert(key.span:text() == "\"unused\"")
+    else raise "expected Map index" end
+    test.assert(values[1].ty:same(types.Type.integer():optional()) and values[1].span:text() == "nil")
+  else raise "missing deletion"
+  end
+  case returned(body).kind
+  when convert(input, plan) then
+    case plan when present() then test.assert(input.ty:same(types.Type.integer():optional()))
+    else raise "missing nonnil read check" end
+  else raise "a Map hit bypassed the optional read"
+  end
+  const inferred = program([[function f(): {string: integer}
+    local x = { ["k"] = 4 }
+    return x
+  end]])
+  test.assert(returned(inferred.functions[1].body).ty:display() == "{string: integer}")
+  reject("function f() local m: {nil: string} = {} end", "InvalidMapKey")
+  reject("function f() local m: {integer?: string} = {} end", "InvalidMapKey")
+  reject("function f() local m: {string: integer} = {name=1} end", "NamedMapField")
+  reject("function f() local m: {string: integer} = {[1]=1} end", "TypeMismatch")
+  reject("function f() local m: {string: integer} = {['k']=nil} end", "TypeMismatch")
+  reject("function f() local m: {string: integer} = {['k']=1, 2} end", "MixedConstructor")
+end
+
 function test_member_and_index_places(_: test.Context)
   const owner = types.Owner("data", "Point", types.OwnerKind.record_type())
   const field = types.Field("end", types.Type.integer(), false, 1)
