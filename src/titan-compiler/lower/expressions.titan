@@ -92,7 +92,9 @@ local function Builder:call(plan: checker.CallPlan, span: source.Span): const {t
   const op = self:call_operation(plan, span)
   const results: {tir.Def} = {}
   const fixed = plan.results.fixed
-  for i = 1, #fixed do results[i] = tir.Def(fixed[i], nil, span) end
+  local count = #fixed
+  case op when indirect(_, sig, _, request) then count = tir.visible_results(sig, request) end
+  for i = 1, count do results[i] = tir.Def(fixed[i], nil, span) end
   const outputs = results as const {tir.Def}
   self:emit(op, outputs, span)
   return outputs

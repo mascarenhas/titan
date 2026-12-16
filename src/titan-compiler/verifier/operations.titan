@@ -242,7 +242,11 @@ local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: sou
     expect(callee, types.Type.callable(sig))
     -- Lua 5.5.1: LUA_MULTRET in lua.h, MAXRESULTS in lstate.h.
     if request < -1 or request > 250 then raise problem(span, "ResultDemand", "Lua result request is out of range") end
-    arguments(args, sig.inputs, span); arguments(outputs, sig.results, span)
+    arguments(args, sig.inputs, span)
+    if #outputs ~= tir.visible_results(sig, request) then
+      raise problem(span, "ResultDemand", "indirect call projects results outside its visible demand")
+    end
+    for i = 1, #outputs do expect(outputs[i], sig.results[i]) end
   when number_text(input) then
     if not input.ty:same(integer_type) and not input.ty:same(float_type) then
       raise problem(span, "NumberText", "numeric string conversion requires integer or float")

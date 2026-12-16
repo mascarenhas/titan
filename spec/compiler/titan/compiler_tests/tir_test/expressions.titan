@@ -27,6 +27,27 @@ local function direct(block: tir.Block, name: string): (tir.Block, const {tir.De
   end
 end
 
+function test_indirect_call_projects_only_requested_results(_: test.Context)
+  const module = compile([[function f(callback: function():(integer,string)): (integer,string)
+    callback()
+    local first = callback()
+    return callback()
+  end]])
+  local start = module.functions[1].entry
+  for wanted = 0, 2 do
+    const op, after = invoke(start)
+    case op
+    when indirect(_, sig, _, request) then
+      test.assert(#sig.results == 2 and request == wanted)
+      const params = after:body().parameters
+      test.assert(#params == wanted)
+      for i = 1, wanted do test.assert(params[i].ty:same(sig.results[i])) end
+    else raise "callback must keep its indirect signature" end
+    start = after
+  end
+  test.assert(#returned(start) == 2)
+end
+
 function test_named_actuals_and_omission(_: test.Context)
   const module = compile([[
 function combine(a: integer, b: integer, c: integer?): integer return a - b end

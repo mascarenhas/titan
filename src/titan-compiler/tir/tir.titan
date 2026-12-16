@@ -207,6 +207,13 @@ union Barrier
   forward()
 end
 
+--- A slow Lua callback may return fewer than the declaration's fixed
+-- results. Only requested positions are projected into typed SSA values.
+function visible_results(sig: types.Signature, request: integer): integer
+  if request >= 0 and request < #sig.results then return request end
+  return #sig.results
+end
+
 union Op
   constant(types.Constant)
   add_wrap(left: Def, right: Def)
