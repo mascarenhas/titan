@@ -170,7 +170,7 @@ do
     type <- (base_type ('?' {} S / %absent)) -> optional_type
     named_type <- (anyname (%DOT S anyname^QualName / %absent) (typeargs / %absent)) -> named_type
     base_type <- &(%ANYNAME S %DOT) named_type
-               / (%file {} %FOREIGN S ctype^TypeDecl %absent) -> c_type
+               / (%file {} %FOREIGN S ctype^TypeDecl) -> c_type
                / (%file {} %OWNED S ctype^OwnedPayload) -> owned_type
                / (%file {} %FUNCTION S inputs result_opt) -> function_type
                / (%file {} %CONST (S '?' %yes / %no) {} S '{' S type^TypeConstArray (!':' / %{ConstMap})
@@ -193,7 +193,7 @@ do
                        / %no cbase (%LBRACKET S ']'^RBracketCArray {} S / %absent))) -> c_array
     cbase <- (%file {} %FUNCTION S '(' S cinputs ')'^RParenTypelist S
                ':'^ForeignReturnColon S ctype^TypeFunc) -> c_function
-           / (%file {} '(' S ctype^LParenType ')'^RParenTypelist {}) -> c_type S
+           / (%file {} '(' S ctype^LParenType ')'^RParenTypelist {}) -> grouped_type S
            / (%file {} ({%CUNSIGNED} S ({%CLONG} (S {%CLONG} / %absent)
                       / {%CCHAR / %CSHORT / %CINT} %absent)
               / {%CSIGNED} S {%CCHAR}^TypeDecl %absent
@@ -244,7 +244,7 @@ do
     rawexp <- &start (((rawoperand^ExpSimpleExp -> begin_expression)
               {: rawbinary rawoperand^OpExp :}*) ~> step) -> finish_expression
     rawbinary <- &%OR %{ForeignOr} / &%AND %{ForeignAnd} / &('..' !'.') %{ForeignConcat} / binary
-    rawoperand <- &start (((fresh (&%NOT %{ForeignNot} / unary)*) ~> append)
+    rawoperand <- &start (((fresh (&%NOT %{ForeignNot} / unary_token)*) ~> append)
                   rawprefix^ExpSimpleExp (rawcast / %absent)) -> operand
     rawcast <- &%IS %{ForeignIs} / ({} %AS S %no rawtype^CastMissingType (&'(' %{ForeignCountedCast})?
                %absent %absent) -> cast
@@ -320,7 +320,10 @@ do
     string_start <- ['"] / '[' [=[]
     exp <- &start (((operand -> begin_expression) {: binary operand^OpExp :}*) ~> step) -> finish_expression
     binary <- (%file {} %binary {}) -> operator S
-    unary <- !('#' S '...' S !%LBRACKET) (%file {} %unary {}) -> operator S
+    -- Only ordinary code treats #... as a base. Raw code consumes # and
+    -- diagnoses the forbidden dots at their own location.
+    unary <- !('#' S '...' S !%LBRACKET) unary_token
+    unary_token <- (%file {} %unary {}) -> operator S
     operand <- &start (((fresh unary*) ~> append) prefix^ExpSimpleExp (cast / %absent)) -> operand
     cast <- ({} (%AS S %no type^CastMissingType / %IS S %yes type^IsMissingType)
              ('(' S exp^ExpSimpleExp ')'^RParSimpleExp {} S / %absent %absent)) -> cast

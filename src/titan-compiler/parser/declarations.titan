@@ -105,8 +105,8 @@ local function c_function(file: source.SourceFile, first: integer, inputs: const
   return syntax.TypeSyntax(source.Span(file, first, result.span.limit), kind)
 end
 
-local function c_type(file: source.SourceFile, first: integer, inner: syntax.TypeSyntax, limit: integer?): syntax.TypeSyntax
-  return syntax.TypeSyntax(source.Span(file, first, limit or inner.span.limit), inner.kind)
+local function c_type(file: source.SourceFile, first: integer, inner: syntax.TypeSyntax): syntax.TypeSyntax
+  return syntax.TypeSyntax(source.Span(file, first, inner.span.limit), inner.kind)
 end
 
 local function record_field(file: source.SourceFile, first: integer, is_local: boolean, is_const: boolean,

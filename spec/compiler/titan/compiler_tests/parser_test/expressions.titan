@@ -1,0 +1,382 @@
+-- Unlike comparing source text, a prefix projection disambiguates the
+-- selected operator, associativity, call kind, adjustments and delimiters.
+local function unary(op: syntax.UnaryOp): string
+  case op
+  when negate() then return "-"
+  when logical_not() then return "not"
+  when bit_not() then return "~"
+  when length() then return "#"
+  end
+end
+
+local function binary(op: syntax.BinaryOp): string
+  case op
+  when logical_or() then return "or"
+  when logical_and() then return "and"
+  when eq() then return "=="
+  when ne() then return "~="
+  when lt() then return "<"
+  when le() then return "<="
+  when gt() then return ">"
+  when ge() then return ">="
+  when bit_or() then return "|"
+  when bit_xor() then return "~"
+  when bit_and() then return "&"
+  when shl() then return "<<"
+  when shr() then return ">>"
+  when concat() then return ".."
+  when add() then return "+"
+  when sub() then return "-"
+  when mul() then return "*"
+  when div() then return "/"
+  when idiv() then return "//"
+  when mod() then return "%"
+  when pow() then return "^"
+  end
+end
+
+local function literal_shape(lit: syntax.Literal): string
+  case lit
+  when nil_value() then return "nil"
+  when boolean(b) then return b and "true" or "false"
+  when integer(n) then return "" .. n
+  when float(n) then return "" .. n
+  when string(s) then return "'" .. s .. "'"
+  end
+end
+
+local function expressions(items: const {syntax.Expr}): string
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #items do
+    if i > 1 then out:write(",") end
+    out:write(shape(items[i]))
+  end
+  return out:drain()
+end
+
+local function fields_shape(fields: const {syntax.Initializer}): string
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #fields do
+    if i > 1 then out:write(",") end
+    case fields[i]
+    when named(id, expr) then out:write(id.text .. "=" .. shape(expr))
+    when keyed(key, expr) then out:write("[" .. shape(key) .. "]=" .. shape(expr))
+    when positional(expr) then out:write(shape(expr))
+    end
+  end
+  return "{" .. out:drain() .. "}"
+end
+
+local function named_shape(args: const {syntax.NamedArgument}): string
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #args do
+    if i > 1 then out:write(",") end
+    out:write(args[i].name.text .. "=" .. shape(args[i].expression))
+  end
+  return "{" .. out:drain() .. "}"
+end
+
+local function shape(expr: syntax.Expr): string
+  case expr.kind
+  when name(id) then return id.text
+  when literal(lit) then return literal_shape(lit)
+  when constructor(fields) then return fields_shape(fields)
+  when c_type(ty) then return type_shape(ty)
+  when c_literal(ty, fields) then return type_shape(ty) .. named_shape(fields)
+  when group(inner) then return "(" .. shape(inner) .. ")"
+  when method_ref(receiver, id, colon) then
+    test.assert(colon:text() == ":")
+    return shape(receiver) .. ":" .. id.text
+  when member(receiver, id) then return shape(receiver) .. "." .. id.text
+  when type_apply(input, args) then return shape(input) .. "<" .. type_list(args.items) .. ">"
+  when call(callee, args) then return shape(callee) .. "(" .. expressions(args) .. ")"
+  when named_call(callee, args, opener) then
+    test.assert(opener:text() == "{")
+    return shape(callee) .. named_shape(args)
+  when dots() then return "..."
+  when dots_count() then return "#..."
+  when spread(subject) then return "spread(" .. shape(subject) .. ")"
+  when index(receiver, key) then return shape(receiver) .. "[" .. shape(key) .. "]"
+  when subset(receiver, first, last) then
+    return shape(receiver) .. "[" .. (first and shape(first) or "") .. ":" .. (last and shape(last) or "") .. "]"
+  when unary(op, input, token) then
+    test.assert(token:text() == unary(op))
+    return unary(op) .. "(" .. shape(input) .. ")"
+  when binary(lhs, op, rhs, token) then
+    test.assert(token:text() == binary(op))
+    return binary(op) .. "(" .. shape(lhs) .. "," .. shape(rhs) .. ")"
+  when cast(input, ty, token, count) then
+    test.assert(token:text() == "as")
+    return "as(" .. shape(input) .. "," .. type_shape(ty) .. (count and "," .. shape(count) or "") .. ")"
+  when type_test(input, ty, token, count) then
+    test.assert(token:text() == "is")
+    return "is(" .. shape(input) .. "," .. type_shape(ty) .. (count and "," .. shape(count) or "") .. ")"
+  when lambda() then raise "use the signature and body assertions for lambdas"
+  end
+end
+
+local function expect_shape(text: string, expected: string)
+  const got = shape(expression(text))
+  test.assert(got == expected, text .. ": expected " .. expected .. ", got " .. got)
+end
+
+local function literal(expr: syntax.Expr): syntax.Literal
+  case expr.kind when literal(value) then return value else raise "missing literal" end
+end
+
+local function ungroup(expr: syntax.Expr): syntax.Expr
+  case expr.kind when group(inner) then return inner else raise "missing parentheses" end
+end
+
+local function result_of(fn: checker.Function): checker.Expression
+  case fn.body.statements[1].kind when return_values(values) then
+    test.assert(#values == 1)
+    return values[1]
+  else raise "missing checked return" end
+end
+
+function test_literal_values(_: test.Context)
+  case literal(expression("nil")) when nil_value() then else raise "missing nil" end
+  test.assert(not boolean_literal(expression("false")) and boolean_literal(expression("true")))
+  test.assert(integer_value(expression("10")) == 10)
+  case literal(expression("10.0")) when float(n) then test.assert(n == 10.0) else raise "missing float" end
+  case literal(expression("'asd'")) when string(text) then test.assert(text == "asd") else raise "missing string" end
+end
+
+function test_grouped_numerals(_: test.Context)
+  const source_text = {"3000000000", "04000000000", "0xFFFFFFFF", "0xFFFFFFFFFFFFFFFF", "9223372036854775808", "0.5", "0x1.8", "0x1.8p2"}
+  const ints = {3000000000, 4000000000, 4294967295, -1}
+  const floats = {0x1p63, 0.5, 1.5, 6.0}
+  for i = 1, #source_text do
+    const value = ungroup(ungroup(expression("((" .. source_text[i] .. "))")))
+    case literal(value)
+    when integer(n, spelling) then test.assert(i <= 4 and n == ints[i] and spelling == source_text[i])
+    when float(n, spelling) then test.assert(i > 4 and n == floats[i - 4] and spelling == source_text[i])
+    else raise "not a numeric literal" end
+  end
+end
+
+function test_named_variable(_: test.Context)
+  test.assert(name_of(expression("y")) == "y")
+end
+
+function test_grouped_literal(_: test.Context)
+  test.assert(integer_value(ungroup(ungroup(expression("((1))")))) == 1)
+end
+
+function test_constructor_fields(_: test.Context)
+  expect_shape("{}", "{}")
+  expect_shape("{10,20,30}", "{10,20,30}")
+  expect_shape("{40;50;60;}", "{40,50,60}")
+end
+
+function test_grouped_calls(_: test.Context)
+  expect_shape(" (f()) ", "(f())")
+  expect_shape(" ((f())) ", "((f()))")
+  expect_shape(" (o:m ()) ", "(o:m())")
+  expect_shape(" ((o:m ())) ", "((o:m()))")
+end
+
+function test_operator_binding(_: test.Context)
+  expect_shape("not 1 or 2 and 3 and 4", "or(not(1),and(and(2,3),4))")
+  expect_shape("(1 <= 2) == (4 < 5) == (6 ~= 7)", "==(==((<=(1,2)),(<(4,5))),(~=(6,7)))")
+  expect_shape("~~1 ~ 2 << 3 >> 4 | 5 & 6", "|(~(~(~(1)),>>(<<(2,3),4)),&(5,6))")
+  expect_shape('- -1 / 2 + 3 * # "a"', "+(/(-(-(1)),2),*(3,#('a')))")
+  expect_shape("-x .. -y .. -z", "..(-(x),..(-(y),-(z)))")
+  expect_shape("-1 ^ -2 ^ 3 * 4", "*(-(^(1,-(^(2,3)))),4)")
+end
+
+function test_constant_concat(_: test.Context)
+  const inputs = {'"a" .. "b" .. "c"', "1 .. 2", "2.5 .. 1.5", '"a" .. 2', '2 .. "a"'}
+  const results = {"abc", "12", "2.51.5", "a2", "2a"}
+  for i = 1, #inputs do
+    const module = checked(parse("function f():string return " .. inputs[i] .. " end"))
+    case result_of(module.functions[1]).kind when constant(value) then
+      case value when string(s) then test.assert(s == results[i]) else raise "non-string result" end
+    else raise "literal concatenation not folded" end
+  end
+end
+
+function test_suffix_precedence(_: test.Context)
+  expect_shape(" - x()()[2] ^ 3", "-(^(x()()[2],3))")
+end
+
+function test_positional_call(_: test.Context)
+  expect_shape(" f() ", "f()")
+  expect_shape(' f "qwe" ', "f('qwe')")
+end
+
+function test_named_call(_: test.Context)
+  expect_shape(" f { x = 1 } ", "f{x=1}")
+  expect_shape(" f{x = 1} ", "f{x=1}")
+  expect_shape(" f {} ", "f{}")
+  expect_shape(" f{} ", "f{}")
+  expect_shape(" m.f{} ", "m.f{}")
+end
+
+function test_named_order(_: test.Context)
+  expect_shape("f { second = mark(2); first = mark(1), third = 3, }", "f{second=mark(2),first=mark(1),third=3}")
+end
+
+function test_keyword_labels(_: test.Context)
+  expect_shape("f{end=1, function=2}", "f{end=1,function=2}")
+  const decls = parse("function end() end record R end: integer end").declarations
+  case decls[1].kind when func(name) then test.assert(name.text == "end") else raise "missing function" end
+  case decls[2].kind when record_type(_, fields) then test.assert(fields[1].name.text == "end") else raise "missing field" end
+  reject("function f() local end = 1 end", "DeclLocal")
+end
+
+function test_positional_method(_: test.Context)
+  expect_shape(" o:m () ", "o:m()")
+  expect_shape(' o:m "asd" ', "o:m('asd')")
+end
+
+function test_named_method(_: test.Context)
+  expect_shape(" o:m { dy = 20, dx = 10 } ", "o:m{dy=20,dx=10}")
+  expect_shape(" o:m{dy = 20; dx = 10;} ", "o:m{dy=20,dx=10}")
+  expect_shape(" o:m {} ", "o:m{}")
+  expect_shape(" o:m{} ", "o:m{}")
+end
+
+function test_explicit_call_arguments(_: test.Context)
+  expect_shape("f(x)", "f(x)")
+  expect_shape("f <| Outer<|Inner<|T|>|> |> (x)", "f<@Outer<@Inner<@T>>>(x)")
+end
+
+function test_explicit_targets(_: test.Context)
+  expect_shape("make<|integer|>{item = x}", "make<integer>{item=x}")
+  expect_shape("object:map<|string|>(x)", "object:map<string>(x)")
+  expect_shape("object:map<|string|>{item = x}", "object:map<string>{item=x}")
+  expect_shape("Pair<|integer, string|>.new(1, 'one')", "Pair<integer,string>.new(1,'one')")
+  expect_shape("library.Pair<|T|>.from<|U|>{item = x}", "library.Pair<@T>.from<@U>{item=x}")
+end
+
+function test_explicit_bare_string(_: test.Context)
+  expect_shape("make<|string|> 'item'", "make<string>('item')")
+  expect_shape("object:map<|string|> 'item'", "object:map<string>('item')")
+end
+
+function test_adjacent_owner_closers(_: test.Context)
+  expect_shape("Box<|Outer<|Inner<|T|>|>|>.make()", "Box<@Outer<@Inner<@T>>>.make()")
+end
+
+function test_dense_angles(_: test.Context)
+  const angles = strings.rep("<", 40)
+  const tree = parse("local comment_padding = 1 -- " .. angles .. '\nlocal short_padding = "' .. angles .. '"\n' ..
+                     "local long_padding = [=[" .. angles .. "]=]\n" .. [[local function probe()
+    local call = f<|function (integer): (Outer<|Inner<|T|>|>)|>(x)
+    local member = Box<|Outer<|Inner<|T|>|>|>.make()
+    local method = object:map<|Outer<|Inner<|T|>|>|>(x)
+    local comparison = a < b > c
+    local commented_call = f<|T|> -- call after comment
+        (x)
+end]])
+  case tree.declarations[4].kind when func(_, _, _, body) then
+    const expected = {"f<fn(integer)->(@Outer<@Inner<@T>>)>(x)", "Box<@Outer<@Inner<@T>>>.make()",
+                      "object:map<@Outer<@Inner<@T>>>(x)", ">(<(a,b),c)", "f<@T>(x)"}
+    test.assert(#body.statements == 5)
+    for i = 1, #expected do test.assert(shape(initial(body.statements[i])) == expected[i]) end
+  else raise "lost function after dense angle padding" end
+end
+
+function test_dense_angle_failure(_: test.Context)
+  const text = "local function probe()\n local text = [=[" .. strings.rep("<", 40) .. "\nend\n"
+  position(reject(text, "UnclosedLongString", "dense-angles.titan").span, "dense-angles.titan", 2, 18)
+end
+
+function test_no_legacy_specialization(_: test.Context)
+  reject("local f = object:map<integer>")
+end
+
+function test_call_comparison_priority(_: test.Context)
+  expect_shape("a < b > c", ">(<(a,b),c)")
+  expect_shape("a <| b |> (c)", "a<@b>(c)")
+  expect_shape("(a < b) > (c)", ">((<(a,b)),(c))")
+  expect_shape("a >= b", ">=(a,b)")
+  expect_shape("a >> b", ">>(a,b)")
+end
+
+function test_constructor_actuals(_: test.Context)
+  expect_shape("f({})", "f({})")
+  expect_shape("f({ x = 1 })", "f({x=1})")
+  expect_shape("f({ 1, 2 })", "f({1,2})")
+  expect_shape("f({ [k] = v })", "f({[k]=v})")
+end
+
+function test_bare_brace_rejection(_: test.Context)
+  const entries = {"1", "[k] = v", "...", "x = 1, 2", "x = 1; [k] = v"}
+  for i = 1, #entries do reject_expression("f { " .. entries[i] .. " }", "NameNamedArg") end
+end
+
+function test_named_punctuation(_: test.Context)
+  reject_expression("f { = 1 }", "NameNamedArg")
+  reject_expression("f { x }", "AssignNamedArg")
+  reject_expression("f { x = }", "ExpNamedArg")
+  reject_expression("f { x = 1,, }", "NameNamedArg")
+  reject_expression("f { x = 1", "RCurlyNamedArgs")
+  reject("function unfinished()\n f { x = 1,\n", "RCurlyNamedArgs")
+end
+
+function test_named_suffix(_: test.Context)
+  expect_shape(" f{x = 1}.field ", "f{x=1}.field")
+end
+
+function test_method_reference(_: test.Context)
+  expect_shape(" o:m ", "o:m")
+  expect_shape(" o:m + 1 ", "+(o:m,1)")
+end
+
+function test_noncall_statements(_: test.Context)
+  const stats = statements("x; 1; (f()); x.m")
+  const items = {"x", "1", "(f())", "x.m"}
+  test.assert(#stats == #items)
+  for i = 1, #items do test.assert(shape(called(stats[i])) == items[i]) end
+end
+
+local function import_edge(name: string, path: string, expected: string, direct: boolean)
+  const decl = parse('local ' .. name .. ' = import "' .. path .. '"').declarations[1]
+  case decl.kind when import_module(local_name, written) then
+    const normalized, requested = syntax.normalize_import(written)
+    test.assert(local_name.text == name and written == path and normalized == expected and requested == direct)
+  else raise "missing import" end
+end
+
+function test_module_import(_: test.Context)
+  import_edge("foo", "module.foo", "module.foo", false)
+end
+
+function test_import_marker(_: test.Context)
+  import_edge("foo", "module.foo.titan", "module.foo", true)
+  import_edge("uv", "uv.titan", "titan.uv", true)
+  import_edge("uv", "titan.uv.titan", "titan.uv", true)
+  import_edge("websocket", "websocket.titan", "titan.websocket", true)
+  import_edge("foo", "foo.titan.titan", "foo.titan", true)
+end
+
+function test_standard_import_names(_: test.Context)
+  const names = {"coroutine", "uv", "async", "timer", "io", "fs", "net", "ssl", "url", "http", "websocket", "os", "path",
+                 "peg", "string", "test", "sqlite3", "json", "protobuf", "transfer", "thread"}
+  for i = 1, #names do
+    import_edge("library", names[i], "titan." .. names[i], false)
+    import_edge("library", "titan." .. names[i], "titan." .. names[i], false)
+  end
+end
+
+function test_multiple_assignment(_: test.Context)
+  const inputs, outputs = assignment(statements('x, foo.bar, z[2] = 20, 30, "foo"')[1])
+  test.assert(expressions(inputs) == "x,foo.bar,z[2]" and expressions(outputs) == "20,30,'foo'")
+end
+
+function test_missing_lvalue(_: test.Context)
+  reject_statement("x, = 20", "ExpVarList")
+end
+
+function test_module_selection(_: test.Context)
+  const stats = statements("foo.bar = 50\nprint(foo.bar)\nfoo.write(a, b, c)")
+  const left, right = assignment(stats[1])
+  test.assert(expressions(left) == "foo.bar" and expressions(right) == "50")
+  test.assert(shape(called(stats[2])) == "print(foo.bar)" and shape(called(stats[3])) == "foo.write(a,b,c)")
+end

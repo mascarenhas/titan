@@ -5,7 +5,9 @@ local strings = import "string"
 local syntax = import "titan-compiler.syntax"
 local source = import "titan-compiler.source"
 local diagnostic = import "titan-compiler.diagnostic"
-local parser = import "titan-compiler.parser"
+-- Label coverage exercises the same private diagnostic constructor as a
+-- failed grammar match, without exposing it to ordinary module consumers.
+local parser = import "titan-compiler.parser.titan"
 local checker = import "titan-compiler.checker"
 local target = import "titan-compiler.target"
 
@@ -18,8 +20,9 @@ local function parse(text: string, path: string?): syntax.FileSyntax
   return tree
 end
 
-local function reject(text: string, label: string?): diagnostic.Diagnostic
-  const file = source.SourceFile("bad.titan", "/src/bad.titan", text, 1)
+local function reject(text: string, label: string?, path: string?): diagnostic.Diagnostic
+  const name = path or "bad.titan"
+  const file = source.SourceFile(name, "/src/" .. name, text, 1)
   const tree?, issue? = parser.parse(file)
   test.assert(not tree and issue ~= nil, "accepted " .. text)
   if label and label ~= issue.label then raise "expected " .. label .. ", got " .. issue.label .. " in " .. text end

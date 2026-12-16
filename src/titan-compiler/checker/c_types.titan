@@ -55,6 +55,7 @@ end
 
 local function State:c_type(written: syntax.TypeSyntax): cmodel.CType?
   case written.kind
+  when grouped(inner) then return self:c_type(inner)
   when c_name(name) then return self:c_name(name)
   when c_pointer(base, immutable) then
     const item? = self:c_type(base)
