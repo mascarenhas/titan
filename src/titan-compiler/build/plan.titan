@@ -1,0 +1,171 @@
+local function unique_roots(input: const {string}): const {string}
+  const seen: {string: boolean}, names: {string} = {}, {}
+  for i = 1, #input do
+    const name = input[i]
+    if not seen[name] then
+      names[#names + 1] = name
+      seen[name] = true
+    end
+  end
+  return names as const {string}
+end
+
+local function static_link(product: Product): boolean
+  case product
+  when objects(linked) then return linked == true
+  when program(_, linked) then return linked
+  when infer(linked) then return linked
+  when library() then return false end
+end
+
+local const main_signature = types.Signature({types.Type.array(types.Qualifier.mutable(), types.Type.string())},
+                                             nil, {types.Type.integer()}, nil)
+
+local function has_main(view: types.InterfaceSnapshot): boolean
+  for i = 1, #view.exports do
+    case view.exports[i]
+    when func(symbol) then
+      if not symbol.owner and symbol.name == "main" and symbol.declared:same(main_signature) then return true end
+    end
+  end
+  return false
+end
+
+-- Compare only complete dotted components. A public prefix may end in a
+-- component called 'titan' even though that spelling is reserved on imports.
+local function common_prefix(roots: const {string}): string
+  const first = roots[1]
+  local length = #first
+  for i = 2, #roots do
+    const name = roots[i]
+    local common = 0
+    for j = 1, length do
+      if j > #name or strings.byte(first, j) ~= strings.byte(name, j) then break end
+      if (j == length or strings.byte(first, j + 1) == 46) and (j == #name or strings.byte(name, j + 1) == 46) then
+        common = j
+      end
+    end
+    length = common
+    if length == 0 then fail("ProviderPrefix", "library roots must share a common module prefix") end
+  end
+  return strings.sub(first, 1, length)
+end
+
+local function slash(name: string): string
+  return (strings.gsub(name, [[\.]], function(_: string): string return path.separator end))
+end
+
+local function Job:product(): Product
+  case self.request.product
+  when infer(linked) then
+    const entry? = self.entry
+    if not entry then return Product.library() end
+    const stem = self.by_name[entry].unit.output_stem
+    local filename = path.join(self.request.output, stem)
+    case self.services.pack.spec.object_format
+    when wasm() then filename = filename .. ".mjs"
+    when coff() then filename = path.join(self.request.output, "bin", entry .. ".exe")
+    end
+    return Product.program(filename, linked)
+  else return self.request.product end
+end
+
+local function mangle(name: string): string
+  return (strings.gsub(name, "[.-]", function(_: string): string return "_" end))
+end
+
+local function Job:plan()
+  const spec = self.services.pack.spec
+  const symbols: {string: string} = {}
+  for i = 1, #self.graph.bindings do
+    const binding = self.graph.bindings[i]
+    const name, provider? = binding.name, binding.provider
+    const key = mangle(name)
+    if symbols[key] then fail("SymbolCollision", "modules '" .. symbols[key] .. "' and '" .. name .. "' have the same native symbol") end
+    symbols[key] = name
+    local shared: string?
+    if provider then
+      self.providers[name] = provider
+      if provider.shared then shared = provider.relative_path end
+    end
+    self.modules[i] = backend.Module(name, shared)
+  end
+  const paths: {string: string} = {}
+  for i = 1, #self.graph.ordered do
+    const item = self.graph.ordered[i]
+    const stem, name = item.unit.output_stem, item.checked.name
+    if paths[stem] then fail("OutputCollision", "modules '" .. paths[stem] .. "' and '" .. name .. "' have the same output") end
+    paths[stem], self.by_name[name] = name, item
+  end
+  case self.request.product
+  when objects() then self.link = false; return
+  end
+  for i = 1, #self.roots do
+    const name = self.roots[i]
+    if has_main(self.by_name[name].checked:declared_interface()) then
+      if self.entry then fail("MultipleMain", "more than one requested module declares main") end
+      self.entry = name
+    end
+  end
+  case self.request.product
+  when program(filename) then
+    if not self.entry then fail("MissingMain", "no requested module declares main(args: {string}): integer") end
+    if #filename == 0 then fail("ProgramPath", "executable path cannot be empty") end
+    case spec.object_format
+    when wasm() then if strings.sub(filename, -4) ~= ".mjs" then fail("ProgramPath", "browser executable path must end in .mjs") end
+    end
+  when library() then if self.entry then fail("LibraryMain", "a library root declares main") end
+  end
+  if not self.entry then
+    if static_link(self.request.product) then fail("StaticLibrary", "--static is not a library-production mode") end
+    common_prefix(self.roots)
+    for i = 1, #self.graph.bindings do
+      const provider? = self.graph.bindings[i].provider
+      if provider and not provider.shared then
+        case spec.object_format
+        when wasm() then
+        else fail("ArchiveOnly", "library import '" .. provider.view.name .. "' needs a shared provider") end
+      end
+    end
+  end
+  case spec.object_format
+  when coff() then if static_link(self.request.product) then fail("StaticTarget", "Windows does not support static providers") end
+  end
+  self:begin_link_key()
+  const product = self:product()
+  case product
+  when program(filename) then
+    const dest = absolute(filename)
+    for i = 1, #self.graph.ordered do
+      const item = self.graph.ordered[i]
+      if dest == absolute(path.join(self.request.output, item.unit.output_stem .. ".o")) then
+        fail("OutputCollision", "executable path overlaps an object: " .. dest)
+      end
+      for j = 1, #item.tree.files do
+        const file = item.tree.files[j].file
+        if dest == absolute(file.display_path) or dest == file.canonical_path then
+          fail("OutputCollision", "executable path overlaps an input: " .. dest)
+        end
+      end
+    end
+    for i = 1, #self.graph.bindings do
+      const provider? = self.graph.bindings[i].provider
+      if provider and dest == provider.canonical_path then fail("OutputCollision", "executable path overlaps a provider: " .. dest) end
+    end
+  end
+end
+
+local function Job:external_inputs()
+  const included: {string: boolean} = {}
+  for i = 1, #self.graph.bindings do
+    const provider? = self.graph.bindings[i].provider
+    if provider and not included[provider.canonical_path] then
+      included[provider.canonical_path] = true
+      -- Dynamic rows are resolved at runtime. Libraries never republish an
+      -- external provider's objects, even for archive-only browser builds.
+      if self.entry and not provider.shared then self.inputs[#self.inputs + 1] = provider.canonical_path end
+      token(self.link_key, provider.relative_path)
+      token(self.link_key, provider.digest)
+    end
+  end
+end

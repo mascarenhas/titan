@@ -1,0 +1,143 @@
+// A private binding for one S1 compiler image and one immutable target pack.
+// Only opaque object bytes and a closed operation code cross this boundary.
+import { execFileSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const limit = 512 * 1024 * 1024;
+const sha = data => createHash('sha256').update(data).digest();
+function expect(condition, message) {
+  if (!condition) throw new Error(`compiler.link: ${message}`);
+}
+
+function cursor(payload) {
+  const bytes = Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength);
+  let at = 0;
+  function take(count) {
+    expect(count <= bytes.length - at, 'truncated input');
+    const part = bytes.subarray(at, at + count);
+    at += count;
+    return part;
+  }
+  const word = () => take(4).readUInt32LE();
+  const field = () => take(word());
+  const text = () => field().toString('utf8');
+  const end = () => expect(at === bytes.length, 'trailing input bytes');
+  return { take, word, field, text, end };
+}
+
+function readPack(dir) {
+  const bytes = readFileSync(join(dir, 'target.tpk'));
+  const input = cursor(bytes);
+  expect(input.take(4).toString() === 'TPK\x01', 'unsupported manifest');
+  const abi = input.take(32), key = input.take(32), facts = input.field(), settings = input.field();
+  input.end();
+  expect(sha(facts).equals(abi) && sha(Buffer.concat([abi, settings])).equals(key), 'pack digest mismatch');
+  const factsReader = cursor(facts);
+  expect(factsReader.word() === 3, 'wrong ABI');
+  const label = factsReader.text();
+  expect(label === 'linux' || label === 'browser', 'unsupported seed destination');
+  const build = cursor(settings);
+  const profile = build.text();
+  expect(profile === 'production' || profile === 'validation', 'wrong profile');
+  build.field();
+  const sysroot = build.text();
+  for (let i = 0; i < 2; i++) for (let n = build.word(); n; n--) build.field();
+  const files = () => {
+    const result = [];
+    for (let n = build.word(); n; n--) {
+      const path = build.text();
+      expect(path.split('/').every(component => /^[\w.+-]+$/.test(component) && component !== '.' && component !== '..'), 'invalid asset name');
+      const file = join(dir, path);
+      expect(sha(readFileSync(file)).equals(build.take(32)), 'changed target asset');
+      result.push(file);
+    }
+    return result;
+  };
+  const startup = files(), runtime = files();
+  files(); // Standard providers are selected separately by the resolver.
+  const libs = [];
+  for (let n = build.word(); n; n--) libs.push(build.text());
+  build.take(32);
+  build.end();
+  return { key, label, profile, startup, runtime, libs, sysroot: sysroot && join(dir, sysroot) };
+}
+
+const wasmFlags = ['-mexec-model=reactor', '-mexception-handling',
+  '-Wl,--gc-sections,--stack-first,-z,stack-size=1048576,--export-table',
+  '-Wl,--initial-heap=15728640,--max-memory=2147483648', '-Wl,--export=titan_browser_trace_identity',
+  '-Wl,--export=titan_browser_initialize', '-Wl,--export=titan_browser_entry', '-Wl,--export=titan_browser_close',
+  '-Wl,--export=__stack_pointer,--export=__stack_low,--export=__stack_high,--export=malloc,--export=free'];
+const optimize = ['--debuginfo', '--stack-check', '--enable-exception-handling', '--enable-multivalue',
+  '--enable-bulk-memory', '--enable-mutable-globals', '--enable-sign-ext', '--enable-nontrapping-float-to-int',
+  '--enable-reference-types'];
+
+export function compilerLink(dir, { clang = 'clang', ar = 'llvm-ar', wasi = process.env.WASI_SDK_PATH,
+  optimizer = process.env.WASM_OPT || 'wasm-opt' } = {}) {
+  const pack = readPack(dir);
+  const browser = pack.label === 'browser';
+  let lease;
+  return bytes => {
+    expect(bytes instanceof Uint8Array && bytes.length <= limit + (1 << 20), 'invalid request extent');
+    const job = cursor(bytes);
+    expect(job.take(4).toString() === 'TLK\x01', 'unsupported operation header');
+    const op = job.take(1)[0];
+    if (op === 0) {
+      expect(!lease, 'output already locked');
+      const count = job.word();
+      expect(count === 1 || count === 2, 'unexpected output domain count');
+      for (let i = 0; i < count; i++) {
+        const root = job.text();
+        expect(root === '/out' || root.startsWith('/out/'), 'output not in private VFS');
+      }
+      job.end();
+      lease = randomBytes(8);
+      return lease;
+    }
+    expect(lease, 'output not locked');
+    if (op === 5) {
+      expect(job.take(8).equals(lease), 'invalid lease');
+      job.end();
+      lease = null;
+      return new Uint8Array();
+    }
+    expect(op >= 1 && op <= 4 && job.take(32).equals(pack.key), 'operation or pack mismatch');
+    const count = job.word();
+    expect(count > 0 && count <= 65535, 'invalid input count');
+    const stage = mkdtempSync(join(tmpdir(), 'titan-seed-'));
+    try {
+      const inputs = [];
+      for (let i = 0; i < count; i++) {
+        const name = job.text();
+        expect(/^[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:a|o|in)$/.test(name), 'invalid link input');
+        const file = join(stage, name);
+        writeFileSync(file, job.field(), { flag: 'wx' });
+        inputs.push(file);
+      }
+      job.end();
+      const output = join(stage, 'result');
+      const run = (program, args) => execFileSync(program, args, { stdio: ['ignore', 'ignore', 'inherit'] });
+      if (op === 1) run(ar, ['rcsD', output, ...inputs]);
+      if (op === 2) {
+        expect(!browser, 'Wasm shared provider');
+        run(clang, ['-target', 'x86_64-unknown-linux-gnu', '-shared', '-o', output, '-fuse-ld=lld', ...inputs,
+          '-Wl,--exclude-libs,ALL', ...pack.runtime, ...pack.libs]);
+      }
+      if (op === 3) {
+        const target = browser ? ['-target', 'wasm32-unknown-wasip1', `--sysroot=${pack.sysroot}`, ...wasmFlags]
+          : ['-target', 'x86_64-unknown-linux-gnu', '-fuse-ld=lld', '-Wl,--gc-sections'];
+        run(browser ? join(wasi, 'bin', 'clang') : clang,
+          [...target, '-o', output, ...pack.startup, ...inputs, ...pack.runtime, ...pack.libs]);
+      }
+      if (op === 4) {
+        expect(browser && inputs.length === 1, 'invalid optimizer inputs');
+        run(optimizer, [inputs[0], '-o', output, ...optimize, ...(pack.profile === 'production' ? ['-O2'] : [])]);
+      }
+      const result = readFileSync(output);
+      expect(result.length > 0 && result.length <= limit, 'invalid result extent');
+      return result;
+    } finally { rmSync(stage, { recursive: true, force: true }); }
+  };
+}

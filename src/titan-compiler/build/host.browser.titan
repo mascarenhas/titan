@@ -1,0 +1,59 @@
+local browser = import "browser"
+
+-- Each Wasm compiler job has a private resident VFS and its own pinned host
+-- binding. No source path, executable, shell fragment or raw linker switch is
+-- interpreted by the host. Only the ABI of the selected pack crosses here.
+local function request(frame: string): string
+  const host = browser.binding("compiler.link")
+  defer host:close()
+  case host:call(browser.BrowserValue.is_bytes(frame))
+  when is_bytes(bytes) then return bytes
+  else raise Stop.failed({issue(diagnostic.Stage.link(), nil, "LinkProtocol", "expected a binary link reply")}) end
+catch
+  if not (error is browser.BrowserError) then raise end
+  const problem: browser.BrowserError = error
+  defer problem:close()
+  raise Stop.failed({issue(diagnostic.Stage.link(), nil, "LinkWorker", problem.message)})
+end
+
+local function acquire(domains: {string}, cancel: diagnostic.Cancel): function()
+  checkpoint(cancel)
+  const out = strings.writer()
+  defer out:close()
+  out:write(strings.pack("<c4BI4", "TLK\1", 0, #domains))
+  for i = 1, #domains do out:write(strings.pack("<s4", fs.realpath(domains[i]))) end
+  const lease = request(out:drain())
+  if #lease ~= 8 then fail("LinkProtocol", "invalid output lease") end
+  return function()
+    if request(strings.pack("<c4Bc8", "TLK\1", 5, lease)) ~= "" then fail("LinkProtocol", "invalid release reply") end
+  end
+end
+
+local function code(command: Command): integer
+  case command
+  when archive() then return 1
+  when shared() then return 2
+  when program() then return 3
+  when optimize() then return 4
+  end
+end
+
+local function Transaction:execute(command: Command, inputs: const {string}, output: string, cancel: diagnostic.Cancel)
+  const out = strings.writer()
+  defer out:close()
+  out:write(strings.pack("<c4Bc32I4", "TLK\1", code(command), self.host.pack.build_key, #inputs))
+  local remaining = file_limit
+  const files = resolver.filesystem()
+  for i = 1, #inputs do
+    checkpoint(cancel)
+    const bytes = take(files:read(inputs[i], remaining))
+    remaining = remaining - #bytes
+    out:write(strings.pack("<s4I4", path.basename(inputs[i]), #bytes))
+    out:write(bytes)
+  end
+  checkpoint(cancel)
+  const result = request(out:drain())
+  checkpoint(cancel)
+  if #result == 0 or #result > file_limit then fail("LinkProtocol", "invalid output image size") end
+  fs.write_file(output, result)
+end

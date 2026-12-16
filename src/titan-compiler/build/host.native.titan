@@ -1,0 +1,149 @@
+local lua = import "lua"
+local os = import "os"
+local timer = import "timer"
+
+-- Only this boundary sees the runtime's Lua lock userdata. It owns the OS
+-- handle, permanent lock-file identity, nofollow open and release-on-death.
+local record Lock
+  const handle: value
+  const identity: string
+  const filename: string
+  const methods: {string: value}
+end
+
+local function Lock:close()
+  self.methods["close"](self.handle)
+end
+
+local function open_lock(filename: string): Lock
+  const support: {string: value} = lua.require("titan")
+  const open: function(string): (value, string?) = support["_output_lock_open"]
+  const handle, reason? = open(filename)
+  if handle == nil then fail("OutputLock", reason or "cannot open output lock") end
+  const globals: {string: value} = lua.require("_G")
+  const meta: {string: value} = globals["getmetatable"](handle)
+  const methods: {string: value} = meta["__index"]
+  const identity: string = methods["identity"](handle)
+  return Lock(handle, identity, filename, methods)
+end
+
+local function Lock:acquire(cancel: diagnostic.Cancel): boolean
+  const attempt: function(value): (boolean?, string?) = self.methods["try"]
+  while true do
+    checkpoint(cancel)
+    const held?, reason? = attempt(self.handle)
+    if held == nil then fail("OutputLock", reason or "cannot acquire output lock") end
+    if held then return self.methods["linked"](self.handle, self.filename) end
+    timer.sleep(10)
+  end
+end
+
+-- At most two domains: --output and the explicit --exe parent. If a tree was
+-- replaced while waiting, drop the old identities and order the new set.
+local function acquire(domains: {string}, cancel: diagnostic.Cancel): function()
+  while true do
+    const locks: {Lock} = {}
+    local committed = false
+    const release = function()
+      for i = #locks, 1, -1 do locks[i]:close() end
+    end
+    defer do if not committed then release() end end
+    for i = 1, #domains do
+      const lock = open_lock(path.join(domains[i], lock_name))
+      if i == 2 and locks[1].identity == lock.identity then lock:close() else locks[i] = lock end
+    end
+    if #locks == 2 and locks[2].identity < locks[1].identity then locks[1], locks[2] = locks[2], locks[1] end
+    local valid = true
+    for i = 1, #locks do if not locks[i]:acquire(cancel) then valid = false; break end end
+    if valid then committed = true; return release end
+  end
+end
+
+local const provider_exports: const {string} = {"_abi", "_abi_value", "_types", "_layouts", "_runtime", "_init", "_symbols"}
+
+local function Transaction:pack_assets(args: {string}, assets: const {target.Asset})
+  for i = 1, #assets do
+    const item = assets[i]
+    const filename = path.join(self.host.pack.root, path.from_slash(item.path))
+    checkpoint(self.cancel)
+    const bytes = take(resolver.filesystem():read(filename, file_limit))
+    if sha256.digest(bytes) ~= item.digest then fail("PackChanged", "pack asset digest does not match: " .. filename) end
+    args[#args + 1] = filename
+  end
+end
+
+local function execute(program: string, args: {string}, cancel: diagnostic.Cancel)
+  checkpoint(cancel)
+  const child = os.spawn(program, args, os.with_parent_stdout, os.with_parent_stderr)
+  child.stdin:close()
+  defer do if child:is_running() then child:kill("kill"); child:wait() end end
+  const watcher = async.run<|nil, nil|>(function(): nil
+    while child:is_running() do
+      if cancel:cancelled() then child:kill("kill"); break end
+      timer.sleep(10)
+    end
+    return nil
+  end)
+  defer do
+    watcher:cancel()
+    case async.join(watcher) when failed(err) then err:raise() end
+  end
+  const status = child:wait()
+  checkpoint(cancel)
+  if status.code ~= 0 or status.signal_number ~= 0 then
+    raise Stop.failed({issue(diagnostic.Stage.link(), program, "LinkFailed",
+      "tool failed (status " .. status.code .. ", signal " .. status.signal_number .. ")")})
+  end
+end
+
+local function Transaction:execute(command: Command, inputs: const {string}, output: string, cancel: diagnostic.Cancel)
+  const host, pack = self.host, self.host.pack
+  case command
+  when archive() then
+    const args = {"rcsD", output}
+    append_args(args, inputs)
+    execute(host.tools.archiver, args, cancel)
+  when optimize() then
+    const args = {inputs[1], "-o", output}
+    append_args(args, optimizer_flags(pack.spec.profile))
+    execute(host.optimizer, args, cancel)
+  when program() then
+    const args = {"-target", pack.spec.triple, "-o", output}
+    if #pack.sysroot > 0 then args[#args + 1] = "--sysroot=" .. pack.sysroot end
+    -- wasi-sdk's clang selects its matching wasm-ld; --ld-path is a native
+    -- driver flag and is ignored by the Wasm tool chain.
+    case pack.spec.object_format
+    when wasm() then
+    else if #host.tools.linker > 0 then args[#args + 1] = "--ld-path=" .. host.tools.linker end end
+    append_args(args, program_flags(pack.spec.object_format))
+    self:pack_assets(args, pack.startup)
+    append_args(args, inputs)
+    self:pack_assets(args, pack.runtime)
+    append_args(args, pack.link_inputs)
+    execute(host.tools.clang, args, cancel)
+  when shared() then
+    const args = {"-target", pack.spec.triple, "-shared", "-o", output}
+    if #host.tools.linker > 0 then args[#args + 1] = "--ld-path=" .. host.tools.linker end
+    append_args(args, inputs)
+    case pack.spec.object_format
+    when elf() then args[#args + 1] = "-Wl,--exclude-libs,ALL"
+    when macho() then args[#args + 1] = "-Wl,-undefined,dynamic_lookup"
+    when coff() then
+      const exports = strings.writer()
+      defer exports:close()
+      exports:write("EXPORTS\n")
+      for i = 1, #self.symbols do
+        const stem = self.symbols[i]
+        for j = 1, #provider_exports do exports:write("  " .. stem .. provider_exports[j] .. "\n") end
+        exports:write("  luaopen_" .. stem .. "\n")
+      end
+      const filename = path.join(path.dirname(output), "provider.def")
+      fs.write_file(filename, exports:drain())
+      args[#args + 1] = "-Wl,--exclude-all-symbols,--no-insert-timestamp"
+      args[#args + 1] = filename
+    end
+    self:pack_assets(args, pack.runtime)
+    append_args(args, pack.link_inputs)
+    execute(host.tools.clang, args, cancel)
+  end
+end

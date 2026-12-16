@@ -1,0 +1,87 @@
+local union Command
+  archive()
+  shared()
+  program()
+  optimize()
+end
+
+local function append_args(output: {string}, values: const {string})
+  for i = 1, #values do output[#output + 1] = values[i] end
+end
+
+local const wasm_flags: const {string} = {
+  "-mexec-model=reactor", "-mexception-handling", "-Wl,--gc-sections,--stack-first,-z,stack-size=1048576,--export-table",
+  "-Wl,--initial-heap=15728640,--max-memory=2147483648", "-Wl,--export=titan_browser_trace_identity",
+  "-Wl,--export=titan_browser_initialize", "-Wl,--export=titan_browser_entry", "-Wl,--export=titan_browser_close",
+  "-Wl,--export=__stack_pointer,--export=__stack_low,--export=__stack_high,--export=malloc,--export=free",
+}
+
+local function program_flags(format: target.ObjectFormat): const {string}
+  case format
+  when elf() then return {"-Wl,--gc-sections"}
+  when macho() then return {"-Wl,-dead_strip"}
+  when coff() then return {"-Wl,--gc-sections"}
+  when wasm() then return wasm_flags
+  end
+end
+
+local function optimizer_flags(profile: target.Profile): const {string}
+  const flags = {"--debuginfo", "--stack-check", "--enable-exception-handling", "--enable-multivalue",
+    "--enable-bulk-memory", "--enable-mutable-globals", "--enable-sign-ext", "--enable-nontrapping-float-to-int",
+    "--enable-reference-types"}
+  case profile when production() then flags[#flags + 1] = "-O2" end
+  return flags as const {string}
+end
+
+local function Transaction:inputs(paths: const {string}): const {string}
+  const result: {string} = {}
+  for i = 1, #paths do
+    const filename = paths[i]
+    result[#result + 1] = filename
+    const extra? = self.parts[filename]
+    if extra then append_args(result, extra) end
+  end
+  return result as const {string}
+end
+
+local function Transaction:library(roots: const {string}, inputs: const {string}, cancel: diagnostic.Cancel)
+  const stem = path.join(self.root, slash(common_prefix(roots)))
+  const target = self.host.pack.spec
+  case target.object_format
+  when coff() then self:execute(Command.shared(), inputs, self:reserve(stem .. ".dll"), cancel)
+  when wasm() then self:execute(Command.archive(), inputs, self:reserve(stem .. ".a"), cancel)
+  else
+    self:execute(Command.archive(), inputs, self:reserve(stem .. ".a"), cancel)
+    self:execute(Command.shared(), inputs, self:reserve(stem .. ".so"), cancel)
+  end
+end
+
+local function Transaction:program(name: string, inputs: const {string}, cancel: diagnostic.Cancel, image_key: string?)
+  local filename = name
+  case self.host.pack.spec.object_format
+  when wasm() then
+    if not image_key or #image_key ~= 32 then fail("ImageIdentity", "browser program needs a link key") end
+    const dir = self:scratch(self.root)
+    const raw, optimized = path.join(dir, "image.wasm.in"), path.join(dir, "image.wasm")
+    self:execute(Command.program(), inputs, raw, cancel)
+    self:execute(Command.optimize(), {raw}, optimized, cancel)
+    self:browser(filename, optimized, image_key, cancel)
+    return
+  when coff() then if strings.lower(strings.sub(filename, -4)) ~= ".exe" then filename = filename .. ".exe" end
+  end
+  self:execute(Command.program(), inputs, self:reserve(filename), cancel)
+end
+
+function Transaction:link(product: Product, roots: const {string}, inputs: const {string}, cancel: diagnostic.Cancel,
+                          image_key: string?): diagnostic.Result<|const {string}|>
+  return guarded<|const {string}|>(diagnostic.Stage.link(), self.root, function(): const {string}
+    checkpoint(cancel)
+    const files = self:inputs(inputs)
+    case product
+    when library() then self:library(roots, files, cancel)
+    when program(filename) then self:program(filename, files, cancel, image_key)
+    else fail("InvalidProduct", "linking requires a program or provider") end
+    checkpoint(cancel)
+    return self.outputs as const {string}
+  end)
+end

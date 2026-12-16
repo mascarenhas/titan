@@ -1,0 +1,226 @@
+-- Link and object recipes have disjoint domains. Lists are counted and every
+-- string is length-delimited, including keys with embedded zero bytes.
+local function write(hash: sha256.Context, bytes: string)
+  hash:write(bytes, 1, #bytes)
+end
+
+local function count(hash: sha256.Context, n: integer)
+  write(hash, strings.pack("<I8", n))
+end
+
+local function token(hash: sha256.Context, bytes: string)
+  count(hash, #bytes)
+  write(hash, bytes)
+end
+
+local function strings_key(hash: sha256.Context, items: const {string})
+  count(hash, #items)
+  for i = 1, #items do token(hash, items[i]) end
+end
+
+local function assets_key(hash: sha256.Context, items: const {target.Asset})
+  count(hash, #items)
+  for i = 1, #items do token(hash, items[i].path); token(hash, items[i].digest) end
+end
+
+local function Job:begin_link_key()
+  const hash, pack = self.link_key, self.services.pack
+  token(hash, "titan.link.3.1")
+  token(hash, pack.build_key)
+  token(hash, self.entry or "")
+  if self.entry then
+    strings_key(hash, program_flags(pack.spec.object_format))
+    case pack.spec.object_format when wasm() then strings_key(hash, optimizer_flags(pack.spec.profile)) end
+  end
+  strings_key(hash, self.roots)
+  count(hash, #self.modules)
+  for i = 1, #self.modules do
+    const module = self.modules[i]
+    token(hash, module.name); token(hash, module.provider or "")
+  end
+  assets_key(hash, pack.startup)
+  assets_key(hash, pack.runtime)
+  assets_key(hash, pack.providers)
+  strings_key(hash, pack.link_inputs)
+  count(hash, #self.graph.ordered)
+end
+
+local function Job:hash_object(files: backend.ObjectSet)
+  const hash = self.link_key
+  token(hash, path.to_slash(files.primary.name)); token(hash, files.primary.bytes)
+  count(hash, #files.companions)
+  for i = 1, #files.companions do
+    const item = files.companions[i]
+    token(hash, item.name); token(hash, item.bytes)
+  end
+end
+
+local record Projection
+  const interface_digest: string
+  const copies_digest: string
+  const requires_digest: string
+end
+
+local function semantic_key(view: types.InterfaceSnapshot): string
+  const hash = sha256.Context()
+  token(hash, "titan.interface.3.1")
+  token(hash, view.name); token(hash, view.abi_key)
+  const rows = metadata.inventory(view)
+  count(hash, #rows)
+  for i = 1, #rows do
+    const row = rows[i]
+    token(hash, row.name); count(hash, row.kind); count(hash, row.flags)
+    token(hash, row.key); token(hash, row.callable_key or "")
+  end
+  return hash:finish()
+end
+
+local function entries(module: checker.CheckedModule): const {types.Export}
+  case module:source_view()
+  when source(_, declarations) then return declarations
+  else raise "checked source has no collaboration interface" end
+end
+
+local const empty_digest = sha256.digest("")
+
+local function Job:projection(name: string): Projection
+  const known? = self.projections[name]
+  if known then return known end
+  const source? = self.by_name[name]
+  local view: types.InterfaceSnapshot
+  local private = empty_digest
+  if source then
+    view = source.checked:declared_interface()
+    const items = entries(source.checked)
+    if #items > 0 then private = semantic_key(types.InterfaceSnapshot(name, view.abi_key, items, {}, {}, {}, {})) end
+  else view = self.providers[name].view end
+  const needs = sha256.Context()
+  token(needs, "titan.requirements.3.1")
+  strings_key(needs, view.obligations)
+  const result = Projection(semantic_key(view), private, needs:finish())
+  self.projections[name] = result
+  return result
+end
+
+local record Recipe
+  const key: string
+  const sources: const {metadata.Input}
+  const dependencies: const {metadata.Dependency}
+end
+
+local function Job:recipe(item: resolver.SourceModule): Recipe
+  const hash = sha256.Context()
+  token(hash, "titan.object.3.1")
+  token(hash, self.services.pack.build_key)
+  token(hash, item.checked.name)
+  token(hash, path.to_slash(item.unit.output_stem))
+  const trees = item.tree.files
+  const sources: {metadata.Input} = {}
+  count(hash, #trees)
+  for i = 1, #trees do
+    checkpoint(self.cancel)
+    const file = trees[i].file
+    const digest = sha256.digest(file.bytes)
+    sources[i] = metadata.Input(file.canonical_path, digest)
+    token(hash, file.display_path); token(hash, file.canonical_path); token(hash, digest)
+  end
+  const imports = item.checked:declared_interface().imports
+  const dependencies: {metadata.Dependency} = {}
+  count(hash, #imports)
+  for i = 1, #imports do
+    const dep = imports[i]
+    const view = self:projection(dep.name)
+    const private = dep.source_required and view.copies_digest or empty_digest
+    token(hash, dep.name); count(hash, dep.source_required and 1 or 0)
+    token(hash, view.interface_digest); token(hash, private); token(hash, view.requires_digest)
+    dependencies[i] = metadata.Dependency(dep.name, dep.source_required, view.interface_digest, private, view.requires_digest)
+  end
+  return Recipe(hash:finish(), sources as const {metadata.Input}, dependencies as const {metadata.Dependency})
+end
+
+local function Recipe:certificate(checked: checker.CheckedModule, companions: const {backend.ObjectFile}): metadata.SourceRecord
+  const extra: {metadata.Input} = {}
+  for i = 1, #companions do
+    const file = companions[i]
+    extra[i] = metadata.Input(file.name, sha256.digest(file.bytes))
+  end
+  return metadata.SourceRecord(checked.name, self.key, self.sources, self.dependencies, entries(checked), {},
+                               extra as const {metadata.Input})
+end
+
+local const file_limit = 512 * 1024 * 1024
+
+local function Job:cached_file(filename: string): string?
+  checkpoint(self.cancel)
+  case take(self.files:inspect(filename))
+  when file(canonical) then return take<|string|>(self.files:read(canonical, file_limit))
+  else return nil end
+end
+
+-- A certificate is a cache hint, not authority for an import. No private
+-- type or input becomes usable until the container is bound to its companions.
+local function Job:restore(item: resolver.SourceModule, filename: string, recipe: Recipe): backend.ObjectSet?
+  const full = path.join(self.request.output, filename)
+  const bytes? = self:cached_file(full)
+  if not bytes then return nil end
+  const primary = backend.ObjectFile(filename, bytes)
+  const spec = self.services.pack.spec
+  const name = item.checked.name
+  const extra: {backend.ObjectFile} = {}
+  case objects.companions(primary, name, spec, self.reader, self.cancel)
+  when cancelled() then raise Stop.cancelled()
+  when failed() then return nil
+  when ok(expected) then
+    local remaining = file_limit - #bytes
+    for i = 1, #expected do
+      const hint = expected[i]
+      const file = path.join(path.dirname(full), path.from_slash(hint.path))
+      const companion? = self:cached_file(file)
+      if not companion or #companion > remaining then return nil end
+      remaining = remaining - #companion
+      extra[i] = backend.ObjectFile(hint.path, companion)
+    end
+  end
+  const files = backend.ObjectSet(primary, extra as const {backend.ObjectFile}, nil)
+  case objects.restore(files, name, spec, self.reader, self.cancel)
+  when cancelled() then raise Stop.cancelled()
+  when failed() then return nil
+  when ok(saved) then
+    if saved.source_record.recipe ~= recipe.key or #saved.source_record.headers ~= 0 then return nil end
+    if semantic_key(saved.view) ~= self:projection(name).interface_digest then return nil end
+    return files
+  end
+end
+
+local function Job:revalidate()
+  const seen: {string: boolean} = {}
+  const sources = take(resolver.sources(self.files, self.source_roots, self.services.pack.spec.source_label, {}))
+  for i = 1, #self.graph.bindings do
+    checkpoint(self.cancel)
+    const binding = self.graph.bindings[i]
+    const provider? = binding.provider
+    if provider then
+      const filename = provider.canonical_path
+      if not seen[filename] then
+        const bytes = take(self.files:read(filename, file_limit))
+        if sha256.digest(bytes) ~= provider.digest then fail("ChangedInput", "provider changed during build: " .. filename) end
+        seen[filename] = true
+      end
+    else
+      const trees = self.by_name[binding.name].tree.files
+      case take(sources:select(binding.name, self.cancel))
+      when missing() then fail("ChangedInput", "source disappeared during build: " .. binding.name)
+      when selected(selection) then
+        if #selection.files ~= #trees then fail("ChangedInput", "source family changed during build: " .. binding.name) end
+        for j = 1, #trees do
+          const file = trees[j].file
+          const selected = selection.files[j]
+          if file.canonical_path ~= selected.canonical_path or file.display_path ~= selected.display_path or
+             take(self.files:read(file.canonical_path, file_limit)) ~= file.bytes then
+            fail("ChangedInput", "source changed during build: " .. file.display_path)
+          end
+        end
+      end
+    end
+  end
+end

@@ -1,0 +1,41 @@
+-- Compile with only this source root and installed ABI 2 compiler artifacts.
+-- The imported compiler targets ABI 3; the host program itself still runs S0.
+local strings = import "string"
+local analysis = import "titan-compiler.analysis"
+local diagnostic = import "titan-compiler.diagnostic"
+local driver = import "titan-compiler.driver"
+local resolver = import "titan-compiler.resolver"
+local target = import "titan-compiler.target"
+
+local record Active end
+function Active:cancelled(): boolean return false end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then
+    case issues[1].reason
+    when located(problem) then raise problem:format()
+    when external(_, label, message) then raise label .. ": " .. message
+    end
+  when cancelled() then raise "unexpected cancellation" end
+end
+
+function main(_: {string}): integer
+  const layout = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  const destination = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), layout, strings.rep("a", 32))
+  const library = "function answer(): integer return 27 end"
+  const client = [[local m = import "library" function read(): integer return m.answer() end]]
+  const files = resolver.memory({["src/client.titan"] = client, ["src/library.titan"] = library})
+  const compiler = ok(driver.open(driver.Config({"src"}, {}, nil, nil), files, destination))
+  defer compiler:close()
+  const snapshot = ok(compiler:analyze(analysis.Request({"client"}, {}), Active()))
+  if #snapshot.issues ~= 0 or ok(snapshot:checked("client")).name ~= "client" then return 1 end
+  const caret = analysis.Point("src/client.titan", 0, strings.find(client, "answer"))
+  const completion = ok(compiler:complete(analysis.CompletionRequest(snapshot, {}, caret), Active()))
+  if #completion.candidates ~= 1 or completion.candidates[1].name ~= "answer" then return 2 end
+  compiler:close()
+  if snapshot:definition(caret).canonical_path ~= "src/library.titan" then return 3 end
+  return 0
+end

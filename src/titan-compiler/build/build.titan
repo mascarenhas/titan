@@ -1,0 +1,196 @@
+--- Coordinate a single target, from source and provider election to atomic
+-- publication. The session owns reusable services; an invocation owns its
+-- output lock and staging area, even on cancellation or a rejected input.
+local async = import "async"
+local fs = import "fs"
+local path = import "path"
+local strings = import "string"
+local analysis = import "titan-compiler.analysis"
+local backend = import "titan-compiler.backend"
+local browsertrace = import "titan-compiler.browsertrace"
+local cmodel = import "titan-compiler.cmodel"
+local checker = import "titan-compiler.checker"
+local diagnostic = import "titan-compiler.diagnostic"
+local lower = import "titan-compiler.lower"
+local metadata = import "titan-compiler.metadata"
+local objects = import "titan-compiler.objects"
+local physical = import "titan-compiler.physical"
+local resolver = import "titan-compiler.resolver"
+local sha256 = import "titan-compiler.sha256"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+
+union Product
+  objects(static_link: boolean?)
+  library()
+  program(path: string, static_link: boolean)
+  infer(static_link: boolean)
+end
+
+record Request
+  const roots: const {string}
+  const output: string
+  const product: Product
+  const incremental: boolean
+end
+
+record Services
+  const pack: target.TargetPack
+  const emitter: backend.Backend
+  const tools: Tools
+end
+
+interface Tools
+  function lock(output: string, product: Product, cancel: diagnostic.Cancel): diagnostic.Result<|Stage|>
+  function close()
+end
+
+interface Stage
+  function object(name: string, files: backend.ObjectSet, link_files: backend.ObjectSet?, reused: boolean): diagnostic.Result<|string|>
+  function launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
+  function link(product: Product, roots: const {string}, inputs: const {string}, cancel: diagnostic.Cancel,
+                image_key: string?): diagnostic.Result<|const {string}|>
+  function publish(cancel: diagnostic.Cancel): diagnostic.Result<|const {string}|>
+  function close()
+end
+
+record Report
+  const compiled: const {string}
+  const reused: const {string}
+  const rechecked: const {string}
+  const outputs: const {string}
+  const issues: const {diagnostic.Issue}
+end
+
+local union Stop
+  failed(issues: const {diagnostic.Issue})
+  cancelled()
+end
+
+local function issue(stage: diagnostic.Stage, path: string?, label: string, message: string): diagnostic.Issue
+  return diagnostic.Issue(stage, diagnostic.Severity.error(), diagnostic.Reason.external(path, label, message))
+end
+
+local function fail(label: string, message: string)
+  raise Stop.failed({issue(diagnostic.Stage.resolve(), nil, label, message)})
+end
+
+local function checkpoint(cancel: diagnostic.Cancel)
+  if cancel:cancelled() then raise Stop.cancelled() end
+end
+
+local function take<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then raise Stop.failed(issues)
+  when cancelled() then raise Stop.cancelled()
+  end
+end
+
+local record Job
+  const request: Request
+  const services: Services
+  const cancel: diagnostic.Cancel
+  const files: resolver.Files
+  const source_roots: const {string}
+  const stage: Stage
+  const reader: metadata.Reader
+  const graph: resolver.Graph
+  const roots: const {string}
+  const by_name: {string: resolver.SourceModule}
+  const providers: {string: resolver.Provider}
+  const projections: {string: Projection}
+  const modules: {backend.Module}
+  const compiled: {string}
+  const reused: {string}
+  const inputs: {string}
+  const link_key: sha256.Context
+  entry: string?
+  link: boolean
+end
+
+local function Job:compile(item: resolver.SourceModule, recipe: Recipe): backend.ObjectSet
+  const ir = take(lower.build(item.checked, self.cancel))
+  const verified = take(physical.lower(ir, self.cancel))
+  const emitted = take(self.services.emitter:emit(verified, self.cancel))
+  checkpoint(self.cancel)
+  const source_record = recipe:certificate(item.checked, emitted.companions)
+  const sealed = take(objects.seal(emitted, source_record, self.services.pack.spec))
+  self.compiled[#self.compiled + 1] = item.checked.name
+  return sealed
+end
+
+local function Job:object(item: resolver.SourceModule)
+  const recipe = self:recipe(item)
+  const filename = item.unit.output_stem .. ".o"
+  local files: backend.ObjectSet?
+  if self.request.incremental then files = self:restore(item, filename, recipe) end
+  const reused = files ~= nil
+  if files then self.reused[#self.reused + 1] = item.checked.name
+  else files = self:compile(item, recipe) end
+  checkpoint(self.cancel)
+  -- Physical producer filenames never select the cache path. Map the canonical
+  -- logical stem identically for a fresh primary or a restored certificate.
+  const mapped = backend.ObjectSet(backend.ObjectFile(filename, files.primary.bytes), files.companions, files.ir_text)
+  local stripped: backend.ObjectSet?
+  if self.link then
+    stripped = take<|backend.ObjectSet|>(objects.for_link(mapped, self.services.pack.spec))
+    self:hash_object(stripped)
+  end
+  const input = take(self.stage:object(item.checked.name, mapped, stripped, reused))
+  if self.link then self.inputs[#self.inputs + 1] = input end
+end
+
+local function Job:finish(): Report
+  self:plan()
+  for i = 1, #self.graph.ordered do
+    checkpoint(self.cancel)
+    self:object(self.graph.ordered[i])
+  end
+  if self.link then
+    self:external_inputs()
+    local key: string?
+    if self.entry then
+      const modules = self.modules as const {backend.Module}
+      case self.services.pack.spec.object_format when wasm() then key = self.link_key:finish() end
+      const launcher = take(self.services.emitter:launcher(self.entry, modules, self.cancel, key))
+      checkpoint(self.cancel)
+      self.inputs[#self.inputs + 1] = take<|string|>(self.stage:launcher(launcher))
+    end
+    take(self.stage:link(self:product(), self.roots, self.inputs as const {string}, self.cancel, key))
+  end
+  checkpoint(self.cancel)
+  self:revalidate()
+  checkpoint(self.cancel)
+  const outputs = take(self.stage:publish(self.cancel))
+  return Report(self.compiled as const {string}, self.reused as const {string}, {}, outputs, {})
+end
+
+function run(files: resolver.Files, source_roots: const {string}, binary_roots: const {string}, queries: cmodel.Queries?,
+             services: Services, request: Request, cancel: diagnostic.Cancel): diagnostic.Result<|Report|>
+  checkpoint(cancel)
+  const roots = unique_roots(request.roots)
+  if #roots == 0 then fail("MissingRoots", "at least one module name is required") end
+  if request.output == "" then fail("OutputDirectory", "output directory cannot be empty") end
+  const stage = take(services.tools:lock(request.output, request.product, cancel))
+  defer stage:close()
+  checkpoint(cancel)
+  const reader = metadata.reader()
+  const target = services.pack.spec
+  const providers = resolver.Providers(files, binary_roots, target, static_link(request.product), reader)
+  const graph = take(resolver.resolve(files, source_roots, target, analysis.Request(roots, {}), queries, cancel, providers))
+  const problems = graph:diagnostics()
+  if #problems > 0 then return diagnostic.Result.failed(problems) end
+  const job: Job = {
+    request = request, services = services, cancel = cancel, files = files, source_roots = source_roots, stage = stage, reader = reader,
+    graph = graph, roots = roots, by_name = {}, providers = {}, projections = {}, modules = {}, compiled = {},
+    reused = {}, inputs = {}, link_key = sha256.Context(), entry = nil, link = true,
+  }
+  return diagnostic.Result.ok(job:finish())
+catch
+  if not (error is Stop) then raise end
+  case error as Stop
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+end

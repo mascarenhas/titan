@@ -1,0 +1,160 @@
+--- Public entry point shared by the editor, CLI and embedding hosts. A
+-- session owns its services, but never the caller's filesystem or a snapshot.
+local analysis = import "titan-compiler.analysis"
+local build = import "titan-compiler.build"
+local cmodel = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local parser = import "titan-compiler.parser"
+local resolver = import "titan-compiler.resolver"
+local source = import "titan-compiler.source"
+local syntax = import "titan-compiler.syntax"
+local targets = import "titan-compiler.target"
+
+record Config
+  const source_roots: const {string}
+  const binary_roots: const {string}
+  const queries: cmodel.Queries?
+  const services: build.Services?
+end
+
+local record Generation
+  const analysis: analysis.Analysis
+  const graph: resolver.Graph
+end
+
+record Session
+  local const config: Config
+  local const files: resolver.Files
+  local const target: targets.TargetSpec
+  local current: Generation?
+  local busy: boolean
+  local closed: boolean
+end
+
+local function refused<|T|>(label: string, reason: string): diagnostic.Result<|T|>
+  return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
+                                    diagnostic.Reason.external(nil, label, reason))})
+end
+
+local function same_profile(a: targets.Profile, b: targets.Profile): boolean
+  case a
+  when production() then case b when production() then return true end
+  when validation() then case b when validation() then return true end
+  end
+  return false
+end
+
+local function matches(a: targets.TargetSpec, b: targets.TargetSpec): boolean
+  if a == b then return true end
+  if a.abi_key ~= b.abi_key or a.abi_revision ~= b.abi_revision or a.triple ~= b.triple or a.cpu ~= b.cpu or
+     a.data_layout ~= b.data_layout or a.pointer_bits ~= b.pointer_bits or a.long_bits ~= b.long_bits or
+     a.little_endian ~= b.little_endian or #a.features ~= #b.features or not same_profile(a.profile, b.profile) then
+    return false
+  end
+  for i = 1, #a.features do if a.features[i] ~= b.features[i] then return false end end
+  return true
+end
+
+--- Ownership transfers only after a successful open. Services are optional;
+-- without them the session can parse, analyze and complete, but cannot build.
+function open(config: Config, files: resolver.Files, target: targets.TargetSpec): diagnostic.Result<|Session|>
+  if target.abi_revision ~= 3 or #target.abi_key ~= 32 then return refused("TargetABI", "expected an ABI 3 destination") end
+  if config.queries and not matches(target, config.queries:destination()) then
+    return refused("QueryTarget", "C query service does not describe the session destination")
+  end
+  if config.services and not matches(target, config.services.pack.spec) then
+    return refused("BuildTarget", "build services do not describe the session destination")
+  end
+  return diagnostic.Result.ok({config = config, files = files, target = target, current = nil, busy = false, closed = false})
+end
+
+local function Session:release()
+  self.current = nil
+  const services? = self.config.services
+  if self.config.queries then defer self.config.queries:close() end
+  if services then
+    defer services.emitter:close()
+    services.tools:close()
+  end
+end
+
+--- Closing during a suspended operation requests its cancellation. Never
+-- release a worker or stage out from under its active request.
+function Session:close()
+  if self.closed then return end
+  self.closed = true
+  if not self.busy then self:release() end
+end
+
+local record Cancellation
+  const session: Session
+  const request: diagnostic.Cancel
+end
+
+function Cancellation:cancelled(): boolean
+  return self.session.closed or self.request:cancelled()
+end
+
+local function Session:finish()
+  self.busy = false
+  if self.closed then self:release() end
+end
+
+-- Reject overlapping use instead of waiting from inside a reentrant callback.
+-- Each other session is independent and may execute while this one suspends.
+local function perform<|T|>(session: Session, cancel: diagnostic.Cancel,
+                           action: function(diagnostic.Cancel): diagnostic.Result<|T|>): diagnostic.Result<|T|>
+  if session.closed then return refused("SessionClosed", "compiler session is closed") end
+  if session.busy then return refused("SessionBusy", "compiler session already has an active request") end
+  session.busy = true
+  defer session:finish()
+  const token = Cancellation(session, cancel)
+  if token:cancelled() then return diagnostic.Result.cancelled() end
+  return action(token)
+end
+
+function Session:parse(file: source.SourceFile, cancel: diagnostic.Cancel): diagnostic.Result<|syntax.FileSyntax|>
+  return perform(self, cancel, function(token: diagnostic.Cancel): diagnostic.Result<|syntax.FileSyntax|>
+    return parser.parse_request(file, token)
+  end)
+end
+
+function Session:analyze(request: analysis.Request, cancel: diagnostic.Cancel): diagnostic.Result<|analysis.Analysis|>
+  return perform(self, cancel, function(token: diagnostic.Cancel): diagnostic.Result<|analysis.Analysis|>
+    const config = self.config
+    local providers: resolver.Providers?
+    if #config.binary_roots > 0 then
+      providers = resolver.Providers(self.files, config.binary_roots, self.target, false, metadata.reader())
+    end
+    case resolver.resolve(self.files, config.source_roots, self.target, request, config.queries, token, providers)
+    when cancelled() then return diagnostic.Result.cancelled()
+    when failed(issues) then return diagnostic.Result.failed(issues)
+    when ok(graph) then
+      local generation = 1
+      if self.current then generation = self.current.analysis.generation + 1 end
+      const snapshot = graph:snapshot(generation)
+      if token:cancelled() then return diagnostic.Result.cancelled() end
+      self.current = Generation(snapshot, graph)
+      return diagnostic.Result.ok(snapshot)
+    end
+  end)
+end
+
+function Session:complete(request: analysis.CompletionRequest, cancel: diagnostic.Cancel): diagnostic.Result<|analysis.Completion|>
+  return perform(self, cancel, function(token: diagnostic.Cancel): diagnostic.Result<|analysis.Completion|>
+    const current? = self.current
+    if not current or request.base ~= current.analysis then
+      return refused("StaleGeneration", "completion must use this session's current analysis")
+    end
+    return current.graph:complete(request, token)
+  end)
+end
+
+function Session:build(request: build.Request, cancel: diagnostic.Cancel): diagnostic.Result<|build.Report|>
+  return perform(self, cancel, function(token: diagnostic.Cancel): diagnostic.Result<|build.Report|>
+    const config = self.config
+    if not config.services then return refused("AnalysisOnly", "this compiler session has no build services") end
+    return build.run(self.files, config.source_roots, config.binary_roots, config.queries, config.services, request, token)
+  end)
+end

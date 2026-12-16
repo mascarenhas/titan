@@ -1,0 +1,234 @@
+-- Staging files live on the same filesystem as their final paths. Backups
+-- remain private until every rename succeeds, including the final provider.
+local function absolute(filename: string): string
+  if path.is_absolute(filename) then return path.normalize(filename) end
+  return path.join(fs.pwd(), filename)
+end
+
+local function directory(name: string)
+  const info? = fs.stat(name)
+  if info then
+    if info.kind ~= "directory" then fail("NotDirectory", "expected output directory: " .. name) end
+    return
+  end
+  const parent = path.dirname(name)
+  if parent ~= name then directory(parent) end
+  fs.mkdir(name)
+catch
+  if not (error is async.OperationError) then raise end
+  if (error as async.OperationError).name ~= "EEXIST" then raise end
+  const current? = fs.stat(name)
+  if not current or current.kind ~= "directory" then raise end
+end
+
+local function guarded<|T|>(phase: diagnostic.Stage, filename: string?, action: function(): T): diagnostic.Result<|T|>
+  return diagnostic.Result.ok(action())
+catch
+  if error is Stop then
+    case error as Stop
+    when failed(issues) then return diagnostic.Result.failed(issues)
+    when cancelled() then return diagnostic.Result.cancelled()
+    end
+  end
+  if not (error is async.OperationError) then raise end
+  const err: async.OperationError = error
+  return diagnostic.Result.failed({issue(phase, filename, "BuildIO", err.operation .. ": " .. err.name .. ": " .. err.message)})
+end
+
+local record Host
+  const pack: target.TargetPack
+  const tools: target.Toolchain
+  const optimizer: string
+  const browser_sdk: string
+  closed: boolean
+end
+
+--- Native tools are resolved by the host. For a compiler image, no tool
+-- path crosses the host boundary; the installed binding pins its own tools.
+function tools(pack: target.TargetPack, chain: target.Toolchain, optimizer: string, browser_sdk: string): Tools
+  return Host(pack, chain, optimizer, browser_sdk, false)
+end
+
+function Host:close()
+  self.closed = true
+end
+
+local record Pending
+  const staged: string
+  const final: string
+  const backup: string
+  saved: boolean
+  installed: boolean
+end
+
+local record Transaction
+  const host: Host
+  const root: string
+  const cancel: diagnostic.Cancel
+  const release: function()
+  const temporary: {string}
+  const pending: {Pending}
+  const outputs: {string}
+  const taken: {string: boolean}
+  const parts: {string: const {string}}
+  const symbols: {string}
+  published: boolean
+  closed: boolean
+end
+
+local const lock_name = ".titan-build.lock"
+local const marker_name = ".titan-target"
+
+local function target_marker(root: string, label: target.SourceLabel, create: boolean)
+  const filename = path.join(root, marker_name)
+  const marker? = fs.lstat(filename)
+  const expected = strings.sub(label:suffixes(false)[1], 2) .. "\n"
+  if marker then
+    if marker.kind ~= "file" or marker.size ~= #expected or fs.read_file(filename) ~= expected then
+      fail("OutputTarget", "output directory belongs to a different target: " .. root)
+    end
+  elseif create and expected == "browser\n" then
+    const names = fs.list(root)
+    for i = 1, #names do
+      if names[i] ~= lock_name then fail("OutputTarget", "nonempty browser output directory has no target marker: " .. root) end
+    end
+    fs.write_file(filename, "browser\n")
+  end
+end
+
+function Host:lock(output: string, product: Product, cancel: diagnostic.Cancel): diagnostic.Result<|Stage|>
+  return guarded<|Stage|>(diagnostic.Stage.publish(), output, function(): Stage
+    if self.closed then fail("ToolsClosed", "build tool service is closed") end
+    checkpoint(cancel)
+    const root = absolute(output)
+    directory(root)
+    const domains = {root}
+    case product
+    when program(filename) then
+      const other = path.dirname(absolute(filename))
+      if other ~= root then directory(other); domains[2] = other end
+    end
+    const release = acquire(domains, cancel)
+    local committed = false
+    defer do if not committed then release() end end
+    for i = 1, #domains do target_marker(domains[i], self.pack.spec.source_label, i == 1) end
+    checkpoint(cancel)
+    const tx = Transaction(self, root, cancel, release, {}, {}, {}, {}, {}, {}, false, false)
+    committed = true
+    return tx
+  end)
+end
+
+local function Transaction:scratch(parent: string): string
+  directory(parent)
+  -- mkdir is exclusive. No file is opened by a guessed temporary name, even
+  -- when an interrupted prior process left its own staging area behind.
+  const probe = fs.tmpname()
+  defer fs.unlink(probe)
+  const dir = path.join(parent, ".titan-stage-" .. path.basename(probe))
+  fs.mkdir(dir)
+  self.temporary[#self.temporary + 1] = dir
+  return dir
+end
+
+local function Transaction:reserve(final: string): string
+  const destination = absolute(final)
+  if self.taken[destination] or path.basename(destination) == lock_name or path.basename(destination) == marker_name then
+    fail("OutputCollision", "conflicting output path: " .. destination)
+  end
+  self.taken[destination] = true
+  const dir = self:scratch(path.dirname(destination))
+  const staged = path.join(dir, "new")
+  const index = #self.pending + 1
+  self.pending[index] = Pending(staged, destination, path.join(dir, "old"), false, false)
+  self.outputs[index] = destination
+  return staged
+end
+
+local function remove_tree(dir: string)
+  const files = fs.list(dir)
+  for i = 1, #files do
+    const name = path.join(dir, files[i])
+    const stat? = fs.lstat(name)
+    if stat then
+      if stat.kind == "directory" then remove_tree(name) else fs.unlink(name) end
+    end
+  end
+  fs.rmdir(dir)
+end
+
+local function Transaction:rollback()
+  for i = #self.pending, 1, -1 do
+    const item = self.pending[i]
+    if item.installed then fs.unlink(item.final); item.installed = false end
+    if item.saved then fs.rename(item.backup, item.final); item.saved = false end
+  end
+end
+
+function Transaction:close()
+  if self.closed then return end
+  self.closed = true
+  defer self.release()
+  if not self.published then self:rollback() end
+  for i = #self.temporary, 1, -1 do remove_tree(self.temporary[i]) end
+end
+
+function Transaction:publish(cancel: diagnostic.Cancel): diagnostic.Result<|const {string}|>
+  return guarded<|const {string}|>(diagnostic.Stage.publish(), self.root, function(): const {string}
+    if self.closed or self.published then fail("BuildClosed", "stage is no longer open") end
+    for i = 1, #self.pending do
+      checkpoint(cancel)
+      const item = self.pending[i]
+      const old? = fs.lstat(item.final)
+      if old then
+        if old.kind ~= "file" then fail("OutputKind", "cannot replace non-regular output: " .. item.final) end
+        fs.rename(item.final, item.backup)
+        item.saved = true
+      end
+      fs.rename(item.staged, item.final)
+      item.installed = true
+    end
+    checkpoint(cancel)
+    self.published = true
+    return self.outputs as const {string}
+  end)
+end
+
+function Transaction:object(name: string, files: backend.ObjectSet, link_files: backend.ObjectSet?, reused: boolean): diagnostic.Result<|string|>
+  return guarded<|string|>(diagnostic.Stage.publish(), files.primary.name, function(): string
+    checkpoint(self.cancel)
+    const final = path.join(self.root, files.primary.name)
+    if not reused then
+      const folder = path.dirname(final)
+      for i = 1, #files.companions do
+        const file = files.companions[i]
+        fs.write_file(self:reserve(path.join(folder, path.from_slash(file.name))), file.bytes)
+      end
+      if files.ir_text then fs.write_file(self:reserve(strings.sub(final, 1, -3) .. ".ll"), files.ir_text) end
+      fs.write_file(self:reserve(final), files.primary.bytes)
+    end
+    if not link_files then return final end
+    const dir, stem = self:scratch(self.root), mangle(name)
+    const primary = path.join(dir, stem .. ".o")
+    fs.write_file(primary, link_files.primary.bytes)
+    self.symbols[#self.symbols + 1] = stem
+    if #link_files.companions > 0 then
+      const companions: {string} = {}
+      for i = 1, #link_files.companions do
+        companions[i] = path.join(dir, stem .. ".part" .. i .. ".o")
+        fs.write_file(companions[i], link_files.companions[i].bytes)
+      end
+      self.parts[primary] = companions as const {string}
+    end
+    return primary
+  end)
+end
+
+function Transaction:launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
+  return guarded<|string|>(diagnostic.Stage.link(), file.name, function(): string
+    checkpoint(self.cancel)
+    const temporary = path.join(self:scratch(self.root), "launcher.o")
+    fs.write_file(temporary, file.bytes)
+    return temporary
+  end)
+end
