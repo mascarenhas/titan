@@ -44,8 +44,8 @@ local function checked(result: checker.Check): checker.CheckedModule
   return result.checked
 end
 
-local function transport(text: string): checker.Imported
-  const provider = checked(inspect("utils", text, {}))
+local function transport(text: string, imports: (const {checker.Imported})?): checker.Imported
+  const provider = checked(inspect("utils", text, imports or {}))
   const bytes = ok(metadata.encode_public(provider:declared_interface(), destination()))
   const reader = metadata.reader()
   const restored = ok(metadata.read_public(bytes, "utils", destination(), reader, Running()))
@@ -53,11 +53,60 @@ local function transport(text: string): checker.Imported
   const public_digest = ok(metadata.checksum(bytes, false))
   case provider:source_view()
   when source(_, private) then
-    const receipt = metadata.SourceRecord("utils", d, {}, {}, private, {}, {})
-    const saved = ok(metadata.encode_source(receipt, destination(), public_digest, d))
+    const dependencies: {metadata.Dependency} = {}
+    for i = 1, #restored.imports do
+      const dep = restored.imports[i]
+      dependencies[i] = metadata.Dependency(dep.name, dep.source_required, d, d, d)
+    end
+    const receipt = metadata.SourceRecord("utils", d, {}, dependencies as const {metadata.Dependency},
+                                           private, {}, {})
+    const saved = ok(metadata.encode_source(receipt, destination(), public_digest, d, restored))
     const paired = ok(metadata.read_source(saved, "utils", destination(), public_digest, d, reader, Running(), restored))
     return checker.Imported.source(restored, paired.private_entries, {}, {})
   else raise "missing private view" end
+end
+
+function test_private_statics_on_public_generic_owners(_: test.Context)
+  const restored = transport([[record Box<|T|> const item:T end
+union Choice<|T|> ok(T) end
+local function Box.version():integer return 1 end
+local function Box.id<|U|>(x:U):U return x end
+local function Choice.version():integer return 2 end]])
+  case restored
+  when source(public, private) then
+    test.assert(#public.exports == 2 and #private == 3)
+    test.assert(private[1]:name() == "Box.version" and private[3]:name() == "Choice.version")
+    test.assert(private[2]:scheme().binder.arity == 1 and private[2]:scheme().parameters[1].name == "U")
+  else raise "lost private statics" end
+end
+
+local function check_carrier(restored: checker.Imported, module: string)
+  case restored
+  when source(_, private) then
+    test.assert(#private == 1)
+    case private[1]
+    when func(method) then
+      test.assert(method:qualified_name() == "Box.get")
+      case method.declared.results[1]
+      when parameter(binder, ordinal) then test.assert(binder.name == "Box" and ordinal == 0)
+      else raise "lost the nominal binder" end
+      case method.erased.results[1]
+      when nominal(owner, args) then
+        test.assert(owner.module == module and owner.name == "Read" and #args == 0)
+      else raise "lost the erased constraint carrier" end
+    else raise "lost private method" end
+  else raise "lost source projection" end
+end
+
+function test_private_method_inherits_generic_interface_constraint(_: test.Context)
+  const read = "interface Read<|A|> function read(): A end"
+  const method = " local function Box:get(): T return self.item end"
+  check_carrier(transport(read .. " record Box<|T: Read<|integer|>|> const item: T end" .. method), "utils")
+  const dep = checked(inspect("dep", read, {}))
+  const imported = ok(metadata.read_public(ok(metadata.encode_public(dep:declared_interface(), destination())),
+                                            "dep", destination(), metadata.reader(), Running()))
+  const text = "local d = import 'dep' record Box<|T: d.Read<|integer|>|> const item: T end" .. method
+  check_carrier(transport(text, {checker.Imported.public(imported)}), "dep")
 end
 
 local function returned_call(module: checker.CheckedModule): checker.CallPlan

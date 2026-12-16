@@ -60,7 +60,16 @@ local function Surface:parameter(binder: types.Binder, ordinal: integer, name: s
     end
   end
   if #scheme.parameters ~= binder.arity then invalid("scheme arity mismatch") end
-  if name and name ~= scheme.parameters[ordinal + 1].name then invalid("wrong parameter diagnostic name") end
+  const parameter = scheme.parameters[ordinal + 1]
+  if name and name ~= parameter.name then invalid("wrong parameter diagnostic name") end
+  -- The only applied occurrence of an imported carrier can be in the
+  -- public owner's bound. Its erased occurrence on the private page must
+  -- still agree with that arity, even when the owner is defined elsewhere.
+  if self.owners.complement and scheme == self.inherited and parameter.constraint then
+    case parameter.constraint
+    when nominal(owner, args) then self.owners:check(owner, #args)
+    end
+  end
 end
 
 local function owned_element(storage: cmodel.CType): cmodel.CType

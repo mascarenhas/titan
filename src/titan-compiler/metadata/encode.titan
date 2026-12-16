@@ -233,10 +233,18 @@ local function write_public(view: types.InterfaceSnapshot, target: targets.Targe
 end
 
 local function write_source(item: SourceRecord, target: targets.TargetSpec, public_digest: string,
-                            object_digest: string): string
+                            object_digest: string, public_view: types.InterfaceSnapshot?): string
   destination(target)
   valid_binding(private_kind, public_digest, object_digest)
-  const pool = new_pool(validate_source(item, nil), target)
+  if public_view and public_view.abi_key ~= target.abi_key then invalid("incompatible metadata target") end
+  -- Only carry the arity facts into the private pool, never the public
+  -- strings or owner rows. A public constraint can be the only applied
+  -- occurrence of an imported Interface erased in a private signature.
+  local known: {string: integer}? = nil
+  if public_view and #item.private_entries > 0 then
+    known = validate_public(public_view, target, nil).arities
+  end
+  const pool = new_pool(validate_source(item, nil, nil, public_view, known), target)
   const out = Envelope({}, {}, 0, 0)
   declarations(out, pool, item.private_entries, false)
   section(out, 6, {item.recipe} as const {string}, function (rows: const {string}): string

@@ -136,8 +136,72 @@ local function check_interface(owner: types.Owner, fields: const {types.Field}, 
   end
 end
 
+-- A private record or union can complete its own public projection; no
+-- other declaration may replace a name in the same namespace. Constructor
+-- names are values, but Interface names and aliases are type-only.
+local function disjoint(values: {string: types.Export}, name: string, overlay: types.Export?)
+  const existing? = values[name]
+  if existing and existing ~= overlay then invalid("private declaration shadows a public value") end
+end
+
+local function check_member(symbol: types.Callable, fields: {string: {string: boolean}})
+  if symbol.owner then
+    const names? = fields[symbol.owner.name]
+    if names and names[symbol.name] then invalid("member conflicts with field") end
+  end
+end
+
+local function paired_declarations(view: types.InterfaceSnapshot, named: {string: types.Export},
+                                   values: {string: types.Export}, fields: {string: {string: boolean}},
+                                   cancel: diagnostic.Cancel?, graph: Graph?): {string: types.Export}
+  const complement: {string: types.Export} = {}
+  if graph then graph.job:charge(#view.exports, #view.exports * 128) end
+  for i = 1, #view.exports do
+    if i % 128 == 1 then checkpoint(cancel) end
+    const entry = view.exports[i]
+    case entry
+    when record_type(owner, visible, _, ctor) then
+      const full? = named[owner.name]
+      if full then
+        case full when record_type() then else invalid("private declaration shadows a public type") end
+      else
+        if graph then graph.job:charge(#visible, #visible * 64) end
+        fields[owner.name] = field_names(visible, false)
+      end
+      complement[owner.name] = entry
+      disjoint(values, owner.name, full)
+      if ctor then
+        disjoint(values, ctor:qualified_name(), full)
+        check_member(ctor, fields)
+      end
+    when union_type(owner, variants) then
+      const full? = named[owner.name]
+      if full then
+        case full when union_type() then else invalid("private declaration shadows a public type") end
+      end
+      complement[owner.name] = entry
+      disjoint(values, owner.name, full)
+      if graph then graph.job:charge(#variants, #variants * 64) end
+      for j = 1, #variants do
+        disjoint(values, variants[j].constructor:qualified_name(), full)
+      end
+    when interface_type(owner) then
+      if named[owner.name] then invalid("private declaration shadows a public type") end
+      complement[owner.name] = entry
+    when alias(name) then
+      if named[name] then invalid("private declaration shadows a public type") end
+    when func(symbol) then
+      disjoint(values, symbol:qualified_name(), nil)
+      check_member(symbol, fields)
+    when variable(name) then disjoint(values, name, nil)
+    end
+  end
+  return complement
+end
+
 local function check_declarations(module: string, items: const {types.Export}, public: boolean,
-                                  cancel: diagnostic.Cancel?): {string: types.Export}
+                                  cancel: diagnostic.Cancel?, paired: types.InterfaceSnapshot?,
+                                  graph: Graph?): ({string: types.Export}, {string: types.Export}?)
   identifier(module, true)
   const named: {string: types.Export} = {}
   const values: {string: types.Export} = {}
@@ -185,16 +249,17 @@ local function check_declarations(module: string, items: const {types.Export}, p
       check_interface(owner, fields, methods)
     end
   end
+  local complement: {string: types.Export}? = nil
+  if paired then
+    if paired.name ~= module then invalid("source record owner mismatch") end
+    if #items > 0 then complement = paired_declarations(paired, named, values, member_fields, cancel, graph) end
+  end
   for i = 1, #items do
     case items[i]
-    when func(symbol) then
-      if symbol.owner then
-        const fields? = member_fields[symbol.owner.name]
-        if fields and fields[symbol.name] then invalid("member conflicts with field") end
-      end
+    when func(symbol) then check_member(symbol, member_fields)
     end
   end
-  return named
+  return named, complement
 end
 
 local function aligned(n: integer): boolean
@@ -324,9 +389,9 @@ local function check_inputs(items: const {Input}, cancel: diagnostic.Cancel?)
 end
 
 local function validate_source(item: SourceRecord, cancel: diagnostic.Cancel?, graph: Graph?,
-                               public_view: types.InterfaceSnapshot?): Owners
+                               public_view: types.InterfaceSnapshot?, known: {string: integer}?): Owners
   valid_digest(item.recipe)
-  const named = check_declarations(item.name, item.private_entries, false, cancel)
+  const named, complement? = check_declarations(item.name, item.private_entries, false, cancel, public_view, graph)
   const modules: {string: boolean} = {}
   check_inputs(item.sources, cancel)
   check_inputs(item.companions, cancel)
@@ -349,21 +414,7 @@ local function validate_source(item: SourceRecord, cancel: diagnostic.Cancel?, g
       valid_digest(observation.digest)
     elseif observation.digest then invalid("digest without a resolved header") end
   end
-  local complement: {string: types.Export}? = nil
-  if public_view then
-    if public_view.name ~= item.name then invalid("source record owner mismatch") end
-    complement = {}
-    for i = 1, #public_view.exports do
-      if i % 128 == 1 then checkpoint(cancel) end
-      const item = public_view.exports[i]
-      case item
-      when record_type(owner) then complement[owner.name] = item
-      when union_type(owner) then complement[owner.name] = item
-      when interface_type(owner) then complement[owner.name] = item
-      end
-    end
-  end
-  const scope = Owners(item.name, false, named, modules, {}, complement, graph)
+  const scope = Owners(item.name, false, named, modules, known or {}, complement, graph)
   scope:validate(item.private_entries, cancel)
   return scope
 end

@@ -53,10 +53,10 @@ local function Pool:add_owner(owner: types.Owner?, arity: integer?)
     end
     return
   end
-  self.scope:check(owner)
+  self.scope:check(owner, arity)
   self:add(owner.module)
   self:add(owner.name)
-  const shell = Shell(owner, arity, 0)
+  const shell = Shell(owner, self.scope.arities[key], 0)
   self.owners[#self.owners + 1] = shell
   self.shells[key] = shell
 end

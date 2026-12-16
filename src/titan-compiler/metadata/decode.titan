@@ -231,9 +231,9 @@ function encode_public(view: types.InterfaceSnapshot, target: targets.TargetSpec
 end
 
 function encode_source(source_record: SourceRecord, target: targets.TargetSpec, public_digest: string,
-                       object_digest: string): diagnostic.Result<|string|>
+                       object_digest: string, public_view: types.InterfaceSnapshot?): diagnostic.Result<|string|>
   return guarded(source_record.name, function (): string
-    return write_source(source_record, target, public_digest, object_digest)
+    return write_source(source_record, target, public_digest, object_digest, public_view)
   end)
 end
 

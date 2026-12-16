@@ -107,10 +107,19 @@ carry complete, ordered fields and method declarations. Neither use-site
 witnesses nor adjustment plans enter this inventory.
 
 An explicit source import can see the full declaration with private fields
-or interleaved private variants. During object restoration the validated
-public view closes the source view's owner scopes. Both projections must
-agree on the visible logical indexes, public variant tags, declarations and
-schemes. A private method cannot invent its owner's generic parameters.
+or interleaved private variants. The producer passes the final public view
+to `objects.seal` and `metadata.encode_source`. Only the arities of owners
+used on the private side enter its shell table. This includes a static's
+generic owner and an erased Interface whose only application occurs in a
+public constraint. No newly written bytes need decoding to seal an object.
+
+On restoration the checked public view closes the private owner scopes.
+The same declaration names may overlap only for a record or union and
+its complete source projection. Both must agree on visible field indexes,
+variant tags, declarations and schemes. Record fields and methods cannot
+collide across the two views. An Interface and a value may share a name
+because they inhabit separate namespaces. A private method cannot invent
+its owner's generic parameters.
 Record `new` overrides are ordinary static callables; only a generated
 constructor must match the fields and return its own applied owner.
 

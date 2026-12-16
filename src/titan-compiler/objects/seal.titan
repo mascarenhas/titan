@@ -112,12 +112,13 @@ end
 
 --- Attach exactly one record, bound to the primary and ordered companions.
 function seal(files: backend.ObjectSet, source_record: metadata.SourceRecord,
-              target: targets.TargetSpec): diagnostic.Result<|backend.ObjectSet|>
+              target: targets.TargetSpec, public_view: types.InterfaceSnapshot?): diagnostic.Result<|backend.ObjectSet|>
   return protect(files.primary.name, function (): backend.ObjectSet
     const original = bind(files, target, source_record.name, Budget(nil, nil, 0, 0))
     if original.image.private_bytes then reject("primary is already sealed") end
     match_inputs(original.inputs, source_record.companions)
-    const encoded = take(metadata.encode_source(source_record, target, original.public_digest, original.object_digest))
+    const encoded = take(metadata.encode_source(source_record, target, original.public_digest,
+                                                original.object_digest, public_view))
     return transform(files, original, target, encoded)
   end)
 end
