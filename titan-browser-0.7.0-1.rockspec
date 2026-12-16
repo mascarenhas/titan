@@ -1,0 +1,37 @@
+rockspec_format = "3.0"
+package = "titan-browser"
+version = "0.7.0-1"
+source = {
+   url = "file://titan-browser-0.7.0-1.tar.gz",
+   dir = "titan-browser-0.7.0-1"
+}
+description = {
+   summary = "The Titan WebAssembly/browser target SDK",
+   detailed = [[
+      Builds the browser Lua runtime, standard and compiler providers,
+      generated-image loader support, runner and SQLite service. Requires
+      the matching native Titan, wasi-sdk 34, Binaryen 133 and Node 26.
+   ]],
+   homepage = "https://titan-lang.dev",
+   license = "MIT"
+}
+supported_platforms = { "linux" }
+dependencies = {
+   "lua ~> 5.5",
+   "titan == 0.7.0-1"
+}
+hooks = {
+   post_install = '"$(LUA)" "$(PREFIX)/installer/titan_install.lua" publish "$(PREFIX)" "$(SCRIPTS_DIR)/.." "$(LUA_DIR)" "$(LUA_BINDIR)/luarocks"'
+}
+build = {
+   type = "make",
+   build_target = "browser-sdk",
+   install_target = "install-browser-sdk",
+   variables = {
+      PREFIX = "$(LUA_DIR)",
+      ROCKS_TREE = "$(SCRIPTS_DIR)/..",
+      ROCK_LUA = "$(LUA)"
+   },
+   install_variables = { INST_PREFIX = "$(PREFIX)" },
+   copy_directories = { "LICENSES" }
+}
