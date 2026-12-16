@@ -1,0 +1,87 @@
+-- The module-local getter is a non-interposable, image-specific identity.
+-- Neither its module state nor the address of a lexical C local crosses the
+-- public C ABI except inside a runtime-validated publication/token pair.
+local function Flow:scope_address(place: tir.ScopePlace): integer
+  const image = self.image
+  case place
+  when local_storage(home) then return self:local_address(home)
+  when owned_storage(owner) then return self:borrow(owner)
+  when field(owner, field) then
+    case image:field_storage(owner.ty, field)
+    when native(offset) then return image:payload(self.values[owner], offset)
+    else raise located(owner.span, "scope storage must be embedded in native payload") end
+  end
+end
+
+local function Flow:publish_scope(place: tir.ScopePlace, output: tir.Def): integer
+  const image, saved = self.image, self.frame.publications[output]
+  const address = self:scope_address(place)
+  const token = image:c_object(c_type_of(output.ty))
+  const slot = image:offset(self.environment, saved.saved)
+  image:store(slot, address, image.pointer_bytes)
+  image:helper(abi.Helper.scope_publish(), {self.state, self.values[self.owner], address,
+               image.scope_identity, self:offset(saved.slot)})
+  -- titan_scope consists solely of its token. Snapshot its full destination
+  -- object representation before evaluating any of the user's body.
+  const snapshot = image:offset(slot, 8)
+  image:copy_bytes(snapshot,address,token.size)
+  return snapshot
+end
+
+local function Flow:scope_token(place: tir.ScopePlace, ty: types.Type): integer
+  return self.image:load_c(self:scope_address(place), self.image:c_object(c_type_of(ty)), 1)
+end
+
+local function Flow:retract_scope(token: tir.Def): integer
+  const saved = self.frame.publications[token]
+  const slot = self.image:offset(self.environment, saved.saved)
+  return self.image:helper(abi.Helper.scope_retract(), {self.state, self.image:pointer(slot,0), self.image:offset(slot,8)})
+end
+
+local function Flow:adoption_environment(): integer
+  return self.values[self.frame.ir.entry:body().parameters[4]]
+end
+
+local function Flow:leave_adoption(disposition: integer)
+  const image = self.image
+  if self.base ~= 0 then image:external("titan_values_close", void, {ptr, image.size_type}, {self.state, self.base}) end
+  image:ret(image:int(disposition))
+end
+
+-- Only the runtime guard calls setjmp. This frame keeps borrowed addresses
+-- and a separate result object; failure never reads an indeterminate result.
+local function Flow:adopt(token: tir.Def, helper: types.Callable, captures: const {tir.Home}, done: tir.Edge?,
+                          returned: tir.ExitEdge?, refused: tir.Edge, span: source.Span)
+  const image = self.image
+  const env = image:storage((1 + #captures) * image.pointer_bytes, image.pointer_bytes)
+  local output = image:none()
+  local layout: CObject?
+  if returned and #returned.produced ~= 0 then
+    layout = image:c_object(c_type_of(returned.produced[1].ty))
+    output = image:storage(layout.size, layout.align)
+  end
+  image:store(env, output, image.pointer_bytes)
+  for i = 1, #captures do
+    image:store(image:offset(env, i * image.pointer_bytes), self:local_address(captures[i]), image.pointer_bytes)
+  end
+  const reserve = image:external("titan_scope_reserve", i32, {}, {})
+  const status = image:helper(abi.Helper.adopt_invoke(), {self.values[token],image.scope_identity,
+                        reserve,image:address(image.adopters[helper]),env})
+  image:location(self.body_scope, span)
+  if returned then
+    const deliver, rest = image:block(self.fn), image:block(self.fn)
+    image:branch(image:binary(eq, status, image:int(1)), deliver, rest)
+    image:position(deliver)
+    image:location(self.body_scope, span)
+    if layout then
+      if layout.memory == void then self.values[returned.produced[1]] = output
+      else self.values[returned.produced[1]] = image:load_c(output, layout, nil) end
+    end
+    image:jump(self:edge(deliver, returned.continuation))
+    image:position(rest)
+    image:location(self.body_scope, span)
+  end
+  if done then
+    image:branch(image:binary(eq, status, image:int(0)), self:edge(image.current, done), self:edge(image.current, refused))
+  else image:jump(self:edge(image.current, refused)) end
+end

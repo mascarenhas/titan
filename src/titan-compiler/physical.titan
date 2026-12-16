@@ -116,6 +116,7 @@ end
 local function check_entry(fn: tir.Func, sig: abi.Signature)
   case fn.role
   when raw() then return
+  when adopt() then return
   when initializer() then
   when body() then
   when lambda() then
@@ -146,6 +147,21 @@ local function output_rep(op: tir.Op, span: source.Span): abi.Rep?
   when cell_capture() then
   when cell_set() then
   when cell_get() then
+  when c_global() then
+  when c_global_address() then
+  when c_reference() then
+  when c_member() then
+  when c_field_address() then
+  when c_binary() then
+  when c_unary() then
+  when c_compare() then
+  when c_truth() then
+  when lua_state() then
+  when module_self() then
+  when record_field() then
+  when embedded() then
+  when scope_token() then
+  when scope_retract() then
   when borrow() then
   when c_storage() then
   when c_subarray() then
@@ -192,6 +208,10 @@ local function output_rep(op: tir.Op, span: source.Span): abi.Rep?
     when wrap() then
     when test() then
     when foreign() then
+    when to_tvalue() then
+    when to_udata() then
+    when from_tvalue() then
+    when from_udata() then
     else raise unsupported(span, "a non-scalar conversion")
     end
   else raise unsupported(span, "this operation")
@@ -269,6 +289,7 @@ local function Graph:declare(block: tir.Block, body: tir.Body)
     when gc_poll() then
     when allocate_c() then
     when c_index() then
+    when scope_publish() then
     when instantiate() then
     when from_foreign() then
     when raw_call() then
@@ -293,6 +314,7 @@ local function Graph:declare(block: tir.Block, body: tir.Body)
     self:produced(normal)
     if failure then self:produced(failure) end
   when raise_error(_, _, exit) then if exit then self:produced(exit) end
+  when adopt(_, _, _, _, result) then if result then self:produced(result) end
   end
 end
 
@@ -418,6 +440,14 @@ local function Graph:budget(result: tir.Flex?): tir.Flex?
   return tir.Flex(self.storage[result.home],result.want,result.inherit and self.storage[result.inherit],result.prefix)
 end
 
+local function Graph:scope_place(place: tir.ScopePlace): tir.ScopePlace
+  case place
+  when local_storage(home) then return tir.ScopePlace.local_storage(self.storage[home])
+  when owned_storage(owner) then return tir.ScopePlace.owned_storage(self.defs[owner])
+  when field(owner, field) then return tir.ScopePlace.field(self.defs[owner], field)
+  end
+end
+
 local function Graph:operation(op: tir.Op): tir.Op
   case op
   when constant() then return op
@@ -478,6 +508,22 @@ local function Graph:operation(op: tir.Op): tir.Op
   when c_store(base, path, input) then return tir.Op.c_store(self.defs[base], path, self.defs[input])
   when c_constant() then return op
   when c_cast(input, ct) then return tir.Op.c_cast(self.defs[input], ct)
+  when c_global() then return op
+  when c_global_address() then return op
+  when lua_state() then return op
+  when module_self() then return op
+  when c_reference(input, ct) then return tir.Op.c_reference(self.defs[input], ct)
+  when c_member(address, field) then return tir.Op.c_member(self.defs[address], field)
+  when c_field_address(base, path, target) then return tir.Op.c_field_address(self.defs[base], path, target)
+  when c_binary(kind, left, right) then return tir.Op.c_binary(kind, self.defs[left], self.defs[right])
+  when c_compare(kind, left, right) then return tir.Op.c_compare(kind, self.defs[left], self.defs[right])
+  when c_unary(kind, input) then return tir.Op.c_unary(kind, self.defs[input])
+  when c_truth(input) then return tir.Op.c_truth(self.defs[input])
+  when scope_token(place) then return tir.Op.scope_token(self:scope_place(place))
+  when scope_publish(place) then return tir.Op.scope_publish(self:scope_place(place))
+  when scope_retract(place, token) then return tir.Op.scope_retract(self:scope_place(place), self.defs[token])
+  when record_field(input, owner, field) then return tir.Op.record_field(self.defs[input], owner, field)
+  when embedded(owner, field) then return tir.Op.embedded(self.defs[owner], field)
   when raw_address() then return op
   when address(home) then return tir.Op.address(self.storage[home])
   when from_foreign(input, target_type) then return tir.Op.from_foreign(self.defs[input], target_type)
@@ -777,6 +823,11 @@ local function Graph:terminator(term: tir.Term, segment: Segment): tir.Term
     return tir.Term.raise_error(self:pass(input, instructions), trace, failure, span)
   when propagate(payload, trace) then return tir.Term.propagate(self.defs[payload], self.defs[trace])
   when unwind() then return term
+  when adopt_done() then return term
+  when adopt(token, helper, captures, done, result, refused, span) then
+    return tir.Term.adopt(self.defs[token], helper, self:home_list(captures),
+                          done and self:edge(done, instructions), result and self:exit(result, instructions),
+                          self:edge(refused, instructions), span)
   when ret(results) then return tir.Term.ret(self:transfer(results, instructions))
   when unreachable() then return term
   else raise "undeclared physical terminator"
@@ -908,6 +959,9 @@ local function lower_function(fn: tir.Func, destination: target.TargetSpec, owne
   local state: tir.Def?, owner: tir.Def?
   case fn.role
   when raw(symbol) then sig = abi.raw_signature(symbol.prototype)
+  when adopt() then
+    sig = abi.adopt_signature()
+    state, owner = tir.Def(address, sig.parameters[1], fn.entry.span), tir.Def(object, sig.parameters[2], fn.entry.span)
   else
     sig = abi.signature(fn.symbol, destination)
     state, owner = tir.Def(address, sig.parameters[1], fn.entry.span), tir.Def(object, sig.parameters[2], fn.entry.span)

@@ -70,6 +70,8 @@ local record Image
   const pool: {string: integer}
   c_declarations: const {cmodel.Declaration}
   const c_extents: {cmodel.CType: CObject}
+  const adopters: {types.Callable: Function}
+  scope_identity: integer
   owned_start: integer
   const owned_types: {string: Owned}
   const owned_order: {Owned}
@@ -103,6 +105,7 @@ local function Image.new(name: string, spec: targets.TargetSpec): Image
            adjustments = {}, relays = {}, lambdas = {}, inline_origin = 0,
            payload_offset = 0, current = 0,
            c_declarations = {}, c_extents = {}, raw_bindings = {}, raw_imports = {}, foreign_entries = {},
+           adopters = {}, scope_identity = 0,
            owned_start = 0, owned_types = {}, owned_order = {},
            public_entries = {}, raw_cells = {}, accesses = {}, access_functions = {},
            functions = 0, blocks = 0, values = 0, nodes = 0, commands = 0, length = 0, null = 0 }

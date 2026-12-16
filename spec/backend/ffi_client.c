@@ -90,6 +90,11 @@ int check(void) {
     int status = luaL_dostring(L,
         "local m = require('ffi_fixture')\n"
         "assert(require('byte_reader').accept(m.alias_bytes()) == 93)\n"
+        "assert(m.publish(40)==41 and m.old_token()==-1)\n"
+        "assert(m.publish(2)==33 and m.publish(4)==55 and m.old_token()==-1)\n"
+        "assert(m.heap_publish(6)==7 and m.old_token()==-1)\n"
+        "assert(m.pp_access()==1424 and m.constant_address(71)==71)\n"
+        "assert(m.c_integer(-9,4)==-7 and m.c_integer(0,4)==0)\n"
         "assert(m.callback(48) == 48 and m.character(13) == 31)\n"
         "assert(m.packed(52) == 61 and m.packed_output() == 830)\n"
         "assert(m.aggregate() == 35 and m.nested() == 3151)\n"

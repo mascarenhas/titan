@@ -47,6 +47,26 @@ local function Image:c_object(ct: cmodel.CType): CObject
   return object
 end
 
+-- Reuse the typed bridge, not an evaluated address: errno-like expressions
+-- can select different storage at each occurrence.
+local function Image:access_c(decl: cmodel.Declaration, address: boolean, ty: types.Type): integer
+  const result = c_type_of(ty)
+  const object = self:c_object(result)
+  const name = decl.origin.name
+  const key = (address and "A" or "V") .. name
+  local fn? = self.access_functions[key]
+  if not fn then
+    const symbol = cmodel.bridge_name(self.name, 0) .. "_operand_" .. (#self.accesses + 1)
+    fn = self:declare(symbol, imported, void, {ptr})
+    self.access_functions[key] = fn
+    self.accesses[#self.accesses + 1] = Access(name, symbol, result, address)
+  end
+  const output = self:storage(object.size, object.align)
+  self:call(fn, {output})
+  if object.memory == void then return output end
+  return self:load_c(output, object, nil)
+end
+
 local function Image:copy_bytes(to: integer, from: integer, count: integer)
   self:command(39, strings.pack("<I4I4I4", to, from, count))
 end

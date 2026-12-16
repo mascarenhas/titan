@@ -86,6 +86,9 @@ union Helper
   recovery_report()
   raw_bind()
   c_conversion_error()
+  scope_publish()
+  scope_retract()
+  adopt_invoke()
   storage_install()
   owned_new()
   byte_copy()
@@ -213,6 +216,9 @@ function Helper:effects(): Effects
   when recovery_report() then return cleanup
   when raw_bind() then return poll
   when c_conversion_error() then return poll
+  when scope_publish() then return installation
+  when scope_retract() then return snapshot
+  when adopt_invoke() then return protected_call
   when storage_install() then return installation
   when owned_new() then return installation
   when byte_copy() then return poll
@@ -295,6 +301,9 @@ function Helper:symbol(): string
   when recovery_report() then return "titan_recovery_report"
   when raw_bind() then return "titan_bind_raw_checked"
   when c_conversion_error() then return "titan_c_conversion_error"
+  when scope_publish() then return "titan_scope_publish"
+  when scope_retract() then return "titan_scope_unpublish"
+  when adopt_invoke() then return "titan_adopt_invoke"
   when storage_install() then return "titan_owned_install"
   when owned_new() then return "titan_owned_new"
   when byte_copy() then return "titan_byte_copy"
@@ -376,6 +385,9 @@ local const recovery_raise = Signature({pointer, boxed, collectable}, nil)
 local const recovery_report = Signature({pointer, i32}, nil)
 local const raw_bind = Signature({pointer, collectable, pointer, pointer, pointer, pointer}, nil)
 local const c_conversion_error = Signature({pointer, pointer, i32, i32, pointer}, nil)
+local const scope_publish = Signature({pointer,collectable,pointer,pointer,offset}, nil)
+local const scope_retract = Signature({pointer,pointer,pointer}, nil)
+local const adopt_invoke = Signature({pointer,pointer,i32,pointer,pointer}, i32)
 local const storage_install = Signature({pointer, collectable, i32, pointer, pointer, pointer, i64}, nil)
 local const owned_new = Signature({pointer, collectable, i64, i64, i64, i64, offset, pointer, i32, i32}, collectable)
 local const byte_copy = Signature({pointer, pointer, i64, i64, i32, pointer, i32, i32}, collectable)
@@ -459,6 +471,9 @@ local function Helper:signature(target: targets.TargetSpec): Signature
   when recovery_report() then return recovery_report
   when raw_bind() then return raw_bind
   when c_conversion_error() then return c_conversion_error
+  when scope_publish() then return scope_publish
+  when scope_retract() then return scope_retract
+  when adopt_invoke() then return adopt_invoke
   when storage_install() then return storage_install
   when owned_new() then return owned_new
   when byte_copy() then return byte_copy

@@ -112,6 +112,31 @@ void titan_lambda_restore(lua_State *L, Udata *module, int first, lua_CFunction 
     luaC_checkGC(L);
 }
 
+int titan_scope_reserve(void) { return LUA_MINSTACK; }
+
+/* Long double format is target-specific. Inputs are aligned C snapshots,
+ * never guessed host binary64 carriers. */
+#define LONG_BIN(name, op) \
+    void titan_long_double_##name(void *out, const void *a, const void *b) { \
+        long double x, y; memcpy(&x, a, sizeof(x)); memcpy(&y, b, sizeof(y)); \
+        x = x op y; memcpy(out, &x, sizeof(x)); \
+    }
+LONG_BIN(add, +)
+LONG_BIN(sub, -)
+LONG_BIN(mul, *)
+LONG_BIN(div, /)
+#undef LONG_BIN
+
+void titan_long_double_neg(void *out, const void *a) {
+    long double value; memcpy(&value, a, sizeof(value));
+    value = -value; memcpy(out, &value, sizeof(value));
+}
+
+int titan_long_double_truth(const void *a) {
+    long double value; memcpy(&value, a, sizeof(value));
+    return value != 0;
+}
+
 void titan_bind_raw_checked(lua_State *L, Udata *owner, const char *name,
     const char *key_name, const TitanStringConst *expected, void **cell) {
     TitanModuleSymbols resolve = ((TitanModuleData *)getudatamem(owner))->symbols;

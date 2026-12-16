@@ -517,6 +517,30 @@ static const char *instruction(Job *j, Reader *r, unsigned op) {
         out->type = type;
         out->ref = op == TLB_FPTOSI ? LLVMBuildFPToSI(b, a->ref, j->types[type], "")
                                      : LLVMBuildFPToUI(b, a->ref, j->types[type], "");
+    } else if (op == TLB_PTRTOINT) {
+        unsigned type = byte(r);
+        REQUIRE(end(r) && a->type == TLB_POINTER && (type == TLB_I32 || type == TLB_I64),
+                "expected C pointer conversion");
+        out->type = type;
+        out->ref = LLVMBuildPtrToInt(b, a->ref, j->types[type], "");
+    } else if (op >= TLB_F32_ADD && op <= TLB_F32_NEG) {
+        REQUIRE(a->type == TLB_I32, "expected single-precision bit carrier");
+        LLVMTypeRef single = LLVMFloatTypeInContext(j->context);
+        LLVMValueRef left = LLVMBuildBitCast(b, a->ref, single, ""), result;
+        if (op == TLB_F32_NEG) {
+            REQUIRE(end(r), "trailing float operand");
+            result = LLVMBuildFNeg(b, left, "");
+        } else {
+            Value *c = value(j, word(r), owner);
+            REQUIRE(end(r) && c && c->type == TLB_I32, "expected single-precision bit carrier");
+            LLVMValueRef right = LLVMBuildBitCast(b, c->ref, single, "");
+            if (op == TLB_F32_ADD) result = LLVMBuildFAdd(b, left, right, "");
+            else if (op == TLB_F32_SUB) result = LLVMBuildFSub(b, left, right, "");
+            else if (op == TLB_F32_MUL) result = LLVMBuildFMul(b, left, right, "");
+            else result = LLVMBuildFDiv(b, left, right, "");
+        }
+        out->type = TLB_I32;
+        out->ref = LLVMBuildBitCast(b, result, j->types[TLB_I32], "");
     } else if (op == TLB_LOAD) {
         unsigned type = byte(r), align = word(r);
         REQUIRE(end(r) && scalar(type) && a->type == TLB_POINTER && alignment(align), "invalid load");
@@ -560,6 +584,16 @@ static const char *instruction(Job *j, Reader *r, unsigned op) {
             else if (op == TLB_OR) out->ref = LLVMBuildOr(b, a->ref, c->ref, "");
             else if (op == TLB_XOR) out->ref = LLVMBuildXor(b, a->ref, c->ref, "");
             else out->ref = LLVMBuildICmp(b, LLVMIntULT, a->ref, c->ref, "");
+        } else if (op >= TLB_SDIV && op <= TLB_LSHR) {
+            REQUIRE(integer(a->type) && a->type == c->type, "expected promoted C integer operands");
+            out->type = a->type;
+            if (op == TLB_SDIV) out->ref = LLVMBuildSDiv(b, a->ref, c->ref, "");
+            else if (op == TLB_UDIV) out->ref = LLVMBuildUDiv(b, a->ref, c->ref, "");
+            else if (op == TLB_SREM) out->ref = LLVMBuildSRem(b, a->ref, c->ref, "");
+            else if (op == TLB_UREM) out->ref = LLVMBuildURem(b, a->ref, c->ref, "");
+            else if (op == TLB_SHL) out->ref = LLVMBuildShl(b, a->ref, c->ref, "");
+            else if (op == TLB_ASHR) out->ref = LLVMBuildAShr(b, a->ref, c->ref, "");
+            else out->ref = LLVMBuildLShr(b, a->ref, c->ref, "");
         } else if (op == TLB_GEP) {
             REQUIRE(a->type == TLB_POINTER && (c->type == TLB_I32 || c->type == TLB_I64), "invalid byte GEP");
             out->type = TLB_POINTER;
@@ -611,7 +645,7 @@ static const char *command(Job *j, Reader *r, unsigned op) {
         return NULL;
 #endif
     }
-    REQUIRE(op >= TLB_FUNCTION && op <= TLB_FLE, "unknown LLVM opcode");
+    REQUIRE(op >= TLB_FUNCTION && op <= TLB_F32_NEG, "unknown LLVM opcode");
     if (op == TLB_CELL) {
         Value *out = destination(j, word(r));
         REQUIRE(out && end(r) && j->globals_size <= TITAN_LLVM_LIMIT - 8, "invalid binding cell");

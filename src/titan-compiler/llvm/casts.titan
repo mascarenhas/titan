@@ -195,6 +195,7 @@ end
 local function Numeric:c_constant(value: types.Constant, target: types.Type, span: source.Span): integer
   const image, ct = self.image, c_type_of(target)
   case value
+  when string(text) then return image:c_string(text)
   when nil_value() then return image:none()
   when boolean(b) then return image:int(flag(b))
   when integer(n) then

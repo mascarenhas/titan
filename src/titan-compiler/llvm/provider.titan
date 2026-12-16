@@ -230,6 +230,8 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   const entries: {string: Entry} = {}
   const traced: {Entry} = {}
   self.c_declarations = ir.c_declarations
+  const physical = self:declare(prefix .. "source_owner", public, ptr, {}, hidden_symbol)
+  self.scope_identity = self:address(physical)
   self:public_reverse(ir.adapters)
   for i = 1, #ir.functions do
     if cancel:cancelled() then return false end
@@ -237,6 +239,8 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
     case fn.role
     when raw(raw) then
       self:declare_raw(fn, raw, symbols)
+    when adopt(ordinal) then
+      self.adopters[fn.symbol] = self:native(prefix .. "adopt_" .. ordinal, fn.signature, internal, true)
     when initializer() then self.initializer = self:native(prefix .. "initialize", fn.signature, internal, #fn.regions > 0)
     else
       const member = qualified(fn.symbol)
@@ -339,6 +343,8 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
     when raw(raw) then
       const native = self.declarations[fn.symbol.name]
       if not self:body(fn, native, raw.module .. "." .. raw.name, cancel) then return false end
+    when adopt() then
+      if not self:body(fn, self.adopters[fn.symbol], ir.name .. "." .. fn.symbol.name, cancel) then return false end
     when initializer() then
       if not self:body(fn, self.initializer, ir.name .. " initialization", cancel) then return false end
     else
@@ -363,7 +369,6 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   const info = self:structure({name, self:counted(self.spec.abi_key), self:address(init), self:size(#members),
                                table, self:size(#plans), schemas, manifest})
   const view = self:global(info, prefix .. "view", self.pointer_bytes)
-  const physical = self:declare(prefix .. "source_owner", public, ptr, {}, hidden_symbol)
   self:start(physical)
   self:ret(view)
   const runtime = self:declare(prefix .. "runtime", public, ptr, {})

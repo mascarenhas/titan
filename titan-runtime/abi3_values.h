@@ -8,6 +8,13 @@
 /* All stack coordinates crossing a relocating call are savestack byte offsets.
  * A pointer from titan_value_slot is valid only until the next moving call. */
 TITAN_RUNTIME_FUNC ptrdiff_t titan_values_open(lua_State *L, int count);
+TITAN_RUNTIME_FUNC int titan_scope_reserve(void);
+TITAN_RUNTIME_FUNC void titan_long_double_add(void *out, const void *a, const void *b);
+TITAN_RUNTIME_FUNC void titan_long_double_sub(void *out, const void *a, const void *b);
+TITAN_RUNTIME_FUNC void titan_long_double_mul(void *out, const void *a, const void *b);
+TITAN_RUNTIME_FUNC void titan_long_double_div(void *out, const void *a, const void *b);
+TITAN_RUNTIME_FUNC void titan_long_double_neg(void *out, const void *a);
+TITAN_RUNTIME_FUNC int titan_long_double_truth(const void *a);
 TITAN_RUNTIME_FUNC void titan_values_close(lua_State *L, ptrdiff_t base);
 TITAN_RUNTIME_FUNC lua_Unsigned titan_run_distance(lua_Integer first, lua_Integer last);
 TITAN_RUNTIME_FUNC lua_Integer titan_dots_index(lua_State *L, lua_Integer index, lua_Integer start,

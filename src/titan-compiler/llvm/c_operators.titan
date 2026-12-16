@@ -1,0 +1,121 @@
+-- Inputs are the checker's promoted operands. The raw C operators, unlike
+-- Titan integer operators, have C's domain and truncation preconditions.
+local function c_pointee(ty: types.Type): cmodel.CType?
+  case cmodel.normalized(c_type_of(ty))
+  when pointer(item) then return item
+  when array(item) then return item
+  else return nil end
+end
+
+local function Flow:c_pointer_arithmetic(op: tir.Arithmetic, a: tir.Def, b: tir.Def, item: cmodel.CType): integer
+  const image, left, right = self.image, self.values[a], self.values[b]
+  const stride = image:c_object(item).size
+  if c_pointee(b.ty) then
+    const diff = image:binary(sub, image:cast(70,left,image.size_type), image:cast(70,right,image.size_type))
+    if stride == 1 then return diff end
+    return image:binary(63,diff,image:size(stride))
+  end
+  local distance = self:integer_operand(b,false)
+  if image.size_type == i32 then distance = image:cast(trunc,distance,i32) end
+  case op when sub() then distance = image:binary(sub,image:size(0),distance) end
+  if stride ~= 1 then distance = image:binary(37,distance,image:size(stride)) end
+  return image:binary(gep,left,distance)
+end
+
+local function c_floating(op: tir.Arithmetic): (integer, string)
+  case op
+  when add() then return 0, "add"
+  when sub() then return 1, "sub"
+  when mul() then return 2, "mul"
+  when div() then return 3, "div"
+  else raise Failure("LLVMStorage", "invalid C floating operator") end
+end
+
+local function Flow:c_binary(op: tir.Arithmetic, a: tir.Def, b: tir.Def): integer
+  const first?, second? = c_pointee(a.ty), c_pointee(b.ty)
+  if first then return self:c_pointer_arithmetic(op,a,b,first) end
+  if second then return self:c_pointer_arithmetic(op,b,a,second) end
+  const image, x = self.image, self.values[a]
+  local y = self.values[b]
+  const ct = c_type_of(a.ty)
+  const object = image:c_object(ct)
+  case cmodel.normalized(ct)
+  when floating(f) then
+    const delta, operator = c_floating(op)
+    case f
+    when f32() then return image:binary(71+delta,x,y)
+    when f64() then return image:binary(49+delta,x,y)
+    when long_double() then
+      const out = image:storage(object.size,object.align)
+      image:external("titan_long_double_" .. operator,void,{ptr,ptr,ptr},{out,x,y})
+      return out
+    end
+  end
+  case op
+  when add() then return image:binary(add,x,y)
+  when sub() then return image:binary(sub,x,y)
+  when mul() then return image:binary(37,x,y)
+  when div() then return image:binary(object.signed and 63 or 64,x,y)
+  when mod() then return image:binary(object.signed and 65 or 66,x,y)
+  when bit_and() then return image:binary(54,x,y)
+  when bit_or() then return image:binary(55,x,y)
+  when bit_xor() then return image:binary(56,x,y)
+  when shl() then
+  when shr() then
+  else raise located(a.span, "invalid C integer operator") end
+  const left, right = image:carrier(a.rep), image:carrier(b.rep)
+  if left ~= right then y = image:cast(left == i64 and zext or trunc,y,left) end
+  case op when shl() then return image:binary(67,x,y) end
+  return image:binary(object.signed and 68 or 69,x,y)
+end
+
+local function Image:c_int(ty: integer, n: integer): integer
+  if ty == i64 then return self:integer(n) end
+  return self:int(n)
+end
+
+local function Flow:c_unary(kind: tir.Unary, input: tir.Def): integer
+  const image, operand = self.image, self.values[input]
+  const ct = c_type_of(input.ty)
+  case cmodel.normalized(ct)
+  when floating(f) then
+    case f
+    when f32() then return image:unary(75,operand)
+    when f64() then return image:unary(53,operand)
+    when long_double() then
+      const layout = image:c_object(ct)
+      const out = image:storage(layout.size, layout.align)
+      image:external("titan_long_double_neg",void,{ptr,ptr},{out,operand})
+      return out
+    end
+  end
+  const rep = image:carrier(input.rep)
+  case kind when bit_not() then return image:binary(56,operand,image:c_int(rep,-1)) end
+  return image:binary(sub,image:c_int(rep,0),operand)
+end
+
+local function Flow:c_compare(op: tir.Predicate, left: tir.Def, right: tir.Def): integer
+  if not c_pointee(left.ty) then return self:compare(op,left,right,types.Comparison.foreign()) end
+  const relation, swap, invert = predicate(op)
+  const image = self.image
+  local a, b = self.values[left], self.values[right]
+  if swap then a, b = b, a end
+  if relation == 0 then return image:cast(zext,image:binary(invert and ne or eq,a,b),i32) end
+  const x, y = image:cast(70,a,image.size_type), image:cast(70,b,image.size_type)
+  return image:cast(zext,image:integer_compare(relation,x,y,true),i32)
+end
+
+local function Flow:c_truth(input: tir.Def): integer
+  const image, value = self.image, self.values[input]
+  if c_pointee(input.ty) then return image:cast(zext,image:binary(ne,value,image:none()),i32) end
+  case cmodel.normalized(c_type_of(input.ty))
+  when floating(kind) then
+    local number = value
+    case kind
+    when f32() then number = image:unary(43,value)
+    when long_double() then return image:external("titan_long_double_truth",i32,{ptr},{value})
+    end
+    return image:cast(zext,image:binary(59,number,image:constant(f64,strings.pack("<d",0.0))),i32)
+  end
+  return image:cast(zext,image:binary(ne,value,image:c_int(image:carrier(input.rep),0)),i32)
+end

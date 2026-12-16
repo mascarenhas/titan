@@ -41,7 +41,9 @@ function main(args: {string}): integer
   const data = input:drain()
   const manifest: string, count: integer, first: integer = strings.unpack("<s4I4", data)
   const pack = ok(target.load(manifest, args[1]))
-  const tools = target.Toolchain(args[2], args[3], "", "", "", args[4], args[5])
+  const system: {string} = {}
+  case pack.spec.source_label when linux() then system[1] = "/usr/include" end
+  const tools = target.Toolchain(args[2], args[3], "", "", "", args[4], args[5], system as const {string})
   const client = clang.open(pack, tools)
   defer client:close()
   const emitter = llvm.open(pack, llvm.worker(pack, args[6], tools), true)

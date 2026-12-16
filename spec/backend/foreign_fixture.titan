@@ -1,6 +1,55 @@
 foreign import "ffi_values.h"
 
 local foreign function identity(x: int): int return x end
+
+local foreign function scoped(token:titan_scope_token, n:int):int
+  local result:int = 0
+  in token do
+    result = n + 1
+    if result == 3 then raise "handled" end
+    if result == 5 then return 55 end
+  catch
+    return 33
+  else
+    return -1
+  end
+  return result
+end
+
+function publish(n: integer): integer
+  local scope = foreign titan_scope.new()
+  in scope do
+    return ffi.invoke_scoped(scoped, scope.token, n) as integer
+  end
+end
+
+function old_token(): integer return ffi.try_expired(scoped) as integer end
+
+function heap_publish(n: integer): integer
+  local scope: owned *titan_scope = foreign titan_scope.new()
+  in scope do
+    return ffi.invoke_scoped(scoped, scope.token, n) as integer
+  end
+end
+
+function pp_access(): integer
+  ffi.SELECTED = 13
+  local first = ffi.SELECTED
+  local last = ffi.CALCULATED
+  return first as integer * 100 + last as integer
+end
+
+function constant_address(first: integer): integer
+  local items = foreign Sample.new_array(2)
+  items[1].value = first
+  return ffi.pointed(items[1].value) as integer
+end
+
+local foreign function ordinary(x: int, y: int): int
+  if x then return (x * 3 / y) + (x % y) end
+  return 0
+end
+function c_integer(x: integer, y: integer): integer return ordinary(x, y) as integer end
 local foreign function accept(_: const *char): int return 17 end
 local foreign function repack(p: Packed): Packed return p end
 

@@ -1,6 +1,22 @@
 #ifndef TITAN_FFI_VALUES_H
 #define TITAN_FFI_VALUES_H
 #include "adapter.h"
+#include <titan/scope.h>
+typedef int (*Scoped)(titan_scope_token, int);
+static titan_scope_token expired;
+static inline int invoke_scoped(Scoped fn, titan_scope_token token, int n) {
+    expired = token;
+    return fn(token, n);
+}
+static inline int try_expired(Scoped fn) { return fn(expired, 6); }
+static inline int pointed(const int *n) { return *n; }
+static inline int *selected(void) {
+    static int cell = 10;
+    ++cell;
+    return &cell;
+}
+#define SELECTED (*selected())
+#define CALCULATED (SELECTED + 9)
 
 typedef unsigned char Byte;
 typedef int (*Identity)(int);

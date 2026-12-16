@@ -76,6 +76,10 @@ enum titan_llvm_op {
     TLB_AND, TLB_OR, TLB_XOR,         /* output, integer lhs, integer rhs */
     TLB_ULT,                         /* output, unsigned integer lhs, rhs */
     TLB_FEQ, TLB_FNE, TLB_FLT, TLB_FLE, /* output, double lhs, rhs */
-    TLB_EXTERNAL_ADDRESS = 62 /* constant-only address, one-based public reverse adapter ordinal */
+    TLB_EXTERNAL_ADDRESS = 62, /* constant-only address, one-based public reverse adapter ordinal */
+    TLB_SDIV, TLB_UDIV, TLB_SREM, TLB_UREM, /* signed/unsigned C integer operands */
+    TLB_SHL, TLB_ASHR, TLB_LSHR, /* equal-width C operands, valid count required */
+    TLB_PTRTOINT, /* pointer, i32 or i64 */
+    TLB_F32_ADD, TLB_F32_SUB, TLB_F32_MUL, TLB_F32_DIV, TLB_F32_NEG /* raw i32 bit carriers */
 };
 #endif

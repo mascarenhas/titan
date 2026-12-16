@@ -306,6 +306,24 @@ local function Flow:operation(inst: tir.Inst): integer
     for i = 1, #path - 1 do address = image:offset(address, path[i].bit_offset // 8) end
     image:store_member(address, path[#path], values[input])
     return 0
+  when c_binary(kind, a, b) then return self:c_binary(kind, a, b)
+  when c_compare(kind, a, b) then return self:c_compare(kind, a, b)
+  when c_truth(input) then return self:c_truth(input)
+  when c_unary(kind, input) then return self:c_unary(kind, input)
+  when scope_publish(place) then return self:publish_scope(place, inst.outputs[1])
+  when scope_retract(_, token) then return self:retract_scope(token)
+  when scope_token(place) then return self:scope_token(place, inst.outputs[1].ty)
+  when lua_state() then return self.state
+  when module_self() then return values[self.owner]
+  when c_member(base, field) then return image:load_member(values[base],field)
+  when c_field_address(base, path) then return image:c_subobject(values[base], path)
+  when c_reference(input) then
+    const object = image:c_object(c_type_of(input.ty))
+    const slot = image:storage(object.size, object.align)
+    image:store_c(slot, object, values[input], nil)
+    return slot
+  when c_global(decl) then return image:access_c(decl, false, inst.outputs[1].ty)
+  when c_global_address(decl) then return image:access_c(decl, true, inst.outputs[1].ty)
   when c_read(receiver, field) then return image:load_member(values[receiver], field)
   when c_literal(layout, fields) then
     const slot = image:storage(layout.size, layout.alignment)
@@ -377,6 +395,9 @@ local function Flow:exit(block: tir.Block, term: tir.Term)
   const image, current = self.image, self.image.current
   case term
   when jump(edge) then image:jump(self:edge(current, edge))
+  when adopt_done() then self:leave_adoption(0)
+  when adopt(token, helper, captures, done, returned, refused, span) then
+    self:adopt(token, helper, captures, done, returned, refused, span)
   when select_variant(subject, choices, otherwise) then
     const tag = image:load(image:payload(self.values[subject], 0), i32, 4)
     for i = 1, #choices do

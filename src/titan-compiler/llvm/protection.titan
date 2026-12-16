@@ -14,6 +14,11 @@ local record Outline
   arms: (const {tir.Resume})?
 end
 
+local record Publication
+  const slot: integer
+  const saved: integer
+end
+
 local record Activation
   const ir: tir.Func
   const raw: boolean
@@ -26,6 +31,8 @@ local record Activation
   const locals: {tir.Home: integer}
   const size: integer
   const depth: integer
+  const adopted: boolean
+  const publications: {tir.Def: Publication}
 end
 
 local function check_escape(failure: tir.ExitEdge?, abandon: tir.Edge?, span: source.Span)
@@ -105,6 +112,7 @@ end
 local function activation(image: Image, ir: tir.Func, fn: Function): Activation
   const shape = ir.symbol.erased
   local start = (shape.vararg or shape.flex) and 64 or 32
+  case ir.role when adopt() then start = 40 end
   const result_offsets: {integer} = {}
   if #ir.regions > 0 then
     for i = 1, #ir.symbol.erased.results do
@@ -121,13 +129,14 @@ local function activation(image: Image, ir: tir.Func, fn: Function): Activation
   local depth = #ir.regions > 0 and 6 or 1
   const slots: {tir.Home: integer}, locals: {tir.Home: integer} = {}, {}
   local align = 8
-  local raw = false
-  case ir.role when raw() then raw = true end
+  local raw, adopted = false, false
+  case ir.role when raw() then raw = true when adopt() then adopted = true end
   local extents: {tir.Home: integer}?
   for i = 1, #ir.homes do
     const home = ir.homes[i]
     case home.kind
     when root_slot() then slots[home], depth = depth, depth + 1
+    when external() then
     when cell() then slots[home], depth = depth, depth + 1
     when tail_roots(capacity) then slots[home], depth = depth, depth + capacity
     when tail_backing() then
@@ -149,8 +158,36 @@ local function activation(image: Image, ir: tir.Func, fn: Function): Activation
       if bytes > wire_limit then raise located(home.span, "native local storage exceeds frame limit") end
     else raise located(home.span, "unsupported frame home") end
   end
+  -- Preserve the exact publication address and original token across both
+  -- protected callbacks. Each live guard requires two increasing TBC slots.
+  const publications: {tir.Def: Publication} = {}
+  const sites: {tir.Region: tir.ExitEdge} = {}
+  for i = 1, #ir.blocks do
+    case ir.blocks[i]:body().terminator
+    when invoke(op, normal) then case op
+      when scope_publish() then
+        case normal.continuation.target:body().terminator
+        when invoke(protect) then case protect when protect(region) then sites[region] = normal end
+        end
+      end
+    end
+  end
+  for i = 1, #ir.regions do
+    const edge? = sites[ir.regions[i]]
+    if edge then
+      const snapshot = edge.produced[1]
+      const token = image:c_object(c_type_of(snapshot.ty))
+      if token.align > align then align = token.align end
+      bytes = (bytes + align - 1) & -align
+      const place = Publication(depth, bytes)
+      publications[snapshot] = place
+      publications[edge.continuation.target:body().parameters[1]] = place
+      depth, bytes = depth + 2, bytes + 8 + token.size
+    end
+  end
   if #ir.regions == 0 and bytes == start then bytes = 0 end
-  const frame = Activation(ir, raw, align, result_offsets as const {integer}, {}, {}, {}, slots, locals, bytes, depth)
+  const frame = Activation(ir, raw, align, result_offsets as const {integer}, {}, {}, {}, slots, locals,
+                           bytes, depth, adopted, publications)
   if #ir.regions == 0 then return frame end
   const entries: {tir.Region: tir.Block} = {}
   for i = 1, #ir.blocks do
@@ -249,12 +286,14 @@ local function Flow:open_frame()
     self.values[params[2]] = image:pointer(self.environment, 0)
     self.values[params[3]] = image:pointer(self.environment, 8)
     self.base = image:load(image:offset(self.environment, 16), image.size_type, image.pointer_bytes)
+    if frame.adopted then self.values[params[4]] = image:pointer(self.environment, 32) end
   else
     self.state = self.values[params[1]]
     if self.reserve then self.base = image:helper(abi.Helper.values_open(), {self.state, image:int(frame.depth)}) end
     if frame.size > 0 then self.environment = image:storage(frame.size, frame.alignment) end
     if #frame.ir.regions > 0 then
       image:store(self.environment, self.values[params[2]], image.pointer_bytes)
+      if frame.adopted then image:store(image:offset(self.environment, 32), self.values[params[4]], image.pointer_bytes) end
       image:store(image:offset(self.environment, 8), self.values[params[3]], image.pointer_bytes)
       image:store(image:offset(self.environment, 16), self.base, image.pointer_bytes)
       image:helper(abi.Helper.recovery_keys(), {self.state, self:offset(3)})
@@ -269,6 +308,9 @@ local function Flow:open_frame()
 end
 
 local function Flow:local_address(home: tir.Home): integer
+  case home.kind
+  when external(ordinal) then return self.image:pointer(self:adoption_environment(), ordinal * self.image.pointer_bytes)
+  end
   return self.image:offset(self.environment, self.frame.locals[home])
 end
 
@@ -305,6 +347,15 @@ local function Flow:finish(values: const {integer})
   if self.frame.raw then
     if #values > 0 then image:store_c(image:parameter(self.fn, 0), image:c_object(c_type_of(results[1])), values[1], nil) end
     image:ret()
+  elseif self.frame.adopted then
+    if #values > 0 then
+      const destination = image:pointer(self:adoption_environment(), 0)
+      image:store_c(destination, image:c_object(c_type_of(results[1])), values[1], nil)
+    end
+    if self.outline then
+      image:store(self:route(), image:int(0), 4)
+      image:ret()
+    else self:leave_adoption(1) end
   elseif self.outline then
     for i = 1, #values do image:store_result(self.state, self:result(i), results[i], values[i]) end
     image:store(self:route(), image:int(0), 4)
@@ -335,6 +386,7 @@ local function Flow:success(plan: Outline)
   image:location(self.body_scope, plan.entry.span)
   if self.outline then image:ret()
   elseif plan.cleanup then image:command(25, "")
+  elseif self.frame.adopted then self:leave_adoption(1)
   else
     const values: {integer} = {}
     const results = self.frame.ir.symbol.erased.results
