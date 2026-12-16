@@ -237,11 +237,20 @@ local union Rewrite
   wasm(public_length: integer)
 end
 
+-- A suffix is ambiguous until the image's metadata has identified its
+-- owners. For example, luaopen_pkg_abi may be the opener of pkg.abi or
+-- the ABI marker of luaopen_pkg. Preserve both readings of this symbol.
+local record ProtocolMarker
+  const stem: string
+  const opener: string?
+  const abi: boolean
+end
+
 local record Image
   const file: Slice
   const exports: {string: boolean}
-  const markers: {string}
-  const protocol_markers: {string: boolean}
+  const markers: {ProtocolMarker}
+  const openers: {string: boolean}
   const hash: sha256.Context?
   relocatable: boolean
   public_bytes: Slice?
@@ -267,15 +276,18 @@ local function Image:symbol(name: string, strong: boolean)
   if strong then self.exports[name] = true end
   -- A Lua opener is ordinary on its own; an accompanying *_types
   -- declaration makes it a protocol attempt even when not callable.
-  if strings.sub(name, 1, 8) == "luaopen_" then self.protocol_markers[strings.sub(name, 9)] = true end
+  local opener: string?
+  if strings.sub(name, 1, 8) == "luaopen_" then
+    opener = strings.sub(name, 9)
+    self.openers[opener] = true
+  end
   local length = 0
   if strings.sub(name, -6) == "_types" then length = 6
   elseif strings.sub(name, -4) == "_abi" then length = 4
   elseif strings.sub(name, -10) == "_abi_value" then length = 10 end
   if length > 0 and length < #name then
     const stem = strings.sub(name, 1, #name - length)
-    self.markers[#self.markers + 1] = stem
-    if length ~= 6 then self.protocol_markers[stem] = true end
+    self.markers[#self.markers + 1] = ProtocolMarker(stem, opener, length ~= 6)
   end
 end
 

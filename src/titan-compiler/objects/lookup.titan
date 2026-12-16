@@ -37,7 +37,7 @@ end
 local function Image:sole_stem(): string
   local found: string? = nil
   for i = 1, #self.markers do
-    const stem = self.markers[i]
+    const stem = self.markers[i].stem
     if stem ~= found and self.exports["luaopen_" .. stem] and self.exports[stem .. "_types"] and
        self.exports[stem .. "_abi"] and self.exports[stem .. "_abi_value"] then
       if found then reject("multiple Titan protocols in primary object") end
@@ -91,12 +91,14 @@ local function Search:object(file: Slice, archive_member: boolean, shared: boole
   -- A marker without its own record is terminal for that name, even if
   -- a different member has a complete claim with the same mangled stem.
   for i = 1, #image.markers do
-    const stem = image.markers[i]
-    if not declared[stem] then
+    const marker = image.markers[i]
+    const stem, opener? = marker.stem, marker.opener
+    -- Only the exact opener of an authenticated owner in this image is
+    -- accounted for. Another marker with the same stem may still be orphaned.
+    if not declared[stem] and not (opener and declared[opener]) then
       self.orphans[stem] = true
-      -- An unaccompanied *_types can be an unrelated C export. Reject
-      -- actual or partial protocol families without a corresponding record.
-      if self.audit and image.protocol_markers[stem] then
+      -- An unaccompanied *_types can be an unrelated C export.
+      if self.audit and (marker.abi or image.openers[stem]) then
         reject("orphan Titan protocol in provider: " .. stem)
       end
     end

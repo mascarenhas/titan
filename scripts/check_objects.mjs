@@ -262,6 +262,21 @@ for (const target of targets) {
   const helper = emit('helper', imports(triple, 'helper', 'm'), ...renamed('helper'));
   const roots = archive('group', z.output, main.output, helper.output, a.output);
   const installed = (filename, bytes) => validate([[filename, bytes]], [], 'installed');
+  // An opener may end in any protocol suffix. Its spelling is not a claim
+  // for luaopen_pkg, but independently exported markers for that stem are.
+  const suffixes = ['abi', 'types', 'abi_value'];
+  const openers = suffixes.map(suffix => emit(`opener-${suffix}`, frame(triple, `pkg.${suffix}`),
+    ...renamed(`pkg_${suffix}`)).output);
+  const openerGroup = archive('openers', ...openers);
+  const ownerNames = b(suffixes.map(suffix => `pkg.${suffix}\0`).join(''));
+  assert.deepEqual(await installed('/modules/pkg.a', openerGroup), ownerNames);
+  assert.equal(compare(target, 'archive', openerGroup, [], [], 'luaopen_pkg').toString(), 'absent');
+  const prefixed = emit('prefixed', frame(triple, 'luaopen_pkg'), ...renamed('luaopen_pkg'));
+  assert.deepEqual(await check('prefixed.o', prefixed.bytes), b('luaopen_pkg\0'));
+  const stray = emit('stray-opener', frame(triple, 'pkg.abi'), ...renamed('pkg_abi'),
+    '-DEXTRA_TYPES', '-Dz_types=luaopen_pkg_abi_value');
+  refused(await check('stray-opener.o', stray.bytes), /orphan Titan protocol/);
+  refused(compare(target, 'lookup', stray.bytes, [], [], 'luaopen_pkg'), /incomplete/);
   assert.deepEqual(await installed('/modules/pkg.a', roots), b('pkg.two\0m\0helper\0pkg.one\0'));
   refused(await installed('/modules/p.a', roots), /prefix/);
   refused(await installed('/elsewhere/pkg.a', roots), /outside/);
@@ -352,6 +367,9 @@ for (const target of targets) {
       return readFileSync(file);
     };
     assert.deepEqual(await check(`mixed${ext}`, images('mixed', ordinary.output, unrelated.output)), b('m\0'));
+    assert.deepEqual(await validate([['/modules/pkg.a', openerGroup],
+      [`/modules/pkg${ext}`, images('openers', ...openers)]], [], 'installed'), ownerNames);
+    refused(await check(`stray${ext}`, images('stray', stray.output, openers[1])), /orphan Titan protocol/);
     for (const bad of orphans) {
       refused(await check(`orphan${ext}`, images('orphan', ordinary.output, bad.output)), /orphan Titan protocol/);
     }
