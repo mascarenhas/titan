@@ -1,4 +1,5 @@
 #include "titan.h"
+#include "codec_roundtrip.h"
 #include "abi3_values.h"
 #include <lualib.h>
 #include <stdarg.h>
@@ -130,6 +131,8 @@ int check(void) {
     void *other = titan_cast_func(void *, luaopen_ffi_fixture);
     void *previous = other;
     if (try_bind(L, 1, &other) == LUA_OK || other != previous) return 84;
+    lua_pushcfunction(L, roundtrip);
+    lua_setglobal(L, "roundtrip");
     lua_pushcfunction(L, scoped_array);
     lua_setglobal(L, "scoped_array");
     lua_pushcfunction(L, project_native);
@@ -161,6 +164,8 @@ int check(void) {
         "assert(m.nested_buffers(1,rhs)==47 and n==1)\n"
         "assert(m.heap_buffers(2,rhs)==65 and n==2)\n"
         "scoped_array()\n"
+        "do local p,bytes=roundtrip(m.packet()); collectgarbage('collect')\n"
+        "assert(m.packet_value(p)==104 and bytes==string.char(10,5,26,3,3,0,26,18,4,10,2,0,93)) end\n"
         "assert(m.buffer_call('A',function() collectgarbage('collect');return 'xB' end)==151)\n"
         "assert(m.bits() == 51 and m.narrow(-128) == -128 and m.narrow(127) == 127)\n"
         "for _,call in ipairs{function() m.narrow(128) end, function() m.narrow(-129) end,\n"

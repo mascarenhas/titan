@@ -183,6 +183,33 @@ TITAN_RUNTIME_FUNC void *titan_projection_pointer(lua_State *L, const TValue *va
 TITAN_RUNTIME_FUNC void titan_projection_format(lua_State *L, const void *input, TValue *out);
 TITAN_RUNTIME_FUNC void titan_projection_parse(lua_State *L, const TValue *value, void *out);
 TITAN_RUNTIME_FUNC void titan_projection_load(lua_State *L, const TValue *source, int arity, int index, TValue *out);
+/* Compile-time field policy only. All GC-bearing state and metatables are
+ * resolved from the declaring state on each invocation. */
+typedef struct TitanWireField {
+    const char *owner;
+    const char *nominal;
+    int variant, index;
+    int kind, optional;
+    int detail, qualifier;
+    int slot;
+    size_t count;
+    TitanCodecCProfile profile;
+} TitanWireField;
+TITAN_RUNTIME_FUNC void titan_wire_enter(lua_State *L, TitanCodecState *state, Udata *object,
+    const TitanCodecPath *parent, int depth, TitanCodecPath *path);
+TITAN_RUNTIME_FUNC void titan_wire_leave(lua_State *L);
+TITAN_RUNTIME_FUNC int64_t titan_wire_begin(lua_State *L, TitanCodecState *state, int number);
+TITAN_RUNTIME_FUNC void titan_wire_end(lua_State *L, TitanCodecState *state, int64_t mark);
+TITAN_RUNTIME_FUNC void titan_wire_depth(lua_State *L, int depth);
+TITAN_RUNTIME_FUNC void titan_wire_put(lua_State *L, TitanCodecState *state, const TitanWireField *plan,
+    const TValue *item, const TitanCodecPath *path, int depth, const void *array);
+TITAN_RUNTIME_FUNC int titan_wire_select(lua_State *L, TitanCodecState *state, const char *name,
+    const uint8_t *data, size_t length, int depth, int count, TitanCodecField *arm);
+TITAN_RUNTIME_FUNC void titan_wire_parse(lua_State *L, const uint8_t *data, size_t length, TitanCodecField *fields,
+    int count, int depth);
+TITAN_RUNTIME_FUNC int titan_wire_get(lua_State *L, TitanCodecState *state, const TitanWireField *plan,
+    Udata *module, const uint8_t *data, size_t length, const TitanCodecField *fields,
+    int depth, ptrdiff_t scratch, void *array);
 TITAN_RUNTIME_FUNC void titan_trace_function(lua_State *L, const char *symbol, const char *name,
     lua_CFunction coercive, lua_CFunction strict);
 #endif

@@ -12,6 +12,22 @@ local function qualifier(q: types.Qualifier): integer
   case q when mutable() then return 0 when immutable() then return 1 when view() then return 2 end
 end
 
+local function Image:writer(first: integer, item: types.Type, span: source.Span)
+  const key = abi.storage_key(item)
+  if self.writers[key] then return end
+  const slot = first + #self.writer_order
+  const fn = self:declare(".array.writer." .. slot, internal, i32, {ptr}, uwtable)
+  const writer = Writer(slot, fn, item, span)
+  self.writers[key], self.writer_order[#self.writer_order + 1] = writer, writer
+end
+
+local function Image:codec_writer(first: integer, ty: types.Type, span: source.Span)
+  case ty:required()
+  when array(q, item) then
+    if qualifier(q) ~= 1 and scalar_array_kind(item) then self:writer(first,item,span) end
+  end
+end
+
 local function Image:array_writers(ir: tir.TirModule, first: integer): integer
   for i = 1, #ir.functions do
     const blocks = ir.functions[i].blocks
@@ -25,16 +41,26 @@ local function Image:array_writers(ir: tir.TirModule, first: integer): integer
         end
         if candidate then
           case candidate when array(q, item) then
-            case q when mutable() then
-              const key = abi.storage_key(item)
-              if not self.writers[key] then
-                const slot = first + #self.writer_order
-                const fn = self:declare(".array.writer." .. slot, internal, i32, {ptr}, uwtable)
-                const writer = Writer(slot, fn, item, span)
-                self.writers[key], self.writer_order[#self.writer_order + 1] = writer, writer
-              end
-            end
+            case q when mutable() then self:writer(first,item,span) end
           end
+        end
+      end
+    end
+  end
+  -- A generated decoder may build an Array even if no source allocation
+  -- of its element type occurs in this module.
+  for i = 1, #ir.declared.exports do
+    const entry = ir.declared.exports[i]
+    if eligible(self,entry) then
+      const span = ir.functions[1].entry.span
+      case entry
+      when record_type(owner) then
+        const fields = self.records[record_name(owner)].fields
+        for j = 1, #fields do self:codec_writer(first,fields[j].ty,span) end
+      when union_type(_, arms) then
+        for j = 1, #arms do
+          const inputs = arms[j].constructor.erased.inputs
+          for k = 1, #inputs do self:codec_writer(first,inputs[k],span) end
         end
       end
     end

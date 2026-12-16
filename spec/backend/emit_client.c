@@ -1,6 +1,7 @@
 /* Independently compiled against the public ABI 3 runtime. This client does
  * not share the command encoder, LLVM declarations or the compiler runtime. */
 #include "titan.h"
+#include "codec_roundtrip.h"
 #include <lualib.h>
 #include <limits.h>
 #include <stdio.h>
@@ -35,6 +36,8 @@ static int name_is(const TitanReflectionModule *arena, uint32_t id, const char *
 static int reflected(lua_State *L) {
     const TitanReflectionModule *arena = fixture_symbols(TITAN_REFLECTION_SYMBOL);
     CHECK(arena && arena->transfer == fixture_runtime()->transfer);
+    const TitanCodecModule *codecs = fixture_symbols(TITAN_CODECS_SYMBOL);
+    CHECK(codecs && codecs->arena == arena && codecs->count == arena->nominal_count);
     CHECK(arena->callable_count == arena->transfer->entry_count && arena->binder_count > 0);
     TitanReflectView view;
     CHECK(!titan_reflect_named(L, "fixture.NoSuch", 14, &view));
@@ -54,6 +57,7 @@ static int reflected(lua_State *L) {
     CHECK(titan_reflect_callable(L, clCvalue(&member), &method) && method.arena == arena);
     CHECK(name_is(arena, arena->callables[method.index].name, "get"));
     CHECK(titan_reflect_named(L, "fixture.Secret", 14, &view));
+    CHECK(!codecs->entries[view.index]);
     const TitanReflectNominal *secret = &arena->nominals[view.index];
     CHECK(secret->declared_count == 3 && secret->fields.count == 2 && !secret->construct);
     CHECK(arena->fields[secret->fields.first].logical_index == 1);
@@ -66,6 +70,7 @@ static int reflected(lua_State *L) {
     CHECK(!local->flags && local->declared_count == 2 && local->fields.count == 1 && !local->construct);
     CHECK(arena->fields[local->fields.first].logical_index == 1);
     CHECK(titan_reflect_named(L, "fixture.ZVisible", 16, &view));
+    CHECK(!codecs->entries[view.index]);
     local = &arena->nominals[view.index];
     CHECK(!local->flags && local->declared_count == 1 && local->fields.count == 1 && local->construct);
     CHECK(titan_reflect_named(L, "fixture.ZCase", 13, &view));
@@ -73,6 +78,7 @@ static int reflected(lua_State *L) {
     CHECK(!local->flags && local->declared_count == 2 && local->variants.count == 1);
     CHECK(name_is(arena, arena->variants[local->variants.first].name, "visible"));
     CHECK(titan_reflect_named(L, "fixture.Token", 13, &view));
+    CHECK(!codecs->entries[view.index]);
     const TitanReflectNominal *choice = &arena->nominals[view.index];
     CHECK(choice->brand == TITAN_UNION && choice->variants.count == 3 && choice->declared_count == 5);
     CHECK(name_is(arena, arena->variants[choice->variants.first].name, "lit"));
@@ -145,6 +151,8 @@ static int consume(lua_State *L) {
     lua_pushcclosure(L, fallback, 1);
     lua_setglobal(L, "fallback");
     CHECK(reflected(L) == 0);
+    lua_pushcfunction(L, roundtrip);
+    lua_setglobal(L, "roundtrip");
     CHECK(adjust(L, module, NULL, -13) == -6 && adjust(L, module, NULL, 19) == 12);
     CHECK(adjust(L, module, NULL, 0) == -7);
     static const char script[] =
@@ -229,6 +237,14 @@ static int consume(lua_State *L) {
         "assert(not f.dynamic_equal(m1,m2) and hits==1 and f.border(m1)==17)\n"
         "mt.__len=function() return 17.0 end;assert(not pcall(f.border,m1))\n"
         "local xs=f.make(5);assert(#xs==3 and xs[1]==5 and xs[3]==7 and f.read(xs,2)==6 and f.read(xs,-1)==0)\n"
+        "do local c,wire=roundtrip(f.Cell('ok',-7)); full()\n"
+        "assert(c.text=='ok' and c.count==-7 and wire==string.char(10,2,111,107,16,13))\n"
+        "local u,b=roundtrip(f.Other.lit(21)); assert(u and b==string.char(10,2,8,42))\n"
+        "local m,opt=roundtrip(f.Maybe(nil,'p')); assert(m.n==nil and m.s=='p' and opt==string.char(18,1,112))\n"
+        "local v,dyn=roundtrip(f.Crate(42)); assert(v:get()==42 and dyn==string.char(10,2,16,84))\n"
+        "local p=roundtrip(f.ZWire(c,xs,true)); full(); assert(p.inner.count==-7 and p.items[2]==6 and p.ok)\n"
+        "p.items[2]=2.0; assert(p.items[2]==2 and not pcall(function()p.items[2]='x'end))\n"
+        "assert(roundtrip(f.Token.lit(42))==nil and roundtrip(f.hidden('x',1))==nil) end\n"
         "assert(f.probe_mut(xs) and f.mut_is_const(xs))\n"
         "xs[1]=71.0;assert(f.read(xs,1)==71 and not pcall(function()xs[1]='71'end) and xs[1]==71)\n"
         "assert(f.write(xs,30,48)==30 and xs[30]==48 and f.write(xs,30,nil)==3 and f.write(xs,0x7fffffff,nil)==3)\n"

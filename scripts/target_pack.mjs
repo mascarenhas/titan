@@ -230,7 +230,7 @@ export function createTargetPack(root, label, profile, probe, runtimeDir = resol
   const scratch = mkdtempSync(join(tmpdir(), 'titan-runtime-'));
   try {
     const objects = [];
-    for (const name of ['titan', 'titan_path', 'abi3_entry', 'abi3_values', 'minicoro']) {
+    for (const name of ['titan', 'titan_path', 'abi3_entry', 'abi3_values', 'abi3_codecs', 'minicoro']) {
       const object = join(scratch, `${name}.o`);
       execFileSync(cc, ['-target', triple, `-I${runtimeDir}`, ...flags,
         ...(wasm ? ['-mllvm', '-wasm-enable-sjlj', '-mllvm', '-wasm-use-legacy-eh=false'] : []),

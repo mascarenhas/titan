@@ -709,6 +709,11 @@ function array_as_value(a:{integer}):value return a end
 function contaminate(a:{value}) a[1] = "wrong" end
 function nested(a:{integer}):{{integer}} return {a} end
 
+record ZWire
+  inner: Cell
+  items: {integer}
+  ok: boolean
+end
 local record ZLocal
   local const secret: integer
   const open: string

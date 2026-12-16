@@ -155,7 +155,8 @@ local function Arena:finish(transfer: integer, prefix: string): integer
   return image:global(image:structure(root as const {integer}),prefix .. "reflection",image.pointer_bytes)
 end
 
-local function Image:reflection(ir: tir.TirModule, manifest: integer, traced: {Entry}, prefix: string): integer
+local function Image:reflection(ir: tir.TirModule, manifest: integer, traced: {Entry}, prefix: string,
+                                symbols: {Symbol}): integer
   const arena = Arena(self)
   const names: {backend.Module} = {}
   for i = 1, #ir.declared.exports do arena:owner(ir.declared.exports[i],true,names) end
@@ -172,6 +173,7 @@ local function Image:reflection(ir: tir.TirModule, manifest: integer, traced: {E
   end
   const order = catalog_order(names as const {backend.Module})
   for i = 1, #order do arena:nominal_row(ir,names[order[i]].name,prefix) end
+  const codecs? = arena:codecs(ir,names,order,prefix)
   for i = 1, #self.owned_order do
     const plan = self.owned_order[i]
     if not plan.builtin then
@@ -181,5 +183,10 @@ local function Image:reflection(ir: tir.TirModule, manifest: integer, traced: {E
     end
   end
   arena:finish_c()
-  return arena:finish(manifest,prefix)
+  const handle = arena:finish(manifest,prefix)
+  if codecs then
+    const table = self:structure({handle,self:size(#order),codecs})
+    symbols[#symbols+1] = Symbol("__titan_codecs",self:global(table,prefix .. "codecs",self.pointer_bytes))
+  end
+  return handle
 end

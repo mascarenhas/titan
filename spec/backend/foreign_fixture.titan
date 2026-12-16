@@ -151,6 +151,22 @@ function alias_bytes(): owned Byte[]
   return bytes
 end
 
+record Packet
+  const fixed: foreign Fixed
+  const data: owned Byte[]
+end
+
+function packet(): Packet
+  const p = Packet { data = alias_bytes(), fixed = foreign int.new_array(3) }
+  p.fixed[0] = -2
+  p.fixed[2] = 13
+  return p
+end
+
+function packet_value(p: Packet): integer
+  return p.fixed[0] as integer + p.fixed[1] as integer + p.fixed[2] as integer + p.data[1] as integer
+end
+
 function heap_buffers(n: integer, collect: function()): integer
   local items: owned Sample[] = foreign Sample.new_array(n)
   items[0].elements[2] = 63

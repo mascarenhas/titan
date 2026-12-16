@@ -23,7 +23,8 @@ static const char *const records[] = {
     "TitanVargString", "TitanVargArrayOrMap", "TitanVargValue", "TitanVargNominal", "TitanModuleProvider",
     "TitanLinkedModule", "TitanLinkedModules", "TitanStringConst", "TitanTransferEntry", "TitanTransferModule",
     "TitanRuntimeType", "TitanRuntimeBinder", "TitanRuntimeField", "TitanRuntimeSchema", "TitanRuntimeMember",
-    "TitanRuntimeModule", "TitanRuntimeRequirement", "TitanRuntimeImport"
+    "TitanRuntimeModule", "TitanRuntimeRequirement", "TitanRuntimeImport",
+    "TitanCodecPath", "TitanCodecField"
 };
 
 static void word(uint32_t n) {

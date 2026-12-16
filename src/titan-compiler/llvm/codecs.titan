@@ -1,0 +1,300 @@
+-- Generated codecs are a second projection of the same sorted reflection
+-- inventory. No address is read from a Lua metatable. Ineligible nominals
+-- have no callbacks; mixed or merged wire forms use transfer.h's handoff.
+local function scalar_array_kind(item: types.Type): integer?
+  case item:required()
+  when value() then return 0
+  when boolean() then return 1
+  when integer() then return 2
+  when float() then return 3
+  else return nil end
+end
+
+local record Profile
+  const family: integer
+  const signed: boolean
+  const boolean: boolean
+  const bits: integer
+end
+
+local function profile(ct: cmodel.CType): Profile?
+  case cmodel.normalized(ct)
+  when integer(_, bits, signed) then if bits <= 64 then return Profile(signed and 1 or 2,signed,false,bits) end
+  when plain_char(signed) then return Profile(1,signed,false,8)
+  when c_bool() then return Profile(2,false,true,8)
+  when floating(kind) then
+    case kind when f32() then return Profile(3,true,false,32) when f64() then return Profile(4,true,false,64) end
+  end
+  return nil
+end
+
+local function encodable(ty: types.Type): boolean
+  case ty:required()
+  when map() then return false
+  when callable() then return false
+  when nominal(owner) then case owner.kind when interface_type() then return false end
+  when owned(storage) then
+    case cmodel.normalized(storage) when array(item) then return profile(item) ~= nil else return false end
+  when foreign(ct) then
+    case cmodel.normalized(ct)
+    when tag(_, kind) then case kind when c_struct() then return true else return false end
+    when array(_, count) then return count ~= nil
+    end
+  end
+  return true
+end
+
+local function eligible(image: Image, entry: types.Export): boolean
+  case entry
+  when record_type(owner, fields) then
+    const plan = image.records[record_name(owner)]
+    if #fields ~= #plan.fields or #fields > 64 then return false end
+    for i = 1, #fields do if not encodable(plan.fields[i].ty) then return false end end
+    return true
+  when union_type(_, arms, count) then
+    if count ~= #arms then return false end
+    for i = 1, #arms do
+      const parts = arms[i].constructor.erased.inputs
+      if #parts > 63 then return false end
+      for j = 1, #parts do if not encodable(parts[j]) then return false end end
+    end
+    return true
+  else return false end
+end
+
+local function codec_hooks(items: const {types.Export}, hooks: {string:boolean})
+  for i = 1, #items do
+    case items[i]
+    when func(symbol) then
+      if symbol.owner and (symbol.name == "to_transfer_payload" or symbol.name == "from_transfer_payload") then
+        hooks[record_name(symbol.owner)] = true
+      end
+    end
+  end
+end
+
+local record WireField
+  const ty: types.Type
+  const storage: types.Storage
+  const address: integer
+  const packed: boolean
+end
+
+local record Message
+  const owner: types.Owner
+  const ordinal: integer
+  const layout: types.Layout
+  const fields: const {WireField}
+end
+
+-- The emitter fixes every interpretation of a field. `slot` refers to the
+-- declaring state's writer or cached metatable, never a host pointer.
+local function Image:wire_field(name: string, owner: types.Owner, ordinal: integer, index: integer,
+                                storage: types.Storage, ty: types.Type): WireField
+  const base = ty:required()
+  local kind, nominal, detail, mode, slot, count = type_id(base), self:none(), 0, 0, -1, 0
+  local c: Profile?
+  case base
+  when nominal(id) then
+    nominal, slot = self:c_string(record_name(id)), self:method_slot(id)
+    case id.kind
+    when union_type() then self.unions[record_name(id)].required = true; detail = 1
+    else self.records[record_name(id)].required = true end
+  when array(q, item) then
+    const scalar? = scalar_array_kind(item)
+    if scalar then
+      detail, mode = scalar, qualifier(q)
+      if mode ~= 1 then slot = self.writers[abi.storage_key(item)].slot end
+    else kind = 0 end
+  when owned(raw) then
+    case cmodel.normalized(raw) when array(item) then c = profile(item) end
+    slot = self:owned_spec(raw).slot
+  when foreign(ct) then
+    kind = 0
+    case cmodel.normalized(ct)
+    when array(item, n) then
+      if n and base == ty then
+        c = profile(item)
+        if c then count,kind = n,20 end
+      end
+    end
+  end
+  const evidence = c or Profile(0,false,false,0)
+  const shape = self:structure({self:int(evidence.family), self:int(flag(evidence.signed)),
+                  self:int(flag(evidence.boolean)), self:int(evidence.bits),self:size(evidence.bits // 8)})
+  const plan = self:structure({self:c_string(record_name(owner)),nominal,self:int(ordinal),self:int(index),
+              self:int(kind),self:int(flag(base ~= ty)),self:int(detail),self:int(mode),self:int(slot),self:size(count),shape})
+  return WireField(ty,storage,self:global(plan,name .. "_" .. ordinal .. "_" .. index,self.pointer_bytes),kind == 20)
+end
+
+local function Image:wire_messages(name: string, entry: types.Export): (const {Message}, boolean, integer)
+  const messages: {Message} = {}
+  local width = 1
+  case entry
+  when record_type(owner) then
+    const plan = self.records[record_name(owner)]
+    const fields: {WireField} = {}
+    for i = 1, #plan.fields do
+      fields[i] = self:wire_field(name,owner,0,i,plan.layout.fields[i],plan.fields[i].ty)
+    end
+    if #fields > width then width = #fields end
+    messages[1] = Message(owner,0,plan.layout,fields as const {WireField})
+    return messages as const {Message},false,width
+  when union_type(owner, arms) then
+    for i = 1, #arms do
+      const arm = arms[i]
+      const layout, fields: {WireField} = self:variant_layout(owner,arm), {}
+      for j = 1, #arm.parts do
+        fields[j] = self:wire_field(name,owner,i,j,layout.fields[j],arm.constructor.erased.inputs[j])
+      end
+      if #fields > width then width = #fields end
+      messages[i] = Message(owner,i,layout,fields as const {WireField})
+    end
+    return messages as const {Message},true,width
+  else raise Failure("LLVMCodec", "expected a record or union") end
+end
+
+local function Image:packed_member(object: integer, field: WireField): integer
+  if field.packed then
+    case field.storage when native(offset) then return self:payload(object,offset) end
+  end
+  return self:none()
+end
+
+local function Image:wire_encode(name: string, messages: const {Message}, is_union: boolean): integer
+  const fn = self:declare(name,internal,void,{ptr,ptr,ptr,ptr,i32},uwtable)
+  self:start(fn)
+  const state, wire, object = self:parameter(fn,0), self:parameter(fn,1), self:parameter(fn,2)
+  const parent, depth = self:parameter(fn,3), self:parameter(fn,4)
+  const chain = self.spec.runtime_layout:structure("TitanCodecPath")
+  const path = self:storage(chain.size,chain.alignment)
+  self:external("titan_wire_enter",void,{ptr,ptr,ptr,ptr,i32,ptr},{state,wire,object,parent,depth,path})
+  const child, value = self:binary(add,depth,self:int(1)),self:snapshot()
+  local tag = 0
+  if is_union then tag = self:load(self:payload(object,0),i32,4) end
+  for i = 1, #messages do
+    const message = messages[i]
+    local next, mark = 0, 0
+    if is_union then
+      const hit = self:block(fn)
+      next = self:block(fn)
+      self:branch(self:binary(eq,tag,self:int(i-1)),hit,next)
+      self:position(hit)
+      const number = i >= 19000 and i + 1000 or i
+      mark = self:external("titan_wire_begin",i64,{ptr,ptr,i32},{state,wire,self:int(number)})
+    end
+    if #message.fields > 0 then self:external("titan_wire_depth",void,{ptr,i32},{state,child}) end
+    for j = 1, #message.fields do
+      const field = message.fields[j]
+      if not field.packed then self:project_field(fn,state,object,field.storage,field.ty,value) end
+      self:external("titan_wire_put",void,{ptr,ptr,ptr,ptr,ptr,i32,ptr},
+                    {state,wire,field.address,value,path,child,self:packed_member(object,field)})
+    end
+    if is_union then self:external("titan_wire_end",void,{ptr,ptr,i64},{state,wire,mark}) end
+    self:external("titan_wire_leave",void,{ptr},{state})
+    self:ret()
+    if is_union then self:position(next) end
+  end
+  if is_union then
+    self:helper(abi.Helper.value_error(), {state,self:c_string("protobuf: private union variant")})
+    self:command(25,"")
+  end
+  return self:address(fn)
+end
+
+-- Decode all fields before running a construction conversion. Earlier
+-- values and the shared one-field Message stay on the relocating Lua stack.
+local function Image:wire_decode(name: string, fqtn: string, messages: const {Message},
+                                 is_union: boolean, width: integer): integer
+  const fn = self:declare(name,internal,void,{ptr,ptr,ptr,ptr,self.size_type,i32},uwtable)
+  self:start(fn)
+  const state, wire, module = self:parameter(fn,0), self:parameter(fn,1), self:parameter(fn,2)
+  local data, length = self:parameter(fn,3), self:parameter(fn,4)
+  const depth, layout = self:parameter(fn,5), self.spec.runtime_layout:structure("TitanCodecField")
+  const directory = self:storage(width * layout.size,layout.alignment)
+  const child = self:binary(add,depth,self:int(1))
+  local selected = 0
+  if is_union then
+    const arm = self:storage(layout.size,layout.alignment)
+    selected = self:external("titan_wire_select",i32,{ptr,ptr,ptr,ptr,self.size_type,i32,i32,ptr},
+                 {state,wire,self:c_string(fqtn),data,length,depth,self:int(#messages),arm})
+    const merged, decode = self:block(fn), self:block(fn)
+    self:branch(self:binary(eq,selected,self:int(0)),merged,decode)
+    self:position(merged)
+    self:ret()
+    self:position(decode)
+    const offset = self:load(self:offset(arm,self:field("TitanCodecField","offset")),self.size_type,self.pointer_bytes)
+    data = self:binary(gep,data,offset)
+    length = self:load(self:offset(arm,self:field("TitanCodecField","length")),self.size_type,self.pointer_bytes)
+  end
+  const size = self.spec.runtime_layout:structure("StackValue").size
+  for i = 1, #messages do
+    const message = messages[i]
+    local next = 0
+    if is_union then
+      const hit = self:block(fn)
+      next = self:block(fn)
+      self:branch(self:binary(eq,selected,self:int(i)),hit,next)
+      self:position(hit)
+    end
+    const fields, body = message.fields, message.layout
+    self:external("titan_wire_parse",void,{ptr,ptr,self.size_type,ptr,i32,i32},
+                  {state,data,length,directory,self:int(#fields),depth})
+    const base = self:helper(abi.Helper.values_open(), {state,self:int(2)})
+    const scratch = self:binary(add,base,self:size(size))
+    const object = self:helper(abi.Helper.new_nominal(), {state,self:size(body.size),self:int(body.uv_count),
+        self:metatable(module,message.owner),base,self:int(0),self:int(message.ordinal-1)})
+    const flags: {integer} = {}
+    for j = 1, #fields do
+      const field = fields[j]
+      flags[j] = self:external("titan_wire_get",i32,
+          {ptr,ptr,ptr,ptr,ptr,self.size_type,ptr,i32,self.size_type,ptr},
+          {state,wire,field.address,module,data,length,directory,child,scratch,self:packed_member(object,field)})
+    end
+    for j = 1, #fields do
+      const field = fields[j]
+      local done = 0
+      if field.packed then
+        const handoff = self:block(fn)
+        done = self:block(fn)
+        self:branch(self:binary(eq,flags[j],self:int(0)),handoff,done)
+        self:position(handoff)
+      end
+      const value = self:copy(state,self:root_at(state,scratch,j))
+      self:construct_field(fn,state,module,object,field.storage,field.ty,value)
+      if field.packed then self:jump(done); self:position(done) end
+    end
+    self:external("titan_values_close",void,{ptr,self.size_type},{state,scratch})
+    self:helper(abi.Helper.gc_poll(),{state})
+    self:ret()
+    if is_union then self:position(next) end
+  end
+  if is_union then self:command(25,"") end
+  return self:address(fn)
+end
+
+local function Arena:codecs(ir: tir.TirModule, names: {backend.Module}, order: const {integer}, prefix: string): integer?
+  const image, hooks: {string:boolean} = self.image, {}
+  codec_hooks(ir.declared.exports,hooks)
+  codec_hooks(ir.local_entries,hooks)
+  local entries: {integer}?
+  for i = 1, #order do
+    const name = names[order[i]].name
+    const entry? = self.owners[name]
+    if entry and not hooks[name] and eligible(image,entry) then
+      if not entries then
+        entries = {}
+        for j = 1, #order do entries[j] = image:none() end
+      end
+      const stem = prefix .. "codec_" .. i
+      const messages, is_union, width = image:wire_messages(stem,entry)
+      const encode = image:wire_encode(stem .. "_encode", messages,is_union)
+      const decode = image:wire_decode(stem .. "_decode",name,messages,is_union,width)
+      const row = image:structure({image:c_string(name),image:int(flag(is_union)),encode,decode})
+      entries[i] = image:global(row,stem,image.pointer_bytes)
+    end
+  end
+  if not entries then return nil end
+  const table = entries
+  return image:array(table as const {integer},prefix .. "codec_entries")
+end
