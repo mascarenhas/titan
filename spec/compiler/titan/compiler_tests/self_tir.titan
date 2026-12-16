@@ -1,0 +1,24 @@
+-- This entry is selected only by the --tir corpus gate. A module must have
+-- a verified semantic graph before its declarations reach any consumer.
+local checker = import "titan-compiler.checker"
+local diagnostic = import "titan-compiler.diagnostic"
+local lower = import "titan-compiler.lower"
+local verifier = import "titan-compiler.verifier"
+local corpus = import "compiler_tests.self_check"
+
+local function verify(module: checker.CheckedModule, cancel: diagnostic.Cancel): diagnostic.Result<|integer|>
+  case lower.build(module, cancel)
+  when ok(ir) then
+    case verifier.semantic(ir, cancel)
+    when ok(verified) then return diagnostic.Result.ok(#verified.functions)
+    when failed(issues) then return diagnostic.Result.failed(issues)
+    when cancelled() then return diagnostic.Result.cancelled()
+    end
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+end
+
+function main(_: {string}): integer
+  return corpus.run(verify)
+end

@@ -1,4 +1,4 @@
-// node scripts/check_compiler_frontend.mjs OUT LINUX_PACK WASM_PACK [SOURCE_ROOT [--lint | --stdlib QUERY_WORKER | --lint-fixtures QUERY_WORKER]]
+// node scripts/check_compiler_frontend.mjs OUT LINUX_PACK WASM_PACK [SOURCE_ROOT] [--lint | --stdlib QUERY_WORKER [--tir] | --lint-fixtures QUERY_WORKER | --tir]
 // Source-check the selected project modules, with only the external standard
 // library supplied as declarations. No code or 0.6 ABI crosses into a job.
 import assert from 'node:assert/strict';
@@ -8,11 +8,16 @@ import { cpSync, createReadStream, mkdirSync, readFileSync, readdirSync, realpat
 import { join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const [output, linux, browser, source = 'src/titan-compiler', mode, query] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const verify = args.at(-1) === '--tir';
+if (verify) args.pop();
+const [output, linux, browser, source = 'src/titan-compiler', mode, query] = args;
 const stdlib = mode === '--stdlib';
 const fixtures = mode === '--lint-fixtures';
 const useClang = stdlib || fixtures;
 assert(!mode || mode === '--lint' || (useClang && query), 'expected --lint, --stdlib WORKER or --lint-fixtures WORKER');
+assert(args.length <= (useClang ? 6 : 5) && (!verify || !mode || stdlib),
+  '--tir checks the compiler or --stdlib WORKER, not lint fixtures');
 const { TITAN_ROOT: sdk, TITAN_S0_PREFIX: reference } = process.env;
 assert(output && linux && browser && sdk && reference,
   'pass an output directory and two destination packs, and set TITAN_ROOT and TITAN_S0_PREFIX');
@@ -109,7 +114,8 @@ for (const [destination, dir] of [['linux', linux], ['browser', browser]]) {
     ...files, declarations]);
   jobs.push({ destination, input });
 }
-const fixture = 'compiler_tests.self_check';
+const fixture = verify ? 'compiler_tests.self_tir' : 'compiler_tests.self_check';
+const passes = verify ? ['titan-compiler.lower', 'titan-compiler.verifier', 'compiler_tests.self_check'] : [];
 for (const host of ['native', 'browser']) {
   const out = join(root, host);
   const image = join(out, host === 'native' ? 'self-check' : 'self-check.mjs');
@@ -120,7 +126,7 @@ for (const host of ['native', 'browser']) {
     delete env.TITAN_EXTRA_LDFLAGS;
   }
   execFileSync('titanc', [...args, '--lint', '--lint-enable=all', '--lint-deny=warnings', '--lint-deny=hints',
-    'titan-compiler.parser', 'titan-compiler.checker', fixture], { stdio: 'inherit', env });
+    'titan-compiler.parser', 'titan-compiler.checker', ...passes, fixture], { stdio: 'inherit', env });
   execFileSync('titanc', [...args, '--incremental', '-j4', '-o', out, '--exe', image, fixture], { stdio: 'inherit', env });
   const factory = host === 'browser' ? await import(pathToFileURL(image)) : undefined;
   const compiled = factory && await factory.compile();
@@ -179,6 +185,15 @@ for (const host of ['native', 'browser']) {
     const summary = rows.pop();
     const match = /^checked (\d+)\/(\d+) modules; (\d+) SDK declarations, (\d+) C-only exports excluded, 0 errors$/.exec(summary);
     assert(match && rows.length > 0 && +match[1] === rows.length && +match[2] === rows.length, report);
+    if (verify) {
+      for (const row of rows) {
+        const fields = row.split('\t');
+        assert.equal(fields.length, 6, `missing TIR receipt: ${row}`);
+        assert.match(fields[5], /^\d+$/);
+        assert(+fields[5] >= +fields[3], `omitted a checked function in ${row}`);
+      }
+      console.log(`${host} -> ${destination}: verified TIR for ${rows.length} source modules`);
+    }
     const names = new Set(rows.map(row => row.split('\t')[0]));
     assert.equal(names.size, rows.length);
     if (stdlib) {

@@ -31,6 +31,10 @@ local function ok<|T|>(r: diagnostic.Result<|T|>): T
   end
 end
 
+--- An optional post-check stage; ordinary syntax, checking and linting do not
+-- depend on any TIR, lowering or code-generation module.
+type Verify = function(checker.CheckedModule, diagnostic.Cancel): diagnostic.Result<|integer|>
+
 local record Project
   const spec: target.TargetSpec
   const cancel: diagnostic.Cancel
@@ -44,6 +48,7 @@ local record Project
   const queries: c.Queries?
   const config: checker.ForeignConfig?
   const units: {lint.Unit}?
+  const verify: Verify?
 end
 
 local function Project:binary(name: string): boolean
@@ -92,12 +97,25 @@ local function Project:check(name: string): checker.Imported?
     const result = self:inspect(tree, imports as const {checker.Imported})
     if result.checked then
       if #result.issues ~= 0 then raise "checked module had diagnostics: " .. name end
+      local detail = ""
+      if self.verify then
+        case self.verify(result.checked, self.cancel)
+        when ok(count) then detail = "\t" .. count
+        when failed(issues) then
+          if #issues == 0 then raise "missing verification diagnostic for " .. name end
+          self.errors = self.errors + #issues
+          for i = 1, #issues do os.stderr:write(name .. ": " .. message(issues[i]) .. "\n") end
+          self.failed[name] = true
+          return nil
+        when cancelled() then raise "unexpected cancellation"
+        end
+      end
       if self.units then self.units[#self.units + 1] = lint.Unit(tree, result, self) end
       const published = result.checked:source_view()
       self.views[name] = published
       self.checked = self.checked + 1
       os.stdout:write(name .. "\t" .. #tree.files .. "\t" .. #tree.declarations .. "\t" ..
-                      #result.checked.functions .. "\t" .. #result.facts .. "\n")
+                      #result.checked.functions .. "\t" .. #result.facts .. detail .. "\n")
       return published
     end
     if #result.issues == 0 then raise "missing failure evidence: " .. name end
@@ -139,7 +157,7 @@ local function Input:project(files: {string: string}, project: Project): const {
   return names as const {string}
 end
 
-function main(_: {string}): integer
+function run(verify: Verify?): integer
   const buffer = strings.writer()
   defer buffer:close()
   for chunk in os.stdin:read do buffer:write(chunk) end
@@ -178,7 +196,7 @@ function main(_: {string}): integer
   end
   local units: {lint.Unit}?
   if lint_sources then units = {} end
-  const project = Project(pack.spec, Cancel(), {}, {}, {}, {}, 0, 0, directory, queries, config, units)
+  const project = Project(pack.spec, Cancel(), {}, {}, {}, {}, 0, 0, directory, queries, config, units, verify)
   local declarations, raw = 0, 0
   if not stdlib then declarations, raw = input:providers(project.views, pack.spec, destination) end
   const names = input:project(files, project)
@@ -195,4 +213,8 @@ function main(_: {string}): integer
     os.stdout:write(report:json())
   end
   return 0
+end
+
+function main(_: {string}): integer
+  return run(nil)
 end
