@@ -126,11 +126,34 @@ local function Image:method_slot(owner: types.Owner): integer
   when interface_type() then return self.interfaces[key].metatable end
 end
 
+-- A browser unit reaching the filesystem via os.cwd/os.chdir or titan.lua
+-- imports env.titan_browser_vfs_linked once on init; reaching virtual
+-- processes via os.spawn or titan.lua imports env.titan_browser_process_linked.
+local function browser_markers(ir: tir.TirModule): (boolean, boolean)
+  local vfs, process = false, false
+  for i = 1, #ir.declared.imports do
+    if ir.declared.imports[i].name == "titan.lua" then return true, true end
+  end
+  if ir.name ~= "titan.os" then
+    for i = 1, #ir.requirements do
+      case ir.requirements[i]
+      when callable(symbol) then
+        if symbol.module == "titan.os" and not symbol.owner then
+          if symbol.name == "cwd" or symbol.name == "chdir" then vfs = true
+          elseif symbol.name == "spawn" then process = true end
+        end
+      end
+    end
+  end
+  return vfs, process
+end
+
 local function Image:initialize(init: Function, resolver: Function, view: integer,
                                 closures: const {Entry}, imports: const {Import}, payload: integer,
                                 plans: const {RecordPlan}, required: const {RecordPlan},
                                 pool: const {integer}, slots: integer, traced: const {Entry},
-                                unions: const {UnionPlan}, union_imports: const {UnionPlan})
+                                unions: const {UnionPlan}, union_imports: const {UnionPlan},
+                                vfs_linked: boolean, process_linked: boolean)
   self:start(init)
   const state = self:parameter(init, 0)
   const fresh = self:alloca(i32, 4)
@@ -217,6 +240,8 @@ local function Image:initialize(init: Function, resolver: Function, view: intege
     const writer = self.writer_order[i]
     self:helper(abi.Helper.array_writer(), {state, module, self:int(writer.slot), self:address(writer.fn)})
   end
+  if vfs_linked then self:call(self:declare("titan_browser_vfs_linked", imported, i32, {}, wasm_import), {}) end
+  if process_linked then self:call(self:declare("titan_browser_process_linked", imported, i32, {}, wasm_import), {}) end
   if self.initializer then self:call(self.initializer, {state, module, self:none()}) end
   self:ret(self:external("titan_runtime_publish", ptr, {ptr, ptr, ptr}, {state, view, module}))
 end
@@ -380,8 +405,10 @@ local function Image:provider(ir: tir.TirModule, envelope: string, cancel: diagn
   const opener = self:declare("luaopen_" .. stem, public, i32, {ptr}, uwtable)
   self:start(opener)
   self:ret(self:external("titan_runtime_open", i32, {ptr, ptr, ptr}, {self:parameter(opener, 0), view, self:address(opener)}))
+  local vfs_linked, process_linked = false, false
+  case self.spec.source_label when browser() then vfs_linked, process_linked = browser_markers(ir) end
   self:initialize(init, resolver, view, closures as const {Entry}, imports, payload, plans, required, pool, slots,
-                  traced as const {Entry}, unions, union_imports)
+                  traced as const {Entry}, unions, union_imports, vfs_linked, process_linked)
   self:accessors(prefix, envelope, symbols)
   symbols[#symbols + 1] = Symbol(runtime.name, self:address(runtime))
   symbols[#symbols + 1] = Symbol(init.name, self:address(init))

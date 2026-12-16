@@ -167,6 +167,13 @@ async function linkBrowser(dir, provider, launcher, identity, marker, imported) 
         stderr: bytes => { process.stderr.write(bytes); } }, { identity, wasm });
     try {
       await image.initialize();
+      assert.equal(typeof context.exports.titan_browser_invoke, 'function');
+      assert.equal(typeof context.exports.titan_browser_release_callable, 'function');
+      assert.equal(typeof context.exports.titan_browser_call_sync, 'function');
+      assert.equal(context.exports.titan_browser_initialize_thread, undefined);
+      assert.equal(context.exports.titan_browser_thread_entry, undefined);
+      assert.equal(context.exports.titan_browser_release_callable(0, 0, 0), 3);
+      assert.equal(context.exports.titan_browser_call_sync(0, 0, 0, 0), 3);
       // The client can park/resume a real minicoro through JSPI.
       if (test) {
         const check = WebAssembly.promising(context.exports.check);

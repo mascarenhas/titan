@@ -90,12 +90,20 @@ local function scope_header(browser: boolean)
     c.Query("sin", c.Namespace.ordinary(), where), c.Query.value_name("errno", where),
     c.Query.value_name("EIO", where), c.Query.value_name("SIZE_MAX", where)}
   local previous: c.CType?
+  local prev_sys_root: string?
+  local prev_errno_root: string?
   for i = 1, 2 do
     const env = c.Environment("unit", headers, {}, {}, strings.rep(i == 1 and "A" or "B", 32))
     const unit = env:unit(selected, tools)
-    const role = strings.sub(unit.roles[2], 33)
-    test.assert(role == "resource:1" and #unit.roles == 3)
-    test.assert(strings.sub(unit.roles[3], 33) == (browser and "pack:2" or "system:1"))
+    test.assert(#unit.roles == 3)
+    test.assert(unit.roles[1] == p.spec.abi_key .. "pack:1")
+    test.assert(unit.roles[2] == p.spec.abi_key .. "resource:1")
+    if browser then test.assert(unit.roles[3] == p.spec.abi_key .. "pack:2")
+    else
+      test.assert(strings.sub(unit.roles[3], 33) == "system:1")
+      if prev_sys_root then test.assert(unit.roles[3] == prev_sys_root) end
+      prev_sys_root = unit.roles[3]
+    end
     const response = get(service:resolve(p.spec, env, questions, Cancel()))
     const decls = response.declarations
     const storage, token = c.normalized(decls[1].ty), (c.normalized(decls[2].ty))
@@ -116,6 +124,8 @@ local function scope_header(browser: boolean)
     else raise "wrong size_t" end
     case decls[4].ty when function_type(sig) then test.assert(#sig.inputs == 1) else raise "missing sin" end
     test.assert(decls[5].origin.name == "errno" and decls[5].constant_bits == nil)
+    if prev_errno_root then test.assert(decls[5].origin.root == prev_errno_root) end
+    prev_errno_root = decls[5].origin.root
     case decls[5].category when lvalue(readonly) then test.assert(not readonly) else raise "lost errno lvalue" end
     test.assert(decls[6].constant_bits ~= nil and decls[7].constant_bits == strings.rep("\255", p.spec.pointer_bits // 8))
   end

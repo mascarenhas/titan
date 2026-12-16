@@ -228,4 +228,24 @@ for (const input of [good.subarray(0, -1), concat(good, bytes(0)), words(0xfffff
   assert.equal(result.status, 2);
   assert.equal(result.stdout.length, 0);
 }
-console.log(`Rejected ${invalid.length} malformed command streams, a different layout and four broken transports`);
+const wasmLayout = dataLayout(wasm);
+const wasmGood = emit(frame(wasm, wasmLayout, 0, 1, module({
+  accessor: op(1, words(3), field('exported_entry'), bytes(0, 32, ptr, 0), words(0)),
+  imp: op(1, words(4), field('host_marker'), bytes(2, 64, i32, 0), words(0)),
+}, words(4, 6, 19, 9))));
+assert.equal(wasmGood.error, undefined);
+assert.match(wasmGood.ir, /"wasm-export-name"="exported_entry"/);
+assert.match(wasmGood.ir, /"wasm-import-module"="env"/);
+assert.match(wasmGood.ir, /"wasm-import-name"="host_marker"/);
+const wasmInvalid = [
+  ['wasm export on linux', linux, layout, module({ accessor: op(1, words(3), field('fixture_types'), bytes(0, 32, ptr, 0), words(0)) })],
+  ['wasm import on linux', linux, layout, module({ imp: op(1, words(4), field('host_marker'), bytes(2, 64, i32, 0), words(0)) }, words(4, 6, 19, 9))],
+  ['wasm export on internal', wasm, wasmLayout, module({ callback: op(1, words(2), field('adjust'), bytes(1, 32, i32, 0), words(0)) })],
+  ['wasm export with hidden', wasm, wasmLayout, module({ accessor: op(1, words(3), field('fixture_types'), bytes(0, 48, ptr, 0), words(0)) })],
+  ['wasm import on export', wasm, wasmLayout, module({ accessor: op(1, words(3), field('fixture_types'), bytes(0, 64, ptr, 0), words(0)) })],
+];
+for (const [name, triple, dl, data] of wasmInvalid) {
+  const { error } = emit(frame(triple, dl, 0, 0, data));
+  assert.match(error, /function flags/, `${name}: ${error}`);
+}
+console.log(`Rejected ${invalid.length + wasmInvalid.length} malformed command streams, a different layout and four broken transports`);

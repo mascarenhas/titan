@@ -848,6 +848,48 @@ function nested_shift(): integer
   return outer and outer.count or 0
 end
 
+interface ZGetter<|T|>
+  function get(): T
+end
+
+record ZIntGetter
+  const item: integer
+end
+
+function ZIntGetter:get(): integer return self.item end
+
+record ZConstrained<|T: ZGetter<|integer|>|>
+  item: T
+end
+
+record ZOptConstrained<|T: ZGetter<|integer|>|>
+  item: T?
+end
+
+function constrained_box_sum(): integer
+  const first: ZIntGetter = {item = 41}
+  const box: ZConstrained<|ZIntGetter|> = {item = first}
+  local sum = box.item:get()
+  box.item = ZIntGetter(58)
+  sum = sum + box.item:get()
+  const opt: ZOptConstrained<|ZIntGetter|> = {item = nil}
+  if opt.item then sum = sum + 1000 end
+  opt.item = ZIntGetter(7)
+  const present? = opt.item
+  if present then sum = sum + present:get() end
+  return sum
+end
+
+function immediate_gc_probe(watch: function(Cell), collect: function()): Cell
+  const kept = (function (): Cell
+    const temp = Cell("dead", 1)
+    watch(temp)
+    return Cell("kept", 2)
+  end)()
+  collect()
+  return kept
+end
+
 function main(args: {string}): integer
   return 63
 end

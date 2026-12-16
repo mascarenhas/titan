@@ -1,5 +1,7 @@
 local test = import "test"
+local strings = import "string"
 local c = import "titan-compiler.cmodel"
+local target = import "titan-compiler.target"
 
 local function origin(root: string, scope: string): c.Origin
   return c.Origin(root, "node.h", c.Namespace.tag(), scope, "Node")
@@ -70,4 +72,36 @@ function test_c_prototype_identity(_: test.Context)
   test.assert(not a:same(callback("first", true, c.CallConv.c(), {"regparm(1)"})))
   test.assert(not a:same(callback("first", false, c.CallConv.stdcall(), {"regparm(1)"})))
   test.assert(not a:same(callback("first", false, c.CallConv.c(), {"regparm(2)"})))
+end
+
+function test_unit_origin_role_keys(_: test.Context)
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  const abi_a, abi_b = strings.rep("K", 32), strings.rep("M", 32)
+  const spec_a = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, abi_a)
+  const spec_b = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, abi_b)
+  const pack_a = target.TargetPack(spec_a, "/pack", "", {"/pack/inc"}, {}, {}, {}, {}, {}, strings.rep("P", 32))
+  const pack_b = target.TargetPack(spec_b, "/pack", "", {"/pack/inc"}, {}, {}, {}, {}, {}, strings.rep("Q", 32))
+  const tools_1 = target.Toolchain("cc", "q", "", "", "", "/res", "1", {"/usr/include"})
+  const tools_2 = target.Toolchain("cc", "q", "", "", "", "/res", "1", {"/opt/include"})
+  const headers: const {c.Header} = {c.Header("/work/pkg/sub/m.titan", "local.h", true)}
+  const key_1, key_2 = strings.rep("A", 32), strings.rep("B", 32)
+  const env_1 = c.Environment("pkg.sub", headers, {}, {"/extra/inc"}, key_1)
+  const env_2 = c.Environment("pkg.sub", headers, {}, {"/other/inc"}, key_2)
+  const u1 = env_1:unit(pack_a, tools_1)
+  const u2 = env_2:unit(pack_a, tools_1)
+  const u_alt_sys = env_1:unit(pack_a, tools_2)
+  const u_alt_abi = env_1:unit(pack_b, tools_1)
+  -- Order: include:1, pack:1, resource:1, system:1, source:1, source:1:parent:1
+  test.assert(#u1.roles == 6 and #u2.roles == 6)
+  test.assert(u1.roles[1] == key_1 .. "include:1" and u2.roles[1] == key_2 .. "include:1")
+  test.assert(u1.roles[2] == abi_a .. "pack:1" and u2.roles[2] == abi_a .. "pack:1")
+  test.assert(u1.roles[3] == abi_a .. "resource:1" and u2.roles[3] == abi_a .. "resource:1")
+  test.assert(strings.sub(u1.roles[4], 33) == "system:1" and u1.roles[4] == u2.roles[4])
+  test.assert(strings.sub(u1.roles[4], 1, 32) ~= key_1 and strings.sub(u1.roles[4], 1, 32) ~= abi_a)
+  test.assert(u1.roles[4] ~= u_alt_sys.roles[4] and u1.roles[4] ~= u_alt_abi.roles[4])
+  test.assert(u_alt_abi.roles[2] == abi_b .. "pack:1" and u_alt_abi.roles[3] == abi_b .. "resource:1")
+  test.assert(u1.roles[5] == key_1 .. "source:1" and u2.roles[5] == key_2 .. "source:1")
+  test.assert(u1.roles[6] == key_1 .. "source:1:parent:1" and u2.roles[6] == key_2 .. "source:1:parent:1")
 end

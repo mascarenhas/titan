@@ -116,8 +116,12 @@ end
 -- Dynamic producers are bounded at the point of materialization.
 local function capacities(ir: tir.Func): {tir.Home: integer}
   const extents: {tir.Home: integer} = {}
+  const grow = function(home: tir.Home, width: integer)
+    const prev? = extents[home]
+    if not prev or width > prev then extents[home] = width end
+  end
   const prepare = function(output: tir.Flex?)
-    if output then extents[output.home] = output.want < 0 and 200 or output.want end
+    if output then grow(output.home, output.want < 0 and 200 or output.want) end
   end
   for i = 1, #ir.blocks do
     const body = ir.blocks[i]:body()
@@ -125,7 +129,7 @@ local function capacities(ir: tir.Func): {tir.Home: integer}
     case body.terminator
     when invoke(op) then
       case op
-      when pack(home, fixed, rest) then extents[home] = rest and 200 or #fixed
+      when pack(home, fixed, rest) then grow(home, rest and 200 or #fixed)
       when indirect(_, _, _, _, _, output) then prepare(output)
       when native_call(symbol) then
         if symbol.erased.flex then

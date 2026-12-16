@@ -241,7 +241,17 @@ local function Flow:managed(inst: tir.Inst): integer
   const module = self.owner and values[self.owner] or 0
   case inst.op
   when root_publish(home, input) then image:box(state, self:slot(self.slots[home]), input.ty, values[input]); return 0
-  when root_clear(home) then return image:external("titan_value_nil", void, {ptr}, {self:slot(self.slots[home])})
+  when root_clear(home) then
+    case home.kind
+    when tail_roots(capacity) then
+      if capacity > 0 then
+        const base = self:offset(self.slots[home])
+        image:each_index(self.fn, image:integer(capacity), function (index: integer)
+          image:external("titan_value_nil", void, {ptr}, {image:dynamic_root(state, base, index)})
+        end)
+      end
+      return 0
+    else return image:external("titan_value_nil", void, {ptr}, {self:slot(self.slots[home])}) end
   when string_length(input) then return image:external("titan_string_length", i64, {ptr}, {values[input]})
   when number_text(input) then
     case input.ty

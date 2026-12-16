@@ -578,12 +578,50 @@ local function Flow:exit(block: tir.Block, term: tir.Term)
   end
 end
 
+local function inline_ancestor(ancestor: tir.InlineFrame?, frame: tir.InlineFrame?): boolean
+  if ancestor == nil then return true end
+  local cur? = frame
+  while cur do
+    if cur == ancestor then return true end
+    cur = cur.parent
+  end
+  return false
+end
+
+local function Flow:inline_exits(): {tir.Block: boolean}
+  const exits: {tir.Block: boolean} = {}
+  const blocks = self.frame.ir.blocks
+  for i = 1, #blocks do
+    const body = blocks[i]:body()
+    const src? = body.inline_frame
+    if src then
+      body.terminator:each_edge(function(edge: tir.Edge, _: tir.ExitEdge?)
+        const target = edge.target
+        if self.blocks[target] and not inline_ancestor(src, target:body().inline_frame) then
+          exits[target] = true
+        end
+      end)
+    end
+  end
+  return exits
+end
+
+local function Flow:clear_scratch()
+  const image = self.image
+  image:external("titan_value_nil", void, {ptr}, {self:slot(0)})
+  if #self.frame.ir.regions > 0 then
+    image:external("titan_value_nil", void, {ptr}, {self:slot(1)})
+    image:external("titan_value_nil", void, {ptr}, {self:slot(2)})
+  end
+end
+
 local function Flow:emit(entry: tir.Block, cancel: diagnostic.Cancel): boolean
   const image = self.image
   image.active = self.fn
   if not self:declare(entry, cancel) then return false end
   const root = self.body_scope
   const cache: {tir.InlineFrame: Inlining} = {}
+  const exits = self:inline_exits()
   for i = 1, #self.order do
     if cancel:cancelled() then return false end
     const block = self.order[i]
@@ -610,12 +648,30 @@ local function Flow:emit(entry: tir.Block, cancel: diagnostic.Cancel): boolean
     const cleanup? = self:cleanup_site(block)
     if cleanup then self:cleanup(cleanup)
     else
+      local need_clear = exits[block] == true and self.base ~= 0
+      if need_clear then
+        case body.terminator
+        when propagate() then need_clear = false
+        when unwind() then need_clear = false
+        when adopt_done() then need_clear = false
+        when unreachable() then need_clear = false
+        end
+      end
       for j = 1, #body.instructions do
         const inst = body.instructions[j]
+        if need_clear then
+          local publishing = false
+          case inst.op when root_publish() then publishing = true end
+          if not publishing then
+            self:clear_scratch()
+            need_clear = false
+          end
+        end
         image:location(block_scope, inst.span)
         const result = self:operation(inst)
         if #inst.outputs > 0 then self.values[inst.outputs[1]] = result end
       end
+      if need_clear then self:clear_scratch() end
       self:exit(block, body.terminator)
     end
   end

@@ -131,12 +131,12 @@ catch
 end
 
 function Emitter:launcher(entry: string, modules: const {backend.Module}, cancel: diagnostic.Cancel,
-                          image_key: string?): diagnostic.Result<|backend.ObjectFile|>
+                          image_key: string?, no_uv_bootstrap: boolean?): diagnostic.Result<|backend.ObjectFile|>
   if self.closed then return diagnostic.Result.failed({issue("LLVMClosed", "emitter is closed")}) end
   if cancel:cancelled() then return diagnostic.Result.cancelled() end
   const image = Image("titan.launcher", self.pack.spec)
   defer image.out:close()
-  image:launcher(entry, modules, image_key)
+  image:launcher(entry, modules, image_key, no_uv_bootstrap)
   case self:submit(image, nil, {}, cancel)
   when ok(files) then return diagnostic.Result.ok(files.primary)
   when failed(issues) then return diagnostic.Result.failed(issues)

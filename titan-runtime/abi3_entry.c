@@ -34,6 +34,13 @@ int titan_entry_bad_carrier(lua_State *L) {
     return luaL_error(L, "mistagged Titan strict-call closure");
 }
 
+static const char skip_bootstrap_key;
+
+void titan_entry_skip_bootstrap(lua_State *L) {
+    lua_pushboolean(L, 1);
+    lua_rawsetp(L, LUA_REGISTRYINDEX, &skip_bootstrap_key);
+}
+
 void titan_entry_catalog(lua_State *L, const TitanLinkedModule *entries, size_t count) {
     /* Keep the descriptor in a separate traced registry entry. Entries are
      * immutable image data; only the two bounding pointers belong to L. */
@@ -60,6 +67,10 @@ typedef struct {
     int argc;
     const unsigned char *const *argv;
     const size_t *lengths;
+#ifdef TITAN_TARGET_BROWSER
+    int has_browser;
+    uint32_t ctrl;
+#endif
 } Entry;
 
 static void initialize(lua_State *L, const Entry *entry) {
@@ -101,13 +112,19 @@ static int invoke(lua_State *L, const Entry *entry) {
         lua_pop(L, 1);
     }
     titan_array_set_length(arguments, (lua_Unsigned)entry->argc);
-    lua_getfield(L, LUA_REGISTRYINDEX, TITAN_MAIN_BOOTSTRAP_KEY);
-    if (lua_isnil(L, -1)) {
-        lua_pop(L, 1);
+    const int skip = lua_rawgetp(L, LUA_REGISTRYINDEX, &skip_bootstrap_key) != LUA_TNIL;
+    lua_pop(L, 1);
+    if (skip) {
         lua_call(L, 1, 1);
     } else {
-        lua_insert(L, 1);
-        lua_call(L, 2, 1);
+        lua_getfield(L, LUA_REGISTRYINDEX, TITAN_MAIN_BOOTSTRAP_KEY);
+        if (lua_isnil(L, -1)) {
+            lua_pop(L, 1);
+            lua_call(L, 1, 1);
+        } else {
+            lua_insert(L, 1);
+            lua_call(L, 2, 1);
+        }
     }
     return 1;
 }
@@ -214,6 +231,7 @@ int titan_entry_main(int argc, char **argv, const char *name, TitanEntryInstall 
 static lua_State *owner;
 static uint32_t owner_token;
 static const char *entry_name;
+static int owner_ready;
 
 lua_State *titan_browser_owner_thread(void) { return owner; }
 
@@ -231,13 +249,28 @@ int titan_browser_invalid_entry(uint64_t id, uint32_t operation, const char *mes
     return complete(&result);
 }
 
+static void prepare_owner(lua_State *L, const Entry *entry) {
+    if (!entry->has_browser) {
+        owner_token = titan_browser_host_state_open(NULL);
+        if (!owner_token) luaL_error(L, "browser state identity exhausted");
+    }
+    lua_settop(L, 0);
+}
+
 static int initialize_owner(lua_State *L) {
     const Entry *entry = lua_touserdata(L, 1);
-    lua_settop(L, 0);
-    owner_token = titan_browser_host_state_open(NULL);
-    if (!owner_token) return luaL_error(L, "browser state identity exhausted");
+    prepare_owner(L, entry);
     initialize(L, entry);
     entry_name = entry->name;
+    owner_ready = 1;
+    return 0;
+}
+
+static int initialize_thread_owner(lua_State *L) {
+    const Entry *entry = lua_touserdata(L, 1);
+    prepare_owner(L, entry);
+    initialize(L, entry);
+    owner_ready = 1;
     return 0;
 }
 
@@ -247,14 +280,24 @@ static int run_owner(lua_State *L) {
     return invoke(L, entry);
 }
 
-static int drive(uint64_t id, uint32_t operation, Entry *entry, lua_CFunction worker) {
+static int run_thread(lua_State *L) {
+    const Entry *entry = lua_touserdata(L, 1);
+    const uint32_t ctrl = entry->ctrl;
+    lua_settop(L, 0);
+    lua_getfield(L, LUA_REGISTRYINDEX, "_TITAN_THREAD_BOOTSTRAP");
+    if (lua_isnil(L, -1)) return luaL_error(L, "browser thread bootstrap is unavailable");
+    lua_pushinteger(L, (lua_Integer)ctrl);
+    lua_call(L, 1, 0);
+    return 0;
+}
+
+static int drive(uint64_t id, uint32_t operation, Entry *entry, lua_CFunction worker, int results) {
     lua_State *L = owner;
     titan_browser_completion result = {.operation_id = id, .operation = operation};
     const int top = lua_gettop(L);
     lua_pushcfunction(L, errorhandler);
     lua_pushcfunction(L, worker);
     lua_pushlightuserdata(L, entry);
-    int results = operation == TITAN_BROWSER_MAIN;
     if (lua_pcall(L, 1, results, top + 1) != LUA_OK) {
         Failure failure = report(L, entry->name);
         result.status = TITAN_BROWSER_TITAN_ERROR;
@@ -272,26 +315,62 @@ static int drive(uint64_t id, uint32_t operation, Entry *entry, lua_CFunction wo
     return 0;
 }
 
-int titan_entry_initialize(uint64_t id, const char *name, TitanEntryInstall install) {
-    if (!titan_browser_entry_allowed(id, TITAN_BROWSER_INITIALIZE)) return -1;
-    if (owner) return titan_browser_invalid_entry(id, TITAN_BROWSER_INITIALIZE, "browser state already initialized");
+static int open_owner(uint64_t id) {
+    if (owner) {
+        titan_browser_invalid_entry(id, TITAN_BROWSER_INITIALIZE, "browser state already initialized");
+        return 0;
+    }
     owner = luaL_newstate();
     if (!owner) {
         static const unsigned char message[] = "not enough memory for state";
         titan_browser_completion result = {.operation_id = id, .operation = TITAN_BROWSER_INITIALIZE,
             .status = TITAN_BROWSER_MEMORY, .application_status = 1,
             .message = message, .message_length = sizeof(message) - 1};
-        return complete(&result);
+        complete(&result);
+        return 0;
     }
-    Entry entry = {.name = name, .install = install};
-    return drive(id, TITAN_BROWSER_INITIALIZE, &entry, initialize_owner);
+    return 1;
+}
+
+int titan_entry_initialize(uint64_t id, const char *name, TitanEntryInstall install, int has_browser) {
+    if (!titan_browser_entry_allowed(id, TITAN_BROWSER_INITIALIZE)) return -1;
+    if (!open_owner(id)) return 0;
+    Entry entry = {.name = name, .install = install, .has_browser = has_browser};
+    return drive(id, TITAN_BROWSER_INITIALIZE, &entry, initialize_owner, 0);
+}
+
+int titan_entry_initialize_thread(uint64_t id, TitanEntryInstall install, int has_browser) {
+    if (!titan_browser_entry_allowed(id, TITAN_BROWSER_INITIALIZE)) return -1;
+    if (!open_owner(id)) return 0;
+    Entry entry = {.name = "titan.thread", .install = install, .has_browser = has_browser};
+    return drive(id, TITAN_BROWSER_INITIALIZE, &entry, initialize_thread_owner, 0);
 }
 
 int titan_entry_run(uint64_t id, int argc, const unsigned char *const *argv, const size_t *lengths) {
     if (!titan_browser_entry_allowed(id, TITAN_BROWSER_MAIN)) return -1;
-    if (!entry_name) return titan_browser_invalid_entry(id, TITAN_BROWSER_MAIN, "browser main is unavailable");
-    Entry entry = {entry_name, NULL, argc, argv, lengths};
-    return drive(id, TITAN_BROWSER_MAIN, &entry, run_owner);
+    if (!owner || !owner_ready || !entry_name)
+        return titan_browser_invalid_entry(id, TITAN_BROWSER_MAIN, "browser main is unavailable");
+    Entry entry = {.name = entry_name, .argc = argc, .argv = argv, .lengths = lengths};
+    return drive(id, TITAN_BROWSER_MAIN, &entry, run_owner, 1);
+}
+
+int titan_entry_thread_run(uint64_t id, uint32_t ctrl) {
+    if (!titan_browser_entry_allowed(id, TITAN_BROWSER_MAIN)) return -1;
+    if (!owner || !owner_ready)
+        return titan_browser_invalid_entry(id, TITAN_BROWSER_MAIN, "browser thread entry is unavailable");
+    Entry entry = {.name = "titan.thread", .ctrl = ctrl};
+    return drive(id, TITAN_BROWSER_MAIN, &entry, run_thread, 0);
+}
+
+int titan_entry_invoke_unavailable(uint64_t id) {
+    if (!titan_browser_entry_allowed(id, TITAN_BROWSER_INVOKE)) return -1;
+    return titan_browser_invalid_entry(id, TITAN_BROWSER_INVOKE,
+        "browser state is closed, closing or uninitialized");
+}
+
+int titan_entry_call_sync_unavailable(void *result) {
+    if (result) ((titan_browser_sync_result *)result)->status = TITAN_BROWSER_STATE;
+    return TITAN_BROWSER_STATE;
 }
 
 int titan_entry_close(uint64_t id) {
@@ -302,6 +381,7 @@ int titan_entry_close(uint64_t id) {
         owner = NULL;
         owner_token = 0;
         entry_name = NULL;
+        owner_ready = 0;
         if (token) titan_browser_host_state_closing(token);
         lua_close(L);
         if (token) titan_browser_host_state_closed(token);

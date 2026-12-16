@@ -19,7 +19,9 @@ enum titan_llvm_linkage { TLB_EXPORT, TLB_LOCAL, TLB_IMPORT };
 enum titan_llvm_extension { TLB_PLAIN, TLB_SIGNEXT, TLB_ZEROEXT };
 enum titan_llvm_attribute {
     TLB_UWTABLE = 1, TLB_NOINLINE = 2, TLB_NOMERGE = 4, TLB_NO_TAIL = 8,
-    TLB_HIDDEN = 16  /* Non-interposable same-image source capability. */
+    TLB_HIDDEN = 16,      /* Non-interposable same-image source capability. */
+    TLB_WASM_EXPORT = 32, /* WebAssembly reactor export matching symbol name. */
+    TLB_WASM_IMPORT = 64  /* WebAssembly env.<name> host import. */
 };
 enum titan_llvm_section { TLB_RODATA, TLB_METADATA };
 enum titan_llvm_op {

@@ -156,10 +156,16 @@ static const char *declare(Job *j, Reader *r) {
     Bytes name = bytes(r);
     unsigned linkage = byte(r), flags = byte(r), result = byte(r), ext = byte(r);
     uint32_t n = word(r);
+    const char *triple = LLVMGetTarget(j->module);
+    bool wasm = strstr(triple, "wasm") != NULL;
     REQUIRE(id && id <= j->function_count && !j->functions[id].ref, "invalid or duplicate function ID");
     REQUIRE(valid_name(j, name), "invalid or duplicate function name");
-    REQUIRE(linkage <= TLB_IMPORT && !(flags & ~(TLB_UWTABLE | TLB_NOINLINE | TLB_NOMERGE | TLB_NO_TAIL | TLB_HIDDEN)) &&
-            !(linkage == TLB_LOCAL && (flags & TLB_HIDDEN)),
+    REQUIRE(linkage <= TLB_IMPORT &&
+            !(flags & ~(TLB_UWTABLE | TLB_NOINLINE | TLB_NOMERGE | TLB_NO_TAIL | TLB_HIDDEN |
+                        TLB_WASM_EXPORT | TLB_WASM_IMPORT)) &&
+            !(linkage == TLB_LOCAL && (flags & TLB_HIDDEN)) &&
+            !((flags & TLB_WASM_EXPORT) && (linkage != TLB_EXPORT || (flags & TLB_HIDDEN) || !wasm)) &&
+            !((flags & TLB_WASM_IMPORT) && (linkage != TLB_IMPORT || !wasm)),
             "invalid function flags");
     REQUIRE(result < TLB_TYPE_COUNT && valid_extension(result, ext), "invalid function return type or extension");
     REQUIRE(n <= 65535 && r->left == 2 * n && !r->bad, "invalid function arity");
@@ -180,7 +186,6 @@ static const char *declare(Job *j, Reader *r) {
     if (flags & TLB_HIDDEN) LLVMSetVisibility(fn, LLVMHiddenVisibility);
     /* A program must be able to drop compiler accessors without also
      * dropping the native bodies and runtime resolver in the same object. */
-    const char *triple = LLVMGetTarget(j->module);
     if (linkage != TLB_IMPORT && (strstr(triple, "-linux-") || strstr(triple, "-windows-"))) {
         char *section = reserve(j, (size_t)name.size + 7);
         REQUIRE(section, "cannot allocate function section name");
@@ -198,6 +203,18 @@ static const char *declare(Job *j, Reader *r) {
         const char key[] = "disable-tail-calls";
         LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex,
             LLVMCreateStringAttribute(j->context, key, sizeof(key) - 1, "true", 4));
+    }
+    if (flags & TLB_WASM_EXPORT) {
+        const char key[] = "wasm-export-name";
+        LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex,
+            LLVMCreateStringAttribute(j->context, key, sizeof(key) - 1, name.data, name.size));
+    }
+    if (flags & TLB_WASM_IMPORT) {
+        const char mod[] = "wasm-import-module", imp[] = "wasm-import-name";
+        LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex,
+            LLVMCreateStringAttribute(j->context, mod, sizeof(mod) - 1, "env", 3));
+        LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex,
+            LLVMCreateStringAttribute(j->context, imp, sizeof(imp) - 1, name.data, name.size));
     }
     return NULL;
 }

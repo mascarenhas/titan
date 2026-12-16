@@ -3,6 +3,7 @@
 local path = import "path"
 local strings = import "string"
 local diagnostic = import "titan-compiler.diagnostic"
+local sha256 = import "titan-compiler.sha256"
 local source = import "titan-compiler.source"
 local targets = import "titan-compiler.target"
 
@@ -157,9 +158,24 @@ local function defines(args: {string}, values: const {string})
   for i = 1, #values do args[#args + 1] = "-D" .. values[i] end
 end
 
+local function system_key(abi_key: string, includes: (const {string})?): string
+  const hash = sha256.Context()
+  const tag = "titan-cmodel-system/1\0"
+  hash:write(tag, 1, #tag)
+  hash:write(abi_key, 1, #abi_key)
+  if includes then
+    for i = 1, #includes do
+      const item = strings.pack("<s4", includes[i])
+      hash:write(item, 1, #item)
+    end
+  end
+  return hash:finish()
+end
+
 function Environment:unit(pack: targets.TargetPack, tools: targets.Toolchain): Unit
   if #self.key ~= 32 then raise InvalidUnit("expected a 32-byte root map key") end
   const spec = pack.spec
+  if #spec.abi_key ~= 32 then raise InvalidUnit("expected a 32-byte target ABI key") end
   const args = {"-nostdinc", "-resource-dir", tools.resource_dir}
   if pack.sysroot ~= "" then args[#args + 1] = "--sysroot=" .. pack.sysroot end
   if spec.cpu ~= "generic" then
@@ -238,7 +254,16 @@ function Environment:unit(pack: targets.TargetPack, tools: targets.Toolchain): U
       end
     end
   end
-  for i = 1, #roles do roles[i] = self.key .. roles[i] end
+  local sys_key: string?
+  for i = 1, #roles do
+    const role = roles[i]
+    if strings.sub(role, 1, 5) == "pack:" or strings.sub(role, 1, 9) == "resource:" then
+      roles[i] = spec.abi_key .. role
+    elseif strings.sub(role, 1, 7) == "system:" then
+      if not sys_key then sys_key = system_key(spec.abi_key, tools.system_includes) end
+      roles[i] = sys_key .. role
+    else roles[i] = self.key .. role end
+  end
   return Unit(out:drain(), args as const {string}, roots as const {string}, roles as const {string})
 end
 

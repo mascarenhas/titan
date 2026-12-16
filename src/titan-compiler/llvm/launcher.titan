@@ -31,7 +31,7 @@ local function catalog_order(modules: const {backend.Module}): const {integer}
   return order as const {integer}
 end
 
-local function Image:install(entry: string, modules: const {backend.Module}): Function
+local function Image:install(entry: string, modules: const {backend.Module}, no_uv_bootstrap: boolean?): Function
   const install = self:declare("titan_image_install", internal, void, {ptr}, uwtable)
   const rows: {integer} = {}
   const seen: {string: boolean} = {}
@@ -66,6 +66,7 @@ local function Image:install(entry: string, modules: const {backend.Module}): Fu
   for i = 1, #order do sorted[i] = rows[order[i]] end
   const catalog = self:array(sorted as const {integer}, "titan_linked_entries")
   self:external("titan_entry_catalog", void, {ptr, ptr, self.size_type}, {state, catalog, self:size(#rows)})
+  if no_uv_bootstrap then self:external("titan_entry_skip_bootstrap", void, {ptr}, {state}) end
   self:ret()
   return install
 end
@@ -77,23 +78,69 @@ local function hex(key: string): string
   return out:drain()
 end
 
-local function Image:launcher(entry: string, modules: const {backend.Module}, image_key: string?)
+local function Image:browser_forward(export_name: string, member: string, result: integer,
+                                     params: const {integer}, flags: integer, has_browser: boolean)
+  const fn = self:declare(export_name, public, result, params, flags)
+  self:start(fn)
+  if has_browser then
+    const args: {integer} = {}
+    for i = 1, #params do args[i] = self:parameter(fn, i - 1) end
+    const target = cmodel.public_entry("titan.browser", member)
+    const out = self:external(target, result, params, args as const {integer})
+    if result == void then self:ret() else self:ret(out) end
+  elseif export_name == "titan_browser_invoke" then
+    self:ret(self:external("titan_entry_invoke_unavailable", i32, {i64}, {self:parameter(fn, 0)}))
+  elseif export_name == "titan_browser_call_sync" then
+    self:ret(self:external("titan_entry_call_sync_unavailable", i32, {ptr}, {self:parameter(fn, 3)}))
+  elseif result == void then self:ret()
+  else self:ret(self:int(3)) end
+end
+
+local function Image:launcher(entry: string, modules: const {backend.Module}, image_key: string?,
+                              no_uv_bootstrap: boolean?)
   const name = self:c_string(entry)
-  const install = self:address(self:install(entry, modules))
+  const install = self:address(self:install(entry, modules, no_uv_bootstrap))
   case self.spec.source_label
   when browser() then
     if not image_key or #image_key ~= 32 then raise Failure("LLVMTrace", "browser link requires a SHA-256 image key") end
-    const identity = self:declare("titan_browser_trace_identity", public, ptr, {})
+    local has_browser, has_thread = false, false
+    for i = 1, #modules do
+      if modules[i].name == "titan.browser" then has_browser = true
+      elseif modules[i].name == "titan.thread" then has_thread = true end
+    end
+    const browser_flag = self:int(flag(has_browser))
+    const identity = self:declare("titan_browser_trace_identity", public, ptr, {}, wasm_export)
     self:start(identity)
     self:ret(self:c_string(hex(image_key)))
-    const init = self:declare("titan_browser_initialize", public, i32, {i64})
+    const init = self:declare("titan_browser_initialize", public, i32, {i64}, wasm_export)
     self:start(init)
-    self:ret(self:external("titan_entry_initialize", i32, {i64, ptr, ptr}, {self:parameter(init, 0), name, install}))
-    const run = self:declare("titan_browser_entry", public, i32, {i64, i32, ptr, ptr})
+    self:ret(self:external("titan_entry_initialize", i32, {i64, ptr, ptr, i32},
+                           {self:parameter(init, 0), name, install, browser_flag}))
+    const run = self:declare("titan_browser_entry", public, i32, {i64, i32, ptr, ptr}, wasm_export)
     self:start(run)
     self:ret(self:external("titan_entry_run", i32, run.params,
                            {self:parameter(run, 0), self:parameter(run, 1), self:parameter(run, 2), self:parameter(run, 3)}))
-    const close = self:declare("titan_browser_close", public, i32, {i64})
+    if has_thread then
+      const t_init = self:declare("titan_browser_initialize_thread", public, i32, {i64}, wasm_export)
+      self:start(t_init)
+      self:ret(self:external("titan_entry_initialize_thread", i32, {i64, ptr, i32},
+                             {self:parameter(t_init, 0), install, browser_flag}))
+      const t_run = self:declare("titan_browser_thread_entry", public, i32, {i64, i32}, wasm_export)
+      self:start(t_run)
+      self:ret(self:external("titan_entry_thread_run", i32, t_run.params,
+                             {self:parameter(t_run, 0), self:parameter(t_run, 1)}))
+    end
+    self:browser_forward("titan_browser_invoke", "invoke", i32, {i64, i32, i32, i32, i32, ptr},
+                         wasm_export, has_browser)
+    self:browser_forward("titan_browser_release_callable", "release_callable", i32, {i32, i32, i32},
+                         wasm_export, has_browser)
+    self:browser_forward("titan_browser_call_sync", "call_sync", i32, {ptr, i32, ptr, ptr},
+                         wasm_export, has_browser)
+    self:browser_forward("titan_browser_callback_enter", "callback_enter", i32, {i32, ptr},
+                         0, has_browser)
+    self:browser_forward("titan_browser_callback_leave", "callback_leave", void, {ptr},
+                         0, has_browser)
+    const close = self:declare("titan_browser_close", public, i32, {i64}, wasm_export)
     self:start(close)
     self:ret(self:external("titan_entry_close", i32, close.params, {self:parameter(close, 0)}))
   else
