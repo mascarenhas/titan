@@ -1,0 +1,152 @@
+local const boolean_type = types.Type.boolean()
+local const integer_type = types.Type.integer()
+local const float_type = types.Type.float()
+local const string_type = types.Type.string()
+local const value_type = types.Type.value()
+local const nil_type = types.Type.nil_type()
+local const flag_rep = abi.Rep.i1()
+local const bool_rep = abi.Rep.i32()
+local const offset_rep = abi.Rep.stack_offset()
+local const address_rep = abi.Rep.stack_address()
+local const pointer_rep = abi.Rep.pointer()
+local const collectable_rep = abi.Rep.collectable()
+
+local function expect(def: tir.Def, ty: types.Type)
+  if not def.ty:same(ty) then
+    raise problem(def.span, "ValueType", "expected " .. ty:display() .. ", found " .. def.ty:display())
+  end
+end
+
+local function carrier(def: tir.Def, rep: abi.Rep)
+  if not def.rep or not def.rep:same(rep) then
+    raise problem(def.span, "Representation", "incorrect physical representation")
+  end
+end
+
+local function arguments(values: const {tir.Def}, expected: const {types.Type}, span: source.Span)
+  if #values ~= #expected then raise problem(span, "Arity", "value count does not match signature") end
+  dense(values, span)
+  for i = 1, #values do expect(values[i], expected[i]) end
+end
+
+local function carriers(values: const {tir.Def}, expected: const {abi.Rep}, span: source.Span)
+  if #values ~= #expected then raise problem(span, "AbiArity", "physical argument count does not match signature") end
+  dense(values, span)
+  for i = 1, #values do carrier(values[i], expected[i]) end
+end
+
+local function physical_result(values: const {tir.Def}, expected: abi.Rep?, span: source.Span)
+  const count = expected and 1 or 0
+  if #values ~= count then raise problem(span, "AbiResult", "physical return does not match signature") end
+  if expected then carrier(values[1], expected) end
+end
+
+local function Graph:entry()
+  const fn = self.fn
+  const span, symbol = fn.entry.span, fn.symbol
+  const params = self.nodes[fn.entry].body.parameters
+  const sig = symbol.erased
+  local start = 1
+  if self.module.physical then
+    case fn.role
+    when body() then
+    when initializer() then
+    else raise problem(span, "EntryRole", "no physical ABI for this entry role")
+    end
+    if #fn.regions > 0 then raise problem(span, "UnloweredRegion", "physical entry retains a protected region") end
+    const expected = abi.signature(symbol, self.module.ir.target)
+    if not fn.signature or not fn.signature:same(expected) then
+      raise problem(span, "AbiSignature", "entry does not implement the erased ABI")
+    end
+    carriers(params, expected.parameters, span)
+    case params[1].ty
+    when foreign(ct) then
+      case ct
+      when pointer(base) then
+        case base when void_type() then else raise problem(span, "StatePointer", "expected an opaque Lua state pointer") end
+      else raise problem(span, "StatePointer", "expected an opaque Lua state pointer")
+      end
+    else raise problem(span, "StatePointer", "expected an opaque Lua state pointer")
+    end
+    expect(params[2], value_type)
+    expect(params[3], value_type)
+    start = 4
+  else
+    if fn.signature then raise problem(span, "EntryPhase", "semantic function has a physical signature") end
+    if #params ~= #sig.inputs + (symbol.receiver and 1 or 0) then
+      raise problem(span, "EntryArity", "entry parameters do not match the function declaration")
+    end
+  end
+  if symbol.receiver then expect(params[start], symbol.receiver); start = start + 1 end
+  for i = 1, #sig.inputs do expect(params[start + i - 1], sig.inputs[i]) end
+end
+
+local function Graph:error_exit(exit: tir.ExitEdge, span: source.Span)
+  const defs = exit.produced
+  if #defs ~= 2 then raise problem(span, "ErrorExit", "error exit must produce an error and a trace") end
+  expect(defs[1], value_type)
+  expect(defs[2], string_type)
+  if self.module.physical then
+    carrier(defs[1], abi.parameter(value_type))
+    carrier(defs[2], abi.parameter(string_type))
+  end
+end
+
+local function Graph:terminator(node: Node)
+  const span = node.block.span
+  case node.body.terminator
+  when jump() then
+  when branch(condition) then
+    expect(condition, boolean_type)
+    if self.module.physical and (not condition.rep or not condition.rep:same(flag_rep)) then carrier(condition, bool_rep) end
+  when invoke(op, normal, failure, abandon, origin) then
+    const effect = tir.effects(op)
+    if effect.raises ~= (failure ~= nil) then raise problem(origin, "ErrorEdge", "error exit disagrees with operation effects") end
+    if effect.suspends ~= (abandon ~= nil) then raise problem(origin, "AbandonEdge", "abandonment exit disagrees with operation effects") end
+    if not effect.raises and not effect.suspends then raise problem(origin, "PureInvoke", "operation has no nonlocal exit") end
+    self:operation(op, normal.produced, origin)
+    if failure then self:error_exit(failure, origin) end
+    if abandon then
+      for i = 1, #self.fn.regions do
+        if self.fn.regions[i].handler == abandon.target then
+          raise problem(origin, "AbandonHandler", "abandonment cannot enter a catch")
+        end
+      end
+    end
+  when ret(results) then
+    dense(results, span)
+    const shape = self.fn.symbol.erased
+    if self.module.physical then
+      physical_result(results, self.fn.signature.result, span)
+      if #results == 1 then expect(results[1], shape.results[1]) end
+    else arguments(results, shape.results, span) end
+  when raise_error(_, mode, exit, origin) then
+    case mode
+    when capture() then
+    when rethrow(trace) then expect(trace, string_type)
+    when pin(trace) then expect(trace, string_type)
+    end
+    if exit then self:error_exit(exit, origin) end
+  when propagate(payload, trace) then expect(payload, value_type); expect(trace, string_type)
+  when unwind() then
+  when unreachable() then
+  end
+end
+
+-- Metadata can reconstruct the same callable as a different object. Compare
+-- against the declaration/requirement, not the callee's in-memory identity.
+local function Module:check_callable(symbol: types.Callable, span: source.Span)
+  const known? = self.calls[symbol_key(symbol)]
+  if not known or not same_callable(known, symbol) then
+    raise problem(span, "UnknownCallee", "no matching declaration or import requirement for " .. symbol_key(symbol))
+  end
+end
+
+local function Graph:call(symbol: types.Callable, receiver: tir.Def?, args: const {tir.Def},
+                          results: const {tir.Def}, span: source.Span)
+  self.module:check_callable(symbol, span)
+  if (receiver == nil) ~= (symbol.receiver == nil) then raise problem(span, "Receiver", "wrong receiver for direct call") end
+  if receiver then expect(receiver, symbol.receiver) end
+  arguments(args, symbol.erased.inputs, span)
+  arguments(results, symbol.erased.results, span)
+end

@@ -1,0 +1,223 @@
+-- A native register is not a Lua root. Compute live-in values backwards over
+-- every exit; compute definite slot contents forwards over the same graph.
+local type Live = {tir.Def: boolean}
+local record Slots
+  const initialized: {tir.Home: boolean}
+  const contents: {tir.Home: tir.Def}
+  const pins: {tir.Home: boolean}
+end
+
+local record State
+  const live_in: Live
+  out: Slots?
+end
+
+local function tracked(def: tir.Def): boolean
+  case def.rep
+  when collectable() then return true
+  when boxed() then return true
+  when stack_address() then return true
+  else return false
+  end
+end
+
+local function Graph:liveness(states: {Node: State})
+  for i = 1, #self.order do
+    const node = self.order[i]
+    const live = states[node].live_in
+    const read = function(def: tir.Def)
+      if self.sites[def].node ~= node and tracked(def) then live[def] = true end
+    end
+    const code = node.body.instructions
+    for j = 1, #code do code[j].op:each_input(read) end
+    node.body.terminator:each_input(read)
+    for j = 1, #node.outgoing do
+      const args = node.outgoing[j].edge.arguments
+      for k = 1, #args do read(args[k]) end
+    end
+  end
+  local changed = true
+  while changed do
+    changed = false
+    for i = #self.order, 1, -1 do
+      const node = self.order[i]
+      const live = states[node].live_in
+      for j = 1, #node.outgoing do
+        for def in iteration.pairs(states[node.outgoing[j].dest].live_in) do
+          if self.sites[def].node ~= node and not live[def] then live[def], changed = true, true end
+        end
+      end
+    end
+  end
+end
+
+-- Translate a published value across a parallel block-argument transfer.
+local function incoming_value(arc: Arc, def: tir.Def): tir.Def
+  for i = 1, #arc.edge.arguments do
+    if arc.edge.arguments[i] == def then return arc.dest.body.parameters[i] end
+  end
+  return def
+end
+
+local function before(node: Node, states: {Node: State}): Slots
+  const slots = Slots({}, {}, {})
+  local first = true
+  for i = 1, #node.incoming do
+    const arc = node.incoming[i]
+    const previous? = states[arc.origin].out
+    if previous then
+      if first then
+        for home in iteration.pairs(previous.initialized) do slots.initialized[home] = true end
+        for home in iteration.pairs(previous.pins) do slots.pins[home] = true end
+        for home, def in iteration.pairs(previous.contents) do slots.contents[home] = incoming_value(arc, def) end
+        first = false
+      else
+        -- A home written on both paths is initialized even if the values
+        -- differ. Only a common value can witness a live register's root.
+        for home in iteration.pairs(slots.initialized) do
+          if not previous.initialized[home] then slots.initialized[home] = nil end
+        end
+        for home, def in iteration.pairs(slots.contents) do
+          const incoming? = previous.contents[home]
+          if not incoming or incoming_value(arc, incoming) ~= def then slots.contents[home] = nil end
+        end
+      end
+    end
+  end
+  return slots
+end
+
+local function Slots:replace(home: tir.Home, input: tir.Def?)
+  if self.pins[home] then raise problem(home.span, "PinnedHome", "lifetime pin overwritten before release") end
+  self.contents[home] = input
+  if input then self.initialized[home] = true else self.initialized[home] = nil end
+end
+
+local function update(slots: Slots, op: tir.Op)
+  case op
+  when store(home, input) then slots:replace(home, input)
+  when root_publish(home, input) then slots:replace(home, input)
+  when root_clear(home) then slots:replace(home, nil)
+  when pin_begin(home, input) then slots:replace(home, input); slots.pins[home] = true
+  when pin_end(home) then
+    if not slots.pins[home] then raise problem(home.span, "MissingPin", "no active lifetime pin") end
+    slots.pins[home] = nil
+    slots:replace(home, nil)
+  end
+end
+
+local function same_homes(a: {tir.Home: boolean}, b: {tir.Home: boolean}): boolean
+  for home in iteration.pairs(a) do if not b[home] then return false end end
+  for home in iteration.pairs(b) do if not a[home] then return false end end
+  return true
+end
+
+local function changed_slots(old: Slots?, slots: Slots): boolean
+  if not old or not same_homes(old.initialized, slots.initialized) or not same_homes(old.pins, slots.pins) then return true end
+  for home, def in iteration.pairs(slots.contents) do if old.contents[home] ~= def then return true end end
+  for home in iteration.pairs(old.contents) do if not slots.contents[home] then return true end end
+  return false
+end
+
+local function Graph:slot_contents(states: {Node: State})
+  local changed = true
+  while changed do
+    changed = false
+    for i = 1, #self.order do
+      const node = self.order[i]
+      const state = states[node]
+      const slots, code = before(node, states), node.body.instructions
+      for j = 1, #code do update(slots, code[j].op) end
+      if changed_slots(state.out, slots) then state.out, changed = slots, true end
+    end
+  end
+end
+
+local function Graph:rooted(slots: Slots, def: tir.Def): boolean
+  const site = self.sites[def]
+  if site.node.block == self.fn.entry and site.position == 0 then return true end
+  for home, item in iteration.pairs(slots.contents) do
+    if item == def then case home.kind when root_slot() then return true end end
+  end
+  return false
+end
+
+local function Graph:check_storage(node: Node, states: {Node: State})
+  const slots, code = before(node, states), node.body.instructions
+  for i = 2, #node.incoming do
+    if not same_homes(slots.pins, states[node.incoming[i].origin].out.pins) then
+      raise problem(node.block.span, "PinScope", "predecessors disagree on the live lifetime pins")
+    end
+  end
+  -- Last uses within this block, including uses from future blocks. A
+  -- definition produced by the invoke itself is not live before that invoke.
+  const last: {tir.Def: integer} = {}
+  local position = #code + 2
+  const use = function(def: tir.Def)
+    if not last[def] and not self.sites[def].exit and tracked(def) then last[def] = position end
+  end
+  for i = 1, #node.outgoing do
+    const arc = node.outgoing[i]
+    for def in iteration.pairs(states[arc.dest].live_in) do use(def) end
+    for j = 1, #arc.edge.arguments do use(arc.edge.arguments[j]) end
+  end
+  position = #code + 1
+  node.body.terminator:each_input(use)
+  for i = #code, 1, -1 do position = i; code[i].op:each_input(use) end
+  for i = 1, #code + 1 do
+    local operation: tir.Op?
+    local span = node.block.span
+    if i <= #code then
+      operation, span = code[i].op, code[i].span
+      case operation
+      when load(home) then
+        if not slots.initialized[home] then raise problem(span, "UninitializedHome", "load precedes storage initialization") end
+      end
+    else
+      case node.body.terminator when invoke(op, _, _, _, origin) then operation, span = op, origin end
+    end
+    if operation then
+      const effect = tir.effects(operation)
+      if effect.collects or effect.moves_stack or effect.suspends then
+        for def, finish in iteration.pairs(last) do
+          const site = self.sites[def]
+          if finish >= i and (site.node ~= node or site.position < i) then
+            case def.rep
+            when stack_address() then
+              if effect.moves_stack or effect.suspends then
+                raise problem(span, "StaleStackAddress", "stack-derived address survives possible relocation")
+              end
+            else
+              if (effect.collects or effect.suspends) and not self:rooted(slots, def) then
+                raise problem(span, "MissingRoot", "live collectable has no stable root at safepoint")
+              end
+            end
+          end
+        end
+      end
+      update(slots, operation)
+    end
+  end
+  if #node.outgoing == 0 then
+    for home in iteration.pairs(slots.pins) do raise problem(home.span, "PinScope", "lifetime pin not released at exit") end
+  end
+end
+
+local function Graph:storage()
+  local needs_check = #self.fn.homes > 0
+  if not needs_check then
+    for def in iteration.pairs(self.sites) do
+      const site = self.sites[def]
+      if tracked(def) and (site.position ~= 0 or site.node.block ~= self.fn.entry) then needs_check = true; break end
+    end
+  end
+  if not needs_check then return end
+  const states: {Node: State} = {}
+  for i = 1, #self.order do
+    const node = self.order[i]
+    states[node] = State({}, nil)
+  end
+  self:liveness(states)
+  self:slot_contents(states)
+  for i = 1, #self.order do self:check_storage(self.order[i], states) end
+end

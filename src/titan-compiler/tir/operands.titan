@@ -1,0 +1,89 @@
+-- Keep def-use traversal in one place. Home and region identities are not
+-- SSA definitions; edges and their parallel arguments are visited separately.
+local function visit_all(items: const {Def}, visit: function(Def))
+  for i = 1, #items do visit(items[i]) end
+end
+
+function Op:each_input(visit: function(Def))
+  case self
+  when constant() then
+  when add_wrap(a, b) then visit(a); visit(b)
+  when sub_wrap(a, b) then visit(a); visit(b)
+  when less_signed(a, b) then visit(a); visit(b)
+  when convert(input) then visit(input)
+  when load() then
+  when store(_, input) then visit(input)
+  when address() then
+  when direct(_, receiver, args) then
+    if receiver then visit(receiver) end
+    visit_all(args, visit)
+  when indirect(callee, _, args) then visit(callee); visit_all(args, visit)
+  when foreign(_, pointer, args) then
+    if pointer then visit(pointer) end
+    visit_all(args, visit)
+  when alloc_record(_, fields) then visit_all(fields, visit)
+  when field_read(owner) then visit(owner)
+  when field_write(owner, _, input) then visit(owner); visit(input)
+  when array_get(owner, key) then visit(owner); visit(key)
+  when array_set(owner, key, input) then visit(owner); visit(key); visit(input)
+  when map_get(owner, key) then visit(owner); visit(key)
+  when map_set(owner, key, input) then visit(owner); visit(key); visit(input)
+  when global_read() then
+  when global_write(_, _, input) then visit(input)
+  when keep_alive(input) then visit(input)
+  when pin_begin(_, input) then visit(input)
+  when pin_end() then
+  when protect() then
+  when save_exit(_, action) then
+    case action
+    when continue_to(edge) then visit_all(edge.arguments, visit)
+    when break_to(edge) then visit_all(edge.arguments, visit)
+    end
+  when resume_exit() then
+  when close_protected() then
+  when native_call(_, _, args) then visit_all(args, visit)
+  when runtime(_, args) then visit_all(args, visit)
+  when root_publish(_, input) then visit(input)
+  when root_clear() then
+  when stack_save() then
+  when stack_rebase(offset) then visit(offset)
+  when gc_poll() then
+  when barrier(owner, input) then visit(owner); visit(input)
+  end
+end
+
+function Term:each_input(visit: function(Def))
+  case self
+  when jump() then
+  when branch(condition) then visit(condition)
+  when invoke(op) then op:each_input(visit)
+  when ret(results) then visit_all(results, visit)
+  when raise_error(payload, mode) then
+    visit(payload)
+    case mode
+    when capture() then
+    when rethrow(trace) then visit(trace)
+    when pin(trace) then visit(trace)
+    end
+  when propagate(payload, trace) then visit(payload); visit(trace)
+  when unwind() then
+  when unreachable() then
+  end
+end
+
+function Term:each_edge(visit: function(Edge, ExitEdge?))
+  case self
+  when jump(edge) then visit(edge, nil)
+  when branch(_, yes, no) then visit(yes, nil); visit(no, nil)
+  when invoke(_, normal, failure, abandon) then
+    visit(normal.continuation, normal)
+    if failure then visit(failure.continuation, failure) end
+    if abandon then visit(abandon, nil) end
+  when raise_error(_, _, exit) then
+    if exit then visit(exit.continuation, exit) end
+  when ret() then
+  when propagate() then
+  when unwind() then
+  when unreachable() then
+  end
+end

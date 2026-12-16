@@ -1,0 +1,136 @@
+local function invoke(block: tir.Block): (tir.Op, tir.Block)
+  case block:body().terminator
+  when invoke(op, normal, failure, abandon) then
+    const effects = tir.effects(op)
+    test.assert(effects.raises == (failure ~= nil) and effects.suspends == (abandon ~= nil))
+    if failure then
+      const args = failure.continuation.arguments
+      test.assert(#args == 2 and args[1] == failure.produced[1] and args[2] == failure.produced[2])
+      case failure.continuation.target:body().terminator
+      when propagate(payload, trace) then test.assert(payload ~= args[1] and trace ~= args[2])
+      else raise "expected function propagation"
+      end
+    end
+    if abandon then case abandon.target:body().terminator when unwind() then else raise "expected unwinding" end end
+    return op, normal.continuation.target
+  else raise "expected invoke"
+  end
+end
+
+local function direct(block: tir.Block, name: string): (tir.Block, const {tir.Def})
+  const op, next_block = invoke(block)
+  case op
+  when direct(symbol, receiver, args) then
+    test.assert(symbol.name == name and receiver == nil)
+    return next_block, args
+  else raise "expected a direct call to " .. name
+  end
+end
+
+function test_named_actuals_and_omission(_: test.Context)
+  const module = compile([[
+function combine(a: integer, b: integer, c: integer?): integer return a - b end
+function logA(): integer return 3 end
+function logB(): integer return 2 end
+function run(): integer return combine { b = logB(); a = logA() } end]])
+  const after_b = direct(module.functions[4].entry, "logB")
+  const after_a = direct(after_b, "logA")
+  const joined, args = direct(after_a, "combine")
+  test.assert(#args == 3 and args[1] == after_a:body().parameters[1] and args[2] == after_b:body().parameters[1])
+  const fill = after_a:body().instructions
+  test.assert(#fill == 2 and args[3] == fill[2].outputs[1])
+  case fill[2].op when convert(input, plan) then
+    test.assert(input == fill[1].outputs[1])
+    case plan when wrap(ty) then test.assert(ty:same(types.Type.integer():optional())) else raise "missing wrap" end
+  else raise "missing omitted argument" end
+  test.assert(returned(joined)[1] == joined:body().parameters[1])
+end
+
+function test_fixed_results_and_surplus_effects(_: test.Context)
+  const module = compile([[
+function pair(): (integer,integer) return 2,3 end
+function effect(): integer return 17 end
+function consume(x: integer, y: integer): integer return x - y end
+function run(): integer local x = consume(pair()) return x, effect() end
+function widen(): (float,integer) return pair() end
+function indirect(): integer local f = consume return f(1, 2) end]])
+  const after_pair = direct(module.functions[4].entry, "pair")
+  const after_consume, args = direct(after_pair, "consume")
+  test.assert(#args == 2 and args[1] == after_pair:body().parameters[1] and args[2] == after_pair:body().parameters[2])
+  const final = direct(after_consume, "effect")
+  test.assert(returned(final)[1] == after_consume:body().parameters[1])
+  const widened = direct(module.functions[5].entry, "pair")
+  const output = returned(widened)
+  test.assert(#output == 2 and output[1].ty:same(types.Type.float()) and output[2] == widened:body().parameters[2])
+  const indirect = module.functions[6].entry
+  case invoke(indirect)
+  when indirect(callee, _, inputs, request) then
+    test.assert(callee == indirect:body().instructions[1].outputs[1] and #inputs == 2 and request == 1)
+  else raise "function value dispatched as a direct declaration" end
+end
+
+function test_presence_guard_is_an_invoke(_: test.Context)
+  const fn = compile("function f(n: integer?): float local x = n return x end").functions[1]
+  const op, continuation = invoke(fn.entry)
+  case op
+  when convert(input, plan) then
+    test.assert(input == fn.entry:body().parameters[1])
+    case plan when present() then else raise "expected presence check" end
+  else raise "missing checked conversion" end
+  const code = continuation:body().instructions
+  case code[1].op
+  when convert(input, plan) then
+    test.assert(input == continuation:body().parameters[1])
+    case plan when int_to_float() then else raise "wrong return conversion" end
+  else raise "expected numeric conversion" end
+  test.assert(returned(continuation)[1] == code[1].outputs[1])
+end
+
+function test_assignment_freezes_index_before_rhs(_: test.Context)
+  const owner = types.Owner("data", "Point", types.OwnerKind.record_type())
+  const element = types.Type.integer()
+  const field = types.Field("end", element, false, 1)
+  const snapshot = types.InterfaceSnapshot("data", destination().abi_key, {
+    types.Export.record_type(owner, {field}, true, nil),
+    types.Export.variable("point", types.Type.nominal(owner, {}), false),
+    types.Export.variable("items", types.Type.array(types.Qualifier.mutable(), element), false),
+  }, {}, {}, {}, {})
+  const checked = check([[local d = import "data"
+function key(): integer return 1 end
+function run(): integer d.point.end, d.items[key()] = 2, d.point.end return d.items[1] end]],
+      {checker.Imported.public(snapshot)})
+  const ir = ok(verifier.semantic(ok(lower.build(checked, After(nil))), After(nil)))
+  const entry = ir.functions[2].entry
+  const captures = entry:body().instructions
+  test.assert(#captures == 2)
+  const next_block = direct(entry, "key")
+  const code = next_block:body().instructions
+  case code[3].op when field_read() then else raise "RHS should precede stores" end
+  case code[4].op when convert(input) then test.assert(input == code[3].outputs[1]) else raise "missing option wrap" end
+  case code[5].op when field_write(point, _, input) then
+    test.assert(point == captures[1].outputs[1] and input == code[1].outputs[1])
+  else raise "missing field write" end
+  const op, loaded = invoke(next_block)
+  case op when array_set(array, key, input) then
+    test.assert(array == captures[2].outputs[1] and key == next_block:body().parameters[1] and input == code[4].outputs[1])
+  else raise "missing Array write" end
+  case invoke(loaded) when array_get() then else raise "Array read dispatched as a Map lookup" end
+end
+
+function test_truthiness_does_not_weaken_a_typed_sink(_: test.Context)
+  const module = compile([[function sink(v: value): boolean return v end
+function condition(v: value): boolean if v then return true else return false end end]])
+  const guard = invoke(module.functions[1].entry)
+  case guard
+  when convert(_, plan) then
+    case plan when strict(ty) then test.assert(ty:same(bool)) else raise "expected strict boolean guard" end
+  else raise "missing dynamic guard" end
+  const entry = module.functions[2].entry:body()
+  case entry.instructions[1].op
+  when convert(_, plan) then
+    case plan when test(ty) then test.assert(ty:same(bool)) else raise "condition should test truthiness" end
+  else raise "missing truthiness test" end
+  case entry.terminator
+  when branch(flag) then test.assert(flag == entry.instructions[1].outputs[1])
+  else raise "truthiness raised or failed to branch" end
+end

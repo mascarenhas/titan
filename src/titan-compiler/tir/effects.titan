@@ -1,0 +1,77 @@
+-- Reuse immutable summaries. Unknown callees include all reentrant paths,
+-- while a protected boundary converts Lua raises into explicit statuses.
+local const pure = abi.Effects {
+  reads = false, writes = false, allocates = false, collects = false, moves_stack = false,
+  reenters = false, raises = false, suspends = false, external = false, fresh_identity = false,
+}
+local const read = abi.Effects {
+  reads = true, writes = false, allocates = false, collects = false, moves_stack = false,
+  reenters = false, raises = false, suspends = false, external = false, fresh_identity = false,
+}
+local const write = abi.Effects {
+  reads = false, writes = true, allocates = false, collects = false, moves_stack = false,
+  reenters = false, raises = false, suspends = false, external = false, fresh_identity = false,
+}
+local const guard = abi.Effects {
+  reads = true, writes = false, allocates = false, collects = false, moves_stack = false,
+  reenters = false, raises = true, suspends = false, external = false, fresh_identity = false,
+}
+local const call = abi.Effects {
+  reads = true, writes = true, allocates = true, collects = true, moves_stack = true,
+  reenters = true, raises = true, suspends = true, external = true, fresh_identity = true,
+}
+local const lookup = abi.Helper.map_lookup()
+local const allocate = abi.Helper.new_nominal()
+local const poll = abi.Helper.gc_poll()
+local const protect = abi.Helper.protect()
+local const close = abi.Helper.protect_close()
+
+function effects(op: Op): abi.Effects
+  case op
+  when constant() then return pure
+  when add_wrap() then return pure
+  when sub_wrap() then return pure
+  when less_signed() then return pure
+  when convert(_, plan) then
+    case plan
+    when identity() then return pure
+    when int_to_float() then return pure
+    when wrap() then return pure
+    when test() then return pure
+    when present() then return guard
+    when strict() then return guard
+    when dynamic() then return guard
+    when foreign() then return guard
+    end
+  when load() then return read
+  when store() then return write
+  when address() then return pure
+  when direct() then return call
+  when indirect() then return call
+  when foreign() then return call
+  when alloc_record() then return allocate:effects()
+  when field_read() then return read
+  when field_write() then return write
+  when array_get() then return guard
+  when array_set() then return poll:effects()
+  when map_get() then return lookup:effects()
+  when map_set() then return call
+  when global_read() then return read
+  when global_write() then return write
+  when keep_alive() then return read
+  when pin_begin() then return write
+  when pin_end() then return write
+  when protect() then return protect:effects()
+  when save_exit() then return write
+  when resume_exit() then return read
+  when close_protected() then return close:effects()
+  when native_call() then return call
+  when runtime(helper) then return helper:effects()
+  when root_publish() then return write
+  when root_clear() then return write
+  when stack_save() then return read
+  when stack_rebase() then return read
+  when gc_poll() then return poll:effects()
+  when barrier() then return write
+  end
+end

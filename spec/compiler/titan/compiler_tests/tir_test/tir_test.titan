@@ -1,0 +1,177 @@
+local test = import "test"
+local strings = import "string"
+local source = import "titan-compiler.source"
+local diagnostic = import "titan-compiler.diagnostic"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+local cmodel = import "titan-compiler.cmodel"
+local parser = import "titan-compiler.parser"
+local checker = import "titan-compiler.checker"
+local abi = import "titan-compiler.abi"
+local tir = import "titan-compiler.tir"
+local lower = import "titan-compiler.lower"
+local verifier = import "titan-compiler.verifier"
+
+local record After
+  remaining: integer?
+end
+
+function After:cancelled(): boolean
+  if self.remaining == nil then return false end
+  if self.remaining == 0 then return true end
+  self.remaining = self.remaining - 1
+  return false
+end
+
+local function destination(): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {}, {})
+  return target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+end
+
+local function describe(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(item) then return item.label .. ": " .. item:format()
+  when external(_, label, message) then return label .. ": " .. message
+  end
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then raise describe(issues[1])
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function rejected<|T|>(result: diagnostic.Result<|T|>, expected: string)
+  case result
+  when failed(issues) then
+    test.assert(#issues == 1)
+    const issue = issues[1]
+    case issue.stage when verify() then else raise "wrong rejection stage" end
+    case issue.reason
+    when located(item) then test.assert(item.label == expected, describe(issue))
+    when external(_, label) then test.assert(label == expected, describe(issue))
+    end
+  else raise "expected TIR rejection: " .. expected
+  end
+end
+
+local function check(text: string, imports: const {checker.Imported}): checker.CheckedModule
+  const file = source.SourceFile("app.titan", "/src/app.titan", text, 1)
+  const tree = ok(parser.parse_request(file, After(nil)))
+  const module = ok(checker.assemble("app", {tree}))
+  const answer = ok(checker.check(module, imports, destination(), nil, After(nil)))
+  if #answer.issues > 0 then raise describe(answer.issues[1]) end
+  return answer.checked
+end
+
+local function compile(text: string): tir.TirModule
+  const ir = ok(lower.build(check(text, {}), After(nil)))
+  return ok(verifier.semantic(ir, After(nil)))
+end
+
+local const adjust = [[function adjust(x: integer): integer
+  local y: integer
+  if x < 0 then
+    y = x + 7
+  else
+    y = x - 7
+  end
+  return y
+end
+]]
+
+local function returned(block: tir.Block): const {tir.Def}
+  case block:body().terminator when ret(results) then return results else raise "expected a return" end
+end
+
+local function jump(block: tir.Block): tir.Edge
+  case block:body().terminator when jump(edge) then return edge else raise "expected a jump" end
+end
+
+function test_checked_diamond(_: test.Context)
+  const ir = compile(adjust)
+  const fn = ir.functions[1]
+  test.assert(fn.symbol.name == "adjust" and #fn.blocks == 4 and #fn.homes == 0)
+  const entry, yes, no, join = fn.entry:body(), fn.blocks[2], fn.blocks[3], fn.blocks[4]
+  const x, condition = entry.parameters[1], entry.instructions[2]
+  case condition.op
+  when less_signed(a, b) then test.assert(a == x and b == entry.instructions[1].outputs[1])
+  else raise "expected signed comparison"
+  end
+  case entry.terminator
+  when branch(flag, a, b) then test.assert(flag == condition.outputs[1] and a.target == yes and b.target == no)
+  else raise "missing branch"
+  end
+  for i = 2, 3 do
+    const edge = jump(fn.blocks[i])
+    const arm = fn.blocks[i]:body()
+    const result = arm.instructions[2]
+    case result.op
+    when add_wrap(a, b) then test.assert(i == 2 and a == x and b == arm.instructions[1].outputs[1])
+    when sub_wrap(a, b) then test.assert(i == 3 and a == x and b == arm.instructions[1].outputs[1])
+    else raise "expected wrapping arithmetic"
+    end
+    test.assert(edge.target == join and #edge.arguments == 1 and edge.arguments[1] == result.outputs[1])
+  end
+  test.assert(#join:body().parameters == 1 and returned(join)[1] == join:body().parameters[1])
+  const dump = ir:dump()
+  test.assert(dump == compile(adjust):dump())
+  test.assert(strings.find(dump, "branch %3 b2() b3()") and strings.find(dump, "b4(%8:integer):\n  ret %8"), dump)
+end
+
+function test_partial_and_trivial_joins(_: test.Context)
+  const fn = compile([[function choose(x: integer, y: integer): (integer, integer)
+    if x < 0 then x, y = y, x else x = y end
+    return x, y
+  end]]).functions[1]
+  const entry, join = fn.entry:body(), fn.blocks[4]
+  const x, y = entry.parameters[1], entry.parameters[2]
+  test.assert(#join:body().parameters == 1 and returned(join)[1] == y)
+  test.assert(returned(join)[2] == join:body().parameters[1])
+  test.assert(jump(fn.blocks[2]).arguments[1] == x and jump(fn.blocks[3]).arguments[1] == y)
+  const early = compile([[function f(x: integer): integer
+    if x < 0 then return 8 else x = x + 1 end
+    return x
+  end]]).functions[1]
+  test.assert(#early.blocks == 3 and returned(early.blocks[3])[1] == early.blocks[3]:body().instructions[2].outputs[1])
+  const nested = compile([[function f(x: integer): integer
+    local y: integer
+    if x < 0 then y = 1 elseif x < 1 then y = 2 else y = 3 end
+    return y
+  end]]).functions[1]
+  const last = nested.blocks[#nested.blocks]
+  test.assert(#last:body().parameters == 1 and returned(last)[1] == last:body().parameters[1])
+end
+
+function test_module_and_nil_initialization(_: test.Context)
+  const ir = compile([[const x = 1 const y = x
+    function f(): integer return y end
+    function g(): nil end
+    function h(): integer? local n: integer? return n end]])
+  const init = ir.functions[4]
+  case init.role when initializer() then else raise "missing initializer" end
+  const code = init.entry:body().instructions
+  case code[2].op when global_write(module, name, input) then
+    test.assert(module == "app" and name == "x" and input == code[1].outputs[1])
+  else raise "missing first store" end
+  case code[4].op when global_write(_, name, input) then test.assert(name == "y" and input == code[3].outputs[1])
+  else raise "missing second store" end
+  test.assert(#returned(init.entry) == 0)
+  test.assert(returned(ir.functions[2].entry)[1].ty:same(types.Type.nil_type()))
+  test.assert(returned(ir.functions[3].entry)[1].ty:same(types.Type.integer():optional()))
+end
+
+function test_cancellation_does_not_publish(_: test.Context)
+  const checked = check(adjust, {})
+  for i = 0, 4 do
+    case lower.build(checked, After(i)) when cancelled() then else raise "cancelled lowering published a graph" end
+  end
+  const ir = ok(lower.build(checked, After(nil)))
+  for i = 0, 5 do
+    case verifier.semantic(ir, After(i)) when cancelled() then else raise "cancelled verification published a graph" end
+  end
+  test.assert(#ok(verifier.semantic(ir, After(nil))).functions[1].blocks == 4)
+end

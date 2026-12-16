@@ -1,0 +1,242 @@
+local function single(outputs: const {tir.Def}, span: source.Span): tir.Def
+  if #outputs ~= 1 then raise problem(span, "OutputArity", "operation requires one result") end
+  return outputs[1]
+end
+
+local function no_result(outputs: const {tir.Def}, span: source.Span)
+  if #outputs ~= 0 then raise problem(span, "OutputArity", "operation cannot produce a result") end
+end
+
+local function Graph:result(outputs: const {tir.Def}, ty: types.Type, span: source.Span)
+  const def = single(outputs, span)
+  expect(def, ty)
+  if self.module.physical then carrier(def, abi.parameter(ty)) end
+end
+
+local function literal_type(item: types.Constant): types.Type
+  case item
+  when nil_value() then return nil_type
+  when boolean() then return boolean_type
+  when integer() then return integer_type
+  when float() then return float_type
+  when string() then return string_type
+  end
+end
+
+local function Graph:integer_operands(left: tir.Def, right: tir.Def)
+  expect(left, integer_type); expect(right, integer_type)
+  if self.module.physical then
+    carrier(left, abi.parameter(integer_type)); carrier(right, abi.parameter(integer_type))
+  end
+end
+
+local function Graph:conversion(input: tir.Def, plan: types.Conversion, outputs: const {tir.Def}, span: source.Span)
+  case plan
+  when identity() then
+    self:result(outputs, input.ty, span)
+    if self.module.physical and not input.rep:same(outputs[1].rep) then
+      expect(input, boolean_type); carrier(input, flag_rep)
+    end
+  when int_to_float() then
+    expect(input, integer_type)
+    if self.module.physical then carrier(input, abi.parameter(integer_type)) end
+    self:result(outputs, float_type, span)
+  when present() then
+    case input.ty
+    when option(base) then self:result(outputs, base, span)
+    else raise problem(span, "Conversion", "presence check requires an option")
+    end
+  when strict(ty) then
+    if not input.ty:same(value_type) and not (input.ty:same(float_type) and ty:same(integer_type)) then
+      raise problem(span, "Conversion", "strict conversion has no dynamic or numeric input")
+    end
+    self:result(outputs, ty, span)
+  when dynamic(ty) then expect(input, value_type); self:result(outputs, ty, span)
+  when test(ty) then
+    if not ty:same(boolean_type) then raise problem(span, "Conversion", "truth test must produce a boolean") end
+    self:result(outputs, boolean_type, span)
+  when wrap(ty) then
+    if not ty:same(value_type) and not ty:same(input.ty:optional()) and
+       not (input.ty:same(nil_type) and ty:accepts_nil()) then
+      raise problem(span, "Conversion", "invalid injection into value or option")
+    end
+    self:result(outputs, ty, span)
+  when foreign(ct) then self:result(outputs, types.Type.foreign(ct), span)
+  end
+end
+
+local function Module:field(owner: tir.Def, field: types.Field, span: source.Span)
+  case owner.ty
+  when nominal(id) then
+    const fields? = self.records[qualify(id.module, id.name)]
+    if fields then
+      for i = 1, #fields do
+        const item = fields[i]
+        if item.name == field.name and item.logical_index == field.logical_index and
+           item.is_const == field.is_const and item.ty:same(field.ty) then return end
+      end
+    end
+  end
+  raise problem(span, "UnknownField", "field is not part of the receiver's declared shape")
+end
+
+local function index_type(owner: tir.Def, key: tir.Def, array: boolean, write: boolean): types.Type
+  case owner.ty
+  when array(qualifier, element) then
+    if array then
+      expect(key, integer_type)
+      if write then
+        case qualifier when mutable() then else raise problem(owner.span, "ConstArray", "cannot write a read-only array") end
+      end
+      return element:optional()
+    end
+  when map(key_type, element) then
+    if not array then expect(key, key_type); return element:optional() end
+  end
+  raise problem(owner.span, "IndexType", "index operation does not match its receiver")
+end
+
+local function Module:global(module: string, name: string, ty: types.Type, span: source.Span)
+  const key = qualify(module, name)
+  const fn? = self.calls[key]
+  if fn then
+    if not ty:same(types.Type.callable(fn.declared)) then raise problem(span, "GlobalType", "incompatible function reference") end
+    return
+  end
+  const expected? = self.globals[key]
+  if expected then
+    if not ty:same(expected) then raise problem(span, "GlobalType", "incompatible global access") end
+  elseif module ~= self.ir.name then raise problem(span, "MissingRequirement", "unrecorded global access to " .. key)
+  else
+    -- Private globals do not appear in the exported interface. Every access
+    -- must agree on the one carrier, including the initializer's store.
+    self.globals[key] = ty
+  end
+end
+
+local function Graph:home(home: tir.Home, root: boolean)
+  if not self.homes[home] then raise problem(home.span, "ForeignHome", "storage belongs to another function") end
+  if root then
+    case home.kind when root_slot() then else raise problem(home.span, "NotRoot", "expected a traced root slot") end
+  end
+end
+
+local function Graph:region(region: tir.Region, span: source.Span)
+  if not self.regions[region] then raise problem(span, "ForeignRegion", "unknown protected region") end
+end
+
+local function Graph:operation(op: tir.Op, outputs: const {tir.Def}, span: source.Span)
+  const physical_phase = self.module.physical
+  case op
+  when constant(item) then self:result(outputs, literal_type(item), span)
+  when add_wrap(left, right) then self:integer_operands(left, right); self:result(outputs, integer_type, span)
+  when sub_wrap(left, right) then self:integer_operands(left, right); self:result(outputs, integer_type, span)
+  when less_signed(left, right) then
+    self:integer_operands(left, right)
+    const output = single(outputs, span)
+    expect(output, boolean_type)
+    if physical_phase then carrier(output, flag_rep) end
+  when convert(input, plan) then self:conversion(input, plan, outputs, span)
+  when load(home) then self:home(home, false); self:result(outputs, home.ty, span)
+  when store(home, input) then self:home(home, false); expect(input, home.ty); no_result(outputs, span)
+  when address(home) then
+    self:home(home, false)
+    case home.kind
+    when stable_local() then
+    when foreign_auto() then
+    when recovery_field() then
+    else raise problem(span, "AddressHome", "address requires a stable home")
+    end
+    const def = single(outputs, span)
+    if physical_phase then carrier(def, pointer_rep) end
+  when field_write(owner, field, input) then
+    self.module:field(owner, field, span)
+    if field.is_const then raise problem(span, "ConstField", "cannot replace a const field") end
+    expect(input, field.ty); no_result(outputs, span)
+  when keep_alive() then no_result(outputs, span)
+  when pin_begin(slot, input) then self:home(slot, true); expect(input, slot.ty); no_result(outputs, span)
+  when pin_end(slot) then self:home(slot, true); no_result(outputs, span)
+  else
+    if physical_phase then self:physical_op(op, outputs, span)
+    else self:semantic_op(op, outputs, span) end
+  end
+end
+
+local function Graph:semantic_op(op: tir.Op, outputs: const {tir.Def}, span: source.Span)
+  case op
+  when direct(symbol, receiver, args) then self:call(symbol, receiver, args, outputs, span)
+  when indirect(callee, sig, args, request) then
+    expect(callee, types.Type.callable(sig))
+    -- Lua 5.5.1: LUA_MULTRET in lua.h, MAXRESULTS in lstate.h.
+    if request < -1 or request > 250 then raise problem(span, "ResultDemand", "Lua result request is out of range") end
+    arguments(args, sig.inputs, span); arguments(outputs, sig.results, span)
+  when foreign(adapter, pointer, args) then
+    dense(args, span)
+    case adapter
+    when forward(_, callee, proto, extras) then
+      if (callee == nil) ~= (pointer ~= nil) or #args ~= #proto.inputs + #extras or (#extras > 0 and not proto.variadic) then
+        raise problem(span, "AdapterArguments", "foreign call disagrees with its adapter")
+      end
+      for i = 1, #proto.inputs do expect(args[i], types.Type.foreign(proto.inputs[i])) end
+      for i = 1, #extras do expect(args[#proto.inputs + i], types.Type.foreign(extras[i])) end
+      case proto.result
+      when void_type() then no_result(outputs, span)
+      else self:result(outputs, types.Type.foreign(proto.result), span)
+      end
+    else raise problem(span, "AdapterDirection", "foreign call requires a forward adapter")
+    end
+  when alloc_record(owner, args) then
+    const fields? = self.module.records[qualify(owner.module, owner.name)]
+    if not fields or #args ~= #fields then raise problem(span, "RecordShape", "unknown record shape or wrong field count") end
+    dense(args, span)
+    for i = 1, #args do expect(args[i], fields[i].ty) end
+    self:result(outputs, types.Type.nominal(owner, {}), span)
+  when field_read(owner, field) then self.module:field(owner, field, span); self:result(outputs, field.ty, span)
+  when array_get(owner, key) then self:result(outputs, index_type(owner, key, true, false), span)
+  when array_set(owner, key, input) then expect(input, index_type(owner, key, true, true)); no_result(outputs, span)
+  when map_get(owner, key) then self:result(outputs, index_type(owner, key, false, false), span)
+  when map_set(owner, key, input) then expect(input, index_type(owner, key, false, true)); no_result(outputs, span)
+  when global_read(module, name) then self.module:global(module, name, single(outputs, span).ty, span)
+  when global_write(module, name, input) then self.module:global(module, name, input.ty, span); no_result(outputs, span)
+  when protect(region, entry) then
+    self:region(region, span)
+    if not self.nodes[entry] then raise problem(span, "ForeignBlock", "protected entry is outside the function") end
+    no_result(outputs, span)
+  when close_protected(region) then self:region(region, span); no_result(outputs, span)
+  when save_exit(region) then self:region(region, span); no_result(outputs, span)
+  when resume_exit(region) then self:region(region, span); no_result(outputs, span)
+  else raise problem(span, "PhysicalOperation", "physical operation in semantic TIR")
+  end
+end
+
+local function Graph:state_argument(state: tir.Def, span: source.Span)
+  if state ~= self.nodes[self.fn.entry].body.parameters[1] then
+    raise problem(span, "StateArgument", "call must use the active Lua state")
+  end
+end
+
+local function Graph:physical_op(op: tir.Op, outputs: const {tir.Def}, span: source.Span)
+  const target = self.module.ir.target
+  case op
+  when native_call(symbol, signature, args) then
+    self.module:check_callable(symbol, span)
+    if not signature:same(abi.signature(symbol, target)) then raise problem(span, "AbiSignature", "call ABI mismatch") end
+    carriers(args, signature.parameters, span); physical_result(outputs, signature.result, span)
+    self:state_argument(args[1], span)
+    local start = 4
+    if symbol.receiver then expect(args[start], symbol.receiver); start = start + 1 end
+    for i = 1, #symbol.erased.inputs do expect(args[start + i - 1], symbol.erased.inputs[i]) end
+    if #outputs > 0 then expect(outputs[1], symbol.erased.results[1]) end
+  when runtime(helper, args) then
+    const signature = abi.contract(helper, target).signature
+    carriers(args, signature.parameters, span); physical_result(outputs, signature.result, span)
+    self:state_argument(args[1], span)
+  when root_publish(slot, input) then self:home(slot, true); expect(input, slot.ty); no_result(outputs, span)
+  when root_clear(slot) then self:home(slot, true); no_result(outputs, span)
+  when stack_save() then carrier(single(outputs, span), offset_rep)
+  when stack_rebase(offset) then carrier(offset, offset_rep); carrier(single(outputs, span), address_rep)
+  when gc_poll() then no_result(outputs, span)
+  when barrier(owner) then carrier(owner, collectable_rep); no_result(outputs, span)
+  else raise problem(span, "SemanticOperation", "unlowered operation in physical TIR")
+  end
+end

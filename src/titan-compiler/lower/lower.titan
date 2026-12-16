@@ -1,0 +1,196 @@
+--- Lower checked expressions only. The source checker already selected every
+-- declaration, evaluation schedule, conversion, and assignment destination.
+local source = import "titan-compiler.source"
+local diagnostic = import "titan-compiler.diagnostic"
+local types = import "titan-compiler.types"
+local checker = import "titan-compiler.checker"
+local cmodel = import "titan-compiler.cmodel"
+local tir = import "titan-compiler.tir"
+
+local const nil_type = types.Type.nil_type()
+local const value_type = types.Type.value()
+local const string_type = types.Type.string()
+local const float_type = types.Type.float()
+local const boolean_type = types.Type.boolean()
+
+-- Scalar checked control flow has only forward branches. A merge therefore
+-- knows both predecessors before its first read. Keep the incoming vectors
+-- open until every downstream read has requested its block parameter.
+local union Incoming
+  entry()
+  path(parent: Draft)
+  join(yes: Draft, no: Draft, left: {tir.Def}, right: {tir.Def})
+end
+
+local record Draft
+  const block: tir.Block
+  const incoming: Incoming
+  const parameters: {tir.Def}
+  const code: {tir.Inst}
+  const definitions: {checker.Binding: tir.Def}
+  exit: tir.Term?
+end
+
+local function draft(span: source.Span, incoming: Incoming): Draft
+  return Draft(tir.Block(span), incoming, {}, {}, {}, nil)
+end
+
+local function Draft:read(binding: checker.Binding): tir.Def
+  local node = self
+  while true do
+    const found? = node.definitions[binding]
+    if found then
+      if node ~= self then self.definitions[binding] = found end
+      return found
+    end
+    case node.incoming
+    when entry() then raise "unassigned binding reached lowering: " .. binding.name
+    when path(parent) then node = parent
+    when join(yes, no, left, right) then
+      const a, b = yes:read(binding), no:read(binding)
+      local result = a
+      if a ~= b then
+        result = tir.Def(binding.ty, nil, node.block.span)
+        const index = #node.parameters + 1
+        node.parameters[index], left[index], right[index] = result, a, b
+      end
+      node.definitions[binding] = result
+      if node ~= self then self.definitions[binding] = result end
+      return result
+    end
+  end
+end
+
+local record Builder
+  const cancel: diagnostic.Cancel
+  const blocks: {Draft}
+  const adapters: {cmodel.Adapter}
+  const results: const {types.Type}
+  current: Draft
+  failure: tir.Block?
+  abandon: tir.Block?
+  stopped: boolean
+end
+
+local function Builder:block(span: source.Span, incoming: Incoming): Draft
+  const node = draft(span, incoming)
+  self.blocks[#self.blocks + 1] = node
+  return node
+end
+
+local function Builder:freeze(): const {tir.Block}
+  -- A join owns the two jumps that feed its parameter list. Fill both before
+  -- publishing bodies, regardless of the order in which the blocks print.
+  for i = 1, #self.blocks do
+    const node = self.blocks[i]
+    case node.incoming
+    when join(yes, no, left, right) then
+      yes.exit = tir.Term.jump(tir.Edge(node.block, left as const {tir.Def}))
+      no.exit = tir.Term.jump(tir.Edge(node.block, right as const {tir.Def}))
+    end
+  end
+  const blocks: {tir.Block} = {}
+  for i = 1, #self.blocks do
+    const node = self.blocks[i]
+    node.block:seal(tir.Body(node.parameters as const {tir.Def}, node.code as const {tir.Inst}, node.exit))
+    blocks[i] = node.block
+  end
+  return blocks as const {tir.Block}
+end
+
+local function Builder:error_exit(span: source.Span): tir.ExitEdge
+  if not self.failure then
+    const failure = self:block(span, Incoming.entry())
+    const payload, trace = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+    failure.parameters[1], failure.parameters[2] = payload, trace
+    failure.exit = tir.Term.propagate(payload, trace)
+    self.failure = failure.block
+  end
+  const produced: const {tir.Def} = {tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)}
+  return tir.ExitEdge(produced, tir.Edge(self.failure, produced))
+end
+
+local function Builder:abandon_exit(span: source.Span): tir.Edge
+  if not self.abandon then
+    const abandon = self:block(span, Incoming.entry())
+    abandon.exit = tir.Term.unwind()
+    self.abandon = abandon.block
+  end
+  return tir.Edge(self.abandon, {})
+end
+
+local function Builder:emit(op: tir.Op, outputs: const {tir.Def}, span: source.Span)
+  const effect = tir.effects(op)
+  const node = self.current
+  if not effect.raises and not effect.suspends then
+    node.code[#node.code + 1] = tir.Inst(outputs, op, span)
+    return
+  end
+  const next_block = self:block(span, Incoming.path(node))
+  const produced: {tir.Def} = {}
+  for i = 1, #outputs do
+    const output = outputs[i]
+    next_block.parameters[i] = output
+    produced[i] = tir.Def(output.ty, nil, output.span)
+  end
+  const values = produced as const {tir.Def}
+  const normal = tir.ExitEdge(values, tir.Edge(next_block.block, values))
+  local failure: tir.ExitEdge?, abandon: tir.Edge?
+  if effect.raises then failure = self:error_exit(span) end
+  if effect.suspends then abandon = self:abandon_exit(span) end
+  node.exit = tir.Term.invoke(op, normal, failure, abandon, span)
+  self.current = next_block
+end
+
+local function Builder:define(op: tir.Op, ty: types.Type, span: source.Span): tir.Def
+  const output = tir.Def(ty, nil, span)
+  self:emit(op, {output}, span)
+  return output
+end
+
+local function function_body(fn: checker.Function, role: tir.Role, adapters: {cmodel.Adapter},
+                             cancel: diagnostic.Cancel): tir.Func?
+  const entry = draft(fn.span, Incoming.entry())
+  const results = fn.symbol.erased.results
+  const builder = Builder(cancel, {entry}, adapters, results, entry, nil, nil, false)
+  for i = 1, #fn.parameters do
+    const binding = fn.parameters[i]
+    const def = tir.Def(binding.ty, nil, binding.span)
+    entry.parameters[i], entry.definitions[binding] = def, def
+  end
+  builder:statements(fn.body)
+  if builder.stopped then return nil end
+  if not builder.current.exit then
+    if #results == 0 then builder.current.exit = tir.Term.ret({})
+    elseif #results == 1 and results[1]:same(nil_type) then
+      builder.current.exit = tir.Term.ret({builder:nil_value(fn.body.span)})
+    else raise "checked function falls through with missing results" end
+  end
+  return tir.Func(fn.symbol, role, nil, entry.block, builder:freeze(), {}, {})
+end
+
+function build(checked: checker.CheckedModule, cancel: diagnostic.Cancel): diagnostic.Result<|tir.TirModule|>
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  const functions: {tir.Func}, adapters: {cmodel.Adapter} = {}, {}
+  for i = 1, #checked.functions do
+    const fn? = function_body(checked.functions[i], tir.Role.body(), adapters, cancel)
+    if not fn then return diagnostic.Result.cancelled() end
+    functions[i] = fn
+  end
+  const init? = checked.initializer
+  if init then
+    const sig = types.Signature({}, nil, {}, nil)
+    const symbol = types.Callable(checked.name, nil, "$init", {}, nil, sig, sig)
+    const source_fn = checker.Function(symbol, {}, init, init.span)
+    const fn? = function_body(source_fn, tir.Role.initializer(), adapters, cancel)
+    if not fn then return diagnostic.Result.cancelled() end
+    functions[#functions + 1] = fn
+  end
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  return diagnostic.Result.ok(tir.TirModule(checked.name, checked.target, tir.Phase.semantic(),
+      checked:declared_interface(), checked.requirements, functions as const {tir.Func}, checked.environment,
+      adapters as const {cmodel.Adapter}))
+catch
+  if error is diagnostic.Issue then return diagnostic.Result.failed({error as diagnostic.Issue}) end
+  raise
+end

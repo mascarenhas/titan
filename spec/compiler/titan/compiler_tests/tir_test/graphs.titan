@@ -1,0 +1,190 @@
+local const int = types.Type.integer()
+local const bool = types.Type.boolean()
+local const string_type = types.Type.string()
+local const value_type = types.Type.value()
+
+local function location(): source.Span
+  return source.Span(source.SourceFile("bad.titan", "/src/bad.titan", "bad", 1), 1, 4)
+end
+
+local function scalar_symbol(inputs: const {types.Type}, results: const {types.Type}): types.Callable
+  const signature = types.Signature(inputs, nil, results, nil)
+  const names: {string} = {}
+  for i = 1, #inputs do names[i] = "arg" .. i end
+  return types.Callable("app", nil, "f", names as const {string}, nil, signature, signature)
+end
+
+local function graph(fn: tir.Func, phase: tir.Phase): tir.TirModule
+  const target_spec = destination()
+  const view = types.InterfaceSnapshot("app", target_spec.abi_key, {types.Export.func(fn.symbol)}, {}, {}, {}, {})
+  return tir.TirModule("app", target_spec, phase, view, {}, {fn}, nil, {})
+end
+
+local function semantic(fn: types.Callable, blocks: const {tir.Block}): diagnostic.Result<|tir.TirModule|>
+  const body = tir.Func(fn, tir.Role.body(), nil, blocks[1], blocks, {}, {})
+  return verifier.semantic(graph(body, tir.Phase.semantic()), After(nil))
+end
+
+local function iconst(output: tir.Def, n: integer): tir.Inst
+  return tir.Inst({output}, tir.Op.constant(types.Constant.integer(n)), output.span)
+end
+
+function test_seal_and_block_ownership(_: test.Context)
+  const span = location()
+  const entry = tir.Block(span)
+  const fn = scalar_symbol({}, {})
+  rejected(semantic(fn, {entry}), "UnsealedBlock")
+  const body = tir.Body({}, {}, tir.Term.ret({}))
+  entry:seal(body)
+  local rejected_seal = false
+  do entry:seal(tir.Body({}, {}, tir.Term.unreachable()))
+  catch rejected_seal = error == "TIR block already sealed" end
+  test.assert(rejected_seal and entry:body() == body)
+  rejected(semantic(fn, {entry, entry}), "DuplicateBlock")
+  const other = tir.Block(span)
+  other:seal(tir.Body({}, {}, tir.Term.jump(tir.Edge(entry, {}))))
+  rejected(semantic(fn, {other}), "ForeignBlock")
+  rejected(semantic(fn, {entry, other}), "EntryEdge")
+  const orphan = tir.Block(span)
+  orphan:seal(body)
+  rejected(semantic(fn, {entry, orphan}), "UnreachableBlock")
+end
+
+function test_definition_and_use_order(_: test.Context)
+  const span = location()
+  const x, y = tir.Def(int, nil, span), tir.Def(int, nil, span)
+  const fn = scalar_symbol({}, {int})
+  const duplicate = tir.Block(span)
+  duplicate:seal(tir.Body({}, {iconst(x, 1), iconst(x, 2)}, tir.Term.ret({x})))
+  rejected(semantic(fn, {duplicate}), "DuplicateDefinition")
+  const missing = tir.Block(span)
+  missing:seal(tir.Body({}, {}, tir.Term.ret({x})))
+  rejected(semantic(fn, {missing}), "UndefinedValue")
+  const early = tir.Block(span)
+  early:seal(tir.Body({}, {tir.Inst({y}, tir.Op.sub_wrap(x, x), span), iconst(x, 1)}, tir.Term.ret({y})))
+  rejected(semantic(fn, {early}), "UseBeforeDefinition")
+  const sparse = tir.Block(span)
+  const instructions: {tir.Inst} = {}
+  instructions[2] = iconst(x, 1)
+  sparse:seal(tir.Body({}, instructions as const {tir.Inst}, tir.Term.ret({x})))
+  rejected(semantic(fn, {sparse}), "SparseArray")
+end
+
+local function branching(args: const {tir.Def}, use_sibling: boolean): diagnostic.Result<|tir.TirModule|>
+  const span = location()
+  const entry, yes, no, join = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const flag, local_x, param = tir.Def(bool, nil, span), tir.Def(int, nil, span), tir.Def(int, nil, span)
+  entry:seal(tir.Body({flag}, {}, tir.Term.branch(flag, tir.Edge(yes, {}), tir.Edge(no, {}))))
+  yes:seal(tir.Body({}, {iconst(local_x, 5)}, tir.Term.jump(tir.Edge(join, {local_x}))))
+  if use_sibling then no:seal(tir.Body({}, {}, tir.Term.jump(tir.Edge(join, {local_x}))))
+  else no:seal(tir.Body({}, {}, tir.Term.jump(tir.Edge(join, args)))) end
+  join:seal(tir.Body({param}, {}, tir.Term.ret({param})))
+  return semantic(scalar_symbol({bool}, {int}), {entry, join, no, yes})
+end
+
+function test_block_argument_dominance(_: test.Context)
+  rejected(branching({}, true), "Dominance")
+  rejected(branching({}, false), "EdgeArity")
+  const span = location()
+  const entry, target_block = tir.Block(span), tir.Block(span)
+  const a, b = tir.Def(bool, nil, span), tir.Def(int, nil, span)
+  entry:seal(tir.Body({a}, {}, tir.Term.jump(tir.Edge(target_block, {a}))))
+  target_block:seal(tir.Body({b}, {}, tir.Term.ret({b})))
+  rejected(semantic(scalar_symbol({bool}, {int}), {entry, target_block}), "EdgeType")
+end
+
+function test_backedge_in_non_topological_order(_: test.Context)
+  const span = location()
+  const entry, loop, step, done = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const x, y, z = tir.Def(int, nil, span), tir.Def(int, nil, span), tir.Def(int, nil, span)
+  const condition = tir.Def(bool, nil, span)
+  entry:seal(tir.Body({x}, {}, tir.Term.jump(tir.Edge(loop, {x}))))
+  loop:seal(tir.Body({y}, {tir.Inst({condition}, tir.Op.less_signed(y, x), span)},
+                      tir.Term.branch(condition, tir.Edge(step, {}), tir.Edge(done, {}))))
+  step:seal(tir.Body({}, {tir.Inst({z}, tir.Op.sub_wrap(y, x), span)}, tir.Term.jump(tir.Edge(loop, {z}))))
+  done:seal(tir.Body({}, {}, tir.Term.ret({y})))
+  const ir = ok(semantic(scalar_symbol({int}, {int}), {entry, done, step, loop}))
+  test.assert(jump(ir.functions[1].blocks[3]).target == loop and returned(done)[1] == y)
+end
+
+local function result_edge(block: tir.Block, defs: const {tir.Def}): tir.ExitEdge
+  return tir.ExitEdge(defs, tir.Edge(block, defs))
+end
+
+local function bad_call(abandon: boolean, failure: boolean, wrong_exit: boolean): diagnostic.Result<|tir.TirModule|>
+  const span = location()
+  const entry, normal, handler, unwind = tir.Block(span), tir.Block(span), tir.Block(span), tir.Block(span)
+  const payload, trace = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  const raised, saved = tir.Def(value_type, nil, span), tir.Def(string_type, nil, span)
+  const produced, result = tir.Def(value_type, nil, span), tir.Def(value_type, nil, span)
+  const fn = scalar_symbol({}, {value_type})
+  const blocks = {entry, normal}
+  local on_error: tir.ExitEdge?, on_abandon: tir.Edge?
+  if failure then
+    blocks[#blocks + 1] = handler
+    const forwarded = wrong_exit and produced or payload
+    on_error = tir.ExitEdge({payload, trace}, tir.Edge(handler, {forwarded, trace}))
+    handler:seal(tir.Body({raised, saved}, {}, tir.Term.propagate(raised, saved)))
+  end
+  if abandon then
+    blocks[#blocks + 1] = unwind
+    on_abandon = tir.Edge(unwind, {})
+    unwind:seal(tir.Body({}, {}, tir.Term.unwind()))
+  end
+  entry:seal(tir.Body({}, {}, tir.Term.invoke(tir.Op.direct(fn, nil, {}), result_edge(normal, {produced}),
+                                             on_error, on_abandon, span)))
+  normal:seal(tir.Body({result}, {}, tir.Term.ret({result})))
+  return semantic(fn, blocks as const {tir.Block})
+end
+
+function test_nonlocal_exit_contract(_: test.Context)
+  rejected(bad_call(false, true, false), "AbandonEdge")
+  rejected(bad_call(true, false, false), "ErrorEdge")
+  rejected(bad_call(true, true, true), "ExitScope")
+  const span = location()
+  const fn, entry = scalar_symbol({}, {}), tir.Block(span)
+  entry:seal(tir.Body({}, {tir.Inst({}, tir.Op.direct(fn, nil, {}), span)}, tir.Term.ret({})))
+  rejected(semantic(fn, {entry}), "MissingInvoke")
+end
+
+function test_raise_requires_trace_string(_: test.Context)
+  const span = location()
+  const x, entry = tir.Def(int, nil, span), tir.Block(span)
+  entry:seal(tir.Body({x}, {}, tir.Term.raise_error(x, tir.TraceMode.pin(x), nil, span)))
+  rejected(semantic(scalar_symbol({int}, {}), {entry}), "ValueType")
+end
+
+local function cleanup_graph(save: boolean, dispatches: integer): diagnostic.Result<|tir.TirModule|>
+  const span = location()
+  const entry, cleanup, done = tir.Block(span), tir.Block(span), tir.Block(span)
+  const region = tir.Region(nil, nil, cleanup, {})
+  const next_edge = tir.Edge(done, {})
+  const before: {tir.Inst}, code: {tir.Inst} = {}, {}
+  if save then before[1] = tir.Inst({}, tir.Op.save_exit(region, tir.Action.continue_to(next_edge)), span) end
+  for i = 1, dispatches do code[i] = tir.Inst({}, tir.Op.resume_exit(region), span) end
+  entry:seal(tir.Body({}, before as const {tir.Inst}, tir.Term.jump(tir.Edge(cleanup, {}))))
+  cleanup:seal(tir.Body({}, code as const {tir.Inst}, tir.Term.jump(next_edge)))
+  done:seal(tir.Body({}, {}, tir.Term.ret({})))
+  const fn = tir.Func(scalar_symbol({}, {}), tir.Role.body(), nil, entry, {entry, cleanup, done}, {}, {region})
+  return verifier.semantic(graph(fn, tir.Phase.semantic()), After(nil))
+end
+
+function test_cleanup_dispatch_requires_a_saved_action(_: test.Context)
+  rejected(cleanup_graph(false, 1), "MissingAction")
+  rejected(cleanup_graph(true, 0), "MissingDispatch")
+  rejected(cleanup_graph(true, 2), "DoubleCleanup")
+  const fn = ok(cleanup_graph(true, 1)).functions[1]
+  test.assert(jump(fn.entry).target == fn.regions[1].cleanup)
+end
+
+function test_consumer_requirement_needs_an_import(_: test.Context)
+  const fn = compile("function f(x: integer): integer return x end").functions[1]
+  const ir = graph(fn, tir.Phase.semantic())
+  const requirements: const {types.Requirement} = {types.Requirement.variable("other", "x", int, false)}
+  const other = tir.TirModule(ir.name, ir.target, ir.phase, ir.declared, requirements, ir.functions, nil, {})
+  rejected(verifier.semantic(other, After(nil)), "UnknownImport")
+  const wrong = types.InterfaceSnapshot(ir.name, ir.target.abi_key, {types.Export.func(scalar_symbol({int}, {bool}))},
+                                        {}, {}, {}, {})
+  const exported = tir.TirModule(ir.name, ir.target, ir.phase, wrong, {}, ir.functions, nil, {})
+  rejected(verifier.semantic(exported, After(nil)), "ExportSignature")
+end

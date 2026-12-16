@@ -1,0 +1,183 @@
+-- Number by declaration order, not address, hash traversal, or first use.
+-- Pre-numbering also handles an edge to a block printed later in the dump.
+local record Printer
+  const out: strings.StringWriter
+  const blocks: {Block: integer}
+  const values: {Def: integer}
+  const homes: {Home: integer}
+  const regions: {Region: integer}
+  next_value: integer
+end
+
+local function Printer:number(defs: const {Def})
+  for i = 1, #defs do
+    self.values[defs[i]] = self.next_value
+    self.next_value = self.next_value + 1
+  end
+end
+
+local function Printer:uses(defs: const {Def}, declare: boolean)
+  for i = 1, #defs do
+    if i > 1 then self.out:write(", ") end
+    const def = defs[i]
+    self.out:write("%" .. self.values[def])
+    if declare then self.out:write(":" .. def.ty:display()) end
+  end
+end
+
+local function Printer:edge(edge: Edge)
+  self.out:write("b" .. self.blocks[edge.target] .. "(")
+  self:uses(edge.arguments, false)
+  self.out:write(")")
+end
+
+local function Printer:exit(edge: ExitEdge)
+  self.out:write("(")
+  self:uses(edge.produced, true)
+  self.out:write(") -> ")
+  self:edge(edge.continuation)
+end
+
+local function literal(item: types.Constant): string
+  case item
+  when nil_value() then return "nil"
+  when integer(n) then return strings.format("%d", n)
+  when float(n) then return strings.format("%a", n)
+  when boolean(b) then return b and "true" or "false"
+  when string(s) then return strings.format("%q", s)
+  end
+end
+
+local function conversion(plan: types.Conversion): string
+  case plan
+  when identity() then return "identity"
+  when present() then return "require.present"
+  when strict(ty) then return "guard.strict " .. ty:display()
+  when dynamic(ty) then return "coerce.dynamic " .. ty:display()
+  when test(ty) then return "test " .. ty:display()
+  when int_to_float() then return "int.to.float"
+  when wrap(ty) then return "wrap " .. ty:display()
+  when foreign() then return "convert.foreign"
+  end
+end
+
+local function callable_name(symbol: types.Callable): string
+  if symbol.owner then return symbol.module .. "." .. symbol.owner.name .. "." .. symbol.name end
+  return symbol.module .. "." .. symbol.name
+end
+
+local function Printer:operation(op: Op): string
+  case op
+  when constant(item) then return "const " .. literal(item)
+  when add_wrap() then return "add.wrap"
+  when sub_wrap() then return "sub.wrap"
+  when less_signed() then return "lt.signed"
+  when convert(_, plan) then return conversion(plan)
+  when load(home) then return "load h" .. self.homes[home]
+  when store(home) then return "store h" .. self.homes[home]
+  when address(home) then return "address h" .. self.homes[home]
+  when direct(symbol) then return "call.direct " .. callable_name(symbol)
+  when indirect(_, _, _, request) then return "call.indirect " .. request
+  when foreign(adapter) then
+    case adapter
+    when forward(name) then return "call.foreign " .. name
+    when reverse(name) then return "callback.foreign " .. name
+    end
+  when alloc_record(owner) then return "record.alloc " .. owner.module .. "." .. owner.name
+  when field_read(_, field) then return "field.read " .. field.name
+  when field_write(_, field) then return "field.write " .. field.name
+  when array_get() then return "array.get"
+  when array_set() then return "array.set"
+  when map_get() then return "map.get"
+  when map_set() then return "map.set"
+  when global_read(module, name) then return "global.read " .. module .. "." .. name
+  when global_write(module, name) then return "global.write " .. module .. "." .. name
+  when keep_alive() then return "keep_alive"
+  when pin_begin(home) then return "pin.begin h" .. self.homes[home]
+  when pin_end(home) then return "pin.end h" .. self.homes[home]
+  when protect(region, entry) then return "protect r" .. self.regions[region] .. " b" .. self.blocks[entry]
+  when save_exit(region) then return "save.exit r" .. self.regions[region]
+  when resume_exit(region) then return "resume.exit r" .. self.regions[region]
+  when close_protected(region) then return "close.protected r" .. self.regions[region]
+  when native_call(symbol) then return "call.native " .. callable_name(symbol)
+  when runtime(helper) then return "runtime " .. helper:symbol()
+  when root_publish(slot) then return "root.publish h" .. self.homes[slot]
+  when root_clear(slot) then return "root.clear h" .. self.homes[slot]
+  when stack_save() then return "stack.save"
+  when stack_rebase() then return "stack.rebase"
+  when gc_poll() then return "gc.poll"
+  when barrier(_, _, kind) then
+    case kind
+    when backward() then return "barrier.back"
+    when forward() then return "barrier.forward"
+    end
+  end
+end
+
+local function Printer:input(def: Def)
+  self.out:write(" %" .. self.values[def])
+end
+
+local function Printer:terminator(term: Term, use: function(Def))
+  const out = self.out
+  case term
+  when jump(edge) then out:write("jump "); self:edge(edge)
+  when branch(condition, yes, no) then
+    out:write("branch"); self:input(condition); out:write(" "); self:edge(yes); out:write(" "); self:edge(no)
+  when invoke(op, normal, failure, abandon) then
+    out:write("invoke " .. self:operation(op)); op:each_input(use)
+    out:write(" normal "); self:exit(normal)
+    if failure then out:write(" error "); self:exit(failure) end
+    if abandon then out:write(" abandon "); self:edge(abandon) end
+  when ret(results) then out:write("ret "); self:uses(results, false)
+  when raise_error(payload, mode, exit) then
+    out:write("raise"); self:input(payload)
+    case mode
+    when capture() then out:write(" capture")
+    when rethrow(trace) then out:write(" rethrow"); self:input(trace)
+    when pin(trace) then out:write(" pin"); self:input(trace)
+    end
+    if exit then out:write(" error "); self:exit(exit) end
+  when propagate(payload, trace) then out:write("propagate"); self:input(payload); self:input(trace)
+  when unwind() then out:write("unwind")
+  when unreachable() then out:write("unreachable")
+  end
+end
+
+local function Printer:func(fn: Func)
+  const number_exit = function(_: Edge, exit: ExitEdge?)
+    if exit then self:number(exit.produced) end
+  end
+  for i = 1, #fn.homes do self.homes[fn.homes[i]] = i end
+  for i = 1, #fn.regions do self.regions[fn.regions[i]] = i end
+  for i = 1, #fn.blocks do
+    const block = fn.blocks[i]
+    self.blocks[block] = i
+    const body = block:body()
+    self:number(body.parameters)
+    for j = 1, #body.instructions do self:number(body.instructions[j].outputs) end
+    body.terminator:each_edge(number_exit)
+  end
+  const out, use = self.out, self:input
+  out:write("func " .. callable_name(fn.symbol) .. " entry b" .. self.blocks[fn.entry] .. "\n")
+  for i = 1, #fn.blocks do
+    const body = fn.blocks[i]:body()
+    out:write("b" .. i .. "("); self:uses(body.parameters, true); out:write("):\n")
+    for j = 1, #body.instructions do
+      const inst = body.instructions[j]
+      out:write("  ")
+      if #inst.outputs > 0 then self:uses(inst.outputs, true); out:write(" = ") end
+      out:write(self:operation(inst.op)); inst.op:each_input(use); out:write("\n")
+    end
+    out:write("  "); self:terminator(body.terminator, use); out:write("\n")
+  end
+end
+
+--- Deterministic diagnostic view of a verified graph. Never used as a codec.
+function TirModule:dump(): string
+  const out = strings.writer()
+  defer out:close()
+  out:write("module " .. self.name .. " " .. self.target.triple .. "\n")
+  for i = 1, #self.functions do Printer(out, {}, {}, {}, {}, 1):func(self.functions[i]) end
+  return out:drain()
+end

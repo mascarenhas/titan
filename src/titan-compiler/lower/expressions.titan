@@ -1,0 +1,114 @@
+local function Builder:nil_value(span: source.Span): tir.Def
+  return self:define(tir.Op.constant(types.Constant.nil_value()), nil_type, span)
+end
+
+local function conversion_type(input: tir.Def, plan: types.Conversion): types.Type
+  case plan
+  when identity() then return input.ty
+  when present() then return input.ty:required()
+  when strict(ty) then return ty
+  when dynamic(ty) then return ty
+  when test() then return boolean_type
+  when int_to_float() then return float_type
+  when wrap(ty) then return ty
+  when foreign(ct) then return types.Type.foreign(ct)
+  end
+end
+
+local function Builder:adjust(input: tir.Def, plan: types.Conversion, span: source.Span): tir.Def
+  case plan when identity() then return input end
+  return self:define(tir.Op.convert(input, plan), conversion_type(input, plan), span)
+end
+
+local function Builder:arguments(plan: checker.CallPlan, span: source.Span): const {tir.Def}
+  -- Evaluate every actual, including surplus expressions. Only the last
+  -- positional producer can supply additional projections.
+  const values: {tir.Def} = {}
+  local tail: (const {tir.Def})?
+  for i = 1, #plan.actuals do
+    const actual = plan.actuals[i]
+    const first?, run? = self:expression(actual.expr)
+    if first then values[i] = self:adjust(first, actual.conversion, actual.expr.span) end
+    tail = run
+  end
+  const args: {tir.Def} = {}
+  for i = 1, #plan.slots do
+    case plan.slots[i]
+    when take(actual, projection) then
+      if projection == 1 then args[i] = values[actual]
+      else args[i] = tail[projection] end
+    when omitted(conversion) then args[i] = self:adjust(self:nil_value(span), conversion, span)
+    end
+  end
+  return args as const {tir.Def}
+end
+
+local function Builder:call_operation(plan: checker.CallPlan, span: source.Span): tir.Op
+  case plan.callee
+  when direct(symbol) then
+    local receiver: tir.Def?
+    if plan.receiver then receiver = self:expression(plan.receiver) end
+    return tir.Op.direct(symbol, receiver, self:arguments(plan, span))
+  when indirect(expr, signature) then
+    const callee = self:expression(expr)
+    return tir.Op.indirect(callee, signature, self:arguments(plan, span), plan.results.lua_request)
+  when foreign(adapter, expr) then
+    local pointer: tir.Def?
+    if expr then pointer = self:expression(expr) end
+    self.adapters[#self.adapters + 1] = adapter
+    return tir.Op.foreign(adapter, pointer, self:arguments(plan, span))
+  end
+end
+
+local function Builder:call(plan: checker.CallPlan, span: source.Span): const {tir.Def}
+  const op = self:call_operation(plan, span)
+  const results: {tir.Def} = {}
+  const fixed = plan.results.fixed
+  for i = 1, #fixed do results[i] = tir.Def(fixed[i], nil, span) end
+  const outputs = results as const {tir.Def}
+  self:emit(op, outputs, span)
+  return outputs
+end
+
+-- The second return preserves other fixed projections if an inserted
+-- conversion wraps the first result of an ungrouped final call.
+local function Builder:expression(expr: checker.Expression): (tir.Def?, (const {tir.Def})?)
+  const ty, span = expr.ty, expr.span
+  case expr.kind
+  when constant(item) then return self:define(tir.Op.constant(item), ty, span), nil
+  when read(place) then return self:read(place, ty, span), nil
+  when add(left, right) then
+    const a, b = self:expression(left), (self:expression(right))
+    return self:define(tir.Op.add_wrap(a, b), ty, span), nil
+  when sub(left, right) then
+    const a, b = self:expression(left), (self:expression(right))
+    return self:define(tir.Op.sub_wrap(a, b), ty, span), nil
+  when less(left, right) then
+    const a, b = self:expression(left), (self:expression(right))
+    return self:define(tir.Op.less_signed(a, b), ty, span), nil
+  when convert(inner, plan) then
+    const input, run? = self:expression(inner)
+    return self:adjust(input, plan, span), run
+  when call(plan) then
+    const outputs = self:call(plan, span)
+    return outputs[1], outputs
+  when construct(owner, fields) then
+    const args = self:values(fields, #fields)
+    return self:define(tir.Op.alloc_record(owner, args), ty, span), nil
+  end
+end
+
+local function Builder:values(expressions: const {checker.Expression}, wanted: integer): const {tir.Def}
+  const values: {tir.Def} = {}
+  for i = 1, #expressions do
+    const first?, run? = self:expression(expressions[i])
+    if i <= wanted then values[i] = first end
+    if run and i == #expressions then
+      for j = 2, #run do
+        if i + j - 1 > wanted then break end
+        values[i + j - 1] = run[j]
+      end
+    end
+  end
+  return values as const {tir.Def}
+end

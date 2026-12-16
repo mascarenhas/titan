@@ -1,0 +1,128 @@
+-- A physical field access is meaningful only with an exact layout. Field
+-- positions in a public prefix need not equal the source's logical indexes.
+local function Module:storage(owner: tir.Def, field: types.Field, span: source.Span): types.Storage
+  case owner.ty
+  when nominal(id) then
+    const layouts = self.ir.declared.layouts
+    for i = 1, #layouts do
+      const layout = layouts[i]
+      if id:same(layout.owner) then
+        const fields = self.records[qualify(id.module, id.name)]
+        for j = 1, #fields do
+          if fields[j].logical_index == field.logical_index and layout.fields[j] then
+            const storage = layout.fields[j]
+            case storage
+            when traced(slot) then
+              if slot < 0 or slot >= layout.uv_count or layout.uv_count > 65535 then
+                raise problem(span, "InvalidLayout", "traced field is outside the userdata's user values")
+              end
+            when native(offset, size, alignment) then
+              if offset < 0 or size < 1 or alignment < 1 or offset % alignment ~= 0 or
+                 size > layout.size or offset > layout.size - size then
+                raise problem(span, "InvalidLayout", "native field is outside or misaligned within its payload")
+              end
+            end
+            return storage
+          end
+        end
+      end
+    end
+  end
+  raise problem(span, "MissingLayout", "no physical access plan for " .. field.name)
+end
+
+local function Graph:check_sequence(node: Node, inst: tir.Inst, index: integer)
+  const code = node.body.instructions
+  case inst.op
+  when runtime(helper) then
+    case helper
+    when unwind() then
+      if index == #code then case node.body.terminator when unreachable() then return end end
+      raise problem(inst.span, "UnwindReturn", "titan_unwind cannot return to its caller")
+    end
+  when field_write(owner, field, input) then
+    carrier(owner, collectable_rep)
+    carrier(input, abi.parameter(field.ty))
+    case self.module:storage(owner, field, inst.span)
+    when traced() then
+      const next_inst? = code[index + 1]
+      if next_inst then
+        case next_inst.op
+        when barrier(container, stored, kind) then
+          case kind when backward() then if container == owner and stored == input then return end end
+        end
+      end
+      raise problem(inst.span, "MissingBarrier", "traced userdata store requires its backward barrier")
+    when native() then
+      case input.rep
+      when collectable() then raise problem(inst.span, "UntracedField", "collectable stored in native payload")
+      when boxed() then raise problem(inst.span, "UntracedField", "boxed value stored in native payload")
+      end
+    end
+  end
+end
+
+local function Graph:action(action: tir.Action, span: source.Span)
+  case action
+  when continue_to(edge) then
+    if not self.nodes[edge.target] then raise problem(span, "ForeignBlock", "unknown continuation") end
+  when break_to(edge) then
+    if not self.nodes[edge.target] then raise problem(span, "ForeignBlock", "unknown break target") end
+  when return_saved(values) then
+    const results = self.fn.symbol.erased.results
+    if #values ~= #results then raise problem(span, "SavedReturn", "wrong count of saved results") end
+    dense(values, span)
+    for i = 1, #values do
+      const home = values[i]
+      self:home(home, false)
+      if not home.ty:same(results[i]) then raise problem(home.span, "SavedReturn", "wrong saved result type") end
+    end
+  when propagate(payload, trace) then
+    self:home(payload, true); self:home(trace, true)
+    if not payload.ty:same(value_type) or not trace.ty:same(string_type) then
+      raise problem(span, "SavedError", "saved error and trace must be value and string")
+    end
+  when unwind() then
+  end
+end
+
+-- Each cleanup has one dispatch. All of its incoming paths must have saved
+-- an action, and the cleanup entry must dominate its resume instruction.
+local function Graph:recovery()
+  const resumed: {tir.Region: boolean} = {}
+  const saved: {tir.Region: {Node: boolean}} = {}
+  for i = 1, #self.order do
+    const node = self.order[i]
+    const code = node.body.instructions
+    for j = 1, #code do
+      const inst = code[j]
+      case inst.op
+      when save_exit(region, action) then
+        self:action(action, inst.span)
+        if not saved[region] then saved[region] = {} end
+        saved[region][node] = true
+      when resume_exit(region) then
+        if resumed[region] then raise problem(inst.span, "DoubleCleanup", "cleanup has a second dispatch") end
+        if not region.cleanup then raise problem(inst.span, "MissingCleanup", "no enclosing cleanup to resume") end
+        const cleanup = self.nodes[region.cleanup]
+        local current = node
+        while current.order > cleanup.order do current = current.parent end
+        if current ~= cleanup then raise problem(inst.span, "CleanupScope", "dispatch bypasses its cleanup") end
+        resumed[region] = true
+      end
+    end
+  end
+  for i = 1, #self.fn.regions do
+    const region = self.fn.regions[i]
+    const cleanup? = region.cleanup
+    if cleanup then
+      if not resumed[region] then raise problem(cleanup.span, "MissingDispatch", "cleanup has no dispatch") end
+      const incoming = self.nodes[cleanup].incoming
+      for j = 1, #incoming do
+        if not saved[region] or not saved[region][incoming[j].origin] then
+          raise problem(cleanup.span, "MissingAction", "cleanup reached without a saved action")
+        end
+      end
+    end
+  end
+end

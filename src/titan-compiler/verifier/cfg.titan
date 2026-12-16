@@ -1,0 +1,215 @@
+-- Keep derived facts local to this verification. Number nodes in reverse
+-- postorder so dominator intersection needs only parent links.
+local record Node
+  const block: tir.Block
+  const body: tir.Body
+  const incoming: {Arc}
+  const outgoing: {Arc}
+  order: integer
+  parent: Node?
+end
+
+local record Arc
+  const origin: Node
+  const dest: Node
+  const edge: tir.Edge
+  const exit: tir.ExitEdge?
+end
+
+local record Site
+  const node: Node
+  const position: integer
+  const exit: tir.ExitEdge?
+end
+
+local record Graph
+  const module: Module
+  const fn: tir.Func
+  const nodes: {tir.Block: Node}
+  const sites: {tir.Def: Site}
+  const homes: {tir.Home: boolean}
+  const regions: {tir.Region: boolean}
+  const order: {Node}
+end
+
+local function Graph:define(node: Node, defs: const {tir.Def}, position: integer, exit: tir.ExitEdge?)
+  if #defs == 0 then return end
+  dense(defs, node.block.span)
+  const site = Site(node, position, exit)
+  for i = 1, #defs do
+    const def = defs[i]
+    if self.sites[def] then raise problem(def.span, "DuplicateDefinition", "SSA definition occurs more than once") end
+    if self.module.physical ~= (def.rep ~= nil) then
+      raise problem(def.span, "DefinitionPhase", "representation does not match the TIR phase")
+    end
+    self.sites[def] = site
+  end
+end
+
+local function Graph:connect(node: Node)
+  const body = node.body
+  self:define(node, body.parameters, 0, nil)
+  dense(body.instructions, node.block.span)
+  for i = 1, #body.instructions do self:define(node, body.instructions[i].outputs, i, nil) end
+  body.terminator:each_edge(function(edge: tir.Edge, exit: tir.ExitEdge?)
+    const dest? = self.nodes[edge.target]
+    if not dest then raise problem(node.block.span, "ForeignBlock", "edge target is outside the function") end
+    if edge.target == self.fn.entry then raise problem(edge.target.span, "EntryEdge", "entry block has a predecessor") end
+    if exit then self:define(node, exit.produced, #body.instructions + 1, exit) end
+    const arc = Arc(node, dest, edge, exit)
+    node.outgoing[#node.outgoing + 1] = arc
+    dest.incoming[#dest.incoming + 1] = arc
+  end)
+end
+
+local function graph_for(module: Module, fn: tir.Func): Graph
+  const graph = Graph(module, fn, {}, {}, {}, {}, {})
+  dense(fn.blocks, fn.entry.span)
+  for i = 1, #fn.blocks do
+    const block = fn.blocks[i]
+    if graph.nodes[block] then raise problem(block.span, "DuplicateBlock", "block listed twice") end
+    const body? = block:body()
+    if not body then raise problem(block.span, "UnsealedBlock", "block has no body") end
+    graph.nodes[block] = Node(block, body, {}, {}, 0, nil)
+  end
+  if not graph.nodes[fn.entry] then raise problem(fn.entry.span, "MissingEntry", "entry is not in the block list") end
+  for i = 1, #fn.blocks do graph:connect(graph.nodes[fn.blocks[i]]) end
+  dense(fn.homes, fn.entry.span)
+  for i = 1, #fn.homes do
+    const home = fn.homes[i]
+    if graph.homes[home] then raise problem(home.span, "DuplicateHome", "storage home listed twice") end
+    graph.homes[home] = true
+  end
+  dense(fn.regions, fn.entry.span)
+  for i = 1, #fn.regions do
+    const region = fn.regions[i]
+    if graph.regions[region] or (region.parent and not graph.regions[region.parent]) or
+       (region.handler and not graph.nodes[region.handler]) or (region.cleanup and not graph.nodes[region.cleanup]) or
+       region.handler == region.cleanup then
+      raise problem(fn.entry.span, "InvalidRegion", "invalid handler, cleanup or enclosing region")
+    end
+    dense(region.live_homes, fn.entry.span)
+    for j = 1, #region.live_homes do
+      if not graph.homes[region.live_homes[j]] then raise problem(fn.entry.span, "ForeignHome", "unknown recovery home") end
+    end
+    graph.regions[region] = true
+  end
+  return graph
+end
+
+local function Graph:reverse_postorder()
+  const entry = self.nodes[self.fn.entry]
+  const stack, cursors = {entry}, {1}
+  local remaining = #self.fn.blocks
+  entry.order = -1
+  while #stack > 0 do
+    const top = #stack
+    const node, index = stack[top], cursors[top]
+    if index > #node.outgoing then
+      self.order[remaining] = node
+      node.order = remaining
+      remaining = remaining - 1
+      stack[top], cursors[top] = nil, nil
+    else
+      cursors[top] = index + 1
+      const successor = node.outgoing[index].dest
+      if successor.order == 0 then
+        successor.order = -1
+        stack[top + 1], cursors[top + 1] = successor, 1
+      end
+    end
+  end
+  if remaining ~= 0 then raise problem(entry.block.span, "UnreachableBlock", "block has no path from the entry") end
+end
+
+local function intersect(a: Node, b: Node): Node
+  while a ~= b do
+    if a.order > b.order then a = a.parent else b = b.parent end
+  end
+  return a
+end
+
+local function Graph:dominators()
+  self:reverse_postorder()
+  const order = self.order
+  order[1].parent = order[1]
+  local changed = true
+  while changed do
+    changed = false
+    for i = 2, #order do
+      const node = order[i]
+      local parent: Node?
+      for j = 1, #node.incoming do
+        const pred = node.incoming[j].origin
+        if pred.parent then parent = parent and intersect(parent, pred) or pred end
+      end
+      if node.parent ~= parent then node.parent, changed = parent, true end
+    end
+  end
+end
+
+local record Cursor
+  const graph: Graph
+  const node: Node
+  position: integer
+  exit: tir.ExitEdge?
+end
+
+local function Cursor:use(def: tir.Def)
+  const site? = self.graph.sites[def]
+  if not site then raise problem(def.span, "UndefinedValue", "definition is outside the function") end
+  if site.exit then
+    if site.exit ~= self.exit then raise problem(def.span, "ExitScope", "result used outside its producing exit") end
+  elseif site.node == self.node then
+    if site.position >= self.position then raise problem(def.span, "UseBeforeDefinition", "value used before its definition") end
+  else
+    local owner = self.node
+    while owner.order > site.node.order do owner = owner.parent end
+    if owner ~= site.node then raise problem(def.span, "Dominance", "definition does not dominate this use") end
+  end
+end
+
+local function Cursor:edges()
+  for i = 1, #self.node.outgoing do
+    const arc = self.node.outgoing[i]
+    const args, params = arc.edge.arguments, arc.dest.body.parameters
+    self.exit = arc.exit
+    if #args ~= #params then raise problem(self.node.block.span, "EdgeArity", "wrong number of block arguments") end
+    dense(args, self.node.block.span)
+    for j = 1, #args do
+      const def, param = args[j], params[j]
+      self:use(def)
+      if not def.ty:same(param.ty) or (self.graph.module.physical and not def.rep:same(param.rep)) then
+        raise problem(def.span, "EdgeType", "block argument does not match its parameter")
+      end
+    end
+  end
+end
+
+local function Graph:verify(cancel: diagnostic.Cancel): boolean
+  self:dominators()
+  self:entry()
+  for i = 1, #self.order do
+    if cancel:cancelled() then return false end
+    const node = self.order[i]
+    const cursor = Cursor(self, node, 0, nil)
+    const use = cursor:use
+    const instructions = node.body.instructions
+    for j = 1, #instructions do
+      cursor.position = j
+      const inst = instructions[j]
+      const effect = tir.effects(inst.op)
+      if effect.raises or effect.suspends then raise problem(inst.span, "MissingInvoke", "nonlocal operation requires an invoke") end
+      self:operation(inst.op, inst.outputs, inst.span)
+      inst.op:each_input(use)
+      if self.module.physical then self:check_sequence(node, inst, j) end
+    end
+    cursor.position = #instructions + 1
+    self:terminator(node)
+    node.body.terminator:each_input(use)
+    cursor:edges()
+  end
+  if #self.fn.regions > 0 then self:recovery() end
+  if self.module.physical then self:storage() end
+  return true
+end

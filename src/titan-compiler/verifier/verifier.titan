@@ -1,0 +1,149 @@
+--- Verify the immutable graph being handed off, not facts cached by a builder.
+local iteration = import "iteration"
+local diagnostic = import "titan-compiler.diagnostic"
+local source = import "titan-compiler.source"
+local types = import "titan-compiler.types"
+local abi = import "titan-compiler.abi"
+local tir = import "titan-compiler.tir"
+
+record VerifiedModule
+  const ir: tir.TirModule
+end
+
+local function VerifiedModule.new(ir: tir.TirModule): VerifiedModule
+  return { ir = ir }
+end
+
+local function problem(span: source.Span?, label: string, message: string): diagnostic.Issue
+  local reason: diagnostic.Reason
+  if span then reason = diagnostic.Reason.located(diagnostic.Diagnostic(span, label, message))
+  else reason = diagnostic.Reason.external(nil, label, message) end
+  return diagnostic.Issue(diagnostic.Stage.verify(), diagnostic.Severity.error(), reason)
+end
+
+local function dense<|T|>(items: const {T}, span: source.Span?)
+  for i = 1, #items do
+    if items[i] == nil then raise problem(span, "SparseArray", "missing item at position " .. i) end
+  end
+end
+
+local record Module
+  const ir: tir.TirModule
+  const physical: boolean
+  const calls: {string: types.Callable}
+  const globals: {string: types.Type}
+  const records: {string: const {types.Field}}
+end
+
+local function qualify(module: string, name: string): string
+  return module .. "." .. name
+end
+
+local function symbol_key(symbol: types.Callable): string
+  if symbol.owner then return qualify(symbol.module, symbol.owner.name) .. "." .. symbol.name end
+  return qualify(symbol.module, symbol.name)
+end
+
+local function same_callable(a: types.Callable, b: types.Callable): boolean
+  if a == b then return true end
+  if (a.owner == nil) ~= (b.owner == nil) or (a.receiver == nil) ~= (b.receiver == nil) then return false end
+  if a.owner and not a.owner:same(b.owner) then return false end
+  if a.receiver and not a.receiver:same(b.receiver) then return false end
+  return a.erased:same(b.erased) and a.declared:same(b.declared)
+end
+
+local function Module:collect_requirement(item: types.Requirement): string
+  case item
+  when callable(symbol) then self.calls[symbol_key(symbol)] = symbol; return symbol.module
+  when variable(module, name, ty) then self.globals[qualify(module, name)] = ty; return module
+  when record_shape(id, fields) then self.records[qualify(id.module, id.name)] = fields; return id.module
+  when alias(module) then return module
+  end
+end
+
+local function Module:collect()
+  const ir = self.ir
+  if ir.target.abi_revision ~= 3 or (ir.target.pointer_bits ~= 32 and ir.target.pointer_bits ~= 64) or
+     ir.name ~= ir.declared.name or #ir.target.abi_key ~= 32 or ir.declared.abi_key ~= ir.target.abi_key then
+    raise problem(nil, "ModuleIdentity", "TIR module and destination do not match the declared interface")
+  end
+  dense(ir.functions, nil)
+  dense(ir.requirements, nil)
+  dense(ir.declared.exports, nil)
+  for i = 1, #ir.declared.exports do
+    case ir.declared.exports[i]
+    when variable(name, ty) then self.globals[qualify(ir.name, name)] = ty
+    when record_type(owner, fields) then self.records[qualify(owner.module, owner.name)] = fields
+    end
+  end
+  if #ir.requirements > 0 then
+    const imports: {string: boolean} = {}
+    dense(ir.declared.imports, nil)
+    for i = 1, #ir.declared.imports do imports[ir.declared.imports[i].name] = true end
+    for i = 1, #ir.requirements do
+      const owner = self:collect_requirement(ir.requirements[i])
+      if not imports[owner] then raise problem(nil, "UnknownImport", "no import edge for requirement from " .. owner) end
+    end
+  end
+  local have_init = false
+  for i = 1, #ir.functions do
+    const fn = ir.functions[i]
+    if fn.symbol.module ~= ir.name then raise problem(fn.entry.span, "FunctionOwner", "function belongs to another module") end
+    case fn.role
+    when body() then
+      const key = symbol_key(fn.symbol)
+      if self.calls[key] then raise problem(fn.entry.span, "DuplicateFunction", "duplicate definition of " .. key) end
+      self.calls[key] = fn.symbol
+    when initializer() then
+      if have_init then raise problem(fn.entry.span, "DuplicateInitializer", "multiple module initializers") end
+      const sig = fn.symbol.erased
+      if fn.symbol.receiver or #sig.inputs > 0 or #sig.results > 0 or sig.vararg or sig.flex then
+        raise problem(fn.entry.span, "InitializerSignature", "module initializer must have no inputs or results")
+      end
+      have_init = true
+    when protected_body(ordinal) then
+      if ordinal < 1 then raise problem(fn.entry.span, "BodyOrdinal", "outlined body ordinal must be positive") end
+    end
+  end
+  for i = 1, #ir.declared.exports do
+    case ir.declared.exports[i]
+    when func(symbol) then
+      const body? = self.calls[symbol_key(symbol)]
+      if symbol.module ~= ir.name or not body or not same_callable(body, symbol) then
+        raise problem(nil, "ExportSignature", "no matching body for export " .. symbol_key(symbol))
+      end
+    end
+  end
+end
+
+local function verify(ir: tir.TirModule, physical: boolean, cancel: diagnostic.Cancel): diagnostic.Result<|tir.TirModule|>
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  case ir.phase
+  when semantic() then if physical then raise problem(nil, "Phase", "expected physical TIR") end
+  when physical() then if not physical then raise problem(nil, "Phase", "expected semantic TIR") end
+  end
+  const module = Module(ir, physical, {}, {}, {})
+  module:collect()
+  for i = 1, #ir.functions do
+    if cancel:cancelled() then return diagnostic.Result.cancelled() end
+    const graph = graph_for(module, ir.functions[i])
+    if not graph:verify(cancel) then return diagnostic.Result.cancelled() end
+  end
+  if cancel:cancelled() then return diagnostic.Result.cancelled() end
+  return diagnostic.Result.ok(ir)
+catch
+  if error is diagnostic.Issue then return diagnostic.Result.failed({error as diagnostic.Issue}) end
+  raise
+end
+
+function semantic(ir: tir.TirModule, cancel: diagnostic.Cancel): diagnostic.Result<|tir.TirModule|>
+  return verify(ir, false, cancel)
+end
+
+function physical(ir: tir.TirModule, cancel: diagnostic.Cancel): diagnostic.Result<|VerifiedModule|>
+  case verify(ir, true, cancel)
+  when ok(module) then return diagnostic.Result.ok(VerifiedModule(module))
+  when failed(issues) then return diagnostic.Result.failed(issues)
+  when cancelled() then return diagnostic.Result.cancelled()
+  end
+end

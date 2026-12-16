@@ -1,0 +1,182 @@
+--- One value SSA graph, with explicit storage and ordered effects. A block's
+-- identity exists before its incoming edges; its body is published once.
+local strings = import "string"
+local source = import "titan-compiler.source"
+local types = import "titan-compiler.types"
+local target = import "titan-compiler.target"
+local abi = import "titan-compiler.abi"
+local cmodel = import "titan-compiler.cmodel"
+
+union Phase
+  semantic()
+  physical()
+end
+
+record TirModule
+  const name: string
+  const target: target.TargetSpec
+  const phase: Phase
+  const declared: types.InterfaceSnapshot
+  const requirements: const {types.Requirement}
+  const functions: const {Func}
+  const environment: cmodel.Environment?
+  const adapters: const {cmodel.Adapter}
+end
+
+union Role
+  body()
+  initializer()
+  lua_entry()
+  strict_entry()
+  protected_body(ordinal: integer)
+  raw()
+  adapter()
+end
+
+record Func
+  const symbol: types.Callable
+  const role: Role
+  const signature: abi.Signature?
+  const entry: Block
+  const blocks: const {Block}
+  const homes: const {Home}
+  const regions: const {Region}
+end
+
+record Def
+  const ty: types.Type
+  const rep: abi.Rep?
+  const span: source.Span
+end
+
+record Block
+  const span: source.Span
+  local content: Body?
+end
+
+record Body
+  const parameters: const {Def}
+  const instructions: const {Inst}
+  const terminator: Term
+end
+
+function Block.new(span: source.Span): Block
+  return { span = span, content = nil }
+end
+
+function Block:seal(body: Body)
+  if self.content then raise "TIR block already sealed" end
+  self.content = body
+end
+
+function Block:body(): Body?
+  return self.content
+end
+
+record Inst
+  const outputs: const {Def}
+  const op: Op
+  const span: source.Span
+end
+
+record Edge
+  const target: Block
+  const arguments: const {Def}
+end
+
+--- Produced values belong to this edge only. They become ordinary definitions
+-- inside the successor through its corresponding block parameters.
+record ExitEdge
+  const produced: const {Def}
+  const continuation: Edge
+end
+
+union TraceMode
+  capture()
+  rethrow(trace: Def)
+  pin(trace: Def)
+end
+
+union Term
+  jump(Edge)
+  branch(condition: Def, yes: Edge, no: Edge)
+  invoke(op: Op, normal: ExitEdge, error: ExitEdge?, abandon: Edge?, span: source.Span)
+  ret(results: const {Def})
+  raise_error(payload: Def, mode: TraceMode, exit: ExitEdge?, span: source.Span)
+  propagate(error: Def, trace: Def)
+  unwind()
+  unreachable()
+end
+
+record Home
+  const ty: types.Type
+  const kind: HomeKind
+  const span: source.Span
+end
+
+union HomeKind
+  cell()
+  stable_local()
+  recovery_field()
+  root_slot()
+  tail_backing()
+  foreign_auto()
+end
+
+record Region
+  const parent: Region?
+  const handler: Block?
+  const cleanup: Block?
+  const live_homes: const {Home}
+end
+
+union Action
+  continue_to(Edge)
+  return_saved(values: const {Home})
+  break_to(Edge)
+  propagate(error: Home, trace: Home)
+  unwind()
+end
+
+union Barrier
+  backward()
+  forward()
+end
+
+union Op
+  constant(types.Constant)
+  add_wrap(left: Def, right: Def)
+  sub_wrap(left: Def, right: Def)
+  less_signed(left: Def, right: Def)
+  convert(input: Def, plan: types.Conversion)
+  load(home: Home)
+  store(home: Home, input: Def)
+  address(home: Home)
+  direct(callee: types.Callable, receiver: Def?, arguments: const {Def})
+  indirect(callee: Def, signature: types.Signature, arguments: const {Def}, lua_request: integer)
+  foreign(adapter: cmodel.Adapter, pointer: Def?, arguments: const {Def})
+  alloc_record(owner: types.Owner, fields: const {Def})
+  field_read(owner: Def, field: types.Field)
+  field_write(owner: Def, field: types.Field, input: Def)
+  array_get(owner: Def, key: Def)
+  array_set(owner: Def, key: Def, input: Def)
+  map_get(owner: Def, key: Def)
+  map_set(owner: Def, key: Def, input: Def)
+  global_read(module: string, name: string)
+  global_write(module: string, name: string, input: Def)
+  keep_alive(Def)
+  pin_begin(home: Home, input: Def)
+  pin_end(Home)
+  protect(region: Region, entry: Block)
+  save_exit(region: Region, action: Action)
+  resume_exit(Region)
+  close_protected(Region)
+  native_call(callee: types.Callable, signature: abi.Signature, arguments: const {Def})
+  runtime(helper: abi.Helper, arguments: const {Def})
+  root_publish(slot: Home, input: Def)
+  root_clear(slot: Home)
+  stack_save()
+  stack_rebase(offset: Def)
+  gc_poll()
+  barrier(owner: Def, input: Def, kind: Barrier)
+end
