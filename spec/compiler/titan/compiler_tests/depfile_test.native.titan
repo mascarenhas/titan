@@ -1,0 +1,146 @@
+-- Native ABI 3 unit tests for src/titan-compiler/build/c_sources.native.titan
+-- depfile parsing and Make-safe rendering (ports all 19/19 rows of spec/depfile_spec.lua
+-- via explicit .titan source import with zero production file changes).
+local strings = import "string"
+local test = import "test"
+local build = import "titan-compiler.build.titan"
+
+local function eq_list(actual: const {string}, expected: const {string}, label: string)
+  test.assert(#actual == #expected,
+    label .. ": length mismatch (got " .. #actual .. ", expected " .. #expected .. ")")
+  for i = 1, #expected do
+    test.assert(actual[i] == expected[i],
+      label .. "[" .. i .. "]: expected '" .. expected[i] .. "', got '" .. actual[i] .. "'")
+  end
+end
+
+local function expect_depfile_error(action: function (), needle: string, label: string)
+  action()
+  raise label .. ": expected Depfile error containing '" .. needle .. "', but succeeded"
+catch
+  if error is build.Stop then
+    case error as build.Stop
+    when failed(issues) then
+      test.assert(#issues > 0, label .. ": empty issue list")
+      case issues[1].reason
+      when external(_, code, msg) then
+        test.assert(code == "Depfile", label .. ": expected Depfile, got " .. code)
+        test.assert(strings.find(msg, needle) ~= nil,
+          label .. ": expected '" .. needle .. "', got '" .. msg .. "'")
+        return
+      else raise label .. ": unexpected issue reason" end
+    when cancelled() then raise label .. ": unexpected cancellation" end
+  end
+  raise
+end
+
+-- Ports spec/depfile_spec.lua L4, L9, L16, L21, L27, L32 (6 rows)
+function test_depfile_parse_order_escapes_continuations_windows_and_eof(_: test.Context)
+  -- L4: preserves prerequisite order across rules and ignores phony targets
+  eq_list(
+    build.parse_depfile("main.o main.d: main.c one.h\nother.o: one.h two.h\none.h:\ntwo.h:\n", "t.d", nil),
+    {"main.c", "one.h", "two.h"}, "L4")
+
+  -- L9: decodes escaped whitespace, hashes, dollars, colons, and backslashes
+  eq_list(
+    build.parse_depfile(
+      "target\\ name.o: source\\ file.c tab\\\tname.h hash\\#name.h " ..
+      "cash$$name.h colon\\:name.h back\\\\slash.h # ignored\n", "t.d", nil),
+    {"source file.c", "tab\tname.h", "hash#name.h", "cash$name.h", "colon:name.h", "back\\slash.h"}, "L9")
+
+  -- L16: folds LF and CRLF continuations including adjacent words
+  eq_list(
+    build.parse_depfile("a.o: a.c\\\n b.h \\\r\n\tc.h\\\n d.h\r\n", "t.d", nil),
+    {"a.c", "b.h", "c.h", "d.h"}, "L16")
+
+  -- L21: retains drive prefixes and native Windows separators
+  eq_list(
+    build.parse_depfile(
+      "C:/out/main.o: C:/src/main.c D:\\SDK\\include\\file.h C:/Program\\ Files/a.h\r\n", "t.d", nil),
+    {"C:/src/main.c", "D:\\SDK\\include\\file.h", "C:/Program Files/a.h"}, "L21")
+
+  -- L27: retains escaped drive colons and UNC paths
+  eq_list(
+    build.parse_depfile("a.o: C\\:/src/a.c \\\\\\\\server\\share\\a.h\n", "t.d", nil),
+    {"C:/src/a.c", "\\\\server\\share\\a.h"}, "L27")
+
+  -- L32: accepts empty prerequisite rules alongside inputs & final lines without newline;
+  -- rejects a completely empty prerequisite set ("empty C dependency file").
+  eq_list(build.parse_depfile("file.h:\na.o: a.c", "t.d", nil), {"a.c"}, "L32-empty-rule+eof")
+  eq_list(build.parse_depfile("a.o: a.c", "t.d", nil), {"a.c"}, "L32-eof")
+  expect_depfile_error(function ()
+    const _ = build.parse_depfile("file.h:", "t.d", nil)
+  end, "empty C dependency file", "L32-only-empty")
+end
+
+-- Ports spec/depfile_spec.lua L37, L47, L52, L63, L69 (5 rows)
+function test_depfile_phony_inventory_gcc_dedup_and_make_escaping(_: test.Context)
+  -- L37: uses exact TU and preserves an included slash-spelled twin; round-trips via render_depfile
+  const src37 = "/main\\dir/unit.c"
+  const rep37 = "target: forced\\ \\#$$.h \\\r\n /main/dir/unit.c /main/dir/unit.c\r\n" ..
+    "forced\\ \\#$$.h:\r\n/main/dir/unit.c:\r\n"
+  const files37 = build.parse_depfile(rep37, "t.d", src37)
+  eq_list(files37, {src37, "forced #$.h", "/main/dir/unit.c"}, "L37")
+  eq_list(build.parse_depfile(build.render_depfile("target", files37), "t.d", nil), files37, "L37-rt")
+
+  -- L47: accepts a primary compiler rule without phony headers
+  eq_list(
+    build.parse_depfile("target: lit/eral/main.c\n", "t.d", "lit\\eral/main.c"),
+    {"lit\\eral/main.c"}, "L47")
+
+  -- L52: rejects collapsed or incomplete phony inventories
+  const src52 = "lit\\eral/main.c"
+  const rep52 = "target: lit/eral/main.c twin.h twin.h\n"
+  expect_depfile_error(function ()
+    const _ = build.parse_depfile(rep52 .. "twin.h:\ntwin.h:\n", "t.d", src52)
+  end, "ambiguous dependency spelling: twin.h", "L52-collapsed")
+  expect_depfile_error(function ()
+    const _ = build.parse_depfile(rep52 .. "twin.h:\n", "t.d", src52)
+  end, "incomplete phony dependency inventory", "L52-incomplete")
+
+  -- L63: deduplicates GCC phony headers when reported main kept a literal backslash
+  const src63 = "lit\\eral/main.c"
+  const rep63 = "target: " .. src63 .. " same.h same.h\nsame.h:\nsame.h:\n"
+  eq_list(build.parse_depfile(rep63, "t.d", src63), {src63, "same.h"}, "L63")
+
+  -- L69: writes Make escaping for exceptional native source provenance and rejects newlines/CR/NUL
+  const inputs69: const {string} = {"dir\\name \\ space\ttab#$:main.c", "headers/common.h"}
+  eq_list(
+    build.parse_depfile(build.render_depfile("target", inputs69), "t.d", nil),
+    inputs69, "L69")
+  expect_depfile_error(function ()
+    const _ = build.render_depfile("target", {"unrepresentable\npath"})
+  end, "cannot be written to a depfile", "L69-nl")
+  expect_depfile_error(function ()
+    const _ = build.render_depfile("target", {"unrepresentable\rpath"})
+  end, "cannot be written to a depfile", "L69-cr")
+  expect_depfile_error(function ()
+    const _ = build.render_depfile("target", {"unrepresentable\0path"})
+  end, "cannot be written to a depfile", "L69-nul")
+end
+
+-- Ports spec/depfile_spec.lua L85 x8 (8 rows: all malformed depfile rejections)
+local record BadDep
+  const label: string
+  const text: string
+  const needle: string
+end
+
+function test_depfile_rejects_all_eight_malformed_inputs(_: test.Context)
+  const cases: const {BadDep} = {
+    BadDep("missing separator", "a.o a.c", "no target separator"),
+    BadDep("missing target", ": a.c", "no target"),
+    BadDep("variable expansion", "a.o: $(INPUT)", "Make variable"),
+    BadDep("single dollar", "a.o: $input", "Make variable"),
+    BadDep("unescaped colon", "a.o: name:part.h", "unescaped prerequisite colon"),
+    BadDep("terminal escape", "a.o: a.c\\", "ends in an escape"),
+    BadDep("no rules", " # comment only\n", "no rules"),
+    BadDep("embedded NUL", "a.o: a\0.c", "NUL-free"),
+  }
+  for i = 1, #cases do
+    const c = cases[i]
+    expect_depfile_error(function ()
+      const _ = build.parse_depfile(c.text, "bad.d", nil)
+    end, c.needle, c.label)
+  end
+end

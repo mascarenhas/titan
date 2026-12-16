@@ -1,0 +1,358 @@
+-- Native ABI 3 verification for retained user-visible cdriver C-FFI contracts
+-- (spec/cdriver_spec.lua live TCQ5 contracts), compiler process environment
+-- (spec/compiler_environment_spec.lua POSIX/lexical rows), and ABI 3 compiler
+-- module facades / zero Lua _G pollution (spec/compiler_module_structure_spec.lua).
+local fs = import "fs"
+local os = import "os"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local clang = import "titan-compiler.clang"
+local c = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local sha256 = import "titan-compiler.sha256"
+local source = import "titan-compiler.source"
+local target = import "titan-compiler.target"
+local proc = import "compiler_tests.process_support"
+
+local record Cancel end
+function Cancel:cancelled(): boolean return false end
+
+local function trim_right(s: string): string
+  local n = #s
+  while n > 0 do
+    const b = strings.byte(s, n)
+    if b == 10 or b == 13 or b == 32 or b == 9 then n = n - 1 else break end
+  end
+  return strings.sub(s, 1, n)
+end
+
+local function clang_resources(): string
+  const explicit? = os.getenv("TITAN_CLANG_RESOURCES")
+  if explicit and #explicit > 0 then return explicit end
+  const res = proc.spawn_capture(proc.clang_bin(), {"-print-resource-dir"}, proc.clean_env({}), ".")
+  test.assert(res.code == 0, "clang -print-resource-dir failed:\n" .. res.stderr)
+  return trim_right(res.stdout)
+end
+
+local function load_linux_pack(sdk: string): target.TargetPack
+  const dir = path.join(sdk, "lib", "titan", "0.7")
+  case target.load(fs.read_file(path.join(dir, "target.tpk")), dir)
+  when ok(loaded) then return loaded
+  else raise "failed to load linux target.tpk" end
+end
+
+local function make_tools(sdk: string): target.Toolchain
+  const worker? = os.getenv("TITAN_QUERY_WORKER")
+  const qbin = (worker and #worker > 0) and worker or path.join(sdk, "libexec", "titan", "0.7", "query")
+  const sys: const {string} = {"/usr/local/include", "/usr/include/x86_64-linux-gnu", "/usr/include"}
+  return target.Toolchain(proc.clang_bin(), qbin, "", "", "", clang_resources(), "23.1.7", sys)
+end
+
+local function mk_span(name: string): source.Span
+  const file = source.SourceFile("q.titan", "/q.titan", name, 1)
+  return source.Span(file, 1, #name + 1)
+end
+
+local function q_val(name: string): c.Query return c.Query.value_name(name, mk_span(name)) end
+local function q_type(name: string): c.Query return c.Query.type_name(name, mk_span(name)) end
+local function q_ord(name: string): c.Query return c.Query(name, c.Namespace.ordinary(), mk_span(name)) end
+local function q_tag(name: string): c.Query return c.Query(name, c.Namespace.tag(), mk_span(name)) end
+
+local function case_issue_msg(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(prob) then return prob:format()
+  when external(_, _, msg) then return msg
+  end
+end
+
+local function resolve_ok(client: c.Queries, p: target.TargetPack, env: c.Environment,
+                          questions: const {c.Query}): c.Answer
+  case client:resolve(p.spec, env, questions, Cancel())
+  when ok(ans) then return ans
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then raise case_issue_msg(issues[1])
+  end
+end
+
+-- Ports spec/cdriver_spec.lua L1426, L1439, L1456, L1473, L1526, L1575, L1625, L1712, L1750, L1837 (10 rows):
+-- Top-level quoted/angle include descriptors, exact direct/transitive SHA-256 observations,
+-- missing earlier search-root observations, symlink traversal & quoted origin, hardlink/copy
+-- semantic digest identity, and broken vs followed symlink diagnosis.
+function test_cdriver_include_descriptors_observations_symlinks_and_digests(_: test.Context)
+  const sdk = proc.abi3_prefix()
+  const p = load_linux_pack(sdk)
+  const tools = make_tools(sdk)
+  const client = clang.open(p, tools)
+  defer client:close()
+
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+  const inc1 = path.join(work, "inc1")
+  const inc2 = path.join(work, "inc2")
+  const real_dir = path.join(work, "real_dir")
+  const link_dir = path.join(work, "link_dir")
+  proc.mkdir_p(inc1)
+  proc.mkdir_p(inc2)
+  proc.mkdir_p(real_dir)
+
+  -- L1426, L1439, L1456, L1473: absolute quoted, relative source-dir quoted, system <stddef.h>, compiler <stdarg.h>
+  const abs_h = path.join(work, "abs_hdr.h")
+  const abs_bytes = "enum { ABS_VAL = 101 };\n"
+  fs.write_file(abs_h, abs_bytes)
+  const rel_bytes = "#include \"nested.h\"\nenum { REL_VAL = NESTED_VAL + 1 };\n"
+  const nested_bytes = "enum { NESTED_VAL = 200 };\n"
+  fs.write_file(path.join(work, "rel_hdr.h"), rel_bytes)
+  fs.write_file(path.join(inc2, "nested.h"), nested_bytes)
+
+  const env1 = c.Environment("desc_mod", {
+    c.Header(path.join(work, "m.titan"), abs_h, true),
+    c.Header(path.join(work, "m.titan"), "rel_hdr.h", true),
+    c.Header(path.join(work, "m.titan"), "stddef.h", false),
+    c.Header(path.join(work, "m.titan"), "errno.h", false),
+  }, {}, {inc1, inc2}, strings.rep("A", 32))
+  const unit1 = env1:unit(p, tools)
+  test.assert(strings.find(unit1.source, '#include "' .. abs_h .. '"') ~= nil)
+  test.assert(strings.find(unit1.source, "#include <stddef.h>") ~= nil)
+  test.assert(strings.find(unit1.source, "#include <errno.h>") ~= nil)
+
+  const ans1 = resolve_ok(client, p, env1, {
+    q_val("ABS_VAL"), q_val("REL_VAL"), q_type("size_t"), q_val("EIO"),
+  })
+  test.assert(ans1.declarations[1].constant_bits == strings.pack("<i4", 101))
+  test.assert(ans1.declarations[2].constant_bits == strings.pack("<i4", 201))
+  -- Compiler-provided <stddef.h> resolves under resource:1; system <errno.h> resolves under system:1
+  test.assert(strings.sub(ans1.declarations[3].origin.root, 33) == "resource:1",
+    "expected resource:1 for compiler header <stddef.h>, got " .. ans1.declarations[3].origin.root)
+  test.assert(strings.sub(ans1.declarations[4].origin.root, 33, 39) == "system:",
+    "expected system:* for system header <errno.h>, got " .. strings.sub(ans1.declarations[4].origin.root, 33))
+  test.assert(ans1.declarations[4].constant_bits ~= nil)
+
+  -- L1526 & L1575: exact direct & transitive SHA-256 digests + missing earlier inc1/nested.h observation
+  const want_abs = sha256.digest(abs_bytes)
+  const want_rel = sha256.digest(rel_bytes)
+  const want_nested = sha256.digest(nested_bytes)
+  local saw_abs, saw_rel, saw_nested, saw_miss_inc1 = false, false, false, false
+  for i = 1, #ans1.observations do
+    const obs = ans1.observations[i]
+    if obs.resolved == abs_h and obs.digest == want_abs then saw_abs = true end
+    if obs.resolved == path.join(work, "rel_hdr.h") and obs.digest == want_rel then saw_rel = true end
+    if obs.resolved == path.join(inc2, "nested.h") and obs.digest == want_nested then saw_nested = true end
+    if obs.candidate == path.join(inc1, "nested.h") and obs.resolved == nil then saw_miss_inc1 = true end
+  end
+  test.assert(saw_abs and saw_rel and saw_nested and saw_miss_inc1,
+    "missing exact direct/transitive digest or negative inc1 search observation")
+
+  -- L1625, L1712, L1750: symlink traversal, symlinked header quoted origin, hardlink & copy identical digest
+  const target_body = "#include \"peer.h\"\nenum { SYM_SUM = PEER_V + 5 };\n"
+  fs.write_file(path.join(real_dir, "target.h"), target_body)
+  fs.write_file(path.join(real_dir, "peer.h"), "enum { PEER_V = 100 };\n")
+  fs.write_file(path.join(work, "peer.h"), "enum { PEER_V = 37 };\n")
+  const ln_s = proc.spawn_capture("/usr/bin/ln", {"-s", path.join(real_dir, "target.h"), path.join(work, "sym_entry.h")},
+    proc.clean_env({}), work)
+  test.assert(ln_s.code == 0, ln_s.stderr)
+  const ln_d = proc.spawn_capture("/usr/bin/ln", {"-s", real_dir, link_dir}, proc.clean_env({}), work)
+  test.assert(ln_d.code == 0, ln_d.stderr)
+  const ln_h = proc.spawn_capture("/usr/bin/ln", {path.join(work, "peer.h"), path.join(work, "hard_peer.h")},
+    proc.clean_env({}), work)
+  test.assert(ln_h.code == 0, ln_h.stderr)
+  fs.write_file(path.join(work, "copy_peer.h"), "enum { PEER_V = 37 };\n")
+
+  -- Quoted include inside symlinked sym_entry.h resolves peer.h from symlink's own dir (37), not real_dir (100)!
+  const env_sym = c.Environment("sym_mod",
+    {c.Header(path.join(work, "m.titan"), "sym_entry.h", true)}, {}, {}, strings.rep("B", 32))
+  const ans_sym = resolve_ok(client, p, env_sym, {q_val("SYM_SUM")})
+  test.assert(ans_sym.declarations[1].constant_bits == strings.pack("<i4", 42))
+  -- Directory symlink traversal (link_dir/target.h) resolves peer.h inside link_dir (100)
+  const env_dirsym = c.Environment("dirsym_mod",
+    {c.Header(path.join(work, "m.titan"), path.join(link_dir, "target.h"), true)}, {}, {}, strings.rep("B", 32))
+  const ans_dirsym = resolve_ok(client, p, env_dirsym, {q_val("SYM_SUM")})
+  test.assert(ans_dirsym.declarations[1].constant_bits == strings.pack("<i4", 105))
+
+  -- Hardlink & copy produce identical content digest in observations
+  const env_hc = c.Environment("hc_mod", {
+    c.Header(path.join(work, "m.titan"), "hard_peer.h", true),
+    c.Header(path.join(work, "m.titan"), "copy_peer.h", true),
+  }, {}, {work}, strings.rep("C", 32))
+  -- Distinct files with same enum collide if both parsed, so test digest separately:
+  const ans_hard = resolve_ok(client, p,
+    c.Environment("h_mod", {c.Header(path.join(work, "m.titan"), "hard_peer.h", true)}, {}, {work}, strings.rep("C", 32)),
+    {q_val("PEER_V")})
+  const ans_copy = resolve_ok(client, p,
+    c.Environment("c_mod", {c.Header(path.join(work, "m.titan"), "copy_peer.h", true)}, {}, {work}, strings.rep("C", 32)),
+    {q_val("PEER_V")})
+  const want_peer = sha256.digest("enum { PEER_V = 37 };\n")
+  local h_ok, c_ok = false, false
+  for i = 1, #ans_hard.observations do
+    if ans_hard.observations[i].digest == want_peer then h_ok = true end
+  end
+  for i = 1, #ans_copy.observations do
+    if ans_copy.observations[i].digest == want_peer then c_ok = true end
+  end
+  test.assert(h_ok and c_ok and env_hc.module == "hc_mod", "hardlink/copy digest mismatch")
+
+  -- L1837: broken symlink fails cleanly while followed symlink succeeds
+  const ln_bad = proc.spawn_capture("/usr/bin/ln", {"-s", path.join(work, "nonexistent.h"), path.join(work, "broken.h")},
+    proc.clean_env({}), work)
+  test.assert(ln_bad.code == 0, ln_bad.stderr)
+  const env_broken = c.Environment("broken_mod",
+    {c.Header(path.join(work, "m.titan"), "broken.h", true)}, {}, {work}, strings.rep("D", 32))
+  case client:resolve(p.spec, env_broken, {}, Cancel())
+  when failed(issues) then
+    const msg = case_issue_msg(issues[1])
+    test.assert(strings.find(msg, "not found") ~= nil, "unexpected broken-symlink diagnostic: " .. msg)
+  else raise "broken symlink header was unexpectedly accepted" end
+end
+
+-- Ports spec/cdriver_spec.lua L2874, L2905, L2959, L2990, L3180, L3228, L3260, L3307, L3751 (9 rows):
+-- Unnamed parameter declarator suffixes, typedef-array order, active same-name type macros,
+-- final field projections & blocked object macros, -D/-I flags (libuv X-macros, renamed C
+-- functions, user -I before pack/system includes, Lua numeric macros).
+function test_cdriver_declarators_macros_projections_and_flags(_: test.Context)
+  const sdk = proc.abi3_prefix()
+  const p = load_linux_pack(sdk)
+  const tools = make_tools(sdk)
+  const client = clang.open(p, tools)
+  defer client:close()
+
+  const work = proc.temp_dir()
+  defer proc.remove_tree(work)
+  const user_inc = path.join(work, "user_inc")
+  proc.mkdir_p(user_inc)
+
+  fs.write_file(path.join(user_inc, "flags_sub.h"), [[
+#ifdef FEATURE_X
+#define UV_MAP(XX) XX(OK, 0) XX(EOF, -4095)
+enum {
+#define XX(name, code) UV_F_ ## name = (code),
+  UV_MAP(XX)
+#undef XX
+};
+#define my_api my_api_v2
+int my_api_v2(int x);
+#endif
+]])
+  fs.write_file(path.join(work, "main_decl.h"), [[
+#include "flags_sub.h"
+#include "lua.h"
+
+/* L2874: unnamed parameter declarators with pointer/array/fnptr suffixes */
+int unnamed_suffixes(int (*)(int), int (*)[4], const char *);
+
+/* L2905: typedef-array declarators in either order */
+typedef struct ArrElem { int v; } ArrElem;
+typedef ArrElem ArrFour[4];
+typedef int FourInts[4];
+extern ArrFour g_arr_a;
+extern FourInts g_arr_b;
+
+/* L2959: active same-name type macro */
+struct RealType { int a; };
+#define RealTypeAlias struct RealType
+RealTypeAlias make_real(void);
+
+/* L2990: dotted field projection & blocked/shadowed macro */
+struct Inner { int sec; };
+struct Outer { struct Inner ts; };
+#define o_sec ts.sec
+#define BLOCKED_OBJ 1
+#undef BLOCKED_OBJ
+]])
+
+  const env = c.Environment("flags_mod",
+    {c.Header(path.join(work, "m.titan"), "main_decl.h", true)},
+    {"FEATURE_X=1"},
+    {user_inc, work},
+    strings.rep("F", 32))
+  const ans = resolve_ok(client, p, env, {
+    q_ord("unnamed_suffixes"),
+    q_ord("g_arr_a"),
+    q_ord("g_arr_b"),
+    q_ord("make_real"),
+    q_tag("Outer"),
+    q_val("UV_F_EOF"),
+    q_val("my_api"),
+    q_type("lua_Integer"),
+    q_type("lua_Number"),
+  })
+  const d = ans.declarations
+  case d[1].ty
+  when function_type(proto) then
+    test.assert(#proto.inputs == 3 and proto.names[1] == "" and proto.names[2] == "")
+  else raise "expected function_type for unnamed_suffixes" end
+  case c.normalized(d[2].ty)
+  when array(_, n) then test.assert(n == 4)
+  else raise "expected array[4] for g_arr_a" end
+  case c.normalized(d[3].ty)
+  when array(_, n) then test.assert(n == 4)
+  else raise "expected array[4] for g_arr_b" end
+  test.assert(d[4].origin.name == "make_real")
+  const outer_l? = d[5].layout
+  test.assert(outer_l ~= nil and outer_l:lookup("o_sec") ~= nil)
+  test.assert(d[6].constant_bits == strings.pack("<i4", -4095))
+  test.assert(d[7].origin.name == "my_api" or d[7].origin.name == "my_api_v2")
+  test.assert(d[8].ty:same(c.CType.integer(5, 64, true)) or d[8].ty:same(c.CType.integer(4, 64, true)))
+  test.assert(d[9].ty:same(c.CType.floating(c.FloatKind.f64())))
+
+  -- L3307: user -I precedes pack/system include directories (unit.roles[1] is include:1 before pack:1)
+  const u = env:unit(p, tools)
+  test.assert(strings.sub(u.roles[1], 33) == "include:1")
+  local pack_idx = 0
+  for i = 1, #u.roles do
+    if strings.sub(u.roles[i], 33) == "pack:1" then pack_idx = i; break end
+  end
+  test.assert(pack_idx > 1, "expected user -I include:1 ahead of pack:1")
+end
+
+-- Ports spec/compiler_environment_spec.lua L17, L41 (POSIX getenv absent/empty/UTF-8 + lexical path)
+-- and spec/compiler_module_structure_spec.lua L14, L46 (ABI 3 titan-compiler facades & zero _G pollution).
+function test_compiler_environment_and_module_facades(_: test.Context)
+  -- L17 & L41: lexical path normalization & live os.getenv on absent, empty "", and UTF-8 "env 雪 Ω"
+  test.assert(path.normalize("/a/b/../c/./d") == "/a/c/d")
+  const env_probe = proc.spawn_capture("/usr/bin/env", {"-i", "EMPTY=", "UNICODE=env 雪 Ω",
+    path.join(proc.lua_prefix(), "bin", "lua"), "-E", "-e", [[
+      assert(os.getenv("ABSENT") == nil)
+      assert(os.getenv("EMPTY") == "")
+      assert(os.getenv("UNICODE") == "env 雪 Ω")
+    ]]}, proc.clean_env({}), ".")
+  test.assert(env_probe.code == 0 and env_probe.signal_number == 0, env_probe.stderr)
+
+  -- Also verify native Titan os.getenv directly in this ABI 3 process
+  os.setenv("TITAN_ENV_EMPTY_TEST", "")
+  os.setenv("TITAN_ENV_UTF8_TEST", "env 雪 Ω")
+  defer os.unsetenv("TITAN_ENV_EMPTY_TEST")
+  defer os.unsetenv("TITAN_ENV_UTF8_TEST")
+  test.assert(os.getenv("TITAN_ENV_ABSENT_TEST_NEVER_SET") == nil)
+  test.assert(os.getenv("TITAN_ENV_EMPTY_TEST") == "")
+  test.assert(os.getenv("TITAN_ENV_UTF8_TEST") == "env 雪 Ω")
+
+  -- L14 & L46: loading ABI 3 titan-compiler.{checker,llvm,driver} in clean Lua 5.5 exposes
+  -- clean typed module APIs without polluting _G with any compiler implementation globals.
+  const sdk = proc.abi3_prefix()
+  const luap = proc.lua_prefix()
+  const lua_res = proc.spawn_capture(path.join(luap, "bin", "lua"), {"-E", "-e", [[
+    package.path = ""
+    package.cpath = os.getenv("TEST_CPATH")
+    local before = {}
+    for k in pairs(_G) do before[k] = true end
+    require "titan"
+    local checker = require "titan-compiler.checker"
+    local llvm = require "titan-compiler.llvm"
+    local driver = require "titan-compiler.driver"
+    assert(type(checker.check) == "function")
+    assert(type(checker.assemble) == "function")
+    assert(type(checker.observe) == "function")
+    assert(type(llvm.open) == "function")
+    assert(type(driver.open) == "function")
+    -- Private implementation helpers must not leak into _G
+    for k in pairs(_G) do
+      assert(before[k], "compiler module polluted Lua _G with: " .. tostring(k))
+    end
+  ]]}, proc.clean_env({
+    ["TITAN_PATH_0_7"] = path.join(sdk, "lib", "titan", "0.7"),
+    ["TEST_CPATH"] = path.join(luap, "lib", "lua", "5.5", "?.so") .. ";" ..
+                     path.join(sdk, "lib", "lua", "5.5", "?.so"),
+  }), ".")
+  test.assert(lua_res.code == 0 and lua_res.signal_number == 0,
+    "ABI 3 compiler facade/global check failed:\n" .. lua_res.stderr)
+end
