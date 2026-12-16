@@ -1,0 +1,90 @@
+-- Substituting a legal argument can still make an illegal type: K in {K:V}
+-- may become nil, or a callable tail may lose its descriptor family. Visit
+-- each structural component of the declaration at most once. Nominal leaves
+-- have their own formation checks, so recursive owners are never expanded.
+local record Formation
+  const state: State
+  const at: source.Span
+  const scheme: types.Scheme
+  const args: const {types.Type}
+  const seen: {types.Type:boolean}
+  const closing: string?
+end
+
+local function Formation:replacement(ty: types.Type): types.Type?
+  case ty when parameter(binder, ordinal) then
+    if self.scheme.binder:same(binder) then return self.args[ordinal + 1] end
+  end
+  return nil
+end
+
+local function Formation:list(items: const {types.Type}): boolean
+  for i = 1, #items do if not self:visit(items[i]) then return false end end
+  return true
+end
+
+local function Formation:tail(ty: types.Type?, output: boolean): boolean
+  if not ty then return true end
+  const selected? = self:replacement(ty)
+  if selected then return self.state:tail_type(selected, self.at, output, self.closing) ~= nil end
+  return self:visit(ty)
+end
+
+local function Formation:signature(sig: types.Signature): boolean
+  return self:list(sig.inputs) and self:list(sig.results) and self:tail(sig.vararg, false) and self:tail(sig.flex, true)
+end
+
+local function Formation:visit(ty: types.Type): boolean
+  if self.seen[ty] then return true end
+  self.seen[ty] = true
+  case ty
+  when option(base) then return self:visit(base)
+  when array(_, item) then return self:visit(item)
+  when map(key, item) then
+    const selected? = self:replacement(key)
+    if selected and not self.state:map_key(selected, self.at, self.closing) then return false end
+    return self:visit(key) and self:visit(item)
+  when callable(sig) then return self:signature(sig)
+  when nominal(_, args) then return self:list(args)
+  end
+  return true
+end
+
+local function Formation:fields(fields: const {types.Field}): boolean
+  for i = 1, #fields do if not self:visit(fields[i].ty) then return false end end
+  return true
+end
+
+local function Formation:owner(owner: types.Owner): boolean
+  const entry? = self.state:shape(owner)
+  if not entry then return false end
+  case entry
+  when record_type(_, fields, _, ctor) then
+    return self:fields(fields) and (not ctor or self:signature(ctor.declared))
+  when union_type(_, variants) then
+    for i = 1, #variants do if not self:fields(variants[i].parts) then return false end end
+  when interface_type(_, fields, methods) then
+    if not self:fields(fields) then return false end
+    for i = 1, #methods do if not self:signature(methods[i].declared) then return false end end
+  end
+  return true
+end
+
+local function State:reconstruct(scheme: types.Scheme, args: const {types.Type}, at: source.Span,
+                                 fn: types.Callable?, closing: string?): boolean
+  local sensitive = false
+  for i = 1, #args do
+    case args[i]
+    when nil_type() then sensitive = true
+    when option() then sensitive = true
+    when foreign() then sensitive = true
+    end
+    if sensitive then break end
+  end
+  if not sensitive then return true end
+  const check = Formation(self, at, scheme, args, {}, closing)
+  case scheme.binder.kind
+  when nominal() then if not check:owner(scheme.binder.owner) then return false end
+  end
+  return not fn or check:signature(fn.declared)
+end

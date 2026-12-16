@@ -1,6 +1,7 @@
 -- A declaration can grant names. Reading its value into a local deliberately
 -- loses that authority even though the structural signature is unchanged.
-local function Frame:callee(expr: syntax.Expr): (Callee?, types.Signature?, types.Callable?, Expression?, Expression?)
+local function Frame:callee(expr: syntax.Expr, checked: Expression?): (Callee?, types.Signature?, types.Callable?, Expression?, Expression?)
+  if checked then return self:computed_callee(expr, checked) end
   case expr.kind
   when lambda(parameters, vararg, results, body) then
     const closure? = self:closure(expr.span, parameters, vararg, results, body, nil, true)
@@ -27,8 +28,8 @@ local function Frame:callee(expr: syntax.Expr): (Callee?, types.Signature?, type
   const record_symbol? = self:record_namespace(expr)
   if record_symbol then
     case expr.kind
-    when member(_, name) then access = self:constructor_access(record_symbol, name.span, false)
-    else access = self:constructor_access(record_symbol, expr.span, false)
+    when member(_, name) then access = self:constructor_access(record_symbol, name.span, false, expr)
+    else access = self:constructor_access(record_symbol, expr.span, false, expr)
     end
   else
     case expr.kind
@@ -44,22 +45,26 @@ local function Frame:callee(expr: syntax.Expr): (Callee?, types.Signature?, type
     if direct then return Callee.direct(direct), direct.declared, direct, nil, nil end
     computed = Expression(access.ty, expr.span, ExpressionKind.read(access.place))
   end
-  if computed then
-    case computed.ty:required()
-    when callable(sig) then
-      const fn? = self.state:adjust(computed, computed.ty:required(), "call target")
-      if fn then return Callee.indirect(fn, sig), sig, nil, nil, nil end
-      return nil, nil, nil, nil, nil
-    when value() then return nil, nil, nil, nil, computed
-    when foreign(ty) then
-      const proto? = c_prototype(ty)
-      if proto then
-        const adapter = cmodel.Adapter.forward(self.state:bridge_name(), nil, proto, {})
-        return Callee.foreign(adapter, computed), nil, nil, nil, nil
-      end
+  if not computed then return nil, nil, nil, nil, nil end
+  return self:computed_callee(expr, computed)
+end
+
+local function Frame:computed_callee(expr: syntax.Expr, computed: Expression):
+                                     (Callee?, types.Signature?, types.Callable?, Expression?, Expression?)
+  case computed.ty:required()
+  when callable(sig) then
+    const fn? = self.state:adjust(computed, computed.ty:required(), "call target")
+    if fn then return Callee.indirect(fn, sig), sig, nil, nil, nil end
+    return nil, nil, nil, nil, nil
+  when value() then return nil, nil, nil, nil, computed
+  when foreign(ty) then
+    const proto? = c_prototype(ty)
+    if proto then
+      const adapter = cmodel.Adapter.forward(self.state:bridge_name(), nil, proto, {})
+      return Callee.foreign(adapter, computed), nil, nil, nil, nil
     end
-    self.state:problem(expr.span, "NotCallable", "'" .. expr.span:text() .. "' is not a function but " .. computed.ty:display())
   end
+  self.state:problem(expr.span, "NotCallable", "'" .. expr.span:text() .. "' is not a function but " .. computed.ty:display())
   return nil, nil, nil, nil, nil
 end
 
@@ -247,8 +252,11 @@ local function remaining(wanted: integer, index: integer): integer
 end
 
 local function Frame:pass(values: Values, sig: types.Signature, name: string, opener: source.Span,
-                          actuals: {Actual}, slots: {Slot}): Varargs?
-  const suffix = " of call to function '" .. name .. "'"
+                          actuals: {Actual}, slots: {Slot}, direct: types.Callable?, generic: boolean): Varargs?
+  local subject = "function '" .. name .. "'"
+  if direct and direct.receiver then subject = named_subject(direct)
+  elseif generic then subject = "'" .. name .. "'" end
+  const suffix = " of call to " .. subject
   const fixed, n, supplied = #sig.inputs, #values.expressions, #values.types
   local rest: {Slot}?
   if sig.vararg then rest = {} end
@@ -298,14 +306,20 @@ end
 
 local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {syntax.Expr},
                           named: (const {syntax.NamedArgument})?, opener: source.Span?, demand: integer,
-                          expected: types.Type?, list: ListDemand?): Expression?
+                          expected: types.Type?, list: ListDemand?, pending: PendingFunction?,
+                          checked: Expression?): Expression?
   case callee.kind when member(receiver, name) then
     if name.text == "titan_record_field" and self:is_ffi(receiver) then
       return self:record_field(span, args, named ~= nil)
     end
   end
+  if pending and pending.discovery and rooted(callee) then
+    return self:derived(callee, pending, called_shape, function(fn: Expression): Expression?
+      return self:call(span, callee, args, named, opener, demand, expected, list, nil, fn)
+    end)
+  end
   const base, outer_args? = strip_application(callee)
-  local target?, declaration?, direct?, receiver?, dynamic? = self:callee(base)
+  local target?, declaration?, direct?, receiver?, dynamic? = self:callee(base, checked)
   const start = opener or source.Span(span.file, callee.span.limit, callee.span.limit + 1)
   local evaluated: Values?
   if dynamic then
@@ -341,19 +355,44 @@ local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {s
   end
   local sig = declaration
   local application: types.Application?, prepared: {Expression}?
+  local valid = true
   if direct then
     const use? = self.state:selection(direct, receiver)
     if not self:explicit_arguments(use, base, outer_args, direct, start) then return nil end
     if use then
-      if not use:complete() then
+      if not use:complete() then use:results(demand, expected, list) end
+      if not use:complete() or projections(args, named) then
+        const outer? = pending and pending.discovery
+        const work = outer or Discovery({})
         prepared = {}
-        if not self:select_arguments(use, args, named, indices, expected, prepared) then return nil end
+        const prior = #work.pending
+        if not self:select_arguments(use, args, named, indices, prepared, work) then return nil end
+        if outer and (not use:complete() or #work.pending ~= prior) then
+          pending.selection, pending.offered = use, sig.results[1] or sig.flex or nil_type
+          pending.finish = function(app: types.Application): Expression?
+            return self:finish_call(span, start, callee, target, direct, receiver, app, app.applied,
+                                    args, named, indices, prepared, nil, site, demand, list)
+          end
+          return nil
+        end
+        if not outer and not work:finish() then return nil end
+        if not self:deferred_arguments(use, args, named, indices, prepared) then return nil end
       end
-      application = use:finish(self.state, start)
-      if not application then return nil end
-      sig = application.applied
+      const closed, admitted = use:close(self.state, start)
+      application, valid, sig = closed, admitted, closed.applied
     end
   end
+  const call? = self:finish_call(span, start, callee, target, direct, receiver, application, sig,
+                                 args, named, indices, prepared, evaluated, site, demand, list)
+  if not valid then return nil end
+  return call
+end
+
+local function Frame:finish_call(span: source.Span, start: source.Span, callee: syntax.Expr, target: Callee,
+                                 direct: types.Callable?, receiver: Expression?, application: types.Application?,
+                                 sig: types.Signature, args: const {syntax.Expr}, named: (const {syntax.NamedArgument})?,
+                                 indices: {string: integer}?, prepared: {Expression}?, evaluated: Values?,
+                                 site: AllocationSite?, demand: integer, list: ListDemand?): Expression?
   const actuals: {Actual}, slots: {Slot} = {}, {}
   local varargs: Varargs?
   if named then
@@ -363,7 +402,10 @@ local function Frame:call(span: source.Span, callee: syntax.Expr, args: const {s
       evaluated = self:values(args, #sig.inputs, sig.inputs, false, sig.vararg, prepared, nil, nil, site)
     end
     if not evaluated then return nil end
-    varargs = self:pass(evaluated, sig, direct and direct:qualified_name() or callee.span:text(), start, actuals, slots)
+    -- Only an inferred application names the callee without its kind.
+    const _, explicit? = strip_application(callee)
+    varargs = self:pass(evaluated, sig, direct and direct:qualified_name() or callee.span:text(), start,
+                        actuals, slots, direct, application ~= nil and not explicit)
   end
   const results? = self.state:result_plan(sig, demand, list, start)
   if not results then return nil end

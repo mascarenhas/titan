@@ -163,17 +163,66 @@ local function Frame:iteration_binding(written: syntax.Binding, annotation: type
   return IteratorBinding(binding, source_type, plan)
 end
 
+-- A polymorphic iterator is a context for the four-slot setup tuple, not
+-- an independently defaulted function value. Resolve its inputs from the
+-- delivered state and control before considering annotated result bindings.
+local function Selection:iterator_results(annotations: {types.Type}, count: integer)
+  for i = 1, count do
+    const ty? = annotations[i]
+    if ty then self:select(iteration_type(self.fn.declared, i), i == 1 and ty:optional() or ty) end
+  end
+end
+
+local function Frame:iteration_setup(expressions: const {syntax.Expr}, annotations: {types.Type}, count: integer): Values?
+  const first = expressions[1]
+  if call_syntax(first) or is_run(first) then
+    return self:values(expressions, 4, {}, false, nil, nil, false, true)
+  end
+  const pending = PendingFunction(nil)
+  const fn? = self:expression(first, 1, nil, false, nil, nil, nil, pending)
+  if not fn then return nil end
+  const use? = pending.selection
+  const hints: {types.Type} = {}
+  if use then
+    -- A result-only state producer has no independent argument evidence.
+    -- Allow a loop annotation to contextualize it without selecting the
+    -- iterator itself ahead of the delivered setup expressions.
+    for i = 2, 3 do
+      const actual?, pattern? = expressions[i], use.fn.declared.inputs[i - 1]
+      if actual and pattern then case actual.kind when call(_, args) then
+        if #args == 0 then
+          const preview = self.state:selection(use.fn, nil)
+          preview:iterator_results(annotations, count)
+          if not preview:open(pattern) then hints[i] = preview:known(pattern) end
+        end
+      end end
+    end
+  end
+  const tuple? = self:values(expressions, 4, hints, false, nil, {fn}, false, true)
+  if not tuple or not use then return tuple end
+  const inputs = use.fn.declared.inputs
+  for i = 1, 2 do
+    const actual = tuple.types[i + 1] or nil_type
+    use:select(inputs[i], actual)
+  end
+  use:iterator_results(annotations, count)
+  const selected? = use:instantiate(fn)
+  if not selected then return nil end
+  tuple.types[1], tuple.expressions[1] = selected.ty, selected
+  return tuple
+end
+
 local function Frame:iterate(span: source.Span, written: const {syntax.Binding}, expressions: const {syntax.Expr},
                               body: syntax.Block): StatementKind?
-  const tuple? = self:values(expressions, 4, {}, false, nil, nil, false, true)
-  if not tuple or not tuple:finish(self.state, nil, nil) then return nil end
-  const slots: {types.Type} = {}
-  for i = 1, 4 do slots[i] = tuple.types[i] or nil_type end
   const annotations: {types.Type} = {}
   for i = 1, #written do
     const t? = written[i].annotation
     if t then annotations[i] = self.state:resolve(t) end
   end
+  const tuple? = self:iteration_setup(expressions, annotations, #written)
+  if not tuple or not tuple:finish(self.state, nil, nil) then return nil end
+  const slots: {types.Type} = {}
+  for i = 1, 4 do slots[i] = tuple.types[i] or nil_type end
   const first = expressions[1].span
   const iterator = slots[1]:required()
   local sig? = iterator_signature(iterator)

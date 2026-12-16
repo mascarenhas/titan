@@ -78,14 +78,29 @@ local function State:callable_fact(name: syntax.Identifier, fn: types.Callable)
   self:fact(name.span, symbol, types.Type.callable(fn.declared))
 end
 
-local function Frame:static_member(symbol: Symbol, name: syntax.Identifier, write: boolean): Access?
+-- A forwarding alias selects the canonical owner's static namespace. A
+-- direct public import, in contrast, contains no private namespace entries.
+local function Frame:hidden_static(namespace: syntax.Expr, owner: types.Owner, name: string,
+                                   span: source.Span, label: string): boolean
+  if not self.state.visibility then return false end
+  const direct = strip_application(namespace)
+  if not self:applied_alias(direct) then return false end
+  const kind? = self.state:private_label(owner, name)
+  if kind ~= "record function" and kind ~= "union function" then return false end
+  self.state:problem(span, label, kind .. " '" .. owner.module .. "." .. owner.name .. "." .. name ..
+                     "' is local to module '" .. owner.module .. "'")
+  return true
+end
+
+local function Frame:static_member(symbol: Symbol, name: syntax.Identifier, write: boolean,
+                                   namespace: syntax.Expr): Access?
   case symbol.kind
   when declaration(module, item) then
     local owner: types.Owner, fn: types.Callable?
     local generated = false
     case item
     when record_type(declared) then
-      if name.text == "new" then return self:constructor_access(symbol, name.span, write) end
+      if name.text == "new" then return self:constructor_access(symbol, name.span, write, namespace) end
       owner = declared
     when union_type(declared, variants) then
       owner = declared
@@ -97,6 +112,7 @@ local function Frame:static_member(symbol: Symbol, name: syntax.Identifier, writ
     end
     if not fn then fn = self.state:member(owner, name.text) end
     if not fn or fn.receiver then
+      if self:hidden_static(namespace, owner, name.text, name.span, "UnknownStatic") then return nil end
       self.state:problem(name.span, "UnknownStatic", "trying to access invalid " .. owner_kind(owner) ..
                          " function '" .. name.text .. "'")
       return nil
@@ -120,7 +136,7 @@ end
 
 -- The receiver is evaluated exactly once. Reading a method without immediately
 -- calling it produces a positional-only bound closure, not a declaration.
-local function Frame:method(receiver: syntax.Expr, name: syntax.Identifier): (Expression?, types.Callable?)
+local function Frame:method(receiver: syntax.Expr, name: syntax.Identifier, reference: boolean?): (Expression?, types.Callable?)
   const expr? = self:expression(receiver, 1)
   if not expr then return nil, nil end
   const base = expr.ty:required()
@@ -151,6 +167,11 @@ local function Frame:method(receiver: syntax.Expr, name: syntax.Identifier): (Ex
         return nil, nil
       end
     elseif self.state:hidden_owner(owner, receiver.span, "UnknownMethod") then return nil, nil end
+  else
+    const use = reference and "reference" or "call"
+    self.state:problem(receiver.span, "UnknownMethod", "expected record in receiver of method " .. use ..
+                       " but found '" .. ty:display() .. "'")
+    return nil, nil
   end
   self.state:problem(name.span, "UnknownMethod", "method '" .. name.text .. "' not found in type '" .. ty:display() .. "'")
   return nil, nil

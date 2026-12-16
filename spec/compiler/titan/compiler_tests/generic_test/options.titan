@@ -1,0 +1,164 @@
+local function messages(text: string, count: integer): {string}
+  const result = check(text)
+  test.assert(#result.issues == count, "expected " .. count .. " diagnostics for " .. text)
+  const out: {string} = {}
+  for i = 1, count do out[i] = located(result.issues[i]).message end
+  return out
+end
+
+local function has(message: string, fragment: string)
+  test.assert(strings.find(message, fragment, 1, true) ~= nil, message)
+end
+
+function test_later_option_direction(_: test.Context)
+  const module = program([[record Plain item:integer end
+function maybe(present:boolean):Plain?
+  if present then return Plain.new(42) end
+  return nil
+end
+function same<|T|>(left:T, right:T):T return left end
+function use()
+  local opt?=same(maybe(true), Plain.new(42))
+  local base=same(Plain.new(42), maybe(true))
+end]])
+  const body = find_fn(module, "use").body
+  expect_locals(body, {"test.Plain?", "test.Plain"})
+  case invocation(init(body.statements[1])).actuals[2].conversion when wrap(to) then expect(to, "test.Plain?")
+  else raise "missing Option wrap" end
+  case invocation(init(body.statements[2])).actuals[2].conversion when present() then
+  else raise "missing Option force" end
+end
+
+function test_option_structured_inference(_: test.Context)
+  const module = program([[record Box<|T|> item:T end
+function map<|K,V|>(items:{K:V}):integer return 0 end
+function array<|T|>(items:{T}):integer return 0 end
+function box<|T|>(item:Box<|T|>):integer return 0 end
+function callable<|T|>(f:function(T):T):integer return 0 end
+function optional<|T|>(items:{T}?):integer return 0 end
+function variadic<|T|>(...:{T}):integer return 0 end
+function use<|T|>(m:{string:T}?, a:{T}?, b:Box<|T|>?, f:(function(T):T)?, raw:{T}, runs:{{T}})
+  map(m)
+  map { items = m }
+  array(a)
+  box(b)
+  callable(f)
+  optional(raw)
+  variadic(a)
+  array(...runs)
+end]])
+  const stats = find_fn(module, "use").body.statements
+  for i = 1, #stats do
+    case stats[i].kind
+    when evaluate(expr) then
+      const args = invocation(expr).application.function_args
+      if i <= 2 then expect(args[1], "string") end
+      expect(args[#args], "T")
+    else raise "missing call statement" end
+  end
+end
+
+function test_optional_array_context(_: test.Context)
+  const module = program([[function first<|T|>(items:{T}?):T?
+  if items == nil then return nil end
+  local present:{T}=items
+  return present[1]
+end
+function ordinary(items:{integer}?):integer?
+  if items == nil then return nil end
+  local present:{integer}=items
+  return present[1]
+end
+function use(typed:{integer}, optional:{integer}?)
+  local inferred?=first({1})
+  local explicit?=first<|integer|>({2})
+  local from_typed?=first(typed)
+  local from_optional?=first(optional)
+  local empty?=first({})
+  local explicit_empty?=first<|integer|>({})
+  local absent?=first<|integer|>(nil)
+  local default_absent?=first(nil)
+  local ordinary_literal?=ordinary({3})
+  local ordinary_empty?=ordinary({})
+  local ordinary_absent?=ordinary(nil)
+end]])
+  const wanted: {string} = {}
+  for i = 1, 11 do wanted[i] = (i == 5 or i == 8) and "value" or "integer?" end
+  expect_locals(find_fn(module, "use").body, wanted as const {string})
+end
+
+function test_optional_array_elements(_: test.Context)
+  const errors = messages([[function first<|T|>(items:{T}?):integer return 0 end
+function ordinary(items:{integer}?):integer return 0 end
+function bad(strings:{string}, numbers:{float}?)
+  first<|integer|>({"wrong"})
+  ordinary({"wrong"})
+  first<|integer|>(strings)
+  first<|integer|>(numbers)
+end]], 4)
+  for i = 1, 4 do has(errors[i], "integer") end
+  has(errors[3], "argument 1 of call to function 'first'")
+  has(errors[4], "argument 1 of call to function 'first'")
+end
+
+function test_instantiated_option_adjustment(_: test.Context)
+  const module = program([[function optional<|T|>(items:{T}?):{T}? return items end
+function required<|T|>(items:{T}):{T} return items end
+function use(array:{integer})
+  local present=optional<|integer|>(array)
+  local absent?=optional<|integer|>(nil)
+  local wrapped:{integer}?=required<|integer|>(array)
+  present[1]=42
+end]])
+  expect_locals(find_fn(module, "use").body, {"{ integer }", "{ integer }?"})
+end
+
+function test_option_structural_sinks(_: test.Context)
+  const errors = messages([[function bad(array:{value}?, map:{string:value})
+  local forced:{integer}=array
+  local wrapped:{string:integer}?=map
+end]], 2)
+  has(errors[1], "expected { integer } but found { value }?")
+  has(errors[2], "expected { string : integer }? but found { string : value }")
+end
+
+function test_optional_binder_evidence(_: test.Context)
+  const module = program([[function identity<|T|>(item:T):T return item end
+function use(item:{string:integer}?) local selected?=identity(item) end]])
+  expect_locals(find_fn(module, "use").body, {"{ string : integer }?"})
+end
+
+function test_nested_option_invariance(_: test.Context)
+  const errors = messages([[record Box<|T|> item:T end
+function nested<|T|>(item:Box<|{string:T}|>):integer return 0 end
+function pair<|T|>(left:{string:T}, right:{string:T}):integer return 0 end
+function bad_nested(item:Box<|{string:integer}?|>):integer return nested(item) end
+function bad_later(left:{string:integer}?, right:{string:float}?):integer return pair(left, right) end]], 2)
+  has(errors[1], "argument 1 of call to 'nested'")
+  has(errors[2], "expected { string : integer } but found { string : float }?")
+end
+
+function test_independent_container_invariance(_: test.Context)
+  const errors = messages([[record Box<|T|> item:T end
+function ia():{integer} return {1} end
+function fa():{float} return {1.0} end
+function im():{string:integer} return {["x"]=1} end
+function fm():{string:float} return {["x"]=1.0} end
+function ib():Box<|integer|> return Box<|integer|>.new(1) end
+function fb():Box<|float|> return Box<|float|>.new(1.0) end
+function array_pair<|T|>(left:{T}, right:{T}) end
+function map_pair<|T|>(left:{string:T}, right:{string:T}) end
+function box_pair<|T|>(left:Box<|T|>, right:Box<|T|>) end
+function bad()
+  array_pair(ia(), fa()); array_pair(fa(), ia())
+  map_pair(im(), fm()); map_pair(fm(), im())
+  box_pair(ib(), fb()); box_pair(fb(), ib())
+end]], 6)
+  const directions = {{"{ integer }", "{ float }"}, {"{ float }", "{ integer }"},
+      {"{ string : integer }", "{ string : float }"}, {"{ string : float }", "{ string : integer }"},
+      {"test.Box<|integer|>", "test.Box<|float|>"}, {"test.Box<|float|>", "test.Box<|integer|>"}}
+  for i = 1, 6 do
+    has(errors[i], "expected " .. directions[i][1] .. " but found " .. directions[i][2])
+    test.assert(not strings.find(errors[i], "conflicting type evidence", 1, true))
+  end
+end

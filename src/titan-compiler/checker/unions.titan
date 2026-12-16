@@ -245,7 +245,7 @@ local function Frame:case_of(input: syntax.Expr, arms: const {syntax.CaseArm}, o
         self.state:require_entry(owner.module, item)
         return self:dispatch(subject, item, owner, variants, total, args, arms, otherwise)
       end
-    end
+    elseif self.state:hidden_owner(owner, input.span, "CaseType") then return nil end
   end
   self.state:problem(input.span, "CaseType", "case expression must have a union type, but found '" .. ty:display() .. "'")
   return nil

@@ -1,0 +1,172 @@
+-- Only uses which meet another open use need equivalence classes. The
+-- surface binder identifies a declaration; the owning Selection identifies
+-- this occurrence, even when two calls name exactly the same declaration.
+local record Participant
+  const use: Selection
+  const set: Inference
+  const slot: integer
+end
+
+local record Choices
+  const members: {Participant}
+end
+
+local function Selection:group(set: Inference, slot: integer): Choices
+  if not set.links then set.links = {} end
+  const known? = set.links[slot]
+  if known then return known end
+  const group = Choices({Participant(self, set, slot)})
+  set.links[slot] = group
+  return group
+end
+
+local function Choices:join(other: Choices)
+  if self == other then return end
+  for i = 1, #other.members do
+    const member = other.members[i]
+    member.set.links[member.slot] = self
+    self.members[#self.members + 1] = member
+  end
+end
+
+local function Selection:consequences(set: Inference, slot: integer, evidence: types.Type)
+  const bound? = set.scheme.parameters[slot].constraint
+  if bound and not self:complete() then
+    self:from_constraint(self.state, bound, self.state:constraint(evidence) or evidence)
+  end
+end
+
+-- Publish the entire class before checking constraints, then process each
+-- participant once, in lexical order. This avoids revisiting sibling uses.
+local function Selection:choose(set: Inference, slot: integer, evidence: types.Type)
+  if set.args[slot] then return end
+  const group? = set.links and set.links[slot]
+  if not group then
+    set:bind(slot, evidence)
+    self:consequences(set, slot, evidence)
+    return
+  end
+  for i = 1, #group.members do
+    const member = group.members[i]
+    member.set:bind(member.slot, evidence)
+  end
+  for i = 1, #group.members do
+    const member = group.members[i]
+    member.use:consequences(member.set, member.slot, evidence)
+  end
+end
+
+local function Selection:variable(ty: types.Type): Choices?
+  case ty when parameter(binder, index) then
+    const set? = self:cells(binder)
+    if set and not set.args[index + 1] then return self:group(set, index + 1) end
+  end
+  return nil
+end
+
+local function Selection:mentions_any(group: Choices, items: const {types.Type}): boolean
+  for i = 1, #items do if self:mentions(group, items[i]) then return true end end
+  return false
+end
+
+local function Selection:mentions(group: Choices, ty: types.Type?): boolean
+  if not ty then return false end
+  case ty
+  when parameter(binder, index) then
+    const set? = self:cells(binder)
+    return set ~= nil and set.links ~= nil and set.links[index + 1] == group
+  when array(_, item) then return self:mentions(group, item)
+  when map(key, item) then return self:mentions(group, key) or self:mentions(group, item)
+  when option(item) then return self:mentions(group, item)
+  when nominal(_, args) then return self:mentions_any(group, args)
+  when callable(sig) then
+    return self:mentions_any(group, sig.inputs) or self:mentions_any(group, sig.results) or
+           self:mentions(group, sig.vararg) or self:mentions(group, sig.flex)
+  else return false end
+end
+
+local record Equation
+  const consumer: Selection
+  const producer: Selection
+  const at: source.Span
+  const index: integer
+end
+
+local function Equation:recursive(group: Choices): boolean
+  const member = group.members[1]
+  local name = member.set.scheme.parameters[member.slot].name
+  for i = 1, #group.members do
+    const ref = group.members[i]
+    if ref.use == self.consumer then name = ref.set.scheme.parameters[ref.slot].name; break end
+  end
+  self.consumer.state:problem(self.at, "RecursiveInference", "cannot infer a recursive type for type parameter '" ..
+      name .. "' in call to '" .. self.consumer.fn:qualified_name() .. "' from argument " .. self.index)
+  return false
+end
+
+local function Equation:list(a: const {types.Type}, b: const {types.Type}): boolean
+  for i = 1, #a do
+    if not b[i] then break end
+    if not self:connect(a[i], b[i]) then return false end
+  end
+  return true
+end
+
+-- Already closed positions are handled by the ordinary directional call
+-- checker. The equation contributes only previously absent evidence.
+local function Equation:connect(a: types.Type?, b: types.Type?): boolean
+  if not a or not b then return true end
+  const outer, inner = self.consumer, self.producer
+  if not outer:open(a) then inner:select(b, outer:known(a)); return true end
+  if not inner:open(b) then outer:select(a, inner:known(b)); return true end
+  const left?, right? = outer:variable(a), inner:variable(b)
+  if left and right then left:join(right); return true end
+  if left then return not inner:mentions(left, b) or self:recursive(left) end
+  if right then return not outer:mentions(right, a) or self:recursive(right) end
+  case a
+  when option(item) then return self:connect(item, b:required())
+  when array(_, item) then
+    case b:required() when array(_, other) then return self:connect(item, other) end
+  when map(key, item) then
+    case b:required() when map(k, v) then return self:connect(key, k) and self:connect(item, v) end
+  when nominal(owner, args) then
+    case b:required() when nominal(id, args2) then if owner:same(id) then return self:list(args, args2) end end
+  when callable(sig) then
+    case b:required() when callable(other) then
+      return self:list(sig.inputs, other.inputs) and self:connect(sig.vararg, other.vararg) and
+             self:list(sig.results, other.results) and self:connect(sig.flex, other.flex)
+    end
+  end
+  return true
+end
+
+-- Each scheduled producer is finalized once, after discovery. An inner
+-- call contributes its selected result shape before its parent is sealed.
+local record PendingProducer
+  const equation: Equation
+  const pattern: types.Type
+  const offered: types.Type?
+  const finish: function(types.Application):Expression?
+  const destination: {Expression}
+  const position: integer
+end
+
+local record Discovery
+  const pending: {PendingProducer}
+end
+
+local function Discovery:finish(): boolean
+  for i = 1, #self.pending do
+    const item = self.pending[i]
+    const eq = item.equation
+    const offered? = item.offered
+    if offered and not eq.consumer:open(item.pattern) then eq.producer:select(offered, eq.consumer:known(item.pattern)) end
+    const app? = eq.producer:finish(eq.producer.state, eq.at)
+    if not app then return false end
+    const value? = item.finish(app)
+    if not value then return false end
+    item.destination[item.position] = value
+    eq.consumer:select(item.pattern, value.ty)
+  end
+  return true
+end

@@ -693,6 +693,15 @@ local function c_display(ty: cmodel.CType): string
   end
 end
 
+local function wrapped(ty: Type): string
+  case ty
+  when callable() then return "(" .. ty:display() .. ")"
+  when foreign() then return "(" .. ty:display() .. ")"
+  when owned() then return "(" .. ty:display() .. ")"
+  else return ty:display()
+  end
+end
+
 function Type:display(): string
   case self
   when nil_type() then return "nil"
@@ -701,17 +710,19 @@ function Type:display(): string
   when float() then return "float"
   when string() then return "string"
   when value() then return "value"
-  when option(inner) then return inner:display() .. "?"
+  when option(inner) then return wrapped(inner) .. "?"
   when array(qualifier, element) then
     local prefix = ""
     case qualifier
     when immutable() then prefix = "const "
     when view() then prefix = "const? "
     end
-    return prefix .. "{" .. element:display() .. "}"
-  when map(key, element) then return "{" .. key:display() .. ": " .. element:display() .. "}"
+    return prefix .. "{ " .. element:display() .. " }"
+  when map(key, element) then return "{ " .. key:display() .. " : " .. element:display() .. " }"
   when callable(sig) then
-    return "function (" .. display_list(sig.inputs, sig.vararg) .. "): (" .. display_list(sig.results, sig.flex) .. ")"
+    const head = "function (" .. display_list(sig.inputs, sig.vararg) .. "): "
+    if #sig.results == 1 and not sig.flex then return head .. wrapped(sig.results[1]) end
+    return head .. "(" .. display_list(sig.results, sig.flex) .. ")"
   when nominal(owner, args) then
     const name = owner.module .. "." .. owner.name
     if #args == 0 then return name end

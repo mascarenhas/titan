@@ -106,9 +106,9 @@ local function Frame:illegal_marker(expr: syntax.Expr)
                      "an assignment, a generic for iterator tuple, or a positional array/integer-keyed map constructor")
 end
 
-local function State:tail_type(ty: types.Type?, span: source.Span, output: boolean): types.Type?
+local function State:tail_type(ty: types.Type?, span: source.Span, output: boolean, closing: string?): types.Type?
   if not ty then return nil end
-  const role = output and "a flexible return" or "a variadic parameter"
+  const role = (closing or "") .. (output and "a flexible return" or "a variadic parameter")
   case ty
   when nil_type() then self:problem(span, "InvalidTail", role .. " cannot have type nil"); return nil
   when option(item) then

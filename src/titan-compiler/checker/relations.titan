@@ -121,6 +121,14 @@ local function State:assignment(from: types.Type, to: types.Type, span: source.S
   if a ~= from or b ~= to then
     const inner? = self:assignment(a, b, span, publish)
     if not inner then return nil end
+    -- Absence composes with scalar steps, never with gradual consistency
+    -- between distinct containers.
+    case inner when view() then
+      case a
+      when array() then if not self:widening(a, b) then return nil end
+      when map() then return nil
+      end
+    end
     const absent = b ~= to and types.Absence.keep_nil() or types.Absence.require_present()
     return types.Adjustment.optional(absent, b ~= to, inner)
   end
@@ -211,6 +219,9 @@ end
 local function State:condition(expr: Expression): Expression?
   case expr.ty
   when boolean() then return expr
+  when parameter() then
+    self:problem(expr.span, "RigidCondition", "rigid type parameter '" .. expr.ty:display() .. "' cannot be used as a condition")
+    return nil
   when foreign(raw) then
     if c_numeric(raw) and not from_c(raw, boolean_type) then
       return Expression(boolean_type, expr.span, ExpressionKind.convert(expr, types.Conversion.test(boolean_type)))

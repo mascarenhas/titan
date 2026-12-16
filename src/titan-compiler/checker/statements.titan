@@ -33,6 +33,9 @@ local function Frame:values(expressions: const {syntax.Expr}, wanted: integer, e
     local item? = prepared and prepared[i]
     if not item then
       if last and is_run(written) then item = self:spread(written)
+      elseif iterator and i == 4 and slots[2] and not slots[2]:same(nil_type) and not call_syntax(written) then
+        const close = types.Signature({slots[2]}, nil, {}, nil)
+        item = self:expression(written, demand, types.Type.callable(close), false, list)
       else item = self:expression(written, demand, expected[i] or tail, direct_local, list, site, i) end
     end
     if item then

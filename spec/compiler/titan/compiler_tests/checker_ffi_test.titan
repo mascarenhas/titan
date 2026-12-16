@@ -126,6 +126,47 @@ local function initializer(stmt: checker.Statement): checker.Expression
   case stmt.kind when bind(_, values) then return values[1] else raise "expected a local" end
 end
 
+function test_generic_transient_argument(_: test.Context)
+  const source_text = [[foreign import "named.h"
+local function transient_id<|T|>(item:T):T return item end
+local function bad(pointer:foreign *ffi_intptr):value
+  return transient_id<|foreign *ffi_intptr|>(pointer)
+end]]
+  const issue = rejection(inspect(parse("test", source_text), {}), "TypeArgument")
+  test.assert(strings.find(issue.message, "has no sound transient round trip", 1, true) ~= nil, issue.message)
+  -- Inferred arguments: constraints, transient eligibility, the ordinary
+  -- check of a later argument, and formation of the closed signature.
+  const inferred = inspect(parse("test", [[foreign import "named.h"
+interface Show function show():string end
+local function render<|T:Show|>(item:T):string return item:show() end
+local function bad_constraint():string return render("no") end
+local function id<|T|>(item:T):T return item end
+local function bad_pointer(pointer:foreign *ffi_intptr) local copy=id(pointer) end
+local function same<|T|>(left:T, right:T):T return left end
+local function bad_ordered(pointer:foreign *ffi_intptr) local got=same(pointer, 42) end
+local function make<|K|>(key:K):{K:string} return {[key]="x"} end
+local function bad_key() local got=make(nil) end
+local function consume<|T|>(...:T) end
+local function bad_variadic() consume(nil) end
+local function produce<|T|>(item:T):(...:T) return item end
+local function bad_flexible() local got=produce(nil) end]]), {})
+  const wanted = {"does not satisfy constraint 'test.Show'", "has no sound transient round trip",
+                  "has no sound transient round trip", "argument 2 of call to 'same' do not match, expected foreign *",
+                  "cannot close", "cannot close", "cannot close"}
+  test.assert(#inferred.issues == #wanted, "expected seven inferred diagnostics")
+  for i = 1, #wanted do
+    const text = message(inferred.issues[i])
+    test.assert(strings.find(text, wanted[i], 1, true) ~= nil, text)
+  end
+  test.assert(strings.find(message(inferred.issues[4]), "ffi_intptr but found integer", 1, true) ~= nil)
+  -- C function references keep their declared callback through inference.
+  checked(inspect(parse("test", [[foreign import "generic.h"
+local function keep<|T|>(callback:foreign ffi_callback, item:T):T return item end
+function contextual():integer return keep(ffi.ffi_identity, 42) end
+function contextual_named():integer return keep { callback = ffi.ffi_identity, item = 42 } end
+function direct():integer return ffi.ffi_add1(41) as integer end]]), {}))
+end
+
 local function raw_owner(): checker.CheckedModule
   return checked(inspect(parse("dep", [[foreign import "./counter.h"
 local foreign function increment(): int

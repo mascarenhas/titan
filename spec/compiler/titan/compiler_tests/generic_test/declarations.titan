@@ -1,0 +1,263 @@
+local function entry(view: types.InterfaceSnapshot, name: string): types.Export
+  for i = 1, #view.exports do
+    const item = view.exports[i]
+    if item:name() == name then return item end
+  end
+  raise "missing declaration " .. view.name .. "." .. name
+end
+
+local function callable(view: types.InterfaceSnapshot, name: string): types.Callable
+  case entry(view, name) when func(fn) then return fn else raise "not a function: " .. name end
+end
+
+local function param(ty: types.Type, scheme: types.Scheme, ordinal: integer)
+  case ty
+  when parameter(owner, index) then test.assert(index == ordinal and owner:same(scheme.binder))
+  else raise "expected a parameter, got " .. ty:display() end
+end
+
+local function expect(ty: types.Type, name: string)
+  const actual = ty:display()
+  test.assert(actual == name, "expected " .. name .. ", got " .. actual)
+end
+
+local function check_pair(view: types.InterfaceSnapshot)
+  const pair = entry(view, "Pair")
+  const outer = pair:scheme()
+  test.assert(outer.binder.module == "test" and outer.binder.arity == 2 and outer.binder.name == "Pair")
+  case outer.binder.kind when nominal() then else raise "wrong scope for Pair" end
+  case outer.binder.owner.kind when record_type() then else raise "wrong owner kind" end
+  test.assert(outer.parameters[1].name == "T" and outer.parameters[2].name == "U")
+  case pair
+  when record_type(owner, fields, generated, ctor) then
+    test.assert(generated and owner:same(outer.binder.owner) and ctor.name == "new" and not ctor.receiver)
+    for i = 1, 2 do
+      param(fields[i].ty, outer, i - 1)
+      param(ctor.declared.inputs[i], outer, i - 1)
+      test.assert(ctor.erased.inputs[i]:same(types.Type.value()))
+    end
+    case ctor.declared.results[1] when nominal(result, args) then
+      test.assert(result:same(owner) and #args == 2)
+      param(args[1], outer, 0)
+      param(args[2], outer, 1)
+    else raise "lost applied constructor result" end
+    expect(ctor.erased.results[1], "test.Pair")
+  else raise "not a record" end
+  const identity = callable(view, "id")
+  case identity.scheme.binder.kind when func() then else raise "wrong function scope" end
+  param(identity.declared.inputs[1], identity.scheme, 0)
+  test.assert(identity.declared.inputs[1]:same(identity.declared.results[1]))
+  test.assert(identity.erased.inputs[1]:same(types.Type.value()) and identity.erased.results[1]:same(types.Type.value()))
+  const method = callable(view, "Pair.replace")
+  case method.scheme.binder.kind when method() then else raise "wrong method scope" end
+  test.assert(#method.scheme.parameters == 1 and method.scheme.parameters[1].name == "V")
+  case method.receiver when nominal(owner, args) then
+    test.assert(owner:same(outer.binder.owner))
+    param(args[1], outer, 0)
+    param(args[2], outer, 1)
+  else raise "missing receiver" end
+  const static = callable(view, "Pair.from")
+  case static.scheme.binder.kind when static() then else raise "wrong static scope" end
+  test.assert(#static.scheme.parameters == 1 and not static.receiver)
+  param(static.declared.inputs[2], outer, 1)
+  const methods = {method, static}
+  for i = 1, 2 do
+    const fn = methods[i]
+    param(fn.declared.inputs[1], fn.scheme, 0)
+    case fn.declared.results[1] when nominal(owner, args) then
+      test.assert(owner:same(outer.binder.owner))
+      param(args[1], fn.scheme, 0)
+      param(args[2], outer, 1)
+    else raise "missing result" end
+    expect(fn.erased.results[1], "test.Pair")
+  end
+end
+
+function test_owner_schemes(_: test.Context)
+  const module = program([[record Pair<|T, U|> first: T second: U end
+function id<|T|>(item: T): T return item end
+function Pair:replace<|V|>(item: V): Pair<|V, U|>
+  return Pair<|V, U|>.new(item, self.second)
+end
+function Pair.from<|V|>(item: V, second: U): Pair<|V, U|>
+  return Pair<|V, U|>.new(item, second)
+end
+function exercise(pair: Pair<|integer, string|>): Pair<|boolean, string|>
+  local copy: Pair<|integer, string|> = Pair<|integer, string|>.new(pair.first, pair.second)
+  local number: integer = id<|integer|>(copy.first)
+  local flags: Pair<|boolean, string|> = Pair<|integer, string|>.from<|boolean|>(true, pair.second)
+  return pair:replace<|boolean|>(flags.first)
+end]])
+  check_pair(module:declared_interface())
+  check_pair(decoded(module))
+  const id = find_fn(module, "id")
+  param(id.parameters[1].ty, id.symbol.scheme, 0)
+  const exercise = find_fn(module, "exercise")
+  const results = {"test.Pair<|integer, string|>", "integer", "test.Pair<|boolean, string|>", "test.Pair<|boolean, string|>"}
+  for i = 1, 4 do
+    local value: checker.Expression
+    if i == 4 then value = returned(exercise)
+    else
+      const _, initial = binding(exercise.body.statements[i])
+      value = initial
+    end
+    const app = application(value)
+    expect(value.ty, results[i])
+    test.assert(app.erased == app.declaration.erased)
+    expect(app.erased.results[1], i == 2 and "value" or "test.Pair")
+  end
+end
+
+local const box = "record Box<|T|> item:T end\n"
+
+function test_namespace_arguments(_: test.Context)
+  rejects(box .. "function bad():Box<|integer|> return Box.new<|integer|>(1) end", "attach them to the nominal namespace")
+  rejects(box .. "function bad():Box<|integer|> return Box<|integer|>.new('wrong') end", "expected integer but found string")
+  rejects(box .. "type IntBox = Box<|integer|> function bad():IntBox return IntBox<|string|>.new(1) end",
+          "concrete type alias namespace 'IntBox' cannot receive type arguments")
+  rejects(box .. [[function Box.make<|U|>(item: U): Box<|T|> return Box.new(item as T) end
+function bad(): Box<|integer|> return Box<|integer|>.make("mixed") end]],
+          "must provide both the owner and callable type argument lists")
+  rejects(box .. "function bad(): function(integer): (Box<|integer|>) return Box<|integer|>.new end",
+          "can only be used in a direct call")
+end
+
+function test_member_substitution(_: test.Context)
+  const module = program(box .. [[union Maybe<|T|> present(T) absent() end
+function get(box: Box<|integer|>): integer return box.item end
+function make(): Maybe<|integer|> return Maybe<|integer|>.present(1) end
+function read(candidate: Maybe<|string|>): string
+  case candidate when present(text) then return text when absent() then return "" end
+end]])
+  expect(returned(find_fn(module, "get")).ty, "integer")
+  expect(application(returned(find_fn(module, "make"))).erased.results[1], "test.Maybe")
+  const scheme = entry(module:declared_interface(), "Maybe"):scheme()
+  case find_fn(module, "read").body.statements[1].kind
+  when case_of(_, arms) then
+    const projected = arms[1].bindings[1]
+    param(projected.part.ty, scheme, 0)
+    expect(types.erase(projected.part.ty, scheme, nil), "value")
+    expect(projected.binding.ty, "string")
+    case arms[1].body.statements[1].kind when return_values(items) then expect(items[1].ty, "string")
+    else raise "missing payload return" end
+  else raise "lost union projection" end
+  rejects(box .. [[function mismatch(x:Box<|integer|>): Box<|string|>
+  local wrong: Box<|string|> = x return wrong end]], "expected test.Box<|string|> but found test.Box<|integer|>")
+  const shallow = program(box .. "function shallow(x:Box<|{integer}|>):Box<|value|> return x end")
+  expect(returned(find_fn(shallow, "shallow")).ty, "test.Box<|value|>")
+  rejects(box .. "function deep(x:Box<|{integer}|>):Box<|{value}|> return x end",
+          "expected test.Box<|{ value }|> but found test.Box<|{ integer }|>")
+  rejects(box .. "function bad(x:Box<|integer|>):Box<|string|> return x as Box<|string|> end",
+          "cannot cast 'test.Box<|integer|>' to 'test.Box<|string|>'")
+end
+
+function test_applied_constraint(_: test.Context)
+  const show = [[interface Show<|A|> function render(item:A): string end
+function display<|S: Show<|integer|>|>(subject:S): string return subject:render(1) end
+]]
+  const module = program(show .. [[record IntegerShow prefix: string end
+function IntegerShow:render(item: integer): string return self.prefix end
+function use(show:IntegerShow):string return display<|IntegerShow|>(show) end]])
+  const display = find_fn(module, "display")
+  expect(display.symbol.scheme.parameters[1].constraint, "test.Show<|integer|>")
+  param(display.symbol.declared.inputs[1], display.symbol.scheme, 0)
+  expect(display.symbol.erased.inputs[1], "test.Show")
+  const result = returned(display)
+  expect(result.ty, "string")
+  case result.kind when call(plan) then expect(plan.receiver.ty, "test.Show<|integer|>")
+  else raise "lost constrained method call" end
+  rejects(show .. "function bad(): string return display<|string|>('no') end",
+          "does not satisfy constraint 'test.Show<|integer|>'")
+end
+
+function test_generic_interface_method(_: test.Context)
+  const module = program([[interface Mapper<|A|>
+  function map<|B|>(item:A, f:function(A):B): B
+end
+record IntegerMapper end
+function IntegerMapper:map<|B|>(item:integer, f:function(integer):B):B return f(item) end
+function apply<|M: Mapper<|integer|>|>(mapper:M):string
+  return mapper:map<|string|>(1, function(x:integer):string return "ok" end)
+end
+function use(mapper:IntegerMapper):string return apply<|IntegerMapper|>(mapper) end]])
+  const use = application(returned(find_fn(module, "apply")))
+  expect(use.applied.inputs[1], "integer")
+  expect(use.applied.results[1], "string")
+  test.assert(#module.witnesses == 1 and module.witnesses[1].methods[1].direct)
+end
+
+function test_rigid_operations(_: test.Context)
+  const module = program([[function transport<|T|>(item:T, dynamic:value, items:{T}, values:{string:T}):
+    ({T}, T?, value, T, T, T, boolean, integer)
+  local made:{T}={ item }
+  local maybe:T?=item
+  local boxed:value=item
+  local restored:T=dynamic
+  local from_array:T=items[1]
+  local from_map:T=values["item"]
+  local same=item==restored
+  local projected=item as integer
+  return made,maybe,boxed,restored,from_array,from_map,same,projected
+end
+function lookup<|K,V|>(values:{K:V},key:K):V return values[key] end
+function relay<|T|>(head:T,...:T):(T,...:T) return head,... end
+function relay_integers():(integer,...:integer) return relay<|integer|>(1,2,3) end]])
+  const fn = find_fn(module, "transport")
+  const expected = {"{ T }", "T?", "value", "T", "T", "T", "boolean", "integer"}
+  for i = 1, #expected do expect(binding(fn.body.statements[i]).ty, expected[i]) end
+  const relay = find_fn(module, "relay").symbol
+  param(relay.declared.vararg, relay.scheme, 0)
+  expect(relay.erased.flex, "value")
+  rejects("function bad<|T|>(left:T,right:T):T local sum=left+right return left end",
+          "operator '+' is not available for rigid type parameter 'T'")
+  rejects("function bad<|T|>(item:T) if item then return end end", "rigid type parameter 'T' cannot be used as a condition")
+  rejects("function bad<|T|>(item:T) item:missing() end", "expected record in receiver of method call but found 'T'")
+end
+
+function test_finalizer_callback_identity(_: test.Context)
+  const prefix = [[function finalizable<|T|>(v:T,f:function(T):()):() end
+record Owner marker:integer end
+]]
+  const module = program(prefix .. [[local function finish_owner(owner:Owner):() end
+local function finish_map(map:{string:integer}):() end
+function install(owner:Owner,map:{string:integer})
+  finalizable<|Owner|> { v=owner, f=finish_owner }
+  finalizable<|{string:integer}|>(map,finish_map)
+end]])
+  const body = find_fn(module, "install").body
+  for i = 1, 2 do
+    case body.statements[i].kind
+    when evaluate(expr) then
+      const signature = application(expr).applied
+      case signature.inputs[2] when callable(callback) then test.assert(callback.inputs[1]:same(signature.inputs[1]))
+      else raise "missing finalizer signature" end
+    else raise "missing finalizer call" end
+  end
+  rejects(prefix .. [[record Other marker:integer end
+local function finish_other(other:Other):() end
+function install(owner:Owner) finalizable<|Owner|>(owner,finish_other) end]],
+          "expected function (test.Owner): () but found function (test.Other): ()")
+end
+
+function test_binder_diagnostics(_: test.Context)
+  const result = check([[function duplicate<|T,T|>(item:T):T return item end
+record Box<|T|> item:T end
+function Box:shadow<|T|>(item:T):T return item end
+interface Loop<|T:Loop<|T|>|> function get():T end
+interface Show function render():string end
+interface Outer<|X:Holder<|value|>|> function get():X end
+interface Holder<|T:Show|> function get():T end
+function id<|T|>(item:T):T return item end
+function too_many():integer return id<|integer,string|>(1) end
+function plain(item:integer):integer return item end
+function non_generic():integer return plain<|string|>(1) end]])
+  const expected = {"duplicate type parameter 'T'", "cannot shadow an active owner type parameter",
+      "cyclic type parameter constraints involving 'T'", "does not satisfy constraint 'test.Show'",
+      "expected 1 type arguments but found 2", "is not generic and cannot receive type arguments"}
+  const text = strings.writer()
+  defer text:close()
+  for i = 1, #result.issues do text:write(located(result.issues[i]):format() .. "\n") end
+  const report = text:drain()
+  test.assert(not result.checked and #result.issues >= #expected, report)
+  for i = 1, #expected do test.assert(strings.find(report, expected[i], 1, true) ~= nil, report) end
+end

@@ -2476,7 +2476,7 @@ end]])
     local x = { ["k"] = 4 }
     return x
   end]])
-  test.assert(returned(inferred.functions[1].body).ty:display() == "{string: integer}")
+  test.assert(returned(inferred.functions[1].body).ty:same(types.Type.map(types.Type.string(), types.Type.integer())))
   reject("function f() local m: {nil: string} = {} end", "InvalidMapKey")
   reject("function f() local m: {integer?: string} = {} end", "InvalidMapKey")
   reject("function f() local m: {string: integer} = {name=1} end", "NamedMapField")

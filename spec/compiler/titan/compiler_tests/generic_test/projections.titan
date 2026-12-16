@@ -1,0 +1,156 @@
+local function closed_returns(module: checker.CheckedModule, names: const {string})
+  for i = 1, #names do closed_application(returned(find_fn(module, names[i]))) end
+end
+
+function test_generic_function_results(_: test.Context)
+  const module = program([[function agree<|T|>(left:T, right:T):T return left end
+function id<|T|>(item:T):T return item end
+function make_identity<|T|>():function(T):T return function(item:T):T return item end end
+function through_generic_function():integer return agree(id(id)(41), 41) end
+function through_ordinary_function():integer return agree(make_identity()(42), 42) end]])
+  closed_returns(module, {"through_generic_function", "through_ordinary_function"})
+end
+
+function test_inferred_receivers(_: test.Context)
+  const module = program([[function agree<|T|>(left:T, right:T):T return left end
+interface View<|T|>
+  function get():T
+  function pick<|U|>(fallback:U):T
+  function replace(item:T):T
+end
+record Box<|T|> item:T end
+function Box:get():T return self.item end
+function Box:pick<|U|>(fallback:U):T return self.item end
+function Box:replace(item:T):T return item end
+function make_box<|T|>():Box<|T|> return Box<|T|>.new((nil as value) as T) end
+function make_view<|T|>():View<|T|> return make_box<|T|>() as View<|T|> end
+function record_method():integer return agree(make_box():get(), 42) end
+function generic_record_method():integer return agree(make_box():pick("unused"), 42) end
+function interface_method():integer return agree(make_view():get(), 42) end
+function generic_interface_method():integer return agree(make_view():pick("unused"), 42) end
+function named_interface_method():integer return agree(make_view():replace { item = 42 }, 42) end]])
+  closed_returns(module, {"record_method", "generic_record_method", "interface_method", "generic_interface_method",
+                          "named_interface_method"})
+end
+
+function test_child_projections(_: test.Context)
+  const module = program([[function make<|T|>():T return (42 as value) as T end
+function duo<|T|>():(integer, {T}) return 1, {make()} end
+function spread<|T|>():(integer, ...:{T}) return 1, {make()}, {make()} end
+function consume_fixed<|T|>(first:T, second:{T}):integer return #second end
+function consume_open<|T|>(first:T, ...:{T}):integer
+  local left:{T}=...[1]
+  local right:{T}=...[2]
+  return #left + #right
+end
+function fixed_projection():integer return consume_fixed(duo()) end
+function open_projection():integer return consume_open(spread()) end]])
+  const fixed = invocation(returned(find_fn(module, "fixed_projection")))
+  expect(fixed.application.function_args[1], "integer")
+  expect(invocation(fixed.actuals[1].expr).application.function_args[1], "integer")
+  case fixed.slots[2] when take(actual, projection) then test.assert(actual == 1 and projection == 2)
+  else raise "missing second projection" end
+  const open = invocation(returned(find_fn(module, "open_projection")))
+  expect(open.application.function_args[1], "integer")
+  expect(invocation(open.actuals[1].expr).application.function_args[1], "integer")
+  test.assert(open.varargs ~= nil)
+end
+
+function test_ambient_projections(_: test.Context)
+  const module = program([[record Box<|T|> item:T end
+function Box:id():T return self.item end
+record Plain item:integer end
+function make<|T|>():Box<|T|> return Box<|T|>.new((nil as value) as T) end
+function make_array<|T|>():{T} return {((nil as value) as T)} end
+function make_map<|K, V|>():{K:V} return {} end
+function make_item<|T|>():T return (nil as value) as T end
+function agree<|T|>(left:T, right:T):T return left end
+function consume<|T|>(left:T?, right:T):value return nil end
+function take<|T|>(left:function():T, right:T):T return left() end
+function take_reversed<|T|>(left:T, right:function():T):T return right() end
+function field_left():integer return agree(make().item, 42) end
+function field_right():integer return agree(42, make().item) end
+function index_left():value return consume(make_array()[1], 42) end
+function index_right():value return consume(42, make_array()[1]) end
+function map_index_left():value return consume(make_map()["item"], 42) end
+function map_index_right():value return consume(42, make_map()["item"]) end
+function record_left() local got=agree({item=make_item()}, Plain.new(42)) end
+function record_right() local got=agree(Plain.new(42), {item=make_item()}) end
+function bound_left():integer return take(make():id, 42) end
+function bound_right():integer return take_reversed(42, make():id) end
+function parenthesized():integer return agree((make_item()), 42) end]])
+  closed_returns(module, {"field_left", "field_right", "index_left", "index_right", "map_index_left",
+                          "map_index_right", "bound_left", "bound_right", "parenthesized"})
+  const records = {"record_left", "record_right"}
+  for i = 1, #records do
+    const got = init(find_fn(module, records[i]).body.statements[1])
+    closed_application(got)
+    expect(got.ty, "test.Plain")
+  end
+end
+
+function test_computed_callees(_: test.Context)
+  const module = program([[record FnBox<|T|> callback:function():T end
+record Box<|T|> item:T end
+function Box:get():T return self.item end
+record Holder<|T|> box:Box<|T|> end
+record Plain item:integer end
+function make<|T|>():FnBox<|T|> return FnBox<|T|>.new(function():T return (42 as value) as T end) end
+function make_callbacks<|T|>():{function():T} return {function():T return (42 as value) as T end} end
+function make_boxes<|T|>():{Box<|T|>} return {Box<|T|>.new((42 as value) as T)} end
+function make_holder<|T|>():Holder<|T|> return Holder<|T|>.new(Box<|T|>.new((42 as value) as T)) end
+function maybe():Plain? return Plain.new(42) end
+function agree<|T|>(left:T, right:T):T return left end
+function direct_field():integer return agree(make().callback(), 42) end
+function direct_bracket():integer return agree(make_callbacks()[1](), 42) end
+function direct_method_receiver():integer return agree(make_holder().box:get(), 42) end
+function direct_bracket_method():integer return agree(make_boxes()[1]:get(), 42) end
+function option_record() local got=agree({item=42}, maybe()) end]])
+  closed_returns(module, {"direct_field", "direct_bracket", "direct_method_receiver", "direct_bracket_method"})
+  const derived = {"direct_field", "direct_bracket"}
+  for i = 1, #derived do
+    const inner = invocation(invocation(returned(find_fn(module, derived[i]))).actuals[1].expr)
+    expect(inner.results.fixed[1], "integer")
+    case inner.callee when indirect(_, sig) then expect(types.Type.callable(sig), "function (): integer")
+    else raise "missing computed callee in " .. derived[i] end
+  end
+  const option = invocation(init(find_fn(module, "option_record").body.statements[1]))
+  expect(option.actuals[1].expr.ty, "test.Plain")
+end
+
+function test_computed_arguments_once(_: test.Context)
+  const calls = {"agree(make()[\"bad\"], 42)", "agree { a = make()[\"bad\"], b = 42 }"}
+  for i = 1, #calls do
+    const result = check([[function make<|T|>():{T} return {} end
+function agree<|T|>(a:T?, b:T):T return b end
+function use():integer return ]] .. calls[i] .. " end")
+    test.assert(#result.issues == 1, calls[i])
+    test.assert(strings.find(located(result.issues[1]).message, "types in array indexing do not match", 1, true) ~= nil)
+  end
+end
+
+function test_computed_argument_context(_: test.Context)
+  const module = program([[record Holder callback:function(integer):integer end
+function holders():{Holder} return {} end
+function callbacks():{function(integer):integer} return {} end
+function apply<|T|>(callback:function(T):T, item:T):T return callback(item) end
+function use():integer
+  local a=apply(holders()[1].callback, 1)
+  local b=apply(callbacks()[1], a)
+  local c=apply { callback = holders()[1].callback, item = b }
+  local d=apply { callback = callbacks()[1], item = c }
+  return d
+end]])
+  const body = find_fn(module, "use").body
+  expect_locals(body, {"integer", "integer", "integer", "integer"})
+  for i = 1, 4 do closed_application(init(body.statements[i])) end
+end
+
+function test_inferred_constraints(_: test.Context)
+  const module = program([[interface Show function show():string end
+record Renderable end
+function Renderable:show():string return "ok" end
+function render<|T:Show|>(item:T):string return item:show() end
+function use(item:Renderable):string return render(item) end]])
+  expect(invocation(returned(find_fn(module, "use"))).application.function_args[1], "test.Renderable")
+end

@@ -1,7 +1,37 @@
+-- Inside a generic argument, a component reads its pattern once that has
+-- closed. Until then the component supplies the pattern's first evidence.
+local function closed(expected: types.Type?, use: Selection?): types.Type?
+  if use and expected then return use:closed(expected) end
+  return expected
+end
+
+local function settle(expected: types.Type?, use: Selection?, evidence: types.Type): types.Type
+  if not use or not expected then return evidence end
+  use:select(expected, evidence)
+  return use:closed(expected) or evidence
+end
+
+-- An empty collection offers no evidence. Its open parameters settle
+-- inside-out, so a literal never carries an inference parameter.
+local function empty(expected: types.Type?, use: Selection?): types.Type
+  if not use or not expected then return integer_type end
+  use:default(expected)
+  return use:known(expected)
+end
+
+-- A nested constructor consumes the same selection against its open pattern.
+local function Frame:component(item: syntax.Expr, want: types.Type?, expected: types.Type?, use: Selection?,
+                               direct_local: boolean?, site: AllocationSite?, slot: integer?): Expression?
+  if use and expected and not want then
+    case item.kind when constructor(fields) then return self:constructor(item.span, fields, expected, use) end
+  end
+  return self:expression(item, 1, want, direct_local, nil, site, slot)
+end
+
 -- Constructor fields are scalar consumers. Keep every evaluation in source
 -- order even when a later write to the same record field supersedes it.
 local function Frame:record_literal(span: source.Span, written: const {syntax.Initializer}, ty: types.Type,
-                                    owner: types.Owner, fields: const {types.Field}): Expression?
+                                    owner: types.Owner, fields: const {types.Field}, use: Selection?): Expression?
   const indices: {string: integer}, final: {string: integer} = {}, {}
   for i = 1, #fields do indices[fields[i].name] = i end
   for i = 1, #written do
@@ -24,9 +54,10 @@ local function Frame:record_literal(span: source.Span, written: const {syntax.In
       else
         const field = fields[index]
         self.state:field_fact(name.span, owner, field)
-        const expr? = self:expression(item, 1, field.ty, final[name.text] ~= i, nil, final[name.text] == i and site, index)
+        const want? = closed(field.ty, use)
+        const expr? = self:component(item, want, field.ty, use, final[name.text] ~= i, final[name.text] == i and site, index)
         if expr then
-          const actual? = self.state:actual(expr, field.ty, name.span, "field " .. name.text)
+          const actual? = self.state:actual(expr, want or settle(field.ty, use, expr.ty), name.span, "field " .. name.text)
           if actual then actuals[i], slots[index] = actual, Slot.take(i, 1) else valid = false end
         else valid = false end
       end
@@ -41,24 +72,27 @@ local function Frame:record_literal(span: source.Span, written: const {syntax.In
   for i = 1, #fields do
     if not slots[i] then
       const field = fields[i]
-      const plan? = conversion(nil_type, field.ty)
+      const want = closed(field.ty, use) or settle(field.ty, use, nil_type)
+      const plan? = conversion(nil_type, want)
       if plan then slots[i] = Slot.omitted(plan)
       else
         self.state:problem(span, "MissingField", "field '" .. field.name .. "' of record '" .. ty:display() ..
-                           "' cannot be omitted because its type " .. field.ty:display() .. " does not accept nil")
+                           "' cannot be omitted because its type " .. want:display() .. " does not accept nil")
         valid = false
       end
     end
   end
   if not valid then return nil end
   const kind = ExpressionKind.record_literal(owner, actuals as const {Actual}, slots as const {Slot})
-  return Expression(ty, span, kind)
+  if not use then return Expression(ty, span, kind) end
+  use:default(ty)
+  return Expression(use:known(ty), span, kind)
 end
 
-local function State:map_key(ty: types.Type, span: source.Span): boolean
+local function State:map_key(ty: types.Type, span: source.Span, closing: string?): boolean
   case ty
-  when nil_type() then self:problem(span, "InvalidMapKey", "type of map key cannot be nil")
-  when option() then self:problem(span, "InvalidMapKey", "type of map key cannot be option type")
+  when nil_type() then self:problem(span, "InvalidMapKey", (closing or "") .. "type of map key cannot be nil")
+  when option() then self:problem(span, "InvalidMapKey", (closing or "") .. "type of map key cannot be option type")
   else return true
   end
   return false
@@ -67,13 +101,14 @@ end
 -- A terminal producer in a positional collection is an open demand. Use the
 -- same finite prefix and dynamic run as argument lists and returns.
 local function Frame:positional_item(item: syntax.Expr, expected: types.Type?, index: integer, count: integer,
-                                    role: string): (Expression?, types.Type?)
+                                    role: string, use: Selection?): (Expression?, types.Type?)
+  const want? = closed(expected, use)
   if index == count and (call_syntax(item) or is_run(item)) then
-    const values? = self:values({item}, 0, {}, false, expected, nil, expected == nil)
+    const values? = self:values({item}, 0, {}, false, want, nil, want == nil)
     if not values then return nil, nil end
     const dynamic? = values.expansion and values.expansion.dynamic
     const first? = dynamic or values.types[1]
-    const element = expected or (first and first:required()) or integer_type
+    const element = want or settle(expected, use, (first and first:required()) or integer_type)
     for i = 1, #values.types do
       self.state:adjust_slot(values, i, element, role .. " at position " .. (index + i - 1))
     end
@@ -84,31 +119,42 @@ local function Frame:positional_item(item: syntax.Expr, expected: types.Type?, i
     self.state:problem(item.span, "ExpansionPosition", description .. " must be the last field in a positional constructor")
     return nil, nil
   end
-  const input? = self:expression(item, 1, expected)
+  const input? = self:component(item, want, expected, use)
   if not input then return nil, nil end
-  const element = expected or input.ty:required()
+  const element = want or settle(expected, use, input.ty:required())
   return self.state:adjust(input, element, role .. " at position " .. index), element
 end
 
+-- A computed key selects before its value, and every field before the next.
 local function Frame:map_literal(span: source.Span, fields: const {syntax.Initializer}, key_type: types.Type?,
-                                 item_type: types.Type?): Expression?
+                                 item_type: types.Type?, use: Selection?): Expression?
   const entries: {MapEntry} = {}
   local keyed, positional = false, false
+  local key_target?, item_target? = closed(key_type, use), closed(item_type, use)
   for i = 1, #fields do
     local key: Expression?, item: Expression?
+    const inferred_key = key_target == nil
     case fields[i]
     when keyed(k, v) then
       keyed = true
-      key = self:expression(k, 1, key_type)
-      item = self:expression(v, 1, item_type)
+      key = self:component(k, key_target, key_type, use)
+      if key and inferred_key then
+        key_target = settle(key_type, use, key.ty)
+        item_target = item_target or closed(item_type, use)
+      end
+      item = self:component(v, item_target, item_type, use)
     when positional(v) then
       positional = true
-      if not keyed and key_type and not key_type:same(integer_type) then
-        self.state:problem(v.span, "PositionalMapKey", "positional fields require an integer-keyed map, but found key type " .. key_type:display())
+      if not keyed and key_target and not key_target:same(integer_type) then
+        self.state:problem(v.span, "PositionalMapKey", "positional fields require an integer-keyed map, but found key type " .. key_target:display())
         return nil
       end
       key = Expression(integer_type, v.span, ExpressionKind.constant(types.Constant.integer(i)))
-      item, item_type = self:positional_item(v, item_type, i, #fields, "map value initializer")
+      if inferred_key then
+        key_target = settle(key_type, use, integer_type)
+        item_target = item_target or closed(item_type, use)
+      end
+      item, item_target = self:positional_item(v, item_target or item_type, i, #fields, "map value initializer", use)
     when named(name) then
       self.state:problem(name.span, "NamedMapField", "initializing field '" .. name.text .. "' when expecting map")
       return nil
@@ -118,22 +164,21 @@ local function Frame:map_literal(span: source.Span, fields: const {syntax.Initia
       return nil
     end
     if not key or not item then return nil end
-    if not key_type then
-      if not self.state:map_key(key.ty, key.span) then return nil end
-      key_type = key.ty
-    end
-    if not item_type then item_type = item.ty:required() end
-    const k? = self.state:adjust(key, key_type, "map key initializer at position " .. i)
+    if inferred_key and not self.state:map_key(key.ty, key.span) then return nil end
+    if not item_target then item_target = settle(item_type, use, item.ty:required()) end
+    const k? = self.state:adjust(key, key_target, "map key initializer at position " .. i)
     local v: Expression? = item
-    if keyed then v = self.state:adjust(item, item_type, "map value initializer at position " .. i) end
+    if keyed then v = self.state:adjust(item, item_target, "map value initializer at position " .. i) end
     if not k or not v then return nil end
     entries[i] = MapEntry(k, v)
   end
-  return Expression(types.Type.map(key_type, item_type), span, ExpressionKind.map(entries as const {MapEntry}))
+  const ty = types.Type.map(key_target or empty(key_type, use), item_target or empty(item_type, use))
+  return Expression(ty, span, ExpressionKind.map(entries as const {MapEntry}))
 end
 
 local function Frame:array_literal(span: source.Span, fields: const {syntax.Initializer}, qualifier: types.Qualifier,
-                                   expected: types.Type?): Expression?
+                                   expected: types.Type?, use: Selection?): Expression?
+  local element? = closed(expected, use)
   const values: {Expression} = {}
   for i = 1, #fields do
     case fields[i]
@@ -144,20 +189,22 @@ local function Frame:array_literal(span: source.Span, fields: const {syntax.Init
       self.state:problem(key.span, "ComputedArrayField", "initializing a computed field when expecting array")
       return nil
     when positional(item) then
-      const value?, element? = self:positional_item(item, expected, i, #fields, "array initializer")
+      const value?, chosen? = self:positional_item(item, element or expected, i, #fields, "array initializer", use)
       if not value then return nil end
-      expected, values[i] = element, value
+      element, values[i] = chosen, value
     end
   end
   local selected = qualifier
   case qualifier when view() then selected = types.Qualifier.immutable() end
-  const ty = types.Type.array(selected, expected or integer_type)
+  const ty = types.Type.array(selected, element or empty(expected, use))
   -- Lua writes into a mutable Array run through its element guard.
   case selected when mutable() then self.state:require_nominal(ty) end
   return Expression(ty, span, ExpressionKind.array(values as const {Expression}))
 end
 
-local function Frame:constructor(span: source.Span, fields: const {syntax.Initializer}, expected: types.Type?): Expression?
+-- With a generic selection, expected is the argument's open pattern.
+local function Frame:constructor(span: source.Span, fields: const {syntax.Initializer}, expected: types.Type?,
+                                 use: Selection?): Expression?
   if expected then
     const ty = expected:required()
     case ty
@@ -174,14 +221,14 @@ local function Frame:constructor(span: source.Span, fields: const {syntax.Initia
           end
           self.state:require_entry(owner.module, item, true)
           const ctx? = applied_context(ty, item)
-          if not ctx then return self:record_literal(span, fields, ty, declared, members) end
+          if not ctx then return self:record_literal(span, fields, ty, declared, members, use) end
           const updated: {types.Field} = {}
           for i = 1, #members do updated[i] = applied_field(members[i], ctx) end
-          return self:record_literal(span, fields, ty, declared, updated as const {types.Field})
+          return self:record_literal(span, fields, ty, declared, updated as const {types.Field}, use)
         end
       end
-    when map(key, item) then return self:map_literal(span, fields, key, item)
-    when array(qualifier, item) then return self:array_literal(span, fields, qualifier, item)
+    when map(key, item) then return self:map_literal(span, fields, key, item, use)
+    when array(qualifier, item) then return self:array_literal(span, fields, qualifier, item, use)
     end
   end
   if #fields > 0 then

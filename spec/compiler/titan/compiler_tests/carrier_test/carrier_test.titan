@@ -1,0 +1,153 @@
+local test = import "test"
+local strings = import "string"
+local diagnostic = import "titan-compiler.diagnostic"
+local source = import "titan-compiler.source"
+local parser = import "titan-compiler.parser"
+local target = import "titan-compiler.target"
+local checker = import "titan-compiler.checker"
+local lower = import "titan-compiler.lower"
+local verifier = import "titan-compiler.verifier"
+local physical = import "titan-compiler.physical"
+local types = import "titan-compiler.types"
+local metadata = import "titan-compiler.metadata"
+
+local record Running end
+function Running:cancelled(): boolean return false end
+
+local function problem(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(item) then return item.label .. ": " .. item:format()
+  when external(_, label, message) then return label .. ": " .. message
+  end
+end
+
+local function ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(item) then return item
+  when failed(issues) then raise problem(issues[1])
+  when cancelled() then raise "unexpected cancellation"
+  end
+end
+
+local function prepare(text: string): checker.CheckedModule
+  const runtime = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf", {
+    target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true),
+    target.Scalar("unsigned int", 32, 4, 3, false), target.Scalar("lua_Number", 64, 8, 2, nil),
+  }, {target.RecordLayout("UValue", 16, 8, {})})
+  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), runtime, strings.rep("a", 32))
+  const cancel = Running()
+  const file = source.SourceFile("app.titan", "/src/app.titan", text, 1)
+  const tree = ok(checker.assemble("app", {ok(parser.parse_request(file, cancel))}))
+  const answer = ok(checker.check(tree, {}, spec, nil, cancel))
+  if #answer.issues > 0 then raise problem(answer.issues[1]) end
+  return answer.checked
+end
+
+local function verify(text: string): verifier.VerifiedModule
+  const cancel = Running()
+  const semantic = ok(verifier.semantic(ok(lower.build(prepare(text), cancel)), cancel))
+  return ok(physical.lower(semantic, cancel))
+end
+
+function test_identity_of_saved_rigid_returns(_: test.Context)
+  const actual = verify([[function no_op() end
+function both<|A1,A2|>(one:value,two:value):(A1,A2)
+  defer no_op()
+  return one as A1,two as A2
+end]])
+  const fn = actual.ir.functions[2]
+  test.assert(#fn.symbol.erased.results == 2 and fn.symbol.erased.results[1]:same(types.Type.value()))
+end
+
+function test_dynamic_projection_from_parameter(_: test.Context)
+  const actual = verify([[function project<|T|>(v:T):integer return v as integer end
+function accepts<|T|>(v:T):boolean return v is integer end
+function result<|T|>():T return nil as T end]])
+  test.assert(actual.ir.functions[1].symbol.erased.inputs[1]:same(types.Type.value()))
+  test.assert(actual.ir.functions[1].symbol.erased.results[1]:same(types.Type.integer()))
+end
+
+function test_constrained_projection_from_parameter(_: test.Context)
+  const actual = verify([[interface View function get():integer end
+record Row end
+function Row:get():integer return 2 end
+function recover<|T:View|>(v:T):Row return v as Row end]])
+  case actual.ir.functions[#actual.ir.functions].symbol.erased.inputs[1]
+  when nominal(owner) then test.assert(owner.name == "View")
+  else raise "declared Interface erased to a different carrier" end
+end
+
+-- Deferred, consumed and defaulted generic arguments lower, verify and
+-- physically erase without an inference parameter in any occurrence.
+function test_generic_occurrence_lowering(_: test.Context)
+  verify([[record Pair<|T|> first:T second:T end
+record Plain item:integer end
+record Box<|T|> item:T end
+function Box:id():T return self.item end
+function arrays<|T|>(items:{T}):{T} return items end
+function symmetric<|T|>(items:{T:T}):{T:T} return items end
+function pairs<|T|>(item:Pair<|T|>):Pair<|T|> return item end
+function agree<|T|>(left:T, right:T):T return left end
+function make<|T|>():T return (nil as value) as T end
+function make_box<|T|>():Box<|T|> return Box<|T|>.new((nil as value) as T) end
+function take<|T|>(left:function():T, right:T):T return left() end
+function maybe():Plain? return Plain.new(42) end
+function integers():{integer:string} return {[1]="one"} end
+function typed(item:integer):value return item end
+function left<|T|>(items:{T}, witness:T) end
+function first<|T|>(items:{T}?):T? return nil end
+record FnBox<|T|> callback:function():T end
+function make_fn<|T|>():FnBox<|T|> return FnBox<|T|>.new(function():T return (42 as value) as T end) end
+function make_callbacks<|T|>():{function():T} return {function():T return (42 as value) as T end} end
+function constructors()
+  local ai=arrays({1, 2.0})
+  local key_first=symmetric({[2.5]=1, [3]=4})
+  local pf=pairs({second=1.0, first=2})
+  local omitted=pairs({})
+  local contextual=agree({make()}, integers())
+  local empty=agree({}, integers())
+  left({function(item):integer return item end}, typed)
+  local wrapped=agree({item=42}, maybe())
+  local absent?=first({})
+end
+function projections():integer
+  local item=agree(make_box().item, 42)
+  local called=agree(make_fn().callback(), item)
+  local indexed=agree(make_callbacks()[1](), called)
+  return take(make_box():id, indexed)
+end]])
+end
+
+local const packets = [[union Packet<|T|>
+  moved(x:T,text:string)
+  empty()
+end
+type IntPacket=Packet<|integer|>
+function create():Packet<|integer|> return Packet<|integer|>.moved {x=1,text="ready"} end
+function generic_create<|T|>(item:T):Packet<|T|> return Packet<|T|>.moved(item,"ready") end
+function alias_create():Packet<|integer|> return IntPacket.moved(1,"ready") end
+function project<|T|>(packet:Packet<|integer|>,fallback:T):integer
+  case packet
+  when moved{x} then return x
+  when empty() then return 0
+  end
+end]]
+
+function test_generic_lowering_keeps_interface(_: test.Context)
+  const module = prepare(packets)
+  const before = ok(metadata.encode_public(module:declared_interface(), module.target))
+  const cancel = Running()
+  const actual = ok(physical.lower(ok(verifier.semantic(ok(lower.build(module, cancel)), cancel)), cancel))
+  test.assert(ok(metadata.encode_public(module:declared_interface(), module.target)) == before)
+  for i = 1, #actual.ir.functions do
+    const symbol = actual.ir.functions[i].symbol
+    if symbol.name == "project" then
+      case symbol.erased.inputs[1] when nominal(owner) then test.assert(owner.name == "Packet")
+      else raise "project lost its Packet carrier" end
+      test.assert(symbol.erased.inputs[2]:same(types.Type.value()))
+      return
+    end
+  end
+  raise "project was not lowered"
+end

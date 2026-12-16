@@ -1,0 +1,109 @@
+function test_private_variant_recovery(_: test.Context)
+  const hidden = program("record Payload item:integer end", "private_owner")
+  const producer = program([[local p = import "private_owner"
+union Choice local hidden(item:p.Payload) end]], "producer", {hidden:source_view()})
+  const ordinary = [[local p = import "producer"
+function expose(x:p.Choice):p.Choice return x end]]
+  const views = {producer:source_view(), checker.Imported.public(decoded(producer))}
+  for i = 1, #views do
+    const catalog = Catalog(nil, 0)
+    const client = check(ordinary, "client", {views[i]}, nil, catalog)
+    test.assert(client.checked ~= nil and catalog.reads == 0 and #client.checked:source_shapes() == 0)
+    const requirements = client.checked.requirements
+    test.assert(#requirements == 1)
+    case requirements[1]
+    when union_shape(owner, variants, total) then test.assert(owner.name == "Choice" and #variants == 0 and not total)
+    else raise "lost public union" end
+  end
+end
+
+local const owner_text = [[interface Show function render():string end
+record Printer text:string end
+]]
+local const producer_text = [[local owner = import "owner.titan"
+record Box<|T:owner.Show|> item:T end
+record Application local box:Box<|owner.Printer|> end
+function create():Application
+  return { box=Box<|owner.Printer|>(owner.Printer("hello")) }
+end
+]]
+
+local record Labels
+  const source_module: checker.CheckedModule
+  queries: integer
+end
+
+function Labels:private_label(module: string, owner: string?, name: string): string?
+  self.queries = self.queries + 1
+  if module ~= self.source_module.name then return nil end
+  return self.source_module:private_label(owner, name)
+end
+
+local function failure(result: checker.Check, label: string, text: string)
+  test.assert(not result.checked and #result.facts == 0 and #result.issues > 0, "expected " .. text)
+  const problem = located(result.issues[1])
+  test.assert(problem.label == label and strings.find(problem.message, text, 1, true) ~= nil, problem:format())
+end
+
+-- Cache selection and fresh dependency invalidation belong to the driver.
+-- A retained checked owner still grants only its consumer's direct edges.
+function test_direct_edge_visibility(_: test.Context)
+  const owner = program(owner_text .. "local function Printer:render():string return self.text end", "owner")
+  const producer = program(producer_text, "producer", {owner:source_view()})
+  const catalog = Catalog(owner:declared_interface(), 0)
+  const consumer = check([[local producer=import "producer.titan"
+function answer(): string return producer.create().box.item.text end]],
+      "consumer", {producer:source_view()}, nil, catalog)
+  if #consumer.issues > 0 then raise located(consumer.issues[1]):format() end
+  test.assert(catalog.reads == 1 and #consumer.checked:source_shapes() == 1)
+  expect(returned(find_fn(consumer.checked, "answer")).ty, "string")
+  const private_call = [[local public=import "owner"
+local producer=import "producer.titan"
+function answer():string return producer.create().box.item:render() end]]
+  const labels = Labels(owner, 0)
+  const public = checker.Imported.public(decoded(owner))
+  const absent = check(private_call, "consumer", {public, producer:source_view()})
+  failure(absent, "UnknownMethod", "method 'render' not found")
+  const hidden = check(private_call, "consumer", {public, producer:source_view()}, nil, nil, labels)
+  failure(hidden, "UnknownMethod", "method 'owner.Printer:render' is local to module 'owner'")
+  test.assert(labels.queries == 1)
+  const authorized = program([[local private=import "owner.titan"
+local producer=import "producer.titan"
+function answer():string return producer.create().box.item:render() end]],
+      "consumer", {owner:source_view(), producer:source_view()})
+  expect(returned(find_fn(authorized, "answer")).ty, "string")
+  const changed = program(owner_text, "owner")
+  rejects(producer_text, "does not satisfy constraint 'owner.Show'", {changed:source_view()})
+  rejects(producer_text, "source required for module 'owner'", {checker.Imported.public(decoded(owner))})
+  rejects(producer_text .. "function expose(item:Box<|owner.Printer|>) end",
+          "does not satisfy constraint 'owner.Show'", {owner:source_view()})
+end
+
+function test_explicit_reconstruction(_: test.Context)
+  const dictionary = [[record Dictionary<|K|> entries:{K:string} count:integer end
+]]
+  rejects(dictionary .. [[type Nil = nil
+function bad(item:Dictionary<|Nil|>) end]], "type of map key cannot be nil")
+  rejects(dictionary .. [[type Dict = Dictionary
+type MaybeInteger = integer?
+function bad(item: Dict<|MaybeInteger|>) end]], "type of map key cannot be option type")
+  rejects([[function consume<|T|>(...:T) end
+function bad() consume<|nil|>() end]], "variadic parameter cannot have type nil")
+  rejects([[function produce<|T|>():(...:T) end
+function bad() produce<|nil|>() end]], "flexible return cannot have type nil")
+  -- These positions de-optionize their contents; only the key is illegal.
+  const accepted = program([[record Slots<|T|> rows: {T} index:{string:T} end
+function get(slots:Slots<|integer?|>):integer return slots.index["x"] or slots.rows[1] end]])
+  expect(returned(find_fn(accepted, "get")).ty, "integer")
+end
+
+function test_public_snapshot_constraints(_: test.Context)
+  const prefix = [[interface View n:integer end
+record Local local const n:integer end
+record Box<|T:View|> item:T end
+local type Hidden = Box<|Local|>
+]]
+  const hidden = program(prefix .. "local function use(x:Hidden):integer return x.item.n end")
+  expect(returned(find_fn(hidden, "use")).ty, "integer")
+  rejects(prefix .. "type Leaked = Hidden", "public module interface is not recoverable")
+end

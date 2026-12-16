@@ -118,7 +118,7 @@ end
 
 local function Frame:member(receiver: syntax.Expr, name: syntax.Identifier, write: boolean): Access?
   const namespace? = self:nominal_namespace(receiver)
-  if namespace then return self:static_member(namespace, name, write) end
+  if namespace then return self:static_member(namespace, name, write, receiver) end
   const members?, module? = self:namespace(receiver)
   const probe? = self.state.probe
   if members then
@@ -138,6 +138,18 @@ local function Frame:member(receiver: syntax.Expr, name: syntax.Identifier, writ
   end
   const value? = self:expression(receiver, 1)
   if value == nil then return nil end
+  return self:member_of(value, name, write)
+end
+
+local function fields_of(item: types.Export): (const {types.Field})?
+  case item
+  when record_type(_, fields) then return fields
+  when interface_type(_, fields) then return fields
+  end
+  return nil
+end
+
+local function Frame:member_of(value: Expression, name: syntax.Identifier, write: boolean): Access?
   const required = value.ty:required()
   const base? = self.state:adjust(value, self.state:constraint(required) or required, "member receiver")
   if not base then return nil end
@@ -147,11 +159,9 @@ local function Frame:member(receiver: syntax.Expr, name: syntax.Identifier, writ
   when nominal(owner, args) then
     const item? = self.state:shape(owner)
     if item then
-      case item
-      when record_type(_, fields) then return self:field_access(base, owner, args, item, fields, name, write)
-      when interface_type(_, fields) then return self:field_access(base, owner, args, item, fields, name, write)
-      end
-    elseif self.state:hidden_owner(owner, receiver.span, "InvalidMember") then return nil end
+      const fields? = fields_of(item)
+      if fields then return self:field_access(base, owner, args, item, fields, name, write) end
+    elseif self.state:hidden_owner(owner, value.span, "InvalidMember") then return nil end
   end
   self.state:problem(name.span, "InvalidMember", "trying to access a member of value of type '" .. base.ty:display() .. "'")
   return nil
@@ -180,31 +190,55 @@ local function Frame:field_access(base: Expression, owner: types.Owner, args: co
   return nil
 end
 
+-- The shape a field read of `ty` would have, with `ty`'s own type
+-- arguments substituted; embedded C storage reads are views instead.
+local function State:field_shape(ty: types.Type, name: string): types.Type?
+  case ty:required() when nominal(owner, args) then
+    const item? = self:shape(owner)
+    if not item then return nil end
+    const fields? = fields_of(item)
+    if not fields then return nil end
+    for i = 1, #fields do
+      const field = fields[i]
+      if field.name == name then
+        if embedded_type(field.ty) then return nil end
+        const scheme? = item:scheme()
+        return scheme and types.instantiate(scheme, args):rewrite(field.ty) or field.ty
+      end
+    end
+  end
+  return nil
+end
+
 local function Frame:index(receiver: syntax.Expr, key: syntax.Expr, write: boolean): Access?
-  const object? = self:expression(receiver, 1)
+  return self:indexed(self:expression(receiver, 1), key, write)
+end
+
+local function Frame:indexed(object: Expression?, key: syntax.Expr, write: boolean): Access?
   const index? = self:expression(key, 1)
   if object == nil or index == nil then return nil end
   const base? = self.state:adjust(object, object.ty:required(), "indexed receiver")
   if not base then return nil end
   local expected: types.Type, result: types.Type
+  local term = "array indexing"
   case base.ty
   when array(qualifier, element) then
     self.state.linear:allow_builder_read(object)
     if write then
       case qualifier
       when mutable() then
-      else self.state:problem(receiver.span, "ConstArray", "cannot assign to an element of const Array '" .. base.ty:display() .. "'")
+      else self.state:problem(object.span, "ConstArray", "cannot assign to an element of const Array '" .. base.ty:display() .. "'")
       end
     end
     expected, result = integer_type, element:optional()
-  when map(key_type, element) then expected, result = key_type, element:optional()
+  when map(key_type, element) then expected, result, term = key_type, element:optional(), "map indexing"
   when foreign(raw) then return self:c_index(base, index, raw, false, write)
   when owned(raw) then return self:c_index(base, index, raw, true, write)
   else
-    self.state:problem(receiver.span, "InvalidIndex", "expression in indexing is not an array, map, C pointer, C array, or owned C array but " .. base.ty:display())
+    self.state:problem(object.span, "InvalidIndex", "expression in indexing is not an array, map, C pointer, C array, or owned C array but " .. base.ty:display())
     return nil
   end
-  const adjusted? = self.state:adjust(index, expected, "indexing")
+  const adjusted? = self.state:adjust(index, expected, term)
   if adjusted == nil then return nil end
   if not write then self.state:require_nominal(result) end
   return Access(PlacePlan.index(base, adjusted), result, nil)
@@ -222,7 +256,7 @@ local function Frame:access(expr: syntax.Expr, write: boolean): Access?
 end
 
 local function Frame:expression(expr: syntax.Expr, demand: integer, expected: types.Type?, direct_local: boolean?,
-                                list: ListDemand?, site: AllocationSite?, slot: integer?): Expression?
+                                list: ListDemand?, site: AllocationSite?, slot: integer?, pending: PendingFunction?): Expression?
   const span = expr.span
   case expr.kind
   when literal(item) then
@@ -239,6 +273,13 @@ local function Frame:expression(expr: syntax.Expr, demand: integer, expected: ty
     return nil
   when index(base, key) then
     if dots_syntax(base) then return self:run_index(span, key) end
+    if pending and pending.discovery and rooted(base) then
+      return self:derived(base, pending, indexed_shape, function(object: Expression): Expression?
+        const place? = self:indexed(object, key, false)
+        if not place then return nil end
+        return Expression(place.ty, span, ExpressionKind.read(place.place))
+      end)
+    end
     const place? = self:index(base, key, false)
     if not place then return nil end
     return Expression(place.ty, span, ExpressionKind.read(place.place))
@@ -266,7 +307,7 @@ local function Frame:expression(expr: syntax.Expr, demand: integer, expected: ty
     if is_run(inner) then return self:single_marker(inner, span) end
     local grouped: ListDemand?
     if call_syntax(inner) then grouped = ListDemand({}, 1, nil, false, true) end
-    const result? = self:expression(inner, 1, expected, false, grouped)
+    const result? = self:expression(inner, 1, expected, false, grouped, nil, nil, pending)
     if result then
       case result.kind when call(plan) then
         if #plan.results.fixed == 0 and not plan.results.tail then
@@ -277,26 +318,37 @@ local function Frame:expression(expr: syntax.Expr, demand: integer, expected: ty
     end
     return nil
   when method_ref(receiver, name) then
-    const base?, method? = self:method(receiver, name)
+    const base?, method? = self:method(receiver, name, true)
     if not base or not method then return nil end
     const value = Expression(types.Type.callable(method.declared), span, ExpressionKind.bound_method(base, method))
-    return self:function_value(value, method, base, expected)
-  when type_apply() then
-    self.state:problem(span, "TypeArgumentPlacement", "explicit type arguments are only supported in a direct call")
+    return self:function_value(value, method, base, expected, pending)
+  when type_apply(input) then
+    local subject = "explicit type arguments"
+    case input.kind when method_ref() then subject = "explicit method type arguments" end
+    self.state:problem(span, "TypeArgumentPlacement", subject .. " are only supported in a direct call")
     return nil
   when call(callee, args) then
     const payload?, operation? = allocation_callee(callee)
     if payload then return self:allocate_c(span, payload, operation, args, expected, direct_local == true, site, slot) end
-    return self:call(span, callee, args, nil, nil, demand, expected, list)
+    return self:call(span, callee, args, nil, nil, demand, expected, list, pending)
   when named_call(callee, args, opener) then
     if allocation_callee(callee) then self:indirect_named(args, opener); return nil end
-    return self:call(span, callee, {}, args, opener, demand, expected, list)
+    return self:call(span, callee, {}, args, opener, demand, expected, list, pending)
   else
     case expr.kind
     when name(id) then
       if id.text == "L" and not self.raw and not self:lookup(id.text) then return self:runtime_local(id) end
     when member(base, field) then
       case base.kind when c_type(ty) then return self:c_measure(span, ty, field) end
+      if pending and pending.discovery and rooted(base) then
+        return self:derived(base, pending, function(shape: types.Type): types.Type?
+          return self.state:field_shape(shape, field.text)
+        end, function(value: Expression): Expression?
+          const access? = self:member_of(value, field, false)
+          if not access then return nil end
+          return Expression(access.ty, span, ExpressionKind.read(access.place))
+        end)
+      end
     end
     const entry? = self:raw_designator(expr, false)
     if entry then
@@ -306,7 +358,15 @@ local function Frame:expression(expr: syntax.Expr, demand: integer, expected: ty
     const access? = self:access(expr, false)
     if access == nil then return nil end
     const value = Expression(access.ty, span, ExpressionKind.read(access.place))
-    if access.direct then return self:function_value(value, access.direct, nil, expected) end
+    if access.direct then
+      case expr.kind when member(base) then
+        case base.kind when type_apply() then
+          self.state:problem(span, "TypeArgumentPlacement", "an explicitly applied nominal function can only be used in a direct call")
+          return nil
+        end
+      end
+      return self:function_value(value, access.direct, nil, expected, pending)
+    end
     return value
   end
 end

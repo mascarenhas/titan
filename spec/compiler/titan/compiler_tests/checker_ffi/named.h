@@ -1,6 +1,7 @@
 typedef struct ffi_node ffi_node;
 typedef int (*ffi_callback)(int value);
 typedef int ffi_int;
+typedef long ffi_intptr;
 
 extern int ffi_reordered(int left, int right);
 extern int ffi_keyword(int repeat);

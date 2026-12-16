@@ -112,7 +112,10 @@ local function State:parameter_scope(owner: types.Owner?, kind: types.BinderKind
   const names: {string: types.Type} = {}
   for i = 1, #written do
     const id = written[i].name
-    if names[id.text] or (parent and parent.names[id.text]) then
+    if parent and parent.names[id.text] then
+      self:problem(id.span, "DuplicateTypeParameter", "type parameter '" .. id.text ..
+                   "' cannot shadow an active owner type parameter")
+    elseif names[id.text] then
       self:problem(id.span, "DuplicateTypeParameter", "duplicate type parameter '" .. id.text ..
                    "' in declaration '" .. name .. "'")
     end
@@ -366,7 +369,7 @@ local function State:alias_application(id: syntax.Identifier, target: types.Type
     if binder and forwards_owner(binder, fixed) then return self:annotation_application(id, owner, args) end
   end
   if args then
-    self:problem(id.span, "ClosedAlias", "a concrete type alias cannot receive type arguments")
+    self:problem(id.span, "ClosedAlias", "type alias '" .. id.text .. "' is not a generic type constructor")
     return nil
   end
   return target

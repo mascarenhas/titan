@@ -1,0 +1,147 @@
+local const infer_identity = [[function id<|T|>(item:T):T return item end
+function make<|T|>():T return (nil as value) as T end
+function agree<|T|>(left:T,right:T):T return left end
+]]
+
+function test_fresh_uses(_: test.Context)
+  const fresh = program(infer_identity .. [[function use():(integer,string) return id(1), id("one") end]])
+  const values = return_list(find_fn(fresh, "use"))
+  expect(invocation(values[1]).application.function_args[1], "integer")
+  expect(invocation(values[2]).application.function_args[1], "string")
+  const result = check(infer_identity .. [[function bad():integer return agree(1,"one") end]])
+  test.assert(not result.checked and #result.facts == 0 and #result.issues == 1)
+  const text = located(result.issues[1]).message
+  test.assert(strings.find(text, "argument 2", 1, true) ~= nil and strings.find(text, "expected integer but found string", 1, true) ~= nil)
+  const module = program(infer_identity .. box .. [[interface Container<|T|> function get():T end
+function phantom<|T,C:Container<|T|>|>(item:integer):integer return item end
+function Box:project<|U|>(item:U):U return item end
+function constrained<|T,C:Container<|T|>|>(item:C):C return item end
+function take<|U|>(callback:function(U):U):value return nil end
+function take_named<|U|>(callback:function(U):U):value return nil end
+function relay<|V,W:Container<|V|>|>(item:V):integer return 1 end
+function relay_outer<|U|>(item:U):integer return relay(item) end
+function apply<|T,U|>(callback:function(T):U,item:T):U return callback(item) end
+function constrained_outer<|U,C:Container<|U|>|>(item:C):C return take_pair(item,id) end
+function take_pair<|V,W:Container<|V|>|>(item:W,callback:function(V):V):W return item end
+function contextual(b:Box<|integer|>):integer return apply(b:project,1) end
+function use()
+  local identity=id
+  local boxed_identity:value=id
+  local constrained_identity=constrained
+  local deferred:value=take(constrained)
+  local named_deferred:value=take_named {callback=constrained}
+  local constructor=Box.new
+  local b:Box=constructor("seed")
+  local bound=b:project
+  local same:value=identity("ok")
+  local projected:value=bound("ok")
+  local got=phantom(1)
+end]])
+  const stats = find_fn(module, "use").body.statements
+  expect(binding(stats[1]).ty, "function (value): value")
+  expect(application(init(stats[3])).function_args[2], "test.Container<|value|>")
+  expect(application(init(stats[6])).owner_args[1], "value")
+  expect(binding(stats[8]).ty, "function (value): value")
+  expect(invocation(init(stats[11])).application.function_args[2], "test.Container<|value|>")
+end
+
+function test_nested_occurrences(_: test.Context)
+  const module = program(infer_identity .. box .. [[interface I function marker():integer end
+function constrained<|T:I|>(item:T):T return item end
+function take<|U:I|>(left:function(U):U,right:function(U):U):value return nil end
+function Box:integer_identity(item:T):T return item end
+function pair<|U|>(left:function(U):U,right:function(U):U):value return nil end
+union Maybe<|T|> none() some(T) end
+function consume<|T|>(left:T,right:T):value return nil end
+function pass<|T|>(item:T):T return item end
+function use(b:Box<|integer|>)
+  local a:value=take(id,constrained)
+  local b1:value=take(constrained,id)
+  local c:value=take{left=id,right=constrained}
+  local d:value=take{right=constrained,left=id}
+  local e:value=pair(id,b:integer_identity)
+  local f:value=pair(b:integer_identity,id)
+  consume(Maybe.none(),Maybe.some(42))
+  consume(Maybe.some(42),Maybe.none())
+  consume(make(),42)
+  consume(42,make())
+  consume(pass(make()),42)
+  consume(42,pass(make()))
+end]])
+  const stats = find_fn(module, "use").body.statements
+  for i = 1, 6 do
+    expect(invocation(init(stats[i])).application.function_args[1], i <= 4 and "test.I" or "integer")
+  end
+  for i = 7, 12 do
+    case stats[i].kind when evaluate(expr) then
+      const expected = i <= 8 and "test.Maybe<|integer|>" or "integer"
+      const plan = invocation(expr)
+      expect(plan.application.function_args[1], expected)
+      for j = 1, 2 do expect(plan.actuals[j].expr.ty, expected) end
+    else raise "expected a direct use" end
+  end
+end
+
+function test_ordered_sibling_constraints(_: test.Context)
+  const carrier = [[interface Carrier<|T|> function marker(item:T):T end
+function scalar<|V,W:Carrier<|V|>|>():function(W):V
+  return function(owner:W):V return (nil as value) as V end
+end
+function array<|V,W:Carrier<|{V}|>|>():function(W):V
+  return function(owner:W):V return (nil as value) as V end
+end
+function combine<|P,Q|>(first:function(P):Q,second:function(P):Q,owner:P):Q return first(owner) end
+function ordered<|Z:Carrier<|{integer}|>|>(owner:Z) local got=combine(]]
+  const calls = {"scalar(),array()", "array(),scalar()"}
+  const owners = {"array", "scalar"}
+  const arguments = {"{ { integer } }", "integer"}
+  for i = 1, 2 do
+    const result = check(carrier .. calls[i] .. ",owner) end")
+    test.assert(not result.checked and #result.issues == 1, calls[i])
+    const message = located(result.issues[1]).message
+    test.assert(strings.find(message, "call to '" .. owners[i] .. "'", 1, true) ~= nil and
+                strings.find(message, "Carrier<|" .. arguments[i] .. "|>", 1, true) ~= nil, message)
+  end
+end
+
+function test_sibling_width(_: test.Context)
+  const out, args = strings.writer(), strings.writer()
+  defer out:close()
+  defer args:close()
+  out:write([[interface Marker function marker():integer end
+function identity<|U:Marker|>(item:U):U return item end
+function many<|T:Marker|>(]])
+  for i = 1, 40 do
+    if i > 1 then out:write(","); args:write(",") end
+    out:write("x" .. i .. ":T")
+    args:write("identity(x)")
+  end
+  out:write("):T return x1 end function outer<|X:Marker|>(x:X):X local inferred=many(")
+  out:write(args:drain())
+  out:write(") return inferred end")
+  const fn = find_fn(program(out:drain()), "outer")
+  const plan = invocation(init(fn.body.statements[1]))
+  param(plan.application.function_args[1], fn.symbol.scheme, 0)
+  test.assert(#plan.actuals == 40)
+  for i = 1, 40 do
+    const app = invocation(plan.actuals[i].expr).application
+    param(app.function_args[1], fn.symbol.scheme, 0)
+    expect(app.erased.results[1], "test.Marker")
+  end
+end
+
+function test_occurs_check(_: test.Context)
+  const pair = [[record Pair<|T,U|> first:T second:U end
+function dup<|]]
+  const dup = [[U|>(item:U):Pair<|U,U|> return Pair<|U,U|>.new(item,item) end]]
+  const cases = {pair .. dup, "function dup<|U|>(item:U):U? return item end",
+                 pair .. "A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S," .. dup}
+  for i = 1, #cases do
+    const result = check(cases[i] .. [[ function take<|T|>(callback:function(T):T):value return nil end
+function bad():value return take(dup) end]])
+    test.assert(not result.checked and #result.facts == 0 and #result.issues == 1)
+    const problem = located(result.issues[1])
+    test.assert(problem.message == "type error: cannot infer a recursive type for type parameter 'T' in call to 'take' from argument 1" and
+                #problem:format() < 256, problem:format())
+  end
+end

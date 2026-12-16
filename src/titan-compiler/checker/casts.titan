@@ -92,11 +92,34 @@ local function Frame:cast_operand(written: syntax.Expr, target: types.Type?): Ex
   return self:expression(written, 1, target)
 end
 
+-- Written casts may observe a rigid parameter's erased carrier. Make that
+-- boundary explicit: retyping a scalar plan in place would lose the rigid
+-- destination on the semantic graph (notably `return v as T`).
+local function Frame:cast_input(expr: Expression, target: types.Type): Expression?
+  if expr.ty:same(target) then return expr end
+  case expr.ty
+  when parameter() then
+    const bound? = self.state:constraint(expr.ty)
+    if bound then return apply_plan(expr, bound, types.Adjustment.view(bound)) end
+    return Expression(value_type, expr.span, ExpressionKind.convert(expr, types.Conversion.wrap(value_type)))
+  end
+  case target
+  when parameter() then
+    const bound? = self.state:constraint(target)
+    if not bound or bound:same(expr.ty) then
+      return self.state:adjust(expr, value_type, "written cast")
+    end
+  end
+  return expr
+end
+
 local function Frame:cast(span: source.Span, written: syntax.Expr, annotation: syntax.TypeSyntax,
                           test_only: boolean, count: syntax.Expr?): Expression?
   const target? = self:cast_target(annotation)
-  const expr? = self:cast_operand(written, target)
-  if not expr or not target then return nil end
+  const operand? = self:cast_operand(written, target)
+  if not operand or not target then return nil end
+  const expr? = self:cast_input(operand, target)
+  if not expr then return nil end
   if target:same(string_type) and byte_source(expr.ty) then
     local size: Expression?
     if count then
@@ -141,7 +164,7 @@ local function Frame:cast(span: source.Span, written: syntax.Expr, annotation: s
   const plan? = self.state:written(expr.ty, target, span, test_only)
   if not plan then
     if #self.state.issues == before then
-      self.state:problem(span, "InvalidCast", "cannot cast '" .. expr.ty:display() .. "' to '" .. target:display() .. "'")
+      self.state:problem(span, "InvalidCast", "cannot cast '" .. operand.ty:display() .. "' to '" .. target:display() .. "'")
     end
     return nil
   end

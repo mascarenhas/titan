@@ -158,7 +158,7 @@ local function Frame:record_namespace(expr: syntax.Expr): Symbol?
   return nil
 end
 
-local function Frame:constructor_access(symbol: Symbol, span: source.Span, write: boolean): Access?
+local function Frame:constructor_access(symbol: Symbol, span: source.Span, write: boolean, namespace: syntax.Expr): Access?
   case symbol.kind
   when declaration(module, item) then
     case item
@@ -169,6 +169,7 @@ local function Frame:constructor_access(symbol: Symbol, span: source.Span, write
         if view then case view when record_type(_, _, _, visible) then ctor = visible end end
       end
       if not ctor then
+        if self:hidden_static(namespace, owner, "new", span, "PrivateConstructor") then return nil end
         self.state:problem(span, "PrivateConstructor", "trying to access invalid record function 'new'")
         return nil
       end
