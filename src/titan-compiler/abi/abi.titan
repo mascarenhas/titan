@@ -127,6 +127,8 @@ local function carrier(ty: types.Type): (Rep, boolean)
   when array() then return collectable, false
   when map() then return collectable, false
   when nominal() then return collectable, false
+  when owned() then return collectable, false
+  when parameter() then return boxed, true
   when value() then return boxed, true
   when callable() then return boxed, true
   when option(base) then

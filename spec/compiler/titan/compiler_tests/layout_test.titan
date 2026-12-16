@@ -10,6 +10,7 @@ local const owner = types.Owner("mod", "Box", types.OwnerKind.record_type())
 local function destination(pointer: integer): target.TargetSpec
   const facts = target.RuntimeLayout("lua-5.5.1", "wasi", "", "c", "exnref", "static", {
     target.Scalar("int", 32, 4, 3, true), target.Scalar("short", 16, 2, 2, true),
+    target.Scalar("unsigned int", 32, 4, 3, false),
     target.Scalar("size_t", pointer, pointer // 8, 4, false), target.Scalar("lua_Integer", 64, 8, 5, true),
     target.Scalar("lua_Number", 64, 8, 2, nil), target.Scalar("long double", 128, 16, 3, nil),
   }, {target.RecordLayout("UValue", 16, 8, {})})
@@ -52,6 +53,25 @@ function test_option_and_destination_pointers(_: test.Context)
   else raise "numeric option lost its native representation" end
   case small.fields[4] when native(offset, size) then test.assert(offset == 20 and size == 4)
   else raise "pointer lost its native representation" end
+end
+
+function test_active_variant_header_and_parts(_: test.Context)
+  const choice = types.Owner("mod", "Term", types.OwnerKind.union_type())
+  const ty = types.Type.nominal(choice, {})
+  const sig = types.Signature({}, nil, {ty}, nil)
+  const empty = types.Variant("none", 0, {}, types.Callable("mod", choice, "none", {}, nil, sig, sig))
+  const dest = destination(32)
+  const header = abi.variant_layout(choice, empty, dest)
+  test.assert(abi.same_layout(header, types.Layout(choice, 0, 4, 4, {})))
+  const text, int = types.Type.string(), types.Type.integer()
+  const payload = types.Signature({text, int, text}, nil, {ty}, nil)
+  const constructor = types.Callable("mod", choice, "some", {"", "", ""}, nil, payload, payload)
+  const mixed = types.Variant("some", 1, {types.Field("", text, false, 0), types.Field("", int, false, 1),
+                                          types.Field("", text, false, 2)}, constructor)
+  const actual = abi.variant_layout(choice, mixed, dest)
+  test.assert(abi.same_layout(actual, types.Layout(choice, 2, 16, 8, {
+    types.Storage.traced(0), types.Storage.native(8, 8, 8), types.Storage.traced(1),
+  })))
 end
 
 local function rejected(ty: types.Type)

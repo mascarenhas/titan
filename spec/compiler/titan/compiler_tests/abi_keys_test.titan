@@ -78,6 +78,64 @@ function test_character_type_keys(_: test.Context)
   test.assert(unsigned ~= variable(types.Type.foreign(c.CType.integer(1, 8, false))))
 end
 
+function test_declared_binders_are_not_erased_keys(_: test.Context)
+  const owner = types.Owner("m", "C", types.OwnerKind.record_type())
+  const binder = types.Binder("m", owner, types.BinderKind.method(), "id", 1)
+  const bound = types.Type.nominal(types.Owner("m", "I", types.OwnerKind.interface_type()), {})
+  const method = function(name: string, constraint: types.Type?): types.Callable
+    const param = types.Type.parameter(binder, 0, name)
+    const scheme = types.Scheme(binder, {types.Parameter(name, constraint)})
+    const declared = types.Signature({param}, nil, {param}, nil)
+    const erased = types.erase_signature(declared, nil, scheme)
+    return types.Callable("m", owner, "id", {"x"}, types.Type.nominal(owner, {}), declared, erased, scheme)
+  end
+  const a, renamed, changed = method("V", nil), method("U", nil), method("U", bound)
+  const key = abi.export_key(types.Export.func(a))
+  test.assert(key == abi.requirement_key(types.Requirement.callable(renamed)))
+  test.assert(key ~= abi.requirement_key(types.Requirement.callable(changed)))
+  test.assert(abi.callable_key(a) == abi.callable_key(renamed))
+  test.assert(abi.callable_key(a) ~= abi.callable_key(changed))
+  const phantom = types.Scheme(binder, {types.Parameter("T", nil)})
+  const concrete = types.Signature({}, nil, {types.Type.integer()}, nil)
+  const member = function(scheme: types.Scheme): types.Callable
+    return types.Callable("m", owner, "id", {}, types.Type.nominal(owner, {}), concrete, concrete, scheme)
+  end
+  const one, two = member(phantom), member(types.Scheme(binder, {types.Parameter("T", bound)}))
+  test.assert(abi.callable_key(one) == abi.callable_key(two))
+  test.assert(abi.export_key(types.Export.func(one)) ~= abi.requirement_key(types.Requirement.callable(two)))
+  const storage = c.CType.array(c.CType.integer(1, 8, false), nil)
+  test.assert(variable(types.Type.foreign(storage)) ~= variable(types.Type.owned(storage)))
+end
+
+function test_public_union_and_closed_coverage_keys(_: test.Context)
+  const owner = types.Owner("m", "Result", types.OwnerKind.union_type())
+  const payload = types.Field("body", types.Type.string(), true, 0)
+  const shape = types.Signature({types.Type.string()}, nil, {types.Type.nominal(owner, {})}, nil)
+  const make = types.Callable("m", owner, "some", {"body"}, nil, shape, shape)
+  const some = types.Variant("some", 0, {payload}, make)
+  const renamed = types.Variant("changed", 0, {payload}, make)
+  const retagged = types.Variant("some", 1, {payload}, make)
+  const wanted = abi.requirement_key(types.Requirement.union_shape(owner, {some}, 2))
+  test.assert(wanted == abi.export_key(types.Export.union_type(owner, {some}, 3)))
+  test.assert(wanted ~= abi.export_key(types.Export.union_type(owner, {renamed}, 2)))
+  test.assert(wanted ~= abi.export_key(types.Export.union_type(owner, {retagged}, 2)))
+  test.assert(wanted ~= abi.export_key(types.Export.union_type(owner, {}, 2)))
+  test.assert(abi.closed_count_key(3) ~= abi.closed_count_key(2))
+  test.assert(abi.closed_count_key(3) ~= wanted)
+end
+
+function test_ordered_interface_shape(_: test.Context)
+  const owner = types.Owner("m", "Stream", types.OwnerKind.interface_type())
+  const ty = types.Type.nominal(owner, {})
+  const shape = types.Signature({}, nil, {types.Type.string()}, nil)
+  const next = types.Callable("m", owner, "next", {}, ty, shape, shape)
+  const last = types.Callable("m", owner, "last", {}, ty, shape, shape)
+  const key = abi.export_key(types.Export.interface_type(owner, {}, {next, last}))
+  test.assert(key == abi.requirement_key(types.Requirement.interface_shape(owner, {}, {next, last})))
+  test.assert(key ~= abi.requirement_key(types.Requirement.interface_shape(owner, {}, {last, next})))
+  test.assert(key ~= abi.requirement_key(types.Requirement.interface_shape(owner, {}, {next})))
+end
+
 function test_shared_type_graph(_: test.Context)
   local ty = types.Type.integer()
   for _ = 1, 20 do ty = types.Type.map(ty, ty) end

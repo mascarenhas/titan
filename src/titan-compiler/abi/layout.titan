@@ -133,13 +133,12 @@ local function Plan:extent(ty: types.Type): Extent?
   end
 end
 
-local function Plan:place(field: types.Field)
+local function Plan:next_slot(field: types.Field): types.Storage
   const extent? = self:extent(field.ty)
   if not extent then
     if self.count == 65535 then raise LayoutError("record exceeds Lua uservalue count") end
-    self.storage[field.name] = types.Storage.traced(self.count)
     self.count = self.count + 1
-    return
+    return types.Storage.traced(self.count - 1)
   end
   const align = extent.alignment
   if align > self.alignment then
@@ -149,8 +148,22 @@ local function Plan:place(field: types.Field)
   end
   const start = aligned(self.size, align, self.limit)
   if extent.size > self.limit - start then raise LayoutError("record payload exceeds destination address space") end
-  self.storage[field.name] = types.Storage.native(start, extent.size, align)
   self.size = start + extent.size
+  return types.Storage.native(start, extent.size, align)
+end
+
+--- A union instance has the exact extent of the active variant. Its unsigned
+-- header is a native subobject at byte zero, not part of the logical fields.
+-- Anonymous parts are positional and must not be keyed by their spelling.
+function variant_layout(owner: types.Owner, variant: types.Variant, target: targets.TargetSpec,
+                        declarations: (const {c.Declaration})?): types.Layout
+  const limit = target.pointer_bits == 32 and 0xffffffff or 0x7fffffffffffffff
+  const header = scalar_extent(target.runtime_layout, "unsigned int")
+  const plan = Plan(target.runtime_layout, declarations or {}, limit, {}, 0, header.size, header.alignment)
+  const storage: {types.Storage} = {}
+  for i = 1, #variant.parts do storage[i] = plan:next_slot(variant.parts[i]) end
+  return types.Layout(owner, plan.count, aligned(plan.size, plan.alignment, limit), plan.alignment,
+                      storage as const {types.Storage})
 end
 
 --- Plan in declaration order. When laying out a private producer shape,
@@ -163,7 +176,7 @@ function layout(owner: types.Owner, fields: const {types.Field}, target: targets
     for i = 1, #public_fields do
       const field = public_fields[i]
       if plan.storage[field.name] then raise LayoutError("repeated public field: " .. field.name) end
-      plan:place(field)
+      plan.storage[field.name] = plan:next_slot(field)
     end
     plan.size = aligned(plan.size, plan.alignment, limit)
   end
@@ -177,7 +190,7 @@ function layout(owner: types.Owner, fields: const {types.Field}, target: targets
       if visible.name ~= field.name or not visible.ty:same(field.ty) or visible.logical_index ~= field.logical_index or
          visible.is_const ~= field.is_const then raise LayoutError("inconsistent public field: " .. field.name) end
       next_public = next_public + 1
-    else plan:place(field) end
+    else plan.storage[field.name] = plan:next_slot(field) end
     storage[i] = plan.storage[field.name]
   end
   if public_fields and next_public <= #public_fields then raise LayoutError("missing public field") end

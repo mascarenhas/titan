@@ -32,6 +32,35 @@ local function owner_id(kind: types.OwnerKind): integer
   end
 end
 
+local function owner_key(owner: types.Owner): string
+  return strings.pack("<Bs4s4", owner_id(owner.kind), owner.module, owner.name)
+end
+
+local function binder_kind(kind: types.BinderKind): integer
+  case kind
+  when nominal() then return 1
+  when func() then return 2
+  when method() then return 3
+  when static() then return 4
+  end
+end
+
+local function binder_key(binder: types.Binder): string
+  const target = binder.owner and owner_key(binder.owner) or "\0"
+  return target .. strings.pack("<Bs4s4I4", binder_kind(binder.kind), binder.module, binder.name, binder.arity)
+end
+
+local function Keys:scheme(scheme: types.Scheme?): string
+  if not scheme then return "\0" end
+  const out = strings.writer()
+  defer out:close()
+  out:write("\1" .. binder_key(scheme.binder))
+  for i = 1, #scheme.parameters do
+    out:write(strings.pack("<I4", self:id(scheme.parameters[i].constraint)))
+  end
+  return out:drain()
+end
+
 local function qualifier_id(qualifier: types.Qualifier): integer
   case qualifier
   when mutable() then return 0
@@ -138,10 +167,12 @@ local function Keys:row(ty: types.Type): string
   when nominal(owner, args) then
     const out = strings.writer()
     defer out:close()
-    out:write("N" .. strings.pack("<Bs4s4", owner_id(owner.kind), owner.module, owner.name))
+    out:write("N" .. owner_key(owner))
     self:list(out, args)
     return out:drain()
   when foreign(ct) then return "x" .. strings.pack("<I4", self:c_id(ct))
+  when parameter(binder, ordinal) then return "P" .. binder_key(binder) .. strings.pack("<I4", ordinal)
+  when owned(ct) then return "O" .. strings.pack("<I4", self:c_id(ct))
   end
 end
 
@@ -159,19 +190,33 @@ function callable_key(symbol: types.Callable): string
   const rows = strings.writer()
   defer rows:close()
   const keys = Keys(rows, {}, {}, {}, 0)
-  const receiver = keys:id(symbol.receiver)
+  local ty? = symbol.receiver
+  if ty then
+    case ty when nominal(owner, args) then if #args > 0 then ty = types.Type.nominal(owner, {}) end end
+  end
+  const receiver = keys:id(ty)
   const root = strings.pack("<I4", receiver) .. keys:shape(symbol.erased)
   return keys:finish("F", root)
 end
 
 -- Compatibility includes declaration parameter names even though a first-class
 -- call carries no named-argument authority.
-local function declaration_key(symbol: types.Callable): string
-  const out = strings.writer()
-  defer out:close()
-  out:write("TAK\1D" .. strings.pack("<s4I4", callable_key(symbol), #symbol.names))
+local function Keys:declaration(out: strings.StringWriter, symbol: types.Callable)
+  out:write(self:scheme(symbol.scheme))
+  out:write(strings.pack("<I4", self:id(symbol.receiver)))
+  out:write(self:shape(symbol.declared))
+  out:write(self:shape(symbol.erased))
+  out:write(strings.pack("<I4", #symbol.names))
   for i = 1, #symbol.names do out:write(strings.pack("<s4", symbol.names[i])) end
-  return out:drain()
+end
+
+local function declaration_key(symbol: types.Callable): string
+  const rows, out = strings.writer(), strings.writer()
+  defer rows:close()
+  defer out:close()
+  const keys = Keys(rows, {}, {}, {}, 0)
+  keys:declaration(out, symbol)
+  return keys:finish("D", out:drain())
 end
 
 local function type_key(kind: string, ty: types.Type): string
@@ -182,18 +227,60 @@ local function type_key(kind: string, ty: types.Type): string
   return keys:finish(kind, strings.pack("<I4", id))
 end
 
-local function record_key(fields: const {types.Field}): string
-  const rows = strings.writer()
-  defer rows:close()
-  const keys = Keys(rows, {}, {}, {}, 0)
-  const shape = strings.writer()
-  defer shape:close()
-  shape:write(strings.pack("<I4", #fields))
+local function Keys:fields(out: strings.StringWriter, fields: const {types.Field})
+  out:write(strings.pack("<I4", #fields))
   for i = 1, #fields do
     const field = fields[i]
-    shape:write(strings.pack("<s4BI4", field.name, field.is_const and 1 or 0, keys:id(field.ty)))
+    out:write(strings.pack("<s4BI4", field.name, field.is_const and 1 or 0, self:id(field.ty)))
   end
-  return keys:finish("R", shape:drain())
+end
+
+local function record_key(fields: const {types.Field}, scheme: types.Scheme?): string
+  const rows, out = strings.writer(), strings.writer()
+  defer rows:close()
+  defer out:close()
+  const keys = Keys(rows, {}, {}, {}, 0)
+  out:write(keys:scheme(scheme))
+  keys:fields(out, fields)
+  return keys:finish("R", out:drain())
+end
+
+local function union_key(owner: types.Owner, variants: const {types.Variant}, scheme: types.Scheme?): string
+  const rows, out = strings.writer(), strings.writer()
+  defer rows:close()
+  defer out:close()
+  const keys = Keys(rows, {}, {}, {}, 0)
+  out:write(owner_key(owner))
+  out:write(keys:scheme(scheme))
+  out:write(strings.pack("<I4", #variants))
+  for i = 1, #variants do
+    const variant = variants[i]
+    out:write(strings.pack("<s4I4", variant.name, variant.tag))
+    keys:fields(out, variant.parts)
+  end
+  return keys:finish("U", out:drain())
+end
+
+local function interface_key(owner: types.Owner, fields: const {types.Field}, methods: const {types.Callable},
+                            scheme: types.Scheme?): string
+  const rows, out = strings.writer(), strings.writer()
+  defer rows:close()
+  defer out:close()
+  const keys = Keys(rows, {}, {}, {}, 0)
+  out:write(owner_key(owner))
+  out:write(keys:scheme(scheme))
+  keys:fields(out, fields)
+  out:write(strings.pack("<I4", #methods))
+  for i = 1, #methods do
+    out:write(strings.pack("<s4", methods[i].name))
+    keys:declaration(out, methods[i])
+  end
+  return keys:finish("I", out:drain())
+end
+
+--- Only coverage-dependent consumers demand this additional no-slot row.
+function closed_count_key(total: integer): string
+  return "TAK\1C" .. strings.pack("<I4I4", 0, total)
 end
 
 --- The runtime row separately checks exposed name, member kind, and flags.
@@ -201,7 +288,9 @@ function export_key(item: types.Export): string
   case item
   when func(symbol) then return declaration_key(symbol)
   when variable(_, ty) then return type_key("V", ty)
-  when record_type(_, fields) then return record_key(fields)
+  when record_type(_, fields, _, _, scheme) then return record_key(fields, scheme)
+  when union_type(owner, variants, _, scheme) then return union_key(owner, variants, scheme)
+  when interface_type(owner, fields, methods, scheme) then return interface_key(owner, fields, methods, scheme)
   when alias(_, ty) then return type_key("A", ty)
   end
 end
@@ -210,7 +299,9 @@ function requirement_key(item: types.Requirement): string
   case item
   when callable(symbol) then return declaration_key(symbol)
   when variable(_, _, ty) then return type_key("V", ty)
-  when record_shape(_, fields) then return record_key(fields)
+  when record_shape(_, fields, _, scheme) then return record_key(fields, scheme)
+  when union_shape(owner, variants, _, scheme) then return union_key(owner, variants, scheme)
+  when interface_shape(owner, fields, methods, scheme) then return interface_key(owner, fields, methods, scheme)
   when alias(_, _, ty) then return type_key("A", ty)
   end
 end
