@@ -1,0 +1,710 @@
+local iteration = import "iteration"
+local path = import "path"
+local strings = import "string"
+local test = import "test"
+local backend = import "titan-compiler.backend"
+local build = import "titan-compiler.build"
+local checker = import "titan-compiler.checker"
+local cmodel = import "titan-compiler.cmodel"
+local diagnostic = import "titan-compiler.diagnostic"
+local metadata = import "titan-compiler.metadata"
+local objects = import "titan-compiler.objects"
+local resolver = import "titan-compiler.resolver"
+local sha256 = import "titan-compiler.sha256"
+local target = import "titan-compiler.target"
+local types = import "titan-compiler.types"
+local verifier = import "titan-compiler.verifier"
+
+local record Active
+  stopped: boolean
+end
+
+function Active:cancelled(): boolean
+  return self.stopped
+end
+
+local function make_spec(profile: target.Profile?, abi_tag: string?): target.TargetSpec
+  const runtime = target.RuntimeLayout("5.5.1", "wasi", "", "c", "exnref", "static",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true),
+       target.Scalar("lua_Number", 64, 8, 0, true)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  return target.TargetSpec(target.SourceLabel.browser(), "wasm32-unknown-wasip1", "generic", {"+bulk-memory"},
+      "e-p:32:32", target.ObjectFormat.wasm(), 32, 32, true, 3, profile or target.Profile.validation(), runtime,
+      strings.rep(abi_tag or "a", 32))
+end
+
+local function make_pack(build_tag: string?, profile: target.Profile?, runtime_digest: string?): target.TargetPack
+  const rt: const {target.Asset} = {target.Asset("lib/titan-runtime.a", runtime_digest or strings.rep("r", 32))}
+  return target.TargetPack(make_spec(profile), "", "", {}, {}, {}, rt, {}, {}, strings.rep(build_tag or "k", 32))
+end
+
+local function make_linux_pack(): target.TargetPack
+  const rt = target.RuntimeLayout("5.5.1", "glibc", "linux", "sysv64", "dwarf", "elf",
+      {target.Scalar("int", 32, 4, 3, true), target.Scalar("lua_Integer", 64, 8, 5, true)},
+      {target.RecordLayout("UValue", 16, 8, {}), target.RecordLayout("TValue", 16, 8, {})})
+  const spec = target.TargetSpec(target.SourceLabel.linux(), "x86_64-unknown-linux-gnu", "x86-64", {},
+      "e-p:64:64", target.ObjectFormat.elf(), 64, 64, true, 3, target.Profile.validation(), rt, strings.rep("l", 32))
+  return target.TargetPack(spec, "", "", {}, {}, {}, {}, {}, {}, strings.rep("p", 32))
+end
+
+local function issue_label(issue: diagnostic.Issue): string
+  case issue.reason
+  when located(problem) then return problem.label
+  when external(_, code) then return code
+  end
+end
+
+local function expect_ok<|T|>(result: diagnostic.Result<|T|>): T
+  case result
+  when ok(value) then return value
+  when cancelled() then raise "unexpected cancellation"
+  when failed(issues) then
+    const first = issues[1]
+    case first.reason
+    when located(problem) then raise problem.label .. ": " .. problem.message
+    when external(_, code, message) then raise code .. ": " .. message
+    end
+  end
+end
+
+local function expect_failed<|T|>(result: diagnostic.Result<|T|>, code: string)
+  case result
+  when failed(issues) then
+    test.assert(#issues > 0 and issue_label(issues[1]) == code,
+                "expected " .. code .. ", got " .. (#issues > 0 and issue_label(issues[1]) or "empty"))
+  when cancelled() then raise "expected " .. code .. ", got cancelled"
+  when ok() then raise "expected " .. code .. ", got ok"
+  end
+end
+
+local function uleb(n: integer): string
+  local out = ""
+  local v = n
+  while v >= 128 do
+    out = out .. strings.char((v & 127) | 128)
+    v = v >> 7
+  end
+  return out .. strings.char(v)
+end
+
+local function wasm_section(id: integer, body: string): string
+  return strings.char(id) .. uleb(#body) .. body
+end
+
+local function wasm_custom(name: string, body: string): string
+  return wasm_section(0, uleb(#name) .. name .. body)
+end
+
+local function mangle(name: string): string
+  return (strings.gsub(name, "[.-]", function (_: string): string return "_" end))
+end
+
+local function module_slash(name: string): string
+  return (strings.gsub(name, "\\.", function (_: string): string return "/" end))
+end
+
+local const protocol_suffixes: const {string} = {
+  "_abi", "_abi_value", "_types", "_layouts", "_runtime", "_init", "_symbols"
+}
+
+local function wasm_companion(tag: string?): string
+  const extra = tag and wasm_custom("note", tag) or ""
+  return "\0asm\1\0\0\0" ..
+    wasm_custom("linking", "\2") ..
+    wasm_custom("target_features", "\1+\11bulk-memory") .. extra
+end
+
+local function wasm_object(name: string, public_meta: string, tag: string?): string
+  const stem = mangle(name)
+  const syms: {string} = {"luaopen_" .. stem}
+  for i = 1, #protocol_suffixes do syms[#syms + 1] = stem .. protocol_suffixes[i] end
+  const n = #syms
+  const type_sec = wasm_section(1, "\1\96\0\0")
+  const func_sec = wasm_section(3, uleb(n) .. strings.rep("\0", n))
+  const code_body = strings.rep("\2\0\11", n)
+  const code_sec = wasm_section(10, uleb(n) .. code_body)
+  const data_sec = wasm_section(11, "\1\0\65\0\11" .. uleb(#public_meta) .. public_meta)
+  const seg_info = "\1" .. uleb(11) .. ".titan.meta" .. uleb(0) .. uleb(0)
+  const sym_w = strings.writer()
+  defer sym_w:close()
+  sym_w:write(uleb(n))
+  for i = 1, n do sym_w:write("\0" .. uleb(0) .. uleb(i - 1) .. uleb(#syms[i]) .. syms[i]) end
+  const sym_body = sym_w:drain()
+  const linking_body = "\2\5" .. uleb(#seg_info) .. seg_info .. "\8" .. uleb(#sym_body) .. sym_body
+  const extra = tag and wasm_custom("note", tag) or ""
+  return "\0asm\1\0\0\0" .. type_sec .. func_sec .. code_sec .. data_sec ..
+    wasm_custom("linking", linking_body) ..
+    wasm_custom("target_features", "\1+\11bulk-memory") .. extra
+end
+
+local function elf_object(name: string, public_meta: string): string
+  const stem = mangle(name)
+  const syms: {string} = {"luaopen_" .. stem}
+  for i = 1, #protocol_suffixes do syms[#syms + 1] = stem .. protocol_suffixes[i] end
+  const str_w = strings.writer()
+  defer str_w:close()
+  str_w:write("\0")
+  const sym_offsets: {integer} = {}
+  local pos = 1
+  for i = 1, #syms do
+    sym_offsets[i] = pos
+    str_w:write(syms[i] .. "\0")
+    pos = pos + #syms[i] + 1
+  end
+  const strtab = str_w:drain()
+  const shstrtab = "\0.text\0.titan.meta\0.symtab\0.strtab\0.shstrtab\0"
+  const sym_w = strings.writer()
+  defer sym_w:close()
+  sym_w:write(strings.rep("\0", 24))
+  for i = 1, #syms do
+    sym_w:write(strings.pack("<I4BBI2I8I8", sym_offsets[i], 0x12, 0, 1, 0, 0))
+  end
+  const symtab = sym_w:drain()
+  const text_sec = "\0"
+  const o_text = 64
+  const o_meta = o_text + #text_sec
+  const o_sym = o_meta + #public_meta
+  const o_str = o_sym + #symtab
+  const o_shstr = o_str + #strtab
+  const o_shdr = o_shstr + #shstrtab
+  const ehdr = "\x7fELF\2\1\1" .. strings.rep("\0", 9) ..
+    strings.pack("<I2I2I4I8I8I8I4I2I2I2I2I2I2", 1, 62, 1, 0, 0, o_shdr, 0, 64, 0, 0, 64, 6, 5)
+  const sh0 = strings.rep("\0", 64)
+  const sh1 = strings.pack("<I4I4I8I8I8I8I4I4I8I8", 1, 1, 6, 0, o_text, #text_sec, 0, 0, 1, 0)
+  const sh2 = strings.pack("<I4I4I8I8I8I8I4I4I8I8", 7, 1, 2, 0, o_meta, #public_meta, 0, 0, 1, 0)
+  const sh3 = strings.pack("<I4I4I8I8I8I8I4I4I8I8", 19, 2, 0, 0, o_sym, #symtab, 4, 1, 8, 24)
+  const sh4 = strings.pack("<I4I4I8I8I8I8I4I4I8I8", 27, 3, 0, 0, o_str, #strtab, 0, 0, 1, 0)
+  const sh5 = strings.pack("<I4I4I8I8I8I8I4I4I8I8", 35, 3, 0, 0, o_shstr, #shstrtab, 0, 0, 1, 0)
+  return ehdr .. text_sec .. public_meta .. symtab .. strtab .. shstrtab .. sh0 .. sh1 .. sh2 .. sh3 .. sh4 .. sh5
+end
+
+local function make_archive(members: const {backend.ObjectFile}): string
+  const w = strings.writer()
+  defer w:close()
+  w:write("!<arch>\n")
+  for i = 1, #members do
+    const m = members[i]
+    const label = m.name .. "/"
+    const header = label .. strings.rep(" ", 16 - #label) ..
+      "0           0     0     100644  " ..
+      strings.format("%-10d", #m.bytes) .. "`\n"
+    w:write(header)
+    w:write(m.bytes)
+    if (#m.bytes & 1) == 1 then w:write("\n") end
+  end
+  return w:drain()
+end
+
+local function make_tps1(build_key: string, members: const {backend.ObjectFile}): string
+  const body = strings.writer()
+  defer body:close()
+  body:write("TPS\1")
+  body:write(build_key)
+  body:write(strings.pack("<I4", #members))
+  for i = 1, #members do
+    body:write(strings.char(1))
+    body:write(sha256.digest(members[i].bytes))
+  end
+  const payload = body:drain()
+  return payload .. sha256.digest(payload)
+end
+
+local function clean_path(raw: string): string
+  const s = (strings.gsub(path.to_slash(raw), "/+", function (_: string): string return "/" end))
+  if #s > 1 and strings.sub(s, -1) == "/" then return strings.sub(s, 1, -2) end
+  return s
+end
+
+local record Store
+  const data: {string: string}
+  cancel_read_path: string?
+  cancel_target: Active?
+end
+
+local function make_store(initial: {string: string}): Store
+  const data: {string: string} = {}
+  for k, v in iteration.pairs(initial) do data[clean_path(k)] = v end
+  return Store(data, nil, nil)
+end
+
+function Store:put(raw: string, bytes: string)
+  self.data[clean_path(raw)] = bytes
+end
+
+function Store:get(raw: string): string?
+  return self.data[clean_path(raw)]
+end
+
+function Store:inspect(raw: string): diagnostic.Result<|resolver.Entry|>
+  const p = clean_path(raw)
+  if self.data[p] ~= nil then return diagnostic.Result.ok(resolver.Entry.file(p)) end
+  const prefix = p .. "/"
+  for k, _ in iteration.pairs(self.data) do
+    if strings.sub(k, 1, #prefix) == prefix then return diagnostic.Result.ok(resolver.Entry.directory(p)) end
+  end
+  return diagnostic.Result.ok(resolver.Entry.missing())
+end
+
+function Store:read(raw: string, _: integer): diagnostic.Result<|string|>
+  const p = clean_path(raw)
+  if self.cancel_read_path and p == clean_path(self.cancel_read_path) then
+    const tok? = self.cancel_target
+    if tok then tok.stopped = true end
+    return diagnostic.Result.cancelled()
+  end
+  const bytes? = self.data[p]
+  if not bytes then
+    return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.resolve(), diagnostic.Severity.error(),
+      diagnostic.Reason.external(p, "MissingFile", "no such file: " .. p))})
+  end
+  return diagnostic.Result.ok(bytes)
+end
+
+function Store:list(raw: string): diagnostic.Result<|const {string}|>
+  const p = clean_path(raw)
+  const prefix = p == "" and "" or (p .. "/")
+  const seen: {string: boolean}, out: {string} = {}, {}
+  for k, _ in iteration.pairs(self.data) do
+    if #prefix == 0 or strings.sub(k, 1, #prefix) == prefix then
+      const rest = strings.sub(k, #prefix + 1)
+      const slash? = strings.find(rest, "/")
+      const name = slash and strings.sub(rest, 1, slash - 1) or rest
+      if #name > 0 and not seen[name] then
+        seen[name] = true
+        out[#out + 1] = name
+      end
+    end
+  end
+  return diagnostic.Result.ok(out as const {string})
+end
+
+local record SpyStage
+  const store: Store
+  const root: string
+  const c_digest: string
+  const on_reuse: (function(): diagnostic.Result<|(const {string})?|>)?
+  const on_link: (function(): diagnostic.Result<|const {string}|>)?
+  const pending: {string: string}
+  last_image_key: string?
+  last_native_links: (const {build.LinkArg})?
+  last_product: build.Product?
+  link_calls: integer
+  published: boolean
+end
+
+function SpyStage:protect(_: string): diagnostic.Result<|boolean|>
+  return diagnostic.Result.ok(true)
+end
+
+function SpyStage:object(_: types.InterfaceSnapshot, files: backend.ObjectSet,
+                         link_files: backend.ObjectSet?, reused: boolean): diagnostic.Result<|string|>
+  const dest = clean_path(path.join(self.root, files.primary.name))
+  if not reused then self.pending[dest] = files.primary.bytes end
+  return diagnostic.Result.ok(link_files and link_files.primary.name or dest)
+end
+
+function SpyStage:launcher(file: backend.ObjectFile): diagnostic.Result<|string|>
+  return diagnostic.Result.ok(file.name)
+end
+
+function SpyStage:compile_c(sources: const {string}, _: checker.ForeignConfig?, _: boolean, _: boolean,
+                            _: diagnostic.Cancel): diagnostic.Result<|const {build.CompiledC}|>
+  const out: {build.CompiledC} = {}
+  for i = 1, #sources do
+    const obj = clean_path(path.join(self.root, ".native/" .. i .. ".o"))
+    out[i] = build.CompiledC(obj, obj, self.c_digest, false)
+  end
+  return diagnostic.Result.ok(out as const {build.CompiledC})
+end
+
+function SpyStage:link_reuse(_: build.Product, _: const {string}, image_key: string, _: boolean,
+                             _: diagnostic.Cancel, _: (const {string})?): diagnostic.Result<|(const {string})?|>
+  self.last_image_key = image_key
+  const hook? = self.on_reuse
+  if hook then return hook() end
+  return diagnostic.Result.ok(nil)
+end
+
+function SpyStage:link(product: build.Product, _: const {string}, _: const {string}, _: diagnostic.Cancel,
+                       _: string?, _: const {types.LinkInput}, _: (const {backend.ObjectFile})?,
+                       native_links: (const {build.LinkArg})?, _: boolean?,
+                       _: (const {string})?): diagnostic.Result<|const {string}|>
+  self.link_calls = self.link_calls + 1
+  self.last_product = product
+  self.last_native_links = native_links
+  const hook? = self.on_link
+  if hook then return hook() end
+  return diagnostic.Result.ok({"out/image.out"})
+end
+
+function SpyStage:publish(_: diagnostic.Cancel): diagnostic.Result<|const {string}|>
+  for k, v in iteration.pairs(self.pending) do self.store:put(k, v) end
+  self.published = true
+  return diagnostic.Result.ok({"out/image.out"})
+end
+
+function SpyStage:close() end
+
+local record SpyTools
+  const store: Store
+  const c_digest: string
+  const on_reuse: (function(): diagnostic.Result<|(const {string})?|>)?
+  const on_link: (function(): diagnostic.Result<|const {string}|>)?
+  stage: SpyStage?
+end
+
+function SpyTools:lock(root: string, _: build.Product, _: diagnostic.Cancel): diagnostic.Result<|build.Stage|>
+  const s = SpyStage(self.store, root, self.c_digest, self.on_reuse, self.on_link, {}, nil, nil, nil, 0, false)
+  self.stage = s
+  return diagnostic.Result.ok(s)
+end
+
+function SpyTools:close() end
+
+local record KeyEmitter
+  const obj_tag: string?
+  const part_tags: (const {string})?
+end
+
+function KeyEmitter:emit(module: verifier.VerifiedModule, _: diagnostic.Cancel): diagnostic.Result<|backend.ObjectSet|>
+  const name = module.ir.name
+  const slash = module_slash(name)
+  const meta = expect_ok(metadata.encode_public(module.ir.declared, module.ir.target))
+  local obj = ""
+  case module.ir.target.object_format
+  when elf() then obj = elf_object(name, meta)
+  else obj = wasm_object(name, meta, self.obj_tag) end
+  const companions: {backend.ObjectFile} = {}
+  const tags? = self.part_tags
+  if tags then
+    for i = 1, #tags do
+      companions[i] = backend.ObjectFile(path.basename(slash) .. ".part" .. i .. ".o", wasm_companion(tags[i]))
+    end
+  end
+  return diagnostic.Result.ok(backend.ObjectSet(backend.ObjectFile(slash .. ".o", obj),
+                                                companions as const {backend.ObjectFile}, nil))
+end
+
+function KeyEmitter:launcher(entry: string, _: const {backend.Module}, _: diagnostic.Cancel,
+                             _: string?): diagnostic.Result<|backend.ObjectFile|>
+  return diagnostic.Result.ok(backend.ObjectFile(entry .. ".launcher.o", wasm_companion()))
+end
+
+function KeyEmitter:close() end
+
+local function run_key(store: Store, roots: const {string}, product: build.Product, pack: target.TargetPack,
+                       emitter: KeyEmitter, binary_roots: (const {string})?, test_build: boolean?,
+                       extra_objects: (const {string})?, c_sources: (const {string})?,
+                       c_digest: string?, support: string?, no_uv: boolean?): (string, SpyStage)
+  const tools = SpyTools(store, c_digest or sha256.digest("c1"), nil, nil)
+  const services = build.Services(pack, emitter, tools)
+  const req = build.Request(roots, "out", product, false, false, nil, support, false, nil, 1,
+                            test_build or false, extra_objects, c_sources, no_uv)
+  expect_ok(build.run(store, {"src"}, binary_roots or {}, nil, services, req, Active(false)))
+  const stage? = tools.stage
+  test.assert(stage ~= nil and stage.published)
+  return (stage and stage.last_image_key) or "", stage as SpyStage
+end
+
+local function make_provider(name: string, src_text: string, tag: string): string
+  const s = make_store({["src/" .. module_slash(name) .. ".titan"] = src_text})
+  const tools = SpyTools(s, "", nil, nil)
+  const pack = make_pack()
+  const services = build.Services(pack, KeyEmitter(tag, nil), tools)
+  const req = build.Request({name}, "o", build.Product.objects(), false)
+  expect_ok(build.run(s, {"src"}, {}, nil, services, req, Active(false)))
+  const raw = s:get("o/" .. module_slash(name) .. ".o") or ""
+  const clean = expect_ok(objects.for_link(backend.ObjectSet(backend.ObjectFile(mangle(name) .. ".o", raw), {}, nil),
+                                           pack.spec, name))
+  return make_archive({backend.ObjectFile(mangle(name) .. ".o", clean.primary.bytes)})
+end
+
+local const mock_test_api =
+  "record Context end\n" ..
+  "record Case const name: string const owner: string const run: function(Context) end\n" ..
+  "function run(_: {string}, _: {Case}): integer return 0 end\n"
+
+-- L284 (archives, c_objects, objects, payloads, providers, runtime), L294 (ordered roots,
+-- object parts, payloads), L305 (companions, entry [derived from declared main], policy,
+-- target, test_cases), L311 (bootstrap policy), L477 (synthetic test target vs normal).
+function test_link_key_captures_all_input_domains_and_ordering(_: test.Context)
+  const prov_v1 = make_provider("dep", "function answer(): integer return 1 end\n", "p1")
+  const prov_v2 = make_provider("dep", "function answer(): integer return 1 end\n", "p2")
+  const extra_a = wasm_companion("xa")
+  const extra_a_v2 = wasm_companion("xa-changed")
+  const extra_b = wasm_companion("xb")
+  const extra_arch1 = make_archive({backend.ObjectFile("x1.o", wasm_companion("arch1"))})
+  const extra_arch2 = make_archive({backend.ObjectFile("x1.o", wasm_companion("arch2"))})
+
+  const store = make_store({
+    ["src/titan/test.titan"] = mock_test_api,
+    ["src/app.titan"] = 'local d = import "dep"\nlocal t = import "test"\n' ..
+      "function test_one(_: t.Context) end\n" ..
+      "function main(_: {string}): integer return d.answer() end\n",
+    ["src/extra.titan"] = "function helper(): integer return 2 end\n",
+    ["bin/dep.a"] = prov_v1,
+    ["extra/a.o"] = extra_a,
+    ["extra/b.o"] = extra_b,
+    ["extra/lib.a"] = extra_arch1,
+    ["c/part.c"] = "int f(void) { return 1; }\n",
+  })
+
+  const base_pack = make_pack("k", target.Profile.validation(), strings.rep("r", 32))
+  const prog = build.Product.program("out/app.mjs")
+  const k_base, _ = run_key(store, {"app", "extra"}, prog, base_pack, KeyEmitter("o1", {"partA", "partB"}),
+                            {"bin"}, false, {"extra/a.o", "extra/b.o", "extra/lib.a"}, {"c/part.c"}, sha256.digest("c1"))
+  test.assert(#k_base == 32)
+
+  -- 1. objects: changing stripped primary object bytes changes image_key.
+  const k_obj, _ = run_key(store, {"app", "extra"}, prog, base_pack, KeyEmitter("o2", {"partA", "partB"}),
+                           {"bin"}, false, {"extra/a.o", "extra/b.o", "extra/lib.a"}, {"c/part.c"}, sha256.digest("c1"))
+  test.assert(k_obj ~= k_base)
+
+  -- 2. object parts / companions: changing companion order or bytes changes image_key.
+  const k_parts, _ = run_key(store, {"app", "extra"}, prog, base_pack, KeyEmitter("o1", {"partB", "partA"}),
+                             {"bin"}, false, {"extra/a.o", "extra/b.o", "extra/lib.a"}, {"c/part.c"}, sha256.digest("c1"))
+  test.assert(k_parts ~= k_base)
+
+  -- 3. ordered roots: swapping root order changes image_key.
+  const k_roots, _ = run_key(store, {"extra", "app"}, prog, base_pack, KeyEmitter("o1", {"partA", "partB"}),
+                             {"bin"}, false, {"extra/a.o", "extra/b.o", "extra/lib.a"}, {"c/part.c"}, sha256.digest("c1"))
+  test.assert(k_roots ~= k_base)
+
+  -- 4a. payloads (direct .o bytes with identical spelling and order, L284).
+  store:put("extra/a.o", extra_a_v2)
+  const k_pay_bytes, _ = run_key(store, {"app", "extra"}, prog, base_pack, KeyEmitter("o1", {"partA", "partB"}),
+                                 {"bin"}, false, {"extra/a.o", "extra/b.o", "extra/lib.a"}, {"c/part.c"}, sha256.digest("c1"))
+  test.assert(k_pay_bytes ~= k_base)
+  store:put("extra/a.o", extra_a)
+
+  -- 4b. payloads (ordered -X swap, L294).
+  const k_pay_ord, _ = run_key(store, {"app", "extra"}, prog, base_pack, KeyEmitter("o1", {"partA", "partB"}),
+                               {"bin"}, false, {"extra/b.o", "extra/a.o", "extra/lib.a"}, {"c/part.c"}, sha256.digest("c1"))
+  test.assert(k_pay_ord ~= k_base)
+
+  -- 5. archives: changing -X archive bytes with identical spelling/order changes image_key.
+  store:put("extra/lib.a", extra_arch2)
+  const k_arch, _ = run_key(store, {"app", "extra"}, prog, base_pack, KeyEmitter("o1", {"partA", "partB"}),
+                            {"bin"}, false, {"extra/a.o", "extra/b.o", "extra/lib.a"}, {"c/part.c"}, sha256.digest("c1"))
+  test.assert(k_arch ~= k_base)
+  store:put("extra/lib.a", extra_arch1)
+
+  -- 6. c_objects: changing compiled C object digest changes image_key.
+  const k_cobj, _ = run_key(store, {"app", "extra"}, prog, base_pack, KeyEmitter("o1", {"partA", "partB"}),
+                            {"bin"}, false, {"extra/a.o", "extra/b.o", "extra/lib.a"}, {"c/part.c"}, sha256.digest("c2"))
+  test.assert(k_cobj ~= k_base)
+
+  -- 7. providers: changing provider archive bytes changes image_key.
+  store:put("bin/dep.a", prov_v2)
+  const k_prov, _ = run_key(store, {"app", "extra"}, prog, base_pack, KeyEmitter("o1", {"partA", "partB"}),
+                            {"bin"}, false, {"extra/a.o", "extra/b.o", "extra/lib.a"}, {"c/part.c"}, sha256.digest("c1"))
+  test.assert(k_prov ~= k_base)
+  store:put("bin/dep.a", prov_v1)
+
+  -- 8. runtime: changing runtime asset digest changes image_key.
+  const rt_pack = make_pack("k", target.Profile.validation(), strings.rep("s", 32))
+  const k_rt, _ = run_key(store, {"app", "extra"}, prog, rt_pack, KeyEmitter("o1", {"partA", "partB"}),
+                          {"bin"}, false, {"extra/a.o", "extra/b.o", "extra/lib.a"}, {"c/part.c"}, sha256.digest("c1"))
+  test.assert(k_rt ~= k_base)
+
+  -- 9. target: changing pack build_key changes image_key (distinct from local toolchain swap).
+  const tgt_pack = make_pack("m", target.Profile.validation(), strings.rep("r", 32))
+  const k_tgt, _ = run_key(store, {"app", "extra"}, prog, tgt_pack, KeyEmitter("o1", {"partA", "partB"}),
+                           {"bin"}, false, {"extra/a.o", "extra/b.o", "extra/lib.a"}, {"c/part.c"}, sha256.digest("c1"))
+  test.assert(k_tgt ~= k_base)
+
+  -- 10. policy: switching validation vs production profile changes image_key.
+  const prod_pack = make_pack("k", target.Profile.production(), strings.rep("r", 32))
+  const k_pol, _ = run_key(store, {"app", "extra"}, prog, prod_pack, KeyEmitter("o1", {"partA", "partB"}),
+                           {"bin"}, false, {"extra/a.o", "extra/b.o", "extra/lib.a"}, {"c/part.c"}, sha256.digest("c1"))
+  test.assert(k_pol ~= k_base)
+
+  -- 11. bootstrap policy (L311): --no-uv-bootstrap changes image_key with every other input fixed.
+  const k_nouv, _ = run_key(store, {"app", "extra"}, prog, base_pack, KeyEmitter("o1", {"partA", "partB"}),
+                            {"bin"}, false, {"extra/a.o", "extra/b.o", "extra/lib.a"}, {"c/part.c"}, sha256.digest("c1"),
+                            nil, true)
+  test.assert(k_nouv ~= k_base)
+
+  -- 12. entry (derived in 0.7 from unique root declaring main, with fixed root list {"app", "extra"}):
+  -- moving main from app to extra changes the selected entry and image_key.
+  store:put("src/app.titan", 'local d = import "dep"\nfunction helper(): integer return d.answer() end\n')
+  store:put("src/extra.titan", "function main(_: {string}): integer return 2 end\n")
+  const k_ent, _ = run_key(store, {"app", "extra"}, prog, base_pack, KeyEmitter("o1", {"partA", "partB"}),
+                           {"bin"}, false, {"extra/a.o", "extra/b.o", "extra/lib.a"}, {"c/part.c"}, sha256.digest("c1"))
+  test.assert(k_ent ~= k_base)
+  store:put("src/app.titan", 'local d = import "dep"\nlocal t = import "test"\n' ..
+    "function test_one(_: t.Context) end\n" ..
+    "function main(_: {string}): integer return d.answer() end\n")
+  store:put("src/extra.titan", "function helper(): integer return 2 end\n")
+
+  -- 13. support (--provider-support TPS1 members in library image_key).
+  const sup1 = backend.ObjectFile("support.titan.peg.1.o", wasm_companion("sup1"))
+  const sup2 = backend.ObjectFile("support.titan.peg.1.o", wasm_companion("sup2"))
+  const lib_store = make_store({
+    ["src/titan/peg.titan"] = "function p(): integer return 1 end\n",
+    ["sup/provider.tps"] = make_tps1(base_pack.build_key, {sup1}),
+    ["sup/support.titan.peg.1.o"] = sup1.bytes,
+  })
+  const k_sup1, _ = run_key(lib_store, {"titan.peg"}, build.Product.library(), base_pack, KeyEmitter("o1", nil),
+                            {}, false, nil, nil, nil, "sup/provider.tps")
+  lib_store:put("sup/provider.tps", make_tps1(base_pack.build_key, {sup2}))
+  lib_store:put("sup/support.titan.peg.1.o", sup2.bytes)
+  const k_sup2, _ = run_key(lib_store, {"titan.peg"}, build.Product.library(), base_pack, KeyEmitter("o1", nil),
+                            {}, false, nil, nil, nil, "sup/provider.tps")
+  test.assert(k_sup1 ~= k_sup2)
+
+  -- 14. synthetic test target vs ordinary program sharing the same first root ("app"),
+  -- and changing test_cases changes the synthetic runner's image_key (L305 test_cases, L477).
+  const k_test1, _ = run_key(store, {"app"}, prog, base_pack, KeyEmitter("o1", nil), {"bin"}, true)
+  const k_norm1, _ = run_key(store, {"app"}, prog, base_pack, KeyEmitter("o1", nil), {"bin"}, false)
+  test.assert(k_test1 ~= k_norm1)
+  store:put("src/app.titan", 'local d = import "dep"\nlocal t = import "test"\n' ..
+    "function test_one(_: t.Context) end\nfunction test_two(_: t.Context) end\n" ..
+    "function main(_: {string}): integer return d.answer() end\n")
+  const k_test2, _ = run_key(store, {"app"}, prog, base_pack, KeyEmitter("o1", nil), {"bin"}, true)
+  test.assert(k_test2 ~= k_test1)
+end
+
+-- L498, L572, L583, L1536: failed link, mid-link mutations, cancellation in actual
+-- revalidation file read (L572) and link_reuse (L583) never call Stage:publish.
+function test_link_failure_mid_link_mutation_and_cancel_prevent_publish(_: test.Context)
+  const prov_v1 = make_provider("dep", "function answer(): integer return 1 end\n", "p1")
+  const prov_v2 = make_provider("dep", "function answer(): integer return 1 end\n", "p2")
+  const store = make_store({
+    ["src/app.titan"] = 'local d = import "dep"\nfunction main(_: {string}): integer return d.answer() end\n',
+    ["bin/dep.a"] = prov_v1,
+    ["extra/x.o"] = wasm_companion("x1"),
+    ["out/image.out"] = "previous-good-image",
+  })
+  const pack = make_pack()
+  const prog = build.Product.program("out/app.mjs")
+
+  -- 1. Link failure leaves previous output untouched and never publishes.
+  const fail_tools = SpyTools(store, "", nil, function(): diagnostic.Result<|const {string}|>
+    return diagnostic.Result.failed({diagnostic.Issue(diagnostic.Stage.link(), diagnostic.Severity.error(),
+      diagnostic.Reason.external(nil, "LinkFailed", "forced link failure"))})
+  end)
+  expect_failed(build.run(store, {"src"}, {"bin"}, nil, build.Services(pack, KeyEmitter(nil, nil), fail_tools),
+                          build.Request({"app"}, "out", prog, false), Active(false)), "LinkFailed")
+  test.assert(fail_tools.stage ~= nil and not (fail_tools.stage as SpyStage).published)
+  test.assert(store:get("out/image.out") == "previous-good-image")
+
+  -- 2. Source edit during Stage:link fails post-link revalidation with ChangedInput before publish.
+  const src_race = SpyTools(store, "", nil, function(): diagnostic.Result<|const {string}|>
+    store:put("src/app.titan", 'local d = import "dep"\nfunction main(_: {string}): integer return 99 end\n')
+    return diagnostic.Result.ok({"out/image.out"})
+  end)
+  expect_failed(build.run(store, {"src"}, {"bin"}, nil, build.Services(pack, KeyEmitter(nil, nil), src_race),
+                          build.Request({"app"}, "out", prog, false), Active(false)), "ChangedInput")
+  test.assert(src_race.stage ~= nil and not (src_race.stage as SpyStage).published)
+  test.assert(store:get("out/image.out") == "previous-good-image")
+  store:put("src/app.titan", 'local d = import "dep"\nfunction main(_: {string}): integer return d.answer() end\n')
+
+  -- 3. Provider archive mutation during Stage:link fails post-link revalidation with ChangedInput before publish.
+  const prov_race = SpyTools(store, "", nil, function(): diagnostic.Result<|const {string}|>
+    store:put("bin/dep.a", prov_v2)
+    return diagnostic.Result.ok({"out/image.out"})
+  end)
+  expect_failed(build.run(store, {"src"}, {"bin"}, nil, build.Services(pack, KeyEmitter(nil, nil), prov_race),
+                          build.Request({"app"}, "out", prog, false), Active(false)), "ChangedInput")
+  test.assert(prov_race.stage ~= nil and not (prov_race.stage as SpyStage).published)
+  test.assert(store:get("out/image.out") == "previous-good-image")
+  store:put("bin/dep.a", prov_v1)
+
+  -- 4. Extra object mutation during Stage:link fails extra:revalidate with ChangedInput before publish.
+  const extra_race = SpyTools(store, "", nil, function(): diagnostic.Result<|const {string}|>
+    store:put("extra/x.o", wasm_companion("x2"))
+    return diagnostic.Result.ok({"out/image.out"})
+  end)
+  expect_failed(build.run(store, {"src"}, {"bin"}, nil, build.Services(pack, KeyEmitter(nil, nil), extra_race),
+                          build.Request({"app"}, "out", prog, false, false, nil, nil, false, nil, 1, false,
+                                        {"extra/x.o"}), Active(false)), "ChangedInput")
+  test.assert(extra_race.stage ~= nil and not (extra_race.stage as SpyStage).published)
+  test.assert(store:get("out/image.out") == "previous-good-image")
+  store:put("extra/x.o", wasm_companion("x1"))
+
+  -- 5. L572: typed cancellation during actual revalidation file read (after Stage:link succeeds).
+  const read_cancel = Active(false)
+  const read_cancel_tools = SpyTools(store, "", nil, function(): diagnostic.Result<|const {string}|>
+    store.cancel_read_path = "bin/dep.a"
+    store.cancel_target = read_cancel
+    return diagnostic.Result.ok({"out/image.out"})
+  end)
+  case build.run(store, {"src"}, {"bin"}, nil, build.Services(pack, KeyEmitter(nil, nil), read_cancel_tools),
+                 build.Request({"app"}, "out", prog, false), read_cancel)
+  when cancelled() then
+    test.assert(read_cancel.stopped)
+    test.assert(read_cancel_tools.stage ~= nil and not (read_cancel_tools.stage as SpyStage).published)
+    test.assert(store:get("out/image.out") == "previous-good-image")
+  else raise "expected cancelled from revalidation file read" end
+  store.cancel_read_path = nil
+  store.cancel_target = nil
+
+  -- 6. L583: cancellation during Stage:link_reuse propagates cancelled() without linking or publishing.
+  const reuse_cancel = Active(false)
+  const reuse_cancel_tools = SpyTools(store, "", function(): diagnostic.Result<|(const {string})?|>
+    reuse_cancel.stopped = true
+    return diagnostic.Result.cancelled()
+  end, nil)
+  case build.run(store, {"src"}, {"bin"}, nil, build.Services(pack, KeyEmitter(nil, nil), reuse_cancel_tools),
+                 build.Request({"app"}, "out", prog, true), reuse_cancel)
+  when cancelled() then
+    const st = reuse_cancel_tools.stage as SpyStage
+    test.assert(st.link_calls == 0 and not st.published)
+    test.assert(store:get("out/image.out") == "previous-good-image")
+  else raise "expected cancelled from link_reuse" end
+
+  -- 7. L583 miss diagnostic: link_reuse miss falls through cleanly to Stage:link and publishes.
+  const miss_tools = SpyTools(store, "", function(): diagnostic.Result<|(const {string})?|>
+    return diagnostic.Result.ok(nil)
+  end, nil)
+  expect_ok(build.run(store, {"src"}, {"bin"}, nil, build.Services(pack, KeyEmitter(nil, nil), miss_tools),
+                      build.Request({"app"}, "out", prog, true), Active(false)))
+  const miss_st = miss_tools.stage as SpyStage
+  test.assert(miss_st.link_calls == 1 and miss_st.published)
+end
+
+-- L294, L311, L1117: repeated -L/-l/-Wl,-Bstatic/-Wl,-Bdynamic native link arguments
+-- preserve exact order without deduplication, and executable vs library output products stay distinct.
+function test_native_link_args_preserve_repeated_order_and_product_kinds(_: test.Context)
+  const store = make_store({
+    ["src/libmod.titan"] = "function f(): integer return 1 end\n",
+  })
+  const pack = make_linux_pack()
+  const args: const {build.LinkArg} = {
+    build.LinkArg.library_dir("dir1"),
+    build.LinkArg.flag("-Wl,-Bstatic"),
+    build.LinkArg.library("alpha"),
+    build.LinkArg.flag("-Wl,-Bdynamic"),
+    build.LinkArg.library_dir("dir2"),
+    build.LinkArg.library("alpha"),
+  }
+  const tools = SpyTools(store, "", nil, nil)
+  const req = build.Request({"libmod"}, "out", build.Product.library(), false, false, nil, nil, false, args, 1)
+  expect_ok(build.run(store, {"src"}, {}, nil, build.Services(pack, KeyEmitter(nil, nil), tools), req, Active(false)))
+  const stage? = tools.stage
+  test.assert(stage ~= nil and stage.published)
+  const got? = stage and stage.last_native_links
+  test.assert(got ~= nil and #(got as const {build.LinkArg}) == 6)
+  const list = got as const {build.LinkArg}
+  case list[1] when library_dir(p) then test.assert(p == "dir1") else raise "arg 1" end
+  case list[2] when flag(f) then test.assert(f == "-Wl,-Bstatic") else raise "arg 2" end
+  case list[3] when library(n) then test.assert(n == "alpha") else raise "arg 3" end
+  case list[4] when flag(f) then test.assert(f == "-Wl,-Bdynamic") else raise "arg 4" end
+  case list[5] when library_dir(p) then test.assert(p == "dir2") else raise "arg 5" end
+  case list[6] when library(n) then test.assert(n == "alpha") else raise "arg 6" end
+  case (stage as SpyStage).last_product
+  when library() then
+  else raise "expected library product" end
+
+  -- Executable root produces program product distinct from library product.
+  store:put("src/progmod.titan", "function main(_: {string}): integer return 0 end\n")
+  const ptools = SpyTools(store, "", nil, nil)
+  const preq = build.Request({"progmod"}, "out-prog", build.Product.infer(false), false, false, nil, nil, false, args, 1)
+  expect_ok(build.run(store, {"src"}, {}, nil, build.Services(pack, KeyEmitter(nil, nil), ptools), preq, Active(false)))
+  const pstage? = ptools.stage
+  test.assert(pstage ~= nil and pstage.published)
+  case (pstage as SpyStage).last_product
+  when program() then
+  else raise "expected program product" end
+end
